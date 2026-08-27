@@ -1388,6 +1388,7 @@ class FusedMoeLauncher {
   Optional<TensorView> output2_scales_scalar;
   Optional<TensorView> per_token_scales;
   Tensor per_token_scales_fc2;
+  bool gemm2_use_per_token_scaling{};
   bool use_per_channel_scaling_gemm1{false};
   bool use_per_channel_scaling_gemm2{false};
 
@@ -1434,7 +1435,8 @@ class FusedMoeLauncher {
                    const Optional<TensorView>& gemm2_weights,
                    const Optional<TensorView>& output2_scales_scalar,
                    const Optional<TensorView>& per_token_scales,
-                   RoutingInputMode routing_input_mode = RoutingInputMode::FromLogits)
+                   RoutingInputMode routing_input_mode = RoutingInputMode::FromLogits,
+                   bool gemm2_use_per_token_scaling = false)
       : routing_input_mode_(routing_input_mode),
         routing_logits(routing_logits),
         routing_bias(routing_bias),
@@ -1446,6 +1448,7 @@ class FusedMoeLauncher {
         gemm2_weights(gemm2_weights),
         output2_scales_scalar(output2_scales_scalar),
         per_token_scales(per_token_scales),
+        gemm2_use_per_token_scaling(gemm2_use_per_token_scaling),
         tile_tokens_dim{},
         routing_method_type{},
         use_shuffled_weight{},
@@ -1782,8 +1785,9 @@ class FusedMoeLauncher {
   void prepare_moe_runner(int64_t& moe_tactic) {
     using RunnerType = tensorrt_llm::kernels::trtllmgen_moe::MoE::Runner;
     bool usePerTokenScalingGemm1 = per_token_scales.has_value() || args->mUseRoutingScalesOnInput;
-    bool usePerTokenScalingGemm2 = per_token_scales.has_value() &&
-                                   (mDtypeAct == btg::Dtype::E2m1 || use_per_channel_scaling_gemm2);
+    bool usePerTokenScalingGemm2 =
+        gemm2_use_per_token_scaling ||
+        (per_token_scales.has_value() && use_per_channel_scaling_gemm2);
     // For FP8 block-scale (E4m3 activations, E4m3 weights) with DeepSeek FP8 and no
     // gemm1 bias, use the weights-only Runner constructor to match the original kernel
     // path and numerics. DSFp8 + biasMn routes through the unified constructor below
@@ -5469,11 +5473,12 @@ class FP4BlockScaleLauncher : public FusedMoeLauncher {
       Optional<TensorView> const& output1_scales_scalar,
       Optional<TensorView> const& output1_scales_gate_scalar,
       Optional<TensorView> const& output2_scales_scalar,
-      Optional<TensorView> const& per_token_scales, TensorView const& topk_ids,
-      TensorView const& topk_weights)
+      Optional<TensorView> const& per_token_scales, bool gemm2_use_per_token_scaling,
+      TensorView const& topk_ids, TensorView const& topk_weights)
       : FusedMoeLauncher(routing_logits, routing_bias, hidden_states, gemm1_weights, gemm1_bias,
                          output1_scales_scalar, output1_scales_gate_scalar, gemm2_weights,
-                         output2_scales_scalar, per_token_scales, routing_input_mode),
+                         output2_scales_scalar, per_token_scales, routing_input_mode,
+                         gemm2_use_per_token_scaling),
         hidden_states_scale(hidden_states_scale),
         gemm1_weights_scale(gemm1_weights_scale),
         gemm1_alpha(gemm1_alpha),
@@ -5570,6 +5575,10 @@ class FP4BlockScaleLauncher : public FusedMoeLauncher {
           << "Only MxE2m1 weights are supported by block scale MoE with Bfloat16, E4m3 or "
              "MxE4m3 activation";
     }
+
+    TVM_FFI_ICHECK(!gemm2_use_per_token_scaling ||
+                   (mDtypeAct == btg::Dtype::E2m1 && per_token_scales.has_value()))
+        << "FP4 GEMM2 per-token scaling requires E2m1 activation and per_token_scales.";
 
     if (mDtypeAct == btg::Dtype::E4m3) {
       TVM_FFI_ICHECK(output1_scales_scalar.has_value())
@@ -5679,7 +5688,7 @@ class FP4BlockScaleLauncher : public FusedMoeLauncher {
           max_num_padded_tokens_gemm1, args->intermediate_size / sf_vec_size);
       gemm1_output_scale = _alloc_tensor({sf_size}, dl_uint8, hidden_states.device());
     }
-    if (!per_token_scales.has_value()) {
+    if (!gemm2_use_per_token_scaling) {
       gemm1_output = _alloc_tensor({max_num_padded_tokens_gemm1, gemm1_output_hidden},
                                    mDtypeAct == btg::Dtype::Bfloat16 ? dl_bfloat16 : dl_uint8,
                                    hidden_states.device());
@@ -5711,6 +5720,8 @@ class FP4BlockScaleLauncher : public FusedMoeLauncher {
                                        : nullptr;
     if (per_token_scales.has_value()) {
       workspace.token_scales = per_token_scales.value().data_ptr();
+    }
+    if (gemm2_use_per_token_scaling) {
       workspace.activation_output = activation_output.data_ptr();
       workspace.activation_output_scale = workspace.gemm1_output_scale;
       workspace.token_scales_fc2 = per_token_scales_fc2.data_ptr();
@@ -5962,6 +5973,7 @@ class FP4BlockScaleLauncher : public FusedMoeLauncher {
                                                int64_t num_experts, int64_t num_tokens,
                                                int64_t act_type, btg::Dtype dtype_act,
                                                btg::Dtype dtype_weights, bool use_per_token_scaling,
+                                               bool gemm2_use_per_token_scaling,
                                                batchedGemm::gemm::BiasType gemm1_bias_type) {
     Array<Array<int64_t>> valid_configs;
     hidden_size_output = hidden_size_output > 0 ? hidden_size_output : hidden_size;
@@ -5980,10 +5992,7 @@ class FP4BlockScaleLauncher : public FusedMoeLauncher {
           /*weight_layout*/ batchedGemm::gemm::MatrixLayout::MajorK,
           /*gemm1BiasType*/ gemm1_bias_type,
           /*usePerTokenScalingGemm1*/ use_per_token_scaling,
-          // Match prepare_moe_common(): only NVFP4 uses the explicit
-          // per-token scale operand for FC2.
-          /*usePerTokenScalingGemm2*/
-          use_per_token_scaling && dtype_act == btg::Dtype::E2m1, false, false);
+          /*usePerTokenScalingGemm2*/ gemm2_use_per_token_scaling, false, false);
 
       auto cfgs = moe_runner->getValidConfigIndices(
           top_k, hidden_size, intermediate_size, num_local_experts, num_tokens, hidden_size_output);
@@ -6711,6 +6720,7 @@ Array<Optional<Tensor>> trtllm_fp4_block_scale_moe(
     TensorView gemm2_weights, TensorView gemm2_weights_scale, Optional<TensorView> gemm2_bias,
     Optional<TensorView> output1_scales_scalar, Optional<TensorView> output1_scales_gate_scalar,
     Optional<TensorView> output2_scales_scalar, Optional<TensorView> per_token_scales,
+    bool gemm2_use_per_token_scaling,
     int64_t num_experts, int64_t top_k, Optional<int64_t> num_fused_shared_experts,
     Optional<int64_t> n_group, Optional<int64_t> topk_group, int64_t intermediate_size,
     int64_t local_expert_offset, int64_t local_num_experts, Optional<double> routed_scaling_factor,
@@ -6775,8 +6785,8 @@ Array<Optional<Tensor>> trtllm_fp4_block_scale_moe(
   }
   if (!fc2_input_out.empty()) {
     // Only the per-token NvFP4 path quantizes the GEMM2 input in a separate kernel.
-    TVM_FFI_ICHECK(per_token_scales.has_value())
-        << "fc2_input_out requires per_token_scale (per-token NvFP4)";
+    TVM_FFI_ICHECK(per_token_scales.has_value() && gemm2_use_per_token_scaling)
+        << "fc2_input_out requires per_token_scale with per-token GEMM2 scaling (per-token NvFP4)";
     TVM_FFI_ICHECK_EQ(nFusedShared, 0) << "fc2_input_out does not support fused shared experts";
     TVM_FFI_ICHECK(!is_da_body_preparation && da_routing_metadata.empty())
         << "fc2_input_out is not supported with precomputed routing metadata";
@@ -6831,6 +6841,10 @@ Array<Optional<Tensor>> trtllm_fp4_block_scale_moe(
         << "Localized MoE does not support workspace_buffer.";
   }
 
+  TVM_FFI_ICHECK(!gemm2_use_per_token_scaling ||
+                 (per_token_scales.has_value() && mDtypeAct == btg::Dtype::E2m1))
+      << "gemm2_use_per_token_scaling requires E2m1 activation and per_token_scales.";
+
   // Determine supported tile sizes
   std::vector<int32_t> mSupportedTileN =
       FP4BlockScaleLauncher::getSupportedTileNums(mDtypeAct, mDtypeWeights, gemm1_bias_type_enum);
@@ -6880,7 +6894,8 @@ Array<Optional<Tensor>> trtllm_fp4_block_scale_moe(
         hidden_states, hidden_states_scale, gemm1_weights, gemm1_weights_scale,
         gemm1_bias_effective, gemm1_alpha, gemm1_beta, gemm1_clamp_limit, gemm2_weights,
         gemm2_weights_scale, gemm2_bias, output1_scales_scalar, output1_scales_gate_scalar,
-        output2_scales_scalar, per_token_scales, topk_ids, topk_weights);
+        output2_scales_scalar, per_token_scales, gemm2_use_per_token_scaling, topk_ids,
+        topk_weights);
     launcher->init(std::move(args), curr_tile_N, routing_method_type, /*use_shuffled_weight=*/true,
                    /*weight_layout=*/0, static_cast<ActivationType>(act_type), mDtypeAct,
                    mDtypeWeights, static_cast<int64_t>(gemm1_bias_type_enum), norm_topk_prob);
@@ -7127,7 +7142,8 @@ int64_t trtllm_fp4_moe_default_tile_n(int64_t const dtype_act_, int64_t const dt
                                       int64_t const hidden_size, int64_t const hidden_size_output,
                                       int64_t const intermediate_size,
                                       int64_t const num_local_experts, int64_t const act_type,
-                                      bool const use_per_token_scaling) {
+                                      bool const use_per_token_scaling,
+                                      bool const gemm2_use_per_token_scaling) {
   using RunnerType = tensorrt_llm::kernels::trtllmgen_moe::MoE::Runner;
   auto const dtype_act = static_cast<btg::Dtype>(dtype_act_);
   auto const dtype_weights = static_cast<btg::Dtype>(dtype_weights_);
@@ -7144,13 +7160,20 @@ int64_t trtllm_fp4_moe_default_tile_n(int64_t const dtype_act_, int64_t const dt
   cudaGetDevice(&device);
   cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
   cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device);
-  static thread_local std::map<std::tuple<int64_t, int64_t, int64_t, int64_t, bool, int, int, int>,
-                               RunnerType>
+  static thread_local std::map<
+      std::tuple<int64_t, int64_t, int64_t, int64_t, bool, bool, int, int, int>, RunnerType>
       runners;
   for (int64_t const tile_N : tileFallbackOrder(
            selectDefaultTileN(tile_ns, num_tokens, top_k, num_local_experts), tiles)) {
-    std::tuple const key{dtype_act_, dtype_weights_, tile_N, act_type, use_per_token_scaling,
-                         major,      minor,          device};
+    std::tuple const key{dtype_act_,
+                         dtype_weights_,
+                         tile_N,
+                         act_type,
+                         use_per_token_scaling,
+                         gemm2_use_per_token_scaling,
+                         major,
+                         minor,
+                         device};
     auto it = runners.find(key);
     if (it == runners.end()) {
       // The runner prepare_moe_runner() builds for an FP4 launch (see getValidConfigs).
@@ -7158,8 +7181,7 @@ int64_t trtllm_fp4_moe_default_tile_n(int64_t const dtype_act_, int64_t const dt
                .try_emplace(key, dtype_act, dtype_weights, /*useDeepSeekFp8=*/false,
                             static_cast<int32_t>(tile_N), static_cast<ActivationType>(act_type),
                             /*useShuffledMatrix=*/true, batchedGemm::gemm::MatrixLayout::MajorK,
-                            bias_type, use_per_token_scaling,
-                            use_per_token_scaling && dtype_act == btg::Dtype::E2m1)
+                            bias_type, use_per_token_scaling, gemm2_use_per_token_scaling)
                .first;
     }
     try {
@@ -7179,6 +7201,7 @@ Array<Array<int64_t>> trtllm_get_valid_moe_configs(
     int64_t const hidden_size_output, int64_t const intermediate_size,
     int64_t const num_local_experts, int64_t const num_experts, int64_t const act_type,
     bool const use_shuffled_weight, int64_t const weight_layout, bool const use_per_token_scaling,
+    bool const gemm2_use_per_token_scaling,
     int64_t const num_tokens, bool has_gemm1_lora_delta) {
   auto activation_type = validateAndCastActivationType(act_type);
   auto dtype_act = static_cast<btg::Dtype>(dtype_act_);
@@ -7241,10 +7264,10 @@ Array<Array<int64_t>> trtllm_get_valid_moe_configs(
         use_per_token_scaling);
   } else if (dtype_weights == btg::Dtype::E2m1 || dtype_weights == btg::Dtype::MxE2m1) {
     // FP4 block scale
-    return FP4BlockScaleLauncher::getValidConfigs(top_k, hidden_size, hidden_size_output,
-                                                  intermediate_size, num_local_experts, num_experts,
-                                                  num_tokens, act_type, dtype_act, dtype_weights,
-                                                  use_per_token_scaling, gemm1_bias_type_enum);
+    return FP4BlockScaleLauncher::getValidConfigs(
+        top_k, hidden_size, hidden_size_output, intermediate_size, num_local_experts, num_experts,
+        num_tokens, act_type, dtype_act, dtype_weights, use_per_token_scaling,
+        gemm2_use_per_token_scaling, gemm1_bias_type_enum);
   }
 
   TVM_FFI_LOG_AND_THROW(NotImplementedError)
@@ -7279,12 +7302,14 @@ Array<Array<int64_t>> trtllm_get_valid_moe_factorizations(
     int64_t const hidden_size_output, int64_t const intermediate_size,
     int64_t const num_local_experts, int64_t const num_experts, int64_t const act_type,
     bool const use_shuffled_weight, int64_t const weight_layout, bool const use_per_token_scaling,
+    bool const gemm2_use_per_token_scaling,
     int64_t const num_tokens, bool has_gemm1_lora_delta) {
   // Start from complete valid tactics so every factorized coordinate remains executable.
   auto const completeTactics = trtllm_get_valid_moe_configs(
       dtype_act_, dtype_weights_, fp8_quantization_type, top_k, hidden_size, hidden_size_output,
       intermediate_size, num_local_experts, num_experts, act_type, use_shuffled_weight,
-      weight_layout, use_per_token_scaling, num_tokens, has_gemm1_lora_delta);
+      weight_layout, use_per_token_scaling, gemm2_use_per_token_scaling, num_tokens,
+      has_gemm1_lora_delta);
   auto const dtypeAct = static_cast<btg::Dtype>(dtype_act_);
   auto const dtypeWeights = static_cast<btg::Dtype>(dtype_weights_);
   auto const activationType = validateAndCastActivationType(act_type);
@@ -7296,8 +7321,7 @@ Array<Array<int64_t>> trtllm_get_valid_moe_factorizations(
       fp8_quantization_type == Fp8QuantizationType::PerChannelFp8 && dtypeAct == btg::Dtype::E4m3 &&
       dtypeWeights == btg::Dtype::E4m3;
   bool const usePerTokenScalingGemm1 = use_per_token_scaling || useFp8PerChannelScaling;
-  bool const usePerTokenScalingGemm2 =
-      (use_per_token_scaling && dtypeAct == btg::Dtype::E2m1) || useFp8PerChannelScaling;
+  bool const usePerTokenScalingGemm2 = gemm2_use_per_token_scaling || useFp8PerChannelScaling;
   bool const useWeightsOnlyConstructor = dtypeAct == btg::Dtype::E4m3 &&
                                          dtypeWeights == btg::Dtype::E4m3 && useDeepSeekFp8 &&
                                          gemm1BiasType == batchedGemm::gemm::BiasType::None;

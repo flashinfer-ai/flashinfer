@@ -332,6 +332,7 @@ def _enumerate_valid_tactics(
     num_experts: int,
     num_tokens: int,
     use_per_token_scaling: bool = False,
+    gemm2_use_per_token_scaling: bool | None = None,
     activation_type: ActivationType = ActivationType.Swiglu,
     global_num_experts: int | None = None,
     has_gemm1_lora_delta: bool = False,
@@ -344,6 +345,10 @@ def _enumerate_valid_tactics(
     from flashinfer.tllm_enums import Fp8QuantizationType
 
     cfg = _quant_mode_config(quant_mode)
+    if gemm2_use_per_token_scaling is None:
+        gemm2_use_per_token_scaling = (
+            use_per_token_scaling and cfg["dtype_act"] == DtypeTrtllmGen.E2m1
+        )
     query = (
         moe_op.trtllm_get_valid_moe_factorizations
         if factorized
@@ -364,6 +369,7 @@ def _enumerate_valid_tactics(
             True,  # use_shuffled_weight
             WeightLayout.MajorK.value,
             use_per_token_scaling,
+            gemm2_use_per_token_scaling,
             num_tokens,
             has_gemm1_lora_delta,
         )
@@ -1041,6 +1047,7 @@ def _enumerate_fp8_valid_tactics(
             cfg["use_shuffled_weight"],
             cfg["weight_layout"],
             False,  # use_per_token_scaling
+            False,  # gemm2_use_per_token_scaling
             num_tokens,
             False,  # has_gemm1_lora_delta
         )
@@ -1459,6 +1466,7 @@ def test_skip_quirks_keeps_tile64_tactics_available(
             True,  # use_shuffled_weight
             WeightLayout.MajorK.value,
             False,  # use_per_token_scaling
+            False,  # gemm2_use_per_token_scaling
             512,  # num_tokens -> ~128 tokens/expert, covers tile 64
             False,  # has_gemm1_lora_delta
         )
