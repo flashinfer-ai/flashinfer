@@ -458,6 +458,7 @@ def test_nvfp4_per_token_all_tactics_are_correct(
                     weights_use_4over6=True,
                     activation_type=activation_type,
                     zero_rows=False,
+                    gemm2_use_per_token_scaling=True,
                 )
         except Exception as err:
             raise AssertionError(
@@ -465,6 +466,29 @@ def test_nvfp4_per_token_all_tactics_are_correct(
                 f"for {activation_type.name}"
             ) from err
         torch.cuda.empty_cache()
+
+
+def test_nvfp4_static_gemm2_has_valid_tactics():
+    """Per-token FC1 with static-scale FC2 must select the BF16 staging path."""
+    if get_compute_capability(torch.device(device="cuda"))[0] not in [10]:
+        pytest.skip("Only work on SM100 / SM103.")
+
+    moe_op = gen_trtllm_gen_fused_moe_sm100_module(
+        enable_rubin=get_compute_capability(torch.device(device="cuda")) == (10, 7)
+    ).build_and_load()
+    valid_tactics = _enumerate_valid_tactics(
+        moe_op,
+        "NvFP4xNvFP4",
+        top_k=8,
+        hidden_size=2048,
+        intermediate_size=768,
+        num_experts=128,
+        num_tokens=4096,
+        use_per_token_scaling=True,
+        gemm2_use_per_token_scaling=False,
+        activation_type=ActivationType.Relu2,
+    )
+    assert valid_tactics
 
 
 def test_nvfp4_per_tensor_small_shape_all_tactics_are_correct():
