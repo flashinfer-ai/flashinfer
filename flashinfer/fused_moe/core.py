@@ -3482,6 +3482,7 @@ def _build_trtllm_moe_namespace(module):
         valid_hidden_size: Optional[int] = None,
         valid_intermediate_size: Optional[int] = None,
         workspace_buffer: Optional[torch.Tensor] = None,
+        num_active_tokens: Optional[torch.Tensor] = None,
     ) -> List[torch.Tensor]:
         # Determine routing mode: compute from logits or use pre-computed
         if routing_logits is None:
@@ -3517,10 +3518,15 @@ def _build_trtllm_moe_namespace(module):
                 num_tokens, output_width, do_finalize, hidden_states.device
             )
         elif do_finalize:
+            # bf16 is the kernel's native output; fp32 is converted on the finalize store.
+            if output.dtype not in (torch.bfloat16, torch.float32):
+                raise ValueError(
+                    f"output must be bfloat16 or float32, got {output.dtype}"
+                )
             check_shape_dtype_device(
                 output,
                 None,
-                torch.bfloat16,
+                output.dtype,
                 hidden_states.device,
                 "output",
             )
@@ -3644,6 +3650,7 @@ def _build_trtllm_moe_namespace(module):
             "routing_replay_out": routing_replay_out,
             "valid_hidden_size": valid_hidden_size,
             "valid_intermediate_size": valid_intermediate_size,
+            "num_active_tokens": num_active_tokens,
         }
         _, tactic = tuner.choose_one(
             "flashinfer::trtllm_fp8_block_scale_moe",
@@ -3702,6 +3709,7 @@ def _build_trtllm_moe_namespace(module):
                 valid_intermediate_size,
                 workspace_buffer,
                 False,  # query_workspace_size
+                num_active_tokens,
             )
             # Reconstruct the public result without exposing dtype-specific body workspaces.
             return _unpack_trtllm_moe_output(
@@ -3805,9 +3813,10 @@ def _build_trtllm_moe_namespace(module):
         valid_hidden_size: Optional[int] = None,
         valid_intermediate_size: Optional[int] = None,
         workspace_buffer: Optional[torch.Tensor] = None,
+        num_active_tokens: Optional[torch.Tensor] = None,
     ) -> List[torch.Tensor]:
         # Acknowledge mutation-only and fallback-only controls without executing the native op.
-        _ = routing_replay_out, valid_intermediate_size
+        _ = routing_replay_out, valid_intermediate_size, num_active_tokens
         # GEMM2 computes roundUp(valid_hidden_size, 128) columns, but finalize hands
         # back only the leading valid_hidden_size of them -- mirror the eager op so
         # torch.compile sees the same output shape.
@@ -6756,6 +6765,7 @@ def trtllm_fp8_block_scale_moe(
     gemm1_bias: Optional[torch.Tensor] = None,
     gemm2_bias: Optional[torch.Tensor] = None,
     workspace_buffer: Optional[torch.Tensor] = None,
+    num_active_tokens: Optional[torch.Tensor] = None,
 ) -> Union[List[torch.Tensor], torch.Tensor]:
     r"""FP8 block-scaled MoE operation.
 
@@ -6956,6 +6966,15 @@ def trtllm_fp8_block_scale_moe(
         ``gemm1_lora_delta``. Autotuning profiles from the same buffer;
         scratch that does not fit (a larger token count) is allocated per call.
         Default ``None`` (allocate per call).
+    num_active_tokens : Optional[torch.Tensor]
+        Device int32 scalar: the number of leading rows of ``hidden_states`` that hold
+        tokens. The routing, activation and finalize kernels skip the rows at or beyond it
+        (their routing ids may be stale) and leave them untouched in ``output``, and the
+        finalize runs a persistent grid sized by the SM count. Use it when a CUDA graph is
+        captured over a fixed-size buffer whose live prefix changes from step to step.
+        ``None`` treats every row as live. Pass a ``float32`` ``output`` to have the
+        finalize write fp32 directly.
+
     Returns
     -------
     torch.Tensor or List[torch.Tensor]
@@ -7022,6 +7041,7 @@ def trtllm_fp8_block_scale_moe(
         valid_hidden_size,
         valid_intermediate_size,
         workspace_buffer=workspace_buffer,
+        num_active_tokens=num_active_tokens,
     )
 
     if do_finalize:
@@ -7067,6 +7087,7 @@ def trtllm_fp8_block_scale_routed_moe(
     valid_hidden_size: Optional[int] = None,
     valid_intermediate_size: Optional[int] = None,
     workspace_buffer: Optional[torch.Tensor] = None,
+    num_active_tokens: Optional[torch.Tensor] = None,
 ) -> Union[List[torch.Tensor], torch.Tensor]:
     r"""Pre-routed FP8 block-scaled MoE operation.
 
@@ -7257,6 +7278,15 @@ def trtllm_fp8_block_scale_routed_moe(
         ``gemm1_lora_delta``. Autotuning profiles from the same buffer;
         scratch that does not fit (a larger token count) is allocated per call.
         Default ``None`` (allocate per call).
+    num_active_tokens : Optional[torch.Tensor]
+        Device int32 scalar: the number of leading rows of ``hidden_states`` that hold
+        tokens. The routing, activation and finalize kernels skip the rows at or beyond it
+        (their routing ids may be stale) and leave them untouched in ``output``, and the
+        finalize runs a persistent grid sized by the SM count. Use it when a CUDA graph is
+        captured over a fixed-size buffer whose live prefix changes from step to step.
+        ``None`` treats every row as live. Pass a ``float32`` ``output`` to have the
+        finalize write fp32 directly.
+
     Returns
     -------
     torch.Tensor or List[torch.Tensor]
@@ -7313,6 +7343,7 @@ def trtllm_fp8_block_scale_routed_moe(
         valid_hidden_size,
         valid_intermediate_size,
         workspace_buffer=workspace_buffer,
+        num_active_tokens=num_active_tokens,
     )
 
     if do_finalize and gemm1_lora_delta is None:
@@ -9088,10 +9119,12 @@ def _trtllm_fused_moe_workspace_size_impl(
         )  # fmt: skip
     # Every entry point ends with (workspace_buffer, query_workspace_size); the FP4
     # entry additionally takes the 4over6 recipe code, the (empty) localization
-    # arguments and fc2_input_out.
+    # arguments and fc2_input_out, the FP8 block-scale entry num_active_tokens.
     tail: Tuple[Any, ...] = (
         (NVFP4_4OVER6_CODE_FROM_ENV, [], [], 0, [])
         if fn is moe_op.trtllm_fp4_block_scale_moe
+        else (None,)
+        if fn is moe_op.trtllm_fp8_block_scale_moe
         else ()
     )
     result = fn(*args, None, True, *tail)

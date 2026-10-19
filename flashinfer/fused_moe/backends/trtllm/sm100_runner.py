@@ -505,6 +505,7 @@ class MoERunner(TunableRunner):
                     kwargs.get("valid_intermediate_size"),
                     workspace_buffer,
                     False,  # query_workspace_size
+                    kwargs.get("num_active_tokens"),
                 )
             elif self.fp8_quantization_type == Fp8QuantizationType.PerChannelFp8:
                 result = self.moe_op.trtllm_fp8_per_channel_scale_moe(

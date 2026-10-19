@@ -107,7 +107,7 @@ __global__ void activationKernel(KernelParams params) {
   }
 #endif
 
-  for (int tokenIdx = blockIdx.z; tokenIdx < params.numTokens; tokenIdx += gridDim.z) {
+  for (int tokenIdx = blockIdx.z; tokenIdx < activeTokenCount(params); tokenIdx += gridDim.z) {
     // Look over experts per token
     for (int k = blockIdx.y; k < params.topK; k += gridDim.y) {
       int const expandedIdx = tokenIdx * params.topK + k;
@@ -271,7 +271,7 @@ __global__ void activationDeepSeekKernel(KernelParams params) {
 
   // Loop over tokens
   for (int k = blockIdx.z; k < params.topK; k += gridDim.z) {
-    for (int tokenCtaIdx = blockIdx.y * NumTokensPerCta; tokenCtaIdx < params.numTokens;
+    for (int tokenCtaIdx = blockIdx.y * NumTokensPerCta; tokenCtaIdx < activeTokenCount(params);
          tokenCtaIdx += gridDim.y * NumTokensPerCta) {
       for (int hiddenIdx = threadIdx.x + blockDim.x * blockIdx.x; hiddenIdx < params.innerDim / 2;
            hiddenIdx += blockDim.x * gridDim.x) {
@@ -291,7 +291,7 @@ __global__ void activationDeepSeekKernel(KernelParams params) {
 #pragma unroll
         for (int tokenInCtaIdx = 0; tokenInCtaIdx < NumTokensPerCta; tokenInCtaIdx++) {
           int const tokenIdx = tokenCtaIdx + tokenInCtaIdx;
-          if (tokenIdx >= params.numTokens) {
+          if (tokenIdx >= activeTokenCount(params)) {
             break;
           }
 
@@ -343,7 +343,7 @@ __global__ void activationDeepSeekKernel(KernelParams params) {
           for (int tokenInCtaIdx = 0; tokenInCtaIdx < NumTokensPerCta; tokenInCtaIdx++) {
             if (threadIdx.x == 0) {
               auto const tokenIdx = tokenCtaIdx + tokenInCtaIdx;
-              if (tokenIdx >= params.numTokens) {
+              if (tokenIdx >= activeTokenCount(params)) {
                 break;
               }
               int const permutedIdx = permutedIdxArr[tokenInCtaIdx];
@@ -365,7 +365,7 @@ __global__ void activationDeepSeekKernel(KernelParams params) {
 #pragma unroll
           for (int tokenInCtaIdx = 0; tokenInCtaIdx < NumTokensPerCta; tokenInCtaIdx++) {
             auto const tokenIdx = tokenCtaIdx + tokenInCtaIdx;
-            if (tokenIdx >= params.numTokens) {
+            if (tokenIdx >= activeTokenCount(params)) {
               break;
             }
             int const permutedIdx = permutedIdxArr[tokenInCtaIdx];
@@ -395,7 +395,7 @@ __global__ void activationDeepSeekKernel(KernelParams params) {
 #pragma unroll
           for (int tokenInCtaIdx = 0; tokenInCtaIdx < NumTokensPerCta; tokenInCtaIdx++) {
             auto const tokenIdx = tokenCtaIdx + tokenInCtaIdx;
-            if (tokenIdx >= params.numTokens) {
+            if (tokenIdx >= activeTokenCount(params)) {
               break;
             }
             int const permutedIdx = permutedIdxArr[tokenInCtaIdx];
@@ -712,7 +712,7 @@ __device__ __forceinline__ void activationDeepSeekPersistent(KernelParams const&
   map.shift = (map.numBlocks & (map.numBlocks - 1)) == 0 ? __ffs(map.numBlocks) - 1 : -1;
   // The live padded row count: a routing output, read before the wait (see the kernel comment).
   int const P = params.totalNumPaddedTokens[0];
-  int const pairs = params.numTokens * params.topK;
+  int const pairs = activeTokenCount(params) * params.topK;
   bool const pairsList = P > pairs;
   int const numPieces = (pairsList ? pairs : P) * map.numBlocks;
   // A 32-wide piece is a quarter of a 128-wide one: the same capacity holds four times as many.
@@ -1118,6 +1118,7 @@ __device__ __forceinline__ bool writesTokenRow(KernelParams const& params, int64
 template <typename KernelParams>
 __global__ void finalizeKernel(KernelParams params) {
   using Type = typename KernelParams::Type;
+  using TypeOut = typename KernelParams::TypeOut;
   using TypeExpW = typename KernelParams::TypeExpW;
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -1127,7 +1128,7 @@ __global__ void finalizeKernel(KernelParams params) {
   }
 #endif
 
-  for (int tokenIdx = blockIdx.y; tokenIdx < params.numTokens; tokenIdx += gridDim.y) {
+  for (int tokenIdx = blockIdx.y; tokenIdx < activeTokenCount(params); tokenIdx += gridDim.y) {
     if (!writesTokenRow(params, tokenIdx)) {
       continue;
     }
@@ -1172,7 +1173,7 @@ __global__ void finalizeKernel(KernelParams params) {
       }
 
       params.outPtr[static_cast<int64_t>(tokenIdx) * params.hiddenDim + hiddenIdx] =
-          static_cast<Type>(data);
+          static_cast<TypeOut>(data);
     }
   }
 }
@@ -1302,6 +1303,7 @@ struct FinalizeTraits<4, TypeExpW_> {
 template <typename KernelParams>
 __global__ void finalizeKernelVecLoad(KernelParams params) {
   using Type = typename KernelParams::Type;
+  using TypeOut = typename KernelParams::TypeOut;
   using TypeExpW = typename KernelParams::TypeExpW;
   int constexpr TopKUnrollFactor = KernelParams::TopKUnrollFactor;
 
@@ -1321,10 +1323,9 @@ __global__ void finalizeKernelVecLoad(KernelParams params) {
   // Load 128-bits per thread, according to the smallest data type we read/write
   constexpr int64_t FINALIZE_ELEM_PER_THREAD = 128 / cutlass::sizeof_bits<Type>::value;
   using InputElem = cutlass::Array<Type, FINALIZE_ELEM_PER_THREAD>;
-  using OutputElem = cutlass::Array<Type, FINALIZE_ELEM_PER_THREAD>;
+  using OutputElem = cutlass::Array<TypeOut, FINALIZE_ELEM_PER_THREAD>;
   using ComputeElem = cutlass::Array<float, FINALIZE_ELEM_PER_THREAD>;
 
-  int64_t const tokenIdx = blockIdx.x;
   int64_t const startOffset = threadIdx.x;
   int64_t const stride = FINALIZE_THREADS_PER_BLOCK;
   int64_t const numElemsInPaddedCol = params.hiddenDimPadded / FINALIZE_ELEM_PER_THREAD;
@@ -1334,92 +1335,98 @@ __global__ void finalizeKernelVecLoad(KernelParams params) {
   __shared__ ScalePackedType scaleArrSmem[MaxTopK / TopKUnrollFactor];
   __shared__ IdxPackedType permutedIdxArrSmem[MaxTopK / TopKUnrollFactor];
 
+  auto const* inElemPtr = reinterpret_cast<InputElem const*>(params.inPtr);
+  auto const* inElemPtr2 = reinterpret_cast<InputElem const*>(params.inPtr2);
+
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   // Wait on the primary kernel before reading anything another kernel wrote, including the
-  // routing outputs below. Under PDL this kernel can start before routing has finished: only
-  // this wait guarantees that their writes are visible.
+  // routing outputs and the device token count below. Under PDL this kernel can start before
+  // routing has finished: only this wait guarantees that their writes are visible.
   if constexpr (KernelParams::UsePdl) {
     cudaGridDependencySynchronize();
   }
 #endif
 
-  bool hasLocalExpert = false;
-  for (int kChunkIdx = threadIdx.x; kChunkIdx < params.topK / TopKUnrollFactor;
-       kChunkIdx += blockDim.x) {
-    int const expandedIdx = tokenIdx * params.topK + kChunkIdx * TopKUnrollFactor;
-    auto permutedIdxPacked = reinterpret_cast<IdxPackedType const*>(
-        params.expandedIdxToPermutedIdx)[expandedIdx / TopKUnrollFactor];
-    auto scalePacked = useScale ? reinterpret_cast<ScalePackedType const*>(
-                                      params.expertWeightsPtr)[expandedIdx / TopKUnrollFactor]
-                                : ScalePackedType{TypeExpW(1.f)};
+  // One block per live token per iteration; the launcher sizes the grid by the SM count when a
+  // device token count is given, so no block is spent on the rows past it.
+  int64_t const numLiveTokens = activeTokenCount(params);
+  for (int64_t tokenIdx = blockIdx.x; tokenIdx < numLiveTokens; tokenIdx += gridDim.x) {
+    bool hasLocalExpert = false;
+    for (int kChunkIdx = threadIdx.x; kChunkIdx < params.topK / TopKUnrollFactor;
+         kChunkIdx += blockDim.x) {
+      int const expandedIdx = tokenIdx * params.topK + kChunkIdx * TopKUnrollFactor;
+      auto permutedIdxPacked = reinterpret_cast<IdxPackedType const*>(
+          params.expandedIdxToPermutedIdx)[expandedIdx / TopKUnrollFactor];
+      auto scalePacked = useScale ? reinterpret_cast<ScalePackedType const*>(
+                                        params.expertWeightsPtr)[expandedIdx / TopKUnrollFactor]
+                                  : ScalePackedType{TypeExpW(1.f)};
 
-    scaleArrSmem[kChunkIdx] = scalePacked;
-    permutedIdxArrSmem[kChunkIdx] = permutedIdxPacked;
-    auto const permutedIdxArr = *reinterpret_cast<IdxArrayType const*>(&permutedIdxPacked);
-#pragma unroll
-    for (int ki = 0; ki < TopKUnrollFactor; ++ki) {
-      hasLocalExpert = hasLocalExpert || permutedIdxArr[ki] != -1;
-    }
-  }
-  // writesTokenRow from the expanded indices read above, each thread holding some of the chunks.
-  bool const writeRow = params.zeroRowsWithoutLocalExpert || __syncthreads_or(hasLocalExpert);
-
-  int64_t const offset = static_cast<int64_t>(tokenIdx) * params.hiddenDim;
-  Type* outputPtr = params.outPtr + offset;
-  auto* outElemPtr = reinterpret_cast<OutputElem*>(outputPtr);
-  auto const* inElemPtr = reinterpret_cast<InputElem const*>(params.inPtr);
-
-  if (!writeRow) {
-    return;
-  }
-  __syncthreads();
-
-  auto const* inElemPtr2 = reinterpret_cast<InputElem const*>(params.inPtr2);
-  for (int elemIndex = startOffset; elemIndex < numElemsInCol; elemIndex += stride) {
-    ComputeElem threadOutput;
-    threadOutput.fill(0);
-    for (int kChunkIdx = 0; kChunkIdx < params.topK / TopKUnrollFactor; kChunkIdx++) {
-      auto permutedIdxArr = *reinterpret_cast<IdxArrayType const*>(&permutedIdxArrSmem[kChunkIdx]);
-      InputElem inputElemArr[TopKUnrollFactor];
-      InputElem inputElemArr2[TopKUnrollFactor];
+      scaleArrSmem[kChunkIdx] = scalePacked;
+      permutedIdxArrSmem[kChunkIdx] = permutedIdxPacked;
+      auto const permutedIdxArr = *reinterpret_cast<IdxArrayType const*>(&permutedIdxPacked);
 #pragma unroll
       for (int ki = 0; ki < TopKUnrollFactor; ++ki) {
-        auto const permutedIdx = permutedIdxArr[ki];
-        if (permutedIdx == -1) {
-          continue;
-        }
-
-        auto const* inputPermutedPtr = inElemPtr + permutedIdx * numElemsInPaddedCol;
-        float4 input =
-            vectorizedLoadPtx(reinterpret_cast<float4 const*>(&inputPermutedPtr[elemIndex]));
-        inputElemArr[ki] = *reinterpret_cast<InputElem const*>(&input);
-        if constexpr (KernelParams::UseSecondInput) {
-          auto const* inputPermutedPtr2 = inElemPtr2 + permutedIdx * numElemsInPaddedCol;
-          float4 input2 =
-              vectorizedLoadPtx(reinterpret_cast<float4 const*>(&inputPermutedPtr2[elemIndex]));
-          inputElemArr2[ki] = *reinterpret_cast<InputElem const*>(&input2);
-        }
-      }
-      auto scaleArr = *reinterpret_cast<ScaleArrayType const*>(&scaleArrSmem[kChunkIdx]);
-      auto const scaleFloatArr =
-          arrayConvert<ScaleArrayType, cutlass::Array<float, TopKUnrollFactor>>(scaleArr);
-
-#pragma unroll
-      for (int ki = 0; ki < TopKUnrollFactor; ++ki) {
-        auto const permutedIdx = permutedIdxArr[ki];
-        if (permutedIdx == -1) {
-          continue;
-        }
-        auto scale = useScale ? scaleFloatArr[ki] : 1.0f;
-        ComputeElem expertResult = arrayConvert<InputElem, ComputeElem>(inputElemArr[ki]);
-        if constexpr (KernelParams::UseSecondInput) {
-          expertResult = expertResult + arrayConvert<InputElem, ComputeElem>(inputElemArr2[ki]);
-        }
-        threadOutput = threadOutput + scale * expertResult;
+        hasLocalExpert = hasLocalExpert || permutedIdxArr[ki] != -1;
       }
     }
-    OutputElem outputElem = arrayConvert<ComputeElem, OutputElem>(threadOutput);
-    outElemPtr[elemIndex] = outputElem;
+    // writesTokenRow from the expanded indices read above, each thread holding some of the
+    // chunks. The decision is block-uniform, so a skipped token moves every thread on together.
+    bool const writeRow = params.zeroRowsWithoutLocalExpert || __syncthreads_or(hasLocalExpert);
+    if (!writeRow) {
+      continue;
+    }
+    __syncthreads();
+
+    auto* outElemPtr = reinterpret_cast<OutputElem*>(params.outPtr + tokenIdx * params.hiddenDim);
+    for (int elemIndex = startOffset; elemIndex < numElemsInCol; elemIndex += stride) {
+      ComputeElem threadOutput;
+      threadOutput.fill(0);
+      for (int kChunkIdx = 0; kChunkIdx < params.topK / TopKUnrollFactor; kChunkIdx++) {
+        auto permutedIdxArr =
+            *reinterpret_cast<IdxArrayType const*>(&permutedIdxArrSmem[kChunkIdx]);
+        InputElem inputElemArr[TopKUnrollFactor];
+        InputElem inputElemArr2[TopKUnrollFactor];
+#pragma unroll
+        for (int ki = 0; ki < TopKUnrollFactor; ++ki) {
+          auto const permutedIdx = permutedIdxArr[ki];
+          if (permutedIdx == -1) {
+            continue;
+          }
+
+          auto const* inputPermutedPtr = inElemPtr + permutedIdx * numElemsInPaddedCol;
+          float4 input =
+              vectorizedLoadPtx(reinterpret_cast<float4 const*>(&inputPermutedPtr[elemIndex]));
+          inputElemArr[ki] = *reinterpret_cast<InputElem const*>(&input);
+          if constexpr (KernelParams::UseSecondInput) {
+            auto const* inputPermutedPtr2 = inElemPtr2 + permutedIdx * numElemsInPaddedCol;
+            float4 input2 =
+                vectorizedLoadPtx(reinterpret_cast<float4 const*>(&inputPermutedPtr2[elemIndex]));
+            inputElemArr2[ki] = *reinterpret_cast<InputElem const*>(&input2);
+          }
+        }
+        auto scaleArr = *reinterpret_cast<ScaleArrayType const*>(&scaleArrSmem[kChunkIdx]);
+        auto const scaleFloatArr =
+            arrayConvert<ScaleArrayType, cutlass::Array<float, TopKUnrollFactor>>(scaleArr);
+
+#pragma unroll
+        for (int ki = 0; ki < TopKUnrollFactor; ++ki) {
+          auto const permutedIdx = permutedIdxArr[ki];
+          if (permutedIdx == -1) {
+            continue;
+          }
+          auto scale = useScale ? scaleFloatArr[ki] : 1.0f;
+          ComputeElem expertResult = arrayConvert<InputElem, ComputeElem>(inputElemArr[ki]);
+          if constexpr (KernelParams::UseSecondInput) {
+            expertResult = expertResult + arrayConvert<InputElem, ComputeElem>(inputElemArr2[ki]);
+          }
+          threadOutput = threadOutput + scale * expertResult;
+        }
+      }
+      OutputElem outputElem = arrayConvert<ComputeElem, OutputElem>(threadOutput);
+      outElemPtr[elemIndex] = outputElem;
+    }
+    // The next token refills the shared index / scale arrays.
+    __syncthreads();
   }
 }
 
@@ -1443,25 +1450,18 @@ constexpr int64_t FINALIZE_TOKEN_SPREAD_STRIDE = 1000003;
 template <typename KernelParams, bool SingleExpertTokensDone>
 __device__ __forceinline__ void finalizeWarpPerToken(KernelParams const& params) {
   using Type = typename KernelParams::Type;
+  using TypeOut = typename KernelParams::TypeOut;
   using TypeExpW = typename KernelParams::TypeExpW;
   constexpr int ElemPerVec = 128 / cutlass::sizeof_bits<Type>::value;
   using VecElem = cutlass::Array<Type, ElemPerVec>;
+  using OutVecElem = cutlass::Array<TypeOut, ElemPerVec>;
   using ComputeElem = cutlass::Array<float, ElemPerVec>;
   constexpr int WarpsPerBlock = FINALIZE_WARP_THREADS / 32;
   constexpr unsigned FullMask = 0xffffffffu;
 
   int const lane = threadIdx.x % 32;
-  int64_t tokenIdx = static_cast<int64_t>(blockIdx.x) * WarpsPerBlock + threadIdx.x / 32;
-  if (tokenIdx >= params.numTokens) {
-    return;
-  }
-  if constexpr (SingleExpertTokensDone) {
-    // The tokens left are typically consecutive (rows without a local expert are packed at the
-    // end of each source rank's block); a stride coprime to numTokens spreads them over the CTAs.
-    if (params.numTokens % FINALIZE_TOKEN_SPREAD_STRIDE != 0) {
-      tokenIdx = tokenIdx * FINALIZE_TOKEN_SPREAD_STRIDE % params.numTokens;
-    }
-  }
+  int64_t const firstToken = static_cast<int64_t>(blockIdx.x) * WarpsPerBlock + threadIdx.x / 32;
+  int64_t const numWarps = static_cast<int64_t>(gridDim.x) * WarpsPerBlock;
   int64_t const numVecs = params.hiddenDim / ElemPerVec;
   int64_t const numVecsPadded = params.hiddenDimPadded / ElemPerVec;
   int64_t const vecsPerStep = 32 * FINALIZE_WARP_VECS;
@@ -1472,70 +1472,86 @@ __device__ __forceinline__ void finalizeWarpPerToken(KernelParams const& params)
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   // Wait on the primary kernel before reading anything another kernel wrote, including the
-  // permutation and expert weights below.
+  // permutation, the expert weights and the device token count below.
   if constexpr (KernelParams::UsePdl) {
     cudaGridDependencySynchronize();
   }
 #endif
 
-  int permutedIdx = -1;
-  float scale = 0.f;
-  if (lane < params.topK) {
-    int64_t const expandedIdx = tokenIdx * params.topK + lane;
-    permutedIdx = params.expandedIdxToPermutedIdx[expandedIdx];
-    scale = params.expertWeightsPtr != nullptr
-                ? static_cast<float>(params.expertWeightsPtr[expandedIdx])
-                : 1.f;
-  }
-  unsigned const localMask = __ballot_sync(FullMask, permutedIdx != -1);
-  auto* outVecPtr = reinterpret_cast<VecElem*>(params.outPtr + tokenIdx * params.hiddenDim);
-  if constexpr (SingleExpertTokensDone) {
-    int const numLocal = __popc(localMask);
-    if (numLocal == 0 && params.zeroRowsWithoutLocalExpert) {
-      VecElem zero;
-      zero.fill(Type(0.f));
-      for (int64_t vec = vecBegin + lane; vec < vecEnd; vec += 32) {
-        outVecPtr[vec] = zero;
+  // One warp per live token per iteration. Without a device token count the launcher provides a
+  // warp per token and the loop runs once; with one it sizes the grid by the SM count and the
+  // warps stride over the live tokens, so no warp is spent on the rows past the count.
+  int64_t const numLiveTokens = activeTokenCount(params);
+  for (int64_t tokenSlot = firstToken; tokenSlot < numLiveTokens; tokenSlot += numWarps) {
+    int64_t tokenIdx = tokenSlot;
+    if constexpr (SingleExpertTokensDone) {
+      // The tokens left are typically consecutive (rows without a local expert are packed at the
+      // end of each source rank's block); a stride coprime to the live token count spreads them
+      // over the CTAs.
+      if (numLiveTokens % FINALIZE_TOKEN_SPREAD_STRIDE != 0) {
+        tokenIdx = tokenSlot * FINALIZE_TOKEN_SPREAD_STRIDE % numLiveTokens;
       }
     }
-    if (numLocal <= 1) {
-      return;
-    }
-  }
 
-  // Warp-uniform bound: every lane takes part in the shuffles below, and the lanes past the end of
-  // the slice skip their loads and stores.
-  for (int64_t stepBegin = vecBegin; stepBegin < vecEnd; stepBegin += vecsPerStep) {
-    int64_t const vecBase = stepBegin + lane;
-    ComputeElem acc[FINALIZE_WARP_VECS];
-#pragma unroll
-    for (int u = 0; u < FINALIZE_WARP_VECS; ++u) {
-      acc[u].fill(0.f);
+    int permutedIdx = -1;
+    float scale = 0.f;
+    if (lane < params.topK) {
+      int64_t const expandedIdx = tokenIdx * params.topK + lane;
+      permutedIdx = params.expandedIdxToPermutedIdx[expandedIdx];
+      scale = params.expertWeightsPtr != nullptr
+                  ? static_cast<float>(params.expertWeightsPtr[expandedIdx])
+                  : 1.f;
     }
-    for (unsigned mask = localMask; mask != 0; mask &= mask - 1) {
-      int const k = __ffs(mask) - 1;
-      int64_t const row = __shfl_sync(FullMask, permutedIdx, k);
-      float const w = __shfl_sync(FullMask, scale, k);
-      auto const* inVecPtr = reinterpret_cast<float4 const*>(params.inPtr) + row * numVecsPadded;
-      VecElem in[FINALIZE_WARP_VECS];
+    unsigned const localMask = __ballot_sync(FullMask, permutedIdx != -1);
+    auto* outVecPtr = reinterpret_cast<OutVecElem*>(params.outPtr + tokenIdx * params.hiddenDim);
+    if constexpr (SingleExpertTokensDone) {
+      int const numLocal = __popc(localMask);
+      if (numLocal == 0 && params.zeroRowsWithoutLocalExpert) {
+        OutVecElem zero;
+        zero.fill(TypeOut(0.f));
+        for (int64_t vec = vecBegin + lane; vec < vecEnd; vec += 32) {
+          outVecPtr[vec] = zero;
+        }
+      }
+      if (numLocal <= 1) {
+        continue;
+      }
+    }
+
+    // Warp-uniform bound: every lane takes part in the shuffles below, and the lanes past the
+    // end of the slice skip their loads and stores.
+    for (int64_t stepBegin = vecBegin; stepBegin < vecEnd; stepBegin += vecsPerStep) {
+      int64_t const vecBase = stepBegin + lane;
+      ComputeElem acc[FINALIZE_WARP_VECS];
 #pragma unroll
       for (int u = 0; u < FINALIZE_WARP_VECS; ++u) {
-        if (vecBase + u * 32 < vecEnd) {
-          float4 const v = vectorizedLoadPtx(inVecPtr + vecBase + u * 32);
-          in[u] = *reinterpret_cast<VecElem const*>(&v);
+        acc[u].fill(0.f);
+      }
+      for (unsigned mask = localMask; mask != 0; mask &= mask - 1) {
+        int const k = __ffs(mask) - 1;
+        int64_t const row = __shfl_sync(FullMask, permutedIdx, k);
+        float const w = __shfl_sync(FullMask, scale, k);
+        auto const* inVecPtr = reinterpret_cast<float4 const*>(params.inPtr) + row * numVecsPadded;
+        VecElem in[FINALIZE_WARP_VECS];
+#pragma unroll
+        for (int u = 0; u < FINALIZE_WARP_VECS; ++u) {
+          if (vecBase + u * 32 < vecEnd) {
+            float4 const v = vectorizedLoadPtx(inVecPtr + vecBase + u * 32);
+            in[u] = *reinterpret_cast<VecElem const*>(&v);
+          }
+        }
+#pragma unroll
+        for (int u = 0; u < FINALIZE_WARP_VECS; ++u) {
+          if (vecBase + u * 32 < vecEnd) {
+            acc[u] = acc[u] + w * arrayConvert<VecElem, ComputeElem>(in[u]);
+          }
         }
       }
 #pragma unroll
       for (int u = 0; u < FINALIZE_WARP_VECS; ++u) {
-        if (vecBase + u * 32 < vecEnd) {
-          acc[u] = acc[u] + w * arrayConvert<VecElem, ComputeElem>(in[u]);
+        if (vecBase + u * 32 < vecEnd && (localMask != 0 || params.zeroRowsWithoutLocalExpert)) {
+          outVecPtr[vecBase + u * 32] = arrayConvert<ComputeElem, OutVecElem>(acc[u]);
         }
-      }
-    }
-#pragma unroll
-    for (int u = 0; u < FINALIZE_WARP_VECS; ++u) {
-      if (vecBase + u * 32 < vecEnd && (localMask != 0 || params.zeroRowsWithoutLocalExpert)) {
-        outVecPtr[vecBase + u * 32] = arrayConvert<ComputeElem, VecElem>(acc[u]);
       }
     }
   }
@@ -1572,9 +1588,11 @@ template <typename KernelParams>
 __global__ void __launch_bounds__(SMALL_BATCH_FINALIZE_THREADS)
     finalizeKernelSmallBatch(KernelParams params) {
   using Type = typename KernelParams::Type;
+  using TypeOut = typename KernelParams::TypeOut;
   using TypeExpW = typename KernelParams::TypeExpW;
   constexpr int ElemPerVec = 128 / cutlass::sizeof_bits<Type>::value;
   using VecElem = cutlass::Array<Type, ElemPerVec>;
+  using OutVecElem = cutlass::Array<TypeOut, ElemPerVec>;
   using ComputeElem = cutlass::Array<float, ElemPerVec>;
 
   __shared__ float partialSmem[SMALL_BATCH_FINALIZE_THREADS][ElemPerVec];
@@ -1603,6 +1621,11 @@ __global__ void __launch_bounds__(SMALL_BATCH_FINALIZE_THREADS)
     cudaGridDependencySynchronize();
   }
 #endif
+
+  // Rows at or beyond the device token count hold no token; tokenIdx is block-uniform.
+  if (tokenIdx >= activeTokenCount(params)) {
+    return;
+  }
 
   int permutedIdx[SMALL_BATCH_FINALIZE_MAX_LOADS];
   float scale[SMALL_BATCH_FINALIZE_MAX_LOADS];
@@ -1678,9 +1701,9 @@ __global__ void __launch_bounds__(SMALL_BATCH_FINALIZE_THREADS)
         acc[e] += partialSmem[g * blockDim.x + threadIdx.x][e];
       }
     }
-    reinterpret_cast<VecElem*>(params.outPtr +
-                               static_cast<int64_t>(tokenIdx) * params.hiddenDim)[vecIdx] =
-        arrayConvert<ComputeElem, VecElem>(acc);
+    reinterpret_cast<OutVecElem*>(params.outPtr +
+                                  static_cast<int64_t>(tokenIdx) * params.hiddenDim)[vecIdx] =
+        arrayConvert<ComputeElem, OutVecElem>(acc);
   }
 }
 
@@ -1779,6 +1802,7 @@ __global__ void __launch_bounds__(ORDERED_FINALIZE_THREADS)
 template <typename KernelParams>
 __global__ void finalizeDeepSeekKernel(KernelParams params) {
   using Type = typename KernelParams::Type;
+  using TypeOut = typename KernelParams::TypeOut;
   using BlockReduce = cub::BlockReduce<float, 128>;
 
   __shared__ float s_scaleOut;
@@ -1791,7 +1815,7 @@ __global__ void finalizeDeepSeekKernel(KernelParams params) {
   }
 #endif
 
-  for (int tokenIdx = blockIdx.y; tokenIdx < params.numTokens; tokenIdx += gridDim.y) {
+  for (int tokenIdx = blockIdx.y; tokenIdx < activeTokenCount(params); tokenIdx += gridDim.y) {
     if (!writesTokenRow(params, tokenIdx)) {
       continue;
     }
@@ -1838,17 +1862,35 @@ __global__ void finalizeDeepSeekKernel(KernelParams params) {
       float const scaleOut = s_scaleOut;
       __syncthreads();
       params.outPtr[static_cast<int64_t>(tokenIdx) * params.hiddenDim + hiddenIdx] =
-          (Type)(acc / scaleOut);
+          static_cast<TypeOut>(acc / scaleOut);
     }
   }
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
+// SM count of the current device, for the persistent grids used with a device token count.
+int finalizeNumSms() {
+  static int cache[64] = {};
+  int device = 0;
+  CHECK_CUDA_ERROR(cudaGetDevice(&device));
+  if (device < 0 || device >= 64) {
+    int sms = 0;
+    CHECK_CUDA_ERROR(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+    return sms;
+  }
+  if (cache[device] == 0) {
+    CHECK_CUDA_ERROR(
+        cudaDeviceGetAttribute(&cache[device], cudaDevAttrMultiProcessorCount, device));
+  }
+  return cache[device];
+}
+
 // Grid of the warp-per-token kernels: one warp per token, and row slices over blockIdx.y. Each row
 // splits into slices of stepsPerSlice steps, enough of them to reach FINALIZE_WARP_MIN_WARPS warps.
 // Only slices that hold steps are launched, and the kernel derives the same stepsPerSlice from
-// their number.
+// their number. With a device token count the warps stride over the live tokens, so a persistent
+// grid (8 blocks per SM) replaces the warp-per-buffer-row launch.
 dim3 warpPerTokenGrid(Data const& data, int elemPerVec) {
   int const warpsPerBlock = FINALIZE_WARP_THREADS / 32;
   int const vecsPerStep = 32 * FINALIZE_WARP_VECS;
@@ -1857,10 +1899,19 @@ dim3 warpPerTokenGrid(Data const& data, int elemPerVec) {
       std::min(numSteps, (FINALIZE_WARP_MIN_WARPS + data.numTokens - 1) / data.numTokens);
   int const stepsPerSlice = (numSteps + maxSlices - 1) / maxSlices;
   int const numSlices = (numSteps + stepsPerSlice - 1) / stepsPerSlice;
-  return dim3((data.numTokens + warpsPerBlock - 1) / warpsPerBlock, numSlices);
+  int numBlocksX = (data.numTokens + warpsPerBlock - 1) / warpsPerBlock;
+  if (data.numActiveTokensPtr != nullptr) {
+    numBlocksX = std::min(numBlocksX, 8 * finalizeNumSms());
+  }
+  return dim3(numBlocksX, numSlices);
 }
 
 void run(Data const& data, void* stream) {
+  FLASHINFER_CHECK(data.mDtypeOut == tg::Dtype::Void || data.mDtypeOut == data.mDtypeElt ||
+                       (data.mDtypeOut == tg::Dtype::Fp32 && !data.mUseDeepSeekFp8 &&
+                        !data.mSingleExpertTokensDone && data.mDtypeElt != tg::Dtype::E4m3),
+                   "finalize: fp32 output needs bf16 / fp16 inputs and a finalize that writes "
+                   "every token itself");
   if (data.mSingleExpertTokensDone) {
     int const elemPerVec = data.mDtypeElt == tg::Dtype::E4m3 ? 16 : 8;
     FLASHINFER_CHECK(!data.mUseDeepSeekFp8 && data.inPtr2 == nullptr &&
@@ -1933,7 +1984,13 @@ void run(Data const& data, void* stream) {
           data.topK <= MaxTopK,
           "Finalize kernel with vectorized loading is not supported for this TopK value: %d",
           data.topK);
-      LAUNCH_TOPK_EXPW(data, finalizeKernelVecLoad, /*numBlocks=*/data.numTokens,
+      // With a device token count the kernel strides over the live tokens, so a persistent grid
+      // (8 blocks per SM) replaces the one-block-per-buffer-row launch.
+      int numBlocksVec = data.numTokens;
+      if (data.numActiveTokensPtr != nullptr) {
+        numBlocksVec = std::min(data.numTokens, 8 * finalizeNumSms());
+      }
+      LAUNCH_TOPK_EXPW(data, finalizeKernelVecLoad, /*numBlocks=*/numBlocksVec,
                        /*numThreads=*/FINALIZE_THREADS_PER_BLOCK, 0, stream);
     }
   }
