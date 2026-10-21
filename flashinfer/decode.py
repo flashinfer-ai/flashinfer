@@ -4995,6 +4995,8 @@ def trtllm_batch_decode_with_kv_cache(
     request_order_plan: Optional[Any] = None,
     sparse_top_k: int = 0,
     length_aware_schedule: bool = False,
+    *,
+    sm_count: Optional[int] = None,
 ) -> Union[
     torch.Tensor, FP4Tensor, Tuple[Union[torch.Tensor, FP4Tensor], torch.Tensor]
 ]:
@@ -5230,6 +5232,16 @@ def trtllm_batch_decode_with_kv_cache(
         ``"k_only"`` selects the optimized K-only transform cubins, and
         ``"separate_kv"`` selects the separate transformed-K/V cubins.
 
+    sm_count : Optional[int] = None
+        Number of SMs the ``trtllm-gen`` kernel selection plans for. If None, it is
+        inferred from the device. Values above the device's SM count let the multi-CTA
+        KV split use more CTAs per sequence (several waves). Their partial outputs are
+        carved from :attr:`workspace_buffer` (which raises ``RuntimeError`` if too
+        small); a caller-owned :attr:`multi_ctas_kv_counter_buffer` must be sized with
+        :func:`flashinfer.utils.get_trtllm_gen_multi_ctas_kv_counter_bytes` for this
+        value. Only supported by ``backend="trtllm-gen"`` (or ``"auto"`` resolving to
+        it), and not by DCP speculative decode.
+
     request_order : Optional[torch.Tensor] = None
         Optional contiguous int32 CUDA tensor of shape ``[batch_size]`` with
         ``request_order[launch_slot] = logical_request_index``. This is
@@ -5283,6 +5295,13 @@ def trtllm_batch_decode_with_kv_cache(
         raise ValueError("request_order_plan requires a device request_order tensor")
     if request_order is not None and causal_seqlens_kv_global is not None:
         raise ValueError("request_order is not supported by DCP speculative decode")
+    if sm_count is not None:
+        if isinstance(sm_count, bool) or not isinstance(sm_count, int) or sm_count <= 0:
+            raise ValueError(f"sm_count must be a positive int, got {sm_count!r}")
+        if backend not in ("auto", "trtllm-gen"):
+            raise ValueError(f"sm_count is not supported by backend={backend!r}")
+        if causal_seqlens_kv_global is not None:
+            raise ValueError("sm_count is not supported by DCP speculative decode")
     if causal_seqlens_kv_global is not None and enable_pdl is True:
         raise ValueError("DCP speculative decode does not support enable_pdl=True")
     enable_pdl = device_support_pdl(query.device) if enable_pdl is None else enable_pdl
@@ -5511,6 +5530,9 @@ def trtllm_batch_decode_with_kv_cache(
                 "xqa backend does not support return_lse/lse output"
             )
 
+        if sm_count is not None:
+            raise ValueError("xqa backend does not support sm_count")
+
         # Handle out and out_dtype
         if out_dtype is None:
             out_dtype = out.dtype if out is not None else query.dtype
@@ -5560,7 +5582,8 @@ def trtllm_batch_decode_with_kv_cache(
             run_func = None
         else:
             run_func = get_trtllm_gen_fmha_module().trtllm_paged_attention_decode
-        sm_count = get_device_sm_count(query.device)
+        if sm_count is None:
+            sm_count = get_device_sm_count(query.device)
 
         if out_dtype == "nvfp4" or (out_dtype is None and isinstance(out, FP4Tensor)):
             assert query.dtype == torch.float8_e4m3fn, (
