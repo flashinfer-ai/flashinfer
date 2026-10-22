@@ -36,8 +36,16 @@ workspace paths:
 
 `CompilationContext` detects GPUs or reads `FLASHINFER_CUDA_ARCH_LIST`.
 Generators constrain targets with `supported_major_versions`; no supported
-architecture raises `RuntimeError`. FP4 CuTe-DSL worker parallelism uses
+architecture raises `RuntimeError`. CuTe-DSL AOT worker parallelism uses
+`FLASHINFER_CUTE_DSL_AOT_WORKERS`; runtime FP4 autotuner precompilation uses
 `FLASHINFER_MM_FP4_CUTE_DSL_COMPILE_WORKERS`.
+
+To package another CuTe-DSL operation, register a `CuteDslAOTOperation` in
+`flashinfer/jit/cute_dsl_aot.py`. Its adapter owns supported architectures,
+named configurations, and a `JitSpecCuteDsl` factory; the shared builder handles
+spawned compilation, strict exports, and packaging. See
+`flashinfer/jit/gemm/cute_dsl_fp4.py` for the FP4 adapter. Keep tactic enumeration
+and kernel construction in the operation implementation, outside `gemm_base.py`.
 
 A `gen_*_module()` computes a parameter-specific URI, writes under
 `FLASHINFER_GEN_SRC_DIR / uri`, and returns `gen_jit_spec(...)`. Read templates
