@@ -367,13 +367,13 @@ def test_nvfp4_kernel_name_is_symbol_safe():
 import torch  # noqa: E402
 
 from flashinfer.gemm.gemm_mm_fp4_cute_dsl import (  # noqa: E402
-    _blockscaled_mxfp8_gemm_cache_key_files,
+    _blockscaled_gemm_cache_key_files,
     _blockscaled_kernel_disk_name,
     _compile_block_scaled_gemm,
-    _mxfp8_blockscaled_kernel_disk_name,
     _mm_fp4_cache_key,
-    _mm_mxfp8_cache_key,
 )
+
+from flashinfer.gemm.gemm_mm_mxfp8_cute_dsl import _mm_mxfp8_cache_key  # noqa: E402
 
 # A baseline argument set and, for each argument, a distinct alternative.
 MM_FP4_NAME_BASELINE = {
@@ -739,7 +739,6 @@ def test_sm12x_disk_cache_tracks_codegen_changes(
 # ---------------------------------------------------------------------------
 
 MM_MXFP8_NAME_BASELINE = {
-    "sf_vec_size": 32,
     "mma_tiler_mn": (128, 128),
     "cluster_shape_mn": (2, 1),
     "swap_ab": False,
@@ -751,7 +750,6 @@ MM_MXFP8_NAME_BASELINE = {
     "max_active_clusters": 74,
 }
 MM_MXFP8_NAME_PERTURBED = {
-    "sf_vec_size": 16,
     "mma_tiler_mn": (256, 64),
     "cluster_shape_mn": (1, 2),
     "swap_ab": True,
@@ -766,25 +764,28 @@ MM_MXFP8_NAME_PERTURBED = {
 
 def _mm_mxfp8_name(**kwargs):
     cache_key = _mm_mxfp8_cache_key(
-        kwargs["sf_vec_size"],
-        kwargs["mma_tiler_mn"],
-        kwargs["cluster_shape_mn"],
-        kwargs["swap_ab"],
-        kwargs["use_prefetch"],
+        (
+            kwargs["mma_tiler_mn"],
+            kwargs["cluster_shape_mn"],
+            kwargs["swap_ab"],
+            kwargs["use_prefetch"],
+            kwargs["split_k_slices"],
+        ),
         kwargs["enable_pdl"],
         kwargs["out_dtype"],
-        kwargs["split_k_slices"],
     )
-    return _mxfp8_blockscaled_kernel_disk_name(
+    return _blockscaled_kernel_disk_name(
         cache_key, kwargs["batch_size"], kwargs["max_active_clusters"]
     )
 
 
 def test_mm_mxfp8_cache_key_schema_is_fully_exercised():
-    name_only_params = {"batch_size", "max_active_clusters"}
-    assert set(inspect.signature(_mm_mxfp8_cache_key).parameters) == (
-        set(MM_MXFP8_NAME_BASELINE) - name_only_params
-    )
+    assert set(inspect.signature(_mm_mxfp8_cache_key).parameters) == {
+        "tactic",
+        "enable_pdl",
+        "out_dtype",
+        "native_sm107",
+    }
 
 
 @pytest.mark.parametrize("param", sorted(MM_MXFP8_NAME_BASELINE))
@@ -795,7 +796,7 @@ def test_mm_mxfp8_kernel_name_varies_with_every_argument(param):
     kwargs[param] = MM_MXFP8_NAME_PERTURBED[param]
     perturbed_name = _mm_mxfp8_name(**kwargs)
     assert perturbed_name != baseline_name, (
-        f"_mxfp8_blockscaled_kernel_disk_name ignores argument {param!r}: "
+        f"_blockscaled_kernel_disk_name ignores argument {param!r}: "
         "two different kernel specializations would collide on one cache artifact."
     )
     for name in (baseline_name, perturbed_name):
@@ -807,7 +808,7 @@ def test_mm_mxfp8_source_fingerprint_covers_splitk_kernel():
 
     assert (
         dense_blockscaled_gemm_sm100_splitk.__file__
-        in _blockscaled_mxfp8_gemm_cache_key_files()
+        in _blockscaled_gemm_cache_key_files()
     )
 
 
@@ -818,19 +819,7 @@ def test_blockscaled_compile_accepts_operation_specific_disk_cache(monkeypatch):
     from flashinfer.jit import cute_dsl_core
 
     cache_key = _mm_mxfp8_cache_key(
-        *(
-            MM_MXFP8_NAME_BASELINE[key]
-            for key in (
-                "sf_vec_size",
-                "mma_tiler_mn",
-                "cluster_shape_mn",
-                "swap_ab",
-                "use_prefetch",
-                "enable_pdl",
-                "out_dtype",
-                "split_k_slices",
-            )
-        )
+        ((128, 128), (2, 1), False, False, 1), False, torch.bfloat16
     )
     compile_kernel = object()
     extra_key_files = ("mxfp8_kernel.py",)
@@ -866,13 +855,15 @@ def test_blockscaled_compile_accepts_operation_specific_disk_cache(monkeypatch):
         cache_module_name="mm_mxfp8",
         device_index=0,
         disk_kernel_name_fn=lambda key, batch, clusters: (
-            f"mxfp8_{key[-1]}_{batch}_{clusters}"
+            f"mxfp8_{key[5]}_{batch}_{clusters}"
         ),
         cache_key_files_fn=lambda: extra_key_files,
     )
 
     assert result == ("compiled", 17)
-    assert calls == [("mm_mxfp8", "mxfp8_1_2_17", compile_kernel, extra_key_files)]
+    assert calls == [
+        ("mm_mxfp8", "mxfp8_sm100_2_None", compile_kernel, extra_key_files)
+    ]
 
 
 def _mm_mxfp8_split_k_test_tactic(m, k):
@@ -938,11 +929,11 @@ def test_mm_mxfp8_runner_routes_to_disk_cache(monkeypatch, m, n, k, tactic):
     assert len(compile_calls) == 1
     args, kwargs = compile_calls[0]
     split_k_slices = tactic[-1]
-    assert args[1][-1] == split_k_slices
+    assert args[1] == _mm_mxfp8_cache_key(tactic, False, torch.bfloat16)
     assert kwargs["cluster_shape_k"] == split_k_slices
     assert kwargs["cache_module_name"] == "mm_mxfp8"
-    assert kwargs["disk_kernel_name_fn"] is _mxfp8_blockscaled_kernel_disk_name
-    assert kwargs["cache_key_files_fn"] is _blockscaled_mxfp8_gemm_cache_key_files
+    assert "disk_kernel_name_fn" not in kwargs
+    assert "cache_key_files_fn" not in kwargs
 
 
 # ---------------------------------------------------------------------------

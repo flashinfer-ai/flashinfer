@@ -77,18 +77,15 @@ from ..fused_moe.utils import (
 )
 from .gemm_blockscaled_cute_dsl import _get_sm100_block_scaled_tactics
 from .gemm_mm_fp4_cute_dsl import (
-    _blockscaled_mxfp8_gemm_cache_key_files,
     _get_mm_fp4_cute_dsl_tactics,
     _get_mm_fp4_kernel_classes,
     _SM100_DEEP_K_INST,
     _SM100_DEEP_K_TILE,
     _SM100_SPLITK_KERNEL_TYPE,
     _compile_block_scaled_gemm,
-    _mxfp8_blockscaled_kernel_disk_name,
     _mm_fp4_cache_key,
     _make_mm_fp4_kernel,
     mm_fp4_l2_policy,
-    _mm_mxfp8_cache_key,
     _prepare_alpha_for_launch,
     per_token_alpha_mode,
     precompile_mm_fp4_tactics,
@@ -102,6 +99,8 @@ from .mxfp8_smallm_sm107 import (
 from .gemm_mm_mxfp8_cute_dsl import (
     _b12x_gemm_mxfp8_requirement,
     _b12x_gemm_mxfp8_runner,
+    _mm_mxfp8_cache_key,
+    _make_mm_mxfp8_kernel,
 )
 from ..experimental.cake_nvfp4_per_token.support import cake_mm_fp4_requirement
 from .kernels.utils import (
@@ -8114,9 +8113,7 @@ def _cute_dsl_gemm_mxfp8_runner(
             ) = tactic
             if split_k_slices < 1:
                 raise ValueError(f"Invalid MXFP8 split-K tactic: {tactic}")
-            is_split_k = split_k_slices > 1
-
-            if is_split_k:
+            if split_k_slices > 1:
                 structurally_invalid = (
                     cluster_shape_mn != (1, 1) or not swap_ab or use_prefetch
                 )
@@ -8147,7 +8144,6 @@ def _cute_dsl_gemm_mxfp8_runner(
                         use_prefetch,
                         split_k_slices,
                     ) = tactic
-                    is_split_k = False
 
             # Re-check whatever is about to launch against the narrow-tile
             # envelope (Sm100BlockScaledPersistentDenseGemmKernel.narrow_tile_ok):
@@ -8166,7 +8162,6 @@ def _cute_dsl_gemm_mxfp8_runner(
                     use_prefetch,
                     split_k_slices,
                 ) = tactic
-                is_split_k = False
 
             if swap_ab:
                 kernel_m, kernel_n = n, m
@@ -8184,39 +8179,12 @@ def _cute_dsl_gemm_mxfp8_runner(
             sf_n = (kernel_n + 127) // 128
             sf_k = (real_k // sf_vec_size + 3) // 4
 
-            cache_key = _mm_mxfp8_cache_key(
-                sf_vec_size,
-                mma_tiler_mn,
-                cluster_shape_mn,
-                swap_ab,
-                use_prefetch,
-                enable_pdl,
-                out_dtype,
-                split_k_slices,
-            )
+            cache_key = _mm_mxfp8_cache_key(tactic, enable_pdl, out_dtype)
 
-            make_kernel: Callable[[], object]
-            kernel_cache = _CUTE_DSL_MM_MXFP8_KERNEL_CACHE
-            if is_split_k:
-                make_kernel = lambda: split_k_kernel_cls(
-                    sf_vec_size,
-                    mma_tiler_mn,
-                    split_k_slices,
-                    enable_pdl,
-                )
-            else:
-                make_kernel = lambda: Sm100BlockScaledPersistentDenseGemmKernel(
-                    sf_vec_size,
-                    mma_tiler_mn,
-                    cluster_shape_mn,
-                    use_prefetch,
-                    enable_pdl,
-                )
-
-            compiled_gemm, _ = _compile_block_scaled_gemm(
-                kernel_cache,
+            compiled_gemm, max_active_clusters = _compile_block_scaled_gemm(
+                _CUTE_DSL_MM_MXFP8_KERNEL_CACHE,
                 cache_key,
-                make_kernel,
+                lambda: _make_mm_mxfp8_kernel(cache_key),
                 ab_cutlass_dtype=cutlass.Float8E4M3FN,
                 sf_dtype=sf_dtype,
                 c_cutlass_dtype=c_cutlass_dtype,
@@ -8230,8 +8198,6 @@ def _cute_dsl_gemm_mxfp8_runner(
                 cluster_shape_k=split_k_slices,
                 cache_module_name="mm_mxfp8",
                 device_index=get_device_index(a.device),
-                disk_kernel_name_fn=_mxfp8_blockscaled_kernel_disk_name,
-                cache_key_files_fn=_blockscaled_mxfp8_gemm_cache_key_files,
             )
 
             alpha_for_launch = _prepare_alpha_for_launch(None, a.device)
@@ -8250,6 +8216,7 @@ def _cute_dsl_gemm_mxfp8_runner(
                 kernel_a_sf.data_ptr(),
                 kernel_b_sf.data_ptr(),
                 alpha_for_launch,
+                max_active_clusters,
             )
             return out
 
@@ -8307,7 +8274,6 @@ def _cute_dsl_gemm_mxfp8_sm107_runner(out_dtype: torch.dtype):
             "Supported: torch.bfloat16, torch.float16."
         )
     c_cutlass_dtype = torch_to_cutlass_dtype(out_dtype)
-    Sm107Kernel = _sm107_mxfp8_cute_dsl_kernel()
 
     class CuteDSLMxfp8Sm107GemmRunner(TunableRunner):
         def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
@@ -8361,15 +8327,11 @@ def _cute_dsl_gemm_mxfp8_sm107_runner(out_dtype: torch.dtype):
             sf_n = (kernel_n + 127) // 128
             sf_k = (real_k // sf_vec_size + 3) // 4
 
-            compiled_gemm, _ = _compile_block_scaled_gemm(
+            cache_key = _mm_mxfp8_cache_key(tactic, False, out_dtype, native_sm107=True)
+            compiled_gemm, max_active_clusters = _compile_block_scaled_gemm(
                 _CUTE_DSL_MM_MXFP8_SM107_KERNEL_CACHE,
-                (mma_tiler_mn, cluster_shape_mn, swap_ab, mma_inst_shape_m, out_dtype),
-                lambda: Sm107Kernel(
-                    sf_vec_size,
-                    (mma_inst_shape_m, mma_tiler_mn[1], _SM107_MXFP8_MMA_INST_SHAPE_K),
-                    (mma_tiler_mn[0], mma_tiler_mn[1], _SM107_MXFP8_MMA_TILER_K),
-                    cluster_shape_mn,
-                ),
+                cache_key,
+                lambda: _make_mm_mxfp8_kernel(cache_key),
                 ab_cutlass_dtype=cutlass.Float8E4M3FN,
                 sf_dtype=cutlass.Float8E8M0FNU,
                 c_cutlass_dtype=c_cutlass_dtype,
@@ -8380,6 +8342,7 @@ def _cute_dsl_gemm_mxfp8_sm107_runner(out_dtype: torch.dtype):
                 sf_n=sf_n,
                 sf_k=sf_k,
                 batch_size=1,
+                cache_module_name="mm_mxfp8",
             )
 
             launch_out = (
@@ -8395,6 +8358,7 @@ def _cute_dsl_gemm_mxfp8_sm107_runner(out_dtype: torch.dtype):
                 kernel_a_sf.data_ptr(),
                 kernel_b_sf.data_ptr(),
                 _prepare_alpha_for_launch(None, a.device),
+                max_active_clusters,
             )
             return out
 

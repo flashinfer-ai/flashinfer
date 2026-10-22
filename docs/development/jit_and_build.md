@@ -44,7 +44,10 @@ To package another CuTe-DSL operation, register a `CuteDslAOTOperation` in
 `flashinfer/jit/cute_dsl_aot.py`. Its adapter owns supported architectures,
 named configurations, and a `JitSpecCuteDsl` factory; the shared builder handles
 spawned compilation, strict exports, and packaging. See
-`flashinfer/jit/gemm/cute_dsl_fp4.py` for the FP4 adapter. Keep tactic enumeration
+`flashinfer/jit/gemm/cute_dsl_fp4.py` and `cute_dsl_mxfp8.py` for FP4 and MXFP8
+adapters. MXFP8 packages the SM100 persistent/cluster split-K and native SM107
+families for SM100a/103a/107a; its experimental warp split-K path remains
+JIT-only because it specializes on N/K. Keep tactic enumeration
 and kernel construction in the operation implementation, outside `gemm_base.py`.
 
 A `gen_*_module()` computes a parameter-specific URI, writes under

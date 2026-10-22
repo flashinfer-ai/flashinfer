@@ -300,39 +300,29 @@ def _get_mm_fp4_cute_dsl_tactics(
 
 
 def _blockscaled_gemm_cache_key_files() -> tuple:
-    """Source files whose content invalidates the on-disk mm_fp4 kernels."""
+    """Source files whose content invalidates block-scaled GEMM objects."""
     from .kernels import (
         dense_blockscaled_gemm_sm100,
         dense_blockscaled_gemm_sm100_common,
         dense_blockscaled_gemm_sm103,
         dense_blockscaled_gemm_sm100_splitk,
         epilogue_utils,
+        utils,
     )
 
     return (
         __file__,
+        os.path.join(os.path.dirname(__file__), "gemm_mm_mxfp8_cute_dsl.py"),
         dense_blockscaled_gemm_sm100.__file__,
         dense_blockscaled_gemm_sm100_common.__file__,
         dense_blockscaled_gemm_sm103.__file__,
         dense_blockscaled_gemm_sm100_splitk.__file__,
         epilogue_utils.__file__,
+        utils.__file__,
         # Hash Rubin sources without importing its optional DSL dependencies.
         os.path.join(
             os.path.dirname(__file__), "kernels", "dense_blockscaled_gemm_sm107.py"
         ),
-    )
-
-
-def _blockscaled_mxfp8_gemm_cache_key_files() -> tuple:
-    """Source files whose content invalidates the on-disk mm_mxfp8 kernels."""
-    from . import gemm_base, gemm_mm_mxfp8_precompile
-    from .kernels import dense_blockscaled_gemm_sm100_splitk
-
-    return (
-        *_blockscaled_gemm_cache_key_files(),
-        dense_blockscaled_gemm_sm100_splitk.__file__,
-        gemm_mm_mxfp8_precompile.__file__,
-        gemm_base.__file__,
     )
 
 
@@ -399,7 +389,7 @@ def _compile_block_scaled_gemm(
         batch_size=batch_size,
         max_active_clusters=max_active_clusters,
         per_token_alpha=per_token_alpha,
-        dynamic_max_active_clusters=cache_module_name == "mm_fp4",
+        dynamic_max_active_clusters=cache_module_name in ("mm_fp4", "mm_mxfp8"),
     )
 
     if cache_module_name is None:
@@ -416,7 +406,9 @@ def _compile_block_scaled_gemm(
             disk_kernel_name_fn(
                 cache_key,
                 batch_size,
-                None if cache_module_name == "mm_fp4" else max_active_clusters,
+                None
+                if cache_module_name in ("mm_fp4", "mm_mxfp8")
+                else max_active_clusters,
             ),
             compile_kernel,
             extra_key_files=cache_key_files_fn(),
@@ -428,7 +420,7 @@ def _compile_block_scaled_gemm(
 
 
 def _blockscaled_kernel_disk_name(cache_key, batch_size, max_active_clusters):
-    """On-disk kernel name encoding every mm_fp4 codegen parameter.
+    """On-disk kernel name encoding every block-scaled codegen parameter.
 
     Must be symbol-safe as produced (see tests/jit/test_cute_dsl_cache.py):
     JitSpecCuteDsl sanitizes names, and two names differing only in
@@ -472,51 +464,6 @@ def _blockscaled_kernel_disk_name(cache_key, batch_size, max_active_clusters):
     )
 
 
-def _mm_mxfp8_cache_key(
-    sf_vec_size,
-    mma_tiler_mn,
-    cluster_shape_mn,
-    swap_ab,
-    use_prefetch,
-    enable_pdl,
-    out_dtype,
-    split_k_slices,
-):
-    """In-memory and on-disk specialization key for SM100 mm_mxfp8."""
-    return (
-        sf_vec_size,
-        mma_tiler_mn,
-        cluster_shape_mn,
-        swap_ab,
-        use_prefetch,
-        enable_pdl,
-        out_dtype,
-        split_k_slices,
-    )
-
-
-def _mxfp8_blockscaled_kernel_disk_name(cache_key, batch_size, max_active_clusters):
-    """On-disk kernel name encoding every SM100 mm_mxfp8 codegen parameter."""
-    (
-        sf_vec_size,
-        mma_tiler_mn,
-        cluster_shape_mn,
-        swap_ab,
-        use_prefetch,
-        enable_pdl,
-        out_dtype,
-        split_k_slices,
-    ) = cache_key
-    dtype = str(out_dtype).removeprefix("torch.")
-    return (
-        f"sf{sf_vec_size}_t{mma_tiler_mn[0]}x{mma_tiler_mn[1]}"
-        f"_c{cluster_shape_mn[0]}x{cluster_shape_mn[1]}"
-        f"_swap{int(swap_ab)}_pf{int(use_prefetch)}"
-        f"_pdl{int(enable_pdl)}_{dtype}_splitk{split_k_slices}"
-        f"_b{batch_size}_mac{max_active_clusters}"
-    )
-
-
 def _make_blockscaled_gemm_compile_fn(
     gemm,
     ab_cutlass_dtype,
@@ -539,10 +486,10 @@ def _make_blockscaled_gemm_compile_fn(
     from cutlass.cute.runtime import make_ptr
 
     # Keep the shared GEMM wrapper's existing constexpr ABI for other callers
-    # (MXFP8 etc.). FP4 uses a runtime occupancy argument so one exported object
-    # works across GPU SKUs and can be compiled on a CPU release builder.
+    # (e.g. b12x). Packaged GEMMs pass occupancy at runtime so one exported
+    # object works across GPU SKUs and can be compiled on a CPU release builder.
     @cute.jit
-    def fp4_wrapper(
+    def dynamic_occupancy_wrapper(
         mA: cute.Tensor,
         mB: cute.Tensor,
         mC: cute.Tensor,
@@ -617,7 +564,7 @@ def _make_blockscaled_gemm_compile_fn(
         stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
 
         return cute.compile(
-            fp4_wrapper if dynamic_max_active_clusters else gemm.wrapper,
+            dynamic_occupancy_wrapper if dynamic_max_active_clusters else gemm.wrapper,
             a_fake,
             b_fake,
             c_fake,
