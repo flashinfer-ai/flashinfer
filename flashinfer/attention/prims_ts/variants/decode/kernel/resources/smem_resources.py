@@ -61,6 +61,7 @@ from ..device.constants import (
 )
 from .....device.stage import WorkStage
 from .....device.placeholders import placeholder_local_array, placeholder_smem_array
+from .....device.task import consumer_work_stage
 from ..device.common import (
     TASK_CACHE_WARP_GRP_THREAD_IDX,
     TASK_CACHE_KV_PAGE_IDX_UB,
@@ -1449,16 +1450,16 @@ class SmemPageOffsetsKvResource(DecodeGenResourceBase):
         if cutlass.const_expr(
             self.holds_encoded_locator_window or cfg.runtime_page_window
         ):
-            offset = self.consumer_work_stage * Int32(
+            offset = consumer_work_stage(self) * Int32(
                 self.page_ids_per_stage
             ) + local_tile_idx * Int32(pages_per_tile)
         elif cutlass.const_expr(
             self.stage_page_ids_per_tile or self.stages_encoded_locators_per_tile
         ):
-            offset = self.consumer_work_stage * Int32(pages_per_tile)
+            offset = consumer_work_stage(self) * Int32(pages_per_tile)
         else:
             group_page_idx = (tile_idx * Int32(pages_per_tile)) & Int32(31)
-            offset = self.consumer_work_stage * Int32(32) + group_page_idx
+            offset = consumer_work_stage(self) * Int32(32) + group_page_idx
         return self.smem_page_offsets.data_ptr(offset + page_frag)
 
     @cute.jit
@@ -1474,16 +1475,16 @@ class SmemPageOffsetsKvResource(DecodeGenResourceBase):
         if cutlass.const_expr(
             self.holds_encoded_locator_window or cfg.runtime_page_window
         ):
-            offset = self.consumer_work_stage * Int32(
+            offset = consumer_work_stage(self) * Int32(
                 self.page_ids_per_stage
             ) + local_tile_idx * Int32(pages_per_tile)
         elif cutlass.const_expr(
             self.stage_page_ids_per_tile or self.stages_encoded_locators_per_tile
         ):
-            offset = self.consumer_work_stage * Int32(pages_per_tile)
+            offset = consumer_work_stage(self) * Int32(pages_per_tile)
         else:
             group_page_idx = (tile_idx * Int32(pages_per_tile)) & Int32(31)
-            offset = self.consumer_work_stage * Int32(32) + group_page_idx
+            offset = consumer_work_stage(self) * Int32(32) + group_page_idx
         if cutlass.const_expr(pages_per_tile in (8, 16, 32)):
             # Native shared-memory vector loads top out at four Int32 values.
             # Wide tiles therefore consume their IDs as independently aligned
@@ -3501,7 +3502,7 @@ class SmemQResource(DecodeGenResourceBase):
         the selected stage in ``consumer_work_stage``, so QK work can derive
         the same descriptor directly from the shared resource state.
         """
-        stage_idx = Int32(self.state_src.consumer_work_stage)
+        stage_idx = Int32(consumer_work_stage(self))
         return prims.Tcgen05SmemDesc(self.q_descs[stage_idx])
 
     def get_smem_requirements(self) -> list[SmemAllocation]:

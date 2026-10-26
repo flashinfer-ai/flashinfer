@@ -30,6 +30,7 @@ from ..resources.tmem_o import TmemOResource
 from ..resources.tmem_p import TmemPResource
 from ..resources.tmem_sp import TmemSPResource
 from .common import (
+    ContextTask,
     captured_loop_bounds,
     packed_context_skip_predicate,
     schedule_with_work_queue,
@@ -51,7 +52,7 @@ def create_mma_task(
     tmem_vec_done_0: TmemStatsDoneResource,
     tmem_vec_done_1: TmemStatsDoneResource | None,
     work_queue: WorkQueue | None,
-    task_class: type[Task] = Task,
+    task_class: type[Task] = ContextTask,
     tmem_p_prefix_ready_0: TmemPPrefixReadyResource | None = None,
     tmem_p_prefix_ready_1: TmemPPrefixReadyResource | None = None,
     smem_p0: SmemPResource | None = None,
