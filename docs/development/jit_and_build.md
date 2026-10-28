@@ -244,6 +244,10 @@ export FLASHINFER_JIT_CACHE_PROVIDER_ARCHS="9.0a"
 python -m build --no-isolation --wheel flashinfer-jit-cache
 ```
 
+Provider builds explicitly enable `add_cute_dsl`; generic AOT builds default it
+to false. Matching CuTe objects also require the builder's Python ABI, Torch,
+TVM-FFI, and DSL fingerprint; otherwise runtime falls back to JIT.
+
 The provider runs registered `gen_*_module()` functions through
 `flashinfer/aot.py` for one architecture. The shim contains metadata and exact
 dependencies, not binaries. Keep `FLASHINFER_LOCAL_VERSION` and
