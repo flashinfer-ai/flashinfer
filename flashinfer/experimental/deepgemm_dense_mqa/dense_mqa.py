@@ -149,9 +149,13 @@ def _fused_qle2048_bound(arch, queries):
     return bound
 
 
+class UncataloguedArchitectureError(RuntimeError):
+    """The CUDA device architecture has no exported programs in this catalog."""
+
+
 @functools.cache
 def device_facts(device_index):
-    """``(arch, sm_count)`` of one CUDA device through FlashInfer's cached device queries."""
+    """Return ``(arch, sm_count)``; distinguish uncatalogued hardware from CUDA query failures."""
     import torch
 
     from flashinfer.utils import get_compute_capability, get_device_sm_count
@@ -161,7 +165,7 @@ def device_facts(device_index):
     arch = _ARCHES.get(capability)
     catalogued = sorted(_catalog()["arches"])
     if arch is None or arch not in catalogued:
-        raise RuntimeError(
+        raise UncataloguedArchitectureError(
             f"Dense MQA has no exported programs for compute capability "
             f"{capability}; catalogued architectures: {catalogued}"
         )
@@ -1135,7 +1139,9 @@ class DenseMqaPlan:
         enforce_admission=True,
         clean_logits=None,
     ):
-        """``clean_logits``: ``None`` launches the route's own programs; ``False``
+        """Validate and bind operands without launching a generated program.
+
+        ``clean_logits``: ``None`` launches the route's own programs; ``False``
         its ``"raw"`` variant where the route record catalogues one (every cell
         outside the windows is then unspecified; the route's own programs
         otherwise); ``True`` requires a route whose programs write ``-inf``
@@ -1179,7 +1185,11 @@ class DenseMqaPlan:
                 available = False
         if not available:
             try:
-                route = route_name(precision, queries, keys, num_heads)
+                route = (
+                    served_route(precision, queries, keys, num_heads, arch=arch)
+                    if enforce_admission
+                    else route_name(precision, queries, keys, num_heads)
+                )
             except ValueError:
                 route = None
             if route in _catalog()["routes"] and keys >= route_kv_min(route):
