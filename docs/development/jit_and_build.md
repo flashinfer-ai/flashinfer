@@ -247,6 +247,8 @@ python -m build --no-isolation --wheel flashinfer-jit-cache
 Provider builds explicitly enable `add_cute_dsl`; generic AOT builds default it
 to false. Matching CuTe objects also require the builder's Python ABI, Torch,
 TVM-FFI, and DSL fingerprint; otherwise runtime falls back to JIT.
+CuTe GEMM exports cover vLLM v0.32.0 API modes while retaining autotuning
+tactics. Other API modes remain available through runtime JIT.
 
 The provider runs registered `gen_*_module()` functions through
 `flashinfer/aot.py` for one architecture. The shim contains metadata and exact
