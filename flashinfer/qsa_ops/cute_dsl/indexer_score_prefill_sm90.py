@@ -35,6 +35,7 @@ BLOCK_N = 64  # keys per pipeline stage (the WGMMA M of each consumer warpgroup)
 ROWS_PER_WG = 32  # query rows per consumer warpgroup (N = 32 x 4 heads = 128)
 N_WG = 2
 ROWS_PER_CTA = ROWS_PER_WG * N_WG
+WARP_KEYS = BLOCK_N // 4  # keys of the M tile owned by one warp of a warpgroup
 
 
 class QsaIndexerScorePrefill:
@@ -102,15 +103,18 @@ class QsaIndexerScorePrefill:
             cute.slice_(q_smem_layout, (None, None, 0)),
             (self.tile_mnk[1], HEAD_DIM),
         )
-        # Two staging buffers per consumer warpgroup.
+        # Each consumer warp stages its own 32-row x 16-key slice of the score tile
+        # (two buffers per warp) and stores it with its own TMA bulk copy, so the
+        # epilogue needs no barrier across the warpgroup.
         o_smem_layout = cute.make_layout(
-            (ROWS_PER_WG, BLOCK_N, 2 * N_WG), stride=(BLOCK_N, 1, ROWS_PER_WG * BLOCK_N)
+            (ROWS_PER_WG, WARP_KEYS, 2 * N_WG * 4),
+            stride=(WARP_KEYS, 1, ROWS_PER_WG * WARP_KEYS),
         )
         tma_atom_o, mO_tma = cpasync.make_tiled_tma_atom(
             cpasync.CopyBulkTensorTileS2GOp(),
             mO,
             cute.slice_(o_smem_layout, (None, None, 0)),
-            (ROWS_PER_WG, BLOCK_N),
+            (ROWS_PER_WG, WARP_KEYS),
         )
         row_blocks = (rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA
         self.kernel(
@@ -398,8 +402,9 @@ class QsaIndexerScorePrefill:
                             # a tile entirely before the warpgroup's origin holds none of
                             # its keys
                             if key0 >= wg_base:
-                                _epilogue_tma(acc0, NJ, par, m_lo, own_off, sO, wg * 2 + it % 2,
-                                              wtid, wg, tma_atom_o, mO_tma, r_base, key0 - wg_base, scale)
+                                _epilogue_tma(acc0, NJ, par, m_lo, own_off, sO,
+                                              (tidx // 32) * 2 + it % 2, lane, tma_atom_o, mO_tma,
+                                              r_base, key0 - wg_base + (wtid // 32) * WARP_KEYS, scale)
                         else:
                             _epilogue(acc0, n_acc, NJ, par, key0 + m_lo, key0 + m_hi,
                                       o_base, o_lo, o_hi, r_base, own_off, mO, scale, self.store)
@@ -417,13 +422,14 @@ class QsaIndexerScorePrefill:
                             # a tile entirely before the warpgroup's origin holds none of
                             # its keys
                             if key0 >= wg_base:
-                                _epilogue_tma(acc1, NJ, par, m_lo, own_off, sO, wg * 2 + it % 2,
-                                              wtid, wg, tma_atom_o, mO_tma, r_base, key0 - wg_base, scale)
+                                _epilogue_tma(acc1, NJ, par, m_lo, own_off, sO,
+                                              (tidx // 32) * 2 + it % 2, lane, tma_atom_o, mO_tma,
+                                              r_base, key0 - wg_base + (wtid // 32) * WARP_KEYS, scale)
                         else:
                             _epilogue(acc1, n_acc, NJ, par, key0 + m_lo, key0 + m_hi,
                                       o_base, o_lo, o_hi, r_base, own_off, mO, scale, self.store)
                 if use_tma:
-                    if wtid == 0:
+                    if lane == 0:
                         cute.arch.cp_async_bulk_wait_group(0, read=True)
 
 
@@ -515,31 +521,31 @@ def _epilogue_tma(
     own_off,
     sO: cute.Tensor,
     buf,
-    wtid,
-    wg,
+    lane,
     tma_atom_o: cute.CopyAtom,
     mO_tma: cute.Tensor,
     r_base,
     col0,
     scale: cutlass.Float32,
 ):
-    """Stage the scaled 32 x 64 tile in shared memory, then one thread issues the
-    TMA bulk store at (r_base, col0).  Two buffers per warpgroup: before
-    overwriting one, the issuing thread waits until at most one store (the other
+    """Stage this warp's scaled 32-row x 16-key slice in shared memory and store it
+    with one TMA bulk copy at (r_base, col0).  Two buffers per warp: before
+    overwriting one, lane 0 waits until at most one of its stores (the other
     buffer's) is still reading shared memory."""
-    if wtid == 0:
+    if lane == 0:
         cute.arch.cp_async_bulk_wait_group(1, read=True)
-    cute.arch.barrier(barrier_id=2 + wg, number_of_threads=128)
+    cute.arch.sync_warp()
+    k_lo = m_lo % WARP_KEYS
     for jj in cutlass.range_constexpr(NJ // 2):
         out_lo, out_hi = _head_sum(acc, jj, par)
         rl = 4 * jj + own_off
-        sO[rl, m_lo, buf] = out_lo * scale
-        sO[rl, m_lo + 8, buf] = out_hi * scale
+        sO[rl, k_lo, buf] = out_lo * scale
+        sO[rl, k_lo + 8, buf] = out_hi * scale
     cute.arch.fence_proxy("async.shared", space="cta")
-    cute.arch.barrier(barrier_id=2 + wg, number_of_threads=128)
-    if wtid == 0:
+    cute.arch.sync_warp()
+    if lane == 0:
         gO = cute.local_tile(
-            cute.domain_offset((r_base, col0), mO_tma), (ROWS_PER_WG, BLOCK_N), (0, 0)
+            cute.domain_offset((r_base, col0), mO_tma), (ROWS_PER_WG, WARP_KEYS), (0, 0)
         )
         tOsO, tOgO = cpasync.tma_partition(
             tma_atom_o,
