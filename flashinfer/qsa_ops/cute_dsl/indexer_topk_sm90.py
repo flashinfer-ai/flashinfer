@@ -12,7 +12,7 @@ full occupancy (~41 KB of shared memory, 4 CTAs per SM):
 
 1. **estimate** -- 64 evenly spaced 32-element chunks of the row (2048 values)
    are radix-selected in shared memory for a value ``est`` that about
-   ``3 x 512`` row elements should reach;
+   ``2 x 512`` row elements should reach;
 2. **collect** -- one vectorized pass over the row appends every element
    ``>= est`` to a shared-memory candidate list;
 3. **select** -- if the list holds between 512 and ``CAP`` candidates, it is a
@@ -40,7 +40,7 @@ NW = NT // 32
 CAP = 4096  # shared-memory candidate capacity
 SCHUNK = 32  # elements per sample chunk
 NCHUNK = 64  # sample chunks per row (NCHUNK * SCHUNK = 4 * NT samples)
-OVERSAMPLE = 3  # target candidates ~= OVERSAMPLE * TOPK
+OVERSAMPLE = 2  # target candidates ~= OVERSAMPLE * TOPK (underflow, ~4 sigma, falls back)
 # (shift, bins) of the three radix levels over the 31 value bits
 L1_SHIFT, L1_BINS = 20, 2048
 L2_SHIFT, L2_BINS = 9, 2048
