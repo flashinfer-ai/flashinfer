@@ -110,9 +110,17 @@ def main():
             zeros = torch.zeros_like(st)
             k3 = k.unsqueeze(1)
 
-            def base():
-                lg = mqa.tilelang_qsa_mqa_prefill_relative(q, k3, st, en, width)
-                return fast_topk(lg, lens, 512, zeros)
+            if hasattr(mqa, "tilelang_qsa_mqa_prefill_relative"):  # SGLang main (#45791)
+
+                def base():
+                    lg = mqa.tilelang_qsa_mqa_prefill_relative(q, k3, st, en, width)
+                    return fast_topk(lg, lens, 512, zeros)
+
+            else:  # SGLang <= 0.5.22: absolute columns + mask kernel
+
+                def base():
+                    lg = mqa.tilelang_qsa_mqa_prefill(q, k3, st, en)
+                    return fast_topk(lg, lens, 512, st)
 
             t_sg = _graph_time_us(base, reps=5)
             line += f" | sglang {t_sg:8.1f} us | {t_sg / t_fi:.2f}x"
