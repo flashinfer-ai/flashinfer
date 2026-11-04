@@ -53,6 +53,7 @@ FlashInfer is a library and kernel generator for Large Language Models that prov
    api/comm
    api/sparse
    api/qsa
+   api/qsa_ops
    api/pod
    api/cudnn
    api/cute_dsl
