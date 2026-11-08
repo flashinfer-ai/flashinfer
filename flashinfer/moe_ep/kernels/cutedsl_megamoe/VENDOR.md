@@ -163,6 +163,14 @@ manifest's module selection does not name it, so the export does not produce
 it. On a refresh, copy it into the staged tree with the other in-tree changes
 before verifying against the manifest.
 
+BF16xMXFP8 B-stage count:
+`kernel_mxfp8_bf16_glu_fc12.py` raises the default `"b"` pipeline depth from 2
+to 4 and adds an optional `num_activation_stages` constructor argument (at
+least 2) that overrides it. `megamoe_kernel_mxfp8_bf16.py` also forwards the
+argument (not in the MR) so `MegaMoEBf16Mxfp8Config` can expose it as
+`num_activation_stages` (default 4). Drop once the MR merges and the tree
+re-syncs past it.
+
 ## FlashInfer selectors
 
 SM100's unsuffixed `sm100_nvfp4_nvfp4_bf16_cutedsl` and
