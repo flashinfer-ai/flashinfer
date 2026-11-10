@@ -41,8 +41,18 @@ WARP_KEYS = BLOCK_N // 4  # keys of the M tile owned by one warp of a warpgroup
 class QsaIndexerScorePrefill:
     """Warp-specialized WGMMA scorer: 1 producer warp + 2 consumer warpgroups."""
 
-    def __init__(self, nstage: int = 6, store: bool = True, aligned: bool = True):
+    def __init__(self, nstage: int = 6, store: bool = True, aligned: bool = True,
+                 head_major: bool = True, tma_store: bool = True, obuf: int = 2):
         self.nstage = nstage
+        # head_major=True: the B tile's column n holds (row, head) with
+        # n = 16 (row // 4) + 8 (head // 2) + 2 (row % 4) + head % 2, so each
+        # thread's accumulator fragment holds all four heads of its rows and the
+        # head sum needs no shuffle.  Q is then loaded by the consumer threads
+        # (the permutation is not a TMA box).
+        self.head_major = head_major
+        # score staging buffers per consumer warp (2 or 4): a warp waits for its
+        # oldest in-flight TMA store before reusing that buffer
+        self.obuf = obuf
         self.store = store
         # aligned=True: row r's column j holds key (starts[r] & ~63) + j, so its
         # window occupies columns [starts[r] % 64, starts[r] % 64 + len).  This lets
@@ -50,7 +60,7 @@ class QsaIndexerScorePrefill:
         # with one asynchronous TMA bulk store.  aligned=False keeps the exact
         # request-relative layout (column j = key starts[r] + j) with direct stores.
         self.aligned = aligned
-        self.tma_store = aligned and store
+        self.tma_store = aligned and store and tma_store
         self.n_mma_threads = 128 * N_WG
         self.n_threads = self.n_mma_threads + 32
         self.producer_warp = self.n_mma_threads // 32
@@ -107,7 +117,7 @@ class QsaIndexerScorePrefill:
         # (two buffers per warp) and stores it with its own TMA bulk copy, so the
         # epilogue needs no barrier across the warpgroup.
         o_smem_layout = cute.make_layout(
-            (ROWS_PER_WG, WARP_KEYS, 2 * N_WG * 4),
+            (ROWS_PER_WG, WARP_KEYS, self.obuf * N_WG * 4),
             stride=(WARP_KEYS, 1, ROWS_PER_WG * WARP_KEYS),
         )
         tma_atom_o, mO_tma = cpasync.make_tiled_tma_atom(
@@ -122,6 +132,7 @@ class QsaIndexerScorePrefill:
             mK_tma,
             tma_atom_q,
             mQ_tma,
+            mQ,
             tma_atom_o,
             mO_tma,
             mO,
@@ -151,6 +162,7 @@ class QsaIndexerScorePrefill:
         mK_tma: cute.Tensor,
         tma_atom_q: cute.CopyAtom,
         mQ_tma: cute.Tensor,
+        mQ: cute.Tensor,
         tma_atom_o: cute.CopyAtom,
         mO_tma: cute.Tensor,
         mO: cute.Tensor,
@@ -273,15 +285,16 @@ class QsaIndexerScorePrefill:
                 cute.group_modes(gQ, 0, 2),
             )
             if n_tiles > 0:
-                with cute.arch.elect_one():
-                    cute.arch.mbarrier_arrive_and_expect_tx(qbar, tx_q)
-                for w in cutlass.range_constexpr(N_WG):
-                    cute.copy(
-                        tma_atom_q,
-                        tQgQ[(None, bx * N_WG + w)],
-                        tQsQ[(None, w)],
-                        tma_bar_ptr=qbar,
-                    )
+                if cutlass.const_expr(not self.head_major):
+                    with cute.arch.elect_one():
+                        cute.arch.mbarrier_arrive_and_expect_tx(qbar, tx_q)
+                    for w in cutlass.range_constexpr(N_WG):
+                        cute.copy(
+                            tma_atom_q,
+                            tQgQ[(None, bx * N_WG + w)],
+                            tQsQ[(None, w)],
+                            tma_bar_ptr=qbar,
+                        )
                 prod_state = pipeline.make_pipeline_state(
                     pipeline.PipelineUserType.Producer, self.nstage
                 )
@@ -320,6 +333,9 @@ class QsaIndexerScorePrefill:
             c4 = lane % 4
             par = c4 % 2
             own_off = 2 * par + c4 // 2
+            if cutlass.const_expr(self.head_major):
+                # head-major columns: thread lane owns rows 4jj + lane % 4
+                own_off = c4
             NJ = self.tile_mnk[1] // 8  # n8 column groups per thread (16)
             NOWN = NJ // 2  # owned rows per thread (8)
             r_base = row0 + wg * ROWS_PER_WG
@@ -387,8 +403,13 @@ class QsaIndexerScorePrefill:
             if use_tma:
                 use_tma_i = cutlass.Int32(1)
             use_tma_i = cute.arch.make_warp_uniform(use_tma_i)
+            if cutlass.const_expr(self.head_major):
+                _load_q_head_major(mQ, sQ, wg, wtid, r_base, rows)
+                cute.arch.fence_proxy("async.shared", space="cta")
+                cute.arch.barrier(barrier_id=2 + wg, number_of_threads=128)
             if n_tiles > 0:
-                cute.arch.mbarrier_wait(qbar, 0)
+                if cutlass.const_expr(not self.head_major):
+                    cute.arch.mbarrier_wait(qbar, 0)
                 read_state = pipeline.make_pipeline_state(
                     pipeline.PipelineUserType.Consumer, self.nstage
                 )
@@ -402,6 +423,9 @@ class QsaIndexerScorePrefill:
                 n_pairs = (n_tiles - 1) // 2
                 for p in cutlass.range(n_pairs, unroll=1):
                     key0 = (t_begin + 2 * p) * BLOCK_N
+                    bsel = cutlass.Int32(0)
+                    if cutlass.const_expr(self.obuf == 4):
+                        bsel = 2 * (p % 2)
                     kv_pipeline.consumer_wait(read_state)
                     _mma_issue(mma_op, acc1, tCrK, tCrQ, read_state.index, wg, nkb)
                     read_state.advance()
@@ -409,7 +433,7 @@ class QsaIndexerScorePrefill:
                     kv_pipeline.consumer_release(rel_state)
                     rel_state.advance()
                     _epi(acc0, key0, 0,
-                         self, NJ, n_acc, par, m_lo, m_hi, own_off, o_base, o_lo, o_hi, r_base, sO, (tidx // 32) * 2, lane, tma_atom_o, mO_tma, mO, wg_base, (wtid // 32) * WARP_KEYS, use_tma_i, scale)
+                         self, NJ, n_acc, par, m_lo, m_hi, own_off, o_base, o_lo, o_hi, r_base, sO, (tidx // 32) * self.obuf + bsel, lane, tma_atom_o, mO_tma, mO, wg_base, (wtid // 32) * WARP_KEYS, use_tma_i, scale)
                     kv_pipeline.consumer_wait(read_state)
                     _mma_issue(mma_op, acc0, tCrK, tCrQ, read_state.index, wg, nkb)
                     read_state.advance()
@@ -417,8 +441,11 @@ class QsaIndexerScorePrefill:
                     kv_pipeline.consumer_release(rel_state)
                     rel_state.advance()
                     _epi(acc1, key0 + BLOCK_N, 1,
-                         self, NJ, n_acc, par, m_lo, m_hi, own_off, o_base, o_lo, o_hi, r_base, sO, (tidx // 32) * 2, lane, tma_atom_o, mO_tma, mO, wg_base, (wtid // 32) * WARP_KEYS, use_tma_i, scale)
+                         self, NJ, n_acc, par, m_lo, m_hi, own_off, o_base, o_lo, o_hi, r_base, sO, (tidx // 32) * self.obuf + bsel, lane, tma_atom_o, mO_tma, mO, wg_base, (wtid // 32) * WARP_KEYS, use_tma_i, scale)
                 key0 = (t_begin + 2 * n_pairs) * BLOCK_N
+                bsel = cutlass.Int32(0)
+                if cutlass.const_expr(self.obuf == 4):
+                    bsel = 2 * (n_pairs % 2)
                 if n_tiles - 2 * n_pairs == 2:
                     kv_pipeline.consumer_wait(read_state)
                     _mma_issue(mma_op, acc1, tCrK, tCrQ, read_state.index, wg, nkb)
@@ -427,18 +454,18 @@ class QsaIndexerScorePrefill:
                     kv_pipeline.consumer_release(rel_state)
                     rel_state.advance()
                     _epi(acc0, key0, 0,
-                         self, NJ, n_acc, par, m_lo, m_hi, own_off, o_base, o_lo, o_hi, r_base, sO, (tidx // 32) * 2, lane, tma_atom_o, mO_tma, mO, wg_base, (wtid // 32) * WARP_KEYS, use_tma_i, scale)
+                         self, NJ, n_acc, par, m_lo, m_hi, own_off, o_base, o_lo, o_hi, r_base, sO, (tidx // 32) * self.obuf + bsel, lane, tma_atom_o, mO_tma, mO, wg_base, (wtid // 32) * WARP_KEYS, use_tma_i, scale)
                     cute.nvgpu.warpgroup.wait_group(0)
                     kv_pipeline.consumer_release(rel_state)
                     rel_state.advance()
                     _epi(acc1, key0 + BLOCK_N, 1,
-                         self, NJ, n_acc, par, m_lo, m_hi, own_off, o_base, o_lo, o_hi, r_base, sO, (tidx // 32) * 2, lane, tma_atom_o, mO_tma, mO, wg_base, (wtid // 32) * WARP_KEYS, use_tma_i, scale)
+                         self, NJ, n_acc, par, m_lo, m_hi, own_off, o_base, o_lo, o_hi, r_base, sO, (tidx // 32) * self.obuf + bsel, lane, tma_atom_o, mO_tma, mO, wg_base, (wtid // 32) * WARP_KEYS, use_tma_i, scale)
                 else:
                     cute.nvgpu.warpgroup.wait_group(0)
                     kv_pipeline.consumer_release(rel_state)
                     rel_state.advance()
                     _epi(acc0, key0, 0,
-                         self, NJ, n_acc, par, m_lo, m_hi, own_off, o_base, o_lo, o_hi, r_base, sO, (tidx // 32) * 2, lane, tma_atom_o, mO_tma, mO, wg_base, (wtid // 32) * WARP_KEYS, use_tma_i, scale)
+                         self, NJ, n_acc, par, m_lo, m_hi, own_off, o_base, o_lo, o_hi, r_base, sO, (tidx // 32) * self.obuf + bsel, lane, tma_atom_o, mO_tma, mO, wg_base, (wtid // 32) * WARP_KEYS, use_tma_i, scale)
                 if use_tma_i != 0:
                     if lane == 0:
                         cute.arch.cp_async_bulk_wait_group(0, read=True)
@@ -455,14 +482,17 @@ def _epi(acc, key0, slot: cutlass.Constexpr, kern, NJ: cutlass.Constexpr, n_acc:
     NOWN = NJ // 2
     outs = cute.make_rmem_tensor(cute.make_layout(2 * NOWN), cutlass.Float32)
     for jj in cutlass.range_constexpr(NOWN):
-        out_lo, out_hi = _head_sum(acc, jj, par)
+        if cutlass.const_expr(kern.head_major):
+            out_lo, out_hi = _head_sum_hm(acc, jj)
+        else:
+            out_lo, out_hi = _head_sum(acc, jj, par)
         outs[2 * jj] = out_lo * scale
         outs[2 * jj + 1] = out_hi * scale
     if cutlass.const_expr(kern.tma_store):
         if use_tma_i != 0:
             # a tile entirely before the warpgroup's origin holds none of its keys
             if key0 >= wg_base:
-                _store_tma(outs, NOWN, m_lo, own_off, sO, buf0 + slot, lane, tma_atom_o, mO_tma,
+                _store_tma(outs, NOWN, kern.obuf, m_lo, own_off, sO, buf0 + slot, lane, tma_atom_o, mO_tma,
                            r_base, key0 - wg_base + warp_col)
         else:
             _store_direct(outs, NOWN, key0 + m_lo, key0 + m_hi, o_base, o_lo, o_hi, r_base,
@@ -493,14 +523,14 @@ def _store_direct(outs, NOWN: cutlass.Constexpr, key_lo, key_hi, o_base, o_lo, o
 
 
 @cute.jit
-def _store_tma(outs, NOWN: cutlass.Constexpr, m_lo, own_off, sO: cute.Tensor, buf, lane,
+def _store_tma(outs, NOWN: cutlass.Constexpr, obuf: cutlass.Constexpr, m_lo, own_off, sO: cute.Tensor, buf, lane,
                tma_atom_o: cute.CopyAtom, mO_tma: cute.Tensor, r_base, col0):
     """Stage this warp's 32-row x 16-key slice in shared memory and store it with
     one TMA bulk copy at (r_base, col0).  Two buffers per warp: before
     overwriting one, lane 0 waits until at most one of its stores (the other
     buffer's) is still reading shared memory."""
     if lane == 0:
-        cute.arch.cp_async_bulk_wait_group(1, read=True)
+        cute.arch.cp_async_bulk_wait_group(obuf - 1, read=True)
     cute.arch.sync_warp()
     k_lo = m_lo % WARP_KEYS
     for jj in cutlass.range_constexpr(NOWN):
@@ -539,6 +569,41 @@ def _mma_issue(mma_op, acc, tCrK, tCrQ, stage, wg, nkb: cutlass.Constexpr):
         )
         mma_atom.set(cute.nvgpu.warpgroup.Field.ACCUMULATE, True)
     cute.nvgpu.warpgroup.commit_group()
+
+
+@cute.jit
+def _head_sum_hm(acc, jj: cutlass.Constexpr):
+    """Head-major columns: n8 groups 2jj / 2jj+1 hold heads {0,1} / {2,3} of this
+    lane's row 4jj + lane % 4; (h0 + h1) + (h2 + h3), the order of _head_sum."""
+    j0 = 2 * jj
+    j1 = j0 + 1
+    out_lo = (cute.arch.fmax(acc[4 * j0 + 0], 0.0) + cute.arch.fmax(acc[4 * j0 + 1], 0.0)) + (
+        cute.arch.fmax(acc[4 * j1 + 0], 0.0) + cute.arch.fmax(acc[4 * j1 + 1], 0.0))
+    out_hi = (cute.arch.fmax(acc[4 * j0 + 2], 0.0) + cute.arch.fmax(acc[4 * j0 + 3], 0.0)) + (
+        cute.arch.fmax(acc[4 * j1 + 2], 0.0) + cute.arch.fmax(acc[4 * j1 + 3], 0.0))
+    return out_lo, out_hi
+
+
+@cute.jit
+def _load_q_head_major(mQ: cute.Tensor, sQ: cute.Tensor, wg, wtid, r_base, rows):
+    """Load this warpgroup's 32 query rows x 4 heads into its B tile in head-major
+    column order (16-byte chunks; rows past the batch are zero)."""
+    for t in cutlass.range_constexpr(ROWS_PER_WG * HEADS * HEAD_DIM // 8 // 128):
+        cid = wtid + 128 * t
+        n = cid // (HEAD_DIM // 8)
+        kc = cid % (HEAD_DIM // 8)
+        row = 4 * (n // 16) + (n // 2) % 4
+        head = 2 * ((n // 8) % 2) + n % 2
+        gr = r_base + row
+        v = cute.make_rmem_tensor(cute.make_layout(8), cutlass.BFloat16)
+        v.fill(0.0)
+        if gr < rows:
+            src = cute.make_tensor(
+                (mQ.iterator + (gr * HEADS + head) * HEAD_DIM + kc * 8).align(16), cute.make_layout(8)
+            )
+            cute.autovec_copy(src, v)
+        for e in cutlass.range_constexpr(8):
+            sQ[n, kc * 8 + e, wg] = v[e]
 
 
 @cute.jit
@@ -590,6 +655,9 @@ def run(
     nstage: int = 6,
     store: bool = True,
     aligned: bool = True,
+    head_major: bool = True,
+    tma_store: bool = True,
+    obuf: int = 2,
 ) -> None:
     """Launch the scorer. ``q [rows, 4, 128]``, ``k [keys, 128]`` (both bf16,
     contiguous), ``out [rows, width]`` fp32 with a unit column stride."""
@@ -599,10 +667,11 @@ def run(
     q2 = q.view(rows * HEADS, HEAD_DIM)
     if aligned and (out.stride(0) % 4 or out.data_ptr() % 16):
         raise ValueError("aligned QSA prefill scores need a 16-byte aligned row pitch")
-    key = (nstage, store, aligned)
+    key = (nstage, store, aligned, head_major, tma_store, obuf)
     fn = _COMPILED.get(key)
     if fn is None:
-        kern = QsaIndexerScorePrefill(nstage=nstage, store=store, aligned=aligned)
+        kern = QsaIndexerScorePrefill(nstage=nstage, store=store, aligned=aligned, head_major=head_major,
+                                      tma_store=tma_store, obuf=obuf)
         args = (
             from_dlpack(q2, assumed_align=16, enable_tvm_ffi=True).mark_layout_dynamic(leading_dim=1),
             from_dlpack(k, assumed_align=16, enable_tvm_ffi=True).mark_layout_dynamic(leading_dim=1),
@@ -614,7 +683,7 @@ def run(
         )
         fn = build_and_load_cute_dsl_kernel(
             "qsa_indexer_score_prefill_sm90",
-            f"bf16_d{HEAD_DIM}_h{HEADS}_ns{nstage}_st{int(store)}_al{int(aligned)}",
+            f"bf16_d{HEAD_DIM}_h{HEADS}_ns{nstage}_st{int(store)}_al{int(aligned)}_hm{int(head_major)}_ts{int(tma_store)}_ob{obuf}",
             lambda: cute.compile(
                 kern,
                 *args,
