@@ -218,6 +218,25 @@ def test_decode_scores_and_selection(B, Q, ctx):
     _check_selection(ref_rows, ref_lens, sel)
 
 
+@pytest.mark.parametrize("B,Q,ctx", [(3, 4, 40000), (4, 1, 9000), (2, 3, 20000)])
+def test_decode_scores_match_prefill_scorer_bitwise(B, Q, ctx):
+    # Float inputs.  Both scorers run the same WGMMA with the same relu / head-sum /
+    # scale order (that of SGLang's TileLang scorers), so a sequence's decode rows
+    # scored over its paged keys must equal the prefill scorer over the gathered
+    # keys bit for bit.
+    q8, kc, tab, L = _decode_batch(B, Q, ctx, ints=False)
+    scores, counts = qo.qsa_indexer_score_decode(q8, kc, tab, L, rows_per_seq=Q)
+    for b in range(B):
+        rows = slice(b * Q, (b + 1) * Q)
+        n = int(counts[rows].max())
+        keys = kc[tab[b, : -(-n // 16)].long()].reshape(-1, 128)[:n].contiguous()
+        st = torch.zeros(Q, dtype=torch.int32, device="cuda")
+        ref = qo.qsa_indexer_score_prefill(q8[rows, :4].contiguous(), keys, st, counts[rows], max(n, 1))
+        for i in range(Q):
+            c = int(counts[b * Q + i])
+            assert torch.equal(scores[b * Q + i, :c], ref[i, :c]), f"seq {b} row {i}"
+
+
 def test_cuda_graph_capture():
     q, k, st, en, width = _prefill_batch(512, 2, 20000, ints=False)
     out = torch.empty((512, 512), dtype=torch.int32, device="cuda")

@@ -363,6 +363,18 @@ def qsa_indexer_score_decode(
         counts = torch.empty(rows, dtype=torch.int32, device=q.device)
     if rows == 0:
         return out, counts
+    scale = float(score_scale if score_scale is not None else 1.0 / math.sqrt(HEAD_DIM))
+    if rows_per_seq <= 4 and page_size == 64 and q.stride(2) == 1 and q.stride(1) == HEAD_DIM and q.stride(0) == q.shape[1] * HEAD_DIM:
+        # WGMMA scorer: the same instruction (and op order) as SGLang's TileLang
+        # decode scorer, so the scores are bit-identical to it
+        from .cute_dsl import indexer_score_decode_sm90 as _dc
+
+        nseq = rows // rows_per_seq
+        tiles = -(-max_blocks // 64)
+        # ~4 CTAs per SM (3-stage ring: 52 KB of shared memory per CTA)
+        splits = max(1, min(tiles, -(-4 * _num_sms(q.device.index or 0) // max(nseq, 1))))
+        _dc.run(q, k_cache, _i32(page_table), _i32(seq_lens), out, counts, int(rows_per_seq), splits, scale)
+        return out, counts
     from ..experimental.qwen_3_5_block._cudnn_frost.gated_attention_block.kernels.qsa_score_paged import (
         run_qsa_score_paged,
     )
@@ -377,7 +389,7 @@ def qsa_indexer_score_decode(
         counts,
         None,
         top_k=TOPK,
-        scale=float(score_scale if score_scale is not None else 1.0 / math.sqrt(HEAD_DIM)),
+        scale=scale,
         stream=torch.cuda.current_stream(q.device).cuda_stream,
     )
     return out, counts
