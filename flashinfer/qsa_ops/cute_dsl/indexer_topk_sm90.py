@@ -298,18 +298,47 @@ def _topk_kernel(mSi: cute.Tensor, mOff: cute.Tensor, mLen: cute.Tensor, mOut: c
             ctr[0] = 0
             ctr[1] = 0
         cute.arch.sync_threads()
-        for g in cutlass.range(g0 + tid, g1, NT, unroll=4):
+        # Interior 16-byte groups lie entirely inside the window: one integer
+        # compare per element.  With est > 0 the raw bit pattern compares like
+        # _bits() (-0.0 is a negative int, below any est > 0); est == 0 keeps
+        # every element, -0.0 included, so only the folded value is stored.
+        ga = (off + 3) // 4
+        gb = (off + n) // 4
+        if ga > gb:
+            ga = gb
+        for g in cutlass.range(ga + tid, gb, NT, unroll=4):
             v = cute.make_rmem_tensor(cute.make_layout(4), cutlass.Int32)
             cute.autovec_copy(v4[g, None], v)
             for e in cutlass.range_constexpr(4):
-                i = 4 * g + e - off
-                if i >= 0 and i < n:
-                    x = _bits(v[e])
-                    if x >= est:
-                        c = cute.arch.atomic_add(ctr.iterator + 1, cutlass.Int32(1))
-                        if c < CAP:
-                            cb[c] = x
-                            ci[c] = i
+                if v[e] >= est or est == 0:
+                    c = cute.arch.atomic_add(ctr.iterator + 1, cutlass.Int32(1))
+                    if c < CAP:
+                        cb[c] = _bits(v[e])
+                        ci[c] = 4 * g + e - off
+        # the (at most two) partial groups at the window edges
+        if tid < 2:
+            g = g0
+            if tid == 1:
+                g = gb
+            # (DSL: and/or are only rewritten inside if-conditions, so nest them)
+            todo = cutlass.Boolean(False)
+            if tid == 0:
+                if g0 < ga:
+                    todo = cutlass.Boolean(True)
+            if tid == 1:
+                if gb < g1:
+                    if gb >= ga:
+                        todo = cutlass.Boolean(True)
+            if todo:
+                for e in cutlass.range_constexpr(4):
+                    i = 4 * g + e - off
+                    if i >= 0 and i < n:
+                        x = _bits(mSi[r, off + i])
+                        if x >= est:
+                            c = cute.arch.atomic_add(ctr.iterator + 1, cutlass.Int32(1))
+                            if c < CAP:
+                                cb[c] = x
+                                ci[c] = i
         cute.arch.sync_threads()
         m = ctr[1]
 
