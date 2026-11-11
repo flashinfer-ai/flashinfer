@@ -678,18 +678,7 @@ def test_prepare_and_run_resolve_the_same_program_for_a_trusted_cumsum_without_g
     assert prepared.program_name == "exactfused_bf16_varlen"
     assert prepared.preprocess_grid == (0, 1, 1)
     assert prepared.workspace_key == module._WorkspaceKey(
-        None,
-        1,
-        seqlen,
-        3,
-        3,
-        num_seqs,
-        torch.bfloat16,
-        False,
-        True,
-        False,
-        False,
-        "never",
+        None, 1, seqlen, 3, 3, num_seqs, torch.bfloat16, False, True, False, "never"
     )
     assert loads == [("exactfused_bf16_varlen", arch)]
     assert runner._workspaces.get(prepared.workspace_key).prepared
@@ -738,18 +727,7 @@ def test_prepare_and_run_resolve_the_same_program_for_a_trusted_cumsum_without_g
     assert launch["main"]["seq_chunk_cumsum"] is table
     assert (
         module._WorkspaceKey(
-            None,
-            1,
-            seqlen,
-            3,
-            3,
-            num_seqs,
-            torch.bfloat16,
-            False,
-            False,
-            True,
-            False,
-            "never",
+            None, 1, seqlen, 3, 3, num_seqs, torch.bfloat16, False, False, True, "never"
         )
         in runner._workspaces
     )
@@ -1329,7 +1307,7 @@ def test_prepare_resolves_the_shape_without_launching_without_gpu(monkeypatch):
     assert prepared == module.PreparedSSDCombined(
         program_name="chunkpar_bf16_batched",
         workspace_key=module._WorkspaceKey(
-            None, 1, 256, 2, 2, 1, torch.bfloat16, False, False, False, False, "always"
+            None, 1, 256, 2, 2, 1, torch.bfloat16, False, False, False, "always"
         ),
         grid=(16, 1, 1),
         preprocess_grid=(2, 1, 1),
@@ -1539,16 +1517,7 @@ def test_public_prepare_delegates_to_the_cake_runner_without_gpu():
         "num_seqs",
         "cu_seqlens",
         "out",
-        "final_states",
-        "initial_state_slots",
-        "final_state_slots",
-        "initial_state_flags",
-        "null_slot_id",
-        "checkpoint_token_indices",
-        "checkpoint_state_slots",
-        "checkpoint_states",
     }
-    assert kwargs["null_slot_id"] == -1
     runner._backend = "cute"
     with pytest.raises(NotImplementedError, match="backend='cake'"):
         runner.prepare(x=x, dt=dt, A=A, B=B, C=C)
