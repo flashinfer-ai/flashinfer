@@ -1522,7 +1522,7 @@ def test_nvfp4_w4a16_fp32_scales_and_routing(
             graph.replay()
             assert_w4a16_bits(actual_graph, expected)
         if alpha_source == "runtime":
-            # Omitted overrides restore the layer's configured defaults.
+            # Like W4A4, omitting an override retains the workspace's values.
             actual = layer.forward(
                 MoEEpTensors(
                     **{
@@ -1531,11 +1531,7 @@ def test_nvfp4_w4a16_fp32_scales_and_routing(
                     }
                 )
             )
-            default_reference = _nvfp4_reference_from_weights(
-                problem, weights, mode="w4a16"
-            )
-            assert not torch.equal(default_reference, expected)
-            assert_w4a16_bits(actual, default_reference)
+            assert_w4a16_bits(actual, expected)
     finally:
         if graph is not None:
             graph.reset()
