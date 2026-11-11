@@ -140,16 +140,7 @@ class MoEEpMegaLayer(nn.Module):
         validate_bootstrap_world_size(bootstrap)
 
         if backend.transformed_weights is None:
-            validate_fleet_weights(
-                weights,
-                fleet_params,
-                bootstrap.world_size,
-                **(
-                    {"allow_shared_expert": True}
-                    if getattr(self._kernel, "supports_shared_expert", False)
-                    else {}
-                ),
-            )
+            validate_fleet_weights(weights, fleet_params, bootstrap.world_size)
 
         self._weights: Optional[MoEWeightPack] = (
             weights if backend.transformed_weights is None else None
@@ -417,20 +408,8 @@ class MoEEpMegaLayer(nn.Module):
         _, backend_workspace, kernel = self._resolve_workspace(None)
         return kernel.workspace_output(backend_workspace)
 
-    def get_transformed_weights(self) -> Any:
-        """Return writable aliases of the prepared tensors used by execution.
-
-        The structure and tensor layouts are backend-specific, matching
-        ``MegaConfig.transformed_weights``. No tensors are copied. Callers
-        implementing expert migration must move every per-expert tensor and
-        any separately supplied per-expert normalization state together.
-
-        In-place updates preserve CUDA graph bindings. Finish previous reads
-        and weight transfers before publishing routing for the new placement;
-        keep tensor addresses, physical slot capacity, and EP membership fixed.
-        """
-        if self._destroyed:
-            raise MoEEpConfigError("MegaMoE layer has been destroyed")
+    def _get_transformed_weights(self) -> Any:
+        """Return this layer's one-time backend weight transformation."""
         if self._transformed is None:
             if not self._mega_config.preprocess_weights:
                 raise MoEEpConfigError(
@@ -578,7 +557,7 @@ class MoEEpMegaLayer(nn.Module):
 
     @staticmethod
     def _input_signature(t: "MoEEpTensors") -> tuple[Any, ...]:
-        signature = (
+        return (
             t.hidden_states.device,
             t.hidden_states.dtype,
             t.hidden_states.ndim,
@@ -592,21 +571,6 @@ class MoEEpMegaLayer(nn.Module):
             t.topk_weights.ndim,
             t.topk_weights.shape[1] if t.topk_weights.ndim > 1 else None,
         )
-
-        if (
-            getattr(t, "shared_hidden_states", None) is not None
-            or getattr(t, "shared_scales", None) is not None
-        ):
-            signature += tuple(
-                None
-                if value is None
-                else (value.device, value.dtype, value.ndim, tuple(value.shape[1:]))
-                for value in (
-                    getattr(t, "shared_hidden_states", None),
-                    getattr(t, "shared_scales", None),
-                )
-            )
-        return signature
 
     def _prepare_inputs(
         self,
@@ -681,7 +645,7 @@ class MoEEpMegaLayer(nn.Module):
             assert validation_key is not None
             self._forward_signatures[validation_key] = signature
 
-        transformed_weights = self.get_transformed_weights()
+        transformed_weights = self._get_transformed_weights()
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             kernel.validate_capture_ready(
                 backend_workspace,
