@@ -42,7 +42,7 @@ class QsaIndexerScorePrefill:
     """Warp-specialized WGMMA scorer: 1 producer warp + 2 consumer warpgroups."""
 
     def __init__(self, nstage: int = 6, store: bool = True, aligned: bool = True,
-                 head_major: bool = True, tma_store: bool = True, obuf: int = 2):
+                 head_major: bool = True, tma_store: bool = True, obuf: int = 4):
         self.nstage = nstage
         # head_major=True: the B tile's column n holds (row, head) with
         # n = 16 (row // 4) + 8 (head // 2) + 2 (row % 4) + head % 2, so each
@@ -657,7 +657,7 @@ def run(
     aligned: bool = True,
     head_major: bool = True,
     tma_store: bool = True,
-    obuf: int = 2,
+    obuf: int = 4,
 ) -> None:
     """Launch the scorer. ``q [rows, 4, 128]``, ``k [keys, 128]`` (both bf16,
     contiguous), ``out [rows, width]`` fp32 with a unit column stride."""
