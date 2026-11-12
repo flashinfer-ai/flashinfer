@@ -15,7 +15,9 @@
 # For linting consider using CI.
 # These manifest-authenticated generated sources must remain byte-exact.
 # Keep imported selective TopK CuTe DSL kernels byte-faithful to their source.
-files: ^(?!(?:flashinfer/moe_ep/kernels/flashinfer/bf16_rank_major/src/|csrc/cake_fmha/|flashinfer/experimental/attn_scores/kernels/selective_topk/))
+# The MOSCA package's vendored DeepGEMM headers are byte-identical to their pinned upstream commit
+# (vendor/deep_gemm.json), and its derived kernel header keeps upstream's layout; keep their bytes.
+files: ^(?!(?:flashinfer/moe_ep/kernels/flashinfer/bf16_rank_major/src/|csrc/cake_fmha/|flashinfer/experimental/attn_scores/kernels/selective_topk/|flashinfer/experimental/mosca/csrc/(?:vendor/|megamoe/sm100_fp8_fp4_mega_moe\.cuh$)))
 
 # Provider exports and manifest-sealed generated kernels keep their source bytes.
 # Maintained adapters under moe_ep/shims/ remain checked.
