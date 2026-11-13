@@ -24,7 +24,7 @@ from .weights import (
 
 if TYPE_CHECKING:
     from ......tensors import MoEEpTensors
-    from flashinfer.moe_ep.shims.sm120.split_cutedsl import TransformedWeights
+    from ......kernel_src.sm120.split_cutedsl_megakernel import TransformedWeights
 
 
 def _effective_clamp(
@@ -94,7 +94,7 @@ class Sm120Mxfp4Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
         )
 
     def _allocate_workspace(self, fleet_params: FleetParams) -> Any:
-        from flashinfer.moe_ep.shims.sm120.split_cutedsl import (
+        from ......kernel_src.sm120.split_cutedsl_megakernel import (
             MegaMoESm120W4A8Config,
             allocate_workspace,
         )
@@ -142,7 +142,7 @@ class Sm120Mxfp4Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
         workspace: Any,
         compile_tokens_per_rank: int | None,
     ) -> None:
-        from flashinfer.moe_ep.shims.sm120.split_cutedsl import (
+        from ......kernel_src.sm120.split_cutedsl_megakernel import (
             set_compile_tokens_per_rank,
         )
 
@@ -155,7 +155,7 @@ class Sm120Mxfp4Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
         *,
         quantize_input: bool,
     ) -> None:
-        from flashinfer.moe_ep.shims.sm120.split_cutedsl import stage_inputs
+        from ......kernel_src.sm120.split_cutedsl_megakernel import stage_inputs
 
         compile_bucket = workspace._compile_bucket
         stage_inputs(
@@ -181,9 +181,7 @@ class Sm120Mxfp4Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
         *,
         output: torch.Tensor | None,
     ) -> torch.Tensor:
-        from flashinfer.moe_ep.shims.sm120.split_cutedsl import (
-            run_split_mega_moe,
-        )
+        from ......kernel_src.sm120.split_cutedsl_megakernel import run_split_mega_moe
 
         direct_output = (
             output

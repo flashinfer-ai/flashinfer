@@ -12,7 +12,6 @@ from ......core.kernel.registry import register_mega_kernel
 from ......core.runtime import bf16_cutedsl_runtime_requirements
 from ......core.validation.common import validate_mega_arch, validate_mega_fleet_params
 from ......weights import MoEWeightPack
-from ..ep_tuning import BlackwellEpTuningMixin
 from ..common.bf16_staging import (
     stage_mega_moe_inputs,
     validate_bf16_forward_inputs,
@@ -22,12 +21,6 @@ from .weights import (
     TransformedMegaWeights,
     preprocess_mega_weights,
     validate_transformed_mega_weights,
-)
-
-from ..common.activation_batch_invariant import batch_invariant_numerical_metadata
-
-from flashinfer.moe_ep.backends.mega.kernel.sm100.common.activation_batch_invariant import (
-    batch_invariant_variant_kwargs,
 )
 
 if TYPE_CHECKING:
@@ -45,7 +38,7 @@ def _clamp(config: Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig) -> float | None:
 @register_mega_kernel(
     "sm100_bf16_bf16_bf16_cutedsl", deprecated_aliases=("bf16_cutedsl",)
 )
-class Bf16CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
+class Bf16CutedslMegaKernelBackend(MegaKernelBackend):
     supports_output_view = True
 
     @classmethod
@@ -82,7 +75,7 @@ class Bf16CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
             bootstrap.world_size,
             intermediate_size=self._kernel_config.intermediate_size,
             top_k=self._kernel_config.top_k,
-            # The drop's own shim bound (shims/sm100/cutedsl_megamoe/pre_unification/
+            # The drop's own shim bound (kernel_src/sm100/cutedsl_megamoe/shim/
             # bf16.py): hidden % 32, intermediate % 64 — not the deep_gemm
             # SF-word 128 default. 32 covers hidden here; the stricter
             # intermediate bound is enforced below.
@@ -118,7 +111,7 @@ class Bf16CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
 
     supports_live_token_tuning = True
     _knob_cache_module = (
-        "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.knob_cache"
+        "flashinfer.moe_ep.kernel_src.sm100.cutedsl_megamoe.shim.knob_cache"
     )
 
     def _tuning_key(self, fleet_params: FleetParams) -> dict[str, Any]:
@@ -143,7 +136,6 @@ class Bf16CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
                 BF16_BATCH_INVARIANT_VERSION if k.batch_invariant else None
             ),
             gate_up_clamp=_clamp(k),
-            **(batch_invariant_variant_kwargs(k) if k.batch_invariant else {}),
         )
 
     def batch_invariant_fingerprint(self, fleet_params: FleetParams) -> str | None:
@@ -160,7 +152,7 @@ class Bf16CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
         )
 
     def _allocate_workspace(self, fleet_params: FleetParams) -> Any:
-        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
+        from ......kernel_src.sm100.cutedsl_megamoe import (
             get_symm_buffer_for_bf16_mega_moe,
         )
 
@@ -178,7 +170,6 @@ class Bf16CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
             enable_in_kernel_fc2_reduce=config.enable_in_kernel_fc2_reduce,
             use_custom_finalize=config.finalize_mode is FinalizeMode.NONE,
             batch_invariant=config.batch_invariant,
-            **batch_invariant_numerical_metadata(config),
             knobs=self._workspace_knobs(fleet_params),
         )
         if config.finalize_mode is FinalizeMode.NONE:
@@ -190,11 +181,7 @@ class Bf16CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
             workspace._unfinalized_weights = (
                 torch.ones_like(workspace.topk_weights)
                 if config.apply_routing_weights_before_fc2
-                else (
-                    torch.empty_like(workspace.topk_weights)
-                    if config.batch_invariant
-                    else workspace.topk_weights
-                )
+                else workspace.topk_weights
             )
         return workspace
 
@@ -219,9 +206,7 @@ class Bf16CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
         self, t: "MoEEpTensors", workspace: Any, *, quantize_input: bool
     ) -> None:
         del quantize_input
-        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-            note_staged_tokens,
-        )
+        from ......kernel_src.sm100.cutedsl_megamoe import note_staged_tokens
 
         stage_mega_moe_inputs(
             t.hidden_states,
@@ -240,10 +225,7 @@ class Bf16CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
         *,
         output: torch.Tensor | None,
     ) -> torch.Tensor:
-        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-            bf16_mega_moe,
-            staged_tokens,
-        )
+        from ......kernel_src.sm100.cutedsl_megamoe import bf16_mega_moe, staged_tokens
 
         if self.supports_unfinalized_output:
             raise ValueError("finalize_mode=NONE requires compute_unfinalized()")
@@ -264,9 +246,7 @@ class Bf16CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
             num_tokens = staged
 
         if self._autotune_pending:
-            from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-                autotune_bf16_mega_moe,
-            )
+            from ......kernel_src.sm100.cutedsl_megamoe import autotune_bf16_mega_moe
 
             self._autotune_winner = autotune_bf16_mega_moe(
                 output,
@@ -294,7 +274,7 @@ class Bf16CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
         workspace: Any,
         transformed_weights: TransformedMegaWeights,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
+        from ......kernel_src.sm100.cutedsl_megamoe import (
             MegaMoEBf16Inputs,
             staged_tokens,
         )
@@ -320,17 +300,6 @@ class Bf16CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
             num_tokens=num_tokens,
         )
         partials, _root, _region = workspace._frontend.custom_finalize_workspace()
-        if self._kernel_config.batch_invariant:
-            weights = workspace._unfinalized_weights[:num_tokens]
-            if self._kernel_config.apply_routing_weights_before_fc2:
-                weights.fill_(1.0)
-            else:
-                weights.copy_(workspace.topk_weights[:num_tokens])
-            weights.masked_fill_(
-                (workspace.topk_idx[:num_tokens] < 0)
-                | (workspace.topk_idx[:num_tokens] >= workspace.num_total_experts),
-                0,
-            )
         return (
             partials[:num_tokens].view(
                 num_tokens * self._kernel_config.top_k, workspace.hidden
@@ -374,7 +343,7 @@ class Bf16CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
         import sys
 
         quant_stage = sys.modules.get(
-            "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.quant_stage"
+            "flashinfer.moe_ep.kernel_src.sm100.cutedsl_megamoe.shim.quant_stage"
         )
         topk_idx = getattr(workspace, "topk_idx", None)
         if quant_stage is not None and topk_idx is not None:

@@ -350,14 +350,6 @@ def test_public_fingerprint_registry_and_default_options(arch, cc):
         "apply_routing_weights_before_fc2",
         "gate_up_clamp",
         "arch",
-        "activation",
-        "swiglu_alpha",
-        "swiglu_beta",
-        "situ_beta",
-        "situ_linear_beta",
-        "per_token_scale",
-        "combine_dtype",
-        "output_mode",
     } == set(info.optional)
     assert class_name("megamoe_bf16") == "megamoe.bf16"
     assert fingerprint("megamoe_bf16", **SHAPE, arch=arch) == spec_fingerprint(
@@ -428,7 +420,7 @@ import sys
 from flashinfer.batch_invariant import fingerprint
 value = fingerprint('megamoe_bf16', hidden=96, intermediate=128, top_k=3,
                     num_experts=4, arch=sys.argv[1])
-prefix = 'flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification'
+prefix = 'flashinfer.moe_ep.kernel_src.sm100.cutedsl_megamoe'
 assert not any(name == prefix or name.startswith(prefix + '.') for name in sys.modules)
 print(value)
 """
@@ -448,7 +440,7 @@ def test_autotune_records_the_effective_launch_clamp_receipt(
 ):
     import torch
 
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
+    from flashinfer.moe_ep.kernel_src.sm100.cutedsl_megamoe.shim import (
         autotune,
         bf16,
         knob_cache,
