@@ -461,7 +461,7 @@ def create_mma_task_dual_transform_kv(
             consume_staged_qk_mma(
                 tmem_k, tmem_s0, q_desc, "k_desc_0", "qk_mma_head", WorkStage.Head, cfg
             )
-            with domain_loop(0, domain, 1, unroll=1):
+            with domain_loop(0, runtime_domain_end(domain), 1, unroll=1):
                 consume_staged_qk_mma(
                     tmem_k,
                     tmem_s0,
