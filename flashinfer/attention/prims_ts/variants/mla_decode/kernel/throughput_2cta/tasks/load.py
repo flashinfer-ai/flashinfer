@@ -16,7 +16,7 @@
 
 from cutlass.experimental.task_scheduling.schedule_builder import domain_loop, schedule
 from cutlass.experimental.task_scheduling.task import Task
-from ...device.schedule import captured_loop_bounds, staged_kv_tma_load, work_queue_tail
+from ...device.schedule import captured_loop_bounds, staged_kv_tma_load
 from ..resources import (
     PageOffsetWindowResource,
     SmemKResource,
@@ -43,25 +43,25 @@ def create_load_combined_task(
     @schedule
     def combined_schedule(smem_q, smem_k, smem_v, page_offsets, work_queue=None):
         """Acquire paired K/V stages, convert once, and publish V after peer DSMEM completion."""
-        smem_q.init_load_state()
-        smem_k.init_load_state()
-        smem_v.init_load_state()
-        smem_k.bind_sparse_request()
-        smem_q.acquire()
-        smem_q.tma_load()
-        smem_q.commit()
-        with domain_loop(loop_start, loop_end, loop_step):
-            page_offsets.wait()
-            page_stage = page_offsets.sparse_stage()
-            smem_k.acquire()
-            smem_v.acquire()
-            smem_v.combined_stage()
-            smem_k.tma_load_shared(page_offset_stage=page_stage)
-            smem_k.commit()
-            smem_v.tma_load_shared(page_offset_stage=page_stage)
-            smem_v.commit()
-            page_offsets.release()
-        work_queue_tail(work_queue, advance_label="advance_tile")
+        with work_tile_region(work_queue):
+            smem_q.init_load_state()
+            smem_k.init_load_state()
+            smem_v.init_load_state()
+            smem_k.bind_sparse_request()
+            smem_q.acquire()
+            smem_q.tma_load()
+            smem_q.commit()
+            with domain_loop(loop_start, loop_end, loop_step):
+                page_offsets.wait()
+                page_stage = page_offsets.sparse_stage()
+                smem_k.acquire()
+                smem_v.acquire()
+                smem_v.combined_stage()
+                smem_k.tma_load_shared(page_offset_stage=page_stage)
+                smem_k.commit()
+                smem_v.tma_load_shared(page_offset_stage=page_stage)
+                smem_v.commit()
+                page_offsets.release()
 
     captured = combined_schedule(smem_q, smem_k, smem_v, page_offsets, work_queue)
     return task_class(

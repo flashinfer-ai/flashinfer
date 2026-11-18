@@ -40,6 +40,13 @@ class MlaOutputTmaTask(MlaTask):
 class MlaStagedOutputTask(MlaTask):
     """Correction task that drains its per-warp output TMA stores at exit."""
 
+    if TS_TREE_WALKING_TASK:
+
+        @cute.jit
+        def _drain(self) -> None:
+            super()._drain()
+            prims.cp_async_bulk_wait_group(0)
+
     @cute.jit
     def drain_mla_work_tile_tails(self):
         MlaTask.drain_mla_work_tile_tails(self)
