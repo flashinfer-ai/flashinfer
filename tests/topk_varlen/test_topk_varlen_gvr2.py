@@ -3231,7 +3231,7 @@ _BF16_DENSE_BIT = 4  # gvr2_topk_decode.BF16_DENSE
 def _dense_main_compiled(rows, msl_c, top_k):
     """Whether a gvr_main engine of this launch's plan was compiled with one-code bins
     (the reach check of the BF16_DENSE rows: the plan's tuple with the bit in its mode)."""
-    from flashinfer.topk_varlen.kernels import gvr2_topk_decode as _dev
+    _dev = _host._device()  # the device module every compile goes through
 
     n_route = max(msl_c, top_k + 1)
     tpl, _, _, _ = _host._main_engine(rows, n_route, msl_c, top_k, False)
