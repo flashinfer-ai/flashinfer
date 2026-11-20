@@ -536,7 +536,7 @@ def test_planner_snake_order():
 def test_planner_array_path_matches_loop(monkeypatch):
     """A batch whose units are all fused is planned as one array (``plan.fused_units_array``) and paired as one
     (``engine.pair_units_array``): the descriptor table, the unit order and the paired table are the per-unit loop's (a host
-    placement: the same plan). The list form is produced on demand and retires the array (``Plan.table``)."""
+    placement: the same plan), in both mask modes. The list form is produced on demand and retires the array (``Plan.table``)."""
     import numpy as np
 
     from flashinfer.attention.batch_invariant import engine as E
@@ -544,7 +544,7 @@ def test_planner_array_path_matches_loop(monkeypatch):
 
     def batch(
         reqs, page
-    ):  # (q_len, cached prefix) per request -> qo_indptr, kv_indptr, kv_last_page_len
+    ):  # (q_len, cached prefix) per request (kv_len = q_len + prefix) -> qo_indptr, kv_indptr, kv_last_page_len
         qo, kv, last = [0], [0], []
         for q_len, prefix in reqs:
             n = -(-(q_len + prefix) // page)
@@ -597,12 +597,57 @@ def test_planner_array_path_matches_loop(monkeypatch):
             False,
         ),  # under ARRAY_PLAN_MIN_UNITS
     ]
-    for reqs, Hq, Hkv, D, page, wl, policy, sm, grid, arrayed in cases:
+    # the non-causal class: every tile of a request spans [0, kv_len), fewer keys than query tokens included
+    cross = [
+        (4096, 0),
+        (100, 7),
+        (0, 40),
+        (3000, -2000),
+        (1, 5),
+        (1024, 512),
+        (700, -699),
+    ]
+    nc_cases = [
+        ([(1024, 0)] * 32, 64, 8, 64, 16, -1, "auto", 148, 0, True),
+        (cross, 32, 8, 128, 16, -1, "auto", 8, 37, True),
+        (cross, 24, 4, 64, 1, -1, "fused", 212, 0, True),
+        (cross, 16, 8, 256, 64, -1, "fused", 148, 0, True),
+        (
+            [(8, 4000 + 3 * i) for i in range(400)],
+            64,
+            8,
+            128,
+            16,
+            -1,
+            "auto",
+            148,
+            0,
+            True,
+        ),  # multi-token decode, 64-row units
+        (cross, 16, 8, 256, 64, -1, "auto", 8, 0, False),
+        (cross, 32, 8, 128, 16, -1, "split", 148, 0, False),
+        (
+            [(4, 4092)] * 400,
+            8,
+            8,
+            128,
+            16,
+            -1,
+            "auto",
+            148,
+            0,
+            False,
+        ),  # multi-token decode on the Swaps body
+    ]
+    modes = [(c, True) for c in cases] + [(c, False) for c in nc_cases]
+    for (reqs, Hq, Hkv, D, page, wl, policy, sm, grid, arrayed), causal in modes:
         qo, kv, last = batch(reqs, page)
-        kw = dict(small_swap=True, swap_max_rows=E.SWAPS_MAX_ROWS, grid=grid)
+        kw = dict(
+            small_swap=True, swap_max_rows=E.SWAPS_MAX_ROWS, grid=grid, causal=causal
+        )
         plan = P.build_plan(qo, kv, last, Hq, Hkv, D, page, wl, policy, sm, **kw)
         table = plan.table()
-        assert (table is not None) == arrayed, (reqs[:2], D, policy)
+        assert (table is not None) == arrayed, (reqs[:2], D, policy, causal)
         with monkeypatch.context() as m:
             m.setattr(P, "ARRAY_PLAN_MIN_UNITS", 1 << 62)
             ref = P.build_plan(qo, kv, last, Hq, Hkv, D, page, wl, policy, sm, **kw)
@@ -614,6 +659,11 @@ def test_planner_array_path_matches_loop(monkeypatch):
                     ref.desc, pair_grid
                 )
         assert plan.desc == ref.desc and plan.table() is None
+        if arrayed and not causal:
+            assert all(
+                (d[P.F_TILE_LO], d[P.F_TILE_HI]) == (0, -(-d[P.F_KVLEN] // P.TILE_KEYS))
+                for d in plan.desc
+            )
         assert (plan.groups, plan.group_inkernel, plan.ws_rows, plan.grid) == (
             ref.groups,
             ref.group_inkernel,
