@@ -152,36 +152,6 @@ def _check_pool(pool: torch.Tensor, HV: int, device: torch.device) -> None:
         )
 
 
-_READ = (
-    "q",
-    "k",
-    "v",
-    "g",
-    "beta",
-    "ssm_state_indices",
-    "num_accepted_tokens",
-    "A_log",
-    "dt_bias",
-)
-
-
-def _check_output_apart(output: torch.Tensor, read) -> None:
-    """A verify writes ``output`` while other blocks still read ``read`` (name, tensor as the kernel gets it):
-    refused when they share memory. A tensor that is not contiguous is read through a copy."""
-    lo = output.data_ptr()
-    hi = lo + output.numel() * 2
-    for name, t in read:
-        if t is None or not t.is_contiguous():
-            continue
-        a = t.data_ptr()
-        if a < hi and lo < a + t.numel() * t.element_size():
-            raise unsupported(
-                CLASS,
-                f"an output that shares memory with {name}",
-                "an output buffer of its own",
-            )
-
-
 def _slot_ids(
     indices: Optional[torch.Tensor], N: int, device: torch.device, S: int
 ) -> torch.Tensor:
@@ -809,11 +779,6 @@ def _verify(
     ep = get_pool(initial_state)
     scale_f = HEAD_DIM**-0.5 if scale is None else float(scale)
     packed = _pack(q, k, v, g, beta, H, HV)
-    if output is not None:
-        _check_output_apart(
-            output,
-            zip(_READ, (*packed, slot_ids, accepted, A_log, dt_bias), strict=True),
-        )
     rows = (
         torch.empty_like(packed[2])
         if output is None
@@ -830,6 +795,7 @@ def _verify(
         lower_bound,
         scale_f,
         T,
+        caller_output=output is not None,
     )
     return rows
 

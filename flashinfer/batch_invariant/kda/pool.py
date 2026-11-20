@@ -372,15 +372,45 @@ class ExactPool:
         lower_bound: float,
         scale: float,
         tokens: int,
+        caller_output: bool = False,
     ) -> None:
         """The slots' pending verifies settled with ``accepted``, then ``tokens`` packed rows per sequence appended
-        behind a record; their rows go to ``out``. Two launches, nothing read back."""
+        behind a record; their rows go to ``out``. Two launches, nothing read back. A ``caller_output`` that shares
+        memory with a tensor the span reads is refused before anything runs."""
         rec = self.verify_record()
         # every copy the span needs is made before the settlement changes the slot
-        A_log, dt_bias = (
-            A_log.contiguous(),
-            dt_bias.reshape(self.H, HEAD_DIM).contiguous(),
-        )
+        if not (A_log.is_contiguous() and dt_bias.is_contiguous()):
+            A_log, dt_bias = A_log.contiguous(), dt_bias.contiguous()
+        if caller_output:
+            # blocks write their rows while others still read: byte ranges of what the kernel is handed
+            lo = out.data_ptr()
+            n = out.numel() * 2
+            hi = lo + n
+            q, k, v, g, beta = packed
+            ids = 4 * slot_ids.numel()
+            read = (
+                (q, n, "q"),
+                (k, n, "k"),
+                (v, n, "v"),
+                (g, n, "g"),
+                (beta, n // HEAD_DIM, "beta"),
+                (slot_ids, ids, "ssm_state_indices"),
+                (
+                    slot_ids if accepted is None else accepted,
+                    ids,
+                    "num_accepted_tokens",
+                ),
+                (A_log, 4 * self.H, "A_log"),
+                (dt_bias, 4 * self.H * HEAD_DIM, "dt_bias"),
+            )
+            for t, size, name in read:
+                a = t.data_ptr()
+                if a < hi and lo < a + size:
+                    raise unsupported(
+                        CLASS,
+                        f"an output that shares memory with {name}",
+                        "an output buffer of its own",
+                    )
         self.settle(pool, slot_ids, accepted, tokens)
         self.span(
             pool,
