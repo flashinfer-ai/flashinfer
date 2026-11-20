@@ -75,9 +75,11 @@ __global__ void __launch_bounds__(NTHR)
   const int pending = m[0], after = m[1], before = m[2], saved = m[3];
   const int c0 = cnt[sh];
   const bool moved = replaced(S32, stamp + sh * STAMP, c0);
-  // the record stands only while the count word (every later write renumbers it) and the state
-  // are as the verify left them
-  const bool live = pending > 0 && c0 == after && !moved;
+  // the record stands only while the count word (every later write renumbers it), the state and
+  // the prefix are as the verify left them
+  const bool live =
+      pending > 0 && c0 == after && !moved &&
+      !replaced(pref + sh * D, phist + (sh * cap + (pending > 0 ? pending - 1 : 0)) * D, 0);
   const int a = accepted ? (accepted[b] < 0 ? 0 : accepted[b]) : pending;
   const bool back = live && a < pending;
   const int pos = before + a;

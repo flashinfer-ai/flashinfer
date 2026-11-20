@@ -152,25 +152,29 @@ def _check_pool(pool: torch.Tensor, HV: int, device: torch.device) -> None:
         )
 
 
-def _span(t: torch.Tensor) -> Tuple[int, int]:
-    """The byte range ``t`` reaches in its storage (strides included)."""
-    reach = (
-        sum((n - 1) * abs(s) for n, s in zip(t.shape, t.stride(), strict=True)) + 1
-        if t.numel()
-        else 0
-    )
-    lo = t.data_ptr()
-    return lo, lo + reach * t.element_size()
+_READ = (
+    "q",
+    "k",
+    "v",
+    "g",
+    "beta",
+    "ssm_state_indices",
+    "num_accepted_tokens",
+    "A_log",
+    "dt_bias",
+)
 
 
-def _check_output_apart(output: torch.Tensor, others) -> None:
-    """A verify writes ``output`` while other blocks still read these tensors: refused when they share memory."""
-    lo, hi = _span(output)
-    for name, t in others:
-        if not isinstance(t, torch.Tensor) or t.device != output.device:
+def _check_output_apart(output: torch.Tensor, read) -> None:
+    """A verify writes ``output`` while other blocks still read ``read`` (name, tensor as the kernel gets it):
+    refused when they share memory. A tensor that is not contiguous is read through a copy."""
+    lo = output.data_ptr()
+    hi = lo + output.numel() * 2
+    for name, t in read:
+        if t is None or not t.is_contiguous():
             continue
-        a, b = _span(t)
-        if lo < b and a < hi:
+        a = t.data_ptr()
+        if a < hi and lo < a + t.numel() * t.element_size():
             raise unsupported(
                 CLASS,
                 f"an output that shares memory with {name}",
@@ -795,24 +799,21 @@ def _verify(
                 "an output of another size, dtype, layout or device than v",
                 "a contiguous bf16 output of v's size on the inputs' device",
             )
-        _check_output_apart(
-            output,
-            (
-                ("the state pool", initial_state),
-                ("q", q),
-                ("k", k),
-                ("v", v),
-                ("g", g),
-                ("beta", beta),
-                ("A_log", A_log),
-                ("dt_bias", dt_bias),
-                ("ssm_state_indices", ssm_state_indices),
-                ("num_accepted_tokens", num_accepted_tokens),
-            ),
-        )
+        lo, hi = output.data_ptr(), initial_state.data_ptr()
+        if lo < hi + initial_state.numel() * 4 and hi < lo + output.numel() * 2:
+            raise unsupported(
+                CLASS,
+                "an output that shares memory with the state pool",
+                "an output buffer of its own",
+            )
     ep = get_pool(initial_state)
     scale_f = HEAD_DIM**-0.5 if scale is None else float(scale)
     packed = _pack(q, k, v, g, beta, H, HV)
+    if output is not None:
+        _check_output_apart(
+            output,
+            zip(_READ, (*packed, slot_ids, accepted, A_log, dt_bias), strict=True),
+        )
     rows = (
         torch.empty_like(packed[2])
         if output is None

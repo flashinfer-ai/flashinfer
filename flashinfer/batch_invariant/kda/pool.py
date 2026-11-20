@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import functools
 import math
+import threading
 import weakref
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -45,6 +46,8 @@ _Key = Tuple[int, int, Tuple[int, ...]]
 _POOLS: Dict[_Key, Tuple["ExactPool", Any]] = {}
 #: Side states an overlapping extent took over from: kept with the buffer, since a captured graph may still write them.
 _RETIRED: Dict[_Key, "ExactPool"] = {}
+#: One thread at a time creates a pool's side state or its verify record.
+_LOCK = threading.Lock()
 
 
 @functools.cache
@@ -92,6 +95,14 @@ def pool_key(pool: torch.Tensor) -> _Key:
 def get_pool(pool: torch.Tensor) -> "ExactPool":
     """The class's state next to ``pool``: created on first use, released when the pool's storage is freed."""
     key = pool_key(pool)
+    entry = _POOLS.get(key)
+    if entry is not None and not entry[1].expired():
+        return entry[0]
+    with _LOCK:
+        return _new_pool(pool, key)
+
+
+def _new_pool(pool: torch.Tensor, key: _Key) -> "ExactPool":
     entry = _POOLS.get(key)
     if entry is not None and not entry[1].expired():
         return entry[0]
@@ -311,7 +322,9 @@ class ExactPool:
                     "a verify or a settlement first run on a pool inside a CUDA graph capture",
                     "one eager verify on the pool before the capture",
                 )
-            self.record = VerifyRecord(self.slots, self.H, CHUNK, self.device)
+            with _LOCK:
+                if self.record is None:
+                    self.record = VerifyRecord(self.slots, self.H, CHUNK, self.device)
         return self.record
 
     def settle(
