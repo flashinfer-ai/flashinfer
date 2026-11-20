@@ -262,7 +262,8 @@ class StaticPlan:
         self.rep_ok = g <= REP_ROWS and not q2
         # TMEM columns per load of the softmax's whole-row copy of S: 32-column pieces; 64-column pieces (two loads per tile and
         # warpgroup) under the paired placement at D = 64 on the 228 KB parts with the hardware row maximum (sm_103), the one build
-        # they measured faster in (slower for the one-warpgroup body and on sm_107). The same columns reach the same registers
+        # they measured faster in (slower for the one-warpgroup body and on sm_107). The same columns reach the same registers, and
+        # the mask and the masked tile's register maximum follow the load, so the choice is the same in both mask modes
         self.s_load_cols = (
             64 if q2 and D == 64 and hw_rowmax and self.cap < (300 << 10) else 32
         )
@@ -292,7 +293,8 @@ class StaticPlan:
         )  # physical ring slots (kv_slots counts whole-tile equivalents)
         self.box_rows = min(page, self.slot_keys)  # keys per TMA box
         # the producer reads a slot's page ids before it acquires the slot (producer.issue_slot) on a two-slot ring, where it waits for
-        # nearly every slot; with a deeper ring the slot is usually free and the plain order measured as fast or faster
+        # nearly every slot; with a deeper ring the slot is usually free and the plain order measured as fast or faster. The load
+        # warp reads the unit's tile range only, so both mask modes take it
         self.lookup_ahead = self.n_slots <= 2 and not ragged
         self.boxes_per_slot = self.slot_keys // self.box_rows  # per 64-wide half
         self.boxes_per_tile = self.T // self.box_rows

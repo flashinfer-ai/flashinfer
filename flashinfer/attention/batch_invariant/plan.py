@@ -444,7 +444,8 @@ def build_plan(
     kv_lens = kv_lengths(kv_indptr, kv_last_page_len, page)
     if split_policy != "split":
         # every unit fused and no Swaps-body batch: the table as one array (the rows and the order of the loop below). "auto" fuses
-        # every tile from 2 x SM tiles up when the merged state is in TMEM (no narrow or wide split, no D = 256 decode-unit rule)
+        # every tile from 2 x SM tiles up when the merged state is in TMEM (no narrow or wide split, no D = 256 decode-unit rule).
+        # Both mask modes: the unit kinds read the tile count only, the mode enters through the tiles' visible ranges
         n_tiles, max_rows = fused_units_count(qo_indptr, Hkv, g, tpt)
         if (
             n_tiles >= ARRAY_PLAN_MIN_UNITS
@@ -452,7 +453,7 @@ def build_plan(
             and (split_policy == "fused" or (n_tiles >= 2 * sm_count and om_in_tmem(D)))
         ):
             arr = fused_units_array(
-                qo_indptr, kv_indptr, kv_lens, Hkv, g, tpt, T, C, window_left
+                qo_indptr, kv_indptr, kv_lens, Hkv, g, tpt, T, C, window_left, causal
             )
             order = np.argsort(-(arr[:, F_TILE_HI] - arr[:, F_TILE_LO]), kind="stable")
             wave = min(len(arr), grid if grid > 0 else sm_count)
@@ -669,27 +670,39 @@ def fused_units_array(
     T: int,
     C: int,
     window_left: int,
+    causal: bool = True,
 ) -> np.ndarray:
     """The descriptor rows of a batch whose units are all fused (mode 0, every present chunk of the tile), in ``build_plan``'s
     generation order (request, Q tile, KV head) as an ``(units, DESC_FIELDS)`` int32 array: the loop's integer arithmetic per
-    column."""
+    column. ``causal``: the mask mode; a non-causal tile's visible range is the request's ``[0, kv_len)``."""
     qo = np.asarray(qo_indptr, dtype=np.int64)
     kvp = np.asarray(kv_indptr, dtype=np.int64)
     q_lens = qo[1:] - qo[:-1]
     kvl = np.asarray(kv_lens, dtype=np.int64)
-    bad = np.flatnonzero((q_lens > 0) & (kvl < q_lens))
-    assert bad.size == 0, (
-        f"request {int(bad[0])}: kv_len {int(kvl[bad[0]])} < q_len {int(q_lens[bad[0]])} (bottom-right causal needs kv_len >= q_len)"
-    )
+    if causal:
+        bad = np.flatnonzero((q_lens > 0) & (kvl < q_lens))
+        assert bad.size == 0, (
+            f"request {int(bad[0])}: kv_len {int(kvl[bad[0]])} < q_len {int(q_lens[bad[0]])} (bottom-right causal needs kv_len >= q_len)"
+        )
+    else:
+        bad = np.flatnonzero((q_lens > 0) & (kvl < 1))
+        assert bad.size == 0, (
+            f"request {int(bad[0])}: {int(q_lens[bad[0]])} query tokens over no key (a non-causal row needs a visible key)"
+        )
     per_req = -(-q_lens // tpt)  # Q tiles per request (none for an empty request)
     req = np.repeat(np.arange(q_lens.size), per_req)
     tok0 = (np.arange(req.size) - (np.cumsum(per_req) - per_req)[req]) * tpt
     q_len = q_lens[req]
     kv_len = kvl[req]
     ntok = np.minimum(tpt, q_len - tok0)
-    p_first = kv_len - q_len + tok0
-    l_max = p_first + ntok
-    lo_min = np.maximum(0, p_first - window_left) if window_left >= 0 else 0 * p_first
+    if causal:
+        p_first = kv_len - q_len + tok0
+        l_max = p_first + ntok
+        lo_min = (
+            np.maximum(0, p_first - window_left) if window_left >= 0 else 0 * p_first
+        )
+    else:
+        l_max, lo_min = kv_len, 0 * kv_len
     cols = [None] * DESC_FIELDS
     cols[F_REQ] = req
     cols[F_QTOK0] = tok0
