@@ -832,8 +832,9 @@ def recurrent_kda_batch_invariant_verify(
     rows follow, the count is 0 where an untouched slot's is unset. The settlement refers to the slot's latest verify
     and has to come before any other call on the slot: it is dropped when anything wrote the slot since (every
     decode step, multi-token step and begin renumbers the slot's count word, whatever the gates; a replaced state
-    shows in the stamp; a prefill and a reset drop it explicitly). An ``output`` that shares memory with an input,
-    a parameter, the slots, the counts or the pool is refused.
+    shows in the stamp; a prefill and a reset drop it explicitly). An ``output`` that shares memory with the pool
+    or with a tensor the kernel reads (an input, a parameter, the slots, the counts; not one it reads through a
+    copy, such as a strided or misaligned input) is refused before the slot changes.
 
     Nothing is read back to the host, so the call is one node sequence of a captured CUDA graph (its slots are
     unchecked, as in a decode step); the first verify on a pool must be eager (it allocates the record:

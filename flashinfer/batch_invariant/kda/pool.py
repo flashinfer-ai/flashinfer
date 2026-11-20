@@ -46,8 +46,9 @@ _Key = Tuple[int, int, Tuple[int, ...]]
 _POOLS: Dict[_Key, Tuple["ExactPool", Any]] = {}
 #: Side states an overlapping extent took over from: kept with the buffer, since a captured graph may still write them.
 _RETIRED: Dict[_Key, "ExactPool"] = {}
-#: One thread at a time creates a pool's side state or its verify record.
-_LOCK = threading.Lock()
+#: One thread at a time changes the tables or creates a verify record; re-entrant, since a finalizer the collector
+#: runs during a creation may call the class.
+_LOCK = threading.RLock()
 
 
 @functools.cache
@@ -65,9 +66,10 @@ def _verify_module():
 
 
 def _release(storage: int) -> None:
-    for table in (_POOLS, _RETIRED):
-        for key in [k for k in table if k[0] == storage]:
-            del table[key]
+    with _LOCK:
+        for table in (_POOLS, _RETIRED):
+            for key in [k for k in list(table) if k[0] == storage]:
+                table.pop(key, None)
 
 
 def _own_tensors():
@@ -114,7 +116,7 @@ def _new_pool(pool: torch.Tensor, key: _Key) -> "ExactPool":
         )
     from torch.multiprocessing.reductions import StorageWeakRef
 
-    for dead in {k[0] for k, (_, ref) in _POOLS.items() if ref.expired()}:
+    for dead in {k[0] for k, (_, ref) in list(_POOLS.items()) if ref.expired()}:
         _release(dead)
     if pool.data_ptr() % 16:
         raise unsupported(
@@ -128,6 +130,8 @@ def _new_pool(pool: torch.Tensor, key: _Key) -> "ExactPool":
         if storage != key[0] or offset >= last or first >= offset + math.prod(shape):
             continue
         # another extent of a tracked buffer starts with empty rows: fine only if the tracked one has none open
+        if other not in _POOLS:
+            continue
         tracked = _POOLS[other][0]
         if bool(_open(tracked.cnt).any()) or (
             tracked.record is not None and bool((tracked.record.meta[..., 0] > 0).any())
@@ -148,7 +152,7 @@ def _new_pool(pool: torch.Tensor, key: _Key) -> "ExactPool":
                 ep.record.meta.zero_()
         _filled(pool.device)
     storage = pool.untyped_storage()
-    if not any(k[0] == key[0] for k in (*_POOLS, *_RETIRED)):
+    if not any(k[0] == key[0] for k in (*list(_POOLS), *list(_RETIRED))):
         weakref.finalize(storage, _release, key[0])
     _POOLS[key] = (ep, StorageWeakRef(storage))
     return ep
