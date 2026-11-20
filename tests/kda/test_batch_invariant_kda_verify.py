@@ -150,11 +150,15 @@ def assert_same_state(pool, twin, slots, where=""):
     idx = torch.tensor(slots, dtype=torch.int64, device="cuda")
     pick = lambda t: t.index_select(0, idx)  # noqa: E731
     assert same_bits(pick(pool), pick(twin)), f"pool {where}"
-    assert same_bits(pick(a.cnt), pick(b.cnt)), f"counts {where}"
+    # the bits above the low four number the writes of a count: not part of the state
+    rows_of = lambda c: torch.where(c < 0, c, c & (spec.CHUNK - 1))  # noqa: E731
+    assert same_bits(rows_of(pick(a.cnt)), rows_of(pick(b.cnt))), f"counts {where}"
     assert same_bits(pick(a.stamp), pick(b.stamp)), f"stamp {where}"
     assert same_bits(pick(a.state_bf16), pick(b.state_bf16)), f"bf16 copy {where}"
     cnt = pick(a.cnt)
-    assert bool((cnt >= 0).all()) and bool((cnt == cnt[:, :1]).all())
+    assert bool((cnt >= 0).all())
+    cnt = cnt & (spec.CHUNK - 1)
+    assert bool((cnt == cnt[:, :1]).all())
     open_rows = cnt > 0
     assert same_bits(pick(a.prefix)[open_rows], pick(b.prefix)[open_rows]), (
         f"prefix {where}"
@@ -564,16 +568,21 @@ def test_graph_stays_valid_across_verifies_of_other_sizes():
 
 
 @needs_device
+@pytest.mark.parametrize("gates", ["random", "constant"])
 @pytest.mark.parametrize("between", ["decode", "extend"])
 @pytest.mark.parametrize("start", [3, 13])
-def test_stale_verify_is_not_settled(start, between):
+def test_stale_verify_is_not_settled(start, between, gates):
     """A verify left unsettled, then 16 tokens through decode steps or one multi-token step (the count is back where
-    the verify left it): a late settlement must not touch the slot."""
+    the verify left it, and with constant gate rows so is the decay prefix): a late settlement must not touch the
+    slot."""
     from flashinfer.batch_invariant.kda.api import recurrent_kda_batch_invariant_extend
 
     h, T = 16, 6
     p = params(h)
     req = Requests(h, 2, 120, SEED + 5300, [start, start])
+    if gates == "constant":
+        for s in (*req.true, *req.alt):
+            s["g"][:] = req.true[0]["g"][:1]
     slots = [0, 1]
     pool, twin = start_pools(req, slots, p)
     call_api(p)(req.stacked(req.drafts(T, [T, T])), pool, slots, None)
@@ -612,6 +621,132 @@ def test_stale_verify_is_not_settled(start, between):
     twin_steps(req, twin, slots, p, [16, 16])
     recurrent_kda_batch_invariant_accept(pool, ints([1, 0]))
     assert_same_state(pool, twin, slots)
+
+
+@needs_device
+def test_output_sharing_memory_with_an_input_is_refused():
+    """Blocks write their rows while other blocks still read: an output inside any input, parameter or index tensor
+    is refused before anything runs."""
+    h, T = 16, 4
+    p = params(h)
+    req = Requests(h, 2, 80, SEED + 5400, [5, 9])
+    pool, twin = start_pools(req, [0, 1], p)
+    tok = req.stacked(req.drafts(T, [T, T]))
+    n = 2 * T * h * D
+    for key in ("q", "k", "v", "g"):
+        buf = torch.zeros(2 * n, dtype=torch.bfloat16, device="cuda")
+        for shift in (0, D, n - D):
+            buf[shift : shift + n].view_as(tok[key]).copy_(tok[key])
+            shared = dict(tok, **{key: buf[shift : shift + n].view_as(tok[key])})
+            with pytest.raises(BatchInvariantUnsupportedError, match="shares memory"):
+                recurrent_kda_batch_invariant_verify(
+                    *(shared[k] for k in KEYS),
+                    A_log=p["A_log"],
+                    dt_bias=p["dt_bias"],
+                    initial_state=pool,
+                    lower_bound=LB,
+                    ssm_state_indices=ints([0, 1]),
+                    output=buf[:n].view(2, T, h, D),
+                )
+    raw = torch.zeros(n, dtype=torch.bfloat16, device="cuda")
+    inside = {
+        "A_log": dict(A_log=raw.view(torch.float32)[:h]),
+        "dt_bias": dict(dt_bias=raw.view(torch.float32)[: h * D].view(h, D)),
+        "ssm_state_indices": dict(ssm_state_indices=raw.view(torch.int32)[8:10]),
+        "num_accepted_tokens": dict(num_accepted_tokens=raw.view(torch.int32)[8:10]),
+    }
+    for name, kw in inside.items():
+        base = dict(
+            A_log=p["A_log"],
+            dt_bias=p["dt_bias"],
+            initial_state=pool,
+            lower_bound=LB,
+            ssm_state_indices=ints([0, 1]),
+            output=raw.view(2, T, h, D),
+        )
+        if name in ("A_log", "dt_bias"):
+            kw[name].copy_(p[name])
+        elif name == "ssm_state_indices":
+            kw[name].copy_(ints([0, 1]))
+        with pytest.raises(BatchInvariantUnsupportedError, match="shares memory"):
+            recurrent_kda_batch_invariant_verify(
+                *(tok[k] for k in KEYS), **{**base, **kw}
+            )
+    assert_same_state(pool, twin, [0, 1])
+
+
+@needs_device
+def test_pool_without_a_slot_is_refused():
+    h = 16
+    p = params(h)
+    req = Requests(h, 1, 40, SEED + 5500, [0])
+    tok = req.stacked(req.drafts(4, [4]))
+    empty = torch.zeros(0, h, D, D, dtype=torch.float32, device="cuda")
+    with pytest.raises(BatchInvariantUnsupportedError, match="no slot"):
+        call_api(p)(tok, empty, [0], None)
+    with pytest.raises(BatchInvariantUnsupportedError, match="no slot"):
+        recurrent_kda_batch_invariant_accept(
+            empty, ints([1]), ssm_state_indices=ints([0])
+        )
+
+
+@needs_device
+@pytest.mark.parametrize("which", ["A_log", "dt_bias"])
+def test_strided_parameters_settle_and_run(which):
+    """A parameter tensor that is not contiguous is copied before the settlement: the verify settles the pending
+    one and runs, as with the contiguous tensor."""
+    h, T = 16, 6
+    p = params(h)
+    wide = torch.stack([p[which], torch.zeros_like(p[which])], -1)
+    q = dict(p, **{which: wide[..., 0]})
+    assert not q[which].is_contiguous()
+    req = Requests(h, 2, 80, SEED + 5600, [5, 13])
+    slots = [0, 1]
+    pool, twin = start_pools(req, slots, p)
+    call_api(q)(req.stacked(req.drafts(T, [2, 4])), pool, slots, None)
+    twin_steps(req, twin, slots, p, [2, 4])
+    req.pos = [req.pos[0] + 2, req.pos[1] + 4]
+    drafts = req.drafts(T, [T, T])
+    rows = call_api(q)(req.stacked(drafts), pool, slots, ints([2, 4]))
+    for i in range(2):
+        assert same_bits(rows[i], req.reference(i, drafts[i], p))
+    recurrent_kda_batch_invariant_accept(pool, None, ssm_state_indices=ints(slots))
+    twin_steps(req, twin, slots, p, [T, T])
+    assert_same_state(pool, twin, slots)
+
+
+@needs_device
+def test_other_extent_with_a_verify_to_settle_is_refused():
+    """A verify that ends on a boundary leaves no open row; another extent of the buffer must still not take the
+    pool over while that verify is unsettled."""
+    h = 16
+    p = params(h)
+    req = Requests(h, 1, 80, SEED + 5700, [0])
+    pool, _ = start_pools(req, [0], p)
+    call_api(p)(req.stacked(req.drafts(16, [16])), pool, [0], None)
+    with pytest.raises(BatchInvariantUnsupportedError, match="verify to settle"):
+        recurrent_kda_batch_invariant_accept(
+            pool[1:], ints([3]), ssm_state_indices=ints([0])
+        )
+    recurrent_kda_batch_invariant_accept(pool, ints([3]), ssm_state_indices=ints([0]))
+    assert int(bi_pool.get_pool(pool).cnt[0, 0]) & (spec.CHUNK - 1) == 3
+
+
+@needs_device
+def test_record_made_in_inference_mode_is_usable_outside():
+    h, T = 16, 4
+    p = params(h)
+    req = Requests(h, 2, 80, SEED + 5800, [5, 9])
+    slots = [0, 1]
+    with torch.inference_mode():
+        pool, twin = start_pools(req, slots, p)
+        call_api(p)(req.stacked(req.drafts(T, [T, T])), pool, slots, None)
+    recurrent_kda_batch_invariant_accept(
+        pool, ints([1, 2]), ssm_state_indices=ints(slots)
+    )
+    twin_steps(req, twin, slots, p, [1, 2])
+    assert_same_state(pool, twin, slots)
+    recurrent_kda_batch_invariant_reset(pool, ints(slots))
 
 
 @needs_device

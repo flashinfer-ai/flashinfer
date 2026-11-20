@@ -142,12 +142,40 @@ def _check_pool(pool: torch.Tensor, HV: int, device: torch.device) -> None:
             f"a state of shape {tuple(pool.shape)}",
             f"[slots, {HV}, {HEAD_DIM}, {HEAD_DIM}]",
         )
+    if pool.shape[0] == 0:
+        raise unsupported(CLASS, "a state pool with no slot", "at least one slot")
     if not pool.is_contiguous():
         raise unsupported(CLASS, "a non-contiguous state pool", "a contiguous pool")
     if pool.device != device:
         raise unsupported(
             CLASS, "a state on another device than the inputs", "one device"
         )
+
+
+def _span(t: torch.Tensor) -> Tuple[int, int]:
+    """The byte range ``t`` reaches in its storage (strides included)."""
+    reach = (
+        sum((n - 1) * abs(s) for n, s in zip(t.shape, t.stride(), strict=True)) + 1
+        if t.numel()
+        else 0
+    )
+    lo = t.data_ptr()
+    return lo, lo + reach * t.element_size()
+
+
+def _check_output_apart(output: torch.Tensor, others) -> None:
+    """A verify writes ``output`` while other blocks still read these tensors: refused when they share memory."""
+    lo, hi = _span(output)
+    for name, t in others:
+        if not isinstance(t, torch.Tensor) or t.device != output.device:
+            continue
+        a, b = _span(t)
+        if lo < b and a < hi:
+            raise unsupported(
+                CLASS,
+                f"an output that shares memory with {name}",
+                "an output buffer of its own",
+            )
 
 
 def _slot_ids(
@@ -767,13 +795,21 @@ def _verify(
                 "an output of another size, dtype, layout or device than v",
                 "a contiguous bf16 output of v's size on the inputs' device",
             )
-        lo, hi = output.data_ptr(), initial_state.data_ptr()
-        if lo < hi + initial_state.numel() * 4 and hi < lo + output.numel() * 2:
-            raise unsupported(
-                CLASS,
-                "an output that shares memory with the state pool",
-                "an output buffer of its own",
-            )
+        _check_output_apart(
+            output,
+            (
+                ("the state pool", initial_state),
+                ("q", q),
+                ("k", k),
+                ("v", v),
+                ("g", g),
+                ("beta", beta),
+                ("A_log", A_log),
+                ("dt_bias", dt_bias),
+                ("ssm_state_indices", ssm_state_indices),
+                ("num_accepted_tokens", num_accepted_tokens),
+            ),
+        )
     ep = get_pool(initial_state)
     scale_f = HEAD_DIM**-0.5 if scale is None else float(scale)
     packed = _pack(q, k, v, g, beta, H, HV)
@@ -827,9 +863,10 @@ def recurrent_kda_batch_invariant_verify(
     launch crossed. No row is run again. A verify that is not settled counts as kept in full. On a slot whose state
     the caller had replaced (or that was never begun) keeping no row leaves the slot begun at that state: the same
     rows follow, the count is 0 where an untouched slot's is unset. The settlement refers to the slot's latest verify
-    and has to come before any other call on the slot: it is dropped when the slot's open-row count, state or decay
-    prefix is no longer what the verify left (decode steps and multi-token steps in between move them; a prefill and
-    a reset drop it explicitly).
+    and has to come before any other call on the slot: it is dropped when anything wrote the slot since (every
+    decode step, multi-token step and begin renumbers the slot's count word, whatever the gates; a replaced state
+    shows in the stamp; a prefill and a reset drop it explicitly). An ``output`` that shares memory with an input,
+    a parameter, the slots, the counts or the pool is refused.
 
     Nothing is read back to the host, so the call is one node sequence of a captured CUDA graph (its slots are
     unchecked, as in a decode step); the first verify on a pool must be eager (it allocates the record:

@@ -61,6 +61,7 @@ void kda_batch_invariant_verify_settle(TensorView slots, TensorView accepted, in
   TVM_FFI_ICHECK(state.size(2) == bv::D && state.size(3) == bv::D);
   const int64_t num_slots = state.size(0), num_heads = state.size(1), batch = slots.numel();
   const int64_t sh = num_slots * num_heads, rows = sh * bv::CH * bv::D;
+  TVM_FFI_ICHECK(sh > 0) << "a state pool with no slot";
   TVM_FFI_ICHECK(batch > 0 && n >= 0 && n <= bv::CH) << "a verify is at most one chunk of rows";
   TVM_FFI_ICHECK(cnt.numel() == sh && meta.numel() == sh * bv::META);
   TVM_FFI_ICHECK(prefix.numel() == sh * bv::D && v_prefix.numel() == sh * bv::D);

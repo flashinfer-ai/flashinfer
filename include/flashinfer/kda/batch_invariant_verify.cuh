@@ -29,7 +29,7 @@ using bi_decode::CH;
 using bi_decode::D;
 using bi_decode::STAMP;
 constexpr int NTHR = 256;
-// per (slot, head): rows pending, count after, count before, cached rows recorded (-1: none)
+// per (slot, head): rows pending, count word after, open rows before, cached rows recorded (-1)
 constexpr int META = 4;
 
 // 16 bytes at a time; a thread issues up to sixteen loads before its first store
@@ -75,10 +75,9 @@ __global__ void __launch_bounds__(NTHR)
   const int pending = m[0], after = m[1], before = m[2], saved = m[3];
   const int c0 = cnt[sh];
   const bool moved = replaced(S32, stamp + sh * STAMP, c0);
-  // the record stands only while count, state and prefix are as the verify left them
-  const bool live =
-      pending > 0 && c0 == after && !moved &&
-      !replaced(pref + sh * D, phist + (sh * cap + (pending > 0 ? pending - 1 : 0)) * D, 0);
+  // the record stands only while the count word (every later write renumbers it) and the state
+  // are as the verify left them
+  const bool live = pending > 0 && c0 == after && !moved;
   const int a = accepted ? (accepted[b] < 0 ? 0 : accepted[b]) : pending;
   const bool back = live && a < pending;
   const int pos = before + a;
@@ -120,7 +119,7 @@ __global__ void __launch_bounds__(NTHR)
   if (n <= 0) {
     if (tid == 0) {
       meta[sh * META] = 0;
-      if (back) cnt[sh] = p;
+      if (back) cnt[sh] = bi_decode::next_count(c0, p);
     }
     return;
   }
@@ -136,11 +135,14 @@ __global__ void __launch_bounds__(NTHR)
     copy16(vU + r16, Uc + r16, (size_t)rows * D * 2, tid);
     copy16(vL + sh * CH * CH, Lc + sh * CH * CH, (size_t)rows * CH * 2, tid);
   }
+  // the word the span leaves: one more write behind the count as this kernel leaves it
+  const int c1 = back ? bi_decode::next_count(c0, p) : c0;
+  const int c2 = bi_decode::next_count(c1, (p + n) & (CH - 1));
   if (tid < META) {
-    const int w[META] = {n, (p + n) & (CH - 1), p, rows < 0 ? -1 : rows};
+    const int w[META] = {n, c2, p, rows < 0 ? -1 : rows};
     meta[sh * META + tid] = w[tid];
   }
-  if (tid == 0 && back) cnt[sh] = p;
+  if (tid == 0 && back) cnt[sh] = c1;
 }
 
 inline cudaError_t Settle(const int* slots, const int* accepted, int n, float* state,

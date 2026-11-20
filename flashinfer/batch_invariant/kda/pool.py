@@ -6,7 +6,7 @@ An fp32 state pool ``[S, HV, 128, 128]`` passed as ``initial_state`` holds, per 
 16-token boundary. The class keeps next to it, keyed by the pool tensor, what the pool cannot hold: per (slot, head) the
 rows of the open chunk that later rows of the chunk depend on (the decayed-inverse keys in bf16 and fp32, the ``rhs`` and
 bf16 ``update`` rows, the rows of ``L``, the running log2 decay prefix), a bf16 copy of the boundary state, the open-row
-count and a stamp of the state's first fp32 values that tells a state the caller replaced (a new request in the slot)
+count (the low four bits of a word whose upper bits number its writes) and a stamp of the state's first fp32 values that tells a state the caller replaced (a new request in the slot)
 from one the class wrote. Two placements compute the class's term:
 
 * the step kernel (:meth:`ExactPool.step`): one launch appends one token per slot and returns its row; the 16th row of a
@@ -67,6 +67,22 @@ def _release(storage: int) -> None:
             del table[key]
 
 
+def _own_tensors():
+    """The context in which the class allocates and refills its own tensors: outside inference mode, so later
+    calls may write them in either mode."""
+    return torch.inference_mode(False)
+
+
+def _filled(dev: torch.device) -> None:
+    # fills run on the caller's stream: wait, so a call on another stream cannot land before them
+    torch.cuda.current_stream(dev).synchronize()
+
+
+def _open(cnt: torch.Tensor) -> torch.Tensor:
+    """Where a count word holds open rows (the bits above the low four number its writes; negative: never begun)."""
+    return (cnt >= 0) & ((cnt & (CHUNK - 1)) > 0)
+
+
 def pool_key(pool: torch.Tensor) -> _Key:
     """The identity of a pool: its storage, its offset in it and its shape, so every alias of the same extent of one
     buffer (a full view, a ``detach()``) is the same pool."""
@@ -101,20 +117,25 @@ def get_pool(pool: torch.Tensor) -> "ExactPool":
         if storage != key[0] or offset >= last or first >= offset + math.prod(shape):
             continue
         # another extent of a tracked buffer starts with empty rows: fine only if the tracked one has none open
-        if bool((_POOLS[other][0].cnt > 0).any()):
+        tracked = _POOLS[other][0]
+        if bool(_open(tracked.cnt).any()) or (
+            tracked.record is not None and bool((tracked.record.meta[..., 0] > 0).any())
+        ):
             raise unsupported(
                 CLASS,
-                "a state pool that overlaps a pool of another shape or offset on the same buffer while that pool has open chunks",
-                "the same pool extent on every call (its open rows are kept per extent)",
+                "a state pool that overlaps a pool of another shape or offset on the same buffer while that pool has open chunks or a verify to settle",
+                "the same pool extent on every call (its open rows and its verify record are kept per extent; settle or reset the slots before another extent takes over)",
             )
         _RETIRED[other] = _POOLS.pop(other)[0]
     ep = _RETIRED.pop(key, None)
     if ep is None:
         ep = ExactPool(pool)
     else:
-        ep.cnt.fill_(-1)
-        if ep.record is not None:
-            ep.record.meta.zero_()
+        with _own_tensors():
+            ep.cnt.fill_(-1)
+            if ep.record is not None:
+                ep.record.meta.zero_()
+        _filled(pool.device)
     storage = pool.untyped_storage()
     if not any(k[0] == key[0] for k in (*_POOLS, *_RETIRED)):
         weakref.finalize(storage, _release, key[0])
@@ -131,16 +152,18 @@ class ExactPool:
         def zeros(*shape, dtype=_IO):
             return torch.zeros(shape, dtype=dtype, device=dev)
 
-        # a negative count: never begun, so every (slot, head) builds its bf16 copy at its first step
-        self.cnt = torch.full((S, HV), -1, dtype=torch.int32, device=dev)
-        self.stamp = zeros(S, HV, STAMP, dtype=torch.float32)
-        self.state_bf16 = zeros(S, HV, HEAD_DIM, HEAD_DIM)
-        self.prefix = zeros(S, HV, HEAD_DIM, dtype=torch.float32)
-        self.k_inv_rows = zeros(S, HV, CHUNK, HEAD_DIM)
-        self.k_inv_f32_rows = zeros(S, HV, CHUNK, HEAD_DIM, dtype=torch.float32)
-        self.rhs_rows = zeros(S, HV, CHUNK, HEAD_DIM)
-        self.update_rows = zeros(S, HV, CHUNK, HEAD_DIM)
-        self.l_rows = zeros(S, HV, CHUNK, CHUNK)
+        with _own_tensors():
+            # a negative count: never begun, so every (slot, head) builds its bf16 copy at its first step
+            self.cnt = torch.full((S, HV), -1, dtype=torch.int32, device=dev)
+            self.stamp = zeros(S, HV, STAMP, dtype=torch.float32)
+            self.state_bf16 = zeros(S, HV, HEAD_DIM, HEAD_DIM)
+            self.prefix = zeros(S, HV, HEAD_DIM, dtype=torch.float32)
+            self.k_inv_rows = zeros(S, HV, CHUNK, HEAD_DIM)
+            self.k_inv_f32_rows = zeros(S, HV, CHUNK, HEAD_DIM, dtype=torch.float32)
+            self.rhs_rows = zeros(S, HV, CHUNK, HEAD_DIM)
+            self.update_rows = zeros(S, HV, CHUNK, HEAD_DIM)
+            self.l_rows = zeros(S, HV, CHUNK, CHUNK)
+        _filled(dev)
         #: The verify record, allocated by the first verify on the pool.
         self.record: Optional[VerifyRecord] = None
 
@@ -183,8 +206,8 @@ class ExactPool:
             self.update_rows,
             self.l_rows,
             self.stamp,
-            A_log,
-            dt_bias.reshape(self.H, HEAD_DIM),
+            A_log.contiguous(),
+            dt_bias.reshape(self.H, HEAD_DIM).contiguous(),
             float(scale),
             float(lower_bound) * GATE_LOG2_E * 0.5,
         )
@@ -273,8 +296,8 @@ class ExactPool:
             self.update_rows,
             self.l_rows,
             self.stamp,
-            A_log,
-            dt_bias.reshape(self.H, HEAD_DIM),
+            A_log.contiguous(),
+            dt_bias.reshape(self.H, HEAD_DIM).contiguous(),
             float(scale),
             float(lower_bound) * GATE_LOG2_E * 0.5,
         )
@@ -340,6 +363,11 @@ class ExactPool:
         """The slots' pending verifies settled with ``accepted``, then ``tokens`` packed rows per sequence appended
         behind a record; their rows go to ``out``. Two launches, nothing read back."""
         rec = self.verify_record()
+        # every copy the span needs is made before the settlement changes the slot
+        A_log, dt_bias = (
+            A_log.contiguous(),
+            dt_bias.reshape(self.H, HEAD_DIM).contiguous(),
+        )
         self.settle(pool, slot_ids, accepted, tokens)
         self.span(
             pool,
@@ -365,16 +393,19 @@ class VerifyRecord:
         def zeros(*shape, dtype=_IO):
             return torch.zeros(shape, dtype=dtype, device=dev)
 
-        # per (slot, head): rows pending, the count after them, the count before them, the cached rows recorded
-        self.meta = zeros(S, HV, 4, dtype=torch.int32)
-        self.prefix = zeros(S, HV, HEAD_DIM, dtype=torch.float32)
-        self.prefix_rows = zeros(S, HV, cap, HEAD_DIM, dtype=torch.float32)
-        self.state = zeros(S, HV, HEAD_DIM, HEAD_DIM, dtype=torch.float32)
-        self.k_inv_rows = zeros(S, HV, CHUNK, HEAD_DIM)
-        self.k_inv_f32_rows = zeros(S, HV, CHUNK, HEAD_DIM, dtype=torch.float32)
-        self.rhs_rows = zeros(S, HV, CHUNK, HEAD_DIM)
-        self.update_rows = zeros(S, HV, CHUNK, HEAD_DIM)
-        self.l_rows = zeros(S, HV, CHUNK, CHUNK)
+        with _own_tensors():
+            # per (slot, head): rows pending, the count word after them, the open rows before them, the cached
+            # rows recorded
+            self.meta = zeros(S, HV, 4, dtype=torch.int32)
+            self.prefix = zeros(S, HV, HEAD_DIM, dtype=torch.float32)
+            self.prefix_rows = zeros(S, HV, cap, HEAD_DIM, dtype=torch.float32)
+            self.state = zeros(S, HV, HEAD_DIM, HEAD_DIM, dtype=torch.float32)
+            self.k_inv_rows = zeros(S, HV, CHUNK, HEAD_DIM)
+            self.k_inv_f32_rows = zeros(S, HV, CHUNK, HEAD_DIM, dtype=torch.float32)
+            self.rhs_rows = zeros(S, HV, CHUNK, HEAD_DIM)
+            self.update_rows = zeros(S, HV, CHUNK, HEAD_DIM)
+            self.l_rows = zeros(S, HV, CHUNK, CHUNK)
+        _filled(dev)
 
     def buffers(self) -> Tuple[torch.Tensor, ...]:
         return (

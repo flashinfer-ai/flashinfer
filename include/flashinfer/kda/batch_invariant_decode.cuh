@@ -61,6 +61,10 @@ __device__ __forceinline__ uint32_t ld32(const uint16_t* p) {
   return *reinterpret_cast<const uint32_t*>(p);
 }
 
+// open rows in the low four bits; the bits above number the writes of a (slot, head)
+__device__ __forceinline__ int next_count(int c0, int p) {
+  return ((((c0 < 0 ? 0 : c0 >> 4) + 1) & 0x7ffffff) << 4) | p;
+}
 __device__ __forceinline__ float bf2f(uint32_t x) { return __uint_as_float((x & 0xffffu) << 16); }
 __device__ __forceinline__ uint32_t f2bf_x2(float lo, float hi) {
   uint32_t d;
@@ -683,7 +687,7 @@ __global__ void __launch_bounds__(NTHR, MINB)
       }
     }
   }
-  if (tid == 0) *cnt_cell = p;
+  if (tid == 0) *cnt_cell = next_count(c0, p);
 }
 
 // The slots' fp32 states become chunk boundaries (bf16 copy, stamp, count); CTA = (slot, head).
@@ -710,7 +714,7 @@ __global__ void BeginKernel(const int* __restrict__ idx, const float* __restrict
                      f2bf_x2(y[i].z, y[i].w));
   }
   if (tid < STAMP) stamp[sh * STAMP + tid] = S32[tid];
-  if (tid == 0) cnt[sh] = 0;
+  if (tid == 0) cnt[sh] = next_count(cnt[sh], 0);
 }
 
 inline cudaError_t Begin(const int* slots, const float* state, uint16_t* state_bf16, int* cnt,
