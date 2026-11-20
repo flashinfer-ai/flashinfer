@@ -940,6 +940,41 @@ def _first_call_done(gated_fn) -> bool:
 # (in a CUDA graph and in a serving stream alike). Measured on B200 decode cells
 # (K=2048, N=4096, 16 rows): 4.65 -> 4.0 us per call in graph replay.
 _DECODE_PDL = True
+
+# Same-process A/B toggles (harness: scripts/harness/grid_ab.py writes them before every
+# launch). Empty = the shipped behavior. For bf16 logits: "a", "b", "c" = "0" turn off the
+# native 16-bit mechanisms BF16_K16, BF16_DENSE, BF16_V8 of the device module; all off is the
+# widen-on-load engine set. Every toggle reaches the launcher key and the compile keys through
+# the bf16 mode int.
+_AB = {}
+# the native bf16 mechanisms on by default (device-module bits)
+_BF16_NATIVE = {"a": 2, "b": 4, "c": 8}
+
+
+def _bf16_mode() -> int:
+    """bf16 compile mode for the current toggles: BF16_ON plus the native bits left on."""
+    m = 1
+    for key, bit in _BF16_NATIVE.items():
+        if str(_AB.get(key, "1")) != "0":
+            m |= bit
+    return m
+
+
+def _v8_layout(bmode: int, base: int, npad: int) -> int:
+    """Drop BF16_V8 (16-byte octet loads) for a bf16 layout they cannot read: a base that
+    is not 16-byte aligned or a row stride that is not a multiple of 8 values. Those rows
+    keep the 8-byte loads of four values, which every bf16 engine also has."""
+    if bmode & 8 and (base & 15 or npad & 7):
+        bmode &= ~8
+    return bmode
+
+
+def _main_bmode(bmode: int, k: int, blk: int) -> int:
+    """gvr_main's bf16 mode: one-code bins (bit 4) only at k >= 1024 or on 256-thread slabs,
+    where TensorRT-LLM #19285 measured them ahead of linear bins."""
+    if bmode and not (k >= 1024 or blk == 256):
+        bmode &= ~4
+    return bmode
 # clustered register family, paged output: winners staged into rank 0's smem
 # and written in one coalesced epilogue (the paged transform applied there)
 # instead of per-winner scattered stores with the transform inline
@@ -1091,8 +1126,9 @@ def _varlen_launcher(
     ``page_shift`` (log2 page size, hint-free only) selects the PAGED engines: the
     page table rides in the dead pre_idx slot and every emitted index leaves the
     kernel as a physical KV slot (see ``_pt_xf`` in the device module).
-    ``bf16`` selects the engines that read bf16 logits (widened on load); it
-    extends the key only when set, so fp32 keys keep their shape."""
+    ``bf16`` is 0 (fp32 logits) or the bf16 compile mode (``_bf16_mode``): it
+    selects the engines that read bf16 logits, and extends the key only when set,
+    so fp32 keys keep their shape."""
     sms = _sm_count()
     hint_free = bool(hint_free)
     paged = page_shift is not None
@@ -1112,7 +1148,7 @@ def _varlen_launcher(
     key = (num_rows, npad, k, n_env, next_n, cr, hint_free, page_shift, _arch_token(), sms,
            torch.cuda.current_device())
     if bf16:
-        key = key + ("bf16",)
+        key = key + ("bf16", int(bf16))
     hit = _VARLEN_CACHE.get(key)
     if hit is not None:
         return hit
@@ -1155,7 +1191,7 @@ def _varlen_launcher(
                 hint_free=hint_free,
                 pt_smem=0 if stage_rc else pt_smem,
                 stage_out=stage_rc,
-                bf16=bool(bf16),
+                bf16=int(bf16) & 3,
                 **pg,
             )
         )
@@ -1184,7 +1220,7 @@ def _varlen_launcher(
                 hint_free=hint_free,
                 pt_smem=pt_smem,
                 stage_out=stage_out,
-                bf16=bool(bf16),
+                bf16=int(bf16) & 3,
                 **pg,
             )
         )
@@ -1230,7 +1266,7 @@ def _varlen_launcher(
                 pdl=_DECODE_PDL,
                 solo=True,
                 reg_vpt=_CLUS_REG_VPT,
-                bf16=bool(bf16),
+                bf16=int(bf16) & 11,
                 **pg,
             )
         )
@@ -1252,7 +1288,7 @@ def _varlen_launcher(
             pt_smem=pt_smem,
             pdl=_DECODE_PDL,
             reg_vpt=_main_reg_vpt(tpl[0], tpl[5], n_kernel),
-            bf16=bool(bf16),
+            bf16=_main_bmode(int(bf16), k, tpl[0]),
             **clus,
             **pg,
         )
@@ -2524,6 +2560,7 @@ def run_varlen(
     if logits.dtype is not _F32 and logits.dtype is not _BF16:
         raise RuntimeError(f"logits must be float32 or bfloat16 (got {logits.dtype})")
     bf16 = logits.dtype is _BF16
+    bmode = _bf16_mode() if bf16 else 0
     if not (isinstance(kv_lens, _TENSOR) and kv_lens.is_cuda):
         raise RuntimeError("kv_lens must be a CUDA tensor")
     if kv_lens.dtype is not _I32:
@@ -2710,6 +2747,7 @@ def run_varlen(
         # the row loads are 16-byte float4 (fp32) or 8-byte (four bf16) vectors
         if lg.data_ptr() & (7 if bf16 else 15):
             raise RuntimeError(f"logits base must be {8 if bf16 else 16}-byte aligned")
+        bmode = _v8_layout(bmode, lg.data_ptr(), npad)
         if values is not None:
             if not values.is_cuda or values.dtype is not logits.dtype:
                 raise RuntimeError(f"values must be CUDA {logits.dtype} (the logits dtype)")
@@ -2784,7 +2822,7 @@ def run_varlen(
         key = (num_rows, npad, k, n_env, nn, cr, hint_free, page_shift, _arch_token(), _sm_count(),
                torch.cuda.current_device())
         if bf16:
-            key = key + ("bf16",)  # as _varlen_launcher keys it
+            key = key + ("bf16", bmode)  # as _varlen_launcher keys it
         lc = _VARLEN_CACHE.get(key)
         if lc is None:
             if _is_capturing():
@@ -2792,7 +2830,7 @@ def run_varlen(
                     "varlen launcher not compiled for this shape — warm up "
                     "before CUDA graph capture"
                 )
-            lc = _varlen_launcher(num_rows, npad, k, n_env, nn, cr, hint_free, page_shift, bf16)
+            lc = _varlen_launcher(num_rows, npad, k, n_env, nn, cr, hint_free, page_shift, bmode)
         idx = indices
         if idx.shape[1] != k:
             idx = idx.reshape(-1)[: num_rows * k].view(num_rows, k)
@@ -2970,6 +3008,7 @@ def warmup_varlen(
     if dtype is not _F32 and dtype is not _BF16:
         raise RuntimeError(f"dtype must be torch.float32 or torch.bfloat16, got {dtype}")
     bf16 = dtype is _BF16
+    bmode = _bf16_mode() if bf16 else 0
     page_shift = None
     if page_size is not None:
         ps = int(page_size)
@@ -3047,8 +3086,9 @@ def warmup_varlen(
         npad,
         page_shift,
     )
+    bmode = _v8_layout(bmode, 0, npad)  # warm-up buffers are fresh (16-byte) allocations
     if bf16:
-        key = key + ("bf16",)
+        key = key + ("bf16", bmode)
     n_env_l = min(max(int(max_seq_len) >> (0 if int(compress_ratio) == 1 else 2), 1), npad)
     with _VARLEN_WARMUP_LOCK:
         bands_done = key in _VARLEN_WARMUP_DONE
@@ -3062,11 +3102,11 @@ def warmup_varlen(
         for r in req_rows:
             for hf in (False, True):
                 _varlen_launcher(
-                    r, npad, int(top_k), n_env_l, nn, int(compress_ratio), hf, bf16=bf16
+                    r, npad, int(top_k), n_env_l, nn, int(compress_ratio), hf, bf16=bmode
                 )
             if page_shift is not None:
                 _varlen_launcher(
-                    r, npad, int(top_k), n_env_l, nn, int(compress_ratio), True, page_shift, bf16
+                    r, npad, int(top_k), n_env_l, nn, int(compress_ratio), True, page_shift, bmode
                 )
         return
     rows_max = rows_list[-1]
@@ -3118,10 +3158,10 @@ def warmup_varlen(
     # CUDA-graph capture at any requested geometry finds its key immediately.
     for r in req_rows:
         for hf in (False, True):
-            _varlen_launcher(r, npad, int(top_k), n_env_l, nn, int(compress_ratio), hf, bf16=bf16)
+            _varlen_launcher(r, npad, int(top_k), n_env_l, nn, int(compress_ratio), hf, bf16=bmode)
         if page_shift is not None:
             _varlen_launcher(
-                r, npad, int(top_k), n_env_l, nn, int(compress_ratio), True, page_shift, bf16
+                r, npad, int(top_k), n_env_l, nn, int(compress_ratio), True, page_shift, bmode
             )
     with _VARLEN_WARMUP_LOCK:
         _VARLEN_WARMUP_DONE.add(key)
