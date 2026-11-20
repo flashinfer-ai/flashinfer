@@ -219,6 +219,25 @@ def fkey(x):
     return fkey_bits(u32_of_f32(x))
 
 
+def nkey_bits(u, k16: bool):
+    """Narrowing key of raw fp32 bits: fkey, or (k16, bf16 logits) its upper half, the 16-bit
+    order key of the bf16 value (a widened bf16 keeps its value in the upper half, so fkey's
+    lower half is constant per sign and never orders anything). Python-level ``k16``: no branch."""
+    if k16:
+        return fkey_bits(u) >> cutlass.Uint32(16)
+    return fkey_bits(u)
+
+
+def nkey(x, k16: bool):
+    """nkey_bits of a Float32 value."""
+    return nkey_bits(u32_of_f32(x), k16)
+
+
+def nkey_max(k16: bool):
+    """The largest narrowing key (whole-key-space narrowings start their range here)."""
+    return cutlass.Uint32(0xFFFF if k16 else 0xFFFFFFFF)
+
+
 def invkey_bits(K):
     """CUDA invkey without the final bitcast: key -> fp32 bits."""
     s = K >> cutlass.Uint32(31)  # 1 iff key top bit set
@@ -548,6 +567,24 @@ class _Bf16Loads:
 
 BF16_LOADS = _Bf16Loads()
 
+# bf16 compile modes (FlashInfer-local; the ``bf16`` argument of the kernel classes and their
+# get_compiled* is 0 for fp32 logits, else BF16_ON plus any of the native-16-bit bits below).
+# The 16-bit mechanisms follow TensorRT-LLM #19285 / #19416 (GVR V2 BF16/FP16 templates), re-implemented
+# on this module's kernels:
+#   BF16_K16   refine / narrowing keys are the 16-bit order key fkey(x) >> 16 (exact: a widened
+#              bf16 is fixed by its upper half, and fkey's upper half is the bf16 order key), so
+#              key-space narrowing never spends a level on the constant lower half
+#   BF16_DENSE gvr_main bins survivors by 16-bit key from the threshold's key (one bf16 value per
+#              bin below the top bin), and emits an interior crossing bin whole: every value in it
+#              equals the k-th, so no refine pass runs
+#   BF16_V8    streaming row passes load 16-byte vectors of eight bf16 values and test them against
+#              the threshold two at a time (setp.ge.bf16x2 against ceil_bf16(T)); needs a 16-byte
+#              aligned base and a row stride that is a multiple of 8 elements
+BF16_ON = 1
+BF16_K16 = 2
+BF16_DENSE = 4
+BF16_V8 = 8
+
 
 def logits_atom(bf16: bool):
     """First argument of ``ld_g_f32x4`` for a kernel's logits dtype."""
@@ -593,6 +630,82 @@ def _ld_g_nc_u16(gaddr, *, loc=None, ip=None):
         ip=ip,
     )
     return cutlass.Uint32(r)
+
+
+@dsl_user_op
+def _ld_g_nc_v4_u32(gaddr, *, loc=None, ip=None):
+    """Pinned `ld.global.nc.v4.u32`: eight bf16 values as four 32-bit words (BF16_V8)."""
+    from cutlass._mlir import ir as _ir
+
+    st = _ir.Type.parse("!llvm.struct<(i32, i32, i32, i32)>")
+    r = mlir_llvm.inline_asm(
+        st,
+        [gaddr.ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=mlir_llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        cutlass.Uint32(mlir_llvm.extractvalue(T.i32(), r, [i], loc=loc, ip=ip)) for i in range(4)
+    )
+
+
+def ld_g_b16x8(base_addr, o_idx, frag):
+    """Load octet #o_idx (16-byte units of eight bf16) into frag[0..3] as raw words: word j
+    holds element 8*o_idx + 2j in its low half and element 8*o_idx + 2j + 1 in its high half
+    (BF16_V8). Issue every load of a batch before consuming any, as ld_g_f32x4."""
+    w0, w1, w2, w3 = _ld_g_nc_v4_u32(base_addr + cutlass.Int64(o_idx) * cutlass.Int64(16))
+    frag[0] = w0
+    frag[1] = w1
+    frag[2] = w2
+    frag[3] = w3
+
+
+@dsl_user_op
+def _bf16x2_ge_or(m, pair, thr2, *, asm_str, loc=None, ip=None):
+    return cutlass.Int32(
+        mlir_llvm.inline_asm(
+            T.i32(),
+            [m.ir_value(loc=loc, ip=ip), pair.ir_value(loc=loc, ip=ip), thr2.ir_value(loc=loc, ip=ip)],
+            asm_str,
+            "=r,r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=mlir_llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+def bf16x2_ge_or(m, pair, thr2, shift: int):
+    """m | (pair.lo >= thr2.lo) << shift | (pair.hi >= thr2.hi) << (shift + 1), one packed
+    `setp.ge.bf16x2` for two values (BF16_V8; after TensorRT-LLM #19285's bf16x2_ge_or). The
+    compare is ordered, so a NaN half sets no bit, as the fp32 `x >= T` test."""
+    asm_str = (
+        "{\n\t.reg .pred p, q;\n\tsetp.ge.bf16x2 p|q, $2, $3;\n\tmov.b32 $0, $1;\n\t"
+        "@p or.b32 $0, $0, 0x%08x;\n\t@q or.b32 $0, $0, 0x%08x;\n}" % (1 << shift, 2 << shift)
+    )
+    return _bf16x2_ge_or(cutlass.Int32(m), cutlass.Uint32(pair), cutlass.Uint32(thr2), asm_str=asm_str)
+
+
+@cute.jit
+def bf16_ceil_pair(t):
+    """The least bf16 value >= the fp32 ``t`` in both halves of a word (BF16_V8): for a
+    bf16 x, x >= t exactly when x >= ceil_bf16(t). Dropping the lower 16 bits rounds toward
+    zero, which is the ceiling for a negative t; a positive t with lower bits set steps one
+    code up (the carry into the exponent is the next binade, and past the largest finite
+    value +inf)."""
+    u = u32_of_f32(t)
+    hi = u >> cutlass.Uint32(16)
+    if (u & cutlass.Uint32(0xFFFF)) != cutlass.Uint32(0):
+        if (u >> cutlass.Uint32(31)) == cutlass.Uint32(0):
+            hi = hi + cutlass.Uint32(1)
+    return hi | (hi << cutlass.Uint32(16))
 
 
 def ld_g_f32x4(copy_atom, base_addr, v_idx, frag):
@@ -1679,9 +1792,13 @@ class GvrMainKernel:
         assert nbs == 256, "SNB must stay 256"
         assert blk in (256, 512, 1024) and u in (1, 2, 4, 8)
         # bf16 logits (FlashInfer-local): loaded at half width and widened
-        # exactly to f32 in registers; every key, bin and threshold computation
-        # is the fp32 one. xb = bytes per logit in every logits address.
-        self.bf16 = bool(bf16)
+        # exactly to f32 in registers; without the BF16_* native bits every key,
+        # bin and threshold computation is the fp32 one. xb = bytes per logit in
+        # every logits address.
+        self.bmode = int(bf16)  # 0 fp32; BF16_* bits (see BF16_ON)
+        self.bf16 = self.bmode != 0
+        self.k16 = bool(self.bmode & BF16_K16)
+        self.dense = bool(self.bmode & BF16_DENSE) and not prefill
         self.xb = 2 if self.bf16 else 4
         assert kpt in (1, 2, 4, 8) and minb in (1, 2, 4)
         self.blk = blk
@@ -1759,6 +1876,13 @@ class GvrMainKernel:
         self.pfd = (u if u < 4 else 4) if minb <= 2 else 0
         self.pf = self.pfd > 0
         self.natt = 1 if split else 3
+        # BF16_V8 (decode): the row pass reads 16-byte octets of eight bf16 values and
+        # tests them two at a time. U float4s per thread and tile become U // 2
+        # octets (the tile covers the same columns), so U = 1 tuples keep the
+        # 8-byte loads; the prefetch depth halves the same way.
+        self.v8 = bool(self.bmode & BF16_V8) and u >= 2 and not prefill
+        self.u8 = u // 2
+        self.pfd8 = self.pfd // 2
         # smem blob byte map: cbuf/cbuf2 alias @0,
         # ck64 @ 4*(VSTG ? 2*(SCPB+4) : SCPB+4), size (CMPB+1)*8
         self.ck_off = 4 * ((2 * (self.scpb + 4)) if self.vstg else (self.scpb + 4))
@@ -1810,7 +1934,7 @@ class GvrMainKernel:
                     # main serves more rows than SMs
                     stage_out=blk == 1024,
                     embedded=True,
-                    bf16=self.bf16,
+                    bf16=self.bmode & (BF16_ON | BF16_K16),
                 )
                 win = STATIC_BYTES + (nbh + 2 * REG_CMP) * 4 + 4 * reg_pt
                 # + k staged outputs (k <= KPT * BLK)
@@ -1852,7 +1976,7 @@ class GvrMainKernel:
                     stage_out=bool(clus_stage),
                     embedded=True,
                     live=lo < cap - self.clus_cs * blk * 4,
-                    bf16=self.bf16,
+                    bf16=self.bmode & (BF16_ON | BF16_K16),
                 )
                 self.rcs.append((cap, body))
                 lo = cap
@@ -1861,18 +1985,50 @@ class GvrMainKernel:
             assert win <= self.dyn_bytes, "cluster register window must fit the smem"
 
     # ------------------------------------------------------------------
+    # one-code bins (BF16_DENSE; design after TensorRT-LLM #19285's dense bins)
+    # ------------------------------------------------------------------
+    @cute.jit
+    def _dbase(self, TF):
+        """16-bit key of the least bf16 value >= TF: survivors (x >= TF) bin from here.
+
+        fkey of a widened bf16 is key16 << 16 with a lower half of 0xFFFF (negative) or 0
+        (positive), so the least key16 whose value is >= TF is fkey(TF) >> 16, plus one when
+        that key is positive and TF is not itself a bf16 value."""
+        F = C.fkey(TF)
+        c0 = F >> cutlass.Uint32(16)
+        if c0 >= cutlass.Uint32(0x8000):
+            if (F & cutlass.Uint32(0xFFFF)) != cutlass.Uint32(0):
+                c0 = c0 + cutlass.Uint32(1)
+        return cutlass.Int32(c0)
+
+    @cute.jit
+    def _dbin(self, x, DB):
+        """One-code bin of survivor x: key16(x) - DB, clamped to [0, NBS - 1]. Every bin below
+        the top one holds a single bf16 value, so an interior crossing bin is all ties."""
+        bn = cutlass.Int32(C.fkey(x) >> cutlass.Uint32(16)) - DB
+        if bn < cutlass.Int32(0):
+            bn = cutlass.Int32(0)
+        if bn > cutlass.Int32(self.nbs - 1):
+            bn = cutlass.Int32(self.nbs - 1)
+        return bn
+
+    # ------------------------------------------------------------------
     # GVR_EMITC: classify+stage one survivor.
     # Returns pos+1. Branchless trash slot min(pos, SCPB).
     # ------------------------------------------------------------------
     @cute.jit
-    def _emitc(self, xv, idx, pos, TF, SC, hb, cb2, s_hist, s_cbuf, s_cbuf2):
+    def _emitc(self, xv, idx, pos, TF, SC, hb, cb2, s_hist, s_cbuf, s_cbuf2, DB=None):
         SCPB = self.scpb
         NBS = self.nbs
         if cutlass.const_expr(not self.split):
-            bn_u = C.f2u_rz((xv - TF) * SC)  # saturating cvt.rzi
-            if bn_u > cutlass.Uint32(NBS - 1):
-                bn_u = cutlass.Uint32(NBS - 1)
-            bn = cutlass.Int32(bn_u)
+            if cutlass.const_expr(self.dense):
+                bn = self._dbin(xv, DB)
+                bn_u = cutlass.Uint32(bn)
+            else:
+                bn_u = C.f2u_rz((xv - TF) * SC)  # saturating cvt.rzi
+                if bn_u > cutlass.Uint32(NBS - 1):
+                    bn_u = cutlass.Uint32(NBS - 1)
+                bn = cutlass.Int32(bn_u)
             if cutlass.const_expr(self.vstg):
                 # result unused -> resultless red off the pinned hist base
                 # (no per-site smem-base refold)
@@ -2025,6 +2181,10 @@ class GvrMainKernel:
         SCPB = self.scpb
         CMPB = self.cmpb
         PFD = self.pfd
+        # vectors per thread and tile, and the prefetched ones, in load units
+        # (float4 / four bf16, or BF16_V8 octets)
+        UL = self.u8 if self.v8 else U
+        PFL = self.pfd8 if self.v8 else PFD
         NATT = self.natt
         NW = BLK // 32
 
@@ -2203,6 +2363,9 @@ class GvrMainKernel:
                 TGT2 = cutlass.Int32(0)
                 if cutlass.const_expr(self.split):
                     Q = (n4v + cutlass.Int32(self.r_const - 1)) // cutlass.Int32(self.r_const)
+                    if cutlass.const_expr(self.v8):
+                        # octet loads: every part starts on an even float4
+                        Q = ((Q + cutlass.Int32(1)) >> cutlass.Int32(1)) << cutlass.Int32(1)
                 else:
                     Q = cutlass.Int32(0)
             # per-row TSH-floor runtime gate (CUDA parity: b>15 && k<=1024 in
@@ -2606,12 +2769,24 @@ class GvrMainKernel:
                     lim4 = cutlass.Int32(0)
             else:
                 lim4 = (npad >> cutlass.Int32(2)) - cutlass.Int32(1)
-            pf = [cute.make_rmem_tensor((4,), cutlass.Float32) for _ in range(max(PFD, 1))]
+            if cutlass.const_expr(self.v8):
+                # octet loads: last octet of the row stride (npad % 8 == 0) as the clamp
+                lim8 = (npad >> cutlass.Int32(3)) - cutlass.Int32(1)
+                pf = [cute.make_rmem_tensor((4,), cutlass.Uint32) for _ in range(max(PFL, 1))]
+            else:
+                pf = [cute.make_rmem_tensor((4,), cutlass.Float32) for _ in range(max(PFD, 1))]
             if cutlass.const_expr(self.pf):
                 fullsl = cutlass.Int32(0)
                 if (c1 - c0) >= cutlass.Int32(BLK * U):
                     fullsl = cutlass.Int32(1)
-                if fullsl != cutlass.Int32(0):  # prime, full slice
+                if cutlass.const_expr(self.v8):
+                    for uu in cutlass.range_constexpr(PFL):
+                        o8 = (c0 >> cutlass.Int32(1)) + tidx + cutlass.Int32(uu * BLK)
+                        if fullsl == cutlass.Int32(0):
+                            if (o8 << cutlass.Int32(1)) >= c1:
+                                o8 = lim8
+                        C.ld_g_b16x8(x_addr, o8, pf[uu])
+                elif fullsl != cutlass.Int32(0):  # prime, full slice
                     for uu in cutlass.range_constexpr(PFD):
                         C.ld_g_f32x4(atom128, x_addr, c0 + tidx + cutlass.Int32(uu * BLK), pf[uu])
                 else:  # clamped prime
@@ -2795,14 +2970,22 @@ class GvrMainKernel:
             B = cutlass.Int32(0)
             SC = cutlass.Float32(1.0)
             TF = T
+            DB = cutlass.Int32(0) if self.dense else None  # one-code bin base (BF16_DENSE)
             complete = cutlass.Int32(0)
             valid = cutlass.Int32(0)
             fromg = cutlass.Int32(0)
             alive = cutlass.Int32(1)
 
-            fr = [
-                cute.make_rmem_tensor((4,), cutlass.Float32) for _ in range(max(U - PFD, 1))
-            ]  # explicit batch
+            if cutlass.const_expr(self.v8):
+                fr = [cute.make_rmem_tensor((4,), cutlass.Uint32) for _ in range(max(UL - PFL, 1))]
+                THR2 = cutlass.Uint32(0)  # ceil_bf16(TF) in both halves
+                o8 = cutlass.Int32(0)  # octet index (typed before the attempt loop)
+                Mo = cutlass.Int32(0)
+                f2 = cutlass.Int32(0)
+            else:
+                fr = [
+                    cute.make_rmem_tensor((4,), cutlass.Float32) for _ in range(max(U - PFD, 1))
+                ]  # explicit batch
             att = cutlass.Int32(0)
             running = cutlass.Int32(1)
             while running != cutlass.Int32(0):
@@ -2813,7 +2996,14 @@ class GvrMainKernel:
                             fullsl = cutlass.Int32(0)
                             if (c1 - c0) >= cutlass.Int32(BLK * U):
                                 fullsl = cutlass.Int32(1)
-                            if fullsl != cutlass.Int32(0):
+                            if cutlass.const_expr(self.v8):
+                                for uu in cutlass.range_constexpr(PFL):
+                                    o8 = (c0 >> cutlass.Int32(1)) + tidx + cutlass.Int32(uu * BLK)
+                                    if fullsl == cutlass.Int32(0):
+                                        if (o8 << cutlass.Int32(1)) >= c1:
+                                            o8 = lim8
+                                    C.ld_g_b16x8(x_addr, o8, pf[uu])
+                            elif fullsl != cutlass.Int32(0):
                                 for uu in cutlass.range_constexpr(PFD):
                                     C.ld_g_f32x4(
                                         atom128, x_addr, c0 + tidx + cutlass.Int32(uu * BLK), pf[uu]
@@ -2850,6 +3040,10 @@ class GvrMainKernel:
                     SC = cute.arch.rcp_approx(WD)
                 else:
                     SC = cutlass.Float32(1.0) / WD
+                if cutlass.const_expr(self.dense):
+                    DB = self._dbase(TF)
+                if cutlass.const_expr(self.v8):
+                    THR2 = C.bf16_ceil_pair(TF)
 
                 # ---- P3 row pass ----
                 span = c1 - c0
@@ -2872,12 +3066,41 @@ class GvrMainKernel:
 
                 it = cutlass.Int32(0)
                 while it < nIt:
-                    i0 = c0 + it * step + tidx
+                    if cutlass.const_expr(self.v8):
+                        i0 = (c0 >> cutlass.Int32(1)) + it * (step >> cutlass.Int32(1)) + tidx
+                    else:
+                        i0 = c0 + it * step + tidx
                     M = cutlass.Int32(0)
                     isfull = cutlass.Int32(0)
                     if it < nFull:
                         isfull = cutlass.Int32(1)
-                    if isfull != cutlass.Int32(0):  # full body
+                    if cutlass.const_expr(self.v8):
+                        # octet o = i0 + uu * BLK holds float4s 2o and 2o + 1; bit 8 uu + q
+                        # is its element q. A partial tile clamps octets past the slice
+                        # and masks the float4s at or past c1.
+                        for uu in cutlass.range_constexpr(PFL, UL):
+                            o8 = i0 + cutlass.Int32(uu * BLK)
+                            if isfull == cutlass.Int32(0):
+                                if (o8 << cutlass.Int32(1)) >= c1:
+                                    o8 = lim8
+                            C.ld_g_b16x8(x_addr, o8, fr[uu - PFL])
+                        for uu in cutlass.range_constexpr(UL):
+                            if cutlass.const_expr(uu < PFL):
+                                vw = pf[uu]
+                            else:
+                                vw = fr[uu - PFL]
+                            Mo = cutlass.Int32(0)
+                            for j in cutlass.range_constexpr(4):
+                                Mo = C.bf16x2_ge_or(Mo, vw[j], THR2, 2 * j)
+                            if isfull == cutlass.Int32(0):
+                                f2 = (i0 + cutlass.Int32(uu * BLK)) << cutlass.Int32(1)
+                                if f2 + cutlass.Int32(1) >= c1:
+                                    if f2 >= c1:
+                                        Mo = cutlass.Int32(0)
+                                    else:
+                                        Mo = Mo & cutlass.Int32(0xF)
+                            M = M | (Mo << cutlass.Int32(uu * 8))
+                    elif isfull != cutlass.Int32(0):  # full body
                         for uu in cutlass.range_constexpr(PFD, U):
                             C.ld_g_f32x4(atom128, x_addr, i0 + cutlass.Int32(uu * BLK), fr[uu - PFD])
                         for uu in cutlass.range_constexpr(U):
@@ -2922,7 +3145,14 @@ class GvrMainKernel:
                             infull = cutlass.Int32(0)  # warp-uniform peel
                             if it + cutlass.Int32(1) < nFull:
                                 infull = cutlass.Int32(1)
-                            if infull != cutlass.Int32(0):
+                            if cutlass.const_expr(self.v8):
+                                for uu in cutlass.range_constexpr(PFL):
+                                    o8 = i0 + (step >> cutlass.Int32(1)) + cutlass.Int32(uu * BLK)
+                                    if infull == cutlass.Int32(0):
+                                        if (o8 << cutlass.Int32(1)) >= c1:
+                                            o8 = lim8
+                                    C.ld_g_b16x8(x_addr, o8, pf[uu])
+                            elif infull != cutlass.Int32(0):
                                 for uu in cutlass.range_constexpr(PFD):
                                     C.ld_g_f32x4(atom128, x_addr, j0 + cutlass.Int32(uu * BLK), pf[uu])
                             else:
@@ -2945,9 +3175,14 @@ class GvrMainKernel:
                     if M != cutlass.Int32(0):
                         bp = C.ffs_m1(M)
                         M = M & (M - cutlass.Int32(1))
-                        idx = (
-                            (i0 + (bp >> cutlass.Int32(2)) * cutlass.Int32(BLK)) << cutlass.Int32(2)
-                        ) + (bp & cutlass.Int32(3))
+                        if cutlass.const_expr(self.v8):
+                            idx = (
+                                (i0 + (bp >> cutlass.Int32(3)) * cutlass.Int32(BLK)) << cutlass.Int32(3)
+                            ) + (bp & cutlass.Int32(7))
+                        else:
+                            idx = (
+                                (i0 + (bp >> cutlass.Int32(2)) * cutlass.Int32(BLK)) << cutlass.Int32(2)
+                            ) + (bp & cutlass.Int32(3))
                         if cutlass.const_expr(self.vstg and self.blk == 512):
                             xv = _ldg_f32_rs(x_addr, idx, x4_pin, self.bf16)
                         else:
@@ -2955,21 +3190,27 @@ class GvrMainKernel:
                         while M != cutlass.Int32(0):
                             bp2 = C.ffs_m1(M)
                             M = M & (M - cutlass.Int32(1))
-                            idx2 = (
-                                (i0 + (bp2 >> cutlass.Int32(2)) * cutlass.Int32(BLK))
-                                << cutlass.Int32(2)
-                            ) + (bp2 & cutlass.Int32(3))
+                            if cutlass.const_expr(self.v8):
+                                idx2 = (
+                                    (i0 + (bp2 >> cutlass.Int32(3)) * cutlass.Int32(BLK))
+                                    << cutlass.Int32(3)
+                                ) + (bp2 & cutlass.Int32(7))
+                            else:
+                                idx2 = (
+                                    (i0 + (bp2 >> cutlass.Int32(2)) * cutlass.Int32(BLK))
+                                    << cutlass.Int32(2)
+                                ) + (bp2 & cutlass.Int32(3))
                             if cutlass.const_expr(self.vstg and self.blk == 512):
                                 xv2 = _ldg_f32_rs(x_addr, idx2, x4_pin, self.bf16)
                             else:
                                 xv2 = C.ldg_f32(x_addr, idx2, self.bf16)
                             pos = self._emitc(
-                                xv, idx, pos, TF, SC, hb_pin, cb2_pin, s_hist, s_cbuf, s_cbuf2
+                                xv, idx, pos, TF, SC, hb_pin, cb2_pin, s_hist, s_cbuf, s_cbuf2, DB
                             )
                             idx = idx2
                             xv = xv2
                         pos = self._emitc(
-                            xv, idx, pos, TF, SC, hb_pin, cb2_pin, s_hist, s_cbuf, s_cbuf2
+                            xv, idx, pos, TF, SC, hb_pin, cb2_pin, s_hist, s_cbuf, s_cbuf2, DB
                         )
                     it = it + cutlass.Int32(1)
                 # scalar tail, part 0 only
@@ -2979,7 +3220,7 @@ class GvrMainKernel:
                     if x >= TF:
                         post = C.atomic_add_cta(s_scal.iterator + 0, cutlass.Int32(1))
                         post = self._emitc(
-                            x, tail0 + i, post, TF, SC, hb_pin, cb2_pin, s_hist, s_cbuf, s_cbuf2
+                            x, tail0 + i, post, TF, SC, hb_pin, cb2_pin, s_hist, s_cbuf, s_cbuf2, DB
                         )
                     i = i + cutlass.Int32(BLK)
                 cute.arch.barrier()  # ---- barrier (row pass) ----
@@ -3066,9 +3307,12 @@ class GvrMainKernel:
                                     s_cbuf2[i] = (
                                         cutlass.Uint64(cutlass.Uint32(gvy)) << cutlass.Uint64(32)
                                     ) | cutlass.Uint64(cutlass.Uint32(gvx))
-                                bq = C.f2s_rz((C.f32_of_i32(gvx) - TF) * SC)
-                                if bq > cutlass.Int32(NBS - 1):
-                                    bq = cutlass.Int32(NBS - 1)
+                                if cutlass.const_expr(self.dense):
+                                    bq = self._dbin(C.f32_of_i32(gvx), DB)
+                                else:
+                                    bq = C.f2s_rz((C.f32_of_i32(gvx) - TF) * SC)
+                                    if bq > cutlass.Int32(NBS - 1):
+                                        bq = cutlass.Int32(NBS - 1)
                                 # resultless red off the pinned hist base
                                 _red_shared_add1(hb_pin + (bq << cutlass.Int32(2)))
                                 i = i + cutlass.Int32(BLK)
@@ -3178,6 +3422,15 @@ class GvrMainKernel:
                     degen = cutlass.Int32(1)
                 if m > cutlass.Int32(CMPB):
                     degen = cutlass.Int32(1)
+                if cutlass.const_expr(self.dense):
+                    # one-code bins: a crossing bin below the top one holds only values equal
+                    # to the k-th, so its first `need` entries complete the row (any tie
+                    # choice) without a refine pass, however many there are
+                    if valid != cutlass.Int32(0):
+                        if B < cutlass.Int32(NBS - 1):
+                            whole = cutlass.Int32(1)
+                            lim1 = above + need
+                            degen = cutlass.Int32(0)
                 mc = cutlass.Int32(0)
                 if degen == cutlass.Int32(0):
                     mc = m
@@ -3212,9 +3465,12 @@ class GvrMainKernel:
                                     vy = cutlass.Int32(pk64 >> cutlass.Uint64(32))
                                 xv = C.f32_of_i32(vx)
                                 idv = vy
-                                bq = C.f2s_rz((xv - TF) * SC)
-                                if bq > cutlass.Int32(NBS - 1):
-                                    bq = cutlass.Int32(NBS - 1)
+                                if cutlass.const_expr(self.dense):
+                                    bq = self._dbin(xv, DB)
+                                else:
+                                    bq = C.f2s_rz((xv - TF) * SC)
+                                    if bq > cutlass.Int32(NBS - 1):
+                                        bq = cutlass.Int32(NBS - 1)
                             else:
                                 wpk = cutlass.Uint32(s_cbuf[i])
                                 idv = cutlass.Int32(wpk & cutlass.Uint32(IDXM__main))
@@ -3233,9 +3489,9 @@ class GvrMainKernel:
                                         q2 = p - above
                                         if q2 < cutlass.Int32(CMPB):
                                             if cutlass.const_expr(self.vstg):
-                                                kk = C.fkey(xv)
+                                                kk = C.nkey(xv, self.k16)
                                             else:
-                                                kk = C.fkey(C.ldg_f32(x_addr, idv, self.bf16))
+                                                kk = C.nkey(C.ldg_f32(x_addr, idv, self.bf16), self.k16)
                                             s_ck64[q2] = (
                                                 cutlass.Uint64(kk) << cutlass.Uint64(32)
                                             ) | cutlass.Uint64(cutlass.Uint32(idv))
@@ -3259,9 +3515,12 @@ class GvrMainKernel:
                             if masked == cutlass.Int32(0):
                                 x = C.ldg_f32(x_addr, i_, self.bf16)
                                 if x >= TF:
-                                    bq = C.f2s_rz((x - TF) * SC)
-                                    if bq > cutlass.Int32(NBS - 1):
-                                        bq = cutlass.Int32(NBS - 1)
+                                    if cutlass.const_expr(self.dense):
+                                        bq = self._dbin(x, DB)
+                                    else:
+                                        bq = C.f2s_rz((x - TF) * SC)
+                                        if bq > cutlass.Int32(NBS - 1):
+                                            bq = cutlass.Int32(NBS - 1)
                                     if bq >= B:
                                         p = C.atomic_add_cta(s_hist.iterator + bq, cutlass.Int32(1))
                                         if p < lim1:
@@ -3274,7 +3533,7 @@ class GvrMainKernel:
                                                 q2 = p - above
                                                 if q2 < cutlass.Int32(CMPB):
                                                     s_ck64[q2] = (
-                                                        cutlass.Uint64(C.fkey(x)) << cutlass.Uint64(32)
+                                                        cutlass.Uint64(C.nkey(x, self.k16)) << cutlass.Uint64(32)
                                                     ) | cutlass.Uint64(cutlass.Uint32(i_))
                             i0_ = i0_ + cutlass.Int32(BLK)
 
@@ -3449,7 +3708,7 @@ class GvrMainKernel:
                     if dga != cutlass.Int32(0):
                         # ---- degen A: narrowing over STAGED candidates ----
                         rlo = cutlass.Uint32(0)
-                        rhi = cutlass.Uint32(0xFFFFFFFF)
+                        rhi = C.nkey_max(self.k16)
                         above2 = cutlass.Int32(0)
                         need2 = k
                         m2 = listN
@@ -3503,12 +3762,12 @@ class GvrMainKernel:
                                             vx = cutlass.Int32(
                                                 cutlass.Uint32(pk64 & cutlass.Uint64(0xFFFFFFFF))
                                             )
-                                        uq = C.fkey_bits(cutlass.Uint32(vx))
+                                        uq = C.nkey_bits(cutlass.Uint32(vx), self.k16)
                                     else:
                                         id0 = cutlass.Int32(
                                             cutlass.Uint32(s_cbuf[i]) & cutlass.Uint32(IDXM__main)
                                         )
-                                        uq = C.fkey(C.ldg_f32(x_addr, id0, self.bf16))
+                                        uq = C.nkey(C.ldg_f32(x_addr, id0, self.bf16), self.k16)
                                     if uq >= cutlass.Uint32(rlo):
                                         if uq <= cutlass.Uint32(rhi):
                                             du = (uq - cutlass.Uint32(rlo)) >> sh2u
@@ -3578,13 +3837,13 @@ class GvrMainKernel:
                                             cutlass.Uint32(pk64 & cutlass.Uint64(0xFFFFFFFF))
                                         )
                                         vy = cutlass.Int32(pk64 >> cutlass.Uint64(32))
-                                    uq = C.fkey_bits(cutlass.Uint32(vx))
+                                    uq = C.nkey_bits(cutlass.Uint32(vx), self.k16)
                                     idv = vy
                                 else:
                                     idv = cutlass.Int32(
                                         cutlass.Uint32(s_cbuf[i]) & cutlass.Uint32(IDXM__main)
                                     )
-                                    uq = C.fkey(C.ldg_f32(x_addr, idv, self.bf16))
+                                    uq = C.nkey(C.ldg_f32(x_addr, idv, self.bf16), self.k16)
                                 iu = cutlass.Int64(uq)
                                 if iu > ethr:
                                     p1 = cutlass.Int32(1)
@@ -3602,7 +3861,7 @@ class GvrMainKernel:
                     else:
                         # ---- degen B: whole-row narrowing ----
                         rlo = cutlass.Uint32(0)
-                        rhi = cutlass.Uint32(0xFFFFFFFF)
+                        rhi = C.nkey_max(self.k16)
                         above2 = cutlass.Int32(0)
                         need2 = k
                         # prefill: the genuine window is [lead, n); the <=lead lead
@@ -3645,7 +3904,7 @@ class GvrMainKernel:
                                 sh2u = cutlass.Uint32(sh2)
                                 i = tidx + lead_db  # prefill: skip lead lanes
                                 while i < n:  # whole row (window [lead, n))
-                                    uq = C.fkey(C.ldg_f32(x_addr, i, self.bf16))
+                                    uq = C.nkey(C.ldg_f32(x_addr, i, self.bf16), self.k16)
                                     if uq >= cutlass.Uint32(rlo):
                                         if uq <= cutlass.Uint32(rhi):
                                             du = (uq - cutlass.Uint32(rlo)) >> sh2u
@@ -3694,7 +3953,7 @@ class GvrMainKernel:
                             p2 = cutlass.Int32(0)
                             if i < n:
                                 if i >= lead_db:  # prefill: exclude lead lanes
-                                    uq = C.fkey(C.ldg_f32(x_addr, i, self.bf16))
+                                    uq = C.nkey(C.ldg_f32(x_addr, i, self.bf16), self.k16)
                                     iu = cutlass.Int64(uq)
                                     if iu > ethr:
                                         p1 = cutlass.Int32(1)
@@ -3854,7 +4113,7 @@ def get_compiled(
         int(reg_vpt),
         int(clus_cs),
         bool(clus_stage) if clus_cs else False,
-        bool(bf16),
+        int(bf16),
         C._compile_arch_token(),
     )
     if prefill and len(tpl) != 10:
@@ -3874,7 +4133,7 @@ def get_compiled(
             bool(tshg),
             hint_free=bool(hint_free),
             pdl=bool(pdl),
-            bf16=bool(bf16),
+            bf16=int(bf16),
         )
     else:
         blk, u, minb, nbs, kpt, split, tshg, next_n, cr_shift, r_const = tpl
@@ -3900,7 +4159,7 @@ def get_compiled(
             reg_vpt=int(reg_vpt),
             clus_cs=int(clus_cs),
             clus_stage=bool(clus_stage),
-            bf16=bool(bf16),
+            bf16=int(bf16),
         )
     r0, c0 = cute.sym_int(), cute.sym_int()
     r1, c1 = cute.sym_int(), cute.sym_int()
@@ -3911,7 +4170,7 @@ def get_compiled(
         cutlass.BFloat16 if bf16 else cutlass.Float32,
         (r0, c0),
         stride_order=(1, 0),
-        assumed_align=8 if bf16 else 16,
+        assumed_align=8 if (bf16 and not int(bf16) & BF16_V8) else 16,
     )
     if prefill:
         # pre_idx slot carries row_starts [rows] int32 (4B-aligned per-slab slices).
@@ -3972,7 +4231,7 @@ def get_compiled(
     if clus_cs:
         name += f"_cl{int(clus_cs)}" + ("s" if clus_stage else "")
     if bf16:
-        name += "_bf16"
+        name += "_bf16" + (f"m{int(bf16)}" if int(bf16) != 1 else "")
     compiled = C._persist(name, _compile_fn)
     _COMPILE_CACHE[key] = compiled
     return compiled
@@ -4277,7 +4536,9 @@ class GvrTopkRegKernel:
         # bf16 logits (FlashInfer-local): loaded at half width and widened
         # exactly to f32 in registers; every key, bin and threshold computation
         # is the fp32 one. xb = bytes per logit in every logits address.
-        self.bf16 = bool(bf16)
+        self.bmode = int(bf16)  # 0 fp32; BF16_* bits (see BF16_ON)
+        self.bf16 = self.bmode != 0
+        self.k16 = bool(self.bmode & BF16_K16)
         self.xb = 2 if self.bf16 else 4
         assert nbh in (256, 512, 1024, 2048)
         assert nbh % blk == 0 or blk % nbh == 0
@@ -5080,7 +5341,7 @@ class GvrTopkRegKernel:
                 # is an Int64 derivable from rlo and the exit arm, and
                 # aboveC + needC == k holds at every exit.
                 rlo = cutlass.Uint32(0)
-                rhi = cutlass.Uint32(0xFFFFFFFF)
+                rhi = nkey_max(self.k16)
                 needC = k
                 mm = n - lead  # in-range count (window only), carried per level
                 if cutlass.const_expr(self.prefill_abs):
@@ -5115,7 +5376,7 @@ class GvrTopkRegKernel:
                                 okl = (lmask >> cutlass.Int32(s)) & cutlass.Int32(1)
                             if ix < nvec:
                                 if okl != cutlass.Int32(0):
-                                    uev = fkey(_val(frags, s))
+                                    uev = nkey(_val(frags, s), self.k16)
                                     if uev >= rlo:
                                         if uev <= rhi:
                                             bne = _umin_u32(
@@ -5127,7 +5388,7 @@ class GvrTopkRegKernel:
                                                 cutlass.Int32(1),
                                             )
                         if tid < ntail:
-                            uev = fkey(tval)
+                            uev = nkey(tval, self.k16)
                             if uev >= rlo:
                                 if uev <= rhi:
                                     bne = _umin_u32(
@@ -5187,10 +5448,10 @@ class GvrTopkRegKernel:
                             okl = (lmask >> cutlass.Int32(s)) & cutlass.Int32(1)
                         if ixv < nvec:
                             if okl != cutlass.Int32(0):
-                                u64 = cutlass.Int64(fkey(_val(frags, s)))
+                                u64 = cutlass.Int64(nkey(_val(frags, s), self.k16))
                     else:
                         if tid < ntail:
-                            u64 = cutlass.Int64(fkey(tval))
+                            u64 = cutlass.Int64(nkey(tval, self.k16))
                     if u64 > ethr:
                         m1 = m1 | cutlass.Int32(1 << s)
                     if u64 == ethr:
@@ -5275,7 +5536,7 @@ class GvrTopkRegKernel:
                                     if whole == cutlass.Int32(0):
                                         q2i = p - above
                                         if q2i < cmp_:  # escape-made-safe guard
-                                            ck[q2i] = fkey(_val(frags, s))
+                                            ck[q2i] = nkey(_val(frags, s), self.k16)
                                             ci[q2i] = idx + ofs_e
                     # tail
                     if cutlass.const_expr(self.brl):
@@ -5295,7 +5556,7 @@ class GvrTopkRegKernel:
                             if whole == cutlass.Int32(0):
                                 q2i = p - above
                                 if q2i < cmp_:
-                                    ck[q2i] = fkey(tval)
+                                    ck[q2i] = nkey(tval, self.k16)
                                     ci[q2i] = tix + ofs_e
                 else:
                     # two-mask ballot emit
@@ -5386,12 +5647,12 @@ class GvrTopkRegKernel:
                                     (tid + cutlass.Int32((s // 4) * self.blk)) << cutlass.Int32(2)
                                 ) + cutlass.Int32(s % 4)
                                 if p2 < cmp_:
-                                    ck[p2] = fkey(_val(frags, s))
+                                    ck[p2] = nkey(_val(frags, s), self.k16)
                                     ci[p2] = idx + ofs_e
                                 p2 = p2 + cutlass.Int32(1)
                     if t2 == cutlass.Int32(1):
                         if p2 < cmp_:
-                            ck[p2] = fkey(tval)
+                            ck[p2] = nkey(tval, self.k16)
                             ci[p2] = tix + ofs_e
                         p2 = p2 + cutlass.Int32(1)
 
@@ -5644,7 +5905,7 @@ def get_compiled__reg(
         int(page_shift) if paged else 0,
         int(pt_smem) if paged else 0,
         bool(stage_out),
-        bool(bf16),
+        int(bf16),
         C._compile_arch_token(),
     )
     compiled = _COMPILE_CACHE__reg.get(key)
@@ -5672,7 +5933,7 @@ def get_compiled__reg(
             page_shift=int(page_shift) if paged else 0,
             pt_smem=int(pt_smem) if paged else 0,
             stage_out=bool(stage_out),
-            bf16=bool(bf16),
+            bf16=int(bf16),
         )
         nb_, nc_ = cute.sym_int(), cute.sym_int()
         nb2_, nc2_ = cute.sym_int(), cute.sym_int()
@@ -5681,7 +5942,7 @@ def get_compiled__reg(
             cutlass.BFloat16 if bf16 else cutlass.Float32,
             (nb_, nc_),
             stride_order=(1, 0),
-            assumed_align=8 if bf16 else 16,
+            assumed_align=8 if (bf16 and not int(bf16) & BF16_V8) else 16,
         )
         if prefill:
             # 1-D row_starts in the pre_idx slot (4B aligned: it is sliced per slab)
@@ -5738,7 +5999,7 @@ def get_compiled__reg(
                 + (f"_pg{int(page_shift)}" if paged else "")
                 + (f"_pts{int(pt_smem)}" if (paged and pt_smem) else "")
                 + ("" if stage_out else "_ds")
-                + ("_bf16" if bf16 else "")
+                + (("_bf16" + (f"m{int(bf16)}" if int(bf16) != 1 else "")) if bf16 else "")
             )
             compiled = C._persist(name, _compile_fn)
         _COMPILE_CACHE__reg[key] = compiled
@@ -5885,7 +6146,9 @@ class GvrClusKernel:
         # bf16 logits (FlashInfer-local): loaded at half width and widened
         # exactly to f32 in registers; every key, bin and threshold computation
         # is the fp32 one. xb = bytes per logit in every logits address.
-        self.bf16 = bool(bf16)
+        self.bmode = int(bf16)  # 0 fp32; BF16_* bits (see BF16_ON)
+        self.bf16 = self.bmode != 0
+        self.k16 = bool(self.bmode & BF16_K16)
         self.xb = 2 if self.bf16 else 4
         assert minb == 1, "gvr_clus is __launch_bounds__(BLK, 1)"
         assert nbs == 256, "SNB must stay 256"
@@ -5928,6 +6191,9 @@ class GvrClusKernel:
         self.hb = nbs
         self.stepc = blk * u
         self.pfd = u if u < 4 else 4  # PFD=min(U,4)
+        # BF16_V8: the row pass reads 16-byte octets of eight bf16 values (as gvr_main):
+        # U float4s per thread and chunk become U // 2 octets over the same columns
+        self.v8 = bool(self.bmode & BF16_V8) and u >= 2
         self.lb = nbs.bit_length() - 1  # log2(NBS)=8
         # dynamic-region byte map: hist | cbuf(int2) | ck64c | mrg
         self.cbuf_bytes = (scap + 4) * 8
@@ -5968,7 +6234,7 @@ class GvrClusKernel:
                 pt_smem=reg_pt,
                 stage_out=True,  # one wave: rows * CS <= 148
                 embedded=True,
-                bf16=self.bf16,
+                bf16=self.bmode & (BF16_ON | BF16_K16),
             )
             self.reg_win = STATIC_BYTES + (2 * NB__reg + 2 * REG_CMP) * 4 + 4 * reg_pt
             # + k <= BLK staged outputs
@@ -6019,7 +6285,7 @@ class GvrClusKernel:
                     if q2 < CMP:
                         C._st_shared_cluster_u64(
                             rk64 + q2 * cutlass.Int32(8),
-                            (cutlass.Uint64(C.fkey(xv)) << cutlass.Uint64(32))
+                            (cutlass.Uint64(C.nkey(xv, self.k16)) << cutlass.Uint64(32))
                             | cutlass.Uint64(cutlass.Uint32(idv)),
                         )
 
@@ -6185,6 +6451,8 @@ class GvrClusKernel:
         CS = self.cs
         PFD = self.pfd
         STEPC = self.stepc
+        UL = U // 2 if self.v8 else U  # vectors per thread and chunk in load units
+        PFL = PFD // 2 if self.v8 else PFD
         NW = BLK // 32
 
         if cutlass.const_expr(self.pdl):
@@ -6491,8 +6759,17 @@ class GvrClusKernel:
 
             # PRIME-LATE: every rank's sample has landed; prime NOW.
             lim4 = (npad >> cutlass.Int32(2)) - cutlass.Int32(1)
-            pf = [cute.make_rmem_tensor((4,), cutlass.Float32) for _ in range(PFD)]
-            for uu in cutlass.range_constexpr(PFD):  # clamped prime
+            if cutlass.const_expr(self.v8):
+                lim8 = (npad >> cutlass.Int32(3)) - cutlass.Int32(1)
+                pf = [cute.make_rmem_tensor((4,), cutlass.Uint32) for _ in range(PFL)]
+                for uu in cutlass.range_constexpr(PFL):  # clamped prime, octets
+                    o8 = rank * cutlass.Int32(STEPC // 2) + tidx + cutlass.Int32(uu * BLK)
+                    if (o8 << cutlass.Int32(1)) >= n4:
+                        o8 = lim8
+                    C.ld_g_b16x8(x_addr, o8, pf[uu])
+            else:
+                pf = [cute.make_rmem_tensor((4,), cutlass.Float32) for _ in range(PFD)]
+            for uu in cutlass.range_constexpr(0 if self.v8 else PFD):  # clamped prime
                 i_ = rank * cutlass.Int32(STEPC) + tidx + cutlass.Int32(uu * BLK)
                 ic = i_
                 if ic >= n4:
@@ -6650,16 +6927,29 @@ class GvrClusKernel:
             complete = cutlass.Int32(0)
             valid = cutlass.Int32(0)
 
-            fr = [
-                cute.make_rmem_tensor((4,), cutlass.Float32) for _ in range(U - PFD)
-            ]  # explicit batch
+            if cutlass.const_expr(self.v8):
+                fr = [cute.make_rmem_tensor((4,), cutlass.Uint32) for _ in range(UL - PFL)]
+                THR2 = cutlass.Uint32(0)  # ceil_bf16(TF) in both halves
+                o8 = cutlass.Int32(0)  # octet index (typed before the attempt loop)
+                Mo = cutlass.Int32(0)
+                f2 = cutlass.Int32(0)
+            else:
+                fr = [
+                    cute.make_rmem_tensor((4,), cutlass.Float32) for _ in range(U - PFD)
+                ]  # explicit batch
             # (empty for U<=PFD — every row-pass float4 then comes from pf[])
             att = cutlass.Int32(0)
             running = cutlass.Int32(1)
             while running != cutlass.Int32(0):
                 if att > cutlass.Int32(0):  # retry preamble
                     # exactness: re-prime pf[] (holds stale roll data)
-                    if rank < nFullG:
+                    if cutlass.const_expr(self.v8):
+                        for uu in cutlass.range_constexpr(PFL):
+                            o8 = rank * cutlass.Int32(STEPC // 2) + tidx + cutlass.Int32(uu * BLK)
+                            if (o8 << cutlass.Int32(1)) >= n4:
+                                o8 = lim8
+                            C.ld_g_b16x8(x_addr, o8, pf[uu])
+                    elif rank < nFullG:
                         for uu in cutlass.range_constexpr(PFD):
                             C.ld_g_f32x4(
                                 atom128,
@@ -6698,16 +6988,45 @@ class GvrClusKernel:
                 # MUFU.RCP spelling: WD >= 1e-30 finite by the wdok clamp;
                 # classify bucketing is SC-invariant for any SC > 0.
                 SC = cute.arch.rcp_approx(WD)
+                if cutlass.const_expr(self.v8):
+                    THR2 = C.bf16_ceil_pair(TF)
 
                 # ---- P3 row pass over OWNED CHUNKS ----
                 g = rank + cutlass.Int32(0)
                 while g < nCh:
-                    i0 = g * cutlass.Int32(STEPC) + tidx
+                    if cutlass.const_expr(self.v8):
+                        i0 = g * cutlass.Int32(STEPC // 2) + tidx  # octet index
+                    else:
+                        i0 = g * cutlass.Int32(STEPC) + tidx
                     M = cutlass.Int32(0)
                     isfull = cutlass.Int32(0)
                     if g < nFullG:
                         isfull = cutlass.Int32(1)
-                    if isfull != cutlass.Int32(0):  # full body
+                    if cutlass.const_expr(self.v8):
+                        # octet o holds float4s 2o and 2o + 1; bit 8 uu + q is its element q
+                        for uu in cutlass.range_constexpr(PFL, UL):
+                            o8 = i0 + cutlass.Int32(uu * BLK)
+                            if isfull == cutlass.Int32(0):
+                                if (o8 << cutlass.Int32(1)) >= n4:
+                                    o8 = lim8
+                            C.ld_g_b16x8(x_addr, o8, fr[uu - PFL])
+                        for uu in cutlass.range_constexpr(UL):
+                            if cutlass.const_expr(uu < PFL):
+                                vw = pf[uu]
+                            else:
+                                vw = fr[uu - PFL]
+                            Mo = cutlass.Int32(0)
+                            for j in cutlass.range_constexpr(4):
+                                Mo = C.bf16x2_ge_or(Mo, vw[j], THR2, 2 * j)
+                            if isfull == cutlass.Int32(0):
+                                f2 = (i0 + cutlass.Int32(uu * BLK)) << cutlass.Int32(1)
+                                if f2 + cutlass.Int32(1) >= n4:
+                                    if f2 >= n4:
+                                        Mo = cutlass.Int32(0)
+                                    else:
+                                        Mo = Mo & cutlass.Int32(0xF)
+                            M = M | (Mo << cutlass.Int32(uu * 8))
+                    elif isfull != cutlass.Int32(0):  # full body
                         for uu in cutlass.range_constexpr(PFD, U):
                             C.ld_g_f32x4(
                                 atom128, x_addr, i0 + cutlass.Int32(uu * BLK), fr[uu - PFD]
@@ -6748,7 +7067,14 @@ class GvrClusKernel:
                         infull = cutlass.Int32(0)
                         if g2 < nFullG:
                             infull = cutlass.Int32(1)
-                        if infull != cutlass.Int32(0):
+                        if cutlass.const_expr(self.v8):
+                            for uu in cutlass.range_constexpr(PFL):
+                                o8 = g2 * cutlass.Int32(STEPC // 2) + tidx + cutlass.Int32(uu * BLK)
+                                if infull == cutlass.Int32(0):
+                                    if (o8 << cutlass.Int32(1)) >= n4:
+                                        o8 = lim8
+                                C.ld_g_b16x8(x_addr, o8, pf[uu])
+                        elif infull != cutlass.Int32(0):
                             for uu in cutlass.range_constexpr(PFD):
                                 C.ld_g_f32x4(atom128, x_addr, j0 + cutlass.Int32(uu * BLK), pf[uu])
                         else:
@@ -6771,17 +7097,28 @@ class GvrClusKernel:
                     if M != cutlass.Int32(0):
                         bp = C.ffs_m1(M)
                         M = M & (M - cutlass.Int32(1))
-                        idx = (
-                            (i0 + (bp >> cutlass.Int32(2)) * cutlass.Int32(BLK)) << cutlass.Int32(2)
-                        ) + (bp & cutlass.Int32(3))
+                        if cutlass.const_expr(self.v8):
+                            idx = (
+                                (i0 + (bp >> cutlass.Int32(3)) * cutlass.Int32(BLK)) << cutlass.Int32(3)
+                            ) + (bp & cutlass.Int32(7))
+                        else:
+                            idx = (
+                                (i0 + (bp >> cutlass.Int32(2)) * cutlass.Int32(BLK)) << cutlass.Int32(2)
+                            ) + (bp & cutlass.Int32(3))
                         xv = C.ldg_f32(x_addr, idx, self.bf16)
                         while M != cutlass.Int32(0):
                             bp2 = C.ffs_m1(M)
                             M = M & (M - cutlass.Int32(1))
-                            idx2 = (
-                                (i0 + (bp2 >> cutlass.Int32(2)) * cutlass.Int32(BLK))
-                                << cutlass.Int32(2)
-                            ) + (bp2 & cutlass.Int32(3))
+                            if cutlass.const_expr(self.v8):
+                                idx2 = (
+                                    (i0 + (bp2 >> cutlass.Int32(3)) * cutlass.Int32(BLK))
+                                    << cutlass.Int32(3)
+                                ) + (bp2 & cutlass.Int32(7))
+                            else:
+                                idx2 = (
+                                    (i0 + (bp2 >> cutlass.Int32(2)) * cutlass.Int32(BLK))
+                                    << cutlass.Int32(2)
+                                ) + (bp2 & cutlass.Int32(3))
                             xv2 = C.ldg_f32(x_addr, idx2, self.bf16)
                             pos = self._emitk(xv, idx, pos, TF, SC, SCAP, s_hist, s_cbuf2)
                             idx = idx2
@@ -7099,7 +7436,7 @@ class GvrClusKernel:
                     # (per-level clear + scan_cross w/ ws) ----
                     # Its loops stay rolled too (see the narrowing above).
                     rlo = cutlass.Uint32(0)
-                    rhi = cutlass.Uint32(0xFFFFFFFF)
+                    rhi = C.nkey_max(self.k16)
                     above2 = cutlass.Int32(0)
                     need2 = k
                     m2 = n
@@ -7133,7 +7470,7 @@ class GvrClusKernel:
                                 s_hist[tidx] = cutlass.Int32(0)
                             cute.arch.barrier()  # ---- barrier (level clear) ----
                             for i in cutlass.range(tidx, n, BLK, unroll=1):  # whole row
-                                uq = C.fkey(C.ldg_f32(x_addr, i, self.bf16))
+                                uq = C.nkey(C.ldg_f32(x_addr, i, self.bf16), self.k16)
                                 if uq >= cutlass.Uint32(rlo):
                                     if uq <= cutlass.Uint32(rhi):
                                         du = (uq - cutlass.Uint32(rlo)) >> sh2u
@@ -7181,7 +7518,7 @@ class GvrClusKernel:
                         p1 = cutlass.Int32(0)
                         p2 = cutlass.Int32(0)
                         if i < n:
-                            uq = C.fkey(C.ldg_f32(x_addr, i, self.bf16))
+                            uq = C.nkey(C.ldg_f32(x_addr, i, self.bf16), self.k16)
                             iu = cutlass.Int64(uq)
                             if iu > ethr:
                                 p1 = cutlass.Int32(1)
@@ -7299,7 +7636,7 @@ def get_compiled__clus(
         bool(pdl),
         bool(solo),
         int(reg_vpt),
-        bool(bf16),
+        int(bf16),
         C._compile_arch_token(),
     )
     if paged and not (varlen and hint_free):
@@ -7326,7 +7663,7 @@ def get_compiled__clus(
         pdl=bool(pdl),
         solo=bool(solo),
         reg_vpt=int(reg_vpt),
-        bf16=bool(bf16),
+        bf16=int(bf16),
     )
     r0, c0 = cute.sym_int(), cute.sym_int()
     r1, c1 = cute.sym_int(), cute.sym_int()
@@ -7335,7 +7672,7 @@ def get_compiled__clus(
         cutlass.BFloat16 if bf16 else cutlass.Float32,
         (r0, c0),
         stride_order=(1, 0),
-        assumed_align=8 if bf16 else 16,
+        assumed_align=8 if (bf16 and not int(bf16) & BF16_V8) else 16,
     )
     pre_fake = _crt.make_fake_compact_tensor(
         cutlass.Int32, (r1, c1), stride_order=(1, 0), assumed_align=4 if paged else 16
@@ -7370,7 +7707,7 @@ def get_compiled__clus(
         + ("_pdl1" if pdl else "")
         + ("_solo" if solo else "")
         + (f"_rg{int(reg_vpt)}" if reg_vpt else "")
-        + ("_bf16" if bf16 else "")
+        + (("_bf16" + (f"m{int(bf16)}" if int(bf16) != 1 else "")) if bf16 else "")
     )
     if options_extra:
         name += "_opt_" + options_extra
@@ -7577,7 +7914,9 @@ class GvrRegClusKernel:
         # bf16 logits (FlashInfer-local): loaded at half width and widened
         # exactly to f32 in registers; every key, bin and threshold computation
         # is the fp32 one. xb = bytes per logit in every logits address.
-        self.bf16 = bool(bf16)
+        self.bmode = int(bf16)  # 0 fp32; BF16_* bits (see BF16_ON)
+        self.bf16 = self.bmode != 0
+        self.k16 = bool(self.bmode & BF16_K16)
         self.xb = 2 if self.bf16 else 4
         assert vpt in (1, 2, 4) and cs in (2, 4, 8)
         # embedded (FlashInfer-local): `row_topk` runs inside the main family's
@@ -8062,7 +8401,7 @@ class GvrRegClusKernel:
                                 j = (q2i & cutlass.Int32(CMPC - 1)) << cutlass.Int32(2)
                                 _st_shared_cluster_i32(
                                     _mapa_shared_cluster_addr(ck_addr + j, rnk),
-                                    fkey(_val__regclus(frags, s)),
+                                    nkey(_val__regclus(frags, s), self.k16),
                                 )
                                 _st_shared_cluster_i32(
                                     _mapa_shared_cluster_addr(ci_addr + j, rnk), idx
@@ -8080,7 +8419,7 @@ class GvrRegClusKernel:
                             rnk = q2i >> cutlass.Int32(LCMPC)
                             j = (q2i & cutlass.Int32(CMPC - 1)) << cutlass.Int32(2)
                             _st_shared_cluster_i32(
-                                _mapa_shared_cluster_addr(ck_addr + j, rnk), fkey(tval)
+                                _mapa_shared_cluster_addr(ck_addr + j, rnk), nkey(tval, self.k16)
                             )
                             _st_shared_cluster_i32(_mapa_shared_cluster_addr(ci_addr + j, rnk), tix)
 
@@ -8275,7 +8614,7 @@ class GvrRegClusKernel:
                         # whole cluster buffer -> exact whole-row key-space
                         # narrowing by rank 0 alone, <=8 levels.
                         rlo = cutlass.Uint32(0)
-                        rhi = cutlass.Uint32(0xFFFFFFFF)
+                        rhi = nkey_max(self.k16)
                         aboveC = cutlass.Int32(0)  # above2
                         needC = k  # need2
                         mm = n  # m2
@@ -8310,7 +8649,7 @@ class GvrRegClusKernel:
                                 cute.arch.barrier()  # level clear
                                 i = tid
                                 while i < n:  # whole-row bin
-                                    unar = fkey(ldg_f32(x_addr, i, self.bf16))
+                                    unar = nkey(ldg_f32(x_addr, i, self.bf16), self.k16)
                                     if cutlass.Uint32(unar) >= cutlass.Uint32(rlo):
                                         if cutlass.Uint32(unar) <= cutlass.Uint32(rhi):
                                             bnn = (
@@ -8355,7 +8694,7 @@ class GvrRegClusKernel:
                             i = it * cutlass.Int32(BLK) + tid
                             uke = cutlass.Uint32(0)
                             if i < n:
-                                uke = fkey(ldg_f32(x_addr, i, self.bf16))
+                                uke = nkey(ldg_f32(x_addr, i, self.bf16), self.k16)
                             q1f = cutlass.Int32(0)
                             q2f = cutlass.Int32(0)
                             if i < n:
@@ -8459,7 +8798,7 @@ def get_compiled__regclus(
         int(page_shift) if paged else 0,
         int(pt_smem) if paged else 0,
         bool(stage_out),
-        bool(bf16),
+        int(bf16),
         C._compile_arch_token(),
     )
     if paged and not (varlen and hint_free):
@@ -8482,7 +8821,7 @@ def get_compiled__regclus(
             page_shift=int(page_shift) if paged else 0,
             pt_smem=int(pt_smem) if paged else 0,
             stage_out=bool(stage_out),
-            bf16=bool(bf16),
+            bf16=int(bf16),
         )
         nb_, nc_ = cute.sym_int(), cute.sym_int()
         nb2_, nc2_ = cute.sym_int(), cute.sym_int()
@@ -8491,7 +8830,7 @@ def get_compiled__regclus(
             cutlass.BFloat16 if bf16 else cutlass.Float32,
             (nb_, nc_),
             stride_order=(1, 0),
-            assumed_align=8 if bf16 else 16,
+            assumed_align=8 if (bf16 and not int(bf16) & BF16_V8) else 16,
         )
         pi_fake = _crt.make_fake_compact_tensor(
             cutlass.Int32, (nb2_, nc2_), stride_order=(1, 0), assumed_align=4 if paged else 16
@@ -8531,7 +8870,7 @@ def get_compiled__regclus(
                 + (f"_pg{int(page_shift)}" if paged else "")
                 + (f"_pts{int(pt_smem)}" if (paged and pt_smem) else "")
                 + ("_ds" if stage_out else "")
-                + ("_bf16" if bf16 else "")
+                + (("_bf16" + (f"m{int(bf16)}" if int(bf16) != 1 else "")) if bf16 else "")
             )
             compiled = C._persist(name, _compile_fn)
         _COMPILE_CACHE__regclus[key] = compiled
