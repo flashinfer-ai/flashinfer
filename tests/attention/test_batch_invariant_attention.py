@@ -496,75 +496,116 @@ def test_fingerprint_is_a_function_of_the_head_dim(op):
 
 
 def test_class_constants_and_fingerprints_are_pinned():
-    """The class at a head dim is its (T, C) pair: the fingerprint is a function of it, and the published pairs are pinned."""
+    """The class at a head dim is its (T, C) pair, the same pair in both mask modes: the fingerprint is a function of the pair and
+    the mode, and the published pairs and digests are pinned."""
     from flashinfer.attention.batch_invariant import plan as P
     from flashinfer.attention.batch_invariant import spec
 
     pinned = {
-        64: (128, 512, "attn-bf16-d64-9a05233ec9351b0d"),
-        128: (128, 512, "attn-bf16-d128-027b0379515b82e2"),
-        256: (128, 2048, "attn-bf16-d256-66130d3648d80cbb"),
+        64: (
+            128,
+            512,
+            "attn-bf16-d64-9a05233ec9351b0d",
+            "attn-bf16-d64-nc-5c64fc377eb66759",
+        ),
+        128: (
+            128,
+            512,
+            "attn-bf16-d128-027b0379515b82e2",
+            "attn-bf16-d128-nc-421e018610a7f93c",
+        ),
+        256: (
+            128,
+            2048,
+            "attn-bf16-d256-66130d3648d80cbb",
+            "attn-bf16-d256-nc-38c18f7d35ad0f32",
+        ),
     }
     assert set(pinned) == set(spec.HEAD_DIMS)
-    for D, (T, C, fp) in pinned.items():
+    for D, (T, C, fp, fp_nc) in pinned.items():
         assert (spec.tile_keys(D), spec.chunk_len(D)) == (T, C)
         assert spec.tiles_per_chunk(D) == C // T
         assert spec.FINGERPRINTS[D] == fp == spec.spec_fingerprint(D)
         assert spec.class_fingerprint(D, T, C) == fp
         assert bi.fingerprint(WRAPPERS[0], head_dim=D) == fp
-        # another tile or another chunk is another class
-        others = {
-            spec.class_fingerprint(D, t, c) for t, c in ((T // 2, C), (T, C // 2))
-        }
-        assert len(others) == 2 and fp not in others
-        # the planner cuts tiles and chunks at the head dim's constants, whatever the problem shape
+        assert spec.spec_fingerprint(D, causal=False) == fp_nc
+        assert spec.class_fingerprint(D, T, C, causal=False) == fp_nc
+        for op in WRAPPERS:
+            assert bi.fingerprint(op, head_dim=D, causal=False) == fp_nc
+        # another tile or another chunk is another class, in either mode
+        for causal, pin in ((True, fp), (False, fp_nc)):
+            others = {
+                spec.class_fingerprint(D, t, c, causal=causal)
+                for t, c in ((T // 2, C), (T, C // 2))
+            }
+            assert len(others) == 2 and pin not in others
+        # the planner cuts tiles and chunks at the head dim's constants, whatever the problem shape and the mode
         for q_len, kv_len, hq in (
             (1, C + 1, 8),
             (kv := 3 * C + T + 5, kv, 32),
             (7, 2 * C, 64),
         ):
-            plan = P.build_plan(
-                [0, q_len],
-                [0, -(-kv_len // 16)],
-                [(kv_len - 1) % 16 + 1],
-                hq,
-                8,
-                D,
-                16,
-                split_policy="split",
-            )
-            assert all(d[P.F_CHUNK_HI] - d[P.F_CHUNK_LO] == 1 for d in plan.desc)
-            assert max(d[P.F_CHUNK_HI] for d in plan.desc) == -(-kv_len // C)
-            assert max(d[P.F_TILE_HI] for d in plan.desc) == -(-kv_len // T)
-            assert all(d[P.F_TILE_HI] - d[P.F_TILE_LO] <= C // T for d in plan.desc)
+            for causal in (True, False):
+                plan = P.build_plan(
+                    [0, q_len],
+                    [0, -(-kv_len // 16)],
+                    [(kv_len - 1) % 16 + 1],
+                    hq,
+                    8,
+                    D,
+                    16,
+                    split_policy="split",
+                    causal=causal,
+                )
+                assert all(d[P.F_CHUNK_HI] - d[P.F_CHUNK_LO] == 1 for d in plan.desc)
+                assert max(d[P.F_CHUNK_HI] for d in plan.desc) == -(-kv_len // C)
+                assert max(d[P.F_TILE_HI] for d in plan.desc) == -(-kv_len // T)
+                assert all(d[P.F_TILE_HI] - d[P.F_TILE_LO] <= C // T for d in plan.desc)
+                if not causal:
+                    # every row block of the request walks every chunk of its key range
+                    assert min(d[P.F_CHUNK_LO] for d in plan.desc) == 0
+                    n_blocks = len(
+                        {(d[P.F_CHUNK_LO], d[P.F_CHUNK_HI]) for d in plan.desc}
+                    )
+                    assert n_blocks == -(-kv_len // C)
 
 
 def test_fingerprint_sample_rule():
     """The rows the digest hashes (``spec.fingerprint_samples``): a class whose chunk is at most ``FINGERPRINT_SAMPLE_KEYS`` hashes
     its own full row (one chunk and half a tile); a class with longer chunks hashes its bounded row and a row of the reduced
-    instance with the same tiles per chunk, whose term holds a merge of two chunks."""
+    instance with the same tiles per chunk, whose term holds a merge of two chunks. The two mask modes hash rows with the same
+    visible keys: the causal row at the last position, a non-causal row of a request with that many keys."""
     import re
 
     from flashinfer.attention.batch_invariant import spec
     from flashinfer.batch_invariant.fp_interface.term import sexpr
 
-    def shape(D):
+    def shape(D, causal=True):
         return [
-            (s.T, s.C, r.p)
+            (s.T, s.C, r.p, r.kv_len, r.lo, r.L)
             for s, r in spec.fingerprint_samples(
-                D, spec.tile_keys(D), spec.chunk_len(D)
+                D, spec.tile_keys(D), spec.chunk_len(D), causal=causal
             )
         ]
 
-    assert shape(64) == shape(128) == [(128, 512, 576)]
-    assert shape(256) == [(128, 2048, 576), (32, 512, 528)]
+    assert shape(64) == shape(128) == [(128, 512, 576, None, 0, 577)]
+    assert shape(256) == [(128, 2048, 576, None, 0, 577), (32, 512, 528, None, 0, 529)]
+    assert shape(64, False) == shape(128, False) == [(128, 512, 0, 577, 0, 577)]
+    assert shape(256, False) == [(128, 2048, 0, 577, 0, 577), (32, 512, 0, 529, 0, 529)]
     for D in spec.HEAD_DIMS:
         T, C = spec.tile_keys(D), spec.chunk_len(D)
-        for s, _ in spec.fingerprint_samples(D, T, C):
-            assert s.D == D and s.C // s.T == C // T and s.T % spec.MMA_K == 0
+        for causal in (True, False):
+            for s, r in spec.fingerprint_samples(D, T, C, causal=causal):
+                assert s.D == D and s.C // s.T == C // T and s.T % spec.MMA_K == 0
+                assert r.causal == causal
     # more tiles per chunk than the reduced instance can hold: refused, never hashed without a merge
-    with pytest.raises(ValueError):
-        spec.fingerprint_samples(256, 128, 8192)
+    for causal in (True, False):
+        with pytest.raises(ValueError):
+            spec.fingerprint_samples(256, 128, 8192, causal=causal)
+    with pytest.raises(
+        ValueError
+    ):  # a window is not a parameter of the non-causal class
+        spec.fingerprint_samples(256, 128, 2048, window_left=64, causal=False)
 
     def merged_max(s, r):
         """The row maximum of the final state: every chunk's tile fold starts from ``-inf`` and the chunks are merged, in
@@ -573,29 +614,42 @@ def test_fingerprint_sample_rule():
         keys = {int(k) for k in re.findall(r"\(b \d+ (\d+)\)", m)}
         return m, keys
 
-    bounded, reduced = spec.fingerprint_samples(256, 128, 2048)
-    m, keys = merged_max(*bounded)
-    assert m.count("(const -inf)") == 2 and keys == set(range(577))  # one chunk
-    m, keys = merged_max(*reduced)
-    # merge(merge(init, chunk 0), chunk 1): the second chunk's maximum against the merged state's
-    assert (
-        m.startswith("(fmax (fmax (const -inf) (fmax ") and m.count("(const -inf)") == 3
-    )
-    assert keys == set(range(529)) and reduced[0].C == 512
-    m, keys = merged_max(*spec.fingerprint_samples(128, 128, 512)[0])
-    assert m.count("(const -inf)") == 3 and keys == set(range(577))
+    for causal in (True, False):
+        bounded, reduced = spec.fingerprint_samples(256, 128, 2048, causal=causal)
+        m, keys = merged_max(*bounded)
+        assert m.count("(const -inf)") == 2 and keys == set(range(577))  # one chunk
+        m, keys = merged_max(*reduced)
+        # merge(merge(init, chunk 0), chunk 1): the second chunk's maximum against the merged state's
+        assert (
+            m.startswith("(fmax (fmax (const -inf) (fmax ")
+            and m.count("(const -inf)") == 3
+        )
+        # the second chunk's one present tile holds 17 of its 32 keys: the mode's visible range masks the rest
+        assert keys == set(range(529)) and reduced[0].C == 512
+        m, keys = merged_max(*spec.fingerprint_samples(128, 128, 512, causal=causal)[0])
+        assert m.count("(const -inf)") == 3 and keys == set(range(577))
+    # the sample rows of the two modes are the same dataflow over the same keys; the mode enters the digest by name
+    for D in spec.HEAD_DIMS:
+        T, C = spec.tile_keys(D), spec.chunk_len(D)
+        for (sc, rc), (sn, rn) in zip(
+            spec.fingerprint_samples(D, T, C),
+            spec.fingerprint_samples(D, T, C, causal=False),
+            strict=True,
+        ):
+            assert sexpr(sc.output(rc, 1)) == sexpr(sn.output(rn, 1))
 
 
 def test_fingerprint_evaluation_stays_small():
-    """The receipt of the head dim with the longest chunks is evaluated in a fresh process well under a minute and a few GB."""
+    """The receipts (both mask modes) of the head dim with the longest chunks are evaluated in a fresh process well under a
+    minute and a few GB."""
     import subprocess
     import sys
 
     code = (
         "import resource, time; t = time.time();"
         "from flashinfer.attention.batch_invariant import spec;"
-        "fp = spec.spec_fingerprint(256);"
-        "print(fp, time.time() - t, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20)"
+        "fp = spec.spec_fingerprint(256); nc = spec.spec_fingerprint(256, causal=False);"
+        "print(fp, nc, time.time() - t, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20)"
     )
     out = subprocess.run(
         [sys.executable, "-W", "ignore", "-c", code],
@@ -604,8 +658,9 @@ def test_fingerprint_evaluation_stays_small():
         timeout=600,
         check=True,
     ).stdout.split()
-    fp, seconds, gib = out[-3], float(out[-2]), float(out[-1])
+    fp, nc, seconds, gib = out[-4], out[-3], float(out[-2]), float(out[-1])
     assert fp == "attn-bf16-d256-66130d3648d80cbb"
+    assert nc == "attn-bf16-d256-nc-38c18f7d35ad0f32"
     assert seconds < 60 and gib < 12, (seconds, gib)
 
 
@@ -2330,7 +2385,9 @@ def test_decode_fingerprint_defaults_to_the_causal_class():
 def test_noncausal_matches_reference(D, Hq, Hkv):
     """The non-causal class against fp32 non-causal attention (every token sees every key of its request), paged and ragged; a
     request with more query tokens than keys is a member of the class."""
-    pr = Problem([300, 1000, 64, 40], [700, 2500, 3000, 17], Hq, Hkv, D, 16, seed=21)
+    pr = Problem(
+        [300, 1000, 64, 40], klens(D, [700, 2500, 3000, 17]), Hq, Hkv, D, 16, seed=21
+    )
     ref = reference_noncausal(pr)
     tol = 2e-2 + 1e-2 * ref.abs().max().item()
     out = run_paged_prefill(pr, causal=False)
@@ -2345,7 +2402,13 @@ def test_noncausal_matches_reference(D, Hq, Hkv):
 def test_noncausal_paged_equals_ragged(D, page):
     """R4: the paged and the ragged KV layouts hand the kernel the same keys: the same bits under the non-causal class."""
     pr = Problem(
-        [300, 1000, 64, 2048], [700, 2500, 3000, 2048], 32, 8, D, page, seed=22
+        [300, 1000, 64, 2048],
+        klens(D, [700, 2500, 3000, 2048]),
+        32,
+        8,
+        D,
+        page,
+        seed=22,
     )
     assert torch.equal(
         bits(run_paged_prefill(pr, causal=False)),
@@ -2362,15 +2425,17 @@ def test_noncausal_paged_equals_ragged(D, page):
 def test_noncausal_query_chunks_equal_full(D):
     """Chunked prefill under the non-causal class: a request's query rows run in chunks, each chunk planned over the request's
     FULL key set, give the bits of the one-shot run row for row (a row's visible set is ``[0, kv_len)`` whatever the cut), paged and
-    ragged. Two requests cut at different points (inside a 512-key chunk and at a tile boundary); incremental KV growth is not
-    this test -- a chunk run over a shorter key set is that chunk's view of those keys, not a prefix of the full run."""
-    kv = [1700, 1000]
+    ragged. Two requests of several key chunks, their query rows cut at different points (inside a tile and at a tile boundary);
+    incremental KV growth is not this test -- a chunk run over a shorter key set is that chunk's view of those keys, not a
+    prefix of the full run."""
+    ql = [1700, 1000]
+    kv = klens(D, ql)
     cut = [700, 512]
-    full = Problem(kv, kv, 32, 8, D, 16, seed=15)
+    full = Problem(ql, kv, 32, 8, D, 16, seed=15)
     out_full = bits(run_paged_prefill(full, causal=False))
     assert torch.equal(out_full, bits(run_ragged_prefill(full, causal=False)))
     rows = [slice(int(full.qo_indptr[i]), int(full.qo_indptr[i + 1])) for i in range(2)]
-    for part, q_lens in enumerate(([cut[0], cut[1]], [kv[0] - cut[0], kv[1] - cut[1]])):
+    for part, q_lens in enumerate(([cut[0], cut[1]], [ql[0] - cut[0], ql[1] - cut[1]])):
         prob = Problem(q_lens, kv, 32, 8, D, 16, seed=16 + part)
         prob.q = torch.cat(
             [
@@ -2403,7 +2468,9 @@ def test_noncausal_prefill_equals_multi_token_decode(D, layout):
     the bits of the non-causal prefill rows; and every token of a request has the bits of its position-independent class term
     (the first four tokens' rows equal the last four's when their queries are the same)."""
     q_len = 4
-    pr = Problem([256, 33, 1024, 7], [1500, 2500, 1024, 4096], 32, 8, D, 16, seed=23)
+    pr = Problem(
+        [256, 33, 1024, 7], klens(D, [1500, 2500, 1024, 4096]), 32, 8, D, 16, seed=23
+    )
     pre = bits(run_paged_prefill(pr, layout, causal=False))
     dec, rows = run_decode_noncausal(pr, q_len, layout)
     assert torch.equal(bits(dec), pre[rows])
@@ -2423,7 +2490,7 @@ def test_noncausal_prefill_equals_multi_token_decode(D, layout):
 def test_noncausal_batch_permutation_and_subbatch_invariance(D):
     """R2 under the non-causal class: a request's rows are the same bits in a batch of one, in a permuted batch and in a sub-batch;
     paged prefill, ragged prefill and multi-token decode."""
-    q_lens, kv_lens = [300, 1, 1000, 64, 4], [700, 2500, 2500, 3000, 4]
+    q_lens, kv_lens = [300, 1, 1000, 64, 4], klens(D, [700, 2500, 2500, 3000, 4])
     pr = Problem(q_lens, kv_lens, 32, 8, D, 16, seed=24)
     full_p = bits(run_paged_prefill(pr, causal=False))
     full_r = bits(run_ragged_prefill(pr, causal=False))
@@ -2449,12 +2516,10 @@ def test_noncausal_batch_permutation_and_subbatch_invariance(D):
             assert torch.equal(got_p[sa:sb], full_p[qa:qb]), (D, sel, i, "paged")
             assert torch.equal(got_r[sa:sb], full_r[qa:qb]), (D, sel, i, "ragged")
     # multi-token decode of the whole batch against decode of a sub-batch (every request has at least 4 tokens)
-    pr4 = Problem(
-        [300, 8, 1000, 64, 4], [700, 2500, 2500, 3000, 4], 32, 8, D, 16, seed=26
-    )
+    pr4 = Problem([300, 8, 1000, 64, 4], kv_lens, 32, 8, D, 16, seed=26)
     dec, rows = run_decode_noncausal(pr4, 4)
     dec = bits(dec)
-    sub = Problem([8, 4], [2500, 4], 32, 8, D, 16, seed=27)
+    sub = Problem([8, 4], [kv_lens[1], kv_lens[4]], 32, 8, D, 16, seed=27)
     for j, i in enumerate((1, 4)):
         qa, qb = int(pr4.qo_indptr[i]), int(pr4.qo_indptr[i + 1])
         sa, sb = int(sub.qo_indptr[j]), int(sub.qo_indptr[j + 1])
@@ -2483,7 +2548,9 @@ def test_noncausal_config_agreement(D):
     if D == 64:
         pr = Problem([2048, 2048, 1], [4096, 3000, 1000], 32, 8, D, 16, seed=28)
     else:
-        pr = Problem([256, 1, 1000, 1], [3000, 2500, 1000, 5000], 32, 8, D, 16, seed=28)
+        pr = Problem(
+            [256, 1, 1000, 1], klens(D, [3000, 2500, 1000, 5000]), 32, 8, D, 16, seed=28
+        )
     ref = bits(run_paged_prefill(pr, causal=False))
     space = engine.all_valid_configs(D)
     cfgs = list(space[::7] if D == 64 else space)
@@ -2690,18 +2757,19 @@ def test_workspace_size_is_a_function_of_the_mask_mode(D):
     (fused units, no partials), under the non-causal class every token sees every chunk of its request, so the split plan of the
     same request holds more partial rows. The sizing follows the mode it is given."""
     from flashinfer.attention.batch_invariant.plan import ws_row
-    from flashinfer.attention.batch_invariant.spec import chunk_len
+    from flashinfer.attention.batch_invariant.spec import chunk_len, tile_keys
 
-    L = 2 * chunk_len(D)
-    # two heads: few enough wide units that the planner's rule splits them at every supported SM count
-    request = (_i32([0, L]), _i32([0, L // 16]), _i32([16]), 2, 2, D, 16)
+    # the last tile of the first chunk and the first tile of the second: two Q tiles of two heads, few enough wide units that
+    # the planner's rule splits them at every supported SM count and every chunk length
+    Q, L = 2 * tile_keys(D), chunk_len(D) + tile_keys(D)
+    request = (_i32([0, Q]), _i32([0, L // 16]), _i32([16]), 2, 2, D, 16)
     paged = _host_delegate("prefill")
     causal = paged.workspace_bytes(*request, causal=True)
     noncausal = paged.workspace_bytes(*request, causal=False)
     assert 0 < causal < noncausal
     assert causal % (ws_row(D) * 4) == 0 and noncausal % (ws_row(D) * 4) == 0
     ragged = _host_delegate("ragged")
-    packed = (_i32([0, L]), _i32([0, L]), None, 2, 2, D, 1)
+    packed = (_i32([0, Q]), _i32([0, L]), None, 2, 2, D, 1)
     assert ragged.workspace_bytes(*packed, causal=True) == causal
     assert ragged.workspace_bytes(*packed, causal=False) == noncausal
 
@@ -2716,11 +2784,12 @@ def test_prefill_workspace_size_plans_both_classes_without_fallback(D):
     """``workspace_size`` with the mask mode of the plan, then a buffer of exactly that many bytes: the plan of either class keeps its
     split units (no fused fallback) and gives the bits of a large workspace; one byte row less falls back to fused units, the same
     bits. The two classes need different sizes for this request."""
-    from flashinfer.attention.batch_invariant.spec import chunk_len
+    from flashinfer.attention.batch_invariant.spec import chunk_len, tile_keys
 
-    L = 2 * chunk_len(D)
-    # two heads: few enough wide units that the planner's rule splits them at every supported SM count
-    pr = Problem([L], [L], 2, 2, D, 16, seed=41)
+    # the last tile of the first chunk and the first tile of the second: two Q tiles of two heads, few enough wide units that
+    # the planner's rule splits them at every supported SM count and every chunk length
+    Q, L = 2 * tile_keys(D), chunk_len(D) + tile_keys(D)
+    pr = Problem([Q], [L], 2, 2, D, 16, seed=41)
     kw = dict(q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16)
     args = (pr.qo_indptr, pr.kv_indptr, pr.kv_indices, pr.kv_last, 2, 2, D, 16)
     sizer = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
@@ -2876,7 +2945,13 @@ def test_noncausal_multi_token_decode_on_the_swaps_body(D):
     q_len, Hq, Hkv = 4, 16, 8
     assert (Hq // Hkv) * q_len <= engine.SWAPS_MAX_ROWS
     pr = Problem(
-        [256, 33, 1024, 7, 4], [1500, 2500, 1024, 4096, 3], Hq, Hkv, D, 16, seed=51
+        [256, 33, 1024, 7, 4],
+        klens(D, [1500, 2500, 1024, 4096, 3]),
+        Hq,
+        Hkv,
+        D,
+        16,
+        seed=51,
     )
     rows = torch.cat(
         [
@@ -2965,8 +3040,8 @@ def test_noncausal_more_queries_than_keys_split_under_both_merges(D):
     from flashinfer.attention.batch_invariant.spec import chunk_len
 
     C = chunk_len(D)
-    q_lens = [1500, 700, 20]
     kv_lens = [2 * C + 37, C + 150, 3 * C + 5]
+    q_lens = [kv_lens[0] + 439, kv_lens[1] + 38, 20]
     assert q_lens[0] > kv_lens[0] > 2 * C and q_lens[1] > kv_lens[1] > C
     Hq = Hkv = 8
     pr = Problem(q_lens, kv_lens, Hq, Hkv, D, 16, seed=52)
