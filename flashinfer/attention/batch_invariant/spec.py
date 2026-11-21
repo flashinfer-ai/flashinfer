@@ -1,6 +1,11 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""Canonical dataflow of paged-KV attention: the class ``attn.bf16.d<D>``.
+"""Canonical dataflow of paged-KV attention: the classes ``attn.bf16.d<D>`` (causal) and ``attn.bf16.d<D>.nc`` (non-causal).
+
+The mask mode is a class dimension, not a per-call input: a causal row at position ``p`` sees the keys ``[lo, p + 1)`` (bottom-right
+aligned, ``lo`` from the optional sliding window), a non-causal row sees every key of its request, ``[0, kv_len)`` (no window). The
+tiles, the chunks, the online softmax and the merge are the same dataflow in both modes; only the visible set a token gets from the
+request metadata differs, so a token's term (and the fingerprint) differs between the two classes.
 
 The class is stated for finite bf16 operands: a non-finite Q / K / V value, or scaled scores outside the binary32 range, give
 the NaN that fp32 softmax arithmetic gives (bit for bit, like every other value) and are not guarded against.
@@ -126,19 +131,39 @@ def scale_log2(sm_scale: float) -> float:
 
 @dataclass(frozen=True)
 class RowSpec:
-    """One logical row: query position ``p`` (0-based, absolute in the KV sequence) and its visible keys ``[lo, L)`` with
-    ``L = p + 1`` (causal) and ``lo = max(0, p - window_left)``; ``row`` names the row (query token and head) in the leaf terms."""
+    """One logical row: query position ``p`` (0-based, absolute in the KV sequence) and its visible keys ``[lo, L)``. Causal
+    (the default): ``L = p + 1`` and ``lo = max(0, p - window_left)``. Non-causal (``causal=False``): ``L = kv_len`` (every key of
+    the request) and ``lo = 0``; the position only names the row and a window is not a parameter of that class. ``row`` names the row
+    (query token and head) in the leaf terms."""
 
     p: int
     window_left: int = -1
     row: int = 0  # the row's identity in the leaf terms (query token / head index)
+    causal: bool = True
+    kv_len: Optional[int] = (
+        None  # the request's key count (non-causal: the visible range is [0, kv_len))
+    )
+
+    def __post_init__(self) -> None:
+        if not self.causal:
+            assert self.kv_len is not None and self.kv_len >= 1, (
+                "a non-causal row needs the request's kv_len (at least one key)"
+            )
+            assert self.window_left < 0, (
+                "window_left is not a parameter of the non-causal class"
+            )
 
     @property
     def L(self) -> int:
+        if not self.causal:
+            assert self.kv_len is not None
+            return self.kv_len
         return self.p + 1
 
     @property
     def lo(self) -> int:
+        if not self.causal:
+            return 0
         return 0 if self.window_left < 0 else max(0, self.p - self.window_left)
 
     def visible(self, k: int) -> bool:
@@ -423,71 +448,99 @@ FINGERPRINTS = {64: FINGERPRINT_D64, 128: FINGERPRINT_D128, 256: FINGERPRINT_D25
 FINGERPRINT_SAMPLE_KEYS = 512  # the longest chunk the fingerprint's sample rows span (``fingerprint_samples``)
 
 
-def fingerprint_samples(D: int, T: int, C: int, window_left: int = -1) -> List[tuple]:
-    """The sample rows whose terms ``class_fingerprint`` hashes for the class ``(D, T, C)``, as ``(spec, row)`` pairs.
+def _sample_row(L: int, window_left: int, causal: bool) -> RowSpec:
+    """The row of a mask mode whose visible keys are ``[lo, L)``: the causal row at ``p = L - 1``, or a row of a non-causal
+    request of ``kv_len = L`` keys."""
+    if causal:
+        return RowSpec(p=L - 1, window_left=window_left)
+    return RowSpec(p=0, causal=False, kv_len=L)
+
+
+def fingerprint_samples(
+    D: int, T: int, C: int, window_left: int = -1, causal: bool = True
+) -> List[tuple]:
+    """The sample rows whose terms ``class_fingerprint`` hashes for the class ``(D, T, C)`` in a mask mode, as ``(spec, row)``
+    pairs. A sample is an instance ``(D, T_s, C_s)`` and a key count ``L_s = K_s + T_s / 2 + 1``; its row is the mode's row with
+    the visible keys ``[0, L_s)`` -- the causal row at ``p = L_s - 1``, or a row of a non-causal request with ``kv_len = L_s``
+    -- so both modes hash the same dataflow over the same keys and the mode enters the digest by name.
 
     The digest is taken over the fully expanded canonical S-expression of a row's term, whose length grows with the square of
     the keys in a chunk, so the rule is a function of the chunk length:
 
-    * ``C <= FINGERPRINT_SAMPLE_KEYS``: ONE row of the class itself at ``p = C + T / 2`` -- one full chunk and half a tile, so
+    * ``C <= FINGERPRINT_SAMPLE_KEYS``: ONE row of the class itself with ``K_s = C`` -- one full chunk and half a tile, so
       the tile fold over every tile of a chunk, the chunk merge of two chunks, the masking of the last tile and the epilogue
       are all inside.
     * a longer chunk, whose full row is not materialised: TWO rows.
-      (a) The bounded row of the class itself at ``p = FINGERPRINT_SAMPLE_KEYS + T / 2``: the first tiles of one chunk at the
+      (a) The bounded row of the class itself with ``K_s = FINGERPRINT_SAMPLE_KEYS``: the first tiles of one chunk at the
       class's own ``T`` and ``D`` -- the score fold, the ``T``-key tile step (row maximum, rescale, row sum, the PV steps), the
       merge with the init state, the masking and the epilogue -- but no merge of two chunks.
-      (b) A row of the REDUCED instance ``(D, T', C')`` with ``C' = FINGERPRINT_SAMPLE_KEYS`` and ``T' = T C' / C`` at
-      ``p = C' + T' / 2``: the same dataflow with the same number of tiles per chunk (``C' / T' = C / T``), so the tile fold
-      runs over every tile of a chunk and the finished chunk is merged with the next one. It witnesses the shape of the chunk
-      fold and of the chunk-to-chunk merge; its tiles are ``T'`` keys, not the class's ``T`` (those are in (a)).
+      (b) A row of the REDUCED instance ``(D, T', C')`` with ``C' = FINGERPRINT_SAMPLE_KEYS`` and ``T' = T C' / C``, with
+      ``K_s = C'``: the same dataflow with the same number of tiles per chunk (``C' / T' = C / T``), so the tile fold
+      runs over every tile of a chunk, the finished chunk is merged with the next one and the last tile is masked by the
+      mode's visible range. It witnesses the shape of the chunk fold and of the chunk-to-chunk merge; its tiles are ``T'``
+      keys, not the class's ``T`` (those are in (a)).
 
     ``T'`` must be a tile the term builder expresses (a whole number of ``MMA_K``-key PV steps): a class with more than
-    ``FINGERPRINT_SAMPLE_KEYS / MMA_K`` tiles per chunk has no reduced instance and is refused. A window scales with the
-    reduced instance's keys."""
+    ``FINGERPRINT_SAMPLE_KEYS / MMA_K`` tiles per chunk has no reduced instance and is refused. A window (causal only) scales
+    with the reduced instance's keys."""
+    if not causal and window_left >= 0:
+        raise ValueError("window_left is not a parameter of the non-causal class")
     K = FINGERPRINT_SAMPLE_KEYS
     if C <= K:
-        return [
-            (AttentionSpec(D, T=T, C=C), RowSpec(p=C + T // 2, window_left=window_left))
-        ]
-    Tr = T * K // C
-    if T * K % C or Tr % MMA_K:
-        raise ValueError(
-            f"no reduced fingerprint instance for (T, C) = ({T}, {C}): T * {K} / C must be a multiple of {MMA_K}"
-        )
-    win_r = window_left if window_left < 0 else window_left * Tr // T
+        instances = [(T, C, C, window_left)]
+    else:
+        Tr = T * K // C
+        if T * K % C or Tr % MMA_K:
+            raise ValueError(
+                f"no reduced fingerprint instance for (T, C) = ({T}, {C}): T * {K} / C must be a multiple of {MMA_K}"
+            )
+        win_r = window_left if window_left < 0 else window_left * Tr // T
+        instances = [(T, C, K, window_left), (Tr, K, K, win_r)]
     return [
-        (AttentionSpec(D, T=T, C=C), RowSpec(p=K + T // 2, window_left=window_left)),
-        (AttentionSpec(D, T=Tr, C=K), RowSpec(p=K + Tr // 2, window_left=win_r)),
+        (AttentionSpec(D, T=Ts, C=Cs), _sample_row(Ks + Ts // 2 + 1, win, causal))
+        for Ts, Cs, Ks, win in instances
     ]
 
 
-def class_fingerprint(D: int, T: int, C: int, window_left: int = -1) -> str:
-    """The identifier of the dataflow at head dim ``D`` with tile ``T`` and chunk ``C``: hashes ``D``, ``T``, ``C`` literally
-    together with the terms of output elements 0 and 1 of every sample row of ``fingerprint_samples`` -- a function of
-    ``(D, T, C)``, injective in the three by construction. A class whose full row is materialised hashes that one row; a
-    class with longer chunks hashes its bounded row and then the reduced instance's row, each second row preceded by the
-    reduced instance's ``(T', C')``."""
+def class_fingerprint(
+    D: int, T: int, C: int, window_left: int = -1, causal: bool = True
+) -> str:
+    """The identifier of the dataflow at head dim ``D`` with tile ``T`` and chunk ``C`` in a mask mode: hashes ``D``, ``T``,
+    ``C`` and the mode literally together with the terms of output elements 0 and 1 of every sample row of
+    ``fingerprint_samples`` -- a function of ``(D, T, C, mode)``, injective in the four by construction. A class whose full
+    row is materialised hashes that one row; a class with longer chunks hashes its bounded row and then the reduced
+    instance's row, each second row preceded by the reduced instance's ``(T', C')``."""
     from ...batch_invariant.fp_interface.term import fingerprint
 
-    samples = fingerprint_samples(D, T, C, window_left)
-    parts = [f"D={D}", f"T={T}", f"C={C}", f"win={window_left}"]
+    samples = fingerprint_samples(D, T, C, window_left, causal)
+    parts = [f"D={D}", f"T={T}", f"C={C}"]
+    if not causal:
+        parts.append("mask=noncausal")
+    parts.append(f"win={window_left}")
     for i, (spec, row) in enumerate(samples):
         if i:
             parts += [f"T'={spec.T}", f"C'={spec.C}"]
         parts += [fingerprint(spec.output(row, 0)), fingerprint(spec.output(row, 1))]
     return (
-        f"attn-bf16-d{D}-" + hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
+        f"attn-bf16-d{D}-"
+        + ("" if causal else "nc-")
+        + hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
     )
 
 
-def spec_fingerprint(D: int = 128, window_left: int = -1) -> str:
+def spec_fingerprint(D: int = 128, window_left: int = -1, causal: bool = True) -> str:
     """Identifier of the class at head dim ``D``: ``class_fingerprint`` at the head dim's constants ``(tile_keys(D),
-    chunk_len(D))``. The window is a per-call input of the class (like the KV position), not a class dimension: the public
-    receipt (``flashinfer.batch_invariant.fingerprint``) is the digest of the no-window sample row; ``window_left`` here only
-    selects another sample row."""
-    key = (D, window_left)
+    chunk_len(D))`` and the mask mode. The window is a per-call input of the causal class (like the KV position), not a class
+    dimension: the public receipt (``flashinfer.batch_invariant.fingerprint``) is the digest of the no-window sample row;
+    ``window_left`` here only selects another sample row. The mask mode IS a class dimension: the non-causal class
+    (``causal=False``, name ``attn-bf16-d<D>-nc-*``) gives a token the visible set ``[0, kv_len)`` of its request where the
+    causal class gives ``[0, p + 1)``, so the same token has a different term under the two classes; the sample rows' terms
+    are the same dataflow over the same visible keys in both modes, and the mode enters the digest explicitly."""
+    if not causal and window_left >= 0:
+        raise ValueError("window_left is not a parameter of the non-causal class")
+    key = (D, window_left, bool(causal))
     if key not in _FINGERPRINTS:
         _FINGERPRINTS[key] = class_fingerprint(
-            D, tile_keys(D), chunk_len(D), window_left
+            D, tile_keys(D), chunk_len(D), window_left, causal
         )
     return _FINGERPRINTS[key]
