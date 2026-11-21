@@ -46,13 +46,10 @@ _Key = Tuple[int, int, Tuple[int, ...]]
 _POOLS: Dict[_Key, Tuple["ExactPool", Any]] = {}
 #: Side states an overlapping extent took over from: kept with the buffer, since a captured graph may still write them.
 _RETIRED: Dict[_Key, "ExactPool"] = {}
-#: Held while a pool's side state or a verify record is created. Re-entrant, so that a finalizer the collector runs
-#: during a creation reaches the refusal below instead of waiting on its own thread.
-_LOCK = threading.RLock()
-#: Whether the thread holding the lock is inside a creation.
-_CREATING = [False]
-#: Freed storages whose entries are dropped at the next creation: a free never waits for the lock.
-_DEAD: List[int] = []
+#: Held while a pool's side state or a verify record is created.
+_LOCK = threading.Lock()
+#: The thread inside a creation (meaningful only while the lock is held).
+_OWNER: List[Optional[int]] = [None]
 
 
 @functools.cache
@@ -70,42 +67,28 @@ def _verify_module():
 
 
 def _release(storage: int) -> None:
-    _DEAD.append(storage)
-    if _LOCK.acquire(blocking=False):
+    # no lock: a free never waits for a creation, and the creation reads the tables through snapshots
+    for table in (_POOLS, _RETIRED):
+        for key in [k for k in list(table) if k[0] == storage]:
+            table.pop(key, None)
+
+
+def _create(make):
+    """Run ``make`` as the one creation in progress. A creation asked for from inside one (a finalizer the collector
+    runs there) is refused, since the tables are half-changed."""
+    me = threading.get_ident()
+    if _OWNER[0] == me and _LOCK.locked():
+        raise unsupported(
+            CLASS,
+            "a first call on a pool, or a first verify, made while the same thread creates another pool's state (a finalizer run by the collector)",
+            "one eager call on the pool before objects whose finalizers use it are released",
+        )
+    with _LOCK:
         try:
-            if not _CREATING[0]:
-                _drop_dead()
+            _OWNER[0] = me
+            return make()
         finally:
-            _LOCK.release()
-
-
-def _drop_dead() -> None:
-    while _DEAD:
-        storage = _DEAD.pop()
-        for table in (_POOLS, _RETIRED):
-            for key in [k for k in list(table) if k[0] == storage]:
-                table.pop(key, None)
-
-
-class _creating:
-    """One creation at a time; a call that needs another one from inside it (a finalizer run by the collector) is
-    refused, since the tables are half-changed."""
-
-    def __enter__(self) -> None:
-        _LOCK.acquire()
-        if _CREATING[0]:
-            _LOCK.release()
-            raise unsupported(
-                CLASS,
-                "a first call on a pool, or a first verify, made while the same thread creates another pool's state (a finalizer run by the collector)",
-                "one eager call on the pool before objects whose finalizers use it are released",
-            )
-        _CREATING[0] = True
-        _drop_dead()
-
-    def __exit__(self, *exc) -> None:
-        _CREATING[0] = False
-        _LOCK.release()
+            _OWNER[0] = None
 
 
 def _own_tensors():
@@ -136,8 +119,7 @@ def get_pool(pool: torch.Tensor) -> "ExactPool":
     entry = _POOLS.get(key)
     if entry is not None and not entry[1].expired():
         return entry[0]
-    with _creating():
-        return _new_pool(pool, key)
+    return _create(lambda: _new_pool(pool, key))
 
 
 def _new_pool(pool: torch.Tensor, key: _Key) -> "ExactPool":
@@ -166,9 +148,10 @@ def _new_pool(pool: torch.Tensor, key: _Key) -> "ExactPool":
         if storage != key[0] or offset >= last or first >= offset + math.prod(shape):
             continue
         # another extent of a tracked buffer starts with empty rows: fine only if the tracked one has none open
-        if other not in _POOLS:
+        found = _POOLS.get(other)
+        if found is None:
             continue
-        tracked = _POOLS[other][0]
+        tracked = found[0]
         if bool(_open(tracked.cnt).any()) or (
             tracked.record is not None and bool((tracked.record.meta[..., 0] > 0).any())
         ):
@@ -364,10 +347,12 @@ class ExactPool:
                     "a verify or a settlement first run on a pool inside a CUDA graph capture",
                     "one eager verify on the pool before the capture",
                 )
-            with _creating():
-                if self.record is None:
-                    self.record = VerifyRecord(self.slots, self.H, CHUNK, self.device)
+            _create(self._make_record)
         return self.record
+
+    def _make_record(self) -> None:
+        if self.record is None:
+            self.record = VerifyRecord(self.slots, self.H, CHUNK, self.device)
 
     def settle(
         self,
