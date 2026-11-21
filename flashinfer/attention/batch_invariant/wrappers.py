@@ -132,15 +132,15 @@ class BatchInvariantAttention:
     CLASS = CLASS
 
     # an instance outside use_cuda_graph=True, whatever built it: the graph-mode state of __init__ at its defaults
-    graph = False
-    _causal = True
-    _kv_buffers = None
-    _fixed = None
-    _frozen_plan = None
-    _frozen_run = None
-    _has_sinks = None
-    _qo_buffer = None
-    _max_rows = None
+    graph: bool = False
+    _causal: bool = True
+    _kv_buffers: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
+    _fixed: Optional[engine.FixedLaunch] = None
+    _frozen_plan: Optional[tuple] = None
+    _frozen_run: Optional[tuple] = None
+    _has_sinks: Optional[bool] = None
+    _qo_buffer: Optional[torch.Tensor] = None
+    _max_rows: Optional[int] = None
 
     def __init__(
         self,
@@ -195,19 +195,15 @@ class BatchInvariantAttention:
         # use_cuda_graph=True (decode): the caller's persistent page-table buffers, the fixed launch of the first plan and
         # what the first run() asked for
         self.graph = bool(use_cuda_graph)
-        self._kv_buffers: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = (
-            None
-        )
-        self._fixed: Optional[engine.FixedLaunch] = None
-        self._frozen_plan: Optional[tuple] = None
-        self._frozen_run: Optional[tuple] = None
-        self._has_sinks: Optional[bool] = (
+        self._kv_buffers = None
+        self._fixed = None
+        self._frozen_plan = None
+        self._frozen_run = None
+        self._has_sinks = (
             None  # the sinks declaration of a use_cuda_graph=True wrapper's plans
         )
-        self._qo_buffer: Optional[torch.Tensor] = None
-        self._max_rows: Optional[int] = (
-            None  # the packed query rows a plan may hold (prefill)
-        )
+        self._qo_buffer = None
+        self._max_rows = None  # the packed query rows a plan may hold (prefill)
 
     def bind_graph_buffers(
         self,
