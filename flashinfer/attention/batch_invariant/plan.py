@@ -12,7 +12,9 @@ does not allow. Which of the two kinds a Q tile gets is the planner's choice (it
 count); every choice computes the same bits (R3).
 
 Positions are bottom-right causal: token ``i`` of request ``b`` (``0 <= i < q_len``) sits at
-``p = kv_len - q_len + i`` and sees keys ``[max(0, p - window_left), p]``.
+``p = kv_len - q_len + i`` and sees keys ``[max(0, p - window_left), p]``. Under the non-causal class (``causal=False``) every
+token of the request sees its ``kv_len`` keys: the row block's visible range is ``[0, kv_len)`` whatever its tokens, and the
+unit and group construction is otherwise the same.
 """
 
 from __future__ import annotations
@@ -459,6 +461,8 @@ def build_plan(
     unit_budget: int = 0,
     row_budget: int = -1,
     null_requests: bool = False,
+    *,
+    causal: bool = True,
 ) -> Plan:
     """``split_policy``: ``"auto"`` chooses the unit kinds. A Swaps-body batch (``small_swap``: every unit at most ``swap_max_rows``
     live rows) takes the kinds and the launch grid of ``swaps_unit_kinds`` (a makespan model over the SM count: every unit fused on
@@ -477,8 +481,13 @@ def build_plan(
     so that the unit order's waves (``snake_order``) are the waves the CTAs actually walk.
     ``unit_budget`` / ``row_budget``: the fixed capacity of a launch captured in a CUDA graph (``budget_unit_kinds``: at most
     ``unit_budget`` units and ``row_budget`` partial rows; the tiles beyond stay fused). ``null_requests``: a request with query tokens and no keys gets no unit (its output rows are
-    the caller's) instead of being refused."""
+    the caller's) instead of being refused.
+    ``causal``: the mask mode (a class dimension): ``False`` gives every row block the request's whole key range ``[0, kv_len)``
+    (no window; a request with query tokens and no key has a row without a visible key and is refused)."""
     assert merge in ("auto", "fixup", "inkernel"), merge
+    assert causal or window_left < 0, (
+        "window_left is not a parameter of the non-causal class"
+    )
     assert Hq % Hkv == 0, (Hq, Hkv)
     g = Hq // Hkv
     assert 1 <= g <= q_rows, g
@@ -492,15 +501,23 @@ def build_plan(
         kv_len = kv_lens[b]
         if q_len == 0 or (null_requests and kv_len == 0):
             continue
-        assert kv_len >= q_len, (
-            f"request {b}: kv_len {kv_len} < q_len {q_len} (bottom-right causal needs kv_len >= q_len)"
-        )
+        if causal:
+            assert kv_len >= q_len, (
+                f"request {b}: kv_len {kv_len} < q_len {q_len} (bottom-right causal needs kv_len >= q_len)"
+            )
+        else:
+            assert kv_len >= 1, (
+                f"request {b}: {q_len} query tokens over no key (a non-causal row needs a visible key)"
+            )
         for tok0 in range(0, q_len, tpt):
             ntok = min(tpt, q_len - tok0)
-            p_first = kv_len - q_len + tok0
-            p_last = p_first + ntok - 1
-            L_max = p_last + 1
-            lo_min = max(0, p_first - window_left) if window_left >= 0 else 0
+            if causal:
+                p_first = kv_len - q_len + tok0
+                p_last = p_first + ntok - 1
+                L_max = p_last + 1
+                lo_min = max(0, p_first - window_left) if window_left >= 0 else 0
+            else:
+                L_max, lo_min = kv_len, 0
             chunk_lo, chunk_hi = lo_min // C, -(-L_max // C)
             tile_lo, tile_hi = lo_min // T, -(-L_max // T)
             for h in range(Hkv):
@@ -835,6 +852,8 @@ def build_array_plan(
     null_requests: bool = False,
     previous: Optional[ArrayPlan] = None,
     kv_indptr: Optional[np.ndarray] = None,
+    *,
+    causal: bool,
 ) -> ArrayPlan:
     """``build_plan`` computed over arrays: request ``b`` has ``q_lens[b]`` query tokens over ``kv_lens[b]`` keys and its packed
     rows start at ``sum(q_lens[:b])``. The tables and the grid are those of ``build_plan`` with the same arguments, entry for
@@ -843,8 +862,12 @@ def build_array_plan(
     ``previous``: the last plan of the caller; when this batch differs from that one in its KV lengths alone, with every
     Q tile on the same key tiles and chunks -- a decode loop between two tile boundaries --, the tables are that plan's with
     the lengths rewritten (``ArrayPlan.with_kv_lens``), the same tables as planning afresh. ``kv_indptr``: the page-table
-    offsets the descriptors carry (``F_KVPTR0`` / ``F_NPAGES``); one key per page when omitted."""
+    offsets the descriptors carry (``F_KVPTR0`` / ``F_NPAGES``); one key per page when omitted. ``causal``: the mask mode,
+    as in ``build_plan`` (no default here: a caller that forgot it would plan the other class's key ranges)."""
     assert merge in ("auto", "fixup", "inkernel"), merge
+    assert causal or window_left < 0, (
+        "window_left is not a parameter of the non-causal class"
+    )
     assert Hq % Hkv == 0, (Hq, Hkv)
     g = Hq // Hkv
     assert 1 <= g <= q_rows, g
@@ -861,26 +884,36 @@ def build_array_plan(
     if null_requests:
         keep &= kv_lens > 0
     live = np.flatnonzero(keep)
-    short = live[kv_lens[live] < q_lens[live]]
-    assert not short.size, (
-        f"request {int(short[0]) if short.size else 0}: kv_len < q_len (bottom-right causal needs kv_len >= q_len)"
-    )
+    if causal:
+        short = live[kv_lens[live] < q_lens[live]]
+        assert not short.size, (
+            f"request {int(short[0]) if short.size else 0}: kv_len < q_len (bottom-right causal needs kv_len >= q_len)"
+        )
+    else:
+        short = live[kv_lens[live] < 1]
+        assert not short.size, (
+            f"request {int(short[0]) if short.size else 0}: query tokens over no key (a non-causal row needs a visible key)"
+        )
     # the Q tiles in the planner's order: request, first token, KV head
     tiles_r = -(-q_lens[live] // tpt)
     req = np.repeat(np.arange(live.size), tiles_r)  # per (request, Q tile)
     tok0 = (np.arange(req.size) - (np.cumsum(tiles_r) - tiles_r)[req]) * tpt
     ntok = np.minimum(tpt, q_lens[live][req] - tok0)
-    p_first = kv_lens[live][req] - q_lens[live][req] + tok0
-    l_max = p_first + ntok
-    lo_min = (
-        np.maximum(0, p_first - window_left)
-        if window_left >= 0
-        else np.zeros_like(p_first)
-    )
+    if causal:
+        p_first = kv_lens[live][req] - q_lens[live][req] + tok0
+        l_max = p_first + ntok
+        lo_min = (
+            np.maximum(0, p_first - window_left)
+            if window_left >= 0
+            else np.zeros_like(p_first)
+        )
+    else:  # every row block sees the request's whole key range
+        l_max = kv_lens[live][req]
+        lo_min = np.zeros_like(l_max)
     shape = (
         (Hq, Hkv, D, window_left, split_policy, sm_count, q_rows, merge)
         + (small_swap, swap_max_rows, grid, grid_search, unit_budget, row_budget)
-        + (null_requests,),
+        + (null_requests, bool(causal)),
         q_lens,
         live,
         lo_min // T,

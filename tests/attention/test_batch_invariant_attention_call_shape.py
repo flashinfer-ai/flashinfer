@@ -331,6 +331,7 @@ class _Delegates:
             ws,
             device,
             ragged=False,
+            causal=True,
             has_sinks=None,
             null_requests=False,
         ):
@@ -343,12 +344,14 @@ class _Delegates:
                     (Hq, Hkv, D, page, window_left, ragged),
                     config,
                     null_requests,  # a decode plan skips requests without keys
+                    causal,
                 )
             )
             # what the delegate reads off the engine's planned record
             # a plan record without tensors: nothing for a run's buffers to overlap
             return SimpleNamespace(
                 has_sinks=has_sinks,
+                causal=causal,
                 **dict.fromkeys(
                     (
                         "kv_indptr",
@@ -1038,11 +1041,12 @@ def test_sglang_eager_call_sequence_equals_the_minimal_call(D):
 @needs_device
 def test_sglang_prefill_needs_causal_at_begin_forward():
     """SGLang's paged ``begin_forward`` leaves ``causal`` at its default (False) and names it at ``forward``; the class plans
-    the mask, so the plan raises and the caller has to name ``causal=True`` there."""
+    the mask, so that plan is the non-causal class and the ``forward(causal=True)`` that follows raises: the caller has to
+    name ``causal=True`` at ``begin_forward``."""
     pr = Problem([12, 300], [37, 1300], 32, 8, 128, 1, seed=32)
     with pytest.raises(Unsupported) as e:
         _sglang_prefill(pr, 4096, None)
-    assert "non-causal" in str(e.value)
+    assert "after planning causal=False" in str(e.value)
 
 
 @needs_device
