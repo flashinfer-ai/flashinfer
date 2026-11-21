@@ -7048,3 +7048,250 @@ def test_cuda_graph_device_scale_tensors():
                 cold.q, cache, out=cold.out, k_scale=torch.ones((), device=pr.device)
             )
         cold.w.run(cold.q, cache, out=cold.out, k_scale=one)
+
+
+# ------------------------------------------------------------------------------------------------------ CUDA graphs x mask mode
+def _record_kernel_names(monkeypatch):
+    """The names of the kernels the engine asks for from here on (the compiled objects are the real ones)."""
+    from flashinfer.attention.batch_invariant import fixup
+    from flashinfer.attention.batch_invariant.blocks import compile as row
+    from flashinfer.attention.batch_invariant.swaps import compile as swaps
+
+    names = []
+
+    def spy(module, attr):
+        real = getattr(module, attr)
+
+        def get(*args, **kw):
+            names.append(module.kernel_name(*args, **kw))
+            return real(*args, **kw)
+
+        monkeypatch.setattr(module, attr, get)
+
+    spy(row, "get_compiled_attention")
+    spy(swaps, "get_compiled_swaps")
+    spy(fixup, "get_fixup")
+    return names
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+@pytest.mark.parametrize("members", ["plain", "lse_sinks"])
+def test_cuda_graph_noncausal_decode_replan_equals_eager(D, members, monkeypatch):
+    """``use_cuda_graph=True`` on a multi-token decode wrapper of the non-causal class (``is_causal=False``): one capture,
+    then replans through ``plan()`` and ``fast_decode_plan`` (which has no ``is_causal`` and keeps the wrapper's mode)
+    each followed by a replay, give the bits of an eager non-causal wrapper on the same batch -- with requests without
+    keys as null requests, as under the causal class. The launch's kernels are the non-causal ones of a fixed launch, by
+    name, and another mask mode after the first plan raises."""
+    names = _record_kernel_names(monkeypatch)
+    pr = Problem([1] * 4, [3000] * 4, 32, 8, D, 16, seed=41)
+    sinks = sink_logits(pr, seed=3) if members == "lse_sinks" else None
+    gd = _GraphDecode(pr, 3, lse=sinks is not None, sinks=sinks)
+    gd.is_causal = False
+    run_kw = dict(LSE, sinks=sinks) if sinks is not None else None
+    for kv_lens, how in (
+        ([300, 40, 129, 2100], "plan"),
+        ([3000, 1500, 700, 5], "fast"),
+        (
+            [513, 0, 64, 2049],
+            "partial",
+        ),  # a padded slot: a null request in this class too
+        (
+            [2, 1, 3000, 0],
+            "fast",
+        ),  # fewer keys than query tokens: members of the non-causal class
+        ([1024, 512, 2600, 77], "plan"),
+        ([0, 0, 0, 0], "fast"),
+    ):
+        gd.check(kv_lens, how, run_kw=run_kw)
+        assert gd.w._batch_invariant._planned.causal is False, (kv_lens, how)
+        assert gd.w._batch_invariant._causal is False
+    fixed = gd.w._batch_invariant._fixed
+    assert fixed.causal is False
+    member = "_nc_sink_cg" if sinks is not None else "_nc_cg"
+    launched = [n for n in names if n.endswith("_cg")]
+    assert launched and all(n.endswith(member) for n in launched), names
+    assert any(n.startswith("attn_fixup_") for n in launched) is bool(fixed.fixup_cap)
+    # the eager wrappers of the comparison ran the non-causal kernels of their own launches
+    assert all("_nc" in n for n in names), names
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="causal"):
+        gd.w.plan(
+            *_prefix_tables(pr, [300, 40, 129, 2100]),
+            pr.Hq,
+            pr.Hkv,
+            D,
+            16,
+            q_data_type=torch.bfloat16,
+            kv_data_type=torch.bfloat16,
+            q_len_per_req=3,
+            is_causal=True,
+        )
+    with pytest.raises(bi.BatchInvariantUnsupportedError):
+        gd.plan([300, 40, 129, 2100], window_left=100)  # no window in this class
+
+
+@needs_device
+def test_cuda_graph_decode_modes_differ_and_freeze():
+    """The two mask modes of a multi-token decode step are different classes under ``use_cuda_graph=True`` as they are
+    eagerly: a causal graph wrapper and a non-causal one give different bits on a batch where rows do not all see the
+    whole key range, each the bits of its eager class; a single token per request is the causal class whatever
+    ``is_causal`` says, so a one-token graph wrapper takes either value."""
+    pr = Problem([1] * 3, [3000] * 3, 32, 8, 128, 16, seed=42)
+    causal, noncausal = _GraphDecode(pr, 4), _GraphDecode(pr, 4)
+    noncausal.is_causal = False
+    kv_lens = [700, 2100, 129]
+    causal.check(kv_lens)
+    noncausal.check(kv_lens)
+    assert not torch.equal(bits(causal.out), bits(noncausal.out))
+    assert causal.w._batch_invariant._fixed.causal is True
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="causal"):
+        causal.plan(kv_lens, is_causal=False)
+    one = _GraphDecode(pr, 1)
+    one.check([300, 40, 129])
+    one.check([3000, 1500, 700], is_causal=False)
+    assert one.w._batch_invariant._fixed.causal is True
+
+
+@needs_device
+@pytest.mark.parametrize(
+    "D,Hq,Hkv", [(64, 32, 8), (128, 32, 8), (256, 32, 8), (128, 8, 8)]
+)
+def test_cuda_graph_noncausal_prefill_replan_equals_eager(D, Hq, Hkv, monkeypatch):
+    """``use_cuda_graph=True`` on the paged prefill wrapper under ``causal=False``: one capture over capacity-shaped
+    ``q`` / ``out``, then plans that change every slot's query and KV lengths (more query tokens than keys, slots without
+    rows, long key ranges under few rows) each followed by a replay, give the bits of an eager non-causal wrapper and
+    leave the rows beyond untouched. The kernels are the non-causal ones of a fixed launch; a slot with rows and no key
+    and another mask mode are refused."""
+    names = _record_kernel_names(monkeypatch)
+    pr = Problem([1] * 4, [3000] * 4, Hq, Hkv, D, 16, seed=43)
+    gp = _GraphPrefill(pr, 700)
+    gp.causal = False
+    for q_lens, kv_lens in (
+        ([300, 200, 150, 50], [300, 1200, 150, 2600]),
+        ([5, 0, 130, 0], [3000, 0, 7, 0]),
+        ([129, 1, 0, 33], [1, 3000, 77, 545]),
+        ([0, 700, 0, 0], [0, 2049, 0, 0]),
+        ([0, 0, 0, 0], [0, 40, 0, 0]),
+        ([257, 64, 250, 129], [1025, 512, 3000, 513]),
+        ([300, 200, 150, 50], [300, 1200, 150, 2600]),
+    ):
+        plan = gp.check(q_lens, kv_lens)
+        fixed = gp.w._batch_invariant._fixed
+        assert plan.num_units <= fixed.unit_cap and plan.num_groups <= fixed.group_cap
+        assert plan.num_fixup_groups <= fixed.fixup_cap
+        assert gp.w._batch_invariant._planned.causal is False
+    assert fixed.causal is False and fixed.n_pad == 0
+    launched = [n for n in names if n.endswith("_cg")]
+    assert launched and all(n.endswith("_nc_cg") for n in launched), names
+    assert all("_nc" in n for n in names), names
+    with pytest.raises(
+        bi.BatchInvariantUnsupportedError, match="request 1 with 7 query tokens"
+    ):
+        gp.plan([100, 7, 30, 0], [300, 0, 129, 0])
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="causal"):
+        gp.plan([100, 7, 30, 0], [300, 40, 129, 0], causal=True)
+
+
+@needs_device
+@pytest.mark.parametrize("lse", [dict(), dict(lse_base="ln", lse_layout="HN")])
+def test_cuda_graph_noncausal_prefill_lse_and_sinks(lse):
+    """The LSE (both bases and layouts) and sinks of the non-causal class on one captured prefill graph: the eager
+    non-causal bits after every replan, sinks read in place."""
+    pr = Problem([1] * 3, [3000] * 3, 32, 8, 128, 16, seed=44)
+    sinks = sink_logits(pr, seed=5)
+    gp = _GraphPrefill(pr, 500, lse=lse, sinks=sinks)
+    gp.causal = False
+    run_kw = dict(return_lse=True, sinks=sinks, **lse)
+    for q_lens, kv_lens in (
+        ([100, 7, 300], [300, 40, 129]),
+        ([0, 390, 10], [0, 3000, 700]),
+        ([64, 64, 64], [513, 2049, 1]),
+    ):
+        gp.check(q_lens, kv_lens, run_kw=run_kw, has_sinks=True)
+    sinks.add_(1.5)  # read in place by the next replay
+    gp.check([100, 7, 300], [300, 40, 129], run_kw=run_kw)
+
+
+@needs_device
+def test_fast_decode_plan_keeps_the_mask_mode_of_the_last_plan():
+    """``fast_decode_plan`` has no ``is_causal``: on an eager batch-invariant wrapper too, a multi-token replan through it
+    keeps the mask mode of the wrapper's last ``plan()`` instead of falling back to the causal class, and a one-token
+    replan is the causal class."""
+    pr = Problem([1] * 3, [3000] * 3, 32, 8, 128, 16, seed=45)
+    cache = pr.cache("NHD")
+    g = torch.Generator(device="cpu").manual_seed(6)
+    q = (torch.randn(9, pr.Hq, pr.D, generator=g) * 1.5).to(torch.bfloat16)
+    q = q.to(pr.device)
+    kw = dict(q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16, q_len_per_req=3)
+    w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        workspace(pr.device), "NHD", batch_invariant=True
+    )
+    outs = {}
+    for is_causal in (True, False):
+        w.plan(
+            *_prefix_tables(pr, [300, 40, 129]),
+            32,
+            8,
+            128,
+            16,
+            is_causal=is_causal,
+            **kw,
+        )
+        assert w._batch_invariant._planned.causal is is_causal
+        tables = _prefix_tables(pr, [3000, 1500, 700])
+        flashinfer.decode.fast_decode_plan(w, *tables, 32, 8, 128, 16, **kw)
+        assert w._batch_invariant._planned.causal is is_causal
+        outs[is_causal] = bits(w.run(q, cache)).clone()
+        _, ref = _eager_decode(pr, q, [3000, 1500, 700], 3, is_causal=is_causal)
+        assert torch.equal(outs[is_causal], bits(ref))
+    assert not torch.equal(outs[True], outs[False])
+    # one token per request: the causal class, whatever the last plan was
+    flashinfer.decode.fast_decode_plan(
+        w, *tables, 32, 8, 128, 16, **dict(kw, q_len_per_req=1)
+    )
+    assert w._batch_invariant._planned.causal is True
+
+
+@needs_device
+@pytest.mark.parametrize("kind", ["decode", "prefill"])
+def test_cuda_graph_buffers_over_the_fixed_tables_are_refused(kind):
+    """The buffer checks of ``run()`` on a ``use_cuda_graph=True`` wrapper: an LSE buffer, sinks or an output that shares
+    bytes with the fixed launch's tables (the counts, the descriptors, the groups, the arrival counters), with the
+    page-table buffers or with the float workspace is refused before anything is captured."""
+    pr = Problem([1] * 3, [3000] * 3, 32, 8, 128, 16, seed=46)
+    cache = pr.cache("NHD")
+    if kind == "decode":
+        g = _GraphDecode(pr, 1)
+        g.plan([300, 40, 129])
+    else:
+        g = _GraphPrefill(pr, 64)
+        g.plan([10, 7, 30], [300, 40, 129])
+    d = g.w._batch_invariant
+    fixed = d._fixed
+    rows = g.q.shape[0]
+    assert fixed.table.numel() * 4 >= rows * pr.Hq * 4 + pr.Hq * 4
+
+    def f32(t, n):  # n fp32 over the first bytes of an int32 / uint8 tensor
+        return t.view(torch.uint8).reshape(-1)[: n * 4].view(torch.float32)
+
+    ws = d.workspace
+    assert ws.numel() >= rows * pr.Hq * pr.D * 2
+    for lse in (
+        f32(fixed.table, rows * pr.Hq),  # the counts and the first descriptors
+        f32(fixed.desc, rows * pr.Hq),
+        f32(ws, rows * pr.Hq),
+    ):
+        with pytest.raises(bi.BatchInvariantUnsupportedError, match="lse buffer"):
+            g.w.run(g.q, cache, return_lse=True, lse=lse.view(rows, pr.Hq))
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="sinks"):
+        g.w.run(g.q, cache, sinks=f32(ws, pr.Hq))
+    out_ws = (
+        ws.view(torch.uint8).reshape(-1)[: g.q.numel() * 2].view(torch.bfloat16)
+    ).view_as(g.q)
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="workspace"):
+        g.w.run(g.q, cache, out=out_ws)
+    # nothing was frozen by the refused runs: the wrapper still captures and replays
+    if kind == "decode":
+        g.check([300, 40, 129])
+    else:
+        g.check([10, 7, 30], [300, 40, 129])
