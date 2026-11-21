@@ -4982,3 +4982,238 @@ def test_gvr2_first_call_gate_serializes_only_the_first_call():
     for t in ts:
         t.join(30)
     assert peak[0] > 1, "warm calls must not be serialized"
+
+
+def _bf16_code(v):
+    """The bf16 bit pattern (int) of the float ``v``."""
+    return torch.tensor(v, dtype=torch.bfloat16).view(torch.int16).item() & 0xFFFF
+
+
+def _bf16_of_codes(codes):
+    """Float tensor of the bf16 values with the given bit patterns."""
+    c = torch.as_tensor(codes, device=_DEV).to(torch.int32)
+    c = torch.where(c >= 0x8000, c - 0x10000, c)
+    return c.to(torch.int16).view(torch.bfloat16).float()
+
+
+def _bf16_reg_logits(pattern, n_r, width, top_k, seed):
+    """bf16 rows aimed at the register bodies' crossing and tie handling (16-bit order keys:
+    a tie class of one bf16 code, codes one apart, digit boundaries of the key):
+
+    - ``digit_edge``: k - 5 values on codes 0x4000-0x4003 (2.0 and up; order-key high
+      byte 0xC0) and 50 values on 0x3FFF (just below 2.0; high byte 0xBF, low byte 0xFF),
+      the rest small: the k-th is 0x3FFF, the first pass crosses one digit below every
+      winner and the second pass at its top bin, with 5 of 50 ties to cut (a top bin
+      clamped into its neighbour, or a pass that drops the count above, mis-ranks it).
+    - ``tie_spread``: k // 2 values of 3.0 and 3k of 2.0 at random columns, the rest
+      negative: the k-th is 2.0 with need = k - k // 2 copies among 3k spread over every
+      warp (a counted cut that keeps one copy too many or too few breaks the multiset).
+    - ``need_eq``: k - 100 values of 4.0, 100 distinct codes inside the digit of 1.0-2.0
+      and the rest at most 2^-30: the first pass's crossing digit is needed whole (the
+      descent's early exit with the threshold just below that digit).
+    - ``zeros_inf``: k // 4 values of +inf, k // 4 of 1.0, the rest -0.0 and +0.0 in equal
+      parts: the k-th is zero with both signs present (any of them is a valid pick).
+    - ``few_finite``: k // 2 finite values, the rest -inf: the k-th is -inf.
+    Columns past each row's length hold 3e38 (an over-read joins the top-k)."""
+    gen = torch.Generator(device=_DEV).manual_seed(seed)
+    rows = len(n_r)
+    x = torch.empty(rows, width, device=_DEV)
+    for r, n in enumerate(n_r):
+        row = torch.rand(width, generator=gen, device=_DEV) * 0.5
+        if n > top_k:
+            pos = torch.randperm(n, generator=gen, device=_DEV)
+            if pattern == "digit_edge":
+                if n >= top_k + 45:
+                    hi = 0x4000 + torch.randint(
+                        0, 4, (top_k - 5,), generator=gen, device=_DEV
+                    )
+                    row[pos[: top_k - 5]] = _bf16_of_codes(hi)
+                    row[pos[top_k - 5 : top_k + 45]] = _bf16_of_codes([0x3FFF] * 50)
+            elif pattern == "tie_spread":
+                row = -1.0 - torch.rand(width, generator=gen, device=_DEV)
+                nh = top_k // 2
+                row[pos[:nh]] = 3.0
+                row[pos[nh : nh + 3 * top_k]] = 2.0
+            elif pattern == "need_eq":
+                if n >= top_k + 100:
+                    row = torch.rand(width, generator=gen, device=_DEV) * 2.0**-30
+                    row[pos[: top_k - 100]] = 4.0
+                    c1 = _bf16_code(1.0)
+                    mid = c1 + torch.randperm(127, generator=gen, device=_DEV)[:100]
+                    row[pos[top_k - 100 : top_k]] = _bf16_of_codes(mid)
+            elif pattern == "zeros_inf":
+                row = torch.zeros(width, device=_DEV)
+                row[pos[: n // 2]] = -0.0
+                q = top_k // 4
+                row[pos[n // 2 : n // 2 + q]] = float("inf")
+                row[pos[n // 2 + q : n // 2 + 2 * q]] = 1.0
+            elif pattern == "few_finite":
+                row = torch.full((width,), float("-inf"), device=_DEV)
+                row[pos[: top_k // 2]] = torch.randn(
+                    top_k // 2, generator=gen, device=_DEV
+                )
+            else:
+                raise ValueError(pattern)
+        row[n:] = 3e38
+        x[r] = row
+    return x.to(torch.bfloat16)
+
+
+@requires_gvr2
+@pytest.mark.parametrize(
+    "pattern", ["digit_edge", "tie_spread", "need_eq", "zeros_inf", "few_finite"]
+)
+@pytest.mark.parametrize(
+    "rows,msl_c,top_k,family,lens",
+    [
+        (8, 2100, 512, "reg", (513, 1000, 2100, 2099)),  # DEG rung (n <= 4k + 64)
+        (8, 3072, 512, "reg", (600, 3072, 2049, 3071)),
+        (8, 8192, 512, "reg", (8192, 4098, 8191, 5000)),
+        (256, 8192, 512, "reg", (8192, 6000, 700, 8189)),
+        (8, 12288, 512, "reg", (12288, 9000, 12285, 4100)),
+        (8, 8192, 2048, "reg", (8192, 4101, 2049, 6000)),
+        # rows that fit a register body embedded in streaming launches: SPLIT main
+        # (1024 threads, VPT 2 / 4), the 512-thread one-CTA slab, clus rank 0
+        (8, 1048576, 512, "main", (8197, 4098, 16384, 16000, 600, 12001, 8192)),
+        (200, 65536, 512, "main", (8192, 4096, 6001, 513)),
+        (64, 131072, 1024, "clus", (8192, 5000, 1025, 7999)),
+        (16, 163904, 2048, "main", (4101, 16384, 9000, 2049)),
+    ],
+    ids=lambda v: str(v),
+)
+def test_gvr2_bf16_register_rows(rows, msl_c, top_k, family, lens, pattern):
+    """The code-radix register selection (BF16_CR) on the standalone register family and
+    on register bodies embedded in streaming launches, hint-free (the serving form),
+    eagerly and under CUDA-graph replay with changed row lengths and poisoned outputs, on
+    rows built for it (``_bf16_reg_logits``): exact over the bf16 values. Row 0 keeps the
+    envelope so route sees the full width; the other rows take ``lens`` in turn (each a
+    row a register body ranks). Reach: the register engine (standalone) or the streaming
+    engine embedding it was compiled with the code-radix bit."""
+    kv = [msl_c] + [min(lens[(r - 1) % len(lens)], msl_c) for r in range(1, rows)]
+    n_r = _row_valid_lens(kv, rows, 1, 1, msl_c)
+    logits = _bf16_reg_logits(
+        pattern, n_r, msl_c, top_k, seed=rows * 17 + msl_c + top_k
+    )
+    seq_lens = torch.tensor(kv, dtype=torch.int32, device=_DEV)
+    out = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+    ws = torch.zeros(_host.workspace_bytes(), dtype=torch.uint8, device=_DEV)
+    kw = dict(
+        next_n=1, compress_ratio=1, out_indices=out, workspace={"gvr2_workspace": ws}
+    )
+    _forget_launcher(rows, msl_c, top_k, 1, 1, True, bf16=True)
+    _run_gvr2(logits, seq_lens, top_k, None, **kw)
+    torch.cuda.synchronize()
+    _assert_family(rows, msl_c, top_k, 1, 1, _b200_family(family), True, bf16=True)
+    _check_varlen_rows(logits, out, n_r, top_k)
+    # graph replay with the row lengths rotated (the plan must not be baked in)
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(s), torch.cuda.graph(g, stream=s):
+        _run_gvr2(logits, seq_lens, top_k, None, **kw)
+    torch.cuda.current_stream().wait_stream(s)
+    kv2 = [kv[0]] + kv[2:] + kv[1:2] if rows > 2 else kv
+    n_r2 = _row_valid_lens(kv2, rows, 1, 1, msl_c)
+    logits.copy_(_bf16_reg_logits(pattern, n_r2, msl_c, top_k, seed=rows * 19 + msl_c))
+    seq_lens.copy_(torch.tensor(kv2, dtype=torch.int32, device=_DEV))
+    out.fill_(-7)
+    g.replay()
+    torch.cuda.synchronize()
+    _check_varlen_rows(logits, out, n_r2, top_k)
+
+
+@requires_gvr2
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+@pytest.mark.parametrize(
+    "rows,msl_c,top_k,lens",
+    [
+        # SPLIT main at the V4.1 c1 width: in-kernel register rows (VPT 2 / 4 caps 8,192 /
+        # 16,384) and cluster register rows (cs 4 x 16,384 at 16 rows). A body holds its cap
+        # plus up to 3 columns in its scalar tail, so each cap is probed at -1, 0, +1, +3
+        # (still held) and +4, +5 (the first lengths it cannot hold)
+        (
+            16,
+            1048832,
+            512,
+            (
+                8191,
+                8192,
+                8193,
+                8195,
+                8196,
+                16383,
+                16384,
+                16385,
+                16387,
+                16388,
+                65535,
+                65536,
+                65537,
+                65539,
+                65540,
+            ),
+        ),
+        (2, 1048832, 512, (131071,)),  # cs 8 cluster cap at 1-2 rows
+        (2, 1048832, 512, (131072,)),
+        (2, 1048832, 512, (131073,)),
+        (2, 1048832, 512, (131075,)),
+        (2, 1048832, 512, (131076,)),
+        (
+            64,
+            131072,
+            1024,
+            (8191, 8192, 8193, 8195, 8196, 8197, 1025),
+        ),  # clus rank-0 register rows
+        (
+            200,
+            65536,
+            512,
+            (8191, 8192, 8193, 8195, 8196, 8197, 600),
+        ),  # 512-thread slab register rows
+        (
+            8,
+            8192,
+            512,
+            (8191, 8192, 4095, 4096, 4097),
+        ),  # standalone reg at its envelope
+        (8, 32768, 2048, (32767, 32768, 16384, 16385)),  # standalone reg_clus
+    ],
+    ids=lambda v: str(v),
+)
+def test_gvr2_register_window_edges(rows, msl_c, top_k, lens, dtype):
+    """A +inf at each row's last valid score, on rows one short of, at and one past every
+    register-plan capacity (TensorRT-LLM #22184's test: a register plan whose window
+    stops short of the row loses exactly that score). Exact, eager and replayed."""
+    assert len(lens) <= rows - 1, "every probed length needs a row of its own"
+    kv = [msl_c] + [lens[(r - 1) % len(lens)] for r in range(1, rows)]
+    n_r = _row_valid_lens(kv, rows, 1, 1, msl_c)
+    gen = torch.Generator(device=_DEV).manual_seed(rows + msl_c)
+    x = torch.randn(rows, msl_c, generator=gen, device=_DEV)
+    for r, n in enumerate(n_r):
+        x[r, n - 1] = float("inf")
+        x[r, n:] = 3e38
+    logits = x.to(dtype)
+    seq_lens = torch.tensor(kv, dtype=torch.int32, device=_DEV)
+    out = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+    ws = torch.zeros(_host.workspace_bytes(), dtype=torch.uint8, device=_DEV)
+    kw = dict(
+        next_n=1, compress_ratio=1, out_indices=out, workspace={"gvr2_workspace": ws}
+    )
+    _run_gvr2(logits, seq_lens, top_k, None, **kw)
+    torch.cuda.synchronize()
+    _check_varlen_rows(logits, out, n_r, top_k)
+    for r, n in enumerate(n_r):
+        if n > top_k:
+            assert bool((out[r] == n - 1).any()), (
+                f"row {r} (n={n}): last score +inf dropped"
+            )
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(s), torch.cuda.graph(g, stream=s):
+        _run_gvr2(logits, seq_lens, top_k, None, **kw)
+    torch.cuda.current_stream().wait_stream(s)
+    out.fill_(-7)
+    g.replay()
+    torch.cuda.synchronize()
+    _check_varlen_rows(logits, out, n_r, top_k)
