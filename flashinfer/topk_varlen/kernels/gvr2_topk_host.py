@@ -942,13 +942,13 @@ def _first_call_done(gated_fn) -> bool:
 _DECODE_PDL = True
 
 # Same-process A/B toggles (harness: scripts/harness/grid_ab.py writes them before every
-# launch). Empty = the shipped behavior. For bf16 logits: "a", "b", "c" = "0" turn off the
-# native 16-bit mechanisms BF16_K16, BF16_DENSE, BF16_V8 of the device module; all off is the
+# launch). Empty = the shipped behavior. For bf16 logits: "a", "b", "c", "f" = "0" turn off the
+# native 16-bit mechanisms BF16_K16, BF16_DENSE, BF16_V8, BF16_PROOF of the device module; all off is the
 # widen-on-load engine set. Every toggle reaches the launcher key and the compile keys through
 # the bf16 mode int.
 _AB = {}
 # the native bf16 mechanisms on by default (device-module bits)
-_BF16_NATIVE = {"a": 2, "b": 4, "c": 8}
+_BF16_NATIVE = {"a": 2, "b": 4, "c": 8, "f": 16}
 
 
 def _bf16_mode() -> int:
@@ -1220,7 +1220,7 @@ def _varlen_launcher(
                 hint_free=hint_free,
                 pt_smem=pt_smem,
                 stage_out=stage_out,
-                bf16=int(bf16) & 3,
+                bf16=int(bf16) & 19,
                 **pg,
             )
         )
@@ -1266,7 +1266,7 @@ def _varlen_launcher(
                 pdl=_DECODE_PDL,
                 solo=True,
                 reg_vpt=_CLUS_REG_VPT,
-                bf16=int(bf16) & 11,
+                bf16=int(bf16) & 27,
                 **pg,
             )
         )

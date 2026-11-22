@@ -580,10 +580,15 @@ BF16_LOADS = _Bf16Loads()
 #   BF16_V8    streaming row passes load 16-byte vectors of eight bf16 values and test them against
 #              the threshold two at a time (setp.ge.bf16x2 against ceil_bf16(T)); needs a 16-byte
 #              aligned base and a row stride that is a multiple of 8 elements
+#   BF16_PROOF the register body (GvrTopkRegKernel.row_topk, standalone and embedded) emits a crossing
+#              bin whole, capped at k, when the bin map of the bf16 values next to the bin's centre value
+#              falls outside the bin: the bin then holds copies of one value only, so any `need` of them
+#              finish a top-k and the refine pass is skipped (TensorRT-LLM #19285 `binproof`)
 BF16_ON = 1
 BF16_K16 = 2
 BF16_DENSE = 4
 BF16_V8 = 8
+BF16_PROOF = 16
 
 
 def logits_atom(bf16: bool):
@@ -1934,7 +1939,7 @@ class GvrMainKernel:
                     # main serves more rows than SMs
                     stage_out=blk == 1024,
                     embedded=True,
-                    bf16=self.bmode & (BF16_ON | BF16_K16),
+                    bf16=self.bmode & (BF16_ON | BF16_K16 | BF16_PROOF),
                 )
                 win = STATIC_BYTES + (nbh + 2 * REG_CMP) * 4 + 4 * reg_pt
                 # + k staged outputs (k <= KPT * BLK)
@@ -4603,6 +4608,8 @@ class GvrTopkRegKernel:
         # measured 4-5% slower than the gather at n = 16K
         self.hf_fold = self.hint_free and (not deg) and vpt == 1
         self.brl = (minb * blk <= 1024) or (vpt == 1)
+        # BF16_PROOF: one-value crossing bins of the BRL float bins are emitted whole (see row_topk)
+        self.proof = bool(self.bmode & BF16_PROOF) and self.brl and not prefill
         # windowed (prefill) mode: row r ranks logits[r, ks:ks+len) with ks from
         # the pre_idx slot (1-D row_starts) and len from kv_lens; the row is read
         # from the float4-rounded base col0 = ks & ~3 and the lead = ks & 3 low
@@ -5267,6 +5274,36 @@ class GvrTopkRegKernel:
             whole = cutlass.Int32(0)
             if need >= m:
                 whole = cutlass.Int32(1)
+            if cutlass.const_expr(self.proof):
+                # BF16_PROOF (TensorRT-LLM #19285 `binproof`): c = the bf16 value nearest the crossing
+                # bin's centre. If the bin map (the classify's FMA, monotone in the value) puts the next
+                # lower bf16 value below the bin and the next higher one above it, the nonempty bin holds
+                # copies of c only, and the emit below takes any `need` of them (lim1 capped at k).
+                # Scalar work per row; a failed proof (another value in the bin, or c near zero or
+                # infinity) leaves the row to the refine.
+                if whole == cutlass.Int32(0):
+                    if m > cutlass.Int32(0):
+                        if Bv > cutlass.Int32(0):
+                            if Bv < cutlass.Int32(self.nbh - 1):
+                                if okc == cutlass.Int32(1):
+                                    ctr = (cutlass.Float32(Bv) + cutlass.Float32(0.5) - CQ) * cute.arch.rcp_approx(SC)
+                                    cu = u32_of_f32(ctr)
+                                    cc = (
+                                        cu + cutlass.Uint32(0x7FFF) + ((cu >> cutlass.Uint32(16)) & cutlass.Uint32(1))
+                                    ) >> cutlass.Uint32(16)  # round to the nearest bf16 bit pattern
+                                    mag = cc & cutlass.Uint32(0x7FFF)
+                                    if mag > cutlass.Uint32(0x0080):
+                                        if mag < cutlass.Uint32(0x7F7F):
+                                            lo_c = cc - cutlass.Uint32(1)
+                                            hi_c = cc + cutlass.Uint32(1)
+                                            if (cc & cutlass.Uint32(0x8000)) != cutlass.Uint32(0):
+                                                lo_c = cc + cutlass.Uint32(1)  # negative: larger magnitude is lower
+                                                hi_c = cc - cutlass.Uint32(1)
+                                            q_lo = _fmaf__reg(f32_of_u32(lo_c << cutlass.Uint32(16)), SC, CQ)
+                                            q_hi = _fmaf__reg(f32_of_u32(hi_c << cutlass.Uint32(16)), SC, CQ)
+                                            if q_lo < cutlass.Float32(Bv):
+                                                if q_hi >= cutlass.Float32(Bv + cutlass.Int32(1)):
+                                                    whole = cutlass.Int32(1)
 
             # ---- ESCAPE: radix descent over the key space
             # (upstream TensorRT-LLM PR #18501, ported verbatim.)
@@ -5509,6 +5546,9 @@ class GvrTopkRegKernel:
                     lim1 = above
                     if whole == cutlass.Int32(1):
                         lim1 = above + m
+                        if cutlass.const_expr(self.proof):
+                            if lim1 > k:
+                                lim1 = k  # a proven one-value bin: any `need` of its copies
                     for s in cutlass.range_constexpr(S):
                         if cutlass.const_expr(self.brl):
                             q = _fmaf__reg(_val(frags, s), SC, CQ)  # bit-identical to classify
@@ -6234,7 +6274,7 @@ class GvrClusKernel:
                 pt_smem=reg_pt,
                 stage_out=True,  # one wave: rows * CS <= 148
                 embedded=True,
-                bf16=self.bmode & (BF16_ON | BF16_K16),
+                bf16=self.bmode & (BF16_ON | BF16_K16 | BF16_PROOF),
             )
             self.reg_win = STATIC_BYTES + (2 * NB__reg + 2 * REG_CMP) * 4 + 4 * reg_pt
             # + k <= BLK staged outputs

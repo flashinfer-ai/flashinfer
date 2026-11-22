@@ -5217,3 +5217,128 @@ def test_gvr2_register_window_edges(rows, msl_c, top_k, lens, dtype):
     g.replay()
     torch.cuda.synchronize()
     _check_varlen_rows(logits, out, n_r, top_k)
+
+
+def _bf16_proof_logits(pattern, n_r, width, top_k, seed):
+    """bf16 rows aimed at the register body's one-value crossing proof (BF16_PROOF). The
+    bracket is the first k values of the row (columns 0 and 1 set its ends where a
+    pattern needs a wide one); the k-th value's class needs only part of its copies.
+
+    - ``ties_pos`` / ``ties_neg``: winners in [3, 4) (or [-0.5, -0.3]) and 200 copies of
+      2.0 (or -1.0) with 30 needed; the bins are much narrower than the bf16 spacing
+      there, so the crossing bin holds one value and the proof takes it whole, capped.
+    - ``wide_bin``: -1000 and 1000 in columns 0 and 1 (bins about 1.0 wide), winners in
+      [5, 6) and 400 values on random bf16 values in [1, 1.9]: the crossing bin holds
+      many values and the proof must refuse it.
+    - ``dense2`` / ``dense2_neg``: -10 and 14 (or -14 and 10) in columns 0 and 1, so a
+      bin is about 1.5 bf16 steps wide near 1.5 (or -1.5); winners in [3, 4) (or
+      [-0.5, -0.3]) and 600 values on random bf16 values in [1, 2) (or (-2, -1]): the
+      crossing bin holds one or two values, and only the one-value bins may be emitted
+      whole.
+    Rows too short for a pattern keep uniform scores. Columns past each row's length
+    hold 3e38 (an over-read joins the top-k)."""
+    gen = torch.Generator(device=_DEV).manual_seed(seed)
+    rows = len(n_r)
+    x = torch.empty(rows, width, device=_DEV)
+    for r, n in enumerate(n_r):
+        u = torch.rand(width, generator=gen, device=_DEV)
+        row = u * 0.5
+        nw = top_k - 30
+        need_n = {
+            "ties_pos": 200,
+            "ties_neg": 200,
+            "wide_bin": 400,
+            "dense2": 600,
+            "dense2_neg": 600,
+        }[pattern]
+        if n >= nw + need_n + 2:
+            pos = 2 + torch.randperm(n - 2, generator=gen, device=_DEV)
+            w_, t_ = pos[:nw], pos[nw : nw + need_n]
+            r_ = torch.rand(nw, generator=gen, device=_DEV)
+            if pattern == "ties_pos":
+                row[w_] = 3.0 + r_
+                row[t_] = 2.0
+            elif pattern == "ties_neg":
+                row = -3.0 - u
+                row[w_] = -0.3 - 0.2 * r_
+                row[t_] = -1.0
+            elif pattern == "wide_bin":
+                row[w_] = 5.0 + r_
+                row[t_] = 1.0 + 0.9 * torch.rand(need_n, generator=gen, device=_DEV)
+                row[0], row[1] = -1000.0, 1000.0
+            elif pattern == "dense2":
+                row[w_] = 3.0 + r_
+                row[t_] = 1.0 + torch.rand(need_n, generator=gen, device=_DEV)
+                row[0], row[1] = -10.0, 14.0
+            elif pattern == "dense2_neg":
+                row = -3.0 - u
+                row[w_] = -0.3 - 0.2 * r_
+                row[t_] = -1.0 - torch.rand(need_n, generator=gen, device=_DEV)
+                row[0], row[1] = -14.0, 10.0
+            else:
+                raise ValueError(pattern)
+        row[n:] = 3e38
+        x[r] = row
+    return x.to(torch.bfloat16)
+
+
+@requires_gvr2
+@pytest.mark.parametrize(
+    "pattern", ["ties_pos", "ties_neg", "wide_bin", "dense2", "dense2_neg"]
+)
+@pytest.mark.parametrize(
+    "rows,msl_c,top_k,family,lens",
+    [
+        (8, 3072, 512, "reg", (3072, 2049, 3071, 1500)),
+        (8, 8192, 512, "reg", (8192, 4098, 8191, 5000)),
+        (256, 8192, 512, "reg", (8192, 6000, 1500, 8189)),
+        (8, 12288, 512, "reg", (12288, 9000, 12285, 4100)),
+        (8, 8192, 2048, "reg", (8192, 4101, 4500, 6000)),
+        # register bodies embedded in streaming launches: SPLIT main (1024 threads, VPT 2 /
+        # 4), the 512-thread one-CTA slab, clus rank 0
+        (8, 1048576, 512, "main", (8197, 4098, 16384, 16000, 1500, 12001, 8192)),
+        (200, 65536, 512, "main", (8192, 4096, 6001, 1300)),
+        (64, 131072, 1024, "clus", (8192, 5000, 2300, 7999)),
+        (16, 163904, 2048, "main", (4101, 16384, 9000, 4500)),
+    ],
+    ids=lambda v: str(v),
+)
+def test_gvr2_bf16_onecode_proof_rows(rows, msl_c, top_k, family, lens, pattern):
+    """The register body's one-value crossing proof (BF16_PROOF, after TensorRT-LLM
+    #19285's `binproof`) on rows built for it (``_bf16_proof_logits``): a one-value
+    crossing class emitted whole and capped at k, crossing bins of many values or of two
+    values that it must refuse, both signs; exact over the bf16 values, eagerly and under
+    CUDA-graph replay with rotated row lengths and poisoned outputs, on the standalone
+    register family and on the bodies embedded in main and clus launches."""
+    kv = [msl_c] + [min(lens[(r - 1) % len(lens)], msl_c) for r in range(1, rows)]
+    n_r = _row_valid_lens(kv, rows, 1, 1, msl_c)
+    logits = _bf16_proof_logits(
+        pattern, n_r, msl_c, top_k, seed=rows * 31 + msl_c + top_k
+    )
+    seq_lens = torch.tensor(kv, dtype=torch.int32, device=_DEV)
+    out = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+    ws = torch.zeros(_host.workspace_bytes(), dtype=torch.uint8, device=_DEV)
+    kw = dict(
+        next_n=1, compress_ratio=1, out_indices=out, workspace={"gvr2_workspace": ws}
+    )
+    _forget_launcher(rows, msl_c, top_k, 1, 1, True, bf16=True)
+    _run_gvr2(logits, seq_lens, top_k, None, **kw)
+    torch.cuda.synchronize()
+    _assert_family(rows, msl_c, top_k, 1, 1, _b200_family(family), True, bf16=True)
+    _check_varlen_rows(logits, out, n_r, top_k)
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(s), torch.cuda.graph(g, stream=s):
+        _run_gvr2(logits, seq_lens, top_k, None, **kw)
+    torch.cuda.current_stream().wait_stream(s)
+    kv2 = [kv[0]] + kv[2:] + kv[1:2] if rows > 2 else kv
+    n_r2 = _row_valid_lens(kv2, rows, 1, 1, msl_c)
+    logits.copy_(
+        _bf16_proof_logits(pattern, n_r2, msl_c, top_k, seed=rows * 37 + msl_c)
+    )
+    seq_lens.copy_(torch.tensor(kv2, dtype=torch.int32, device=_DEV))
+    out.fill_(-7)
+    g.replay()
+    torch.cuda.synchronize()
+    _check_varlen_rows(logits, out, n_r2, top_k)
