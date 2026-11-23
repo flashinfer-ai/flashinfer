@@ -6938,15 +6938,23 @@ def test_prefill_empty_row_lse_bases_under_sinks_follow_the_sink_step():
     assert engine.null_row_values(None, 1) == (0.0, float("-inf"))
 
 
-def test_attention_cuda_graph_wrappers_flag_lists_the_wrappers_that_take_it():
-    """``flashinfer.batch_invariant.ATTENTION_CUDA_GRAPH_WRAPPERS`` names exactly the attention wrappers whose constructor
-    takes ``use_cuda_graph=True`` with ``batch_invariant=True``; the others refuse the flag with the typed error."""
+def test_attention_cuda_graph_wrappers_flag_names_the_paged_wrappers():
+    """``flashinfer.batch_invariant.ATTENTION_CUDA_GRAPH_WRAPPERS`` is public and names wrapper classes of ``flashinfer``
+    (device-free: nothing is constructed)."""
     assert "ATTENTION_CUDA_GRAPH_WRAPPERS" in bi.__all__
     assert set(bi.ATTENTION_CUDA_GRAPH_WRAPPERS) == {
         "BatchDecodeWithPagedKVCacheWrapper",
         "BatchPrefillWithPagedKVCacheWrapper",
     }
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    assert set(bi.ATTENTION_CUDA_GRAPH_WRAPPERS) < set(WRAPPERS)
+    assert all(hasattr(flashinfer, name) for name in bi.ATTENTION_CUDA_GRAPH_WRAPPERS)
+
+
+@needs_device
+def test_attention_cuda_graph_wrappers_flag_lists_the_wrappers_that_take_it():
+    """The flag names exactly the attention wrappers whose constructor takes ``use_cuda_graph=True`` with
+    ``batch_invariant=True``; the others refuse it with the typed error."""
+    dev = torch.device("cuda")
     ws = torch.empty(1 << 20, dtype=torch.uint8, device=dev)
     buf = lambda n: torch.zeros(n, dtype=torch.int32, device=dev)  # noqa: E731
     buffers = {
@@ -6965,6 +6973,7 @@ def test_attention_cuda_graph_wrappers_flag_lists_the_wrappers_that_take_it():
             qo_indptr_buf=buf(3), kv_indptr_buf=buf(3)
         ),
     }
+    assert set(buffers) == set(WRAPPERS)
     for name, kw in buffers.items():
         cls = getattr(flashinfer, name)
         if name in bi.ATTENTION_CUDA_GRAPH_WRAPPERS:
