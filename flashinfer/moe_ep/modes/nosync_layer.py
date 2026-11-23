@@ -9,7 +9,7 @@ runs the configured layer. The option needs pre-quantized MXFP4 weights, the inp
 cake and cutedsl SM120 MegaMoE backends, whose packed FP4 tensors it shares. Where the nosync
 kernel cannot run (not compute capability 12.0, weights that are not MXFP4 such as the BF16
 weights of a ``SplitConfig`` layer, a cake layer with its in-kernel shared expert or a gated
-activation other than plain SwiGLU, an unsupported geometry), the option does nothing and every call runs the configured layer.
+activation other than plain SwiGLU, the FP4-activation cake twins, an unsupported geometry), the option does nothing and every call runs the configured layer.
 """
 
 from __future__ import annotations
@@ -210,6 +210,15 @@ class MoEEpNosyncLayer(nn.Module):
             return (
                 "the configured backend takes pre-quantized inputs (quantize_input=False), "
                 f"which requires activation='mxfp8', not {options.activation!r}"
+            )
+        if _configured(backend, "kernel_name") in (
+            "sm120_nvfp4_nvfp4_bf16_cake",
+            "sm120_mxfp4_mxfp4_bf16_cake",
+        ):
+            # NosyncOptions does not wrap the FP4-activation cake twins
+            return (
+                "the configured backend is an FP4-activation cake twin, which does not use "
+                "NosyncOptions"
             )
         top_k = (
             options.top_k
