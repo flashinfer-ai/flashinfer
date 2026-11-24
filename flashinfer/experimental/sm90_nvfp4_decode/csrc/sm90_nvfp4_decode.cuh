@@ -419,6 +419,10 @@ __global__ void __launch_bounds__(kThreads, 2)
       O[mt][0] = O[mt][0] * aa + Os[mt][0], O[mt][1] = O[mt][1] * ab + Os[mt][1];
       O[mt][2] = O[mt][2] * aa + Os[mt][2], O[mt][3] = O[mt][3] * ab + Os[mt][3];
     }
+    // Release slot s to the producer, whose next bulk copy (async proxy) overwrites the bytes this
+    // thread read with generic ld.shared: every thread orders its reads with a proxy fence first
+    // (PTX ISA "Proxies"; the same fix as #9920 / #9923), then the warp's lane 0 arrives.
+    fence_proxy_async();
     __syncwarp();
     if (lane == 0) mbar_arrive(&empty[s]);
   };
