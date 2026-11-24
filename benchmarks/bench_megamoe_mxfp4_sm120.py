@@ -88,12 +88,30 @@ def _moe_ep(args, h, ih, experts, topk, generator, raw):
 
     p1, s1 = raw(2 * ih, h)
     p2, s2 = raw(h, ih)
-    weights = PrequantizedMoEWeights(
-        w13=p1.view(torch.float4_e2m1fn_x2),
-        w2=p2.view(torch.float4_e2m1fn_x2),
-        w13_scale=s1.view(torch.float8_e8m0fnu),
-        w2_scale=s2.view(torch.float8_e8m0fnu),
-    )
+    if args.backend == "nosync-only" and args.nosync_activation == "nvfp4":
+        from flashinfer.moe_ep import Nvfp4MoEWeights
+
+        def nv_scales(sf, k):  # UE4M3 per 16, magnitudes like the MXFP4 ones above
+            shape = (*sf.shape[:2], k // 16)
+            return (2.0 ** torch.randint(-5, -2, shape, device="cuda").float()).to(
+                torch.float8_e4m3fn
+            )
+
+        weights = Nvfp4MoEWeights(
+            w13=p1.view(torch.float4_e2m1fn_x2),
+            w2=p2.view(torch.float4_e2m1fn_x2),
+            w13_scale=nv_scales(s1, h),
+            w2_scale=nv_scales(s2, ih),
+            w13_global_scale=torch.ones(p1.shape[0], device="cuda"),
+            w2_global_scale=torch.ones(p2.shape[0], device="cuda"),
+        )
+    else:
+        weights = PrequantizedMoEWeights(
+            w13=p1.view(torch.float4_e2m1fn_x2),
+            w2=p2.view(torch.float4_e2m1fn_x2),
+            w13_scale=s1.view(torch.float8_e8m0fnu),
+            w2_scale=s2.view(torch.float8_e8m0fnu),
+        )
 
     def fallback_config():
         if args.backend == "cutedsl" or (
@@ -120,8 +138,22 @@ def _moe_ep(args, h, ih, experts, topk, generator, raw):
             transport_table=args.transport,
         )
 
-    cfg = fallback_config()
     nosync = None
+    if (
+        args.backend == "nosync-only"
+    ):  # the kernel as a plain MegaMoE backend, no fallback
+        from flashinfer.moe_ep import Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig
+
+        cfg = Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig(
+            intermediate_size=ih,
+            top_k=topk,
+            swiglu_limit=10,
+            transport=args.nosync_transport or "p2p",
+            tokens_per_item=args.tokens_per_item,
+            activation=args.nosync_activation,
+        )
+    else:
+        cfg = fallback_config()
     if args.backend == "nosync":  # the configured backend plus the small-batch option
         from flashinfer.moe_ep import NosyncOptions
 
@@ -130,6 +162,7 @@ def _moe_ep(args, h, ih, experts, topk, generator, raw):
             transport=args.nosync_transport,
             tokens_per_item=args.tokens_per_item,
             max_tokens_per_expert=args.max_tokens_per_expert,
+            activation=args.nosync_activation,
         )
     layer = MoEEpLayer(
         bootstrap=BootstrapConfig(
@@ -330,11 +363,11 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--backend",
-        choices=["nosync", "cutedsl", "cake"],
+        choices=["nosync", "nosync-only", "cutedsl", "cake"],
         default="nosync",
         help="cutedsl / cake: that moe_ep backend; nosync: the --fallback backend with "
         "MoEEpLayer(nosync=NosyncOptions()), so calls up to 224 tokens per rank run "
-        "sm120_mxfp4_mxfp8_bf16_nosync",
+        "sm120_mxfp4_mxfp8_bf16_nosync; nosync-only: that kernel alone (--nosync-transport)",
     )
     parser.add_argument(
         "--fallback",
@@ -344,6 +377,13 @@ if __name__ == "__main__":
         "cutedsl)",
     )
     parser.add_argument("--knobs", type=str, default="", help="cutedsl: JSON knobs")
+    parser.add_argument(
+        "--nosync-activation",
+        choices=["mxfp8", "mxfp4", "nvfp4"],
+        default="mxfp8",
+        help="nosync: the kernel's activation format (W4A8, or W4A4 as MXFP4 / NVFP4; nvfp4 "
+        "only with --backend nosync-only: the cake and cutedsl weights are MXFP4)",
+    )
     parser.add_argument(
         "--transport",
         type=str,

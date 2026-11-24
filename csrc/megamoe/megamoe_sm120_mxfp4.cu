@@ -1,8 +1,9 @@
 // SM120 MXFP4 MegaMoE launch/binding. The symmetric buffer layout is computed by the nosync
-// backend's workspace.py (buffer_layout); `offsets` and `dims` carry it here. Built twice:
-// the P2P module, and with FLASHINFER_MEGAMOE_SM120_GIN=1 (NCCL Device API) for buffers with NIC
-// (GIN) pairs, whose NCCL window and device communicator come from megamoe_sm120_gin_session.cu;
-// each of those again with FLASHINFER_MEGAMOE_SM120_MAX_WORLD=32 for groups of more than 8 ranks.
+// backend's workspace.py (buffer_layout); `offsets` and `dims` carry it here. Built twice per
+// activation format (FLASHINFER_MEGAMOE_SM120_ACT: MXFP8 / MXFP4 / NVFP4): the P2P module, and with
+// FLASHINFER_MEGAMOE_SM120_GIN=1 (NCCL Device API) for buffers with NIC (GIN) pairs, whose NCCL
+// window and device communicator come from megamoe_sm120_gin_session.cu; each of those again with
+// FLASHINFER_MEGAMOE_SM120_MAX_WORLD=32 for groups of more than 8 ranks.
 #include <cuda_runtime.h>
 
 #include <flashinfer/megamoe/sm120_mxfp4_mega_moe.cuh>
@@ -82,12 +83,17 @@ void megamoe_sm120_mxfp4_fused(tvm::ffi::TensorView y, tvm::ffi::TensorView symm
                                tvm::ffi::Array<int64_t> symm_buffer_ptrs, int64_t rank_idx,
                                tvm::ffi::TensorView l1_weights, tvm::ffi::TensorView l2_weights,
                                tvm::ffi::TensorView l1_scales, tvm::ffi::TensorView l2_scales,
-                               tvm::ffi::Array<int64_t> offsets, tvm::ffi::Array<int64_t> dims,
-                               int64_t num_tokens, double activation_clamp,
-                               tvm::ffi::Array<int64_t> gin, int64_t tokens_per_item) {
+                               tvm::ffi::TensorView l1_alpha, tvm::ffi::TensorView l2_alpha,
+                               double inter_scale, tvm::ffi::Array<int64_t> offsets,
+                               tvm::ffi::Array<int64_t> dims, int64_t num_tokens,
+                               double activation_clamp, tvm::ffi::Array<int64_t> gin,
+                               int64_t tokens_per_item) {
   // dims: [num_experts, num_topk, hidden, intermediate_hidden, num_max_tokens_per_rank]
   // l1/l2_weights: row-major packed E2M1 [EL][2I][H/2] / [EL][H][I/2] (the cake / cutedsl layout);
-  // l1/l2_scales: [EL][bytes] UE8M0 words per 16-row block and K128
+  // l1/l2_scales: [EL][bytes] UE8M0 words per 16-row block and K128 (NVFP4 build: UE4M3 words per
+  // 16-row block and K64)
+  // l1/l2_alpha: NVFP4 build: [EL] float32 dequantization of the two GEMMs; inter_scale: its FC1
+  // output's per-tensor scale (both unused, may be empty, in the other builds)
   // gin: [] (every pair P2P) or [device ncclDevComm*, ncclWindow_t, GIN rank mask, GIN contexts]
   TVM_FFI_ICHECK_EQ(offsets.size(), kNumSm120Offsets);
   TVM_FFI_ICHECK_EQ(dims.size(), 5);
@@ -121,12 +127,19 @@ void megamoe_sm120_mxfp4_fused(tvm::ffi::TensorView y, tvm::ffi::TensorView symm
   a.l2s = static_cast<const uint8_t*>(l2_scales.data_ptr());
   a.l1_stride = static_cast<size_t>(2 * inter) * hidden / 2;
   a.l2_stride = static_cast<size_t>(hidden) * inter / 2;
-  a.l1s_stride = a.l1_stride / 16;
-  a.l2s_stride = a.l2_stride / 16;
+  a.l1s_stride = a.l1_stride / (s::kNv ? 8 : 16);
+  a.l2s_stride = a.l2_stride / (s::kNv ? 8 : 16);
   TVM_FFI_ICHECK_EQ(l1_weights.numel(), int64_t(experts / world) * int64_t(a.l1_stride));
   TVM_FFI_ICHECK_EQ(l2_weights.numel(), int64_t(experts / world) * int64_t(a.l2_stride));
   TVM_FFI_ICHECK_EQ(l1_scales.numel(), int64_t(experts / world) * int64_t(a.l1s_stride));
   TVM_FFI_ICHECK_EQ(l2_scales.numel(), int64_t(experts / world) * int64_t(a.l2s_stride));
+  if (s::kNv) {
+    TVM_FFI_ICHECK_EQ(l1_alpha.numel(), int64_t(experts / world));
+    TVM_FFI_ICHECK_EQ(l2_alpha.numel(), int64_t(experts / world));
+    a.alpha1 = static_cast<const float*>(l1_alpha.data_ptr());
+    a.alpha2 = static_cast<const float*>(l2_alpha.data_ptr());
+    a.inter_scale = static_cast<float>(inter_scale);
+  }
   a.stamps = nullptr;
   a.inter = reinterpret_cast<uint8_t*>(local + offsets[kOffInter]);
   a.inter_s = reinterpret_cast<uint32_t*>(local + offsets[kOffInterS]);

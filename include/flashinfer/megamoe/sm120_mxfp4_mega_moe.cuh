@@ -112,10 +112,27 @@ constexpr int kRtRoutes = 128 * kMaxTopk;  // routes every CTA keeps in shared m
 constexpr uint64_t kSpinNs =
     30000000000ull;  // spin timeout: startup warm-ups can skew ranks by seconds
 
-// an expert-pool row: the MXFP8 token (H bytes), its UE8M0 scales (H/32 bytes) and the source's
-// (token * 8 + k), padded to 16 bytes, so a dispatched copy is one contiguous store / put
+// Activation format of this build (one JIT module per format, jit/megamoe.py): 0 MXFP8 (E4M3, UE8M0
+// per 32 channels; mma k32), 1 MXFP4 (E2M1, UE8M0 per 32; mma k64) or 2 NVFP4 (E2M1, UE4M3 per 16
+// plus a per-tensor scale; mma k64). The weights are E2M1 in all three. The FP4 formats feed both
+// operands of the MMA as packed nibbles: no K permutation (a lane's word is 8 consecutive
+// elements), and the staged activation rows and the FC1 output are quantized to FP4.
+#ifndef FLASHINFER_MEGAMOE_SM120_ACT
+#define FLASHINFER_MEGAMOE_SM120_ACT 0
+#endif
+constexpr int kAct = FLASHINFER_MEGAMOE_SM120_ACT;
+static_assert(kAct >= 0 && kAct <= 2, "activation format: 0 MXFP8, 1 MXFP4, 2 NVFP4");
+constexpr bool kA4 = kAct != 0;
+constexpr bool kNv = kAct == 2;
+// value bytes / scale bytes of n activation channels
+__host__ __device__ constexpr size_t act_bytes(size_t n) { return kA4 ? n / 2 : n; }
+__host__ __device__ constexpr size_t act_scale_bytes(size_t n) { return kNv ? n / 16 : n / 32; }
+
+// an expert-pool row: the quantized token (act_bytes(H) bytes), its scales (act_scale_bytes(H)
+// bytes) and the source's (token * 8 + k), padded to 16 bytes, so a dispatched copy is one
+// contiguous store / put
 __host__ __device__ constexpr size_t pool_row_bytes(int H) {
-  return size_t(H) + ((size_t(H) / 32 + sizeof(int) + 15) & ~size_t(15));
+  return act_bytes(H) + ((act_scale_bytes(H) + sizeof(int) + 15) & ~size_t(15));
 }
 // GIN block per rank of stage_row / inbox: the slot table ([TCAP*TOPK] ints, 16-byte aligned),
 // then TCAP token rows. A call's table of n entries is the slot_words(n) ints right before the rows
@@ -189,18 +206,21 @@ struct Gin {
 };
 
 struct Args {
-  const uint8_t* x;         // [T][H] e4m3, staged by the caller
-  const uint8_t* x_sf;      // [T][H/32] UE8M0 scale per 32 channels
+  const uint8_t* x;         // [T][act_bytes(H)] quantized activations, staged by the caller
+  const uint8_t* x_sf;      // [T][act_scale_bytes(H)] their scales (UE8M0 per 32 / UE4M3 per 16)
   const int64_t* topk_ids;  // [T][TOPK] global expert ids, -1 = masked route
   const float* topk_w;      // [T][TOPK]
   __nv_bfloat16* out;       // [T][H]
   const uint8_t* l1;        // [EL][2I][H/2] packed E2M1 W13, row-major, gate/up rows interleaved
   const uint8_t* l2;        // [EL][H][I/2] packed E2M1 W2, row-major
-  const uint8_t* l1s;       // [EL][2I/16][H/128][16] UE8M0 x4 words of W13
-  const uint8_t* l2s;       // [EL][H/16][I/128][16] UE8M0 x4 words of W2
+  const uint8_t* l1s;       // [EL][2I/16][H/128][16] UE8M0 x4 words of W13 (NVFP4: [H/64] UE4M3 x4)
+  const uint8_t* l2s;       // [EL][H/16][I/128][16] UE8M0 x4 words of W2 (NVFP4: [I/64] UE4M3 x4)
+  const float* alpha1;      // NVFP4: [EL] FC1 dequantization 1 / (x_scale * w13_scale)
+  const float* alpha2;      // NVFP4: [EL] FC2 dequantization 1 / (inter_scale * w2_scale)
+  float inter_scale;        // NVFP4: the per-tensor scale of the FC1 output (inter_s block scales)
   size_t l1_stride, l2_stride, l1s_stride, l2s_stride;  // bytes per expert
-  uint8_t* inter;     // [inter_rows][I] e4m3, an expert's tiles after the lower experts' (local)
-  uint32_t* inter_s;  // [inter_rows][I/128]
+  uint8_t* inter;  // [inter_rows][act_bytes(I)], an expert's tiles after the lower experts' (local)
+  uint32_t* inter_s;  // [inter_rows][I/128] words (NVFP4: I/64)
   int* ctr;           // kCtrInts
   unsigned long long* stamps;  // optional [grid][16] globaltimer stamps (debug)
   Peers peers;
@@ -345,6 +365,31 @@ __device__ __forceinline__ void mma_w4a8(float (&d)[4], const uint32_t (&a)[4], 
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"(byte_a),
         "h"(uint16_t{0}), "r"(sfb), "h"(byte_b), "h"(uint16_t{0}));
 }
+// FP4 x FP4 MMA, k64: the E2M1 words feed both operands as they are. a: rows g (a0, a2) and g + 8
+// (a1, a3), k = 8c..8c+7 of the first / second 32-block; b: token g, the same k. MXFP4: two UE8M0
+// scales per operand (byte_a / byte_b picks the pair of bytes of the scale word); NVFP4: four UE4M3
+// scales (K16 each), the whole word.
+template <bool kNvfp4>
+__device__ __forceinline__ void mma_w4a4(float (&d)[4], const uint32_t (&a)[4], uint32_t b0,
+                                         uint32_t b1, uint32_t sfa, uint16_t byte_a, uint32_t sfb,
+                                         uint16_t byte_b) {
+  if constexpr (kNvfp4)
+    asm volatile(
+        "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1."
+        "f32.ue4m3 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},"
+        "{%13},{%14,%15};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"(byte_a),
+          "h"(uint16_t{0}), "r"(sfb), "h"(byte_b), "h"(uint16_t{0}));
+  else
+    asm volatile(
+        "mma.sync.aligned.kind::mxf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1."
+        "f32.ue8m0 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},"
+        "{%13},{%14,%15};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"(byte_a),
+          "h"(uint16_t{0}), "r"(sfb), "h"(byte_b), "h"(uint16_t{0}));
+}
 // 4x4 word transpose across the lanes of a quad: v[q] of lane c becomes v[c] of lane q
 __device__ __forceinline__ void quad_transpose(uint32_t (&v)[4], int c) {
 #pragma unroll
@@ -389,6 +434,8 @@ __device__ __forceinline__ void cp_async_wait() {
   asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory");
 }
 
+// elements per UE8M0 x4 / UE4M3 x4 scale word of the weights and the intermediate activations
+constexpr int kSfPer = kNv ? 64 : 128;
 // activation staging of items wider than 8 tokens: per K step (kUnroll K64 chunks) a token's
 // kStageB value bytes, rows kStageRow apart (16 B reads: the pad puts the two token rows of a
 // quarter warp on disjoint banks), and its kStageW scale words
@@ -653,6 +700,239 @@ __device__ __forceinline__ void item_gemm(
   }
 }
 
+// FP4 activation rows (the expert pool and the FC1 output) store each K256 block in lane order:
+// lane c's words c and c + 4 (elements 8c..8c+7 of the two 32-blocks) of the block's K64 chunk u at
+// bytes 32c + 8u, so a lane reads a K step's (kUnroll K64 chunks) activations with two 16 B loads.
+// act_lane_word(chunk, wc): the word index in a row of element-order word wc (0..7) of a K64 chunk.
+static_assert(kUnroll == 4, "a K step is one K256 block of the FP4 activation rows");
+__device__ __forceinline__ int act_lane_word(int chunk, int wc) {
+  return (chunk / 4) * 32 + (wc % 4) * 8 + (chunk % 4) * 2 + wc / 4;
+}
+// FP4-activation staging per K step: a token's kStageB4 value bytes (its K256 block), rows
+// kStageRow4 apart (144 B: the two token rows of a quarter warp's 16 B reads land on disjoint
+// banks), and its kStageW4 scale words (MXFP4: one per K128, NVFP4: one per K64)
+constexpr int kStageB4 = kUnroll * 32, kStageRow4 = kStageB4 + 16,
+              kStageW4 = kNv ? kUnroll : kUnroll / 2;
+template <int kTileN>
+constexpr int stage_bytes4() {
+  return 2 * kTileN * kStageRow4 + 2 * kTileN * kStageW4 * 4;
+}
+
+// item_gemm for the FP4 activations (see item_gemm). Per K64 chunk one k64 MMA: the weights are
+// the lane's words of the quad transpose (rows g and g + 8, its 8 elements of each 32-block, no K
+// permutation), the activations its two words of the chunk (lane order). W: [rows][K/2]; WS:
+// MXFP4 one UE8M0 x4 word per 16-row block, K128 and row, NVFP4 one UE4M3 x4 word per 16-row
+// block, K64 and row; xrow / xsrow: the token's packed values (K/2 bytes, lane order) and scale
+// words (K/128, NVFP4 K/64). A scale word covers two chunks (MXFP4: the chunk's half, shifted to
+// the low bytes) or one (NVFP4).
+template <int NH>
+__device__ __forceinline__ void item_gemm4(float (&acc)[kNbPerWarp][NH][4], const uint8_t* W,
+                                           const uint32_t* WS, int nb0, int K,
+                                           const uint8_t* const (&xrow)[NH],
+                                           const uint32_t* const (&xsrow)[NH], int lane, int nsub,
+                                           const uint8_t* const* sxr, const uint32_t* const* sxs,
+                                           uint8_t* sx, uint32_t* ss) {
+  constexpr int kSfW = kStageW4;        // scale words per K step
+  constexpr int kSfStep = kNv ? 1 : 2;  // K64 chunks per scale word
+  const int g = lane / 4, c = lane % 4;
+  const int kch = K / 64;
+  const uint4* wp[kNbPerWarp][2];  // rows g, g + 8 of block nb0 + j, at this lane's 16 bytes
+  const uint32_t* sp[kNbPerWarp];
+#pragma unroll
+  for (int j = 0; j < kNbPerWarp; ++j) {
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+      wp[j][r] =
+          reinterpret_cast<const uint4*>(W + size_t((nb0 + j) * 16 + g + 8 * r) * (K / 2)) + c;
+    sp[j] = WS + size_t(nb0 + j) * (kch / kSfStep) * 16 + g + (lane & 1) * 8;
+  }
+#pragma unroll
+  for (int j = 0; j < kNbPerWarp; ++j)
+#pragma unroll
+    for (int h = 0; h < NH; ++h) acc[j][h][0] = acc[j][h][1] = acc[j][h][2] = acc[j][h][3] = 0.f;
+  const char* pf = reinterpret_cast<const char*>(W) + size_t(nb0 * 16 + (lane & 15)) * (K / 2);
+  auto load_w = [&](int k0, uint4(&q)[kNbPerWarp][kUnroll / 2][2]) {
+#pragma unroll
+    for (int p = 0; p < kUnroll / 2; ++p)
+#pragma unroll
+      for (int j = 0; j < kNbPerWarp; ++j)
+#pragma unroll
+        for (int r = 0; r < 2; ++r) q[j][p][r] = __ldcs(wp[j][r] + (k0 / 2 + p) * 4);
+  };
+  auto load_s = [&](int k0, uint32_t(&sf)[kNbPerWarp][kSfW]) {
+#pragma unroll
+    for (int s = 0; s < kSfW; ++s)
+#pragma unroll
+      for (int j = 0; j < kNbPerWarp; ++j) sf[j][s] = __ldg(sp[j] + (k0 / kSfStep + s) * 16);
+  };
+  // wv[j][u][b][r]: 32-block b of chunk u, row g / g + 8
+  auto unpack = [&](const uint4(&q)[kNbPerWarp][kUnroll / 2][2],
+                    uint32_t(&wv)[kNbPerWarp][kUnroll][2][2]) {
+#pragma unroll
+    for (int p = 0; p < kUnroll / 2; ++p)
+#pragma unroll
+      for (int j = 0; j < kNbPerWarp; ++j)
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+          uint32_t v[4] = {q[j][p][r].x, q[j][p][r].y, q[j][p][r].z, q[j][p][r].w};
+          quad_transpose(v, c);
+#pragma unroll
+          for (int b = 0; b < 4; ++b) wv[j][p * 2 + b / 2][b % 2][r] = v[b];
+        }
+  };
+  auto scale = [&](uint32_t w, int u) { return kNv ? w : w >> ((u & 1) * 16); };
+  // one step's MMAs: av[h]: token h's two 16 B of the K256 block, asf[h]: its scale words
+  auto step = [&](const uint32_t(&wv)[kNbPerWarp][kUnroll][2][2],
+                  const uint32_t(&sfa)[kNbPerWarp][kSfW], const uint4 (&av)[NH][2],
+                  const uint32_t (&asf)[NH][kSfW]) {
+#pragma unroll
+    for (int u = 0; u < kUnroll; ++u) {
+#pragma unroll
+      for (int j = 0; j < kNbPerWarp; ++j) {
+        const uint32_t a[4] = {wv[j][u][0][0], wv[j][u][0][1], wv[j][u][1][0], wv[j][u][1][1]};
+        const uint32_t sa = scale(sfa[j][u / kSfStep], u);
+#pragma unroll
+        for (int h = 0; h < NH; ++h) {
+          if (h >= nsub) continue;
+          const uint4& x = av[h][u / 2];
+          mma_w4a4<kNv>(acc[j][h], a, u & 1 ? x.z : x.x, u & 1 ? x.w : x.y, sa, 0,
+                        scale(asf[h][u / kSfStep], u), 0);
+        }
+      }
+    }
+  };
+  if constexpr (NH == 1) {
+    // the next step's weights and scales load into a second buffer while this step's MMAs run
+    const uint4* xp = reinterpret_cast<const uint4*>(xrow[0]) + 2 * c;
+    uint4 wq[kNbPerWarp][kUnroll / 2][2], wn[kNbPerWarp][kUnroll / 2][2];
+    uint32_t sfa[kNbPerWarp][kSfW], sfn[kNbPerWarp][kSfW];
+    load_w(0, wq);
+    load_s(0, sfa);
+    for (int k0 = 0; k0 < kch; k0 += kUnroll) {
+      if (kPfAhead > 0 && lane < 16 && k0 * 32 + kPfAhead < K / 2)
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(pf + k0 * 32 + kPfAhead));
+      if (k0 + kUnroll < kch) {
+        load_w(k0 + kUnroll, wn);
+        load_s(k0 + kUnroll, sfn);
+      }
+      uint4 av[1][2] = {{xp[k0 * 2], xp[k0 * 2 + 1]}};
+      uint32_t asf[1][kSfW];
+      if constexpr (kNv) {
+        const uint4 t = *reinterpret_cast<const uint4*>(xsrow[0] + k0);
+        asf[0][0] = t.x, asf[0][1] = t.y, asf[0][2] = t.z, asf[0][3] = t.w;
+      } else {
+        const uint2 t = *reinterpret_cast<const uint2*>(xsrow[0] + k0 / 2);
+        asf[0][0] = t.x, asf[0][1] = t.y;
+      }
+      uint32_t wv[kNbPerWarp][kUnroll][2][2];
+      unpack(wq, wv);
+      step(wv, sfa, av, asf);
+#pragma unroll
+      for (int j = 0; j < kNbPerWarp; ++j) {
+#pragma unroll
+        for (int p = 0; p < kUnroll / 2; ++p) wq[j][p][0] = wn[j][p][0], wq[j][p][1] = wn[j][p][1];
+#pragma unroll
+        for (int s = 0; s < kSfW; ++s) sfa[j][s] = sfn[j][s];
+      }
+    }
+  } else {
+    // wider items: the CTA stages the tokens' activations one K step ahead (see item_gemm)
+    constexpr int kT = kTile * NH;
+    const int ntk = nsub * kTile;
+    auto stage = [&](int k0, int b) {
+      for (int u = threadIdx.x; u < ntk * (kStageB4 / 16); u += blockDim.x) {
+        const int tk = u / (kStageB4 / 16), q = u % (kStageB4 / 16);
+        cp_async16(sx + (b * kT + tk) * kStageRow4 + q * 16, sxr[tk] + k0 * 32 + q * 16);
+      }
+      for (int tk = threadIdx.x; tk < ntk; tk += blockDim.x) {
+        if constexpr (kNv)
+          cp_async16(ss + (b * kT + tk) * kStageW4, sxs[tk] + k0);
+        else
+          cp_async8(ss + (b * kT + tk) * kStageW4, sxs[tk] + k0 / 2);
+      }
+      cp_async_commit();
+    };
+    stage(0, 0);
+    for (int k0 = 0; k0 < kch; k0 += kUnroll) {
+      const int buf = (k0 / kUnroll) & 1;
+      if (k0 + kUnroll < kch) {
+        stage(k0 + kUnroll, buf ^ 1);
+        cp_async_wait<1>();
+      } else {
+        cp_async_wait<0>();
+      }
+      if (kPfAhead > 0 && lane < 16 && k0 * 32 + kPfAhead < K / 2)
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(pf + k0 * 32 + kPfAhead));
+      uint32_t wv[kNbPerWarp][kUnroll][2][2];
+      {
+        uint4 wq[kNbPerWarp][kUnroll / 2][2];
+        load_w(k0, wq);
+        unpack(wq, wv);
+      }
+      uint32_t sfa[kNbPerWarp][kSfW];
+      load_s(k0, sfa);
+      __syncthreads();  // this step's activations, staged by every thread
+      uint4 av[NH][2];
+      uint32_t asf[NH][kSfW];
+#pragma unroll
+      for (int h = 0; h < NH; ++h) {
+        if (h >= nsub) continue;
+        const int row = buf * kT + h * kTile + g;
+        const uint4* x4 = reinterpret_cast<const uint4*>(sx + row * kStageRow4) + 2 * c;
+        av[h][0] = x4[0];
+        av[h][1] = x4[1];
+#pragma unroll
+        for (int s = 0; s < kSfW; ++s) asf[h][s] = ss[row * kStageW4 + s];
+      }
+      step(wv, sfa, av, asf);
+      __syncthreads();  // every warp is done with this buffer before the next step stages into it
+    }
+  }
+}
+
+// quantize 32 (MXFP4) or 16 (NVFP4) fp32 values to packed E2M1; returns the scale byte. MXFP4: the
+// UE8M0 power of two >= amax / 6. NVFP4: the UE4M3 value nearest amax / 6 * scale (the per-tensor
+// scale), the codes then divide by the rounded block scale.
+__device__ __forceinline__ uint32_t cvt_e2m1x8(const float* v) {  // 8 values, element 0 lowest
+  uint32_t r;
+  asm("{ .reg .b8 b0, b1, b2, b3;\n"
+      "  cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n"
+      "  cvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n"
+      "  cvt.rn.satfinite.e2m1x2.f32 b2, %6, %5;\n"
+      "  cvt.rn.satfinite.e2m1x2.f32 b3, %8, %7;\n"
+      "  mov.b32 %0, {b0, b1, b2, b3}; }"
+      : "=r"(r)
+      : "f"(v[0]), "f"(v[1]), "f"(v[2]), "f"(v[3]), "f"(v[4]), "f"(v[5]), "f"(v[6]), "f"(v[7]));
+  return r;
+}
+template <int N>
+__device__ __forceinline__ uint8_t quant_fp4(const float (&v)[N], uint32_t (&q)[N / 8],
+                                             float tensor_scale) {
+  float amax = 0.f;
+#pragma unroll
+  for (int i = 0; i < N; ++i) amax = fmaxf(amax, fabsf(v[i]));
+  float inv;
+  uint8_t sc;
+  if constexpr (kNv) {
+    const __nv_fp8_storage_t f =
+        __nv_cvt_float_to_fp8(amax / 6.f * tensor_scale, __NV_SATFINITE, __NV_E4M3);
+    const float s = __half2float(__half(__nv_cvt_fp8_to_halfraw(f, __NV_E4M3)));
+    inv = s > 0.f ? tensor_scale / s : 0.f;
+    sc = uint8_t(f);
+  } else {
+    int e = amax > 0.f ? int(ceilf(log2f(amax / 6.f))) : -127;
+    e = max(-127, min(127, e));
+    inv = exp2f(float(-e));
+    sc = uint8_t(e + 127);
+  }
+  float t[N];
+#pragma unroll
+  for (int i = 0; i < N; ++i) t[i] = v[i] * inv;
+#pragma unroll
+  for (int w = 0; w < N / 8; ++w) q[w] = cvt_e2m1x8(t + 8 * w);
+  return sc;
+}
+
 // quantize 32 consecutive fp32 values (in registers) to e4m3 with one ue8m0 scale; returns packed
 // bytes + scale byte
 __device__ __forceinline__ uint8_t quant32(const float (&v)[32], uint32_t (&q)[8]) {
@@ -797,12 +1077,14 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
   float(*s_tile)[kTileRow] = reinterpret_cast<float(*)[kTileRow]>(s_dyn);
   // items wider than 8 tokens stage their activations in s_tile's bytes while their GEMM runs (the
   // epilogues use s_tile only after it): the item's token rows (values / scale words)
-  static_assert(tile_smem_bytes<kTileN>() >= stage_bytes<kTileN>(),
+  static_assert(tile_smem_bytes<kTileN>() >=
+                    (kA4 ? stage_bytes4<kTileN>() : stage_bytes<kTileN>()),
                 "activation staging fits s_tile");
   __shared__ const uint8_t* s_xr[kTileN];
   __shared__ const uint32_t* s_xs[kTileN];
   uint8_t* const s_sx = reinterpret_cast<uint8_t*>(&s_tile[0][0]);
-  uint32_t* const s_ss = reinterpret_cast<uint32_t*>(s_sx + 2 * kTileN * kStageRow);
+  uint32_t* const s_ss =
+      reinterpret_cast<uint32_t*>(s_sx + 2 * kTileN * (kA4 ? kStageRow4 : kStageRow));
 
   // Phase stamps for Args::stamps (debug). Kept even with stamps null: without them nvcc 13
   // allocates the 8-token loop 128 registers with spills instead of 168 (RTX 6000D, cold L2:
@@ -833,6 +1115,7 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
   // posts the next call's (it cannot get two calls ahead: each call waits for every rank's routes)
   const int rhalf = (epoch & 1) * W * RS;
   const size_t RX = pool_row_bytes(H);
+  const int XB = int(act_bytes(H)), XS = int(act_scale_bytes(H));  // a row's values, scales
   const size_t SB = gin_slot_bytes(TCAP, TOPK), GB = gin_block(TCAP, TOPK, H);
   if (blockIdx.x == (a.T < int(gridDim.x) ? a.T : int(gridDim.x) - 1)) {
     __shared__ int s_ntok[kMaxWorld];  // this rank's tokens routed to each rank
@@ -911,20 +1194,35 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
   // with every thread
   {
     uint8_t* s_q = reinterpret_cast<uint8_t*>(
-        &s_tile[0][0]);  // [H] e4m3, then [H/32] ue8m0 (H + H/32 <= smem)
-    uint8_t* s_sc = s_q + H;
+        &s_tile[0][0]);  // [XB] quantized values, then [XS] scales (XB + XS <= smem)
+    uint8_t* s_sc = s_q + XB;
     __shared__ int s_rowk[8], s_dstk[8], s_posk[8];
     for (int t = blockIdx.x; t < a.T; t += gridDim.x) {
-      if (threadIdx.x < H / 32) {  // one thread per K32 group: the staged codes and their scale
-        const uint4* s4 = reinterpret_cast<const uint4*>(a.x + size_t(t) * H + threadIdx.x * 32);
-        const uint4 v0 = s4[0], v1 = s4[1];
-        // into lane order: block threadIdx.x % 2 of K64 chunk threadIdx.x / 2, lane c at 16c
-        uint2* d = reinterpret_cast<uint2*>(s_q + (threadIdx.x / 2) * 64 + (threadIdx.x % 2) * 8);
-        d[0] = make_uint2(v0.x, v0.y);
-        d[2] = make_uint2(v0.z, v0.w);
-        d[4] = make_uint2(v1.x, v1.y);
-        d[6] = make_uint2(v1.z, v1.w);
-        s_sc[threadIdx.x] = a.x_sf[size_t(t) * (H / 32) + threadIdx.x];
+      if constexpr (kA4) {
+        if (threadIdx.x < H / 32) {  // one thread per 32-block (16 B): into lane order (K256
+                                     // blocks, act_lane_word), the block's words 8c..8c+7 -> lanes
+          const int ch = threadIdx.x / 2, hf = threadIdx.x % 2;  // K64 chunk, its 32-block
+          const uint4 v = reinterpret_cast<const uint4*>(a.x + size_t(t) * XB)[threadIdx.x];
+          uint32_t* d = reinterpret_cast<uint32_t*>(s_q) + (ch / 4) * 32 + 2 * (ch % 4) + hf;
+          d[0] = v.x;
+          d[8] = v.y;
+          d[16] = v.z;
+          d[24] = v.w;
+        }
+        for (int u = threadIdx.x; u < XS; u += blockDim.x)  // the scales, element order
+          s_sc[u] = a.x_sf[size_t(t) * XS + u];
+      } else {
+        if (threadIdx.x < H / 32) {  // one thread per K32 group: the staged codes and their scale
+          const uint4* s4 = reinterpret_cast<const uint4*>(a.x + size_t(t) * H + threadIdx.x * 32);
+          const uint4 v0 = s4[0], v1 = s4[1];
+          // into lane order: block threadIdx.x % 2 of K64 chunk threadIdx.x / 2, lane c at 16c
+          uint2* d = reinterpret_cast<uint2*>(s_q + (threadIdx.x / 2) * 64 + (threadIdx.x % 2) * 8);
+          d[0] = make_uint2(v0.x, v0.y);
+          d[2] = make_uint2(v0.z, v0.w);
+          d[4] = make_uint2(v1.x, v1.y);
+          d[6] = make_uint2(v1.z, v1.w);
+          s_sc[threadIdx.x] = a.x_sf[size_t(t) * (H / 32) + threadIdx.x];
+        }
       }
       if (warp < TOPK) {  // warp k: destination row of copy k (slot = tokens t' < t routed to the
                           // same expert)
@@ -979,12 +1277,12 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
         }
       }
       __syncthreads();
-      // per copy: H / 16 uint4 of data, the H / 32 scale bytes as H / 256 uint2 (a scale row is
-      // only 8-byte aligned when hidden % 512 != 0), then the int metadata. A copy to a GIN rank
+      // per copy: XB / 16 uint4 of data, the XS scale bytes as XS / 8 uint2 (a scale row is only
+      // 8-byte aligned when XS % 8 == 0), then the int metadata. A copy to a GIN rank
       // goes to that rank's packed staging rows instead (no metadata), only for the token's first
       // copy there: GIN ranks get the token once, into their inbox, whatever number of their
       // experts it routes to.
-      const int per = H / 16 + H / 256 + 1;
+      const int per = XB / 16 + XS / 8 + 1;
       for (int u = threadIdx.x; u < TOPK * per; u += blockDim.x) {
         const int k = u / per, q = u % per;
         if (s_rowk[k] < 0) continue;
@@ -997,13 +1295,13 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
         } else {
           dst = a.peers.pool[s_dstk[k]] + size_t(s_rowk[k]) * RX;
         }
-        if (q < H / 16)
+        if (q < XB / 16)
           reinterpret_cast<uint4*>(dst)[q] = reinterpret_cast<const uint4*>(s_q)[q];
-        else if (q < H / 16 + H / 256)
-          reinterpret_cast<uint2*>(dst + H)[q - H / 16] =
-              reinterpret_cast<const uint2*>(s_sc)[q - H / 16];
+        else if (q < XB / 16 + XS / 8)
+          reinterpret_cast<uint2*>(dst + XB)[q - XB / 16] =
+              reinterpret_cast<const uint2*>(s_sc)[q - XB / 16];
         else
-          *reinterpret_cast<int*>(dst + H + H / 32) = t * 8 + k;
+          *reinterpret_cast<int*>(dst + XB + XS) = t * 8 + k;
       }
       __syncthreads();
     }
@@ -1117,10 +1415,10 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
       const char* wb = reinterpret_cast<const char*>(l1 ? w13_of(a, el) : w2_of(a, el)) +
                        size_t(nb0) * 16 * (K / 2);
       const char* sb = reinterpret_cast<const char*>((l1 ? ws13_of(a, el) : ws2_of(a, el)) +
-                                                     size_t(nb0) * (K / 128) * 16);
+                                                     size_t(nb0) * (K / kSfPer) * 16);
       for (int off = lane * 128; off < kNbPerWarp * 16 * (K / 2); off += 32 * 128)
         asm volatile("prefetch.global.L2 [%0];" ::"l"(wb + off));
-      for (int off = lane * 128; off < kNbPerWarp * (K / 128) * 64; off += 32 * 128)
+      for (int off = lane * 128; off < kNbPerWarp * (K / kSfPer) * 64; off += 32 * 128)
         asm volatile("prefetch.global.L2 [%0];" ::"l"(sb + off));
     }
   }
@@ -1222,7 +1520,7 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
 #if MEGAMOE_SM120_GIN_DEVICE
           if (is_gin(a, w)) xr[h] = a.gin.inbox + w * GB + SB + s_tab[w][i] * RX;
 #endif
-          xs[h] = reinterpret_cast<const uint32_t*>(xr[h] + H);
+          xs[h] = reinterpret_cast<const uint32_t*>(xr[h] + XB);
         }
         if constexpr (NH > 1) {
           if (threadIdx.x < kTileN) {  // token tk's row (past the tile's tokens: its first token)
@@ -1234,16 +1532,22 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
             if (is_gin(a, w)) row = a.gin.inbox + w * GB + SB + s_tab[w][i] * RX;
 #endif
             s_xr[threadIdx.x] = row;
-            s_xs[threadIdx.x] = reinterpret_cast<const uint32_t*>(row + H);
+            s_xs[threadIdx.x] = reinterpret_cast<const uint32_t*>(row + XB);
           }
           __syncthreads();
         }
-        item_gemm<NH>(acc, w13_of(a, el), ws13_of(a, el), 2 * I / 16, nb0, H, xr, xs, lane,
-                      (ntok + kTile - 1) / kTile, s_xr, s_xs, s_sx, s_ss);
+        if constexpr (kA4)
+          item_gemm4<NH>(acc, w13_of(a, el), ws13_of(a, el), nb0, H, xr, xs, lane,
+                         (ntok + kTile - 1) / kTile, s_xr, s_xs, s_sx, s_ss);
+        else
+          item_gemm<NH>(acc, w13_of(a, el), ws13_of(a, el), 2 * I / 16, nb0, H, xr, xs, lane,
+                        (ntok + kTile - 1) / kTile, s_xr, s_xs, s_sx, s_ss);
         // SwiGLU: acc rows g (gate) / g+8 (up) of block nb -> inter col nb*8+g; tokens 2c, 2c+1
         constexpr int kItemInter = kRowsPerItem / 2;  // inter cols per item (multiple of 32)
-        constexpr int kGroups = kItemInter / 32;
+        constexpr int kQ = kNv ? 16 : 32;  // channels per scale
+        constexpr int kGroups = kItemInter / kQ;
         static_assert(kItemInter == 64, "an item's FC1 output is one K64 chunk (lane order)");
+        const float alpha1 = kNv ? a.alpha1[el] : 1.f;
 #pragma unroll
         for (int jb = 0; jb < kNbPerWarp; ++jb) {
           const int col = (warp * kNbPerWarp + jb) * 8 + g;  // 0..kItemInter-1 within the item
@@ -1251,27 +1555,43 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
           for (int th = 0; th < NH; ++th)
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-              const float gate = fminf(acc[jb][th][h], a.swiglu_limit);
-              const float up = fminf(fmaxf(acc[jb][th][2 + h], -a.swiglu_limit), a.swiglu_limit);
+              const float gate = fminf(acc[jb][th][h] * alpha1, a.swiglu_limit);
+              const float up =
+                  fminf(fmaxf(acc[jb][th][2 + h] * alpha1, -a.swiglu_limit), a.swiglu_limit);
               s_tile[th * 8 + 2 * c + h][col] = gate / (1.f + __expf(-gate)) * up;
             }
         }
         __syncthreads();
-        if (threadIdx.x < kTileN * kGroups) {  // one thread per (token, K32 group)
+        if (threadIdx.x < kTileN * kGroups) {  // one thread per (token, scale group)
           const int tk = threadIdx.x / kGroups, gi = threadIdx.x % kGroups;
-          float v[32];
+          const size_t r = size_t(m.tiles_prefix[el]) * kTileN + tile * kTileN + tk;
+          const int col0 = rb * kItemInter + gi * kQ;
+          if constexpr (kA4) {
+            float v[kQ];
 #pragma unroll
-          for (int u = 0; u < 32; ++u) v[u] = s_tile[tk][gi * 32 + u];
-          uint32_t q8[8];
-          const uint8_t sc = quant32(v, q8);
-          if (tk < ntok) {
-            const size_t r = size_t(m.tiles_prefix[el]) * kTileN + tile * kTileN + tk;
-            const int col0 = rb * kItemInter + gi * 32;
-            // lane order: block gi of the item's K64 chunk (kItemInter == 64), lane c at 16c
-            uint2* d = reinterpret_cast<uint2*>(a.inter + r * I + rb * kItemInter + gi * 8);
+            for (int u = 0; u < kQ; ++u) v[u] = s_tile[tk][gi * kQ + u];
+            uint32_t q4[kQ / 8];
+            const uint8_t sc = quant_fp4<kQ>(v, q4, a.inter_scale);
+            if (tk < ntok) {
+              // lane order: word gi * kQ / 8 + w of the item's K64 chunk rb (act_lane_word)
+              uint32_t* d = reinterpret_cast<uint32_t*>(a.inter + r * act_bytes(I));
 #pragma unroll
-            for (int c2 = 0; c2 < 4; ++c2) d[2 * c2] = make_uint2(q8[2 * c2], q8[2 * c2 + 1]);
-            reinterpret_cast<uint8_t*>(a.inter_s + r * (I / 128))[col0 / 32] = sc;
+              for (int w = 0; w < kQ / 8; ++w) d[act_lane_word(rb, gi * (kQ / 8) + w)] = q4[w];
+              reinterpret_cast<uint8_t*>(a.inter_s + r * (I / kSfPer))[col0 / kQ] = sc;
+            }
+          } else {
+            float v[32];
+#pragma unroll
+            for (int u = 0; u < 32; ++u) v[u] = s_tile[tk][gi * 32 + u];
+            uint32_t q8[8];
+            const uint8_t sc = quant32(v, q8);
+            if (tk < ntok) {
+              // lane order: block gi of the item's K64 chunk (kItemInter == 64), lane c at 16c
+              uint2* d = reinterpret_cast<uint2*>(a.inter + r * I + rb * kItemInter + gi * 8);
+#pragma unroll
+              for (int c2 = 0; c2 < 4; ++c2) d[2 * c2] = make_uint2(q8[2 * c2], q8[2 * c2 + 1]);
+              reinterpret_cast<uint8_t*>(a.inter_s + r * (I / 128))[col0 / 32] = sc;
+            }
           }
         }
         __threadfence();
@@ -1284,20 +1604,25 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
 #pragma unroll
         for (int h = 0; h < NH; ++h) {
           const size_t r = size_t(m.tiles_prefix[el]) * kTileN + jt[h];
-          xr[h] = a.inter + r * I;
-          xs[h] = a.inter_s + r * (I / 128);
+          xr[h] = a.inter + r * act_bytes(I);
+          xs[h] = a.inter_s + r * (I / kSfPer);
         }
         if constexpr (NH > 1) {
           if (threadIdx.x < kTileN) {
             const size_t r = size_t(m.tiles_prefix[el]) * kTileN + tile * kTileN +
                              (int(threadIdx.x) < ntok ? int(threadIdx.x) : 0);
-            s_xr[threadIdx.x] = a.inter + r * I;
-            s_xs[threadIdx.x] = a.inter_s + r * (I / 128);
+            s_xr[threadIdx.x] = a.inter + r * act_bytes(I);
+            s_xs[threadIdx.x] = a.inter_s + r * (I / kSfPer);
           }
           __syncthreads();
         }
-        item_gemm<NH>(acc, w2_of(a, el), ws2_of(a, el), H / 16, nb0, I, xr, xs, lane,
-                      (ntok + kTile - 1) / kTile, s_xr, s_xs, s_sx, s_ss);
+        if constexpr (kA4)
+          item_gemm4<NH>(acc, w2_of(a, el), ws2_of(a, el), nb0, I, xr, xs, lane,
+                         (ntok + kTile - 1) / kTile, s_xr, s_xs, s_sx, s_ss);
+        else
+          item_gemm<NH>(acc, w2_of(a, el), ws2_of(a, el), H / 16, nb0, I, xr, xs, lane,
+                        (ntok + kTile - 1) / kTile, s_xr, s_xs, s_sx, s_ss);
+        const float alpha2 = kNv ? a.alpha2[el] : 1.f;
 #pragma unroll
         for (int jb = 0; jb < kNbPerWarp; ++jb) {
           const int col = (warp * kNbPerWarp + jb) * 16 + g;  // 0..kRowsPerItem-1 within the item
@@ -1305,8 +1630,8 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
           for (int th = 0; th < NH; ++th)
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-              s_tile[th * 8 + 2 * c + h][col] = acc[jb][th][h];
-              s_tile[th * 8 + 2 * c + h][col + 8] = acc[jb][th][2 + h];
+              s_tile[th * 8 + 2 * c + h][col] = acc[jb][th][h] * alpha2;
+              s_tile[th * 8 + 2 * c + h][col + 8] = acc[jb][th][2 + h] * alpha2;
             }
         }
         // the tile's tokens: source rank and slot there, in (source, slot) order
@@ -1335,7 +1660,7 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
 #endif
           {
             const int meta = *reinterpret_cast<const int*>(
-                pool + (size_t(w) * PS + s_pw[w] + i) * RX + H + H / 32);
+                pool + (size_t(w) * PS + s_pw[w] + i) * RX + XB + XS);
             dst = a.peers.comb[w] + (size_t(meta / 8) * TOPK + meta % 8) * H;
           }
           *reinterpret_cast<uint4*>(dst + rb * kRowsPerItem + q * 8) =

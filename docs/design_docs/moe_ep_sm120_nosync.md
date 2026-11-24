@@ -23,6 +23,7 @@ the configured backend unchanged. Sources:
 | JIT specs | `flashinfer/jit/megamoe.py` (`gen_megamoe_sm120_mxfp4_module`, `gen_megamoe_sm120_gin_session_module`) |
 | Backend, weights, buffer | `flashinfer/moe_ep/backends/mega/kernel/sm120/mxfp4_mxfp8_bf16_nosync/` |
 | Layer option | `flashinfer/moe_ep/modes/nosync_layer.py` (`MoEEpNosyncLayer`, `NosyncOptions`) |
+| FP4 activation quantization | `.../mxfp4_mxfp8_bf16_nosync/quant.py` |
 | Tests, benchmark | `tests/moe_ep/test_moe_ep_sm120_w4a8_nosync_mega.py`, `benchmarks/bench_megamoe_mxfp4_sm120.py` |
 
 ## Public API
@@ -94,6 +95,78 @@ With either backend configured, the layer passes their packed tensors to this
 kernel (same pointers) and adds only its own UE8M0 scale arrays, regrouped per
 16-row block and K128 (1/16 of the FP4 bytes). Any other MXFP4 backend gets a
 packed copy, whose size is logged.
+
+## W4A4 (`activation="mxfp4"` / `"nvfp4"`)
+
+`Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig(activation=...)` selects the format
+the two GEMMs run their activations in. One kernel build per format
+(`FLASHINFER_MEGAMOE_SM120_ACT`, a JIT module each), so the W4A8 build is the
+code it was.
+
+| `activation` | Activations | Block scale | MMA | Weights |
+| --- | --- | --- | --- | --- |
+| `"mxfp8"` (default) | E4M3 | UE8M0 per 32 | `kind::mxf8f6f4` m16n8k32 | `PrequantizedMoEWeights` (MXFP4) |
+| `"mxfp4"` | E2M1 | UE8M0 per 32 | `kind::mxf4` m16n8k64 | the same MXFP4 tensors |
+| `"nvfp4"` | E2M1 | UE4M3 per 16, plus a per-tensor multiplier | `kind::mxf4nvf4` m16n8k64 | `Nvfp4MoEWeights` |
+
+The BF16 input is quantized when it is staged and the clamped SwiGLU output in
+registers before it is written for FC2, both to the chosen format, so the
+dispatched rows and the intermediate activations are half the size. The weights
+stay E2M1 in the layout above; the FP4 MMA takes the lane's 32-bit word
+(8 consecutive elements) as it is, so the K permutation of the W4A8 path is not
+needed, and one MMA covers a K64 chunk where W4A8 issues two.
+
+- **MXFP4**: the scale of a block of 32 is the UE8M0 power of two `>= amax / 6`;
+  the MMA reads two scale bytes per operand (`scale_vec::2X`), the same weight
+  scale words as W4A8.
+- **NVFP4**: the scale of a block of 16 is the UE4M3 value nearest
+  `amax / 6 * s` (`s` the per-tensor multiplier, `448 * 6 / amax` to fill the
+  UE4M3 range; `input_scale` for the layer input, `inter_scale` for the SwiGLU
+  output); the values multiply by `s / (rounded scale)` before the E2M1
+  rounding. The MMA takes four scale bytes per operand (`scale_vec::4X`), so the
+  weight scales are laid out per 16-row block and K64 (16 rows x 4 bytes) and
+  take twice the bytes of the MXFP4 ones (1/8 of the FP4 bytes). The weights'
+  per-expert multipliers (`Nvfp4MoEWeights.w13_global_scale` / `w2_global_scale`,
+  `weight_scale_2` of a ModelOpt checkpoint) and the activation multipliers
+  become one float per expert and GEMM that the accumulator is multiplied by,
+  FC1's before SwiGLU. The cake and cutedsl backends cannot take NVFP4 weights,
+  so NVFP4 is the nosync backend on its own
+  (`MegaConfig(megakernel=Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig(activation="nvfp4", ...))`);
+  `NosyncOptions.activation` accepts `"mxfp8"` and `"mxfp4"`.
+
+Rounding to E2M1 is nearest, ties to even, saturating at 6
+(`cvt.rn.satfinite.e2m1x2`); `quant.py` has the same rule in torch for the staged
+input and for references. Pre-quantized inputs (`quantize_input=False`) are the
+MXFP8 contract and are rejected for the FP4 formats.
+
+Four bits for both operands cost accuracy against W4A8: check the activation
+format on the model before using it. The tests compare against a reference with
+the format's own quantization (relative L2 below 1e-3 at the model shapes), so
+they check the kernel, not the format's accuracy.
+
+**Speed.** The weight stream dominates at decode sizes, so the format barely
+matters there; it pays at the larger batches, where the dispatched rows and the
+FC1 / FC2 activation traffic count. RTX 6000D, EP8 on one host (`"auto"`
+transport, every NIC), balanced routing, cold L2, µs per layer, mean of two runs
+(`bench_megamoe_mxfp4_sm120.py --backend nosync-only --nosync-activation ...`;
+NVFP4 weight scales are random UE4M3):
+
+| Shape | Tokens / rank | W4A8 | MXFP4 | NVFP4 |
+| --- | --- | --- | --- | --- |
+| GLM-5.3-Flash (H 4096, I 2048, 288 experts, top-8) | 1 | 181.6 | 176.8 | 182.9 |
+| | 8 | 475.6 | 466.7 | 497.0 |
+| | 32 | 493.4 | 491.1 | 519.3 |
+| | 64 | 519.5 | 505.4 | 535.5 |
+| | 128 | 621.0 | 543.6 | 575.5 |
+| DeepSeek-V4-Flash (H 4096, I 2048, 256 experts, top-6) | 1 | 168.6 | 162.7 | 164.7 |
+| | 8 | 341.5 | 333.8 | 347.2 |
+| | 32 | 370.5 | 371.7 | 381.9 |
+| | 64 | 387.1 | 378.0 | 397.1 |
+| | 128 | 439.1 | 410.5 | 425.9 |
+
+MXFP4 is within run-to-run noise of W4A8 up to 32 tokens per rank and 2-12%
+faster from 64. NVFP4 is 3-5% slower than W4A8 up to 64 tokens (its scale bytes
+are twice the MXFP4 ones, which the weight stream pays for) and faster at 128.
 
 ## Kernel
 

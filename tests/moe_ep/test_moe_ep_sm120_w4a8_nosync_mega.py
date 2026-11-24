@@ -52,6 +52,20 @@ def _mxfp8(t):
     ).reshape_as(t)
 
 
+def _mxfp4(t):
+    """The ``activation="mxfp4"`` rule: E2M1 values, one power-of-two scale per 32 channels
+    (2**ceil(log2(amax / 6)))."""
+    from flashinfer.moe_ep.backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_nosync.quant import (
+        dequantize_activations_mxfp4,
+        quantize_activations_mxfp4,
+    )
+
+    shape = t.shape
+    return dequantize_activations_mxfp4(
+        *quantize_activations_mxfp4(t.reshape(-1, shape[-1]))
+    ).reshape(shape)
+
+
 def _effective_routes(idx, experts):
     """The kernel's view of top-k ids: out-of-range ids and repeats of an earlier slot of the same
     token are masked (-1), like an explicit -1."""
@@ -72,7 +86,19 @@ def _gather_padded(t, capacity):
     return torch.cat(gathered)
 
 
-def _reference(x, idx, weights, w1, w2, rank, local_experts, capacity, quantize=True):
+def _reference(
+    x,
+    idx,
+    weights,
+    w1,
+    w2,
+    rank,
+    local_experts,
+    capacity,
+    quantize=True,
+    activation="mxfp8",
+):
+    quant = _mxfp4 if activation == "mxfp4" else _mxfp8
     all_x = _gather_padded(x, capacity)
     all_idx = _gather_padded(idx, capacity)
     rows_per_rank = _gather_padded(
@@ -81,7 +107,7 @@ def _reference(x, idx, weights, w1, w2, rank, local_experts, capacity, quantize=
     for r, rows in enumerate(rows_per_rank):  # padding rows route nowhere
         all_idx[r * capacity + rows : (r + 1) * capacity] = -1
     all_weights = _gather_padded(weights, capacity)
-    all_x = _mxfp8(all_x) if quantize else all_x
+    all_x = quant(all_x) if quantize else all_x
     routes = torch.zeros(
         (*all_idx.shape, w2.shape[1]), device="cuda", dtype=torch.float32
     )
@@ -92,7 +118,7 @@ def _reference(x, idx, weights, w1, w2, rank, local_experts, capacity, quantize=
         intermediate = all_x[rows] @ w1[expert].T
         gate, up = intermediate.chunk(2, dim=-1)
         hidden = torch.nn.functional.silu(gate.clamp(max=10)) * up.clamp(-10, 10)
-        hidden = _mxfp8(hidden) if quantize else hidden
+        hidden = quant(hidden) if quantize else hidden
         down = (hidden @ w2[expert].T).to(torch.bfloat16).float()
         routes[rows, slots] = down * all_weights[rows, slots, None]
     dist.all_reduce(routes)
@@ -173,6 +199,7 @@ def _layer(args, rank, experts, raw1, raw2, nosync=True, quantize_input=True):
             max_tokens_per_expert=args.tokens_per_expert,
             transport=args.transport,
             tokens_per_item=args.tokens_per_item,
+            activation=args.activation,
         )
         if nosync
         else None,
@@ -248,7 +275,7 @@ def _worker(rank, args):
     # them; cutedsl quantizes its own input)
     prequantized = (
         _layer(args, rank, experts, raw1, raw2, quantize_input=False)
-        if args.fallback == "cake"
+        if args.fallback == "cake" and args.activation == "mxfp8"
         else None
     )
     if layer.nosync is None:  # built on the cake table at warmup
@@ -282,7 +309,15 @@ def _worker(rank, args):
         torch.cuda.synchronize()
         if nosync:
             expected = _reference(
-                x.float(), ref_idx, routing, ref1, ref2, rank, epr, args.capacity
+                x.float(),
+                ref_idx,
+                routing,
+                ref1,
+                ref2,
+                rank,
+                epr,
+                args.capacity,
+                activation=args.activation,
             )
             exact = _reference(
                 x.float(), ref_idx, routing, ref1, ref2, rank, epr, args.capacity, False
@@ -347,7 +382,14 @@ def _worker(rank, args):
         rel = _rel(first, expected) if nosync and live else 0.0
         rel_exact = _rel(first, exact) if nosync and live else 0.0
         rel_alone = _rel(first, y_alone) if live and with_alone else 0.0
-        if nosync and live and with_alone and args.routing != "invalid":
+        if (
+            nosync
+            and live
+            and with_alone
+            and args.routing != "invalid"
+            and args.activation
+            == "mxfp8"  # W4A4 is 4-bit by design: vs the reference only
+        ):
             # (invalid ids: each backend masks them its own way; the reference check above holds)
             # cake applies the routing weight before quantizing the SwiGLU output, this kernel
             # after FC2: the two differ by that rounding (4-5% at a few tokens and more, up to ~7%
@@ -396,6 +438,7 @@ def _args(**overrides):
         repeats=2,
         transport="p2p",
         tokens_per_item=None,
+        activation="mxfp8",
         uneven=False,
         fallback="cake",
         default_knobs=False,
@@ -431,6 +474,55 @@ def test_sm120_nosync_skewed_routing(routing):
     if not _sm120_gpus(4):
         pytest.skip("requires 4 SM120 GPUs")
     _run(_args(routing=routing, repeats=3))
+
+
+@pytest.mark.parametrize("ep", [2, 4, 8])
+def test_sm120_nosync_w4a4(ep):
+    """activation="mxfp4": the staged rows and the FC1 output are E2M1; checked against the
+    reference with that quantization."""
+    if not _sm120_gpus(ep):
+        pytest.skip(f"requires {ep} SM120 GPUs")
+    _run(_args(ep=ep, activation="mxfp4"))
+
+
+@pytest.mark.parametrize("routing", ["hot", "empty", "invalid"])
+def test_sm120_nosync_w4a4_skewed_routing(routing):
+    if not _sm120_gpus(4):
+        pytest.skip("requires 4 SM120 GPUs")
+    _run(_args(routing=routing, repeats=3, activation="mxfp4"))
+
+
+@pytest.mark.parametrize("tokens_per_item", [8, 16, 24, 32])
+def test_sm120_nosync_w4a4_tokens_per_item(tokens_per_item):
+    if not _sm120_gpus(4):
+        pytest.skip("requires 4 SM120 GPUs")
+    _run(
+        _args(
+            tokens=[1, 20, 64, 128],
+            tokens_per_item=tokens_per_item,
+            activation="mxfp4",
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "hidden,intermediate,experts,topk",
+    [(4096, 2048, 256, 6), (5120, 2304, 384, 6), (4096, 2048, 288, 8)],
+    ids=["dsv4_flash", "dsv41_flash", "glm53_flash"],
+)
+def test_sm120_nosync_w4a4_model_shapes(hidden, intermediate, experts, topk):
+    if not _sm120_gpus(4):
+        pytest.skip("requires 4 SM120 GPUs")
+    _run(
+        _args(
+            hidden=hidden,
+            intermediate=intermediate,
+            experts=experts,
+            topk=topk,
+            tokens=[1, 16, 64, 128],
+            activation="mxfp4",
+        )
+    )
 
 
 @pytest.mark.parametrize("uneven", [False, True], ids=["even", "uneven"])
@@ -563,6 +655,23 @@ def test_sm120_nosync_nic_transport(ep, routing):
         pytest.skip(f"requires {ep} SM120 GPUs")
     _run(
         _args(ep=ep, routing=routing, repeats=3, transport="nic", tokens_per_expert=32)
+    )
+
+
+def test_sm120_nosync_w4a4_nic_transport():
+    """activation="mxfp4" over NCCL GIN: the packed rows, slot tables and partials."""
+    if not _NIC:
+        pytest.skip("set FLASHINFER_TEST_MEGAMOE_SM120_NIC=1 on a GIN-capable host")
+    if not _sm120_gpus(4):
+        pytest.skip("requires 4 SM120 GPUs")
+    _run(
+        _args(
+            repeats=3,
+            transport="nic",
+            tokens_per_expert=32,
+            activation="mxfp4",
+            uneven=True,
+        )
     )
 
 
@@ -706,6 +815,231 @@ def test_sm120_nosync_epoch_wrap(epoch_start):
     if not _sm120_gpus(4):
         pytest.skip("requires 4 SM120 GPUs")
     _run(_args(tokens=[1, 20, 128], repeats=3, epoch_start=epoch_start))
+
+
+def _nvfp4_weights(e, n, k, generator):
+    """Random NVFP4 experts (E2M1 packed low nibble first, UE4M3 per 16, a float32 multiplier per
+    expert) and their dense dequantized values."""
+    codes = torch.randint(
+        0, 16, (e, n, k), device="cuda", generator=generator, dtype=torch.uint8
+    )
+    packed = codes[..., 0::2] | (codes[..., 1::2] << 4)
+    exponents = torch.randint(
+        -6, -2, (e, n, k // 16), device="cuda", generator=generator
+    )
+    sf = (2.0 ** exponents.float()).to(torch.float8_e4m3fn)
+    multiplier = 0.5 + 1.5 * torch.rand(e, device="cuda", generator=generator)
+    lattice = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device="cuda")
+    values = lattice[(codes & 7).long()] * torch.where(codes < 8, 1.0, -1.0)
+    dense = (
+        values * sf.float().repeat_interleave(16, dim=-1) * multiplier[:, None, None]
+    )
+    return (packed, sf, multiplier), dense
+
+
+# per-tensor quantization multipliers of the NVFP4 test: the input is N(0, 1), the SwiGLU output
+# of the random experts stays below ~10
+_INPUT_SCALE, _INTER_SCALE = 500.0, 50.0
+
+
+def _standalone_worker(rank, args):
+    """The nosync kernel as the layer's only backend, in every activation format, against a dense
+    reference with that format's quantization."""
+    from flashinfer.moe_ep import (
+        BootstrapConfig,
+        FleetParams,
+        MegaConfig,
+        MoEEpLayer,
+        MoEEpTensors,
+        Nvfp4MoEWeights,
+        PrequantizedMoEWeights,
+        Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig,
+    )
+    from flashinfer.moe_ep.backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_nosync.quant import (
+        dequantize_activations_nvfp4,
+        quantize_activations_nvfp4,
+    )
+
+    ep = args.ep
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        "nccl",
+        rank=rank,
+        world_size=ep,
+        timeout=datetime.timedelta(minutes=10),
+        device_id=torch.device("cuda", rank),
+    )
+    h, ih, experts, topk = args.hidden, args.intermediate, args.experts, args.topk
+    epr = experts // ep
+    generator = torch.Generator(device="cuda").manual_seed(7919 + rank)
+    if args.activation == "nvfp4":
+        (p1, s1, m1), ref1 = _nvfp4_weights(epr, ih * 2, h, generator)
+        (p2, s2, m2), ref2 = _nvfp4_weights(epr, h, ih, generator)
+        weights = Nvfp4MoEWeights(
+            w13=p1.view(torch.float4_e2m1fn_x2),
+            w2=p2.view(torch.float4_e2m1fn_x2),
+            w13_scale=s1,
+            w2_scale=s2,
+            w13_global_scale=m1,
+            w2_global_scale=m2,
+        )
+
+        def quantize(t, scale):
+            return dequantize_activations_nvfp4(
+                *quantize_activations_nvfp4(t, scale), scale
+            )
+    else:
+        raw1, ref1 = _weights(epr, ih * 2, h, generator)
+        raw2, ref2 = _weights(epr, h, ih, generator)
+        weights = PrequantizedMoEWeights(
+            w13=raw1[0].view(torch.float4_e2m1fn_x2),
+            w2=raw2[0].view(torch.float4_e2m1fn_x2),
+            w13_scale=raw1[1].view(torch.float8_e8m0fnu),
+            w2_scale=raw2[1].view(torch.float8_e8m0fnu),
+        )
+        quantize = lambda t, scale: (_mxfp4 if args.activation == "mxfp4" else _mxfp8)(
+            t
+        )  # noqa: E731
+    layer = MoEEpLayer(
+        bootstrap=BootstrapConfig(
+            world_size=ep,
+            rank=rank,
+            device=torch.cuda.current_device(),
+            process_group=dist.group.WORLD,
+        ),
+        fleet_params=FleetParams(
+            num_experts=experts,
+            max_tokens_per_rank=args.capacity,
+            token_hidden_size=h,
+        ),
+        weights=weights,
+        backend=MegaConfig(
+            megakernel=Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig(
+                intermediate_size=ih,
+                top_k=topk,
+                swiglu_limit=10.0,
+                activation=args.activation,
+                tokens_per_item=args.tokens_per_item,
+                input_scale=_INPUT_SCALE,
+                inter_scale=_INTER_SCALE,
+            ),
+            quantize_input=True,
+            preprocess_weights=True,
+        ),
+    )
+    for m in args.tokens:
+        x = torch.randn(m, h, device="cuda", generator=generator, dtype=torch.bfloat16)
+        idx, routing = _routing(args, m, experts, topk, generator)
+        t = MoEEpTensors(hidden_states=x, topk_ids=idx, topk_weights=routing)
+        # the reference of _reference with this format's quantization of the input and of the
+        # SwiGLU output
+        all_x = _gather_padded(x.float(), args.capacity)
+        all_idx = _gather_padded(_effective_routes(idx, experts), args.capacity)
+        all_w = _gather_padded(routing, args.capacity)
+        rows_per_rank = _gather_padded(torch.tensor([m], device="cuda"), 1).tolist()
+        for r, rows in enumerate(rows_per_rank):
+            all_idx[r * args.capacity + rows : (r + 1) * args.capacity] = -1
+        all_x = quantize(all_x, _INPUT_SCALE)
+        routes = torch.zeros((*all_idx.shape, h), device="cuda", dtype=torch.float32)
+        for expert in range(epr):
+            rows, slots = torch.where(all_idx == rank * epr + expert)
+            if rows.numel() == 0:
+                continue
+            gate, up = (all_x[rows] @ ref1[expert].T).chunk(2, dim=-1)
+            inter = torch.nn.functional.silu(gate.clamp(max=10)) * up.clamp(-10, 10)
+            down = (quantize(inter, _INTER_SCALE) @ ref2[expert].T).to(torch.bfloat16)
+            routes[rows, slots] = down.float() * all_w[rows, slots, None]
+        dist.all_reduce(routes)
+        expected = routes.sum(1).to(torch.bfloat16)[
+            rank * args.capacity : rank * args.capacity + m
+        ]
+        for repetition in range(args.repeats):
+            y = layer.forward(t)
+            torch.cuda.synchronize()
+            assert layer._kernel.protocol_error(layer._workspace) == 0
+            assert y.shape == (m, h) and torch.isfinite(y).all()
+            relative_l2 = _rel(y, expected)
+            assert relative_l2 < 5e-3, (args.activation, m, relative_l2)
+            if repetition == 0:
+                first = y.clone()
+            else:
+                assert torch.equal(y, first), "workspace reuse changed the output"
+        # CUDA graph replay at this token count: staging (quantization included) and the kernel
+        layer.stage_inputs(t, compile_tokens_per_rank=m)
+        layer.compute_staged(output=layer.output_buffer)
+        torch.cuda.synchronize()
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            layer.stage_inputs(t, compile_tokens_per_rank=m)
+            layer.compute_staged(output=layer.output_buffer)
+        layer.output_buffer.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(layer.output_buffer[:m], first), (
+            "graph replay changed the output"
+        )
+        del graph
+        if rank == 0:
+            print(
+                f"PASS sm120 nosync standalone {args.activation} EP{ep} M={m} "
+                f"relative_l2={relative_l2:.3g}",
+                flush=True,
+            )
+    layer.destroy()
+    dist.barrier()
+    dist.destroy_process_group()
+
+
+def _run_standalone(args):
+    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+    os.environ.setdefault("MASTER_PORT", "29650")
+    torch.multiprocessing.spawn(_standalone_worker, args=(args,), nprocs=args.ep)
+
+
+@pytest.mark.parametrize("activation", ["mxfp8", "mxfp4", "nvfp4"])
+@pytest.mark.parametrize("ep", [2, 4])
+def test_sm120_nosync_standalone_activations(activation, ep):
+    """The kernel as the only backend of the layer (no cake fallback), per activation format:
+    NVFP4 is available only this way (the cake and cutedsl backends do not take NVFP4 weights)."""
+    if not _sm120_gpus(ep):
+        pytest.skip(f"requires {ep} SM120 GPUs")
+    _run_standalone(_args(ep=ep, hidden=1024, intermediate=512, activation=activation))
+
+
+@pytest.mark.parametrize("tokens_per_item", [8, 16, 32])
+def test_sm120_nosync_nvfp4_tokens_per_item(tokens_per_item):
+    if not _sm120_gpus(4):
+        pytest.skip("requires 4 SM120 GPUs")
+    _run_standalone(
+        _args(
+            hidden=1024,
+            intermediate=512,
+            tokens=[1, 20, 64, 128],
+            tokens_per_item=tokens_per_item,
+            activation="nvfp4",
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "hidden,intermediate,experts,topk",
+    [(4096, 2048, 256, 6), (5120, 2304, 384, 6), (4096, 2048, 288, 8)],
+    ids=["dsv4_flash", "dsv41_flash", "glm53_flash"],
+)
+def test_sm120_nosync_nvfp4_model_shapes(hidden, intermediate, experts, topk):
+    if not _sm120_gpus(4):
+        pytest.skip("requires 4 SM120 GPUs")
+    _run_standalone(
+        _args(
+            hidden=hidden,
+            intermediate=intermediate,
+            experts=experts,
+            topk=topk,
+            tokens=[1, 16, 64, 128],
+            activation="nvfp4",
+        )
+    )
 
 
 def _bootstrap_one(rank, ep):
@@ -908,6 +1242,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--tokens-per-item", type=int, choices=[8, 16, 24, 32, 64], default=None
     )
+    parser.add_argument("--activation", choices=["mxfp8", "mxfp4"], default="mxfp8")
     parser.add_argument("--uneven", action="store_true")
     parser.add_argument("--default-knobs", action="store_true")
     parser.add_argument("--epoch-start", type=int, default=None)
