@@ -47,7 +47,10 @@ D = layout.HEAD_DIM
 
 def _pool(num_pages, num_kv_heads, device, fill=0xFF):
     return torch.full(
-        (num_pages, num_kv_heads, layout.PAGE_BYTES), fill, dtype=torch.uint8, device=device
+        (num_pages, num_kv_heads, layout.PAGE_BYTES),
+        fill,
+        dtype=torch.uint8,
+        device=device,
     )
 
 
@@ -60,7 +63,7 @@ def _ragged(lens, num_pages_extra=5, seed=0, device="cuda"):
     perm = torch.randperm(num_pages, generator=g)[:total]
     bt = torch.zeros(len(lens), max(npg), dtype=torch.int32)
     slots, k = [], 0
-    for b, (n, L) in enumerate(zip(npg, lens)):
+    for b, (n, L) in enumerate(zip(npg, lens, strict=False)):
         ids = perm[k : k + n]
         k += n
         bt[b, :n] = ids.to(torch.int32)
@@ -78,9 +81,13 @@ def _write_cache(num_pages, num_kv_heads, slots, key, value, k_scale, v_scale):
     """Reference write path (no kernels): ``layout.quantize`` per token, placed by slot, ``layout.pack_pages``.
     Slots never written get codes 15 and scale bytes 0xFF, the bytes of a 0xFF-filled pool (NaN scales)."""
     dev = key.device
-    kc = torch.full((num_pages, num_kv_heads, PAGE, D), 15, dtype=torch.uint8, device=dev)
+    kc = torch.full(
+        (num_pages, num_kv_heads, PAGE, D), 15, dtype=torch.uint8, device=dev
+    )
     vc = kc.clone()
-    ks = torch.full((num_pages, num_kv_heads, PAGE, D // 16), 0xFF, dtype=torch.uint8, device=dev)
+    ks = torch.full(
+        (num_pages, num_kv_heads, PAGE, D // 16), 0xFF, dtype=torch.uint8, device=dev
+    )
     vs = ks.clone()
     p, o = slots.long() // PAGE, slots.long() % PAGE
     kc[p, :, o], ks[p, :, o] = layout.quantize(key, k_scale)
@@ -105,7 +112,9 @@ def _reference(q, kv_cache, block_tables, seq_lens, k_scale, v_scale, sm_scale):
         v = V[pages].permute(1, 0, 2, 3).reshape(H, -1, D)[:, :L]
         qb = q[b].half().float().view(H, G, D)
         s = torch.einsum("hgd,hsd->hgs", qb, k) * sm_scale
-        outs.append(torch.einsum("hgs,hsd->hgd", torch.softmax(s, -1), v).reshape(HQ, D))
+        outs.append(
+            torch.einsum("hgs,hsd->hgd", torch.softmax(s, -1), v).reshape(HQ, D)
+        )
         lses.append((torch.logsumexp(s, -1) / math.log(2.0)).reshape(HQ))
     return torch.stack(outs), torch.stack(lses)
 
@@ -119,10 +128,14 @@ def test_page_tables_are_permutations():
     assert tab.numel() == layout.TABLE_SIZE
     kword, kbits, vword, vbits, kspos, vspos = layout._split_tables(tab)
     # K: the 128 dims x 4 bits of one token cover the 16 words x 32 bits of its row exactly once
-    kpos = torch.stack([kword * 32 + ((kbits >> (5 * i)) & 31) for i in range(4)], -1).flatten()
+    kpos = torch.stack(
+        [kword * 32 + ((kbits >> (5 * i)) & 31) for i in range(4)], -1
+    ).flatten()
     assert torch.equal(kpos.sort().values, torch.arange(16 * 32))
     # V: the 64 tokens x 128 dims x 4 bits of a page cover its 1024 words x 32 bits exactly once
-    vpos = torch.stack([vword * 32 + ((vbits >> (5 * i)) & 31) for i in range(4)], -1).flatten()
+    vpos = torch.stack(
+        [vword * 32 + ((vbits >> (5 * i)) & 31) for i in range(4)], -1
+    ).flatten()
     assert torch.equal(vpos.sort().values, torch.arange(1024 * 32))
     for pos in (kspos, vspos):
         assert torch.equal(pos.sort().values, torch.arange(PAGE * 8))
@@ -131,27 +144,58 @@ def test_page_tables_are_permutations():
 def test_pack_pages_inverts_unpack_pages():
     g = torch.Generator().manual_seed(4)
     P, H = 3, 2
-    kc, vc = (torch.randint(0, 16, (P, H, PAGE, D), generator=g, dtype=torch.uint8) for _ in range(2))
-    ks, vs = (torch.randint(0, 256, (P, H, PAGE, D // 16), generator=g, dtype=torch.uint8) for _ in range(2))
+    kc, vc = (
+        torch.randint(0, 16, (P, H, PAGE, D), generator=g, dtype=torch.uint8)
+        for _ in range(2)
+    )
+    ks, vs = (
+        torch.randint(0, 256, (P, H, PAGE, D // 16), generator=g, dtype=torch.uint8)
+        for _ in range(2)
+    )
     pages = layout.pack_pages(kc, ks, vc, vs)
-    for got, want in zip(layout.unpack_pages(pages), (kc, ks, vc, vs)):
+    for got, want in zip(layout.unpack_pages(pages), (kc, ks, vc, vs), strict=False):
         assert torch.equal(got, want)
     # all-15 codes and 0xFF scales are exactly the bytes of an unwritten 0xFF pool
     full = torch.full_like(kc, 15), torch.full_like(ks, 0xFF)
-    assert torch.equal(layout.pack_pages(full[0], full[1], full[0], full[1]), _pool(P, H, "cpu"))
+    assert torch.equal(
+        layout.pack_pages(full[0], full[1], full[0], full[1]), _pool(P, H, "cpu")
+    )
 
 
 def test_quantize_matches_the_nvfp4_rule():
     # global scale 1 and group amax 6 give sf = e4m3(6 / 6) = 1, so the codes round x itself; ties go to even codes
-    x = torch.tensor([0.0, -0.0, 0.25, 0.26, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 5.1, 6.0, -6.0, -0.5, 0.74, 1.0])
+    x = torch.tensor(
+        [
+            0.0,
+            -0.0,
+            0.25,
+            0.26,
+            0.75,
+            1.25,
+            1.75,
+            2.5,
+            3.5,
+            5.0,
+            5.1,
+            6.0,
+            -6.0,
+            -0.5,
+            0.74,
+            1.0,
+        ]
+    )
     x = torch.cat([x, torch.zeros(D - 16)]).view(1, D)
     codes, sf = layout.quantize(x, 1.0)
-    assert sf[0, 0].item() == torch.tensor(1.0).to(torch.float8_e4m3fn).view(torch.uint8).item()
+    assert (
+        sf[0, 0].item()
+        == torch.tensor(1.0).to(torch.float8_e4m3fn).view(torch.uint8).item()
+    )
     vals = layout.dequantize(codes, sf, 1.0)[0, :16]
     want = torch.tensor([0, -0.0, 0, 0.5, 1, 1, 2, 2, 4, 4, 6, 6, -6, -0.5, 0.5, 1])
     assert torch.equal(vals, want), vals
     assert torch.signbit(vals[1]) and codes[0, 1].item() == 8  # signed zero kept
-    assert int(sf[0, 1]) == 0 and codes[0, 16:].eq(0).all()  # all-zero group: sf = 0, codes 0
+    # all-zero group: sf = 0, codes 0
+    assert int(sf[0, 1]) == 0 and codes[0, 16:].eq(0).all()
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -176,13 +220,22 @@ def test_decode_vs_reference(G, lens, num_splits):
     key = torch.randn(N, H, D, device=dev, dtype=torch.bfloat16)
     value = torch.randn(N, H, D, device=dev, dtype=torch.bfloat16)
     k_scale, v_scale = _global_scale(key), _global_scale(value)
-    cache = _write_cache(num_pages, H, slots, key, value, k_scale, v_scale)  # bytes past each end: 0xFF (NaN)
+    # bytes past each sequence end stay 0xFF (NaN scales)
+    cache = _write_cache(num_pages, H, slots, key, value, k_scale, v_scale)
     seq_lens = torch.tensor(lens, dtype=torch.int32, device=dev)
     q = torch.randn(B, H * G, D, device=dev, dtype=torch.bfloat16)
     sm_scale = 1.0 / math.sqrt(D)
 
     out, lse = sm90_nvfp4_batch_decode_with_kv_cache(
-        q, cache, None, bt, seq_lens, k_scale, v_scale, num_splits=num_splits, return_lse=True
+        q,
+        cache,
+        None,
+        bt,
+        seq_lens,
+        k_scale,
+        v_scale,
+        num_splits=num_splits,
+        return_lse=True,
     )
     ref, ref_lse = _reference(q, cache, bt, seq_lens, k_scale, v_scale, sm_scale)
     assert torch.isfinite(out).all() and torch.isfinite(lse).all()
@@ -207,7 +260,9 @@ def test_decode_cuda_graph_replay():
     seq_lens = torch.tensor(lens, dtype=torch.int32, device=dev)
     q = torch.randn(len(lens), H * G, D, device=dev, dtype=torch.bfloat16)
     splits = 4
-    ws = torch.empty(workspace_size(len(lens), H, G, splits), dtype=torch.uint8, device=dev)
+    ws = torch.empty(
+        workspace_size(len(lens), H, G, splits), dtype=torch.uint8, device=dev
+    )
     out = torch.empty_like(q)
 
     def run():
@@ -224,7 +279,8 @@ def test_decode_cuda_graph_replay():
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(out, expected)
-    seq_lens.copy_(torch.tensor([1, 1000, 64, 1], dtype=torch.int32))  # new lengths, same graph
+    # new lengths, same graph
+    seq_lens.copy_(torch.tensor([1, 1000, 64, 1], dtype=torch.int32))
     graph.replay()
     ref, _ = _reference(q, cache, bt, seq_lens, 0.003, 0.003, 1.0 / math.sqrt(D))
     assert ((out.float() - ref).abs().max() / ref.abs().max()).item() < 1e-2
@@ -237,7 +293,14 @@ def test_decode_cuda_graph_replay():
 @requires_sm90
 @pytest.mark.parametrize(
     "case",
-    ["group_2", "group_16", "fp16_query", "head_dim_64", "cache_bytes", "block_table_int64"],
+    [
+        "group_2",
+        "group_16",
+        "fp16_query",
+        "head_dim_64",
+        "cache_bytes",
+        "block_table_int64",
+    ],
 )
 def test_decode_rejects_unsupported(case):
     from flashinfer.decode import sm90_nvfp4_batch_decode_with_kv_cache
@@ -245,11 +308,22 @@ def test_decode_rejects_unsupported(case):
     dev, H = "cuda", 2
     G = {"group_2": 2, "group_16": 16}.get(case, 4)
     d = 64 if case == "head_dim_64" else D
-    q = torch.randn(1, H * G, d, device=dev, dtype=torch.float16 if case == "fp16_query" else torch.bfloat16)
+    q = torch.randn(
+        1,
+        H * G,
+        d,
+        device=dev,
+        dtype=torch.float16 if case == "fp16_query" else torch.bfloat16,
+    )
     cache = _pool(1, H, dev)
     if case == "cache_bytes":
         cache = cache[..., :8704].contiguous()
-    bt = torch.zeros(1, 1, dtype=torch.int64 if case == "block_table_int64" else torch.int32, device=dev)
+    bt = torch.zeros(
+        1,
+        1,
+        dtype=torch.int64 if case == "block_table_int64" else torch.int32,
+        device=dev,
+    )
     seq_lens = torch.ones(1, dtype=torch.int32, device=dev)
     with pytest.raises(ValueError):
         sm90_nvfp4_batch_decode_with_kv_cache(q, cache, None, bt, seq_lens, 1.0, 1.0)
@@ -265,4 +339,6 @@ def test_decode_rejects_bad_global_scale(bad_scale):
     bt = torch.zeros(1, 1, dtype=torch.int32, device=dev)
     seq_lens = torch.ones(1, dtype=torch.int32, device=dev)
     with pytest.raises(ValueError):
-        sm90_nvfp4_batch_decode_with_kv_cache(q, _pool(1, H, dev), None, bt, seq_lens, bad_scale, 1.0)
+        sm90_nvfp4_batch_decode_with_kv_cache(
+            q, _pool(1, H, dev), None, bt, seq_lens, bad_scale, 1.0
+        )

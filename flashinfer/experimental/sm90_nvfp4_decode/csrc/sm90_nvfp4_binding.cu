@@ -13,10 +13,10 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// TVM-FFI binding of the experimental SM90 NVFP4 paged decode (sm90_nvfp4_decode.cuh). Destination-passing
-// style: every output and workspace view is allocated by the Python backend
-// (flashinfer/experimental/sm90_nvfp4_decode/backend.py), which also validates shapes first; the checks here are
-// the last line of defence against misuse from other callers.
+// TVM-FFI binding of the experimental SM90 NVFP4 paged decode (sm90_nvfp4_decode.cuh).
+// Destination-passing style: every output and workspace view is allocated by the Python backend
+// (flashinfer/experimental/sm90_nvfp4_decode/backend.py), which also validates shapes first; the
+// checks here are the last line of defence against misuse from other callers.
 #include "sm90_nvfp4_decode.cuh"
 #include "tvm_ffi_utils.h"
 
@@ -24,14 +24,14 @@ using tvm::ffi::Optional;
 using namespace flashinfer::sm90_nvfp4_decode;
 
 // q [batch, num_qo_heads, 128] bf16; kv_cache [num_pages, num_kv_heads, 9216] uint8; block_tables
-// [batch, max_pages] int32; seq_lens [batch] int32 (>= 1, <= 64 max_pages: a precondition, not checked on the
-// device); o_partial / ml_partial: workspace views (see backend.py; unused when num_splits == 1);
-// out [batch, num_qo_heads, 128] bf16; maybe_lse [batch, num_qo_heads] fp32.
+// [batch, max_pages] int32; seq_lens [batch] int32 (>= 1, <= 64 max_pages: a precondition, not
+// checked on the device); o_partial / ml_partial: workspace views (see backend.py; unused when
+// num_splits == 1); out [batch, num_qo_heads, 128] bf16; maybe_lse [batch, num_qo_heads] fp32.
 // num_qo_heads / num_kv_heads must be 4 or 8.
-void sm90_nvfp4_paged_decode(TensorView q, TensorView kv_cache, TensorView block_tables, TensorView seq_lens,
-                             TensorView o_partial, TensorView ml_partial, TensorView out,
-                             Optional<TensorView> maybe_lse, double sm_scale, double k_scale, double v_scale,
-                             int64_t num_splits) {
+void sm90_nvfp4_paged_decode(TensorView q, TensorView kv_cache, TensorView block_tables,
+                             TensorView seq_lens, TensorView o_partial, TensorView ml_partial,
+                             TensorView out, Optional<TensorView> maybe_lse, double sm_scale,
+                             double k_scale, double v_scale, int64_t num_splits) {
   CHECK_INPUT_AND_TYPE(q, dl_bfloat16);
   CHECK_INPUT_AND_TYPE(kv_cache, dl_uint8);
   CHECK_INPUT_AND_TYPE(block_tables, dl_int32);
@@ -50,11 +50,13 @@ void sm90_nvfp4_paged_decode(TensorView q, TensorView kv_cache, TensorView block
   CHECK_DEVICE(out, q);
   const int64_t batch = q.size(0), num_qo_heads = q.size(1), num_kv_heads = kv_cache.size(1);
   TVM_FFI_ICHECK_EQ(q.size(2), kHeadDim) << "head_dim must be 128";
-  TVM_FFI_ICHECK_EQ(kv_cache.size(2), kPageBytes) << "kv_cache must be [num_pages, num_kv_heads, 9216]";
+  TVM_FFI_ICHECK_EQ(kv_cache.size(2), kPageBytes)
+      << "kv_cache must be [num_pages, num_kv_heads, 9216]";
   TVM_FFI_ICHECK(num_kv_heads > 0 && num_qo_heads % num_kv_heads == 0)
       << "num_qo_heads must be a multiple of num_kv_heads";
   const int64_t group = num_qo_heads / num_kv_heads;
-  TVM_FFI_ICHECK(group == 4 || group == 8) << "num_qo_heads / num_kv_heads must be 4 or 8, got " << group;
+  TVM_FFI_ICHECK(group == 4 || group == 8)
+      << "num_qo_heads / num_kv_heads must be 4 or 8, got " << group;
   TVM_FFI_ICHECK_EQ(block_tables.size(0), batch);
   TVM_FFI_ICHECK_EQ(seq_lens.size(0), batch);
   TVM_FFI_ICHECK(num_splits >= 1) << "num_splits must be >= 1";
@@ -84,14 +86,16 @@ void sm90_nvfp4_paged_decode(TensorView q, TensorView kv_cache, TensorView block
   p.group_size = static_cast<int>(group);
   p.max_pages = static_cast<int>(block_tables.size(1));
   p.num_splits = static_cast<int>(num_splits);
-  // log2(e) turns the scores into base 2; 2^14 undoes the E2M1 bit placement (value * 2^-14) of K and V.
+  // log2(e) turns the scores into base 2; 2^14 undoes the E2M1 bit placement (value * 2^-14) of K
+  // and V.
   p.score_mul = static_cast<float>(sm_scale * 1.4426950408889634 * k_scale * 16384.0);
   p.out_mul = static_cast<float>(v_scale * 16384.0);
 
   ffi::CUDADeviceGuard device_guard(q.device().device_id);
   const cudaStream_t stream = get_stream(q.device());
   cudaError_t status = Sm90Nvfp4PagedDecode(p, stream);
-  TVM_FFI_ICHECK(status == cudaSuccess) << "sm90_nvfp4_paged_decode failed: " << cudaGetErrorString(status);
+  TVM_FFI_ICHECK(status == cudaSuccess)
+      << "sm90_nvfp4_paged_decode failed: " << cudaGetErrorString(status);
 }
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(sm90_nvfp4_paged_decode, sm90_nvfp4_paged_decode);

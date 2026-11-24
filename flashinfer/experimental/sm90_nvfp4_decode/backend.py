@@ -58,7 +58,9 @@ def _check_device(t: torch.Tensor, name: str) -> None:
 def _check_global_scale(name: str, value: float) -> float:
     value = float(value)
     if not math.isfinite(value) or value <= 0.0:
-        raise ValueError(f"{name} must be a positive finite global decode scale, got {value}")
+        raise ValueError(
+            f"{name} must be a positive finite global decode scale, got {value}"
+        )
     return value
 
 
@@ -68,7 +70,11 @@ def kv_cache_shape(num_pages: int, num_kv_heads: int) -> Tuple[int, int, int]:
 
 
 def check_kv_cache(kv_cache: torch.Tensor) -> None:
-    if kv_cache.dtype != torch.uint8 or kv_cache.dim() != 3 or kv_cache.shape[2] != PAGE_BYTES:
+    if (
+        kv_cache.dtype != torch.uint8
+        or kv_cache.dim() != 3
+        or kv_cache.shape[2] != PAGE_BYTES
+    ):
         raise ValueError(
             "kv_cache must be a uint8 tensor [num_pages, num_kv_heads, 9216] (64-token pages in the "
             f"sm90_nvfp4_decode layout), got {tuple(kv_cache.shape)} {kv_cache.dtype}"
@@ -87,17 +93,24 @@ def _align(n: int) -> int:
     return (n + _WORKSPACE_ALIGN - 1) // _WORKSPACE_ALIGN * _WORKSPACE_ALIGN
 
 
-def workspace_size(batch_size: int, num_kv_heads: int, group_size: int, num_splits: int) -> int:
+def workspace_size(
+    batch_size: int, num_kv_heads: int, group_size: int, num_splits: int
+) -> int:
     """Bytes of ``workspace_buffer`` the decode needs: the per-split fp32 partial outputs and their (max, sum)
     pairs (read by the split merge; unused with one split)."""
     bh = batch_size * num_kv_heads
-    return (
-        _align(bh * num_splits * group_size * HEAD_DIM * 4)
-        + _align(bh * num_splits * group_size * 2 * 4)
+    return _align(bh * num_splits * group_size * HEAD_DIM * 4) + _align(
+        bh * num_splits * group_size * 2 * 4
     )
 
 
-def _carve(workspace: torch.Tensor, batch_size: int, num_kv_heads: int, group_size: int, num_splits: int):
+def _carve(
+    workspace: torch.Tensor,
+    batch_size: int,
+    num_kv_heads: int,
+    group_size: int,
+    num_splits: int,
+):
     bh = batch_size * num_kv_heads
     sizes = (
         (bh * num_splits * group_size * HEAD_DIM * 4, torch.float32),
@@ -127,7 +140,9 @@ def decode(
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     _check_device(query, "query")
     if query.dtype != torch.bfloat16 or query.dim() != 3 or query.shape[2] != HEAD_DIM:
-        raise ValueError(f"query must be bfloat16 [batch_size, num_qo_heads, {HEAD_DIM}]")
+        raise ValueError(
+            f"query must be bfloat16 [batch_size, num_qo_heads, {HEAD_DIM}]"
+        )
     check_kv_cache(kv_cache)
     batch_size, num_qo_heads = query.shape[:2]
     num_kv_heads = kv_cache.shape[1]
@@ -138,9 +153,17 @@ def decode(
         raise ValueError(
             f"num_qo_heads / num_kv_heads must be one of {SUPPORTED_GROUP_SIZES}, got {group_size}"
         )
-    if block_tables.dtype != torch.int32 or block_tables.dim() != 2 or block_tables.shape[0] != batch_size:
+    if (
+        block_tables.dtype != torch.int32
+        or block_tables.dim() != 2
+        or block_tables.shape[0] != batch_size
+    ):
         raise ValueError("block_tables must be int32 [batch_size, max_num_pages]")
-    if seq_lens.dtype != torch.int32 or seq_lens.dim() != 1 or seq_lens.shape[0] != batch_size:
+    if (
+        seq_lens.dtype != torch.int32
+        or seq_lens.dim() != 1
+        or seq_lens.shape[0] != batch_size
+    ):
         raise ValueError("seq_lens must be int32 [batch_size]")
     k_scale = _check_global_scale("k_scale", k_scale)
     v_scale = _check_global_scale("v_scale", v_scale)
@@ -155,13 +178,21 @@ def decode(
         workspace_buffer = torch.empty(need, dtype=torch.uint8, device=query.device)
     elif workspace_buffer.dtype != torch.uint8 or workspace_buffer.numel() < need:
         raise ValueError(f"workspace_buffer must be uint8 with at least {need} bytes")
-    o_partial, ml_partial = _carve(workspace_buffer.view(-1), batch_size, num_kv_heads, group_size, num_splits)
+    o_partial, ml_partial = _carve(
+        workspace_buffer.view(-1), batch_size, num_kv_heads, group_size, num_splits
+    )
     if out is None:
         out = torch.empty_like(query)
-    elif out.shape != query.shape or out.dtype != torch.bfloat16 or not out.is_contiguous():
+    elif (
+        out.shape != query.shape
+        or out.dtype != torch.bfloat16
+        or not out.is_contiguous()
+    ):
         raise ValueError("out must be a contiguous bfloat16 tensor shaped like query")
     if return_lse and lse is None:
-        lse = torch.empty(batch_size, num_qo_heads, dtype=torch.float32, device=query.device)
+        lse = torch.empty(
+            batch_size, num_qo_heads, dtype=torch.float32, device=query.device
+        )
     _module().sm90_nvfp4_paged_decode(
         query.contiguous(),
         kv_cache,

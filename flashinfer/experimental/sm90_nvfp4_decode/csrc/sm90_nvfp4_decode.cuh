@@ -14,48 +14,54 @@
  * limitations under the License.
  */
 // SM90 paged decode attention over an NVFP4 KV cache stored in a write-time permuted page layout.
-// Framework-free (raw pointers, no Torch / TVM-FFI headers). Ported from kv4-hopper kv4/cuda/decode_fp4.cu
-// (paged NVFP4 path only; the dense, MXFP4 and diagnostic variants of the original are not part of this port).
+// Framework-free (raw pointers, no Torch / TVM-FFI headers). Ported from kv4-hopper
+// kv4/cuda/decode_fp4.cu (paged NVFP4 path only; the dense, MXFP4 and diagnostic variants of the
+// original are not part of this port).
 //
-// Numbers: standard NVFP4. A value is e2m1 * e4m3 block scale (one per 16 values) * fp32 global scale, the
-// same numbers that nvfp4_quantize_append_paged_kv_cache_with_slot_mapping writes; only the byte layout differs
-// (see ../README.md, "Page layout contract").
+// Numbers: standard NVFP4. A value is e2m1 * e4m3 block scale (one per 16 values) * fp32 global
+// scale, the same numbers that nvfp4_quantize_append_paged_kv_cache_with_slot_mapping writes; only
+// the byte layout differs (see ../README.md, "Page layout contract").
 //
 // Kernel structure (one CTA per (split, kv head, request), 288 threads):
-//   - warp 8 is a TMA producer: it streams 256-token stages (four 64-token pages, codes and scales together)
-//     into shared memory, double-buffered with mbarriers; page ids come from the block table one stage ahead;
-//   - warps 0-7 are two compute warpgroups, each owning half of a stage (128 tokens) with its own online-softmax
-//     state, merged at the end;
-//   - operand swap: S^T = K q^T and O^T = V^T P^T with wgmma.m64n8k16, so the decoded K and V^T are the register
-//     A operand and never go back to shared memory; query heads are the N = 8 columns (G = 4: four real heads,
-//     four zero rows; G = 8: all eight real);
-//   - E2M1 -> FP16 by bit placement: code (s e1 e0 m) is written so that (e1 e0 m) sits at FP16 bits 11..9 and s
-//     at bit 15, which is the value * 2^-14 (0.5 becomes the FP16 subnormal 2^-15, exact). A 32-bit word holds
-//     four pairs (low / high half of an f16x2 register, same relative position in both halves):
+//   - warp 8 is a TMA producer: it streams 256-token stages (four 64-token pages, codes and scales
+//     together) into shared memory, double-buffered with mbarriers; page ids come from the block
+//     table one stage ahead;
+//   - warps 0-7 are two compute warpgroups, each owning half of a stage (128 tokens) with its own
+//     online-softmax state, merged at the end;
+//   - operand swap: S^T = K q^T and O^T = V^T P^T with wgmma.m64n8k16, so the decoded K and V^T are
+//     the register A operand and never go back to shared memory; query heads are the N = 8 columns
+//     (G = 4: four real heads, four zero rows; G = 8: all eight real);
+//   - E2M1 -> FP16 by bit placement: code (s e1 e0 m) is written so that (e1 e0 m) sits at FP16
+//     bits 11..9 and s at bit 15, which is the value * 2^-14 (0.5 becomes the FP16 subnormal 2^-15,
+//     exact). A 32-bit word holds four pairs (low / high half of an f16x2 register, same relative
+//     position in both halves):
 //       slot A: value bits 9-11, sign 15      ->  w & 0x8E008E00
 //       slot B: value bits 6-8,  sign 12      ->  (w << 3) & 0x8E008E00
 //       slot C: value bits 0-2,  sign 13      ->  ((w << 9) & 0x0E000E00) | ((w << 2) & 0x80008000)
 //       slot D: value bits 3-5,  sign 14      ->  ((w << 6) & 0x0E000E00) | ((w << 1) & 0x80008000)
-//   - E4M3 block scales are applied with HMUL2 after reconstruction (Hopper tensor cores have no block scaling);
-//     cvt.rn.f16x2.e4m3x2 turns two scale bytes into an f16x2. The fp32 global scales and the 2^14 go into the
-//     closing multiplies (score_mul, out_mul);
-//   - the last, partial stage of a sequence is compiled separately and masked (scores -inf, V halves zeroed, so
-//     stale or uninitialized page bytes past the end cannot inject NaN);
-//   - q is read as bf16 and rounded to fp16 into shared memory by the kernel itself (no preparation launch);
-//   - split-KV: each split writes a normalized partial O and (m, l) in base 2; MergeKernel combines them and
-//     writes the output and the base-2 log-sum-exp. With one split the CTA writes both itself (one launch).
+//   - E4M3 block scales are applied with HMUL2 after reconstruction (Hopper tensor cores have no
+//     block scaling); cvt.rn.f16x2.e4m3x2 turns two scale bytes into an f16x2. The fp32 global
+//     scales and the 2^14 go into the closing multiplies (score_mul, out_mul);
+//   - the last, partial stage of a sequence is compiled separately and masked (scores -inf, V
+//     halves zeroed, so stale or uninitialized page bytes past the end cannot inject NaN);
+//   - q is read as bf16 and rounded to fp16 into shared memory by the kernel itself (no preparation
+//     launch);
+//   - split-KV: each split writes a normalized partial O and (m, l) in base 2; MergeKernel combines
+//     them and writes the output and the base-2 log-sum-exp. With one split the CTA writes both
+//     itself (one launch).
 //
 // Register / shared-memory word layouts (K word (lane t, word i), rows g / g+8 loaded separately):
-//   A = (dims 32i+2t, +1) = R0 of k-step 2i, B = (32i+2t+8, +9) = R2 of k-step 2i, C = (32i+16+2t, +1) = R0 of
-//   k-step 2i+1, D = (32i+24+2t, +1) = R2 of k-step 2i+1.
+//   A = (dims 32i+2t, +1) = R0 of k-step 2i, B = (32i+2t+8, +9) = R2 of k-step 2i,
+//   C = (32i+16+2t, +1) = R0 of k-step 2i+1, D = (32i+24+2t, +1) = R2 of k-step 2i+1.
 //   K scales per 256-token stage (2 KB): [wg 2][sub 2][warp 4][g 8][k 4][(grp 2k: row g, row g+8),
 //   (grp 2k+1: row g, row g+8)].
-//   V word [wg][kh][mt][warp][lane][kk] with A = R0 (dim g; tokens 2t, 2t+1), B = R1 (dim g+8; same),
-//   C = R2 (dim g; tokens 2t+8, 2t+9), D = R3 (dim g+8; same).
-//   V scales per stage (2 KB): [wg 2][kh 2][mt 2][warp 4][t 4][kk 4][j 2][e 2], token 128wg + 16(4kh+kk) + 2t +
-//   8j + e, group 4mt + warp.
-//   A 64-token page holds one quarter of a stage per kv head: K codes 4096 | K scales 512 | V codes 4096 |
-//   V scales 512 = 9216 bytes, in exactly the order the quarter has in shared memory (one bulk copy per page).
+//   V word [wg][kh][mt][warp][lane][kk] with A = R0 (dim g; tokens 2t, 2t+1), B = R1 (dim g+8;
+//   same), C = R2 (dim g; tokens 2t+8, 2t+9), D = R3 (dim g+8; same).
+//   V scales per stage (2 KB): [wg 2][kh 2][mt 2][warp 4][t 4][kk 4][j 2][e 2], token
+//   128wg + 16(4kh+kk) + 2t + 8j + e, group 4mt + warp.
+//   A 64-token page holds one quarter of a stage per kv head: K codes 4096 | K scales 512 |
+//   V codes 4096 | V scales 512 = 9216 bytes, in exactly the order the quarter has in shared memory
+//   (one bulk copy per page).
 #pragma once
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -71,27 +77,27 @@ namespace sm90_nvfp4_decode {
 
 constexpr int kHeadDim = 128;
 constexpr int kPageSize = 64;
-constexpr int kRowBytes = 64;                       // K codes per token
-constexpr int kStage = 256;                         // tokens per pipeline stage (four pages)
-constexpr int kHalf = 128;                          // tokens per compute warpgroup and stage
+constexpr int kRowBytes = 64;  // K codes per token
+constexpr int kStage = 256;    // tokens per pipeline stage (four pages)
+constexpr int kHalf = 128;     // tokens per compute warpgroup and stage
 constexpr int kComputeWarps = 8;
-constexpr int kThreads = kComputeWarps * 32 + 32;   // + one producer warp
-constexpr int kQRows = 8;                           // wgmma N: query heads per kv head, zero-padded
-constexpr int kNumStages = 2;                       // shared-memory stages
-constexpr int kCodeBytes = kStage * kRowBytes;      // 16 KB of K (or V) codes per stage
-constexpr int kScaleBytes = kStage * 8;             // 2 KB of K (or V) E4M3 scales per stage
-constexpr int kPageCodeBytes = kCodeBytes / 4;      // 4096
-constexpr int kPageScaleBytes = kScaleBytes / 4;    // 512
+constexpr int kThreads = kComputeWarps * 32 + 32;  // + one producer warp
+constexpr int kQRows = 8;                          // wgmma N: query heads per kv head, zero-padded
+constexpr int kNumStages = 2;                      // shared-memory stages
+constexpr int kCodeBytes = kStage * kRowBytes;     // 16 KB of K (or V) codes per stage
+constexpr int kScaleBytes = kStage * 8;            // 2 KB of K (or V) E4M3 scales per stage
+constexpr int kPageCodeBytes = kCodeBytes / 4;     // 4096
+constexpr int kPageScaleBytes = kScaleBytes / 4;   // 512
 constexpr int kPageBytes = 2 * (kPageCodeBytes + kPageScaleBytes);  // 9216 per (page, kv head)
-// P is scaled by 2^kPShift before the FP16 round: with a dominant attention sink most p are ~1e-4 and would fall
-// into FP16 subnormals. l and O scale together, so O / l and the split merge are unchanged; the merge removes it
-// from the log-sum-exp.
+// P is scaled by 2^kPShift before the FP16 round: with a dominant attention sink most p are ~1e-4
+// and would fall into FP16 subnormals. l and O scale together, so O / l and the split merge are
+// unchanged; the merge removes it from the log-sum-exp.
 constexpr float kPShift = 10.f;
 
 template <int G>
 constexpr size_t DecodeSmemBytes() {
-  return 2 * kNumStages * (kCodeBytes + kScaleBytes) + kQRows * kHeadDim * 2 + 2 * kQRows * kHalf * 2 +
-         2 * (16 * G) * 4 + 2 * kNumStages * 8;
+  return 2 * kNumStages * (kCodeBytes + kScaleBytes) + kQRows * kHeadDim * 2 +
+         2 * kQRows * kHalf * 2 + 2 * (16 * G) * 4 + 2 * kNumStages * 8;
 }
 
 __device__ __forceinline__ uint32_t fA(uint32_t w) { return w & 0x8E008E00u; }
@@ -105,7 +111,9 @@ __device__ __forceinline__ uint32_t fD(uint32_t w) {
 
 __device__ __forceinline__ uint32_t e4m3x2_f16x2(uint32_t lo16) {
   uint32_t r;
-  asm("{\n .reg .b16 x;\n cvt.u16.u32 x, %1;\n cvt.rn.f16x2.e4m3x2 %0, x;\n}" : "=r"(r) : "r"(lo16));
+  asm("{\n .reg .b16 x;\n cvt.u16.u32 x, %1;\n cvt.rn.f16x2.e4m3x2 %0, x;\n}"
+      : "=r"(r)
+      : "r"(lo16));
   return r;
 }
 __device__ __forceinline__ uint32_t hmul2(uint32_t a, uint32_t b) {
@@ -113,43 +121,48 @@ __device__ __forceinline__ uint32_t hmul2(uint32_t a, uint32_t b) {
   asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b));
   return r;
 }
-// a * (s.lo, s.lo) and a * (s.hi, s.hi), written with mov.b32 {x, x} so ptxas can use HMUL2's .H0_H0 / .H1_H1
-// operand selectors instead of a separate PRMT.
+// a * (s.lo, s.lo) and a * (s.hi, s.hi), written with mov.b32 {x, x} so ptxas can use HMUL2's
+// .H0_H0 / .H1_H1 operand selectors instead of a separate PRMT.
 __device__ __forceinline__ uint32_t hmul2_lo(uint32_t a, uint32_t s) {
   uint32_t r;
-  asm("{\n .reg .b16 l, h;\n .reg .b32 t;\n mov.b32 {l, h}, %2;\n mov.b32 t, {l, l};\n mul.rn.f16x2 %0, %1, t;\n}"
+  asm("{\n .reg .b16 l, h;\n .reg .b32 t;\n mov.b32 {l, h}, %2;\n mov.b32 t, {l, l};\n "
+      "mul.rn.f16x2 %0, %1, t;\n}"
       : "=r"(r)
       : "r"(a), "r"(s));
   return r;
 }
 __device__ __forceinline__ uint32_t hmul2_hi(uint32_t a, uint32_t s) {
   uint32_t r;
-  asm("{\n .reg .b16 l, h;\n .reg .b32 t;\n mov.b32 {l, h}, %2;\n mov.b32 t, {h, h};\n mul.rn.f16x2 %0, %1, t;\n}"
+  asm("{\n .reg .b16 l, h;\n .reg .b32 t;\n mov.b32 {l, h}, %2;\n mov.b32 t, {h, h};\n "
+      "mul.rn.f16x2 %0, %1, t;\n}"
       : "=r"(r)
       : "r"(a), "r"(s));
   return r;
 }
 
-// pages (num_pages, num_kv_heads, kPageBytes) uint8; block_table (batch, max_pages) int32 (64-token pages);
-// seq_lens (batch) int32 >= 1; q (batch, num_kv_heads * G, 128) bf16, read directly (rounded to fp16 into the
-// kernel's zero-padded 8-row layout in shared memory, no separate preparation launch).
-// With splits > 1: out_o (batch, num_kv_heads, splits, G, 128) fp32, normalized per split; out_ml (..., G, 2) =
-// (base-2 max, sum); splits with no tokens write O = 0, l = 0, m = -inf; Sm90Nvfp4MergeKernel finishes.
-// With splits == 1 the CTA writes the final bf16 output (batch, num_kv_heads * G, 128) and, if lse is not null,
-// the base-2 log-sum-exp itself (one launch in total).
+// pages (num_pages, num_kv_heads, kPageBytes) uint8; block_table (batch, max_pages) int32 (64-token
+// pages); seq_lens (batch) int32 >= 1; q (batch, num_kv_heads * G, 128) bf16, read directly
+// (rounded to fp16 into the kernel's zero-padded 8-row layout in shared memory, no separate
+// preparation launch). With splits > 1: out_o (batch, num_kv_heads, splits, G, 128) fp32,
+// normalized per split; out_ml (..., G, 2) = (base-2 max, sum); splits with no tokens write O = 0,
+// l = 0, m = -inf; Sm90Nvfp4MergeKernel finishes. With splits == 1 the CTA writes the final bf16
+// output (batch, num_kv_heads * G, 128) and, if lse is not null, the base-2 log-sum-exp itself (one
+// launch in total).
 template <int G>
 __global__ void __launch_bounds__(kThreads, 2)
     Sm90Nvfp4PagedDecodeKernel(const __nv_bfloat16* __restrict__ q, float* __restrict__ out_o,
                                float* __restrict__ out_ml, __nv_bfloat16* __restrict__ out,
-                               float* __restrict__ lse, int num_kv_heads, float score_mul, float out_mul,
-                               const uint8_t* __restrict__ pages, const int* __restrict__ block_table,
+                               float* __restrict__ lse, int num_kv_heads, float score_mul,
+                               float out_mul, const uint8_t* __restrict__ pages,
+                               const int* __restrict__ block_table,
                                const int* __restrict__ seq_lens, int max_pages) {
   static_assert(G == 4 || G == 8, "G must be 4 or 8");
   constexpr int NST = kNumStages, D = kHeadDim, NPAD = kQRows, HALF = kHalf, STAGE = kStage;
   constexpr int ROW_BYTES = kRowBytes, SCQ = kPageScaleBytes, PAGE_BYTES = kPageBytes;
   constexpr int NCWARPS = kComputeWarps, NTHREADS = kThreads;
   extern __shared__ __align__(128) uint8_t smem[];
-  uint8_t* s_k = smem;  // NST * 4 pages, page-major: page j of slot s at s_k + (4 s + j) * PAGE_BYTES
+  // NST * 4 pages, page-major: page j of slot s at s_k + (4 s + j) * PAGE_BYTES
+  uint8_t* s_k = smem;
   __half* s_q = reinterpret_cast<__half*>(smem + 2 * NST * (kCodeBytes + kScaleBytes));
   __half* s_p = s_q + NPAD * D;
   float* s_wmax = reinterpret_cast<float*>(s_p + 2 * NPAD * HALF);
@@ -174,7 +187,8 @@ __global__ void __launch_bounds__(kThreads, 2)
     return;
   }
 
-  // q rows of this kv head (query heads bh * G + n), bf16 -> fp16 (round to nearest), rows G..7 zero
+  // q rows of this kv head (query heads bh * G + n), bf16 -> fp16 (round to nearest); rows G..7
+  // are zero
   for (int i = tid; i < NPAD * D; i += NTHREADS) {
     const int n = i / D, dim = i % D;
     s_q[(dim / 8) * 64 + n * 8 + dim % 8] =
@@ -203,7 +217,8 @@ __global__ void __launch_bounds__(kThreads, 2)
       for (int it = 0; it < niter; ++it) {
         const int s = it % NST;
         mbar_wait_sleep(&empty[s], ((it / NST) & 1) ^ 1);
-        const int pg0 = (g0 + it) * 4, nvalid = min(4, (len - pg0 * kPageSize + kPageSize - 1) / kPageSize);
+        const int pg0 = (g0 + it) * 4,
+                  nvalid = min(4, (len - pg0 * kPageSize + kPageSize - 1) / kPageSize);
         int ids[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) ids[j] = nxt[j];
@@ -216,8 +231,8 @@ __global__ void __launch_bounds__(kThreads, 2)
         }
         mbar_expect_tx(&full[s], nvalid * PAGE_BYTES);
         for (int j = 0; j < nvalid; ++j)
-          bulk_g2s(s_k + (s * 4 + j) * PAGE_BYTES, pages + ((size_t)ids[j] * num_kv_heads + h) * PAGE_BYTES,
-                   PAGE_BYTES, &full[s]);
+          bulk_g2s(s_k + (s * 4 + j) * PAGE_BYTES,
+                   pages + ((size_t)ids[j] * num_kv_heads + h) * PAGE_BYTES, PAGE_BYTES, &full[s]);
       }
     }
     return;
@@ -226,19 +241,20 @@ __global__ void __launch_bounds__(kThreads, 2)
   // ---- compute warpgroups
   const int wg = warp / 4, wi = warp % 4, g = lane / 4, t = lane % 4, hp = t & 1;
   const bool hi = t >= 2;
-  constexpr int NR = G == 8 ? 2 : 1;      // token rows per lane in the softmax (g and g + 8 when G = 8)
+  constexpr int NR = G == 8 ? 2 : 1;  // token rows per lane in the softmax (g and g + 8 when G = 8)
   const int hb = G == 8 ? 2 * t : 2 * hp;  // this lane's two query heads: hb, hb + 1
-  constexpr int RED0 = G == 8 ? 4 : 2;    // first xor offset of the over-token reductions
+  constexpr int RED0 = G == 8 ? 4 : 2;     // first xor offset of the over-token reductions
   const uint64_t desc_q = make_desc(smem_u32(s_q));
   __half* Pw = s_p + wg * NPAD * HALF;
   const uint64_t desc_p = make_desc(smem_u32(Pw));
   float ma = -INFINITY, mb = -INFINITY, la = 0.f, lb = 0.f;
   float O[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
 
-  // Loop control on niter / len (read from global memory) goes through warp votes, which ptxas knows are uniform.
+  // Loop control on niter / len (read from global memory) goes through warp votes, which ptxas
+  // knows are uniform.
   auto uni = [](bool c) { return __all_sync(0xffffffffu, c); };
-  // The last, partial stage (tail) runs once after the loop, so the hot loop holds exactly the NST full-stage
-  // bodies without masking code.
+  // The last, partial stage (tail) runs once after the loop, so the hot loop holds exactly the NST
+  // full-stage bodies without masking code.
   const bool has_tail = uni((g0 + niter) * STAGE > len);
   const int nfull = niter - (has_tail ? 1 : 0);
 
@@ -250,7 +266,8 @@ __global__ void __launch_bounds__(kThreads, 2)
     // ---- S^T = K q^T
     float sc[2][NR][2];
     float dq[2][4];
-    // one subtile's scores from its accumulator (G = 4: lanes t = 2, 3 take row + 8 from lane t - 2)
+    // one subtile's scores from its accumulator (G = 4: lanes t = 2, 3 take row + 8 from
+    // lane t - 2)
     auto qk_scores = [&](int sub) {
 #pragma unroll
       for (int i = 0; i < 4; ++i) fence_operand(dq[sub][i]);
@@ -278,7 +295,8 @@ __global__ void __launch_bounds__(kThreads, 2)
 #pragma unroll
     for (int sub = 0; sub < 2; ++sub) {
       uint32_t A[8][4];
-      // rows r0, r0 + 8 of the warpgroup's half lie in page 2 wg + sub of the slot, at row (r0 % 64)
+      // rows r0, r0 + 8 of the warpgroup's half lie in page 2 wg + sub of the slot, at row
+      // r0 % 64
       const uint8_t* pg = s_k + (s * 4 + wg * 2 + sub) * PAGE_BYTES;
       const uint8_t* krow = pg + (wi * 16 + g) * ROW_BYTES;
       const uint4 w0 = *reinterpret_cast<const uint4*>(krow + t * 16);
@@ -358,11 +376,12 @@ __global__ void __launch_bounds__(kThreads, 2)
 #pragma unroll
     for (int kh = 0; kh < 2; ++kh) {
       uint32_t A[4][2][4];
-      const uint8_t* vpg = s_k + (s * 4 + wg * 2 + kh) * PAGE_BYTES;  // V block (wg, kh) is page 2 wg + kh
+      // V block (wg, kh) is page 2 wg + kh of the slot
+      const uint8_t* vpg = s_k + (s * 4 + wg * 2 + kh) * PAGE_BYTES;
 #pragma unroll
       for (int mt = 0; mt < 2; ++mt) {
-        const uint4 w =
-            *reinterpret_cast<const uint4*>(vpg + kPageCodeBytes + SCQ + (((mt * 4 + wi) * 32 + lane) * 16));
+        const uint4 w = *reinterpret_cast<const uint4*>(vpg + kPageCodeBytes + SCQ +
+                                                        (((mt * 4 + wi) * 32 + lane) * 16));
         const uint4 vs = *reinterpret_cast<const uint4*>(vpg + 2 * kPageCodeBytes + SCQ +
                                                          (((mt * 4 + wi) * 4 + t) * 16));
         const uint32_t x[4] = {w.x, w.y, w.z, w.w}, sv[4] = {vs.x, vs.y, vs.z, vs.w};
@@ -374,10 +393,12 @@ __global__ void __launch_bounds__(kThreads, 2)
           A[kk][mt][1] = hmul2(fB(x[kk]), sA);
           A[kk][mt][2] = hmul2(fC(x[kk]), sB);
           A[kk][mt][3] = hmul2(fD(x[kk]), sB);
-          if constexpr (tail) {  // zero the halves of tokens past the end (their page bytes may be stale or NaN)
+          // tail: zero the halves of tokens past the end (their page bytes may be stale or NaN)
+          if constexpr (tail) {
             const int tb = tbase + wg * HALF + 16 * (4 * kh + kk) + 2 * t;
             const uint32_t m01 = (tb < len ? 0x0000FFFFu : 0u) | (tb + 1 < len ? 0xFFFF0000u : 0u);
-            const uint32_t m23 = (tb + 8 < len ? 0x0000FFFFu : 0u) | (tb + 9 < len ? 0xFFFF0000u : 0u);
+            const uint32_t m23 =
+                (tb + 8 < len ? 0x0000FFFFu : 0u) | (tb + 9 < len ? 0xFFFF0000u : 0u);
             A[kk][mt][0] &= m01, A[kk][mt][1] &= m01, A[kk][mt][2] &= m23, A[kk][mt][3] &= m23;
           }
         }
@@ -386,7 +407,8 @@ __global__ void __launch_bounds__(kThreads, 2)
 #pragma unroll
       for (int kk = 0; kk < 4; ++kk)
 #pragma unroll
-        for (int mt = 0; mt < 2; ++mt) mma_rs(Os[mt], A[kk][mt], desc_p + 16 * (4 * kh + kk), (kh | kk) != 0);
+        for (int mt = 0; mt < 2; ++mt)
+          mma_rs(Os[mt], A[kk][mt], desc_p + 16 * (4 * kh + kk), (kh | kk) != 0);
       wg_commit();
       wg_wait<0>();
     }
@@ -401,8 +423,8 @@ __global__ void __launch_bounds__(kThreads, 2)
     if (lane == 0) mbar_arrive(&empty[s]);
   };
 
-  // The stage loop is unrolled by NST so the stage index s is a compile-time constant (shared-memory addresses
-  // become a per-thread base plus an immediate).
+  // The stage loop is unrolled by NST so the stage index s is a compile-time constant
+  // (shared-memory addresses become a per-thread base plus an immediate).
   for (int it0 = 0; !uni(it0 >= nfull); it0 += NST) {
     const uint32_t ph = (it0 / NST) & 1;
 #pragma unroll
@@ -462,8 +484,8 @@ __global__ void __launch_bounds__(kThreads, 2)
         for (int j = 0; j < 2; ++j) {
           o[(2 * t + j) * D + dim] =
               __float2bfloat16((w0[j] * O[mt][j] + w1[j] * mrg[mt * 4 + j]) * out_mul / Lt[j]);
-          o[(2 * t + j) * D + dim + 8] =
-              __float2bfloat16((w0[j] * O[mt][2 + j] + w1[j] * mrg[mt * 4 + 2 + j]) * out_mul / Lt[j]);
+          o[(2 * t + j) * D + dim + 8] = __float2bfloat16(
+              (w0[j] * O[mt][2 + j] + w1[j] * mrg[mt * 4 + 2 + j]) * out_mul / Lt[j]);
         }
       }
       if (lse != nullptr && wi == 0 && g == 0) {
@@ -479,7 +501,8 @@ __global__ void __launch_bounds__(kThreads, 2)
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
         o[(2 * t + j) * D + dim] = (w0[j] * O[mt][j] + w1[j] * mrg[mt * 4 + j]) * out_mul / Lt[j];
-        o[(2 * t + j) * D + dim + 8] = (w0[j] * O[mt][2 + j] + w1[j] * mrg[mt * 4 + 2 + j]) * out_mul / Lt[j];
+        o[(2 * t + j) * D + dim + 8] =
+            (w0[j] * O[mt][2 + j] + w1[j] * mrg[mt * 4 + 2 + j]) * out_mul / Lt[j];
       }
     }
     if (wi == 0 && g == 0) {
@@ -489,12 +512,14 @@ __global__ void __launch_bounds__(kThreads, 2)
   }
 }
 
-// Split-KV merge: out_o / out_ml of the decode kernel -> out (batch, num_kv_heads * G, 128) bf16 and, if lse is
-// not null, lse (batch, num_kv_heads * G) fp32 in base 2 (FlashInfer's convention: log2 of the sum of
-// 2^(sm_scale * log2(e) * q.k)). One 128-thread block per (request, kv head, query head); thread = dim.
+// Split-KV merge: out_o / out_ml of the decode kernel -> out (batch, num_kv_heads * G, 128) bf16
+// and, if lse is not null, lse (batch, num_kv_heads * G) fp32 in base 2 (FlashInfer's convention:
+// log2 of the sum of 2^(sm_scale * log2(e) * q.k)). One 128-thread block per (request, kv head,
+// query head); thread = dim.
 __global__ void __launch_bounds__(kHeadDim)
-    Sm90Nvfp4MergeKernel(const float* __restrict__ o, const float* __restrict__ ml, __nv_bfloat16* __restrict__ out,
-                         float* __restrict__ lse, int splits, int G) {
+    Sm90Nvfp4MergeKernel(const float* __restrict__ o, const float* __restrict__ ml,
+                         __nv_bfloat16* __restrict__ out, float* __restrict__ lse, int splits,
+                         int G) {
   const int head = blockIdx.x % G, bh = blockIdx.x / G, d = threadIdx.x;
   const float* m = ml + ((size_t)bh * splits * G + head) * 2;  // split i at m[i * G * 2]
   float mx = -INFINITY;
@@ -529,7 +554,8 @@ template <int G>
 inline cudaError_t LaunchSm90Nvfp4PagedDecode(const Sm90Nvfp4DecodeParams& p, cudaStream_t stream) {
   constexpr size_t smem = DecodeSmemBytes<G>();
   auto kernel = Sm90Nvfp4PagedDecodeKernel<G>;
-  // The shared-memory opt-in is a per-device function attribute: set it once per device, not at every launch.
+  // The shared-memory opt-in is a per-device function attribute: set it once per device, not at
+  // every launch.
   constexpr int kMaxDevices = 64;
   static bool configured[kMaxDevices] = {};
   int device = 0;
@@ -541,9 +567,9 @@ inline cudaError_t LaunchSm90Nvfp4PagedDecode(const Sm90Nvfp4DecodeParams& p, cu
     if (device < kMaxDevices) configured[device] = true;
   }
   dim3 grid(p.num_splits, p.num_kv_heads, p.batch);
-  kernel<<<grid, kThreads, smem, stream>>>(p.q, p.o_partial, p.ml_partial, p.out, p.lse, p.num_kv_heads,
-                                           p.score_mul, p.out_mul, p.pages, p.block_table, p.seq_lens,
-                                           p.max_pages);
+  kernel<<<grid, kThreads, smem, stream>>>(p.q, p.o_partial, p.ml_partial, p.out, p.lse,
+                                           p.num_kv_heads, p.score_mul, p.out_mul, p.pages,
+                                           p.block_table, p.seq_lens, p.max_pages);
   return cudaGetLastError();
 }
 
@@ -552,11 +578,11 @@ inline cudaError_t Sm90Nvfp4PagedDecode(const Sm90Nvfp4DecodeParams& p, cudaStre
   if (p.group_size != 4 && p.group_size != 8) return cudaErrorInvalidValue;
   const int bh = p.batch * p.num_kv_heads;
   if (bh == 0) return cudaSuccess;
-  cudaError_t err =
-      p.group_size == 8 ? LaunchSm90Nvfp4PagedDecode<8>(p, stream) : LaunchSm90Nvfp4PagedDecode<4>(p, stream);
+  cudaError_t err = p.group_size == 8 ? LaunchSm90Nvfp4PagedDecode<8>(p, stream)
+                                      : LaunchSm90Nvfp4PagedDecode<4>(p, stream);
   if (err != cudaSuccess || p.num_splits == 1) return err;
-  Sm90Nvfp4MergeKernel<<<bh * p.group_size, kHeadDim, 0, stream>>>(p.o_partial, p.ml_partial, p.out, p.lse,
-                                                                    p.num_splits, p.group_size);
+  Sm90Nvfp4MergeKernel<<<bh * p.group_size, kHeadDim, 0, stream>>>(
+      p.o_partial, p.ml_partial, p.out, p.lse, p.num_splits, p.group_size);
   return cudaGetLastError();
 }
 

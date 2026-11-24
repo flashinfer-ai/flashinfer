@@ -38,11 +38,23 @@ def main():
     pages_per_req = [(n + page - 1) // page for n in lens]
     num_pages = sum(pages_per_req)
     # codes and E4M3 scale bytes per (page, kv head, offset), packed into the page layout at the end
-    codes = [torch.zeros(num_pages, num_kv_heads, page, head_dim, dtype=torch.uint8, device=dev) for _ in range(2)]
-    sfs = [torch.zeros(num_pages, num_kv_heads, page, head_dim // 16, dtype=torch.uint8, device=dev) for _ in range(2)]
+    codes = [
+        torch.zeros(
+            num_pages, num_kv_heads, page, head_dim, dtype=torch.uint8, device=dev
+        )
+        for _ in range(2)
+    ]
+    sfs = [
+        torch.zeros(
+            num_pages, num_kv_heads, page, head_dim // 16, dtype=torch.uint8, device=dev
+        )
+        for _ in range(2)
+    ]
     # global decode scales: amax / (448 * 6), fixed per layer in a real deployment
     k_scale = v_scale = 5.0 / 2688
-    block_tables = torch.zeros(len(lens), max(pages_per_req), dtype=torch.int32, device=dev)
+    block_tables = torch.zeros(
+        len(lens), max(pages_per_req), dtype=torch.int32, device=dev
+    )
 
     keys, values, first = [], [], 0
     for b, n in enumerate(lens):
@@ -58,11 +70,14 @@ def main():
         keys.append(k)
         values.append(v)
 
-    kv_cache = layout.pack_pages(codes[0], sfs[0], codes[1], sfs[1])  # uint8 [num_pages, num_kv_heads, 9216]
+    # uint8 [num_pages, num_kv_heads, 9216]
+    kv_cache = layout.pack_pages(codes[0], sfs[0], codes[1], sfs[1])
 
     q = torch.randn(len(lens), num_qo_heads, head_dim, device=dev, dtype=torch.bfloat16)
     seq_lens = torch.tensor(lens, dtype=torch.int32, device=dev)
-    out = sm90_nvfp4_batch_decode_with_kv_cache(q, kv_cache, None, block_tables, seq_lens, k_scale, v_scale)
+    out = sm90_nvfp4_batch_decode_with_kv_cache(
+        q, kv_cache, None, block_tables, seq_lens, k_scale, v_scale
+    )
 
     g = num_qo_heads // num_kv_heads
     for b in range(len(lens)):
@@ -70,8 +85,12 @@ def main():
         v = values[b].float().repeat_interleave(g, 1)
         s = torch.einsum("hd,nhd->hn", q[b].float(), k) / math.sqrt(head_dim)
         ref = torch.einsum("hn,nhd->hd", torch.softmax(s, -1), v)
-        cos = torch.nn.functional.cosine_similarity(out[b].float().flatten(), ref.flatten(), dim=0)
-        print(f"request {b}: {lens[b]} tokens, cosine similarity to BF16 attention {cos.item():.4f}")
+        cos = torch.nn.functional.cosine_similarity(
+            out[b].float().flatten(), ref.flatten(), dim=0
+        )
+        print(
+            f"request {b}: {lens[b]} tokens, cosine similarity to BF16 attention {cos.item():.4f}"
+        )
 
 
 if __name__ == "__main__":
