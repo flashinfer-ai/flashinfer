@@ -16,10 +16,12 @@ limitations under the License.
 Host-side checks of the specialized backend of ``allreduce_fusion`` (no GPU): the
 allowlist, the static creation envelope, the guard order, the factory's backend selection,
 the buffer check of the fallback, the creation votes (two simulated ranks) and the
-dispatch path with a stand-in launcher (omitted outputs, misaligned views). The GPU tests
-are in ``tests/comm/test_trtllm_allreduce_fusion.py``.
+dispatch path with a stand-in launcher (omitted outputs, misaligned views), and the cleanup
+of the GPU tests' rank launcher. The GPU tests are in
+``tests/comm/test_trtllm_allreduce_fusion.py``.
 """
 
+import multiprocessing as mp
 import threading
 from types import SimpleNamespace
 
@@ -28,6 +30,7 @@ import torch
 
 import flashinfer.comm as comm
 from flashinfer.comm import _allreduce_fusion_ws2_specialized as ws2
+from tests.comm.test_helpers.rank_launch import launch_ranks
 
 _HIDDEN = 6144
 # The workspace vLLM creates for this hidden size (64 MiB of bf16 per rank).
@@ -771,3 +774,46 @@ def test_ws2_specialized_buffer_check_translates_use_oneshot():
     assert ws.is_buffer_size_sufficient(tp, n, h, dt)
     assert recording.args == (tp, n, h, dt)
     ws.destroy()
+
+
+def test_launch_ranks_stops_started_ranks_when_a_start_fails(monkeypatch):
+    """When starting a later rank fails, the ranks already started are terminated and
+    joined, and the original error fails the test."""
+    events = []
+
+    class _Proc:
+        def __init__(self, target, args, name):
+            self.name = name
+            self.alive = False
+            self.exitcode = None
+
+        def start(self):
+            if self.name == "rank1":
+                raise OSError("injected start failure")
+            self.alive = True
+            events.append(("start", self.name))
+
+        def is_alive(self):
+            return self.alive
+
+        def terminate(self):
+            self.alive = False
+            self.exitcode = -15
+            events.append(("terminate", self.name))
+
+        def kill(self):
+            events.append(("kill", self.name))
+
+        def join(self, timeout=None):
+            events.append(("join", self.name))
+
+    monkeypatch.setattr(
+        mp, "get_context", lambda method: SimpleNamespace(Process=_Proc)
+    )
+    with pytest.raises(OSError, match="injected start failure"):
+        launch_ranks(lambda *args: None, lambda rank, port: (rank, port))
+    assert events == [
+        ("start", "rank0"),
+        ("terminate", "rank0"),
+        ("join", "rank0"),
+    ]
