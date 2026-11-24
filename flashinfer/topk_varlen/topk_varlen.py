@@ -1759,8 +1759,11 @@ def top_k_varlen(
         batch grows. Only ``gvr_2`` uses it; the other backends rank every row
         in full. A request whose ``seq_lens`` entry exceeds the bound breaks
         this contract: ``gvr_2`` still returns distinct indices of its rows'
-        own columns (or ``-1``) and never reads past the bound or the buffer,
-        but which indices is unspecified. A positive ``int``.
+        own columns (or ``-1``) and never reads past the logits buffer, but
+        which indices is unspecified. In decode mode its reads also stay
+        within the bound; in windowed mode the bound only selects the engine,
+        and a row's reads follow its own window, which can extend past the
+        bound. A positive ``int``.
     absolute_indices : bool, optional
         Windowed (prefill) mode only: write each hit as its column of
         ``logits`` (``window-local index + row_starts[r]``) instead of the
