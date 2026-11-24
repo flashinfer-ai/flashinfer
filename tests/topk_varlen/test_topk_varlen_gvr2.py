@@ -2025,9 +2025,11 @@ def test_gvr2_inf_scores_every_family(
     columns). The live length stays below the envelope and the columns past it
     are poisoned, so an out-of-row read fails the value check. A tuple of live
     lengths gives ragged rows (rows of n <= top_k: identity + -1 tail). Hinted
-    launches pass top_k distinct in-row columns per row (random, so they hold
-    +inf, -inf and finite scores as the pattern does). The family is checked
-    after the values, so a wrong value fails as such."""
+    launches pass top_k random in-row columns per row (so they hold +inf, -inf
+    and finite scores as the pattern does), distinct in every row of at least
+    top_k columns; a shorter row repeats columns, which is harmless because
+    such a row takes the identity path and reads no hints. The family is
+    checked after the values, so a wrong value fails as such."""
     seed = rows * 7 + width + top_k + _INF_PATTERNS.index(pattern)
     gen = torch.Generator(device=_DEV).manual_seed(seed)
     ragged = isinstance(n_valid, tuple)
