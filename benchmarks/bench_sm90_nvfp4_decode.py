@@ -82,8 +82,6 @@ def bench_nvfp4(b, s, splits_list, cupti):
 
         run()
         res[sp] = _time(run, cupti)
-    del cache, ws
-    torch.cuda.empty_cache()
     return res
 
 
@@ -105,8 +103,6 @@ def bench_xqa(b, s, page, xqa_ws, cupti):
 
     run()
     r = _time(run, cupti)
-    del kp, vp
-    torch.cuda.empty_cache()
     return r
 
 
@@ -151,8 +147,6 @@ def bench_fa2(b, s, fmt, page, tensor_cores, fa2_ws, cupti):
 
     run()
     r = _time(run, cupti)
-    del kc, vc, w
-    torch.cuda.empty_cache()
     return r
 
 
@@ -213,6 +207,7 @@ def main():
             flush=True,
         )
         detail.append((b, s, r4, r8, fa2))
+        torch.cuda.empty_cache()  # the caches of this shape went out of scope with the bench_* calls
     print("\ndetail (graph ms / cupti kernel ms):")
     for b, s, r4, r8, fa2 in detail:
         print(f"  {b}x{s} nvfp4 " + " ".join(f"sp{k}={v[0]:.4f}/{v[1]:.4f}" for k, v in r4.items()))
