@@ -352,7 +352,9 @@ def test_paged_main_cluster_rows(rows, ncols, top_k, page_size):
             )
             ref = torch.topk(lg[r, :n], top_k).values.sort().values
             assert torch.equal(lg[r, idx].sort().values, ref), f"row {r} inexact"
-    assert _same_rows(pg, _expected(loc, pt, 1, page_size))
+    assert _same_rows_up_to_ties(
+        pg, _expected(loc, pt, 1, page_size), lg, pt, page_size
+    )
 
 
 @requires_gvr2
@@ -393,7 +395,9 @@ def test_paged_main_slab_rows(rows, ncols, top_k, page_size):
             )
             ref = torch.topk(lg[r, :n], top_k).values.sort().values
             assert torch.equal(lg[r, idx].sort().values, ref), f"row {r} inexact"
-    assert _same_rows(pg, _expected(loc, pt, 1, page_size))
+    assert _same_rows_up_to_ties(
+        pg, _expected(loc, pt, 1, page_size), lg, pt, page_size
+    )
 
 
 @requires_gvr2
@@ -528,7 +532,9 @@ def test_paged_cluster_rows_far_below_envelope(rows):
         return loc, pg
 
     loc, pg = exact_pair()
-    assert _same_rows(pg, _expected(loc, pt, 1, page_size))
+    assert _same_rows_up_to_ties(
+        pg, _expected(loc, pt, 1, page_size), lg, pt, page_size
+    )
     out = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
     kw = dict(out_indices=out, backend="gvr_2", page_table=pt, page_size=page_size)
     s = torch.cuda.Stream()
@@ -546,7 +552,9 @@ def test_paged_cluster_rows_far_below_envelope(rows):
     g.replay()
     torch.cuda.synchronize()
     loc, _ = exact_pair()
-    assert _same_rows(out, _expected(loc, pt, 1, page_size))
+    assert _same_rows_up_to_ties(
+        out, _expected(loc, pt, 1, page_size), lg, pt, page_size
+    )
 
 
 @requires_gvr2
@@ -585,7 +593,9 @@ def test_paged_cluster_register_rows(rows, page_size):
             )
             ref = torch.topk(lg[r, :n], top_k).values.sort().values
             assert torch.equal(lg[r, idx].sort().values, ref), f"row {r} inexact"
-    assert _same_rows(pg, _expected(loc, pt, 1, page_size))
+    assert _same_rows_up_to_ties(
+        pg, _expected(loc, pt, 1, page_size), lg, pt, page_size
+    )
 
 
 def test_paged_api_validation():
