@@ -45,9 +45,21 @@ def _paged_mixed_qmul_fmha(
     D: tl.constexpr,
     M: tl.constexpr,
     N: tl.constexpr,
+    COMPACT_ROWS: tl.constexpr = 0,
+    SEARCH_STEPS: tl.constexpr = 0,
 ):
     tile, kv_head, req = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    if COMPACT_ROWS:
+        # Row r starts at r + floor(qo_indptr[r] * GROUP / M). One extra
+        # slot per row covers tile rounding without a separate prefix scan.
+        for i in tl.static_range(SEARCH_STEPS):
+            probe = req + (1 << (SEARCH_STEPS - 1 - i))
+            off = tl.load(INDPTR + probe, probe < COMPACT_ROWS, 0).to(tl.int64)
+            fits = probe + off * GROUP // M <= tile
+            req = tl.where((probe < COMPACT_ROWS) & fits, probe, req)
     start = tl.load(INDPTR + req)
+    if COMPACT_ROWS:
+        tile = (tile - req - start.to(tl.int64) * GROUP // M).to(tl.int32)
     qlen = tl.load(INDPTR + req + 1) - start
     if tile * M >= qlen * GROUP:
         return
@@ -107,13 +119,22 @@ def _paged_mixed_qmul_fmha(
     )
 
 
+def _compact_context_grid(batch, qlen, tokens, group):
+    size = batch + tokens * group // TILE_M
+    if (
+        8 <= batch <= 64
+        and qlen > 1
+        and size * 4 <= batch * triton.cdiv(qlen * group, TILE_M)
+    ):
+        return size
+    return 0
+
+
 def run(q, k, v, sf, table, seq_lens, qo_indptr, max_q_len, out, qk_scale, v_scale):
     import torch
 
-    if not q.is_cuda or torch.cuda.get_device_capability(q.device) not in (
-        (10, 0),
-        (10, 3),
-    ):
+    capability = torch.cuda.get_device_capability(q.device) if q.is_cuda else None
+    if capability not in ((10, 0), (10, 3)):
         raise NotImplementedError(
             "packed QMUL requires SM100a or SM103a and ptxas >= 13.4"
         )
@@ -162,7 +183,7 @@ def run(q, k, v, sf, table, seq_lens, qo_indptr, max_q_len, out, qk_scale, v_sca
         raise ValueError(
             "nonempty queries require a positive launch bound and page table"
         )
-    if max_q_len == 1 and table.shape[0] >= 8:
+    if max_q_len == 1 and (table.shape[0] >= 8 or (hkv == 1 and q.shape[1] == 8)):
         from . import mixed_kv_bulk_decode
 
         if mixed_kv_bulk_decode.supported(q, k, v, sf, table):
@@ -191,10 +212,24 @@ def run(q, k, v, sf, table, seq_lens, qo_indptr, max_q_len, out, qk_scale, v_sca
     # The dtype views preserve storage offsets and physical page/row strides.
     v16 = v.view(torch.uint16)
     group = q.shape[1] // hkv
+    batch = table.shape[0]
+    compact = 0
+    if (
+        capability == (10, 3)
+        and hkv == 1
+        and group == 8
+        and d == 128
+        and page_size == 64
+        and 32 < table.shape[1] <= 168
+    ):
+        compact = _compact_context_grid(batch, max_q_len, q.shape[0], group)
+    grid = (
+        (compact, hkv, 1)
+        if compact
+        else (triton.cdiv(max_q_len * group, TILE_M), hkv, batch)
+    )
     with torch.cuda.device(q.device):
-        _paged_mixed_qmul_fmha[
-            (triton.cdiv(max_q_len * group, TILE_M), hkv, table.shape[0])
-        ](
+        _paged_mixed_qmul_fmha[grid](
             q,
             k,
             v16,
@@ -216,6 +251,8 @@ def run(q, k, v, sf, table, seq_lens, qo_indptr, max_q_len, out, qk_scale, v_sca
             d,
             TILE_M,
             TILE_N,
+            batch if compact else 0,
+            (batch - 1).bit_length() if compact else 0,
             num_warps=4,
             num_stages=1,
             ptx_version=94,

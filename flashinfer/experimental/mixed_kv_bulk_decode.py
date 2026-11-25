@@ -84,12 +84,12 @@ def supported(q, k, v, sf, table):
     b, width = table.shape
     return (
         torch.cuda.get_device_capability(q.device) == (10, 3)
-        and 8 <= b <= 64
+        and 1 <= b <= 64
         and 32 < width <= 1024
         and k.shape[2:] == (64, 128)
         and q.shape[2] == 128
         and (
-            (k.shape[1] in (2, 8) and q.shape[1] == 4 * k.shape[1])
+            (b >= 8 and k.shape[1] in (2, 8) and q.shape[1] == 4 * k.shape[1])
             or (k.shape[1] == 1 and q.shape[1] == 8 and width <= 168)
         )
         and table.stride(1) == 1
@@ -112,6 +112,8 @@ def supported(q, k, v, sf, table):
 def _kv_splits(batch, kv_heads, table_width):
     streams = batch * kv_heads
     if kv_heads == 1:
+        if batch < 8:
+            return 32 if batch == 1 else 16
         # Give the single-head grid enough independent KV partitions to fill an SM103.
         return max(2, 128 // triton.next_power_of_2(batch))
     if table_width > 256:

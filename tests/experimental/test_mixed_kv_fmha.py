@@ -41,6 +41,48 @@ def _writer_scale_layout(logical):
     )
 
 
+def test_compact_context_graph(monkeypatch):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires SM103a compact context")
+    from flashinfer.experimental import mixed_kv_fmha as kernel
+
+    torch.manual_seed(43)
+    dev, fp8 = "cuda", torch.float8_e4m3fn
+    b, nq = 12, 128
+    q = torch.randn(nq, 8, 128, device=dev).to(fp8)
+    k = torch.randn(11, 1, 64, 128, device=dev).to(fp8)
+    v = torch.randint(256, (11, 1, 64, 64), device=dev, dtype=torch.uint8)
+    logical = (torch.rand(11, 1, 64, 8, device=dev) + 0.25).to(fp8)
+    sf = _writer_scale_layout(logical)
+    table = torch.randint(11, (b, 40), device=dev, dtype=torch.int32)
+    lens = torch.full((b,), 173, device=dev, dtype=torch.int32)
+    ptr = torch.zeros(b + 1, device=dev, dtype=torch.int32)
+    out = torch.empty_like(q, dtype=torch.bfloat16)
+    assert kernel._compact_context_grid(b, nq, nq, 8)
+    args = (q, k, v, sf, table, lens, ptr, nq, out, 0.085, 0.75)
+    ptr[1:] = nq
+    kernel.run(*args)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        kernel.run(*args)
+    for sizes in (
+        [1, 5, 0, 7, 0, 0, 115, 0, 0, 0, 0, 0],
+        [0, 0, 9, 0, 0, 0, 1, 0, 110, 0, 0, 8],
+    ):
+        torch.cumsum(torch.tensor(sizes, device=dev, dtype=ptr.dtype), 0, out=ptr[1:])
+        table.copy_(table.roll(2, 0))
+        out.fill_(float("nan"))
+        graph.replay()
+        compact = out.clone()
+        out.fill_(float("nan"))
+        with monkeypatch.context() as m:
+            m.setattr(kernel, "_compact_context_grid", lambda *args: 0)
+            kernel.run(*args)
+        assert torch.equal(compact, out)
+        ref = _reference(q, k, v, logical, table, lens, ptr, 0.085, 0.75)
+        assert (compact.float() - ref).norm() / ref.norm() < 0.055
+
+
 @pytest.mark.parametrize("poison", ["key", "value_scale"])
 @pytest.mark.parametrize("kv_heads", [1, 2])
 def test_bulk_decode_partial_page_graph(poison, kv_heads):
@@ -211,6 +253,14 @@ def test_ragged_attention_and_graph_replay(d, group):
         (160, 64, 2),
         (625, 16, 8),
         (625, 8, 2),
+        (168, 1, 1),
+        (168, 2, 1),
+        (40, 3, 1),
+        (168, 4, 1),
+        (33, 5, 1),
+        (168, 6, 1),
+        (168, 7, 1),
+        (169, 1, 1),
         (168, 16, 1),
         (168, 64, 1),
     ],
@@ -252,6 +302,12 @@ def test_short_decode_graph(layout, width, batch, hk):
             ([0, 66, 1, width * 64 - 39], [0, 0, 1, 2, 3]),
         ]
     )
+    if batch in (2, 3):
+        from itertools import accumulate
+
+        states = []
+        for l in ([65, 0, 33][:batch], [0, 98, 1][:batch]):
+            states.append((l, list(accumulate((n > 0 for n in l), initial=0))))
     if batch > 4:
         pad = batch - 4
         (l0, p0), (l1, p1) = states
@@ -265,7 +321,8 @@ def test_short_decode_graph(layout, width, batch, hk):
         from flashinfer.experimental.mixed_kv_bulk_decode import supported
 
         assert supported(q, k, v, sf, table) == (
-            (layout == "HND" or hk == 1) and batch >= 8 and width > 32
+            (hk == 1 and 32 < width <= 168)
+            or (layout == "HND" and batch >= 8 and width > 32)
         )
     lens = torch.tensor(lengths, device=dev, dtype=torch.int32)
     ptr = torch.tensor(offsets, device=dev, dtype=torch.int32)
