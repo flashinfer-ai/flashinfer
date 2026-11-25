@@ -36,8 +36,8 @@ class ThrowawayTopK:
         self.pdl = bool(pdl)
         if phase != 'prefill':
             raise ValueError('this backend implements prefill')
-        if top_k not in (512, 1024, 2048):
-            raise ValueError('top_k must be 512, 1024, or 2048')
+        if top_k not in (512, 1024, 2048, 4096, 8192, 16384):
+            raise ValueError('top_k must be 512, 1024, 2048, 4096, 8192, or 16384')
         if logits_dtype not in (torch.float16, torch.bfloat16, torch.float32):
             raise ValueError('unsupported logits dtype')
         self.qkv_dtype = ('mxfp8' if q_scale is not None else 'fp8') if q.dtype == torch.float8_e4m3fn else 'mxfp4'

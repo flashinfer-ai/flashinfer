@@ -31,7 +31,7 @@ class ThrowawayTopK:
                  top_k=2048,logits_dtype=torch.float32,phase='prefill',capacity=None,_filter_config=None,model_config=None, pdl=True, math_mode='relu_strict', out=None, _score_ends=None, compression_ratio=None, _validate_numerics=True):
         self.pdl = bool(pdl)
         if phase != 'prefill':raise ValueError('only prefill is supported')
-        if top_k not in (512,1024,2048):raise ValueError('top_k must be 512/1024/2048')
+        if top_k not in (512,1024,2048,4096,8192,16384):raise ValueError('top_k must be 512/1024/2048/4096/8192/16384')
         if logits_dtype not in (torch.float16,torch.bfloat16,torch.float32):raise ValueError('unsupported logits dtype')
         if q.dtype not in (torch.float8_e4m3fn,torch.int8,torch.uint8):raise ValueError('Q must be E4M3 or packed MXFP4 bytes')
         self.qkv_dtype=('mxfp8' if q_scale is not None else 'fp8') if q.dtype==torch.float8_e4m3fn else 'mxfp4'

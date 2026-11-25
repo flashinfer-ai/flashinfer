@@ -770,7 +770,7 @@ class _FullGVR:
                 top_k,
                 next_n=1,
                 compress_ratio=1,
-                backend="gvr_2",
+                backend="gvr_2" if top_k <= 2048 else "auto",
                 return_values=False,
                 out_indices=output,
                 workspace=workspace,
@@ -819,7 +819,7 @@ class _DenseGVR:
                 top_k,
                 next_n=1,
                 compress_ratio=1,
-                backend="gvr_2",
+                backend="gvr_2" if top_k <= 2048 else "auto",
                 return_values=False,
                 out_indices=self.output,
                 workspace=workspace,
@@ -1525,7 +1525,12 @@ def main() -> None:
         help="Measure selective before the Full anchor for a drift-control rerun.",
     )
     parser.add_argument("--batch-size", type=int, default=1)
-    parser.add_argument("--top-k", type=int, choices=(512, 1024, 2048), default=512)
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        choices=(512, 1024, 2048, 4096, 8192, 16384),
+        default=512,
+    )
     parser.add_argument("--compression-ratio", type=int, choices=(1, 4), default=1)
     parser.add_argument("--full-query-tile", type=int)
     parser.add_argument("--kv", type=int, nargs="*", default=ROWS)
