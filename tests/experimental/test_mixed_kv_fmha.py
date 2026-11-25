@@ -42,7 +42,8 @@ def _writer_scale_layout(logical):
 
 
 @pytest.mark.parametrize("poison", ["key", "value_scale"])
-def test_bulk_decode_partial_page_graph(poison):
+@pytest.mark.parametrize("kv_heads", [1, 2])
+def test_bulk_decode_partial_page_graph(poison, kv_heads):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
         pytest.skip("requires SM103a bulk decode")
     from flashinfer.attention.mixed_kv import paged_fp8_k_nvfp4_v_fmha
@@ -52,9 +53,9 @@ def test_bulk_decode_partial_page_graph(poison):
     lens = torch.zeros(8, device=dev, dtype=torch.int32)
     ptr = torch.ones(9, device=dev, dtype=torch.int32)
     ptr[0] = 0
-    k = torch.zeros(3, 2, 64, 128, device=dev, dtype=fp8)
-    v = torch.full((3, 2, 64, 64), 0x22, device=dev, dtype=torch.uint8)
-    sf = torch.ones(3, 2, 64, 8, device=dev, dtype=fp8)
+    k = torch.zeros(3, kv_heads, 64, 128, device=dev, dtype=fp8)
+    v = torch.full((3, kv_heads, 64, 64), 0x22, device=dev, dtype=torch.uint8)
+    sf = torch.ones(3, kv_heads, 64, 8, device=dev, dtype=fp8)
     q = torch.ones(1, 8, 128, device=dev, dtype=fp8)
     out = torch.empty_like(q, dtype=torch.bfloat16)
 
@@ -210,6 +211,8 @@ def test_ragged_attention_and_graph_replay(d, group):
         (160, 64, 2),
         (625, 16, 8),
         (625, 8, 2),
+        (168, 16, 1),
+        (168, 64, 1),
     ],
 )
 def test_short_decode_graph(layout, width, batch, hk):
@@ -257,12 +260,12 @@ def test_short_decode_graph(layout, width, batch, hk):
             ([0] * pad + l1, [0] * pad + p1),
         ]
     lengths, offsets = states[0]
-    q = torch.randn((offsets[-1], 4 * hk, 128), device=dev).to(fp8)
+    q = torch.randn((offsets[-1], 8 if hk == 1 else 4 * hk, 128), device=dev).to(fp8)
     if torch.cuda.get_device_capability() == (10, 3):
         from flashinfer.experimental.mixed_kv_bulk_decode import supported
 
         assert supported(q, k, v, sf, table) == (
-            layout == "HND" and batch >= 8 and width > 32
+            (layout == "HND" or hk == 1) and batch >= 8 and width > 32
         )
     lens = torch.tensor(lengths, device=dev, dtype=torch.int32)
     ptr = torch.tensor(offsets, device=dev, dtype=torch.int32)

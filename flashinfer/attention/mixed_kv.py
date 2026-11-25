@@ -32,7 +32,8 @@ def paged_fp8_k_nvfp4_v_fmha(
     On SM103a, the H128/P64 HND decoder can bulk-copy packed V and scales
     into shared memory before FP8 MMA (CuTe DSL with CUDA 13 support).
     This schedule is limited to 8-64 requests, 33-1024 page-table columns,
-    and 8/2 or 32/8 query/KV heads. Ragged Q/O packing and optional FP32
+    and 8/2 or 32/8 query/KV heads. The 8/1 schedule covers up to 168
+    page-table columns. Ragged Q/O packing and optional FP32
     split reduction use graph-capturable scratch. Other shapes keep the
     Triton implementations; their split decoder uses
     `4 * tokens * Hq * splits * (D + 2)` bytes for FP32 partials.
