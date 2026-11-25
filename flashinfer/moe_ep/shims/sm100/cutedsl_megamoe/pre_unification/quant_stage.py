@@ -387,44 +387,7 @@ def _int32_routing_stager_class(
                 topk_weights_output,
             )
 
-    if not fuse_eplb:
-        return NormalScaleMxDataPreprocess
-
-    class EplbMxDataPreprocess(NormalScaleMxDataPreprocess):
-        @cute.jit
-        def __call__(
-            self,
-            activation_bf16,
-            topk_idx,
-            topk_weights,
-            routing_tables,
-            activation_quant,
-            activation_sf,
-            topk_idx_output,
-            topk_weights_output,
-            cuda_stream,
-        ):
-            scale_layout = cute.make_layout(
-                (activation_sf.shape[0], (self.sf_vec, activation_sf.shape[1])),
-                stride=(activation_sf.stride[0], (0, activation_sf.stride[1])),
-            )
-            self.mxfp8_quant_and_process_impl(
-                activation_bf16,
-                topk_idx,
-                topk_weights,
-                routing_tables,
-                activation_quant,
-                cute.make_tensor(activation_sf.iterator, scale_layout),
-                topk_idx_output,
-                topk_weights_output,
-            ).launch(
-                grid=[activation_bf16.shape[0], 1, 1],
-                block=[self._threads_per_cta, 1, 1],
-                stream=cuda_stream,
-                min_blocks_per_mp=1,
-            )
-
-    return EplbMxDataPreprocess
+    return NormalScaleMxDataPreprocess
 
 
 def _to_cute(tensor: torch.Tensor, assumed_align: int = 16):
@@ -535,14 +498,17 @@ def fused_quant_stage(
         raise ValueError(
             f"quant_type must be one of {_QUANT_TYPES}, got {quant_type!r}"
         )
+    is_nvfp4 = quant_type == "nvfp4"
     if eplb_tables is not None and (
-        quant_type != "mxfp8_e4m3"
-        or not mxfp8_normal_scales
+        not (is_nvfp4 or (quant_type == "mxfp8_e4m3" and mxfp8_normal_scales))
         or num_experts is not None
         or batch_invariant
         or topk_idx_out.dtype != torch.int32
     ):
-        raise ValueError("EPLB fusion requires trusted normal-scale E4M3 routing")
+        raise ValueError(
+            "EPLB fusion requires int32 routes and trusted NVFP4 or "
+            "normal-scale MXFP8 staging"
+        )
     if batch_invariant:
         if batch_invariant_quant_kind is not None and (
             batch_invariant_quant_kind not in ("mxfp8_e4m3", "mxfp8_e5m2")
@@ -565,7 +531,6 @@ def fused_quant_stage(
         if quant_type == "mxfp8_e5m2" and batch_invariant_quant_kind is None:
             raise ValueError("batch_invariant E5M2 requires its MXFP8 numerical recipe")
     normal_scales = mxfp8_normal_scales or quant_type == "mxfp4"
-    is_nvfp4 = quant_type == "nvfp4"
     if is_nvfp4 and mxfp8_normal_scales:
         raise ValueError("mxfp8_normal_scales is only supported for MXFP8")
     if is_nvfp4 and norm_const is None:
@@ -621,7 +586,7 @@ def fused_quant_stage(
             f"for hidden={hidden}, {quant_type}."
         )
 
-    # Rubin uses int32 route storage; the original workspace uses int64.
+    # Current workspaces use int32 routes, while legacy ones use int64.
     # A compiled stager is specialized on these tensor types and layouts.
     tensor_signature = tuple(
         (t.dtype, t.device, tuple(t.stride()))

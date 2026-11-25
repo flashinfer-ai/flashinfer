@@ -820,8 +820,10 @@ def _assert_collective_reference(actual, expected, kind):
 @pytest.mark.gpu_2
 @pytest.mark.arch_rubin
 @pytest.mark.parametrize("family", ["inference", "genphase"])
-@pytest.mark.parametrize("eplb", [False, True])
-def test_transformed_expert_updates_in_captured_graph(family, eplb, monkeypatch):
+@pytest.mark.parametrize(
+    "kind,eplb", [("mxfp4_mxfp8", False), ("mxfp4_mxfp8", True), ("nvfp4", True)]
+)
+def test_transformed_expert_updates_in_captured_graph(kind, family, eplb, monkeypatch):
     """Replicate experts into physical slots and update their captured weights."""
     import torch.distributed as dist
 
@@ -847,7 +849,6 @@ def test_transformed_expert_updates_in_captured_graph(family, eplb, monkeypatch)
         monkeypatch.setitem(globals(), name, value)
     bootstrap = BootstrapConfig(rank=rank, world_size=world)
     ensure_moe_ep_cuda_device(bootstrap)
-    kind = "mxfp4_mxfp8"
     cfg = _megakernel_config(
         kind,
         kernel_variant=family,
@@ -927,12 +928,16 @@ def test_transformed_expert_updates_in_captured_graph(family, eplb, monkeypatch)
                     rows, dtype=torch.int32, device="cuda"
                 ),
             )
-            with monkeypatch.context() as env:
-                env.setenv("FLASHINFER_MEGA_FUSED_STAGE", "0")
-                with pytest.raises(
-                    MoEEpConfigError, match="requires fixed SM107 fused"
-                ):
-                    layer.forward(t, eplb_routing=eplb_routing)
+            for flag, value in (
+                ("FLASHINFER_MEGA_FUSED_STAGE", "0"),
+                ("FLASHINFER_SM107_MEGA_CHECK_ROUTES", "1"),
+            ):
+                with monkeypatch.context() as env:
+                    env.setenv(flag, value)
+                    with pytest.raises(
+                        MoEEpConfigError, match="requires fixed SM107 fused"
+                    ):
+                        layer.forward(t, eplb_routing=eplb_routing)
         layer.warmup(t, eplb_routing=eplb_routing)
         dist.barrier()
         graph = torch.cuda.CUDAGraph()

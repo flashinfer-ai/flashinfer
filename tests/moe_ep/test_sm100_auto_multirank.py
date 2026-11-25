@@ -12,6 +12,7 @@ from flashinfer import autotune_v2, moe_ep
 from flashinfer.autotune_cache import MeasurementPolicy, autotune_v2_reload
 from flashinfer.autotuner import AutoTuner
 from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
+from flashinfer.moe_ep.core.validation.common import MoEEpConfigError
 from flashinfer.moe_ep.modes.mega_layer import MoEEpMegaLayer
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import sources as pkg
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import (
@@ -21,27 +22,24 @@ from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import (
 )
 
 
-def config(kind, variant, **options):
+def config(kind, variant, *, knobs="auto", **options):
     common = dict(
         intermediate_size=256,
         top_k=3,
-        knobs="auto",
+        knobs=knobs,
         finalize_mode=moe_ep.FinalizeMode.DEFAULT,
         **options,
     )
     if kind == "nvfp4":
         return moe_ep.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
-            kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl", **common
+            kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl",
+            kernel_variant=variant,
+            **common,
         )
-    if kind == "mxfp4_mxfp8":
+    if kind == "mxfp4_mxfp8" and variant == "inference":
         return moe_ep.Sm100_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig(**common)
     return moe_ep.Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig(
-        kind=kind,
-        kernel_variant=variant,
-        kernel_name="sm100_mxfp8_mxfp8_bf16_cutedsl"
-        if variant == "inference"
-        else "sm100_mxfp8_mxfp8_bf16_cutedsl",
-        **common,
+        kind=kind, kernel_variant=variant, **common
     )
 
 
@@ -68,6 +66,130 @@ def blackwell_bootstrap(request):
     yield dataclasses.replace(bootstrap, auto_bootstrap=False)
     if not request.session.testsfailed:
         moe_ep.finalize_moe_ep_runtime(runtime)
+
+
+@pytest.mark.arch_blackwell
+@pytest.mark.gpu_2
+@pytest.mark.parametrize("kind", ["mxfp4_mxfp8", "nvfp4"])
+@pytest.mark.parametrize("variant", ["inference", "genphase"])
+def test_eplb_capture(kind, variant, blackwell_bootstrap, monkeypatch):
+    bootstrap = blackwell_bootstrap
+    rank, world = bootstrap.rank, bootstrap.world_size
+    if world < 2:
+        pytest.skip("requires torchrun with at least two ranks")
+
+    monkeypatch.setenv("FLASHINFER_MEGA_FUSED_STAGE", "1")
+    monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
+    hidden, intermediate, local_experts, topk = 512, 256, 16, 3
+    rows = 0 if variant == "inference" and rank == 0 else 17
+    experts = local_experts * world
+    logical_experts = experts // 2
+    fleet = moe_ep.FleetParams(
+        num_experts=experts, max_tokens_per_rank=32, token_hidden_size=hidden
+    )
+    cfg = config(
+        kind,
+        variant,
+        knobs=None,
+        **({"input_norm_const": 1.5} if kind == "nvfp4" else {}),
+    )
+    rng = torch.Generator(device="cuda").manual_seed(317 + rank)
+    weights = moe_ep.MoEWeightPack(
+        (
+            torch.randn(
+                local_experts, 2 * intermediate, hidden, device="cuda", generator=rng
+            )
+            / hidden**0.5
+        ).bfloat16(),
+        (
+            torch.randn(
+                local_experts, hidden, intermediate, device="cuda", generator=rng
+            )
+            / intermediate**0.5
+        ).bfloat16(),
+    )
+    x = torch.randn(rows, hidden, device="cuda", generator=rng).bfloat16()
+    ids = torch.arange(rows * topk, device="cuda").reshape(rows, topk) % logical_experts
+    ids[:, -1] = -1
+    scores = torch.full((rows, topk), 0.5, device="cuda")
+    scores[:, -1] = float("nan")
+    tensors = moe_ep.MoEEpTensors(x, ids, scores)
+    physical_ids = ids.clone()
+    physical = dataclasses.replace(tensors, topk_ids=physical_ids)
+    base = torch.arange(logical_experts, device="cuda", dtype=torch.int32)
+    routing = moe_ep.EplbRouting(
+        logical_to_physical_map=torch.stack((base, base), dim=1),
+        logical_replica_count=torch.ones_like(base),
+        expert_load=torch.zeros(experts, device="cuda", dtype=torch.int32),
+        should_record=torch.tensor(False, device="cuda"),
+        num_unpadded_tokens=torch.tensor(rows, device="cuda", dtype=torch.int32),
+    )
+
+    layer = MoEEpMegaLayer(bootstrap, fleet, weights, moe_ep.MegaConfig(megakernel=cfg))
+    graph = None
+    try:
+        with monkeypatch.context() as env:
+            env.setenv("FLASHINFER_MEGA_FUSED_STAGE", "0")
+            with pytest.raises(
+                MoEEpConfigError, match="requires fixed Blackwell fused"
+            ):
+                layer.forward(tensors, eplb_routing=routing)
+        layer.warmup(physical)
+        layer.warmup(tensors, eplb_routing=routing)
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = layer.forward(tensors, eplb_routing=routing)
+
+        def check_replay(live):
+            routing.expert_load.zero_()
+            graph.replay()
+            ws = layer._workspace
+            ids_match = torch.equal(ws.topk_idx[:rows], physical_ids)
+            tail_masked = (ws.topk_idx[rows:] == -1).all()
+            masked_scores_zero = (ws.topk_weights[:rows, -1] == 0).all()
+            load = torch.bincount(
+                physical_ids[:live, :-1].flatten(), minlength=experts
+            ).to(torch.int32)
+            physical_output = layer.forward(physical)
+            checks = (
+                ids_match
+                and tail_masked.item()
+                and masked_scores_zero.item()
+                and torch.equal(routing.expert_load, load)
+                and torch.allclose(output, physical_output, atol=1e-3, rtol=1e-2)
+            )
+            failed = torch.tensor(not checks, dtype=torch.int32, device="cuda")
+            dist.all_reduce(failed, op=dist.ReduceOp.MAX)
+            assert not failed.item(), (
+                ids_match,
+                tail_masked.item(),
+                masked_scores_zero.item(),
+                routing.expert_load,
+                load,
+            )
+
+        check_replay(0)
+        before = output.clone()
+        transformed = layer.get_transformed_weights()
+        updated = layer._kernel.preprocess_weights(
+            dataclasses.replace(weights, w2=weights.w2 * 0.5), fleet
+        )
+        for dst, src in zip(transformed[1], updated[1], strict=True):
+            dst.view(torch.uint8).copy_(src.view(torch.uint8))
+        routing.logical_to_physical_map[:, 0].copy_(base + logical_experts)
+        routing.logical_replica_count.fill_(2)
+        physical_ids[::2, :-1].add_(logical_experts)
+        live = max(0, rows - 3)
+        routing.should_record.fill_(True)
+        routing.num_unpadded_tokens.fill_(live)
+        check_replay(live)
+        if rows:
+            assert not torch.equal(output, before)
+    finally:
+        if graph is not None:
+            graph.reset()
+        layer.destroy()
 
 
 @pytest.mark.arch_blackwell

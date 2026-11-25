@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import math
 from typing import TYPE_CHECKING
 
 import torch
@@ -26,6 +27,8 @@ from .genphase_config import GenphaseConfigMixin
 from .common.activation_batch_invariant import batch_invariant_numerical_metadata
 
 if TYPE_CHECKING:
+    from .....config import FleetParams
+    from .....tensors import EplbRouting, MoEEpTensors
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import (
         Sm100BlockScaledMoeConfig,
     )
@@ -599,7 +602,75 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
                     f"{name} requires one FP32 value per local NVFP4 expert."
                 )
 
-    def stage_inputs(self, t, workspace, *, quantize_input):
+    def validate_eplb_routing(
+        self,
+        t: MoEEpTensors,
+        fleet_params: FleetParams,
+        eplb_routing: EplbRouting,
+        *,
+        quantize_input: bool,
+    ) -> None:
+        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
+            fused_quant_stage_supported,
+        )
+
+        kind = self._kind()
+        if (
+            not quantize_input
+            or kind not in ("mxfp4_mxfp8", "nvfp4")
+            or self._config.knobs == "auto"
+            or self._config.batch_invariant
+            or not self._staging()._use_fused_stage()
+        ):
+            raise MoEEpConfigError(
+                "EPLB routing requires fixed Blackwell fused NVFP4 or MXFP8 "
+                "input staging with batch invariance disabled"
+            )
+        if kind == "nvfp4" and (
+            not math.isfinite(self._config.input_norm_const)
+            or self._config.input_norm_const <= 0
+        ):
+            raise MoEEpConfigError(
+                "NVFP4 EPLB staging requires a finite positive input_norm_const"
+            )
+        x, ids, scores = t.hidden_states, t.topk_ids, t.topk_weights
+        if (
+            x.ndim != 2
+            or not x.is_cuda
+            or x.dtype != torch.bfloat16
+            or not x.is_contiguous()
+            or x.shape[1] != fleet_params.token_hidden_size
+            or not fused_quant_stage_supported(x, quant_type=kind)
+            or ids.shape != (x.shape[0], self._config.top_k)
+            or scores.shape != ids.shape
+            or ids.shape[1] > 128
+            or ids.dtype not in (torch.int32, torch.int64)
+            or scores.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+            or any(
+                value.device != x.device
+                or not value.is_contiguous()
+                or value.data_ptr() % 16
+                for value in (ids, scores)
+            )
+        ):
+            raise MoEEpConfigError(
+                "Blackwell EPLB requires the fused BF16 activation and routing layout"
+            )
+        if (
+            eplb_routing.expert_load.numel() != fleet_params.num_experts
+            or eplb_routing.expert_load.device != x.device
+        ):
+            raise MoEEpConfigError(
+                "EPLB routing requires one load counter per physical expert "
+                "on the input CUDA device"
+            )
+
+    def stage_inputs_with_eplb(
+        self, t: MoEEpTensors, workspace, eplb_routing: EplbRouting
+    ) -> None:
+        self.stage_inputs(t, workspace, quantize_input=True, eplb_routing=eplb_routing)
+
+    def stage_inputs(self, t, workspace, *, quantize_input, eplb_routing=None):
         """Stage quantized activations, mask padded routes and refresh live scales."""
         n = t.hidden_states.shape[0]
         cfg = workspace.config
@@ -625,6 +696,8 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
                     ),
                 )
             )
+            if eplb_routing is not None:
+                kwargs["eplb_tables"] = eplb_routing._tensors()
             # The shared stager rounds scale columns to four; the native
             # workspace keeps a wider row stride for its TMA alignment.
             self._staging().stage_mega_moe_inputs(

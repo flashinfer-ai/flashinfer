@@ -6,6 +6,7 @@ CUDA and CuTe DSL imports are deferred until the backend is used.
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -41,7 +42,7 @@ from .weights import (
 )
 
 if TYPE_CHECKING:
-    from ......tensors import MoEEpTensors
+    from ......tensors import EplbRouting, MoEEpTensors
     from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.block_scaled import (
         Sm107BlockScaledSymmBuffer,
     )
@@ -354,8 +355,49 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
             )
         return values
 
+    def validate_eplb_routing(
+        self,
+        t: MoEEpTensors,
+        fleet_params: FleetParams,
+        eplb_routing: EplbRouting,
+        *,
+        quantize_input: bool,
+    ) -> None:
+        if (
+            not quantize_input
+            or self._kernel_config.knobs == "auto"
+            or self._kernel_config.batch_invariant
+            or os.environ.get("FLASHINFER_MEGA_FUSED_STAGE", "1") == "0"
+            or os.environ.get("FLASHINFER_SM107_MEGA_CHECK_ROUTES", "0") != "0"
+        ):
+            raise MoEEpConfigError(
+                "EPLB routing requires fixed SM107 fused NVFP4 input staging with "
+                "batch invariance and route checks disabled"
+            )
+        if (
+            eplb_routing.expert_load.numel() != fleet_params.num_experts
+            or eplb_routing.expert_load.device != t.hidden_states.device
+        ):
+            raise MoEEpConfigError(
+                "EPLB routing requires one load counter per physical expert "
+                "on the input CUDA device"
+            )
+
+    def stage_inputs_with_eplb(
+        self,
+        t: MoEEpTensors,
+        workspace: Any,
+        eplb_routing: EplbRouting,
+    ) -> None:
+        self.stage_inputs(t, workspace, quantize_input=True, eplb_routing=eplb_routing)
+
     def stage_inputs(
-        self, t: "MoEEpTensors", workspace: Any, *, quantize_input: bool
+        self,
+        t: MoEEpTensors,
+        workspace: Any,
+        *,
+        quantize_input: bool,
+        eplb_routing: EplbRouting | None = None,
     ) -> None:
         """Stage NVFP4 inputs, fusing eligible route checks with quantization."""
         stage_shared_inputs(t, workspace, quantize_input=quantize_input)
@@ -375,6 +417,9 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
                 batch_invariant=self._kernel_config.batch_invariant,
                 num_experts=workspace.config.num_total_experts,
                 workspace=workspace,
+                eplb_tables=eplb_routing._tensors()
+                if eplb_routing is not None
+                else None,
             )
             workspace.note_staged_tokens(staged)
             return

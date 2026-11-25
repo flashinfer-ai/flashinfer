@@ -796,10 +796,12 @@ class MoEEpMegaLayer(nn.Module):
         until the next launch reuses the pooled physical workspace.
 
         Pass ``eplb_routing`` to interpret ``t.topk_ids`` as logical expert IDs.
-        This requires a fixed SM107 MXFP8-activation, MXFP4-weight backend,
-        fused BF16 input staging, and disabled route-value checks. Warm up
-        with the same routing mode before capture. Keep the routing buffers
-        alive until graph retirement.
+        Supported CuTeDSL backends on SM100, SM103, and SM107 use MXFP4
+        weights with MXFP8 activations or NVFP4 weights and activations.
+        Use fixed knobs and fused BF16 input staging with batch invariance
+        disabled. On SM107, disable route-value checks. Warm up with the same
+        routing mode before capture and keep the buffers alive until graph
+        retirement.
         """
         if self._kernel.supports_unfinalized_output:
             raise MoEEpConfigError("finalize_mode=NONE requires forward_unfinalized()")

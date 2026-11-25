@@ -952,13 +952,14 @@ The raw megakernel config must be wrapped in `MegaConfig` — `MoEEpLayer` route
 `MegaConfig` → `MoEEpMegaLayer` → `create_mega_kernel(cfg)`, which looks up
 `cfg.kernel_name` in `_MEGA_KERNEL_REGISTRY`.
 
-## Logical routes for Rubin MegaMoE
+## Logical routes for block-scaled MegaMoE
 
-For the fixed SM107 MXFP8-activation, MXFP4-weight backend, pass
-`EplbRouting` as `eplb_routing` to `warmup()` and `forward()` to map logical
-top-k IDs during fused BF16 input staging. Keep route-value checks and batch
-invariance disabled for this mode. Warm up with recording disabled if those
-calls should leave expert loads alone.
+On SM100, SM103, and SM107, pass `EplbRouting` as `eplb_routing` to
+`warmup()` and `forward()` to map logical top-k IDs during fused BF16
+input staging. This is available for native MXFP4 weights with MXFP8
+activations and NVFP4 weights with NVFP4 activations. Use fixed knobs
+and disable batch invariance. On SM107, disable route-value checks.
+Set the recording flag to false during warmup to leave expert loads alone.
 
 The caller owns the replica tables and load counters. Keep their allocations
 alive across graph replay. Copy weights into their prepared physical slots

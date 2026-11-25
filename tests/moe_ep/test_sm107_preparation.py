@@ -27,11 +27,22 @@ def _buffers(capacity, hidden, topk, dtype):
     )
 
 
-def test_mxfp8_eplb_staging_masks_invalid_slots(monkeypatch):
+@pytest.mark.parametrize("kind", ["mxfp4_mxfp8", "nvfp4"])
+def test_eplb_staging_masks_invalid_slots(monkeypatch, kind):
     from flashinfer.moe_ep import EplbRouting
-    from flashinfer.moe_ep.backends.mega.kernel.sm107.mxfp8_mxfp8_bf16_cutedsl.staging import (
-        stage_mega_moe_inputs,
-    )
+
+    if kind == "nvfp4":
+        from flashinfer.moe_ep.backends.mega.kernel.sm107.nvfp4_nvfp4_bf16_cutedsl.staging import (
+            stage_mega_moe_inputs,
+        )
+
+        options = {"input_norm_const": 0.7}
+    else:
+        from flashinfer.moe_ep.backends.mega.kernel.sm107.mxfp8_mxfp8_bf16_cutedsl.staging import (
+            stage_mega_moe_inputs,
+        )
+
+        options = {"kind": kind}
 
     monkeypatch.setenv("FLASHINFER_MEGA_FUSED_STAGE", "1")
     monkeypatch.setenv("FLASHINFER_SM107_MEGA_CHECK_ROUTES", "0")
@@ -74,25 +85,32 @@ def test_mxfp8_eplb_staging_masks_invalid_slots(monkeypatch):
     )
 
     def buffers():
-        return (
-            torch.empty((capacity, hidden), device="cuda", dtype=torch.float8_e4m3fn),
-            torch.empty(
-                (capacity, hidden // 32), device="cuda", dtype=torch.float8_e8m0fnu
-            ),
-            torch.full((capacity, topk), 5, device="cuda", dtype=torch.int32),
-            torch.empty((capacity, topk), device="cuda", dtype=torch.float32),
-        )
+        if kind == "nvfp4":
+            result = _buffers(capacity, hidden, topk, torch.int32)
+        else:
+            result = (
+                torch.empty(
+                    (capacity, hidden), device="cuda", dtype=torch.float8_e4m3fn
+                ),
+                torch.empty(
+                    (capacity, hidden // 32), device="cuda", dtype=torch.float8_e8m0fnu
+                ),
+                torch.empty((capacity, topk), device="cuda", dtype=torch.int32),
+                torch.empty((capacity, topk), device="cuda", dtype=torch.float32),
+            )
+        result[2].fill_(5)
+        return result
 
     expected = buffers()
     actual = buffers()
-    stage_mega_moe_inputs(activations, weights, physical, *expected, kind="mxfp4_mxfp8")
+    stage_mega_moe_inputs(activations, weights, physical, *expected, **options)
     stage_mega_moe_inputs(
         activations,
         weights,
         logical,
         *actual,
-        kind="mxfp4_mxfp8",
         eplb_tables=routing._tensors(),
+        **options,
     )
     assert torch.equal(actual[2], expected[2])
     for actual_tensor, expected_tensor in zip(actual, expected, strict=True):
@@ -118,8 +136,8 @@ def test_mxfp8_eplb_staging_masks_invalid_slots(monkeypatch):
             weights,
             logical,
             *actual,
-            kind="mxfp4_mxfp8",
             eplb_tables=tables._tensors(),
+            **options,
         )
         assert (actual[2][:rows] == expert).all()
         assert routing.expert_load.tolist() == [

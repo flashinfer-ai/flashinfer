@@ -113,7 +113,7 @@ class DataPreprocess:
         activation_bf16: cute.Tensor,  # (token, hidden)
         topk_idx: cute.Tensor,  # (token, topk)
         topk_weights: cute.Tensor,  # (token, topk)
-        token_padding_info: Optional[cute.Tensor],  # (token,) ; None => no padding
+        token_padding_info: Optional[Union[cute.Tensor, tuple]],
         # outputs
         activation_quant: cute.Tensor,  # (token, hidden) fp4/fp8 elements
         # (cute sees the real fp4 dtype, not
@@ -325,7 +325,7 @@ class DataPreprocess:
         activation_bf16: cute.Tensor,
         topk_idx: cute.Tensor,
         topk_weights: cute.Tensor,
-        token_padding_info: Optional[cute.Tensor],
+        token_padding_info: Optional[Union[cute.Tensor, tuple]],
         activation_quant: cute.Tensor,
         activation_sf: cute.Tensor,
         topk_idx_output: cute.Tensor,

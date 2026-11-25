@@ -20,6 +20,7 @@ def stage_mega_moe_inputs(
     batch_invariant: bool = False,
     num_experts: int | None = None,
     workspace=None,
+    eplb_tables: tuple[torch.Tensor, ...] | None = None,
 ) -> int:
     """bf16 ``hidden_states`` -> packed NVFP4 activation + FP8-E4M3 block scales.
 
@@ -35,6 +36,15 @@ def stage_mega_moe_inputs(
     from ..validation import validate_input_norm_const, validate_routing_values
 
     validate_input_norm_const(input_norm_const)
+
+    enable_fused_stage = os.environ.get("FLASHINFER_MEGA_FUSED_STAGE", "1") != "0"
+    enable_route_checks = (
+        os.environ.get("FLASHINFER_SM107_MEGA_CHECK_ROUTES", "0") != "0"
+    )
+    if eplb_tables is not None and (
+        batch_invariant or not enable_fused_stage or enable_route_checks
+    ):
+        raise ValueError("Logical EPLB routes require trusted fused input staging")
 
     num_tokens, hidden = hidden_states.shape
     capacity = x_nvfp4.shape[0]
@@ -53,7 +63,7 @@ def stage_mega_moe_inputs(
         require_batch_invariant_stage_layout(hidden_states, topk_ids, topk_weights)
 
     fused_stage = (
-        (batch_invariant or os.environ.get("FLASHINFER_MEGA_FUSED_STAGE", "1") != "0")
+        (batch_invariant or enable_fused_stage)
         and hidden_states.is_cuda
         and hidden_states.is_contiguous()
         and hidden_states.data_ptr() % 16 == 0
@@ -70,10 +80,11 @@ def stage_mega_moe_inputs(
         and topk_weights.data_ptr() % 16 == 0
         and topk_weights.dtype in (torch.float16, torch.bfloat16, torch.float32)
     )
-    check_routes = (
-        num_experts is not None
-        and os.environ.get("FLASHINFER_SM107_MEGA_CHECK_ROUTES", "0") != "0"
-    )
+    if eplb_tables is not None and (
+        not fused_stage or topk_idx_out.dtype != torch.int32
+    ):
+        raise ValueError("Logical EPLB routes require trusted fused input staging")
+    check_routes = num_experts is not None and enable_route_checks
     fused_check = (
         check_routes
         and fused_stage
@@ -113,6 +124,7 @@ def stage_mega_moe_inputs(
             and os.environ.get("FLASHINFER_SM107_FUSED_TAIL_MASK", "1") != "0",
             zero_masked_scores=False,
             batch_invariant=batch_invariant,
+            eplb_tables=eplb_tables,
         )
         return num_tokens
 
