@@ -45,6 +45,41 @@ def _scatter(O4, PTR, LENS, OUT, os0, os1, H: tl.constexpr, D: tl.constexpr):
         tl.store(OUT + t.to(tl.int64) * os0 + h * os1 + x, y)
 
 
+@triton.jit
+def _finish_ragged(
+    O,
+    L,
+    M,
+    PTR,
+    LENS,
+    OUT,
+    scale,
+    os0,
+    os1,
+    B: tl.constexpr,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    S: tl.constexpr,
+):
+    r, h = tl.program_id(0), tl.program_id(1)
+    t = tl.load(PTR + r)
+    if t == tl.load(PTR + r + 1):
+        return
+    i = (tl.arange(0, S) * B + r) * H + h
+    x = tl.arange(0, D)
+    m = tl.load(M + i, tl.load(LENS + r) > 0, other=-float("inf"))
+    hi = tl.max(m, 0)
+    valid = m != -float("inf")
+    w = tl.exp2(m - tl.where(hi == -float("inf"), 0.0, hi))
+    z = tl.sum(w * tl.load(L + i, valid, other=0.0), 0)
+    partial = tl.load(O + i[:, None] * D + x[None, :], valid[:, None], other=0.0)
+    acc = tl.sum(w[:, None] * partial, 0)
+    tl.store(
+        OUT + t.to(tl.int64) * os0 + h * os1 + x,
+        acc * (scale / tl.where(z > 0, z, 1.0)),
+    )
+
+
 def supported(q, k, v, sf, table):
     b, width = table.shape
     return (
@@ -99,6 +134,16 @@ def run(q, k, v, sf, table, lens, ptr, out, scale, vscale):
     hk = k.shape[1]
     s = _kv_splits(b, hk, w)
     mode = "none" if s == 1 else "kernel"
+    ragged = (
+        hk == 1
+        and h == 8
+        and s > 1
+        and q.is_contiguous()
+        and out.is_contiguous()
+        and all(
+            t.storage_offset() * t.element_size() % 16 == 0 for t in (q, out, lens, ptr)
+        )
+    )
     kernel = _get_compiled_paged_decode_kernel(
         _torch_to_cutlass(q.dtype),
         _torch_to_cutlass(out.dtype),
@@ -114,10 +159,8 @@ def run(q, k, v, sf, table, lens, ptr, out, scale, vscale):
         False,
         False,
         True,
+        table.stride(0) if ragged else None,
     )
-    q4 = torch.empty((b, 1, h, d), device=q.device, dtype=q.dtype)
-    o4 = torch.empty_like(q4, dtype=out.dtype)
-    l4, off = torch.empty_like(lens), torch.empty_like(lens)
     if s > 1:
         ws = torch.empty(
             b * h * (s * (d + 2) + 1), device=q.device, dtype=torch.float32
@@ -126,20 +169,26 @@ def run(q, k, v, sf, table, lens, ptr, out, scale, vscale):
     else:
         parts = (None,) * 4
     # A captured graph may have empty requests anywhere, not just at the end.
-    _gather[(b, h)](
-        q.view(torch.uint8),
-        ptr,
-        lens,
-        q4.view(torch.uint8),
-        l4,
-        off,
-        parts[0] if s > 1 else off,
-        table.stride(0),
-        *q.stride()[:2],
-        h,
-        d,
-        s > 1,
-    )
+    if ragged:
+        q4, o4, l4, off = q.unsqueeze(1), out.unsqueeze(1), lens, ptr
+    else:
+        q4 = torch.empty((b, 1, h, d), device=q.device, dtype=q.dtype)
+        o4 = torch.empty_like(q4, dtype=out.dtype)
+        l4, off = torch.empty_like(lens), torch.empty_like(lens)
+        _gather[(b, h)](
+            q.view(torch.uint8),
+            ptr,
+            lens,
+            q4.view(torch.uint8),
+            l4,
+            off,
+            parts[0] if s > 1 else off,
+            table.stride(0),
+            *q.stride()[:2],
+            h,
+            d,
+            s > 1,
+        )
     flat = table.as_strided(((b - 1) * table.stride(0) + w,), (1,))
     kb = k.transpose(1, 2)
     # The homogeneous ABI has a V descriptor. It is unused on this schedule;
@@ -164,5 +213,20 @@ def run(q, k, v, sf, table, lens, ptr, out, scale, vscale):
         v.view(torch.uint16),
         sf.view(torch.uint8),
     )
-    _scatter[(b, h)](o4, ptr, lens, out, *out.stride()[:2], h, d)
+    if ragged:
+        _finish_ragged[(b, h)](
+            *parts[1:],
+            ptr,
+            lens,
+            out,
+            vscale,
+            *out.stride()[:2],
+            b,
+            h,
+            d,
+            s,
+            num_warps=4,
+        )
+    else:
+        _scatter[(b, h)](o4, ptr, lens, out, *out.stride()[:2], h, d)
     return out

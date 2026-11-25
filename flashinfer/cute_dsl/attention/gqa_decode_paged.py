@@ -184,6 +184,7 @@ class GroupedQueryAttentionDecodePaged:
         self.do_atomic_red = reduction_mode == "atomic"
         self.do_none_red = reduction_mode == "none" or reduction_mode is None
         self.softmax_warpgroups = softmax_warpgroups
+        self.ragged_table_stride = None
         self.threads_per_cta = (2 + softmax_warpgroups) * warpgroup_threads
 
         assert headdim > 0 and headdim % 64 == 0
@@ -543,6 +544,8 @@ class GroupedQueryAttentionDecodePaged:
         n_tiles = cute.ceil_div(mQ_nkl.shape[0], (blk_tile_h, blk_tile_p))
         grid_y = cute.size(n_tiles)
         grid_z = cute.size(mQ_nkl.shape[2])  # l tiles
+        if cutlass.const_expr(self.ragged_table_stride is not None):
+            grid_z = seqlens.shape[0]  # Single KV head; Q can contain fewer rows.
         grid_x = 1 if self.do_none_red else kv_splits
         grid = (grid_x, grid_y, grid_z)
         cluster_x = kv_splits if self.do_atomic_red else 1
@@ -605,7 +608,7 @@ class GroupedQueryAttentionDecodePaged:
             use_pdl=enable_pdl,
         )
 
-        if cutlass.const_expr(self.do_kernel_red):
+        if cutlass.const_expr(self.do_kernel_red and self.ragged_table_stride is None):
             GqaDecode.launch_reduction(
                 self.headdim,
                 o_bshd,
@@ -768,6 +771,9 @@ class GroupedQueryAttentionDecodePaged:
         # Unpack multimodes
         grouped_heads, prediction = mQ.shape[0]
         heads_k, batches = tiles_hb = mQ.shape[2]
+        if cutlass.const_expr(self.ragged_table_stride is not None):
+            batches = cute.arch.grid_dim()[2]
+            tiles_hb = (heads_k, batches)
         tiles_hp = cute.ceil_div(mQ.shape[0], blk_tile_hp)
         coord_hb = cute.idx2crd(coord_hb, tiles_hb)
         coord_hp = cute.idx2crd(coord_hp, tiles_hp)
@@ -791,8 +797,14 @@ class GroupedQueryAttentionDecodePaged:
                 )
                 cute.arch.griddepcontrol_wait()
                 with cute.arch.elect_one():
-                    cute.copy(cpasync_atom, seqlen_gmem, seqlen_smem)
-                    cute.copy(cpasync_atom, table_offset_gmem, table_offset_smem)
+                    if cutlass.const_expr(self.ragged_table_stride is not None):
+                        first = table_offsets_iter[coord_b]
+                        active = first < table_offsets_iter[coord_b + 1]
+                        seqlen_smem[0] = seqlens_iter[coord_b] if active else 0
+                        table_offset_smem[0] = first if active else 0
+                    else:
+                        cute.copy(cpasync_atom, seqlen_gmem, seqlen_smem)
+                        cute.copy(cpasync_atom, table_offset_gmem, table_offset_smem)
                 cute.arch.cp_async_commit_group()
                 cute.arch.cp_async_wait_group(0)
             init_warp += 1
@@ -1129,6 +1141,10 @@ class GroupedQueryAttentionDecodePaged:
                 table_offset += skipped_pages
                 seqlen -= skipped_pages * page_size
 
+        coord_qhb = coord_hb
+        if cutlass.const_expr(self.ragged_table_stride is not None):
+            coord_qhb = (coord_hk, table_offset_smem[0])
+            table_offset = coord_b * self.ragged_table_stride
         page_count = cute.ceil_div(seqlen, page_size)
         tiles_s = cute.ceil_div(seqlen, blk_tile_s)
         iters_s = cute.ceil_div(tiles_s - kv_split_idx, kv_splits)
@@ -1186,7 +1202,7 @@ class GroupedQueryAttentionDecodePaged:
             gQ = cute.local_tile(
                 mQ,
                 tiler=(blk_tile_hp, blk_tile_d),
-                coord=(coord_hp, 0, coord_hb),
+                coord=(coord_hp, 0, coord_qhb),
             )
             # (MMA_TILE_N, MMA_TILE_K, #TILE_DK)
             gQ_mma = cute.local_tile(gQ, (mma_tile_n, mma_tile_k), coord=(0, None))
@@ -2160,6 +2176,7 @@ class GroupedQueryAttentionDecodePaged:
                     mM,
                     mM_partial,
                     mL_partial,
+                    self.ragged_table_stride is None,
                 )
             elif cutlass.const_expr(do_atomic_red):
                 gL = None

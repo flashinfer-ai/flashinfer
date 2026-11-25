@@ -1715,6 +1715,7 @@ class GroupedQueryAttentionDecode:
         mM: cute.Tensor,
         mM_partial: cute.Tensor,
         mL_partial: cute.Tensor,
+        write_global_max: cutlass.Constexpr = True,
     ):
         # get gmem colmax + colsum to store to
         coord_h = (coord_hp, coord_hb, kv_split_idx)
@@ -1741,7 +1742,8 @@ class GroupedQueryAttentionDecode:
         if lane_store_max:
             sM_lane = sM[lane_idx]
             gM_partial[lane_idx] = sM_lane
-            gmem_fmax(gM.iterator + gM.layout(lane_idx), sM_lane)
+            if cutlass.const_expr(write_global_max):
+                gmem_fmax(gM.iterator + gM.layout(lane_idx), sM_lane)
 
         # Load partial colsum and reduce
         sL_final_nbar.arrive_and_wait()

@@ -479,6 +479,7 @@ def _get_compiled_paged_decode_kernel(
     use_lse: bool,
     use_sink: bool,
     mixed: bool = False,
+    ragged_table_stride: Optional[int] = None,
 ):
     """Compile and cache the paged GQA decode kernel."""
     grouped_head_tile, prediction_tile = _pick_tile_shape(
@@ -510,6 +511,9 @@ def _get_compiled_paged_decode_kernel(
         reduction_mode=cast(Literal["kernel", "atomic", "none"], reduction),
         softmax_warpgroups=softmax_warpgroups,
     )
+    fmha.ragged_table_stride = ragged_table_stride
+    if ragged_table_stride is not None:
+        assert mixed and reduction == "kernel" and prediction == 1 and num_kv_heads == 1
     mask_config = _get_mask_config(window_left, window_right)
     has_workspace = reduction == "kernel"
     acc_dtype = cutlass.Float32
@@ -527,7 +531,9 @@ def _get_compiled_paged_decode_kernel(
         Int32, (sym_batch,), assumed_align=16
     )
     table_offsets_fake = cute.runtime.make_fake_compact_tensor(
-        Int32, (sym_batch,), assumed_align=16
+        Int32,
+        (cute.sym_int() if ragged_table_stride is not None else sym_batch,),
+        assumed_align=16,
     )
     page_table_fake = cute.runtime.make_fake_compact_tensor(
         Int32, (sym_total_logical_pages,), assumed_align=16
@@ -553,13 +559,23 @@ def _get_compiled_paged_decode_kernel(
     )
     q_fake = cute.runtime.make_fake_compact_tensor(
         in_dtype,
-        (sym_batch, sym_prediction, num_qo_heads, head_dim),
+        (
+            cute.sym_int() if ragged_table_stride is not None else sym_batch,
+            sym_prediction,
+            num_qo_heads,
+            head_dim,
+        ),
         stride_order=(3, 2, 1, 0),
         assumed_align=16,
     )
     o_fake = cute.runtime.make_fake_compact_tensor(
         out_dtype,
-        (sym_batch, sym_prediction, num_qo_heads, head_dim),
+        (
+            cute.sym_int() if ragged_table_stride is not None else sym_batch,
+            sym_prediction,
+            num_qo_heads,
+            head_dim,
+        ),
         stride_order=(3, 2, 1, 0),
         assumed_align=16,
     )
