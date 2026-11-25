@@ -83,6 +83,42 @@ def test_compact_context_graph(monkeypatch):
         assert (compact.float() - ref).norm() / ref.norm() < 0.055
 
 
+def test_compact_context_batch_sizes_reuse_kernel(monkeypatch):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires SM103a compact context")
+    from flashinfer.experimental import mixed_kv_fmha as kernel
+
+    dev, fp8 = "cuda", torch.float8_e4m3fn
+    q = torch.zeros((128, 8, 128), device=dev, dtype=fp8)
+    k = torch.zeros((1, 1, 64, 128), device=dev, dtype=fp8)
+    v = torch.full((1, 1, 64, 64), 0x22, device=dev, dtype=torch.uint8)
+    sf = torch.ones((1, 1, 64, 8), device=dev, dtype=fp8)
+    out = torch.empty_like(q, dtype=torch.bfloat16)
+    table = torch.zeros((64, 40), device=dev, dtype=torch.int32)
+    lens = torch.full((64,), 131, device=dev, dtype=torch.int32)
+    ptr = torch.zeros((65,), device=dev, dtype=torch.int32)
+    original = kernel._paged_mixed_qmul_fmha
+    compiled = []
+
+    class Capture:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                compiled.append(original[grid](*args, **kwargs))
+                return compiled[-1]
+
+            return launch
+
+    monkeypatch.setattr(kernel, "_paged_mixed_qmul_fmha", Capture())
+    for b in (8, 9, 16, 31, 32, 63, 64):
+        assert kernel._compact_context_grid(b, 128, 128, 8)
+        ptr.zero_()
+        ptr[b] = q.shape[0]
+        out.fill_(float("nan"))
+        kernel.run(q, k, v, sf, table[:b], lens[:b], ptr[: b + 1], 128, out, 0.125, 1.0)
+        assert torch.all((out.float() - 1).abs() < 0.015)
+    assert len(compiled) == 7 and all(x is compiled[0] for x in compiled)
+
+
 @pytest.mark.parametrize("poison", ["key", "value_scale"])
 @pytest.mark.parametrize("kv_heads", [1, 2])
 def test_bulk_decode_partial_page_graph(poison, kv_heads):

@@ -22,7 +22,9 @@ def _expand_v(v16, scale, N: tl.constexpr, D: tl.constexpr):
     return tl.reshape(tl.join(even, odd), (N, D)).to(tl.float8e4nv, bitcast=True)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["batch_size"], do_not_specialize_on_alignment=["batch_size"]
+)
 def _paged_mixed_qmul_fmha(
     Q,
     K,
@@ -45,20 +47,22 @@ def _paged_mixed_qmul_fmha(
     D: tl.constexpr,
     M: tl.constexpr,
     N: tl.constexpr,
-    COMPACT_ROWS: tl.constexpr = 0,
-    SEARCH_STEPS: tl.constexpr = 0,
+    batch_size=0,
+    COMPACT: tl.constexpr = False,
 ):
     tile, kv_head, req = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    if COMPACT_ROWS:
+    if COMPACT:
         # Row r starts at r + floor(qo_indptr[r] * GROUP / M). One extra
         # slot per row covers tile rounding without a separate prefix scan.
-        for i in tl.static_range(SEARCH_STEPS):
-            probe = req + (1 << (SEARCH_STEPS - 1 - i))
-            off = tl.load(INDPTR + probe, probe < COMPACT_ROWS, 0).to(tl.int64)
+        # The dispatcher caps this grid at 64 rows. Keep the live batch size
+        # dynamic so growing the batch does not JIT a kernel per request count.
+        for i in tl.static_range(6):
+            probe = req + (32 >> i)
+            off = tl.load(INDPTR + probe, probe < batch_size, 0).to(tl.int64)
             fits = probe + off * GROUP // M <= tile
-            req = tl.where((probe < COMPACT_ROWS) & fits, probe, req)
+            req = tl.where((probe < batch_size) & fits, probe, req)
     start = tl.load(INDPTR + req)
-    if COMPACT_ROWS:
+    if COMPACT:
         tile = (tile - req - start.to(tl.int64) * GROUP // M).to(tl.int32)
     qlen = tl.load(INDPTR + req + 1) - start
     if tile * M >= qlen * GROUP:
@@ -251,8 +255,8 @@ def run(q, k, v, sf, table, seq_lens, qo_indptr, max_q_len, out, qk_scale, v_sca
             d,
             TILE_M,
             TILE_N,
-            batch if compact else 0,
-            (batch - 1).bit_length() if compact else 0,
+            batch,
+            bool(compact),
             num_warps=4,
             num_stages=1,
             ptx_version=94,
