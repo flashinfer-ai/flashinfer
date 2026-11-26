@@ -56,7 +56,6 @@ def _finish_ragged(
     scale,
     os0,
     os1,
-    B: tl.constexpr,
     H: tl.constexpr,
     D: tl.constexpr,
     S: tl.constexpr,
@@ -65,7 +64,9 @@ def _finish_ragged(
     t = tl.load(PTR + r)
     if t == tl.load(PTR + r + 1):
         return
-    i = (tl.arange(0, S) * B + r) * H + h
+    # The launch has one row per request. Reading its size on device avoids
+    # recompiling the reduction for every batch size seen by the scheduler.
+    i = (tl.arange(0, S) * tl.num_programs(0) + r) * H + h
     x = tl.arange(0, D)
     m = tl.load(M + i, tl.load(LENS + r) > 0, other=-float("inf"))
     hi = tl.max(m, 0)
@@ -240,7 +241,6 @@ def run(q, k, v, sf, table, lens, ptr, out, scale, vscale):
             out,
             vscale,
             *out.stride()[:2],
-            b,
             h,
             d,
             s,

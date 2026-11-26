@@ -186,6 +186,40 @@ def test_scale_addresses_match_writer_tiles(dim):
     assert not torch.equal(stored, logical)
 
 
+def test_ragged_reducer_reuses_code_across_live_batch_sizes():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires SM103")
+    from flashinfer.experimental.mixed_kv_bulk_decode import _finish_ragged
+
+    kernels = []
+    for b in (65, 97, 128, 255, 512, 767):
+        h, d, s = 8, 128, 2
+        parts = torch.randn(s, b, h, d, device="cuda")
+        l = torch.ones(s, b, h, device="cuda")
+        m = torch.zeros_like(l)
+        ptr = torch.arange(b + 1, device="cuda", dtype=torch.int32)
+        lens = torch.ones_like(ptr[:-1])
+        out = torch.empty_like(parts[0], dtype=torch.bfloat16)
+        kernels.append(
+            _finish_ragged[(b, h)](
+                parts,
+                l,
+                m,
+                ptr,
+                lens,
+                out,
+                1.0,
+                *out.stride()[:2],
+                h,
+                d,
+                s,
+                num_warps=4,
+            )
+        )
+        torch.testing.assert_close(out, parts.mean(0).to(out.dtype), atol=0, rtol=0)
+    assert all(k is kernels[0] for k in kernels)
+
+
 def test_reference_nibble_order_and_saturation():
     x = torch.tensor(
         [0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE] * 2, dtype=torch.uint8
