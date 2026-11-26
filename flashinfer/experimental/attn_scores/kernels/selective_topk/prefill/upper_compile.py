@@ -15,7 +15,7 @@ from ..api import DTYPES
 from ..mqa_logits_util import KernelLaunch
 
 @functools.cache
-def compile_sampler(qkv,k,cap,dtype,sms,sigma,signature,safe,qstages,heads=64,qsa_weights=0,qsa_unit_scale=False,short_domain=False,dsv4=False,pro_common_domain=False,fixed_samples=0,glm_short_quantile=False,glm_prepare_sf=False,glm_short_margin=False,rank_sigma=0.0,count_override=0, pdl=False, exhaustive=False, native_bf16=False, native_fp16=False):
+def compile_sampler(qkv,k,cap,dtype,sms,sigma,signature,safe,qstages,heads=64,qsa_weights=0,qsa_unit_scale=False,short_domain=False,dsv4=False,pro_common_domain=False,fixed_samples=0,glm_short_quantile=False,glm_prepare_sf=False,glm_short_margin=False,rank_sigma=0.0,count_override=0, pdl=False, exhaustive=False, native_bf16=False, native_fp16=False, open_clamped_rank=False):
  block_fp8 = qkv == 'mxfp8'
  if block_fp8:qkv = 'mxfp4'
  if count_override>0:fixed_samples=count_override
@@ -54,6 +54,10 @@ def compile_sampler(qkv,k,cap,dtype,sms,sigma,signature,safe,qstages,heads=64,qs
  if native_fp16:attrs.update(native_fp16=True)
  if (native_bf16 or native_fp16) and qkv=='fp8':attrs.update(num_epi_subtiles=1 if heads==4 else 4)
  if block_fp8:attrs.update(input_dtype=cutlass.Float8E4M3FN,num_q_stages=2)
+ # Large top_k: publish -inf for rows whose proposal rank clamps to the sample count.
+ if open_clamped_rank:
+  if qkv!='fp8' or heads!=64 or dsv4 or exhaustive:raise ValueError('open_clamped_rank requires the sampled H64 FP8 path')
+  attrs.update(open_clamped_rank=True)
  weight_dtype = DTYPES[signature[4 if qkv=="mxfp4" else 3][0]]
  if weight_dtype == cutlass.BFloat16:
   if qkv=="mxfp4":from .sampler_upper_fp4 import FP4PrefillMQALogitsKernel as GEMM

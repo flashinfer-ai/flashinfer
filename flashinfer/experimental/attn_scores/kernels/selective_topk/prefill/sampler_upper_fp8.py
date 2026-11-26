@@ -105,6 +105,7 @@ class FP8PrefillMQALogitsKernel:
         pdl: bool = False,
         native_bf16: bool = False,
         native_fp16: bool = False,
+        open_clamped_rank: bool = False,
     ):
         self.pdl = bool(pdl)
         # Match native K2/K4 head math without changing the sampled positions.
@@ -135,6 +136,10 @@ class FP8PrefillMQALogitsKernel:
         self.mode, self.top_k, self.capacity = mode, top_k, capacity
         self.splits, self.packed = splits, packed
         self.sample_sigma = sample_sigma
+        # Large top_k (H64 sampled path): a row barely wider than K clamps its
+        # proposal rank to the sample count; publish -inf for it (see below).
+        assert not open_clamped_rank or (num_heads == 64 and not dsv4)
+        self.open_clamped_rank = bool(open_clamped_rank)
         self.sample_rank_sigma = sample_rank_sigma
         self.sample_count_override = sample_count_override
         self.dsv4_positions = dsv4_positions
@@ -1280,6 +1285,15 @@ class FP8PrefillMQALogitsKernel:
                         high_rank=min(samples,max(1,self.top_k*samples//(2*(max(1,num_kv_tokens) if cutlass.const_expr(self.pro_common_domain) else max(1,kv_end-kv_start)))))
                         if high_rank<8:high_rank=cutlass.Int32(1)
                         propose_parallel(outrow,local_tidx,mLogits,hist,scalar,thresholds,samples,rank,cutlass.Int32(10)+query_slot,high_rank,candidates,ignore_padding=self.dsv4,extend_high=self.dsv4,narrow_range=(samples*self.top_k>=6*(max(1,num_kv_tokens) if cutlass.const_expr(self.pro_common_domain) else max(1,kv_end-kv_start))))
+                        if cutlass.const_expr(self.open_clamped_rank):
+                            # A rank clamped to the sample count publishes the sample
+                            # minimum, which under-collects rows barely wider than K and
+                            # sends them to the dense K4 recovery. Accept every visible
+                            # key instead: such rows hold at most about 1.2 K keys.
+                            # sample_info[.,257] keeps the finite sample minimum, which
+                            # K3 uses as its histogram lower bound for these rows.
+                            if (local_tidx==0)&(rank>=samples):
+                                thresholds[outrow]=cutlass.Float32(float('-inf'))
                     q_pipeline.consumer_release(q_cons_state)
                     q_cons_state.advance()
                     next_q_block_idx=q_block_idx+cute.arch.grid_dim()[2] if cutlass.const_expr(self.fixed_persistent) else num_q_blocks

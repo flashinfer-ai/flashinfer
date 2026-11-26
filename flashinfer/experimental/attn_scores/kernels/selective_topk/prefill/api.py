@@ -23,6 +23,14 @@ from .queue_recovery_compile import _compile_gemm
 from .crossing_precounted_mxfp4 import compile_selector as compile_mxfp4_selector
 
 
+# Large top_k uses dense scores plus a dense exact top-k while the physical key
+# count is at most _DENSE_ROUTE_NUM/_DENSE_ROUTE_DEN times top_k. Measured on
+# B200 (H64 FP8, K=8192, Q 1024..8192): the dense route is 6-12% ahead of the
+# sampled route at 2 K keys and 1-4% behind at 3 K. The crossover follows the
+# dense top-k backend, so re-measure when top_k_varlen gains a faster large-K path.
+_DENSE_ROUTE_NUM, _DENSE_ROUTE_DEN = 5, 2
+
+
 class ThrowawayTopK:
     """Prepare prefill stages over device bounds supplied by the caller.
 
@@ -57,7 +65,26 @@ class ThrowawayTopK:
         native_fp16 = math_mode == 'native_fp16'
         # Use exhaustive candidates only when the query span covers physical K.
         # Earlier context still requires sampled thresholds.
-        exhaustive = not (heads in (4,32) and (native_bf16 or native_fp16)) and self.qkv_dtype != 'mxfp8' and n <= 4 * top_k and n * compression_ratio <= m
+        # top_k above 2048 on the generic H64 FP8 path.
+        #
+        # Dense route (n <= 2.5 * top_k, FP32 logits): once K is a
+        # large fraction of the keys, 8-byte candidate records outweigh a dense
+        # 4-byte score row, the sampled threshold prunes little and K3 dominates
+        # the K-dependent cost. K2 then stores dense scores and an exact dense
+        # top-k replaces K1's sampling, K3 and K4.
+        #
+        # Sampled route (longer contexts): unchanged kernels, except that K1
+        # publishes -inf for rows barely wider than K instead of sending them
+        # to K4, and K3 keeps a finite histogram range for those rows.
+        large_k = (top_k > 2048 and heads == 64 and self.qkv_dtype == 'fp8'
+                   and not (native_bf16 or native_fp16)
+                   and not (_filter_config or {}).get('dsv4', False))
+        dense_route = large_k and logits_dtype == torch.float32 and _DENSE_ROUTE_DEN * n <= _DENSE_ROUTE_NUM * top_k
+        open_clamped_rank = large_k and not dense_route
+        self.dense_route = dense_route
+        # The dense route reuses the short-domain K1 only to reset per-run state
+        # and prepare the head weights; it never reads a threshold.
+        exhaustive = dense_route or (not open_clamped_rank and not (heads in (4,32) and (native_bf16 or native_fp16)) and self.qkv_dtype != 'mxfp8' and n <= 4 * top_k and n * compression_ratio <= m)
         if m == 0 or not 0 < n <= 1048576:
             raise ValueError('requires nonempty Q and 1..1M keys')
         if weights.shape != q.shape[:2] or weights.dtype not in (torch.float32, torch.bfloat16):
@@ -144,6 +171,9 @@ class ThrowawayTopK:
         # overflowing conservative thresholds when K is a large fraction of N.
         if n <= 4 * top_k:
             candidate_cols = cols
+        # The dense route publishes no candidates; keep the arena minimal.
+        if dense_route:
+            candidate_cols = 256
         recovery_words = 32 * top_k + 8
         words_per_recovery_row = cols * score_bytes // 8 + recovery_words
         sample_target = max(256, min(2048, (n*4+top_k-1)//top_k))
@@ -228,7 +258,12 @@ class ThrowawayTopK:
                              ssf.reshape(-1, sample_n).t(), sw.reshape(-1, sample_n).t())
         sample_args = (*sample_inputs, sample_logits, *scoring_tail, sample_candidates,
                        self.output, self.recovery_queue, m, kb.shape[0])
-        filter_args = (*filter_inputs, dense, *scoring_tail, self.candidates, self.output, m, kb.shape[0])
+        if dense_route:
+            # One FP32 score per (row, key); half the bytes of the candidate arena
+            # this shape would otherwise allocate.
+            self.dense_scores = empty((m, cols), torch.float32)
+            self.dense_lengths = empty((m,), torch.int32)
+        filter_args = (*filter_inputs, self.dense_scores if dense_route else dense, *scoring_tail, self.candidates, self.output, m, kb.shape[0])
         select_args = (self.candidates, self.counts, starts, ends, self.output,
                        self.thresholds, self.upper_samples, self.recovery_queue)
         batch_tasks = self.recovery_rows // qtile
@@ -246,7 +281,7 @@ class ThrowawayTopK:
                 result.append((t.dtype, shape))
             return tuple(result)
         sampler = compile_sampler(self.qkv_dtype, top_k, self.capacity, dtype, sms, 6 if heads in (4,32) or dsv4 else 4,
-                                  signature(sample_args, ()), safe, 2, rank_sigma=(5.0 if m>=8192 and heads==32 and top_k==2048 and self.qkv_dtype=='fp8' and logits_dtype==torch.float32 and 4*top_k<n<=8*top_k else 6.0 if m>=8192 and heads==32 and top_k==512 and self.qkv_dtype=='fp8' and logits_dtype==torch.float32 and 256*top_k<=n<512*top_k else 0.0), count_override=(512 if m>=8192 and heads==32 and top_k==512 and self.qkv_dtype=='fp8' and logits_dtype==torch.float32 and 256*top_k<=n<512*top_k else 256 if m>=8192 and heads==32 and top_k==512 and self.qkv_dtype=='fp8' and logits_dtype==torch.float32 and 64*top_k<=n<128*top_k else 0), glm_short_margin=(heads==32 and top_k==512 and self.qkv_dtype in ('mxfp4','mxfp8') and n<32*top_k), glm_prepare_sf=prepare_kv_sf, fixed_samples=(256 if heads==4 and n<=32*top_k else 256 if dsv4 and self.qkv_dtype=='fp8' and top_k==512 and 16*top_k<n<32*top_k else 128 if top_k==512 and (heads==32 or dsv4) and n<=64*top_k else 256 if dsv4 and top_k==1024 and n<32*top_k else 0), glm_short_quantile=(heads==32 and top_k==2048 and logits_dtype in (torch.float16,torch.bfloat16) and n<=8*top_k), heads=heads,qsa_weights=qsa_weights,qsa_unit_scale=qsa_unit_scale,short_domain=((heads==32 and n<=64*top_k) or (dsv4 and 32*top_k<=n<=128*top_k)),dsv4=dsv4,pro_common_domain=(dsv4 and top_k==1024 and 16*top_k<=n<=128*top_k), pdl=self.pdl, exhaustive=exhaustive, native_bf16=native_bf16, native_fp16=native_fp16)
+                                  signature(sample_args, ()), safe, 2, rank_sigma=(5.0 if m>=8192 and heads==32 and top_k==2048 and self.qkv_dtype=='fp8' and logits_dtype==torch.float32 and 4*top_k<n<=8*top_k else 6.0 if m>=8192 and heads==32 and top_k==512 and self.qkv_dtype=='fp8' and logits_dtype==torch.float32 and 256*top_k<=n<512*top_k else 0.0), count_override=(512 if m>=8192 and heads==32 and top_k==512 and self.qkv_dtype=='fp8' and logits_dtype==torch.float32 and 256*top_k<=n<512*top_k else 256 if m>=8192 and heads==32 and top_k==512 and self.qkv_dtype=='fp8' and logits_dtype==torch.float32 and 64*top_k<=n<128*top_k else 0), glm_short_margin=(heads==32 and top_k==512 and self.qkv_dtype in ('mxfp4','mxfp8') and n<32*top_k), glm_prepare_sf=prepare_kv_sf, fixed_samples=(256 if heads==4 and n<=32*top_k else 256 if dsv4 and self.qkv_dtype=='fp8' and top_k==512 and 16*top_k<n<32*top_k else 128 if top_k==512 and (heads==32 or dsv4) and n<=64*top_k else 256 if dsv4 and top_k==1024 and n<32*top_k else 0), glm_short_quantile=(heads==32 and top_k==2048 and logits_dtype in (torch.float16,torch.bfloat16) and n<=8*top_k), heads=heads,qsa_weights=qsa_weights,qsa_unit_scale=qsa_unit_scale,short_domain=((heads==32 and n<=64*top_k) or (dsv4 and 32*top_k<=n<=128*top_k)),dsv4=dsv4,pro_common_domain=(dsv4 and top_k==1024 and 16*top_k<=n<=128*top_k), pdl=self.pdl, exhaustive=exhaustive, native_bf16=native_bf16, native_fp16=native_fp16, open_clamped_rank=open_clamped_rank)
         # Shape-only specialization: amortize the extra CTA and eight-bank
         # selector for sufficiently long H32 domains. Fixed during graph capture.
         q8192_glm_dual_kv=m>=8192 and heads==32 and top_k==512 and self.qkv_dtype in ('mxfp4','mxfp8') and 32*top_k<=n<64*top_k
@@ -274,7 +309,11 @@ class ThrowawayTopK:
         self.shared_fp8_queries = shared_fp8_queries
         # Validated ends fit N; aligned N contains every complete 128-key tile.
         filt = compile_filter(self.qkv_dtype, top_k, self.capacity, dtype, sms,
-                              signature(filter_args, (len(filter_args) - 9,) if heads in (4,32) else (len(filter_args) - 9, len(filter_args) - 4)), safe, 8, q8192_glm_dual_kv=q8192_glm_dual_kv, q8192_pair_queries=(m>=8192 and heads==32 and top_k==2048 and self.qkv_dtype=='fp8' and logits_dtype==torch.float32 and ((32*top_k<=n<=128*top_k) or (4*top_k<n<=8*top_k)) and n%128==0), q8192_flash_epi=(m>=8192 and heads==32 and top_k==512 and self.qkv_dtype=='fp8' and logits_dtype==torch.float32 and n>=64*top_k), glm_mx_tiny=(heads==32 and top_k==2048 and self.qkv_dtype in ('mxfp4','mxfp8') and n<=4*top_k), packed_store_enabled=dsv4 and n>8*top_k,glm_prepare_sf=prepare_kv_sf, full_q_blocks=((self.qkv_dtype=='fp8' or heads in (4,32)) and m%(256//heads if heads==64 or (heads==32 and self.qkv_dtype=="fp8") else 128//heads)==0), heads=heads, small_head_large_kv=(heads in (4,32) and n>=128*top_k),dense_candidates=(heads in (4,32) and n<64*top_k),qsa_weights=qsa_weights,qsa_unit_scale=qsa_unit_scale,offsets32=(heads in (4,32) and self.candidates.numel()<2**31),glm_kv_parts=glm_kv_parts,glm_dual_kv=glm_dual_kv,glm_short_tile=(heads==32 and (n<32*top_k if top_k==512 else n<=16*top_k)),glm_mid_kv=(heads==32 and self.qkv_dtype in ('mxfp4','mxfp8') and 32*top_k<=n<256*top_k),dsv4=dsv4,aligned_k=((dsv4 or (heads==32 and top_k==512 and (n<32*top_k or n>=64*top_k)) or (heads==32 and top_k==2048 and ((logits_dtype in (torch.float16,torch.bfloat16) and n>=8*top_k) or (logits_dtype==torch.float32 and (n<=16*top_k or n>=64*top_k))))) and n%128==0),dsv32_short=(heads==64 and top_k==2048 and n<=32*top_k),glm_integer_period=32 if heads==32 and top_k==2048 and logits_dtype==torch.float32 and n>=256*top_k else 0, pdl=self.pdl, native_bf16=native_bf16, native_fp16=native_fp16, shared_kv_queries=shared_kv_queries, shared_fp8_queries=shared_fp8_queries)
+                              signature(filter_args, (len(filter_args) - 9,) if heads in (4,32) else (len(filter_args) - 9, len(filter_args) - 4)), safe, 8, q8192_glm_dual_kv=q8192_glm_dual_kv, q8192_pair_queries=(m>=8192 and heads==32 and top_k==2048 and self.qkv_dtype=='fp8' and logits_dtype==torch.float32 and ((32*top_k<=n<=128*top_k) or (4*top_k<n<=8*top_k)) and n%128==0), q8192_flash_epi=(m>=8192 and heads==32 and top_k==512 and self.qkv_dtype=='fp8' and logits_dtype==torch.float32 and n>=64*top_k), glm_mx_tiny=(heads==32 and top_k==2048 and self.qkv_dtype in ('mxfp4','mxfp8') and n<=4*top_k), packed_store_enabled=dsv4 and n>8*top_k,glm_prepare_sf=prepare_kv_sf, full_q_blocks=((self.qkv_dtype=='fp8' or heads in (4,32)) and m%(256//heads if heads==64 or (heads==32 and self.qkv_dtype=="fp8") else 128//heads)==0), heads=heads, small_head_large_kv=(heads in (4,32) and n>=128*top_k),dense_candidates=(heads in (4,32) and n<64*top_k),qsa_weights=qsa_weights,qsa_unit_scale=qsa_unit_scale,offsets32=(heads in (4,32) and self.candidates.numel()<2**31),glm_kv_parts=glm_kv_parts,glm_dual_kv=glm_dual_kv,glm_short_tile=(heads==32 and (n<32*top_k if top_k==512 else n<=16*top_k)),glm_mid_kv=(heads==32 and self.qkv_dtype in ('mxfp4','mxfp8') and 32*top_k<=n<256*top_k),dsv4=dsv4,aligned_k=((dsv4 or (heads==32 and top_k==512 and (n<32*top_k or n>=64*top_k)) or (heads==32 and top_k==2048 and ((logits_dtype in (torch.float16,torch.bfloat16) and n>=8*top_k) or (logits_dtype==torch.float32 and (n<=16*top_k or n>=64*top_k))))) and n%128==0),dsv32_short=(heads==64 and top_k==2048 and n<=32*top_k),glm_integer_period=32 if heads==32 and top_k==2048 and logits_dtype==torch.float32 and n>=256*top_k else 0, pdl=self.pdl, native_bf16=native_bf16, native_fp16=native_fp16, shared_kv_queries=shared_kv_queries, shared_fp8_queries=shared_fp8_queries, dense_scores=dense_route)
+        if dense_route:
+            self._finish_dense_route(sampler, sample_args, sample_logits, filt, filter_args, starts, ends, top_k)
+            self._owners = (tensors, gemm_inputs, filter_inputs, sample_candidates, dense)
+            return
         # Dtype-specific epilogues; every KV length uses the same device code.
         compile_selection = compile_precounted_selector if shared_kv_queries or (self.qkv_dtype == 'fp8' and glm_kv_parts==1) or (heads==32 and top_k!=2048 and self.qkv_dtype in ('mxfp4','mxfp8') and not glm_dual_kv) else compile_mxfp4_selector
         if heads==32 and top_k==2048 and self.qkv_dtype in ('mxfp4','mxfp8') and n<=4*top_k:
@@ -283,6 +322,8 @@ class ThrowawayTopK:
             from .crossing_glmflash_mid import compile_selector as compile_selection
         # Fix the selector geometry from allocated capacity, never live candidate counts.
         capacity_policy = dict(candidate_cols=self.candidates.shape[1]) if compile_selection is compile_precounted_selector else {}
+        if open_clamped_rank and compile_selection is compile_precounted_selector:
+            capacity_policy['open_low'] = True
         if compile_selection is compile_mxfp4_selector:
             capacity_policy['native_bf16'] = native_bf16
         selector = compile_selection(top_k, dtype, 15, tuple((t.dtype, t.ndim) for t in select_args), qtile, True,**capacity_policy,exhaustive=exhaustive,pro_short=(dsv4 and top_k==1024 and n<32*top_k),compact=(heads==32 or dsv4),glm_short=(heads==32 and top_k==2048 and self.qkv_dtype=="fp8" and logits_dtype in (torch.float16,torch.bfloat16) and n<=64*top_k),exact_ties=(heads==32 and top_k==2048 and logits_dtype in (torch.float16,torch.bfloat16) and n<=64*top_k),wide_cache=(((heads in (4,32) or dsv4) and n>=256*top_k) or (dsv4 and top_k==1024 and self.qkv_dtype in ('mxfp4','mxfp8') and 32*top_k<=n<128*top_k)),**(dict(glm_mid_bins=16*top_k<=n<32*top_k) if heads==32 and top_k==2048 and self.qkv_dtype=='fp8' and glm_kv_parts==1 else {}),**(dict(cache_twelve=logits_dtype in (torch.float16,torch.bfloat16) and 8*top_k<n<32*top_k) if dsv4 and top_k==1024 and self.qkv_dtype in ('mxfp4','mxfp8') and not shared_kv_queries else {}),**(dict(boundary_extremes=n>=64*top_k) if heads==4 and self.qkv_dtype in ('mxfp4','mxfp8') else {}),**(dict(candidate_cols=self.candidates.shape[1],offsets32=self.candidates.numel()<2**31) if (self.qkv_dtype in ('mxfp4','mxfp8') and (heads==4 or (heads==32 and (top_k==2048 or glm_dual_kv)))) or glm_kv_parts==2 else {}), pdl=self.pdl)
@@ -299,6 +340,29 @@ class ThrowawayTopK:
             ('K3', selector, select_args, self.output))]
         self.stages.append(('K4', KernelLaunch(recovery, testing.JitArguments(*recovery_args), dense)))
         self._owners = (tensors, gemm_inputs, filter_inputs, sample_candidates, dense)
+
+    def _finish_dense_route(self, sampler, sample_args, sample_logits, filt, filter_args, starts, ends, top_k):
+        """Stages of the dense route: state reset, dense scoring, dense exact top-k.
+
+        ``top_k_varlen`` is exact and pads rows shorter than top_k with -1, which
+        is the selective output contract. Row lengths are recomputed on device at
+        every run, so plan changes reach a captured graph.
+        """
+        from ......topk_varlen.topk_varlen import top_k_varlen
+
+        def dense_topk(scores, row_starts, row_ends, lengths, out):
+            torch.sub(row_ends, row_starts, out=lengths)
+            top_k_varlen(scores, lengths, top_k, next_n=1, compress_ratio=1, backend='auto',
+                         return_values=False, out_indices=out)
+
+        topk_args = (self.dense_scores, starts, ends, self.dense_lengths, self.output)
+        self.stages = [
+            ('K1', KernelLaunch(sampler, testing.JitArguments(*sample_args), sample_logits)),
+            ('K2', KernelLaunch(filt, testing.JitArguments(*filter_args), self.dense_scores)),
+            # Named K3 so the pool rebinding in the public adapter leaves it alone:
+            # it takes no K or scale argument.
+            ('K3', KernelLaunch(dense_topk, testing.JitArguments(*topk_args), self.dense_scores)),
+        ]
 
     def run(self):
         for _, stage in self.stages:
