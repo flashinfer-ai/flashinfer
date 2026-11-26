@@ -85,7 +85,10 @@ class ThrowawayTopK:
         large_k = (top_k > 2048 and heads == 64 and self.qkv_dtype == 'fp8'
                    and not (native_bf16 or native_fp16)
                    and not (_filter_config or {}).get('dsv4', False))
-        dense_route = large_k and logits_dtype == torch.float32 and n <= _dense_route_max_keys(top_k)
+        # The dense buffer holds m rows of ceil256(n) scores; keep its element
+        # count within the 32-bit offsets of the dense top-k kernels.
+        dense_route = (large_k and logits_dtype == torch.float32 and n <= _dense_route_max_keys(top_k)
+                       and m * ((n + 255) // 256 * 256) < 2**31)
         open_clamped_rank = large_k and not dense_route
         self.dense_route = dense_route
         # Use exhaustive candidates only when the query span covers physical K.

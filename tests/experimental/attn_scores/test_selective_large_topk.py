@@ -129,7 +129,9 @@ def test_large_topk_routes_capture_and_replan(top_k, keys, dense):
     torch.cuda.synchronize()
     assert op._capacity_plan._engine.dense_route is dense
     assert op.error.item() == 0 and op.repair_error.item() == 0
-    _assert_exact(eager, _reference(q, weights, k, scales), _causal_ends(rows, keys), top_k)
+    _assert_exact(
+        eager, _reference(q, weights, k, scales), _causal_ends(rows, keys), top_k
+    )
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -145,7 +147,10 @@ def test_large_topk_routes_capture_and_replan(top_k, keys, dense):
         torch.cuda.synchronize()
         assert op.error.item() == 0 and op.repair_error.item() == 0
         _assert_exact(
-            result, _reference(q, weights, k, scales), _causal_ends(rows, context), top_k
+            result,
+            _reference(q, weights, k, scales),
+            _causal_ends(rows, context),
+            top_k,
         )
 
 
@@ -193,7 +198,9 @@ def test_large_topk_heavy_ties(top_k, keys, dense):
     torch.cuda.synchronize()
     assert op._capacity_plan._engine.dense_route is dense
     assert op.error.item() == 0 and op.repair_error.item() == 0
-    _assert_exact(selected, _reference(q, weights, k, scales), _causal_ends(rows, keys), top_k)
+    _assert_exact(
+        selected, _reference(q, weights, k, scales), _causal_ends(rows, keys), top_k
+    )
 
 
 def test_large_topk_dense_route_pools_and_invalid_plan():
@@ -239,7 +246,9 @@ def test_large_topk_caller_output_buffer():
     returned = op.run(q, weights, k, k_scale=scales, out=out)
     torch.cuda.synchronize()
     assert returned.data_ptr() == out.data_ptr()
-    _assert_exact(out, _reference(q, weights, k, scales), _causal_ends(rows, keys), top_k)
+    _assert_exact(
+        out, _reference(q, weights, k, scales), _causal_ends(rows, keys), top_k
+    )
 
 
 @pytest.mark.parametrize("top_k", [0, 256, 3000, 4095, 32768])
