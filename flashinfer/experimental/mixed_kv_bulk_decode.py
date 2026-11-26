@@ -84,13 +84,22 @@ def supported(q, k, v, sf, table):
     b, width = table.shape
     return (
         torch.cuda.get_device_capability(q.device) == (10, 3)
-        and 1 <= b <= 64
-        and 32 < width <= 1024
+        and 1 <= b <= 1024
+        and width > 32
         and k.shape[2:] == (64, 128)
         and q.shape[2] == 128
         and (
-            (b >= 8 and k.shape[1] in (2, 8) and q.shape[1] == 4 * k.shape[1])
-            or (k.shape[1] == 1 and q.shape[1] == 8 and width <= 168)
+            (
+                8 <= b <= 64
+                and width <= 1024
+                and k.shape[1] in (2, 8)
+                and q.shape[1] == 4 * k.shape[1]
+            )
+            or (
+                k.shape[1] == 1
+                and q.shape[1] == 8
+                and (width <= 168 or (b <= 32 and width <= 4200))
+            )
         )
         and table.stride(1) == 1
         and width <= table.stride(0) <= (2**31 - 1) // b
@@ -112,6 +121,14 @@ def supported(q, k, v, sf, table):
 def _kv_splits(batch, kv_heads, table_width):
     streams = batch * kv_heads
     if kv_heads == 1:
+        if batch > 64:
+            # Short lists already expose parallelism across requests. At high
+            # batch, a single partition avoids the split workspace and reduction.
+            return 1 if batch >= 768 else 2
+        if table_width > 256:
+            # Long P64 lists: distribute one request across more CTAs, without
+            # paying for a larger reduction once the batch fills the grid.
+            return max(2, 128 // triton.next_power_of_2(batch))
         if batch < 8:
             return 32 if batch == 1 else 16
         # Give the single-head grid enough independent KV partitions to fill an SM103.

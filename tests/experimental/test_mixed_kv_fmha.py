@@ -299,6 +299,10 @@ def test_ragged_attention_and_graph_replay(d, group):
         (169, 1, 1),
         (168, 16, 1),
         (168, 64, 1),
+        (4116, 1, 1),
+        (4200, 8, 1),
+        (168, 128, 1),
+        (168, 992, 1),
     ],
 )
 def test_short_decode_graph(layout, width, batch, hk):
@@ -338,6 +342,9 @@ def test_short_decode_graph(layout, width, batch, hk):
             ([0, 66, 1, width * 64 - 39], [0, 0, 1, 2, 3]),
         ]
     )
+    if width == 4116:
+        # One graph spans a short request and a partial final page past 256K.
+        states = [([129], [0, 1]), ([256511], [0, 1])]
     if batch in (2, 3):
         from itertools import accumulate
 
@@ -357,8 +364,8 @@ def test_short_decode_graph(layout, width, batch, hk):
         from flashinfer.experimental.mixed_kv_bulk_decode import supported
 
         assert supported(q, k, v, sf, table) == (
-            (hk == 1 and 32 < width <= 168)
-            or (layout == "HND" and batch >= 8 and width > 32)
+            (hk == 1 and 32 < width <= (4200 if batch <= 32 else 168))
+            or (hk in (2, 8) and layout == "HND" and batch >= 8 and 32 < width <= 1024)
         )
     lens = torch.tensor(lengths, device=dev, dtype=torch.int32)
     ptr = torch.tensor(offsets, device=dev, dtype=torch.int32)
