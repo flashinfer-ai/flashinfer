@@ -251,6 +251,34 @@ def test_large_topk_caller_output_buffer():
     )
 
 
+@pytest.mark.parametrize("top_k,keys,dense", [(4096, 8192, True), (4096, 16384, False)])
+def test_large_topk_nan_scores_rank_as_negative_infinity(top_k, keys, dense):
+    """A NaN score never displaces a numeric one, on either route."""
+    rows = 64
+    q, weights, k, scales = _inputs(rows, keys, seed=31)
+    weights.fill_(1)
+    scales.fill_(1)
+    k[0, 0] = float("nan")  # key 0 scores NaN for every row
+    q[0, 0, 0] = float("nan")  # row 0 scores NaN for every key
+    op = _wrapper(top_k, rows, keys)
+    qo = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    kv = torch.tensor([0, keys], device="cuda", dtype=torch.int32)
+    op.plan(qo, kv)
+    result = op.run(q, weights, k, k_scale=scales)
+    torch.cuda.synchronize()
+    assert op._capacity_plan._engine.dense_route is dense
+    assert op.error.item() == 0 and op.repair_error.item() == 0
+    ends = _causal_ends(rows, keys)
+    assert torch.all(result >= 0) and torch.all(result < ends[:, None])
+    assert not torch.any(result[1:] == 0)
+    ordered = result.sort(1).values
+    assert not torch.any(ordered[:, 1:] == ordered[:, :-1])
+    # Rows other than 0 select exactly the numeric top-k of the remaining keys.
+    scores = _reference(q[1:], weights[1:], k, scales)
+    scores[:, 0] = -torch.inf
+    _assert_exact(result[1:], scores, ends[1:], top_k)
+
+
 @pytest.mark.parametrize("top_k", [0, 256, 3000, 4095, 32768])
 def test_large_topk_rejects_unsupported_values(top_k):
     with pytest.raises(ValueError, match="top_k"):

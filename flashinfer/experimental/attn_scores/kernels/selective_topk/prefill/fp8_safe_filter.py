@@ -1226,12 +1226,12 @@ class FP8PrefillMQALogitsKernel:
                             valid=(kv_pos>=kv_start)&(kv_pos<kv_end)
                             if kv_idx%2==0:
                                 if cutlass.const_expr(self.dense_scores):
-                                    if valid:mLogits[outrow,kv_pos]=score
+                                    if valid:mLogits[outrow,kv_pos]=dense_score(score)
                                 else:
                                     cursor_even=publish_bank(score,valid,tau,0,kv_pos,cursor_even,bank_rows,self.output_dtype,pred_store=(self.pro_packed_store and bank_rows.element_type==cutlass.Int32),raw_half=self.dsv4_cast,unordered=self.dsv4_unordered,pro_raw_packed=(self.pro_packed_store and bank_rows.element_type==cutlass.Int32))
                             else:
                                 if cutlass.const_expr(self.dense_scores):
-                                    if valid:mLogits[outrow,kv_pos]=score
+                                    if valid:mLogits[outrow,kv_pos]=dense_score(score)
                                 else:
                                     cursor_even=publish_bank(score,valid,tau,0,kv_pos,cursor_even,bank_rows,self.output_dtype,pred_store=(self.pro_packed_store and bank_rows.element_type==cutlass.Int32),raw_half=self.dsv4_cast,unordered=self.dsv4_unordered,pro_raw_packed=(self.pro_packed_store and bank_rows.element_type==cutlass.Int32))
                         kv_idx=kv_idx+1
@@ -1290,12 +1290,12 @@ class FP8PrefillMQALogitsKernel:
                                 valid=(kv_pos>=kv_start)&(kv_pos<kv_end)
                                 if kv_idx%2==0:
                                     if cutlass.const_expr(self.dense_scores):
-                                        if valid:mLogits[outrow,kv_pos]=score
+                                        if valid:mLogits[outrow,kv_pos]=dense_score(score)
                                     else:
                                         cursor_even=publish_bank(score,valid,tau,0,kv_pos,cursor_even,bank_rows,self.output_dtype,pred_store=(self.pro_packed_store and bank_rows.element_type==cutlass.Int32),raw_half=self.dsv4_cast,unordered=self.dsv4_unordered,pro_raw_packed=(self.pro_packed_store and bank_rows.element_type==cutlass.Int32))
                                 else:
                                     if cutlass.const_expr(self.dense_scores):
-                                        if valid:mLogits[outrow,kv_pos]=score
+                                        if valid:mLogits[outrow,kv_pos]=dense_score(score)
                                     else:
                                         cursor_even=publish_bank(score,valid,tau,0,kv_pos,cursor_even,bank_rows,self.output_dtype,pred_store=(self.pro_packed_store and bank_rows.element_type==cutlass.Int32),raw_half=self.dsv4_cast,unordered=self.dsv4_unordered,pro_raw_packed=(self.pro_packed_store and bank_rows.element_type==cutlass.Int32))
                             kv_idx=kv_idx+1
@@ -1354,12 +1354,12 @@ class FP8PrefillMQALogitsKernel:
                                 valid=True if cutlass.const_expr(self.dsv4_full_tiles) else (kv_pos>=kv_start)&(kv_pos<kv_end)
                                 if cutlass.const_expr(kv_unroll%2==0):
                                     if cutlass.const_expr(self.dense_scores):
-                                        if valid:mLogits[outrow,kv_pos]=score
+                                        if valid:mLogits[outrow,kv_pos]=dense_score(score)
                                     else:
                                         cursor_even=publish_bank(score,valid,tau,0,kv_pos,cursor_even,bank_rows,self.output_dtype,pred_store=(self.pro_packed_store and bank_rows.element_type==cutlass.Int32),raw_half=self.dsv4_cast,unordered=self.dsv4_unordered,pro_raw_packed=(self.pro_packed_store and bank_rows.element_type==cutlass.Int32))
                                 else:
                                     if cutlass.const_expr(self.dense_scores):
-                                        if valid:mLogits[outrow,kv_pos]=score
+                                        if valid:mLogits[outrow,kv_pos]=dense_score(score)
                                     else:
                                         cursor_even=publish_bank(score,valid,tau,0,kv_pos,cursor_even,bank_rows,self.output_dtype,pred_store=(self.pro_packed_store and bank_rows.element_type==cutlass.Int32),raw_half=self.dsv4_cast,unordered=self.dsv4_unordered,pro_raw_packed=(self.pro_packed_store and bank_rows.element_type==cutlass.Int32))
                             kv_idx=kv_idx+1
@@ -1417,12 +1417,12 @@ class FP8PrefillMQALogitsKernel:
                             valid=(kv_pos>=kv_start)&(kv_pos<kv_end)
                             if kv_idx%2==0:
                                 if cutlass.const_expr(self.dense_scores):
-                                    if valid:mLogits[outrow,kv_pos]=score
+                                    if valid:mLogits[outrow,kv_pos]=dense_score(score)
                                 else:
                                     cursor_even=publish_bank(score,valid,tau,0,kv_pos,cursor_even,bank_rows,self.output_dtype,pred_store=(self.pro_packed_store and bank_rows.element_type==cutlass.Int32),raw_half=self.dsv4_cast,unordered=self.dsv4_unordered,pro_raw_packed=(self.pro_packed_store and bank_rows.element_type==cutlass.Int32))
                             else:
                                 if cutlass.const_expr(self.dense_scores):
-                                    if valid:mLogits[outrow,kv_pos]=score
+                                    if valid:mLogits[outrow,kv_pos]=dense_score(score)
                                 else:
                                     cursor_even=publish_bank(score,valid,tau,0,kv_pos,cursor_even,bank_rows,self.output_dtype,pred_store=(self.pro_packed_store and bank_rows.element_type==cutlass.Int32),raw_half=self.dsv4_cast,unordered=self.dsv4_unordered,pro_raw_packed=(self.pro_packed_store and bank_rows.element_type==cutlass.Int32))
                         kv_idx=kv_idx+1
@@ -1768,6 +1768,18 @@ def publish_bank(score,active,tau,row,index,cursor,bank_rows,dtype:cutlass.Const
                 bank_rows[row,pos]=bank_rows.element_type(encode(value,index,dtype,bank_rows.element_type==cutlass.Int32))
         next_cursor=cursor+total
     return next_cursor
+
+
+@cute.jit
+def dense_score(score):
+    """Score stored by the dense route.
+
+    Candidate selection ranks a NaN score as -inf (score_key, numeric_bucket).
+    A dense top-k orders the stored values themselves, so the same rule is
+    applied here, once per key, before the store."""
+    value=cutlass.Float32(score)
+    if value!=value:value=cutlass.Float32(float('-inf'))
+    return value
 
 
 from .weighted_heads import weighted_partial_cached
