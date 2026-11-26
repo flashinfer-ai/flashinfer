@@ -27,7 +27,9 @@ plan(): prefix copy, validation,
 row metadata, scorer schedules, and sampling-metadata refresh.
 
 Layer is one indexer TopK operation for one layer. Full calls
-fp8_paged_mqa_logits followed by top_k_varlen(backend="gvr_2"); selective calls
+fp8_paged_mqa_logits followed by top_k_varlen(backend="gvr_2"), or
+top_k_varlen(backend="auto") for --top-k above 2048, which gvr_2 does not
+serve (the result key stays full_gvr2); selective calls
 run(), including sampling, candidate publication, selection, and exact repair.
 For L indexer layers, model cost per forward pass is per-step setup + L * layer;
 a standalone single call costs per-step setup + layer.

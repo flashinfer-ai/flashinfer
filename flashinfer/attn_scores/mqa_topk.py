@@ -34,6 +34,11 @@ class FP8MQATopKWrapper:
     before compression. It defaults to floor(max_context_length / ratio).
     MXFP4 and MXFP8 storage must be padded to a multiple of 256 rows.
 
+    ``top_k`` is 512, 1024, 2048, 4096, 8192 or 16384. Values above 2048 have
+    no named model policy; on the H64 FP8 path with FP32 logits and at most
+    ``2 * top_k + 4096`` physical keys they score densely and select with
+    ``top_k_varlen`` instead of sampling a threshold.
+
     Selective scoring infers its model policy from ``num_heads``, ``head_dim``,
     ``top_k`` and ``compression_ratio``. An optional ``model_config`` name
     must agree with those fields. Explicit Qwen configuration requires weights ``1/sqrt(128)``

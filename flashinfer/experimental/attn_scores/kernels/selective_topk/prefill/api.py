@@ -23,12 +23,20 @@ from .queue_recovery_compile import _compile_gemm
 from .crossing_precounted_mxfp4 import compile_selector as compile_mxfp4_selector
 
 
-# Large top_k uses dense scores plus a dense exact top-k while the physical key
-# count is at most _DENSE_ROUTE_NUM/_DENSE_ROUTE_DEN times top_k. Measured on
-# B200 (H64 FP8, K=8192, Q 1024..8192): the dense route is 6-12% ahead of the
-# sampled route at 2 K keys and 1-4% behind at 3 K. The crossover follows the
-# dense top-k backend, so re-measure when top_k_varlen gains a faster large-K path.
-_DENSE_ROUTE_NUM, _DENSE_ROUTE_DEN = 5, 2
+def _dense_route_max_keys(top_k):
+    """Largest physical key count served by the dense route for a large top_k.
+
+    Measured on B200 (H64 FP8, FP32 logits, Q 1024..8192), dense route time over
+    sampled route time:
+
+        top_k  4096: 0.84-0.99 at 2.5-3 K keys, 0.99-1.05 at 4 K
+        top_k  8192: 0.95-0.98 at 2.5 K keys,   1.01-1.04 at 3 K
+        top_k 16384: 1.02 at 2.5 K keys,        1.08-1.10 at 3 K
+
+    The crossover follows the dense top-k backend (top_k_varlen), so re-measure
+    when that gains a faster path for these top_k values.
+    """
+    return 2 * top_k + 4096
 
 
 class ThrowawayTopK:
@@ -63,11 +71,9 @@ class ThrowawayTopK:
                                        num_heads=heads, logits_dtype=logits_dtype)
         native_bf16 = math_mode == 'native_bf16'
         native_fp16 = math_mode == 'native_fp16'
-        # Use exhaustive candidates only when the query span covers physical K.
-        # Earlier context still requires sampled thresholds.
         # top_k above 2048 on the generic H64 FP8 path.
         #
-        # Dense route (n <= 2.5 * top_k, FP32 logits): once K is a
+        # Dense route (n <= 2 * top_k + 4096, FP32 logits): once K is a
         # large fraction of the keys, 8-byte candidate records outweigh a dense
         # 4-byte score row, the sampled threshold prunes little and K3 dominates
         # the K-dependent cost. K2 then stores dense scores and an exact dense
@@ -79,11 +85,13 @@ class ThrowawayTopK:
         large_k = (top_k > 2048 and heads == 64 and self.qkv_dtype == 'fp8'
                    and not (native_bf16 or native_fp16)
                    and not (_filter_config or {}).get('dsv4', False))
-        dense_route = large_k and logits_dtype == torch.float32 and _DENSE_ROUTE_DEN * n <= _DENSE_ROUTE_NUM * top_k
+        dense_route = large_k and logits_dtype == torch.float32 and n <= _dense_route_max_keys(top_k)
         open_clamped_rank = large_k and not dense_route
         self.dense_route = dense_route
-        # The dense route reuses the short-domain K1 only to reset per-run state
-        # and prepare the head weights; it never reads a threshold.
+        # Use exhaustive candidates only when the query span covers physical K.
+        # Earlier context still requires sampled thresholds. The dense route
+        # reuses that short-domain K1 only to reset per-run state and prepare
+        # the head weights; it never reads a threshold.
         exhaustive = dense_route or (not open_clamped_rank and not (heads in (4,32) and (native_bf16 or native_fp16)) and self.qkv_dtype != 'mxfp8' and n <= 4 * top_k and n * compression_ratio <= m)
         if m == 0 or not 0 < n <= 1048576:
             raise ValueError('requires nonempty Q and 1..1M keys')

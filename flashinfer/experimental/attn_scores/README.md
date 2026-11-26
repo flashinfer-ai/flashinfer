@@ -4,7 +4,8 @@
 It uses `backend="cutedsl"`, the only supported backend.
 
 Selective prefill accepts
-H4/H32/H64, D128, TopK 512/1024/2048, compression ratio 1 or 4, and FP8,
+H4/H32/H64, D128, TopK 512/1024/2048/4096/8192/16384, compression ratio 1 or
+4, and FP8,
 MXFP8 or MXFP4 inputs. Selective prefill supports a single request and at most
 1,048,576 keys after pooling; decode is unsupported. Q capacity must be a
 multiple of 64, 8 or 4 for H4, H32 or H64 respectively. Output indices are
@@ -19,6 +20,21 @@ FP32 logits storage and FP32 or BF16 weights are supported by selective.
 `native_bf16` and `native_fp16` select native head accumulation and require
 matching logits storage. The selective default is `relu_fast` for FP8 and
 MXFP4, and `relu_strict` for MXFP8. MXFP8 rejects `relu_fast`.
+
+TopK above 2048 has no named model policy. On the H64 FP8 path it is routed by
+the physical key count N of the wrapper (`num_keys`):
+
+- N <= 2 TopK + 4096 with FP32 logits: the filter stores dense FP32 scores and
+  `top_k_varlen` selects exactly. With TopK a large fraction of the keys a
+  sampled threshold prunes little, so this route skips sampling, candidate
+  records and recovery, and holds one FP32 score per (query row, key) instead
+  of the candidate arena.
+- longer contexts, and half-precision logits: the sampled chain, with rows
+  barely wider than TopK selected in place instead of through recovery.
+
+H4/H32 and block-scaled inputs run the generic sampled chain for these TopK
+values. They are exact but not tuned: below about 4 TopK keys they can be
+slower than `fp8_paged_mqa_logits` followed by `top_k_varlen`.
 
 `model_config` may select a named model policy. Its shape must match the
 wrapper configuration. Qwen's fixed-weight and unit-scale numerical contract
@@ -37,7 +53,8 @@ padded capacity, planning, graph replay and lifetime behavior.
 Calling `FP8MQATopKWrapper` is explicit opt-in and emits `ExperimentalWarning`.
 It is not chosen by automatic routing; this API accepts `backend="cutedsl"`,
 not `backend="auto"`. It supports batch-1 prefill on SM100/SM103, H4/H32/H64,
-D128, TopK 512/1024/2048, and compression ratios 1 or 4. The capacity limit
+D128, TopK 512/1024/2048/4096/8192/16384, and compression ratios 1 or 4. The
+capacity limit
 is 1,048,576 keys after pooling.
 
 `next_n` optionally asserts an exact query-row count. `host_length_hints`
