@@ -715,6 +715,124 @@ def test_gvr2_rejects_bad_top_k():
         flashinfer.top_k_varlen(logits, seq_lens, 768, pre_idx=pre_idx, backend="gvr_2")
 
 
+# ---------------------------------------------------------------------------
+# top_k above 2048 (decode mode): the large-K streaming plan of the gvr_2 host
+# ---------------------------------------------------------------------------
+
+
+def _large_k_case(batch, msl, top_k, seed, pattern="randn"):
+    gen = torch.Generator(device=_DEV).manual_seed(seed)
+    if pattern == "ties":
+        # a handful of distinct values: the k-th value is a large tie class
+        logits = torch.randint(0, 6, (batch, msl), generator=gen, device=_DEV).float()
+    else:
+        logits = torch.randn(batch, msl, generator=gen, device=_DEV) - 2.0
+    # full rows, a row just above k, a row at k, short rows and an empty row
+    kv = [msl, top_k + 1, top_k, top_k - 1, msl // 2 + 3, 5, 0, msl - 7]
+    kv = [kv[i % len(kv)] if i % len(kv) or i < len(kv) else msl for i in range(batch)]
+    seq_lens = torch.tensor(kv, dtype=torch.int32, device=_DEV)
+    return logits, seq_lens, kv
+
+
+@requires_gvr2
+@pytest.mark.parametrize(
+    "top_k,batch,msl",
+    [
+        (4096, 3, 16384),
+        (4096, 64, 65536),
+        (4096, 200, 32768),
+        (8192, 1, 262144),
+        (8192, 8, 65536),
+        (8192, 40, 262144),
+        (8192, 160, 32768),
+        (16384, 4, 65536),
+    ],
+)
+@pytest.mark.parametrize("pattern", ["randn", "ties"])
+def test_gvr2_large_k_exactness(top_k, batch, msl, pattern):
+    """Every engine class of the large-K plan (SPLIT slab, unsplit BLK 1024 and
+    BLK 512) against the tie-aware oracle, hint-free and hinted."""
+    logits, seq_lens, kv = _large_k_case(batch, msl, top_k, seed=41, pattern=pattern)
+    n_r = _row_valid_lens(kv, batch, 1, 1, msl)
+    indices, _ = flashinfer.top_k_varlen(logits, seq_lens, top_k, backend="gvr_2")
+    _check_varlen_rows(logits, indices, n_r, top_k)
+    hint = torch.zeros(batch, top_k, dtype=torch.int32, device=_DEV)
+    indices, _ = flashinfer.top_k_varlen(
+        logits, seq_lens, top_k, pre_idx=hint, backend="gvr_2"
+    )
+    _check_varlen_rows(logits, indices, n_r, top_k)
+
+
+@requires_gvr2
+@pytest.mark.parametrize("top_k,batch,msl", [(4096, 8, 65536), (8192, 64, 131072)])
+def test_gvr2_large_k_cuda_graph(top_k, batch, msl):
+    """Capture then replay with logits and lengths rewritten in place, rows
+    crossing the n <= k boundary in both directions."""
+    gen = torch.Generator(device=_DEV).manual_seed(43)
+    logits = torch.randn(batch, msl, generator=gen, device=_DEV) - 2.0
+    kv0 = [msl, msl // 2, top_k + 300, top_k - 200, 4 * top_k, 3, msl - 1, top_k]
+    kv0 = [kv0[i % len(kv0)] for i in range(batch)]
+    seq_lens = torch.tensor(kv0, dtype=torch.int32, device=_DEV)
+    out_i = torch.full((batch, top_k), -7, dtype=torch.int32, device=_DEV)
+    # the default workspace slab is per stream: warm up on the capturing one
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        flashinfer.top_k_varlen(
+            logits, seq_lens, top_k, backend="gvr_2", out_indices=out_i
+        )
+    torch.cuda.current_stream().wait_stream(s)
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g, stream=s):
+        flashinfer.top_k_varlen(
+            logits, seq_lens, top_k, backend="gvr_2", out_indices=out_i
+        )
+    for d in [0, 517, -400, 1551, -1200]:
+        kv = [min(max(v + d, 0), msl) for v in kv0]
+        seq_lens.copy_(torch.tensor(kv, dtype=torch.int32, device=_DEV))
+        logits.copy_(torch.randn(batch, msl, generator=gen, device=_DEV) - 2.0)
+        out_i.fill_(-7)
+        g.replay()
+        torch.cuda.synchronize()
+        _check_varlen_rows(logits, out_i, _row_valid_lens(kv, batch, 1, 1, msl), top_k)
+
+
+@requires_gvr2
+def test_gvr2_large_k_auto_routing():
+    """auto takes gvr_2 for top_k 4096 / 8192 from num_cols >= 4 * top_k, keeps
+    the radix order below that and for 16384, and stays exact either way."""
+    for top_k, msl, first in [
+        (4096, 16384, True),
+        (8192, 65536, True),
+        (8192, 262144, True),
+        (4096, 12288, False),
+        (8192, 16384, False),
+        (16384, 131072, False),
+    ]:
+        batch = 4
+        logits, seq_lens, kv = _large_k_case(batch, msl, top_k, seed=47)
+        indices, _ = flashinfer.top_k_varlen(logits, seq_lens, top_k, backend="auto")
+        order = flashinfer.top_k_varlen.suitable_auto_backends
+        assert (order[0] == "gvr_2") is first, (top_k, msl, order)
+        assert "gvr_2" in order and "gvr" not in order
+        _check_varlen_rows(
+            logits, indices, _row_valid_lens(kv, batch, 1, 1, msl), top_k
+        )
+
+
+@requires_gvr2
+def test_gvr2_large_k_rejects_windowed_mode():
+    """The windowed (prefill) engines keep the upstream top_k domain."""
+    logits = torch.randn(4, 16384, dtype=torch.float32, device=_DEV)
+    lens = torch.full((4,), 8192, dtype=torch.int32, device=_DEV)
+    starts = torch.zeros(4, dtype=torch.int32, device=_DEV)
+    with pytest.raises(Exception, match=r"not supported|Problem size"):
+        flashinfer.top_k_varlen(
+            logits, lens, 4096, row_starts=starts, backend="gvr_2"
+        )
+
+
 @requires_gvr2
 def test_gvr2_auto_selects_gvr2():
     """With fp32 + pre_idx, auto must pick gvr_2 first (it won 211/213
