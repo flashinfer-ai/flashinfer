@@ -20,7 +20,8 @@ masked routes and int32 and int64 ids, at the hidden sizes of DeepSeek-V4.1
 Flash (5120), V4-Flash (4096), V4-Pro (7168), Kimi-K3 (3584) and HY4 (6144).
 A captured stager replays new batches to the same bytes.
 
-Run on one SM100 / SM103 GPU::
+Run on one SM100, SM103 or SM107 GPU, with ``CUTE_DSL_ARCH`` naming its
+architecture (``sm_100a``, ``sm_103a`` or ``sm_107a``)::
 
     CUTE_DSL_ARCH=sm_103a pytest tests/moe_ep/test_nvlink_one_sided_megamoe_staging.py
 """
@@ -34,7 +35,14 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-pytestmark = pytest.mark.arch_blackwell
+# The stager runs on every device of the NVLinkOneSided MegaMoE: SM100 and
+# SM103 (Blackwell) and SM107 (Rubin). The conftest's arch markers admit
+# Blackwell or Rubin, never both, so the module checks the device itself.
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
+    reason="the NVLinkOneSided MegaMoE stager runs on SM100, SM103 or SM107",
+)
 
 _SF_VEC = 32
 # (hidden, top_k) of the models above.

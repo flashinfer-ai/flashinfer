@@ -1,8 +1,10 @@
 """W4A8 NVLinkOneSided MegaMoE (``sm103_mxfp8_mxfp4_bf16_nvlink_one_sided``) vs a Torch oracle.
 
-Launch one rank per SM103 (B300) or SM100 (B200) GPU at the EP size under
-test, with ``CUTE_DSL_ARCH`` naming the device's architecture (``sm_100a`` on
-B200)::
+Launch one rank per SM103 (B300), SM100 (B200) or SM107 (GR100) GPU at the EP
+size under test, with ``CUTE_DSL_ARCH`` naming the device's architecture
+(``sm_100a`` on B200, ``sm_107a`` on GR100, which runs the
+``sm107_mxfp8_mxfp4_bf16_nvlink_one_sided`` backend and skips the shared-expert
+cases)::
 
     CUTE_DSL_ARCH=sm_103a torchrun --standalone --nproc_per_node=4 -m pytest \\
         tests/moe_ep/test_moe_ep_nvlink_one_sided_megamoe_multirank.py -v
@@ -113,8 +115,12 @@ from typing import Optional
 
 import pytest
 
-# Device capabilities the backend admits: SM100 (B200) and SM103 (B300).
+# Device capabilities the backends admit: SM100 (B200) and SM103 (B300) run
+# ``sm103_...``, SM107 (GR100) runs ``sm107_...``. The tests check the device
+# themselves (``_init_distributed``) rather than through an arch marker, since
+# the conftest's arch markers admit Blackwell or Rubin, never both.
 BLACKWELL_CAPABILITIES = ((10, 0), (10, 3))
+RUBIN_CAPABILITY = (10, 7)
 HIDDEN = 4096
 INTERMEDIATE = 2048
 EXPERTS = 256
@@ -708,8 +714,11 @@ def _init_distributed():
 
     if not torch.cuda.is_available():
         pytest.skip("needs CUDA")
-    if torch.cuda.get_device_capability() not in BLACKWELL_CAPABILITIES:
-        pytest.skip("the NVLinkOneSided MegaMoE requires SM100 or SM103")
+    if torch.cuda.get_device_capability() not in (
+        *BLACKWELL_CAPABILITIES,
+        RUBIN_CAPABILITY,
+    ):
+        pytest.skip("the NVLinkOneSided MegaMoE requires SM100, SM103 or SM107")
     rank, world = _launcher_ranks()
     if world < 2 or EXPERTS % world:
         pytest.skip("needs a torchrun launch with an EP size dividing 256")
@@ -720,6 +729,20 @@ def _init_distributed():
             backend="nccl", device_id=torch.device("cuda", local_rank)
         )
     return rank, world
+
+
+def _config_type() -> type:
+    """The kernel config of the current device's backend."""
+    import torch
+
+    from flashinfer.moe_ep import (
+        Sm103_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig,
+        Sm107_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig,
+    )
+
+    if torch.cuda.get_device_capability() == RUBIN_CAPABILITY:
+        return Sm107_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig
+    return Sm103_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig
 
 
 def _layer(
@@ -742,14 +765,20 @@ def _layer(
 ):
     """The layer under test: SwiGLU with ``CLAMP``, or with ``situ``
     (``(situ_beta, situ_linear_beta)``) SiTU without a clamp."""
+    import torch
+
     from flashinfer.moe_ep import (
         BootstrapConfig,
         FleetParams,
         MegaConfig,
         MoEEpLayer,
-        Sm103_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig,
     )
 
+    if (
+        shared_fields.get("shared_expert")
+        and torch.cuda.get_device_capability() == RUBIN_CAPABILITY
+    ):
+        pytest.skip("the shared expert runs on SM100 and SM103 only")
     return MoEEpLayer(
         BootstrapConfig(world_size=world, rank=rank, process_group=process_group),
         FleetParams(
@@ -759,7 +788,7 @@ def _layer(
         ),
         weights,
         backend=MegaConfig(
-            megakernel=Sm103_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig(
+            megakernel=_config_type()(
                 intermediate_size=problem.intermediate,
                 top_k=problem.topk,
                 **(
@@ -1091,9 +1120,8 @@ def _check_and_reproduce(
 # ----------------------------------------------------------------------------
 
 
-@pytest.mark.arch_blackwell
 def test_init_builds_engine(dist_not_initialized):
-    """On SM100 / SM103 ``validate_init`` builds the engine, so its limits fail at init.
+    """On SM100 / SM103 / SM107 ``validate_init`` builds the engine, so its limits fail at init.
 
     Among them the capacity of the Sentinel dispatch, which stages a rank's
     whole top-k plane in shared memory: forced by ``sync_protocol="sentinel"``
@@ -1106,20 +1134,19 @@ def test_init_builds_engine(dist_not_initialized):
         BootstrapConfig,
         FleetParams,
         MoEEpConfigError,
-        Sm103_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig,
     )
     from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
 
-    blackwell = (
-        torch.cuda.is_available()
-        and torch.cuda.get_device_capability() in BLACKWELL_CAPABILITIES
+    supported = torch.cuda.is_available() and torch.cuda.get_device_capability() in (
+        *BLACKWELL_CAPABILITIES,
+        RUBIN_CAPABILITY,
     )
-    if not blackwell:
-        pytest.skip("the NVLinkOneSided MegaMoE requires SM100 or SM103")
+    if not supported:
+        pytest.skip("the NVLinkOneSided MegaMoE requires SM100, SM103 or SM107")
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
     bootstrap = BootstrapConfig(world_size=4, rank=1, auto_bootstrap=False)
     kernel = create_mega_kernel(
-        Sm103_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig(
+        _config_type()(
             intermediate_size=INTERMEDIATE, top_k=TOPK, activation_clamp=CLAMP
         )
     )
@@ -1149,7 +1176,7 @@ def test_init_builds_engine(dist_not_initialized):
     forced = {}
     for protocol in ("auto", "fence", "sentinel"):
         forced[protocol] = create_mega_kernel(
-            Sm103_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig(
+            _config_type()(
                 intermediate_size=INTERMEDIATE,
                 top_k=TOPK,
                 activation_clamp=CLAMP,
@@ -1172,7 +1199,6 @@ def test_init_builds_engine(dist_not_initialized):
 
 
 @pytest.mark.gpu_2
-@pytest.mark.arch_blackwell
 @pytest.mark.parametrize(
     "capacity, sync_protocol, knobs",
     [
@@ -1475,7 +1501,6 @@ def test_layer_vs_oracle(request, capacity, sync_protocol, knobs):
 
 
 @pytest.mark.gpu_2
-@pytest.mark.arch_blackwell
 @pytest.mark.parametrize(
     "capacity", [SENTINEL_CAPACITY, GROUPED_CAPACITY], ids=["sentinel", "grouped"]
 )
@@ -1624,7 +1649,6 @@ def test_die_local_weights(request, capacity):
 
 
 @pytest.mark.gpu_2
-@pytest.mark.arch_blackwell
 @pytest.mark.parametrize(
     "capacity, sync_protocol, knobs",
     [
@@ -1732,7 +1756,6 @@ def test_reduce_topk_in_kernel(request, capacity, sync_protocol, knobs):
 
 
 @pytest.mark.gpu_2
-@pytest.mark.arch_blackwell
 @pytest.mark.parametrize(
     "pool_rows, fallback",
     [
@@ -1815,7 +1838,6 @@ def test_token_pool_capacity(request, pool_rows, fallback):
 
 
 @pytest.mark.gpu_4
-@pytest.mark.arch_blackwell
 def test_layer_on_ep_subgroup(request):
     """EP2 on each half of a 4-rank world: symmetric memory follows the EP group."""
     import torch
@@ -1853,7 +1875,6 @@ def test_layer_on_ep_subgroup(request):
 
 
 @pytest.mark.gpu_2
-@pytest.mark.arch_blackwell
 @pytest.mark.parametrize(
     "capacity, knobs, fields",
     [
@@ -2031,7 +2052,6 @@ def test_shared_expert(request, capacity, knobs, fields):
 
 
 @pytest.mark.gpu_2
-@pytest.mark.arch_blackwell
 @pytest.mark.parametrize("shared", [False, True], ids=["routed", "shared_expert"])
 @pytest.mark.parametrize("quantize_input", [True, False], ids=["bf16", "prequantized"])
 def test_one_launch_staging(monkeypatch, quantize_input, shared):
@@ -2124,7 +2144,6 @@ def test_one_launch_staging(monkeypatch, quantize_input, shared):
 
 
 @pytest.mark.gpu_2
-@pytest.mark.arch_blackwell
 @pytest.mark.parametrize(
     "capacity, knobs, fields",
     [
@@ -2281,7 +2300,6 @@ def test_routing_weights_after_fc2(request, capacity, knobs, fields):
 
 
 @pytest.mark.gpu_8
-@pytest.mark.arch_blackwell
 @pytest.mark.parametrize(
     "capacity, routing",
     [(capacity, routing) for capacity in KIMI_K3_PATHS for routing in KIMI_K3_ROUTINGS],
@@ -2337,7 +2355,6 @@ def test_kimi_k3(request, capacity, routing):
 
 
 @pytest.mark.gpu_2
-@pytest.mark.arch_blackwell
 @pytest.mark.parametrize("case", list(SITU_CASES))
 def test_situ(request, case):
     """SiTU matches both oracles in its own numerics, misses SwiGLU's, and reproduces its output bit for bit.

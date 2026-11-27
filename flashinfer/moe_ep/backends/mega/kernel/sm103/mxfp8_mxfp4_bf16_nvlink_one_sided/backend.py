@@ -7,7 +7,9 @@ schedule and protocols from the workspace capacity, EP size, routing shape and
 protocols. On an SM100 or SM103
 device ``validate_init`` builds the engine for that configuration (no
 allocation, no compile; the CuTe DSL targets the device's own architecture),
-so its geometry and shared-memory checks run at layer construction.
+so its geometry and shared-memory checks run at layer construction. The SM107
+backend (``sm107_mxfp8_mxfp4_bf16_nvlink_one_sided``) is this class with Rubin's
+capabilities and engine config.
 Workspaces are torch symmetric-memory allocations on the EP process group,
 shared by every layer with the same engine configuration. The kernel compiles
 on a workspace's first launch, so a workspace is captured into a CUDA graph
@@ -69,18 +71,18 @@ def _build_engine(config) -> None:
     """Construct the engine for ``config`` without allocating or compiling.
 
     Runs the engine's geometry and shared-memory plan checks; imports the CuTe
-    DSL and needs an SM100 or SM103 device. Each configuration is built once
-    per process.
+    DSL and needs a device of the config's architecture. Each configuration is
+    built once per process.
     """
     if config in _BUILT_ENGINE_CONFIGS:
         return
-    buffer_type = _frontend().Sm100GenphaseSymmBuffer
+    buffer_type = _frontend().genphase_symm_buffer_type(config)
     buffer_type._configure_dsl()
     try:
         buffer_type._build_kernel(config)
     except (ValueError, NotImplementedError) as exc:
         raise MoEEpConfigError(
-            f"{KERNEL_NAME} cannot build its engine for hidden {config.hidden}, "
+            f"The NVLinkOneSided MegaMoE cannot build its engine for hidden {config.hidden}, "
             f"intermediate {config.intermediate}, top_k {config.num_topk}, "
             f"{config.max_tokens_per_rank} tokens per rank and tile "
             f"{config.resolved_mma_tiler_mnk}: {exc}"
@@ -98,6 +100,9 @@ def _distributed() -> bool:
 @register_mega_kernel(KERNEL_NAME)
 class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
     supports_output_view = True
+    # The device capabilities this backend admits, as its errors name them.
+    supported_capabilities: tuple[tuple[int, int], ...] = _SUPPORTED_CAPABILITIES
+    supported_devices = "sm_100 or sm_103 (Blackwell)"
 
     def __init__(
         self, config: Sm103_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig
@@ -111,6 +116,11 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
     def kernel_name(cls) -> str:
         return KERNEL_NAME
 
+    @staticmethod
+    def _engine_config_type() -> type:
+        """The frontend's engine config class of this backend's architecture."""
+        return _frontend().Sm100GenphaseMoeConfig
+
     def _knob_overrides(self) -> dict[str, Any]:
         """Validated engine overrides; lists (from JSON) become tuples."""
         knobs = self._kernel_config.knobs
@@ -118,12 +128,12 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
             return {}
         if not isinstance(knobs, dict):
             raise MoEEpConfigError(
-                f"{KERNEL_NAME} knobs must be None or a dictionary (no autotuner)"
+                f"{self.kernel_name()} knobs must be None or a dictionary (no autotuner)"
             )
         unknown = set(knobs) - _frontend().TUNING_FIELDS
         if unknown:
             raise MoEEpConfigError(
-                f"unknown {KERNEL_NAME} knobs {sorted(unknown)}; "
+                f"unknown {self.kernel_name()} knobs {sorted(unknown)}; "
                 f"allowed: {sorted(_frontend().TUNING_FIELDS)}"
             )
         return {
@@ -146,12 +156,12 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
         k = self._kernel_config
         if fleet_params.token_hidden_size % _HIDDEN_ALIGNMENT:
             raise MoEEpConfigError(
-                f"{KERNEL_NAME} requires token_hidden_size to be a multiple of "
+                f"{self.kernel_name()} requires token_hidden_size to be a multiple of "
                 f"{_HIDDEN_ALIGNMENT}, got {fleet_params.token_hidden_size}"
             )
         if k.top_k > _MAX_TOP_K:
             raise MoEEpConfigError(
-                f"{KERNEL_NAME} supports top_k up to {_MAX_TOP_K}, got {k.top_k}"
+                f"{self.kernel_name()} supports top_k up to {_MAX_TOP_K}, got {k.top_k}"
             )
         frontend = _frontend()
         fields = frontend.nvlink_one_sided_tiling(
@@ -163,7 +173,7 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
         )
         fields.update(self._knob_overrides())
         try:
-            config = frontend.Sm100GenphaseMoeConfig(
+            config = self._engine_config_type()(
                 num_total_experts=fleet_params.num_experts,
                 max_tokens_per_rank=fleet_params.max_tokens_per_rank,
                 num_topk=k.top_k,
@@ -202,9 +212,9 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
         on_device = torch.cuda.is_available()
         if on_device:
             cc = torch.cuda.get_device_capability()
-            if cc not in _SUPPORTED_CAPABILITIES:
+            if cc not in self.supported_capabilities:
                 raise MoEEpArchError(
-                    f"{KERNEL_NAME} requires sm_100 or sm_103 (Blackwell); host has "
+                    f"{self.kernel_name()} requires {self.supported_devices}; host has "
                     f"sm_{cc[0]}{cc[1]}"
                 )
         validate_mega_fleet_params(
@@ -253,12 +263,12 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
             dist.all_gather_object(proposals, proposal, group=self.ep_comm_group)
             if any(p != proposal for p in proposals):
                 raise MoEEpConfigError(
-                    f"{KERNEL_NAME} engine configuration differs across EP ranks"
+                    f"{self.kernel_name()} engine configuration differs across EP ranks"
                 )
 
     def _create_workspace(self, config) -> Any:
         try:
-            return _frontend().Sm100GenphaseSymmBuffer(
+            return _frontend().genphase_symm_buffer_type(config)(
                 config, process_group=self._ep_comm_group
             )
         except ValueError as exc:
@@ -268,7 +278,7 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
         config = self._engine_config(fleet_params)
         self._check_selection(config)
         key = (
-            KERNEL_NAME,
+            self.kernel_name(),
             torch.cuda.current_device(),
             id(self._ep_comm_group),
             config,
@@ -343,10 +353,10 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
         is host-only and stays legal.
         """
         if workspace._destroyed:
-            raise MoEEpConfigError(f"{KERNEL_NAME} workspace has been destroyed")
+            raise MoEEpConfigError(f"{self.kernel_name()} workspace has been destroyed")
         if workspace._compiled is None:
             raise MoEEpConfigError(
-                f"{KERNEL_NAME} workspace is not compiled for CUDA graph capture; "
+                f"{self.kernel_name()} workspace is not compiled for CUDA graph capture; "
                 "run layer.warmup(...) (with workspace= for an explicit handle) "
                 "on every EP rank first"
             )

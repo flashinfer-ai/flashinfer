@@ -265,13 +265,13 @@ class Sm103_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig:
             )
         if self.knobs is not None and not isinstance(self.knobs, dict):
             raise ValueError(
-                f"{KERNEL_NAME} knobs must be None or a dictionary of engine "
+                f"{self.kernel_name} knobs must be None or a dictionary of engine "
                 f"overrides (there is no autotuner), got {self.knobs!r}"
             )
         protocol_knobs = sorted(set(self.knobs or ()) & set(_PROTOCOL_FIELDS))
         if protocol_knobs:
             raise ValueError(
-                f"{KERNEL_NAME} knobs cannot set {protocol_knobs}; select the "
+                f"{self.kernel_name} knobs cannot set {protocol_knobs}; select the "
                 "protocols with sync_protocol ('sentinel': the Sentinel dispatch "
                 "and combine, 'fence': the pull dispatch and the Fence combine, "
                 "'auto': chosen from the capacity)"

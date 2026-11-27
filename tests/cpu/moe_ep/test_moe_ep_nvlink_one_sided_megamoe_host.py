@@ -6,8 +6,10 @@ importing the CuTe DSL: registration and exports, config and knob validation,
 the shapes and devices ``validate_init`` rejects, the CUDA graph capture guard,
 the activation (SwiGLU or SiTU) and its engine configs, the shared expert's
 config and weights, and the host mirror of the main kernel's token tile
-choice. The engine path each capacity resolves to is asserted by the
-layer-vs-oracle cases in
+choice; and the same backend on SM107
+(``sm107_mxfp8_mxfp4_bf16_nvlink_one_sided``): its registration, devices,
+engine config and ``sync_protocol``. The engine path each capacity resolves
+to is asserted by the layer-vs-oracle cases in
 ``tests/moe_ep/test_moe_ep_nvlink_one_sided_megamoe_multirank.py``.
 """
 
@@ -23,11 +25,15 @@ from flashinfer.moe_ep import (
     FleetParams,
     MoEEpConfigError,
     Sm103_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig as Config,
+    Sm107_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig as RubinConfig,
     preprocess_sm103_mxfp4_nvlink_one_sided_mega_weights,
 )
 from flashinfer.moe_ep.backends.mega.kernel.sm103.mxfp8_mxfp4_bf16_nvlink_one_sided import (
     Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend,
     preprocess_mega_weights,
+)
+from flashinfer.moe_ep.backends.mega.kernel.sm107.mxfp8_mxfp4_bf16_nvlink_one_sided import (
+    Sm107Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend,
 )
 from flashinfer.moe_ep.core.kernel.registry import (
     _available_mega_kernels,
@@ -37,6 +43,7 @@ from flashinfer.moe_ep.core.kernel.registry import (
 pytestmark = pytest.mark.cpu_only
 
 NAME = "sm103_mxfp8_mxfp4_bf16_nvlink_one_sided"
+RUBIN_NAME = "sm107_mxfp8_mxfp4_bf16_nvlink_one_sided"
 HIDDEN = 4096
 INTERMEDIATE = 2048
 EXPERTS = 256
@@ -421,7 +428,7 @@ def test_init_admits_sm100_and_sm103(dist_not_initialized, monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(backend, "_build_engine", built.append)
     bootstrap = BootstrapConfig(world_size=4, rank=3, auto_bootstrap=False)
-    for capability in ((10, 0), (10, 3), (9, 0), (11, 0), (12, 0)):
+    for capability in ((10, 0), (10, 3), (10, 7), (9, 0), (11, 0), (12, 0)):
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: capability)
         built.clear()
         if capability in ((10, 0), (10, 3)):
@@ -431,6 +438,116 @@ def test_init_admits_sm100_and_sm103(dist_not_initialized, monkeypatch):
             with pytest.raises(MoEEpArchError, match="sm_100 or sm_103"):
                 _kernel(4).validate_init(bootstrap, _fleet(128))
             assert not built
+
+
+def test_sm107_backend(dist_not_initialized, monkeypatch):
+    """The SM107 backend: its registration, the SM107 devices it admits, and Blackwell's engine configs on Rubin.
+
+    Every field of the SM103 config carries over: at every capacity, under
+    each ``sync_protocol`` and with SwiGLU or SiTU, the Rubin engine config
+    equals the Blackwell one field for field, in Rubin's config and workspace
+    classes. Its config validates ``sync_protocol`` and the protocol knobs
+    under its own name, and a forced Sentinel engine that cannot build names
+    ``sync_protocol`` on Rubin as on Blackwell.
+    """
+    import torch
+
+    from flashinfer.moe_ep import MoEEpArchError
+    from flashinfer.moe_ep.backends.mega.kernel.sm103.mxfp8_mxfp4_bf16_nvlink_one_sided import (
+        backend,
+    )
+    from flashinfer.moe_ep.kernels.flashinfer.mxfp8_mxfp4_nvlink_one_sided.frontend import (
+        Sm100GenphaseSymmBuffer,
+        Sm107GenphaseMoeConfig,
+        Sm107GenphaseSymmBuffer,
+        genphase_symm_buffer_type,
+    )
+
+    def rubin_config(**fields):
+        return RubinConfig(intermediate_size=INTERMEDIATE, top_k=TOPK, **fields)
+
+    bootstrap = BootstrapConfig(world_size=8, rank=7, auto_bootstrap=False)
+
+    def kernels(**fields):
+        """The SM107 and SM103 backends of one config, bound as EP8 rank 7."""
+        pair = (
+            create_mega_kernel(rubin_config(**fields)),
+            create_mega_kernel(_config(**fields)),
+        )
+        for kernel in pair:
+            kernel.bind_ep_bootstrap(bootstrap)
+        return pair
+
+    assert RUBIN_NAME in _available_mega_kernels()
+    config = rubin_config(activation_clamp=CLAMP)
+    assert config.kernel_name == RUBIN_NAME
+    rubin = create_mega_kernel(config)
+    assert isinstance(rubin, Sm107Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend)
+    assert rubin.kernel_name() == RUBIN_NAME
+    # The shared expert's E4M3 weights do not fit Rubin's packed E2M1 A stages.
+    with pytest.raises(ValueError, match="no shared expert"):
+        rubin_config(**SHARED)
+    with pytest.raises(ValueError, match="sync_protocol must be one of"):
+        rubin_config(sync_protocol="pull")
+    with pytest.raises(ValueError, match=f"{RUBIN_NAME} knobs cannot set"):
+        rubin_config(knobs={"dispatch_protocol": "pull"})
+
+    # The same tiling, protocols and activation as on Blackwell, in the Rubin
+    # engine config and workspace.
+    for activation in ({"activation_clamp": CLAMP}, SITU):
+        for protocol in ("auto", "sentinel", "fence"):
+            rubin, blackwell = kernels(sync_protocol=protocol, **activation)
+            for capacity in (1, 128, 256, 1024, 4096):
+                rubin_engine = rubin._engine_config(_fleet(capacity))
+                blackwell_engine = blackwell._engine_config(_fleet(capacity))
+                assert type(rubin_engine) is Sm107GenphaseMoeConfig
+                assert rubin_engine.instruction_k == 64
+                assert blackwell_engine.instruction_k == 32
+                assert dataclasses.asdict(rubin_engine) == dataclasses.asdict(
+                    blackwell_engine
+                )
+                assert (
+                    genphase_symm_buffer_type(rubin_engine) is Sm107GenphaseSymmBuffer
+                )
+                assert (
+                    genphase_symm_buffer_type(blackwell_engine)
+                    is Sm100GenphaseSymmBuffer
+                )
+            if protocol != "auto":
+                sentinel = protocol == "sentinel"
+                assert rubin_engine.dispatch_protocol == (
+                    "sentinel" if sentinel else "pull"
+                )
+                assert rubin_engine.combine_protocol == (
+                    "sentinel" if sentinel else "counter"
+                )
+
+    rubin = kernels(activation_clamp=CLAMP)[0]
+    built = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(backend, "_build_engine", built.append)
+    for capability in ((10, 7), (10, 0), (10, 3), (12, 0)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: capability)
+        built.clear()
+        if capability == (10, 7):
+            rubin.validate_init(bootstrap, _fleet(128))
+            assert len(built) == 1 and type(built[0]) is Sm107GenphaseMoeConfig
+        else:
+            with pytest.raises(MoEEpArchError, match="sm_107"):
+                rubin.validate_init(bootstrap, _fleet(128))
+            assert not built
+
+    def fail(config):
+        raise MoEEpConfigError("cannot build its engine: SMEM plan needs more")
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (10, 7))
+    monkeypatch.setattr(backend, "_build_engine", fail)
+    for fields, hint in ((SENTINEL, True), ({}, False)):
+        forced = kernels(activation_clamp=CLAMP, **fields)[0]
+        with pytest.raises(MoEEpConfigError, match="SMEM plan") as error:
+            forced.validate_init(bootstrap, _fleet(4096))
+        named = "sync_protocol='auto' runs the Fence protocols" in str(error.value)
+        assert named == hint, fields
 
 
 def test_capture_requires_compiled_workspace():
