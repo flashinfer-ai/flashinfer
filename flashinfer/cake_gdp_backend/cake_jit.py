@@ -20914,10 +20914,17 @@ SPLIT_WARMUP_MAX = 8  # a cut's warm-up runs at most 8 chunks from a zero seed
 # the split on / off within 1e-6 rel-L2; -32 did not)
 SPLIT_LOG2_THRESHOLD_ARCH = {"sm_90a": -24.0, "sm_100a": -48.0, "sm_103a": -48.0}
 # A cut's warm-up is the fewest chunks before it whose log2 gate decay reaches the threshold, within the build's warm-up
-# cap (SPLIT_WARMUP_MAX, or an inference build's longer cap) and the sequence start; a cut with none is not saturated.
-# A later cut of a saturated item ends its window iff the decay total of its whole warm-up window reaches the threshold
-# (gates lie in (0, 1], so the total reaches it iff a warm-up does). An inference build sums each token's log2 decay in
-# integer units of 2^-16, rounded to nearest: a window's total, and so its cut's decision, is the same in every order.
+# cap and the sequence start; a cut with none is not saturated. The cap is SPLIT_WARMUP_MAX, or an inference split
+# build's: 256 chunks in a sequence longer than 256 chunks, else 128 chunks. In a sequence longer than 256 chunks an
+# inference split build also takes the near-start rule: a cut at most 256 chunks into the sequence that is not
+# saturated is taken all the same, its warm-up every chunk before it from the initial state (exact). A launch with the
+# record-cuts flag (flags bit 3) takes neither: every sequence gets the cap 128 and the saturation rule alone. A later
+# cut of a saturated item ends its window iff the near-start rule takes it or the decay total of its whole warm-up
+# window reaches the threshold (gates lie in (0, 1], so the total reaches it iff a warm-up does). An inference build
+# sums each token's log2 decay in integer units of 2^-16, rounded to nearest: a window's total, and so its cut's
+# decision, is the same in every order. In an inference build the cut-0 item reads the initial state, and so, under the
+# near-start rule, does every item whose window starts at chunk 0; the owner of the sequence's end stores the final
+# state only once all of them have (a count of these readers).
 # (H above, least span in chunks) per arch: sm_90a H > 24 -> 48, H > 12 -> 24, else 12; Blackwell (sm_100a / sm_103a)
 # H > 12 -> 48, else 12 (its chunk step is shorter, so an item needs more chunks to pay its fill and drain)
 SPLIT_SPAN_MIN_ARCH = {
@@ -21567,6 +21574,8 @@ V6_SPLIT_WS_PLACEHOLDER = (
 )
 V6_FLAG_INITIAL_STATE = 1
 V6_FLAG_FINAL_STATE = 2
+# the split launch takes the cuts of record in every sequence (no near-start rule; see CUT RULES OF A LAUNCH)
+V6_FLAG_RECORD_CUTS = 8
 # The state forms of the Blackwell body's programs: the state dtype as the records' builds spell it (``state_dtype``;
 # an FP32 record spells none) and whether the program addresses slot pools (``use_state_indices``).
 PREFILL_STATE_DTYPES: dict[torch.dtype, str] = {
@@ -21941,14 +21950,18 @@ def prefill_v6_record_plan(
 # record up to the cap, and "no cut saturates" -- its modeled time is at most V6_PLAN_ROBUST_PERCENT above the plan
 # of record's (``prefill_v6_plan_scenarios``).  Under a need W a saturated cut's row runs ``max(warmup, W chunk)``
 # of warm-up and its chunks up to the next saturated cut of its (sequence, head), a cut-0 row runs up to the first
-# saturated cut, and an unsaturated cut's row costs ``item`` (its scan); the block build does not depend on W.
+# saturated cut, and an unsaturated cut's row costs ``item`` (its scan); the block build does not depend on W.  The
+# model is the cuts of record (the builds' cap in a sequence of at most 256 chunks, and in a longer one under
+# V6_FLAG_RECORD_CUTS): a candidate is weighed against the plan of record as both would run with the cuts of record,
+# and the launch of the plan picked then takes its cut rules (CUT RULES OF A LAUNCH).
 # Candidates are tried in order of modeled time (then the first in order) and the first robust one at least
 # V6_PLAN_MARGIN_PERCENT faster than the plan of record is the plan.
 V6_PLAN_FLOORS = (48, 36, 24, 18, 12)
 V6_PLAN_FLOORS_UNIFORM = (48, 24, 12)
 V6_PLAN_MARGIN_PERCENT = 3
 V6_PLAN_ROBUST_PERCENT = 5
-V6_PLAN_WARMUP_CAP = 128  # chunks: the ``split_warmup`` of the Blackwell split builds
+# chunks: the warm-up cap of the Blackwell split builds' cuts of record
+V6_PLAN_WARMUP_CAP = 128
 V6_PLAN_CACHE_SIZE = 256  # plans (and launches) kept per cache
 V6_PLAN_CACHE_ROWS = 1 << 20  # plan rows kept in the ``prefill_v6_plan`` cache
 V6_LAUNCH_CACHE_BYTES = (
@@ -22611,9 +22624,11 @@ def _v6_cut_map(plan, bt):
     return {key: sorted(v) for key, v in cuts.items() if len(v) > 1}
 
 
-def _v6_scenario_time(plan, bt, cut_map, W):
+def _v6_scenario_time(plan, bt, cut_map, W, near=False):
     """The modeled time of ``plan`` when a cut saturates iff it lies at least ``W`` chunks into its sequence and
-    ``W`` is at most V6_PLAN_WARMUP_CAP (``W`` None: no cut saturates); see the PLAN CHOOSER."""
+    ``W`` is at most V6_PLAN_WARMUP_CAP (``W`` None: no cut saturates); see the PLAN CHOOSER.  ``near``: a sequence
+    longer than V6_NEAR_START_CHUNKS takes the near-start rule (``W`` at most its cap): every cut is taken, its row
+    warming up ``max(warmup, min(cut, W) chunk)`` (see CUT RULES OF A LAUNCH)."""
     c = bt.costs
     if not plan.split:
         loads = [
@@ -22632,6 +22647,13 @@ def _v6_scenario_time(plan, bt, cut_map, W):
             chunks = bt.chunks[seq]
             if cuts is None or span == 0 or cut >= chunks:
                 load += _v6_split_row_cost(row, chunks, bt.lens[seq], bt.n, c)
+                continue
+            if near and chunks > V6_NEAR_START_CHUNKS:
+                at = bisect.bisect_right(cuts, cut)
+                end = cuts[at] if at < len(cuts) else chunks
+                load += (end - cut) * c["chunk"] + c["item"]
+                if cut:
+                    load += max(c["warmup"], min(cut, W) * c["chunk"])
                 continue
             if cut and not (live and cut >= W):
                 load += c["item"]  # an unsaturated cut: its scan
@@ -22710,6 +22732,134 @@ def _v6_batch(cu_seqlens, num_heads, num_householder, sm_count, arch, total_toke
         cu = tuple(cu_seqlens)
     total = int(cu[-1]) if total_tokens is None else int(total_tokens)
     return cu, int(num_heads), int(num_householder), sm_count, arch, total
+
+
+# ---- CUT RULES OF A LAUNCH (sm_100a / sm_103a split launches) ----
+# The inference split programs cut a sequence longer than V6_NEAR_START_CHUNKS chunks by the near-start rule of the
+# split rules (their longer cap: a cut at most that far into the sequence is taken whatever its gates, its row warming
+# up from the sequence start) unless the launch's flags ask for the cuts of record (V6_FLAG_RECORD_CUTS: the cap
+# V6_PLAN_WARMUP_CAP and the saturation rule alone, as in a shorter sequence).  The near-start rule keeps a slow-gate
+# cut's row from running through to the next cut, but under a warm-up need past the cap of record every taken cut's row
+# warms up that need: where the per-CTA lists hold two such rows, their CTA can run longer than the unsplit sequence.
+# The host takes the rules of the lesser worst-case regret: for each warm-up need W of V6_NEAR_START_NEEDS it models
+# the plan's time under either rules (``_v6_scenario_time``, the PLAN CHOOSER's model) and, per rules, the largest
+# ratio of its time to the lesser of the two; the launch takes the cuts of record iff their largest ratio is the
+# smaller (ties: the near-start rule).  A pure function of the plan and the batch (no gate read), computed once per
+# launch in one pass over the plan's rows (``_v6_record_cuts``) and cached with it; a plan without such a sequence, or
+# the block build, takes no flag, and the plan alone (``prefill_v6_plan``) computes none.  A HYBRID ROWS launch takes
+# the rules of its prefill launch's plan (over the other sequences).
+V6_NEAR_START_CHUNKS = 256  # chunks: the split builds' longer cap, past which a sequence takes the near-start rule
+# 8, 16, ..., 256 chunks
+V6_NEAR_START_NEEDS = tuple(V6_NEAR_START_CHUNKS >> k for k in range(5, -1, -1))
+
+
+def _v6_record_cuts(plan: V6Plan, bt) -> bool:
+    """Whether the launch of ``plan`` (a candidate's plan, ``_V6Split.plan``) takes the cuts of record (see CUT RULES
+    OF A LAUNCH): the rule over ``_v6_scenario_time`` (``near`` and not) computed in one pass over the rows, CTA by
+    CTA, with no cut map.  A row of a cut (sequence, head) of such a plan finds its next cut and its (sequence,
+    head)'s first cut at or past W from its own span: a uniform cut every ``span`` chunks, a V8-BAL cut (``span =
+    -slot``) where ``head x padded + cut`` is a multiple of the slot.  The native chooser's ``RecordCuts`` takes
+    the same sums from the candidate's cut shapes (dealt round-robin as its plan deals them) and its plan's per-CTA
+    cost of the uncut sequences' rows, without reading the plan's rows."""
+    if not plan.split or max(bt.chunks, default=0) <= V6_NEAR_START_CHUNKS:
+        return False
+    c = bt.costs
+    chunk, item, warmup = c["chunk"], c["item"], c["warmup"]
+    needs = V6_NEAR_START_NEEDS
+    live = [W <= V6_PLAN_WARMUP_CAP for W in needs]
+    warm = [
+        max(warmup, W * chunk) if ok else 0 for W, ok in zip(needs, live, strict=True)
+    ]
+    K = len(needs)
+    lives = sum(live)  # the live needs (at most the cap) come first (W ascending)
+    # a cut at least ``sat`` chunks in saturates under every live need, where both rules give its row ``run + warm``:
+    # summed per CTA (``runs``, ``count``)
+    sat = needs[lives - 1] if lives else 0
+    near, record = [0] * K, [0] * K
+    align = split_align(bt.n)
+    o = plan.offsets
+    for b in range(plan.grid):
+        fixed = runs = count = 0
+        ln, lr = [0] * K, [0] * K
+        for row in plan.rows[o[b] : o[b + 1]]:
+            seq, head, cut, span = row
+            chunks = bt.chunks[seq]
+            if span == 0 or cut >= chunks or (cut == 0 and span >= chunks):
+                # an uncut sequence's row: its whole sequence (``_v6_split_row_cost``)
+                if span > 0 and cut == 0:
+                    fixed += c["decode"] if bt.lens[seq] == 1 else chunks * chunk + item
+                else:
+                    fixed += _v6_split_row_cost(row, chunks, bt.lens[seq], bt.n, c)
+                continue
+            # the (sequence, head)'s cuts past ``cut``: ``past``, ``past + step``, ... (below ``chunks``)
+            step, past = span, cut + span
+            if span < 0:
+                step = -span
+                base = head * align * (-(-chunks // align))
+                past = ((base + cut) // step + 1) * step - base
+            nxt = min(past, chunks)
+            longer = chunks > V6_NEAR_START_CHUNKS
+            if cut == 0:
+                for k in range(K):
+                    end = chunks  # the first cut at or past W
+                    if live[k]:
+                        while past < needs[k]:
+                            past += step
+                        end = min(past, chunks)
+                    lr[k] += end * chunk + item
+                    ln[k] += (nxt if longer else end) * chunk + item
+                continue
+            run = (nxt - cut) * chunk + item
+            if cut >= sat:
+                runs += run
+                count += 1
+                for k in range(lives, K):  # no cut saturates: its scan
+                    lr[k] += item
+                    ln[k] += (
+                        run + max(warmup, min(cut, needs[k]) * chunk)
+                        if longer
+                        else item
+                    )
+                continue
+            for k in range(K):
+                # else unsaturated: its scan
+                add = run + warm[k] if live[k] and cut >= needs[k] else item
+                lr[k] += add
+                ln[k] += (
+                    run + max(warmup, min(cut, needs[k]) * chunk) if longer else add
+                )
+        for k in range(K):
+            shared = fixed + (runs + count * warm[k] if k < lives else 0)
+            near[k] = max(near[k], shared + ln[k])
+            record[k] = max(record[k], shared + lr[k])
+    # each rules' largest ratio to the lesser time, as (numerator, denominator)
+    near_worst = record_worst = (1, 1)
+    for k in range(K):
+        n, r = near[k] + c["fixed"], record[k] + c["fixed"]
+        least = min(n, r)
+        if n * near_worst[1] > near_worst[0] * least:
+            near_worst = (n, least)
+        if r * record_worst[1] > record_worst[0] * least:
+            record_worst = (r, least)
+    return record_worst[0] * near_worst[1] < near_worst[0] * record_worst[1]
+
+
+def prefill_v6_record_cuts(
+    cu_seqlens: Sequence[int],
+    *,
+    num_heads: int,
+    num_householder: int,
+    sm_count: int,
+    arch: str,
+    total_tokens: int | None = None,
+) -> bool:
+    """Whether the launch of the PLAN CHOOSER's plan takes the cuts of record (V6_FLAG_RECORD_CUTS), computed in
+    Python (uncached): the reference of the native chooser's flag."""
+
+    batch = _v6_batch(
+        cu_seqlens, num_heads, num_householder, sm_count, arch, total_tokens
+    )
+    return _v6_record_cuts(_v6_reference(*batch)[1], _V6Batch(*batch))
 
 
 def _v6_check_grid(grid: int, sm_count: int) -> None:
@@ -22800,8 +22950,16 @@ def prefill_v6_plan(
         cu = tuple(array.array("q" if width == 8 else "i", data))
         plan = _v6_reference(cu, H, n, sm, arch, total)[1]
     else:
+        # the csr words, and the plan alone: no launch's cut rules
         out = native.v6_launch(
-            data, width, H, n, sm, total, _v6_native_params(arch, H), 1
+            data,
+            width,
+            H,
+            n,
+            sm,
+            total,
+            _v6_native_params(arch, H),
+            1 | V6_NATIVE_PLAN_ONLY,
         )
         _cand, split, grid, count, _words = _V6_NATIVE_HEADER.unpack_from(out)
         words = array.array("i", out[4 * V6_NATIVE_HEAD :])
@@ -23128,6 +23286,9 @@ def prefill_v6_hybrid_reference(
 # of the arguments as given (equal integer values find the same entry) and of the offsets a CPU tensor holds at the
 # call, read through a kept view of its memory (``_v6_offset_bytes``); a miss converts the arguments and looks again.
 V6_NATIVE_SOURCE = "cake_gdp_v6_plan.cpp"
+# The split word's bit 1 is V6_FLAG_RECORD_CUTS; the ``flags`` argument's bit 4 (V6_NATIVE_PLAN_ONLY) asks for the plan
+# alone, without the launch's cut rules (``prefill_v6_plan``).
+V6_NATIVE_PLAN_ONLY = 16
 V6_NATIVE_HEAD = (
     5  # header words of the native result: candidate, split, grid, rows, item words
 )
@@ -23175,10 +23336,12 @@ _V6_LAUNCHES = _V6Cache(V6_LAUNCH_CACHE_BYTES)
 
 class V6Launch(NamedTuple):
     """One launch of the Blackwell prefill body: the program ``name``, the chooser's candidate, the build (``split``),
-    the grid, the item-table row count and the int32 ``words`` of the ``items`` formal (``v6_item_words``).  A hybrid
-    launch (HYBRID ROWS) adds the prefill-rows program ``rows_name`` and its row count ``num_rows``: ``words`` holds
-    the call's one item table, the prefill launch's item words, then from word ``rows_at`` the ``row_seq`` table and
-    the ``row_tok`` table of the prefill-rows launch; its grid is 0 (no item words) when it runs no prefill launch."""
+    the grid, the item-table row count, the int32 ``words`` of the ``items`` formal (``v6_item_words``) and the
+    ``flags`` bits the prefill launch adds to the call's state bits (V6_FLAG_RECORD_CUTS: see CUT RULES OF A LAUNCH).
+    A hybrid launch (HYBRID ROWS) adds the prefill-rows program ``rows_name`` and its row count ``num_rows``:
+    ``words`` holds the call's one item table, the prefill launch's item words, then from word ``rows_at`` the
+    ``row_seq`` table and the ``row_tok`` table of the prefill-rows launch; its grid is 0 (no item words) when it runs
+    no prefill launch."""
 
     name: str
     candidate: str
@@ -23189,6 +23352,7 @@ class V6Launch(NamedTuple):
     rows_name: str | None = None
     num_rows: int = 0
     rows_at: int = 0
+    flags: int = 0
 
 
 def clear_plan_caches() -> None:
@@ -23259,6 +23423,7 @@ def _v6_native_param_parts(arch: str) -> tuple[bytes, bytes]:
         V6_PLAN_MARGIN_PERCENT,
         V6_PLAN_ROBUST_PERCENT,
         V6_PLAN_WARMUP_CAP,
+        V6_NEAR_START_CHUNKS,
         SPLIT_MIN_CHUNKS,
         SPLIT_MAX,
         SPLIT_COST_CHUNK,
@@ -23323,9 +23488,11 @@ def v6_launch_of_plan(
     *,
     state_dtype: str = "f32",
     pool: bool = False,
+    record_cuts: bool = False,
 ) -> V6Launch:
     """The launch of a given ``plan`` (a candidate's, the plan of record) for the host offsets ``cu_seqlens``, on the
-    program of a state form: what ``prefill_v6_launch`` returns for the chooser's plan."""
+    program of a state form, with the cuts of record when ``record_cuts`` (V6_FLAG_RECORD_CUTS): what
+    ``prefill_v6_launch`` returns for the chooser's plan and its cut rules."""
 
     builds, flags, _rows = _v6_launch_builds(arch, state_dtype, bool(pool))
     if plan.split not in builds:
@@ -23336,7 +23503,13 @@ def v6_launch_of_plan(
         "i", _v6_words(flags, plan, [int(c) for c in cu_seqlens])
     ).tobytes()
     return V6Launch(
-        builds[plan.split], "given", plan.split, plan.grid, len(plan.rows), words
+        builds[plan.split],
+        "given",
+        plan.split,
+        plan.grid,
+        len(plan.rows),
+        words,
+        flags=V6_FLAG_RECORD_CUTS if record_cuts and plan.split else 0,
     )
 
 
@@ -23461,7 +23634,9 @@ def prefill_v6_launch(
             name, split, grid, count, nwords, ones, words = _v6_hybrid_words(
                 data, width, flags, H, n, sm, arch, total
             )
-        split = bool(split)
+        # the split word's bit 1: the prefill launch takes the cuts of record (CUT RULES OF A LAUNCH)
+        kflags = V6_FLAG_RECORD_CUTS if split & 2 else 0
+        split = bool(split & 1)
         if ones:
             launch = _v6_hybrid_launch(
                 arch,
@@ -23476,6 +23651,7 @@ def prefill_v6_launch(
                 words,
                 ones,
                 nwords,
+                kflags,
             )
             _V6_LAUNCHES.put(key, launch, len(words))
             return launch
@@ -23485,9 +23661,10 @@ def prefill_v6_launch(
             data, width, H, n, sm, total, _v6_native_params(arch, H), flags
         )
         cand, split, grid, count, _words = _V6_NATIVE_HEADER.unpack_from(out)
-        candidate, split, words = (
+        candidate, kflags, split, words = (
             V6_PLAN_CANDIDATES[cand],
-            bool(split),
+            V6_FLAG_RECORD_CUTS if split & 2 else 0,
+            bool(split & 1),
             out[4 * V6_NATIVE_HEAD :],
         )
     else:
@@ -23495,20 +23672,26 @@ def prefill_v6_launch(
         candidate, plan = _v6_reference(tuple(cu), H, n, sm, arch, total)
         split, grid, count = plan.split, plan.grid, len(plan.rows)
         words = array.array("i", _v6_words(flags, plan, cu)).tobytes()
+        kflags = (
+            V6_FLAG_RECORD_CUTS
+            if _v6_record_cuts(plan, _V6Batch(tuple(cu), H, n, sm, arch, total))
+            else 0
+        )
     _v6_check_grid(grid, sm)
     if split not in builds:
         raise ValueError(
             f"no Blackwell prefill program on {arch} with split_items={split}, state_dtype={state_dtype!r} and "
             f"pool={bool(pool)}; the route ships the forms {sorted(v6_state_forms(arch))}"
         )
-    launch = V6Launch(builds[split], candidate, split, grid, count, words)
+    launch = V6Launch(builds[split], candidate, split, grid, count, words, flags=kflags)
     _V6_LAUNCHES.put(key, launch, len(words))
     return launch
 
 
 def _v6_hybrid_words(data, width, flags, H, n, sm, arch, total):
     """What the native ``v6_hybrid_launch`` returns, from the Python reference (``_v6_hybrid_reference``):
-    ``(candidate of the prefill launch or None, split, grid, rows, item words, one-token rows, item table)``."""
+    ``(candidate of the prefill launch or None, split, grid, rows, item words, one-token rows, item table)``, the
+    split word's bit 1 the prefill launch's cut rules (``_v6_record_cuts``)."""
     cu = array.array("q" if width == 8 else "i", data).tolist()
     candidate, plan, picked = _v6_hybrid_reference(tuple(cu), H, n, sm, arch, total)
     items = [] if plan is None else _v6_words(flags, plan, cu)
@@ -23516,7 +23699,11 @@ def _v6_hybrid_words(data, width, flags, H, n, sm, arch, total):
     if plan is None:
         return None, False, 0, 0, 0, len(picked), words
     name = candidate.partition("/")[2] if picked else candidate
-    return name, plan.split, plan.grid, len(plan.rows), len(items), len(picked), words
+    # the plan's rows name the call's sequences: its cut rules over the whole batch are those over the other
+    # sequences (the one-token rows have no cut)
+    record = _v6_record_cuts(plan, _V6Batch(tuple(cu), H, n, sm, arch, total))
+    split = int(plan.split) | (2 if record else 0)
+    return name, split, plan.grid, len(plan.rows), len(items), len(picked), words
 
 
 def _v6_hybrid_launch(
@@ -23532,11 +23719,12 @@ def _v6_hybrid_launch(
     words,
     ones,
     nwords,
+    kflags,
 ):
     """The HYBRID ROWS launch of a call the rule gives to the prefill-rows program ``rows_name``
     (``prefill_v6_launch(hybrid=True)``): ``name`` the candidate of its prefill launch (None without one, grid 0),
     ``words`` the call's item table: the prefill launch's ``nwords`` item words, then the tables of its ``ones``
-    one-token sequences."""
+    one-token sequences; ``kflags`` the prefill launch's cut rules (V6_FLAG_RECORD_CUTS)."""
     if grid:
         _v6_check_grid(grid, sm)
         if split not in builds:
@@ -23554,6 +23742,7 @@ def _v6_hybrid_launch(
         rows_name,
         ones,
         nwords,
+        kflags,
     )
 
 
@@ -23965,6 +24154,7 @@ __all__ = [
     "prefill_v6_plan_choice",
     "prefill_v6_plan_reference",
     "prefill_v6_plan_scenarios",
+    "prefill_v6_record_cuts",
     "prefill_v6_record_plan",
     "prefill_v6_sm90_plan",
     "route_applies",

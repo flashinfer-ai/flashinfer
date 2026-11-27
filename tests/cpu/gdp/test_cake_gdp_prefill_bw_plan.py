@@ -854,6 +854,104 @@ def test_a_cache_hit_reads_the_offsets_the_tensor_holds_now(arch):
     assert len(loader._V6_HOST_VIEWS) <= loader._V6_HOST_VIEWS_MAX
 
 
+def _record_cuts(lengths, H, arch):
+    return loader.prefill_v6_record_cuts(_cu(lengths), **_kw(H, arch))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("arch", sorted(SMS))
+def test_the_cut_rules_of_the_acceptance_workloads(arch):
+    """The launch takes the cuts of record exactly where two near-start rows per CTA would outrun the unsplit
+    sequence under a slow-gate need: of the request's workloads and the acceptance union, the H40 8K single-sequence
+    batches (8K, 384 chunks, cut every 60 chunks with 280 rows on the SMs); every other long batch keeps the
+    near-start rule, and no batch without a sequence past V6_NEAR_START_CHUNKS chunks sets the flag."""
+    want = {f"A_H40_L8192_d{d}" for d in A_SHORT}
+    got = {
+        name for name, (H, lengths) in UNION.items() if _record_cuts(lengths, H, arch)
+    }
+    assert got == want, sorted(got ^ want)
+    for H, lengths in RANDOM:
+        longest = max(loader.split_chunks(x, N_HH) for x in lengths)
+        if longest <= loader.V6_NEAR_START_CHUNKS:
+            assert not _record_cuts(lengths, H, arch), (H, lengths)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("arch", sorted(SMS))
+def test_the_cut_rules_take_the_lesser_worst_regret(arch):
+    """The flag is the minimax-regret rule over the needs V6_NEAR_START_NEEDS (8 to 256 chunks): the record rules'
+    largest ratio to the lesser modeled time below the near-start rule's; the near-start model equals the record
+    model wherever no sequence passes V6_NEAR_START_CHUNKS chunks, and under the near-start rule a long batch's time
+    does not fall as the need grows."""
+    assert loader.V6_NEAR_START_NEEDS == (8, 16, 32, 64, 128, 256)
+    for name, H, lengths in WORKLOADS[::3] + [(None, H, x) for H, x in RANDOM[:40]]:
+        cu = _cu(lengths)
+        batch = loader._v6_batch(cu, H, N_HH, SMS[arch], arch, None)
+        bt = loader._V6Batch(*batch)
+        plan = loader._v6_reference(*batch)[1]
+        cut_map = loader._v6_cut_map(plan, bt)
+        near = [
+            loader._v6_scenario_time(plan, bt, cut_map, W, near=True)
+            for W in loader.V6_NEAR_START_NEEDS
+        ]
+        record = [
+            loader._v6_scenario_time(plan, bt, cut_map, W)
+            for W in loader.V6_NEAR_START_NEEDS
+        ]
+        if max(bt.chunks) <= loader.V6_NEAR_START_CHUNKS or not plan.split:
+            assert near == record, (name, H)
+            assert not loader._v6_record_cuts(plan, bt)
+            continue
+        assert near == sorted(near), (name, H, near)
+        least = [min(a, b) for a, b in zip(near, record, strict=True)]
+        worst_near = max(a / m for a, m in zip(near, least, strict=True))
+        worst_record = max(b / m for b, m in zip(record, least, strict=True))
+        want = worst_record < worst_near
+        assert loader._v6_record_cuts(plan, bt) == want, (name, H)
+
+
+def _record_cuts_model(plan, bt):
+    """The CUT RULES OF A LAUNCH spelled out on the PLAN CHOOSER's scenario model (``_v6_scenario_time``, near-start
+    and record), with float ratios."""
+    if not plan.split or max(bt.chunks, default=0) <= loader.V6_NEAR_START_CHUNKS:
+        return False
+    cut_map = loader._v6_cut_map(plan, bt)
+    near = [
+        loader._v6_scenario_time(plan, bt, cut_map, W, near=True)
+        for W in loader.V6_NEAR_START_NEEDS
+    ]
+    record = [
+        loader._v6_scenario_time(plan, bt, cut_map, W)
+        for W in loader.V6_NEAR_START_NEEDS
+    ]
+    least = [min(a, b) for a, b in zip(near, record, strict=True)]
+    worst_near = max(a / m for a, m in zip(near, least, strict=True))
+    worst_record = max(b / m for b, m in zip(record, least, strict=True))
+    return worst_record < worst_near
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("arch", sorted(SMS))
+def test_the_one_pass_cut_rules_are_the_scenario_model(arch):
+    """``_v6_record_cuts`` (one pass over the rows, each row's cuts from its own span) is the scenario model's rule
+    on every candidate plan, uniform and V8-BAL, of the request, the union, the random and the stress batches."""
+    batches = [(_cu(x), _cu(x)[-1], H, SMS[arch]) for _n, H, x in WORKLOADS]
+    batches += [(_cu(x), _cu(x)[-1], H, SMS[arch]) for H, x in UNION.values()]
+    batches += [(_cu(x), _cu(x)[-1], H, SMS[arch]) for H, x in RANDOM]
+    batches += list(_stress_batches(31 + len(arch), 60))
+    taken = 0
+    for cu, total, H, sm in batches:
+        bt = loader._V6Batch(tuple(cu), H, N_HH, sm, arch, total)
+        for cand in loader._v6_candidates(bt)[0]:
+            if not isinstance(cand, loader._V6Split):
+                continue
+            plan = cand.plan()
+            want = _record_cuts_model(plan, bt)
+            assert loader._v6_record_cuts(plan, bt) == want, (cand.name, H, sm, total)
+            taken += want
+    assert taken
+
+
 @functools.cache
 def _native():
     native = loader._v6_native_module()
@@ -936,6 +1034,10 @@ def test_the_native_chooser_is_the_python_chooser(arch):
         assert words == list(loader.v6_item_words(arch, ref, cu)), (cu, total, H, sm)
         tensor = _native_launch(torch.tensor(cu, dtype=torch.int32), H, arch, sm, total)
         assert tensor.words == launch.words
+        record = loader.prefill_v6_record_cuts(cu, **kw)
+        want = loader.V6_FLAG_RECORD_CUTS if record else 0
+        assert launch.flags == want, (cu, total, H, sm)
+        assert tensor.flags == launch.flags
 
 
 @pytest.mark.cpu_only
@@ -1059,11 +1161,18 @@ def test_the_native_hybrid_chooser_is_the_python_hybrid_chooser(
             assert launch.rows_at == 0, where
             items = table
         if plan is None:
-            assert (launch.grid, launch.num_items, items, launch.name) == (
+            assert (
+                launch.grid,
+                launch.num_items,
+                items,
+                launch.name,
+                launch.flags,
+            ) == (
                 0,
                 0,
                 [],
                 "",
+                0,
             ), where
             continue
         assert (launch.split, launch.grid, launch.num_items) == (
@@ -1073,6 +1182,10 @@ def test_the_native_hybrid_chooser_is_the_python_hybrid_chooser(
         ), where
         assert launch.name == loader.selected_v6_module(arch, plan), where
         assert items == list(loader.v6_item_words(arch, plan, cu)), where
+        # the prefill launch's cut rules, over the call's batch (its rows name the call's sequences)
+        bt = loader._V6Batch(tuple(cu), H, N_HH, sm, arch, total)
+        record = loader._v6_record_cuts(plan, bt)
+        assert launch.flags == (loader.V6_FLAG_RECORD_CUTS if record else 0), where
 
 
 def _hybrid_expected(cu, total, H, arch, sm):
