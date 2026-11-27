@@ -24,7 +24,7 @@ from .fp4_queue_recovery import (
 
 
 class FP4PrefillMQALogitsKernel(_Base):
-    supported_splits = (1, 4, 8, 16)
+    supported_splits = (8, 16)
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)

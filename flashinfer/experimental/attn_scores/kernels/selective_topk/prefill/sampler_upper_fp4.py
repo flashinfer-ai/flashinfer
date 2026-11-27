@@ -238,6 +238,8 @@ class FP4PrefillMQALogitsKernel:
             if self.native_lowp and output_dtype == cutlass.Float32
             else output_dtype
         )
+        if inline_extrema and num_heads != 32:
+            raise ValueError("inline_extrema requires 32 heads")
         self.inline_extrema = bool(inline_extrema)
         self.async_gather = bool(async_gather)
         if num_epi_subtiles > 1 and num_heads % num_epi_subtiles != 0:

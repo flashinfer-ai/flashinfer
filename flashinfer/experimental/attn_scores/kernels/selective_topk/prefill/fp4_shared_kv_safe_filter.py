@@ -1013,7 +1013,7 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
                     # Wait for Q pipeline when the Q block changes
                     if q_block_idx != q_block_idx_old:
                         if q_block_idx_old < num_q_blocks:
-                            # Commit outstanding MMAs before overwriting their scales. The store wait covers only UTCCP.
+                            # Wait for preceding MMAs before reusing their scale storage.
                             sfb_war_pipeline.producer_commit(sfb_war_prod_state)
                             q_cons_state_umma_0.advance()
                         q_pipeline.consumer_wait(q_cons_state_umma_0)
@@ -1403,7 +1403,7 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
                     if cutlass.const_expr(self.dsv4_cast)
                     else thresholds[token_idx]
                 )
-                # A NaN threshold conservatively accepts the whole interval.
+                # A NaN threshold admits every non-NaN score in the interval.
                 # K3/K4 still select exact top-k, including overflow recovery.
                 if cutlass.const_expr(self.dsv4_unordered):
                     if tau != tau:
@@ -1606,7 +1606,6 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
                                 bank_rows,
                                 self.output_dtype,
                                 raw_half=self.dsv4_cast,
-                                unordered=self.dsv4_unordered,
                                 raw_packed=(
                                     self.dsv4_packed_store
                                     and bank_rows.element_type == cutlass.Int32
@@ -1776,7 +1775,6 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
                                 bank_rows,
                                 self.output_dtype,
                                 raw_half=self.dsv4_cast,
-                                unordered=self.dsv4_unordered,
                                 raw_packed=(
                                     self.dsv4_packed_store
                                     and bank_rows.element_type == cutlass.Int32
@@ -1919,7 +1917,6 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
                             bank_rows,
                             self.output_dtype,
                             raw_half=self.dsv4_cast,
-                            unordered=self.dsv4_unordered,
                             raw_packed=(
                                 self.dsv4_packed_store
                                 and bank_rows.element_type == cutlass.Int32

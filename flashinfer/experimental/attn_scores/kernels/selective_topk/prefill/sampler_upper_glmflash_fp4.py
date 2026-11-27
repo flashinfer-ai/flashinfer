@@ -2326,6 +2326,8 @@ class FP4PrefillMQALogitsKernel:
                             )
                         ) // 128
                     has_work = next_q_block_idx < num_q_blocks
+            cute.arch.fence_view_async_tmem_load()
+            subset_barrier(barrier_id=15, number_of_threads=self.num_math_threads)
             tmem.relinquish_alloc_permit()
             tmem.free(tmem_ptr)
 

@@ -184,6 +184,8 @@ class ThrowawayTopK:
                 raise ValueError(
                     "candidate blocks require INT32 [M,2048] IDs and [M] valid token counts"
                 )
+            if k.data_ptr() % 16:
+                raise ValueError("candidate scoring requires 16-byte aligned K storage")
             for tensor in (candidate_k_block_ids, candidate_valid_lens):
                 if (
                     tensor.device != q.device
@@ -230,6 +232,8 @@ class ThrowawayTopK:
         if candidate_valid_lens is not None:
             raise ValueError("candidate_valid_lens requires candidate_k_block_ids")
         policy = _filter_config or {}
+        if policy.get("publish_blocks") and self.qkv_dtype == "mxfp8":
+            raise ValueError("candidate publication does not support MXFP8")
         if policy.get("publish_blocks") and m > 65535:
             raise ValueError("candidate publication supports at most 65535 query rows")
         if "query_tile" in policy or "selection_cache_twelve" in policy:
@@ -573,7 +577,7 @@ class ThrowawayTopK:
         tail = (starts, ends, self._threshold_storage, self.counts)
         scoring_tail = (
             starts,
-            ends if _score_ends is None else _score_ends,
+            ends if _score_ends is None or policy.get("publish_blocks") else _score_ends,
             self._threshold_storage,
             self.counts,
         )

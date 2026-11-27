@@ -2030,6 +2030,12 @@ def test_model_logits_and_reduction_matrix(
         effective = torch.float32
     if path in ("ds_full", "ds_publish") and math_mode == "native_bf16":
         effective = torch.bfloat16
+    if (
+        path == "ds_consume"
+        and math_mode == "native_bf16"
+        and weights_dtype == torch.bfloat16
+    ):
+        effective = torch.bfloat16
     assert engine.requested_logits_dtype == logits_dtype
     assert engine.effective_logits_dtype == effective
     if path == "ds_consume" and not (
@@ -2067,7 +2073,19 @@ def test_model_logits_and_reduction_matrix(
                 stage.run()
         check(engine.output)
         # Overflow must also enter exact recovery without consuming truncated candidates.
-        engine.counts.fill_(4097)
+        engine.output.fill_(-2)
+        if engine._packed_consumer:
+            engine.queue.zero_()
+            engine.candidates[:, :32].zero_()
+            engine.candidates[:, 0] = (engine.candidates.shape[1] - 32) // 32 + 1
+            dict(engine.stages)["K3"].run()
+            assert engine.queue[0].item() == rows
+            assert torch.equal(
+                engine.queue[1 : rows + 1].sort().values,
+                torch.arange(rows, device="cuda", dtype=torch.int32),
+            )
+        else:
+            engine.counts.fill_(4097)
         for name, stage in engine.stages:
             if name.startswith("K4"):
                 stage.run()
@@ -2816,13 +2834,18 @@ def test_candidate_value_validation_on_graph_replay(mode, weight):
     for value in (-1, 2147483647, len(k) // 8, 0):
         blocks.copy_(valid)
         blocks[:, 1] = value
+        out.fill_(37)
+        op.repair_error.zero_()
         graph.replay()
         assert (out == -1).all()
         assert op.repair_error.item() & 32
     blocks.copy_(valid)
     blocks[:, -1] = 0
+    out.fill_(37)
+    op.repair_error.zero_()
     graph.replay()
     assert (out == -1).all()
+    assert op.repair_error.item() & 32
     blocks.copy_(valid)
     graph.replay()
     _check_short_candidate(out, q, k, w, mode, ends)
@@ -2875,6 +2898,8 @@ def test_candidate_k1_validation_full_table(mode, weight, pdl):
     ):
         blocks.copy_(valid)
         blocks[0, column] = value
+        output[0].fill_(37)
+        op.candidate_error.zero_()
         graph.replay()
         assert (output[0] == -1).all()
         assert op.candidate_error.item() & 32
@@ -4002,3 +4027,146 @@ def test_selective_production_supplied_rows(model, n, precision, live_q):
     assert bool((plan._selected[live_q:] != -1).any())
     step(live_q)
     check_rows_past()
+
+
+@pytest.mark.parametrize("rows,keys", [(16, 32768), (2048, 2048)])
+def test_raw_publisher_visible_scores_and_scale_replay(rows, keys):
+    _blackwell()
+    from flashinfer.experimental.attn_scores.kernels.selective_topk.api import (
+        ThrowawayTopK,
+    )
+
+    q = torch.full((rows, 32, 64), 0x22, dtype=torch.uint8, device="cuda")
+    k = torch.full_like(q[0, 0].expand(keys, -1), 0x22)
+    qs = torch.full((rows, 32, 4), 124, dtype=torch.uint8, device="cuda")
+    ks = torch.full((keys, 4), 124, dtype=torch.uint8, device="cuda")
+    ends = torch.full((rows,), keys, dtype=torch.int32, device="cuda")
+    w = torch.ones(rows, 32, device="cuda")
+    op = ThrowawayTopK(
+        q,
+        k,
+        w,
+        torch.zeros_like(ends),
+        ends,
+        q_scale=qs,
+        k_scale=ks,
+        top_k=512,
+        compression_ratio=1,
+        model_config="DS-V4.1-Flash",
+        _filter_config={"publish_blocks": True},
+        _score_ends=torch.full_like(ends, 512),
+    )
+    op.run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = op.run()
+    for start in (keys // 2, 0):
+        ks.fill_(124)
+        ks[start : start + keys // 2] = 126
+        graph.replay()
+        assert ((out >= start) & (out < start + keys // 2)).all()
+        if keys > 16384:
+            # The last visible block is mandatory, even if it has a low score.
+            ids = op.candidate_blocks[:, :-1]
+            assert ((ids >= start // 8) & (ids < (start + keys // 2) // 8)).all()
+        else:
+            expected = torch.arange(keys // 8, device="cuda", dtype=torch.int32)
+            assert (op.candidate_blocks[:, : len(expected)] == expected).all()
+            assert (op.candidate_blocks[:, len(expected) :] == 2147483647).all()
+
+
+def test_raw_candidate_rejects_misaligned_k():
+    _blackwell()
+    from flashinfer.experimental.attn_scores.kernels.selective_topk.api import (
+        ThrowawayTopK,
+    )
+
+    _, q, k, w, qs, ks, blocks, ends = _short_candidate_input(
+        "relu_strict", torch.float32
+    )
+    shifted = torch.empty(k.numel() + 1, dtype=k.dtype, device=k.device)[1:].view_as(k)
+    with pytest.raises(ValueError, match="16-byte aligned K"):
+        ThrowawayTopK(
+            q,
+            shifted,
+            w,
+            torch.zeros_like(ends.int()),
+            ends.int(),
+            q_scale=qs,
+            k_scale=ks,
+            top_k=512,
+            candidate_k_block_ids=blocks,
+            candidate_valid_lens=ends.int(),
+        )
+
+
+def test_raw_publisher_rejects_mxfp8():
+    _blackwell()
+    from flashinfer.experimental.attn_scores.kernels.selective_topk.api import (
+        ThrowawayTopK,
+    )
+
+    _, q, k, w, qs, ks, _, ends = _short_candidate_input("relu_strict", torch.float32)
+    q8 = torch.zeros((*q.shape[:2], 128), device="cuda", dtype=torch.float8_e4m3fn)
+    k8 = torch.zeros((len(k), 128), device="cuda", dtype=q8.dtype)
+    with pytest.raises(ValueError, match="publication does not support MXFP8"):
+        ThrowawayTopK(
+            q8,
+            k8,
+            w,
+            torch.zeros_like(ends.int()),
+            ends.int(),
+            q_scale=qs,
+            k_scale=ks,
+            top_k=512,
+            model_config="DS-V4.1-Flash",
+            _filter_config={"publish_blocks": True},
+        )
+
+
+def test_candidate_reuses_previous_q_scale_storage():
+    _blackwell()
+    op, q, k, w, qs, ks, blocks, ends = _short_candidate_input(
+        "relu_strict", torch.float32
+    )
+    source = torch.empty_like(blocks)
+    previous = source.view(torch.uint8).flatten()[: qs.numel()].view_as(qs)
+    previous.copy_(qs)
+    op.run(q, w, k, q_scale=previous, k_scale=ks, candidate_blocks=blocks)
+    source.copy_(blocks)
+    out = op.run(q, w, k, q_scale=qs, k_scale=ks, candidate_blocks=source)
+    _check_short_candidate(out, q, k, w, "relu_strict", ends)
+
+
+def test_selective_native_fp16_nan_candidates_force_recovery():
+    _blackwell()
+    from flashinfer.experimental.attn_scores.kernels.selective_topk.api import (
+        ThrowawayTopK,
+    )
+
+    rows, keys = 16, 16384
+    q = torch.ones(rows, 64, 128, device="cuda").to(torch.float8_e4m3fn)
+    k = torch.ones(keys, 128, device="cuda").to(q.dtype)
+    scales = torch.ones(keys, device="cuda")
+    scales[::32] = torch.nan
+    ends = torch.full((rows,), keys, device="cuda", dtype=torch.int32)
+    op = ThrowawayTopK(
+        q,
+        k,
+        torch.ones(rows, 64, device="cuda"),
+        torch.zeros_like(ends),
+        ends,
+        k_scale=scales,
+        top_k=512,
+        model_config="DS-V4-Flash",
+        math_mode="native_fp16",
+        logits_dtype=torch.float16,
+    )
+    op.stages[0][1].run()
+    op.thresholds.fill_(65504)
+    for _, stage in op.stages[1:]:
+        stage.run()
+    assert (op.output >= 0).all() and (op.output < keys).all()
+    assert (op.output % 32 != 0).all()
+    ordered = op.output.sort(1).values
+    assert (ordered[:, 1:] != ordered[:, :-1]).all()

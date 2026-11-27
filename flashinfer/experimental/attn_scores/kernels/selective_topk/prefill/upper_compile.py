@@ -254,7 +254,8 @@ def compile_sampler(
             heads=heads,
             safe=safe,
             fp4=qkv == "mxfp4",
-            prepare_sf=dsv4 and qkv == "mxfp4",
+            prepare_sf=(dsv4 or glm_prepare_sf) and qkv == "mxfp4",
+            scales_after_weights=glm_prepare_sf and heads in (4, 32),
             pdl=pdl,
         )
     return cute.compile(

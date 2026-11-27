@@ -582,7 +582,7 @@ class Crossing:
                     cpasync.CopyG2SOp(), self.entry_type, num_bits_per_copy=128
                 )
                 tail_atom = cute.make_copy_atom(
-                    cpasync.CopyG2SOp(), cutlass.Int64, num_bits_per_copy=64
+                    cpasync.CopyG2SOp(), self.entry_type, num_bits_per_copy=32
                 )
                 copy_entries = 4 if cutlass.const_expr(self.packed) else 2
                 for group in cutlass.range_constexpr(self.cache_items // copy_entries):

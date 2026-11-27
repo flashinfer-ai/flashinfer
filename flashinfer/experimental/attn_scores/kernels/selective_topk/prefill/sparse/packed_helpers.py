@@ -360,7 +360,7 @@ def _atom_shared_add1_if_ge(addr, key, thr, *, loc=None, ip=None):
             ],
             "{\n\t.reg .pred p;\n\tsetp.ge.u32 p, $2, $3;\n\tmov.u32 $0, 0x40000000;\n\t"
             "@p atom.relaxed.cta.shared.add.u32 $0, [$1], 1;\n}",
-            "=r,r,r,r",
+            "=&r,r,r,r",
             has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,

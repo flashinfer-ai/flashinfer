@@ -85,7 +85,7 @@ class FP4PrefillMQALogitsKernel:
     Two math warp groups share Q and process adjacent KV blocks. UMMA consumes
     UE8M0 scales through UTCCP; the epilogue uses the scaled accumulator."""
 
-    supported_splits = (1, 4, 8)
+    supported_splits = (8,)
 
     def __init__(
         self,
@@ -2945,7 +2945,7 @@ def publish_bank(
     score, active, tau, row, index, cursor, bank_rows, dtype: cutlass.Constexpr
 ):
     value = cutlass.Float32(dtype(score))
-    hit = active & ((value >= tau) | (value != value))
+    hit = active & (value >= tau)
     mask = cute.arch.vote_ballot_sync(hit)
     total = cutlass.Int32(cute.arch.popc(mask))
     lane = cute.arch.lane_idx()

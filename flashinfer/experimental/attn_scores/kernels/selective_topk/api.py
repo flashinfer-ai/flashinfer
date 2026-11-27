@@ -248,7 +248,9 @@ class ThrowawayTopK:
             _candidate_error=_candidate_error,
         )
         self.__dict__.update(backend.__dict__)
-        self.effective_logits_dtype = logits_dtype
+        self.effective_logits_dtype = (
+            backend.scores.dtype if candidate_k_block_ids is not None else logits_dtype
+        )
         self._backend = backend
 
     def prepare_live_bounds(self, *args):

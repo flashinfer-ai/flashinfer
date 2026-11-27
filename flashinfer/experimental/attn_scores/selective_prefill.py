@@ -245,7 +245,8 @@ class _CapacitySelectiveTopKPlan:
         from ._topk_runtime import _byte_range
 
         # The metadata and bounds buffers also belong to the plan.
-        owners = [*self.__dict__.values(), *self._state.__dict__.values()]
+        owners = list(self.__dict__.values())
+        owners.extend(v for k, v in vars(self._state).items() if k != "q_scale_input")
         if self._engine is not None:
             owners.extend(self._engine.__dict__.values())
         owners.extend(binding[0] for binding in self._pool_bindings.values())
@@ -770,9 +771,9 @@ class _CapacitySelectiveTopKPlan:
         """Refresh prefixes, map and schedules once for all serialized layers.
 
         num_query_rows is the supplied Q storage extent, not a device value.
-        It defaults to max_chunk_size. Each layer must supply that many rows,
-        and K1-K3 are launched for that many (a captured run belongs to it);
-        the final device query prefix may be smaller, leaving inactive -1 rows.
+        It defaults to max_chunk_size. Each layer supplies that many rows.
+        Token-only plans can launch K1-K3 for this prefix. Candidate layers
+        may launch at capacity. Rows beyond the device query prefix are inactive.
         Status is cleared here and survives every layer until the next step.
         """
         _drain_deferred_metadata_modules()

@@ -671,6 +671,8 @@ class BlockPublicationKernel:
     ):
         if cutlass.const_expr(self.parallel_rows):
             cute.arch.griddepcontrol_wait()
+            # Token selection reads K2 outputs while this grid publishes block IDs.
+            cute.arch.fence_acq_rel_gpu()
             cute.arch.griddepcontrol_launch_dependents()
             first_row = cute.arch.block_idx()[1]
             for row in cutlass.range(
@@ -720,6 +722,22 @@ class BlockPublicationKernel:
         sfac: cutlass.Int32,
         row: cutlass.Int32,
     ):
+        end = ends[row]
+        live_end = max(0, min(end, logits.shape[1] * 8)) if end > starts[row] else 0
+        block_count = (live_end + 7) // 8
+        tid = cute.arch.thread_idx()[0]
+        if block_count <= k:
+            for i in cutlass.range(tid, k, 256):
+                out[row, i] = i if i < block_count else cutlass.Int32(2147483647)
+            if tid == 0:
+                valid_lengths[row] = live_end
+        else:
+            self._select_row(
+                logits, out, valid_lengths, npad, k, aim_base, sfac, row, live_end, block_count
+            )
+
+    @cute.jit
+    def _select_row(self, logits, out, valid_lengths, npad, k, aim_base, sfac, row, live_end, block_count):
         SMP = cutlass.Int32(0)
         SS2 = cutlass.Int32(1)
         TGT = cutlass.Int32(0)
@@ -739,26 +757,7 @@ class BlockPublicationKernel:
         tidx, _, _ = cute.arch.thread_idx()
         part = cutlass.Int32(0)
         lane = tidx & cutlass.Int32(31)
-        short = Int32(0)
-        n_row = Int32(0)
-        # Raw publication requires zero-based rows.
-        raw_end = ends[row]
-        ke = (raw_end + 7) // 8 if raw_end > starts[row] else cutlass.Int32(0)
-        nv = max(0, min(ke, npad))
-        n_row = nv
-        if nv <= k:
-            short = cutlass.Int32(1)
-            n = cutlass.Int32(0)
-            SMP = cutlass.Int32(0)
-            SS2 = cutlass.Int32(1)
-            TGT = cutlass.Int32(1073741823)
-            TGT2 = cutlass.Int32(1073741823)
-        if short == cutlass.Int32(0):
-            n = nv
-            SMP = cutlass.Int32(0)
-            SS2 = cutlass.Int32(1)
-            TGT = cutlass.Int32(0)
-            TGT2 = cutlass.Int32(0)
+        n = min(block_count, npad)
         smem = SmemAllocator()
         s_hist = smem.allocate_tensor(
             cutlass.Int32,
@@ -847,73 +846,72 @@ class BlockPublicationKernel:
         plim4 = cutlass.Int32(0)
         pic = cutlass.Int32(0)
         if tidx < cutlass.Int32(32):
-            if short == cutlass.Int32(0):
-                x6 = cutlass.Int32(6) * n
-                ri = cutlass.Int32(cmath.sqrt(cutlass.Float32(x6)))
-                if ri * ri > x6:
-                    ri = ri - cutlass.Int32(1)
-                if (ri + cutlass.Int32(1)) * (ri + cutlass.Int32(1)) <= x6:
-                    ri = ri + cutlass.Int32(1)
-                r6 = ri
-                if x6 - ri * ri > ri:
-                    r6 = ri + cutlass.Int32(1)
-                aim = aim_base
-                if r6 > aim:
-                    aim = r6
-                scap_c = cutlass.Int32(8192)
-                if aim > scap_c >> cutlass.Int32(1):
-                    aim = scap_c >> cutlass.Int32(1)
-                if aim < k:
-                    aim = k
-                n4w = n >> cutlass.Int32(2)
-                gate = cutlass.Int32(0)
-                if n > scap_c:
+            x6 = cutlass.Int32(6) * n
+            ri = cutlass.Int32(cmath.sqrt(cutlass.Float32(x6)))
+            if ri * ri > x6:
+                ri = ri - cutlass.Int32(1)
+            if (ri + cutlass.Int32(1)) * (ri + cutlass.Int32(1)) <= x6:
+                ri = ri + cutlass.Int32(1)
+            r6 = ri
+            if x6 - ri * ri > ri:
+                r6 = ri + cutlass.Int32(1)
+            aim = aim_base
+            if r6 > aim:
+                aim = r6
+            scap_c = cutlass.Int32(8192)
+            if aim > scap_c >> cutlass.Int32(1):
+                aim = scap_c >> cutlass.Int32(1)
+            if aim < k:
+                aim = k
+            n4w = n >> cutlass.Int32(2)
+            gate = cutlass.Int32(0)
+            if n > scap_c:
+                gate = cutlass.Int32(1)
+            if n <= scap_c:
+                if n > k << cutlass.Int32(1):
                     gate = cutlass.Int32(1)
-                if n <= scap_c:
-                    if n > k << cutlass.Int32(1):
-                        gate = cutlass.Int32(1)
-                if n4w < cutlass.Int32(4):
-                    gate = cutlass.Int32(0)
-                if gate != cutlass.Int32(0):
-                    sel = cutlass.Int32(
-                        cutlass.Float32(sfac * n)
-                        * cute.arch.rcp_approx(cutlass.Float32(aim))
-                    )
-                    if sel < cutlass.Int32(256):
-                        sel = cutlass.Int32(256)
-                    nh = n >> cutlass.Int32(1)
-                    if sel > nh:
-                        sel = nh
-                    pairs = sel >> cutlass.Int32(3)
-                    if pairs < cutlass.Int32(1):
-                        pairs = cutlass.Int32(1)
-                    half = n4w >> cutlass.Int32(1)
-                    if half < cutlass.Int32(1):
-                        half = cutlass.Int32(1)
-                    if pairs > half:
-                        pairs = half
-                    SS2 = cutlass.Int32(
-                        cutlass.Float32(half)
-                        * cute.arch.rcp_approx(cutlass.Float32(pairs))
-                    )
-                    if cutlass.Int32(1) > SS2:
-                        SS2 = cutlass.Int32(1)
-                    SMP = cutlass.Int32(
-                        cutlass.Float32(half)
-                        * cute.arch.rcp_approx(cutlass.Float32(SS2))
-                    )
-                    if half < SMP * SS2:
-                        SMP = SMP - cutlass.Int32(1)
-                    if cutlass.Int32(1) > SMP:
-                        SMP = cutlass.Int32(1)
-                    rn_ = cute.arch.rcp_approx(cutlass.Float32(n))
-                    smp8f = cutlass.Float32(SMP) * cutlass.Float32(8.0)
-                    TGT = cutlass.Int32(cutlass.Float32(aim) * smp8f * rn_)
-                    if cutlass.Int32(1) > TGT:
-                        TGT = cutlass.Int32(1)
-                    TGT2 = cutlass.Int32(cutlass.Float32(k) * smp8f * rn_)
-                    if cutlass.Int32(1) > TGT2:
-                        TGT2 = cutlass.Int32(1)
+            if n4w < cutlass.Int32(4):
+                gate = cutlass.Int32(0)
+            if gate != cutlass.Int32(0):
+                sel = cutlass.Int32(
+                    cutlass.Float32(sfac * n)
+                    * cute.arch.rcp_approx(cutlass.Float32(aim))
+                )
+                if sel < cutlass.Int32(256):
+                    sel = cutlass.Int32(256)
+                nh = n >> cutlass.Int32(1)
+                if sel > nh:
+                    sel = nh
+                pairs = sel >> cutlass.Int32(3)
+                if pairs < cutlass.Int32(1):
+                    pairs = cutlass.Int32(1)
+                half = n4w >> cutlass.Int32(1)
+                if half < cutlass.Int32(1):
+                    half = cutlass.Int32(1)
+                if pairs > half:
+                    pairs = half
+                SS2 = cutlass.Int32(
+                    cutlass.Float32(half)
+                    * cute.arch.rcp_approx(cutlass.Float32(pairs))
+                )
+                if cutlass.Int32(1) > SS2:
+                    SS2 = cutlass.Int32(1)
+                SMP = cutlass.Int32(
+                    cutlass.Float32(half)
+                    * cute.arch.rcp_approx(cutlass.Float32(SS2))
+                )
+                if half < SMP * SS2:
+                    SMP = SMP - cutlass.Int32(1)
+                if cutlass.Int32(1) > SMP:
+                    SMP = cutlass.Int32(1)
+                rn_ = cute.arch.rcp_approx(cutlass.Float32(n))
+                smp8f = cutlass.Float32(SMP) * cutlass.Float32(8.0)
+                TGT = cutlass.Int32(cutlass.Float32(aim) * smp8f * rn_)
+                if cutlass.Int32(1) > TGT:
+                    TGT = cutlass.Int32(1)
+                TGT2 = cutlass.Int32(cutlass.Float32(k) * smp8f * rn_)
+                if cutlass.Int32(1) > TGT2:
+                    TGT2 = cutlass.Int32(1)
             if tidx == cutlass.Int32(0):
                 s_lad[0] = SMP
                 s_lad[1] = SS2
@@ -1745,16 +1743,6 @@ class BlockPublicationKernel:
                             lane,
                         )
                         it = it + cutlass.Int32(1)
-        if short != cutlass.Int32(0):
-            if part == cutlass.Int32(0):
-                i = tidx
-                while i < n_row:
-                    out_row[i] = i
-                    i = i + cutlass.Int32(BLK)
-                j = n_row + tidx
-                while j < k:
-                    out_row[j] = cutlass.Int32(-1)
-                    j = j + cutlass.Int32(BLK)
         cute.arch.barrier()
         bitmap = cute.make_tensor(
             cute.make_ptr(
@@ -1771,13 +1759,6 @@ class BlockPublicationKernel:
             ),
             cute.make_layout((8,)),
         )
-        raw_end = ends[row]
-        live_end = (
-            min(raw_end, logits.shape[1] * 8)
-            if raw_end > starts[row]
-            else cutlass.Int32(0)
-        )
-        block_count = (live_end + 7) // 8
         publication_sort(
             row, tidx, out, bitmap, prefix, self.publication_words, block_count - 1
         )

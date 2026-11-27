@@ -2798,7 +2798,7 @@ def publish_bank(
     score, active, tau, row, index, cursor, bank_rows, dtype: cutlass.Constexpr
 ):
     value = cutlass.Float32(dtype(score))
-    hit = active & ((value >= tau) | (value != value))
+    hit = active & (value >= tau)
     mask = cute.arch.vote_ballot_sync(hit)
     total = cutlass.Int32(cute.arch.popc(mask))
     lane = cute.arch.lane_idx()

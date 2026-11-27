@@ -181,12 +181,10 @@ class FP8PrefillMQALogitsKernel(_BaseKernel):
             self.w_smem_layout_staged.shape[:1],
         )
 
-        # TMA loads one int32 of KV scales per token. UTCCP uses the transposed byte layout.
+        # Q and KV use constant block scales initialized in shared memory.
         self.sf_kv_smem_layout_staged = cute.make_layout(
             (self.block_kv, self.num_kv_stages)
         )
-        # TMA loads N Q-scale entries into an N_padded allocation aligned for UTCCP.
-        # UTCCP copies the padded region, but MMA and the epilogue consume only N entries.
         N_padded = ((self.N + 127) // 128) * 128
         self.N_padded = N_padded
         # sf_q stage stride in int32 elem (= 4 bytes/elem). Pad to 128B (= 32 int32).
@@ -206,11 +204,7 @@ class FP8PrefillMQALogitsKernel(_BaseKernel):
         w_copy_size = self.N * self.weight_bytes
         # Only the FP8 KV data is transferred; scales are constants in SMEM.
         self.num_kv_sf_tma_bytes = self.block_kv * half_head_dim
-        # The Q pipeline barrier counts Q, weights and N packed int32 scale words.
-        sf_q_tma_bytes = 0
-        self.num_q_tma_bytes = 2 * (
-            b_copy_size * atom_thr_size + sf_q_tma_bytes + w_copy_size
-        )
+        self.num_q_tma_bytes = 2 * (b_copy_size * atom_thr_size + w_copy_size)
 
         # Schedule the query blocks of the rows the output view has: the engine binds the supplied rows of a step there.
         # num_q_tokens stays the storage extent, which the row layouts are derived from.
@@ -885,7 +879,6 @@ class FP8PrefillMQALogitsKernel(_BaseKernel):
                     tma_bar_ptr=q_bar,
                     mcast_mask=b_mcast_mask,
                 )
-                # SF_Q TMA load — under same q_bar as Q + W.
                 cute.copy(
                     tma_atom_w,
                     tWgW[(None, next_q_block_idx * 2 + q_pair)],
@@ -927,7 +920,6 @@ class FP8PrefillMQALogitsKernel(_BaseKernel):
                                 tma_bar_ptr=q_bar,
                                 mcast_mask=b_mcast_mask,
                             )
-                            # SF_Q TMA load — under same q_bar.
                             cute.copy(
                                 tma_atom_w,
                                 tWgW[(None, prefetch_next_q * 2 + q_pair)],
@@ -1434,7 +1426,7 @@ class FP8PrefillMQALogitsKernel(_BaseKernel):
                     if cutlass.const_expr(self.dsv4_cast)
                     else thresholds[token_idx]
                 )
-                # A NaN threshold conservatively accepts the whole interval.
+                # A NaN threshold admits every non-NaN score in the interval.
                 # K3/K4 still select exact top-k, including overflow recovery.
                 if cutlass.const_expr(self.dsv4_unordered):
                     if tau != tau:
@@ -1631,7 +1623,6 @@ class FP8PrefillMQALogitsKernel(_BaseKernel):
                                 bank_rows,
                                 self.output_dtype,
                                 raw_half=self.dsv4_cast,
-                                unordered=self.dsv4_unordered,
                                 raw_packed=(
                                     self.dsv4_packed_store
                                     and bank_rows.element_type == cutlass.Int32
@@ -1804,7 +1795,6 @@ class FP8PrefillMQALogitsKernel(_BaseKernel):
                                 bank_rows,
                                 self.output_dtype,
                                 raw_half=self.dsv4_cast,
-                                unordered=self.dsv4_unordered,
                                 raw_packed=(
                                     self.dsv4_packed_store
                                     and bank_rows.element_type == cutlass.Int32
@@ -1948,7 +1938,6 @@ class FP8PrefillMQALogitsKernel(_BaseKernel):
                             bank_rows,
                             self.output_dtype,
                             raw_half=self.dsv4_cast,
-                            unordered=self.dsv4_unordered,
                             raw_packed=(
                                 self.dsv4_packed_store
                                 and bank_rows.element_type == cutlass.Int32

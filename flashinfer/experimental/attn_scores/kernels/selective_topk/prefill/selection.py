@@ -105,7 +105,7 @@ def append(
     thresholds,
 ):
     value = cutlass.Float32(dtype(score))
-    hit = (value >= thresholds[row]) | (value != value)
+    hit = value >= thresholds[row]
     mask = cute.arch.vote_ballot_sync(hit)
     total = cutlass.Int32(cute.arch.popc(mask))
     lane = cute.arch.lane_idx()
@@ -367,7 +367,7 @@ def emit(
             # Uniform warp call even when the causal mask cuts a warp in half.
             value = cutlass.Float32(dtype(score))
             threshold = thresholds[row]
-            hit = valid & ((value >= threshold) | (value != value))
+            hit = valid & (value >= threshold)
             mask = cute.arch.vote_ballot_sync(hit)
             total = cutlass.Int32(cute.arch.popc(mask))
             lane = cute.arch.lane_idx()
@@ -643,7 +643,7 @@ def publish_private(
 ):
     """A row-private publishing warp avoids global reservations in prefill."""
     value = cutlass.Float32(dtype(score))
-    hit = active & ((value >= threshold) | (value != value))
+    hit = active & (value >= threshold)
     mask = cute.arch.vote_ballot_sync(hit)
     total = cutlass.Int32(cute.arch.popc(mask))
     base = cursor
@@ -1059,7 +1059,7 @@ def append_cached(
     packed: cutlass.Constexpr,
 ):
     value = cutlass.Float32(dtype(score))
-    hit = active & ((value >= threshold) | (value != value))
+    hit = active & (value >= threshold)
     mask = cute.arch.vote_ballot_sync(hit)
     total = cutlass.Int32(cute.arch.popc(mask))
     base = cutlass.Int32(0)
@@ -1102,7 +1102,7 @@ def publish_bank(
     score, active, tau, row, index, cursor, candidates, bank, dtype: cutlass.Constexpr
 ):
     value = cutlass.Float32(dtype(score))
-    hit = active & ((value >= tau) | (value != value))
+    hit = active & (value >= tau)
     mask = cute.arch.vote_ballot_sync(hit)
     total = cutlass.Int32(cute.arch.popc(mask))
     lane = cute.arch.lane_idx()

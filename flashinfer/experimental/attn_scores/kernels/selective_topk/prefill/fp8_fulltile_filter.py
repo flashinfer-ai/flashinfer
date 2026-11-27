@@ -1377,7 +1377,7 @@ class FP8PrefillMQALogitsKernel:
                         if cutlass.const_expr(self.dsv4_cast)
                         else thresholds[token_idx]
                     )
-                    # A NaN threshold conservatively accepts the whole interval.
+                    # A NaN threshold admits every non-NaN score in the interval.
                     # K3/K4 still select exact top-k, including overflow recovery.
                     if cutlass.const_expr(self.dsv4_unordered):
                         if tau != tau:
@@ -1493,48 +1493,25 @@ class FP8PrefillMQALogitsKernel:
                             or outrow < num_q_tokens
                         ):
                             valid = (kv_pos >= kv_start) & (kv_pos < kv_end)
-                            if kv_idx % 2 == 0:
-                                cursor_even = publish_bank(
-                                    score,
-                                    valid,
-                                    tau,
-                                    0,
-                                    kv_pos,
-                                    cursor_even,
-                                    bank_rows,
-                                    self.output_dtype,
-                                    pred_store=(
-                                        self.pro_packed_store
-                                        and bank_rows.element_type == cutlass.Int32
-                                    ),
-                                    raw_half=self.dsv4_cast,
-                                    unordered=self.dsv4_unordered,
-                                    pro_raw_packed=(
-                                        self.pro_packed_store
-                                        and bank_rows.element_type == cutlass.Int32
-                                    ),
-                                )
-                            else:
-                                cursor_even = publish_bank(
-                                    score,
-                                    valid,
-                                    tau,
-                                    0,
-                                    kv_pos,
-                                    cursor_even,
-                                    bank_rows,
-                                    self.output_dtype,
-                                    pred_store=(
-                                        self.pro_packed_store
-                                        and bank_rows.element_type == cutlass.Int32
-                                    ),
-                                    raw_half=self.dsv4_cast,
-                                    unordered=self.dsv4_unordered,
-                                    pro_raw_packed=(
-                                        self.pro_packed_store
-                                        and bank_rows.element_type == cutlass.Int32
-                                    ),
-                                )
+                            cursor_even = publish_bank(
+                                score,
+                                valid,
+                                tau,
+                                0,
+                                kv_pos,
+                                cursor_even,
+                                bank_rows,
+                                self.output_dtype,
+                                pred_store=(
+                                    self.pro_packed_store
+                                    and bank_rows.element_type == cutlass.Int32
+                                ),
+                                raw_half=self.dsv4_cast,
+                                pro_raw_packed=(
+                                    self.pro_packed_store
+                                    and bank_rows.element_type == cutlass.Int32
+                                ),
+                            )
                         kv_idx = kv_idx + 1
                     if cutlass.const_expr(self.dsv4_full_tiles):
                         while (kv_idx < num_kv) & (kv_idx * 128 < kv_start):
@@ -1631,48 +1608,25 @@ class FP8PrefillMQALogitsKernel:
                                 or outrow < num_q_tokens
                             ):
                                 valid = (kv_pos >= kv_start) & (kv_pos < kv_end)
-                                if kv_idx % 2 == 0:
-                                    cursor_even = publish_bank(
-                                        score,
-                                        valid,
-                                        tau,
-                                        0,
-                                        kv_pos,
-                                        cursor_even,
-                                        bank_rows,
-                                        self.output_dtype,
-                                        pred_store=(
-                                            self.pro_packed_store
-                                            and bank_rows.element_type == cutlass.Int32
-                                        ),
-                                        raw_half=self.dsv4_cast,
-                                        unordered=self.dsv4_unordered,
-                                        pro_raw_packed=(
-                                            self.pro_packed_store
-                                            and bank_rows.element_type == cutlass.Int32
-                                        ),
-                                    )
-                                else:
-                                    cursor_even = publish_bank(
-                                        score,
-                                        valid,
-                                        tau,
-                                        0,
-                                        kv_pos,
-                                        cursor_even,
-                                        bank_rows,
-                                        self.output_dtype,
-                                        pred_store=(
-                                            self.pro_packed_store
-                                            and bank_rows.element_type == cutlass.Int32
-                                        ),
-                                        raw_half=self.dsv4_cast,
-                                        unordered=self.dsv4_unordered,
-                                        pro_raw_packed=(
-                                            self.pro_packed_store
-                                            and bank_rows.element_type == cutlass.Int32
-                                        ),
-                                    )
+                                cursor_even = publish_bank(
+                                    score,
+                                    valid,
+                                    tau,
+                                    0,
+                                    kv_pos,
+                                    cursor_even,
+                                    bank_rows,
+                                    self.output_dtype,
+                                    pred_store=(
+                                        self.pro_packed_store
+                                        and bank_rows.element_type == cutlass.Int32
+                                    ),
+                                    raw_half=self.dsv4_cast,
+                                    pro_raw_packed=(
+                                        self.pro_packed_store
+                                        and bank_rows.element_type == cutlass.Int32
+                                    ),
+                                )
                             kv_idx = kv_idx + 1
                     while kv_idx + 7 < (
                         min(num_kv, kv_end // 128)
@@ -1777,48 +1731,25 @@ class FP8PrefillMQALogitsKernel:
                                     if cutlass.const_expr(self.dsv4_full_tiles)
                                     else (kv_pos >= kv_start) & (kv_pos < kv_end)
                                 )
-                                if cutlass.const_expr(kv_unroll % 2 == 0):
-                                    cursor_even = publish_bank(
-                                        score,
-                                        valid,
-                                        tau,
-                                        0,
-                                        kv_pos,
-                                        cursor_even,
-                                        bank_rows,
-                                        self.output_dtype,
-                                        pred_store=(
-                                            self.pro_packed_store
-                                            and bank_rows.element_type == cutlass.Int32
-                                        ),
-                                        raw_half=self.dsv4_cast,
-                                        unordered=self.dsv4_unordered,
-                                        pro_raw_packed=(
-                                            self.pro_packed_store
-                                            and bank_rows.element_type == cutlass.Int32
-                                        ),
-                                    )
-                                else:
-                                    cursor_even = publish_bank(
-                                        score,
-                                        valid,
-                                        tau,
-                                        0,
-                                        kv_pos,
-                                        cursor_even,
-                                        bank_rows,
-                                        self.output_dtype,
-                                        pred_store=(
-                                            self.pro_packed_store
-                                            and bank_rows.element_type == cutlass.Int32
-                                        ),
-                                        raw_half=self.dsv4_cast,
-                                        unordered=self.dsv4_unordered,
-                                        pro_raw_packed=(
-                                            self.pro_packed_store
-                                            and bank_rows.element_type == cutlass.Int32
-                                        ),
-                                    )
+                                cursor_even = publish_bank(
+                                    score,
+                                    valid,
+                                    tau,
+                                    0,
+                                    kv_pos,
+                                    cursor_even,
+                                    bank_rows,
+                                    self.output_dtype,
+                                    pred_store=(
+                                        self.pro_packed_store
+                                        and bank_rows.element_type == cutlass.Int32
+                                    ),
+                                    raw_half=self.dsv4_cast,
+                                    pro_raw_packed=(
+                                        self.pro_packed_store
+                                        and bank_rows.element_type == cutlass.Int32
+                                    ),
+                                )
                             kv_idx = kv_idx + 1
                     while kv_idx < num_kv:
                         kv_pos = kv_idx * 128 + m_coord
@@ -1908,48 +1839,25 @@ class FP8PrefillMQALogitsKernel:
                             or outrow < num_q_tokens
                         ):
                             valid = (kv_pos >= kv_start) & (kv_pos < kv_end)
-                            if kv_idx % 2 == 0:
-                                cursor_even = publish_bank(
-                                    score,
-                                    valid,
-                                    tau,
-                                    0,
-                                    kv_pos,
-                                    cursor_even,
-                                    bank_rows,
-                                    self.output_dtype,
-                                    pred_store=(
-                                        self.pro_packed_store
-                                        and bank_rows.element_type == cutlass.Int32
-                                    ),
-                                    raw_half=self.dsv4_cast,
-                                    unordered=self.dsv4_unordered,
-                                    pro_raw_packed=(
-                                        self.pro_packed_store
-                                        and bank_rows.element_type == cutlass.Int32
-                                    ),
-                                )
-                            else:
-                                cursor_even = publish_bank(
-                                    score,
-                                    valid,
-                                    tau,
-                                    0,
-                                    kv_pos,
-                                    cursor_even,
-                                    bank_rows,
-                                    self.output_dtype,
-                                    pred_store=(
-                                        self.pro_packed_store
-                                        and bank_rows.element_type == cutlass.Int32
-                                    ),
-                                    raw_half=self.dsv4_cast,
-                                    unordered=self.dsv4_unordered,
-                                    pro_raw_packed=(
-                                        self.pro_packed_store
-                                        and bank_rows.element_type == cutlass.Int32
-                                    ),
-                                )
+                            cursor_even = publish_bank(
+                                score,
+                                valid,
+                                tau,
+                                0,
+                                kv_pos,
+                                cursor_even,
+                                bank_rows,
+                                self.output_dtype,
+                                pred_store=(
+                                    self.pro_packed_store
+                                    and bank_rows.element_type == cutlass.Int32
+                                ),
+                                raw_half=self.dsv4_cast,
+                                pro_raw_packed=(
+                                    self.pro_packed_store
+                                    and bank_rows.element_type == cutlass.Int32
+                                ),
+                            )
                         kv_idx = kv_idx + 1
                     if (
                         cutlass.const_expr(self.full_q_blocks) or outrow < num_q_tokens
@@ -3196,7 +3104,6 @@ def publish_bank(
     dtype: cutlass.Constexpr,
     pred_store: cutlass.Constexpr = False,
     raw_half: cutlass.Constexpr = False,
-    unordered: cutlass.Constexpr = False,
     pro_raw_packed: cutlass.Constexpr = False,
 ):
     value = score
@@ -3204,11 +3111,7 @@ def publish_bank(
         not raw_half or dtype not in (cutlass.Float16, cutlass.BFloat16)
     ):
         value = cutlass.Float32(dtype(score))
-    hit = (
-        active & (~(value < tau))
-        if cutlass.const_expr(unordered)
-        else active & ((value >= tau) | (value != value))
-    )
+    hit = active & (value >= tau)
     mask = cute.arch.vote_ballot_sync(hit)
     # Warp-uniform empty ballots have no stores or cursor updates.
     next_cursor = cursor

@@ -758,8 +758,12 @@ class SparseScore:
                     )
                     instruction("fence.proxy.async.shared::cta;", "~{memory}")
                     with cute.arch.elect_one():
-                        copy_scale(ta + self.sfq_tmem + qi * 4, qsaddr + qi * 512)
-                        commit(sfqfull + qi * 8)
+                        if cutlass.const_expr(self.stage == 1) or ns > 0:
+                            copy_scale(ta + self.sfq_tmem + qi * 4, qsaddr + qi * 512)
+                            commit(sfqfull + qi * 8)
+                        else:
+                            # An empty row has no MMA to drain a TMEM scale copy.
+                            arrive(sfqfull + qi * 8)
                     for _split in cutlass.range(ns, unroll=self.unroll):
                         wait(sfcopied + ki * 8, kp)
                         for j in cutlass.range_constexpr(self.groups):

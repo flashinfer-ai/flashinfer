@@ -681,7 +681,7 @@ def finish_recovery(
         hit = cutlass.Boolean(False)
         if active:
             value = cutlass.Float32(dense[row, col])
-            hit = (value >= tau) | (value != value)
+            hit = value >= tau
         mask = cute.arch.vote_ballot_sync(hit)
         if hit:
             position = cursor + cutlass.Int32(

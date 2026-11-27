@@ -1995,7 +1995,7 @@ class FP4PrefillMQALogitsKernel:
                         if cutlass.const_expr(self.dsv4_cast)
                         else thresholds[token_idx]
                     )
-                    # A NaN threshold conservatively accepts the whole interval.
+                    # A NaN threshold admits every non-NaN score in the interval.
                     # K3/K4 still select exact top-k, including overflow recovery.
                     if cutlass.const_expr(self.dsv4_unordered):
                         if tau != tau:
@@ -2148,7 +2148,6 @@ class FP4PrefillMQALogitsKernel:
                                     bank_rows,
                                     self.output_dtype,
                                     raw_half=self.dsv4_cast,
-                                    unordered=self.dsv4_unordered,
                                     raw_packed=(
                                         self.dsv4_packed_store
                                         and bank_rows.element_type == cutlass.Int32
@@ -2289,7 +2288,6 @@ class FP4PrefillMQALogitsKernel:
                                     bank_rows,
                                     self.output_dtype,
                                     raw_half=self.dsv4_cast,
-                                    unordered=self.dsv4_unordered,
                                     raw_packed=(
                                         self.dsv4_packed_store
                                         and bank_rows.element_type == cutlass.Int32
@@ -2414,7 +2412,6 @@ class FP4PrefillMQALogitsKernel:
                                 bank_rows,
                                 self.output_dtype,
                                 raw_half=self.dsv4_cast,
-                                unordered=self.dsv4_unordered,
                                 raw_packed=(
                                     self.dsv4_packed_store
                                     and bank_rows.element_type == cutlass.Int32
@@ -4502,7 +4499,6 @@ def publish_bank(
     pred_store: cutlass.Constexpr = False,
     branchless: cutlass.Constexpr = False,
     raw_half: cutlass.Constexpr = False,
-    unordered: cutlass.Constexpr = False,
     raw_packed: cutlass.Constexpr = False,
 ):
     value = score
@@ -4510,11 +4506,7 @@ def publish_bank(
         not raw_half or dtype not in (cutlass.Float16, cutlass.BFloat16)
     ):
         value = cutlass.Float32(dtype(score))
-    hit = (
-        active & (~(value < tau))
-        if cutlass.const_expr(unordered)
-        else active & ((value >= tau) | (value != value))
-    )
+    hit = active & (value >= tau)
     mask = cute.arch.vote_ballot_sync(hit)
     # Warp-uniform empty ballots have no stores or cursor updates.
     next_cursor = cursor

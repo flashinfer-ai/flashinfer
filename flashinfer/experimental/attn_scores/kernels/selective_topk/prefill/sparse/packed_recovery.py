@@ -53,7 +53,7 @@ def _nan_to_negative_infinity(
             "not.b32 nan_mask, nan_mask;\n\t"
             "and.b32 nan_mask, $1, nan_mask;\n\t"
             "or.b32 $0, $0, nan_mask;\n}",
-            "=r,r",
+            "=&r,r",
             has_side_effects=False,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -415,8 +415,6 @@ class GvrPackedClampWindowKernel:
     def _row_body(
         self,
         packed_fragments,
-        envelope_raw_tail,
-        envelope_body_vectors,
         row_address,
         shared_base,
         shared_histogram,
@@ -471,12 +469,9 @@ class GvrPackedClampWindowKernel:
                 packed_fragments[fragment_index][1] = cutlass.Uint32(0xFFFFFFFF)
         raw_tail = cutlass.Uint32(0xFFFF)
         if thread_index < tail_count:
-            if body_vectors == envelope_body_vectors:
-                raw_tail = envelope_raw_tail
-            else:
-                raw_tail = gvr._ld_g_nc_u16(
-                    row_address + cutlass.Int64(tail_index) * cutlass.Int64(2)
-                )
+            raw_tail = gvr._ld_g_nc_u16(
+                row_address + cutlass.Int64(tail_index) * cutlass.Int64(2)
+            )
             raw_tail = _nan_to_negative_infinity(raw_tail)
             positive_local = positive_local + cutlass.Int32(
                 (raw_tail & cutlass.Uint32(0x8000)) == cutlass.Uint32(0)
@@ -781,52 +776,6 @@ class GvrPackedClampWindowKernel:
             shared_pointer = cute.arch.get_dyn_smem(cutlass.Int32, alignment=16)
             shared_base = shared_pointer.toint()
             output_row = out[row_index, None]
-            envelope_body_vectors = envelope >> cutlass.Int32(2)
-            if envelope_body_vectors > cutlass.Int32(self.blk * self.vpt):
-                envelope_body_vectors = cutlass.Int32(self.blk * self.vpt)
-            envelope_tail_begin = envelope_body_vectors << cutlass.Int32(2)
-            envelope_tail_count = envelope - envelope_tail_begin
-            envelope_tail_index = envelope_tail_begin + thread_index
-            row_address = logits[row_index, None].iterator.toint()
-            packed_fragments = [
-                cute.make_rmem_tensor((2,), cutlass.Uint32) for _ in range(self.vpt)
-            ]
-            for fragment_index in cutlass.range_constexpr(self.vpt):
-                packed_fragments[fragment_index][0] = cutlass.Uint32(0xFFFFFFFF)
-                packed_fragments[fragment_index][1] = cutlass.Uint32(0xFFFFFFFF)
-                vector_index = thread_index + cutlass.Int32(fragment_index * self.blk)
-                if vector_index < envelope_body_vectors:
-                    lower_word, upper_word = gvr._ld_g_nc_v2_b32(
-                        row_address + cutlass.Int64(vector_index) * cutlass.Int64(8)
-                    )
-                    packed_fragments[fragment_index][0] = lower_word
-                    packed_fragments[fragment_index][1] = upper_word
-            envelope_raw_tail = cutlass.Uint32(0xFFFF)
-            if thread_index < envelope_tail_count:
-                envelope_raw_tail = gvr._ld_g_nc_u16(
-                    row_address + cutlass.Int64(envelope_tail_index) * cutlass.Int64(2)
-                )
-            shared_histogram = gvr._smem_view(
-                cutlass.Int32, shared_base, gvr.STATIC_WORDS, self.histogram_words
-            )
-            histogram_address = gvr._smem_addr_reg__reg(
-                shared_base + cutlass.Int32(gvr.STATIC_WORDS * 4)
-            )
-            for clear_batch in cutlass.range_constexpr(
-                (self.parts * self.nbh // 4 + self.blk - 1) // self.blk
-            ):
-                clear_index = thread_index + cutlass.Int32(clear_batch * self.blk)
-                if cutlass.const_expr(
-                    (clear_batch + 1) * self.blk <= self.parts * self.nbh // 4
-                ) or clear_index < cutlass.Int32(self.parts * self.nbh // 4):
-                    gvr._sts_v4_u32(
-                        histogram_address + clear_index * cutlass.Int32(16),
-                        cutlass.Int32(0),
-                        cutlass.Int32(0),
-                        cutlass.Int32(0),
-                        cutlass.Int32(0),
-                    )
-            row_length = envelope
             row_length = kv_lens[row_index]
             if row_length < cutlass.Int32(0):
                 row_length = cutlass.Int32(0)
@@ -845,11 +794,43 @@ class GvrPackedClampWindowKernel:
                 body_vectors = row_length >> cutlass.Int32(2)
                 if body_vectors > cutlass.Int32(self.blk * self.vpt):
                     body_vectors = cutlass.Int32(self.blk * self.vpt)
+                row_address = logits[row_index, None].iterator.toint()
+                packed_fragments = [
+                    cute.make_rmem_tensor((2,), cutlass.Uint32) for _ in range(self.vpt)
+                ]
+                for fragment_index in cutlass.range_constexpr(self.vpt):
+                    packed_fragments[fragment_index][0] = cutlass.Uint32(0xFFFFFFFF)
+                    packed_fragments[fragment_index][1] = cutlass.Uint32(0xFFFFFFFF)
+                    vector_index = thread_index + cutlass.Int32(fragment_index * self.blk)
+                    if vector_index < body_vectors:
+                        lower_word, upper_word = gvr._ld_g_nc_v2_b32(
+                            row_address + cutlass.Int64(vector_index) * cutlass.Int64(8)
+                        )
+                        packed_fragments[fragment_index][0] = lower_word
+                        packed_fragments[fragment_index][1] = upper_word
+                shared_histogram = gvr._smem_view(
+                    cutlass.Int32, shared_base, gvr.STATIC_WORDS, self.histogram_words
+                )
+                histogram_address = gvr._smem_addr_reg__reg(
+                    shared_base + cutlass.Int32(gvr.STATIC_WORDS * 4)
+                )
+                for clear_batch in cutlass.range_constexpr(
+                    (self.parts * self.nbh // 4 + self.blk - 1) // self.blk
+                ):
+                    clear_index = thread_index + cutlass.Int32(clear_batch * self.blk)
+                    if cutlass.const_expr(
+                        (clear_batch + 1) * self.blk <= self.parts * self.nbh // 4
+                    ) or clear_index < cutlass.Int32(self.parts * self.nbh // 4):
+                        gvr._sts_v4_u32(
+                            histogram_address + clear_index * cutlass.Int32(16),
+                            cutlass.Int32(0),
+                            cutlass.Int32(0),
+                            cutlass.Int32(0),
+                            cutlass.Int32(0),
+                        )
                 if body_vectors == cutlass.Int32(self.blk * self.vpt):
                     self._row_body(
                         packed_fragments,
-                        envelope_raw_tail,
-                        envelope_body_vectors,
                         row_address,
                         shared_base,
                         shared_histogram,
@@ -867,8 +848,6 @@ class GvrPackedClampWindowKernel:
                 else:
                     self._row_body(
                         packed_fragments,
-                        envelope_raw_tail,
-                        envelope_body_vectors,
                         row_address,
                         shared_base,
                         shared_histogram,

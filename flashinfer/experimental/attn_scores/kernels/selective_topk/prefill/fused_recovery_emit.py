@@ -58,7 +58,7 @@ def emit(
         if counts[row] < k:
             value = cutlass.Float32(dtype(score))
             lower = recovery_threshold
-            hit = valid & ((value >= lower) | (value != value))
+            hit = valid & (value >= lower)
             mask = cute.arch.vote_ballot_sync(hit)
             lane = cute.arch.lane_idx()
             amount = cutlass.Int32(cute.arch.popc(mask))

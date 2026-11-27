@@ -11,11 +11,12 @@ from .selection import candidate_score, score_key, key_score
 
 
 class ShortDomainSetup:
-    def __init__(self, heads, safe, fp4, prepare_sf, pdl):
+    def __init__(self, heads, safe, fp4, prepare_sf, pdl, scales_after_weights=False):
         self.heads = heads
         self.safe = safe
         self.fp4 = fp4
         self.prepare_sf = prepare_sf
+        self.scales_after_weights = scales_after_weights
         self.pdl = pdl
 
     @cute.jit
@@ -52,7 +53,12 @@ class ShortDomainSetup:
                     cute.make_layout(thresholds.shape[0]),
                 )
                 source = index // 128 * 128 + index % 4 * 32 + index % 128 // 4
-                prepared[offset + index] = scales[source]
+                scale_offset = (
+                    thresholds.shape[0] - scales.shape[0]
+                    if cutlass.const_expr(self.scales_after_weights)
+                    else offset
+                )
+                prepared[scale_offset + index] = scales[source]
         if index == 0:
             queue[0] = 0
             queue[queue.shape[0] - 1] = 0
