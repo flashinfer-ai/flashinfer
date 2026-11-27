@@ -558,18 +558,13 @@ template <int G>
 inline cudaError_t LaunchSm90Nvfp4PagedDecode(const Sm90Nvfp4DecodeParams& p, cudaStream_t stream) {
   constexpr size_t smem = DecodeSmemBytes<G>();
   auto kernel = Sm90Nvfp4PagedDecodeKernel<G>;
-  // The shared-memory opt-in is a per-device function attribute: set it once per device, not at
-  // every launch.
-  constexpr int kMaxDevices = 64;
-  static bool configured[kMaxDevices] = {};
-  int device = 0;
-  cudaError_t err = cudaGetDevice(&device);
+  // Set the shared-memory opt-in at every launch, as include/flashinfer/attention/decode.cuh does.
+  // A "set once" flag in a function-local static would be shared by every module in the process
+  // that instantiates this inline template, so a second module would skip the call for its own
+  // copy of the kernel.
+  cudaError_t err =
+      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
   if (err != cudaSuccess) return err;
-  if (device >= kMaxDevices || !configured[device]) {
-    err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-    if (err != cudaSuccess) return err;
-    if (device < kMaxDevices) configured[device] = true;
-  }
   dim3 grid(p.num_splits, p.num_kv_heads, p.batch);
   kernel<<<grid, kThreads, smem, stream>>>(p.q, p.o_partial, p.ml_partial, p.out, p.lse,
                                            p.num_kv_heads, p.score_mul, p.out_mul, p.pages,
