@@ -174,8 +174,10 @@ expert at a time, and each route's landing slot names its source rank and token.
 The warp streams the token's data row out of the source rank's staged
 activations through a ring of SMEM rows into the landing slot, and the row's
 lane loads the token's scale factors out of the source rank's staged scale
-factors and stores each word straight into its canonical atom. Once the stores
-have completed the warp adds the chunk's rows to their token tile's
+factors and stores each word straight into its canonical atom. The ring holds as
+many fetches as cover the NVLink's bandwidth-delay product (``nvlink_gbps``,
+``pull_fetches_per_900_gbps``). Once the stores have completed the warp adds the
+chunk's rows to their token tile's
 ``fc1_tile_ready`` (``pull_tile_ready``, on by default; a claim never crosses a
 tile), which certifies the tile's data rows as well as its scale factors, and
 each FC1 tile waits only for its own tile's routes. Token tiles become ready one
@@ -454,14 +456,20 @@ class GenphaseTokenComm(KernelComponent):
     # Two slots keep a second row in flight while the first is being read out of
     # SMEM, which matters because the wire is the long pole.
     pusher_pipeline_depth: ClassVar[int] = 2
-    # Ring slots of each walking warp under the pull dispatch, one of which
-    # drains a store while the others hold fetches: the default when the rows
-    # fit the SMEM budget (``comm_pull_depth`` overrides it). A fetch crosses
-    # NVLink, so the ring has to cover its latency: three fetches per warp of 14
-    # walking CTAs keep about 1.7 MB in flight per rank at 5 KB rows. More rows
-    # in flight pull no faster once the links saturate, and they slow the main
-    # kernel's combine traffic on the same links.
-    pull_pipeline_depth: ClassVar[int] = 4
+    # NVLink bandwidth of one GPU in each direction, GB/s, per architecture:
+    # NVLink 5 on Blackwell, NVLink 6 on Rubin.
+    nvlink_gbps: ClassVar[dict[str, int]] = {"sm_100": 900, "sm_107": 1800}
+    # Fetches each walking warp keeps in flight under the pull dispatch, per
+    # 900 GB/s of NVLink. Its ring holds one more slot, which drains a store
+    # while the others hold fetches; the ring is that deep by default when the
+    # rows fit the SMEM budget (``comm_pull_depth`` overrides it). A fetch
+    # crosses NVLink, so the walk has to cover the link's bandwidth-delay
+    # product: three fetches per warp of 14 walking CTAs keep about 1.7 MB in
+    # flight per rank at 5 KB rows on Blackwell, and Rubin's link, twice as
+    # fast, needs twice as many. More rows in flight pull no faster once the
+    # links saturate, and they slow the main kernel's combine traffic on the
+    # same links.
+    pull_fetches_per_900_gbps: ClassVar[int] = 3
     # SMEM the walk needs besides its rings: the expert table and claim table.
     pull_smem_reserve_bytes: ClassVar[int] = 4096
     # Default routes of one pull claim (``comm_pull_chunk_rows`` overrides it).
@@ -476,9 +484,9 @@ class GenphaseTokenComm(KernelComponent):
     main_pull_chunk_rows: ClassVar[int] = 1
     # Walking CTAs: the expected expert load (routes) up to which the experts of
     # the first wave take lead claims by default (``comm_pull_lead_rows``). The
-    # first wave of lead claims (3 routes for each of 112 walking warps by
-    # default) then holds the first experts' first token tiles, which count in
-    # one fetch round. An expert expected to hold half a wave more than that
+    # first wave of lead claims (for each of 112 walking warps by default, as
+    # many routes as the warp keeps in flight: 3 on Blackwell) then holds the
+    # first experts' first token tiles, which count in one fetch round. An expert expected to hold half a wave more than that
     # stretches its smaller claims well past the first wave, where they only
     # slow it down.
     pull_lead_max_expected_load: ClassVar[int] = 384
@@ -895,9 +903,15 @@ class GenphaseTokenComm(KernelComponent):
             // 8
         )
         ring_budget = self.smem_limit_bytes - self.pull_smem_reserve_bytes
+        architecture = impl_desc.get("architecture", "sm_100")
+        link_depth = (
+            1
+            + type(self).pull_fetches_per_900_gbps
+            * type(self).nvlink_gbps[architecture]
+            // 900
+        )
         self.pull_pipeline_depth = impl_desc.get(
-            "comm_pull_depth",
-            min(type(self).pull_pipeline_depth, ring_budget // ring_row_bytes),
+            "comm_pull_depth", min(link_depth, ring_budget // ring_row_bytes)
         )
         # Under the walking CTAs' pull: routes per claim of the experts that start
         # within the first wave, one such claim per walking warp
