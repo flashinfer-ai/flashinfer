@@ -2336,8 +2336,11 @@ def _run_blackwell_v6(
         split_ws = torch.empty(
             (_loader.V6_SPLIT_WS_PLACEHOLDER,), dtype=torch.uint8, device=device
         )
-    flags = (_loader.V6_FLAG_INITIAL_STATE if initial_in is not None else 0) | (
-        _loader.V6_FLAG_FINAL_STATE if output_in is not None else 0
+    # the state bits, and the launch's own (its cut rules: V6_FLAG_RECORD_CUTS)
+    flags = (
+        (_loader.V6_FLAG_INITIAL_STATE if initial_in is not None else 0)
+        | (_loader.V6_FLAG_FINAL_STATE if output_in is not None else 0)
+        | launch.flags
     )
     placeholder = None
     if initial_in is None or output_in is None:

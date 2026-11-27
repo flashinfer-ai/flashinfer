@@ -92,9 +92,10 @@ def warmup_jit():
     yield
 
 
-def _inputs(lengths, H, with_state, *, seed=0, n=N_HH):
-    """The request's inputs: L2-normalized q / k, BF16 v, FP32 gates in (0, 1), FP32 betas, a random initial
-    state for the sequences of ``with_state`` and a zero one for the others."""
+def _inputs(lengths, H, with_state, *, seed=0, n=N_HH, gate_shift=2.0):
+    """The request's inputs: L2-normalized q / k, BF16 v, FP32 gates in (0, 1) (``exp(-softplus(x / 2 -
+    gate_shift))``: the larger the shift, the slower the decay), FP32 betas, a random initial state for the sequences
+    of ``with_state`` and a zero one for the others."""
     g = torch.Generator(device=_device()).manual_seed(seed)
     device = _device()
     T = sum(lengths)
@@ -115,7 +116,9 @@ def _inputs(lengths, H, with_state, *, seed=0, n=N_HH):
         "k": unit(T * n),
         "v": torch.randn(T * n, H, V, generator=g, device=device).to(torch.bfloat16),
         "g": torch.exp(
-            -F.softplus(0.5 * torch.randn(T, H, generator=g, device=device) - 2.0)
+            -F.softplus(
+                0.5 * torch.randn(T, H, generator=g, device=device) - gate_shift
+            )
         ),
         "beta": torch.rand(T * n, H, generator=g, device=device),
         "num_householder": n,
@@ -318,6 +321,43 @@ def test_the_chosen_plan_and_the_plan_of_record_agree(H, lengths, monkeypatch):
         )
         _check_close(f"state of sequence {seq}", state[seq], rec_state[seq], lengths)
         start += length
+
+
+@needs_cudnn
+@pytest.mark.parametrize("gate_shift", [2.0, 6.0], ids=["fast_gates", "slow_gates"])
+def test_the_cuts_of_record_and_the_near_start_rule_agree(gate_shift, monkeypatch):
+    """H40 with an 8K prefill beside one-token sequences, a batch whose launch takes the cuts of record
+    (V6_FLAG_RECORD_CUTS): that launch and the same plan under the near-start rule (the flag cleared) both match
+    cuDNN within FlashInfer's tolerance, and each other, with fast gates and with slow ones (whose cuts saturate only
+    past 128 chunks of warm-up: under the cuts of record the 8K sequence runs unsplit)."""
+    H, lengths = 40, [1] * 4 + [8192]
+    cu = [0, *itertools.accumulate(lengths)]
+    arch = loader.arch_for_capability(get_compute_capability(_device()))
+    sm = loader.sm_count(_device().index or 0)
+    launch = loader.prefill_v6_launch(
+        cu, num_heads=H, num_householder=N_HH, sm_count=sm, arch=arch
+    )
+    assert launch.split and launch.flags == loader.V6_FLAG_RECORD_CUTS
+    inputs = _inputs(lengths, H, [1] * 4 + [0], seed=17, gate_shift=gate_shift)
+    out, state = _call(inputs, "cake")
+    ref_out, ref_state = _call(inputs, "cudnn")
+    real = loader.prefill_v6_launch
+
+    def near_start_launch(*args, **kwargs):
+        return real(*args, **kwargs)._replace(flags=0)
+
+    monkeypatch.setattr(loader, "prefill_v6_launch", near_start_launch)
+    near_out, near_state = _call(inputs, "cake")
+    monkeypatch.undo()
+    for name, a, b in (
+        ("output", out, ref_out),
+        ("final state", state, ref_state),
+        ("output (near-start)", near_out, ref_out),
+        ("final state (near-start)", near_state, ref_state),
+        ("output (record vs near-start)", out, near_out),
+        ("final state (record vs near-start)", state, near_state),
+    ):
+        _check_close(name, a, b, lengths)
 
 
 def _cuts(plan, seq):

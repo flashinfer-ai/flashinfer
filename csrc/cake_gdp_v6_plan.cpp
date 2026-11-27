@@ -137,6 +137,7 @@ enum Param : int {
   kMargin,
   kRobust,
   kWarmupCap,
+  kNearChunks,
   kMinChunks,
   kSplitMax,
   kCostChunk,
@@ -462,13 +463,16 @@ void LptCounts(const Vec<i64>& loads, i64 cost, i64 k, Vec<i64>& counts, Vec<i64
 // laid out by a stable counting sort.
 using Placed = Vec<std::pair<i64, Row>>;
 
-void LptPlace(Vec<i64>& loads, i64 cost, const Vec<Row>& rows, Placed& placed) {
+// ``also`` (when given): each placed row adds ``also_cost`` to its CTA there as well.
+void LptPlace(Vec<i64>& loads, i64 cost, const Vec<Row>& rows, Placed& placed,
+              Vec<i64>* also = nullptr, i64 also_cost = 0) {
   i64 G = loads.size();
   Rounds r = LptRounds(loads, cost, rows.size());
   size_t at = 0;
   for (; at < r.head.size() && at < rows.size(); ++at) {
     placed.push_back({3 * r.head[at] + 2, rows[at]});
     loads[r.head[at]] += cost;
+    if (also != nullptr) (*also)[r.head[at]] += also_cost;
   }
   at = r.head.size();
   if (r.full) {
@@ -477,12 +481,14 @@ void LptPlace(Vec<i64>& loads, i64 cost, const Vec<Row>& rows, Placed& placed) {
       i64 b = r.phase[j];
       for (size_t i = at + j; i < end; i += G) placed.push_back({3 * b + 2, rows[i]});
       loads[b] += r.full * cost;
+      if (also != nullptr) (*also)[b] += r.full * also_cost;
     }
     at = end;
   }
   for (size_t i = 0; i < r.tail.size() && at + i < rows.size(); ++i) {
     placed.push_back({3 * r.tail[i] + 2, rows[at + i]});
     loads[r.tail[i]] += cost;
+    if (also != nullptr) (*also)[r.tail[i]] += also_cost;
   }
 }
 
@@ -497,12 +503,15 @@ void LayOut(const Placed& placed, i64 G, Vec<i64>& count, Vec<Row>* rows, Vec<i6
   for (const auto& pr : placed) (*rows)[count[pr.first]++] = pr.second;
 }
 
-// A launch: the rows in table order, the build, the grid, the CTAs' row offsets (split build).
+// A launch: the rows in table order, the build, the grid, the CTAs' row offsets (split build);
+// ``fixed``: per CTA, the summed cost of its rows of uncut sequences (``Build`` of a judged batch,
+// for ``RecordCuts``).
 struct Plan {
   Vec<Row> rows;
   bool split = false;
   i64 grid = 1;
   Vec<i64> offsets;
+  Vec<i64> fixed;
 };
 
 // ``_V6Split``
@@ -559,7 +568,14 @@ struct Chooser {
   Vec<Row> rows_;
   Placed placed_;
 
-  Chooser(const Params& p, const Batch& b) : P(p), bt(b), model{p, b, {}} {}
+  // ``judge``: the launch's cut rules are wanted (``RecordCuts``); they are computed only where a
+  // sequence is longer than kNearChunks chunks
+  Chooser(const Params& p, const Batch& b, bool judge = false)
+      : P(p),
+        bt(b),
+        model{p, b, {}},
+        judge_(judge && !b.distinct.empty() && b.distinct.back() > p[kNearChunks]) {}
+  const bool judge_;
 
   // The summed and the largest cost of the rows of a sequence cut by ``d`` under the warm-up need
   // "no cut saturates" of ``ScenarioTime``: a row of a (sequence, head) of two scenario rows or
@@ -733,17 +749,33 @@ struct Chooser {
       }
     }
     Vec<Row>& rows = rows_;
+    Plan plan;
+    // a judged batch's plan: per CTA, the summed cost of its uncut sequences' rows (``RecordCuts``)
+    Vec<i64>* fixed = judge_ ? &plan.fixed : nullptr;
+    if (judge_) plan.fixed.assign(G, 0);
     for (const auto& [pc, groups] : c.shorts) {
       Vec<i64> seqs;
-      for (const auto& g : groups) seqs.insert(seqs.end(), g.first.begin(), g.first.end());
+      bool one = true;  // the groups' rows cost alike
+      for (const auto& g : groups) {
+        seqs.insert(seqs.end(), g.first.begin(), g.first.end());
+        one = one && g.second == groups[0].second;
+      }
       if (groups.size() > 1) std::sort(seqs.begin(), seqs.end());
       rows.clear();
       rows.reserve(seqs.size() * H);
       for (i64 q : seqs)
         for (i64 h = 0; h < H; ++h) rows.push_back(Row{q, h, 0, bt.chunks[q]});
-      LptPlace(loads, pc, rows, placed);
+      size_t from = placed.size();
+      LptPlace(loads, pc, rows, placed, one ? fixed : nullptr, groups[0].second);
+      if (fixed != nullptr && !one)
+        for (size_t i = from; i < placed.size(); ++i) {
+          i64 q = placed[i].second[0], len = bt.lens[q];
+          i64 cost = len == 0   ? P[kItem]
+                     : len == 1 ? P[kDecode]
+                                : bt.chunks[q] * P[kChunk] + P[kItem];
+          (*fixed)[placed[i].first / 3] += cost;
+        }
     }
-    Plan plan;
     plan.split = true;
     plan.grid = G;
     LayOut(placed, G, count_, &plan.rows, &plan.offsets);
@@ -1039,7 +1071,105 @@ struct Chooser {
   Vec<RowInfo> info_;
   Vec<std::array<i64, 3>> keyed_, sorted_;
   Vec<i64> packed_;
+  Vec<i64> acc_;  // RecordCuts' per-CTA sums
 };
+
+// ``_v6_record_cuts``: whether the launch of ``plan`` (``ch.Build(*cand)`` of a judged batch, see
+// ``Chooser``) takes the cuts of record: over the warm-up needs W = kNearChunks / 2^k (k = 5 .. 0),
+// the record rules' largest ratio of the modeled time (``ScenarioTime``) to the lesser of the two
+// rules' is below the near-start rule's, under which a row of a sequence of more than kNearChunks
+// chunks takes its cut whatever W and warms up ``max(warmup, min(cut, W) chunk)``.  The rows of the
+// uncut sequences cost alike under both rules and every W: their per-CTA sum is the build's
+// ``plan.fixed``.  The cut sequences' rows are their cut shapes' rows, dealt round-robin over the
+// CTAs from CTA 0 in ``cand.longs`` order (``Build``); a shape row runs ``ks`` chunks to its next
+// cut, and the cut-0 row of a (sequence, head) finds its first cut at or past W from that next cut
+// in steps of the span (a uniform cut every ``span`` chunks, a V8-BAL cut every ``slot``).  So one
+// pass over the cut shapes' rows and one over the CTAs: no plan row is read, no division made.
+constexpr int kRecordNeeds = 6;
+bool RecordCuts(Chooser& ch, const SplitCand* cand, const Plan& plan) {
+  if (!ch.judge_ || cand == nullptr || !plan.split) return false;
+  const Params& P = ch.P;
+  const Batch& bt = ch.bt;
+  constexpr int K = kRecordNeeds;
+  const i64 chunk = P[kChunk], item = P[kItem], warmup = P[kWarmup];
+  i64 Ws[K], warm[K], near[K] = {}, record[K] = {};
+  bool live[K];
+  int lives = 0;  // the live needs (at most the cap) are the first ``lives`` (W ascending)
+  for (int k = 0; k < K; ++k) {
+    Ws[k] = P[kNearChunks] >> (K - 1 - k);
+    live[k] = Ws[k] <= P[kWarmupCap];
+    warm[k] = live[k] ? std::max(warmup, Ws[k] * chunk) : 0;
+    lives += live[k];
+  }
+  // a cut at least ``sat`` chunks in saturates under every live need, where both rules give its row
+  // ``run + warm``: summed per CTA (``runs``, ``count``)
+  const i64 sat = lives ? Ws[lives - 1] : 0;
+  // per CTA: runs, count, then the near-start and the record rules' sums per need
+  constexpr int S = 2 + 2 * K;
+  const i64 G = plan.grid;
+  Vec<i64>& acc = ch.acc_;
+  acc.assign(G * S, 0);
+  i64 b = 0;  // the CTA of the next cut row (round-robin)
+  for (i64 q : cand->longs) {
+    const i64 chunks = bt.chunks[q];
+    const CutShape& cs = ch.model.Shape(chunks, cand->dec.at(chunks));
+    const bool longer = chunks > P[kNearChunks];
+    const size_t R = cs.rows.size();
+    for (size_t j = 0; j < R; ++j, b = b + 1 == G ? 0 : b + 1) {
+      if (cs.kinds[j] < 0) continue;  // a pad row (its cut at the sequence end): no cost
+      i64* a = &acc[b * S];
+      i64* ln = a + 2;
+      i64* lr = a + 2 + K;
+      const Row& r = cs.rows[j];
+      const i64 cut = r[2], next = cut + cs.ks[j];
+      if (cut == 0) {
+        // the (sequence, head)'s cuts past 0: ``next``, then every span or slot (below ``chunks``)
+        const i64 step = r[3] > 0 ? r[3] : -r[3];
+        i64 past = next;
+        for (int k = 0; k < K; ++k) {
+          i64 end = chunks;  // the first cut at or past W
+          if (live[k] && next < chunks) {
+            while (past < Ws[k]) past += step;
+            end = std::min(past, chunks);
+          }
+          lr[k] += end * chunk + item;
+          ln[k] += (longer ? next : end) * chunk + item;
+        }
+        continue;
+      }
+      const i64 run = (next - cut) * chunk + item;
+      if (cut >= sat) {
+        a[0] += run;
+        ++a[1];
+        for (int k = lives; k < K; ++k) {  // no cut saturates: its scan
+          lr[k] += item;
+          ln[k] += longer ? run + std::max(warmup, std::min(cut, Ws[k]) * chunk) : item;
+        }
+        continue;
+      }
+      for (int k = 0; k < K; ++k) {
+        i64 add = live[k] && cut >= Ws[k] ? run + warm[k] : item;  // else unsaturated: its scan
+        lr[k] += add;
+        ln[k] += longer ? run + std::max(warmup, std::min(cut, Ws[k]) * chunk) : add;
+      }
+    }
+  }
+  for (i64 c = 0; c < G; ++c) {
+    const i64* a = &acc[c * S];
+    for (int k = 0; k < K; ++k) {
+      i64 shared = plan.fixed[c] + (k < lives ? a[0] + a[1] * warm[k] : 0);
+      near[k] = std::max(near[k], shared + a[2 + k]);
+      record[k] = std::max(record[k], shared + a[2 + K + k]);
+    }
+  }
+  i64 nn = 1, nd = 1, rn = 1, rd = 1;  // each rules' largest ratio (numerator, denominator)
+  for (int k = 0; k < K; ++k) {
+    i64 n = near[k] + P[kFixed], r = record[k] + P[kFixed], least = std::min(n, r);
+    if (n * nd > nn * least) nn = n, nd = least;
+    if (r * rd > rn * least) rn = r, rd = least;
+  }
+  return rn * nd < nn * rd;
+}
 
 // The candidate names in V6_PLAN_CANDIDATES order: the split specs, then main, block, blockbal;
 // ``cost`` is the pick's modeled time (``cost()`` of the Python candidate).
@@ -1047,6 +1177,8 @@ struct Choice {
   Plan plan;
   i64 name;
   i64 cost;
+  const SplitCand* cand = nullptr;  // the split candidate of ``plan`` (in its ``Cands``), if any
+  bool record_cuts = false;         // the launch's cut rules (``RecordCuts``)
 };
 
 // ``_v6_candidates``: the distinct candidates of a batch in V6_PLAN_CANDIDATES order and, per name,
@@ -1063,6 +1195,7 @@ struct Cands {
   size_t ref_at = 0;
   i64 bound(const Cand& c) const { return c.kind == 0 ? splits[c.at].bound : blocks[c.at].bound; }
   i64 name(const Cand& c) const { return c.kind == 0 ? splits[c.at].name : blocks[c.at].name; }
+  const SplitCand* split(const Cand& c) const { return c.kind == 0 ? &splits[c.at] : nullptr; }
   i64 cost(Chooser& ch, const Cand& c) {
     return c.kind == 0 ? ch.Cost(splits[c.at]) : ch.Cost(blocks[c.at]);
   }
@@ -1181,7 +1314,7 @@ Choice ChooseIn(Chooser& ch, Cands& cs, PickPrep* keep = nullptr) {
         keep->needs = std::move(ch.cand_needs_);
         keep->times.clear();
       }
-      return {std::move(plan), cs.name(cands[i]), c};
+      return {std::move(plan), cs.name(cands[i]), c, cs.split(cands[i])};
     }
   }
   if (!have_ref) {
@@ -1192,13 +1325,17 @@ Choice ChooseIn(Chooser& ch, Cands& cs, PickPrep* keep = nullptr) {
     keep->needs = std::move(ref_needs);
     keep->times = std::move(ref_times);
   }
-  return {std::move(ref_plan), cs.name(cands[ref_at]), ref_cost};
+  return {std::move(ref_plan), cs.name(cands[ref_at]), ref_cost, cs.split(cands[ref_at])};
 }
 
-Choice Choose(const Params& P, const Batch& bt) {
-  Chooser ch(P, bt);
+// ``judge``: with the launch's cut rules (``RecordCuts``)
+Choice Choose(const Params& P, const Batch& bt, bool judge) {
+  Chooser ch(P, bt, judge);
   Cands cs = MakeCands(P, bt, ch);
-  return ChooseIn(ch, cs);
+  Choice choice = ChooseIn(ch, cs);
+  choice.record_cuts = RecordCuts(ch, choice.cand, choice.plan);
+  choice.cand = nullptr;  // ``cs`` ends here
+  return choice;
 }
 
 Vec<i64> ReadInts(const tvm::ffi::Bytes& b, int64_t width, const char* what) {
@@ -1255,8 +1392,9 @@ Batch MakeBatch(const Vec<i64>& cu, i64 H, i64 n, i64 sm, i64 total) {
   return bt;
 }
 
-// The header words 0-4 of ``choice`` (candidate, split, grid, rows, words) into ``words`` and its
-// item words (``v6_item_words``: the rows, the csr offsets, the planned offsets ``cu``) after them.
+// The header words 0-4 of ``choice`` (candidate, split, grid, rows, words; ``split`` bit 1: the
+// launch takes the cuts of record) into ``words`` and its item words (``v6_item_words``: the rows,
+// the csr offsets, the planned offsets ``cu``) after them.
 void AppendItems(const Choice& choice, const Vec<i64>& cu, i64 sm_count, int64_t flags,
                  Vec<int32_t>& words) {
   const Plan& plan = choice.plan;
@@ -1279,11 +1417,15 @@ void AppendItems(const Choice& choice, const Vec<i64>& cu, i64 sm_count, int64_t
     for (i64 c : cu) words.push_back(static_cast<int32_t>(c));
   }
   words[0] = static_cast<int32_t>(choice.name);
-  words[1] = plan.split ? 1 : 0;
+  words[1] = (plan.split ? 1 : 0) | (choice.record_cuts ? 2 : 0);
   words[2] = static_cast<int32_t>(plan.grid);
   words[3] = static_cast<int32_t>(plan.rows.size());
   words[4] = static_cast<int32_t>(words.size() - head);
 }
+
+// ``V6Launch`` flags bit 4: the caller reads the plan alone (``prefill_v6_plan``), so no launch's
+// cut rules are computed
+constexpr int64_t kPlanOnly = 16;
 
 tvm::ffi::Bytes Words(const Vec<int32_t>& words) {
   return tvm::ffi::Bytes(reinterpret_cast<const char*>(words.data()),
@@ -1292,9 +1434,10 @@ tvm::ffi::Bytes Words(const Vec<int32_t>& words) {
 
 // The launch of one batch: ``offsets`` the ``N + 1`` host offsets (``width``-byte integers),
 // ``params`` the int64 parameter words, ``flags`` bit 0/1: the split build reads CTA offsets / the
-// planned offsets (csr / plan_guard), bit 2/3 the same for the block build.  Returns int32 words:
-// ``(candidate, split, grid, rows, words)``, then the
-// ``words`` int32 words of the program's ``items`` formal (``v6_item_words``).
+// planned offsets (csr / plan_guard), bit 2/3 the same for the block build, bit 4 (kPlanOnly):
+// the plan alone, without the launch's cut rules.  Returns int32 words: ``(candidate, split,
+// grid, rows, words)`` (``split`` bit 1: the launch takes the cuts of record, ``RecordCuts``),
+// then the ``words`` int32 words of the program's ``items`` formal (``v6_item_words``).
 tvm::ffi::Bytes V6Launch(tvm::ffi::Bytes offsets, int64_t width, int64_t num_heads,
                          int64_t num_householder, int64_t sm_count, int64_t total_tokens,
                          tvm::ffi::Bytes params, int64_t flags) {
@@ -1305,7 +1448,7 @@ tvm::ffi::Bytes V6Launch(tvm::ffi::Bytes offsets, int64_t width, int64_t num_hea
   TVM_FFI_ICHECK(sm_count > 0 && num_heads > 0 && num_householder > 0)
       << "cake_gdp_v6_plan: positive heads, householder steps and SM count";
   Batch bt = MakeBatch(cu, num_heads, num_householder, sm_count, total_tokens);
-  Choice choice = Choose(P, bt);
+  Choice choice = Choose(P, bt, !(flags & kPlanOnly));
   Vec<int32_t> words(5);
   AppendItems(choice, cu, sm_count, flags, words);
   return Words(words);
@@ -1409,10 +1552,10 @@ tvm::ffi::Bytes V6HybridLaunch(tvm::ffi::Bytes offsets, int64_t width, int64_t n
   if (ones.empty() || (!keep.empty() && static_cast<i64>(ones.size()) * num_heads < h[5])) {
     // no one-token sequence, or too few one-token row-heads for a search: the whole batch's pick,
     // as ``V6Launch`` makes it
-    AppendItems(Choose(P, bt), cu, sm_count, flags, words);
+    AppendItems(Choose(P, bt, true), cu, sm_count, flags, words);
     return Words(words);
   }
-  Chooser wch(P, bt);
+  Chooser wch(P, bt, true);
   Map<i64, Vec<Decision>> memo;
   Cands wcs = MakeCands(P, bt, wch, &memo);
   PickPrep pick;
@@ -1435,7 +1578,7 @@ tvm::ffi::Bytes V6HybridLaunch(tvm::ffi::Bytes offsets, int64_t width, int64_t n
       Vec<i64> sub{0};
       for (i64 s : keep) sub.push_back(sub.back() + bt.lens[s]);
       Batch kb = MakeBatch(sub, num_heads, num_householder, sm_count, sub.back());
-      Chooser kch(P, kb);
+      Chooser kch(P, kb, true);
       kch.model.shapes = wch.model.shapes;  // the whole batch's cut shapes (same heads and n)
       Cands cs = MakeCands(P, kb, kch, &memo);
       Vec<std::pair<i64, size_t>> fast;
@@ -1455,6 +1598,7 @@ tvm::ffi::Bytes V6HybridLaunch(tvm::ffi::Bytes offsets, int64_t width, int64_t n
           Plan plan = cs.build(kch, cs.cands[i]);
           if (HybridRobust(kch, plan, ref, decode, h[3])) {
             alone = {std::move(plan), cs.name(cs.cands[i]), c};
+            alone.record_cuts = RecordCuts(kch, cs.split(cs.cands[i]), alone.plan);  // kb's rows
             take = have_alone = true;
             break;
           }
@@ -1474,6 +1618,7 @@ tvm::ffi::Bytes V6HybridLaunch(tvm::ffi::Bytes offsets, int64_t width, int64_t n
     for (i64 s : ones) words.push_back(static_cast<int32_t>(cu[s]));
     return Words(words);
   }
+  whole.record_cuts = RecordCuts(wch, whole.cand, whole.plan);
   AppendItems(whole, cu, sm_count, flags, words);
   return Words(words);
 }
