@@ -64,7 +64,15 @@ class _CapacitySelectiveTopKPlan:
         model_config=None,
         publish_candidate_blocks=False,
         candidate_capacity=0,
+        deterministic=False,
+        sort=False,
     ):
+        if type(sort) is not bool:
+            raise TypeError("sort must be bool")
+        if type(deterministic) is not bool:
+            raise TypeError("deterministic must be bool")
+        self._deterministic = deterministic
+        self._sort = sort
         if type(publish_candidate_blocks) is not bool:
             raise TypeError("publish_candidate_blocks must be bool")
         if num_heads not in (4, 32, 64) or head_dim != 128:
@@ -361,6 +369,8 @@ class _CapacitySelectiveTopKPlan:
                         q_scale=self._q_scale,
                         top_k=self.top_k,
                         logits_dtype=self._logits_dtype,
+                        deterministic=self._deterministic,
+                        sort=self._sort,
                         model_config=self._model_config,
                         candidate_k_block_ids=self._candidate_input
                         if self._candidate_capacity
@@ -497,7 +507,8 @@ class _CapacitySelectiveTopKPlan:
             self._rows_bindable = not (
                 self._candidate_capacity
                 or getattr(engine, "block_scores", None) is not None
-                or [name for name, _ in engine.stages] != ["K1", "K2", "K3", "K4"]
+                or [name for name, _ in engine.stages if name != "sort"]
+                != ["K1", "K2", "K3", "K4"]
             )
         if not self._rows_bindable or bound == rows:
             return

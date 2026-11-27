@@ -25,7 +25,9 @@ def prepare_stages(self, x, math_mode, logits_dtype):
     self.materializes_scores = False
     self.logical_indices = True
     self._packed_consumer = (
-        math_mode == "native_bf16" and x["weights"].dtype == torch.bfloat16
+        math_mode == "native_bf16"
+        and x["weights"].dtype == torch.bfloat16
+        and (not self.deterministic or logits_dtype != torch.float16)
     )
     if not self._packed_consumer:
         from .typed import prepare_typed_stages
@@ -52,12 +54,16 @@ def prepare_stages(self, x, math_mode, logits_dtype):
         x["candidate_blocks"],
         self.output,
     )
+    if self.deterministic:
+        from .deterministic import QueuedSelector
     self.selector = compile_selector(
         tuple((t.dtype, t.ndim) for t in self.select_args),
         logical_only=True,
         pdl=self.pdl,
         cache_entries=128,
         banks=16,
+        deterministic=self.deterministic,
+        sort=self.sort,
     )
     self.recovery_args = (
         self.scores,
@@ -69,7 +75,11 @@ def prepare_stages(self, x, math_mode, logits_dtype):
         self.thresholds,
         self.queue,
     )
-    recovery = GvrPackedClampWindowKernel(pdl=self.pdl)
+    recovery = (
+        QueuedSelector(self.pdl)
+        if self.deterministic
+        else GvrPackedClampWindowKernel(pdl=self.pdl)
+    )
     sms = torch.cuda.get_device_properties(device).multi_processor_count
     recovery.sms = sms
     self.recovery = compile_call(recovery, self.recovery_args)

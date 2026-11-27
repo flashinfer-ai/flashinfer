@@ -26,7 +26,7 @@ DTYPES = {
 
 class ThrowawayTopK:
     """Four-stage prefill with exact TopK recovery. Ranking uses the requested logits
-    precision. Indices tied at the cutoff may vary.
+    precision. Deterministic mode breaks ties by increasing logical index.
 
     Raw callers supply monotone causal ends, 0 <= starts <= ends <= N, score ends
     in [0, N] and FP8 scales for all N keys on each replay. With candidate blocks,
@@ -59,7 +59,13 @@ class ThrowawayTopK:
         candidate_k_block_ids=None,
         candidate_valid_lens=None,
         _candidate_error=None,
+        deterministic=False,
+        sort=False,
     ):
+        if type(sort) is not bool:
+            raise TypeError("sort must be bool")
+        if type(deterministic) is not bool:
+            raise TypeError("deterministic must be bool")
         self.requested_logits_dtype = logits_dtype
         self.pdl = bool(pdl)
         if phase != "prefill":
@@ -114,9 +120,9 @@ class ThrowawayTopK:
             model_config = resolve_model_config(
                 q.shape[1], 128, top_k, compression_ratio, model_config
             )
-        candidate_role = candidate_k_block_ids is not None or (_filter_config or {}).get(
-            "publish_blocks"
-        )
+        candidate_role = candidate_k_block_ids is not None or (
+            _filter_config or {}
+        ).get("publish_blocks")
         if candidate_role and model_config == "DS-V4.1-Flash":
             if compression_ratio not in (None, 1):
                 raise ValueError(
@@ -147,7 +153,8 @@ class ThrowawayTopK:
                 and math_mode == "relu_strict"
             ):
                 # Only indices are returned. Narrowing adds ties but preserves order.
-                logits_dtype = torch.float32
+                if not deterministic:
+                    logits_dtype = torch.float32
                 _filter_config = dict(_filter_config or {}, kimi=True)
             if model_config == "DS-V4.1-Flash":
                 if q.shape[1] != 32 or top_k != 512:
@@ -159,6 +166,7 @@ class ThrowawayTopK:
                     self.qkv_dtype == "mxfp4"
                     and math_mode == "native_bf16"
                     and candidate_k_block_ids is None
+                    and (not deterministic or logits_dtype != torch.float16)
                 ):
                     logits_dtype = torch.bfloat16
                 if (
@@ -246,6 +254,8 @@ class ThrowawayTopK:
             candidate_k_block_ids=candidate_k_block_ids,
             candidate_valid_lens=candidate_valid_lens,
             _candidate_error=_candidate_error,
+            deterministic=deterministic,
+            sort=sort,
         )
         self.__dict__.update(backend.__dict__)
         self.effective_logits_dtype = (

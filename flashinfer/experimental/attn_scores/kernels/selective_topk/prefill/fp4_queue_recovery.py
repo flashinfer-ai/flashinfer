@@ -119,9 +119,13 @@ class FP4PrefillMQALogitsKernel:
         native_bf16: bool = False,
         native_fp16: bool = False,
         input_dtype=cutlass.Float4E2M1FN,
+        deterministic: bool = False,
+        sort: bool = True,
     ):
         # Static FP4 invariants imposed by the TMEM and SMEM layouts below.
         self.pdl = bool(pdl)
+        self.deterministic = deterministic
+        self.sort = sort
         assert input_dtype in (cutlass.Float4E2M1FN, cutlass.Float8E4M3FN)
         self.input_dtype = input_dtype
         self.native_lowp = bool(native_bf16 or native_fp16)
@@ -808,6 +812,8 @@ class FP4PrefillMQALogitsKernel:
                                             self.output_dtype,
                                             self.packed,
                                             recovery_samples,
+                                            deterministic=self.deterministic,
+                                            sort=self.sort,
                                         )
                         else:
                             for offset in cutlass.range(self.block_q):
@@ -835,6 +841,8 @@ class FP4PrefillMQALogitsKernel:
                                             self.output_dtype,
                                             self.packed,
                                             recovery_samples,
+                                            deterministic=self.deterministic,
+                                            sort=self.sort,
                                         )
                     subset_barrier(barrier_id=14, number_of_threads=384)
                     if tid == 0:
@@ -2011,6 +2019,8 @@ class FP4PrefillMQALogitsKernel:
                                 threshold_cache[t_i] = prepare_threshold(
                                     token_idx, recovery_sample_info, counts, self.top_k
                                 )
+                                if cutlass.const_expr(self.deterministic):
+                                    threshold_cache[t_i] = finite_retry_bound(threshold_cache[t_i])
                         # First KV tile of this block: min(ks) aligned down to
                         # SPLIT_KV (must match _kv_lo_for_block in the TMA/UMMA
                         # warps). Tiles below it are fully predicated away.
@@ -2522,6 +2532,8 @@ class FP4PrefillMQALogitsKernel:
                                 threshold_cache[t_i] = prepare_threshold(
                                     token_idx, recovery_sample_info, counts, self.top_k
                                 )
+                                if cutlass.const_expr(self.deterministic):
+                                    threshold_cache[t_i] = finite_retry_bound(threshold_cache[t_i])
                         # First KV tile of this block: min(ks) aligned down to
                         # SPLIT_KV (must match _kv_lo_for_block in the TMA/UMMA
                         # warps). Tiles below it are fully predicated away.
@@ -2957,6 +2969,7 @@ def publish_bank(
     return cursor + total
 
 
+from .deterministic import finite_retry_bound
 from .fused_recovery_emit import emit, finish_recovery
 
 from .fused_recovery_emit import prepare_threshold

@@ -36,6 +36,8 @@ def _compile_gemm(
     native_bf16=False,
     native_fp16=False,
     single_row_tasks=False,
+    deterministic=False,
+    sort=True,
 ):
     block_fp8 = qkv_dtype == "mxfp8"
     if block_fp8:
@@ -124,7 +126,7 @@ def _compile_gemm(
         ):
             raise ValueError("single-row recovery requires native H32 MXFP4 Top512")
         from .single_row_recovery import FP4PrefillMQALogitsKernel as GEMM
-    kernel = GEMM(**attrs)
+    kernel = GEMM(**attrs, deterministic=deterministic, sort=sort)
     # Fix contiguous head/feature dimensions for TMA and MMA, while rows remain dynamic.
     tensors = []
     for index, (d, shape) in enumerate(signature):

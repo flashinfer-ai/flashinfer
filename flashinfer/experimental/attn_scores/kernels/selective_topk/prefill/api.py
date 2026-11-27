@@ -56,7 +56,11 @@ class ThrowawayTopK:
         candidate_k_block_ids=None,
         candidate_valid_lens=None,
         _candidate_error=None,
+        deterministic=False,
+        sort=False,
     ):
+        self.deterministic = deterministic
+        self.sort = sort
         self.pdl = bool(pdl)
         if phase != "prefill":
             raise ValueError("this backend implements prefill")
@@ -228,6 +232,8 @@ class ThrowawayTopK:
                 math_mode,
                 logits_dtype,
             )
+            if sort and not deterministic:
+                self._append_output_sort(n)
             return
         if candidate_valid_lens is not None:
             raise ValueError("candidate_valid_lens requires candidate_k_block_ids")
@@ -577,7 +583,9 @@ class ThrowawayTopK:
         tail = (starts, ends, self._threshold_storage, self.counts)
         scoring_tail = (
             starts,
-            ends if _score_ends is None or policy.get("publish_blocks") else _score_ends,
+            ends
+            if _score_ends is None or policy.get("publish_blocks")
+            else _score_ends,
             self._threshold_storage,
             self.counts,
         )
@@ -1132,83 +1140,110 @@ class ThrowawayTopK:
             capacity_policy["narrow_cache"] = publisher_narrow
             capacity_policy["producer_complete"] = parallel_blocks
         # Use the smaller K3 CTA for K512 because live rows may be much shorter than capacity.
-        selector = compile_selection(
-            top_k,
-            dtype,
-            15,
-            tuple((t.dtype, t.ndim) for t in select_args),
-            qtile,
-            True,
-            **capacity_policy,
-            exhaustive=exhaustive,
-            pro_short=(dsv4 and top_k == 1024 and n < 32 * top_k),
-            compact=(heads == 32 or dsv4),
-            glm_short=(
-                heads == 32
-                and top_k == 2048
-                and self.qkv_dtype == "fp8"
-                and logits_dtype in (torch.float16, torch.bfloat16)
-                and n <= 64 * top_k
-            ),
-            exact_ties=(
-                heads == 32
-                and top_k == 2048
-                and logits_dtype in (torch.float16, torch.bfloat16)
-                and n <= 64 * top_k
-            ),
-            wide_cache=(
-                ((heads in (4, 32) or (dsv4 and top_k != 512)) and n >= 256 * top_k)
-                or (
-                    dsv4
+        det_cross = (
+            deterministic
+            and heads == 32
+            and compile_selection
+            in (compile_precounted_selector, compile_mxfp4_selector)
+        )
+        if deterministic and not det_cross:
+            from .deterministic import CandidateSelector
+            from .sparse.compile import compile_call
+
+            banks = 4 if compile_selection is compile_precounted_selector else 8
+            selector = compile_call(
+                CandidateSelector(
+                    top_k,
+                    n,
+                    qtile,
+                    banks,
+                    dtype,
+                    short_publisher,
+                    self.pdl,
+                    row_readiness,
+                    sort=sort,
+                ),
+                select_args,
+            )
+        else:
+            selector = compile_selection(
+                top_k,
+                dtype,
+                15,
+                tuple((t.dtype, t.ndim) for t in select_args),
+                qtile,
+                True,
+                **capacity_policy,
+                **({"det_capacity": n, "sort": sort} if det_cross else {}),
+                exhaustive=exhaustive,
+                pro_short=(dsv4 and top_k == 1024 and n < 32 * top_k),
+                compact=(heads == 32 or dsv4),
+                glm_short=(
+                    heads == 32
+                    and top_k == 2048
+                    and self.qkv_dtype == "fp8"
+                    and logits_dtype in (torch.float16, torch.bfloat16)
+                    and n <= 64 * top_k
+                ),
+                exact_ties=(
+                    heads == 32
+                    and top_k == 2048
+                    and logits_dtype in (torch.float16, torch.bfloat16)
+                    and n <= 64 * top_k
+                ),
+                wide_cache=(
+                    ((heads in (4, 32) or (dsv4 and top_k != 512)) and n >= 256 * top_k)
+                    or (
+                        dsv4
+                        and top_k == 1024
+                        and self.qkv_dtype in ("mxfp4", "mxfp8")
+                        and 32 * top_k <= n < 128 * top_k
+                    )
+                ),
+                **(
+                    dict(glm_mid_bins=16 * top_k <= n < 32 * top_k)
+                    if heads == 32
+                    and top_k == 2048
+                    and self.qkv_dtype == "fp8"
+                    and glm_kv_parts == 1
+                    else {}
+                ),
+                **(
+                    dict(
+                        cache_twelve=logits_dtype in (torch.float16, torch.bfloat16)
+                        and 8 * top_k < n < 32 * top_k
+                    )
+                    if dsv4
                     and top_k == 1024
                     and self.qkv_dtype in ("mxfp4", "mxfp8")
-                    and 32 * top_k <= n < 128 * top_k
-                )
-            ),
-            **(
-                dict(glm_mid_bins=16 * top_k <= n < 32 * top_k)
-                if heads == 32
-                and top_k == 2048
-                and self.qkv_dtype == "fp8"
-                and glm_kv_parts == 1
-                else {}
-            ),
-            **(
-                dict(
-                    cache_twelve=logits_dtype in (torch.float16, torch.bfloat16)
-                    and 8 * top_k < n < 32 * top_k
-                )
-                if dsv4
-                and top_k == 1024
-                and self.qkv_dtype in ("mxfp4", "mxfp8")
-                and not shared_kv_queries
-                else {}
-            ),
-            **(
-                dict(boundary_extremes=n >= 64 * top_k)
-                if heads == 4 and self.qkv_dtype in ("mxfp4", "mxfp8")
-                else {}
-            ),
-            **(
-                dict(
-                    candidate_cols=self.candidates.shape[1],
-                    offsets32=self.candidates.numel() < 2**31,
-                )
-                if not shared_kv_queries
-                and (
-                    (
-                        self.qkv_dtype in ("mxfp4", "mxfp8")
-                        and (
-                            heads == 4
-                            or (heads == 32 and (top_k == 2048 or glm_dual_kv))
-                        )
+                    and not shared_kv_queries
+                    else {}
+                ),
+                **(
+                    dict(boundary_extremes=n >= 64 * top_k)
+                    if heads == 4 and self.qkv_dtype in ("mxfp4", "mxfp8")
+                    else {}
+                ),
+                **(
+                    dict(
+                        candidate_cols=self.candidates.shape[1],
+                        offsets32=self.candidates.numel() < 2**31,
                     )
-                    or glm_kv_parts == 2
-                )
-                else {}
-            ),
-            pdl=self.pdl,
-        )
+                    if not shared_kv_queries
+                    and (
+                        (
+                            self.qkv_dtype in ("mxfp4", "mxfp8")
+                            and (
+                                heads == 4
+                                or (heads == 32 and (top_k == 2048 or glm_dual_kv))
+                            )
+                        )
+                        or glm_kv_parts == 2
+                    )
+                    else {}
+                ),
+                pdl=self.pdl,
+            )
         tuning = dict(
             max_w_in_reg=16, num_epi_subtiles=4, math_registers=208, store_registers=88
         )
@@ -1262,6 +1297,8 @@ class ThrowawayTopK:
             native_bf16=native_bf16,
             native_fp16=native_fp16,
             single_row_tasks=self.single_row_recovery,
+            deterministic=deterministic,
+            sort=sort,
         )
         self.stages = [
             (name, KernelLaunch(fn, testing.JitArguments(*args), out))
@@ -1287,7 +1324,10 @@ class ThrowawayTopK:
                 "K3.blocks",
                 KernelLaunch(
                     compile_block_selector(
-                        dtype, cols // 8, 6 * sms if parallel_blocks else 0
+                        dtype,
+                        cols // 8,
+                        6 * sms if parallel_blocks else 0,
+                        deterministic,
                     ),
                     testing.JitArguments(*block_args),
                     self.candidate_blocks,
@@ -1301,6 +1341,18 @@ class ThrowawayTopK:
             ("K4", KernelLaunch(recovery, testing.JitArguments(*recovery_args), dense))
         )
         self._owners = (tensors, gemm_inputs, filter_inputs, sample_candidates, dense)
+
+        if sort and not deterministic:
+            self._append_output_sort(n)
+
+    def _append_output_sort(self, capacity):
+        from .deterministic import compile_output_sort
+
+        words = (capacity + 8191) // 8192 if capacity <= 65536 else 0
+        fn = compile_output_sort(self.output.shape[1], words)
+        self.stages.append(
+            ("sort", KernelLaunch(fn, testing.JitArguments(self.output), self.output))
+        )
 
     def prepare_live_bounds(self, *args):
         if self.candidate_k_block_ids is not None:

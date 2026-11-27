@@ -49,7 +49,9 @@ class FP8MQATopKWrapper:
     .. note::
        ``logits_dtype`` defines score ordering, including conversion ties,
        but does not always select internal storage. Kimi FP8 ``relu_strict``
-       uses FP32; full-domain DS-V4.1-Flash MXFP4 ``native_bf16`` uses BF16.
+       normally uses FP32; full-domain DS-V4.1-Flash MXFP4 ``native_bf16``
+       normally uses BF16. Deterministic selection preserves ties introduced
+       by conversion to the requested dtype.
        Budget scratch using the effective dtype: an FP32 tensor uses twice
        the bytes of an equally sized FP16/BF16 tensor, though total workspace
        need not double. The raw engine exposes ``requested_logits_dtype``
@@ -98,7 +100,9 @@ class FP8MQATopKWrapper:
     Prepare every K/scale binding before capture. Keep this wrapper and all
     capture inputs alive until the caller discards its graphs. Calls on a
     wrapper must be serialized. Output is shared int32[Q, top_k] storage with
-    request-local indices and -1 padding; ties need not have stable indices.
+    request-local indices and trailing -1 padding. Set ``deterministic=True``
+    to prefer smaller indices at the score cutoff. Set ``sort=True`` to return
+    the selected token indices in ascending order. Both flags default to False.
     """
 
     is_experimental = True
@@ -125,6 +129,8 @@ class FP8MQATopKWrapper:
         model_config=None,
         publish_candidate_blocks: bool = False,
         candidate_capacity: int = 0,
+        deterministic: bool = False,
+        sort: bool = False,
     ):
         if strategy != "selective":
             raise ValueError("continuous TopK supports selective only")
@@ -151,6 +157,8 @@ class FP8MQATopKWrapper:
             model_config=model_config,
             publish_candidate_blocks=publish_candidate_blocks,
             candidate_capacity=candidate_capacity,
+            deterministic=deterministic,
+            sort=sort,
         )
         self._capacity_plan = _continuous_plan_type("cutedsl")(**options)
         self._compression_ratio = compression_ratio

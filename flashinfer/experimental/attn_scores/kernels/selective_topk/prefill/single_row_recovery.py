@@ -261,6 +261,8 @@ class FP4PrefillMQALogitsKernel(_Base):
                                                 self.output_dtype,
                                                 self.packed,
                                                 recovery_samples,
+                                                deterministic=self.deterministic,
+                                                sort=self.sort,
                                             )
                             subset_barrier(barrier_id=14, number_of_threads=384)
                             if tid == 0:

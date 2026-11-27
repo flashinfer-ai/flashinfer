@@ -5,12 +5,15 @@
 import cutlass
 import cutlass.cute as cute
 import cuda.bindings.driver as cuda
+from .deterministic import select_dense, select_entries, finish_blocks
 from .recovery_selection import select
 from .candidate_publication_sort import publication_sort
 
 
 class SparseSelector:
-    def __init__(self, dtype, recovery=False):
+    def __init__(self, dtype, recovery=False, deterministic=False, sort=True):
+        self.sort = sort
+        self.deterministic = deterministic
         self.dtype = dtype
         self.recovery = recovery
 
@@ -27,6 +30,10 @@ class SparseSelector:
         smem = cutlass.utils.SmemAllocator()
         hist = smem.allocate_tensor(cutlass.Int32, cute.make_layout(256))
         scalars = smem.allocate_tensor(cutlass.Int32, cute.make_layout(8))
+        if cutlass.const_expr(self.deterministic):
+            scratch = smem.allocate_tensor(cutlass.Int32, cute.make_layout(264))
+            if cutlass.const_expr(not self.recovery):
+                bits = smem.allocate_tensor(cutlass.Uint32, cute.make_layout(512))
         required = min(512, lengths[row])
         count = counts[row]
         failed = count < required or count > 4096
@@ -35,22 +42,49 @@ class SparseSelector:
             if required > 0:
                 extent = lengths[row] if cutlass.const_expr(self.recovery) else count
                 kind = cutlass.const_expr("dense" if self.recovery else "linear")
-                select(
-                    row,
-                    tid,
-                    scores,
-                    cutlass.Int32(0),
-                    extent,
-                    required,
-                    hist,
-                    scalars,
-                    out,
-                    lengths,
-                    512,
-                    kind,
-                    self.dtype,
-                    False,
-                )
+                if cutlass.const_expr(self.deterministic):
+                    if cutlass.const_expr(self.recovery):
+                        select_dense(
+                            row, tid, scores, 0, extent, required, scratch, out
+                        )
+                    else:
+                        select_entries(
+                            scores,
+                            row,
+                            tid,
+                            0,
+                            extent,
+                            tid,
+                            256,
+                            0,
+                            required,
+                            scratch,
+                            bits,
+                            out,
+                            self.dtype,
+                            False,
+                            2,
+                            sort=self.sort,
+                        )
+                    for i in cutlass.range(required + tid, 512, 256):
+                        out[row, i] = -1
+                else:
+                    select(
+                        row,
+                        tid,
+                        scores,
+                        cutlass.Int32(0),
+                        extent,
+                        required,
+                        hist,
+                        scalars,
+                        out,
+                        lengths,
+                        512,
+                        kind,
+                        self.dtype,
+                        False,
+                    )
                 cute.arch.barrier()
                 for i in cutlass.range(tid, 512, 256):
                     local = out[row, i]
@@ -64,7 +98,8 @@ class SparseSelector:
 class Float32BlockSelector:
     """Sample-filter block TopK followed by sorted candidate publication."""
 
-    def __init__(self, columns):
+    def __init__(self, columns, deterministic=False):
+        self.deterministic = deterministic
         from flashinfer.topk_varlen.kernels.gvr2_topk_decode import GvrMainKernel
 
         self.words = (columns + 8191) // 8192
@@ -117,7 +152,7 @@ class Float32BlockSelector:
             min_blocks_per_mp=4,
             stream=stream,
         )
-        self.finish(ends, out, lengths, starts).launch(
+        self.finish(scores, ends, out, lengths, starts).launch(
             grid=(out.shape[0], 1, 1), block=(256, 1, 1), stream=stream
         )
 
@@ -128,11 +163,15 @@ class Float32BlockSelector:
             first = starts[row] // 8
             out[row, 0] = first
             lengths[row] = (
-                (ends[row] + 7) // 8 - first if ends[row] > starts[row] else 0
+                (ends[row] + 7) // 8
+                - first
+                - (1 if cutlass.const_expr(self.deterministic) else 0)
+                if ends[row] > starts[row]
+                else 0
             )
 
     @cute.kernel
-    def finish(self, ends, out, lengths, starts):
+    def finish(self, scores, ends, out, lengths, starts):
         row = cute.arch.block_idx()[0]
         tid = cute.arch.thread_idx()[0]
         smem = cutlass.utils.SmemAllocator()
@@ -145,19 +184,39 @@ class Float32BlockSelector:
             if ends[row] > starts[row]
             else 0
         )
-        if required > 0:
-            publication_sort(
-                row,
-                tid,
-                out,
-                bitmap,
-                prefix,
-                self.words,
-                (ends[row] - 1) // 8,
-            )
+        if cutlass.const_expr(self.deterministic):
+            scratch = smem.allocate_tensor(cutlass.Int32, cute.make_layout(264))
+            first = starts[row] // 8
+            last = (ends[row] + 7) // 8 - 1
+            if last - first + 1 > 2048 and required > 0:
+                finish_blocks(
+                    scores,
+                    row,
+                    tid,
+                    out,
+                    first,
+                    last,
+                    scratch,
+                    bitmap,
+                    self.words,
+                )
+            else:
+                for i in cutlass.range(tid, 2048, 256):
+                    out[row, i] = first + i if i < required else 2147483647
         else:
-            for i in cutlass.range(tid, out.shape[1], 256):
-                out[row, i] = 2147483647
+            if required > 0:
+                publication_sort(
+                    row,
+                    tid,
+                    out,
+                    bitmap,
+                    prefix,
+                    self.words,
+                    (ends[row] - 1) // 8,
+                )
+            else:
+                for i in cutlass.range(tid, out.shape[1], 256):
+                    out[row, i] = 2147483647
         partial = ends[row] % 8
         if tid == 0:
             lengths[row] = required * 8 - (

@@ -83,9 +83,15 @@ def prepare_typed_stages(self, x, math_mode, logits_dtype):
         self.output,
     )
     self.recovery_args = (self.scores, *self.select_args[1:])
-    self.selector = compile_call(SparseSelector(DTYPES[logits_dtype]), self.select_args)
+    self.selector = compile_call(
+        SparseSelector(DTYPES[logits_dtype], deterministic=self.deterministic, sort=self.sort),
+        self.select_args,
+    )
     self.recovery = compile_call(
-        SparseSelector(DTYPES[logits_dtype], recovery=True), self.recovery_args
+        SparseSelector(
+            DTYPES[logits_dtype], recovery=True, deterministic=self.deterministic, sort=self.sort
+        ),
+        self.recovery_args,
     )
     threshold_args = (
         self.samples,

@@ -11,6 +11,7 @@
 
 import cutlass
 import cutlass.cute as cute
+from .deterministic import select_dense, select_entries
 from .selection import encode
 from .selection import emit as dense_emit
 from .recovery_selection import finish_recovery as sampled_fallback
@@ -107,39 +108,84 @@ def finish_recovery(
     packed: cutlass.Constexpr,
     sample_storage,
     threads: cutlass.Constexpr = 256,
+    deterministic: cutlass.Constexpr = False,
+    sort: cutlass.Constexpr = True,
 ):
-    lane = cute.arch.lane_idx()
-    total = cutlass.Int32(0)
-    if lane < 8:
-        total = cutlass.Int32(candidates[row, lane])
-    maximum = total
-    for step in cutlass.range_constexpr(5):
-        total += cute.arch.shuffle_sync_bfly(total, 1 << step)
-        maximum = max(maximum, cute.arch.shuffle_sync_bfly(maximum, 1 << step))
-    span = (candidates.shape[1] - 8) // 8
     required = min(k, ends[row] - starts[row])
-    if (total >= required) & (maximum <= span):
-        select_stream(row, tid, candidates, total, required, hist, out, k, dtype)
+    if cutlass.const_expr(deterministic):
+        lane = tid % 32
+        count = cutlass.Int32(0)
+        if lane < 8:
+            count = cutlass.Int32(candidates[row, lane])
+        total = cute.arch.warp_redux_sync(count, "add")
+        maximum = cute.arch.warp_redux_sync(count, "max")
+        span = (candidates.shape[1] - 8) // 8
+        if (total >= required) & (maximum <= span):
+            bank = tid // 32
+            base = 8 + bank * span
+            end = base + cutlass.Int32(candidates[row, bank])
+            words = cute.ceil_div(dense.shape[1], 8192)
+            # Block-local selector threads may reuse the row after recovery GEMM finishes.
+            bits = cute.make_tensor(
+                cute.recast_ptr(
+                    dense.iterator + cutlass.Int64(row) * dense.stride[0],
+                    dtype=cutlass.Uint32,
+                ),
+                cute.make_layout(256 * words),
+            )
+            select_entries(
+                candidates,
+                row,
+                tid,
+                base,
+                end,
+                lane,
+                32,
+                bank,
+                required,
+                hist,
+                bits,
+                out,
+                dtype,
+                False,
+                words,
+                True,
+                sort,
+            )
+        else:
+            select_dense(row, tid, dense, starts[row], ends[row], required, hist, out)
     else:
-        sampled_fallback(
-            row,
-            tid,
-            candidates,
-            counts,
-            starts,
-            ends,
-            dense,
-            hist,
-            scalars,
-            out,
-            thresholds,
-            k,
-            cap,
-            dtype,
-            packed,
-            sample_storage,
-            threads,
-        )
+        lane = cute.arch.lane_idx()
+        total = cutlass.Int32(0)
+        if lane < 8:
+            total = cutlass.Int32(candidates[row, lane])
+        maximum = total
+        for step in cutlass.range_constexpr(5):
+            total += cute.arch.shuffle_sync_bfly(total, 1 << step)
+            maximum = max(maximum, cute.arch.shuffle_sync_bfly(maximum, 1 << step))
+        span = (candidates.shape[1] - 8) // 8
+        if (total >= required) & (maximum <= span):
+            select_stream(row, tid, candidates, total, required, hist, out, k, dtype)
+        else:
+            sampled_fallback(
+                row,
+                tid,
+                candidates,
+                counts,
+                starts,
+                ends,
+                dense,
+                hist,
+                scalars,
+                out,
+                thresholds,
+                k,
+                cap,
+                dtype,
+                packed,
+                sample_storage,
+                threads,
+            )
 
 
 @cute.jit

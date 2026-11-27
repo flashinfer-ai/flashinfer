@@ -13,6 +13,8 @@ from ...api import DTYPES
 from ..selection import score_key, candidate_score, candidate_index
 from ..small_crossing import refine_quantized
 from ..candidate_streaming import select_stream
+from ..deterministic import CROSSING_PENDING, rank_crossing, emit_staged
+from .deterministic import recover_crossing
 
 
 @cute.jit
@@ -30,7 +32,17 @@ def numeric_bucket(score, lower, inverse_span, bins: cutlass.Constexpr = 1024):
 
 
 class SparseSelector:
-    def __init__(self, logical_only=False, pdl=False, cache_entries=128, banks=16):
+    def __init__(
+        self,
+        logical_only=False,
+        pdl=False,
+        cache_entries=128,
+        banks=16,
+        deterministic=False,
+        sort=True,
+    ):
+        self.deterministic = deterministic
+        self.sort = sort
         if banks != 16:
             raise ValueError("sparse selection requires 16 banks (128 threads)")
         self.banks = banks
@@ -72,6 +84,13 @@ class SparseSelector:
             min_blocks_per_mp=9,
             use_pdl=self.pdl,
         )
+
+        if cutlass.const_expr(self.deterministic):
+            recover_crossing(candidates, counts, out, blocks, logical, self.sort).launch(
+                grid=(cute.ceil_div(out.shape[0], 8), 1, 1),
+                block=(256, 1, 1),
+                stream=stream,
+            )
 
     @cute.kernel
     def kernel(
@@ -375,50 +394,78 @@ class SparseSelector:
                                 ck[pos] = key
                                 ci[pos] = candidate_index(entry, True)
                 cute.arch.barrier(barrier_id=0, number_of_threads=self.threads)
-                if not whole:
+                if cutlass.const_expr(self.deterministic):
+                    if not whole:
+                        rank_crossing(ck, ci, m, need, above, tid, staged, self.threads)
+                elif not whole:
                     refine_quantized(ck, ci, m, need, above, tid, staged, self.threads)
                 cute.arch.barrier(barrier_id=0, number_of_threads=self.threads)
-                write_atom = cute.make_copy_atom(
-                    cute.nvgpu.CopyUniversalOp(), cutlass.Int32, num_bits_per_copy=128
-                )
-                for col in cutlass.range(tid * 4, required, self.threads * 4):
-                    if col + 3 < required:
-                        values = cute.make_rmem_tensor((4,), cutlass.Int32)
-                        mapped = cute.make_rmem_tensor((4,), cutlass.Int32)
-                        src = cute.make_tensor(
-                            (staged.iterator + col).align(16), cute.make_layout(4)
-                        )
-                        dst = cute.make_tensor(
-                            (
-                                out.iterator + cutlass.Int64(row) * out.stride[0] + col
-                            ).align(16),
-                            cute.make_layout(4),
-                        )
-                        logical_dst = cute.make_tensor(
-                            (
-                                logical.iterator
-                                + cutlass.Int64(row) * logical.stride[0]
-                                + col
-                            ).align(16),
-                            cute.make_layout(4),
-                        )
-                        cute.copy(write_atom, src, values)
-                        if cutlass.const_expr(not self.logical_only):
-                            cute.copy(write_atom, values, dst)
-                        for j in cutlass.range_constexpr(4):
-                            pick = values[j]
-                            mapped[j] = blocks[row, pick // 8] * 8 + pick % 8
-                        cute.copy(write_atom, mapped, logical_dst)
-                    else:
-                        for j in cutlass.range_constexpr(4):
-                            if col + j < required:
-                                pick = staged[col + j]
-                                if cutlass.const_expr(not self.logical_only):
-                                    out[row, col + j] = pick
-                                logical[row, col + j] = (
-                                    blocks[row, pick // 8] * 8 + pick % 8
-                                )
+                if cutlass.const_expr(self.deterministic and self.sort):
+                    bits = cute.make_tensor(
+                        cute.recast_ptr(hist.iterator + 512, dtype=cutlass.Uint32),
+                        cute.make_layout(512),
+                    )
+                    emit_staged(
+                        row,
+                        tid,
+                        staged,
+                        bits,
+                        hist,
+                        2,
+                        self.threads,
+                        logical,
+                        512,
+                        blocks,
+                    )
+                else:
+                    write_atom = cute.make_copy_atom(
+                        cute.nvgpu.CopyUniversalOp(),
+                        cutlass.Int32,
+                        num_bits_per_copy=128,
+                    )
+                    for col in cutlass.range(tid * 4, required, self.threads * 4):
+                        if col + 3 < required:
+                            values = cute.make_rmem_tensor((4,), cutlass.Int32)
+                            mapped = cute.make_rmem_tensor((4,), cutlass.Int32)
+                            src = cute.make_tensor(
+                                (staged.iterator + col).align(16), cute.make_layout(4)
+                            )
+                            dst = cute.make_tensor(
+                                (
+                                    out.iterator
+                                    + cutlass.Int64(row) * out.stride[0]
+                                    + col
+                                ).align(16),
+                                cute.make_layout(4),
+                            )
+                            logical_dst = cute.make_tensor(
+                                (
+                                    logical.iterator
+                                    + cutlass.Int64(row) * logical.stride[0]
+                                    + col
+                                ).align(16),
+                                cute.make_layout(4),
+                            )
+                            cute.copy(write_atom, src, values)
+                            if cutlass.const_expr(not self.logical_only):
+                                cute.copy(write_atom, values, dst)
+                            for j in cutlass.range_constexpr(4):
+                                pick = values[j]
+                                mapped[j] = blocks[row, pick // 8] * 8 + pick % 8
+                            cute.copy(write_atom, mapped, logical_dst)
+                        else:
+                            for j in cutlass.range_constexpr(4):
+                                if col + j < required:
+                                    pick = staged[col + j]
+                                    if cutlass.const_expr(not self.logical_only):
+                                        out[row, col + j] = pick
+                                    logical[row, col + j] = (
+                                        blocks[row, pick // 8] * 8 + pick % 8
+                                    )
 
+            elif cutlass.const_expr(self.deterministic):
+                if tid == 0:
+                    counts[row] = CROSSING_PENDING + n
             else:
                 select_stream(
                     row,
@@ -448,7 +495,13 @@ class SparseSelector:
 
 @functools.cache
 def compile_selector(
-    signature, logical_only=False, pdl=False, cache_entries=128, banks=16
+    signature,
+    logical_only=False,
+    pdl=False,
+    cache_entries=128,
+    banks=16,
+    deterministic=False,
+    sort=True,
 ):
     tensors = []
     for i, (dtype, ndim) in enumerate(signature):
@@ -466,7 +519,7 @@ def compile_selector(
             )
         tensors.append(tensor)
     return cute.compile(
-        SparseSelector(logical_only, pdl, cache_entries, banks),
+        SparseSelector(logical_only, pdl, cache_entries, banks, deterministic, sort),
         *tensors,
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi",

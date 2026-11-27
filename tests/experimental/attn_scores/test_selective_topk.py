@@ -1172,8 +1172,23 @@ def _check_selective_capacity_padding(
         ("fp8", "relu_strict", torch.float32, torch.bfloat16, 4, 1024),
     ],
 )
+@pytest.mark.parametrize("deterministic", [False, True])
 def test_cutedsl_precision_modes_against_oracle(
-    encoding, math_mode, logits_dtype, weights_dtype, heads, top_k, ratio=1
+    encoding,
+    math_mode,
+    logits_dtype,
+    weights_dtype,
+    heads,
+    top_k,
+    deterministic,
+):
+    _check_cutedsl_precision_case(
+        encoding, math_mode, logits_dtype, weights_dtype, heads, top_k, 1, deterministic
+    )
+
+
+def _check_cutedsl_precision_case(
+    encoding, math_mode, logits_dtype, weights_dtype, heads, top_k, ratio, deterministic
 ):
     """Exactly representable operands expose block scaling and lowp accumulation."""
     _blackwell()
@@ -1237,6 +1252,7 @@ def test_cutedsl_precision_modes_against_oracle(
         math_mode=math_mode,
         logits_dtype=logits_dtype,
         weights_dtype=weights_dtype,
+        deterministic=deterministic,
     )
     op.plan(qo, kv)
     eager = op.run(q, weights, k, k_scale=k_scale, q_scale=q_scale).clone()
@@ -1257,6 +1273,9 @@ def test_cutedsl_precision_modes_against_oracle(
         idx = indices.long()
         assert bool(((idx >= 0) & (idx < ends[:, None])).all())
         ordered = idx.sort(1).values
+        if deterministic:
+            winners = expected.argsort(dim=1, descending=True, stable=True)[:, :top_k]
+            assert torch.equal(ordered, winners.sort(dim=1).values)
         assert not bool((ordered[:, 1:] == ordered[:, :-1]).any())
         actual = expected.gather(1, idx).sort(1, descending=True).values
         torch.testing.assert_close(
@@ -3106,9 +3125,12 @@ def test_strict_fp8_long_context_bf16_weights(path):
         ("mxfp8", 64, "native_fp16", torch.float32, 1),
     ],
 )
-def test_general_native_cross_dtype_and_ratio(encoding, heads, mode, dtype, ratio):
-    test_cutedsl_precision_modes_against_oracle(
-        encoding, mode, dtype, torch.bfloat16, heads, 512, ratio=ratio
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_general_native_cross_dtype_and_ratio(
+    encoding, heads, mode, dtype, ratio, deterministic
+):
+    _check_cutedsl_precision_case(
+        encoding, mode, dtype, torch.bfloat16, heads, 512, ratio, deterministic
     )
 
 
@@ -4170,3 +4192,421 @@ def test_selective_native_fp16_nan_candidates_force_recovery():
     assert (op.output % 32 != 0).all()
     ordered = op.output.sort(1).values
     assert (ordered[:, 1:] != ordered[:, :-1]).all()
+
+
+@pytest.mark.parametrize(
+    "model,heads,k,ratio",
+    [
+        ("Kimi-K3.1-Pro", 32, 2048, 1),
+        ("DS-V4.1-Flash", 32, 512, 2),
+        ("DS-V3.2", 64, 2048, 1),
+        ("GLM-5.3", 32, 2048, 1),
+        ("GLM-5.3-Flash", 32, 512, 4),
+        ("DS-V4-Flash", 64, 512, 4),
+        ("DS-V4-Pro", 64, 1024, 4),
+        ("Qwen3.8-Flash-Next", 4, 512, 4),
+    ],
+)
+@pytest.mark.parametrize("logits_dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("keys", [8192, 16384])
+@pytest.mark.parametrize("sort", [False, True])
+def test_deterministic_token_selection(
+    model, heads, k, ratio, logits_dtype, keys, sort
+):
+    _blackwell()
+    rows = 64
+    q = torch.ones(rows, heads, 128, device="cuda").to(torch.float8_e4m3fn)
+    weights = torch.full((rows, heads), 128**-0.5, device="cuda")
+    key = torch.zeros(keys, 128, device="cuda")
+    # K+1 equal cutoff keys and one larger key, spanning multiple producer banks.
+    ties = torch.arange(k + 1, device="cuda") * 3
+    key[ties] = 1
+    key[-128] = 2
+    key = key.to(q.dtype)
+    scales = torch.ones(keys, device="cuda")
+    op = FP8MQATopKWrapper(
+        max_context_length=keys * ratio,
+        max_chunk_size=rows,
+        max_batch_size=1,
+        num_keys=keys,
+        device="cuda",
+        num_heads=heads,
+        top_k=k,
+        compression_ratio=ratio,
+        model_config=model,
+        math_mode="relu_strict",
+        logits_dtype=logits_dtype,
+        deterministic=True,
+        sort=sort,
+    )
+    qo = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    kv = torch.tensor([0, keys * ratio], device="cuda", dtype=torch.int32)
+    op.plan(qo, kv)
+    expected = (
+        torch.cat((ties[: k - 1], ties.new_tensor([keys - 128])))
+        .to(torch.int32)
+        .expand(rows, -1)
+    )
+
+    def selected():
+        return output if sort else output.sort(dim=-1).values
+
+    output = op.run(q, weights, key, k_scale=scales)
+    assert torch.equal(selected(), expected)
+    engine = op._capacity_plan._engine
+    for threshold in (1.0, float("inf")):
+        engine.stages[0][1].run()
+        engine.thresholds[:rows].fill_(threshold)
+        for _, stage in engine.stages[1:]:
+            stage.run()
+        assert torch.equal(selected(), expected)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = op.run(q, weights, key, k_scale=scales)
+    for _ in range(4):
+        graph.replay()
+        assert torch.equal(selected(), expected)
+    key.view(torch.uint8).zero_()
+    graph.replay()
+    assert torch.equal(
+        selected(), torch.arange(k, device="cuda", dtype=torch.int32).expand(rows, -1)
+    )
+    higher = 3 * torch.arange(k - 1, device="cuda") + 1
+    cutoff_ties = higher.new_tensor([2, 17, 3 * k + 7])
+    values = torch.zeros(keys, device="cuda")
+    values[higher] = 2
+    values[cutoff_ties] = 1
+    key.copy_(values[:, None].expand_as(key).to(key.dtype))
+    expected = torch.cat((higher, cutoff_ties[:1])).sort().values.int().expand(rows, -1)
+    for _ in range(2):
+        graph.replay()
+        assert torch.equal(selected(), expected)
+    if model == "Kimi-K3.1-Pro":
+        scales[17] = 1.0001
+        winner = 17 if logits_dtype == torch.float32 else 2
+        expected = torch.cat((higher, higher.new_tensor([winner]))).sort().values.int()
+        graph.replay()
+        assert torch.equal(selected(), expected.expand(rows, -1))
+
+
+@pytest.mark.parametrize("role", ["publisher", "consumer"])
+@pytest.mark.parametrize(
+    "math_mode,logits",
+    [
+        ("relu_strict", torch.float32),
+        ("native_bf16", torch.bfloat16),
+        ("native_bf16", torch.float16),
+    ],
+)
+@pytest.mark.parametrize("sort", [False, True])
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_deterministic_candidate_layers(role, math_mode, logits, sort, deterministic):
+    _blackwell()
+    rows, keys = 16, 32768
+    q = torch.zeros(rows, 32, 64, dtype=torch.uint8, device="cuda")
+    key = torch.zeros(keys, 64, dtype=torch.uint8, device="cuda")
+    qs = torch.full((rows, 32, 4), 127, dtype=torch.uint8, device="cuda")
+    ks = torch.full((keys, 4), 127, dtype=torch.uint8, device="cuda")
+    weights = torch.ones(rows, 32, device="cuda", dtype=torch.bfloat16)
+    consumer = role == "consumer"
+    op = FP8MQATopKWrapper(
+        max_context_length=keys,
+        max_chunk_size=rows,
+        max_batch_size=1,
+        num_keys=keys,
+        device="cuda",
+        num_heads=32,
+        top_k=512,
+        compression_ratio=1,
+        qkv_dtype="mxfp4",
+        logits_dtype=logits,
+        weights_dtype=weights.dtype,
+        math_mode=math_mode,
+        model_config="DS-V4.1-Flash",
+        publish_candidate_blocks=not consumer,
+        candidate_capacity=2048 if consumer else 0,
+        deterministic=deterministic,
+        sort=sort,
+    )
+    qo = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    kv = torch.tensor([0, keys], device="cuda", dtype=torch.int32)
+    op.plan(qo, kv)
+    latest = (keys - rows + torch.arange(rows, device="cuda", dtype=torch.int32)) // 8
+    kwargs = dict(q_scale=qs, k_scale=ks)
+    slots = torch.arange(512, device="cuda", dtype=torch.int32)
+    if consumer:
+        blocks = (2 * torch.arange(2048, device="cuda", dtype=torch.int32)).repeat(
+            rows, 1
+        )
+        blocks[:, -1] = latest
+        kwargs["candidate_blocks"] = blocks
+        slots = slots // 8 * 16 + slots % 8
+    op.run(q, weights, key, **kwargs)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = op.run(q, weights, key, **kwargs)
+    for _ in range(4):
+        graph.replay()
+        tokens = output if sort else output.sort(dim=-1).values
+        assert (tokens[:, 1:] > tokens[:, :-1]).all()
+        if deterministic:
+            assert torch.equal(tokens, slots.expand(rows, -1))
+        else:
+            assert (tokens >= 0).all()
+            assert (
+                tokens <= (keys - rows + torch.arange(rows, device="cuda"))[:, None]
+            ).all()
+            if consumer:
+                block_ids = tokens // 8
+                pos = torch.searchsorted(blocks, block_ids).clamp_max(
+                    blocks.size(1) - 1
+                )
+                assert torch.equal(blocks.gather(1, pos), block_ids)
+        if not consumer:
+            expected = torch.arange(2048, device="cuda", dtype=torch.int32).repeat(
+                rows, 1
+            )
+            expected[:, -1] = latest
+            published = op.candidate_blocks
+            assert (published[:, 1:] > published[:, :-1]).all()
+            assert torch.equal(published[:, -1], latest)
+            if deterministic:
+                assert torch.equal(published, expected)
+            assert torch.equal(
+                op.candidate_valid_lens,
+                16384
+                - (
+                    7
+                    - (
+                        keys
+                        - rows
+                        + torch.arange(rows, device="cuda", dtype=torch.int32)
+                    )
+                    % 8
+                ),
+            )
+        assert op.repair_error.item() == 0
+
+
+@pytest.mark.parametrize(
+    "dtype,blocks",
+    [
+        (torch.float32, 8192),
+        (torch.float32, 3057),
+        (torch.float16, 3057),
+        (torch.bfloat16, 3057),
+    ],
+)
+def test_deterministic_block_publication_mixed_scores(dtype, blocks):
+    _blackwell()
+    import cutlass
+    from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.candidate_publication import (
+        compile_block_selector,
+    )
+
+    rows = 12
+    rng = torch.Generator(device="cuda").manual_seed(8173)
+    scores = torch.randn(rows, blocks, generator=rng, dtype=dtype, device="cuda")
+    scores[:, ::3] = torch.nan
+    scores[:, 1::5] = -torch.inf
+    starts = torch.arange(rows, dtype=torch.int32, device="cuda") % 2 * 32
+    ends = torch.arange(rows, dtype=torch.int32, device="cuda") * 4017 + 16387
+    ends.clamp_max_(blocks * 8)
+    output = torch.empty((rows, 2048), device="cuda", dtype=torch.int32)
+    lengths = torch.empty_like(ends)
+    score_type = {
+        torch.float32: cutlass.Float32,
+        torch.float16: cutlass.Float16,
+        torch.bfloat16: cutlass.BFloat16,
+    }[dtype]
+    select = compile_block_selector(score_type, blocks, deterministic=True)
+    select(scores, ends, output, lengths, starts)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        select(scores, ends, output, lengths, starts)
+    for i in range(2):
+        if i:
+            scores.round_()
+        expected = []
+        for row, (start, end) in enumerate(
+            zip(starts.tolist(), ends.tolist(), strict=True)
+        ):
+            first, last = start // 8, (end - 1) // 8
+            ordinary = scores[row, first:last].nan_to_num(
+                nan=-torch.inf, neginf=-torch.inf
+            )
+            winners = ordinary.argsort(descending=True, stable=True)[:2047] + first
+            expected.append(
+                torch.cat((winners.sort().values, winners.new_tensor([last])))
+            )
+        reference = torch.stack(expected).int()
+        for _ in range(4):
+            graph.replay()
+            assert torch.equal(output, reference)
+
+
+def test_deterministic_sparse_recovery_partial_vectors():
+    _blackwell()
+    from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.sparse.compile import (
+        compile_call,
+    )
+    from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.sparse.deterministic import (
+        QueuedSelector,
+    )
+
+    sizes = [0, 511, 512, 513, 1026, 4095, 16384]
+    rng = torch.Generator(device="cuda").manual_seed(913)
+    scores = torch.randn(len(sizes), 16384, generator=rng, device="cuda").bfloat16()
+    scores.round_()
+    scores[:, ::7] = torch.nan
+    scores[:, 1::11] = -torch.inf
+    ends = torch.tensor(sizes, dtype=torch.int32, device="cuda")
+    block_ids = (2 * torch.arange(2048, device="cuda", dtype=torch.int32)).repeat(
+        len(sizes), 1
+    )
+    output = torch.empty(len(sizes), 512, device="cuda", dtype=torch.int32)
+    queue = ends.new_tensor([len(sizes), *range(len(sizes))])
+    hints = torch.zeros_like(ends, dtype=torch.float32)
+    args = scores, ends, torch.empty_like(ends), block_ids, output, output, hints, queue
+    selector = QueuedSelector(pdl=False)
+    selector.sms = torch.cuda.get_device_properties(scores.device).multi_processor_count
+    run = compile_call(selector, args)
+    run(*args)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run(*args)
+    reference = torch.full_like(output, -1)
+    for row, size in enumerate(sizes):
+        values = scores[row, :size].float()
+        values = torch.where(values.isnan(), -torch.inf, values)
+        slots = values.argsort(descending=True, stable=True)[:512].sort().values
+        reference[row, : len(slots)] = (slots // 8 * 16 + slots % 8).int()
+    for hint in (1.0, -1.0e30, torch.inf):
+        hints.fill_(hint)
+        graph.replay()
+        assert torch.equal(output, reference)
+
+
+@pytest.mark.parametrize(
+    "model,heads,k,ratio",
+    [("DS-V3.2", 64, 2048, 1), ("GLM-5.3-Flash", 32, 512, 4)],
+)
+@pytest.mark.parametrize("logits", [torch.float32, torch.float16])
+@pytest.mark.parametrize("sort", [False, True])
+def test_deterministic_nan_and_negative_infinity_cutoff(
+    model, heads, k, ratio, logits, sort
+):
+    _blackwell()
+    rows, keys = 64, 8192
+    q = torch.ones((rows, heads, 128), device="cuda").to(torch.float8_e4m3fn)
+    key = torch.ones((keys, 128), device="cuda").to(q.dtype)
+    weights = torch.ones((rows, heads), device="cuda")
+    scales = torch.full((keys,), torch.nan, device="cuda")
+    scales[1 : 3 * (k + 1) : 3] = -torch.inf
+    scales[-256:-248] = 1.0
+
+    op = FP8MQATopKWrapper(
+        device="cuda",
+        max_context_length=keys * ratio,
+        max_chunk_size=rows,
+        max_batch_size=1,
+        num_keys=keys,
+        num_heads=heads,
+        top_k=k,
+        compression_ratio=ratio,
+        model_config=model,
+        logits_dtype=logits,
+        math_mode="relu_strict",
+        deterministic=True,
+        sort=sort,
+    )
+    op.plan(
+        torch.tensor([0, rows], device="cuda", dtype=torch.int32),
+        torch.tensor([0, keys * ratio], device="cuda", dtype=torch.int32),
+    )
+    expected = torch.cat(
+        (torch.arange(k - 8), torch.arange(keys - 256, keys - 248))
+    ).to(device="cuda", dtype=torch.int32)
+    out = op.run(q, weights, key, k_scale=scales)
+    assert torch.equal(
+        out if sort else out.sort(dim=-1).values, expected.expand(rows, -1)
+    )
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = op.run(q, weights, key, k_scale=scales)
+    scales[::3] = -torch.inf
+    scales[-256:-248] = 1.0
+    for _ in range(3):
+        graph.replay()
+        assert torch.equal(
+            out if sort else out.sort(dim=-1).values, expected.expand(rows, -1)
+        )
+
+
+@pytest.mark.parametrize("k", [512, 1024, 2048])
+@pytest.mark.parametrize("words_per_thread", [0, 1, 3, 8])
+def test_output_sort_preserves_padding(k, words_per_thread):
+    _blackwell()
+    from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.deterministic import (
+        compile_output_sort,
+    )
+
+    capacity = words_per_thread * 8192 if words_per_thread else 1048576
+    keys = torch.randperm(capacity - 1, device="cuda", dtype=torch.int32)[:k].clone()
+    keys[0] = capacity - 1
+    inputs = keys.repeat(4, 1)
+    inputs[1, ::3] = -1
+    inputs[2].fill_(-1)
+    inputs[3, 1:] = -1
+    ids = inputs.clone()
+    fn = compile_output_sort(k, words_per_thread)
+    fn(ids)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        fn(ids)
+    for data in (inputs, inputs.flip((1,))):
+        ids.copy_(data)
+        graph.replay()
+        expected = data.masked_fill(data < 0, 0x7FFFFFFF).sort(dim=-1).values
+        expected.masked_fill_(expected == 0x7FFFFFFF, -1)
+        assert torch.equal(ids, expected)
+
+
+@pytest.mark.parametrize("sort", [False, True])
+def test_output_sort_with_unrestricted_ties(sort):
+    _blackwell()
+    rows, keys, k = 64, 8192, 2048
+    q = torch.ones(rows, 32, 128, device="cuda").to(torch.float8_e4m3fn)
+    weights = torch.ones(rows, 32, device="cuda")
+    scales = torch.ones(keys, device="cuda")
+    vec = torch.zeros(keys, 128, device="cuda")
+    vec[: 3 * k : 3] = 1
+    vec[1] = 2
+    key = vec.to(q.dtype)
+    op = FP8MQATopKWrapper(
+        device="cuda",
+        max_context_length=keys,
+        max_chunk_size=2 * rows,
+        max_batch_size=1,
+        num_keys=keys,
+        num_heads=32,
+        top_k=k,
+        model_config="Kimi-K3.1-Pro",
+        logits_dtype=torch.float32,
+        math_mode="relu_strict",
+        sort=sort,
+    )
+    qo = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    kv = torch.tensor([0, keys], device="cuda", dtype=torch.int32)
+    op.plan(qo, kv, num_query_rows=rows)
+    op.run(q, weights, key, k_scale=scales)
+    assert op._capacity_plan._rows_bindable
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        selected = op.run(q, weights, key, k_scale=scales)
+    for _ in range(3):
+        graph.replay()
+        ids = selected if sort else selected.sort(dim=-1).values
+        assert (ids[:, 1:] > ids[:, :-1]).all()
+        assert ((ids == 1).sum(dim=-1) == 1).all()
+        assert ((ids == 1) | ((ids >= 0) & (ids < 3 * k) & (ids % 3 == 0))).all()
