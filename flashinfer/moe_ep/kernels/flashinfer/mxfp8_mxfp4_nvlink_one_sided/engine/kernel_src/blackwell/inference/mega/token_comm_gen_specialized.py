@@ -176,7 +176,10 @@ activations through a ring of SMEM rows into the landing slot, and the row's
 lane loads the token's scale factors out of the source rank's staged scale
 factors and stores each word straight into its canonical atom. The ring holds as
 many fetches as cover the NVLink's bandwidth-delay product (``nvlink_gbps``,
-``pull_fetches_per_900_gbps``). Once the stores have completed the warp adds the
+``pull_fetches_per_900_gbps``). Where those fetches make at least half a claim, a
+warp opens its next claim while it works through the current one, and the ring
+slots the current claim's last rows free take the next claim's first fetches,
+so the ring stays full from claim to claim (``pull_overlaps_claims``). Once the stores have completed the warp adds the
 chunk's rows to their token tile's
 ``fc1_tile_ready`` (``pull_tile_ready``, on by default; a claim never crosses a
 tile), which certifies the tile's data rows as well as its scale factors, and
@@ -927,6 +930,20 @@ class GenphaseTokenComm(KernelComponent):
         if expected_load <= type(self).pull_lead_max_expected_load:
             lead_default = min(self.pull_pipeline_depth - 1, self.pull_chunk_rows)
         self.pull_lead_chunk_rows = impl_desc.get("comm_pull_lead_rows", lead_default)
+        # Under the walking CTAs' pull: a warp opens its next claim while it works
+        # through the current one, so the ring stays full from claim to claim
+        # (``_run_pull``), where the ring holds fetches for at least half a claim.
+        # A claim then spans at most two turns of the ring, and the drain at its
+        # end, about one fetch latency, would be a third or more of its time;
+        # with fewer fetches in flight the drain is a smaller share and the walk
+        # keeps ahead without it. Under pull_walk_dedup a warp claims landing
+        # slots only once it has released the ones it won before, so its claims
+        # run one after another.
+        self.pull_overlaps_claims = (
+            self.pull_walks
+            and not self.pull_walk_dedup
+            and 2 * (self.pull_pipeline_depth - 1) >= self.pull_chunk_rows
+        )
         # The main kernel's token tile fixes how routes are laid out inside an
         # expert; see "Row spaces" above.
         self.token_tile_n = tuple(
@@ -5941,7 +5958,11 @@ class GenphaseTokenComm(KernelComponent):
         landing slots) as one bulk store, and the slot of the store
         before it reloaded, so the warp never waits for the store it has just
         issued. The warp claims its next routes while the claim's stores drain,
-        then each lane writes its route's scale-factor words into their
+        or with ``pull_overlaps_claims`` opens its next claim (its routes,
+        landing slots and scale factors) before the current claim's first row
+        lands and fills the slots the current claim's last rows free with the
+        next claim's first fetches, so the ring stays full from claim to claim.
+        Then each lane writes its route's scale-factor words into their
         canonical atoms (``_verify_block_rows`` has the atom layout). Once the
         data stores have completed, the claim's routes count into the expert's
         ``fc1_sf_ready``, or with ``pull_tile_ready`` into its token tile's
@@ -6053,166 +6074,250 @@ class GenphaseTokenComm(KernelComponent):
             claimed_tag = epoch * Uint32(2) + Uint32(1)
         landed_tag = claimed_tag + Uint32(1)
 
-        sf_words = cute.make_rmem_tensor((sf_vectors * 4,), Uint32)
-        chunk = Int32(cute.arch.shuffle_sync(claimed, Int32(0)))
-        ring_position = Int32(0)
-        expert = Int32(0)
-        tile_slot = Int32(0)
-        rows = Int32(0)
-        sf_row = Int32(0)
-        data_row = Int32(0)
-        lane_landing = Int32(0)
-        fetch_rows = Int32(0)
-        fetch_landing = Int32(0)
-        fetch_won = Int32(0)
-        waits = cutlass.Boolean(False)
-        if chunk < chunk_total:
-            (
-                expert,
-                tile_slot,
-                rows,
-                sf_row,
-                data_row,
-                lane_landing,
-                fetch_rows,
-                fetch_landing,
-                fetch_won,
-                waits,
-            ) = self._open_walk_claim(
-                chunk,
+        if cutlass.const_expr(self.pull_overlaps_claims):
+            # The warp opens its next claim while it works through the current one,
+            # and the next claim's first fetches take the ring slots the current
+            # claim's last rows free, so the ring stays full from claim to claim.
+            claim_args = (
                 chunk_table,
                 expert_table,
                 gather_index,
                 staging_peer_rank_ptr_mapper,
                 sf_base,
-                sf_words,
-                landing_state,
-                claimed_tag,
-                data_base,
-                ring,
-                warp_idx,
-                warp_mbarriers,
-                ring_position,
-                lane,
-                pool_capacity,
             )
-        while chunk < chunk_total:
-            iket.range_push("pull.chunk")
-            for row in cutlass.range(fetch_rows, unroll=1):
-                position = ring_position + row
-                slot = position % Int32(depth)
-                cute.arch.mbarrier_wait(
-                    warp_mbarriers + slot, (position // Int32(depth)) % Int32(2)
+            sf_words = cute.make_rmem_tensor((sf_vectors * 4,), Uint32)
+            next_sf_words = cute.make_rmem_tensor((sf_vectors * 4,), Uint32)
+            chunk = Int32(cute.arch.shuffle_sync(claimed, Int32(0)))
+            ring_position = Int32(0)
+            expert = Int32(0)
+            tile_slot = Int32(0)
+            rows = Int32(0)
+            sf_row = Int32(0)
+            data_row = Int32(0)
+            fetch_rows = Int32(0)
+            fetch_landing = Int32(0)
+            if chunk < chunk_total:
+                (
+                    expert,
+                    tile_slot,
+                    rows,
+                    sf_row,
+                    data_row,
+                    _,
+                    fetch_rows,
+                    fetch_landing,
+                    _,
+                    _,
+                ) = self._open_walk_claim(
+                    chunk,
+                    *claim_args,
+                    sf_words,
+                    landing_state,
+                    claimed_tag,
+                    data_base,
+                    ring,
+                    warp_idx,
+                    warp_mbarriers,
+                    ring_position,
+                    lane,
+                    pool_capacity,
                 )
-                landing = Int32(cute.arch.shuffle_sync(fetch_landing, row))
-                next_landing = Int32(
-                    cute.arch.shuffle_sync(
-                        fetch_landing, cutlass.min(row + Int32(depth - 1), Int32(31))
-                    )
-                )
-                # A claim's routes sit on consecutive rows of the token pool, and
-                # without ``pull_walk_dedup`` the warp fetches every one of them in
-                # order; a claim whose token tile falls back to the landing slots
-                # stores each row at its landing slot.
-                store_row = landing
-                row_base = store_base
-                if cutlass.const_expr(self.fc1_token_pool):
-                    store_row = data_row + row
-                if cutlass.const_expr(self.fc1_token_pool_capacity):
-                    in_pool = data_row >= Int32(0)
-                    store_row = cutlass.select_(in_pool, data_row + row, landing)
-                    row_base = cutlass.select_(in_pool, store_base, landing_base)
-                if lane == Int32(0):
-                    cp_async_bulk_s2g(
-                        cute.make_ptr(
-                            self.activation_dtype,
-                            row_base + Int64(store_row) * Int64(data_row_bytes),
-                            AddressSpace.gmem,
-                            assumed_align=16,
-                        ),
-                        ring[warp_idx, slot, None].iterator,
-                        Int32(data_row_bytes),
-                    )
-                    cute.arch.cp_async_bulk_commit_group()
-                    if row + Int32(depth - 1) < fetch_rows:
-                        # Every store but this one has read its slot, including the
-                        # previous row's, whose slot the next fetch takes.
-                        cute.arch.cp_async_bulk_wait_group(1, read=True)
-                        next_slot = (position + Int32(depth - 1)) % Int32(depth)
-                        self._issue_row_fetch(
-                            staging_peer_rank_ptr_mapper,
-                            data_base,
-                            next_landing,
-                            ring[warp_idx, next_slot, None].iterator,
-                            warp_mbarriers + next_slot,
-                            data_row_bytes,
-                        )
-            ring_position = ring_position + fetch_rows
-
             if lane == Int32(0):
                 claimed = Int32(
                     cute.arch.atomic_add(
                         work_counter, Int32(1), sem="relaxed", scope="gpu"
                     )
                 )
-            if lane < rows:
-                canonical_row = sf_row + lane
-                block_row = canonical_row % Int32(self.sf_padding_block)
-                atom_word = (
-                    (canonical_row // Int32(self.sf_padding_block)) * Int32(atoms * 128)
-                    + (block_row % Int32(32)) * Int32(4)
-                    + block_row // Int32(32)
-                )
-                for atom in cutlass.range_constexpr(atoms):
-                    canonical_words[atom_word + Int32(atom * 128)] = sf_words[atom]
-            if lane == Int32(0):
-                cute.arch.cp_async_bulk_wait_group(0)
-                # The landing rows were written through the async proxy; the count
-                # is a generic release the main kernel's TMA reads are ordered behind.
-                sentinel_ptx.fence_proxy_async_global()
-            # Orders every lane's scale-factor stores before the first lane's release.
-            cute.arch.sync_warp()
-            if cutlass.const_expr(self.pull_walk_dedup):
-                # The first lane, whose wait and fence above cover every row this
-                # warp stored, releases the slots it won before any lane waits for a
-                # slot another warp won: a won slot holds exactly this round's
-                # claimed tag, which one release add raises to the landed tag. A
-                # waiting lane's acquire of the landed tag then makes the first
-                # lane's release below cover the row whoever fetched it. A warp waits
-                # only for slots claimed before its own claim, and the claimer of
-                # such a slot releases it before waiting for anything, so every chain
-                # of waits ends at a warp that waits for nothing.
-                for row in cutlass.range(fetch_rows, unroll=1):
-                    landing = Int32(cute.arch.shuffle_sync(fetch_landing, row))
-                    won_row = Int32(cute.arch.shuffle_sync(fetch_won, row))
-                    if (lane == Int32(0)) & (won_row != Int32(0)):
-                        red_async_add_release_gpu_s32(
-                            cute.make_ptr(
-                                cutlass.Int32,
-                                landing_state + Int64(landing) * Int64(4),
-                                AddressSpace.gmem,
-                            ),
-                            Int32(1),
-                        )
-                if waits:
-                    spin_wait(
-                        cute.make_ptr(
-                            Uint32,
-                            landing_state + Int64(lane_landing) * Int64(4),
-                            AddressSpace.gmem,
-                        ),
-                        lambda value: value >= landed_tag,
-                        scope="gpu",
+            while chunk < chunk_total:
+                iket.range_push("pull.chunk")
+                # The next claim, opened without fetches: its first rows go out as
+                # the current claim's last rows land.
+                next_chunk = Int32(cute.arch.shuffle_sync(claimed, Int32(0)))
+                next_expert = Int32(0)
+                next_tile_slot = Int32(0)
+                next_rows = Int32(0)
+                next_sf_row = Int32(0)
+                next_data_row = Int32(0)
+                next_fetch_rows = Int32(0)
+                next_fetch_landing = Int32(0)
+                if next_chunk < chunk_total:
+                    (
+                        next_expert,
+                        next_tile_slot,
+                        next_rows,
+                        next_sf_row,
+                        next_data_row,
+                        _,
+                        next_fetch_rows,
+                        next_fetch_landing,
+                        _,
+                        _,
+                    ) = self._open_walk_claim(
+                        next_chunk,
+                        *claim_args,
+                        next_sf_words,
+                        landing_state,
+                        claimed_tag,
+                        data_base,
+                        ring,
+                        warp_idx,
+                        warp_mbarriers,
+                        ring_position + fetch_rows,
+                        lane,
+                        pool_capacity,
+                        issue_fetches=False,
                     )
+                next_first_rows = cutlass.min(next_fetch_rows, Int32(depth - 1))
+                for row in cutlass.range(fetch_rows, unroll=1):
+                    position = ring_position + row
+                    slot = position % Int32(depth)
+                    cute.arch.mbarrier_wait(
+                        warp_mbarriers + slot, (position // Int32(depth)) % Int32(2)
+                    )
+                    landing = Int32(cute.arch.shuffle_sync(fetch_landing, row))
+                    ahead = row + Int32(depth - 1)
+                    next_landing = Int32(
+                        cute.arch.shuffle_sync(
+                            fetch_landing, cutlass.min(ahead, Int32(31))
+                        )
+                    )
+                    # Past the current claim's rows the ring's next slot takes the
+                    # next claim's row ahead - fetch_rows.
+                    next_claim_row = ahead - fetch_rows
+                    next_claim_landing = Int32(
+                        cute.arch.shuffle_sync(
+                            next_fetch_landing,
+                            cutlass.max(
+                                cutlass.min(next_claim_row, Int32(31)), Int32(0)
+                            ),
+                        )
+                    )
+                    store_row = landing
+                    row_base = store_base
+                    if cutlass.const_expr(self.fc1_token_pool):
+                        store_row = data_row + row
+                    if cutlass.const_expr(self.fc1_token_pool_capacity):
+                        in_pool = data_row >= Int32(0)
+                        store_row = cutlass.select_(in_pool, data_row + row, landing)
+                        row_base = cutlass.select_(in_pool, store_base, landing_base)
+                    if lane == Int32(0):
+                        cp_async_bulk_s2g(
+                            cute.make_ptr(
+                                self.activation_dtype,
+                                row_base + Int64(store_row) * Int64(data_row_bytes),
+                                AddressSpace.gmem,
+                                assumed_align=16,
+                            ),
+                            ring[warp_idx, slot, None].iterator,
+                            Int32(data_row_bytes),
+                        )
+                        cute.arch.cp_async_bulk_commit_group()
+                        next_slot = (position + Int32(depth - 1)) % Int32(depth)
+                        if ahead < fetch_rows:
+                            # Every store but this one has read its slot, including
+                            # the previous row's, whose slot the next fetch takes.
+                            cute.arch.cp_async_bulk_wait_group(1, read=True)
+                            self._issue_row_fetch(
+                                staging_peer_rank_ptr_mapper,
+                                data_base,
+                                next_landing,
+                                ring[warp_idx, next_slot, None].iterator,
+                                warp_mbarriers + next_slot,
+                                data_row_bytes,
+                            )
+                        elif (next_claim_row >= Int32(0)) & (
+                            next_claim_row < next_first_rows
+                        ):
+                            cute.arch.cp_async_bulk_wait_group(1, read=True)
+                            self._issue_row_fetch(
+                                staging_peer_rank_ptr_mapper,
+                                data_base,
+                                next_claim_landing,
+                                ring[warp_idx, next_slot, None].iterator,
+                                warp_mbarriers + next_slot,
+                                data_row_bytes,
+                            )
+                # The next claim's first rows the loop above could not issue: a
+                # claim shorter than the ring frees fewer slots than the ring holds
+                # fetches.
+                unissued_rows = cutlass.min(
+                    cutlass.max(Int32(depth - 1) - fetch_rows, Int32(0)),
+                    next_first_rows,
+                )
+                ring_position = ring_position + fetch_rows
+                if lane < rows:
+                    canonical_row = sf_row + lane
+                    block_row = canonical_row % Int32(self.sf_padding_block)
+                    atom_word = (
+                        (canonical_row // Int32(self.sf_padding_block))
+                        * Int32(atoms * 128)
+                        + (block_row % Int32(32)) * Int32(4)
+                        + block_row // Int32(32)
+                    )
+                    for atom in cutlass.range_constexpr(atoms):
+                        canonical_words[atom_word + Int32(atom * 128)] = sf_words[atom]
+                if lane == Int32(0):
+                    cute.arch.cp_async_bulk_wait_group(0)
+                    # The landing rows were written through the async proxy; the
+                    # count is a generic release the main kernel's TMA reads are
+                    # ordered behind.
+                    sentinel_ptx.fence_proxy_async_global()
+                # Orders every lane's scale-factor stores before the first lane's
+                # release.
                 cute.arch.sync_warp()
-            if lane == Int32(0):
-                ready_slot = expert
-                if cutlass.const_expr(self.pull_tile_ready):
-                    ready_slot = tile_slot
-                red_async_add_release_gpu_s32(ready_counts + ready_slot, rows)
-                if cutlass.const_expr(self.stamps):
-                    self.stamp_latest(device_workspace, self.stamp_expert_ready, expert)
+                if lane == Int32(0):
+                    ready_slot = expert
+                    if cutlass.const_expr(self.pull_tile_ready):
+                        ready_slot = tile_slot
+                    red_async_add_release_gpu_s32(ready_counts + ready_slot, rows)
+                    if cutlass.const_expr(self.stamps):
+                        self.stamp_latest(
+                            device_workspace, self.stamp_expert_ready, expert
+                        )
+                chunk = next_chunk
+                expert = next_expert
+                tile_slot = next_tile_slot
+                rows = next_rows
+                sf_row = next_sf_row
+                data_row = next_data_row
+                fetch_rows = next_fetch_rows
+                fetch_landing = next_fetch_landing
+                for word in cutlass.range_constexpr(sf_vectors * 4):
+                    sf_words[word] = next_sf_words[word]
+                if chunk < chunk_total:
+                    for row in cutlass.range(unissued_rows, unroll=1):
+                        landing = Int32(cute.arch.shuffle_sync(fetch_landing, row))
+                        if lane == Int32(0):
+                            slot = (ring_position + row) % Int32(depth)
+                            self._issue_row_fetch(
+                                staging_peer_rank_ptr_mapper,
+                                data_base,
+                                landing,
+                                ring[warp_idx, slot, None].iterator,
+                                warp_mbarriers + slot,
+                                data_row_bytes,
+                            )
+                    if lane == Int32(0):
+                        claimed = Int32(
+                            cute.arch.atomic_add(
+                                work_counter, Int32(1), sem="relaxed", scope="gpu"
+                            )
+                        )
+                iket.range_pop()
+        else:
+            sf_words = cute.make_rmem_tensor((sf_vectors * 4,), Uint32)
             chunk = Int32(cute.arch.shuffle_sync(claimed, Int32(0)))
+            ring_position = Int32(0)
+            expert = Int32(0)
+            tile_slot = Int32(0)
+            rows = Int32(0)
+            sf_row = Int32(0)
+            data_row = Int32(0)
+            lane_landing = Int32(0)
+            fetch_rows = Int32(0)
+            fetch_landing = Int32(0)
+            fetch_won = Int32(0)
+            waits = cutlass.Boolean(False)
             if chunk < chunk_total:
                 (
                     expert,
@@ -6243,7 +6348,158 @@ class GenphaseTokenComm(KernelComponent):
                     lane,
                     pool_capacity,
                 )
-            iket.range_pop()
+            while chunk < chunk_total:
+                iket.range_push("pull.chunk")
+                for row in cutlass.range(fetch_rows, unroll=1):
+                    position = ring_position + row
+                    slot = position % Int32(depth)
+                    cute.arch.mbarrier_wait(
+                        warp_mbarriers + slot, (position // Int32(depth)) % Int32(2)
+                    )
+                    landing = Int32(cute.arch.shuffle_sync(fetch_landing, row))
+                    next_landing = Int32(
+                        cute.arch.shuffle_sync(
+                            fetch_landing,
+                            cutlass.min(row + Int32(depth - 1), Int32(31)),
+                        )
+                    )
+                    # A claim's routes sit on consecutive rows of the token pool, and
+                    # without ``pull_walk_dedup`` the warp fetches every one of them in
+                    # order; a claim whose token tile falls back to the landing slots
+                    # stores each row at its landing slot.
+                    store_row = landing
+                    row_base = store_base
+                    if cutlass.const_expr(self.fc1_token_pool):
+                        store_row = data_row + row
+                    if cutlass.const_expr(self.fc1_token_pool_capacity):
+                        in_pool = data_row >= Int32(0)
+                        store_row = cutlass.select_(in_pool, data_row + row, landing)
+                        row_base = cutlass.select_(in_pool, store_base, landing_base)
+                    if lane == Int32(0):
+                        cp_async_bulk_s2g(
+                            cute.make_ptr(
+                                self.activation_dtype,
+                                row_base + Int64(store_row) * Int64(data_row_bytes),
+                                AddressSpace.gmem,
+                                assumed_align=16,
+                            ),
+                            ring[warp_idx, slot, None].iterator,
+                            Int32(data_row_bytes),
+                        )
+                        cute.arch.cp_async_bulk_commit_group()
+                        if row + Int32(depth - 1) < fetch_rows:
+                            # Every store but this one has read its slot, including the
+                            # previous row's, whose slot the next fetch takes.
+                            cute.arch.cp_async_bulk_wait_group(1, read=True)
+                            next_slot = (position + Int32(depth - 1)) % Int32(depth)
+                            self._issue_row_fetch(
+                                staging_peer_rank_ptr_mapper,
+                                data_base,
+                                next_landing,
+                                ring[warp_idx, next_slot, None].iterator,
+                                warp_mbarriers + next_slot,
+                                data_row_bytes,
+                            )
+                ring_position = ring_position + fetch_rows
+
+                if lane == Int32(0):
+                    claimed = Int32(
+                        cute.arch.atomic_add(
+                            work_counter, Int32(1), sem="relaxed", scope="gpu"
+                        )
+                    )
+                if lane < rows:
+                    canonical_row = sf_row + lane
+                    block_row = canonical_row % Int32(self.sf_padding_block)
+                    atom_word = (
+                        (canonical_row // Int32(self.sf_padding_block))
+                        * Int32(atoms * 128)
+                        + (block_row % Int32(32)) * Int32(4)
+                        + block_row // Int32(32)
+                    )
+                    for atom in cutlass.range_constexpr(atoms):
+                        canonical_words[atom_word + Int32(atom * 128)] = sf_words[atom]
+                if lane == Int32(0):
+                    cute.arch.cp_async_bulk_wait_group(0)
+                    # The landing rows were written through the async proxy; the count
+                    # is a generic release the main kernel's TMA reads are ordered behind.
+                    sentinel_ptx.fence_proxy_async_global()
+                # Orders every lane's scale-factor stores before the first lane's release.
+                cute.arch.sync_warp()
+                if cutlass.const_expr(self.pull_walk_dedup):
+                    # The first lane, whose wait and fence above cover every row this
+                    # warp stored, releases the slots it won before any lane waits for a
+                    # slot another warp won: a won slot holds exactly this round's
+                    # claimed tag, which one release add raises to the landed tag. A
+                    # waiting lane's acquire of the landed tag then makes the first
+                    # lane's release below cover the row whoever fetched it. A warp waits
+                    # only for slots claimed before its own claim, and the claimer of
+                    # such a slot releases it before waiting for anything, so every chain
+                    # of waits ends at a warp that waits for nothing.
+                    for row in cutlass.range(fetch_rows, unroll=1):
+                        landing = Int32(cute.arch.shuffle_sync(fetch_landing, row))
+                        won_row = Int32(cute.arch.shuffle_sync(fetch_won, row))
+                        if (lane == Int32(0)) & (won_row != Int32(0)):
+                            red_async_add_release_gpu_s32(
+                                cute.make_ptr(
+                                    cutlass.Int32,
+                                    landing_state + Int64(landing) * Int64(4),
+                                    AddressSpace.gmem,
+                                ),
+                                Int32(1),
+                            )
+                    if waits:
+                        spin_wait(
+                            cute.make_ptr(
+                                Uint32,
+                                landing_state + Int64(lane_landing) * Int64(4),
+                                AddressSpace.gmem,
+                            ),
+                            lambda value: value >= landed_tag,
+                            scope="gpu",
+                        )
+                    cute.arch.sync_warp()
+                if lane == Int32(0):
+                    ready_slot = expert
+                    if cutlass.const_expr(self.pull_tile_ready):
+                        ready_slot = tile_slot
+                    red_async_add_release_gpu_s32(ready_counts + ready_slot, rows)
+                    if cutlass.const_expr(self.stamps):
+                        self.stamp_latest(
+                            device_workspace, self.stamp_expert_ready, expert
+                        )
+                chunk = Int32(cute.arch.shuffle_sync(claimed, Int32(0)))
+                if chunk < chunk_total:
+                    (
+                        expert,
+                        tile_slot,
+                        rows,
+                        sf_row,
+                        data_row,
+                        lane_landing,
+                        fetch_rows,
+                        fetch_landing,
+                        fetch_won,
+                        waits,
+                    ) = self._open_walk_claim(
+                        chunk,
+                        chunk_table,
+                        expert_table,
+                        gather_index,
+                        staging_peer_rank_ptr_mapper,
+                        sf_base,
+                        sf_words,
+                        landing_state,
+                        claimed_tag,
+                        data_base,
+                        ring,
+                        warp_idx,
+                        warp_mbarriers,
+                        ring_position,
+                        lane,
+                        pool_capacity,
+                    )
+                iket.range_pop()
 
     @cute.jit
     def _open_walk_claim(
@@ -6264,6 +6520,7 @@ class GenphaseTokenComm(KernelComponent):
         ring_position: Int32,
         lane: Int32,
         pool_capacity: Optional[Int32] = None,
+        issue_fetches: bool = True,
     ):
         """Resolve a walk claim, issue its first fetches and pick the rest of the rows this warp fetches.
 
@@ -6282,6 +6539,9 @@ class GenphaseTokenComm(KernelComponent):
         capacity; the first row returned is then the claim's first route's row
         of the pool (see "Pull dispatch"), and -1 for a tile that falls back to
         the landing slots.
+
+        Without ``issue_fetches`` the claim's first fetches are left to the
+        caller, which issues them as ring slots free up.
 
         Returns the claim's expert, its token tile among all experts' tiles in
         processing order (with ``pull_tile_ready``, else zero), its routes, its
@@ -6343,17 +6603,18 @@ class GenphaseTokenComm(KernelComponent):
                 for word in cutlass.range_constexpr(4):
                     sf_words[vector * 4 + word] = loaded[word]
         first_rows = cutlass.min(rows, Int32(depth - 1))
-        self._issue_walk_fetches(
-            staging_peer_rank_ptr_mapper,
-            data_base,
-            ring,
-            warp_idx,
-            warp_mbarriers,
-            lane_landing,
-            first_rows,
-            ring_position,
-            lane,
-        )
+        if cutlass.const_expr(issue_fetches):
+            self._issue_walk_fetches(
+                staging_peer_rank_ptr_mapper,
+                data_base,
+                ring,
+                warp_idx,
+                warp_mbarriers,
+                lane_landing,
+                first_rows,
+                ring_position,
+                lane,
+            )
         fetch_rows = rows
         fetch_landing = lane_landing
         fetch_won = Int32(1)
