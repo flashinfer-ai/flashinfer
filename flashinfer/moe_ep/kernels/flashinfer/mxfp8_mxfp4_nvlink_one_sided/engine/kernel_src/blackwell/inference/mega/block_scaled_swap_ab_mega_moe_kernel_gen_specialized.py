@@ -1654,6 +1654,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 max_ranks=self.world_size,
             ),
             stream=make_fake_stream(),
+            num_tokens=Int32(tokens),
         )
         if self.quant_kind.uses_global_scale:
             fake_arguments.update(
@@ -1757,6 +1758,9 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         shared_workspace: cute.Pointer,  # symmetric GMEM byte workspace
         peer_rank_ptr_mapper_host,
         stream: cuda.CUstream,
+        # Tokens of this launch, at most max_tokens_per_rank: the top-k reduce
+        # sums only their rows (staging gives the rows past them no route).
+        num_tokens: Int32,
         fc1_alpha: Optional[cute.Tensor] = None,  # (local_experts,)
         fc2_alpha: Optional[cute.Tensor] = None,  # (local_experts,)
         fc1_norm_const: Optional[cute.Tensor] = None,  # (local_experts,)
@@ -2284,6 +2288,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             shared_workspace,
             self._device_workspace,
             stream,
+            num_tokens,
             topk_scores=topk_scores
             if cutlass.const_expr(self._topk_reduce.weight_routes)
             else None,

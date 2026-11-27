@@ -5,7 +5,13 @@
 Peers push each route's BF16 FC2 partial into this rank's combine slot
 ``(token, topk, hidden)`` of the round's ping-pong buffer. One thread owns 16
 bytes of one token's row and sums every valid route's slot in FP32 in ascending
-top-k order with one BF16 rounding. Under the Sentinel combine the slots hold
+top-k order with one BF16 rounding. Only the launch's tokens are summed
+(``num_tokens``, a runtime argument): staging gives the rows past them no valid
+route, so no peer writes their slots, and the caller reads only the launch's
+rows of the output. A shared expert's slot is the exception (see below): its FC2
+tiles fill it for every token of the capacity, so with a shared slot every row
+of the capacity is summed, and its slots are consumed (and under the Sentinel
+combine reset) in every round. Under the Sentinel combine the slots hold
 the 0xFFFFFFFF init sentinel, which no pushed word takes: the thread issues all
 of its loads, reloads only the vectors still holding the sentinel, and resets
 the slots it consumed. Under the counter combine the main kernel's tail barrier has already
@@ -245,6 +251,7 @@ class CombineTopkReduce:
         shared_workspace: cute.Pointer,
         device_workspace: DeviceWorkspace,
         stream: cuda.CUstream,
+        num_tokens: Int32,  # rows of this launch, at most the capacity
         topk_scores: Optional[
             cute.Tensor
         ] = None,  # (capacity, topk) FP32, with weight_routes
@@ -262,9 +269,11 @@ class CombineTopkReduce:
             shared_workspace,
         )
         if cutlass.const_expr(self.weight_routes):
-            kernel = self._weighted_kernel(*args, device_workspace, topk_scores)
+            kernel = self._weighted_kernel(
+                *args, device_workspace, num_tokens, topk_scores
+            )
         else:
-            kernel = self._kernel(*args, device_workspace)
+            kernel = self._kernel(*args, device_workspace, num_tokens)
         kernel.launch(
             grid=[self.grid_ctas, 1, 1],
             block=[self.threads, 1, 1],
@@ -283,6 +292,7 @@ class CombineTopkReduce:
         local_workspace: cute.Pointer,
         shared_workspace: cute.Pointer,
         device_workspace: DeviceWorkspace,
+        num_tokens: Int32,
     ) -> None:
         self._run(
             combine_output,
@@ -292,6 +302,7 @@ class CombineTopkReduce:
             local_workspace,
             shared_workspace,
             device_workspace,
+            num_tokens,
         )
 
     @cute.kernel
@@ -304,6 +315,7 @@ class CombineTopkReduce:
         local_workspace: cute.Pointer,
         shared_workspace: cute.Pointer,
         device_workspace: DeviceWorkspace,
+        num_tokens: Int32,
         topk_scores: cute.Tensor,
     ) -> None:
         self._run(
@@ -314,6 +326,7 @@ class CombineTopkReduce:
             local_workspace,
             shared_workspace,
             device_workspace,
+            num_tokens,
             topk_scores,
         )
 
@@ -327,6 +340,7 @@ class CombineTopkReduce:
         local_workspace: cute.Pointer,
         shared_workspace: cute.Pointer,
         device_workspace: DeviceWorkspace,
+        num_tokens: Int32,
         topk_scores: Optional[cute.Tensor] = None,
     ) -> None:
         comm = self.token_comm
@@ -361,9 +375,17 @@ class CombineTopkReduce:
             if cutlass.const_expr(not self.poll_slots):
                 cute.arch.griddepcontrol_wait()
             item = block_idx * Int32(self.threads) + thread_idx
-            while item < Int32(self.workers):
+            # The shared expert fills its slot for every token of the capacity.
+            workers = Int32(self.workers)
+            if cutlass.const_expr(not self.shared_slot):
+                workers = cutlass.min(num_tokens * Int32(self.hidden_tiles), workers)
+            while item < workers:
                 self._reduce_worker(
-                    item, combine_base, reduced_output, topk_indices, topk_scores
+                    item,
+                    combine_base,
+                    reduced_output,
+                    topk_indices,
+                    topk_scores,
                 )
                 item += Int32(self.poller_ctas * self.threads)
         else:

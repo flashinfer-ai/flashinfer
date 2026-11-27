@@ -1984,11 +1984,14 @@ class BlockScaledSymmBuffer:
         shared_legs: Optional[
             Tuple[TransformedBlockScaledWeights, TransformedBlockScaledWeights]
         ] = None,
+        num_tokens: Optional[int] = None,
     ) -> None:
         """Compile on first use, then launch the fused mega kernel.
 
         ``shared_legs`` are the shared expert's (FC1, FC2) legs, which a
-        workspace with a shared expert requires.
+        workspace with a shared expert requires. ``num_tokens`` is the launch's
+        staged token count (default: the capacity); the top-k reduce sums only
+        those rows of the output.
         """
         import cutlass.cute as cute
 
@@ -2021,7 +2024,13 @@ class BlockScaledSymmBuffer:
             # A warmed workspace may bind another layer or stream in capture.
             kwargs = self._runtime_kwargs(transformed_l1, transformed_l2, shared_legs)
             if self._compiled is None:
-                self._compiled = cute.compile(self.kernel, **kwargs)
+                import cutlass
+
+                self._compiled = cute.compile(
+                    self.kernel,
+                    **kwargs,
+                    num_tokens=cutlass.Int32(self.config.max_tokens_per_rank),
+                )
             self._launch_key = key
             self._launch_kwargs = kwargs
             # Keep pointers alive until the cached bindings are replaced.
@@ -2046,7 +2055,9 @@ class BlockScaledSymmBuffer:
                 self._pre_reduced_activation_sf.masked_fill_(
                     invalid.unsqueeze(-1), sf_byte
                 )
-        self._compiled(**self._launch_kwargs)
+        if num_tokens is None:
+            num_tokens = self.config.max_tokens_per_rank
+        self._compiled(**self._launch_kwargs, num_tokens=num_tokens)
 
     def destroy(self) -> None:
         if self._destroyed:
@@ -2290,7 +2301,7 @@ def block_scaled_mega_moe(
     )
     _validate_shared_weight_legs(shared_weights, cfg, symm_buffer.device)
 
-    symm_buffer.launch(transformed_l1, transformed_l2, shared_weights)
+    symm_buffer.launch(transformed_l1, transformed_l2, shared_weights, num_tokens)
     out = symm_buffer.output_activation[:num_tokens]
     if y is None:
         if sync:
@@ -2325,7 +2336,9 @@ def block_scaled_mega_launch_thunk(
     _validate_shared_weight_legs(shared_weights, cfg, symm_buffer.device)
 
     def _thunk() -> None:
-        symm_buffer.launch(transformed_l1, transformed_l2, shared_weights)
+        symm_buffer.launch(
+            transformed_l1, transformed_l2, shared_weights, symm_buffer.staged_tokens()
+        )
 
     return _thunk
 
