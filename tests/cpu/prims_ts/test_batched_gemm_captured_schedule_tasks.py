@@ -1285,6 +1285,7 @@ def test_ldgsts_sf_relay_commits_without_prefetch_throttle():
         cfg=cfg,
         pipeline_config=_make_pipeline_configs(cfg)["smem_sfb"],
         producer_commit_prefetch_depth=_ldgsts_sfb_producer_commit_prefetch_depth(cfg),
+        num_k_tiles=8,
         name="SmemSfB",
     )
     assert res.uses_async_load_pipeline
@@ -1311,6 +1312,7 @@ def test_ldgsts_sf_relay_commits_without_prefetch_throttle():
         producer_commit_prefetch_depth=_ldgsts_sfb_producer_commit_prefetch_depth(
             two_stage_cfg
         ),
+        num_k_tiles=8,
         name="SmemSfB",
     )
     assert two_stage_res.cp_async_wait_group_depth == 0
@@ -1334,6 +1336,7 @@ def test_ldgsts_sfb_relay_commits_each_load_without_drain():
         cfg=cfg,
         pipeline_config=_make_pipeline_configs(cfg)["smem_sfb"],
         producer_commit_prefetch_depth=_ldgsts_sfb_producer_commit_prefetch_depth(cfg),
+        num_k_tiles=8,
     )
     load_sfb = create_load_sfb_task(
         cfg,
