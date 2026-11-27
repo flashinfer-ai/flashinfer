@@ -148,6 +148,27 @@
       ]
     },
     {
+      "arch": "sm_90a",
+      "closure_sha256": "f6510e09455c33daf81866250a19f1a46576d6fcfbe3c2cfcba77f568ee59c6f",
+      "entry": "run",
+      "gencode": "-gencode=arch=compute_90a,code=sm_90a",
+      "min_cuda": "12.8",
+      "name": "cake_gdp_0b1f1ac52e0fc7952612_sm_90a",
+      "nvcc_flags": [
+        "--use_fast_math"
+      ],
+      "nvcc_flags_if": [],
+      "path": "aot/cake_gdp_0b1f1ac52e0fc7952612_sm_90a.so",
+      "sha256": {
+        "csrc/cake_gdp_0b1f1ac52e0fc7952612_binding.cu": "0d80280980b3a7e3ebcfdfea0d3fbc2ff58cdfabbc760627d093a1581363755b",
+        "csrc/cake_gdp_0b1f1ac52e0fc7952612_kernel.cu": "2ef07144619b236a0201e620e6791f0274897aaf4845274ab677cf48f6c3c468"
+      },
+      "sources": [
+        "csrc/cake_gdp_0b1f1ac52e0fc7952612_kernel.cu",
+        "csrc/cake_gdp_0b1f1ac52e0fc7952612_binding.cu"
+      ]
+    },
+    {
       "arch": "sm_100a",
       "closure_sha256": "85418244fa7bf1d92b7b23efa138c19118ae21fa64605ff38b57cdb20feb897d",
       "entry": "run",
@@ -1238,6 +1259,27 @@
       "sources": [
         "csrc/cake_gdp_3425d6511e4eab4896cd_kernel.cu",
         "csrc/cake_gdp_3425d6511e4eab4896cd_binding.cu"
+      ]
+    },
+    {
+      "arch": "sm_90a",
+      "closure_sha256": "0870803ce8ea5b4d8803e22dfb368e40b2a6153b6d1c26fdf0dd455be8c280d4",
+      "entry": "run",
+      "gencode": "-gencode=arch=compute_90a,code=sm_90a",
+      "min_cuda": "12.8",
+      "name": "cake_gdp_3c2def0bd51218107043_sm_90a",
+      "nvcc_flags": [
+        "--use_fast_math"
+      ],
+      "nvcc_flags_if": [],
+      "path": "aot/cake_gdp_3c2def0bd51218107043_sm_90a.so",
+      "sha256": {
+        "csrc/cake_gdp_3c2def0bd51218107043_binding.cu": "ede78b9841aa8efcf89c832eb1ea9b5ece454ca2a8ceb171d14c6141eb496fe4",
+        "csrc/cake_gdp_3c2def0bd51218107043_kernel.cu": "7d78ec3d3a1133e5cd3837c658a5aaa47772a0dcf6e14d9f202fd2c13e5819c9"
+      },
+      "sources": [
+        "csrc/cake_gdp_3c2def0bd51218107043_kernel.cu",
+        "csrc/cake_gdp_3c2def0bd51218107043_binding.cu"
       ]
     },
     {
