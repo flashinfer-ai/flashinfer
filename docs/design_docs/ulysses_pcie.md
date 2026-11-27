@@ -24,6 +24,17 @@ Why copy engines rather than SM stores: the fused-transpose kernel behind `backe
 
 Full-group CUDA P2P is required even on the RDMA routes because every exchange's opening and closing epoch barriers read CUDA-mapped signals from all ranks.
 
+### Explicit shared-NIC plans
+
+The default requires a distinct mlx5 endpoint per rank. With
+`FLASHINFER_ULYSSES_PCIE_ALLOW_SHARED_NICS=1` on every rank, the
+`FLASHINFER_ULYSSES_PCIE_NICS` list may repeat endpoints. The decision layer
+rejects inconsistent opt-in values collectively; the other RoCE, GID, DEVX,
+P2P and NUMA requirements remain unchanged. Each rank keeps its own QP and
+registrations. Sharing an endpoint or physical adapter shares its bandwidth;
+this is not a performance guarantee.
+
+
 All routes share one translation unit, so the JIT compile/link needs the libibverbs and libmlx5 headers/libraries and the CUDA driver library (`-lcuda`) even when topology selects all-P2P; runtime verbs requirements apply only to the RDMA routes. The transport calls `ibv_query_gid_ex` (rdma-core 35.0), `ibv_reg_dmabuf_mr` and the interleaved-MKey `mlx5dv_wr_mkey_configure` / `mlx5dv_wr_set_mkey_layout_interleaved` family (rdma-core 33.0), so build against rdma-core >= 36; the reference node runs 39.0. `missing_ulysses_pcie_dependencies()` checks for the shared libraries and required headers; an older rdma-core can still surface as a JIT compile or link failure naming the missing symbol.
 
 Topology probing selects one GID index per rank and native initialization revalidates it (port active, RoCE v2, IPv4-mapped) before creating QPs. A forced backend raises collectively when no route is available.

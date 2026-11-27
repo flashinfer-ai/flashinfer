@@ -547,12 +547,29 @@ def test_explicit_pcie_route_rdma_falls_back_without_nics():
     assert "all-RDMA unavailable" in decision.reason
 
 
-def test_explicit_pcie_route_rdma_rejects_duplicate_nics():
+@pytest.mark.parametrize(
+    "allow_shared_nics, transport, reason",
+    [(False, "p2p", "distinct NIC per rank"), (True, "rdma", "all-RDMA route planned")],
+)
+def test_explicit_pcie_route_rdma_duplicate_nics(allow_shared_nics, transport, reason):
     topos = _rdma_mesh(4)
     topos[1].nic_name = topos[0].nic_name
+    for topo in topos:
+        topo.allow_shared_nics = allow_shared_nics
+    decision = decide_ulysses_backend("pcie", topos)
+    assert decision.pcie_plan.transport == transport
+    assert decision.pcie_plan.nic_names == tuple(t.nic_name for t in topos)
+    assert reason in decision.reason
+
+
+def test_shared_nics_opt_in_must_agree_across_ranks():
+    topos = _rdma_mesh(4)
+    topos[0].allow_shared_nics = True
     decision = decide_ulysses_backend("pcie", topos)
     assert decision.pcie_plan.transport == "p2p"
-    assert "distinct NIC per rank" in decision.reason
+    assert (
+        "ranks disagree on FLASHINFER_ULYSSES_PCIE_ALLOW_SHARED_NICS" in decision.reason
+    )
 
 
 def test_explicit_pcie_route_invalid_raises():

@@ -49,6 +49,7 @@ PCIE_HYBRID_WORLD_SIZE = 8
 PCIE_AUTO_RDMA_WORLD_SIZES = (4, 8)
 _PCIE_RDMA_PORT = 1
 _PCIE_GID_INDICES_ENV = "FLASHINFER_ULYSSES_PCIE_GID_INDICES"
+_PCIE_SHARED_NICS_ENV = "FLASHINFER_ULYSSES_PCIE_ALLOW_SHARED_NICS"
 
 ULYSSES_BACKENDS = ("auto", "nvlink", "pcie", "nccl")
 
@@ -86,6 +87,7 @@ class UlyssesRankTopology:
     # decision layer: a list exported on some ranks only would otherwise show
     # up as a duplicate NIC at best, or as silently divergent routing.
     nics: str = ""
+    allow_shared_nics: bool = False
     pcie_error: Optional[str] = None
     probe_error: Optional[str] = None
     # The selected rank-local GID index and the full explicit rank-ordered
@@ -298,6 +300,7 @@ def probe_ulysses_rank_topology(
     topo = UlyssesRankTopology(rank=rank)
     topo.route = os.environ.get("FLASHINFER_ULYSSES_PCIE_ROUTE", "") or "auto"
     topo.nics = os.environ.get("FLASHINFER_ULYSSES_PCIE_NICS", "")
+    topo.allow_shared_nics = os.environ.get(_PCIE_SHARED_NICS_ENV, "0") == "1"
     try:
         topo.hostname = socket.gethostname()
         if device is None:
@@ -414,6 +417,12 @@ def _rdma_route_error(
             f"ranks disagree on FLASHINFER_ULYSSES_PCIE_NICS: {sorted(nics)}; "
             "every rank must set it identically"
         )
+    sharing = {t.allow_shared_nics for t in by_rank}
+    if len(sharing) > 1:
+        return (
+            f"ranks disagree on {_PCIE_SHARED_NICS_ENV}; "
+            "every rank must set it identically"
+        )
     for t in by_rank:
         if t.pcie_error is not None:
             return f"PCIe topology probe failed on rank {t.rank}: {t.pcie_error}"
@@ -437,12 +446,13 @@ def _rdma_route_error(
     # Per-rank NIC selection is independent, so two GPUs can land on the same
     # device; only the full rank-ordered plan can detect it.
     assigned = [t.nic_name for t in by_rank]
-    if len(set(assigned)) != len(assigned):
+    if len(set(assigned)) != len(assigned) and not by_rank[0].allow_shared_nics:
         return (
             f"one mlx5 device is assigned to more than one rank ({assigned}); "
             "an RDMA route needs a distinct NIC per rank — fix "
             "FLASHINFER_ULYSSES_PCIE_NICS if set, or set it to a rank-ordered "
-            "list to override automatic routing"
+            "list to override automatic routing, or explicitly allow sharing with "
+            f"{_PCIE_SHARED_NICS_ENV}=1"
         )
     if require_numa_split:
         counts: Dict[int, int] = {}
