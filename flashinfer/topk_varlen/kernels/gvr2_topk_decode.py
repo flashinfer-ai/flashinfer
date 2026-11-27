@@ -1456,6 +1456,7 @@ class GvrMainKernel:
         page_shift: int = 0,
         pt_smem: int = 0,
         pdl: bool = False,
+        aim_cap: int = 0,
     ):
         assert nbs == 256, "SNB must stay 256"
         assert blk in (256, 512, 1024) and u in (1, 2, 4, 8)
@@ -1537,6 +1538,18 @@ class GvrMainKernel:
         self.pfd = (u if u < 4 else 4) if minb <= 2 else 0
         self.pf = self.pfd > 0
         self.natt = 1 if split else 3
+        # FlashInfer-local (top_k > 2048 only): compile-time ceiling of the
+        # sampling aim in the varlen prologue. 0 keeps upstream's SCPB / 2 and
+        # leaves the compiled kernel unchanged; the host passes a value only
+        # for top_k > 2048, where SCPB / 2 <= k pins the aim at k itself (a
+        # coin flip between a first-rung miss and a hit on every row).
+        # The aim only steers the sampling rung; acceptance stays the
+        # count-crossing test, so any value is exact.
+        self.aim_cap = int(aim_cap)
+        # (SPLIT stages the aim across the row's R CTAs into the GCAP slab.)
+        assert self.aim_cap == 0 or (
+            self.varlen and 0 < self.aim_cap <= (GCAP__main if split else self.scpb)
+        )
         # smem blob byte map: cbuf/cbuf2 alias @0,
         # ck64 @ 4*(VSTG ? 2*(SCPB+4) : SCPB+4), size (CMPB+1)*8
         self.ck_off = 4 * ((2 * (self.scpb + 4)) if self.vstg else (self.scpb + 4))
@@ -2000,8 +2013,13 @@ class GvrMainKernel:
                         if aim < amin:
                             aim = amin
                     scap_c = cutlass.Int32(SCPB)  # SCAP == SCPB for gvr_main (proven identity)
-                    if aim > (scap_c >> cutlass.Int32(1)):
-                        aim = scap_c >> cutlass.Int32(1)
+                    if cutlass.const_expr(self.aim_cap > 0):
+                        # top_k > 2048 compiles: host-chosen ceiling (see ctor)
+                        if aim > cutlass.Int32(self.aim_cap):
+                            aim = cutlass.Int32(self.aim_cap)
+                    else:
+                        if aim > (scap_c >> cutlass.Int32(1)):
+                            aim = scap_c >> cutlass.Int32(1)
                     if aim < k:
                         aim = k
                     n4w = n >> cutlass.Int32(2)
@@ -3369,6 +3387,7 @@ def get_compiled(
     page_shift: int = 0,
     pt_smem: int = 0,
     pdl: bool = False,
+    aim_cap: int = 0,
 ):
     """Compile (or fetch) the gvr_main variant for constexpr tuple
     tpl = (BLK, U, MINB, NBS, KPT, SPLIT, TSHG)                — legacy, or
@@ -3398,7 +3417,10 @@ def get_compiled(
         int(pt_smem) if paged else 0,
         bool(pdl),
         C._compile_arch_token(),
+        int(aim_cap),
     )
+    if aim_cap and len(tpl) != 10:
+        raise RuntimeError("aim_cap is a varlen-compile knob")
     if prefill and len(tpl) != 10:
         raise RuntimeError("prefill compile requires the varlen tuple")
     hit = _COMPILE_CACHE.get(key)
@@ -3430,6 +3452,7 @@ def get_compiled(
             page_shift=int(page_shift) if paged else 0,
             pt_smem=int(pt_smem) if paged else 0,
             pdl=bool(pdl),
+            aim_cap=int(aim_cap),
         )
     r0, c0 = cute.sym_int(), cute.sym_int()
     r1, c1 = cute.sym_int(), cute.sym_int()
@@ -3493,6 +3516,8 @@ def get_compiled(
             name += f"_pts{int(pt_smem)}"
     if pdl:
         name += "_pdl1"
+    if aim_cap:
+        name += f"_ac{int(aim_cap)}"
     compiled = C._persist(name, _compile_fn)
     _COMPILE_CACHE[key] = compiled
     return compiled

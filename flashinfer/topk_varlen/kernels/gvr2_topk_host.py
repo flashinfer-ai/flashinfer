@@ -914,6 +914,97 @@ def _regclus_stage_out(num_rows: int, k: int, paged: bool) -> bool:
     return bool(_REGCLUS_STAGE_OUT) and paged and (k <= 1024 or num_rows >= 16)
 
 
+# ---- top_k > 2048 (FlashInfer-local) ----------------------------------------
+# route() mirrors a dispatch tuned for k <= 2048. Above that every admitted
+# shape still selects exactly (acceptance is the count-crossing test, see
+# _largek_plan), but the upstream constants make the sampling rung a coin flip:
+# the in-kernel aim is clamped to SCPB / 2, which is <= k for k >= 4096 on every
+# engine but one, so the rung targets rank k itself, about half the rows miss
+# it, and a miss costs a second row pass (unsplit) or a single-CTA whole-row
+# narrowing (SPLIT). _largek_plan picks, per (rows, envelope, k), an engine
+# whose staging capacity covers an aim above k and passes that aim as the
+# engine's compile-time ceiling (``aim_cap`` of GvrMainKernel).
+_LARGEK_MIN = 2048  # plans below apply to k > _LARGEK_MIN only
+_LARGEK_AIM_MAX = 8192  # largest k the staging capacities (16384) leave headroom for
+
+
+def _largek_plan(b: int, n: int, k: int) -> dict:
+    """Streaming-``main`` plan of the varlen launcher for ``k > 2048``.
+
+    Pure function of the capture-stable launcher key (row count ``b``, routing
+    envelope ``n``, ``k``); never used for ``k <= 2048``. Only the ``main``
+    family is planned: its accept test is ``count(x >= T) >= k`` on the
+    histogram of the pass itself, staging overflow falls back to an exact
+    re-sweep and a failed ladder to the whole-row key-space narrowing, none of
+    which depends on k fitting a capacity, so every plan below is exact for any
+    ``k < n``. The register-resident and cluster families are not planned: the
+    cluster gates are ``k <= 1024`` / ``k <= 2048`` upstream, and the register
+    family's hint bitmap / KPT ladder (``k <= 4 * BLK``) and degenerate-row
+    capacities have only been validated for ``k <= 2048``.
+
+    Engines (B200, graph replay, K 4096 / 8192, N 16K-1M; topkv_work/cfg*.jsonl):
+
+    * SPLIT slab (BLK 1024, R CTAs per row, per-row publish slab of GCAP =
+      16384 records): ``b <= 32`` with upstream's R, and R = 2 for
+      ``33 <= b <= 74`` rows of >= 256K columns (1.1x at 256K, 1.4x at 1M over
+      one CTA per row; slower below). SPLIT has no retry: a rung miss or a slab
+      overflow sends the row to the last CTA's whole-row narrowing (0.3-1.1 ms),
+      so the aim sits 1.5 k with a 4x sample (sfac 192): both events are
+      > 4.5 sigma of the sampled rank (k <= 8192: 1.5 k <= 3/4 GCAP).
+    * unsplit BLK 1024 (one CTA per SM, SCPB 16384): ``b <= 148``, and every
+      row count for ``k > 4096``.
+    * unsplit BLK 512 (two CTAs per SM, SCPB 8192): ``b > 148`` and
+      ``k <= 4096`` (15-25% faster than BLK 1024 there, slower below 148 rows).
+      Unsplit aim 11/8 k with sfac 256 (> 4.3 sigma to a first-rung miss, which
+      costs one more row pass).
+
+    ``k > 8192`` (16384): no engine has staging headroom above k (SCPB and GCAP
+    are 16384), so the aim stays at upstream's clamp and the plan is the unsplit
+    BLK 1024 engine, whose overflow path is a per-row re-sweep instead of the
+    SPLIT path's single-CTA narrowing: exact, 2-4x slower than radix_filter;
+    ``top_k_varlen(backend="auto")`` never routes it."""
+    n4 = n >> 2
+    headroom = k <= _LARGEK_AIM_MAX
+    R = 1
+    if headroom:
+        if b <= 32:
+            R = max(min(148 // b, (n4 + 1023) // 1024), 1)
+        elif b <= 74 and n4 >= 65536:
+            R = 2
+    if R > 1:
+        blk, minb, split = 1024, 1, True
+        aim, sfac, sd_en = (3 * k) // 2, 192, 0
+    else:
+        split = False
+        if b <= 148 or k > 4096:
+            blk, minb = 1024, 1
+        else:
+            blk, minb = 512, 2
+        if headroom:
+            aim, sfac, sd_en = (11 * k) // 8, 256, 1
+        else:
+            aim, sfac, sd_en = k, 1024, 0
+    if blk == 1024:
+        per = ((n4 + R - 1) // R) >> 10
+        u = 8 if per >= 8 else (4 if per >= 4 else (2 if per >= 2 else 1))
+    else:
+        u = 8
+    kpt = 1 if k <= blk else (2 if k <= 2 * blk else (4 if k <= 4 * blk else 8))
+    # dead ABI-parity launch slots (the kernel recomputes them as constexprs)
+    scap = (8192 if split else 16384) if blk >= 1024 else 8192
+    cmp_ = 4096 if blk >= 1024 else 1024
+    return {
+        "tpl": (blk, u, minb, SNB, kpt, split),
+        "R": R,
+        "aim": aim,
+        "aim_cap": aim if headroom else 0,
+        "sfac": sfac,
+        "sd_en": sd_en,
+        "SCAP_": scap,
+        "CMP_": cmp_,
+    }
+
+
 def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page_shift=None):
     """Capture-time varlen plan + compiled launcher.  The gvr_main port is
     the universally correct fallback; specialist family tiers below.  Every
@@ -956,6 +1047,26 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
     n_route = max(n_kernel, k + 1)
     cr_shift = 0 if cr == 1 else 2
     dev = _device()
+    if k > _LARGEK_MIN:
+        # ---- top_k > 2048: streaming main only, re-planned (_largek_plan) ----
+        lp = _largek_plan(num_rows, n_route, k)
+        fn = _gate_first_call(
+            dev.get_compiled(
+                lp["tpl"] + (False, next_n, cr_shift, lp["R"]),
+                hint_free=hint_free,
+                pt_smem=pt_smem,
+                pdl=_DECODE_PDL,
+                aim_cap=lp["aim_cap"],
+                **pg,
+            )
+        )
+        pre = (n_kernel, npad, k, lp["SCAP_"], lp["CMP_"], lp["R"], 0, 0, 0, 0, 0)
+        # (aim_base, sfac, amin, sd_en, tsh_en): the aim is the plan's, so the
+        # SPLIT floor amin and the k <= 1024 TSH staging stay off
+        tail = (lp["aim"], lp["sfac"], 0, lp["sd_en"], 0)
+        lc = ("main", fn, pre, tail)
+        _VARLEN_CACHE[key] = lc
+        return lc
     # ---- route() parity, family tier 1: clustered register-resident --------
     # Admit reg_clus exactly where the free route picks it; its whole
     # admission window (n4 <= 32768) fits capture-frozen envelopes. The
@@ -2779,6 +2890,15 @@ def warmup_varlen(
     r_max = req_rows[-1]
     sms = _sm_count()
     while r <= r_max:
+        if int(top_k) > _LARGEK_MIN:
+            # top_k > 2048: the launcher plans these itself (_largek_plan)
+            lp = _largek_plan(r, max(min(n_env_c, npad_c), int(top_k) + 1), int(top_k))
+            ekey = ("main_lk", lp["tpl"], lp["R"], lp["aim_cap"])
+            if ekey not in seen_keys:
+                seen_keys.add(ekey)
+                rows_list.append(r)
+            r += nn
+            continue
         plan_free = route(
             r, max(min(n_env_c, npad_c), int(top_k) + 1), npad_c, int(top_k), sms=sms
         )

@@ -106,6 +106,9 @@ _BLACKWELL_PLUS_CCS = [100, 103, 107, 110, 120, 121]
 # serves SM110+.
 _GVR_CCS = [100, 103, 107]
 
+# top_k values the gvr_2 backend admits (see ``_gvr2_top_k_varlen_check``).
+_GVR2_TOP_KS = (512, 1024, 2048, 4096, 8192, 16384)
+
 # DKG filtered-radix backend (vendored CuTe-DSL kernel, see
 # kernels/filtered_topk_util.py). Upstream's own arch table
 # ``_LARGE_OCCUPANCY_MIN_BLOCKS_PER_MP`` covers sm_100/103/107/109. 109 is left
@@ -330,8 +333,15 @@ def _gvr2_top_k_varlen_check(
     # follow-up (run_varlen raises on any other dtype).
     if logits.dtype != torch.float32:
         return False
-    # Validated K domain (matches the upstream dispatch tuning + dsa.py gate).
-    if top_k not in (512, 1024, 2048):
+    # Validated K domain: {512, 1024, 2048} is the upstream dispatch tuning (and
+    # the dsa.py gate), served in every mode. {4096, 8192, 16384} is the
+    # FlashInfer-local large-K plan of the gvr_2 host (``_largek_plan``:
+    # streaming engines only, exact for any k), validated in decode mode,
+    # hinted or not and with paged output; the windowed (prefill) engines keep
+    # the upstream domain.
+    if top_k not in _GVR2_TOP_KS:
+        return False
+    if top_k > 2048 and row_starts is not None:
         return False
     if row_starts is None and compress_ratio not in (1, 4):
         return False  # a decode-mode value; in windowed mode the body refuses any value
@@ -467,8 +477,16 @@ def _top_k_varlen_heuristic(
     gvr2_tiny_loss = all_short or (
         (not hinted) and top_k >= 2048 and n_cols <= 4096 and batch == 1
     )
+    # top_k > 2048: gvr_2 serves these through its large-K streaming plan
+    # (decode mode). Measured on B200 against radix_filter and radix (CUDA-graph
+    # replay, B 1..8192, N 8K..1M, uniform / mixed / causal lengths, hint-free):
+    # K 4096 and 8192 win from N >= 4 K on (1.0-1.5x at 4 K, 2-3.4x from 64K
+    # up, growing with B) and lose or tie below it (0.4-1.0x at 2-3 K); K 16384
+    # leaves the gvr_2 engines no staging headroom above k and loses 2-4x.
+    # Those cells keep the radix order below, with gvr_2 as the last resort.
+    gvr2_large_k_loss = top_k > 2048 and (top_k > 8192 or n_cols < 4 * top_k)
 
-    order = [] if gvr2_tiny_loss else ["gvr_2"]
+    order = [] if (gvr2_tiny_loss or gvr2_large_k_loss) else ["gvr_2"]
     if fp32:
         # radix_filter beats gvr in every measured fp32 cell (1.2-3x)
         if rf_first:
@@ -493,6 +511,8 @@ def _top_k_varlen_heuristic(
         order = ["radix_filter", "gvr_2"] + [
             b for b in order if b not in ("radix_filter", "gvr_2")
         ]
+    elif gvr2_large_k_loss:
+        order.append("gvr_2")
     return [b for b in order if b in suitable_backends]
 
 
@@ -1844,7 +1864,10 @@ def top_k_varlen(
                               multiple of 4 elements (for a single row, the
                               width), 16-byte-aligned base, non-overlapping
                               rows (a row stride wider than ``num_cols`` is
-                              fine); ``top_k`` in {512, 1024, 2048};
+                              fine); ``top_k`` in {512, 1024, 2048}, and in
+                              decode mode also {4096, 8192, 16384} (streaming
+                              engines; ``auto`` picks them for 4096 / 8192
+                              from ``num_cols >= 4 * top_k``);
                               ``compress_ratio`` 1 or 4; ``pre_idx`` optional,
                               affecting only the speed; ``load_balance``
                               ignored; padded value slots hold
