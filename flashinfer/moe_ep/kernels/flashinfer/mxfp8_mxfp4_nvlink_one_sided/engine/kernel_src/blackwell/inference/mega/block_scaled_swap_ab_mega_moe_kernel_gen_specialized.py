@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Generation-phase MegaMoE kernel composition for Blackwell.
+"""Generation-phase MegaMoE kernel composition for Blackwell and Rubin.
 
 Specialised for few tokens per rank and large expert parallelism. The narrowing
 buys a short communication path: ``GenphaseTokenComm`` is a separate launch that
@@ -139,6 +139,12 @@ slots, and under the in-kernel reduce the FC2 epilogue multiplies each route's
 FP32 accumulator by the weight its routing record carries before rounding the
 partial to BF16. The communication carries the routing weights to the target
 ranks either way, so every protocol runs unchanged.
+
+The ``architecture`` field selects Blackwell (``sm_100``, which SM103 also
+runs) or Rubin (``sm_107``). Only the mainloop's MMA and the weight operand's
+SMEM image differ between them (``BlockScaledSwapAbFc12MainloopGenSpecialized``),
+and the SMEM and TMEM budgets follow the architecture's capacities; the
+communication, scheduling and epilogue are the same code on both.
 """
 
 import dataclasses
@@ -316,6 +322,9 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
 
     cluster_shape_mn: ClassVar[Tuple[int, int]] = (4, 1)
     mma_k_mode: ClassVar[str] = "1x"
+    # Block-scaled instruction K of each architecture: Blackwell's native K32
+    # (``1x``) and Rubin's K64 (``2x``, two scale factors per row per MMA).
+    mma_k_modes: ClassVar[dict[str, str]] = {"sm_100": "1x", "sm_107": "2x"}
     a_major_mode: ClassVar[OperandMajorMode] = OperandMajorMode.K
     b_major_mode: ClassVar[OperandMajorMode] = OperandMajorMode.K
 
@@ -393,8 +402,13 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
         self._validate_desc_inputs(problem_desc, impl_desc)
         self.cluster_shape_mn = tuple(impl_desc.get("cluster_shape_mn", (4, 1)))
-        self.architecture = "sm_100"
-        self.mma_k_mode = "1x"
+        self.architecture = impl_desc.get("architecture", "sm_100")
+        if self.architecture not in self.mma_k_modes:
+            raise ValueError(
+                f"Unsupported GenPhase architecture {self.architecture!r}; expected one of "
+                f"{sorted(self.mma_k_modes)}."
+            )
+        self.mma_k_mode = self.mma_k_modes[self.architecture]
 
         for field_name, fixed_value, supplied_value in (
             (
@@ -590,8 +604,6 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             )
 
         self.occupancy = 1
-        if impl_desc.get("architecture", "sm_100") != "sm_100":
-            raise ValueError(f"Unsupported GenPhase architecture {self.architecture}.")
         if (
             self.quant_kind not in (QuantKind.mxfp8_e4m3, QuantKind.mxfp4_mxfp8)
             or (self.mma_tiler_mnk, self.cluster_shape_mn)
@@ -606,7 +618,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             or self.schedule_mode != "grouped"
         ):
             raise ValueError(
-                "Blackwell GenPhase requires MXFP8 E4M3 or MXFP4 weights x MXFP8, N64/N128 at CGA2/CGA4 or "
+                "GenPhase requires MXFP8 E4M3 or MXFP4 weights x MXFP8, N64/N128 at CGA2/CGA4 or "
                 "N192/N240 at CGA2 and grouped scheduling."
             )
         # In-kernel top-k reduce: every FC2 push adds its partial into the source
@@ -873,6 +885,10 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             raise ValueError(
                 "A shared expert needs MXFP4 x MXFP8 weights, two-CTA MMAs and cluster (2, 1)."
             )
+        if self.architecture != "sm_100":
+            # Its E4M3 weights fill the A stages that Blackwell's unpacked E2M1
+            # weights fill; Rubin's packed E2M1 stages hold half those bytes.
+            raise ValueError("A shared expert runs on Blackwell (sm_100) only.")
         if self.shared_bf16_rounding and self.reduce_topk_in_kernel:
             raise ValueError(
                 "shared_bf16_rounding rounds the routes' sum before the shared output joins it, which the in-kernel "
@@ -1059,17 +1075,18 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         expected_instruction_m = 256 if self.use_2cta_instrs else 128
         if instruction_m != expected_instruction_m:
             raise ValueError(
-                f"{'2CTA' if self.use_2cta_instrs else '1CTA'} Blackwell MMA requires "
+                f"{'2CTA' if self.use_2cta_instrs else '1CTA'} {self.architecture} MMA requires "
                 f"instruction M={expected_instruction_m}, got {instruction_m}."
             )
         expected_instruction_k = self.quant_kind.instruction_k(self.mma_k_mode)
         if instruction_k != expected_instruction_k:
             raise ValueError(
-                f"{self.quant_kind} requires Blackwell 1x instruction K={expected_instruction_k}, got {instruction_k}."
+                f"{self.quant_kind} requires {self.architecture} {self.mma_k_mode} instruction "
+                f"K={expected_instruction_k}, got {instruction_k}."
             )
         if (instruction_m, instruction_n) != (mma_m, mma_n):
             raise NotImplementedError(
-                "Blackwell Genphase MegaMoE does not implement M/N instruction repetition."
+                "Genphase MegaMoE does not implement M/N instruction repetition."
             )
         # The additional decode geometry is deliberately bounded to the
         # MXFP8 and mixed-FP4 paths with two-CTA MMA and two, four or eight gather warps.

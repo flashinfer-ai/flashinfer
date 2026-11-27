@@ -1362,6 +1362,8 @@ class BlockScaledSymmBuffer:
     """
 
     _architecture: str
+    # The architecture's block-scaled instruction K mode ("1x" or "2x").
+    _mma_k_mode: str
 
     @staticmethod
     def _require_device() -> None:
@@ -1739,7 +1741,7 @@ class BlockScaledSymmBuffer:
             "architecture": cls._architecture,
             "mma_instruction_mnk": (tiler[0], tiler[1], cfg.instruction_k),
             "mma_tiler_mnk": tiler,
-            "mma_k_mode": "1x",
+            "mma_k_mode": cls._mma_k_mode,
             "cluster_shape_mn": tuple(cfg.cluster_shape_mn),
             "use_2cta_instrs": tiler[0] == 256,
             "schedule_policy": tuple(cfg.schedule_policy),

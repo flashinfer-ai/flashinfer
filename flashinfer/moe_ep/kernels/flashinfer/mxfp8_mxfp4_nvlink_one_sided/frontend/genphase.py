@@ -1,9 +1,11 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Explicit Blackwell GenPhase frontend over its independently owned source fork.
+"""GenPhase frontend for Blackwell (SM100/103) and Rubin (SM107) over one engine.
 
-The prototype selects native Blackwell MMA and a 512-column TMEM plan.
-It does not import the Rubin frontend or source package.
+Each architecture has its own config and workspace class: Blackwell builds the
+engine with K32 block-scaled MMAs and its 512-column TMEM plan, Rubin with K64
+MMAs on packed E2M1 weights and its own capacities. It does not import
+FlashInfer's own Rubin MegaMoE frontend or sources.
 """
 
 from __future__ import annotations
@@ -78,6 +80,28 @@ class Sm100GenphaseMoeConfig(BlockScaledMoeConfig):
                 "Blackwell GenPhase requires MXFP8 E4M3 or MXFP4 x MXFP8, tile "
                 "(256, 64 or 128, 128) at cluster (2, 1) or (4, 1) and grouped "
                 "scheduling."
+            )
+
+
+@dataclasses.dataclass(frozen=True)
+class Sm107GenphaseMoeConfig(Sm100GenphaseMoeConfig):
+    """The same GenPhase configuration on Rubin (SM107): K64 block-scaled MMAs.
+
+    Every field, default and tiling rule is Blackwell's. The shared expert runs
+    on Blackwell only: its E4M3 weights fill the A stages that Blackwell's
+    unpacked E2M1 weights fill, and Rubin's packed E2M1 stages hold half those
+    bytes.
+    """
+
+    @property
+    def instruction_k(self) -> int:
+        return 64
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.shared_expert:
+            raise ValueError(
+                "Rubin GenPhase has no shared expert; it runs on Blackwell only."
             )
 
 
@@ -402,6 +426,7 @@ class Sm100GenphaseSymmBuffer(BlockScaledSymmBuffer):
     # SM100 and SM103 have the same block-scaled atom and TMEM capacity.
     # The compiler target below remains native to the actual device.
     _architecture = "sm_100"
+    _mma_k_mode = "1x"
 
     @staticmethod
     def _require_device() -> None:
@@ -416,7 +441,7 @@ class Sm100GenphaseSymmBuffer(BlockScaledSymmBuffer):
         configured = os.environ.get("CUTE_DSL_ARCH")
         if configured not in (None, target, target.removesuffix("a")):
             raise RuntimeError(
-                f"Blackwell GenPhase requires CUTE_DSL_ARCH={target}; got {configured!r}."
+                f"GenPhase requires CUTE_DSL_ARCH={target}; got {configured!r}."
             )
         os.environ["CUTE_DSL_ARCH"] = target
         from flashinfer.cute_dsl.availability import _dsl_captured_arch
@@ -460,6 +485,35 @@ class Sm100GenphaseSymmBuffer(BlockScaledSymmBuffer):
         self._allocate_kernel_workspace(kernel)
 
 
+class Sm107GenphaseSymmBuffer(Sm100GenphaseSymmBuffer):
+    """Rubin workspace of the same engine; staging and launch are Blackwell's."""
+
+    config: Sm107GenphaseMoeConfig
+
+    _architecture = "sm_107"
+    _mma_k_mode = "2x"
+
+    @staticmethod
+    def _require_device() -> None:
+        cc = torch.cuda.get_device_capability()
+        if cc != (10, 7):
+            raise RuntimeError(f"Rubin GenPhase requires SM107; got {cc}.")
+
+    def __init__(self, config: Sm107GenphaseMoeConfig, process_group=None) -> None:
+        if not isinstance(config, Sm107GenphaseMoeConfig):
+            raise TypeError("Rubin GenPhase requires Sm107GenphaseMoeConfig.")
+        super().__init__(config, process_group)
+
+
+def genphase_symm_buffer_type(
+    config: Sm100GenphaseMoeConfig,
+) -> type[Sm100GenphaseSymmBuffer]:
+    """The workspace class of ``config``'s architecture."""
+    if isinstance(config, Sm107GenphaseMoeConfig):
+        return Sm107GenphaseSymmBuffer
+    return Sm100GenphaseSymmBuffer
+
+
 def validate_genphase_weights(transformed, config, device: torch.device) -> None:
     """Validate external GenPhase weights without allocating a workspace.
 
@@ -500,6 +554,9 @@ __all__ = [
     "concatenate_genphase_weights",
     "Sm100GenphaseMoeConfig",
     "Sm100GenphaseSymmBuffer",
+    "Sm107GenphaseMoeConfig",
+    "Sm107GenphaseSymmBuffer",
+    "genphase_symm_buffer_type",
     "preprocess_genphase_weights",
     "preprocess_genphase_prequantized_weights",
     "validate_genphase_weights",

@@ -1,23 +1,30 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Blackwell generation-phase block-scaled swap-AB FC12 mainloop.
+"""Generation-phase block-scaled swap-AB FC12 mainloop for Blackwell and Rubin.
 
 FC1 gathers tokens from the dense received plane through Gather4, or, under the
 pull dispatch into the token pool (``fc1_token_pool``), loads them from their
 expert-major pool rows with tiled TMA as FC2 loads its tokens; a pool with a
-capacity holds only the token tiles within it, and the rest gather. Blackwell
-issues K32 MMAs whose instruction N follows each token tile's valid tokens, and
-the two MMA CTAs split that row window evenly in both FC1 and FC2 token loads.
-The 512-column TMEM plan has seven disjoint accumulator stages at N64, three at
-N128 and two at N192 and N240. Communication readiness and per-expert
-scale-factor gates follow the ported generation-phase protocol.
+capacity holds only the token tiles within it, and the rest gather. The MMAs'
+instruction N follows each token tile's valid tokens, and the two MMA CTAs split
+that row window evenly in both FC1 and FC2 token loads. Communication readiness
+and per-expert scale-factor gates follow the ported generation-phase protocol.
 
-A shared expert (``shared_expert_marker``) is a third weight stream through the
-same stages: MXFP8 E4M3 weights fill the A stages the unpacked E2M1 weights
-fill, so a shared tile differs only in its TMA descriptors, the A format of its
-instruction descriptor and the A bytes its stages expect. Its FC1 tokens are the
-rank's own staged input, loaded by tiled TMA, and its scale factors sit in
-pool rows past the routed ones.
+The architecture (``architecture``) sets the MMA and the weight operand's SMEM
+image. Blackwell (``sm_100``) issues K32 MMAs, one scale factor per row each, on
+E2M1 weights that the TMA unpacks to one byte per element; its 512-column TMEM
+plan has seven disjoint accumulator stages at N64, three at N128 and two at N192
+and N240. Rubin (``sm_107``) issues K64 MMAs, two scale factors per row each, on
+E2M1 weights packed two per byte as they are stored, and its SMEM and TMEM plans
+follow its larger capacities (576 TMEM columns: eight stages at N64, four at
+N128).
+
+A shared expert (``shared_expert_marker``, Blackwell only) is a third weight
+stream through the same stages: MXFP8 E4M3 weights fill the A stages the
+unpacked E2M1 weights fill, so a shared tile differs only in its TMA
+descriptors, the A format of its instruction descriptor and the A bytes its
+stages expect. Its FC1 tokens are the rank's own staged input, loaded by tiled
+TMA, and its scale factors sit in pool rows past the routed ones.
 """
 
 import dataclasses
@@ -82,7 +89,7 @@ def _as_int32(value: int) -> int:
 
 
 class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
-    """Own all Blackwell load, MMA, pipeline, SMEM, and TMEM mainloop state."""
+    """Own all load, MMA, pipeline, SMEM, and TMEM mainloop state."""
 
     ab_pipeline_mbarriers_region: ClassVar[str] = (
         "blackwell.genphase_fc12.mainloop.ab_pipeline_mbarriers"
@@ -134,8 +141,10 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
     # default is (2, 1)); the mainloop accepts (2, 1) and (4, 1), and cluster N
     # stays 1 under swap-AB.
     cluster_shape_mn: ClassVar[Tuple[int, int]] = (4, 1)
-    # Blackwell uses its native 1x block-scaled instruction K.
+    # Blackwell's native 1x block-scaled instruction K; a Rubin mainloop takes
+    # the 2x one (``mma_k_modes``).
     mma_k_mode: ClassVar[str] = "1x"
+    mma_k_modes: ClassVar[dict[str, str]] = {"sm_100": "1x", "sm_107": "2x"}
     # Both operands are K-major: an fp4 TCGen05 operand has no other option, and
     # nothing in this kernel wants a different major mode for the wider dtypes.
     a_major_mode: ClassVar[OperandMajorMode] = OperandMajorMode.K
@@ -225,8 +234,13 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             "num_accumulator_consumer_warps_per_cta"
         ]
 
-        self.architecture = "sm_100"
-        self.mma_k_mode = "1x"
+        self.architecture = impl_desc.get("architecture", "sm_100")
+        if self.architecture not in self.mma_k_modes:
+            raise ValueError(
+                f"Unsupported GenPhase architecture {self.architecture!r}; expected one of "
+                f"{sorted(self.mma_k_modes)}."
+            )
+        self.mma_k_mode = self.mma_k_modes[self.architecture]
         self.mma_cta_count = 2 if self.use_2cta_instrs else 1
         self.instruction_k = self.mma_instruction_mnk[2]
         self.num_mma_instructions_per_ab_stage = (
@@ -259,11 +273,11 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             != tmem_plan.accumulator_stage_columns
         ):
             raise ValueError(
-                "Blackwell Genphase MegaMoE does not support overlapping accumulator stages."
+                "Genphase MegaMoE does not support overlapping accumulator stages."
             )
         if tmem_plan.accumulator_pipeline_stages != tmem_plan.accumulator_stage_count:
             raise ValueError(
-                "Blackwell Genphase MegaMoE requires one pipeline stage per disjoint accumulator stage."
+                "Genphase MegaMoE requires one pipeline stage per disjoint accumulator stage."
             )
         self.num_accumulator_tmem_cols = tmem_plan.accumulator_columns
         self.accumulator_shape = (
@@ -517,69 +531,79 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         The instruction descriptor follows the PTX ISA layout for
         ``kind::mxf8f6f4``: A and B formats at bits 7 and 10, the scale format at
         bit 23, M >> 7 at bit 27 and N >> 3 at bit 17, which ``_instruction_n``
-        supplies per tile. Both operands are K-major, so their major bits stay
-        zero. The scale-factor data IDs (bits 29 and 4) select the byte of the
-        32-bit scale-factor column, one per MMA K block.
+        supplies per tile; Rubin's doubled instruction K sets bit 31. Both operands
+        are K-major, so their major bits stay zero. An AB stage carries four
+        32-element scale-factor blocks per row, one byte each of a 32-bit TMEM
+        column; an MMA reads ``sf_blocks_per_mma`` of them (one on Blackwell, two
+        on Rubin) from the byte its scale-factor data IDs (bits 29 and 4) select.
 
-        Both SMEM descriptors are K-major with a 128-byte swizzle: one B or A row
-        is one 128-byte swizzle atom (checked in ``_plan_gather_geometry``), eight
-        rows are 1024 bytes apart (the stride byte offset), the leading byte
-        offset is the unused 16 bytes CuTe also encodes, and the layout type and
-        descriptor version sit in the high bits. The start address field holds
-        the byte address >> 4, so one MMA K block advances it by
-        ``instruction_k`` one-byte containers.
+        Both SMEM descriptors are K-major, one row per swizzle atom: a B row is
+        one 128-byte atom (checked in ``_plan_gather_geometry``), and an A row is
+        128 bytes of one-byte containers on Blackwell and 64 bytes of packed E2M1
+        on Rubin, which the SMEM plan swizzles at 64 bytes. Eight rows are one
+        swizzle repeat apart (the stride byte offset), the leading byte offset is
+        the unused 16 bytes CuTe also encodes, and the layout type and descriptor
+        version sit in the high bits. The start address field holds the byte
+        address >> 4, so one MMA advances it by its K extent's bytes.
         """
         if self.mma_instruction_mnk[0] != 256 or self.mma_cta_count != 2:
             raise ValueError(
                 "Runtime instruction N is implemented for the two-CTA M256 MMA only."
             )
-        if self.mma_tiler_mnk[2] // self.instruction_k != 4:
+        if self.mma_tiler_mnk[2] // self.sf_vec_size != 4:
             raise ValueError(
-                "Runtime instruction N expects four MMA K blocks, one scale-factor byte each, per AB stage."
+                "Runtime instruction N expects four scale-factor blocks, one byte each, per AB stage."
             )
         if self.cta_tile_n % 16 != 0:
             raise ValueError(
                 f"Runtime instruction N needs a tile N that is a multiple of 16, got {self.cta_tile_n}."
             )
-        self.umma_instruction_descriptor_base = (
+        self.sf_blocks_per_mma = self.instruction_k // self.sf_vec_size
+        instruction_descriptor_base = (
             (self.quant_kind.weight_format_code << 7)
             | (self.quant_kind.activation_format_code << 10)
             | (self.quant_kind.scale_format_code << 23)
             | ((self.mma_instruction_mnk[0] >> 7) << 27)
         )
-        self.umma_kmajor_sw128_descriptor_bits = (
-            (2 << 61) | (1 << 46) | ((1024 >> 4) << 32) | ((16 >> 4) << 16)
-        )
-        a_container_bytes = (
-            int(
-                tcgen05_smem_alloc_type(
-                    self.a_dtype, self.b_dtype, self.architecture
-                ).width
-            )
-            // 8
-        )
-        b_container_bytes = (
-            int(
-                tcgen05_smem_alloc_type(
-                    self.b_dtype, self.a_dtype, self.architecture
-                ).width
-            )
-            // 8
-        )
-        if a_container_bytes != 1 or b_container_bytes != 1:
+        if self.mma_k_mode == "2x":
+            instruction_descriptor_base |= 1 << 31
+        self.umma_instruction_descriptor_base = _as_int32(instruction_descriptor_base)
+        a_bits = int(self.a_smem_alloc_dtype.width)
+        b_bits = int(self.b_smem_alloc_dtype.width)
+        if (
+            b_bits != 8
+            or a_bits not in (4, 8)
+            or (a_bits == 4) != (self.mma_k_mode == "2x")
+        ):
             raise ValueError(
-                "Runtime instruction N expects one-byte A and B SMEM containers."
+                "Runtime instruction N expects one-byte B containers and one-byte A containers, "
+                "or packed E2M1 A on Rubin."
             )
-        self.umma_k_block_descriptor_step = self.instruction_k * a_container_bytes >> 4
-        self.a_stage_descriptor_step = (
-            self.cta_tile_m * self.mma_tiler_mnk[2] * a_container_bytes
-        ) >> 4
+        a_row_bytes = self.mma_tiler_mnk[2] * a_bits // 8
+        b_row_bytes = self.mma_tiler_mnk[2] * b_bits // 8
+        self.umma_a_descriptor_bits = self._kmajor_descriptor_bits(a_row_bytes)
+        self.umma_b_descriptor_bits = self._kmajor_descriptor_bits(b_row_bytes)
+        self.a_mma_descriptor_step = (self.instruction_k * a_bits // 8) >> 4
+        self.b_mma_descriptor_step = (self.instruction_k * b_bits // 8) >> 4
+        self.a_stage_descriptor_step = (self.cta_tile_m * a_row_bytes) >> 4
         self.b_stage_descriptor_step = (
-            self.cta_tile_n
-            // self.mma_cta_count
-            * self.mma_tiler_mnk[2]
-            * b_container_bytes
+            self.cta_tile_n // self.mma_cta_count * b_row_bytes
         ) >> 4
+
+    @staticmethod
+    def _kmajor_descriptor_bits(row_bytes: int) -> int:
+        """Static fields of a K-major UMMA SMEM descriptor whose rows are one swizzle atom of ``row_bytes``."""
+        layout_types = {128: 2, 64: 4, 32: 6}
+        if row_bytes not in layout_types:
+            raise ValueError(f"No K-major swizzle atom of {row_bytes} bytes.")
+        bits = (
+            (layout_types[row_bytes] << 61)
+            | (1 << 46)
+            | ((8 * row_bytes >> 4) << 32)
+            | ((16 >> 4) << 16)
+        )
+        # As a signed 64-bit integer: the 64-byte layout type sets bit 63.
+        return bits - (1 << 64) if bits >= (1 << 63) else bits
 
     @cute.jit
     def _instruction_n(self, work_tile) -> Int32:
@@ -600,35 +624,39 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         sfb_tmem: Int32,
         accumulate_first,
     ) -> None:
-        """Issue one AB stage's four K-block MMAs at the instruction N ``instruction_descriptor`` encodes.
+        """Issue one AB stage's MMAs at the instruction N ``instruction_descriptor`` encodes.
 
-        K block ``k`` reads scale-factor byte ``k`` of each row's 32-bit column:
-        its data ID goes into the descriptor and into the top two bits of both
+        Four K32 MMAs on Blackwell, two K64 MMAs on Rubin. MMA ``m`` starts at
+        scale-factor byte ``m * sf_blocks_per_mma`` of each row's 32-bit column:
+        that data ID goes into the descriptor and into the top two bits of both
         scale-factor TMEM addresses.
         """
         with cute.arch.elect_one():
             for k_block in cutlass.range_constexpr(
                 self.num_mma_instructions_per_ab_stage
             ):
-                scale_address_offset = Int32(_as_int32(k_block << 30))
+                sf_id = k_block * self.sf_blocks_per_mma
+                scale_address_offset = Int32(_as_int32(sf_id << 30))
                 accumulate = Int32(1)
                 if cutlass.const_expr(k_block == 0):
                     accumulate = Int32(accumulate_first)
                 umma_mxf8f6f4_2cta(
                     accumulator_tmem,
-                    a_descriptor + Int64(k_block * self.umma_k_block_descriptor_step),
-                    b_descriptor + Int64(k_block * self.umma_k_block_descriptor_step),
-                    instruction_descriptor | Int32((k_block << 29) | (k_block << 4)),
+                    a_descriptor + Int64(k_block * self.a_mma_descriptor_step),
+                    b_descriptor + Int64(k_block * self.b_mma_descriptor_step),
+                    instruction_descriptor | Int32((sf_id << 29) | (sf_id << 4)),
                     sfa_tmem + scale_address_offset,
                     sfb_tmem + scale_address_offset,
                     accumulate,
                 )
 
     @cute.jit
-    def _smem_descriptor_base(self, smem_tensor: cute.Tensor) -> Int64:
-        """K-major 128-byte-swizzle UMMA descriptor of stage 0's first K block of ``smem_tensor``."""
+    def _smem_descriptor_base(
+        self, smem_tensor: cute.Tensor, descriptor_bits: int
+    ) -> Int64:
+        """K-major UMMA descriptor (static fields ``descriptor_bits``) of stage 0's first K block of ``smem_tensor``."""
         start_address = (smem_tensor.iterator.toint() >> Int32(4)) & Int32(0x3FFF)
-        return Int64(self.umma_kmajor_sw128_descriptor_bits) + Int64(start_address)
+        return Int64(descriptor_bits) + Int64(start_address)
 
     @cute.jit
     def _runtime_n_tile_operands(
@@ -745,17 +773,18 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         expected_instruction_k = self.quant_kind.instruction_k(self.mma_k_mode)
         if self.instruction_k != expected_instruction_k:
             raise ValueError(
-                f"{self.quant_kind} requires Blackwell 1x instruction K={expected_instruction_k}, got {self.instruction_k}."
+                f"{self.quant_kind} requires {self.architecture} {self.mma_k_mode} instruction "
+                f"K={expected_instruction_k}, got {self.instruction_k}."
             )
         expected_instruction_m = 256 if self.use_2cta_instrs else 128
         if self.mma_instruction_mnk[0] != expected_instruction_m:
             raise ValueError(
-                f"{self.mma_cta_count}-CTA Blackwell MMA requires instruction M={expected_instruction_m}, "
+                f"{self.mma_cta_count}-CTA {self.architecture} MMA requires instruction M={expected_instruction_m}, "
                 f"got {self.mma_instruction_mnk[0]}."
             )
         if self.mma_instruction_mnk[:2] != self.mma_tiler_mnk[:2]:
             raise NotImplementedError(
-                "Blackwell Genphase MegaMoE does not implement M/N instruction repetition."
+                "Genphase MegaMoE does not implement M/N instruction repetition."
             )
         # The additional decode geometry is deliberately bounded to the
         # MXFP8 and mixed-FP4 paths with two-CTA MMA and two, four or eight gather warps.
@@ -777,7 +806,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                 )
         if self.mma_tiler_mnk[1] not in (64, 128, 192, 240, 256):
             raise ValueError(
-                "Blackwell Genphase MegaMoE supports tile N in (64, 128, 192, 240, 256)."
+                "Genphase MegaMoE supports tile N in (64, 128, 192, 240, 256)."
             )
         if self.mma_tiler_mnk[2] % self.instruction_k != 0:
             raise ValueError("mma_tiler K must be divisible by instruction K.")
@@ -794,7 +823,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                 raise ValueError("intermediate_gateup_size must be even.")
 
     def register_smem_regions(self, smem_workspace: SmemWorkspace) -> None:
-        """Register the selected Blackwell mainloop SMEM plan."""
+        """Register the selected mainloop SMEM plan."""
         # Under the shared plan this one array serves all four operands. Under the
         # split plan it becomes the weight side's and the token side gets its own,
         # because the two depths no longer index the same stage.
@@ -848,7 +877,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             or independent_sfb_region.nbytes != stage_one_regions[3].nbytes
         ):
             raise ValueError(
-                "The Blackwell independent SFB plan does not match the primary MMA SFB operand."
+                "The independent SFB plan does not match the primary MMA SFB operand."
             )
 
         def packed_bytes(region, dtype) -> int:
@@ -960,14 +989,25 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             )
         )
 
+    def _blockscaled_mma_factory(self, instruction_mnk: Tuple[int, int, int]):
+        """The architecture's block-scaled tiled-MMA factory and its instruction shape argument.
+
+        Blackwell's factory takes (M, N) and fixes K at 32; Rubin's takes
+        (M, N, K) with K 64.
+        """
+        if self.architecture == "sm_107":
+            import cutlass.utils.rubin_helpers as sm107_utils
+
+            return sm107_utils.make_blockscaled_trivial_tiled_mma, instruction_mnk
+        return sm100_utils.make_blockscaled_trivial_tiled_mma, instruction_mnk[:2]
+
     def make_tiled_mma(self) -> cute.TiledMma:
-        """Create a context-local SM100/103 block-scaled MMA object."""
+        """Create a context-local block-scaled MMA object of the mainloop's architecture."""
         cta_group = (
             tcgen05.CtaGroup.TWO if self.use_2cta_instrs else tcgen05.CtaGroup.ONE
         )
-        helper = sm100_utils
-        shape = self.mma_instruction_mnk[:2]
-        return helper.make_blockscaled_trivial_tiled_mma(
+        make_tiled_mma, shape = self._blockscaled_mma_factory(self.mma_instruction_mnk)
+        return make_tiled_mma(
             self.a_dtype,
             self.b_dtype,
             self.a_major_mode,
@@ -979,7 +1019,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         )
 
     def materialize_codegen_members(self) -> None:
-        """Materialize IR-backed Blackwell MMA and layout objects."""
+        """Materialize IR-backed MMA and layout objects."""
         common_mma_arguments = (
             self.a_dtype,
             self.b_dtype,
@@ -989,9 +1029,10 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             self.sf_vec_size,
         )
         self.tiled_mma = self.make_tiled_mma()
-        helper = sm100_utils
-        shape = self.sfb_instruction_shape_mnk[:2]
-        self.tiled_mma_sfb = helper.make_blockscaled_trivial_tiled_mma(
+        make_tiled_mma, shape = self._blockscaled_mma_factory(
+            self.sfb_instruction_shape_mnk
+        )
+        self.tiled_mma_sfb = make_tiled_mma(
             *common_mma_arguments, tcgen05.CtaGroup.ONE, shape
         )
         self.cluster_layout_vmnk = cute.tiled_divide(
@@ -1357,7 +1398,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         hidden_size,
         intermediate_gateup_size,
     ) -> None:
-        """Root device-side Blackwell SMEM tensors and CTA coordinates."""
+        """Root device-side SMEM tensors and CTA coordinates."""
         self.a_smem_tensor = smem_workspace.tensor(self.a_smem_tensor_region, smem_base)
         if cutlass.const_expr(self.shared_expert_marker is not None):
             # The A stages typed as the shared expert's E4M3 weights, for its TMA loads.
@@ -1524,7 +1565,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         *,
         allocator_warp_id: int,
     ):
-        """Bind the SM100/103 TMEM allocator to finalized SMEM regions."""
+        """Bind the TMEM allocator to finalized SMEM regions."""
         allocation_barrier = pipeline.NamedBarrier(
             barrier_id=self.tmem_allocation_barrier_id,
             num_threads=32 * (1 + self.num_accumulator_consumer_warps_per_cta),
@@ -3818,13 +3859,17 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         acc_pipeline: pipeline.PipelineAsync,
         sched_consumer: SchedulerConsumer,
     ) -> None:
-        """Issue the native Blackwell MMAs of every work tile, at its runtime instruction N where enabled."""
+        """Issue the native MMAs of every work tile, at its runtime instruction N where enabled."""
         tiled_mma = self.make_tiled_mma()
         fragment_a = tiled_mma.make_fragment_A(self.a_smem_tensor)
         fragment_b = tiled_mma.make_fragment_B(self.b_smem_tensor)
         if cutlass.const_expr(self.runtime_instruction_n):
-            a_descriptor_base = self._smem_descriptor_base(self.a_smem_tensor)
-            b_descriptor_base = self._smem_descriptor_base(self.b_smem_tensor)
+            a_descriptor_base = self._smem_descriptor_base(
+                self.a_smem_tensor, self.umma_a_descriptor_bits
+            )
+            b_descriptor_base = self._smem_descriptor_base(
+                self.b_smem_tensor, self.umma_b_descriptor_bits
+            )
 
         barrier_sync_unaligned(
             self.tmem_allocation_barrier_id,
@@ -4136,8 +4181,12 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         fragment_a = tiled_mma.make_fragment_A(self.a_smem_tensor)
         fragment_b = tiled_mma.make_fragment_B(self.b_smem_tensor)
         if cutlass.const_expr(self.runtime_instruction_n):
-            a_descriptor_base = self._smem_descriptor_base(self.a_smem_tensor)
-            b_descriptor_base = self._smem_descriptor_base(self.b_smem_tensor)
+            a_descriptor_base = self._smem_descriptor_base(
+                self.a_smem_tensor, self.umma_a_descriptor_bits
+            )
+            b_descriptor_base = self._smem_descriptor_base(
+                self.b_smem_tensor, self.umma_b_descriptor_bits
+            )
 
         barrier_sync_unaligned(
             self.tmem_allocation_barrier_id,
