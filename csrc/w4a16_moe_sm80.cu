@@ -3146,12 +3146,14 @@ static void prep_host(TensorView topk_ids, TensorView meta, TensorView rowmap, T
 #ifdef RECORDS_OW
   if (dense) {
     TVM_FFI_ICHECK(dq && !d.gs && !d.lut && !al.al) << "dense prep: an FP4 x, no alphas";
-    // a thread a restored block up to 1024 a CTA
-    const int nt = std::min(1024, std::max(32, (d.blocks + 31) / 32 * 32));
+    // a thread a restored block, 256 a CTA: a decode row's few hundred blocks spread over SMs
+    const int nt = std::min(256, std::max(32, (d.blocks + 31) / 32 * 32));
     d.cta0 = 1;
     d.cnt = cnt;
     d.ncnt = static_cast<int>(ncnt);
-    auto run = [&](auto kern) { kern<<<1 + dq_ctas, nt, 0, st>>>(M, R, nb, m, rm, d); };
+    auto run = [&](auto kern) {
+      kern<<<1 + (d.blocks + nt - 1) / nt, nt, 0, st>>>(M, R, nb, m, rm, d);
+    };
     x_fmt == 5 ? run(prep_dense<9>) : x_fmt == 6 ? run(prep_dense<10>) : run(prep_dense<1>);
     return;
   }
