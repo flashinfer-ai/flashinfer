@@ -921,6 +921,12 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
   // tid / 4) and its scale source (threads 0..63: 16 B of the k-step's two 512 B atoms)
   [[maybe_unused]] int ow_rows = 0;
   [[maybe_unused]] const uint8_t* gsf = nullptr;
+  // OW, whole k-steps: row q's source and whether it is below N, fixed over the k loop (a row
+  // past N: row 0's, not read), and the thread's swizzled chunk
+  [[maybe_unused]] const uint8_t* gwq[OW && !F8 && !KT ? WP : 1];
+  [[maybe_unused]] bool inq[OW && !F8 && !KT ? WP : 1];
+  [[maybe_unused]] const uint32_t ow_dst =
+      sbase + (tid >> 2) * 64 + ((tid & 3) ^ ((tid >> 3) & 3)) * 16;
   [[maybe_unused]] const uint8_t* gasf = nullptr;
   [[maybe_unused]] const float* gsa = nullptr;  // GW: row tid's scale, the tile's
   [[maybe_unused]] const float* gsb = nullptr;
@@ -951,6 +957,14 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
         gsf = MX ? p.sf + ((e * ((p.N + 127) / 128) + c) * p.nka + iks) * 512 + (tid & 31) * 16
                  : p.sf + ((e * ((p.N + 127) / 128) + c) * p.nka + 2 * iks) * 512 +
                        (SH ? shuffled_row(tid) : tid) * 16;
+        if constexpr (!KT) {
+#pragma unroll
+          for (int q = 0; q < WP; ++q) {
+            inq[q] = q * (NT / 4) < ow_rows;
+            gwq[q] = inq[q] ? gws[rec] + static_cast<long>(q) * (NT / 4) * (K / 2)
+                            : p.w + iks * (kTileK / 2);
+          }
+        }
       } else if constexpr (KT) {
         gws[rec] = p.w + (e * record_chunks + c) * cbytes + tid * 16;
       } else {
@@ -1025,18 +1039,23 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
     } else if constexpr (OW) {
       // row tid / 4 + q NT / 4 of the record's 128 rows (64 B each), its 16 B chunk tid & 3 (k
       // 32 (tid & 3) .. + 31) at chunk (tid & 3) ^ ((row >> 1) & 3); zero past N and K
-      const uint32_t dst = sbase + islot + (tid >> 2) * 64 + ((tid & 3) ^ ((tid >> 3) & 3)) * 16;
+      const uint32_t dst = ow_dst + islot;
       const bool kin = !tl || (tid & 3) * 32 < kr;
 #pragma unroll
       for (int q = 0; q < WP; ++q) {
-        const bool in = kin && q * (NT / 4) < ow_rows;
-        cp16z_l2(dst + q * NT * 16, in ? gws[0] + static_cast<long>(q) * (NT / 4) * (K / 2) : p.w, in);
+        if constexpr (KT) {
+          const bool in = kin && q * (NT / 4) < ow_rows;
+          cp16z_l2(dst + q * NT * 16, in ? gws[0] + static_cast<long>(q) * (NT / 4) * (K / 2) : p.w,
+                   in);
+        } else {
+          cp16z_l2(dst + q * NT * 16, gwq[q], inq[q]);
+        }
       }
       if constexpr (MX) {  // the weights' E8M0 atom of the k-step, then R activation words
         if (tid < 32) cp16z(sw_i + islot + kWBytes, gsf, true);
         if (tid < R) cp4(sbase + islot + kWBytes + 512 + tid * 4, gasf);
       } else if (has_s) {  // atom 1 (k 64..127) is past K in a tail of at most 64
-        const bool in = 2 * iks + (tid >> 5) < p.nka;
+        const bool in = !KT || 2 * iks + (tid >> 5) < p.nka;
         cp16z(sw_i + islot + kWBytes, in ? gsf : p.sf, in);
       }
     } else {
@@ -1092,7 +1111,12 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
         gsb += p.sb_k;
       }
     } else if constexpr (OW) {
-      gws[0] += kTileK / 2;
+      if constexpr (KT) {
+        gws[0] += kTileK / 2;
+      } else {
+#pragma unroll
+        for (int q = 0; q < WP; ++q) gwq[q] += kTileK / 2;
+      }
       gsf += MX ? 512 : kSBytes;
       if constexpr (MX) gasf += 512;
     } else {
