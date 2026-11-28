@@ -560,7 +560,7 @@ def _run_fp4(
         out.copy_(target[:, :n])
 
 
-_FP4_SPLITS = (2, 3, 4, 6, 8, 12, 16)
+_FP4_SPLITS = tuple(range(2, 17))
 
 
 class Sm8xMmFp4Runner(TunableRunner):
