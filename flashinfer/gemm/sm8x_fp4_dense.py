@@ -67,8 +67,19 @@ def _ones(device: torch.device) -> torch.Tensor:
     return value
 
 
+def _zero_ids(m: int, device: torch.device) -> torch.Tensor:
+    """The one-expert ``topk_ids`` ``[m, 1]``: the prep only reads them, so a zeroed buffer
+    of the stream serves every call instead of a fill per call."""
+    buf = _get_stream_cache_buf("sm8x_dense_zero_ids", 4 * m, device, zero_init=True)
+    return buf.view(torch.int32)[:m, None]
+
+
 def _pad(x: int, y: int) -> int:
     return -(-x // y) * y
+
+
+def _bytes(t: torch.Tensor) -> torch.Tensor:
+    return t if t.dtype == torch.uint8 else t.view(torch.uint8)
 
 
 def _flat_bytes(t: torch.Tensor) -> torch.Tensor:
@@ -76,7 +87,9 @@ def _flat_bytes(t: torch.Tensor) -> torch.Tensor:
     cover one dense block (the 6-D scale view of the SM10x cute-dsl prep), read from its
     first element."""
     if t.is_contiguous():
-        return t.view(torch.uint8).reshape(-1)
+        return _bytes(t).reshape(-1)
+    if t.dim() == 2 and (tt := t.mT).is_contiguous():  # the transposed scale of a GEMM's B
+        return _bytes(tt).reshape(-1)
     span = 1
     for stride, size in sorted(
         (st, sz) for st, sz in zip(t.stride(), t.shape, strict=True) if sz != 1
@@ -390,8 +403,8 @@ def _run(
     ints = (1 + 2 * max_blocks, max_blocks * r, -(-m // 2048) + 1)
     meta, rowmap, workspace = torch.empty(
         sum(ints), dtype=torch.int32, device=a.device
-    ).split(ints)
-    topk_ids = torch.zeros((m, 1), dtype=torch.int32, device=a.device)
+    ).split_with_sizes(ints)
+    topk_ids = _zero_ids(m, a.device)
     module = _w4a16_moe_sm80_module(None, False, None, False)
     # the BF16 module's prep; an FP16 or FP32 output takes that output module's GEMM2
     gemm = module.gemm if out.dtype == torch.bfloat16 else _out_module(out.dtype).gemm
@@ -512,10 +525,10 @@ def _run_fp4(
     m, k, n = int(a.shape[0]), 2 * int(a.shape[1]), int(b.shape[1])
     if m == 0:
         return
-    a = a.view(torch.uint8)  # mm_fp4 also takes the native packed FP4 dtype
+    a = _bytes(a)  # mm_fp4 also takes the native packed FP4 dtype
     if not a.is_contiguous() or a.data_ptr() % 16:
         a = a.clone(memory_format=torch.contiguous_format)
-    w = b.view(torch.uint8).t()
+    w = _bytes(b).t()
     if not w.is_contiguous() or w.data_ptr() % 16:
         w = w.clone(memory_format=torch.contiguous_format)
     sf = _flat_bytes(b_descale)
@@ -527,8 +540,8 @@ def _run_fp4(
     ints = (1 + 2 * max_blocks, max_blocks * r, -(-m // 2048) + 1)
     meta, rowmap, workspace = torch.empty(
         sum(ints), dtype=torch.int32, device=a.device
-    ).split(ints)
-    topk_ids = torch.zeros((m, 1), dtype=torch.int32, device=a.device)
+    ).split_with_sizes(ints)
+    topk_ids = _zero_ids(m, a.device)
     act = torch.empty((m, k), dtype=torch.bfloat16, device=a.device)
     asf = _flat_bytes(a_descale)
     if asf.data_ptr() % 4:
