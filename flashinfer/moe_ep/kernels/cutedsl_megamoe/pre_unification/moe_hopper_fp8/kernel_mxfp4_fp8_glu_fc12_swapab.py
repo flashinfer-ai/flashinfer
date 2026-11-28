@@ -43,6 +43,7 @@ from ..common.megamoe_constants import Fp8Mxfp4HybridFc2ActivationScaleK
 # stage holds 2048 bytes per warpgroup (fc2_row_store_blocker).
 FC2_ROW_K256_TILE = (256, 80, 256)
 FC2_ROW_N32_TILE = (256, 32, 128)
+FC2_ROW_N32_K256_TILE = (256, 32, 256)
 # (dispatch warps, dedup_dispatch) of the FC2 row store on tile 256x64x128.
 FC2_ROW_N64_DISPATCH = ((2, False), (4, True))
 
@@ -1214,6 +1215,13 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
                 and warps in (2, 4)
                 and not dedup
             )
+        elif tile == FC2_ROW_N32_K256_TILE:
+            admitted = (
+                self.fc1_store_offload
+                and cluster == (1, 1)
+                and warps in (1, 2)
+                and not dedup
+            )
         elif tile == FC2_ROW_K256_TILE:
             admitted = self.fold_producer_warps and cluster == (2, 1) and not dedup
         else:
@@ -1225,7 +1233,7 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
             return "hidden is not a whole number of 256-column CTA clusters"
         # One pass (8 tokens on N32, else 16, x 128 columns x BF16) must fit the
         # borrowed stage.
-        pass_bytes = (8 if tile == FC2_ROW_N32_TILE else 16) * 128 * 2
+        pass_bytes = (8 if tile[1] == 32 else 16) * 128 * 2
         if self.epilogue.bytes_per_stage < pass_bytes:
             return "FC1 store stage smaller than one row pass"
         return None
@@ -1237,9 +1245,7 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
         if self.fc2_row_store_blocker() is not None:
             return
         self.epilogue._fc2_row_stores = True
-        self.epilogue._fc2_row_group8 = (
-            tuple(int(v) for v in self.mma_tiler_mnk) == FC2_ROW_N32_TILE
-        )
+        self.epilogue._fc2_row_group8 = int(self.mma_tiler_mnk[1]) == 32
 
     @cute.jit
     def _mma_mxfp4_hybrid_fc1_k256(

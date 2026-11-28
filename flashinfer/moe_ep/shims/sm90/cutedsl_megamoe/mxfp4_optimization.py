@@ -374,6 +374,8 @@ def _k256_fused_defaults() -> dict[int, dict[str, Any]]:
             fc1_store_offload=True,
         ),
         compact=True,
+        # Measured without the FC2 row store, which this tile admits.
+        fc2_row_store=False,
     )
     t512 = _strategy(
         _folded_n64(256, 512, 1, cluster=(2, 1, 1)), ready="k256", compact=True

@@ -71,6 +71,8 @@ NVFP4_SF0_CANDIDATE_SEEDS = (
         fc1_store_offload=True,
         num_sched_stages=2,
         compact_pull_buffer=True,
+        # Measured without the FC2 row store, which this tile admits.
+        fc2_row_store=False,
     ),
     _tactic(
         mma_tiler_mnk=(256, 64, 256),
