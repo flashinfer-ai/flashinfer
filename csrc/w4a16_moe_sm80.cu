@@ -1997,12 +1997,14 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
       for (int gi = 0; gi < G; ++gi)
         __stcg(ws4 + (static_cast<long>(y) * SC * G + s * G + gi) * NT + tid,
                make_float4(acc[s][gi][0], acc[s][gi][1], acc[s][gi][2], acc[s][gi][3]));
-    __threadfence();
     __syncthreads();
     int arrived = 0;
-    if (tid == 0) arrived = atomicAdd(p.cnt + tile, 1);
+    if (tid == 0)
+      asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], 1;"
+                   : "=r"(arrived)
+                   : "l"(p.cnt + tile)
+                   : "memory");
     if (!__syncthreads_or(tid == 0 && arrived == spl - 1)) return;
-    __threadfence();
 #pragma unroll
     for (int s = 0; s < SC; ++s)
 #pragma unroll
