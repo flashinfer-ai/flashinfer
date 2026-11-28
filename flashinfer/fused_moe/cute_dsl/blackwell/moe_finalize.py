@@ -279,7 +279,14 @@ def _select_finalize_config(
     # and issue up to 8 top-k expert-row loads in flight per batch to hide DRAM
     # latency on high-top-k models.
     if num_tokens <= 512:
-        threads = 32 if num_tokens <= 16 else 64
+        if num_tokens <= 16:
+            threads = 32
+        elif num_tokens < 128:
+            threads = 64
+        else:
+            # Widen the CTA tile at 128..512 tokens to halve grid size and
+            # avoid PDL metadata contention with the still-running FC2 grid.
+            threads = 128 if hidden_size % 1024 == 0 else 64
         slot_batch = min(top_k, 8) if top_k <= 32 else 1
         return threads, 1, slot_batch
 
