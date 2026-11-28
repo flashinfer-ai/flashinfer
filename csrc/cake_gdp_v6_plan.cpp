@@ -908,6 +908,7 @@ struct Chooser {
     Vec<RowInfo>& info = info_;
     info.assign(R, RowInfo{0, 0, 0, -1, -1});
     out->cuts.clear();
+    out->cuts.reserve(R);
     // the rows of every (sequence, head) that are neither a state copy nor a pad, ordered by
     // (sequence, head, cut); a row of an uncut sequence (cut 0, its span the whole sequence) is the
     // only row of its (sequence, head), so it keeps its fixed cost unsorted
@@ -963,6 +964,7 @@ struct Chooser {
     out->fixed.assign(G, 0);
     out->start.assign(G + 1, 0);
     out->rows.clear();
+    out->rows.reserve(keyed.size());
     for (i64 b = 0; b < G; ++b) {
       out->start[b] = static_cast<i64>(out->rows.size());
       for (i64 i = off[b]; i < off[b + 1]; ++i) {
@@ -1008,7 +1010,8 @@ struct Chooser {
   }
 
   // ``ref`` prepared once (with its cuts in ``ref_needs``); its scenario times memoized by W in
-  // ``ref_times``
+  // ``ref_times``.  The scenario "no cut saturates", the one a cut candidate most often loses, is
+  // checked first (every scenario must hold, so the order leaves the verdict unchanged).
   bool Robust(const Plan& cand, const Prepared& ref, const Vec<i64>& ref_needs,
               Vec<std::pair<i64, i64>>* ref_times) {
     cand_needs_.clear();
@@ -1017,7 +1020,7 @@ struct Chooser {
     needs.insert(needs.end(), cand_needs_.begin(), cand_needs_.end());
     std::sort(needs.begin(), needs.end());
     needs.erase(std::unique(needs.begin(), needs.end()), needs.end());
-    needs.push_back(-1);  // no cut saturates
+    needs.insert(needs.begin(), -1);  // no cut saturates
     for (i64 W : needs)
       if (100 * ScenarioTime(cand_, W) > (100 + P[kRobust]) * RefTime(ref, W, ref_times))
         return false;
@@ -1170,11 +1173,6 @@ Choice ChooseIn(Chooser& ch, Cands& cs, PickPrep* keep = nullptr) {
       ch.Prepare(ref_plan, &ref_prep, &ref_needs);
       have_ref = true;
     }
-    // a split candidate whose rows, when no cut saturates, already take longer than the robustness
-    // rule allows is not robust: no plan to build
-    if (cands[i].kind == 0 && 100 * ch.NoSatBound(cs.splits[cands[i].at]) >
-                                  (100 + P[kRobust]) * ch.RefTime(ref_prep, -1, &ref_times))
-      continue;
     Plan plan = cs.build(ch, cands[i]);
     if (ch.Robust(plan, ref_prep, ref_needs, &ref_times)) {
       if (keep != nullptr) {
@@ -1400,11 +1398,6 @@ tvm::ffi::Bytes V6HybridLaunch(tvm::ffi::Bytes offsets, int64_t width, int64_t n
       << "cake_gdp_v6_plan: positive heads, householder steps and SM count";
   i64 N = cu.size() - 1, total = total_tokens;
   Batch bt = MakeBatch(cu, num_heads, num_householder, sm_count, total);
-  Chooser wch(P, bt);
-  Map<i64, Vec<Decision>> memo;
-  Cands wcs = MakeCands(P, bt, wch, &memo);
-  PickPrep pick;
-  Choice whole = ChooseIn(wch, wcs, &pick);
   Vec<i64> ones, keep;
   for (i64 s = 0; s < N; ++s) {
     if (0 <= cu[s] && cu[s + 1] == cu[s] + 1 && cu[s + 1] <= total)
@@ -1413,67 +1406,73 @@ tvm::ffi::Bytes V6HybridLaunch(tvm::ffi::Bytes offsets, int64_t width, int64_t n
       keep.push_back(s);
   }
   Vec<int32_t> words(6);
-  if (!ones.empty()) {
-    i64 decode = h[0] + static_cast<i64>(ones.size()) * num_heads * h[1] / 1000;
-    // the most the other sequences' launch may take: the margin, and with a prefill launch the
-    // hybrid's host time, below the pick
-    i64 most = FloorDiv((100 - h[2]) * whole.cost, 100) - decode;
-    if (!keep.empty()) most = std::min(most, whole.cost - decode - h[4]);
-    bool take = false, have_alone = false;
-    Choice alone{};
-    // too few one-token row-heads, a prefill-rows launch below its share of the pick, or no
-    // candidate of the other sequences can pass the cost check: no hybrid search
-    bool none =
-        !keep.empty() && (static_cast<i64>(ones.size()) * num_heads < h[5] ||
-                          (h[6] > 0 && 1000 * decode < h[6] * whole.cost) ||
-                          HybridRestBound(P, bt, wcs, static_cast<i64>(ones.size())) > most);
-    if (most >= 0 && !none) {
-      if (keep.empty()) {
-        take = true;
-      } else {
-        Vec<i64> sub{0};
-        for (i64 s : keep) sub.push_back(sub.back() + bt.lens[s]);
-        Batch kb = MakeBatch(sub, num_heads, num_householder, sm_count, sub.back());
-        Chooser kch(P, kb);
-        kch.model.shapes = wch.model.shapes;  // the whole batch's cut shapes (same heads and n)
-        Cands cs = MakeCands(P, kb, kch, &memo);
-        Vec<std::pair<i64, size_t>> fast;
-        for (size_t i = 0; i < cs.cands.size(); ++i) {
-          if (cs.bound(cs.cands[i]) > most) continue;
-          i64 c = cs.cost(kch, cs.cands[i]);
-          if (c <= most) fast.push_back({c, i});
-        }
-        std::sort(fast.begin(), fast.end());
-        if (!fast.empty()) {
-          HybridRef ref(wch, whole.plan, &pick);
-          for (const auto& [c, i] : fast) {
-            // as in ChooseIn: rows that, when no cut saturates, already fail the scenario margin
-            if (cs.cands[i].kind == 0 &&
-                1000 * (kch.NoSatBound(cs.splits[cs.cands[i].at]) + decode) >
-                    (1000 - h[3]) * ref.Time(-1))
-              continue;
-            Plan plan = cs.build(kch, cs.cands[i]);
-            if (HybridRobust(kch, plan, ref, decode, h[3])) {
-              alone = {std::move(plan), cs.name(cs.cands[i]), c};
-              take = have_alone = true;
-              break;
-            }
+  if (ones.empty() || (!keep.empty() && static_cast<i64>(ones.size()) * num_heads < h[5])) {
+    // no one-token sequence, or too few one-token row-heads for a search: the whole batch's pick,
+    // as ``V6Launch`` makes it
+    AppendItems(Choose(P, bt), cu, sm_count, flags, words);
+    return Words(words);
+  }
+  Chooser wch(P, bt);
+  Map<i64, Vec<Decision>> memo;
+  Cands wcs = MakeCands(P, bt, wch, &memo);
+  PickPrep pick;
+  Choice whole = ChooseIn(wch, wcs, &pick);
+  i64 decode = h[0] + static_cast<i64>(ones.size()) * num_heads * h[1] / 1000;
+  // the most the other sequences' launch may take: the margin, and with a prefill launch the
+  // hybrid's host time, below the pick
+  i64 most = FloorDiv((100 - h[2]) * whole.cost, 100) - decode;
+  if (!keep.empty()) most = std::min(most, whole.cost - decode - h[4]);
+  bool take = false, have_alone = false;
+  Choice alone{};
+  // a prefill-rows launch below its share of the pick, or no candidate of the other sequences can
+  // pass the cost check: no hybrid search
+  bool none = !keep.empty() && ((h[6] > 0 && 1000 * decode < h[6] * whole.cost) ||
+                                HybridRestBound(P, bt, wcs, static_cast<i64>(ones.size())) > most);
+  if (most >= 0 && !none) {
+    if (keep.empty()) {
+      take = true;
+    } else {
+      Vec<i64> sub{0};
+      for (i64 s : keep) sub.push_back(sub.back() + bt.lens[s]);
+      Batch kb = MakeBatch(sub, num_heads, num_householder, sm_count, sub.back());
+      Chooser kch(P, kb);
+      kch.model.shapes = wch.model.shapes;  // the whole batch's cut shapes (same heads and n)
+      Cands cs = MakeCands(P, kb, kch, &memo);
+      Vec<std::pair<i64, size_t>> fast;
+      for (size_t i = 0; i < cs.cands.size(); ++i) {
+        if (cs.bound(cs.cands[i]) > most) continue;
+        i64 c = cs.cost(kch, cs.cands[i]);
+        if (c <= most) fast.push_back({c, i});
+      }
+      std::sort(fast.begin(), fast.end());
+      if (!fast.empty()) {
+        HybridRef ref(wch, whole.plan, &pick);
+        for (const auto& [c, i] : fast) {
+          // rows that, when no cut saturates, already fail the scenario margin: no plan to build
+          if (cs.cands[i].kind == 0 && 1000 * (kch.NoSatBound(cs.splits[cs.cands[i].at]) + decode) >
+                                           (1000 - h[3]) * ref.Time(-1))
+            continue;
+          Plan plan = cs.build(kch, cs.cands[i]);
+          if (HybridRobust(kch, plan, ref, decode, h[3])) {
+            alone = {std::move(plan), cs.name(cs.cands[i]), c};
+            take = have_alone = true;
+            break;
           }
         }
       }
     }
-    if (take) {
-      if (have_alone) {
-        for (Row& r : alone.plan.rows) r[0] = keep[r[0]];
-        AppendItems(alone, cu, sm_count, flags, words);
-      } else {
-        words[0] = -1;  // no prefill launch: split 0, grid 0, no rows, no words
-      }
-      words[5] = static_cast<int32_t>(ones.size());
-      for (i64 s : ones) words.push_back(static_cast<int32_t>(s));
-      for (i64 s : ones) words.push_back(static_cast<int32_t>(cu[s]));
-      return Words(words);
+  }
+  if (take) {
+    if (have_alone) {
+      for (Row& r : alone.plan.rows) r[0] = keep[r[0]];
+      AppendItems(alone, cu, sm_count, flags, words);
+    } else {
+      words[0] = -1;  // no prefill launch: split 0, grid 0, no rows, no words
     }
+    words[5] = static_cast<int32_t>(ones.size());
+    for (i64 s : ones) words.push_back(static_cast<int32_t>(s));
+    for (i64 s : ones) words.push_back(static_cast<int32_t>(cu[s]));
+    return Words(words);
   }
   AppendItems(whole, cu, sm_count, flags, words);
   return Words(words);

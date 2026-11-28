@@ -21167,23 +21167,48 @@ def prefill_v6_launch(
     builds, flags, rows = _v6_launch_builds(arch, state_dtype, bool(pool))
     native = _v6_native_module()
     if hybrid and rows is not None and n in rows[1]:
-        launch = _v6_hybrid_launch(
-            native,
-            data,
-            width,
-            H,
-            n,
-            sm,
-            arch,
-            total,
-            state_dtype,
-            builds,
-            flags,
-            rows[0],
-        )
-        _V6_LAUNCHES.put(key, launch, len(launch.words))
-        return launch
-    if native is not None:
+        # HYBRID ROWS may take the call; without one-token rows it returns the whole batch's launch
+        if native is not None:
+            out = native.v6_hybrid_launch(
+                data,
+                width,
+                H,
+                n,
+                sm,
+                total,
+                _v6_native_params(arch, H),
+                flags,
+                _v6_hybrid_params(arch),
+            )
+            cand, split, grid, count, nwords, ones = (
+                _V6_NATIVE_HYBRID_HEADER.unpack_from(out)
+            )
+            name = V6_PLAN_CANDIDATES[cand] if cand >= 0 else None
+            words = out[4 * V6_NATIVE_HYBRID_HEAD :]
+        else:
+            name, split, grid, count, nwords, ones, words = _v6_hybrid_words(
+                data, width, flags, H, n, sm, arch, total
+            )
+        split = bool(split)
+        if ones:
+            launch = _v6_hybrid_launch(
+                arch,
+                sm,
+                state_dtype,
+                builds,
+                rows[0],
+                name,
+                split,
+                grid,
+                count,
+                words,
+                ones,
+                nwords,
+            )
+            _V6_LAUNCHES.put(key, launch, len(words))
+            return launch
+        candidate = name
+    elif native is not None:
         out = native.v6_launch(
             data, width, H, n, sm, total, _v6_native_params(arch, H), flags
         )
@@ -21209,43 +21234,37 @@ def prefill_v6_launch(
     return launch
 
 
+def _v6_hybrid_words(data, width, flags, H, n, sm, arch, total):
+    """What the native ``v6_hybrid_launch`` returns, from the Python reference (``_v6_hybrid_reference``):
+    ``(candidate of the prefill launch or None, split, grid, rows, item words, one-token rows, item table)``."""
+    cu = array.array("q" if width == 8 else "i", data).tolist()
+    candidate, plan, picked = _v6_hybrid_reference(tuple(cu), H, n, sm, arch, total)
+    items = [] if plan is None else _v6_words(flags, plan, cu)
+    words = array.array("i", (*items, *picked, *(cu[s] for s in picked))).tobytes()
+    if plan is None:
+        return None, False, 0, 0, 0, len(picked), words
+    name = candidate.partition("/")[2] if picked else candidate
+    return name, plan.split, plan.grid, len(plan.rows), len(items), len(picked), words
+
+
 def _v6_hybrid_launch(
-    native, data, width, H, n, sm, arch, total, state_dtype, builds, flags, rows_name
+    arch,
+    sm,
+    state_dtype,
+    builds,
+    rows_name,
+    name,
+    split,
+    grid,
+    count,
+    words,
+    ones,
+    nwords,
 ):
-    """The launch of a call that may take the HYBRID ROWS launch on the prefill-rows program ``rows_name``
-    (``prefill_v6_launch(hybrid=True)``)."""
-    if native is not None:
-        out = native.v6_hybrid_launch(
-            data,
-            width,
-            H,
-            n,
-            sm,
-            total,
-            _v6_native_params(arch, H),
-            flags,
-            _v6_hybrid_params(arch),
-        )
-        cand, split, grid, count, nwords, ones = _V6_NATIVE_HYBRID_HEADER.unpack_from(
-            out
-        )
-        words = out[4 * V6_NATIVE_HYBRID_HEAD :]
-        name = V6_PLAN_CANDIDATES[cand] if cand >= 0 else None
-        candidate = (
-            name if not ones else V6_HYBRID if name is None else f"{V6_HYBRID}/{name}"
-        )
-        split = bool(split)
-    else:
-        cu = array.array("q" if width == 8 else "i", data).tolist()
-        candidate, plan, picked = _v6_hybrid_reference(tuple(cu), H, n, sm, arch, total)
-        ones = len(picked)
-        if plan is None:
-            split, grid, count, items = False, 0, 0, []
-        else:
-            split, grid, count = plan.split, plan.grid, len(plan.rows)
-            items = _v6_words(flags, plan, cu)
-        nwords = len(items)
-        words = array.array("i", (*items, *picked, *(cu[s] for s in picked))).tobytes()
+    """The HYBRID ROWS launch of a call the rule gives to the prefill-rows program ``rows_name``
+    (``prefill_v6_launch(hybrid=True)``): ``name`` the candidate of its prefill launch (None without one, grid 0),
+    ``words`` the call's item table: the prefill launch's ``nwords`` item words, then the tables of its ``ones``
+    one-token sequences."""
     if grid:
         _v6_check_grid(grid, sm)
         if split not in builds:
@@ -21254,15 +21273,15 @@ def _v6_hybrid_launch(
                 f"route ships the forms {sorted(v6_state_forms(arch))}"
             )
     return V6Launch(
-        builds.get(split, "") if grid else "",
-        candidate,
+        builds[split] if grid else "",
+        V6_HYBRID if name is None else f"{V6_HYBRID}/{name}",
         split,
         grid,
         count,
         words,
-        rows_name if ones else None,
+        rows_name,
         ones,
-        nwords if ones else 0,
+        nwords,
     )
 
 
@@ -21289,7 +21308,7 @@ def _v6_hybrid_pair(rows_name: str, prefill_name: str | None, arch: str):
             "the hybrid launch needs the native Cake GDP prefill planner"
         )
     names: list[str] = ["items"]
-    maps = []
+    maps: list[bytes | None] = []
     for name, grid in ((rows_name, "@rows_grid"), (prefill_name, "@prefill_grid")):
         if name is None:
             maps.append(None)
