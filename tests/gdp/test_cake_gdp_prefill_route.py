@@ -92,6 +92,21 @@ V6_SPLIT_POOL_NAMES = (
     "cake_gdp_334cfa42025043287dfa",
     "cake_gdp_1e2a7c403e001992a9ab",
 )
+# The ``long_seq`` twin of each V6 program above (V6, V6 split, V6 pool, V6 split pool), in route order after them.
+V6_LONG_NAMES = (
+    "cake_gdp_211b8da4524ef7521831",
+    "cake_gdp_ed0fe549c29bfea0e630",
+    "cake_gdp_71f8debab3ae18406d42",
+    "cake_gdp_37c6028c95caba45b1b7",
+    "cake_gdp_049e6951574f25e23970",
+    "cake_gdp_7958bd9bd60ebbb84526",
+    "cake_gdp_476a8a776a1aee990a17",
+    "cake_gdp_62174fddd803bf9242d3",
+    "cake_gdp_560933fb0b3a7443d5f7",
+    "cake_gdp_96833a5d77fc47949c3f",
+    "cake_gdp_81b7da5769816dc00860",
+    "cake_gdp_d0e6f84f8cc635c32632",
+)
 # (use_initial_state, use_state_indices, store_final_state, unit_gates, unit_beta) per program group.
 V6_FLAGS = (
     (False, False, True, False, False),
@@ -579,7 +594,7 @@ def test_v6_split_plan_rules() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_sm90_prefill_route_lists_the_seventeen_programs() -> None:
+def test_sm90_prefill_route_lists_the_twenty_nine_programs() -> None:
     route = loader.ROUTES[ARCH][loader.PREFILL_ROUTE]
     assert route == [
         *V6_NAMES,
@@ -588,6 +603,7 @@ def test_sm90_prefill_route_lists_the_seventeen_programs() -> None:
         *V6_SPLIT_NAMES,
         *V6_POOL_NAMES,
         *V6_SPLIT_POOL_NAMES,
+        *V6_LONG_NAMES,
     ]
     assert loader.prefill_route_modules(ARCH) == tuple(route)
     for name in V6_NAMES:
@@ -616,6 +632,15 @@ def test_sm90_prefill_route_lists_the_seventeen_programs() -> None:
             )
             assert record["build"].get("state_dtype", "f32") == dtype
             assert bool(record["build"].get(loader.PREFILL_SPLIT_FLAG)) is split
+    shipped = (*V6_NAMES, *V6_SPLIT_NAMES, *V6_POOL_NAMES, *V6_SPLIT_POOL_NAMES)
+    for name, twin in zip(shipped, V6_LONG_NAMES, strict=True):
+        record = loader.MODULES[name]
+        assert loader.MODULES[twin]["build"] == {**record["build"], "long_seq": True}
+        assert loader.MODULES[twin]["select_rule"] == {
+            **record["select_rule"],
+            "long_seq": True,
+        }
+    assert loader.PREFILL_LONG_FLAG == "long_seq"
     # no other record of the prefill role is delivered for sm_90a
     assert {
         name
