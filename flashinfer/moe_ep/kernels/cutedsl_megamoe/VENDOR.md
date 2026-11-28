@@ -150,6 +150,13 @@ The hybrid FP4 FC2 row-store changes in
 are further in-tree changes made after the export (manifest hashes updated);
 preserve them across future snapshot refreshes.
 
+The hybrid FP4 decode forms, single-barrier tail and split reduce tail in
+`pre_unification/comm/token_comm.py`,
+`pre_unification/moe_nvfp4_swapab/fc1_fc2_fuse_sched.py` and
+`pre_unification/moe_hopper_fp8/{epilogue_fp8_swapab,kernel_fp8_glu_fc12_swapab,kernel_mxfp4_fp8_glu_fc12_swapab,megamoe_kernel_fp8,mxfp4_policy,mxfp4_reduce_tail}.py`
+are an in-tree change made after the export (manifest hashes updated, one file
+added); preserve them across future snapshot refreshes.
+
 ## FlashInfer selectors
 
 SM100's unsuffixed `sm100_nvfp4_nvfp4_bf16_cutedsl` and
