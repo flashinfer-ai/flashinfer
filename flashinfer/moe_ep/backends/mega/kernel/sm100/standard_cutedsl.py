@@ -616,46 +616,87 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
 
         kind = self._kind()
         if (
-            not quantize_input
-            or kind not in ("mxfp4_mxfp8", "nvfp4")
+            kind not in ("mxfp4_mxfp8", "mxfp8_e4m3", "mxfp8_e5m2", "nvfp4")
             or self._config.knobs == "auto"
             or self._config.batch_invariant
             or not self._staging()._use_fused_stage()
         ):
             raise MoEEpConfigError(
-                "EPLB routing requires fixed Blackwell fused NVFP4 or MXFP8 "
-                "input staging with batch invariance disabled"
+                "EPLB routing requires fixed Blackwell fused block-scaled "
+                "staging with batch invariance disabled"
             )
-        if kind == "nvfp4" and (
-            not math.isfinite(self._config.input_norm_const)
-            or self._config.input_norm_const <= 0
+        if (
+            quantize_input
+            and kind == "nvfp4"
+            and (
+                not math.isfinite(self._config.input_norm_const)
+                or self._config.input_norm_const <= 0
+            )
         ):
             raise MoEEpConfigError(
                 "NVFP4 EPLB staging requires a finite positive input_norm_const"
             )
         x, ids, scores = t.hidden_states, t.topk_ids, t.topk_weights
+        input_dtypes: tuple[torch.dtype, ...] = (torch.bfloat16,)
+        if not quantize_input:
+            if kind == "nvfp4":
+                input_dtypes = (
+                    torch.uint8,
+                    getattr(torch, "float4_e2m1fn_x2", torch.uint8),
+                )
+            else:
+                input_dtypes = (self._staging()._mxfp8_data_dtype(kind),)
+        input_width = fleet_params.token_hidden_size // (
+            2 if kind == "nvfp4" and not quantize_input else 1
+        )
         if (
             x.ndim != 2
             or not x.is_cuda
-            or x.dtype != torch.bfloat16
-            or not x.is_contiguous()
-            or x.shape[1] != fleet_params.token_hidden_size
-            or not fused_quant_stage_supported(x, quant_type=kind)
+            or x.dtype not in input_dtypes
+            or x.shape[1] != input_width
             or ids.shape != (x.shape[0], self._config.top_k)
             or scores.shape != ids.shape
-            or ids.shape[1] > 128
+            or ids.device != x.device
+            or scores.device != x.device
             or ids.dtype not in (torch.int32, torch.int64)
             or scores.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        ):
+            raise MoEEpConfigError(
+                "Blackwell EPLB requires matching activation and routing tensors"
+            )
+        if quantize_input and (
+            not x.is_contiguous()
+            or not fused_quant_stage_supported(x, quant_type=kind)
+            or ids.shape[1] > 128
             or any(
-                value.device != x.device
-                or not value.is_contiguous()
-                or value.data_ptr() % 16
+                not value.is_contiguous() or value.data_ptr() % 16
                 for value in (ids, scores)
             )
         ):
             raise MoEEpConfigError(
-                "Blackwell EPLB requires the fused BF16 activation and routing layout"
+                "Blackwell EPLB requires the fused BF16 staging layout"
             )
+        if not quantize_input:
+            scales = t.scales
+            scale_dtypes = (
+                (torch.float8_e4m3fn, torch.uint8)
+                if kind == "nvfp4"
+                else (torch.float8_e8m0fnu,)
+            )
+            scale_width = fleet_params.token_hidden_size // (
+                16 if kind == "nvfp4" else 32
+            )
+            if (
+                scales is None
+                or scales.ndim != 2
+                or scales.shape[0] != x.shape[0]
+                or scales.shape[1] < scale_width
+                or scales.dtype not in scale_dtypes
+                or scales.device != x.device
+            ):
+                raise MoEEpConfigError(
+                    "Prequantized Blackwell EPLB requires matching activation scales"
+                )
         if (
             eplb_routing.expert_load.numel() != fleet_params.num_experts
             or eplb_routing.expert_load.device != x.device
@@ -666,9 +707,16 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             )
 
     def stage_inputs_with_eplb(
-        self, t: MoEEpTensors, workspace, eplb_routing: EplbRouting
+        self,
+        t: MoEEpTensors,
+        workspace,
+        eplb_routing: EplbRouting,
+        *,
+        quantize_input: bool,
     ) -> None:
-        self.stage_inputs(t, workspace, quantize_input=True, eplb_routing=eplb_routing)
+        self.stage_inputs(
+            t, workspace, quantize_input=quantize_input, eplb_routing=eplb_routing
+        )
 
     def stage_inputs(self, t, workspace, *, quantize_input, eplb_routing=None):
         """Stage quantized activations, mask padded routes and refresh live scales."""
@@ -717,7 +765,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             workspace.x_sf[:n, :width].view(torch.uint8).copy_(
                 t.scales[:, :width].view(torch.uint8)
             )
-            if self._kind() == "mxfp4_mxfp8":
+            if self._kind() == "mxfp4_mxfp8" or eplb_routing is not None:
                 from ..routing_staging import stage_routes
 
                 stage_routes(
@@ -726,6 +774,8 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
                     workspace.topk_idx,
                     workspace.topk_weights,
                     workspace=workspace,
+                    zero_masked_scores=self._kind() == "mxfp4_mxfp8",
+                    eplb_routing=eplb_routing,
                 )
             else:
                 workspace.topk_idx[:n].copy_(t.topk_ids)

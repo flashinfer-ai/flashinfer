@@ -56,6 +56,32 @@ _GRAPH_CAPTURED_BUFFERS: set[int] = set()
 
 
 @cache
+def _eplb_mapper():
+    import cutlass.cute as cute
+    from cutlass import Int32, Int64, Uint32
+
+    @cute.jit
+    def map_and_record(logical, row, table, counts, loads, record, live):
+        logical = Int64(logical)
+        physical = Int32(-1)
+        if (logical >= 0) & (logical < table.shape[0]):
+            replicas = Int64(counts[logical])
+            if (replicas > 0) & (replicas <= table.shape[1]):
+                hashed = Uint32(row) * Uint32(2654435769)
+                replica = Int32(hashed % Uint32(replicas))
+                slot = Int64(table[logical, replica])
+                if (slot >= 0) & (slot < loads.shape[0]):
+                    physical = Int32(slot)
+        if record[0] & (row < live[0]) & (physical >= 0):
+            cute.arch.atomic_add(
+                loads.iterator + physical, Int32(1), sem="relaxed", scope="gpu"
+            )
+        return physical
+
+    return map_and_record
+
+
+@cache
 def _int32_routing_stager_class(
     mxfp8_normal_scales: bool = False,
     num_experts: Optional[int] = None,
@@ -66,7 +92,7 @@ def _int32_routing_stager_class(
     """Adapt routing and optionally apply the normal-FP32 MXFP8 scale floor."""
     import cutlass
     import cutlass.cute as cute
-    from cutlass import Float32, Int32, Uint32
+    from cutlass import Float32, Int32
     from cutlass._mlir.dialects import cf
     from cutlass.cutlass_dsl import dsl_user_op
     from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.comm.inputs_process import (
@@ -84,6 +110,8 @@ def _int32_routing_stager_class(
     from flashinfer.moe_ep.batch_invariant.mxfp8_spec import (
         input_quantize_amax_precast as mxfp8_input_quantize_amax_precast,
     )
+
+    map_and_record = _eplb_mapper() if fuse_eplb else None
 
     @dsl_user_op
     def assert_valid_route(valid, *, loc=None, ip=None):
@@ -146,20 +174,15 @@ def _int32_routing_stager_class(
                 )
                 if cutlass.const_expr(fuse_eplb):
                     table, counts, loads, record, live = token_padding_info
-                    logical = cutlass.Int64(topk_idx[token_idx, tid])
-                    idx = Int32(-1)
-                    if (logical >= 0) & (logical < table.shape[0]):
-                        replicas = cutlass.Int64(counts[logical])
-                        if (replicas > 0) & (replicas <= table.shape[1]):
-                            hashed = Uint32(token_idx) * Uint32(2654435769)
-                            replica = Int32(hashed % Uint32(replicas))
-                            physical = cutlass.Int64(table[logical, replica])
-                            if (physical >= 0) & (physical < loads.shape[0]):
-                                idx = Int32(physical)
-                    if record[0] & (token_idx < live[0]) & (idx >= 0):
-                        cute.arch.atomic_add(
-                            loads.iterator + idx, Int32(1), sem="relaxed", scope="gpu"
-                        )
+                    idx = map_and_record(
+                        topk_idx[token_idx, tid],
+                        token_idx,
+                        table,
+                        counts,
+                        loads,
+                        record,
+                        live,
+                    )
                 weight = cutlass.Float32(topk_weights[token_idx, tid])
                 if cutlass.const_expr(zero_masked_scores):
                     if idx == -1:
@@ -500,14 +523,11 @@ def fused_quant_stage(
         )
     is_nvfp4 = quant_type == "nvfp4"
     if eplb_tables is not None and (
-        not (is_nvfp4 or (quant_type == "mxfp8_e4m3" and mxfp8_normal_scales))
-        or num_experts is not None
-        or batch_invariant
-        or topk_idx_out.dtype != torch.int32
+        num_experts is not None or batch_invariant or topk_idx_out.dtype != torch.int32
     ):
         raise ValueError(
-            "EPLB fusion requires int32 routes and trusted NVFP4 or "
-            "normal-scale MXFP8 staging"
+            "EPLB fusion requires trusted staging with int32 output routes "
+            "and batch invariance disabled"
         )
     if batch_invariant:
         if batch_invariant_quant_kind is not None and (

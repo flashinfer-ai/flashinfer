@@ -489,6 +489,8 @@ class MegaKernelBackend(ABC):
         t: MoEEpTensors,
         workspace: Any,
         eplb_routing: EplbRouting,
+        *,
+        quantize_input: bool,
     ) -> None:
         raise NotImplementedError
 

@@ -21,6 +21,7 @@ NVFP4, MXFP8 E4M3/E5M2, and MXFP4 weights with MXFP8 E4M3 activations.
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 
 import pytest
 import torch
@@ -821,9 +822,17 @@ def _assert_collective_reference(actual, expected, kind):
 @pytest.mark.arch_rubin
 @pytest.mark.parametrize("family", ["inference", "genphase"])
 @pytest.mark.parametrize(
-    "kind,eplb", [("mxfp4_mxfp8", False), ("mxfp4_mxfp8", True), ("nvfp4", True)]
+    "kind,quantize_input,eplb",
+    [("mxfp4_mxfp8", True, False)]
+    + [
+        (kind, quantize_input, True)
+        for kind in ("nvfp4", "mxfp4_mxfp8", "mxfp4", "mxfp8_e4m3", "mxfp8_e5m2")
+        for quantize_input in (True, False)
+    ],
 )
-def test_transformed_expert_updates_in_captured_graph(kind, family, eplb, monkeypatch):
+def test_transformed_expert_updates_in_captured_graph(
+    kind, family, quantize_input, eplb, monkeypatch
+):
     """Replicate experts into physical slots and update their captured weights."""
     import torch.distributed as dist
 
@@ -906,14 +915,21 @@ def test_transformed_expert_updates_in_captured_graph(kind, family, eplb, monkey
             ),
             fleet_params=fleet,
             weights=None,
-            backend=MegaConfig(megakernel=cfg, transformed_weights=transformed),
+            backend=MegaConfig(
+                megakernel=cfg,
+                transformed_weights=transformed,
+                quantize_input=quantize_input,
+            ),
         )
         transformed = layer.get_transformed_weights()
         rows = 0 if eplb and family == "inference" and rank == 0 else NUM_TOKENS
+        activations = x[rank, :rows].clone()
+        xq, sf = quantize(activations, kind)
         t = MoEEpTensors(
-            x[rank, :rows].clone(),
+            activations if quantize_input else xq,
             ids[rank, :rows].clone(),
             scores[rank, :rows].clone(),
+            scales=None if quantize_input else sf,
         )
         physical_ids = t.topk_ids.clone() if eplb else t.topk_ids
         eplb_routing = None
@@ -952,7 +968,6 @@ def test_transformed_expert_updates_in_captured_graph(kind, family, eplb, monkey
             torch.cuda.synchronize()
             reference = torch.empty_like(output)
             if rows:
-                xq, sf = quantize(t.hidden_states, kind)
                 reference = canonical_reference(
                     xq, sf, physical_ids, t.topk_weights, pack, kind, early=False
                 )
@@ -967,6 +982,8 @@ def test_transformed_expert_updates_in_captured_graph(kind, family, eplb, monkey
                 bad_load = (load != eplb_routing.expert_load).any().to(torch.int32)
                 dist.all_reduce(bad_load, op=dist.ReduceOp.MAX)
                 assert not bad_load.item()
+                physical_output = layer.forward(replace(t, topk_ids=physical_ids))
+                _assert_collective_reference(output, physical_output, kind)
 
         if eplb_routing is not None:
             eplb_routing.should_record.fill_(True)

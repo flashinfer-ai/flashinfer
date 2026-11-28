@@ -27,8 +27,19 @@ def _buffers(capacity, hidden, topk, dtype):
     )
 
 
-@pytest.mark.parametrize("kind", ["mxfp4_mxfp8", "nvfp4"])
-def test_eplb_staging_masks_invalid_slots(monkeypatch, kind):
+@pytest.mark.parametrize(
+    "kind,unaligned",
+    [
+        ("mxfp4_mxfp8", False),
+        ("nvfp4", False),
+        ("mxfp4", False),
+        ("mxfp8_e4m3", False),
+        ("mxfp8_e5m2", False),
+        ("mxfp4_mxfp8", True),
+        ("nvfp4", True),
+    ],
+)
+def test_eplb_staging_masks_invalid_slots(monkeypatch, kind, unaligned):
     from flashinfer.moe_ep import EplbRouting
 
     if kind == "nvfp4":
@@ -47,7 +58,13 @@ def test_eplb_staging_masks_invalid_slots(monkeypatch, kind):
     monkeypatch.setenv("FLASHINFER_MEGA_FUSED_STAGE", "1")
     monkeypatch.setenv("FLASHINFER_SM107_MEGA_CHECK_ROUTES", "0")
     rows, capacity, hidden, topk = 6, 32, 512, 4
-    activations = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
+    activations = (
+        torch.empty(
+            rows * hidden + int(unaligned), device="cuda", dtype=torch.bfloat16
+        )[int(unaligned) :]
+        .view(rows, hidden)
+        .normal_()
+    )
     logical = torch.tensor(
         [
             [-1, 0, 1, 2],
@@ -88,9 +105,17 @@ def test_eplb_staging_masks_invalid_slots(monkeypatch, kind):
         if kind == "nvfp4":
             result = _buffers(capacity, hidden, topk, torch.int32)
         else:
+            dtype = {
+                "mxfp4": torch.float4_e2m1fn_x2,
+                "mxfp4_mxfp8": torch.float8_e4m3fn,
+                "mxfp8_e4m3": torch.float8_e4m3fn,
+                "mxfp8_e5m2": torch.float8_e5m2,
+            }[kind]
             result = (
                 torch.empty(
-                    (capacity, hidden), device="cuda", dtype=torch.float8_e4m3fn
+                    (capacity, hidden // 2 if kind == "mxfp4" else hidden),
+                    device="cuda",
+                    dtype=dtype,
                 ),
                 torch.empty(
                     (capacity, hidden // 32), device="cuda", dtype=torch.float8_e8m0fnu
@@ -103,13 +128,15 @@ def test_eplb_staging_masks_invalid_slots(monkeypatch, kind):
 
     expected = buffers()
     actual = buffers()
+    workspace = SimpleNamespace()
     stage_mega_moe_inputs(activations, weights, physical, *expected, **options)
     stage_mega_moe_inputs(
         activations,
         weights,
         logical,
         *actual,
-        eplb_tables=routing._tensors(),
+        workspace=workspace,
+        eplb_routing=routing,
         **options,
     )
     assert torch.equal(actual[2], expected[2])
@@ -136,7 +163,8 @@ def test_eplb_staging_masks_invalid_slots(monkeypatch, kind):
             weights,
             logical,
             *actual,
-            eplb_tables=tables._tensors(),
+            workspace=workspace,
+            eplb_routing=tables,
             **options,
         )
         assert (actual[2][:rows] == expert).all()

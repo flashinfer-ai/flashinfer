@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import os
+from typing import TYPE_CHECKING
 
 import torch
+
+if TYPE_CHECKING:
+    from ......tensors import EplbRouting
 
 
 def stage_mega_moe_inputs(
@@ -20,7 +24,7 @@ def stage_mega_moe_inputs(
     batch_invariant: bool = False,
     num_experts: int | None = None,
     workspace=None,
-    eplb_tables: tuple[torch.Tensor, ...] | None = None,
+    eplb_routing: EplbRouting | None = None,
 ) -> int:
     """bf16 ``hidden_states`` -> packed NVFP4 activation + FP8-E4M3 block scales.
 
@@ -41,10 +45,13 @@ def stage_mega_moe_inputs(
     enable_route_checks = (
         os.environ.get("FLASHINFER_SM107_MEGA_CHECK_ROUTES", "0") != "0"
     )
-    if eplb_tables is not None and (
-        batch_invariant or not enable_fused_stage or enable_route_checks
+    if eplb_routing is not None and (
+        batch_invariant
+        or not enable_fused_stage
+        or enable_route_checks
+        or topk_idx_out.dtype != torch.int32
     ):
-        raise ValueError("Logical EPLB routes require trusted fused input staging")
+        raise ValueError("Logical EPLB routes require trusted fused route staging")
 
     num_tokens, hidden = hidden_states.shape
     capacity = x_nvfp4.shape[0]
@@ -80,10 +87,6 @@ def stage_mega_moe_inputs(
         and topk_weights.data_ptr() % 16 == 0
         and topk_weights.dtype in (torch.float16, torch.bfloat16, torch.float32)
     )
-    if eplb_tables is not None and (
-        not fused_stage or topk_idx_out.dtype != torch.int32
-    ):
-        raise ValueError("Logical EPLB routes require trusted fused input staging")
     check_routes = num_experts is not None and enable_route_checks
     fused_check = (
         check_routes
@@ -124,7 +127,7 @@ def stage_mega_moe_inputs(
             and os.environ.get("FLASHINFER_SM107_FUSED_TAIL_MASK", "1") != "0",
             zero_masked_scores=False,
             batch_invariant=batch_invariant,
-            eplb_tables=eplb_tables,
+            eplb_tables=eplb_routing._tensors() if eplb_routing is not None else None,
         )
         return num_tokens
 
@@ -145,8 +148,20 @@ def stage_mega_moe_inputs(
     x_nvfp4[:num_tokens].view(torch.uint8).copy_(q.view(torch.uint8))
     x_sf[:num_tokens].view(torch.uint8).zero_()
     x_sf[:num_tokens, :hidden_sf_cols].view(torch.uint8).copy_(sf.view(torch.uint8))
-    topk_idx_out[:num_tokens].copy_(topk_ids.to(torch.int32))
-    topk_weights_out[:num_tokens].copy_(topk_weights)
+    if eplb_routing is None:
+        topk_idx_out[:num_tokens].copy_(topk_ids.to(torch.int32))
+        topk_weights_out[:num_tokens].copy_(topk_weights)
+    else:
+        from ..routing_staging import stage_routes
+
+        stage_routes(
+            topk_ids,
+            topk_weights,
+            topk_idx_out,
+            topk_weights_out,
+            workspace=workspace,
+            eplb_routing=eplb_routing,
+        )
     if num_tokens < capacity:
         topk_idx_out[num_tokens:capacity].fill_(-1)
     return num_tokens

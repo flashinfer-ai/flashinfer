@@ -6,7 +6,6 @@ CUDA and CuTe DSL imports are deferred until the backend is used.
 
 from __future__ import annotations
 
-import os
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -22,6 +21,7 @@ from ......core.validation.common import (
 )
 from ......weights import MoEWeightPack
 from ..validation import (
+    validate_eplb_staging,
     validate_input_norm_const,
     validate_nvfp4_scalars,
     validate_routing_values,
@@ -363,33 +363,19 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
         *,
         quantize_input: bool,
     ) -> None:
-        if (
-            not quantize_input
-            or self._kernel_config.knobs == "auto"
-            or self._kernel_config.batch_invariant
-            or os.environ.get("FLASHINFER_MEGA_FUSED_STAGE", "1") == "0"
-            or os.environ.get("FLASHINFER_SM107_MEGA_CHECK_ROUTES", "0") != "0"
-        ):
-            raise MoEEpConfigError(
-                "EPLB routing requires fixed SM107 fused NVFP4 input staging with "
-                "batch invariance and route checks disabled"
-            )
-        if (
-            eplb_routing.expert_load.numel() != fleet_params.num_experts
-            or eplb_routing.expert_load.device != t.hidden_states.device
-        ):
-            raise MoEEpConfigError(
-                "EPLB routing requires one load counter per physical expert "
-                "on the input CUDA device"
-            )
+        validate_eplb_staging(self._kernel_config, t, fleet_params, eplb_routing)
 
     def stage_inputs_with_eplb(
         self,
         t: MoEEpTensors,
         workspace: Any,
         eplb_routing: EplbRouting,
+        *,
+        quantize_input: bool,
     ) -> None:
-        self.stage_inputs(t, workspace, quantize_input=True, eplb_routing=eplb_routing)
+        self.stage_inputs(
+            t, workspace, quantize_input=quantize_input, eplb_routing=eplb_routing
+        )
 
     def stage_inputs(
         self,
@@ -417,9 +403,7 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
                 batch_invariant=self._kernel_config.batch_invariant,
                 num_experts=workspace.config.num_total_experts,
                 workspace=workspace,
-                eplb_tables=eplb_routing._tensors()
-                if eplb_routing is not None
-                else None,
+                eplb_routing=eplb_routing,
             )
             workspace.note_staged_tokens(staged)
             return
@@ -450,6 +434,7 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
                 workspace.topk_idx,
                 workspace.topk_weights,
                 workspace=workspace,
+                eplb_routing=eplb_routing,
             )
         if num_tokens < capacity:
             workspace.topk_idx[num_tokens:capacity].fill_(-1)
