@@ -42,35 +42,79 @@ MXFP4_PULL_DEFAULTS: dict[str, Any] = {
     "dispatch_pull_batch": 1,
     "dispatch_pull_rotate": False,
     "fc2_row_store": True,
+    # Decode forms of the megakernel (same output bytes; TUNING.md). A kernel
+    # layout that cannot take one is built without it.
+    #   CTA 0 alone prepares the dispatch and runs the first NVLink barrier.
+    "solo_dispatch_preamble": False,
+    #   Every CTA but CTA 0 returns after its roles.
+    "early_cta_exit": False,
+    #   (math, producers, dispatch) registers per thread of the unfolded
+    #   swap-AB layout; None = the fitted warpgroup plan.
+    "warpgroup_reg_budget": None,
+    #   Load the next K128 stage while the current WGMMAs run (N64 / N72 /
+    #   N80 tiles).
+    "k128_mainloop_prefetch": True,
+    #   Skip FC1 store chunks of a task without a valid token.
+    "skip_empty_epilogue": False,
+    #   -1 = the serial pull's row choose unrolled; 0 = one run-time loop.
+    "dispatch_choose_unroll": -1,
+    #   The live count push of CTA 0 as one run-time loop.
+    "dispatch_count_loop": False,
+    #   A task whose valid tokens fit 8 or 16 runs FC1 and FC2 with that
+    #   WGMMA token width (MXFP4, tile 256x32x128).
+    "tail_width_select": False,
 }
+_BOOL_FIELDS = (
+    "compact_pull_buffer",
+    "fc2_row_store",
+    "solo_dispatch_preamble",
+    "early_cta_exit",
+    "k128_mainloop_prefetch",
+    "skip_empty_epilogue",
+    "dispatch_count_loop",
+    "tail_width_select",
+)
 
 
 def _normalize_pull_fields(
     tactic: Mapping[str, Any], core: Mapping[str, Any]
 ) -> dict[str, Any]:
-    compact = tactic.get("compact_pull_buffer", False)
-    batch = tactic.get("dispatch_pull_batch", 1)
-    rotate = tactic.get("dispatch_pull_rotate", False)
-    row_store = tactic.get("fc2_row_store", True)
-    if type(compact) is not bool:
-        raise ValueError("compact_pull_buffer must be a bool")
-    if type(row_store) is not bool:
-        raise ValueError("fc2_row_store must be a bool")
+    selected = {
+        name: tactic.get(name, default) for name, default in MXFP4_PULL_DEFAULTS.items()
+    }
+    for name in _BOOL_FIELDS:
+        if type(selected[name]) is not bool:
+            raise ValueError(f"{name} must be a bool")
     validate_dispatch_pull(
-        compact_pull_buffer=compact,
-        dispatch_pull_batch=batch,
-        dispatch_pull_rotate=rotate,
+        compact_pull_buffer=selected["compact_pull_buffer"],
+        dispatch_pull_batch=selected["dispatch_pull_batch"],
+        dispatch_pull_rotate=selected["dispatch_pull_rotate"],
         token_back_mode=core["token_back_mode"],
         dedup_dispatch=core["dedup_dispatch"],
         grouped_token_back=core["grouped_token_back"],
         active_dispatch_warps=core["active_dispatch_warps"],
     )
-    selected = {
-        "compact_pull_buffer": compact,
-        "dispatch_pull_batch": batch,
-        "dispatch_pull_rotate": rotate,
-        "fc2_row_store": row_store,
-    }
+    budget = selected["warpgroup_reg_budget"]
+    if budget is not None:
+        if (
+            not isinstance(budget, (tuple, list))
+            or len(budget) != 3
+            or any(type(v) is not int or v % 8 for v in budget)
+            or not 128 <= budget[0] <= 256
+            or not (24 <= budget[1] <= 128 and 24 <= budget[2] <= 128)
+            or 8 * budget[0] + 4 * budget[1] + 4 * budget[2] > 2048
+        ):
+            raise ValueError(
+                "warpgroup_reg_budget must be (math, producers, dispatch) "
+                "registers in multiples of 8: math 128..256, producers and "
+                "dispatch 24..128, 8 * math + 4 * producers + 4 * dispatch "
+                "<= 2048"
+            )
+        selected["warpgroup_reg_budget"] = tuple(budget)
+    if selected["dispatch_choose_unroll"] not in (-1, 0) or (
+        type(selected["dispatch_choose_unroll"]) is not int
+    ):
+        raise ValueError("dispatch_choose_unroll must be -1 or 0")
     return {
         name: value
         for name, value in selected.items()
@@ -275,6 +319,7 @@ def _strategy(
     compact: bool = False,
     batch: int = 1,
     rotate: bool = False,
+    **fields: Any,
 ) -> dict[str, Any]:
     return normalize_mxfp4_optimization_tactic(
         dict(
@@ -285,6 +330,7 @@ def _strategy(
             compact_pull_buffer=compact,
             dispatch_pull_batch=batch,
             dispatch_pull_rotate=rotate,
+            **fields,
         )
     )
 
@@ -465,6 +511,11 @@ def _fused_default_table(
     return {}
 
 
+def _table_key(table: Mapping[int, Any], max_tokens: int) -> int:
+    """Smallest key at or above ``max_tokens``; the largest key above the table."""
+    return next((key for key in sorted(table) if max_tokens <= key), max(table))
+
+
 # Token-tile widths for the folded M256 N64 defaults. One N72/N80 task holds an
 # expert's 65-72/65-80 rows where N64 needs a second, nearly empty tile (H200
 # measurements in TUNING.md); at equal tile counts the wider tiles measured 3-15%
@@ -536,11 +587,7 @@ def hopper_mxfp4_fused_default_tactic(
     )
     if not table:
         return None
-    bucket = next(
-        (b for b in MXFP4_FUSED_DEFAULT_TOKEN_BUCKETS if max_tokens <= b),
-        MXFP4_FUSED_DEFAULT_TOKEN_BUCKETS[-1],
-    )
-    tactic = dict(table[bucket])
+    tactic = dict(table[_table_key(table, max_tokens)])
     if num_topk is not None:
         tactic = _row_tiled(tactic, max_tokens * num_topk * world_size, num_experts)
     try:
