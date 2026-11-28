@@ -3014,6 +3014,7 @@ _CAKE_MLA_AUTO_OFFERS: Dict[
     ("sm_103a", 152, "bfloat16", 32, 2, True): (
         ("mla_bf16_splitkv", 4096, 2, 3),
         ("mla_bf16_splitkv", 8192, 2, 3),
+        ("mla_bf16_splitkv", 524288, 1, 1),
     ),
     ("sm_103a", 152, "bfloat16", 64, 1, False): (
         ("mla_bf16_splitkv", 4096, 1, 1),
@@ -3048,6 +3049,7 @@ _CAKE_MLA_AUTO_OFFERS: Dict[
     ("sm_103a", 152, "bfloat16", 64, 2, True): (
         ("mla_bf16_splitkv", 8192, 2, 3),
         ("mla_bf16_splitkv", 16384, 1, 1),
+        ("mla_bf16_splitkv", 524288, 1, 1),
     ),
     ("sm_103a", 152, "float8_e4m3fn", 64, 1, False): (
         ("mla_fp8_page64_pdl", 128, 16, 63),
