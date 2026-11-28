@@ -5826,6 +5826,22 @@ def test_moe_num_active_tokens_mxfp8_fp32_output():
     assert torch.equal(out_fp32[:num_active].to(torch.bfloat16), out_bf16[:num_active])
 
 
+@pytest.mark.parametrize("ep_size", [1, 2])
+@_CUTLASS_MOE_ARCH_SKIP
+def test_moe_num_active_tokens_zero(ep_size):
+    """A zero count is a legitimate step (a rank without live tokens inside a replayed graph): the
+    kernels run with no local row and leave the output untouched, on a single rank as on an
+    expert-parallel one. The grouped GEMMs take their problem shapes from the device offsets, so
+    no padding is involved."""
+    case = _num_active_tokens_case(128, 1, ep_size=ep_size, ep_rank=ep_size - 1)
+    case["count"].fill_(0)
+    case["num_active"] = 0
+    for output_dtype in (torch.bfloat16, torch.float32):
+        out = _nat_bounded(case, output_dtype, profile_ids=[-1, -1])
+        torch.cuda.synchronize()
+        assert torch.equal(out, torch.full_like(out, _NAT_FILL))
+
+
 @_CUTLASS_MOE_ARCH_SKIP
 def test_moe_num_active_tokens_rejections():
     """The contract checks on the count and on fp32 output fire before any kernel work."""
@@ -5846,6 +5862,10 @@ def test_moe_num_active_tokens_rejections():
         call(num_active_tokens=count, backend="cake")
     with pytest.raises(ValueError, match="not supported in min_latency_mode"):
         call(num_active_tokens=count, min_latency_mode=True)
+    with pytest.raises(
+        ValueError, match="not supported with use_deepseek_fp8_block_scale"
+    ):
+        call(num_active_tokens=count, use_deepseek_fp8_block_scale=True)
     with pytest.raises(ValueError, match="Invalid dtype of num_active_tokens"):
         call(num_active_tokens=count.to(torch.int64))
     with pytest.raises(ValueError, match="Invalid device of num_active_tokens"):

@@ -4762,6 +4762,10 @@ void CutlassMoeFCRunner<
     }
 
     int64_t* gemm_expert_first_token_offset = expert_first_token_offset_;
+    // A device token count can leave a single rank (or an all-to-all rank) with no local row,
+    // which the padding below does not cover; the binding rejects the combination.
+    TLLM_CHECK_WITH_INFO(!(use_deepseek_fp8_block_scale && num_active_tokens_ptr != nullptr),
+                         "num_active_tokens is not supported with DeepSeek FP8 block scaling");
     // Grouped FP8 block-scale GEMMs need at least one local row. For an empty EP
     // rank, pad a zero row using separate GEMM offsets. Preserve routing metadata
     // so the all-gather/reduce-scatter finalizer discards the dummy row. A call
