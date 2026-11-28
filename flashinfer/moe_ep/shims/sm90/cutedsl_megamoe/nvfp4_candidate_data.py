@@ -123,6 +123,37 @@ _H200_REFERENCE = dict(
     kperm=64,
 )
 
+# 8-rank serving shapes (hidden, intermediate, experts, top-k): the MXFP4
+# table of the shape with lockstep scales and no FC1 overlap, plus NVFP4
+# overrides for LUT replicas, the pull buffer, and shape-specific fields.
+NVFP4_EP8_OVERRIDES: dict[tuple, dict[int, dict]] = {
+    (2560, 640, 512, 10): {
+        32: dict(nvfp4_lut_replicas=1),
+        48: dict(nvfp4_lut_replicas=1),
+        160: dict(
+            skip_empty_epilogue=False,
+            tail_width_select=False,
+            nvfp4_lut_replicas=1,
+        ),
+        256: dict(group_hint=330),
+        1024: dict(group_hint=330, nvfp4_lut_replicas=2),
+        8192: dict(nvfp4_lut_replicas=1),
+    },
+    (7168, 3072, 384, 6): {
+        1: dict(nvfp4_lut_replicas=1),
+        64: dict(nvfp4_lut_replicas=1),
+        512: dict(nvfp4_lut_replicas=1),
+    },
+    (4096, 2048, 256, 6): {
+        8: dict(nvfp4_lut_replicas=1),
+        32: dict(nvfp4_lut_replicas=1),
+        48: dict(nvfp4_lut_replicas=1),
+        128: dict(nvfp4_lut_replicas=1),
+        1024: dict(nvfp4_lut_replicas=2),
+        8192: dict(compact_pull_buffer=True, nvfp4_lut_replicas=4),
+    },
+}
+
 # Capacity: (seed index, independent-scale-ring LUT replicas or None, overlap).
 _DEFAULTS = {
     8: (0, None, False),

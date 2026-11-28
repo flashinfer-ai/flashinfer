@@ -410,6 +410,12 @@ class MoEEpMegaLayer(nn.Module):
         return self._kernel.supports_output_view
 
     @property
+    def default_workspace_capacities(self) -> tuple[int, ...] | None:
+        """Per-rank token capacities the backend's default tactics for this
+        layer were measured at (create workspaces with these), or None."""
+        return self._kernel.default_workspace_capacities(self._fleet_params)
+
+    @property
     def supports_direct_output(self) -> bool:
         """Whether ``forward(direct_output=True)`` is supported."""
         return self._kernel.supports_direct_output

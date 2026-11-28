@@ -457,6 +457,111 @@ def _k128_fused_defaults() -> dict[int, dict[str, Any]]:
     }
 
 
+_ONE_GROUP = 1 << 20
+_REG_BUDGET = (184, 96, 48)
+
+
+def _decode(tile, *, loops=True, **options) -> dict[str, Any]:
+    """An unfolded store-server tactic; ``loops`` = both dispatch loop fields."""
+    core = {
+        name: options.pop(name)
+        for name in (
+            "cluster",
+            "load_balance",
+            "active_dispatch_warps",
+            "dedup_dispatch",
+        )
+        if name in options
+    }
+    if loops:
+        options.update(dispatch_choose_unroll=0, dispatch_count_loop=True)
+    return _strategy(
+        _tactic(
+            tile,
+            group_hint=options.pop("group_hint", _ONE_GROUP),
+            stages=1,
+            fc1_store_offload=True,
+            **{"cluster": (1, 1, 1), **core},
+        ),
+        **options,
+    )
+
+
+def _folded(tile_n, group_hint, stages=1, cluster=(2, 1, 1), **fields):
+    return _strategy(
+        dict(
+            _folded_n64(256, group_hint, stages, cluster=cluster),
+            mma_tiler_mnk=(256, tile_n, 256),
+        ),
+        **fields,
+    )
+
+
+# 8-rank defaults selected in H200 serving runs in November 2026, keyed by
+# the workspace capacities they ran at. The DeepSeek-V4-Pro 512 entry takes
+# the compact pull buffer from kernel timing in December 2026.
+def _qwen_ep8_defaults() -> dict[int, dict[str, Any]]:
+    overlap = dict(solo_dispatch_preamble=True, early_cta_exit=True)
+    n64 = dict(loops=False, warpgroup_reg_budget=_REG_BUDGET)
+    return {
+        32: _decode((256, 16, 128), group_hint=330, **overlap),
+        48: _decode((256, 16, 128), warpgroup_reg_budget=_REG_BUDGET),
+        160: _decode(
+            (256, 32, 128),
+            warpgroup_reg_budget=_REG_BUDGET,
+            skip_empty_epilogue=True,
+            tail_width_select=True,
+        ),
+        256: _decode((256, 64, 128), **n64),
+        1024: _decode((256, 64, 128), **n64),
+        8192: _decode(
+            (256, 64, 128), dedup_dispatch=True, k128_mainloop_prefetch=False, **n64
+        ),
+    }
+
+
+def _pro_ep8_defaults() -> dict[int, dict[str, Any]]:
+    one_warp = dict(active_dispatch_warps=1, early_cta_exit=True)
+    return {
+        1: _decode(
+            (256, 16, 256),
+            group_hint=132,
+            cluster=(2, 1, 1),
+            load_balance="static",
+            solo_dispatch_preamble=True,
+            **one_warp,
+        ),
+        64: _decode((256, 16, 256), **one_warp),
+        512: _folded(80, 512, compact=True),
+    }
+
+
+def _flash_ep8_defaults() -> dict[int, dict[str, Any]]:
+    overlap = dict(solo_dispatch_preamble=True, early_cta_exit=True)
+    t16 = _decode((256, 16, 256), **overlap)
+    return {
+        8: _decode((256, 16, 256), cluster=(2, 1, 1), load_balance="static", **overlap),
+        16: t16,
+        32: t16,
+        48: _decode((256, 32, 256), active_dispatch_warps=1, **overlap),
+        128: _decode(
+            (256, 32, 256),
+            active_dispatch_warps=2,
+            early_cta_exit=True,
+            warpgroup_reg_budget=_REG_BUDGET,
+        ),
+        256: _folded(
+            64,
+            _ONE_GROUP,
+            cluster=(1, 1, 1),
+            dispatch_choose_unroll=0,
+            dispatch_count_loop=True,
+        ),
+        1024: _folded(64, 528, stages=2),
+        8192: _folded(80, _ONE_GROUP),
+    }
+
+
 # Per-bucket defaults measured on H200 with block-permutation routing in
 # October 2026, as complete tactics including strategy and pull fields. Each
 # table serves only the shape it was measured on; other shapes keep the legacy
@@ -483,6 +588,23 @@ _FUSED_DEFAULTS = {
                 num_topk=10,
             ),
             _k128_fused_defaults(),
+        ),
+        *(
+            (dict(shape, world_size=8), table)
+            for shape, table in (
+                (
+                    dict(hidden=2560, intermediate=640, num_experts=512, num_topk=10),
+                    _qwen_ep8_defaults(),
+                ),
+                (
+                    dict(hidden=7168, intermediate=3072, num_experts=384, num_topk=6),
+                    _pro_ep8_defaults(),
+                ),
+                (
+                    dict(hidden=4096, intermediate=2048, num_experts=256, num_topk=6),
+                    _flash_ep8_defaults(),
+                ),
+            )
         ),
     ),
 }
@@ -513,9 +635,50 @@ def _fused_default_table(
     return {}
 
 
+def _has_shared_default(max_tokens: int, routing_profile: str, **shape: int) -> bool:
+    """Whether the shared FP4 defaults have an entry for this shape and bucket
+    (at either FC2 scale block); it is used instead of a table entry."""
+    return any(
+        hopper_fp4_shared_default_tactic(
+            max_tokens,
+            routing_profile=routing_profile,
+            fc2_act_scale_k=scale_k,
+            **shape,
+        )
+        is not None
+        for scale_k in (64, 128)
+    )
+
+
 def _table_key(table: Mapping[int, Any], max_tokens: int) -> int:
     """Smallest key at or above ``max_tokens``; the largest key above the table."""
     return next((key for key in sorted(table) if max_tokens <= key), max(table))
+
+
+def hopper_mxfp4_default_capacities(
+    *,
+    hidden: int,
+    intermediate: int,
+    num_experts: int,
+    world_size: int,
+    num_topk: int,
+    routing_profile: str = MXFP4_BLOCK_PERMUTATION_ROUTING_PROFILE,
+) -> tuple[int, ...] | None:
+    """Workspace capacities the shape's default table was measured at, or None
+    for a shape without a table or with a table over the token buckets."""
+    keys = tuple(
+        sorted(
+            _fused_default_table(
+                routing_profile,
+                hidden=hidden,
+                intermediate=intermediate,
+                num_experts=num_experts,
+                world_size=world_size,
+                num_topk=num_topk,
+            )
+        )
+    )
+    return keys if keys and keys != MXFP4_FUSED_DEFAULT_TOKEN_BUCKETS else None
 
 
 # Token-tile widths for the folded M256 N64 defaults. One N72/N80 task holds an
@@ -571,9 +734,10 @@ def hopper_mxfp4_fused_default_tactic(
     64/72/80 that needs the fewest tiles for the balanced rows per expert,
     ``max_tokens * num_topk * world_size / num_experts``.
 
-    Returns None for a shape or routing profile without a measured table, or
-    when the bucket's tactic is not eligible for this model/EP shape; the
-    caller then keeps the legacy heuristic.
+    Returns None for a shape or routing profile without a measured table,
+    for a bucket the shared FP4 defaults serve (``num_topk`` given), or when
+    the bucket's tactic is not eligible for this model/EP shape; the caller
+    then keeps the shared default or the legacy heuristic.
     """
     if type(max_tokens) is not int or max_tokens <= 0:
         raise ValueError("max_tokens must be a positive integer")
@@ -588,6 +752,16 @@ def hopper_mxfp4_fused_default_tactic(
         num_topk=num_topk,
     )
     if not table:
+        return None
+    if num_topk is not None and _has_shared_default(
+        max_tokens,
+        routing_profile,
+        hidden=hidden,
+        intermediate=intermediate,
+        num_experts=num_experts,
+        world_size=world_size,
+        num_topk=num_topk,
+    ):
         return None
     tactic = dict(table[_table_key(table, max_tokens)])
     if num_topk is not None:

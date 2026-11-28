@@ -561,6 +561,13 @@ class MegaKernelBackend(ABC):
         }
         return self.compute(workspace, transformed_weights, output=output, **options)
 
+    def default_workspace_capacities(
+        self, fleet_params: FleetParams
+    ) -> "tuple[int, ...] | None":
+        """Per-rank token capacities the default tactics of this model shape
+        and world size were measured at, ascending; None without such a table."""
+        return None
+
     def eager_flat_plan(self, workspace: Any, transformed_weights: Any) -> Any:
         """Backend state for the layer's flat path behind a completed direct
         forward on ``workspace``, or None (not supported)."""

@@ -109,6 +109,23 @@ class Sm90PullMxfp4MegaKernelBackend(MegaKernelBackend):
     supports_output_view = True
     supports_direct_output = True
 
+    def default_workspace_capacities(
+        self, fleet_params: FleetParams
+    ) -> tuple[int, ...] | None:
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_optimization import (
+            hopper_mxfp4_default_capacities,
+        )
+
+        k = self._kernel_config
+        return hopper_mxfp4_default_capacities(
+            hidden=fleet_params.token_hidden_size,
+            intermediate=k.intermediate_size,
+            num_experts=fleet_params.num_experts,
+            world_size=self.ep_world_size,
+            num_topk=k.top_k,
+            routing_profile=k.routing_profile,
+        )
+
     def eager_flat_plan(
         self, workspace: Any, transformed_weights: TransformedMegaWeights
     ) -> Any:
