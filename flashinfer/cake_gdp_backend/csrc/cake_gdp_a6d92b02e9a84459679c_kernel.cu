@@ -205,7 +205,7 @@ __device__ __forceinline__ uint32_t make_warp_uniform(uint32_t val) {
 extern "C" {
 
 __global__ __launch_bounds__(384, LAUNCH_MIN_BLOCKS) void
-kernel_cake_gdp_7e84494e4fcdb63173a1(const __grid_constant__ CUtensorMap Q, const __grid_constant__ CUtensorMap K, const __grid_constant__ CUtensorMap V, __nv_bfloat16* __restrict__ O, const __grid_constant__ CUtensorMap Omap, uint8_t* __restrict__ tmap_ws, float* __restrict__ gate, float* __restrict__ beta, int* __restrict__ cu_seqlens, int* __restrict__ items, float* __restrict__ initial_state, float* __restrict__ output_state, long long state_stride_slot, float scale, int num_items, int total_tokens, int num_heads, int num_householder, int flags, uint8_t* __restrict__ split_ws, int num_seqs)
+kernel_cake_gdp_a6d92b02e9a84459679c(const __grid_constant__ CUtensorMap Q, const __grid_constant__ CUtensorMap K, const __grid_constant__ CUtensorMap V, __nv_bfloat16* __restrict__ O, const __grid_constant__ CUtensorMap Omap, uint8_t* __restrict__ tmap_ws, float* __restrict__ gate, float* __restrict__ beta, int* __restrict__ cu_seqlens, int* __restrict__ items, float* __restrict__ initial_state, float* __restrict__ output_state, long long state_stride_slot, float scale, int num_items, int total_tokens, int num_heads, int num_householder, int flags, uint8_t* __restrict__ split_ws, int num_seqs, int* __restrict__ state_indices, int* __restrict__ output_state_indices, long long initial_state_stride_slot, long long output_state_stride_slot, long long initial_state_size_p0, long long output_state_size_p0)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -434,7 +434,7 @@ kernel_cake_gdp_7e84494e4fcdb63173a1(const __grid_constant__ CUtensorMap Q, cons
 
     // Kernel post-init ops
     if (warp >= 8 && warp <= 11) {
-        asm volatile("setmaxnreg.dec.sync.aligned.u32 32;");
+        asm volatile("setmaxnreg.dec.sync.aligned.u32 40;");
     }
 
     // ---- Role: cg0 ----
@@ -479,9 +479,34 @@ kernel_cake_gdp_7e84494e4fcdb63173a1(const __grid_constant__ CUtensorMap Q, cons
                 tokend = ((end < tokend) ? end : tokend);
                 int cstart = sp_lo;
                 int abs0 = cut;
+                if (sp_lo == 0 && sp_num != 0 && 2 * (((end - start) * num_hh + 127) / 128) > 256) {
+                    if ((flags & 8) == 0) {
+                        abs0 = 0;
+                    }
+                }
                 int nch = ((sp_num == 0) ? 0 : (tokend - start + 63) / 64 * num_hh - sp_lo);
                 int wstart = cut;
                 int owns_end = (((sp_num > 0 || cut == 0) && sp_wend == 2 * (((end - start) * num_hh + 127) / 128)) ? 1 : 0);
+                int dc_chunks = 2 * (((end - start) * num_hh + 127) / 128);
+                if (dc_chunks > 256 && (flags & 8) == 0) {
+                    if (abs0 != 0 && cut <= 256) {
+                        abs0 = -cut;
+                    }
+                    if (owns_end != 0 && cut > 0) {
+                        int dc_sp = ((span < 0) ? -span : span);
+                        int dc_q = (((num_hh & 1) == 0) ? num_hh : 2 * num_hh);
+                        int dc_cp = (dc_chunks + dc_q - 1) / dc_q * dc_q;
+                        int dc_ph = 0;
+                        if (span < 0) {
+                            dc_ph = head * dc_cp - head * dc_cp / dc_sp * dc_sp;
+                        }
+                        int dc_x0 = dc_sp - dc_ph;
+                        int dc_lim = ((cut - 1 < 256) ? cut - 1 : 256);
+                        if (dc_sp > 0 && dc_lim >= dc_x0) {
+                            owns_end = 2 + (dc_lim - dc_x0) / dc_sp;
+                        }
+                    }
+                }
                 int npairs0 = (nch + 1) / 2;
                 int blk0c = cstart / num_hh;
                 int cb0c = cstart - blk0c * num_hh;
@@ -1181,7 +1206,7 @@ kernel_cake_gdp_7e84494e4fcdb63173a1(const __grid_constant__ CUtensorMap Q, cons
     }
     // ---- Role: cg1 ----
     if (warp >= 4 && warp <= 7) {
-        asm volatile("setmaxnreg.inc.sync.aligned.u32 248;");
+        asm volatile("setmaxnreg.inc.sync.aligned.u32 240;");
         { // cg1_main
             int warp_id_in_role_1 = warp - 4;
             int warp1 = warp_id_in_role_1;
@@ -1252,6 +1277,8 @@ kernel_cake_gdp_7e84494e4fcdb63173a1(const __grid_constant__ CUtensorMap Q, cons
                         int pj_go = ((pj_span < 0 && pj_cut >= pj_chunks) ? 0 : 1);
                         int pj_prev = 0;
                         int pj_tot = 0;
+                        int pj_ns = ((pj_chunks > 256 && (flags & 8) == 0) ? 1 : 0);
+                        int pj_wu = ((pj_ns != 0) ? 256 : 128);
                         while (pj_go != 0) {
                             pj_go = ((pj_fw == 0 || pj_fw <= 48 && pj_x < pj_chunks && pj_span != 0) ? 1 : 0);
                             if (pj_go != 0) {
@@ -1603,190 +1630,199 @@ kernel_cake_gdp_7e84494e4fcdb63173a1(const __grid_constant__ CUtensorMap Q, cons
                                             }
                                         }
                                         pk_b = pk_b + 1;
-                                        pk_go = ((w == 0 && pk_b < 16 && pk_x0 - 8 > 0) ? 1 : 0);
+                                        pk_go = ((w == 0 && pk_b < pj_wu / 8 && pk_x0 - 8 > 0) ? 1 : 0);
                                     }
                                     pj_w = w;
+                                    if (pj_w == 0 && pj_x <= 256 && pj_ns != 0) {
+                                        pj_w = pj_x;
+                                    }
                                 }
                                 if (pj_fw > 0) {
-                                    int pj_inc = ((pj_prev > 0 && pj_x <= 128) ? 1 : 0);
-                                    int pj_wlo = ((pj_inc != 0) ? pj_prev : 0);
-                                    int pj_wacc = ((pj_inc != 0) ? pj_tot : 0);
-                                    int pw_lane = lane;
-                                    int pw_c0 = pj_x - 128;
-                                    if (pw_c0 < pj_wlo) {
-                                        pw_c0 = pj_wlo;
+                                    int pj_near = ((pj_x <= 256 && pj_ns != 0) ? 1 : 0);
+                                    if (pj_near != 0) {
+                                        pj_w = 1;
                                     }
-                                    int pw_tlo = (pw_c0 * 64 + num_hh - 1) / num_hh;
-                                    int pw_thi = (pj_x * 64 + num_hh - 1) / num_hh;
-                                    if (pw_thi > pj_e0 - pj_s0) {
-                                        pw_thi = pj_e0 - pj_s0;
-                                    }
-                                    int pw_acc = pj_wacc;
-                                    int hit = 0;
-                                    int pw_b = pw_thi;
-                                    float pw_g[8];
-                                    float pw_n[8];
-                                    int pw_t_0 = pw_b - 256 + pw_lane;
-                                    pw_g[0] = 1.0f;
-                                    if (pw_t_0 >= pw_tlo) {
-                                        pw_g[0] = gate[(pj_s0 + pw_t_0) * num_heads + pj_head];
-                                    }
-                                    int pw_t_1 = pw_b - 256 + 32 + pw_lane;
-                                    pw_g[1] = 1.0f;
-                                    if (pw_t_1 >= pw_tlo) {
-                                        pw_g[1] = gate[(pj_s0 + pw_t_1) * num_heads + pj_head];
-                                    }
-                                    int pw_t_2 = pw_b - 256 + 64 + pw_lane;
-                                    pw_g[2] = 1.0f;
-                                    if (pw_t_2 >= pw_tlo) {
-                                        pw_g[2] = gate[(pj_s0 + pw_t_2) * num_heads + pj_head];
-                                    }
-                                    int pw_t_3 = pw_b - 256 + 96 + pw_lane;
-                                    pw_g[3] = 1.0f;
-                                    if (pw_t_3 >= pw_tlo) {
-                                        pw_g[3] = gate[(pj_s0 + pw_t_3) * num_heads + pj_head];
-                                    }
-                                    int pw_t_4 = pw_b - 256 + 128 + pw_lane;
-                                    pw_g[4] = 1.0f;
-                                    if (pw_t_4 >= pw_tlo) {
-                                        pw_g[4] = gate[(pj_s0 + pw_t_4) * num_heads + pj_head];
-                                    }
-                                    int pw_t_5 = pw_b - 256 + 160 + pw_lane;
-                                    pw_g[5] = 1.0f;
-                                    if (pw_t_5 >= pw_tlo) {
-                                        pw_g[5] = gate[(pj_s0 + pw_t_5) * num_heads + pj_head];
-                                    }
-                                    int pw_t_6 = pw_b - 256 + 192 + pw_lane;
-                                    pw_g[6] = 1.0f;
-                                    if (pw_t_6 >= pw_tlo) {
-                                        pw_g[6] = gate[(pj_s0 + pw_t_6) * num_heads + pj_head];
-                                    }
-                                    int pw_t_7 = pw_b - 256 + 224 + pw_lane;
-                                    pw_g[7] = 1.0f;
-                                    if (pw_t_7 >= pw_tlo) {
-                                        pw_g[7] = gate[(pj_s0 + pw_t_7) * num_heads + pj_head];
-                                    }
-                                    int pw_go = ((pw_b > pw_tlo) ? 1 : 0);
-                                    while (pw_go != 0) {
-                                        int pw_tn_0 = pw_b - 512 + pw_lane;
-                                        pw_n[0] = 1.0f;
-                                        if (pw_tn_0 >= pw_tlo) {
-                                            pw_n[0] = gate[(pj_s0 + pw_tn_0) * num_heads + pj_head];
+                                    if (pj_near == 0) {
+                                        int pj_inc = ((pj_prev > 0 && pj_x <= pj_wu) ? 1 : 0);
+                                        int pj_wlo = ((pj_inc != 0) ? pj_prev : 0);
+                                        int pj_wacc = ((pj_inc != 0) ? pj_tot : 0);
+                                        int pw_lane = lane;
+                                        int pw_c0 = pj_x - pj_wu;
+                                        if (pw_c0 < pj_wlo) {
+                                            pw_c0 = pj_wlo;
                                         }
-                                        int pw_tn_1 = pw_b - 512 + 32 + pw_lane;
-                                        pw_n[1] = 1.0f;
-                                        if (pw_tn_1 >= pw_tlo) {
-                                            pw_n[1] = gate[(pj_s0 + pw_tn_1) * num_heads + pj_head];
+                                        int pw_tlo = (pw_c0 * 64 + num_hh - 1) / num_hh;
+                                        int pw_thi = (pj_x * 64 + num_hh - 1) / num_hh;
+                                        if (pw_thi > pj_e0 - pj_s0) {
+                                            pw_thi = pj_e0 - pj_s0;
                                         }
-                                        int pw_tn_2 = pw_b - 512 + 64 + pw_lane;
-                                        pw_n[2] = 1.0f;
-                                        if (pw_tn_2 >= pw_tlo) {
-                                            pw_n[2] = gate[(pj_s0 + pw_tn_2) * num_heads + pj_head];
+                                        int pw_acc = pj_wacc;
+                                        int hit = 0;
+                                        int pw_b = pw_thi;
+                                        float pw_g[8];
+                                        float pw_n[8];
+                                        int pw_t_0 = pw_b - 256 + pw_lane;
+                                        pw_g[0] = 1.0f;
+                                        if (pw_t_0 >= pw_tlo) {
+                                            pw_g[0] = gate[(pj_s0 + pw_t_0) * num_heads + pj_head];
                                         }
-                                        int pw_tn_3 = pw_b - 512 + 96 + pw_lane;
-                                        pw_n[3] = 1.0f;
-                                        if (pw_tn_3 >= pw_tlo) {
-                                            pw_n[3] = gate[(pj_s0 + pw_tn_3) * num_heads + pj_head];
+                                        int pw_t_1 = pw_b - 256 + 32 + pw_lane;
+                                        pw_g[1] = 1.0f;
+                                        if (pw_t_1 >= pw_tlo) {
+                                            pw_g[1] = gate[(pj_s0 + pw_t_1) * num_heads + pj_head];
                                         }
-                                        int pw_tn_4 = pw_b - 512 + 128 + pw_lane;
-                                        pw_n[4] = 1.0f;
-                                        if (pw_tn_4 >= pw_tlo) {
-                                            pw_n[4] = gate[(pj_s0 + pw_tn_4) * num_heads + pj_head];
+                                        int pw_t_2 = pw_b - 256 + 64 + pw_lane;
+                                        pw_g[2] = 1.0f;
+                                        if (pw_t_2 >= pw_tlo) {
+                                            pw_g[2] = gate[(pj_s0 + pw_t_2) * num_heads + pj_head];
                                         }
-                                        int pw_tn_5 = pw_b - 512 + 160 + pw_lane;
-                                        pw_n[5] = 1.0f;
-                                        if (pw_tn_5 >= pw_tlo) {
-                                            pw_n[5] = gate[(pj_s0 + pw_tn_5) * num_heads + pj_head];
+                                        int pw_t_3 = pw_b - 256 + 96 + pw_lane;
+                                        pw_g[3] = 1.0f;
+                                        if (pw_t_3 >= pw_tlo) {
+                                            pw_g[3] = gate[(pj_s0 + pw_t_3) * num_heads + pj_head];
                                         }
-                                        int pw_tn_6 = pw_b - 512 + 192 + pw_lane;
-                                        pw_n[6] = 1.0f;
-                                        if (pw_tn_6 >= pw_tlo) {
-                                            pw_n[6] = gate[(pj_s0 + pw_tn_6) * num_heads + pj_head];
+                                        int pw_t_4 = pw_b - 256 + 128 + pw_lane;
+                                        pw_g[4] = 1.0f;
+                                        if (pw_t_4 >= pw_tlo) {
+                                            pw_g[4] = gate[(pj_s0 + pw_t_4) * num_heads + pj_head];
                                         }
-                                        int pw_tn_7 = pw_b - 512 + 224 + pw_lane;
-                                        pw_n[7] = 1.0f;
-                                        if (pw_tn_7 >= pw_tlo) {
-                                            pw_n[7] = gate[(pj_s0 + pw_tn_7) * num_heads + pj_head];
+                                        int pw_t_5 = pw_b - 256 + 160 + pw_lane;
+                                        pw_g[5] = 1.0f;
+                                        if (pw_t_5 >= pw_tlo) {
+                                            pw_g[5] = gate[(pj_s0 + pw_t_5) * num_heads + pj_head];
                                         }
-                                        int pw_part = 0;
-                                        int pw_tc_0 = pw_b - 256 + pw_lane;
-                                        float pw_lg_0;
-                                        asm volatile("lg2.approx.ftz.f32 %0, %1;" : "=f"(pw_lg_0) : "f"(pw_g[0] + 1e-10f));
-                                        int pw_q_0 = __float2int_rn(pw_lg_0 * 65536.0f);
-                                        pw_q_0 = ((pw_q_0 < 0) ? pw_q_0 : 0);
-                                        pw_part = pw_part + ((pw_tc_0 >= pw_tlo) ? pw_q_0 : 0);
-                                        int pw_tc_1 = pw_b - 256 + 32 + pw_lane;
-                                        float pw_lg_1;
-                                        asm volatile("lg2.approx.ftz.f32 %0, %1;" : "=f"(pw_lg_1) : "f"(pw_g[1] + 1e-10f));
-                                        int pw_q_1 = __float2int_rn(pw_lg_1 * 65536.0f);
-                                        pw_q_1 = ((pw_q_1 < 0) ? pw_q_1 : 0);
-                                        pw_part = pw_part + ((pw_tc_1 >= pw_tlo) ? pw_q_1 : 0);
-                                        int pw_tc_2 = pw_b - 256 + 64 + pw_lane;
-                                        float pw_lg_2;
-                                        asm volatile("lg2.approx.ftz.f32 %0, %1;" : "=f"(pw_lg_2) : "f"(pw_g[2] + 1e-10f));
-                                        int pw_q_2 = __float2int_rn(pw_lg_2 * 65536.0f);
-                                        pw_q_2 = ((pw_q_2 < 0) ? pw_q_2 : 0);
-                                        pw_part = pw_part + ((pw_tc_2 >= pw_tlo) ? pw_q_2 : 0);
-                                        int pw_tc_3 = pw_b - 256 + 96 + pw_lane;
-                                        float pw_lg_3;
-                                        asm volatile("lg2.approx.ftz.f32 %0, %1;" : "=f"(pw_lg_3) : "f"(pw_g[3] + 1e-10f));
-                                        int pw_q_3 = __float2int_rn(pw_lg_3 * 65536.0f);
-                                        pw_q_3 = ((pw_q_3 < 0) ? pw_q_3 : 0);
-                                        pw_part = pw_part + ((pw_tc_3 >= pw_tlo) ? pw_q_3 : 0);
-                                        int pw_tc_4 = pw_b - 256 + 128 + pw_lane;
-                                        float pw_lg_4;
-                                        asm volatile("lg2.approx.ftz.f32 %0, %1;" : "=f"(pw_lg_4) : "f"(pw_g[4] + 1e-10f));
-                                        int pw_q_4 = __float2int_rn(pw_lg_4 * 65536.0f);
-                                        pw_q_4 = ((pw_q_4 < 0) ? pw_q_4 : 0);
-                                        pw_part = pw_part + ((pw_tc_4 >= pw_tlo) ? pw_q_4 : 0);
-                                        int pw_tc_5 = pw_b - 256 + 160 + pw_lane;
-                                        float pw_lg_5;
-                                        asm volatile("lg2.approx.ftz.f32 %0, %1;" : "=f"(pw_lg_5) : "f"(pw_g[5] + 1e-10f));
-                                        int pw_q_5 = __float2int_rn(pw_lg_5 * 65536.0f);
-                                        pw_q_5 = ((pw_q_5 < 0) ? pw_q_5 : 0);
-                                        pw_part = pw_part + ((pw_tc_5 >= pw_tlo) ? pw_q_5 : 0);
-                                        int pw_tc_6 = pw_b - 256 + 192 + pw_lane;
-                                        float pw_lg_6;
-                                        asm volatile("lg2.approx.ftz.f32 %0, %1;" : "=f"(pw_lg_6) : "f"(pw_g[6] + 1e-10f));
-                                        int pw_q_6 = __float2int_rn(pw_lg_6 * 65536.0f);
-                                        pw_q_6 = ((pw_q_6 < 0) ? pw_q_6 : 0);
-                                        pw_part = pw_part + ((pw_tc_6 >= pw_tlo) ? pw_q_6 : 0);
-                                        int pw_tc_7 = pw_b - 256 + 224 + pw_lane;
-                                        float pw_lg_7;
-                                        asm volatile("lg2.approx.ftz.f32 %0, %1;" : "=f"(pw_lg_7) : "f"(pw_g[7] + 1e-10f));
-                                        int pw_q_7 = __float2int_rn(pw_lg_7 * 65536.0f);
-                                        pw_q_7 = ((pw_q_7 < 0) ? pw_q_7 : 0);
-                                        pw_part = pw_part + ((pw_tc_7 >= pw_tlo) ? pw_q_7 : 0);
-                                        int pw_o_0 = __shfl_sync(0xFFFFFFFF, pw_part, pw_lane ^ 1);
-                                        pw_part = pw_part + pw_o_0;
-                                        int pw_o_1 = __shfl_sync(0xFFFFFFFF, pw_part, pw_lane ^ 2);
-                                        pw_part = pw_part + pw_o_1;
-                                        int pw_o_2 = __shfl_sync(0xFFFFFFFF, pw_part, pw_lane ^ 4);
-                                        pw_part = pw_part + pw_o_2;
-                                        int pw_o_3 = __shfl_sync(0xFFFFFFFF, pw_part, pw_lane ^ 8);
-                                        pw_part = pw_part + pw_o_3;
-                                        int pw_o_4 = __shfl_sync(0xFFFFFFFF, pw_part, pw_lane ^ 16);
-                                        pw_part = pw_part + pw_o_4;
-                                        pw_acc = pw_acc + pw_part;
-                                        int pw_hit = __any_sync(0xFFFFFFFF, pw_acc <= -945684);
-                                        hit = ((pw_hit != 0) ? 1 : 0);
-                                        pw_b = pw_b - 256;
-                                        pw_go = ((hit == 0 && pw_b > pw_tlo) ? 1 : 0);
-                                        if (pw_go != 0) {
-                                            pw_g[0] = pw_n[0];
-                                            pw_g[1] = pw_n[1];
-                                            pw_g[2] = pw_n[2];
-                                            pw_g[3] = pw_n[3];
-                                            pw_g[4] = pw_n[4];
-                                            pw_g[5] = pw_n[5];
-                                            pw_g[6] = pw_n[6];
-                                            pw_g[7] = pw_n[7];
+                                        int pw_t_6 = pw_b - 256 + 192 + pw_lane;
+                                        pw_g[6] = 1.0f;
+                                        if (pw_t_6 >= pw_tlo) {
+                                            pw_g[6] = gate[(pj_s0 + pw_t_6) * num_heads + pj_head];
                                         }
-                                    }
-                                    pj_w = hit;
-                                    if (hit == 0 && pj_x <= 128) {
-                                        pj_prev = pj_x;
-                                        pj_tot = pw_acc;
+                                        int pw_t_7 = pw_b - 256 + 224 + pw_lane;
+                                        pw_g[7] = 1.0f;
+                                        if (pw_t_7 >= pw_tlo) {
+                                            pw_g[7] = gate[(pj_s0 + pw_t_7) * num_heads + pj_head];
+                                        }
+                                        int pw_go = ((pw_b > pw_tlo) ? 1 : 0);
+                                        while (pw_go != 0) {
+                                            int pw_tn_0 = pw_b - 512 + pw_lane;
+                                            pw_n[0] = 1.0f;
+                                            if (pw_tn_0 >= pw_tlo) {
+                                                pw_n[0] = gate[(pj_s0 + pw_tn_0) * num_heads + pj_head];
+                                            }
+                                            int pw_tn_1 = pw_b - 512 + 32 + pw_lane;
+                                            pw_n[1] = 1.0f;
+                                            if (pw_tn_1 >= pw_tlo) {
+                                                pw_n[1] = gate[(pj_s0 + pw_tn_1) * num_heads + pj_head];
+                                            }
+                                            int pw_tn_2 = pw_b - 512 + 64 + pw_lane;
+                                            pw_n[2] = 1.0f;
+                                            if (pw_tn_2 >= pw_tlo) {
+                                                pw_n[2] = gate[(pj_s0 + pw_tn_2) * num_heads + pj_head];
+                                            }
+                                            int pw_tn_3 = pw_b - 512 + 96 + pw_lane;
+                                            pw_n[3] = 1.0f;
+                                            if (pw_tn_3 >= pw_tlo) {
+                                                pw_n[3] = gate[(pj_s0 + pw_tn_3) * num_heads + pj_head];
+                                            }
+                                            int pw_tn_4 = pw_b - 512 + 128 + pw_lane;
+                                            pw_n[4] = 1.0f;
+                                            if (pw_tn_4 >= pw_tlo) {
+                                                pw_n[4] = gate[(pj_s0 + pw_tn_4) * num_heads + pj_head];
+                                            }
+                                            int pw_tn_5 = pw_b - 512 + 160 + pw_lane;
+                                            pw_n[5] = 1.0f;
+                                            if (pw_tn_5 >= pw_tlo) {
+                                                pw_n[5] = gate[(pj_s0 + pw_tn_5) * num_heads + pj_head];
+                                            }
+                                            int pw_tn_6 = pw_b - 512 + 192 + pw_lane;
+                                            pw_n[6] = 1.0f;
+                                            if (pw_tn_6 >= pw_tlo) {
+                                                pw_n[6] = gate[(pj_s0 + pw_tn_6) * num_heads + pj_head];
+                                            }
+                                            int pw_tn_7 = pw_b - 512 + 224 + pw_lane;
+                                            pw_n[7] = 1.0f;
+                                            if (pw_tn_7 >= pw_tlo) {
+                                                pw_n[7] = gate[(pj_s0 + pw_tn_7) * num_heads + pj_head];
+                                            }
+                                            int pw_part = 0;
+                                            int pw_tc_0 = pw_b - 256 + pw_lane;
+                                            float pw_lg_0;
+                                            asm volatile("lg2.approx.ftz.f32 %0, %1;" : "=f"(pw_lg_0) : "f"(pw_g[0] + 1e-10f));
+                                            int pw_q_0 = __float2int_rn(pw_lg_0 * 65536.0f);
+                                            pw_q_0 = ((pw_q_0 < 0) ? pw_q_0 : 0);
+                                            pw_part = pw_part + ((pw_tc_0 >= pw_tlo) ? pw_q_0 : 0);
+                                            int pw_tc_1 = pw_b - 256 + 32 + pw_lane;
+                                            float pw_lg_1;
+                                            asm volatile("lg2.approx.ftz.f32 %0, %1;" : "=f"(pw_lg_1) : "f"(pw_g[1] + 1e-10f));
+                                            int pw_q_1 = __float2int_rn(pw_lg_1 * 65536.0f);
+                                            pw_q_1 = ((pw_q_1 < 0) ? pw_q_1 : 0);
+                                            pw_part = pw_part + ((pw_tc_1 >= pw_tlo) ? pw_q_1 : 0);
+                                            int pw_tc_2 = pw_b - 256 + 64 + pw_lane;
+                                            float pw_lg_2;
+                                            asm volatile("lg2.approx.ftz.f32 %0, %1;" : "=f"(pw_lg_2) : "f"(pw_g[2] + 1e-10f));
+                                            int pw_q_2 = __float2int_rn(pw_lg_2 * 65536.0f);
+                                            pw_q_2 = ((pw_q_2 < 0) ? pw_q_2 : 0);
+                                            pw_part = pw_part + ((pw_tc_2 >= pw_tlo) ? pw_q_2 : 0);
+                                            int pw_tc_3 = pw_b - 256 + 96 + pw_lane;
+                                            float pw_lg_3;
+                                            asm volatile("lg2.approx.ftz.f32 %0, %1;" : "=f"(pw_lg_3) : "f"(pw_g[3] + 1e-10f));
+                                            int pw_q_3 = __float2int_rn(pw_lg_3 * 65536.0f);
+                                            pw_q_3 = ((pw_q_3 < 0) ? pw_q_3 : 0);
+                                            pw_part = pw_part + ((pw_tc_3 >= pw_tlo) ? pw_q_3 : 0);
+                                            int pw_tc_4 = pw_b - 256 + 128 + pw_lane;
+                                            float pw_lg_4;
+                                            asm volatile("lg2.approx.ftz.f32 %0, %1;" : "=f"(pw_lg_4) : "f"(pw_g[4] + 1e-10f));
+                                            int pw_q_4 = __float2int_rn(pw_lg_4 * 65536.0f);
+                                            pw_q_4 = ((pw_q_4 < 0) ? pw_q_4 : 0);
+                                            pw_part = pw_part + ((pw_tc_4 >= pw_tlo) ? pw_q_4 : 0);
+                                            int pw_tc_5 = pw_b - 256 + 160 + pw_lane;
+                                            float pw_lg_5;
+                                            asm volatile("lg2.approx.ftz.f32 %0, %1;" : "=f"(pw_lg_5) : "f"(pw_g[5] + 1e-10f));
+                                            int pw_q_5 = __float2int_rn(pw_lg_5 * 65536.0f);
+                                            pw_q_5 = ((pw_q_5 < 0) ? pw_q_5 : 0);
+                                            pw_part = pw_part + ((pw_tc_5 >= pw_tlo) ? pw_q_5 : 0);
+                                            int pw_tc_6 = pw_b - 256 + 192 + pw_lane;
+                                            float pw_lg_6;
+                                            asm volatile("lg2.approx.ftz.f32 %0, %1;" : "=f"(pw_lg_6) : "f"(pw_g[6] + 1e-10f));
+                                            int pw_q_6 = __float2int_rn(pw_lg_6 * 65536.0f);
+                                            pw_q_6 = ((pw_q_6 < 0) ? pw_q_6 : 0);
+                                            pw_part = pw_part + ((pw_tc_6 >= pw_tlo) ? pw_q_6 : 0);
+                                            int pw_tc_7 = pw_b - 256 + 224 + pw_lane;
+                                            float pw_lg_7;
+                                            asm volatile("lg2.approx.ftz.f32 %0, %1;" : "=f"(pw_lg_7) : "f"(pw_g[7] + 1e-10f));
+                                            int pw_q_7 = __float2int_rn(pw_lg_7 * 65536.0f);
+                                            pw_q_7 = ((pw_q_7 < 0) ? pw_q_7 : 0);
+                                            pw_part = pw_part + ((pw_tc_7 >= pw_tlo) ? pw_q_7 : 0);
+                                            int pw_o_0 = __shfl_sync(0xFFFFFFFF, pw_part, pw_lane ^ 1);
+                                            pw_part = pw_part + pw_o_0;
+                                            int pw_o_1 = __shfl_sync(0xFFFFFFFF, pw_part, pw_lane ^ 2);
+                                            pw_part = pw_part + pw_o_1;
+                                            int pw_o_2 = __shfl_sync(0xFFFFFFFF, pw_part, pw_lane ^ 4);
+                                            pw_part = pw_part + pw_o_2;
+                                            int pw_o_3 = __shfl_sync(0xFFFFFFFF, pw_part, pw_lane ^ 8);
+                                            pw_part = pw_part + pw_o_3;
+                                            int pw_o_4 = __shfl_sync(0xFFFFFFFF, pw_part, pw_lane ^ 16);
+                                            pw_part = pw_part + pw_o_4;
+                                            pw_acc = pw_acc + pw_part;
+                                            int pw_hit = __any_sync(0xFFFFFFFF, pw_acc <= -945684);
+                                            hit = ((pw_hit != 0) ? 1 : 0);
+                                            pw_b = pw_b - 256;
+                                            pw_go = ((hit == 0 && pw_b > pw_tlo) ? 1 : 0);
+                                            if (pw_go != 0) {
+                                                pw_g[0] = pw_n[0];
+                                                pw_g[1] = pw_n[1];
+                                                pw_g[2] = pw_n[2];
+                                                pw_g[3] = pw_n[3];
+                                                pw_g[4] = pw_n[4];
+                                                pw_g[5] = pw_n[5];
+                                                pw_g[6] = pw_n[6];
+                                                pw_g[7] = pw_n[7];
+                                            }
+                                        }
+                                        pj_w = hit;
+                                        if (hit == 0 && pj_x <= pj_wu) {
+                                            pj_prev = pj_x;
+                                            pj_tot = pw_acc;
+                                        }
                                     }
                                 }
                                 if (pj_fw == 0) {
@@ -1849,11 +1885,38 @@ kernel_cake_gdp_7e84494e4fcdb63173a1(const __grid_constant__ CUtensorMap Q, cons
                 tokend_1 = ((end_1 < tokend_1) ? end_1 : tokend_1);
                 int cstart_1 = sp_lo_1;
                 int abs0_1 = cut_1;
+                if (sp_lo_1 == 0 && sp_num_1 != 0 && 2 * (((end_1 - start_1) * num_hh + 127) / 128) > 256) {
+                    if ((flags & 8) == 0) {
+                        abs0_1 = 0;
+                    }
+                }
                 int nch_1 = ((sp_num_1 == 0) ? 0 : (tokend_1 - start_1 + 63) / 64 * num_hh - sp_lo_1);
                 int wstart_1 = cut_1;
                 int owns_end_1 = (((sp_num_1 > 0 || cut_1 == 0) && sp_wend_1 == 2 * (((end_1 - start_1) * num_hh + 127) / 128)) ? 1 : 0);
-                long long head_off1 = (long long)seq_1 * state_stride_slot + (long long)head_1 * 8192ll;
-                int seed_init1 = ((abs0_1 == 0 && (flags & 1) != 0) ? 1 : 0);
+                int dc_chunks_1 = 2 * (((end_1 - start_1) * num_hh + 127) / 128);
+                if (dc_chunks_1 > 256 && (flags & 8) == 0) {
+                    if (abs0_1 != 0 && cut_1 <= 256) {
+                        abs0_1 = -cut_1;
+                    }
+                    if (owns_end_1 != 0 && cut_1 > 0) {
+                        int dc_sp_1 = ((span_1 < 0) ? -span_1 : span_1);
+                        int dc_q_1 = (((num_hh & 1) == 0) ? num_hh : 2 * num_hh);
+                        int dc_cp_1 = (dc_chunks_1 + dc_q_1 - 1) / dc_q_1 * dc_q_1;
+                        int dc_ph_1 = 0;
+                        if (span_1 < 0) {
+                            dc_ph_1 = head_1 * dc_cp_1 - head_1 * dc_cp_1 / dc_sp_1 * dc_sp_1;
+                        }
+                        int dc_x0_1 = dc_sp_1 - dc_ph_1;
+                        int dc_lim_1 = ((cut_1 - 1 < 256) ? cut_1 - 1 : 256);
+                        if (dc_sp_1 > 0 && dc_lim_1 >= dc_x0_1) {
+                            owns_end_1 = 2 + (dc_lim_1 - dc_x0_1) / dc_sp_1;
+                        }
+                    }
+                }
+                int rd_s = state_indices[seq_1];
+                int rd_ok = ((rd_s >= 0 && (long long)rd_s < initial_state_size_p0) ? 1 : 0);
+                long long rd_head = (long long)rd_s * initial_state_stride_slot + (long long)head_1 * 8192ll;
+                int seed_init1 = ((abs0_1 == 0 && (flags & 1) != 0 && rd_ok != 0) ? 1 : 0);
                 if (nch_1 != 0) {
                     #pragma unroll
                     for (int half = 0; half < 2; half++) {
@@ -1891,7 +1954,7 @@ kernel_cake_gdp_7e84494e4fcdb63173a1(const __grid_constant__ CUtensorMap Q, cons
                         frag[30] = 0.0f;
                         frag[31] = 0.0f;
                         if (seed_init1 != 0) {
-                            long long base_top = head_off1 + (long long)row_top1 * 128ll;
+                            long long base_top = rd_head + (long long)row_top1 * 128ll;
                             long long base_bot = base_top + 1024ll;
                             #pragma unroll
                             for (int group = 0; group < 8; group++) {
@@ -1915,11 +1978,15 @@ kernel_cake_gdp_7e84494e4fcdb63173a1(const __grid_constant__ CUtensorMap Q, cons
                             :: "r"(seed_addr), "r"(*reinterpret_cast<const uint32_t*>(&frag[0])), "r"(*reinterpret_cast<const uint32_t*>(&frag[1])), "r"(*reinterpret_cast<const uint32_t*>(&frag[2])), "r"(*reinterpret_cast<const uint32_t*>(&frag[3])), "r"(*reinterpret_cast<const uint32_t*>(&frag[4])), "r"(*reinterpret_cast<const uint32_t*>(&frag[5])), "r"(*reinterpret_cast<const uint32_t*>(&frag[6])), "r"(*reinterpret_cast<const uint32_t*>(&frag[7])), "r"(*reinterpret_cast<const uint32_t*>(&frag[8])), "r"(*reinterpret_cast<const uint32_t*>(&frag[9])), "r"(*reinterpret_cast<const uint32_t*>(&frag[10])), "r"(*reinterpret_cast<const uint32_t*>(&frag[11])), "r"(*reinterpret_cast<const uint32_t*>(&frag[12])), "r"(*reinterpret_cast<const uint32_t*>(&frag[13])), "r"(*reinterpret_cast<const uint32_t*>(&frag[14])), "r"(*reinterpret_cast<const uint32_t*>(&frag[15])), "r"(*reinterpret_cast<const uint32_t*>(&frag[16])), "r"(*reinterpret_cast<const uint32_t*>(&frag[17])), "r"(*reinterpret_cast<const uint32_t*>(&frag[18])), "r"(*reinterpret_cast<const uint32_t*>(&frag[19])), "r"(*reinterpret_cast<const uint32_t*>(&frag[20])), "r"(*reinterpret_cast<const uint32_t*>(&frag[21])), "r"(*reinterpret_cast<const uint32_t*>(&frag[22])), "r"(*reinterpret_cast<const uint32_t*>(&frag[23])), "r"(*reinterpret_cast<const uint32_t*>(&frag[24])), "r"(*reinterpret_cast<const uint32_t*>(&frag[25])), "r"(*reinterpret_cast<const uint32_t*>(&frag[26])), "r"(*reinterpret_cast<const uint32_t*>(&frag[27])), "r"(*reinterpret_cast<const uint32_t*>(&frag[28])), "r"(*reinterpret_cast<const uint32_t*>(&frag[29])), "r"(*reinterpret_cast<const uint32_t*>(&frag[30])), "r"(*reinterpret_cast<const uint32_t*>(&frag[31])));
                     }
                     asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
-                    if (abs0_1 == 0 && owns_end_1 == 0 && (flags & 3) == 3) {
-                        asm volatile("barrier.sync 1, 128;" ::: "memory");
+                    if (abs0_1 <= 0 && owns_end_1 == 0 && (flags & 3) == 3) {
+                        if (abs0_1 == 0) {
+                            asm volatile("barrier.sync 1, 128;" ::: "memory");
+                        }
                         if (warp1 == 0 && lane == 0) {
-                            __threadfence();
-                            asm volatile("st.relaxed.gpu.u32 [%0], %1;" :: "l"((reinterpret_cast<unsigned int*>(reinterpret_cast<unsigned int*>(split_ws)) + (seq_1 * num_heads + head_1))), "r"(static_cast<unsigned int>(1)) : "memory");
+                            if (abs0_1 == 0) {
+                                __threadfence();
+                            }
+                            asm volatile("red.relaxed.gpu.global.add.u32 [%0], %1;" :: "l"((reinterpret_cast<unsigned int*>(reinterpret_cast<unsigned int*>(split_ws)) + (seq_1 * num_heads + head_1))), "r"(static_cast<unsigned int>(1)) : "memory");
                         }
                     }
                 }
@@ -2238,13 +2305,13 @@ kernel_cake_gdp_7e84494e4fcdb63173a1(const __grid_constant__ CUtensorMap Q, cons
                     _phase_state_full_0 ^= 1;
                     asm volatile("tcgen05.fence::after_thread_sync;");
                     if (owns_end_1 != 0 && (flags & 2) != 0) {
-                        if (abs0_1 != 0 && (flags & 1) != 0) {
+                        if (wstart_1 != 0 && (flags & 1) != 0) {
                             if (warp1 == 0 && lane == 0) {
                                 {
                                     unsigned int _poll_v_13;
                                     const unsigned long long _poll_t0_13 = clock64();
                                     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(_poll_v_13) : "l"((reinterpret_cast<unsigned int*>(reinterpret_cast<unsigned int*>(split_ws)) + (seq_1 * num_heads + head_1))) : "memory");
-                                    while (_poll_v_13 != static_cast<unsigned int>(1)) {
+                                    while (_poll_v_13 != static_cast<unsigned int>((unsigned int)owns_end_1)) {
                                         const unsigned long long _poll_now_13 = clock64();
                                         if (_poll_now_13 - _poll_t0_13 > 17179869184ull) {
                                             asm volatile("trap;" ::: "memory");
@@ -2255,32 +2322,29 @@ kernel_cake_gdp_7e84494e4fcdb63173a1(const __grid_constant__ CUtensorMap Q, cons
                             }
                             asm volatile("barrier.sync 1, 128;" ::: "memory");
                         }
-                        long long fs_top = head_off1 + (long long)row_top1 * 128ll;
-                        long long fs_bot = fs_top + 1024ll;
+                        int wr_s = output_state_indices[seq_1];
+                        int wr_ok = ((wr_s >= 0 && (long long)wr_s < output_state_size_p0) ? 1 : 0);
+                        long long wr_head = (long long)wr_s * output_state_stride_slot + (long long)head_1 * 8192ll;
+                        long long ss_top = wr_head + (long long)row_top1 * 128ll;
+                        long long ss_bot = ss_top + 1024ll;
                         #pragma unroll
-                        for (int half2 = 0; half2 < 2; half2++) {
-                            int fs_addr = taddr + (unsigned int)row_base1 + (unsigned int)(half2 * 64);
-                            float fsr[32];
+                        for (int ss_half = 0; ss_half < 2; ss_half++) {
+                            int ss_addr = taddr + (unsigned int)row_base1 + (unsigned int)(ss_half * 64);
+                            float ssr[32];
                             asm volatile(
                                 "tcgen05.ld.sync.aligned.16x256b.x8.b32"
                                 " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
-                                : "=r"(*reinterpret_cast<uint32_t*>(&fsr[0])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[1])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[2])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[3])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[4])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[5])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[6])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[7])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[8])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[9])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[10])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[11])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[12])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[13])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[14])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[15])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[16])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[17])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[18])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[19])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[20])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[21])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[22])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[23])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[24])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[25])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[26])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[27])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[28])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[29])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[30])), "=r"(*reinterpret_cast<uint32_t*>(&fsr[31]))
-                                : "r"(fs_addr));
+                                : "=r"(*reinterpret_cast<uint32_t*>(&ssr[0])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[1])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[2])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[3])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[4])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[5])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[6])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[7])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[8])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[9])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[10])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[11])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[12])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[13])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[14])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[15])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[16])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[17])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[18])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[19])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[20])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[21])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[22])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[23])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[24])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[25])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[26])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[27])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[28])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[29])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[30])), "=r"(*reinterpret_cast<uint32_t*>(&ssr[31]))
+                                : "r"(ss_addr));
                             asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
                             #pragma unroll
-                            for (int group2 = 0; group2 < 8; group2++) {
-                                int col_pair2 = half2 * 64 + group2 * 8 + lane_quad1 * 2;
-                                {
-                                    float2 _v2 = make_float2(fsr[group2 * 4 + 0], fsr[group2 * 4 + 1]);
-                                    *reinterpret_cast<float2*>((output_state + (fs_top + (long long)col_pair2)) + 0) = _v2;
-                                }
-                                {
-                                    float2 _v2 = make_float2(fsr[group2 * 4 + 2 + 0], fsr[group2 * 4 + 2 + 1]);
-                                    *reinterpret_cast<float2*>((output_state + (fs_bot + (long long)col_pair2)) + 0) = _v2;
-                                }
+                            for (int ss_group = 0; ss_group < 8; ss_group++) {
+                                int ss_col = ss_half * 64 + ss_group * 8 + lane_quad1 * 2;
+                                asm volatile("{ .reg .pred p_; setp.ne.b32 p_, %3, 0; @p_ st.global.v2.f32 [%0], {%1, %2}; }" :: "l"(output_state + (ss_top + (long long)ss_col)), "f"(ssr[(ss_group * 4) + 0]), "f"(ssr[(ss_group * 4) + 1]), "r"((unsigned int)(wr_ok != 0)) : "memory");
+                                asm volatile("{ .reg .pred p_; setp.ne.b32 p_, %3, 0; @p_ st.global.v2.f32 [%0], {%1, %2}; }" :: "l"(output_state + (ss_bot + (long long)ss_col)), "f"(ssr[(ss_group * 4 + 2) + 0]), "f"(ssr[(ss_group * 4 + 2) + 1]), "r"((unsigned int)(wr_ok != 0)) : "memory");
                             }
                         }
-                        if (abs0_1 != 0 && (flags & 1) != 0) {
+                        if (wstart_1 != 0 && (flags & 1) != 0) {
                             if (warp1 == 0 && lane == 0) {
                                 asm volatile("st.relaxed.gpu.u32 [%0], %1;" :: "l"((reinterpret_cast<unsigned int*>(reinterpret_cast<unsigned int*>(split_ws)) + (seq_1 * num_heads + head_1))), "r"(static_cast<unsigned int>(0)) : "memory");
                             }
@@ -2290,69 +2354,77 @@ kernel_cake_gdp_7e84494e4fcdb63173a1(const __grid_constant__ CUtensorMap Q, cons
                 }
                 if (nch_1 == 0) {
                     if (owns_end_1 != 0 && (flags & 2) != 0) {
-                        long long cp_top = head_off1 + (long long)row_top1 * 128ll;
-                        long long cp_bot = cp_top + 1024ll;
-                        #pragma unroll
-                        for (int cp_half = 0; cp_half < 2; cp_half++) {
-                            float cp_frag[32];
-                            cp_frag[0] = 0.0f;
-                            cp_frag[1] = 0.0f;
-                            cp_frag[2] = 0.0f;
-                            cp_frag[3] = 0.0f;
-                            cp_frag[4] = 0.0f;
-                            cp_frag[5] = 0.0f;
-                            cp_frag[6] = 0.0f;
-                            cp_frag[7] = 0.0f;
-                            cp_frag[8] = 0.0f;
-                            cp_frag[9] = 0.0f;
-                            cp_frag[10] = 0.0f;
-                            cp_frag[11] = 0.0f;
-                            cp_frag[12] = 0.0f;
-                            cp_frag[13] = 0.0f;
-                            cp_frag[14] = 0.0f;
-                            cp_frag[15] = 0.0f;
-                            cp_frag[16] = 0.0f;
-                            cp_frag[17] = 0.0f;
-                            cp_frag[18] = 0.0f;
-                            cp_frag[19] = 0.0f;
-                            cp_frag[20] = 0.0f;
-                            cp_frag[21] = 0.0f;
-                            cp_frag[22] = 0.0f;
-                            cp_frag[23] = 0.0f;
-                            cp_frag[24] = 0.0f;
-                            cp_frag[25] = 0.0f;
-                            cp_frag[26] = 0.0f;
-                            cp_frag[27] = 0.0f;
-                            cp_frag[28] = 0.0f;
-                            cp_frag[29] = 0.0f;
-                            cp_frag[30] = 0.0f;
-                            cp_frag[31] = 0.0f;
-                            if (seed_init1 != 0) {
-                                #pragma unroll
-                                for (int cp_group = 0; cp_group < 8; cp_group++) {
-                                    int cp_col = cp_half * 64 + cp_group * 8 + lane_quad1 * 2;
-                                    {
-                                        float2 _v2_14 = *reinterpret_cast<const float2*>(initial_state + cp_top + (long long)cp_col);
-                                        cp_frag[cp_group * 4] = _v2_14.x;
-                                        cp_frag[cp_group * 4 + 1] = _v2_14.y;
-                                    }
-                                    {
-                                        float2 _v2_15 = *reinterpret_cast<const float2*>(initial_state + cp_bot + (long long)cp_col);
-                                        cp_frag[cp_group * 4 + 2] = _v2_15.x;
-                                        cp_frag[cp_group * 4 + 2 + 1] = _v2_15.y;
-                                    }
-                                }
-                            }
+                        int wr_s_1 = output_state_indices[seq_1];
+                        int wr_ok_1 = ((wr_s_1 >= 0 && (long long)wr_s_1 < output_state_size_p0) ? 1 : 0);
+                        long long wr_head_1 = (long long)wr_s_1 * output_state_stride_slot + (long long)head_1 * 8192ll;
+                        int rd_s_0 = state_indices[seq_1];
+                        int rd_ok_0 = ((rd_s_0 >= 0 && (long long)rd_s_0 < initial_state_size_p0) ? 1 : 0);
+                        long long rd_head_0 = (long long)rd_s_0 * initial_state_stride_slot + (long long)head_1 * 8192ll;
+                        if (wr_ok_1 != 0) {
+                            long long cs_rtop = rd_head_0 + (long long)row_top1 * 128ll;
+                            long long cs_wtop = wr_head_1 + (long long)row_top1 * 128ll;
                             #pragma unroll
-                            for (int cp_group2 = 0; cp_group2 < 8; cp_group2++) {
-                                int cp_col2 = cp_half * 64 + cp_group2 * 8 + lane_quad1 * 2;
-                                {
-                                    float2 _v2 = make_float2(cp_frag[cp_group2 * 4 + 0], cp_frag[cp_group2 * 4 + 1]);
-                                    *reinterpret_cast<float2*>((output_state + (cp_top + (long long)cp_col2)) + 0) = _v2;
+                            for (int cs_half = 0; cs_half < 2; cs_half++) {
+                                float cs_frag[32];
+                                cs_frag[0] = 0.0f;
+                                cs_frag[1] = 0.0f;
+                                cs_frag[2] = 0.0f;
+                                cs_frag[3] = 0.0f;
+                                cs_frag[4] = 0.0f;
+                                cs_frag[5] = 0.0f;
+                                cs_frag[6] = 0.0f;
+                                cs_frag[7] = 0.0f;
+                                cs_frag[8] = 0.0f;
+                                cs_frag[9] = 0.0f;
+                                cs_frag[10] = 0.0f;
+                                cs_frag[11] = 0.0f;
+                                cs_frag[12] = 0.0f;
+                                cs_frag[13] = 0.0f;
+                                cs_frag[14] = 0.0f;
+                                cs_frag[15] = 0.0f;
+                                cs_frag[16] = 0.0f;
+                                cs_frag[17] = 0.0f;
+                                cs_frag[18] = 0.0f;
+                                cs_frag[19] = 0.0f;
+                                cs_frag[20] = 0.0f;
+                                cs_frag[21] = 0.0f;
+                                cs_frag[22] = 0.0f;
+                                cs_frag[23] = 0.0f;
+                                cs_frag[24] = 0.0f;
+                                cs_frag[25] = 0.0f;
+                                cs_frag[26] = 0.0f;
+                                cs_frag[27] = 0.0f;
+                                cs_frag[28] = 0.0f;
+                                cs_frag[29] = 0.0f;
+                                cs_frag[30] = 0.0f;
+                                cs_frag[31] = 0.0f;
+                                if (seed_init1 != 0) {
+                                    #pragma unroll
+                                    for (int cs_group = 0; cs_group < 8; cs_group++) {
+                                        long long cs_col = (long long)(cs_half * 64 + cs_group * 8 + lane_quad1 * 2);
+                                        {
+                                            float2 _v2_14 = *reinterpret_cast<const float2*>(initial_state + cs_rtop + cs_col);
+                                            cs_frag[4 * cs_group] = _v2_14.x;
+                                            cs_frag[4 * cs_group + 1] = _v2_14.y;
+                                        }
+                                        {
+                                            float2 _v2_15 = *reinterpret_cast<const float2*>(initial_state + cs_rtop + 1024ll + cs_col);
+                                            cs_frag[4 * cs_group + 2] = _v2_15.x;
+                                            cs_frag[4 * cs_group + 2 + 1] = _v2_15.y;
+                                        }
+                                    }
                                 }
-                                {
-                                    float2 _v2 = make_float2(cp_frag[cp_group2 * 4 + 2 + 0], cp_frag[cp_group2 * 4 + 2 + 1]);
-                                    *reinterpret_cast<float2*>((output_state + (cp_bot + (long long)cp_col2)) + 0) = _v2;
+                                #pragma unroll
+                                for (int cs_group2 = 0; cs_group2 < 8; cs_group2++) {
+                                    long long cs_col2 = (long long)(cs_half * 64 + cs_group2 * 8 + lane_quad1 * 2);
+                                    {
+                                        float2 _v2 = make_float2(cs_frag[4 * cs_group2 + 0], cs_frag[4 * cs_group2 + 1]);
+                                        *reinterpret_cast<float2*>((output_state + (cs_wtop + cs_col2)) + 0) = _v2;
+                                    }
+                                    {
+                                        float2 _v2 = make_float2(cs_frag[4 * cs_group2 + 2 + 0], cs_frag[4 * cs_group2 + 2 + 1]);
+                                        *reinterpret_cast<float2*>((output_state + (cs_wtop + 1024ll + cs_col2)) + 0) = _v2;
+                                    }
                                 }
                             }
                         }
@@ -2393,9 +2465,34 @@ kernel_cake_gdp_7e84494e4fcdb63173a1(const __grid_constant__ CUtensorMap Q, cons
                 tokend_2 = ((end_2 < tokend_2) ? end_2 : tokend_2);
                 int cstart_2 = sp_lo_2;
                 int abs0_2 = cut_2;
+                if (sp_lo_2 == 0 && sp_num_2 != 0 && 2 * (((end_2 - start_2) * num_hh + 127) / 128) > 256) {
+                    if ((flags & 8) == 0) {
+                        abs0_2 = 0;
+                    }
+                }
                 int nch_2 = ((sp_num_2 == 0) ? 0 : (tokend_2 - start_2 + 63) / 64 * num_hh - sp_lo_2);
                 int wstart_2 = cut_2;
                 int owns_end_2 = (((sp_num_2 > 0 || cut_2 == 0) && sp_wend_2 == 2 * (((end_2 - start_2) * num_hh + 127) / 128)) ? 1 : 0);
+                int dc_chunks_2 = 2 * (((end_2 - start_2) * num_hh + 127) / 128);
+                if (dc_chunks_2 > 256 && (flags & 8) == 0) {
+                    if (abs0_2 != 0 && cut_2 <= 256) {
+                        abs0_2 = -cut_2;
+                    }
+                    if (owns_end_2 != 0 && cut_2 > 0) {
+                        int dc_sp_2 = ((span_2 < 0) ? -span_2 : span_2);
+                        int dc_q_2 = (((num_hh & 1) == 0) ? num_hh : 2 * num_hh);
+                        int dc_cp_2 = (dc_chunks_2 + dc_q_2 - 1) / dc_q_2 * dc_q_2;
+                        int dc_ph_2 = 0;
+                        if (span_2 < 0) {
+                            dc_ph_2 = head_2 * dc_cp_2 - head_2 * dc_cp_2 / dc_sp_2 * dc_sp_2;
+                        }
+                        int dc_x0_2 = dc_sp_2 - dc_ph_2;
+                        int dc_lim_2 = ((cut_2 - 1 < 256) ? cut_2 - 1 : 256);
+                        if (dc_sp_2 > 0 && dc_lim_2 >= dc_x0_2) {
+                            owns_end_2 = 2 + (dc_lim_2 - dc_x0_2) / dc_sp_2;
+                        }
+                    }
+                }
                 float la = 0.0f;
                 float lb = 0.0f;
                 int vt8 = 0;
@@ -2542,9 +2639,34 @@ kernel_cake_gdp_7e84494e4fcdb63173a1(const __grid_constant__ CUtensorMap Q, cons
                 tokend_3 = ((end_3 < tokend_3) ? end_3 : tokend_3);
                 int cstart_3 = sp_lo_3;
                 int abs0_3 = cut_3;
+                if (sp_lo_3 == 0 && sp_num_3 != 0 && 2 * (((end_3 - start_3) * num_hh + 127) / 128) > 256) {
+                    if ((flags & 8) == 0) {
+                        abs0_3 = 0;
+                    }
+                }
                 int nch_3 = ((sp_num_3 == 0) ? 0 : (tokend_3 - start_3 + 63) / 64 * num_hh - sp_lo_3);
                 int wstart_3 = cut_3;
                 int owns_end_3 = (((sp_num_3 > 0 || cut_3 == 0) && sp_wend_3 == 2 * (((end_3 - start_3) * num_hh + 127) / 128)) ? 1 : 0);
+                int dc_chunks_3 = 2 * (((end_3 - start_3) * num_hh + 127) / 128);
+                if (dc_chunks_3 > 256 && (flags & 8) == 0) {
+                    if (abs0_3 != 0 && cut_3 <= 256) {
+                        abs0_3 = -cut_3;
+                    }
+                    if (owns_end_3 != 0 && cut_3 > 0) {
+                        int dc_sp_3 = ((span_3 < 0) ? -span_3 : span_3);
+                        int dc_q_3 = (((num_hh & 1) == 0) ? num_hh : 2 * num_hh);
+                        int dc_cp_3 = (dc_chunks_3 + dc_q_3 - 1) / dc_q_3 * dc_q_3;
+                        int dc_ph_3 = 0;
+                        if (span_3 < 0) {
+                            dc_ph_3 = head_3 * dc_cp_3 - head_3 * dc_cp_3 / dc_sp_3 * dc_sp_3;
+                        }
+                        int dc_x0_3 = dc_sp_3 - dc_ph_3;
+                        int dc_lim_3 = ((cut_3 - 1 < 256) ? cut_3 - 1 : 256);
+                        if (dc_sp_3 > 0 && dc_lim_3 >= dc_x0_3) {
+                            owns_end_3 = 2 + (dc_lim_3 - dc_x0_3) / dc_sp_3;
+                        }
+                    }
+                }
                 int blk9c = cstart_3 / num_hh;
                 int cb9c = cstart_3 - blk9c * num_hh;
                 #pragma unroll 1
@@ -2626,9 +2748,34 @@ kernel_cake_gdp_7e84494e4fcdb63173a1(const __grid_constant__ CUtensorMap Q, cons
                 tokend_4 = ((end_4 < tokend_4) ? end_4 : tokend_4);
                 int cstart_4 = sp_lo_4;
                 int abs0_4 = cut_4;
+                if (sp_lo_4 == 0 && sp_num_4 != 0 && 2 * (((end_4 - start_4) * num_hh + 127) / 128) > 256) {
+                    if ((flags & 8) == 0) {
+                        abs0_4 = 0;
+                    }
+                }
                 int nch_4 = ((sp_num_4 == 0) ? 0 : (tokend_4 - start_4 + 63) / 64 * num_hh - sp_lo_4);
                 int wstart_4 = cut_4;
                 int owns_end_4 = (((sp_num_4 > 0 || cut_4 == 0) && sp_wend_4 == 2 * (((end_4 - start_4) * num_hh + 127) / 128)) ? 1 : 0);
+                int dc_chunks_4 = 2 * (((end_4 - start_4) * num_hh + 127) / 128);
+                if (dc_chunks_4 > 256 && (flags & 8) == 0) {
+                    if (abs0_4 != 0 && cut_4 <= 256) {
+                        abs0_4 = -cut_4;
+                    }
+                    if (owns_end_4 != 0 && cut_4 > 0) {
+                        int dc_sp_4 = ((span_4 < 0) ? -span_4 : span_4);
+                        int dc_q_4 = (((num_hh & 1) == 0) ? num_hh : 2 * num_hh);
+                        int dc_cp_4 = (dc_chunks_4 + dc_q_4 - 1) / dc_q_4 * dc_q_4;
+                        int dc_ph_4 = 0;
+                        if (span_4 < 0) {
+                            dc_ph_4 = head_4 * dc_cp_4 - head_4 * dc_cp_4 / dc_sp_4 * dc_sp_4;
+                        }
+                        int dc_x0_4 = dc_sp_4 - dc_ph_4;
+                        int dc_lim_4 = ((cut_4 - 1 < 256) ? cut_4 - 1 : 256);
+                        if (dc_sp_4 > 0 && dc_lim_4 >= dc_x0_4) {
+                            owns_end_4 = 2 + (dc_lim_4 - dc_x0_4) / dc_sp_4;
+                        }
+                    }
+                }
                 int cb10c = cstart_4 - cstart_4 / num_hh * num_hh;
                 if (0 < nch_4) {
                     mbarrier_wait(kq_full_addr + (kq_cur10) * 8, _phase_kq_full);
@@ -3243,9 +3390,34 @@ kernel_cake_gdp_7e84494e4fcdb63173a1(const __grid_constant__ CUtensorMap Q, cons
                 tokend_5 = ((end_5 < tokend_5) ? end_5 : tokend_5);
                 int cstart_5 = sp_lo_5;
                 int abs0_5 = cut_5;
+                if (sp_lo_5 == 0 && sp_num_5 != 0 && 2 * (((end_5 - start_5) * num_hh + 127) / 128) > 256) {
+                    if ((flags & 8) == 0) {
+                        abs0_5 = 0;
+                    }
+                }
                 int nch_5 = ((sp_num_5 == 0) ? 0 : (tokend_5 - start_5 + 63) / 64 * num_hh - sp_lo_5);
                 int wstart_5 = cut_5;
                 int owns_end_5 = (((sp_num_5 > 0 || cut_5 == 0) && sp_wend_5 == 2 * (((end_5 - start_5) * num_hh + 127) / 128)) ? 1 : 0);
+                int dc_chunks_5 = 2 * (((end_5 - start_5) * num_hh + 127) / 128);
+                if (dc_chunks_5 > 256 && (flags & 8) == 0) {
+                    if (abs0_5 != 0 && cut_5 <= 256) {
+                        abs0_5 = -cut_5;
+                    }
+                    if (owns_end_5 != 0 && cut_5 > 0) {
+                        int dc_sp_5 = ((span_5 < 0) ? -span_5 : span_5);
+                        int dc_q_5 = (((num_hh & 1) == 0) ? num_hh : 2 * num_hh);
+                        int dc_cp_5 = (dc_chunks_5 + dc_q_5 - 1) / dc_q_5 * dc_q_5;
+                        int dc_ph_5 = 0;
+                        if (span_5 < 0) {
+                            dc_ph_5 = head_5 * dc_cp_5 - head_5 * dc_cp_5 / dc_sp_5 * dc_sp_5;
+                        }
+                        int dc_x0_5 = dc_sp_5 - dc_ph_5;
+                        int dc_lim_5 = ((cut_5 - 1 < 256) ? cut_5 - 1 : 256);
+                        if (dc_sp_5 > 0 && dc_lim_5 >= dc_x0_5) {
+                            owns_end_5 = 2 + (dc_lim_5 - dc_x0_5) / dc_sp_5;
+                        }
+                    }
+                }
                 nch_5 = ((nch_5 > 0) ? nch_5 - (wstart_5 - cstart_5) : 0);
                 cstart_5 = wstart_5;
                 if (elect_sync()) {
@@ -3288,9 +3460,6 @@ kernel_cake_gdp_7e84494e4fcdb63173a1(const __grid_constant__ CUtensorMap Q, cons
             if (bid == 0 && lane11 == 0) {
                 if (smem_scan[0] != 0) {
                     *(reinterpret_cast<unsigned int*>(reinterpret_cast<unsigned int*>(O)) + (0)) = 2143322048;
-                    if ((flags & 2) != 0) {
-                        *(reinterpret_cast<unsigned int*>(reinterpret_cast<unsigned int*>(output_state)) + (0)) = 2143289344;
-                    }
                 }
             }
         }
