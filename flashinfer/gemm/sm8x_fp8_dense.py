@@ -992,6 +992,14 @@ def _run_rows_fp4(
     if fmt is None:
         act = a.view(torch.uint8).index_select(0, idx).view(a.dtype)
         act = act.to(torch.bfloat16).mul_(2.0 ** (112 if e5 else 119))
+    elif fmt == 0:
+        # NVFP4: each 8 values k as gemm_fp4 reads them, the pairs (k, k + 4)
+        act = (
+            tok.view(rows, k // 8, 2, 4)
+            .transpose(2, 3)
+            .index_select(0, idx)
+            .view(-1, k)
+        )
     else:
         act = tok.index_select(0, idx)
     direct = n % 8 == 0 and out.is_contiguous() and out.data_ptr() % 16 == 0

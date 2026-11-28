@@ -283,14 +283,17 @@ __device__ __forceinline__ float mx_slow(float acc, float d, uint32_t ea, uint32
   const float r = __fmul_rn(__fmul_rn(d, s1), s2);
   return ea == 255 || eb == 255 ? __int_as_float(0x7fffffff) : __fadd_rn(acc, r);
 }
-// OW: E4M3 bytes 0 and 2 of y (bytes 1 and 3 copies of them) as a bf16x2 of s x 2^119, as the
-// records' scale pairs; E4M3 NaN stays NaN (its s x 2^119, 1.875 x 2^127, one exponent step up).
-__device__ __forceinline__ uint32_t e4m3x2(uint32_t y) {
-  const uint32_t mag = (y << 4) & 0x07F007F0u, x = mag | ((y << 8) & 0x80008000u);
-  uint32_t r;  // x is s x 2^-120 (E4M3 subnormals too): times 2^120, then 2^119
+// OW: the E4M3 bytes sel picks from {b, a} (prmt, its bytes 1 and 3 the sign of bytes 0 and 2,
+// replicated) as a bf16x2 of s x 2^119, as the records' scale pairs; E4M3 NaN stays NaN (its
+// s x 2^119, 1.875 x 2^127, one exponent step up).
+__device__ __forceinline__ uint32_t e4m3x2(uint32_t a, uint32_t b, uint32_t sel) {
+  uint32_t y, r;
+  asm("prmt.b32 %0, %1, %2, %3;" : "=r"(y) : "r"(a), "r"(b), "r"(sel));
+  const uint32_t x = (y << 4) & 0x87F087F0u;  // the sign at 15 (from byte 1), magnitude at 4..10
+  // x is s x 2^-120 (E4M3 subnormals too): times 2^120, then 2^119
   asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(x), "r"(0x7B807B80u), "r"(0x80008000u));
   asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(r), "r"(0x7B007B00u), "r"(0x80008000u));
-  return r + (((mag + 0x00100010u) & 0x08000800u) >> 4);
+  return r + (((x + 0x00100010u) & 0x08000800u) >> 4);
 }
 // F8 (F8 1, 3: E4M3, 2: E5M2): bit 7 of each byte of v set where the byte is Inf or NaN
 template <int F8>
@@ -624,6 +627,16 @@ __device__ __forceinline__ void restore_nvfp4x8(uint32_t codes, uint8_t sf, uint
     XT2& v = reinterpret_cast<XT2&>(out[i]);
     v = __hmul2(v, s2);
   }
+}
+
+// 8 16-bit values k 0..7 (4 words) as the pairs (k, k + 4): the OW NVFP4 step's activation order,
+// that of the weights' nibble pairs (nib_pair), stored so by its producers.
+__device__ __forceinline__ void pair_k4(uint32_t* o) {
+  const uint32_t a = o[0], b = o[1], c = o[2], d = o[3];
+  o[0] = __byte_perm(a, c, 0x5410);
+  o[1] = __byte_perm(a, c, 0x7632);
+  o[2] = __byte_perm(b, d, 0x5410);
+  o[3] = __byte_perm(b, d, 0x7632);
 }
 
 // XT pair (lo in the low 16 bits) and an 8 x 8 b16 transpose across the warp
@@ -1472,7 +1485,7 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
   // 8t .. 8t + 7 of rows g and g + 8. The activation's matching 16 B, chunk 4 j + tq of row
   // wt TW + gi 8 + g8, sits at physical chunk (4 j + tq) ^ X(g8): sa_o0 + (j >> 1) 128 for even
   // j, sa_o1 + (j >> 1) 128 for odd j. selE and selO pick scale byte 2 (j & 1) + (tq >> 1) (k
-  // group 16 of k 32 j + 8 tq) of rows g and g + 8.
+  // group 16 of k 32 j + 8 tq) of rows g and g + 8, prmt's sign mode filling bytes 1 and 3.
   [[maybe_unused]] const uint32_t sw_o =
       OW ? sbase + (wc * SC * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * 64 +
                ((lane >> 4) ^ ((lane >> 1) & 3)) * 16
@@ -1496,7 +1509,7 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
       F8 ? (wc * SC * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * 128 +
                ((lane >> 4) ^ (lane & 7)) * 16
          : 0u;
-  [[maybe_unused]] const uint32_t selE = (tq >> 1) * 0x1111u + 0x4400u, selO = selE + 0x2222u;
+  [[maybe_unused]] const uint32_t selE = (tq >> 1) * 0x1111u + 0xC480u, selO = selE + 0x2222u;
   // MX: the k32 groups of the current k-step (fewer in the K tail)
   [[maybe_unused]] int mx_nj = 4;
   float acc[SC][G][4];
@@ -1772,22 +1785,17 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         if (KT && j == 2 && hf) break;  // a tail of at most 64: k 0..63 only
-        // the lane's k 8 tq..8 tq + 7 as bf16 pairs (k, k + 4), the weights' nibble pairs
+        // the lane's k 8 tq..8 tq + 7 as bf16 pairs (k, k + 4), the weights' nibble pairs: the
+        // activation's producers store each 8 values in that order (pair_k4)
         uint32_t bf[NG][4];
 #pragma unroll
-        for (int gi = 0; gi < NG; ++gi) {
-          uint32_t v[4];
-          lds128(v, ((j & 1) ? sa_o1 : sa_o0) + sb + gi * 8 * 256 + (j >> 1) * 128);
-          bf[gi][0] = __byte_perm(v[0], v[2], 0x5410);
-          bf[gi][1] = __byte_perm(v[0], v[2], 0x7632);
-          bf[gi][2] = __byte_perm(v[1], v[3], 0x5410);
-          bf[gi][3] = __byte_perm(v[1], v[3], 0x7632);
-        }
+        for (int gi = 0; gi < NG; ++gi)
+          lds128(bf[gi], ((j & 1) ? sa_o1 : sa_o0) + sb + gi * 8 * 256 + (j >> 1) * 128);
 #pragma unroll
         for (int s = 0; s < SC; ++s) {
           const uint32_t wg = wq[s][2 * j], wg8 = wq[s][2 * j + 1], wh = wg >> 8, wh8 = wg8 >> 8;
-          const uint32_t s2 = e4m3x2(
-              __byte_perm(sq[s][2 * (j >> 1)], sq[s][2 * (j >> 1) + 1], (j & 1) ? selO : selE));
+          const uint32_t s2 =
+              e4m3x2(sq[s][2 * (j >> 1)], sq[s][2 * (j >> 1) + 1], (j & 1) ? selO : selE);
           uint32_t a[4] = {mul_lo(nib_pair<0>(wg), s2), mul_hi(nib_pair<0>(wg8), s2),
                            mul_lo(nib_pair<1>(wg), s2), mul_hi(nib_pair<1>(wg8), s2)};
 #pragma unroll
@@ -2314,8 +2322,10 @@ __device__ __forceinline__ long sf_index(DqArgs const& d, int t, int g) {
 constexpr int kPairBlocks = 192;
 
 // BF: the input is BF16, quantized first under d.gs (PE: per entry, DQ 4). S8: NVFP4 scales 8x4.
-template <bool BF, bool PAIR = false, bool PE = false, bool S8 = false>
+// PK: each 8 values in the OW NVFP4 step's order (pair_k4).
+template <bool BF, bool PAIR = false, bool PE = false, bool S8 = false, bool PK = false>
 __device__ __forceinline__ void dequant_input(DqArgs const& d) {
+  static_assert(!PK || !PAIR, "PK: the one-thread form");
   const int stride = (gridDim.x - d.cta0) * blockDim.x;
   [[maybe_unused]] float gs = BF && !PE ? __ldg(d.gs) : 0.f;
   if constexpr (PAIR) {
@@ -2362,6 +2372,10 @@ __device__ __forceinline__ void dequant_input(DqArgs const& d) {
     uint4 o[2];
     restore_nvfp4x8(c.x, s, reinterpret_cast<uint32_t*>(o));
     restore_nvfp4x8(c.y, s, reinterpret_cast<uint32_t*>(o + 1));
+    if constexpr (PK) {
+      pair_k4(reinterpret_cast<uint32_t*>(o));
+      pair_k4(reinterpret_cast<uint32_t*>(o + 1));
+    }
     uint4* dst = reinterpret_cast<uint4*>(d.out) + 2 * static_cast<long>(i);
     dst[0] = o[0];
     dst[1] = o[1];
@@ -2740,7 +2754,8 @@ __global__ void __launch_bounds__(1024)
 
 // The dense mm_fp4's prep: one expert and its M rows in order, as prep_f8's one batch, so no
 // expert ids. CTA 0 zeroes dq.cnt[0, ncnt) and writes meta and rowmap as prep's (block b: rows
-// b R .. min(M, (b + 1) R) - 1); the CTAs from 1 restore the input as prep<R, DQ>'s (DQ 1, 9, 10).
+// b R .. min(M, (b + 1) R) - 1); the CTAs from 1 restore the input as prep<R, DQ>'s (DQ 1, 9, 10),
+// NVFP4 (DQ 1, 10) in the OW NVFP4 step's order (pair_k4).
 template <int DQ>
 __global__ void __launch_bounds__(1024, kPrepCtas<DQ>)
     prep_dense(int M, int R, int max_blocks, int* __restrict__ meta, int* __restrict__ rowmap,
@@ -2750,7 +2765,7 @@ __global__ void __launch_bounds__(1024, kPrepCtas<DQ>)
     if constexpr (DQ == 9)
       dequant_mx<3, true>(dq);
     else
-      dequant_input<false, false, false, DQ == 10>(dq);
+      dequant_input<false, false, false, DQ == 10, true>(dq);
     return;
   }
   const int nb = (M + R - 1) / R;
@@ -3540,7 +3555,8 @@ void w4a16_moe_sm80_gemm(
 
 #ifdef RECORDS_OW
 // The dense mm_fp4 (OW): out [rows][Nout] = alpha x act w^T, act [rows][K] BF16 (prep's restored
-// NVFP4 activation, one expert: meta and rowmap of prep), w the NVFP4 weights [N][K / 2] as they
+// NVFP4 activation, one expert: meta and rowmap of prep; without act_sf each 8 values in pair_k4's
+// order), w the NVFP4 weights [N][K / 2] as they
 // are, sf their E4M3 block scales 128x4-swizzled [pad(N, 128)][pad(K / 16, 4)]; alpha [1], or
 // [rows] per row with alpha_rows. Columns N .. Nout - 1 are 0. With shuffled (NVFP4, N % 32 == 0)
 // w and sf hold their rows in TRT-LLM's epilogue-tile-128 shuffle (nvfp4_quantize do_shuffle).
