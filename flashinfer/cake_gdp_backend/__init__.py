@@ -799,6 +799,8 @@ _IDENTITY_SLOTS: dict[int, torch.Tensor] = {}
 _IDENTITY_SLOTS_SUPERSEDED: list[torch.Tensor] = []
 _NO_SLOTS: dict[int, torch.Tensor] = {}
 _NO_SLOTS_SUPERSEDED: list[torch.Tensor] = []
+# The empty pools a HYBRID ROWS launch passes for an absent state, per (device index, state dtype, heads).
+_ABSENT_POOLS: dict[tuple[int, str, int], torch.Tensor] = {}
 _SLOTS_LOCK = threading.Lock()
 
 
@@ -2236,6 +2238,10 @@ def _item_table(
 
 # ---- the Blackwell prefill body (SM100 / SM103) ----
 
+# Whether a Blackwell call whose state form has a prefill-rows program may leave its one-token sequences to it (the
+# registry's HYBRID ROWS rule decides per batch).
+_PREFILL_ROWS_HYBRID = True
+
 
 def _run_blackwell_v6(
     arch,
@@ -2262,7 +2268,9 @@ def _run_blackwell_v6(
     offsets tensor): the split build over per-CTA row lists, or the block build (see the BLACKWELL V6 LAUNCH PLAN,
     its PLAN CHOOSER and the NATIVE PLAN CHOOSER in the registry), of the program of the call's state form
     (``state``: the dense FP32 programs, or the pool programs of its dtype with the slot tables, the pools' slot
-    strides and the rounding).  Every input is prepared on the
+    strides and the rounding).  A call whose options have a prefill-rows program may take the HYBRID ROWS launch
+    instead: the prefill-rows launch of its one-token sequences, then the prefill launch over its multi-token
+    sequences, both on the caller's stream.  Every input is prepared on the
     device or uploaded from pinned memory: the call issues no synchronization and captures into a CUDA graph (the
     item table cached on the device after an eager call of the same batch, the split build's workspace cleared in
     the graph, then the kernel)."""
@@ -2288,11 +2296,32 @@ def _run_blackwell_v6(
         total_tokens=T,
         state_dtype=state.dtype,
         pool=state.pool,
+        hybrid=_PREFILL_ROWS_HYBRID,
     )
     name = launch.name
     if mask & _CU_SEQLENS_INT64:
         # the body reads int32 offsets: one small copy of the N + 1 entries
         cu_in = cu_in.view(torch.int64).to(torch.int32)
+    if not launch.grid:
+        # a HYBRID ROWS launch without a prefill launch: the prefill-rows launch alone
+        _launch_hybrid(
+            launch,
+            arch,
+            device,
+            q_in,
+            k_in,
+            v_in,
+            out,
+            gate,
+            beta_in,
+            cu_in,
+            state,
+            scale_value,
+            N,
+            H,
+            {},
+        )
+        return
     # the rows, the CTAs' row offsets and the planned offsets the kernel checks against the device ``cu_seqlens``
     if launch.split:
         # the N x H seed-done flags (the kernel leaves them zero) and two plan-echo words per row, zero at launch
@@ -2351,6 +2380,26 @@ def _run_blackwell_v6(
         )
     if state.dtype != "f32":
         values.update(rand_seed=state.seed, philox_rounds=state.rounds)
+    if launch.num_rows:
+        # a HYBRID ROWS launch: the prefill-rows launch, then this prefill launch, in one host call
+        _launch_hybrid(
+            launch,
+            arch,
+            device,
+            q_in,
+            k_in,
+            v_in,
+            out,
+            gate,
+            beta_in,
+            cu_in,
+            state,
+            scale_value,
+            N,
+            H,
+            values,
+        )
+        return
     with torch.cuda.device(device):
         _loader.run_module(
             name,
@@ -2362,6 +2411,75 @@ def _run_blackwell_v6(
             tiles=launch.grid,
             sm_count=sm_count,
         )
+
+
+def _launch_hybrid(
+    launch,
+    arch,
+    device,
+    q_in,
+    k_in,
+    v_in,
+    out,
+    gate,
+    beta_in,
+    cu_in,
+    state: _V6State,
+    scale_value,
+    N,
+    H,
+    values,
+) -> None:
+    """The HYBRID ROWS launches of ``launch`` (``run_hybrid``): ``values`` the prefill launch's arguments, or empty
+    without a prefill launch; the prefill-rows launch reads the same operands, the row tables of the item table and
+    the call's state (a dense state on identity slots, an absent one an empty pool of the state dtype)."""
+
+    if not values:
+        values = {
+            "q": q_in,
+            "k": k_in,
+            "v": v_in,
+            "g": gate,
+            "beta": beta_in,
+            "out": out,
+            "cu_seqlens": cu_in,
+            "items": _item_table(None, device, key=launch.words),
+            "scale": scale_value,
+            "heads": H,
+            "flags": (_loader.V6_FLAG_INITIAL_STATE if state.initial is not None else 0)
+            | (_loader.V6_FLAG_FINAL_STATE if state.output is not None else 0),
+        }
+        if state.dtype != "f32":
+            values.update(rand_seed=state.seed, philox_rounds=state.rounds)
+    values["g"], values["out"], values["heads"] = gate, out, H
+    if state.pool:
+        values["state_indices"], values["output_state_indices"] = (
+            state.slots,
+            state.oslots,
+        )
+    else:
+        values["state_indices"] = values["output_state_indices"] = _identity_slots(
+            N, device
+        )
+    initial_in, output_in = state.initial, state.output
+    if initial_in is None or output_in is None:
+        # a state the flags keep the program from reading or writing: an empty pool of the state dtype (no storage;
+        # one per device, dtype and head count)
+        key = (_device_index(device), state.dtype, H)
+        absent = _ABSENT_POOLS.get(key)
+        if absent is None:
+            dtype = next(
+                d for d, k in _loader.PREFILL_STATE_DTYPES.items() if k == state.dtype
+            )
+            absent = torch.empty(
+                (0, H, HEAD_SIZE_V, HEAD_SIZE_K), dtype=dtype, device=device
+            )
+            _ABSENT_POOLS[key] = absent
+        initial_in = absent if initial_in is None else initial_in
+        output_in = absent if output_in is None else output_in
+    values["@rows_initial_state"], values["@rows_output_state"] = initial_in, output_in
+    with torch.cuda.device(device):
+        _loader.run_hybrid(launch, values, heads=H, arch=arch)
 
 
 __all__ = [
