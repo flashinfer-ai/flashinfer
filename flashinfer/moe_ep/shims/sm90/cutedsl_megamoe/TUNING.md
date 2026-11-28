@@ -962,13 +962,14 @@ cached or default tactic: an explicit compact buffer or dispatch-side
 `token_back_mode` drops the tactic's batch to 1 (a dispatch-side mode also its
 rotation), and an explicit batch above 1 drops the tactic's compact buffer.
 
-`fc2_row_store` is a tactic field as well, off when omitted; no default table
-or tuning candidate sets it. It returns the FC2 output as 128-byte chunks of
-one combine row, staged through the math warpgroup's FC1 store buffer, and
-writes the same bytes as the per-token-group stores. The kernel builds it only
-on the layouts `fc2_row_store_blocker` admits (epilogue token-back, BF16
-combine, no in-kernel top-k reduction, complete channel clusters as for the
-paired stores above), with the option values it was verified with:
+`fc2_row_store` is a tactic field as well, on when omitted;
+`fc2_row_store: false` keeps the per-token-group stores. It returns the FC2
+output as 128-byte chunks of one combine row, staged through the math
+warpgroup's FC1 store buffer, and writes the same bytes as the per-token-group
+stores. The kernel builds it only on the layouts `fc2_row_store_blocker`
+admits (epilogue token-back, BF16 combine, no in-kernel top-k reduction,
+complete channel clusters as for the paired stores above), with the option
+values it was verified with:
 
 - M256 N64 K128 tile with the FC1 store offload: one CTA per cluster, 2
   dispatch warps without `dedup_dispatch` or 4 dispatch warps with it;
@@ -980,7 +981,11 @@ paired stores above), with the option values it was verified with:
 
 On any other layout or option value the kernel is unchanged. The effective
 tactic reports the field as requested, not whether the kernel built the row
-store, so applying or caching an effective tactic never changes the request.
+store: its normalized form carries `fc2_row_store: false` only after an
+explicit opt-out, so applying or caching an effective tactic never changes the
+request. No default table or tuning candidate names the field, so their
+identities and the cache provenance are unchanged; cached tactics and the
+per-bucket defaults below were measured with the per-token-group stores.
 
 Untuned launches use per-bucket defaults measured on H200 with
 block-permutation routing in October 2026

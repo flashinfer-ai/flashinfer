@@ -155,9 +155,9 @@ class MegaMoEHopperMxfp4Config(MegaMoEHopperFp8Config):
     fc2_tail_n8: bool = field(default=False, kw_only=True)
     fc1_ready_mode: Literal["tile", "k256"] = field(default="tile", kw_only=True)
     # FC2 token-back as 128-byte chunks of one combine row (same bytes). A
-    # tactic field, off when omitted; the kernel builds it only on the layouts
+    # tactic field, on when omitted; the kernel builds it only on the layouts
     # its fc2_row_store_blocker admits and is unchanged elsewhere.
-    fc2_row_store: bool = field(default=False, kw_only=True)
+    fc2_row_store: bool = field(default=True, kw_only=True)
     routing_profile: str = field(
         default=SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
         kw_only=True,
