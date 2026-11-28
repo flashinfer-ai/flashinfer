@@ -2128,8 +2128,14 @@ class Sm90MegaMoESwapABMxfp4Fp8Kernel(
             and not self.dedup_combine
             and not getattr(self, "defer_reductions", False)
         )
+        # One protocol for the hybrid FP4 kernels: single-barrier tail,
+        # lane-parallel schedule reads, live count push.
         tc = self.token_comm
         tc.rank_dedup = bool(self.rank_dedup)
+        tc.single_barrier_tail = True
+        tc.pull_skip_empty_experts = True
+        tc.push_live_counts = True
+        self._sched_group_shortcut = True
         tc.dispatch_choose_unroll = int(dispatch_choose_unroll)
         tc.dispatch_count_loop = bool(dispatch_count_loop)
         overlap = self._overlap_layout_ok()
