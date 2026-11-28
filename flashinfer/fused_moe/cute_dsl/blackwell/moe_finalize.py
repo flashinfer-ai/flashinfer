@@ -100,19 +100,22 @@ def _bf16_vector(pointer):
 class _MoeFinalizeKernel:
     def __init__(
         self,
-        hidden_size,
-        top_k,
-        threads,
-        enable_pdl,
-        input_is_expanded,
-        vectors_per_thread=1,
+        hidden_size: int,
+        top_k: int,
+        threads: int,
+        enable_pdl: bool,
+        input_is_expanded: bool,
+        vectors_per_thread: int = 1,
+        slot_batch: int = 1,
     ):
         self.hidden_size = hidden_size
         self.top_k = top_k
         self.threads = threads
         self.vectors_per_thread = vectors_per_thread
+        self.slot_batch = slot_batch
         tile_width = threads * 8 * vectors_per_thread
         self.hidden_tiles = (hidden_size + tile_width - 1) // tile_width
+        self.check_column_bounds = (hidden_size % tile_width) != 0
         self.enable_pdl = enable_pdl
         self.input_is_expanded = input_is_expanded
 
@@ -142,17 +145,20 @@ class _MoeFinalizeKernel:
     def kernel(self, input_ptr, output_ptr, mapping, scales):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
-        token_idx = bidx // self.hidden_tiles
-        column = (
-            bidx % self.hidden_tiles * self.threads * self.vectors_per_thread + tidx
-        ) * 8
+        if cutlass.const_expr(self.hidden_tiles == 1):
+            token_idx = bidx
+            column = tidx * 8
+        else:
+            token_idx = bidx // self.hidden_tiles
+            column = (
+                bidx % self.hidden_tiles * self.threads * self.vectors_per_thread + tidx
+            ) * 8
         route_base = cutlass.Int64(token_idx) * self.top_k
 
         rows = cute.make_rmem_tensor((self.top_k,), cutlass.Int32)
         weights = cute.make_rmem_tensor((self.top_k,), cutlass.Float32)
         accum = cute.make_rmem_tensor((4, self.vectors_per_thread), cutlass.Uint64)
         accum.fill(0)
-        values = cute.make_rmem_tensor((4,), cutlass.Uint32)
         copy_atom = cute.make_copy_atom(
             cute.nvgpu.CopyUniversalOp(), cutlass.Uint32, num_bits_per_copy=128
         )
@@ -168,38 +174,140 @@ class _MoeFinalizeKernel:
 
         # Match MegaMoE's first-slot multiply and subsequent ordered FP32 FMA.
         # Mask before loading: nonlocal routes have no initialized expert row.
-        for slot in cutlass.range_constexpr(self.top_k):
-            if cutlass.const_expr(self.input_is_expanded):
-                row = route_base + slot
-            else:
-                row = cutlass.Int64(rows[slot])
-            if rows[slot] >= 0:
-                for vector in cutlass.range_constexpr(self.vectors_per_thread):
-                    vector_column = column + vector * self.threads * 8
-                    if vector_column < self.hidden_size:
-                        offset = row * self.hidden_size + vector_column
-                        cute.copy(copy_atom, _bf16_vector(input_ptr + offset), values)
-                        for element in cutlass.range_constexpr(4):
-                            if cutlass.const_expr(slot == 0):
-                                accum[element, vector] = _mul_bf16_pair(
-                                    values[element], weights[slot]
+        if cutlass.const_expr(self.slot_batch > 1):
+            # Issue loads in slot batches so independent expert-row reads
+            # overlap in flight while preserving exact ascending FP32 order.
+            for slot_base in cutlass.range_constexpr(0, self.top_k, self.slot_batch):
+                batch_len: cutlass.Constexpr[int] = min(
+                    self.slot_batch, self.top_k - slot_base
+                )
+                batch_vals = cute.make_rmem_tensor(
+                    (4, self.vectors_per_thread, batch_len), cutlass.Uint32
+                )
+                for b in cutlass.range_constexpr(batch_len):
+                    slot: cutlass.Constexpr[int] = slot_base + b
+                    if rows[slot] >= 0:
+                        if cutlass.const_expr(self.input_is_expanded):
+                            row = route_base + slot
+                        else:
+                            row = cutlass.Int64(rows[slot])
+                        for vector in cutlass.range_constexpr(self.vectors_per_thread):
+                            vector_column = column + vector * self.threads * 8
+                            if (
+                                cutlass.const_expr(not self.check_column_bounds)
+                                or vector_column < self.hidden_size
+                            ):
+                                offset = row * self.hidden_size + vector_column
+                                cute.copy(
+                                    copy_atom,
+                                    _bf16_vector(input_ptr + offset),
+                                    batch_vals[(None, vector, b)],
                                 )
-                            else:
-                                accum[element, vector] = _fma_bf16_pair(
-                                    values[element],
-                                    weights[slot],
-                                    accum[element, vector],
-                                )
+                for b in cutlass.range_constexpr(batch_len):
+                    slot: cutlass.Constexpr[int] = slot_base + b
+                    if rows[slot] >= 0:
+                        w = weights[slot]
+                        for vector in cutlass.range_constexpr(self.vectors_per_thread):
+                            vector_column = column + vector * self.threads * 8
+                            if (
+                                cutlass.const_expr(not self.check_column_bounds)
+                                or vector_column < self.hidden_size
+                            ):
+                                for element in cutlass.range_constexpr(4):
+                                    if cutlass.const_expr(slot == 0):
+                                        accum[element, vector] = _mul_bf16_pair(
+                                            batch_vals[element, vector, b], w
+                                        )
+                                    else:
+                                        accum[element, vector] = _fma_bf16_pair(
+                                            batch_vals[element, vector, b],
+                                            w,
+                                            accum[element, vector],
+                                        )
+        else:
+            values = cute.make_rmem_tensor((4,), cutlass.Uint32)
+            for slot in cutlass.range_constexpr(self.top_k):
+                if cutlass.const_expr(self.input_is_expanded):
+                    row = route_base + slot
+                else:
+                    row = cutlass.Int64(rows[slot])
+                if rows[slot] >= 0:
+                    w = weights[slot]
+                    for vector in cutlass.range_constexpr(self.vectors_per_thread):
+                        vector_column = column + vector * self.threads * 8
+                        if (
+                            cutlass.const_expr(not self.check_column_bounds)
+                            or vector_column < self.hidden_size
+                        ):
+                            offset = row * self.hidden_size + vector_column
+                            cute.copy(
+                                copy_atom, _bf16_vector(input_ptr + offset), values
+                            )
+                            for element in cutlass.range_constexpr(4):
+                                if cutlass.const_expr(slot == 0):
+                                    accum[element, vector] = _mul_bf16_pair(
+                                        values[element], w
+                                    )
+                                else:
+                                    accum[element, vector] = _fma_bf16_pair(
+                                        values[element], w, accum[element, vector]
+                                    )
+
+        out_values = cute.make_rmem_tensor((4,), cutlass.Uint32)
         for vector in cutlass.range_constexpr(self.vectors_per_thread):
             vector_column = column + vector * self.threads * 8
-            if vector_column < self.hidden_size:
+            if (
+                cutlass.const_expr(not self.check_column_bounds)
+                or vector_column < self.hidden_size
+            ):
                 for element in cutlass.range_constexpr(4):
-                    values[element] = _to_bf16_pair(accum[element, vector])
+                    out_values[element] = _to_bf16_pair(accum[element, vector])
                 offset = cutlass.Int64(token_idx) * self.hidden_size + vector_column
-                cute.copy(copy_atom, values, _bf16_vector(output_ptr + offset))
+                cute.copy(copy_atom, out_values, _bf16_vector(output_ptr + offset))
 
         if cutlass.const_expr(self.enable_pdl):
             cute.arch.griddepcontrol_launch_dependents()
+
+
+def _select_finalize_config(
+    num_tokens: int,
+    hidden_size: int,
+    top_k: int,
+) -> tuple[int, int, int]:
+    """Choose (threads, vectors_per_thread, slot_batch)."""
+    # Decode (<= 512 tokens): spread across SMs with exact 256/512-element CTAs
+    # and issue up to 8 top-k expert-row loads in flight per batch to hide DRAM
+    # latency on high-top-k models.
+    if num_tokens <= 512:
+        threads = 32 if num_tokens <= 16 else 64
+        slot_batch = min(top_k, 8) if top_k <= 32 else 1
+        return threads, 1, slot_batch
+
+    if num_tokens <= 1024:
+        threads = 64 if hidden_size % 512 == 0 else 128
+        slot_batch = min(top_k, 4) if top_k <= 32 else 1
+        return threads, 1, slot_batch
+
+    # Prefill (> 1024 tokens): amortize CTA and metadata overhead with 1 CTA per
+    # token whenever a clean 4-6 vector tile divides hidden_size exactly without
+    # inflating register pressure (slot_batch=1 preserves full occupancy on
+    # sparse EP tokens).
+    if hidden_size <= 3072 and hidden_size % 512 == 0:
+        candidate_v = hidden_size // 512
+        if 4 <= candidate_v <= 6:
+            return 64, candidate_v, 1
+
+    threads = 128
+    vectors_per_thread = 4
+    if hidden_size % (threads * 8 * vectors_per_thread):
+        # Avoid a partially occupied final CTA for exact 5-6 vector widths
+        # (e.g. H=5120 -> 5, H=6144 -> 6); keep 4 for H=7168 where 7 vectors
+        # at 128 threads lowers occupancy on sparse EP.
+        for candidate_vectors in (6, 5):
+            if hidden_size % (threads * 8 * candidate_vectors) == 0:
+                vectors_per_thread = candidate_vectors
+                break
+    return threads, vectors_per_thread, 1
 
 
 def moe_unpermute(
@@ -263,18 +371,9 @@ def moe_unpermute(
     if num_tokens == 0:
         return
 
-    # Spread short batches across SMs; amortize CTA and metadata overhead
-    # over more columns once there are enough token rows to fill the GPU.
-    threads = 32 if num_tokens <= 8 else 128
-    vectors_per_thread = 4 if num_tokens > 1024 else 1
-    if num_tokens > 1024 and input_is_expanded:
-        if hidden_size % (threads * 8 * vectors_per_thread):
-            # Avoid a partially occupied final CTA while bounding the
-            # larger tile to seven vectors per thread.
-            for candidate_vectors in (7, 6, 5):
-                if hidden_size % (threads * 8 * candidate_vectors) == 0:
-                    vectors_per_thread = candidate_vectors
-                    break
+    threads, vectors_per_thread, slot_batch = _select_finalize_config(
+        num_tokens, hidden_size, top_k
+    )
     cache_key = (
         output.device.index,
         hidden_size,
@@ -282,6 +381,7 @@ def moe_unpermute(
         topk_scales.dtype,
         threads,
         vectors_per_thread,
+        slot_batch,
         enable_pdl,
         input_is_expanded,
     )
@@ -320,6 +420,7 @@ def moe_unpermute(
                 enable_pdl,
                 input_is_expanded,
                 vectors_per_thread,
+                slot_batch,
             )
             compiled = cute.compile(kernel, *pointers, num_tokens, stream)
             _kernel_cache[cache_key] = compiled
