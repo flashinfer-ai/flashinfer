@@ -410,6 +410,9 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
       TVM_FFI_ICHECK(!mUseFusedFinalize)
           << "num_active_tokens requires the unfused finalize (use_fused_finalize=False): the "
              "fused GEMM2 epilogue zero-fills every row of the output";
+      TVM_FFI_ICHECK(!mUseDeepSeekFP8BlockScaling)
+          << "num_active_tokens is not supported with DeepSeek FP8 block scaling: the block-scale "
+             "grouped GEMMs need at least one local row and only an empty EP rank is padded";
     }
     if (mWeightDtype == dl_uint4x2) {
       // Since dlpack does not support uint4x2, here uses uint8 to bypass

@@ -1709,7 +1709,8 @@ def cutlass_fused_moe(
         by the SM count instead of one block per row. Use it when a CUDA graph is captured over a
         fixed-size buffer whose live prefix changes from step to step. ``None`` treats every row
         as live. CUTLASS backend only: ``backend="cake"`` does not take it, and it is not
-        supported in ``min_latency_mode``. The count requires the unfused finalize:
+        supported in ``min_latency_mode`` or with ``use_deepseek_fp8_block_scale``. The count
+        requires the unfused finalize:
         ``use_fused_finalize`` resolves to False (an explicit True raises), and a pre-allocated
         workspace must be sized with ``use_fused_finalize=False``.
 
@@ -1843,6 +1844,12 @@ def cutlass_fused_moe(
             )
         if min_latency_mode:
             raise ValueError("num_active_tokens is not supported in min_latency_mode")
+        if use_deepseek_fp8_block_scale:
+            raise ValueError(
+                "num_active_tokens is not supported with use_deepseek_fp8_block_scale: "
+                "the block-scale grouped GEMMs need at least one local row and only an "
+                "empty expert-parallel rank is padded"
+            )
         check_shape_dtype_device(
             num_active_tokens, (1,), torch.int32, input.device, "num_active_tokens"
         )
