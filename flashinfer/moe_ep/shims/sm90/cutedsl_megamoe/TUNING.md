@@ -962,6 +962,26 @@ cached or default tactic: an explicit compact buffer or dispatch-side
 `token_back_mode` drops the tactic's batch to 1 (a dispatch-side mode also its
 rotation), and an explicit batch above 1 drops the tactic's compact buffer.
 
+`fc2_row_store` is a tactic field as well, off when omitted; no default table
+or tuning candidate sets it. It returns the FC2 output as 128-byte chunks of
+one combine row, staged through the math warpgroup's FC1 store buffer, and
+writes the same bytes as the per-token-group stores. The kernel builds it only
+on the layouts `fc2_row_store_blocker` admits (epilogue token-back, BF16
+combine, no in-kernel top-k reduction, complete channel clusters as for the
+paired stores above), with the option values it was verified with:
+
+- M256 N64 K128 tile with the FC1 store offload: one CTA per cluster, 2
+  dispatch warps without `dedup_dispatch` or 4 dispatch warps with it;
+- M256 N32 K128 tile with the FC1 store offload: one CTA per cluster, 2 or 4
+  dispatch warps, no `dedup_dispatch`;
+- M256 N80 K256 tile: two CTAs per cluster, folded producer warps (one
+  dispatch warp, no FC1 store offload), no `dedup_dispatch`; NVFP4 only with
+  `nvfp4_fc1_k256_overlap` off and without the scale ring.
+
+On any other layout or option value the kernel is unchanged. The effective
+tactic reports the field as requested, not whether the kernel built the row
+store, so applying or caching an effective tactic never changes the request.
+
 Untuned launches use per-bucket defaults measured on H200 with
 block-permutation routing in October 2026
 (`flashinfer/moe_ep/shims/sm90/cutedsl_megamoe/mxfp4_optimization.py::_FUSED_DEFAULTS`). They cover the FP8

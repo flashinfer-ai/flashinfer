@@ -35,11 +35,14 @@ MXFP4_STRATEGY_FIELDS = frozenset({"fc2_tail_n8", "fc1_ready_mode", "tail_split_
 # warp -> row assignment.  A normalized tactic carries them only when they
 # differ from these defaults, so tactics, candidate sets and cache entries that
 # do not use them keep their identity.  Applying a tactic resets omitted fields
-# to the defaults.
+# to the defaults.  The FC2 row store (FC2 token-back as 128-byte chunks of one
+# combine row, same bytes) travels the same way; the kernel builds it only on
+# the layouts its fc2_row_store_blocker admits and is unchanged elsewhere.
 MXFP4_PULL_DEFAULTS: dict[str, Any] = {
     "compact_pull_buffer": False,
     "dispatch_pull_batch": 1,
     "dispatch_pull_rotate": False,
+    "fc2_row_store": False,
 }
 
 
@@ -49,8 +52,11 @@ def _normalize_pull_fields(
     compact = tactic.get("compact_pull_buffer", False)
     batch = tactic.get("dispatch_pull_batch", 1)
     rotate = tactic.get("dispatch_pull_rotate", False)
+    row_store = tactic.get("fc2_row_store", False)
     if type(compact) is not bool:
         raise ValueError("compact_pull_buffer must be a bool")
+    if type(row_store) is not bool:
+        raise ValueError("fc2_row_store must be a bool")
     validate_dispatch_pull(
         compact_pull_buffer=compact,
         dispatch_pull_batch=batch,
@@ -64,6 +70,7 @@ def _normalize_pull_fields(
         "compact_pull_buffer": compact,
         "dispatch_pull_batch": batch,
         "dispatch_pull_rotate": rotate,
+        "fc2_row_store": row_store,
     }
     return {
         name: value
