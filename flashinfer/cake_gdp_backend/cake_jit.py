@@ -20812,6 +20812,38 @@ def _prefill_flags(rule: Any) -> dict[str, bool]:
     return {flag: bool(value) for flag, value in rule.items() if flag != "kind"}
 
 
+# The prefill route's programs by what their rules select on, per arch: (the state dtype of the build, the flags the
+# rule spells on) -> the (body, name) of each such program in route order.  Built on first use from ROUTES / MODULES,
+# which never change, so a call looks its program up instead of walking the route (a rule matches a call iff the flags
+# it spells on are the call's flags that are on: a flag either does not spell is off).
+_PREFILL_SELECT_INDEX: dict[
+    str, dict[tuple[str, frozenset[str]], tuple[tuple[str, str], ...]]
+] = {}
+
+
+def _prefill_select_index(
+    arch: str,
+) -> dict[tuple[str, frozenset[str]], tuple[tuple[str, str], ...]]:
+    """The ``prefill`` route's programs on ``arch`` keyed by build state dtype and the flags their rule spells on."""
+
+    index = _PREFILL_SELECT_INDEX.get(arch)
+    if index is None:
+        built: dict[tuple[str, frozenset[str]], list[tuple[str, str]]] = {}
+        for name in prefill_route_modules(arch, PREFILL_ROUTE):
+            record = MODULES[name]
+            if record["select_rule"].get("kind") != "prefill_flags":
+                continue  # the Blackwell body's programs: ``selected_v6_module``
+            spelled = _prefill_flags(record["select_rule"])
+            key = (
+                str(record["build"].get("state_dtype", "f32")),
+                frozenset(flag for flag, value in spelled.items() if value),
+            )
+            built.setdefault(key, []).append((record["body"], name))
+        index = {key: tuple(found) for key, found in built.items()}
+        _PREFILL_SELECT_INDEX[arch] = index
+    return index
+
+
 def selected_prefill_module(
     arch: str,
     *,
@@ -20845,19 +20877,12 @@ def selected_prefill_module(
         "segment_pass": False,
         **{flag: bool(value) for flag, value in flags.items()},
     }
-    matches = []
-    for name in prefill_route_modules(arch, PREFILL_ROUTE):
-        if body is not None and MODULES[name]["body"] != body:
-            continue
-        if MODULES[name]["select_rule"].get("kind") != "prefill_flags":
-            continue  # the Blackwell body's programs: ``selected_v6_module``
-        if str(MODULES[name]["build"].get("state_dtype", "f32")) != state_dtype:
-            continue
-        spelled = _prefill_flags(MODULES[name]["select_rule"])
-        if all(
-            spelled.get(flag, False) == value for flag, value in wanted.items()
-        ) and not any(value for flag, value in spelled.items() if flag not in wanted):
-            matches.append(name)
+    on = frozenset(flag for flag, value in wanted.items() if value)
+    matches = [
+        name
+        for program_body, name in _prefill_select_index(arch).get((state_dtype, on), ())
+        if body is None or program_body == body
+    ]
     if len(matches) != 1:
         raise ValueError(
             f"{len(matches)} programs of the {PREFILL_ROUTE!r} route on {arch!r} of body {body!r} with a "

@@ -649,6 +649,81 @@ def test_sm90_prefill_route_lists_the_twenty_nine_programs() -> None:
     } == set(route)
 
 
+def _scanned_prefill_module(
+    arch: str, body: str | None, state_dtype: str, wanted: dict[str, bool]
+) -> list[str]:
+    """The programs a walk of the whole ``prefill`` route selects (the rule before the static index): a rule matches
+    when each wanted flag equals what it spells (a flag it does not spell is off) and it spells no other flag on."""
+    found = []
+    for name in loader.prefill_route_modules(arch):
+        record = loader.MODULES[name]
+        rule = record["select_rule"]
+        if rule.get("kind") != "prefill_flags" or (
+            body is not None and record["body"] != body
+        ):
+            continue
+        if str(record["build"].get("state_dtype", "f32")) != state_dtype:
+            continue
+        spelled = {flag: bool(value) for flag, value in rule.items() if flag != "kind"}
+        if all(spelled.get(f, False) == v for f, v in wanted.items()) and not any(
+            v for f, v in spelled.items() if f not in wanted
+        ):
+            found.append(name)
+    return found
+
+
+def test_selected_prefill_module_equals_a_walk_of_the_route() -> None:
+    """On every architecture with a ``prefill`` route, for every body filter, state dtype and combination of the
+    six flags and the further flags the records spell (``split_items``, ``use_output_state_indices``, ``long_seq``,
+    each asked on, asked off or not asked), the indexed selection returns the one program a walk of the route
+    finds, and refuses where the walk finds none or several."""
+    further = ("split_items", "use_output_state_indices", loader.PREFILL_LONG_FLAG)
+    checked = 0
+    for arch, routes in loader.ROUTES.items():
+        if not routes.get(loader.PREFILL_ROUTE):
+            continue
+        names = loader.prefill_route_modules(arch)
+        bodies = (None, *sorted({loader.MODULES[n]["body"] for n in names}))
+        for body, dtype, base, extra in itertools.product(
+            bodies,
+            ("f32", "bf16", "f16"),
+            itertools.product((False, True), repeat=5),
+            itertools.product((None, False, True), repeat=len(further)),
+        ):
+            flags = dict(
+                zip(
+                    (
+                        "use_initial_state",
+                        "use_state_indices",
+                        "store_final_state",
+                        "unit_gates",
+                        "unit_beta",
+                    ),
+                    base,
+                    strict=True,
+                )
+            )
+            flags.update(
+                {f: v for f, v in zip(further, extra, strict=True) if v is not None}
+            )
+            wanted = {**flags, "segment_pass": False}
+            expected = _scanned_prefill_module(arch, body, dtype, wanted)
+            if len(expected) == 1:
+                assert (
+                    loader.selected_prefill_module(
+                        arch, body=body, state_dtype=dtype, **flags
+                    )
+                    == expected[0]
+                )
+                checked += 1
+            else:
+                with pytest.raises(ValueError, match=f"{len(expected)} programs of"):
+                    loader.selected_prefill_module(
+                        arch, body=body, state_dtype=dtype, **flags
+                    )
+    assert checked >= len(loader.ROUTES[ARCH][loader.PREFILL_ROUTE])
+
+
 def test_selected_prefill_module_filters_by_body() -> None:
     """The body filter resolves the three V6 flag sets (exact and split), the two unit sets and the three merged split
     sets to their records and refuses the removed merged exact programs with ``0 programs``; no body searches every
