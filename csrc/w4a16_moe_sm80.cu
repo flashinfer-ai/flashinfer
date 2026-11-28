@@ -256,6 +256,16 @@ __device__ __forceinline__ uint32_t nib2(uint32_t w, uint32_t w4) {
   const uint32_t q = __byte_perm(w4, w, (I << 4) | ((4 + I) << 12));
   return (q & 0x80008000u) | ((q >> 6) & 0x01C001C0u);
 }
+// OW: nibbles A and A + 4 of w (A 0, 1; nibbles 2, 6 and 3, 7 from w >> 8) as nib2's bf16x2:
+// the magnitude bits to 6..8 and the sign to 15 of each half, (w & S) c + (w & SM) m, a
+// multiply-add in place of nib2's byte permute and shift.
+template <int A>
+__device__ __forceinline__ uint32_t nib_pair(uint32_t w) {
+  static_assert(A == 0 || A == 1, "nib_pair: nibbles 0, 4 or 1, 5");
+  constexpr uint32_t S = 0x00080008u << (4 * A), SM = 0x000F000Fu << (4 * A);
+  constexpr uint32_t m = 1u << (6 - 4 * A), c = (1u << (12 - 4 * A)) - m;
+  return (w & S) * c + (w & SM) * m;
+}
 // OW MX: acc + RN(d 2^(ea + eb - BIAS)) for the E8M0 bytes ea, eb (255: NaN); two power-of-two
 // steps, the first exact (d 2^LO keeps d's last bit, d 2^HI overflows only past the result's
 // range), so a subnormal or overflowing product is rounded once. MXFP4: <247, -109, 117> (sh:
@@ -1758,23 +1768,30 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         if (KT && j == 2 && hf) break;  // a tail of at most 64: k 0..63 only
+        // the lane's k 8 tq..8 tq + 7 as bf16 pairs (k, k + 4), the weights' nibble pairs
         uint32_t bf[NG][4];
 #pragma unroll
-        for (int gi = 0; gi < NG; ++gi)
-          lds128(bf[gi], ((j & 1) ? sa_o1 : sa_o0) + sb + gi * 8 * 256 + (j >> 1) * 128);
+        for (int gi = 0; gi < NG; ++gi) {
+          uint32_t v[4];
+          lds128(v, ((j & 1) ? sa_o1 : sa_o0) + sb + gi * 8 * 256 + (j >> 1) * 128);
+          bf[gi][0] = __byte_perm(v[0], v[2], 0x5410);
+          bf[gi][1] = __byte_perm(v[0], v[2], 0x7632);
+          bf[gi][2] = __byte_perm(v[1], v[3], 0x5410);
+          bf[gi][3] = __byte_perm(v[1], v[3], 0x7632);
+        }
 #pragma unroll
         for (int s = 0; s < SC; ++s) {
-          const uint32_t wg = wq[s][2 * j], wg8 = wq[s][2 * j + 1], w4 = wg << 4, w48 = wg8 << 4;
+          const uint32_t wg = wq[s][2 * j], wg8 = wq[s][2 * j + 1], wh = wg >> 8, wh8 = wg8 >> 8;
           const uint32_t s2 = e4m3x2(
               __byte_perm(sq[s][2 * (j >> 1)], sq[s][2 * (j >> 1) + 1], (j & 1) ? selO : selE));
-          uint32_t a[4] = {mul_lo(nib2<0>(wg, w4), s2), mul_hi(nib2<0>(wg8, w48), s2),
-                           mul_lo(nib2<1>(wg, w4), s2), mul_hi(nib2<1>(wg8, w48), s2)};
+          uint32_t a[4] = {mul_lo(nib_pair<0>(wg), s2), mul_hi(nib_pair<0>(wg8), s2),
+                           mul_lo(nib_pair<1>(wg), s2), mul_hi(nib_pair<1>(wg8), s2)};
 #pragma unroll
           for (int gi = 0; gi < NG; ++gi) mma_x(acc[s][gi], a, bf[gi]);
-          a[0] = mul_lo(nib2<2>(wg, w4), s2);
-          a[1] = mul_hi(nib2<2>(wg8, w48), s2);
-          a[2] = mul_lo(nib2<3>(wg, w4), s2);
-          a[3] = mul_hi(nib2<3>(wg8, w48), s2);
+          a[0] = mul_lo(nib_pair<0>(wh), s2);
+          a[1] = mul_hi(nib_pair<0>(wh8), s2);
+          a[2] = mul_lo(nib_pair<1>(wh), s2);
+          a[3] = mul_hi(nib_pair<1>(wh8), s2);
 #pragma unroll
           for (int gi = 0; gi < NG; ++gi) mma_x(acc[s][gi], a, bf[gi] + 2);
         }
