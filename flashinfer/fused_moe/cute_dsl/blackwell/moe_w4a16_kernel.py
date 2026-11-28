@@ -339,6 +339,7 @@ class Sm100W4A16GroupedGemmKernel:
             )
         self.use_fused_finalize = use_fused_finalize
         self.enable_pdl = enable_pdl
+        self.short_k_acc = False
         self.cta_group = (
             tcgen05.CtaGroup.TWO if self.use_2cta_instrs else tcgen05.CtaGroup.ONE
         )
@@ -350,13 +351,28 @@ class Sm100W4A16GroupedGemmKernel:
         self.num_transform_warpgroups = 2
         self.transform_warp_id = tuple(range(8, 8 + 4 * self.num_transform_warpgroups))
         self.num_transform_warps = len(self.transform_warp_id)
+        # Small decode route tiles (<=16 rows per CTA) need at most 16
+        # tma_gather4 instructions per K stage, so reuse the otherwise-idle
+        # activation TMA warp inside a 512-thread CTA to restore 128 transform
+        # and 176 epilogue registers. Larger prefill tiles keep the dedicated
+        # 4-warp gather warpgroup (640 threads, -maxrregcount=96).
+        gather_rows = mma_tiler_mnk[1] // (2 if self.use_2cta_instrs else 1)
+        self.use_single_warp_gather = gather_input and gather_rows <= 16
+        use_dedicated_gather_wg = gather_input and not self.use_single_warp_gather
         # Keep the role-control warpgroup on one absolute register target.
-        # Transform warps retain the launch default: 96 for gather, otherwise 128.
-        self.num_regs_epilogue_warps = 144 if gather_input else 176
+        # Transform warps retain the launch default: 96 for dedicated 4-warp
+        # gather (640 threads), otherwise 128 (512 threads).
+        self.num_regs_epilogue_warps = 144 if use_dedicated_gather_wg else 176
         self.num_regs_generic_warps = 80
-        self.gather_warp_id = (16, 17, 18, 19)
+        self.gather_warp_id = (
+            (self.activation_tma_warp_id,)
+            if self.use_single_warp_gather
+            else (16, 17, 18, 19)
+        )
         last_warp = (
-            self.gather_warp_id[-1] if gather_input else self.transform_warp_id[-1]
+            self.gather_warp_id[-1]
+            if use_dedicated_gather_wg
+            else self.transform_warp_id[-1]
         )
         self.threads_per_cta = 32 * (last_warp + 1)
 
@@ -960,6 +976,12 @@ class Sm100W4A16GroupedGemmKernel:
         ):
             raise ValueError("scale_major_mode must be K-major")
 
+        self.short_k_acc = (
+            not self.fuse_activation
+            and not self.use_fused_finalize
+            and isinstance(a.shape[1], int)
+            and a.shape[1] <= 2 * self.mma_tiler[2]
+        )
         self._setup_attributes()
 
         tiled_mma = sm100_utils.make_trivial_tiled_mma(
@@ -1237,7 +1259,8 @@ class Sm100W4A16GroupedGemmKernel:
             barrier_storage=storage.b_load2mma_full_mbar_ptr.data_ptr(),
             num_stages=self.num_load2trans_stage,
             producer_group=pipeline.CooperativeGroup(
-                pipeline.Agent.Thread, 4 if self.gather_input else 1
+                pipeline.Agent.Thread,
+                len(self.gather_warp_id) if self.gather_input else 1,
             ),
             consumer_group=pipeline.CooperativeGroup(
                 pipeline.Agent.Thread, self.num_mcast_ctas_b
@@ -1261,9 +1284,12 @@ class Sm100W4A16GroupedGemmKernel:
         )
         # Initialize tile info pipeline, which tracks the dependencies between
         # tile scheduling warp and other warps
-        # Every warp except the scheduler consumes routed-tile metadata.
+        # Every warp except the scheduler (and idle activation_tma warp when a
+        # dedicated 4-warp gather WG is used) consumes routed-tile metadata.
         num_tile_info_pipeline_consumer_threads = (
-            self.threads_per_cta - 32 - (32 if self.gather_input else 0)
+            self.threads_per_cta
+            - 32
+            - (32 if self.gather_input and not self.use_single_warp_gather else 0)
         )
         tile_info_pipeline = pipeline.PipelineAsync.create(
             barrier_storage=storage.tile_info_full_mbar_ptr.data_ptr(),
@@ -1825,6 +1851,132 @@ class Sm100W4A16GroupedGemmKernel:
                         tile_info_pipeline.consumer_release(tile_info_consumer_state)
                         tile_info_consumer_state.advance()
                     b_load2mma_pipeline.producer_tail(b_load2mma_producer_state)
+            elif cutlass.const_expr(self.use_single_warp_gather):
+                if warp_idx == self.activation_tma_warp_id:
+                    info_state = pipeline.make_pipeline_state(
+                        pipeline.PipelineUserType.Consumer, self.num_tile_info_stage
+                    )
+                    producer = pipeline.make_pipeline_state(
+                        pipeline.PipelineUserType.Producer, self.num_load2trans_stage
+                    )
+                    cta_group_size = cute.size(tiled_mma.thr_id.shape)
+                    rows = self.mma_tiler[1] // cta_group_size
+                    k_chunks = self.mma_tiler[2] // 64
+                    row_atom = cute.size(sB_input.shape[0][0])
+                    k_atom = cute.size(sB_input.shape[0][1])
+                    lane_idx = tidx & 31
+                    bytes_per_row = self.num_tma_load_bytes_b // rows
+                    tile_info_pipeline.consumer_wait(info_state)
+                    work_tile = mixed_input_utils.make_contiguous_group_work_tile_info(
+                        group_count, sTile_info[(None, info_state.index)]
+                    )
+                    tile_info_pipeline.consumer_release(info_state)
+                    info_state.advance()
+                    while work_tile.is_valid_tile:
+                        valid = cutlass.max(
+                            1,
+                            cutlass.min(
+                                work_tile.distance_to_boundary, self.mma_tiler[1]
+                            ),
+                        )
+                        row_shift = cutlass.Int32(0)
+                        if cutlass.const_expr(self.use_2cta_instrs):
+                            if not is_leader_cta:
+                                row_shift = rows
+                                if cutlass.const_expr(self.use_dynamic_n):
+                                    row_shift = ((valid + 15) // 16 * 16) // 2
+                        # All <= 16 rows fit across one warp: one coalesced load.
+                        source_row = cutlass.Int32(-1)
+                        if (lane_idx < rows) & (lane_idx + row_shift < valid):
+                            source_row = cutlass.Int32(
+                                cutlass.Uint32(
+                                    permuted_idx_to_expanded_idx[
+                                        work_tile.coord_n + lane_idx + row_shift
+                                    ]
+                                )
+                                // self.gather_top_k
+                            )
+                        source_rows = cute.make_rmem_tensor((rows,), cutlass.Int32)
+                        for r in cutlass.range_constexpr(rows):
+                            source_rows[r] = cute.arch.shuffle_sync(source_row, r)
+                        if cutlass.const_expr(self.use_dynamic_n and rows > 8):
+                            # Dynamic UMMA reads only align8 (1-CTA) or
+                            # align16/2 (2-CTA) rows per CTA; prune unused
+                            # gather4 groups and match expected_tx.
+                            if cutlass.const_expr(self.use_2cta_instrs):
+                                active_rows = _align_n(valid, 16) >> cutlass.Int32(1)
+                            else:
+                                active_rows = _align_n(valid, 8)
+                            tx_bytes = active_rows * bytes_per_row
+                        else:
+                            active_rows = cutlass.Int32(rows)
+                            tx_bytes = self.num_tma_load_bytes_b
+                        producer.reset_count()
+                        for k_tile in cutlass.range(k_tile_cnt, unroll=1):
+                            if cutlass.const_expr(self.enable_iket):
+                                _iket.range_push("gather_empty")
+                            b_load2mma_pipeline.producer_acquire(
+                                producer, expected_tx=tx_bytes
+                            )
+                            if cutlass.const_expr(self.enable_iket):
+                                _iket.range_pop()
+                                _iket.range_push("gather_issue")
+                            for j in cutlass.range_constexpr(
+                                cute.ceil_div(k_chunks, self.num_mcast_ctas_b)
+                            ):
+                                column = (
+                                    j * self.num_mcast_ctas_b
+                                    + block_in_cluster_coord_vmnk[1]
+                                ) * 64
+                                for i in cutlass.range_constexpr(rows // 4):
+                                    row = i * 4
+                                    if (row < active_rows) & (
+                                        column < self.mma_tiler[2]
+                                    ):
+                                        coordinate = (
+                                            (row % row_atom, column % k_atom),
+                                            row // row_atom,
+                                            column // k_atom,
+                                            producer.index,
+                                        )
+                                        with cute.arch.elect_one():
+                                            tma_gather4(
+                                                tma_atom_b,
+                                                sB_input.iterator
+                                                + sB_input.layout(coordinate),
+                                                b_load2mma_pipeline.producer_get_barrier(
+                                                    producer
+                                                ),
+                                                k_tile * self.mma_tiler[2] + column,
+                                                source_rows[row],
+                                                source_rows[row + 1],
+                                                source_rows[row + 2],
+                                                source_rows[row + 3],
+                                                cta_group=(
+                                                    2 if self.use_2cta_instrs else 1
+                                                ),
+                                                cache_policy=_TMA_CACHE_HINT_EVICT_LAST,
+                                                mcast_mask=(
+                                                    b_full_mcast_mask
+                                                    if cutlass.const_expr(
+                                                        self.is_b_mcast
+                                                        or self.use_2cta_instrs
+                                                    )
+                                                    else None
+                                                ),
+                                            )
+                            if cutlass.const_expr(self.enable_iket):
+                                _iket.range_pop()
+                            producer.advance()
+                        tile_info_pipeline.consumer_wait(info_state)
+                        work_tile = (
+                            mixed_input_utils.make_contiguous_group_work_tile_info(
+                                group_count, sTile_info[(None, info_state.index)]
+                            )
+                        )
+                        tile_info_pipeline.consumer_release(info_state)
+                        info_state.advance()
+                    b_load2mma_pipeline.producer_tail(producer)
 
             # Static weight and scale loads can run before the activation is ready.
             if warp_idx == self.weight_tma_warp_id:
@@ -2751,7 +2903,9 @@ class Sm100W4A16GroupedGemmKernel:
                 c_pipeline.producer_tail()
 
         else:
-            if cutlass.const_expr(self.gather_input):
+            if cutlass.const_expr(
+                self.gather_input and not self.use_single_warp_gather
+            ):
                 cute.arch.setmaxregister_decrease(64)
                 gather_warp = warp_idx - self.gather_warp_id[0]
                 info_state = pipeline.make_pipeline_state(
@@ -2881,8 +3035,8 @@ class Sm100W4A16GroupedGemmKernel:
                     if cutlass.const_expr(self.enable_iket):
                         _iket.range_pop()
 
-    @staticmethod
     def _compute_stages_and_tmem_cols(
+        self,
         tiled_mma: cute.TiledMma,
         mma_tiler_mnk: tuple[int, int, int],
         cta_tile_shape_mnk: tuple[int, int, int],
@@ -2904,11 +3058,6 @@ class Sm100W4A16GroupedGemmKernel:
         # Heuristic to decide the number of stages for accumulator
         sm100_tmem_columns = cute.arch.get_max_tmem_alloc_cols("sm_100")
         accumulator_stage_count = sm100_tmem_columns // num_tmem_acc_col_per_stage
-        if transform_a_source == tcgen05.OperandSource.TMEM:
-            if num_tmem_acc_col_per_stage < 256:
-                accumulator_stage_count = 2
-            else:
-                accumulator_stage_count = 1
         # transformed A in 16bit, thus 1 tmem column could hold 2 elements
         num_elts_per_tmem_col = 32 // tiled_mma.op.a_dtype.width
         num_tmem_cols_a_per_stage = cute.round_up(
@@ -2919,10 +3068,32 @@ class Sm100W4A16GroupedGemmKernel:
             ),
             4,
         )
+        if transform_a_source == tcgen05.OperandSource.TMEM:
+            if num_tmem_acc_col_per_stage < 256:
+                if self.short_k_acc and num_tmem_acc_col_per_stage <= 32:
+                    # Short-K GEMM2 (<=2 K stages) outruns its epilogue on
+                    # small decode tiles. Repurpose TMEM columns left unused
+                    # after retaining the full decoded-weight ring.
+                    base_trans = (
+                        sm100_tmem_columns
+                        - cute.round_up(2 * num_tmem_acc_col_per_stage, 4)
+                    ) // num_tmem_cols_a_per_stage
+                    free_acc_cols = (
+                        sm100_tmem_columns - base_trans * num_tmem_cols_a_per_stage
+                    )
+                    accumulator_stage_count = min(
+                        8, max(2, free_acc_cols // num_tmem_acc_col_per_stage)
+                    )
+                else:
+                    accumulator_stage_count = 2
+            else:
+                accumulator_stage_count = 1
 
         bytes_per_pipeline_stage = 16
         # Limit how far CLC can claim work ahead of the consumer pipelines.
-        num_tile_info_stage = 1 if use_clc_scheduler else 3
+        num_tile_info_stage = (
+            1 if use_clc_scheduler else max(3, min(accumulator_stage_count, 6))
+        )
         tile_info_bytes = (
             cute.size_in_bytes(cute.Int32, cute.make_layout((4, num_tile_info_stage)))
             + bytes_per_pipeline_stage * num_tile_info_stage

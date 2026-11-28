@@ -202,7 +202,11 @@ def _get_compiled_kernel(
             top_k,
             max_active_clusters=max_active_clusters,
             stream=stream,
-            options="--ptxas-options='-maxrregcount=96'" if gather_input else "",
+            options=(
+                "--ptxas-options='-maxrregcount=96'"
+                if kernel.threads_per_cta > 512
+                else ""
+            ),
         )
         _kernel_cache[cache_key] = compiled
     return compiled
