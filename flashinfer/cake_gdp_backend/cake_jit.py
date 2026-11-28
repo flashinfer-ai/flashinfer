@@ -17910,7 +17910,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_items": False,
         },
     },
-    "cake_gdp_7e84494e4fcdb63173a1": {
+    "cake_gdp_94a25162f6a0185a9748": {
         "arches": [
             "sm_100a",
         ],
@@ -17962,7 +17962,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_du": False,
             "split_items": True,
             "split_thr": -14.43,
-            "split_warmup": 128,
+            "split_warmup": 256,
             "stamps": "none",
             "vsplit": False,
             "with_beta": True,
@@ -17972,8 +17972,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "grid_rule": {
             "kind": "tiles",
         },
-        "kernel": "cake_gdp_7e84494e4fcdb63173a1",
-        "kernel_symbol": "kernel_cake_gdp_7e84494e4fcdb63173a1",
+        "kernel": "cake_gdp_94a25162f6a0185a9748",
+        "kernel_symbol": "kernel_cake_gdp_94a25162f6a0185a9748",
         "launch": {
             "block": (384, 1, 1),
             "cluster": (1, 1, 1),
@@ -17981,7 +17981,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "dynamic_smem_bytes": 225408,
             "use_pdl": False,
         },
-        "library": "cake_gdp_7e84494e4fcdb63173a1",
+        "library": "cake_gdp_94a25162f6a0185a9748",
         "logical": {
             "K": "k",
             "O": "o",
@@ -18112,7 +18112,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_items": False,
         },
     },
-    "cake_gdp_7cddde0c2bebf016ec33": {
+    "cake_gdp_a818a34283442eaa4021": {
         "arches": [
             "sm_103a",
         ],
@@ -18164,7 +18164,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_du": False,
             "split_items": True,
             "split_thr": -14.43,
-            "split_warmup": 128,
+            "split_warmup": 256,
             "stamps": "none",
             "vsplit": False,
             "with_beta": True,
@@ -18174,8 +18174,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "grid_rule": {
             "kind": "tiles",
         },
-        "kernel": "cake_gdp_7cddde0c2bebf016ec33",
-        "kernel_symbol": "kernel_cake_gdp_7cddde0c2bebf016ec33",
+        "kernel": "cake_gdp_a818a34283442eaa4021",
+        "kernel_symbol": "kernel_cake_gdp_a818a34283442eaa4021",
         "launch": {
             "block": (384, 1, 1),
             "cluster": (1, 1, 1),
@@ -18183,7 +18183,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "dynamic_smem_bytes": 225408,
             "use_pdl": False,
         },
-        "library": "cake_gdp_7cddde0c2bebf016ec33",
+        "library": "cake_gdp_a818a34283442eaa4021",
         "logical": {
             "K": "k",
             "O": "o",
@@ -18324,7 +18324,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_items": False,
         },
     },
-    "cake_gdp_9656dd41df5399137823": {
+    "cake_gdp_9b665179a68a6f820205": {
         "arches": [
             "sm_100a",
         ],
@@ -18380,7 +18380,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_du": False,
             "split_items": True,
             "split_thr": -14.43,
-            "split_warmup": 128,
+            "split_warmup": 256,
             "stamps": "none",
             "use_output_state_indices": True,
             "use_state_indices": True,
@@ -18392,8 +18392,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "grid_rule": {
             "kind": "tiles",
         },
-        "kernel": "cake_gdp_9656dd41df5399137823",
-        "kernel_symbol": "kernel_cake_gdp_9656dd41df5399137823",
+        "kernel": "cake_gdp_9b665179a68a6f820205",
+        "kernel_symbol": "kernel_cake_gdp_9b665179a68a6f820205",
         "launch": {
             "block": (384, 1, 1),
             "cluster": (1, 1, 1),
@@ -18401,7 +18401,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "dynamic_smem_bytes": 225408,
             "use_pdl": False,
         },
-        "library": "cake_gdp_9656dd41df5399137823",
+        "library": "cake_gdp_9b665179a68a6f820205",
         "logical": {
             "K": "k",
             "O": "o",
@@ -18546,7 +18546,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_items": False,
         },
     },
-    "cake_gdp_618d21ca262040e71cf9": {
+    "cake_gdp_a6d92b02e9a84459679c": {
         "arches": [
             "sm_103a",
         ],
@@ -18602,7 +18602,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_du": False,
             "split_items": True,
             "split_thr": -14.43,
-            "split_warmup": 128,
+            "split_warmup": 256,
             "stamps": "none",
             "use_output_state_indices": True,
             "use_state_indices": True,
@@ -18614,8 +18614,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "grid_rule": {
             "kind": "tiles",
         },
-        "kernel": "cake_gdp_618d21ca262040e71cf9",
-        "kernel_symbol": "kernel_cake_gdp_618d21ca262040e71cf9",
+        "kernel": "cake_gdp_a6d92b02e9a84459679c",
+        "kernel_symbol": "kernel_cake_gdp_a6d92b02e9a84459679c",
         "launch": {
             "block": (384, 1, 1),
             "cluster": (1, 1, 1),
@@ -18623,7 +18623,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "dynamic_smem_bytes": 225408,
             "use_pdl": False,
         },
-        "library": "cake_gdp_618d21ca262040e71cf9",
+        "library": "cake_gdp_a6d92b02e9a84459679c",
         "logical": {
             "K": "k",
             "O": "o",
@@ -18773,7 +18773,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_items": False,
         },
     },
-    "cake_gdp_3f2aaa1ac9d98f24285f": {
+    "cake_gdp_88158dcb4de4c98685ac": {
         "arches": [
             "sm_100a",
         ],
@@ -18831,7 +18831,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_du": False,
             "split_items": True,
             "split_thr": -14.43,
-            "split_warmup": 128,
+            "split_warmup": 256,
             "stamps": "none",
             "state_dtype": "bf16",
             "use_output_state_indices": True,
@@ -18844,8 +18844,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "grid_rule": {
             "kind": "tiles",
         },
-        "kernel": "cake_gdp_3f2aaa1ac9d98f24285f",
-        "kernel_symbol": "kernel_cake_gdp_3f2aaa1ac9d98f24285f",
+        "kernel": "cake_gdp_88158dcb4de4c98685ac",
+        "kernel_symbol": "kernel_cake_gdp_88158dcb4de4c98685ac",
         "launch": {
             "block": (384, 1, 1),
             "cluster": (1, 1, 1),
@@ -18853,7 +18853,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "dynamic_smem_bytes": 225408,
             "use_pdl": False,
         },
-        "library": "cake_gdp_3f2aaa1ac9d98f24285f",
+        "library": "cake_gdp_88158dcb4de4c98685ac",
         "logical": {
             "K": "k",
             "O": "o",
@@ -19005,7 +19005,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_items": False,
         },
     },
-    "cake_gdp_eceb677c467446a8ad81": {
+    "cake_gdp_6693e8af41c5607179c8": {
         "arches": [
             "sm_103a",
         ],
@@ -19063,7 +19063,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_du": False,
             "split_items": True,
             "split_thr": -14.43,
-            "split_warmup": 128,
+            "split_warmup": 256,
             "stamps": "none",
             "state_dtype": "bf16",
             "use_output_state_indices": True,
@@ -19076,8 +19076,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "grid_rule": {
             "kind": "tiles",
         },
-        "kernel": "cake_gdp_eceb677c467446a8ad81",
-        "kernel_symbol": "kernel_cake_gdp_eceb677c467446a8ad81",
+        "kernel": "cake_gdp_6693e8af41c5607179c8",
+        "kernel_symbol": "kernel_cake_gdp_6693e8af41c5607179c8",
         "launch": {
             "block": (384, 1, 1),
             "cluster": (1, 1, 1),
@@ -19085,7 +19085,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "dynamic_smem_bytes": 225408,
             "use_pdl": False,
         },
-        "library": "cake_gdp_eceb677c467446a8ad81",
+        "library": "cake_gdp_6693e8af41c5607179c8",
         "logical": {
             "K": "k",
             "O": "o",
@@ -19237,7 +19237,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_items": False,
         },
     },
-    "cake_gdp_2ad7254ca98acd1ccd56": {
+    "cake_gdp_ba36d48fad7bab1f4e83": {
         "arches": [
             "sm_100a",
         ],
@@ -19295,7 +19295,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_du": False,
             "split_items": True,
             "split_thr": -14.43,
-            "split_warmup": 128,
+            "split_warmup": 256,
             "stamps": "none",
             "state_dtype": "f16",
             "use_output_state_indices": True,
@@ -19308,8 +19308,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "grid_rule": {
             "kind": "tiles",
         },
-        "kernel": "cake_gdp_2ad7254ca98acd1ccd56",
-        "kernel_symbol": "kernel_cake_gdp_2ad7254ca98acd1ccd56",
+        "kernel": "cake_gdp_ba36d48fad7bab1f4e83",
+        "kernel_symbol": "kernel_cake_gdp_ba36d48fad7bab1f4e83",
         "launch": {
             "block": (384, 1, 1),
             "cluster": (1, 1, 1),
@@ -19317,7 +19317,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "dynamic_smem_bytes": 225408,
             "use_pdl": False,
         },
-        "library": "cake_gdp_2ad7254ca98acd1ccd56",
+        "library": "cake_gdp_ba36d48fad7bab1f4e83",
         "logical": {
             "K": "k",
             "O": "o",
@@ -19469,7 +19469,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_items": False,
         },
     },
-    "cake_gdp_2b47d8157fe4461253ee": {
+    "cake_gdp_32f15e1a1b2e2ffc9980": {
         "arches": [
             "sm_103a",
         ],
@@ -19527,7 +19527,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_du": False,
             "split_items": True,
             "split_thr": -14.43,
-            "split_warmup": 128,
+            "split_warmup": 256,
             "stamps": "none",
             "state_dtype": "f16",
             "use_output_state_indices": True,
@@ -19540,8 +19540,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "grid_rule": {
             "kind": "tiles",
         },
-        "kernel": "cake_gdp_2b47d8157fe4461253ee",
-        "kernel_symbol": "kernel_cake_gdp_2b47d8157fe4461253ee",
+        "kernel": "cake_gdp_32f15e1a1b2e2ffc9980",
+        "kernel_symbol": "kernel_cake_gdp_32f15e1a1b2e2ffc9980",
         "launch": {
             "block": (384, 1, 1),
             "cluster": (1, 1, 1),
@@ -19549,7 +19549,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "dynamic_smem_bytes": 225408,
             "use_pdl": False,
         },
-        "library": "cake_gdp_2b47d8157fe4461253ee",
+        "library": "cake_gdp_32f15e1a1b2e2ffc9980",
         "logical": {
             "K": "k",
             "O": "o",
@@ -20187,13 +20187,13 @@ ROUTES: dict[str, dict[str, list[str]]] = {
         ],
         "prefill": [
             "cake_gdp_c78137b48d0016494dfd",
-            "cake_gdp_7e84494e4fcdb63173a1",
+            "cake_gdp_94a25162f6a0185a9748",
             "cake_gdp_e0a7267c8bcd1c548812",
-            "cake_gdp_9656dd41df5399137823",
+            "cake_gdp_9b665179a68a6f820205",
             "cake_gdp_9313b57d5eac044fcade",
-            "cake_gdp_3f2aaa1ac9d98f24285f",
+            "cake_gdp_88158dcb4de4c98685ac",
             "cake_gdp_8475e181158798c9d4a5",
-            "cake_gdp_2ad7254ca98acd1ccd56",
+            "cake_gdp_ba36d48fad7bab1f4e83",
         ],
         "prefill_rows": [
             "cake_gdp_7b036db8b65d3cd63457",
@@ -20257,13 +20257,13 @@ ROUTES: dict[str, dict[str, list[str]]] = {
         ],
         "prefill": [
             "cake_gdp_a8e76c613dc497836f81",
-            "cake_gdp_7cddde0c2bebf016ec33",
+            "cake_gdp_a818a34283442eaa4021",
             "cake_gdp_cbea7717b38cd025833f",
-            "cake_gdp_618d21ca262040e71cf9",
+            "cake_gdp_a6d92b02e9a84459679c",
             "cake_gdp_bfed78e24f9d4db261ba",
-            "cake_gdp_eceb677c467446a8ad81",
+            "cake_gdp_6693e8af41c5607179c8",
             "cake_gdp_93dcd8eaa220f747ea03",
-            "cake_gdp_2b47d8157fe4461253ee",
+            "cake_gdp_32f15e1a1b2e2ffc9980",
         ],
         "prefill_rows": [
             "cake_gdp_7b036db8b65d3cd63457",
