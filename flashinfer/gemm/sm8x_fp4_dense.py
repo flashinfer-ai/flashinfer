@@ -44,7 +44,7 @@ from ..fused_moe.prepare import (
     _w4a16_records_geometry,
 )
 from ..jit.fused_moe import gen_w4a16_moe_sm80_module
-from ..utils import _get_stream_cache_buf, get_compute_capability, get_device_sm_count
+from ..utils import get_compute_capability, get_device_sm_count
 
 # (row tile, GEMM2 variant) of the MoE tactics, GEMM1's variant dropped
 _TACTICS = tuple(dict.fromkeys((r, g2) for r, _, g2 in W4A16_SM80_TACTICS))
@@ -65,13 +65,6 @@ def _ones(device: torch.device) -> torch.Tensor:
             )
         value = _ones_cache[key] = torch.ones(1, dtype=torch.float32, device=device)
     return value
-
-
-def _zero_ids(m: int, device: torch.device) -> torch.Tensor:
-    """The one-expert ``topk_ids`` ``[m, 1]``: the prep only reads them, so a zeroed buffer
-    of the stream serves every call instead of a fill per call."""
-    buf = _get_stream_cache_buf("sm8x_dense_zero_ids", 4 * m, device, zero_init=True)
-    return buf.view(torch.int32)[:m, None]
 
 
 def _pad(x: int, y: int) -> int:
@@ -406,7 +399,7 @@ def _run(
     meta, rowmap, workspace = torch.empty(
         sum(ints), dtype=torch.int32, device=a.device
     ).split_with_sizes(ints)
-    topk_ids = _zero_ids(m, a.device)
+    topk_ids = torch.zeros((m, 1), dtype=torch.int32, device=a.device)
     module = _w4a16_moe_sm80_module(None, False, None, False)
     # the BF16 module's prep; an FP16 or FP32 output takes that output module's GEMM2
     gemm = module.gemm if out.dtype == torch.bfloat16 else _out_module(out.dtype).gemm
@@ -536,29 +529,8 @@ def _run_fp4(
         if out.dtype == torch.bfloat16
         else _out_module(out.dtype)
     )
-    # m zero ids (the prep reads one expert per row), then split > 1's arrival counts. Without
-    # split the buffer is only read: the stream's zeroed ids serve every call, captured or not.
-    # split > 1's counts are written, and the kernel leaves them at 0 on exit: launches on one
-    # stream are ordered, so an eager call reuses the stream's buffer, zeroed once. A captured
-    # call (the replay stream unknown, graphs may replay concurrently) owns its buffer in the
-    # graph's pool, zeroed on each replay by a captured fill kernel (a memset node would stall
-    # the replay).
-    if split == 1:
-        zeros = _get_stream_cache_buf(
-            "sm8x_dense_zero_ids", 4 * m, a.device, zero_init=True
-        )
-    elif _is_current_stream_capturing():
-        zeros = torch.zeros(
-            4 * (m + -(-m // r) * -(-n // 128)), dtype=torch.uint8, device=a.device
-        )
-    else:
-        zeros = _get_stream_cache_buf(
-            "sm8x_mm_fp4_zeros",
-            4 * (m + -(-m // r) * -(-n // 128)),
-            a.device,
-            zero_init=True,
-        )
-    args = (zeros, r, 5 if mx else 6 if sf_8x4 else 0, shuffled, split)
+    # the dense prep (split > 1's arrival counts are in the call's scratch, zeroed by the prep)
+    args = (r, 5 if mx else 6 if sf_8x4 else 0, shuffled, split)
     if module.mm_fp4(a, b, a_descale, b_descale, alpha, out, *args):
         return
     # an operand's layout or alignment the one call does not take: normalized first

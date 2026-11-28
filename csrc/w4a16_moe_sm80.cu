@@ -2250,6 +2250,7 @@ struct DqArgs {
   bool swizzled;
   const int* lut;  // prep<R, DQ, true>: ids are slots, lut[slot] their experts
   int* cnt;        // prep (R < 64): the kFinCnt GEMM2 sum counters to zero, or null
+  int ncnt;        // prep_dense: zeroes cnt[0, ncnt), split > 1's arrival counts
   float* ts;       // DQ 3 (per-token BF16 input): [tokens] the token scales s_t, written
   // DQ 4 (gs [E]): out row f = token * top_k + slot, x's row token under gs[ids[f]]
   const int* ids;
@@ -2716,6 +2717,31 @@ __global__ void __launch_bounds__(1024)
   }
 }
 
+// The dense mm_fp4's prep: one expert and its M rows in order, as prep_f8's one batch, so no
+// expert ids. CTA 0 zeroes dq.cnt[0, ncnt) and writes meta and rowmap as prep's (block b: rows
+// b R .. min(M, (b + 1) R) - 1); the CTAs from 1 restore the input as prep<R, DQ>'s (DQ 1, 9, 10).
+template <int DQ>
+__global__ void __launch_bounds__(1024, kPrepCtas<DQ>)
+    prep_dense(int M, int R, int max_blocks, int* __restrict__ meta, int* __restrict__ rowmap,
+               DqArgs dq) {
+  static_assert(DQ == 1 || DQ == 9 || DQ == 10, "prep_dense restores NVFP4 or MXFP4");
+  if (blockIdx.x) {
+    if constexpr (DQ == 9)
+      dequant_mx<3, true>(dq);
+    else
+      dequant_input<false, false, false, DQ == 10>(dq);
+    return;
+  }
+  const int nb = (M + R - 1) / R;
+  for (int i = threadIdx.x; i < dq.ncnt; i += blockDim.x) dq.cnt[i] = 0;
+  if (threadIdx.x == 0) meta[0] = nb;
+  for (int b = threadIdx.x; b < nb; b += blockDim.x) {
+    meta[1 + b] = 0;
+    meta[1 + max_blocks + b] = min(R, M - b * R);
+  }
+  for (int i = threadIdx.x; i < nb * R; i += blockDim.x) rowmap[i] = i < M ? i : -1;
+}
+
 // The top-k sum (fin_sum), a thread per 8 columns of a token.
 template <typename WT, int U>
 __global__ void finalize(const XT* __restrict__ y, const WT* __restrict__ w,
@@ -2932,15 +2958,18 @@ using namespace flashinfer::w4a16_moe_sm80;
 // scales (times 2^119); x_fmt 6 (RECORDS_OW, sf_swizzled): NVFP4 under 8x4 swizzled scales. With
 // alphas (FP32 [2 num_experts]) the first CTA writes the GEMM alphas num1 / den1, then num2 / den2
 // (FP32 [num_experts] over [1]).
-void w4a16_moe_sm80_prep(TensorView topk_ids, TensorView meta, TensorView rowmap,
-                         TensorView workspace, int64_t num_experts, int64_t row_tile,
-                         int64_t max_blocks, tvm::ffi::Optional<TensorView> x,
-                         tvm::ffi::Optional<TensorView> x_sf, tvm::ffi::Optional<TensorView> x_out,
-                         bool sf_swizzled, tvm::ffi::Optional<TensorView> slot_experts,
-                         tvm::ffi::Optional<TensorView> x_ts, int64_t x_fmt,
-                         tvm::ffi::Optional<TensorView> alphas, tvm::ffi::Optional<TensorView> num1,
-                         tvm::ffi::Optional<TensorView> num2, tvm::ffi::Optional<TensorView> den1,
-                         tvm::ffi::Optional<TensorView> den2) {
+// Dense (mm_fp4, RECORDS_OW): prep_dense routes the M rows in order to the one expert, topk_ids
+// giving M (its data unread), workspace unused, and zeroes cnt[0, ncnt).
+static void prep_host(TensorView topk_ids, TensorView meta, TensorView rowmap, TensorView workspace,
+                      int64_t num_experts, int64_t row_tile, int64_t max_blocks,
+                      tvm::ffi::Optional<TensorView> x, tvm::ffi::Optional<TensorView> x_sf,
+                      tvm::ffi::Optional<TensorView> x_out, bool sf_swizzled,
+                      tvm::ffi::Optional<TensorView> slot_experts,
+                      tvm::ffi::Optional<TensorView> x_ts, int64_t x_fmt,
+                      tvm::ffi::Optional<TensorView> alphas, tvm::ffi::Optional<TensorView> num1,
+                      tvm::ffi::Optional<TensorView> num2, tvm::ffi::Optional<TensorView> den1,
+                      tvm::ffi::Optional<TensorView> den2, int* cnt, int64_t ncnt,
+                      bool dense = false) {
   CHECK_INPUT_AND_TYPE(topk_ids, dl_int32);
   CHECK_INPUT_AND_TYPE(meta, dl_int32);
   CHECK_INPUT_AND_TYPE(rowmap, dl_int32);
@@ -3078,6 +3107,22 @@ void w4a16_moe_sm80_prep(TensorView topk_ids, TensorView meta, TensorView rowmap
     al.den2 = static_cast<const float*>(den2.value().data_ptr());
   }
 
+#ifdef RECORDS_OW
+  if (dense) {
+    TVM_FFI_ICHECK(dq && !d.gs && !d.lut && !al.al) << "dense prep: an FP4 x, no alphas";
+    // a thread a restored block up to 1024 a CTA
+    const int nt = std::min(1024, std::max(32, (d.blocks + 31) / 32 * 32));
+    d.cta0 = 1;
+    d.cnt = cnt;
+    d.ncnt = static_cast<int>(ncnt);
+    auto run = [&](auto kern) { kern<<<1 + dq_ctas, nt, 0, st>>>(M, R, nb, m, rm, d); };
+    x_fmt == 5 ? run(prep_dense<9>) : x_fmt == 6 ? run(prep_dense<10>) : run(prep_dense<1>);
+    return;
+  }
+#else
+  TVM_FFI_ICHECK(!dense) << "dense prep takes a RECORDS_OW module";
+#endif
+  TVM_FFI_ICHECK(!cnt) << "cnt goes with the dense prep";
   if (R < 64) {
     if (workspace.numel() >= kFinCnt) d.cnt = static_cast<int*>(workspace.data_ptr());
     const int stat = R == 8    ? prep_static_smem<8>()
@@ -3212,6 +3257,19 @@ void w4a16_moe_sm80_prep(TensorView topk_ids, TensorView meta, TensorView rowmap
     route(std::integral_constant<int, 96>{});
   else
     route(std::integral_constant<int, 64>{});
+}
+
+void w4a16_moe_sm80_prep(TensorView topk_ids, TensorView meta, TensorView rowmap,
+                         TensorView workspace, int64_t num_experts, int64_t row_tile,
+                         int64_t max_blocks, tvm::ffi::Optional<TensorView> x,
+                         tvm::ffi::Optional<TensorView> x_sf, tvm::ffi::Optional<TensorView> x_out,
+                         bool sf_swizzled, tvm::ffi::Optional<TensorView> slot_experts,
+                         tvm::ffi::Optional<TensorView> x_ts, int64_t x_fmt,
+                         tvm::ffi::Optional<TensorView> alphas, tvm::ffi::Optional<TensorView> num1,
+                         tvm::ffi::Optional<TensorView> num2, tvm::ffi::Optional<TensorView> den1,
+                         tvm::ffi::Optional<TensorView> den2) {
+  prep_host(topk_ids, meta, rowmap, workspace, num_experts, row_tile, max_blocks, x, x_sf, x_out,
+            sf_swizzled, slot_experts, x_ts, x_fmt, alphas, num1, num2, den1, den2, nullptr, 0);
 }
 
 // One GEMM over the routed blocks. GEMM1 (activation 1: silu(gate) * up, 2:
@@ -3601,13 +3659,13 @@ bool transposed(const TensorView& t) {
 // transpose of the [N, K / 2] weights, a_sf and b_sf their swizzled scales (contiguous, or 2-D
 // with their transpose contiguous). prep restores a to BF16 (x_fmt 0: NVFP4, 5: MXFP4, 6: NVFP4
 // under 8x4 swizzled a_sf), then gemm_fp4 (split > 1: gemm_fp4_sk) writes out; their scratch is
-// one tensor-allocator buffer. zeros (uint8, >= 4 (M + tiles), tiles 0 without split) holds M
-// zero ids (prep reads one expert per row), then the tiles' arrival counts, 0 on entry and on
-// exit. False, nothing launched: an operand's layout or alignment that the caller normalizes
-// first (out: Nout % 8 == 0, contiguous, 16 B aligned).
+// one tensor-allocator buffer, split > 1's arrival counts in it zeroed by prep. prep is the dense
+// one (prep_dense): the M rows in order to one expert, no expert ids. False, nothing launched: an
+// operand's layout or alignment that the caller normalizes first (out: Nout % 8 == 0, contiguous,
+// 16 B aligned).
 bool w4a16_moe_sm80_mm_fp4(TensorView a, TensorView b, TensorView a_sf, TensorView b_sf,
-                           TensorView alpha, TensorView out, TensorView zeros, int64_t row_tile,
-                           int64_t x_fmt, bool shuffled, int64_t split) {
+                           TensorView alpha, TensorView out, int64_t row_tile, int64_t x_fmt,
+                           bool shuffled, int64_t split) {
   TVM_FFI_ICHECK(a.ndim() == 2 && b.ndim() == 2 && out.ndim() == 2 && a.size(1) == b.size(0))
       << "mm_fp4: a [M, K / 2], b [K / 2, N], out [M, Nout]";
   const int64_t M = a.size(0), kh = a.size(1), N = b.size(1), K = 2 * kh, Nout = out.size(1);
@@ -3620,14 +3678,9 @@ bool w4a16_moe_sm80_mm_fp4(TensorView a, TensorView b, TensorView a_sf, TensorVi
   CHECK_DEVICE(b_sf, a);
   CHECK_DEVICE(alpha, a);
   CHECK_DEVICE(out, a);
-  CHECK_DEVICE(zeros, a);
   const int64_t R = row_tile, nb = (M + R - 1) / R, nmeta = 1 + 2 * nb, nrow = nb * R,
-                nws = (M + 2047) / 2048 + 1,
                 tiles = split > 1 ? nb * ((N + kTileN - 1) / kTileN) : 0,
                 nsum = tiles * split * R * kTileN;
-  CHECK_INPUT_AND_TYPE(zeros, dl_uint8);
-  TVM_FFI_ICHECK(zeros.numel() >= 4 * (M + tiles) && aligned(zeros, 4))
-      << "zeros: uint8 >= 4 (M + tiles), 4 B aligned";
   if (!byte_elems(a) || !a.IsContiguous() || !aligned(a, 16) || !byte_elems(b) ||
       !(kh == 1 || b.stride(0) == 1) || !(N == 1 || b.stride(1) == kh) || !aligned(b, 16) ||
       !byte_elems(b_sf) || !(b_sf.IsContiguous() || transposed(b_sf)) || !aligned(b_sf, 16) ||
@@ -3636,15 +3689,18 @@ bool w4a16_moe_sm80_mm_fp4(TensorView a, TensorView b, TensorView a_sf, TensorVi
     return false;
   const DLDevice dev = a.device();
   ffi::CUDADeviceGuard device_guard(dev.device_id);
-  // prep's ints, the BF16 activation and split > 1's partial sums, each 256 B aligned
+  // prep's ints and the arrival counts, the BF16 activation and split > 1's partial sums, each
+  // 256 B aligned
   auto up = [](int64_t bytes) { return (bytes + 255) / 256 * 256; };
-  const int64_t act_at = up(4 * (nmeta + nrow + nws)), sum_at = act_at + up(M * K * kXdl.bits / 8);
+  const int64_t act_at = up(4 * (nmeta + nrow + tiles)),
+                sum_at = act_at + up(M * K * kXdl.bits / 8);
   ffi::Tensor scratch = alloc_tensor({sum_at + 4 * nsum}, dl_uint8, dev);
   char* base = static_cast<char*>(scratch.data_ptr());
-  int *ip = reinterpret_cast<int*>(base), *zp = static_cast<int*>(zeros.data_ptr());
-  DenseView ids(zp, dl_int32, dev, M, 1), cnt(zp + M, dl_int32, dev, tiles),
+  int* ip = reinterpret_cast<int*>(base);
+  // ids gives prep_dense M, its data unread; no workspace
+  DenseView ids(nullptr, dl_int32, dev, M, 1), cnt(ip + nmeta + nrow, dl_int32, dev, tiles),
       meta(ip, dl_int32, dev, nmeta), rowmap(ip + nmeta, dl_int32, dev, nrow),
-      workspace(ip + nmeta + nrow, dl_int32, dev, nws), act(base + act_at, kXdl, dev, M, K),
+      workspace(ip, dl_int32, dev, 0), act(base + act_at, kXdl, dev, M, K),
       sums(base + sum_at, dl_float32, dev, nsum), x(a.data_ptr(), dl_uint8, dev, M, kh),
       x_sf(a_sf.data_ptr(), dl_uint8, dev, a_sf.numel()), w(b.data_ptr(), dl_uint8, dev, N, kh),
       sf(b_sf.data_ptr(), dl_uint8, dev, b_sf.numel());
@@ -3652,8 +3708,9 @@ bool w4a16_moe_sm80_mm_fp4(TensorView a, TensorView b, TensorView a_sf, TensorVi
   const Opt none, sums_o = split > 1 ? Opt(TensorView(sums)) : none,
                   cnt_o = split > 1 ? Opt(TensorView(cnt)) : none,
                   asf_o = x_fmt == 5 ? Opt(TensorView(x_sf)) : none;
-  w4a16_moe_sm80_prep(ids, meta, rowmap, workspace, 1, R, nb, TensorView(x), TensorView(x_sf),
-                      TensorView(act), true, none, none, x_fmt, none, none, none, none, none);
+  prep_host(ids, meta, rowmap, workspace, 1, R, nb, TensorView(x), TensorView(x_sf),
+            TensorView(act), true, none, none, x_fmt, none, none, none, none, none,
+            tiles ? ip + nmeta + nrow : nullptr, tiles, true);
   w4a16_moe_sm80_gemm_fp4_sk(w, sf, alpha, act, meta, rowmap, out, R, N, K, nb, alpha.numel() > 1,
                              asf_o, shuffled, none, 0, split, sums_o, cnt_o);
   return true;
