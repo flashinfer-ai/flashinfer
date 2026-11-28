@@ -3570,6 +3570,95 @@ void w4a16_moe_sm80_gemm_fp4(TensorView w, TensorView sf, TensorView alpha, Tens
                              tvm::ffi::Optional<TensorView>(), tvm::ffi::Optional<TensorView>());
 }
 
+namespace {
+// A contiguous 1-D (cols 0) or 2-D view of data; the view owns its shape and strides.
+struct DenseView {
+  int64_t shape[2], strides[2];
+  DLTensor dl;
+  DenseView(void* data, DLDataType dtype, DLDevice device, int64_t rows, int64_t cols = 0)
+      : shape{rows, cols}, strides{cols ? cols : 1, 1} {
+    dl = DLTensor{data, device, cols ? 2 : 1, dtype, shape, strides, 0};
+  }
+  DenseView(const DenseView&) = delete;
+  operator TensorView() const { return TensorView(&dl); }
+};
+
+bool byte_elems(const TensorView& t) { return t.dtype().bits * t.dtype().lanes == 8; }
+
+bool aligned(const TensorView& t, uintptr_t a) {
+  return (reinterpret_cast<uintptr_t>(t.data_ptr()) & (a - 1)) == 0;
+}
+
+// t [r, c] holds its transpose [c, r] contiguous
+bool transposed(const TensorView& t) {
+  return t.ndim() == 2 && (t.size(0) == 1 || t.stride(0) == 1) &&
+         (t.size(1) == 1 || t.stride(1) == t.size(0));
+}
+}  // namespace
+
+// mm_fp4's NVFP4 (MXFP4) GEMM in one host call, its operands as mm_fp4 takes them: out [M, Nout] =
+// (a @ b) x alpha, columns N .. Nout - 1 (Nout <= pad(N, 8)) 0, a [M, K / 2], b [K / 2, N] the
+// transpose of the [N, K / 2] weights, a_sf and b_sf their swizzled scales (contiguous, or 2-D
+// with their transpose contiguous). prep restores a to BF16 (x_fmt 0: NVFP4, 5: MXFP4, 6: NVFP4
+// under 8x4 swizzled a_sf), then gemm_fp4 (split > 1: gemm_fp4_sk) writes out; their scratch is
+// one tensor-allocator buffer. zeros (uint8, >= 4 (M + tiles), tiles 0 without split) holds M
+// zero ids (prep reads one expert per row), then the tiles' arrival counts, 0 on entry and on
+// exit. False, nothing launched: an operand's layout or alignment that the caller normalizes
+// first (out: Nout % 8 == 0, contiguous, 16 B aligned).
+bool w4a16_moe_sm80_mm_fp4(TensorView a, TensorView b, TensorView a_sf, TensorView b_sf,
+                           TensorView alpha, TensorView out, TensorView zeros, int64_t row_tile,
+                           int64_t x_fmt, bool shuffled, int64_t split) {
+  TVM_FFI_ICHECK(a.ndim() == 2 && b.ndim() == 2 && out.ndim() == 2 && a.size(1) == b.size(0))
+      << "mm_fp4: a [M, K / 2], b [K / 2, N], out [M, Nout]";
+  const int64_t M = a.size(0), kh = a.size(1), N = b.size(1), K = 2 * kh, Nout = out.size(1);
+  TVM_FFI_ICHECK(M > 0 && out.size(0) == M && Nout >= N && Nout <= (N + 7) / 8 * 8)
+      << "mm_fp4: out [M, Nout], N <= Nout <= pad(N, 8)";
+  TVM_FFI_ICHECK(row_tile > 0 && split > 0) << "mm_fp4: row_tile and split must be positive";
+  CHECK_CUDA(a);
+  CHECK_DEVICE(b, a);
+  CHECK_DEVICE(a_sf, a);
+  CHECK_DEVICE(b_sf, a);
+  CHECK_DEVICE(alpha, a);
+  CHECK_DEVICE(out, a);
+  CHECK_DEVICE(zeros, a);
+  const int64_t R = row_tile, nb = (M + R - 1) / R, nmeta = 1 + 2 * nb, nrow = nb * R,
+                nws = (M + 2047) / 2048 + 1,
+                tiles = split > 1 ? nb * ((N + kTileN - 1) / kTileN) : 0,
+                nsum = tiles * split * R * kTileN;
+  CHECK_INPUT_AND_TYPE(zeros, dl_uint8);
+  TVM_FFI_ICHECK(zeros.numel() >= 4 * (M + tiles) && aligned(zeros, 4))
+      << "zeros: uint8 >= 4 (M + tiles), 4 B aligned";
+  if (!byte_elems(a) || !a.IsContiguous() || !aligned(a, 16) || !byte_elems(b) ||
+      !(kh == 1 || b.stride(0) == 1) || !(N == 1 || b.stride(1) == kh) || !aligned(b, 16) ||
+      !byte_elems(b_sf) || !(b_sf.IsContiguous() || transposed(b_sf)) || !aligned(b_sf, 16) ||
+      !byte_elems(a_sf) || !(a_sf.IsContiguous() || transposed(a_sf)) || !aligned(a_sf, 4) ||
+      Nout % 8 != 0 || !out.IsContiguous() || !aligned(out, 16))
+    return false;
+  const DLDevice dev = a.device();
+  ffi::CUDADeviceGuard device_guard(dev.device_id);
+  // prep's ints, the BF16 activation and split > 1's partial sums, each 256 B aligned
+  auto up = [](int64_t bytes) { return (bytes + 255) / 256 * 256; };
+  const int64_t act_at = up(4 * (nmeta + nrow + nws)), sum_at = act_at + up(M * K * kXdl.bits / 8);
+  ffi::Tensor scratch = alloc_tensor({sum_at + 4 * nsum}, dl_uint8, dev);
+  char* base = static_cast<char*>(scratch.data_ptr());
+  int *ip = reinterpret_cast<int*>(base), *zp = static_cast<int*>(zeros.data_ptr());
+  DenseView ids(zp, dl_int32, dev, M, 1), cnt(zp + M, dl_int32, dev, tiles),
+      meta(ip, dl_int32, dev, nmeta), rowmap(ip + nmeta, dl_int32, dev, nrow),
+      workspace(ip + nmeta + nrow, dl_int32, dev, nws), act(base + act_at, kXdl, dev, M, K),
+      sums(base + sum_at, dl_float32, dev, nsum), x(a.data_ptr(), dl_uint8, dev, M, kh),
+      x_sf(a_sf.data_ptr(), dl_uint8, dev, a_sf.numel()), w(b.data_ptr(), dl_uint8, dev, N, kh),
+      sf(b_sf.data_ptr(), dl_uint8, dev, b_sf.numel());
+  using Opt = tvm::ffi::Optional<TensorView>;
+  const Opt none, sums_o = split > 1 ? Opt(TensorView(sums)) : none,
+                  cnt_o = split > 1 ? Opt(TensorView(cnt)) : none,
+                  asf_o = x_fmt == 5 ? Opt(TensorView(x_sf)) : none;
+  w4a16_moe_sm80_prep(ids, meta, rowmap, workspace, 1, R, nb, TensorView(x), TensorView(x_sf),
+                      TensorView(act), true, none, none, x_fmt, none, none, none, none, none);
+  w4a16_moe_sm80_gemm_fp4_sk(w, sf, alpha, act, meta, rowmap, out, R, N, K, nb, alpha.numel() > 1,
+                             asf_o, shuffled, none, 0, split, sums_o, cnt_o);
+  return true;
+}
+
 #endif
 
 #ifdef RECORDS_F8
@@ -3939,6 +4028,7 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(row_quant, w4a16_moe_sm80_row_quant);
 #ifdef RECORDS_OW
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(gemm_fp4, w4a16_moe_sm80_gemm_fp4);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(gemm_fp4_sk, w4a16_moe_sm80_gemm_fp4_sk);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(mm_fp4, w4a16_moe_sm80_mm_fp4);
 #endif
 #ifdef RECORDS_F8
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(prep_f8, w4a16_moe_sm80_prep_f8);

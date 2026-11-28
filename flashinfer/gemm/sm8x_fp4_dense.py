@@ -88,7 +88,9 @@ def _flat_bytes(t: torch.Tensor) -> torch.Tensor:
     first element."""
     if t.is_contiguous():
         return _bytes(t).reshape(-1)
-    if t.dim() == 2 and (tt := t.mT).is_contiguous():  # the transposed scale of a GEMM's B
+    if (
+        t.dim() == 2 and (tt := t.mT).is_contiguous()
+    ):  # the transposed scale of a GEMM's B
         return _bytes(tt).reshape(-1)
     span = 1
     for stride, size in sorted(
@@ -521,10 +523,45 @@ def _run_fp4(
     swizzled), then the dense GEMM (``gemm_fp4``) reads ``b`` and its 128x4-swizzled scales as
     given (MXFP4: and ``a``'s; ``shuffled``: both in the trtllm row shuffle). ``split`` > 1
     (NVFP4, unshuffled, K % 128 == 0): each output tile's K is split over ``split`` CTAs, whose
-    FP32 partial sums the tile's last CTA adds in split order (``gemm_fp4_sk``)."""
-    m, k, n = int(a.shape[0]), 2 * int(a.shape[1]), int(b.shape[1])
+    FP32 partial sums the tile's last CTA adds in split order (``gemm_fp4_sk``). One host call
+    (``mm_fp4``) takes the operands as given and runs both."""
+    m, n = int(a.shape[0]), int(b.shape[1])
     if m == 0:
         return
+    if alpha is None:
+        alpha = _ones(a.device)
+    # the BF16 module, or an FP16 or FP32 output's (its prep and GEMM both)
+    module = (
+        _w4a16_moe_sm80_module(None, False, None, False)
+        if out.dtype == torch.bfloat16
+        else _out_module(out.dtype)
+    )
+    # m zero ids (the prep reads one expert per row), then split > 1's arrival counts. Without
+    # split the buffer is only read: the stream's zeroed ids serve every call, captured or not.
+    # split > 1's counts are written, and the kernel leaves them at 0 on exit: launches on one
+    # stream are ordered, so an eager call reuses the stream's buffer, zeroed once. A captured
+    # call (the replay stream unknown, graphs may replay concurrently) owns its buffer in the
+    # graph's pool, zeroed on each replay by a captured fill kernel (a memset node would stall
+    # the replay).
+    if split == 1:
+        zeros = _get_stream_cache_buf(
+            "sm8x_dense_zero_ids", 4 * m, a.device, zero_init=True
+        )
+    elif _is_current_stream_capturing():
+        zeros = torch.zeros(
+            4 * (m + -(-m // r) * -(-n // 128)), dtype=torch.uint8, device=a.device
+        )
+    else:
+        zeros = _get_stream_cache_buf(
+            "sm8x_mm_fp4_zeros",
+            4 * (m + -(-m // r) * -(-n // 128)),
+            a.device,
+            zero_init=True,
+        )
+    args = (zeros, r, 5 if mx else 6 if sf_8x4 else 0, shuffled, split)
+    if module.mm_fp4(a, b, a_descale, b_descale, alpha, out, *args):
+        return
+    # an operand's layout or alignment the one call does not take: normalized first
     a = _bytes(a)  # mm_fp4 also takes the native packed FP4 dtype
     if not a.is_contiguous() or a.data_ptr() % 16:
         a = a.clone(memory_format=torch.contiguous_format)
@@ -534,54 +571,20 @@ def _run_fp4(
     sf = _flat_bytes(b_descale)
     if sf.data_ptr() % 16:
         sf = sf.clone()
-    if alpha is None:
-        alpha = _ones(a.device)
-    max_blocks = -(-m // r)
-    ints = (1 + 2 * max_blocks, max_blocks * r, -(-m // 2048) + 1)
-    meta, rowmap, workspace = torch.empty(
-        sum(ints), dtype=torch.int32, device=a.device
-    ).split_with_sizes(ints)
-    topk_ids = _zero_ids(m, a.device)
-    act = torch.empty((m, k), dtype=torch.bfloat16, device=a.device)
     asf = _flat_bytes(a_descale)
     if asf.data_ptr() % 4:
         asf = asf.clone()
-    module = _w4a16_moe_sm80_module(None, False, None, False)
-    module.prep(
-        topk_ids, meta, rowmap, workspace, 1, r, max_blocks, a, asf, act,
-        True, None, None, 5 if mx else 6 if sf_8x4 else 0, None, None, None, None, None,
-    )  # fmt: skip
+    # the GEMM writes an output of N % 8 == 0 columns, contiguous and 16 B aligned; else a
+    # padded copy
     direct = n % 8 == 0 and out.is_contiguous() and out.data_ptr() % 16 == 0
     target = (
         out
         if direct
         else torch.empty((m, _pad(n, 8)), dtype=out.dtype, device=a.device)
     )
-    gemm = module if out.dtype == torch.bfloat16 else _out_module(out.dtype)
-    args = (
-        w, sf, alpha, act, meta, rowmap, target, r, n, k, max_blocks, alpha.numel() > 1,
-        asf if mx else None, shuffled, None, 0,
-    )  # fmt: skip
-    if split > 1:
-        tiles = max_blocks * -(-n // 128)
-        ws_bytes, cnt_bytes = tiles * split * r * 512, tiles * 4
-        if _is_current_stream_capturing():
-            # the replay stream is unknown and two graphs may replay concurrently: each
-            # captured call owns its scratch in the graph's pool, and the captured memset
-            # re-zeroes its arrival counts on every replay
-            ws = torch.empty(ws_bytes, dtype=torch.uint8, device=a.device)
-            cnt = torch.zeros(cnt_bytes, dtype=torch.uint8, device=a.device)
-        else:
-            # launches on one stream are ordered and the kernel leaves every tile's arrival
-            # count at 0 on exit, so the stream's scratch, zeroed once, stays valid
-            ws = _get_stream_cache_buf("sm8x_mm_fp4_splitk_ws", ws_bytes, a.device)
-            cnt = _get_stream_cache_buf(
-                "sm8x_mm_fp4_splitk_cnt", cnt_bytes, a.device, zero_init=True
-            )
-        gemm.gemm_fp4_sk(*args, split, ws.view(torch.float32), cnt.view(torch.int32))
-    else:
-        gemm.gemm_fp4(*args)
-    if not direct:
+    if not module.mm_fp4(a, w.t(), asf, sf, alpha, target, *args):
+        raise RuntimeError("mm_fp4 on SM8x: normalized operands were not taken")
+    if target is not out:
         out.copy_(target[:, :n])
 
 
