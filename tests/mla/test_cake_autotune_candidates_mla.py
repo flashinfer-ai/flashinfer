@@ -2070,9 +2070,7 @@ def test_second_stage_times_a_single_cold_replay(monkeypatch, stages, round_up):
 
 @pytest.mark.parametrize("v2", [False, True])
 @pytest.mark.parametrize("groups", ["one", "several"])
-def test_second_stage_cools_down_once_before_it_times(
-    monkeypatch, stages, v2, groups
-):
+def test_second_stage_cools_down_once_before_it_times(monkeypatch, stages, v2, groups):
     """A tuned call waits for the GPU once, after the first stage's profiling
     and before the second stage's first measurement, also when the second
     stage times its buckets in several ``choose_one`` calls (one per tie
@@ -4755,7 +4753,9 @@ def _nvml_reads_clock_event_reasons(device) -> bool:
             handle = pynvml.nvmlDeviceGetHandleByUUID(_nvml_uuid(device.index))
             read_reasons = getattr(
                 pynvml, "nvmlDeviceGetCurrentClocksEventReasons", None
-            ) or getattr(pynvml, "nvmlDeviceGetCurrentClocksThrottleReasons")
+            )
+            if read_reasons is None:
+                read_reasons = pynvml.nvmlDeviceGetCurrentClocksThrottleReasons
             read_reasons(handle)
         finally:
             pynvml.nvmlShutdown()
@@ -4788,6 +4788,7 @@ def test_tuned_auto_cools_down_once_before_the_second_stage(monkeypatch, fresh_t
         return waits[-1]
 
     monkeypatch.setattr(core, "_mla_cake_wait_for_power_cap", wait_for_power_cap)
+
     def spy(device):
         assert device == case["query"].device
         events.append("cool_down")

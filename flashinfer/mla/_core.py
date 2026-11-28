@@ -4544,8 +4544,8 @@ def _mla_cake_stage_two_runners(
 # that state. The wait polls NVML every ``_MLA_CAKE_COOL_DOWN_POLL_S`` until
 # ``_MLA_CAKE_COOL_DOWN_CLEAR_POLLS`` consecutive polls show no software power
 # cap, for at most ``_MLA_CAKE_COOL_DOWN_MAX_S``; where NVML cannot read the
-# device's clock event reasons (no NVML, a MIG instance) it sleeps
-# ``_MLA_CAKE_COOL_DOWN_S`` instead.
+# device's clock event reasons (no pynvml, or a MIG instance, where the query
+# is not supported) it sleeps ``_MLA_CAKE_COOL_DOWN_S`` instead.
 _MLA_CAKE_COOL_DOWN_S = 0.5
 _MLA_CAKE_COOL_DOWN_POLL_S = 0.01
 _MLA_CAKE_COOL_DOWN_CLEAR_POLLS = 2
@@ -4576,10 +4576,13 @@ def _mla_cake_cool_down(device: torch.device) -> None:
 
 def _mla_cake_wait_for_power_cap(device: torch.device) -> bool:
     """The NVML wait of ``_mla_cake_cool_down``. ``False`` when NVML
-    cannot read the device's clock event reasons (the caller then sleeps the
-    fixed time); a MIG instance is one, since its UUID names no NVML device.
-    The device is found by its UUID, so a ``CUDA_VISIBLE_DEVICES`` order does
-    not matter. The wait includes NVML's initialization."""
+    cannot read the device's clock event reasons (no pynvml, or a MIG
+    instance, where the query is not supported); the caller then sleeps the
+    fixed time. The device is found by its UUID, so a ``CUDA_VISIBLE_DEVICES``
+    order does not matter. NVML is initialized for each wait, and the longest
+    wait (``_MLA_CAKE_COOL_DOWN_MAX_S``) counts from before that
+    initialization."""
+    start = time.monotonic()
     try:
         import pynvml
 
@@ -4592,11 +4595,10 @@ def _mla_cake_wait_for_power_cap(device: torch.device) -> bool:
         return False
     try:
         handle = pynvml.nvmlDeviceGetHandleByUUID(uuid)
-        # The older name of the same query (deprecated by newer NVML).
-        read_reasons = getattr(
-            pynvml, "nvmlDeviceGetCurrentClocksEventReasons", None
-        ) or getattr(pynvml, "nvmlDeviceGetCurrentClocksThrottleReasons")
-        start = time.monotonic()
+        read_reasons = getattr(pynvml, "nvmlDeviceGetCurrentClocksEventReasons", None)
+        if read_reasons is None:
+            # The older name of the same query (deprecated by newer NVML).
+            read_reasons = pynvml.nvmlDeviceGetCurrentClocksThrottleReasons
         clear = 0
         while True:
             clear = 0 if read_reasons(handle) & _NVML_SW_POWER_CAP else clear + 1
@@ -4653,10 +4655,11 @@ def _mla_cake_stage_two_tune(
     waits once for the GPU to leave the power-capped state the first stage's
     profiling leaves it in (``_mla_cake_cool_down``), so both candidates are
     timed in the state a served call runs in. A call whose buckets are all
-    cached times nothing and does not wait."""
-    incumbent._cool_down_pending = True
+    cached times nothing and does not wait. The wait (at most a few seconds,
+    tuning only) runs under the tuner's lock, as the timing does."""
     if tuner._in_v2_context:
         try:
+            incumbent._cool_down_pending = True
             return tuner.choose_one(_MLA_CAKE_MARGIN_OP, pair, config, inputs)
         finally:
             incumbent._cool_down_pending = False
@@ -4687,6 +4690,7 @@ def _mla_cake_stage_two_tune(
         top = stack[-1] if stack else (None, False, None, None)
         selection: Tuple[TunableRunner, Any] = (pair[0], -1)
         try:
+            incumbent._cool_down_pending = True
             for tolerance, batches in tolerances:
                 incumbent._timed_batches = batches
                 pushed = tolerance != default
