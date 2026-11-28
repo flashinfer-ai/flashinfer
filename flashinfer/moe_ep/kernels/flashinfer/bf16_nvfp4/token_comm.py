@@ -36,44 +36,120 @@ class W4A16TokenComm(TokenInPullTokenBackPush):
         cta_linear_id = self._cta_linear_id()
         local_warp_idx = Int32(warp_idx) - Int32(self.dispatch_warp_start)
         dispatch_thread = local_warp_idx * self.warp_threads + lane_idx
-        chunks_per_token: cutlass.Constexpr[int] = self.hidden_bytes // 16
-        live_chunks = hidden.shape[0] * chunks_per_token
         capacity = token_comm_args.input_token_buffer.shape[0]
         vector_source: cutlass.Constexpr[bool] = (
             cute.is_static(hidden.stride)
             and hidden.stride == (self.hidden_bytes // 2, 1)
             and hidden.iterator.alignment >= 16
         )
-        chunk = cta_linear_id * self.num_dispatch_threads + dispatch_thread
         chunk_stride = token_comm_args.sm_count * self.num_dispatch_threads
-        if chunk < live_chunks:
-            if cutlass.const_expr(vector_source):
-                # Keep flat 16-byte copies for proven contiguous sources.
-                source = cute.make_tensor(
-                    hidden.iterator, cute.make_layout((8, live_chunks), stride=(1, 8))
+        if cutlass.const_expr(vector_source and self.hidden_bytes % 32 == 0):
+            both_32b_aligned = (
+                (
+                    hidden.iterator.toint()
+                    | token_comm_args.input_token_buffer.iterator.toint()
                 )
-            target = cute.make_tensor(
-                token_comm_args.input_token_buffer.iterator,
-                cute.make_layout((8, capacity * chunks_per_token), stride=(1, 8)),
-            )
-            atom = cute.make_copy_atom(
-                cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16, num_bits_per_copy=128
-            )
-            while chunk < live_chunks:
-                values = cute.make_rmem_tensor((8,), cutlass.BFloat16)
-                if cutlass.const_expr(vector_source):
-                    cute.copy(atom, source[None, chunk], values)
-                else:
-                    row = chunk // chunks_per_token
-                    source_chunks = cute.zipped_divide(hidden[row, None], (8,))
-                    cute.autovec_copy(
-                        source_chunks[(None,), (chunk % chunks_per_token,)], values
+                & cutlass.Int64(31)
+            ) == cutlass.Int64(0)
+            if both_32b_aligned:
+                chunks_per_token_32: cutlass.Constexpr[int] = self.hidden_bytes // 32
+                live_chunks_32 = hidden.shape[0] * chunks_per_token_32
+                chunk = cta_linear_id * self.num_dispatch_threads + dispatch_thread
+                if chunk < live_chunks_32:
+                    src_ptr = cute.make_ptr(
+                        cutlass.BFloat16,
+                        hidden.iterator.toint(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=32,
                     )
-                cute.copy(atom, values, target[None, chunk])
-                chunk += chunk_stride
-            # Each writer publishes to the async proxy before the existing
-            # dispatch grid/NVLink publication permits remote TMA pulls.
-            cute.arch.fence_proxy("async.global")
+                    dst_ptr = cute.make_ptr(
+                        cutlass.BFloat16,
+                        token_comm_args.input_token_buffer.iterator.toint(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=32,
+                    )
+                    source_32 = cute.make_tensor(
+                        src_ptr,
+                        cute.make_layout((16, live_chunks_32), stride=(1, 16)),
+                    )
+                    target_32 = cute.make_tensor(
+                        dst_ptr,
+                        cute.make_layout(
+                            (16, capacity * chunks_per_token_32), stride=(1, 16)
+                        ),
+                    )
+                    atom_32 = cute.make_copy_atom(
+                        cute.nvgpu.CopyUniversalOp(),
+                        cutlass.BFloat16,
+                        num_bits_per_copy=256,
+                    )
+                    while chunk < live_chunks_32:
+                        values = cute.make_rmem_tensor((16,), cutlass.BFloat16)
+                        cute.copy(atom_32, source_32[None, chunk], values)
+                        cute.copy(atom_32, values, target_32[None, chunk])
+                        chunk += chunk_stride
+                    cute.arch.fence_proxy("async.global")
+            else:
+                chunks_per_token: cutlass.Constexpr[int] = self.hidden_bytes // 16
+                live_chunks = hidden.shape[0] * chunks_per_token
+                chunk = cta_linear_id * self.num_dispatch_threads + dispatch_thread
+                if chunk < live_chunks:
+                    source = cute.make_tensor(
+                        hidden.iterator,
+                        cute.make_layout((8, live_chunks), stride=(1, 8)),
+                    )
+                    target = cute.make_tensor(
+                        token_comm_args.input_token_buffer.iterator,
+                        cute.make_layout(
+                            (8, capacity * chunks_per_token), stride=(1, 8)
+                        ),
+                    )
+                    atom = cute.make_copy_atom(
+                        cute.nvgpu.CopyUniversalOp(),
+                        cutlass.BFloat16,
+                        num_bits_per_copy=128,
+                    )
+                    while chunk < live_chunks:
+                        values = cute.make_rmem_tensor((8,), cutlass.BFloat16)
+                        cute.copy(atom, source[None, chunk], values)
+                        cute.copy(atom, values, target[None, chunk])
+                        chunk += chunk_stride
+                    cute.arch.fence_proxy("async.global")
+        else:
+            chunks_per_token: cutlass.Constexpr[int] = self.hidden_bytes // 16
+            live_chunks = hidden.shape[0] * chunks_per_token
+            chunk = cta_linear_id * self.num_dispatch_threads + dispatch_thread
+            if chunk < live_chunks:
+                if cutlass.const_expr(vector_source):
+                    # Keep flat 16-byte copies for proven contiguous sources.
+                    source = cute.make_tensor(
+                        hidden.iterator,
+                        cute.make_layout((8, live_chunks), stride=(1, 8)),
+                    )
+                target = cute.make_tensor(
+                    token_comm_args.input_token_buffer.iterator,
+                    cute.make_layout((8, capacity * chunks_per_token), stride=(1, 8)),
+                )
+                atom = cute.make_copy_atom(
+                    cute.nvgpu.CopyUniversalOp(),
+                    cutlass.BFloat16,
+                    num_bits_per_copy=128,
+                )
+                while chunk < live_chunks:
+                    values = cute.make_rmem_tensor((8,), cutlass.BFloat16)
+                    if cutlass.const_expr(vector_source):
+                        cute.copy(atom, source[None, chunk], values)
+                    else:
+                        row = chunk // chunks_per_token
+                        source_chunks = cute.zipped_divide(hidden[row, None], (8,))
+                        cute.autovec_copy(
+                            source_chunks[(None,), (chunk % chunks_per_token,)], values
+                        )
+                    cute.copy(atom, values, target[None, chunk])
+                    chunk += chunk_stride
+                # Each writer publishes to the async proxy before the existing
+                # dispatch grid/NVLink publication permits remote TMA pulls.
+                cute.arch.fence_proxy("async.global")
 
         # Match dispatch_prep's ownership exactly: each lane later reads its
         # own staged IDs, so preparation needs no additional grid rendezvous.

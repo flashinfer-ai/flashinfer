@@ -1539,7 +1539,8 @@ class Sm100W4A16MegaMoEKernel:
                 ),
                 token_comm_args=token_comm_args,
             )
-            cute.arch.fence_acq_rel_sys()
+            if cutlass.const_expr(not self.token_back_by_dispatch):
+                cute.arch.fence_acq_rel_sys()
             tmem.relinquish_alloc_permit()
             tmem.free(tmem.retrieve_ptr(cutlass.Float32), 512)
 

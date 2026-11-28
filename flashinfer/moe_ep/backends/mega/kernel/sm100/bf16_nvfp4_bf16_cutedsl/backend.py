@@ -184,6 +184,7 @@ class Bf16Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBacken
             batch_invariant=config.batch_invariant,
         )
         workspace._epilogue_default_ones = torch.ones_like(workspace.fc1_alpha)
+        workspace._epilogue_scalar_values = {}
         if config.finalize_mode is FinalizeMode.NONE:
             workspace._unfinalized_route_map = torch.arange(
                 fleet_params.max_tokens_per_rank * config.top_k,
@@ -297,6 +298,9 @@ class Bf16Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBacken
 
     def _forget_workspace_state(self, workspace: Any) -> None:
         workspace._staging_inputs = None
+        workspace._live_fc1_alpha = None
+        workspace._live_fc2_alpha = None
+        workspace._live_fc1_norm_const = None
         workspace._frontend._launch_inputs = None
         mega = workspace._frontend._mega
         if mega is not None:
@@ -339,16 +343,34 @@ class Bf16Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBacken
             source = getattr(t, name)
             if source is None:
                 source = getattr(self._kernel_config, name)
-            destination = getattr(workspace, name)
             if source is None:
-                source = workspace._epilogue_default_ones
-            if isinstance(source, (int, float)):
-                destination.fill_(source)
+                # Bind read-only ones directly (unused fc1_norm_const passes None
+                # via _use_fc1_norm_const=False) to avoid a per-forward copy launch.
+                setattr(workspace, f"_live_{name}", workspace._epilogue_default_ones)
+            elif isinstance(source, (int, float)):
+                destination = getattr(workspace, name)
+                scalar_value = float(source)
+                if (
+                    torch.cuda.is_current_stream_capturing()
+                    or workspace._epilogue_scalar_values.get(name) != scalar_value
+                ):
+                    destination.fill_(scalar_value)
+                    workspace._epilogue_scalar_values[name] = scalar_value
+                setattr(workspace, f"_live_{name}", destination)
+            elif (
+                source.is_cuda
+                and source.is_contiguous()
+                and source.dtype == torch.float32
+            ):
+                # Bind contiguous CUDA FP32 scales directly so eager forwards
+                # and captured graphs observe live values without a copy kernel.
+                setattr(workspace, f"_live_{name}", source)
             else:
-                # Resolve live configuration tensors on every call without
-                # lending their storage to mutable workspace scalars.
+                destination = getattr(workspace, name)
+                workspace._epilogue_scalar_values[name] = None
                 destinations.append(destination)
                 epilogue_sources.append(source)
+                setattr(workspace, f"_live_{name}", destination)
         if epilogue_sources:
             # Workspace aliases preserve the ordering of the individual copies.
             if any(
@@ -361,7 +383,7 @@ class Bf16Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBacken
                 ):
                     destination.copy_(source)
             else:
-                # Batch the common contiguous CUDA copies into one launch.
+                # Batch fallback copies into one launch.
                 torch._foreach_copy_(destinations, epilogue_sources)
         workspace._use_fc1_norm_const = (
             t.fc1_norm_const is not None
@@ -417,6 +439,9 @@ class Bf16Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBacken
             return output
         finally:
             workspace._staging_inputs = None
+            workspace._live_fc1_alpha = None
+            workspace._live_fc2_alpha = None
+            workspace._live_fc1_norm_const = None
 
     def compute_unfinalized(
         self,
@@ -462,3 +487,6 @@ class Bf16Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBacken
             )
         finally:
             workspace._staging_inputs = None
+            workspace._live_fc1_alpha = None
+            workspace._live_fc2_alpha = None
+            workspace._live_fc1_norm_const = None
