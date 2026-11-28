@@ -78,6 +78,11 @@ __device__ __forceinline__ void cp16z(uint32_t s, const void* g, bool valid) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(s), "l"(g),
                "r"(valid ? 16 : 0));
 }
+// As cp16z, also asking L2 to fetch the whole 128B line (the next stage reads its other half).
+__device__ __forceinline__ void cp16z_l2(uint32_t s, const void* g, bool valid) {
+  asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;" ::"r"(s), "l"(g),
+               "r"(valid ? 16 : 0));
+}
 __device__ __forceinline__ void cp4(uint32_t s, const void* g) {
   asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(s), "l"(g));
 }
@@ -1013,7 +1018,7 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
 #pragma unroll
       for (int q = 0; q < WP; ++q) {
         const bool in = kin && q * (NT / 4) < ow_rows;
-        cp16z(dst + q * NT * 16, in ? gws[0] + static_cast<long>(q) * (NT / 4) * (K / 2) : p.w, in);
+        cp16z_l2(dst + q * NT * 16, in ? gws[0] + static_cast<long>(q) * (NT / 4) * (K / 2) : p.w, in);
       }
       if constexpr (MX) {  // the weights' E8M0 atom of the k-step, then R activation words
         if (tid < 32) cp16z(sw_i + islot + kWBytes, gsf, true);
