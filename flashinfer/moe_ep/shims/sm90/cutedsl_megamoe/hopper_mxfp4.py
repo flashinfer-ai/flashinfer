@@ -141,6 +141,7 @@ _OPTIONAL_FIELDS = (
     "dispatch_choose_unroll",
     "dispatch_count_loop",
     "tail_width_select",
+    "dispatch_count_exchange",
 )
 _OPTIONAL_VALUES = attrgetter(*_OPTIONAL_FIELDS)
 
@@ -226,6 +227,7 @@ class MegaMoEHopperMxfp4Config(MegaMoEHopperFp8Config):
     dispatch_choose_unroll: int = field(default=-1, kw_only=True)
     dispatch_count_loop: bool = field(default=False, kw_only=True)
     tail_width_select: bool = field(default=False, kw_only=True)
+    dispatch_count_exchange: bool = field(default=False, kw_only=True)
     # Not a tactic field: megakernel + a separate reduce tail that can add
     # an ``output_addend``.
     split_reduce_tail: bool = field(default=False, kw_only=True)

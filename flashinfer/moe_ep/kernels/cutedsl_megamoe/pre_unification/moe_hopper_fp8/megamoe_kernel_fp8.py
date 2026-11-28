@@ -2074,6 +2074,7 @@ class Sm90MegaMoESwapABMxfp4Fp8Kernel(
         k128_mainloop_prefetch=True, skip_empty_epilogue=False,
         dispatch_choose_unroll=-1, dispatch_count_loop=False,
         tail_width_select=False, split_reduce_tail=False,
+        dispatch_count_exchange=False,
         **kwargs,
     ):
         from .mxfp4_policy import validate_mxfp4_optional_optimizations
@@ -2153,9 +2154,14 @@ class Sm90MegaMoESwapABMxfp4Fp8Kernel(
             and self.local_zero_i32_count + self.shared_zero_i32_count
             <= self._MAX_SOLO_RESET_I32
         )
+        tc.dispatch_count_exchange = (
+            bool(dispatch_count_exchange)
+            and overlap
+            and int(self.mma_tiler_mnk[1]) in (16, 32)
+        )
 
     def _overlap_layout_ok(self) -> bool:
-        """Layouts the solo preamble and the early exit take."""
+        """Layouts the solo preamble, early exit and count exchange take."""
         tc = self.token_comm
         return (
             not self.fold_producer_warps

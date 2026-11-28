@@ -885,6 +885,8 @@ class TokenInPullTokenBackPush:
     solo_dispatch_preamble: bool = False
     # Every CTA but CTA 0 returns after its roles; CTA 0 runs the tail.
     early_cta_exit: bool = False
+    # The send-count atomics of dispatch_prep are issued back to back.
+    dispatch_count_exchange: bool = False
     # Set with the forms: rank dedup (``rank_dedup_transfer``) replaces the
     # serial pull; the dispatch-overlap forms and the live count push are not
     # built with it.
@@ -4151,6 +4153,16 @@ class TokenInPullTokenBackPush:
     def uses_early_exit(self) -> bool:
         return self.early_cta_exit and self._decode_protocol_ok(128)
 
+    def uses_count_exchange(self) -> bool:
+        passes = -(-self.num_total_experts // self.active_dispatch_threads)
+        return (
+            self.dispatch_count_exchange
+            and self._decode_protocol_ok(64)
+            and self._skip_zero_expert_counts
+            and not self.uses_solo_preamble()
+            and passes <= 16
+        )
+
     def uses_single_barrier_tail(self) -> bool:
         return (
             self.single_barrier_tail
@@ -4969,8 +4981,51 @@ class TokenInPullTokenBackPush:
                 number_of_threads=self.active_dispatch_threads,
             )
 
+            if cutlass.const_expr(self.uses_count_exchange()):
+                # All send-count atomics of the thread before its first store.
+                # The add is on the low word of the packed entry, which never
+                # carries: entries, bases and SMEM slots are the default's.
+                send_count_lo = cute.make_ptr(
+                    Int32,
+                    expert_send_count.iterator.toint(),
+                    expert_send_count.iterator.memspace,
+                )
+                exchange_passes: cutlass.Constexpr[int] = (
+                    self.num_total_experts + self.active_dispatch_threads - 1
+                ) // self.active_dispatch_threads
+                exchange_base = []
+                for _ in cutlass.range_constexpr(0, exchange_passes, 1):
+                    exchange_base.append(Int32(0))
+                for k in cutlass.range_constexpr(0, exchange_passes, 1):
+                    expert_id = Int32(
+                        k * self.active_dispatch_threads
+                        + warp_idx * self.warp_threads
+                        + lane_idx
+                    )
+                    if expert_id < Int32(self.num_total_experts):
+                        local_count = (smem_count_ptr + expert_id).load()
+                        # A count is never negative, so a thread that skips the
+                        # atomic keeps 0 here: the base the default stores.
+                        exchange_base[k] = local_count
+                        if local_count > Int32(0):
+                            exchange_base[k] = cute.arch.atomic_add(
+                                send_count_lo + expert_id * Int32(2),
+                                local_count,
+                                sem="relaxed",
+                                scope="gpu",
+                            )
+                for k in cutlass.range_constexpr(0, exchange_passes, 1):
+                    expert_id = Int32(
+                        k * self.active_dispatch_threads
+                        + warp_idx * self.warp_threads
+                        + lane_idx
+                    )
+                    if expert_id < Int32(self.num_total_experts):
+                        (smem_count_ptr + expert_id).store(exchange_base[k])
             for offset in cutlass.range_constexpr(
-                0, self.num_total_experts, self.active_dispatch_threads,
+                0,
+                0 if self.uses_count_exchange() else self.num_total_experts,
+                self.active_dispatch_threads,
             ):
                 expert_id = Int32(offset + warp_idx * self.warp_threads + lane_idx)
                 if expert_id < Int32(self.num_total_experts):

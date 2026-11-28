@@ -63,6 +63,8 @@ MXFP4_PULL_DEFAULTS: dict[str, Any] = {
     #   A task whose valid tokens fit 8 or 16 runs FC1 and FC2 with that
     #   WGMMA token width (MXFP4, tile 256x32x128).
     "tail_width_select": False,
+    #   The send-count atomics of the dispatch preparation back to back.
+    "dispatch_count_exchange": False,
 }
 _BOOL_FIELDS = (
     "compact_pull_buffer",
@@ -73,6 +75,7 @@ _BOOL_FIELDS = (
     "skip_empty_epilogue",
     "dispatch_count_loop",
     "tail_width_select",
+    "dispatch_count_exchange",
 )
 
 
@@ -531,7 +534,7 @@ def _pro_ep8_defaults() -> dict[int, dict[str, Any]]:
             solo_dispatch_preamble=True,
             **one_warp,
         ),
-        64: _decode((256, 16, 256), **one_warp),
+        64: _decode((256, 16, 256), dispatch_count_exchange=True, **one_warp),
         512: _folded(80, 512, compact=True),
     }
 

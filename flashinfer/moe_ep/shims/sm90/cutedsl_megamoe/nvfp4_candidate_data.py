@@ -141,7 +141,7 @@ NVFP4_EP8_OVERRIDES: dict[tuple, dict[int, dict]] = {
     },
     (7168, 3072, 384, 6): {
         1: dict(nvfp4_lut_replicas=1),
-        64: dict(nvfp4_lut_replicas=1),
+        64: dict(dispatch_count_exchange=False, nvfp4_lut_replicas=1),
         512: dict(nvfp4_lut_replicas=1),
     },
     (4096, 2048, 256, 6): {
