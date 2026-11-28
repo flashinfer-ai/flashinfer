@@ -262,14 +262,13 @@ __device__ __forceinline__ uint32_t nib2(uint32_t w, uint32_t w4) {
   return (q & 0x80008000u) | ((q >> 6) & 0x01C001C0u);
 }
 // OW: nibbles A and A + 4 of w (A 0, 1; nibbles 2, 6 and 3, 7 from w >> 8) as nib2's bf16x2:
-// the magnitude bits to 6..8 and the sign to 15 of each half, (w & S) c + (w & SM) m, a
-// multiply-add in place of nib2's byte permute and shift.
+// each nibble times 2^(6 - 4 A) + 2^(12 - 4 A) has its magnitude bits at 6..8 and its sign at
+// 15 of its half, the rest masked off (one multiply in place of nib2's byte permute and shift).
 template <int A>
 __device__ __forceinline__ uint32_t nib_pair(uint32_t w) {
   static_assert(A == 0 || A == 1, "nib_pair: nibbles 0, 4 or 1, 5");
-  constexpr uint32_t S = 0x00080008u << (4 * A), SM = 0x000F000Fu << (4 * A);
-  constexpr uint32_t m = 1u << (6 - 4 * A), c = (1u << (12 - 4 * A)) - m;
-  return (w & S) * c + (w & SM) * m;
+  constexpr uint32_t SM = 0x000F000Fu << (4 * A), k = 0x1040u >> (4 * A);
+  return ((w & SM) * k) & 0x81C081C0u;
 }
 // OW MX: acc + RN(d 2^(ea + eb - BIAS)) for the E8M0 bytes ea, eb (255: NaN); two power-of-two
 // steps, the first exact (d 2^LO keeps d's last bit, d 2^HI overflows only past the result's
@@ -285,13 +284,13 @@ __device__ __forceinline__ float mx_slow(float acc, float d, uint32_t ea, uint32
   return ea == 255 || eb == 255 ? __int_as_float(0x7fffffff) : __fadd_rn(acc, r);
 }
 // OW: E4M3 bytes 0 and 2 of y (bytes 1 and 3 copies of them) as a bf16x2 of s x 2^119, as the
-// records' scale pairs; E4M3 NaN stays NaN.
+// records' scale pairs; E4M3 NaN stays NaN (its s x 2^119, 1.875 x 2^127, one exponent step up).
 __device__ __forceinline__ uint32_t e4m3x2(uint32_t y) {
   const uint32_t mag = (y << 4) & 0x07F007F0u, x = mag | ((y << 8) & 0x80008000u);
   uint32_t r;  // x is s x 2^-120 (E4M3 subnormals too): times 2^120, then 2^119
   asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(x), "r"(0x7B807B80u), "r"(0x80008000u));
   asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(r), "r"(0x7B007B00u), "r"(0x80008000u));
-  return r | (((mag + 0x00100010u) & 0x08000800u) >> 11) * 0x7FC0u;
+  return r + (((mag + 0x00100010u) & 0x08000800u) >> 4);
 }
 // F8 (F8 1, 3: E4M3, 2: E5M2): bit 7 of each byte of v set where the byte is Inf or NaN
 template <int F8>
