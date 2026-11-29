@@ -293,6 +293,8 @@ class Sm100W4A16GroupedGemmKernel:
         self.use_2cta_instrs = use_2cta_instrs
         self.cluster_shape_mn = cluster_shape_mn
         self.mma_tiler = mma_tiler_mnk
+        self.problem_mk: Optional[tuple[int, int]] = None
+        self.m_tiles_per_unit = 1
         if activation_type not in (
             None,
             ActivationType.Swiglu.value,
@@ -451,6 +453,7 @@ class Sm100W4A16GroupedGemmKernel:
             else default_epi_tile
         )
         self.epi_tile_n = cute.size(self.epi_tile[1])
+        self.m_tiles_per_unit = self._select_m_tiles_per_unit()
 
         (
             self.num_load2trans_stage,
@@ -524,6 +527,39 @@ class Sm100W4A16GroupedGemmKernel:
             _NVFP4_SCALE_GRANULARITY_K,
             self.num_load2trans_stage,
         )
+
+    def _select_m_tiles_per_unit(self) -> int:
+        """Group consecutive M tiles for short-K non-activated GEMM2 work units.
+
+        Reuses each activation K stage across ``m_tiles_per_unit`` M tiles when
+        the K loop is short enough that one unit stays within an 8-stage weight
+        budget and fits both accumulator and decoded-weight rings in TMEM.
+        """
+        if (
+            self.problem_mk is None
+            or self.gather_input
+            or self.activation_type is not None
+            or self.use_fused_finalize
+            or not self.m_cluster_aligned
+            or self.transform_a_source != tcgen05.OperandSource.TMEM
+        ):
+            return 1
+        m, k = self.problem_mk
+        k_tiles = (k + self.mma_tiler[2] - 1) // self.mma_tiler[2]
+        cluster_m_tiles = m // (self.cta_tile_shape_mnk[0] * self.cluster_shape_mn[0])
+        acc_tmem_cols = self.cta_tile_shape_mnk[1]
+        a_tmem_cols = cute.round_up(self.cta_tile_shape_mnk[2] // 2, 4)
+        tmem_cols = cute.arch.get_max_tmem_alloc_cols("sm_100")
+
+        max_tiles = min(4, 8 // k_tiles)
+        m_tiles_per_unit = 1
+        for tiles in range(2, max_tiles + 1):
+            if (
+                cluster_m_tiles % tiles == 0
+                and 2 * tiles * acc_tmem_cols + 2 * a_tmem_cols <= tmem_cols
+            ):
+                m_tiles_per_unit = tiles
+        return m_tiles_per_unit
 
     @cute.jit
     def _issue_mma_tile(
@@ -744,8 +780,10 @@ class Sm100W4A16GroupedGemmKernel:
         transform_tiler: cute.Layout,
         consumed_k: cutlass.Constexpr[int],
         transform_group_idx: cutlass.Int32,
+        m_tiles_per_unit: cutlass.Constexpr[int] = 1,
     ) -> tuple[pipeline.PipelineState, pipeline.PipelineState]:
         k_tile_cnt = cute.ceil_div(consumed_k, self.mma_tiler[2])
+        num_stages = k_tile_cnt * m_tiles_per_unit
         group_k = self.mma_tiler[2] // self.num_transform_warpgroups
         tail_k = consumed_k % self.mma_tiler[2]
         transform_k_tiles = k_tile_cnt
@@ -755,18 +793,21 @@ class Sm100W4A16GroupedGemmKernel:
             )
         a_load2trans_consumer_state.reset_count()
         peek_load2trans_full_status = cutlass.Boolean(1)
-        if a_load2trans_consumer_state.count < k_tile_cnt:
+        if a_load2trans_consumer_state.count < num_stages:
             peek_load2trans_full_status = a_load2trans_pipeline.consumer_try_wait(
                 a_load2trans_consumer_state
             )
         trans2mma_producer_state.reset_count()
         peek_trans2mma_empty_status = cutlass.Boolean(1)
-        if trans2mma_producer_state.count < k_tile_cnt:
+        if trans2mma_producer_state.count < num_stages:
             peek_trans2mma_empty_status = trans2mma_pipeline.producer_try_acquire(
                 trans2mma_producer_state
             )
 
-        for _k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+        for _stage in cutlass.range(0, num_stages, 1, unroll=1):
+            _k_tile = _stage
+            if cutlass.const_expr(m_tiles_per_unit > 1):
+                _k_tile = _stage // m_tiles_per_unit
             self._trace_transform_push("transform_wait_raw_tma_ready", _k_tile)
             a_load2trans_pipeline.consumer_wait(
                 a_load2trans_consumer_state,
@@ -811,7 +852,7 @@ class Sm100W4A16GroupedGemmKernel:
                     )
                     if cutlass.const_expr(idx == cute.size(tArA_load, mode=[1]) - 1):
                         a_load2trans_consumer_state.advance()
-                        if a_load2trans_consumer_state.count < k_tile_cnt:
+                        if a_load2trans_consumer_state.count < num_stages:
                             peek_load2trans_full_status = (
                                 a_load2trans_pipeline.consumer_try_wait(
                                     a_load2trans_consumer_state
@@ -834,8 +875,16 @@ class Sm100W4A16GroupedGemmKernel:
                     )
                     tArA_transform_store[(None, idx)].store(tensor_transformed)
             else:
-                # Only the final stage can have a wholly unused K group.
+                # Only the final K stage of each M tile can have a wholly unused
+                # K group; peek the next M tile's stage when grouped.
                 a_load2trans_consumer_state.advance()
+                if cutlass.const_expr(m_tiles_per_unit > 1):
+                    if a_load2trans_consumer_state.count < num_stages:
+                        peek_load2trans_full_status = (
+                            a_load2trans_pipeline.consumer_try_wait(
+                                a_load2trans_consumer_state
+                            )
+                        )
             self._trace_transform_pop()
 
             self._trace_transform_push("transform_store_commit_bf16", _k_tile)
@@ -856,12 +905,246 @@ class Sm100W4A16GroupedGemmKernel:
             )
             self._trace_transform_pop()
             trans2mma_producer_state.advance()
-            if trans2mma_producer_state.count < k_tile_cnt:
+            if trans2mma_producer_state.count < num_stages:
                 peek_trans2mma_empty_status = trans2mma_pipeline.producer_try_acquire(
                     trans2mma_producer_state
                 )
 
         return a_load2trans_consumer_state, trans2mma_producer_state
+
+    @cute.jit
+    def _store_non_gated_tile(
+        self,
+        mma_tile_m: cutlass.Int32,
+        cta_coord_m: cutlass.Int32,
+        acc_idx: cutlass.Int32,
+        work_tile,
+        active_subtile_cnt: cutlass.Int32,
+        alpha_val,
+        num_prev_subtiles: cutlass.Int32,
+        warp_idx: cutlass.Int32,
+        epi_tidx: cutlass.Int32,
+        tTR_tAcc_base: cute.Tensor,
+        tiled_copy_t2r,
+        tTR_rAcc: cute.Tensor,
+        tTR_rC: cute.Tensor,
+        tiled_copy_r2s,
+        tRS_rC: cute.Tensor,
+        tRS_sC: cute.Tensor,
+        tma_atom_c: cute.CopyAtom,
+        bSG_sC: cute.Tensor,
+        bSG_gC_partitioned: cute.Tensor,
+        simt_atom: cute.CopyAtom,
+        tTR_gC_partitioned: cute.Tensor,
+        tensor_c: cute.Tensor,
+        final_output: cute.Tensor,
+        m_thr_offset: cute.Tensor,
+        permuted_idx_to_expanded_idx: Optional[cute.Tensor],
+        token_final_scales: Optional[cute.Tensor],
+        sFinalize: Optional[cute.Tensor],
+        sFinalizeScale: Optional[cute.Tensor],
+        acc_pipeline: pipeline.PipelineUmmaAsync,
+        acc_consumer_state: pipeline.PipelineState,
+        c_pipeline: pipeline.PipelineTmaStore,
+        release_acc: cutlass.Constexpr[bool],
+    ) -> tuple[cutlass.Int32, pipeline.PipelineState]:
+        """Store one M tile's non-gated accumulator to global memory."""
+        bSG_gC = bSG_gC_partitioned[(None, None, None, mma_tile_m, 0, 0)]
+        tma_store_offset_coord = (
+            (work_tile.coord_n, 0)
+            if cutlass.const_expr(self.c_layout.is_n_major_c())
+            else (0, work_tile.coord_n)
+        )
+        bSG_gC = cute.make_tensor(
+            (
+                tma_store_offset_coord[0] + bSG_gC.iterator[0],
+                tma_store_offset_coord[1] + bSG_gC.iterator[1],
+            ),
+            bSG_gC.layout,
+        )
+        bSG_gC = cute.group_modes(bSG_gC, 1, cute.rank(bSG_gC))
+        tTR_gC = tTR_gC_partitioned[(None, None, None, None, None, mma_tile_m, 0, 0)]
+        tTR_gC = cute.make_tensor(
+            tTR_gC.iterator + (work_tile.coord_n * tensor_c.layout.stride[1]),
+            tTR_gC.layout,
+        )
+        tTR_gC = cute.group_modes(tTR_gC, 3, cute.rank(tTR_gC))
+        tTR_tAcc = tTR_tAcc_base[(None, None, None, None, None, acc_idx)]
+        tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
+        tma_distance_to_boundary = work_tile.distance_to_boundary
+
+        subtile_cnt = cutlass.min(
+            cute.size(tTR_tAcc.shape, mode=[3]), active_subtile_cnt
+        )
+        for subtile_idx in cutlass.range(subtile_cnt):
+            tTR_tAcc_mn = tTR_tAcc[(None, None, None, subtile_idx)]
+            cute.copy(tiled_copy_t2r, tTR_tAcc_mn, tTR_rAcc)
+            if cutlass.const_expr(release_acc):
+                if subtile_idx == subtile_cnt - 1:
+                    cute.arch.fence_view_async_tmem_load()
+                    with cute.arch.elect_one():
+                        acc_pipeline.consumer_release(acc_consumer_state)
+                    acc_consumer_state.advance()
+
+            if cutlass.const_expr(self.fuse_activation):
+                alpha_f32 = cutlass.Float32(alpha_val)
+                acc_up = tTR_rAcc.load()
+                for i in cutlass.range_constexpr(0, cute.size(tTR_rAcc), 2):
+                    value = cute.arch.mul_packed_f32x2(
+                        (acc_up[i], acc_up[i + 1]),
+                        (alpha_f32, alpha_f32),
+                    )
+                    relu = (
+                        cute.arch.fmax(value[0], cutlass.Float32(0.0)),
+                        cute.arch.fmax(value[1], cutlass.Float32(0.0)),
+                    )
+                    tTR_rAcc[i], tTR_rAcc[i + 1] = cute.arch.mul_packed_f32x2(
+                        relu, relu
+                    )
+            elif cutlass.const_expr(not self.use_fused_finalize):
+                alpha_f32 = cutlass.Float32(alpha_val)
+                for i in cutlass.range_constexpr(0, cute.size(tTR_rAcc), 2):
+                    tTR_rAcc[i], tTR_rAcc[i + 1] = cute.arch.mul_packed_f32x2(
+                        (tTR_rAcc[i], tTR_rAcc[i + 1]),
+                        (alpha_f32, alpha_f32),
+                    )
+            if cutlass.const_expr(self.use_fused_finalize):
+                finalize_thr_slice = m_thr_offset[(None, None, None, subtile_idx)]
+                top_k = token_final_scales.shape[1]
+                finalize_scale_route = epi_tidx
+                finalize_scale_route_in_tile = (
+                    subtile_idx * self.epi_tile_n + finalize_scale_route
+                )
+                if finalize_scale_route < self.epi_tile_n:
+                    finalize_scale_permuted_row = (
+                        work_tile.coord_n + finalize_scale_route_in_tile
+                    )
+                    finalize_scale_expanded_idx = permuted_idx_to_expanded_idx[
+                        finalize_scale_permuted_row
+                    ]
+                    finalize_scale_safe_idx = cutlass.max(
+                        finalize_scale_expanded_idx, cutlass.Int32(0)
+                    )
+                    finalize_scale_token_idx = finalize_scale_safe_idx // top_k
+                    finalize_scale_topk_idx = finalize_scale_safe_idx % top_k
+                    finalize_scale_is_valid = cutlass.Int32(
+                        finalize_scale_route_in_tile < work_tile.distance_to_boundary
+                    )
+                    finalize_token_scale = token_final_scales[
+                        (
+                            finalize_scale_token_idx * finalize_scale_is_valid,
+                            finalize_scale_topk_idx,
+                        )
+                    ]
+                    sFinalizeScale[finalize_scale_route] = (
+                        cutlass.Float32(alpha_val)
+                        * cutlass.Float32(finalize_token_scale)
+                        * cutlass.Float32(finalize_scale_is_valid)
+                    )
+
+                cute.arch.fence_proxy("async.shared", space="cta")
+                self.epilog_sync_barrier.arrive_and_wait()
+                for i in cutlass.range(cute.size(tTR_rC), unroll_full=True):
+                    finalize_route = finalize_thr_slice[(i)][1]
+                    finalize_value = sFinalizeScale[
+                        finalize_route % self.epi_tile_n
+                    ] * cutlass.Float32(tTR_rAcc[i])
+                    sFinalize[
+                        (
+                            finalize_route % self.epi_tile_n,
+                            finalize_thr_slice[(i)][0],
+                        )
+                    ] = self.c_dtype(finalize_value)
+
+                cute.arch.fence_proxy("async.shared", space="cta")
+                self.epilog_sync_barrier.arrive_and_wait()
+
+                reduce_route = epi_tidx
+                reduce_route_in_tile = subtile_idx * self.epi_tile_n + reduce_route
+                if (
+                    reduce_route < self.epi_tile_n
+                    and reduce_route_in_tile < work_tile.distance_to_boundary
+                ):
+                    reduce_permuted_row = work_tile.coord_n + reduce_route_in_tile
+                    reduce_expanded_idx = permuted_idx_to_expanded_idx[
+                        reduce_permuted_row
+                    ]
+                    reduce_token_idx = reduce_expanded_idx // top_k
+                    hidden_base = cta_coord_m * self.cta_tile_shape_mnk[0]
+                    valid_elements = cutlass.Int64(self.cta_tile_shape_mnk[0])
+                    if cutlass.const_expr(not self.m_cluster_aligned):
+                        valid_elements = (
+                            cutlass.Int64(final_output.shape[0]) - hidden_base
+                        )
+                    if cutlass.const_expr(self.m_cluster_aligned) or valid_elements > 0:
+                        scatter_out = cute.domain_offset(
+                            (hidden_base, reduce_token_idx, 0), final_output
+                        )
+                        copy_elements = cutlass.Int32(self.cta_tile_shape_mnk[0])
+                        if cutlass.const_expr(not self.m_cluster_aligned):
+                            copy_elements = cutlass.Int32(
+                                cutlass.min(
+                                    cutlass.Int64(self.cta_tile_shape_mnk[0]),
+                                    valid_elements,
+                                )
+                            )
+                        blk_reduce_bf16(
+                            scatter_out,
+                            sFinalize[(reduce_route, None)],
+                            copy_elements * (self.c_dtype.width // 8),
+                        )
+
+                cute.arch.cp_async_bulk_commit_group()
+                cute.arch.cp_async_bulk_wait_group(0, read=True)
+                self.epilog_sync_barrier.arrive_and_wait()
+            elif cutlass.const_expr(not self.is_low_latency_tile) or (
+                tma_distance_to_boundary >= (subtile_idx + 1) * self.epi_tile_n
+            ):
+                acc_vec = tiled_copy_r2s.retile(tTR_rAcc).load()
+                acc_vec = acc_vec.to(self.c_dtype)
+                tRS_rC.store(acc_vec)
+                num_prev_subtiles += 1
+                c_buffer = num_prev_subtiles % self.num_c_stage
+                cute.copy(
+                    tiled_copy_r2s,
+                    tRS_rC,
+                    tRS_sC[(None, None, None, c_buffer)],
+                )
+                cute.arch.fence_proxy("async.shared", space="cta")
+                self.epilog_sync_barrier.arrive_and_wait()
+                if warp_idx == self.epilog_warp_id[0]:
+                    cute.copy(
+                        tma_atom_c,
+                        bSG_sC[(None, c_buffer)],
+                        bSG_gC[(None, subtile_idx)],
+                    )
+                    c_pipeline.producer_commit()
+                    c_pipeline.producer_acquire()
+                self.epilog_sync_barrier.arrive_and_wait()
+            else:
+                acc_vec = tTR_rAcc.load()
+                acc_vec = acc_vec.to(self.c_dtype)
+                tTR_rC.store(acc_vec)
+                tCpC = cute.make_rmem_tensor(
+                    cute.make_layout(tTR_rC.shape),
+                    cutlass.Boolean,
+                )
+                m_thr_slice = m_thr_offset[(None, None, None, subtile_idx)]
+                for i in cutlass.range(cute.size(tCpC), unroll_full=True):
+                    tCpC[i] = m_thr_slice[(i)][1] < work_tile.distance_to_boundary
+                    if cutlass.const_expr(not self.m_cluster_aligned):
+                        tCpC[i] = (
+                            m_thr_slice[(i)][0]
+                            + cta_coord_m * self.cta_tile_shape_mnk_c[0]
+                            < cute.size(tensor_c.shape[0])
+                        ) and tCpC[i]
+                cute.copy(
+                    simt_atom,
+                    cute.flatten(tTR_rC),
+                    cute.flatten(tTR_gC[(None, None, None, subtile_idx)]),
+                    pred=cute.flatten(tCpC),
+                )
+        return num_prev_subtiles, acc_consumer_state
 
     @cute.jit
     def wrapper(
@@ -986,6 +1269,7 @@ class Sm100W4A16GroupedGemmKernel:
         ):
             raise ValueError("scale_major_mode must be K-major")
 
+        self.problem_mk = (a.shape[0], a.shape[1])
         self.short_k_acc = (
             not self.fuse_activation
             and not self.use_fused_finalize
@@ -1079,7 +1363,10 @@ class Sm100W4A16GroupedGemmKernel:
         self.num_tma_load_bytes_b = b_copy_size * cute.size(tiled_mma.thr_id.shape)
         self.tile_sched_params, grid = self._compute_grid(
             c,
-            self.cta_tile_shape_mnk_c,
+            (
+                self.cta_tile_shape_mnk_c[0] * self.m_tiles_per_unit,
+                *self.cta_tile_shape_mnk_c[1:],
+            ),
             self.cluster_shape_mn,
             max_active_clusters,
             self.use_clc_scheduler,
@@ -1530,7 +1817,7 @@ class Sm100W4A16GroupedGemmKernel:
         # (MMA, MMA_M, MMA_N)
         acc_shape = tiled_mma.partition_shape_C(self.mma_tiler[:2])
         tCtAcc_fake = tiled_mma.make_fragment_C(
-            cute.append(acc_shape, self.num_acc_stage)
+            cute.append(acc_shape, self.num_acc_stage * self.m_tiles_per_unit)
         )
 
         # Cluster wait before TMEM alloc and ensure pipelines are ready.
@@ -2019,69 +2306,79 @@ class Sm100W4A16GroupedGemmKernel:
                         if cutlass.const_expr(self.enable_iket):
                             _iket.range_pop()
                 while work_tile.is_valid_tile:
-                    tAgA_slice = tAgA[
-                        (
-                            None,
-                            work_tile.cta_coord_m // cute.size(tiled_mma.thr_id.shape),
-                            None,
-                            work_tile.group_idx,
-                        )
-                    ]
-                    tSgS_slice = tSgS[
-                        (
-                            None,
-                            work_tile.cta_coord_m // cute.size(tiled_mma.thr_id.shape),
-                            None,
-                            work_tile.group_idx,
-                        )
-                    ]
-                    # Filter zeros in rest mode
-                    rest_filtered = cute.filter_zeros(tSgS_slice[(0, None)].layout)
-                    tSgS_slice_filtered = cute.make_tensor(
-                        tSgS_slice.iterator,
-                        cute.make_layout(
-                            (tSgS_slice.layout[0].shape, rest_filtered.shape),
-                            stride=(tSgS_slice.layout[0].stride, rest_filtered.stride),
-                        ),
-                    )
-
+                    base_mma_tile_m = (
+                        work_tile.cta_coord_m // cute.size(tiled_mma.thr_id.shape)
+                    ) * self.m_tiles_per_unit
                     a_load2trans_producer_state.reset_count()
                     for _k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
-                        if cutlass.const_expr(self.enable_iket):
-                            _iket.range_push("weight_tma_empty")
-                        a_load2trans_pipeline.producer_acquire(
-                            a_load2trans_producer_state,
-                        )
-                        if cutlass.const_expr(self.enable_iket):
-                            _iket.range_pop()
-                            _iket.range_push("weight_tma_issue")
-                        cute.copy(
-                            tma_atom_a,
-                            tAgA_slice[(None, a_load2trans_producer_state.count)],
-                            tAsA[(None, a_load2trans_producer_state.index)],
-                            tma_bar_ptr=a_load2trans_pipeline.producer_get_barrier(
+                        for unit_tile in cutlass.range_constexpr(self.m_tiles_per_unit):
+                            mma_tile_m = base_mma_tile_m + unit_tile
+                            tAgA_slice = tAgA[
+                                (
+                                    None,
+                                    mma_tile_m,
+                                    None,
+                                    work_tile.group_idx,
+                                )
+                            ]
+                            tSgS_slice = tSgS[
+                                (
+                                    None,
+                                    mma_tile_m,
+                                    None,
+                                    work_tile.group_idx,
+                                )
+                            ]
+                            # Filter zeros in rest mode
+                            rest_filtered = cute.filter_zeros(
+                                tSgS_slice[(0, None)].layout
+                            )
+                            tSgS_slice_filtered = cute.make_tensor(
+                                tSgS_slice.iterator,
+                                cute.make_layout(
+                                    (
+                                        tSgS_slice.layout[0].shape,
+                                        rest_filtered.shape,
+                                    ),
+                                    stride=(
+                                        tSgS_slice.layout[0].stride,
+                                        rest_filtered.stride,
+                                    ),
+                                ),
+                            )
+                            if cutlass.const_expr(self.enable_iket):
+                                _iket.range_push("weight_tma_empty")
+                            a_load2trans_pipeline.producer_acquire(
+                                a_load2trans_producer_state,
+                            )
+                            if cutlass.const_expr(self.enable_iket):
+                                _iket.range_pop()
+                                _iket.range_push("weight_tma_issue")
+                            cute.copy(
+                                tma_atom_a,
+                                tAgA_slice[(None, _k_tile)],
+                                tAsA[(None, a_load2trans_producer_state.index)],
+                                tma_bar_ptr=a_load2trans_pipeline.producer_get_barrier(
+                                    a_load2trans_producer_state
+                                ),
+                                mcast_mask=a_full_mcast_mask,
+                                cache_policy=cutlass.Int64(_TMA_CACHE_HINT_EVICT_FIRST),
+                            )
+                            cute.copy(
+                                tma_atom_s,
+                                tSgS_slice_filtered[(None, _k_tile)],
+                                tSsS[(None, a_load2trans_producer_state.index)],
+                                tma_bar_ptr=a_load2trans_pipeline.producer_get_barrier(
+                                    a_load2trans_producer_state
+                                ),
+                                mcast_mask=s_full_mcast_mask,
+                            )
+                            a_load2trans_pipeline.producer_commit(
                                 a_load2trans_producer_state
-                            ),
-                            mcast_mask=a_full_mcast_mask,
-                            cache_policy=cutlass.Int64(_TMA_CACHE_HINT_EVICT_FIRST),
-                        )
-                        cute.copy(
-                            tma_atom_s,
-                            tSgS_slice_filtered[
-                                (None, a_load2trans_producer_state.count)
-                            ],
-                            tSsS[(None, a_load2trans_producer_state.index)],
-                            tma_bar_ptr=a_load2trans_pipeline.producer_get_barrier(
-                                a_load2trans_producer_state
-                            ),
-                            mcast_mask=s_full_mcast_mask,
-                        )
-                        a_load2trans_pipeline.producer_commit(
-                            a_load2trans_producer_state
-                        )
-                        if cutlass.const_expr(self.enable_iket):
-                            _iket.range_pop()
-                        a_load2trans_producer_state.advance()
+                            )
+                            if cutlass.const_expr(self.enable_iket):
+                                _iket.range_pop()
+                            a_load2trans_producer_state.advance()
 
                     tile_info_pipeline.consumer_wait(tile_info_consumer_state)
                     work_tile = mixed_input_utils.make_contiguous_group_work_tile_info(
@@ -2131,8 +2428,20 @@ class Sm100W4A16GroupedGemmKernel:
                     pipeline.PipelineUserType.Producer, self.num_acc_stage
                 )
                 while work_tile.is_valid_tile:
-                    # (MMA, MMA_M, MMA_N)
-                    tCtAcc = tCtAcc_base[(None, None, None, acc_producer_state.index)]
+                    # (MMA, MMA_M, MMA_N) for each M tile of the work unit
+                    unit_accumulators = []
+                    for unit_tile in cutlass.range_constexpr(self.m_tiles_per_unit):
+                        unit_accumulators.append(
+                            tCtAcc_base[
+                                (
+                                    None,
+                                    None,
+                                    None,
+                                    acc_producer_state.index * self.m_tiles_per_unit
+                                    + unit_tile,
+                                )
+                            ]
+                        )
                     b_load2mma_consumer_state.reset_count()
                     trans2mma_consumer_state.reset_count()
                     if is_leader_cta:
@@ -2161,55 +2470,64 @@ class Sm100W4A16GroupedGemmKernel:
                             for _k_tile in cutlass.range(
                                 first_stage, last_stage, 1, unroll=1
                             ):
-                                if cutlass.const_expr(self.enable_iket):
-                                    _iket.range_push("mma_a_ready")
-                                trans2mma_pipeline.consumer_wait(
-                                    trans2mma_consumer_state
-                                )
-                                if cutlass.const_expr(self.enable_iket):
-                                    _iket.range_pop()
-                                    _iket.range_push("mma_b_ready")
-                                b_load2mma_pipeline.consumer_wait(
-                                    b_load2mma_consumer_state
-                                )
-                                if cutlass.const_expr(self.enable_iket):
-                                    _iket.range_pop()
-                                    _iket.range_push("mma_issue")
-                                self._issue_mma_tile(
-                                    tiled_mma,
-                                    tCtAcc,
-                                    tCrA[
-                                        (
-                                            None,
-                                            None,
-                                            None,
-                                            trans2mma_consumer_state.index,
+                                for unit_tile in cutlass.range_constexpr(
+                                    self.m_tiles_per_unit
+                                ):
+                                    if cutlass.const_expr(self.enable_iket):
+                                        _iket.range_push("mma_a_ready")
+                                    trans2mma_pipeline.consumer_wait(
+                                        trans2mma_consumer_state
+                                    )
+                                    if cutlass.const_expr(self.enable_iket):
+                                        _iket.range_pop()
+                                    if cutlass.const_expr(unit_tile == 0):
+                                        if cutlass.const_expr(self.enable_iket):
+                                            _iket.range_push("mma_b_ready")
+                                        b_load2mma_pipeline.consumer_wait(
+                                            b_load2mma_consumer_state
                                         )
-                                    ],
-                                    tCrB[
-                                        (
-                                            None,
-                                            None,
-                                            None,
-                                            b_load2mma_consumer_state.index,
+                                        if cutlass.const_expr(self.enable_iket):
+                                            _iket.range_pop()
+                                    if cutlass.const_expr(self.enable_iket):
+                                        _iket.range_push("mma_issue")
+                                    self._issue_mma_tile(
+                                        tiled_mma,
+                                        unit_accumulators[unit_tile],
+                                        tCrA[
+                                            (
+                                                None,
+                                                None,
+                                                None,
+                                                trans2mma_consumer_state.index,
+                                            )
+                                        ],
+                                        tCrB[
+                                            (
+                                                None,
+                                                None,
+                                                None,
+                                                b_load2mma_consumer_state.index,
+                                            )
+                                        ],
+                                        _k_tile,
+                                        valid_tokens,
+                                        stage_k,
+                                    )
+                                    if cutlass.const_expr(self.enable_iket):
+                                        _iket.range_pop()
+                                        _iket.range_push("mma_release")
+                                    trans2mma_pipeline.consumer_release(
+                                        trans2mma_consumer_state
+                                    )
+                                    if cutlass.const_expr(
+                                        unit_tile == self.m_tiles_per_unit - 1
+                                    ):
+                                        b_load2mma_pipeline.consumer_release(
+                                            b_load2mma_consumer_state
                                         )
-                                    ],
-                                    _k_tile,
-                                    valid_tokens,
-                                    stage_k,
-                                )
-                                if cutlass.const_expr(self.enable_iket):
-                                    _iket.range_pop()
-                                    _iket.range_push("mma_release")
-                                trans2mma_pipeline.consumer_release(
-                                    trans2mma_consumer_state
-                                )
-                                b_load2mma_pipeline.consumer_release(
-                                    b_load2mma_consumer_state
-                                )
-                                if cutlass.const_expr(self.enable_iket):
-                                    _iket.range_pop()
-                                trans2mma_consumer_state.advance()
+                                    if cutlass.const_expr(self.enable_iket):
+                                        _iket.range_pop()
+                                    trans2mma_consumer_state.advance()
                                 b_load2mma_consumer_state.advance()
                         # Async arrive accumulator buffer full
                         acc_pipeline.producer_commit(acc_producer_state)
@@ -2300,6 +2618,7 @@ class Sm100W4A16GroupedGemmKernel:
                     transform_tiler,
                     mA_mkl.shape[1],
                     transform_group_idx,
+                    self.m_tiles_per_unit,
                 )
                 # Advance to next tile
                 tile_info_pipeline.consumer_wait(tile_info_consumer_state)
@@ -2467,62 +2786,16 @@ class Sm100W4A16GroupedGemmKernel:
                     1, cute.ceil_div(valid_tokens, self.epi_tile_n)
                 )
                 alpha_val = alpha[work_tile.group_idx]
-                if cutlass.const_expr(self.gated):
-                    bSG_gC = bSG_gC_partitioned[(None, work_tile.cta_coord_m, None, 0)]
-                else:
-                    bSG_gC = bSG_gC_partitioned[
-                        (
-                            None,
-                            None,
-                            None,
-                            work_tile.cta_coord_m // cute.size(tiled_mma.thr_id.shape),
-                            0,
-                            0,
-                        )
-                    ]
-                    tma_store_offset_coord = (
-                        (work_tile.coord_n, 0)
-                        if cutlass.const_expr(self.c_layout.is_n_major_c())
-                        else (0, work_tile.coord_n)
-                    )
-                    bSG_gC = cute.make_tensor(
-                        (
-                            tma_store_offset_coord[0] + bSG_gC.iterator[0],
-                            tma_store_offset_coord[1] + bSG_gC.iterator[1],
-                        ),
-                        bSG_gC.layout,
-                    )
-                tTR_gC = tTR_gC_partitioned[
-                    (
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        work_tile.cta_coord_m // cute.size(tiled_mma.thr_id.shape),
-                        0,
-                        0,
-                    )
-                ]
-                tTR_gC = cute.make_tensor(
-                    tTR_gC.iterator + (work_tile.coord_n * tensor_c.layout.stride[1]),
-                    tTR_gC.layout,
-                )
-
-                tTR_tAcc = tTR_tAcc_base[
-                    (None, None, None, None, None, acc_consumer_state.index)
-                ]
-                # Wait for accumulator buffer full
+                # Wait for accumulator buffer full (once per work unit)
                 if cutlass.const_expr(self.enable_iket):
                     _iket.range_push("epi_acc_wait")
                 acc_pipeline.consumer_wait(acc_consumer_state)
                 if cutlass.const_expr(self.enable_iket):
                     _iket.range_pop()
                     _iket.range_push("epi_body")
-                if cutlass.const_expr(not self.gated):
-                    bSG_gC = cute.group_modes(bSG_gC, 1, cute.rank(bSG_gC))
 
                 if cutlass.const_expr(self.gated):
+                    bSG_gC = bSG_gC_partitioned[(None, work_tile.cta_coord_m, None, 0)]
                     gated_tTR_tAcc = gated_tTR_tAcc_base[
                         (None, None, None, None, None, acc_consumer_state.index)
                     ]
@@ -2720,213 +2993,51 @@ class Sm100W4A16GroupedGemmKernel:
                             c_pipeline.producer_commit()
                             c_pipeline.producer_acquire()
                         self.epilog_sync_barrier.arrive_and_wait()
-
-                tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
-                tTR_gC = cute.group_modes(tTR_gC, 3, cute.rank(tTR_gC))
-                tma_distance_to_boundary = work_tile.distance_to_boundary
-
-                # Store accumulator to global memory in subtiles
-                subtile_cnt = (
-                    0
-                    if cutlass.const_expr(self.gated)
-                    else cutlass.min(
-                        cute.size(tTR_tAcc.shape, mode=[3]), active_subtile_cnt
-                    )
-                )
-                for subtile_idx in cutlass.range(subtile_cnt):
-                    # Load accumulator from tensor memory buffer to register
-                    tTR_tAcc_mn = tTR_tAcc[(None, None, None, subtile_idx)]
-                    cute.copy(tiled_copy_t2r, tTR_tAcc_mn, tTR_rAcc)
-                    if subtile_idx == subtile_cnt - 1:
-                        cute.arch.fence_view_async_tmem_load()
-                        with cute.arch.elect_one():
-                            acc_pipeline.consumer_release(acc_consumer_state)
-                        acc_consumer_state.advance()
-
-                    if cutlass.const_expr(self.fuse_activation):
-                        alpha_f32 = cutlass.Float32(alpha_val)
-                        acc_up = tTR_rAcc.load()
-                        for i in cutlass.range_constexpr(0, cute.size(tTR_rAcc), 2):
-                            value = cute.arch.mul_packed_f32x2(
-                                (acc_up[i], acc_up[i + 1]),
-                                (alpha_f32, alpha_f32),
-                            )
-                            relu = (
-                                cute.arch.fmax(value[0], cutlass.Float32(0.0)),
-                                cute.arch.fmax(value[1], cutlass.Float32(0.0)),
-                            )
-                            tTR_rAcc[i], tTR_rAcc[i + 1] = cute.arch.mul_packed_f32x2(
-                                relu, relu
-                            )
-                    elif cutlass.const_expr(not self.use_fused_finalize):
-                        alpha_f32 = cutlass.Float32(alpha_val)
-                        for i in cutlass.range_constexpr(0, cute.size(tTR_rAcc), 2):
-                            tTR_rAcc[i], tTR_rAcc[i + 1] = cute.arch.mul_packed_f32x2(
-                                (tTR_rAcc[i], tTR_rAcc[i + 1]),
-                                (alpha_f32, alpha_f32),
-                            )
-                    if cutlass.const_expr(self.use_fused_finalize):
-                        finalize_thr_slice = m_thr_offset[
-                            (None, None, None, subtile_idx)
-                        ]
-                        top_k = token_final_scales.shape[1]
-                        finalize_scale_route = epi_tidx
-                        finalize_scale_route_in_tile = (
-                            subtile_idx * self.epi_tile_n + finalize_scale_route
-                        )
-                        if finalize_scale_route < self.epi_tile_n:
-                            finalize_scale_permuted_row = (
-                                work_tile.coord_n + finalize_scale_route_in_tile
-                            )
-                            finalize_scale_expanded_idx = permuted_idx_to_expanded_idx[
-                                finalize_scale_permuted_row
-                            ]
-                            finalize_scale_safe_idx = cutlass.max(
-                                finalize_scale_expanded_idx, cutlass.Int32(0)
-                            )
-                            finalize_scale_token_idx = finalize_scale_safe_idx // top_k
-                            finalize_scale_topk_idx = finalize_scale_safe_idx % top_k
-                            finalize_scale_is_valid = cutlass.Int32(
-                                finalize_scale_route_in_tile
-                                < work_tile.distance_to_boundary
-                            )
-                            finalize_token_scale = token_final_scales[
-                                (
-                                    finalize_scale_token_idx * finalize_scale_is_valid,
-                                    finalize_scale_topk_idx,
-                                )
-                            ]
-                            sFinalizeScale[finalize_scale_route] = (
-                                cutlass.Float32(alpha_val)
-                                * cutlass.Float32(finalize_token_scale)
-                                * cutlass.Float32(finalize_scale_is_valid)
-                            )
-
-                        cute.arch.fence_proxy("async.shared", space="cta")
-                        self.epilog_sync_barrier.arrive_and_wait()
-                        for i in cutlass.range(cute.size(tTR_rC), unroll_full=True):
-                            finalize_route = finalize_thr_slice[(i)][1]
-                            finalize_value = sFinalizeScale[
-                                finalize_route % self.epi_tile_n
-                            ] * cutlass.Float32(tTR_rAcc[i])
-                            sFinalize[
-                                (
-                                    finalize_route % self.epi_tile_n,
-                                    finalize_thr_slice[(i)][0],
-                                )
-                            ] = self.c_dtype(finalize_value)
-
-                        cute.arch.fence_proxy("async.shared", space="cta")
-                        self.epilog_sync_barrier.arrive_and_wait()
-
-                        reduce_route = epi_tidx
-                        reduce_route_in_tile = (
-                            subtile_idx * self.epi_tile_n + reduce_route
-                        )
-                        if (
-                            reduce_route < self.epi_tile_n
-                            and reduce_route_in_tile < work_tile.distance_to_boundary
-                        ):
-                            reduce_permuted_row = (
-                                work_tile.coord_n + reduce_route_in_tile
-                            )
-                            reduce_expanded_idx = permuted_idx_to_expanded_idx[
-                                reduce_permuted_row
-                            ]
-                            reduce_token_idx = reduce_expanded_idx // top_k
-                            hidden_base = (
-                                work_tile.cta_coord_m * self.cta_tile_shape_mnk[0]
-                            )
-                            valid_elements = cutlass.Int64(self.cta_tile_shape_mnk[0])
-                            if cutlass.const_expr(not self.m_cluster_aligned):
-                                valid_elements = (
-                                    cutlass.Int64(final_output.shape[0]) - hidden_base
-                                )
-                            if (
-                                cutlass.const_expr(self.m_cluster_aligned)
-                                or valid_elements > 0
-                            ):
-                                scatter_out = cute.domain_offset(
-                                    (hidden_base, reduce_token_idx, 0), final_output
-                                )
-                                copy_elements = cutlass.Int32(
-                                    self.cta_tile_shape_mnk[0]
-                                )
-                                if cutlass.const_expr(not self.m_cluster_aligned):
-                                    copy_elements = cutlass.Int32(
-                                        cutlass.min(
-                                            cutlass.Int64(self.cta_tile_shape_mnk[0]),
-                                            valid_elements,
-                                        )
-                                    )
-                                blk_reduce_bf16(
-                                    scatter_out,
-                                    sFinalize[(reduce_route, None)],
-                                    copy_elements * (self.c_dtype.width // 8),
-                                )
-
-                        cute.arch.cp_async_bulk_commit_group()
-                        cute.arch.cp_async_bulk_wait_group(0, read=True)
-                        self.epilog_sync_barrier.arrive_and_wait()
-                    elif cutlass.const_expr(not self.is_low_latency_tile) or (
-                        tma_distance_to_boundary >= (subtile_idx + 1) * self.epi_tile_n
-                    ):
-                        # Convert to C type
-                        acc_vec = tiled_copy_r2s.retile(tTR_rAcc).load()
-                        acc_vec = acc_vec.to(self.c_dtype)
-                        tRS_rC.store(acc_vec)
-                        num_prev_subtiles += 1
-                        c_buffer = num_prev_subtiles % self.num_c_stage
-                        # Store C to shared memory
-                        cute.copy(
-                            tiled_copy_r2s,
-                            tRS_rC,
-                            tRS_sC[(None, None, None, c_buffer)],
-                        )
-                        # Fence and barrier to make sure shared memory store is visible to TMA store
-                        cute.arch.fence_proxy(
-                            "async.shared",
-                            space="cta",
-                        )
-                        self.epilog_sync_barrier.arrive_and_wait()
-                        # TMA store C to global memory
-                        if warp_idx == self.epilog_warp_id[0]:
-                            cute.copy(
+                else:
+                    cta_v_size = cute.size(tiled_mma.thr_id.shape)
+                    base_mma_tile_m = (
+                        work_tile.cta_coord_m // cta_v_size
+                    ) * self.m_tiles_per_unit
+                    cta_v_rank = work_tile.cta_coord_m % cta_v_size
+                    base_acc_idx = acc_consumer_state.index * self.m_tiles_per_unit
+                    for unit_tile in cutlass.range_constexpr(self.m_tiles_per_unit):
+                        mma_tile_m = base_mma_tile_m + unit_tile
+                        cta_coord_m = mma_tile_m * cta_v_size + cta_v_rank
+                        num_prev_subtiles, acc_consumer_state = (
+                            self._store_non_gated_tile(
+                                mma_tile_m,
+                                cta_coord_m,
+                                base_acc_idx + unit_tile,
+                                work_tile,
+                                active_subtile_cnt,
+                                alpha_val,
+                                num_prev_subtiles,
+                                warp_idx,
+                                epi_tidx,
+                                tTR_tAcc_base,
+                                tiled_copy_t2r,
+                                tTR_rAcc,
+                                tTR_rC,
+                                tiled_copy_r2s,
+                                tRS_rC,
+                                tRS_sC,
                                 tma_atom_c,
-                                bSG_sC[(None, c_buffer)],
-                                bSG_gC[(None, subtile_idx)],
+                                bSG_sC,
+                                bSG_gC_partitioned,
+                                simt_atom,
+                                tTR_gC_partitioned,
+                                tensor_c,
+                                final_output,
+                                m_thr_offset,
+                                permuted_idx_to_expanded_idx,
+                                token_final_scales,
+                                sFinalize,
+                                sFinalizeScale,
+                                acc_pipeline,
+                                acc_consumer_state,
+                                c_pipeline,
+                                unit_tile == self.m_tiles_per_unit - 1,
                             )
-                            c_pipeline.producer_commit()
-                            c_pipeline.producer_acquire()
-                        self.epilog_sync_barrier.arrive_and_wait()
-                    else:
-                        # Convert to C type
-                        acc_vec = tTR_rAcc.load()
-                        acc_vec = acc_vec.to(self.c_dtype)
-                        tTR_rC.store(acc_vec)
-                        # Compute predicate for SIMT store
-                        tCpC = cute.make_rmem_tensor(
-                            cute.make_layout(tTR_rC.shape),
-                            cutlass.Boolean,
-                        )
-                        m_thr_slice = m_thr_offset[(None, None, None, subtile_idx)]
-                        for i in cutlass.range(cute.size(tCpC), unroll_full=True):
-                            tCpC[i] = (
-                                m_thr_slice[(i)][1] < work_tile.distance_to_boundary
-                            )
-                            if cutlass.const_expr(not self.m_cluster_aligned):
-                                tCpC[i] = (
-                                    m_thr_slice[(i)][0]
-                                    + work_tile.cta_coord_m
-                                    * self.cta_tile_shape_mnk_c[0]
-                                    < cute.size(tensor_c.shape[0])
-                                ) and tCpC[i]
-                        # Store C to global memory
-                        cute.copy(
-                            simt_atom,
-                            cute.flatten(tTR_rC),
-                            cute.flatten(tTR_gC[(None, None, None, subtile_idx)]),
-                            pred=cute.flatten(tCpC),
                         )
                 if cutlass.const_expr(self.enable_iket):
                     _iket.range_pop()
@@ -3133,21 +3244,33 @@ class Sm100W4A16GroupedGemmKernel:
             ),
             4,
         )
+        probe_stages = max(1, (32 + cta_tile_shape_mnk[1] - 1) // cta_tile_shape_mnk[1])
+        tile_acc_cols = (
+            utils.get_num_tmem_alloc_cols(
+                tiled_mma.make_fragment_C(cute.append(acc_shape, probe_stages)),
+                False,
+            )
+            // probe_stages
+        )
+        unit_acc_cols = (
+            cute.round_up(self.m_tiles_per_unit * tile_acc_cols, 4)
+            if self.m_tiles_per_unit > 1
+            else num_tmem_acc_col_per_stage
+        )
         if transform_a_source == tcgen05.OperandSource.TMEM:
-            if num_tmem_acc_col_per_stage < 256:
-                if self.short_k_acc and num_tmem_acc_col_per_stage <= 32:
+            if unit_acc_cols < 256:
+                if self.short_k_acc and unit_acc_cols <= 64:
                     # Short-K GEMM2 (<=2 K stages) outruns its epilogue on
                     # small decode tiles. Repurpose TMEM columns left unused
                     # after retaining the full decoded-weight ring.
                     base_trans = (
-                        sm100_tmem_columns
-                        - cute.round_up(2 * num_tmem_acc_col_per_stage, 4)
+                        sm100_tmem_columns - cute.round_up(2 * unit_acc_cols, 4)
                     ) // num_tmem_cols_a_per_stage
                     free_acc_cols = (
                         sm100_tmem_columns - base_trans * num_tmem_cols_a_per_stage
                     )
                     accumulator_stage_count = min(
-                        8, max(2, free_acc_cols // num_tmem_acc_col_per_stage)
+                        8, max(2, free_acc_cols // unit_acc_cols)
                     )
                 else:
                     accumulator_stage_count = 2
@@ -3200,9 +3323,7 @@ class Sm100W4A16GroupedGemmKernel:
         )
 
         # Compute transform stages if A is in TMEM
-        num_tmem_acc_cols = cute.round_up(
-            accumulator_stage_count * num_tmem_acc_col_per_stage, 4
-        )
+        num_tmem_acc_cols = cute.round_up(accumulator_stage_count * unit_acc_cols, 4)
 
         transform2mma_stage_count_a_source_tmem_potential = (
             (sm100_tmem_columns - num_tmem_acc_cols) // num_tmem_cols_a_per_stage
