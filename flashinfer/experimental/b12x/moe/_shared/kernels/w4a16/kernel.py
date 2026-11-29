@@ -2468,8 +2468,11 @@ class W4A16GemmKernel:
     @cute.jit
     def _activation_smem_permuted_offset(self, i: Int32) -> Int32:
         row = i // Int32(self.a_gl_rd_delta_o)
+        # The XOR swizzle must stay inside one activation row. A tile_k=32
+        # row holds only four int4s.
+        swizzle_mask = min(7, self.a_gl_rd_delta_o - 1)
         return Int32(self.a_gl_rd_delta_o) * row + (
-            (i - row * Int32(self.a_gl_rd_delta_o)) ^ (row & Int32(7))
+            (i - row * Int32(self.a_gl_rd_delta_o)) ^ (row & Int32(swizzle_mask))
         )
 
     @cute.jit
