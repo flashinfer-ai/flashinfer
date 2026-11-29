@@ -771,12 +771,14 @@ def prepare(
         )
     if not 0 <= mask_token < vocab:
         raise ValueError(f"mask_token must be in [0, vocab), got {mask_token}")
+    dspec, bspec = draft_spec(vocab, capacity), base_spec(vocab, capacity)
+    cspec, wspec = codebook_spec(), workspace_spec(n_tree, sm, target)
     groups = (
-        (draft, draft_spec(vocab, capacity), "draft"),
-        (base, base_spec(vocab, capacity), "base"),
-        (codebooks, codebook_spec(), "codebooks"),
+        (draft, dspec, "draft"),
+        (base, bspec, "base"),
+        (codebooks, cspec, "codebooks"),
         (state, state_spec(capacity), "state"),
-        (workspace, workspace_spec(n_tree, sm, target), "workspace"),
+        (workspace, wspec, "workspace"),
     )
     for where in (None, device):
         for tensors, spec, what in groups:
@@ -786,25 +788,27 @@ def prepare(
     bar = ws["bar"]
     g = grids(sm)
 
+    # Only the checked tensors are bound: the other keys of a mapping that
+    # holds more than its specification are ignored.
     def scope(prefix: str) -> dict[str, torch.Tensor]:
         return {
-            name[len(prefix) :]: t for name, t in ws.items() if name.startswith(prefix)
+            name[len(prefix) :]: ws[name] for name in wspec if name.startswith(prefix)
         }
 
     dw, vw, tree = scope("draft."), scope("verify."), scope("tree.")
     draft_values = {
-        **draft, **dw, **{k: state[k] for k in ("tap_hidden", "accepted_count", "base_len", "anchor_token", "draft_kv")},
+        **{k: draft[k] for k in dspec}, **dw, **{k: state[k] for k in ("tap_hidden", "accepted_count", "base_len", "anchor_token", "draft_kv")},
         "bar": bar[:draft_bar], "C": capacity, "vocab": vocab, "mask_token": mask_token,
         "logit_mult": logit_mult, "logit_softcap": logit_softcap,
     }  # fmt: skip
     build_values = {
         "support_ids": dw["support_ids"], "unary_values": dw["unary_values"],
         "selector_z": dw["z16"][:PROPOSAL_ROWS], "anchor_token": state["anchor_token"],
-        "base_len": state["base_len"], **codebooks, "n_tree": n_tree, **tree,
+        "base_len": state["base_len"], **{k: codebooks[k] for k in cspec}, "n_tree": n_tree, **tree,
         "cand_token": None, "cand_logp": None, "cand_state": None,
     }  # fmt: skip
     verify_values = {
-        **base, **vw, **tree, **{k: state[k] for k in ("conv_state", "gdn_state", "kv_cache", "base_len")},
+        **{k: base[k] for k in bspec}, **vw, **tree, **{k: state[k] for k in ("conv_state", "gdn_state", "kv_cache", "base_len")},
         "bar": bar[draft_bar:], "vocab": vocab, "C": capacity,
     }  # fmt: skip
     accept_values = {

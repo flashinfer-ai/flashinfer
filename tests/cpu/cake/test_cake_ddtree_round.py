@@ -486,6 +486,58 @@ def test_prepare_passes_the_binding_dtypes(monkeypatch, target, n_tree):
         assert launch.args[len(host._PARAMS[stage]) :] == host.grids(48)[stage]
 
 
+@pytest.mark.parametrize("target", TARGETS)
+def test_prepare_binds_only_the_specified_tensors(monkeypatch, target):
+    """Mappings that hold more than their specification are accepted, and only
+    the specified tensors are bound: extra keys that spell another group's
+    tensor (a workspace ``draft.embedding``, a codebook ``base_len``) change no
+    launch argument."""
+    monkeypatch.setattr(
+        host.torch.cuda, "get_device_capability", lambda _i: CAPABILITY[target]
+    )
+    monkeypatch.setattr(host, "_sm_count", lambda _i: 48)
+    monkeypatch.setattr(host, "_index", lambda _d: 0)
+    monkeypatch.setattr(host, "_entry", lambda program, target: None)
+    check = host._check
+
+    def shapes_only(tensors, spec, what, device):
+        # The meta tensors are on no CUDA device: the shape pass only.
+        if device is None:
+            check(tensors, spec, what, None)
+
+    monkeypatch.setattr(host, "_check", shapes_only)
+    capacity, vocab = 9216, 248320
+    draft = _meta(host.draft_spec(vocab, capacity))
+    base = _meta(host.base_spec(vocab, capacity))
+    books = _meta(host.codebook_spec())
+    state = _meta(host.state_spec(capacity))
+    ws = _meta(host.workspace_spec(32, 48, target))
+    specified = {
+        id(t) for group in (draft, base, books, state, ws) for t in group.values()
+    }
+    ws_extras = ("draft.embedding", "draft.lm_W", "verify.embedding", "verify.lm_W")
+    ws_extras += ("tree.lm_W", "tree.support_ids", "verify.base_len")
+    extras = []
+    for group, keys in (
+        (draft, ("unused", "anchor_token")),
+        (base, ("node_token", "bar")),
+        (books, ("base_len", "anchor_token")),
+        (ws, ws_extras),
+    ):
+        for key in keys:
+            group[key] = torch.empty((4,), dtype=torch.float64, device="meta")
+            extras.append(id(group[key]))
+    rnd = host.prepare(
+        draft, base, books, state, ws, n_tree=32, vocab=vocab, mask_token=248070
+    )
+    for stage, launch in rnd._launches.items():
+        for name, value in zip(host._PARAMS[stage], launch.args, strict=False):
+            if isinstance(value, torch.Tensor):
+                root = value if value._base is None else value._base
+                assert id(root) not in extras, (stage, name)
+                assert id(root) in specified, (stage, name)
+
+
 # --- AOT registration -----------------------------------------------------------
 
 
