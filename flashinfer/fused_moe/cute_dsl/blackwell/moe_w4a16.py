@@ -4,6 +4,7 @@
 """SM100 NVFP4-weight, BF16-activation fused MoE launcher."""
 
 from dataclasses import dataclass
+import threading
 from typing import Dict, Optional, Tuple
 
 import cutlass
@@ -54,23 +55,92 @@ class _W4A16Workspace:
 
 
 _kernel_cache: Dict[Tuple, object] = {}
-_SCHED_COUNTER_RING_SIZE = 256
-_sched_counter_rings: Dict[int, torch.Tensor] = {}
-_sched_counter_slots: Dict[int, int] = {}
+_sched_counters_by_stream: Dict[Tuple[int, int, int], torch.Tensor] = {}
 
 
-def _next_sched_counter(device: torch.device) -> torch.Tensor:
-    """Return the next zero-initialized 2-int32 self-resetting scheduler counter."""
+def _is_stream_capturing(device: torch.device) -> bool:
+    if not torch.cuda.is_available():
+        return False
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    ring = _sched_counter_rings.get(dev_idx)
-    if ring is None:
-        ring = torch.zeros(
-            (_SCHED_COUNTER_RING_SIZE, 2), dtype=torch.int32, device=device
-        )
-        _sched_counter_rings[dev_idx] = ring
-    slot = _sched_counter_slots.get(dev_idx, 0)
-    _sched_counter_slots[dev_idx] = (slot + 1) % _SCHED_COUNTER_RING_SIZE
-    return ring[slot]
+    if dev_idx == torch.cuda.current_device():
+        return torch.cuda.is_current_stream_capturing()
+    with torch.cuda.device(dev_idx):
+        return torch.cuda.is_current_stream_capturing()
+
+
+def _get_sched_counter(device: torch.device) -> torch.Tensor:
+    """Return a zero-initialized 2-int32 self-resetting scheduler counter.
+
+    During CUDA Graph capture, allocate graph-owned counter storage from the
+    capturing pool and zero-initialize it on the capturing stream so each graph
+    owns exclusive storage across replays. Outside capture, keep one
+    self-resetting counter per CUDA stream so first-use zero-initialization is
+    ordered on the owning stream and concurrent streams never share a counter.
+    """
+    if _is_stream_capturing(device):
+        return torch.zeros((2,), dtype=torch.int32, device=device)
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream_id = torch.cuda.current_stream(device).cuda_stream
+    # CU_STREAM_PER_THREAD (0x2) resolves to distinct per-thread streams.
+    thread_key = threading.get_ident() if stream_id == 2 else 0
+    key = (dev_idx, stream_id, thread_key)
+    counter = _sched_counters_by_stream.get(key)
+    if counter is None:
+        counter = torch.zeros((2,), dtype=torch.int32, device=device)
+        _sched_counters_by_stream[key] = counter
+    return counter
+
+
+def _should_use_dynamic_counter(
+    *,
+    m: int,
+    n: int,
+    k: int,
+    num_tokens: int,
+    activation_type: Optional[ActivationType],
+    gather_input: bool,
+    gather_top_k: int,
+    num_experts: Optional[int],
+    num_local_experts: int,
+    tactic: W4A16GemmTactic,
+    max_active_clusters: int,
+) -> bool:
+    """Select exact-bound dynamic counter scheduling for high-EP GEMM1."""
+    mma_tiler_mnk, cluster_shape_mn, raster_along_m = tactic
+    mma_tiler_m, route_tile, mma_tiler_k = mma_tiler_mnk
+    cta_group_size = 2 if mma_tiler_m == 256 else 1
+    cta_tile_m = mma_tiler_m // cta_group_size
+    num_ctas_m = (m + cta_tile_m - 1) // cta_tile_m
+    num_ctas_n = (n + route_tile - 1) // route_tile
+    num_m_clusters = (num_ctas_m + cluster_shape_mn[0] - 1) // cluster_shape_mn[0]
+    num_problem_clusters = num_m_clusters * (
+        (num_ctas_n + cluster_shape_mn[1] - 1) // cluster_shape_mn[1]
+    )
+    if not (
+        activation_type is not None
+        and gather_input
+        and raster_along_m
+        and cluster_shape_mn[1] == 1
+        and num_experts is not None
+        and num_local_experts < num_experts
+        and num_problem_clusters > max_active_clusters
+    ):
+        return False
+    # In EP mode, host-sized route buffers hold the worst-case upper bound across
+    # all ranks. When the expected empty-tile padding is large relative to K-loop
+    # depth, hardware CLC wastes cycles draining padded route tiles before any
+    # CTA can exit. Switch to an exact-bound dynamic counter capped at runtime
+    # num_non_exiting_tiles instead.
+    expected_local_slots = (num_tokens * gather_top_k * num_local_experts) // max(
+        num_experts, 1
+    )
+    expected_active_n = min(
+        num_ctas_n,
+        (expected_local_slots + route_tile - 1) // route_tile + num_local_experts,
+    )
+    empty_clc_clusters = num_m_clusters * max(0, num_ctas_n - expected_active_n)
+    k_tiles = (k + mma_tiler_k - 1) // mma_tiler_k
+    return empty_clc_clusters >= 2000 and empty_clc_clusters >= 160 * k_tiles
 
 
 def _get_workspace(
@@ -279,41 +349,26 @@ def _run_grouped_gemm(
     num_problem_clusters = num_m_clusters * (
         (num_ctas_n + cluster_shape_mn[1] - 1) // cluster_shape_mn[1]
     )
-    # In EP mode, host-sized route buffers hold the worst-case upper bound across
-    # all ranks. When the expected empty-tile padding is large relative to K-loop
-    # depth, hardware CLC wastes cycles draining padded route tiles before any
-    # CTA can exit. Switch to an exact-bound dynamic counter capped at runtime
-    # num_non_exiting_tiles instead.
-    use_dynamic_counter = False
-    if (
-        activation_type is not None
-        and gather_input
-        and raster_along_m
-        and cluster_shape_mn[1] == 1
-        and num_experts is not None
-        and num_local_experts < num_experts
-        and num_problem_clusters > max_active_clusters
-    ):
-        num_tok = int(activations.size(0))
-        expected_local_slots = (num_tok * gather_top_k * num_local_experts) // max(
-            num_experts, 1
-        )
-        expected_active_n = min(
-            num_ctas_n,
-            (expected_local_slots + route_tile - 1) // route_tile + num_local_experts,
-        )
-        empty_clc_clusters = num_m_clusters * max(0, num_ctas_n - expected_active_n)
-        k_tiles = (k + mma_tiler_k - 1) // mma_tiler_k
-        use_dynamic_counter = (
-            empty_clc_clusters >= 2000 and empty_clc_clusters >= 160 * k_tiles
-        )
+    use_dynamic_counter = _should_use_dynamic_counter(
+        m=m,
+        n=n,
+        k=k,
+        num_tokens=int(activations.size(0)),
+        activation_type=activation_type,
+        gather_input=gather_input,
+        gather_top_k=gather_top_k,
+        num_experts=num_experts,
+        num_local_experts=num_local_experts,
+        tactic=tactic,
+        max_active_clusters=max_active_clusters,
+    )
     use_clc_scheduler = (
         not use_dynamic_counter
         and activation_type is not None
         and num_problem_clusters > max_active_clusters
     )
     if use_dynamic_counter and sched_counter is None:
-        sched_counter = _next_sched_counter(weight.device)
+        sched_counter = _get_sched_counter(weight.device)
     weight_ptr = make_ptr(
         cutlass.Float4E2M1FN,
         weight.data_ptr(),
@@ -512,6 +567,26 @@ def launch_w4a16_moe(
         intermediate_size,
         route_tile,
     )
+    gemm1_cluster_shape = gemm1_tactic[1]
+    gemm1_sched_counter = (
+        _get_sched_counter(x.device)
+        if _should_use_dynamic_counter(
+            m=int(w1_weight.size(1)),
+            n=int(workspace.intermediate.size(0)),
+            k=int(w1_weight.size(2)) * 2,
+            num_tokens=int(x.size(0)),
+            activation_type=activation_type,
+            gather_input=True,
+            gather_top_k=top_k,
+            num_experts=num_experts,
+            num_local_experts=num_local_experts,
+            tactic=gemm1_tactic,
+            max_active_clusters=get_max_active_clusters(
+                gemm1_cluster_shape[0] * gemm1_cluster_shape[1]
+            ),
+        )
+        else None
+    )
 
     (
         tile_idx_to_expert_idx,
@@ -558,6 +633,7 @@ def launch_w4a16_moe(
         gather_input=True,
         gather_top_k=top_k,
         num_experts=num_experts,
+        sched_counter=gemm1_sched_counter,
     )
     gemm2_output = moe_output if use_fused_finalize else hidden_workspace
     if use_fused_finalize:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -184,7 +185,19 @@ class Bf16Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBacken
             batch_invariant=config.batch_invariant,
         )
         workspace._epilogue_default_ones = torch.ones_like(workspace.fc1_alpha)
-        workspace._epilogue_scalar_values = {}
+        workspace._epilogue_scalar_buffers = {
+            (1.0, 1.0): workspace._epilogue_default_ones
+        }
+        for name in ("fc1_alpha", "fc2_alpha", "fc1_norm_const"):
+            value = getattr(config, name)
+            if isinstance(value, (int, float)):
+                scalar_value = float(value)
+                if math.isfinite(scalar_value):
+                    key = (scalar_value, math.copysign(1.0, scalar_value))
+                    if key not in workspace._epilogue_scalar_buffers:
+                        workspace._epilogue_scalar_buffers[key] = torch.full_like(
+                            workspace.fc1_alpha, scalar_value
+                        )
         if config.finalize_mode is FinalizeMode.NONE:
             workspace._unfinalized_route_map = torch.arange(
                 fleet_params.max_tokens_per_rank * config.top_k,
@@ -348,15 +361,35 @@ class Bf16Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBacken
                 # via _use_fc1_norm_const=False) to avoid a per-forward copy launch.
                 setattr(workspace, f"_live_{name}", workspace._epilogue_default_ones)
             elif isinstance(source, (int, float)):
-                destination = getattr(workspace, name)
                 scalar_value = float(source)
-                if (
-                    torch.cuda.is_current_stream_capturing()
-                    or workspace._epilogue_scalar_values.get(name) != scalar_value
+                scalar_buffers = getattr(workspace, "_epilogue_scalar_buffers", None)
+                key = (
+                    (scalar_value, math.copysign(1.0, scalar_value))
+                    if math.isfinite(scalar_value)
+                    else None
+                )
+                cached = (
+                    scalar_buffers.get(key)
+                    if scalar_buffers is not None and key is not None
+                    else None
+                )
+                if cached is not None:
+                    # Bind an immutable scalar buffer so fallback copies into
+                    # getattr(workspace, name) (including graph replays) cannot
+                    # overwrite it.
+                    setattr(workspace, f"_live_{name}", cached)
+                elif (
+                    torch.cuda.is_available()
+                    and torch.cuda.is_current_stream_capturing()
                 ):
+                    destination = getattr(workspace, name)
                     destination.fill_(scalar_value)
-                    workspace._epilogue_scalar_values[name] = scalar_value
-                setattr(workspace, f"_live_{name}", destination)
+                    setattr(workspace, f"_live_{name}", destination)
+                else:
+                    buffer = torch.full_like(getattr(workspace, name), scalar_value)
+                    if scalar_buffers is not None and key is not None:
+                        scalar_buffers[key] = buffer
+                    setattr(workspace, f"_live_{name}", buffer)
             elif (
                 source.is_cuda
                 and source.is_contiguous()
@@ -367,7 +400,6 @@ class Bf16Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBacken
                 setattr(workspace, f"_live_{name}", source)
             else:
                 destination = getattr(workspace, name)
-                workspace._epilogue_scalar_values[name] = None
                 destinations.append(destination)
                 epilogue_sources.append(source)
                 setattr(workspace, f"_live_{name}", destination)

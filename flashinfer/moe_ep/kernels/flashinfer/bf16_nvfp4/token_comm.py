@@ -11,89 +11,17 @@ import cutlass.cute as cute
 from cutlass import Int32, Int64, Uint32
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.cutlass_dsl import dsl_user_op
 
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
     GpuReleaseFlagBatchTracker,
     TokenInPullTokenBackPush,
     TokenSrcMetadata,
+    fns_b32,
+    red_add_release_gpu_u64_raw,
+    tma_load_1d_raw,
+    tma_store_1d,
 )
-
-_TMA_CACHE_HINT_EVICT_NORMAL = 0x1000000000000000
-_TMA_CACHE_HINT_EVICT_FIRST = 0x12F0000000000000
-
-
-@dsl_user_op
-def _tma_load_1d_raw(
-    dst_smem, src_gmem_addr: Int64, mbar_smem, num_bytes, *, loc=None, ip=None
-):
-    llvm.inline_asm(
-        None,
-        [
-            dst_smem.toint(loc=loc, ip=ip).ir_value(),
-            src_gmem_addr.ir_value(),
-            num_bytes.ir_value(),
-            mbar_smem.toint(loc=loc, ip=ip).ir_value(),
-            Int64(_TMA_CACHE_HINT_EVICT_FIRST).ir_value(),
-        ],
-        "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
-        "[$0], [$1], $2, [$3], $4;",
-        "r,l,r,r,l",
-        has_side_effects=True,
-        asm_dialect=0,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _tma_store_1d(dst_gmem, src_smem, num_bytes, *, loc=None, ip=None):
-    llvm.inline_asm(
-        None,
-        [
-            dst_gmem.toint(loc=loc, ip=ip).ir_value(),
-            src_smem.toint(loc=loc, ip=ip).ir_value(),
-            num_bytes.ir_value(),
-            Int64(_TMA_CACHE_HINT_EVICT_NORMAL).ir_value(),
-        ],
-        "cp.async.bulk.global.shared::cta.bulk_group.L2::cache_hint "
-        "[$0], [$1], $2, $3;",
-        "l,r,r,l",
-        has_side_effects=True,
-        asm_dialect=0,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _fns_b32(mask: Int32, base: Int32, n: Int32, *, loc=None, ip=None) -> Int32:
-    return Int32(
-        llvm.inline_asm(
-            T.i32(),
-            [mask.ir_value(), base.ir_value(), n.ir_value()],
-            "fns.b32 $0, $1, $2, $3;",
-            "=r,r,r,r",
-            has_side_effects=False,
-            asm_dialect=0,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _red_add_release_gpu_u64_raw(addr: Int64, val: Int64, *, loc=None, ip=None) -> None:
-    llvm.inline_asm(
-        None,
-        [addr.ir_value(), val.ir_value()],
-        "red.release.gpu.global.add.u64 [$0], $1;",
-        "l,l",
-        has_side_effects=True,
-        asm_dialect=0,
-        loc=loc,
-        ip=ip,
-    )
 
 
 @dsl_user_op
@@ -300,7 +228,7 @@ class W4A16TokenComm(TokenInPullTokenBackPush):
                             num_round_tokens = length * num_active_ranks
                             if slot_idx < num_round_tokens:
                                 slot_idx_in_round = slot_idx % num_active_ranks
-                                current_rank_in_expert_idx = _fns_b32(
+                                current_rank_in_expert_idx = fns_b32(
                                     Int32(mask),
                                     Int32(0),
                                     slot_idx_in_round + Int32(1),
@@ -380,7 +308,7 @@ class W4A16TokenComm(TokenInPullTokenBackPush):
                 # pulls and issue load -> wait -> store -> drain in one elected
                 # sequence before warp-level arrival publication.
                 with cute.arch.elect_one():
-                    _tma_load_1d_raw(
+                    tma_load_1d_raw(
                         pull_buffer_warp_ptr,
                         data_src_addr,
                         pull_mbar_ptr + warp_idx,
@@ -390,7 +318,7 @@ class W4A16TokenComm(TokenInPullTokenBackPush):
                         pull_mbar_ptr + warp_idx, Int32(self.hidden_bytes)
                     )
                     cute.arch.mbarrier_wait(pull_mbar_ptr + warp_idx, phase_bit)
-                    _tma_store_1d(
+                    tma_store_1d(
                         fc1_input_token_buffer.iterator
                         + (Int64(pool_token_idx) * Int64(self.hidden_bytes)),
                         pull_buffer_warp_ptr,
@@ -411,7 +339,7 @@ class W4A16TokenComm(TokenInPullTokenBackPush):
                 if cutlass.const_expr(self.dedup_dispatch):
                     packed_entry = (Int64(1) << Int64(63)) | Int64(pool_token_idx)
                     if (publish_carrier == Int32(1)) and (lane_idx == Int32(0)):
-                        _red_add_release_gpu_u64_raw(tbl_addr_i64, packed_entry)
+                        red_add_release_gpu_u64_raw(tbl_addr_i64, packed_entry)
 
                 task_tile_idx = expert_task_tile_offset + (
                     token_idx_in_expert // Int32(self.cluster_tile_tokens)
