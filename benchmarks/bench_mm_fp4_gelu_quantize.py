@@ -6,12 +6,19 @@ Usage:
 The fixed split path uses the same 128x128x128 cooperative CUTLASS tile and
 static scheduler as the fused kernel. The other split paths autotune the
 public mm_fp4 backends. FC2 is identical across paths.
+
+Pass --output-json to save the raw millisecond samples and run metadata.
 """
 
 import argparse
 import functools
+from importlib.metadata import version
+import json
 import os
+from pathlib import Path
 import random
+import subprocess
+import sys
 import warnings
 
 import numpy as np
@@ -20,6 +27,7 @@ import torch.nn.functional as F
 
 import flashinfer
 from flashinfer.gemm.gemm_base import get_gemm_sm120_module_cutlass_fp4
+from flashinfer.jit.cpp_ext import get_cuda_version
 from flashinfer.testing import bench_gpu_time
 from flashinfer.utils import SINGLE_KERNEL_TMP_SIZE, is_sm12x_supported
 
@@ -93,6 +101,77 @@ def _make_calls(m, n, k, backends):
     return pipelines
 
 
+def _command_output(*command):
+    try:
+        return subprocess.check_output(
+            command, text=True, stderr=subprocess.DEVNULL, timeout=10
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _run_metadata():
+    git = ("git", "-C", str(Path(__file__).resolve().parents[1]))
+    git_status = _command_output(*git, "status", "--porcelain")
+    device_index = torch.cuda.current_device()
+    gpu = torch.cuda.get_device_properties(device_index)
+    # CUDA device ordinals can differ from nvidia-smi indices.
+    uuid = str(gpu.uuid)
+    if not uuid.startswith(("GPU-", "MIG-")):
+        uuid = f"GPU-{uuid}"
+    mode_fields = (
+        "driver_version",
+        "compute_mode",
+        "pstate",
+        "clocks.sm",
+        "clocks.mem",
+        "power.limit",
+    )
+    mode = _command_output(
+        "nvidia-smi",
+        f"--id={uuid}",
+        f"--query-gpu={','.join(mode_fields)}",
+        "--format=csv,noheader,nounits",
+    )
+    return {
+        "schema_version": 1,
+        "command": sys.orig_argv,
+        "source": {
+            "git_commit": _command_output(*git, "rev-parse", "HEAD"),
+            "git_dirty": None if git_status is None else bool(git_status),
+            "flashinfer_version": flashinfer.__version__,
+            "flashinfer_build_commit": flashinfer.__git_commit__,
+            "torch_version": str(torch.__version__),
+            "torch_cuda_version": torch.version.cuda,
+            "jit_cuda_version": str(get_cuda_version()),
+            "cupti_python_version": version("cupti-python"),
+        },
+        "accelerator": {
+            "name": gpu.name,
+            "compute_capability": [gpu.major, gpu.minor],
+            "sm_count": gpu.multi_processor_count,
+            "device_index": device_index,
+            "mode_at_start": dict(
+                zip(
+                    mode_fields,
+                    (value.strip() for value in mode.split(",")),
+                    strict=True,
+                )
+            )
+            if mode
+            else None,
+        },
+        "correctness_validation": {
+            "status": "not_run",
+            "test_suite": "tests/gemm/test_mm_fp4_gelu_quantize.py",
+        },
+        "comparison_ratios": {
+            "speedup": "split_p50_ms / fused_p50_ms",
+            "latency_reduction_pct": "100 * (1 - fused_p50_ms / split_p50_ms)",
+        },
+    }
+
+
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -106,6 +185,11 @@ def main():
         nargs="+",
         default=["auto", "cutlass", "b12x", "cute-dsl", "cudnn"],
     )
+    parser.add_argument(
+        "--output-json",
+        type=Path,
+        help="Save raw timings and run metadata to this file.",
+    )
     args = parser.parse_args()
     if not torch.cuda.is_available() or not is_sm12x_supported(torch.device("cuda")):
         parser.error("an SM120 or SM121 GPU is required")
@@ -113,6 +197,19 @@ def main():
     warnings.filterwarnings(
         "error", message=r".*Falling back to CUDA events for benchmarking"
     )
+    timing = {
+        "enable_cupti": True,
+        "use_cuda_graph": True,
+        "cold_l2_cache": True,
+        "dry_run_iters": 5,
+        "repeat_iters": args.repetitions,
+    }
+    report = None
+    if args.output_json is not None:
+        report = _run_metadata()
+        report["timing"] = {**timing, "passes": args.passes}
+        report["results"] = []
+
     rng = random.Random(42)
     print(f"{torch.cuda.get_device_name()}, PyTorch {torch.__version__}")
     print(
@@ -127,21 +224,23 @@ def main():
             keys = list(calls)
             rng.shuffle(keys)
             for key in keys:
-                ms = bench_gpu_time(
-                    calls[key],
-                    enable_cupti=True,
-                    use_cuda_graph=True,
-                    cold_l2_cache=True,
-                    dry_run_iters=5,
-                    repeat_iters=args.repetitions,
-                )
-                samples[key].extend(ms)
+                samples[key].extend(bench_gpu_time(calls[key], **timing))
         for key, ms in samples.items():
             p50, p95 = np.percentile(ms, [50, 95]) * 1000
             print(
                 f"| {m} | {args.n} | {args.k} | {key} | {p50:.2f} | {p95:.2f} |",
                 flush=True,
             )
+        if report is not None:
+            report["results"].append(
+                {"m": m, "n": args.n, "k": args.k, "samples_ms": samples}
+            )
+
+    if report is not None:
+        args.output_json.parent.mkdir(parents=True, exist_ok=True)
+        args.output_json.write_text(
+            json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+        )
 
 
 if __name__ == "__main__":
