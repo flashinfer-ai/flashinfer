@@ -3,7 +3,6 @@
 #pragma once
 
 #include "../kernels/dsv41_bf16/decode.cuh"
-#include "../kernels/dsv41_fp8/decode_schedule.cuh"
 #include "../kernels/fp8_decode/decode.cuh"
 #include "attention_params.cuh"
 #include "attention_plan.h"
@@ -22,10 +21,8 @@ cudaError_t launch_decode(const AttentionParams& p, const ExecutionPlan& plan,
   const int block_threads = plan.block_threads;
   auto kernel = [&]() {
     if constexpr (is_dsv41(MT)) {
-      return p.mega.output
-                 ? sparse_mla_decode_dsv4_kernel<MT, NUM_HEADS, Dsv41MixedCacheDecodeSchedule<MT>,
-                                                 true>
-                 : sparse_mla_decode_dsv4_kernel<MT, NUM_HEADS, Dsv41MixedCacheDecodeSchedule<MT>>;
+      return plan.metadata.extra_fp4 ? sparse_mla_decode_dsv41_bf16_kernel<NUM_HEADS, true, MT>
+                                     : sparse_mla_decode_dsv41_bf16_kernel<NUM_HEADS, false, MT>;
     } else if constexpr (MT == ModelType::DSV4) {
       return p.mega.output
                  ? sparse_mla_decode_dsv4_kernel<MT, NUM_HEADS, Fp8DecodeGatherSchedule, true>
@@ -42,19 +39,8 @@ cudaError_t launch_decode(const AttentionParams& p, const ExecutionPlan& plan,
     extra_stride = plan.metadata.extra_row_stride_bytes;
   }
   if constexpr (is_dsv41(MT)) {
-    if (plan.implementation == Implementation::MixedCache) {
-      kernel =
-          p.mega.output
-              ? sparse_mla_decode_dsv4_kernel<MT, NUM_HEADS, Dsv41MixedCacheDecodeSchedule<MT>,
-                                              true>
-              : sparse_mla_decode_dsv4_kernel<MT, NUM_HEADS, Dsv41MixedCacheDecodeSchedule<MT>>;
-      cudaError_t result = validate_mixed_smem(kernel, smem_bytes);
-      if (result != cudaSuccess) return result;
-    }
-    if (plan.implementation == Implementation::FullBF16) {
-      kernel = plan.metadata.extra_fp4 ? sparse_mla_decode_dsv41_bf16_kernel<NUM_HEADS, true, MT>
-                                       : sparse_mla_decode_dsv41_bf16_kernel<NUM_HEADS, false, MT>;
-    }
+    // Ordinary and MixedCache FP8 DSV4_1 decode route through CuTe (decode_dispatch.cu).
+    if (plan.implementation != Implementation::FullBF16) return cudaErrorInvalidValue;
   }
   cudaError_t result =
       cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
