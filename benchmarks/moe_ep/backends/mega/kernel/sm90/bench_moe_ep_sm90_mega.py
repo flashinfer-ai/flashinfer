@@ -14,9 +14,9 @@ reference files.
 Geometry defaults (the drop's DSV4 P03 case; all are CLI flags):
 tokens/rank sweep 8..32768 (powers of two), topk=6, 384 total experts
 (EP4 -> 96 local), hidden=7168, intermediate=3072 (FI post-SwiGLU convention;
-the drop's ``INTERMEDIATE_GATEUP=6144`` is 2x), gate_up_clamp=10.0,
-kind=fp8_e4m3, 1xacc, load_balance_mode=atomic_counter and
-token-back=reuse_dispatch_warps (both the drop's P03 perf-run settings),
+the drop's ``INTERMEDIATE_GATEUP=6144`` is 2x), gate_up_clamp off,
+kind=fp8_e4m3, 1xacc, load_balance_mode=static (the provider default),
+token-back=reuse_dispatch_warps (the drop's P03 perf-run setting),
 warmup=3, iters=20, tile K=128.
 
 Default tiles per layout (== the shim's per-layout defaults):
@@ -327,7 +327,13 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=3072,
         help="post-SwiGLU (downproj) width; gate+up is 2x (drop's 6144)",
     )
-    p.add_argument("--gate-up-clamp", type=float, default=10.0)
+    p.add_argument(
+        "--gate-up-clamp",
+        type=float,
+        default=None,
+        help="SwiGLU gate/up clamp (e.g. 10.0 for DeepSeek-V4); off by default "
+        "like the provider API and the kernel repo's runner",
+    )
     p.add_argument("--kind", choices=["fp8_e4m3", "fp8_e5m2"], default="fp8_e4m3")
     p.add_argument(
         "--fp8-accum-mode",
@@ -337,8 +343,9 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--load-balance-mode",
         choices=["static", "atomic_counter"],
-        default="atomic_counter",
-        help="atomic_counter matches the drop's perf-run setting",
+        default="static",
+        help="static matches the provider API default and the kernel repo's "
+        "runner; atomic_counter can rank tile geometries differently",
     )
     p.add_argument(
         "--mxfp4-fc2-tail-n8",

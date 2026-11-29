@@ -241,16 +241,9 @@ def select_bf16_forward_geometry(workload: HopperMoeWorkload) -> HopperForwardGe
             and (mu == 64 or h * i < 1 << 23)):
         return _forward_geometry(False, 64, 128, 64, (2, 1),
                                  pingpong=True, tail=True)
-    if (workload.world_size == 4 and 2048 < h < 4096 and i <= 1024
-            and 32 <= mu < 64):
-        # Narrow rows at moderate density on four ranks (Qwen3.8 Flash Next
-        # 512 tokens): one swap N64 FC1 group. Native N256 is 3% ahead on
-        # H200 but 3-8% behind on H100.
-        return _forward_geometry(True, 128, 64, 64, group=1 << 20)
     if h * i >= 1 << 23 or (h > 2048 and mu > 64):
         if mu <= 48:
-            # One FC1 group (DeepSeek-V4 Pro EP4 512 tokens: 1.6% on H200).
-            return _forward_geometry(True, 128, 64, 64, group=1 << 20)
+            return _forward_geometry(True, 128, 64, 64)
         return _forward_geometry(True, 128, 128, 64, (1, 2),
                                  pingpong=True, tail=True,
                                  group=132 if mu >= 512 else 264)

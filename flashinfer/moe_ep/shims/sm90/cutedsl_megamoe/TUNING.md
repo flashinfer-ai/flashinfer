@@ -313,9 +313,9 @@ overrides are described in the field entries below.
   `kMinCandidateBlockM = 8` only sizes pool padding.
   Ping-pong needs one physical warpgroup per task tile: N=128 non-swap,
   M=128 swap-AB (per_tensor only, see `fp8_scale_mode`).
-- `load_balance_mode` — `"static"` (default, used by the correctness
-  tests) or `"atomic_counter"` (the drop's perf-sweep setting; used by the
-  benchmark for reference parity).
+- `load_balance_mode` — `"static"` (default; also the benchmarks' and the
+  kernel repo runner's default) or `"atomic_counter"`.  The two modes can
+  rank tile geometries differently, so tune in `static`.
 - `token_back_mode` — `epi_warps`, `reuse_dispatch_warps`, or
   `standalone_warps` (four dedicated token-back warps).  Left unset it
   follows the per-token-bucket heuristic table (2026-08-23 four-rank H200
@@ -985,12 +985,14 @@ drop-parity bench (compute max-rank µs) plus the kernel repo's
   flash -7%; per_tensor h >= 4096, mu <= 8 -> swap M128N8 cga 1x2 (1-5%);
   per_tensor h < 4096, 32 <= mu < 128 -> swap M256N64 (2-5%); blockwise
   h < 4096, 32 <= mu < 128 -> native M64N256 without cluster (3-14%).
-  BF16 keeps the workload policy (dsv4 EP8 64 / 512 -24%, flash EP8 64 / 512
-  -6..-11%) with two EP4 512-token exceptions restored to the table launch:
-  flash-like rows (2048 < h < 4096, i <= 1024, 32 <= mu < 64) take swap
-  M128N64 as one FC1 group (native N256 is 3% ahead on H200 but 3-8% behind
-  on H100), and wide swap M128N64 rows at mu <= 48 also use one group (dsv4
-  +1.6% on H200 with 264).
+  BF16 uses the kernel repo's workload policy unchanged (dsv4 EP8 64 / 512
+  -24%, flash EP8 64 / 512 -6..-11%).  Two EP4 512-token exceptions (one
+  swap M128N64 FC1 group for flash and dsv4) were dropped: they only won
+  under the benches' former `load_balance_mode=atomic_counter` default.
+  With the provider's `static` mode (H200, compute max-rank µs) the policy
+  launch is faster: flash native M64N256 group 264 438-442 vs 474-481, dsv4
+  group 264 3207-3209 vs 3356-3361; the kernel repo's runner agrees
+  (387 vs 423, 3150 vs 3303).  The SM90 benches now default to `static`.
 * **One dispatch dedup.**  The carrier-table `dedup_dispatch` is removed;
   `dedup_dispatch=True` is now an alias of the provider's
   `rank_dedup="dispatch"` for FP8, MXFP4 and NVFP4 (which therefore need
