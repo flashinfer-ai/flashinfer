@@ -333,6 +333,64 @@ def test_prepare_rejects_before_any_launch(monkeypatch):
         host.prepare(draft, base, books, state, ws, **kwargs)
 
 
+def test_stage_launches_leave_the_draft_barrier_words_zero(monkeypatch):
+    """The barrier words at each stage launch, with stand-in launches that add
+    one arrival per CTA to their stage's words as the kernels do (the kernels
+    never reset them): ``draft()`` zeroes the draft's words before and after
+    its launch, ``verify()`` the verify's before its launch, and the draft of
+    ``run()`` finds its words zero after any stage call."""
+    import contextlib
+
+    import tvm_ffi
+
+    monkeypatch.setattr(host.torch.cuda, "device", lambda _d: contextlib.nullcontext())
+    monkeypatch.setattr(tvm_ffi, "use_torch_stream", contextlib.nullcontext)
+    grid, D = 48, host.DRAFT_BAR
+    bar = torch.zeros((host.DRAFT_BAR + host.VERIFY_BAR,), dtype=torch.int32)
+    draft_words, verify_words = bar[:D], bar[D:]
+    seen = []
+
+    def launch(stage, words):
+        def run():
+            seen.append((stage, bar.clone()))
+            words.add_(grid)
+
+        return run
+
+    launches = {
+        "draft": launch("draft", draft_words),
+        "build": launch("build", bar[:0]),
+        "verify": launch("verify", verify_words),
+        "accept": launch("accept", bar[:0]),
+    }
+    rnd = host.DDTreeRound(
+        torch.device("cpu"), "sm_120a", 32, launches, bar, D, None, None
+    )
+
+    bar.fill_(7)  # the words earlier launches left
+    rnd.draft()
+    ((stage, words),) = seen
+    assert stage == "draft" and words[:D].eq(0).all() and words[D:].eq(7).all()
+    assert draft_words.eq(0).all() and verify_words.eq(7).all()
+    rnd.build()
+    rnd.accept()
+    seen.clear()
+    rnd.run()
+    assert [s for s, _ in seen] == ["draft", "build", "verify", "accept"]
+    assert seen[0][1][:D].eq(0).all()
+    assert seen[1][1].eq(0).all() and seen[2][1].eq(0).all()
+    assert draft_words.eq(0).all() and verify_words.eq(grid).all()
+    seen.clear()
+    rnd.verify()
+    ((stage, words),) = seen
+    assert stage == "verify" and words[D:].eq(0).all()
+    assert draft_words.eq(0).all() and verify_words.eq(grid).all()
+    seen.clear()
+    rnd.draft()
+    rnd.run()
+    assert seen[1][0] == "draft" and seen[1][1][:D].eq(0).all()
+
+
 _DL = {
     ("kDLUInt", 8): torch.uint8,
     ("kDLUInt", 32): torch.uint32,

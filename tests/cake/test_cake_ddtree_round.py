@@ -23,6 +23,7 @@ reference in ``cake_ddtree_round_reference``.
   to run and as CUDA-graph replays bitwise equal; the tree exactly the
   reference tree of the draft's outputs and the commit exactly the reference
   commit of the verify's outputs.
+- A round after a lone draft launch bitwise equal to the round without it.
 - Whole round at the owner's shapes against the float32 reference, on the
   model whose base layers and draft layers 1-4 write no residual: every
   layer still runs, and the reference follows the kernels to rounding.  At
@@ -365,6 +366,45 @@ def test_round_repeat_and_graph(model, n_tree):
     assert (
         int(runs[0][1][0]["base_len"][0]) > int(runs[0][0][0]["base_len"][0]) > base_len
     )
+
+
+@pytest.mark.parametrize("n_tree", [32, 64])
+def test_draft_then_run(model, n_tree):
+    """A round after a lone ``draft()`` equals the round without it, every
+    state and output byte.  The draft's barriers count arrivals and never
+    reset: a draft that finds its words at the grid size passes every barrier
+    at once and reads its phase buffers before they are written.  The lone
+    draft runs on another anchor and other taps, so its phase buffers hold
+    other values than the round's draft writes, and such a read changes the
+    round's bytes."""
+    base_len = 4096
+    state0 = ref.make_state(
+        capacity=CAPACITY, base_len=base_len, accepted=ACCEPTED, seed=21 + n_tree
+    )
+    state = {k: v.clone() for k, v in state0.items()}
+    rnd, ws = _round(model, n_tree, state)
+    rnd.run()
+    torch.cuda.synchronize()
+    want_state = {k: v.clone() for k, v in state.items()}
+    want = {k: ws[k].clone() for k in _outputs(ws)}
+
+    for k, v in state0.items():
+        state[k].copy_(v)
+    state["anchor_token"].copy_((state0["anchor_token"] + 1) % ref.HEAD_VOCAB)
+    state["tap_hidden"][:ACCEPTED].neg_()
+    rnd.draft()
+    torch.cuda.synchronize()
+    assert _bytes_equal({"z16": ws["draft.z16"]}, {"z16": want["draft.z16"]}), (
+        "the lone draft wrote the round's selector rows"
+    )
+
+    for k, v in state0.items():
+        state[k].copy_(v)
+    rnd.run()
+    torch.cuda.synchronize()
+    assert not _bytes_equal(want_state, state), "state differs after draft() + run()"
+    outputs = {k: ws[k] for k in _outputs(ws)}
+    assert not _bytes_equal(want, outputs), "outputs differ after draft() + run()"
 
 
 @pytest.fixture(scope="module")

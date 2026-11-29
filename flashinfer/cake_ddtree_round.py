@@ -663,7 +663,8 @@ class DDTreeRound:
     rows of ``out_tokens`` are the emitted tokens, the last one the next
     anchor.  :meth:`draft`, :meth:`build`, :meth:`verify` and :meth:`accept`
     launch one stage alone (the draft and the verify zero their own barrier
-    words first)."""
+    words first).  :meth:`draft` zeroes its barrier words again after its
+    launch, because the draft of a later :meth:`run` needs them zero."""
 
     def __init__(self, device: torch.device, target: str, n_tree: int, launches: dict[str, _Launch],
                  bar: torch.Tensor, draft_bar: int, out_tokens: torch.Tensor, accept_idx: torch.Tensor):  # fmt: skip
@@ -689,16 +690,22 @@ class DDTreeRound:
 
     __call__ = run
 
-    def _stage(self, stage: str, bar: Optional[torch.Tensor] = None) -> None:
+    def _stage(
+        self, stage: str, bar: Optional[torch.Tensor] = None, *, rezero: bool = False
+    ) -> None:
         import tvm_ffi
 
         with torch.cuda.device(self.device), tvm_ffi.use_torch_stream():
             if bar is not None:
                 bar.zero_()
             self._launches[stage]()
+            if rezero and bar is not None:
+                bar.zero_()
 
     def draft(self) -> None:
-        self._stage("draft", self._bar[: self._draft_bar])
+        # The draft's barriers count arrivals and never reset: zero them after
+        # the launch too, so the draft of a later run() waits at each barrier.
+        self._stage("draft", self._bar[: self._draft_bar], rezero=True)
 
     def build(self) -> None:
         self._stage("build")
