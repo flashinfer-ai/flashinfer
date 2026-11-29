@@ -506,6 +506,15 @@ def test_prepare_binds_only_the_specified_tensors(monkeypatch, target):
             check(tensors, spec, what, None)
 
     monkeypatch.setattr(host, "_check", shapes_only)
+    bound = {}
+
+    class Recording(host._Launch):
+        # Each stage's values by name, before the binding's dtype views.
+        def __init__(self, stage, program, target, values, grid):
+            bound[stage] = dict(values)
+            super().__init__(stage, program, target, values, grid)
+
+    monkeypatch.setattr(host, "_Launch", Recording)
     capacity, vocab = 9216, 248320
     draft = _meta(host.draft_spec(vocab, capacity))
     base = _meta(host.base_spec(vocab, capacity))
@@ -527,15 +536,19 @@ def test_prepare_binds_only_the_specified_tensors(monkeypatch, target):
         for key in keys:
             group[key] = torch.empty((4,), dtype=torch.float64, device="meta")
             extras.append(id(group[key]))
-    rnd = host.prepare(
+    host.prepare(
         draft, base, books, state, ws, n_tree=32, vocab=vocab, mask_token=248070
     )
-    for stage, launch in rnd._launches.items():
-        for name, value in zip(host._PARAMS[stage], launch.args, strict=False):
+    assert set(bound) == {"draft", "build", "verify", "accept"}
+    for stage, values in bound.items():
+        for name in host._PARAMS[stage]:
+            value = values[name]
             if isinstance(value, torch.Tensor):
-                root = value if value._base is None else value._base
-                assert id(root) not in extras, (stage, name)
-                assert id(root) in specified, (stage, name)
+                assert id(value) not in extras, (stage, name)
+                # The barrier words and the selector rows are the host's slices
+                # of the specified bar and z16.
+                if name not in ("bar", "selector_z"):
+                    assert id(value) in specified, (stage, name)
 
 
 # --- AOT registration -----------------------------------------------------------
