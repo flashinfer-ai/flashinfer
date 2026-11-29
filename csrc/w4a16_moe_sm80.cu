@@ -3067,24 +3067,62 @@ void launch_tile_ow(int R, GemmParamsT<false, true, MX, F8> const& p, int grid, 
 #endif
 
 #ifdef RECORDS_OW
+// gemm_ow_pa's dynamic shared memory limit, raised once per device to all the device allows (the
+// limit is per kernel, so a call that needs less must never lower it under another call's larger
+// launch, as raise_smem_limit); returns the limit. Concurrent first calls store the same value.
 template <int STAGES, bool SK>
-int pa_occ(int smem) {
-  int v = 0;
-  cudaFuncSetAttribute(gemm_ow_pa<8, 8, 8, STAGES, SK>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                       smem);
-  cudaOccupancyMaxActiveBlocksPerMultiprocessor(&v, gemm_ow_pa<8, 8, 8, STAGES, SK>, 256, smem);
+int pa_limit() {
+  static std::atomic<int> cache[64] = {};
+  int dev = 0, v = 0;
+  TVM_FFI_ICHECK(cudaGetDevice(&dev) == cudaSuccess) << "P1: no current device";
+  const bool cached = dev >= 0 && dev < 64;
+  if (cached) v = cache[dev].load(std::memory_order_acquire);
+  if (v == 0) {
+    auto kern = gemm_ow_pa<8, 8, 8, STAGES, SK>;
+    cudaFuncAttributes a{};
+    TVM_FFI_ICHECK(cudaFuncGetAttributes(&a, kern) == cudaSuccess)
+        << "P1: cannot query the kernel attributes";
+    v = max_smem_optin() - static_cast<int>(a.sharedSizeBytes);
+    TVM_FFI_ICHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, v) ==
+                   cudaSuccess)
+        << "P1: cannot raise the shared memory limit";
+    if (cached) cache[dev].store(v, std::memory_order_release);
+  }
   return v;
 }
+template <int STAGES, bool SK>
+int pa_occ(int smem) {  // resident CTAs per SM at smem dynamic bytes (smem <= pa_limit)
+  int v = 0;
+  TVM_FFI_ICHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&v, gemm_ow_pa<8, 8, 8, STAGES, SK>,
+                                                               256, smem) == cudaSuccess)
+      << "P1: the occupancy query failed";
+  return v;
+}
+// P1's launch plan for one call: the ring depth and dynamic shared memory of gemm_ow_pa, decided
+// once before anything is allocated or launched and used as is by the launcher. stages 0: the
+// activation does not fit the device's shared memory (or no CTA can be resident), so the call runs
+// the dense prep + GEMM path with the same operands, tactic and result bits. A CUDA error is
+// raised, not reported as stages 0. The kernel's limit is already at the device ceiling (pa_limit),
+// so the plan only passes request bytes to the occupancy query and the launch.
+struct PaPlan {
+  int stages;
+  int smem;
+};
 template <bool SK>
-void launch_ow_pa_t(GemmParamsMx const& p, int grid, cudaStream_t st, int spl, int extra) {
-  const int m3 = 3 * kRec + extra, m4 = 4 * kRec + extra, mx = max_smem_optin();
-  TVM_FFI_ICHECK(m3 <= mx) << "P1: the activation exceeds shared memory";
-  if (m4 > mx || pa_occ<3, SK>(m3) > pa_occ<4, SK>(m4)) {
-    cudaFuncSetAttribute(gemm_ow_pa<8, 8, 8, 3, SK>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         m3);
-    gemm_ow_pa<8, 8, 8, 3, SK><<<dim3(grid, spl), 256, m3, st>>>(p);
+PaPlan pa_plan(int extra) {
+  const int m3 = 3 * kRec + extra, m4 = 4 * kRec + extra;
+  if (m3 > pa_limit<3, SK>()) return {0, 0};  // even the smallest ring does not fit
+  const int o3 = pa_occ<3, SK>(m3);
+  if (o3 < 1) return {0, 0};
+  if (m4 <= pa_limit<4, SK>() && o3 <= pa_occ<4, SK>(m4)) return {4, m4};
+  return {3, m3};
+}
+template <bool SK>
+void launch_ow_pa_t(GemmParamsMx const& p, int grid, cudaStream_t st, int spl, PaPlan const& pl) {
+  if (pl.stages == 4) {
+    gemm_ow_pa<8, 8, 8, 4, SK><<<dim3(grid, spl), 256, pl.smem, st>>>(p);
   } else {
-    gemm_ow_pa<8, 8, 8, 4, SK><<<dim3(grid, spl), 256, m4, st>>>(p);
+    gemm_ow_pa<8, 8, 8, 3, SK><<<dim3(grid, spl), 256, pl.smem, st>>>(p);
   }
 }
 #endif
@@ -3877,16 +3915,22 @@ bool w4a16_moe_sm80_mm_fp4(TensorView a, TensorView b, TensorView a_sf, TensorVi
     const char* e = std::getenv("W4A16_PA");
     return e && e[0] == '1';
   }();
+  const int64_t n_pad = (N + kTileN - 1) / kTileN * kTileN, nka = K / 64, S = K / kTileK,
+                band = x_fmt == 6 ? 8 : 128;
+  PaPlan pa_pl{0, 0};  // stages 0: the call takes the dense prep + GEMM path below
   if (pa_on && R == 8 && (x_fmt == 0 || x_fmt == 6) && !shuffled && K % kTileK == 0 &&
       reinterpret_cast<uintptr_t>(a.data_ptr()) % 4 == 0 &&
       reinterpret_cast<uintptr_t>(a_sf.data_ptr()) % 4 == 0) {
-    const int64_t n_pad = (N + kTileN - 1) / kTileN * kTileN, nka = K / 64, S = K / kTileK,
-                  band = x_fmt == 6 ? 8 : 128;
     TVM_FFI_ICHECK(b_sf.numel() >= n_pad * nka * 4 &&
                    a_sf.numel() >= (M + band - 1) / band * band * nka * 4 &&
                    (alpha.numel() == 1 || alpha.numel() >= M) && split <= S)
         << "mm_fp4: b_sf [pad(N, 128), K / 16], a_sf [pad(M, band), K / 16], split <= K / 128";
     CHECK_INPUT_AND_TYPE(alpha, dl_float32);
+    const int extra =
+        static_cast<int>(256 + std::min<int64_t>(R, M) * ((S + split - 1) / split) * 256);
+    pa_pl = split > 1 ? pa_plan<true>(extra) : pa_plan<false>(extra);
+  }
+  if (pa_pl.stages != 0) {
     const cudaStream_t st = get_stream(dev);
     GemmParamsMx p{};
     p.w = static_cast<const uint8_t*>(b.data_ptr());
@@ -3902,8 +3946,6 @@ bool w4a16_moe_sm80_mm_fp4(TensorView a, TensorView b, TensorView a_sf, TensorVi
     p.asf = static_cast<const uint8_t*>(a_sf.data_ptr());
     p.sh = x_fmt == 6;
     p.pa_m = static_cast<int>(M);
-    const int extra =
-        static_cast<int>(256 + std::min<int64_t>(R, M) * ((S + split - 1) / split) * 256);
     const int grid = static_cast<int>(nb * (n_pad / kTileN));
     if (split > 1) {
       const int64_t sum_at = up(4 * tiles);
@@ -3912,9 +3954,9 @@ bool w4a16_moe_sm80_mm_fp4(TensorView a, TensorView b, TensorView a_sf, TensorVi
       p.cnt = reinterpret_cast<int*>(base);
       p.ws = reinterpret_cast<float*>(base + sum_at);
       cudaMemsetAsync(p.cnt, 0, 4 * tiles, st);
-      launch_ow_pa_t<true>(p, grid, st, static_cast<int>(split), extra);
+      launch_ow_pa_t<true>(p, grid, st, static_cast<int>(split), pa_pl);
     } else {
-      launch_ow_pa_t<false>(p, grid, st, 1, extra);
+      launch_ow_pa_t<false>(p, grid, st, 1, pa_pl);
     }
     return true;
   }
