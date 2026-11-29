@@ -1,0 +1,306 @@
+/*
+ * Copyright (c) 2026 by FlashInfer team.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+#include <cuda_bf16.h>
+
+#include "kernels.cuh"
+#include "tvm_ffi_utils.h"
+
+using tvm::ffi::Optional;
+
+template <typename T>
+const T* check_optional_input(Optional<TensorView> input) {
+  const T* input_ptr = nullptr;
+  if (input.has_value()) {
+    CHECK_INPUT(input.value());
+    input_ptr = static_cast<const T*>(input.value().data_ptr());
+  }
+  return input_ptr;
+}
+
+void chunk_cumsum(TensorView dt,                 // [batch, seq_len, nheads]
+                  TensorView A,                  // [nheads]
+                  Optional<TensorView> dt_bias,  // [nheads] or nullptr
+                  TensorView dt_proc,            // [batch, nheads, nchunks, 128]
+                  TensorView dA_cs,              // [batch, nheads, nchunks, 128]
+                  bool dt_softplus, double dt_min, double dt_max) {
+  CHECK_INPUT(dt);
+  CHECK_INPUT(A);
+  CHECK_INPUT(dt_proc);
+  CHECK_INPUT(dA_cs);
+
+  const int batch = static_cast<int>(dt.shape()[0]);
+  const int seq_len = static_cast<int>(dt.shape()[1]);
+  const int nheads = static_cast<int>(dt.shape()[2]);
+  const int nchunks = static_cast<int>(dt_proc.shape()[2]);
+
+  const float* dt_bias_ptr = nullptr;
+  if (dt_bias.has_value()) {
+    CHECK_INPUT(dt_bias.value());
+    dt_bias_ptr = static_cast<const float*>(dt_bias.value().data_ptr());
+  }
+
+  cudaStream_t stream = get_stream(dt.device());
+
+  cudaError_t status = flashinfer::sm90_ssd_combined::launch_chunk_cumsum(
+      static_cast<const float*>(dt.data_ptr()), static_cast<const float*>(A.data_ptr()),
+      dt_bias_ptr, dt_softplus, static_cast<float>(dt_min), static_cast<float>(dt_max), batch,
+      seq_len, nchunks, nheads, static_cast<float*>(dt_proc.data_ptr()),
+      static_cast<float*>(dA_cs.data_ptr()), stream);
+
+  TVM_FFI_ICHECK_EQ(status, cudaSuccess)
+      << "launch_chunk_cumsum failed: " << cudaGetErrorString(status);
+}
+
+void chunk_state(TensorView x,        // [batch, seq_len, nheads, dDim]
+                 TensorView B,        // [batch, seq_len, ngroups, nDim]
+                 TensorView dt_proc,  // [batch, nheads, nchunks, 128]
+                 TensorView dA_cs,    // [batch, nheads, nchunks, 128]
+                 TensorView S_local   // [batch, nchunks, nheads, dDim, nDim]
+) {
+  CHECK_INPUT(x);
+  CHECK_INPUT(B);
+  CHECK_INPUT(dt_proc);
+  CHECK_INPUT(dA_cs);
+  CHECK_INPUT(S_local);
+
+  const int batch = static_cast<int>(x.shape()[0]);
+  const int seq_len = static_cast<int>(x.shape()[1]);
+  const int nheads = static_cast<int>(x.shape()[2]);
+  const int dDim = static_cast<int>(x.shape()[3]);
+  const int ngroups = static_cast<int>(B.shape()[2]);
+  const int nDim = static_cast<int>(B.shape()[3]);
+  const int nchunks = static_cast<int>(dt_proc.shape()[2]);
+
+  cudaStream_t stream = get_stream(x.device());
+
+  cudaError_t status = flashinfer::sm90_ssd_combined::launch_chunk_state(
+      static_cast<const __nv_bfloat16*>(x.data_ptr()),
+      static_cast<const __nv_bfloat16*>(B.data_ptr()),
+      static_cast<const float*>(dt_proc.data_ptr()), static_cast<const float*>(dA_cs.data_ptr()),
+      batch, seq_len, nchunks, nheads, ngroups, dDim, nDim, static_cast<float*>(S_local.data_ptr()),
+      stream);
+
+  TVM_FFI_ICHECK_EQ(status, cudaSuccess)
+      << "launch_chunk_state failed: " << cudaGetErrorString(status);
+}
+
+void pass_state(TensorView S_local,               // [batch, nchunks, nheads, dDim, nDim]
+                TensorView dA_cs,                 // [batch, nheads, nchunks, 128]
+                Optional<TensorView> init_state,  // [batch, nheads, dDim, nDim] or nullptr
+                TensorView S_in,                  // [batch, nchunks, nheads, dDim, nDim]
+                TensorView final_state            // [batch, nheads, dDim, nDim]
+) {
+  CHECK_INPUT(S_local);
+  CHECK_INPUT(dA_cs);
+  CHECK_INPUT(S_in);
+  CHECK_INPUT(final_state);
+
+  const int batch = static_cast<int>(S_local.shape()[0]);
+  const int nchunks = static_cast<int>(S_local.shape()[1]);
+  const int nheads = static_cast<int>(S_local.shape()[2]);
+  const int dDim = static_cast<int>(S_local.shape()[3]);
+  const int nDim = static_cast<int>(S_local.shape()[4]);
+
+  const float* init_state_ptr = nullptr;
+  if (init_state.has_value()) {
+    CHECK_INPUT(init_state.value());
+    init_state_ptr = static_cast<const float*>(init_state.value().data_ptr());
+  }
+
+  cudaStream_t stream = get_stream(S_local.device());
+
+  cudaError_t status = flashinfer::sm90_ssd_combined::launch_pass_state(
+      static_cast<const float*>(S_local.data_ptr()), static_cast<const float*>(dA_cs.data_ptr()),
+      init_state_ptr, batch, nchunks, nheads, dDim, nDim, static_cast<float*>(S_in.data_ptr()),
+      static_cast<float*>(final_state.data_ptr()), stream);
+
+  TVM_FFI_ICHECK_EQ(status, cudaSuccess)
+      << "launch_pass_state failed: " << cudaGetErrorString(status);
+}
+
+void bmm_cb(TensorView B,  // [batch, seq_len, ngroups, nDim]
+            TensorView C,  // [batch, seq_len, ngroups, nDim]
+            TensorView CB  // [batch, nchunks, ngroups, 128, 128]
+) {
+  CHECK_INPUT(B);
+  CHECK_INPUT(C);
+  CHECK_INPUT(CB);
+
+  const int batch = static_cast<int>(B.shape()[0]);
+  const int seq_len = static_cast<int>(B.shape()[1]);
+  const int ngroups = static_cast<int>(B.shape()[2]);
+  const int nDim = static_cast<int>(B.shape()[3]);
+  const int nchunks = static_cast<int>(CB.shape()[1]);
+
+  cudaStream_t stream = get_stream(B.device());
+
+  cudaError_t status = flashinfer::sm90_ssd_combined::launch_bmm_cb(
+      static_cast<const __nv_bfloat16*>(B.data_ptr()),
+      static_cast<const __nv_bfloat16*>(C.data_ptr()), batch, seq_len, nchunks, ngroups, nDim,
+      static_cast<float*>(CB.data_ptr()), stream);
+
+  TVM_FFI_ICHECK_EQ(status, cudaSuccess) << "launch_bmm_cb failed: " << cudaGetErrorString(status);
+}
+
+void chunk_scan(TensorView x,            // [batch, seq_len, nheads, dDim]
+                TensorView C,            // [batch, seq_len, ngroups, nDim]
+                TensorView CB,           // [batch, nchunks, ngroups, 128, 128]
+                TensorView dt_proc,      // [batch, nheads, nchunks, 128]
+                TensorView dA_cs,        // [batch, nheads, nchunks, 128]
+                TensorView S_in,         // [batch, nchunks, nheads, dDim, nDim]
+                Optional<TensorView> D,  // [nheads] or [nheads, dDim] or nullptr
+                bool d_has_dDim,
+                Optional<TensorView> z,  // [batch, seq_len, nheads, dDim] or nullptr
+                TensorView out           // [batch, seq_len, nheads, dDim]
+) {
+  CHECK_INPUT(x);
+  CHECK_INPUT(C);
+  CHECK_INPUT(CB);
+  CHECK_INPUT(dt_proc);
+  CHECK_INPUT(dA_cs);
+  CHECK_INPUT(S_in);
+  CHECK_INPUT(out);
+
+  const int batch = static_cast<int>(x.shape()[0]);
+  const int seq_len = static_cast<int>(x.shape()[1]);
+  const int nheads = static_cast<int>(x.shape()[2]);
+  const int dDim = static_cast<int>(x.shape()[3]);
+  const int ngroups = static_cast<int>(C.shape()[2]);
+  const int nDim = static_cast<int>(C.shape()[3]);
+  const int nchunks = static_cast<int>(CB.shape()[1]);
+
+  const __nv_bfloat16* D_ptr = nullptr;
+  if (D.has_value()) {
+    CHECK_INPUT(D.value());
+    D_ptr = static_cast<const __nv_bfloat16*>(D.value().data_ptr());
+  }
+
+  const __nv_bfloat16* z_ptr = nullptr;
+  if (z.has_value()) {
+    CHECK_INPUT(z.value());
+    z_ptr = static_cast<const __nv_bfloat16*>(z.value().data_ptr());
+  }
+
+  cudaStream_t stream = get_stream(x.device());
+
+  cudaError_t status = flashinfer::sm90_ssd_combined::launch_chunk_scan(
+      static_cast<const __nv_bfloat16*>(x.data_ptr()),
+      static_cast<const __nv_bfloat16*>(C.data_ptr()), static_cast<const float*>(CB.data_ptr()),
+      static_cast<const float*>(dt_proc.data_ptr()), static_cast<const float*>(dA_cs.data_ptr()),
+      static_cast<const float*>(S_in.data_ptr()), D_ptr, d_has_dDim, z_ptr, batch, seq_len, nchunks,
+      nheads, ngroups, dDim, nDim, static_cast<__nv_bfloat16*>(out.data_ptr()), stream);
+
+  TVM_FFI_ICHECK_EQ(status, cudaSuccess)
+      << "launch_chunk_scan failed: " << cudaGetErrorString(status);
+}
+
+void ssd_combined_fwd(TensorView x,                     // [batch, seq_len, nheads, dDim]
+                      TensorView dt,                    // [batch, seq_len, nheads]
+                      TensorView A,                     // [nheads]
+                      TensorView B,                     // [batch, seq_len, ngroups, nDim]
+                      TensorView C,                     // [batch, seq_len, ngroups, nDim]
+                      Optional<TensorView> D,           // [nheads] or [nheads, dDim] or nullptr
+                      Optional<TensorView> z,           // [batch, seq_len, nheads, dDim] or nullptr
+                      Optional<TensorView> dt_bias,     // [nheads] or nullptr
+                      Optional<TensorView> init_state,  // [batch, nheads, dDim, nDim] or nullptr
+                      bool d_has_dDim, bool dt_softplus, double dt_min, double dt_max,
+                      TensorView dt_proc,     // [batch, nheads, nchunks, 128]
+                      TensorView dA_cs,       // [batch, nheads, nchunks, 128]
+                      TensorView S_local,     // [batch, nchunks, nheads, dDim, nDim]
+                      TensorView S_in,        // [batch, nchunks, nheads, dDim, nDim]
+                      TensorView CB,          // [batch, nchunks, ngroups, 128, 128]
+                      TensorView out,         // [batch, seq_len, nheads, dDim]
+                      TensorView final_state  // [batch, nheads, dDim, nDim]
+) {
+  CHECK_INPUT(x);
+  CHECK_INPUT(dt);
+  CHECK_INPUT(A);
+  CHECK_INPUT(B);
+  CHECK_INPUT(C);
+  CHECK_INPUT(dt_proc);
+  CHECK_INPUT(dA_cs);
+  CHECK_INPUT(S_local);
+  CHECK_INPUT(S_in);
+  CHECK_INPUT(CB);
+  CHECK_INPUT(out);
+  CHECK_INPUT(final_state);
+
+  const int batch = static_cast<int>(x.shape()[0]);
+  const int seq_len = static_cast<int>(x.shape()[1]);
+  const int nheads = static_cast<int>(x.shape()[2]);
+  const int dDim = static_cast<int>(x.shape()[3]);
+  const int ngroups = static_cast<int>(B.shape()[2]);
+  const int nDim = static_cast<int>(B.shape()[3]);
+  const int nchunks = static_cast<int>(dt_proc.shape()[2]);
+
+  const auto* x_ptr = static_cast<const __nv_bfloat16*>(x.data_ptr());
+  const auto* dt_ptr = static_cast<const float*>(dt.data_ptr());
+  const auto* A_ptr = static_cast<const float*>(A.data_ptr());
+  const auto* B_ptr = static_cast<const __nv_bfloat16*>(B.data_ptr());
+  const auto* C_ptr = static_cast<const __nv_bfloat16*>(C.data_ptr());
+
+  const __nv_bfloat16* D_ptr = check_optional_input<__nv_bfloat16>(D);
+  const __nv_bfloat16* z_ptr = check_optional_input<__nv_bfloat16>(z);
+  const float* dt_bias_ptr = check_optional_input<float>(dt_bias);
+  const float* init_state_ptr = check_optional_input<float>(init_state);
+
+  auto* dt_proc_ptr = static_cast<float*>(dt_proc.data_ptr());
+  auto* dA_cs_ptr = static_cast<float*>(dA_cs.data_ptr());
+  auto* S_local_ptr = static_cast<float*>(S_local.data_ptr());
+  auto* S_in_ptr = static_cast<float*>(S_in.data_ptr());
+  auto* CB_ptr = static_cast<float*>(CB.data_ptr());
+  auto* out_ptr = static_cast<__nv_bfloat16*>(out.data_ptr());
+  auto* final_state_ptr = static_cast<float*>(final_state.data_ptr());
+
+  cudaStream_t stream = get_stream(x.device());
+  cudaError_t status;
+
+  status = flashinfer::sm90_ssd_combined::launch_chunk_cumsum(
+      dt_ptr, A_ptr, dt_bias_ptr, dt_softplus, static_cast<float>(dt_min),
+      static_cast<float>(dt_max), batch, seq_len, nchunks, nheads, dt_proc_ptr, dA_cs_ptr, stream);
+  TVM_FFI_ICHECK_EQ(status, cudaSuccess)
+      << "ssd_combined_fwd/chunk_cumsum failed: " << cudaGetErrorString(status);
+
+  status = flashinfer::sm90_ssd_combined::launch_chunk_state(
+      x_ptr, B_ptr, dt_proc_ptr, dA_cs_ptr, batch, seq_len, nchunks, nheads, ngroups, dDim, nDim,
+      S_local_ptr, stream);
+  TVM_FFI_ICHECK_EQ(status, cudaSuccess)
+      << "ssd_combined_fwd/chunk_state failed: " << cudaGetErrorString(status);
+
+  status = flashinfer::sm90_ssd_combined::launch_pass_state(S_local_ptr, dA_cs_ptr, init_state_ptr,
+                                                            batch, nchunks, nheads, dDim, nDim,
+                                                            S_in_ptr, final_state_ptr, stream);
+  TVM_FFI_ICHECK_EQ(status, cudaSuccess)
+      << "ssd_combined_fwd/pass_state failed: " << cudaGetErrorString(status);
+
+  status = flashinfer::sm90_ssd_combined::launch_bmm_cb(B_ptr, C_ptr, batch, seq_len, nchunks,
+                                                        ngroups, nDim, CB_ptr, stream);
+  TVM_FFI_ICHECK_EQ(status, cudaSuccess)
+      << "ssd_combined_fwd/bmm_cb failed: " << cudaGetErrorString(status);
+
+  status = flashinfer::sm90_ssd_combined::launch_chunk_scan(
+      x_ptr, C_ptr, CB_ptr, dt_proc_ptr, dA_cs_ptr, S_in_ptr, D_ptr, d_has_dDim, z_ptr, batch,
+      seq_len, nchunks, nheads, ngroups, dDim, nDim, out_ptr, stream);
+  TVM_FFI_ICHECK_EQ(status, cudaSuccess)
+      << "ssd_combined_fwd/chunk_scan failed: " << cudaGetErrorString(status);
+}
+
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(chunk_cumsum, chunk_cumsum);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(chunk_state, chunk_state);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(pass_state, pass_state);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(bmm_cb, bmm_cb);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(chunk_scan, chunk_scan);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(ssd_combined_fwd, ssd_combined_fwd);
