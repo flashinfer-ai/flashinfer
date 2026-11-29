@@ -52,9 +52,19 @@ needs a new capture.
 Preconditions the kernels read from device memory and the host does not
 check: ``1 <= accepted_count <= base_len`` (the last round's accepted rows
 are the committed positions ``[base_len - accepted_count, base_len)``),
-``base_len + 8 <= capacity`` (a key past the capacity is read as zero),
-tokens in ``[0, vocab)``, the first layer of ``layer_kind`` a GDN layer and
-every ``layer_slot`` inside its kind's stack.
+``base_len + 8 <= capacity``, tokens in ``[0, vocab)``, the first layer of
+``layer_kind`` a GDN layer and every ``layer_slot`` inside its kind's stack.
+Violating one is undefined behavior.  No kernel compares a position with the
+capacity: the accept stores the K / V of its accepted row ``i`` (at most 8
+rows) at flat position ``r * capacity + base_len + i`` of ``kv_cache`` for
+each (layer, K or V, head) row ``r``, so with ``base_len + 8 > capacity`` it
+overwrites committed K / V of the next head (its position
+``base_len + i - capacity``) and the last head writes past the end of
+``kv_cache``; the draft and the verify read the RoPE tables up to row
+``base_len + 7``.  A round advances ``base_len`` on the device by its
+``accepted_count`` (at most 8) and the host never reads it, so the caller
+tracks the remaining capacity on the host: from a known ``base_len``, at most
+``(capacity - base_len) // 8`` rounds stay inside the capacity.
 """
 
 from __future__ import annotations
