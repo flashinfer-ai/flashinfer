@@ -34,6 +34,7 @@ reference in ``cake_ddtree_round_reference``.
 
 from __future__ import annotations
 
+import gc
 import os
 import sys
 
@@ -98,14 +99,45 @@ def _host():
     return host
 
 
+class _Models:
+    """The module's random model from seed 0, at full depth or reduced (the
+    output projections of base layers 0-63 and draft layers 1-4 zero, see
+    ``make_model``), one at a time: a request for the other variant drops the
+    held model before it builds the new one.  No test changes a model, so the
+    tests run in any order and the process never holds two models."""
+
+    def __init__(self) -> None:
+        self.reduced: bool | None = None
+        self.model: tuple | None = None
+
+    def get(self, reduced: bool | None) -> tuple:
+        """The model, ``reduced`` or not; ``None`` takes the held one."""
+        if reduced is None:
+            reduced = bool(self.reduced)
+        if self.reduced != reduced:
+            self.reduced, self.model = None, None
+            gc.collect()
+            host = _host()
+            self.model = ref.make_model(
+                capacity=CAPACITY,
+                seed=0,
+                gx_width=(host._gx_width("draft"), host._gx_width("verify")),
+                writing_base_layers=WRITING_BASE_LAYERS if reduced else None,
+                writing_draft_layers=WRITING_DRAFT_LAYERS if reduced else None,
+            )
+            self.reduced = reduced
+        return self.model
+
+
 @pytest.fixture(scope="module")
-def model():
-    host = _host()
-    return ref.make_model(
-        capacity=CAPACITY,
-        seed=0,
-        gx_width=(host._gx_width("draft"), host._gx_width("verify")),
-    )
+def models():
+    return _Models()
+
+
+@pytest.fixture
+def model(models):
+    """The full-depth model: every layer writes its residual."""
+    return models.get(reduced=False)
 
 
 # ---------------------------------------------------------------------------
@@ -313,8 +345,7 @@ def _check_accept(ws: dict, state: dict, state0: dict, base_len: int, vc: int) -
 
 
 def _reduced(model) -> bool:
-    """Whether ``reference_model`` has zeroed the output projections of the
-    module's model (the fixture changes it in place)."""
+    """Whether any output projection the reduced model zeroes is zero."""
     draft, base, _ = model
     return not all(
         bool(t.any())
@@ -334,8 +365,7 @@ def test_round_repeat_and_graph(model, n_tree):
     graph, every state and output byte equal after each round; the first
     round's tree and commit exactly the references of its draft and verify
     outputs."""
-    if _reduced(model):
-        pytest.fail("the model fixture lost its full depth: test_round ran first")
+    assert not _reduced(model), "the model fixture is not at full depth"
     _, _, codebooks = model
     base_len = 4096
     state0 = ref.make_state(
@@ -424,18 +454,12 @@ def test_draft_then_run(model, n_tree):
     assert not _bytes_equal(want, outputs), "outputs differ after draft() + run()"
 
 
-@pytest.fixture(scope="module")
-def reference_model(model):
-    """The model with the output projections of base layers 0-63 and draft
-    layers 1-4 zero (in place; the full-depth tests above run first): every
-    program still runs every layer, and the float32 reference follows the
-    kernels to rounding (see ``make_model``)."""
-    draft, base, _ = model
-    for name in ("mix_W", "down_W"):
-        base[name][WRITING_BASE_LAYERS:] = 0
-    for name in ("o_W", "down_W"):
-        draft[name][WRITING_DRAFT_LAYERS:] = 0
-    return model
+@pytest.fixture
+def reference_model(models):
+    """The reduced model, with the output projections of base layers 0-63 and
+    draft layers 1-4 zero: every program still runs every layer, and the
+    float32 reference follows the kernels to rounding (see ``make_model``)."""
+    return models.get(reduced=True)
 
 
 @pytest.mark.parametrize("n_tree,base_len", OWNER_SHAPES)
@@ -506,9 +530,9 @@ def test_round(reference_model, n_tree, base_len):
     _check_accept(ws, state, state0, base_len, vc)
 
 
-def test_prepare_refuses_bad_tensors(model):
+def test_prepare_refuses_bad_tensors(models):
     host = _host()
-    draft, base, codebooks = model
+    draft, base, codebooks = models.get(reduced=None)  # either model's tensors
     dev = torch.device("cuda", 0)
     state = ref.make_state(capacity=CAPACITY, base_len=4096, accepted=ACCEPTED)
     ws = host.allocate_workspace(32, dev)
