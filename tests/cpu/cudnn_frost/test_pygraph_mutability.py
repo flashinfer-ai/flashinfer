@@ -31,6 +31,26 @@ def test_tensor_creation_invalidates_a_validated_graph():
     assert g._candidates is None
 
 
+def test_tensor_like_invalidates_a_validated_graph():
+    g = pygraph()
+    t = g.tensor(dim=[2, 4], name="q")
+    g._is_validated = True
+    g._candidates = ["stale"]
+    g.tensor_like(t, name="clone")
+    assert g._is_validated is False
+    assert g._candidates is None
+
+
+def test_tensor_scalar_invalidates_a_validated_graph():
+    g = pygraph()
+    g.tensor(dim=[2, 4], name="q")
+    g._is_validated = True
+    g._candidates = ["stale"]
+    g.tensor_scalar(3.0, g._context.io_data_type, name="s")
+    assert g._is_validated is False
+    assert g._candidates is None
+
+
 def test_tensor_creation_is_refused_once_frozen():
     g = pygraph()
     t = g.tensor(dim=[2, 4], name="q")
