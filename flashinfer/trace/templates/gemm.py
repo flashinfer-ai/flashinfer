@@ -551,16 +551,11 @@ def _mm_fp4_gelu_quantize_init(
     M: int,
     N: int = 4352,
     K_packed: int = 576,
-    N_packed: int = 0,
-    M_padded: int = 0,
-    N_padded: int = 0,
-    K_blocks: int = 0,
-    N_blocks: int = 0,
-    one: int = 1,
+    M_padded: int = 0,  # derived
     device: str = "cuda",
     seed: int = 0,
 ):
-    del N_packed, M_padded, N_padded, K_blocks, N_blocks, one
+    del M_padded
     gen = torch.Generator(device=device).manual_seed(seed)
     k_blocks = K_packed // 8
     return {
@@ -595,12 +590,12 @@ mm_fp4_gelu_quantize_trace = TraceTemplate(
         "M": Var(),
         "N": Const(),
         "K_packed": Const(abbrev="kp"),
-        "N_packed": Var(),
+        "N_packed": Const(abbrev="", extract=lambda kw: int(kw["b"].shape[1]) // 2),
         "M_padded": Var(),
-        "N_padded": Var(),
-        "K_blocks": Var(),
-        "N_blocks": Var(),
-        "one": Var(),
+        "N_padded": Const(abbrev=""),
+        "K_blocks": Const(abbrev=""),
+        "N_blocks": Const(abbrev="", extract=lambda kw: int(kw["b"].shape[1]) // 16),
+        "one": Const(abbrev="", value=1),
     },
     inputs={
         "a": Tensor(["M", "K_packed"], description="Row-major packed E2M1."),
@@ -622,11 +617,9 @@ mm_fp4_gelu_quantize_trace = TraceTemplate(
         ),
     },
     constraints=[
-        "N_packed == N // 2",
         "M_padded == ((M + 127) // 128) * 128",
         "N_padded == ((N + 127) // 128) * 128",
         "K_blocks == K_packed // 8",
-        "N_blocks == N // 16",
     ],
     tags=["status:verified", "quantization:nvfp4", "fused"],
     init=_mm_fp4_gelu_quantize_init,

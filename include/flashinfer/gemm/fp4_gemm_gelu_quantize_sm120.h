@@ -91,13 +91,12 @@ inline cutlass::Status fp4_gemm_gelu_quantize_sm120(const void* a, const void* b
   args.mainloop.layout_SFB = ScaleLayout::tile_atom_to_shape_SFB(args.problem_shape);
   args.epilogue.ptr_D = static_cast<PackedElement*>(out);
   args.epilogue.dC = cutlass::make_cute_packed_stride(Kernel::StrideC{}, make_shape(m, n, 1));
-  args.epilogue.dD = cutlass::make_cute_packed_stride(Kernel::StrideD{}, make_shape(m, n, 1));
+  args.epilogue.dD = args.epilogue.dC;
   args.epilogue.thread.alpha_ptr = alpha;
   args.epilogue.thread.bias_ptr = static_cast<const Bias*>(bias);
   args.epilogue.thread.norm_constant_ptr = output_global_scale;
   args.epilogue.thread.block_scale_factor_ptr = static_cast<Scale*>(out_scale);
   args.hw_info.device_id = device_id;
-  args.hw_info.sm_count = cutlass::KernelHardwareInfo::query_device_multiprocessor_count(device_id);
 
   auto status = Gemm::can_implement(args);
   if (status != cutlass::Status::kSuccess) {

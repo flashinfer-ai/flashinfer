@@ -9,6 +9,7 @@ from flashinfer.quantization.fp4_quantization import (
     _e2m1_and_ufp8sf_scale_to_float_cpu,
 )
 from flashinfer.trace.templates.gemm import _unswizzle_sf_128x4
+from flashinfer.trace_apply.setup import _declared_metadata, _resolve_axes
 from flashinfer.utils import is_sm12x_supported
 
 
@@ -23,10 +24,20 @@ def test_mm_fp4_gelu_quantize_requires_cuda():
         )
 
 
-def test_nvfp4_gelu_trace_init_uses_captured_shape():
+def test_nvfp4_gelu_trace_uses_captured_shape():
     op = flashinfer.mm_fp4_gelu_quantize
     inputs = op.fi_init(M=3, N=192, K_packed=64, device="cpu")
     definition = op.fi_trace(**inputs)
+    axes = _resolve_axes(definition, inputs)
+    assert _declared_metadata(definition["outputs"]["quantized"], axes)["shape"] == [
+        3,
+        96,
+    ]
+    assert _declared_metadata(definition["outputs"]["scales"], axes)["shape"] == [
+        128,
+        12,
+    ]
+
     scope = {}
     exec(compile(definition["init"], "<nvfp4 gelu trace init>", "exec"), scope)
     rebuilt = scope[op.fi_init.__name__](M=3, device="cpu")

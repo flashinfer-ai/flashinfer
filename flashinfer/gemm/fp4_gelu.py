@@ -45,10 +45,8 @@ def _mm_fp4_gelu_quantize(
     bias: torch.Tensor,
     output_global_scale: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    if a.device.type != "cuda":
-        raise ValueError("mm_fp4_gelu_quantize requires CUDA tensors")
-    if not is_sm12x_supported(a.device):
-        raise ValueError("mm_fp4_gelu_quantize requires a supported SM12x GPU")
+    if a.device.type != "cuda" or not is_sm12x_supported(a.device):
+        raise ValueError("mm_fp4_gelu_quantize requires an SM12x CUDA device")
     if a.ndim != 2 or b.ndim != 2:
         raise ValueError("a and b must be two-dimensional")
     m, packed_k = a.shape
@@ -60,6 +58,13 @@ def _mm_fp4_gelu_quantize(
         raise ValueError(
             "M, N, and K must fit in positive int32; N and K must be multiples of 64"
         )
+
+    k_blocks = k // 16
+    if a_descale.shape != (round_up(m, 128), k_blocks) or b_descale.shape != (
+        k_blocks,
+        round_up(n, 128),
+    ):
+        raise ValueError("block scales must have the padded 128x4 storage shapes")
 
     b_row, b_scale_row = b.T, b_descale.T
     inputs = (a, b_row, a_descale, b_scale_row, alpha, bias, output_global_scale)
@@ -75,18 +80,16 @@ def _mm_fp4_gelu_quantize(
     fp4_dtypes = (torch.uint8, get_native_fp4_dtype())
     if a.dtype not in fp4_dtypes or b.dtype not in fp4_dtypes:
         raise ValueError("a and b must contain packed FP4 values")
-    if a_descale.shape != (round_up(m, 128), k // 16) or b_scale_row.shape != (
-        round_up(n, 128),
-        k // 16,
-    ):
-        raise ValueError("block scales must have the padded 128x4 storage shapes")
     scale_dtypes = (torch.uint8, torch.float8_e4m3fn)
     if a_descale.dtype not in scale_dtypes or b_descale.dtype not in scale_dtypes:
         raise ValueError("block scales must contain E4M3 values")
-    if alpha.dtype != torch.float32 or output_global_scale.dtype != torch.float32:
-        raise ValueError("alpha and output_global_scale must be float32")
-    if alpha.shape != (1,) or output_global_scale.shape != (1,):
-        raise ValueError("alpha and output_global_scale must each have shape (1,)")
+    if any(
+        scale.dtype != torch.float32 or scale.shape != (1,)
+        for scale in (alpha, output_global_scale)
+    ):
+        raise ValueError(
+            "alpha and output_global_scale must be float32 tensors of shape (1,)"
+        )
     if bias.shape != (n,) or bias.dtype != torch.bfloat16:
         raise ValueError("bias must be a bfloat16 vector with N elements")
 
@@ -126,6 +129,7 @@ def mm_fp4_gelu_quantize(
 
     Requires an SM120 or SM121 GPU with NVFP4 support. M is positive and N
     and K are positive multiples of 64. All tensors are on the same device.
+    The packed operands, block scales, and bias must be 16-byte aligned.
 
     Parameters
     ----------
