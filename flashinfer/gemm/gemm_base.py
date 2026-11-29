@@ -133,6 +133,8 @@ from ..jit.gemm import gen_gemm_sm120_module_cutlass_mxfp8
 from ..jit.gemm import gen_gemm_sm100_module_cutlass_bf16
 from ..jit.gemm import gen_blackwell_bf16_bmm_module
 from ..jit.cake_program import CAPABILITY_TARGET
+from . import cake_fp8_e4m3_e5m2_decode_gemm as _cake_fp8_decode_gemm
+from . import cake_mxfp8_decode_gemm as _cake_mxfp8_decode_gemm
 from ..jit.gemm import gen_mm_bf16_cublaslt_module
 from ..jit.gemm import gen_trtllm_gen_gemm_module
 from ..jit.gemm import gen_tgv_gemm_sm10x_module
@@ -7110,6 +7112,17 @@ def _cutedsl_low_latency_blockscaled_gemm_fp8_requirement(
     return True
 
 
+# The generated sm_107a FP8 decode programs
+# (flashinfer/gemm/cake_fp8_e4m3_e5m2_decode_gemm.py): explicit backend="cake" is
+# served in mm_fp8 (raises NotImplementedError when it cannot serve the call),
+# and backend="auto" runs them on their measured cells before the other backends.
+# The heuristic never lists "cake". The checker reads nothing: it runs on every
+# auto call of every architecture.
+@supported_compute_capability([107])
+def _cake_mm_fp8_requirement(a: torch.Tensor, b: torch.Tensor, **_):
+    return True
+
+
 @backend_requirement(
     {
         "trtllm_low_latency": _trtllm_low_latency_gemm_fp8_requirement,
@@ -7117,6 +7130,7 @@ def _cutedsl_low_latency_blockscaled_gemm_fp8_requirement(
         "cublas": _cublas_mm_fp8_requirement,
         "cudnn": _cudnn_mm_fp8_requirement,
         "cutlass": _cutlass_mm_fp8_requirement,
+        "cake": _cake_mm_fp8_requirement,
     },
     heuristic_func=_heuristic_func_mm_fp8,
 )
@@ -7133,6 +7147,7 @@ def mm_fp8(
         "cublas",
         "cudnn",
         "cutlass",
+        "cake",
         "auto",
     ] = "trtllm_low_latency",
 ):
@@ -7165,7 +7180,7 @@ def mm_fp8(
     out: Optional[torch.Tensor]
         Output tensor, shape (m, n). If None, a new tensor will be allocated.
 
-    backend: Literal["trtllm_low_latency", "cutedsl_low_latency", "cublas", "cudnn", "cutlass", "auto"]
+    backend: Literal["trtllm_low_latency", "cutedsl_low_latency", "cublas", "cudnn", "cutlass", "cake", "auto"]
         Backend to use for computation. Default is "trtllm_low_latency".
         - "trtllm_low_latency": optimized for small M dimension.
         - "cutedsl_low_latency": requires SM100/SM103, m <= 8, and k divisible by 128.
@@ -7175,6 +7190,19 @@ def mm_fp8(
           "trtllm_low_latency". The unprocessed weight runs cuBLAS / CUTLASS / cuDNN,
           autotuned over the three when autotuning is on; untuned it runs cuBLAS
           first on SM107 and CUTLASS first elsewhere (as ``bmm_fp8(backend="auto")``).
+        - "cake": the generated sm_107a FP8 decode programs
+          (``flashinfer.gemm.cake_fp8_e4m3_e5m2_decode_gemm``): ``a`` e4m3 and the
+          unprocessed ``b`` e5m2, both contiguous, ``alpha=None`` (no scale),
+          ``out_dtype=torch.float16``, a 212-SM sm_107a device and a CUDA 13.5+
+          toolkit; ``(n, k)`` of ``(7168, 7168)`` with ``m <= 16`` or
+          ``(2048, 7168)`` with ``m <= 64``. A call it cannot serve raises
+          ``NotImplementedError``. Unlike the other Cake backends of FlashInfer,
+          ``"auto"`` also runs these programs on their measured cells (exact
+          ``(m, n, k)``, ``alpha=None``, float16 output, which the other backends
+          do not write) when the device's memory runs at its full clock and no
+          autotuning context is active. The first call of a program builds it
+          with FlashInfer's JIT. ``FLASHINFER_DISABLE_CAKE_AUTO_CANDIDATES=1``
+          (read at call time) turns the ``"auto"`` route off.
 
     Returns
     -------
@@ -7198,6 +7226,17 @@ def mm_fp8(
     >>> out.shape
     torch.Size([16, 2560])
     """
+
+    # The generated sm_107a decode programs: explicit backend="cake" (raises when
+    # it cannot serve the call), and backend="auto" on their measured float16
+    # cells only (flashinfer/gemm/cake_fp8_e4m3_e5m2_decode_gemm.py); every other
+    # call runs the code below unchanged.
+    if backend in ("cake", "auto"):
+        routed = _cake_fp8_decode_gemm.dispatch(
+            a, b, alpha, out_dtype, out, explicit=backend == "cake"
+        )
+        if routed is not None:
+            return routed
 
     supported_out_dtypes = (torch.bfloat16,)
     supported_backends = (
@@ -8920,6 +8959,27 @@ def _specialized_mm_mxfp8_requirement(
     return True
 
 
+# The generated sm_107a MXFP8 decode programs (flashinfer/gemm/cake_mxfp8_decode_gemm.py).
+# Explicit backend="cake" is served in mm_mxfp8 (a call the programs cannot serve
+# raises NotImplementedError with the reason; never a fallback). backend="auto"
+# runs them on their measured cells before the runner machinery; the heuristic
+# never lists "cake", so it is no autotune candidate. The checker reads nothing:
+# it runs on every auto call of every architecture.
+@supported_compute_capability([107])
+def _cake_mm_mxfp8_requirement(
+    a: torch.Tensor,  # unused
+    b: torch.Tensor,  # unused
+    a_descale: torch.Tensor,  # unused
+    b_descale: torch.Tensor,  # unused
+    out: Optional[torch.Tensor] = None,  # unused
+    out_dtype: torch.dtype = torch.bfloat16,  # unused
+    use_8x4_sf_layout: bool = True,  # unused
+    backend: str = "auto",  # unused
+    batch_invariant: bool = False,  # unused
+):
+    return True
+
+
 def _heuristic_func_mm_mxfp8(
     suitable_backends: List[str],
     a: torch.Tensor,
@@ -8980,6 +9040,7 @@ def _heuristic_func_mm_mxfp8(
 MM_MXFP8_BACKENDS = (
     "auto",
     "specialized",
+    "cake",
     "cutlass",
     "cute-dsl",
     "cutedsl_low_latency",
@@ -9019,6 +9080,7 @@ def _resolve_mxfp8_choice(*args, **kwargs):
 @backend_requirement(
     {
         "specialized": _specialized_mm_mxfp8_requirement,
+        "cake": _cake_mm_mxfp8_requirement,
         "cutlass": _cutlass_gemm_mxfp8_requirement,
         "trtllm": _trtllm_gemm_mxfp8_requirement,
         "cute-dsl": _cute_dsl_gemm_mxfp8_requirement,
@@ -9047,6 +9109,7 @@ def mm_mxfp8(
         "cudnn",
         "b12x",
         "specialized",
+        "cake",
         "auto",
     ] = "auto",
     *,
@@ -9089,7 +9152,7 @@ def mm_mxfp8(
     use_8x4_sf_layout: bool
         Whether the scale tensors for a are in 8x4 layout (vs 128x4).
 
-    backend: Literal["cutlass", "cute-dsl", "cutedsl_low_latency", "trtllm", "cudnn", "b12x", "specialized", "auto"]
+    backend: Literal["cutlass", "cute-dsl", "cutedsl_low_latency", "trtllm", "cudnn", "b12x", "specialized", "cake", "auto"]
         The backend to use for the operation. Defaults to ``"auto"``.
         ``"auto"`` selects the CUTLASS backend when available and otherwise
         falls back to the cuDNN backend. On SM107, with CUTLASS available, the
@@ -9129,6 +9192,22 @@ def mm_mxfp8(
           ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` (read at call time)
           disables the kernel: ``"auto"`` keeps the stock path, explicit
           ``backend="specialized"`` raises.
+        - The ``"cake"`` backend runs the generated sm_107a MXFP8 decode programs
+          (``flashinfer.gemm.cake_mxfp8_decode_gemm``): float16 output only,
+          ``a`` contiguous ``(m, k)``, ``b`` the transpose of a contiguous
+          ``(n, k)`` weight, 1D swizzled 128x4 scales, a 212-SM sm_107a device
+          and a CUDA 13.5+ toolkit; ``(n, k)`` of ``(7168, 7168)`` or
+          ``(2048, 7168)``, ``m`` up to 256. Explicit ``backend="cake"`` never
+          falls back: a call it cannot serve raises ``NotImplementedError``.
+          Unlike the other Cake backends of FlashInfer, untuned ``"auto"`` runs
+          these programs directly on their measured cells (exact ``(m, n, k)``
+          with ``out_dtype=torch.float16``; the default ``bfloat16`` output never
+          routes) when the device's memory runs at its full clock and no
+          autotuning context is active; every other call keeps the ranking
+          above. The first call of a program builds it with FlashInfer's JIT.
+          ``FLASHINFER_DISABLE_CAKE_AUTO_CANDIDATES=1`` (read at call time)
+          turns the ``"auto"`` route off; explicit ``backend="cake"`` is not
+          affected.
 
     batch_invariant: bool
         ``True`` runs the batch-invariant MXFP8 GEMM class in place of the
@@ -9227,6 +9306,22 @@ def mm_mxfp8(
             explicit=True,
         ):
             return out
+
+    # The generated sm_107a decode programs: explicit backend="cake" (raises
+    # when it cannot serve the call), and backend="auto" on their measured
+    # float16 cells only (flashinfer/gemm/cake_mxfp8_decode_gemm.py); every
+    # other call runs the code below unchanged.
+    if backend in ("cake", "auto") and _cake_mxfp8_decode_gemm.dispatch(
+        a,
+        b,
+        a_descale,
+        b_descale,
+        out,
+        out_dtype,
+        use_8x4_sf_layout,
+        explicit=backend == "cake",
+    ):
+        return out
 
     workspace_buffer = _get_stream_cache_buf(
         "mm_mxfp8_workspace", DEFAULT_WORKSPACE_SIZE, a.device
