@@ -6556,6 +6556,8 @@ Array<Optional<Tensor>> trtllm_fp8_block_scale_moe(
         << "num_active_tokens must be int32.";
     TVM_FFI_ICHECK_EQ(num_active_tokens.value().numel(), 1)
         << "num_active_tokens must hold a single count.";
+    TVM_FFI_ICHECK(num_active_tokens.value().device().device_type == kDLCUDA)
+        << "num_active_tokens must be a CUDA tensor.";
     TVM_FFI_ICHECK_EQ(num_active_tokens.value().device().device_id,
                       hidden_states.device().device_id)
         << "num_active_tokens must live on the hidden_states device.";
