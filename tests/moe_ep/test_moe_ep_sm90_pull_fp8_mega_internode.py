@@ -338,6 +338,7 @@ def _run_internode(
     hidden: int = 2048,
     node_dedup: str | None = None,
     routing: str = "uniform",
+    geometry: dict | None = None,
 ):
     import torch
     import torch.distributed as dist
@@ -387,11 +388,11 @@ def _run_internode(
         world,
         kind="fp8_e4m3",
         fp8_scale_mode=fp8_scale_mode,
-        swap_ab=swap_ab,
         gate_up_clamp=gate_up_clamp,
-        token_back_mode=token_back_mode,
         ranks_per_node=per_node,
         enable_nccl_gin=True,
+        # An explicit launch geometry replaces the heuristic row.
+        **(geometry or dict(swap_ab=swap_ab, token_back_mode=token_back_mode)),
     )
     try:
         for launch, n in enumerate(token_counts):
@@ -584,6 +585,53 @@ def test_moe_ep_sm90_pull_fp8_mega_internode_node_dedup(
         token_counts=(max_tokens, 16, 1, max_tokens * 3 // 4 - 1),
         node_dedup=node_dedup,
         routing=routing,
+    )
+
+
+@pytest.mark.parametrize(
+    "fp8_scale_mode,geometry,max_tokens",
+    [
+        # Tail-split pairs on the node-local / remote segments (every expert
+        # has full node-local blocks): the swap-AB DSv4 Pro per_tensor row
+        # from 1024 tokens (dispatch-side token-back) and the non-swap
+        # eight-rank blockwise row (two return phases from 2048).
+        (
+            "per_tensor",
+            dict(
+                swap_ab=True,
+                pingpong=True,
+                mma_tiler_mnk=(128, 128, 128),
+                cluster_shape_mnk=(1, 2, 1),
+                token_back_mode="reuse_dispatch_warps",
+                group_hint=264,
+                tail_split_pairs=True,
+            ),
+            1024,
+        ),
+        (
+            "blockwise",
+            dict(
+                swap_ab=False,
+                pingpong=False,
+                mma_tiler_mnk=(64, 256, 128),
+                cluster_shape_mnk=(2, 1, 1),
+                token_back_mode="epi_warps",
+                tail_split_pairs=True,
+            ),
+            2048,
+        ),
+    ],
+)
+def test_moe_ep_sm90_pull_fp8_mega_internode_tail_split_segments(
+    fp8_scale_mode, geometry, max_tokens
+):
+    _run_internode(
+        fp8_scale_mode=fp8_scale_mode,
+        swap_ab=geometry["swap_ab"],
+        token_back_mode=geometry["token_back_mode"],
+        max_tokens=max_tokens,
+        token_counts=(max_tokens, 16, 1, max_tokens * 3 // 4 - 1),
+        geometry=geometry,
     )
 
 

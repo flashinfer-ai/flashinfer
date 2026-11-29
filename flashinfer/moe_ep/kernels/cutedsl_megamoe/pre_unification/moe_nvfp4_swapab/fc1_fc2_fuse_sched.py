@@ -1469,6 +1469,10 @@ class MoEFusedFc12PersistentTileScheduler(MoESchedulerBase):
             segment_block_count = sm_intra_blocks
             if state.current_segment != Int32(0):
                 segment_block_count = sm_relay_blocks
+        # The internode segments count their own tiles (tail-split pairs
+        # included, see _segment_phase_tiles); the tail-split override below
+        # applies to the unsegmented layouts only, as in the group sums of
+        # _advance_group.
         if state.current_phase == Int32(BlockPhase.Linear1):
             if cutlass.const_expr(params.segmented):
                 tiles_in_expert = self._segment_phase_tiles(
@@ -1482,18 +1486,19 @@ class MoEFusedFc12PersistentTileScheduler(MoESchedulerBase):
             else:
                 tiles_in_expert = (
                     segment_block_count * self._num_fc1_intermediate_blocks
-            )
-            if cutlass.const_expr(params.tail_split_pairs):
-                # Tail-split pair tasks: the last cluster block of an expert
-                # with an odd CTA-tile count is covered by ceil(W/2) pair
-                # tasks instead of W (single-segment experts only).
-                tiles_in_expert = fc12_expert_phase_tiles(
-                    this_expert_token_cnt,
-                    self._num_fc1_intermediate_blocks,
-                    cluster_tile_m,
-                    params.cta_tile_shape_mnk[0],
-                    params.tail_split_pairs,
                 )
+                if cutlass.const_expr(params.tail_split_pairs):
+                    # Tail-split pair tasks: the last cluster block of an
+                    # expert with an odd CTA-tile count is covered by
+                    # ceil(W/2) pair tasks instead of W (single-segment
+                    # experts only).
+                    tiles_in_expert = fc12_expert_phase_tiles(
+                        this_expert_token_cnt,
+                        self._num_fc1_intermediate_blocks,
+                        cluster_tile_m,
+                        params.cta_tile_shape_mnk[0],
+                        params.tail_split_pairs,
+                    )
         else:
             if cutlass.const_expr(params.segmented):
                 tiles_in_expert = self._segment_phase_tiles(
@@ -1507,15 +1512,15 @@ class MoEFusedFc12PersistentTileScheduler(MoESchedulerBase):
             else:
                 tiles_in_expert = (
                     segment_block_count * self._num_fc2_hidden_blocks
-            )
-            if cutlass.const_expr(params.tail_split_pairs):
-                tiles_in_expert = fc12_expert_phase_tiles(
-                    this_expert_token_cnt,
-                    self._num_fc2_hidden_blocks,
-                    cluster_tile_m,
-                    params.cta_tile_shape_mnk[0],
-                    params.tail_split_pairs,
                 )
+                if cutlass.const_expr(params.tail_split_pairs):
+                    tiles_in_expert = fc12_expert_phase_tiles(
+                        this_expert_token_cnt,
+                        self._num_fc2_hidden_blocks,
+                        cluster_tile_m,
+                        params.cta_tile_shape_mnk[0],
+                        params.tail_split_pairs,
+                    )
         state.current_expert_tile_end = (
             state.current_expert_tile_start + tiles_in_expert
         )
