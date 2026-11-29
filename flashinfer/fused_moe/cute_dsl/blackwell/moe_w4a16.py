@@ -55,7 +55,12 @@ class _W4A16Workspace:
 
 
 _kernel_cache: Dict[Tuple, object] = {}
+_SCHED_CAPTURE_POOL_CHUNK = 256
+_SCHED_CAPTURE_POOL_REFILL = 64
+_sched_counter_lock = threading.Lock()
 _sched_counters_by_stream: Dict[Tuple[int, int, int], torch.Tensor] = {}
+# Exclusive, never-reused pre-zeroed capture slots per device: [tensor, next_idx].
+_sched_capture_pools: Dict[int, list] = {}
 
 
 def _is_stream_capturing(device: torch.device) -> bool:
@@ -68,18 +73,51 @@ def _is_stream_capturing(device: torch.device) -> bool:
         return torch.cuda.is_current_stream_capturing()
 
 
+def _ensure_capture_pool(device: torch.device, dev_idx: int) -> None:
+    """Keep pre-zeroed exclusive counter slots ready outside graph capture."""
+    with _sched_counter_lock:
+        pools = _sched_capture_pools.get(dev_idx)
+        remaining = sum(chunk.size(0) - idx for chunk, idx in pools) if pools else 0
+        if remaining >= _SCHED_CAPTURE_POOL_REFILL:
+            return
+    # Zero on an isolated stream and synchronize only that stream so caller
+    # stream work is unaffected while guaranteeing device-visible zeros before
+    # any stream or CUDA Graph capture can claim a slot.
+    init_stream = torch.cuda.Stream(device=device)
+    with torch.cuda.stream(init_stream):
+        chunk = torch.zeros(
+            (_SCHED_CAPTURE_POOL_CHUNK, 2), dtype=torch.int32, device=device
+        )
+    init_stream.synchronize()
+    with _sched_counter_lock:
+        _sched_capture_pools.setdefault(dev_idx, []).append([chunk, 0])
+
+
+def _pop_capture_counter(device: torch.device, dev_idx: int) -> torch.Tensor:
+    """Claim one exclusive pre-zeroed counter slot for a captured graph launch."""
+    with _sched_counter_lock:
+        for entry in _sched_capture_pools.get(dev_idx, ()):
+            chunk, idx = entry
+            if idx < chunk.size(0):
+                entry[1] = idx + 1
+                return chunk[idx]
+    # Fallback when capture occurs before any eager warmup populated the pool.
+    return torch.zeros((2,), dtype=torch.int32, device=device)
+
+
 def _get_sched_counter(device: torch.device) -> torch.Tensor:
     """Return a zero-initialized 2-int32 self-resetting scheduler counter.
 
-    During CUDA Graph capture, allocate graph-owned counter storage from the
-    capturing pool and zero-initialize it on the capturing stream so each graph
-    owns exclusive storage across replays. Outside capture, keep one
-    self-resetting counter per CUDA stream so first-use zero-initialization is
-    ordered on the owning stream and concurrent streams never share a counter.
+    During CUDA Graph capture, claim an exclusive pre-zeroed slot whose initial
+    zero-fill has already completed on device (falling back to capture-local
+    allocation if none is ready), avoiding per-replay memset/fill nodes while
+    preventing aliasing across graphs and eager streams. Outside capture, keep
+    one self-resetting counter per CUDA stream so first-use zero-initialization
+    is ordered on the owning stream and concurrent streams never share state.
     """
-    if _is_stream_capturing(device):
-        return torch.zeros((2,), dtype=torch.int32, device=device)
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    if _is_stream_capturing(device):
+        return _pop_capture_counter(device, dev_idx)
     stream_id = torch.cuda.current_stream(device).cuda_stream
     # CU_STREAM_PER_THREAD (0x2) resolves to distinct per-thread streams.
     thread_key = threading.get_ident() if stream_id == 2 else 0
@@ -88,6 +126,7 @@ def _get_sched_counter(device: torch.device) -> torch.Tensor:
     if counter is None:
         counter = torch.zeros((2,), dtype=torch.int32, device=device)
         _sched_counters_by_stream[key] = counter
+    _ensure_capture_pool(device, dev_idx)
     return counter
 
 

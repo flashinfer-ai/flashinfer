@@ -48,6 +48,7 @@ def _single_rank_layer(
     intermediate: int = 1024,
     knobs=None,
     quantize_input: bool = True,
+    config_overrides: dict | None = None,
 ):
     """MoEEpMegaLayer on one rank (MEGA_NO_DIST) with bf16 staging."""
     import torch
@@ -93,6 +94,8 @@ def _single_rank_layer(
     options = (
         {"knobs": {} if knobs is None else knobs} if backend_name == "w4a16" else {}
     )
+    if config_overrides:
+        options.update(config_overrides)
     mk = config_type(
         intermediate_size=intermediate, top_k=topk, gate_up_clamp=10.0, **options
     )
@@ -422,4 +425,59 @@ def test_mega_layer_multi_size_graphs_and_eager_interleave(
             assert view.shape[0] == t32.hidden_states.shape[0]
             assert torch.equal(view, y32_ref)
     finally:
+        layer.destroy()
+
+
+@pytest.mark.arch_blackwell
+def test_w4a16_scalar_epilogue_survives_captured_tensor_override(monkeypatch, request):
+    """Replaying a graph that copies a noncontiguous epilogue override into
+    workspace.<name> must not corrupt subsequent eager calls using a configured
+    scalar epilogue value."""
+    import torch
+
+    from flashinfer.moe_ep import MoEEpTensors
+
+    _require_blackwell()
+    monkeypatch.setenv("MEGA_NO_DIST", "1")
+    request.getfixturevalue("w4a16_single_rank_runtime")
+
+    layer, problem = _single_rank_layer("w4a16", config_overrides={"fc2_alpha": 2.0})
+    graph = None
+    try:
+        t_default = _random_batch(problem, seed=71, num_tokens=32)
+        layer.warmup(t_default)
+        y_default = layer.forward(t_default).clone()
+        torch.cuda.synchronize()
+
+        noncontig_alpha = torch.full(
+            (2 * problem["num_experts"],), 3.0, dtype=torch.float32, device="cuda"
+        )[::2]
+        assert not noncontig_alpha.is_contiguous()
+        t_override = MoEEpTensors(
+            hidden_states=t_default.hidden_states,
+            topk_ids=t_default.topk_ids,
+            topk_weights=t_default.topk_weights,
+            fc2_alpha=noncontig_alpha,
+        )
+        y_override_ref = layer.forward(t_override).clone()
+        torch.cuda.synchronize()
+        assert not torch.equal(y_override_ref, y_default)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            y_graph = layer.forward(t_override)
+
+        # Interleave eager default -> graph replay (writes 3.0 into workspace.fc2_alpha)
+        # -> eager default (must still use configured scalar 2.0).
+        y_before = layer.forward(t_default).clone()
+        graph.replay()
+        y_after = layer.forward(t_default).clone()
+        torch.cuda.synchronize()
+
+        assert torch.equal(y_before, y_default)
+        assert torch.equal(y_graph, y_override_ref)
+        assert torch.equal(y_after, y_default)
+    finally:
+        if graph is not None:
+            graph.reset()
         layer.destroy()
