@@ -1,0 +1,416 @@
+# Copyright (c) 2026 by FlashInfer team.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Host-only tests of the Cake DDTree round (``flashinfer.cake_ddtree_round``):
+the generated program table against its sources and the host's argument
+order, the stage programs and grids per target, the workspace, the
+rejections of ``prepare`` before any launch, and the AOT registration."""
+
+from __future__ import annotations
+
+import re
+from types import SimpleNamespace
+
+import pytest
+import torch
+from packaging.version import Version
+
+from flashinfer import cake_ddtree_round as host
+from flashinfer.jit import cake_ddtree_round as programs
+from flashinfer.jit import core as jit_core
+from flashinfer.jit.cake_program import GRID_ARGS, TARGET_FLAGS, CakeProgram
+
+pytestmark = pytest.mark.cpu_only
+
+TARGETS = ("sm_110a", "sm_120a", "sm_121a")
+CAPABILITY = {"sm_110a": (11, 0), "sm_120a": (12, 0), "sm_121a": (12, 1)}
+EXPECTED_TARGETS = {
+    "DRAFT_SM110": ("sm_110a",),
+    "DRAFT_SM12X": ("sm_120a", "sm_121a"),
+    "BUILD": ("sm_120a", "sm_121a", "sm_110a"),
+    "VERIFY_N32_SM110": ("sm_110a",),
+    "VERIFY_N64_SM110": ("sm_110a",),
+    "VERIFY_N32_SM120": ("sm_120a",),
+    "VERIFY_N32_SM121": ("sm_121a",),
+    "VERIFY_N64_SM120": ("sm_120a",),
+    "VERIFY_N64_SM121": ("sm_121a",),
+    "ACCEPT_N32": ("sm_120a", "sm_121a", "sm_110a"),
+    "ACCEPT_N64": ("sm_120a", "sm_121a", "sm_110a"),
+}
+
+
+def _pin(monkeypatch, target):
+    # The spec checks the build's target architectures; a CPU runner detects
+    # none, so pin the one under test.
+    major, minor = CAPABILITY[target]
+    monkeypatch.setattr(
+        jit_core.current_compilation_context,
+        "TARGET_CUDA_ARCHS",
+        {(major, f"{minor}a")},
+    )
+
+
+def test_programs_and_targets():
+    assert len(programs.PROGRAMS) == 11
+    assert {getattr(programs, name) for name in EXPECTED_TARGETS} == set(
+        programs.PROGRAMS
+    )
+    for name, targets in EXPECTED_TARGETS.items():
+        assert getattr(programs, name).targets == targets, name
+    assert sum(len(p.targets) for p in programs.PROGRAMS) == 18
+    for n in host.TREE_SIZES:
+        split = getattr(programs, f"VERIFY_N{n}_SM12X")
+        assert split == {
+            "sm_120a": getattr(programs, f"VERIFY_N{n}_SM120"),
+            "sm_121a": getattr(programs, f"VERIFY_N{n}_SM121"),
+        }
+    assert len({p.name for p in programs.PROGRAMS}) == 11
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_program_table_matches_the_sources(monkeypatch, target):
+    _pin(monkeypatch, target)
+    for program in programs.PROGRAMS:
+        if target not in program.targets:
+            continue
+        assert isinstance(program, CakeProgram)
+        assert program.kernel == "kernel_" + program.name
+        assert tuple(program.args[-3:]) == GRID_ARGS
+        assert set(program.tensors) <= set(program.args)
+        assert program.cooperative is False and program.cluster == (1, 1, 1)
+        assert program.needs_device_linking is False
+        kernel, binding = (path.read_text() for path in program.source_paths())
+        assert re.search(rf"\b{program.kernel}\b", kernel)
+        assert re.search(rf"\b{program.kernel}\b", binding)
+        assert f"namespace cake_binding_{program.kernel}" in binding
+        assert "TVM_FFI_DLL_EXPORT_TYPED_FUNC(run," in binding
+        assert '#include "cake_ffi_checks.h"' in binding
+        assert "CAKE_KERNEL_SYMBOL" not in kernel + binding
+        # Programmatic dependent launch exactly where the device code waits on
+        # the previous grid (the draft and the verify).
+        assert program.use_pdl == ("griddepcontrol.wait" in kernel)
+        spec = program.spec(target)
+        flags = [str(flag) for flag in spec.extra_cuda_cflags]
+        tail = [*TARGET_FLAGS[target], "--fmad=false", *program.options_for(target)]
+        assert flags[-len(tail) :] == tail
+        assert "-use_fast_math" not in flags and "--use_fast_math" not in flags
+        assert program.module_name(target).startswith(f"{program.name}_{target}_")
+
+
+def test_digests_differ_per_target():
+    for program in programs.PROGRAMS:
+        digests = {program.digest(t) for t in program.targets}
+        assert len(digests) == len(program.targets), program.name
+
+
+def test_accept_keeps_fused_multiply_add():
+    # The accept's source build passes --fmad=true; every other program none.
+    for program in programs.PROGRAMS:
+        for target in program.targets:
+            options = program.options_for(target)
+            if program in (programs.ACCEPT_N32, programs.ACCEPT_N64):
+                assert options == ("--fmad=true",)
+            else:
+                assert options == ()
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("n_tree", host.TREE_SIZES)
+def test_stage_programs_take_the_host_arguments(target, n_tree):
+    stages = host._stage_programs(target, n_tree)
+    assert set(stages) == {"draft", "build", "verify", "accept"}
+    for stage, program in stages.items():
+        assert target in program.targets
+        host._check_args(stage, program)
+        assert set(host._SCALARS[stage]) == set(program.args) - set(
+            program.tensors
+        ) - set(GRID_ARGS)
+        assert set(host._VIEWS[stage]) <= set(program.tensors)
+    assert stages["build"] is programs.BUILD
+    assert stages["accept"] is getattr(programs, f"ACCEPT_N{n_tree}")
+    if target == "sm_110a":
+        assert stages["draft"] is programs.DRAFT_SM110
+        assert stages["verify"] is getattr(programs, f"VERIFY_N{n_tree}_SM110")
+    else:
+        assert stages["draft"] is programs.DRAFT_SM12X
+        assert stages["verify"] is getattr(programs, f"VERIFY_N{n_tree}_SM12X")[target]
+    assert stages["draft"].use_pdl and stages["verify"].use_pdl
+    assert not stages["build"].use_pdl and not stages["accept"].use_pdl
+
+
+def test_a_mismatched_binding_is_refused():
+    program = programs.BUILD
+    bad = SimpleNamespace(name=program.name, args=tuple(reversed(program.args)))
+    with pytest.raises(RuntimeError, match="the host spells"):
+        host._check_args("build", bad)
+
+
+@pytest.mark.parametrize(
+    "target,n_tree,message",
+    [
+        ("sm_100a", 32, "no cubin for sm_100a"),
+        ("sm_90a", 64, "no cubin for sm_90a"),
+        ("sm_120a", 48, "n_tree must be one of (32, 64), got 48"),
+    ],
+)
+def test_unsupported_stage_programs(target, n_tree, message):
+    with pytest.raises((RuntimeError, ValueError), match=re.escape(message)):
+        host._stage_programs(target, n_tree)
+
+
+@pytest.mark.parametrize("capability", [(9, 0), (10, 0), (10, 3), (8, 9)])
+def test_other_devices_have_no_cubin(monkeypatch, capability):
+    monkeypatch.setattr(host.torch.cuda, "get_device_capability", lambda _i: capability)
+    with pytest.raises(RuntimeError, match=r"no cubin for compute capability"):
+        host.target_for(0)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_target_of_each_device(monkeypatch, target):
+    monkeypatch.setattr(
+        host.torch.cuda, "get_device_capability", lambda _i: CAPABILITY[target]
+    )
+    assert host.target_for(0) == target
+
+
+def test_grids():
+    assert host.grids(170) == {
+        "draft": (170, 1, 1),
+        "build": (1, 1, 1),
+        "verify": (170, 1, 1),
+        "accept": (340, 1, 1),
+    }
+    with pytest.raises(ValueError, match="sm_count must be positive"):
+        host.grids(0)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("n_tree", host.TREE_SIZES)
+def test_workspace_spec(target, n_tree):
+    spec = host.workspace_spec(n_tree, 48, target)
+    for name, (shape, dtype) in spec.items():
+        assert all(isinstance(d, int) and d > 0 for d in shape), (name, shape)
+        assert isinstance(dtype, torch.dtype)
+    # The barrier words: 17 per draft layer and 2 more, 8 per base layer and 1 more.
+    assert spec["bar"] == (
+        (17 * host.DRAFT_LAYERS + 2 + 8 * host.BASE_LAYERS + 1,),
+        torch.int32,
+    )
+    assert spec["draft.tk_partials"][0][0] == 48
+    assert spec["verify.node_argmax"] == ((host.NODES,), torch.int32)
+    assert spec["verify.gdn_stash"] == (
+        (host.GDN_SLOTS, host.NODES, host.STASH_CELL),
+        torch.uint8,
+    )
+    assert spec["verify.kv_tree"][0] == (
+        host.ATTN_SLOTS,
+        2,
+        host.KV_HEADS,
+        host.NODES,
+        host.HEAD_DIM,
+    )
+    assert spec["accept.out_tokens"] == ((host.MAX_ACCEPT + 1,), torch.int32)
+    # The draft's workspace does not depend on the tree size.
+    other = host.workspace_spec(96 - n_tree, 48, target)
+    assert {k: v for k, v in spec.items() if k.startswith("draft.")} == {
+        k: v for k, v in other.items() if k.startswith("draft.")
+    }
+
+
+def _meta(spec):
+    return {
+        name: torch.empty(shape, dtype=dtype, device="meta")
+        for name, (shape, dtype) in spec.items()
+    }
+
+
+def test_prepare_rejects_before_any_launch(monkeypatch):
+    monkeypatch.setattr(host.torch.cuda, "get_device_capability", lambda _i: (12, 0))
+    monkeypatch.setattr(host, "_sm_count", lambda _i: 48)
+    monkeypatch.setattr(host, "_index", lambda _d: 0)
+    capacity, vocab = 9216, 248320
+    state = _meta(host.state_spec(capacity))
+    draft = _meta(host.draft_spec(vocab, capacity))
+    base = _meta(host.base_spec(vocab, capacity))
+    books = _meta(host.codebook_spec())
+    ws = _meta(host.workspace_spec(32, 48, "sm_120a"))
+    kwargs = dict(n_tree=32, vocab=vocab, mask_token=248070)
+    with pytest.raises(
+        ValueError, match=re.escape("n_tree must be one of (32, 64), got 16")
+    ):
+        host.prepare(draft, base, books, state, ws, **{**kwargs, "n_tree": 16})
+    with pytest.raises(ValueError, match="mask_token must be in"):
+        host.prepare(draft, base, books, state, ws, **{**kwargs, "mask_token": vocab})
+    bad_state = dict(
+        state,
+        kv_cache=torch.empty((16, 2, 4, 9200, 256), dtype=torch.float16, device="meta"),
+    )
+    with pytest.raises(ValueError, match="positive multiple of 64, got 9200"):
+        host.prepare(draft, base, books, bad_state, ws, **kwargs)
+    missing = {k: v for k, v in draft.items() if k != "fc_W"}
+    with pytest.raises(ValueError, match=re.escape("draft lacks ['fc_W']")):
+        host.prepare(missing, base, books, state, ws, **kwargs)
+    wrong = dict(base, layer_gx=base["layer_gx"].to(torch.float16))
+    with pytest.raises(
+        ValueError, match=re.escape("base['layer_gx'] must be torch.float32")
+    ):
+        host.prepare(draft, wrong, books, state, ws, **kwargs)
+    small = dict(
+        base, rope_base=torch.empty((8192, 64), dtype=torch.float32, device="meta")
+    )
+    with pytest.raises(
+        ValueError,
+        match=re.escape("base['rope_base'] must be torch.float32 [9216, 64]"),
+    ):
+        host.prepare(draft, small, books, state, ws, **kwargs)
+    # Every tensor passes the shape checks; the meta device is not the round's.
+    with pytest.raises(ValueError, match="is on meta, the round on cuda:0"):
+        host.prepare(draft, base, books, state, ws, **kwargs)
+
+
+_DL = {
+    ("kDLUInt", 8): torch.uint8,
+    ("kDLUInt", 32): torch.uint32,
+    ("kDLUInt", 64): torch.uint64,
+    ("kDLInt", 32): torch.int32,
+    ("kDLFloat", 16): torch.float16,
+    ("kDLFloat", 32): torch.float32,
+}
+
+
+def _binding_dtypes(program) -> dict:
+    """The element type each tensor parameter of ``program``'s binding checks."""
+    (binding,) = [p for p in program.source_paths() if p.name.endswith("_binding.cu")]
+    found = re.findall(
+        r"check_dtype\(a_(\w+?)(?:\.value\(\))?, DLDataType\{(kDL\w+), (\d+), 1\}",
+        binding.read_text(),
+    )
+    return {name: _DL[(code, int(bits))] for name, code, bits in found}
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("n_tree", host.TREE_SIZES)
+def test_prepare_passes_the_binding_dtypes(monkeypatch, target, n_tree):
+    """Every tensor ``prepare`` binds (after the host's views) has the element
+    type the generated binding checks, and every checked tensor is bound."""
+    monkeypatch.setattr(
+        host.torch.cuda, "get_device_capability", lambda _i: CAPABILITY[target]
+    )
+    monkeypatch.setattr(host, "_sm_count", lambda _i: 48)
+    monkeypatch.setattr(host, "_index", lambda _d: 0)
+    monkeypatch.setattr(host, "_check", lambda *a, **k: None)
+    monkeypatch.setattr(host, "_entry", lambda program, target: None)
+    capacity, vocab = 9216, 248320
+    rnd = host.prepare(
+        _meta(host.draft_spec(vocab, capacity)),
+        _meta(host.base_spec(vocab, capacity)),
+        _meta(host.codebook_spec()),
+        _meta(host.state_spec(capacity)),
+        _meta(host.workspace_spec(n_tree, 48, target)),
+        n_tree=n_tree,
+        vocab=vocab,
+        mask_token=248070,
+    )
+    for stage, launch in rnd._launches.items():
+        want = _binding_dtypes(launch.program)
+        bound = {}
+        for name, value in zip(host._PARAMS[stage], launch.args, strict=False):
+            if isinstance(value, torch.Tensor):
+                bound[name] = value.dtype
+            elif value is None:  # an optional tensor the round does not pass
+                assert name in ("cand_token", "cand_logp", "cand_state"), name
+                want.pop(name)
+        assert bound == want, (
+            stage,
+            {
+                k: (bound.get(k), want.get(k))
+                for k in set(bound) | set(want)
+                if bound.get(k) != want.get(k)
+            },
+        )
+        assert launch.args[len(host._PARAMS[stage]) :] == host.grids(48)[stage]
+
+
+# --- AOT registration -----------------------------------------------------------
+
+
+def _registered(monkeypatch, sm_capabilities):
+    from flashinfer import aot
+
+    calls = []
+    monkeypatch.setattr(
+        aot,
+        "gen_cake_ddtree_round_aot_modules",
+        lambda target: calls.append(target) or [],
+    )
+    for attr in dir(aot):
+        if (
+            attr.startswith("gen_")
+            and "_module" in attr
+            and attr not in ("gen_all_modules", "gen_cake_ddtree_round_aot_modules")
+        ):
+            result = (
+                [SimpleNamespace(name=attr)]
+                if attr.endswith("_modules")
+                else SimpleNamespace(name=attr)
+            )
+            monkeypatch.setattr(aot, attr, lambda *a, _r=result, **k: _r)
+    monkeypatch.setattr(aot, "_gen_blackwell_bf16_bmm_aot_specs", lambda caps: [])
+    monkeypatch.setattr(aot, "get_cuda_version", lambda: Version("13.5"))
+    aot.gen_all_modules(
+        [],
+        [],
+        [],
+        [],
+        [False],
+        [],
+        sm_capabilities,
+        False,
+        False,
+        False,
+        False,
+        False,
+        False,
+        False,
+    )
+    return calls
+
+
+@pytest.mark.parametrize(
+    "caps,expected",
+    [
+        ({"sm110a_exact": True}, ["sm_110a"]),
+        ({"sm120a_exact": True}, ["sm_120a"]),
+        ({"sm121a_exact": True}, ["sm_121a"]),
+        (
+            {"sm110a_exact": True, "sm120a_exact": True, "sm121a_exact": True},
+            ["sm_110a", "sm_120a", "sm_121a"],
+        ),
+        # Family or non-exact targets do not register the exact-target programs.
+        ({"sm110": True, "sm120": True, "sm120f": True, "sm121": True}, []),
+        ({"sm100a_exact": True, "sm100": True}, []),
+    ],
+)
+def test_aot_registers_each_exact_target(monkeypatch, caps, expected):
+    assert _registered(monkeypatch, caps) == expected
+
+
+def test_aot_specs_per_target(monkeypatch):
+    for target in TARGETS:
+        _pin(monkeypatch, target)
+        names = [spec.name for spec in programs.aot_specs(target)]
+        expected = [
+            p.module_name(target) for p in programs.PROGRAMS if target in p.targets
+        ]
+        assert names == expected and len(names) == 6
