@@ -15,7 +15,10 @@ publishes the plan through counters for its entire grid (``sizes_ready`` and
 loop. TMA-B alone waits per tile: before every FC1 tile it acquires its expert's
 ``fc1_sf_ready`` or, under the pull dispatch with ``pull_tile_ready``, its token
 tile's ``fc1_tile_ready``, and Gather-B issues the tile's rows only behind that
-gate. The FC12 extension's scheduler-side FC1 ready counter stays unused.
+gate. Under the pull dispatch's walk the same counts publish the index lists,
+which the walk writes route by route: this kernel waits for no
+``metadata_ready``, and Gather-B loads a tile's gather indices behind the gate
+as well. The FC12 extension's scheduler-side FC1 ready counter stays unused.
 
 There are no transfer warps into an expert pool: FC1 gathers straight from the
 dense received plane, and the FC2 epilogue warps push each route's partial into
@@ -378,7 +381,6 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             "pull_warps": OptionalRequirement(int),
             "gather_b_warps": OptionalRequirement(int),
             "token_ab_stages": OptionalRequirement(int),
-            "pull_acquire_in_copy": OptionalRequirement(bool),
             "fc1_token_pool": OptionalRequirement(bool),
             "fc1_token_pool_capacity": OptionalRequirement(int),
             "fc1_token_pool_fallback": OptionalRequirement(str),
@@ -745,6 +747,9 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 "num_scheduler_consumer_threads": self.scheduler_consumer_thread_count,
                 "gather_b_warps": self.active_gather_b_warp_count,
                 "fc1_token_pool_bounded": self.token_pool_capacity > 0,
+                # The walk writes each route's index lists as it fetches the route
+                # (``_open_walk_claim``), behind the token tile's readiness count.
+                "gather_index_after_gate": self.token_comm.pull_walks,
                 "num_accumulator_consumer_warps_per_cta": len(self.epilogue_warp_ids),
                 "communication_enabled": True,
                 # No token-back path exists in this component, so results never
@@ -3610,17 +3615,22 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             iket.range_push("genphase.epilogue")
             # FC1 reads the pool-aligned top-k scores and FC2 reads the routing
             # records; both land with the same counter. With a shared expert's entry
-            # head the epilogue waits for it at its first routed tile instead.
+            # head the epilogue waits for it at its first routed tile instead. Under
+            # the pull dispatch's walk a tile's records land with its readiness
+            # count, which its FC1 tile passed before its accumulator, and its FC2
+            # tile behind that, came to the epilogue.
             entry_waits = {}
             if cutlass.const_expr(self.shared_entry_head):
                 entry_waits = dict(
                     shared_expert_marker=self.local_expert_count,
-                    routed_entry_wait=self._wait_metadata_ready,
+                    routed_entry_wait=None
+                    if self.token_comm.pull_walks
+                    else self._wait_metadata_ready,
                     fc2_entry_wait=self._wait_outputs_zeroed
                     if self.reduce_topk_in_kernel
                     else None,
                 )
-            else:
+            elif cutlass.const_expr(not self.token_comm.pull_walks):
                 iket.range_push("epilogue.wait_metadata_ready")
                 spin_wait(
                     self._device_workspace.ptr(self.token_comm.metadata_ready_region),
@@ -3693,8 +3703,13 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                     self.gather_b_warp_ids[0] + self.active_gather_b_warp_count
                 ):
                     iket.range_push("genphase.gather_b1")
+                    # Under the pull dispatch's walk a token tile's count publishes
+                    # its gather indices too, and Gather-B loads them behind TMA-B's
+                    # gate; otherwise it waits for the whole index lists once.
                     gather_entry_wait = {}
-                    if cutlass.const_expr(self.shared_entry_head):
+                    if cutlass.const_expr(
+                        self.shared_entry_head and not self.token_comm.pull_walks
+                    ):
                         # The same waits, at the first routed tile this warp gathers.
                         gather_entry_wait = dict(
                             entry_wait=functools.partial(
@@ -3704,7 +3719,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                                 linear_cta_idx,
                             )
                         )
-                    else:
+                    elif cutlass.const_expr(not self.token_comm.pull_walks):
                         iket.range_push("gather_b1.wait_input_ready")
                         # `gather_index` is local, published by this rank's index-copy CTAs
                         # (the planners under the Sentinel dispatch). Payload readiness is

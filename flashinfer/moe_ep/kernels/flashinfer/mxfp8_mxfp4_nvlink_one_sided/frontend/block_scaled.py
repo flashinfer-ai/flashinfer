@@ -301,12 +301,6 @@ class BlockScaledMoeConfig:
     # cluster (4, 1)). Eight take the fourth warpgroup, which the pull warps also
     # use.
     gather_b_warps: Optional[int] = None
-    # Pull dispatch with walking CTAs: the index-copy CTAs acquire the source
-    # ranks' expert-id releases before they count into the index lists'
-    # completion, which the walking CTAs then wait for alone (None: the kernel
-    # default, on; False: every walking CTA acquires them itself after its
-    # index copy). Other dispatches ignore it.
-    pull_acquire_in_copy: Optional[bool] = None
     # Pull dispatch with walking CTAs: claim each route's landing slot and fetch
     # a row past a claim's first few only if its slot was won, so a source token
     # travels about once per target rank rather than once per route (None or
@@ -709,7 +703,6 @@ class BlockScaledMoeConfig:
                     "gather_b_warps at N64 on cluster (4, 1) is two; leave it None."
                 )
         for name in (
-            "pull_acquire_in_copy",
             "pull_walk_dedup",
             "pull_tile_ready",
             "fc1_token_pool",
@@ -1778,8 +1771,6 @@ class BlockScaledSymmBuffer:
             impl_fields["pull_warps"] = cfg.pull_warps
         if cfg.resolved_gather_b_warps is not None:
             impl_fields["gather_b_warps"] = cfg.resolved_gather_b_warps
-        if cfg.pull_acquire_in_copy is not None:
-            impl_fields["pull_acquire_in_copy"] = cfg.pull_acquire_in_copy
         if cfg.pull_walk_dedup:
             impl_fields["pull_walk_dedup"] = True
         if cfg.pull_tile_ready is not None:

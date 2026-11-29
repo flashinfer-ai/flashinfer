@@ -23,13 +23,15 @@ The rest runs on the target rank:
                verifying their bytes and rewriting their scale factors into the
                layout the block-scaled MMA wants
   pull         one helper CTA folds the received count rows into per-expert
-               sizes, the processing order and the row-space prefixes; the
-               exchange and pusher CTAs copy slices of the received lists into
-               the index lists, and the exchange CTAs leave; the helper and the
-               pushers then walk this rank's routes in processing order and
-               fetch each row from its source rank's staging, or with
-               ``pull_warps`` the main kernel fetches and this grid ends with
-               the plan ("Pull dispatch")
+               sizes, the processing order, the row-space prefixes and where
+               each expert's routes sit in the received lists, and the exchange
+               CTAs leave once their lists are out; the helper and the pushers
+               then walk this rank's routes in processing order, read each one
+               out of the received lists, write its index lists and fetch its
+               row from its source rank's staging, or with ``pull_warps`` the
+               exchange and pusher CTAs copy the lists into the index lists, the
+               main kernel fetches and this grid ends with the plan ("Pull
+               dispatch")
 
 The exchange CTAs leave instead of joining that last phase because the dependent
 main kernel sizes its grid to fill the device: whatever this component holds comes
@@ -38,7 +40,8 @@ as nothing depends on it.
 
 Contrast with ``communication/nvlink_domain/token_comm.py``, which pays three
 round trips (size broadcast, metadata push, activation pull) and cannot start the
-bulk activation transfer until the second one lands.
+bulk activation transfer until the second one lands. Under the pull dispatch here
+one round of lists precedes the fetches.
 
 Row spaces
 ----------
@@ -83,36 +86,42 @@ order (``topk_index_inbox``, ``topk_score_inbox``, one chunk's room per exchange
 CTA in a source's slab), padded to whole 16-byte vectors with sentinel words.
 
 The rows and the list words announce their own arrival, as the Sentinel inbox
-does: every word of the three inboxes holds the 0xFFFFFFFF init sentinel in
-both ping-pong buffers from allocation on, and no word sent into them takes that
-value (a score whose bits do travels as 0x7FFFFFFF). The helper and every
-index-copy CTA poll the count rows with relaxed system loads and run the same
-fold and ranking on them, which break ties the same way in every CTA (by expert
-index, except that the CTA-wide ranking of 33 to 64 local experts alternates the
-two halves of the local experts, 0, half, 1, half + 1, ...; see
-``_rank_by_counting_in_cta``), so they agree on the processing order without a
-hand-off. An index-copy CTA then derives where each (source, chunk, expert)
-segment starts in the lists and among the expert's routes, takes
-an equal slice of all list positions, polls each position's route and score
-words, writes the gather index, the routing record and the score, resets the
-words it read to the sentinel, and adds one to ``metadata_ready``. The helper
-resets the count rows on its way out, after its refine or walk, which opened
-only once ``metadata_ready`` showed every slice copied, or, when the main
-kernel's pull warps fetch the rows, once it has seen ``metadata_ready``
-complete itself.
+does: every word of the inboxes holds the 0xFFFFFFFF init sentinel in both
+ping-pong buffers from allocation on, and no word sent into them takes that
+value (a score whose bits do travels as 0x7FFFFFFF). The helper polls the count
+rows with relaxed system loads and folds and ranks them into the plan. For the
+walking CTAs it then publishes, after the prefixes and behind
+``metadata_ready``, where each expert's routes sit in the lists: per expert and
+(source, chunk), in ring order beginning at this rank, each source's chunks in
+order, the rank of the segment's first route among the expert's routes and its
+word in the index inbox (``_publish_route_table``). A walking warp then finds
+each route it claims, the expert's route of some rank, in its expert's row of
+that table (``_resolve_walk_routes``), polls its route and score words, writes
+the gather index, the routing record and the score at the route's data row, and
+resets the words it read to the sentinel. The helper resets the count rows on
+its way out. With the main kernel's pull warps every index-copy CTA runs the
+same fold and ranking on the same rows itself, which break ties the same way in
+every CTA (by expert index, except that the CTA-wide ranking of 33 to 64 local
+experts alternates the two halves of the local experts, 0, half, 1, half + 1,
+...; see ``_rank_by_counting_in_cta``), so they agree on the processing order
+without a hand-off; it derives the same segment starts, takes an equal slice of
+all list positions, writes their index lists, resets their words and adds one to
+``metadata_ready``, and the helper resets the count rows once it has seen
+``metadata_ready`` complete.
 
 Under the pull dispatch each exchange CTA also adds one to its destination's
-``topk_ready[source]`` with a system-scope release once its writes have
-completed. With walking CTAs the index-copy CTAs acquire those releases, each
-source by one of them, before they count into ``metadata_ready``, so the walking
-CTAs' wait for the index lists carries them (``pull_acquire_in_copy``, on by
-default; off, every walking CTA acquires all W slots before its first fetch);
-every lane of a main-kernel pull warp acquires all W before its first fetch.
-That edge orders every source's staged activations before the fetches (see
-"Pull dispatch"). A rank's resets precede the writes two rounds later into the
-same ping-pong buffer: they complete with the rank's communication grid, and
-every peer acquires the rank's ``topk_ready`` release of the next round before
-the peer's grid of the round after that starts.
+``topk_ready[source]`` with a system-scope release. With walking CTAs it does so
+at entry: the release vouches for the source's staging, which precedes its
+grid, and for its resets of earlier rounds, and the lists announce their own
+arrival, so it waits for nothing the CTA sends. Every walking CTA acquires all W
+before its first fetch. With the main kernel's pull warps, which read the lists
+behind the release, it follows the CTA's writes, and every lane of a pull warp
+acquires all W before its first fetch. That edge orders every source's staged
+activations before the fetches (see "Pull dispatch"). A rank's resets precede
+the writes two rounds later into the same ping-pong buffer: they complete with
+the rank's communication grid, and every peer acquires the rank's
+``topk_ready`` release of the next round before the peer's grid of the round
+after that starts.
 
 Sentinel top-k inbox
 -------------------
@@ -165,12 +174,14 @@ launched for as long as it takes, and trap only once every source's
 
 Pull dispatch
 -------------
-Under the pull dispatch no source rank sends payload. The expert-id lists, the
-helper and the index copy run as "Expert-id lists" describes, with the pusher
-CTAs copying slices of the lists as well; the helper and the pusher CTAs then
-walk this rank's routes in processing order and fetch the rows themselves. A
-warp claims up to ``pull_chunk_rows`` consecutive routes of one token tile of one
-expert at a time, and each route's landing slot names its source rank and token.
+Under the pull dispatch no source rank sends payload. The expert-id lists and
+the helper run as "Expert-id lists" describes; the helper and the pusher CTAs
+then walk this rank's routes in processing order and fetch the rows themselves,
+from the plan's prefixes on: no copy of the lists precedes the walk. A warp
+claims up to ``pull_chunk_rows`` consecutive routes of one token tile of one
+expert at a time, reads them out of the lists (``_resolve_walk_routes``) and
+writes their index lists, and each route's landing slot names its source rank
+and token.
 The warp streams the token's data row out of the source rank's staged
 activations through a ring of SMEM rows into the landing slot, and the row's
 lane loads the token's scale factors out of the source rank's staged scale
@@ -182,8 +193,8 @@ slots the current claim's last rows free take the next claim's first fetches,
 so the ring stays full from claim to claim (``pull_overlaps_claims``). Once the stores have completed the warp adds the
 chunk's rows to their token tile's
 ``fc1_tile_ready`` (``pull_tile_ready``, on by default; a claim never crosses a
-tile), which certifies the tile's data rows as well as its scale factors, and
-each FC1 tile waits only for its own tile's routes. Token tiles become ready one
+tile), which certifies the tile's data rows, its scale factors and its index
+lists, and each FC1 tile waits only for its own tile's routes. Token tiles become ready one
 after another in the order the main kernel processes them, from the end of the
 plan on: the rows claimed but not yet landed span only a few experts at a time.
 An N64 token tile shares its scale-factor atom with the next tile, so there, or
@@ -224,15 +235,11 @@ all of the launch's routes fit and zero otherwise, so a launch then runs one
 path throughout.
 
 The staged activations precede the source rank's communication grid in stream
-order, so its system-scope ``topk_ready`` releases cover them. Under
-``pull_acquire_in_copy`` index-copy CTA i of C acquires the ``topk_ready`` of
-sources i, i + C, ... at system scope before its ``metadata_ready`` add, so the
-copiers between them acquire every source before ``metadata_ready`` completes,
-and every walking CTA acquires ``metadata_ready`` complete before its first
-fetch (without it, every walking CTA acquires every source's ``topk_ready``
-itself), so every source's staging happens before the first fetch; a global
-proxy fence then orders that generic acquire before the bulk loads of the data
-rows, which read through the async proxy. The data rows land through the async
+order, so its system-scope ``topk_ready`` releases cover them. Every walking CTA
+acquires every source's ``topk_ready`` at system scope while it stages the
+plan's tables, so every source's staging happens before its first fetch; a
+global proxy fence then orders those generic acquires before the bulk loads of
+the data rows, which read through the async proxy. The data rows land through the async
 proxy as well, so the warp fences again between their completion and its
 release of the count; the scale-factor stores precede that release in program
 order and through the warp barrier. A source rank restages only after its
@@ -240,9 +247,9 @@ counter combine's tail barrier, which every rank enters only once its own
 communication grid, and with it every fetch it issued, has completed.
 
 With ``pull_warps`` the main kernel fetches instead (``run_pull_warp``) and this
-grid ends with the plan: the exchange CTAs and the pusher CTAs copy the lists,
-and they and the helper leave once the index lists are out, so their SMs go to
-the main kernel. Up to four warps of every main-kernel CTA pull through
+grid ends with the plan: the exchange CTAs and the pusher CTAs copy the lists
+into the index lists (``_run_index_copy``), and they and the helper leave once
+the index lists are out, so their SMs go to the main kernel. Up to four warps of every main-kernel CTA pull through
 registers, one row at a time: each lane loads its 16-byte vectors of the row
 out of the source rank's staging and stores them into the landing slot with
 generic accesses. A landing slot depends only on the
@@ -617,6 +624,9 @@ class GenphaseTokenComm(KernelComponent):
     # Pull dispatch with ``pull_tile_ready`` only: the routes landed per token
     # tile of the processing order, which the main kernel's FC1 gate reads.
     fc1_tile_ready_region: ClassVar[str] = "genphase.token_comm.fc1_tile_ready"
+    # Pull dispatch with walking CTAs only: per local expert, where its routes sit
+    # in the received lists (``_publish_route_table``).
+    route_table_region: ClassVar[str] = "genphase.token_comm.route_table"
     # Pull dispatch with ``fc1_token_pool`` only: each route's data row at its
     # data row of the pool, or with ``fc1_token_pool_capacity`` at its route's
     # row in processing order (see "Pull dispatch"), FC1's token operand.
@@ -820,7 +830,6 @@ class GenphaseTokenComm(KernelComponent):
             "comm_pull_lead_rows": OptionalRequirement(int),
             "comm_exchange_ctas": OptionalRequirement(int),
             "pull_warps": OptionalRequirement(int),
-            "pull_acquire_in_copy": OptionalRequirement(bool),
             "pull_walk_dedup": OptionalRequirement(bool),
             "pull_tile_ready": OptionalRequirement(bool),
             "fc1_token_pool": OptionalRequirement(bool),
@@ -864,13 +873,6 @@ class GenphaseTokenComm(KernelComponent):
             if self.main_pull_warps
             else type(self).pull_chunk_rows,
         )
-        # Under the walking CTAs' pull: the index-copy CTAs acquire the sources'
-        # ``topk_ready`` before they count into ``metadata_ready``, and the walking
-        # CTAs take that edge from the index lists' completion instead of acquiring
-        # it themselves (see "Pull dispatch").
-        self.pull_acquire_in_copy = bool(
-            impl_desc.get("pull_acquire_in_copy", True)
-        ) and (self.dispatch_protocol == "pull" and self.main_pull_warps == 0)
         # Under the walking CTAs' pull: a walking warp claims each route's
         # landing slot and fetches a row past its claim's first few only if it
         # won the slot, so a source token travels about once per target rank
@@ -1245,6 +1247,16 @@ class GenphaseTokenComm(KernelComponent):
         )
 
     @property
+    def route_table_segments(self) -> int:
+        """(source rank, source chunk) list segments of one local expert, the live columns of ``route_table``."""
+        return self.world_size * self.exchange_cta_count
+
+    @property
+    def route_table_columns(self) -> int:
+        """Columns of a ``route_table`` row: its segments padded to whole warps, which the walk reads 32 at a time."""
+        return int(round_up(self.route_table_segments, 32))
+
+    @property
     def exchange_chunk_routes(self) -> int:
         """Routes of the top-k plane one pull exchange CTA sorts, whole 16-byte vectors of ids."""
         return int(round_up(ceil_div(self.routes_per_rank, self.exchange_cta_count), 4))
@@ -1552,17 +1564,23 @@ class GenphaseTokenComm(KernelComponent):
     def index_copy_cta_count(self) -> int:
         """CTAs that copy the pull dispatch's route lists into the index lists, one slice each.
 
-        The exchange CTAs and the pusher CTAs, which push nothing under the pull
-        dispatch and would otherwise wait for the lists, or, when the main
-        kernel's pull warps fetch the rows, copy and leave. The helper, whose
-        ranking and prefixes the other roles wait for, copies nothing.
+        Only where the main kernel's pull warps fetch the rows: the exchange CTAs
+        and the pusher CTAs, which push nothing under the pull dispatch, copy and
+        leave. The helper, whose ranking and prefixes the other roles wait for,
+        copies nothing. The walking CTAs write the index lists of the routes they
+        fetch themselves (``_open_walk_claim``), so with them nothing copies.
         """
+        if self.pull_walks:
+            return 0
         return self.exchange_cta_count + self.pusher_cta_count
 
     @property
     def metadata_ready_target(self) -> int:
+        """Adds that complete ``metadata_ready``: one per planner under the Sentinel dispatch, one per index-copy CTA under the pull dispatch with the main kernel's pull warps, and under the walk the helper's, once the route table is out."""
         if self.dispatch_protocol == "sentinel":
             return self.world_size
+        if self.pull_walks:
+            return 1
         return self.index_copy_cta_count
 
     @property
@@ -1600,8 +1618,6 @@ class GenphaseTokenComm(KernelComponent):
             parts.append(f"depth{self.pusher_pipeline_depth}")
         if self.pull_walks:
             parts.append(f"pull{self.pull_chunk_rows}x{self.pull_pipeline_depth}")
-            if self.pull_acquire_in_copy:
-                parts.append("copyacq")
             if self.pull_walk_dedup:
                 parts.append("dedup")
             if self.pull_tile_ready:
@@ -1917,6 +1933,15 @@ class GenphaseTokenComm(KernelComponent):
                 buffer_space="local",
                 byte_alignment=128,
                 reset="tail_reset",
+            )
+        if self.pull_walks:
+            workspace.register(
+                self.route_table_region,
+                cutlass.Int64,
+                (self.local_expert_bucket_count, self.route_table_columns),
+                buffer_space="local",
+                stride=(self.route_table_columns, 1),
+                byte_alignment=256,
             )
         if self.stamps:
             # Rewritten every launch; the readout takes whichever launch ran last.
@@ -2698,14 +2723,15 @@ class GenphaseTokenComm(KernelComponent):
                 activation,
                 activation_sf,
                 staging_peer_rank_ptr_mapper,
+                local_rank,
             )
         elif cutlass.const_expr(self.dispatch_protocol == "sentinel"):
             self._run_refine(device_workspace, smem_base, linear_cta_idx, thread_idx)
         if cutlass.const_expr(self.dispatch_protocol == "pull"):
-            # Every index-copy CTA had read the count rows before the walk
-            # opened; the helper resets them on its way out. When the main
-            # kernel's pull warps fetch the rows the helper does not walk, so it
-            # waits for the index lists itself.
+            # The walking CTAs read the route table rather than the count rows;
+            # the helper resets them on its way out. When the main kernel's pull
+            # warps fetch the rows the helper does not walk, so it waits for the
+            # index lists, whose CTAs read the rows too, itself.
             if linear_cta_idx == Int32(self.helper_cta_index):
                 if cutlass.const_expr(not self.pull_walks):
                     if thread_idx == Int32(0):
@@ -2809,6 +2835,7 @@ class GenphaseTokenComm(KernelComponent):
         if thread_idx == Int32(0):
             cute.arch.mbarrier_init(load_mbarrier, 1)
         cute.arch.mbarrier_init_fence()
+        warps = threads // 32
         for bucket_round in cutlass.range_constexpr(ceil_div(bucket_count, threads)):
             bucket = Int32(bucket_round * threads) + thread_idx
             if bucket < Int32(bucket_count):
@@ -2833,6 +2860,22 @@ class GenphaseTokenComm(KernelComponent):
                         topk_scores.iterator.toint() + Int64(chunk_begin) * Int64(4),
                         load_mbarrier,
                         chunk_routes * Int32(4),
+                    )
+        if cutlass.const_expr(self.pull_walks):
+            # The release vouches for this rank's staging, which precedes this
+            # grid, and for the resets of earlier rounds; the lists announce
+            # their own arrival, so it needs nothing this CTA sends and leaves
+            # while the chunk loads. The first lane of warp ``d % warps``
+            # releases destination d.
+            for release_round in cutlass.range_constexpr(ceil_div(world, warps)):
+                released = Int32(release_round * warps) + warp_idx
+                if (lane_idx == Int32(0)) & (released < Int32(world)):
+                    self._release_topk_ready(
+                        device_workspace,
+                        peer_rank_ptr_mapper,
+                        local_rank,
+                        released,
+                        pingpong_buffer,
                     )
         cute.arch.mbarrier_wait(load_mbarrier, 0)
         if thread_idx == Int32(0):
@@ -3021,7 +3064,6 @@ class GenphaseTokenComm(KernelComponent):
             (local_rank * Int32(self.exchange_cta_count) + chunk)
             * Int32(chunk_capacity)
         ) * Int64(4)
-        warps = threads // 32
         for destination_round in cutlass.range_constexpr(ceil_div(world, warps)):
             destination = Int32(destination_round * warps) + warp_idx
             if (lane_idx == Int32(0)) & (destination < Int32(world)):
@@ -3071,18 +3113,24 @@ class GenphaseTokenComm(KernelComponent):
                             list_bytes,
                         )
                 cute.arch.cp_async_bulk_commit_group()
-                cute.arch.cp_async_bulk_wait_group(0)
-                self._clear_previous_topk_ready(
-                    device_workspace, destination, pingpong_buffer
-                )
-                # One add per exchange CTA of this rank; the destination's
-                # walking CTAs wait for all of them.
-                own_ready_slot = (
-                    device_workspace.ptr(self.topk_ready_region) + local_rank
-                )
-                red_async_add_release_sys_u32(
-                    own_ready_slot.toint() + peer_offset, Int32(1)
-                )
+                if cutlass.const_expr(self.pull_walks):
+                    # The CTA leaves next; the lists only have to leave its SMEM.
+                    cute.arch.cp_async_bulk_wait_group(0, read=True)
+                else:
+                    # The main kernel's pull warps read the lists behind the
+                    # release (``_pull_before_plan``), so it follows them.
+                    cute.arch.cp_async_bulk_wait_group(0)
+                    self._clear_previous_topk_ready(
+                        device_workspace, destination, pingpong_buffer
+                    )
+                    # One add per exchange CTA of this rank; the destination's
+                    # pull warps wait for all of them.
+                    own_ready_slot = (
+                        device_workspace.ptr(self.topk_ready_region) + local_rank
+                    )
+                    red_async_add_release_sys_u32(
+                        own_ready_slot.toint() + peer_offset, Int32(1)
+                    )
         cute.arch.sync_threads()
         if thread_idx == Int32(0):
             self.stamp_plan_step(device_workspace, "x_released", chunk)
@@ -3233,6 +3281,26 @@ class GenphaseTokenComm(KernelComponent):
                 own_ready_slot.toint() + peer_offset, Int32(1)
             )
         iket.range_pop()
+
+    @cute.jit
+    def _release_topk_ready(
+        self,
+        device_workspace: DeviceWorkspace,
+        peer_rank_ptr_mapper: SymmetricBufferDevice,
+        local_rank: Int32,
+        destination: Int32,
+        pingpong_buffer: Int32,
+    ) -> None:
+        """Add one to ``destination``'s ``topk_ready[local_rank]`` with a system-scope release (pull dispatch).
+
+        One add per exchange CTA of this rank, after it zeroed the slot that
+        ``destination`` writes in the other ping-pong buffer
+        (``_clear_previous_topk_ready``); the destination acquires all of them.
+        """
+        self._clear_previous_topk_ready(device_workspace, destination, pingpong_buffer)
+        peer_offset = peer_rank_ptr_mapper.map(Int64(0), destination, Int64(0))
+        own_ready_slot = device_workspace.ptr(self.topk_ready_region) + local_rank
+        red_async_add_release_sys_u32(own_ready_slot.toint() + peer_offset, Int32(1))
 
     @cute.jit
     def _clear_previous_topk_ready(
@@ -3564,7 +3632,7 @@ class GenphaseTokenComm(KernelComponent):
         copier: Int32,
         thread_idx: Int32,
     ) -> None:
-        """Copy one slice of the received route lists into the index lists (pull dispatch).
+        """Copy one slice of the received route lists into the index lists (pull dispatch, main-kernel pull warps).
 
         The lists of every (source, chunk), laid end to end in that order, are cut
         into ``index_copy_cta_count`` equal slices, and ``copier`` takes its own.
@@ -3586,10 +3654,7 @@ class GenphaseTokenComm(KernelComponent):
 
         The rows and the list words announce their own arrival (see "Expert-id
         lists"); each list word is reset to the sentinel once read. The CTA adds one to
-        ``metadata_ready`` once its slice is written; under ``pull_acquire_in_copy``
-        it first acquires the ``topk_ready`` of sources ``copier``, ``copier +
-        index_copy_cta_count``, ..., so ``metadata_ready`` complete covers every
-        source's release.
+        ``metadata_ready`` once its slice is written.
         """
         threads = self.threads_per_cta
         lane_idx = thread_idx % Int32(32)
@@ -3882,15 +3947,6 @@ class GenphaseTokenComm(KernelComponent):
                     thread_idx,
                 )
 
-        if cutlass.const_expr(self.pull_acquire_in_copy):
-            # Thread k acquires source copier + k * copiers, so the copiers between
-            # them acquire every source before metadata_ready can complete.
-            for source_round in cutlass.range_constexpr(
-                ceil_div(world, self.index_copy_cta_count)
-            ):
-                source_rank = copier + Int32(source_round * self.index_copy_cta_count)
-                if (thread_idx == Int32(source_round)) & (source_rank < Int32(world)):
-                    self._acquire_source_ready(device_workspace, source_rank)
         cute.arch.sync_threads()
         if thread_idx == Int32(0):
             red_async_add_release_gpu_s32(
@@ -4030,8 +4086,9 @@ class GenphaseTokenComm(KernelComponent):
 
         Every source sends one count row per exchange CTA into this rank's count
         inbox; the rows announce their own arrival (see "Expert-id lists"). Each
-        index-copy CTA runs the same fold and ranking on the same rows itself
-        (``_plan_from_count_rows``), so nothing here gates the index lists.
+        index-copy CTA of the main kernel's pull warps runs the same fold and
+        ranking on the same rows itself (``_plan_from_count_rows``), so nothing
+        here gates its index lists.
 
         ``expert_num_tokens`` and its flag go out before the prefixes: the main kernel's
         scheduler only needs the sizes to lay out work and start streaming weights,
@@ -4124,7 +4181,111 @@ class GenphaseTokenComm(KernelComponent):
                 device_workspace.ptr(self.prefix_ready_region), Int32(1)
             )
             self.stamp(device_workspace, self.stamp_helper, Int32(1))
+        if cutlass.const_expr(self.pull_walks):
+            # The walk reads the route table from its first claim's routes on,
+            # after it has staged its tables from the prefixes, so the table
+            # follows them behind its own count.
+            self._publish_route_table(
+                device_workspace, smem_base, local_rank, thread_idx, lane_idx, warp_idx
+            )
+            cute.arch.sync_threads()
+            if thread_idx == Int32(0):
+                red_async_add_release_gpu_s32(
+                    device_workspace.ptr(self.metadata_ready_region), Int32(1)
+                )
         iket.range_pop()
+
+    @cute.jit
+    def _publish_route_table(
+        self,
+        device_workspace: DeviceWorkspace,
+        smem_base: cute.Pointer,
+        local_rank: Int32,
+        thread_idx: Int32,
+        lane_idx: Int32,
+        warp_idx: Int32,
+    ) -> None:
+        """Publish where each expert's routes sit in the received lists, for the walk (pull dispatch).
+
+        Row ``e`` of ``route_table`` holds expert ``e``'s list segments in ring
+        order, segment ``g`` being chunk ``g % X`` of the source ``g // X``
+        places after this rank: the rank of the segment's first route among the
+        expert's routes in the low word, and the inbox word of that route in the
+        high word. The expert's route of rank ``q`` is then the word ``q - rank``
+        past the start of the last segment whose rank is at most ``q``; an empty
+        segment shares its rank with the next one and is never the last.
+
+        From the count rows in ``helper_chunk_counts``: one CTA-wide scan of all
+        rows gives every segment's start in its list (``copy_segment_base``, its
+        prefix less its list's first), and the CTA's threads split the experts'
+        segments into equal runs, each thread summing its run, then writing its
+        entries from the runs before it of the same expert (``copy_row_base``).
+        """
+        world = self.world_size
+        chunks = self.exchange_cta_count
+        buckets = self.local_expert_bucket_count
+        threads = self.threads_per_cta
+        experts = self.experts_per_rank
+        segments = self.route_table_segments
+        counts = self._smem_workspace.tensor(self.helper_chunk_counts_region, smem_base)
+        prefix = self._smem_workspace.tensor(self.copy_segment_base_region, smem_base)
+        run_totals = self._smem_workspace.tensor(self.copy_row_base_region, smem_base)
+        _flat_exclusive_scan(
+            counts,
+            prefix,
+            self._smem_workspace.tensor(self.helper_warp_totals_region, smem_base),
+            self.list_segment_count,
+            threads,
+            thread_idx,
+            lane_idx,
+            warp_idx,
+        )
+        runs = max(1, threads // experts)
+        run_segments = ceil_div(segments, runs)
+        items = runs * experts
+        for item_round in cutlass.range_constexpr(ceil_div(items, threads)):
+            item = Int32(item_round * threads) + thread_idx
+            run = item // Int32(experts)
+            expert = item - run * Int32(experts)
+            if item < Int32(items):
+                total = Int32(0)
+                for step in cutlass.range(run_segments, unroll=4):
+                    segment = run * Int32(run_segments) + Int32(step)
+                    if segment < Int32(segments):
+                        ring_position = segment // Int32(chunks)
+                        source_list = (local_rank + ring_position) % Int32(
+                            world
+                        ) * Int32(chunks) + (segment - ring_position * Int32(chunks))
+                        total = total + counts[source_list * Int32(buckets) + expert]
+                run_totals[item] = total
+        cute.arch.sync_threads()
+        table = device_workspace.tensor(self.route_table_region)
+        for item_round in cutlass.range_constexpr(ceil_div(items, threads)):
+            item = Int32(item_round * threads) + thread_idx
+            run = item // Int32(experts)
+            expert = item - run * Int32(experts)
+            if item < Int32(items):
+                rank = Int32(0)
+                for earlier in cutlass.range_constexpr(runs - 1):
+                    if Int32(earlier) < run:
+                        rank = rank + run_totals[Int32(earlier * experts) + expert]
+                for step in cutlass.range(run_segments, unroll=4):
+                    segment = run * Int32(run_segments) + Int32(step)
+                    if segment < Int32(segments):
+                        ring_position = segment // Int32(chunks)
+                        source_list = (local_rank + ring_position) % Int32(
+                            world
+                        ) * Int32(chunks) + (segment - ring_position * Int32(chunks))
+                        row = source_list * Int32(buckets)
+                        word = (
+                            source_list * Int32(self.exchange_chunk_routes)
+                            + prefix[row + expert]
+                            - prefix[row]
+                        )
+                        table[expert, segment] = (Int64(word) << Int64(32)) | Int64(
+                            rank
+                        )
+                        rank = rank + counts[row + expert]
 
     @cute.jit
     def _plan_from_count_rows(
@@ -5527,24 +5688,8 @@ class GenphaseTokenComm(KernelComponent):
         linear_cta_idx: Int32,
         thread_idx: Int32,
     ) -> None:
-        """Wait until the gather index is complete (``metadata_ready``).
-
-        Under the pull dispatch the index-copy CTAs acquired every source's
-        ``topk_ready`` before their ``metadata_ready`` adds
-        (``pull_acquire_in_copy``), or else this CTA acquires them as well
-        (``_acquire_topk_ready``); that orders every source rank's staging before
-        this CTA's fetches (see "Pull dispatch" above). Each thread then fences
-        its later bulk loads of the sources' staged rows behind these generic
-        acquires.
-        """
+        """Wait until the gather index is complete (``metadata_ready``)."""
         iket.range_push("refine.wait")
-        if cutlass.const_expr(
-            self.dispatch_protocol == "pull" and not self.pull_acquire_in_copy
-        ):
-            # The second warp acquires the expert-id releases while the first waits
-            # for the index lists; both are needed before the barrier below.
-            if thread_idx == Int32(32):
-                self._acquire_topk_ready(device_workspace)
         if thread_idx == Int32(0):
             spin_wait(
                 device_workspace.ptr(self.metadata_ready_region),
@@ -5553,9 +5698,37 @@ class GenphaseTokenComm(KernelComponent):
             )
             self.stamp(device_workspace, self.stamp_refine_open, linear_cta_idx)
         cute.arch.sync_threads()
-        if cutlass.const_expr(self.dispatch_protocol == "pull"):
-            # Orders the generic acquires above before this thread's async-proxy loads of the rows they publish.
-            sentinel_ptx.fence_proxy_async_global()
+        iket.range_pop()
+
+    @cute.jit
+    def _acquire_walk_sources(
+        self,
+        device_workspace: DeviceWorkspace,
+        linear_cta_idx: Int32,
+        thread_idx: Int32,
+    ) -> None:
+        """Acquire every source's ``topk_ready`` for the walk (pull dispatch).
+
+        The last W threads acquire one source each (``_acquire_source_ready``),
+        which orders that source rank's staging before this CTA's fetches once a
+        CTA barrier and a proxy fence follow (see "Pull dispatch" above); the same
+        acquires order the sources' resets before this rank's writes two rounds
+        later (see "Expert-id lists"). The sources release at their exchange
+        CTAs' entry, before their lists leave, so these acquires complete while
+        the plan is still being built.
+        """
+        iket.range_push("pull.acquire_sources")
+        for source_round in cutlass.range_constexpr(
+            ceil_div(self.world_size, self.threads_per_cta)
+        ):
+            source_rank = (
+                Int32(source_round * self.threads_per_cta + self.threads_per_cta - 1)
+                - thread_idx
+            )
+            if source_rank < Int32(self.world_size):
+                self._acquire_source_ready(device_workspace, source_rank)
+        if thread_idx == Int32(0):
+            self.stamp(device_workspace, self.stamp_refine_open, linear_cta_idx)
         iket.range_pop()
 
     @cute.jit
@@ -5940,6 +6113,7 @@ class GenphaseTokenComm(KernelComponent):
         activation: cute.Tensor,
         activation_sf: cute.Tensor,
         staging_peer_rank_ptr_mapper: SymmetricBufferDevice,
+        local_rank: Int32,
     ) -> None:
         """Fetch this rank's routed rows from their source ranks (pull dispatch).
 
@@ -5966,8 +6140,8 @@ class GenphaseTokenComm(KernelComponent):
         canonical atoms (``_verify_block_rows`` has the atom layout). Once the
         data stores have completed, the claim's routes count into the expert's
         ``fc1_sf_ready``, or with ``pull_tile_ready`` into its token tile's
-        ``fc1_tile_ready``. Each warp takes its first claim before the index
-        lists are complete, as its number needs nothing the plan writes.
+        ``fc1_tile_ready``, which publishes the index lists the claim wrote as
+        well.
 
         With ``pull_walk_dedup`` every lane claims its route's landing slot
         (``landing_state``, tagged with the round as for the pull warps) as the
@@ -5998,9 +6172,19 @@ class GenphaseTokenComm(KernelComponent):
         if thread_idx < Int32(self.threads_per_cta // 32 * depth):
             cute.arch.mbarrier_init(ring_mbarriers + thread_idx, 1)
         cute.arch.mbarrier_init_fence()
-        # The tables below precede `prefix_ready`, so they are staged while other
-        # CTAs may still be copying their slices of the index lists. The first
+        # A claim's number depends on nothing the plan writes, so every warp takes
+        # its first one before the plan is out.
+        work_counter = device_workspace.ptr(self.refine_work_counter_region)
+        claimed = Int32(0)
+        if lane == Int32(0):
+            claimed = Int32(
+                cute.arch.atomic_add(work_counter, Int32(1), sem="relaxed", scope="gpu")
+            )
+        # The sources release at their entry, so their acquires overlap the wait
+        # for the plan; the tables' closing barriers order them before every
+        # thread's fetches. The plan's tables precede `prefix_ready`. The first
         # closing barrier also publishes the ring barriers.
+        self._acquire_walk_sources(device_workspace, linear_cta_idx, thread_idx)
         if thread_idx == Int32(0):
             spin_wait(
                 device_workspace.ptr(self.prefix_ready_region),
@@ -6014,22 +6198,24 @@ class GenphaseTokenComm(KernelComponent):
         chunk_table = self._stage_pull_chunk_table(
             device_workspace, smem_base, expert_table, thread_idx
         )
-        # A claim's number depends on nothing the plan writes, so every warp takes
-        # its first one while the index lists may still be in progress.
-        work_counter = device_workspace.ptr(self.refine_work_counter_region)
-        claimed = Int32(0)
-        if lane == Int32(0):
-            claimed = Int32(
-                cute.arch.atomic_add(work_counter, Int32(1), sem="relaxed", scope="gpu")
+        # The route table follows the prefixes (``metadata_ready``); the first
+        # claim's routes need it.
+        if thread_idx == Int32(0):
+            spin_wait(
+                device_workspace.ptr(self.metadata_ready_region),
+                lambda value: value == Int32(self.metadata_ready_target),
+                scope="gpu",
             )
-        self._wait_refine_open(device_workspace, linear_cta_idx, thread_idx)
+        cute.arch.sync_threads()
+        # Orders the generic acquires above before this thread's async-proxy loads
+        # of the rows they publish.
+        sentinel_ptx.fence_proxy_async_global()
         chunk_total = chunk_table[
             self.pull_table_chunk_base, self.local_expert_bucket_count
         ]
         warp_mbarriers = ring_mbarriers + warp_idx * Int32(depth)
         ring = self._smem_workspace.tensor(self.refine_pull_ring_region, smem_base)
 
-        gather_index = device_workspace.tensor(self.gather_index_region)
         # Rows leave for their landing slots, or for their routes' rows of the token pool.
         if cutlass.const_expr(self.fc1_token_pool):
             store_base = device_workspace.ptr(self.fc1_token_pool_region).toint()
@@ -6081,7 +6267,8 @@ class GenphaseTokenComm(KernelComponent):
             claim_args = (
                 chunk_table,
                 expert_table,
-                gather_index,
+                device_workspace,
+                local_rank,
                 staging_peer_rank_ptr_mapper,
                 sf_base,
             )
@@ -6334,7 +6521,8 @@ class GenphaseTokenComm(KernelComponent):
                     chunk,
                     chunk_table,
                     expert_table,
-                    gather_index,
+                    device_workspace,
+                    local_rank,
                     staging_peer_rank_ptr_mapper,
                     sf_base,
                     sf_words,
@@ -6485,7 +6673,8 @@ class GenphaseTokenComm(KernelComponent):
                         chunk,
                         chunk_table,
                         expert_table,
-                        gather_index,
+                        device_workspace,
+                        local_rank,
                         staging_peer_rank_ptr_mapper,
                         sf_base,
                         sf_words,
@@ -6507,7 +6696,8 @@ class GenphaseTokenComm(KernelComponent):
         chunk: Int32,
         chunk_table: cute.Tensor,
         expert_table: cute.Tensor,
-        gather_index: cute.Tensor,
+        device_workspace: DeviceWorkspace,
+        local_rank: Int32,
         staging_peer_rank_ptr_mapper: SymmetricBufferDevice,
         sf_base: Int64,
         sf_words: cute.Tensor,
@@ -6526,9 +6716,10 @@ class GenphaseTokenComm(KernelComponent):
 
         Claims never cross a token tile: tile t of the expert holds its routes
         [t * tile_rows, (t + 1) * tile_rows) at the start of slot t. Lane ``i``
-        loads the landing slot of the claim's ``i``-th route and that token's
-        scale factors, and the claim's first routes, as many as the ring keeps
-        in flight, are fetched at once. Under ``pull_walk_dedup`` every lane
+        reads the claim's ``i``-th route out of the received lists and writes its
+        index lists (``_resolve_walk_routes``), then loads that token's scale
+        factors, and the claim's first routes, as many as the ring keeps in
+        flight, are fetched at once. Under ``pull_walk_dedup`` every lane
         also claims its landing slot as the fetches leave; a later route's row is
         then fetched only if this warp won its slot, so the claim waits for no
         claim result before its first fetch, and a first route's row is stored
@@ -6584,10 +6775,17 @@ class GenphaseTokenComm(KernelComponent):
         data_row = expert_table[self.refine_table_token_base, expert] + pool_row
         sf_row = expert_table[self.refine_table_sf_base, expert] + pool_row
 
-        lane_landing = Int32(0)
+        lane_landing = self._resolve_walk_routes(
+            device_workspace,
+            local_rank,
+            expert,
+            tile * tile_rows + first_in_tile,
+            rows,
+            data_row,
+            lane,
+        )
         previous = Uint32(0)
         if lane < rows:
-            lane_landing = gather_index[data_row + lane]
             if cutlass.const_expr(self.pull_walk_dedup):
                 previous = sentinel_ptx.atom_max_relaxed_gpu_u32(
                     landing_state + Int64(lane_landing) * Int64(4), claimed_tag
@@ -6663,6 +6861,128 @@ class GenphaseTokenComm(KernelComponent):
             fetch_won,
             waits,
         )
+
+    @cute.jit
+    def _resolve_walk_routes(
+        self,
+        device_workspace: DeviceWorkspace,
+        local_rank: Int32,
+        expert: Int32,
+        first_rank: Int32,
+        rows: Int32,
+        data_row: Int32,
+        lane: Int32,
+    ) -> Int32:
+        """Read a claim's routes out of the received lists and write their index lists; lane ``i`` returns the ``i``-th route's landing slot.
+
+        The claim's ``i``-th route is the expert's route of rank ``first_rank +
+        i``. Lane ``l`` loads the expert's ``route_table`` entries of segments
+        ``l``, ``l + 32``, ...: a route lies in the last segment whose rank is
+        at most its own, and its word in the index inbox lies as far past that
+        segment's start as its rank past the segment's. The word announces its
+        own arrival (see "Expert-id lists") and names the source token and top-k
+        slot, and the segment's ring position names the source rank. The lane
+        then writes the route's gather index, routing record and top-k score at
+        its data row, where the claim's release of its token tile (or expert)
+        publishes them to the main kernel, and resets the inbox words it read to
+        the sentinel for the round that reuses this ping-pong buffer.
+        """
+        world = self.world_size
+        chunks = self.exchange_cta_count
+        rounds = self.route_table_columns // 32
+        sentinel = Uint32(sentinel_ptx.WORD_SENTINEL)
+        table = device_workspace.tensor(self.route_table_region)
+        ranks = cute.make_rmem_tensor((rounds,), cutlass.Int32)
+        words = cute.make_rmem_tensor((rounds,), cutlass.Int32)
+        for segment_round in cutlass.range_constexpr(rounds):
+            segment = Int32(segment_round * 32) + lane
+            entry = table[expert, segment]
+            ranks[segment_round] = cutlass.select_(
+                segment < Int32(self.route_table_segments),
+                Int32(entry & Int64(0xFFFFFFFF)),
+                Int32(0x7FFFFFFF),
+            )
+            words[segment_round] = Int32(entry >> Int64(32))
+        # The claim's routes run from the segment holding its first route to the
+        # one holding its last; the warp walks those few segments in order, and
+        # each lane keeps the last one whose first rank is at most its route's.
+        route_rank = first_rank + lane
+        last_rank = first_rank + rows - Int32(1)
+        first_segment = Int32(-1)
+        last_segment = Int32(-1)
+        for segment_round in cutlass.range_constexpr(rounds):
+            first_segment = first_segment + Int32(
+                cute.arch.popc(
+                    cute.arch.vote_ballot_sync(ranks[segment_round] <= first_rank)
+                )
+            )
+            last_segment = last_segment + Int32(
+                cute.arch.popc(
+                    cute.arch.vote_ballot_sync(ranks[segment_round] <= last_rank)
+                )
+            )
+        lane_segment = Int32(0)
+        lane_word = Int32(0)
+        for segment in cutlass.range(first_segment, last_segment + Int32(1), unroll=1):
+            held_rank = ranks[0]
+            held_word = words[0]
+            for segment_round in cutlass.range_constexpr(1, rounds):
+                in_round = segment // Int32(32) == Int32(segment_round)
+                held_rank = cutlass.select_(in_round, ranks[segment_round], held_rank)
+                held_word = cutlass.select_(in_round, words[segment_round], held_word)
+            owner = segment & Int32(31)
+            segment_rank = Int32(cute.arch.shuffle_sync(held_rank, owner))
+            segment_word = Int32(cute.arch.shuffle_sync(held_word, owner))
+            if segment_rank <= route_rank:
+                lane_segment = segment
+                lane_word = segment_word + route_rank - segment_rank
+        landing = Int32(0)
+        if lane < rows:
+            index_word = device_workspace.ptr(
+                self.topk_index_inbox_region
+            ).toint() + Int64(lane_word) * Int64(4)
+            route = sentinel_ptx.ld_volatile_u32(index_word)
+            score_word = Int64(0)
+            score = Uint32(0)
+            if cutlass.const_expr(self.apply_topk_at_fc1):
+                score_word = device_workspace.ptr(
+                    self.topk_score_inbox_region
+                ).toint() + Int64(lane_word) * Int64(4)
+                score = sentinel_ptx.ld_volatile_u32(score_word)
+            while route == sentinel:
+                sentinel_ptx.nanosleep(Int32(32))
+                route = sentinel_ptx.ld_volatile_u32(index_word)
+            source_rank = (local_rank + lane_segment // Int32(chunks)) % Int32(world)
+            source_token = Int32(route) // Int32(self.topk)
+            landing = source_rank * Int32(self.max_tokens_per_rank) + source_token
+            index_row = data_row + lane
+            stg_b32(
+                device_workspace.tensor(self.gather_index_region).iterator.toint()
+                + Int64(index_row) * Int64(4),
+                landing,
+            )
+            stg_b64(
+                device_workspace.tensor(self.token_src_metadata_region).iterator.toint()
+                + Int64(index_row) * Int64(8),
+                TokenSrcMetadata(
+                    src_rank=source_rank,
+                    src_token=source_token,
+                    src_topk=Int32(route) - source_token * Int32(self.topk),
+                ).pack(),
+            )
+            stg_b32(index_word, Int32(-1))
+            if cutlass.const_expr(self.apply_topk_at_fc1):
+                while score == sentinel:
+                    sentinel_ptx.nanosleep(Int32(32))
+                    score = sentinel_ptx.ld_volatile_u32(score_word)
+                # The score travels as bits, so it lands exactly as it was sent.
+                stg_b32(
+                    self.fc1_topk_scores_tensor(device_workspace).iterator.toint()
+                    + Int64(index_row) * Int64(4),
+                    Int32(score),
+                )
+                stg_b32(score_word, Int32(-1))
+        return landing
 
     @cute.jit
     def _issue_walk_fetches(

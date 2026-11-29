@@ -190,6 +190,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             "die_local_weights": OptionalRequirement(bool),
             "fc1_token_pool": OptionalRequirement(bool),
             "fc1_token_pool_bounded": OptionalRequirement(bool),
+            "gather_index_after_gate": OptionalRequirement(bool),
             "shared_expert_marker": OptionalRequirement(Optional[int]),
             "shared_expert_token_tiles": OptionalRequirement(int),
         }
@@ -397,6 +398,11 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         self.fc1_token_pool_bounded = self.fc1_token_pool and impl_desc.get(
             "fc1_token_pool_bounded", False
         )
+        # Whether a tile's gather indices are written behind its readiness gate
+        # (the pull dispatch's walk writes the index lists of the routes it
+        # fetches), so Gather-B loads them once TMA-B has passed it rather than
+        # ahead of the tile.
+        self.gather_index_after_gate = impl_desc.get("gather_index_after_gate", False)
         self.fc1_b_live_rows = (
             self.fc1_token_pool
             and self.runtime_instruction_n
@@ -3575,6 +3581,28 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                 )
 
     @cute.jit
+    def _load_gather_rows(
+        self,
+        index_load_atom: cute.CopyAtom,
+        index_runs: cute.Tensor,
+        index_load_bytes: int,
+        row_ids: cute.Tensor,
+        row_id_runs: cute.Tensor,
+        issuing_unit: Int32,
+        gather_row_offset: Int32,
+    ) -> None:
+        """Load this unit's runs of a tile's gather indices into ``row_ids``, as rows of the round's ping-pong buffer."""
+        for local_run in cutlass.range_constexpr(self.gather_b_runs_per_unit):
+            run_index = Int32(local_run * self.gather_issuing_units) + issuing_unit
+            cute.copy(
+                index_load_atom,
+                mark_alignment(index_runs[(None, run_index)], index_load_bytes),
+                row_id_runs[(None, local_run)],
+            )
+        for row in cutlass.range_constexpr(self.gather_b_rows_per_unit):
+            row_ids[row] = row_ids[row] + gather_row_offset
+
+    @cute.jit
     def run_tma_gather_b1(
         self,
         *,
@@ -3708,17 +3736,16 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                     cute.domain_offset((tile_pool_base + cta_row_base,), gather_index),
                     (self.gather_index_load_rows,),
                 )
-                for local_run in cutlass.range_constexpr(self.gather_b_runs_per_unit):
-                    run_index = (
-                        Int32(local_run * self.gather_issuing_units) + issuing_unit
-                    )
-                    cute.copy(
+                if cutlass.const_expr(not self.gather_index_after_gate):
+                    self._load_gather_rows(
                         index_load_atom,
-                        mark_alignment(index_runs[(None, run_index)], index_load_bytes),
-                        row_id_runs[(None, local_run)],
+                        index_runs,
+                        index_load_bytes,
+                        row_ids,
+                        row_id_runs,
+                        issuing_unit,
+                        gather_row_offset,
                     )
-                for row in cutlass.range_constexpr(self.gather_b_rows_per_unit):
-                    row_ids[row] = row_ids[row] + gather_row_offset
 
                 # Padding rows feed MMA columns that are never stored. Their indices are not
                 # written by the router, so gathering them would make every tile fetch the same
@@ -3739,6 +3766,17 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                         # first barrier; the landing bytes were written and checked
                         # through the generic proxy, so fence before Gather4 reads them.
                         sentinel_ptx.fence_proxy_async_global()
+                        if cutlass.const_expr(self.gather_index_after_gate):
+                            # The same count published the tile's gather indices.
+                            self._load_gather_rows(
+                                index_load_atom,
+                                index_runs,
+                                index_load_bytes,
+                                row_ids,
+                                row_id_runs,
+                                issuing_unit,
+                                gather_row_offset,
+                            )
                     tma_barrier = ab_pipeline.producer_get_barrier(ab_pipeline_state)
                     stage_index = ab_pipeline_state.index
                     col_k = k_tile_idx * Int32(self.mma_tile_k)

@@ -198,10 +198,8 @@ PULL_POOL_KNOBS = {"fc1_token_pool": True}
 PULL_POOL_N240_KNOBS = {**PULL_POOL_KNOBS, **N240_KNOBS}
 TOKEN_POOL_PARTIAL_ROWS = 3000
 # The walking CTAs claiming landing slots, so a token routed to several local
-# experts is fetched about once (at EP2 most tokens are), and the walking CTAs
-# acquiring the expert-id releases themselves instead of the index-copy CTAs.
+# experts is fetched about once (at EP2 most tokens are).
 PULL_DEDUP_KNOBS = {"pull_walk_dedup": True}
-PULL_WALKER_ACQUIRE_KNOBS = {"pull_acquire_in_copy": False}
 # The walking CTAs counting landed routes per expert, with whole claims for the
 # first wave: FC1 tiles wait for their whole expert.
 PULL_EXPERT_GATE_KNOBS = {"pull_tile_ready": False, "comm_pull_lead_rows": 8}
@@ -1215,7 +1213,6 @@ def test_init_builds_engine(dist_not_initialized):
         (GROUPED_CAPACITY, "fence", PULL_WARP_KNOBS),
         (GROUPED_CAPACITY, "fence", PULL_POOL_KNOBS),
         (GROUPED_CAPACITY, "fence", PULL_DEDUP_KNOBS),
-        (GROUPED_CAPACITY, "fence", PULL_WALKER_ACQUIRE_KNOBS),
         (GROUPED_CAPACITY, "fence", PULL_EXPERT_GATE_KNOBS),
     ],
     ids=[
@@ -1232,7 +1229,6 @@ def test_init_builds_engine(dist_not_initialized):
         "pull_warps_1024",
         "pull_token_pool_1024",
         "pull_dedup_1024",
-        "pull_walker_acquire_1024",
         "pull_expert_gate_1024",
     ],
 )

@@ -397,7 +397,6 @@ TUNING_FIELDS = frozenset(
         "comm_exchange_ctas",
         "pull_warps",
         "gather_b_warps",
-        "pull_acquire_in_copy",
         "pull_walk_dedup",
         "pull_tile_ready",
         "fc1_token_pool",
