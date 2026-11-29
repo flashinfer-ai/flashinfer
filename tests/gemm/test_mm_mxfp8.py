@@ -407,6 +407,7 @@ def test_mm_mxfp8_in_cuda_graph_with_empty_alpha_cache(backend, monkeypatch):
     # reverse order.
     _skip_if_unsupported(backend)
     from flashinfer.cute_dsl.availability import is_cute_dsl_available
+    from tests.utils.test_helpers.alpha_cache import eager_or_skip
 
     if backend == "cute-dsl" and not is_cute_dsl_available():
         pytest.skip("the cute-dsl backend requires nvidia-cutlass-dsl")
@@ -425,7 +426,7 @@ def test_mm_mxfp8_in_cuda_graph_with_empty_alpha_cache(backend, monkeypatch):
     # Running the reference eagerly also compiles the kernel, which cannot
     # happen during capture.
     ref = torch.empty([m, n], device="cuda", dtype=torch.bfloat16)
-    run(ref)
+    eager_or_skip(lambda: run(ref), f"mm_mxfp8 {backend}")
     monkeypatch.setattr(gemm_mm_fp4_cute_dsl, "_CUTE_DSL_ALPHA_ONE_CACHE", {})
     outs, graphs = [], []
     for _ in range(2):
@@ -440,6 +441,10 @@ def test_mm_mxfp8_in_cuda_graph_with_empty_alpha_cache(backend, monkeypatch):
     graphs[0].replay()
     torch.cuda.synchronize()
     assert torch.equal(outs[1], ref) and torch.equal(outs[0], ref)
+    # Positive control: an eager call does use the cache, so the empty cache
+    # above means the captures skipped it.
+    run(torch.empty([m, n], device="cuda", dtype=torch.bfloat16))
+    assert len(gemm_mm_fp4_cute_dsl._CUTE_DSL_ALPHA_ONE_CACHE) == 1
 
 
 @pytest.mark.parametrize("m", [1, 2, 4, 8, 16, 64])

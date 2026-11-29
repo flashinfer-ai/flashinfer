@@ -23,7 +23,7 @@ from flashinfer.utils import (
 from flashinfer.gemm.gemm_base import CUDNN_FP4_MXFP4_SM120_CUDNN_VERSION_ERROR
 from flashinfer.jit.cpp_ext import is_cuda_version_at_least
 from tests.utils.test_helpers.pdl import late_store
-from tests.utils.test_helpers.alpha_cache import fill_alpha_one_late
+from tests.utils.test_helpers.alpha_cache import eager_or_skip, fill_alpha_one_late
 
 
 def _test_mm_fp4(
@@ -461,26 +461,15 @@ def test_mm_fp4_b12x_short_k_multi_wave():
 
 
 def _skip_unless_nvfp4_cute_dsl_backend(backend):
-    """Skip unless *backend* runs NVFP4 mm_fp4 on this GPU and CUDA."""
+    """Skip unless mm_fp4 offers *backend* on this GPU's compute capability.
+
+    The rest (CuTe DSL, CUDA version, shape) is left to the backend's own
+    requirement check: the tests run their eager reference through
+    eager_or_skip, which skips when that check refuses the call.
+    """
     cc = get_compute_capability(torch.device("cuda"))
     if not mm_fp4.is_backend_supported(backend, cc[0] * 10 + cc[1]):
         pytest.skip(f"{backend} is not supported on SM{cc[0]}{cc[1]}")
-    from flashinfer.cute_dsl.availability import is_cute_dsl_available
-    from flashinfer.gemm.gemm_base import _MIN_B12X_CUDA_VERSION
-
-    # Both backends need the CuTe DSL; is_backend_supported checks only the
-    # compute capability.
-    if not is_cute_dsl_available():
-        pytest.skip(f"{backend} requires nvidia-cutlass-dsl")
-    if cc[0] == 12:
-        if backend == "cute-dsl":
-            min_cuda = "13.0"
-            supported = version_at_least(torch.version.cuda, min_cuda)
-        else:
-            min_cuda = str(_MIN_B12X_CUDA_VERSION)
-            supported = is_cuda_version_at_least(min_cuda)
-        if not supported:
-            pytest.skip(f"{backend} NVFP4 on SM12x requires CUDA {min_cuda}+.")
 
 
 @pytest.mark.parametrize("backend", ["cute-dsl", "b12x"])
@@ -502,7 +491,7 @@ def test_mm_fp4_cute_dsl_without_alpha_in_cuda_graph(backend, monkeypatch):
     # happen during capture. It passes alpha=None, like the captured calls, so
     # the autotuner picks the same tactic for both.
     ref = torch.empty([m, n], device="cuda", dtype=torch.bfloat16)
-    run(ref)
+    eager_or_skip(lambda: run(ref), f"mm_fp4 {backend}")
     monkeypatch.setattr(gemm_mm_fp4_cute_dsl, "_CUTE_DSL_ALPHA_ONE_CACHE", {})
     outs, graphs = [], []
     for _ in range(2):
@@ -517,6 +506,10 @@ def test_mm_fp4_cute_dsl_without_alpha_in_cuda_graph(backend, monkeypatch):
     graphs[0].replay()
     torch.cuda.synchronize()
     assert torch.equal(outs[1], ref) and torch.equal(outs[0], ref)
+    # Positive control: an eager call does use the cache, so the empty cache
+    # above means the captures skipped it, not that the runner no longer uses it.
+    run(torch.empty([m, n], device="cuda", dtype=torch.bfloat16))
+    assert len(gemm_mm_fp4_cute_dsl._CUTE_DSL_ALPHA_ONE_CACHE) == 1
 
 
 @pytest.mark.parametrize("backend", ["cute-dsl", "b12x"])
@@ -533,7 +526,7 @@ def test_mm_fp4_cute_dsl_without_alpha_on_two_streams(backend, monkeypatch):
         mm_fp4(a_fp4, b_fp4.T, a_s, b_s.T, None, torch.bfloat16, out, backend=backend)
 
     ref = torch.empty([m, n], device="cuda", dtype=torch.bfloat16)
-    run(ref)
+    eager_or_skip(lambda: run(ref), f"mm_fp4 {backend}")
     monkeypatch.setattr(gemm_mm_fp4_cute_dsl, "_CUTE_DSL_ALPHA_ONE_CACHE", {})
     torch.cuda.synchronize()
     # A non-default caller stream: the legacy default stream would wait for

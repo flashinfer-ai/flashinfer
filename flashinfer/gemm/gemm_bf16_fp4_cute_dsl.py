@@ -31,7 +31,8 @@ def _prepare_bf16_fp4_alpha(
     """Normalize ``alpha`` to a ``(1,) float32`` tensor for the kernel."""
     # The cached 1.0 lives in _prepare_alpha_for_launch; this module keeps no
     # cache of its own. That helper creates the cached 1.0 only outside CUDA
-    # graph capture, so a call during capture does not create it.
+    # graph capture. During capture with the cache empty, it returns a new 1.0
+    # that is not cached.
     return _prepare_alpha_for_launch(alpha, device)
 
 

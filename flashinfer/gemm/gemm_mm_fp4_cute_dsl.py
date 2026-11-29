@@ -326,11 +326,16 @@ def _prepare_alpha_for_launch(
 
     When *alpha_tensor* is ``None``, returns a cached 1.0 on *device*. The
     first such call outside CUDA graph capture creates it, and concurrent
-    first calls outside capture all return the one cached first. During
-    capture with the cache still empty, it returns a new 1.0 that is not
-    cached. A CUDA device without an index means the current device. Call
-    it on the stream the kernel launches on: the capture check reads the
-    current stream.
+    first calls outside capture all return the one cached first. Outside
+    capture the 1.0 is filled on a private stream, and only that stream is
+    synchronized before the tensor is cached. During capture with the cache
+    still empty, it returns a new 1.0 that is not cached. A CUDA device
+    without an index means the current device. Call it on the stream the
+    kernel launches on: the capture check reads the current stream.
+
+    A given *alpha_tensor* is converted to float32 on *device* (no copy when
+    it already is) and reshaped to [1]. During capture, pass it already on
+    *device*: a copy from host memory is not allowed there.
     """
     if alpha_tensor is None:
         if device.type == "cuda" and device.index is None:

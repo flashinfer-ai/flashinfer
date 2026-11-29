@@ -182,8 +182,8 @@ def gemv_bf16_fp4_gather(
         return out
     if alpha is None:
         # _prepare_alpha_for_launch creates the cached 1.0 only outside CUDA
-        # graph capture, so a call during capture does not create it. An empty
-        # call returns above, so it does not create it either.
+        # graph capture. During capture with the cache empty, it returns a new
+        # 1.0 that is not cached. An empty call returns above and creates none.
         alpha = _prepare_alpha_for_launch(None, a.device)
     kernel = _get_kernel(
         a.shape[1],

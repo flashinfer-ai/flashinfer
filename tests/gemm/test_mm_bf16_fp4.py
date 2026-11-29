@@ -326,6 +326,10 @@ def test_cute_dsl_without_alpha_in_cuda_graph(monkeypatch):
     graphs[0].replay()
     torch.cuda.synchronize()
     assert torch.equal(outs[1], ref) and torch.equal(outs[0], ref)
+    # Positive control: an eager call does use the cache, so the empty cache
+    # above means the captures skipped it.
+    run(None, torch.empty(shape, device="cuda", dtype=torch.bfloat16))
+    assert len(gemm_mm_fp4_cute_dsl._CUTE_DSL_ALPHA_ONE_CACHE) == 1
 
 
 def test_cute_dsl_without_alpha_on_two_streams(monkeypatch):
@@ -385,6 +389,9 @@ def test_given_alpha_becomes_float32_on_the_device():
             got = _prepare_alpha_for_launch(alpha, device)
             assert got.shape == (1,) and got.dtype == torch.float32
             assert got.device == device and got.item() == 2.0
+    # A float32 alpha of shape (1,) already on the device is not copied.
+    one = torch.ones(1, device=devices[-1])
+    assert _prepare_alpha_for_launch(one, one.device).data_ptr() == one.data_ptr()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -397,18 +404,18 @@ def test_default_alpha_concurrent_first_calls_share_one(monkeypatch):
 
     monkeypatch.setattr(gemm_mm_fp4_cute_dsl, "_CUTE_DSL_ALPHA_ONE_CACHE", {})
     device = torch.device("cuda", torch.cuda.current_device())
-    start = threading.Barrier(4)
+    start = threading.Barrier(4, timeout=60)
     got = []
 
     def first_call():
         start.wait()
         got.append(_prepare_alpha_for_launch(None, device))
 
-    threads = [threading.Thread(target=first_call) for _ in range(4)]
+    threads = [threading.Thread(target=first_call, daemon=True) for _ in range(4)]
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join()
+        thread.join(timeout=60)
     assert len(got) == 4 and all(one is got[0] for one in got)
     assert got[0].item() == 1.0
 
@@ -478,23 +485,33 @@ def test_default_alpha_capture_on_a_caller_stream(monkeypatch):
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
 def test_default_alpha_capture_on_a_non_current_device(monkeypatch):
-    # Capture on device 1 while device 0 is current: the helper switches to
-    # device 1 before it checks for a capture, so it caches nothing there.
+    # Capture on a device 1 stream while device 0 is current: the helper
+    # switches to device 1 before it checks for a capture, so it caches
+    # nothing there.
     from flashinfer.gemm import gemm_mm_fp4_cute_dsl
     from flashinfer.gemm.gemm_mm_fp4_cute_dsl import _prepare_alpha_for_launch
 
     monkeypatch.setattr(gemm_mm_fp4_cute_dsl, "_CUTE_DSL_ALPHA_ONE_CACHE", {})
     device = torch.device("cuda", 1)
+    stream = torch.cuda.Stream(device=device)
+    out = torch.zeros(1, device=device)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        # The graph context makes device 1 current. Make device 0 current
+        # for the call, as a caller on device 0 has it.
+        with torch.cuda.device(0):
+            assert torch.cuda.current_device() == 0
+            one = _prepare_alpha_for_launch(None, device)
+        out.copy_(one)
+    assert gemm_mm_fp4_cute_dsl._CUTE_DSL_ALPHA_ONE_CACHE == {}
+    graph.replay()
+    torch.cuda.synchronize(device)
+    assert out.item() == 1.0
+    # Eager with device 0 current: the 1.0 is filled on device 1 and cached.
     with torch.cuda.device(0):
-        stream = torch.cuda.Stream(device=device)
-        out = torch.zeros(1, device=device)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.device(device), torch.cuda.graph(graph, stream=stream):
-            out.copy_(_prepare_alpha_for_launch(None, device))
-        assert gemm_mm_fp4_cute_dsl._CUTE_DSL_ALPHA_ONE_CACHE == {}
-        graph.replay()
-        torch.cuda.synchronize(device)
-        assert out.item() == 1.0
+        eager = _prepare_alpha_for_launch(None, device)
+    assert eager.device == device and eager.item() == 1.0
+    assert gemm_mm_fp4_cute_dsl._CUTE_DSL_ALPHA_ONE_CACHE[device] is eager
 
 
 @pytest.mark.parametrize("backend", ALL_BACKENDS)

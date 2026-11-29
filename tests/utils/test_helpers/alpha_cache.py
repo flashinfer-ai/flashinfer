@@ -77,3 +77,38 @@ def fill_alpha_one_late(monkeypatch) -> list:
     monkeypatch.setattr(torch.cuda, "Stream", Stream)
     monkeypatch.setattr(torch, "ones", ones)
     return fills
+
+
+def _raised_by_a_requirement(exc: ValueError) -> bool:
+    if str(exc).startswith("Problem size is not supported"):
+        return True
+    tb = exc.__traceback__
+    while tb is not None:
+        if tb.tb_frame.f_code.co_name.endswith("requirement"):
+            return True
+        tb = tb.tb_next
+    return False
+
+
+def eager_or_skip(call, what: str):
+    """Return ``call()``; skip the test where the library refuses the call here.
+
+    The library's availability errors skip, and so does a ValueError raised by
+    a backend requirement check: a frame whose function name ends with
+    ``requirement``, or ``backend_requirement``'s own error when a check
+    returns False. Any other error fails the test.
+    """
+    from flashinfer.utils import (
+        BackendSupportedError,
+        GPUArchitectureError,
+        LibraryError,
+    )
+
+    try:
+        return call()
+    except (BackendSupportedError, LibraryError, GPUArchitectureError) as exc:
+        pytest.skip(f"{what} is not available here: {exc}")
+    except ValueError as exc:
+        if not _raised_by_a_requirement(exc):
+            raise
+        pytest.skip(f"{what} is not supported here: {exc}")
