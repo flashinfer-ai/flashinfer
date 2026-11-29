@@ -1432,45 +1432,70 @@ def _e2_lists(launch):
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("arch", sorted(SMS))
 def test_the_native_slow_gate_layout_is_the_python_one(arch, monkeypatch):
-    """The native ``v6_e2_launch`` gives ``_e2_apply``'s table bit for bit (or both stay outside the band), modes auto
-    and force, on the union set and the request's batches and on random batches of long sequences of any H and SM
-    count, with the band of record and a band of 0 % (more batches in it)."""
-    native = _native()
+    """The native chooser's slow-gate pass (``prefill_v6_launch`` with V6_NATIVE_E2) gives ``_e2_apply``'s table of
+    the chooser's launch bit for bit (or both stay outside the band), modes auto and force, plain and hybrid calls,
+    on the union set and the request's batches and on random batches of long sequences of any H and SM count, with
+    the band of record and a band of 0 % (more batches in it)."""
+    _native()
+    alt = loader.e2_alt_program(arch)
     batches = [
         (_cu(lengths), _cu(lengths)[-1], H, SMS[arch]) for H, lengths in _all_batches()
     ]
+    union = len(batches)
     batches += list(_stress_batches(23 + len(arch), 1500))
-    seen = taken = 0
-    for cu, total, H, sm in batches:
-        loader.clear_plan_caches()
-        plain = _native_launch(cu, H, arch, sm, total)
-        if not plain.split:
-            continue
-        data, width = loader._v6_offset_bytes(cu)
-        for mode, band in (
-            ("auto", loader.E2_BAND_PERCENT),
-            ("auto", 0),
-            ("force", loader.E2_BAND_PERCENT),
-        ):
-            monkeypatch.setattr(loader, "E2_MODE", mode)
-            monkeypatch.setattr(loader, "E2_BAND_PERCENT", band)
-            args = (
-                H,
-                N_HH,
-                sm,
-                arch,
-                total,
-                plain.grid,
-                plain.num_items,
-                plain.words,
-                plain.flags,
+    seen = taken = hybrid_seen = 0
+    for at, (cu, total, H, sm) in enumerate(batches):
+        for hybrid in (False, True) if at < union + 300 else (False,):
+            monkeypatch.setattr(loader, "E2_MODE", "off")
+            loader.clear_plan_caches()
+            plain = loader.prefill_v6_launch(
+                cu, total_tokens=total, hybrid=hybrid, **_kw(H, arch, sm)
             )
-            ref = loader._e2_apply(tuple(cu), *args)
-            got = loader._e2_launch(native, data, width, *args)
-            assert got == ref, (cu, total, H, sm, mode, band)
-            seen += 1
-            taken += ref is not None
-    assert seen and taken, (seen, taken)
+            if not plain.split or plain.rows_name is not None:
+                continue  # a block launch, or one-token rows of a hybrid: no slow-gate pass
+            for mode, band in (
+                ("auto", loader.E2_BAND_PERCENT),
+                ("auto", 0),
+                ("force", loader.E2_BAND_PERCENT),
+            ):
+                monkeypatch.setattr(loader, "E2_MODE", mode)
+                monkeypatch.setattr(loader, "E2_BAND_PERCENT", band)
+                monkeypatch.setattr(
+                    loader, "_E2_NATIVE_PARAMS", loader._e2_native_params()
+                )
+                loader.clear_plan_caches()
+                got = loader.prefill_v6_launch(
+                    cu, total_tokens=total, hybrid=hybrid, **_kw(H, arch, sm)
+                )
+                ref = loader._e2_apply(
+                    tuple(cu),
+                    H,
+                    N_HH,
+                    sm,
+                    arch,
+                    total,
+                    plain.grid,
+                    plain.num_items,
+                    plain.words,
+                    plain.flags,
+                )
+                case = (cu, total, H, sm, mode, band, hybrid)
+                if ref is None:
+                    assert got == plain, case
+                else:
+                    suffix = "/e2f" if mode == "force" else "/e2"
+                    assert got == plain._replace(
+                        name=alt,
+                        candidate=plain.candidate + suffix,
+                        grid=ref[0],
+                        num_items=ref[1],
+                        words=ref[2],
+                        flags=ref[3],
+                    ), case
+                seen += 1
+                taken += ref is not None
+                hybrid_seen += hybrid and ref is not None
+    assert seen and taken and hybrid_seen, (seen, taken, hybrid_seen)
 
 
 @pytest.mark.cpu_only
