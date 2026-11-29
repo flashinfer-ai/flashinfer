@@ -23789,6 +23789,13 @@ def _v6_hybrid_params(arch: str) -> bytes:
 # (at least E2_WSW_MIN).  A launch takes it iff the slow-gate layout is modeled
 # E2_BAND_PERCENT faster than the plan at the need E2_W_SLOW (measured, a batch modeled less than about 15 % faster
 # gains nothing under slow gates and pays the mode probe under fast ones).
+# The WHOLE-SEQUENCE layout: a batch of one sequence of more than one token beside 1-token ones whose heads, length and
+# 1-token count fall in a class of E2_WHOLE takes, before any layout search, one slow-gate row per head over the whole
+# sequence (cut 0), on the CTAs of least load of the other rows, with the switch need E2_WHOLE_WSW.  In a sequence of at
+# most V6_NEAR_START_CHUNKS chunks the plan's cuts warm up over at most SPLIT_WARMUP_WITHIN chunks, so past that need no
+# cut of the plan saturates and its rows run the whole sequence on their own (measured: 12-14 % slower than one row per
+# head under ``exp(-softplus(x / 2 - 6))`` gates at H 80 and 4096 tokens).  The classes are the measured ones: the
+# layout's mode probe costs a launch with fast gates about 1 % at H 80 and 2-2.4 % at H 24 (left out).
 # ``E2_MODE``: "auto" (the dual table where the band applies), "off" (the plan alone), "force" (the slow-gate rows
 # alone on the ``alt`` program with ``wsw`` 0, so they run whatever the gates: a measurement arm).
 E2_MODE = "auto"
@@ -23820,6 +23827,25 @@ E2_KIND_SHIFT = 28
 E2_LEAD_SHIFT = 16
 E2_KIND_ANY, E2_KIND_FAST, E2_KIND_SLOW = 0, 1, 2
 E2_ALT = "warm"
+# (heads, length of the multi-token sequence, least and most 1-token sequences) of each whole-sequence class
+E2_WHOLE = ((80, 4096, 0, 32),)
+E2_WHOLE_WSW = 128
+
+
+def _e2_whole(bt):
+    """The sequence of the whole-sequence layout of the batch ``bt`` (one sequence of more than one token beside 1-token
+    ones, in a class of E2_WHOLE), or None."""
+    if bt.empty or len(bt.by_len) > 2:
+        return None
+    multi = [(length, seqs) for length, seqs in bt.by_len.items() if length != 1]
+    if len(multi) != 1 or len(multi[0][1]) != 1:
+        return None
+    length, (q,) = multi[0]
+    ones = len(bt.by_len.get(1, ()))
+    for heads, whole_len, least, most in E2_WHOLE:
+        if heads == bt.H and length == whole_len and least <= ones <= most:
+            return q
+    return None
 
 
 def _e2_row_cost(c, chunks: int, cut: int, span: int, W: int) -> int:
@@ -23906,7 +23932,13 @@ def _e2_apply(cu, H, n, sm, arch, total, grid, count, words, kflags):
     offsets and the plan guard, its ``kflags``): ``(grid, rows, words, kflags)`` on the ``alt`` program, or None
     outside the band (see SLOW-GATE LAYOUT; E2_MODE "force": always, the slow-gate rows alone, ``wsw`` 0)."""
     bt = _V6Batch(cu, H, n, sm, arch, total)
-    long = [q for q, chunks in enumerate(bt.chunks) if chunks > V6_NEAR_START_CHUNKS]
+    whole = _e2_whole(bt)
+    if whole is None:
+        long = [
+            q for q, chunks in enumerate(bt.chunks) if chunks > V6_NEAR_START_CHUNKS
+        ]
+    else:
+        long = [whole]
     if not long:
         return None
     w = array.array("i", words)
@@ -23916,7 +23948,6 @@ def _e2_apply(cu, H, n, sm, arch, total, grid, count, words, kflags):
     plan = V6Plan(rows=tuple(rows), split=True, grid=grid, offsets=tuple(offsets))
     c = bt.costs
     longset = set(long)
-    G = max(grid, 1)
     # the load of the rows of the other sequences (kind ALT_ANY) per CTA of the plan
     load0 = [0] * sm
     for b in range(grid):
@@ -23925,6 +23956,16 @@ def _e2_apply(cu, H, n, sm, arch, total, grid, count, words, kflags):
                 load0[b] += _v6_split_row_cost(
                     row, bt.chunks[row[0]], bt.lens[row[0]], n, c
                 )
+    force = E2_MODE == "force"
+    if whole is not None:
+        # the whole-sequence layout: one row per head, no search, no band
+        S = bt.chunks[whole]
+        alt = _e2_alt_rows(bt, long, S, S)
+        at = _e2_place(load0, [0] * len(alt))
+        wsw = 0 if force else E2_WHOLE_WSW
+        return _e2_emit(
+            rows, offsets, guard, longset, alt, at, S, S, wsw, force, grid, kflags
+        )
     layouts = _e2_layouts(bt, long)
     if not layouts:
         return None
@@ -23947,7 +23988,6 @@ def _e2_apply(cu, H, n, sm, arch, total, grid, count, words, kflags):
         if best is None or key < best[0]:
             best = (key, S, lead, alt, at)
     _key, S, lead, alt, at = best
-    force = E2_MODE == "force"
     wsw = 0
     if not force:
         record = bool(kflags & V6_FLAG_RECORD_CUTS)
@@ -23969,7 +24009,16 @@ def _e2_apply(cu, H, n, sm, arch, total, grid, count, words, kflags):
             else:
                 lo = mid + 1
         wsw = max(E2_SW_NEEDS[lo], E2_WSW_MIN)
-    G2 = max(G, max(at) + 1)
+    return _e2_emit(
+        rows, offsets, guard, longset, alt, at, S, lead, wsw, force, grid, kflags
+    )
+
+
+def _e2_emit(rows, offsets, guard, longset, alt, at, S, lead, wsw, force, grid, kflags):
+    """The ``alt`` program's launch of a slow-gate layout: per CTA the plan's rows (those of the layout's sequences
+    ``longset`` kind ALT_FAST, or dropped under "force"), then the slow-gate rows ``alt`` on their CTAs ``at``; the csr
+    offsets, the plan guard and ``wsw``."""
+    G2 = max(grid, 1, max(at) + 1)
     lists = [[] for _ in range(G2)]
     for b in range(grid):
         for row in rows[offsets[b] : offsets[b + 1]]:
@@ -24019,6 +24068,9 @@ def _e2_native_params() -> bytes:
             *E2_NEEDS,
             len(E2_SW_NEEDS),
             *E2_SW_NEEDS,
+            E2_WHOLE_WSW,
+            len(E2_WHOLE),
+            *(k for c in E2_WHOLE for k in c),
         ),
     ).tobytes()
 
