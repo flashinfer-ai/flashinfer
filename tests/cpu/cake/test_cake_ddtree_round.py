@@ -304,6 +304,11 @@ def test_prepare_rejects_before_any_launch(monkeypatch):
         ValueError, match=re.escape("n_tree must be one of (32, 64), got 16")
     ):
         host.prepare(draft, base, books, state, ws, **{**kwargs, "n_tree": 16})
+    # The kernels rank every lm_head row: a smaller vocabulary would let them
+    # emit an id past the embedding tables.
+    for other in (1, 128, vocab - 1, vocab + 1):
+        with pytest.raises(ValueError, match=f"vocab must equal {vocab} .*got {other}"):
+            host.prepare(draft, base, books, state, ws, **{**kwargs, "vocab": other})
     with pytest.raises(ValueError, match="mask_token must be in"):
         host.prepare(draft, base, books, state, ws, **{**kwargs, "mask_token": vocab})
     bad_state = dict(

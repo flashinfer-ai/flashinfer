@@ -737,8 +737,10 @@ def prepare(
     ``kv_cache``'s fourth extent, a multiple of 64, also the rows of the RoPE
     tables) are keyed by the binding's argument names; ``workspace`` is
     :func:`workspace_spec`'s.  ``vocab`` is the rows of the embedding tables
-    (the token ids the round may emit); ``mask_token`` the draft block's mask
-    id; ``logit_mult`` and ``logit_softcap`` the draft head's logit transform
+    and must equal the rows of the lm_heads and the codebooks (248320): the
+    draft's top-16 and the verify's argmax rank every lm_head row, so every
+    row is a token id the round may emit; ``mask_token`` the draft block's
+    mask id; ``logit_mult`` and ``logit_softcap`` the draft head's logit transform
     (``softcap * tanh(mult * logit / softcap)`` when ``softcap > 0``).  The
     state, the workspace and the outputs are updated in place by every run."""
     device = state["kv_cache"].device
@@ -752,8 +754,11 @@ def prepare(
         raise ValueError(
             f"cake_ddtree_round: the capacity (kv_cache's 4th extent) must be a positive multiple of 64, got {capacity}"
         )
-    if not 0 < vocab <= HEAD_VOCAB:
-        raise ValueError(f"vocab must be in [1, {HEAD_VOCAB}], got {vocab}")
+    if vocab != HEAD_VOCAB:
+        raise ValueError(
+            f"vocab must equal {HEAD_VOCAB} (the lm_head rows; the kernels rank "
+            f"every head row), got {vocab}"
+        )
     if not 0 <= mask_token < vocab:
         raise ValueError(f"mask_token must be in [0, vocab), got {mask_token}")
     groups = (
