@@ -312,6 +312,21 @@ def _check_accept(ws: dict, state: dict, state0: dict, base_len: int, vc: int) -
     torch.testing.assert_close(state["gdn_state"], want["gdn_state"], rtol=0, atol=1e-5)
 
 
+def _reduced(model) -> bool:
+    """Whether ``reference_model`` has zeroed the output projections of the
+    module's model (the fixture changes it in place)."""
+    draft, base, _ = model
+    return not all(
+        bool(t.any())
+        for t in (
+            base["mix_W"][WRITING_BASE_LAYERS],
+            base["down_W"][WRITING_BASE_LAYERS],
+            draft["o_W"][WRITING_DRAFT_LAYERS],
+            draft["down_W"][WRITING_DRAFT_LAYERS],
+        )
+    )
+
+
 @pytest.mark.parametrize("n_tree", [32, 64])
 def test_round_repeat_and_graph(model, n_tree):
     """The full-depth model (every layer writes its residual): two rounds
@@ -319,6 +334,8 @@ def test_round_repeat_and_graph(model, n_tree):
     graph, every state and output byte equal after each round; the first
     round's tree and commit exactly the references of its draft and verify
     outputs."""
+    if _reduced(model):
+        pytest.fail("the model fixture lost its full depth: test_round ran first")
     _, _, codebooks = model
     base_len = 4096
     state0 = ref.make_state(

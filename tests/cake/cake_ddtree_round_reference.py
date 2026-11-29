@@ -227,9 +227,12 @@ def draw_build_inputs(vocab: int, seed: int, n_tree: int, k_children: int, base_
     for _ in range(max_draws):
         ids = torch.randint(0, vocab, (ROWS, TOPS), generator=g, dtype=torch.int64)
         for d in range(ROWS):
-            c = int(torch.randint(1, TOPS, (1,), generator=g))
-            ids[d, c] = ids[d, int(torch.randint(0, c, (1,), generator=g))]
-            c = int(torch.randint(0, TOPS, (1,), generator=g))
+            dup = int(torch.randint(1, TOPS, (1,), generator=g))
+            src = int(torch.randint(0, dup, (1,), generator=g))
+            ids[d, dup] = ids[d, src]
+            # The id outside the vocabulary goes to neither slot of the pair.
+            free = [j for j in range(TOPS) if j not in (src, dup)]
+            c = free[int(torch.randint(0, len(free), (1,), generator=g))]
             ids[d, c] = oov[int(torch.randint(0, len(oov), (1,), generator=g))]
         ids = ids.to(torch.int32)
         unary = torch.randn((ROWS, TOPS), generator=g, dtype=torch.float32) * 2.0
