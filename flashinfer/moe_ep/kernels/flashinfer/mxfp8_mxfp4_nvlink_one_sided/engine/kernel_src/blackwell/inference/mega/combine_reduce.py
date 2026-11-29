@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""End-of-round kernel: Sentinel top-k reduce, landing reset and round advance.
+"""End-of-round kernel: top-k reduce, landing reset and round advance.
 
 Peers push each route's BF16 FC2 partial into this rank's combine slot
 ``(token, topk, hidden)`` of the round's ping-pong buffer. One thread owns 16
@@ -14,8 +14,9 @@ of the capacity is summed, and its slots are consumed (and under the Sentinel
 combine reset) in every round. Under the Sentinel combine the slots hold
 the 0xFFFFFFFF init sentinel, which no pushed word takes: the thread issues all
 of its loads, reloads only the vectors still holding the sentinel, and resets
-the slots it consumed. Under the counter combine the main kernel's tail barrier has already
-seen every peer finish, so the thread waits for the main grid and loads once.
+the slots it consumed. Under the counter combine the CTA waits for every rank's
+tail signal (``TailSignal``), which follows that rank's last pushes, and the
+thread loads once.
 Peers rewrite a valid slot before it is next read, and an invalid one is never
 read, so with ``discard_slots`` a warp drops each 128-byte slot line it has
 consumed from L2: once the slots outgrow L2, the pushed partials' write-back to
@@ -24,13 +25,14 @@ memory would otherwise take bandwidth from the reduce's reads, which bound it.
 The kernel is a programmatic dependent of the main kernel, which triggers at
 entry, so its CTAs start as soon as SMs free up. They take one of two roles:
 
-  poller CTAs        the reduce above; under the Sentinel combine they never wait
-                     for the main grid, so a poller finishes as soon as its
-                     slots have landed
+  poller CTAs        the reduce above; they never wait for the main grid, so a
+                     poller finishes as soon as its slots have landed (or, under
+                     the counter combine, every rank has signaled)
   housekeeping CTAs  the highest block indices; they wait for the main grid,
                      which has itself drained the communication grid, so every
                      local FC1 read of this round's dispatch landing rows and
-                     every planner read of its top-k inbox is done. Under the
+                     every planner read of its top-k inbox is done, and under
+                     the counter combine for every rank's tail signal. Under the
                      Sentinel dispatch each of their warps resets one
                      ``(source rank, source token)`` landing row if that token
                      routed here, and that token's top-k inbox words in any
@@ -42,8 +44,9 @@ holds either the sentinel or this round's final value, so only a sentinel needs
 reading again afterwards, and the wait is followed by stores alone.
 
 Under the in-kernel top-k reduce (``reduce_slots`` off) the main kernel's FC2
-pushes have already summed every route into the output and no combine slots
-exist, so the grid is housekeeping CTAs alone.
+pushes sum every route into the output and no combine slots exist, so the grid
+is housekeeping CTAs alone, and their wait for the tail signals completes the
+output.
 
 With a shared expert (``shared_slot``) every token has one more combine slot,
 ``topk``, which this rank's own shared FC2 tiles fill for every token of the
@@ -79,26 +82,41 @@ from cutlass.cutlass_dsl import Float32, Int32, Int64, Uint32
 
 from .....helpers.device_workspace import DeviceWorkspace
 from .....helpers.dsl_helpers import mark_alignment
-from .....helpers.ptx_helpers import red_async_add_release_gpu_s32
-from .....helpers.software_sync import NvlinkBarrier
+from .....helpers.ptx_helpers import (
+    red_add_relaxed_sys_s32,
+    red_async_add_release_gpu_s32,
+)
 from ......comm import ptx as sentinel_ptx
 
 
-class PingPongNvlinkBarrier(NvlinkBarrier):
-    """All-rank barrier whose signal words live in the round's ping-pong buffer.
+class TailSignal:
+    """The counter combine's end of round: each rank tells every rank that its pushes there have landed.
 
-    The shared workspace alternates between its ping and pong buffers by round,
-    so each buffer keeps its own phase counter; every rank is in the same buffer
-    in the same round, so each ping-pong buffer's signal words and phase stay a
-    self-consistent sense-reversing barrier.
+    A main CTA counts itself into ``tail_done`` once its epilogue has drained
+    its last pushes. The CTA that completes the count, the grid's last, adds one
+    to every rank's ``tail_signal`` word of the round's ping-pong buffer with a
+    system-scope release and resets the count, so no CTA waits for another.
+    Over the uses of one ping-pong buffer the word counts up to W and back down
+    to 0 by turns, the round epoch's second bit picking the direction, so it is
+    never reset. A CTA of the end-of-round kernel waits for its round's target
+    (``wait``) before it reads a combine slot or resets what peers write into
+    this buffer: every peer's main grid has then finished, and with it the
+    peer's pushes into this rank and its reads of this rank's staging.
     """
 
+    done_region = "nvlink.combine.tail_done"
+    signal_region = "nvlink.combine.tail_signal"
+
+    def __init__(self, token_comm, world_size: int, cta_count: int) -> None:
+        self.token_comm = token_comm
+        self.world_size = int(world_size)
+        self.cta_count = int(cta_count)
+
     def register_device_workspace(self, workspace: DeviceWorkspace) -> None:
-        super(NvlinkBarrier, self).register_device_workspace(workspace)
         workspace.register(
-            self.phase_counter_region,
+            self.done_region,
             cutlass.Int32,
-            (2,),
+            (1,),
             buffer_space="local",
             byte_alignment=16,
             reset="zero_on_first_allocate",
@@ -106,22 +124,77 @@ class PingPongNvlinkBarrier(NvlinkBarrier):
         workspace.register(
             self.signal_region,
             cutlass.Int32,
-            (2,),
+            (1,),
             buffer_space="shared",
             byte_alignment=16,
             reset="zero_on_first_allocate",
         )
 
     @cute.jit
-    def assign_device_members(
-        self, workspace: DeviceWorkspace, peer_rank_ptr_mapper, pingpong_buffer: Int32
+    def counts_up(self, device_workspace: DeviceWorkspace) -> cutlass.Boolean:
+        """Whether this round's use of its ping-pong buffer counts the word up (else down).
+
+        Reads the round epoch, so a kernel whose round can end while it runs
+        (the end-of-round kernel) reads it before its entry ticket.
+        """
+        comm = self.token_comm
+        epoch = sentinel_ptx.ld_volatile_u32(
+            device_workspace.ptr(comm.sentinel_control_region).toint()
+            + Int64(comm.sentinel_epoch_word * 4)
+        )
+        return (epoch & Uint32(2)) == Uint32(0)
+
+    @cute.jit
+    def arrive(
+        self,
+        device_workspace: DeviceWorkspace,
+        peer_rank_ptr_mapper,
+        warp_idx: Int32,
+        lane: Int32,
+        counts_up: cutlass.Boolean,
     ) -> None:
-        # Spelled out rather than delegated: the DSL rewrites jit methods, which
-        # breaks zero-argument super() inside the base class's own jit methods.
-        self._grid_counter = workspace.ptr(self.grid_counter_region)
-        self._phase_counter = workspace.ptr(self.phase_counter_region) + pingpong_buffer
-        self._signal = workspace.ptr(self.signal_region)
-        self._peer_rank_ptr_mapper = peer_rank_ptr_mapper
+        """Count this CTA in; the grid's last CTA signals every rank.
+
+        Call after a CTA barrier that follows every push of the CTA: the count's
+        release hands them to the last CTA's acquire, and its system fences
+        publish the whole grid's pushes before its adds.
+        """
+        if warp_idx == Int32(0):
+            last = Int32(0)
+            if lane == Int32(0):
+                done = device_workspace.ptr(self.done_region).toint()
+                counted = sentinel_ptx.atom_add_acq_rel_gpu_u32(done, Uint32(1))
+                if counted == Uint32(self.cta_count - 1):
+                    # Every CTA has counted in; the next round's grid starts after this one ends.
+                    sentinel_ptx.st_volatile_u32(done, Uint32(0))
+                    last = Int32(1)
+            last = cute.arch.shuffle_sync(last, Int32(0))
+            if last != Int32(0):
+                delta = cutlass.select_(counts_up, Int32(1), Int32(-1))
+                signal = device_workspace.ptr(self.signal_region).toint()
+                for rank_round in cutlass.range_constexpr((self.world_size + 31) // 32):
+                    rank = Int32(rank_round * 32) + lane
+                    if rank < Int32(self.world_size):
+                        sentinel_ptx.fence_acq_rel_sys()
+                        red_add_relaxed_sys_s32(
+                            peer_rank_ptr_mapper.map(signal, rank, Int64(0)), delta
+                        )
+
+    @cute.jit
+    def wait(
+        self, device_workspace: DeviceWorkspace, counts_up: cutlass.Boolean
+    ) -> None:
+        """Wait (one thread) until every rank's last main CTA has signaled this rank this round.
+
+        Relaxed polls wait for the target, then one system-scope acquire load of
+        the word synchronizes with every rank's release: each add is preceded by
+        a system fence, and the word changes only by adds.
+        """
+        target = cutlass.select_(counts_up, Uint32(self.world_size), Uint32(0))
+        signal = device_workspace.ptr(self.signal_region).toint()
+        while sentinel_ptx.ld_volatile_u32(signal) != target:
+            sentinel_ptx.nanosleep(Int32(32))
+        sentinel_ptx.ld_acquire_sys_u32(signal)
 
 
 class CombineTopkReduce:
@@ -152,8 +225,14 @@ class CombineTopkReduce:
         shared_slot: bool = False,
         shared_bf16_rounding: bool = False,
         weight_routes: bool = False,
+        tail_signal: Optional[TailSignal] = None,
     ):
         self.token_comm = token_comm
+        self.tail_signal = tail_signal
+        if (tail_signal is None) != bool(poll_slots):
+            raise ValueError(
+                "The counter combine's reduce waits for the tail signal; the Sentinel combine polls its slots."
+            )
         self.shared_slot = bool(shared_slot)
         self.shared_bf16_rounding = bool(shared_bf16_rounding)
         if self.shared_bf16_rounding and not self.shared_slot:
@@ -354,6 +433,9 @@ class CombineTopkReduce:
         )
         tickets = device_workspace.ptr(comm.sentinel_ticket_region)
         advances = block_idx == Int32(self.grid_ctas - 1)
+        counts_up = cutlass.Boolean(True)
+        if cutlass.const_expr(self.tail_signal is not None):
+            counts_up = self.tail_signal.counts_up(device_workspace)
         epoch = Uint32(0)
         if advances:
             if thread_idx == Int32(0):
@@ -372,13 +454,17 @@ class CombineTopkReduce:
             combine_base = combine_output.iterator.toint() + Int64(
                 pingpong_buffer
             ) * Int64(comm.pingpong_buffer_bytes)
-            if cutlass.const_expr(not self.poll_slots):
-                cute.arch.griddepcontrol_wait()
             item = block_idx * Int32(self.threads) + thread_idx
             # The shared expert fills its slot for every token of the capacity.
             workers = Int32(self.workers)
             if cutlass.const_expr(not self.shared_slot):
                 workers = cutlass.min(num_tokens * Int32(self.hidden_tiles), workers)
+            if cutlass.const_expr(not self.poll_slots):
+                # Only CTAs with tokens to sum wait for the peers.
+                if block_idx * Int32(self.threads) < workers:
+                    if thread_idx == Int32(0):
+                        self.tail_signal.wait(device_workspace, counts_up)
+                    cute.arch.sync_threads()
             while item < workers:
                 self._reduce_worker(
                     item,
@@ -403,6 +489,12 @@ class CombineTopkReduce:
                 if thread_idx == Int32(0):
                     entered = self._wait_entered_before_main(tickets)
             cute.arch.griddepcontrol_wait()
+            if cutlass.const_expr(self.tail_signal is not None):
+                # Peers write this round's ping-pong buffer, and under the in-kernel
+                # top-k reduce this rank's output, until their tail signals.
+                if thread_idx == Int32(0):
+                    self.tail_signal.wait(device_workspace, counts_up)
+                cute.arch.sync_threads()
             if advances:
                 if thread_idx == Int32(0):
                     self._advance_round(tickets, epoch_word, epoch, entered)
@@ -534,8 +626,8 @@ class CombineTopkReduce:
                     if cutlass.const_expr(self.poll_slots):
                         loaded = sentinel_ptx.ld_volatile_v4(addresses[k])
                     else:
-                        # The main grid has completed, and its tail barrier saw every
-                        # peer's pushes land, so a plain load observes them.
+                        # The CTA has acquired every rank's tail signal, which
+                        # follows the rank's pushes here, so a plain load observes them.
                         loaded = sentinel_ptx.ld_global_v4(addresses[k])
                     for word in cutlass.range_constexpr(4):
                         words[k * 4 + word] = loaded[word]

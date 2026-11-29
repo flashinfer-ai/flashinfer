@@ -40,12 +40,13 @@ dependents at entry, so the reduce launches on SMs as CTAs here retire and its
 poller CTAs poll their combine slots while FC2 is still running; its
 housekeeping CTAs wait for this grid, which has itself drained the
 communication grid, before they reset landing rows and clear the local counters
-this round used. Under the Sentinel combine no cross-rank barrier is needed:
+this round used. Under the Sentinel combine no cross-rank signal is needed:
 every peer-written region of the ping-pong buffers announces its own arrival.
-The counter (Fence) combine ends this kernel with one all-rank tail barrier
-instead (``tail_barrier``): after the grid's last FC2 store it publishes this
-rank's pushes, and leaving it means every peer's pushes into this rank have
-landed.
+Under the counter (Fence) combine each CTA here counts itself in once its last
+pushes have drained, and the grid's last CTA signals every rank
+(``tail_signal``); no CTA of this grid waits for another or for a peer. The
+reduce's CTAs wait for every rank's signal instead, which means that every
+peer's pushes into this rank have landed.
 
 Under the counter combine the top-k reduce can run in this kernel instead
 (``reduce_topk_in_kernel``): the FC2 epilogue adds each route's BF16 partial
@@ -54,8 +55,8 @@ reduce-adds, or warp-wide vector reductions where the pushes are warp stores).
 The output lives in the source rank's staging allocation, which peers reach
 through its own offset table. The epilogue warps zero it at entry and publish it
 to every rank, and every epilogue acquires all ranks' zeroed outputs before its
-first tile (``_zero_output``). The tail barrier then publishes the sums, and the
-end-of-round kernel only keeps house.
+first tile (``_zero_output``). The tail signal then publishes the sums, and the
+end-of-round kernel only keeps house, once every rank's signal has arrived.
 
 Under the Sentinel dispatch at small capacities work claims can be lazy.
 The clusters whose SMs the communication grid holds start only when it exits,
@@ -207,7 +208,7 @@ from .token_comm_gen_specialized import (
     GenphaseTokenCommArgs,
     _warp_inclusive_sum,
 )
-from .combine_reduce import CombineTopkReduce, PingPongNvlinkBarrier
+from .combine_reduce import CombineTopkReduce, TailSignal
 
 
 _aot_symbol_prefix = "blackwell_genphase_mega_moe_aot"
@@ -283,7 +284,6 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
     pull_warp_register_count: ClassVar[int] = 80
     epilogue_register_count: ClassVar[int] = 256
     other_warp_register_count: ClassVar[int] = 80
-    tail_barrier_id: ClassVar[int] = 8
     # Grouped schedule groups, in FC1 tiles per launch cluster (``_resolve_schedule_hint``).
     schedule_group_rounds: ClassVar[int] = 4
     pull_pipelined_group_rounds: ClassVar[int] = 2
@@ -715,10 +715,10 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         self.scheduler_consumer_thread_count = (7 + gather_consumer_warps) * 32
         self._validate_communication_geometry()
         # The counter combine publishes this rank's finished pushes with one
-        # all-rank barrier after the grid's last FC2 store.
-        self.tail_barrier = (
-            PingPongNvlinkBarrier(
-                world_size=self.world_size, barrier_id=self.tail_barrier_id
+        # signal to every rank from the grid's last CTA.
+        self.tail_signal = (
+            TailSignal(
+                self.token_comm, self.world_size, self.promised_launchable_sm_count
             )
             if self.combine_protocol == "counter"
             else None
@@ -825,6 +825,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             shared_slot=bool(self.shared_expert) and not self.reduce_topk_in_kernel,
             shared_bf16_rounding=self.shared_bf16_rounding,
             weight_routes=not self.apply_topk_at_fc1 and not self.reduce_topk_in_kernel,
+            tail_signal=self.tail_signal,
         )
 
     # ------------------------------------------------------------------
@@ -1414,8 +1415,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 self.token_pool_record_region, cutlass.Int32, (2,), buffer_space="local"
             )
         self.scheduler.register_device_workspace(device_workspace)
-        if self.tail_barrier is not None:
-            self.tail_barrier.register_device_workspace(device_workspace)
+        if self.tail_signal is not None:
+            self.tail_signal.register_device_workspace(device_workspace)
         self.token_comm.register_device_workspace(device_workspace)
         device_workspace.finalize()
         # The ping and pong buffers alternate by round. Their stride is a whole
@@ -2824,10 +2825,6 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         pool_topk_scores = self.token_comm.fc1_topk_scores_tensor(
             self._device_workspace
         )
-        if cutlass.const_expr(self.tail_barrier is not None):
-            self.tail_barrier.assign_device_members(
-                self._device_workspace, peer_rank_ptr_mapper, pingpong_buffer
-            )
 
         primary_tma = (
             fc1_tma_a_tensor,
@@ -3071,21 +3068,18 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         # claims) so that this grid's completion, which the end-of-round reduce
         # waits for before clearing counters, implies that grid's completion too.
         cute.arch.griddepcontrol_wait()
-        if cutlass.const_expr(self.tail_barrier is not None):
+        if cutlass.const_expr(self.tail_signal is not None):
             # Every epilogue drained its bulk stores at its last tile boundary; the
-            # grid join and system fence inside the barrier publish them to peers,
-            # and leaving it means every peer's pushes into this rank have landed.
+            # CTA barrier hands them to this CTA's count, and the grid's last CTA
+            # publishes the whole grid's pushes to every rank.
             cute.arch.sync_threads()
-            if warp_idx < len(self.epilogue_warp_ids):
-                self.tail_barrier.arrive_and_wait(
-                    32 * len(self.epilogue_warp_ids),
-                    Int32(self.promised_launchable_sm_count),
-                    linear_cta_idx,
-                    thread_idx,
-                    prologue_grid_sync=True,
-                    epilogue_grid_sync=False,
-                )
-            self.tail_barrier.remove_device_members()
+            self.tail_signal.arrive(
+                self._device_workspace,
+                peer_rank_ptr_mapper,
+                warp_idx,
+                cute.arch.lane_idx(),
+                self.tail_signal.counts_up(self._device_workspace),
+            )
         self._device_workspace.remove_device_members()
 
     @cute.jit
