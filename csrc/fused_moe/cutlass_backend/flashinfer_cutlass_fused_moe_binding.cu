@@ -404,6 +404,8 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
       CHECK_INPUT_TYPE(num_active_tokens.value(), dl_int32)
       TVM_FFI_ICHECK_EQ(num_active_tokens.value().numel(), 1)
           << "num_active_tokens must be a single int32 count";
+      TVM_FFI_ICHECK(num_active_tokens.value().device().device_type == kDLCUDA)
+          << "num_active_tokens must be a CUDA tensor";
       TVM_FFI_ICHECK_EQ(num_active_tokens.value().device().device_id, input.device().device_id)
           << "num_active_tokens must live on the input's device";
       num_active_tokens_ptr = static_cast<int const*>(num_active_tokens.value().data_ptr());
