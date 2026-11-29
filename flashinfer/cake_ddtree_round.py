@@ -200,8 +200,7 @@ def _programs():
 def target_for(device: torch.device | int) -> str:
     """The exact target of ``device``: ``sm_110a``, ``sm_120a`` or ``sm_121a``;
     any other device raises."""
-    index = _index(device)
-    capability = torch.cuda.get_device_capability(index)
+    capability = _capability(_index(device))
     target = _programs().BUILD.target_for(capability)
     if target is None:
         raise RuntimeError(
@@ -218,6 +217,12 @@ def _index(device: torch.device | int) -> int:
     if device.type != "cuda":
         raise ValueError(f"cake_ddtree_round: {device} is not a CUDA device")
     return device.index if device.index is not None else torch.cuda.current_device()
+
+
+@functools.cache
+def _capability(index: int) -> tuple[int, int]:
+    major, minor = torch.cuda.get_device_capability(index)
+    return int(major), int(minor)
 
 
 @functools.cache

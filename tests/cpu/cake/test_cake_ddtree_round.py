@@ -50,6 +50,15 @@ EXPECTED_TARGETS = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _fresh_capability_cache():
+    # target_for caches the capability per device index; the tests below
+    # replace the device query, so each starts and ends with an empty cache.
+    host._capability.cache_clear()
+    yield
+    host._capability.cache_clear()
+
+
 def _pin(monkeypatch, target):
     # The spec checks the build's target architectures; a CPU runner detects
     # none, so pin the one under test.
@@ -189,6 +198,20 @@ def test_target_of_each_device(monkeypatch, target):
         host.torch.cuda, "get_device_capability", lambda _i: CAPABILITY[target]
     )
     assert host.target_for(0) == target
+
+
+def test_capability_is_queried_once_per_device(monkeypatch):
+    calls = []
+
+    def capability(index):
+        calls.append(index)
+        return (12, 1)
+
+    monkeypatch.setattr(host.torch.cuda, "get_device_capability", capability)
+    for _ in range(3):
+        assert host.target_for(0) == "sm_121a"
+        assert host.target_for(1) == "sm_121a"
+    assert calls == [0, 1]
 
 
 def test_grids():
