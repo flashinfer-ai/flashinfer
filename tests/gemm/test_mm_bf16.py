@@ -575,6 +575,10 @@ _EXPLICIT_PDL_TRUE = {
     "cutile": "raises",
     "cute-dsl": "pdl",
 }
+# A backend that serves only a few shapes and is no tuning candidate of
+# backend="auto": what it does with pdl=True is tested with its shapes in its
+# own file (cake: raises NotImplementedError, tests/gemm/test_cake_bf16_lm_head_gemm.py).
+_SHAPE_SPECIFIC_PDL_TRUE = {"cake": "raises"}
 # backend="auto" lists every backend except cuTile, and CUTLASS only without
 # bias (no bias epilogue).
 _AUTO_PDL_CASES = [
@@ -589,7 +593,11 @@ _AUTO_PDL_CASES = [
 def test_mm_bf16_pdl_matrix_covers_every_backend():
     """A new mm_bf16 backend must state above what it does with pdl=True."""
     backend_hint = inspect.signature(mm_bf16).parameters["backend"].annotation
-    assert set(typing.get_args(backend_hint)) == {*_EXPLICIT_PDL_TRUE, "auto"}
+    assert set(typing.get_args(backend_hint)) == {
+        *_EXPLICIT_PDL_TRUE,
+        *_SHAPE_SPECIFIC_PDL_TRUE,
+        "auto",
+    }
 
 
 def _skip_unless_supported(backend: str) -> None:

@@ -75,7 +75,9 @@ def test_programs_match_the_generated_loader():
     for name, (tile_t, splits) in host.GEOMETRY.items():
         record = getattr(programs, name)
         assert record.targets == ("sm_107a",)
-        assert record.args == host.WHOLE_ARGS
+        assert record.args == (
+            host.TWIN_ARGS if name in host.TWIN_OF else host.WHOLE_ARGS
+        )
         assert record.cluster == (2 * splits, 1, 1)
         assert record.use_pdl is False and record.cooperative is False
         assert name.startswith(f"T{tile_t}_K{splits}_S")
@@ -85,6 +87,8 @@ def test_launch_grid():
     # one cluster of 2 x splits CTAs per 256 weight rows and token tile
     assert host.launch_grid("T16_K3_S17", 8, 7168) == (6, 28, 1)
     assert host.launch_grid("T128_K3_S11", 129, 2048) == (6, 8, 2)
+    # a twin's: one dimension over the weight blocks and token tiles
+    assert host.launch_grid("T64_K3_S14_DOMAIN", 72, 7168) == (6, 56, 1)
 
 
 def test_requirement_reads_nothing():
@@ -299,3 +303,163 @@ def test_auto_under_graph_capture_replays_the_eager_bits(monkeypatch):
         g.replay()
         torch.cuda.synchronize()
         assert torch.equal(out, eager)
+
+
+# ------------------------------------------------------------- die-homed weights
+
+HOMED = [
+    *((m, "T16_K3_S17_DOMAIN") for m in (1, 2, 4, 8, 16)),
+    *((m, "T64_K3_S14_DOMAIN") for m in (24, 32, 48, 64)),
+    *((m, "T128_K3_S11") for m in (72, 96)),
+]
+
+
+def test_homed_routes_are_the_tested_cells():
+    homed = {
+        key: program
+        for key, program in host._CAKE_MXFP8_DECODE_ROUTES.items()
+        if key[2] == "homed"
+    }
+    dies = {key[3] for key in homed}
+    assert dies <= {"even", "uneven"} and dies
+    for die in dies:
+        assert {
+            (key[6], program) for key, program in homed.items() if key[3] == die
+        } == set(HOMED)
+    assert all(key[4:6] == host.HOMED_SHAPE for key in homed)
+    for twin, whole in host.TWIN_OF.items():
+        assert host.GEOMETRY[twin] == host.GEOMETRY[whole]
+
+
+def test_localize_refuses_without_device_work():
+    w = torch.empty(7168, 7168, dtype=E4M3)
+    with pytest.raises(ValueError):
+        host.localize_weights(w)  # a CPU tensor
+    if torch.cuda.is_available():
+        for bad in (
+            torch.empty(2048, 7168, dtype=E4M3, device="cuda"),
+            torch.empty(7168, 7168, dtype=BF16, device="cuda"),
+        ):
+            assert host.localize_weights(bad) is bad
+
+
+homed_gpu = pytest.mark.skipif(
+    not _serves()
+    or gate.cake_locality.sm_table(torch.cuda.current_device()) is None
+    or not gate.cake_locality.memory_at_full_clock(torch.cuda.current_device()),
+    reason="needs an SM table and the memory at its full clock",
+)
+
+
+@pytest.fixture(scope="module")
+def homed_weight():
+    a, w, a_sf, w_sf, _ = _problem(1, 7168, 7168, seed=4)
+    homed = host.localize_weights(w)
+    return w, w_sf, homed
+
+
+@homed_gpu
+def test_localize_homes_a_bitwise_copy(homed_weight):
+    w, _, homed = homed_weight
+    assert homed is not w and torch.equal(homed.view(torch.uint8), w.view(torch.uint8))
+    index = torch.cuda.current_device()
+    assert host.weight_homed(homed.t(), index)
+    assert not host.weight_homed(w.t(), index)
+    t = host.localize_weights(w.t())
+    assert host.weight_homed(t, index) and t.stride() == (1, 7168)
+    p = torch.nn.Parameter(w.clone(), requires_grad=False)
+    p.loader = "kept"
+    q = host.localize_weights(p)
+    assert type(q) is torch.nn.Parameter and q.loader == "kept"
+    assert host.weight_homed(q.t(), index)
+
+
+@homed_gpu
+@pytest.mark.parametrize("m,program", HOMED)
+def test_homed_cells(monkeypatch, homed_weight, m, program):
+    """Auto on a homed weight runs the listed program; the twin's output is the
+    same bits as the whole program's on an ordinary weight."""
+    monkeypatch.delenv(KILL, raising=False)
+    w, w_sf, homed = homed_weight
+    g = torch.Generator(device="cuda").manual_seed(m)
+    a = (torch.randn(m, 7168, device="cuda", generator=g) * 0.5).to(E4M3)
+    sfa = (127 + torch.randint(-2, 3, (m, 224), device="cuda", generator=g)).to(
+        torch.uint8
+    )
+    a_sf = _swizzle_128x4(sfa)
+    whole = mm_mxfp8(a, w.t(), a_sf, w_sf, out_dtype=F16, backend="cake")
+    seen = []
+    real_entry = host._PROGRAMS.entry
+    monkeypatch.setattr(
+        host._PROGRAMS,
+        "entry",
+        lambda p, *, explicit: (seen.append(p), real_entry(p, explicit=explicit))[1],
+    )
+    out = mm_mxfp8(a, homed.t(), a_sf, w_sf, out_dtype=F16)
+    assert seen == [program]
+    assert torch.equal(out, whole)
+    explicit = mm_mxfp8(a, homed.t(), a_sf, w_sf, out_dtype=F16, backend="cake")
+    assert torch.equal(explicit, whole)
+
+
+@homed_gpu
+def test_homed_off_cells_keep_the_other_backends(monkeypatch, homed_weight):
+    monkeypatch.delenv(KILL, raising=False)
+    w, w_sf, homed = homed_weight
+    seen = []
+    monkeypatch.setattr(host, "_launch", lambda *a: seen.append(a))
+    monkeypatch.setattr(host, "_launch_twin", lambda *a: seen.append(a))
+    for m in (112, 128, 256):
+        a, _, a_sf, _, ref = _problem(m, 7168, 7168, seed=5)
+        mm_mxfp8(a, homed.t(), a_sf, w_sf, out_dtype=F16)
+        mm_mxfp8(a, homed.t(), a_sf, w_sf)  # bfloat16
+    assert seen == []
+
+
+@homed_gpu
+def test_twin_counters_streams_and_graphs(monkeypatch, homed_weight):
+    """Back-to-back twin launches on one stream, on two streams and in a replayed
+    CUDA graph give the first launch's bits, and leave the claim counters zero."""
+    monkeypatch.delenv(KILL, raising=False)
+    w, w_sf, homed = homed_weight
+    a, _, a_sf, _, _ = _problem(16, 7168, 7168, seed=6)
+    first = mm_mxfp8(a, homed.t(), a_sf, w_sf, out_dtype=F16)
+    outs = [mm_mxfp8(a, homed.t(), a_sf, w_sf, out_dtype=F16) for _ in range(200)]
+    s1, s2 = torch.cuda.Stream(), torch.cuda.Stream()
+    side = []
+    for i in range(50):
+        with torch.cuda.stream(s1 if i % 2 else s2):
+            side.append(mm_mxfp8(a, homed.t(), a_sf, w_sf, out_dtype=F16))
+    torch.cuda.synchronize()
+    assert all(torch.equal(o, first) for o in outs + side)
+    out = _nan_out(16, 7168)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        mm_mxfp8(a, homed.t(), a_sf, w_sf, out=out, out_dtype=F16)
+    for _ in range(50):
+        out.fill_(float("nan"))
+        g.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, first)
+    index = torch.cuda.current_device()
+    c0, c1 = gate.cake_locality.launch_counters(host.COUNTER_WORDS, index)
+    torch.cuda.synchronize()
+    assert int(c0.abs().sum()) == 0 and int(c1.abs().sum()) == 0
+
+
+@homed_gpu
+@pytest.mark.parametrize("n0", [3584, 3328, 256, 6912])
+def test_twin_bits_at_any_cut(monkeypatch, n0):
+    """The twin's output is the whole program's bits for any 256-row cut of the
+    weight that leaves each die a shard, homed or not (the cut moves work
+    between the dies, not values)."""
+    a, w, a_sf, w_sf, _ = _problem(16, 7168, 7168, seed=7)
+    whole = mm_mxfp8(a, w.t(), a_sf, w_sf, out_dtype=F16, backend="cake")
+    monkeypatch.setattr(host, "TWIN_N0", n0)
+    index = torch.cuda.current_device()
+    table = gate.cake_locality.sm_table(index)
+    entry = host._PROGRAMS.entry("T16_K3_S17_DOMAIN", explicit=True)
+    out = _nan_out(16, 7168)
+    host._launch_twin("T16_K3_S17_DOMAIN", a, w.t(), a_sf, w_sf, out, entry, table)
+    torch.cuda.synchronize()
+    assert torch.equal(out, whole)

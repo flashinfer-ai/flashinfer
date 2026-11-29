@@ -2637,9 +2637,9 @@ def cake_auto_candidates_enabled() -> bool:
     selection (``flashinfer.autotune()`` or ``MoELayer``'s per-bucket timing).
     The appended candidate never changes the untuned default, which stays the
     first candidate, and wins only when it measures faster. One exception:
-    untuned ``backend="auto"`` of ``mm_mxfp8`` and ``mm_fp8`` runs the Cake
-    program directly on the few measured ``sm_107a`` decode shapes their
-    docstrings list.
+    untuned ``backend="auto"`` of ``mm_mxfp8``, ``mm_fp8`` and ``mm_bf16`` runs
+    the Cake program directly on the few measured ``sm_107a`` decode shapes
+    their docstrings list.
     ``FLASHINFER_DISABLE_CAKE_AUTO_CANDIDATES=1`` removes those candidates and
     those direct routes.
     Explicit ``backend="cake"`` is not affected. Experimental Cake backends

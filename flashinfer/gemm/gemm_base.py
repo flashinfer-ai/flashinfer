@@ -133,6 +133,7 @@ from ..jit.gemm import gen_gemm_sm120_module_cutlass_mxfp8
 from ..jit.gemm import gen_gemm_sm100_module_cutlass_bf16
 from ..jit.gemm import gen_blackwell_bf16_bmm_module
 from ..jit.cake_program import CAPABILITY_TARGET
+from . import cake_bf16_lm_head_gemm as _cake_lm_head_gemm
 from . import cake_fp8_e4m3_e5m2_decode_gemm as _cake_fp8_decode_gemm
 from . import cake_mxfp8_decode_gemm as _cake_mxfp8_decode_gemm
 from ..jit.gemm import gen_mm_bf16_cublaslt_module
@@ -924,6 +925,16 @@ def _heuristic_func_mm_bf16(
     return heuristic_backends
 
 
+# The generated sm_107a BF16 lm_head program (flashinfer/gemm/cake_bf16_lm_head_gemm.py):
+# explicit backend="cake" is served in mm_bf16 (raises NotImplementedError when it
+# cannot serve the call), and backend="auto" runs it on its measured cells, a weight
+# homed by its localize_weights. The heuristic never lists "cake". The checker reads
+# nothing: it runs on every auto call of every architecture.
+@supported_compute_capability([107])
+def _cake_mm_bf16_requirement(a: torch.Tensor, b: torch.Tensor, **_):
+    return True
+
+
 def _batch_invariant_requested(*args, **kwargs) -> bool:
     # ``batch_invariant`` is keyword-only in every GEMM API that has it. The batch-invariant class replaces the backends
     # (it never runs one) and validates every input itself with typed errors, so the backend checks and the auto
@@ -940,6 +951,7 @@ def _batch_invariant_requested(*args, **kwargs) -> bool:
         "tinygemm": _tinygemm_mm_bf16_requirement,
         "cutile": _cutile_mm_bf16_requirement,
         "cute-dsl": _cute_dsl_mm_bf16_requirement,
+        "cake": _cake_mm_bf16_requirement,
     },
     common_check=_check_mm_bf16_problem_size,
     heuristic_func=_heuristic_func_mm_bf16,
@@ -961,6 +973,7 @@ def mm_bf16(
         "tinygemm",
         "cutile",
         "cute-dsl",
+        "cake",
         "auto",
     ] = "cudnn",
     *,
@@ -1007,7 +1020,7 @@ def mm_bf16(
         TinyGEMM and CuTeDSL require ``torch.bfloat16``. Defaults to
         ``torch.bfloat16``.
 
-    backend: Literal["cudnn", "cutlass", "tgv", "cublaslt", "tinygemm", "cutile", "cute-dsl", "auto"]
+    backend: Literal["cudnn", "cutlass", "tgv", "cublaslt", "tinygemm", "cutile", "cute-dsl", "cake", "auto"]
         The backend to use for the operation. Defaults to ``"cudnn"``.
         ``"cudnn"`` uses the cuDNN backend.
         ``"cutlass"`` uses the CUTLASS backend.
@@ -1032,6 +1045,20 @@ def mm_bf16(
         tactics, while each M bucket still tunes independently.
         M <= 32 requires K to be a positive multiple of 128.
         ``"auto"`` allows selecting the best tactic from all available backends when autotune is enabled.
+        ``"cake"`` runs the generated sm_107a BF16 lm_head program
+        (``flashinfer.gemm.cake_bf16_lm_head_gemm``): ``b`` the transpose of a
+        contiguous ``(20480, 7168)`` weight, 1-16 tokens, no bias, ``pdl=False``,
+        bfloat16 output, a 212-SM sm_107a device with an SM table and a CUDA
+        13.5+ toolkit; a call it cannot serve raises ``NotImplementedError``.
+        The program is fast only on a weight homed by that module's
+        ``localize_weights``. Unlike the other Cake backends of FlashInfer,
+        ``"auto"`` also runs it directly on its measured cells (a weight homed by
+        ``localize_weights`` at 1, 2, 4, 8 or 16 tokens) when the device's memory
+        runs at its full clock and no autotuning context is active; every other
+        call keeps the other backends, which read a homed weight 1.03-1.06x more
+        slowly than an ordinary one. The first call builds the program with
+        FlashInfer's JIT. ``FLASHINFER_DISABLE_CAKE_AUTO_CANDIDATES=1`` (read at
+        call time) turns the ``"auto"`` route off.
 
     batch_invariant: bool
         ``True`` runs the batch-invariant bf16 GEMM class in place of the
@@ -1117,6 +1144,15 @@ def mm_bf16(
         from .kernels.tgv_gemm_cute_ext import run_tgv_cute_ext
 
         return run_tgv_cute_ext(a, b, bias, out, pdl, tactic)
+
+    # The generated sm_107a lm_head program: explicit backend="cake" (raises when it
+    # cannot serve the call), and backend="auto" on its measured cells only, a
+    # weight homed by its localize_weights (flashinfer/gemm/cake_bf16_lm_head_gemm.py);
+    # every other call runs the code below unchanged.
+    if backend in ("cake", "auto") and _cake_lm_head_gemm.dispatch(
+        a, b, bias, pdl, out, out_dtype, explicit=backend == "cake"
+    ):
+        return out
 
     # cuTile backend: pure cuda.tile Python kernel, no shared C++ dispatcher.
     # Handled before the SM100 dispatch table because it does not consume
