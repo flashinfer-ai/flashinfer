@@ -18011,6 +18011,109 @@ MODULES: dict[str, dict[str, Any]] = {
             "split_items": True,
         },
     },
+    "cake_gdp_0b7627d1b3b2bad48c4c": {
+        "arches": [
+            "sm_100a",
+        ],
+        "arg_plan": [
+            ["buffer", "Q"],
+            ["buffer", "K"],
+            ["buffer", "V"],
+            ["buffer", "O"],
+            ["buffer", "Omap"],
+            ["buffer", "tmap_ws"],
+            ["buffer", "gate"],
+            ["buffer", "beta"],
+            ["buffer", "cu_seqlens"],
+            ["buffer", "items"],
+            ["buffer", "initial_state"],
+            ["buffer", "output_state"],
+            ["parameter", "state_stride_slot"],
+            ["parameter", "scale"],
+            ["parameter", "num_items"],
+            ["parameter", "total_tokens"],
+            ["parameter", "num_heads"],
+            ["parameter", "num_householder"],
+            ["parameter", "flags"],
+            ["buffer", "split_ws"],
+            ["parameter", "num_seqs"],
+            ["grid", "grid_x"],
+            ["grid", "grid_y"],
+            ["grid", "grid_z"],
+        ],
+        "body": "prefill_bw_v6",
+        "build": {
+            "alt": "warm",
+            "align": "r2+ctr+tmaw+r3+r3w+qs+c6a+c7+c3+bfold+ord+iss+sa+nomask+yh+yp+vyh+vyp+bdiag+sepk+sepa+ubeta",
+            "arm": "full",
+            "cg0": "lock",
+            "cp": False,
+            "csr": True,
+            "diet": "issuer_compact+roll_ah",
+            "dispatch": False,
+            "du_split_issue": False,
+            "fused": "m128",
+            "gate_tab": True,
+            "householders": 3,
+            "inverse": "c",
+            "iss_order": "m3m4",
+            "ostore": "tma",
+            "plan_guard": True,
+            "regs": None,
+            "scan": "iii",
+            "split_du": False,
+            "split_items": True,
+            "split_thr": -14.43,
+            "split_warmup": 256,
+            "stamps": "none",
+            "vsplit": False,
+            "with_beta": True,
+            "xh": False,
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "kind": "tiles",
+        },
+        "kernel": "cake_gdp_0b7627d1b3b2bad48c4c",
+        "kernel_symbol": "kernel_cake_gdp_0b7627d1b3b2bad48c4c",
+        "launch": {
+            "block": (384, 1, 1),
+            "cluster": (1, 1, 1),
+            "cooperative": False,
+            "dynamic_smem_bytes": 225408,
+            "use_pdl": False,
+        },
+        "library": "cake_gdp_0b7627d1b3b2bad48c4c",
+        "logical": {
+            "K": "k",
+            "O": "o",
+            "Omap": "o",
+            "Q": "q",
+            "V": "v",
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "flags": "flags",
+            "gate": "gate",
+            "initial_state": "initial_state",
+            "items": "items",
+            "num_heads": "num_heads",
+            "num_householder": "num_householder",
+            "num_items": "num_items",
+            "num_seqs": "num_seqs",
+            "output_state": "output_state",
+            "scale": "scale",
+            "split_ws": "split_workspace",
+            "state_stride_slot": "state_stride_slot",
+            "tmap_ws": "tensormap_workspace",
+            "total_tokens": "total_tokens",
+        },
+        "role": "prefill",
+        "select_rule": {
+            "alt": "warm",
+            "kind": "v6_launch",
+            "split_items": True,
+        },
+    },
     "cake_gdp_a8e76c613dc497836f81": {
         "arches": [
             "sm_103a",
@@ -18209,6 +18312,109 @@ MODULES: dict[str, dict[str, Any]] = {
         },
         "role": "prefill",
         "select_rule": {
+            "kind": "v6_launch",
+            "split_items": True,
+        },
+    },
+    "cake_gdp_d69340d191df1f103985": {
+        "arches": [
+            "sm_103a",
+        ],
+        "arg_plan": [
+            ["buffer", "Q"],
+            ["buffer", "K"],
+            ["buffer", "V"],
+            ["buffer", "O"],
+            ["buffer", "Omap"],
+            ["buffer", "tmap_ws"],
+            ["buffer", "gate"],
+            ["buffer", "beta"],
+            ["buffer", "cu_seqlens"],
+            ["buffer", "items"],
+            ["buffer", "initial_state"],
+            ["buffer", "output_state"],
+            ["parameter", "state_stride_slot"],
+            ["parameter", "scale"],
+            ["parameter", "num_items"],
+            ["parameter", "total_tokens"],
+            ["parameter", "num_heads"],
+            ["parameter", "num_householder"],
+            ["parameter", "flags"],
+            ["buffer", "split_ws"],
+            ["parameter", "num_seqs"],
+            ["grid", "grid_x"],
+            ["grid", "grid_y"],
+            ["grid", "grid_z"],
+        ],
+        "body": "prefill_bw_v6",
+        "build": {
+            "alt": "warm",
+            "align": "r2+ctr+tmaw+r3+r3w+qs+c6a+c7+c3+bfold+ord+iss+sa+nomask+yh+yp+bdiag+sepk+sepa+ubeta",
+            "arm": "full",
+            "cg0": "lock",
+            "cp": False,
+            "csr": True,
+            "diet": "issuer_compact+roll_ah",
+            "dispatch": False,
+            "du_split_issue": False,
+            "fused": "m128",
+            "gate_tab": True,
+            "householders": 3,
+            "inverse": "c",
+            "iss_order": "m3m4",
+            "ostore": "tma",
+            "plan_guard": True,
+            "regs": None,
+            "scan": "iii",
+            "split_du": False,
+            "split_items": True,
+            "split_thr": -14.43,
+            "split_warmup": 256,
+            "stamps": "none",
+            "vsplit": False,
+            "with_beta": True,
+            "xh": False,
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "kind": "tiles",
+        },
+        "kernel": "cake_gdp_d69340d191df1f103985",
+        "kernel_symbol": "kernel_cake_gdp_d69340d191df1f103985",
+        "launch": {
+            "block": (384, 1, 1),
+            "cluster": (1, 1, 1),
+            "cooperative": False,
+            "dynamic_smem_bytes": 225408,
+            "use_pdl": False,
+        },
+        "library": "cake_gdp_d69340d191df1f103985",
+        "logical": {
+            "K": "k",
+            "O": "o",
+            "Omap": "o",
+            "Q": "q",
+            "V": "v",
+            "beta": "beta",
+            "cu_seqlens": "cu_seqlens",
+            "flags": "flags",
+            "gate": "gate",
+            "initial_state": "initial_state",
+            "items": "items",
+            "num_heads": "num_heads",
+            "num_householder": "num_householder",
+            "num_items": "num_items",
+            "num_seqs": "num_seqs",
+            "output_state": "output_state",
+            "scale": "scale",
+            "split_ws": "split_workspace",
+            "state_stride_slot": "state_stride_slot",
+            "tmap_ws": "tensormap_workspace",
+            "total_tokens": "total_tokens",
+        },
+        "role": "prefill",
+        "select_rule": {
+            "alt": "warm",
             "kind": "v6_launch",
             "split_items": True,
         },
@@ -20194,6 +20400,7 @@ ROUTES: dict[str, dict[str, list[str]]] = {
             "cake_gdp_88158dcb4de4c98685ac",
             "cake_gdp_8475e181158798c9d4a5",
             "cake_gdp_ba36d48fad7bab1f4e83",
+            "cake_gdp_0b7627d1b3b2bad48c4c",
         ],
         "prefill_rows": [
             "cake_gdp_7b036db8b65d3cd63457",
@@ -20264,6 +20471,7 @@ ROUTES: dict[str, dict[str, list[str]]] = {
             "cake_gdp_6693e8af41c5607179c8",
             "cake_gdp_93dcd8eaa220f747ea03",
             "cake_gdp_32f15e1a1b2e2ffc9980",
+            "cake_gdp_d69340d191df1f103985",
         ],
         "prefill_rows": [
             "cake_gdp_7b036db8b65d3cd63457",
@@ -23566,6 +23774,238 @@ def _v6_hybrid_params(arch: str) -> bytes:
     )
 
 
+# ---- SLOW-GATE LAYOUT (sm_100a / sm_103a dense FP32 split launches) ----
+# The plan chooser prices a cut's warm-up at a few chunks (the default gates saturate within a few), and a launch whose
+# gates decay slowly pays the warm-up of each cut in full: with about 168 chunks of warm-up per cut (gates of
+# ``exp(-softplus(x / 2 - 6))``) a CTA that holds two cut rows of a long sequence runs two warm-ups.  The slow-gate
+# layout of a batch cuts each long sequence (more than V6_NEAR_START_CHUNKS chunks) into rows of one CTA each (H p rows
+# in all, at most the SM count): a lead row ``[0, lead)`` and rows of a common span ``S`` from ``lead`` on, where
+# ``lead = min(S + E2_W_SLOW, the cap)`` (the lead row has no warm-up, so it takes the chunks the others spend warming
+# up) or ``lead = S`` (one span throughout).  Each layout is priced with the full warm-up ``min(W, cut)`` of every cut
+# over the needs E2_NEEDS; the launch takes the one of the least worst regret.  The launch then holds two layouts of
+# each long sequence in one table on the ``alt`` program: the plan's rows of a long sequence as kind ALT_FAST, the
+# slow-gate rows as kind ALT_SLOW with the lead in their head words (one per CTA, on the CTAs of least load of the
+# other rows), every other row as kind ALT_ANY; the device runs the slow-gate rows of a (sequence, head) iff its gates
+# decay slower than the split threshold per ``wsw`` chunks (the log2 decay of its first min(wsw, 12) chunks against the
+# threshold scaled to them, one scan batch), ``wsw`` the least need past which the slow-gate layout is modeled faster
+# (at least E2_WSW_MIN).  A launch takes it iff the slow-gate layout is modeled
+# E2_BAND_PERCENT faster than the plan at the need E2_W_SLOW (measured, a batch modeled less than about 15 % faster
+# gains nothing under slow gates and pays the mode probe under fast ones).
+# ``E2_MODE``: "auto" (the dual table where the band applies), "off" (the plan alone), "force" (the slow-gate rows
+# alone on the ``alt`` program with ``wsw`` 0, so they run whatever the gates: a measurement arm).
+E2_MODE = "auto"
+E2_W_SLOW = 168
+E2_NEEDS = (128, 168, 192, 256)
+E2_SW_NEEDS = (
+    16,
+    24,
+    32,
+    40,
+    48,
+    56,
+    64,
+    80,
+    96,
+    112,
+    128,
+    144,
+    160,
+    168,
+    192,
+    224,
+    256,
+)
+E2_BAND_PERCENT = 15
+E2_WSW_MIN = 48
+E2_LAYOUTS_KEPT = 4
+E2_KIND_SHIFT = 28
+E2_LEAD_SHIFT = 16
+E2_KIND_ANY, E2_KIND_FAST, E2_KIND_SLOW = 0, 1, 2
+E2_ALT = "warm"
+
+
+def _e2_row_cost(c, chunks: int, cut: int, span: int, W: int) -> int:
+    """The modeled cost of a slow-gate row under the warm-up need ``W``: its chunks, its item cost and, for a cut,
+    a warm-up of ``min(W, cut)`` chunks (the near-start rule below the cap, the saturated warm-up past it)."""
+    cost = (min(cut + span, chunks) - cut) * c["chunk"] + c["item"]
+    if cut:
+        cost += max(c["warmup"], min(W, cut) * c["chunk"])
+    return cost
+
+
+def _e2_cuts(chunks: int, S: int, lead: int) -> list[tuple[int, int]]:
+    """The (cut, span) rows of one (sequence, head) of ``chunks`` chunks: ``[0, lead)`` then span ``S`` from ``lead``."""
+    if lead >= chunks:
+        return [(0, chunks)]
+    return [(0, lead), *((cut, S) for cut in range(lead, chunks, S))]
+
+
+def _e2_layouts(bt, long):
+    """The candidate layouts ``(S, lead)`` of the long sequences ``long``: their rows at most the SM count, at most
+    SPLIT_MAX rows per (sequence, head), every cut aligned, the lead within the cap; of each form (one span, a lead
+    row) the E2_LAYOUTS_KEPT least spans (a longer span runs fewer rows of one CTA each)."""
+    align = split_align(bt.n)
+    cap = V6_NEAR_START_CHUNKS // align * align
+
+    def up(x):
+        return max(align, -(-x // align) * align)
+
+    spans = set()
+    for q in long:
+        chunks = bt.chunks[q]
+        for p in range(1, SPLIT_MAX + 1):
+            spans.add(up(-(-chunks // p)))
+            spans.add(up(-(-(chunks - E2_W_SLOW) // p)))
+            if p > 1:
+                spans.add(up(-(-(chunks - cap) // (p - 1))))
+    out = {False: [], True: []}
+    for S in sorted(spans):
+        for lead in sorted({S, min(cap, S + E2_W_SLOW // align * align)}):
+            kind = out[lead != S]
+            if len(kind) >= E2_LAYOUTS_KEPT:
+                continue
+            ps = [len(_e2_cuts(bt.chunks[q], S, lead)) for q in long]
+            if max(ps) <= SPLIT_MAX and bt.H * sum(ps) <= bt.sm:
+                kind.append((S, lead))
+    return out[False] + out[True]
+
+
+def _e2_alt_rows(bt, long, S, lead):
+    """The slow-gate rows of the long sequences at ``(S, lead)``: per sequence cut-major (seq, head, cut, span)."""
+    rows = []
+    for q in long:
+        rows.extend(
+            (q, head, cut, span)
+            for cut, span in _e2_cuts(bt.chunks[q], S, lead)
+            for head in range(bt.H)
+        )
+    return rows
+
+
+def _e2_place(load0, alt_costs):
+    """The CTA of each slow-gate row (``alt_costs``, its cost at E2_W_SLOW): the costliest row on the CTA of least
+    load ``load0`` of the other rows (then index), one row per CTA."""
+    ctas = sorted(range(len(load0)), key=lambda b: (load0[b], b))
+    order = sorted(range(len(alt_costs)), key=lambda i: (-alt_costs[i], i))
+    at = [0] * len(alt_costs)
+    for i, b in zip(order, ctas, strict=False):
+        at[i] = b
+    return at
+
+
+def _e2_alt_time(bt, load0, rows, at, W) -> int:
+    """The modeled time of the slow-gate layout under the need ``W``: per CTA its other rows' load ``load0`` and its
+    slow-gate row."""
+    c = bt.costs
+    loads = list(load0)
+    for (q, _head, cut, span), b in zip(rows, at, strict=True):
+        loads[b] += _e2_row_cost(c, bt.chunks[q], cut, span, W)
+    return c["fixed"] + max(loads)
+
+
+def _e2_apply(cu, H, n, sm, arch, total, grid, count, words, kflags):
+    """The slow-gate launch of a split launch of the plan (``grid``, ``count`` rows, its item ``words`` with the csr
+    offsets and the plan guard, its ``kflags``): ``(grid, rows, words, kflags)`` on the ``alt`` program, or None
+    outside the band (see SLOW-GATE LAYOUT; E2_MODE "force": always, the slow-gate rows alone, ``wsw`` 0)."""
+    bt = _V6Batch(cu, H, n, sm, arch, total)
+    long = [q for q, chunks in enumerate(bt.chunks) if chunks > V6_NEAR_START_CHUNKS]
+    if not long:
+        return None
+    w = array.array("i", words)
+    rows = [tuple(w[4 * i : 4 * i + 4]) for i in range(count)]
+    offsets = list(w[4 * count : 4 * count + grid + 1])
+    guard = list(w[4 * count + grid + 1 :])
+    plan = V6Plan(rows=tuple(rows), split=True, grid=grid, offsets=tuple(offsets))
+    c = bt.costs
+    longset = set(long)
+    G = max(grid, 1)
+    # the load of the rows of the other sequences (kind ALT_ANY) per CTA of the plan
+    load0 = [0] * sm
+    for b in range(grid):
+        for row in rows[offsets[b] : offsets[b + 1]]:
+            if row[0] not in longset:
+                load0[b] += _v6_split_row_cost(
+                    row, bt.chunks[row[0]], bt.lens[row[0]], n, c
+                )
+    layouts = _e2_layouts(bt, long)
+    if not layouts:
+        return None
+    cands = []
+    for S, lead in layouts:
+        alt = _e2_alt_rows(bt, long, S, lead)
+        costs = [
+            _e2_row_cost(c, bt.chunks[q], cut, span, E2_W_SLOW)
+            for q, _h, cut, span in alt
+        ]
+        at = _e2_place(load0, costs)
+        cands.append(
+            (S, lead, alt, at, [_e2_alt_time(bt, load0, alt, at, W) for W in E2_NEEDS])
+        )
+    least = [min(cand[4][k] for cand in cands) for k in range(len(E2_NEEDS))]
+    best = None
+    for S, lead, alt, at, times in cands:
+        worst = max(t * 1000 // m for t, m in zip(times, least, strict=True))
+        key = (worst, -S, -lead)
+        if best is None or key < best[0]:
+            best = (key, S, lead, alt, at)
+    _key, S, lead, alt, at = best
+    force = E2_MODE == "force"
+    wsw = 0
+    if not force:
+        record = bool(kflags & V6_FLAG_RECORD_CUTS)
+        cut_map = _v6_cut_map(plan, bt)
+
+        def faster(W, percent=0):
+            t_plan = _v6_scenario_time(plan, bt, cut_map, W, near=not record)
+            return _e2_alt_time(bt, load0, alt, at, W) * (100 + percent) <= 100 * t_plan
+
+        if not faster(E2_W_SLOW, E2_BAND_PERCENT):
+            return None
+        # the least need from which the slow-gate layout is modeled faster (the models' gap only grows with the need:
+        # the plan pays each warm-up past its few chunks at the cuts of a CTA's every row, the slow-gate layout once)
+        lo, hi = 0, E2_SW_NEEDS.index(E2_W_SLOW)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if faster(E2_SW_NEEDS[mid]):
+                hi = mid
+            else:
+                lo = mid + 1
+        wsw = max(E2_SW_NEEDS[lo], E2_WSW_MIN)
+    G2 = max(G, max(at) + 1)
+    lists = [[] for _ in range(G2)]
+    for b in range(grid):
+        for row in rows[offsets[b] : offsets[b + 1]]:
+            if row[0] in longset:
+                if force:
+                    continue
+                row = (row[0], row[1] | E2_KIND_FAST << E2_KIND_SHIFT, row[2], row[3])
+            lists[b].append(row)
+    tag = E2_KIND_SLOW << E2_KIND_SHIFT | (lead if lead != S else 0) << E2_LEAD_SHIFT
+    for row, b in zip(alt, at, strict=True):
+        lists[b].append((row[0], row[1] | tag, row[2], row[3]))
+    out_rows = [r for x in lists for r in x]
+    out_offsets = [0, *itertools.accumulate(len(x) for x in lists)]
+    out = [w for r in out_rows for w in r] + out_offsets + guard + [wsw]
+    return G2, len(out_rows), array.array("i", out).tobytes(), kflags
+
+
+def e2_alt_program(arch: str) -> str | None:
+    """The ``alt`` program of the dense FP32 split launch on ``arch`` (SLOW-GATE LAYOUT), or None."""
+    for name in ROUTES.get(arch, {}).get(PREFILL_ROUTE, ()):
+        build = MODULES[name]["build"]
+        if (
+            MODULES[name]["body"] == V6_BODY
+            and build.get("alt") == E2_ALT
+            and build.get("split_items")
+            and v6_state_form(name) == ("f32", False)
+        ):
+            return name
+    return None
+
+
+# ---- END SLOW-GATE LAYOUT ----
+
+
 def prefill_v6_launch(
     cu_seqlens,
     *,
@@ -23685,10 +24125,21 @@ def prefill_v6_launch(
             f"no Blackwell prefill program on {arch} with split_items={split}, state_dtype={state_dtype!r} and "
             f"pool={bool(pool)}; the route ships the forms {sorted(v6_state_forms(arch))}"
         )
+    program = builds[split]
+    if split and E2_MODE != "off" and state_dtype == "f32" and not pool:
+        alt_name = e2_alt_program(arch)
+        if alt_name is not None:
+            cu = array.array("q" if width == 8 else "i", data).tolist()
+            e2 = _e2_apply(
+                tuple(cu), H, n, sm, arch, total, grid, count, words, kflags
+            )
+            if e2 is not None:
+                grid, count, words, kflags = e2
+                _v6_check_grid(grid, sm)
+                program = alt_name
+                candidate = candidate + ("/e2f" if E2_MODE == "force" else "/e2")
     # every field positional (rows_name, num_rows, rows_at, flags): the uncached call's cheapest form
-    launch = V6Launch(
-        builds[split], candidate, split, grid, count, words, None, 0, 0, kflags
-    )
+    launch = V6Launch(program, candidate, split, grid, count, words, None, 0, 0, kflags)
     _V6_LAUNCHES.put(key, launch, len(words))
     return launch
 
@@ -23896,6 +24347,8 @@ def v6_route_builds(
     for name in _v6_route_names(arch):
         if v6_state_form(name) != (state_dtype, bool(pool)):
             continue
+        if MODULES[name]["build"].get("alt", "none") != "none":
+            continue  # the dual-layout program (SLOW-GATE LAYOUT), launched by prefill_v6_launch only
         split = bool(MODULES[name]["select_rule"]["split_items"])
         if split in builds:
             raise ValueError(
