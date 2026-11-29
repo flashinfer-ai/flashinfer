@@ -17,11 +17,14 @@ from tests.trace.reference_utils import (
 def _skip_if_unavailable(exc, message):
     """Skip if mm_fp4 raised ``exc`` because it cannot run the case here.
 
-    Two kinds of exception mean that. The first is the library's availability
-    errors: LibraryError, BackendSupportedError and GPUArchitectureError.
-    The second comes from the backend's requirement check, which mm_fp4 runs
-    before the kernel. It refuses a missing package, an old CUDA version or a
-    shape the backend does not take (cute-dsl on SM12x needs K % 64 == 0).
+    Three kinds of exception mean that. The first is the library's
+    availability errors: LibraryError, BackendSupportedError and
+    GPUArchitectureError. The second is an error raised by one of the
+    library's availability checks, such as the RuntimeError of
+    _check_cudnn_availability when cuDNN is not installed. The third is a
+    ValueError from the backend's requirement check, which mm_fp4 runs before
+    the kernel. It refuses a missing package, an old CUDA version or a shape
+    the backend does not take (cute-dsl on SM12x needs K % 64 == 0).
     A check that returns False gives "Problem size is not supported".
     For any other exception this returns, and the caller re-raises it.
     So an error from the kernel itself fails the test.
@@ -34,10 +37,18 @@ def _skip_if_unavailable(exc, message):
 
     if isinstance(exc, (LibraryError, BackendSupportedError, GPUArchitectureError)):
         pytest.skip(f"{message}: {exc}")
+    # An availability check is a function whose name ends with "_availability";
+    # only an error raised in its own frame counts, not one from a callee.
+    last = exc.__traceback__
+    while last is not None and last.tb_next is not None:
+        last = last.tb_next
+    if last is not None and last.tb_frame.f_code.co_name.endswith("_availability"):
+        pytest.skip(f"{message}: {exc}")
     # A requirement check is a frame whose function name ends with
     # "_requirement", so the test needs no list of backends. The common input
-    # check (_check_mm_fp4_problem_size) is not one, so its errors fail.
-    tb = exc.__traceback__
+    # check (_check_mm_fp4_problem_size) is not one, so its errors fail. Only a
+    # ValueError counts, so a check that fails another way (a TypeError) fails.
+    tb = exc.__traceback__ if isinstance(exc, ValueError) else None
     while tb is not None:
         if tb.tb_frame.f_code.co_name.endswith("_requirement"):
             pytest.skip(f"{message}: {exc}")

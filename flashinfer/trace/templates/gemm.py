@@ -348,7 +348,10 @@ def _mm_fp4_reference(A, B, a_descale, b_descale, alpha=None, block_size=16, out
     dt = torch.float64 if block_size == 32 else torch.float32
     A_scaled = _unpack_e2m1(A).to(dt) * _block_scales(a_descale, M).to(dt)  # [M, K]
     W_scaled = _unpack_e2m1(B.T).to(dt) * _block_scales(b_buf, N).to(dt)  # [N, K]
-    C = torch.matmul(A_scaled, W_scaled.T)
+    # Autocast would run this matmul in float16 or bfloat16, which can round
+    # or overflow C before alpha is applied.
+    with torch.autocast(device_type=A_scaled.device.type, enabled=False):
+        C = torch.matmul(A_scaled, W_scaled.T)
     if alpha is not None:
         # reshape(()): a one-value alpha of any shape leaves C [M, N]
         C = C * alpha.reshape(()).to(C.device)  # alpha is float32 (checked above)

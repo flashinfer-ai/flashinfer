@@ -278,6 +278,36 @@ def test_mm_fp4_reference_keeps_mxfp4_scales_that_cancel_finite():
 
 
 @pytest.mark.cpu_only
+def test_mm_fp4_reference_ignores_autocast():
+    """The matmul stays in float32 under autocast.
+
+    Each output is 257 * alpha = 385.5, which bfloat16 rounds to 386. With the
+    matmul in bfloat16, 257 is first rounded to 256, and 256 * 1.5 gives 384.
+    """
+    from flashinfer.trace.templates.gemm import mm_fp4_trace
+
+    m, n, k = 1, 8, 272
+    a_codes = torch.zeros(m, k, dtype=torch.int64)
+    a_codes[:, :256] = 2  # +1.0
+    a_codes[:, 256:258] = 1  # +0.5, so each row of A sums to 257
+    w_codes = torch.full((n, k), 2, dtype=torch.int64)  # +1.0
+    ones = torch.ones(max(m, n), k // 16)
+    a_buf = _swizzle_128x4(ones[:m], 448.0).to(torch.float8_e4m3fn)
+    w_buf = _swizzle_128x4(ones[:n], 448.0).to(torch.float8_e4m3fn)
+    inputs = dict(
+        A=_pack_along_k(a_codes),
+        B=_pack_along_k(w_codes).T,
+        a_descale=a_buf,
+        b_descale=w_buf.T,
+        alpha=torch.tensor([1.5]),
+        block_size=16,
+    )
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        out = mm_fp4_trace.reference(**inputs)
+    assert torch.equal(out.float(), torch.full((m, n), 386.0))
+
+
+@pytest.mark.cpu_only
 def test_mm_fp4_reference_applies_alpha():
     """alpha (NVFP4's global scale) multiplies the output, as in mm_fp4.
 
