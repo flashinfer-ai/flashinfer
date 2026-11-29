@@ -50,9 +50,11 @@ captured CUDA graph replays the tensors bound at capture; binding new buffers
 needs a new capture.
 
 Preconditions the kernels read from device memory and the host does not
-check: ``1 <= accepted_count``, ``base_len + 8 <= capacity`` (a key past the
-capacity is read as zero), tokens in ``[0, vocab)``, the first layer of
-``layer_kind`` a GDN layer and every ``layer_slot`` inside its kind's stack.
+check: ``1 <= accepted_count <= base_len`` (the last round's accepted rows
+are the committed positions ``[base_len - accepted_count, base_len)``),
+``base_len + 8 <= capacity`` (a key past the capacity is read as zero),
+tokens in ``[0, vocab)``, the first layer of ``layer_kind`` a GDN layer and
+every ``layer_slot`` inside its kind's stack.
 """
 
 from __future__ import annotations
@@ -684,6 +686,10 @@ class DDTreeRound:
         return {stage: launch.program for stage, launch in self._launches.items()}
 
     def run(self) -> None:
+        """Issue the round on the current PyTorch stream.  As with any PyTorch
+        op, a bound tensor allocated on another stream must stay alive (by
+        ``Tensor.record_stream`` or a synchronize) until the round's work on
+        the current stream completes."""
         import tvm_ffi
 
         launches = self._launches
