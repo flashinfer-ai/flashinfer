@@ -3,6 +3,7 @@
 #include <flashinfer/attention/sparse_mla_sm120/execution/attention_plan.h>
 #include <tvm/ffi/container/array.h>
 
+#include <flashinfer/attention/sparse_mla_sm120/kernels/cute_prefill/prefill_fp8.cuh>
 #include <flashinfer/attention/sparse_mla_sm120/kernels/dsv32_fp8/resources.cuh>
 #include <flashinfer/attention/sparse_mla_sm120/kernels/dsv41_bf16/resources.cuh>
 #include <flashinfer/attention/sparse_mla_sm120/kernels/dsv41_fp8/resources.cuh>
@@ -80,6 +81,14 @@ void prefill_resources(ExecutionPlan& p) {
                                 kernels::dsv41_fp8::Dsv41MixedCachePrefillResources>;
         p.block_threads = MixedResources::BLOCK_THREADS;
         p.shared_bytes = MixedResources::SHARED_BYTES;
+      }
+    } else if constexpr (MT == ModelType::DSV3_2) {
+      if (p.implementation == Implementation::SwapAB) {
+        p.shared_bytes = SmemLayoutSwapAB<MT>::TOTAL;
+        p.block_threads = BLOCK_THREADS;
+      } else {
+        p.shared_bytes = sizeof(cute_prefill::integrated::Shared);
+        p.block_threads = 384;
       }
     } else if constexpr (MT != ModelType::DOTS3_SWA) {
       if (p.implementation == Implementation::SwapAB) {
@@ -172,7 +181,8 @@ ExecutionPlan resolve_attention(const AttentionMetadata& m, NumericRoute request
       RES(DSV4_1_INLINE);
     }
 #undef RES
-    if (is_dsv41(mt) && p.implementation == Implementation::Ordinary) set_fp8_decode_resources(p);
+    if ((is_dsv41(mt) || mt == ModelType::DSV3_2) && p.implementation == Implementation::Ordinary)
+      set_fp8_decode_resources(p);
   } else if (requested == NumericRoute::FullBF16) {
     p.implementation = Implementation::FullBF16;
     p.head_blocks = (m.heads + 15) / 16;

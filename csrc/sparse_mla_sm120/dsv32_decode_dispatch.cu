@@ -104,9 +104,8 @@ cudaError_t dispatch_dsv32_heads(const execution::AttentionParams& p,
 
 cudaError_t dispatch_dsv32(const execution::AttentionParams& params,
                            const execution::ExecutionPlan& plan, cudaStream_t stream) {
+  // ModelType::DSV3_2 decode routes through CuTe (decode_dispatch.cu).
   switch (static_cast<ModelType>(plan.metadata.model)) {
-    case ModelType::DSV3_2:
-      return dispatch_dsv32_heads<ModelType::DSV3_2>(params, plan, stream);
     case ModelType::GLM_NSA:
       return dispatch_dsv32_heads<ModelType::GLM_NSA>(params, plan, stream);
     case ModelType::GLM53_NOPE:
