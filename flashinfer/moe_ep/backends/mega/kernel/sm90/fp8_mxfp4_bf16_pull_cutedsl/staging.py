@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 from ......core.validation.common import MoEEpConfigError
@@ -174,7 +176,32 @@ def stage_mega_moe_inputs(
     The default retains the legacy quantization arithmetic and input contract.
     ``payload_kperm`` (32 or 64) stores the payload in the NVFP4 K order of
     that chunk width; 0 keeps the natural order.
+
+    Safe quantization of CUDA input runs as one fused kernel when the layout
+    is eligible (``fused_stage.py``); every other call, and
+    ``FLASHINFER_MEGA_FUSED_STAGE=0``, takes the Torch path below. Both write
+    the same bytes.
     """
+    if (
+        quantize_input
+        and safe_quantization
+        and hidden_states.is_cuda
+        and os.environ.get("FLASHINFER_MEGA_FUSED_STAGE", "1") != "0"
+    ):
+        from .fused_stage import fused_stage
+
+        if fused_stage(
+            hidden_states,
+            topk_weights,
+            topk_ids,
+            x_fp8,
+            x_sf,
+            topk_idx_out,
+            topk_weights_out,
+            payload_kperm=payload_kperm,
+        ):
+            _note_staged_tokens(topk_idx_out, hidden_states.shape[0])
+            return
     _validate_stage_targets(
         hidden_states,
         topk_weights,
