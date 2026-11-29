@@ -1109,3 +1109,11 @@ def test_fused_radix_select_coarse_bin_overflow_exactness(ctas_pg: int) -> None:
 
     golden = _golden_varlen_scores(q_fp8, weights, k_fp8, k_scales, page_table, seqlens)
     _assert_varlen_topk_matches_golden(idx, val, golden, topk, atol=1e-2)
+    # All scores sit within ~205 of ~409.6k, so the relative tolerance above
+    # cannot tell winners from losers. Require every selected token to be in
+    # the golden top-k (adjacent golden scores are ~0.05 apart).
+    for r, logits in enumerate(golden):
+        row_i = idx[r].cpu()
+        live_i = row_i[row_i >= 0].long()
+        kth = torch.topk(logits.cpu(), topk, largest=True).values[-1]
+        assert (logits.cpu()[live_i] >= kth - 1e-2).all()
