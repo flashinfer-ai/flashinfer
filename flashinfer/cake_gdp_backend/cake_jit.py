@@ -21784,12 +21784,10 @@ V6_FLAG_INITIAL_STATE = 1
 V6_FLAG_FINAL_STATE = 2
 # the split launch takes the cuts of record in every sequence (no near-start rule; see CUT RULES OF A LAUNCH)
 V6_FLAG_RECORD_CUTS = 8
-# a launch's split word -> (split, flags of its prefill launch): bit 0 the split program, bit 1 the cuts of record
-_V6_SPLIT_WORD = (
-    (False, 0),
-    (True, 0),
-    (False, V6_FLAG_RECORD_CUTS),
-    (True, V6_FLAG_RECORD_CUTS),
+# a launch's split word -> (split, flags of its prefill launch, slow-gate launch): bit 0 the split program, bit 1 the
+# cuts of record, bit 2 the slow-gate launch of the native chooser (V6_NATIVE_E2_TAKEN, SLOW-GATE LAYOUT)
+_V6_SPLIT_WORD = tuple(
+    (bool(w & 1), V6_FLAG_RECORD_CUTS if w & 2 else 0, bool(w & 4)) for w in range(8)
 )
 # The state forms of the Blackwell body's programs: the state dtype as the records' builds spell it (``state_dtype``;
 # an FP32 record spells none) and whether the program addresses slot pools (``use_state_indices``).
@@ -24004,8 +24002,8 @@ def e2_alt_program(arch: str) -> str | None:
 
 
 def _e2_native_params() -> bytes:
-    """The int64 slow-gate words of the native ``v6_e2_launch`` (``E2Param`` in its source), from this file's
-    constants as they are now."""
+    """The int64 slow-gate words of the native slow-gate pass (``E2Param`` in its source), from this file's constants
+    as they are now."""
     return array.array(
         "q",
         (
@@ -24025,33 +24023,15 @@ def _e2_native_params() -> bytes:
     ).tobytes()
 
 
-def _e2_launch(native, data, width, H, n, sm, arch, total, grid, count, words, kflags):
-    """``_e2_apply`` of a split launch, by the native chooser when it is loaded (the same table bit for bit)."""
-    if native is None:
-        cu = array.array("q" if width == 8 else "i", data).tolist()
-        return _e2_apply(tuple(cu), H, n, sm, arch, total, grid, count, words, kflags)
-    out = native.v6_e2_launch(
-        data,
-        width,
-        H,
-        n,
-        sm,
-        total,
-        _v6_native_params(arch, H),
-        _e2_native_params(),
-        words,
-        grid,
-        count,
-        1 if kflags & V6_FLAG_RECORD_CUTS else 0,
-        1 if E2_MODE == "force" else 0,
-    )
-    if not out:
-        return None
-    grid2, count2 = _V6_E2_HEADER.unpack_from(out)
-    return grid2, count2, out[8:], kflags
-
-
-_V6_E2_HEADER = struct.Struct("<2i")
+# the native slow-gate words (the parts are computed once, at import, from this file's constants, as
+# ``_V6_NATIVE_PARAM_PARTS``) and the native flags of each E2_MODE: V6_NATIVE_E2 runs the slow-gate pass after the pick
+# of a split launch (``v6_launch`` / ``v6_hybrid_launch`` read its words after the parameter words), V6_NATIVE_E2_FORCE
+# is E2_MODE "force"; the result's split word bit 2 (V6_NATIVE_E2_TAKEN) is a slow-gate launch of the ``alt`` program.
+V6_NATIVE_E2 = 32
+V6_NATIVE_E2_FORCE = 64
+V6_NATIVE_E2_TAKEN = 4
+_E2_NATIVE_PARAMS = _e2_native_params()
+_E2_NATIVE_FLAGS = {"auto": V6_NATIVE_E2, "force": V6_NATIVE_E2 | V6_NATIVE_E2_FORCE}
 
 
 # ---- END SLOW-GATE LAYOUT ----
@@ -24109,6 +24089,14 @@ def prefill_v6_launch(
         raise ValueError(f"sm_count must be positive, got {sm}")
     builds, flags, rows = _v6_launch_builds(arch, state_dtype, bool(pool))
     native = _v6_native_module()
+    # the slow-gate layout of a dense FP32 split launch (SLOW-GATE LAYOUT): a pass of the native chooser (its flags
+    # and words after the parameter words), else _e2_apply below
+    alt_name = _E2_ALT_PROGRAMS.get(arch) if state_dtype == "f32" and not pool else None
+    e2 = 0 if alt_name is None else _E2_NATIVE_FLAGS.get(E2_MODE, 0)
+    if native is not None:
+        params = _v6_native_params(arch, H)
+        if e2:
+            params += _E2_NATIVE_PARAMS
     if hybrid and rows is not None and n in rows[1]:
         # HYBRID ROWS may take the call; without one-token rows it returns the whole batch's launch
         if native is not None:
@@ -24119,8 +24107,8 @@ def prefill_v6_launch(
                 n,
                 sm,
                 total,
-                _v6_native_params(arch, H),
-                flags,
+                params,
+                flags | e2,
                 _v6_hybrid_params(arch),
             )
             cand, split, grid, count, nwords, ones = (
@@ -24133,7 +24121,7 @@ def prefill_v6_launch(
                 data, width, flags, H, n, sm, arch, total
             )
         # the split word's bit 1: the prefill launch takes the cuts of record (CUT RULES OF A LAUNCH)
-        split, kflags = _V6_SPLIT_WORD[split]
+        split, kflags, taken = _V6_SPLIT_WORD[split]
         if ones:
             launch = _v6_hybrid_launch(
                 arch,
@@ -24154,12 +24142,10 @@ def prefill_v6_launch(
             return launch
         candidate = name
     elif native is not None:
-        out = native.v6_launch(
-            data, width, H, n, sm, total, _v6_native_params(arch, H), flags
-        )
+        out = native.v6_launch(data, width, H, n, sm, total, params, flags | e2)
         cand, split, grid, count, _words = _V6_NATIVE_HEADER.unpack_from(out)
         candidate, words = V6_PLAN_CANDIDATES[cand], out[4 * V6_NATIVE_HEAD :]
-        split, kflags = _V6_SPLIT_WORD[split]
+        split, kflags, taken = _V6_SPLIT_WORD[split]
     else:
         cu = array.array("q" if width == 8 else "i", data).tolist()
         candidate, plan = _v6_reference(tuple(cu), H, n, sm, arch, total)
@@ -24170,6 +24156,13 @@ def prefill_v6_launch(
             if _v6_record_cuts(plan, _V6Batch(tuple(cu), H, n, sm, arch, total))
             else 0
         )
+        taken = False
+    if native is None and split and e2:
+        cu = array.array("q" if width == 8 else "i", data).tolist()
+        slow = _e2_apply(tuple(cu), H, n, sm, arch, total, grid, count, words, kflags)
+        if slow is not None:
+            grid, count, words, kflags = slow
+            taken = True
     _v6_check_grid(grid, sm)
     if split not in builds:
         raise ValueError(
@@ -24177,17 +24170,9 @@ def prefill_v6_launch(
             f"pool={bool(pool)}; the route ships the forms {sorted(v6_state_forms(arch))}"
         )
     program = builds[split]
-    if split and E2_MODE != "off" and state_dtype == "f32" and not pool:
-        alt_name = _E2_ALT_PROGRAMS.get(arch)
-        if alt_name is not None:
-            e2 = _e2_launch(
-                native, data, width, H, n, sm, arch, total, grid, count, words, kflags
-            )
-            if e2 is not None:
-                grid, count, words, kflags = e2
-                _v6_check_grid(grid, sm)
-                program = alt_name
-                candidate = candidate + ("/e2f" if E2_MODE == "force" else "/e2")
+    if taken:
+        program = alt_name
+        candidate = candidate + ("/e2f" if e2 & V6_NATIVE_E2_FORCE else "/e2")
     # every field positional (rows_name, num_rows, rows_at, flags): the uncached call's cheapest form
     launch = V6Launch(program, candidate, split, grid, count, words, None, 0, 0, kflags)
     _V6_LAUNCHES.put(key, launch, len(words))
