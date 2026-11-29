@@ -72,7 +72,6 @@ __all__ = [
     "draft_spec",
     "grids",
     "prepare",
-    "prepare_stage",
     "state_spec",
     "target_for",
     "workspace_spec",
@@ -619,14 +618,16 @@ class _Launch:
         self.entry(*self.args)
 
 
-def prepare_stage(
+def _prepare_stage(
     stage: str, values: Mapping[str, Any], *, n_tree: int, device: torch.device | int
 ):
     """One stage's launch alone (``"draft"``, ``"build"``, ``"verify"`` or
     ``"accept"``), its tensors and scalars keyed by the binding's argument
     names (the host takes the views the binding needs); calling the result
-    launches the stage on the current PyTorch stream.  :func:`prepare` checks
-    the shapes of a whole round's tensors; this function checks none, and a
+    launches the stage on the current PyTorch stream.  For the stage tests
+    only: it checks no tensor shape (the bindings read the extents the
+    programs were built for), so a malformed call writes out of bounds.
+    Callers use :func:`prepare`, which checks a whole round's tensors.  A
     draft or verify launch needs its barrier words zero."""
     import tvm_ffi
 

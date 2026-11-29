@@ -135,7 +135,7 @@ def test_tree_build(n_tree, seed):
         "base_len": torch.tensor([base_len], **i32), "pred_codebook": inp["pred"], "succ_codebook": inp["succ"],
         "n_tree": n_tree, **out, "cand_token": None, "cand_logp": None, "cand_state": None,
     }  # fmt: skip
-    host.prepare_stage("build", values, n_tree=n_tree, device=dev)()
+    host._prepare_stage("build", values, n_tree=n_tree, device=dev)()
     torch.cuda.synchronize()
     assert int(out["valid_count"][0]) == want.valid_count
     for k in ("node_token", "node_parent", "node_depth", "verify_pos", "anc_mask"):
@@ -218,7 +218,7 @@ def test_tree_accept(n_tree, accept):
         "node_token": tree.node_token, "node_parent": tree.node_parent, "node_argmax": argmax,
         "valid_count": torch.tensor([tree.valid_count], **i32), **rows, **state, **outs, "C": capacity,
     }  # fmt: skip
-    host.prepare_stage("accept", values, n_tree=n_tree, device=dev)()
+    host._prepare_stage("accept", values, n_tree=n_tree, device=dev)()
     torch.cuda.synchronize()
     A = int(want["accepted_count"][0])
     assert accept == A

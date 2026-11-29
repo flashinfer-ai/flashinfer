@@ -149,6 +149,13 @@ def test_stage_programs_take_the_host_arguments(target, n_tree):
     assert not stages["build"].use_pdl and not stages["accept"].use_pdl
 
 
+def test_public_names():
+    # The single-stage launch checks no shape, so it stays private.
+    assert all(hasattr(host, name) for name in host.__all__)
+    assert "prepare_stage" not in host.__all__
+    assert not hasattr(host, "prepare_stage")
+
+
 def test_a_mismatched_binding_is_refused():
     program = programs.BUILD
     bad = SimpleNamespace(name=program.name, args=tuple(reversed(program.args)))
