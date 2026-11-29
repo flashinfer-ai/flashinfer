@@ -41,7 +41,7 @@ def _bind_trace_reference_dependencies(wrapper: Any, *dependencies: Any) -> Any:
 def _fp4_e2m1_quantize_block(
     block: torch.Tensor, amax_per_block: torch.Tensor
 ) -> torch.Tensor:
-    """Round a float block to the nearest FP4 e2m1fn value and pack sign/magnitude.
+    """Round a float block to FP4 e2m1fn with ties to even and pack sign/magnitude.
 
     Returns an int64 tensor with values in [0, 15] matching the nibble codes
     used by ``_unpack_fp4_e2m1`` in moe.py: low 3 bits = magnitude index,
@@ -58,10 +58,15 @@ def _fp4_e2m1_quantize_block(
         device=block.device,
     )
     sign_bit = (block < 0).to(torch.int64) << 3
-    mag = block.abs()
-    # Nearest-magnitude index among the 8 e2m1 values.
+    mag = block.to(torch.float32).abs()
+    # Nearest-magnitude index among the 8 e2m1 values. argmin picks the lower
+    # index on ties, so bump the three midpoints whose even code is the upper
+    # neighbor (0.75 -> 1.0, 1.75 -> 2.0, 3.5 -> 4.0) to match PTX
+    # cvt.rn.satfinite.e2m1x2.f32 round-to-nearest-even semantics.
     diffs = (mag.unsqueeze(-1) - values).abs()
     idx = diffs.argmin(dim=-1)
+    odd_midpoints = (mag == 0.75) | (mag == 1.75) | (mag == 3.5)
+    idx = idx + odd_midpoints.to(torch.int64)
     return (idx | sign_bit) & 0x0F
 
 
@@ -190,6 +195,14 @@ def _fp4_quantize_reference(
     return packed, scales
 
 
+_bind_trace_reference_dependencies(
+    _fp4_quantize_reference,
+    _fp4_e2m1_quantize_block,
+    _pack_fp4_pairs,
+    _quantize_fp4_block_scale,
+)
+
+
 @torch.no_grad()
 def _nvfp4_quantize_reference(
     a: torch.Tensor,
@@ -209,6 +222,15 @@ def _nvfp4_quantize_reference(
     )
 
 
+_bind_trace_reference_dependencies(
+    _nvfp4_quantize_reference,
+    _fp4_e2m1_quantize_block,
+    _pack_fp4_pairs,
+    _quantize_fp4_block_scale,
+    _fp4_quantize_reference,
+)
+
+
 @torch.no_grad()
 def _mxfp4_quantize_reference(
     a: torch.Tensor,
@@ -222,6 +244,15 @@ def _mxfp4_quantize_reference(
         sf_vec_size=32,
         sf_use_ue8m0=True,
     )
+
+
+_bind_trace_reference_dependencies(
+    _mxfp4_quantize_reference,
+    _fp4_e2m1_quantize_block,
+    _pack_fp4_pairs,
+    _quantize_fp4_block_scale,
+    _fp4_quantize_reference,
+)
 
 
 @torch.no_grad()
@@ -633,6 +664,15 @@ def _nvfp4_kv_quantize_reference(
         sf_vec_size=16,
         sf_use_ue8m0=False,
     )
+
+
+_bind_trace_reference_dependencies(
+    _nvfp4_kv_quantize_reference,
+    _fp4_e2m1_quantize_block,
+    _pack_fp4_pairs,
+    _quantize_fp4_block_scale,
+    _fp4_quantize_reference,
+)
 
 
 def _nvfp4_kv_quantize_init(

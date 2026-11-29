@@ -192,3 +192,81 @@ def test_paged_mqa_logits_json_init_and_reference_standalone(json_path, prefix):
     # artifact's output schema advertises.
     assert str(out.dtype).rsplit(".", 1)[-1] == doc["outputs"]["logits"]["dtype"]
     assert torch.isfinite(out.float()[out.float() > float("-inf")]).all()
+
+
+@pytest.mark.cpu_only
+def test_fp4_e2m1_trace_reference_rounds_midpoints_to_even():
+    """FP4 E2M1 trace references must use IEEE-754 round-to-nearest-even (#9828)."""
+    from flashinfer.trace.templates.quantize import fp4_quantize_trace
+
+    levels = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32)
+    midpoints = torch.tensor(
+        [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], dtype=torch.float32
+    )
+    lower = torch.nextafter(midpoints, torch.zeros_like(midpoints))
+    upper = torch.nextafter(midpoints, torch.full_like(midpoints, torch.inf))
+
+    magnitudes = torch.cat((levels, lower, midpoints, upper))
+    expected_pos_codes = torch.tensor(
+        list(range(8)) + list(range(7)) + [0, 2, 2, 4, 4, 6, 6] + list(range(1, 8)),
+        dtype=torch.uint8,
+    )
+    # Exclude -0.0 so sign bit is strictly determined by block < 0.
+    neg_mask = magnitudes > 0
+    neg_magnitudes = -magnitudes[neg_mask]
+    neg_codes = expected_pos_codes[neg_mask] | 0x08
+
+    all_vals = torch.cat((magnitudes, neg_magnitudes))
+    all_codes = torch.cat((expected_pos_codes, neg_codes))
+
+    # Block size 16 with element [1] = 6.0 pins block scale to 1.0 (0x38 in E4M3)
+    # and high nibble of byte 0 to 0x7.
+    inputs = torch.zeros((all_vals.numel(), 16), dtype=torch.float32)
+    inputs[:, 0] = all_vals
+    inputs[:, 1] = 6.0
+    expected_packed = torch.zeros((all_vals.numel(), 8), dtype=torch.uint8)
+    expected_packed[:, 0] = 0x70 | all_codes
+
+    packed, scales = fp4_quantize_trace.reference(inputs, global_scale=torch.ones(1))
+    assert torch.equal(packed, expected_packed)
+    assert (scales.view(torch.uint8) == 0x38).all()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "json_name,fn_name,mode",
+    [
+        ("fp4_quantize_k4096.json", "_fp4_quantize_reference", "fp4"),
+        ("fp4_quantize_k7168.json", "_fp4_quantize_reference", "fp4"),
+        ("nvfp4_quantize_k4096.json", "_nvfp4_quantize_reference", "nvfp4"),
+        ("mxfp4_quantize_k4096.json", "_mxfp4_quantize_reference", "mxfp4"),
+        (
+            "silu_and_mul_nvfp4_quantize_k16384.json",
+            "_silu_and_mul_nvfp4_quantize_reference",
+            "silu_nvfp4",
+        ),
+    ],
+)
+def test_fp4_quantize_json_references_standalone_and_rne(json_name, fn_name, mode):
+    """Committed FP4 quantize JSONs must run standalone and round 0.75 -> 1.0 (#9828)."""
+    doc = json.loads((FI_TRACE_OUT / json_name).read_text())
+    ref_fn = _exec_in_fresh_namespace(doc["reference"])[fn_name]
+
+    for first, expected_byte in ((0.5, 0x71), (0.75, 0x72), (1.0, 0x72)):
+        block_size = 32 if mode == "mxfp4" else 16
+        x = torch.zeros((1, block_size), dtype=torch.float16)
+        x[0, 0] = first
+        # For MXFP4 (UE8M0 power-of-two scale), amax=6.0 gives floor(log2(1.0))=0 -> scale=1.0.
+        x[0, 1] = 6.0
+        if mode == "fp4":
+            packed, _ = ref_fn(x, global_scale=torch.ones(1))
+        elif mode == "nvfp4":
+            packed, _ = ref_fn(x, torch.ones(1))
+        elif mode == "mxfp4":
+            packed, _ = ref_fn(x)
+        else:
+            # sigmoid(32.0) == 1.0 in FP32, so SiLU(32.0) * (x / 32.0) == x.
+            x_f32 = x.to(torch.float32)
+            fused = torch.cat((torch.full_like(x_f32, 32.0), x_f32 / 32.0), dim=-1)
+            packed, _ = ref_fn(fused, global_scale=torch.ones(1))
+        assert packed[0, 0].item() == expected_byte
