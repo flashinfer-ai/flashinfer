@@ -574,8 +574,16 @@ print("STALE " + json.dumps(result))
         ([2048, 2048], [3000, 1096]),
         ([2048, 2048], [0, 4096]),
         ([256] * 16, [255] + [256] * 14 + [257]),
+        ([36864, 28672], [28672, 36864]),
     ],
-    ids=["tiny-moves", "long-shrinks", "rebalance", "to-empty", "block-shift"],
+    ids=[
+        "tiny-moves",
+        "long-shrinks",
+        "rebalance",
+        "to-empty",
+        "block-shift",
+        "slow-gate-swap",
+    ],
 )
 def test_a_graph_replayed_on_other_lengths_fails_explicitly(captured, replayed):
     env = {**os.environ, "CUDA_LAUNCH_BLOCKING": "1"}
@@ -701,6 +709,134 @@ def test_other_householder_counts_are_refused(n):
     inputs = _inputs([64], 4, [1], seed=2, n=n)
     with pytest.raises(ValueError, match=f"num_householder={n}"):
         _call(inputs, "cake")
+
+
+# The slow-gate layout (cake_jit SLOW-GATE LAYOUT): batches whose long sequences the host gives two layouts in one
+# item table, the device running the slow-gate rows of a (sequence, head) iff its gates decay slowly.
+E2_SHAPES = [
+    (10, [36864, 28672], [1, 0]),
+    (40, [1] * 8 + [8192], [1] * 8 + [0]),
+]
+E2_IDS = ["C_H10", "H40_d8"]
+
+
+def _e2_mode(monkeypatch, mode):
+    monkeypatch.setattr(loader, "E2_MODE", mode)
+    loader.clear_plan_caches()
+    backend._ITEM_TABLES_EAGER.clear()
+
+
+def _e2_launch(lengths, H):
+    return loader.prefill_v6_launch(
+        [0, *itertools.accumulate(lengths)],
+        num_heads=H,
+        num_householder=N_HH,
+        sm_count=loader.sm_count(_device().index or 0),
+        arch=loader.arch_for_capability(get_compute_capability(_device())),
+    )
+
+
+def _e2_band(lengths, H, monkeypatch):
+    _e2_mode(monkeypatch, "auto")
+    launch = _e2_launch(lengths, H)
+    if not launch.candidate.endswith("/e2"):
+        pytest.skip(f"{launch.candidate}: the batch is outside the slow-gate band here")
+    return launch
+
+
+@needs_cudnn
+@pytest.mark.parametrize("H,lengths,with_state", E2_SHAPES, ids=E2_IDS)
+def test_the_slow_gate_layout_follows_the_gates(H, lengths, with_state, monkeypatch):
+    """A band batch: with fast gates the dual table runs the plan's layout, bit for bit the plan alone (E2 off);
+    with slow gates it runs the slow-gate layout, bit for bit that layout alone (E2 force); both match cuDNN."""
+    _e2_band(lengths, H, monkeypatch)
+    for shift in (2.0, 6.0):
+        inputs = _inputs(lengths, H, with_state, seed=23, gate_shift=shift)
+        _e2_mode(monkeypatch, "auto")
+        out, state = _call(inputs, "cake")
+        _e2_mode(monkeypatch, "off" if shift == 2.0 else "force")
+        same_out, same_state = _call(inputs, "cake")
+        assert torch.equal(out, same_out) and torch.equal(state, same_state), shift
+        ref_out, ref_state = _call(inputs, "cudnn")
+        _check_close(f"output (shift {shift})", out, ref_out, lengths)
+        _check_close(f"final state (shift {shift})", state, ref_state, lengths)
+
+
+@needs_cudnn
+@pytest.mark.parametrize(
+    "shift", [2.5, 3.0, 4.0, 6.0], ids=["g25", "g3", "gmid", "gslow"]
+)
+@pytest.mark.parametrize("H,lengths,with_state", E2_SHAPES, ids=E2_IDS)
+def test_the_slow_gate_layout_alone_matches_cudnn(
+    H, lengths, with_state, shift, monkeypatch
+):
+    """The slow-gate layout forced whatever the gates (E2 force) matches cuDNN within FlashInfer's tolerance, per
+    sequence too, including gates that decay too fast for it to be chosen."""
+    _e2_band(lengths, H, monkeypatch)
+    _e2_mode(monkeypatch, "force")
+    inputs = _inputs(lengths, H, with_state, seed=29, gate_shift=shift)
+    out, state = _call(inputs, "cake")
+    ref_out, ref_state = _call(inputs, "cudnn")
+    _check_close("output", out, ref_out, lengths)
+    _check_close("final state", state, ref_state, lengths)
+    start = 0
+    for seq, length in enumerate(lengths):
+        _check_close(
+            f"output of sequence {seq}",
+            out[start : start + length],
+            ref_out[start : start + length],
+            lengths,
+        )
+        _check_close(f"state of sequence {seq}", state[seq], ref_state[seq], lengths)
+        start += length
+
+
+@needs_cudnn
+@pytest.mark.parametrize("H,lengths,with_state", E2_SHAPES, ids=E2_IDS)
+def test_the_slow_gate_layout_is_chosen_per_head(H, lengths, with_state, monkeypatch):
+    """Fast gates on the even heads and slow gates on the odd ones: each head takes its own layout, so the even
+    heads equal the plan alone and the odd heads the slow-gate layout alone, bit for bit, and all match cuDNN."""
+    _e2_band(lengths, H, monkeypatch)
+    inputs = _inputs(lengths, H, with_state, seed=37, gate_shift=2.0)
+    slow = _inputs(lengths, H, with_state, seed=37, gate_shift=6.0)
+    inputs["g"][:, 1::2] = slow["g"][:, 1::2]
+    _e2_mode(monkeypatch, "auto")
+    out, state = _call(inputs, "cake")
+    _e2_mode(monkeypatch, "off")
+    off_out, off_state = _call(inputs, "cake")
+    _e2_mode(monkeypatch, "force")
+    force_out, force_state = _call(inputs, "cake")
+    assert torch.equal(out[:, 0::2], off_out[:, 0::2]) and torch.equal(
+        state[:, 0::2], off_state[:, 0::2]
+    )
+    assert torch.equal(out[:, 1::2], force_out[:, 1::2]) and torch.equal(
+        state[:, 1::2], force_state[:, 1::2]
+    )
+    ref_out, ref_state = _call(inputs, "cudnn")
+    _check_close("output", out, ref_out, lengths)
+    _check_close("final state", state, ref_state, lengths)
+
+
+@pytest.mark.parametrize("H,lengths,with_state", E2_SHAPES, ids=E2_IDS)
+def test_a_slow_gate_graph_follows_the_gates_of_each_replay(
+    H, lengths, with_state, monkeypatch
+):
+    """One graph of a band batch, replayed after its gates are rewritten in place (fast, slow, fast): each replay
+    takes the layout its gates choose and equals the eager call on the same gates, bit for bit."""
+    _e2_band(lengths, H, monkeypatch)
+    T = sum(lengths)
+    fast = _inputs(lengths, H, with_state, seed=41, gate_shift=2.0)
+    slow = _inputs(lengths, H, with_state, seed=41, gate_shift=6.0)
+    out = torch.zeros(T, H, V, dtype=torch.bfloat16, device=_device())
+    state = torch.zeros(len(lengths), H, V, K, device=_device())
+    inputs = {**fast, "g": fast["g"].clone()}
+    graph = _graph(inputs, out, state)
+    for gates in (fast, slow, fast):
+        inputs["g"].copy_(gates["g"])
+        graph.replay()
+        torch.cuda.synchronize()
+        eager_out, eager_state = _call({**inputs, "g": gates["g"]}, "cake")
+        assert torch.equal(out, eager_out) and torch.equal(state, eager_state)
 
 
 # ``use_qk_l2norm_in_kernel=True``: one pre-pass launch normalizes the raw q / k rows (FP32 sum and product, one
