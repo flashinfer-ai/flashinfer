@@ -156,6 +156,11 @@ _CAKE_MXFP8_DECODE_ROUTES: dict[tuple[str, int, str, str, int, int, int], str] =
 #: ``(N, K, M)`` of every cell: a call off this set leaves the ``auto`` route
 #: after one set lookup.
 _CELLS = frozenset((n, k, m) for (*_, n, k, m) in _CAKE_MXFP8_DECODE_ROUTES)
+#: ``M`` of every cell: most calls off the cells leave after one shape read.
+_CELL_M = frozenset(m for (_, _, m) in _CELLS)
+#: ``(M, N)`` of every cell: ``mm_mxfp8`` calls the ``auto`` route only for a
+#: float16 output of one of these shapes (one shape read, no call).
+CELL_OUTPUTS = frozenset((m, n) for (n, _, m) in _CELLS)
 
 #: ``(N, K) -> ((largest M, program), ...)``: the classes explicit
 #: ``backend="cake"`` serves, the first class whose bound covers ``M``.
@@ -352,9 +357,15 @@ def dispatch(
     (``explicit=False``) returns ``False`` for a call it does not route, and an
     explicit call it cannot serve raises ``NotImplementedError``."""
     if not explicit:
-        if out_dtype != torch.float16 or a.dim() != 2 or b.dim() != 2:
+        # The cheapest rejects first: a call off the cells costs a dtype compare,
+        # one or two shape reads and a set lookup.
+        if out_dtype != torch.float16:
             return False
-        if (b.shape[1], a.shape[1], a.shape[0]) not in _CELLS:
+        sa = a.shape
+        if len(sa) != 2 or sa[0] not in _CELL_M:
+            return False
+        sb = b.shape
+        if len(sb) != 2 or (sb[1], sa[1], sa[0]) not in _CELLS:
             return False
         if not gate.auto_open(a.device):
             return False

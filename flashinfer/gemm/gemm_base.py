@@ -7152,11 +7152,14 @@ def _cutedsl_low_latency_blockscaled_gemm_fp8_requirement(
 # (flashinfer/gemm/cake_fp8_e4m3_e5m2_decode_gemm.py): explicit backend="cake" is
 # served in mm_fp8 (raises NotImplementedError when it cannot serve the call),
 # and backend="auto" runs them on their measured cells before the other backends.
-# The heuristic never lists "cake". The checker reads nothing: it runs on every
-# auto call of every architecture.
+# The checker reads only ``backend``: it admits explicit "cake" and returns False
+# under "auto" (it runs on every auto call of every architecture), so "cake" is
+# never an auto or autotune candidate.
 @supported_compute_capability([107])
-def _cake_mm_fp8_requirement(a: torch.Tensor, b: torch.Tensor, **_):
-    return True
+def _cake_mm_fp8_requirement(
+    a: torch.Tensor, b: torch.Tensor, backend: str = "trtllm_low_latency", **_
+):
+    return backend == "cake"
 
 
 @backend_requirement(
@@ -7267,7 +7270,9 @@ def mm_fp8(
     # it cannot serve the call), and backend="auto" on their measured float16
     # cells only (flashinfer/gemm/cake_fp8_e4m3_e5m2_decode_gemm.py); every other
     # call runs the code below unchanged.
-    if backend in ("cake", "auto"):
+    if backend == "cake" or (
+        backend == "auto" and alpha is None and out_dtype == torch.float16
+    ):
         routed = _cake_fp8_decode_gemm.dispatch(
             a, b, alpha, out_dtype, out, explicit=backend == "cake"
         )
@@ -8998,9 +9003,10 @@ def _specialized_mm_mxfp8_requirement(
 # The generated sm_107a MXFP8 decode programs (flashinfer/gemm/cake_mxfp8_decode_gemm.py).
 # Explicit backend="cake" is served in mm_mxfp8 (a call the programs cannot serve
 # raises NotImplementedError with the reason; never a fallback). backend="auto"
-# runs them on their measured cells before the runner machinery; the heuristic
-# never lists "cake", so it is no autotune candidate. The checker reads nothing:
-# it runs on every auto call of every architecture.
+# runs them on their measured cells before the runner machinery. The checker reads
+# only ``backend``: it admits explicit "cake" and returns False under "auto" (it
+# runs on every auto call of every architecture), so "cake" is never an auto or
+# autotune candidate.
 @supported_compute_capability([107])
 def _cake_mm_mxfp8_requirement(
     a: torch.Tensor,  # unused
@@ -9010,10 +9016,10 @@ def _cake_mm_mxfp8_requirement(
     out: Optional[torch.Tensor] = None,  # unused
     out_dtype: torch.dtype = torch.bfloat16,  # unused
     use_8x4_sf_layout: bool = True,  # unused
-    backend: str = "auto",  # unused
+    backend: str = "auto",
     batch_invariant: bool = False,  # unused
 ):
-    return True
+    return backend == "cake"
 
 
 def _heuristic_func_mm_mxfp8(
@@ -9347,7 +9353,14 @@ def mm_mxfp8(
     # when it cannot serve the call), and backend="auto" on their measured
     # float16 cells only (flashinfer/gemm/cake_mxfp8_decode_gemm.py); every
     # other call runs the code below unchanged.
-    if backend in ("cake", "auto") and _cake_mxfp8_decode_gemm.dispatch(
+    if (
+        backend == "cake"
+        or (
+            backend == "auto"
+            and out_dtype == torch.float16
+            and out.shape in _cake_mxfp8_decode_gemm.CELL_OUTPUTS
+        )
+    ) and _cake_mxfp8_decode_gemm.dispatch(
         a,
         b,
         a_descale,

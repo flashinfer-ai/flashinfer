@@ -72,6 +72,8 @@ _CAKE_FP8_DECODE_ROUTES: dict[tuple[str, int, int, int, int], str] = {
 }
 
 _CELLS = frozenset((n, k, m) for (*_, n, k, m) in _CAKE_FP8_DECODE_ROUTES)
+#: ``M`` of every cell: most calls off the cells leave after one shape read.
+_CELL_M = frozenset(m for (_, _, m) in _CELLS)
 
 #: ``(N, K) -> ((largest M, program), ...)``: the classes explicit
 #: ``backend="cake"`` serves.
@@ -150,11 +152,15 @@ def dispatch(
     (``explicit=False``) returns ``None`` for a call it does not route, and an
     explicit call it cannot serve raises ``NotImplementedError``."""
     if not explicit:
+        # The cheapest rejects first (gemm_base calls this for the float16,
+        # alpha=None form only): one or two shape reads and a set lookup.
         if out_dtype != torch.float16 or alpha is not None:
             return None
-        if a.dim() != 2 or b.dim() != 2:
+        sa = a.shape
+        if len(sa) != 2 or sa[0] not in _CELL_M:
             return None
-        if (b.shape[0], a.shape[1], a.shape[0]) not in _CELLS:
+        sb = b.shape
+        if len(sb) != 2 or (sb[0], sa[1], sa[0]) not in _CELLS:
             return None
         if not gate.auto_open(a.device):
             return None

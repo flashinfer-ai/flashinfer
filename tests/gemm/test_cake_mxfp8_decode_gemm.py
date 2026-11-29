@@ -91,8 +91,11 @@ def test_launch_grid():
     assert host.launch_grid("T64_K3_S14_DOMAIN", 72, 7168) == (6, 56, 1)
 
 
-def test_requirement_reads_nothing():
-    assert _cake_mm_mxfp8_requirement(None, None, None, None) is True
+def test_requirement_admits_explicit_cake_only():
+    assert _cake_mm_mxfp8_requirement(None, None, None, None, backend="cake") is True
+    assert _cake_mm_mxfp8_requirement(None, None, None, None) is False  # "auto"
+    assert {(m, n) for n, _, m, _ in ROUTED} <= host.CELL_OUTPUTS
+    assert {(m, n) for n, _, m in host._CELLS} == host.CELL_OUTPUTS
 
 
 @pytest.mark.parametrize("n,k,m", [cell[:3] for cell in ROUTED[:3]] + UNROUTED)

@@ -19,6 +19,7 @@ import torch
 import flashinfer.gemm.cake_fp8_e4m3_e5m2_decode_gemm as host
 from flashinfer import autotune, bmm_fp8, mm_fp8
 from flashinfer.gemm import _cake_sm107a_decode as gate
+from flashinfer.gemm.gemm_base import _cake_mm_fp8_requirement
 
 F16, BF16 = torch.float16, torch.bfloat16
 E4M3, E5M2 = torch.float8_e4m3fn, torch.float8_e5m2
@@ -193,3 +194,9 @@ def test_explicit_cake_refuses_other_calls():
     a, b, _ = _problem(8, 4096, 7168)
     with pytest.raises(NotImplementedError, match="serves"):
         mm_fp8(a, b, None, F16, backend="cake")
+
+
+def test_requirement_admits_explicit_cake_only():
+    assert _cake_mm_fp8_requirement(None, None, backend="cake") is True
+    assert _cake_mm_fp8_requirement(None, None, backend="auto") is False
+    assert _cake_mm_fp8_requirement(None, None) is False
