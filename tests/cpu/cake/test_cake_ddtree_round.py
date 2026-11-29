@@ -317,6 +317,11 @@ def test_prepare_rejects_before_any_launch(monkeypatch):
     )
     with pytest.raises(ValueError, match="positive multiple of 64, got 9200"):
         host.prepare(draft, base, books, bad_state, ws, **kwargs)
+    # The capacity and the device come from the KV cache: a named error first.
+    no_kv = {k: v for k, v in state.items() if k != "kv_cache"}
+    for bad_state in (no_kv, dict(state, kv_cache=None), dict(state, kv_cache=[0])):
+        with pytest.raises(ValueError, match="state lacks a 'kv_cache' tensor"):
+            host.prepare(draft, base, books, bad_state, ws, **kwargs)
     missing = {k: v for k, v in draft.items() if k != "fc_W"}
     with pytest.raises(ValueError, match=re.escape("draft lacks ['fc_W']")):
         host.prepare(missing, base, books, state, ws, **kwargs)

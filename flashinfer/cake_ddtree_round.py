@@ -751,13 +751,15 @@ def prepare(
     tensor is contiguous, on the round's device and 16-byte aligned (the
     kernels load the tensors in 16-byte vectors).  The state, the workspace
     and the outputs are updated in place by every run."""
-    device = state["kv_cache"].device
-    index = _index(device)
+    kv = state.get("kv_cache") if isinstance(state, Mapping) else None
+    if not isinstance(kv, torch.Tensor):
+        raise ValueError("cake_ddtree_round: state lacks a 'kv_cache' tensor")
+    index = _index(kv.device)
     device = torch.device("cuda", index)
     target = target_for(index)
     programs = _stage_programs(target, n_tree)
     sm = _sm_count(index)
-    capacity = int(state["kv_cache"].shape[3]) if state["kv_cache"].dim() == 5 else -1
+    capacity = int(kv.shape[3]) if kv.dim() == 5 else -1
     if capacity < 64 or capacity % 64:
         raise ValueError(
             f"cake_ddtree_round: the capacity (kv_cache's 4th extent) must be a positive multiple of 64, got {capacity}"
