@@ -88,3 +88,9 @@ class Sm90_Bf16_Bf16_Bf16_PullCutedsl_MegaMoeConfig:
     # order (and ``fc1_c``) repeats bit for bit across launches.  Rejects
     # enable_in_kernel_fc2_reduce.
     deterministic: bool = False
+    # Provider rank deduplication ("dispatch" / "both", see the shim config)
+    # and FC1 weight storage ("interleaved" / "canonical_tma").  COLLECTIVE.
+    rank_dedup: Literal["off", "dispatch", "both"] = "off"
+    rank_return_dtype: Literal["bf16", "fp32"] = "bf16"
+    rank_source_stripe_rows: int = 0
+    fc1_weight_layout: Literal["interleaved", "canonical_tma"] = "interleaved"

@@ -154,8 +154,11 @@ class TestIsValid:
         assert pkg.is_valid(ok)
         # native tile must be M=64.
         assert not pkg.is_valid({**ok, "mma_tiler_mnk": (128, 128, 128)})
-        # swap-AB N=256 is illegal.
-        assert not pkg.is_valid(dict(swap_ab=True, mma_tiler_mnk=(128, 256, 128)))
+        # swap-AB N is any multiple of 8 in [8, 256].
+        assert pkg.is_valid(dict(swap_ab=True, mma_tiler_mnk=(128, 256, 128)))
+        assert pkg.is_valid(dict(swap_ab=True, mma_tiler_mnk=(128, 104, 128)))
+        assert not pkg.is_valid(dict(swap_ab=True, mma_tiler_mnk=(128, 264, 128)))
+        assert not pkg.is_valid(dict(swap_ab=True, mma_tiler_mnk=(128, 12, 128)))
         # ping-pong tile coupling.
         assert not pkg.is_valid(
             dict(swap_ab=False, pingpong=True, mma_tiler_mnk=(64, 256, 128))
@@ -204,11 +207,14 @@ class TestIsValid:
         assert pkg.is_valid(
             {**batched, "dispatch_pull_batch": 2, "active_dispatch_warps": 2}
         )
-        # Swap-AB N72/N80: M=256, blockwise only.
+        # Swap-AB N72/N80 are ordinary multiple-of-8 token tiles; blockwise
+        # still needs the M=256 weight tile.
         n72 = dict(swap_ab=True, mma_tiler_mnk=(256, 72, 128))
         assert pkg.is_valid(n72, fp8_scale_mode="blockwise")
-        assert not pkg.is_valid(n72, fp8_scale_mode="per_tensor")
-        assert not pkg.is_valid(dict(swap_ab=True, mma_tiler_mnk=(128, 80, 128)))
+        assert pkg.is_valid(n72, fp8_scale_mode="per_tensor")
+        n80 = dict(swap_ab=True, mma_tiler_mnk=(128, 80, 128))
+        assert pkg.is_valid(n80, fp8_scale_mode="per_tensor")
+        assert not pkg.is_valid(n80, fp8_scale_mode="blockwise")
         # Rotation needs token-back in the epilogue warps.
         assert pkg.is_valid({**ok, "dispatch_pull_rotate": True})
         assert not pkg.is_valid(
@@ -523,11 +529,8 @@ class TestWithKnobs:
                 swap_ab=True,
                 mma_tiler_mnk=(256, tile_n, 128),
             )
-            if tile_n in (72, 80):
-                with pytest.raises(ValueError, match="generate_c"):
-                    pkg.with_knobs(blockwise, {"generate_c": True})
-            else:
-                assert pkg.with_knobs(blockwise, {"generate_c": True}).generate_c
+            # generate_c pads tokens to lcm(128, tile_n), so every N works.
+            assert pkg.with_knobs(blockwise, {"generate_c": True}).generate_c
 
 
 class TestKnobCache:
@@ -540,6 +543,19 @@ class TestKnobCache:
         num_experts=384,
         topk=6,
     )
+
+    @classmethod
+    def _heuristic_context(cls, **overrides):
+        # resolve_knobs falls back to the shape-aware heuristic.
+        key = {**cls._KEY, **overrides}
+        return dict(
+            fp8_scale_mode=key["fp8_scale_mode"],
+            world_size=key["world_size"],
+            num_experts=key["num_experts"],
+            num_topk=key["topk"],
+            hidden=key["hidden"],
+            intermediate=key["intermediate"],
+        )
 
     def test_record_lookup_roundtrip_and_bucketing(self, tmp_path, monkeypatch):
         pkg = _pkg()
@@ -579,7 +595,7 @@ class TestKnobCache:
         monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", str(tmp_path / "cache.json"))
         knobs, source = pkg.resolve_knobs(**self._KEY, max_tokens=4096)
         assert source == "heuristic"
-        assert knobs == pkg.default_knobs(4096, fp8_scale_mode="per_tensor")
+        assert knobs == pkg.default_knobs(4096, **self._heuristic_context())
 
     def test_resolve_skips_entry_the_kernel_rejects(self, tmp_path, monkeypatch):
         pkg = _pkg()
@@ -597,7 +613,9 @@ class TestKnobCache:
         with pytest.warns(UserWarning, match="ignoring cached knobs"):
             knobs, source = pkg.resolve_knobs(**blockwise, max_tokens=32)
         assert source == "heuristic"
-        assert knobs == pkg.default_knobs(32, fp8_scale_mode="blockwise")
+        assert knobs == pkg.default_knobs(
+            32, **self._heuristic_context(fp8_scale_mode="blockwise")
+        )
         # The same geometry stays a valid per_tensor entry.
         assert pkg.record_knobs(stale, **self._KEY, max_tokens=32) is not None
         assert pkg.resolve_knobs(**self._KEY, max_tokens=32) == (stale, "cache")

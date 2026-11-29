@@ -95,6 +95,23 @@ class Sm90_Fp8_Fp8_Bf16_PullCutedsl_MegaMoeConfig:
     # dequantizes to fp32 before accumulating).  Quantized formats require
     # grouped_token_back.  COLLECTIVE.
     combine_format: Literal["bf16", "32e4m3xe8m0", "32e5m2xe8m0"] = "bf16"
+    # Provider rank deduplication: "dispatch" sends each source token once
+    # per expert rank; "both" also returns one rank partial per token and
+    # rank (needs token_back_mode="reuse_dispatch_warps").  Excludes
+    # dedup_dispatch / grouped_token_back and the in-kernel reduce.
+    # COLLECTIVE.  ``balanced_rank_routes`` declares routing balanced across
+    # ranks (whole-token inference relies on it).
+    rank_dedup: Literal["off", "dispatch", "both"] = "off"
+    rank_return_dtype: Literal["bf16", "fp32"] = "bf16"
+    rank_combine_min_copies: int = 3
+    rank_ragged_stripe_rows: int = 0
+    whole_token_inference: bool = False
+    balanced_rank_routes: bool = False
+    # FC1 weight storage: "interleaved" (8-row gate/up interleave, offline)
+    # or "canonical_tma" (canonical gate || up rows; the kernel's TMA
+    # gathers the interleave on load).  Preprocessing and the kernel must
+    # agree; output-invariant.
+    fc1_weight_layout: Literal["interleaved", "canonical_tma"] = "interleaved"
     # How many of the 4 dispatch warps do token-comm work at all (1/2/4);
     # the rest stay fully idle (reserved for future in-kernel work).  The
     # physical warp layout stays at 4.  Output-invariant work partitioning

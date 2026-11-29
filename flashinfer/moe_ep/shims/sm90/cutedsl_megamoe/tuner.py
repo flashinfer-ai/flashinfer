@@ -158,6 +158,11 @@ def default_knobs(
     world_size: int = 4,
     num_experts: int = 384,
     num_topk: int = 6,
+    hidden: Optional[int] = None,
+    intermediate: Optional[int] = None,
+    generate_c: bool = False,
+    deterministic: bool = False,
+    ranks_per_node: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Default geometry knobs for a compile-time token count (buffer size).
 
@@ -172,6 +177,12 @@ def default_knobs(
     and ``tail_split_pairs``; perf knobs it does not cover (``flag_batch`` /
     ``epi_flag_batch``) are left unset -- the config defaults apply.
 
+    With ``hidden`` and ``intermediate`` (post-SwiGLU width) the provider's
+    workload policy selects the launch from the expert density and shape
+    (single-node only); its scheduling companions (``epi_flag_batch``,
+    ``active_dispatch_warps``, ``cluster_scale``, ``dispatch_pull_depth``)
+    come with the geometry.
+
     Returns a fresh dict each call.
     """
     from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.heuristic_config import (
@@ -182,11 +193,16 @@ def default_knobs(
         fp8_scale_mode,
         max(int(num_tokens), 1),
         world_size=world_size,
-        num_experts=num_experts,
+        num_total_experts=num_experts,
         num_topk=num_topk,
+        hidden=hidden,
+        intermediate=None if intermediate is None else 2 * int(intermediate),
+        generate_c=generate_c,
+        deterministic=deterministic,
+        ranks_per_node=ranks_per_node,
     )
     c = sel.config
-    return {
+    knobs = {
         "swap_ab": c.swap_ab,
         "pingpong": c.pingpong,
         "mma_tiler_mnk": tuple(c.mma_tiler_mnk),
@@ -196,6 +212,14 @@ def default_knobs(
         "group_hint": c.group_hint,
         "tail_split_pairs": c.tail_split_pairs,
     }
+    if sel.source == "workload_heuristic":
+        knobs.update(
+            epi_flag_batch=tuple(c.epi_flag_batch),
+            active_dispatch_warps=c.active_dispatch_warps,
+            cluster_scale=c.cluster_scale,
+            dispatch_pull_depth=c.dispatch_pull_depth,
+        )
+    return knobs
 
 
 @deprecated_aliases(apply_topk_in_fc1="apply_routing_weights_before_fc2")
@@ -208,9 +232,8 @@ def is_valid(
     """``True`` if ``knobs`` is a compilable SM90 FP8 MegaMoE combo.
 
     Mirrors the kernel ctor / config ``__post_init__`` rules; unspecified
-    knobs fall back to the kernel defaults, so a partial dict is fine.  The
-    swap-AB N72/N80 token tiles are blockwise-only: they are rejected when
-    ``fp8_scale_mode`` is given and is not ``"blockwise"``.
+    knobs fall back to the kernel defaults, so a partial dict is fine.
+    Swap-AB token tiles are any multiple of 8 in [8, 256].
     """
     swap_ab = bool(knobs.get("swap_ab", False))
     pingpong = bool(knobs.get("pingpong", False))
@@ -220,9 +243,7 @@ def is_valid(
     in_kernel = knobs.get("in_kernel_fc2_reduce", False)
 
     if swap_ab:
-        if m not in (128, 256) or n not in (8, 16, 32, 64, 72, 80, 128):
-            return False
-        if n in (72, 80) and (m != 256 or fp8_scale_mode not in (None, "blockwise")):
+        if m not in (128, 256) or n % 8 or not 8 <= n <= 256:
             return False
         if pingpong and m != 128:
             return False

@@ -42,6 +42,7 @@ from typing import (
     Tuple,
     ClassVar,
     TypeVar,
+    cast,
 )
 
 import torch
@@ -676,7 +677,7 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
             combine_format=c.combine_format,
             active_dispatch_warps=c.active_dispatch_warps,
             compact_pull_buffer=c.compact_pull_buffer,
-            dispatch_pull_batch=c.dispatch_pull_batch,
+            dispatch_pull_rows=c.dispatch_pull_batch,
             dispatch_pull_rotate=c.dispatch_pull_rotate,
             fc1_store_offload=c.fc1_store_offload,
             fc1_early_done_publish=c.fc1_early_done_publish,
@@ -1307,7 +1308,7 @@ def _resolve_hopper_mxfp4_mega_moe_config(
         routing_profile=routing_profile,
         # Placeholder valid for the M=128 base geometry; the requested h
         # block is applied together with the resolved geometry below.
-        fc2_act_scale_k=_MXFP4_FC2_ACTIVATION_SCALE_K,
+        fc2_act_scale_k=cast(Literal[64, 128], _MXFP4_FC2_ACTIVATION_SCALE_K),
     )
     if resolved or fc2_act_scale_k != config.fc2_act_scale_k:
         # External knob/cache/heuristic dicts were already validated as a
@@ -1317,7 +1318,9 @@ def _resolve_hopper_mxfp4_mega_moe_config(
         # validation without pretending it is a complete external tactic.
         # The h scale block is validated against the final geometry.
         config = dataclasses.replace(
-            config, **resolved, fc2_act_scale_k=fc2_act_scale_k
+            config,
+            **resolved,
+            fc2_act_scale_k=cast(Literal[64, 128], fc2_act_scale_k),
         )
         if not isinstance(config, MegaMoEHopperMxfp4Config):
             raise RuntimeError("MXFP4 knob application changed config type.")

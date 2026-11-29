@@ -473,6 +473,9 @@ def resolve_knobs(
     max_tokens: int,
     live_tokens: Optional[int] = None,
     gate_up_clamp: Optional[float] = None,
+    generate_c: bool = False,
+    deterministic: bool = False,
+    ranks_per_node: Optional[int] = None,
 ) -> Tuple[Dict[str, Any], str]:
     """Pure-lookup knob resolution: cache hit, else built-in heuristic.
 
@@ -506,6 +509,11 @@ def resolve_knobs(
         world_size=world_size,
         num_experts=num_experts,
         num_topk=topk,
+        hidden=hidden,
+        intermediate=intermediate,
+        generate_c=generate_c,
+        deterministic=deterministic,
+        ranks_per_node=ranks_per_node,
     )
     if cached is not None:
         # FP8 entries carry no kernel-version axis: skip a winner the current

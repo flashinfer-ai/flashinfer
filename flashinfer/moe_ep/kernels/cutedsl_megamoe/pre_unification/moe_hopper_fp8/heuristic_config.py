@@ -1,12 +1,11 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Token-bucket launch heuristics for Hopper FP8 MegaMoE.
+"""Hopper FP8 MegaMoE launch selection.
 
-The table is derived from four-rank H200 DeepSeek-V4 P03 sweeps (geometry
-first, then a tail-split / group_hint / token-back retune).  Each entry
-maximizes the slowest-rank effective TFLOPS over operand order, tile shape,
-CGA shape, legacy/ping-pong scheduling, scheduler group size, tail-split pair
-tasks and fc2 write-back placement.
+With complete shape / EP context the workload policy (``hopper.workload``)
+selects the launch.  The token-bucket tables below (four-rank H200
+DeepSeek-V4 sweeps plus eight- / sixteen-rank overrides) serve the internode
+path and callers without full shape context.
 """
 
 from __future__ import annotations
@@ -15,7 +14,238 @@ import os
 from dataclasses import dataclass, replace
 from typing import Optional, Tuple
 
-TOKEN_BUCKETS = tuple(1 << power for power in range(3, 16))
+from ..hopper.workload import (
+    compact_reducing_projection,
+    HopperMoeWorkload, select_fp8_forward_geometry, workload_from_forward_context,
+)
+from ..common.grouping_policy import WHOLE_GROUP_HINT
+
+
+def use_per_tensor_dispatch(workload: HopperMoeWorkload) -> bool:
+    """Select measured per-tensor dispatch windows for balanced Hopper routes."""
+    if workload.world_size == 8:
+        return (
+            workload.mean_tokens_per_expert == 2560 and workload.num_topk > workload.world_size
+            and 2048 <= workload.hidden <= 2560 and workload.hidden == 4 * workload.intermediate
+        )
+    return (
+        workload.world_size == 4 and workload.num_topk > 2 * workload.world_size
+        and workload.hidden <= 2560 and 4096 <= workload.tokens_per_rank <= 8192
+        and 320 <= workload.mean_tokens_per_expert <= 2048
+    )
+
+
+def _compact_reducing_workload(workload: HopperMoeWorkload) -> bool:
+    return (
+        workload.world_size in (4, 8)
+        and workload.world_size <= workload.num_topk <= 2 * workload.world_size
+        and compact_reducing_projection(workload)
+    )
+
+
+def use_h200_repaired_combine(workload: HopperMoeWorkload) -> bool:
+    if not (workload.world_size <= workload.num_topk <= 2 * workload.world_size
+            and 128 < workload.num_total_experts <= 256):
+        return False
+    density = workload.mean_tokens_per_expert
+    if workload.world_size == 4:
+        return (density == 4096 and workload.hidden >= 4 * workload.intermediate
+                and workload.intermediate % 128 == 0
+                and workload.hidden * workload.intermediate <= 2 * 1024**2)
+    return (
+        workload.world_size == 8 and density in (4096, 8192) and _compact_reducing_workload(workload)
+    )
+
+
+def use_h100_warp_route_masks(workload: HopperMoeWorkload) -> bool:
+    return (
+        workload.world_size == 8 and 32 < workload.experts_per_rank <= 64
+        and workload.num_topk == 10 and workload.mean_tokens_per_expert == 5120
+        and workload.hidden == 4 * workload.intermediate and 512 < workload.intermediate < 1024
+    )
+
+
+def use_h200_residual_combine(workload: HopperMoeWorkload) -> bool:
+    return (
+        workload.world_size in (4, 8) and workload.num_topk >= 2 * workload.world_size
+        and 1024 * workload.world_size <= workload.mean_tokens_per_expert < 2048 * workload.world_size
+        and workload.intermediate <= workload.hidden <= 2 * workload.intermediate
+    )
+
+
+def use_h100_repaired_combine(workload: HopperMoeWorkload) -> bool:
+    """Select checked BF16 rank partials for dense, preweighted blockwise inference."""
+    return (
+        workload.world_size == 4
+        and workload.num_topk == 2 * workload.world_size
+        and 32 < workload.experts_per_rank <= 64
+        and workload.mean_tokens_per_expert == 4096
+        and workload.intermediate >= 1024
+        and workload.hidden >= 2 * workload.intermediate
+    )
+
+
+def use_h100_high_fanout_dispatch(workload: HopperMoeWorkload) -> bool:
+    # Each source supplies enough rows per expert to amortize route inversion.
+    return (
+        workload.world_size in (4, 8) and workload.num_topk >= 12
+        and workload.mean_tokens_per_expert >= 48 * workload.world_size
+    )
+
+
+def use_parallel_short_row_scales(workload: HopperMoeWorkload) -> bool:
+    """Publish four scale words per 512-byte inference row across the dispatch warp."""
+    return (
+        workload.world_size == 8 and 16 < workload.experts_per_rank <= 32
+        and workload.mean_tokens_per_expert == 384
+        # The specialized store writes four scale words per row.
+        and workload.hidden == 512
+        and workload.intermediate >= 2 * workload.hidden
+    )
+
+
+def use_blockwise_striped_dispatch(workload: HopperMoeWorkload) -> bool:
+    """Use one-row source stripes for the measured balanced EP8 inference density."""
+    return (
+        _compact_reducing_workload(workload) and workload.world_size == 8
+        and 16 < workload.experts_per_rank <= 32 and workload.mean_tokens_per_expert == 2048
+    )
+
+
+def use_per_tensor_fp32_combine(workload: HopperMoeWorkload) -> bool:
+    """Select FP32 rank partials for the measured high-density inference window."""
+    return (
+        _compact_reducing_workload(workload) and 8192 <= workload.tokens_per_rank <= 32768
+        and 256 * workload.world_size <= workload.mean_tokens_per_expert <= 1024 * workload.world_size
+    )
+
+
+def rank_source_stripe_rows(
+    tokens_per_rank: int, topk: int, ep: int, experts: int, hidden: int,
+    intermediate: Optional[int] = None,
+) -> int:
+    """Return rows per source stripe, or zero to keep source-major ordering."""
+    routes = tokens_per_rank * topk
+    if ep == 4:
+        if topk == 2 * ep:
+            if routes * hidden >= 4 * 1024**2 * experts:
+                return 1
+            if routes * hidden >= 1024**2 * experts:
+                return 8
+        return 0
+    if ep != 8 or topk > ep:
+        return 0
+    if topk == ep:
+        # A row carries one FP8 byte per hidden element. At medium density,
+        # both peer-segment length and total routed payload matter.
+        if routes >= 128 * experts:
+            if routes * hidden >= 96 * 1024**2:
+                return 1
+            if intermediate is not None and 4 * intermediate <= hidden:
+                return 2
+        return 0
+    return int(routes >= 512 * experts)
+
+
+@dataclass(frozen=True)
+class RankDedupPolicy:
+    group_hint: Optional[int] = None
+    min_copies: int = 3
+    ragged_stripe_rows: int = 0
+    native_token_tile: bool = False
+    whole_token_return: bool = False
+
+
+def use_balanced_native_token_tile(
+    rows_per_expert: float, topk: int, ep: int,
+    hidden: Optional[int], intermediate: Optional[int], *, deduplicated: bool,
+) -> bool:
+    """The non-dedup A/B establishes the 32-row point; dedup covers a band."""
+    density_matches = 32 <= rows_per_expert < 64 if deduplicated else rows_per_expert == 32
+    return (
+        ep == 8 and topk < ep and density_matches
+        and hidden is not None and hidden >= 4096
+        and intermediate is not None and intermediate >= 2048
+    )
+
+
+def use_direct_training_return(
+    tokens_per_rank: int, topk: int, ep: int, experts_per_rank: int, hidden: int,
+) -> bool:
+    """At high expert density, return small groups directly from the FC2 epilogue."""
+    return (
+        ep in (4, 8) and topk <= 2 * ep and 512 <= hidden <= 3072
+        and tokens_per_rank * topk >= 8192 * experts_per_rank
+    )
+
+
+def use_h200_training_whole_return(workload: HopperMoeWorkload) -> bool:
+    return (
+        workload.world_size == 4 and workload.num_topk == 6
+        and workload.experts_per_rank == 96 and workload.mean_tokens_per_expert == 512
+        and workload.hidden >= 4096 and workload.intermediate >= 2048
+    )
+
+
+def use_dense_whole_token_return(
+    rows_per_expert: float, topk: int, ep: int, hidden: Optional[int], intermediate: Optional[int],
+) -> bool:
+    """Use one FC1 wave and combine only complete tokens for dense, wide EP8 inference."""
+    return (
+        ep == 8 and topk < ep and 2048 <= rows_per_expert <= 4096
+        and hidden is not None and hidden >= 4096
+        and intermediate is not None and intermediate >= 2048
+    )
+
+
+def balanced_rank_dedup_policy(
+    tokens_per_rank: int, topk: int, ep: int, experts_per_rank: int,
+    clusters_per_wave: int, *, hidden: Optional[int] = None,
+    intermediate: Optional[int] = None, exact_bf16_return: bool = False,
+) -> RankDedupPolicy:
+    """Choose scheduling and return work for the balanced Hopper inference path."""
+    rows_per_expert = tokens_per_rank * topk / experts_per_rank
+    if ep == 8 and topk < ep:
+        if use_balanced_native_token_tile(rows_per_expert, topk, ep, hidden, intermediate, deduplicated=True):
+            return RankDedupPolicy(
+                group_hint=2 * clusters_per_wave, min_copies=4, native_token_tile=True,
+            )
+        if 256 <= rows_per_expert < 512:
+            return RankDedupPolicy(group_hint=clusters_per_wave, min_copies=5)
+        if 1024 <= rows_per_expert < 2048:
+            return RankDedupPolicy(
+                group_hint=2 * clusters_per_wave, min_copies=4, ragged_stripe_rows=1,
+            )
+        if exact_bf16_return and use_dense_whole_token_return(rows_per_expert, topk, ep, hidden, intermediate):
+            return RankDedupPolicy(
+                group_hint=clusters_per_wave, min_copies=topk,
+                ragged_stripe_rows=2, whole_token_return=True,
+            )
+        if rows_per_expert >= 2048:
+            return RankDedupPolicy(
+                group_hint=WHOLE_GROUP_HINT, min_copies=4, ragged_stripe_rows=2,
+            )
+        if 512 <= rows_per_expert < 1024:
+            return RankDedupPolicy(group_hint=WHOLE_GROUP_HINT)
+    if (
+        ep == 8 and topk == ep and 1024 <= rows_per_expert < 2048
+        and hidden is not None and intermediate is not None and 4 * intermediate <= hidden
+    ):
+        return RankDedupPolicy(group_hint=clusters_per_wave, min_copies=4)
+    if ep == 4 and ep < topk < 2 * ep and rows_per_expert >= 256:
+        # Smaller return groups write their BF16 rows directly from FC2.
+        if rows_per_expert < 512:
+            return RankDedupPolicy(
+                group_hint=clusters_per_wave, min_copies=4, ragged_stripe_rows=4,
+            )
+        if rows_per_expert < 1024:
+            return RankDedupPolicy(
+                group_hint=2 * clusters_per_wave, min_copies=5, ragged_stripe_rows=1,
+            )
+        return RankDedupPolicy(min_copies=5)
+    return RankDedupPolicy()
+
+
 DEFAULT_MMA_TILER_MNK = (64, 128, 128)
 DEFAULT_CLUSTER_SHAPE_MNK = (1, 1, 1)
 DEFAULT_ACCUM_MODE = "1xacc"
@@ -24,8 +254,9 @@ DEFAULT_ACCUM_MODE = "1xacc"
 DEFAULT_TOKEN_BACK_MODE = "epi_warps"
 # group_hint that puts every expert into one scheduler group.
 ALL_EXPERTS_GROUP = 1 << 20
+TOKEN_BUCKETS = tuple(1 << power for power in range(3, 16))
 # FP8_TAIL_SPLIT=1 turns tail-split pair tasks on for every selected config
-# with a 2-CTA token cluster; other geometries keep the table value.
+# with a 2-CTA token cluster; other geometries keep the workload policy value.
 TAIL_SPLIT_ENV = "FP8_TAIL_SPLIT"
 
 
@@ -36,17 +267,24 @@ class HopperFp8Config:
     mma_tiler_mnk: Tuple[int, int, int]
     cluster_shape_mnk: Tuple[int, int, int]
     accum_mode: str = DEFAULT_ACCUM_MODE
-    # Cross-rank fc2 write-back placement; per-bucket winner of the four-rank
-    # H200 epi-vs-reuse A/B (reuse_dispatch_warps only on blockwise 16384+).
+    # Cross-rank FC2 write-back placement selected by the workload policy.
     token_back_mode: str = DEFAULT_TOKEN_BACK_MODE
-    # Scheduler group size in FC1 cluster tiles (None = one wave of clusters).
+    # Static FC1 tile budget, or an encoded opt-in from grouping_policy.
+    # None selects one wave of clusters; tagged hints retain a static fallback.
     # Several experts per group keep FC2 tiles from spinning on fc1_done right
     # behind their FC1 tiles; only matters for small experts.
     group_hint: Optional[int] = None
     # Tail-split pair tasks (see fc1_fc2_fuse_sched); legal only with a 2-CTA
     # token cluster: swap-AB cga (1,2,1) or non-swap cga (2,1,1).
-    # FP8_TAIL_SPLIT=1 turns it on for every such bucket.
+    # FP8_TAIL_SPLIT=1 turns it on for every such geometry.
     tail_split_pairs: bool = False
+    epi_flag_batch: Tuple[int, int] = (2, 4)
+    cluster_scale: float = 1.0
+    # Measured narrow-hidden training dispatch parallelism; inference stays 1.
+    active_dispatch_warps: int = 1
+    dispatch_pull_depth: int = 1
+    training_direct_min_copies: Optional[int] = None
+    h100_training_group_hint: Optional[int] = None
 
     @property
     def token_cluster(self) -> int:
@@ -82,6 +320,32 @@ class HopperFp8ConfigSelection:
     config: HopperFp8Config
     source: str
     token_bucket: Optional[int]
+    tokens_per_expert: Optional[float] = None
+
+
+def tail_split_env_enabled() -> bool:
+    """Parse ``FP8_TAIL_SPLIT``; unset / ``0`` is off, ``1`` is on."""
+    value = os.environ.get(TAIL_SPLIT_ENV, "0").strip()
+    if value in ("", "0"):
+        return False
+    if value == "1":
+        return True
+    raise ValueError(f"{TAIL_SPLIT_ENV} must be 0 or 1, got {value!r}.")
+
+
+def _apply_tail_split_env_override(config: HopperFp8Config) -> HopperFp8Config:
+    """Turn the split on when the env asks for it and the geometry allows it.
+
+    Configs without exactly two CTAs along the tokens and one along the
+    weights are returned unchanged (the kernel validator would reject the
+    flag there), so a token sweep that crosses cga(1,1,1), cga(2,2,1) or swap
+    cga(2,1,1) buckets keeps running.
+    """
+    if not tail_split_env_enabled() or config.tail_split_pairs:
+        return config
+    if not config.tail_split_geometry:
+        return config
+    return replace(config, tail_split_pairs=True)
 
 
 def _config(
@@ -430,32 +694,7 @@ def token_bucket(tokens_per_rank: int) -> int:
     return TOKEN_BUCKETS[-1]
 
 
-def tail_split_env_enabled() -> bool:
-    """Parse ``FP8_TAIL_SPLIT``; unset / ``0`` is off, ``1`` is on."""
-    value = os.environ.get(TAIL_SPLIT_ENV, "0").strip()
-    if value in ("", "0"):
-        return False
-    if value == "1":
-        return True
-    raise ValueError(f"{TAIL_SPLIT_ENV} must be 0 or 1, got {value!r}.")
-
-
-def _apply_tail_split_env_override(config: HopperFp8Config) -> HopperFp8Config:
-    """Turn the split on when the env asks for it and the geometry allows it.
-
-    Configs without exactly two CTAs along the tokens and one along the
-    weights are returned unchanged (the kernel validator would reject the
-    flag there), so a token sweep that crosses cga(1,1,1), cga(2,2,1) or swap
-    cga(2,1,1) buckets keeps running.
-    """
-    if not tail_split_env_enabled() or config.tail_split_pairs:
-        return config
-    if not config.tail_split_geometry:
-        return config
-    return replace(config, tail_split_pairs=True)
-
-
-def select_heuristic_config(
+def _select_table_config(
     scale_mode: str,
     tokens_per_rank: int,
     *,
@@ -489,6 +728,90 @@ def select_heuristic_config(
     )
 
 
+def select_heuristic_config(
+    scale_mode: str,
+    tokens_per_rank: int,
+    *,
+    fc2_activation_scale_k: int = 128,
+    generate_c: bool = False,
+    deterministic: bool = False,
+    hidden: Optional[int] = None,
+    intermediate: Optional[int] = None,
+    world_size: Optional[int] = None,
+    num_total_experts: Optional[int] = None,
+    num_topk: Optional[int] = None,
+    num_experts: Optional[int] = None,
+    ranks_per_node: Optional[int] = None,
+) -> HopperFp8ConfigSelection:
+    """Select a launch; ``intermediate`` is the FC1 gate/up width.
+
+    The workload policy needs the full shape context and the 1x128 FC2
+    activation scale block; the internode path (``ranks_per_node`` below
+    ``world_size``), 1x64 scale blocks and partial context use the tables.
+    """
+    if num_total_experts is None:
+        num_total_experts = num_experts
+    normalized_scale_mode = scale_mode.replace("-", "_")
+    if normalized_scale_mode not in ("blockwise", "per_tensor"):
+        raise ValueError(f"Unsupported FP8 scale mode: {scale_mode!r}")
+    internode = (
+        ranks_per_node is not None and world_size is not None
+        and ranks_per_node < world_size
+    )
+    workload = None
+    if not internode and fc2_activation_scale_k == 128:
+        workload = workload_from_forward_context(
+            tokens_per_rank, num_topk=num_topk, world_size=world_size,
+            num_total_experts=num_total_experts, hidden=hidden,
+            intermediate_gateup=intermediate,
+        )
+    if workload is None:
+        table_kwargs = dict(fc2_activation_scale_k=fc2_activation_scale_k)
+        if world_size is not None:
+            table_kwargs["world_size"] = world_size
+        if num_total_experts is not None:
+            table_kwargs["num_experts"] = num_total_experts
+        if num_topk is not None:
+            table_kwargs["num_topk"] = num_topk
+        return _select_table_config(normalized_scale_mode, tokens_per_rank, **table_kwargs)
+    geometry = select_fp8_forward_geometry(
+        workload, generate_c=generate_c, deterministic=deterministic,
+        scale_mode=normalized_scale_mode,
+    )
+    config = HopperFp8Config(**geometry.config_kwargs(fp8=True))
+    if (
+        normalized_scale_mode == "per_tensor" and generate_c and deterministic
+        and config.active_dispatch_warps == 4 and config.group_hint == 264
+        and workload.hidden <= 512 and workload.intermediate >= 2 * workload.hidden
+        and workload.world_size in (4, 8) and workload.world_size < workload.num_topk <= 3 * workload.world_size
+        and workload.routed_tokens_per_rank == 384 * workload.num_total_experts
+    ):
+        config = replace(config, h100_training_group_hint=config.group_hint // 2)
+    if (
+        generate_c and deterministic and geometry.active_dispatch_warps == 4
+        and workload.world_size == 8 and workload.world_size < workload.num_topk <= 2 * workload.world_size
+        and workload.hidden <= 512 and workload.intermediate >= 2 * workload.hidden
+        and workload.mean_tokens_per_expert == 3072
+    ):
+        config = replace(config, training_direct_min_copies=4)
+
+    if (
+        normalized_scale_mode == "per_tensor" and generate_c and deterministic
+        and workload.world_size == 4 and workload.num_topk == 6
+        and workload.hidden == 7168 and workload.intermediate == 3072
+        and workload.experts_per_rank == 96 and workload.mean_tokens_per_expert == 2048
+    ):
+        config = replace(config, training_direct_min_copies=workload.num_topk)
+
+    return HopperFp8ConfigSelection(
+        config=_apply_tail_split_env_override(config),
+        source="workload_heuristic", token_bucket=None,
+        tokens_per_expert=workload.mean_tokens_per_expert,
+    )
+
+
+
+
 def resolve_hopper_fp8_config(
     scale_mode: str,
     tokens_per_rank: int,
@@ -499,9 +822,15 @@ def resolve_hopper_fp8_config(
     cluster_shape_mnk: Optional[Tuple[int, int, int]] = None,
     accum_mode: Optional[str] = None,
     fc2_activation_scale_k: int = 128,
-    world_size: int = _TUNED_WORLD_SIZE,
-    num_experts: int = _TUNED_NUM_EXPERTS,
-    num_topk: int = _TUNED_NUM_TOPK,
+    generate_c: bool = False,
+    deterministic: bool = False,
+    hidden: Optional[int] = None,
+    intermediate: Optional[int] = None,
+    world_size: Optional[int] = None,
+    num_total_experts: Optional[int] = None,
+    num_topk: Optional[int] = None,
+    num_experts: Optional[int] = None,
+    ranks_per_node: Optional[int] = None,
 ) -> HopperFp8ConfigSelection:
     """Select the heuristic unless geometry or scheduling was set manually."""
     manual = any(
@@ -511,12 +840,11 @@ def resolve_hopper_fp8_config(
     resolved_accum_mode = accum_mode or DEFAULT_ACCUM_MODE
     if not manual:
         selection = select_heuristic_config(
-            scale_mode,
-            tokens_per_rank,
-            fc2_activation_scale_k=fc2_activation_scale_k,
-            world_size=world_size,
-            num_experts=num_experts,
-            num_topk=num_topk,
+            scale_mode, tokens_per_rank, fc2_activation_scale_k=fc2_activation_scale_k,
+            generate_c=generate_c, deterministic=deterministic,
+            hidden=hidden, intermediate=intermediate, world_size=world_size,
+            num_total_experts=num_total_experts, num_topk=num_topk,
+            num_experts=num_experts, ranks_per_node=ranks_per_node,
         )
         if resolved_accum_mode == selection.config.accum_mode:
             return selection
@@ -524,6 +852,7 @@ def resolve_hopper_fp8_config(
             config=replace(selection.config, accum_mode=resolved_accum_mode),
             source=selection.source,
             token_bucket=selection.token_bucket,
+            tokens_per_expert=selection.tokens_per_expert,
         )
 
     resolved_swap_ab = bool(swap_ab)
@@ -555,14 +884,17 @@ def resolve_hopper_fp8_config(
 
 
 __all__ = [
-    "EP8_OVERRIDES",
     "EP16_OVERRIDES",
+    "EP8_OVERRIDES",
     "HEURISTIC_CONFIGS",
     "HopperFp8Config",
     "HopperFp8ConfigSelection",
+    "RankDedupPolicy",
     "TAIL_SPLIT_ENV",
     "TOKEN_BUCKETS",
     "TUNED_SHAPE_OVERRIDES",
+    "balanced_rank_dedup_policy",
+    "rank_source_stripe_rows",
     "resolve_hopper_fp8_config",
     "select_heuristic_config",
     "tail_split_env_enabled",

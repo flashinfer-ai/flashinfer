@@ -3,6 +3,9 @@
 """Fused fc1 + fc2 MegaMoE scheduler."""
 
 from enum import IntEnum
+from ..common.grouping_policy import (
+    decode_group_hint, WHOLE_GROUP_HINT, BALANCED_GROUP_MAX_MEAN,
+)
 from typing import List, Literal, Optional, Tuple
 
 import cutlass
@@ -143,6 +146,7 @@ class _FusedFc12SchedState:
         # ``last_segment``); ``current_segment_block_begin`` is the current
         # expert's first cluster token block of the current segment.
         current_segment_block_begin: Int32,
+        resolved_group_hint: Optional[Int32] = None,
     ):
         self.current_group_idx = current_group_idx
         self.current_group_first_expert = current_group_first_expert
@@ -169,6 +173,7 @@ class _FusedFc12SchedState:
         self.current_this_expert_token_cnt = current_this_expert_token_cnt
         self.current_work_linear_tile_idx = current_work_linear_tile_idx
         self.current_segment_block_begin = current_segment_block_begin
+        self.resolved_group_hint = resolved_group_hint
 
     def __extract_mlir_values__(self) -> List[ir.Value]:
         values = []
@@ -197,6 +202,8 @@ class _FusedFc12SchedState:
         values.extend(extract_mlir_values(self.current_this_expert_token_cnt))
         values.extend(extract_mlir_values(self.current_work_linear_tile_idx))
         values.extend(extract_mlir_values(self.current_segment_block_begin))
+        if self.resolved_group_hint is not None:
+            values.extend(extract_mlir_values(self.resolved_group_hint))
         return values
 
     def __new_from_mlir_values__(self, values: List[ir.Value]) -> "_FusedFc12SchedState":
@@ -235,6 +242,8 @@ class _FusedFc12SchedState:
             current_this_expert_token_cnt=_take(self.current_this_expert_token_cnt),
             current_work_linear_tile_idx=_take(self.current_work_linear_tile_idx),
             current_segment_block_begin=_take(self.current_segment_block_begin),
+            resolved_group_hint=(_take(self.resolved_group_hint)
+                                 if self.resolved_group_hint is not None else None),
         )
 
 
@@ -415,7 +424,9 @@ class MoEFusedFc12SchedulerParams(MoESchedulerParamsBase):
             override_num_stages=override_num_stages,
             is_swap_ab=is_swap_ab,
         )
-        self.group_hint = group_hint
+        self.group_hint, self.adaptive_grouping = decode_group_hint(group_hint)
+        if self.group_hint <= 0:
+            raise ValueError("adaptive group fallback must be positive")
         self.token_padding_block = token_padding_block
         self.sf_padding_block = sf_padding_block
         self.load_balance_mode = load_balance_mode
@@ -585,6 +596,7 @@ class MoEFusedFc12SchedulerParams(MoESchedulerParamsBase):
         result.cluster_shape_mn = self.cluster_shape_mn
         result.num_sched_stages = self.num_sched_stages
         result.group_hint = self.group_hint
+        result.adaptive_grouping = self.adaptive_grouping
         result.token_padding_block = self.token_padding_block
         result.sf_padding_block = self.sf_padding_block
         result.load_balance_mode = self.load_balance_mode
@@ -889,6 +901,8 @@ class MoEFusedFc12PersistentTileScheduler(MoESchedulerBase):
             current_this_expert_token_cnt=Int32(0),
             current_work_linear_tile_idx=Int32(bidz),
             current_segment_block_begin=Int32(0),
+            resolved_group_hint=(Int32(params.group_hint)
+                                 if const_expr(params.adaptive_grouping) else None),
         )
 
         # Cached derived constants (scheduler-wide, computed once).
@@ -1614,6 +1628,32 @@ class MoEFusedFc12PersistentTileScheduler(MoESchedulerBase):
         params = self.params
         cluster_tile_m = params.cluster_tile_m
 
+        # Resolve once per scheduler from the already available receive counts.
+        # The scan and selection are inside the timed kernel, not host preparation.
+        if const_expr(params.adaptive_grouping):
+            chosen_hint = state.resolved_group_hint
+            if state.current_group_idx == Int32(-1):
+                total_count = Int32(0)
+                maximum_count = Int32(0)
+                count_cursor = Int32(0)
+                while count_cursor < self.expert_cnt:
+                    if const_expr(params.expert_token_sizes is not None):
+                        observed_count = compute_expert_token_count_from_sizes(
+                            params.expert_token_sizes, count_cursor, loc=loc, ip=ip,
+                        )
+                    else:
+                        _, observed_count = compute_expert_token_range(
+                            params.expert_token_prefix_sum, count_cursor, loc=loc, ip=ip,
+                        )
+                    total_count = total_count + observed_count
+                    if observed_count > maximum_count:
+                        maximum_count = observed_count
+                    count_cursor = count_cursor + Int32(1)
+                if ((maximum_count * self.expert_cnt <= total_count * Int32(2))
+                        and total_count <= self.expert_cnt * Int32(BALANCED_GROUP_MAX_MEAN)):
+                    chosen_hint = Int32(WHOLE_GROUP_HINT)
+            state.resolved_group_hint = chosen_hint
+
         # Push residual experts from the just-finished group into cumul state.
         residual_expert_idx = state.current_expert_idx
         residual_group_last_expert_exclusive = state.current_group_last_expert_exclusive
@@ -1679,7 +1719,8 @@ class MoEFusedFc12PersistentTileScheduler(MoESchedulerBase):
 
         # Greedy walk: accumulate per-expert fc1+fc2 tile counts until fc1
         # cumulative crosses (base + group_hint), or experts exhausted.
-        threshold = base_fc1 + Int32(params.group_hint)
+        threshold = base_fc1 + (state.resolved_group_hint
+                               if const_expr(params.adaptive_grouping) else Int32(params.group_hint))
         cumulative_fc1 = base_fc1
         cumulative_fc2 = base_fc2
         expert_cursor = state.current_group_first_expert

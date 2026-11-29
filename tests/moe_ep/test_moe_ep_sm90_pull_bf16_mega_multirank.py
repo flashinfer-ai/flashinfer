@@ -351,6 +351,8 @@ def _megakernel_config(
     pingpong=None,
     cluster_shape_mnk=None,
     tail_split_pairs: bool | None = None,
+    rank_dedup: str = "off",
+    fc1_weight_layout: str = "interleaved",
 ):
     from flashinfer.moe_ep import Sm90_Bf16_Bf16_Bf16_PullCutedsl_MegaMoeConfig
 
@@ -369,7 +371,11 @@ def _megakernel_config(
         gate_up_clamp=problem["gate_up_clamp"],
         fast_math=problem["fast_math"],
         enable_in_kernel_fc2_reduce=in_kernel_fc2_reduce,
-        token_back_mode=token_back_mode,
+        token_back_mode=(
+            "reuse_dispatch_warps" if rank_dedup == "both" else token_back_mode
+        ),
+        rank_dedup=rank_dedup,
+        fc1_weight_layout=fc1_weight_layout,
         active_dispatch_warps=active_dispatch_warps,
         mma_tiler_mnk=mma_tiler_mnk,
         pingpong=pingpong,
@@ -394,6 +400,8 @@ def _run_mega_layer(
     pingpong=None,
     cluster_shape_mnk=None,
     tail_split_pairs: bool | None = None,
+    rank_dedup: str = "off",
+    fc1_weight_layout: str = "interleaved",
     num_experts: int = 8,
     topk: int = 4,
     hidden: int = 2048,
@@ -443,6 +451,8 @@ def _run_mega_layer(
         pingpong=pingpong,
         cluster_shape_mnk=cluster_shape_mnk,
         tail_split_pairs=tail_split_pairs,
+        rank_dedup=rank_dedup,
+        fc1_weight_layout=fc1_weight_layout,
     )
     kernel = create_mega_kernel(_megakernel_config(problem, **config_kwargs))
     runtime = bootstrap_moe_ep_runtime(
@@ -502,7 +512,7 @@ def _run_mega_layer(
         assert y_layer.shape == (problem["num_tokens"], problem["hidden"])
         assert y_layer.dtype == torch.bfloat16
         assert torch.isfinite(y_layer).all()
-        if in_kernel_fc2_reduce:
+        if in_kernel_fc2_reduce or rank_dedup == "both":
             # Tolerance verdict vs the explicit-reduce reference; see
             # _assert_ikr_close.  The repeated forward doubles as the
             # regression guard for the per-launch output_activation.zero_()
@@ -589,6 +599,38 @@ def test_moe_ep_sm90_pull_bf16_mega_layer_token_back_matches_reference(
     print(
         f"rank {rank}: sm90_bf16_bf16_bf16_pull_cutedsl mega layer "
         f"(token_back={token_back_mode}) matches reference"
+    )
+
+
+@pytest.mark.gpu_4
+@pytest.mark.arch_hopper
+@pytest.mark.parametrize(
+    "rank_dedup,fc1_weight_layout",
+    [
+        ("dispatch", "interleaved"),
+        ("both", "interleaved"),
+        ("off", "canonical_tma"),
+    ],
+)
+def test_moe_ep_sm90_pull_bf16_mega_layer_rank_dedup_and_layout(
+    rank_dedup, fc1_weight_layout
+):
+    """Provider rank dedup ("dispatch" bit-exact, "both" rank partials within
+    the reduce-order tolerance) and canonical FC1 storage (bit-exact)."""
+    _require_cuda()
+    rank, world_size = _launcher_ranks()
+    if world_size < 4:
+        pytest.skip("needs >=4 ranks")
+    rank = _run_mega_layer(
+        rank,
+        world_size,
+        quantize_input=True,
+        rank_dedup=rank_dedup,
+        fc1_weight_layout=fc1_weight_layout,
+    )
+    print(
+        f"rank {rank}: sm90_bf16_bf16_bf16_pull_cutedsl mega layer "
+        f"(rank_dedup={rank_dedup}, fc1={fc1_weight_layout}) matches reference"
     )
 
 

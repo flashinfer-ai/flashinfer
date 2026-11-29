@@ -966,6 +966,51 @@ the same round's heuristic run:
   dedup would only shrink the NVLink pull, which ends at ~1.65 ms of the
   4.72 ms kernel at 4096 tokens; not pursued.
 
+### Kernel-repo Hopper forward port (2026-11-29, H100 + H200, one node)
+
+Forward-only port of the kernel repo's Hopper changes (workload launch
+policy, rank dedup, canonical FC1 weight layout, dispatch pull pipeline,
+whole-warpgroup register policy).  Shapes: DeepSeek-V4 Pro (H7168 / I3072,
+384 experts, top-6) and Qwen3.8 Flash Next (H2560 / I640, 512 experts,
+top-10), EP4 / EP8, 64 / 512 / 2048 / 8192 tokens per rank; flashinfer
+drop-parity bench (compute max-rank µs) plus the kernel repo's
+`mega_runner.py`.
+
+* **Launch policy.**  With full shape / EP context FP8 and BF16 now select
+  through `hopper/workload.py` (rows per expert mu, hidden, intermediate,
+  experts per rank, EP); the token tables stay for internode, 1x64 FC2
+  activation scales and partial context.  Four inference rules added on top
+  (both repos): per_tensor h >= 2048, mu >= 128 -> swap M128N128 ping-pong
+  tail-split cga 1x2 (reuse_dispatch_warps at h >= 4096): dsv4 -15..-19%,
+  flash -7%; per_tensor h >= 4096, mu <= 8 -> swap M128N8 cga 1x2 (1-5%);
+  per_tensor h < 4096, 32 <= mu < 128 -> swap M256N64 (2-5%); blockwise
+  h < 4096, 32 <= mu < 128 -> native M64N256 without cluster (3-14%).
+  BF16 keeps the workload policy (dsv4 EP8 64 / 512 -24%, flash EP8 64 / 512
+  -6..-11%) with two EP4 512-token exceptions restored to the table launch:
+  flash-like rows (2048 < h < 4096, i <= 1024, 32 <= mu < 64) take swap
+  M128N64 as one FC1 group (native N256 is 3% ahead on H200 but 3-8% behind
+  on H100), and wide swap M128N64 rows at mu <= 48 also use one group (dsv4
+  +1.6% on H200 with 264).
+* **Rank dedup vs `dedup_dispatch`** (H100, table geometry, ratio to off):
+  `dedup_dispatch` stays within +-3% (FP4 tactics use it);
+  `rank_dedup="dispatch"` +1..+17% at <= 512 tokens, flash 8192 -13..-17%
+  (EP4); `rank_dedup="both"` up to +34% at <= 512, flash EP4 blockwise 8192
+  -21%, dsv4 slower everywhere.  Both stay opt-in.
+* **Unfolded register placement.**  The whole-warpgroup policy raised the
+  epilogue budget from a block shared by every role; ptxas sizes the code
+  after that merge for the smallest setmaxnreg (48), so the epilogue body
+  spilled (287 STL/LDL, MXFP4 / NVFP4 flash 4-7x slower).  The epilogue
+  raise now sits inside the epilogue branch (as on the fold path).  With
+  the old non-uniform immediates ptxas had dropped every setmaxnreg (all
+  warps at the launch 128), which is why pre-port FP4 did not spill; the
+  "old-layout 2-WG pathology" below is likely the same mechanism and is
+  worth re-measuring.  Kernel repo, `--no_fold_producer_warps`: flash
+  per_tensor 64 810 -> 212 µs, dsv4 blockwise 512 2123 -> 1683 µs.
+* **Lean store server.**  A swap-AB token tile N <= 64 keeps the FC1 store
+  offload with the whole producer group at 104 registers and 176 for math
+  (no spills); FP4 on H200 0.5-2% faster than inline stores and within
+  +-1% of the pre-port kernel.
+
 ## Next levers
 
 1. **Fused staging kernel** — port the SM100 tree's single-launch

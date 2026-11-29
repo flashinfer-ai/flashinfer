@@ -26,6 +26,7 @@ Hopper-specific deltas vs the SM100 MXFP8 frontend:
 from __future__ import annotations
 
 import dataclasses
+import math
 import os
 import warnings
 from dataclasses import dataclass, field
@@ -99,9 +100,12 @@ _FP8_DISPATCH_SCALE_ATOM_K = 128  # Fp8DispatchScaleAtomK = 4 * Fp8E8M0SfVecSize
 _NONSWAP_TILE_M_CHOICES = (64,)
 _NONSWAP_TILE_N_CHOICES = (128, 256)
 _SWAPAB_TILE_M_CHOICES = (128, 256)
-_SWAPAB_TILE_N_CHOICES = (8, 16, 32, 64, 128)
-# Blockwise also takes N72/N80 with M=256: one task for an expert's 65-80 rows.
-_SWAPAB_BLOCKWISE_TILE_N_CHOICES = (8, 16, 32, 64, 72, 80, 128)
+# FP8 swap-AB takes every multiple of eight through 256 (provider
+# SwapABTokenTileNChoices); the shims pad the token / SF pools to the tile.
+_SWAPAB_TILE_N_CHOICES = tuple(range(8, 257, 8))
+# The fused MXFP4 / NVFP4 hybrid (1x64 FC2 activation blocks) keeps the
+# power-of-two tiles plus N72/N80 with M=256.
+_SWAPAB_HYBRID_TILE_N_CHOICES = (8, 16, 32, 64, 72, 80, 128)
 
 # CGA shapes accepted by the drop's _validate_mma_tiler_and_cluster_shape
 # (both geometries).  Cluster K must stay 1; peers only cooperate through
@@ -201,6 +205,27 @@ class MegaMoEHopperFp8Config:
     # receiver dequantizes to fp32 before accumulating).  Quantized formats
     # require grouped_token_back (the encoder lives in the group reduce).
     combine_format: str = "bf16"
+    # Provider rank deduplication: "dispatch" sends each source
+    # token once per expert rank and fans the row out to that rank's
+    # experts; "both" also folds an expert rank's FC2 rows of one token into
+    # one rank partial before the return (top-k weights applied in FC1), and
+    # the source reduces the partials instead of the top-k rows.  Requires
+    # the separate top-k reduction, E4M3 and the single-node path; "both"
+    # needs reuse_dispatch_warps token-back.  rank_return_dtype selects the
+    # partial's wire type; rank_combine_min_copies (3-5) the copy count from
+    # which a rank folds; rank_ragged_stripe_rows (0/1/2/4) the
+    # source-stripe interleave of a rank's rows; whole_token_inference
+    # returns only complete tokens (balanced EP8 inference); the caller sets
+    # balanced_rank_routes when routing is balanced across ranks.
+    rank_dedup: str = "off"
+    rank_return_dtype: str = "bf16"
+    rank_combine_min_copies: int = 3
+    rank_ragged_stripe_rows: int = 0
+    whole_token_inference: bool = False
+    balanced_rank_routes: bool = False
+    # FC1 weight storage (see the backend config): "interleaved" or
+    # "canonical_tma" (online TMA gate/up gather).
+    fc1_weight_layout: str = "interleaved"
     # How many of the 4 dispatch warps do token-comm work at all (1/2/4):
     # prep, barrier, pull, and the reuse token-back.  The physical layout
     # stays at 4 (setmaxnreg is warpgroup-granular); warps beyond this count
@@ -220,6 +245,17 @@ class MegaMoEHopperFp8Config:
     # epi_warps token-back (see tuner.validate_dispatch_pull).
     dispatch_pull_batch: int = 1
     dispatch_pull_rotate: bool = False
+    # Single-warp pull ring (provider ``dispatch_pull_depth``): this many rows
+    # in flight on the one active dispatch warp, retired in order (or in
+    # batches with dispatch_pull_retire_batch); the auxiliary TMA brings each
+    # row's SF and routing weight with it.  Depth > 1 needs deterministic
+    # slots and excludes the multi-row dispatch_pull_batch above.
+    dispatch_pull_depth: int = 1
+    dispatch_pull_aux_tma: bool = True
+    dispatch_pull_retire_batch: bool = False
+    # Fraction of the occupancy-limited cluster count launched (the workload
+    # policy's ``cluster_scale``).  Output-invariant.
+    cluster_scale: float = 1.0
     # FC1 store offload to the empty warp (S2G + fc1_done publish leave the
     # epilogue warps).  Self-gating: active only for non-swap non-ping-pong
     # kernels with register headroom for the store server; elsewhere it
@@ -445,10 +481,9 @@ class MegaMoEHopperFp8Config:
                 f"pingpong={self.pingpong}."
             )
         if self.swap_ab:
+            hybrid = scale_k == 64
             n_choices = (
-                _SWAPAB_BLOCKWISE_TILE_N_CHOICES
-                if self.blockwise
-                else _SWAPAB_TILE_N_CHOICES
+                _SWAPAB_HYBRID_TILE_N_CHOICES if hybrid else _SWAPAB_TILE_N_CHOICES
             )
             if m not in _SWAPAB_TILE_M_CHOICES or n not in n_choices:
                 raise ValueError(
@@ -456,15 +491,10 @@ class MegaMoEHopperFp8Config:
                     f"{_SWAPAB_TILE_M_CHOICES} and N in {n_choices}; "
                     f"got mma_tiler_mnk={self.mma_tiler_mnk}."
                 )
-            if n in (72, 80) and m != 256:
+            if hybrid and n in (72, 80) and m != 256:
                 raise ValueError(
-                    "swap-AB Hopper FP8 token tiles N72/N80 require M=256; "
+                    "swap-AB hybrid FP4 token tiles N72/N80 require M=256; "
                     f"got mma_tiler_mnk={self.mma_tiler_mnk}."
-                )
-            if self.blockwise and n in (72, 80) and self.generate_c:
-                raise ValueError(
-                    "blockwise swap-AB Hopper FP8 token tiles N72/N80 require "
-                    "generate_c=False."
                 )
         else:
             if m not in _NONSWAP_TILE_M_CHOICES or n not in _NONSWAP_TILE_N_CHOICES:
@@ -513,6 +543,70 @@ class MegaMoEHopperFp8Config:
                 raise ValueError(
                     f"epi_flag_batch[{leg}] must be in [1, 32], got {val}."
                 )
+        if self.dispatch_pull_depth not in (1, 2, 4, 8):
+            raise ValueError(
+                f"dispatch_pull_depth must be 1, 2, 4 or 8; got {self.dispatch_pull_depth}."
+            )
+        if self.dispatch_pull_depth > 1 and (
+            not self.deterministic
+            or self.active_dispatch_warps != 1
+            or self.dispatch_pull_batch != 1
+            or self.dispatch_pull_rotate
+            or self.dedup_dispatch
+            or self.grouped_token_back
+            or self.enable_nccl_gin
+        ):
+            raise ValueError(
+                "dispatch_pull_depth > 1 needs deterministic=True, one active "
+                "dispatch warp, no dispatch_pull_batch / dispatch_pull_rotate, "
+                "no dedup_dispatch / grouped_token_back and the single-node path."
+            )
+        if self.dispatch_pull_retire_batch and (
+            self.dispatch_pull_depth == 1 or self.flag_batch != 1
+        ):
+            raise ValueError(
+                "dispatch_pull_retire_batch needs dispatch_pull_depth > 1 and flag_batch=1."
+            )
+        if self.fc1_weight_layout not in ("interleaved", "canonical_tma"):
+            raise ValueError(
+                "fc1_weight_layout must be 'interleaved' or 'canonical_tma'; "
+                f"got {self.fc1_weight_layout!r}."
+            )
+        if self.rank_dedup not in ("off", "dispatch", "both"):
+            raise ValueError(
+                f"rank_dedup must be 'off', 'dispatch' or 'both'; got {self.rank_dedup!r}."
+            )
+        if self.rank_return_dtype not in ("bf16", "fp32"):
+            raise ValueError(
+                f"rank_return_dtype must be 'bf16' or 'fp32'; got {self.rank_return_dtype!r}."
+            )
+        if self.rank_dedup != "off":
+            if (
+                self.in_kernel_fc2_reduce
+                or self.kind != "fp8_e4m3"
+                or self.enable_nccl_gin
+                or self.dedup_dispatch
+                or self.grouped_token_back
+                or self.combine_format != "bf16"
+            ):
+                raise ValueError(
+                    "rank_dedup needs E4M3, the separate top-k reduction, the "
+                    "single-node path, a BF16 combine and no dedup_dispatch / "
+                    "grouped_token_back."
+                )
+            if (
+                self.rank_dedup == "both"
+                and self.resolved_token_back_mode != "reuse_dispatch_warps"
+            ):
+                raise ValueError(
+                    "rank_dedup='both' needs token_back_mode='reuse_dispatch_warps'."
+                )
+        elif self.whole_token_inference:
+            raise ValueError("whole_token_inference needs rank_dedup='both'.")
+        if not 0 < self.cluster_scale <= 1:
+            raise ValueError(
+                f"cluster_scale must be in (0, 1]; got {self.cluster_scale}."
+            )
         validate_dispatch_pull(
             compact_pull_buffer=self.compact_pull_buffer,
             dispatch_pull_batch=self.dispatch_pull_batch,
@@ -786,8 +880,8 @@ class MegaMoEHopperFp8Frontend:
             def thunk() -> None:
                 compiled.run_compiled_program(exe_args)
 
-        thunk.adapted_args = adapted_args
-        thunk.runtime_kwargs = runtime_kwargs
+        thunk.adapted_args = adapted_args  # type: ignore[attr-defined]
+        thunk.runtime_kwargs = runtime_kwargs  # type: ignore[attr-defined]
 
         return thunk
 
@@ -854,10 +948,21 @@ class MegaMoEHopperFp8Frontend:
             c.dedup_dispatch,
             c.grouped_token_back,
             c.combine_format,
+            c.rank_dedup,
+            c.rank_return_dtype,
+            c.rank_combine_min_copies,
+            c.rank_ragged_stripe_rows,
+            c.whole_token_inference,
+            c.balanced_rank_routes,
+            c.fc1_weight_layout,
             c.active_dispatch_warps,
             c.compact_pull_buffer,
             c.dispatch_pull_batch,
             c.dispatch_pull_rotate,
+            c.dispatch_pull_depth,
+            c.dispatch_pull_aux_tma,
+            c.dispatch_pull_retire_batch,
+            c.cluster_scale,
             c.fc1_store_offload,
             c.fc1_early_done_publish,
             c.fold_producer_warps,
@@ -942,12 +1047,12 @@ class MegaMoEHopperFp8Frontend:
         group_hint = c.group_hint if c.group_hint is not None else max_active_clusters
 
         # Keep the dispatch pool and scheduler on the physical token tile: M
-        # for the native layout and N after swapping A/B (driver recipe).
-        token_padding_block = c.mma_tiler_mnk[1] if c.swap_ab else c.mma_tiler_mnk[0]
-        if c.generate_c:
-            # fc1_c consumers (weight-gradient GEMMs) want 128-aligned expert
-            # segments; the drop runner uses the same round-up.
-            token_padding_block = 128
+        # for the native layout and N after swapping A/B (driver recipe).  A
+        # non-power-of-two tile must not write through the end of an expert
+        # segment, and fc1_c consumers (weight-gradient GEMMs) also keep
+        # 128-aligned expert segments.
+        token_tile = c.mma_tiler_mnk[1] if c.swap_ab else c.mma_tiler_mnk[0]
+        token_padding_block = math.lcm(128, token_tile) if c.generate_c else token_tile
 
         kernel_cls = Sm90MegaMoESwapABFp8Kernel if c.swap_ab else Sm90MegaMoEFp8Kernel
         kernel = kernel_cls(
@@ -957,9 +1062,9 @@ class MegaMoEHopperFp8Frontend:
             group_hint=group_hint,
             token_padding_block=token_padding_block,
             # The activation-SF TMA addresses token tile t of an expert as
-            # (expert SF base + t * N) // N: pad each expert to a multiple of
-            # the token tile (128 for every power-of-two tile, as before).
-            sf_padding_block=_round_up(SfPaddingBlock, token_padding_block),
+            # (expert SF base + t * N) // N: keep each expert's SF base on the
+            # token tile and the 128-row scale boundary.
+            sf_padding_block=math.lcm(SfPaddingBlock, token_tile),
             load_balance_mode=c.load_balance_mode,
             static_expert_shape=static_expert_shape,
             force_static_sched=c.force_static_sched,
@@ -985,6 +1090,12 @@ class MegaMoEHopperFp8Frontend:
             dedup_dispatch=c.dedup_dispatch,
             grouped_token_back=c.grouped_token_back,
             combine_format=c.combine_format,
+            rank_dedup=c.rank_dedup,
+            rank_return_dtype=c.rank_return_dtype,
+            balanced_rank_routes=c.balanced_rank_routes,
+            rank_combine_min_copies=c.rank_combine_min_copies,
+            rank_ragged_stripe_rows=c.rank_ragged_stripe_rows,
+            whole_token_inference=c.whole_token_inference,
             active_dispatch_warps=c.active_dispatch_warps,
             compact_pull_buffer=c.compact_pull_buffer,
             fc1_store_offload=c.fc1_store_offload,
@@ -995,9 +1106,13 @@ class MegaMoEHopperFp8Frontend:
             ranks_per_node=c.ranks_per_node,
             enable_nccl_gin=c.enable_nccl_gin,
             deterministic=c.deterministic,
-            dispatch_pull_batch=c.dispatch_pull_batch,
+            dispatch_pull_rows=c.dispatch_pull_batch,
             dispatch_pull_rotate=c.dispatch_pull_rotate,
+            dispatch_pull_depth=c.dispatch_pull_depth,
+            dispatch_pull_aux_tma=c.dispatch_pull_aux_tma,
+            dispatch_pull_batch=c.dispatch_pull_retire_batch,
         )
+        kernel.set_fc1_weight_layout(c.fc1_weight_layout)
 
         return kernel, max_active_clusters
 
@@ -1077,7 +1192,11 @@ class MegaMoEHopperFp8Frontend:
                 device="cuda",
             )
         compile_kwargs = self._build_mega_runtime_kwargs(inputs, mega)
-        compile_kwargs["max_active_clusters"] = max_active_clusters
+        # cluster_scale launches a fraction of the occupancy-limited grid; the
+        # default group_hint above keeps the full count (provider runner).
+        compile_kwargs["max_active_clusters"] = max(
+            1, int(max_active_clusters * self.config.cluster_scale)
+        )
         if c.enable_iket:
             compile_kwargs["options"] = "iket"
 
@@ -1640,6 +1759,13 @@ def resolve_hopper_fp8_mega_moe_config(
     dedup_dispatch: bool = False,
     grouped_token_back: bool = False,
     combine_format: str = "bf16",
+    rank_dedup: str = "off",
+    rank_return_dtype: str = "bf16",
+    rank_combine_min_copies: int = 3,
+    rank_ragged_stripe_rows: int = 0,
+    whole_token_inference: bool = False,
+    balanced_rank_routes: bool = False,
+    fc1_weight_layout: str = "interleaved",
     active_dispatch_warps: int = 1,
     compact_pull_buffer: bool = True,
     dispatch_pull_batch: Optional[int] = None,
@@ -1732,6 +1858,11 @@ def resolve_hopper_fp8_mega_moe_config(
             world_size=world_size,
             num_experts=num_total_experts,
             num_topk=num_topk,
+            hidden=hidden,
+            intermediate=intermediate,
+            generate_c=generate_c,
+            deterministic=deterministic,
+            ranks_per_node=ranks_per_node,
         )
         if isinstance(knobs, dict):
             resolved = dict(knobs)
@@ -1746,6 +1877,9 @@ def resolve_hopper_fp8_mega_moe_config(
                 topk=num_topk,
                 max_tokens=num_max_tokens,
                 gate_up_clamp=clamp,
+                generate_c=generate_c,
+                deterministic=deterministic,
+                ranks_per_node=ranks_per_node,
             )
         # The table row's scheduler companions (group_hint / tail_split_pairs)
         # were tuned together with its geometry: keep them only while the
@@ -1755,6 +1889,15 @@ def resolve_hopper_fp8_mega_moe_config(
             "group_hint": geometry.pop("group_hint"),
             "tail_split_pairs": geometry.pop("tail_split_pairs"),
         }
+        # The workload policy's scheduling companions travel the same way.
+        for name in (
+            "epi_flag_batch",
+            "active_dispatch_warps",
+            "cluster_scale",
+            "dispatch_pull_depth",
+        ):
+            if name in geometry:
+                table_defaults[name] = geometry.pop(name)
         cached_geometry = {k: resolved[k] for k in GEOMETRY_KNOBS if k in resolved}
         if any(geometry[k] != v for k, v in cached_geometry.items()):
             table_defaults = {}
@@ -1797,9 +1940,11 @@ def resolve_hopper_fp8_mega_moe_config(
         tactic_batch = knob_overrides.get("dispatch_pull_batch", 1)
         if tactic_batch > 1 and (
             caller_dispatch_token_back
-            or (dedup_dispatch and "dedup_dispatch" not in knob_overrides)
+            or (dedup_dispatch and "dedup_dispatch" not in resolved)
             or (
-                "active_dispatch_warps" not in knob_overrides
+                # The tactic's own dispatch-warp count (the heuristic's
+                # scheduling companion does not set the tactic's layout).
+                "active_dispatch_warps" not in resolved
                 and tactic_batch * active_dispatch_warps > 4
             )
         ):
@@ -1833,6 +1978,13 @@ def resolve_hopper_fp8_mega_moe_config(
         dedup_dispatch=dedup_dispatch,
         grouped_token_back=grouped_token_back,
         combine_format=combine_format,
+        rank_dedup=rank_dedup,
+        rank_return_dtype=rank_return_dtype,
+        rank_combine_min_copies=rank_combine_min_copies,
+        rank_ragged_stripe_rows=rank_ragged_stripe_rows,
+        whole_token_inference=whole_token_inference,
+        balanced_rank_routes=balanced_rank_routes,
+        fc1_weight_layout=fc1_weight_layout,
         active_dispatch_warps=active_dispatch_warps,
         compact_pull_buffer=compact_pull_buffer,
         dispatch_pull_batch=1,
@@ -1900,6 +2052,13 @@ def get_symm_buffer_for_hopper_fp8_mega_moe(
     dedup_dispatch: bool = False,
     grouped_token_back: bool = False,
     combine_format: str = "bf16",
+    rank_dedup: str = "off",
+    rank_return_dtype: str = "bf16",
+    rank_combine_min_copies: int = 3,
+    rank_ragged_stripe_rows: int = 0,
+    whole_token_inference: bool = False,
+    balanced_rank_routes: bool = False,
+    fc1_weight_layout: str = "interleaved",
     active_dispatch_warps: int = 1,
     compact_pull_buffer: bool = True,
     dispatch_pull_batch: Optional[int] = None,
@@ -1976,6 +2135,13 @@ def get_symm_buffer_for_hopper_fp8_mega_moe(
         dedup_dispatch=dedup_dispatch,
         grouped_token_back=grouped_token_back,
         combine_format=combine_format,
+        rank_dedup=rank_dedup,
+        rank_return_dtype=rank_return_dtype,
+        rank_combine_min_copies=rank_combine_min_copies,
+        rank_ragged_stripe_rows=rank_ragged_stripe_rows,
+        whole_token_inference=whole_token_inference,
+        balanced_rank_routes=balanced_rank_routes,
+        fc1_weight_layout=fc1_weight_layout,
         active_dispatch_warps=active_dispatch_warps,
         compact_pull_buffer=compact_pull_buffer,
         dispatch_pull_batch=dispatch_pull_batch,

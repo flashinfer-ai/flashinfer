@@ -23,7 +23,7 @@ from ..comm.flag_batch import GpuReleaseFlagBatchTracker
 from ..comm.ptx_helpers import red_add_relaxed_sys_v2_bf16x2
 from ..comm.ptx_helpers import red_add_release_gpu_s32
 from ..moe_nvfp4_swapab.fc1_fc2_fuse_sched import BlockPhase
-from ..common.megamoe_constants import Fp8Fc2ActivationScaleK, fp8_fc2_activation_scale_k, Fp8GateUpInterleave, Fp8E4M3RcpLimit
+from ..common.megamoe_constants import Fp8Fc2ActivationScaleK, fp8_fc2_activation_scale_k, Fp8E4M3RcpLimit
 
 from ..common.moe_utils import fmax
 from cutlass.cute.typing import Float32
@@ -41,18 +41,22 @@ from .epilogue_fp8_common import (
 
 Fc1EpilogueStoreTileN = 64
 SwapABTileMChoices = (128, 256)
-# 8 is experimental (wgmma m64n8k32; every n-derived count divides): see TUNING.md.
-SwapABTokenTileNChoices = (8, 16, 32, 64, 128)
-# Packed FP4 (fp8_scale_mode "mxfp4_hybrid") and blockwise FP8 also take
-# N72/N80: one task holds an expert's 65-80 rows where N64 needs a second,
-# nearly empty tile (blockwise N128 spills). Their shims pad the activation-SF
-# pool to a multiple of N, which the SF TMA coordinate
-# (expert SF base + tile * N) // N needs; per-tensor FP8 keeps its list.
+# Dense FP8 WGMMA supports every multiple of eight through 256. Keep a
+# literal tuple so the host sweep can discover choices without importing CUDA.
+# The FP8 shims pad the token and activation-SF pools to a multiple of N, which
+# the SF TMA coordinate (expert SF base + tile * N) // N needs.
+SwapABTokenTileNChoices = (
+    8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128,
+    136, 144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256,
+)
+# Packed FP4 (fp8_scale_mode "mxfp4_hybrid") keeps the N72/N80 extension of the
+# power-of-two list: one task holds an expert's 65-80 rows where N64 needs a
+# second, nearly empty tile.
 SwapABTokenTileNChoicesN72N80 = (8, 16, 32, 64, 72, 80, 128)
 
 
 def swapab_token_tile_n_choices(fp8_scale_mode: str) -> tuple[int, ...]:
-    if fp8_scale_mode in ("mxfp4_hybrid", "blockwise"):
+    if fp8_scale_mode == "mxfp4_hybrid":
         return SwapABTokenTileNChoicesN72N80
     return SwapABTokenTileNChoices
 
@@ -271,6 +275,12 @@ class SwapABFp8GluEpilogue:
         self._raw_cta_tile_m = mma_tiler_mnk[0]
         self._token_tile_n = mma_tiler_mnk[1]
         self._cluster_token_ctas = cluster_shape_mn[1]
+        # N104 inference uses a CTA-uniform empty-chunk path. Valid rows keep
+        # the original SwiGLU, amax, scale and FP8 rounding sequence.
+        self._skip_invalid_fc1_chunks = (
+            fp8_scale_mode == "blockwise" and not generate_c
+            and self._token_tile_n == 104
+        )
         if len(epilogue_warp_ids) % EpiWarpCount != 0:
             raise ValueError(
                 "Swap-AB epilogue warp count must be a multiple of one "
@@ -1336,6 +1346,15 @@ class SwapABFp8GluEpilogue:
             self._blockwise_fc1_group_chunks
         ):
             chunk_has_valid_tokens = cutlass.Boolean(True)
+            if cutlass.const_expr(
+                self._skip_invalid_fc1_chunks and not self._generate_c
+            ):
+                # N104 inference: a chunk without valid rows skips its work and
+                # the amax barrier CTA-uniformly (valid_tokens_in_cta_tile is
+                # the same for every thread of the CTA).
+                chunk_has_valid_tokens = cutlass.Int32(
+                    chunk_idx * self._blockwise_fc1_groups_per_chunk * 8
+                ) < work_tile_info.valid_tokens_in_cta_tile
             if cutlass.const_expr(reuse_accum_temp_scratch):
                 # FC1 has promoted accum_temp and waited for WGMMA completion.
                 # Reuse those now-dead registers instead of extending another
@@ -1433,6 +1452,34 @@ class SwapABFp8GluEpilogue:
                     r_scale=r_scale,
                     sC_stage=sC_stage,
                 )
+            if cutlass.const_expr(
+                self._skip_invalid_fc1_chunks and not self._generate_c
+            ):
+                if cutlass.Int32(
+                    chunk_idx * self._blockwise_fc1_groups_per_chunk * 8
+                ) >= work_tile_info.valid_tokens_in_cta_tile:
+                    # Zero the staged payload of a skipped chunk before the
+                    # unchanged TMA store.
+                    r_zero = cute.make_rmem_tensor((4,), self.acc_dtype)
+                    r_zero.fill(0.0)
+                    lane_mod_zero = tidx % WarpThreadCount % 4
+                    lane_group_zero = tidx % WarpThreadCount // 4
+                    for zero_group in cutlass.range_constexpr(
+                        self._blockwise_fc1_groups_per_chunk
+                    ):
+                        token0_zero = (
+                            cutlass.Int32(
+                                (chunk_idx * self._blockwise_fc1_groups_per_chunk
+                                 + zero_group) * 8
+                            )
+                            + lane_mod_zero * cutlass.Int32(2)
+                        )
+                        self._quantize_store_fc1_pair_swapab(
+                            values=r_zero, sC_stage=sC_stage,
+                            token0=token0_zero, token1=token0_zero + cutlass.Int32(1),
+                            local_warp_idx=local_warp_idx,
+                            lane_group=lane_group_zero,
+                        )
         if _iket_active:
             iket.range_pop()  # swapab_fc1_epi_m{token_tile_n}n64_bw
 
@@ -1554,7 +1601,8 @@ class SwapABFp8GluEpilogue:
             + cutlass.Int32(n_half * self._wg_raw_tile_m)
         )
         use_mega_dest = cutlass.const_expr(
-            token_comm_args is not None and not self._token_back_by_dispatch
+            token_comm_args is not None and (not self._token_back_by_dispatch
+                                             or getattr(token_comm_args, "rank_row_addresses", None) is not None)
         )
         if cutlass.const_expr(use_mega_dest and self._fc2_in_kernel_topk_reduce):
             metadata_u32 = cute.recast_tensor(
@@ -1640,6 +1688,7 @@ class SwapABFp8GluEpilogue:
                 metadata=metadata_u32,
                 peer_rank_ptr_mapper=token_comm_args.peer_rank_ptr_mapper,
                 reduce_topk_in_kernel=False,
+                row_addresses=getattr(token_comm_args, "rank_row_addresses", None),
             )
             # Reuse one destination row across the two M64 fragments.
             peer_row_addr = cutlass.Int64(0)

@@ -397,6 +397,8 @@ def _megakernel_config(
     tail_split_pairs: bool | None = None,
     dispatch_pull_batch: int | None = None,
     dispatch_pull_rotate: bool | None = None,
+    rank_dedup: str = "off",
+    fc1_weight_layout: str = "interleaved",
 ):
     from flashinfer.moe_ep import Sm90_Fp8_Fp8_Bf16_PullCutedsl_MegaMoeConfig
 
@@ -418,8 +420,12 @@ def _megakernel_config(
         fast_math=problem["fast_math"],
         enable_in_kernel_fc2_reduce=in_kernel_fc2_reduce,
         token_back_mode=(
-            "reuse_dispatch_warps" if grouped_token_back else token_back_mode
+            "reuse_dispatch_warps"
+            if grouped_token_back or rank_dedup == "both"
+            else token_back_mode
         ),
+        rank_dedup=rank_dedup,
+        fc1_weight_layout=fc1_weight_layout,
         dedup_dispatch=dedup_dispatch,
         grouped_token_back=grouped_token_back,
         combine_format=combine_format,
@@ -457,6 +463,8 @@ def _run_mega_layer(
     tail_split_pairs: bool | None = None,
     dispatch_pull_batch: int | None = None,
     dispatch_pull_rotate: bool | None = None,
+    rank_dedup: str = "off",
+    fc1_weight_layout: str = "interleaved",
     num_experts: int = 8,
     topk: int = 4,
     hidden: int = 2048,
@@ -512,6 +520,8 @@ def _run_mega_layer(
             tail_split_pairs=tail_split_pairs,
             dispatch_pull_batch=dispatch_pull_batch,
             dispatch_pull_rotate=dispatch_pull_rotate,
+            rank_dedup=rank_dedup,
+            fc1_weight_layout=fc1_weight_layout,
         )
     )
     runtime = bootstrap_moe_ep_runtime(
@@ -635,7 +645,7 @@ def _run_mega_layer(
         assert y_layer.shape == (problem["num_tokens"], problem["hidden"])
         assert y_layer.dtype == torch.bfloat16
         assert torch.isfinite(y_layer).all()
-        if grouped_token_back:
+        if grouped_token_back or rank_dedup == "both":
             _assert_grouped_close(y_layer, y_ref, combine_format=combine_format)
             _assert_grouped_close(y_layer2, y_ref, combine_format=combine_format)
         elif in_kernel_fc2_reduce:
@@ -828,6 +838,55 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_grouped_token_back(
         f"rank {rank}: sm90_fp8_fp8_bf16_pull_cutedsl mega layer "
         f"({fp8_scale_mode}, grouped_token_back, combine={combine_format}, "
         f"dedup={dedup_dispatch}) within tolerance"
+    )
+
+
+@pytest.mark.gpu_4
+@pytest.mark.arch_hopper
+@pytest.mark.parametrize("swap_ab", [False, True])
+@pytest.mark.parametrize("fp8_scale_mode", ["per_tensor", "blockwise"])
+def test_moe_ep_sm90_pull_fp8_mega_layer_canonical_fc1_weights(fp8_scale_mode, swap_ab):
+    """Canonical gate || up FC1 storage with the online TMA gather matches the
+    offline-interleaved reference bit for bit (same bytes, same scales)."""
+    _require_cuda()
+    rank, world_size = _launcher_ranks()
+    if world_size < 4:
+        pytest.skip("needs >=4 ranks")
+    rank = _run_mega_layer(
+        rank,
+        world_size,
+        quantize_input=True,
+        fp8_scale_mode=fp8_scale_mode,
+        swap_ab=swap_ab,
+        fc1_weight_layout="canonical_tma",
+    )
+    print(
+        f"rank {rank}: sm90_fp8_fp8_bf16_pull_cutedsl mega layer "
+        f"({fp8_scale_mode}, swap_ab={swap_ab}, canonical FC1) matches reference"
+    )
+
+
+@pytest.mark.gpu_4
+@pytest.mark.arch_hopper
+@pytest.mark.parametrize("rank_dedup", ["dispatch", "both"])
+@pytest.mark.parametrize("fp8_scale_mode", ["per_tensor", "blockwise"])
+def test_moe_ep_sm90_pull_fp8_mega_layer_rank_dedup(fp8_scale_mode, rank_dedup):
+    """Provider rank dedup: "dispatch" only changes the transport (bit-exact);
+    "both" returns fp32-accumulated rank partials on a BF16 wire."""
+    _require_cuda()
+    rank, world_size = _launcher_ranks()
+    if world_size < 4:
+        pytest.skip("needs >=4 ranks")
+    rank = _run_mega_layer(
+        rank,
+        world_size,
+        quantize_input=True,
+        fp8_scale_mode=fp8_scale_mode,
+        rank_dedup=rank_dedup,
+    )
+    print(
+        f"rank {rank}: sm90_fp8_fp8_bf16_pull_cutedsl mega layer "
+        f"({fp8_scale_mode}, rank_dedup={rank_dedup}) matches reference"
     )
 
 

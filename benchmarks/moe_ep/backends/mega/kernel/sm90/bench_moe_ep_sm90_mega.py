@@ -380,6 +380,20 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "(forces token-back reuse_dispatch_warps)",
     )
     p.add_argument(
+        "--rank-dedup",
+        choices=["off", "dispatch", "both"],
+        default="off",
+        help="FP8 provider rank dedup: 'dispatch' sends each token once per "
+        "expert rank; 'both' also returns one rank partial per token and rank "
+        "(forces token-back reuse_dispatch_warps)",
+    )
+    p.add_argument(
+        "--rank-return-dtype",
+        choices=["bf16", "fp32"],
+        default="bf16",
+        help="wire type of the rank partials under --rank-dedup both",
+    )
+    p.add_argument(
         "--combine-format",
         choices=["bf16", "32e4m3xe8m0", "32e5m2xe8m0"],
         default="bf16",
@@ -1264,7 +1278,7 @@ def _megakernel_config(
         enable_in_kernel_fc2_reduce=False,
         token_back_mode=(
             "reuse_dispatch_warps"
-            if grouped_token_back
+            if grouped_token_back or args.rank_dedup == "both"
             else (
                 token_back_override
                 if args.token_back == "heuristic"
@@ -1275,6 +1289,8 @@ def _megakernel_config(
         dedup_dispatch=args.dedup_dispatch,
         grouped_token_back=grouped_token_back,
         combine_format=combine_format,
+        rank_dedup=args.rank_dedup,
+        rank_return_dtype=args.rank_return_dtype,
         active_dispatch_warps=args.active_dispatch_warps,
         compact_pull_buffer=args.compact_pull_buffer,
         dispatch_pull_batch=args.dispatch_pull_batch,
