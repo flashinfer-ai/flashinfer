@@ -21576,6 +21576,13 @@ V6_FLAG_INITIAL_STATE = 1
 V6_FLAG_FINAL_STATE = 2
 # the split launch takes the cuts of record in every sequence (no near-start rule; see CUT RULES OF A LAUNCH)
 V6_FLAG_RECORD_CUTS = 8
+# a launch's split word -> (split, flags of its prefill launch): bit 0 the split program, bit 1 the cuts of record
+_V6_SPLIT_WORD = (
+    (False, 0),
+    (True, 0),
+    (False, V6_FLAG_RECORD_CUTS),
+    (True, V6_FLAG_RECORD_CUTS),
+)
 # The state forms of the Blackwell body's programs: the state dtype as the records' builds spell it (``state_dtype``;
 # an FP32 record spells none) and whether the program addresses slot pools (``use_state_indices``).
 PREFILL_STATE_DTYPES: dict[torch.dtype, str] = {
@@ -23635,8 +23642,7 @@ def prefill_v6_launch(
                 data, width, flags, H, n, sm, arch, total
             )
         # the split word's bit 1: the prefill launch takes the cuts of record (CUT RULES OF A LAUNCH)
-        kflags = V6_FLAG_RECORD_CUTS if split & 2 else 0
-        split = bool(split & 1)
+        split, kflags = _V6_SPLIT_WORD[split]
         if ones:
             launch = _v6_hybrid_launch(
                 arch,
@@ -23661,12 +23667,8 @@ def prefill_v6_launch(
             data, width, H, n, sm, total, _v6_native_params(arch, H), flags
         )
         cand, split, grid, count, _words = _V6_NATIVE_HEADER.unpack_from(out)
-        candidate, kflags, split, words = (
-            V6_PLAN_CANDIDATES[cand],
-            V6_FLAG_RECORD_CUTS if split & 2 else 0,
-            bool(split & 1),
-            out[4 * V6_NATIVE_HEAD :],
-        )
+        candidate, words = V6_PLAN_CANDIDATES[cand], out[4 * V6_NATIVE_HEAD :]
+        split, kflags = _V6_SPLIT_WORD[split]
     else:
         cu = array.array("q" if width == 8 else "i", data).tolist()
         candidate, plan = _v6_reference(tuple(cu), H, n, sm, arch, total)
@@ -23683,7 +23685,10 @@ def prefill_v6_launch(
             f"no Blackwell prefill program on {arch} with split_items={split}, state_dtype={state_dtype!r} and "
             f"pool={bool(pool)}; the route ships the forms {sorted(v6_state_forms(arch))}"
         )
-    launch = V6Launch(builds[split], candidate, split, grid, count, words, flags=kflags)
+    # every field positional (rows_name, num_rows, rows_at, flags): the uncached call's cheapest form
+    launch = V6Launch(
+        builds[split], candidate, split, grid, count, words, None, 0, 0, kflags
+    )
     _V6_LAUNCHES.put(key, launch, len(words))
     return launch
 
