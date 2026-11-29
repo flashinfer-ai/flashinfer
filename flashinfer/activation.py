@@ -69,12 +69,32 @@ def get_act_and_mul_module(act_func_name: str):
     return SimpleNamespace(**{fname: _act_and_mul})
 
 
-def _check_act_and_mul_input(input: torch.Tensor) -> None:
-    # The kernel picks a vector width that divides hidden_size, so any even
-    # last dimension (2 * hidden_size) is supported; it no longer has to be a
-    # multiple of 16 bytes.
-    if input.shape[-1] % 2 != 0:
+def _has_foldable_rows(tensor: torch.Tensor) -> bool:
+    if tensor.ndim == 0 or tensor.stride(-1) != 1:
+        return False
+    outer_last = tensor.ndim - 2
+    if outer_last <= 0:
+        return True
+    step = tensor.stride(outer_last)
+    if step <= 0:
+        return False
+    expected = step
+    for axis in range(outer_last - 1, -1, -1):
+        expected *= tensor.size(axis + 1)
+        if tensor.size(axis) > 1 and tensor.stride(axis) != expected:
+            return False
+    return True
+
+
+def _prepare_act_and_mul_input(input: torch.Tensor) -> torch.Tensor:
+    # 1-D/2-D row-strided, column-strided, and unaligned offset views with unit
+    # innermost stride run zero-copy in the CUDA kernel; materialize a contiguous
+    # copy only for strided inner dimensions or non-foldable 3-D+ leading layouts.
+    if input.ndim == 0 or input.shape[-1] % 2 != 0:
         raise ValueError("The last dimension must be even (2 * hidden_size).")
+    if input.numel() > 0 and not _has_foldable_rows(input):
+        return input.contiguous()
+    return input
 
 
 def _check_shape(input: torch.Tensor, output: torch.Tensor) -> None:
@@ -85,6 +105,10 @@ def _check_shape(input: torch.Tensor, output: torch.Tensor) -> None:
     assert input.shape[-1] == 2 * output.shape[-1], (
         f"{input.shape[-1]} != {2 * output.shape[-1]}"
     )
+    if output.numel() > 0 and not _has_foldable_rows(output):
+        raise ValueError(
+            "out must have unit innermost stride and foldable leading dimensions."
+        )
 
 
 @flashinfer_api(trace=silu_and_mul_trace)
@@ -114,7 +138,7 @@ def silu_and_mul(
     """
     if enable_pdl is None:
         enable_pdl = device_support_pdl(input.device)
-    _check_act_and_mul_input(input)
+    input = _prepare_act_and_mul_input(input)
     if out is not None:
         _check_shape(input, out)
     else:
@@ -158,7 +182,7 @@ def gelu_tanh_and_mul(
     """
     if enable_pdl is None:
         enable_pdl = device_support_pdl(input.device)
-    _check_act_and_mul_input(input)
+    input = _prepare_act_and_mul_input(input)
     if out is not None:
         _check_shape(input, out)
     else:
@@ -198,7 +222,7 @@ def gelu_and_mul(
     """
     if enable_pdl is None:
         enable_pdl = device_support_pdl(input.device)
-    _check_act_and_mul_input(input)
+    input = _prepare_act_and_mul_input(input)
     if out is not None:
         _check_shape(input, out)
     else:

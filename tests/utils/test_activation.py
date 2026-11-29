@@ -128,5 +128,52 @@ def test_act_and_mul_cuda_graph():
     torch.testing.assert_close(y2, y2_ref, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("act", ["silu", "gelu", "gelu_tanh"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("num_tokens", [4, 512])
+def test_act_and_mul_strided_and_offset_views(act, dtype, num_tokens):
+    """Strided slices and unaligned offset views must match contiguous outputs (#10092)."""
+    fn = getattr(flashinfer.activation, f"{act}_and_mul")
+    tol = 1e-2 if dtype == torch.bfloat16 else 2e-3
+
+    # 1. Column-strided input and output slices (verify padding canary is untouched).
+    in_base = torch.full((num_tokens, 160), 77.0, device="cuda", dtype=dtype)
+    x_col = in_base[:, :128]
+    x_col.copy_(torch.randn(num_tokens, 128, device="cuda", dtype=dtype))
+    out_base = torch.full((num_tokens, 96), 99.0, device="cuda", dtype=dtype)
+    y_col = out_base[:, :64]
+    y_contig = fn(x_col.contiguous())
+    fn(x_col, out=y_col)
+    torch.testing.assert_close(y_col, y_contig, rtol=tol, atol=tol)
+    assert torch.all(out_base[:, 64:] == 99.0)
+
+    # 2. Row-strided input view (base[::2, :]).
+    row_base = torch.randn(2 * num_tokens, 128, device="cuda", dtype=dtype)
+    x_row = row_base[::2, :]
+    torch.testing.assert_close(fn(x_row), fn(x_row.contiguous()), rtol=tol, atol=tol)
+
+    # 3. Non-16-byte-aligned offset views on both input and output (data_ptr % 16 == 2).
+    d = 256
+    offset_base = torch.randn(num_tokens + 2, 2 * d + 6, device="cuda", dtype=dtype)
+    x_off = offset_base[1:-1, 1 : 1 + 2 * d]
+    assert x_off.data_ptr() % 16 != 0
+    out_off_base = torch.full(
+        (num_tokens + 2, d + 6), -55.0, device="cuda", dtype=dtype
+    )
+    y_off = out_off_base[1:-1, 1 : 1 + d]
+    assert y_off.data_ptr() % 16 != 0
+    fn(x_off, out=y_off)
+    torch.testing.assert_close(y_off, fn(x_off.contiguous()), rtol=tol, atol=tol)
+    assert torch.all(out_off_base[0] == -55.0)
+    assert torch.all(out_off_base[-1] == -55.0)
+    assert torch.all(out_off_base[:, 0] == -55.0)
+    assert torch.all(out_off_base[:, 1 + d :] == -55.0)
+
+    # 4. Empty batch is a clean no-op.
+    x_empty = torch.empty((0, 128), device="cuda", dtype=dtype)
+    y_empty = fn(x_empty)
+    assert y_empty.shape == (0, 64) and y_empty.dtype == dtype
+
+
 if __name__ == "__main__":
     test_fused_silu_mul(128, 1, 1, True)

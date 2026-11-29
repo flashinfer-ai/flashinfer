@@ -26,6 +26,9 @@ activation_templ = r"""
 #include <flashinfer/activation.cuh>
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <numeric>
 #include <type_traits>
 #include "tvm_ffi_utils.h"
 
@@ -36,11 +39,37 @@ using namespace flashinfer;
 {{ act_func_def }}
 
 void {{ func_name }}(TensorView out, TensorView input, bool enable_pdl) {
-  int d = input.size(input.ndim() -1) / 2;
-  int64_t num_tokens = input.numel() / input.size(input.ndim() -1);
-  dim3 grid(num_tokens);
+  CHECK_CUDA(input);
+  CHECK_CUDA(out);
+  CHECK_DEVICE(out, input);
+  CHECK_SAME_DTYPE(out, input);
+  TVM_FFI_CHECK(input.ndim() >= 1 && out.ndim() == input.ndim(), ValueError)
+      << "input and out must have matching rank >= 1";
+  const int last_dim = input.ndim() - 1;
+  TVM_FFI_CHECK(input.size(last_dim) % 2 == 0, ValueError)
+      << "The last dimension of input must be even (2 * hidden_size).";
+  const int d = input.size(last_dim) / 2;
+  TVM_FFI_CHECK(out.size(last_dim) == d, ValueError)
+      << "out last dimension must equal input.size(-1) / 2";
+  int64_t num_tokens = 1;
+  for (int i = 0; i < last_dim; ++i) {
+    TVM_FFI_CHECK(out.size(i) == input.size(i), ValueError)
+        << "out.size(" << i << ") and input.size(" << i << ") mismatch";
+    num_tokens *= input.size(i);
+  }
+  TVM_FFI_CHECK(input.stride(-1) == 1, ValueError)
+      << "input must be contiguous along the last dimension";
+  TVM_FFI_CHECK(out.stride(-1) == 1, ValueError)
+      << "out must be contiguous along the last dimension";
+  if (num_tokens == 0 || d == 0) {
+    return;
+  }
+  check_dense_leading_dims(input, 1, "input");
+  check_dense_leading_dims(out, 1, "out");
+  const int64_t in_row_stride = last_dim >= 1 ? input.stride(last_dim - 1) : input.size(0);
+  const int64_t out_row_stride = last_dim >= 1 ? out.stride(last_dim - 1) : out.size(0);
 
-  cudaSetDevice(out.device().device_id);
+  ffi::CUDADeviceGuard device_guard(out.device().device_id);
   int num_sms_attr = 0;
   cudaError_t sm_count_err = cudaDeviceGetAttribute(&num_sms_attr, cudaDevAttrMultiProcessorCount,
                                                     out.device().device_id);
@@ -49,6 +78,11 @@ void {{ func_name }}(TensorView out, TensorView input, bool enable_pdl) {
   const uint32_t num_sms = num_sms_attr;
   const cudaStream_t stream = get_stream(out.device());
   DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP16(input.dtype(), c_type, [&] {
+    const uintptr_t in_addr = reinterpret_cast<uintptr_t>(input.data_ptr());
+    const uintptr_t out_addr = reinterpret_cast<uintptr_t>(out.data_ptr());
+    TVM_FFI_CHECK(in_addr % sizeof(c_type) == 0 && out_addr % sizeof(c_type) == 0, ValueError)
+        << "input and out pointers must be aligned to element size";
+
     cudaLaunchConfig_t config;
     config.gridDim = num_tokens;
     config.dynamicSmemBytes = 0;
@@ -93,7 +127,8 @@ void {{ func_name }}(TensorView out, TensorView input, bool enable_pdl) {
         auto kernel =
             flashinfer::activation::act_and_mul_kernel<c_type, {{ act_func_name }}, vec_size>;
         cudaLaunchKernelEx(&config, kernel, static_cast<c_type*>(out.data_ptr()),
-                           static_cast<c_type*>(input.data_ptr()), d);
+                           static_cast<c_type*>(input.data_ptr()), d, in_row_stride,
+                           out_row_stride);
         return;
       }
       config.gridDim = static_cast<uint32_t>(num_tokens * split);
@@ -102,20 +137,27 @@ void {{ func_name }}(TensorView out, TensorView input, bool enable_pdl) {
                            : flashinfer::activation::act_and_mul_split_kernel<
                                  c_type, {{ act_func_name }}, vec_size, 1>;
       cudaLaunchKernelEx(&config, kernel, static_cast<c_type*>(out.data_ptr()),
-                         static_cast<c_type*>(input.data_ptr()), d, split);
+                         static_cast<c_type*>(input.data_ptr()), d, in_row_stride, out_row_stride,
+                         split);
     };
 
-    // Use the widest vector that divides d. The y half of a row starts d
-    // elements in and the output row token_idx * d elements in, so a vector
-    // width that does not divide d puts those accesses off their natural
-    // alignment (d = 3420 in fp16: byte offset 6840, only 8-byte aligned)
-    // and the 16-byte loads fault. Power-of-two dims keep the full width.
+    // Pick the widest vector width that divides d, the base pointers (in
+    // elements), and the row strides so unaligned offset views and arbitrary
+    // row strides execute safely without faulting on 16-byte vector loads.
     constexpr uint32_t max_vec_size = 16 / sizeof(c_type);
-    if (d % max_vec_size == 0) {
+    uint64_t align_elems = std::gcd<uint64_t>(max_vec_size, static_cast<uint64_t>(d));
+    align_elems = std::gcd<uint64_t>(align_elems, in_addr / sizeof(c_type));
+    align_elems = std::gcd<uint64_t>(align_elems, out_addr / sizeof(c_type));
+    if (num_tokens > 1) {
+      align_elems = std::gcd<uint64_t>(align_elems, static_cast<uint64_t>(std::abs(in_row_stride)));
+      align_elems =
+          std::gcd<uint64_t>(align_elems, static_cast<uint64_t>(std::abs(out_row_stride)));
+    }
+    if (align_elems >= max_vec_size) {
       launch(std::integral_constant<uint32_t, max_vec_size>{});
-    } else if (d % 4 == 0) {
+    } else if (align_elems >= 4) {
       launch(std::integral_constant<uint32_t, 4>{});
-    } else if (d % 2 == 0) {
+    } else if (align_elems >= 2) {
       launch(std::integral_constant<uint32_t, 2>{});
     } else {
       launch(std::integral_constant<uint32_t, 1>{});
