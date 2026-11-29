@@ -165,6 +165,30 @@ def test_public_names():
     assert not hasattr(host, "prepare_stage")
 
 
+_SCALAR_TYPES = {"int64_t": int, "double": float}
+
+
+def _binding_scalars(program) -> dict:
+    """The scalar parameters of ``program``'s ``Run`` and their Python types."""
+    (binding,) = [p for p in program.source_paths() if p.name.endswith("_binding.cu")]
+    (signature,) = re.findall(r"^void Run\((.*)\) \{$", binding.read_text(), re.M)
+    params = [param.strip().rsplit(" ", 1) for param in signature.split(",")]
+    scalars = {
+        name: _SCALAR_TYPES[ctype]
+        for ctype, name in params
+        if ctype not in ("TensorView", "Optional<TensorView>") and name not in GRID_ARGS
+    }
+    assert all(name.startswith("a_") for name in scalars), scalars
+    return {name[2:]: kind for name, kind in scalars.items()}
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("n_tree", host.TREE_SIZES)
+def test_scalar_types_match_the_binding(target, n_tree):
+    for stage, program in host._stage_programs(target, n_tree).items():
+        assert host._SCALARS[stage] == _binding_scalars(program), stage
+
+
 def test_a_mismatched_binding_is_refused():
     program = programs.BUILD
     bad = SimpleNamespace(name=program.name, args=tuple(reversed(program.args)))

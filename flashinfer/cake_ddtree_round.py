@@ -178,12 +178,15 @@ _VIEWS = {
         "conv_state": _U32, "tap_hidden": _U32, "ticket": _U32,
     },
 }  # fmt: skip
-_SCALARS = {
-    "draft": ("C", "vocab", "mask_token", "logit_mult", "logit_softcap"),
-    "build": ("n_tree",),
-    "verify": ("vocab", "C"),
-    "accept": ("C",),
-}
+# The bindings' scalar parameters and the Python type each takes: ``int``
+# for an ``int64_t`` parameter, ``float`` for a ``double`` one (the CPU tests
+# check this table against the generated ``Run`` signatures).
+_SCALARS: dict[str, dict[str, type]] = {
+    "draft": {"C": int, "vocab": int, "mask_token": int, "logit_mult": float, "logit_softcap": float},
+    "build": {"n_tree": int},
+    "verify": {"vocab": int, "C": int},
+    "accept": {"C": int},
+}  # fmt: skip
 
 
 # ---------------------------------------------------------------------------
@@ -612,7 +615,7 @@ class _Launch:
         for name in _PARAMS[stage]:
             value = values[name]
             if name in scalars:
-                args.append(float(value) if name.startswith("logit_") else int(value))
+                args.append(scalars[name](value))
             elif value is None:
                 args.append(None)
             else:
