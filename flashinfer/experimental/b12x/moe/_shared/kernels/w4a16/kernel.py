@@ -497,19 +497,37 @@ _W4A16_REGS_SM121 = {
     (256, 4, 8, 8, False): 255,
     (128, 4, 4, 8, False): 255,
     (128, 4, 8, 4, False): 255,
+    # tile_k = 32 FC2 tiles for intermediate sizes that are 32 mod 64, measured
+    # from the fused kernel (CUPTI, SM120). The 256-thread (32, 512) entries
+    # were measured with the 256-thread FC1 tile that fits each route block.
+    (128, 1, 16, 2, True): 113,
+    (128, 1, 16, 2, False): 128,
+    (128, 2, 16, 2, False): 167,
+    (128, 3, 16, 2, False): 204,
+    (128, 4, 16, 2, False): 236,
+    (256, 1, 32, 2, False): 128,
+    (256, 2, 32, 2, False): 166,
+    (256, 3, 32, 2, False): 202,
+    (256, 4, 32, 2, False): 238,
 }
 # Unmeasured specializations fall back to the packed table (a conservative
 # upper bound).
+# tile_k = 32 FC2 tiles, only considered when K is 32 mod 64 (see
+# _candidate_tile_fits), so shapes with K % 64 == 0 keep their tiles.
+_K32_TILE_CONFIGS = (
+    (32, 512, 256),
+    (32, 256, 128),
+)
 _SMALL_BATCH_TILE_CONFIGS = (
     (128, 128, 256),
     (64, 128, 128),
     (128, 64, 128),
-)
+) + _K32_TILE_CONFIGS
 _LARGE_BATCH_TILE_CONFIGS = (
     (64, 256, 256),
     (64, 128, 128),
     (128, 64, 128),
-)
+) + _K32_TILE_CONFIGS
 
 
 def _covering_count(total: int, quantum: int) -> int:
@@ -851,6 +869,19 @@ def _candidate_tile_fits(
             return False
         if not exact_scale_k or int(tile_k) % scale_group_size != 0:
             return False
+    elif _normalize_scale_format(scale_format) == "e4m3_k16":
+        # Packed E4M3 weights support only an N tail (an FC1 whose N is not a
+        # multiple of 128), covering no more N than 128-alignment would.
+        if (
+            weight_layout != "packed"
+            or not exact_k
+            or not exact_scale_k
+            or int(problem_n) % 64 != 0
+            or int(tile_k) % scale_group_size != 0
+            or _covering_count(int(problem_n), int(tile_n)) * int(tile_n)
+            > _covering_count(int(problem_n), 128) * 128
+        ):
+            return False
     elif (
         _normalize_scale_format(scale_format) != "e8m0_k32"
         or int(problem_n) % 16 != 0
@@ -868,10 +899,20 @@ def _candidate_tile_fits(
         and int(tile_n) == 512
         and int(cta_threads) == 256
     )
+    # Generic tile_k = 32 tiles serve only packed E4M3 weights with K = 32 mod 64
+    # (e.g. an FC2 whose intermediate size is 160), which no tile_k >= 64 tile
+    # divides. Native E8M0 shapes keep their logical K tail.
+    k32_tile = (
+        int(tile_k) == 32
+        and int(problem_k) % 64 != 0
+        and int(problem_k) % 32 == 0
+        and weight_layout == "packed"
+        and _normalize_scale_format(scale_format) == "e4m3_k16"
+    )
     if (
         int(tile_n) < 64
         or int(cta_threads) < 128
-        or (int(tile_k) < 64 and not wide_n_fc2_tile)
+        or (int(tile_k) < 64 and not wide_n_fc2_tile and not k32_tile)
     ):
         return False
     smem_bytes = _shared_memory_footprint(
@@ -1321,11 +1362,21 @@ class W4A16GemmKernel:
         has_k_tile_tail = int(size_k) % int(tile_k) != 0
         has_scale_k_tail = int(size_k) % scale_group_size != 0
         has_logical_tail = has_n_tile_tail or has_k_tile_tail or has_scale_k_tail
+        packed_e4m3_n_tail = (
+            weight_layout == "packed"
+            and scale_format == "e4m3_k16"
+            and has_n_tile_tail
+            and not has_k_tile_tail
+            and not has_scale_k_tail
+            and int(size_n) % 64 == 0
+        )
         if has_logical_tail:
-            if weight_layout != "modelopt" or scale_format != "e8m0_k32":
+            if not packed_e4m3_n_tail and (
+                weight_layout != "modelopt" or scale_format != "e8m0_k32"
+            ):
                 raise ValueError(
                     "W4A16 logical tail tiles are only supported for native "
-                    "E8M0 K/32 weights"
+                    "E8M0 K/32 weights and packed E4M3 N tails"
                 )
             if int(size_n) % 16 != 0:
                 raise ValueError(
@@ -1467,6 +1518,9 @@ class W4A16GemmKernel:
         self.has_k_tile_tail = bool(has_k_tile_tail)
         self.has_scale_k_tail = bool(has_scale_k_tail)
         self.has_logical_tail = bool(has_logical_tail)
+        # Only the last N tile of a packed E4M3 N tail reads past size_n. Its
+        # extra output columns are never stored (_drain_output_smem_tail).
+        self.packed_n_tail = bool(packed_e4m3_n_tail)
         self.scale_size_n = (
             _e8m0_logical_tail_scale_n(self.size_n)
             if self.scale_format_e8m0_k32 and self.has_n_tile_tail
@@ -5458,7 +5512,32 @@ class W4A16GemmKernel:
                 + Int32(i * self.cta_threads)
                 + tid,
             )
-            if cutlass.const_expr(self.weight_layout == "packed"):
+            if cutlass.const_expr(
+                self.weight_layout == "packed" and self.packed_n_tail
+            ):
+                # A packed row holds all N of one K16 block (b_gl_stride int4s).
+                # Only the last N tile can run past it.
+                if output_n_tile < Int32(self.n_tiles - 1):
+                    cp_async4_shared_global(
+                        b_dst,
+                        get_ptr_as_int64(b_i32_flat, b_src_int4 * Int32(4)),
+                    )
+                else:
+                    b_col = Int32(self.b_sh_stride) * output_n_tile
+                    if cutlass.const_expr(self.cta_threads > self.b_sh_stride):
+                        b_col += tid % Int32(self.b_sh_stride)
+                    else:
+                        b_col += tid
+                    if b_col < b_gl_stride:
+                        cp_async4_shared_global(
+                            b_dst,
+                            get_ptr_as_int64(b_i32_flat, b_src_int4 * Int32(4)),
+                        )
+                    else:
+                        st_shared_v4_u32(
+                            b_dst, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        )
+            elif cutlass.const_expr(self.weight_layout == "packed"):
                 cp_async4_shared_global(
                     b_dst,
                     get_ptr_as_int64(b_i32_flat, b_src_int4 * Int32(4)),
@@ -10607,6 +10686,15 @@ def compile_w4a16_fused_moe(
         and scale_format == "e8m0_k32"
         and int(intermediate_size) % 128 != 0
     )
+    # A gated FC1 with intermediate 32 mod 64 has N = 64 mod 128 (e.g. 320),
+    # which only tile_n = 64 divides. An N tail lets it run tile_n = 128 tiles,
+    # since each extra N tile would re-read the expert's input rows.
+    allow_fc1_logical_tail = allow_native_logical_tail or (
+        weight_layout == "packed"
+        and scale_format == "e4m3_k16"
+        and int(fc1_cols) % 128 != 0
+        and int(fc1_cols) % 64 == 0
+    )
     fc1_tile_k, fc1_tile_n, fc1_cta_threads, _ = _select_tile_config(
         problem_m=size_m,
         problem_n=fc1_cols,
@@ -10618,7 +10706,7 @@ def compile_w4a16_fused_moe(
         scale_format=scale_format,
         weight_layout=weight_layout,
         weight_bits=weight_bits,
-        allow_logical_tail=allow_native_logical_tail,
+        allow_logical_tail=allow_fc1_logical_tail,
         small_m_occupancy=small_m_occupancy,
     )
     fc2_tile_k, fc2_tile_n, fc2_cta_threads, _ = _select_tile_config(
@@ -10649,7 +10737,7 @@ def compile_w4a16_fused_moe(
             scale_format=scale_format,
             weight_layout=weight_layout,
             weight_bits=weight_bits,
-            allow_logical_tail=allow_native_logical_tail,
+            allow_logical_tail=allow_fc1_logical_tail,
             small_m_occupancy=small_m_occupancy,
         )
         fc2_tile_k, fc2_tile_n, fc2_cta_threads, _ = _select_tile_config(
@@ -10839,7 +10927,11 @@ def compile_w4a16_fused_moe(
                 scale_format=scale_format,
                 weight_layout=weight_layout,
                 weight_bits=weight_bits,
-                allow_logical_tail=allow_native_logical_tail,
+                allow_logical_tail=(
+                    allow_fc1_logical_tail
+                    if name == "fc1"
+                    else allow_native_logical_tail
+                ),
                 allow_qualified_fc2_tile=name == "fc2",
                 uses_m_block_8=moe_block_size == 8,
                 pipeline_stages=pipeline_stages,

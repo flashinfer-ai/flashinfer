@@ -905,6 +905,35 @@ def _assert_matches_oracle(
     assert metrics.cos >= min_cos, metrics
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("intermediate_size", [160, 224])
+@pytest.mark.parametrize("tokens", [4, 40, 300])
+def test_w4a16_packed_intermediate_32_mod_64_matches_oracle(
+    tokens: int, intermediate_size: int
+) -> None:
+    """Unpadded intermediate sizes that are 32 mod 64 (e.g. 640 at TP4).
+
+    FC2 runs tile_k = 32 tiles, including route blocks of 16+ rows (tokens=40
+    and 300), and FC1 (N = 64 mod 128) runs tile_n = 128 tiles with a partial
+    last N tile.
+    """
+    torch.manual_seed(20261129 + intermediate_size + tokens)
+    experts, hidden, topk = 8, 256, 4
+    raw = _make_weights(
+        experts=experts,
+        hidden_size=hidden,
+        intermediate_size=intermediate_size,
+        activation="silu",
+    )
+    x = (torch.randn(tokens, hidden, device="cuda") * 0.125).to(torch.bfloat16)
+    ids = torch.randint(experts, (tokens, topk), device="cuda", dtype=torch.int32)
+    weights = torch.softmax(torch.randn(tokens, topk, device="cuda"), dim=-1)
+    actual = _run_w4a16(x, *raw, ids, weights, activation="silu")
+    expected = _reference_w4a16(x, *raw, ids, weights, activation="silu")
+    assert torch.isfinite(actual).all() and torch.count_nonzero(actual)
+    _assert_matches_oracle(actual, expected, activation="silu")
+
+
 @pytest.mark.parametrize("scale_format", ["e4m3_k16", "e8m0_k32"])
 @pytest.mark.parametrize("m", [1, 3, 8])
 def test_w4a16_packed_weights_do_not_route_to_small_m_direct(
