@@ -1506,7 +1506,8 @@ def test_the_slow_gate_layout_holds_both_layouts_of_each_long_sequence(
     """A launch in the slow-gate band (cake_jit SLOW-GATE LAYOUT) runs the alt program on a dual table: the plan's
     rows in their CTA order (a long sequence's tagged ALT_FAST), then one ALT_SLOW row per CTA at most; the slow rows
     of each (long sequence, head) cover its chunks once from cut 0; the table ends with the plan guard and the
-    switch need (at least E2_WSW_MIN). Outside the band the launch is the plan's, untagged."""
+    switch need (at least E2_WSW_MIN). Outside the band the launch is the plan's, untagged. A batch of a
+    whole-sequence class (E2_WHOLE) holds both layouts of its multi-token sequence the same way."""
     shift, mask = loader.E2_KIND_SHIFT, (1 << 16) - 1
     seen = 0
     for name, H, lengths in WORKLOADS:
@@ -1526,14 +1527,19 @@ def test_the_slow_gate_layout_holds_both_layouts_of_each_long_sequence(
         assert list(
             w[-1 - (len(w_off) - 4 * off.num_items - off.grid - 1) : -1]
         ) == list(w_off[4 * off.num_items + off.grid + 1 :]), name
-        long = {
-            q
-            for q, x in enumerate(lengths)
-            if loader._V6Batch(
-                tuple(_cu(lengths)), H, N_HH, SMS[arch], arch, sum(lengths)
-            ).chunks[q]
-            > loader.V6_NEAR_START_CHUNKS
-        }
+        bt = loader._V6Batch(
+            tuple(_cu(lengths)), H, N_HH, SMS[arch], arch, sum(lengths)
+        )
+        whole = loader._e2_whole(bt)
+        long = (
+            {
+                q
+                for q in range(len(lengths))
+                if bt.chunks[q] > loader.V6_NEAR_START_CHUNKS
+            }
+            if whole is None
+            else {whole}
+        )
         slow = {}
         for b in range(auto.grid):
             mine = dual[b]
@@ -1564,3 +1570,99 @@ def test_the_slow_gate_layout_holds_both_layouts_of_each_long_sequence(
             ), name
             assert cuts[-1][0] + cuts[-1][1] >= bt.chunks[q], name
     assert seen, "no workload in the slow-gate band"
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("arch", sorted(SMS))
+def test_the_whole_sequence_layout_of_its_classes(arch, monkeypatch):
+    """A split launch of a batch of a whole-sequence class (E2_WHOLE: heads, the length of its one multi-token sequence
+    and its count of 1-token sequences) holds, after the plan's rows, one ALT_SLOW row per head ``(seq, head, 0,
+    chunks)`` on the CTAs of least load of the 1-token rows (then index), its switch need E2_WHOLE_WSW, whole calls
+    and hybrid ones; under "force" the plan's rows of that sequence are dropped and the switch need is 0. A batch just
+    outside a class takes no whole-sequence layout."""
+    shift, mask = loader.E2_KIND_SHIFT, (1 << 16) - 1
+    inside = [
+        (heads, length, d)
+        for heads, length, least, most in loader.E2_WHOLE
+        for d in sorted({least, (least + most) // 2, most})
+    ]
+    outside = [
+        (heads, length, d)
+        for heads, length, least, most in loader.E2_WHOLE
+        for d in (least - 1, most + 1)
+        if d >= 0
+    ] + [(heads + 4, length, least) for heads, length, least, _most in loader.E2_WHOLE]
+    seen = 0
+    for heads, length, d in inside + outside:
+        lengths = [1] * d + [length]
+        cu = _cu(lengths)
+        bt = loader._V6Batch(tuple(cu), heads, N_HH, SMS[arch], arch, cu[-1])
+        q = len(lengths) - 1
+        assert (loader._e2_whole(bt) == q) == ((heads, length, d) in inside)
+        for hybrid in (False, True):
+            off = _e2_launch_h(lengths, heads, arch, "off", hybrid, monkeypatch)
+            if not off.split or off.rows_name is not None:
+                continue
+            auto = _e2_launch_h(lengths, heads, arch, "auto", hybrid, monkeypatch)
+            if (heads, length, d) not in inside:
+                if (
+                    bt.chunks[q] <= loader.V6_NEAR_START_CHUNKS
+                ):  # no long sequence either
+                    assert auto == off, (heads, length, d, hybrid)
+                continue
+            seen += 1
+            force = _e2_launch_h(lengths, heads, arch, "force", hybrid, monkeypatch)
+            plain, w_off = _e2_lists(off)
+            load = [
+                sum(
+                    loader._v6_split_row_cost(
+                        r, bt.chunks[r[0]], bt.lens[r[0]], N_HH, bt.costs
+                    )
+                    for r in x
+                    if r[0] != q
+                )
+                for x in plain
+            ] + [0] * (SMS[arch] - off.grid)
+            ctas = sorted(range(SMS[arch]), key=lambda b: (load[b], b))[:heads]
+            for launch, mode in ((auto, "auto"), (force, "force")):
+                assert launch.candidate == off.candidate + (
+                    "/e2" if mode == "auto" else "/e2f"
+                )
+                assert launch.name == loader.e2_alt_program(arch)
+                dual, w = _e2_lists(launch)
+                assert w[-1] == (loader.E2_WHOLE_WSW if mode == "auto" else 0)
+                slow = {}
+                for b, mine in enumerate(dual):
+                    kept = [
+                        (r[0], r[1] & mask, r[2], r[3])
+                        for r in mine
+                        if r[1] >> shift != loader.E2_KIND_SLOW
+                    ]
+                    want = plain[b] if b < off.grid else []
+                    if mode == "force":
+                        want = [r for r in want if r[0] != q]
+                    assert kept == want, (heads, length, d, b)
+                    for r in mine:
+                        kind = r[1] >> shift
+                        assert kind == (
+                            loader.E2_KIND_SLOW
+                            if r[1] >> shift == loader.E2_KIND_SLOW
+                            else loader.E2_KIND_FAST
+                            if r[0] == q
+                            else loader.E2_KIND_ANY
+                        )
+                        if kind == loader.E2_KIND_SLOW:
+                            slow[r[1] & mask] = (b, r)
+                assert sorted(slow) == list(range(heads))
+                for h, (b, r) in slow.items():
+                    assert b == ctas[h] and r[0] == q and r[2:] == (0, bt.chunks[q])
+    assert seen, "no whole-sequence batch took a split launch"
+
+
+def _e2_launch_h(lengths, H, arch, mode, hybrid, monkeypatch):
+    monkeypatch.setattr(loader, "E2_MODE", mode)
+    loader.clear_plan_caches()
+    cu = _cu(lengths)
+    return loader.prefill_v6_launch(
+        cu, total_tokens=cu[-1], hybrid=hybrid, **_kw(H, arch)
+    )
