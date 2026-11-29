@@ -768,15 +768,13 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_token_back_matches_reference(
 def test_moe_ep_sm90_pull_fp8_mega_layer_dedup_dispatch_matches_reference(
     fp8_scale_mode, swap_ab, token_back_mode, dispatch_pull_rotate
 ):
-    """Wire-level top-k dedup is bit-exact with the reference.
+    """Dispatch-side top-k dedup (rank_dedup="dispatch") is bit-exact.
 
     The 8-expert/4-rank/top-4 problem routes most tokens to both experts of
-    at least one rank, so the duplicate (carrier-table) path is exercised
-    heavily; the payload bytes must match the non-dedup pull exactly.  The
+    at least one rank, so most source tokens fan out to several local expert
+    rows; the payload bytes must match the non-dedup pull exactly.  The
     reuse_dispatch_warps case covers dedup sharing the dispatch warps with
-    the push-back token path.  The rotated pull still walks each warp's rows
-    in increasing order, so a duplicate keeps waiting only on a smaller
-    expert's row.
+    the push-back token path.
     """
     _require_cuda()
     rank, world_size = _launcher_ranks()
@@ -802,24 +800,22 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_dedup_dispatch_matches_reference(
 @pytest.mark.gpu_4
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
-    "fp8_scale_mode,combine_format,dedup_dispatch",
+    "fp8_scale_mode,combine_format",
     [
-        ("per_tensor", "bf16", False),
-        ("per_tensor", "32e4m3xe8m0", False),
-        ("per_tensor", "32e4m3xe8m0", True),
-        ("blockwise", "32e4m3xe8m0", True),
+        ("per_tensor", "bf16"),
+        ("per_tensor", "32e4m3xe8m0"),
+        ("blockwise", "32e4m3xe8m0"),
     ],
 )
 def test_moe_ep_sm90_pull_fp8_mega_layer_grouped_token_back(
-    fp8_scale_mode, combine_format, dedup_dispatch
+    fp8_scale_mode, combine_format
 ):
     """Combine dedup (grouped token-back), bf16 and quantized fp8 wires.
 
     The group pre-reduce is fp32 with weights folded into FC1, so the bf16
     wire differs from the exact reference only by one bf16 rounding of each
     partial sum; the fp8 wire adds one per-32 e8m0+e4m3 quantization and is
-    gated on SNR.  The dedup_dispatch combinations exercise both wire-dedup
-    directions together.
+    gated on SNR.
     """
     _require_cuda()
     rank, world_size = _launcher_ranks()
@@ -830,14 +826,13 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_grouped_token_back(
         world_size,
         quantize_input=True,
         fp8_scale_mode=fp8_scale_mode,
-        dedup_dispatch=dedup_dispatch,
         grouped_token_back=True,
         combine_format=combine_format,
     )
     print(
         f"rank {rank}: sm90_fp8_fp8_bf16_pull_cutedsl mega layer "
-        f"({fp8_scale_mode}, grouped_token_back, combine={combine_format}, "
-        f"dedup={dedup_dispatch}) within tolerance"
+        f"({fp8_scale_mode}, grouped_token_back, combine={combine_format}) "
+        "within tolerance"
     )
 
 
@@ -1266,11 +1261,10 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_swapab_token_tile_8(case):
 @pytest.mark.gpu_4
 @pytest.mark.arch_hopper
 def test_moe_ep_sm90_pull_fp8_mega_layer_dedup_dispatch_multi_waiter():
-    """Dedup with several waiters per carrier and a partial warp lane group.
+    """Dispatch dedup with several local rows per source token.
 
     12 experts / 4 ranks (3 local) / top-6 makes two-or-three routes to one
-    rank common (two duplicates waiting on one carrier) and 6 does not
-    divide 32, exercising the inactive-lane path of the carrier election.
+    rank common and 6 does not divide 32 (a partial warp lane group).
     """
     _require_cuda()
     rank, world_size = _launcher_ranks()
@@ -1288,28 +1282,6 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_dedup_dispatch_multi_waiter():
     print(
         f"rank {rank}: sm90_fp8_fp8_bf16_pull_cutedsl mega layer "
         "(dedup_dispatch, 12 experts top-6 multi-waiter) matches reference"
-    )
-
-
-@pytest.mark.gpu_4
-@pytest.mark.arch_hopper
-def test_moe_ep_sm90_pull_fp8_mega_layer_dedup_dispatch_in_kernel_reduce():
-    """Dedup composed with the REDG in-kernel fc2 reduce path."""
-    _require_cuda()
-    rank, world_size = _launcher_ranks()
-    if world_size < 4:
-        pytest.skip("needs >=4 ranks")
-    rank = _run_mega_layer(
-        rank,
-        world_size,
-        quantize_input=True,
-        fp8_scale_mode="per_tensor",
-        in_kernel_fc2_reduce=True,
-        dedup_dispatch=True,
-    )
-    print(
-        f"rank {rank}: sm90_fp8_fp8_bf16_pull_cutedsl mega layer "
-        "(dedup_dispatch + in_kernel_fc2_reduce) matches reference"
     )
 
 

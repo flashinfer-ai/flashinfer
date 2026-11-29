@@ -193,7 +193,6 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
         deterministic: bool = False,
         # Extra keyword arguments forwarded verbatim to the fused-fc12 base
         # class (used by the backward dGLU wrapper, e.g. ``dfc2_recompute``).
-        dedup_dispatch: bool = False,
         grouped_token_back: bool = False,
         combine_format: str = "bf16",
         dispatch_pull_rows: int = 1,
@@ -349,12 +348,12 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
             self.combine_sf_slot_bytes = 0
         self.enable_nccl_gin = bool(enable_nccl_gin)
         if self.enable_nccl_gin and (
-            dedup_dispatch or grouped_token_back or self.combine_format.is_quantized
+            grouped_token_back or self.combine_format.is_quantized
         ):
             raise ValueError(
                 "the internode (NCCL GIN) path supports the plain bf16 combine "
-                "only: dedup_dispatch, grouped_token_back and quantized "
-                "combine formats are single-node features."
+                "only: grouped_token_back and quantized combine formats are "
+                "single-node features."
             )
         self.ranks_per_node = (
             world_size if ranks_per_node is None else int(ranks_per_node)
@@ -522,7 +521,6 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
                 )
             ),
             flag_batch=flag_batch,
-            dedup_dispatch=dedup_dispatch,
             max_tokens_per_rank=self.max_tokens_per_rank,
             active_dispatch_warps=active_dispatch_warps,
             # Only the active dispatch warps get a pull-buffer slot; the idle
@@ -546,7 +544,6 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
             ret_phases=ret_phases,
             node_dedup=self.gin_node_dedup,
         )
-        self.dedup_dispatch = dedup_dispatch
         if self.enable_nccl_gin:
             # Node-local sources fill the first rows of every expert; their
             # full token blocks are scheduled before any block that needs
@@ -883,19 +880,6 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
                         16,
                     )
                 )
-
-        if self.dedup_dispatch:
-            # (src_rank, src_token) -> carrier pool row rendezvous, one u64
-            # per entry (bit63 valid | sf_row<<31 | data_row).  Lives in the
-            # zeroed counter prefix so kernel_tail resets it per launch.
-            counter_specs.append(
-                _RegionSpec(
-                    "carrier_row_table",
-                    cutlass.Int64,
-                    (self.world_size * self.max_tokens_per_rank,),
-                    16,
-                )
-            )
 
         if self.grouped_token_back:
             # Per-(src_rank, src_token) group size / arrival counters plus the
@@ -1597,13 +1581,6 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
             16,
         )
 
-        if cutlass.const_expr(self.dedup_dispatch):
-            carrier_row_table = self._view_local(
-                local_workspace, "carrier_row_table",
-            )
-        else:
-            carrier_row_table = None
-
         if cutlass.const_expr(self.grouped_token_back):
             group_count = self._view_local(local_workspace, "group_count")
             group_rows = self._view_local(local_workspace, "group_rows")
@@ -1710,7 +1687,6 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
             fc1_input_topk_weights_buffer=l1_topk_weights_buffer,
             fc1_ready_counter=l1_arrival_count,
             token_src_metadata=token_src_metadata,
-            carrier_row_table=carrier_row_table,
             group_count=group_count,
             group_rows=group_rows,
             group_done=group_done,

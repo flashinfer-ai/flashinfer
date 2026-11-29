@@ -58,10 +58,8 @@ _CLUSTER_SHAPES = ((1, 1, 1), (2, 1, 1), (1, 2, 1), (2, 2, 1))
 PERF_KNOBS: Dict[str, Tuple[Any, ...]] = {
     "swap_ab": (False, True),
     "pingpong": (False, True),
-    # Wire-level top-k dedup on dispatch; bit-exact with the non-dedup path
-    # (the duplicate pool rows receive the same payload bytes either way).
-    # COLLECTIVE: changes the route-word wire format -- all EP ranks must
-    # agree (a mixed on/off pair mis-decodes the flag bits).
+    # Dispatch-side top-k dedup (alias of rank_dedup="dispatch"); bit-exact
+    # with the non-dedup path.  COLLECTIVE: all EP ranks must agree.
     "dedup_dispatch": (False, True),
     # How many of the 4 dispatch warps do token-comm work (the rest idle);
     # output-invariant partitioning (rank-local, no wire-format coupling).

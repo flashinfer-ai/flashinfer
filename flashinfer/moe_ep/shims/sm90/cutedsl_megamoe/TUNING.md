@@ -991,11 +991,19 @@ drop-parity bench (compute max-rank µs) plus the kernel repo's
   M128N64 as one FC1 group (native N256 is 3% ahead on H200 but 3-8% behind
   on H100), and wide swap M128N64 rows at mu <= 48 also use one group (dsv4
   +1.6% on H200 with 264).
-* **Rank dedup vs `dedup_dispatch`** (H100, table geometry, ratio to off):
-  `dedup_dispatch` stays within +-3% (FP4 tactics use it);
-  `rank_dedup="dispatch"` +1..+17% at <= 512 tokens, flash 8192 -13..-17%
-  (EP4); `rank_dedup="both"` up to +34% at <= 512, flash EP4 blockwise 8192
-  -21%, dsv4 slower everywhere.  Both stay opt-in.
+* **One dispatch dedup.**  The carrier-table `dedup_dispatch` is removed;
+  `dedup_dispatch=True` is now an alias of the provider's
+  `rank_dedup="dispatch"` for FP8, MXFP4 and NVFP4 (which therefore need
+  E4M3, a BF16 combine, no grouped token-back and the separate top-k
+  reduce).  Before the switch (H100, table geometry, ratio to off): the
+  carrier table stayed within +-3%; `rank_dedup="dispatch"` +1..+17% at
+  <= 512 tokens, flash 8192 -13..-17% (EP4); `rank_dedup="both"` up to +34%
+  at <= 512, flash EP4 blockwise 8192 -21%, dsv4 slower everywhere.  FP4
+  (H200): the default rows that enabled the carrier table (DeepSeek-V4 Pro
+  EP4 64, EP8 512) run as fast or 1.6% faster with dedup off, and provider
+  dedup on every row costs up to +17% at small flash token counts, so the
+  FP4 defaults now leave dedup off.  `grouped_token_back` stays: it also
+  hosts the quantized (fp8 e8m0) combine encoder.
 * **Unfolded register placement.**  The whole-warpgroup policy raised the
   epilogue budget from a block shared by every role; ptxas sizes the code
   after that merge for the smallest setmaxnreg (48), so the epilogue body

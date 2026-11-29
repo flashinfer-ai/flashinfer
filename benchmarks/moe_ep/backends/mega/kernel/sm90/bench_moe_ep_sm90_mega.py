@@ -1335,7 +1335,7 @@ def _runtime_tactic(args: argparse.Namespace, workspace) -> dict[str, object]:
         "dispatch_pull_batch": int(kernel.token_comm.pull_batch),
         "dispatch_pull_rotate": bool(kernel.token_comm.pull_rotate),
         "generate_c": config.generate_c,
-        "dedup_dispatch": bool(kernel.dedup_dispatch),
+        "dedup_dispatch": config.effective_rank_dedup == "dispatch",
         "grouped_token_back": bool(kernel.grouped_token_back),
         "combine_format": str(kernel.combine_format),
         "active_dispatch_warps": int(kernel.token_comm.active_dispatch_warps),

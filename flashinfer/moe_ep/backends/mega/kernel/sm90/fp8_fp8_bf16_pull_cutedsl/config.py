@@ -79,11 +79,9 @@ class Sm90_Fp8_Fp8_Bf16_PullCutedsl_MegaMoeConfig:
     token_back_mode: (
         Literal["epi_warps", "standalone_warps", "reuse_dispatch_warps"] | None
     ) = None
-    # Wire-level top-k dedup on dispatch: a token routed to several experts on
-    # the same remote rank crosses NVLink once; duplicate pool rows are
-    # re-materialized locally from the carrier row (bit-exact either way).
-    # COLLECTIVE: changes the route-word wire format, so it MUST match on
-    # every EP rank (like the geometry knobs).
+    # Dispatch-side top-k dedup: each (source rank, token) crosses NVLink once
+    # and fans out to the local expert rows (bit-exact either way).  Alias of
+    # rank_dedup="dispatch".  COLLECTIVE: MUST match on every EP rank.
     dedup_dispatch: bool = False
     # Combine dedup: fc2 rows of one (src_rank, src_token) group are
     # pre-reduced in fp32 on the expert rank; one row per contributing rank
@@ -98,7 +96,8 @@ class Sm90_Fp8_Fp8_Bf16_PullCutedsl_MegaMoeConfig:
     # Provider rank deduplication: "dispatch" sends each source token once
     # per expert rank; "both" also returns one rank partial per token and
     # rank (needs token_back_mode="reuse_dispatch_warps").  Excludes
-    # dedup_dispatch / grouped_token_back and the in-kernel reduce.
+    # grouped_token_back and the in-kernel reduce; dedup_dispatch=True is
+    # rank_dedup="dispatch".
     # COLLECTIVE.  ``balanced_rank_routes`` declares routing balanced across
     # ranks (whole-token inference relies on it).
     rank_dedup: Literal["off", "dispatch", "both"] = "off"

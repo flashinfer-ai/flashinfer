@@ -568,7 +568,6 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
             combine_format=getattr(getattr(self, "combine_format", None), "name", "bf16"),
             token_back_by_dispatch=self.token_back_by_dispatch,
             fc2_in_kernel_topk_reduce=self.fc2_in_kernel_topk_reduce,
-            dedup_dispatch=getattr(self, "dedup_dispatch", False),
             paired_stores=False if paired_stores is None else paired_stores,
             skip_zero_counts=False if skip_zero_counts is None else skip_zero_counts,
         )

@@ -291,7 +291,6 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
             fc2_in_kernel_topk_reduce=self.fc2_in_kernel_topk_reduce,
             fc1_early_done_publish=self.fc1_early_done_publish,
             fc1_store_offload=self.fc1_store_offload,
-            dedup_dispatch=getattr(self, "dedup_dispatch", False),
             fc2_tail_n8=getattr(self, "_mxfp4_fc2_tail_n8", False),
             fc1_ready_mode=getattr(self, "_mxfp4_fc1_ready_mode", "tile"),
         )

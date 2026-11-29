@@ -78,7 +78,6 @@ _BASE_TACTICS = (
         group_hint=512,
         stages=1,
         load_balance="static",
-        dedup_dispatch=True,
         active_dispatch_warps=2,
         fc1_store_offload=True,
     ),
@@ -214,7 +213,10 @@ _BASE_TACTICS = (
 
 # Indices into _BASE_TACTICS for the token buckets above.
 _DEFAULT_INDICES = {
-    "block_permutation_v1": (13, 14, 11, 0, 1, 15, 8, 6),
+    # Dispatch dedup (rank_dedup="dispatch") measured no faster than off on
+    # the dedup rows (H200, DeepSeek-V4 Pro EP4 64 / EP8 512): the 32 / 512
+    # buckets take their dedup-free twins 13 / 6.
+    "block_permutation_v1": (13, 13, 11, 0, 1, 6, 8, 6),
     "published_exact_balanced_v1": (4, 16, 16, 10, 7, 3, 12, 5),
 }
 
@@ -507,7 +509,7 @@ def hopper_mxfp4_cache_provenance_sha256(
     profile = normalize_hopper_mxfp4_routing_profile(routing_profile)
     candidate_union_sha256 = _base_candidate_union_sha256()
 
-    payload = {
+    payload: dict[str, Any] = {
         "execution_mode": "fused",
         "routing_profile": profile,
         "runtime_candidate_union_sha256": candidate_union_sha256,

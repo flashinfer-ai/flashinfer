@@ -189,10 +189,10 @@ class MegaMoEHopperFp8Config:
     token_back_mode: Optional[
         Literal["epi_warps", "standalone_warps", "reuse_dispatch_warps"]
     ] = None
-    # Wire-level top-k dedup on dispatch: a token routed to several experts
-    # on the same remote rank crosses NVLink once; the duplicate pool rows
-    # are re-materialized locally from the carrier row.  Bit-exact with the
-    # non-dedup path (same payload bytes end up in every pool row).
+    # Dispatch-side top-k dedup: each (source rank, token) crosses NVLink
+    # once and is fanned out to the local expert rows.  Alias of
+    # rank_dedup="dispatch" (one implementation); bit-exact with the
+    # non-dedup path.
     dedup_dispatch: bool = False
     # Combine dedup: all fc2 rows of one (src_rank, src_token) group are
     # pre-reduced in fp32 on the expert rank and ONE row per contributing
@@ -580,19 +580,25 @@ class MegaMoEHopperFp8Config:
             raise ValueError(
                 f"rank_return_dtype must be 'bf16' or 'fp32'; got {self.rank_return_dtype!r}."
             )
-        if self.rank_dedup != "off":
+        if self.dedup_dispatch and self.rank_dedup not in ("off", "dispatch"):
+            raise ValueError(
+                "dedup_dispatch is rank_dedup='dispatch'; it does not combine "
+                f"with rank_dedup={self.rank_dedup!r}."
+            )
+        if self.effective_rank_dedup != "off":
             if (
                 self.in_kernel_fc2_reduce
                 or self.kind != "fp8_e4m3"
                 or self.enable_nccl_gin
-                or self.dedup_dispatch
                 or self.grouped_token_back
                 or self.combine_format != "bf16"
+                or self.resolved_token_back_mode == "standalone_warps"
             ):
                 raise ValueError(
-                    "rank_dedup needs E4M3, the separate top-k reduction, the "
-                    "single-node path, a BF16 combine and no dedup_dispatch / "
-                    "grouped_token_back."
+                    "rank_dedup / dedup_dispatch need E4M3, the separate top-k "
+                    "reduction, the single-node path, a BF16 combine, no "
+                    "grouped_token_back and token-back in the epilogue or "
+                    "dispatch warps."
                 )
             if (
                 self.rank_dedup == "both"
@@ -632,6 +638,13 @@ class MegaMoEHopperFp8Config:
     @property
     def blockwise(self) -> bool:
         return self.fp8_scale_mode == "blockwise"
+
+    @property
+    def effective_rank_dedup(self) -> str:
+        """Kernel rank-dedup mode; ``dedup_dispatch`` is its "dispatch" alias."""
+        if self.dedup_dispatch and self.rank_dedup == "off":
+            return "dispatch"
+        return self.rank_dedup
 
     @property
     def resolved_token_back_mode(self) -> str:
@@ -1087,10 +1100,9 @@ class MegaMoEHopperFp8Frontend:
             epi_flag_batch=c.epi_flag_batch,
             flag_batch=c.flag_batch,
             gate_up_clamp=self._gate_up_clamp,
-            dedup_dispatch=c.dedup_dispatch,
             grouped_token_back=c.grouped_token_back,
             combine_format=c.combine_format,
-            rank_dedup=c.rank_dedup,
+            rank_dedup=c.effective_rank_dedup,
             rank_return_dtype=c.rank_return_dtype,
             balanced_rank_routes=c.balanced_rank_routes,
             rank_combine_min_copies=c.rank_combine_min_copies,

@@ -160,7 +160,6 @@ def resolve_mxfp4_tactic_optimizations(
         fc2_in_kernel_topk_reduce=selected["in_kernel_fc2_reduce"],
         fc1_early_done_publish=folded or selected["fc1_early_done_publish"],
         fc1_store_offload=False if folded else selected["fc1_store_offload"],
-        dedup_dispatch=selected["dedup_dispatch"],
         fc2_tail_n8=selected["fc2_tail_n8"],
         fc1_ready_mode=selected["fc1_ready_mode"],
         local_optimizations=local_optimizations,
@@ -303,16 +302,13 @@ def _k256_fused_defaults() -> dict[int, dict[str, Any]]:
     n16 = dict(load_balance="static", fc1_store_offload=True)
     t8 = _strategy(_tactic((256, 16, 256), group_hint=132, stages=1, **n16))
     t16 = _strategy(_tactic((256, 16, 256), group_hint=512, stages=2))
-    t32 = _strategy(
-        _tactic((256, 16, 256), group_hint=132, stages=1, dedup_dispatch=True, **n16)
-    )
+    t32 = _strategy(_tactic((256, 16, 256), group_hint=132, stages=1, **n16))
     t64 = _strategy(
         _tactic(
             (256, 16, 256),
             group_hint=330,
             stages=1,
             cluster=(1, 1, 1),
-            dedup_dispatch=True,
             fc1_store_offload=True,
         )
     )

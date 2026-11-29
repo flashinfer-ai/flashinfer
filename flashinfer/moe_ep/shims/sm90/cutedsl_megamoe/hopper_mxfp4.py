@@ -265,6 +265,11 @@ class MegaMoEHopperMxfp4Config(MegaMoEHopperFp8Config):
                 f"the production {self._weight_format} BF16-combine profile does not support "
                 "grouped_token_back."
             )
+        if self.effective_rank_dedup not in ("off", "dispatch"):
+            raise ValueError(
+                f"{self._weight_format} supports rank_dedup 'off' or 'dispatch' "
+                f"(dedup_dispatch); got {self.effective_rank_dedup!r}."
+            )
         if self.combine_format != "bf16":
             raise ValueError(
                 f"the production {self._weight_format} profile requires combine_format='bf16'."
@@ -377,7 +382,6 @@ class MegaMoEHopperMxfp4Config(MegaMoEHopperFp8Config):
             fc2_in_kernel_topk_reduce=self.in_kernel_fc2_reduce,
             fc1_early_done_publish=folded or self.fc1_early_done_publish,
             fc1_store_offload=False if folded else self.fc1_store_offload,
-            dedup_dispatch=self.dedup_dispatch,
             fc2_tail_n8=self.fc2_tail_n8,
             fc1_ready_mode=self.fc1_ready_mode,
         )
@@ -475,7 +479,7 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
                 "in_kernel_fc2_reduce": c.in_kernel_fc2_reduce,
                 "group_hint": kernel.group_hint,
                 "num_sched_stages": kernel.num_sched_stages,
-                "dedup_dispatch": bool(kernel.dedup_dispatch),
+                "dedup_dispatch": bool(kernel.rank_dedup),
                 "grouped_token_back": bool(kernel.grouped_token_back),
                 "combine_format": str(kernel.combine_format),
                 "active_dispatch_warps": int(kernel.token_comm.active_dispatch_warps),
@@ -672,8 +676,8 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
             epi_flag_batch=c.epi_flag_batch,
             flag_batch=c.flag_batch,
             gate_up_clamp=self._gate_up_clamp,
-            dedup_dispatch=c.dedup_dispatch,
             grouped_token_back=c.grouped_token_back,
+            rank_dedup=c.effective_rank_dedup,
             combine_format=c.combine_format,
             active_dispatch_warps=c.active_dispatch_warps,
             compact_pull_buffer=c.compact_pull_buffer,
