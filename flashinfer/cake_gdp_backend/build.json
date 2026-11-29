@@ -191,6 +191,27 @@
     },
     {
       "arch": "sm_100a",
+      "closure_sha256": "ddec3f70d52b59edb3726c3ee64dc887884f43f9f43289a7ecf883b613176565",
+      "entry": "run",
+      "gencode": "-gencode=arch=compute_100a,code=sm_100a",
+      "min_cuda": "12.8",
+      "name": "cake_gdp_0b7627d1b3b2bad48c4c_sm_100a",
+      "nvcc_flags": [
+        "--use_fast_math"
+      ],
+      "nvcc_flags_if": [],
+      "path": "aot/cake_gdp_0b7627d1b3b2bad48c4c_sm_100a.so",
+      "sha256": {
+        "csrc/cake_gdp_0b7627d1b3b2bad48c4c_binding.cu": "916637434701877a40702b117574348a8473a99f27944a9006c7e4dec6010459",
+        "csrc/cake_gdp_0b7627d1b3b2bad48c4c_kernel.cu": "879306bf64fb5576fddbb5bd8c43828b1c340821a64e52a6c2b37c33492092f3"
+      },
+      "sources": [
+        "csrc/cake_gdp_0b7627d1b3b2bad48c4c_kernel.cu",
+        "csrc/cake_gdp_0b7627d1b3b2bad48c4c_binding.cu"
+      ]
+    },
+    {
+      "arch": "sm_100a",
       "closure_sha256": "85418244fa7bf1d92b7b23efa138c19118ae21fa64605ff38b57cdb20feb897d",
       "entry": "run",
       "gencode": "-gencode=arch=compute_100a,code=sm_100a",
@@ -4180,6 +4201,27 @@
       "sources": [
         "csrc/cake_gdp_d0e6f84f8cc635c32632_kernel.cu",
         "csrc/cake_gdp_d0e6f84f8cc635c32632_binding.cu"
+      ]
+    },
+    {
+      "arch": "sm_103a",
+      "closure_sha256": "e0dbe347baffd750d8f2ddaad99a4781a17f6a6b6c0ac742f53af4834e950ddf",
+      "entry": "run",
+      "gencode": "-gencode=arch=compute_103a,code=sm_103a",
+      "min_cuda": "12.9",
+      "name": "cake_gdp_d69340d191df1f103985_sm_103a",
+      "nvcc_flags": [
+        "--use_fast_math"
+      ],
+      "nvcc_flags_if": [],
+      "path": "aot/cake_gdp_d69340d191df1f103985_sm_103a.so",
+      "sha256": {
+        "csrc/cake_gdp_d69340d191df1f103985_binding.cu": "c895ee00bdcc718d894a4a3e2bcd0f171b58b6d5d6a287f530eb66591e47e978",
+        "csrc/cake_gdp_d69340d191df1f103985_kernel.cu": "b77c12d272046d07f09e5cf212eb715cff7e5008c412acf4d8266caba2c8a576"
+      },
+      "sources": [
+        "csrc/cake_gdp_d69340d191df1f103985_kernel.cu",
+        "csrc/cake_gdp_d69340d191df1f103985_binding.cu"
       ]
     },
     {
