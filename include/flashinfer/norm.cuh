@@ -61,6 +61,17 @@ struct QuantTypeStaticVals<__nv_fp8_e5m2> {
   static constexpr float MIN_SCALING_FACTOR_RCP = 57344.f * 512.f;
 };
 
+template <typename Elem>
+inline bool is_naturally_aligned(const Elem* ptr) {
+  return reinterpret_cast<uintptr_t>(ptr) % sizeof(Elem) == 0;
+}
+
+template <typename Elem>
+inline uint32_t aligned_vec_size(const Elem* ptr, uint32_t vec_size) {
+  return static_cast<uint32_t>(
+      std::gcd<uintptr_t>(vec_size, reinterpret_cast<uintptr_t>(ptr) / sizeof(Elem)));
+}
+
 template <uint32_t VEC_SIZE, typename T>
 __global__ void RMSNormKernel(T* __restrict__ input, T* __restrict__ weight, T* __restrict__ output,
                               const uint32_t d, const uint32_t stride_input,
@@ -146,7 +157,18 @@ template <typename T>
 cudaError_t RMSNorm(T* input, T* weight, T* output, uint32_t batch_size, uint32_t d,
                     uint32_t stride_input, uint32_t stride_output, float eps = 1e-5,
                     bool enable_pdl = false, cudaStream_t stream = 0) {
-  const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
+  if (!is_naturally_aligned(input) || !is_naturally_aligned(weight) ||
+      !is_naturally_aligned(output)) {
+    return cudaErrorMisalignedAddress;
+  }
+  uint32_t vec_size = std::gcd<uint32_t>(16 / sizeof(T), d);
+  vec_size = aligned_vec_size(input, vec_size);
+  vec_size = aligned_vec_size(weight, vec_size);
+  vec_size = aligned_vec_size(output, vec_size);
+  if (batch_size > 1) {
+    vec_size = std::gcd(vec_size, stride_input);
+    vec_size = std::gcd(vec_size, stride_output);
+  }
 
   const uint32_t block_size = std::min<uint32_t>(1024, d / vec_size);
   const uint32_t num_warps = ceil_div(block_size, 32);
@@ -269,7 +291,18 @@ template <typename T, typename O>
 cudaError_t RMSNormQuant(T* input, T* weight, O* output, uint32_t batch_size, uint32_t d,
                          uint32_t stride_input, uint32_t stride_output, float* scale,
                          float eps = 1e-5, bool enable_pdl = false, cudaStream_t stream = 0) {
-  const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
+  if (!is_naturally_aligned(input) || !is_naturally_aligned(weight) ||
+      !is_naturally_aligned(output) || !is_naturally_aligned(scale)) {
+    return cudaErrorMisalignedAddress;
+  }
+  uint32_t vec_size = std::gcd<uint32_t>(16 / sizeof(T), d);
+  vec_size = aligned_vec_size(input, vec_size);
+  vec_size = aligned_vec_size(weight, vec_size);
+  vec_size = aligned_vec_size(output, vec_size);
+  if (batch_size > 1) {
+    vec_size = std::gcd(vec_size, stride_input);
+    vec_size = std::gcd(vec_size, stride_output);
+  }
 
   const uint32_t block_size = std::min<uint32_t>(1024, d / vec_size);
   const uint32_t num_warps = ceil_div(block_size, 32);
@@ -383,7 +416,22 @@ cudaError_t QKRMSNorm(T* input, T* weight, T* output, uint32_t batch_size, uint3
                       uint32_t d, uint32_t stride_input_n, uint32_t stride_input_h,
                       uint32_t stride_output_n, uint32_t stride_output_h, float eps = 1e-5,
                       bool enable_pdl = false, cudaStream_t stream = 0) {
-  const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
+  if (!is_naturally_aligned(input) || !is_naturally_aligned(weight) ||
+      !is_naturally_aligned(output)) {
+    return cudaErrorMisalignedAddress;
+  }
+  uint32_t vec_size = std::gcd<uint32_t>(16 / sizeof(T), d);
+  vec_size = aligned_vec_size(input, vec_size);
+  vec_size = aligned_vec_size(weight, vec_size);
+  vec_size = aligned_vec_size(output, vec_size);
+  if (batch_size > 1) {
+    vec_size = std::gcd(vec_size, stride_input_n);
+    vec_size = std::gcd(vec_size, stride_output_n);
+  }
+  if (num_heads > 1) {
+    vec_size = std::gcd(vec_size, stride_input_h);
+    vec_size = std::gcd(vec_size, stride_output_h);
+  }
   const uint32_t num_warps = 4;
   const uint32_t smem_size = 0;
 
@@ -523,7 +571,18 @@ template <typename T>
 cudaError_t FusedAddRMSNorm(T* input, T* residual, T* weight, uint32_t batch_size, uint32_t d,
                             uint32_t stride_input, uint32_t stride_residual, float eps = 1e-5,
                             bool enable_pdl = false, cudaStream_t stream = 0) {
-  const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
+  if (!is_naturally_aligned(input) || !is_naturally_aligned(residual) ||
+      !is_naturally_aligned(weight)) {
+    return cudaErrorMisalignedAddress;
+  }
+  uint32_t vec_size = std::gcd<uint32_t>(16 / sizeof(T), d);
+  vec_size = aligned_vec_size(input, vec_size);
+  vec_size = aligned_vec_size(residual, vec_size);
+  vec_size = aligned_vec_size(weight, vec_size);
+  if (batch_size > 1) {
+    vec_size = std::gcd(vec_size, stride_input);
+    vec_size = std::gcd(vec_size, stride_residual);
+  }
 
   const uint32_t block_size = std::min<uint32_t>(1024, d / vec_size);
   const uint32_t num_warps = ceil_div(block_size, 32);
@@ -665,7 +724,21 @@ cudaError_t FusedAddRMSNormQuant(T* input, T* residual, T* weight, O* output, ui
                                  uint32_t d, uint32_t stride_input, uint32_t stride_residual,
                                  uint32_t stride_output, float* scale, float eps = 1e-5,
                                  bool enable_pdl = false, cudaStream_t stream = 0) {
-  const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
+  if (!is_naturally_aligned(input) || !is_naturally_aligned(residual) ||
+      !is_naturally_aligned(weight) || !is_naturally_aligned(output) ||
+      !is_naturally_aligned(scale)) {
+    return cudaErrorMisalignedAddress;
+  }
+  uint32_t vec_size = std::gcd<uint32_t>(16 / sizeof(T), d);
+  vec_size = aligned_vec_size(input, vec_size);
+  vec_size = aligned_vec_size(residual, vec_size);
+  vec_size = aligned_vec_size(weight, vec_size);
+  vec_size = aligned_vec_size(output, vec_size);
+  if (batch_size > 1) {
+    vec_size = std::gcd(vec_size, stride_input);
+    vec_size = std::gcd(vec_size, stride_residual);
+    vec_size = std::gcd(vec_size, stride_output);
+  }
 
   const uint32_t block_size = std::min<uint32_t>(1024, d / vec_size);
   const uint32_t num_warps = ceil_div(block_size, 32);
@@ -812,6 +885,23 @@ cudaError_t FusedAddRMSNormFP8BlockQuant(T* input, T* residual, T* weight, O* ou
   const uint32_t vec_size = (d <= 8192) ? 8 : 16;  // num_threads = d/vec_size <= 1024
   if (d == 0 || d > 16384 || d % (32 * vec_size) != 0)
     return cudaErrorInvalidValue;  // kernel covers the row single-wave with no bounds guard
+  const uint32_t t_align_elems =
+      static_cast<uint32_t>(std::min<size_t>(16, vec_size * sizeof(T)) / sizeof(T));
+  const uint32_t o_align_elems =
+      static_cast<uint32_t>(std::min<size_t>(16, vec_size * sizeof(O)) / sizeof(O));
+  if (!is_naturally_aligned(input) || !is_naturally_aligned(residual) ||
+      !is_naturally_aligned(weight) || !is_naturally_aligned(normed_out) ||
+      !is_naturally_aligned(output) || !is_naturally_aligned(block_scale) ||
+      aligned_vec_size(input, t_align_elems) < t_align_elems ||
+      aligned_vec_size(residual, t_align_elems) < t_align_elems ||
+      aligned_vec_size(weight, t_align_elems) < t_align_elems ||
+      aligned_vec_size(normed_out, t_align_elems) < t_align_elems ||
+      aligned_vec_size(output, o_align_elems) < o_align_elems ||
+      (batch_size > 1 &&
+       (stride_input % t_align_elems != 0 || stride_residual % t_align_elems != 0 ||
+        stride_normed % t_align_elems != 0 || stride_output % o_align_elems != 0))) {
+    return cudaErrorMisalignedAddress;
+  }
   const uint32_t num_threads = d / vec_size;
   const uint32_t num_warps = ceil_div(num_threads, 32);
   dim3 nblks(batch_size);
@@ -842,7 +932,18 @@ template <typename T>
 cudaError_t GemmaRMSNorm(T* input, T* weight, T* output, uint32_t batch_size, uint32_t d,
                          uint32_t stride_input, uint32_t stride_output, float eps = 1e-5,
                          bool enable_pdl = false, cudaStream_t stream = 0) {
-  const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
+  if (!is_naturally_aligned(input) || !is_naturally_aligned(weight) ||
+      !is_naturally_aligned(output)) {
+    return cudaErrorMisalignedAddress;
+  }
+  uint32_t vec_size = std::gcd<uint32_t>(16 / sizeof(T), d);
+  vec_size = aligned_vec_size(input, vec_size);
+  vec_size = aligned_vec_size(weight, vec_size);
+  vec_size = aligned_vec_size(output, vec_size);
+  if (batch_size > 1) {
+    vec_size = std::gcd(vec_size, stride_input);
+    vec_size = std::gcd(vec_size, stride_output);
+  }
 
   const uint32_t block_size = std::min<uint32_t>(1024, d / vec_size);
   const uint32_t num_warps = ceil_div(block_size, 32);
@@ -877,7 +978,18 @@ template <typename T>
 cudaError_t GemmaFusedAddRMSNorm(T* input, T* residual, T* weight, uint32_t batch_size, uint32_t d,
                                  uint32_t stride_input, uint32_t stride_residual, float eps = 1e-5,
                                  bool enable_pdl = false, cudaStream_t stream = 0) {
-  const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
+  if (!is_naturally_aligned(input) || !is_naturally_aligned(residual) ||
+      !is_naturally_aligned(weight)) {
+    return cudaErrorMisalignedAddress;
+  }
+  uint32_t vec_size = std::gcd<uint32_t>(16 / sizeof(T), d);
+  vec_size = aligned_vec_size(input, vec_size);
+  vec_size = aligned_vec_size(residual, vec_size);
+  vec_size = aligned_vec_size(weight, vec_size);
+  if (batch_size > 1) {
+    vec_size = std::gcd(vec_size, stride_input);
+    vec_size = std::gcd(vec_size, stride_residual);
+  }
 
   const uint32_t block_size = std::min<uint32_t>(1024, d / vec_size);
   const uint32_t num_warps = ceil_div(block_size, 32);
@@ -1216,9 +1328,17 @@ cudaError_t LayerNormQuant(T* input, Tw* gemma, Tw* beta, QuantT* out_quant, flo
   block.x = 32 * ((block.x + 31) / 32);
 
   constexpr size_t vec_size = 2;
+  using Tp = typename packed_as<T, vec_size>::type;
+  using Twp = typename packed_as<Tw, vec_size>::type;
+  using QuantTp = typename packed_as<QuantT, vec_size>::type;
   const size_t shmem_size = hidden_dim * sizeof(T);
-  bool const use_vec_type = (hidden_dim % vec_size == 0) &&
-                            (std::is_same<T, half>::value || std::is_same<T, __nv_bfloat16>::value);
+  bool const use_vec_type =
+      (hidden_dim % vec_size == 0) &&
+      (std::is_same<T, half>::value || std::is_same<T, __nv_bfloat16>::value) &&
+      reinterpret_cast<uintptr_t>(input) % alignof(Tp) == 0 &&
+      reinterpret_cast<uintptr_t>(out_quant) % alignof(QuantTp) == 0 &&
+      reinterpret_cast<uintptr_t>(gemma) % alignof(Twp) == 0 &&
+      reinterpret_cast<uintptr_t>(beta) % alignof(Twp) == 0;
 
   // Per-tensor scaling path: the non-quantized output is never written and the
   // fp8 cast saturates, so no extra clamp is needed.
@@ -1230,8 +1350,6 @@ cudaError_t LayerNormQuant(T* input, Tw* gemma, Tw* beta, QuantT* out_quant, flo
   bool use_diff_of_squares = false;
 
   if (use_vec_type) {
-    using Tp = typename packed_as<T, vec_size>::type;
-    using Twp = typename packed_as<Tw, vec_size>::type;
     // QuantT stays scalar here; the kernel re-packs it via
     // packed_as<QuantT, num_elems<Tp>::value> to match the vectorized T.
     dispatch_layernorm_type(

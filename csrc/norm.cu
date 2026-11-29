@@ -26,6 +26,7 @@ void rmsnorm(TensorView output, TensorView input, TensorView weight, double eps,
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(output);
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(weight);
   CHECK_DEVICE(input, weight);
+  CHECK_DEVICE(input, output);
   CHECK_DIM(1, weight);  // weight: (hidden_size)
 
   auto input_ndim = input.ndim();
@@ -85,6 +86,7 @@ void rmsnorm_quant(TensorView output, TensorView input, TensorView weight, Tenso
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(output);
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(weight);
   CHECK_DEVICE(input, weight);
+  CHECK_DEVICE(input, output);
   CHECK_DEVICE(input, scale);
   CHECK_DIM(1, weight);  // weight: (hidden_size)
   TVM_FFI_ICHECK_EQ(scale.numel(), 1);
@@ -257,9 +259,12 @@ void fused_add_rmsnorm_fp8_block_quant(TensorView output, TensorView block_scale
 void gemma_rmsnorm(TensorView output, TensorView input, TensorView weight, double eps,
                    bool enable_pdl) {
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(input);
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(output);
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(weight);
   CHECK_DEVICE(input, weight);
+  CHECK_DEVICE(input, output);
   CHECK_DIM(2, input);   // input: (batch_size, hidden_size)
+  CHECK_DIM(2, output);  // output: (batch_size, hidden_size)
   CHECK_DIM(1, weight);  // weight: (hidden_size)
   TVM_FFI_ICHECK_EQ(input.size(1), weight.size(0));
   unsigned int batch_size = input.size(0);

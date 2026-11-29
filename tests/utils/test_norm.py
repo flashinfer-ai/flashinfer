@@ -1754,6 +1754,325 @@ def test_norm_quant_pdl_waits_for_scale(norm_quant):
     )
 
 
+@pytest.mark.parametrize(
+    "hidden_size,row_padding,input_offset,weight_offset,out_offset,broadcast",
+    [
+        pytest.param(128, 0, 1, 0, 0, False, id="contiguous_unaligned_ptr_mod2"),
+        pytest.param(128, 0, 2, 0, 0, False, id="contiguous_unaligned_ptr_mod4"),
+        pytest.param(128, 0, 4, 0, 0, False, id="contiguous_unaligned_ptr_mod8"),
+        pytest.param(128, 1, 0, 0, 0, False, id="odd_row_stride"),
+        pytest.param(128, 2, 0, 0, 0, False, id="mod4_row_stride"),
+        pytest.param(128, 1, 1, 1, 1, False, id="all_unaligned_and_odd_stride"),
+        pytest.param(128, 0, 1, 0, 0, True, id="broadcast_unaligned"),
+        pytest.param(129, 0, 1, 1, 1, False, id="odd_hidden_unaligned"),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_rmsnorm_cuda_unaligned_and_strided(
+    hidden_size,
+    row_padding,
+    input_offset,
+    weight_offset,
+    out_offset,
+    broadcast,
+    dtype,
+    monkeypatch,
+):
+    """Regression test for #10107: CUDA JIT rmsnorm / gemma_rmsnorm on unaligned views."""
+    monkeypatch.setattr(flashinfer.norm, "_USE_CUDA_NORM", True)
+    torch.manual_seed(0)
+    batch_size, eps = 4, 1e-6
+    tol = 1e-3 if dtype == torch.float16 else 1e-2
+
+    if row_padding == 0 and not broadcast:
+        # Match the exact #10107 reproducer: contiguous view with data_ptr() % 16 != 0.
+        x_base = torch.randn(
+            batch_size * hidden_size + input_offset, device="cuda", dtype=dtype
+        )
+        x = x_base[input_offset:].view(batch_size, hidden_size)
+        assert x.is_contiguous()
+    else:
+        x_base = torch.randn(
+            batch_size,
+            hidden_size + row_padding + input_offset,
+            device="cuda",
+            dtype=dtype,
+        )
+        rows = x_base[:, input_offset : input_offset + hidden_size]
+        x = rows[:1].expand(batch_size, -1) if broadcast else rows
+
+    w_base = torch.randn(hidden_size + weight_offset, device="cuda", dtype=dtype)
+    w = w_base[weight_offset:]
+
+    out_base = torch.full(
+        (batch_size, hidden_size + row_padding + out_offset),
+        -19.0,
+        device="cuda",
+        dtype=dtype,
+    )
+    out = out_base[:, out_offset : out_offset + hidden_size]
+
+    # 2D rmsnorm (allocated output + caller-supplied unaligned output)
+    y_alloc = flashinfer.norm.rmsnorm(x, w, eps=eps, enable_pdl=False)
+    flashinfer.norm.rmsnorm(x, w, eps=eps, out=out, enable_pdl=False)
+    torch.cuda.synchronize()
+    y_ref = llama_rms_norm(x, w, eps=eps)
+    torch.testing.assert_close(y_alloc, y_ref, rtol=tol, atol=tol)
+    torch.testing.assert_close(out, y_ref, rtol=tol, atol=tol)
+    if out_offset > 0:
+        assert (out_base[:, :out_offset] == -19.0).all()
+    if row_padding > 0:
+        assert (out_base[:, out_offset + hidden_size :] == -19.0).all()
+
+    # 2D gemma_rmsnorm
+    out_gemma = out_base.clone()[:, out_offset : out_offset + hidden_size]
+    y_gemma_alloc = flashinfer.norm.gemma_rmsnorm(x, w, eps=eps, enable_pdl=False)
+    flashinfer.norm.gemma_rmsnorm(x, w, eps=eps, out=out_gemma, enable_pdl=False)
+    torch.cuda.synchronize()
+    y_gemma_ref = gemma_rms_norm(x, w, eps=eps)
+    torch.testing.assert_close(y_gemma_alloc, y_gemma_ref, rtol=tol, atol=tol)
+    torch.testing.assert_close(out_gemma, y_gemma_ref, rtol=tol, atol=tol)
+
+
+@pytest.mark.parametrize(
+    "head_padding,input_offset,weight_offset,out_offset",
+    [
+        pytest.param(0, 1, 0, 0, id="contiguous_unaligned_ptr_mod2"),
+        pytest.param(0, 2, 0, 0, id="contiguous_unaligned_ptr_mod4"),
+        pytest.param(1, 0, 0, 0, id="odd_head_stride"),
+        pytest.param(1, 1, 1, 1, id="all_unaligned_and_odd_head_stride"),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_qk_rmsnorm_cuda_unaligned_and_strided(
+    head_padding, input_offset, weight_offset, out_offset, dtype, monkeypatch
+):
+    """Regression test for #10107: 3D QKRMSNorm on unaligned pointers and head strides."""
+    monkeypatch.setattr(flashinfer.norm, "_USE_CUDA_NORM", True)
+    torch.manual_seed(0)
+    batch_size, num_heads, head_dim, eps = 3, 4, 128, 1e-6
+    tol = 1e-3 if dtype == torch.float16 else 1e-2
+
+    if head_padding == 0:
+        x_base = torch.randn(
+            batch_size * num_heads * head_dim + input_offset,
+            device="cuda",
+            dtype=dtype,
+        )
+        x = x_base[input_offset:].view(batch_size, num_heads, head_dim)
+        assert x.is_contiguous()
+    else:
+        x_base = torch.randn(
+            batch_size,
+            num_heads,
+            head_dim + head_padding + input_offset,
+            device="cuda",
+            dtype=dtype,
+        )
+        x = x_base[:, :, input_offset : input_offset + head_dim]
+
+    w = torch.randn(head_dim + weight_offset, device="cuda", dtype=dtype)[
+        weight_offset:
+    ]
+    out_base = torch.empty(
+        batch_size,
+        num_heads,
+        head_dim + head_padding + out_offset,
+        device="cuda",
+        dtype=dtype,
+    )
+    out = out_base[:, :, out_offset : out_offset + head_dim]
+
+    flashinfer.norm.rmsnorm(x, w, eps=eps, out=out, enable_pdl=False)
+    torch.cuda.synchronize()
+    y_ref = llama_rms_norm(x, w, eps=eps)
+    torch.testing.assert_close(out, y_ref, rtol=tol, atol=tol)
+
+
+@pytest.mark.parametrize(
+    "hidden_size,row_padding,x_offset,res_offset,weight_offset",
+    [
+        pytest.param(128, 0, 1, 1, 0, id="contiguous_unaligned_ptr_mod2"),
+        pytest.param(128, 0, 2, 4, 0, id="contiguous_mixed_offsets"),
+        pytest.param(128, 1, 0, 0, 0, id="odd_row_stride"),
+        pytest.param(128, 1, 1, 2, 1, id="all_unaligned_and_odd_stride"),
+        pytest.param(129, 0, 1, 1, 1, id="odd_hidden_unaligned"),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("gemma", [False, True])
+def test_fused_add_rmsnorm_cuda_unaligned_and_strided(
+    hidden_size,
+    row_padding,
+    x_offset,
+    res_offset,
+    weight_offset,
+    dtype,
+    gemma,
+    monkeypatch,
+):
+    """Regression test for #10107: CUDA JIT fused_add_rmsnorm / gemma_fused_add_rmsnorm."""
+    monkeypatch.setattr(flashinfer.norm, "_USE_CUDA_NORM", True)
+    torch.manual_seed(0)
+    batch_size, eps = 4, 1e-6
+    tol = 1e-3 if dtype == torch.float16 else 1e-2
+
+    if row_padding == 0:
+        bx = torch.randn(
+            batch_size * hidden_size + x_offset, device="cuda", dtype=dtype
+        )
+        br = torch.randn(
+            batch_size * hidden_size + res_offset, device="cuda", dtype=dtype
+        )
+        x = bx[x_offset:].view(batch_size, hidden_size)
+        residual = br[res_offset:].view(batch_size, hidden_size)
+        assert x.is_contiguous() and residual.is_contiguous()
+    else:
+        bx = torch.randn(
+            batch_size,
+            hidden_size + row_padding + x_offset,
+            device="cuda",
+            dtype=dtype,
+        )
+        br = torch.randn(
+            batch_size,
+            hidden_size + row_padding + res_offset,
+            device="cuda",
+            dtype=dtype,
+        )
+        x = bx[:, x_offset : x_offset + hidden_size]
+        residual = br[:, res_offset : res_offset + hidden_size]
+
+    w = torch.randn(hidden_size + weight_offset, device="cuda", dtype=dtype)[
+        weight_offset:
+    ]
+    ref_fn = gemma_fused_add_rms_norm if gemma else fused_add_rms_norm
+    x_ref, res_ref = ref_fn(x.clone(), residual.clone(), w, eps)
+
+    if gemma:
+        flashinfer.norm.gemma_fused_add_rmsnorm(x, residual, w, eps, enable_pdl=False)
+    else:
+        flashinfer.norm.fused_add_rmsnorm(x, residual, w, eps, enable_pdl=False)
+    torch.cuda.synchronize()
+
+    torch.testing.assert_close(x, x_ref, rtol=tol, atol=tol)
+    torch.testing.assert_close(residual, res_ref, rtol=tol, atol=tol)
+
+
+@pytest.mark.parametrize("quant_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+@pytest.mark.parametrize(
+    "row_padding,in_offset,weight_offset,out_offset",
+    [
+        pytest.param(0, 1, 0, 1, id="contiguous_unaligned"),
+        pytest.param(1, 1, 1, 1, id="odd_stride_and_unaligned"),
+    ],
+)
+def test_norm_quant_cuda_unaligned_and_strided(
+    quant_dtype, row_padding, in_offset, weight_offset, out_offset, monkeypatch
+):
+    """Regression test for #10107: CUDA JIT rmsnorm_quant / fused_add_rmsnorm_quant / layernorm_quant."""
+    monkeypatch.setattr(flashinfer.norm, "_USE_CUDA_NORM", True)
+    torch.manual_seed(0)
+    batch_size, hidden_size, eps, quant_scale = 4, 128, 1e-6, 1.0
+    dtype = torch.bfloat16
+    scale = torch.tensor([quant_scale], dtype=torch.float32, device="cuda")
+
+    if row_padding == 0:
+        bx = torch.randn(
+            batch_size * hidden_size + in_offset, device="cuda", dtype=dtype
+        )
+        br = torch.randn(
+            batch_size * hidden_size + in_offset, device="cuda", dtype=dtype
+        )
+        bo = torch.empty(
+            batch_size * hidden_size + out_offset,
+            device="cuda",
+            dtype=torch.uint8,
+        ).view(quant_dtype)
+        x = bx[in_offset:].view(batch_size, hidden_size)
+        residual = br[in_offset:].view(batch_size, hidden_size)
+        out = bo[out_offset:].view(batch_size, hidden_size)
+    else:
+        bx = torch.randn(
+            batch_size,
+            hidden_size + row_padding + in_offset,
+            device="cuda",
+            dtype=dtype,
+        )
+        br = torch.randn(
+            batch_size,
+            hidden_size + row_padding + in_offset,
+            device="cuda",
+            dtype=dtype,
+        )
+        bo = torch.empty(
+            batch_size,
+            hidden_size + row_padding + out_offset,
+            device="cuda",
+            dtype=torch.uint8,
+        ).view(quant_dtype)
+        x = bx[:, in_offset : in_offset + hidden_size]
+        residual = br[:, in_offset : in_offset + hidden_size]
+        out = bo[:, out_offset : out_offset + hidden_size]
+
+    w = torch.randn(hidden_size + weight_offset, device="cuda", dtype=dtype)[
+        weight_offset:
+    ]
+
+    # rmsnorm_quant
+    y_ref = llama_rms_norm_quant(x.clone(), w, quant_scale, quant_dtype, eps=eps)
+    flashinfer.norm.rmsnorm_quant(out, x, w, scale, eps=eps, enable_pdl=False)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out.float(), y_ref.float(), rtol=1, atol=1)
+
+    # fused_add_rmsnorm_quant
+    yf_ref, rf_ref = fused_add_rms_norm_quant(
+        x.clone(), residual.clone(), w, quant_scale, quant_dtype, eps
+    )
+    flashinfer.norm.fused_add_rmsnorm_quant(
+        out, x.clone(), residual, w, scale, eps=eps, enable_pdl=False
+    )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out.float(), yf_ref.float(), rtol=1, atol=1)
+    torch.testing.assert_close(residual, rf_ref, rtol=1e-2, atol=1e-2)
+
+    # layernorm_quant requires contiguous input/output, so test contiguous unaligned views.
+    if row_padding == 0:
+        gamma = torch.randn(
+            hidden_size + weight_offset, device="cuda", dtype=torch.float32
+        )[weight_offset:]
+        beta = torch.randn(
+            hidden_size + weight_offset, device="cuda", dtype=torch.float32
+        )[weight_offset:]
+        ln_ref = layer_norm_quant(
+            x.clone(), gamma, beta, scale, quant_dtype, eps=eps, round_to_input=True
+        )
+        flashinfer.norm.layernorm_quant(out, x, gamma, beta, scale, eps=eps)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out.float(), ln_ref.float(), rtol=1, atol=1)
+
+
+def test_fused_add_rmsnorm_fp8_block_quant_rejects_unaligned():
+    """Single-wave block-quant RMSNorm synchronously rejects unaligned pointers."""
+    batch_size, hidden_size = 4, 256
+    bx = torch.randn(batch_size * hidden_size + 1, dtype=torch.bfloat16, device="cuda")
+    x = bx[1:].view(batch_size, hidden_size)
+    residual = torch.randn_like(x)
+    weight = torch.randn(hidden_size, dtype=torch.bfloat16, device="cuda")
+    m_pad = (batch_size + 3) & ~3
+    out = torch.empty(batch_size, hidden_size, dtype=torch.float8_e4m3fn, device="cuda")
+    block_scale = torch.empty(
+        hidden_size // 128, m_pad, dtype=torch.float32, device="cuda"
+    )
+    normed_out = torch.empty_like(x)
+    with pytest.raises(RuntimeError, match="misaligned address"):
+        flashinfer.norm.fused_add_rmsnorm_fp8_block_quant(
+            out, block_scale, normed_out, x, residual, weight, 1e-6, enable_pdl=False
+        )
+    # Synchronous host check must leave CUDA context healthy.
+    torch.cuda.synchronize()
+
+
 if __name__ == "__main__":
     # test_norm(1, 1024, torch.float16, False, True, True)
     test_norm(19, 1024, torch.float16, False, True, False)
