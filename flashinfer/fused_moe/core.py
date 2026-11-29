@@ -3726,6 +3726,8 @@ def _build_trtllm_moe_namespace(module):
         # output format. Generic block-scale DA also needs precomputed routing, excludes fused
         # shared experts, and retains LoRA on the ordinary body-specific multi-output ABI.
         # TODO(da-moe): Prepare graph-stable LoRA auxiliary outputs before admitting this ABI.
+        # The DA metadata kernels count every row, so a device token count keeps the call on the
+        # ordinary path, whose routing, activation and finalize honour it.
         da_eligible = (
             routing_mode
             in (
@@ -3736,6 +3738,7 @@ def _build_trtllm_moe_namespace(module):
             and do_finalize
             and gemm1_lora_delta is None
             and _nfse == 0
+            and num_active_tokens is None
             and 0 < num_experts <= DA_MAX_EXPERTS
         )
         if not da_eligible:
@@ -6973,7 +6976,8 @@ def trtllm_fp8_block_scale_moe(
         finalize runs a persistent grid sized by the SM count. Use it when a CUDA graph is
         captured over a fixed-size buffer whose live prefix changes from step to step.
         ``None`` treats every row as live. Pass a ``float32`` ``output`` to have the
-        finalize write fp32 directly.
+        finalize write fp32 directly. A bounded call takes the ordinary path: the
+        distribution-aware mode counts every row and stays off.
 
     Returns
     -------
@@ -7285,7 +7289,8 @@ def trtllm_fp8_block_scale_routed_moe(
         finalize runs a persistent grid sized by the SM count. Use it when a CUDA graph is
         captured over a fixed-size buffer whose live prefix changes from step to step.
         ``None`` treats every row as live. Pass a ``float32`` ``output`` to have the
-        finalize write fp32 directly.
+        finalize write fp32 directly. A bounded call takes the ordinary path: the
+        distribution-aware mode counts every row and stays off.
 
     Returns
     -------
