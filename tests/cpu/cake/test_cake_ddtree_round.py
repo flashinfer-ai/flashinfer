@@ -338,6 +338,28 @@ def test_prepare_rejects_before_any_launch(monkeypatch):
         host.prepare(draft, base, books, state, ws, **kwargs)
 
 
+def test_check_requires_16_byte_aligned_tensors():
+    """The device pass of ``_check`` refuses a contiguous view whose address
+    is not 16-byte aligned (the kernels load the tensors in 16-byte vectors),
+    the scalars included; aligned views at a nonzero offset pass."""
+    spec = {"w": ((4, 8), torch.float16), "n": ((1,), torch.int32)}
+    f16 = torch.zeros((64,), dtype=torch.float16)
+    i32 = torch.zeros((8,), dtype=torch.int32)
+    assert f16.data_ptr() % 16 == 0 and i32.data_ptr() % 16 == 0
+    cpu = torch.device("cpu")
+    aligned = {"w": f16[8:40].view(4, 8), "n": i32[4:5]}
+    for where in (None, cpu):
+        host._check(aligned, spec, "draft", where)
+    for name, bad in (("w", f16[1:33].view(4, 8)), ("n", i32[1:2])):
+        tensors = dict(aligned, **{name: bad})
+        assert bad.is_contiguous()
+        host._check(tensors, spec, "draft", None)
+        with pytest.raises(
+            ValueError, match=re.escape(f"draft[{name!r}] must be 16-byte aligned")
+        ):
+            host._check(tensors, spec, "draft", cpu)
+
+
 def test_stage_launches_leave_the_draft_barrier_words_zero(monkeypatch):
     """The barrier words at each stage launch, with stand-in launches that add
     one arrival per CTA to their stage's words as the kernels do (the kernels

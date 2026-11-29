@@ -41,12 +41,13 @@ kernels wait for the previous grid before they read a buffer.  The grids spin
 on each other: the caller runs no other persistent or co-resident work on the
 device during a round.
 
-:func:`prepare` checks the caller's tensors (shape, dtype, device, contiguity:
-host-known metadata only) and binds every launch once; :meth:`DDTreeRound.run`
-issues the four launches and reads no tensor.  The workspaces
-(:func:`workspace_spec`) are caller-owned: zero at the first launch, they
-reset themselves, and one workspace serves one stream.  A captured CUDA graph
-replays the tensors bound at capture; binding new buffers needs a new capture.
+:func:`prepare` checks the caller's tensors (shape, dtype, device, contiguity,
+a 16-byte aligned address: host-known metadata only) and binds every launch
+once; :meth:`DDTreeRound.run` issues the four launches and reads no tensor.
+The workspaces (:func:`workspace_spec`) are caller-owned: zero at the first
+launch, they reset themselves, and one workspace serves one stream.  A
+captured CUDA graph replays the tensors bound at capture; binding new buffers
+needs a new capture.
 
 Preconditions the kernels read from device memory and the host does not
 check: ``1 <= accepted_count``, ``base_len + 8 <= capacity`` (a key past the
@@ -574,8 +575,9 @@ def allocate_workspace(
 def _check(
     tensors: Mapping[str, Any], spec: Spec, what: str, device: Optional[torch.device]
 ) -> None:
-    """Without ``device``: presence, type, shape and dtype; with it: device
-    and contiguity (``prepare`` checks every group's shapes first)."""
+    """Without ``device``: presence, type, shape and dtype; with it: device,
+    contiguity and a 16-byte aligned address, as the kernels load the tensors
+    in 16-byte vectors (``prepare`` checks every group's shapes first)."""
     missing = [name for name in spec if name not in tensors]
     if missing:
         raise ValueError(f"cake_ddtree_round: {what} lacks {missing}")
@@ -594,6 +596,10 @@ def _check(
             )
         elif not t.is_contiguous():
             raise ValueError(f"cake_ddtree_round: {what}[{name!r}] must be contiguous")
+        elif t.data_ptr() % 16:
+            raise ValueError(
+                f"cake_ddtree_round: {what}[{name!r}] must be 16-byte aligned"
+            )
 
 
 class _Launch:
@@ -741,8 +747,10 @@ def prepare(
     draft's top-16 and the verify's argmax rank every lm_head row, so every
     row is a token id the round may emit; ``mask_token`` the draft block's
     mask id; ``logit_mult`` and ``logit_softcap`` the draft head's logit transform
-    (``softcap * tanh(mult * logit / softcap)`` when ``softcap > 0``).  The
-    state, the workspace and the outputs are updated in place by every run."""
+    (``softcap * tanh(mult * logit / softcap)`` when ``softcap > 0``).  Every
+    tensor is contiguous, on the round's device and 16-byte aligned (the
+    kernels load the tensors in 16-byte vectors).  The state, the workspace
+    and the outputs are updated in place by every run."""
     device = state["kv_cache"].device
     index = _index(device)
     device = torch.device("cuda", index)

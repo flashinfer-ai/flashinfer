@@ -516,5 +516,10 @@ def test_prepare_refuses_bad_tensors(model):
             ws,
             **kw,
         )
+    norm = base["final_norm"]
+    shifted = torch.empty((norm.numel() + 8,), dtype=norm.dtype, device=dev)[1:]
+    shifted = shifted[: norm.numel()].view(norm.shape).copy_(norm)
+    with pytest.raises(ValueError, match="must be 16-byte aligned"):
+        host.prepare(draft, dict(base, final_norm=shifted), codebooks, state, ws, **kw)
     with pytest.raises(ValueError, match="n_tree"):
         host.prepare(draft, base, codebooks, state, ws, **{**kw, "n_tree": 48})
