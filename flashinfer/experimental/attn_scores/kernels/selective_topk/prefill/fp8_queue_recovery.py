@@ -84,7 +84,18 @@ class FP8PrefillMQALogitsKernel:
         native_fp16: bool = False,
         deterministic: bool = False,
         sort: bool = True,
+        paged_kv: bool = False,
+        page_size: int = 128,
+        next_n: int = 1,
+        task_queries: int = 0,
+        request_recovery: bool = False,
     ):
+        self.paged_kv = paged_kv
+        self.request_recovery = bool(request_recovery)
+        self.page_size = page_size
+        self.next_n = next_n
+        if paged_kv and (page_size not in (32, 64, 128) or next_n < 1):
+            raise ValueError("invalid paged recovery geometry")
         self.pdl = bool(pdl)
         self.deterministic = deterministic
         self.sort = sort
@@ -130,6 +141,9 @@ class FP8PrefillMQALogitsKernel:
         # Halving umma_n doubles Q-task count and halves the epilogue
         # register footprint per CTA.
         self.block_q = umma_n // num_heads
+        self.task_queries = task_queries or min(next_n, self.block_q)
+        if paged_kv and not 0 < self.task_queries <= min(next_n, self.block_q):
+            raise ValueError("invalid paged recovery query block")
         self.num_heads = num_heads
         self.head_dim = head_dim
         self.N = self.block_q * num_heads
@@ -279,6 +293,99 @@ class FP8PrefillMQALogitsKernel:
         num_kv_tokens: cutlass.Int32,
         stream: cuda.CUstream,
     ):
+        self._launch(
+            kv,
+            kv_scales,
+            b,
+            weights,
+            logits,
+            cu_seq_len_k_start,
+            cu_seq_len_k_end,
+            thresholds,
+            counts,
+            candidates,
+            output,
+            recovery_counters,
+            recovery_queue,
+            recovery_sample_info,
+            num_q_tokens,
+            num_kv_tokens,
+            stream,
+            None,
+        )
+
+    @cute.jit
+    def runtime(self, operands, launch_ctas: cutlass.Int32, stream: cuda.CUstream):
+        self._launch(*operands, stream, None, launch_ctas)
+
+    @cute.jit
+    def paged(
+        self,
+        kv: cute.Tensor,  # [page_size, head_dim, num_pages] FP8.
+        kv_scales: cute.Tensor,  # [page_size, num_pages] float32.
+        b: cute.Tensor,  # Q: [num_q_tokens * num_heads, head_dim] (uint8/FP8), true extent
+        weights: cute.Tensor,  # [num_q_tokens * num_heads] epi_dtype, true extent
+        logits: cute.Tensor,  # [num_q_tokens, logits_stride]
+        cu_seq_len_k_start: cute.Tensor,  # [num_q_tokens] int32
+        cu_seq_len_k_end: cute.Tensor,  # [num_q_tokens] int32
+        thresholds: cute.Tensor,
+        counts: cute.Tensor,
+        candidates: cute.Tensor,
+        output: cute.Tensor,
+        recovery_counters: cute.Tensor,
+        recovery_queue: cute.Tensor,
+        recovery_sample_info: cute.Tensor,
+        num_q_tokens: cutlass.Int32,
+        num_kv_tokens: cutlass.Int32,
+        stream: cuda.CUstream,
+        decode_metadata,
+        launch_ctas=None,
+    ):
+        self._launch(
+            kv,
+            kv_scales,
+            b,
+            weights,
+            logits,
+            cu_seq_len_k_start,
+            cu_seq_len_k_end,
+            thresholds,
+            counts,
+            candidates,
+            output,
+            recovery_counters,
+            recovery_queue,
+            recovery_sample_info,
+            num_q_tokens,
+            num_kv_tokens,
+            stream,
+            decode_metadata,
+            launch_ctas,
+        )
+
+    @cute.jit
+    def _launch(
+        self,
+        kv: cute.Tensor,  # Contiguous [K, D] or paged [page_size, D, pages] FP8.
+        kv_scales: cute.Tensor,  # Contiguous [K] or paged [page_size, pages] float32.
+        b: cute.Tensor,  # Q: [num_q_tokens * num_heads, head_dim] (uint8/FP8), true extent
+        weights: cute.Tensor,  # [num_q_tokens * num_heads] epi_dtype, true extent
+        logits: cute.Tensor,  # [num_q_tokens, logits_stride]
+        cu_seq_len_k_start: cute.Tensor,  # [num_q_tokens] int32
+        cu_seq_len_k_end: cute.Tensor,  # [num_q_tokens] int32
+        thresholds: cute.Tensor,
+        counts: cute.Tensor,
+        candidates: cute.Tensor,
+        output: cute.Tensor,
+        recovery_counters: cute.Tensor,
+        recovery_queue: cute.Tensor,
+        recovery_sample_info: cute.Tensor,
+        num_q_tokens: cutlass.Int32,
+        num_kv_tokens: cutlass.Int32,
+        stream: cuda.CUstream,
+        decode_metadata=None,
+        launch_ctas=None,
+    ):
         # TMA descriptors use true operand extents. Hardware zero-fills ragged
         # tiles while completing the full transaction byte count.
         b = cute.recast_tensor(b, cutlass.Float8E4M3FN)
@@ -286,7 +393,12 @@ class FP8PrefillMQALogitsKernel:
 
         a_dtype = kv_fp8.element_type
         b_dtype = b.element_type
-        a_major = indexer_tensor_utils.LayoutEnum.from_tensor(kv_fp8).mma_major_mode()
+        if cutlass.const_expr(self.paged_kv):
+            a_major = cute.nvgpu.OperandMajorMode.K
+        else:
+            a_major = indexer_tensor_utils.LayoutEnum.from_tensor(
+                kv_fp8
+            ).mma_major_mode()
         b_major = indexer_tensor_utils.LayoutEnum.ROW_MAJOR.mma_major_mode()
         tiled_mma = self._setup_mma(a_dtype, b_dtype, a_major, b_major)
         atom_thr_size = cute.size(tiled_mma.thr_id.shape)
@@ -303,12 +415,27 @@ class FP8PrefillMQALogitsKernel:
             self.num_kv_stages,
         )
         a_smem_per_stage = cute.slice_(self.a_tma_smem_layout, (None, None, 0))
-        tma_atom_a, tma_tensor_a = cpasync.make_tiled_tma_atom(
-            tma_load_op,
-            a,
-            a_smem_per_stage,
-            (self.block_kv, self.head_dim),
-        )
+        if cutlass.const_expr(self.paged_kv):
+            a_page_staged = sm100_utils.make_smem_layout(
+                cute.nvgpu.OperandMajorMode.K,
+                (self.page_size, self.head_dim),
+                a_dtype,
+                1,
+            )
+            a_page = cute.slice_(a_page_staged, (None, None, 0))
+            tma_atom_a, tma_tensor_a = cpasync.make_tiled_tma_atom(
+                tma_load_op,
+                a,
+                cute.append(a_page, cute.make_layout(1)),
+                (self.page_size, self.head_dim, 1),
+            )
+        else:
+            tma_atom_a, tma_tensor_a = cpasync.make_tiled_tma_atom(
+                tma_load_op,
+                a,
+                a_smem_per_stage,
+                (self.block_kv, self.head_dim),
+            )
 
         # ---- TMA for Q (B): [num_q_tokens * num_heads, head_dim], box [N, head_dim] ----
         b_op = sm100_utils.cluster_shape_to_tma_atom_B(
@@ -343,12 +470,20 @@ class FP8PrefillMQALogitsKernel:
             (self.block_kv, self.num_kv_stages)
         )
         s_smem_per_block = cute.make_layout((self.block_kv,))
-        tma_atom_s, tma_tensor_s = cpasync.make_tiled_tma_atom(
-            tma_load_op,
-            scales,
-            s_smem_per_block,
-            (self.block_kv,),
-        )
+        if cutlass.const_expr(self.paged_kv):
+            tma_atom_s, tma_tensor_s = cpasync.make_tiled_tma_atom(
+                tma_load_op,
+                scales,
+                cute.make_layout((self.page_size, 1)),
+                (self.page_size, 1),
+            )
+        else:
+            tma_atom_s, tma_tensor_s = cpasync.make_tiled_tma_atom(
+                tma_load_op,
+                scales,
+                s_smem_per_block,
+                (self.block_kv,),
+            )
 
         b_copy_size = cute.size_in_bytes(b_dtype, b_smem_layout)
         w_copy_size = self.N * self.weight_bytes
@@ -357,11 +492,14 @@ class FP8PrefillMQALogitsKernel:
         self.num_q_tma_bytes = b_copy_size * atom_thr_size + w_copy_size
 
         num_q_blocks = (num_q_tokens + self.block_q - 1) // self.block_q
-        num_ctas = min(num_q_blocks, max(1, self.num_sms // self.splits)) * self.splits
+        if cutlass.const_expr(self.paged_kv):
+            num_q_blocks = num_q_tokens // self.next_n
+        launch_sms = self.num_sms if cutlass.const_expr(launch_ctas is None) else launch_ctas
+        num_ctas = min(num_q_blocks, max(1, launch_sms // self.splits)) * self.splits
         if cutlass.const_expr(
             self.mode == "filter" or (self.mode == "sample" and self.persistent_sample)
         ):
-            num_ctas = min(num_q_blocks, self.num_sms) * self.splits
+            num_ctas = min(num_q_blocks, launch_sms) * self.splits
 
         @cute.struct
         class SharedStorage:
@@ -404,6 +542,7 @@ class FP8PrefillMQALogitsKernel:
             self.s_smem_layout_staged,
             self.epi_tile,
             SharedStorage,
+            decode_metadata,
         ).launch(
             grid=(1, 1, num_ctas),
             block=[self.threads_per_cta, 1, 1],
@@ -412,6 +551,26 @@ class FP8PrefillMQALogitsKernel:
             min_blocks_per_mp=1,
             use_pdl=self.pdl,
         )
+
+    @cute.jit
+    def _claim_row_slot(self, row_queue, marks, decision, slot, queue_count):
+        if cutlass.const_expr(self.paged_kv and self.next_n > 1 and not self.request_recovery):
+            selected = cutlass.Boolean(False)
+            while slot < queue_count and not selected:
+                request = cutlass.Int32(row_queue[slot + 1]) // self.next_n
+                if cute.arch.thread_idx()[0] == 0:
+                    prior = cute.arch.atomic_cas(
+                        (marks.iterator + request).llvm_ptr,
+                        cmp=cutlass.Int32(0), val=slot + 1,
+                        sem="relaxed", scope="gpu",
+                    )
+                    decision[0] = cutlass.Int32(prior == 0 or prior == slot + 1)
+                cute.arch.barrier(barrier_id=4, number_of_threads=self.threads_per_cta)
+                selected = cute.arch.vote_all_sync(decision[0] != 0)
+                cute.arch.barrier(barrier_id=4, number_of_threads=self.threads_per_cta)
+                if not selected:
+                    slot += cute.arch.grid_dim()[2] // self.splits
+        return slot
 
     @cute.kernel
     def kernel(
@@ -447,6 +606,7 @@ class FP8PrefillMQALogitsKernel:
         s_smem_layout_staged: cute.Layout,
         epi_tile: cute.Tile,
         SharedStorage: cutlass.Constexpr,
+        decode_metadata=None,
     ):
         pdl_prologue(self.pdl)
         tid = cute.arch.thread_idx()[0]
@@ -469,6 +629,14 @@ class FP8PrefillMQALogitsKernel:
         holding = smem.allocate_tensor(
             cutlass.Int32, cute.make_layout(1), byte_alignment=16
         )
+        if cutlass.const_expr(self.paged_kv):
+            # An immutable row-slot claim makes every partition choose the same
+            # request owner without publishing or waiting on another work queue.
+            slot = self._claim_row_slot(
+                recovery_queue, decode_metadata[2], last, slot, queue_count,
+            )
+        if cutlass.const_expr(self.paged_kv and len(decode_metadata) == 4):
+            ingress_slot = slot
         if slot < queue_count:
             task_allocator = indexer_memory.TmemAllocator(
                 holding.iterator,
@@ -481,11 +649,23 @@ class FP8PrefillMQALogitsKernel:
             task_allocator.allocate(self.num_tmem_alloc_cols_total)
             task_allocator.wait_for_alloc()
             task_tmem_ptr = task_allocator.retrieve_ptr(self.acc_dtype)
+            query_block = cutlass.Int32(0)
             while slot < queue_count:
                 task = recovery_queue[slot + 1]
+                if cutlass.const_expr(self.paged_kv and not self.request_recovery):
+                    task = cutlass.Int32(task) // self.next_n
                 row_base = task * self.block_q
+                row_limit = num_q_tokens
+                scratch_queries = self.block_q
+                if cutlass.const_expr(self.paged_kv):
+                    row_base = task * self.next_n + query_block * self.task_queries
+                    row_limit = min(
+                        (task + 1) * self.next_n, row_base + self.task_queries
+                    )
+                    scratch_queries = self.task_queries
                 delta = cutlass.Int64(
-                    (cute.arch.block_idx()[2] // self.splits) * self.block_q - row_base
+                    (cute.arch.block_idx()[2] // self.splits) * scratch_queries
+                    - row_base
                 )
                 task_logits = cute.make_tensor(
                     mLogits.iterator + delta * mLogits.stride[0], mLogits.layout
@@ -496,7 +676,7 @@ class FP8PrefillMQALogitsKernel:
                 )
                 if tid < self.block_q:
                     init_row = row_base + tid
-                    if init_row < num_q_tokens:
+                    if init_row < row_limit:
                         for bank in cutlass.range(partition, 8, self.splits):
                             task_candidates[init_row, bank] = cutlass.Int64(0)
                 cute.arch.fence_acq_rel_gpu()
@@ -506,46 +686,85 @@ class FP8PrefillMQALogitsKernel:
                 first = mCuSeqLenKStart[row_base]
                 for token in cutlass.range_constexpr(1, self.block_q):
                     first = min(
-                        first, mCuSeqLenKStart[min(num_q_tokens - 1, row_base + token)]
+                        first, mCuSeqLenKStart[min(row_limit - 1, row_base + token)]
                     )
-                last_row = min(num_q_tokens - 1, row_base + self.block_q - 1)
+                last_row = min(row_limit - 1, row_base + self.block_q - 1)
                 lo = (first // 256) * 2 + partition * 2
                 hi = (mCuSeqLenKEnd[last_row] + 127) // 128
                 if lo < hi:
-                    self._gemm_body(
-                        tiled_mma,
-                        tma_atom_a,
-                        mA_mkl,
-                        tma_atom_b,
-                        mB_nkl,
-                        tma_atom_w,
-                        mW_tma,
-                        mW_raw,
-                        tma_atom_s,
-                        mS_tma,
-                        task_logits,
-                        mCuSeqLenKStart,
-                        mCuSeqLenKEnd,
-                        thresholds,
-                        counts,
-                        task_candidates,
-                        output,
-                        num_q_tokens,
-                        task + 1,
-                        num_kv_tokens,
-                        cluster_layout_vmnk,
-                        a_smem_layout_staged,
-                        a_tma_smem_layout,
-                        b_smem_layout_staged,
-                        w_smem_layout_staged,
-                        s_smem_layout_staged,
-                        epi_tile,
-                        task,
-                        partition,
-                        task_tmem_ptr,
-                        recovery_sample_info,
-                        SharedStorage,
-                    )
+                    if cutlass.const_expr(self.paged_kv):
+                        self._gemm_body(
+                            tiled_mma,
+                            tma_atom_a,
+                            mA_mkl,
+                            tma_atom_b,
+                            mB_nkl,
+                            tma_atom_w,
+                            mW_tma,
+                            mW_raw,
+                            tma_atom_s,
+                            mS_tma,
+                            task_logits,
+                            mCuSeqLenKStart,
+                            mCuSeqLenKEnd,
+                            thresholds,
+                            counts,
+                            task_candidates,
+                            output,
+                            row_limit,
+                            cutlass.Int32(1),
+                            num_kv_tokens,
+                            cluster_layout_vmnk,
+                            a_smem_layout_staged,
+                            a_tma_smem_layout,
+                            b_smem_layout_staged,
+                            w_smem_layout_staged,
+                            s_smem_layout_staged,
+                            epi_tile,
+                            cutlass.Int32(0),
+                            partition,
+                            task_tmem_ptr,
+                            recovery_sample_info,
+                            SharedStorage,
+                            decode_metadata,
+                            row_base,
+                            task,
+                        )
+                    else:
+                        self._gemm_body(
+                            tiled_mma,
+                            tma_atom_a,
+                            mA_mkl,
+                            tma_atom_b,
+                            mB_nkl,
+                            tma_atom_w,
+                            mW_tma,
+                            mW_raw,
+                            tma_atom_s,
+                            mS_tma,
+                            task_logits,
+                            mCuSeqLenKStart,
+                            mCuSeqLenKEnd,
+                            thresholds,
+                            counts,
+                            task_candidates,
+                            output,
+                            num_q_tokens,
+                            task + 1,
+                            num_kv_tokens,
+                            cluster_layout_vmnk,
+                            a_smem_layout_staged,
+                            a_tma_smem_layout,
+                            b_smem_layout_staged,
+                            w_smem_layout_staged,
+                            s_smem_layout_staged,
+                            epi_tile,
+                            task,
+                            partition,
+                            task_tmem_ptr,
+                            recovery_sample_info,
+                            SharedStorage,
+                        )
                 cute.arch.fence_acq_rel_gpu()
                 subset_barrier(barrier_id=14, number_of_threads=384)
                 if tid == 0:
@@ -580,7 +799,7 @@ class FP8PrefillMQALogitsKernel:
                         if cutlass.const_expr(self.num_heads == 64):
                             for offset in cutlass.range_constexpr(self.block_q):
                                 row = row_base + offset
-                                if row < num_q_tokens:
+                                if row < row_limit:
                                     required = min(
                                         self.top_k,
                                         mCuSeqLenKEnd[row] - mCuSeqLenKStart[row],
@@ -609,7 +828,7 @@ class FP8PrefillMQALogitsKernel:
                         else:
                             for offset in cutlass.range(self.block_q):
                                 row = row_base + offset
-                                if row < num_q_tokens:
+                                if row < row_limit:
                                     required = min(
                                         self.top_k,
                                         mCuSeqLenKEnd[row] - mCuSeqLenKStart[row],
@@ -638,18 +857,122 @@ class FP8PrefillMQALogitsKernel:
                     subset_barrier(barrier_id=14, number_of_threads=384)
                     if tid == 0:
                         recovery_counters[task] = 0
+                        if cutlass.const_expr(
+                            self.request_recovery and len(decode_metadata) == 4
+                        ):
+                            if (
+                                query_block + 1
+                                == (self.next_n + self.task_queries - 1)
+                                // self.task_queries
+                            ):
+                                decode_metadata[2][task] = cutlass.Int32(0)
                 subset_barrier(barrier_id=14, number_of_threads=384)
                 # All eight CTAs finish consuming this task before the
                 # cluster reuses its fixed Q2 scratch for the next queued task.
                 # Hardware clusters guarantee scheduling; no software spin.
                 cute.arch.cluster_arrive()
                 cute.arch.cluster_wait()
-                slot = slot + cute.arch.grid_dim()[2] // self.splits
+                if cutlass.const_expr(self.paged_kv):
+                    query_block = query_block + 1
+                    if (
+                        query_block
+                        == (self.next_n + self.task_queries - 1) // self.task_queries
+                    ):
+                        query_block = cutlass.Int32(0)
+                        slot = slot + cute.arch.grid_dim()[2] // self.splits
+                        slot = self._claim_row_slot(
+                            recovery_queue, decode_metadata[2], last, slot, queue_count,
+                        )
+                else:
+                    slot = slot + cute.arch.grid_dim()[2] // self.splits
             subset_barrier(barrier_id=14, number_of_threads=384)
             task_allocator.free(task_tmem_ptr)
             subset_barrier(barrier_id=14, number_of_threads=384)
-        if cute.arch.warp_idx() == 0:
-            cute.arch.relinquish_tmem_alloc_permit(is_two_cta=False)
+            if cutlass.const_expr(self.paged_kv):
+                if cute.arch.warp_idx() == 0:
+                    cute.arch.relinquish_tmem_alloc_permit(is_two_cta=False)
+        if cutlass.const_expr(not self.paged_kv):
+            if cute.arch.warp_idx() == 0:
+                cute.arch.relinquish_tmem_alloc_permit(is_two_cta=False)
+        if cutlass.const_expr(self.paged_kv and len(decode_metadata) == 4):
+            row_queue, reset_counts = decode_metadata[3]
+            # Inactive clusters never consume the queue. The last working
+            # cluster retires it only after every working cluster has read it.
+            if ingress_slot < queue_count:
+                cute.arch.cluster_arrive()
+                cute.arch.cluster_wait()
+                if partition == 0:
+                    if tid == 0:
+                        ticket = recovery_queue.iterator + recovery_queue.shape[0] - 1
+                        prior = cute.arch.atomic_add(
+                            ticket.llvm_ptr, cutlass.Int32(1),
+                            sem="acq_rel", scope="gpu",
+                        )
+                        workers = min(queue_count, cute.arch.grid_dim()[2] // self.splits)
+                        if prior + 1 == workers:
+                            recovery_queue[0] = cutlass.Int32(0)
+                            if cutlass.const_expr(self.request_recovery):
+                                row_queue[0] = cutlass.Int32(0)
+                            recovery_queue[recovery_queue.shape[0] - 1] = cutlass.Int32(0)
+                        if cutlass.const_expr(reset_counts is not None):
+                            last[0] = cutlass.Int32(prior + 1 == workers)
+                    if cutlass.const_expr(reset_counts is not None):
+                        cute.arch.barrier(barrier_id=4, number_of_threads=384)
+                        if last[0] != 0:
+                            for row in cutlass.range(tid, num_q_tokens, 384):
+                                reset_counts[row] = cutlass.Int32(0)
+            if cutlass.const_expr(reset_counts is not None):
+                if queue_count == 0 and ingress_slot == 0 and partition == 0:
+                    for row in cutlass.range(tid, num_q_tokens, 384):
+                        reset_counts[row] = cutlass.Int32(0)
+
+    @cute.jit
+    def _load_paged_kv(
+        self,
+        atom_k,
+        keys,
+        atom_s,
+        scales,
+        smem_k,
+        key_layout,
+        smem_s,
+        kv_tile,
+        stage,
+        barrier,
+        multicast,
+        block_table,
+        request,
+        live_length,
+    ):
+        live_pages = cute.ceil_div(live_length, self.page_size)
+        key_view = cute.make_tensor(smem_k.iterator, key_layout.outer)
+        for subpage in cutlass.range_constexpr(self.block_kv // self.page_size):
+            logical_page = kv_tile * (self.block_kv // self.page_size) + subpage
+            physical = cutlass.Int32(block_table[request, 0])
+            if logical_page < live_pages:
+                physical = cutlass.Int32(block_table[request, logical_page])
+            source_k = keys[(None, None, physical)]
+            target_k = cute.local_tile(
+                key_view, (self.page_size, self.head_dim, 1), (subpage, 0, stage)
+            )
+            dest_k, src_k = cpasync.tma_partition(
+                atom_k,
+                0,
+                cute.make_layout(1),
+                cute.group_modes(target_k, 0, 3),
+                cute.group_modes(source_k, 0, 2),
+            )
+            cute.copy(atom_k, src_k, dest_k, tma_bar_ptr=barrier, mcast_mask=multicast)
+            source_s = scales[(None, physical)]
+            target_s = cute.local_tile(smem_s, (self.page_size, 1), (subpage, stage))
+            dest_s, src_s = cpasync.tma_partition(
+                atom_s,
+                0,
+                cute.make_layout(1),
+                cute.group_modes(target_s, 0, 2),
+                source_s,
+            )
+            cute.copy(atom_s, src_s, dest_s, tma_bar_ptr=barrier)
 
     @cute.jit
     def _gemm_body(
@@ -686,8 +1009,16 @@ class FP8PrefillMQALogitsKernel:
         task_tmem_ptr: cute.Pointer,
         recovery_sample_info: cute.Tensor,
         SharedStorage: cutlass.Constexpr,
+        decode_metadata=None,
+        task_row_base=None,
+        task_request=None,
     ):
         smem = indexer_memory.SmemAllocator()
+        query_base = cutlass.Int32(0)
+        if cutlass.const_expr(self.paged_kv):
+            query_base = task_row_base
+            mB_nkl = cute.domain_offset((query_base * self.num_heads, 0), mB_nkl)
+            mW_tma = cute.domain_offset((query_base * self.num_heads,), mW_tma)
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
         use_2cta_instrs = cute.size(tiled_mma.thr_id.shape) == 2
@@ -728,6 +1059,7 @@ class FP8PrefillMQALogitsKernel:
             qb,
             _ks=mCuSeqLenKStart,
             _nqt=num_q_tokens,
+            _base=query_base,
             _bq=block_q_val,
             _split=block_kv_val * NUM_MATH_WG,
             _nwg=NUM_MATH_WG,
@@ -736,16 +1068,16 @@ class FP8PrefillMQALogitsKernel:
         ):
             if cutlass.const_expr(_sample):
                 return cutlass.Int32(0)
-            ks_min = _ks[min(qb * _bq, _nqt - 1)]
+            ks_min = _ks[min((_base + qb * _bq), _nqt - 1)]
             for t_i in cutlass.range_constexpr(1, _bq):
-                ks_min = min(ks_min, _ks[min(qb * _bq + t_i, _nqt - 1)])
+                ks_min = min(ks_min, _ks[min((_base + qb * _bq) + t_i, _nqt - 1)])
             return (ks_min // _split) * _nwg + _part * _nwg
 
         # Early load of num_kv for the first assigned Q block (hide L2 latency)
         start_q_block = sm_idx
         start_q_block_clamped = min(start_q_block, num_q_blocks - 1)
         q_last_token_clamped = min(
-            start_q_block_clamped * block_q_val + block_q_val - 1,
+            (query_base + start_q_block_clamped * block_q_val) + block_q_val - 1,
             num_q_tokens - 1,
         )
         current_num_kv = (
@@ -937,33 +1269,34 @@ class FP8PrefillMQALogitsKernel:
         # -> (block_kv, head_dim, kv_block_idx, 1); the last KV block may be partial
         # (TMA zero-fills the rows beyond num_kv_tokens).
         thr_mma = tiled_mma.get_slice(mma_tile_coord_v)
-        gA = cute.local_tile(
-            mA_mkl,
-            (self.block_kv, self.head_dim),
-            coord=(None, None),
-        )
-        # sKV SMEM view for TMA: group (block_kv, head_dim) into one mode to match
-        # GMEM's ((block_kv,head_dim), ...) shape from group_modes(gA, 0, 2).
-        sKV_0_tma = cute.make_tensor(
-            sKV_0.iterator, cute.group_modes(a_tma_smem_layout.outer, 0, 2)
-        )
-        sKV_1_tma = cute.make_tensor(
-            sKV_1.iterator, cute.group_modes(a_tma_smem_layout.outer, 0, 2)
-        )
-        tAsA_0, tAgA_0 = cpasync.tma_partition(
-            tma_atom_a,
-            0,
-            cute.make_layout(1),
-            sKV_0_tma,
-            cute.group_modes(gA, 0, 2),
-        )
-        tAsA_1, tAgA_1 = cpasync.tma_partition(
-            tma_atom_a,
-            0,
-            cute.make_layout(1),
-            sKV_1_tma,
-            cute.group_modes(gA, 0, 2),
-        )
+        if cutlass.const_expr(not self.paged_kv):
+            gA = cute.local_tile(
+                mA_mkl,
+                (self.block_kv, self.head_dim),
+                coord=(None, None),
+            )
+            # sKV SMEM view for TMA: group (block_kv, head_dim) into one mode to match
+            # GMEM's ((block_kv,head_dim), ...) shape from group_modes(gA, 0, 2).
+            sKV_0_tma = cute.make_tensor(
+                sKV_0.iterator, cute.group_modes(a_tma_smem_layout.outer, 0, 2)
+            )
+            sKV_1_tma = cute.make_tensor(
+                sKV_1.iterator, cute.group_modes(a_tma_smem_layout.outer, 0, 2)
+            )
+            tAsA_0, tAgA_0 = cpasync.tma_partition(
+                tma_atom_a,
+                0,
+                cute.make_layout(1),
+                sKV_0_tma,
+                cute.group_modes(gA, 0, 2),
+            )
+            tAsA_1, tAgA_1 = cpasync.tma_partition(
+                tma_atom_a,
+                0,
+                cute.make_layout(1),
+                sKV_1_tma,
+                cute.group_modes(gA, 0, 2),
+            )
 
         # Partition Q (B): [num_q_tokens * num_heads, head_dim] tiled by the (N, K)
         # MMA tile -> (N, K, q_block_idx, 1); the last Q block may be partial (TMA
@@ -998,27 +1331,28 @@ class FP8PrefillMQALogitsKernel:
         )
 
         # Partition Scales: [num_kv_tokens] tiled by (block_kv,) -> (block_kv, kv_block_idx)
-        gS = cute.local_tile(mS_tma, (self.block_kv,), coord=(None,))
-        s_tma_smem_layout = cute.make_layout(
-            (self.block_kv, self.num_kv_stages),
-            stride=(1, self.block_kv),
-        )
-        sScales_0_tma = cute.make_tensor(sScales_0.iterator, s_tma_smem_layout)
-        sScales_1_tma = cute.make_tensor(sScales_1.iterator, s_tma_smem_layout)
-        tSsS_0, tSgS_0 = cpasync.tma_partition(
-            tma_atom_s,
-            0,
-            cute.make_layout(1),
-            sScales_0_tma,
-            gS,
-        )
-        tSsS_1, tSgS_1 = cpasync.tma_partition(
-            tma_atom_s,
-            0,
-            cute.make_layout(1),
-            sScales_1_tma,
-            gS,
-        )
+        if cutlass.const_expr(not self.paged_kv):
+            gS = cute.local_tile(mS_tma, (self.block_kv,), coord=(None,))
+            s_tma_smem_layout = cute.make_layout(
+                (self.block_kv, self.num_kv_stages),
+                stride=(1, self.block_kv),
+            )
+            sScales_0_tma = cute.make_tensor(sScales_0.iterator, s_tma_smem_layout)
+            sScales_1_tma = cute.make_tensor(sScales_1.iterator, s_tma_smem_layout)
+            tSsS_0, tSgS_0 = cpasync.tma_partition(
+                tma_atom_s,
+                0,
+                cute.make_layout(1),
+                sScales_0_tma,
+                gS,
+            )
+            tSsS_1, tSgS_1 = cpasync.tma_partition(
+                tma_atom_s,
+                0,
+                cute.make_layout(1),
+                sScales_1_tma,
+                gS,
+            )
 
         # MMA fragments
         tCrA_0 = tiled_mma.make_fragment_A(sKV_0)
@@ -1121,52 +1455,70 @@ class FP8PrefillMQALogitsKernel:
                 kv_pipeline_0.producer_acquire(kv_prod_state_0)
                 bar = kv_pipeline_0.producer_get_barrier(kv_prod_state_0)
                 stage = kv_prod_state_0.index
-                cute.copy(
-                    tma_atom_a,
-                    tAgA_0[
-                        (
-                            None,
-                            sample_tile(
-                                kv_idx,
-                                q_block_idx,
-                                mCuSeqLenKEnd,
-                                num_q_tokens,
-                                self.block_q,
-                                self.sample_size,
-                                self.top_k,
-                                sample_factor=16,
+                if cutlass.const_expr(self.paged_kv):
+                    self._load_paged_kv(
+                        tma_atom_a,
+                        mA_mkl,
+                        tma_atom_s,
+                        mS_tma,
+                        sKV_0,
+                        a_tma_smem_layout,
+                        sScales_0,
+                        kv_idx,
+                        stage,
+                        bar,
+                        a_mcast_mask,
+                        decode_metadata[0],
+                        task_request,
+                        decode_metadata[1][task_request],
+                    )
+                else:
+                    cute.copy(
+                        tma_atom_a,
+                        tAgA_0[
+                            (
+                                None,
+                                sample_tile(
+                                    kv_idx,
+                                    q_block_idx,
+                                    mCuSeqLenKEnd,
+                                    num_q_tokens,
+                                    self.block_q,
+                                    self.sample_size,
+                                    self.top_k,
+                                    sample_factor=16,
+                                )
+                                if cutlass.const_expr(self.mode == "sample")
+                                else kv_idx,
+                                0,
                             )
-                            if cutlass.const_expr(self.mode == "sample")
-                            else kv_idx,
-                            0,
-                        )
-                    ],
-                    tAsA_0[(None, stage)],
-                    tma_bar_ptr=bar,
-                    mcast_mask=a_mcast_mask,
-                )
-                cute.copy(
-                    tma_atom_s,
-                    tSgS_0[
-                        (
-                            None,
-                            sample_tile(
-                                kv_idx,
-                                q_block_idx,
-                                mCuSeqLenKEnd,
-                                num_q_tokens,
-                                self.block_q,
-                                self.sample_size,
-                                self.top_k,
-                                sample_factor=16,
+                        ],
+                        tAsA_0[(None, stage)],
+                        tma_bar_ptr=bar,
+                        mcast_mask=a_mcast_mask,
+                    )
+                    cute.copy(
+                        tma_atom_s,
+                        tSgS_0[
+                            (
+                                None,
+                                sample_tile(
+                                    kv_idx,
+                                    q_block_idx,
+                                    mCuSeqLenKEnd,
+                                    num_q_tokens,
+                                    self.block_q,
+                                    self.sample_size,
+                                    self.top_k,
+                                    sample_factor=16,
+                                )
+                                if cutlass.const_expr(self.mode == "sample")
+                                else kv_idx,
                             )
-                            if cutlass.const_expr(self.mode == "sample")
-                            else kv_idx,
-                        )
-                    ],
-                    tSsS_0[(None, stage)],
-                    tma_bar_ptr=bar,
-                )
+                        ],
+                        tSsS_0[(None, stage)],
+                        tma_bar_ptr=bar,
+                    )
                 kv_prod_state_0.advance()
 
                 # Scheduler advance
@@ -1178,7 +1530,9 @@ class FP8PrefillMQALogitsKernel:
                     next_kv_idx = _kv_lo_for_block(next_q_block_idx)
                     if next_q_block_idx < num_q_blocks:
                         q_last_next = min(
-                            next_q_block_idx * block_q_val + block_q_val - 1,
+                            (query_base + next_q_block_idx * block_q_val)
+                            + block_q_val
+                            - 1,
                             num_q_tokens - 1,
                         )
                         next_num_kv = (
@@ -1208,52 +1562,70 @@ class FP8PrefillMQALogitsKernel:
                 kv_pipeline_1.producer_acquire(kv_prod_state_1)
                 bar = kv_pipeline_1.producer_get_barrier(kv_prod_state_1)
                 stage = kv_prod_state_1.index
-                cute.copy(
-                    tma_atom_a,
-                    tAgA_1[
-                        (
-                            None,
-                            sample_tile(
-                                kv_idx_1,
-                                q_block_idx,
-                                mCuSeqLenKEnd,
-                                num_q_tokens,
-                                self.block_q,
-                                self.sample_size,
-                                self.top_k,
-                                sample_factor=16,
+                if cutlass.const_expr(self.paged_kv):
+                    self._load_paged_kv(
+                        tma_atom_a,
+                        mA_mkl,
+                        tma_atom_s,
+                        mS_tma,
+                        sKV_1,
+                        a_tma_smem_layout,
+                        sScales_1,
+                        kv_idx_1,
+                        stage,
+                        bar,
+                        a_mcast_mask,
+                        decode_metadata[0],
+                        task_request,
+                        decode_metadata[1][task_request],
+                    )
+                else:
+                    cute.copy(
+                        tma_atom_a,
+                        tAgA_1[
+                            (
+                                None,
+                                sample_tile(
+                                    kv_idx_1,
+                                    q_block_idx,
+                                    mCuSeqLenKEnd,
+                                    num_q_tokens,
+                                    self.block_q,
+                                    self.sample_size,
+                                    self.top_k,
+                                    sample_factor=16,
+                                )
+                                if cutlass.const_expr(self.mode == "sample")
+                                else kv_idx_1,
+                                0,
                             )
-                            if cutlass.const_expr(self.mode == "sample")
-                            else kv_idx_1,
-                            0,
-                        )
-                    ],
-                    tAsA_1[(None, stage)],
-                    tma_bar_ptr=bar,
-                    mcast_mask=a_mcast_mask,
-                )
-                cute.copy(
-                    tma_atom_s,
-                    tSgS_1[
-                        (
-                            None,
-                            sample_tile(
-                                kv_idx_1,
-                                q_block_idx,
-                                mCuSeqLenKEnd,
-                                num_q_tokens,
-                                self.block_q,
-                                self.sample_size,
-                                self.top_k,
-                                sample_factor=16,
+                        ],
+                        tAsA_1[(None, stage)],
+                        tma_bar_ptr=bar,
+                        mcast_mask=a_mcast_mask,
+                    )
+                    cute.copy(
+                        tma_atom_s,
+                        tSgS_1[
+                            (
+                                None,
+                                sample_tile(
+                                    kv_idx_1,
+                                    q_block_idx,
+                                    mCuSeqLenKEnd,
+                                    num_q_tokens,
+                                    self.block_q,
+                                    self.sample_size,
+                                    self.top_k,
+                                    sample_factor=16,
+                                )
+                                if cutlass.const_expr(self.mode == "sample")
+                                else kv_idx_1,
                             )
-                            if cutlass.const_expr(self.mode == "sample")
-                            else kv_idx_1,
-                        )
-                    ],
-                    tSsS_1[(None, stage)],
-                    tma_bar_ptr=bar,
-                )
+                        ],
+                        tSsS_1[(None, stage)],
+                        tma_bar_ptr=bar,
+                    )
                 kv_prod_state_1.advance()
 
                 next_kv_idx = kv_idx + NUM_MATH_WG * self.splits
@@ -1264,7 +1636,9 @@ class FP8PrefillMQALogitsKernel:
                     next_kv_idx = _kv_lo_for_block(next_q_block_idx)
                     if next_q_block_idx < num_q_blocks:
                         q_last_next = min(
-                            next_q_block_idx * block_q_val + block_q_val - 1,
+                            (query_base + next_q_block_idx * block_q_val)
+                            + block_q_val
+                            - 1,
                             num_q_tokens - 1,
                         )
                         next_num_kv = (
@@ -1345,7 +1719,9 @@ class FP8PrefillMQALogitsKernel:
                         next_kv_idx = _kv_lo_for_block(next_q_block_idx)
                         if next_q_block_idx < num_q_blocks:
                             q_last_next = min(
-                                next_q_block_idx * block_q_val + block_q_val - 1,
+                                (query_base + next_q_block_idx * block_q_val)
+                                + block_q_val
+                                - 1,
                                 num_q_tokens - 1,
                             )
                             next_num_kv = (
@@ -1428,7 +1804,9 @@ class FP8PrefillMQALogitsKernel:
                         next_kv_idx = _kv_lo_for_block(next_q_block_idx)
                         if next_q_block_idx < num_q_blocks:
                             q_last_next = min(
-                                next_q_block_idx * block_q_val + block_q_val - 1,
+                                (query_base + next_q_block_idx * block_q_val)
+                                + block_q_val
+                                - 1,
                                 num_q_tokens - 1,
                             )
                             next_num_kv = (
@@ -1460,7 +1838,7 @@ class FP8PrefillMQALogitsKernel:
 
             # Keep the full row offset and flat extent Int64 because Q*K can exceed 2**31.
             # Only per-tile offsets use Int32.
-            logits_stride0 = mLogits.layout.stride[0]
+            logits_stride0 = cutlass.Int64(mLogits.layout.stride[0])
             logits_stride0_i32 = cutlass.Int32(logits_stride0)
             mLogits_flat = cute.make_tensor(
                 mLogits.iterator,
@@ -1532,9 +1910,11 @@ class FP8PrefillMQALogitsKernel:
                         q_pipeline.consumer_wait(q_cons_state)
                         q_stage_local = q_cons_state.index
                         # Flat logits view: carry out_row_off for this Q block
-                        out_row_off = q_block_idx * block_q_val * logits_stride0
+                        out_row_off = (
+                            query_base + q_block_idx * block_q_val
+                        ) * logits_stride0
                         # Load weights and per-token KV boundaries
-                        q_base = q_block_idx * block_q_val
+                        q_base = query_base + q_block_idx * block_q_val
                         for t_i in cutlass.range_constexpr(block_q_val):
                             for w_j in cutlass.range_constexpr(NUM_W_IN_REG):
                                 w_cache[t_i * NUM_W_IN_REG + w_j] = (
@@ -1585,7 +1965,9 @@ class FP8PrefillMQALogitsKernel:
                         self.mode == "sample" and self.persistent_sample
                     ):
                         for token in cutlass.range_constexpr(block_q_val):
-                            sample_row = q_block_idx * block_q_val + token
+                            sample_row = (
+                                query_base + q_block_idx * block_q_val
+                            ) + token
                             if sample_row < num_q_tokens:
                                 for col in cutlass.range(
                                     m_coord + 0 * 128, self.sample_size, 256
@@ -1608,7 +1990,7 @@ class FP8PrefillMQALogitsKernel:
                         bank_id = warpgroup_idx * 4 + local_tidx // 32
                         bank_rows = cute.make_tensor(
                             candidates.iterator
-                            + cutlass.Int64(q_block_idx * block_q_val)
+                            + cutlass.Int64((query_base + q_block_idx * block_q_val))
                             * candidates.stride[0]
                             + 8
                             + bank_id * bank_span,
@@ -1787,7 +2169,9 @@ class FP8PrefillMQALogitsKernel:
                                     + row_sums[offset + 2]
                                     + row_sums[offset + 3]
                                 )
-                                outrow = q_block_idx * block_q_val + token
+                                outrow = (
+                                    query_base + q_block_idx * block_q_val
+                                ) + token
                                 if outrow < num_q_tokens:
                                     private_cursors[token] = publish_bank(
                                         result * scale_half,
@@ -2014,7 +2398,9 @@ class FP8PrefillMQALogitsKernel:
 
                                 # Prefill boundary check + flat logits store
                                 if cutlass.const_expr(self.mode == "filter"):
-                                    outrow = q_block_idx * block_q_val + t
+                                    outrow = (
+                                        query_base + q_block_idx * block_q_val
+                                    ) + t
                                     if outrow < num_q_tokens:
                                         private_cursors[t] = publish_bank(
                                             result_t * scale_half,
@@ -2030,7 +2416,7 @@ class FP8PrefillMQALogitsKernel:
                                 else:
                                     emit(
                                         result_t * scale_half,
-                                        q_block_idx * block_q_val + t,
+                                        (query_base + q_block_idx * block_q_val) + t,
                                         kv_pos,
                                         sample_pos,
                                         (kv_pos >= kv_start_cache[t])
@@ -2055,7 +2441,7 @@ class FP8PrefillMQALogitsKernel:
                         kv_go = kv_idx < num_kv
                     if cutlass.const_expr(self.mode == "filter"):
                         for token in cutlass.range_constexpr(block_q_val):
-                            row = q_block_idx * block_q_val + token
+                            row = (query_base + q_block_idx * block_q_val) + token
                             if row < num_q_tokens and cute.arch.lane_idx() == 0:
                                 candidates[
                                     row, warpgroup_idx * 4 + local_tidx // 32
@@ -2065,7 +2451,9 @@ class FP8PrefillMQALogitsKernel:
                     ):
                         subset_barrier(barrier_id=12, number_of_threads=256)
                         for token in cutlass.range_constexpr(block_q_val):
-                            sample_row = q_block_idx * block_q_val + token
+                            sample_row = (
+                                query_base + q_block_idx * block_q_val
+                            ) + token
                             if sample_row < num_q_tokens:
                                 if tidx == 0:
                                     counts[sample_row] = 0
@@ -2113,7 +2501,9 @@ class FP8PrefillMQALogitsKernel:
                     )
                     if next_q_block_idx < num_q_blocks:
                         q_last_next = min(
-                            next_q_block_idx * block_q_val + block_q_val - 1,
+                            (query_base + next_q_block_idx * block_q_val)
+                            + block_q_val
+                            - 1,
                             num_q_tokens - 1,
                         )
                         next_num_kv = (
@@ -2192,8 +2582,10 @@ class FP8PrefillMQALogitsKernel:
                             q_cons_state.advance()
                         q_pipeline.consumer_wait(q_cons_state)
                         q_stage_local = q_cons_state.index
-                        out_row_off = q_block_idx * block_q_val * logits_stride0
-                        q_base = q_block_idx * block_q_val
+                        out_row_off = (
+                            query_base + q_block_idx * block_q_val
+                        ) * logits_stride0
+                        q_base = query_base + q_block_idx * block_q_val
                         for t_i in cutlass.range_constexpr(block_q_val):
                             for w_j in cutlass.range_constexpr(NUM_W_IN_REG):
                                 w_cache[t_i * NUM_W_IN_REG + w_j] = (
@@ -2243,7 +2635,9 @@ class FP8PrefillMQALogitsKernel:
                         self.mode == "sample" and self.persistent_sample
                     ):
                         for token in cutlass.range_constexpr(block_q_val):
-                            sample_row = q_block_idx * block_q_val + token
+                            sample_row = (
+                                query_base + q_block_idx * block_q_val
+                            ) + token
                             if sample_row < num_q_tokens:
                                 for col in cutlass.range(
                                     m_coord + 1 * 128, self.sample_size, 256
@@ -2266,7 +2660,7 @@ class FP8PrefillMQALogitsKernel:
                         bank_id = warpgroup_idx * 4 + local_tidx // 32
                         bank_rows = cute.make_tensor(
                             candidates.iterator
-                            + cutlass.Int64(q_block_idx * block_q_val)
+                            + cutlass.Int64((query_base + q_block_idx * block_q_val))
                             * candidates.stride[0]
                             + 8
                             + bank_id * bank_span,
@@ -2444,7 +2838,9 @@ class FP8PrefillMQALogitsKernel:
                                     + row_sums[offset + 2]
                                     + row_sums[offset + 3]
                                 )
-                                outrow = q_block_idx * block_q_val + token
+                                outrow = (
+                                    query_base + q_block_idx * block_q_val
+                                ) + token
                                 if outrow < num_q_tokens:
                                     private_cursors[token] = publish_bank(
                                         result * scale_half,
@@ -2668,7 +3064,9 @@ class FP8PrefillMQALogitsKernel:
                                         )
 
                                 if cutlass.const_expr(self.mode == "filter"):
-                                    outrow = q_block_idx * block_q_val + t
+                                    outrow = (
+                                        query_base + q_block_idx * block_q_val
+                                    ) + t
                                     if outrow < num_q_tokens:
                                         private_cursors[t] = publish_bank(
                                             result_t * scale_half,
@@ -2684,7 +3082,7 @@ class FP8PrefillMQALogitsKernel:
                                 else:
                                     emit(
                                         result_t * scale_half,
-                                        q_block_idx * block_q_val + t,
+                                        (query_base + q_block_idx * block_q_val) + t,
                                         kv_pos,
                                         sample_pos,
                                         (kv_pos >= kv_start_cache[t])
@@ -2708,7 +3106,7 @@ class FP8PrefillMQALogitsKernel:
                         kv_go = kv_idx < num_kv
                     if cutlass.const_expr(self.mode == "filter"):
                         for token in cutlass.range_constexpr(block_q_val):
-                            row = q_block_idx * block_q_val + token
+                            row = (query_base + q_block_idx * block_q_val) + token
                             if row < num_q_tokens and cute.arch.lane_idx() == 0:
                                 candidates[
                                     row, warpgroup_idx * 4 + local_tidx // 32
@@ -2718,7 +3116,9 @@ class FP8PrefillMQALogitsKernel:
                     ):
                         subset_barrier(barrier_id=12, number_of_threads=256)
                         for token in cutlass.range_constexpr(block_q_val):
-                            sample_row = q_block_idx * block_q_val + token
+                            sample_row = (
+                                query_base + q_block_idx * block_q_val
+                            ) + token
                             if sample_row < num_q_tokens:
                                 if tidx == 0:
                                     counts[sample_row] = 0
@@ -2765,7 +3165,9 @@ class FP8PrefillMQALogitsKernel:
                     )
                     if next_q_block_idx < num_q_blocks:
                         q_last_next = min(
-                            next_q_block_idx * block_q_val + block_q_val - 1,
+                            (query_base + next_q_block_idx * block_q_val)
+                            + block_q_val
+                            - 1,
                             num_q_tokens - 1,
                         )
                         next_num_kv = (

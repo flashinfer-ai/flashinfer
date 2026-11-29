@@ -12,10 +12,12 @@
 import functools
 import cutlass
 import cutlass.cute as cute
+from ...._compile_cache import disk_cached_compile
 from ..api import DTYPES
 
 
 @functools.lru_cache(maxsize=128)
+@disk_cached_compile("queue_gemm", omit_defaults=("runtime_grid",))
 def _compile_gemm(
     qkv_dtype,
     mode,
@@ -38,6 +40,7 @@ def _compile_gemm(
     single_row_tasks=False,
     deterministic=False,
     sort=True,
+    runtime_grid=False,
 ):
     block_fp8 = qkv_dtype == "mxfp8"
     if block_fp8:
@@ -136,7 +139,7 @@ def _compile_gemm(
             order = (1, 0, 2) if index == 2 else (0, 1)
         if index in (len(signature) - 10, len(signature) - 5):
             # Dense recovery can exceed 2^31 elements (4K Q x 1M K).
-            # Keep the inherited GEMM's INT64 row-stride ABI.
+            # Keep the original INT64 row-stride ABI for recovery scratch.
             tensors.append(
                 cute.runtime.make_fake_tensor(
                     DTYPES[d], dims, stride=(cute.sym_int64(), 1), assumed_align=16
@@ -148,11 +151,10 @@ def _compile_gemm(
                     DTYPES[d], dims, stride_order=order, assumed_align=16
                 )
             )
-    return cute.compile(
-        kernel,
-        *tensors,
-        cutlass.Int32(1),
-        cutlass.Int32(1),
-        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-        options="--enable-tvm-ffi",
-    )
+    operands = (*tensors, cutlass.Int32(1), cutlass.Int32(1))
+    stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+    if runtime_grid:
+        return cute.compile(
+            kernel.runtime, operands, cutlass.Int32(1), stream, options="--enable-tvm-ffi"
+        )
+    return cute.compile(kernel, *operands, stream, options="--enable-tvm-ffi")
