@@ -7004,6 +7004,14 @@ def trtllm_fp8_block_scale_moe(
         gemm1_beta,
         gemm1_clamp_limit,
     )
+    if num_active_tokens is not None:
+        check_shape_dtype_device(
+            num_active_tokens,
+            (1,),
+            torch.int32,
+            hidden_states.device,
+            "num_active_tokens",
+        )
     result = get_trtllm_moe_sm100_module().trtllm_fp8_block_scale_moe(
         RoutingInputMode.FromLogits,
         routing_logits,
@@ -7307,6 +7315,14 @@ def trtllm_fp8_block_scale_routed_moe(
     )
     topk_ids_tensor, topk_weights, routing_mode = _split_precomputed_routing(topk_ids)
 
+    if num_active_tokens is not None:
+        check_shape_dtype_device(
+            num_active_tokens,
+            (1,),
+            torch.int32,
+            hidden_states.device,
+            "num_active_tokens",
+        )
     result = get_trtllm_moe_sm100_module().trtllm_fp8_block_scale_moe(
         routing_mode,
         None,  # routing_logits
