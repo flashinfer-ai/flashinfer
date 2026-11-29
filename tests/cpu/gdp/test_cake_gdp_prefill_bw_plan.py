@@ -1428,9 +1428,56 @@ def _e2_lists(launch):
     return [rows[offsets[b] : offsets[b + 1]] for b in range(grid)], w
 
 
+@pytest.mark.usefixtures("plan_alone")
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("arch", sorted(SMS))
-def test_the_slow_gate_layout_holds_both_layouts_of_each_long_sequence(arch, monkeypatch):
+def test_the_native_slow_gate_layout_is_the_python_one(arch, monkeypatch):
+    """The native ``v6_e2_launch`` gives ``_e2_apply``'s table bit for bit (or both stay outside the band), modes auto
+    and force, on the union set and the request's batches and on random batches of long sequences of any H and SM
+    count, with the band of record and a band of 0 % (more batches in it)."""
+    native = _native()
+    batches = [
+        (_cu(lengths), _cu(lengths)[-1], H, SMS[arch]) for H, lengths in _all_batches()
+    ]
+    batches += list(_stress_batches(23 + len(arch), 1500))
+    seen = taken = 0
+    for cu, total, H, sm in batches:
+        loader.clear_plan_caches()
+        plain = _native_launch(cu, H, arch, sm, total)
+        if not plain.split:
+            continue
+        data, width = loader._v6_offset_bytes(cu)
+        for mode, band in (
+            ("auto", loader.E2_BAND_PERCENT),
+            ("auto", 0),
+            ("force", loader.E2_BAND_PERCENT),
+        ):
+            monkeypatch.setattr(loader, "E2_MODE", mode)
+            monkeypatch.setattr(loader, "E2_BAND_PERCENT", band)
+            args = (
+                H,
+                N_HH,
+                sm,
+                arch,
+                total,
+                plain.grid,
+                plain.num_items,
+                plain.words,
+                plain.flags,
+            )
+            ref = loader._e2_apply(tuple(cu), *args)
+            got = loader._e2_launch(native, data, width, *args)
+            assert got == ref, (cu, total, H, sm, mode, band)
+            seen += 1
+            taken += ref is not None
+    assert seen and taken, (seen, taken)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("arch", sorted(SMS))
+def test_the_slow_gate_layout_holds_both_layouts_of_each_long_sequence(
+    arch, monkeypatch
+):
     """A launch in the slow-gate band (cake_jit SLOW-GATE LAYOUT) runs the alt program on a dual table: the plan's
     rows in their CTA order (a long sequence's tagged ALT_FAST), then one ALT_SLOW row per CTA at most; the slow rows
     of each (long sequence, head) cover its chunks once from cut 0; the table ends with the plan guard and the

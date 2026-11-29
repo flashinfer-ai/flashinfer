@@ -1673,6 +1673,298 @@ std::vector<int32_t> Codes(const tvm::ffi::Bytes& b) {
   return out;
 }
 
+// The SLOW-GATE LAYOUT of a split launch (``_e2_apply`` in cake_jit.py, the reference) in native
+// code: the same layouts in the same order, the same placement, the same regret and band rules, so
+// both give the same table bit for bit (tests/cpu/gdp checks it on random batches).
+enum E2Param : int {
+  kE2WSlow,
+  kE2Band,
+  kE2WswMin,
+  kE2Kept,
+  kE2KindShift,
+  kE2LeadShift,
+  kE2KindFast,
+  kE2KindSlow,
+  kE2NumNeeds,
+  kE2Needs,  // then the needs, the switch needs' count and the switch needs
+};
+
+struct E2Slow {
+  const Params& P;
+  const Batch& bt;
+  const Vec<i64>& load0;  // per CTA (sm), the cost of the rows of the other sequences
+  i64 Wslow;
+
+  // ``_e2_row_cost``
+  i64 RowCost(i64 chunks, i64 cut, i64 span, i64 W) const {
+    i64 cost = (std::min(cut + span, chunks) - cut) * P[kChunk] + P[kItem];
+    if (cut) cost += std::max(P[kWarmup], std::min(W, cut) * P[kChunk]);
+    return cost;
+  }
+  // ``_e2_alt_time``
+  i64 AltTime(const Vec<Row>& rows, const Vec<i64>& at, i64 W, Vec<i64>& loads) const {
+    loads.assign(load0.begin(), load0.end());
+    for (size_t i = 0; i < rows.size(); ++i)
+      loads[at[i]] += RowCost(bt.chunks[rows[i][0]], rows[i][2], rows[i][3], W);
+    return P[kFixed] + *std::max_element(loads.begin(), loads.end());
+  }
+};
+
+// ``_e2_cuts``: the (cut, span) rows of one (sequence, head) of ``chunks`` chunks
+void E2Cuts(i64 chunks, i64 S, i64 lead, Vec<std::array<i64, 2>>& out) {
+  out.clear();
+  if (lead >= chunks) {
+    out.push_back({0, chunks});
+    return;
+  }
+  out.push_back({0, lead});
+  for (i64 cut = lead; cut < chunks; cut += S) out.push_back({cut, S});
+}
+
+// The slow-gate launch of the split launch ``items`` (``grid`` CTAs, ``count`` rows, the csr
+// offsets and the plan guard after the rows; ``record``: its kernel flags take the cuts of record),
+// ``e2`` the int64 words of E2Param, ``force`` E2_MODE "force".  Returns no bytes outside the band,
+// else int32 words ``(grid, rows)`` then the item words of the ``alt`` program (the rows, the csr
+// offsets, the plan guard, ``wsw``).
+tvm::ffi::Bytes V6E2Launch(tvm::ffi::Bytes offsets, int64_t width, int64_t num_heads,
+                           int64_t num_householder, int64_t sm_count, int64_t total_tokens,
+                           tvm::ffi::Bytes params, tvm::ffi::Bytes e2, tvm::ffi::Bytes items,
+                           int64_t grid, int64_t count, int64_t record, int64_t force) {
+  tls_arena.Reset();
+  Params P = ReadParams(params);
+  Vec<i64> E = ReadInts(e2, 8, "e2");
+  TVM_FFI_ICHECK(static_cast<i64>(E.size()) > kE2NumNeeds &&
+                 static_cast<i64>(E.size()) > kE2Needs + E[kE2NumNeeds] &&
+                 static_cast<i64>(E.size()) ==
+                     kE2Needs + E[kE2NumNeeds] + 1 + E[kE2Needs + E[kE2NumNeeds]])
+      << "cake_gdp_v6_plan: " << E.size() << " slow-gate words do not match the layout";
+  const i64 nneeds = E[kE2NumNeeds];
+  const i64* needs = &E[kE2Needs];
+  const i64 nsw = E[kE2Needs + nneeds];
+  const i64* sw = &E[kE2Needs + nneeds + 1];
+  Vec<i64> cu = ReadInts(offsets, width, "offsets");
+  TVM_FFI_ICHECK(cu.size() >= 2) << "cake_gdp_v6_plan: at least two offsets";
+  TVM_FFI_ICHECK(sm_count > 0 && num_heads > 0 && num_householder > 0 && grid >= 0 && count >= 0)
+      << "cake_gdp_v6_plan: positive heads, householder steps and SM count";
+  const i64 H = num_heads, n = num_householder, sm = sm_count;
+  const i64 near = P[kNearChunks];
+  // the longest sequence first, before the batch's maps
+  {
+    i64 top = 0, start = std::min(std::max<i64>(cu[0], 0), total_tokens);
+    for (size_t q = 0; q + 1 < cu.size(); ++q) {
+      i64 raw = cu[q + 1], end = std::min(std::max(raw, start), total_tokens);
+      top = std::max(top, end - start);
+      start = std::min(std::max<i64>(raw, 0), total_tokens);
+    }
+    if (SplitChunks(top, n) <= near) return tvm::ffi::Bytes("", 0);
+  }
+  Batch bt = MakeBatch(cu, H, n, sm, total_tokens);
+  const i64 N = bt.chunks.size();
+  Vec<i64> longs;
+  Vec<char> is_long(N, 0);
+  for (i64 q = 0; q < N; ++q)
+    if (bt.chunks[q] > near) longs.push_back(q), is_long[q] = 1;
+  Vec<i64> w = ReadInts(items, 4, "items");
+  TVM_FFI_ICHECK(static_cast<i64>(w.size()) >= 4 * count + grid + 1)
+      << "cake_gdp_v6_plan: " << w.size() << " item words for " << count << " rows and " << grid
+      << " CTAs";
+  auto row_at = [&](i64 i) { return Row{w[4 * i], w[4 * i + 1], w[4 * i + 2], w[4 * i + 3]}; };
+  const i64* off = &w[4 * count];
+  const i64 guard_at = 4 * count + grid + 1;
+  Vec<i64> load0(sm, 0);
+  for (i64 b = 0; b < grid; ++b)
+    for (i64 i = off[b]; i < off[b + 1]; ++i) {
+      Row r = row_at(i);
+      if (!is_long[r[0]]) load0[b] += SplitRowCost(P, r, bt.chunks[r[0]], bt.lens[r[0]], n);
+    }
+  // ``_e2_layouts``
+  const i64 Wslow = E[kE2WSlow], align = SplitAlign(n), cap = near / align * align;
+  auto up = [&](i64 x) { return std::max(align, CeilDiv(x, align) * align); };
+  Vec<i64> spans;
+  for (i64 q : longs) {
+    i64 chunks = bt.chunks[q];
+    for (i64 p = 1; p <= P[kSplitMax]; ++p) {
+      spans.push_back(up(CeilDiv(chunks, p)));
+      spans.push_back(up(CeilDiv(chunks - Wslow, p)));
+      if (p > 1) spans.push_back(up(CeilDiv(chunks - cap, p - 1)));
+    }
+  }
+  std::sort(spans.begin(), spans.end());
+  spans.erase(std::unique(spans.begin(), spans.end()), spans.end());
+  Vec<std::array<i64, 2>> kinds[2], cuts;
+  for (i64 S : spans) {
+    i64 l2 = std::min(cap, S + Wslow / align * align);
+    i64 leads[2] = {std::min(S, l2), std::max(S, l2)};
+    for (int li = 0; li < (leads[0] == leads[1] ? 1 : 2); ++li) {
+      i64 lead = leads[li];
+      auto& kind = kinds[lead != S];
+      if (static_cast<i64>(kind.size()) >= E[kE2Kept]) continue;
+      i64 top = 0, sum = 0;
+      for (i64 q : longs) {
+        i64 chunks = bt.chunks[q];
+        i64 ps = lead >= chunks ? 1 : 1 + CeilDiv(chunks - lead, S);
+        top = std::max(top, ps);
+        sum += ps;
+      }
+      if (top <= P[kSplitMax] && H * sum <= sm) kind.push_back({S, lead});
+    }
+  }
+  Vec<std::array<i64, 2>> layouts(kinds[0].begin(), kinds[0].end());
+  layouts.insert(layouts.end(), kinds[1].begin(), kinds[1].end());
+  if (layouts.empty()) return tvm::ffi::Bytes("", 0);
+  E2Slow es{P, bt, load0, Wslow};
+  // ``_e2_place``: the CTAs by (load, index), the rows by (-cost, index)
+  Vec<i64> ctas(sm);
+  std::iota(ctas.begin(), ctas.end(), 0);
+  std::stable_sort(ctas.begin(), ctas.end(), [&](i64 a, i64 b) { return load0[a] < load0[b]; });
+  struct Cand {
+    i64 S, lead;
+    Vec<Row> rows;
+    Vec<i64> at, times;
+  };
+  Vec<Cand> cands;
+  cands.reserve(layouts.size());
+  Vec<i64> loads, costs, order;
+  for (const auto& [S, lead] : layouts) {
+    Cand c{S, lead, {}, {}, {}};
+    for (i64 q : longs) {
+      E2Cuts(bt.chunks[q], S, lead, cuts);
+      for (const auto& [cut, span] : cuts)
+        for (i64 h = 0; h < H; ++h) c.rows.push_back(Row{q, h, cut, span});
+    }
+    size_t R = c.rows.size();
+    costs.resize(R);
+    for (size_t i = 0; i < R; ++i)
+      costs[i] = es.RowCost(bt.chunks[c.rows[i][0]], c.rows[i][2], c.rows[i][3], Wslow);
+    order.resize(R);
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](i64 a, i64 b) { return costs[a] > costs[b]; });
+    c.at.assign(R, 0);
+    for (size_t k = 0; k < R && k < ctas.size(); ++k) c.at[order[k]] = ctas[k];
+    for (i64 k = 0; k < nneeds; ++k) c.times.push_back(es.AltTime(c.rows, c.at, needs[k], loads));
+    cands.push_back(std::move(c));
+  }
+  Vec<i64> least(nneeds);
+  for (i64 k = 0; k < nneeds; ++k) {
+    least[k] = cands[0].times[k];
+    for (const Cand& c : cands) least[k] = std::min(least[k], c.times[k]);
+  }
+  const Cand* best = nullptr;
+  std::array<i64, 3> best_key{};
+  for (const Cand& c : cands) {
+    i64 worst = 0;
+    for (i64 k = 0; k < nneeds; ++k) worst = std::max(worst, FloorDiv(c.times[k] * 1000, least[k]));
+    std::array<i64, 3> key{worst, -c.S, -c.lead};
+    if (best == nullptr || key < best_key) best = &c, best_key = key;
+  }
+  i64 wsw = 0;
+  if (!force) {
+    // ``_v6_cut_map``: the ascending cuts of every (sequence, head) of more than one row
+    Map<i64, Vec<i64>> cut_map;
+    for (i64 i = 0; i < count; ++i) {
+      Row r = row_at(i);
+      if (r[3] != 0 && r[2] < bt.chunks[r[0]]) cut_map[r[0] * H + r[1]].push_back(r[2]);
+    }
+    for (auto it = cut_map.begin(); it != cut_map.end();) {
+      if (it->second.size() > 1) {
+        std::sort(it->second.begin(), it->second.end());
+        ++it;
+      } else {
+        it = cut_map.erase(it);
+      }
+    }
+    const bool nearrule = !record;
+    // ``_v6_scenario_time`` of the split plan
+    auto scen = [&](i64 W) {
+      const bool live = W <= P[kWarmupCap];
+      const i64 warm = live ? std::max(P[kWarmup], W * P[kChunk]) : 0;
+      i64 top = 0;
+      for (i64 b = 0; b < grid; ++b) {
+        i64 load = 0;
+        for (i64 i = off[b]; i < off[b + 1]; ++i) {
+          Row r = row_at(i);
+          const i64 seq = r[0], cut = r[2], span = r[3], chunks = bt.chunks[seq];
+          auto it = cut_map.find(seq * H + r[1]);
+          if (it == cut_map.end() || span == 0 || cut >= chunks) {
+            load += SplitRowCost(P, r, chunks, bt.lens[seq], n);
+            continue;
+          }
+          const Vec<i64>& cs = it->second;
+          if (nearrule && chunks > near) {
+            auto nx = std::upper_bound(cs.begin(), cs.end(), cut);
+            i64 end = nx != cs.end() ? *nx : chunks;
+            load += (end - cut) * P[kChunk] + P[kItem];
+            if (cut) load += std::max(P[kWarmup], std::min(cut, W) * P[kChunk]);
+            continue;
+          }
+          if (cut && !(live && cut >= W)) {
+            load += P[kItem];
+            continue;
+          }
+          i64 end = chunks;
+          if (live) {
+            auto nx = std::upper_bound(cs.begin(), cs.end(), std::max(cut, W - 1));
+            if (nx != cs.end()) end = *nx;
+          }
+          load += (end - cut) * P[kChunk] + P[kItem] + (cut ? warm : 0);
+        }
+        top = std::max(top, load);
+      }
+      return P[kFixed] + top;
+    };
+    auto faster = [&](i64 W, i64 percent) {
+      return es.AltTime(best->rows, best->at, W, loads) * (100 + percent) <= 100 * scen(W);
+    };
+    if (!faster(Wslow, E[kE2Band])) return tvm::ffi::Bytes("", 0);
+    i64 lo = 0, hi = std::find(sw, sw + nsw, Wslow) - sw;
+    TVM_FFI_ICHECK(hi < nsw) << "cake_gdp_v6_plan: the switch needs hold no " << Wslow;
+    while (lo < hi) {
+      i64 mid = (lo + hi) / 2;
+      if (faster(sw[mid], 0)) {
+        hi = mid;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    wsw = std::max(sw[lo], E[kE2WswMin]);
+  }
+  const i64 G = std::max<i64>(grid, 1);
+  i64 G2 = G;
+  for (i64 b : best->at) G2 = std::max(G2, b + 1);
+  Vec<Vec<Row>> lists(G2);
+  for (i64 b = 0; b < grid; ++b)
+    for (i64 i = off[b]; i < off[b + 1]; ++i) {
+      Row r = row_at(i);
+      if (is_long[r[0]]) {
+        if (force) continue;
+        r[1] |= E[kE2KindFast] << E[kE2KindShift];
+      }
+      lists[b].push_back(r);
+    }
+  const i64 tag = E[kE2KindSlow] << E[kE2KindShift] | (best->lead != best->S ? best->lead : 0)
+                                                          << E[kE2LeadShift];
+  for (size_t i = 0; i < best->rows.size(); ++i) {
+    Row r = best->rows[i];
+    r[1] |= tag;
+    lists[best->at[i]].push_back(r);
+  }
+  Vec<int32_t> out(2);
+  i64 nrows = 0;
+  for (const auto& l : lists)
+    for (const Row& r : l) {
+      for (i64 v : r) out.push_back(static_cast<int32_t>(v));
+      ++nrows;
+    }
+  i64 acc = 0;
+  out.push_back(0);
+  for (const auto& l : lists) out.push_back(static_cast<int32_t>(acc += l.size()));
+  for (size_t i = guard_at; i < w.size(); ++i) out.push_back(static_cast<int32_t>(w[i]));
+  out.push_back(static_cast<int32_t>(wsw));
+  out[0] = static_cast<int32_t>(G2);
+  out[1] = static_cast<int32_t>(nrows);
+  return Words(out);
+}
+
 // The launcher of a HYBRID ROWS call (``_v6_hybrid_pair`` in cake_jit.py): a function of
 // ``(rows_at, num_rows, *arguments)`` that calls ``first`` (the prefill-rows program's entry) and
 // then, when ``second_map`` is not empty, ``second`` (the prefill program's entry), each with the
@@ -1696,3 +1988,4 @@ tvm::ffi::Function V6HybridPair(tvm::ffi::Function first, tvm::ffi::Bytes first_
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_launch, V6Launch);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_hybrid_launch, V6HybridLaunch);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_hybrid_pair, V6HybridPair);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_e2_launch, V6E2Launch);

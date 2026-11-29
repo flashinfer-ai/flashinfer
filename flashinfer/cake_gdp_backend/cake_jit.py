@@ -24003,6 +24003,57 @@ def e2_alt_program(arch: str) -> str | None:
     return None
 
 
+def _e2_native_params() -> bytes:
+    """The int64 slow-gate words of the native ``v6_e2_launch`` (``E2Param`` in its source), from this file's
+    constants as they are now."""
+    return array.array(
+        "q",
+        (
+            E2_W_SLOW,
+            E2_BAND_PERCENT,
+            E2_WSW_MIN,
+            E2_LAYOUTS_KEPT,
+            E2_KIND_SHIFT,
+            E2_LEAD_SHIFT,
+            E2_KIND_FAST,
+            E2_KIND_SLOW,
+            len(E2_NEEDS),
+            *E2_NEEDS,
+            len(E2_SW_NEEDS),
+            *E2_SW_NEEDS,
+        ),
+    ).tobytes()
+
+
+def _e2_launch(native, data, width, H, n, sm, arch, total, grid, count, words, kflags):
+    """``_e2_apply`` of a split launch, by the native chooser when it is loaded (the same table bit for bit)."""
+    if native is None:
+        cu = array.array("q" if width == 8 else "i", data).tolist()
+        return _e2_apply(tuple(cu), H, n, sm, arch, total, grid, count, words, kflags)
+    out = native.v6_e2_launch(
+        data,
+        width,
+        H,
+        n,
+        sm,
+        total,
+        _v6_native_params(arch, H),
+        _e2_native_params(),
+        words,
+        grid,
+        count,
+        1 if kflags & V6_FLAG_RECORD_CUTS else 0,
+        1 if E2_MODE == "force" else 0,
+    )
+    if not out:
+        return None
+    grid2, count2 = _V6_E2_HEADER.unpack_from(out)
+    return grid2, count2, out[8:], kflags
+
+
+_V6_E2_HEADER = struct.Struct("<2i")
+
+
 # ---- END SLOW-GATE LAYOUT ----
 
 
@@ -24127,11 +24178,10 @@ def prefill_v6_launch(
         )
     program = builds[split]
     if split and E2_MODE != "off" and state_dtype == "f32" and not pool:
-        alt_name = e2_alt_program(arch)
+        alt_name = _E2_ALT_PROGRAMS.get(arch)
         if alt_name is not None:
-            cu = array.array("q" if width == 8 else "i", data).tolist()
-            e2 = _e2_apply(
-                tuple(cu), H, n, sm, arch, total, grid, count, words, kflags
+            e2 = _e2_launch(
+                native, data, width, H, n, sm, arch, total, grid, count, words, kflags
             )
             if e2 is not None:
                 grid, count, words, kflags = e2
@@ -24363,6 +24413,10 @@ def v6_state_forms(arch: str) -> set[tuple[str, bool]]:
     """The state forms ``(state_dtype, pool)`` the Blackwell prefill programs of ``arch`` ship."""
 
     return {v6_state_form(name) for name in _v6_route_names(arch)}
+
+
+# the ``alt`` program per arch (SLOW-GATE LAYOUT): a constant of the route tables
+_E2_ALT_PROGRAMS = {arch: e2_alt_program(arch) for arch in V6_ARCHES}
 
 
 def v6_householders(arch: str) -> set[int]:
