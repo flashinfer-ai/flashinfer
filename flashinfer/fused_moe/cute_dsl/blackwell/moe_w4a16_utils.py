@@ -7,7 +7,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm, vector
-from cutlass.cutlass_dsl import BFloat16, Uint32, dsl_user_op
+from cutlass.cutlass_dsl import BFloat16, Int32, T, Uint32, dsl_user_op
 
 
 _HAS_DIRECT_FP4_TO_BF16_CVT = cutlass.CUDA_VERSION.major > 13 or (
@@ -382,4 +382,142 @@ def decode_nvfp4_fragment_to_bf16(
     return cute.TensorSSA(output, (fragment_size,), cutlass.BFloat16)
 
 
-__all__ = ["decode_nvfp4_fragment_to_bf16", "e2m1x16_e4m3_to_bf16x16"]
+@dsl_user_op
+def atomic_add_relaxed_gpu_i32(ptr, val: Int32, *, loc=None, ip=None) -> Int32:
+    """Relaxed GPU-scope global atomic add returning the previous Int32 value."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+                Int32(val).ir_value(loc=loc, ip=ip),
+            ],
+            "atom.relaxed.gpu.global.add.s32 $0, [$1], $2;",
+            "=r,l,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def atomic_add_acq_rel_gpu_i32(ptr, val: Int32, *, loc=None, ip=None) -> Int32:
+    """Acquire-release GPU-scope global atomic add returning the previous value."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+                Int32(val).ir_value(loc=loc, ip=ip),
+            ],
+            "atom.acq_rel.gpu.global.add.s32 $0, [$1], $2;",
+            "=r,l,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def st_release_gpu_i32(ptr, val: Int32, *, loc=None, ip=None) -> None:
+    """Release GPU-scope global Int32 store."""
+    llvm.inline_asm(
+        None,
+        [
+            ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+            Int32(val).ir_value(loc=loc, ip=ip),
+        ],
+        "st.release.gpu.global.s32 [$0], $1;",
+        "l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def store_i32_to_peer_cluster_smem_async(
+    smem_pointer,
+    value: Int32,
+    mbarrier_pointer,
+    destination_cta_rank,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """Store one Int32 to peer CTA SMEM and complete its transaction barrier."""
+    smem_address = llvm.ptrtoint(T.i32(), smem_pointer.llvm_ptr, loc=loc, ip=ip)
+    mbarrier_address = llvm.ptrtoint(T.i32(), mbarrier_pointer.llvm_ptr, loc=loc, ip=ip)
+    llvm.inline_asm(
+        res=None,
+        operands_=[
+            smem_address,
+            Int32(value).ir_value(loc=loc, ip=ip),
+            mbarrier_address,
+            Int32(destination_cta_rank).ir_value(loc=loc, ip=ip),
+        ],
+        asm_string="""{
+            .reg .u32 remote_addr;
+            .reg .u32 remote_mbar;
+            mapa.shared::cluster.u32 remote_addr, $0, $3;
+            mapa.shared::cluster.u32 remote_mbar, $2, $3;
+            st.async.shared::cluster.mbarrier::complete_tx::bytes.u32 [remote_addr], $1, [remote_mbar];
+        }""",
+        constraints="r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def mbarrier_arrive_expect_tx_on_peer(
+    mbarrier_pointer,
+    transaction_bytes: Int32,
+    destination_cta_rank,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """Declare an expected peer-CTA SMEM transaction."""
+    mbarrier_address = llvm.ptrtoint(T.i32(), mbarrier_pointer.llvm_ptr, loc=loc, ip=ip)
+    llvm.inline_asm(
+        res=None,
+        operands_=[
+            mbarrier_address,
+            Int32(destination_cta_rank).ir_value(loc=loc, ip=ip),
+            Int32(transaction_bytes).ir_value(loc=loc, ip=ip),
+        ],
+        asm_string="""{
+            .reg .u32 remote_mbar;
+            mapa.shared::cluster.u32 remote_mbar, $0, $1;
+            mbarrier.arrive.expect_tx.shared::cluster.b64 _, [remote_mbar], $2;
+        }""",
+        constraints="r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+__all__ = [
+    "atomic_add_acq_rel_gpu_i32",
+    "atomic_add_relaxed_gpu_i32",
+    "decode_nvfp4_fragment_to_bf16",
+    "e2m1x16_e4m3_to_bf16x16",
+    "mbarrier_arrive_expect_tx_on_peer",
+    "st_release_gpu_i32",
+    "store_i32_to_peer_cluster_smem_async",
+]

@@ -54,6 +54,23 @@ class _W4A16Workspace:
 
 
 _kernel_cache: Dict[Tuple, object] = {}
+_SCHED_COUNTER_RING_SIZE = 256
+_sched_counter_rings: Dict[int, torch.Tensor] = {}
+_sched_counter_slots: Dict[int, int] = {}
+
+
+def _next_sched_counter(device: torch.device) -> torch.Tensor:
+    """Return the next zero-initialized 2-int32 self-resetting scheduler counter."""
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    ring = _sched_counter_rings.get(dev_idx)
+    if ring is None:
+        ring = torch.zeros(
+            (_SCHED_COUNTER_RING_SIZE, 2), dtype=torch.int32, device=device
+        )
+        _sched_counter_rings[dev_idx] = ring
+    slot = _sched_counter_slots.get(dev_idx, 0)
+    _sched_counter_slots[dev_idx] = (slot + 1) % _SCHED_COUNTER_RING_SIZE
+    return ring[slot]
 
 
 def _get_workspace(
@@ -103,6 +120,7 @@ def _get_compiled_kernel(
     output_ptr,
     permuted_idx_to_expanded_idx_ptr,
     token_final_scales_ptr,
+    sched_counter_ptr,
     m: int,
     n: int,
     k: int,
@@ -119,6 +137,7 @@ def _get_compiled_kernel(
     use_fused_finalize: bool,
     enable_pdl: bool,
     use_clc_scheduler: bool,
+    use_dynamic_counter: bool,
     mma_tiler_mnk: Tuple[int, int, int],
     cluster_shape_mn: Tuple[int, int],
     raster_along_m: bool,
@@ -145,6 +164,7 @@ def _get_compiled_kernel(
         top_k,
         enable_pdl,
         use_clc_scheduler,
+        use_dynamic_counter,
         mma_tiler_m,
         mma_tiler_k,
         route_tile,
@@ -174,6 +194,7 @@ def _get_compiled_kernel(
             use_fused_finalize=use_fused_finalize,
             enable_pdl=enable_pdl,
             use_clc_scheduler=use_clc_scheduler,
+            use_dynamic_counter=use_dynamic_counter,
             raster_along_m=raster_along_m,
             transform_fragment_size=transform_fragment_size,
             m_cluster_aligned=m_cluster_aligned,
@@ -193,6 +214,7 @@ def _get_compiled_kernel(
             output_ptr,
             permuted_idx_to_expanded_idx_ptr,
             token_final_scales_ptr,
+            sched_counter_ptr,
             m,
             n,
             k,
@@ -234,6 +256,8 @@ def _run_grouped_gemm(
     swap_ab: bool,
     gather_input: bool = False,
     gather_top_k: int = 1,
+    num_experts: Optional[int] = None,
+    sched_counter: Optional[torch.Tensor] = None,
 ) -> None:
     from flashinfer.fused_moe.prepare import _cute_dsl_gated_weight_group_size
 
@@ -243,7 +267,7 @@ def _run_grouped_gemm(
     n = int(output.size(0)) if gather_input else int(activations.size(0))
     stream = current_cuda_stream()
     mma_tiler_mnk, cluster_shape_mn, raster_along_m = tactic
-    mma_tiler_m, route_tile, _ = mma_tiler_mnk
+    mma_tiler_m, route_tile, mma_tiler_k = mma_tiler_mnk
     max_active_clusters = get_max_active_clusters(
         cluster_shape_mn[0] * cluster_shape_mn[1]
     )
@@ -251,12 +275,45 @@ def _run_grouped_gemm(
     cta_tile_m = mma_tiler_m // cta_group_size
     num_ctas_m = (m + cta_tile_m - 1) // cta_tile_m
     num_ctas_n = (n + route_tile - 1) // route_tile
-    num_problem_clusters = (
-        (num_ctas_m + cluster_shape_mn[0] - 1) // cluster_shape_mn[0]
-    ) * ((num_ctas_n + cluster_shape_mn[1] - 1) // cluster_shape_mn[1])
-    use_clc_scheduler = (
-        activation_type is not None and num_problem_clusters > max_active_clusters
+    num_m_clusters = (num_ctas_m + cluster_shape_mn[0] - 1) // cluster_shape_mn[0]
+    num_problem_clusters = num_m_clusters * (
+        (num_ctas_n + cluster_shape_mn[1] - 1) // cluster_shape_mn[1]
     )
+    # In EP mode, host-sized route buffers hold the worst-case upper bound across
+    # all ranks. When the expected empty-tile padding is large relative to K-loop
+    # depth, hardware CLC wastes cycles draining padded route tiles before any
+    # CTA can exit. Switch to an exact-bound dynamic counter capped at runtime
+    # num_non_exiting_tiles instead.
+    use_dynamic_counter = False
+    if (
+        activation_type is not None
+        and gather_input
+        and raster_along_m
+        and cluster_shape_mn[1] == 1
+        and num_experts is not None
+        and num_local_experts < num_experts
+        and num_problem_clusters > max_active_clusters
+    ):
+        num_tok = int(activations.size(0))
+        expected_local_slots = (num_tok * gather_top_k * num_local_experts) // max(
+            num_experts, 1
+        )
+        expected_active_n = min(
+            num_ctas_n,
+            (expected_local_slots + route_tile - 1) // route_tile + num_local_experts,
+        )
+        empty_clc_clusters = num_m_clusters * max(0, num_ctas_n - expected_active_n)
+        k_tiles = (k + mma_tiler_k - 1) // mma_tiler_k
+        use_dynamic_counter = (
+            empty_clc_clusters >= 2000 and empty_clc_clusters >= 160 * k_tiles
+        )
+    use_clc_scheduler = (
+        not use_dynamic_counter
+        and activation_type is not None
+        and num_problem_clusters > max_active_clusters
+    )
+    if use_dynamic_counter and sched_counter is None:
+        sched_counter = _next_sched_counter(weight.device)
     weight_ptr = make_ptr(
         cutlass.Float4E2M1FN,
         weight.data_ptr(),
@@ -325,6 +382,16 @@ def _run_grouped_gemm(
         if token_final_scales is not None
         else None
     )
+    sched_counter_ptr = (
+        make_ptr(
+            cutlass.Int32,
+            sched_counter.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=8,
+        )
+        if use_dynamic_counter and sched_counter is not None
+        else None
+    )
     num_tokens = (
         int(activations.size(0))
         if gather_input
@@ -351,6 +418,7 @@ def _run_grouped_gemm(
         output_ptr,
         permuted_idx_to_expanded_idx_ptr,
         token_final_scales_ptr,
+        sched_counter_ptr,
         m,
         n,
         k,
@@ -367,6 +435,7 @@ def _run_grouped_gemm(
         use_fused_finalize,
         enable_pdl,
         use_clc_scheduler,
+        use_dynamic_counter,
         mma_tiler_mnk,
         cluster_shape_mn,
         raster_along_m,
@@ -384,6 +453,7 @@ def _run_grouped_gemm(
         output_ptr,
         permuted_idx_to_expanded_idx_ptr,
         token_final_scales_ptr,
+        sched_counter_ptr,
         n,
         num_tokens,
         stream=stream,
@@ -487,6 +557,7 @@ def launch_w4a16_moe(
         swap_ab=swap_ab,
         gather_input=True,
         gather_top_k=top_k,
+        num_experts=num_experts,
     )
     gemm2_output = moe_output if use_fused_finalize else hidden_workspace
     if use_fused_finalize:
