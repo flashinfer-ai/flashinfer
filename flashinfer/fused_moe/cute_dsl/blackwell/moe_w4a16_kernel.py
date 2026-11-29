@@ -352,11 +352,13 @@ class Sm100W4A16GroupedGemmKernel:
         self.enable_pdl = enable_pdl
         self.short_k_acc = False
         # Group low-latency decode route tiles (N < 64) vs high-N prefill tiles:
-        # - Low-latency tiles keep predicated SIMT partial-N stores and signal
-        #   standalone finalize right after activation TMA finishes.
-        # - High-N tiles avoid scalar partial-N stores via TMA and defer
-        #   standalone finalize PDL until MMA finishes to prevent SHARED:0
-        #   finalize CTAs from co-scheduling onto active GEMM2 SMs.
+        # - Low-latency tiles prune sparse 4-warp gather groups, keep predicated
+        #   SIMT partial-N stores, and signal standalone finalize right after
+        #   activation TMA finishes.
+        # - High-N tiles use a branch-free constant-tx 4-warp gather loop, avoid
+        #   scalar partial-N stores via TMA, and defer standalone finalize PDL
+        #   until MMA finishes to prevent SHARED:0 finalize CTAs from
+        #   co-scheduling onto active GEMM2 SMs.
         self.is_low_latency_tile = mma_tiler_mnk[1] < 64
         self.cta_group = (
             tcgen05.CtaGroup.TWO if self.use_2cta_instrs else tcgen05.CtaGroup.ONE
@@ -3266,7 +3268,8 @@ class Sm100W4A16GroupedGemmKernel:
                                 source_row, j
                             )
                     if cutlass.const_expr(
-                        self.use_dynamic_n
+                        self.is_low_latency_tile
+                        and self.use_dynamic_n
                         and rows > 8
                         and row_groups % row_issuers == 0
                     ):
