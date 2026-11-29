@@ -60,8 +60,8 @@ the FP32 record of the same route, body, variant and token count, with the same
 band less the cells of those programs, and is delivered on the architectures of
 that record (SM90 has the FP16 twins of its own ``l4r2`` program at ``T = 4``
 and of its own build of the row-partition program, and its own FP16 build of
-the ``l8r4`` program of 6 tokens; the ``stochastic_forms`` and
-``scaled_rolled`` siblings below ship on SM90 alone).  Its
+the ``l8r4`` program of 6 tokens; the ``stochastic_forms``,
+``scaled_rolled`` and ``owner_band`` siblings below ship on SM90 alone).  Its
 stores round the FP32 state with the hardware ``cvt.rs`` instruction on SM100 /
 SM103 / SM107 and with the same rounding in integer arithmetic on SM90, which
 has no ``cvt.rs``.  Its kernel takes two more arguments, the int64 ``rand_seed``
@@ -103,11 +103,24 @@ scaled form, with the sequence-end store one loop over the rows), so it stores
 the same bits as its plain program.  Its cells admit the stochastic calls
 (``rounds_at_least`` 5) of the measured cells (the 6- and 16-token ``l8r4``
 siblings and the row-partition sibling those without snapshots, the snapshot
-calls of the first two running the ``snapshot_noise`` siblings; one cell each
-of the 4- and 6-token ``l8r4`` siblings, measured at 5 to 9 rounds without
-snapshots, stops at ``rounds_at_most`` 9), and its plain program's cells admit
-every other call of the band, so every call still selects exactly one
-program.
+calls of the first two running the ``snapshot_noise`` siblings; one cell of
+the 4-token ``l8r4`` sibling, measured at 5 to 9 rounds without snapshots,
+stops at ``rounds_at_most`` 9), and its plain program's cells admit every
+other call of the band, so every call still selects exactly one program.
+On SM90 the ``l8r4`` program of 6 tokens also has two siblings built with
+``owner_band``, one of them also with ``lane_draws``.  Each stores with the
+forms of the ``stochastic_forms`` sibling and has no snapshot loop, so its
+launch requires ``use_ssm_state_indices`` 0.  With ``lane_draws``, every draw
+of a lane in the scaled form takes the high word of the lane's first counter,
+and a guard sends a store to the full form where the counters may not share
+it.  Both store the same bits as their plain program.  Their cells admit the
+stochastic calls without snapshots (``rounds_at_least`` 5, ``snapshot``
+false) of the measured cells: B x HV within (6 x SM, 19 x SM] and
+(29.5 x SM, 38.5 x SM] for the first, and within (19 x SM, 29.5 x SM],
+(38.5 x SM, 47 x SM] and (155 x SM, 155.5 x SM] for the one with
+``lane_draws``.  The ``stochastic_forms`` sibling of that program keeps
+(2 x SM, 4.5 x SM], (47 x SM, 155 x SM] and above 155.5 x SM, so every call
+still selects exactly one program.
 
 SM90 also ships FP16-only row-split programs (``variant`` ``l8r2h``: the
 ``l8r2`` lane layout with each state head cut over two CTAs of 128 threads,
@@ -176,7 +189,8 @@ per head), ``num_householder`` (``n``),
 ``t_steps`` (a fixed token count compiled in; ``None`` for a runtime token
 count up to ``max_t_steps``), ``use_qk_l2norm``, on an FP16-pool record
 ``state_dtype``, on a sibling ``snapshot_noise``, ``draw_share``,
-``stochastic_forms`` or ``scaled_rolled``, and
+``stochastic_forms``, ``scaled_rolled`` or ``owner_band`` (with ``lane_draws``
+on one ``owner_band`` sibling), and
 ``arch`` on an SM90 build whose program differs from that of the other
 architectures (the row-partition programs and the FP16 ``l8r4`` program of 6
 tokens, not their SM90-only siblings).  Prefill: the six flags
@@ -5874,18 +5888,9 @@ MODULES: dict[str, dict[str, Any]] = {
                 "above": 0,
                 "at_most": None,
                 "ctas_per_sm_above": 4.5,
-                "ctas_per_sm_at_most": 10.5,
+                "ctas_per_sm_at_most": 6.0,
                 "kind": "state_heads_between",
                 "rounds_at_least": 5,
-                "snapshot": False,
-            },
-            {
-                "above": 0,
-                "at_most": None,
-                "ctas_per_sm_above": 10.5,
-                "ctas_per_sm_at_most": 12,
-                "kind": "state_heads_between",
-                "rounds_at_least": 10,
                 "snapshot": False,
             },
         ],
@@ -6052,7 +6057,8 @@ MODULES: dict[str, dict[str, Any]] = {
             {
                 "above": 0,
                 "at_most": None,
-                "ctas_per_sm_above": 12,
+                "ctas_per_sm_above": 47.0,
+                "ctas_per_sm_at_most": 155.0,
                 "kind": "state_heads_between",
                 "rounds_at_least": 5,
                 "snapshot": False,
@@ -6060,11 +6066,9 @@ MODULES: dict[str, dict[str, Any]] = {
             {
                 "above": 0,
                 "at_most": None,
-                "ctas_per_sm_above": 10.5,
-                "ctas_per_sm_at_most": 12.0,
+                "ctas_per_sm_above": 155.5,
                 "kind": "state_heads_between",
                 "rounds_at_least": 5,
-                "rounds_at_most": 9,
                 "snapshot": False,
             },
         ],
@@ -6226,6 +6230,356 @@ MODULES: dict[str, dict[str, Any]] = {
             "rounds_at_least": 5,
             "snapshot": True,
         },
+    },
+    "cake_gdp_3c2def0bd51218107043": {
+        "arches": [
+            "sm_90a",
+        ],
+        "arg_plan": [
+            [
+                "buffer",
+                "q",
+            ],
+            [
+                "buffer",
+                "k",
+            ],
+            [
+                "buffer",
+                "v",
+            ],
+            [
+                "buffer",
+                "state",
+            ],
+            [
+                "buffer",
+                "A_log",
+            ],
+            [
+                "buffer",
+                "a",
+            ],
+            [
+                "buffer",
+                "dt_bias",
+            ],
+            [
+                "buffer",
+                "b",
+            ],
+            [
+                "buffer",
+                "out",
+            ],
+            [
+                "buffer",
+                "initial_state_indices",
+            ],
+            [
+                "buffer",
+                "output_state_indices",
+            ],
+            [
+                "buffer",
+                "ssm_state_indices",
+            ],
+            [
+                "buffer",
+                "rand_seed",
+            ],
+            [
+                "parameter",
+                "heads",
+            ],
+            [
+                "parameter",
+                "num_tokens",
+            ],
+            [
+                "parameter",
+                "scale",
+            ],
+            [
+                "parameter",
+                "disable_state_update",
+            ],
+            [
+                "parameter",
+                "use_ssm_state_indices",
+            ],
+            [
+                "parameter",
+                "philox_rounds",
+            ],
+            [
+                "grid",
+                "grid_x",
+            ],
+            [
+                "grid",
+                "grid_y",
+            ],
+            [
+                "grid",
+                "grid_z",
+            ],
+        ],
+        "body": "lanerow",
+        "build": {
+            "max_t_steps": 8,
+            "num_householder": 3,
+            "owner_band": True,
+            "state_dtype": "f16",
+            "t_steps": 6,
+            "use_qk_l2norm": True,
+            "variant": "l8r4",
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "ctas_per_state": 1,
+            "kind": "state_heads",
+        },
+        "kernel": "cake_gdp_3c2def0bd51218107043",
+        "kernel_symbol": "kernel_cake_gdp_3c2def0bd51218107043",
+        "launch": {
+            "block": (
+                128,
+                1,
+                1,
+            ),
+            "cluster": (
+                1,
+                1,
+                1,
+            ),
+            "cooperative": False,
+            "dynamic_smem_bytes": 17152,
+            "use_pdl": False,
+        },
+        "library": "cake_gdp_3c2def0bd51218107043",
+        "logical": {
+            "A_log": "A_log",
+            "a": "a",
+            "b": "b",
+            "disable_state_update": "disable_state_update",
+            "dt_bias": "dt_bias",
+            "heads": "heads",
+            "initial_state_indices": "initial_state_indices",
+            "k": "k",
+            "num_tokens": "num_tokens",
+            "out": "out",
+            "output_state_indices": "output_state_indices",
+            "philox_rounds": "philox_rounds",
+            "q": "q",
+            "rand_seed": "rand_seed",
+            "scale": "scale",
+            "ssm_state_indices": "ssm_state_indices",
+            "state": "state",
+            "use_ssm_state_indices": "use_ssm_state_indices",
+            "v": "v",
+        },
+        "role": "decode",
+        "select_rule": [
+            {
+                "above": 0,
+                "at_most": None,
+                "ctas_per_sm_above": 6.0,
+                "ctas_per_sm_at_most": 19.0,
+                "kind": "state_heads_between",
+                "rounds_at_least": 5,
+                "snapshot": False,
+            },
+            {
+                "above": 0,
+                "at_most": None,
+                "ctas_per_sm_above": 29.5,
+                "ctas_per_sm_at_most": 38.5,
+                "kind": "state_heads_between",
+                "rounds_at_least": 5,
+                "snapshot": False,
+            },
+        ],
+    },
+    "cake_gdp_0b1f1ac52e0fc7952612": {
+        "arches": [
+            "sm_90a",
+        ],
+        "arg_plan": [
+            [
+                "buffer",
+                "q",
+            ],
+            [
+                "buffer",
+                "k",
+            ],
+            [
+                "buffer",
+                "v",
+            ],
+            [
+                "buffer",
+                "state",
+            ],
+            [
+                "buffer",
+                "A_log",
+            ],
+            [
+                "buffer",
+                "a",
+            ],
+            [
+                "buffer",
+                "dt_bias",
+            ],
+            [
+                "buffer",
+                "b",
+            ],
+            [
+                "buffer",
+                "out",
+            ],
+            [
+                "buffer",
+                "initial_state_indices",
+            ],
+            [
+                "buffer",
+                "output_state_indices",
+            ],
+            [
+                "buffer",
+                "ssm_state_indices",
+            ],
+            [
+                "buffer",
+                "rand_seed",
+            ],
+            [
+                "parameter",
+                "heads",
+            ],
+            [
+                "parameter",
+                "num_tokens",
+            ],
+            [
+                "parameter",
+                "scale",
+            ],
+            [
+                "parameter",
+                "disable_state_update",
+            ],
+            [
+                "parameter",
+                "use_ssm_state_indices",
+            ],
+            [
+                "parameter",
+                "philox_rounds",
+            ],
+            [
+                "grid",
+                "grid_x",
+            ],
+            [
+                "grid",
+                "grid_y",
+            ],
+            [
+                "grid",
+                "grid_z",
+            ],
+        ],
+        "body": "lanerow",
+        "build": {
+            "lane_draws": True,
+            "max_t_steps": 8,
+            "num_householder": 3,
+            "owner_band": True,
+            "state_dtype": "f16",
+            "t_steps": 6,
+            "use_qk_l2norm": True,
+            "variant": "l8r4",
+        },
+        "ffi_entry": "run",
+        "grid_rule": {
+            "ctas_per_state": 1,
+            "kind": "state_heads",
+        },
+        "kernel": "cake_gdp_0b1f1ac52e0fc7952612",
+        "kernel_symbol": "kernel_cake_gdp_0b1f1ac52e0fc7952612",
+        "launch": {
+            "block": (
+                128,
+                1,
+                1,
+            ),
+            "cluster": (
+                1,
+                1,
+                1,
+            ),
+            "cooperative": False,
+            "dynamic_smem_bytes": 17152,
+            "use_pdl": False,
+        },
+        "library": "cake_gdp_0b1f1ac52e0fc7952612",
+        "logical": {
+            "A_log": "A_log",
+            "a": "a",
+            "b": "b",
+            "disable_state_update": "disable_state_update",
+            "dt_bias": "dt_bias",
+            "heads": "heads",
+            "initial_state_indices": "initial_state_indices",
+            "k": "k",
+            "num_tokens": "num_tokens",
+            "out": "out",
+            "output_state_indices": "output_state_indices",
+            "philox_rounds": "philox_rounds",
+            "q": "q",
+            "rand_seed": "rand_seed",
+            "scale": "scale",
+            "ssm_state_indices": "ssm_state_indices",
+            "state": "state",
+            "use_ssm_state_indices": "use_ssm_state_indices",
+            "v": "v",
+        },
+        "role": "decode",
+        "select_rule": [
+            {
+                "above": 0,
+                "at_most": None,
+                "ctas_per_sm_above": 19.0,
+                "ctas_per_sm_at_most": 29.5,
+                "kind": "state_heads_between",
+                "rounds_at_least": 5,
+                "snapshot": False,
+            },
+            {
+                "above": 0,
+                "at_most": None,
+                "ctas_per_sm_above": 38.5,
+                "ctas_per_sm_at_most": 47.0,
+                "kind": "state_heads_between",
+                "rounds_at_least": 5,
+                "snapshot": False,
+            },
+            {
+                "above": 0,
+                "at_most": None,
+                "ctas_per_sm_above": 155.0,
+                "ctas_per_sm_at_most": 155.5,
+                "kind": "state_heads_between",
+                "rounds_at_least": 5,
+                "snapshot": False,
+            },
+        ],
     },
     "cake_gdp_b047f2f1a20630e6f36b": {
         "arches": [
@@ -16585,6 +16939,8 @@ ROUTES: dict[str, dict[str, list[str]]] = {
             "cake_gdp_cedacb386ed486fd72f3",
             "cake_gdp_874cd0d41f13ca97e6b4",
             "cake_gdp_9742a9241ec8182859c2",
+            "cake_gdp_3c2def0bd51218107043",
+            "cake_gdp_0b1f1ac52e0fc7952612",
         ],
         "decode_nh4": [
             "cake_gdp_3425d6511e4eab4896cd",
@@ -17100,8 +17456,8 @@ def selected_module(
     outside those cells both pools select the same program body and variant.  The cells of an FP16 record may also bound the launch class
     (:func:`_selects`): a ``snapshot_noise`` sibling admits the stochastic calls with snapshots of its cell and its
     plain program every other call, so they split the band of one FP32 program between them; a ``draw_share``,
-    ``stochastic_forms`` or ``scaled_rolled`` sibling admits the stochastic calls of its cells, and its plain program
-    every other call.  An FP32 record has
+    ``stochastic_forms``, ``scaled_rolled`` or ``owner_band`` sibling admits the stochastic calls of its cells (an
+    ``owner_band`` sibling those without snapshots), and its plain program every other call.  An FP32 record has
     no class keys, so its choice does not depend on the launch class.
 
     The choice is a function of these host values only, so it is cached: an eager call pays one lookup.
