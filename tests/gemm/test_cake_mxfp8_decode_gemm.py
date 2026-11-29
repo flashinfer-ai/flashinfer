@@ -10,7 +10,9 @@ an FP64 reference of the same quantized operands, no less accurate than the
 CUTLASS backend with float16 output on the same inputs.
 """
 
+import inspect
 import math
+import textwrap
 
 import pytest
 import torch
@@ -313,8 +315,44 @@ def test_auto_under_graph_capture_replays_the_eager_bits(monkeypatch):
 HOMED = [
     *((m, "T16_K3_S17_DOMAIN") for m in (1, 2, 4, 8, 16)),
     *((m, "T64_K3_S14_DOMAIN") for m in (24, 32, 48, 64)),
-    *((m, "T128_K3_S11") for m in (72, 96)),
+    *((m, "T128_K3_S11") for m in (72, 96, 112, 127, 128)),
 ]
+
+
+# The homing of mm_mxfp8's docstring ("cake" notes), line for line
+# (test_home_is_the_documented_example): the only homing the routes know.
+def _home(w):
+    from flashinfer import cake_locality
+
+    dev = w.device  # w: the contiguous (7168, 7168) float8_e4m3fn weight
+    ok = cake_locality.sm_table(dev) is not None
+    if ok and cake_locality.memory_at_full_clock(dev):
+        w_homed = cake_locality.split_empty(w.shape, w.dtype, 25165824, dev)
+        w_homed.copy_(w)
+        cake_locality.reserve_launch_counters(2, dev)
+        w = w_homed  # pass w.t() as b; b_descale is unchanged
+    return w
+
+
+def _doc_block(doc: str, first: str) -> str:
+    """The literal block of ``doc`` that starts at the line ``first``."""
+    lines = doc.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.strip() == first)
+    indent = len(lines[start]) - len(lines[start].lstrip())
+    block = []
+    for line in lines[start:]:
+        if line.strip() and len(line) - len(line.lstrip()) < indent:
+            break
+        block.append(line[indent:])
+    return "\n".join(block).strip()
+
+
+def test_home_is_the_documented_example():
+    body = inspect.getsource(_home).splitlines()[1:-1]  # no def, no return
+    assert textwrap.dedent("\n".join(body)).strip() == _doc_block(
+        mm_mxfp8.__doc__, "from flashinfer import cake_locality"
+    )
+    assert host.HOMED_CUT == 25165824 == 12 * 2 * 1024 * 1024
 
 
 def test_homed_routes_are_the_tested_cells():
@@ -330,20 +368,12 @@ def test_homed_routes_are_the_tested_cells():
             (key[6], program) for key, program in homed.items() if key[3] == die
         } == set(HOMED)
     assert all(key[4:6] == host.HOMED_SHAPE for key in homed)
+    # no cell needs a homed weight: every homed cell is a plain cell too
+    plain = {key[4:] for key in host._CAKE_MXFP8_DECODE_ROUTES if key[2] == "plain"}
+    assert {key[4:] for key in homed} <= plain
     for twin, whole in host.TWIN_OF.items():
         assert host.GEOMETRY[twin] == host.GEOMETRY[whole]
-
-
-def test_localize_refuses_without_device_work():
-    w = torch.empty(7168, 7168, dtype=E4M3)
-    with pytest.raises(ValueError):
-        host.localize_weights(w)  # a CPU tensor
-    if torch.cuda.is_available():
-        for bad in (
-            torch.empty(2048, 7168, dtype=E4M3, device="cuda"),
-            torch.empty(7168, 7168, dtype=BF16, device="cuda"),
-        ):
-            assert host.localize_weights(bad) is bad
+    assert not hasattr(host, "localize_weights")
 
 
 homed_gpu = pytest.mark.skipif(
@@ -357,24 +387,59 @@ homed_gpu = pytest.mark.skipif(
 @pytest.fixture(scope="module")
 def homed_weight():
     a, w, a_sf, w_sf, _ = _problem(1, 7168, 7168, seed=4)
-    homed = host.localize_weights(w)
+    homed = _home(w)
     return w, w_sf, homed
 
 
 @homed_gpu
-def test_localize_homes_a_bitwise_copy(homed_weight):
-    w, _, homed = homed_weight
-    assert homed is not w and torch.equal(homed.view(torch.uint8), w.view(torch.uint8))
+def test_documented_homing_routes_the_twin(monkeypatch, homed_weight):
+    """A caller that follows the docstring: the copy is homed, a parameter over
+    it stays homed, and auto runs the twin with the whole program's bits."""
+    monkeypatch.delenv(KILL, raising=False)
+    w, w_sf, homed = homed_weight
     index = torch.cuda.current_device()
+    assert homed is not w and torch.equal(homed.view(torch.uint8), w.view(torch.uint8))
     assert host.weight_homed(homed.t(), index)
     assert not host.weight_homed(w.t(), index)
-    t = host.localize_weights(w.t())
-    assert host.weight_homed(t, index) and t.stride() == (1, 7168)
-    p = torch.nn.Parameter(w.clone(), requires_grad=False)
-    p.loader = "kept"
-    q = host.localize_weights(p)
-    assert type(q) is torch.nn.Parameter and q.loader == "kept"
-    assert host.weight_homed(q.t(), index)
+    p = torch.nn.Parameter(homed, requires_grad=False)
+    assert host.weight_homed(p.t(), index)
+    assert not host.weight_homed(homed.clone().t(), index)  # a copy is ordinary
+    a, _, a_sf, _, _ = _problem(8, 7168, 7168, seed=8)
+    whole = mm_mxfp8(a, w.t(), a_sf, w_sf, out_dtype=F16, backend="cake")
+    seen = []
+    real = host._launch_twin
+    monkeypatch.setattr(
+        host, "_launch_twin", lambda p, *args: (seen.append(p), real(p, *args))
+    )
+    out = mm_mxfp8(a, p.t(), a_sf, w_sf, out_dtype=F16)
+    assert seen == ["T16_K3_S17_DOMAIN"]
+    assert torch.equal(out, whole)
+
+
+@homed_gpu
+def test_other_placements_are_ordinary_weights(monkeypatch, homed_weight):
+    """A weight split at another cut is an ordinary weight: auto and cake run
+    the whole programs on it (no cell needs a homed weight, so nothing raises)."""
+    monkeypatch.delenv(KILL, raising=False)
+    w, w_sf, _ = homed_weight
+    index = torch.cuda.current_device()
+    unit = gate.cake_locality.granularity(index)
+    other = gate.cake_locality.split_empty(w.shape, w.dtype, 11 * unit, index)
+    other.copy_(w)
+    assert not host.weight_homed(other.t(), index)
+    a, _, a_sf, _, _ = _problem(16, 7168, 7168, seed=9)
+    whole = mm_mxfp8(a, w.t(), a_sf, w_sf, out_dtype=F16, backend="cake")
+    seen = []
+    real = host._PROGRAMS.entry
+    monkeypatch.setattr(
+        host._PROGRAMS,
+        "entry",
+        lambda p, *, explicit: (seen.append(p), real(p, explicit=explicit))[1],
+    )
+    auto = mm_mxfp8(a, other.t(), a_sf, w_sf, out_dtype=F16)
+    explicit = mm_mxfp8(a, other.t(), a_sf, w_sf, out_dtype=F16, backend="cake")
+    assert seen == ["T16_K3_S17", "T16_K3_S17"]
+    assert torch.equal(auto, whole) and torch.equal(explicit, whole)
 
 
 @homed_gpu
@@ -412,9 +477,11 @@ def test_homed_off_cells_keep_the_other_backends(monkeypatch, homed_weight):
     seen = []
     monkeypatch.setattr(host, "_launch", lambda *a: seen.append(a))
     monkeypatch.setattr(host, "_launch_twin", lambda *a: seen.append(a))
-    for m in (112, 128, 256):
+    for m in (3, 100, 256):
         a, _, a_sf, _, ref = _problem(m, 7168, 7168, seed=5)
         mm_mxfp8(a, homed.t(), a_sf, w_sf, out_dtype=F16)
+    for m in (16, 112, 128):
+        a, _, a_sf, _, ref = _problem(m, 7168, 7168, seed=5)
         mm_mxfp8(a, homed.t(), a_sf, w_sf)  # bfloat16
     assert seen == []
 

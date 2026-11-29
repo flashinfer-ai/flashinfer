@@ -34,23 +34,26 @@ Routes (all host metadata, no tensor contents, no synchronization):
   autotuning context, ``FLASHINFER_DISABLE_CAKE_AUTO_CANDIDATES`` unset). Every
   other call runs ``mm_mxfp8``'s other backends exactly as before.
 
-Die-homed weights (:func:`localize_weights`): on a weight ``w`` of ``(N, K) =
-(7168, 7168)`` homed on the two dies of the device (one allocation cut at the
-granule multiple nearest half its bytes), ``auto`` runs the locality-domain twin
-programs at ``M`` 1-64 (one launch over both dies' shards of ``w``, each cluster
-taking its work from its die's claim counters first; the output is the same
-bits as the whole program's) and the whole program at ``M`` 72 and 96; every
+Die-homed weights: this module only detects a weight that the caller homed on
+the two dies of the device exactly as ``mm_mxfp8``'s docstring describes: one
+:func:`flashinfer.cake_locality.split_empty` allocation of the ``(7168, 7168)``
+weight, cut at :data:`HOMED_CUT` bytes, on the call's device
+(:func:`weight_homed`). On that weight ``auto`` runs the locality-domain twin
+programs at ``M`` 1-64 (one launch over both dies' shards of the weight, each
+cluster taking its work from its die's claim counters first; the output is the
+same bits as the whole program's) and the whole program at ``M`` 72-128, and
+``backend="cake"`` runs the twin of the call's class where one exists. Every
 other call on the homed weight keeps the API's other backends, which read it
-correctly but 1.00-1.04x more slowly than an ordinary weight (measured).
-A weight homed by any other placement is routed as an ordinary weight.
+correctly at 0.97-1.05x of their time on an ordinary weight (CUTLASS, the
+untuned ``auto`` choice: 0.82-1.16x by shape and device; measured). A weight
+homed by any other placement, and every ordinary weight, runs the whole
+programs: no cell needs a homed weight.
 
 The first call of a program builds it through FlashInfer's JIT.
 """
 
 from __future__ import annotations
 
-import contextlib
-import functools
 from typing import Optional
 
 import torch
@@ -80,6 +83,9 @@ TWIN_OF: dict[str, str] = {
 }
 #: The homed weight's shape: ``(N, K)``.
 HOMED_SHAPE = (7168, 7168)
+#: The byte cut of the measured placement: rows ``[0, 3510)`` and 1024 bytes of row
+#: 3510 in die 0's memory (12 granules of 2 MiB), the rest in die 1's.
+HOMED_CUT = 25165824
 #: Die 0's weight rows of a twin launch (the even 256-row split of N 7168).
 TWIN_N0 = 3584
 #: The claim counter words of a twin launch per die.
@@ -147,10 +153,10 @@ _CAKE_MXFP8_DECODE_ROUTES: dict[tuple[str, int, str, str, int, int, int], str] =
     **_rows(2048, 7168, (16,), "T16_K4_S17"),
     **_rows(2048, 7168, (24, 32, 48, 64), "T64_K4_S14"),
     **_rows(2048, 7168, (96, 128, 192, 256), "T128_K3_S11"),
-    # A weight homed by localize_weights. M 112-128 keep the other backends there.
+    # A weight homed as mm_mxfp8's docstring describes (weight_homed).
     **_homed((1, 2, 4, 8, 16), "T16_K3_S17_DOMAIN"),
     **_homed((24, 32, 48, 64), "T64_K3_S14_DOMAIN"),
-    **_homed((72, 96), "T128_K3_S11"),
+    **_homed((72, 96, 112, 127, 128), "T128_K3_S11"),
 }
 
 #: ``(N, K, M)`` of every cell: a call off this set leaves the ``auto`` route
@@ -175,27 +181,20 @@ _PROGRAMS = gate.Programs(
 )
 
 
-@functools.cache
-def _homed_cut(index: int) -> int:
-    """The byte cut of a weight :func:`localize_weights` homes on device ``index``."""
-    nbytes = HOMED_SHAPE[0] * HOMED_SHAPE[1]
-    unit = cake_locality.granularity(index)
-    return max(unit, min(nbytes - unit, round(nbytes / 2 / unit) * unit))
-
-
-def weight_homed(b: torch.Tensor, index: int) -> bool:
+def weight_homed(b: torch.Tensor, index: Optional[int] = None) -> bool:
     """Whether the weight operand ``b`` (``(K, N)``, the transpose of ``w``) is a
-    whole :func:`localize_weights` allocation of device ``index``: its homing
-    record covers exactly its bytes at the cut :func:`localize_weights` makes.
-    Reads an attribute of the storage; no device work."""
+    whole :func:`flashinfer.cake_locality.split_empty` allocation of device
+    ``index`` (default: ``b``'s device) cut at :data:`HOMED_CUT`: its homing
+    record starts at ``b`` and covers exactly its bytes. Reads an attribute of the
+    storage; no device work."""
     record = cake_locality.tensor_homing(b)
-    if record is None or record.device_index != index:
+    if record is None or record.cut != HOMED_CUT:
         return False
-    if (b.shape[1], b.shape[0]) != HOMED_SHAPE:
+    if record.device_index != (b.device.index if index is None else index):
         return False
-    if record.nbytes != b.numel() * b.element_size():
+    if tuple(b.shape[::-1]) != HOMED_SHAPE:
         return False
-    return record.cut == _homed_cut(index)
+    return record.nbytes == b.numel() * b.element_size()
 
 
 def launch_grid(program: str, M: int, N: int) -> tuple[int, int, int]:
@@ -331,6 +330,18 @@ def _launch_twin(
         )
 
 
+def _homed_route(n: int, k: int, m: int, index: int) -> Optional[str]:
+    """The ``auto`` program of a homed weight's cell: the device's die class, or
+    the program every die class lists when the device has no SM table."""
+    table = cake_locality.sm_table(index)
+    dies = DIE_CLASSES if table is None else (cake_locality.die_class(table.counts),)
+    listed = [
+        _CAKE_MXFP8_DECODE_ROUTES.get((TARGET, SM_COUNT, "homed", die, n, k, m))
+        for die in dies
+    ]
+    return listed[0] if all(p == listed[0] for p in listed) else None
+
+
 def _homed_program(program: str, index: int):
     """``(program, SM table)`` for a homed weight: the twin with the device's SM
     table, or its whole program when the twin cannot run (no SM table)."""
@@ -367,7 +378,15 @@ def dispatch(
         sb = b.shape
         if len(sb) != 2 or (sb[1], sa[1], sa[0]) not in _CELLS:
             return False
-        if not gate.auto_open(a.device):
+        # The route of the weight's state before any device or environment query
+        # (the operands' devices are checked below).
+        if weight_homed(b):
+            program = _homed_route(sb[1], sa[1], sa[0], b.device.index)
+        else:
+            program = _CAKE_MXFP8_DECODE_ROUTES.get(
+                (TARGET, SM_COUNT, "plain", "any", sb[1], sa[1], sa[0])
+            )
+        if program is None or not gate.auto_open(a.device):
             return False
     reason = (
         None
@@ -385,7 +404,6 @@ def dispatch(
     m, k = a.shape
     n = b.shape[1]
     index = a.device.index
-    homed = weight_homed(b, index)
     if explicit:
         program = _class_program(n, k, m)
         if program is None:
@@ -394,26 +412,8 @@ def dispatch(
                 f"the class bounds; got M={m}, N={n}, K={k}"
             )
         twin = next((t for t, w in TWIN_OF.items() if w == program), None)
-        if homed and twin is not None:
+        if twin is not None and weight_homed(b, index):
             program = twin
-    elif homed:
-        table = cake_locality.sm_table(index)
-        dies = (
-            DIE_CLASSES if table is None else (cake_locality.die_class(table.counts),)
-        )
-        listed = [
-            _CAKE_MXFP8_DECODE_ROUTES.get((TARGET, SM_COUNT, "homed", die, n, k, m))
-            for die in dies
-        ]
-        program = listed[0] if listed and all(p == listed[0] for p in listed) else None
-        if program is None:
-            return False
-    else:
-        program = _CAKE_MXFP8_DECODE_ROUTES.get(
-            (TARGET, SM_COUNT, "plain", "any", n, k, m)
-        )
-        if program is None:
-            return False
     program, table = _homed_program(program, index)
     entry = _PROGRAMS.entry(program, explicit=explicit)
     if entry is None:
@@ -423,69 +423,3 @@ def dispatch(
     else:
         _launch(program, a, b, a_descale, b_descale, out, entry)
     return True
-
-
-def localize_weights(w: torch.Tensor) -> torch.Tensor:
-    """A copy of the MXFP8 weight ``w`` homed on the two dies of a 212-SM sm_107a
-    device: rows up to the granule multiple nearest half its bytes in die 0's
-    memory, the rest in die 1's, in one virtual address range.
-
-    ``w`` is the contiguous ``(N, K)`` float8_e4m3fn weight or its transpose
-    ``w.t()`` (the ``b`` operand of :func:`flashinfer.mm_mxfp8`); the copy is
-    returned in the same orientation. Passing it as ``b`` with
-    ``out_dtype=torch.float16`` makes ``backend="auto"`` run the locality-domain
-    twin programs at ``M`` 1-64 and the whole program at ``M`` 72 and 96. Its
-    scales (``b_descale``) are not homed; pass them unchanged.
-
-    Homing pays off only for those calls. Every other call on the returned
-    weight -- every bfloat16-output call, including ``mm_mxfp8``'s default
-    ``out_dtype``, and every ``M`` outside 1-96 -- runs the API's other backends
-    on the homed memory, measured 1.00-1.04x slower than on an ordinary weight.
-    So home only weights whose decode calls use float16 output.
-
-    Returns ``w`` itself, unhomed, when the call is under CUDA graph capture,
-    when ``w`` is not a ``(7168, 7168)`` float8_e4m3fn weight (or its transpose)
-    on a 212-SM sm_107a device with a CUDA 13.5+ toolkit, when the device has no
-    SM table (:func:`flashinfer.cake_locality.sm_table` is ``None``), when its
-    memory does not run at its full clock
-    (:func:`flashinfer.cake_locality.memory_at_full_clock`), or when ``w`` is a
-    tensor subclass with its own ``__torch_dispatch__``. The checks that need no
-    device work come first. Call it once at load time, outside CUDA graph
-    capture; keep the returned tensor alive as long as a graph that reads it.
-    An ``nn.Parameter`` (or a plain subclass) comes back as a parameter of the
-    same class with the same ``requires_grad`` and a shallow copy of its
-    ``__dict__``.
-    """
-    if not isinstance(w, torch.Tensor) or w.device.type != "cuda" or w.dim() != 2:
-        raise ValueError("w must be a 2-D CUDA tensor")
-    transposed = not w.is_contiguous() and w.t().is_contiguous()
-    rows = w.t() if transposed else w
-    if not rows.is_contiguous():
-        raise ValueError("w must be a contiguous (N, K) weight or its transpose")
-    if rows.dtype != torch.float8_e4m3fn or tuple(rows.shape) != HOMED_SHAPE:
-        return w
-    if type(w).__torch_dispatch__ is not torch.Tensor.__torch_dispatch__:
-        return w
-    index = (
-        w.device.index if w.device.index is not None else torch.cuda.current_device()
-    )
-    if torch.cuda.is_current_stream_capturing():
-        return w
-    if gate.device_refusal(torch.device("cuda", index)) is not None:
-        return w
-    if cake_locality.sm_table(index) is None:
-        return w
-    if not cake_locality.memory_at_full_clock(index):
-        return w
-    cut = _homed_cut(index)
-    homed = cake_locality.split_empty(tuple(rows.shape), rows.dtype, cut, index)
-    with torch.no_grad():
-        homed.copy_(rows)
-    with contextlib.suppress(Exception):
-        cake_locality.reserve_launch_counters(COUNTER_WORDS, index)
-    result = homed.t() if transposed else homed
-    if isinstance(w, torch.nn.Parameter):
-        parameter = torch.Tensor._make_subclass(type(w), result, w.requires_grad)
-        parameter.__dict__.update(w.__dict__)
-        return parameter
-    return result

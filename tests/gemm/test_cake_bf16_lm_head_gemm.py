@@ -1,15 +1,19 @@
 """Tests for the generated sm_107a BF16 lm_head program of
-``mm_bf16(backend="cake")`` and of its ``auto`` route on a weight homed by
-``flashinfer.gemm.cake_bf16_lm_head_gemm.localize_weights``.
+``mm_bf16(backend="cake")`` and of its ``auto`` route on a weight homed as
+``mm_bf16``'s docstring describes (``_home`` below is that example, line for
+line).
 
 The program is one launch over both dies' halves of a ``(20480, 7168)`` weight;
-``auto`` runs it at 1, 2, 4, 8 and 16 tokens on a homed weight only.  The GPU
-tests (a 212-SM sm_107a device with an SM table, a CUDA 13.5 toolkit and the
-memory at its full clock) check it against an FP64 reference, no less accurate
-than ``mm_bf16``'s cuDNN backend on the same inputs.
+``auto`` runs it at 1, 2, 4, 8 and 16 tokens on a homed weight only, and
+``backend="cake"`` on a weight that is not homed raises.  The GPU tests (a
+212-SM sm_107a device with an SM table, a CUDA 13.5 toolkit and the memory at
+its full clock) check it against an FP64 reference, no less accurate than
+``mm_bf16``'s cuDNN backend on the same inputs.
 """
 
+import inspect
 import math
+import textwrap
 
 import pytest
 import torch
@@ -50,8 +54,47 @@ def test_program_matches_the_generated_loader():
     )
 
 
-def test_requirement_reads_nothing():
-    assert _cake_mm_bf16_requirement(None, None) is True
+def test_requirement_admits_explicit_cake_only():
+    assert _cake_mm_bf16_requirement(None, None, backend="cake") is True
+    assert _cake_mm_bf16_requirement(None, None, backend="auto") is False
+    assert {(n, 20480) for n in TOKENS} == host.CELL_OUTPUTS
+
+
+# The homing of mm_bf16's docstring ("cake" notes), line for line
+# (test_home_is_the_documented_example): the only homing the program serves.
+def _home(w):
+    from flashinfer import cake_locality
+
+    dev = w.device  # w: the contiguous (20480, 7168) bfloat16 weight
+    ok = cake_locality.sm_table(dev) is not None
+    if ok and cake_locality.memory_at_full_clock(dev):
+        w_homed = cake_locality.split_empty(w.shape, w.dtype, 146800640, dev)
+        w_homed.copy_(w)
+        cake_locality.reserve_launch_counters(2, dev)
+        w = w_homed  # pass w.t() as b
+    return w
+
+
+def _doc_block(doc: str, first: str) -> str:
+    """The literal block of ``doc`` that starts at the line ``first``."""
+    lines = doc.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.strip() == first)
+    indent = len(lines[start]) - len(lines[start].lstrip())
+    block = []
+    for line in lines[start:]:
+        if line.strip() and len(line) - len(line.lstrip()) < indent:
+            break
+        block.append(line[indent:])
+    return "\n".join(block).strip()
+
+
+def test_home_is_the_documented_example():
+    body = inspect.getsource(_home).splitlines()[1:-1]  # no def, no return
+    assert textwrap.dedent("\n".join(body)).strip() == _doc_block(
+        mm_bf16.__doc__, "from flashinfer import cake_locality"
+    )
+    assert host.HOMED_CUT == 146800640 == 70 * 2 * 1024 * 1024
+    assert not hasattr(host, "localize_weights")
 
 
 @pytest.mark.parametrize("tokens", [1, 16, 17, 64])
@@ -113,7 +156,7 @@ gpu = pytest.mark.skipif(
 def weights():
     g = torch.Generator(device="cuda").manual_seed(0)
     w = (torch.randn(20480, 7168, device="cuda", generator=g) * 7168**-0.5).to(BF16)
-    return w, host.localize_weights(w)
+    return w, _home(w)
 
 
 def _errors(out, ref):
@@ -126,14 +169,44 @@ def _ulp(x, dtype):
 
 
 @gpu
-def test_localize_homes_a_bitwise_copy(weights):
+def test_documented_homing(weights):
     w, homed = weights
     index = torch.cuda.current_device()
     assert homed is not w and torch.equal(homed, w)
     assert host.weight_homed(homed.t(), index) and not host.weight_homed(w.t(), index)
-    assert host.localize_weights(
-        torch.empty(2048, 7168, dtype=BF16, device="cuda")
-    ).shape == (2048, 7168)
+    p = torch.nn.Parameter(homed, requires_grad=False)
+    assert host.weight_homed(p.t(), index)
+    assert not host.weight_homed(homed.clone().t(), index)  # a copy is not homed
+
+
+@gpu
+def test_explicit_cake_needs_the_documented_homing(monkeypatch, weights):
+    """A caller that did not home W: explicit cake raises the documented error
+    (an ordinary W, a W split at another cut), auto keeps the other backends."""
+    monkeypatch.delenv(KILL, raising=False)
+    w, _ = weights
+    index = torch.cuda.current_device()
+    unit = gate.cake_locality.granularity(index)
+    other = gate.cake_locality.split_empty(w.shape, w.dtype, 69 * unit, index)
+    other.copy_(w)
+    assert not host.weight_homed(other.t(), index)
+    seen = []
+    real = host._PROGRAMS.entry
+    monkeypatch.setattr(
+        host._PROGRAMS,
+        "entry",
+        lambda p, *, explicit: (seen.append(p), real(p, explicit=explicit))[1],
+    )
+    a = torch.randn(4, 7168, device="cuda").to(BF16)
+    for unhomed in (w, other):
+        with pytest.raises(NotImplementedError) as error:
+            mm_bf16(a, unhomed.t(), backend="cake")
+        message = str(error.value)
+        assert "homed" in message and "mm_bf16's docstring" in message
+        assert "must not pass backend='cake'" in message
+        auto = mm_bf16(a, unhomed.t(), backend="auto")
+        torch.testing.assert_close(auto, mm_bf16(a, w.t(), backend="cudnn"))
+    assert seen == []
 
 
 @gpu
@@ -153,7 +226,10 @@ def test_routed_cells(monkeypatch, weights, tokens):
     peak = float(ref.abs().max())
     assert l2 <= fl2 * (1 + 2**-7), (l2, fl2)
     assert mx <= fmx + _ulp(peak, BF16) / peak, (mx, fmx)
-    plain = mm_bf16(a, w.t(), backend="cake")
+    with monkeypatch.context() as patched:
+        # the bits do not depend on the placement: the program on an ordinary W
+        patched.setattr(host, "weight_homed", lambda b, index: True)
+        plain = mm_bf16(a, w.t(), backend="cake")
     assert torch.equal(plain, out), "the same bits on an ordinary weight"
     seen = []
     real = host._PROGRAMS.entry

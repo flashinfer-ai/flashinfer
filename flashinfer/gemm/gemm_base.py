@@ -133,6 +133,7 @@ from ..jit.gemm import gen_gemm_sm120_module_cutlass_mxfp8
 from ..jit.gemm import gen_gemm_sm100_module_cutlass_bf16
 from ..jit.gemm import gen_blackwell_bf16_bmm_module
 from ..jit.cake_program import CAPABILITY_TARGET
+from ..cake_locality import tensor_homing as _cake_tensor_homing
 from . import cake_bf16_lm_head_gemm as _cake_lm_head_gemm
 from . import cake_fp8_e4m3_e5m2_decode_gemm as _cake_fp8_decode_gemm
 from . import cake_mxfp8_decode_gemm as _cake_mxfp8_decode_gemm
@@ -927,12 +928,16 @@ def _heuristic_func_mm_bf16(
 
 # The generated sm_107a BF16 lm_head program (flashinfer/gemm/cake_bf16_lm_head_gemm.py):
 # explicit backend="cake" is served in mm_bf16 (raises NotImplementedError when it
-# cannot serve the call), and backend="auto" runs it on its measured cells, a weight
-# homed by its localize_weights. The heuristic never lists "cake". The checker reads
-# nothing: it runs on every auto call of every architecture.
+# cannot serve the call, including a weight not homed as mm_bf16's docstring
+# describes), and backend="auto" runs it on its measured cells of such a homed
+# weight. The checker reads only ``backend``: it admits explicit "cake" and returns
+# False under "auto" (it runs on every auto call of every architecture), so "cake"
+# is never an auto or autotune candidate.
 @supported_compute_capability([107])
-def _cake_mm_bf16_requirement(a: torch.Tensor, b: torch.Tensor, **_):
-    return True
+def _cake_mm_bf16_requirement(
+    a: torch.Tensor, b: torch.Tensor, backend: str = "cudnn", **_
+):
+    return backend == "cake"
 
 
 def _batch_invariant_requested(*args, **kwargs) -> bool:
@@ -1046,19 +1051,44 @@ def mm_bf16(
         M <= 32 requires K to be a positive multiple of 128.
         ``"auto"`` allows selecting the best tactic from all available backends when autotune is enabled.
         ``"cake"`` runs the generated sm_107a BF16 lm_head program
-        (``flashinfer.gemm.cake_bf16_lm_head_gemm``): ``b`` the transpose of a
-        contiguous ``(20480, 7168)`` weight, 1-16 tokens, no bias, ``pdl=False``,
-        bfloat16 output, a 212-SM sm_107a device with an SM table and a CUDA
-        13.5+ toolkit; a call it cannot serve raises ``NotImplementedError``.
-        The program is fast only on a weight homed by that module's
-        ``localize_weights``. Unlike the other Cake backends of FlashInfer,
-        ``"auto"`` also runs it directly on its measured cells (a weight homed by
-        ``localize_weights`` at 1, 2, 4, 8 or 16 tokens) when the device's memory
-        runs at its full clock and no autotuning context is active; every other
-        call keeps the other backends, which read a homed weight 1.03-1.06x more
-        slowly than an ordinary one. The first call builds the program with
-        FlashInfer's JIT. ``FLASHINFER_DISABLE_CAKE_AUTO_CANDIDATES=1`` (read at
-        call time) turns the ``"auto"`` route off.
+        (``flashinfer.gemm.cake_bf16_lm_head_gemm``), one launch over both
+        dies of the device. It is only for a caller that homed the
+        ``(20480, 7168)`` weight ``W`` on the two dies exactly as below. A
+        caller that did not must not pass ``backend="cake"``: on any other
+        ``W`` it raises ``NotImplementedError`` naming this requirement, and
+        ``"auto"`` keeps the usual backends. It also needs ``b = W.t()`` of
+        the homed ``W``, 1-16 tokens, no bias, ``pdl=False``, bfloat16
+        output, a 212-SM sm_107a device with an SM table and a CUDA 13.5+
+        toolkit. Home ``W`` once at load time, outside CUDA graph capture, and
+        keep ``w_homed`` alive as long as a CUDA graph that reads it (an
+        ``nn.Parameter`` over it keeps the homing)::
+
+            from flashinfer import cake_locality
+
+            dev = w.device  # w: the contiguous (20480, 7168) bfloat16 weight
+            ok = cake_locality.sm_table(dev) is not None
+            if ok and cake_locality.memory_at_full_clock(dev):
+                w_homed = cake_locality.split_empty(w.shape, w.dtype, 146800640, dev)
+                w_homed.copy_(w)
+                cake_locality.reserve_launch_counters(2, dev)
+                w = w_homed  # pass w.t() as b
+
+        The cut must be exactly 146800640 bytes (rows ``[0, 10240)`` in die
+        0's memory); any other placement, and any copy of ``w_homed``, is not
+        homed. On a homed ``W``, ``"auto"`` runs the program at 1, 2, 4, 8 and
+        16 tokens when the device's memory runs at its full clock and no
+        autotuning context is active; the default ``"cudnn"`` backend never
+        runs it. Cost of homing: every other call on ``w_homed`` (17 or more
+        tokens, a bias, ``pdl=True``, another output dtype, an explicit other
+        backend) reads it from both dies' memory, measured 1.39-1.65x its time
+        on an ordinary ``W`` at 17-64 tokens for cuDNN, untuned ``"auto"``,
+        cuBLASLt and ``torch.mm`` (1.10-1.15x at 8 tokens; CUTLASS 1.14-1.58x
+        at 16-64 tokens), 1.03-1.05x for autotuned ``"auto"`` at 17-32 tokens
+        (up to 1.59x at 64 tokens on one of four devices) and 1.01-1.11x at
+        128 tokens. Keep an ordinary copy of ``W`` for prefill and autotuned
+        calls when those matter. The first call builds the program with
+        FlashInfer's JIT. ``FLASHINFER_DISABLE_CAKE_AUTO_CANDIDATES=1`` (read
+        at call time) turns the ``"auto"`` route off.
 
     batch_invariant: bool
         ``True`` runs the batch-invariant bf16 GEMM class in place of the
@@ -1147,9 +1177,16 @@ def mm_bf16(
 
     # The generated sm_107a lm_head program: explicit backend="cake" (raises when it
     # cannot serve the call), and backend="auto" on its measured cells only, a
-    # weight homed by its localize_weights (flashinfer/gemm/cake_bf16_lm_head_gemm.py);
+    # weight homed as the docstring describes (flashinfer/gemm/cake_bf16_lm_head_gemm.py);
     # every other call runs the code below unchanged.
-    if backend in ("cake", "auto") and _cake_lm_head_gemm.dispatch(
+    if (
+        backend == "cake"
+        or (
+            backend == "auto"
+            and out.shape in _cake_lm_head_gemm.CELL_OUTPUTS
+            and _cake_tensor_homing(b) is not None
+        )
+    ) and _cake_lm_head_gemm.dispatch(
         a, b, bias, pdl, out, out_dtype, explicit=backend == "cake"
     ):
         return out
@@ -9250,6 +9287,36 @@ def mm_mxfp8(
           ``FLASHINFER_DISABLE_CAKE_AUTO_CANDIDATES=1`` (read at call time)
           turns the ``"auto"`` route off; explicit ``backend="cake"`` is not
           affected.
+          Die-homed weight, only for a caller that homes the ``(7168, 7168)``
+          weight ``w`` exactly as below: with float16 output, ``"auto"`` and
+          ``"cake"`` then run locality-domain twin programs at ``m`` 1-64 (one
+          launch over both dies' halves of ``w``; the same bits as the whole
+          programs) and the whole program at ``m`` 72-128. Home ``w`` once at
+          load time, outside CUDA graph capture, and keep ``w_homed`` alive as
+          long as a CUDA graph that reads it (an ``nn.Parameter`` over it keeps
+          the homing)::
+
+              from flashinfer import cake_locality
+
+              dev = w.device  # w: the contiguous (7168, 7168) float8_e4m3fn weight
+              ok = cake_locality.sm_table(dev) is not None
+              if ok and cake_locality.memory_at_full_clock(dev):
+                  w_homed = cake_locality.split_empty(w.shape, w.dtype, 25165824, dev)
+                  w_homed.copy_(w)
+                  cake_locality.reserve_launch_counters(2, dev)
+                  w = w_homed  # pass w.t() as b; b_descale is unchanged
+
+          The cut must be exactly 25165824 bytes (12 granules of 2 MiB); any
+          other placement, and any copy of ``w_homed``, is an ordinary weight.
+          A caller that does not home ``w`` loses nothing: no cell needs a
+          homed weight, and on an ordinary weight ``"auto"`` and ``"cake"``
+          run the whole programs, the measured route for it. Cost of homing:
+          every call on ``w_homed`` that no program serves (bfloat16 output,
+          the default, and ``m`` off the cells) runs the other backends on the
+          homed memory at 0.97-1.05x their time on an ordinary weight, and
+          CUTLASS (the untuned ``"auto"`` choice) at 0.82-1.16x by shape and
+          device (measured). Home ``w`` only when its decode calls use float16
+          output.
 
     batch_invariant: bool
         ``True`` runs the batch-invariant MXFP8 GEMM class in place of the

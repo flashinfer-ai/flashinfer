@@ -13,36 +13,45 @@
 # limitations under the License.
 """Host module of the generated BF16 lm_head program
 (``flashinfer.jit.cake_bf16_lm_head_gemm``): ``mm_bf16`` of a few tokens against a
-``(20480, 7168)`` vocabulary weight homed on the two dies of a ``sm_107a`` device.
+``(20480, 7168)`` vocabulary weight that the caller homed on the two dies of a
+``sm_107a`` device.
 
 ``logits = a @ b``: ``a`` is the contiguous ``(tokens, 7168)`` BF16 hidden states
-and ``b`` the transpose ``W.t()`` of the ``(20480, 7168)`` weight ``W`` that
-:func:`localize_weights` homed (rows ``[0, 10240)`` in die 0's memory, the rest
-in die 1's). The program is one launch over both dies' halves of ``W``: each
-cluster takes its 512-row tiles from its die's claim counters first, and the
-output is the same bits wherever a tile runs. It reads no workspace beyond the
-claim counters (:func:`flashinfer.cake_locality.launch_counters`).
+and ``b`` the transpose ``W.t()`` of the ``(20480, 7168)`` weight ``W``. The
+program is one launch over both dies' halves of ``W`` (rows ``[0, 10240)`` and
+``[10240, 20480)``): each cluster takes its 512-row tiles from its die's claim
+counters first, and the output is the same bits wherever a tile runs. It reads
+no workspace beyond the claim counters
+(:func:`flashinfer.cake_locality.launch_counters`).
+
+The program is only for a caller that homed ``W`` exactly as ``mm_bf16``'s
+docstring describes: one :func:`flashinfer.cake_locality.split_empty`
+allocation of ``W``, cut at :data:`HOMED_CUT` bytes, on the call's device. This
+module only detects that placement (:func:`weight_homed`); it never homes a
+weight.
 
 Routes (all host metadata, no tensor contents, no synchronization):
 
-- ``backend="cake"`` runs the program for ``W`` ``(20480, 7168)`` and 1-16
-  tokens (on any ``W`` placement; it is fast only on a homed one). Any other
-  call raises ``NotImplementedError`` with the reason.
+- ``backend="cake"`` runs the program on a homed ``W`` at 1-16 tokens. Any
+  other call raises ``NotImplementedError`` with the reason; on a ``W`` that is
+  not homed the error names the homing requirement (a caller that did not home
+  ``W`` must not pass ``backend="cake"``).
 - ``backend="auto"`` runs it only on a measured cell of
-  :data:`_CAKE_LM_HEAD_ROUTES` (a ``W`` homed by :func:`localize_weights`, tokens
-  1, 2, 4, 8 or 16, no bias, ``pdl=False``, bfloat16 output) and only where
-  :mod:`._cake_sm107a_decode` opens the route; every other call runs
-  ``mm_bf16``'s other backends exactly as before. Those read a homed ``W``
-  correctly but 1.03-1.06x more slowly than an ordinary one (measured at 17-128
-  tokens), so home only a ``W`` whose calls are mostly decode steps.
+  :data:`_CAKE_LM_HEAD_ROUTES` (a homed ``W``, tokens 1, 2, 4, 8 or 16, no
+  bias, ``pdl=False``, bfloat16 output) and only where
+  :mod:`._cake_sm107a_decode` opens the route; every other call, and every call
+  on a ``W`` that is not homed, runs ``mm_bf16``'s other backends exactly as
+  before. Those read a homed ``W`` correctly but more slowly than an ordinary
+  one: measured 1.39-1.65x the time at 17-64 tokens for cuDNN (the default),
+  untuned ``auto``, cuBLASLt and ``torch.mm``, 1.03-1.05x for autotuned ``auto``
+  at 17-32 tokens (up to 1.59x at 64 tokens on one of four devices) and
+  1.01-1.11x at 128 tokens.
 
 The first call of the program builds it through FlashInfer's JIT.
 """
 
 from __future__ import annotations
 
-import contextlib
-import functools
 from typing import Optional
 
 import torch
@@ -59,6 +68,9 @@ PROGRAM = "N16_P2_M128_DOMAIN"
 HOMED_SHAPE = (20480, 7168)
 #: Die 0's weight rows of a launch: half of W, a multiple of :data:`UNIT`.
 TWIN_M0 = 10240
+#: The byte cut of the measured placement: rows ``[0, 10240)`` in die 0's memory
+#: (70 granules of 2 MiB), the rest in die 1's.
+HOMED_CUT = TWIN_M0 * HOMED_SHAPE[1] * 2
 #: The weight rows of one cluster tile (2 CTA pairs of 128 rows).
 UNIT = 512
 #: The tokens of one tile.
@@ -99,27 +111,29 @@ _CAKE_LM_HEAD_ROUTES: dict[tuple[str, int, str, str, int, int, int], str] = {
     for tokens in (1, 2, 4, 8, 16)
 }
 _CELLS = frozenset(key[4:] for key in _CAKE_LM_HEAD_ROUTES)
+#: Token counts of every cell: most calls off the cells leave after one shape read.
+_CELL_TOKENS = frozenset(tokens for (_, _, tokens) in _CELLS)
+#: ``(tokens, T)`` of every cell: ``mm_bf16`` calls the ``auto`` route only for an
+#: output of one of these shapes and a homed ``b`` (no call before then).
+CELL_OUTPUTS = frozenset((tokens, t) for (t, _, tokens) in _CELLS)
 
 _PROGRAMS = gate.Programs("cake_bf16_lm_head_gemm", lambda identifier: ARGS)
 
 
-@functools.cache
-def _homed_cut(index: int) -> int:
-    """The byte cut of a weight :func:`localize_weights` homes on device ``index``."""
-    return TWIN_M0 * HOMED_SHAPE[1] * 2
-
-
-def weight_homed(b: torch.Tensor, index: int) -> bool:
-    """Whether ``b`` (``W.t()``) is a whole :func:`localize_weights` allocation of
-    device ``index`` at its cut. Reads an attribute of the storage."""
+def weight_homed(b: torch.Tensor, index: Optional[int] = None) -> bool:
+    """Whether ``b`` (``W.t()``) is a whole
+    :func:`flashinfer.cake_locality.split_empty` allocation of device ``index``
+    (default: ``b``'s device) cut at :data:`HOMED_CUT`: its homing record starts
+    at ``b`` and covers exactly its bytes. Reads an attribute of the storage; no
+    device work."""
     record = cake_locality.tensor_homing(b)
-    if record is None or record.device_index != index:
+    if record is None or record.cut != HOMED_CUT:
         return False
-    if (b.shape[1], b.shape[0]) != HOMED_SHAPE:
+    if record.device_index != (b.device.index if index is None else index):
         return False
-    if record.nbytes != b.numel() * b.element_size():
+    if tuple(b.shape[::-1]) != HOMED_SHAPE:
         return False
-    return record.cut == _homed_cut(index)
+    return record.nbytes == b.numel() * b.element_size()
 
 
 def launch_grid(program: str, M: int, N: int, L: int, M0: int) -> tuple[int, int, int]:
@@ -187,9 +201,14 @@ def dispatch(
     (``explicit=False``) returns ``False`` for a call it does not route, and an
     explicit call it cannot serve raises ``NotImplementedError``."""
     if not explicit:
-        if out_dtype != torch.bfloat16 or a.dim() != 2 or b.dim() != 2:
+        # The cheapest rejects first: a call off the cells or on a W that is not
+        # homed costs a few compares, one shape read and a storage attribute read.
+        if out_dtype != torch.bfloat16 or bias is not None or pdl:
             return False
-        if (b.shape[1], a.shape[1], a.shape[0]) not in _CELLS:
+        sa = a.shape
+        if len(sa) != 2 or sa[0] not in _CELL_TOKENS:
+            return False
+        if not weight_homed(b):  # the operands' devices are checked below
             return False
         if not gate.auto_open(a.device):
             return False
@@ -199,8 +218,15 @@ def dispatch(
     if reason is None:
         reason = gate.device_refusal(a.device)
     index = a.device.index
-    if reason is None and not explicit and not weight_homed(b, index):
-        return False
+    if reason is None and not weight_homed(b, index):
+        reason = (
+            "the program runs only on a W homed on the two dies of the device as "
+            "the 'cake' notes of mm_bf16's docstring describe (one "
+            "flashinfer.cake_locality.split_empty allocation of the "
+            f"{HOMED_SHAPE} W cut at {HOMED_CUT} bytes, on this device); this W "
+            "is not homed that way. A caller that did not home W must not pass "
+            "backend='cake': backend='auto' keeps mm_bf16's other backends"
+        )
     table = None
     if reason is None:
         table = cake_locality.sm_table(index)
@@ -241,65 +267,3 @@ def dispatch(
             gz,
         )
     return True
-
-
-def localize_weights(w: torch.Tensor) -> torch.Tensor:
-    """A copy of the lm_head weight ``w`` homed on the two dies of a 212-SM sm_107a
-    device: rows ``[0, 10240)`` in die 0's memory, the rest in die 1's, in one
-    virtual address range.
-
-    ``w`` is the contiguous ``(20480, 7168)`` bfloat16 weight or its transpose
-    ``w.t()`` (the ``b`` operand of :func:`flashinfer.mm_bf16`); the copy is
-    returned in the same orientation. Passing it as ``b`` makes
-    ``backend="auto"`` run the program at 1, 2, 4, 8 and 16 tokens.
-
-    Homing pays off only for those calls. Every other call on the returned
-    weight (17 or more tokens, a bias, ``pdl=True``, another output dtype, an
-    explicit stock backend) runs the API's other backends on the homed memory,
-    measured 1.03-1.06x slower than on an ordinary weight at 17-128 tokens.
-
-    Returns ``w`` itself, unhomed, when the call is under CUDA graph capture, when
-    ``w`` is not that weight (or its transpose) on a 212-SM sm_107a device with a
-    CUDA 13.5+ toolkit, when the device has no SM table, when its memory does not
-    run at its full clock, or when ``w`` is a tensor subclass with its own
-    ``__torch_dispatch__``. The checks that need no device work come first. Call
-    it once at load time, outside CUDA graph capture; keep the returned tensor
-    alive as long as a graph that reads it. An ``nn.Parameter`` comes back as a
-    parameter of the same class with the same ``requires_grad`` and a shallow
-    copy of its ``__dict__``.
-    """
-    if not isinstance(w, torch.Tensor) or w.device.type != "cuda" or w.dim() != 2:
-        raise ValueError("w must be a 2-D CUDA tensor")
-    transposed = not w.is_contiguous() and w.t().is_contiguous()
-    rows = w.t() if transposed else w
-    if not rows.is_contiguous():
-        raise ValueError("w must be a contiguous (T, K) weight or its transpose")
-    if rows.dtype != torch.bfloat16 or tuple(rows.shape) != HOMED_SHAPE:
-        return w
-    if type(w).__torch_dispatch__ is not torch.Tensor.__torch_dispatch__:
-        return w
-    index = (
-        w.device.index if w.device.index is not None else torch.cuda.current_device()
-    )
-    if torch.cuda.is_current_stream_capturing():
-        return w
-    if gate.device_refusal(torch.device("cuda", index)) is not None:
-        return w
-    if cake_locality.sm_table(index) is None:
-        return w
-    if not cake_locality.memory_at_full_clock(index):
-        return w
-    cut = _homed_cut(index)
-    if cut % cake_locality.granularity(index):
-        return w
-    homed = cake_locality.split_empty(tuple(rows.shape), rows.dtype, cut, index)
-    with torch.no_grad():
-        homed.copy_(rows)
-    with contextlib.suppress(Exception):
-        cake_locality.reserve_launch_counters(COUNTER_WORDS, index)
-    result = homed.t() if transposed else homed
-    if isinstance(w, torch.nn.Parameter):
-        parameter = torch.Tensor._make_subclass(type(w), result, w.requires_grad)
-        parameter.__dict__.update(w.__dict__)
-        return parameter
-    return result
