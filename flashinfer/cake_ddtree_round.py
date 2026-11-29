@@ -435,7 +435,10 @@ def codebook_spec() -> Spec:
 # Sizes of the persistent programs' cross-CTA scratch per target, fixed by
 # each program's build (its GEMM tiling and attention split for that target):
 # float32 partial sums, int32 tile counters, attention partial outputs and
-# row statistics.  Every other workspace shape is target independent.
+# row statistics.  Every other workspace shape is target independent.  The
+# CPU test tests/cpu/cake/test_cake_ddtree_round_workspace.py checks these
+# sizes, the barrier words and the TMA-encoded phase buffers against the
+# generated kernels and bindings.
 _SCRATCH = {
     "sm_110a": dict(draft_partials=524288, draft_counters=342, draft_o_part=163840, draft_ml_part=2560,
                     verify_partials=262144, verify_counters=5760,
