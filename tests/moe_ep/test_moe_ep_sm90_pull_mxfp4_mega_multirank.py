@@ -1,7 +1,6 @@
 """1/2/4/8-rank correctness for production SM90 Humming MXFP4 MegaMoE.
 
-Launch this file in its own process because the SM90 and SM100 CuTeDSL drops
-use colliding top-level module names::
+Run with one process per GPU::
 
     torchrun --nproc_per_node=2 -m pytest \
         tests/moe_ep/test_moe_ep_sm90_pull_mxfp4_mega_multirank.py -v \
@@ -39,7 +38,7 @@ import pytest
 
 # Import only the public shim boundary.  The package keeps CUDA/CuTe imports
 # lazy, while also preserving the SM90/SM100 process-isolation guard.
-pytest.importorskip("flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel")
+pytest.importorskip("flashinfer.moe_ep.shims.sm90.cutedsl_megamoe")
 
 
 HIDDEN = 128
@@ -298,9 +297,7 @@ def _fast_fp8_mm(a, b):
 
 def _swiglu_sm90_formula(gate, up):
     """Independent bit-match of the SM90 exp2/reciprocal SwiGLU formula."""
-    from flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel import (
-        _swiglu_pair_hw_match_cuda,
-    )
+    from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import _swiglu_pair_hw_match_cuda
 
     return _swiglu_pair_hw_match_cuda(gate, up)
 
@@ -518,6 +515,14 @@ def _run_raw_oracle(
         **selectors,
     )
     fc2_act_scale_k = config.fc2_act_scale_k
+    if fc2_act_scale_k is None:
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_mxfp4 import (
+            default_fp4_fc2_act_scale_k,
+        )
+
+        fc2_act_scale_k = default_fp4_fc2_act_scale_k(
+            world_size * LOCAL_EXPERTS, world_size
+        )
     registry_kernel = create_mega_kernel(config)
     runtime = bootstrap_moe_ep_runtime(
         bootstrap,
@@ -592,6 +597,16 @@ def _run_raw_oracle(
         second_repeat = layer.forward(tensors(launches[1])).clone()
         torch.cuda.synchronize()
         torch.testing.assert_close(second_repeat, second, atol=0.0, rtol=0.0)
+        if isinstance(tactic, dict):
+            # The pull fields do not change outputs: check that the requested
+            # ones reached the kernel instead of the serial, unrotated pull
+            # (tactic="heuristic" resolves them in the shim).
+            token_comm = layer._staged_workspace._frontend._mega.kernel.token_comm
+            assert token_comm.pull_batch == tactic.get("dispatch_pull_batch", 1)
+            assert token_comm.pull_rotate == tactic.get("dispatch_pull_rotate", False)
+            assert token_comm.compact_pull_buffer == tactic.get(
+                "compact_pull_buffer", False
+            )
         if capture_graph:
             dist.barrier()
             graph = torch.cuda.CUDAGraph()
@@ -679,8 +694,8 @@ def test_moe_ep_sm90_pull_mxfp4_h128_independent_oracle(monkeypatch, tile_k):
 @pytest.mark.gpu_2
 @pytest.mark.arch_hopper
 def test_moe_ep_sm90_pull_mxfp4_default_config_independent_oracle(monkeypatch):
-    """No selectors and no h block: the heuristic M256 tactic with the
-    default 1x128 FC2-activation scales."""
+    """No selectors and no h block: the heuristic tactic with the
+    shape-selected FC2-activation scales (1x64 for this layout)."""
     import sys
 
     from flashinfer.moe_ep import Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig
@@ -688,7 +703,7 @@ def test_moe_ep_sm90_pull_mxfp4_default_config_independent_oracle(monkeypatch):
     default = Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig(
         intermediate_size=768, top_k=2
     )
-    assert default.fc2_act_scale_k == 128
+    assert default.fc2_act_scale_k is None
     module = sys.modules[__name__]
     monkeypatch.setattr(module, "HIDDEN", 1024)
     monkeypatch.setattr(module, "INTERMEDIATE", 768)
@@ -715,7 +730,7 @@ def test_moe_ep_sm90_pull_mxfp4_h128_default_tactics_independent_oracle(
     dedup and cluster choices (every default is M256 cooperative)."""
     import sys
 
-    from flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel import (
+    from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import (
         hopper_mxfp4_default_tactic,
     )
 
@@ -731,21 +746,51 @@ def test_moe_ep_sm90_pull_mxfp4_h128_default_tactics_independent_oracle(
 
 @pytest.mark.gpu_2
 @pytest.mark.arch_hopper
-@pytest.mark.parametrize("tail_pairs", (False, True), ids=("folded", "folded-tail"))
-def test_moe_ep_sm90_pull_mxfp4_m256_n64_k128_independent_oracle(
-    monkeypatch, tail_pairs
+@pytest.mark.parametrize(
+    "tile_n,tail_pairs,pull,tokens",
+    [
+        (64, False, {}, 129),
+        (64, True, {}, 129),
+        (72, False, {}, 129),
+        (72, False, {}, 200),
+        (80, False, {}, 129),
+        (80, False, {}, 200),
+        (80, True, {}, 129),
+        (64, False, {"dispatch_pull_batch": 2, "dispatch_pull_rotate": True}, 200),
+        (64, False, {"dispatch_pull_batch": 3, "dispatch_pull_rotate": True}, 200),
+        (64, False, {"compact_pull_buffer": True, "dispatch_pull_rotate": True}, 129),
+    ],
+    ids=(
+        "n64",
+        "n64-tail",
+        "n72",
+        "n72-multitile",
+        "n80",
+        "n80-multitile",
+        "n80-tail",
+        "n64-pull2-rotate",
+        "n64-pull3-rotate",
+        "n64-compact-rotate",
+    ),
+)
+def test_moe_ep_sm90_pull_mxfp4_m256_k128_independent_oracle(
+    monkeypatch, tile_n, tail_pairs, pull, tokens
 ):
-    """Folded K128 candidates match raw math across full and partial N64 tiles."""
+    """Folded K128 tiles (N64 across a tile boundary, partial and multi-tile N72/N80)
+    and the pull-buffer variants match raw math."""
     import sys
 
     module = sys.modules[__name__]
     monkeypatch.setattr(module, "HIDDEN", 2560)
     monkeypatch.setattr(module, "INTERMEDIATE", 640)
-    # EP2 routes 64/65 rows per expert, crossing an N64 tile boundary.
-    monkeypatch.setattr(module, "TOKENS_PER_RANK", 129)
+    # With 129 tokens EP2 routes 64/65 rows per expert: across an N64 tile
+    # boundary, and into one partial N72/N80 tile. With 200 tokens (about 100
+    # rows per expert) N72/N80 run a full tile and a partial one, and a batched
+    # pull has more rows per rank than one pass of its 132 * batch slots.
+    monkeypatch.setattr(module, "TOKENS_PER_RANK", tokens)
     tactic = dict(
         _fused_tactic(),
-        mma_tiler_mnk=(256, 64, 128),
+        mma_tiler_mnk=(256, tile_n, 128),
         cluster_shape_mnk=(1, 2, 1) if tail_pairs else (1, 1, 1),
         group_hint=132 if tail_pairs else 330,
         num_sched_stages=1,
@@ -754,6 +799,9 @@ def test_moe_ep_sm90_pull_mxfp4_m256_n64_k128_independent_oracle(
         fc1_early_done_publish=True,
         tail_split_pairs=tail_pairs,
     )
+    # Rows in flight per dispatch warp, the rotated row assignment, and the
+    # serial rotated loop on the compact buffer.
+    tactic.update(pull)
     _run_raw_oracle("cross_rank", tactic=tactic)
 
 
@@ -922,9 +970,7 @@ def test_moe_ep_sm90_pull_mxfp4_tail_candidates_other_shapes(
     """Execute normal tuning candidates beyond the original model/EP shape."""
     import sys
 
-    from flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel import (
-        hopper_mxfp4_candidates,
-    )
+    from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import hopper_mxfp4_candidates
 
     module = sys.modules[__name__]
     for field, value in (
@@ -993,16 +1039,20 @@ def test_moe_ep_sm90_pull_mxfp4_offset_m_boundary(
 @pytest.mark.gpu_4
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
-    "hidden,tile,dedup,tail,routing_pattern",
+    "hidden,tile,dedup,tail,routing_pattern,tokens,pairs",
     [
-        (256, (128, 32, 256), False, False, "cross_rank"),
-        (256, (256, 64, 256), True, False, "sparse_owner"),
-        (7168, (256, 64, 256), False, False, "cross_rank"),
-        (7168, (256, 64, 256), False, True, "cross_rank"),
+        (256, (128, 32, 256), False, False, "cross_rank", 8, False),
+        (256, (256, 64, 256), True, False, "sparse_owner", 8, False),
+        (7168, (256, 64, 256), False, False, "cross_rank", 8, False),
+        (7168, (256, 64, 256), False, True, "cross_rank", 8, False),
+        # K256 N72/N80 token tiles: 100 rows per expert fill one tile and part of
+        # a second; N80 also runs tail-split pairs on a (1, 2, 1) cluster.
+        (7168, (256, 72, 256), False, False, "cross_rank", 100, False),
+        (7168, (256, 80, 256), False, False, "cross_rank", 100, True),
     ],
 )
 def test_moe_ep_sm90_pull_mxfp4_local_optimizations_independent_oracle(
-    monkeypatch, hidden, tile, dedup, tail, routing_pattern
+    monkeypatch, hidden, tile, dedup, tail, routing_pattern, tokens, pairs
 ):
     """Small expert/I fixture, independent raw math; never a perf substitute."""
     import sys
@@ -1010,6 +1060,8 @@ def test_moe_ep_sm90_pull_mxfp4_local_optimizations_independent_oracle(
     module = sys.modules[__name__]
     monkeypatch.setattr(module, "HIDDEN", hidden)
     monkeypatch.setattr(module, "INTERMEDIATE", 256)
+    # cross_rank routes TOKENS_PER_RANK rows to each expert at EP4.
+    monkeypatch.setattr(module, "TOKENS_PER_RANK", tokens)
     tactic = dict(
         _fused_tactic(),
         mma_tiler_mnk=tile,
@@ -1017,6 +1069,8 @@ def test_moe_ep_sm90_pull_mxfp4_local_optimizations_independent_oracle(
         fc2_tail_n8=tail,
         fc1_ready_mode="tile",
     )
+    if pairs:
+        tactic.update(cluster_shape_mnk=(1, 2, 1), tail_split_pairs=True)
     _run_raw_oracle(
         routing_pattern,
         tactic=tactic,
@@ -1052,10 +1106,8 @@ def test_mxfp4_bulk_offsets_match_cpasync_after_repeat_and_reset(
         preprocess_sm90_pull_mxfp4_mega_weights,
     )
     from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
-    from flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel.shim import (
-        hopper_mxfp4,
-    )
-    from flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel.shim.comm import (
+    from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import hopper_mxfp4
+    from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.comm import (
         reset_compiled_mega_workspaces,
     )
 
@@ -1132,6 +1184,7 @@ def test_mxfp4_bulk_offsets_match_cpasync_after_repeat_and_reset(
                 # The host compile identity and device specialization must both
                 # select the existing non-bulk copy implementation for control.
                 kernel_module = sys.modules[
+                    "flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification."
                     "moe_hopper_fp8.kernel_mxfp4_fp8_glu_fc12_swapab"
                 ]
                 for module in (hopper_mxfp4, kernel_module):

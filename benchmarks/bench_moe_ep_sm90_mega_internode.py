@@ -670,13 +670,12 @@ class _Fc12Experts:
         import cutlass.torch as cutlass_torch
         import cutlass.utils as cutlass_utils
 
-        import flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel  # noqa: F401  (src/ on sys.path)
-        from common.megamoe_constants import (
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.common.megamoe_constants import (
             Fp8E8M0SfVecSize,
             Fp8Fc2ActivationScaleK,
             SfPaddingBlock,
         )
-        from moe_hopper_fp8.heuristic_config import select_heuristic_config
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.heuristic_config import select_heuristic_config
 
         args, e = self.args, self.experts
         h, k, inter = args.hidden, args.top_k, args.intermediate
@@ -688,11 +687,11 @@ class _Fc12Experts:
             num_topk=args.top_k,
         ).config
         if c.swap_ab:
-            from moe_hopper_fp8.kernel_fp8_glu_fc12_swapab import (
+            from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.kernel_fp8_glu_fc12_swapab import (
                 Sm90SwapABSwigluFp8Fc12Kernel as Kernel,
             )
         else:
-            from moe_hopper_fp8.kernel_fp8_glu_fc12 import (
+            from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.kernel_fp8_glu_fc12 import (
                 Sm90SwigluFp8Fc12Kernel as Kernel,
             )
         self.tile = c.mma_tiler_mnk[1] if c.swap_ab else c.mma_tiler_mnk[0]
@@ -1027,7 +1026,7 @@ def _run_baselines(args, rank, world, per_node):
     dist.init_process_group("gloo")
     from flashinfer.autotuner import autotune, set_autotune_process_group
     from flashinfer.fused_moe.core import get_cutlass_fused_moe_module
-    from flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel import (
+    from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import (
         Fp8BlockScaleK,
         quantize_fp8_per_token_block,
     )
@@ -1181,7 +1180,7 @@ def main():
     from flashinfer.moe_ep.backends.mega.kernel.sm90.fp8_fp8_bf16_pull_cutedsl.staging import (
         stage_mega_moe_inputs,
     )
-    from flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel import (
+    from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import (
         get_symm_buffer_for_hopper_fp8_mega_moe,
         hopper_fp8_mega_moe,
     )
@@ -1198,7 +1197,7 @@ def main():
     else:
         if world != per_node:
             raise SystemExit("--mode intranode runs inside one node")
-        from flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel import (
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import (
             init_dist,
         )
 

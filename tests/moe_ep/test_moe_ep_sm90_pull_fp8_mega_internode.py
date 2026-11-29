@@ -273,7 +273,7 @@ def _oracle_reference(
 ):
     import torch
 
-    from flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel import (
+    from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import (
         Fp8BlockScaleK,
         compute_megamoe_reference_fp8,
     )
@@ -345,7 +345,7 @@ def _run_internode(
     from flashinfer.moe_ep.backends.mega.kernel.sm90.fp8_fp8_bf16_pull_cutedsl.staging import (
         stage_mega_moe_inputs,
     )
-    from flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel import (
+    from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import (
         get_symm_buffer_for_hopper_fp8_mega_moe,
         hopper_fp8_mega_moe,
     )
@@ -607,7 +607,7 @@ def test_moe_ep_sm90_pull_fp8_internode_kernel_layout(
 
     import cutlass.utils as cutlass_utils
 
-    import flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel as pkg
+    import flashinfer.moe_ep.shims.sm90.cutedsl_megamoe as pkg
 
     # The only device query on the build path (occupancy-aware group size).
     monkeypatch.setattr(

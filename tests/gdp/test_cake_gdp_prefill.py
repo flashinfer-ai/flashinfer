@@ -33,11 +33,20 @@ k L2 normalization, ``g = None`` / ``beta = None`` from a zero state (and the
 refusal of those calls with an initial state or a pool, which no exported SM90
 program serves), FP16 I/O, caller-provided output and state buffers, the scale
 values, the 18 prefill performance rows, empty batches, sequence independence,
-bitwise reproducibility, the launch count and one launch of every exported
-prefill program.
+bitwise reproducibility, the batch body route (one body and one launch per
+call: the V6 body's warm-up split programs for gated calls with a long
+sequence that fills a slot per SM, the V6 fork-order body for short sequences
+and for calls without a state, the merged body's unit and gate-saturation
+split programs for unit calls and for batches whose long sequences make the
+split the faster whole-batch kernel, the short and empty sequences in the same
+launch; checked against the sequences alone), the launch count, CUDA Graph
+capture and replay of a mixed batch (and the explicit failure of a V6 split
+graph replayed on other lengths), and one launch of every exported prefill
+program.  ``test_cake_gdp_prefill_route.py`` covers the route arithmetic and
+the registry without a GPU.
 
 This suite exercises the backend package alone: it names the package once,
-through ``tests.test_helpers.cake_package``, and imports nothing else from
+through ``tests.cake.test_helpers.cake_package``, and imports nothing else from
 flashinfer, so a build that vendors the package under another import path runs
 it unchanged after pointing that table entry at its package.  The
 ``flashinfer.gdp_prefill.chunk_gated_delta_product(backend="cake")`` route is
@@ -48,14 +57,18 @@ from __future__ import annotations
 
 import dataclasses
 import itertools
+import json
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 from typing import Optional
 
 import pytest
 import torch
 
-from tests.test_helpers.cake_package import cake_package
+from tests.cake.test_helpers.cake_package import cake_package
 
 pkg = cake_package("cake_gdp")
 cake_build = cake_package("cake_gdp", "cake_build")
@@ -81,33 +94,50 @@ UNUSED_SLOTS = 2  # pool rows no sequence names, which must come back bitwise
 SENTINEL = 7.5
 L2NORM_EPS = 1e-6
 # The flag sets the SM90 prefill route carries (use_initial_state, use_state_indices, store_final_state,
-# unit_gates, unit_beta): the gate-tensor programs and the unit programs from a zero state.
-ROUTED_FLAGS = {
+# unit_gates, unit_beta), per kernel body.  The V6 fork-order body (``prefill_sm90_v6``): the three gate-tensor
+# programs, every one storing a final state (a call keeping none gets a discard record); the body route of record
+# sends it every sequence under ``ROUTE_MIN_CHUNKS_P3`` chunks and every call without an initial and a final state.
+V6_FLAGS = {
     (False, False, True, False, False),
     (True, False, True, False, False),
     (True, True, True, False, False),
-    (False, False, False, False, False),
-    (
-        False,
-        False,
-        True,
-        True,
-        False,
-    ),  # g=None: the unit-gate program starts from zeros and stores the final state
-    (False, False, True, False, True),  # beta=None: the unit-beta program
 }
-# The gate-saturation split programs (``split_items``): the three gated flag sets that store a final state, reached
-# when the split rule of record over the host copy of ``cu_seqlens`` (``cu_seqlens_cpu``, else ``cu_seqlens.cpu()``)
-# cuts a long sequence into items.
+# The merged body (``prefill_sm90``): the unit programs from a zero state (g=None: the unit-gate program, which
+# stores the final state; beta=None: the unit-beta program) ...
+UNIT_FLAGS = {
+    (False, False, True, True, False),
+    (False, False, True, False, True),
+}
+# ... and the gate-saturation split programs (``split_items``) of the three gated flag sets, which run the
+# merged-class sequences (at least ``ROUTE_MIN_CHUNKS_P3`` chunks and the split items cheaper than the V6 steps;
+# the split rule of record over the host copy of ``cu_seqlens`` -- ``cu_seqlens_cpu``, else ``cu_seqlens.cpu()`` --
+# always cuts such a sequence).  The merged body routes no exact gate-tensor program any more.
 SPLIT_FLAGS = {
     (False, False, True, False, False),
     (True, False, True, False, False),
     (True, True, True, False, False),
 }
-SPLIT_LENS = (
-    4097,
-    1000,
-)  # a batch the rule cuts on every exported device (items > N x H)
+# ... and the warm-up split programs of the V6 body (``split_items`` twins of its three programs), which run a gated
+# call whose ``prefill_v6_sm90_plan`` pays (a long sequence whose head-major chunks fill a slot per SM -- on 132 SMs
+# an 8192-token sequence at n = 3 from H = 8 on -- and the plan lighter than the V6 program's tiles), every sequence
+# of the batch in the one launch.
+V6_SPLIT_FLAGS = V6_FLAGS
+# ... and the V6 pool programs with the write slot table (``use_output_state_indices``; ABI v2.3): the
+# pool-indexed flag set for an FP32, a BF16 and an FP16 pool, then the warm-up split twin of each.  A BF16 / FP16
+# state or ``output_state_indices`` runs them (``tests/gdp/test_cake_gdp_prefill_state_sm90.py``).
+V6_POOL_FLAGS = (True, True, True, False, False)
+V6_POOL_DTYPES = ("f32", "bf16", "f16")
+# The exact programs of the route: every routed program but the split ones.
+ROUTED_FLAGS = V6_FLAGS | UNIT_FLAGS
+# A batch of two 384-chunk sequences at n = 3, merged-class at the head counts the tests pass it (3 and 10; every
+# test asserts the class through the route), and the mixed-class batch of record: at H = 10 its long sequences are
+# merged-class and the short and the empty one V6-class (``[P3, V6, V6, P3]``).  At H = 10 (and not at H = 3) a
+# 384-chunk sequence is balanced on 132 SMs, so these batches run the V6 split program there; at H = 3 the merged
+# body's split program.
+MERGED_LENS = (8192, 8192)
+MIXED_LENS = (8192, 1000, 0, 8192)
+MIXED_H = 10
+MERGED_H = 3
 
 
 def _device() -> torch.device:
@@ -477,6 +507,67 @@ def _run_and_check(c: Case) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     return out, state
 
 
+def _classes(c: Case) -> list[str]:
+    """The body of every sequence of ``c`` under the route of record on this device, with the flags the backend
+    derives from the call: a program stores a final state when the call keeps one, reads an initial state (a pool
+    case carries its initial pool) or runs a unit program."""
+    stores = c.final or c.initial != "none" or c.unit_g or c.unit_beta
+    return loader.prefill_body_classes(
+        (0, *itertools.accumulate(c.lens)),
+        c.n,
+        c.H,
+        loader.sm_count(0),
+        store_final_state=stores,
+        unit_gates=c.unit_g,
+        unit_beta=c.unit_beta,
+        total_tokens=c.T,
+    )
+
+
+def _body(c: Case) -> str:
+    """The one body of the call ``c`` under the batch route on this device (``prefill_batch_body`` with the flags
+    the backend derives from the call, as ``_classes``)."""
+    stores = c.final or c.initial != "none" or c.unit_g or c.unit_beta
+    return loader.prefill_batch_body(
+        (0, *itertools.accumulate(c.lens)),
+        c.n,
+        c.H,
+        loader.sm_count(0),
+        store_final_state=stores,
+        unit_gates=c.unit_g,
+        unit_beta=c.unit_beta,
+        total_tokens=c.T,
+    )
+
+
+def _v6_split_of(lens: tuple[int, ...], n: int, H: int) -> bool:
+    """Whether a gated call of ``lens`` runs a V6 split program on this device (its plan pays)."""
+    return loader.prefill_v6_sm90_plan(
+        (0, *itertools.accumulate(lens)),
+        num_heads=H,
+        num_householder=n,
+        sm_count=loader.sm_count(0),
+    ).split
+
+
+def _v6_split(c: Case) -> bool:
+    """Whether the call ``c`` runs a V6 split program (a gated call whose plan pays)."""
+    return not (c.unit_g or c.unit_beta) and _v6_split_of(c.lens, c.n, c.H)
+
+
+def _launch(c: Case) -> tuple[str, bool]:
+    """The body of the one launch of ``c`` and whether its program is a split program."""
+    if _v6_split(c):
+        return loader.ROUTE_BODY_V6, True
+    body = _body(c)
+    return body, body == loader.ROUTE_BODY_P3 and not (c.unit_g or c.unit_beta)
+
+
+# A mixed bench row: four one-token sequences then one 8192-token sequence at H = 10: one V6 split launch (the long
+# sequence balanced on a slot per SM, the one-token rows on the least-loaded CTAs).
+BENCH_MIXED_LENS = (1, 1, 1, 1, 8192)
+
+
 # ---------------------------------------------------------------------------
 # Correctness matrix
 # ---------------------------------------------------------------------------
@@ -530,6 +621,30 @@ def test_write_only_pool_begins_at_zeros() -> None:
     _check(c, out, state)
 
 
+@pytest.mark.parametrize("H", (MERGED_H, MIXED_H))
+def test_write_only_pool_begins_at_zeros_on_the_split_route(H: int) -> None:
+    """A single L = 8192, n = 3 sequence (384 chunks) runs a split program on 132 SMs: at H = 3 the merged body's
+    (a merged-class row, cut into p > 1 items), at H = 10 the V6 body's (a balanced row).  With ``state_indices``,
+    an output pool and no ``initial_state`` the sequence begins at zeros, its final state lands in the named slot
+    and the other pool rows keep their pre-launch values."""
+    c = _make(Case(lens=(8192,), H=H, n=3, initial="pool_disjoint", seed=11))
+    c.initial_state, c.initial_before = None, None
+    c.output_state.fill_(SENTINEL)
+    c.output_state_before = c.output_state.clone()
+    sm_count = loader.sm_count(0)
+    if H == MIXED_H:
+        assert _v6_split(c)
+    else:
+        assert not _v6_split(c)
+        classes = loader.prefill_body_classes(c.cu_host, c.n, c.H, sm_count)
+        assert classes == [loader.ROUTE_BODY_P3], classes
+        (chunks,) = loader.route_chunk_steps(c.cu_host, c.n)
+        p, _span = loader.split_count(chunks, c.H, c.n, sm_count)
+        assert chunks == 384 and p > 1, (chunks, p, sm_count)
+    out, state = _run(c)
+    _check(c, out, state)
+
+
 @pytest.mark.parametrize("final", (True, False))
 def test_invalid_pool_slots(final: bool) -> None:
     """A negative or out-of-range slot: the sequence begins at zeros, its output rows are written, nothing is
@@ -561,6 +676,10 @@ def test_int64_metadata() -> None:
         Case(
             lens=(129, 64), H=2, n=1, initial="given", index_dtype=torch.int64, seed=10
         )
+    )
+    # The plain fork-order program reads int32 metadata only: the backend casts the int64 cu_seqlens for it.
+    _run_and_check(
+        Case(lens=(129, 1000, 0, 65), H=3, n=3, index_dtype=torch.int64, seed=12)
     )
 
 
@@ -805,6 +924,123 @@ def test_sequences_are_independent() -> None:
         assert torch.equal(alone[1][0], state[seq]), seq
 
 
+@pytest.mark.parametrize("initial", ("none", "given", "pool_disjoint", "pool_same"))
+@pytest.mark.parametrize("final", (True, False))
+def test_mixed_batch_matches_the_sequences_alone(initial: str, final: bool) -> None:
+    """The mixed batch of record (two long sequences, balanced at H = 10 on 132 SMs, around a short and an empty
+    one) is one launch of the V6 split program of its flags for the whole batch and satisfies the FP64 reference.
+    Every sequence, and the long pair, run alone gives the same bits as in the batch (its output rows, its final
+    state slot) when it runs the same program alone: a long sequence's rows depend on its own length only.  A
+    sequence that runs another program alone (the short one) is held to the reference only.  An empty sequence
+    copies its initial state under every program, so it is always compared bitwise.  The pool rows of the other
+    sequences stay untouched."""
+    c = Case(lens=MIXED_LENS, H=MIXED_H, n=3, initial=initial, final=final, seed=30)
+    V6, P3 = loader.ROUTE_BODY_V6, loader.ROUTE_BODY_P3
+    if final or initial != "none":
+        assert _classes(c) == [P3, V6, V6, P3]
+    else:
+        assert _classes(c) == [V6] * c.N
+    assert _v6_split(c)
+    launch = _launch(c)
+    out, state = _run_and_check(c)
+    device = _device()
+    sm_count = loader.sm_count(0)
+    stores = c.final or c.initial != "none"
+    groups = [[seq] for seq in range(c.N)] + [
+        [seq for seq, cls in enumerate(_classes(c)) if cls == P3]
+    ]
+    for group in groups:
+        if not group:
+            continue
+        lens = [c.offsets[seq + 1] - c.offsets[seq] for seq in group]
+        if _v6_split_of(tuple(lens), c.n, c.H):
+            alone_launch = (V6, True)
+        else:
+            alone_body = loader.prefill_batch_body(
+                (0, *itertools.accumulate(lens)),
+                c.n,
+                c.H,
+                sm_count,
+                store_final_state=stores,
+            )
+            alone_launch = (alone_body, alone_body == P3)
+        if alone_launch != launch and sum(lens):
+            continue  # another program alone: the FP64 reference above holds it
+        rows = torch.cat(
+            [torch.arange(c.offsets[seq], c.offsets[seq + 1]) for seq in group]
+        ).to(device)
+        rows_n = (rows[:, None] * c.n + torch.arange(c.n, device=device)).reshape(-1)
+        group_t = torch.tensor(group, device=device)
+        kwargs = dict(
+            num_householder=c.n,
+            output_final_state=c.final,
+            cu_seqlens=torch.tensor([0, *lens])
+            .cumsum(0)
+            .to(device=device, dtype=torch.int32),
+        )
+        pool = None
+        if c.pool:
+            # The alone call reads the pool values the batch read and writes a fresh copy of the output pool.
+            before = (
+                c.initial_before if c.initial == "pool_same" else c.output_state_before
+            )
+            pool = before.clone()
+            kwargs.update(
+                initial_state=pool if c.initial == "pool_same" else c.initial_before,
+                state_indices=c.state_indices.index_select(0, group_t),
+            )
+            if c.final:
+                kwargs["output_state"] = pool
+        elif c.initial == "given":
+            kwargs["initial_state"] = c.initial_before.index_select(
+                0, group_t
+            ).contiguous()
+        alone = cake_chunk_gated_delta_product(
+            c.q.index_select(0, rows),
+            c.k.index_select(0, rows_n),
+            c.v.index_select(0, rows_n),
+            c.g.index_select(0, rows),
+            c.beta.index_select(0, rows_n),
+            **kwargs,
+        )
+        out_alone = alone[0] if c.final else alone
+        assert torch.equal(out_alone, out.index_select(0, rows)), group
+        if not c.final:
+            continue
+        if c.pool:
+            assert alone[1] is pool
+            written = {c.slots[seq] for seq in group}
+            for row in range(c.pool_rows):
+                expected = state[row] if row in written else before[row]
+                assert torch.equal(pool[row], expected), (group, row)
+        else:
+            for i, seq in enumerate(group):
+                assert torch.equal(alone[1][i], state[seq]), (group, seq)
+
+
+@pytest.mark.parametrize("H", (MERGED_H, MIXED_H))
+@pytest.mark.parametrize("initial", ["given", "pool_disjoint"])
+def test_merged_batch_with_empty_sequences(initial: str, H: int) -> None:
+    """Two merged-class long sequences around two empty ones: one split launch over the four sequences -- the
+    merged body's at H = 3 (an empty sequence is one item per head with no chunk), the V6 body's at H = 10 (the
+    long sequences balanced, an empty sequence one row per head with no chunk); the empty sequences' final states
+    are the bitwise copies of their initial states (zeros from a zero record), the long sequences match the FP64
+    reference and their output rows are the whole output."""
+    c = Case(lens=(8192, 0, 0, 8192), H=H, n=3, initial=initial, final=True, seed=31)
+    V6, P3 = loader.ROUTE_BODY_V6, loader.ROUTE_BODY_P3
+    assert _classes(c) == [P3, V6, V6, P3]
+    assert _launch(c) == ((V6, True) if H == MIXED_H else (P3, True))
+    out, state = _run_and_check(c)
+    assert out.shape[0] == c.offsets[-1]
+    for seq in (1, 2):
+        if c.pool:
+            row = c.slots[seq]
+            before = c.initial_before if c.initial == "pool_same" else c.initial_before
+            assert torch.equal(state[row], before[row]), (seq, row)
+        else:
+            assert torch.equal(state[seq], c.initial_before[seq]), seq
+
+
 def _count_device_events(call) -> list[str]:
     from torch.profiler import ProfilerActivity, profile
 
@@ -825,21 +1061,14 @@ def _count_device_events(call) -> list[str]:
 
 def test_single_launch() -> None:
     """BF16 normalized inputs, FP32 gates, an initial state and a kept final state, the host copy of ``cu_seqlens``
-    given and a batch the split rule leaves whole: the call launches the kernel alone (no fill, cast, copy or plan
-    kernel).  Without the host copy the call adds the one device-to-host copy of ``cu_seqlens``.  A batch the rule
-    cuts adds the item table upload and the workspace zero before its one kernel."""
-    sm_count = loader.sm_count(0)
+    given and a uniform V6 batch: the call launches the kernel alone (no fill, cast, copy or plan kernel).  Without
+    the host copy the call adds the one device-to-host copy of ``cu_seqlens``.  A uniform merged batch adds the
+    workspace zero before its one kernel (its item table is cached on the device after the first call), and so does
+    a batch with a balanced sequence on the V6 split program.  A mixed batch -- one-token sequences beside a long
+    one, and the mixed batch of record -- is likewise one Cake kernel: no second launch, no gather or scatter of its
+    tokens, no copy."""
     c = _make(Case(lens=(400,) * 8, H=24, n=3, initial="given", cu_cpu=True, seed=26))
-    assert (
-        loader.prefill_split_table(
-            c.offsets,
-            num_heads=24,
-            num_householder=3,
-            sm_count=sm_count,
-            total_tokens=c.T,
-        )
-        is None
-    )
+    assert _body(c) == loader.ROUTE_BODY_V6
     _check(c, *_run(c))  # warm-up
     names = _count_device_events(lambda: _run(c))
     assert len(names) == 1 and "cake_gdp" in names[0], names
@@ -847,23 +1076,193 @@ def test_single_launch() -> None:
     names_sync = _count_device_events(lambda: _run(c))
     assert [name for name in names_sync if "cake_gdp" in name] == names, names_sync
     assert sum("Memcpy" in name for name in names_sync) == 1, names_sync
-    s = _make(Case(lens=(1024,) * 4, H=24, n=3, initial="given", cu_cpu=True, seed=26))
-    assert (
-        loader.prefill_split_table(
-            s.offsets,
-            num_heads=24,
-            num_householder=3,
-            sm_count=sm_count,
-            total_tokens=s.T,
+    for lens, H in (
+        (MERGED_LENS, MERGED_H),
+        (MERGED_LENS, MIXED_H),
+        (BENCH_MIXED_LENS, MIXED_H),
+        (MIXED_LENS, MIXED_H),
+    ):
+        m = _make(Case(lens=lens, H=H, n=3, initial="given", cu_cpu=True, seed=26))
+        expected = (
+            loader.ROUTE_BODY_V6 if H == MIXED_H else loader.ROUTE_BODY_P3,
+            True,
         )
-        is not None
+        assert _launch(m) == expected, (lens, H)
+        _check(m, *_run(m))  # warm-up
+        names_m = _count_device_events(lambda m=m: _run(m))
+        kernels = [name for name in names_m if "cake_gdp" in name]
+        assert len(kernels) == 1 and names_m[-1] == kernels[0], (lens, names_m)
+        assert len(names_m) <= 2 and not any("Memcpy" in name for name in names_m), (
+            lens,
+            names_m,
+        )
+
+
+def _capture(call, *, warm_up: bool):
+    """``call`` captured into a CUDA graph on a side stream (after two eager warm-up calls there, the usual
+    recipe, when ``warm_up``); the graph and the tensors the captured call returned (graph-pool memory, rewritten
+    by every replay)."""
+    stream = torch.cuda.Stream(device=_device())
+    stream.wait_stream(torch.cuda.current_stream(_device()))
+    with torch.cuda.stream(stream):
+        for _ in range(2 if warm_up else 0):
+            call()
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        result = call()
+    torch.cuda.synchronize(_device())
+    return graph, result
+
+
+@pytest.mark.parametrize("warm", (True, False))
+def test_mixed_batch_captures_into_a_cuda_graph(warm: bool) -> None:
+    """A mixed bench batch at H = 10 (one-token sequences beside a balanced long one; one V6 split launch) with
+    the host copy of ``cu_seqlens`` captures into a CUDA graph -- after eager calls of the batch (its item table
+    cached on the device: the graph holds no copy) and as the first call of its batch (the program loaded by an
+    eager call of another batch; the table copied in the graph from pinned memory) -- and every replay rewrites the
+    eager call's bits (output rows and final states); the eager result satisfies the FP64 reference."""
+    other = _make(
+        Case(
+            lens=BENCH_MIXED_LENS, H=MIXED_H, n=3, initial="given", cu_cpu=True, seed=33
+        )
     )
-    _check(s, *_run(s))  # warm-up
-    names_split = _count_device_events(lambda: _run(s))
-    kernels = [name for name in names_split if "cake_gdp" in name]
-    assert (
-        len(kernels) == 1 and names_split[-1] == kernels[0] and len(names_split) <= 3
-    ), names_split
+    # loads the program; the batch below is new to the table cache when not warm
+    _run(other)
+    lens = BENCH_MIXED_LENS if warm else (1, 1, 1, 8191)
+    c = _make(Case(lens=lens, H=MIXED_H, n=3, initial="given", cu_cpu=True, seed=34))
+    assert _launch(c) == (loader.ROUTE_BODY_V6, True)
+    graph, (g_out, g_state) = _capture(lambda: _run(c), warm_up=warm)
+    out, state = _run(c)
+    _check(c, out, state)
+    for _ in range(3):
+        g_out.zero_()
+        g_state.zero_()
+        graph.replay()
+        torch.cuda.synchronize(_device())
+        assert torch.equal(g_out, out) and torch.equal(g_state, state)
+
+
+# Batches with a balanced sequence on 132 SMs (a slot per SM of at least 24 chunks, shorter than a head) beside
+# one-token, short and empty sequences, n = 1..4: each runs the V6 split program of its flags.
+V6_SPLIT_ROWS = (
+    (3, 24, (8192,)),
+    (3, 24, (1, 1, 8192, 65)),
+    (1, 40, (1, 6000, 0, 2)),
+    (2, 20, (9000,)),
+    (4, 12, (4097, 1)),
+    (3, 80, (1, 1, 1, 4096)),
+)
+
+
+@pytest.mark.parametrize("initial", ("none", "given", "pool_same", "pool_disjoint"))
+@pytest.mark.parametrize("n,H,lens", V6_SPLIT_ROWS)
+def test_v6_split_rows(n: int, H: int, lens: tuple[int, ...], initial: str) -> None:
+    """A batch with a balanced sequence runs the V6 split program of its flags and satisfies the FP64 reference
+    (output rows, final states, untouched pool rows), with an invalid slot in the disjoint pool."""
+    invalid = (0,) if initial == "pool_disjoint" else ()
+    c = Case(lens=lens, H=H, n=n, initial=initial, invalid=invalid, seed=40)
+    assert _launch(c) == (loader.ROUTE_BODY_V6, True), (n, H, lens)
+    _run_and_check(c)
+
+
+@pytest.mark.parametrize("initial", ("none", "given"))
+def test_v6_split_long_sequence_bits_do_not_depend_on_short_rows(initial: str) -> None:
+    """The rows of a balanced sequence depend on its own length only, so its output rows and final state are the
+    same bits with any number of one-token sequences before it (the one-token rows run on the least-loaded CTAs),
+    and the one-token sequences satisfy the FP64 reference."""
+    long = _make(Case(lens=(8192,), H=MIXED_H, n=3, initial=initial, seed=41))
+    out, state = _run(long)
+    for d in (1, 4, 15):
+        c = _make(
+            Case(lens=(1,) * d + (8192,), H=MIXED_H, n=3, initial=initial, seed=42)
+        )
+        assert _v6_split(c)
+        rows = slice(d, d + 8192)
+        c.q[rows], c.k[d * 3 : (d + 8192) * 3] = long.q, long.k
+        c.v[d * 3 : (d + 8192) * 3], c.g[rows] = long.v, long.g
+        c.beta[d * 3 : (d + 8192) * 3] = long.beta
+        if initial == "given":
+            c.initial_state[d] = long.initial_state[0]
+            c.initial_before = c.initial_state.clone()
+        out_d, state_d = _run(c)
+        _check(c, out_d, state_d)
+        assert torch.equal(out_d[rows], out), d
+        assert torch.equal(state_d[d], state[0]), d
+
+
+# A V6 split graph replayed after the caller rewrote cu_seqlens in place with other lengths (same N and T): the
+# kernel compares the planned offsets with the device ones and runs no row; it writes NaN to o[0, 0, :2] and the
+# final state [0, 0, 0, 0] and leaves every other value as it was; replayed again on the restored batch, the graph
+# gives the eager call's bits.  Each case runs in its own process with CUDA_LAUNCH_BLOCKING=1.
+_STALE_CHILD = """
+import itertools, json, sys, torch
+from tests.gdp.test_cake_gdp_prefill import MIXED_H, Case, _capture, _make, _run, _v6_split
+x, y = json.loads(sys.argv[1])
+c = _make(Case(lens=tuple(x), H=MIXED_H, n=3, initial="given", cu_cpu=True, seed=43))
+assert _v6_split(c)
+graph, (g_out, g_state) = _capture(lambda: _run(c), warm_up=True)
+eager_out, eager_state = _run(c)
+kept = c.cu.clone()
+result = {"error": None}
+try:
+    c.cu.copy_(torch.tensor((0, *itertools.accumulate(y)), dtype=c.cu.dtype))
+    g_out.fill_(0.5)
+    g_state.fill_(0.5)
+    graph.replay()
+    torch.cuda.synchronize()
+    result["marker"] = bool(g_out[0, 0, :2].isnan().all() and g_state[0, 0, 0, 0].isnan())
+    g_out[0, 0, :2] = 0.5
+    g_state[0, 0, 0, 0] = 0.5
+    result["rest_kept"] = bool((g_out == 0.5).all() and (g_state == 0.5).all())
+    c.cu.copy_(kept)
+    graph.replay()
+    torch.cuda.synchronize()
+    result["restored"] = bool(torch.equal(g_out, eager_out) and torch.equal(g_state, eager_state))
+except Exception as exc:
+    result["error"] = str(exc).splitlines()[0]
+try:
+    result["context_alive"] = float(torch.ones(4, device="cuda").sum()) == 4.0
+except Exception:
+    result["context_alive"] = False
+print("STALE " + json.dumps(result))
+"""
+
+
+@pytest.mark.parametrize(
+    "captured,replayed",
+    [
+        ([1, 1, 1, 8189], [8189, 1, 1, 1]),
+        ([8192, 0], [0, 8192]),
+        ([8192, 8192], [8000, 8384]),
+    ],
+    ids=["tiny-moves", "to-empty", "rebalance"],
+)
+def test_a_v6_split_graph_replayed_on_other_lengths_fails_explicitly(
+    captured, replayed
+) -> None:
+    env = {**os.environ, "CUDA_LAUNCH_BLOCKING": "1"}
+    root = Path(__file__).resolve().parents[2]
+    proc = subprocess.run(
+        [sys.executable, "-c", _STALE_CHILD, json.dumps([captured, replayed])],
+        capture_output=True,
+        text=True,
+        timeout=900,
+        env=env,
+        cwd=root,
+    )
+    lines = [line for line in proc.stdout.splitlines() if line.startswith("STALE ")]
+    assert lines, (
+        f"the child process died (exit {proc.returncode}): {proc.stderr[-2000:]}"
+    )
+    result = json.loads(lines[-1][len("STALE ") :])
+    assert result == {
+        "error": None,
+        "marker": True,
+        "rest_kept": True,
+        "restored": True,
+        "context_alive": True,
+    }, result
 
 
 # ---------------------------------------------------------------------------
@@ -872,6 +1271,13 @@ def test_single_launch() -> None:
 
 
 def test_every_prefill_program_is_launched(monkeypatch) -> None:
+    """One call reaches every program of the ``prefill`` route: the three V6 programs through short batches with
+    no / a given / a pooled initial state (a short batch keeping no final state runs the V6 plain program again,
+    its final state discarded), the two unit programs, the three merged split programs through merged-class long
+    batches at H = 3 and the three V6 split programs through a balanced sequence at H = 10, both with the host
+    copy of ``cu_seqlens``; every uniform batch is one launch whose record names the body and the split flag of
+    its launch.  (The pool programs with the write slot table run a BF16 / FP16 state or ``output_state_indices``:
+    ``test_cake_gdp_prefill_state_sm90.py`` launches each.)"""
     arch = _arch()
     launched: list[str] = []
     original = loader.run_module
@@ -881,49 +1287,100 @@ def test_every_prefill_program_is_launched(monkeypatch) -> None:
         return original(name, values, **kwargs)
 
     monkeypatch.setattr(loader, "run_module", recording)
-    for c in (
-        Case(lens=(129, 65), H=3, n=3, initial="none", final=True),
-        Case(lens=(129, 65), H=3, n=3, initial="given", final=True),
-        Case(lens=(129, 65), H=3, n=3, initial="pool_disjoint", final=True),
-        Case(lens=(129, 65), H=3, n=3, initial="none", final=False),
-        Case(lens=(129, 65), H=3, n=3, initial="none", final=True, unit_g=True),
-        Case(lens=(129, 65), H=3, n=3, initial="none", final=True, unit_beta=True),
-        # the split programs: the host copy of cu_seqlens and a batch the split rule cuts
-        Case(lens=SPLIT_LENS, H=3, n=3, initial="none", final=True, cu_cpu=True),
-        Case(lens=SPLIT_LENS, H=3, n=3, initial="given", final=True, cu_cpu=True),
-        Case(
-            lens=SPLIT_LENS, H=3, n=3, initial="pool_disjoint", final=True, cu_cpu=True
+    V6, P3 = loader.ROUTE_BODY_V6, loader.ROUTE_BODY_P3
+    for c, body in (
+        (Case(lens=(129, 65), H=3, n=3, initial="none", final=True), V6),
+        (Case(lens=(129, 65), H=3, n=3, initial="given", final=True), V6),
+        (Case(lens=(129, 65), H=3, n=3, initial="pool_disjoint", final=True), V6),
+        (Case(lens=(129, 65), H=3, n=3, initial="none", final=False), V6),
+        (
+            Case(lens=(129, 65), H=3, n=3, initial="none", final=True, unit_g=True),
+            P3,
+        ),
+        (
+            Case(lens=(129, 65), H=3, n=3, initial="none", final=True, unit_beta=True),
+            P3,
+        ),
+        # the split programs: the host copy of cu_seqlens and a merged-class batch
+        (
+            Case(lens=MERGED_LENS, H=3, n=3, initial="none", final=True, cu_cpu=True),
+            P3,
+        ),
+        (
+            Case(lens=MERGED_LENS, H=3, n=3, initial="given", final=True, cu_cpu=True),
+            P3,
+        ),
+        (
+            Case(
+                lens=MERGED_LENS,
+                H=3,
+                n=3,
+                initial="pool_disjoint",
+                final=True,
+                cu_cpu=True,
+            ),
+            P3,
+        ),
+        # the V6 split programs: the host copy of cu_seqlens and a balanced sequence
+        *(
+            (
+                Case(lens=(8192,), H=MIXED_H, n=3, initial=initial, cu_cpu=True),
+                V6,
+            )
+            for initial in ("none", "given", "pool_disjoint")
         ),
     ):
         c.seed = 28
+        body_launched, split = _launch(c)
+        assert body_launched == body, (c.lens, c.initial, c.final)
+        if not (body == V6 and split):
+            assert _classes(c) == [body] * c.N, (c.lens, c.initial, c.final)
+            assert _body(c) == body, (c.lens, c.initial, c.final)
+        before = len(launched)
         _run_and_check(c)
+        assert len(launched) == before + 1, launched  # a uniform batch is one launch
+        record = loader.MODULES[launched[-1]]
+        assert record["body"] == body, (c.lens, launched[-1])
+        assert bool(record["build"].get(loader.PREFILL_SPLIT_FLAG)) == split
     prefill = {
         name
         for name, record in loader.MODULES.items()
-        if record["role"] == "prefill" and arch in record["arches"]
+        if record["role"] == "prefill"
+        and arch in record["arches"]
+        and not record["select_rule"].get("use_output_state_indices")
     }
     assert set(launched) == prefill, (sorted(set(launched)), sorted(prefill))
+    assert len(prefill) == len(V6_FLAGS) + len(UNIT_FLAGS) + len(SPLIT_FLAGS) + len(
+        V6_SPLIT_FLAGS
+    )
     split = [
         name
         for name in launched
         if loader.MODULES[name]["build"].get(loader.PREFILL_SPLIT_FLAG)
     ]
-    assert len(split) == len(SPLIT_FLAGS) and launched[-len(SPLIT_FLAGS) :] == split, (
-        launched
-    )
+    count = len(SPLIT_FLAGS) + len(V6_SPLIT_FLAGS)
+    assert len(split) == count and launched[-count:] == split, launched
 
 
 def test_split_programs_follow_the_host_split_rule(monkeypatch) -> None:
-    """The split rule of record over the host copy of ``cu_seqlens`` selects a split program exactly when
-    ``prefill_split_table`` cuts (a long batch), with the rule's item table as ``output_slot_indices`` and the items
-    as the tiles; a short batch runs the exact program with the same inputs; a call without ``cu_seqlens_cpu``
-    synchronizes the copy and selects the same program with the same bits; a long batch whose flags have no split
-    program (a unit program, the plain call without a final state) runs its exact program; the results agree with
-    the FP64 reference either way; ``cu_seqlens_cpu`` is checked for device, rank, length and dtype."""
+    """The per-class launch law over the host copy of ``cu_seqlens``: a merged-class long batch runs the split
+    program of its flags with the rule's item table as ``output_slot_indices`` and the items as the tiles; a
+    V6-class short batch runs the V6 program of its flags over ``N x H`` tiles without a table; a call without
+    ``cu_seqlens_cpu`` synchronizes the copy and selects the same program with the same bits; an int64 host copy
+    is accepted; a unit long batch runs its exact unit program and a long batch keeping no state the V6 plain
+    program, both over ``N x H`` tiles; the mixed batch of record (balanced at H = 10) is one recorded launch of
+    the V6 split program over the rows of ``prefill_v6_sm90_plan`` of the whole batch (every sequence, the short
+    and the empty one included) on the plan's grid, its item words ``v6_sm90_item_words``, satisfying the FP64
+    reference; ``cu_seqlens_cpu`` is checked for device, rank, length and dtype."""
     seen: list[tuple[str, dict]] = []
+    # total_tiles and the item words of each launch
+    items: list[tuple[int, tuple[int, ...]]] = []
     original = loader.run_module
 
     def recording(name, values, **kwargs):
+        items.append(
+            (values["total_tiles"], tuple(values["output_slot_indices"].tolist()))
+        )
         seen.append(
             (
                 name,
@@ -931,17 +1388,27 @@ def test_split_programs_follow_the_host_split_rule(monkeypatch) -> None:
                     "tiles": kwargs.get("tiles"),
                     "slots": values["output_slot_indices"].numel(),
                     "ws": values["ainv_workspace"].numel(),
+                    "num_seqs": values["num_seqs"],
                 },
             )
         )
         return original(name, values, **kwargs)
 
     monkeypatch.setattr(loader, "run_module", recording)
+    arch = _arch()
     sm_count = loader.sm_count(0)
+    V6, P3 = loader.ROUTE_BODY_V6, loader.ROUTE_BODY_P3
     for initial in ("none", "given"):
         long = Case(
-            lens=SPLIT_LENS, H=3, n=3, initial=initial, final=True, cu_cpu=True, seed=29
+            lens=MERGED_LENS,
+            H=3,
+            n=3,
+            initial=initial,
+            final=True,
+            cu_cpu=True,
+            seed=29,
         )
+        assert _classes(long) == [P3] * long.N
         out, state = _run_and_check(long)
         table = loader.prefill_split_table(
             long.offsets,
@@ -952,11 +1419,19 @@ def test_split_programs_follow_the_host_split_rule(monkeypatch) -> None:
         )
         assert table is not None and len(table) > long.N * 3
         name, launch = seen[-1]
-        assert loader.MODULES[name]["build"][loader.PREFILL_SPLIT_FLAG] is True
+        assert name == loader.selected_prefill_module(
+            arch,
+            body=P3,
+            use_initial_state=initial == "given",
+            use_state_indices=False,
+            store_final_state=True,
+            split_items=True,
+        )
         assert launch == {
             "tiles": len(table),
             "slots": 4 * len(table),
             "ws": 4 * (long.N * 3 + 2 * len(table)),
+            "num_seqs": long.N,
         }
         long.cu_cpu = (
             False  # the backend reads cu_seqlens.cpu(): the same program, the same bits
@@ -980,46 +1455,103 @@ def test_split_programs_follow_the_host_split_rule(monkeypatch) -> None:
         short = Case(
             lens=(129, 65), H=3, n=3, initial=initial, final=True, cu_cpu=True, seed=29
         )
+        assert _classes(short) == [V6] * short.N
         _run_and_check(short)
-        assert (
-            loader.prefill_split_table(
-                short.offsets,
-                num_heads=3,
-                num_householder=3,
-                sm_count=sm_count,
-                total_tokens=short.T,
-            )
-            is None
-        )
         name, launch = seen[-1]
-        assert (
-            not loader.MODULES[name]["build"].get(loader.PREFILL_SPLIT_FLAG)
-            and launch["tiles"] == short.N * 3
+        assert name == loader.selected_prefill_module(
+            arch,
+            body=V6,
+            use_initial_state=initial == "given",
+            use_state_indices=False,
+            store_final_state=True,
         )
-    # unit programs and the plain no-final program have no split: the exact program runs the long batch
-    _run_and_check(
-        Case(
-            lens=SPLIT_LENS,
-            H=3,
-            n=3,
-            initial="none",
-            final=True,
-            unit_g=True,
-            cu_cpu=True,
-            seed=29,
+        # no item table: formal 9 takes the one-element slot placeholder, the workspace its 16-byte placeholder
+        assert launch == {
+            "tiles": short.N * 3,
+            "slots": 1,
+            "ws": 16,
+            "num_seqs": short.N,
+        }
+    # a unit long batch is merged-class at every length: its exact unit program over N x H tiles
+    unit = Case(
+        lens=MERGED_LENS,
+        H=3,
+        n=3,
+        initial="none",
+        final=True,
+        unit_g=True,
+        cu_cpu=True,
+        seed=29,
+    )
+    assert _classes(unit) == [P3] * unit.N
+    _run_and_check(unit)
+    assert seen[-1][0] == loader.selected_prefill_module(
+        arch,
+        body=P3,
+        use_initial_state=False,
+        use_state_indices=False,
+        store_final_state=True,
+        unit_gates=True,
+    )
+    assert seen[-1][1]["tiles"] == unit.N * 3 and seen[-1][1]["slots"] == 1
+    # a long batch keeping no state is V6-class at every length: the V6 plain program over N x H tiles
+    plain = Case(lens=MERGED_LENS, H=3, n=3, initial="none", final=False, seed=29)
+    assert _classes(plain) == [V6] * plain.N
+    _run_and_check(plain)
+    assert seen[-1][0] == loader.selected_prefill_module(
+        arch,
+        body=V6,
+        use_initial_state=False,
+        use_state_indices=False,
+        store_final_state=True,
+    )
+    assert seen[-1][1]["tiles"] == plain.N * 3 and seen[-1][1]["slots"] == 1
+    # the mixed batch of record: one launch of the V6 split program over the rows of the whole batch
+    mixed = Case(
+        lens=MIXED_LENS,
+        H=MIXED_H,
+        n=3,
+        initial="given",
+        final=True,
+        cu_cpu=True,
+        seed=29,
+    )
+    assert _classes(mixed) == [P3, V6, V6, P3]
+    assert _launch(mixed) == (V6, True)
+    before = len(seen)
+    _run_and_check(mixed)
+    launches = seen[before:]
+    plan = loader.prefill_v6_sm90_plan(
+        mixed.offsets,
+        num_heads=MIXED_H,
+        num_householder=3,
+        sm_count=sm_count,
+        total_tokens=mixed.T,
+    )
+    words = loader.v6_sm90_item_words(plan, mixed.offsets)
+    assert plan.split and plan.grid == sm_count
+    assert {seq for seq, head, cut, span in plan.rows} == set(range(mixed.N))
+    assert len(plan.offsets) == plan.grid + 1 and plan.offsets[-1] == len(plan.rows)
+    assert words[-(mixed.N + 2) :] == (mixed.N, *mixed.offsets)
+    assert launches == [
+        (
+            loader.selected_prefill_module(
+                arch,
+                body=V6,
+                use_initial_state=True,
+                use_state_indices=False,
+                store_final_state=True,
+                split_items=True,
+            ),
+            {
+                "tiles": plan.grid,
+                "slots": len(words),
+                "ws": max(16, 4 * mixed.N * MIXED_H),
+                "num_seqs": mixed.N,
+            },
         )
-    )
-    assert (
-        not loader.MODULES[seen[-1][0]]["build"].get(loader.PREFILL_SPLIT_FLAG)
-        and seen[-1][1]["tiles"] == 2 * 3
-    )
-    _run_and_check(
-        Case(lens=SPLIT_LENS, H=3, n=3, initial="none", final=False, seed=29)
-    )
-    assert (
-        not loader.MODULES[seen[-1][0]]["build"].get(loader.PREFILL_SPLIT_FLAG)
-        and seen[-1][1]["tiles"] == 2 * 3
-    )
+    ]
+    assert items[-1] == (len(plan.rows), words)
     c = _make(Case(lens=(129, 65), H=3, n=3, seed=29))
 
     def call(cu_seqlens_cpu):
@@ -1050,20 +1582,63 @@ def test_split_programs_follow_the_host_split_rule(monkeypatch) -> None:
 
 
 def test_route_tables_are_consistent() -> None:
+    """The ``prefill`` route of the device: the three V6 records (every one storing a final state, no unit
+    program, no segment pass), the two unit records and the three split records of the merged body, the three V6
+    split records, then the V6 pool records with the write slot table (an FP32, a BF16 and an FP16 pool) and their
+    three split twins, in that order; ``selected_prefill_module`` resolves every flag set of each body and
+    refuses the removed merged exact programs, a V6 unit program, a V6 program without a final state, an unknown
+    further flag and both unit flags; the grid rule, the route predicate and the logical names."""
     arch = _arch()
     routes = loader.ROUTES[arch]
     assert [key for key in routes if key.startswith("prefill")] == [
         loader.PREFILL_ROUTE
     ]  # no segmented path on SM90
     single = routes[loader.PREFILL_ROUTE]
-    assert len(single) == len(ROUTED_FLAGS) + len(SPLIT_FLAGS)
-    flags = set()
+    V6, P3 = loader.ROUTE_BODY_V6, loader.ROUTE_BODY_P3
+    assert loader.ROUTE_BODIES == (P3, V6)
+    pools = len(V6_POOL_DTYPES)
+    assert (
+        len(single)
+        == len(V6_FLAGS)
+        + len(UNIT_FLAGS)
+        + len(SPLIT_FLAGS)
+        + len(V6_SPLIT_FLAGS)
+        + 2 * pools
+    )
+    v6_flags = set()
+    unit_flags = set()
     split_flags = set()
+    v6_split_flags = set()
+    pool_forms = []
     for name in single:
         record = loader.MODULES[name]
+        if record["select_rule"].get("use_output_state_indices"):
+            # a pool program with the write slot table: the V6 pool-indexed flags, its dtype in its build alone
+            rule = record["select_rule"]
+            split = bool(record["build"].get(loader.PREFILL_SPLIT_FLAG))
+            assert record["body"] == V6 and record["arches"] == [arch]
+            assert record["grid_rule"] == {"kind": "tiles"}
+            assert record["launch"]["block"] == (384, 1, 1)
+            assert set(rule) == {
+                "kind",
+                "use_output_state_indices",
+                *loader.PREFILL_FLAGS,
+                *((loader.PREFILL_SPLIT_FLAG,) if split else ()),
+            }
+            assert (
+                tuple(rule[flag] for flag in loader.PREFILL_FLAGS[:5]) == V6_POOL_FLAGS
+                and not rule["segment_pass"]
+            )
+            dtype = record["build"].get("state_dtype", "f32")
+            assert record["build"]["use_output_state_indices"] is True
+            assert ("output_state_indices" in record["logical"].values()) and (
+                ("rand_seed" in record["logical"].values()) == (dtype != "f32")
+            )
+            pool_forms.append((dtype, split))
+            continue
         assert (
             record["role"] == "prefill"
-            and record["body"] == "prefill_sm90"
+            and record["body"] in loader.ROUTE_BODIES
             and record["arches"] == [arch]
         )
         assert record["grid_rule"] == {"kind": "tiles"}
@@ -1083,106 +1658,233 @@ def test_route_tables_are_consistent() -> None:
             rule["unit_gates"],
             rule["unit_beta"],
         )
-        if record["build"].get(loader.PREFILL_SPLIT_FLAG):
-            # a split program spells the flag in its rule; the exact programs spell no split_items at all
+        if record["body"] == V6:
+            # a V6 record stores the final state and runs no unit program; a V6 split record spells the split flag
+            # in its rule too, the others exactly the six flags
+            assert (
+                rule["store_final_state"]
+                and not rule["unit_gates"]
+                and not rule["unit_beta"]
+            )
+            assert record["launch"]["block"] == (384, 1, 1)
+            if record["build"].get(loader.PREFILL_SPLIT_FLAG):
+                assert (
+                    set(rule)
+                    == {"kind", loader.PREFILL_SPLIT_FLAG, *loader.PREFILL_FLAGS}
+                    and rule[loader.PREFILL_SPLIT_FLAG] is True
+                )
+                v6_split_flags.add(five)
+            else:
+                assert set(rule) == {"kind", *loader.PREFILL_FLAGS}
+                v6_flags.add(five)
+        elif record["build"].get(loader.PREFILL_SPLIT_FLAG):
+            # a split program spells the flag in its rule
             assert (
                 set(rule) == {"kind", loader.PREFILL_SPLIT_FLAG, *loader.PREFILL_FLAGS}
                 and rule[loader.PREFILL_SPLIT_FLAG] is True
             )
             split_flags.add(five)
         else:
+            # the exact programs of the merged body are the unit programs alone
             assert set(rule) == {"kind", *loader.PREFILL_FLAGS}
-            flags.add(five)
-    assert flags == ROUTED_FLAGS and split_flags == SPLIT_FLAGS
+            assert rule["unit_gates"] or rule["unit_beta"]
+            unit_flags.add(five)
+    assert v6_flags == V6_FLAGS and unit_flags == UNIT_FLAGS
+    assert split_flags == SPLIT_FLAGS and v6_split_flags == V6_SPLIT_FLAGS
+    assert pool_forms == [(dtype, False) for dtype in V6_POOL_DTYPES] + [
+        (dtype, True) for dtype in V6_POOL_DTYPES
+    ]
     assert [
-        loader.MODULES[name]["build"].get(loader.PREFILL_SPLIT_FLAG, False)
+        (
+            loader.MODULES[name]["body"],
+            loader.MODULES[name]["build"].get(loader.PREFILL_SPLIT_FLAG, False),
+        )
         for name in single
-    ] == [False] * len(ROUTED_FLAGS) + [True] * len(SPLIT_FLAGS)
-    for use_initial, use_indices, store, unit_g, unit_beta in split_flags:
-        name = loader.selected_prefill_module(
+    ] == [(V6, False)] * len(V6_FLAGS) + [(P3, False)] * len(UNIT_FLAGS) + [
+        (P3, True)
+    ] * len(SPLIT_FLAGS) + [(V6, True)] * len(V6_SPLIT_FLAGS) + [
+        (V6, False)
+    ] * pools + [(V6, True)] * pools
+    # the pool programs resolve by the write slot table flag and the state dtype; the f32 pool program and P-C
+    # spell one flag set and are told apart by that flag
+    for split in (False, True):
+        extra = {loader.PREFILL_SPLIT_FLAG: True} if split else {}
+        for dtype in V6_POOL_DTYPES:
+            name = loader.selected_prefill_module(
+                arch,
+                body=V6,
+                use_initial_state=True,
+                use_state_indices=True,
+                store_final_state=True,
+                use_output_state_indices=True,
+                state_dtype=dtype,
+                **extra,
+            )
+            record = loader.MODULES[name]
+            assert record["build"].get("state_dtype", "f32") == dtype
+            assert bool(record["build"].get(loader.PREFILL_SPLIT_FLAG)) == split
+        plain = loader.selected_prefill_module(
             arch,
-            use_initial_state=use_initial,
-            use_state_indices=use_indices,
-            store_final_state=store,
-            unit_gates=unit_g,
-            unit_beta=unit_beta,
-            split_items=True,
+            body=V6,
+            use_initial_state=True,
+            use_state_indices=True,
+            store_final_state=True,
+            **extra,
         )
-        assert loader.MODULES[name]["build"][loader.PREFILL_SPLIT_FLAG] is True
-    for use_initial, use_indices, store, unit_g, unit_beta in flags:
-        name = loader.selected_prefill_module(
-            arch,
-            use_initial_state=use_initial,
-            use_state_indices=use_indices,
-            store_final_state=store,
-            unit_gates=unit_g,
-            unit_beta=unit_beta,
-        )
-        assert name in single
-    with pytest.raises(ValueError, match="programs of the 'prefill' route"):
+        assert not loader.MODULES[plain]["build"].get("use_output_state_indices")
+    with pytest.raises(ValueError, match="0 programs"):
         loader.selected_prefill_module(
             arch,
+            body=V6,
+            use_initial_state=True,
+            use_state_indices=True,
+            store_final_state=True,
+            state_dtype="bf16",
+        )  # a 16-bit state without the write slot table: no program
+    for body, table, extra in (
+        (V6, V6_FLAGS, {}),
+        (P3, UNIT_FLAGS, {}),
+        (P3, SPLIT_FLAGS, {loader.PREFILL_SPLIT_FLAG: True}),
+        (V6, V6_SPLIT_FLAGS, {loader.PREFILL_SPLIT_FLAG: True}),
+    ):
+        for use_initial, use_indices, store, unit_g, unit_beta in table:
+            name = loader.selected_prefill_module(
+                arch,
+                body=body,
+                use_initial_state=use_initial,
+                use_state_indices=use_indices,
+                store_final_state=store,
+                unit_gates=unit_g,
+                unit_beta=unit_beta,
+                **extra,
+            )
+            record = loader.MODULES[name]
+            assert name in single and record["body"] == body
+            assert bool(record["build"].get(loader.PREFILL_SPLIT_FLAG)) == bool(extra)
+
+    def refused(**kwargs) -> None:
+        with pytest.raises(ValueError, match="0 programs of the 'prefill' route"):
+            loader.selected_prefill_module(arch, **kwargs)
+
+    # the merged body routes no exact gate-tensor program any more (plain, h0, pool, no-final); without a body the
+    # search spans every body: the stored-final sets resolve to the V6 program of the flags alone, no-final refuses
+    for use_initial, use_indices, store in (
+        (False, False, True),
+        (True, False, True),
+        (True, True, True),
+        (False, False, False),
+    ):
+        flags = dict(
+            use_initial_state=use_initial,
+            use_state_indices=use_indices,
+            store_final_state=store,
+        )
+        if store:
+            name = loader.selected_prefill_module(arch, **flags)
+            assert loader.MODULES[name]["body"] == V6
+        else:
+            refused(**flags)
+        refused(body=P3, **flags)
+    # no V6 unit program; no V6 program without a final state, split or not
+    refused(
+        body=V6,
+        use_initial_state=False,
+        use_state_indices=False,
+        store_final_state=True,
+        unit_gates=True,
+    )
+    refused(
+        body=V6,
+        use_initial_state=False,
+        use_state_indices=False,
+        store_final_state=True,
+        unit_beta=True,
+    )
+    refused(
+        body=V6,
+        use_initial_state=False,
+        use_state_indices=False,
+        store_final_state=False,
+    )
+    refused(
+        body=V6,
+        use_initial_state=False,
+        use_state_indices=False,
+        store_final_state=False,
+        split_items=True,
+    )
+    # slot indices without an initial state, in either body
+    for body in loader.ROUTE_BODIES:
+        refused(
+            body=body,
             use_initial_state=False,
             use_state_indices=True,
             store_final_state=True,
         )
-    with pytest.raises(
-        ValueError, match="programs of the 'prefill' route"
-    ):  # g=None with beta=None is no shipped program
-        loader.selected_prefill_module(
-            arch,
-            use_initial_state=False,
-            use_state_indices=False,
-            store_final_state=True,
-            unit_gates=True,
-            unit_beta=True,
-        )
-    with pytest.raises(
-        ValueError, match="programs of the 'prefill' route"
-    ):  # a unit program with an initial state
-        loader.selected_prefill_module(
-            arch,
-            use_initial_state=True,
-            use_state_indices=False,
-            store_final_state=True,
-            unit_gates=True,
-        )
-    with pytest.raises(
-        ValueError, match="programs of the 'prefill' route"
-    ):  # no split program of the unit-gate flags
-        loader.selected_prefill_module(
-            arch,
-            use_initial_state=False,
-            use_state_indices=False,
-            store_final_state=True,
-            unit_gates=True,
-            split_items=True,
-        )
-    with pytest.raises(
-        ValueError, match="programs of the 'prefill' route"
-    ):  # a further flag no record spells on
-        loader.selected_prefill_module(
-            arch,
+    # g=None with beta=None is no shipped program
+    refused(
+        use_initial_state=False,
+        use_state_indices=False,
+        store_final_state=True,
+        unit_gates=True,
+        unit_beta=True,
+    )
+    # a unit program with an initial state
+    refused(
+        use_initial_state=True,
+        use_state_indices=False,
+        store_final_state=True,
+        unit_gates=True,
+    )
+    # no split program of the unit-gate flags
+    refused(
+        use_initial_state=False,
+        use_state_indices=False,
+        store_final_state=True,
+        unit_gates=True,
+        split_items=True,
+    )
+    # a further flag no record spells on, in either body
+    for body in loader.ROUTE_BODIES:
+        refused(
+            body=body,
             use_initial_state=False,
             use_state_indices=False,
             store_final_state=True,
             split_rows=True,
         )
+    # an unknown body
+    refused(
+        body="prefill_sm100",
+        use_initial_state=False,
+        use_state_indices=False,
+        store_final_state=True,
+    )
     base = loader.selected_prefill_module(
-        arch, use_initial_state=False, use_state_indices=False, store_final_state=True
+        arch,
+        body=V6,
+        use_initial_state=False,
+        use_state_indices=False,
+        store_final_state=True,
     )
-    assert loader.launch_grid(loader.MODULES[base], 1, 1, tiles=1000, sm_count=132) == (
-        132,
-        1,
-        1,
+    merged = loader.selected_prefill_module(
+        arch,
+        body=P3,
+        use_initial_state=False,
+        use_state_indices=False,
+        store_final_state=True,
+        unit_gates=True,
     )
-    assert loader.launch_grid(loader.MODULES[base], 1, 1, tiles=7, sm_count=132) == (
-        7,
-        1,
-        1,
-    )
-    with pytest.raises(ValueError, match="tiles and sm_count"):
-        loader.launch_grid(loader.MODULES[base], 1, 1)
+    for name in (base, merged):
+        record = loader.MODULES[name]
+        assert loader.launch_grid(record, 1, 1, tiles=1000, sm_count=132) == (
+            132,
+            1,
+            1,
+        )
+        assert loader.launch_grid(record, 1, 1, tiles=7, sm_count=132) == (7, 1, 1)
+        with pytest.raises(ValueError, match="tiles and sm_count"):
+            loader.launch_grid(record, 1, 1)
     for n in NUM_HOUSEHOLDER:
         assert loader.prefill_route_applies(
             device_capability=_capability(), num_householder=n
@@ -1195,23 +1897,104 @@ def test_route_tables_are_consistent() -> None:
         device_capability=(12, 0), num_householder=1
     )
     assert loader.PREFILL_LOGICAL_TENSORS[:4] == ("q", "k", "v", "o")
-    assert set(loader.MODULES[base]["logical"].values()) == set(
-        loader.PREFILL_LOGICAL_TENSORS
-    ) | set(loader.PREFILL_LOGICAL_SCALARS)
+    # the logical names of the shared prefill vocabulary but the Blackwell body's own (its item table, workspace,
+    # flags word and counts, and the pool programs' write slots, rounding seed and Philox rounds)
+    # (the SM90 pool programs take the write slots, the seed and the rounds too, after the shared formals)
+    blackwell_only = {
+        "items",
+        "split_workspace",
+        "state_stride_slot",
+        "num_items",
+        "flags",
+    }
+    pool_only = {"output_state_indices", "rand_seed", "philox_rounds"}
+    assert not blackwell_only & {
+        logical
+        for record in loader.MODULES.values()
+        if record["role"] == "prefill" and arch in record["arches"]
+        for logical in record["logical"].values()
+    }
+    blackwell_only |= pool_only
+    for name in (base, merged):
+        assert (
+            set(loader.MODULES[name]["logical"].values())
+            == (
+                set(loader.PREFILL_LOGICAL_TENSORS)
+                | set(loader.PREFILL_LOGICAL_SCALARS)
+            )
+            - blackwell_only
+        )
+    # both bodies take the same 23 formals in the same order: one ``values`` dict serves every launch
+    assert loader.MODULES[base]["logical"] == loader.MODULES[merged]["logical"]
+    assert loader.MODULES[base]["arg_plan"] == loader.MODULES[merged]["arg_plan"]
+
+
+@pytest.mark.parametrize("H", (MERGED_H, MIXED_H))
+def test_no_final_state_runs_the_v6_body(monkeypatch, H: int) -> None:
+    """A long batch reading no initial state and keeping no final state is V6-class at every length (no merged
+    program stores none, and the V6 step is the cheaper): at H = 3 the V6 plain program runs it over ``N x H``
+    tiles, at H = 10 (its sequences balanced) the V6 split program of the plain flags on one CTA per SM; the final
+    state goes to the discard record and the output satisfies the FP64 reference.  The same lengths with a final
+    state are merged-class."""
+    seen: list[tuple[str, Optional[int]]] = []
+    original = loader.run_module
+
+    def recording(name, values, **kwargs):
+        seen.append((name, kwargs.get("tiles")))
+        return original(name, values, **kwargs)
+
+    monkeypatch.setattr(loader, "run_module", recording)
+    V6, P3 = loader.ROUTE_BODY_V6, loader.ROUTE_BODY_P3
+    c = Case(
+        lens=MERGED_LENS,
+        H=H,
+        n=3,
+        initial="none",
+        final=False,
+        cu_cpu=True,
+        seed=31,
+    )
+    assert _classes(c) == [V6] * c.N
+    kept = Case(lens=MERGED_LENS, H=H, n=3, initial="none", final=True)
+    assert _classes(kept) == [P3] * kept.N
+    split = H == MIXED_H
+    assert _launch(c) == (V6, split)
+    _run_and_check(c)
+    assert seen == [
+        (
+            loader.selected_prefill_module(
+                _arch(),
+                body=V6,
+                use_initial_state=False,
+                use_state_indices=False,
+                store_final_state=True,
+                **({loader.PREFILL_SPLIT_FLAG: True} if split else {}),
+            ),
+            loader.sm_count(0) if split else c.N * c.H,
+        )
+    ]
 
 
 def test_prefill_records_reference_the_build_manifest() -> None:
-    """Every prefill record names its ``build.json`` library; the entries compile with fast math (their validated
-    setting)."""
+    """Every prefill record of this device's architecture names its ``build.json`` library; the entries compile
+    with fast math (their validated setting).  (The Blackwell body's records are covered by
+    ``test_cake_gdp_prefill_bw.py``.)"""
     libraries = cake_build.libraries_by_name()
     package = Path(cake_build.__file__).parent
     seen = 0
+    v6_seen = 0
     for name, record in loader.MODULES.items():
-        if record["role"] != "prefill":
+        if record["role"] != "prefill" or _arch() not in record["arches"]:
             continue
         seen += 1
         assert record["library"] == record["kernel"] == name
-        assert record["body"] == "prefill_sm90"
+        # two prefill bodies: the merged body and the V6 fork-order body (three flag sets, the pool programs with
+        # the write slot table and their split twins)
+        assert record["body"] in (loader.ROUTE_BODY_P3, loader.ROUTE_BODY_V6), (
+            name,
+            record["body"],
+        )
+        v6_seen += record["body"] == loader.ROUTE_BODY_V6
         for arch in record["arches"]:
             entry = libraries[loader.library_name(name, arch)]
             assert entry["arch"] == arch and entry["entry"] == "run"
@@ -1223,7 +2006,9 @@ def test_prefill_records_reference_the_build_manifest() -> None:
                 assert (package / source).is_file(), source
             assert re.fullmatch(r"[0-9a-f]{64}", entry["closure_sha256"])
             assert "--use_fast_math" in entry["nvcc_flags"], (name, entry["nvcc_flags"])
-    assert seen == len(ROUTED_FLAGS) + len(SPLIT_FLAGS)
+    pools = 2 * len(V6_POOL_DTYPES)
+    assert seen == len(ROUTED_FLAGS) + len(SPLIT_FLAGS) + len(V6_SPLIT_FLAGS) + pools
+    assert v6_seen == len(V6_FLAGS) + len(V6_SPLIT_FLAGS) + pools, v6_seen
 
 
 def test_is_supported_reports_the_routes() -> None:
@@ -1281,15 +2066,18 @@ def test_rejects_invalid_arguments() -> None:
         call(beta=c.beta.to(torch.float64))
     with pytest.raises(ValueError, match="initial_state must have shape"):
         call(initial_state=c.initial_state[:1])
-    with pytest.raises(ValueError, match="initial_state must be float32"):
+    # one state dtype per call (a bfloat16 initial_state with a float32 final state is converted, PR 1)
+    with pytest.raises(
+        ValueError, match="a float16 initial_state stores a float16 final state"
+    ):
         call(initial_state=c.initial_state.to(torch.float16))
-    with pytest.raises(ValueError, match="output_state must be float32"):
+    with pytest.raises(ValueError, match="must share one dtype"):
         call(output_state=c.initial_state.to(torch.bfloat16))
     with pytest.raises(ValueError, match="output_state must be contiguous"):
         call(output_state=torch.zeros((c.N, c.H, V, 2 * K), device=device)[:, :, :, :K])
     with pytest.raises(ValueError, match="explicit output_state pool"):
         call(state_indices=torch.zeros((c.N,), device=device, dtype=torch.int32))
-    with pytest.raises(ValueError, match="initial_state must be float32"):
+    with pytest.raises(ValueError, match="pools must share one dtype"):
         call(
             initial_state=c.initial_state.to(torch.bfloat16),
             state_indices=torch.zeros((c.N,), device=device, dtype=torch.int32),
