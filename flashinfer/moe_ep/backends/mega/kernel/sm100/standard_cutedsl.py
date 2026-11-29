@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 
@@ -625,17 +625,15 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
                 "EPLB routing requires fixed Blackwell fused block-scaled "
                 "staging with batch invariance disabled"
             )
-        if (
-            quantize_input
-            and kind == "nvfp4"
-            and (
-                not math.isfinite(self._config.input_norm_const)
-                or self._config.input_norm_const <= 0
-            )
-        ):
-            raise MoEEpConfigError(
-                "NVFP4 EPLB staging requires a finite positive input_norm_const"
-            )
+        if quantize_input and kind == "nvfp4":
+            config = cast("Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig", self._config)
+            if (
+                not math.isfinite(config.input_norm_const)
+                or config.input_norm_const <= 0
+            ):
+                raise MoEEpConfigError(
+                    "NVFP4 EPLB staging requires a finite positive input_norm_const"
+                )
         x, ids, scores = t.hidden_states, t.topk_ids, t.topk_weights
         input_dtypes: tuple[torch.dtype, ...] = (torch.bfloat16,)
         if not quantize_input:
