@@ -1343,15 +1343,36 @@ def rmsnorm_cute(
     Supports non-contiguous tensors (stride[-1] must be 1). Uses an optimized
     compact kernel for contiguous inputs and a general strided kernel otherwise.
     """
+    if not input.is_cuda or not weight.is_cuda or not out.is_cuda:
+        raise ValueError("input, weight, and out must be CUDA tensors")
+    if input.device != weight.device or input.device != out.device:
+        raise ValueError("input, weight, and out must be on the same CUDA device")
     shape = input.shape
+    if len(shape) not in (2, 3) or out.shape != shape:
+        raise ValueError(
+            f"Expected matching 2D or 3D shapes for input and out, got {tuple(shape)} vs {tuple(out.shape)}"
+        )
     H = shape[-1]
+    if H <= 0 or weight.shape != (H,):
+        raise ValueError(
+            f"Expected weight shape ({H},) with H > 0, got {tuple(weight.shape)}"
+        )
+    if weight.dtype != input.dtype or out.dtype != input.dtype:
+        raise ValueError("input, weight, and out must have the same dtype")
+    if input.stride(-1) != 1 or out.stride(-1) != 1 or weight.stride(-1) != 1:
+        raise ValueError("Last dimension of input, weight, and out must be contiguous")
 
+    dtype_str = _torch_dtype_to_str(input.dtype)
     if len(shape) == 3:
         M = shape[0] * shape[1]
+        if M == 0:
+            return
         input_2d = input.reshape(M, H)
         out_2d = out.reshape(M, H)
     else:
         M = shape[0]
+        if M == 0:
+            return
         input_2d = input
         out_2d = out
 
@@ -1363,7 +1384,7 @@ def rmsnorm_cute(
     if is_contiguous and M * H > 2**31 - 1:
         is_contiguous = False
     kernel = _get_compiled_rmsnorm_kernel(
-        _torch_dtype_to_str(input.dtype),
+        dtype_str,
         H,
         weight_bias,
         enable_pdl,
@@ -1387,12 +1408,32 @@ def qk_rmsnorm_cute(
     depending on head_dim alignment. Each block processes multiple (batch, head)
     rows independently.
     """
+    if not input.is_cuda or not weight.is_cuda or not output.is_cuda:
+        raise ValueError("input, weight, and output must be CUDA tensors")
+    if input.device != weight.device or input.device != output.device:
+        raise ValueError("input, weight, and output must be on the same CUDA device")
     shape = input.shape
     assert len(shape) == 3, "QKRMSNorm expects 3D input [batch, heads, head_dim]"
+    if output.shape != shape:
+        raise ValueError(
+            f"Expected matching 3D shapes for input and output, got {tuple(shape)} vs {tuple(output.shape)}"
+        )
 
     batch_size, num_heads, head_dim = shape
+    if head_dim <= 0 or weight.shape != (head_dim,):
+        raise ValueError(
+            f"Expected weight shape ({head_dim},) with head_dim > 0, got {tuple(weight.shape)}"
+        )
+    if weight.dtype != input.dtype or output.dtype != input.dtype:
+        raise ValueError("input, weight, and output must have the same dtype")
+    if input.stride(-1) != 1 or output.stride(-1) != 1 or weight.stride(-1) != 1:
+        raise ValueError(
+            "Last dimension of input, weight, and output must be contiguous"
+        )
 
     dtype_str = _torch_dtype_to_str(input.dtype)
+    if batch_size == 0 or num_heads == 0:
+        return
     kernel = _get_compiled_qk_rmsnorm_kernel(
         dtype_str, head_dim, weight_bias, enable_pdl, get_sm_version(input.device)
     )
@@ -1414,17 +1455,42 @@ def rmsnorm_quant_cute(
     Supports non-contiguous tensors (stride[-1] must be 1). Uses an optimized
     compact kernel for contiguous inputs and a general strided kernel otherwise.
     """
+    if not input.is_cuda or not weight.is_cuda or not out.is_cuda or not scale.is_cuda:
+        raise ValueError("input, weight, out, and scale must be CUDA tensors")
+    if (
+        input.device != weight.device
+        or input.device != out.device
+        or input.device != scale.device
+    ):
+        raise ValueError(
+            "input, weight, out, and scale must be on the same CUDA device"
+        )
     shape = input.shape
+    if len(shape) != 2 or out.shape != shape:
+        raise ValueError(
+            f"Expected matching 2D shapes for input and out, got {tuple(shape)} vs {tuple(out.shape)}"
+        )
     H = shape[-1]
     M = shape[0]
+    if H <= 0 or weight.shape != (H,):
+        raise ValueError(
+            f"Expected weight shape ({H},) with H > 0, got {tuple(weight.shape)}"
+        )
+    if weight.dtype != input.dtype:
+        raise ValueError("input and weight must have the same dtype")
+    if input.stride(-1) != 1 or out.stride(-1) != 1 or weight.stride(-1) != 1:
+        raise ValueError("Last dimension of input, weight, and out must be contiguous")
+
+    dtype_str = _torch_dtype_to_str(input.dtype)
+    out_dtype_str = _torch_dtype_to_str(out.dtype)
+    if M == 0:
+        return
 
     is_contiguous = input.is_contiguous() and out.is_contiguous()
     # When M*H exceeds INT32_MAX, fall back to the strided path so its dynamic
     # int64 row stride widens the offset arithmetic to int64.
     if is_contiguous and M * H > 2**31 - 1:
         is_contiguous = False
-    dtype_str = _torch_dtype_to_str(input.dtype)
-    out_dtype_str = _torch_dtype_to_str(out.dtype)
     kernel = _get_compiled_rmsnorm_quant_kernel(
         dtype_str,
         out_dtype_str,

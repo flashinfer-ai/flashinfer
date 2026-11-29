@@ -265,6 +265,9 @@ __global__ void SegmentPackBitsKernel(bool* input, uint8_t* output, IdType* inpu
 
 cudaError_t PackBits(bool* input, uint8_t* output, int64_t num_elements, BitOrder bitorder,
                      cudaStream_t stream) {
+  if (num_elements <= 0) {
+    return cudaSuccess;
+  }
   DISPATCH_BITORDER(bitorder, BITORDER, {
     auto kernel = PackBitsKernel<BITORDER>;
     const dim3 nthrs(256);
@@ -279,6 +282,9 @@ template <typename IdType>
 cudaError_t SegmentPackBits(bool* input, uint8_t* output, IdType* input_indptr,
                             IdType* output_indptr, uint32_t batch_size, BitOrder bitorder,
                             cudaStream_t stream) {
+  if (batch_size == 0) {
+    return cudaSuccess;
+  }
   DISPATCH_BITORDER(bitorder, BITORDER, {
     auto kernel = SegmentPackBitsKernel<BITORDER, IdType>;
     const dim3 nthrs(256);

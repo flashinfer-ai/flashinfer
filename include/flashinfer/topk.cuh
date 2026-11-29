@@ -1578,6 +1578,9 @@ cudaError_t RadixTopKMaskLogitsMultiCTA(DType* logits, DType* masked_logits, IdT
   if (!single_cta && num_sms <= 16) {
     return cudaErrorNotSupported;
   }
+  if (batch_size == 0) {
+    return cudaSuccess;
+  }
 
   // Calculate number of groups (how many rows to process concurrently)
   uint32_t num_groups = std::min(static_cast<uint32_t>(num_sms) / ctas_per_group, batch_size);
@@ -1924,6 +1927,9 @@ cudaError_t RadixTopKRenormProbMultiCTA(DType* probs, DType* renormed_prob, IdTy
       vocab_size, vec_size, max_smem_per_block, fixed_smem_aligned, select_kernel, ctas_per_group,
       chunk_size, smem_size, kernel));
   const bool single_cta = (ctas_per_group == 1);
+  if (batch_size == 0) {
+    return cudaSuccess;
+  }
 
   // Calculate number of groups (how many rows to process concurrently)
   uint32_t num_groups = std::min(static_cast<uint32_t>(num_sms) / ctas_per_group, batch_size);
@@ -2257,6 +2263,9 @@ cudaError_t RadixTopKMultiCTA(DType* input, IdType* output_indices, DType* outpu
     return cudaErrorInvalidConfiguration;
   }
   const bool single_cta = (ctas_per_group == 1);
+  if (batch_size == 0) {
+    return cudaSuccess;
+  }
 
   // Calculate number of groups (how many rows to process concurrently)
   uint32_t num_groups = std::min(static_cast<uint32_t>(num_sms) / ctas_per_group, batch_size);

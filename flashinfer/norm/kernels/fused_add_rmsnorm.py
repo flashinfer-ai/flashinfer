@@ -1048,17 +1048,37 @@ def fused_add_rmsnorm_cute(
     compact kernel for contiguous inputs and a general strided kernel otherwise.
     Both input and residual are modified in-place.
     """
-
+    if not input.is_cuda or not residual.is_cuda or not weight.is_cuda:
+        raise ValueError("input, residual, and weight must be CUDA tensors")
+    if input.device != residual.device or input.device != weight.device:
+        raise ValueError("input, residual, and weight must be on the same CUDA device")
     shape = input.shape
+    if len(shape) != 2 or residual.shape != shape:
+        raise ValueError(
+            f"Expected matching 2D shapes for input and residual, got {tuple(shape)} vs {tuple(residual.shape)}"
+        )
     H = shape[-1]
     M = shape[0]
+    if H <= 0 or weight.shape != (H,):
+        raise ValueError(
+            f"Expected weight shape ({H},) with H > 0, got {tuple(weight.shape)}"
+        )
+    if residual.dtype != input.dtype or weight.dtype != input.dtype:
+        raise ValueError("input, residual, and weight must have the same dtype")
+    if input.stride(-1) != 1 or residual.stride(-1) != 1 or weight.stride(-1) != 1:
+        raise ValueError(
+            "Last dimension of input, residual, and weight must be contiguous"
+        )
+
+    dtype_str = _torch_dtype_to_str(input.dtype)
+    if M == 0:
+        return
 
     is_contiguous = input.is_contiguous() and residual.is_contiguous()
     # When M*H exceeds INT32_MAX, fall back to the strided path so its dynamic
     # int64 row stride widens the offset arithmetic to int64.
     if is_contiguous and M * H > 2**31 - 1:
         is_contiguous = False
-    dtype_str = _torch_dtype_to_str(input.dtype)
     kernel = _get_compiled_fused_add_rmsnorm_kernel(
         dtype_str,
         H,
@@ -1086,10 +1106,50 @@ def fused_add_rmsnorm_quant_cute(
     compact kernel for contiguous inputs and a general strided kernel otherwise.
     Residual is modified in-place with h = input + residual.
     """
-
+    if (
+        not input.is_cuda
+        or not residual.is_cuda
+        or not weight.is_cuda
+        or not out.is_cuda
+        or not scale.is_cuda
+    ):
+        raise ValueError("input, residual, weight, out, and scale must be CUDA tensors")
+    if (
+        input.device != residual.device
+        or input.device != weight.device
+        or input.device != out.device
+        or input.device != scale.device
+    ):
+        raise ValueError(
+            "input, residual, weight, out, and scale must be on the same CUDA device"
+        )
     shape = input.shape
+    if len(shape) != 2 or residual.shape != shape or out.shape != shape:
+        raise ValueError(
+            f"Expected matching 2D shapes for input, residual, and out, got {tuple(shape)}, {tuple(residual.shape)}, {tuple(out.shape)}"
+        )
     H = shape[-1]
     M = shape[0]
+    if H <= 0 or weight.shape != (H,):
+        raise ValueError(
+            f"Expected weight shape ({H},) with H > 0, got {tuple(weight.shape)}"
+        )
+    if residual.dtype != input.dtype or weight.dtype != input.dtype:
+        raise ValueError("input, residual, and weight must have the same dtype")
+    if (
+        input.stride(-1) != 1
+        or residual.stride(-1) != 1
+        or out.stride(-1) != 1
+        or weight.stride(-1) != 1
+    ):
+        raise ValueError(
+            "Last dimension of input, residual, out, and weight must be contiguous"
+        )
+
+    dtype_str = _torch_dtype_to_str(input.dtype)
+    out_dtype_str = _torch_dtype_to_str(out.dtype)
+    if M == 0:
+        return
 
     is_contiguous = (
         input.is_contiguous() and residual.is_contiguous() and out.is_contiguous()
@@ -1098,8 +1158,6 @@ def fused_add_rmsnorm_quant_cute(
     # int64 row stride widens the offset arithmetic to int64.
     if is_contiguous and M * H > 2**31 - 1:
         is_contiguous = False
-    dtype_str = _torch_dtype_to_str(input.dtype)
-    out_dtype_str = _torch_dtype_to_str(out.dtype)
     kernel = _get_compiled_fused_add_rmsnorm_quant_kernel(
         dtype_str,
         out_dtype_str,

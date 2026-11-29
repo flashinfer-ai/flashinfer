@@ -1745,6 +1745,9 @@ cudaError_t OnlineSoftmax(DType* logits, DType* output, uint32_t batch_size, uin
                           DType* temperature_arr, DType temperature_val, void* workspace_buffer,
                           size_t workspace_buffer_size_in_bytes, bool enable_pdl,
                           cudaStream_t stream = 0) {
+  if (batch_size == 0) {
+    return cudaSuccess;
+  }
   constexpr uint32_t SMALL_BATCH_THRESHOLD = 128;
   constexpr uint32_t LARGE_VOCAB_THRESHOLD = 24576;
   constexpr uint32_t DEFAULT_SLICE_SIZE = 8192;
@@ -1895,6 +1898,9 @@ cudaError_t SamplingFromLogits(T* logits, IdType* output, IdType* indices, uint3
                                uint64_t seed_val, uint64_t* offset_arr, uint64_t offset_val,
                                cudaStream_t stream = 0, uint32_t seed_stride = 0,
                                uint32_t offset_stride = 0) {
+  if (batch_size == 0) {
+    return cudaSuccess;
+  }
   const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
 
   auto compute_capacity = GetCudaComputeCapability();
@@ -1923,6 +1929,9 @@ cudaError_t SamplingFromProb(T* probs, IdType* output, bool* valid, IdType* indi
                              uint64_t* seed_arr, uint64_t seed_val, uint64_t* offset_arr,
                              uint64_t offset_val, cudaStream_t stream = 0, uint32_t seed_stride = 0,
                              uint32_t offset_stride = 0) {
+  if (batch_size == 0) {
+    return cudaSuccess;
+  }
   const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
 
   auto compute_capacity = GetCudaComputeCapability();
@@ -1950,6 +1959,9 @@ cudaError_t TopKSamplingFromProb(T* probs, IdType* output, bool* valid, IdType* 
                                  bool deterministic, uint64_t* seed_arr, uint64_t seed_val,
                                  uint64_t* offset_arr, uint64_t offset_val, cudaStream_t stream = 0,
                                  uint32_t seed_stride = 0, uint32_t offset_stride = 0) {
+  if (batch_size == 0) {
+    return cudaSuccess;
+  }
   if (const uint32_t cluster_size =
           GetSplitRowSamplingClusterSize<SplitRowSamplingMode::kTopK>(batch_size, d);
       cluster_size > 1) {
@@ -1989,6 +2001,9 @@ cudaError_t TopPSamplingFromProb(T* probs, IdType* output, bool* valid, IdType* 
                                  bool deterministic, uint64_t* seed_arr, uint64_t seed_val,
                                  uint64_t* offset_arr, uint64_t offset_val, cudaStream_t stream = 0,
                                  uint32_t seed_stride = 0, uint32_t offset_stride = 0) {
+  if (batch_size == 0) {
+    return cudaSuccess;
+  }
   if (const uint32_t cluster_size =
           GetSplitRowSamplingClusterSize<SplitRowSamplingMode::kTopP>(batch_size, d);
       cluster_size > 1) {
@@ -2029,6 +2044,9 @@ cudaError_t MinPSamplingFromProb(T* probs, T* min_p_arr, IdType* output, bool* v
                                  bool deterministic, uint64_t* seed_arr, uint64_t seed_val,
                                  uint64_t* offset_arr, uint64_t offset_val, cudaStream_t stream = 0,
                                  uint32_t seed_stride = 0, uint32_t offset_stride = 0) {
+  if (batch_size == 0) {
+    return cudaSuccess;
+  }
   const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
 
   auto compute_capacity = GetCudaComputeCapability();
@@ -2060,6 +2078,9 @@ cudaError_t TopKTopPSamplingFromProb(T* probs, IdType* top_k_arr, T* top_p_arr, 
                                      uint64_t* seed_arr, uint64_t seed_val, uint64_t* offset_arr,
                                      uint64_t offset_val, cudaStream_t stream = 0,
                                      uint32_t seed_stride = 0, uint32_t offset_stride = 0) {
+  if (batch_size == 0) {
+    return cudaSuccess;
+  }
   if (const uint32_t cluster_size =
           GetSplitRowSamplingClusterSize<SplitRowSamplingMode::kTopKTopP>(batch_size, d);
       cluster_size > 1) {
@@ -2299,6 +2320,9 @@ template <typename DType>
 cudaError_t TopPRenormProb(DType* probs, DType* renormed_prob, float* top_p_arr,
                            uint32_t batch_size, float top_p_val, uint32_t d,
                            cudaStream_t stream = 0) {
+  if (batch_size == 0) {
+    return cudaSuccess;
+  }
   const uint32_t vec_size = std::gcd(16 / sizeof(DType), d);
 
   auto compute_capacity = GetCudaComputeCapability();
@@ -2470,6 +2494,9 @@ cudaError_t ChainSpeculativeSampling(
     uint32_t num_speculative_tokens, uint32_t d, bool deterministic, uint64_t* seed_arr,
     uint64_t seed_val, uint64_t* offset_arr, uint64_t offset_val, cudaStream_t stream = 0,
     uint32_t seed_stride = 0, uint32_t offset_stride = 0) {
+  if (batch_size == 0) {
+    return cudaSuccess;
+  }
   const uint32_t vec_size = std::gcd(16 / sizeof(DType), d);
 
   auto compute_capacity = GetCudaComputeCapability();

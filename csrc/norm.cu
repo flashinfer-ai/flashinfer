@@ -42,6 +42,9 @@ void rmsnorm(TensorView output, TensorView input, TensorView weight, double eps,
     const cudaStream_t stream = get_stream(input.device());
 
     DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP16(input.dtype(), c_type, [&] {
+      if (batch_size == 0) {
+        return true;
+      }
       cudaError_t status = norm::RMSNorm(
           static_cast<c_type*>(input.data_ptr()), static_cast<c_type*>(weight.data_ptr()),
           static_cast<c_type*>(output.data_ptr()), batch_size, hidden_size, input.stride(0),
@@ -65,6 +68,9 @@ void rmsnorm(TensorView output, TensorView input, TensorView weight, double eps,
     ffi::CUDADeviceGuard device_guard(input.device().device_id);
     const cudaStream_t stream = get_stream(input.device());
     DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP16(input.dtype(), c_type, [&] {
+      if (batch_size == 0 || num_heads == 0) {
+        return true;
+      }
       cudaError_t status = norm::QKRMSNorm(
           static_cast<c_type*>(input.data_ptr()), static_cast<c_type*>(weight.data_ptr()),
           static_cast<c_type*>(output.data_ptr()), batch_size, num_heads, hidden_size,
@@ -104,6 +110,9 @@ void rmsnorm_quant(TensorView output, TensorView input, TensorView weight, Tenso
 
     DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP16(input.dtype(), c_type, [&] {
       return DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP8(output.dtype(), o_type, [&] {
+        if (batch_size == 0) {
+          return true;
+        }
         cudaError_t status = norm::RMSNormQuant(
             static_cast<c_type*>(input.data_ptr()), static_cast<c_type*>(weight.data_ptr()),
             static_cast<o_type*>(output.data_ptr()), batch_size, hidden_size, input.stride(0),
@@ -137,6 +146,9 @@ void fused_add_rmsnorm(TensorView input, TensorView residual, TensorView weight,
   const cudaStream_t stream = get_stream(input.device());
 
   DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP16(input.dtype(), c_type, [&] {
+    if (batch_size == 0) {
+      return true;
+    }
     cudaError_t status = norm::FusedAddRMSNorm(
         static_cast<c_type*>(input.data_ptr()), static_cast<c_type*>(residual.data_ptr()),
         static_cast<c_type*>(weight.data_ptr()), batch_size, hidden_size, input.stride(0),
@@ -166,6 +178,8 @@ void fused_add_rmsnorm_quant(TensorView output, TensorView input, TensorView res
   unsigned int hidden_size = input.size(1);
   TVM_FFI_ICHECK_EQ(residual.size(0), batch_size);
   TVM_FFI_ICHECK_EQ(residual.size(1), hidden_size);
+  TVM_FFI_ICHECK_EQ(output.size(0), batch_size);
+  TVM_FFI_ICHECK_EQ(output.size(1), hidden_size);
   TVM_FFI_ICHECK_EQ(weight.size(0), hidden_size);
   TVM_FFI_ICHECK_EQ(scale.numel(), 1);
   ffi::CUDADeviceGuard device_guard(input.device().device_id);
@@ -173,6 +187,9 @@ void fused_add_rmsnorm_quant(TensorView output, TensorView input, TensorView res
 
   DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP16(input.dtype(), c_type, [&] {
     return DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP8(output.dtype(), o_type, [&] {
+      if (batch_size == 0) {
+        return true;
+      }
       cudaError_t status = norm::FusedAddRMSNormQuant(
           static_cast<c_type*>(input.data_ptr()), static_cast<c_type*>(residual.data_ptr()),
           static_cast<c_type*>(weight.data_ptr()), static_cast<o_type*>(output.data_ptr()),
@@ -242,6 +259,9 @@ void fused_add_rmsnorm_fp8_block_quant(TensorView output, TensorView block_scale
   // 1x128 block-scale activations are e4m3 (the layout DeepGEMM/flashinfer fp8 block GEMMs
   // consume).
   DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP16(input.dtype(), c_type, [&] {
+    if (batch_size == 0) {
+      return true;
+    }
     cudaError_t status = norm::FusedAddRMSNormFP8BlockQuant<c_type, __nv_fp8_e4m3>(
         static_cast<c_type*>(input.data_ptr()), static_cast<c_type*>(residual.data_ptr()),
         static_cast<c_type*>(weight.data_ptr()), static_cast<__nv_fp8_e4m3*>(output.data_ptr()),
@@ -270,6 +290,9 @@ void gemma_rmsnorm(TensorView output, TensorView input, TensorView weight, doubl
   const cudaStream_t stream = get_stream(input.device());
 
   DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP16(input.dtype(), c_type, [&] {
+    if (batch_size == 0) {
+      return true;
+    }
     cudaError_t status = norm::GemmaRMSNorm(
         static_cast<c_type*>(input.data_ptr()), static_cast<c_type*>(weight.data_ptr()),
         static_cast<c_type*>(output.data_ptr()), batch_size, hidden_size, input.stride(0),
@@ -299,6 +322,9 @@ void gemma_fused_add_rmsnorm(TensorView input, TensorView residual, TensorView w
   const cudaStream_t stream = get_stream(input.device());
 
   DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP16(input.dtype(), c_type, [&] {
+    if (batch_size == 0) {
+      return true;
+    }
     cudaError_t status = norm::GemmaFusedAddRMSNorm(
         static_cast<c_type*>(input.data_ptr()), static_cast<c_type*>(residual.data_ptr()),
         static_cast<c_type*>(weight.data_ptr()), batch_size, hidden_size, input.stride(0),
@@ -332,6 +358,9 @@ void layernorm(Tensor output, Tensor input, Tensor gamma, Tensor beta, double ep
   TVM_FFI_ICHECK_EQ(beta.dtype(), dl_float32) << "beta must be float32";
 
   DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP16(input.dtype(), c_type, [&] {
+    if (batch_size == 0) {
+      return true;
+    }
     cudaError_t status = norm::LayerNorm(
         static_cast<c_type*>(input.data_ptr()), static_cast<float*>(gamma.data_ptr()),
         static_cast<float*>(beta.data_ptr()), static_cast<c_type*>(output.data_ptr()), batch_size,
@@ -377,6 +406,9 @@ void layernorm_quant(TensorView output, TensorView input, TensorView gamma, Tens
 #ifdef ENABLE_FP8
   DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP16(input.dtype(), c_type, [&] {
     return DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP8(output.dtype(), o_type, [&] {
+      if (batch_size == 0) {
+        return true;
+      }
       cudaError_t status = norm::LayerNormQuant(
           static_cast<c_type*>(input.data_ptr()), static_cast<float*>(gamma.data_ptr()),
           static_cast<float*>(beta.data_ptr()), static_cast<o_type*>(output.data_ptr()),

@@ -1070,6 +1070,13 @@ def softmax(
         raise ValueError(
             "out is available under batch_invariant=True only (the operator's kernel allocates its output)"
         )
+    if (
+        logits.ndim == 2
+        and logits.is_contiguous()
+        and logits.size(0) == 0
+        and logits.size(1) > 0
+    ):
+        return torch.empty_like(logits, dtype=torch.float32)
     workspace_buffer = _get_cache_buf("softmax_workspace", 1024 * 1024, logits.device)
 
     # Auto-detect PDL support if not specified
@@ -2177,6 +2184,8 @@ def _top_k_first_fast_path_applicable(
     )
     return (
         valid_indices
+        and x.size(0) > 0
+        and (indices is None or indices.size(0) > 0)
         and (isinstance(top_k, int) or top_k.shape == (x.size(0),))
         and select_k is not None
         and 0 < select_k <= _TOP_K_FIRST_FAST_PATH_MAX_K

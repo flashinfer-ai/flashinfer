@@ -1389,6 +1389,9 @@ cudaError_t RopeQuantize(
     err_msg << "rope_dim (" << rope_dim << ") must be positive and even";
     FLASHINFER_ERROR(err_msg.str());
   }
+  if (nnz == 0 || num_qo_heads + num_kv_heads == 0) {
+    return cudaSuccess;
+  }
 
   int dev_id = 0;
   int num_sms = 0;
@@ -1512,6 +1515,9 @@ cudaError_t RopeQuantizeAppendPagedKVCache(
     size_t k_rope_in_stride, size_t k_rope_in_stride_h, size_t k_nope_in_stride,
     size_t k_nope_in_stride_h, size_t v_in_stride, size_t v_in_stride_h, float quant_scale_q,
     float quant_scale_kv, bool interleave, bool enable_pdl = false, cudaStream_t stream = nullptr) {
+  if (nnz == 0) {
+    return cudaSuccess;
+  }
   DISPATCH_INTERLEAVE(interleave, INTERLEAVE, {
     constexpr uint32_t vec_size = 32 / sizeof(DType);
     uint32_t bdx = (rope_dim + vec_size - 1) / vec_size;
@@ -1594,6 +1600,9 @@ cudaError_t RopeQuantizeAppendPagedMLACache(
     size_t q_rope_out_stride_h, size_t q_nope_out_stride_n, size_t q_nope_out_stride_h,
     size_t k_rope_in_stride, size_t k_nope_in_stride, float quant_scale_q, float quant_scale_kv,
     bool interleave, bool enable_pdl = false, cudaStream_t stream = nullptr) {
+  if (nnz == 0) {
+    return cudaSuccess;
+  }
   DISPATCH_INTERLEAVE(interleave, INTERLEAVE, {
     constexpr uint32_t vec_size = 32 / sizeof(DType);
     uint32_t bdx = (rope_dim + vec_size - 1) / vec_size;
@@ -1686,10 +1695,13 @@ cudaError_t BatchQKApplyRotaryPosIdsCosSinCache(
     err_msg << "head_dim (" << head_dim << ") must be >= rotary_dim (" << rotary_dim << ")";
     FLASHINFER_ERROR(err_msg.str());
   }
-  if (rotary_dim % 2 != 0) {
+  if (rotary_dim == 0 || rotary_dim % 2 != 0) {
     std::ostringstream err_msg;
-    err_msg << "rotary_dim (" << rotary_dim << ") must be even";
+    err_msg << "rotary_dim (" << rotary_dim << ") must be positive and even";
     FLASHINFER_ERROR(err_msg.str());
+  }
+  if (nnz == 0 || num_qo_heads + num_kv_heads == 0) {
+    return cudaSuccess;
   }
 
   // We have better performance with this kernel with these head_dim instead of RopeQuantize. Its
@@ -1815,6 +1827,9 @@ cudaError_t BatchQKApplyRotaryPosIds(
 
   DISPATCH_INTERLEAVE(interleave, INTERLEAVE, {
     DISPATCH_HEAD_DIM(head_dim, HEAD_DIM, {
+      if (nnz == 0 || num_qo_heads + num_kv_heads == 0) {
+        return cudaSuccess;
+      }
       constexpr uint32_t vec_size = std::max(16 / sizeof(DType), HEAD_DIM / 32);
       constexpr uint32_t bdx = HEAD_DIM / vec_size;
       uint32_t num_threads = std::max(128U, bdx);
@@ -1908,6 +1923,9 @@ cudaError_t BatchQKApplyRotary(DType* q, DType* k, DType* q_rope, DType* k_rope,
       auto kernel = BatchQKApplyRotaryKernel<INTERLEAVE, HEAD_DIM, vec_size, bdx, DType, IdType>;
       // Split each (request, head) token walk over gridDim.y; nnz == 0 disables the split.
       const uint32_t nblks_x = batch_size * (num_qo_heads + num_kv_heads);
+      if (nblks_x == 0) {
+        return cudaSuccess;
+      }
       uint32_t split = 1;
       if (nnz > 0 && batch_size > 0) {
         uint32_t num_ctas = 0;
@@ -2004,6 +2022,9 @@ cudaError_t BatchQKApplyLlama31Rotary(
       auto kernel = BatchQKApplyRotaryKernel<INTERLEAVE, HEAD_DIM, vec_size, bdx, DType, IdType>;
       // Split each (request, head) token walk over gridDim.y; nnz == 0 disables the split.
       const uint32_t nblks_x = batch_size * (num_qo_heads + num_kv_heads);
+      if (nblks_x == 0) {
+        return cudaSuccess;
+      }
       uint32_t split = 1;
       if (nnz > 0 && batch_size > 0) {
         uint32_t num_ctas = 0;
@@ -2072,6 +2093,9 @@ cudaError_t BatchQKApplyLlama31RotaryPosIds(
       uint32_t num_threads = std::max(128U, bdx);
       uint32_t bdy = num_threads / bdx;
       const uint32_t nblks_x = (nnz + bdy - 1) / bdy;
+      if (nblks_x == 0 || num_qo_heads + num_kv_heads == 0) {
+        return cudaSuccess;
+      }
       auto split_kernel = two_heads ? BatchQKApplyRotaryPosIdsKernel<INTERLEAVE, HEAD_DIM, vec_size,
                                                                      bdx, DType, IdType, 2, true>
                                     : BatchQKApplyRotaryPosIdsKernel<INTERLEAVE, HEAD_DIM, vec_size,

@@ -1226,15 +1226,28 @@ def apply_rope_with_cos_sin_cache(
     """
     if cos_sin_cache.dtype != torch.float32:
         raise ValueError("cos_sin_cache should be float32")
+    if (
+        head_size <= 0
+        or query.ndim != 2
+        or key.ndim != 2
+        or query.shape[1] % head_size != 0
+        or key.shape[1] % head_size != 0
+    ):
+        raise ValueError(
+            f"query and key must be 2D with trailing dims divisible by positive head_size ({head_size}), "
+            f"got query.shape={tuple(query.shape)}, key.shape={tuple(key.shape)}"
+        )
 
+    num_q_heads = query.shape[1] // head_size
+    num_k_heads = key.shape[1] // head_size
     query_out = torch.empty_like(query)
     key_out = torch.empty_like(key)
 
     _apply_rope_pos_ids_cos_sin_cache(
-        q=query.view(query.shape[0], -1, head_size),
-        k=key.view(key.shape[0], -1, head_size),
-        q_rope=query_out.view(query_out.shape[0], -1, head_size),
-        k_rope=key_out.view(key_out.shape[0], -1, head_size),
+        q=query.view(query.shape[0], num_q_heads, head_size),
+        k=key.view(key.shape[0], num_k_heads, head_size),
+        q_rope=query_out.view(query_out.shape[0], num_q_heads, head_size),
+        k_rope=key_out.view(key_out.shape[0], num_k_heads, head_size),
         cos_sin_cache=cos_sin_cache,
         pos_ids=positions,
         interleave=(not is_neox),
@@ -1288,13 +1301,27 @@ def apply_rope_with_cos_sin_cache_inplace(
     """
     if cos_sin_cache.dtype != torch.float32:
         raise ValueError("cos_sin_cache should be float32")
+    if (
+        head_size <= 0
+        or query.ndim != 2
+        or key.ndim != 2
+        or query.shape[1] % head_size != 0
+        or key.shape[1] % head_size != 0
+    ):
+        raise ValueError(
+            f"query and key must be 2D with trailing dims divisible by positive head_size ({head_size}), "
+            f"got query.shape={tuple(query.shape)}, key.shape={tuple(key.shape)}"
+        )
+
+    num_q_heads = query.shape[1] // head_size
+    num_k_heads = key.shape[1] // head_size
 
     # pass q_rope and k_rope as q and k to perform inplace operation
     _apply_rope_pos_ids_cos_sin_cache(
-        q=query.view(query.shape[0], -1, head_size),
-        k=key.view(key.shape[0], -1, head_size),
-        q_rope=query.view(query.shape[0], -1, head_size),
-        k_rope=key.view(key.shape[0], -1, head_size),
+        q=query.view(query.shape[0], num_q_heads, head_size),
+        k=key.view(key.shape[0], num_k_heads, head_size),
+        q_rope=query.view(query.shape[0], num_q_heads, head_size),
+        k_rope=key.view(key.shape[0], num_k_heads, head_size),
         cos_sin_cache=cos_sin_cache,
         pos_ids=positions,
         interleave=(not is_neox),

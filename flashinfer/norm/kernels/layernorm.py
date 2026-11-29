@@ -960,13 +960,41 @@ def layernorm_cute(
     Supports arbitrary stride - no need to call contiguous().
     Last dimension must be contiguous (stride[-1] == 1).
     """
-
+    if not input.is_cuda or not out.is_cuda or not gamma.is_cuda or not beta.is_cuda:
+        raise ValueError("input, out, gamma, and beta must be CUDA tensors")
+    if (
+        input.device != out.device
+        or input.device != gamma.device
+        or input.device != beta.device
+    ):
+        raise ValueError("input, out, gamma, and beta must be on the same CUDA device")
     shape = input.shape
+    if len(shape) != 2 or out.shape != shape:
+        raise ValueError(
+            f"Expected matching 2D shapes for input and out, got {tuple(shape)} vs {tuple(out.shape)}"
+        )
     H = shape[-1]
     M = shape[0]
+    if H <= 0 or gamma.shape != (H,) or beta.shape != (H,):
+        raise ValueError(
+            f"Expected gamma and beta shape ({H},) with H > 0, got {tuple(gamma.shape)} and {tuple(beta.shape)}"
+        )
+    if out.dtype != input.dtype or beta.dtype != gamma.dtype:
+        raise ValueError("out must match input dtype and beta must match gamma dtype")
+    if (
+        input.stride(-1) != 1
+        or out.stride(-1) != 1
+        or gamma.stride(-1) != 1
+        or beta.stride(-1) != 1
+    ):
+        raise ValueError(
+            "Last dimension of input, out, gamma, and beta must be contiguous"
+        )
 
     dtype_str = _torch_dtype_to_str(input.dtype)
     gamma_dtype_str = _torch_dtype_to_str(gamma.dtype)
+    if M == 0:
+        return
     kernel = _get_compiled_layernorm_kernel(dtype_str, gamma_dtype_str, H, enable_pdl)
     kernel(out, input, gamma, beta, M, eps)
 
@@ -984,17 +1012,45 @@ def layernorm_quant_cute(
 
     Expects contiguous 2D input/output (matching the CUDA backend contract).
     """
+    if (
+        not input.is_cuda
+        or not out.is_cuda
+        or not gamma.is_cuda
+        or not beta.is_cuda
+        or not scale.is_cuda
+    ):
+        raise ValueError("input, out, gamma, beta, and scale must be CUDA tensors")
+    if (
+        input.device != out.device
+        or input.device != gamma.device
+        or input.device != beta.device
+        or input.device != scale.device
+    ):
+        raise ValueError(
+            "input, out, gamma, beta, and scale must be on the same CUDA device"
+        )
     shape = input.shape
+    if len(shape) != 2 or out.shape != shape:
+        raise ValueError(
+            f"Expected matching 2D shapes for input and out, got {tuple(shape)} vs {tuple(out.shape)}"
+        )
     H = shape[-1]
     M = shape[0]
+    if H <= 0 or gamma.shape != (H,) or beta.shape != (H,):
+        raise ValueError(
+            f"Expected gamma and beta shape ({H},) with H > 0, got {tuple(gamma.shape)} and {tuple(beta.shape)}"
+        )
+
+    dtype_str = _torch_dtype_to_str(input.dtype)
+    out_dtype_str = _torch_dtype_to_str(out.dtype)
+    if M == 0:
+        return
 
     # The contiguous compile path bakes the row stride in as a constexpr int
     # and computes row*H in int32; switch to symbolic int64 strides when the
     # element count exceeds INT32_MAX.
     contiguous = M * H <= 2**31 - 1
 
-    dtype_str = _torch_dtype_to_str(input.dtype)
-    out_dtype_str = _torch_dtype_to_str(out.dtype)
     kernel = _get_compiled_layernorm_quant_kernel(
         dtype_str,
         out_dtype_str,

@@ -517,6 +517,9 @@ template <bool IsDeterministic, typename DType>
 cudaError_t AirTopPRenormProb(DType* probs, DType* renormed_prob, float* top_p_arr,
                               uint32_t batch_size, float top_p_val, uint32_t d, void* workspace,
                               cudaStream_t stream = 0) {
+  if (batch_size == 0) {
+    return cudaSuccess;
+  }
   using HisT_ = HisT<IsDeterministic, DType>;
 
   int dev, smCnt;

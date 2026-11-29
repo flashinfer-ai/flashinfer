@@ -25,6 +25,9 @@ void packbits(TensorView x, const std::string& bitorder, TensorView y) {
   TVM_FFI_ICHECK(bitorder == "big" || bitorder == "little") << "bitorder must be 'big' or 'little'";
 
   int64_t num_elements = x.numel();
+  if (num_elements == 0) {
+    return;
+  }
   auto stream = get_stream(x.device());
   cudaError_t status = quantization::PackBits(
       static_cast<bool*>(x.data_ptr()), static_cast<uint8_t*>(y.data_ptr()), num_elements,
@@ -42,9 +45,13 @@ void segment_packbits(TensorView x, TensorView input_indptr, TensorView output_i
   CHECK_DEVICE(input_indptr, x);
   CHECK_DEVICE(output_indptr, x);
   TVM_FFI_ICHECK(bitorder == "big" || bitorder == "little") << "bitorder must be 'big' or 'little'";
+  TVM_FFI_ICHECK_GE(input_indptr.size(0), 1) << "input_indptr must be non-empty";
   unsigned int batch_size = input_indptr.size(0) - 1;
   TVM_FFI_ICHECK_EQ(output_indptr.size(0), batch_size + 1)
-      << "output_indptr must be on the same device as x";
+      << "output_indptr must have the same length as input_indptr";
+  if (batch_size == 0) {
+    return;
+  }
 
   auto stream = get_stream(x.device());
   cudaError_t status = quantization::SegmentPackBits(
@@ -52,6 +59,9 @@ void segment_packbits(TensorView x, TensorView input_indptr, TensorView output_i
       static_cast<int32_t*>(input_indptr.data_ptr()),
       static_cast<int32_t*>(output_indptr.data_ptr()), batch_size,
       bitorder == "big" ? quantization::BitOrder::kBig : quantization::BitOrder::kLittle, stream);
+
+  TVM_FFI_ICHECK(status == cudaSuccess)
+      << "SegmentPackBits failed with error code " << cudaGetErrorString(status);
 }
 
 void per_token_group_quant_8bit(TensorView input, TensorView output_q, TensorView output_s,
