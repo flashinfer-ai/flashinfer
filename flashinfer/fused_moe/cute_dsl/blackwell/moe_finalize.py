@@ -273,6 +273,7 @@ def _select_finalize_config(
     num_tokens: int,
     hidden_size: int,
     top_k: int,
+    expected_active_slots: int | None = None,
 ) -> tuple[int, int, int]:
     """Choose (threads, vectors_per_thread, slot_batch)."""
     # Decode (<= 512 tokens): spread across SMs with exact 256/512-element CTAs
@@ -295,26 +296,50 @@ def _select_finalize_config(
         slot_batch = min(top_k, 4) if top_k <= 32 else 1
         return threads, 1, slot_batch
 
-    # Prefill (> 1024 tokens): amortize CTA and metadata overhead with 1 CTA per
-    # token whenever a clean 4-6 vector tile divides hidden_size exactly without
-    # inflating register pressure (slot_batch=1 preserves full occupancy on
-    # sparse EP tokens).
-    if hidden_size <= 3072 and hidden_size % 512 == 0:
-        candidate_v = hidden_size // 512
-        if 4 <= candidate_v <= 6:
-            return 64, candidate_v, 1
+    # Prefill (> 1024 tokens): derive (threads, vectors_per_thread, slot_batch)
+    # from the per-thread register budget (~2*top_k + (8 + 4*slot_batch)*v)
+    # and exact hidden-dimension divisibility.
+    if expected_active_slots is not None and expected_active_slots >= 4 and top_k <= 32:
+        # Dense local routing (TP / small EP): batch independent expert-row
+        # loads to hide HBM latency. Prefer a single CTA per token first,
+        # then exact multi-CTA tiles.
+        reg_budget = 128
+        for threads in (128, 64):
+            unit = threads * 8
+            if hidden_size % unit != 0:
+                continue
+            full_v = hidden_size // unit
+            for slot_batch in (min(top_k, 4), 2):
+                if slot_batch < 2:
+                    continue
+                if (
+                    1 <= full_v <= 8
+                    and 2 * top_k + (8 + 4 * slot_batch) * full_v <= reg_budget
+                ):
+                    return threads, full_v, slot_batch
+        for threads in (128, 64):
+            unit = threads * 8
+            if hidden_size % unit != 0:
+                continue
+            for slot_batch in (min(top_k, 4), 2):
+                if slot_batch < 2:
+                    continue
+                max_v = (reg_budget - 2 * top_k) // (8 + 4 * slot_batch)
+                for v in range(min(max_v, 4), 0, -1):
+                    if hidden_size % (unit * v) == 0:
+                        return threads, v, slot_batch
 
-    threads = 128
-    vectors_per_thread = 4
-    if hidden_size % (threads * 8 * vectors_per_thread):
-        # Avoid a partially occupied final CTA for exact 5-6 vector widths
-        # (e.g. H=5120 -> 5, H=6144 -> 6); keep 4 for H=7168 where 7 vectors
-        # at 128 threads lowers occupancy on sparse EP.
-        for candidate_vectors in (6, 5):
-            if hidden_size % (threads * 8 * candidate_vectors) == 0:
-                vectors_per_thread = candidate_vectors
-                break
-    return threads, vectors_per_thread, 1
+    # Sparse EP or unknown density: slot_batch=1 preserves full occupancy.
+    # Keep register pressure under the spill threshold while covering
+    # hidden_size in one CTA when an exact vector tile fits.
+    max_v_sparse = max(1, (80 - 2 * top_k) // 12)
+    for threads in (128, 64):
+        unit = threads * 8
+        if hidden_size % unit == 0:
+            v = hidden_size // unit
+            if 2 <= v <= min(max_v_sparse, 6):
+                return threads, v, 1
+    return 128, 4, 1
 
 
 def moe_unpermute(
@@ -326,6 +351,7 @@ def moe_unpermute(
     top_k: int,
     enable_pdl: bool = False,
     input_is_expanded: bool = False,
+    expected_active_slots: int | None = None,
 ) -> None:
     """Reduce BF16 expert rows in ascending top-k order using FP32 FMA.
 
@@ -379,7 +405,7 @@ def moe_unpermute(
         return
 
     threads, vectors_per_thread, slot_batch = _select_finalize_config(
-        num_tokens, hidden_size, top_k
+        num_tokens, hidden_size, top_k, expected_active_slots
     )
     cache_key = (
         output.device.index,

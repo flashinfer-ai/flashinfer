@@ -340,6 +340,13 @@ class Sm100W4A16GroupedGemmKernel:
         self.use_fused_finalize = use_fused_finalize
         self.enable_pdl = enable_pdl
         self.short_k_acc = False
+        # Group low-latency decode route tiles (N < 64) vs high-N prefill tiles:
+        # - Low-latency tiles keep predicated SIMT partial-N stores and signal
+        #   standalone finalize right after activation TMA finishes.
+        # - High-N tiles avoid scalar partial-N stores via TMA and defer
+        #   standalone finalize PDL until MMA finishes to prevent SHARED:0
+        #   finalize CTAs from co-scheduling onto active GEMM2 SMs.
+        self.is_low_latency_tile = mma_tiler_mnk[1] < 64
         self.cta_group = (
             tcgen05.CtaGroup.TWO if self.use_2cta_instrs else tcgen05.CtaGroup.ONE
         )
@@ -709,10 +716,13 @@ class Sm100W4A16GroupedGemmKernel:
         trans2mma_producer_state: pipeline.PipelineState,
     ) -> None:
         if cutlass.const_expr(self.transform_a_source == tcgen05.OperandSource.TMEM):
+            # All raw weight and scale SMEM reads precede TMEM store issue;
+            # release raw SMEM before waiting on independent TMEM stores.
+            a_load2trans_pipeline.consumer_release(cur_a_load2trans_consumer_state)
             cute.arch.fence_view_async_tmem_store()
         else:
             cute.arch.fence_proxy("async.shared", space="cta")
-        a_load2trans_pipeline.consumer_release(cur_a_load2trans_consumer_state)
+            a_load2trans_pipeline.consumer_release(cur_a_load2trans_consumer_state)
         trans2mma_pipeline.producer_commit(trans2mma_producer_state)
 
     @cute.jit
@@ -1460,7 +1470,7 @@ class Sm100W4A16GroupedGemmKernel:
         # Split complete NVFP4 blocks between two transform warpgroups.
         copy_atom_a_transform = cute.make_copy_atom(
             tcgen05.St32x32bOp(
-                tcgen05.Repetition(8),
+                tcgen05.Repetition(16),
                 tcgen05.Unpack.NONE,
             ),
             self.mma_dtype,
@@ -1769,17 +1779,6 @@ class Sm100W4A16GroupedGemmKernel:
                         griddepcontrol_wait()
                         if cutlass.const_expr(self.enable_iket):
                             _iket.range_pop()
-                        # Let the standalone finalizer prepare routing metadata while
-                        # FC2 runs; its own dependency wait protects every output load.
-                        if cutlass.const_expr(
-                            not self.fuse_activation and not self.use_fused_finalize
-                        ):
-                            with cute.arch.elect_one():
-                                if cutlass.const_expr(self.enable_iket):
-                                    _iket.range_push("pdl_signal")
-                                griddepcontrol_launch_dependents()
-                                if cutlass.const_expr(self.enable_iket):
-                                    _iket.range_pop()
 
                     while work_tile.is_valid_tile:
                         activation_coord_n = work_tile.coord_n
@@ -1850,6 +1849,18 @@ class Sm100W4A16GroupedGemmKernel:
                         )
                         tile_info_pipeline.consumer_release(tile_info_consumer_state)
                         tile_info_consumer_state.advance()
+                    if cutlass.const_expr(
+                        self.enable_pdl
+                        and not self.fuse_activation
+                        and not self.use_fused_finalize
+                        and self.is_low_latency_tile
+                    ):
+                        with cute.arch.elect_one():
+                            if cutlass.const_expr(self.enable_iket):
+                                _iket.range_push("pdl_signal")
+                            griddepcontrol_launch_dependents()
+                            if cutlass.const_expr(self.enable_iket):
+                                _iket.range_pop()
                     b_load2mma_pipeline.producer_tail(b_load2mma_producer_state)
             elif cutlass.const_expr(self.use_single_warp_gather):
                 if warp_idx == self.activation_tma_warp_id:
@@ -2370,6 +2381,21 @@ class Sm100W4A16GroupedGemmKernel:
                     sC,
                 )
             )
+            use_gated_stsm = self.gated and self.cta_tile_shape_mnk[0] == 128
+            gated_tRS_sC = None
+            gated_tRS_rC = None
+            gated_r2s_m = (epi_tidx >> 5) & 1
+            if cutlass.const_expr(use_gated_stsm):
+                # Fold the 4 epilogue warps' 16-row reduced slices onto the
+                # 64-row staged C tile via STSM rather than scalar STS.16.
+                gated_r2s_tidx = ((epi_tidx >> 6) << 5) | (epi_tidx & 31)
+                gated_tRS_sC = tiled_copy_r2s.get_slice(gated_r2s_tidx).partition_D(sC)
+                gated_tRS_sC = cute.group_modes(
+                    gated_tRS_sC, 3, cute.rank(gated_tRS_sC)
+                )
+                gated_tRS_rC = cute.make_rmem_tensor(
+                    tRS_rC[(None, 0, None)].shape, self.c_dtype
+                )
             (
                 tma_atom_c,
                 bSG_sC,
@@ -2528,9 +2554,10 @@ class Sm100W4A16GroupedGemmKernel:
                         gated_identity_mn = gated_tTR_identity_base[
                             (None, None, None, 0, gated_subtile_idx)
                         ]
-                        up = cute.coalesce(
+                        up_out = cute.coalesce(
                             cute.flatten(gated_tTR_rAcc[(None, 0, None)])
-                        ).load()
+                        )
+                        up = up_out.load()
                         gate = cute.coalesce(
                             cute.flatten(gated_tTR_rAcc[(None, 1, None)])
                         ).load()
@@ -2645,19 +2672,35 @@ class Sm100W4A16GroupedGemmKernel:
                                     )
                                     result = cute.arch.mul_packed_f32x2(up_pair, silu)
 
-                            coord_0 = up_coords[i]
-                            coord_1 = up_coords[i + 1]
-                            # Fold paired TMEM rows back into the reduced-M
-                            # output tile and keep the staged N coordinate local.
-                            output_m_0 = coord_0[0] // 32 * 16 + coord_0[0] % 16
-                            output_m_1 = coord_1[0] // 32 * 16 + coord_1[0] % 16
-                            output_n_0 = coord_0[1] % self.epi_tile_n
-                            output_n_1 = coord_1[1] % self.epi_tile_n
-                            sC[(output_m_0, output_n_0, c_buffer)] = self.c_dtype(
-                                result[0]
+                            if cutlass.const_expr(use_gated_stsm):
+                                up_out[i], up_out[i + 1] = result
+                            else:
+                                coord_0 = up_coords[i]
+                                coord_1 = up_coords[i + 1]
+                                # Fold paired TMEM rows back into the reduced-M
+                                # output tile and keep the staged N coordinate local.
+                                output_m_0 = coord_0[0] // 32 * 16 + coord_0[0] % 16
+                                output_m_1 = coord_1[0] // 32 * 16 + coord_1[0] % 16
+                                output_n_0 = coord_0[1] % self.epi_tile_n
+                                output_n_1 = coord_1[1] % self.epi_tile_n
+                                sC[(output_m_0, output_n_0, c_buffer)] = self.c_dtype(
+                                    result[0]
+                                )
+                                sC[(output_m_1, output_n_1, c_buffer)] = self.c_dtype(
+                                    result[1]
+                                )
+
+                        if cutlass.const_expr(use_gated_stsm):
+                            acc_vec = (
+                                tiled_copy_r2s.retile(gated_tTR_rAcc)[(None, 0, None)]
+                                .load()
+                                .to(self.c_dtype)
                             )
-                            sC[(output_m_1, output_n_1, c_buffer)] = self.c_dtype(
-                                result[1]
+                            gated_tRS_rC.store(acc_vec)
+                            cute.copy(
+                                tiled_copy_r2s,
+                                gated_tRS_rC,
+                                gated_tRS_sC[(None, gated_r2s_m, None, c_buffer)],
                             )
 
                         cute.arch.fence_proxy("async.shared", space="cta")
@@ -2825,7 +2868,7 @@ class Sm100W4A16GroupedGemmKernel:
                         cute.arch.cp_async_bulk_commit_group()
                         cute.arch.cp_async_bulk_wait_group(0, read=True)
                         self.epilog_sync_barrier.arrive_and_wait()
-                    elif (
+                    elif cutlass.const_expr(not self.is_low_latency_tile) or (
                         tma_distance_to_boundary >= (subtile_idx + 1) * self.epi_tile_n
                     ):
                         # Convert to C type
@@ -2962,12 +3005,32 @@ class Sm100W4A16GroupedGemmKernel:
                             source_rows[4 * i + j] = cute.arch.shuffle_sync(
                                 source_row, j
                             )
+                    if cutlass.const_expr(
+                        self.use_dynamic_n
+                        and rows > 8
+                        and row_groups % row_issuers == 0
+                    ):
+                        if cutlass.const_expr(self.use_2cta_instrs):
+                            active_rows = _align_n(valid, 16) >> cutlass.Int32(1)
+                        else:
+                            active_rows = _align_n(valid, 8)
+                        bytes_per_group = self.num_tma_load_bytes_b // (
+                            row_groups * k_issuers
+                        )
+                        active_groups = cutlass.Int32(0)
+                        for i in cutlass.range_constexpr(groups_per_warp):
+                            if (row_lane + i * row_issuers) * 4 < active_rows:
+                                active_groups += cutlass.Int32(1)
+                        warp_tx_bytes = active_groups * bytes_per_group
+                    else:
+                        active_rows = cutlass.Int32(rows)
+                        warp_tx_bytes = tx_bytes
                     producer.reset_count()
                     for k_tile in cutlass.range(k_tile_cnt, unroll=1):
                         if cutlass.const_expr(self.enable_iket):
                             _iket.range_push("gather_empty")
                         b_load2mma_pipeline.producer_acquire(
-                            producer, expected_tx=tx_bytes
+                            producer, expected_tx=warp_tx_bytes
                         )
                         if cutlass.const_expr(self.enable_iket):
                             _iket.range_pop()
@@ -2982,7 +3045,7 @@ class Sm100W4A16GroupedGemmKernel:
                             ) * 64
                             for i in cutlass.range_constexpr(groups_per_warp):
                                 row = (row_lane + i * row_issuers) * 4
-                                if (row < rows) & (column < self.mma_tiler[2]):
+                                if (row < active_rows) & (column < self.mma_tiler[2]):
                                     coordinate = (
                                         (row % row_atom, column % k_atom),
                                         row // row_atom,
@@ -3025,7 +3088,9 @@ class Sm100W4A16GroupedGemmKernel:
                 b_load2mma_pipeline.producer_tail(producer)
 
         if cutlass.const_expr(
-            self.enable_pdl and not self.fuse_activation and self.use_fused_finalize
+            self.enable_pdl
+            and not self.fuse_activation
+            and (self.use_fused_finalize or not self.is_low_latency_tile)
         ):
             if warp_idx == self.mma_warp_id:
                 with cute.arch.elect_one():

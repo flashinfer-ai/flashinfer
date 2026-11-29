@@ -129,9 +129,7 @@ def _get_compiled_kernel(
     use_2cta_instrs = mma_tiler_m == 256
     cta_tile_m = mma_tiler_m // (2 if use_2cta_instrs else 1)
     m_cluster_aligned = m > 0 and m % (cta_tile_m * cluster_shape_mn[0]) == 0
-    transform_fragment_size = (
-        128 if activation_type is not None or k == mma_tiler_k else 32
-    )
+    transform_fragment_size = 128
     cache_key = (
         num_local_experts,
         m,
@@ -529,6 +527,9 @@ def launch_w4a16_moe(
             num_tokens=int(x.size(0)),
             top_k=top_k,
             enable_pdl=enable_pdl,
+            expected_active_slots=max(
+                1, (top_k * num_local_experts) // max(num_experts, 1)
+            ),
         )
     return moe_output
 
