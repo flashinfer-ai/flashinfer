@@ -851,7 +851,7 @@ PULL_256_PATH = _same("pull/counter N64 grouped4096 walkers expertgate")
 # 256 tokens per rank: the pull dispatch at EP2 and EP4, the Sentinel one at EP8,
 # where a reached rank takes at most 1.5 routes per token.
 CAPACITY_256_PATH = (*PULL_256_PATH[:2], SENTINEL_PATH[2])
-PULL_N64_PATH = _same("pull/counter N64 grouped256 walkers expertgate")
+PULL_N64_PATH = _same("pull/counter N64 grouped walkers expertgate")
 N240_PATH = (
     "pull/counter N240|N128 grouped4096 walkers",
     "pull/counter N240|N128 grouped4096 walkers",
@@ -860,38 +860,38 @@ N240_PATH = (
 # The Sentinel protocols forced above 256 tokens per rank: groups of 256 FC1
 # tiles, pipelined from 1024 tokens per rank, without lazy claims.
 SENTINEL_512_PATH = (
-    "sentinel/sentinel N64 grouped256",
-    "sentinel/sentinel N64 grouped256",
-    "sentinel/sentinel N128 grouped256",
+    "sentinel/sentinel N64 grouped",
+    "sentinel/sentinel N64 grouped",
+    "sentinel/sentinel N128 grouped",
 )
 # 1024 tokens per rank: the pull dispatch with pipelined groups of 128 FC1 tiles
 # and lazy claims, on a token tile that grows with the EP size (N240 and
 # its N128 alternate at EP8).
 PULL_PATH = (
-    "pull/counter N64 grouped128+pipelined lazy walkers expertgate",
-    "pull/counter N128 grouped128+pipelined lazy walkers",
-    "pull/counter N240|N128 grouped128+pipelined lazy walkers",
+    "pull/counter N64 grouped+pipelined lazy walkers expertgate",
+    "pull/counter N128 grouped+pipelined lazy walkers",
+    "pull/counter N240|N128 grouped+pipelined lazy walkers",
 )
 GROUPED_PATH = PULL_PATH
 SENTINEL_1024_PATH = (
-    "sentinel/sentinel N64 grouped256+pipelined",
-    "sentinel/sentinel N128 grouped256+pipelined",
-    "sentinel/sentinel N240|N128 grouped256+pipelined",
+    "sentinel/sentinel N64 grouped+pipelined",
+    "sentinel/sentinel N128 grouped+pipelined",
+    "sentinel/sentinel N240|N128 grouped+pipelined",
 )
 # Main-kernel pull warps, and walking CTAs pinned to the per-expert gate, gate
 # FC1 per expert on every token tile.
 PULL_WARPS_PATH = (
-    "pull/counter N64 grouped128+pipelined lazy pull_warps4 expertgate",
-    "pull/counter N128 grouped128+pipelined lazy pull_warps4 expertgate",
-    "pull/counter N240|N128 grouped128+pipelined lazy pull_warps4 expertgate",
+    "pull/counter N64 grouped+pipelined lazy pull_warps4 expertgate",
+    "pull/counter N128 grouped+pipelined lazy pull_warps4 expertgate",
+    "pull/counter N240|N128 grouped+pipelined lazy pull_warps4 expertgate",
 )
 PULL_EXPERT_GATE_PATH = (
-    "pull/counter N64 grouped128+pipelined lazy walkers expertgate",
-    "pull/counter N128 grouped128+pipelined lazy walkers expertgate",
-    "pull/counter N240|N128 grouped128+pipelined lazy walkers expertgate",
+    "pull/counter N64 grouped+pipelined lazy walkers expertgate",
+    "pull/counter N128 grouped+pipelined lazy walkers expertgate",
+    "pull/counter N240|N128 grouped+pipelined lazy walkers expertgate",
 )
 PULL_POOL_PATH = tuple(f"{path} pool" for path in PULL_PATH)
-PULL_N240_PATH = _same("pull/counter N240|N128 grouped128+pipelined lazy walkers")
+PULL_N240_PATH = _same("pull/counter N240|N128 grouped+pipelined lazy walkers")
 PULL_POOL_N240_PATH = tuple(f"{path} pool" for path in PULL_N240_PATH)
 # Kimi-K3 runs at EP8 only. Its top-16 reaches a rank with about 2.26 routes:
 # the Sentinel protocols up to 192 tokens per rank, then the pull dispatch on
@@ -901,11 +901,11 @@ KIMI_K3_PATHS = {
     1: (None, None, "sentinel/sentinel N64 grouped4096 lazy"),
     16: (None, None, "sentinel/sentinel N64 grouped4096 lazy"),
     256: (None, None, "pull/counter N64 grouped4096 walkers expertgate"),
-    1024: (None, None, "pull/counter N192|N128 grouped128+pipelined lazy walkers"),
+    1024: (None, None, "pull/counter N192|N128 grouped+pipelined lazy walkers"),
     4096: (
         None,
         None,
-        "pull/counter N240|N128 grouped128+pipelined lazy walkers pool",
+        "pull/counter N240|N128 grouped+pipelined lazy walkers pool",
     ),
 }
 KIMI_K3_ROUTINGS = ("perfect", "random")
@@ -926,14 +926,14 @@ SITU_CASES = {
 SITU_PATHS = {
     "v41_t128": SENTINEL_PATH,
     "v41_t1024_pull": (
-        "pull/counter N64 grouped128+pipelined lazy walkers expertgate",
-        "pull/counter N128 grouped128+pipelined lazy walkers",
-        "pull/counter N192|N128 grouped128+pipelined lazy walkers",
+        "pull/counter N64 grouped+pipelined lazy walkers expertgate",
+        "pull/counter N128 grouped+pipelined lazy walkers",
+        "pull/counter N192|N128 grouped+pipelined lazy walkers",
     ),
     "v41_t4096": (
-        "pull/counter N192|N128 grouped128+pipelined lazy walkers",
-        "pull/counter N192|N128 grouped128+pipelined lazy walkers pool",
-        "pull/counter N192|N128 grouped128+pipelined lazy walkers pool",
+        "pull/counter N192|N128 grouped+pipelined lazy walkers",
+        "pull/counter N192|N128 grouped+pipelined lazy walkers pool",
+        "pull/counter N192|N128 grouped+pipelined lazy walkers pool",
     ),
     "k3_t16": KIMI_K3_PATHS[16],
     "k3_t1024_pull": KIMI_K3_PATHS[1024],
@@ -1015,7 +1015,9 @@ def _path(config) -> str:
         f"{config.dispatch_protocol}/{config.combine_protocol}",
         f"N{config.resolved_mma_tiler_mnk[1]}"
         + (f"|N{alternate}" if alternate else ""),
-        f"{mode}{hint}" + ("+pipelined" if config.pipelined_groups else ""),
+        # A hint left None sizes the groups by the kernel's clusters.
+        f"{mode}{'' if hint is None else hint}"
+        + ("+pipelined" if config.pipelined_groups else ""),
     ]
     if config.resolved_lazy_claims:
         parts.append("lazy")

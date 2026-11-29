@@ -329,18 +329,14 @@ def test_sync_protocol(dist_not_initialized, capacity, world):
     for name in ("mma_tiler_mnk", "cluster_shape_mn", "fc2_tma_stages"):
         assert getattr(sentinel, name) == getattr(fence, name)
     # Up to SINGLE_GROUP_MAX_TOKENS one schedule group holds every FC1 tile;
-    # above it groups of 256 FC1 tiles, which the pull dispatch halves once they
-    # are pipelined. Lazy claims: the pull dispatch's from
-    # PULL_LAZY_CLAIMS_MIN_TOKENS, the Sentinel dispatch's at the smallest
-    # capacities.
+    # above it the kernel sizes the groups in rounds of its clusters (no hint).
+    # Lazy claims: the pull dispatch's from PULL_LAZY_CLAIMS_MIN_TOKENS, the
+    # Sentinel dispatch's at the smallest capacities.
     single = capacity <= SINGLE_GROUP_MAX_TOKENS
     pipelined = capacity >= PIPELINED_GROUPS_MIN_TOKENS
     assert sentinel.pipelined_groups == fence.pipelined_groups == pipelined
-    assert sentinel.schedule_policy == ("grouped", 4096 if single else 256)
-    assert fence.schedule_policy == (
-        "grouped",
-        4096 if single else 128 if pipelined else 256,
-    )
+    assert sentinel.schedule_policy == fence.schedule_policy
+    assert sentinel.schedule_policy == ("grouped", 4096 if single else None)
     assert fence.resolved_lazy_claims == (capacity >= PULL_LAZY_CLAIMS_MIN_TOKENS)
     assert sentinel.resolved_lazy_claims == (capacity <= LAZY_CLAIMS_MAX_TOKENS)
     # The in-kernel top-k reduce takes effect under the Fence combine only.

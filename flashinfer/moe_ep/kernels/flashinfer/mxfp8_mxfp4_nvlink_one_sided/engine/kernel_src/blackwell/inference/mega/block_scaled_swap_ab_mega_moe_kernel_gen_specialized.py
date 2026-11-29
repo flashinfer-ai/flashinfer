@@ -284,6 +284,10 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
     epilogue_register_count: ClassVar[int] = 256
     other_warp_register_count: ClassVar[int] = 80
     tail_barrier_id: ClassVar[int] = 8
+    # Grouped schedule groups, in FC1 tiles per launch cluster (``_resolve_schedule_hint``).
+    schedule_group_rounds: ClassVar[int] = 4
+    pull_pipelined_group_rounds: ClassVar[int] = 2
+    schedule_group_block: ClassVar[int] = 64
     # Weight K tiles a work tile still has to issue when the scheduler claims the
     # next one under lazy claims, so the next tile goes to a cluster whose
     # stream is about to end. A load another warp issues while the SM streams
@@ -463,6 +467,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         if len(self.schedule_policy) != 2:
             raise ValueError("schedule_policy must contain a mode and hint.")
         self.schedule_mode, self.hint = self.schedule_policy
+        self.pipelined_groups = impl_desc.get("pipelined_groups", False)
         self.token_padding_block = impl_desc["token_padding_block"]
         self.sf_padding_block = impl_desc["sf_padding_block"]
         self.work_id_mode: WorkIdAcquisitionMode = impl_desc["work_id_mode"]
@@ -1271,7 +1276,27 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         ).smem_workspace.storage_class()
 
     def _resolve_schedule_hint(self) -> None:
-        if self.schedule_mode != "phase_interleave":
+        """Resolve a hint left None: grouped schedule groups in rounds of the launch's clusters.
+
+        A schedule group holds ``schedule_group_rounds`` FC1 tiles per launch
+        cluster, and a pipelined group under the pull dispatch
+        ``pull_pipelined_group_rounds``, rounded down to whole
+        ``schedule_group_block`` tiles. An FC2 tile waits for every FC1 tile of
+        its token tile, which ran in its group (pipelined: the group before), so a
+        group has to keep every cluster busy for about two FC1 tiles for the FC2
+        tiles behind it to find their inputs done; larger groups lengthen the last
+        group's FC2 burst. Under phase interleaving the hint is the smallest safe
+        one.
+        """
+        if self.schedule_mode == "grouped":
+            if self.hint is None:
+                rounds = type(self).schedule_group_rounds
+                if self.pipelined_groups and self.dispatch_protocol == "pull":
+                    rounds = type(self).pull_pipelined_group_rounds
+                block = type(self).schedule_group_block
+                self.hint = max(
+                    block, rounds * self.launch_cluster_count // block * block
+                )
             return
 
         mma_cta_count = 2 if self.use_2cta_instrs else 1
