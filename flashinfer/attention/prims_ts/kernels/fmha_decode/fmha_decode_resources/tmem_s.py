@@ -70,6 +70,7 @@ from .helpers_common import (
     _clamp_valid_tile_idx,
     _decode_gen_task_cache,
     _freeze_smem_descriptor,
+    _warp_uniform_smem_desc,
     _is_last_loop_iteration,
     _keeps_col_base,
     _keeps_row_idx,
@@ -103,8 +104,9 @@ from .sage_scales import (
     sage_k_view,
 )
 from .helpers_kv_tile_idx import (
+    cta_caches_visible_kv_interval,
+    kv_tile_is_unmasked,
     resolve_keeps_tile_context,
-    _kv_tile_is_fully_unmasked_for_q_group,
     _load_runtime_seq_len_kv,
     _num_skipped_kv_tiles,
     _runtime_clamp_valid_tile_idx,
@@ -224,6 +226,34 @@ def _qk_mma_operand_contract_for_config(
     return False, cfg.tile_size_kv, cfg.tile_size_q
 
 
+def swaps_score_load_chunks(q_repeats: int) -> tuple[tuple[int, int], ...]:
+    """Split ``q_repeats`` Swaps row-pair repeats into power-of-two TMEM loads.
+
+    Returns ``(first_repeat, num_repeats)`` pairs, largest first. One repeat is
+    eight Q rows (eight TMEM columns of a 16x256b load), so Q48's six repeats
+    become ``((0, 4), (4, 2))`` and every power-of-two tile is a single load.
+    """
+    chunks = []
+    start = 0
+    while start < q_repeats:
+        size = 1 << ((q_repeats - start).bit_length() - 1)
+        chunks.append((start, size))
+        start += size
+    return tuple(chunks)
+
+
+def _swaps_band_row(q_band: int, scale_idx: int) -> int:
+    """Return the Q row (before the column-group offset) of a streamed Q32 band's scale."""
+    return q_band * 32 + (scale_idx // 2) * 8 + scale_idx % 2
+
+
+def _swaps_score_idx(scale_idx: int, k_group: int) -> int:
+    """Return a streamed Q32 band's score register for one scale row and K group."""
+    return (
+        (scale_idx // 2) * 4 + scale_idx % 2 + (k_group % 2) * 2 + (k_group // 2) * 16
+    )
+
+
 @dataclass(kw_only=True)
 class TmemSResource(DecodeGenResourceBase):
     """TMEM score resource for BMM1 and softmax.
@@ -260,6 +290,12 @@ class TmemSResource(DecodeGenResourceBase):
             Float32(1.0),
             "Sage Q scale of the lane's row, loaded once per work tile.",
         ),
+        (
+            "page_membership_arr",
+            cutlass.Array,
+            None,
+            "Raw GMEM page-membership words preloaded one S tile ahead.",
+        ),
     )
     inst_id: Constexpr[int] = 0
     cfg: Constexpr[FmhaDecodeConfig] = None
@@ -291,6 +327,11 @@ class TmemSResource(DecodeGenResourceBase):
     new_max_arr: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
     s_arr: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
     sage_q_scale: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
+    # Raw GMEM page-membership words preloaded one S tile ahead
+    # (``cfg.preloaded_page_membership_words``).
+    page_membership_arr: Constexpr[TaskLocalVariable] = (
+        TaskLocalVariable.uninitialized()
+    )
 
     def _init_placeholder_state(self) -> None:
         """Create placeholder register and scratch state for softmax."""
@@ -300,6 +341,9 @@ class TmemSResource(DecodeGenResourceBase):
         self.sum_arr.default = _placeholder_local_array(Float32, num_scale_groups)
         self.new_max_arr.default = _placeholder_local_array(Float32, num_scale_groups)
         self.s_arr.default = _placeholder_local_array(Float32, num_s_regs)
+        self.page_membership_arr.default = _placeholder_local_array(
+            Uint32, self.cfg.preloaded_page_membership_words
+        )
         self._p_local_sum_arr = _placeholder_local_array(Float32, num_scale_groups)
         self._global_sum_arr = _placeholder_local_array(Float32, num_scale_groups)
         scratch_entries = (
@@ -733,6 +777,90 @@ class TmemSResource(DecodeGenResourceBase):
             head_dim_stage_idx=head_dim_stage_idx,
         )
 
+    @producer_work
+    @cute.jit
+    def qk_mma_head_slot(
+        self,
+        stage_info: StageInfo,
+        *,
+        q_desc: prims.Tcgen05SmemDesc,
+        kv_desc: DescriptorValue,
+    ) -> None:
+        """Issue every head-dim stage of HEAD QK from one grouped K slot."""
+        self._qk_mma_slot(
+            stage_info,
+            q_desc=q_desc,
+            kv_desc=kv_desc,
+            stage_slot_offset=self._qk_head_stage_slot_offset(stage_info),
+        )
+
+    @producer_work
+    @cute.jit
+    def qk_mma_loop_slot(
+        self,
+        stage_info: StageInfo,
+        *,
+        q_desc: prims.Tcgen05SmemDesc,
+        kv_desc: DescriptorValue,
+    ) -> None:
+        """Issue every head-dim stage of LOOP QK from one grouped K slot."""
+        self._qk_mma_slot(
+            stage_info,
+            q_desc=q_desc,
+            kv_desc=kv_desc,
+            stage_slot_offset=self._qk_loop_stage_slot_offset(stage_info),
+        )
+
+    @cute.jit
+    def _qk_mma_slot(
+        self,
+        stage_info: StageInfo,
+        *,
+        q_desc: prims.Tcgen05SmemDesc,
+        kv_desc: DescriptorValue,
+        stage_slot_offset: Int32,
+    ) -> None:
+        """Issue all QK MMAs of a grouped TMEM K slot from one elected block.
+
+        Equivalent to ``_qk_mma`` for head-dim stages 0..G-1 in order: stage
+        ``h`` reads K at slot column ``h * stage_cols`` and the staged Q slice
+        ``h``; the very first MMA overwrites S and every later one accumulates.
+        All operand addresses are the slot/Q roots plus compile-time offsets.
+        """
+        cfg = self.cfg
+        stages = cfg.transformed_kv_hd_stages_per_slot
+        k_steps = cfg.head_dim_kv_stage // _mma_k_step_qk(cfg)
+        k_step_cols = _mma_k_step_qk(cfg) * cfg.qk_dtype_bytes // 4
+        q_stage_step = cfg.head_dim_kv_stage * cfg.tile_size_q * cfg.q_dtype_bytes // 16
+        q_desc = _freeze_smem_descriptor(q_desc)
+        tmem_col = self._qk_tmem_col(stage_info, stage_slot_offset)
+        _, mma_m, mma_n = _qk_mma_operand_contract_for_config(cfg)
+        idesc = prims.Tcgen05InstrDesc.build(
+            c_dtype=_qk_accumulator_dtype(cfg),
+            a_dtype=cfg.qk_dtype,
+            b_dtype=cfg.qk_dtype,
+            n_dim=mma_n,
+            m_dim=mma_m,
+        )
+        k_stage_cols = cfg.tmem_transformed_kv_stage_cols
+        if prims.elect_sync():
+            for stage in cutlass.range_constexpr(stages):
+                for ki in cutlass.range_constexpr(k_steps):
+                    k_operand = prims.make_tmem_ptr(
+                        kv_desc + Int32(stage * k_stage_cols + ki * k_step_cols),
+                        Int32,
+                    )
+                    q_operand = q_desc + Int32(stage * q_stage_step + ki * 2)
+                    prims.tcgen05_mma(
+                        _mma_kind_for_qk(cfg),
+                        prims.CTAGroup.CTA_1,
+                        tmem_col,
+                        k_operand,
+                        q_operand,
+                        idesc,
+                        cutlass.Boolean(stage != 0 or ki != 0),
+                    )
+
     @cute.jit
     def _qk_mma(
         self,
@@ -751,10 +879,16 @@ class TmemSResource(DecodeGenResourceBase):
         """
         cfg = self.cfg
         if cutlass.const_expr(cfg.store_transformed_kv_in_tmem):
+            if cutlass.const_expr(cfg.transformed_kv_hd_stages_per_slot > 1):
+                # kv_desc is the ring-slot base; select this head-dim stage.
+                kv_desc = kv_desc + Int32(
+                    (head_dim_stage_idx % cfg.transformed_kv_hd_stages_per_slot)
+                    * cfg.tmem_transformed_kv_stage_cols
+                )
             k_desc = prims.make_tmem_ptr(kv_desc, Int32)
         else:
             k_desc = _freeze_smem_descriptor(kv_desc)
-        q_desc = _freeze_smem_descriptor(q_desc)
+        q_desc = _warp_uniform_smem_desc(_freeze_smem_descriptor(q_desc))
         q_desc, head_dim_stage_idx = self._q_desc_for_head_dim_stage(
             q_desc, head_dim_stage_idx
         )
@@ -806,6 +940,9 @@ class TmemSResource(DecodeGenResourceBase):
                     scale_d = True
                     if cutlass.const_expr(ki + 1 < cfg.headdim // _mma_k_step_qk(cfg)):
                         if cutlass.const_expr(cfg.store_transformed_kv_in_tmem):
+                            assert cfg.qk_dtype_bytes == 1, (
+                                "full-head TMEM K supports FP8 only"
+                            )
                             k_desc = prims.make_tmem_ptr(
                                 kv_desc + Int32((ki + 1) * _mma_k_step_qk(cfg) // 4),
                                 Int32,
@@ -849,10 +986,23 @@ class TmemSResource(DecodeGenResourceBase):
             # Keeping descriptors out of iter_args avoids staged-D256 spills.
             for ki in cutlass.range(1, mma_k_steps, 1, unroll=1):
                 if cutlass.const_expr(cfg.store_transformed_kv_in_tmem):
+                    # TMEM packs 4 / qk_dtype_bytes K elements per column.
                     iter_k_desc = prims.make_tmem_ptr(
-                        kv_desc + ki * Int32(_mma_k_step_qk(cfg) // 4), Int32
+                        kv_desc
+                        + ki * Int32(_mma_k_step_qk(cfg) * cfg.qk_dtype_bytes // 4),
+                        Int32,
                     )
                     q_desc_offset = ki * Int32(2)
+                    if cutlass.const_expr(cfg.qk_dtype_bytes == 2):
+                        # A 16-bit SW128 Q row holds 64 elements; later
+                        # K slices start in the next row-major Q chunk.
+                        chunk_idx = (ki * Int32(_mma_k_step_qk(cfg))) // Int32(64)
+                        q_chunk_extra = (
+                            8 * cfg.tile_size_q - 8
+                            if cutlass.const_expr(cfg.tile_size_q >= 16)
+                            else 56
+                        )
+                        q_desc_offset += chunk_idx * Int32(q_chunk_extra)
                 elif cutlass.const_expr(cfg.qk_dtype_bytes == 1):
                     k_desc_offset = ki * Int32(2)
                     q_desc_offset = ki * Int32(2)
@@ -1097,8 +1247,13 @@ class TmemSResource(DecodeGenResourceBase):
         logical_q_group_idx: Int32,
         warp_grp_thread_idx: Int32,
         tile_row_idx: Int32,
+        page_memberships: tuple | None = None,
     ) -> Uint32:
-        """Return a lane-local 16/32-page keep word for Q64/Q128 with KV128."""
+        """Return a lane-local 16/32-page keep word for Q64/Q128 with KV128.
+
+        ``page_memberships`` carries the lane's four raw GMEM words when the
+        schedule loaded them a tile ahead.
+        """
 
         cfg = self.cfg
         assert cfg.tile_size_q in (64, 128)
@@ -1126,6 +1281,20 @@ class TmemSResource(DecodeGenResourceBase):
         keep_word = Uint32(0)
         page_span = min(cfg.num_tokens_per_page, cfg.num_s_regs_per_thread)
         pages_per_lane = cfg.num_s_regs_per_thread // page_span
+        if cutlass.const_expr(page_memberships is not None):
+            # Raw GMEM words were loaded one tile ahead by the schedule.
+            assert pages_per_lane in (16, 32)
+            assert len(page_memberships) == pages_per_lane // 4
+            for vector_idx in cutlass.range_constexpr(pages_per_lane // 16):
+                bits = self.page_offsets_ref.q_token_kv_block_sparse_page_keep_word16_from_raw(
+                    stage_info,
+                    local_tile_idx,
+                    col_base // Int32(cfg.num_tokens_per_page) + Int32(vector_idx * 16),
+                    q_token_idx,
+                    page_memberships[4 * vector_idx : 4 * vector_idx + 4],
+                )
+                keep_word |= bits << Uint32(vector_idx * 16)
+            return keep_word
         if cutlass.const_expr(pages_per_lane >= 16):
             for vector_idx in cutlass.range_constexpr(pages_per_lane // 16):
                 bits = self.page_offsets_ref.q_token_kv_block_sparse_page_keep_word16(
@@ -1136,6 +1305,9 @@ class TmemSResource(DecodeGenResourceBase):
                 )
                 keep_word |= bits << Uint32(vector_idx * 16)
             return keep_word
+        plane_query = q_token_idx
+        if cutlass.const_expr(cfg.page_membership_planes > 1):
+            plane_query = self.page_offsets_ref.wrap_membership_plane_query(q_token_idx)
         for page_vector_idx in cutlass.range_constexpr(pages_per_lane // 4):
             memberships = (
                 self.page_offsets_ref.q_token_kv_block_sparse_page_membership_word4(
@@ -1143,6 +1315,7 @@ class TmemSResource(DecodeGenResourceBase):
                     local_tile_idx,
                     col_base // Int32(cfg.num_tokens_per_page)
                     + Int32(page_vector_idx * 4),
+                    plane_query,
                 )
             )
             # Select query q's bit from each byte (positions 0/8/16/24), then
@@ -1152,7 +1325,9 @@ class TmemSResource(DecodeGenResourceBase):
             byte_bits = (memberships >> (q_token_idx & Int32(7))) & Uint32(0x01010101)
             packed_bits = (byte_bits * Uint32(0x01020408)) >> Uint32(24)
             packed_bits = cutlass.select_(
-                Uint32(q_token_idx) < Uint32(8), packed_bits, Uint32(0)
+                Uint32(q_token_idx) < Uint32(8 * cfg.page_membership_planes),
+                packed_bits,
+                Uint32(0),
             )
             keep_word = keep_word | (packed_bits << Uint32(page_vector_idx * 4))
         if cutlass.const_expr(pages_per_lane < 4):
@@ -1197,17 +1372,24 @@ class TmemSResource(DecodeGenResourceBase):
         task_cache = _decode_gen_task_cache(stage_info)
         num_s_regs = cfg.num_s_regs_per_thread
         base_addr = self._softmax_loop_score_tmem_addr(stage_info)
+        # Issue every 32-column load before one wait: the TMEM round trips
+        # overlap instead of serializing per atom.
+        loaded_atoms = []
         for load_atom_idx in cutlass.range_constexpr(num_s_regs // 32):
-            atom_col = load_atom_idx * 32
-            loaded = _keeps_tcgen05_ld(
-                cfg,
-                prims.make_tmem_ptr(base_addr + Int32(atom_col), Float32),
-                num=32,
-                offset=cfg.tile_size_kv // 2,
+            loaded_atoms.append(
+                _keeps_tcgen05_ld(
+                    cfg,
+                    prims.make_tmem_ptr(base_addr + Int32(load_atom_idx * 32), Float32),
+                    num=32,
+                    offset=cfg.tile_size_kv // 2,
+                )
             )
-            prims.tcgen05_wait(kind=prims.Tcgen05Wait.LOAD)
+        prims.tcgen05_wait(kind=prims.Tcgen05Wait.LOAD)
+        for load_atom_idx in cutlass.range_constexpr(num_s_regs // 32):
             for atom_reg_idx in cutlass.range_constexpr(32):
-                s_vals[atom_col + atom_reg_idx] = loaded[atom_reg_idx]
+                s_vals[load_atom_idx * 32 + atom_reg_idx] = loaded_atoms[load_atom_idx][
+                    atom_reg_idx
+                ]
 
         warp_grp_thread_idx = task_cache[_TASK_CACHE_WARP_GRP_THREAD_IDX]
         lane_idx = task_cache[_TASK_CACHE_LANE_IDX]
@@ -1365,6 +1547,7 @@ class TmemSResource(DecodeGenResourceBase):
         is_valid_effective_tile: cutlass.Boolean,
         is_masked_final_wave: cutlass.Boolean,
         tile_is_unmasked: cutlass.Boolean,
+        page_memberships: tuple | None = None,
     ) -> None:
         """Select the masked or unmasked fragment loader before LDTM.
 
@@ -1384,6 +1567,7 @@ class TmemSResource(DecodeGenResourceBase):
                     logical_q_group_idx,
                     warp_grp_thread_idx,
                     tile_row_idx,
+                    page_memberships,
                 )
             )
         if tile_is_unmasked:
@@ -1426,6 +1610,7 @@ class TmemSResource(DecodeGenResourceBase):
         s_arr: cutlass.Array,
         sage_q_scale: Float32 | None = None,
         sage_k_stage_bytes: Int32 | None = None,
+        page_memberships: tuple | None = None,
     ) -> tuple[object, object, object, object]:
         """Load and reduce the row-major Keeps S fragment.
 
@@ -1482,6 +1667,7 @@ class TmemSResource(DecodeGenResourceBase):
             is_valid_effective_tile,
             is_masked_final_wave,
             tile_is_unmasked,
+            page_memberships,
         )
         tile_max = self._reduce_keeps_tile_max(
             stage_info, s_vals, sage_q_scale, sage_k_stage_bytes
@@ -1506,8 +1692,13 @@ class TmemSResource(DecodeGenResourceBase):
         task_cache: cutlass.Array,
         logical_q_group_idx: Int32,
         local_tile_idx: Int32,
+        page_memberships: tuple | None = None,
     ) -> None:
-        """Mask Swaps scores whose page is absent from a grouped Q row."""
+        """Mask Swaps scores whose page is absent from a grouped Q row.
+
+        ``page_memberships`` carries the lane's four token-group bytes when
+        the schedule loaded them ahead of the S wait.
+        """
 
         cfg = self.cfg
         assert not cfg.use_keeps_mma_ab
@@ -1521,9 +1712,29 @@ class TmemSResource(DecodeGenResourceBase):
         local_idx_k0 = warp_idx * Int32(32) + (lane_idx >> Int32(2))
 
         # Each held page-4 slot has a separate query-membership byte; locator
-        # values never carry membership bits. One lookup serves the pair of Q
-        # rows represented by a Swaps score register pair; causal masking still
-        # handles the zero-to-three-token tail within a member page.
+        # values never carry membership bits. One lookup per token group serves
+        # every Q row of this lane; causal masking still handles the
+        # zero-to-three-token tail within a member page.
+        memberships = []
+        for token_group_idx in cutlass.range_constexpr(4):
+            local_token_idx = local_idx_k0 + Int32(token_group_idx * 8)
+            page_frag = local_token_idx // Int32(cfg.num_tokens_per_page)
+            if cutlass.const_expr(page_memberships is None):
+                memberships.append(
+                    self.page_offsets_ref.q_token_kv_block_sparse_page_membership(
+                        stage_info, local_tile_idx, page_frag
+                    )
+                )
+            else:
+                # Raw GMEM words were loaded one tile ahead by the schedule.
+                memberships.append(
+                    self.page_offsets_ref.q_token_kv_block_sparse_page_membership_from_raw(
+                        stage_info,
+                        local_tile_idx,
+                        page_frag,
+                        page_memberships[token_group_idx],
+                    )
+                )
         for scale_idx in cutlass.range_constexpr(num_scale_groups):
             repeat_idx = scale_idx // 2
             pair_idx = scale_idx % 2
@@ -1538,15 +1749,7 @@ class TmemSResource(DecodeGenResourceBase):
             )
             membership_bit = Uint32(1) << q_token_idx
             for token_group_idx in cutlass.range_constexpr(4):
-                local_token_idx = local_idx_k0 + Int32(token_group_idx * 8)
-                page_frag = local_token_idx // Int32(cfg.num_tokens_per_page)
-                membership = (
-                    self.page_offsets_ref.q_token_kv_block_sparse_page_membership(
-                        stage_info,
-                        local_tile_idx,
-                        page_frag,
-                    )
-                )
+                membership = memberships[token_group_idx]
                 s_idx = (
                     repeat_idx * 4
                     + pair_idx
@@ -1555,6 +1758,326 @@ class TmemSResource(DecodeGenResourceBase):
                 )
                 if (membership & membership_bit) == Uint32(0):
                     s_vals[s_idx] = _neg_max_f32()
+
+    @cute.jit
+    def compute_softmax_loop_swaps_streamed(
+        self,
+        stage_info: StageInfo,
+        *,
+        old_max_arr: cutlass.Array,
+        sum_arr: cutlass.Array,
+        new_max_arr: cutlass.Array,
+        s_arr: cutlass.Array,
+    ) -> tuple[object, object, object, object]:
+        """Mask/reduce Q32 fragments in TMEM instead of carrying a full Q128 row."""
+        cfg = self.cfg
+        cache = _decode_gen_task_cache(stage_info)
+        thread_idx = cache[_TASK_CACHE_WARP_GRP_THREAD_IDX]
+        lane = cache[_TASK_CACHE_LANE_IDX]
+        warp = cache[_TASK_CACHE_WARP_IDX]
+        col_group = lane & Int32(3)
+        local_row = (lane >> Int32(2)) & Int32(3)
+        q_group = _logical_q_group_idx(cfg, stage_info, self.q_group_idx)
+        q_base = _q_group_token_base(cfg, q_group)
+        seq_len = Int32(self.max_seq_len_kv)
+        if cutlass.const_expr(self.seqlens_kv is not None):
+            seq_len = _load_runtime_seq_len_kv(
+                self.seqlens_kv, self.max_seq_len_kv, stage_info, Int32(0), Int32(0)
+            )
+        local_tile = _softmax_tile_idx(cfg, stage_info, self.inst_id)
+        effective_tile = _runtime_split_kv_global_tile_idx(
+            cfg, stage_info, local_tile, seq_len, self.seq_len_q, q_base
+        )
+        total_tiles = _runtime_total_kv_tiles(cfg, seq_len, self.seq_len_q, q_base)
+        tile = _runtime_clamp_valid_tile_idx(
+            cfg, effective_tile, seq_len, self.seq_len_q, q_base
+        )
+        tile_offset = tile * Int32(cfg.tile_size_kv)
+        valid_tile = effective_tile < total_tiles and tile_offset < seq_len
+        # Only tiles not wholly inside the keys every row of the Q CTA sees
+        # need the per-row causal/tail mask; padded Q rows are masked on
+        # every tile.
+        kv_tile_masked = not kv_tile_is_unmasked(
+            cfg, stage_info, tile_offset, seq_len, self.seq_len_q, q_base
+        )
+        base = self._softmax_loop_score_tmem_addr(stage_info)
+        if stage_info.loop_offset == stage_info.loop_start:
+            _init_softmax_scratch_u32(
+                self._softmax_scratch_u32, thread_idx, cfg.tile_size_q
+            )
+            prims.barrier_cta_sync(self.sync_barrier_id, thread_count=128)
+        for q_band in cutlass.range_constexpr(cfg.tile_size_q // 32):
+            scores = cutlass.Array(Float32, 32, space=cutlass.AddressSpace.rmem)
+            for idx in cutlass.range_constexpr(32):
+                scores[idx] = _neg_max_f32()
+            addr = base + Int32(q_band * 32)
+            if valid_tile:
+                lo = prims.tcgen05_ld(
+                    "16x256b", prims.make_tmem_ptr(addr, Float32), num=4
+                )
+                hi = prims.tcgen05_ld(
+                    "16x256b",
+                    prims.make_tmem_ptr(addr + Int32(16 << 16), Float32),
+                    num=4,
+                )
+                cute.arch.fence_view_async_tmem_load()
+                for idx in cutlass.range_constexpr(16):
+                    scores[idx] = lo[idx]
+                    scores[idx + 16] = hi[idx]
+            if kv_tile_masked:
+                # One masked pass per Q32 band; tiles inside the interval
+                # skip it. Names written in this runtime branch stay local.
+                for masked_scale_idx in cutlass.range_constexpr(8):
+                    masked_row = Int32(
+                        _swaps_band_row(q_band, masked_scale_idx)
+                    ) + col_group * Int32(2)
+                    masked_visible_end = seq_len
+                    if cutlass.const_expr(cfg.mask_type == CAUSAL):
+                        masked_token, _masked_head = _q_row_token_and_local_head(
+                            cfg, self.h_r, q_group, masked_row
+                        )
+                        masked_visible_end = (
+                            seq_len - self.seq_len_q + masked_token + Int32(1)
+                        )
+                    for masked_k_group in cutlass.range_constexpr(4):
+                        masked_k = (
+                            tile_offset
+                            + warp * Int32(32)
+                            + (lane >> Int32(2))
+                            + Int32(masked_k_group * 8)
+                        )
+                        if masked_k >= masked_visible_end:
+                            scores[
+                                _swaps_score_idx(masked_scale_idx, masked_k_group)
+                            ] = _neg_max_f32()
+            maxima = cutlass.Array(Float32, 8, space=cutlass.AddressSpace.rmem)
+            for scale_idx in cutlass.range_constexpr(8):
+                row = Int32(_swaps_band_row(q_band, scale_idx)) + col_group * Int32(2)
+                valid_row = _q_row_is_valid_for_seq(
+                    cfg, self.h_r, q_group, row, self.seq_len_q
+                )
+                for k_group in cutlass.range_constexpr(4):
+                    if not valid_row:
+                        scores[_swaps_score_idx(scale_idx, k_group)] = _neg_max_f32()
+                idx = _swaps_score_idx(scale_idx, 0)
+                val = cute.math.max(
+                    cute.math.max(scores[idx], scores[idx + 2], ftz=True),
+                    cute.math.max(scores[idx + 16], scores[idx + 18], ftz=True),
+                    ftz=True,
+                )
+                maxima[scale_idx] = cute.math.max(
+                    val, new_max_arr[q_band * 8 + scale_idx], ftz=True
+                )
+            for scale_base in cutlass.range_constexpr(0, 8, 4):
+                val = _wspro_reduce_max4(
+                    maxima[scale_base],
+                    maxima[scale_base + 1],
+                    maxima[scale_base + 2],
+                    maxima[scale_base + 3],
+                    local_row,
+                )
+                _smem_atomic_max_u32(
+                    self._softmax_scratch_u32.data_ptr()
+                    + col_group * Int32(cfg.num_softmax_scale_groups)
+                    + Int32(q_band * 8 + scale_base)
+                    + local_row,
+                    _float_to_u32_for_atomic_max(val),
+                )
+            # P reloads these masked scores while the task retains the S credit.
+            prims.tcgen05_st(
+                "16x256b",
+                prims.make_tmem_ptr(addr, Float32),
+                cutlass.Vector.from_elements(
+                    tuple(scores[idx] for idx in range(16)), Float32
+                ),
+            )
+            prims.tcgen05_st(
+                "16x256b",
+                prims.make_tmem_ptr(addr + Int32(16 << 16), Float32),
+                cutlass.Vector.from_elements(
+                    tuple(scores[idx + 16] for idx in range(16)), Float32
+                ),
+            )
+        prims.tcgen05_wait(kind=prims.Tcgen05Wait.STORE)
+        cute.arch.fence_view_async_tmem_store()
+        prims.barrier_cta_sync(self.sync_barrier_id, thread_count=128)
+        for q_band in cutlass.range_constexpr(cfg.tile_size_q // 32):
+            vals = (
+                self._softmax_scratch_u32.data_ptr()
+                + col_group * Int32(cfg.num_softmax_scale_groups)
+                + Int32(q_band * 8)
+            ).load(count=8, alignment=16)
+            for idx in cutlass.range_constexpr(8):
+                scale = q_band * 8 + idx
+                old_max_arr[scale] = new_max_arr[scale]
+                new_max_arr[scale] = _u32_to_float_for_atomic_max(vals[idx])
+        return old_max_arr, sum_arr, new_max_arr, s_arr
+
+    @cute.jit
+    def _load_swaps_scores(
+        self,
+        stage_info: StageInfo,
+        s_vals: cutlass.Array,
+        q_repeats: Constexpr[int],
+    ) -> None:
+        """Load the committed Swaps S tile from TMEM into ``s_vals``.
+
+        Two TMEM rows cover the two K subtiles. TMEM loads take a power-of-two
+        repeat count, so Q48 loads its six row-pair repeats as 4 + 2. Low and
+        high K halves land in s_vals[0, 4*q_repeats) and
+        s_vals[4*q_repeats, 8*q_repeats).
+        """
+        base_addr = self._softmax_loop_score_tmem_addr(stage_info)
+        load_chunks = swaps_score_load_chunks(q_repeats)
+        for chunk_idx in cutlass.range_constexpr(len(load_chunks)):
+            chunk_start, chunk_repeats = load_chunks[chunk_idx]
+            chunk_addr = base_addr + Int32(chunk_start * 8)
+            loaded_lo = prims.tcgen05_ld(
+                "16x256b",
+                prims.make_tmem_ptr(chunk_addr, Float32),
+                num=chunk_repeats,
+            )
+            loaded_hi = prims.tcgen05_ld(
+                "16x256b",
+                prims.make_tmem_ptr(chunk_addr + Int32(16 << 16), Float32),
+                num=chunk_repeats,
+            )
+            for idx in cutlass.range_constexpr(chunk_repeats * 4):
+                s_vals[chunk_start * 4 + idx] = loaded_lo[idx]
+                s_vals[q_repeats * 4 + chunk_start * 4 + idx] = loaded_hi[idx]
+        prims.tcgen05_wait(kind=prims.Tcgen05Wait.LOAD)
+
+    @cute.jit
+    def _mask_inactive_swaps_rows(
+        self,
+        s_vals: cutlass.Array,
+        lane_idx: Int32,
+        logical_q_group_idx: Int32,
+        num_scale_groups: Constexpr[int],
+        q_repeats: Constexpr[int],
+    ) -> None:
+        """Mask Q rows outside the runtime Q length to -inf.
+
+        The Swaps TMEM layout assigns one logical Q row to each
+        (column-group, scale-group) pair.
+        """
+        cfg = self.cfg
+        col_group_idx = lane_idx & Int32(0x3)
+        for scale_idx in cutlass.range_constexpr(num_scale_groups):
+            repeat_idx = scale_idx // 2
+            pair_idx = scale_idx % 2
+            tile_row_idx = (
+                col_group_idx * Int32(2) + Int32(pair_idx) + Int32(repeat_idx * 8)
+            )
+            if not _q_row_is_valid_for_seq(
+                cfg,
+                self.h_r,
+                logical_q_group_idx,
+                tile_row_idx,
+                self.seq_len_q,
+            ):
+                s_base = repeat_idx * 4 + pair_idx
+                s_base_hi = q_repeats * 4 + s_base
+                s_vals[s_base + 0] = _neg_max_f32()
+                s_vals[s_base + 2] = _neg_max_f32()
+                s_vals[s_base_hi + 0] = _neg_max_f32()
+                s_vals[s_base_hi + 2] = _neg_max_f32()
+
+    @cute.jit
+    def _reduce_swaps_lane_max(
+        self,
+        stage_info: StageInfo,
+        s_vals: cutlass.Array,
+        old_max_vals: cutlass.Array,
+        local_max_vals: cutlass.Array,
+        lane_idx: Int32,
+        local_row_idx: Int32,
+        max_shift: Float32,
+        num_scale_groups: Constexpr[int],
+        q_repeats: Constexpr[int],
+        shifts_max: Constexpr[bool],
+        gates_unchanged_max: Constexpr[bool],
+    ) -> cutlass.Boolean:
+        """Reduce this lane's scores to per-scale-group maxima within the warp.
+
+        ``max_shift`` (applied when ``shifts_max``) is the proxy-route mass
+        that enters before the anchor. Returns whether this warp may raise a
+        running maximum; with ``gates_unchanged_max`` a warp that cannot skips
+        its shuffle reductions, and the caller skips its atomics.
+        """
+        lane_has_new_max = cutlass.Boolean(False)
+        for scale_idx in cutlass.range_constexpr(num_scale_groups):
+            # Reduce this lane's S registers to one candidate per scale group.
+            repeat_idx = scale_idx // 2
+            pair_idx = scale_idx % 2
+            s_base = repeat_idx * 4 + pair_idx
+            s_base_hi = q_repeats * 4 + s_base
+            local_max = cute.math.max(
+                cute.math.max(s_vals[s_base + 0], s_vals[s_base + 2], ftz=True),
+                cute.math.max(s_vals[s_base_hi + 0], s_vals[s_base_hi + 2], ftz=True),
+                ftz=True,
+            )
+            if cutlass.const_expr(shifts_max):
+                # The mass enters before the anchor, so the P range is unchanged.
+                local_max = local_max + max_shift
+            if cutlass.const_expr(gates_unchanged_max):
+                lane_has_new_max = lane_has_new_max | (
+                    local_max > old_max_vals[scale_idx]
+                )
+            local_max = cute.math.max(local_max, old_max_vals[scale_idx], ftz=True)
+            local_max_vals[scale_idx] = local_max
+
+        warp_has_new_max = cutlass.Boolean(True)
+        if cutlass.const_expr(gates_unchanged_max):
+            # Every old maximum came from the previous CTA-wide reload. A
+            # warp with no larger candidate cannot change the shared running
+            # maxima, so its shuffle reductions and atomics are exact no-ops.
+            # The first iteration still populates freshly initialized scratch.
+            warp_has_new_max = cute.arch.vote_any_sync(lane_has_new_max) | (
+                stage_info.loop_offset == stage_info.loop_start
+            )
+        if warp_has_new_max:
+            if cutlass.const_expr(num_scale_groups > 2):
+                # Transpose each four-scale block across four strided warp rows.
+                # Every lane then owns one reduced scale group per block.
+                for scale_base in cutlass.range_constexpr(0, num_scale_groups, 4):
+                    local_max_vals[scale_base] = _wspro_reduce_max4(
+                        local_max_vals[scale_base],
+                        local_max_vals[scale_base + 1],
+                        local_max_vals[scale_base + 2],
+                        local_max_vals[scale_base + 3],
+                        local_row_idx,
+                    )
+            else:
+                # Two scale groups use the compact partial reduction.
+                for scale_idx in cutlass.range_constexpr(num_scale_groups):
+                    local_max = cute.math.max(
+                        local_max_vals[scale_idx],
+                        Float32(
+                            prims.shfl_sync(
+                                thread_mask=0xFFFFFFFF,
+                                val=local_max_vals[scale_idx],
+                                offset=16,
+                                mask_and_clamp=0x1F,
+                                kind=prims.Shfl.BFLY,
+                            )
+                        ),
+                        ftz=True,
+                    )
+                    local_max_vals[scale_idx] = cute.math.max(
+                        local_max,
+                        Float32(
+                            prims.shfl_sync(
+                                thread_mask=0xFFFFFFFF,
+                                val=local_max,
+                                offset=8,
+                                mask_and_clamp=0x1F,
+                                kind=prims.Shfl.BFLY,
+                            )
+                        ),
+                        ftz=True,
+                    )
+        return warp_has_new_max
 
     @cute.jit
     def _compute_softmax_loop_swaps(
@@ -1572,6 +2095,7 @@ class TmemSResource(DecodeGenResourceBase):
         sparse_token_word: Uint32,
         sparse_route_flags: Uint32,
         use_sparse: Constexpr[bool],
+        page_memberships: tuple | None = None,
     ) -> tuple[object, object, object, object]:
         """Load SWAP S from TMEM and materialize the running softmax state.
 
@@ -1580,7 +2104,16 @@ class TmemSResource(DecodeGenResourceBase):
         correction consumes.
         """
         cfg = self.cfg
+        gates_unchanged_max: Constexpr[bool] = cfg.skips_unchanged_max_work
         assert not cfg.use_keeps_mma_ab
+        if cutlass.const_expr(cfg.streams_scores_in_q32_bands):
+            return self.compute_softmax_loop_swaps_streamed(
+                stage_info,
+                old_max_arr=old_max_arr,
+                sum_arr=sum_arr,
+                new_max_arr=new_max_arr,
+                s_arr=s_arr,
+            )
         # ConsWork: consume the committed S tile, update the running max state,
         # and forward masked S registers to the P producer.
         # Start from the previously published running max/sum and a fresh
@@ -1615,9 +2148,6 @@ class TmemSResource(DecodeGenResourceBase):
             sum_vals[idx] = sum_arr[idx]
             new_max_vals[idx] = new_max_arr[idx]
             local_max_vals[idx] = _neg_max_f32()
-        if cutlass.const_expr(not use_runtime_paged_dense_load):
-            for idx in cutlass.range_constexpr(cfg.num_s_regs_per_thread):
-                s_vals[idx] = _neg_max_f32()
         task_cache = _decode_gen_task_cache(stage_info)
         if cutlass.const_expr(self.seqlens_kv is None):
             seq_len_kv = Int32(self.max_seq_len_kv)
@@ -1716,398 +2246,399 @@ class TmemSResource(DecodeGenResourceBase):
             tile_offset_k = Int32(0)
             window_start_idx = Int32(0)
             is_masked_final_wave = cutlass.Boolean(False)
-        if should_load_s:
-            # ConsWork: load the S tile produced by BMM1 from TMEM into
-            # registers. Two TMEM rows cover the two K subtiles. Invalid
-            # odd-tail waves intentionally skip the load and leave S at
-            # -inf so the later P path contributes zero probability.
-            base_addr = self._softmax_loop_score_tmem_addr(stage_info)
-
-            shape = "16x256b"
-            loaded0 = prims.tcgen05_ld(
-                shape,
-                prims.make_tmem_ptr(base_addr, Float32),
-                num=q_repeats,
+        # Lane identities, also read after the score reduction below.
+        warp_grp_thread_idx = task_cache[_TASK_CACHE_WARP_GRP_THREAD_IDX]
+        lane_idx = task_cache[_TASK_CACHE_LANE_IDX]
+        local_row_idx = (lane_idx >> Int32(2)) & Int32(0x3)
+        # Skip masking for the tiles inside each row's visible interval when
+        # the masking is expensive: per-row causal or inactive-row masks, or
+        # 32-row tiles.
+        # Persistent 32-row tile is excluded since masking inactive rows keeps that
+        # mask on the copy too, so the copy saves little while its code spills
+        # the persistent kernel's instruction cache.
+        use_kv_unmasked_tile_path = (
+            not use_sparse
+            and not use_runtime_paged_dense_load
+            and not cfg.uses_q_token_kv_block_sparse_page_membership
+            and not cfg.use_sliding_window_causal
+            and (
+                cfg.tile_size_q >= 32
+                or cfg.uses_per_row_causal_mask
+                or cfg.q_score_rows_need_mask
             )
-            loaded1 = prims.tcgen05_ld(
-                shape,
-                prims.make_tmem_ptr(base_addr + Int32(16 << 16), Float32),
-                num=q_repeats,
+            and not (
+                cfg.use_persistent_scheduler
+                and cfg.tile_size_q >= 32
+                and cfg.q_score_rows_need_mask
             )
-            prims.tcgen05_wait(kind=prims.Tcgen05Wait.LOAD)
-            for repeat_idx in cutlass.range_constexpr(q_repeats):
-                ld_base = repeat_idx * 4
-                s_vals[ld_base + 0] = loaded0[ld_base + 0]
-                s_vals[ld_base + 1] = loaded0[ld_base + 1]
-                s_vals[ld_base + 2] = loaded0[ld_base + 2]
-                s_vals[ld_base + 3] = loaded0[ld_base + 3]
-                s_vals[q_repeats * 4 + ld_base + 0] = loaded1[ld_base + 0]
-                s_vals[q_repeats * 4 + ld_base + 1] = loaded1[ld_base + 1]
-                s_vals[q_repeats * 4 + ld_base + 2] = loaded1[ld_base + 2]
-                s_vals[q_repeats * 4 + ld_base + 3] = loaded1[ld_base + 3]
-
-        route_is_proxy = cutlass.Boolean(False)
-        if cutlass.const_expr(use_sparse and cfg.use_block_sparse_proxy_routes):
-            route_is_proxy = _route_is_proxy(sparse_route_flags.bitcast(Int32))
-        if cutlass.const_expr(use_sparse):
-            # Route, KV-tail, uniform-causal, and token validity depend only on
-            # K, so one predicate masks the adjacent pair of Q-row registers.
-            should_apply_sparse_mask = cutlass.Boolean(True)
-            if cutlass.const_expr(
-                _swaps_forwards_packed_route_full(cfg)
-                or _swaps_uses_origin0_k32_full_guard(cfg)
-            ):
-                if cutlass.const_expr(_swaps_forwards_packed_route_full(cfg)):
-                    # Prepare already proved structural fullness for the
-                    # complete KV128 route and staging replicated the summary
-                    # for this Softmax warp's logical K32 slice.
-                    k32_is_full = cute.arch.make_warp_uniform(
-                        cutlass.Boolean(
-                            (sparse_route_flags & Uint32(_PREPARED_ROUTE_IS_FULL_FLAG))
-                            != Uint32(0)
-                        )
-                    )
-                else:
-                    # One origin covers this warp's K32 slice, so it can
-                    # bypass all four lane-local K8 predicates. B16 stays on
-                    # the straight-line path: its two-origin guard is not
-                    # cheaper after code generation.
-                    k32_is_full = cute.arch.make_warp_uniform(
-                        cutlass.Boolean(
-                            sparse_origin0 >= Int32(0)
-                            and sparse_origin0 <= seq_len_kv - Int32(32)
-                        )
-                    )
-                should_apply_sparse_mask = cutlass.Boolean(not k32_is_full)
-            if should_apply_sparse_mask:
-                lane_k_offset = Int32(task_cache[_TASK_CACHE_LANE_IDX]) >> Int32(2)
-                token_word_covers_kv_tail = _swaps_token_word_covers_kv_tail(cfg)
-                for token_group_idx in cutlass.range_constexpr(4):
-                    atom_origin, logical_k = _swaps_routed_coordinate(
-                        cfg,
-                        lane_k_offset,
-                        sparse_origin0,
-                        sparse_origin1,
-                        sparse_origin2,
-                        sparse_origin3,
-                        token_group_idx=token_group_idx,
-                    )
-                    # Prepared words zero absent atoms and the logical KV
-                    # tail. Qualified profiles can therefore omit the local
-                    # atom-origin guard, independently of the K/V issuer warp.
-                    score_is_valid = cutlass.Boolean(True)
-                    if not route_is_proxy:
-                        if cutlass.const_expr(
-                            not _swaps_uses_token_only_score_validity(cfg)
-                        ):
-                            score_is_valid = cutlass.Boolean(atom_origin >= Int32(0))
-                        if cutlass.const_expr(not token_word_covers_kv_tail):
-                            score_is_valid = cutlass.Boolean(
-                                score_is_valid and logical_k < seq_len_kv
-                            )
-                        if cutlass.const_expr(cfg.uses_uniform_causal_mask):
-                            score_is_valid = cutlass.Boolean(
-                                score_is_valid and logical_k < element_mask_end_idx
-                            )
-                    if cutlass.const_expr(cfg.uses_prepared_score_keep_words):
-                        token_bit_idx = Int32(token_group_idx * 8) + lane_k_offset
-                        token_is_valid = (
-                            (sparse_token_word >> token_bit_idx) & Uint32(1)
-                        ) != Uint32(0)
-                        score_is_valid = cutlass.Boolean(
-                            score_is_valid and token_is_valid
-                        )
-                    if not score_is_valid:
-                        for repeat_idx in cutlass.range_constexpr(q_repeats):
-                            if cutlass.const_expr(token_group_idx < 2):
-                                s_base = repeat_idx * 4 + token_group_idx * 2
-                            else:
-                                s_base = (
-                                    q_repeats * 4
-                                    + repeat_idx * 4
-                                    + (token_group_idx - 2) * 2
-                                )
-                            s_vals[s_base + 0] = _neg_max_f32()
-                            s_vals[s_base + 1] = _neg_max_f32()
-
-        if cutlass.const_expr(use_runtime_paged_dense_load):
-            if not (
+        )
+        tile_is_unmasked = cutlass.Boolean(False)
+        proxy_max_shift = Float32(0.0)
+        if cutlass.const_expr(use_kv_unmasked_tile_path):
+            tile_is_unmasked = (
                 is_valid_effective_tile
                 and (tile_offset_k < seq_len_kv)
                 and not is_masked_final_wave
-            ):
+                and kv_tile_is_unmasked(
+                    cfg,
+                    stage_info,
+                    tile_offset_k,
+                    seq_len_kv,
+                    self.seq_len_q,
+                    q_token_base,
+                )
+            )
+        if tile_is_unmasked:
+            if cutlass.const_expr(use_kv_unmasked_tile_path):
+                self._load_swaps_scores(stage_info, s_vals, q_repeats)
+        else:
+            if cutlass.const_expr(not use_runtime_paged_dense_load):
                 for idx in cutlass.range_constexpr(cfg.num_s_regs_per_thread):
                     s_vals[idx] = _neg_max_f32()
+            if should_load_s:
+                # ConsWork: load the S tile produced by BMM1 from TMEM into
+                # registers. Invalid odd-tail waves intentionally skip the load
+                # and leave S at -inf so the later P path contributes zero
+                # probability.
+                self._load_swaps_scores(stage_info, s_vals, q_repeats)
 
-        next_tile_offset_k = tile_offset_k + Int32(cfg.tile_size_kv)
-        # Determine whether this tile crosses the active right endpoint or the
-        # start of the causal sliding window. Dense full tiles skip per-element
-        # masking.
-        if cutlass.const_expr(use_sparse):
-            should_apply_dense_mask = False
-        elif cutlass.const_expr(
-            not use_runtime_kv_domain and not cfg.uses_uniform_causal_mask
-        ):
-            has_static_tail_mask = (cfg.static_seq_len_kv % cfg.tile_size_kv) != 0
-            has_static_window_prefix_mask = (
-                cfg.use_sliding_window_causal
-                and (cfg.static_window_start_idx % cfg.tile_size_kv) != 0
-            )
-            if cutlass.const_expr(
-                not has_static_tail_mask and not has_static_window_prefix_mask
-            ):
-                should_apply_dense_mask = False
-            else:
-                should_apply_dense_mask = next_tile_offset_k > seq_len_kv
-            if cutlass.const_expr(has_static_window_prefix_mask):
-                should_apply_dense_mask = should_apply_dense_mask or (
-                    (tile_offset_k <= window_start_idx)
-                    and (next_tile_offset_k > window_start_idx)
-                )
-        else:
-            # Runtime tails and the one-endpoint ungrouped causal path need
-            # element masking only on the tile that crosses the right bound.
-            should_apply_dense_mask = next_tile_offset_k > element_mask_end_idx
-            if cutlass.const_expr(cfg.use_sliding_window_causal):
-                window_start_remainder = window_start_idx % Int32(cfg.tile_size_kv)
-                should_apply_dense_mask = should_apply_dense_mask or (
-                    (window_start_remainder != Int32(0))
-                    and (tile_offset_k <= window_start_idx)
-                    and (next_tile_offset_k > window_start_idx)
-                )
-        if should_apply_dense_mask:
-            # Mask invalid S registers to -inf so they produce zero P and
-            # do not affect row max or row sum. This keeps the schedule
-            # shape fixed even when only part of the K/V tile is valid.
-            warp_idx = task_cache[_TASK_CACHE_WARP_IDX]
-            lane_idx = task_cache[_TASK_CACHE_LANE_IDX]
-            local_idx_k0 = warp_idx * Int32(32) + (lane_idx >> Int32(2))
-            for repeat_idx in cutlass.range_constexpr(q_repeats):
-                for token_group_idx in cutlass.range_constexpr(4):
-                    token_idx = (
-                        tile_offset_k + local_idx_k0 + Int32(token_group_idx * 8)
-                    )
-                    if cutlass.const_expr(token_group_idx < 2):
-                        s_base = repeat_idx * 4 + token_group_idx * 2
-                    else:
-                        s_base = (
-                            q_repeats * 4 + repeat_idx * 4 + (token_group_idx - 2) * 2
-                        )
-                    if token_idx >= element_mask_end_idx:
-                        s_vals[s_base + 0] = _neg_max_f32()
-                        s_vals[s_base + 1] = _neg_max_f32()
-                    if cutlass.const_expr(cfg.use_sliding_window_causal):
-                        if token_idx < window_start_idx:
-                            s_vals[s_base + 0] = _neg_max_f32()
-                            s_vals[s_base + 1] = _neg_max_f32()
-
-        if cutlass.const_expr(cfg.uses_q_token_kv_block_sparse_page_membership):
-            self._apply_q_token_kv_block_sparse_swaps_page_membership_mask(
-                stage_info,
-                s_vals,
-                task_cache,
-                logical_q_group_idx,
-                local_tile_idx,
-            )
-
-        if cutlass.const_expr(cfg.uses_per_row_causal_mask):
-            apply_per_row_causal_mask = cutlass.Boolean(True)
-            if cutlass.const_expr(not use_sparse):
-                tile_has_valid_scores = (
-                    is_valid_effective_tile
-                    and (tile_offset_k < seq_len_kv)
-                    and not is_masked_final_wave
-                )
-                apply_per_row_causal_mask = cutlass.Boolean(
-                    not _kv_tile_is_fully_unmasked_for_q_group(
-                        cfg,
-                        tile_offset_k,
-                        seq_len_kv,
-                        self.seq_len_q,
-                        q_token_base,
-                        tile_has_valid_scores,
-                    )
-                )
-            if apply_per_row_causal_mask:
-                # Grouped causal decode has a distinct causal/window bound for
-                # every Q token. Sparse routes always use their logical K;
-                # dense routes retain the boundary-tile fast path above.
-                causal_warp_idx = task_cache[_TASK_CACHE_WARP_IDX]
-                causal_lane_idx = task_cache[_TASK_CACHE_LANE_IDX]
-                causal_col_group_idx = causal_lane_idx & Int32(0x3)
-                causal_local_idx_k0 = causal_warp_idx * Int32(32) + (
-                    causal_lane_idx >> Int32(2)
-                )
-                for scale_idx in cutlass.range_constexpr(num_scale_groups):
-                    repeat_idx = scale_idx // 2
-                    pair_idx = scale_idx % 2
-                    tile_row_idx = (
-                        Int32(repeat_idx * 8)
-                        + causal_col_group_idx * Int32(2)
-                        + Int32(pair_idx)
-                    )
-                    q_token_idx, _ = _q_row_token_and_local_head(
-                        cfg,
-                        self.h_r,
-                        logical_q_group_idx,
-                        tile_row_idx,
-                    )
-                    causal_end = seq_len_kv - self.seq_len_q + q_token_idx + Int32(1)
-                    causal_start = Int32(0)
-                    if cutlass.const_expr(cfg.use_sliding_window_causal):
-                        causal_start = cute.math.max(
-                            causal_end - Int32(cfg.attention_window_size), Int32(0)
-                        )
-                    for token_group_idx in cutlass.range_constexpr(4):
-                        token_idx = (
-                            tile_offset_k
-                            + causal_local_idx_k0
-                            + Int32(token_group_idx * 8)
-                        )
-                        if cutlass.const_expr(use_sparse):
-                            _, token_idx = _swaps_routed_coordinate(
-                                cfg,
-                                causal_lane_idx >> Int32(2),
-                                sparse_origin0,
-                                sparse_origin1,
-                                sparse_origin2,
-                                sparse_origin3,
-                                token_group_idx=token_group_idx,
-                            )
-                        s_idx = (
-                            repeat_idx * 4
-                            + pair_idx
-                            + (token_group_idx & 1) * 2
-                            + (token_group_idx >> 1) * q_repeats * 4
-                        )
-                        if token_idx < causal_start or token_idx >= causal_end:
-                            s_vals[s_idx] = _neg_max_f32()
-
-        warp_grp_thread_idx = task_cache[_TASK_CACHE_WARP_GRP_THREAD_IDX]
-        if cutlass.const_expr(cfg.q_score_rows_need_mask):
-            # Structural grouped padding and the final partial token/head band
-            # must not enter max/sum or P. The Swaps TMEM layout assigns one
-            # logical Q row to each (column-group, scale-group) pair.
-            lane_idx = task_cache[_TASK_CACHE_LANE_IDX]
-            col_group_idx = lane_idx & Int32(0x3)
-            for scale_idx in cutlass.range_constexpr(num_scale_groups):
-                repeat_idx = scale_idx // 2
-                pair_idx = scale_idx % 2
-                tile_row_idx = (
-                    col_group_idx * Int32(2) + Int32(pair_idx) + Int32(repeat_idx * 8)
-                )
-                if not _q_row_is_valid_for_seq(
-                    cfg,
-                    self.h_r,
-                    logical_q_group_idx,
-                    tile_row_idx,
-                    self.seq_len_q,
+            route_is_proxy = cutlass.Boolean(False)
+            if cutlass.const_expr(use_sparse and cfg.use_block_sparse_proxy_routes):
+                route_is_proxy = _route_is_proxy(sparse_route_flags.bitcast(Int32))
+            if cutlass.const_expr(use_sparse):
+                # Route, KV-tail, uniform-causal, and token validity depend only on
+                # K, so one predicate masks the adjacent pair of Q-row registers.
+                should_apply_sparse_mask = cutlass.Boolean(True)
+                if cutlass.const_expr(
+                    _swaps_forwards_packed_route_full(cfg)
+                    or _swaps_uses_origin0_k32_full_guard(cfg)
                 ):
-                    s_base = repeat_idx * 4 + pair_idx
-                    s_base_hi = q_repeats * 4 + s_base
-                    s_vals[s_base + 0] = _neg_max_f32()
-                    s_vals[s_base + 2] = _neg_max_f32()
-                    s_vals[s_base_hi + 0] = _neg_max_f32()
-                    s_vals[s_base_hi + 2] = _neg_max_f32()
-
-        lane_idx = task_cache[_TASK_CACHE_LANE_IDX]
-        # Proxy mass (``_proxy_score_shifts``): the ragged final summary's
-        # scores shift before the reduction so the P pass sees its true mass.
-        proxy_max_shift = Float32(0.0)
-        if cutlass.const_expr(use_sparse and cfg.use_block_sparse_proxy_routes):
-            tail_summary_idx, tail_log2_delta = cfg.proxy_tail_summary
-            route_is_proxy_uniform = cute.arch.make_warp_uniform(route_is_proxy)
-            proxy_max_shift, tail_shift = self._proxy_score_shifts(
-                route_is_proxy_uniform
-            )
-            if cutlass.const_expr(not cfg.fixed_seqlen or tail_log2_delta != 0.0):
-                if route_is_proxy_uniform:
+                    if cutlass.const_expr(_swaps_forwards_packed_route_full(cfg)):
+                        # Prepare already proved structural fullness for the
+                        # complete KV128 route and staging replicated the summary
+                        # for this Softmax warp's logical K32 slice.
+                        k32_is_full = cute.arch.make_warp_uniform(
+                            cutlass.Boolean(
+                                (
+                                    sparse_route_flags
+                                    & Uint32(_PREPARED_ROUTE_IS_FULL_FLAG)
+                                )
+                                != Uint32(0)
+                            )
+                        )
+                    else:
+                        # One origin covers this warp's K32 slice, so it can
+                        # bypass all four lane-local K8 predicates. B16 stays on
+                        # the straight-line path: its two-origin guard is not
+                        # cheaper after code generation.
+                        k32_is_full = cute.arch.make_warp_uniform(
+                            cutlass.Boolean(
+                                sparse_origin0 >= Int32(0)
+                                and sparse_origin0 <= seq_len_kv - Int32(32)
+                            )
+                        )
+                    should_apply_sparse_mask = cutlass.Boolean(not k32_is_full)
+                if should_apply_sparse_mask:
+                    lane_k_offset = Int32(task_cache[_TASK_CACHE_LANE_IDX]) >> Int32(2)
+                    token_word_covers_kv_tail = _swaps_token_word_covers_kv_tail(cfg)
                     for token_group_idx in cutlass.range_constexpr(4):
-                        atom_origin, logical_summary = _swaps_routed_coordinate(
+                        atom_origin, logical_k = _swaps_routed_coordinate(
                             cfg,
-                            Int32(lane_idx) >> Int32(2),
+                            lane_k_offset,
                             sparse_origin0,
                             sparse_origin1,
                             sparse_origin2,
                             sparse_origin3,
                             token_group_idx=token_group_idx,
                         )
-                        # Invalid atoms never hold the tail.
-                        if atom_origin >= Int32(0) and logical_summary == Int32(
-                            tail_summary_idx
-                        ):
-                            for tail_repeat_idx in cutlass.range_constexpr(q_repeats):
-                                tail_s_base = tail_repeat_idx * 4 + token_group_idx * 2
-                                if cutlass.const_expr(token_group_idx >= 2):
-                                    tail_s_base = (
+                        # Prepared words zero absent atoms and the logical KV
+                        # tail. Qualified profiles can therefore omit the local
+                        # atom-origin guard, independently of the K/V issuer warp.
+                        score_is_valid = cutlass.Boolean(True)
+                        if not route_is_proxy:
+                            if cutlass.const_expr(
+                                not _swaps_uses_token_only_score_validity(cfg)
+                            ):
+                                score_is_valid = cutlass.Boolean(
+                                    atom_origin >= Int32(0)
+                                )
+                            if cutlass.const_expr(not token_word_covers_kv_tail):
+                                score_is_valid = cutlass.Boolean(
+                                    score_is_valid and logical_k < seq_len_kv
+                                )
+                            if cutlass.const_expr(cfg.uses_uniform_causal_mask):
+                                score_is_valid = cutlass.Boolean(
+                                    score_is_valid and logical_k < element_mask_end_idx
+                                )
+                        if cutlass.const_expr(cfg.uses_prepared_score_keep_words):
+                            token_bit_idx = Int32(token_group_idx * 8) + lane_k_offset
+                            token_is_valid = (
+                                (sparse_token_word >> token_bit_idx) & Uint32(1)
+                            ) != Uint32(0)
+                            score_is_valid = cutlass.Boolean(
+                                score_is_valid and token_is_valid
+                            )
+                        if not score_is_valid:
+                            for repeat_idx in cutlass.range_constexpr(q_repeats):
+                                if cutlass.const_expr(token_group_idx < 2):
+                                    s_base = repeat_idx * 4 + token_group_idx * 2
+                                else:
+                                    s_base = (
                                         q_repeats * 4
-                                        + tail_repeat_idx * 4
+                                        + repeat_idx * 4
                                         + (token_group_idx - 2) * 2
                                     )
-                                s_vals[tail_s_base + 0] = (
-                                    s_vals[tail_s_base + 0] + tail_shift
-                                )
-                                s_vals[tail_s_base + 1] = (
-                                    s_vals[tail_s_base + 1] + tail_shift
-                                )
-        for scale_idx in cutlass.range_constexpr(num_scale_groups):
-            # Reduce this lane's S registers to one candidate per scale group.
-            repeat_idx = scale_idx // 2
-            pair_idx = scale_idx % 2
-            s_base = repeat_idx * 4 + pair_idx
-            s_base_hi = q_repeats * 4 + s_base
-            local_max = cute.math.max(
-                cute.math.max(s_vals[s_base + 0], s_vals[s_base + 2], ftz=True),
-                cute.math.max(s_vals[s_base_hi + 0], s_vals[s_base_hi + 2], ftz=True),
-                ftz=True,
-            )
-            if cutlass.const_expr(use_sparse and cfg.use_block_sparse_proxy_routes):
-                # The mass enters before the anchor, so the P range is unchanged.
-                local_max = local_max + proxy_max_shift
-            local_max = cute.math.max(local_max, old_max_vals[scale_idx], ftz=True)
-            local_max_vals[scale_idx] = local_max
+                                s_vals[s_base + 0] = _neg_max_f32()
+                                s_vals[s_base + 1] = _neg_max_f32()
 
-        local_row_idx = (lane_idx >> Int32(2)) & Int32(0x3)
-        if cutlass.const_expr(num_scale_groups > 2):
-            # Transpose each four-scale block across four strided warp rows.
-            # Every lane then owns one reduced scale group per block.
-            for scale_base in cutlass.range_constexpr(0, num_scale_groups, 4):
-                local_max_vals[scale_base] = _wspro_reduce_max4(
-                    local_max_vals[scale_base],
-                    local_max_vals[scale_base + 1],
-                    local_max_vals[scale_base + 2],
-                    local_max_vals[scale_base + 3],
-                    local_row_idx,
+            if cutlass.const_expr(use_runtime_paged_dense_load):
+                if not (
+                    is_valid_effective_tile
+                    and (tile_offset_k < seq_len_kv)
+                    and not is_masked_final_wave
+                ):
+                    for idx in cutlass.range_constexpr(cfg.num_s_regs_per_thread):
+                        s_vals[idx] = _neg_max_f32()
+
+            next_tile_offset_k = tile_offset_k + Int32(cfg.tile_size_kv)
+            # Determine whether this tile crosses the active right endpoint or the
+            # start of the causal sliding window. Dense full tiles skip per-element
+            # masking. Grouped and sliding-window CTAs test the unmasked tile range
+            # cached once per work tile instead.
+            if cutlass.const_expr(
+                use_sparse or (cfg.uses_per_row_causal_mask and cfg.tile_size_q >= 48)
+            ):
+                # The per-row causal mask below subsumes this one: every valid
+                # row's causal end is at most seq_len_kv, its window start is at
+                # least the CTA-wide start, and padded rows are masked entirely.
+                # In length-generic kernels the compiler otherwise issues this
+                # mask predicated-off on every interior tile. Q48+ softmax is the
+                # bottleneck there (D128 Q48: 1.68 -> 1.58 ms on GB300); Q16/Q32
+                # measured mixed (+/-6%) and keep the mask.
+                should_apply_dense_mask = False
+            elif cutlass.const_expr(cta_caches_visible_kv_interval(cfg)):
+                should_apply_dense_mask = not kv_tile_is_unmasked(
+                    cfg,
+                    stage_info,
+                    tile_offset_k,
+                    seq_len_kv,
+                    self.seq_len_q,
+                    q_token_base,
                 )
-        else:
-            # Two scale groups use the compact partial reduction.
-            for scale_idx in cutlass.range_constexpr(num_scale_groups):
-                local_max = cute.math.max(
-                    local_max_vals[scale_idx],
-                    Float32(
-                        prims.shfl_sync(
-                            thread_mask=0xFFFFFFFF,
-                            val=local_max_vals[scale_idx],
-                            offset=16,
-                            mask_and_clamp=0x1F,
-                            kind=prims.Shfl.BFLY,
+            elif cutlass.const_expr(
+                not use_runtime_kv_domain and not cfg.uses_uniform_causal_mask
+            ):
+                has_static_tail_mask = (cfg.static_seq_len_kv % cfg.tile_size_kv) != 0
+                has_static_window_prefix_mask = (
+                    cfg.use_sliding_window_causal
+                    and (cfg.static_window_start_idx % cfg.tile_size_kv) != 0
+                )
+                if cutlass.const_expr(
+                    not has_static_tail_mask and not has_static_window_prefix_mask
+                ):
+                    should_apply_dense_mask = False
+                else:
+                    should_apply_dense_mask = next_tile_offset_k > seq_len_kv
+                if cutlass.const_expr(has_static_window_prefix_mask):
+                    should_apply_dense_mask = should_apply_dense_mask or (
+                        (tile_offset_k <= window_start_idx)
+                        and (next_tile_offset_k > window_start_idx)
+                    )
+            else:
+                # Runtime tails and the one-endpoint ungrouped causal path need
+                # element masking only on the tile that crosses the right bound.
+                should_apply_dense_mask = next_tile_offset_k > element_mask_end_idx
+                if cutlass.const_expr(cfg.use_sliding_window_causal):
+                    window_start_remainder = window_start_idx % Int32(cfg.tile_size_kv)
+                    should_apply_dense_mask = should_apply_dense_mask or (
+                        (window_start_remainder != Int32(0))
+                        and (tile_offset_k <= window_start_idx)
+                        and (next_tile_offset_k > window_start_idx)
+                    )
+            if should_apply_dense_mask:
+                # Mask invalid S registers to -inf so they produce zero P and
+                # do not affect row max or row sum. This keeps the schedule
+                # shape fixed even when only part of the K/V tile is valid.
+                warp_idx = task_cache[_TASK_CACHE_WARP_IDX]
+                lane_idx = task_cache[_TASK_CACHE_LANE_IDX]
+                local_idx_k0 = warp_idx * Int32(32) + (lane_idx >> Int32(2))
+                for repeat_idx in cutlass.range_constexpr(q_repeats):
+                    for token_group_idx in cutlass.range_constexpr(4):
+                        token_idx = (
+                            tile_offset_k + local_idx_k0 + Int32(token_group_idx * 8)
                         )
-                    ),
-                    ftz=True,
+                        if cutlass.const_expr(token_group_idx < 2):
+                            s_base = repeat_idx * 4 + token_group_idx * 2
+                        else:
+                            s_base = (
+                                q_repeats * 4
+                                + repeat_idx * 4
+                                + (token_group_idx - 2) * 2
+                            )
+                        if token_idx >= element_mask_end_idx:
+                            s_vals[s_base + 0] = _neg_max_f32()
+                            s_vals[s_base + 1] = _neg_max_f32()
+                        if cutlass.const_expr(cfg.use_sliding_window_causal):
+                            if token_idx < window_start_idx:
+                                s_vals[s_base + 0] = _neg_max_f32()
+                                s_vals[s_base + 1] = _neg_max_f32()
+
+            if cutlass.const_expr(cfg.uses_q_token_kv_block_sparse_page_membership):
+                self._apply_q_token_kv_block_sparse_swaps_page_membership_mask(
+                    stage_info,
+                    s_vals,
+                    task_cache,
+                    logical_q_group_idx,
+                    local_tile_idx,
+                    page_memberships,
                 )
-                local_max_vals[scale_idx] = cute.math.max(
-                    local_max,
-                    Float32(
-                        prims.shfl_sync(
-                            thread_mask=0xFFFFFFFF,
-                            val=local_max,
-                            offset=8,
-                            mask_and_clamp=0x1F,
-                            kind=prims.Shfl.BFLY,
+
+            if cutlass.const_expr(cfg.uses_per_row_causal_mask):
+                apply_per_row_causal_mask = cutlass.Boolean(True)
+                if cutlass.const_expr(not use_sparse):
+                    tile_has_valid_scores = (
+                        is_valid_effective_tile
+                        and (tile_offset_k < seq_len_kv)
+                        and not is_masked_final_wave
+                    )
+                    apply_per_row_causal_mask = cutlass.Boolean(
+                        not (
+                            tile_has_valid_scores
+                            and kv_tile_is_unmasked(
+                                cfg,
+                                stage_info,
+                                tile_offset_k,
+                                seq_len_kv,
+                                self.seq_len_q,
+                                q_token_base,
+                            )
                         )
-                    ),
-                    ftz=True,
+                    )
+                if apply_per_row_causal_mask:
+                    # Grouped causal decode has a distinct causal/window bound for
+                    # every Q token. Sparse routes always use their logical K;
+                    # dense routes retain the boundary-tile fast path above.
+                    causal_warp_idx = task_cache[_TASK_CACHE_WARP_IDX]
+                    causal_lane_idx = task_cache[_TASK_CACHE_LANE_IDX]
+                    causal_col_group_idx = causal_lane_idx & Int32(0x3)
+                    causal_local_idx_k0 = causal_warp_idx * Int32(32) + (
+                        causal_lane_idx >> Int32(2)
+                    )
+                    for scale_idx in cutlass.range_constexpr(num_scale_groups):
+                        repeat_idx = scale_idx // 2
+                        pair_idx = scale_idx % 2
+                        tile_row_idx = (
+                            Int32(repeat_idx * 8)
+                            + causal_col_group_idx * Int32(2)
+                            + Int32(pair_idx)
+                        )
+                        q_token_idx, _ = _q_row_token_and_local_head(
+                            cfg,
+                            self.h_r,
+                            logical_q_group_idx,
+                            tile_row_idx,
+                        )
+                        causal_end = (
+                            seq_len_kv - self.seq_len_q + q_token_idx + Int32(1)
+                        )
+                        causal_start = Int32(0)
+                        if cutlass.const_expr(cfg.use_sliding_window_causal):
+                            causal_start = cute.math.max(
+                                causal_end - Int32(cfg.attention_window_size), Int32(0)
+                            )
+                        for token_group_idx in cutlass.range_constexpr(4):
+                            token_idx = (
+                                tile_offset_k
+                                + causal_local_idx_k0
+                                + Int32(token_group_idx * 8)
+                            )
+                            if cutlass.const_expr(use_sparse):
+                                _, token_idx = _swaps_routed_coordinate(
+                                    cfg,
+                                    causal_lane_idx >> Int32(2),
+                                    sparse_origin0,
+                                    sparse_origin1,
+                                    sparse_origin2,
+                                    sparse_origin3,
+                                    token_group_idx=token_group_idx,
+                                )
+                            s_idx = (
+                                repeat_idx * 4
+                                + pair_idx
+                                + (token_group_idx & 1) * 2
+                                + (token_group_idx >> 1) * q_repeats * 4
+                            )
+                            if token_idx < causal_start or token_idx >= causal_end:
+                                s_vals[s_idx] = _neg_max_f32()
+
+            if cutlass.const_expr(cfg.q_score_rows_need_mask and use_sparse):
+                # Structural grouped padding and the final partial token/head band
+                # must not enter max/sum or P (before the proxy tail shift).
+                self._mask_inactive_swaps_rows(
+                    s_vals, lane_idx, logical_q_group_idx, num_scale_groups, q_repeats
                 )
+
+            # Proxy mass (``_proxy_score_shifts``): the ragged final summary's
+            # scores shift before the reduction so the P pass sees its true mass.
+            if cutlass.const_expr(use_sparse and cfg.use_block_sparse_proxy_routes):
+                tail_summary_idx, tail_log2_delta = cfg.proxy_tail_summary
+                route_is_proxy_uniform = cute.arch.make_warp_uniform(route_is_proxy)
+                proxy_max_shift, tail_shift = self._proxy_score_shifts(
+                    route_is_proxy_uniform
+                )
+                if cutlass.const_expr(not cfg.fixed_seqlen or tail_log2_delta != 0.0):
+                    if route_is_proxy_uniform:
+                        for token_group_idx in cutlass.range_constexpr(4):
+                            atom_origin, logical_summary = _swaps_routed_coordinate(
+                                cfg,
+                                Int32(lane_idx) >> Int32(2),
+                                sparse_origin0,
+                                sparse_origin1,
+                                sparse_origin2,
+                                sparse_origin3,
+                                token_group_idx=token_group_idx,
+                            )
+                            # Invalid atoms never hold the tail.
+                            if atom_origin >= Int32(0) and logical_summary == Int32(
+                                tail_summary_idx
+                            ):
+                                for tail_repeat_idx in cutlass.range_constexpr(
+                                    q_repeats
+                                ):
+                                    tail_s_base = (
+                                        tail_repeat_idx * 4 + token_group_idx * 2
+                                    )
+                                    if cutlass.const_expr(token_group_idx >= 2):
+                                        tail_s_base = (
+                                            q_repeats * 4
+                                            + tail_repeat_idx * 4
+                                            + (token_group_idx - 2) * 2
+                                        )
+                                    s_vals[tail_s_base + 0] = (
+                                        s_vals[tail_s_base + 0] + tail_shift
+                                    )
+                                    s_vals[tail_s_base + 1] = (
+                                        s_vals[tail_s_base + 1] + tail_shift
+                                    )
+        if cutlass.const_expr(cfg.q_score_rows_need_mask and not use_sparse):
+            # Structural grouped padding and the final partial token/head band
+            # must not enter max/sum or P.
+            self._mask_inactive_swaps_rows(
+                s_vals, lane_idx, logical_q_group_idx, num_scale_groups, q_repeats
+            )
+        warp_has_new_max = self._reduce_swaps_lane_max(
+            stage_info,
+            s_vals,
+            old_max_vals,
+            local_max_vals,
+            lane_idx,
+            local_row_idx,
+            proxy_max_shift,
+            num_scale_groups,
+            q_repeats,
+            use_sparse and cfg.use_block_sparse_proxy_routes,
+            gates_unchanged_max,
+        )
 
         if stage_info.loop_offset == stage_info.loop_start:
             # Softmax consumes S in the loop stage. Persistent CTAs reuse this
@@ -2121,25 +2652,30 @@ class TmemSResource(DecodeGenResourceBase):
 
         col_group_idx = lane_idx & Int32(0x3)
         atomic_reduce_base = col_group_idx * Int32(num_scale_groups)
-        if cutlass.const_expr(num_scale_groups > 2):
-            # Two row groups publish one partial per distributed scale group.
-            for scale_base in cutlass.range_constexpr(0, num_scale_groups, 4):
-                scale_idx = local_row_idx + Int32(scale_base)
-                _smem_atomic_max_u32(
-                    self._softmax_scratch_u32.data_ptr()
-                    + atomic_reduce_base
-                    + scale_idx,
-                    _float_to_u32_for_atomic_max(local_max_vals[scale_base]),
-                )
-        elif lane_idx < Int32(8):
-            # The compact fallback publishes both scale groups from eight lanes.
-            for scale_idx in cutlass.range_constexpr(num_scale_groups):
-                _smem_atomic_max_u32(
-                    self._softmax_scratch_u32.data_ptr()
-                    + atomic_reduce_base
-                    + Int32(scale_idx),
-                    _float_to_u32_for_atomic_max(local_max_vals[scale_idx]),
-                )
+        if warp_has_new_max:
+            if cutlass.const_expr(num_scale_groups > 2):
+                # Two row groups publish one partial per distributed scale group.
+                for publish_scale_base in cutlass.range_constexpr(
+                    0, num_scale_groups, 4
+                ):
+                    publish_scale_idx = local_row_idx + Int32(publish_scale_base)
+                    _smem_atomic_max_u32(
+                        self._softmax_scratch_u32.data_ptr()
+                        + atomic_reduce_base
+                        + publish_scale_idx,
+                        _float_to_u32_for_atomic_max(
+                            local_max_vals[publish_scale_base]
+                        ),
+                    )
+            elif lane_idx < Int32(8):
+                # The compact fallback publishes both scale groups from eight lanes.
+                for publish_scale_idx in cutlass.range_constexpr(num_scale_groups):
+                    _smem_atomic_max_u32(
+                        self._softmax_scratch_u32.data_ptr()
+                        + atomic_reduce_base
+                        + Int32(publish_scale_idx),
+                        _float_to_u32_for_atomic_max(local_max_vals[publish_scale_idx]),
+                    )
         # Wait for every SMEM atomic max to finish before reloading the
         # reduced maxima. Without this barrier, the vector reload below can
         # race a late writer from another softmax warp.
@@ -2203,6 +2739,137 @@ class TmemSResource(DecodeGenResourceBase):
             sparse_token_word=Uint32(0xFFFFFFFF),
             sparse_route_flags=Uint32(0),
             use_sparse=False,
+        )
+
+    @cute.jit
+    def load_raw_page_membership_words(
+        self,
+        stage_info: StageInfo,
+        local_tile_idx: Int32,
+        words: cutlass.Array,
+    ) -> cutlass.Array:
+        """Issue this lane's GMEM membership-word loads for one tile into
+        ``words`` (``cfg.preloaded_page_membership_words`` entries)."""
+        cfg = self.cfg
+        task_cache = _decode_gen_task_cache(stage_info)
+        num_words = cfg.preloaded_page_membership_words
+        if cutlass.const_expr(cfg.use_keeps_mma_ab):
+            # A Keeps lane owns a contiguous 64-token (Q64) or 128-token (Q128)
+            # span of its row: four pages per aligned word.
+            warp_grp_thread_idx = task_cache[_TASK_CACHE_WARP_GRP_THREAD_IDX]
+            lane_idx = warp_grp_thread_idx & Int32(31)
+            first_page = _keeps_col_base(
+                cfg, lane_idx, cfg.softmax_score_fragment_regs
+            ) // Int32(cfg.num_tokens_per_page)
+            query_idx = None
+            if cutlass.const_expr(cfg.page_membership_planes > 1):
+                # G9-G32: the query of this row selects its membership byte plane.
+                query_idx, _ = _q_row_token_and_local_head(
+                    cfg,
+                    self.h_r,
+                    _logical_q_group_idx(cfg, stage_info, self.q_group_idx),
+                    _keeps_row_idx(cfg, warp_grp_thread_idx),
+                )
+                query_idx = self.page_offsets_ref.wrap_membership_plane_query(query_idx)
+            assert num_words * 4 * cfg.num_tokens_per_page == cfg.num_s_regs_per_thread
+            for word_idx in cutlass.range_constexpr(num_words):
+                words[word_idx] = (
+                    self.page_offsets_ref.load_q_token_kv_block_sparse_page_membership_raw(
+                        stage_info,
+                        local_tile_idx,
+                        first_page + Int32(word_idx * 4),
+                        query_idx,
+                    )
+                )
+            return words
+        local_idx_k0 = task_cache[_TASK_CACHE_WARP_IDX] * Int32(32) + (
+            task_cache[_TASK_CACHE_LANE_IDX] >> Int32(2)
+        )
+        for token_group_idx in cutlass.range_constexpr(num_words):
+            local_token_idx = local_idx_k0 + Int32(token_group_idx * 8)
+            words[token_group_idx] = (
+                self.page_offsets_ref.load_q_token_kv_block_sparse_page_membership_raw(
+                    stage_info,
+                    local_tile_idx,
+                    local_token_idx // Int32(cfg.num_tokens_per_page),
+                )
+            )
+        return words
+
+    @consumer_work(work_attrs=WorkAttr.AUXILIARY, returns=page_membership_arr)
+    @cute.jit
+    def load_first_page_memberships(self, stage_info: StageInfo) -> cutlass.Array:
+        """Load the raw membership words of the work tile's first S tile."""
+        words = cutlass.Array(
+            Uint32,
+            self.cfg.preloaded_page_membership_words,
+            space=cutlass.AddressSpace.rmem,
+        )
+        return self.load_raw_page_membership_words(
+            stage_info, Int32(self.inst_id), words
+        )
+
+    @consumer_work(work_attrs=WorkAttr.AUXILIARY, returns=page_membership_arr)
+    @cute.jit
+    def load_next_page_memberships(
+        self, stage_info: StageInfo, *, page_membership_arr: cutlass.Array
+    ) -> cutlass.Array:
+        """Load the next S tile's raw membership words one tile ahead, in place.
+
+        Called right after this tile's scores are reduced: the GMEM latency
+        then overlaps P, the stats handoff and the next score wait instead of
+        sitting between S and the row max. Past the route end the loads are
+        predicated off and the words are unused.
+        """
+        local_tile_idx = _softmax_tile_idx(self.cfg, stage_info, self.inst_id)
+        return self.load_raw_page_membership_words(
+            stage_info,
+            local_tile_idx + Int32(self.cfg.num_insts_kv),
+            page_membership_arr,
+        )
+
+    @consumer_work(returns=(old_max_arr, sum_arr, new_max_arr, s_arr))
+    @cute.jit
+    def compute_softmax_loop_with_memberships(
+        self,
+        stage_info: StageInfo,
+        *,
+        old_max_arr: cutlass.Array,
+        sum_arr: cutlass.Array,
+        new_max_arr: cutlass.Array,
+        s_arr: cutlass.Array,
+        page_membership_arr: cutlass.Array,
+    ) -> tuple[object, object, object, object]:
+        """``compute_softmax_loop`` with raw GMEM membership words loaded one
+        tile ahead (``load_first_page_memberships`` / ``load_next_...``)."""
+        page_memberships = tuple(
+            page_membership_arr[idx]
+            for idx in range(self.cfg.preloaded_page_membership_words)
+        )
+        if cutlass.const_expr(self.cfg.use_keeps_mma_ab):
+            assert not self.cfg.streams_tmem_p_fragments
+            return self._compute_softmax_loop_keeps(
+                stage_info,
+                old_max_arr=old_max_arr,
+                sum_arr=sum_arr,
+                new_max_arr=new_max_arr,
+                s_arr=s_arr,
+                page_memberships=page_memberships,
+            )
+        return self._compute_softmax_loop_swaps(
+            stage_info,
+            old_max_arr=old_max_arr,
+            sum_arr=sum_arr,
+            new_max_arr=new_max_arr,
+            s_arr=s_arr,
+            sparse_origin0=Int32(-1),
+            sparse_origin1=Int32(-1),
+            sparse_origin2=Int32(-1),
+            sparse_origin3=Int32(-1),
+            sparse_token_word=Uint32(0xFFFFFFFF),
+            sparse_route_flags=Uint32(0),
+            use_sparse=False,
+            page_memberships=page_memberships,
         )
 
     @consumer_work(work_attrs=WorkAttr.AUXILIARY, returns=sage_q_scale)
@@ -2290,7 +2957,10 @@ class TmemSResource(DecodeGenResourceBase):
             # back into the running state. This keeps the denominator
             # consistent with the quantized P actually consumed by BMM2.
             for scale_idx in cutlass.range_constexpr(cfg.num_softmax_scale_groups):
-                sum_arr[scale_idx] = self.load_global_sum(scale_idx)
+                if cutlass.const_expr(cfg.streams_scores_in_q32_bands):
+                    sum_arr[scale_idx] = self.load_p_local_sum(scale_idx)
+                else:
+                    sum_arr[scale_idx] = self.load_global_sum(scale_idx)
             return sum_arr
         num_scale_groups = cfg.num_softmax_scale_groups
         for scale_base in cutlass.range_constexpr(0, num_scale_groups, 2):
