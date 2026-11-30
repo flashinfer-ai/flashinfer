@@ -2210,10 +2210,15 @@ def _release_split_workspaces() -> None:
 
 
 def _split_workspace(
-    device: torch.device, flag_words: int, echo_words: int
+    device: torch.device,
+    flag_words: int,
+    echo_words: int,
+    stream: torch.cuda.Stream,
+    capturing: bool,
 ) -> torch.Tensor:
     """The split workspace of a launch of ``flag_words`` (N x H) seed-done words, all zero, and ``echo_words`` echo
-    words: a view of the resident buffer of the current (device, stream), or of a capture's own buffer."""
+    words: a view of the resident buffer of the current (device, stream), or of a capture's own buffer.  ``stream``
+    is the current stream of ``device`` and ``capturing`` whether it captures (the caller's look)."""
 
     def fits(entry):
         return (
@@ -2230,26 +2235,26 @@ def _split_workspace(
         return torch.zeros((4 * (zero + echo),), dtype=torch.uint8, device=device), zero
 
     index = device.index or 0
-    stream = torch.cuda.current_stream(device).cuda_stream
-    if torch.cuda.is_current_stream_capturing():
-        capture, graph = _capture_info(stream)
-        key = (index, capture, stream)
+    raw = stream.cuda_stream
+    if capturing:
+        capture, graph = _capture_info(raw)
+        key = (index, capture, raw)
         entry = _SPLIT_WS_CAPTURED.get(key)
         if not fits(entry):
             _release_split_workspaces()
-            warm = _SPLIT_WS_EAGER.get((index, stream))
+            warm = _SPLIT_WS_EAGER.get((index, raw))
             if fits(warm):
-                del _SPLIT_WS_EAGER[(index, stream)]
+                del _SPLIT_WS_EAGER[(index, raw)]
                 entry = warm
             else:
                 entry = fresh(entry)
             _SPLIT_WS_CAPTURED[key] = entry
             _SPLIT_WS_IN_GRAPHS.append((entry[0], _graph_release_word(graph)))
     else:
-        entry = _SPLIT_WS_EAGER.get((index, stream))
+        entry = _SPLIT_WS_EAGER.get((index, raw))
         if not fits(entry):
             _release_split_workspaces()
-            entry = _SPLIT_WS_EAGER[(index, stream)] = fresh(entry)
+            entry = _SPLIT_WS_EAGER[(index, raw)] = fresh(entry)
     buf, zero = entry
     return buf[4 * (zero - flag_words) : 4 * (zero + echo_words)]
 
@@ -2259,12 +2264,15 @@ def _item_table(
     device: torch.device,
     *,
     key: Optional[bytes] = None,
+    stream: Optional[torch.cuda.Stream] = None,
+    capturing: Optional[bool] = None,
 ) -> torch.Tensor:
     """The int32 ``items`` buffer ``words`` (the flat split items on SM90) on ``device`` (read only): a cached
     complete buffer, else an upload on the copy stream (under CUDA Graph capture, which refuses a pageable copy on
     the capturing stream, a copy in the graph from pinned host memory).  ``key`` is the bytes of ``words`` as int32
     when the caller has them already; ``words`` None reads the words from ``key`` (the item words of
-    ``prefill_v6_launch`` on SM100 / SM103)."""
+    ``prefill_v6_launch`` on SM100 / SM103).  ``stream`` / ``capturing``: the current stream of ``device`` and
+    whether it captures, when the caller has looked already."""
 
     host = None
     if key is None:
@@ -2286,7 +2294,9 @@ def _item_table(
     table = _ITEM_TABLES_CAPTURED.get(cache_key)
     if table is not None:
         return table
-    if torch.cuda.is_current_stream_capturing():
+    if capturing is None:
+        capturing = torch.cuda.is_current_stream_capturing()
+    if capturing:
         table = _ITEM_TABLES_EAGER.pop(cache_key, None)
         if table is not None:
             # a complete table: the graph reads it at every replay, so it is kept and served from now on
@@ -2297,7 +2307,8 @@ def _item_table(
         table.copy_(pinned, non_blocking=True)
         _ITEM_TABLES_IN_GRAPHS.append((pinned, table))
         return table
-    stream = torch.cuda.current_stream(device)
+    if stream is None:
+        stream = torch.cuda.current_stream(device)
     table = _ITEM_TABLES_EAGER.get(cache_key)
     if table is not None:
         _ITEM_TABLES_EAGER.move_to_end(cache_key)
@@ -2404,12 +2415,18 @@ def _run_blackwell_v6(
         )
         return
     # the rows, the CTAs' row offsets and the planned offsets the kernel checks against the device ``cu_seqlens``
+    # one look at the current stream for the item table and the split workspace
+    stream = torch.cuda.current_stream(device)
+    capturing = torch.cuda.is_current_stream_capturing()
+    items = _item_table(
+        None, device, key=launch.words, stream=stream, capturing=capturing
+    )
     if launch.split:
         # the N x H seed-done flags and two plan-echo words per row: the resident workspace of this stream
-        items = _item_table(None, device, key=launch.words)
-        split_ws = _split_workspace(device, N * H, 2 * launch.num_items)
+        split_ws = _split_workspace(
+            device, N * H, 2 * launch.num_items, stream, capturing
+        )
     else:
-        items = _item_table(None, device, key=launch.words)
         split_ws = torch.empty(
             (_loader.V6_SPLIT_WS_PLACEHOLDER,), dtype=torch.uint8, device=device
         )
@@ -2492,6 +2509,7 @@ def _run_blackwell_v6(
             # the plan's grid (min(SM count, grid) == grid)
             tiles=launch.grid,
             sm_count=sm_count,
+            arch=arch,
         )
 
 
