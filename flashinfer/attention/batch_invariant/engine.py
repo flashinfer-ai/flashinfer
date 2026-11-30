@@ -24,7 +24,7 @@ from __future__ import annotations
 import functools
 import math
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import torch
@@ -343,7 +343,7 @@ def host_plan(
     capacity -- as a ``plan.ArrayPlan``; a smaller one from the loop as a ``plan.Plan``. Both hold the same tables for the same
     batch (the unit kinds, the order and the groups), so which one planned is a host placement. The LSE and sink members are
     choices of a run and both mask modes go through either planner."""
-    kw = dict(
+    kw: Dict[str, Any] = dict(
         merge=config.merge,
         small_swap=config.small == "swap" and D in SWAPS_DIMS,
         swap_max_rows=SWAPS_MAX_ROWS,
