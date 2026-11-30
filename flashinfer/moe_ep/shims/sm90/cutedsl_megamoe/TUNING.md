@@ -660,7 +660,7 @@ drop's `*_mega_us` columns are profiler-extracted kernel time only.
 
 ## Internode NCCL GIN, two nodes x eight H100 (EP16, 2026-10-29)
 
-Two DGX H100 nodes (EOS: NDR 400 Gb/s, one rail NIC per GPU; driver 535
+Two DGX H100 nodes (NDR 400 Gb/s, one rail NIC per GPU; driver 535
 with the CUDA 13.4 forward-compat user-mode driver), EP=16 with eight
 ranks per node, the P03 geometry above, FP8 blockwise,
 `benchmarks/bench_moe_ep_sm90_mega_internode.py`, max-rank median µs of
@@ -723,7 +723,7 @@ Where the time goes now (`--stamps`, slowest rank, µs): kernel 873 / 1875 /
 85, GEMM done 746 / 1505 / 4045 (fastest rank 687 / 1312 / 3896), node
 reduce 17 / 27 / 91, return put 96 / 329 / 1231 (line rate, ~45 GB/s).
 
-### Early return (2026-11-02, dlcluster 2 x 8 H100)
+### Early return (2026-11-02, 2 x 8 H100)
 
 The proxied origins' FC2 was the last segment of the schedule, so the
 return put was a pure tail (17% of the kernel at 1024 tokens, 23% at 4096).
@@ -758,7 +758,7 @@ first version, one topk-index load per 512-byte unit, took ~950 µs), but
 the put now overlaps the GEMM and runs at ~36 GB/s instead of the ~47 GB/s
 it reaches alone, so the kernel still ends ~1.6 ms after seg 1.
 
-### Two return phases (2026-11-03, dlcluster 2 x 8 H100)
+### Two return phases (2026-11-03, 2 x 8 H100)
 
 From 2048 tokens per rank the early return runs in two phases
 (`ret_phases`): every remote origin's even tokens are computed, reduced and
@@ -784,7 +784,7 @@ returned while its odd tokens are still computed.
   arrival); the rest joins the deferred segment, so both returns start
   earlier.
 
-Two interleaved rounds on viking-prod-234 / 239 (max-rank median µs; the
+Two interleaved rounds on the same two nodes (max-rank median µs; the
 rounds agree within 0.3%):
 
 | config                     | 1024         | 2048         | 4096         |
@@ -820,7 +820,7 @@ dispatch + combine around the fc12 or cutlass grouped GEMM, all FP8 input,
 512 DeepEP+fc12 1459 / 1204 (1.21x), 1024 DeepEP+fc12 2155 / 1872 (1.15x),
 2048 DeepEP+fc12 3816 / 2930 (1.30x), 4096 DeepEP+fc12 7009 / 4820 (1.45x).
 
-### 8-32768 sweep and the single-node check (2026-11-03, dlcluster 2 x 8 H100)
+### 8-32768 sweep and the single-node check (2026-11-03, 2 x 8 H100)
 
 Every power of two from 8 to 32768 tokens per rank, internode EP16 against
 the six split baselines, and one node of eight H100 (no GIN) before
@@ -880,11 +880,11 @@ Internode levers left:
    GB/s.  At 1024 tokens IKET shows the TMA-A warps waiting ~100 µs per CTA
    for node-local rows in the first ~200 µs, and with the early return the
    pull end bounds how early the remote-origin FC2 can finish.
-5. **group_hint at 1024 / 4096** — re-swept on dlcluster (None = one wave,
+5. **group_hint at 1024 / 4096** — re-swept on 2 x 8 H100 (None = one wave,
    132, 198, 264, two rounds): the one-wave group of the EP8 row stays best
    (1985-1991 / 5830-5836 µs against 1996-2121 / 5868-6170).
 
-### Cross-node token dedup (2026-11-13, dlcluster 2 x 8 H100)
+### Cross-node token dedup (2026-11-13, 2 x 8 H100)
 
 `gin_node_dedup` / `FLASHINFER_MOE_EP_GIN_NODE_DEDUP` (`off` / `on` /
 `auto`).  Before, an origin put its whole token prefix (META, weights, SF,
@@ -939,7 +939,7 @@ and node-limited routing, early return with one and two phases, `auto`,
 `benchmark_data/20261103_ep16_internode_vs_baselines/node_dedup_ab.csv`
 (local).
 
-### Top-k dedup at large tokens (2026-11-03, dlcluster, one node of H100)
+### Top-k dedup at large tokens (2026-11-03, one node of H100)
 
 `dedup_dispatch` and `grouped_token_back` came back with the kernel-repo sync
 (1d22e7465); the internode (GIN) path rejects both.  Drop-parity bench

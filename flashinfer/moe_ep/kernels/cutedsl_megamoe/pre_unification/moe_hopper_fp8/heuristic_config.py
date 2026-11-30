@@ -651,14 +651,14 @@ EP8_OVERRIDES = {
     },
 }
 
-# Sixteen ranks (two nodes x eight H100, NCCL GIN; EOS 2026-10-29, two
+# Sixteen ranks (two nodes x eight H100, NCCL GIN; 2026-10-29, two
 # interleaved rounds) give every expert four times the four-rank rows of a
 # bucket.  Blockwise 128 / 256 (32 / 64 rows per expert) take the four-rank 1024
 # row (64 rows per expert): the swap-AB N16 / N32 rows re-read every expert's
 # weights once per token tile (1487-1513 -> 782-791 us, 1569-1605 -> 859-891 us).
 # 512-4096 take the eight-rank row (cga 2x1, tail split, one-wave group):
 # -29% / -6% / -7% / -3..-4%.  8 / 64 measured within noise; per_tensor and
-# the other buckets were not measured.  32 (dlcluster 2026-11-03, two rounds)
+# the other buckets were not measured.  32 (2 x 8 H100, 2026-11-03, two rounds)
 # takes the 16-token row: the swap-AB M256N8 CGA1x1 row ran 910 us against
 # 715 / 761 at 16 / 64 tokens, the M256N16 row 732 us (-19.5%).  8192 / 16384
 # take the 512-4096 row: -4.2% / -39.8% (16384's four-rank row returns tokens
