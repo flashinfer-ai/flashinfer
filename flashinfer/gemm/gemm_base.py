@@ -1085,9 +1085,12 @@ def mm_bf16(
         cuBLASLt and ``torch.mm`` (1.10-1.15x at 8 tokens; CUTLASS 1.14-1.58x
         at 16-64 tokens), 1.03-1.05x for autotuned ``"auto"`` at 17-32 tokens
         (up to 1.59x at 64 tokens on one of four devices) and 1.01-1.11x at
-        128 tokens. Keep an ordinary copy of ``W`` for prefill and autotuned
-        calls when those matter. The first call builds the program with
-        FlashInfer's JIT. ``FLASHINFER_DISABLE_CAKE_AUTO_CANDIDATES=1`` (read
+        128 tokens. A call at 1-16 tokens that does not take the route (a
+        bias, ``pdl=True``, the kill switch) pays it too: autotuned ``"auto"``
+        is 1.44-1.48x at 1 token and 1.02-1.06x at 16 tokens. Keep an ordinary
+        copy of ``W`` for prefill and autotuned calls when those matter. The
+        first call builds the program with FlashInfer's JIT.
+        ``FLASHINFER_DISABLE_CAKE_AUTO_CANDIDATES=1`` (read
         at call time) turns the ``"auto"`` route off.
 
     batch_invariant: bool

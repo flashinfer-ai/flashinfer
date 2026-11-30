@@ -45,7 +45,9 @@ Routes (all host metadata, no tensor contents, no synchronization):
   one: measured 1.39-1.65x the time at 17-64 tokens for cuDNN (the default),
   untuned ``auto``, cuBLASLt and ``torch.mm``, 1.03-1.05x for autotuned ``auto``
   at 17-32 tokens (up to 1.59x at 64 tokens on one of four devices) and
-  1.01-1.11x at 128 tokens.
+  1.01-1.11x at 128 tokens. A call at 1-16 tokens that does not take the route
+  (a bias, ``pdl=True``, the kill switch) pays it too: autotuned ``auto`` is
+  1.44-1.48x at 1 token and 1.02-1.06x at 16 tokens.
 
 The first call of the program builds it through FlashInfer's JIT.
 """
