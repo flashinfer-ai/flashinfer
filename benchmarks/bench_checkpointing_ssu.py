@@ -1337,26 +1337,31 @@ def _time_kernel_cupti(
         _buf_requested, partial(_buf_completed, launches, kernels)
     )
 
-    torch.cuda.nvtx.range_push(tag)
-    for index in range(args.iters):
-        if prepare_sample is None:
-            g_reset.replay()
-        else:
-            prepare_sample(index)
-        torch.cuda.synchronize()
-        start_cpu = cupti.get_timestamp()
-        g_run.replay()
-        torch.cuda.synchronize()
-        end_cpu = cupti.get_timestamp()
-        iter_timestamps.append((start_cpu, end_cpu))
-    torch.cuda.nvtx.range_pop()
-
-    cupti.activity_flush_all(0)
-    cupti.activity_disable(cupti.ActivityKind.RUNTIME)
-    cupti.activity_disable(cupti.ActivityKind.CONCURRENT_KERNEL)
-    cupti.activity_disable(cupti.ActivityKind.DRIVER)
-    cupti.activity_disable(cupti.ActivityKind.MEMCPY)
-    cupti.activity_disable(cupti.ActivityKind.MEMSET)
+    try:
+        torch.cuda.nvtx.range_push(tag)
+        try:
+            for index in range(args.iters):
+                if prepare_sample is None:
+                    g_reset.replay()
+                else:
+                    prepare_sample(index)
+                torch.cuda.synchronize()
+                start_cpu = cupti.get_timestamp()
+                g_run.replay()
+                torch.cuda.synchronize()
+                end_cpu = cupti.get_timestamp()
+                iter_timestamps.append((start_cpu, end_cpu))
+        finally:
+            torch.cuda.nvtx.range_pop()
+    finally:
+        try:
+            cupti.activity_flush_all(0)
+        finally:
+            cupti.activity_disable(cupti.ActivityKind.RUNTIME)
+            cupti.activity_disable(cupti.ActivityKind.CONCURRENT_KERNEL)
+            cupti.activity_disable(cupti.ActivityKind.DRIVER)
+            cupti.activity_disable(cupti.ActivityKind.MEMCPY)
+            cupti.activity_disable(cupti.ActivityKind.MEMSET)
     if expected_kernel_count is not None:
         import ctypes
 
@@ -1412,6 +1417,8 @@ def _time_kernel_cupti(
                 f"Unexpected checkpointing SSU activity inventory: {iter_kernels}"
             )
 
+        if any(not 0 < k[0] < k[1] for k in iter_kernels):
+            raise ValueError(f"Unavailable or invalid CUPTI timestamps: {iter_kernels}")
         min_start = min(k[0] for k in iter_kernels)
         max_end = max(k[1] for k in iter_kernels)
         latencies_us.append((max_end - min_start) / 1e3)  # ns → µs

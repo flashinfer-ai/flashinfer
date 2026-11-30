@@ -20,6 +20,7 @@ import inspect
 import json
 import os
 from pathlib import Path
+import shutil
 import statistics
 import subprocess
 import sys
@@ -130,13 +131,17 @@ def build_module(args):
     sys.path.insert(0, str(args.checkout.resolve()))
     global torch
     import torch
+    from filelock import FileLock
 
     spec = copy.copy(module_spec(args))
     spec.name += "_markov_reference"
-    spec.build(need_lock=True)
-    args.module_record.write_text(
-        json.dumps(module_record(spec, args.checkout.resolve()), indent=2) + "\n"
-    )
+    with FileLock(spec.lock_path, thread_local=False):
+        spec.build(need_lock=False)
+        record = module_record(spec, args.checkout.resolve())
+        library = args.module_record.with_suffix(".so")
+        shutil.copyfile(record["library"], library)
+        record.update(library=str(library), sha256=sha(library))
+        args.module_record.write_text(json.dumps(record, indent=2) + "\n")
 
 
 class Fixture:
@@ -318,7 +323,13 @@ def main():
         parser.error("Use a positive even unit count and positive draw count")
     if args.state_dtype != "fp16" and args.algorithm == "two-kernel":
         parser.error("8-bit state supports only the monolithic path")
-    require(not args.output.exists(), "Use a fresh output path")
+    directory = args.output.with_suffix(".data")
+    for path in (args.output, directory):
+        require(
+            not path.exists(),
+            f"Output path already exists: {path}. Choose a fresh --output; "
+            "existing data is preserved.",
+        )
     if not 0 <= args.rest_ms < float("inf"):
         parser.error("--rest-ms must be finite and nonnegative")
     if args.philox_rounds < 0:
@@ -350,7 +361,6 @@ def main():
     args.tokens = len(acceptance)
     require(1 <= args.tokens <= 8, "This benchmark supports 1 <= T <= 8")
     law = stationary_workload(acceptance, 16)
-    directory = args.output.with_suffix(".data")
     directory.mkdir(parents=True, exist_ok=False)
     candidate = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(candidate))
@@ -381,7 +391,7 @@ def main():
     env.update(
         PYTHONPATH=str(checkout),
         CUDA_VISIBLE_DEVICES="",
-        FLASHINFER_CUDA_ARCH_LIST=f"{capability[0]}.{capability[1]}a",
+        FLASHINFER_CUDA_ARCH_LIST=f"{capability[0]}.{capability[1]}",
         FLASHINFER_WORKSPACE_BASE=str(
             (args.reference_workspace or directory / "reference").resolve()
         ),
@@ -522,7 +532,8 @@ def main():
                             time.sleep(args.rest_ms / 1000)
 
                     orientation = order[::-1] if u % 2 else order
-                    for arm in orientation + orientation[::-1]:
+                    executed_order = orientation + orientation[::-1]
+                    for arm in executed_order:
                         samples[arm].extend(
                             timing._time_kernel_cupti(
                                 timer_args,
@@ -544,7 +555,15 @@ def main():
                         }
                     )
                     (directory / f"unit{u:03d}_course{len(courses)}.json").write_text(
-                        json.dumps(dict(order=order, samples=samples), indent=2) + "\n"
+                        json.dumps(
+                            dict(
+                                order=order,
+                                executed_order=executed_order,
+                                samples=samples,
+                            ),
+                            indent=2,
+                        )
+                        + "\n"
                     )
                 result["units"].append(courses)
                 args.output.write_text(json.dumps(result, indent=2) + "\n")

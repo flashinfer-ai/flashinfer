@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import os
 import sys
 from pathlib import Path
@@ -822,6 +823,12 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    if args.plot_only is not None:
+        rows = read_csv(args.plot_only)
+        print(f"Loaded {len(rows)} rows from {args.plot_only}")
+        plot_results(rows, args.plot_only.with_suffix(".png"))
+        return
+
     if args.al_csv and (
         args.draft_length is not None or args.mean_acceptance is not None
     ):
@@ -846,24 +853,24 @@ def main() -> None:
     args.batch_sizes = [int(x) for x in args.batch_sizes.split(",")]
     args.kernels = [k.strip() for k in args.kernels.split(",") if k.strip()]
 
+    acceptance = ""
+    if not args.output_prefix:
+        acceptance = (
+            f"csv{hashlib.sha256(args.al_csv.read_bytes()).hexdigest()[:12]}_c{args.column}"
+            if args.al_csv
+            else f"mean{args.mean_acceptance}"
+        )
     prefix = args.output_prefix or (
         f"ssu_checkpoint_mixed"
         f"{('_' + args.tag) if args.tag else ''}"
         f"_b{'_'.join(str(b) for b in args.batch_sizes)}"
+        f"_T{args.T}_W{args.window}_{acceptance}"
         f"_{args.state_dtype}_K{args.num_pnat_samples}"
         f"{'_conv1d' if args.with_conv1d else ''}"
         f"{'_varlen' if args.varlen else ''}"
     )
     csv_path = CSV_DIR / f"{prefix}.csv"
     png_path = IMG_DIR / f"{prefix}.png"
-
-    if args.plot_only is not None:
-        csv_path = args.plot_only
-        png_path = csv_path.with_suffix(".png")
-        rows = read_csv(csv_path)
-        print(f"Loaded {len(rows)} rows from {csv_path}")
-        plot_results(rows, png_path)
-        return
 
     if args.with_conv1d and bench_ssu._causal_conv1d_update is None:
         parser.error(
