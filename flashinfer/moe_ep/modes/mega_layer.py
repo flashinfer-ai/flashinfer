@@ -29,7 +29,7 @@ from .config import MegaConfig
 
 if TYPE_CHECKING:
     from ..core.kernel.base import MegaKernelBackend
-    from ..tensors import MoEEpTensors
+    from ..tensors import EplbRouting, MoEEpTensors
 
 
 class MoEEpMegaWorkspace:
@@ -140,7 +140,16 @@ class MoEEpMegaLayer(nn.Module):
         validate_bootstrap_world_size(bootstrap)
 
         if backend.transformed_weights is None:
-            validate_fleet_weights(weights, fleet_params, bootstrap.world_size)
+            validate_fleet_weights(
+                weights,
+                fleet_params,
+                bootstrap.world_size,
+                **(
+                    {"allow_shared_expert": True}
+                    if getattr(self._kernel, "supports_shared_expert", False)
+                    else {}
+                ),
+            )
 
         self._weights: Optional[MoEWeightPack] = (
             weights if backend.transformed_weights is None else None
@@ -162,14 +171,25 @@ class MoEEpMegaLayer(nn.Module):
         self._staged_transformed: Any = None
 
         if backend.transformed_weights is not None:
-            self._transformed = backend.transformed_weights
-            self._kernel.validate_transformed_weights(
-                self._transformed,
+            self._transformed = self._kernel.prepare_transformed_weights(
+                backend.transformed_weights,
                 self._bootstrap,
                 self._fleet_params,
             )
         elif backend.preprocess_weights:
             self._preprocess_weights()
+
+    @property
+    def batch_invariant_fingerprint(self) -> str | None:
+        """The arithmetic receipt of a batch-invariant layer; None in ordinary mode.
+
+        Its scope additionally fixes the architecture, compiler/software stack,
+        EP topology and expert placement. Batch and workspace capacity do not
+        enter it. Routing IDs and weights are supplied by the caller.
+        """
+        if not getattr(self._megakernel_config, "batch_invariant", False):
+            return None
+        return self._kernel.batch_invariant_fingerprint(self._fleet_params)
 
     def _preprocess_weights(self) -> None:
         if self._transformed is not None:
@@ -396,8 +416,20 @@ class MoEEpMegaLayer(nn.Module):
         _, backend_workspace, kernel = self._resolve_workspace(None)
         return kernel.workspace_output(backend_workspace)
 
-    def _get_transformed_weights(self) -> Any:
-        """Return this layer's one-time backend weight transformation."""
+    def get_transformed_weights(self) -> Any:
+        """Return writable aliases of the prepared tensors used by execution.
+
+        The structure and tensor layouts are backend-specific, matching
+        ``MegaConfig.transformed_weights``. No tensors are copied. Callers
+        implementing expert migration must move every per-expert tensor and
+        any separately supplied per-expert normalization state together.
+
+        In-place updates preserve CUDA graph bindings. Finish previous reads
+        and weight transfers before publishing routing for the new placement;
+        keep tensor addresses, physical slot capacity, and EP membership fixed.
+        """
+        if self._destroyed:
+            raise MoEEpConfigError("MegaMoE layer has been destroyed")
         if self._transformed is None:
             if not self._mega_config.preprocess_weights:
                 raise MoEEpConfigError(
@@ -413,6 +445,7 @@ class MoEEpMegaLayer(nn.Module):
         t: Optional["MoEEpTensors"] = None,
         *,
         workspace: MoEEpMegaWorkspace | None = None,
+        eplb_routing: EplbRouting | None = None,
     ) -> None:
         """Run one full eager forward so ``forward`` becomes graph-capturable.
 
@@ -431,6 +464,11 @@ class MoEEpMegaLayer(nn.Module):
         ``t`` defaults to a max-shape dummy batch. Pass a real batch when
         ``quantize_input=False`` — pre-quantized activations and scales
         cannot be fabricated here.
+
+        For logical EPLB routes, pass the actual input and EPLB buffers so
+        warmup compiles the same staging path as :meth:`forward`.
+        Disable recording in the EPLB buffers to keep warmup out of the
+        load counters.
         """
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             raise MoEEpConfigError(
@@ -438,6 +476,8 @@ class MoEEpMegaLayer(nn.Module):
             )
         uses_dummy_input = t is None
         if t is None:
+            if eplb_routing is not None:
+                raise MoEEpConfigError("EPLB warmup requires explicit logical routes")
             if not self._mega_config.quantize_input:
                 raise MoEEpConfigError(
                     "warmup() cannot build a dummy pre-quantized batch; pass "
@@ -472,7 +512,7 @@ class MoEEpMegaLayer(nn.Module):
                     device=device,
                 ),
             )
-        if self._kernel.supports_unfinalized_output:
+        if self._kernel.supports_unfinalized_output and eplb_routing is None:
             self.forward_unfinalized(t, workspace=workspace)
         else:
             # Output-view-capable backends capture their internal graph against a
@@ -486,6 +526,7 @@ class MoEEpMegaLayer(nn.Module):
                     and t.output is None
                     and getattr(self._megakernel_config, "knobs", None) != "auto"
                 ),
+                **({"eplb_routing": eplb_routing} if eplb_routing is not None else {}),
             )
         torch.cuda.synchronize()
         if uses_dummy_input:
@@ -517,6 +558,21 @@ class MoEEpMegaLayer(nn.Module):
             backend_workspace, kernel = self._workspace, self._kernel
         return kernel.get_tuned_knobs(backend_workspace)
 
+    def get_tuned_config(self, *, workspace: MoEEpMegaWorkspace | None = None) -> Any:
+        """Return a fixed kernel config, including the selected variant and knobs.
+
+        Pass it as ``MegaConfig(megakernel=...)`` when reconstructing a layer
+        with the same geometry and weights. This call does not allocate or tune.
+        """
+        if self._destroyed:
+            raise MoEEpConfigError("MegaMoE layer has been destroyed")
+        handle = workspace if workspace is not None else self._default_workspace_handle
+        if handle is not None:
+            _, backend_workspace, kernel = self._resolve_workspace(handle)
+        else:
+            backend_workspace, kernel = self._workspace, self._kernel
+        return kernel.get_tuned_config(backend_workspace)
+
     def _resolve_quantize_input(self, t: "MoEEpTensors") -> bool:
         if not self._mega_config.quantize_input:
             return False
@@ -530,7 +586,7 @@ class MoEEpMegaLayer(nn.Module):
 
     @staticmethod
     def _input_signature(t: "MoEEpTensors") -> tuple[Any, ...]:
-        return (
+        signature = (
             t.hidden_states.device,
             t.hidden_states.dtype,
             t.hidden_states.ndim,
@@ -545,12 +601,28 @@ class MoEEpMegaLayer(nn.Module):
             t.topk_weights.shape[1] if t.topk_weights.ndim > 1 else None,
         )
 
+        if (
+            getattr(t, "shared_hidden_states", None) is not None
+            or getattr(t, "shared_scales", None) is not None
+        ):
+            signature += tuple(
+                None
+                if value is None
+                else (value.device, value.dtype, value.ndim, tuple(value.shape[1:]))
+                for value in (
+                    getattr(t, "shared_hidden_states", None),
+                    getattr(t, "shared_scales", None),
+                )
+            )
+        return signature
+
     def _prepare_inputs(
         self,
         t: "MoEEpTensors",
         *,
         workspace: MoEEpMegaWorkspace | None = None,
         compile_tokens_per_rank: int | None = None,
+        eplb_routing: EplbRouting | None = None,
     ) -> tuple[FleetParams, Any, MegaKernelBackend, bool, Any]:
         if (
             compile_tokens_per_rank is not None
@@ -576,6 +648,10 @@ class MoEEpMegaLayer(nn.Module):
         else:
             fleet_params, backend_workspace, kernel = self._resolve_workspace(workspace)
         quantize_input = self._resolve_quantize_input(t)
+        if eplb_routing is not None:
+            kernel.validate_eplb_routing(
+                t, fleet_params, eplb_routing, quantize_input=quantize_input
+            )
         signature = self._input_signature(t)
         validation_key = None if backend_workspace is None else id(backend_workspace)
         previous_signature = (
@@ -618,7 +694,7 @@ class MoEEpMegaLayer(nn.Module):
             assert validation_key is not None
             self._forward_signatures[validation_key] = signature
 
-        transformed_weights = self._get_transformed_weights()
+        transformed_weights = self.get_transformed_weights()
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             kernel.validate_capture_ready(
                 backend_workspace,
@@ -709,6 +785,7 @@ class MoEEpMegaLayer(nn.Module):
         *,
         workspace: MoEEpMegaWorkspace | None = None,
         return_workspace_view: bool = False,
+        eplb_routing: EplbRouting | None = None,
     ) -> torch.Tensor:
         """Run MegaMoE and return either an owned tensor or a workspace view.
 
@@ -717,6 +794,13 @@ class MoEEpMegaLayer(nn.Module):
         ``return_workspace_view=True`` explicitly opts into a borrowed view on
         backends that support one. A view remains valid under stream ordering
         until the next launch reuses the pooled physical workspace.
+
+        Pass ``eplb_routing`` to interpret ``t.topk_ids`` as logical expert IDs.
+        Block-scaled CuTeDSL backends on SM100, SM103, and SM107 support
+        fused mapping with BF16 inputs or packed activations and scales. Use
+        fixed knobs with fused staging enabled and batch invariance disabled.
+        On SM107, disable route-value checks. Warm up with the same routing
+        mode before capture and keep the buffers alive until graph retirement.
         """
         if self._kernel.supports_unfinalized_output:
             raise MoEEpConfigError("finalize_mode=NONE requires forward_unfinalized()")
@@ -746,7 +830,7 @@ class MoEEpMegaLayer(nn.Module):
             kernel,
             quantize_input,
             transformed_weights,
-        ) = self._prepare_inputs(t, workspace=workspace)
+        ) = self._prepare_inputs(t, workspace=workspace, eplb_routing=eplb_routing)
         output = t.output
         if output is None and not return_workspace_view:
             # Owned-output allocation must stay ahead of the staging round
@@ -758,15 +842,18 @@ class MoEEpMegaLayer(nn.Module):
                 dtype=torch.bfloat16,
                 device=t.hidden_states.device,
             )
-        kernel.stage_inputs(
-            t,
-            backend_workspace,
-            quantize_input=quantize_input,
-        )
+        if eplb_routing is None:
+            kernel.stage_inputs(t, backend_workspace, quantize_input=quantize_input)
+        else:
+            kernel.stage_inputs_with_eplb(
+                t, backend_workspace, eplb_routing, quantize_input=quantize_input
+            )
         self._staged_kernel = kernel
         self._staged_workspace = backend_workspace
         self._staged_transformed = transformed_weights
-        return self.compute_staged(output=output)
+        return kernel._compute_prepared(
+            backend_workspace, transformed_weights, output=output
+        )
 
     def forward_unfinalized(
         self,
