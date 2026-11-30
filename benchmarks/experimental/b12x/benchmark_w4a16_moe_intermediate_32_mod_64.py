@@ -138,9 +138,11 @@ def main() -> None:
         "--json", action="store_true", help="print one JSON line per row"
     )
     args = parser.parse_args()
-    if args.intermediate % 32 != 0:
-        raise SystemExit("--intermediate must be a multiple of 32")
+    if args.intermediate % 64 != 32:
+        raise SystemExit("--intermediate must be 32 mod 64")
     padded = args.padded or ((args.intermediate + 63) // 64) * 64
+    if padded <= args.intermediate or padded % 64 != 0:
+        raise SystemExit("--padded must be a multiple of 64 above --intermediate")
 
     generator = torch.Generator(device="cuda").manual_seed(20261129)
     results = {}
