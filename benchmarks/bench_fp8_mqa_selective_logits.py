@@ -149,6 +149,11 @@ def _render_results(results):
         if result["status"] != "complete":
             partial.append(str(path))
         for row in result["rows"]:
+            flags = ("deterministic", "sort")
+            if not any(flag in row for flag in flags):
+                row = {**row, "deterministic": "unrecorded", "sort": "unrecorded"}
+            elif any(type(row.get(flag)) is not bool for flag in flags):
+                raise ValueError(f"invalid deterministic/sort flags: {path}")
             key = tuple(
                 row[field]
                 for field in (
@@ -158,6 +163,8 @@ def _render_results(results):
                     "top_k",
                     "compression_ratio",
                     "kv",
+                    "deterministic",
+                    "sort",
                 )
             )
             if key in seen:
@@ -232,6 +239,8 @@ def _render_results(results):
         key=lambda item: (
             -item[0]["q"],
             item[0]["bs"],
+            str(item[0]["deterministic"]),
+            str(item[0]["sort"]),
             item[0]["num_heads"],
             item[0]["top_k"],
             item[0]["compression_ratio"],
@@ -241,8 +250,16 @@ def _render_results(results):
     groups = {}
     for item in rows:
         row = item[0]
-        groups.setdefault((row["bs"], row["q"]), []).append(item)
-    for (batch, query), group in groups.items():
+        groups.setdefault(
+            (
+                row["bs"],
+                row["q"],
+                row["deterministic"],
+                row["sort"],
+            ),
+            [],
+        ).append(item)
+    for (batch, query, deterministic, sort), group in groups.items():
         mode = "Decode" if query == 1 else "Prefill"
         dimension = "MTP (Q/request)" if query == 1 else "Chunk Size"
         profiles = sorted(
@@ -261,7 +278,7 @@ def _render_results(results):
         lines.extend(
             [
                 "",
-                f"#### {mode} (B{batch}/Q{query})",
+                f"#### {mode} (B{batch}/Q{query}, deterministic={deterministic}, sort={sort})",
                 "",
                 "Profiles: " + profile_text + ".",
                 "",
@@ -300,8 +317,8 @@ def _render_results(results):
                 "",
                 "Selective includes device validation and table copy; full does not provide equivalent validation.",
                 "",
-                "| B / Q / H / K / ratio / KV | Full indexer + GVRv2 per-step setup | Indexer-throwaway + TopK per-step setup |",
-                "| --- | --- | --- |",
+                "| B / Q / H / K / ratio / KV | Deterministic | Sort | Full indexer + GVRv2 per-step setup | Indexer-throwaway + TopK per-step setup |",
+                "| --- | --- | --- | --- | --- |",
             ]
         )
         for row, _, steps in rows:
@@ -310,7 +327,8 @@ def _render_results(results):
                 for k in ("bs", "q", "num_heads", "top_k", "compression_ratio", "kv")
             )
             lines.append(
-                f"| {label} | {steps[0][0] / 1000:.6f} | {steps[1][0] / 1000:.6f} |"
+                f"| {label} | {row['deterministic']} | {row['sort']} | "
+                f"{steps[0][0] / 1000:.6f} | {steps[1][0] / 1000:.6f} |"
             )
     if partial:
         lines.extend(["", "Partial successful prefixes only: " + ", ".join(partial)])
@@ -788,6 +806,8 @@ def _check_reference(
     native_scores=None,
     math_mode=None,
     encoding="fp8",
+    deterministic=False,
+    sort=False,
 ):
     """Check independent FP32 math and exact native-rounded selection per row.
 
@@ -796,6 +816,9 @@ def _check_reference(
     rounded scores as the exact lower-precision selection reference.
     """
     maximum_error = {name: 0.0 for name in outputs}
+    native_dtype = {"native_fp16": torch.float16, "native_bf16": torch.bfloat16}.get(
+        math_mode
+    )
     rounded_native = logits_dtype not in (None, torch.float32)
     if rounded_native and native_scores is not None:
         if native_scores.dtype != torch.float32:
@@ -818,9 +841,7 @@ def _check_reference(
                     (stop - first, key.shape[0]), device=q.device, dtype=torch.float32
                 )
                 native_reference = (
-                    torch.empty_like(reference)
-                    if math_mode in ("native_bf16", "native_fp16")
-                    else None
+                    torch.empty_like(reference) if native_dtype is not None else None
                 )
                 for kb in range(0, key.shape[0], 4096):
                     ke = min(kb + 4096, key.shape[0])
@@ -832,8 +853,8 @@ def _check_reference(
                             if math_mode == "native_fp16" and encoding == "fp8"
                             else 1
                         )
-                        rounded = (dots / factor).to(logits_dtype).double()
-                        w = (weight.float() * factor).to(logits_dtype).double()
+                        rounded = (dots / factor).to(native_dtype).double()
+                        w = (weight.float() * factor).to(native_dtype).double()
                         chains = [
                             torch.zeros(
                                 (stop - first, ke - kb),
@@ -846,16 +867,16 @@ def _check_reference(
                             i = h % 4
                             chains[i] = (
                                 (chains[i] + rounded[:, h, :] * w[:, h, None])
-                                .to(logits_dtype)
+                                .to(native_dtype)
                                 .double()
                             )
-                        left = (chains[0] + chains[2]).to(logits_dtype).double()
-                        right = (chains[1] + chains[3]).to(logits_dtype).double()
+                        left = (chains[0] + chains[2]).to(native_dtype).double()
+                        right = (chains[1] + chains[3]).to(native_dtype).double()
                         native_reference[:, kb:ke] = (
                             (
-                                (left + right).to(logits_dtype).float()
+                                (left + right).to(native_dtype).float()
                                 * scale[None, kb:ke]
-                            ).to(logits_dtype)
+                            ).to(logits_dtype or torch.float32)
                         ).float()
                     dots.mul_(weight.float()[:, :, None])
                     reference[:, kb:ke] = dots.sum(dim=1) * scale[None, kb:ke]
@@ -880,11 +901,7 @@ def _check_reference(
                         )
                 for local, end in enumerate(ends):
                     count = min(top_k, end)
-                    expected_fp32 = (
-                        reference[local, :end].topk(count).values.sort().values
-                    )
                     for name, output in outputs.items():
-                        expected = expected_fp32
                         indices = output[first + local, :count].long()
                         if not bool(((indices >= 0) & (indices < end)).all()):
                             raise AssertionError(
@@ -898,19 +915,39 @@ def _check_reference(
                             raise AssertionError(
                                 f"{name}: invalid suffix in row {first + local}"
                             )
-                        actual = reference[local, indices].sort().values
+                        if (
+                            name == "selective"
+                            and sort
+                            and (indices[1:] <= indices[:-1]).any()
+                        ):
+                            raise AssertionError(
+                                f"selective: unsorted indices in row {first + local}"
+                            )
+                        values = reference[local, :end]
                         if name != "full_gvr2" and native_reference is not None:
                             values = native_reference[local, :end]
-                            expected = values.topk(count).values.sort().values
-                            actual = values[indices].sort().values
                         elif name != "full_gvr2" and rounded_native:
                             values = (
                                 native_scores[first + local, :end]
                                 if native_scores is not None
                                 else reference[local, :end]
                             ).to(logits_dtype)
-                            expected = values.topk(count).values.sort().values.float()
-                            actual = values[indices].sort().values.float()
+                        if name == "selective":
+                            values = values.masked_fill(values.isnan(), -torch.inf)
+                        expected = values.topk(count).values.sort().values.float()
+                        actual = values[indices].sort().values.float()
+                        if name == "selective" and deterministic and 0 < count < end:
+                            cutoff = expected[0]
+                            ties = (values == cutoff).nonzero().flatten()
+                            needed = (expected == cutoff).sum().item()
+                            if needed < ties.numel():
+                                selected = (
+                                    indices[values[indices] == cutoff].sort().values
+                                )
+                                if not torch.equal(selected, ties[:needed]):
+                                    raise AssertionError(
+                                        f"selective: wrong cutoff tie indices in row {first + local}"
+                                    )
                         exact_native = (
                             name != "full_gvr2"
                             and rounded_native
@@ -1157,6 +1194,8 @@ def run_row(kv_len: int, args) -> dict:
     weights = weights.to(getattr(torch, getattr(args, "weights_dtype", "float32")))
     cu_q = torch.tensor(groups.q_prefix, device="cuda", dtype=torch.int32)
     cu_tokens = torch.tensor(groups.token_prefix, device="cuda", dtype=torch.int32)
+    deterministic = getattr(args, "deterministic", False)
+    sort = getattr(args, "sort", False)
     selective = FP8MQATopKWrapper(
         backend="cutedsl",
         num_heads=args.num_heads,
@@ -1173,8 +1212,8 @@ def run_row(kv_len: int, args) -> dict:
         qkv_dtype=encoding,
         logits_dtype=logits_dtype,
         model_config=model,
-        deterministic=getattr(args, "deterministic", False),
-        sort=getattr(args, "sort", False),
+        deterministic=deterministic,
+        sort=sort,
     )
     staged = selective.input_buffers()
     staged["q"].copy_(q)
@@ -1244,6 +1283,8 @@ def run_row(kv_len: int, args) -> dict:
         native_scores=full.scores,
         math_mode=getattr(args, "math_mode", None),
         encoding=encoding,
+        deterministic=deterministic,
+        sort=sort,
     )
     if int(selective.error.item()) or int(selective.repair_error.item()):
         raise AssertionError("selective exact completion failed before timing")
@@ -1288,6 +1329,8 @@ def run_row(kv_len: int, args) -> dict:
         native_scores=full.scores,
         math_mode=getattr(args, "math_mode", None),
         encoding=encoding,
+        deterministic=deterministic,
+        sort=sort,
     )
     exact_error = int(selective.repair_error.item())
     if int(selective.error.item()):
@@ -1300,6 +1343,8 @@ def run_row(kv_len: int, args) -> dict:
         "qkv_dtype": encoding,
         "model_config": model,
         "model_profile": input_model,
+        "deterministic": deterministic,
+        "sort": sort,
         "input_distribution": distribution,
         "math_mode": selective.math_mode,
         "weights_dtype": getattr(args, "weights_dtype", "float32"),

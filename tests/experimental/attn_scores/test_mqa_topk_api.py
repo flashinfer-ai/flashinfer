@@ -85,6 +85,69 @@ def test_native_half_cutoff_and_independent_math(benchmark, native_first, failur
         assert 0 < result["native_producer_fp32"] < 1e-4
 
 
+@pytest.mark.parametrize(
+    ("deterministic", "sort", "indices", "failure"),
+    [
+        (False, False, [3, 2], None),
+        (True, False, [3, 0], None),
+        (True, False, [3, 2], "wrong cutoff tie"),
+        (False, True, [2, 3], None),
+        (False, True, [3, 0], "unsorted indices"),
+        (True, True, [0, 3], None),
+        (True, True, [2, 3], "wrong cutoff tie"),
+        (True, True, [3, 0], "unsorted indices"),
+    ],
+)
+def test_benchmark_cutoff_and_order(benchmark, deterministic, sort, indices, failure):
+    args = dict(
+        outputs={
+            "selective": torch.tensor([indices]),
+            "full_gvr2": torch.tensor([[3, 2]]),
+        },
+        q=torch.ones(1, 1, 1),
+        kv=[torch.tensor([[1.0], [1.0], [1.0], [2.0]])],
+        scales=[torch.ones(4)],
+        weights=torch.ones(1, 1),
+        groups=SimpleNamespace(q_prefix=[0, 1], real_ends=[4]),
+        top_k=2,
+        atol=0,
+        rtol=0,
+        logits_dtype=torch.float32,
+        deterministic=deterministic,
+        sort=sort,
+    )
+    if failure:
+        with pytest.raises(AssertionError, match=failure):
+            benchmark._check_reference(**args)
+    else:
+        assert benchmark._check_reference(**args)["selective"] == 0
+
+
+def test_benchmark_native_tie_with_fp32_logits(benchmark):
+    # BF16 head arithmetic rounds the second dot to one before FP32 ranking.
+    options = dict(
+        q=torch.ones(1, 1, 1),
+        kv=[torch.tensor([[1.0], [1.001]])],
+        scales=[torch.ones(2)],
+        weights=torch.ones(1, 1),
+        groups=SimpleNamespace(q_prefix=[0, 1], real_ends=[2]),
+        top_k=1,
+        math_mode="native_bf16",
+        logits_dtype=torch.float32,
+        deterministic=True,
+        atol=0,
+        rtol=0,
+    )
+    assert (
+        benchmark._check_reference({"selective": torch.tensor([[0]])}, **options)[
+            "selective"
+        ]
+        == 0
+    )
+    with pytest.raises(AssertionError, match="wrong cutoff tie"):
+        benchmark._check_reference({"selective": torch.tensor([[1]])}, **options)
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("settle_seconds", [0.0, 2.0])
 def test_same_route_settles_before_each_timed_block(
@@ -332,6 +395,25 @@ def test_summary_validates_identity_and_duplicates_without_cuda(benchmark, tmp_p
     assert "Partial successful prefixes only" in rendered
     with pytest.raises(ValueError, match="duplicate comparison"):
         benchmark._render_results([("one", result), ("two", result)])
+    variants = [("legacy", result)] + [
+        (
+            str((det, sort)),
+            {**result, "rows": [{**row, "deterministic": det, "sort": sort}]},
+        )
+        for det in (False, True)
+        for sort in (False, True)
+    ]
+    report = benchmark._render_results(variants)
+    assert "deterministic=unrecorded, sort=unrecorded" in report
+    for det in (False, True):
+        for sort in (False, True):
+            assert f"deterministic={det}, sort={sort}" in report
+    with pytest.raises(ValueError, match="duplicate comparison"):
+        benchmark._render_results([variants[-1], variants[-1]])
+    with pytest.raises(ValueError, match="invalid deterministic/sort flags"):
+        benchmark._render_results(
+            [("incomplete", {**result, "rows": [{**row, "sort": True}]})]
+        )
     other = {**result, "device": {"name": "different"}}
     other["rows"] = [{**row, "kv": 2048}]
     with pytest.raises(ValueError, match="one environment/GPU"):
@@ -539,6 +621,8 @@ def test_benchmark_cli_smoke(tmp_path):
             "0",
             "--math-mode",
             "relu_fast",
+            "--deterministic",
+            "--sort",
             "--weights-dtype",
             "float32",
             "--output",
@@ -551,6 +635,7 @@ def test_benchmark_cli_smoke(tmp_path):
     assert run.returncode == 0, run.stdout + run.stderr
     data = json.loads(output.read_text())
     assert data["status"] == "complete" and "PASS H64" in run.stdout
+    assert data["rows"][0]["deterministic"] is True and data["rows"][0]["sort"] is True
     assert len(data["rows"]) == 1 and data["rows"][0]["correctness"]["exact_error"] == 0
     summary = subprocess.run(
         [sys.executable, str(script), "--summarize", str(output)],

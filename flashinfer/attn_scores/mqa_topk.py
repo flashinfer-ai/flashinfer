@@ -48,8 +48,9 @@ class FP8MQATopKWrapper:
     .. note::
        ``logits_dtype`` defines score ordering, including conversion ties,
        but does not always select internal storage. H32/K2048 FP8
-       ``relu_strict`` with FP32 weights (Kimi-K3.1-Pro, GLM-5.3) normally
-       uses FP32; full-domain DS-V4.1-Flash MXFP4 ``native_bf16``
+       ``relu_strict`` normally uses FP32 for FP32 weights. It also uses
+       FP32 for BF16 weights when Q capacity is at least 8192 and physical
+       K capacity is 32768. Full-domain DS-V4.1-Flash MXFP4 ``native_bf16``
        normally uses BF16. Deterministic selection preserves ties introduced
        by conversion to the requested dtype.
        Budget scratch using the effective dtype: an FP32 tensor uses twice

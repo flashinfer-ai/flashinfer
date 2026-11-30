@@ -402,6 +402,8 @@ class ThrowawayTopK:
         # overflowing conservative thresholds when K is a large fraction of N.
         if n <= 4 * top_k or exhaustive:
             candidate_cols = cols
+        if policy.get("wide_bf16_candidates"):
+            candidate_cols = min(candidate_cols, 4 * top_k)
         recovery_words = 32 * top_k + 8
         words_per_recovery_row = cols * score_bytes // 8 + recovery_words
         sample_target = max(256, min(2048, (n * 4 + top_k - 1) // top_k))

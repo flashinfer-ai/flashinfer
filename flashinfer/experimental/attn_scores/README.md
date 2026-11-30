@@ -39,7 +39,10 @@ Other inputs with the same shape retain the general numerical contract.
 > [!NOTE]
 > Kimi-K3.1-Pro and GLM-5.3 share H32/D128/K2048/ratio-1 and use one policy.
 > Shape inference selects GLM-5.3. For token-scaled FP8 `relu_strict` with
-> FP32 weights, both rank in FP32 with the interleaved FP32 epilogue.
+> FP32 weights, both can use the interleaved FP32 epilogue. With BF16 weights,
+> Q capacity ≥ 8192 and physical K capacity of 32768, the default selector
+> handles FP16/BF16 logits using FP32 scores with at most `4 * top_k`
+> candidate entries per row.
 
 Construct the wrapper outside CUDA graph capture, plan each step and prepare
 every layer pool before capture. Calls sharing a wrapper must be serialized;
@@ -59,9 +62,9 @@ Kimi-K3.1-Pro full-domain indexing supports the same nine combinations.
 
 > [!NOTE]
 > `logits_dtype` defines score ordering, including conversion ties, but does
-> not always select internal storage. H32/K2048 FP8 `relu_strict` with FP32
-> weights uses FP32; full-domain DS-V4.1-Flash MXFP4 `native_bf16` uses BF16.
-> With `deterministic=True`, the former ranks in the requested dtype and
+> not always select internal storage. The H32/K2048 FP8 strict policy above
+> can use FP32. Full-domain DS-V4.1-Flash MXFP4 `native_bf16` uses BF16.
+> With `deterministic=True`, H32/K2048 ranks in the requested dtype and
 > DS-V4.1 keeps FP16 logits in FP16, so ties introduced by conversion are
 > broken by index. Budget scratch using
 > the effective dtype, exposed by the raw engine as `effective_logits_dtype`

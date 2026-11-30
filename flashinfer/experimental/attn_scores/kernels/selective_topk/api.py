@@ -151,14 +151,18 @@ class ThrowawayTopK:
                 model_config in ("Kimi-K3.1-Pro", "GLM-5.3")
                 and self.qkv_dtype == "fp8"
                 and math_mode == "relu_strict"
-                and weights.dtype == torch.float32
             ):
-                # The shared H32/K2048 policy: the interleaved FP32 epilogue
-                # needs FP32 weights. Only indices are returned, and FP32
-                # ranking refines the requested order (narrowing adds ties).
-                if not deterministic:
+                interleave = weights.dtype == torch.float32
+                # Here 4 * top_k wide candidates cover a quarter of the
+                # key pool in the same space as the packed candidates.
+                wide_rank = interleave or (
+                    q.shape[0] >= 8192 and k.shape[0] == 16 * top_k
+                )
+                _filter_config = dict(_filter_config or {}, strict_interleave=interleave)
+                if wide_rank and not deterministic:
+                    if not interleave and logits_dtype != torch.float32:
+                        _filter_config["wide_bf16_candidates"] = True
                     logits_dtype = torch.float32
-                _filter_config = dict(_filter_config or {}, strict_interleave=True)
             if model_config == "DS-V4.1-Flash":
                 if q.shape[1] != 32 or top_k != 512:
                     raise ValueError("DS-V4.1-Flash requires prefill H32/K512")

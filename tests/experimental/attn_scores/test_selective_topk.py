@@ -3108,6 +3108,55 @@ def test_raw_publisher_rejects_nonzero_start():
         )
 
 
+@pytest.mark.parametrize("model", ["Kimi-K3.1-Pro", "GLM-5.3"])
+@pytest.mark.parametrize("deterministic", [False, True])
+@pytest.mark.parametrize("keys", [16384, 24576, 32768, 65536])
+def test_strict_fp8_compact_domain_rank_dtype(model, deterministic, keys):
+    _blackwell()
+    rows, capacity, heads, k = 64, 8192, 32, 2048
+    op = FP8MQATopKWrapper(
+        max_context_length=keys,
+        max_chunk_size=capacity,
+        max_batch_size=1,
+        device="cuda",
+        num_heads=heads,
+        top_k=k,
+        model_config=model,
+        weights_dtype=torch.bfloat16,
+        logits_dtype=torch.float16,
+        math_mode="relu_strict",
+        deterministic=deterministic,
+    )
+    q = torch.ones((rows, heads, 128), device="cuda").to(torch.float8_e4m3fn)
+    key = torch.ones((keys, 128), device="cuda").to(q.dtype)
+    weights = torch.ones((rows, heads), device="cuda", dtype=torch.bfloat16)
+    scales = torch.ones(keys, device="cuda")
+    scales[keys // 2 :] = 1.0001  # The two FP32 scores round to the same FP16 value.
+    op.plan(
+        torch.tensor([0, rows], device="cuda", dtype=torch.int32),
+        torch.tensor([0, keys], device="cuda", dtype=torch.int32),
+        num_query_rows=rows,
+    )
+    op.run(q, weights, key, k_scale=scales)
+    engine = op._capacity_plan._engine
+    wide = keys == 32768 and not deterministic
+    assert engine.effective_logits_dtype == (torch.float32 if wide else torch.float16)
+    if wide:
+        assert engine.candidates.shape[1] - 8 == keys // 4
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        indices = op.run(q, weights, key, k_scale=scales)
+    graph.replay()
+    if deterministic:
+        expected = torch.arange(k, device="cuda", dtype=torch.int32).expand(rows, k)
+        assert torch.equal(indices.sort(dim=-1).values, expected)
+    elif wide:
+        assert (indices >= keys // 2).all()
+    else:
+        assert ((indices >= 0) & (indices < keys)).all()
+    assert op.error.item() == op.repair_error.item() == 0
+
+
 @pytest.mark.parametrize("path", ["kimi", "glm"])
 def test_strict_fp8_long_context_bf16_weights(path):
     test_model_logits_and_reduction_matrix(
