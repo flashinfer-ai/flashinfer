@@ -206,7 +206,10 @@ def test_sparse_moe_fp4_matches_manual_qwen_gate_path(m: int) -> None:
         binding=build_tp_moe_sparse_fp4_binding(
             scratch=_make_scratch(),
             decode_config=MoeDecodeConfig(
-                backend="dynamic", route_planner="internal", max_active_clusters=None
+                backend="dynamic",
+                route_planner="internal",
+                max_active_clusters=None,
+                dynamic_route_mode="grouped",
             ),
             hidden_states=hidden_states,
             experts=experts,
@@ -255,7 +258,10 @@ def test_sparse_moe_fp4_matches_manual_qwen_router_logits(m: int) -> None:
         binding=build_tp_moe_sparse_fp4_binding(
             scratch=_make_scratch(),
             decode_config=MoeDecodeConfig(
-                backend="dynamic", route_planner="internal", max_active_clusters=None
+                backend="dynamic",
+                route_planner="internal",
+                max_active_clusters=None,
+                dynamic_route_mode="grouped",
             ),
             hidden_states=hidden_states,
             experts=experts,
