@@ -75,8 +75,8 @@ def paged_fp8_k_nvfp4_v_fmha(
     33-512 page-table columns, with at most one query slot per request.
     For 8-32 requests with contiguous head pages this uses the bulk decoder:
     it reads the packed V page once for both 128-channel FP8 MMA tiles.
-    A single KV head also supports 513-4096 page-table columns at 1-32
-    requests. Interleaved multi-head pages do not use bulk transfers.
+    Those H256 head geometries also support 513-4096 page-table columns at
+    1-32 requests. Interleaved multi-head pages do not use bulk transfers.
     The split decoder uses
     `4 * tokens * Hq * splits * (D + 2)` bytes for FP32 partials.
 

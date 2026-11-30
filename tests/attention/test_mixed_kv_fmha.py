@@ -368,6 +368,9 @@ def test_short_decode_graph(layout, width, batch, hk):
         (512, 32, 1, 4),
         (4096, 1, 1, 4),
         (4096, 32, 1, 8),
+        (1024, 32, 2, 16),
+        (4096, 1, 2, 16),
+        (4096, 32, 2, 16),
     ],
 )
 def test_h256_short_decode_graph(layout, width, batch, hk, hq):
@@ -378,12 +381,17 @@ def test_h256_short_decode_graph(layout, width, batch, hk, hq):
     from flashinfer.attention.kernels import mixed_kv_bulk_decode, mixed_kv_decode
 
     use_bulk = (batch >= 8 or width > 512) and (hk == 1 or layout == "HND")
-    module, name = (
-        (mixed_kv_bulk_decode, "run") if use_bulk else (mixed_kv_decode, "run_decode")
-    )
-    with patch.object(module, name, wraps=getattr(module, name)) as launch:
+    with (
+        patch.object(
+            mixed_kv_bulk_decode, "run", wraps=mixed_kv_bulk_decode.run
+        ) as bulk,
+        patch.object(
+            mixed_kv_decode, "run_decode", wraps=mixed_kv_decode.run_decode
+        ) as split,
+    ):
         _check_short_decode_graph(layout, width, batch, hk, hq, 256)
-        launch.assert_called()
+        assert bulk.called == use_bulk
+        assert split.called == (not use_bulk and width <= 512)
 
 
 def _check_short_decode_graph(layout, width, batch, hk, hq, d):

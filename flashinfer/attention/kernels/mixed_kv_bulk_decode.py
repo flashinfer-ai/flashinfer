@@ -93,15 +93,16 @@ def supported(q, k, v, sf, table):
         d == 256
         and b <= 32
         and q.shape[0] <= b
-        and ((b >= 8 and width <= 512) or (hk == 1 and 512 < width <= 4096))
+        and width <= 4096
+        and (b >= 8 or width > 512)
         and (hq, hk) in ((4, 1), (8, 1), (16, 2))
     )
     return (
-        torch.cuda.get_device_capability(q.device) == (10, 3)
+        (h128 or h256)
+        and torch.cuda.get_device_capability(q.device) == (10, 3)
         and 1 <= b <= 1024
         and width > 32
         and k.shape[2:] == (64, d)
-        and (h128 or h256)
         and table.stride(1) == 1
         and width <= table.stride(0) <= (2**31 - 1) // b
         and table.storage_offset() % 4 == 0
@@ -156,7 +157,11 @@ def run(q, k, v, sf, table, lens, ptr, out, scale, vscale):
     if d == 256 and w > 512:
         # Bound the scan per CTA on deep lists without reading device lengths.
         # The ordinary grid-size floor still fills the GPU for small batches.
-        s = max(s, min(32, triton.next_power_of_2(w) // 128))
+        s = max(s, min(32, triton.next_power_of_2(w) // (128 // hk)))
+        if hk == 2:
+            # Two head streams share each request. Fill the GPU at B1 and
+            # amortize the reduction over longer KV lists at larger batches.
+            s = max(s, 64 // triton.next_power_of_2(b))
     mode = "none" if s == 1 else "kernel"
     ragged = (
         ((hk == 1 and h == 8) or (d == 256 and (h, hk) in ((4, 1), (16, 2))))
