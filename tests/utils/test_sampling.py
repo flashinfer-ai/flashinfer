@@ -2550,8 +2550,22 @@ def _skip_unless_specialized():
         pytest.skip("The specialized top-p renorm kernel requires SM90 or SM103")
 
 
-def _top_p_specialized_device_shapes():
-    return _TOP_P_SPECIALIZED_SHAPES_SM90 if _is_sm90() else _TOP_P_SPECIALIZED_SHAPES
+def _top_p_specialized_device_shapes(device=None):
+    capability = torch.cuda.get_device_capability(device)
+    return (
+        _TOP_P_SPECIALIZED_SHAPES_SM90
+        if capability == (9, 0)
+        else _TOP_P_SPECIALIZED_SHAPES
+    )
+
+
+def _top_p_specialized_dispatch_expected(normalized_prob):
+    return torch.cuda.get_device_capability(normalized_prob.device) in (
+        (9, 0),
+        (10, 3),
+    ) and tuple(normalized_prob.shape) in _top_p_specialized_device_shapes(
+        normalized_prob.device
+    )
 
 
 def _top_p_specialized_device_shape(vocab_size=None):
@@ -2717,8 +2731,7 @@ def test_top_p_renorm_probs_specialized_shapes(
     renorm_prob = flashinfer.sampling.top_p_renorm_probs(normalized_prob, top_p_arr)
     # SM90/SM103 serve allowlisted calls with the specialized kernel; other GPUs keep AIR.
     assert _top_p_specialized_stats()["dispatch_count"] == dispatched + int(
-        torch.cuda.get_device_capability(normalized_prob.device) in ((9, 0), (10, 3))
-        and (batch_size, vocab_size) in _top_p_specialized_device_shapes()
+        _top_p_specialized_dispatch_expected(normalized_prob)
     )
     torch.testing.assert_close(
         renorm_prob_ground_truth,
@@ -2726,6 +2739,22 @@ def test_top_p_renorm_probs_specialized_shapes(
         rtol=1e-3,
         atol=1e-3,
     )
+
+
+def test_top_p_renorm_probs_specialized_dispatch_expectation_uses_input_device(
+    monkeypatch,
+):
+    normalized_prob = torch.empty((4, 154880), device="cuda:0")
+
+    def fake_capability(device=None):
+        if device is None:
+            return (10, 3)  # current device: SM103
+        assert torch.device(device) == normalized_prob.device
+        return (9, 0)  # input device: SM90
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", fake_capability)
+    # This shape is allowlisted on SM90, but not on the current SM103 device.
+    assert _top_p_specialized_dispatch_expected(normalized_prob)
 
 
 def test_top_p_renorm_probs_specialized_allowlist():
