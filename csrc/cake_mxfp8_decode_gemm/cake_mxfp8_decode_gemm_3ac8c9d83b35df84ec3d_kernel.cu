@@ -65,6 +65,23 @@ __device__ __forceinline__ void mbarrier_init(int mbar_addr, int count) {
 
 
 
+// CTA-local pipelines have short, resident producer/consumer edges.  Omitting
+// suspendTimeHint keeps a miss on the lightweight TRYWAIT retry path; the
+// explicit loop still makes this helper blocking until acquire succeeds.
+__device__ __forceinline__ void mbarrier_wait(int mbar_addr, int phase) {
+    asm volatile(
+        "{\n\t"
+        ".reg .pred P1;\n\t"
+        "LAB_WAIT:\n\t"
+        "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64"
+        " P1, [%0], %1;\n\t"
+        "@P1 bra.uni DONE;\n\t"
+        "bra.uni LAB_WAIT;\n\t"
+        "DONE:\n\t"
+        "}\n"
+        :: "r"(mbar_addr), "r"(phase) : "memory");
+}
+
 __device__ __forceinline__ void mbarrier_wait_cluster_hint(
         int mbar_addr, int phase, uint32_t suspend_time_hint) {
     asm volatile(
@@ -206,6 +223,7 @@ kernel_cake_mxfp8_decode_gemm_3ac8c9d83b35df84ec3d(const __grid_constant__ CUten
     #define empty_addr (mbar_base + 112)
     #define acc_full_addr (mbar_base + 224)
     #define red_bar_addr (mbar_base + 232)
+    #define tmem_dealloc_addr (mbar_base + 240)
 
     const int bid = blockIdx.x;
     const int num_bids = gridDim.x;
@@ -217,7 +235,7 @@ kernel_cake_mxfp8_decode_gemm_3ac8c9d83b35df84ec3d(const __grid_constant__ CUten
     asm volatile("mov.b32 %0, %%cluster_ctarank;" : "=r"(cta_rank));
 
     // Prologue
-    volatile int* tmem_addr_storage = (volatile int*)(smem_raw + 240);
+    volatile int* tmem_addr_storage = (volatile int*)(smem_raw + 248);
     uint8_t* sm_w = reinterpret_cast<uint8_t*>(smem_raw + 1024);
     const int sm_w_addr = smem + 1024;
     uint8_t* sm_t = reinterpret_cast<uint8_t*>(smem_raw + 230400);
@@ -229,7 +247,7 @@ kernel_cake_mxfp8_decode_gemm_3ac8c9d83b35df84ec3d(const __grid_constant__ CUten
     float* sm_rv = reinterpret_cast<float*>(smem_raw + 302080);
     const int sm_rv_addr = smem + 302080;
 
-    // Mbarrier init (30 barriers at smem_raw[0..240))
+    // Mbarrier init (31 barriers at smem_raw[0..248))
 
     if (warp == 0) {
         uint32_t leader = elect_sync();
@@ -269,6 +287,8 @@ kernel_cake_mxfp8_decode_gemm_3ac8c9d83b35df84ec3d(const __grid_constant__ CUten
             mbarrier_init(smem + 224, 1);
             // red_bar: 1 barriers, init_count=1
             mbarrier_init(smem + 232, 1);
+            // tmem_dealloc: 1 barriers, init_count=1
+            mbarrier_init(smem + 240, 1);
             asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
         }
     }
@@ -1153,6 +1173,16 @@ kernel_cake_mxfp8_decode_gemm_3ac8c9d83b35df84ec3d(const __grid_constant__ CUten
             asm volatile("tcgen05.fence::before_thread_sync;");
             asm volatile("barrier.sync 1, 256;" ::: "memory");
             if (warp == 0) {
+                if (elect_sync()) {
+                    asm volatile(
+                        "{\n\t"
+                        ".reg .b32 remAddr32;\n\t"
+                        "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
+                        "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                        "}"
+                        :: "r"(tmem_dealloc_addr), "r"(cta_rank ^ 1) : "memory");
+                }
+                mbarrier_wait(tmem_dealloc_addr, 0);
                 asm volatile("tcgen05.fence::after_thread_sync;");
                 asm volatile("tcgen05.dealloc.cta_group::2.sync.aligned.b32 %0, %1;" :: "r"(0), "r"(512));
             }
@@ -1165,7 +1195,7 @@ kernel_cake_mxfp8_decode_gemm_3ac8c9d83b35df84ec3d(const __grid_constant__ CUten
             int k_tiles = K / 128;
             int split_1 = cta_rank / 2;
             asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
-            int _tmem_alloc_hold = smem + 240;
+            int _tmem_alloc_hold = smem + 248;
             asm volatile("tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%0], %1;" :: "r"(_tmem_alloc_hold), "r"(512) : "memory");
             asm volatile("tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;");
             unsigned int _phase_full = 0;

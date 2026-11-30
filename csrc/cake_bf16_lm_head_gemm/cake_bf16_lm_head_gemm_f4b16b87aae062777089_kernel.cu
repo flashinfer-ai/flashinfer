@@ -171,6 +171,7 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
     #define empty_addr (mbar_base + 128)
     #define acc_full_addr (mbar_base + 256)
     #define acc_empty_addr (mbar_base + 272)
+    #define tmem_dealloc_addr (mbar_base + 288)
 
     const int bid = blockIdx.x;
     const int num_bids = gridDim.x;
@@ -182,7 +183,7 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
     asm volatile("mov.b32 %0, %%cluster_ctarank;" : "=r"(cta_rank));
 
     // Prologue
-    volatile int* tmem_addr_storage = (volatile int*)(smem_raw + 288);
+    volatile int* tmem_addr_storage = (volatile int*)(smem_raw + 296);
     __nv_bfloat16* smem_c = reinterpret_cast<__nv_bfloat16*>(smem_raw + 1024);
     const int smem_c_addr = smem + 1024;
     __nv_bfloat16* smem_a = reinterpret_cast<__nv_bfloat16*>(smem_raw + 5120);
@@ -229,6 +230,9 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
             }
             if (epi_tid < 2) {
                 mbarrier_init(acc_empty_addr + (epi_tid) * 8, 2);
+            }
+            if (epi_tid == 0) {
+                mbarrier_init(tmem_dealloc_addr, 1);
             }
             asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
             asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
@@ -374,6 +378,18 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
                 tile_i += 1;
             }
             if (epi_warp == 0) {
+                asm volatile("cp.async.bulk.wait_group.read 0;");
+                if (elect_sync()) {
+                    asm volatile(
+                        "{\n\t"
+                        ".reg .b32 remAddr32;\n\t"
+                        "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
+                        "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                        "}"
+                        :: "r"(tmem_dealloc_addr), "r"(cta_rank ^ 1) : "memory");
+                }
+                mbarrier_wait(tmem_dealloc_addr, 0);
+                asm volatile("tcgen05.fence::after_thread_sync;");
                 asm volatile("tcgen05.dealloc.cta_group::2.sync.aligned.b32 %0, %1;" :: "r"(tmem_addr_storage[0]), "r"(512));
             }
         }
@@ -470,7 +486,7 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
             int k_begin_2 = 0;
             asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
             asm volatile("prefetch.tensormap [%0];" :: "l"((uint64_t)((&C))) : "memory");
-            int _tmem_alloc_hold = smem + 288;
+            int _tmem_alloc_hold = smem + 296;
             asm volatile("tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%0], %1;" :: "r"(_tmem_alloc_hold), "r"(512) : "memory");
             asm volatile("tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;");
             asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
