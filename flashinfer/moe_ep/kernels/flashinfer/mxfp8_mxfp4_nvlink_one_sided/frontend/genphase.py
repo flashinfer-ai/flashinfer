@@ -20,6 +20,7 @@ import torch
 from .block_scaled import (
     BlockScaledMoeConfig,
     BlockScaledSymmBuffer,
+    _device_has_two_locality_domains,
     _expected_weight_shapes,
     _validate_shared_weight_legs,
     _validate_weight_leg,
@@ -87,8 +88,9 @@ class Sm100GenphaseMoeConfig(BlockScaledMoeConfig):
 class Sm107GenphaseMoeConfig(Sm100GenphaseMoeConfig):
     """The same GenPhase configuration on Rubin (SM107): K64 block-scaled MMAs.
 
-    Every field, default and tiling rule is Blackwell's. The shared expert runs
-    on Blackwell only: its E4M3 weights fill the A stages that Blackwell's
+    Every field, default and tiling rule is Blackwell's but one: the weights are
+    die-local at every load (``resolved_die_local_weights``). The shared expert
+    runs on Blackwell only: its E4M3 weights fill the A stages that Blackwell's
     unpacked E2M1 weights fill, and Rubin's packed E2M1 stages hold half those
     bytes.
     """
@@ -96,6 +98,19 @@ class Sm107GenphaseMoeConfig(Sm100GenphaseMoeConfig):
     @property
     def instruction_k(self) -> int:
         return 64
+
+    @property
+    def resolved_die_local_weights(self) -> bool:
+        """Whether the weights are die-local; by default wherever admitted on a device with two locality domains.
+
+        On Rubin a weight stream that reads both dies' memory runs slower than a
+        die-local one at every load, not only from
+        DIE_LOCAL_WEIGHTS_MIN_EXPECTED_LOAD expected routes per local expert as on
+        Blackwell.
+        """
+        if self.die_local_weights is not None:
+            return self.die_local_weights
+        return self._admits_die_local_weights and _device_has_two_locality_domains()
 
     def __post_init__(self) -> None:
         super().__post_init__()
