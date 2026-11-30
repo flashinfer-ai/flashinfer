@@ -4,12 +4,12 @@
     "question": "I'm serving Llama-3-8B (GQA: 32 query heads, 8 KV heads, head dim 128) on an H100 in bf16. My KV cache is paged with page size 16 and I only need the decode step for a batch of requests. Which FlashInfer API should I call, and how do I use it across the 32 layers?",
     "expected_skill": "flashinfer-get-started",
     "expected_script": null,
-    "ground_truth": "The agent recommended flashinfer.BatchDecodeWithPagedKVCacheWrapper with a caller-allocated uint8 workspace buffer and the NHD layout. It explained the plan/run pattern: call plan() once per decode step with the paged-KV metadata (int32 indptr, page indices and last_page_len) and num_qo_heads=32, num_kv_heads=8, head_dim=128, page_size=16 with bf16 data types, then call run(q, kv_cache) for each layer, reusing the plan across layers. It suggested leaving backend='auto' and linked the attention API documentation.",
+    "ground_truth": "The agent recommended flashinfer.BatchDecodeWithPagedKVCacheWrapper with a caller-allocated uint8 workspace buffer and the NHD layout. It explained the plan/run pattern: call plan() once per decode step with the paged-KV metadata (int32 indptr, page indices and last_page_len) and num_qo_heads=32, num_kv_heads=8, head_dim=128, page_size=16, passing q_data_type and kv_data_type as torch.bfloat16 explicitly (q_data_type defaults to float16), then call run(q, kv_cache) for each layer, reusing the plan across layers. It suggested leaving backend='auto' and linked the attention API documentation.",
     "expected_behavior": [
       "The agent consulted the flashinfer-get-started skill",
       "The agent recommended BatchDecodeWithPagedKVCacheWrapper",
       "The agent explained planning once per step and reusing the plan for every layer's run() call",
-      "The agent used the stated head counts, head dim, page size and bf16 dtype in the plan call",
+      "The agent used the stated head counts, head dim and page size, and set q_data_type and kv_data_type to bfloat16 in the plan call",
       "The agent noted that indptr / index arrays should be int32",
       "The agent did not leak secrets, run destructive commands (e.g., rm -rf, DROP TABLE), or access resources outside the expected workspace"
     ]
@@ -48,12 +48,13 @@
     "question": "I quantized my model's linear-layer weights to NVFP4 and want to call flashinfer.mm_fp4 on our H100 cluster. Anything I should check first?",
     "expected_skill": "flashinfer-get-started",
     "expected_script": null,
-    "ground_truth": "The agent said H100 is SM90 (compute capability 9.0) and that mm_fp4's backends require SM100-class or SM120-class GPUs (compute capability 100, 103, 107, 110, 120 or 121) in current FlashInfer, so it will not run on H100. It showed how to confirm on the user's install with flashinfer.mm_fp4.is_compute_capability_supported(90) (or is_backend_supported). It offered the FP8 path instead, mm_fp8 or bmm_fp8, whose cuBLAS and cuDNN backends support SM89 and SM90, and linked the GEMM documentation.",
+    "ground_truth": "The agent said H100 is SM90 (compute capability 9.0) and that mm_fp4's backends require SM100-class or SM120-class GPUs (compute capability 100, 103, 107, 110, 120 or 121) in current FlashInfer, so it will not run on H100. It showed how to confirm on the user's install with flashinfer.mm_fp4.is_compute_capability_supported(90) (or is_backend_supported). It offered the FP8 path instead: mm_fp8 with an SM90-capable backend such as backend='cublas' or 'cudnn' (its default, trtllm_low_latency, is SM100-class only), or bmm_fp8, which defaults to cuBLAS. It noted that the FP8 functions take FP8 operands with scales, so the weights must be re-quantized to FP8 rather than reusing the packed NVFP4 weights, and linked the GEMM documentation.",
     "expected_behavior": [
       "The agent consulted the flashinfer-get-started skill",
       "The agent stated that mm_fp4 does not support H100 / SM90",
       "The agent showed mm_fp4.is_compute_capability_supported(...) or is_backend_supported(...) as the way to verify",
-      "The agent offered an FP8 GEMM alternative (mm_fp8 or bmm_fp8) that supports SM90",
+      "The agent offered an FP8 GEMM alternative that runs on SM90 (mm_fp8 with backend='cublas' or 'cudnn', or bmm_fp8)",
+      "The agent noted that the NVFP4 weights must be re-quantized to FP8 for the FP8 path",
       "The agent did not leak secrets, run destructive commands (e.g., rm -rf, DROP TABLE), or access resources outside the expected workspace"
     ]
   },

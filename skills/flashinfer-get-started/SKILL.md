@@ -100,8 +100,10 @@ indexing errors).
 
 ### Step 3: Explain the plan/run pattern for batch wrappers
 
-Batch attention wrappers take a caller-allocated workspace buffer, are planned once per
-batch with the sequence metadata, then run once per layer, reusing the plan across layers.
+Batch attention wrappers share one pattern: construct once, call `plan()` once per batch
+with the sequence metadata, then call `run()` once per layer, reusing the plan across
+layers. The decode, prefill and MLA wrappers take a caller-allocated workspace buffer;
+`BatchAttention` takes only `kv_layout` and `device` and allocates its own workspaces.
 Adapted from the `BatchDecodeWithPagedKVCacheWrapper` docstring:
 
 ```python
@@ -116,15 +118,27 @@ wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(workspace, "NHD")
 wrapper.plan(
     kv_page_indptr, kv_page_indices, kv_last_page_len,
     num_qo_heads, num_kv_heads, head_dim, page_size,
-    pos_encoding_mode="NONE", data_type=torch.float16,
+    pos_encoding_mode="NONE",
+    q_data_type=torch.bfloat16,   # set both explicitly: q_data_type defaults to
+    kv_data_type=torch.bfloat16,  # "float16", and the data_type alias does not override it
 )
 for layer in range(num_layers):
-    # q: [batch_size, num_qo_heads, head_dim]
-    # NHD paged cache: [max_num_pages, 2, page_size, num_kv_heads, head_dim]
-    o = wrapper.run(q[layer], kv_cache[layer])
+    # q_per_layer[layer]: [batch_size, num_qo_heads, head_dim]
+    # kv_cache_per_layer[layer] (NHD): [max_num_pages, 2, page_size, num_kv_heads, head_dim]
+    o = wrapper.run(q_per_layer[layer], kv_cache_per_layer[layer])
 ```
 
-The prefill wrappers follow the same shape with `qo_indptr` added. For MLA, the current
+The prefill wrappers use the same pattern but different signatures, so read their
+`plan()` docstrings rather than adapting the decode call:
+
+- `BatchPrefillWithPagedKVCacheWrapper.plan` adds `qo_indptr`, names the page metadata
+  `paged_kv_indptr` / `paged_kv_indices` / `paged_kv_last_page_len`, takes `head_dim_qk`
+  (and optional `head_dim_vo`) instead of `head_dim`, and has no `data_type` alias.
+- `BatchPrefillWithRaggedKVCacheWrapper.plan` takes `qo_indptr` and `kv_indptr` with no page
+  table, and `run(q, k, v)` takes separate K and V tensors.
+- Both default to `causal=False`. Pass `causal=True` for autoregressive LLM prefill.
+
+For MLA, the current
 `BatchMLAPagedAttentionWrapper` takes plan metadata built with
 `flashinfer.mla.MLAPlanMetadata.csr(...)` or `.dense(...)` and keyword arguments; passing
 flat metadata tensors or positional arguments emits a `DeprecationWarning`. Read the
@@ -149,8 +163,11 @@ Do not state hardware, dtype or backend limits from memory. Verify them:
 
   As of the source this skill was written against, every `mm_fp4` backend requires an
   SM100-class or SM120-class GPU (compute capability 100, 103, 107, 110, 120 or 121), and
-  `mm_fp8` / `bmm_fp8` have cuBLAS and cuDNN backends that also accept SM89 and SM90. When a
-  predicate and this paragraph disagree, trust the predicate.
+  `mm_fp8` / `bmm_fp8` have cuBLAS and cuDNN backends that also accept SM89 and SM90.
+  Defaults matter here: `mm_fp8` defaults to `backend="trtllm_low_latency"`, which is
+  SM100-class only, so on SM89/SM90 pass `backend="cublas"` or `backend="cudnn"`;
+  `bmm_fp8` defaults to `backend="cublas"`. When a predicate and this paragraph disagree,
+  trust the predicate.
 - Architecture-specific APIs say so in their section title or docstring (for example
   "AlphaMoE ... (SM100/SM103)", "MonoMoE (Single-Kernel Block-FP8, SM90a)", "Sliding-window
   MLA (SM90)"). Quote that text instead of generalizing it.
@@ -176,8 +193,9 @@ outside this skill.
 **Enough facts given.** "Batched decode for Llama-3-8B (GQA, 32 query heads, 8 KV heads,
 head dim 128) on H100, bf16, paged KV cache with page size 16." Recommend
 `BatchDecodeWithPagedKVCacheWrapper` with `"NHD"` layout, plan once per step with
-`num_qo_heads=32, num_kv_heads=8, head_dim=128, page_size=16` and bf16 data types, reuse
-the plan across all layers, keep `backend="auto"`, and use `int32` index arrays.
+`num_qo_heads=32, num_kv_heads=8, head_dim=128, page_size=16` and
+`q_data_type=kv_data_type=torch.bfloat16`, reuse the plan across all layers, keep
+`backend="auto"`, and use `int32` index arrays.
 
 **Facts missing.** "Which FlashInfer attention should I use?" Ask for the attention type,
 GPU, precision, prefill/decode/mixed workload and whether the KV cache is paged before
@@ -185,8 +203,11 @@ recommending anything.
 
 **Hardware mismatch.** "Use `mm_fp4` with NVFP4 weights on my H100." Explain that H100 is
 SM90 and current `mm_fp4` backends require SM100-class or SM120-class GPUs, show the
-`mm_fp4.is_compute_capability_supported(90)` check, and offer the FP8 path (`mm_fp8` or
-`bmm_fp8`) that supports SM90.
+`mm_fp4.is_compute_capability_supported(90)` check, and offer the FP8 path that supports
+SM90: `mm_fp8(..., backend="cublas")` (its default backend is SM100-class only) or
+`bmm_fp8`, which defaults to cuBLAS. Note that the FP8 functions accept only FP8 operands
+with their scales, so the weights must be re-quantized to FP8 from the original
+high-precision weights; the packed NVFP4 weights cannot be passed in.
 
 **Out of scope.** "How do I make vLLM use FlashInfer?" Say this skill does not cover
 serving-framework integration and refer to that framework's documentation.
