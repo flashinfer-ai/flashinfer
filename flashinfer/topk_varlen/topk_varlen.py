@@ -1348,11 +1348,17 @@ def _radix_top_k_varlen_check(
     workspace=None,
 ):
     """CuTe DSL multi-CTA radix: Blackwell-plus only, no pre_idx required.
-    Overlapping row layouts (stride(0) < shape[1]) fail the kernel's stride
-    contract, so they are gated here and ``auto`` falls through."""
+    The kernel is compiled for a compact row layout, so with more than one row
+    both overlapping (stride(0) < shape[1]) and padded (stride(0) > shape[1])
+    views fail its stride contract; they are gated here and ``auto`` falls
+    through."""
     if row_starts is not None or page_table is not None:
         return False  # windowed (prefill) and paged modes are served by gvr_2 only
-    if logits.dim() == 2 and logits.shape[0] > 1 and logits.stride(0) < logits.shape[1]:
+    if (
+        logits.dim() == 2
+        and logits.shape[0] > 1
+        and logits.stride(0) != logits.shape[1]
+    ):
         return False
     return _cute_dsl_ready(logits.device)
 
