@@ -50,12 +50,12 @@ namespace moe::dev {
 
 #if defined(__CUDACC__)
 // Tokens the activation / finalize kernels visit: the host count, clamped by the optional device
-// count (rows at or beyond it hold no token).
+// count (rows at or beyond it hold no token). A value below zero counts as zero, as in routing.
 template <typename Params>
 __device__ __forceinline__ int32_t activeTokenCount(Params const& params) {
   return params.numActiveTokensPtr == nullptr
              ? params.numTokens
-             : min(params.numTokens, __ldg(params.numActiveTokensPtr));
+             : max(0, min(params.numTokens, __ldg(params.numActiveTokensPtr)));
 }
 #endif
 
