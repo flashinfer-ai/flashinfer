@@ -382,12 +382,15 @@ def compute_with_experts(
             x2 = (expert_inputs @ w3_expert.t()).clamp(min=-step_limit, max=step_limit)
             inter = x1 * x2
         elif alpha is not None and limit is not None and beta is not None:
-            # SwiGLUBias
+            # SwiGLUBias; scalar and per-expert parameters are both accepted.
+            alpha_e = alpha[expert_id] if hasattr(alpha, "__getitem__") else alpha
+            beta_e = beta[expert_id] if hasattr(beta, "__getitem__") else beta
+            limit_e = limit[expert_id] if hasattr(limit, "__getitem__") else limit
             x1 = expert_inputs @ w1_expert.t()
-            x1 = x1.clamp_(min=None, max=limit)
-            x1_scaled = x1 * torch.sigmoid(alpha * x1)
+            x1 = x1.clamp_(min=None, max=limit_e)
+            x1_scaled = x1 * torch.sigmoid(alpha_e * x1)
             x2 = expert_inputs @ w3_expert.t()
-            x2 = x2.clamp_(min=-limit, max=limit) + beta
+            x2 = x2.clamp_(min=-limit_e, max=limit_e) + beta_e
 
             inter = x1_scaled * x2
         elif activation_type == ActivationType.Situ:
@@ -516,6 +519,68 @@ def test_moe(
     )
 
     torch.testing.assert_close(ref_output, flash_output[0], rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.skipif(
+    get_compute_capability(torch.device("cuda")) != (9, 0),
+    reason="Regression coverage for the SM90 CUTLASS activation dispatch",
+)
+@pytest.mark.parametrize(
+    "gate_first", [False, True], ids=["up_gate", "gate_first_normalized"]
+)
+@_CUTLASS_MOE_ARCH_SKIP
+def test_moe_swiglu_oai_per_expert_sm90(gate_first):
+    """Explicit SwiGLU parameters select the clamped per-expert activation on SM90."""
+    torch.manual_seed(42 + int(gate_first))
+    dtype = torch.bfloat16
+    tokens, hidden, experts, top_k, inter = 8, 256, 5, 2, 64
+    device = torch.device("cuda")
+    x = torch.randn(tokens, hidden, dtype=dtype, device=device) / 5
+    router_logits = torch.randn(tokens, experts, dtype=torch.float32, device=device)
+    routing_weights, selected_experts = compute_routing(router_logits, top_k)
+    up = torch.randn(experts, inter, hidden, dtype=dtype, device=device) / 5
+    gate = torch.randn(experts, inter, hidden, dtype=dtype, device=device) / 5
+    native_w31 = torch.cat((up, gate), dim=1).contiguous()
+    w2 = torch.randn(experts, hidden, inter, dtype=dtype, device=device) / 5
+
+    # The public kernel consumes [up|gate]. Cover a gate-first caller by
+    # normalizing its layout before the call, independently of the native case.
+    if gate_first:
+        gate_first_w31 = torch.cat((gate, up), dim=1).contiguous()
+        first, second = gate_first_w31.chunk(2, dim=1)
+        kernel_w31 = torch.cat((second, first), dim=1).contiguous()
+    else:
+        kernel_w31 = native_w31
+
+    expert = torch.arange(experts, dtype=torch.float32, device=device)
+    alpha = 1.5 + 0.1 * expert
+    beta = 0.05 * (expert - 2)
+    limit = 1.0 + 0.25 * expert
+    ref_output = compute_with_experts(
+        experts,
+        x.float(),
+        native_w31.float(),
+        w2.float(),
+        selected_experts,
+        routing_weights,
+        alpha=alpha.cpu().tolist(),
+        beta=beta.cpu().tolist(),
+        limit=limit.cpu().tolist(),
+    )
+    flash_output = fused_moe.cutlass_fused_moe(
+        x,
+        selected_experts.to(torch.int),
+        routing_weights,
+        kernel_w31,
+        w2,
+        dtype,
+        quant_scales=None,
+        activation_type=ActivationType.Swiglu,
+        swiglu_alpha=alpha,
+        swiglu_beta=beta,
+        swiglu_limit=limit,
+    )[0]
+    torch.testing.assert_close(ref_output, flash_output.float(), rtol=2e-2, atol=2e-2)
 
 
 @pytest.mark.skipif(
