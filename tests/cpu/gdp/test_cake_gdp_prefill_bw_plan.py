@@ -1137,6 +1137,14 @@ def _hybrid_batches(arch, seed, count):
     batches += [
         (_cu([1] * d), d, H, SMS[arch]) for d, H in ((1, 1), (64, 20), (1280, 80))
     ]
+    # all-one-token batches on either side of the hybrid's margin, some with tokens past ``total``
+    batches += [
+        (_cu([1] * d), d - cut, H, sm)
+        for d in (2, 5, 16, 200, 700)
+        for H in (4, 24, 96)
+        for cut in (0, d // 3)
+        for sm in (8, SMS[arch])
+    ]
     batches += [(_cu([1] * 3 + [0, 1]), 4, 8, SMS[arch])]
     return batches + list(_stress_batches(seed, count))
 
