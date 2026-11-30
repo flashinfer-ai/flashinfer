@@ -16,7 +16,6 @@ Use --units 2 --draws 8 for a runnable smoke check, not a precision claim.
 import argparse
 import copy
 import hashlib
-import inspect
 import json
 import os
 from pathlib import Path
@@ -51,11 +50,6 @@ def sha(path):
 def module_spec(args):
     from flashinfer.jit.mamba.checkpointing_ssu import gen_checkpointing_ssu_module
 
-    kwargs = {}
-    if "sr_rng" in inspect.signature(gen_checkpointing_ssu_module).parameters:
-        kwargs["sr_rng"] = args.sr_rng
-    elif args.sr_rng != "philox":
-        raise ValueError("Reference checkout does not support the requested RNG policy")
     return gen_checkpointing_ssu_module(
         getattr(torch, DTYPES[args.state_dtype]),
         torch.bfloat16,
@@ -72,7 +66,6 @@ def module_spec(args):
         8,
         args.philox_rounds,
         False,
-        **kwargs,
     )
 
 
@@ -94,10 +87,7 @@ def module_record(spec, checkout):
     sources = list(
         (checkout / "include/flashinfer/mamba").glob("*checkpointing_ssu*.cuh")
     )
-    sources += [
-        checkout / "include/flashinfer/mamba" / n
-        for n in ("conversion.cuh", "stochastic_rounding.cuh")
-    ]
+    sources.append(checkout / "include/flashinfer/mamba/conversion.cuh")
     sources += list((checkout / "csrc").glob("checkpointing_ssu*"))
     sources += [
         checkout / "flashinfer/jit/mamba/checkpointing_ssu.py",
@@ -163,11 +153,7 @@ class Fixture:
 
     def invoke(self, role):
         p = self.inputs
-        seed = (
-            self.seed
-            if self.args.philox_rounds or self.args.sr_rng == "shared_seed"
-            else None
-        )
+        seed = self.seed if self.args.philox_rounds else None
         if role == "new":
             self.public_call(
                 p.state_work,
@@ -188,7 +174,6 @@ class Fixture:
                 state_scale=p.state_scale_work,
                 rand_seed=seed,
                 philox_rounds=self.args.philox_rounds,
-                sr_rng=self.args.sr_rng,
                 algorithm=self.args.algorithm,
                 d_split=1,
                 enable_pdl=False,
@@ -308,7 +293,6 @@ def main():
         help="Untimed rest between samples; 0 models a busy GPU",
     )
     parser.add_argument("--philox-rounds", type=int, default=5)
-    parser.add_argument("--sr-rng", choices=("philox", "shared_seed"), default="philox")
     parser.add_argument("--build-module", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--checkout", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--module-record", type=Path, help=argparse.SUPPRESS)
@@ -408,8 +392,6 @@ def main():
         args.state_dtype,
         "--output",
         str(args.output),
-        "--sr-rng",
-        args.sr_rng,
         "--philox-rounds",
         str(args.philox_rounds),
         "--tokens",
@@ -443,7 +425,6 @@ def main():
             algorithm=args.algorithm,
             d_split=1,
             philox_rounds=args.philox_rounds,
-            sr_rng=args.sr_rng,
             external_pdl=False,
             launch_environment={
                 k: v for k, v in os.environ.items() if k.startswith("FLASHINFER_SSU_")
