@@ -805,11 +805,12 @@ def test_scratch_plan_binding_rejects_compact_plans_without_prepared_launchers(
     device = require_b12x()
     arms, _ = _prepare_arms(1024, 256, "w31", monkeypatch)
     tokens, topk = 4, 2
+    # Deterministic output demotes micro to dynamic, which has no compact
+    # launchers, so this plan must not request it.
     plan = moe.plan_execution(
         experts=arms[2],
         capacity=moe.ExecutionCapacity(max_tokens=tokens, top_k=topk),
         invocation={"fast_math": False},
-        routing=moe.RoutingSpec(deterministic_output=True),
     )
     x = torch.randn(tokens, 1024, dtype=torch.bfloat16, device=device)
     ids = torch.randint(0, 8, (tokens, topk), dtype=torch.int32, device=device)
