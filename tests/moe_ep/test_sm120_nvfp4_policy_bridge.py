@@ -274,3 +274,71 @@ def test_ep8_p2p_split_bucket_uses_folded_selection(monkeypatch):
     assert (split.tx_sms, split.rx_sms) == (0, 0)
     gin = frontend._select_spec(1024).kernel
     assert gin.comm_backend == "gin"
+
+
+def test_ep_layout_reports_hosts_and_p2p_domain():
+    bootstrap_paths()
+    from flashinfer.moe_ep.shims.sm120.nvfp4_split_cutedsl import runtime
+
+    assert runtime.ep_layout(_ep8_topology()) == (1, 4)
+    assert runtime.ep_layout(_ep16_two_host_topology()) == (2, 4)
+    assert runtime.ep_layout(None) == (0, 0)
+    unknown_host = SimpleNamespace(same_numa_peer_count=3, peers=(_peer("", 0),) * 4)
+    assert runtime.ep_layout(unknown_host) == (0, 0)
+
+
+def test_uniform_xnuma_modes_fit_one_control_region():
+    bootstrap_paths()
+    from flashinfer.moe_ep.shims.sm120.nvfp4_split_cutedsl import runtime
+
+    uniform = runtime._uniform_xnuma_modes
+    # Chunked and span buckets share a region; owner combine composes with both.
+    modes = {16: (False, 0, False), 128: (False, 0, True), 384: (False, 8, False)}
+    assert uniform(modes, 4, 48) == modes
+    # The chunk count is clamped to the landed-chunk mask (64 // n_cross).
+    assert uniform({384: (False, 16, False)}, 12, 24)[384] == (False, 5, False)
+    # Packed and chunked dispatch cannot share a region: chunks are dropped.
+    mixed = uniform({64: (True, 0, False), 384: (False, 8, True)}, 4, 48)
+    assert mixed == {64: (True, 0, False), 384: (False, 0, True)}
+    # Different chunk counts cannot share the per-chunk commit strides.
+    split = uniform({256: (False, 4, False), 384: (False, 8, False)}, 4, 48)
+    assert all(chunks == 0 for _, chunks, _ in split.values())
+
+
+@pytest.mark.parametrize(
+    "contract,tp,rlc,expected",
+    [
+        ("owner_bf16", 1, False, True),
+        ("ordinary_topk", 1, False, False),
+        ("owner_bf16", 2, False, False),
+        ("owner_bf16", 1, True, False),
+    ],
+)
+def test_xnuma_owner_combine_selection(monkeypatch, contract, tp, rlc, expected):
+    bootstrap_paths()
+    from flashinfer.moe_ep.shims.sm120.nvfp4_split_cutedsl import runtime
+    from moe_sm120_nvfp4_split.runtime import green_context
+
+    monkeypatch.setattr(green_context, "query_sm_resource_info", lambda: (110, 8, 8))
+    monkeypatch.delenv("MEGAMOE_XNUMA_OWNER_COMBINE", raising=False)
+    # GLM5.3-Flash EP8 T128: a measured owner-combine anchor on the 110-SM device.
+    config = SimpleNamespace(
+        numerical_contract=contract,
+        tensor_parallel_size=tp,
+        world_size=8,
+        hidden=4096,
+        intermediate=2048 * tp,
+        num_topk=8,
+        num_total_experts=288,
+    )
+    kernel = SimpleNamespace(rank_local_combine=rlc)
+    assert runtime._xnuma_owner_combine(config, kernel, 128) is expected
+    assert runtime._xnuma_owner_combine(config, kernel, 16) is False
+    monkeypatch.setenv("MEGAMOE_XNUMA_OWNER_COMBINE", "0")
+    assert runtime._xnuma_owner_combine(config, kernel, 128) is False
+    monkeypatch.setenv("MEGAMOE_XNUMA_OWNER_COMBINE", "1")
+    if expected:
+        assert runtime._xnuma_owner_combine(config, kernel, 16) is True
+    else:
+        with pytest.raises(ValueError, match="owner_bf16"):
+            runtime._xnuma_owner_combine(config, kernel, 16)

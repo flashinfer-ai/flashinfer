@@ -1251,7 +1251,6 @@ def allocate_workspace(
     ]
     split_shared_bytes = {}
     split_fsplits: list[int] = []
-    split_packs: list[bool] = []
     split_modes: dict[int, tuple[bool, int, bool]] = {}
     push_buckets: list[int] = []
     for bucket in buckets:
@@ -1268,7 +1267,6 @@ def allocate_workspace(
         if bucket in split_buckets:
             split_shared_bytes[bucket] = bundle.shared_workspace_bytes
             split_fsplits.append(spec.kernel.xnuma_fsplit)
-            split_packs.append(_xnuma_pack(spec.kernel))
             split_modes[bucket] = (
                 _xnuma_pack(spec.kernel),
                 _xnuma_chunks(spec.kernel),
