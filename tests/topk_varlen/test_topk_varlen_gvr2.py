@@ -851,6 +851,27 @@ def test_gvr2_large_k_auto_routing():
 
 
 @requires_gvr2
+@pytest.mark.parametrize(
+    "top_k,rows,width,cols", [(4096, 64, 10000, 10240), (8192, 32, 20000, 20480)]
+)
+def test_auto_padded_row_view_falls_through_radix(top_k, rows, width, cols):
+    """radix is compiled for compact rows; a padded-row view with few rows
+    (where the heuristic ranks radix first) must reach a backend that takes it."""
+    base = torch.randn(rows, cols, dtype=torch.float32, device=_DEV)
+    view = base[:, :width]
+    assert view.stride(0) > view.shape[1]
+    lens = torch.full((rows,), width, dtype=torch.int32, device=_DEV)
+    indices, _ = flashinfer.top_k_varlen(view, lens, top_k, backend="auto")
+    order = flashinfer.top_k_varlen.suitable_auto_backends
+    assert "radix" not in order and "gvr_2" in order, order
+    got = torch.sort(view.gather(1, indices.to(torch.int64)), dim=1).values
+    ref = torch.sort(torch.topk(view, top_k, dim=1).values, dim=1).values
+    assert torch.equal(got, ref)
+    with pytest.raises(Exception, match=r"not supported|Problem size"):
+        flashinfer.top_k_varlen(view, lens, top_k, backend="radix")
+
+
+@requires_gvr2
 def test_gvr2_large_k_rejects_windowed_mode():
     """The windowed (prefill) engines keep the upstream top_k domain."""
     logits = torch.randn(4, 16384, dtype=torch.float32, device=_DEV)
