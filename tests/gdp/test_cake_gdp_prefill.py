@@ -702,7 +702,8 @@ def test_qk_l2norm_in_kernel(dtype: torch.dtype) -> None:
     out, state = _run(c)
     _check(c, out, state)
     names = _count_device_events(lambda: _run(c))
-    assert sum("qk_l2norm" in name for name in names) == 1, names
+    if pkg._qk_l2norm._module(_arch()) is not None:
+        assert sum("qk_l2norm" in name for name in names) == 1, names
     assert sum("cake_gdp" in name and "qk_l2norm" not in name for name in names) == 1, (
         names
     )

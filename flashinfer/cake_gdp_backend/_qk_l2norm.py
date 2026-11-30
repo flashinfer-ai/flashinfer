@@ -43,7 +43,7 @@ def _module(arch: str) -> Any:
     """The loaded library of ``arch``, or None without FlashInfer's JIT (a package vendored without FlashInfer)."""
 
     try:
-        from flashinfer.jit.core import gen_jit_spec
+        from flashinfer.jit.core import MissingJITCacheError, gen_jit_spec
     except ImportError:
         return None
 
@@ -54,7 +54,10 @@ def _module(arch: str) -> Any:
         extra_cuda_cflags=[_GENCODE[arch]],
         use_fast_math=False,
     )
-    return spec.build_and_load()
+    try:
+        return spec.build_and_load()
+    except MissingJITCacheError:
+        return None
 
 
 def _readable(x: torch.Tensor) -> torch.Tensor:
