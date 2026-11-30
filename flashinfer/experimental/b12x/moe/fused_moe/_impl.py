@@ -9853,6 +9853,7 @@ def build_tp_moe_fp4_binding(
     route_expert_map: torch.Tensor | None = None,
     output_expert_map: torch.Tensor | None = None,
     deterministic_output: bool | None = None,
+    _plan_tokens: int | None = None,
 ) -> TPMoEFP4Binding:
     workspace = scratch
     if not isinstance(experts, B12XFP4ExpertWeights):
@@ -9914,7 +9915,9 @@ def build_tp_moe_fp4_binding(
         )
     requested_deterministic_output = bool(deterministic_output)
     plan = plan_tp_moe_execution(
-        num_tokens=m,
+        # ``_plan_tokens`` sizes the plan and pooled workspace for a prepared
+        # capacity above the live token count (compact launchers).
+        num_tokens=m if _plan_tokens is None else max(m, int(_plan_tokens)),
         num_topk=num_topk,
         device=a.device,
         weight_plan=experts.plan,
@@ -14532,12 +14535,18 @@ def b12x_sparse_moe_fp4(
     deterministic_output: bool | None = None,
     unit_scale_contract: bool = False,
     compact_launches: object | None = None,
+    fast_math: bool | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, B12XTopKRouting]:
     """Execute a fully bound ``gate -> top-k -> routed experts`` block.
 
-    ``unit_scale_contract`` and ``compact_launches`` carry the prepared plan's
-    numerical contract and retained compact launchers to the inner expert
-    binding, as the dense prepared bind does. Direct callers leave them unset.
+    ``unit_scale_contract``, ``compact_launches`` and ``fast_math`` carry the
+    prepared plan's numerical contract and retained compact launchers to the
+    inner expert binding, as the dense prepared bind does. ``fast_math``
+    overrides the binding's value when set. Direct callers leave them unset.
+
+    ``routed_scaling_factor`` scales gate-derived routing weights inside the
+    top-k route kernel. Caller-supplied ``routing`` weights are not scaled by
+    the kernel, so the factor is applied to their output instead.
     """
     if not isinstance(binding, TPMoESparseFP4Binding):
         raise TypeError("binding must be a TPMoESparseFP4Binding")
@@ -14565,7 +14574,8 @@ def b12x_sparse_moe_fp4(
     output = binding.output
     return_routing = binding.return_routing
     input_scales_static = binding.input_scales_static
-    fast_math = binding.fast_math
+    if fast_math is None:
+        fast_math = binding.fast_math
     quant_mode = binding.quant_mode
     swiglu_limit = binding.swiglu_limit
     swiglu_alpha = binding.swiglu_alpha
@@ -14617,6 +14627,13 @@ def b12x_sparse_moe_fp4(
 
     _validate_sparse_routing(hidden_states, selected)
 
+    plan_kwargs = {}
+    compact_tokens = getattr(compact_launches, "max_tokens", 0)
+    if compact_tokens:
+        # The compact kernels bake the scratch layout of their compiled token
+        # capacity; plan and size the workspace for that capacity, as the dense
+        # prepared bind does, instead of for this call's live token count.
+        plan_kwargs["_plan_tokens"] = compact_tokens
     moe_binding = build_tp_moe_fp4_binding(
         scratch=workspace,
         a=hidden_states,
@@ -14635,11 +14652,12 @@ def b12x_sparse_moe_fp4(
         decode_config=config,
         deterministic_output=deterministic_output,
         unit_scale_contract=unit_scale_contract,
+        **plan_kwargs,
     )
     if compact_launches is not None:
         moe_binding = replace(moe_binding, compact_launches=compact_launches)
     routed_output = b12x_moe_fp4(binding=moe_binding)
-    if routed_scaling_factor != 1.0:
+    if routing is not None and routed_scaling_factor != 1.0:
         routed_output.mul_(routed_scaling_factor)
     if return_routing:
         return routed_output, selected

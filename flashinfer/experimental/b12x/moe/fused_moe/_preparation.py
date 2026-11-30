@@ -701,6 +701,9 @@ class _CompactLaunches:
     topk_sum: object
     # The kernels read inline MXFP4-CSF scale storage (mxfp4_csf_inline).
     csf_inline: bool = False
+    # Token capacity the kernels and quantizer were compiled for; their scratch
+    # layout is only valid for a plan sized for exactly this many tokens.
+    max_tokens: int = 0
 
 
 def _compact_launches(plan, caps):
@@ -754,7 +757,7 @@ def _compact_launches(plan, caps):
     }
     topk_sum = compile_w4a16_topk_sum(m=m, topk=plan.num_topk, hidden_size=plan.k)
     return attach_programs(
-        _CompactLaunches(MappingProxyType(kernels), quantize, topk_sum, csf_inline),
+        _CompactLaunches(MappingProxyType(kernels), quantize, topk_sum, csf_inline, m),
         tuple(kernels.values()),
         quantize,
         topk_sum,
@@ -1102,6 +1105,9 @@ class _FusedMoeState:
             raise ValueError("decode_config differs from the prepared plan's config")
         from ._impl import b12x_sparse_moe_fp4
 
+        fast_math = self.scratch.caps.w4a16_fast_math
+        if binding.fast_math is not None and bool(binding.fast_math) != fast_math:
+            raise ValueError("fast_math differs from the prepared numerical contract")
         if binding.routing is None:
             route = type(
                 "_Route",
@@ -1123,6 +1129,7 @@ class _FusedMoeState:
             deterministic_output=self.scratch.caps.deterministic_output,
             unit_scale_contract=_quant_mode(self.experts, self.config) == "w4a16",
             compact_launches=self.compact_launches,
+            fast_math=fast_math,
         )
 
 

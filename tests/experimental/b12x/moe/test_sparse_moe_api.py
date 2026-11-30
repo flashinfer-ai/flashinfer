@@ -621,6 +621,45 @@ def test_sparse_moe_fp4_scales_output_in_place() -> None:
     torch.testing.assert_close(actual, torch.full_like(hidden_states, 0.5))
 
 
+def test_sparse_moe_fp4_does_not_rescale_gate_derived_routing() -> None:
+    """The route kernel already applies routed_scaling_factor to its weights."""
+    hidden_states = torch.randn(2, 4)
+    experts = _make_experts(hidden_size=4)
+    routed = B12XTopKRouting(
+        topk_weights=torch.ones(2, 2, dtype=torch.float32),
+        topk_ids=torch.zeros(2, 2, dtype=torch.int32),
+    )
+    route_factors: list[float] = []
+
+    def fake_route_binding(**kwargs):
+        route_factors.append(kwargs["routed_scaling_factor"])
+        return object()
+
+    def fake_build(**kwargs):
+        return _make_fp4_binding_from_kwargs(**kwargs)
+
+    def fake_run(*, binding):
+        return torch.full_like(binding.a, 2.0)
+
+    binding = _make_sparse_binding(
+        hidden_states,
+        experts,
+        top_k=2,
+        router_logits=torch.randn(2, 3),
+        routed_scaling_factor=0.25,
+    )
+    with (
+        patch.object(tp_moe, "build_tp_moe_route_binding", fake_route_binding),
+        patch.object(tp_moe, "b12x_route_experts_fast", lambda **kw: routed),
+        patch.object(tp_moe, "build_tp_moe_fp4_binding", fake_build),
+        patch.object(tp_moe, "b12x_moe_fp4", fake_run),
+    ):
+        actual = b12x_sparse_moe_fp4(binding=binding)
+
+    assert route_factors == [0.25]
+    torch.testing.assert_close(actual, torch.full_like(hidden_states, 2.0))
+
+
 def test_sparse_moe_fp4_requires_topk_or_routing() -> None:
     hidden_states = torch.randn(2, 4)
     experts = _make_experts(hidden_size=4)
@@ -833,6 +872,7 @@ def _make_prepared_state(
     sentinel: object,
     deterministic_output: bool = False,
     compact_launches: object = None,
+    fast_math: bool = True,
 ):
     from types import SimpleNamespace
 
@@ -843,7 +883,9 @@ def _make_prepared_state(
     return _FusedMoeState(
         experts=object(),
         scratch=SimpleNamespace(
-            caps=SimpleNamespace(deterministic_output=deterministic_output)
+            caps=SimpleNamespace(
+                deterministic_output=deterministic_output, w4a16_fast_math=fast_math
+            )
         ),
         config=config,
         route_query=object(),
@@ -967,6 +1009,96 @@ def test_sparse_moe_fp4_attaches_compact_launches_and_unit_scale_contract() -> N
     assert seen[1].compact_launches is None
 
 
+def test_prepared_run_sparse_checks_fast_math_contract(monkeypatch) -> None:
+    from b12x.moe.fused_moe import _preparation
+
+    monkeypatch.setattr(_preparation, "_quant_mode", lambda experts, config: "nvfp4")
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        tp_moe, "b12x_sparse_moe_fp4", lambda **kw: calls.append(kw) or "result"
+    )
+    state = _make_prepared_state(_make_decode_config(), object(), fast_math=False)
+    routing = B12XTopKRouting(
+        topk_weights=torch.ones(2, 1, dtype=torch.float32),
+        topk_ids=torch.zeros(2, 1, dtype=torch.int64),
+    )
+
+    def bind(fast_math):
+        return _make_sparse_binding(
+            torch.randn(2, 4),
+            _make_experts(hidden_size=4),
+            routing=routing,
+            decode_config=None,
+            fast_math=fast_math,
+        )
+
+    with pytest.raises(ValueError, match="fast_math differs"):
+        state.run_sparse(bind(True))
+    assert calls == []
+
+    assert state.run_sparse(bind(False)) == "result"
+    assert state.run_sparse(bind(None)) == "result"
+    assert [call["fast_math"] for call in calls] == [False, False]
+
+
+def test_sparse_moe_fp4_prepared_fast_math_overrides_binding() -> None:
+    captured: list[dict] = []
+
+    def fake_build(**kwargs):
+        captured.append(kwargs)
+        return _make_fp4_binding_from_kwargs(**kwargs)
+
+    experts = _make_experts(hidden_size=4)
+    routing = B12XTopKRouting(
+        topk_weights=torch.ones(2, 1), topk_ids=torch.zeros(2, 1).long()
+    )
+    omitted = _make_sparse_binding(torch.randn(2, 4), experts, routing=routing)
+    with (
+        patch.object(tp_moe, "build_tp_moe_fp4_binding", fake_build),
+        patch.object(tp_moe, "b12x_moe_fp4", lambda *, binding: torch.zeros(2, 4)),
+    ):
+        b12x_sparse_moe_fp4(binding=omitted, decode_config=_make_decode_config())
+        b12x_sparse_moe_fp4(
+            binding=omitted, decode_config=_make_decode_config(), fast_math=False
+        )
+
+    assert captured[0]["fast_math"] is None
+    assert captured[1]["fast_math"] is False
+
+
+def test_sparse_moe_fp4_plans_compact_launches_at_compiled_capacity() -> None:
+    from types import SimpleNamespace
+
+    captured: list[dict] = []
+
+    def fake_build(**kwargs):
+        captured.append(kwargs)
+        return _make_fp4_binding_from_kwargs(**kwargs)
+
+    binding = _make_sparse_binding(
+        torch.randn(2, 4),
+        _make_experts(hidden_size=4),
+        routing=B12XTopKRouting(
+            topk_weights=torch.ones(2, 1), topk_ids=torch.zeros(2, 1).long()
+        ),
+    )
+    with (
+        patch.object(tp_moe, "build_tp_moe_fp4_binding", fake_build),
+        patch.object(tp_moe, "b12x_moe_fp4", lambda *, binding: torch.zeros(2, 4)),
+    ):
+        for compact in (SimpleNamespace(max_tokens=8), SimpleNamespace(max_tokens=2)):
+            b12x_sparse_moe_fp4(
+                binding=binding,
+                decode_config=_make_decode_config(),
+                compact_launches=compact,
+            )
+        b12x_sparse_moe_fp4(binding=binding, decode_config=_make_decode_config())
+
+    assert captured[0]["_plan_tokens"] == 8
+    assert captured[1]["_plan_tokens"] == 2
+    assert "_plan_tokens" not in captured[2]
+
+
 def _dense_variant(root, tokens):
     """Select the planned variant exactly as the dense capacity bind does."""
     from b12x.moe.fused_moe._preparation import variant_for
@@ -994,9 +1126,9 @@ def _assert_prepared_sparse_matches_dense(
 
     Outputs must be bitwise equal, except for the token counts in
     ``close_counts``. For those counts the dense path runs the program of a
-    larger planned variant, while the sparse workspace pool plans a launch for
-    the exact token count. The recipe is the same, but the tile shape and so
-    the accumulation order can differ.
+    larger planned variant. For a plan without compact launchers, the sparse
+    workspace pool plans a launch for the exact token count. The recipe is the
+    same, but the tile shape and so the accumulation order can differ.
     """
     from b12x.moe import fused_moe as moe
     from b12x.preparation import PreparationSession, PreparedCall
@@ -1076,7 +1208,19 @@ def _random_routing(device, tokens, e, topk):
     return ids, torch.softmax(torch.randn(tokens, topk, device=device), -1)
 
 
-def test_prepared_sparse_run_matches_dense_run_for_compact_w4a8_plan() -> None:
+@pytest.mark.parametrize(
+    ("warmup", "token_counts"),
+    [
+        # Every run count is an exact planned variant.
+        ((1, 3, 8), (1, 3, 8)),
+        # Run counts 2 and 5 fall back to the 8-token variant: the sparse path
+        # must lay out its scratch for that variant's compiled capacity.
+        ((1, 8), (1, 2, 5, 8)),
+    ],
+)
+def test_prepared_sparse_run_matches_dense_run_for_compact_w4a8_plan(
+    warmup, token_counts
+) -> None:
     """A compact MXFP4 W4A8 micro plan runs sparse with its retained launchers.
 
     Bitwise equality is asserted: with 1-8 tokens the plan uses the compact
@@ -1089,7 +1233,6 @@ def test_prepared_sparse_run_matches_dense_run_for_compact_w4a8_plan() -> None:
     require_b12x()
     device = torch.device("cuda", torch.cuda.current_device())
     e, h, n, topk, max_tokens = 8, 512, 192, 2, 8
-    warmup = (1, 3, 8)
     r = lambda hi, *shape: torch.randint(  # noqa: E731
         0, hi, shape, dtype=torch.uint8, device=device
     )
@@ -1131,7 +1274,7 @@ def test_prepared_sparse_run_matches_dense_run_for_compact_w4a8_plan() -> None:
         ids,
         weights,
         warmup=warmup,
-        token_counts=warmup,
+        token_counts=token_counts,
         device=device,
         input_scales_static=True,
     )
