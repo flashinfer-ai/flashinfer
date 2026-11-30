@@ -161,7 +161,7 @@ them). Scales:
 from __future__ import annotations
 
 import math
-from typing import Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import torch
 
@@ -1060,7 +1060,7 @@ class BatchInvariantAttention:
                 )
             return
         # the bf16 class's plan reaches the engine with the bf16 class's arguments; a low-bit class adds its cache format
-        fmt_kw = {} if kv_fmt == "bf16" else dict(kv_fmt=kv_fmt)
+        fmt_kw: Dict[str, Any] = {} if kv_fmt == "bf16" else {"kv_fmt": kv_fmt}
         try:
             planned = engine.plan_attention(
                 qo_host,
@@ -1257,6 +1257,7 @@ class BatchInvariantAttention:
 
             # the kernel is the first plan's; the unit kind is this plan's
             config = replace(self._fixed.config, split_policy=config.split_policy)
+        fmt_kw: Dict[str, Any] = {} if kv_fmt == "bf16" else {"kv_fmt": kv_fmt}
         planned = engine.plan_attention(
             qo_host,
             kv_indptr_host,
@@ -1271,7 +1272,7 @@ class BatchInvariantAttention:
             fixed=self._fixed,
             non_blocking=non_blocking,
             has_sinks=self._has_sinks if has_sinks is None else bool(has_sinks),
-            **({} if kv_fmt == "bf16" else dict(kv_fmt=kv_fmt)),
+            **fmt_kw,
         )
         # the captured kernels read the page table from the wrapper's buffers: refreshed here unless the caller's tensors are
         # those buffers
