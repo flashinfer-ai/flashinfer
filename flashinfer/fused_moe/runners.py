@@ -5870,7 +5870,9 @@ class FireflyNvfp4Runner(MoERunner):
     ) -> List[torch.Tensor]:
         """Inputs: hidden_states_q, hidden_states_scale, per_token_scale (None
         for per-tensor activations), topk_ids, topk_weights, the six view
-        tensors (w1, w1_sf, w1_gs, w2, w2_sf, w2_gs) and the BF16 output
+        tensors (w1, w1_sf, w1_gs, w2, w2_sf, w2_gs), the view's split copies
+        (w1d, w1d_sf, w2d, w2d_sf; None without, see
+        ``FireflyNvfp4Config.prepare_weights(localize=)``) and the BF16 output
         buffer."""
         self._require_built()
         self._validate_pack_contract(act)
@@ -5918,6 +5920,10 @@ class FireflyNvfp4Runner(MoERunner):
             v["w2"],
             v["w2_sf"],
             v["w2_gs"],
+            v.get("w1d"),
+            v.get("w1d_sf"),
+            v.get("w2d"),
+            v.get("w2d_sf"),
             out,
         ]
 

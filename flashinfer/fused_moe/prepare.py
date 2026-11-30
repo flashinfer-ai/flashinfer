@@ -2501,9 +2501,9 @@ def _cute_dsl_gated_weight_group_size(
     if not swap_ab:
         return 64
     arch = get_compute_capability(torch.device(device))
-    if arch in ((10, 0), (10, 3)):
+    if arch in ((10, 0), (10, 3), (10, 7)):
         return 16
-    raise ValueError("CuTe DSL MoE swap_ab=True requires SM100 or SM103")
+    raise ValueError("CuTe DSL MoE swap_ab=True requires SM100, SM103 or SM107")
 
 
 def _interleave_linear_and_gate(
