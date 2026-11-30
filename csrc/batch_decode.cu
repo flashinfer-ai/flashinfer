@@ -138,6 +138,15 @@ void BatchDecodeWithPagedKVCacheRun(TensorView float_workspace_buffer,
   CHECK_INPUT_TYPE(paged_kv_indices, dl_int32);
   CHECK_INPUT_TYPE(paged_kv_last_page_len, dl_int32);
 
+  check_last_dim_contiguous(q, "q");
+  check_last_dim_contiguous(paged_k_cache, "paged_k_cache");
+  check_last_dim_contiguous(paged_v_cache, "paged_v_cache");
+  check_last_dim_contiguous(o, "o");
+  check_16b_alignment(q, "q");
+  check_16b_alignment(paged_k_cache, "paged_k_cache");
+  check_16b_alignment(paged_v_cache, "paged_v_cache");
+  check_16b_alignment(o, "o");
+
   DecodePlanInfo plan_info;
   plan_info.FromVector(std::vector<int64_t>(plan_info_vec.begin(), plan_info_vec.end()));
   QKVLayout kv_layout = static_cast<QKVLayout>(kv_layout_code);

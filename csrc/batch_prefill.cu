@@ -118,6 +118,15 @@ void BatchPrefillWithRaggedKVCacheRun(TensorView float_workspace_buffer,
   plan_info.FromVector(std::vector<int64_t>(plan_info_vec.begin(), plan_info_vec.end()));
   QKVLayout kv_layout = static_cast<QKVLayout>(layout);
 
+  check_last_dim_contiguous(q, "q");
+  check_last_dim_contiguous(k, "k");
+  check_last_dim_contiguous(v, "v");
+  check_last_dim_contiguous(o, "o");
+  check_16b_alignment(q, "q");
+  check_16b_alignment(k, "k");
+  check_16b_alignment(v, "v");
+  check_16b_alignment(o, "o");
+
   int64_t num_qo_heads = q.size(1);
   int64_t head_dim_qk = q.size(2);
   int64_t num_kv_heads = (kv_layout == QKVLayout::kNHD) ? k.size(1) : k.size(0);

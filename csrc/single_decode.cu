@@ -37,6 +37,11 @@ void single_decode_with_kv_cache(TensorView q, TensorView k, TensorView v, Tenso
   CHECK_INPUT(k);
   CHECK_INPUT(v);
   CHECK_INPUT(tmp);
+  check_last_dim_contiguous(o, "o");
+  check_16b_alignment(q, "q");
+  check_16b_alignment(k, "k");
+  check_16b_alignment(v, "v");
+  check_16b_alignment(o, "o");
   CHECK_DEVICE(k, q);
   CHECK_DEVICE(v, q);
   CHECK_DEVICE(tmp, q);
