@@ -44,7 +44,7 @@ def _writer_scale_layout(logical):
 def test_compact_context_graph(monkeypatch):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
         pytest.skip("requires SM103a compact context")
-    from flashinfer.experimental import mixed_kv_fmha as kernel
+    from flashinfer.attention.kernels import mixed_kv_fmha as kernel
 
     torch.manual_seed(43)
     dev, fp8 = "cuda", torch.float8_e4m3fn
@@ -86,7 +86,7 @@ def test_compact_context_graph(monkeypatch):
 def test_compact_context_batch_sizes_reuse_kernel(monkeypatch):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
         pytest.skip("requires SM103a compact context")
-    from flashinfer.experimental import mixed_kv_fmha as kernel
+    from flashinfer.attention.kernels import mixed_kv_fmha as kernel
 
     dev, fp8 = "cuda", torch.float8_e4m3fn
     q = torch.zeros((128, 8, 128), device=dev, dtype=fp8)
@@ -189,7 +189,7 @@ def test_scale_addresses_match_writer_tiles(dim):
 def test_ragged_reducer_reuses_code_across_live_batch_sizes():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
         pytest.skip("requires SM103")
-    from flashinfer.experimental.mixed_kv_bulk_decode import _finish_ragged
+    from flashinfer.attention.kernels.mixed_kv_bulk_decode import _finish_ragged
 
     kernels = []
     for b in (65, 97, 128, 255, 512, 767):
@@ -395,7 +395,7 @@ def test_short_decode_graph(layout, width, batch, hk):
     lengths, offsets = states[0]
     q = torch.randn((offsets[-1], 8 if hk == 1 else 4 * hk, 128), device=dev).to(fp8)
     if torch.cuda.get_device_capability() == (10, 3):
-        from flashinfer.experimental.mixed_kv_bulk_decode import supported
+        from flashinfer.attention.kernels.mixed_kv_bulk_decode import supported
 
         assert supported(q, k, v, sf, table) == (
             (hk == 1 and 32 < width <= (4200 if batch <= 32 else 168))
