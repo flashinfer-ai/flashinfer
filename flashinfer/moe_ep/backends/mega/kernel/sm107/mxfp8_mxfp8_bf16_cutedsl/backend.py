@@ -20,7 +20,11 @@ from ......core.validation.common import (
     validate_mega_fleet_params,
 )
 from ......weights import MoEWeightPack
-from ..validation import validate_routing_values, validate_unit_scalars
+from ..validation import (
+    validate_eplb_staging,
+    validate_routing_values,
+    validate_unit_scalars,
+)
 from ..shared_expert import (
     bind_shared_weights,
     prepare_shared_weights,
@@ -40,7 +44,7 @@ if TYPE_CHECKING:
     from ..mxfp4_mxfp4_bf16_cutedsl.config import (
         Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
     )
-    from ......tensors import MoEEpTensors
+    from ......tensors import EplbRouting, MoEEpTensors
     from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.block_scaled import (
         Sm107BlockScaledSymmBuffer,
     )
@@ -355,10 +359,37 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
             scales=t.scales,
         )
 
-    def stage_inputs(
-        self, t: "MoEEpTensors", workspace: Any, *, quantize_input: bool
+    def validate_eplb_routing(
+        self,
+        t: MoEEpTensors,
+        fleet_params: FleetParams,
+        eplb_routing: EplbRouting,
+        *,
+        quantize_input: bool,
     ) -> None:
-        """Stage validated MXFP8 activations and routes, masking unused rows.
+        validate_eplb_staging(self._kernel_config, t, fleet_params, eplb_routing)
+
+    def stage_inputs_with_eplb(
+        self,
+        t: MoEEpTensors,
+        workspace: Any,
+        eplb_routing: EplbRouting,
+        *,
+        quantize_input: bool,
+    ) -> None:
+        self.stage_inputs(
+            t, workspace, quantize_input=quantize_input, eplb_routing=eplb_routing
+        )
+
+    def stage_inputs(
+        self,
+        t: "MoEEpTensors",
+        workspace: Any,
+        *,
+        quantize_input: bool,
+        eplb_routing: EplbRouting | None = None,
+    ) -> None:
+        """Stage validated MX activations and routes, masking unused rows.
 
         BF16 inputs may fuse validation with quantization; prequantized inputs
         are validated before copying their payload and logical scale columns.
@@ -378,11 +409,8 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
                 kind=self._kernel_config.kind,
                 num_experts=workspace.config.num_total_experts,
                 workspace=workspace,
-                **(
-                    {"batch_invariant": True}
-                    if getattr(self._kernel_config, "batch_invariant", False)
-                    else {}
-                ),
+                eplb_routing=eplb_routing,
+                batch_invariant=self._kernel_config.batch_invariant,
             )
             workspace.note_staged_tokens(staged)
             return
@@ -413,6 +441,7 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
                 workspace.topk_idx,
                 workspace.topk_weights,
                 workspace=workspace,
+                eplb_routing=eplb_routing,
             )
         if num_tokens < capacity:
             workspace.topk_idx[num_tokens:capacity].fill_(-1)

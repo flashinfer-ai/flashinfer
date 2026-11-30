@@ -165,6 +165,9 @@ helper they use. FlashInfer runs `p2p_direct` and `p2p_split` only.
 
 These are preserved when applying upstream kernel changes:
 
+- `sm120_mma.py`: both the scalar-scale and the packed-scale MMA issue paths
+  mark the warp-collective `mma.sync` as side-effecting (#9651), so every
+  lane issues it even when only some lanes consume the accumulator.
 - Vendored import paths (`src/token_comm.py` imports
   `moe_sm120_mxfp4mxfp8_split.moe_utils`) and release-prepared comments.
 - `runtime/green_context.py` injects the native Green Context graph as a
