@@ -2675,9 +2675,29 @@ tvm::ffi::Bytes V6HybridLaunch(tvm::ffi::Bytes offsets, int64_t width, int64_t n
   Chooser wch(P, bt, true);
   Map<i64, Vec<Decision>> memo;
   Cands wcs = MakeCands(P, bt, wch, &memo);
+  i64 decode = h[0] + static_cast<i64>(ones.size()) * num_heads * h[1] / 1000;
+  // the call's words after the prefill launch's: the one-token sequences, then their tokens
+  auto with_ones = [&]() {
+    words[5] = static_cast<int32_t>(ones.size());
+    for (i64 s : ones) words.push_back(static_cast<int32_t>(s));
+    for (i64 s : ones) words.push_back(static_cast<int32_t>(cu[s]));
+    return Words(words);
+  };
+  // A batch of one-token sequences alone takes the prefill-rows launch alone whenever the margin
+  // holds for the whole batch's pick (``take`` below).  The pick costs no less than the least of
+  // the candidates' bounds, so when that bound already passes, the pick and its plan are not
+  // built: for 1280 sequences of 80 heads that plan is a 3.2 MB row table, filled and dropped on
+  // every call, whose stores took 0.3 to 0.5 ms more in some processes than in others.
+  if (keep.empty() && h[2] <= 100 && !wcs.cands.empty()) {
+    i64 least = wcs.bound(wcs.cands[0]);
+    for (const auto& c : wcs.cands) least = std::min(least, wcs.bound(c));
+    if (FloorDiv((100 - h[2]) * least, 100) >= decode) {
+      words[0] = -1;  // no prefill launch, as ``take`` without ``have_alone``
+      return with_ones();
+    }
+  }
   PickPrep pick;
   Choice whole = ChooseIn(wch, wcs, &pick);
-  i64 decode = h[0] + static_cast<i64>(ones.size()) * num_heads * h[1] / 1000;
   // the most the other sequences' launch may take: the margin, and with a prefill launch the
   // hybrid's host time, below the pick
   i64 most = FloorDiv((100 - h[2]) * whole.cost, 100) - decode;
@@ -2730,10 +2750,7 @@ tvm::ffi::Bytes V6HybridLaunch(tvm::ffi::Bytes offsets, int64_t width, int64_t n
     } else {
       words[0] = -1;  // no prefill launch: split 0, grid 0, no rows, no words
     }
-    words[5] = static_cast<int32_t>(ones.size());
-    for (i64 s : ones) words.push_back(static_cast<int32_t>(s));
-    for (i64 s : ones) words.push_back(static_cast<int32_t>(cu[s]));
-    return Words(words);
+    return with_ones();
   }
   whole.record_cuts = RecordCuts(wch, whole.cand, whole.plan);
   if (route.searched() && whole.cand != nullptr && whole.plan.split)
