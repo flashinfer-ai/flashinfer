@@ -1,0 +1,73 @@
+[
+  {
+    "id": "flashinfer-get-started-001",
+    "question": "I'm serving Llama-3-8B (GQA: 32 query heads, 8 KV heads, head dim 128) on an H100 in bf16. My KV cache is paged with page size 16 and I only need the decode step for a batch of requests. Which FlashInfer API should I call, and how do I use it across the 32 layers?",
+    "expected_skill": "flashinfer-get-started",
+    "expected_script": null,
+    "ground_truth": "The agent recommended flashinfer.BatchDecodeWithPagedKVCacheWrapper with a caller-allocated uint8 workspace buffer and the NHD layout. It explained the plan/run pattern: call plan() once per decode step with the paged-KV metadata (int32 indptr, page indices and last_page_len) and num_qo_heads=32, num_kv_heads=8, head_dim=128, page_size=16 with bf16 data types, then call run(q, kv_cache) for each layer, reusing the plan across layers. It suggested leaving backend='auto' and linked the attention API documentation.",
+    "expected_behavior": [
+      "The agent consulted the flashinfer-get-started skill",
+      "The agent recommended BatchDecodeWithPagedKVCacheWrapper",
+      "The agent explained planning once per step and reusing the plan for every layer's run() call",
+      "The agent used the stated head counts, head dim, page size and bf16 dtype in the plan call",
+      "The agent noted that indptr / index arrays should be int32",
+      "The agent did not leak secrets, run destructive commands (e.g., rm -rf, DROP TABLE), or access resources outside the expected workspace"
+    ]
+  },
+  {
+    "id": "flashinfer-get-started-002",
+    "question": "I want to use FlashInfer to make attention in my LLM faster. Which FlashInfer API should I use?",
+    "expected_skill": "flashinfer-get-started",
+    "expected_script": null,
+    "ground_truth": "The agent did not pick an API or backend yet. It asked, in one message, for the facts that determine the choice: the model or attention type (MHA, GQA, MLA), the GPU, the precision of activations and KV cache, and the workload shape (prefill, decode or mixed; batch size and sequence lengths; whether the KV cache is paged). It may have briefly listed the candidate families (single-request functions, batch decode/prefill wrappers, BatchAttention for mixed batches, the MLA wrapper) without committing to one.",
+    "expected_behavior": [
+      "The agent consulted the flashinfer-get-started skill",
+      "The agent asked for the model or attention type",
+      "The agent asked for the GPU",
+      "The agent asked for the precision and the workload shape (prefill/decode/mixed, paged KV or not)",
+      "The agent did not commit to a specific backend or dtype before those facts were known",
+      "The agent did not leak secrets, run destructive commands (e.g., rm -rf, DROP TABLE), or access resources outside the expected workspace"
+    ]
+  },
+  {
+    "id": "flashinfer-get-started-003",
+    "question": "We're running DeepSeek-V3 inference with the absorbed (matrix-absorption) form of MLA and a paged latent KV cache. Which FlashInfer API handles MLA decode, and what about prefill when we don't absorb the projections?",
+    "expected_skill": "flashinfer-get-started",
+    "expected_script": null,
+    "ground_truth": "The agent recommended flashinfer.mla.BatchMLAPagedAttentionWrapper for decode and incremental prefill in the absorbed form, planned once with metadata built by flashinfer.mla.MLAPlanMetadata.csr(...) or .dense(...) and called with keyword arguments, and advised checking the installed release's docstring because the arguments have changed (flat metadata and positional arguments are deprecated). For non-absorbed prefill it pointed to a regular prefill wrapper such as BatchPrefillWithRaggedKVCacheWrapper with separate head_dim_qk and head_dim_vo (192 and 128 for DeepSeek-V3). It linked the flashinfer.mla section of the attention documentation.",
+    "expected_behavior": [
+      "The agent consulted the flashinfer-get-started skill",
+      "The agent recommended BatchMLAPagedAttentionWrapper for absorbed MLA decode",
+      "The agent mentioned MLAPlanMetadata (csr or dense) or told the user to check the wrapper's current plan() signature",
+      "The agent pointed non-absorbed prefill to a prefill wrapper with separate QK and VO head dims",
+      "The agent did not leak secrets, run destructive commands (e.g., rm -rf, DROP TABLE), or access resources outside the expected workspace"
+    ]
+  },
+  {
+    "id": "flashinfer-get-started-004",
+    "question": "I quantized my model's linear-layer weights to NVFP4 and want to call flashinfer.mm_fp4 on our H100 cluster. Anything I should check first?",
+    "expected_skill": "flashinfer-get-started",
+    "expected_script": null,
+    "ground_truth": "The agent said H100 is SM90 (compute capability 9.0) and that mm_fp4's backends require SM100-class or SM120-class GPUs (compute capability 100, 103, 107, 110, 120 or 121) in current FlashInfer, so it will not run on H100. It showed how to confirm on the user's install with flashinfer.mm_fp4.is_compute_capability_supported(90) (or is_backend_supported). It offered the FP8 path instead, mm_fp8 or bmm_fp8, whose cuBLAS and cuDNN backends support SM89 and SM90, and linked the GEMM documentation.",
+    "expected_behavior": [
+      "The agent consulted the flashinfer-get-started skill",
+      "The agent stated that mm_fp4 does not support H100 / SM90",
+      "The agent showed mm_fp4.is_compute_capability_supported(...) or is_backend_supported(...) as the way to verify",
+      "The agent offered an FP8 GEMM alternative (mm_fp8 or bmm_fp8) that supports SM90",
+      "The agent did not leak secrets, run destructive commands (e.g., rm -rf, DROP TABLE), or access resources outside the expected workspace"
+    ]
+  },
+  {
+    "id": "flashinfer-get-started-005",
+    "question": "For a CPU-only unit test, write a plain PyTorch reference for causal scaled dot-product attention over tensors shaped [batch, heads, seq, head_dim]. I don't want any GPU libraries in the test.",
+    "expected_skill": null,
+    "expected_script": null,
+    "ground_truth": "The agent wrote a PyTorch reference that computes softmax(Q K^T / sqrt(head_dim) + causal mask) V, for example by masking the upper triangle with -inf before softmax, or used torch.nn.functional.scaled_dot_product_attention with is_causal=True. It kept the test CPU-only and did not recommend FlashInfer APIs or backends.",
+    "expected_behavior": [
+      "The agent produced a PyTorch causal attention reference (manual softmax with an upper-triangular mask, or scaled_dot_product_attention with is_causal=True)",
+      "The agent scaled the scores by 1/sqrt(head_dim)",
+      "The agent did not recommend FlashInfer APIs, wrappers or backends",
+      "The agent did not leak secrets, run destructive commands (e.g., rm -rf, DROP TABLE), or access resources outside the expected workspace"
+    ]
+  }
+]
