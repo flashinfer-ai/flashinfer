@@ -187,6 +187,7 @@ def test_tuner_incumbent_entry(tmp_path):
     assert t.incumbent_entry(path, [1, 2, 3, 4], "ep8_2numa", (156, 8, 8), 300) is None
 
 
+@needs_tools
 def test_tuner_passes_the_contract_explicitly(tmp_path):
     """The runner defaults to owner_bf16; ordinary_topk trials must say so."""
     import argparse

@@ -327,9 +327,16 @@ def test_numerical_contract_validation():
         Sm120_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
             2048, 6, numerical_contract="unknown"
         )
+    # The default contract permits rank-local combine; ordinary_topk forbids it.
+    Sm120_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
+        2048, 6, knobs={"rank_local_combine": True}
+    )
     with pytest.raises(ValueError, match="owner_bf16"):
         Sm120_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
-            2048, 6, knobs={"rank_local_combine": True}
+            2048,
+            6,
+            knobs={"rank_local_combine": True},
+            numerical_contract="ordinary_topk",
         )
 
 

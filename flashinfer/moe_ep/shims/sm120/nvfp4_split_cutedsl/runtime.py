@@ -675,6 +675,10 @@ class MegaMoESm120Nvfp4Frontend:
         self.workspace._execution_plans[bucket] = plan
         return plan
 
+    def _xnuma_owner_combine_on(self) -> bool:
+        modes = self.workspace._xnuma_modes.get(self.compile_bucket)
+        return bool(modes and modes[2])
+
     def _create_xnuma(self, bundle, combine_output):
         from types import SimpleNamespace
 
@@ -973,10 +977,7 @@ class MegaMoESm120Nvfp4Frontend:
                 num_experts_per_rank=self.config.local_experts,
                 stream=root_cuda,
             )
-        elif (
-            execution.xnuma is not None
-            and self.workspace._xnuma_modes.get(self.compile_bucket, (False, 0, False))[2]
-        ):
+        elif execution.xnuma is not None and self._xnuma_owner_combine_on():
             # p2p_split forwarder-side owner combine: the scatter (stream-ordered
             # before K3) wrote the cross-NUMA owners' BF16 partials; K3 forms the
             # same-NUMA owners' partials from their route rows with the same
@@ -1308,7 +1309,9 @@ def allocate_workspace(
         # One control-region placement for every p2p_split bucket: commit
         # words are cumulative signal-adds keyed by address.
         split_modes = _uniform_xnuma_modes(
-            {b: split_modes[b] for b in split_buckets}, shadow.num_cross, config.local_experts
+            {b: split_modes[b] for b in split_buckets},
+            shadow.num_cross,
+            config.local_experts,
         )
         region = XnumaLayout(
             fsplit=xnuma_fsplit,
