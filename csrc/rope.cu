@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <cstdint>
 #include <flashinfer/pos_enc.cuh>
 
 #include "tvm_ffi_utils.h"
@@ -21,11 +22,53 @@ using namespace flashinfer;
 
 using tvm::ffi::Tensor;
 
+namespace {
+
+// RoPE kernels perform 16-byte vectorized loads/stores per row, so every row they touch must
+// have a contiguous last dimension and start on a 16-byte boundary; otherwise the kernel either
+// reads/writes wrong elements or fails with a sticky cudaErrorMisalignedAddress.
+void check_rope_last_dim_contiguous(const TensorView& t, const char* op_name, const char* name) {
+  TVM_FFI_CHECK(t.ndim() > 0 && t.stride(t.ndim() - 1) == 1, ValueError)
+      << op_name << ": " << name << " must have contiguous last dimension (stride(-1) == 1), got "
+      << (t.ndim() > 0 ? t.stride(t.ndim() - 1) : 0);
+}
+
+void check_rope_rows_16b_aligned(const TensorView& t, const char* op_name, const char* name) {
+  if (t.numel() == 0) {
+    return;
+  }
+  const int64_t elem_size = get_element_size(t);
+  TVM_FFI_CHECK(reinterpret_cast<std::uintptr_t>(t.data_ptr()) % 16 == 0, ValueError)
+      << op_name << ": " << name << " must start on a 16-byte boundary";
+  for (int i = 0; i + 1 < t.ndim(); ++i) {
+    TVM_FFI_CHECK(t.size(i) <= 1 || (t.stride(i) * elem_size) % 16 == 0, ValueError)
+        << op_name << ": " << name << ".stride(" << i << ") is " << t.stride(i) * elem_size
+        << " bytes, which is not a multiple of 16";
+  }
+}
+
+void check_rope_qk_layout(const TensorView& q, const TensorView& k, const TensorView& q_rope,
+                          const TensorView& k_rope, const char* op_name) {
+  CHECK_CUDA(q);
+  CHECK_CUDA(k);
+  CHECK_CUDA(q_rope);
+  CHECK_CUDA(k_rope);
+  check_rope_last_dim_contiguous(q, op_name, "q");
+  check_rope_last_dim_contiguous(k, op_name, "k");
+  check_rope_last_dim_contiguous(q_rope, op_name, "q_rope");
+  check_rope_last_dim_contiguous(k_rope, op_name, "k_rope");
+  check_rope_rows_16b_aligned(q, op_name, "q");
+  check_rope_rows_16b_aligned(k, op_name, "k");
+  check_rope_rows_16b_aligned(q_rope, op_name, "q_rope");
+  check_rope_rows_16b_aligned(k_rope, op_name, "k_rope");
+}
+
+}  // namespace
+
 void apply_rope(TensorView q, TensorView k, TensorView q_rope, TensorView k_rope, TensorView indptr,
                 TensorView offsets, int64_t rotary_dim, bool interleave, double rope_scale,
                 double rope_theta) {
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(q);
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(k);
+  check_rope_qk_layout(q, k, q_rope, k_rope, "apply_rope");
   CHECK_INPUT(indptr);
   CHECK_INPUT(offsets);
 
@@ -73,8 +116,7 @@ void apply_rope(TensorView q, TensorView k, TensorView q_rope, TensorView k_rope
 void apply_rope_pos_ids(TensorView q, TensorView k, TensorView q_rope, TensorView k_rope,
                         TensorView pos_ids, int64_t rotary_dim, bool interleave, double rope_scale,
                         double rope_theta) {
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(q);
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(k);
+  check_rope_qk_layout(q, k, q_rope, k_rope, "apply_rope_pos_ids");
   CHECK_INPUT(pos_ids);
 
   CHECK_DEVICE(q, k);
@@ -117,8 +159,7 @@ void apply_rope_pos_ids(TensorView q, TensorView k, TensorView q_rope, TensorVie
 void apply_rope_pos_ids_cos_sin_cache(TensorView q, TensorView k, TensorView q_rope,
                                       TensorView k_rope, TensorView cos_sin_cache,
                                       TensorView pos_ids, bool interleave) {
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(q);
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(k);
+  check_rope_qk_layout(q, k, q_rope, k_rope, "apply_rope_pos_ids_cos_sin_cache");
   CHECK_INPUT(cos_sin_cache);
   CHECK_INPUT(pos_ids);
   CHECK_DEVICE(q, k);
@@ -169,8 +210,7 @@ void apply_llama31_rope(TensorView q, TensorView k, TensorView q_rope, TensorVie
                         TensorView indptr, TensorView offsets, int64_t rotary_dim, bool interleave,
                         double rope_scale, double rope_theta, double low_freq_factor,
                         double high_freq_factor, double old_context_length) {
-  CHECK_CUDA(q);  // not necessarily contiguous
-  CHECK_CUDA(k);  // not necessarily contiguous
+  check_rope_qk_layout(q, k, q_rope, k_rope, "apply_llama31_rope");
   CHECK_INPUT(indptr);
   CHECK_INPUT(offsets);
 
@@ -221,8 +261,7 @@ void apply_llama31_rope_pos_ids(TensorView q, TensorView k, TensorView q_rope, T
                                 TensorView pos_ids, int64_t rotary_dim, bool interleave,
                                 double rope_scale, double rope_theta, double low_freq_factor,
                                 double high_freq_factor, double old_context_length) {
-  CHECK_CUDA(q);  // not necessarily contiguous
-  CHECK_CUDA(k);  // not necessarily contiguous
+  check_rope_qk_layout(q, k, q_rope, k_rope, "apply_llama31_rope_pos_ids");
   CHECK_INPUT(pos_ids);
 
   CHECK_DEVICE(q, k);
@@ -282,6 +321,14 @@ void rope_quantize(TensorView q_rope_in, TensorView k_rope_in, TensorView q_nope
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(k_rope_out);
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(q_nope_out);
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(k_nope_out);
+  check_rope_rows_16b_aligned(q_rope_in, "rope_quantize", "q_rope_in");
+  check_rope_rows_16b_aligned(k_rope_in, "rope_quantize", "k_rope_in");
+  check_rope_rows_16b_aligned(q_nope_in, "rope_quantize", "q_nope_in");
+  check_rope_rows_16b_aligned(k_nope_in, "rope_quantize", "k_nope_in");
+  check_rope_rows_16b_aligned(q_rope_out, "rope_quantize", "q_rope_out");
+  check_rope_rows_16b_aligned(k_rope_out, "rope_quantize", "k_rope_out");
+  check_rope_rows_16b_aligned(q_nope_out, "rope_quantize", "q_nope_out");
+  check_rope_rows_16b_aligned(k_nope_out, "rope_quantize", "k_nope_out");
   CHECK_INPUT(cos_sin_cache);
   CHECK_INPUT(pos_ids);
 
