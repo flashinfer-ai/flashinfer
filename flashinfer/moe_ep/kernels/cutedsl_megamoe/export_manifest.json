@@ -166,7 +166,7 @@
     "pre_unification/comm/flag_batch.py": "7099aec312b680cafac1efb85efd173e5b8951e583012be4cf5faca11c323139",
     "pre_unification/comm/grid_sync.py": "da1dbaae5fea8b6a68258a191e610621b9e8b1755a289f214907c7c40410d3db",
     "pre_unification/comm/iket_compat.py": "b6075654716dd7732e6f1fec39ba8acd1340a5a73e943d955c77062e829b2016",
-    "pre_unification/comm/inputs_process.py": "44597ce03c8d1fdcb8eb67a4684387ad3dea9af641f7ffa511c1c7aad1c35de5",
+    "pre_unification/comm/inputs_process.py": "4413106d3c1dad2c22a985c10539b25a62ab8ab88da9abff4615ffe9461c46c6",
     "pre_unification/comm/lsa_peer_mapper.py": "01ec62751870f769647faec6726017a3e84f85335cbda7a51ddf40bc72406e7b",
     "pre_unification/comm/megamoe_config.py": "e95998cd1a6515d1223b1c6453a47c165aaef811d77c326e0004105e6486785f",
     "pre_unification/comm/nccl_gin_layout.py": "a740d397b22da39f38198136750ebb1f910b250096b0af94a664af577d1689c4",
