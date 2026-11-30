@@ -413,6 +413,8 @@ class FixedLaunch:
         unit_cap: Optional[int] = None,
         max_rows: Optional[int] = None,
         kv_indptr: Optional[torch.Tensor] = None,
+        *,
+        causal: bool,
     ):
         from .blocks.operands import om_scratch_blocks
         from .fixup import MAX_GRID_Y, THREADS, wide_vec
@@ -431,6 +433,8 @@ class FixedLaunch:
         # the packed query rows a plan may hold; a decode wrapper's requests without keys are null requests
         self.max_rows = self.batch * self.q_len_per_req if decode else int(max_rows)
         self.null_requests = decode
+        # the mask mode of the launch's kernels (the body, the fixup): one for the wrapper's lifetime, with no default here
+        self.causal = bool(causal)
         self.heads, self.D, self.page, self.config = (
             (int(Hq), int(Hkv)),
             D,
@@ -659,6 +663,7 @@ class _Planned:
         self.window_left: Optional[int] = None
         self.config: Optional[AttnConfig] = None
         self.page: Optional[int] = None
+        self.causal: bool = True  # the mask mode the table was built for (a class dimension; the kernels are compiled per mode)
         # the plan's kv_indptr (int32 on the device): the page-table offsets the descriptor table holds; the kernels run with it
         self.kv_indptr: Optional[torch.Tensor] = None
         self.fixup_groups = (
@@ -689,6 +694,8 @@ def plan_attention(
     device=None,
     sm_count: Optional[int] = None,
     ragged: bool = False,
+    *,
+    causal: bool = True,
     fixed: Optional[FixedLaunch] = None,
     non_blocking: bool = True,
     has_sinks: Optional[bool] = None,
@@ -696,11 +703,16 @@ def plan_attention(
 ) -> _Planned:
     """``sm_count`` (default: the device's) only steers the ``auto`` unit-kind choice (I10: a launch
     parameter, never a quantity that reaches the bits). ``ragged``: the K / V are packed along the token dimension (``kv_indptr``
-    holds token offsets, ``kv_last_page_len`` is ignored): planned as page size 1, run through the ragged producer.
+    holds token offsets, ``kv_last_page_len`` is ignored): planned as page size 1, run through the ragged producer. ``causal``: the
+    mask mode, a class dimension (``False``: every token sees its request's whole key range; no window).
     ``has_sinks``: declares whether every ``run_attention`` of this plan is given ``sinks`` (``True`` / ``False``: a run that
-    departs from it raises); ``None`` leaves the choice to each run.
+    departs from it raises); ``None`` leaves the choice to each run. The declaration is the same in both mask modes.
     ``fixed``: the plan is held to that launch's capacities and written into its tables (``FixedLaunch``; a request without keys
     gets no unit); ``workspace`` and ``sm_count`` are the launch's, and the plan runs with the launch's ``kv_indptr`` buffer."""
+    if not causal and window_left >= 0:
+        raise ValueError(
+            "window_left is not a parameter of the non-causal class (the whole key range is visible)"
+        )
     if fixed is not None:
         batch = qo_indptr.numel() - 1
         q_lens = np.diff(qo_indptr.cpu().numpy().astype(np.int64, copy=False))
@@ -713,6 +725,9 @@ def plan_attention(
                 or bool((q_lens == fixed.q_len_per_req).all())
             )
         ), "the fixed launch was built for another query geometry"
+        assert fixed.causal == bool(causal), (
+            "the fixed launch's kernels were chosen for the other mask mode"
+        )
         from dataclasses import replace
 
         # the unit kind and the fold placement are the planner's inputs and may differ from plan to plan; the kernel's are fixed
@@ -748,6 +763,7 @@ def plan_attention(
             null_requests=fixed.null_requests,
             previous=fixed.last_plan,
             kv_indptr=kv_host,
+            causal=causal,
         )
         fixed.last_plan = fixed_plan
         fixed.fill(fixed_plan, non_blocking)
@@ -770,6 +786,7 @@ def plan_attention(
         planned.config = config
         planned.page = int(page)
         planned.has_sinks = None if has_sinks is None else bool(has_sinks)
+        planned.causal = bool(causal)
         planned.kv_indptr = fixed.kv_indptr
         planned.workspace = workspace
         return planned
@@ -802,6 +819,7 @@ def plan_attention(
         grid=config.grid,
         grid_search=planner_grid_search(device),
         null_requests=null_requests,
+        causal=causal,
     )  # Swaps batches at D = 256 take the
     # D = 128 rules (TMEM merges)
     desc = torch.tensor(
@@ -863,6 +881,7 @@ def plan_attention(
     planned.window_left = int(window_left)
     planned.config = config
     planned.page = int(page)
+    planned.causal = bool(causal)
     planned.has_sinks = None if has_sinks is None else bool(has_sinks)
     planned.kv_indptr = kv_indptr.to(
         device=device, dtype=torch.int32, copy=True
@@ -916,6 +935,9 @@ def workspace_bytes(
     config: Optional[AttnConfig] = None,
     device=None,
     ragged: bool = False,
+    *,
+    causal: bool = True,
+    null_requests: bool = False,
 ) -> int:
     """The float workspace bytes ``plan_attention`` needs for this batch's split-KV partials (0 when the plan has no split
     group); the planner runs on the host, nothing is allocated."""
@@ -942,6 +964,8 @@ def workspace_bytes(
         small_swap=config.small == "swap" and D in SWAPS_DIMS,
         swap_max_rows=SWAPS_MAX_ROWS,
         grid_search=planner_grid_search(device),
+        causal=causal,
+        null_requests=null_requests,
     )
     return plan.ws_rows * ws_row(D) * 4
 
@@ -1146,6 +1170,10 @@ def run_attention(
     if planned.window_left is not None and int(window_left) != planned.window_left:
         raise ValueError(
             f"window_left {window_left} at run_attention over a plan built for window_left {planned.window_left}"
+        )
+    if not planned.causal and int(window_left) >= 0:
+        raise ValueError(
+            "window_left is not a parameter of the non-causal class (the whole key range is visible)"
         )
     mismatch = sinks_declaration_mismatch(planned.has_sinks, sinks)
     if mismatch is not None:
@@ -1363,6 +1391,9 @@ def _run_attention_validated(
     assert planned.fold_counters is not None and planned.scratch is not None, (
         "plan_attention must be called with the same (FMHA) config"
     )
+    causal = bool(
+        planned.causal
+    )  # the mask mode: a compile-time constant of every kernel (the causal bodies are untouched)
     # a fixed launch's kernels read their counts from the plan's table; the others take them as arguments and are handed
     # an int32 tensor they never read
     counts = planned.counts if fixed is not None else planned.fold_counters
@@ -1390,8 +1421,9 @@ def _run_attention_validated(
             ragged,
             arch_smem_cap(q.device),
             pdl,
-            with_sinks,
-            is_fixed,
+            causal=causal,
+            sinks=with_sinks,
+            fixed=is_fixed,
         )
         kernel(
             q_view,
@@ -1435,8 +1467,9 @@ def _run_attention_validated(
                 ragged,
                 hwm,
                 cap,
-                with_sinks,
-                is_fixed,
+                causal=causal,
+                sinks=with_sinks,
+                fixed=is_fixed,
             )
         else:
             kernel = get_compiled_attention(
@@ -1449,8 +1482,9 @@ def _run_attention_validated(
                 ragged,
                 hwm,
                 cap,
-                with_sinks,
-                is_fixed,
+                causal=causal,
+                sinks=with_sinks,
+                fixed=is_fixed,
             )
         if (
             n_launch is not None and fixed is None
@@ -1494,7 +1528,7 @@ def _run_attention_validated(
         # always launched when a plan of this geometry can hold a fixup group, over the capacity's grid: the blocks beyond
         # the plan's groups fold nothing
         if fixed.fixup_cap:
-            get_fixup(D, g, with_sinks, True)(
+            get_fixup(D, g, causal=causal, sinks=with_sinks, fixed=True)(
                 planned.ws,
                 o_view,
                 lse_view,
@@ -1512,7 +1546,7 @@ def _run_attention_validated(
             )
     elif fx:
         max_rows = max(gr[1] for gr in fx)
-        get_fixup(D, g, with_sinks)(
+        get_fixup(D, g, causal=causal, sinks=with_sinks)(
             planned.ws,
             o_view,
             lse_view,
@@ -1545,13 +1579,16 @@ def attention_paged(
     out: Optional[torch.Tensor] = None,
     config: Optional[AttnConfig] = None,
     workspace: Optional[torch.Tensor] = None,
+    *,
+    causal: bool = True,
     lse: Optional[torch.Tensor] = None,
     return_lse: bool = False,
     lse_base: str = "log2",
     sinks: Optional[torch.Tensor] = None,
 ):
-    """Single-call paged attention (prefill and decode alike; causal, bottom-right aligned); ``(out, lse)`` with
-    ``return_lse``; ``sinks`` as in ``run_attention``."""
+    """Single-call paged attention (prefill and decode alike; causal, bottom-right aligned, or with ``causal=False`` the
+    non-causal class: every token sees its request's whole key range); ``(out, lse)`` with ``return_lse``; ``sinks`` as in
+    ``run_attention``. Both members exist in either mask mode."""
     total_q, Hq, D = q.shape
     page = k_cache.shape[1] if kv_layout == "NHD" else k_cache.shape[2]
     Hkv = k_cache.shape[2] if kv_layout == "NHD" else k_cache.shape[1]
@@ -1568,6 +1605,7 @@ def attention_paged(
         config,
         workspace,
         q.device,
+        causal=causal,
     )
     return run_attention(
         planned,

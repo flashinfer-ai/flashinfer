@@ -147,7 +147,13 @@ def workspace(device, mb=128):
 
 
 def run_paged_prefill(
-    pr: Problem, layout="NHD", window_left=-1, ws=None, run_kw=None, **plan_kw
+    pr: Problem,
+    layout="NHD",
+    window_left=-1,
+    ws=None,
+    run_kw=None,
+    causal=True,
+    **plan_kw,
 ):
     w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
         ws if ws is not None else workspace(pr.device), layout, batch_invariant=True
@@ -161,7 +167,7 @@ def run_paged_prefill(
         pr.Hkv,
         pr.D,
         pr.page,
-        causal=True,
+        causal=causal,
         window_left=window_left,
         q_data_type=torch.bfloat16,
         kv_data_type=torch.bfloat16,
@@ -177,6 +183,7 @@ def run_ragged_prefill(
     ws=None,
     run_kw=None,
     sinks=None,
+    causal=True,
     **plan_kw,
 ):
     """``sinks``: set on the wrapper as ``_sinks``, where the ragged ``run()`` reads them."""
@@ -189,7 +196,7 @@ def run_ragged_prefill(
         pr.Hq,
         pr.Hkv,
         pr.D,
-        causal=True,
+        causal=causal,
         window_left=window_left,
         q_data_type=torch.bfloat16,
         kv_data_type=torch.bfloat16,
@@ -505,7 +512,7 @@ def test_forward_return_lse_rejection_preserves_plan(kind):
 # ------------------------------------------------------------------------------------------------------ device-free
 @pytest.mark.parametrize("op", WRAPPERS)
 def test_fingerprint_is_a_function_of_the_head_dim(op):
-    fps = {D: bi.fingerprint(op, head_dim=D) for D in (64, 128, 256)}
+    fps = {D: bi.fingerprint(op, head_dim=D, causal=True) for D in (64, 128, 256)}
     assert len(set(fps.values())) == 3
     for D, fp in fps.items():
         assert fp.startswith("attn-bf16-d") and fp == bi.fingerprint(
@@ -513,7 +520,7 @@ def test_fingerprint_is_a_function_of_the_head_dim(op):
         )  # one class for the three wrappers
     assert bi.class_name(op) == "attention.bf16"
     with pytest.raises(TypeError):
-        bi.fingerprint(op, head_dim=128, page_size=16)
+        bi.fingerprint(op, head_dim=128, causal=True, page_size=16)
 
 
 @pytest.mark.parametrize("op", WRAPPERS)
@@ -536,12 +543,12 @@ def test_lse_fingerprints_are_pinned(op):
     }
     assert pins == spec.LSE_FINGERPRINTS
     for (D, base), fp in pins.items():
-        assert bi.fingerprint(op, head_dim=D, lse_base=base) == fp
-        assert bi.fingerprint(op, head_dim=D) == spec.FINGERPRINTS[D]
+        assert bi.fingerprint(op, head_dim=D, causal=True, lse_base=base) == fp
+        assert bi.fingerprint(op, head_dim=D, causal=True) == spec.FINGERPRINTS[D]
     with pytest.raises(ValueError):
-        bi.fingerprint(op, head_dim=128, lse_base="log10")
+        bi.fingerprint(op, head_dim=128, causal=True, lse_base="log10")
     with pytest.raises(TypeError):
-        bi.fingerprint(op, head_dim=128, lse_layout="HN")
+        bi.fingerprint(op, head_dim=128, causal=True, lse_layout="HN")
 
 
 def test_lse_term_is_declared():
@@ -731,7 +738,6 @@ def test_cache_key_covers_every_kernel_source():
         "attention/batch_invariant/swaps/kernel.py",
         "attention/batch_invariant/fixup.py",
         "attention/batch_invariant/lse.py",
-        "batch_invariant/sampling/cute_ext.py",
         "attention/batch_invariant/spec.py",
         "attention/batch_invariant/plan.py",
         "batch_invariant/canon.py",
@@ -741,6 +747,9 @@ def test_cache_key_covers_every_kernel_source():
     assert (
         "attention/batch_invariant/wrappers.py" not in srcs
     )  # the API module stays outside the closure
+    # no source of another kernel family: an edit there must not recompile the attention kernels
+    other = ("batch_invariant/sampling/", "batch_invariant/quantization/", "fused_moe/")
+    assert not [f for f in srcs if f.startswith(other)]
 
 
 def test_swaps_kernel_identity_carries_its_capacity():
@@ -2188,18 +2197,19 @@ def test_sink_fingerprints_are_pinned(op):
         (256, "ln"): "attn-bf16-d256-sink-lse-ln-8bd8ede7bafb8ca0",
     }
     assert pins == spec.SINK_FINGERPRINTS and lse_pins == spec.SINK_LSE_FINGERPRINTS
+    c = dict(causal=True)
     for D, fp in pins.items():
-        assert bi.fingerprint(op, head_dim=D, sinks=True) == fp
-        assert bi.fingerprint(op, head_dim=D, sinks=False) == spec.FINGERPRINTS[D]
-        assert bi.fingerprint(op, head_dim=D) == spec.FINGERPRINTS[D]
+        assert bi.fingerprint(op, head_dim=D, sinks=True, **c) == fp
+        assert bi.fingerprint(op, head_dim=D, sinks=False, **c) == spec.FINGERPRINTS[D]
+        assert bi.fingerprint(op, head_dim=D, **c) == spec.FINGERPRINTS[D]
     for (D, base), fp in lse_pins.items():
-        assert bi.fingerprint(op, head_dim=D, lse_base=base, sinks=True) == fp
+        assert bi.fingerprint(op, head_dim=D, lse_base=base, sinks=True, **c) == fp
         assert (
-            bi.fingerprint(op, head_dim=D, lse_base=base)
+            bi.fingerprint(op, head_dim=D, lse_base=base, **c)
             == spec.LSE_FINGERPRINTS[(D, base)]
         )
     with pytest.raises(ValueError):
-        bi.fingerprint(op, head_dim=128, sinks="yes")
+        bi.fingerprint(op, head_dim=128, sinks="yes", **c)
 
 
 def test_sink_kernels_have_their_own_names():
@@ -2210,7 +2220,7 @@ def test_sink_kernels_have_their_own_names():
     assert row.kernel_name(128, 4, 16, 4) == "attn_d128_g4_p16_s4_w1"
     assert row.kernel_name(128, 4, 16, 4, sinks=True) == "attn_d128_g4_p16_s4_w1_sink"
     plain = swaps.kernel_name(128, 8, 16, 8, False, 228 << 10, True)
-    assert swaps.kernel_name(128, 8, 16, 8, False, 228 << 10, True, True) == (
+    assert swaps.kernel_name(128, 8, 16, 8, False, 228 << 10, True, sinks=True) == (
         plain + "_sink"
     )
 
@@ -3034,7 +3044,9 @@ def test_unsupported_inputs_raise_and_nothing_falls_back():
     ws = workspace(pr.device)
     w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(ws, "NHD", batch_invariant=True)
     kw = dict(q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16)
-    with pytest.raises(bi.BatchInvariantUnsupportedError):
+    with pytest.raises(
+        bi.BatchInvariantUnsupportedError
+    ):  # a window belongs to the causal class: refused with the non-causal one
         w.plan(
             pr.qo_indptr,
             pr.kv_indptr,
@@ -3045,6 +3057,7 @@ def test_unsupported_inputs_raise_and_nothing_falls_back():
             128,
             16,
             causal=False,
+            window_left=8,
             **kw,
         )
     with pytest.raises(bi.BatchInvariantUnsupportedError):
@@ -3179,7 +3192,9 @@ def test_unsupported_inputs_raise_and_nothing_falls_back():
             **kw,
         )
     dec = flashinfer.BatchDecodeWithPagedKVCacheWrapper(ws, "NHD", batch_invariant=True)
-    with pytest.raises(bi.BatchInvariantUnsupportedError):
+    with pytest.raises(
+        bi.BatchInvariantUnsupportedError
+    ):  # a window belongs to the causal class: refused with the non-causal one
         dec.plan(
             pr.kv_indptr,
             pr.kv_indices,
@@ -3190,6 +3205,7 @@ def test_unsupported_inputs_raise_and_nothing_falls_back():
             16,
             q_len_per_req=2,
             is_causal=False,
+            window_left=16,
             **kw,
         )
     # inputs the kernels would read out of bounds or mis-address: typed refusals at plan() / run()
@@ -3619,6 +3635,1625 @@ def test_hardware_row_max_is_a_head_dim_placement():
     assert engine.hw_row_max_enabled(torch.device("cpu"), 64) is False
 
 
+# ------------------------------------------------------------------------------------------------------ the non-causal class
+def reference_noncausal(pr: Problem):
+    """fp32 non-causal attention per request (every token sees every key of its request), the yardstick for accuracy."""
+    outs = []
+    tok_q = tok_kv = 0
+    g = pr.Hq // pr.Hkv
+    for ql, kl in zip(pr.q_lens, pr.kv_lens, strict=True):
+        q = pr.q[tok_q : tok_q + ql].float()
+        k = pr.k_rag[tok_kv : tok_kv + kl].float().repeat_interleave(g, dim=1)
+        v = pr.v_rag[tok_kv : tok_kv + kl].float().repeat_interleave(g, dim=1)
+        s = torch.einsum("qhd,khd->hqk", q, k) / math.sqrt(pr.D)
+        p = torch.softmax(s, dim=-1)
+        outs.append(torch.einsum("hqk,khd->qhd", p, v))
+        tok_q += ql
+        tok_kv += kl
+    return torch.cat(outs)
+
+
+def run_decode_noncausal(pr: Problem, q_len: int, layout="NHD", ws=None, **run_kw):
+    """The decode wrapper with ``q_len_per_req = q_len`` and ``is_causal=False`` on the LAST ``q_len`` tokens of every request."""
+    assert all(ql >= q_len for ql in pr.q_lens)
+    rows = torch.cat(
+        [
+            torch.arange(
+                int(pr.qo_indptr[i + 1]) - q_len,
+                int(pr.qo_indptr[i + 1]),
+                device=pr.device,
+            )
+            for i in range(len(pr.q_lens))
+        ]
+    )
+    w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        ws if ws is not None else workspace(pr.device), layout, batch_invariant=True
+    )
+    w.plan(
+        pr.kv_indptr,
+        pr.kv_indices,
+        pr.kv_last,
+        pr.Hq,
+        pr.Hkv,
+        pr.D,
+        pr.page,
+        q_data_type=torch.bfloat16,
+        kv_data_type=torch.bfloat16,
+        q_len_per_req=q_len,
+        is_causal=False,
+    )
+    return w.run(pr.q[rows].contiguous(), pr.cache(layout), **run_kw), rows
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("op", WRAPPERS)
+def test_noncausal_fingerprint_is_a_function_of_head_dim_and_mode(op):
+    """The mask mode is a class dimension: the non-causal fingerprint differs from the causal one at every head dim and each is
+    shared by the three wrappers."""
+    for D in (64, 128, 256):
+        nc = bi.fingerprint(op, head_dim=D, causal=False)
+        c = bi.fingerprint(op, head_dim=D, causal=True)
+        assert nc != c and nc.startswith(f"attn-bf16-d{D}-nc-")
+        assert c == bi.fingerprint(WRAPPERS[0], head_dim=D, causal=True)
+        assert nc == bi.fingerprint(WRAPPERS[0], head_dim=D, causal=False)
+    assert (
+        len({bi.fingerprint(op, head_dim=D, causal=False) for D in (64, 128, 256)}) == 3
+    )
+    assert {
+        D: bi.fingerprint(op, head_dim=D, causal=False) for D in (64, 128, 256)
+    } == {
+        64: "attn-bf16-d64-nc-5c64fc377eb66759",
+        128: "attn-bf16-d128-nc-421e018610a7f93c",
+        256: "attn-bf16-d256-nc-603c24eeb8691c0a",
+    }
+    # the pinned causal fingerprints are unchanged by the new class
+    from flashinfer.attention.batch_invariant.spec import FINGERPRINTS
+
+    for D, fp in FINGERPRINTS.items():
+        assert bi.fingerprint(op, head_dim=D, causal=True) == fp
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("op", WRAPPERS[1:])
+def test_prefill_fingerprint_needs_the_mask_mode(op):
+    """The prefill wrappers' ``plan()`` defaults to ``causal=False``, the non-causal class: their receipt takes the mode as a
+    fixed dimension, so a receipt asked without it (or with ``None``) raises instead of naming the causal class."""
+    from flashinfer.attention.batch_invariant.spec import FINGERPRINTS
+
+    for dims in (dict(head_dim=128), dict(head_dim=128, causal=None)):
+        with pytest.raises(TypeError, match="causal") as e:
+            bi.fingerprint(op, **dims)
+        assert "causal=True" in str(e.value) and "causal=False" in str(e.value)
+    with pytest.raises(TypeError, match="head_dim"):
+        bi.fingerprint(op, causal=True)
+    for D, fp in FINGERPRINTS.items():
+        assert bi.fingerprint(op, head_dim=D, causal=True) == fp
+        assert bi.fingerprint(op, head_dim=D, causal=False) != fp
+
+
+@pytest.mark.cpu_only
+def test_decode_fingerprint_defaults_to_the_causal_class():
+    """The decode wrapper's mode is optional: omitted or ``None`` is the causal class (its ``is_causal=None``), never the
+    truth value of ``None``."""
+    from flashinfer.attention.batch_invariant.spec import FINGERPRINTS
+
+    op = WRAPPERS[0]
+    for D, fp in FINGERPRINTS.items():
+        assert bi.fingerprint(op, head_dim=D) == fp
+        assert bi.fingerprint(op, head_dim=D, causal=None) == fp
+        assert bi.fingerprint(op, head_dim=D, causal=True) == fp
+        nc = bi.fingerprint(op, head_dim=D, causal=False)
+        assert nc != fp and nc == bi.fingerprint(WRAPPERS[1], head_dim=D, causal=False)
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+@pytest.mark.parametrize("Hq,Hkv", [(32, 8), (8, 8)])
+def test_noncausal_matches_reference(D, Hq, Hkv):
+    """The non-causal class against fp32 non-causal attention (every token sees every key of its request), paged and ragged; a
+    request with more query tokens than keys is a member of the class."""
+    pr = Problem([300, 1000, 64, 40], [700, 2500, 3000, 17], Hq, Hkv, D, 16, seed=21)
+    ref = reference_noncausal(pr)
+    tol = 2e-2 + 1e-2 * ref.abs().max().item()
+    out = run_paged_prefill(pr, causal=False)
+    assert (out.float() - ref).abs().max().item() < tol
+    out = run_ragged_prefill(pr, causal=False)
+    assert (out.float() - ref).abs().max().item() < tol
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+@pytest.mark.parametrize("page", [1, 16, 128])
+def test_noncausal_paged_equals_ragged(D, page):
+    """R4: the paged and the ragged KV layouts hand the kernel the same keys: the same bits under the non-causal class."""
+    pr = Problem(
+        [300, 1000, 64, 2048], [700, 2500, 3000, 2048], 32, 8, D, page, seed=22
+    )
+    assert torch.equal(
+        bits(run_paged_prefill(pr, causal=False)),
+        bits(run_ragged_prefill(pr, causal=False)),
+    )
+    assert torch.equal(
+        bits(run_paged_prefill(pr, "HND", causal=False)),
+        bits(run_ragged_prefill(pr, "HND", causal=False)),
+    )
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+def test_noncausal_query_chunks_equal_full(D):
+    """Chunked prefill under the non-causal class: a request's query rows run in chunks, each chunk planned over the request's
+    FULL key set, give the bits of the one-shot run row for row (a row's visible set is ``[0, kv_len)`` whatever the cut), paged and
+    ragged. Two requests cut at different points (inside a 512-key chunk and at a tile boundary); incremental KV growth is not
+    this test -- a chunk run over a shorter key set is that chunk's view of those keys, not a prefix of the full run."""
+    kv = [1700, 1000]
+    cut = [700, 512]
+    full = Problem(kv, kv, 32, 8, D, 16, seed=15)
+    out_full = bits(run_paged_prefill(full, causal=False))
+    assert torch.equal(out_full, bits(run_ragged_prefill(full, causal=False)))
+    rows = [slice(int(full.qo_indptr[i]), int(full.qo_indptr[i + 1])) for i in range(2)]
+    for part, q_lens in enumerate(([cut[0], cut[1]], [kv[0] - cut[0], kv[1] - cut[1]])):
+        prob = Problem(q_lens, kv, 32, 8, D, 16, seed=16 + part)
+        prob.q = torch.cat(
+            [
+                full.q[rows[i]][: cut[i]] if part == 0 else full.q[rows[i]][cut[i] :]
+                for i in range(2)
+            ]
+        ).contiguous()
+        prob.k_rag, prob.v_rag = full.k_rag.clone(), full.v_rag.clone()
+        prob = _repack(prob)
+        out_p = bits(run_paged_prefill(prob, causal=False))
+        out_r = bits(run_ragged_prefill(prob, causal=False))
+        off = 0
+        for i in range(2):
+            ref = (
+                out_full[rows[i]][: cut[i]]
+                if part == 0
+                else out_full[rows[i]][cut[i] :]
+            )
+            n = ref.shape[0]
+            assert torch.equal(out_p[off : off + n], ref), (D, part, i, "paged")
+            assert torch.equal(out_r[off : off + n], ref), (D, part, i, "ragged")
+            off += n
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+@pytest.mark.parametrize("layout", ["NHD", "HND"])
+def test_noncausal_prefill_equals_multi_token_decode(D, layout):
+    """R4: the decode wrapper with ``q_len_per_req = 4`` and ``is_causal=False`` gives, for the last four tokens of every request,
+    the bits of the non-causal prefill rows; and every token of a request has the bits of its position-independent class term
+    (the first four tokens' rows equal the last four's when their queries are the same)."""
+    q_len = 4
+    pr = Problem([256, 33, 1024, 7], [1500, 2500, 1024, 4096], 32, 8, D, 16, seed=23)
+    pre = bits(run_paged_prefill(pr, layout, causal=False))
+    dec, rows = run_decode_noncausal(pr, q_len, layout)
+    assert torch.equal(bits(dec), pre[rows])
+    # the position does not enter the non-causal term: the same query at another position of the same request gives the same bits
+    pr2 = Problem(pr.q_lens, pr.kv_lens, 32, 8, D, 16, seed=23)
+    for i in range(len(pr.q_lens)):
+        a, b = int(pr.qo_indptr[i]), int(pr.qo_indptr[i + 1])
+        pr2.q[a:b] = pr.q[a:b].flip(0)
+    pre2 = bits(run_paged_prefill(pr2, layout, causal=False))
+    for i in range(len(pr.q_lens)):
+        a, b = int(pr.qo_indptr[i]), int(pr.qo_indptr[i + 1])
+        assert torch.equal(pre2[a:b], pre[a:b].flip(0)), i
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+def test_noncausal_batch_permutation_and_subbatch_invariance(D):
+    """R2 under the non-causal class: a request's rows are the same bits in a batch of one, in a permuted batch and in a sub-batch;
+    paged prefill, ragged prefill and multi-token decode."""
+    q_lens, kv_lens = [300, 1, 1000, 64, 4], [700, 2500, 2500, 3000, 4]
+    pr = Problem(q_lens, kv_lens, 32, 8, D, 16, seed=24)
+    full_p = bits(run_paged_prefill(pr, causal=False))
+    full_r = bits(run_ragged_prefill(pr, causal=False))
+    assert torch.equal(full_p, full_r)
+    for sel in ([2], [4, 0], [3, 1, 2], [1, 0, 4, 3, 2]):
+        sub = Problem(
+            [q_lens[i] for i in sel], [kv_lens[i] for i in sel], 32, 8, D, 16, seed=25
+        )
+        for j, i in enumerate(sel):
+            qa, qb = int(pr.qo_indptr[i]), int(pr.qo_indptr[i + 1])
+            sa, sb = int(sub.qo_indptr[j]), int(sub.qo_indptr[j + 1])
+            sub.q[sa:sb] = pr.q[qa:qb]
+            ka, kb = int(pr.kv_indptr_rag[i]), int(pr.kv_indptr_rag[i + 1])
+            ta, tb = int(sub.kv_indptr_rag[j]), int(sub.kv_indptr_rag[j + 1])
+            sub.k_rag[ta:tb] = pr.k_rag[ka:kb]
+            sub.v_rag[ta:tb] = pr.v_rag[ka:kb]
+        sub = _repack(sub)
+        got_p = bits(run_paged_prefill(sub, causal=False))
+        got_r = bits(run_ragged_prefill(sub, causal=False))
+        for j, i in enumerate(sel):
+            qa, qb = int(pr.qo_indptr[i]), int(pr.qo_indptr[i + 1])
+            sa, sb = int(sub.qo_indptr[j]), int(sub.qo_indptr[j + 1])
+            assert torch.equal(got_p[sa:sb], full_p[qa:qb]), (D, sel, i, "paged")
+            assert torch.equal(got_r[sa:sb], full_r[qa:qb]), (D, sel, i, "ragged")
+    # multi-token decode of the whole batch against decode of a sub-batch (every request has at least 4 tokens)
+    pr4 = Problem(
+        [300, 8, 1000, 64, 4], [700, 2500, 2500, 3000, 4], 32, 8, D, 16, seed=26
+    )
+    dec, rows = run_decode_noncausal(pr4, 4)
+    dec = bits(dec)
+    sub = Problem([8, 4], [2500, 4], 32, 8, D, 16, seed=27)
+    for j, i in enumerate((1, 4)):
+        qa, qb = int(pr4.qo_indptr[i]), int(pr4.qo_indptr[i + 1])
+        sa, sb = int(sub.qo_indptr[j]), int(sub.qo_indptr[j + 1])
+        sub.q[sa:sb] = pr4.q[qa:qb]
+        ka, kb = int(pr4.kv_indptr_rag[i]), int(pr4.kv_indptr_rag[i + 1])
+        ta, tb = int(sub.kv_indptr_rag[j]), int(sub.kv_indptr_rag[j + 1])
+        sub.k_rag[ta:tb] = pr4.k_rag[ka:kb]
+        sub.v_rag[ta:tb] = pr4.v_rag[ka:kb]
+    sub = _repack(sub)
+    dsub, _ = run_decode_noncausal(sub, 4)
+    assert torch.equal(bits(dsub), torch.cat([dec[4:8], dec[16:20]]))
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+def test_noncausal_config_agreement(D):
+    """R3 under the non-causal class: every member of the configuration space gives the bits of the wrapper's pick (the whole space
+    at D = 128 / 256, every 7th point at D = 64), and so does the paired placement: at D = 64, and at D = 128 on 328 KB parts
+    (pairing forced with an SM count of one; its rings, the split kind with both fold placements). Under this class the Q tiles
+    of a request share one chunk and tile range, so every pair's two tiles walk the same keys."""
+    from dataclasses import replace
+
+    from flashinfer.attention.batch_invariant import engine
+    from flashinfer.attention.batch_invariant.swaps.operands import arch_smem_cap
+
+    if D == 64:
+        pr = Problem([2048, 2048, 1], [4096, 3000, 1000], 32, 8, D, 16, seed=28)
+    else:
+        pr = Problem([256, 1, 1000, 1], [3000, 2500, 1000, 5000], 32, 8, D, 16, seed=28)
+    ref = bits(run_paged_prefill(pr, causal=False))
+    space = engine.all_valid_configs(D)
+    cfgs = list(space[::7] if D == 64 else space)
+    q2_sm = (
+        None  # the SM count the paired configurations plan with (None: the device's)
+    )
+    if D == 64:
+        two = replace(engine.default_config(D=D), softmax_wgs=2, q2=True)
+        rings = (2, 3) + ((4,) if arch_smem_cap(pr.device) >= (300 << 10) else ())
+        cfgs += [replace(two, kv_slots=s) for s in rings]
+    elif D == 128 and arch_smem_cap(pr.device) >= (300 << 10):
+        two = replace(engine.default_config(D=D), softmax_wgs=2, q2=True)
+        q2_sm = 1
+        cfgs += [
+            replace(two, kv_slots=s, split_policy=p, merge=m)
+            for s in (2, 3)
+            for p, m in (("auto", "auto"), ("split", "auto"), ("split", "inkernel"))
+        ]
+    for cfg in cfgs:
+        planned = engine.plan_attention(
+            pr.qo_indptr,
+            pr.kv_indptr,
+            pr.kv_last,
+            32,
+            8,
+            D,
+            16,
+            -1,
+            cfg,
+            None,
+            pr.device,
+            sm_count=q2_sm if cfg.q2 else None,
+            causal=False,
+        )
+        if cfg.q2:
+            assert planned.plan.num_launch is not None, (cfg, planned.plan.num_units)
+        out = engine.run_attention(
+            planned,
+            pr.q,
+            pr.k_nhd,
+            pr.v_nhd,
+            pr.kv_indptr,
+            pr.kv_indices,
+            1.0 / math.sqrt(D),
+            -1,
+            "NHD",
+            None,
+            cfg,
+        )
+        assert torch.equal(bits(out), ref), cfg
+
+
+@needs_device
+def test_noncausal_refusals_and_single_token_decode():
+    """A window is not a parameter of the non-causal class (prefill and decode); a request with query tokens and no key has no
+    visible key and is refused; forward() must agree with the planned mask mode and a rejection preserves the plan; a single-token
+    decode step is the causal class whatever ``is_causal`` says (the same bits)."""
+    pr = Problem([64, 3], [700, 90], 32, 8, 128, 16, seed=29)
+    ws = workspace(pr.device)
+    kw = dict(q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16)
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(ws, "NHD", batch_invariant=True)
+    args = (pr.qo_indptr, pr.kv_indptr, pr.kv_indices, pr.kv_last, 32, 8, 128, 16)
+    with pytest.raises(bi.BatchInvariantUnsupportedError):
+        w.plan(*args, causal=False, window_left=32, **kw)
+    rag = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+        ws, "NHD", batch_invariant=True
+    )
+    with pytest.raises(bi.BatchInvariantUnsupportedError):
+        rag.plan(
+            pr.qo_indptr,
+            pr.kv_indptr_rag,
+            32,
+            8,
+            128,
+            causal=False,
+            window_left=0,
+            **kw,
+        )
+    with pytest.raises(
+        bi.BatchInvariantUnsupportedError
+    ):  # a request with query tokens and no key: a row without a visible key
+        rag.plan(
+            pr.qo_indptr,
+            torch.tensor([0, 700, 700], dtype=torch.int32, device=pr.device),
+            32,
+            8,
+            128,
+            causal=False,
+            **kw,
+        )
+    # forward() must agree with the planned class; a rejection leaves the plan in place
+    w.plan(*args, causal=False, **kw)
+    expected = bits(w.run(pr.q, pr.cache("NHD"))).clone()
+    with pytest.raises(bi.BatchInvariantUnsupportedError):
+        w.forward(pr.q, pr.cache("NHD"), causal=True)
+    assert torch.equal(bits(w.run(pr.q, pr.cache("NHD"))), expected)
+    assert torch.equal(bits(w.forward(pr.q, pr.cache("NHD"), causal=False)), expected)
+    assert torch.equal(bits(w.forward(pr.q, pr.cache("NHD"))), expected)
+    assert not torch.equal(bits(run_paged_prefill(pr)), expected)
+    # the single-token decode step: is_causal=False and True (and the default) are one class
+    last = torch.tensor(
+        [int(pr.qo_indptr[i + 1]) - 1 for i in range(2)], device=pr.device
+    )
+    q1 = pr.q[last].contiguous()
+    outs = []
+    for is_causal in (None, True, False):
+        dec = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+            ws, "NHD", batch_invariant=True
+        )
+        dec.plan(
+            pr.kv_indptr,
+            pr.kv_indices,
+            pr.kv_last,
+            32,
+            8,
+            128,
+            16,
+            is_causal=is_causal,
+            **kw,
+        )
+        outs.append(bits(dec.run(q1, pr.cache("NHD"))).clone())
+    assert torch.equal(outs[0], outs[1]) and torch.equal(outs[0], outs[2])
+    assert torch.equal(outs[0], bits(run_paged_prefill(pr))[last])
+    # which is also the non-causal class's last row (the last token sees every key in both classes)
+    assert torch.equal(outs[0], expected[last])
+
+
+# ------------------------------------------------------------------------------------------------------ workspace sizing
+def _host_delegate(kind):
+    """The wrappers' delegate without a device: only its host-side sizing (``workspace_bytes``) is used, which reads the kind and
+    the device (the host planner's default SM count on the CPU)."""
+    from flashinfer.attention.batch_invariant.wrappers import BatchInvariantAttention
+
+    d = object.__new__(BatchInvariantAttention)
+    d.kind = kind
+    d.device = torch.device("cpu")
+    return d
+
+
+def _i32(values):
+    return torch.tensor(values, dtype=torch.int32)
+
+
+@pytest.mark.cpu_only
+def test_workspace_sizing_raises_what_plan_refuses():
+    """The sizing call runs the request and mask-mode checks of ``plan()``: every input the plan refuses is the class's typed error
+    here too, never an assertion of the host planner."""
+    paged = _host_delegate("prefill")
+    one = (
+        _i32([0, 100]),
+        _i32([0, 2]),
+        _i32([16]),
+        8,
+        8,
+        128,
+        16,
+    )  # 100 tokens, 32 keys
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="window_left 5"):
+        paged.workspace_bytes(*one, window_left=5, causal=False)
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="100 query tokens"):
+        paged.workspace_bytes(*one, causal=True)
+    assert (
+        paged.workspace_bytes(*one, causal=False) >= 0
+    )  # q_len > kv_len is a member of the non-causal class
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="over no key"):
+        paged.workspace_bytes(
+            _i32([0, 5]), _i32([0, 0]), _i32([0]), 8, 8, 128, 16, causal=False
+        )
+    ok = (_i32([0, 5]), _i32([0, 1]), _i32([8]))
+    for heads_dim_page in ((7, 3, 128, 16), (8, 8, 128, 3), (8, 8, 96, 16)):
+        with pytest.raises(bi.BatchInvariantUnsupportedError):
+            paged.workspace_bytes(*ok, *heads_dim_page)
+    with pytest.raises(
+        bi.BatchInvariantUnsupportedError
+    ):  # one last-page length per request
+        paged.workspace_bytes(_i32([0, 5]), _i32([0, 1]), _i32([8, 8]), 8, 8, 128, 16)
+    with pytest.raises(bi.BatchInvariantUnsupportedError):  # one KV range per request
+        paged.workspace_bytes(_i32([0, 5, 9]), _i32([0, 1]), _i32([8]), 8, 8, 128, 16)
+    with pytest.raises(bi.BatchInvariantUnsupportedError):
+        paged.workspace_bytes(None, _i32([0, 1]), _i32([8]), 8, 8, 128, 16)
+    ragged = _host_delegate("ragged")
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="window_left 0"):
+        ragged.workspace_bytes(
+            _i32([0, 4]), _i32([0, 9]), None, 8, 8, 128, 1, window_left=0, causal=False
+        )
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="over no key"):
+        ragged.workspace_bytes(
+            _i32([0, 4]), _i32([0, 0]), None, 8, 8, 128, 1, causal=False
+        )
+    # multi-token decode over a request with one key: a member of the non-causal class, outside the causal one
+    decode = _host_delegate("decode")
+    one_key = (None, _i32([0, 1]), _i32([1]), 16, 8, 128, 16)
+    assert decode.workspace_bytes(*one_key, q_len_per_req=4, causal=False) == 0
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="4 query tokens"):
+        decode.workspace_bytes(*one_key, q_len_per_req=4, causal=True)
+    with pytest.raises(bi.BatchInvariantUnsupportedError):
+        decode.workspace_bytes(*one_key, q_len_per_req=0)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("D", [64, 128, 256])
+def test_workspace_size_is_a_function_of_the_mask_mode(D):
+    """The two classes plan different units for the same batch: under the causal class the tokens of the first chunk see one chunk
+    (fused units, no partials), under the non-causal class every token sees every chunk of its request, so the split plan of the
+    same request holds more partial rows. The sizing follows the mode it is given."""
+    from flashinfer.attention.batch_invariant.plan import ws_row
+    from flashinfer.attention.batch_invariant.spec import chunk_len
+
+    L = 2 * chunk_len(D)
+    # two heads: few enough wide units that the planner's rule splits them at every supported SM count
+    request = (_i32([0, L]), _i32([0, L // 16]), _i32([16]), 2, 2, D, 16)
+    paged = _host_delegate("prefill")
+    causal = paged.workspace_bytes(*request, causal=True)
+    noncausal = paged.workspace_bytes(*request, causal=False)
+    assert 0 < causal < noncausal
+    assert causal % (ws_row(D) * 4) == 0 and noncausal % (ws_row(D) * 4) == 0
+    ragged = _host_delegate("ragged")
+    packed = (_i32([0, L]), _i32([0, L]), None, 2, 2, D, 1)
+    assert ragged.workspace_bytes(*packed, causal=True) == causal
+    assert ragged.workspace_bytes(*packed, causal=False) == noncausal
+
+
+def _exact_workspace(need, device):
+    return torch.empty(need, dtype=torch.uint8, device=device)
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+def test_prefill_workspace_size_plans_both_classes_without_fallback(D):
+    """``workspace_size`` with the mask mode of the plan, then a buffer of exactly that many bytes: the plan of either class keeps its
+    split units (no fused fallback) and gives the bits of a large workspace; one byte row less falls back to fused units, the same
+    bits. The two classes need different sizes for this request."""
+    from flashinfer.attention.batch_invariant.spec import chunk_len
+
+    L = 2 * chunk_len(D)
+    # two heads: few enough wide units that the planner's rule splits them at every supported SM count
+    pr = Problem([L], [L], 2, 2, D, 16, seed=41)
+    kw = dict(q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16)
+    args = (pr.qo_indptr, pr.kv_indptr, pr.kv_indices, pr.kv_last, 2, 2, D, 16)
+    sizer = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        workspace(pr.device, mb=8), "NHD", batch_invariant=True
+    )
+    needs = {}
+    for causal in (True, False):
+        need, int_need = sizer.workspace_size(*args, causal=causal, **kw)
+        assert need > 0 and int_need == 0
+        needs[causal] = need
+        ref = bits(run_paged_prefill(pr, causal=causal))
+        w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            _exact_workspace(need, pr.device), "NHD", batch_invariant=True
+        )
+        w.plan(*args, causal=causal, **kw)
+        delegate = w._batch_invariant
+        assert delegate._config.split_policy == "auto"
+        assert delegate._planned.plan.ws_rows > 0 and delegate._planned.causal == causal
+        assert torch.equal(bits(w.run(pr.q, pr.cache("NHD"))), ref)
+        small = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            _exact_workspace(need - 16, pr.device), "NHD", batch_invariant=True
+        )
+        small.plan(*args, causal=causal, **kw)
+        assert small._batch_invariant._config.split_policy == "fused"
+        assert torch.equal(bits(small.run(pr.q, pr.cache("NHD"))), ref)
+    assert needs[True] < needs[False]
+    # the causal size does not hold the non-causal plan of the same request: sized with the wrong mode, the plan falls back
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        _exact_workspace(needs[True], pr.device), "NHD", batch_invariant=True
+    )
+    w.plan(*args, causal=False, **kw)
+    assert w._batch_invariant._config.split_policy == "fused"
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+def test_decode_workspace_size_plans_both_classes_without_fallback(D):
+    """The decode wrapper's ``workspace_size`` takes ``q_len_per_req`` and ``is_causal`` as ``plan()`` does: a buffer of exactly the
+    reported size plans the split units of the causal (``is_causal=None`` / ``True``) and of the non-causal (``is_causal=False``)
+    multi-token decode, with the bits of a large workspace."""
+    q_len = 4
+    pr = Problem([q_len] * 4, [8192] * 4, 32, 8, D, 16, seed=42)
+    kw = dict(q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16)
+    args = (pr.kv_indptr, pr.kv_indices, pr.kv_last, 32, 8, D, 16)
+    sizer = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        workspace(pr.device, mb=8), "NHD", batch_invariant=True
+    )
+    for is_causal in (None, True, False):
+        causal = is_causal is not False
+        mode = dict(q_len_per_req=q_len, is_causal=is_causal)
+        need, int_need = sizer.workspace_size(*args, **mode, **kw)
+        assert need > 0 and int_need == 0
+        big = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+            workspace(pr.device), "NHD", batch_invariant=True
+        )
+        big.plan(*args, **mode, **kw)
+        ref = bits(big.run(pr.q, pr.cache("NHD"))).clone()
+        w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+            _exact_workspace(need, pr.device), "NHD", batch_invariant=True
+        )
+        w.plan(*args, **mode, **kw)
+        delegate = w._batch_invariant
+        assert delegate._config.split_policy == "auto"
+        assert delegate._planned.plan.ws_rows > 0 and delegate._planned.causal == causal
+        assert torch.equal(bits(w.run(pr.q, pr.cache("NHD"))), ref)
+        prefill = bits(run_paged_prefill(pr, causal=causal))
+        assert torch.equal(
+            ref, prefill
+        )  # every request's four tokens are its whole query block
+
+
+@needs_device
+def test_workspace_size_raises_the_typed_errors_of_plan():
+    """Through the wrappers: the sizing call refuses what ``plan()`` refuses with the class's typed error. The paged prefill
+    wrapper's ``causal`` defaults to ``False`` in both calls, so a windowed (causal) batch sized without ``causal=True`` is refused
+    like the plan it would size; the decode wrapper sizes a non-causal multi-token decode over a one-key request and refuses the
+    causal one."""
+    pr = Problem([64, 3], [700, 90], 32, 8, 128, 16, seed=43)
+    kw = dict(q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16)
+    args = (pr.qo_indptr, pr.kv_indptr, pr.kv_indices, pr.kv_last, 32, 8, 128, 16)
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        workspace(pr.device, mb=8), "NHD", batch_invariant=True
+    )
+    with pytest.raises(bi.BatchInvariantUnsupportedError):
+        w.workspace_size(*args, window_left=32, **kw)
+    with pytest.raises(bi.BatchInvariantUnsupportedError):
+        w.plan(*args, window_left=32, **kw)
+    float_bytes, int_bytes = w.workspace_size(*args, causal=True, window_left=32, **kw)
+    assert float_bytes >= 0 and int_bytes == 0
+    more_queries = Problem([40], [17], 32, 8, 128, 16, seed=44)
+    margs = (
+        more_queries.qo_indptr,
+        more_queries.kv_indptr,
+        more_queries.kv_indices,
+        more_queries.kv_last,
+        32,
+        8,
+        128,
+        16,
+    )
+    assert w.workspace_size(*margs, causal=False, **kw) == (0, 0)
+    with pytest.raises(bi.BatchInvariantUnsupportedError):
+        w.workspace_size(*margs, causal=True, **kw)
+    with pytest.raises(bi.BatchInvariantUnsupportedError):  # query tokens over no key
+        w.workspace_size(
+            more_queries.qo_indptr,
+            torch.zeros(2, dtype=torch.int32, device=pr.device),
+            more_queries.kv_indices,
+            torch.zeros(1, dtype=torch.int32, device=pr.device),
+            32,
+            8,
+            128,
+            16,
+            causal=False,
+            **kw,
+        )
+    one_key = Problem([4], [1], 16, 8, 128, 16, seed=45)
+    dargs = (one_key.kv_indptr, one_key.kv_indices, one_key.kv_last, 16, 8, 128, 16)
+    dec = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        workspace(pr.device, mb=8), "NHD", batch_invariant=True
+    )
+    assert dec.workspace_size(*dargs, q_len_per_req=4, is_causal=False, **kw) == (0, 0)
+    for is_causal in (None, True):
+        with pytest.raises(bi.BatchInvariantUnsupportedError):
+            dec.workspace_size(*dargs, q_len_per_req=4, is_causal=is_causal, **kw)
+        with pytest.raises(bi.BatchInvariantUnsupportedError):
+            dec.plan(*dargs, q_len_per_req=4, is_causal=is_causal, **kw)
+    dec.plan(*dargs, q_len_per_req=4, is_causal=False, **kw)
+    out = dec.run(one_key.q, one_key.cache("NHD"))
+    ref = reference_noncausal(one_key)
+    assert (out.float() - ref).abs().max().item() < 2e-2 + 1e-2 * ref.abs().max().item()
+    with pytest.raises(
+        bi.BatchInvariantUnsupportedError
+    ):  # a window is not a parameter of the non-causal class
+        dec.workspace_size(
+            *dargs, q_len_per_req=4, is_causal=False, window_left=8, **kw
+        )
+
+
+# ------------------------------------------------------------------------------------------------------ non-causal placements
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+def test_noncausal_multi_token_decode_on_the_swaps_body(D):
+    """Non-causal multi-token decode whose units all have at most ``SWAPS_MAX_ROWS`` live rows (``g x q_len = 2 x 4``) runs the
+    Swaps-AB kernel of the non-causal class: the bits of the non-causal prefill rows (the row body) for the same tokens, of the
+    row body's replicated placement of the same decode batch, and the fp32 reference within the class's tolerance. Requests of
+    one and of several chunks, and one with fewer keys than query tokens."""
+    from dataclasses import replace
+
+    from flashinfer.attention.batch_invariant import engine
+
+    assert D in engine.SWAPS_DIMS
+    q_len, Hq, Hkv = 4, 16, 8
+    assert (Hq // Hkv) * q_len <= engine.SWAPS_MAX_ROWS
+    pr = Problem(
+        [256, 33, 1024, 7, 4], [1500, 2500, 1024, 4096, 3], Hq, Hkv, D, 16, seed=51
+    )
+    rows = torch.cat(
+        [
+            torch.arange(
+                int(pr.qo_indptr[i + 1]) - q_len,
+                int(pr.qo_indptr[i + 1]),
+                device=pr.device,
+            )
+            for i in range(len(pr.q_lens))
+        ]
+    )
+    q = pr.q[rows].contiguous()
+    w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        workspace(pr.device), "NHD", batch_invariant=True
+    )
+    w.plan(
+        pr.kv_indptr,
+        pr.kv_indices,
+        pr.kv_last,
+        Hq,
+        Hkv,
+        D,
+        16,
+        q_data_type=torch.bfloat16,
+        kv_data_type=torch.bfloat16,
+        q_len_per_req=q_len,
+        is_causal=False,
+    )
+    delegate = w._batch_invariant
+    plan = delegate._planned.plan
+    assert delegate._planned.causal is False
+    assert delegate._config.small == "swap"
+    assert max(d[2] for d in plan.desc) <= engine.SWAPS_MAX_ROWS
+    assert engine.swaps_n_pad(plan) > 0  # the plan runs the Swaps-AB kernel
+    assert plan.groups  # the multi-chunk requests are split
+    dec = w.run(q, pr.cache("NHD"))
+    pre = run_paged_prefill(pr, causal=False)
+    assert torch.equal(bits(dec), bits(pre)[rows])
+    ref = reference_noncausal(pr)[rows]
+    err = (dec.float() - ref).abs().max().item()
+    assert err < 2e-2 + 1e-2 * ref.abs().max().item(), err
+    # the same decode batch through the engine on the row body (small = "rep": the replicated-row placement of small units)
+    # and on the Swaps body again: the same bits
+    qo = torch.arange(len(pr.q_lens) + 1, dtype=torch.int32, device=pr.device) * q_len
+    for small in ("rep", "swap"):
+        cfg = replace(engine.default_config(D=D), small=small)
+        planned = engine.plan_attention(
+            qo,
+            pr.kv_indptr,
+            pr.kv_last,
+            Hq,
+            Hkv,
+            D,
+            16,
+            -1,
+            cfg,
+            None,
+            pr.device,
+            causal=False,
+        )
+        out = engine.run_attention(
+            planned,
+            q,
+            pr.k_nhd,
+            pr.v_nhd,
+            pr.kv_indptr,
+            pr.kv_indices,
+            1.0 / math.sqrt(D),
+            -1,
+            "NHD",
+            None,
+            cfg,
+        )
+        assert torch.equal(bits(out), bits(dec)), small
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+def test_noncausal_more_queries_than_keys_split_under_both_merges(D):
+    """Non-causal requests of several chunks with more query tokens than keys (and one short query block over more chunks), with
+    every multi-chunk unit split and the chunk fold placed in the fixup kernel, in-kernel, or by the planner's rule, and with
+    fused units: the bits of the wrapper's own plan, and the fp32 reference within the class's tolerance."""
+    from dataclasses import replace
+
+    from flashinfer.attention.batch_invariant import engine
+    from flashinfer.attention.batch_invariant.spec import chunk_len
+
+    C = chunk_len(D)
+    q_lens = [1500, 700, 20]
+    kv_lens = [2 * C + 37, C + 150, 3 * C + 5]
+    assert q_lens[0] > kv_lens[0] > 2 * C and q_lens[1] > kv_lens[1] > C
+    Hq = Hkv = 8
+    pr = Problem(q_lens, kv_lens, Hq, Hkv, D, 16, seed=52)
+    out = run_paged_prefill(pr, causal=False)
+    ref = reference_noncausal(pr)
+    err = (out.float() - ref).abs().max().item()
+    assert err < 2e-2 + 1e-2 * ref.abs().max().item(), err
+    assert torch.equal(bits(out), bits(run_ragged_prefill(pr, causal=False)))
+    for policy, merge in (
+        ("split", "fixup"),
+        ("split", "inkernel"),
+        ("split", "auto"),
+        ("fused", "auto"),
+    ):
+        cfg = replace(engine.default_config(D=D), split_policy=policy, merge=merge)
+        assert cfg.well_formed(D)
+        planned = engine.plan_attention(
+            pr.qo_indptr,
+            pr.kv_indptr,
+            pr.kv_last,
+            Hq,
+            Hkv,
+            D,
+            16,
+            -1,
+            cfg,
+            None,
+            pr.device,
+            causal=False,
+        )
+        plan = planned.plan
+        if policy == "fused":
+            assert not plan.groups and plan.ws_rows == 0
+        else:
+            # every (Q tile, KV head) of the three requests is a multi-chunk unit: one split group each
+            tiles = sum(-(-ql // plan.tokens_per_tile) for ql in q_lens) * Hkv
+            assert len(plan.groups) == tiles and plan.ws_rows > 0
+            assert (
+                max(gr[3] for gr in plan.groups) == 4
+            )  # the short block's four chunks
+            assert (
+                min(gr[1] for gr in plan.groups)
+                <= 32
+                < max(gr[1] for gr in plan.groups)
+            )
+            if merge == "fixup":
+                assert len(plan.fixup_groups) == len(plan.groups)
+            elif merge == "inkernel":
+                assert all(plan.group_inkernel) and not plan.fixup_groups
+        got = engine.run_attention(
+            planned,
+            pr.q,
+            pr.k_nhd,
+            pr.v_nhd,
+            pr.kv_indptr,
+            pr.kv_indices,
+            1.0 / math.sqrt(D),
+            -1,
+            "NHD",
+            None,
+            cfg,
+        )
+        assert torch.equal(bits(got), bits(out)), (policy, merge)
+
+
+# ------------------------------------------------------------------------------------------------------ the non-causal members
+NC_SINKS = pytest.mark.parametrize("with_sinks", [False, True], ids=["plain", "sinks"])
+
+
+def reference_noncausal_members(pr: Problem, sinks=None):
+    """fp32 non-causal attention per request with the natural-log LSE of the scaled scores, ``(total_q, Hq)``; with ``sinks``
+    every row's softmax has the head's sink logit as one more key of zero value."""
+    outs, lses = [], []
+    tok_q = tok_kv = 0
+    g = pr.Hq // pr.Hkv
+    for ql, kl in zip(pr.q_lens, pr.kv_lens, strict=True):
+        q = pr.q[tok_q : tok_q + ql].float()
+        k = pr.k_rag[tok_kv : tok_kv + kl].float().repeat_interleave(g, dim=1)
+        v = pr.v_rag[tok_kv : tok_kv + kl].float().repeat_interleave(g, dim=1)
+        s = torch.einsum("qhd,khd->hqk", q, k) / math.sqrt(pr.D)
+        if sinks is not None:
+            s = torch.cat([s, sinks.float()[:, None, None].expand(-1, ql, 1)], dim=-1)
+        p = torch.softmax(s, dim=-1)[..., :kl]
+        outs.append(torch.einsum("hqk,khd->qhd", p, v))
+        lses.append(torch.logsumexp(s, dim=-1).t())
+        tok_q += ql
+        tok_kv += kl
+    return torch.cat(outs), torch.cat(lses)
+
+
+def _nc_run_kw(pr, with_sinks, seed=0, **kw):
+    """Run-time arguments of a non-causal call with the LSE and, when asked, sinks; the sinks next to them."""
+    sinks = sink_logits(pr, seed=seed) if with_sinks else None
+    kw = dict(LSE, **kw)
+    if with_sinks:
+        kw["sinks"] = sinks
+    return kw, sinks
+
+
+def _nc_ragged(pr, kw, layout="NHD"):
+    """The ragged wrapper under the non-causal class with the run-time arguments ``kw`` (its sinks go to ``_sinks``)."""
+    kw = dict(kw)
+    sinks = kw.pop("sinks", None)
+    return run_ragged_prefill(pr, layout, causal=False, run_kw=kw, sinks=sinks)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("op", WRAPPERS)
+def test_noncausal_member_fingerprints_are_pinned(op):
+    """The LSE and sink members of the non-causal class have receipts of their own, the mode before the member in the
+    name; the receipts of the causal class and of its members do not move."""
+    from flashinfer.attention.batch_invariant import spec
+
+    nc = {
+        64: "attn-bf16-d64-nc-5c64fc377eb66759",
+        128: "attn-bf16-d128-nc-421e018610a7f93c",
+        256: "attn-bf16-d256-nc-603c24eeb8691c0a",
+    }
+    nc_lse = {
+        (64, "log2"): "attn-bf16-d64-nc-lse-log2-f287f9e1fd18384f",
+        (64, "ln"): "attn-bf16-d64-nc-lse-ln-f1552997d639d2ce",
+        (128, "log2"): "attn-bf16-d128-nc-lse-log2-66ad5536ca59cb76",
+        (128, "ln"): "attn-bf16-d128-nc-lse-ln-8953d00478ded858",
+        (256, "log2"): "attn-bf16-d256-nc-lse-log2-9bfafd1d8cbeb36d",
+        (256, "ln"): "attn-bf16-d256-nc-lse-ln-67f2e98028fae0ef",
+    }
+    nc_sink = {
+        64: "attn-bf16-d64-nc-sink-e2b883b827085097",
+        128: "attn-bf16-d128-nc-sink-f380a0e936c103f3",
+        256: "attn-bf16-d256-nc-sink-f0a0bf2c7f86e1b7",
+    }
+    nc_sink_lse = {
+        (64, "log2"): "attn-bf16-d64-nc-sink-lse-log2-e973b28b732c6827",
+        (64, "ln"): "attn-bf16-d64-nc-sink-lse-ln-2a3b2f4f2e221fe6",
+        (128, "log2"): "attn-bf16-d128-nc-sink-lse-log2-760246bf1153b0c1",
+        (128, "ln"): "attn-bf16-d128-nc-sink-lse-ln-43249ae085aa93a0",
+        (256, "log2"): "attn-bf16-d256-nc-sink-lse-log2-edc47c7137f23613",
+        (256, "ln"): "attn-bf16-d256-nc-sink-lse-ln-5e999137d1b8c7e3",
+    }
+    assert nc == spec.NC_FINGERPRINTS and nc_lse == spec.NC_LSE_FINGERPRINTS
+    assert nc_sink == spec.NC_SINK_FINGERPRINTS
+    assert nc_sink_lse == spec.NC_SINK_LSE_FINGERPRINTS
+    for D in (64, 128, 256):
+        assert bi.fingerprint(op, head_dim=D, causal=False) == nc[D]
+        assert bi.fingerprint(op, head_dim=D, causal=False, sinks=True) == nc_sink[D]
+        assert bi.fingerprint(op, head_dim=D, causal=True) == spec.FINGERPRINTS[D]
+        assert (
+            bi.fingerprint(op, head_dim=D, causal=True, sinks=True)
+            == spec.SINK_FINGERPRINTS[D]
+        )
+        for base in ("log2", "ln"):
+            got = bi.fingerprint(op, head_dim=D, causal=False, lse_base=base)
+            assert got == nc_lse[(D, base)]
+            got = bi.fingerprint(
+                op, head_dim=D, causal=False, lse_base=base, sinks=True
+            )
+            assert got == nc_sink_lse[(D, base)]
+            got = bi.fingerprint(op, head_dim=D, causal=True, lse_base=base)
+            assert got == spec.LSE_FINGERPRINTS[(D, base)]
+            got = bi.fingerprint(op, head_dim=D, causal=True, lse_base=base, sinks=True)
+            assert got == spec.SINK_LSE_FINGERPRINTS[(D, base)]
+    every = (
+        list(nc.values())
+        + list(nc_lse.values())
+        + list(nc_sink.values())
+        + list(nc_sink_lse.values())
+        + list(spec.FINGERPRINTS.values())
+        + list(spec.LSE_FINGERPRINTS.values())
+        + list(spec.SINK_FINGERPRINTS.values())
+        + list(spec.SINK_LSE_FINGERPRINTS.values())
+    )
+    assert len(set(every)) == 36
+    if op != WRAPPERS[0]:  # the prefill wrappers' member receipts need the mode too
+        for dims in (dict(lse_base="ln"), dict(sinks=True)):
+            with pytest.raises(TypeError, match="causal"):
+                bi.fingerprint(op, head_dim=128, **dims)
+
+
+@pytest.mark.cpu_only
+def test_noncausal_member_kernels_have_their_own_names():
+    """A non-causal kernel with sinks is an object of its own: the mode, then the member, in the row body, the Swaps body
+    and the fixup."""
+    from flashinfer.attention.batch_invariant import fixup
+    from flashinfer.attention.batch_invariant.blocks import compile as row
+    from flashinfer.attention.batch_invariant.swaps import compile as swaps
+
+    base = row.kernel_name(128, 4, 16, 4)
+    assert row.kernel_name(128, 4, 16, 4, causal=False) == base + "_nc"
+    assert row.kernel_name(128, 4, 16, 4, sinks=True) == base + "_sink"
+    assert row.kernel_name(128, 4, 16, 4, causal=False, sinks=True) == base + "_nc_sink"
+    args = (128, 8, 16, 8, False, 228 << 10, True)
+    base = swaps.kernel_name(*args)
+    assert swaps.kernel_name(*args, causal=False) == base + "_nc"
+    assert swaps.kernel_name(*args, causal=False, sinks=True) == base + "_nc_sink"
+    base = fixup.kernel_name(128, 4)
+    assert fixup.kernel_name(128, 4, causal=False) == base + "_nc"
+    assert fixup.kernel_name(128, 4, sinks=True) == base + "_sink"
+    assert fixup.kernel_name(128, 4, causal=False, sinks=True) == base + "_nc_sink"
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("kind", ["prefill", "ragged", "decode"])
+@pytest.mark.parametrize("causal", [True, False])
+def test_mask_mode_reaches_the_plan_and_every_kernel_lookup(monkeypatch, kind, causal):
+    """Device-free: a plan through the wrappers' delegate records its mask mode, and a run with the LSE, with sinks and
+    with both asks for the kernels of that mode and member -- ``_nc`` under ``causal=False``, ``_nc_sink`` with sinks, in
+    the row body or the Swaps body and in the fixup -- whatever else the call carries. The kernels are stubbed."""
+    from flashinfer import utils
+    from flashinfer.attention.batch_invariant import engine, fixup
+    from flashinfer.attention.batch_invariant.blocks import compile as row
+    from flashinfer.attention.batch_invariant.blocks import operands as row_operands
+    from flashinfer.attention.batch_invariant.swaps import compile as swaps
+    from flashinfer.attention.batch_invariant.swaps import operands as swaps_operands
+    from flashinfer.attention.batch_invariant.wrappers import BatchInvariantAttention
+
+    names = []
+
+    def stub(module):
+        def get(*args, **kw):
+            names.append(module.kernel_name(*args, **kw))
+            return lambda *operands: None
+
+        return get
+
+    monkeypatch.setattr(row, "get_compiled_attention", stub(row))
+    monkeypatch.setattr(swaps, "get_compiled_swaps", stub(swaps))
+    monkeypatch.setattr(fixup, "get_fixup", stub(fixup))
+    monkeypatch.setattr(engine, "device_sm_count", lambda device: 204)
+    monkeypatch.setattr(engine, "hw_row_max_enabled", lambda device=None, D=128: False)
+    monkeypatch.setattr(row_operands, "arch_smem_cap", lambda device=None: 228 << 10)
+    monkeypatch.setattr(swaps_operands, "arch_smem_cap", lambda device=None: 228 << 10)
+    monkeypatch.setattr(utils, "device_support_pdl", lambda device: False)
+
+    D, Hq, Hkv, page, q_len = 256, 4, 2, 16, 3
+    kv_lens = [5000, 40, 2100]
+    q_lens = [q_len] * 3 if kind == "decode" else [700, 3, 2100]
+    d = object.__new__(BatchInvariantAttention)
+    d.kind, d.kv_layout, d.device = kind, "NHD", torch.device("cpu")
+    d.workspace = torch.empty(64 << 20, dtype=torch.uint8)
+    d._planned = None
+    n_pages = [-(-L // page) for L in kv_lens]
+    paged = kind != "ragged"
+    kv_indptr = _i32(
+        [0] + list(torch.cumsum(torch.tensor(n_pages if paged else kv_lens), 0))
+    )
+    d.plan(
+        qo_indptr=None
+        if kind == "decode"
+        else _i32([0] + list(torch.cumsum(torch.tensor(q_lens), 0))),
+        kv_indptr=kv_indptr,
+        kv_indices=torch.arange(sum(n_pages), dtype=torch.int32) if paged else None,
+        kv_last_page_len=_i32(
+            [L - (n - 1) * page for L, n in zip(kv_lens, n_pages, strict=True)]
+        )
+        if paged
+        else None,
+        num_qo_heads=Hq,
+        num_kv_heads=Hkv,
+        head_dim_qk=D,
+        head_dim_vo=D,
+        page_size=page,
+        causal=causal,
+        window_left=-1,
+        logits_soft_cap=None,
+        pos_encoding_mode="NONE",
+        q_data_type=torch.bfloat16,
+        kv_data_type=torch.bfloat16,
+        o_data_type=torch.bfloat16,
+        sm_scale=None,
+        q_len_per_req=q_len,
+    )
+    assert d._causal is causal and d._planned.causal is causal
+    plan = d._planned.plan
+    if (
+        kind == "decode"
+    ):  # split units: the fold that completes their rows is a kernel lookup too
+        assert plan.groups and engine.swaps_n_pad(plan) > 0
+    else:
+        assert engine.swaps_n_pad(plan) == 0  # the row body
+    q = torch.zeros(sum(q_lens), Hq, D, dtype=torch.bfloat16)
+    if paged:
+        k = torch.zeros(sum(n_pages), page, Hkv, D, dtype=torch.bfloat16)
+    else:
+        k = torch.zeros(sum(kv_lens), Hkv, D, dtype=torch.bfloat16)
+    v = torch.zeros_like(k)
+    sinks = torch.zeros(Hq)
+    mode = "" if causal else "_nc"
+    for given, return_lse in ((None, True), (sinks, False), (sinks, True)):
+        names.clear()
+        d.run(
+            q,
+            k,
+            v,
+            out=None,
+            return_lse=return_lse,
+            lse=None,
+            window_left=None,
+            sinks=given,
+        )
+        want = mode + ("" if given is None else "_sink")
+        assert names and all(n.endswith(want) for n in names), (names, want)
+        assert all(("_nc" in n) is (not causal) for n in names), names
+        assert all(("_sink" in n) is (given is not None) for n in names), names
+        assert any(n.startswith("attn_fixup_") for n in names) is bool(
+            plan.fixup_groups
+        )
+    # the engine's own entry points carry the mode the same way
+    planned = engine.plan_attention(
+        _i32([0, 3, 6]),
+        _i32([0, 300, 900]),
+        None,
+        Hq,
+        Hkv,
+        D,
+        1,
+        -1,
+        None,
+        None,
+        "cpu",
+        ragged=True,
+        causal=causal,
+    )
+    assert planned.causal is causal
+    assert engine.plan_storage(planned) and engine.plan_tables(planned)
+
+
+@pytest.mark.cpu_only
+def test_noncausal_member_terms_are_the_members_of_the_final_state():
+    """Under the non-causal class the LSE and the sink step read the final ``(m, l)`` of the fold over ``[0, kv_len)``: the
+    terms do not depend on the row's position, and they are those of the causal row at the last position."""
+    from flashinfer.attention.batch_invariant import spec
+    from flashinfer.batch_invariant.fp_interface.term import sexpr
+
+    for D in (64, 128, 256):
+        s = spec.AttentionSpec(D, T=16, C=32)
+        rows = [spec.RowSpec(p=p, row=1, causal=False, kv_len=45) for p in (0, 20, 44)]
+        last = spec.RowSpec(p=44, row=1)
+        for base in ("log2", "ln"):
+            for sinks in (False, True):
+                want = sexpr(s.lse(last, base, sinks=sinks))
+                assert {sexpr(s.lse(r, base, sinks=sinks)) for r in rows} == {want}
+        want = sexpr(s.output(last, 2, sinks=True))
+        assert {sexpr(s.output(r, 2, sinks=True)) for r in rows} == {want}
+        short = spec.RowSpec(p=20, row=1, causal=False, kv_len=21)
+        assert sexpr(s.lse(short, "log2")) != sexpr(s.lse(rows[1], "log2"))
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+@NC_SINKS
+def test_noncausal_members_match_reference(D, with_sinks):
+    """The LSE (both bases) and, with sinks, the output of the non-causal class against fp32 non-causal attention; with sinks
+    also against the repository's sink reference under a full mask. Requesting the LSE leaves the output bits; a request with
+    more query tokens than keys is a member."""
+    pr = Problem([300, 1000, 64, 40], [700, 2500, 3000, 17], 32, 8, D, 16, seed=61)
+    kw, sinks = _nc_run_kw(pr, with_sinks, seed=D)
+    ref, ref_lse = reference_noncausal_members(pr, sinks)
+    out, log2 = run_paged_prefill(pr, causal=False, run_kw=kw)
+    out_ln, ln = run_paged_prefill(pr, causal=False, run_kw=dict(kw, lse_base="ln"))
+    assert log2.shape == ln.shape == (sum(pr.q_lens), pr.Hq)
+    assert not torch.isnan(ln).any() and not torch.isinf(ln).any()
+    err = (out.float() - ref).abs().max().item()
+    assert err < 2e-2 + 1e-2 * ref.abs().max().item(), err
+    tol = 1e-3 * max(1.0, ref_lse.abs().max().item())
+    assert (ln - ref_lse).abs().max().item() < tol
+    assert (log2 - ref_lse / math.log(2.0)).abs().max().item() < tol / math.log(2.0)
+    no_lse = {k: v for k, v in kw.items() if k != "return_lse"}
+    plain = bits(run_paged_prefill(pr, causal=False, run_kw=no_lse))
+    assert torch.equal(bits(out), plain) and torch.equal(bits(out_ln), plain)
+    got_r = _nc_ragged(pr, kw)
+    assert torch.equal(bits(got_r[0]), plain) and torch.equal(
+        bits(got_r[1]), bits(log2)
+    )
+    if with_sinks:
+        from tests.attention.test_helpers.sink_attention_reference import (
+            sink_attention_unified,
+        )
+
+        repo = sink_attention_unified(
+            pr.q.float(),
+            pr.k_rag,
+            pr.v_rag,
+            sinks,
+            -1,
+            False,
+            1.0 / math.sqrt(pr.D),
+            mode="varlen",
+            qo_indptr=pr.qo_indptr,
+            kv_indptr=pr.kv_indptr_rag,
+        )
+        err = (out.float() - repo.float()).abs().max().item()
+        assert err < 2e-2 + 1e-2 * repo.abs().max().item(), err
+        without = run_paged_prefill(pr, causal=False)
+        assert (without.float() - ref).abs().max().item() > 4 * err
+    # the members of the causal class are other terms: the same tokens, other bits (the last row of a request aside)
+    causal = Problem([300, 1000, 64], [700, 2500, 3000], 32, 8, D, 16, seed=61)
+    ckw, _ = _nc_run_kw(causal, with_sinks, seed=D)
+    a = _both(run_paged_prefill(causal, causal=True, run_kw=ckw))
+    b = _both(run_paged_prefill(causal, causal=False, run_kw=ckw))
+    assert not torch.equal(a[0], b[0]) and not torch.equal(a[1], b[1])
+    last = [int(x) - 1 for x in causal.qo_indptr[1:]]
+    assert torch.equal(a[0][last], b[0][last]) and torch.equal(a[1][last], b[1][last])
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+@pytest.mark.parametrize("layout", ["NHD", "HND"])
+@NC_SINKS
+def test_noncausal_members_prefill_equals_multi_token_decode(D, layout, with_sinks):
+    """R4 for the members of the non-causal class: paged prefill, ragged prefill and multi-token decode (``is_causal=False``)
+    give a token the same output and LSE bits; the position does not enter (the same query elsewhere in its request has the
+    same LSE); a sink of ``-inf`` gives the bits of the call without sinks."""
+    q_len = 4
+    pr = Problem([256, 33, 1024, 7], [1500, 2500, 1024, 4096], 32, 8, D, 16, seed=62)
+    kw, sinks = _nc_run_kw(pr, with_sinks, seed=D)
+    out, lse = _both(run_paged_prefill(pr, layout, causal=False, run_kw=kw))
+    out_r, lse_r = _both(_nc_ragged(pr, kw, layout))
+    assert torch.equal(out, out_r) and torch.equal(lse, lse_r)
+    res, rows = run_decode_noncausal(pr, q_len, layout, **kw)
+    dec, dec_lse = _both(res)
+    assert torch.equal(dec, out[rows]) and torch.equal(dec_lse, lse[rows])
+    _, ln = _both(
+        run_paged_prefill(pr, layout, causal=False, run_kw=dict(kw, lse_base="ln"))
+    )
+    _, ln_r = _both(_nc_ragged(pr, dict(kw, lse_base="ln"), layout))
+    assert torch.equal(ln, ln_r) and not torch.equal(ln, lse)
+    pr2 = Problem(pr.q_lens, pr.kv_lens, 32, 8, D, 16, seed=62)
+    for i in range(len(pr.q_lens)):
+        a, b = int(pr.qo_indptr[i]), int(pr.qo_indptr[i + 1])
+        pr2.q[a:b] = pr.q[a:b].flip(0)
+    out2, lse2 = _both(run_paged_prefill(pr2, layout, causal=False, run_kw=kw))
+    for i in range(len(pr.q_lens)):
+        a, b = int(pr.qo_indptr[i]), int(pr.qo_indptr[i + 1])
+        assert torch.equal(out2[a:b], out[a:b].flip(0)), i
+        assert torch.equal(lse2[a:b], lse[a:b].flip(0)), i
+    if with_sinks:
+        plain = _both(run_paged_prefill(pr, layout, causal=False, run_kw=LSE))
+        assert not torch.equal(out, plain[0]) and not torch.equal(lse, plain[1])
+        off = torch.full((pr.Hq,), float("-inf"), device=pr.device)
+        got = _both(
+            run_paged_prefill(pr, layout, causal=False, run_kw=dict(LSE, sinks=off))
+        )
+        assert torch.equal(got[0], plain[0]) and torch.equal(got[1], plain[1])
+        res, rows = run_decode_noncausal(pr, q_len, layout, **dict(LSE, sinks=off))
+        got = _both(res)
+        assert torch.equal(got[0], plain[0][rows]) and torch.equal(
+            got[1], plain[1][rows]
+        )
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+@NC_SINKS
+def test_noncausal_members_batch_permutation_and_subbatch_invariance(D, with_sinks):
+    """R2 for the members of the non-causal class: a request's output and LSE rows are the same bits in a batch of one, in a
+    permuted batch and in a sub-batch; paged prefill, ragged prefill and multi-token decode."""
+    q_lens, kv_lens = [300, 1, 1000, 64, 4], [700, 2500, 2500, 3000, 4]
+    pr = Problem(q_lens, kv_lens, 32, 8, D, 16, seed=63)
+    kw, sinks = _nc_run_kw(pr, with_sinks, seed=D)
+    full_p = _both(run_paged_prefill(pr, causal=False, run_kw=kw))
+    full_r = _both(_nc_ragged(pr, kw))
+    assert torch.equal(full_p[0], full_r[0]) and torch.equal(full_p[1], full_r[1])
+
+    def sub_batch(src, sel, seed):
+        sub = Problem(
+            [src.q_lens[i] for i in sel],
+            [src.kv_lens[i] for i in sel],
+            32,
+            8,
+            D,
+            16,
+            seed=seed,
+        )
+        for j, i in enumerate(sel):
+            qa, qb = int(src.qo_indptr[i]), int(src.qo_indptr[i + 1])
+            sa, sb = int(sub.qo_indptr[j]), int(sub.qo_indptr[j + 1])
+            sub.q[sa:sb] = src.q[qa:qb]
+            ka, kb = int(src.kv_indptr_rag[i]), int(src.kv_indptr_rag[i + 1])
+            ta, tb = int(sub.kv_indptr_rag[j]), int(sub.kv_indptr_rag[j + 1])
+            sub.k_rag[ta:tb] = src.k_rag[ka:kb]
+            sub.v_rag[ta:tb] = src.v_rag[ka:kb]
+        return _repack(sub)
+
+    for sel in ([2], [4, 0], [3, 1, 2], [1, 0, 4, 3, 2]):
+        sub = sub_batch(pr, sel, 64)
+        got_p = _both(run_paged_prefill(sub, causal=False, run_kw=kw))
+        got_r = _both(_nc_ragged(sub, kw))
+        for j, i in enumerate(sel):
+            qa, qb = int(pr.qo_indptr[i]), int(pr.qo_indptr[i + 1])
+            sa, sb = int(sub.qo_indptr[j]), int(sub.qo_indptr[j + 1])
+            for m in (0, 1):
+                assert torch.equal(got_p[m][sa:sb], full_p[m][qa:qb]), (sel, i, m)
+                assert torch.equal(got_r[m][sa:sb], full_r[m][qa:qb]), (sel, i, m)
+    pr4 = Problem(
+        [300, 8, 1000, 64, 4], [700, 2500, 2500, 3000, 4], 32, 8, D, 16, seed=65
+    )
+    res, _ = run_decode_noncausal(pr4, 4, **kw)
+    dec = _both(res)
+    sub = sub_batch(pr4, (1, 4), 66)
+    res, _ = run_decode_noncausal(sub, 4, **kw)
+    dsub = _both(res)
+    for m in (0, 1):
+        assert torch.equal(dsub[m], torch.cat([dec[m][4:8], dec[m][16:20]])), m
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+def test_noncausal_members_config_agreement(D):
+    """R3 for the members of the non-causal class: every kernel site that holds a row's final ``(m, l)`` -- the fused unit's
+    epilogue, the fixup kernel, the in-kernel fold, the Swaps body and (D = 64) the paired placement -- stores the same LSE
+    bits and takes the same sink step, over the configuration space on a prefill-shaped and a small-unit batch. Every
+    configuration runs the LSE alone, sinks alone and sinks with the LSE."""
+    from dataclasses import replace
+
+    from flashinfer.attention.batch_invariant import engine
+    from flashinfer.attention.batch_invariant.swaps.operands import arch_smem_cap
+
+    if D == 64:
+        prefill = Problem([2048, 2048, 1], [4096, 3000, 1000], 32, 8, D, 16, seed=67)
+    else:
+        prefill = Problem(
+            [256, 1, 1000, 1], [3000, 2500, 1000, 5000], 32, 8, D, 16, seed=67
+        )
+    small = Problem([1] * 6, [1024, 4096, 33, 700, 2500, 1], 32, 8, D, 16, seed=68)
+    space = engine.all_valid_configs(D)
+    cfgs = list(space[::7] if D == 64 else space)
+    if D == 64:
+        two = replace(engine.default_config(D=D), softmax_wgs=2, q2=True)
+        rings = (2, 3) + ((4,) if arch_smem_cap(prefill.device) >= (300 << 10) else ())
+        cfgs += [replace(two, kv_slots=s) for s in rings]
+    sites = set()
+    for pr in (prefill, small):
+        sinks = sink_logits(pr, seed=D)
+        ref = {
+            (base, s is not None): _both(
+                run_paged_prefill(
+                    pr,
+                    causal=False,
+                    run_kw=dict(
+                        LSE, lse_base=base, **({} if s is None else {"sinks": s})
+                    ),
+                )
+            )
+            for base in ("log2", "ln")
+            for s in (None, sinks)
+        }
+        assert not torch.equal(ref[("log2", True)][1], ref[("log2", False)][1])
+        sink_out = bits(run_paged_prefill(pr, causal=False, run_kw=dict(sinks=sinks)))
+        for n, cfg in enumerate(cfgs):
+            planned = engine.plan_attention(
+                pr.qo_indptr,
+                pr.kv_indptr,
+                pr.kv_last,
+                32,
+                8,
+                D,
+                16,
+                -1,
+                cfg,
+                None,
+                pr.device,
+                causal=False,
+            )
+            plan = planned.plan
+            swaps = cfg.small == "swap" and engine.swaps_n_pad(plan) > 0
+            body = "swaps" if swaps else "row"
+            if any(d[6] == 0 for d in plan.desc):
+                sites.add(f"{body}-fused")
+            if plan.fixup_groups:
+                sites.add(f"{body}-fixup")
+            if any(plan.group_inkernel):
+                sites.add(f"{body}-inkernel")
+            if cfg.q2 and plan.num_launch is not None:
+                sites.add("paired")
+            base = ("log2", "ln")[n % 2]
+            for s, with_lse in ((None, True), (sinks, False), (sinks, True)):
+                got = engine.run_attention(
+                    planned,
+                    pr.q,
+                    pr.k_nhd,
+                    pr.v_nhd,
+                    pr.kv_indptr,
+                    pr.kv_indices,
+                    1.0 / math.sqrt(D),
+                    -1,
+                    "NHD",
+                    None,
+                    cfg,
+                    return_lse=with_lse,
+                    lse_base=base,
+                    sinks=s,
+                )
+                want = ref[(base, s is not None)]
+                what = (cfg, base, s is not None, with_lse)
+                if with_lse:
+                    out, lse = _both(got)
+                    assert torch.equal(lse, want[1]), what
+                else:
+                    out = bits(got)
+                    assert torch.equal(out, sink_out), what
+                assert torch.equal(out, want[0]), what
+    want_sites = {
+        f"{b}-{k}" for b in ("row", "swaps") for k in ("fused", "fixup", "inkernel")
+    }
+    if D == 64:
+        want_sites.add("paired")
+    assert sites >= want_sites, want_sites - sites
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+def test_noncausal_members_large_batch_equals_single_requests(D):
+    """A large non-causal batch of many requests of several chunks gives every request the output and LSE bits of its
+    single-request run, with sinks, under the wrapper's plan and with every request split and its rows completed by the
+    fixup kernel and by the in-kernel fold; the plans carry the non-causal mode and every row sees its request's whole key
+    range (the last row's bits are the causal last row's)."""
+    import random
+
+    rng = random.Random(72 + D)
+    n = 40
+    kv_lens = [rng.choice([40, 513, 1100, 2100, 3300, 5000]) for _ in range(n)]
+    q_lens = [rng.choice([1, 3, 130, 600]) for _ in range(n)]
+    pr = Problem(q_lens, kv_lens, 8, 2, D, 16, seed=72)
+    sinks = sink_logits(pr, seed=D)
+    kw = dict(LSE, sinks=sinks)
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        workspace(pr.device, mb=512), "NHD", batch_invariant=True
+    )
+    w.plan(
+        pr.qo_indptr,
+        pr.kv_indptr,
+        pr.kv_indices,
+        pr.kv_last,
+        pr.Hq,
+        pr.Hkv,
+        D,
+        16,
+        causal=False,
+        q_data_type=torch.bfloat16,
+        kv_data_type=torch.bfloat16,
+        has_sinks=True,
+    )
+    assert w._batch_invariant._planned.causal is False
+    full = _both(w.run(pr.q, pr.cache("NHD"), **kw))
+    # the same batch with every multi-chunk request split, its rows completed by the fixup kernel and by the in-kernel fold
+    from dataclasses import replace
+
+    from flashinfer.attention.batch_invariant import engine
+
+    for merge in ("fixup", "inkernel"):
+        cfg = replace(engine.default_config(D=D), split_policy="split", merge=merge)
+        planned = engine.plan_attention(
+            pr.qo_indptr,
+            pr.kv_indptr,
+            pr.kv_last,
+            pr.Hq,
+            pr.Hkv,
+            D,
+            16,
+            -1,
+            cfg,
+            None,
+            pr.device,
+            causal=False,
+            has_sinks=True,
+        )
+        plan = planned.plan
+        assert planned.causal is False and len(plan.groups) >= n
+        if merge == "fixup":
+            assert len(plan.fixup_groups) == len(plan.groups)
+        else:
+            assert any(plan.group_inkernel)
+        got = engine.run_attention(
+            planned,
+            pr.q,
+            pr.k_nhd,
+            pr.v_nhd,
+            pr.kv_indptr,
+            pr.kv_indices,
+            1.0 / math.sqrt(D),
+            -1,
+            "NHD",
+            None,
+            cfg,
+            return_lse=True,
+            sinks=sinks,
+        )
+        got = _both(got)
+        assert torch.equal(got[0], full[0]) and torch.equal(got[1], full[1]), merge
+    got_r = _both(_nc_ragged(pr, kw))
+    assert torch.equal(got_r[0], full[0]) and torch.equal(got_r[1], full[1])
+    for i in range(0, n, 3):
+        one = Problem([q_lens[i]], [kv_lens[i]], 8, 2, D, 16, seed=73)
+        qa, qb = int(pr.qo_indptr[i]), int(pr.qo_indptr[i + 1])
+        ka, kb = int(pr.kv_indptr_rag[i]), int(pr.kv_indptr_rag[i + 1])
+        one.q[:] = pr.q[qa:qb]
+        one.k_rag[:] = pr.k_rag[ka:kb]
+        one.v_rag[:] = pr.v_rag[ka:kb]
+        one = _repack(one)
+        got = _both(run_paged_prefill(one, causal=False, run_kw=kw))
+        assert torch.equal(got[0], full[0][qa:qb]), i
+        assert torch.equal(got[1], full[1][qa:qb]), i
+        if q_lens[i] <= kv_lens[i]:
+            last = _both(run_paged_prefill(one, causal=True, run_kw=kw))
+            assert torch.equal(last[0][-1], got[0][-1]), i
+            assert torch.equal(last[1][-1], got[1][-1]), i
+            if q_lens[i] > 1:
+                assert not torch.equal(last[1][0], got[1][0]), i
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+def test_noncausal_members_on_the_swaps_body(D):
+    """Non-causal multi-token decode on the Swaps-AB kernel with the LSE and sinks: the bits of the non-causal prefill rows
+    (the row body), including a request with fewer keys than query tokens."""
+    from flashinfer.attention.batch_invariant import engine
+
+    q_len, Hq, Hkv = 4, 16, 8
+    pr = Problem(
+        [256, 33, 1024, 7, 4], [1500, 2500, 1024, 4096, 3], Hq, Hkv, D, 16, seed=69
+    )
+    sinks = sink_logits(pr, seed=D)
+    for kw in (LSE, dict(LSE, sinks=sinks)):
+        rows = torch.cat(
+            [
+                torch.arange(int(e) - q_len, int(e), device=pr.device)
+                for e in pr.qo_indptr[1:]
+            ]
+        )
+        w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+            workspace(pr.device), "NHD", batch_invariant=True
+        )
+        w.plan(
+            pr.kv_indptr,
+            pr.kv_indices,
+            pr.kv_last,
+            Hq,
+            Hkv,
+            D,
+            16,
+            q_data_type=torch.bfloat16,
+            kv_data_type=torch.bfloat16,
+            q_len_per_req=q_len,
+            is_causal=False,
+            has_sinks="sinks" in kw,
+        )
+        planned = w._batch_invariant._planned
+        assert planned.causal is False and engine.swaps_n_pad(planned.plan) > 0
+        dec = _both(w.run(pr.q[rows].contiguous(), pr.cache("NHD"), **kw))
+        pre = _both(run_paged_prefill(pr, causal=False, run_kw=kw))
+        assert torch.equal(dec[0], pre[0][rows]) and torch.equal(dec[1], pre[1][rows])
+        assert not torch.isinf(pre[1].view(torch.float32)).any()
+
+
+@needs_device
+def test_noncausal_member_refusals():
+    """Under the non-causal class: a window stays refused whatever the members asked for; a request with query tokens and no
+    key is refused, so no stored LSE is that of an empty row; ``has_sinks`` and the aliasing checks of the LSE buffer and of
+    the sinks behave as under the causal class; a refusal leaves the plan usable."""
+    pr = Problem([64, 3], [700, 90], 8, 2, 128, 16, seed=70)
+    dev = pr.device
+    good = sink_logits(pr)
+    U = bi.BatchInvariantUnsupportedError
+    with pytest.raises(U, match="window_left"):
+        run_paged_prefill(pr, causal=False, window_left=64, has_sinks=True)
+    with pytest.raises(U, match="window_left"):
+        run_ragged_prefill(pr, causal=False, window_left=64, run_kw=LSE)
+    empty = Problem([4, 3], [0, 90], 8, 2, 128, 16, seed=71)
+    with pytest.raises(U, match="no key"):
+        run_paged_prefill(empty, causal=False, run_kw=LSE)
+    with pytest.raises(U, match="no key"):
+        run_ragged_prefill(empty, causal=False, run_kw=LSE, sinks=sink_logits(empty))
+
+    def paged(**plan_kw):
+        w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            workspace(dev), "NHD", batch_invariant=True
+        )
+        w.plan(
+            pr.qo_indptr,
+            pr.kv_indptr,
+            pr.kv_indices,
+            pr.kv_last,
+            pr.Hq,
+            pr.Hkv,
+            pr.D,
+            pr.page,
+            causal=False,
+            q_data_type=torch.bfloat16,
+            kv_data_type=torch.bfloat16,
+            **plan_kw,
+        )
+        return w
+
+    args = (pr.q, pr.cache("NHD"))
+    w = paged()
+    plain = _both(w.run(*args, return_lse=True))
+    sunk = _both(w.run(*args, return_lse=True, sinks=good))
+    assert not torch.equal(plain[0], sunk[0]) and not torch.equal(plain[1], sunk[1])
+    w = paged(has_sinks=True)
+    with pytest.raises(U, match="has_sinks=True"):
+        w.run(*args)
+    with pytest.raises(U, match="has_sinks=True"):
+        w.run(*args, return_lse=True)
+    assert torch.equal(bits(w.run(*args, sinks=good)), sunk[0])
+    w = paged(has_sinks=False)
+    with pytest.raises(U, match="has_sinks=False"):
+        w.run(*args, sinks=good)
+    assert torch.equal(bits(w.run(*args)), plain[0])
+    res, rows = run_decode_noncausal(pr, 3, **LSE)
+    assert torch.equal(bits(res[1]), plain[1][rows])
+    d = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        workspace(dev), "NHD", batch_invariant=True
+    )
+    d.plan(
+        pr.kv_indptr,
+        pr.kv_indices,
+        pr.kv_last,
+        pr.Hq,
+        pr.Hkv,
+        pr.D,
+        pr.page,
+        q_data_type=torch.bfloat16,
+        kv_data_type=torch.bfloat16,
+        q_len_per_req=3,
+        is_causal=False,
+        has_sinks=True,
+    )
+    with pytest.raises(U, match="has_sinks=True"):
+        d.run(pr.q[rows].contiguous(), pr.cache("NHD"))
+    got = d.run(pr.q[rows].contiguous(), pr.cache("NHD"), sinks=good)
+    assert torch.equal(bits(got), sunk[0][rows])
+
+    w = paged()
+    n = sum(pr.q_lens)
+    k = args[1][0]
+    out_buf = torch.empty_like(pr.q)
+    for buf in (
+        torch.empty(n, pr.Hq, dtype=torch.float64, device=dev),
+        torch.empty(pr.Hq, n, dtype=torch.float32, device=dev),
+        pr.q.view(torch.float32).reshape(-1)[: n * pr.Hq].view(n, pr.Hq),
+        k.view(torch.float32).reshape(-1)[: n * pr.Hq].view(n, pr.Hq),
+        w._batch_invariant.workspace.view(torch.float32)[: n * pr.Hq].view(n, pr.Hq),
+    ):
+        with pytest.raises(U):
+            w.run(*args, lse=buf, return_lse=True)
+    with pytest.raises(U):
+        alias = out_buf.view(torch.float32).reshape(-1)[: n * pr.Hq].view(n, pr.Hq)
+        w.run(*args, out=out_buf, lse=alias, return_lse=True)
+    with pytest.raises(U):
+        w.run(*args, out=out_buf, sinks=out_buf.view(torch.float32).reshape(-1)[:8])
+    lse_buf = torch.zeros(n, pr.Hq, dtype=torch.float32, device=dev)
+    inside = lse_buf.view(-1)[8:16]
+    inside.copy_(good)
+    with pytest.raises(U):
+        w.run(*args, return_lse=True, lse=lse_buf, sinks=inside)
+    assert torch.equal(inside, good)
+    for bad in (good.double(), torch.zeros(9, device=dev), good.cpu()):
+        with pytest.raises(U):
+            w.run(*args, sinks=bad)
+    got = _both(w.run(*args, return_lse=True, lse=lse_buf, sinks=good))
+    assert torch.equal(got[0], sunk[0]) and torch.equal(got[1], sunk[1])
+    assert torch.equal(bits(lse_buf), sunk[1])
+
+
+# ------------------------------------------------------------------------------------------------------ CUDA graphs
 def test_fixed_launch_kernels_have_their_own_names():
     """The kernels of a fixed launch (``use_cuda_graph=True``) read their unit and group counts from the plan's table and are
     compiled under their own names: every other call loads the kernels it always did."""
@@ -3633,8 +5268,22 @@ def test_fixed_launch_kernels_have_their_own_names():
     assert swaps.kernel_name(128, 8, 16, 8, False, 228 << 10, True, fixed=True) == (
         plain + "_cg"
     )
-    assert swaps.kernel_name(128, 8, 16, 8, False, 228 << 10, True, True, True) == (
-        plain + "_sink_cg"
+    assert swaps.kernel_name(
+        128, 8, 16, 8, False, 228 << 10, True, sinks=True, fixed=True
+    ) == (plain + "_sink_cg")
+    # the mask mode, then the member, then the fixed launch: the order of the suffixes for the three kernel families
+    from flashinfer.attention.batch_invariant import fixup
+
+    assert row.kernel_name(128, 4, 16, 4, causal=False, sinks=True, fixed=True) == (
+        "attn_d128_g4_p16_s4_w1_nc_sink_cg"
+    )
+    assert swaps.kernel_name(
+        128, 8, 16, 8, False, 228 << 10, True, causal=False, fixed=True
+    ) == (plain + "_nc_cg")
+    base = fixup.kernel_name(128, 4)
+    assert fixup.kernel_name(128, 4, fixed=True) == base + "_cg"
+    assert fixup.kernel_name(128, 4, causal=False, sinks=True, fixed=True) == (
+        base + "_nc_sink_cg"
     )
 
 
@@ -3724,11 +5373,16 @@ def test_planner_decode_arrays_equal_the_reference():
     rng = random.Random(7)
     kinds = set()
     rewritten = 0
-    for case in range(400):
+    modes = {True: 0, False: 0}
+    mode_matters = 0
+    for case in range(600):
+        # both mask modes: a third of the cases are the non-causal class (no window; any q_len over at least one key)
+        causal = case % 3 != 2
+        modes[causal] += 1
         D = rng.choice([64, 128, 256])
         Hq, Hkv = rng.choice([(32, 8), (8, 8), (64, 8), (24, 2), (128, 1), (4, 4)])
         q_len = rng.choice([1, 1, 1, 2, 4, 9, 40, 200])
-        batch = rng.choice([1, 2, 3, 7, 30])
+        batch = rng.choice([1, 2, 3, 7, 30, 300])
         top = rng.choice([q_len, 300, 1100, 5000, 20000])
         kv_lens = [
             0 if rng.random() < 0.15 else rng.randint(q_len, max(q_len, top))
@@ -3743,12 +5397,14 @@ def test_planner_decode_arrays_equal_the_reference():
         if case % 2:
             null = False
             q_lens = [
-                0 if L == 0 or rng.random() < 0.2 else rng.randint(1, min(L, 3 * q_len))
+                0
+                if L == 0 or rng.random() < 0.2
+                else rng.randint(1, min(L, 3 * q_len) if causal else 3 * q_len)
                 for L in kv_lens
             ]
         sm = rng.choice([1, 8, 148, 224])
         opts = dict(
-            window_left=rng.choice([-1, -1, 0, 100, 3000]),
+            window_left=rng.choice([-1, -1, 0, 100, 3000]) if causal else -1,
             split_policy=rng.choice(["auto", "auto", "split", "fused"]),
             sm_count=sm,
             merge=rng.choice(["auto", "auto", "fixup", "inkernel"]),
@@ -3758,6 +5414,7 @@ def test_planner_decode_arrays_equal_the_reference():
             grid_search=rng.random() < 0.5,
             unit_budget=rng.choice([0, 1, 64, 4 * sm, 10**9]),
             row_budget=rng.choice([-1, 0, 100, 5000]),
+            causal=causal,
         )
         page = 16
         pages = [-(-L // page) for L in kv_lens]
@@ -3829,6 +5486,29 @@ def test_planner_decode_arrays_equal_the_reference():
             for b in lone[1::2]
         )
         assert got.desc == ref.desc, (case, kv_lens, opts)
+        # the other mask mode on the same batch, where it is a member of both classes: other key ranges wherever a row block
+        # does not already end at its request's last key (a planner that dropped the mode would return the same tables)
+        no_window = opts["window_left"] < 0
+        if no_window and all(n <= L for n, L in zip(q_lens, kv_lens, strict=True)):
+            other = P.build_array_plan(
+                np.array(q_lens),
+                np.array(kv_lens),
+                Hq,
+                Hkv,
+                D,
+                null_requests=null,
+                kv_indptr=np.array(indptr),
+                **dict(opts, causal=not causal),
+            )
+            tpt = 128 // (Hq // Hkv)
+            tile_ends = [
+                (-(-L // 128), -(-(L - n + min(tpt, n)) // 128))
+                for n, L in zip(q_lens, kv_lens, strict=True)
+                if n and L
+            ]
+            differs = any(whole != first for whole, first in tile_ends)
+            assert (other.desc != got.desc) == differs, (case, q_lens, kv_lens)
+            mode_matters += differs
         assert got.groups == ref.groups and got.group_inkernel == ref.group_inkernel
         assert got.fixup_groups == ref.fixup_groups and got.ws_rows == ref.ws_rows
         assert (got.num_units, got.num_groups, got.num_fixup_groups) == (
@@ -3846,7 +5526,8 @@ def test_planner_decode_arrays_equal_the_reference():
     # fused plans and split plans of both fold placements
     assert (False, False, False) in kinds
     assert any(k[1] for k in kinds) and any(k[2] for k in kinds)
-    assert 100 < rewritten < 400  # both ways of planning the next step were taken
+    assert 100 < rewritten < 600  # both ways of planning the next step were taken
+    assert modes[False] > 100 and mode_matters > 10, (modes, mode_matters)
 
 
 def _prefix_tables(pr: Problem, kv_lens, reqs=None):
@@ -3881,7 +5562,14 @@ def _sink_only_lse(sinks, base="log2"):
 
 
 def _eager_decode(
-    pr: Problem, q, kv_lens, q_len, window_left=-1, run_kw=None, reqs=None
+    pr: Problem,
+    q,
+    kv_lens,
+    q_len,
+    window_left=-1,
+    run_kw=None,
+    reqs=None,
+    is_causal=None,
 ):
     """An eager batch-invariant decode of the requests with keys (``kv_lens[b] > 0``): ``(live rows, result)``, the result
     ``None`` when no request has keys."""
@@ -3911,6 +5599,7 @@ def _eager_decode(
         q_data_type=torch.bfloat16,
         kv_data_type=torch.bfloat16,
         q_len_per_req=q_len,
+        is_causal=is_causal,
     )
     return rows, w.run(q[rows].contiguous(), pr.cache("NHD"), **(run_kw or {}))
 
@@ -3919,6 +5608,8 @@ class _GraphDecode:
     """A ``use_cuda_graph=True`` batch-invariant decode wrapper over persistent buffers: ``run()`` is captured once, after
     the first plan, and every later step is a replan (``plan`` / ``fast_decode_plan`` / the ``begin_forward`` partial of
     serving engines) followed by a replay of that one graph."""
+
+    is_causal = None  # set to False for the non-causal class (multi-token decode); a full plan() states it
 
     def __init__(
         self,
@@ -3977,6 +5668,8 @@ class _GraphDecode:
         )
         opts.update(kw)
         if how == "plan":
+            if self.is_causal is not None:
+                opts = dict(opts, is_causal=self.is_causal)
             self.w.plan(*args, **opts)
         elif how == "fast":
             flashinfer.decode.fast_decode_plan(
@@ -4025,7 +5718,14 @@ class _GraphDecode:
         self.plan(kv_lens, how, reqs, **kw)
         out, lse = self.replay()
         rows, ref = _eager_decode(
-            self.pr, self.q, kv_lens, self.q_len, self.window_left, run_kw, reqs
+            self.pr,
+            self.q,
+            kv_lens,
+            self.q_len,
+            self.window_left,
+            run_kw,
+            reqs,
+            self.is_causal,
         )
         ref_out, ref_lse = ref if isinstance(ref, tuple) else (ref, None)
         null = torch.ones(out.shape[0], dtype=torch.bool, device=out.device)
@@ -4124,7 +5824,17 @@ def test_cuda_graph_fixed_launch_unit_kinds_and_budget(D, q_len):
     )
     for unit_cap, walkers in ((None, None), (64, None), (None, 7)):
         fixed = engine.FixedLaunch(
-            3, q_len, 32, 8, D, 16, cfg, workspace(dev), dev, unit_cap=unit_cap
+            3,
+            q_len,
+            32,
+            8,
+            D,
+            16,
+            cfg,
+            workspace(dev),
+            dev,
+            unit_cap=unit_cap,
+            causal=True,
         )
         if walkers and not fixed.n_pad:
             continue  # the row body walks its units on the launch grid
@@ -4456,7 +6166,9 @@ def test_fixed_launch_prefill_capacity_rule():
                     assert plan.num_units >= Hkv * 2 * (slots - 1)
 
 
-def _eager_prefill(pr: Problem, q, q_lens, kv_lens, window_left=-1, run_kw=None):
+def _eager_prefill(
+    pr: Problem, q, q_lens, kv_lens, window_left=-1, run_kw=None, causal=True
+):
     """An eager batch-invariant paged prefill of the first ``sum(q_lens)`` rows of ``q`` over the first ``kv_lens[b]`` keys
     of every request of ``pr``; ``None`` when no request has a query token."""
     total = sum(q_lens)
@@ -4480,7 +6192,7 @@ def _eager_prefill(pr: Problem, q, q_lens, kv_lens, window_left=-1, run_kw=None)
         pr.Hkv,
         pr.D,
         pr.page,
-        causal=True,
+        causal=causal,
         window_left=window_left,
         q_data_type=torch.bfloat16,
         kv_data_type=torch.bfloat16,
@@ -4494,6 +6206,7 @@ class _GraphPrefill:
     ``plan()`` with its own query and KV lengths per request slot followed by a replay of that one graph."""
 
     JUNK = 3.0
+    causal = True  # set to False for the non-causal class; every plan() states it
 
     def __init__(
         self, pr: Problem, max_rows, window_left=-1, lse=None, sinks=None, declare=True
@@ -4547,7 +6260,7 @@ class _GraphPrefill:
             device=pr.device,
         )
         opts = dict(
-            causal=True,
+            causal=self.causal,
             window_left=self.window_left,
             q_data_type=torch.bfloat16,
             kv_data_type=torch.bfloat16,
@@ -4577,7 +6290,9 @@ class _GraphPrefill:
         self.launch()
         torch.cuda.synchronize()
         total = sum(q_lens)
-        ref = _eager_prefill(self.pr, self.q, q_lens, kv_lens, self.window_left, run_kw)
+        ref = _eager_prefill(
+            self.pr, self.q, q_lens, kv_lens, self.window_left, run_kw, self.causal
+        )
         ref_out, ref_lse = ref if isinstance(ref, tuple) else (ref, None)
         if ref is not None:
             assert torch.equal(bits(self.out[:total]), bits(ref_out)), (q_lens, kv_lens)
@@ -4706,6 +6421,7 @@ def test_cuda_graph_prefill_fixed_launch_unit_kinds_and_budget(D):
             dev,
             unit_cap=unit_cap,
             max_rows=max_rows,
+            causal=True,
         )
         indptr_buf = torch.zeros(4, dtype=torch.int32, device=dev)
         indices_buf = torch.zeros(pr.kv_indices.numel(), dtype=torch.int32, device=dev)
@@ -5170,11 +6886,13 @@ def test_cuda_graph_sinks_declaration_and_neutral_arguments():
 @needs_device
 @pytest.mark.parametrize("q_len", [1, 3])
 @pytest.mark.parametrize("with_sinks", [False, True])
-def test_eager_decode_requests_without_keys(q_len, with_sinks):
+@pytest.mark.parametrize("is_causal", [None, False])
+def test_eager_decode_requests_without_keys(q_len, with_sinks, is_causal):
     """An eager decode batch with requests without keys (no pages: padded slots): they are skipped, the rows of the
     requests with keys have the bits of the batch of those requests alone, and the skipped rows hold what the class
     gives on the init state: zeros and an LSE of ``-inf``, or with sinks zeros and the LSE of the sink alone. A request
-    with some keys but fewer than its query tokens is refused, and a batch without any key gives the fills alone."""
+    with some keys but fewer than its query tokens is refused, and a batch without any key gives the fills alone. The
+    same under the non-causal class (``is_causal=False`` with several query tokens), where a request needs one key only."""
     pr = Problem([1] * 4, [3000] * 4, 32, 8, 128, 16, seed=38)
     cache = pr.cache("NHD")
     g = torch.Generator(device="cpu").manual_seed(5)
@@ -5186,13 +6904,20 @@ def test_eager_decode_requests_without_keys(q_len, with_sinks):
         workspace(pr.device), "NHD", batch_invariant=True
     )
     opts = dict(
-        q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16, q_len_per_req=q_len
+        q_data_type=torch.bfloat16,
+        kv_data_type=torch.bfloat16,
+        q_len_per_req=q_len,
+        is_causal=is_causal,
     )
+    causal = is_causal is None or q_len == 1
     for kv_lens in ([300, 0, 129, 2049], [0, 700, 0, 0], [0, 0, 0, 0]):
         w.plan(*_prefix_tables(pr, kv_lens), pr.Hq, pr.Hkv, pr.D, pr.page, **opts)
         assert (w._batch_invariant._planned.null_rows is not None) == (0 in kv_lens)
         out, lse = w.run(q, cache, **run_kw)
-        rows, ref = _eager_decode(pr, q, kv_lens, q_len, run_kw=run_kw)
+        rows, ref = _eager_decode(
+            pr, q, kv_lens, q_len, run_kw=run_kw, is_causal=is_causal
+        )
+        assert w._batch_invariant._planned.causal is causal
         null = torch.ones(out.shape[0], dtype=torch.bool, device=out.device)
         null[rows] = False
         if ref is not None:
@@ -5209,7 +6934,7 @@ def test_eager_decode_requests_without_keys(q_len, with_sinks):
         *_prefix_tables(pr, [300, 40, 129, 2049]), pr.Hq, pr.Hkv, pr.D, pr.page, **opts
     )
     assert w._batch_invariant._planned.null_rows is None
-    if q_len > 1:
+    if q_len > 1 and causal:
         with pytest.raises(bi.BatchInvariantUnsupportedError, match="request 1 with"):
             w.plan(
                 *_prefix_tables(pr, [300, q_len - 1, 129, 64]),
@@ -5240,15 +6965,23 @@ def test_prefill_empty_row_lse_bases_under_sinks_follow_the_sink_step():
     assert engine.null_row_values(None, 1) == (0.0, float("-inf"))
 
 
-def test_attention_cuda_graph_wrappers_flag_lists_the_wrappers_that_take_it():
-    """``flashinfer.batch_invariant.ATTENTION_CUDA_GRAPH_WRAPPERS`` names exactly the attention wrappers whose constructor
-    takes ``use_cuda_graph=True`` with ``batch_invariant=True``; the others refuse the flag with the typed error."""
+def test_attention_cuda_graph_wrappers_flag_names_the_paged_wrappers():
+    """``flashinfer.batch_invariant.ATTENTION_CUDA_GRAPH_WRAPPERS`` is public and names wrapper classes of ``flashinfer``
+    (device-free: nothing is constructed)."""
     assert "ATTENTION_CUDA_GRAPH_WRAPPERS" in bi.__all__
     assert set(bi.ATTENTION_CUDA_GRAPH_WRAPPERS) == {
         "BatchDecodeWithPagedKVCacheWrapper",
         "BatchPrefillWithPagedKVCacheWrapper",
     }
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    assert set(bi.ATTENTION_CUDA_GRAPH_WRAPPERS) < set(WRAPPERS)
+    assert all(hasattr(flashinfer, name) for name in bi.ATTENTION_CUDA_GRAPH_WRAPPERS)
+
+
+@needs_device
+def test_attention_cuda_graph_wrappers_flag_lists_the_wrappers_that_take_it():
+    """The flag names exactly the attention wrappers whose constructor takes ``use_cuda_graph=True`` with
+    ``batch_invariant=True``; the others refuse it with the typed error."""
+    dev = torch.device("cuda")
     ws = torch.empty(1 << 20, dtype=torch.uint8, device=dev)
     buf = lambda n: torch.zeros(n, dtype=torch.int32, device=dev)  # noqa: E731
     buffers = {
@@ -5267,6 +7000,7 @@ def test_attention_cuda_graph_wrappers_flag_lists_the_wrappers_that_take_it():
             qo_indptr_buf=buf(3), kv_indptr_buf=buf(3)
         ),
     }
+    assert set(buffers) == set(WRAPPERS)
     for name, kw in buffers.items():
         cls = getattr(flashinfer, name)
         if name in bi.ATTENTION_CUDA_GRAPH_WRAPPERS:
@@ -5350,6 +7084,253 @@ def test_cuda_graph_device_scale_tensors():
                 cold.q, cache, out=cold.out, k_scale=torch.ones((), device=pr.device)
             )
         cold.w.run(cold.q, cache, out=cold.out, k_scale=one)
+
+
+# ------------------------------------------------------------------------------------------------------ CUDA graphs x mask mode
+def _record_kernel_names(monkeypatch):
+    """The names of the kernels the engine asks for from here on (the compiled objects are the real ones)."""
+    from flashinfer.attention.batch_invariant import fixup
+    from flashinfer.attention.batch_invariant.blocks import compile as row
+    from flashinfer.attention.batch_invariant.swaps import compile as swaps
+
+    names = []
+
+    def spy(module, attr):
+        real = getattr(module, attr)
+
+        def get(*args, **kw):
+            names.append(module.kernel_name(*args, **kw))
+            return real(*args, **kw)
+
+        monkeypatch.setattr(module, attr, get)
+
+    spy(row, "get_compiled_attention")
+    spy(swaps, "get_compiled_swaps")
+    spy(fixup, "get_fixup")
+    return names
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+@pytest.mark.parametrize("members", ["plain", "lse_sinks"])
+def test_cuda_graph_noncausal_decode_replan_equals_eager(D, members, monkeypatch):
+    """``use_cuda_graph=True`` on a multi-token decode wrapper of the non-causal class (``is_causal=False``): one capture,
+    then replans through ``plan()`` and ``fast_decode_plan`` (which has no ``is_causal`` and keeps the wrapper's mode)
+    each followed by a replay, give the bits of an eager non-causal wrapper on the same batch -- with requests without
+    keys as null requests, as under the causal class. The launch's kernels are the non-causal ones of a fixed launch, by
+    name, and another mask mode after the first plan raises."""
+    names = _record_kernel_names(monkeypatch)
+    pr = Problem([1] * 4, [3000] * 4, 32, 8, D, 16, seed=41)
+    sinks = sink_logits(pr, seed=3) if members == "lse_sinks" else None
+    gd = _GraphDecode(pr, 3, lse=sinks is not None, sinks=sinks)
+    gd.is_causal = False
+    run_kw = dict(LSE, sinks=sinks) if sinks is not None else None
+    for kv_lens, how in (
+        ([300, 40, 129, 2100], "plan"),
+        ([3000, 1500, 700, 5], "fast"),
+        (
+            [513, 0, 64, 2049],
+            "partial",
+        ),  # a padded slot: a null request in this class too
+        (
+            [2, 1, 3000, 0],
+            "fast",
+        ),  # fewer keys than query tokens: members of the non-causal class
+        ([1024, 512, 2600, 77], "plan"),
+        ([0, 0, 0, 0], "fast"),
+    ):
+        gd.check(kv_lens, how, run_kw=run_kw)
+        assert gd.w._batch_invariant._planned.causal is False, (kv_lens, how)
+        assert gd.w._batch_invariant._causal is False
+    fixed = gd.w._batch_invariant._fixed
+    assert fixed.causal is False
+    member = "_nc_sink_cg" if sinks is not None else "_nc_cg"
+    launched = [n for n in names if n.endswith("_cg")]
+    assert launched and all(n.endswith(member) for n in launched), names
+    assert any(n.startswith("attn_fixup_") for n in launched) is bool(fixed.fixup_cap)
+    # the eager wrappers of the comparison ran the non-causal kernels of their own launches
+    assert all("_nc" in n for n in names), names
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="causal"):
+        gd.w.plan(
+            *_prefix_tables(pr, [300, 40, 129, 2100]),
+            pr.Hq,
+            pr.Hkv,
+            D,
+            16,
+            q_data_type=torch.bfloat16,
+            kv_data_type=torch.bfloat16,
+            q_len_per_req=3,
+            is_causal=True,
+        )
+    with pytest.raises(bi.BatchInvariantUnsupportedError):
+        gd.plan([300, 40, 129, 2100], window_left=100)  # no window in this class
+
+
+@needs_device
+def test_cuda_graph_decode_modes_differ_and_freeze():
+    """The two mask modes of a multi-token decode step are different classes under ``use_cuda_graph=True`` as they are
+    eagerly: a causal graph wrapper and a non-causal one give different bits on a batch where rows do not all see the
+    whole key range, each the bits of its eager class; a single token per request is the causal class whatever
+    ``is_causal`` says, so a one-token graph wrapper takes either value."""
+    pr = Problem([1] * 3, [3000] * 3, 32, 8, 128, 16, seed=42)
+    causal, noncausal = _GraphDecode(pr, 4), _GraphDecode(pr, 4)
+    noncausal.is_causal = False
+    kv_lens = [700, 2100, 129]
+    causal.check(kv_lens)
+    noncausal.check(kv_lens)
+    assert not torch.equal(bits(causal.out), bits(noncausal.out))
+    assert causal.w._batch_invariant._fixed.causal is True
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="causal"):
+        causal.plan(kv_lens, is_causal=False)
+    one = _GraphDecode(pr, 1)
+    one.check([300, 40, 129])
+    one.check([3000, 1500, 700], is_causal=False)
+    assert one.w._batch_invariant._fixed.causal is True
+
+
+@needs_device
+@pytest.mark.parametrize(
+    "D,Hq,Hkv", [(64, 32, 8), (128, 32, 8), (256, 32, 8), (128, 8, 8)]
+)
+def test_cuda_graph_noncausal_prefill_replan_equals_eager(D, Hq, Hkv, monkeypatch):
+    """``use_cuda_graph=True`` on the paged prefill wrapper under ``causal=False``: one capture over capacity-shaped
+    ``q`` / ``out``, then plans that change every slot's query and KV lengths (more query tokens than keys, slots without
+    rows, long key ranges under few rows) each followed by a replay, give the bits of an eager non-causal wrapper and
+    leave the rows beyond untouched. The kernels are the non-causal ones of a fixed launch; a slot with rows and no key
+    and another mask mode are refused."""
+    names = _record_kernel_names(monkeypatch)
+    pr = Problem([1] * 4, [3000] * 4, Hq, Hkv, D, 16, seed=43)
+    gp = _GraphPrefill(pr, 700)
+    gp.causal = False
+    for q_lens, kv_lens in (
+        ([300, 200, 150, 50], [300, 1200, 150, 2600]),
+        ([5, 0, 130, 0], [3000, 0, 7, 0]),
+        ([129, 1, 0, 33], [1, 3000, 77, 545]),
+        ([0, 700, 0, 0], [0, 2049, 0, 0]),
+        ([0, 0, 0, 0], [0, 40, 0, 0]),
+        ([257, 64, 250, 129], [1025, 512, 3000, 513]),
+        ([300, 200, 150, 50], [300, 1200, 150, 2600]),
+    ):
+        plan = gp.check(q_lens, kv_lens)
+        fixed = gp.w._batch_invariant._fixed
+        assert plan.num_units <= fixed.unit_cap and plan.num_groups <= fixed.group_cap
+        assert plan.num_fixup_groups <= fixed.fixup_cap
+        assert gp.w._batch_invariant._planned.causal is False
+    assert fixed.causal is False and fixed.n_pad == 0
+    launched = [n for n in names if n.endswith("_cg")]
+    assert launched and all(n.endswith("_nc_cg") for n in launched), names
+    assert all("_nc" in n for n in names), names
+    with pytest.raises(
+        bi.BatchInvariantUnsupportedError, match="request 1 with 7 query tokens"
+    ):
+        gp.plan([100, 7, 30, 0], [300, 0, 129, 0])
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="causal"):
+        gp.plan([100, 7, 30, 0], [300, 40, 129, 0], causal=True)
+
+
+@needs_device
+@pytest.mark.parametrize("lse", [dict(), dict(lse_base="ln", lse_layout="HN")])
+def test_cuda_graph_noncausal_prefill_lse_and_sinks(lse):
+    """The LSE (both bases and layouts) and sinks of the non-causal class on one captured prefill graph: the eager
+    non-causal bits after every replan, sinks read in place."""
+    pr = Problem([1] * 3, [3000] * 3, 32, 8, 128, 16, seed=44)
+    sinks = sink_logits(pr, seed=5)
+    gp = _GraphPrefill(pr, 500, lse=lse, sinks=sinks)
+    gp.causal = False
+    run_kw = dict(return_lse=True, sinks=sinks, **lse)
+    for q_lens, kv_lens in (
+        ([100, 7, 300], [300, 40, 129]),
+        ([0, 390, 10], [0, 3000, 700]),
+        ([64, 64, 64], [513, 2049, 1]),
+    ):
+        gp.check(q_lens, kv_lens, run_kw=run_kw, has_sinks=True)
+    sinks.add_(1.5)  # read in place by the next replay
+    gp.check([100, 7, 300], [300, 40, 129], run_kw=run_kw)
+
+
+@needs_device
+def test_fast_decode_plan_keeps_the_mask_mode_of_the_last_plan():
+    """``fast_decode_plan`` has no ``is_causal``: on an eager batch-invariant wrapper too, a multi-token replan through it
+    keeps the mask mode of the wrapper's last ``plan()`` instead of falling back to the causal class, and a one-token
+    replan is the causal class."""
+    pr = Problem([1] * 3, [3000] * 3, 32, 8, 128, 16, seed=45)
+    cache = pr.cache("NHD")
+    g = torch.Generator(device="cpu").manual_seed(6)
+    q = (torch.randn(9, pr.Hq, pr.D, generator=g) * 1.5).to(torch.bfloat16)
+    q = q.to(pr.device)
+    kw = dict(q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16, q_len_per_req=3)
+    w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        workspace(pr.device), "NHD", batch_invariant=True
+    )
+    outs = {}
+    for is_causal in (True, False):
+        w.plan(
+            *_prefix_tables(pr, [300, 40, 129]),
+            32,
+            8,
+            128,
+            16,
+            is_causal=is_causal,
+            **kw,
+        )
+        assert w._batch_invariant._planned.causal is is_causal
+        tables = _prefix_tables(pr, [3000, 1500, 700])
+        flashinfer.decode.fast_decode_plan(w, *tables, 32, 8, 128, 16, **kw)
+        assert w._batch_invariant._planned.causal is is_causal
+        outs[is_causal] = bits(w.run(q, cache)).clone()
+        _, ref = _eager_decode(pr, q, [3000, 1500, 700], 3, is_causal=is_causal)
+        assert torch.equal(outs[is_causal], bits(ref))
+    assert not torch.equal(outs[True], outs[False])
+    # one token per request: the causal class, whatever the last plan was
+    flashinfer.decode.fast_decode_plan(
+        w, *tables, 32, 8, 128, 16, **dict(kw, q_len_per_req=1)
+    )
+    assert w._batch_invariant._planned.causal is True
+
+
+@needs_device
+@pytest.mark.parametrize("kind", ["decode", "prefill"])
+def test_cuda_graph_buffers_over_the_fixed_tables_are_refused(kind):
+    """The buffer checks of ``run()`` on a ``use_cuda_graph=True`` wrapper: an LSE buffer, sinks or an output that shares
+    bytes with the fixed launch's tables (the counts, the descriptors, the groups, the arrival counters), with the
+    page-table buffers or with the float workspace is refused before anything is captured."""
+    pr = Problem([1] * 3, [3000] * 3, 32, 8, 128, 16, seed=46)
+    cache = pr.cache("NHD")
+    if kind == "decode":
+        g = _GraphDecode(pr, 1)
+        g.plan([300, 40, 129])
+    else:
+        g = _GraphPrefill(pr, 64)
+        g.plan([10, 7, 30], [300, 40, 129])
+    d = g.w._batch_invariant
+    fixed = d._fixed
+    rows = g.q.shape[0]
+    assert fixed.table.numel() * 4 >= rows * pr.Hq * 4 + pr.Hq * 4
+
+    def f32(t, n):  # n fp32 over the first bytes of an int32 / uint8 tensor
+        return t.view(torch.uint8).reshape(-1)[: n * 4].view(torch.float32)
+
+    ws = d.workspace
+    assert ws.numel() >= rows * pr.Hq * pr.D * 2
+    for lse in (
+        f32(fixed.table, rows * pr.Hq),  # the counts and the first descriptors
+        f32(fixed.desc, rows * pr.Hq),
+        f32(ws, rows * pr.Hq),
+    ):
+        with pytest.raises(bi.BatchInvariantUnsupportedError, match="lse buffer"):
+            g.w.run(g.q, cache, return_lse=True, lse=lse.view(rows, pr.Hq))
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="sinks"):
+        g.w.run(g.q, cache, sinks=f32(ws, pr.Hq))
+    out_ws = (
+        ws.view(torch.uint8).reshape(-1)[: g.q.numel() * 2].view(torch.bfloat16)
+    ).view_as(g.q)
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="workspace"):
+        g.w.run(g.q, cache, out=out_ws)
+    # nothing was frozen by the refused runs: the wrapper still captures and replays
+    if kind == "decode":
+        g.check([300, 40, 129])
+    else:
+        g.check([10, 7, 30], [300, 40, 129])
 
 
 # ------------------------------------------------------------------------------------------------------ small pages
