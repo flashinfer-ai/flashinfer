@@ -2901,9 +2901,19 @@ _CAKE_MLA_AUTO_OFFERS: Dict[
         ("mla_bf16_splitkv", 4096, 1, 1),
         ("mla_bf16_splitkv", 8192, 2, 7),
         ("mla_bf16_splitkv", 16384, 1, 3),
+        ("mla_bf16_splitkv", 32768, 2, 3),
         ("mla_bf16_vquarter", 128, 1, 15),
         ("mla_bf16_vquarter", 256, 1, 15),
         ("mla_bf16_vquarter", 512, 1, 15),
+    ),
+    ("sm_100a", 148, "bfloat16", 32, 1, True): (
+        ("mla_bf16_splitkv", 4096, 1, 1),
+        ("mla_bf16_splitkv", 8192, 2, 3),
+        ("mla_bf16_splitkv", 16384, 1, 3),
+        ("mla_bf16_splitkv", 32768, 1, 1),
+        ("mla_bf16_splitkv", 65536, 1, 3),
+        ("mla_bf16_splitkv", 131072, 1, 1),
+        ("mla_bf16_vquarter", 1024, 8, 15),
     ),
     ("sm_100a", 148, "bfloat16", 32, 2, False): (
         ("mla_bf16_clc", 512, 64, 127),
@@ -2913,9 +2923,14 @@ _CAKE_MLA_AUTO_OFFERS: Dict[
         ("mla_bf16_splitkv", 4096, 2, 3),
         ("mla_bf16_splitkv", 8192, 1, 3),
         ("mla_bf16_splitkv", 16384, 2, 3),
+        ("mla_bf16_splitkv", 32768, 2, 3),
         ("mla_bf16_vquarter", 128, 1, 7),
         ("mla_bf16_vquarter", 256, 1, 7),
         ("mla_bf16_vquarter", 512, 1, 7),
+    ),
+    ("sm_100a", 148, "bfloat16", 32, 2, True): (
+        ("mla_bf16_splitkv", 4096, 2, 3),
+        ("mla_bf16_splitkv", 8192, 1, 3),
     ),
     ("sm_100a", 148, "bfloat16", 64, 1, False): (
         ("mla_bf16_splitkv", 4096, 1, 1),
@@ -2925,13 +2940,27 @@ _CAKE_MLA_AUTO_OFFERS: Dict[
         ("mla_bf16_vquarter", 256, 1, 15),
         ("mla_bf16_vquarter", 512, 1, 15),
     ),
+    ("sm_100a", 148, "bfloat16", 64, 1, True): (
+        ("mla_bf16_splitkv", 4096, 1, 1),
+        ("mla_bf16_splitkv", 8192, 1, 3),
+        ("mla_bf16_splitkv", 16384, 1, 1),
+        ("mla_bf16_splitkv", 32768, 1, 1),
+        ("mla_bf16_splitkv", 65536, 1, 1),
+        ("mla_bf16_vquarter", 1024, 8, 15),
+    ),
     ("sm_100a", 148, "bfloat16", 64, 2, False): (
         ("mla_bf16_splitkv", 4096, 2, 3),
         ("mla_bf16_splitkv", 8192, 1, 3),
         ("mla_bf16_splitkv", 16384, 1, 3),
+        ("mla_bf16_splitkv", 32768, 2, 3),
         ("mla_bf16_vquarter", 128, 1, 7),
         ("mla_bf16_vquarter", 256, 1, 7),
         ("mla_bf16_vquarter", 512, 1, 7),
+    ),
+    ("sm_100a", 148, "bfloat16", 64, 2, True): (
+        ("mla_bf16_splitkv", 4096, 2, 3),
+        ("mla_bf16_splitkv", 8192, 1, 3),
+        ("mla_bf16_splitkv", 16384, 1, 1),
     ),
     ("sm_100a", 148, "float8_e4m3fn", 64, 1, False): (
         ("mla_fp8_page64_pdl", 128, 16, 63),
@@ -2962,6 +2991,13 @@ _CAKE_MLA_AUTO_OFFERS: Dict[
         ("mla_bf16_vquarter", 512, 1, 15),
         ("mla_bf16_vquarter", 1024, 8, 15),
     ),
+    ("sm_103a", 152, "bfloat16", 32, 1, True): (
+        ("mla_bf16_splitkv", 4096, 1, 1),
+        ("mla_bf16_splitkv", 8192, 2, 7),
+        ("mla_bf16_splitkv", 16384, 1, 1),
+        ("mla_bf16_splitkv", 32768, 1, 1),
+        ("mla_bf16_vquarter", 1024, 8, 15),
+    ),
     ("sm_103a", 152, "bfloat16", 32, 2, False): (
         ("mla_bf16_clc", 1024, 64, 127),
         ("mla_bf16_clc", 2048, 64, 255),
@@ -2975,14 +3011,26 @@ _CAKE_MLA_AUTO_OFFERS: Dict[
         ("mla_bf16_vquarter", 256, 1, 7),
         ("mla_bf16_vquarter", 512, 1, 7),
     ),
+    ("sm_103a", 152, "bfloat16", 32, 2, True): (
+        ("mla_bf16_splitkv", 4096, 2, 3),
+        ("mla_bf16_splitkv", 8192, 2, 3),
+    ),
     ("sm_103a", 152, "bfloat16", 64, 1, False): (
         ("mla_bf16_splitkv", 4096, 1, 1),
+        ("mla_bf16_splitkv", 8192, 1, 1),
         ("mla_bf16_splitkv", 8192, 4, 7),
         ("mla_bf16_splitkv", 16384, 1, 1),
         ("mla_bf16_splitkv", 16384, 4, 7),
         ("mla_bf16_vquarter", 128, 1, 15),
         ("mla_bf16_vquarter", 256, 1, 15),
         ("mla_bf16_vquarter", 512, 1, 15),
+        ("mla_bf16_vquarter", 1024, 8, 15),
+    ),
+    ("sm_103a", 152, "bfloat16", 64, 1, True): (
+        ("mla_bf16_splitkv", 4096, 1, 1),
+        ("mla_bf16_splitkv", 8192, 1, 1),
+        ("mla_bf16_splitkv", 16384, 1, 1),
+        ("mla_bf16_splitkv", 32768, 1, 1),
         ("mla_bf16_vquarter", 1024, 8, 15),
     ),
     ("sm_103a", 152, "bfloat16", 64, 2, False): (
@@ -2996,6 +3044,10 @@ _CAKE_MLA_AUTO_OFFERS: Dict[
         ("mla_bf16_vquarter", 256, 1, 7),
         ("mla_bf16_vquarter", 512, 1, 7),
         ("mla_bf16_vquarter", 1024, 4, 7),
+    ),
+    ("sm_103a", 152, "bfloat16", 64, 2, True): (
+        ("mla_bf16_splitkv", 8192, 2, 3),
+        ("mla_bf16_splitkv", 16384, 1, 1),
     ),
     ("sm_103a", 152, "float8_e4m3fn", 64, 1, False): (
         ("mla_fp8_page64_pdl", 128, 16, 63),
@@ -7622,3 +7674,50 @@ def xqa_batch_decode_with_kv_cache_mla(
         "xqa_batch_decode_mla", [backend], _XQA_MLA_TUNING_CONFIG, inputs
     )
     return runner(inputs, tactic=tactic)
+
+
+@flashinfer_experimental_api(
+    feature="Cake MLA decode over the TensorRT-LLM fp4_mla cache (SM100/SM103)"
+)
+def prepare_fp4_mla_decode(
+    *,
+    batch: int,
+    q_len: int,
+    num_heads: int,
+    page_table_width: int,
+    device: Optional[torch.device] = None,
+    max_splits: int = 16,
+    max_kv: Optional[int] = None,
+    backend: str = "cake",
+):
+    """Plan an MLA decode over TensorRT-LLM's ``fp4_mla`` KV cache.
+
+    Returns a runner for one bucket (``batch`` requests of ``q_len`` query
+    tokens and ``num_heads`` heads, at most 128, over a page table
+    ``page_table_width`` pages wide) on ``device``; calling it with the
+    layer's cache views (the KV pages, their K scales and the MLA V-scale
+    pool), the step's prequantized query and scales, the page table, the KV
+    lengths and the FP32 global scales writes the caller-owned
+    BF16 output ``[batch * q_len * num_heads, 512]`` with no CUDA allocation.
+    The decode reads its V scales from the V-scale pool (TensorRT-LLM's
+    ``v_pool``: 4,096-byte pages at a 4,096-byte stride, addressed by the page
+    ids of the KV pages); a pool in any other layout is refused.
+    ``max_kv``, when given, bounds every KV length of every call of the
+    runner (it selects the decode build, never the split count).
+    Requires compute capability 10.0 or 10.3.  See
+    ``flashinfer/experimental/cake_fp4_mla_decode/README.md``.
+    """
+    if backend != "cake":
+        raise ValueError("The fp4_mla cache decode currently supports backend='cake'")
+    from ..experimental.cake_fp4_mla_decode.cake_backend import plan_fp4_mla_decode
+
+    return plan_fp4_mla_decode(
+        batch=batch,
+        q_len=q_len,
+        num_heads=num_heads,
+        page_table_width=page_table_width,
+        device=device,
+        max_splits=max_splits,
+        max_kv=max_kv,
+        backend="cake",
+    )
