@@ -964,13 +964,18 @@ class Sm120Fc2CombineKernel(Sm120MegaMoEMxfp8SwapABKernel):
             k2_ready_wait_ns = cutlass.Int64(0)
             while work_tile_info.is_valid_tile:
                 iket.range_push('tma_token_fc2')
+                # FC1 ready block holding this K2 token tile. Multiply before
+                # dividing: with a K2 token tile narrower than the K1 ready
+                # tile (N32 under N64) the constant ratio truncated to 0 and
+                # every tile of an expert waited on the bundle counters of the
+                # expert's first ready block (FlashInfer adaptation, VENDOR.md).
                 counter_slot = (
                     work_tile_info.cumulative_token_block_count
-                    + work_tile_info.tile_n_idx
-                    * cutlass.Int32(
-                        self.mma_tiler[1]
-                        // self.fc1_ready_tile_tokens
+                    + (
+                        work_tile_info.tile_n_idx
+                        * cutlass.Int32(self.mma_tiler[1])
                     )
+                    // cutlass.Int32(self.fc1_ready_tile_tokens)
                 )
                 if cutlass.const_expr(token_comm_args is None):
                     counter_ptr = fc1_done_counter.iterator + counter_slot

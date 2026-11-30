@@ -719,6 +719,142 @@ def test_sm120_w4a8_four_rank_tail_wave_and_cuda_graph_replay(
         layer.destroy()
 
 
+def _power_law_problem(
+    rank: int, world_size: int, *, tokens: int, capacity: int, seed: int
+) -> dict:
+    """DSv4.1-Flash geometry with Zipf(1.2) routing whose hot experts are the
+    same on every source rank: an owner receives hundreds of rows (several
+    64-row K1 ready blocks) for a few experts."""
+    from flashinfer.moe_ep import MoEWeightPack, MoEEpTensors
+
+    hidden, intermediate, experts, topk = 5120, 2304, 384, 6
+    local_experts = experts // world_size
+    weight_generator = torch.Generator(device="cuda").manual_seed(777 + rank)
+    w13 = _packed_e2m1(
+        (local_experts, 2 * intermediate, hidden // 2), weight_generator
+    )
+    w2 = _packed_e2m1((local_experts, hidden, intermediate // 2), weight_generator)
+    scale_dtype = torch.float8_e8m0fnu
+    w13_scale = torch.full(
+        (local_experts, 2 * intermediate, hidden // 32),
+        127,
+        dtype=torch.uint8,
+        device="cuda",
+    ).view(scale_dtype)
+    w2_scale = torch.full(
+        (local_experts, hidden, intermediate // 32),
+        127,
+        dtype=torch.uint8,
+        device="cuda",
+    ).view(scale_dtype)
+    generator = torch.Generator(device="cuda").manual_seed(seed * 100 + rank)
+    hidden_states = (
+        torch.randn(
+            tokens, hidden, dtype=torch.bfloat16, device="cuda", generator=generator
+        )
+        * 0.125
+    )
+    probability = (
+        1.0 / torch.arange(1, experts + 1, device="cuda", dtype=torch.float32) ** 1.2
+    )
+    permutation = torch.randperm(
+        experts,
+        device="cuda",
+        generator=torch.Generator(device="cuda").manual_seed(seed),
+    )
+    probability = probability[permutation.argsort()]
+    topk_ids = torch.multinomial(
+        probability.expand(tokens, experts),
+        topk,
+        replacement=False,
+        generator=generator,
+    )
+    topk_weights = torch.softmax(
+        torch.randn(tokens, topk, device="cuda", generator=generator), dim=1
+    )
+    return {
+        "hidden": hidden,
+        "intermediate": intermediate,
+        "experts": experts,
+        "topk": topk,
+        "capacity": capacity,
+        "weights": MoEWeightPack(w13, w2, w13_scale, w2_scale),
+        "inputs": MoEEpTensors(
+            hidden_states=hidden_states,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights.float(),
+        ),
+    }
+
+
+@pytest.mark.usefixtures("require_sm120_w4a8_green_context")
+@pytest.mark.gpu_4
+@pytest.mark.arch_sm120
+def test_sm120_w4a8_four_rank_hot_expert_k2_n32_under_k1_n64() -> None:
+    """8-warp K2 N32 token tiles under 64-row K1 ready blocks (the DSv4.1 EP4
+    T320..512 selection) with hot multi-block experts.
+
+    Each K2 token tile must wait on the FC2-K bundle counters of its own K1
+    ready block. A tile index scaled by ``32 // 64 == 0`` made every tile of
+    an expert wait on the expert's first block, so tiles in later blocks
+    could load FC1 output before K1 wrote it: whole 32/64-row groups of a
+    hot expert differed between calls."""
+    import torch.distributed as dist
+
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size != 4:
+        pytest.skip("requires exactly four ranks")
+    rank = int(os.environ["RANK"])
+    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+    tokens = 384
+    problem = _power_law_problem(
+        rank, world_size, tokens=tokens, capacity=512, seed=11 + tokens
+    )
+    knobs = {
+        "k1_tile": (64, 64, 128),
+        "k2_tile": (64, 32, 128),
+        "k2_warps": 8,
+        "k2_tail_reclaim": False,
+        "rank_local_combine": False,
+    }
+    layer = _make_layer(rank, world_size, problem, knobs=knobs)
+    try:
+        eager_outputs = []
+        for _ in range(4):
+            layer.stage_inputs(problem["inputs"], compile_tokens_per_rank=tokens)
+            eager_outputs.append(layer.compute_staged(output=None).clone())
+        torch.cuda.synchronize()
+        dist.barrier()
+        execution = layer._workspace._executions[tokens]
+        assert execution.spec.kernel.k1_tile[1] == 64
+        assert execution.spec.kernel.k2_tile[1] == 32
+        for output in eager_outputs[1:]:
+            torch.testing.assert_close(eager_outputs[0], output, atol=0.0, rtol=0.0)
+
+        reference = _torch_reference(_global_weight_problem(problem))
+        rel_l2 = (eager_outputs[0].float() - reference).norm() / reference.norm()
+        assert rel_l2.item() < 0.03, f"rank {rank} rel_l2={rel_l2.item():.5f}"
+        del reference
+
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            layer.stage_inputs(problem["inputs"], compile_tokens_per_rank=tokens)
+            captured = layer.compute_staged(output=None)
+        dist.barrier()
+        replay_count = int(os.environ.get("FLASHINFER_MEGAMOE_REPLAY_ITERS", "16"))
+        replays = []
+        for _ in range(replay_count):
+            graph.replay()
+            replays.append(captured.clone())
+        torch.cuda.synchronize()
+        dist.barrier()
+        for replay in replays:
+            torch.testing.assert_close(eager_outputs[0], replay, atol=0.0, rtol=0.0)
+    finally:
+        layer.destroy()
+
+
 @pytest.mark.usefixtures("require_sm120_w4a8_green_context")
 @pytest.mark.gpu_8
 @pytest.mark.arch_sm120

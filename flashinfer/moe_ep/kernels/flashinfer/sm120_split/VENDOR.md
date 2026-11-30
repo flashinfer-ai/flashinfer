@@ -294,6 +294,19 @@ These are preserved when applying upstream kernel changes:
 - `sm120_mma.py`: both the scalar-scale and the packed-scale MMA issue paths
   mark the warp-collective `mma.sync` as side-effecting (#9651), so every
   lane issues it even when only some lanes consume the accumulator.
+- `kernel_fc2_combine.py` (8-warp K2): the FC1 ready-block counter slot of a
+  K2 token tile is `cumulative_token_block_count + tile_n_idx * N_k2 //
+  fc1_ready_tile_tokens` (multiply first, as in the base K2 path of
+  `kernel_fc12.py` and in the N16 dual-group K2). Upstream scales
+  `tile_n_idx` by the constant `N_k2 // fc1_ready_tile_tokens`, which is 0
+  for a K2 token tile narrower than the K1 ready tile (the DSv4.1 EP4
+  T320..512 selection: K1 N64, K2 N32), so every K2 tile of an expert waited
+  on the FC2-K bundle counters of the expert's first ready block. K1 queues a
+  ready block's K2 tiles when its last bundle completes, so a tile of a later
+  block could TMA-load FC1 output bundles K1 had not written yet: whole
+  32/64-row groups of hot (multi-block) experts were wrong in some calls
+  (power-law routing; EP4 T384/T512). Unchanged when the K2 tile is at least
+  the ready tile.
 - Vendored import paths (`src/token_comm.py` imports
   `moe_sm120_mxfp4mxfp8_split.moe_utils`) and release-prepared comments.
 - `runtime/green_context.py` injects the native Green Context graph as a
