@@ -220,12 +220,14 @@ struct KernelParamsBase {
 };
 
 #if defined(__CUDACC__)
-// Tokens that carry routing: the host count, clamped by the optional device count.
+// Tokens that carry routing: the host count, clamped by the optional device count. A value below
+// zero counts as zero: the histogram and offsets kernels size unsigned loops from its product with
+// the top-k.
 template <typename KernelParams>
 __device__ __forceinline__ int32_t routingActiveTokenCount(KernelParams const& params) {
   return params.mPtrNumActiveTokens == nullptr
              ? params.mNumTokens
-             : min(params.mNumTokens, __ldg(params.mPtrNumActiveTokens));
+             : max(0, min(params.mNumTokens, __ldg(params.mPtrNumActiveTokens)));
 }
 #endif
 
