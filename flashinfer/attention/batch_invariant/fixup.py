@@ -57,6 +57,27 @@ _NEG_INF = float("-inf")
 
 
 @cute.jit
+def finish(x: Float32, inv: Float32, vs: Float32, scaled: cutlass.Constexpr) -> Float32:
+    """The epilogue chain before the conversion, in one place for every epilogue site (the fused unit's, the in-kernel fold's
+    and the fixup kernel's): ``add(mul(x, inv), +0)`` for the bf16 class; ``add(mul(mul(x, inv), vs), +0)`` for the fp8-KV
+    classes (``scaled``: one ``mul.rn`` by the value scale ``vs``), then the caller's single ``cvt.rn``."""
+    y = CuteF32.mul(x, inv)
+    if cutlass.const_expr(scaled):
+        y = CuteF32.mul(y, vs)
+    return CuteF32.add(y, Float32(0.0))
+
+
+def finish2(x, inv, vs, scaled: bool):
+    """``finish`` on two elements per packed instruction (``mul.rn.f32x2`` / ``add.rn.f32x2``: the same per-element ops, a packing
+    placement) for the row body's epilogue pieces; ``x`` is a pair, the result a pair. Plain Python: trace-time structure."""
+    zero = Float32(0.0)
+    y = CuteF32.mul2(x, (inv, inv))
+    if scaled:
+        y = CuteF32.mul2(y, (vs, vs))
+    return CuteF32.add2(y, (zero, zero))
+
+
+@cute.jit
 def fold_row_state(
     mWs: cute.Tensor,
     slot: Int32,
@@ -194,6 +215,8 @@ def fold_row(
     C: cutlass.Constexpr,
     PF: cutlass.Constexpr,
     WS: cutlass.Constexpr,
+    vs: Float32,
+    scaled: cutlass.Constexpr,
     mLse: cute.Tensor,
     mSink: cute.Tensor,
     lse_mode: Int32,
@@ -202,10 +225,11 @@ def fold_row(
     sinks: cutlass.Constexpr = False,
 ):
     """Row ``r`` of a split group, output columns ``[d0, d0 + VEC)``: the chunk-order fold of the row's present chunks from the
-    init state (``fold_row_state``, the single implementation), then the epilogue to the output row and, from the thread of
-    column 0, the LSE member (``lse_mode``). ``WS`` is the workspace row
-    pitch of the head dim (``plan.ws_row(D)``: 68 / 132 / 260 at D = 64 / 128 / 256). ``causal``: the mask mode; a non-causal row's
-    present chunks are those of the whole key range ``[0, kv_len)`` (the fold of a row at the last position with no window)."""
+    init state (``fold_row_state``, the single implementation), then the epilogue to the output row (``finish``: with the value
+    scale ``vs`` for the fp8-KV classes) and, from the thread of column 0, the LSE member (``lse_mode``; the value scale never
+    enters it). ``WS`` is the workspace row pitch of the head dim (``plan.ws_row(D)``: 68 / 132 / 260 at
+    D = 64 / 128 / 256). ``causal``: the mask mode; a non-causal row's present chunks are those of the whole key range
+    ``[0, kv_len)`` (the fold of a row at the last position with no window)."""
     token = q_tok0 + r // g
     pos = kv_len - q_len + token
     if cutlass.const_expr(not causal):
@@ -233,9 +257,9 @@ def fold_row(
     inv, m, l = row_normaliser(mSink, kv_head * g + r % g, m, l, c, sinks)
     out_row = (q_base + token) * Hq + kv_head * g + r % g
     for e in cutlass.range_constexpr(VEC):
-        mO[(out_row.to(Int64), d0 + e)] = CuteF32.add(
-            CuteF32.mul(o[e], inv), Float32(0.0)
-        ).to(mO.element_type)
+        mO[(out_row.to(Int64), d0 + e)] = finish(o[e], inv, vs, scaled).to(
+            mO.element_type
+        )
     if (lse_mode > 0) & (d0 == 0):
         store_lse(mLse, out_row, m, l, c, lse_mode, sinks)
 
@@ -442,16 +466,20 @@ def fold_row_coop(
 
 
 class SplitKVFixup:
+    """``scaled``: the fp8-KV classes' epilogue (one ``mul.rn`` by the value scale ``vs`` before the conversion); the bf16 class's
+    kernel ignores ``vs``. The value scale multiplies the output alone: the LSE member is stored from the row's ``(m, l)``."""
+
     def __init__(
         self,
         D: int,
         g: int,
+        scaled: bool = False,
         pdl: bool = PDL,
         *,
         causal: bool = True,
         sinks: bool = False,
     ):
-        self.D, self.g, self.pdl = D, g, pdl
+        self.D, self.g, self.scaled, self.pdl = D, g, scaled, pdl
         self.causal = causal  # the mask mode (a class dimension; compile-time)
         self.sinks = sinks  # the sink step after the fold: a kernel of its own
         self.C = chunk_len(D)
@@ -467,6 +495,7 @@ class SplitKVFixup:
         mGroups: cute.Tensor,
         c: Float32,
         nc: Float32,
+        vs: Float32,
         window_left: Int32,
         Hq: Int32,
         num_groups: Int32,
@@ -486,6 +515,7 @@ class SplitKVFixup:
             mGroups,
             c,
             nc,
+            vs,
             window_left,
             Hq,
             num_groups,
@@ -507,6 +537,7 @@ class SplitKVFixup:
         mGroups: cute.Tensor,
         c: Float32,
         nc: Float32,
+        vs: Float32,
         window_left: Int32,
         Hq: Int32,
         num_groups: Int32,
@@ -600,8 +631,8 @@ class SplitKVFixup:
                 head = mGroups[(grp, G_KVHEAD)] * g + rr % g
                 inv, m, l = row_normaliser(mSink, head, m, l, c, self.sinks)
                 for e in cutlass.range_constexpr(V):
-                    mO[(out_row.to(Int64), d0 + e)] = CuteF32.add(
-                        CuteF32.mul(o[e], inv), Float32(0.0)
+                    mO[(out_row.to(Int64), d0 + e)] = finish(
+                        o[e], inv, vs, self.scaled
                     ).to(mO.element_type)
                 if (lse_mode > 0) & (tidx % thr_per_row == 0):
                     store_lse(mLse, out_row, m, l, c, lse_mode, self.sinks)
@@ -613,18 +644,29 @@ MAX_GRID_Y = (
 )
 
 
-def kernel_name(D: int, g: int, *, causal: bool = True, sinks: bool = False) -> str:
+def kernel_name(
+    D: int,
+    g: int,
+    scaled: bool = False,
+    *,
+    causal: bool = True,
+    sinks: bool = False,
+) -> str:
     return jit.sanitize_symbol_name(
         f"attn_fixup_d{D}_g{g}_pdl{int(PDL)}"
+        + ("_vs" if scaled else "")
         + ("" if causal else "_nc")
         + ("_sink" if sinks else "")
     )
 
 
 @functools.cache
-def get_fixup(D: int, g: int, *, causal: bool = True, sinks: bool = False):
-    """``sinks``: the kernel that takes the sink step after the fold (its own name, in either mask mode)."""
-    name = kernel_name(D, g, causal=causal, sinks=sinks)
+def get_fixup(
+    D: int, g: int, scaled: bool = False, *, causal: bool = True, sinks: bool = False
+):
+    """``scaled``: the low-bit-KV classes' kernel (the value scale in the epilogue; ``_vs`` in its name). ``sinks``: the kernel
+    that takes the sink step after the fold (its own name, in either mask mode)."""
+    name = kernel_name(D, g, scaled, causal=causal, sinks=sinks)
 
     def compile_fn():
         f32, i32, bf16 = cutlass.Float32, cutlass.Int32, cutlass.BFloat16
@@ -648,7 +690,7 @@ def get_fixup(D: int, g: int, *, causal: bool = True, sinks: bool = False):
         )
         stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         return cute.compile(
-            SplitKVFixup(D, g, causal=causal, sinks=sinks),
+            SplitKVFixup(D, g, scaled, causal=causal, sinks=sinks),
             ws_fake,
             o_fake,
             lse_fake,
@@ -656,6 +698,7 @@ def get_fixup(D: int, g: int, *, causal: bool = True, sinks: bool = False):
             groups_fake,
             Float32(1.0),
             Float32(-1.0),
+            Float32(1.0),
             Int32(-1),
             Int32(1),
             Int32(1),
