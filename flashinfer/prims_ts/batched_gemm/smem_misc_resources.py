@@ -36,6 +36,7 @@ from cutlass.experimental.task_scheduling.resources import (
     WorkQueue,
     WorkTileInfo,
     consumer_work,
+    producer_work,
 )
 from cutlass.utils.dynamic_persistent_tile_scheduler import (
     ClcDynamicPersistentTileScheduler,
@@ -493,8 +494,9 @@ class ProxyClusterBarrierResource(MemoryResource):
             docs="Pipeline stage consumed by the cross-CTA proxy.",
         )
 
+    @producer_work
     @cute.jit
-    def producer_work(self, stage_info: StageInfo) -> None:
+    def publish_smem_writes(self, stage_info: StageInfo) -> None:
         """Publish SMEM writes before the cross-CTA proxy arrive.
 
         SyncTask reaches this point only after waiting on the gather/TMA

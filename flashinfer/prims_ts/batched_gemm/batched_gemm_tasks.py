@@ -1018,7 +1018,7 @@ def create_sync_task(
             if not releases_local_sfb:
                 proxy.try_acquire()
                 proxy.acquire()
-            proxy.producer_work()
+            proxy.publish_smem_writes()
             proxy.commit()
             if releases_local_sfb:
                 ready[-1].release()
