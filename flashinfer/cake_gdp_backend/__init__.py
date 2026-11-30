@@ -2319,9 +2319,20 @@ def _item_table(
     if host is None:
         host = torch.frombuffer(bytearray(key), dtype=torch.int32)
     copy = _copy_stream(index, device)
-    with torch.cuda.stream(copy):
-        table = torch.empty((host.numel(),), dtype=torch.int32, device=device)
-        table.copy_(host, non_blocking=True)  # pageable: staged before the call returns
+    if stream.device_index == index and torch.cuda.current_device() == index:
+        # the copy stream current while the table is allocated and written, then the caller's stream again (the
+        # current stream of the current device: what ``torch.cuda.stream(copy)`` restores, without its lookups)
+        torch.cuda.set_stream(copy)
+        try:
+            table = torch.empty((host.numel(),), dtype=torch.int32, device=device)
+            # pageable: staged before the call returns
+            table.copy_(host, non_blocking=True)
+        finally:
+            torch.cuda.set_stream(stream)
+    else:
+        with torch.cuda.stream(copy):
+            table = torch.empty((host.numel(),), dtype=torch.int32, device=device)
+            table.copy_(host, non_blocking=True)
     copy.synchronize()  # the table is complete before any stream reads it
     table.record_stream(stream)
     _ITEM_TABLES_EAGER[cache_key] = table
@@ -2512,6 +2523,7 @@ def _run_blackwell_v6(
             tiles=launch.grid,
             sm_count=sm_count,
             arch=arch,
+            stream=stream.cuda_stream,
         )
 
 
