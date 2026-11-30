@@ -112,6 +112,15 @@ _TUNE = textwrap.dedent(
 ).format(n=N, k=K)
 
 
+def _require_two_workers(monkeypatch):
+    """Skip when CPU or host-memory caps leave fewer than two workers."""
+    from flashinfer.gemm import gemm_bf16_cute_dsl_precompile as pre
+
+    monkeypatch.setenv("FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS", "2")
+    if pre._get_bf16_cute_dsl_compile_workers() < 2:
+        pytest.skip("CPU or memory limits allow fewer than two compile workers")
+
+
 def _env(workspace, **extra):
     env = dict(os.environ, FLASHINFER_WORKSPACE_BASE=str(workspace))
     env.pop("FLASHINFER_CUTE_DSL_DISABLE_CACHE", None)
@@ -151,8 +160,9 @@ def test_disabled_cache_compiles_in_process_without_artifacts(tmp_path):
     assert not any(tmp_path.rglob("*.o"))
 
 
-def test_autotune_precompiles_in_workers(tmp_path):
+def test_autotune_precompiles_in_workers(tmp_path, monkeypatch):
     """With workers the tuned kernels are compiled outside the tuning process."""
+    _require_two_workers(monkeypatch)
     env = _env(tmp_path, FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS="2")
     result = _run(_TUNE, env)
     artifacts = _artifacts(tmp_path)
@@ -171,8 +181,9 @@ def test_single_worker_falls_back_to_sequential(tmp_path):
     assert len(result["builds"]) == len(_artifacts(tmp_path)) > 4
 
 
-def test_concurrent_processes_share_one_cache(tmp_path):
+def test_concurrent_processes_share_one_cache(tmp_path, monkeypatch):
     """Processes tuning the same shapes at once all succeed on one cache."""
+    _require_two_workers(monkeypatch)
     env = _env(tmp_path, FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS="2")
     procs = [
         subprocess.Popen(
@@ -233,7 +244,8 @@ def test_precompile_deduplicates_by_compile_key(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cute_dsl_core.jit_env, "FLASHINFER_JIT_DIR", tmp_path)
     monkeypatch.setattr(cute_dsl_core, "get_tmpdir", lambda: tmp_path)
-    monkeypatch.setenv("FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS", "2")
+    # The effective count, not the request: CPU or memory caps may lower it.
+    monkeypatch.setattr(pre, "_get_bf16_cute_dsl_compile_workers", lambda: 2)
     monkeypatch.delenv("FLASHINFER_CUTE_DSL_DISABLE_CACHE", raising=False)
     mapped = []
 
