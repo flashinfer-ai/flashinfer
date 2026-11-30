@@ -156,6 +156,40 @@ def test_paged_page_sizes(page_size):
 
 
 @requires_gvr2
+@pytest.mark.parametrize(
+    "top_k,rows,ncols,next_n",
+    [
+        (4096, 8, 65536, 1),
+        (8192, 6, 32768, 1),
+        (8192, 96, 65536, 1),
+        (16384, 4, 65536, 1),
+        (4096, 8, 32768, 2),
+    ],
+    ids=lambda v: str(v),
+)
+def test_paged_large_k_matches_transformed_local(top_k, rows, ncols, next_n):
+    """top_k above 2048 (gvr_2 is the only paged backend there): the local
+    result is exact and the paged result is its page-table transform."""
+    page_size = 64
+    batch = rows // next_n
+    lg = torch.randn((rows, ncols), dtype=torch.float32, device=_DEV)
+    lens = _mixed_lens(batch, ncols, top_k, next_n, seed=rows + ncols + top_k)
+    pt = _page_table(batch, ncols, page_size, seed=41)
+    loc, pg = _run_pair(lg, lens, top_k, pt, page_size, next_n=next_n)
+    host_lens = lens.tolist()
+    for r in range(rows):
+        n = min(max(host_lens[r // next_n] - next_n + (r % next_n) + 1, 0), ncols)
+        if n > top_k:
+            got = torch.sort(lg[r].gather(0, loc[r].to(torch.int64))).values
+            ref = torch.sort(torch.topk(lg[r, :n], top_k).values).values
+            assert torch.equal(got, ref), f"row {r}: local result inexact"
+        else:
+            assert int((loc[r] >= 0).sum()) == n, f"row {r}: short row count"
+    assert _same_rows(pg < 0, loc < 0)
+    assert _same_rows(pg, _expected(loc, pt, next_n, page_size))
+
+
+@requires_gvr2
 def test_paged_next_n_shares_the_request_table():
     """next_n rows per request all map through the request's page-table row."""
     batch, next_n, ncols, top_k = 12, 3, 8192, 1024
