@@ -2201,7 +2201,9 @@ def _graph_release_word(graph) -> Optional[ctypes.c_int32]:
 def _release_split_workspaces() -> None:
     """Drop the buffers (and capture entries) of the graphs released since the last call."""
 
-    gone = {id(buf) for buf, word in _SPLIT_WS_IN_GRAPHS if word is not None and word.value}
+    gone = {
+        id(buf) for buf, word in _SPLIT_WS_IN_GRAPHS if word is not None and word.value
+    }
     if not gone:
         return
     _SPLIT_WS_IN_GRAPHS[:] = [x for x in _SPLIT_WS_IN_GRAPHS if id(x[0]) not in gone]

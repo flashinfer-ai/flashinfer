@@ -2662,9 +2662,8 @@ tvm::ffi::Bytes V6HybridLaunch(tvm::ffi::Bytes offsets, int64_t width, int64_t n
   if (ones.empty() || (!keep.empty() && static_cast<i64>(ones.size()) * num_heads < h[5])) {
     // no one-token sequence, or too few one-token row-heads for a search: the whole batch's pick,
     // as ``V6Launch`` makes it
-    Choice choice =
-        Choose(P, bt, true, route.searched() ? &E : nullptr, (flags & kE2Force) != 0,
-               route.kind == kE2Few);
+    Choice choice = Choose(P, bt, true, route.searched() ? &E : nullptr, (flags & kE2Force) != 0,
+                           route.kind == kE2Few);
     if (EmitsFromPlan(choice, flags))
       return E2EmitPlan(E, bt, choice, cu, sm_count, flags, words, 6, (flags & kE2Force) != 0);
     AppendItems(choice, cu, sm_count, flags, words);
@@ -2836,9 +2835,7 @@ tvm::ffi::Function V6HybridPair(tvm::ffi::Function first, tvm::ffi::Bytes first_
 // it took (``_split_workspace`` in __init__.py): it sets the 32-bit word ``word`` to 1 and makes no
 // CUDA call (CUDA may run it on an internal thread once the graph and every executable graph of it
 // are destroyed).
-void ReleaseWord(void* word) {
-  __atomic_store_n(static_cast<int32_t*>(word), 1, __ATOMIC_RELEASE);
-}
+void ReleaseWord(void* word) { __atomic_store_n(static_cast<int32_t*>(word), 1, __ATOMIC_RELEASE); }
 
 // The address of ``ReleaseWord`` (a ``cudaHostFn_t``).
 int64_t V6ReleaseHook() { return static_cast<int64_t>(reinterpret_cast<intptr_t>(&ReleaseWord)); }
