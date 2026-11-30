@@ -646,7 +646,7 @@ class BatchInvariantAttention:
         use_fp16_qk_reduction: bool = False,
         fixed_split_size: Optional[int] = None,
         disable_split_kv: bool = False,
-        use_token_head_sf: Optional[bool] = False,
+        use_token_head_sf: bool = False,
         rope_scale: Optional[float] = None,
         rope_theta: Optional[float] = None,
         seq_lens: Optional[torch.Tensor] = None,
@@ -654,7 +654,8 @@ class BatchInvariantAttention:
         block_tables: Optional[torch.Tensor] = None,
         kv_indptr_host: Optional[torch.Tensor] = None,
         fast: bool = False,
-        v_sf_swizzled: Optional[bool] = False,
+        keep_format: bool = False,
+        v_sf_swizzled: bool = False,
         has_sinks: Optional[bool] = None,
     ) -> None:
         """The wrappers' ``plan`` arguments; every input outside the class raises before any work. ``has_sinks`` declares
@@ -665,9 +666,10 @@ class BatchInvariantAttention:
         given, which the bytes cannot tell: ``False`` is the linear layout ``nvfp4_quantize_append_paged_kv_cache`` writes,
         ``True`` the 4-token swizzle trtllm-gen reads (``engine.check_v_sf_layout``). The K block scales are linear either way.
         The layout is an address of the same scale bytes: the class, its terms and its fingerprint do not depend on it.
-        ``use_token_head_sf`` / ``v_sf_swizzled`` of ``None``: a replan that cannot restate them
+        ``keep_format``: a replan that cannot restate ``use_token_head_sf`` / ``v_sf_swizzled``
         (``flashinfer.decode.fast_decode_plan`` has neither argument) keeps those of the wrapper's last plan, as it keeps the
-        mask mode; the KV cache dtype is an argument of that function and is restated.
+        mask mode, and the two arguments are not read; the KV cache dtype is an argument of that function and is restated.
+        The wrappers' own ``plan()`` never sets it: there the two arguments are bools and anything else raises.
 
         Arguments the class does not consume, at the values serving engines pass on every call (``neutral.py``):
         ``fixed_split_size`` of ``None`` / ``-1`` or any positive size is accepted and not used (the chunk length is a class
@@ -711,9 +713,8 @@ class BatchInvariantAttention:
                     "bf16 queries and output (the KV cache may be bf16, float8_e4m3fn, float8_e5m2 or packed NVFP4)",
                 )
         page_size = self._check_page_size(page_size)
-        if use_token_head_sf is None:
+        if keep_format:
             use_token_head_sf = self._kv_fmt in TH_KV_FMTS
-        if v_sf_swizzled is None:
             v_sf_swizzled = self._v_sf_swizzled
         try:
             engine.check_v_sf_layout(
