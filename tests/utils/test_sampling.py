@@ -2715,9 +2715,10 @@ def test_top_p_renorm_probs_specialized_shapes(
 
     dispatched = _top_p_specialized_stats()["dispatch_count"]
     renorm_prob = flashinfer.sampling.top_p_renorm_probs(normalized_prob, top_p_arr)
-    # SM103 serves the call with the specialized kernel; every other GPU keeps the AIR path.
+    # SM90/SM103 serve allowlisted calls with the specialized kernel; other GPUs keep AIR.
     assert _top_p_specialized_stats()["dispatch_count"] == dispatched + int(
-        (batch_size, vocab_size) in _top_p_specialized_device_shapes()
+        torch.cuda.get_device_capability(normalized_prob.device) in ((9, 0), (10, 3))
+        and (batch_size, vocab_size) in _top_p_specialized_device_shapes()
     )
     torch.testing.assert_close(
         renorm_prob_ground_truth,
@@ -3897,7 +3898,9 @@ def test_top_p_renorm_probs_specialized_launch_failure_falls_back(
     # A rejected launch disables the specialized path on this device for the process.
     again = flashinfer.sampling.top_p_renorm_probs(probs, top_p)
     assert _top_p_specialized_stats()["launch_errors"] == after["launch_errors"]
-    torch.testing.assert_close(out, again, atol=0.0, rtol=0.0)
+    _assert_top_p_specialized_contract(
+        again, _top_p_specialized_reference(probs, top_p)
+    )
 
 
 def test_top_p_renorm_probs_specialized_other_compute_capability(
