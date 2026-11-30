@@ -70,7 +70,10 @@ def paged_fp8_k_nvfp4_v_fmha(
     and 8/2 or 32/8 query/KV heads. The 8/1 schedule covers 1-64
     requests and 33-168 page-table columns. Ragged Q/O packing and optional FP32
     split reduction use graph-capturable scratch. Other shapes keep the
-    Triton implementations; their split decoder uses
+    Triton implementations. On SM103a, P64/H256 decode also splits the KV
+    scan for 4/1, 8/1 or 16/2 rank-local heads, up to 32 requests and
+    33-512 page-table columns, with at most one query slot per request.
+    The split decoder uses
     `4 * tokens * Hq * splits * (D + 2)` bytes for FP32 partials.
 
     Examples

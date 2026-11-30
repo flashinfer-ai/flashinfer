@@ -340,6 +340,29 @@ def test_ragged_attention_and_graph_replay(d, group):
     ],
 )
 def test_short_decode_graph(layout, width, batch, hk):
+    _check_short_decode_graph(layout, width, batch, hk, 8 if hk == 1 else 4 * hk, 128)
+
+
+@pytest.mark.parametrize("layout", ["HND", "NHD"])
+@pytest.mark.parametrize(
+    ("width", "batch", "hk", "hq"),
+    [(128, 1, 1, 4), (160, 4, 2, 16), (128, 8, 1, 8), (512, 32, 1, 4)],
+)
+def test_h256_short_decode_graph(layout, width, batch, hk, hq):
+    from unittest.mock import patch
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires SM103 H256 split decode")
+    from flashinfer.attention.kernels import mixed_kv_decode
+
+    with patch.object(
+        mixed_kv_decode, "run_decode", wraps=mixed_kv_decode.run_decode
+    ) as split:
+        _check_short_decode_graph(layout, width, batch, hk, hq, 256)
+        split.assert_called()
+
+
+def _check_short_decode_graph(layout, width, batch, hk, hq, d):
     from flashinfer.attention.mixed_kv import paged_fp8_k_nvfp4_v_fmha
 
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
@@ -356,10 +379,10 @@ def test_short_decode_graph(layout, width, batch, hk):
             return torch.empty((12, hk, 64, d), device=dev, dtype=dtype)
         return torch.empty((12, 64, hk, d), device=dev, dtype=dtype).transpose(1, 2)
 
-    k = allocate(128, fp8)
+    k = allocate(d, fp8)
     k.copy_(torch.randn(k.shape, device=dev))
-    v = allocate(64, torch.uint8).random_(0, 256)
-    sf = allocate(8, fp8)
+    v = allocate(d // 2, torch.uint8).random_(0, 256)
+    sf = allocate(d // 16, fp8)
     logical = (torch.rand(sf.shape, device=dev) + 0.0625).to(fp8)
     sf.copy_(_writer_scale_layout(logical))
     table = torch.tensor(
@@ -369,7 +392,7 @@ def test_short_decode_graph(layout, width, batch, hk):
         :batch, :width
     ].contiguous()
     states = (
-        [([8192], [0, 1]), ([8703], [0, 1])]
+        [([min(8192, width * 64)], [0, 1]), ([min(8703, width * 64 - 1)], [0, 1])]
         if batch == 1
         else [
             ([129, 0, 65, 1], [0, 1, 1, 2, 3]),
@@ -393,8 +416,8 @@ def test_short_decode_graph(layout, width, batch, hk):
             ([0] * pad + l1, [0] * pad + p1),
         ]
     lengths, offsets = states[0]
-    q = torch.randn((offsets[-1], 8 if hk == 1 else 4 * hk, 128), device=dev).to(fp8)
-    if torch.cuda.get_device_capability() == (10, 3):
+    q = torch.randn((offsets[-1], hq, d), device=dev).to(fp8)
+    if d == 128 and torch.cuda.get_device_capability() == (10, 3):
         from flashinfer.attention.kernels.mixed_kv_bulk_decode import supported
 
         assert supported(q, k, v, sf, table) == (

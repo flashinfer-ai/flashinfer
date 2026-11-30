@@ -195,19 +195,21 @@ def run(q, k, v, sf, table, seq_lens, qo_indptr, max_q_len, out, qk_scale, v_sca
                 return mixed_kv_bulk_decode.run(
                     q, k, v, sf, table, seq_lens, qo_indptr, out, qk_scale, v_scale
                 )
-    # Split decode across the KV dimension rather than serializing a long
-    # request in one CTA. Limit dispatch to the measured GQA geometry.
-    if (
-        max_q_len == 1
-        and (
-            (table.shape[0] <= 4 and table.shape[1] <= 512)
-            or (table.shape[0] <= 64 and table.shape[1] <= 160)
-        )
-        and hkv == 2
-        and q.shape[1] == 8
-        and d == 128
-        and page_size == 64
-    ):
+    # A serial KV scan underfills the GPU for narrow, rank-local GQA.
+    batch, width = table.shape
+    split_h128 = (
+        d == 128
+        and (q.shape[1], hkv) == (8, 2)
+        and ((batch <= 4 and width <= 512) or (batch <= 64 and width <= 160))
+    )
+    split_h256 = (
+        capability == (10, 3)
+        and d == 256
+        and (q.shape[1], hkv) in ((4, 1), (8, 1), (16, 2))
+        and q.shape[0] <= batch <= 32
+        and 32 < width <= 512
+    )
+    if max_q_len == 1 and page_size == 64 and (split_h128 or split_h256):
         from .mixed_kv_decode import run_decode
 
         return run_decode(
@@ -216,7 +218,6 @@ def run(q, k, v, sf, table, seq_lens, qo_indptr, max_q_len, out, qk_scale, v_sca
     # The dtype views preserve storage offsets and physical page/row strides.
     v16 = v.view(torch.uint16)
     group = q.shape[1] // hkv
-    batch = table.shape[0]
     compact = 0
     if (
         capability == (10, 3)
