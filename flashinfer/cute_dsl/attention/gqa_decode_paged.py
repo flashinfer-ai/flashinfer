@@ -545,7 +545,8 @@ class GroupedQueryAttentionDecodePaged:
         grid_y = cute.size(n_tiles)
         grid_z = cute.size(mQ_nkl.shape[2])  # l tiles
         if cutlass.const_expr(self.ragged_table_stride is not None):
-            grid_z = seqlens.shape[0]  # Single KV head; Q can contain fewer rows.
+            # Q may have fewer rows than requests; launch every request/KV head.
+            grid_z = seqlens.shape[0] * h_k
         grid_x = 1 if self.do_none_red else kv_splits
         grid = (grid_x, grid_y, grid_z)
         cluster_x = kv_splits if self.do_atomic_red else 1
@@ -772,7 +773,7 @@ class GroupedQueryAttentionDecodePaged:
         grouped_heads, prediction = mQ.shape[0]
         heads_k, batches = tiles_hb = mQ.shape[2]
         if cutlass.const_expr(self.ragged_table_stride is not None):
-            batches = cute.arch.grid_dim()[2]
+            batches = cute.arch.grid_dim()[2] // heads_k
             tiles_hb = (heads_k, batches)
         tiles_hp = cute.ceil_div(mQ.shape[0], blk_tile_hp)
         coord_hb = cute.idx2crd(coord_hb, tiles_hb)

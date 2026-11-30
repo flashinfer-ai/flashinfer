@@ -187,7 +187,7 @@ def run(q, k, v, sf, table, seq_lens, qo_indptr, max_q_len, out, qk_scale, v_sca
         raise ValueError(
             "nonempty queries require a positive launch bound and page table"
         )
-    if max_q_len == 1 and (table.shape[0] >= 8 or (hkv == 1 and q.shape[1] == 8)):
+    if max_q_len == 1 and (table.shape[0] >= 8 or hkv == 1):
         from . import mixed_kv_bulk_decode
 
         if mixed_kv_bulk_decode.supported(q, k, v, sf, table):

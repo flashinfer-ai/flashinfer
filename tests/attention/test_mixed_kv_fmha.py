@@ -122,6 +122,15 @@ def test_compact_context_batch_sizes_reuse_kernel(monkeypatch):
 @pytest.mark.parametrize("poison", ["key", "value_scale"])
 @pytest.mark.parametrize("kv_heads", [1, 2])
 def test_bulk_decode_partial_page_graph(poison, kv_heads):
+    _check_bulk_partial_page(poison, kv_heads, 8, 128)
+
+
+@pytest.mark.parametrize(("hk", "hq"), [(1, 4), (1, 8), (2, 16)])
+def test_h256_bulk_decode_partial_page_graph(hk, hq):
+    _check_bulk_partial_page("both", hk, hq, 256)
+
+
+def _check_bulk_partial_page(poison, kv_heads, hq, d):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
         pytest.skip("requires SM103a bulk decode")
     from flashinfer.attention.mixed_kv import paged_fp8_k_nvfp4_v_fmha
@@ -131,11 +140,16 @@ def test_bulk_decode_partial_page_graph(poison, kv_heads):
     lens = torch.zeros(8, device=dev, dtype=torch.int32)
     ptr = torch.ones(9, device=dev, dtype=torch.int32)
     ptr[0] = 0
-    k = torch.zeros(3, kv_heads, 64, 128, device=dev, dtype=fp8)
-    v = torch.full((3, kv_heads, 64, 64), 0x22, device=dev, dtype=torch.uint8)
-    sf = torch.ones(3, kv_heads, 64, 8, device=dev, dtype=fp8)
-    q = torch.ones(1, 8, 128, device=dev, dtype=fp8)
+    k = torch.zeros(3, kv_heads, 64, d, device=dev, dtype=fp8)
+    v = torch.full((3, kv_heads, 64, d // 2), 0x22, device=dev, dtype=torch.uint8)
+    sf = torch.ones(3, kv_heads, 64, d // 16, device=dev, dtype=fp8)
+    q = torch.ones(1, hq, d, device=dev, dtype=fp8)
     out = torch.empty_like(q, dtype=torch.bfloat16)
+    expected = torch.ones_like(out)
+    if d == 256:
+        # Different values in the two MMA tiles expose duplicate half-page reads.
+        v[..., d // 4 :].fill_(0x44)
+        expected[..., d // 2 :] = 2.0
 
     def run():
         return paged_fp8_k_nvfp4_v_fmha(
@@ -160,16 +174,16 @@ def test_bulk_decode_partial_page_graph(poison, kv_heads):
     for length in (1, 63, 64, 65, 129):
         page, last = divmod(length - 1, 64)
         lens[0] = length
-        if poison == "key":
+        if poison in ("key", "both"):
             k.zero_()
             k.view(torch.uint8)[page, :, last + 1 :] = 0x7F
-        else:
+        if poison in ("value_scale", "both"):
             logical = torch.ones_like(sf, dtype=torch.float32)
             logical[page, :, last + 1 :] = float("nan")
             sf.copy_(_writer_scale_layout(logical.to(fp8)))
         out.fill_(float("nan"))
         graph.replay()
-        torch.testing.assert_close(out, torch.ones_like(out), rtol=0.01, atol=0.003)
+        torch.testing.assert_close(out, expected, rtol=0.01, atol=0.003)
 
 
 @pytest.mark.parametrize("dim", [128, 256])
@@ -346,20 +360,30 @@ def test_short_decode_graph(layout, width, batch, hk):
 @pytest.mark.parametrize("layout", ["HND", "NHD"])
 @pytest.mark.parametrize(
     ("width", "batch", "hk", "hq"),
-    [(128, 1, 1, 4), (160, 4, 2, 16), (128, 8, 1, 8), (512, 32, 1, 4)],
+    [
+        (128, 1, 1, 4),
+        (160, 4, 2, 16),
+        (128, 8, 1, 8),
+        (128, 16, 2, 16),
+        (512, 32, 1, 4),
+        (4096, 1, 1, 4),
+        (4096, 32, 1, 8),
+    ],
 )
 def test_h256_short_decode_graph(layout, width, batch, hk, hq):
     from unittest.mock import patch
 
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
         pytest.skip("requires SM103 H256 split decode")
-    from flashinfer.attention.kernels import mixed_kv_decode
+    from flashinfer.attention.kernels import mixed_kv_bulk_decode, mixed_kv_decode
 
-    with patch.object(
-        mixed_kv_decode, "run_decode", wraps=mixed_kv_decode.run_decode
-    ) as split:
+    use_bulk = (batch >= 8 or width > 512) and (hk == 1 or layout == "HND")
+    module, name = (
+        (mixed_kv_bulk_decode, "run") if use_bulk else (mixed_kv_decode, "run_decode")
+    )
+    with patch.object(module, name, wraps=getattr(module, name)) as launch:
         _check_short_decode_graph(layout, width, batch, hk, hq, 256)
-        split.assert_called()
+        launch.assert_called()
 
 
 def _check_short_decode_graph(layout, width, batch, hk, hq, d):
@@ -402,6 +426,8 @@ def _check_short_decode_graph(layout, width, batch, hk, hq, d):
     if width == 4116:
         # One graph spans a short request and a partial final page past 256K.
         states = [([129], [0, 1]), ([256511], [0, 1])]
+    if d == 256 and batch == 1 and width == 4096:
+        states = [([129], [0, 1]), ([255999], [0, 1])]
     if batch in (2, 3):
         from itertools import accumulate
 

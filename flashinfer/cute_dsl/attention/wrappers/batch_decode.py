@@ -513,7 +513,7 @@ def _get_compiled_paged_decode_kernel(
     )
     fmha.ragged_table_stride = ragged_table_stride
     if ragged_table_stride is not None:
-        assert mixed and reduction == "kernel" and prediction == 1 and num_kv_heads == 1
+        assert mixed and reduction == "kernel" and prediction == 1
     mask_config = _get_mask_config(window_left, window_right)
     has_workspace = reduction == "kernel"
     acc_dtype = cutlass.Float32

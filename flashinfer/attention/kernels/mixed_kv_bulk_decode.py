@@ -83,31 +83,31 @@ def _finish_ragged(
 
 def supported(q, k, v, sf, table):
     b, width = table.shape
+    hq, d = q.shape[1:]
+    hk = k.shape[1]
+    h128 = d == 128 and (
+        (8 <= b <= 64 and width <= 1024 and hk in (2, 8) and hq == 4 * hk)
+        or (hk == 1 and hq == 8 and (width <= 168 or (b <= 32 and width <= 4200)))
+    )
+    h256 = (
+        d == 256
+        and b <= 32
+        and q.shape[0] <= b
+        and ((b >= 8 and width <= 512) or (hk == 1 and 512 < width <= 4096))
+        and (hq, hk) in ((4, 1), (8, 1), (16, 2))
+    )
     return (
         torch.cuda.get_device_capability(q.device) == (10, 3)
         and 1 <= b <= 1024
         and width > 32
-        and k.shape[2:] == (64, 128)
-        and q.shape[2] == 128
-        and (
-            (
-                8 <= b <= 64
-                and width <= 1024
-                and k.shape[1] in (2, 8)
-                and q.shape[1] == 4 * k.shape[1]
-            )
-            or (
-                k.shape[1] == 1
-                and q.shape[1] == 8
-                and (width <= 168 or (b <= 32 and width <= 4200))
-            )
-        )
+        and k.shape[2:] == (64, d)
+        and (h128 or h256)
         and table.stride(1) == 1
         and width <= table.stride(0) <= (2**31 - 1) // b
         and table.storage_offset() % 4 == 0
-        and k.stride(2) == 128
-        and v.stride(2) == 64
-        and sf.stride(2) == 8
+        and k.stride(2) == d
+        and v.stride(2) == d // 2
+        and sf.stride(2) == d // 16
         and all(
             t.stride(-1) == 1
             and t.storage_offset() * t.element_size() % 16 == 0
@@ -153,10 +153,13 @@ def run(q, k, v, sf, table, lens, ptr, out, scale, vscale):
     h, d = q.shape[1:]
     hk = k.shape[1]
     s = _kv_splits(b, hk, w)
+    if d == 256 and w > 512:
+        # Bound the scan per CTA on deep lists without reading device lengths.
+        # The ordinary grid-size floor still fills the GPU for small batches.
+        s = max(s, min(32, triton.next_power_of_2(w) // 128))
     mode = "none" if s == 1 else "kernel"
     ragged = (
-        hk == 1
-        and h == 8
+        ((hk == 1 and h == 8) or (d == 256 and (h, hk) in ((4, 1), (16, 2))))
         and s > 1
         and q.is_contiguous()
         and out.is_contiguous()
