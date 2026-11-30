@@ -394,6 +394,10 @@ def test_workers_run_without_a_gpu():
     major, minor = torch.cuda.get_device_capability()
     if "CUTE_DSL_ARCH" not in os.environ:
         assert env["CUTE_DSL_ARCH"] == f"sm_{major}{minor}a"
+    # The kernels compile with the experimental DSL, which reads its own
+    # variable; without it a GPU-less worker probes the driver at length.
+    if "CUTE_EXPERIMENTAL_DSL_ARCH" not in os.environ:
+        assert env["CUTE_EXPERIMENTAL_DSL_ARCH"] == env["CUTE_DSL_ARCH"]
     if "FLASHINFER_CUDA_ARCH_LIST" not in os.environ:
         archs = {tuple(a.split(".")) for a in env["FLASHINFER_CUDA_ARCH_LIST"].split()}
         assert archs == {

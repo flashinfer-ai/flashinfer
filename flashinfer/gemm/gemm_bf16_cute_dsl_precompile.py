@@ -200,10 +200,16 @@ def _worker_env(device_index: int) -> dict:
 
     env = dict(os.environ, CUDA_VISIBLE_DEVICES="")
     # The CuTe-DSL target and the FlashInfer cache directory otherwise follow
-    # the current device, which the workers do not have.
-    if "CUTE_DSL_ARCH" not in env:
+    # the current device, which the workers do not have. Each CuTe DSL reads
+    # its own variable (these kernels use the experimental one); without a
+    # device, arch detection probes the driver for about 30 s per process
+    # before it falls back.
+    arch = env.get("CUTE_DSL_ARCH")
+    if arch is None:
         major, minor = torch.cuda.get_device_capability(device_index)
-        env["CUTE_DSL_ARCH"] = f"sm_{major}{minor}{'a' if major >= 9 else ''}"
+        arch = f"sm_{major}{minor}{'a' if major >= 9 else ''}"
+    env.setdefault("CUTE_DSL_ARCH", arch)
+    env.setdefault("CUTE_EXPERIMENTAL_DSL_ARCH", arch)
     if "FLASHINFER_CUDA_ARCH_LIST" not in env:
         env["FLASHINFER_CUDA_ARCH_LIST"] = " ".join(
             f"{major}.{minor}"
