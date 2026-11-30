@@ -612,9 +612,9 @@ def test_a_graph_replayed_on_other_lengths_fails_explicitly(captured, replayed):
 
 def test_back_to_back_eager_calls_of_new_batches():
     """Eager calls of batches the process has not planned, issued back to back without a synchronization: each
-    call uploads its item table (with a split build's zeroed workspace) on the copy stream while the previous
-    call's kernel still runs.  The upload never lands in memory that kernel still uses (its workspaces freed on
-    the compute stream), so every call equals the same call made alone, bit for bit."""
+    call uploads its item table on the copy stream while the previous call's kernel still runs (a split build's
+    workspace is the stream's resident one).  The upload never lands in memory that kernel still uses (its
+    workspaces freed on the compute stream), so every call equals the same call made alone, bit for bit."""
     H = 10
     batches = [[1] * (i % 3) + [24576 - 192 * i] for i in range(8)]
     inputs = [
@@ -637,6 +637,94 @@ def test_back_to_back_eager_calls_of_new_batches():
         torch.cuda.synchronize()
         for i, (a, b) in enumerate(zip(alone, together, strict=True)):
             assert torch.equal(a[0], b[0]) and torch.equal(a[1], b[1]), f"batch {i}"
+
+
+def _resident(stream):
+    """The resident split workspace (buffer, zero words) of ``stream`` on the test device."""
+    return backend._SPLIT_WS_EAGER[(_device().index or 0, stream.cuda_stream)]
+
+
+def test_the_split_workspace_is_resident_and_left_zero():
+    """Split launches of batches of growing and shrinking N x H, slow gates (no cut saturates: every owner waits for
+    its seed-done count) and an initial state on every sequence: every launch on a stream reuses its resident
+    workspace (no fill, the same buffer while it fits), leaves the buffer's zero words zero, and gives bit for bit the
+    output and state of the same call on a fresh zeroed workspace."""
+    stream = torch.cuda.current_stream(_device())
+    batches = [
+        (10, [8192]),
+        (20, [1] * 15 + [4085]),
+        (10, [1] * 3 + [5000, 3189]),
+        (40, [8192]),
+        (10, [1] * 7 + [8185]),
+        (24, [4096]),
+        (80, [4096]),
+    ]
+    batches = [(H, lengths) for H, lengths in batches if _plan(lengths, H).split]
+    assert len(batches) >= 5, batches
+    runs = [
+        _inputs(lengths, H, [1] * len(lengths), seed=60 + i, gate_shift=6.0)
+        for i, (H, lengths) in enumerate(batches)
+    ]
+    fresh = []
+    for inputs in runs:
+        backend._SPLIT_WS_EAGER.clear()
+        fresh.append(_call(inputs, "cake"))
+        torch.cuda.synchronize()
+    backend._SPLIT_WS_EAGER.clear()
+    held = None
+    for sweep in range(2):
+        for i, inputs in enumerate(runs):
+            got = _call(inputs, "cake")
+            torch.cuda.synchronize()
+            buf, zero = _resident(stream)
+            assert not buf[: 4 * zero].any(), f"batch {i}: a seed-done word stayed set"
+            if sweep == 1:
+                # the first sweep grew the buffer to every batch: the second reuses it
+                assert buf.data_ptr() == held, f"batch {i}: the workspace was replaced"
+            assert torch.equal(got[0], fresh[i][0]), f"batch {i}: output"
+            assert torch.equal(got[1], fresh[i][1]), f"batch {i}: state"
+        held = _resident(stream)[0].data_ptr()
+
+
+def test_split_workspaces_of_streams_and_graphs_are_their_own():
+    """Two streams run split batches concurrently (no synchronization between them) while a graph captured on a third
+    stream replays: each stream has its own resident workspace, the capture took its stream's warmed one (an eager
+    call on that stream afterwards gets a new one), and every result equals the same call made alone, bit for bit."""
+    H = 10
+    a_in = _inputs([1] * 4 + [8188], H, [1] * 5, seed=71, gate_shift=6.0)
+    b_in = _inputs([3000, 5192], H, [1, 1], seed=72, gate_shift=4.0)
+    g_in = _inputs([1] * 2 + [6142], H, [1] * 3, seed=73, gate_shift=6.0)
+    alone = {
+        name: _call(x, "cake") for name, x in (("a", a_in), ("b", b_in), ("g", g_in))
+    }
+    torch.cuda.synchronize()
+    T = 6144
+    out = torch.empty(T, H, V, dtype=torch.bfloat16, device=_device())
+    state = torch.empty(3, H, V, K, device=_device())
+    graph = _graph(g_in, out, state)
+    s_a, s_b = torch.cuda.Stream(device=_device()), torch.cuda.Stream(device=_device())
+    s_g = torch.cuda.Stream(device=_device())
+    for s in (s_a, s_b, s_g):
+        s.wait_stream(torch.cuda.current_stream(_device()))
+    for round_ in range(4):
+        out.fill_(float("nan"))
+        state.fill_(float("nan"))
+        for s in (s_a, s_b, s_g):
+            s.wait_stream(torch.cuda.current_stream(_device()))
+        with torch.cuda.stream(s_a):
+            got_a = _call(a_in, "cake")
+        with torch.cuda.stream(s_b):
+            got_b = _call(b_in, "cake")
+        with torch.cuda.stream(s_g):
+            graph.replay()
+        torch.cuda.synchronize()
+        assert _resident(s_a)[0].data_ptr() != _resident(s_b)[0].data_ptr()
+        for name, got in (("a", got_a), ("b", got_b), ("g", (out, state))):
+            assert torch.equal(got[0], alone[name][0]), (round_, name, "output")
+            assert torch.equal(got[1], alone[name][1]), (round_, name, "state")
+    graphs = {t.data_ptr() for t in backend._SPLIT_WS_IN_GRAPHS}
+    for s in (s_a, s_b):
+        assert _resident(s)[0].data_ptr() not in graphs
 
 
 def test_repeated_calls_are_bitwise_equal():
