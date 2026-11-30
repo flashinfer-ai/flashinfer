@@ -12105,6 +12105,23 @@ def _heuristic_func_bmm_fp8(
         else:
             heuristic_backends.append("cudnn")
 
+    # The SM12x groupwise CUTLASS kernel underfills the device at decode M and
+    # pads unaligned weights on every call. Prefer the library backends where
+    # they win, but retain CUTLASS at tile-sized and large M where it is
+    # competitive. Autotuning still tries every suitable backend.
+    if is_sm120_supported and "cutlass_sm12x" in heuristic_backends:
+        if m <= 2:
+            sm12x_preference = ("cudnn", "cublas", "cutlass_sm12x")
+        elif m <= 32:
+            sm12x_preference = ("cutlass_sm12x", "cublas", "cudnn")
+        elif m <= 128:
+            sm12x_preference = ("cublas", "cudnn", "cutlass_sm12x")
+        else:
+            sm12x_preference = ("cutlass_sm12x", "cublas", "cudnn")
+        heuristic_backends = [
+            name for name in sm12x_preference if name in heuristic_backends
+        ] + [name for name in heuristic_backends if name not in sm12x_preference]
+
     # On SM107 cuBLAS is the faster untuned default; autotuning still tries all.
     if is_sm107_supported and "cublas" in heuristic_backends:
         heuristic_backends.remove("cublas")
