@@ -200,7 +200,8 @@ def bench_fa2(b, s, fmt, page, tensor_cores, fa2_ws, cupti):
     return r
 
 
-def _fa2_group(b, s, fmt, fa2_pages, fa2_ws, cupti, report):
+def _fa2_group(b, s, fmt, fa2_pages, fa2_ws, cupti, rnd, reported):
+    """One round of FA2 configs; prints a config's first failure in any round."""
     res = {}
     for pg in fa2_pages:
         # as for XQA: a partial last page would time a shorter context
@@ -211,9 +212,11 @@ def _fa2_group(b, s, fmt, fa2_pages, fa2_ws, cupti, report):
                 res[(pg, tc)] = bench_fa2(b, s, fmt, pg, tc, fa2_ws, cupti)
             # a kernel that is not built for this config must not stop the run
             except Exception as e:
-                if report:
+                if (fmt, pg, tc) not in reported:
+                    reported.add((fmt, pg, tc))
+                    msg = f"{type(e).__name__}: {str(e)[:160]}"
                     print(
-                        f"  fa2 {fmt} p{pg} tc={int(tc)}: {type(e).__name__}: {str(e)[:160]}",
+                        f"  fa2 {fmt} p{pg} tc={int(tc)} (round {rnd}): {msg}",
                         flush=True,
                     )
     return res
@@ -299,12 +302,13 @@ def main():
             ),
         ]
         if not args.no_fa2:
+            reported = set()  # FA2 configs whose failure was printed for this shape
             for fmt in ("fp8", "nvfp4"):
                 groups.append(
                     (
                         f"fa2 {fmt}",
-                        lambda r, b=b, s=s, fmt=fmt: _fa2_group(
-                            b, s, fmt, fa2_pages, fa2_ws, args.cupti, r == 0
+                        lambda r, b=b, s=s, fmt=fmt, rep=reported: _fa2_group(
+                            b, s, fmt, fa2_pages, fa2_ws, args.cupti, r, rep
                         ),
                     )
                 )
@@ -336,7 +340,7 @@ def main():
         )
         detail.append((b, s, r4, r8, fa2, orders, raw))
     print(f"\ndetail (median over {args.rounds} rounds, graph ms / cupti kernel ms):")
-    for b, s, r4, r8, fa2, _, _ in detail:
+    for b, s, r4, r8, fa2, _, raw in detail:
         print(
             f"  {b}x{s} nvfp4 "
             + " ".join(f"sp{k}={v[0]:.4f}/{v[1]:.4f}" for k, v in r4.items())
@@ -352,6 +356,13 @@ def main():
                     f"p{k[0]},tc{int(k[1])}={v[0]:.4f}/{v[1]:.4f}" for k, v in r.items()
                 )
             )
+            # a config missing from some rounds is left out of the medians: say so
+            ran = {k for rr in raw.get(f"fa2 {fmt}", []) for k in rr}
+            if ran - set(r):
+                left = " ".join(f"p{k[0]},tc{int(k[1])}" for k in sorted(ran - set(r)))
+                print(
+                    f"  {b}x{s} fa2 {fmt:5s} left out (failed in some rounds): {left}"
+                )
     print("\nrounds (executed order; per round, graph ms of each config):")
     for b, s, _, _, _, orders, raw in detail:
         for r, order in enumerate(orders):
