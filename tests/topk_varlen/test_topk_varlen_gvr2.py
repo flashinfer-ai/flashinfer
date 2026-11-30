@@ -764,6 +764,35 @@ def test_gvr2_large_k_exactness(top_k, batch, msl, pattern):
 
 
 @requires_gvr2
+@pytest.mark.parametrize(
+    "kv,next_n,cr,top_k",
+    [
+        ([70000, 9000, 4100, 300], 2, 1, 4096),  # MTP-2, rows around n == k
+        ([262144, 40000, 12000], 1, 4, 4096),  # compressed index space
+        ([150000, 33000], 3, 4, 8192),  # cr4 next_n=3, rows just above k
+        ([131072, 8195, 8192, 100], 2, 1, 8192),
+        ([70000, 16390], 1, 1, 16384),
+    ],
+)
+@pytest.mark.parametrize("with_values", [False, True])
+def test_gvr2_large_k_decode_modes(kv, next_n, cr, top_k, with_values):
+    """next_n > 1, compress_ratio 4 and returned values compile their own
+    large-K engines; each against the per-row oracle, with an in-range hint."""
+    seed = sum(kv) + next_n + cr + top_k
+    logits, seq_lens, pre_idx, n_r, _ = _make_varlen_case(kv, next_n, cr, top_k, seed)
+    indices, values = _run_gvr2(
+        logits,
+        seq_lens,
+        top_k,
+        pre_idx,
+        next_n=next_n,
+        compress_ratio=cr,
+        return_values=with_values,
+    )
+    _check_varlen_rows(logits, indices, n_r, top_k, values=values)
+
+
+@requires_gvr2
 @pytest.mark.parametrize("top_k,batch,msl", [(4096, 8, 65536), (8192, 64, 131072)])
 def test_gvr2_large_k_cuda_graph(top_k, batch, msl):
     """Capture then replay with logits and lengths rewritten in place, rows
@@ -828,9 +857,7 @@ def test_gvr2_large_k_rejects_windowed_mode():
     lens = torch.full((4,), 8192, dtype=torch.int32, device=_DEV)
     starts = torch.zeros(4, dtype=torch.int32, device=_DEV)
     with pytest.raises(Exception, match=r"not supported|Problem size"):
-        flashinfer.top_k_varlen(
-            logits, lens, 4096, row_starts=starts, backend="gvr_2"
-        )
+        flashinfer.top_k_varlen(logits, lens, 4096, row_starts=starts, backend="gvr_2")
 
 
 @requires_gvr2
