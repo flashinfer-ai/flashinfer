@@ -352,10 +352,16 @@ def host_plan(
         null_requests=null_requests,
         causal=causal,
     )  # Swaps batches at D = 256 take the D = 128 rules (TMEM merges)
-    qo = qo_indptr.cpu().numpy().astype(np.int64, copy=False)
-    q_lens = np.diff(qo)
+    qo = qo_indptr.cpu().tolist()
     tpt = 128 // (Hq // Hkv)
-    if int((-(-q_lens // tpt)).sum()) * Hkv >= _plan.ARRAY_PLAN_MIN_UNITS:
+    # every request rounds its Q tiles up at most once: a batch under the bound is the loop's without counting its tiles
+    most = (-(-qo[-1] // tpt) + len(qo) - 1) * Hkv if qo else 0
+    q_lens = None
+    if most >= _plan.ARRAY_PLAN_MIN_UNITS:
+        q_lens = np.diff(np.asarray(qo, dtype=np.int64))
+        if int((-(-q_lens // tpt)).sum()) * Hkv < _plan.ARRAY_PLAN_MIN_UNITS:
+            q_lens = None
+    if q_lens is not None:
         kv = kv_indptr.cpu().numpy().astype(np.int64, copy=False)
         spans = np.diff(kv)
         last = kv_last_page_len.cpu().numpy().astype(np.int64, copy=False)
@@ -373,7 +379,7 @@ def host_plan(
             **kw,
         )
     return build_plan(
-        qo.tolist(),
+        qo,
         kv_indptr.cpu().tolist(),
         kv_last_page_len.cpu().tolist(),
         Hq,
