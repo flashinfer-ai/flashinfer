@@ -6302,7 +6302,10 @@ class _GraphPrefill:
             live = self.lse[:, :total] if self.hn else self.lse[:total]
             if ref is not None:
                 assert torch.equal(bits(live), bits(ref_lse)), (q_lens, kv_lens)
-            if not self.hn:
+            if self.hn:
+                # one transposed copy rewrites the whole buffer: zeros beyond the plan, whatever earlier plans held
+                assert not bits(self.lse[:, total:]).any(), (q_lens, kv_lens)
+            else:
                 assert bool((self.lse[total:] == self.JUNK).all()), (q_lens, kv_lens)
         return self.w._batch_invariant._planned.plan
 
@@ -6479,14 +6482,16 @@ def test_cuda_graph_prefill_fixed_launch_unit_kinds_and_budget(D):
 @needs_device
 @pytest.mark.parametrize("D", [64, 128, 256])
 @pytest.mark.parametrize("layout", ["NH", "HN"])
-def test_cuda_graph_prefill_lse_and_sinks_replay(D, layout):
-    """The LSE member (base e, both layouts) and the sink member of a prefill wrapper under replan and replay: the caller's
-    LSE buffer and sinks tensor are captured by address, the sinks are read in place, and the planned rows equal the eager
-    wrapper's ``(out, lse)``."""
+@pytest.mark.parametrize("base", ["log2", "ln"])
+def test_cuda_graph_prefill_lse_and_sinks_replay(D, layout, base):
+    """The LSE member (both bases, both layouts) and the sink member of a prefill wrapper under replan and replay: the
+    caller's LSE buffer and sinks tensor are captured by address, the sinks are read in place, and the planned rows equal
+    the eager wrapper's ``(out, lse)``. Beyond a plan's rows the ``"NH"`` buffer is untouched and the ``"HN"`` buffer,
+    which one transposed copy rewrites whole, holds zeros -- also after a longer plan had written those rows."""
     pr = Problem([1] * 3, [3000] * 3, 32, 8, D, 16, seed=24)
     first, second = sink_logits(pr, seed=5), sink_logits(pr, seed=6)
     sinks = first.clone()
-    lse = dict(lse_base="ln", lse_layout=layout)
+    lse = dict(lse_base=base, lse_layout=layout)
     gp = _GraphPrefill(pr, 500, lse=lse, sinks=sinks)
     for q_lens, kv_lens, values in (
         ([200, 250, 50], [300, 1200, 150], first),
