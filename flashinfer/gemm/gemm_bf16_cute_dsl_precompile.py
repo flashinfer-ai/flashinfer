@@ -11,14 +11,19 @@ Like the mm_fp4 precompiler's pool, the workers belong to the outermost
 autotune context (``get_tuning_resource``), so a tuning pass starts them once.
 Like the MXFP8 precompiler, each worker is a fresh interpreter started through
 a dedicated entry point: a spawn ``multiprocessing`` pool would reexecute the
-application's ``__main__`` in every worker. TP ranks on one host compile under
-one file lock: the first rank compiles, the others find the published kernels
-on disk and start no workers.
+application's ``__main__`` in every worker.
+
+Resources: the kernels compile from fake tensors, so the workers run with no
+visible GPU (no CUDA context, no device memory). One set of workers exists per
+FlashInfer cache directory, i.e. across the TP ranks of a host: the process
+that starts workers holds a file lock until they exit, and a process that
+cannot take it starts none and compiles what it still misses in process.
+Ranks also compile under a common lock, so waiting ranks reuse the kernels
+another rank has just published instead of compiling them again.
 """
 
 import collections
 import contextlib
-import hashlib
 import logging
 import os
 import pickle
@@ -28,7 +33,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import torch
-from filelock import FileLock
+from filelock import FileLock, Timeout
 
 from ..utils import get_device_index
 from .gemm_mm_fp4_cute_dsl import _available_host_memory_bytes
@@ -78,11 +83,9 @@ def _module_args(family: str, params: dict):
 def _bf16_cute_dsl_precompile_worker(payload):
     name = payload["kernel_name"]
     try:
-        torch.cuda.set_device(payload["device_index"])
         from ..jit.cute_dsl_core import JitSpecCuteDsl
 
         module, args = _module_args(payload["family"], payload["params"])
-
         spec = JitSpecCuteDsl(
             payload["module_name"],
             name,
@@ -90,6 +93,13 @@ def _bf16_cute_dsl_precompile_worker(payload):
             payload["source_sha256"],
             enable_tvm_ffi=False,
         )
+        # Without a GPU the module directory follows the inherited target
+        # arch; publishing anywhere else would be invisible to the caller.
+        if str(spec.module_dir) != payload["module_dir"]:
+            raise RuntimeError(
+                f"worker cache directory {spec.module_dir} is not "
+                f"{payload['module_dir']}"
+            )
         spec.compile_and_persist(force=False)
         return name, None
     except Exception as exc:  # noqa: BLE001 -- forward compiles missing kernels
@@ -122,29 +132,32 @@ class _CompileWorkers:
         "_worker_main()"
     )
 
-    def __init__(self, workers: int) -> None:
+    def __init__(self, workers: int, env: dict) -> None:
         logger.info("[bf16 cute-dsl] starting %d compile workers", workers)
-        self._workers = []
+        self._workers: list = []
         try:
             for _ in range(workers):
                 read_fd, write_fd = os.pipe()
                 try:
-                    # The caller's import paths: editable/source installs load
-                    # the same FlashInfer in the workers.
                     proc = subprocess.Popen(
                         [sys.executable, "-c", self._ENTRY],
                         stdin=subprocess.PIPE,
                         pass_fds=(write_fd,),
-                        env=dict(os.environ, **{_WORKER_ENV: str(write_fd)}),
+                        env=dict(env, **{_WORKER_ENV: str(write_fd)}),
                     )
                 finally:
                     os.close(write_fd)
                 self._workers.append((proc, os.fdopen(read_fd, "rb")))
+                # The caller's import paths: editable/source installs load the
+                # same FlashInfer in the workers.
                 pickle.dump(sys.path, proc.stdin)
                 proc.stdin.flush()
         except BaseException:
             self.close()
             raise
+
+    def __len__(self) -> int:
+        return len(self._workers)
 
     def map(self, payloads: list) -> list:
         queue = collections.deque(payloads)
@@ -181,28 +194,70 @@ class _CompileWorkers:
         self._workers = []
 
 
+def _worker_env(device_index: int) -> dict:
+    """Environment of GPU-less workers that build what this process would."""
+    from ..compilation_context import CompilationContext
+
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="")
+    # The CuTe-DSL target and the FlashInfer cache directory otherwise follow
+    # the current device, which the workers do not have.
+    if "CUTE_DSL_ARCH" not in env:
+        major, minor = torch.cuda.get_device_capability(device_index)
+        env["CUTE_DSL_ARCH"] = f"sm_{major}{minor}{'a' if major >= 9 else ''}"
+    if "FLASHINFER_CUDA_ARCH_LIST" not in env:
+        env["FLASHINFER_CUDA_ARCH_LIST"] = " ".join(
+            f"{major}.{minor}"
+            for major, minor in sorted(CompilationContext().TARGET_CUDA_ARCHS)
+        )
+    return env
+
+
 @contextlib.contextmanager
-def _compile_workers(workers: int):
-    pool = _CompileWorkers(workers)
+def _compile_workers(workers: int, device_index: int):
+    """Start workers if no other process on this cache runs them, else none.
+
+    The slot lock is held until the workers exit, so idle workers count too.
+    It is taken without waiting: waiting here could deadlock ranks that
+    synchronize while tuning.
+    """
+    from ..jit.core import get_tmpdir
+
+    slot = FileLock(
+        get_tmpdir() / "bf16_cute_dsl_compile_workers.lock", thread_local=False
+    )
     try:
-        yield pool
+        slot.acquire(timeout=0)
+    except Timeout:
+        logger.info(
+            "[bf16 cute-dsl] another process runs the compile workers; "
+            "compiling missing kernels in process"
+        )
+        yield []
+        return
+    try:
+        pool = _CompileWorkers(workers, _worker_env(device_index))
+        try:
+            yield pool
+        finally:
+            pool.close()
     finally:
-        pool.close()
+        slot.release()
 
 
 def _run_bf16_cute_dsl_precompile_pool(payloads, workers: int, device_index: int):
     from ..autotuner._resources import get_tuning_resource
 
-    logger.info("[bf16 cute-dsl] precompiling %d kernels", len(payloads))
     pool = get_tuning_resource(
         ("bf16_cute_dsl_compile_workers", device_index),
-        lambda: _compile_workers(workers),
+        lambda: _compile_workers(workers, device_index),
     )
     if pool is None:  # outside an autotune context: workers for this call only
-        with _compile_workers(min(workers, len(payloads))) as pool:
-            results = pool.map(payloads)
+        with _compile_workers(min(workers, len(payloads)), device_index) as pool:
+            results = pool.map(payloads) if len(pool) else []
     else:
-        results = pool.map(payloads)
+        results = pool.map(payloads) if len(pool) else []
+    if results:
+        logger.info("[bf16 cute-dsl] precompiled %d kernels", len(payloads))
     for name, error in results:
         if error is not None:
             logger.warning(
@@ -216,10 +271,10 @@ def precompile_bf16_cute_dsl_tactics(requests, device) -> None:
     """Compile the not-yet-cached kernels of ``requests`` in parallel.
 
     ``requests`` lists ``(family, params)`` pairs: ``params`` are the keyword
-    arguments of the family module's ``_make_compile_fn`` without
-    ``device_index`` (dtype as its name, tactic as a tuple). Requests that map
-    to the same on-disk kernel are compiled once. Failures are not fatal: a
-    kernel missing from the disk cache compiles in-process on first use.
+    arguments of the family module's ``_make_compile_fn`` (dtype as its name,
+    tactic as a tuple). Requests that map to the same on-disk kernel are
+    compiled once. Failures are not fatal: a kernel missing from the disk cache
+    compiles in-process on first use.
     """
     from ..jit.core import get_tmpdir
     from ..jit.cute_dsl_core import (
@@ -240,13 +295,10 @@ def precompile_bf16_cute_dsl_tactics(requests, device) -> None:
     with torch.cuda.device(device_index):
         candidates = {}
         source_hashes = {}
-        modules = set()
         for family, params in requests:
             module, name_args = _module_args(family, params)
             if family not in source_hashes:
                 source_hashes[family] = _hash_source_files(module._cache_key_files())
-            if family == "splitk":
-                name_args["arch"] = module._arch(device_index)
             name = module._disk_kernel_name(**name_args)
             spec = JitSpecCuteDsl(
                 module._DISK_MODULE,
@@ -255,13 +307,12 @@ def precompile_bf16_cute_dsl_tactics(requests, device) -> None:
                 source_hashes[family],
                 enable_tvm_ffi=False,
             )
-            modules.add(str(spec.module_dir))
             candidates[(module._DISK_MODULE, name)] = dict(
                 family=family,
                 module_name=module._DISK_MODULE,
                 kernel_name=name,
-                device_index=device_index,
-                params=dict(params, device_index=device_index),
+                module_dir=str(spec.module_dir),
+                params=params,
                 source_sha256=source_hashes[family],
             )
 
@@ -281,15 +332,11 @@ def precompile_bf16_cute_dsl_tactics(requests, device) -> None:
         # One new kernel is cheaper to compile in the caller.
         if len(uncached()) < 2:
             return
-        cache_identity = hashlib.sha256(
-            "\n".join(sorted(modules)).encode()
-        ).hexdigest()[:16]
-        # TP ranks on one host compile one at a time. Disk entries are checked
-        # again after acquiring the lock, so waiting ranks neither compile the
-        # kernels another rank has just published nor start a pool for them.
+        # Processes on one cache compile one at a time. Disk entries are checked
+        # again after acquiring the lock, so waiting ranks do not compile the
+        # kernels another rank has just published.
         with FileLock(
-            get_tmpdir() / f"bf16_cute_dsl_{cache_identity}.precompile.lock",
-            thread_local=False,
+            get_tmpdir() / "bf16_cute_dsl.precompile.lock", thread_local=False
         ):
             payloads = uncached()
             if len(payloads) > 1:

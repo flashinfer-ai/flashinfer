@@ -19,7 +19,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute import experimental as cute_ext
 import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass.cute.nvgpu import warp
-from cutlass.cute.runtime import from_dlpack
+from cutlass.cute.runtime import from_dlpack, make_fake_compact_tensor, make_fake_stream
 from cutlass.utils.distributed import multimem_st_4xb32
 
 _MMA_SHAPE = (16, 8, 16)
@@ -1227,8 +1227,10 @@ def _disk_kernel_name(
     )
 
 
+_CUTLASS_DTYPES = {_torch.bfloat16: cutlass.BFloat16, _torch.float16: cutlass.Float16}
+
+
 def _make_compile_fn(
-    device_index: int,
     dtype,
     n: int,
     k: int,
@@ -1237,23 +1239,24 @@ def _make_compile_fn(
     has_bias: bool,
 ):
     def compile_fn():
-        with _torch.cuda.device(device_index):
-            return cute_ext.compile(
-                CpAsyncWarpSplitKKernel(tactic, use_pdl, has_bias),
-                *(
-                    _from_dlpack(
-                        _torch.empty(shape, device="cuda", dtype=dtype),
-                        dynamic_m=dynamic_m,
-                    )
-                    for shape, dynamic_m in (
-                        ((n, k), False),
-                        ((_MAX_M, k), True),
-                        ((n,), False),
-                        ((_MAX_M, n), True),
-                    )
-                ),
-                _cuda.CUstream(_torch.cuda.current_stream().cuda_stream),
+        # Fake operands with the layouts ``_from_dlpack`` gives the runtime
+        # tensors (row-major, 32-byte aligned, M dynamic): no device memory.
+        def fake(shape):
+            return make_fake_compact_tensor(
+                _CUTLASS_DTYPES[dtype],
+                shape,
+                stride_order=tuple(reversed(range(len(shape)))),
+                assumed_align=32,
             )
+
+        return cute_ext.compile(
+            CpAsyncWarpSplitKKernel(tactic, use_pdl, has_bias),
+            fake((n, k)),
+            fake((cute.sym_int(divisibility=1), k)),
+            fake((n,)),
+            fake((cute.sym_int(divisibility=1), n)),
+            make_fake_stream(),
+        )
 
     return compile_fn
 
@@ -1279,7 +1282,7 @@ def _compile(
         return build_and_load_cute_dsl_kernel(
             _DISK_MODULE,
             _disk_kernel_name(dtype, n, k, tactic, use_pdl, has_bias),
-            _make_compile_fn(device_index, dtype, n, k, tactic, use_pdl, has_bias),
+            _make_compile_fn(dtype, n, k, tactic, use_pdl, has_bias),
             extra_key_files=_cache_key_files(),
             enable_tvm_ffi=False,
         )

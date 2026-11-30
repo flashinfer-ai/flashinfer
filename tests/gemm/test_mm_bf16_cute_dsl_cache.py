@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import time
 
 import pytest
 import torch
@@ -83,7 +84,7 @@ _RUN_ALL = _SCRIPT_PRELUDE + textwrap.dedent(
 # Autotunes mm_bf16(cute-dsl) on one shape: the runners precompile in workers.
 _TUNE = textwrap.dedent(
     """
-    import json, torch
+    import json, os, torch
     from flashinfer.jit import cute_dsl_core
     builds = []
     _build = cute_dsl_core.JitSpecCuteDsl.build
@@ -103,7 +104,10 @@ _TUNE = textwrap.dedent(
         out = mm_bf16(a, w.t(), pdl=True, backend="cute-dsl")
         torch.testing.assert_close(out.float(), a.float() @ w.float().t(),
                                    rtol=2e-2, atol=2e-2)
-    print("RESULT " + json.dumps({{"builds": builds}}))
+    children = [p for p in os.listdir("/proc") if p.isdigit()
+                and open(f"/proc/{{p}}/stat").read().rsplit(")", 1)[1].split()[1]
+                == str(os.getpid())]
+    print("RESULT " + json.dumps({{"builds": builds, "children": len(children)}}))
     """
 ).format(n=N, k=K)
 
@@ -153,6 +157,8 @@ def test_autotune_precompiles_in_workers(tmp_path):
     result = _run(_TUNE, env)
     artifacts = _artifacts(tmp_path)
     assert len(artifacts) > 4
+    # The workers exit with the autotune context.
+    assert result["children"] == 0
     # Single leftover kernels compile in the caller; the bulk comes from workers.
     assert len(result["builds"]) < len(artifacts) // 2
     assert _run(_TUNE, env)["builds"] == []
@@ -178,9 +184,15 @@ def test_concurrent_processes_share_one_cache(tmp_path):
         )
         for _ in range(3)
     ]
+    peak = 0
+    while any(proc.poll() is None for proc in procs):
+        peak = max(peak, len(_live_workers()))
+        time.sleep(0.05)
     for proc in procs:
         out, err = proc.communicate()
         assert proc.returncode == 0, out + err
+    # One set of workers for all processes on the cache, never more.
+    assert 0 < peak <= 2
     # Every kernel was published once under its name, without temporaries.
     names = _artifacts(tmp_path)
     assert names and len(names) == len(set(names))
@@ -226,6 +238,9 @@ def test_precompile_deduplicates_by_compile_key(tmp_path, monkeypatch):
     mapped = []
 
     class FakeWorkers:
+        def __len__(self):
+            return 2
+
         def map(self, payloads):
             mapped.append([p["kernel_name"] for p in payloads])
             return [(p["kernel_name"], None) for p in payloads]
@@ -312,3 +327,93 @@ def test_disk_names_cover_compile_parameters(family, base, changes):
     assert len(set(names)) == len(names)
     assert "bfloat16" in names[0]
     assert name() == names[0]
+
+
+def _live_workers():
+    """PIDs of running BF16 CuTe-DSL compile workers."""
+    pids = []
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                if b"gemm_bf16_cute_dsl_precompile import _worker_main" in f.read():
+                    pids.append(pid)
+        except OSError:
+            pass
+    return pids
+
+
+_GPU_FREE_COMPILE = textwrap.dedent(
+    """
+    import torch
+    from flashinfer.gemm.kernels import dense_bf16_gemm_direct as d
+    from flashinfer.gemm.kernels import dense_bf16_gemm_sm100_splitk as s
+    from flashinfer.gemm.kernels import dense_bf16_gemm_warp_splitk as w
+    dt = torch.bfloat16
+    for fn in (
+        d._make_compile_fn(dt, 4096, 5120, d.DirectTactic(128, 2, 4), True),
+        w._make_compile_fn(dt, 4096, 5120, w.WarpSplitKTactic(32, 8, 256, 11, 2), True, True),
+        s._make_compile_fn(dt, s.SplitKTactic(64, 8, 2, 12), True, True, (2, 1, 1), "sm_100"),
+    ):
+        assert fn().dump_to_object("k")
+    assert not torch.cuda.is_initialized()
+    print("RESULT {}")
+    """
+)
+
+
+def test_compilation_needs_no_gpu(tmp_path):
+    """The kernels compile from fake tensors: no device, no device memory."""
+    env = _env(
+        tmp_path,
+        CUDA_VISIBLE_DEVICES="",
+        CUTE_DSL_ARCH="sm_100a",
+        FLASHINFER_CUDA_ARCH_LIST="10.0a",
+    )
+    _run(_GPU_FREE_COMPILE, env)
+
+
+def test_workers_run_without_a_gpu():
+    """Workers see no GPU but build for the caller's target and cache directory."""
+    from flashinfer.compilation_context import CompilationContext
+    from flashinfer.gemm import gemm_bf16_cute_dsl_precompile as pre
+
+    env = pre._worker_env(torch.cuda.current_device())
+    assert env["CUDA_VISIBLE_DEVICES"] == ""
+    major, minor = torch.cuda.get_device_capability()
+    if "CUTE_DSL_ARCH" not in os.environ:
+        assert env["CUTE_DSL_ARCH"] == f"sm_{major}{minor}a"
+    if "FLASHINFER_CUDA_ARCH_LIST" not in os.environ:
+        archs = {tuple(a.split(".")) for a in env["FLASHINFER_CUDA_ARCH_LIST"].split()}
+        assert archs == {
+            (str(a), str(b)) for a, b in CompilationContext().TARGET_CUDA_ARCHS
+        }
+
+
+def test_busy_worker_slot_compiles_in_process(tmp_path):
+    """While another process holds the workers, tuning compiles in process."""
+    env = _env(tmp_path, FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS="2")
+    holder = textwrap.dedent(
+        """
+        import sys, time
+        from filelock import FileLock
+        from flashinfer.jit.core import get_tmpdir
+        lock = FileLock(get_tmpdir() / "bf16_cute_dsl_compile_workers.lock")
+        lock.acquire()
+        print("held", flush=True)
+        sys.stdin.read()
+        """
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", holder],
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout.readline().strip() == "held"
+        result = _run(_TUNE, env)
+    finally:
+        proc.communicate("")
+    assert len(result["builds"]) == len(_artifacts(tmp_path)) > 4
+    assert result["children"] == 0

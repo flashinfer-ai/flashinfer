@@ -3444,6 +3444,7 @@ def _cute_dsl_splitk_bf16_gemm_runner(
 ):
     from .kernels.dense_bf16_gemm_sm100_splitk import (
         SplitKTactic,
+        _arch,
         _leading_dims,
         autotune_tactics,
         default_tactic,
@@ -3482,6 +3483,7 @@ def _cute_dsl_splitk_bf16_gemm_runner(
             except ValueError:
                 pass
             leading_dims = _leading_dims(a, b, out)
+            arch = _arch(a.get_device())
             return [
                 (
                     "splitk",
@@ -3491,6 +3493,7 @@ def _cute_dsl_splitk_bf16_gemm_runner(
                         use_pdl=bool(pdl),
                         has_bias=bias is not None,
                         leading_dims=leading_dims,
+                        arch=arch,
                     ),
                 )
                 for config in configs
