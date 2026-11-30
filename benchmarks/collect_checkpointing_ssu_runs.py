@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """
 Collect checkpointing SSU benchmark data as a function of PNAT (previously
-accepted tokens) and plot results — one line per (kernel, npredicted).
+accepted tokens) and plot results — one line per kernel, npredicted, and dtype combination.
 
 Usage:
   # Full run: sweep PNAT at npredicted={4,8}, collect + plot
@@ -157,9 +157,9 @@ def read_csv(path: Path) -> list[dict]:
 
 
 def plot_results(rows: list[dict], png_path: Path) -> None:
-    """Plot latency vs PNAT (previously accepted tokens), one line per (kernel, npredicted).
+    """Plot latency vs PNAT (previously accepted tokens), one line per kernel, npredicted, and dtype combination.
 
-    Kernel → color, npredicted (mtp) → linestyle/marker.  Only the CUDA kernels
+    Kernel → color, sweep configuration → linestyle/marker.  Only the CUDA kernels
     are drawn; other impls in the CSV are skipped."""
     import matplotlib
 
@@ -171,30 +171,29 @@ def plot_results(rows: list[dict], png_path: Path) -> None:
         "cuda-incr": ("#ff7f0e", "cuda-incr (mono)"),
         "cuda-incr-2k": ("#1f77b4", "cuda-incr-2k"),
     }
-    # npredicted (mtp) → (linestyle, marker), assigned from the values actually present.
+    # Distinguish each sweep configuration even when several share a kernel.
     ls_cycle = ["-", "--", "-.", ":"]
     marker_cycle = ["o", "s", "^", "D"]
-    mtp_vals = sorted(set(r["mtp_len"] for r in rows))
-    mtp_style = {
-        m: (ls_cycle[i % 4], marker_cycle[i % 4]) for i, m in enumerate(mtp_vals)
+    configs = sorted({(r["mtp_len"], r["state_dtype"], r["act_dtype"]) for r in rows})
+    styles = {
+        cfg: (ls_cycle[i % 4], marker_cycle[i % 4]) for i, cfg in enumerate(configs)
     }
 
-    # Build series: key = (kernel, mtp) -> sorted list of (pnat, median_us).
-    series: dict[tuple[str, int], list[tuple[int, float]]] = {}
+    series: dict[tuple[str, int, str, str], list[tuple[int, float]]] = {}
     for r in rows:
         if r["pnat"] == "N/A":
             continue
-        key = (r["kernel"], r["mtp_len"])
+        key = (r["kernel"], r["mtp_len"], r["state_dtype"], r["act_dtype"])
         series.setdefault(key, []).append((int(r["pnat"]), r["median_us"]))
     for v in series.values():
         v.sort()
 
     fig, ax = plt.subplots(figsize=(10, 6))
-    for (kernel, mtp), pts in sorted(series.items()):
-        if kernel not in kernel_style or mtp not in mtp_style:
+    for (kernel, mtp, state, act), pts in sorted(series.items()):
+        if kernel not in kernel_style:
             continue
         color, klabel = kernel_style[kernel]
-        ls, marker = mtp_style[mtp]
+        ls, marker = styles[mtp, state, act]
         xs = [p[0] for p in pts]
         ys = [p[1] for p in pts]
         ax.plot(
@@ -205,7 +204,7 @@ def plot_results(rows: list[dict], png_path: Path) -> None:
             linewidth=1.8,
             marker=marker,
             markersize=5,
-            label=f"{klabel} (mtp={mtp})",
+            label=f"{klabel} (mtp={mtp}, state={state}, act={act})",
         )
 
     batch = rows[0]["batch"] if rows else "?"
