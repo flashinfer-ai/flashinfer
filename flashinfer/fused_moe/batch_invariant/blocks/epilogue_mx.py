@@ -135,6 +135,12 @@ def swap_xch_bytes(chain, token_tile: int) -> int:
     )
 
 
+def is_mx_chain_source(chain) -> bool:
+    """Whether `MxChain.of` takes the chain: an MX chain, or the bf16 classes' chain object itself (a subclass of it -- the
+    NVFP4 and MXFP4 classes' chains -- carries operands the MX classes have no slot for, so it never silently drops them)."""
+    return isinstance(chain, MxChain) or type(chain) is GroupedChain
+
+
 def bf16_twin(chain) -> GroupedChain:
     """The bf16 chain whose rounded output this epilogue quantizes."""
     assert chain.out_fmt == OUT_FMT, chain
@@ -194,10 +200,14 @@ class MxChain(GroupedEpilogueBlock):
     @staticmethod
     def of(chain: GroupedEpilogueBlock, in_fmt: str) -> "MxChain":
         """The MX chain at ``in_fmt`` of a bf16 chain object (its kind, activation, output format and parameters) or of an MX
-        chain (its class replaced); any other epilogue block is refused."""
+        chain (its class replaced); any other epilogue block is refused (`is_mx_chain_source`)."""
         if isinstance(chain, MxChain):
             return chain.with_class(in_fmt)
-        assert isinstance(chain, GroupedChain), chain
+        if not is_mx_chain_source(chain):
+            raise TypeError(
+                f"MxChain.of takes an MX chain or the bf16 classes' GroupedChain, not {type(chain).__name__}: a scaled "
+                "chain carries scale operands the MX classes have no slot for"
+            )
         return MxChain(chain.kind, chain.act, chain.out_fmt, chain.params, in_fmt)
 
     def elem(self, fp, acc, acc_gate, alpha_e=None, inv=None):

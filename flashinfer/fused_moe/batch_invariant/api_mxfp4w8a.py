@@ -72,9 +72,16 @@ def grouped_gemm_mxfp4w8a(
     sf_rows: Optional[int] = None,
     n_live: Optional[int] = None,
 ) -> Any:
-    """:func:`.api_mxfp8.grouped_gemm_mxfp8` at a mixed instruction class (the device's by default): ``w [E, N, K / 2]`` the
-    byte-packed e2m1 weight (uint8), ``a`` the e4m3 rows, both operands' 128x4 UE8M0 scales; the record selects the body
-    (a dense record the grouped body on either packing, a swapped record the swapped body on the dense packing)."""
+    """:func:`.api_mxfp8.grouped_gemm_mxfp8` at a mixed instruction class (the device's by default; a one-format class is
+    refused): ``w [E, N, K / 2]`` the byte-packed e2m1 weight (uint8), ``a`` the e4m3 rows, both operands' 128x4 UE8M0
+    scales; the record selects the body (a dense record the grouped body on either packing, a swapped record the swapped
+    body on the dense packing)."""
+    in_fmt = in_fmt or mx_class_of(a.device)
+    if in_fmt not in MX_CLASSES:
+        raise ValueError(
+            f"grouped_gemm_mxfp4w8a: {in_fmt!r} is not a mixed instruction class (one of {MX_CLASSES}); the MXFP8 x MXFP8 "
+            "entry is grouped_gemm_mxfp8"
+        )
     return grouped_gemm_mxfp8(
         a,
         a_sf,
@@ -83,7 +90,7 @@ def grouped_gemm_mxfp4w8a(
         counts,
         config,
         chain,
-        in_fmt or mx_class_of(a.device),
+        in_fmt,
         out,
         dense_a,
         sf_rows,
@@ -112,7 +119,10 @@ def fused_moe_mxfp4w8a(
     device's by default). ``x`` a bf16 ``[T, H]`` (quantized here per token by the ``mxfp8.quant`` class) or the quantized
     pack ``(xq [T, H] e4m3, xsf [T, H / 32] uint8 / UE8M0)`` taken as given; the records, the packing (``path``), the plan,
     the requantization spelling and ``w_round`` as for the MXFP8 op; ``swap``: the dispatcher's record spaces when the records
-    are not given (None ranks both, True the swapped decode records only, False the grouped records only; placements)."""
+    are not given (None ranks both, True the swapped decode records only, False the grouped records only; placements). The
+    swapped body reads the dense packing with the fused requantization: under ``requant="standalone"`` or ``path="padded"``
+    the dispatcher ranks the grouped records whatever ``swap`` says, and explicit swapped records on the padded path are
+    refused."""
     from .pair_fp4 import MXFP4W8A
 
     if getattr(w, "pair", None) is not MXFP4W8A:

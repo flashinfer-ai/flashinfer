@@ -28,9 +28,9 @@ from ...gemm.batch_invariant.generator import (
     Knobs,
     knob_product,
 )
-from ...gemm.batch_invariant.heuristic import decode_sane
+from ...gemm.batch_invariant.heuristic import decode_sane, on_rank_cache_clear
 from .blocks.epilogue import GroupedEpilogueBlock
-from .blocks.epilogue_mx import OUT_FMT, MxChain, bf16_twin
+from .blocks.epilogue_mx import OUT_FMT, MxChain, bf16_twin, is_mx_chain_source
 from .blocks.operands import EPI_WARPGROUPS_BLOCKSCALED
 from .spec_mxfp4w8a import MX_CLASSES as MX_MIXED_CLASSES
 from .spec_mxfp8 import MX_CLASSES
@@ -78,7 +78,7 @@ def can_implement_grouped_mxfp8(
     for the gated chain, at most ``MAX_E`` experts."""
     from .blocks.compile import can_implement_grouped_blockscaled
 
-    if in_fmt not in MX_SERVED or not isinstance(chain, GroupedEpilogueBlock):
+    if in_fmt not in MX_SERVED or not is_mx_chain_source(chain):
         return False
     return can_implement_grouped_blockscaled(
         knobs, N, K, E, MxChain.of(chain, in_fmt), in_fmt
@@ -101,7 +101,7 @@ def can_implement_swapped_mxfp8(
     takes none). The body reads the dense packing only: the dense rows with the scale factors at the padded positions."""
     from .blocks.compile import can_implement_swapped_blockscaled
 
-    if in_fmt not in MX_SERVED or not isinstance(chain, GroupedEpilogueBlock):
+    if in_fmt not in MX_SERVED or not is_mx_chain_source(chain):
         return False
     if k_block and (
         in_fmt not in MX_CLASSES or k_block not in SWAP_K_BLOCKS or K % k_block
@@ -498,3 +498,7 @@ def packing_for(c1: Knobs, c2: Knobs) -> str:
     at the padded positions) when either is a swapped record (its body reads nothing else; the padded body reads it too),
     the padded packing (whole 128-row atoms per group) otherwise. A placement: the same bits."""
     return "dense" if (c1.swap_ab or c2.swap_ab) else "padded"
+
+
+# the ranking memo is built on the part's registered numbers: it is forgotten with the dense rankings
+on_rank_cache_clear(_rank_grouped_mx.cache_clear)

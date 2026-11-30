@@ -2122,7 +2122,8 @@ def test_swapped_records_carry_their_k_block_and_trigger_at_the_shared_sites():
 def test_ranking_is_memoised_per_token_count():
     """The dispatcher's ranking (`schedule_mxfp4w8a.rank_grouped_mx`) is memoised on its arguments: a forward without a
     tactic pays the ranking once per token count; a bf16 chain object is taken at the instruction class (the same key as its
-    MX chain), a chain at the other class is another key."""
+    MX chain), a chain at the other class is another key. The memo is built on the part's registered numbers: the dense
+    dispatcher's rank-cache clear (`register_capacity`'s) forgets it with the rankings."""
     from flashinfer.fused_moe.batch_invariant.blocks.epilogue import GroupedChain
     from flashinfer.fused_moe.batch_invariant.blocks.epilogue_mx import MxChain
     from flashinfer.fused_moe.batch_invariant.schedule_mxfp4w8a import (
@@ -2149,6 +2150,11 @@ def test_ranking_is_memoised_per_token_count():
     rank_grouped_mx(1, 1536, 2048, 128, bf16, "mxfp4w8a", *args[5:])
     assert _rank_grouped_mx.cache_info().misses == 3
     assert all(c.swap_ab or c.tile_n in (64, 128, 192, 256) for c in a) and a
+    from flashinfer.gemm.batch_invariant.heuristic import rank
+
+    assert _rank_grouped_mx.cache_info().currsize == 3
+    rank.cache_clear()
+    assert _rank_grouped_mx.cache_info().currsize == 0
 
 
 def test_grouped_gemm_shape_rules_are_host_errors():
@@ -2230,6 +2236,79 @@ def test_grouped_gemm_shape_rules_are_host_errors():
             plain,
             "mxfp4w8a_k64",
         )
+
+
+def test_mixed_entry_resolves_the_class_and_checks_the_compiled_strides():
+    """The mixed grouped entry resolves its instruction class once and takes a mixed class only (an explicit one-format class
+    is refused by name, never run as MXFP8 x MXFP8); its operand rules are the compiled operands' (`mixed_operand_rules`):
+    the expert stride of the packed e2m1 weight in whole half-granules of bytes (64 on the SM100 / SM103 class, whose TMA
+    unpacks the weight in 128-element runs; 16 on the SM107 class) and the e4m3 rows in whole 32-element rows, so a weight
+    whose experts start 16 bytes off a run boundary is refused before any kernel."""
+    from flashinfer.fused_moe.batch_invariant.api_mxfp4w8a import grouped_gemm_mxfp4w8a
+    from flashinfer.fused_moe.batch_invariant.api_mxfp8 import (
+        mixed_operand_rules,
+        sf_numel,
+    )
+    from flashinfer.fused_moe.batch_invariant.blocks.epilogue import GroupedChain
+    from flashinfer.gemm.batch_invariant.generator import Knobs
+
+    assert mixed_operand_rules("mxfp4w8a")["w_align"] == 64
+    assert mixed_operand_rules("mxfp4w8a_k64")["w_align"] == 16
+    assert all(
+        mixed_operand_rules(f)["align"] == 32 for f in ("mxfp4w8a", "mxfp4w8a_k64")
+    )
+    cfg, plain = Knobs(*_DENSE_RECORD), GroupedChain("plain", "silu", "bf16")
+    K, N, E = 128, 128, 2
+
+    def operands(expert_stride):
+        a = torch.zeros(128, K, dtype=torch.float8_e4m3fn)
+        w = torch.zeros(E * expert_stride, dtype=torch.uint8).as_strided(
+            (E, N, K // 2), (expert_stride, K // 2, 1)
+        )
+        a_sf = torch.zeros(sf_numel(128, K), dtype=torch.uint8)
+        w_sf = torch.zeros(E, sf_numel(N, K), dtype=torch.uint8)
+        return a, a_sf, w, w_sf, torch.full((E,), 64, dtype=torch.int32)
+
+    with pytest.raises(ValueError, match="not a mixed instruction class"):
+        grouped_gemm_mxfp4w8a(*operands(N * K // 2), cfg, plain, "mxfp8")
+    with pytest.raises(ValueError, match="expert stride of 64"):
+        grouped_gemm_mxfp4w8a(*operands(N * K // 2 + 16), cfg, plain, "mxfp4w8a")
+    a, a_sf, w, w_sf, cnt = operands(N * K // 2)
+    a_wide = torch.zeros(128, K + 16, dtype=torch.float8_e4m3fn)[:, :K]
+    with pytest.raises(ValueError, match="row strides multiples of 32"):
+        grouped_gemm_mxfp4w8a(a_wide, a_sf, w, w_sf, cnt, cfg, plain, "mxfp4w8a")
+
+
+def test_mixed_predicates_refuse_gather_records_and_the_one_format_classes():
+    """The mixed classes' acceptance predicates are the MX dispatcher's under the pair's names, narrowed to what the entry
+    runs at a mixed class: a swapped record's gather twin (the mixed classes read the token box) and a one-format class are
+    refused by the predicate itself, not first by the entry."""
+    import dataclasses
+
+    from flashinfer.fused_moe.batch_invariant.blocks.epilogue import GroupedChain
+    from flashinfer.fused_moe.batch_invariant.schedule_mxfp4w8a import (
+        can_implement_grouped_mxfp4w8a,
+        can_implement_swapped_mxfp4w8a,
+        swapped_knobs_mx,
+    )
+    from flashinfer.fused_moe.batch_invariant.schedule_mxfp8 import (
+        can_implement_swapped_mxfp8,
+    )
+    from flashinfer.gemm.batch_invariant.generator import Knobs
+
+    f32, dense = GroupedChain("plain", "silu", "f32"), Knobs(*_DENSE_RECORD)
+    for fmt in ("mxfp4w8a", "mxfp4w8a_k64"):
+        swapped = swapped_knobs_mx(fmt)[0]
+        assert can_implement_swapped_mxfp4w8a(swapped, 256, 512, 8, f32, fmt)
+        assert can_implement_grouped_mxfp4w8a(dense, 256, 512, 8, f32, fmt)
+        twin = dataclasses.replace(swapped, gather_a=True)
+        assert not can_implement_swapped_mxfp4w8a(twin, 256, 512, 8, f32, fmt)
+        assert can_implement_swapped_mxfp8(twin, 256, 512, 8, f32, fmt), (
+            "the MX predicate alone admits the twin: the rule is the mixed predicate's"
+        )
+    swapped = swapped_knobs_mx("mxfp4w8a")[0]
+    assert not can_implement_swapped_mxfp4w8a(swapped, 256, 512, 8, f32, "mxfp8")
+    assert not can_implement_grouped_mxfp4w8a(dense, 256, 512, 8, f32, "mxfp8")
 
 
 @needs_device
@@ -2543,7 +2622,7 @@ def test_decode_tactics_include_the_swapped_records_and_agree():
             or _configs_from_tactic_fp4(t)[1].swap_ab
             for t in tactics
         )
-        or len(inputs) == 12
+        or len(inputs) == 14 + 3  # every tactic grouped: the padded plan
     )
     for t in tactics:
         out = runner.forward(runner.pack_inputs(pack, W), tactic=t)
@@ -2596,13 +2675,15 @@ def test_tactic_of_the_other_packing_replays_with_the_bits():
     """A cached autotune winner may replay at a token count whose first picks pack the other way (the layer keys its winners
     by token bucket): the runner takes the records' own packing and keeps the plan the records can read (the dual plan feeds
     both bodies) or drops it (the op computes its own: the same integers); the bits are the eager call's either way. The
-    tactics are taken from the token counts where the ranking places them, so the test holds on every part."""
+    tactics are taken from the token counts where the ranking places them, so the test holds on every part. The mid case
+    (past the fused plan's token limit) packs no plan, so a swapped tactic there takes the no-plan path; the small case
+    (within the limit, grouped first picks) packs the padded plan, which a swapped tactic cannot read and drops."""
     from flashinfer.fused_moe.batch_invariant.runner_fp4 import _configs_from_tactic_fp4
 
     k, H, I, E = 8, 2048, 768, 128
     layer, W = None, None
     tactics, packs, refs = {}, {}, {}
-    for name, T, seed in (("decode", 16, 71), ("mid", 512, 72)):
+    for name, T, seed in (("decode", 16, 71), ("mid", 512, 72), ("small", 4, 73)):
         x, logits, w1, w2 = _problem(T, k, H, I, E, seed=seed)
         if layer is None:
             layer, W = _layer(k, E, I), _weights(w1, w2)
@@ -2617,7 +2698,17 @@ def test_tactic_of_the_other_packing_replays_with_the_bits():
         assert runner._packing(16, H) != runner._packing(512, H), (
             "the two token counts pack the other way"
         )
-    for here, there in (("decode", "mid"), ("mid", "decode")):
+    assert runner._packing(4, H) == "padded", "the small case's first picks are grouped"
+    assert len(runner.pack_inputs(packs["small"], W)) == 14 + 3, "the padded plan"
+    assert any(
+        c.swap_ab for t in tactics["decode"] for c in _configs_from_tactic_fp4(t)
+    ), "the decode case ranks swapped records"
+    for here, there in (
+        ("decode", "mid"),
+        ("mid", "decode"),
+        ("small", "decode"),
+        ("small", "mid"),
+    ):
         for t in tactics[there]:
             c1, c2 = _configs_from_tactic_fp4(t)
             inputs = runner.pack_inputs(packs[here], W)

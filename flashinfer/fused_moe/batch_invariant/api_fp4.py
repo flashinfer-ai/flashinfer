@@ -642,6 +642,11 @@ def grouped_gemm_fp4(
 
     pair = pair_of(chain)
     name = f"grouped_gemm_{pair.name}"
+    if pair.mixed:
+        raise TypeError(
+            f"{name}: grouped_gemm_fp4 runs the fp4 pairs (packed fp4 activations); the MXFP4 x MXFP8 pair's grouped GEMM "
+            "is api_mxfp4w8a.grouped_gemm_mxfp4w8a"
+        )
     if config.gather_a:
         return _grouped_gemm_fp4_gather(
             pair, a4, a_sf, w4, w_sf, counts, config, chain, in_fmt,

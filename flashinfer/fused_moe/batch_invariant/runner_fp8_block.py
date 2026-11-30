@@ -126,6 +126,8 @@ class BatchInvariantFp8BlockRunner(BatchInvariantMoeRunnerBase):
                 "expert-parallel shards (local_expert_offset / local_num_experts)",
                 "the full expert set (the classes' EP form is not part of this backend)",
             )
+        # the shared range rule: local_num_experts=0 is neither a shard nor the full set, and _local_experts keeps the 0
+        super()._check_experts()
 
     def _check_support_extra(self) -> None:
         if not self.config.finalize.do_finalize:

@@ -497,18 +497,8 @@ def grouped_gemm_mxfp8(
         )
 
     # the shared operand rules at the class's alignment: K in whole scale blocks (whole granules of the mixed class), N at
-    # the weight-row rule, every row 16 bytes; the mixed classes' weight stored as two e2m1 codes per byte
-    if mixed:
-        from .spec_mxfp4w8a import granule_of
-
-        w_kw: dict = dict(
-            k_align=granule_of(in_fmt),
-            w_dtype=torch.uint8,
-            w_pack=2,
-            w_align=ALIGN_E2M1_BYTES,
-        )
-    else:
-        w_kw = dict(k_align=BLOCK)
+    # the weight-row rule, every row 16 bytes; the mixed classes' operands at the compiled strides (`mixed_operand_rules`)
+    w_kw: dict = mixed_operand_rules(in_fmt) if mixed else dict(k_align=BLOCK)
     _, K, E, N, Tk = _check_grouped_operands(
         name,
         a,
@@ -517,7 +507,7 @@ def grouped_gemm_mxfp8(
         a.shape[0],
         None,
         torch.float8_e4m3fn,
-        ALIGN_E4M3,
+        w_kw.pop("align", ALIGN_E4M3),
         "e4m3",
         n_align=8,
         **w_kw,
@@ -638,6 +628,24 @@ def _quant_sf_buffer(sf_rows: int, n_out: int, device: torch.device) -> torch.Te
     uninitialised otherwise (every byte of a live row is stored; the padding rows are row-local)."""
     alloc = torch.zeros if padded_sf_cols(n_out) != n_out // BLOCK else torch.empty
     return alloc(sf_numel(sf_rows, n_out), dtype=torch.uint8, device=device)
+
+
+def mixed_operand_rules(in_fmt: str) -> dict:
+    """The mixed classes' operand rules for `_check_grouped_operands`: K in whole granules of the class, the weight stored as
+    two e2m1 codes per byte, and both operands' strides at the compiled operands' divisibility (`blocks.compile`): the e4m3
+    rows in whole rows of the class's alignment, the expert stride in whole half-granules of bytes (the TMA unpacks the
+    e2m1 weight in granule-wide runs, so an expert may not start inside one)."""
+    from ...gemm.batch_invariant.blocks.operands import ALIGN
+    from .spec_mxfp4w8a import granule_of
+
+    gran = granule_of(in_fmt)
+    return dict(
+        align=ALIGN[in_fmt],
+        k_align=gran,
+        w_dtype=torch.uint8,
+        w_pack=2,
+        w_align=max(ALIGN_E2M1_BYTES, gran // 2),
+    )
 
 
 def gather_form_ok(K: int) -> bool:
@@ -782,6 +790,11 @@ def _grouped_gemm_mxfp8_gather(
     if in_fmt not in MX_CLASSES:
         raise ValueError(f"grouped_gemm_mxfp8: unknown instruction class {in_fmt!r}")
     chain = MxChain.of(chain, in_fmt)
+    if in_kernel is not None and not chain.quant:
+        raise ValueError(
+            "grouped_gemm_mxfp8: the in-kernel plan is the fused requantization chain's (GEMM1 of the decode form stores "
+            "the counts and the row map); a non-quantizing gather record reads the plan through src"
+        )
     if not config.swap_ab or not can_implement_swapped_mxfp8(
         config, N, K, E, chain, in_fmt, 0
     ):
@@ -1049,6 +1062,11 @@ def fused_moe_mxfp8(
         if not config1.swap_ab or path != "dense" or requant != "fused":
             raise ValueError(
                 f"{name}: the gather form is GEMM1's swapped record on the dense packing with the fused requantization"
+            )
+        if not gather_form_ok(H):
+            raise ValueError(
+                f"{name}: the gather form reads the pack's scale rows in 4-byte groups (a hidden size that is a multiple "
+                f"of {4 * BLOCK}; H = {H}); gather=None takes the box form here"
             )
         config1 = dataclasses.replace(config1, gather_a=True)
     elif gather is False:

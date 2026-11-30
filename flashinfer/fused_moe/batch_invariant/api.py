@@ -245,6 +245,8 @@ def _check_grouped_operands(
             if k_align == n_align == align
             else f"K a multiple of {k_align}, N of {n_align}"
         )
+        if w_align != align or align != 16 // a.element_size():
+            rule += f"; row strides multiples of {align} elements, the expert stride of {w_align} stored elements"
         raise ValueError(
             f"{name}: K-contiguous, 16-byte-aligned operands of one K ({rule}) "
             f"(a {tuple(a.shape)} strides {tuple(a.stride())}, w {tuple(w.shape)} strides {tuple(w.stride())})"
@@ -636,6 +638,7 @@ def route_plan(
             f"route_plan: local experts [{e_off}, {e_off + E_plan}) must lie in [0, {E})"
         )
     n = T * top_k
+    check_padded_positions("route_plan", n, E_plan, pad_align if dual else align)
     n_src = n if align == 1 else -(-(n + (align - 1) * min(E_plan, n)) // align) * align
     experts = torch.empty(T, top_k, dtype=torch.int32, device=dev)
     weights = torch.empty(T, top_k, dtype=torch.float32, device=dev)
@@ -723,9 +726,10 @@ def _check_fused_inputs(
         or out.dtype != torch.bfloat16
         or out.stride(1) != 1
         or out.stride(0) % 8
+        or out.data_ptr() % 16
     ):
         raise ValueError(
-            f"{name}: out must be a row-major, 16-byte-aligned bf16 [T, H]"
+            f"{name}: out must be a row-major, 16-byte-aligned bf16 [T, H] (rows and base address: the combine's 16-byte stores)"
         )
     return (
         T,
@@ -783,6 +787,19 @@ def swapped_pads(config1: Knobs, config2: Knobs) -> Tuple[int, int]:
     )
 
 
+_INT32_MAX = 2**31 - 1
+
+
+def check_padded_positions(name: str, n: int, E: int, align: int) -> None:
+    """The plan's padded positions are int32: the largest one (`padded_rows_bound` of ``n`` rows in up to ``E`` groups at
+    ``align``) must fit, whatever alignment the caller names."""
+    if align > 1 and padded_rows_bound(n, 1, E, align) > _INT32_MAX:
+        raise ValueError(
+            f"{name}: the padded positions of {n} rows in up to {E} groups at an alignment of {align} exceed int32 "
+            f"(at most {_INT32_MAX})"
+        )
+
+
 def padded_rows_bound(T: int, k: int, E: int, align: int = 128) -> int:
     """An upper bound of the padded expanded row count ``sum_e roundup(counts[e], align)`` from the static sizes alone (no
     device read, so CUDA-graph safe): every active expert pads at most ``align - 1`` rows; ``align`` defaults to the
@@ -836,6 +853,7 @@ def permute_plan(
     if not flat.is_contiguous() or flat.dtype != torch.int32:
         raise TypeError("permute_plan: experts must be a contiguous int32 [T, k]")
     n = T * k
+    check_padded_positions("permute_plan", n, E, pad_align if dual else align)
     dev = experts.device
     dest = torch.empty(n, dtype=torch.int32, device=dev)
     if align > 1:

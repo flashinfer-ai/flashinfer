@@ -425,6 +425,90 @@ def test_shape_rules_and_padded_bound():
     assert padded_rows_bound(0, 8, 128) == 0
 
 
+def test_mx_chain_of_takes_the_plain_bf16_chain_or_an_mx_chain():
+    """`MxChain.of` places a bf16 chain object or an MX chain on an instruction class; a chain of the NVFP4 / MXFP4 classes
+    (a subclass of the bf16 chain carrying its scale source) or an fp8 chain is refused by type, never silently stripped of
+    its operands; the MX predicates answer False for such a chain instead of raising."""
+    from flashinfer.fused_moe.batch_invariant.blocks.epilogue import (
+        Fp8Chain,
+        GroupedChain,
+        Mxfp4Chain,
+        W4A4Chain,
+    )
+    from flashinfer.fused_moe.batch_invariant.blocks.epilogue_mx import (
+        MxChain,
+        is_mx_chain_source,
+    )
+    from flashinfer.fused_moe.batch_invariant.schedule_mxfp8 import (
+        can_implement_grouped_mxfp8,
+        can_implement_swapped_mxfp8,
+        swapped_knobs_mx,
+    )
+    from flashinfer.gemm.batch_invariant.generator import Knobs
+
+    f32 = GroupedChain("plain", "silu", "f32")
+    assert MxChain.of(f32, "mxfp8") == MxChain("plain", "silu", "f32", (), "mxfp8")
+    assert (
+        MxChain.of(MxChain("glu", "silu", "mxfp8"), "mxfp8_k64").in_fmt == "mxfp8_k64"
+    )
+    assert is_mx_chain_source(f32) and is_mx_chain_source(
+        MxChain("plain", "silu", "bf16")
+    )
+    others = (
+        W4A4Chain("plain", "silu", "bf16", ()),
+        Mxfp4Chain("plain", "silu", "bf16", ()),
+        Fp8Chain("plain", "silu", "bf16", (), True),
+    )
+    for chain in others:
+        assert not is_mx_chain_source(chain)
+        with pytest.raises(TypeError, match=type(chain).__name__):
+            MxChain.of(chain, "mxfp8")
+    swapped = swapped_knobs_mx()[0]
+    grouped = Knobs((128, 128), (1, 1), False, True, "m", 1)
+    assert can_implement_swapped_mxfp8(swapped, 256, 2048, 8, f32, "mxfp8")
+    assert can_implement_grouped_mxfp8(grouped, 256, 2048, 8, f32, "mxfp8")
+    for chain in others:
+        assert not can_implement_swapped_mxfp8(swapped, 256, 2048, 8, chain, "mxfp8")
+        assert not can_implement_grouped_mxfp8(grouped, 256, 2048, 8, chain, "mxfp8")
+
+
+def test_padded_positions_beyond_int32_are_refused_on_the_host():
+    """The plan kernels write int32 positions: a padded alignment at which the largest padded position
+    (`padded_rows_bound` of the rows in up to E groups) exceeds int32 is refused by ``permute_plan`` before any tensor or
+    kernel (the dual form's ``pad_align``, the padded form's ``align``); the classes' 128-row atom is admitted at the fused
+    plan's widest routing, and the bound is the exact one."""
+    from flashinfer.fused_moe.batch_invariant.api import (
+        check_padded_positions,
+        permute_plan,
+    )
+
+    ids = torch.zeros(4, 2, dtype=torch.int32)
+    with pytest.raises(ValueError, match="exceed int32"):
+        permute_plan(ids, 8, dual=True, pad_align=2**31)
+    with pytest.raises(ValueError, match="exceed int32"):
+        permute_plan(ids, 8, align=2**30)
+    check_padded_positions("x", 8, 8, 128)
+    check_padded_positions("x", 2048, 1024, 128)
+    check_padded_positions(
+        "x", 8, 8, 2**27
+    )  # 8 rows padded to 2**27 each: 2**30 positions fit
+    with pytest.raises(ValueError, match="exceed int32"):
+        check_padded_positions("x", 8, 8, 2**28)
+
+
+@needs_device
+def test_route_plan_refuses_padded_positions_beyond_int32():
+    """The fused routing-and-plan launch applies the same host bound to its padded forms; the classes' atom is admitted."""
+    from flashinfer.fused_moe.batch_invariant.api import route_plan
+
+    logits = torch.zeros(4, 8, device="cuda")
+    with pytest.raises(ValueError, match="exceed int32"):
+        route_plan(logits, 2, dual=True, pad_align=2**31)
+    with pytest.raises(ValueError, match="exceed int32"):
+        route_plan(logits, 2, align=2**30)
+    assert len(route_plan(logits, 2, dual=True, pad_align=128)) == 7
+
+
 def test_swapped_k_block_is_a_shape_rule():
     """The swapped body's k-block (K elements per smem stage) is a function of the class and K alone: two atoms of K when
     they divide K, else the one-atom default (`swap_k_block`), spelled into the kernel name with the default as 0
@@ -822,6 +906,33 @@ def test_unsupported_device_and_quant_raise_before_any_kernel():
             )
         with pytest.raises(NotImplementedError):
             BatchInvariantMxfp8Runner(cfg, torch.device("cpu"))._check_support()
+
+
+def test_an_empty_local_expert_set_is_refused_by_the_range_rule():
+    """``local_num_experts=0`` with offset 0 is neither a shard (the backend's rule lets it through) nor the full set
+    (`_local_experts` keeps the 0, which would reach the plan and the ranking): the shared range rule refuses it by name,
+    before the device check; ``None`` and ``num_experts`` are the full set, a shard is refused in the backend's terms."""
+    from flashinfer.batch_invariant import BatchInvariantUnsupportedError
+
+    def runner(**experts):
+        return BatchInvariantFp8BlockRunner(
+            MoEConfig(
+                routing=RoutingConfig(num_experts=8, top_k=2),
+                quant=_QUANT,
+                experts=ExpertConfig(intermediate_size=64, **experts),
+                backend=BackendOptions((BatchInvariantFp8BlockConfig(),)),
+            ),
+            torch.device("cpu"),
+        )
+
+    with pytest.raises(BatchInvariantUnsupportedError, match=r"local experts \[0, 0\)"):
+        runner(local_num_experts=0)._check_support()
+    for experts in ({}, dict(local_num_experts=8)):
+        assert runner(**experts)._local_experts() == (0, 8)
+        with pytest.raises(BatchInvariantUnsupportedError, match="cpu"):
+            runner(**experts)._check_support()  # past the expert rules: the device
+    with pytest.raises(BatchInvariantUnsupportedError, match="expert-parallel"):
+        runner(local_expert_offset=4, local_num_experts=4)._check_support()
 
 
 # ----------------------------------------------------------------------------- GPU
@@ -2241,9 +2352,8 @@ def test_gather_form_rule_and_operand_contract():
     assert not F.decode_form_default(16, 8, 128, 2048, s8, s8, path="padded")
     assert F.gather_form_ok(2048) and F.gather_form_ok(128) and not F.gather_form_ok(96)
     assert not F.gather_form_ok(64)
-    if not torch.cuda.is_available():
-        return
-    dev = torch.device("cuda")
+    # the record attribute, device-free: the box record's refusal of src precedes the class lookup and every kernel
+    dev = torch.device("cpu")
     a = torch.zeros(4, 256, dtype=torch.float8_e4m3fn, device=dev)
     sf = torch.zeros(4 * 8, dtype=torch.uint8, device=dev)
     w = torch.zeros(8, 256, 256, dtype=torch.float8_e4m3fn, device=dev)
@@ -2259,6 +2369,7 @@ def test_gather_form_rule_and_operand_contract():
             counts,
             box,
             F.MoEWeightsMXFP8(w, w_sf, w, w_sf).chain1_quant,
+            "mxfp8",
             dense_a=True,
             src=torch.zeros(8, dtype=torch.int32, device=dev),
         )
@@ -2569,7 +2680,8 @@ def test_unsupported_inputs_raise_and_nothing_falls_back():
 def test_ranking_is_memoised_per_token_count():
     """The dispatcher's ranking (`schedule_mxfp8.rank_grouped_mx`) is memoised on its arguments: a forward without a tactic pays
     the ranking once per token count; a bf16 chain object is taken at the instruction class (the same key as its MX chain), a
-    chain at another class is another key."""
+    chain at another class is another key. The memo is built on the part's registered numbers: the dense dispatcher's
+    rank-cache clear (`register_capacity`'s) forgets it with the rankings."""
     from flashinfer.fused_moe.batch_invariant.blocks.epilogue import GroupedChain
     from flashinfer.fused_moe.batch_invariant.blocks.epilogue_mx import MxChain
     from flashinfer.fused_moe.batch_invariant.schedule_mxfp8 import (
@@ -2592,6 +2704,11 @@ def test_ranking_is_memoised_per_token_count():
     rank_grouped_mx(1, 1536, 2048, 128, bf16, "mxfp8", *args[5:])
     assert _rank_grouped_mx.cache_info().misses == 3
     assert all(c.swap_ab or c.tile_n in (64, 128, 192, 256) for c in a) and a
+    from flashinfer.gemm.batch_invariant.heuristic import rank
+
+    assert _rank_grouped_mx.cache_info().currsize == 3
+    rank.cache_clear()
+    assert _rank_grouped_mx.cache_info().currsize == 0
 
 
 def test_grouped_gemm_shape_rules_are_host_errors():
@@ -2643,6 +2760,62 @@ def test_grouped_gemm_shape_rules_are_host_errors():
         grouped_gemm_mxfp8(
             a, a_sf, w, w_sf, cnt, cfg, W.chain1_quant, "mxfp8_k64", out=buf[:, :64]
         )
+
+
+def test_fused_entry_form_rules_are_host_errors():
+    """The fused MX entry's form rules raise on the host before any kernel (device-free with explicit records and class): an
+    explicit ``gather=True`` where the pack's scale rows are not whole 4-byte groups (a hidden size that is not a multiple of
+    128; ``gather=None`` takes the box form there), an output whose base address is off the combine's 16-byte stores; the
+    grouped entry's gather record takes the in-kernel plan with the fused requantization chain only (a plain chain reads the
+    plan through ``src``)."""
+    from flashinfer.fused_moe.batch_invariant.api_mxfp8 import (
+        MoEWeightsMXFP8,
+        fused_moe_mxfp8,
+        grouped_gemm_mxfp8,
+        sf_numel,
+    )
+    from flashinfer.fused_moe.batch_invariant.blocks.epilogue import GroupedChain
+    from flashinfer.fused_moe.batch_invariant.schedule_mxfp8 import swapped_knobs_mx
+
+    swapped = swapped_knobs_mx()[0]
+    T, k, I, E = 4, 2, 64, 4
+
+    def weights(H):
+        return MoEWeightsMXFP8(
+            torch.zeros(E, 2 * I, H, dtype=torch.float8_e4m3fn),
+            torch.zeros(E, sf_numel(2 * I, H), dtype=torch.uint8),
+            torch.zeros(E, H, I, dtype=torch.float8_e4m3fn),
+            torch.zeros(E, sf_numel(H, I), dtype=torch.uint8),
+        )
+
+    def pack(H):
+        return (
+            torch.zeros(T, H, dtype=torch.float8_e4m3fn),
+            torch.zeros(T, H // 32, dtype=torch.uint8),
+        )
+
+    ids, wts = torch.zeros(T, k, dtype=torch.int32), torch.ones(T, k)
+    records = dict(config1=swapped, config2=swapped, in_fmt="mxfp8")
+    with pytest.raises(ValueError, match="4-byte groups"):
+        fused_moe_mxfp8(pack(160), ids, wts, weights(160), gather=True, **records)
+    buf = torch.empty(T * 256 * 2 + 16, dtype=torch.uint8)
+    out = buf[2 : 2 + T * 256 * 2].view(torch.bfloat16).view(T, 256)
+    assert out.data_ptr() % 16 == 2 and out.stride(0) == 256
+    with pytest.raises(ValueError, match="base address"):
+        fused_moe_mxfp8(pack(256), ids, wts, weights(256), out=out, **records)
+    K, N = 256, 256
+    a = torch.zeros(T, K, dtype=torch.float8_e4m3fn)
+    a_sf = torch.zeros(T, K // 32, dtype=torch.uint8)
+    w = torch.zeros(8, N, K, dtype=torch.float8_e4m3fn)
+    w_sf = torch.zeros(8, sf_numel(N, K), dtype=torch.uint8)
+    cnt = torch.zeros(8, dtype=torch.int32)
+    gather = dataclasses.replace(swapped, gather_a=True)
+    slots = torch.zeros(8, dtype=torch.int32)
+    with pytest.raises(ValueError, match="in-kernel plan is the fused requantization"):
+        grouped_gemm_mxfp8(
+            a, a_sf, w, w_sf, cnt, gather, GroupedChain("plain", "silu", "bf16"), "mxfp8",
+            dense_a=True, rows=8, sf_rows=1024, in_kernel=(slots, 8, slots.clone()),
+        )  # fmt: skip
 
 
 @needs_device

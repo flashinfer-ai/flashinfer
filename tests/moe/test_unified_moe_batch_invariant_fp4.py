@@ -311,6 +311,41 @@ def test_backend_is_registered_and_never_a_default_candidate():
     assert repr(BatchInvariantFp4Config()) == "BatchInvariantFp4Config()"
 
 
+def test_grouped_gemm_fp4_refuses_the_mixed_pairs_chain():
+    """The fp4 grouped GEMM entry runs the fp4 pairs (packed fp4 activations): the mixed pair's chain is refused at the entry
+    with the pair's own entry named, as the fused entry refuses the pair's weights, before any operand is read."""
+    from flashinfer.fused_moe.batch_invariant.api_fp4 import grouped_gemm_fp4
+    from flashinfer.fused_moe.batch_invariant.blocks.epilogue_mx import MxChain
+    from flashinfer.gemm.batch_invariant.generator import Knobs
+
+    z = torch.zeros(1, dtype=torch.uint8)
+    with pytest.raises(TypeError, match="api_mxfp4w8a.grouped_gemm_mxfp4w8a"):
+        grouped_gemm_fp4(
+            z, z, z, z, torch.zeros(1, dtype=torch.int32),
+            Knobs((128, 128), (1, 1), False, True, "m", 1),
+            MxChain("plain", "silu", "bf16", (), "mxfp4w8a"), "mxfp4w8a",
+        )  # fmt: skip
+
+
+def test_ranking_memo_is_forgotten_with_the_rankings():
+    """The fp4 dispatcher's ranking memo (`schedule_fp4._rank_grouped_fp4`) is built on the part's registered numbers: the
+    dense dispatcher's rank-cache clear (`register_capacity`'s) forgets it with the rankings."""
+    from flashinfer.fused_moe.batch_invariant.blocks.epilogue import Mxfp4Chain
+    from flashinfer.fused_moe.batch_invariant.schedule_fp4 import (
+        _rank_grouped_fp4,
+        rank_grouped_fp4,
+    )
+    from flashinfer.gemm.batch_invariant.heuristic import rank
+
+    chain = Mxfp4Chain("glu", "silu", "bf16", ())
+    assert rank_grouped_fp4(
+        1, 1536, 2048, 128, chain, "mxfp4", 212, "sm_107", 3, n_active=8
+    )
+    assert _rank_grouped_fp4.cache_info().currsize
+    rank.cache_clear()
+    assert _rank_grouped_fp4.cache_info().currsize == 0
+
+
 def test_unserved_quant_pair_is_refused_and_names_the_served_pairs():
     """A quantization pair the fp4 backend does not serve: the layer's candidate filter skips the runner
     (``supports_quant``), and ``prepare_weights`` / ``prepare_activations`` / the runner's ``check_support`` raise the
@@ -1807,6 +1842,9 @@ def test_three_routing_modes_agree_and_runs_are_deterministic(pair):
         assert torch.equal(bits(layer(_lp(pair, x, logits), W)), bits(out_l))
     stream = torch.cuda.Stream()
     pack = _lp(pair, x, logits)
+    stream.wait_stream(
+        torch.cuda.current_stream()
+    )  # the pack's quantization ran on the current stream
     with torch.cuda.stream(stream):
         layer(pack, W)
         graph = torch.cuda.CUDAGraph()
@@ -4186,9 +4224,12 @@ def test_prepare_activations_follows_the_served_pairs_table(monkeypatch):
 
     monkeypatch.setitem(runner_fp4.PAIRS, _MX.pair, Fake())
     assert BatchInvariantFp4Config.prepare_activations(x, quant=_MX)[0] == "fake"
-    with pytest.raises(bi.BatchInvariantUnsupportedError):
+    with pytest.raises(
+        bi.BatchInvariantUnsupportedError,
+        match="serves NVFP4 x NVFP4, MXFP4 x MXFP4, MXFP4 x MXFP8",
+    ):
         BatchInvariantFp4Config.prepare_activations(
-            x, quant=QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP8)
+            x, quant=QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.BF16)
         )
 
 

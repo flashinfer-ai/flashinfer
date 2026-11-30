@@ -22,7 +22,7 @@ import functools
 from typing import List, Optional, Tuple
 
 from ...gemm.batch_invariant.generator import Knobs
-from ...gemm.batch_invariant.heuristic import decode_sane
+from ...gemm.batch_invariant.heuristic import decode_sane, on_rank_cache_clear
 from .blocks.epilogue import GroupedChain, GroupedEpilogueBlock
 from .blocks.epilogue_mx import OUT_FMT, MxChain
 from .blocks.operands import EPI_WARPGROUPS_BLOCKSCALED
@@ -45,9 +45,35 @@ from .schedule_mxfp8 import (
 )
 from .spec_mxfp4w8a import MX_CLASSES
 
-#: The bodies' acceptance at the mixed classes: the MX dispatcher's (:mod:`.schedule_mxfp8`), under the pair's names.
-can_implement_grouped_mxfp4w8a = can_implement_grouped_mxfp8
-can_implement_swapped_mxfp4w8a = can_implement_swapped_mxfp8
+
+def can_implement_grouped_mxfp4w8a(
+    knobs: Knobs, N: int, K: int, E: int, chain: GroupedEpilogueBlock, in_fmt: str
+) -> bool:
+    """Acceptance of the grouped body at a mixed class: the MX dispatcher's (`schedule_mxfp8.can_implement_grouped_mxfp8`)
+    for the mixed classes alone."""
+    return in_fmt in MX_CLASSES and can_implement_grouped_mxfp8(
+        knobs, N, K, E, chain, in_fmt
+    )
+
+
+def can_implement_swapped_mxfp4w8a(
+    knobs: Knobs,
+    N: int,
+    K: int,
+    E: int,
+    chain: GroupedEpilogueBlock,
+    in_fmt: str,
+    k_block: int = 0,
+) -> bool:
+    """Acceptance of the swapped body at a mixed class: the MX dispatcher's (`schedule_mxfp8.can_implement_swapped_mxfp8`)
+    for the mixed classes alone and never a gather record (the mixed classes read the token box; the gather and decode forms
+    are the one-format classes')."""
+    return (
+        in_fmt in MX_CLASSES
+        and not knobs.gather_a
+        and can_implement_swapped_mxfp8(knobs, N, K, E, chain, in_fmt, k_block)
+    )
+
 
 __all__ = [
     "GEMM2_CHAIN",
@@ -308,3 +334,7 @@ def default_configs_mx(
             f"no grouped mixed record implements (H={H}, I={I}, E={E}, chain={chain1.describe()}, class={in_fmt})"
         )
     return c1[0], c2[0]
+
+
+# the ranking memo is built on the part's registered numbers: it is forgotten with the dense rankings
+on_rank_cache_clear(_rank_grouped_mx.cache_clear)
