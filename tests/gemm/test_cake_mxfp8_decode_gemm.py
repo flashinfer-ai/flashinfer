@@ -138,6 +138,109 @@ def test_explicit_refusals_name_the_reason():
         host.dispatch(a, b, a_sf, b_sf, out, F16, False, explicit=True)
 
 
+def test_auto_builds_a_failing_program_once_across_waiting_callers(monkeypatch):
+    """Auto calls that wait on the lock while the first build of a program fails
+    take the other backends: the build runs once (CPU only, a stub build)."""
+    import threading
+
+    programs = gate.Programs("unused", lambda identifier: ())
+
+    class CountingLock:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.cv = threading.Condition()
+            self.arrived = 0
+
+        def __enter__(self):
+            with self.cv:
+                self.arrived += 1
+                self.cv.notify_all()
+            self.lock.acquire()
+
+        def __exit__(self, *exc):
+            self.lock.release()
+
+    callers = 5
+    lock = CountingLock()
+    loads = []
+
+    def load(identifier):
+        loads.append(identifier)
+        if len(loads) == 1:
+            with lock.cv:  # every caller has passed the checks before the lock
+                assert lock.cv.wait_for(lambda: lock.arrived == callers, timeout=60)
+        raise RuntimeError("build failed")
+
+    monkeypatch.setattr(programs, "_lock", lock)
+    monkeypatch.setattr(programs, "_load", load)
+    monkeypatch.setattr(gate.cake_locality, "_stream_capturing", lambda index: False)
+    results = []
+
+    def call():
+        results.append(programs.entry("P", explicit=False, device_index=0))
+
+    threads = [threading.Thread(target=call) for _ in range(callers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=120)
+    assert results == [None] * callers
+    assert loads == ["P"]
+    with pytest.raises(RuntimeError, match="build failed"):
+        programs.entry("P", explicit=True, device_index=0)  # explicit retries
+    assert loads == ["P", "P"]
+
+
+def test_auto_does_not_build_while_the_operands_device_captures(monkeypatch):
+    """The capture check reads the operands' device, not the current one."""
+    programs = gate.Programs("unused", lambda identifier: ())
+    loads = []
+    monkeypatch.setattr(programs, "_load", lambda i: loads.append(i) or "loaded")
+    seen = []
+    monkeypatch.setattr(
+        gate.cake_locality,
+        "_stream_capturing",
+        lambda index: seen.append(index) or index == 1,
+    )
+    assert programs.entry("P", explicit=False, device_index=1) is None
+    assert loads == [] and seen == [1]
+    assert programs.entry("P", explicit=False, device_index=0) == "loaded"
+    assert programs.entry("P", explicit=False, device_index=1) == "loaded"  # loaded
+    assert loads == ["P"] and seen == [1, 0]
+
+
+def test_homed_route_reads_no_sm_table_when_the_die_classes_agree(monkeypatch):
+    """Every homed cell lists one program for both die classes: its route reads
+    no SM table. A cell whose classes differ reads the device's die class, and
+    has no route on a device without an SM table."""
+    probes = []
+
+    class Table:
+        counts = (100, 112)
+
+    table = {"now": Table()}
+    monkeypatch.setattr(
+        host.cake_locality, "sm_table", lambda i: probes.append(i) or table["now"]
+    )
+    for m, program in HOMED:
+        assert host._homed_route(7168, 7168, m, 0) == program
+    assert probes == []
+    # a homed weight under the kill switch: no route and no SM table read
+    monkeypatch.setattr(host, "weight_homed", lambda *args: True)
+    monkeypatch.setenv(KILL, "1")
+    for m, _ in HOMED:
+        a, b, a_sf, b_sf, out = _cpu_operands(m, 7168, 7168)
+        assert host.dispatch(a, b, a_sf, b_sf, out, F16, False, explicit=False) is False
+    assert probes == []
+    routes = dict(host._CAKE_MXFP8_DECODE_ROUTES)
+    routes[("sm_107a", 212, "homed", "uneven", 7168, 7168, 8)] = "T64_K3_S14_DOMAIN"
+    monkeypatch.setattr(host, "_CAKE_MXFP8_DECODE_ROUTES", routes)
+    assert host._homed_route(7168, 7168, 8, 0) == "T64_K3_S14_DOMAIN"  # uneven
+    table["now"] = None
+    assert host._homed_route(7168, 7168, 8, 0) is None
+    assert probes == [0, 0]
+
+
 # ------------------------------------------------------------------------ GPU
 
 
@@ -310,6 +413,47 @@ def test_auto_under_graph_capture_replays_the_eager_bits(monkeypatch):
         assert torch.equal(out, eager)
 
 
+def _two_serving_gpus():
+    if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
+        return False
+    return all(
+        gate.device_serves(torch.device("cuda", i))
+        and gate.cake_locality.memory_at_full_clock(i)
+        for i in (0, 1)
+    )
+
+
+@pytest.mark.skipif(
+    not _two_serving_gpus(),
+    reason="needs two 212-SM sm_107a devices with the memory at its full clock",
+)
+def test_auto_builds_nothing_while_the_operands_device_captures(monkeypatch):
+    """GPU 1's operands while GPU 1's stream captures and the current device is
+    GPU 0: auto builds nothing; the next eager call builds the program and runs
+    it with the explicit call's bits."""
+    monkeypatch.delenv(KILL, raising=False)
+    fresh = gate.Programs(host._PROGRAMS._loader, host._PROGRAMS._args)
+    loads = []
+    real = fresh._load
+    monkeypatch.setattr(fresh, "_load", lambda i: (loads.append(i), real(i))[1])
+    monkeypatch.setattr(host, "_PROGRAMS", fresh)
+    with torch.cuda.device(1):
+        a, w, a_sf, w_sf, _ = _problem(8, 7168, 7168, seed=3)
+        out = _nan_out(8, 7168)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g), torch.cuda.device(0):
+            assert not torch.cuda.is_current_stream_capturing()
+            routed = host.dispatch(
+                a, w.t(), a_sf, w_sf, out, F16, False, explicit=False
+            )
+        assert routed is False and loads == []
+        assert host.dispatch(a, w.t(), a_sf, w_sf, out, F16, False, explicit=False)
+        assert loads == ["T16_K3_S17"]
+        explicit = mm_mxfp8(a, w.t(), a_sf, w_sf, out_dtype=F16, backend="cake")
+        torch.cuda.synchronize()
+        assert torch.equal(out, explicit)
+
+
 # ------------------------------------------------------------- die-homed weights
 
 HOMED = [
@@ -434,7 +578,7 @@ def test_other_placements_are_ordinary_weights(monkeypatch, homed_weight):
     monkeypatch.setattr(
         host._PROGRAMS,
         "entry",
-        lambda p, *, explicit: (seen.append(p), real(p, explicit=explicit))[1],
+        lambda p, **kw: (seen.append(p), real(p, **kw))[1],
     )
     auto = mm_mxfp8(a, other.t(), a_sf, w_sf, out_dtype=F16)
     explicit = mm_mxfp8(a, other.t(), a_sf, w_sf, out_dtype=F16, backend="cake")
@@ -461,13 +605,33 @@ def test_homed_cells(monkeypatch, homed_weight, m, program):
     monkeypatch.setattr(
         host._PROGRAMS,
         "entry",
-        lambda p, *, explicit: (seen.append(p), real_entry(p, explicit=explicit))[1],
+        lambda p, **kw: (seen.append(p), real_entry(p, **kw))[1],
     )
     out = mm_mxfp8(a, homed.t(), a_sf, w_sf, out_dtype=F16)
     assert seen == [program]
     assert torch.equal(out, whole)
     explicit = mm_mxfp8(a, homed.t(), a_sf, w_sf, out_dtype=F16, backend="cake")
     assert torch.equal(explicit, whole)
+
+
+@homed_gpu
+def test_homed_twin_cell_reads_the_sm_table_once(monkeypatch, homed_weight):
+    """Auto on a homed weight reads the SM table once for a twin cell (its
+    launch), never for a whole-program cell, and never under the kill switch."""
+    monkeypatch.delenv(KILL, raising=False)
+    w, w_sf, homed = homed_weight
+    probes = []
+    real = gate.cake_locality.sm_table
+    monkeypatch.setattr(
+        gate.cake_locality, "sm_table", lambda i=None: (probes.append(i), real(i))[1]
+    )
+    for m, expect in ((8, 1), (96, 0), (8, -1)):
+        if expect < 0:
+            monkeypatch.setenv(KILL, "1")
+        probes.clear()
+        a, _, a_sf, _, _ = _problem(m, 7168, 7168, seed=9)
+        mm_mxfp8(a, homed.t(), a_sf, w_sf, out_dtype=F16)
+        assert len(probes) == max(expect, 0), (m, probes)
 
 
 @homed_gpu

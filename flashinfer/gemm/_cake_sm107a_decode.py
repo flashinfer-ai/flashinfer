@@ -25,10 +25,10 @@ devices with a CUDA 13.5 toolkit and the memory at its full clock. A route needs
   (tuning warm-ups populate the cache of the API's other backends exactly as
   before) and ``FLASHINFER_DISABLE_CAKE_AUTO_CANDIDATES`` unset (:func:`auto_open`);
 - the program built and loaded (:class:`Programs`). The first call of a program
-  builds it through FlashInfer's JIT. ``auto`` builds nothing under CUDA graph
-  capture (that call takes the API's other backends and the next eager call
-  builds it), and a program whose build or load raised is not tried again by
-  ``auto`` in this process.
+  builds it through FlashInfer's JIT. ``auto`` builds nothing while the current
+  stream of the operands' device captures a CUDA graph (that call takes the
+  API's other backends and the next eager call builds it), and a program whose
+  build or load raised is not tried again by ``auto`` in this process.
 
 Every check reads host values and tensor metadata only: no tensor contents and
 no synchronization.
@@ -163,22 +163,33 @@ class Programs:
             )
         return record.entry(TARGET)
 
-    def entry(self, identifier: str, *, explicit: bool) -> Any:
+    def entry(
+        self, identifier: str, *, explicit: bool, device_index: Optional[int] = None
+    ) -> Any:
         """The loaded binding of ``identifier``, or ``None`` for ``auto`` when it is
-        not available now (a remembered failure, or a first build under capture).
-        An explicit call raises the build or load error instead."""
+        not available now (a remembered failure, or a first build while the
+        current stream of device ``device_index``, the operands' device, captures
+        a graph; ``None`` is the current device). An explicit call raises the
+        build or load error instead."""
         entry = self._entries.get(identifier)
         if entry is not None:
             return entry
         if not explicit:
             if identifier in self._failed:
                 return None
-            if torch.cuda.is_current_stream_capturing():
+            index = (
+                torch.cuda.current_device() if device_index is None else device_index
+            )
+            if cake_locality._stream_capturing(index):
                 return None
         with self._lock:
             entry = self._entries.get(identifier)
             if entry is not None:
                 return entry
+            # A failure recorded while this call waited for the lock: auto does
+            # not build the program again.
+            if not explicit and identifier in self._failed:
+                return None
             try:
                 entry = self._load(identifier)
             except Exception as exc:

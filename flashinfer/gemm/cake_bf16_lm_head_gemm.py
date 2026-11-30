@@ -244,7 +244,7 @@ def dispatch(
         key = (TARGET, SM_COUNT, "homed", die, *HOMED_SHAPE, tokens)
         if _CAKE_LM_HEAD_ROUTES.get(key) != PROGRAM:
             return False
-    entry = _PROGRAMS.entry(PROGRAM, explicit=explicit)
+    entry = _PROGRAMS.entry(PROGRAM, explicit=explicit, device_index=index)
     if entry is None:
         return False
     weights = b.t().unsqueeze(0)

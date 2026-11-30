@@ -157,7 +157,7 @@ def test_routed_cells(monkeypatch, n, k, m, program):
     monkeypatch.setattr(
         host._PROGRAMS,
         "entry",
-        lambda p, *, explicit: (entries.append(p), real(p, explicit=explicit))[1],
+        lambda p, **kw: (entries.append(p), real(p, **kw))[1],
     )
     auto = mm_fp8(a, b, None, F16, backend="auto")
     assert entries == [program] and torch.equal(auto, out)

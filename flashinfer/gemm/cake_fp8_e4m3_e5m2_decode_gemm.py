@@ -190,7 +190,7 @@ def dispatch(
         program = _CAKE_FP8_DECODE_ROUTES.get((TARGET, SM_COUNT, n, k, m))
         if program is None:
             return None
-    entry = _PROGRAMS.entry(program, explicit=explicit)
+    entry = _PROGRAMS.entry(program, explicit=explicit, device_index=a.device.index)
     if entry is None:
         return None
     if out is None:

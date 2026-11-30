@@ -195,7 +195,7 @@ def test_explicit_cake_needs_the_documented_homing(monkeypatch, weights):
     monkeypatch.setattr(
         host._PROGRAMS,
         "entry",
-        lambda p, *, explicit: (seen.append(p), real(p, explicit=explicit))[1],
+        lambda p, **kw: (seen.append(p), real(p, **kw))[1],
     )
     a = torch.randn(4, 7168, device="cuda").to(BF16)
     for unhomed in (w, other):
@@ -236,7 +236,7 @@ def test_routed_cells(monkeypatch, weights, tokens):
     monkeypatch.setattr(
         host._PROGRAMS,
         "entry",
-        lambda p, *, explicit: (seen.append(p), real(p, explicit=explicit))[1],
+        lambda p, **kw: (seen.append(p), real(p, **kw))[1],
     )
     auto = mm_bf16(a, homed.t(), backend="auto")
     assert seen == [host.PROGRAM] and torch.equal(auto, out)
@@ -255,7 +255,7 @@ def test_off_cells_keep_the_other_backends(monkeypatch, weights):
     monkeypatch.setattr(
         host._PROGRAMS,
         "entry",
-        lambda p, *, explicit: (seen.append(p), real(p, explicit=explicit))[1],
+        lambda p, **kw: (seen.append(p), real(p, **kw))[1],
     )
     for tokens in (3, 17, 64):
         a = torch.randn(tokens, 7168, device="cuda").to(BF16)

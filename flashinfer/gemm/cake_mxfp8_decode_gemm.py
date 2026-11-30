@@ -331,15 +331,21 @@ def _launch_twin(
 
 
 def _homed_route(n: int, k: int, m: int, index: int) -> Optional[str]:
-    """The ``auto`` program of a homed weight's cell: the device's die class, or
-    the program every die class lists when the device has no SM table."""
-    table = cake_locality.sm_table(index)
-    dies = DIE_CLASSES if table is None else (cake_locality.die_class(table.counts),)
+    """The ``auto`` program of a homed weight's cell. When every die class lists
+    the same program (every current cell), that program, with no device query.
+    Otherwise the program of the device's die class, read from its SM table, or
+    ``None`` when the device has no SM table."""
     listed = [
         _CAKE_MXFP8_DECODE_ROUTES.get((TARGET, SM_COUNT, "homed", die, n, k, m))
-        for die in dies
+        for die in DIE_CLASSES
     ]
-    return listed[0] if all(p == listed[0] for p in listed) else None
+    if all(p == listed[0] for p in listed):
+        return listed[0]
+    table = cake_locality.sm_table(index)
+    if table is None:
+        return None
+    die = cake_locality.die_class(table.counts)
+    return _CAKE_MXFP8_DECODE_ROUTES.get((TARGET, SM_COUNT, "homed", die, n, k, m))
 
 
 def _homed_program(program: str, index: int):
@@ -378,8 +384,10 @@ def dispatch(
         sb = b.shape
         if len(sb) != 2 or (sb[1], sa[1], sa[0]) not in _CELLS:
             return False
-        # The route of the weight's state before any device or environment query
-        # (the operands' devices are checked below).
+        # The route of the weight's state from host values: a table lookup, and
+        # the SM table only for a cell whose die classes list different programs
+        # (none does now). The environment and the operands' devices are checked
+        # below.
         if weight_homed(b):
             program = _homed_route(sb[1], sa[1], sa[0], b.device.index)
         else:
@@ -415,7 +423,7 @@ def dispatch(
         if twin is not None and weight_homed(b, index):
             program = twin
     program, table = _homed_program(program, index)
-    entry = _PROGRAMS.entry(program, explicit=explicit)
+    entry = _PROGRAMS.entry(program, explicit=explicit, device_index=index)
     if entry is None:
         return False
     if table is not None:
