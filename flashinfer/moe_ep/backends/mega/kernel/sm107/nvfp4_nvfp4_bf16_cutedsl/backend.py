@@ -21,6 +21,7 @@ from ......core.validation.common import (
 )
 from ......weights import MoEWeightPack
 from ..validation import (
+    validate_eplb_staging,
     validate_input_norm_const,
     validate_nvfp4_scalars,
     validate_routing_values,
@@ -41,7 +42,7 @@ from .weights import (
 )
 
 if TYPE_CHECKING:
-    from ......tensors import MoEEpTensors
+    from ......tensors import EplbRouting, MoEEpTensors
     from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.block_scaled import (
         Sm107BlockScaledSymmBuffer,
     )
@@ -354,8 +355,35 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
             )
         return values
 
+    def validate_eplb_routing(
+        self,
+        t: MoEEpTensors,
+        fleet_params: FleetParams,
+        eplb_routing: EplbRouting,
+        *,
+        quantize_input: bool,
+    ) -> None:
+        validate_eplb_staging(self._kernel_config, t, fleet_params, eplb_routing)
+
+    def stage_inputs_with_eplb(
+        self,
+        t: MoEEpTensors,
+        workspace: Any,
+        eplb_routing: EplbRouting,
+        *,
+        quantize_input: bool,
+    ) -> None:
+        self.stage_inputs(
+            t, workspace, quantize_input=quantize_input, eplb_routing=eplb_routing
+        )
+
     def stage_inputs(
-        self, t: "MoEEpTensors", workspace: Any, *, quantize_input: bool
+        self,
+        t: MoEEpTensors,
+        workspace: Any,
+        *,
+        quantize_input: bool,
+        eplb_routing: EplbRouting | None = None,
     ) -> None:
         """Stage NVFP4 inputs, fusing eligible route checks with quantization."""
         stage_shared_inputs(t, workspace, quantize_input=quantize_input)
@@ -375,6 +403,7 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
                 batch_invariant=self._kernel_config.batch_invariant,
                 num_experts=workspace.config.num_total_experts,
                 workspace=workspace,
+                eplb_routing=eplb_routing,
             )
             workspace.note_staged_tokens(staged)
             return
@@ -405,6 +434,7 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
                 workspace.topk_idx,
                 workspace.topk_weights,
                 workspace=workspace,
+                eplb_routing=eplb_routing,
             )
         if num_tokens < capacity:
             workspace.topk_idx[num_tokens:capacity].fill_(-1)
