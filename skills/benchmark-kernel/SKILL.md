@@ -145,9 +145,9 @@ python benchmarks/flashinfer_benchmark.py \
 Create a test list file `my_benchmarks.txt`:
 
 ```bash
---routine BatchDecodeWithPagedKVCacheWrapper --backends fa2 cudnn --page_size 16 --batch_size 32 --s_kv 2048 --num_qo_heads 32 --num_kv_heads 8 --head_dim_qk 128 --head_dim_vo 128
---routine BatchDecodeWithPagedKVCacheWrapper --backends fa2 cudnn --page_size 16 --batch_size 64 --s_kv 4096 --num_qo_heads 32 --num_kv_heads 8 --head_dim_qk 128 --head_dim_vo 128
---routine bmm_fp8 --backends cudnn cutlass --batch_size 256 --m 1 --n 1024 --k 7168 --input_dtype fp8_e4m3 --mat2_dtype fp8_e4m3 --out_dtype bfloat16
+--routine BatchDecodeWithPagedKVCacheWrapper --backends fa2 cudnn --page_size 16 --batch_size 32 --s_kv 2048 --num_qo_heads 32 --num_kv_heads 8 --head_dim_qk 128 --head_dim_vo 128 --refcheck --generate_repro_command
+--routine BatchDecodeWithPagedKVCacheWrapper --backends fa2 cudnn --page_size 16 --batch_size 64 --s_kv 4096 --num_qo_heads 32 --num_kv_heads 8 --head_dim_qk 128 --head_dim_vo 128 --refcheck --generate_repro_command
+--routine bmm_fp8 --backends cudnn cutlass --batch_size 256 --m 1 --n 1024 --k 7168 --input_dtype fp8_e4m3 --mat2_dtype fp8_e4m3 --out_dtype bfloat16 --refcheck --generate_repro_command
 ```
 
 Run all tests:
@@ -155,10 +155,10 @@ Run all tests:
 ```bash
 python benchmarks/flashinfer_benchmark.py \
     --testlist my_benchmarks.txt \
-    --output_path results.csv \
-    --generate_repro_command \
-    --refcheck
+    --output_path results.csv
 ```
+
+In test-list mode only `--output_path` is read from the outer command. Put per-case flags such as `--refcheck` and `--generate_repro_command` on each line of the test list.
 
 Results are saved to `results.csv` with all metrics and reproducer commands.
 
@@ -183,6 +183,7 @@ For custom benchmarking in your own code:
 ### Step 1: Write Your Benchmark Script
 
 ```python
+import numpy as np
 import torch
 from flashinfer.testing import bench_gpu_time
 
@@ -198,14 +199,17 @@ k = torch.randn(2048, 8, 128, dtype=torch.bfloat16, device=device)
 v = torch.randn(2048, 8, 128, dtype=torch.bfloat16, device=device)
 
 # Benchmark - CUPTI preferred, CUDA events if CUPTI unavailable
-median_time, std_time = bench_gpu_time(
+times = bench_gpu_time(
     my_kernel_wrapper,
-    args=(q, k, v),
+    input_args=(q, k, v),       # Positional args for the function (input_kwargs for keywords)
     enable_cupti=True,          # Prefer CUPTI, fallback to CUDA events
-    num_iters=30,               # Number of iterations
+    repeat_iters=30,            # Measurement iterations
     dry_run_iters=5,            # Warmup iterations
 )
 
+# bench_gpu_time returns per-iteration times in milliseconds
+median_time = float(np.median(times))
+std_time = float(np.std(times))
 print(f"Kernel time: {median_time:.3f} ms ± {std_time:.3f} ms")
 
 # Calculate FLOPS if you know the operation count
@@ -238,21 +242,21 @@ Achieved: 124.1 TFLOPS/sec
 ### Step 3: Advanced Options
 
 ```python
-# Cold L2 cache benchmarking (optional)
-median_time, std_time = bench_gpu_time(
+# Cold L2 cache benchmarking (the default)
+times = bench_gpu_time(
     my_kernel,
-    args=(x, y),
+    input_args=(x, y),
     enable_cupti=True,          # Will use CUDA events if CUPTI unavailable
     cold_l2_cache=True,         # Flush L2 or rotate buffers automatically
-    num_iters=30
+    repeat_iters=30,
 )
 
 # Force CUDA events (skip CUPTI even if installed)
-median_time, std_time = bench_gpu_time(
+times = bench_gpu_time(
     my_kernel,
-    args=(x, y),
+    input_args=(x, y),
     enable_cupti=False,         # Explicitly use CUDA events
-    num_iters=30
+    repeat_iters=30,
 )
 ```
 
@@ -294,7 +298,7 @@ If installation fails, check:
 
 3. **Use cold L2 cache** (in Python):
    ```python
-   bench_gpu_time(..., rotate_buffers=True)
+   bench_gpu_time(..., cold_l2_cache=True)  # default; flushes L2 or rotates buffers
    ```
 
 4. **Disable GPU boost** (advanced):

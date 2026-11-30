@@ -467,13 +467,13 @@ Logging has zero overhead when disabled (decorator returns original function).
 export FLASHINFER_LOGLEVEL=3   # Skip tensor statistics
 ```
 
-### Statistics Skipped in CUDA Graph
+### Statistics During CUDA Graph Capture
 
-**Warning**: `[statistics skipped: CUDA graph capture in progress]`
+**Log line**: `[stats deferred to GPU kernel: id=<N>; look for '[flashinfer stats] id=<N> ...' in graph replay output]`
 
-**What it means**: Level 5 statistics are automatically skipped during CUDA graph capture (to avoid synchronization)
+**What it means**: Level 5 cannot compute statistics on the host during capture without synchronizing. For supported, contiguous CUDA tensors it captures a small statistics kernel instead, which prints the statistics from the GPU each time the graph replays. Match the replay output to the logged call by its id.
 
-**This is normal**: The framework protects you from graph capture issues.
+**Fallback**: `[statistics skipped: CUDA graph capture in progress]` means the tensor's dtype is unsupported, it is not contiguous, or the statistics kernel could not be loaded. To see that call's statistics, reproduce it outside the graph (eager mode).
 
 ## Quick Examples
 
