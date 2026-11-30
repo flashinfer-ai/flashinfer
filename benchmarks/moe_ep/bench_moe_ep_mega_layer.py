@@ -4,7 +4,12 @@ Times the MegaMoE call (dispatch, expert GEMMs and combine in the backend's
 fused kernels) of the backend that ``--kernel_name`` selects, for a model
 profile over a sweep of local batch sizes; every rank runs the same batch.
 Each batch size builds its own layer whose capacity per rank is that batch, as
-a deployment sized for it would, and warms it up untimed.
+a deployment sized for it would, and warms it up untimed. With
+``--max_tokens_per_rank`` one layer of that capacity runs every batch instead,
+as a server sized for its largest batch runs the smaller ones. Every call names
+its batch as its largest token count over the ranks
+(``MoEEpTensors.runtime_max_tokens_per_rank``), from which a backend may pick
+its engine per call.
 
 A time is a CUPTI kernel span: first kernel start to last kernel end inside a
 window delimited by two CUDA events, per rank and iteration. Warmup and timed
@@ -335,6 +340,13 @@ def parse_args() -> argparse.Namespace:
         help="Fuse one MXFP8 shared expert of the routed experts' shape.",
     )
     parser.add_argument(
+        "--max_tokens_per_rank",
+        type=int,
+        default=None,
+        help="Capacity per rank of one layer that runs every batch of the sweep "
+        "(default: each batch builds a layer of its own size).",
+    )
+    parser.add_argument(
         "--timing_scope",
         choices=TIMING_SCOPES,
         default="mega",
@@ -343,6 +355,8 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if not args.list_kernels and not args.kernel_name:
         parser.error("--kernel_name is required (--list_kernels prints the names)")
+    if args.max_tokens_per_rank is not None and args.max_tokens_per_rank <= 0:
+        parser.error("--max_tokens_per_rank must be positive")
     return args
 
 
@@ -368,6 +382,11 @@ def main() -> None:
 
     shape = layer_shape(args, ep_size)
     batch_sizes = local_batch_sizes(args)
+    capacity = args.max_tokens_per_rank
+    if capacity is not None and max(batch_sizes) > capacity:
+        raise ValueError(
+            f"local batch {max(batch_sizes)} exceeds --max_tokens_per_rank {capacity}"
+        )
     scope = args.timing_scope
     kernel_config = _kernel_config(args, shape)
 
@@ -388,6 +407,7 @@ def main() -> None:
                 json.dumps(dataclasses.asdict(kernel_config), default=str)
             ),
             "shared_expert": bool(args.shared_expert),
+            "max_tokens_per_rank": capacity,
             "timing_scope": scope,
             "reported": [scope],
         }
@@ -416,15 +436,16 @@ def main() -> None:
         )
         timings, error = None, None
         try:
-            layer = _build_layer(
-                kernel_config,
-                weights,
-                rank=rank,
-                ep_size=ep_size,
-                local_rank=local_rank,
-                shape=shape,
-                capacity=local_num_tokens,
-            )
+            if layer is None:
+                layer = _build_layer(
+                    kernel_config,
+                    weights,
+                    rank=rank,
+                    ep_size=ep_size,
+                    local_rank=local_rank,
+                    shape=shape,
+                    capacity=capacity or local_num_tokens,
+                )
             t = MoEEpTensors(
                 hidden_states=hidden_states,
                 topk_ids=topk_ids.long(),
@@ -432,6 +453,7 @@ def main() -> None:
                 output=None
                 if layer.supports_output_view
                 else torch.empty_like(hidden_states),
+                runtime_max_tokens_per_rank=local_num_tokens,
             )
             timings = _time_layer(
                 layer,
@@ -458,7 +480,7 @@ def main() -> None:
         output: Dict[str, Any] = {
             "kernel_name": args.kernel_name,
             "local_batch_size": int(local_num_tokens),
-            "max_tokens_per_rank": int(local_num_tokens),
+            "max_tokens_per_rank": int(capacity or local_num_tokens),
             "cuda_graph": use_cuda_graph,
             **gather_window_results(
                 times,
@@ -469,8 +491,9 @@ def main() -> None:
             ),
         }
         # Workspace release is collective and drains every rank first.
-        layer.destroy()
-        layer = None
+        if capacity is None:
+            layer.destroy()
+            layer = None
         if rank == 0:
             slowest = output[f"{scope}_max_rank_us"]
             print(
