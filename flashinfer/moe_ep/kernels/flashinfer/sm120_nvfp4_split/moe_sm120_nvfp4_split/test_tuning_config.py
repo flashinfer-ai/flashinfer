@@ -56,7 +56,7 @@ class TuningConfigTest(unittest.TestCase):
             self.assertEqual(self.select(d),self.base)
 
     def test_ordinary_contract_cannot_load_owner_profile(self):
-        result=select_megamoe_config(self.s,tuning_config=parse_tuning_config(self.doc),hardware='synthetic-device')
+        result=select_megamoe_config(self.s,tuning_config=parse_tuning_config(self.doc),hardware='synthetic-device',numerical_contract='ordinary_topk')
         self.assertFalse(result.rank_local_combine)
 
     def test_explicit_conflicting_override_is_authoritative(self):

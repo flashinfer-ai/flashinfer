@@ -26,7 +26,7 @@ from .custom_ext import Sm120SwapABNvfp4Fc12SchedExtension
 from .fc1_fc2_fuse_sched import BlockPhase, MoEFusedFc12SchedulerParams
 from .megamoe_kernel import Sm120MegaMoENvfp4SwapABKernel
 from .moe_persistent_scheduler import WorkTileState
-from .moe_utils import spin_wait, spin_wait_i32_ge_inline
+from .moe_utils import hot_weight_tile, spin_wait, spin_wait_i32_ge_inline
 from .sm120_mma import (
     MMA_N,
     get_layout_sfa_tv,
@@ -409,6 +409,13 @@ class Sm120Fc2CombineN16DualGroupKernel(Sm120MegaMoENvfp4SwapABKernel):
                         sfa_tile_m = mma_tile_m // cutlass.Int32(self.mma_tiler_sfa[0] // self.mma_tiler[0])
                     tAgSFA_slice = tAgSFA[None, sfa_tile_m, None, 0]
                 iket.range_pop()
+                # Weight L2 hint for this tile: evict_first except for the tiles
+                # of a multi-token-tile expert under the grouped K1 publish
+                # (hot_weight_normal_eviction).
+                weight_cache_policy = cutlass.Int64(0x12F0000000000000 if self.weight_eviction_policy == "evict_first" else 0)
+                if cutlass.const_expr(self.hot_weight_normal_eviction):
+                    if hot_weight_tile(work_tile_info, self.mma_tiler[1]):
+                        weight_cache_policy = cutlass.Int64(0)
                 a_producer.reset()
                 iket.range_push('tma_weight_fc2_stage_probe')
                 peek_ab_empty_status = a_producer.try_acquire()
@@ -435,7 +442,7 @@ class Sm120Fc2CombineN16DualGroupKernel(Sm120MegaMoENvfp4SwapABKernel):
                         peek_ab_empty_status = a_producer.try_acquire()
                         iket.range_pop()
                     iket.range_push('tma_weight_fc2_issue')
-                    cute.copy(tma_atom_fc2_weight, tAgA_slice[None, handle.count], tAsA[None, handle.index], tma_bar_ptr=handle.barrier, tma_desc_ptr=desc_ptr_a, mcast_mask=a_full_mcast_mask, cache_policy=cutlass.Int64(0x12F0000000000000 if self.weight_eviction_policy == "evict_first" else 0))
+                    cute.copy(tma_atom_fc2_weight, tAgA_slice[None, handle.count], tAsA[None, handle.index], tma_bar_ptr=handle.barrier, tma_desc_ptr=desc_ptr_a, mcast_mask=a_full_mcast_mask, cache_policy=weight_cache_policy)
                     if cutlass.const_expr(UseScaleTma):
                         cute.copy(tma_atom_fc2_weight_sf, tAgSFA_slice[None, handle.count], tAsSFA[None, handle.index], tma_bar_ptr=handle.barrier, tma_desc_ptr=desc_ptr_sfa, mcast_mask=sfa_full_mcast_mask)
                     iket.range_pop()

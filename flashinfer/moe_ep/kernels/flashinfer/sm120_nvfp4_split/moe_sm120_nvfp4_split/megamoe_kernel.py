@@ -417,6 +417,55 @@ class Sm120MegaMoENvfp4SwapABKernel(Sm120SwapABSwigluNvfp4Fc12Kernel):
             self.tma_b_warp_id = 9
             self.sched_warp_id = 10
             self.sm120_aux_warp_id = 11
+        if (
+            split_role == "k1"
+            and (self.mainloop_opt & 4) != 0
+            and tuple(mma_tiler_mnk[:2]) == (64, 128)
+            and not self.fc1_utility_postprocess
+        ):
+            # mainloop_opt bit 4, K1 dual-N64 compute groups: eight compute
+            # warps (two per SMSP) split the N128 token tile; TMA A/B,
+            # scheduler and aux move to warps 8-11 and the (physical, 4-warp)
+            # dispatch group to 12-15. Four setmaxnreg warpgroups: compute
+            # 184 registers, producers/dispatch 72 (2*184 + 2*72 = 512).
+            self.k1_dual_n64 = True
+            self.compute_warp_id = tuple(range(8))
+            self.epilogue_warp_id = self.compute_warp_id
+            self.mma_warp_id = 8
+            self.sm120_tma_a_warp_id = 8
+            self.sm120_tma_b_warp_id = 9
+            self.sm120_sched_warp_id = 10
+            self.sm120_aux_warp_id = 11
+            self.sm120_dispatch_warp_id = tuple(range(12, 16))
+            self.tma_a_warp_id = 8
+            self.tma_b_warp_id = 9
+            self.sched_warp_id = 10
+            self.epi_reg_cnt = 184
+            self.task_reg_cnt = 72
+        if (
+            split_role == "k2"
+            and compact_k2
+            and not self.k2_n16_dual_group
+            and (self.mainloop_opt & 8) != 0
+            and tuple(mma_tiler_mnk[:2]) == (64, 128)
+        ):
+            # mainloop_opt bit 8, K2 dual-N64 compute groups: eight compute
+            # warps (two per SMSP) split the N128 token tile; TMA A/B,
+            # scheduler and aux move to warps 8-11. Three setmaxnreg
+            # warpgroups: compute 216 registers, producers 72.
+            self.k2_dual_n64 = True
+            self.compute_warp_id = tuple(range(8))
+            self.epilogue_warp_id = self.compute_warp_id
+            self.mma_warp_id = 8
+            self.sm120_tma_a_warp_id = 8
+            self.sm120_tma_b_warp_id = 9
+            self.sm120_sched_warp_id = 10
+            self.sm120_aux_warp_id = 11
+            self.tma_a_warp_id = 8
+            self.tma_b_warp_id = 9
+            self.sched_warp_id = 10
+            self.epi_reg_cnt = 216
+            self.task_reg_cnt = 72
         default_natural_regs = (
             split_role == "k2"
             and compact_k2
@@ -521,6 +570,15 @@ class Sm120MegaMoENvfp4SwapABKernel(Sm120SwapABSwigluNvfp4Fc12Kernel):
         self.ibgda_k2_direct_staging = (
             self.comm_backend == "gin"
         )
+        # mainloop_opt bit 32: K2 stages each M64 x N128 BF16 output tile in
+        # SMEM and writes whole 128-byte token rows with 16-byte stores.
+        self.k2_staged_store = (
+            split_role == "k2"
+            and (self.mainloop_opt & 32) != 0
+            and tuple(mma_tiler_mnk[:2]) == (64, 128)
+            and not self.ibgda_k2_direct_staging
+            and fc2_output_dtype is cutlass.BFloat16
+        )
         fc1_done_slots = (
             (
                 self.pool_token_capacity
@@ -563,6 +621,22 @@ class Sm120MegaMoENvfp4SwapABKernel(Sm120SwapABSwigluNvfp4Fc12Kernel):
             else 0
         )
         self.k1_ready_queue_base = self.k2_ready_queue_capacity
+        # mainloop_opt bit 64: expert-grouped K1 publish. One completion
+        # counter per token-tile group, kept at the group's first task tile
+        # (so one slot per task tile), appended to ``l1_arrival_count`` (same
+        # replay reset). The slots depend only on the shared JIT option so
+        # every split kernel sees the same workspace layout; a K1 with the
+        # ready queue (any token tile) uses them.
+        self.k1_expert_ready_slots = (
+            self.pool_task_tile_capacity
+            if (self.mainloop_opt & 64) != 0 and self.k1_ready_queue_workspace
+            else 0
+        )
+        self.k1_expert_order = (
+            split_role == "k1"
+            and self.k1_expert_ready_slots > 0
+            and self.k1_ready_queue
+        )
         # Cohabit warps in this CTA outside the dispatch group:
         # 4 compute/MMA warps + TMA A + TMA B + scheduler + reserved warp 7.
         if split_role == "k2" and compact_k2:
@@ -614,11 +688,14 @@ class Sm120MegaMoENvfp4SwapABKernel(Sm120SwapABSwigluNvfp4Fc12Kernel):
         if rank_local_combine and (
             comm_backend != "p2p_direct"
             or token_back_mode != "epi_warps"
-            or world_size > num_topk
+            or world_size > 32
         ):
+            # Owner partials live at the token's first top-k slot routed to
+            # the owner (``_rank_first_slot``), so any EP size fits
+            # ``[tokens, topk, hidden]``; K3 tracks owners in a 32-bit mask.
             raise ValueError(
                 "rank_local_combine requires p2p_direct token-strided "
-                "epi-warp combine with world_size <= num_topk"
+                "epi-warp combine with world_size <= 32"
             )
         self.rank_local_combine = rank_local_combine
         self.rank_local_vector_reduce = rank_local_combine and (
@@ -656,6 +733,8 @@ class Sm120MegaMoENvfp4SwapABKernel(Sm120SwapABSwigluNvfp4Fc12Kernel):
             k1_ready_queue_m_tiles=self.k1_ready_queue_m_tiles,
             k1_ready_queue_base=self.k1_ready_queue_base,
             k1_ready_queue_m_rotation=k1_ready_queue_m_rotation,
+            k1_expert_order=self.k1_expert_order,
+            k1_expert_ready_offset=self.pool_task_tile_capacity,
             max_tokens_per_rank=self.max_tokens_per_rank,
             ibgda_dispatch_chunk_tokens=ibgda_dispatch_chunk_tokens,
             comm_backend=self.comm_backend,
@@ -829,7 +908,9 @@ class Sm120MegaMoENvfp4SwapABKernel(Sm120SwapABSwigluNvfp4Fc12Kernel):
             _RegionSpec(
                 "l1_arrival_count",
                 cutlass.Int32,
-                (pool_task_tile_capacity,),
+                # mainloop_opt bit 64 appends one token-tile-group completion
+                # counter per task tile (same reset as the per-tile counters).
+                (pool_task_tile_capacity + self.k1_expert_ready_slots,),
                 16,
             ),
             # L1 input pool (dispatch_pull writes -> fc1 reads).  Stored

@@ -23,8 +23,10 @@ class Sm120_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
     data_parallel_size: int = 1
     tensor_parallel_size: int = 1
     knobs: dict | None = None
-    # owner_bf16 permits rounding each owner partial before the final reduction.
-    numerical_contract: str = "ordinary_topk"
+    # owner_bf16 (default) permits rounding each owner partial to BF16 before
+    # the final reduction (rank-local combine, p2p_split owner combine);
+    # ordinary_topk keeps the per-slot top-k reduction.
+    numerical_contract: str = "owner_bf16"
 
     def __post_init__(self) -> None:
         if self.numerical_contract not in ("ordinary_topk", "owner_bf16"):

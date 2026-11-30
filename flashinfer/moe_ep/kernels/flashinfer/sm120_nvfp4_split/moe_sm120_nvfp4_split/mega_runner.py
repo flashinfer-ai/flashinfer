@@ -104,6 +104,7 @@ from moe_sm120_nvfp4_split.heuristic import (
     MegaMoEKernelConfig,
     select_megamoe_config,
     select_compatibility_config,
+    select_xnuma_early_forwarder,
 )
 from moe_sm120_nvfp4_split.api import (
     MegaMoECompileSpec,
@@ -1161,12 +1162,15 @@ class MegaMoETester(NetworkTransportRuntime):
 
         if self.split_launch != "green_graph":
             raise RuntimeError("p2p_split needs --split_launch green_graph")
-        if self.rank_local_combine:
-            raise RuntimeError("p2p_split needs the per-slot combine (rank_local_combine off)")
         session = gin_bridge.ShadowSession()
+        chunks = _xnuma_chunks(self.kernel_config, session.shadow.num_cross,
+                               self.problem.num_experts_per_rank)
         layout = XnumaLayout(
             fsplit=_xnuma_fsplit(self.kernel_config),
-            pack=_xnuma_pack(self.kernel_config),
+            pack=not chunks and _xnuma_pack(self.kernel_config),
+            chunks=chunks,
+            rlc=bool(self.rank_local_combine),
+            ocomb=bool(getattr(self, "_xnuma_owner_combine", False)),
             world=self.world_size,
             n_cross=session.shadow.num_cross,
             experts_per_rank=self.problem.num_experts_per_rank,
@@ -1180,11 +1184,18 @@ class MegaMoETester(NetworkTransportRuntime):
         if os.environ.get("MEGAMOE_XNUMA_WATCHDOG"):
             self._xnuma.start_debug_watchdog(float(os.environ["MEGAMOE_XNUMA_WATCHDOG"]))
         self._kernel_k1.token_comm.xnuma = self._xnuma.k1_config()
+        self._xnuma_early_forwarder = _xnuma_early_forwarder(
+            self.kernel_config, self.problem.num_tokens_per_rank)
         if self.rank == 0:
-            print(f"[xnuma] n_cross={layout.n_cross} fsplit={layout.fsplit} pack={layout.pack}", flush=True)
+            print(f"[xnuma] n_cross={layout.n_cross} fsplit={layout.fsplit} pack={layout.pack} chunks={layout.chunks} "
+                  f"early_forwarder={self._xnuma_early_forwarder} rlc={layout.rlc} "
+                  f"owner_combine={layout.ocomb}", flush=True)
         for kernel in (self._kernel_k2, self._kernel_k2_drain):
             if kernel is not None:
                 kernel.xnuma_progress_addr = self._xnuma.k2_progress_addr
+                # Rank-local combine: cross-NUMA sources get their owner
+                # partials through the forwarder's return queue.
+                kernel.xnuma_rlc = self._xnuma.k2_rlc_config()
 
     def _ep_barrier(self) -> None:
         """Synchronize only the NUMA-local EP world."""
@@ -1632,6 +1643,14 @@ class MegaMoETester(NetworkTransportRuntime):
     # Step 2: reference
     # ------------------------------------------------------------------
 
+    def _owner_grouped_output(self) -> bool:
+        """Output follows the owner-grouped BF16 contract: rank-local combine,
+        or the p2p_split forwarder-side owner combine."""
+        return bool(
+            self.rank_local_combine
+            or getattr(self, "_xnuma_owner_combine", False)
+        )
+
     def compute_reference(self, *, force: bool = False) -> None:
         if self.misc.skip_ref_check and not force:
             return
@@ -1661,7 +1680,7 @@ class MegaMoETester(NetworkTransportRuntime):
         ).contiguous()
         self.output_tensor_ref = self.combine_reduced_output_ref
         self.rank_local_output_ref = None
-        if self.rank_local_combine:
+        if self._owner_grouped_output():
             self.rank_local_output_ref = owner_grouped_bf16_reference(
                 self.combine_output_ref,
                 self.my_topk_idx,
@@ -2462,6 +2481,16 @@ class MegaMoETester(NetworkTransportRuntime):
             self._phase_timing_events = {}
             self._phase_timing_collect = True
 
+            from moe_sm120_nvfp4_split import phase_stamps as _phase_stamps
+
+            _phase_recorder = _phase_stamps.Recorder()
+            if _phase_stamps.ENABLED:
+                # Compile the host stamp kernels outside the timed loop.
+                _phase_stamps.reset()
+                _phase_stamps.launch_host_stamp("t0", torch.cuda.current_stream())
+                _phase_stamps.launch_host_stamp("t1", torch.cuda.current_stream())
+                torch.cuda.synchronize()
+                _phase_stamps.reset()
             starts = [
                 torch.cuda.Event(enable_timing=True) for _ in range(self._perf_iters)
             ]
@@ -2557,10 +2586,15 @@ class MegaMoETester(NetworkTransportRuntime):
                     self._ep_barrier()
                     torch.distributed.all_reduce(self._pr_gate, group=self._ep_group)
                 start.record()
+                if _phase_stamps.ENABLED:
+                    _phase_stamps.launch_host_stamp("t0", torch.cuda.current_stream())
                 _launch()
+                if _phase_stamps.ENABLED:
+                    _phase_stamps.launch_host_stamp("t1", torch.cuda.current_stream())
                 end.record()
                 if self._pr_timing and not drain_streaming_transport_replays:
                     end.synchronize()
+                    _phase_recorder.snapshot()
                 if os.environ.get("MEGAMOE_REPLAY_DIGEST", "0") == "1":
                     end.synchronize()
                     import hashlib
@@ -2957,6 +2991,10 @@ class MegaMoETester(NetworkTransportRuntime):
             )
             gathered = [torch.empty_like(local_us) for _ in range(self.world_size)]
             self._ep_all_gather(gathered, local_us)
+            _phase_recorder.report(
+                self.rank, self.world_size,
+                lambda out, inp: self._ep_all_gather(out, inp.cuda()),
+            )
             if self.rank == 0:
                 critical_us = torch.stack(gathered).amax(dim=0).cpu().numpy()
                 parallel_suffix = (
@@ -3233,6 +3271,12 @@ class MegaMoETester(NetworkTransportRuntime):
         if getattr(self, "_push_shadow", None) is not None:
             self._setup_push_dispatch()
         if self.rank == 0:
+            print(
+                "[reset barrier] elided="
+                f"{self._kernel_k1.token_comm.reset_barrier_elided}",
+                flush=True,
+            )
+        if self.rank == 0:
             print(f"[SM120 JIT cache key] {self._kernel_cache_key}")
 
         self._validate_kernel_tail_topology(self._kernel_k1, "K1")
@@ -3288,6 +3332,14 @@ class MegaMoETester(NetworkTransportRuntime):
 
         # -- 2. Workspaces (local cuda + sym-heap) --
         self.allocate_workspaces()
+        if getattr(self, "_xnuma", None) is not None and self.rank_local_combine:
+            # The xnuma RLC forwarder derives its partial count from K1's
+            # per-(source, token) contributor counts; the bump zeroes the
+            # cross-NUMA sources' ones before K1 installs them.
+            self._xnuma.set_rlc_counts(
+                int(self.shared_workspace.data_ptr())
+                + self._kernel._shared_offsets["rank_combine_route_count"]
+            )
         if self._split_globaltimer_enabled:
             from moe_sm120_nvfp4_split.split_timestamp import (
                 K2_TILE_TRACE_WORDS,
@@ -3537,6 +3589,36 @@ class MegaMoETester(NetworkTransportRuntime):
                     world_size=self.world_size,
                     num_experts_per_rank=self.problem.num_experts_per_rank,
                     stream=topk_runtime_stream,
+                    # p2p_split: the scatter (stream-ordered before K3)
+                    # writes the cross-NUMA owners' partials; no ready flag.
+                    scattered_owner_mask=(
+                        sum(1 << p for p in self._xnuma.cross)
+                        if getattr(self, "_xnuma", None) is not None
+                        else 0
+                    ),
+                )
+            elif getattr(self, "_xnuma_owner_combine", False):
+                # p2p_split forwarder-side owner combine: cross-NUMA owners'
+                # partials are scattered before K3, same-NUMA owners' route
+                # rows are grouped and rounded per owner here.
+                from moe_sm120_nvfp4_split.kernel_rank_local_combine import (
+                    compile_rank_local_combine,
+                )
+
+                cross = sum(1 << p for p in self._xnuma.cross)
+                (
+                    self._compiled_topk_reduce,
+                    topk_reduce_runtime_kwargs,
+                ) = compile_rank_local_combine(
+                    self.combine_output,
+                    None,
+                    self.combine_reduced_output,
+                    self.my_topk_idx,
+                    world_size=self.world_size,
+                    num_experts_per_rank=self.problem.num_experts_per_rank,
+                    stream=topk_runtime_stream,
+                    scattered_owner_mask=cross,
+                    local_partial_owner_mask=((1 << self.world_size) - 1) & ~cross,
                 )
             elif self._tp_k3_chunk_count > 1:
                 if (
@@ -3650,6 +3732,11 @@ class MegaMoETester(NetworkTransportRuntime):
                 with torch.cuda.stream(self._graph_root_stream):
                     self._reset_local_counters(fused=True)
                 torch.cuda.synchronize()
+            _early_forwarder = (
+                self._xnuma.compiled_forwarder
+                if getattr(self, "_xnuma", None) is not None and self._xnuma_early_forwarder
+                else None
+            )
             self._native_green_graph = NativeGreenContextGraph.capture(
                 root_stream=self._graph_root_stream,
                 k1_stream=self._k1_torch_stream,
@@ -3659,7 +3746,8 @@ class MegaMoETester(NetworkTransportRuntime):
                 k2_drain_executor=k2_drain_executor,
                 k2_finalizer_executor=k2_finalizer_executor,
                 k3_executor=topk_executor,
-                compiled_role_owners={0: (self._compiled_kernel_k1, self._compiled_kernel_k2_drain), 1: (self._compiled_kernel_k2,)},
+                compiled_role_owners={0: (self._compiled_kernel_k1, self._compiled_kernel_k2_drain),
+                                      1: (self._compiled_kernel_k2, _early_forwarder)},
                 compiled_kernels=tuple(
                     compiled for compiled in (
                         self._compiled_kernel_k1,
@@ -3667,6 +3755,7 @@ class MegaMoETester(NetworkTransportRuntime):
                         self._compiled_kernel_k2_drain,
                         self._compiled_kernel_k2_finalizer,
                         self._compiled_topk_reduce,
+                        _early_forwarder,
                     ) if compiled is not None
                 ),
                 launch_k1=lambda: k1_executor(**self._runtime_kwargs_k1),
@@ -3714,6 +3803,7 @@ class MegaMoETester(NetworkTransportRuntime):
                 ),
                 green_resources=self._native_green_resources,
                 xnuma=getattr(self, "_xnuma", None),
+                early_forwarder=_early_forwarder is not None,
             )
             if (
                 self._native_green_graph.k1_sm_count
@@ -3995,14 +4085,17 @@ class MegaMoETester(NetworkTransportRuntime):
         if self.output_tensor_ref is None:
             raise RuntimeError("validate requires the reduced reference output.")
 
-        if self.rank_local_combine and self.rank_local_output_ref is None:
+        if self._owner_grouped_output() and self.rank_local_output_ref is None:
             raise RuntimeError("RLC validation requires the independent grouped reference")
         # All three outcomes are reported before applying numerical strictness.
         transport = (rank_local_staging_report(self) if self.rank_local_combine
                      else self._validate_token_back_exact())
+        # Forwarder-side owner combine (p2p_split, K2 unchanged): no staging
+        # oracle covers the forwarder's sums, so the output is compared byte
+        # for byte with the independent owner-grouped reference.
         report = make_combine_report(
             self.output_tensor, self.output_tensor_ref,
-            grouped_reference=self.rank_local_output_ref if self.rank_local_combine else None,
+            grouped_reference=self.rank_local_output_ref if self._owner_grouped_output() else None,
             transport=transport,
             independent_grouped_arithmetic=self.rank_local_combine,
         )
@@ -4318,6 +4411,19 @@ def _build_arg_parser() -> argparse.ArgumentParser:
              "rows (default: heuristic, EP16 from 64 tokens per rank; env "
              "MEGAMOE_XNUMA_PACK=0/1).")
     parser.add_argument(
+        "--xnuma_owner_combine", choices=["on", "off"], default=None,
+        help="p2p_split forwarder-side owner combine: return one BF16 partial "
+             "per (token, cross-NUMA owner) instead of one row per route "
+             "(owner_bf16 numerical contract only; default: "
+             "heuristic.select_xnuma_owner_combine; env "
+             "MEGAMOE_XNUMA_OWNER_COMBINE=0/1 overrides).")
+    parser.add_argument(
+        "--xnuma_chunks", type=int, default=None,
+        help="p2p_split chunked dispatch: records first with their own commit, "
+             "then the routed rows in this many owner-expert-ordered chunks with "
+             "one commit each (0 = off; default: heuristic.select_xnuma_chunks; "
+             "env MEGAMOE_XNUMA_CHUNKS overrides).")
+    parser.add_argument(
         "--xnuma_fsplit", type=int, choices=[1, 2, 4], default=None,
         help="p2p_split forwarder CTAs per cross source.")
     parser.add_argument(
@@ -4361,8 +4467,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--numerical_contract", choices=["ordinary_topk", "owner_bf16"],
-        default="ordinary_topk",
-        help="Explicitly permit owner BF16 intermediate rounding before RLC selection.",
+        default="owner_bf16",
+        help="owner_bf16 (default) permits owner BF16 intermediate rounding, so rank-local "
+             "combine can be selected; ordinary_topk keeps the per-slot top-k reduction.",
     )
     parser.add_argument("--seed", type=int, default=1234)
     return parser
@@ -4374,6 +4481,58 @@ def _xnuma_pack(kernel_config) -> bool:
     if env in ("0", "1"):
         return env == "1"
     return bool(getattr(kernel_config, "xnuma_pack", False))
+
+
+def _xnuma_chunks(kernel_config, n_cross: int, experts_per_rank: int) -> int:
+    """p2p_split chunked dispatch chunk count (0 = off): MEGAMOE_XNUMA_CHUNKS
+    overrides the config (``--xnuma_chunks`` / table knob / heuristic default,
+    resolved by ``heuristic.select_transport_overlay``); capped by the K1
+    landed-chunk mask."""
+    from moe_sm120_nvfp4_split.transport.xnuma_layout import max_chunks
+
+    env = os.environ.get("MEGAMOE_XNUMA_CHUNKS", "").strip()
+    g = int(env) if env else int(getattr(kernel_config, "xnuma_chunks", 0))
+    return min(g, max_chunks(n_cross, experts_per_rank)) if g > 0 else 0
+
+
+def _xnuma_owner_combine(args, kernel_config, p2p_split: bool, world_size: int,
+                         tensor_parallel_size: int, num_sms: int) -> bool:
+    """p2p_split forwarder-side owner combine: --xnuma_owner_combine /
+    MEGAMOE_XNUMA_OWNER_COMBINE=0|1, else heuristic.select_xnuma_owner_combine.
+    Only under the owner_bf16 contract (it rounds each owner's partial to
+    BF16), TP1 and without rank_local_combine (which returns partials itself)."""
+    env = os.environ.get("MEGAMOE_XNUMA_OWNER_COMBINE", "")
+    explicit = args.xnuma_owner_combine
+    if explicit is None and env in ("0", "1"):
+        explicit = "on" if env == "1" else "off"
+    eligible = bool(p2p_split and not kernel_config.rank_local_combine and tensor_parallel_size == 1
+                    and args.numerical_contract == "owner_bf16")
+    if explicit is not None:
+        if explicit == "on" and not eligible:
+            raise ValueError("--xnuma_owner_combine on needs p2p_split, TP1, the owner_bf16 "
+                             "contract and rank_local_combine off")
+        return explicit == "on"
+    if not eligible:
+        return False
+    from moe_sm120_nvfp4_split.heuristic import select_xnuma_owner_combine
+
+    return select_xnuma_owner_combine(
+        args.num_tokens_per_rank, world_size,
+        signature=(args.hidden, args.intermediate // tensor_parallel_size,
+                   args.num_topk, args.num_total_experts),
+        num_sms=num_sms,
+    )
+
+
+def _xnuma_early_forwarder(kernel_config, tokens_per_rank: int) -> bool:
+    """p2p_split forwarder placement: MEGAMOE_XNUMA_FWD_CTX=k2|after_k1
+    (diagnostic), else ``heuristic.select_xnuma_early_forwarder``."""
+    env = os.environ.get("MEGAMOE_XNUMA_FWD_CTX", "").strip()
+    if env:
+        if env not in ("k2", "after_k1"):
+            raise ValueError(f"MEGAMOE_XNUMA_FWD_CTX={env!r}: expected k2 or after_k1")
+        return env == "k2"
+    return select_xnuma_early_forwarder(kernel_config, tokens_per_rank)
 
 
 def _xnuma_fsplit(kernel_config) -> int:
@@ -4580,10 +4739,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         epi_flag_batch=_parse_tuple(args.epi_flag_batch),
         concurrent_k1_k2=args.split_launch == "green_graph",
     )
+    # Diagnostic: MEGA_SPLIT_TRACE_KEEP_SELECTION=1 keeps the production
+    # selection for %globaltimer trace runs (trace flags otherwise select the
+    # compatibility configuration, see api.is_calibrated_execution).
+    selection_policy_jit = selection_jit
+    if os.environ.get("MEGA_SPLIT_TRACE_KEEP_SELECTION", "0") == "1":
+        from dataclasses import replace as _replace_trace_jit
+        selection_policy_jit = _replace_trace_jit(
+            selection_jit, enable_globaltimer=False, enable_k2_tile_trace=False)
     select_for_execution = (
         select_megamoe_config
         if is_calibrated_execution(
-            build=selection_build, jit=selection_jit,
+            build=selection_build, jit=selection_policy_jit,
             dual_k2_ctas_per_sm=selection_dual_ctas,
             complete_pipeline=selection_complete_pipeline,
         )
@@ -4612,7 +4779,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if selection_jit.fc1_utility_postprocess is None:
         from dataclasses import replace as _replace_jit
         from moe_sm120_nvfp4_split.tuned_table import utility_for
-        tabulated = utility_for(heuristic_input, generic_preset, kernel_config)
+        tabulated = utility_for(heuristic_input, generic_preset, kernel_config, args.numerical_contract)
         if tabulated is not None:
             selection_jit = _replace_jit(selection_jit, fc1_utility_postprocess=tabulated)
     if selection_jit.fc1_utility_postprocess is None:
@@ -4633,6 +4800,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                            else args.push_dispatch == "on"),
             xnuma_pack=(None if getattr(args, "xnuma_pack", None) is None
                         else args.xnuma_pack == "on"),
+            xnuma_chunks=getattr(args, "xnuma_chunks", None),
         ),
     )
     from dataclasses import replace as resolve_cache_jit
@@ -4641,8 +4809,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         weight_eviction_policy=selection_jit.weight_eviction_policy or "default",
         activation_eviction_policy=selection_jit.activation_eviction_policy or "default",
     )
+    if selection_jit.mainloop_opt is None:
+        from moe_sm120_nvfp4_split.heuristic import select_mainloop_opt
+        selection_jit = resolve_cache_jit(
+            selection_jit,
+            mainloop_opt=select_mainloop_opt(heuristic_input, kernel_config),
+        )
     if rank == 0:
         print("FC1 utility postprocess:", selection_jit.fc1_utility_postprocess)
+        print("Main-loop options (mainloop_opt):", selection_jit.mainloop_opt)
+        print("L2 cache policies (weight/activation):",
+              f"{selection_jit.weight_eviction_policy}/{selection_jit.activation_eviction_policy}")
     if args.tuning_config and parallel_context is not None:
         # Setup-only consensus: divergent files/fallbacks must not launch
         # incompatible persistent protocols on different EP ranks.
@@ -4685,6 +4862,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if parallel_context is None:
             parser.error('Network transport requires distributed topology discovery')
         hybrid_force_ibgda_mask = parallel_context.ep_transport_topology.force_ibgda_peer_mask
+    xnuma_owner_combine = _xnuma_owner_combine(
+        args, kernel_config, p2p_split, world_size, tensor_parallel_size, device_sm_count)
     if not _NO_DIST:
         split_kwargs = {}
         if p2p_split:
@@ -4693,8 +4872,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             shadow = ShadowLayout.from_topology(
                 parallel_context.ep_transport_topology, parallel_context.ep_rank)
+            _chunks = _xnuma_chunks(kernel_config, shadow.num_cross, args.num_total_experts // world_size)
             split_kwargs = dict(shadow=shadow, reserved_bytes=XnumaLayout(
-                fsplit=_xnuma_fsplit(kernel_config), pack=_xnuma_pack(kernel_config),
+                fsplit=_xnuma_fsplit(kernel_config), pack=not _chunks and _xnuma_pack(kernel_config),
+                chunks=_chunks,
+                rlc=bool(kernel_config.rank_local_combine), ocomb=xnuma_owner_combine,
                 world=world_size, n_cross=shadow.num_cross,
                 experts_per_rank=args.num_total_experts // world_size,
                 tokens_per_rank=args.num_tokens_per_rank, topk=args.num_topk,
@@ -4739,6 +4921,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"k1_t0_prefetch={kernel_config.k1_t0_prefetch}, "
             f"push_dispatch={kernel_config.push_dispatch}, "
             f"xnuma_pack={kernel_config.xnuma_pack}, "
+            f"xnuma_chunks={kernel_config.xnuma_chunks}, "
             f"K1_stages={kernel_config.k1_stages}, "
             f"rows_per_expert={kernel_config.expected_rows_per_expert:.2f}, "
             f"backend={kernel_config.comm_backend}, "
@@ -4792,6 +4975,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         dual_k2_ctas_per_sm=selection_dual_ctas,
     )
     tester._p2p_split = p2p_split
+    tester._xnuma_owner_combine = xnuma_owner_combine
     tester.set_torch_profiler_enabled(args.use_torch_profiler)
     tester.set_cuda_event_timing_enabled(args.use_cuda_events)
     tester.set_perf_iters(args.perf_warmup, args.perf_iters)

@@ -181,7 +181,10 @@ class MegaMoESm120Nvfp4Config:
     data_parallel_size: int = 1
     tensor_parallel_size: int = 1
     knobs: dict[str, Any] | None = None
-    numerical_contract: str = "ordinary_topk"
+    # owner_bf16 (default, like the standalone selector) permits owner-rank BF16
+    # partials (rank-local combine, p2p_split owner combine); ordinary_topk keeps
+    # the per-slot top-k reduction.
+    numerical_contract: str = "owner_bf16"
 
     @property
     def local_experts(self) -> int:
@@ -306,6 +309,8 @@ class MegaMoESm120Nvfp4Workspace:
     _xnuma_epoch: Any = None
     # Forwarder CTAs per cross source, one value for every p2p_split bucket.
     _xnuma_fsplit: int = 2
+    # p2p_split bucket -> (pack, chunks, owner combine) of its xnuma layout.
+    _xnuma_modes: dict[int, tuple[bool, int, bool]] = field(default_factory=dict)
     _destroyed: bool = False
 
     def _has_prepared_frontend(self, transformed_weights, output: torch.Tensor) -> bool:
@@ -678,7 +683,7 @@ class MegaMoESm120Nvfp4Frontend:
 
         workspace, cfg, bucket = self.workspace, self.config, self.compile_bucket
         region = workspace._xnuma_region
-        spec = workspace._execution_plans[bucket][0]
+        pack, chunks, ocomb = workspace._xnuma_modes[bucket]
         layout = XnumaLayout(
             fsplit=workspace._xnuma_fsplit,
             world=cfg.world_size,
@@ -687,7 +692,9 @@ class MegaMoESm120Nvfp4Frontend:
             tokens_per_rank=bucket,
             topk=cfg.num_topk,
             hidden=cfg.hidden,
-            pack=_xnuma_pack(spec.kernel) and region.pack,
+            pack=pack,
+            chunks=chunks,
+            ocomb=ocomb,
         )
         inputs = (
             workspace.x[:bucket],
@@ -966,6 +973,27 @@ class MegaMoESm120Nvfp4Frontend:
                 num_experts_per_rank=self.config.local_experts,
                 stream=root_cuda,
             )
+        elif (
+            execution.xnuma is not None
+            and self.workspace._xnuma_modes.get(self.compile_bucket, (False, 0, False))[2]
+        ):
+            # p2p_split forwarder-side owner combine: the scatter (stream-ordered
+            # before K3) wrote the cross-NUMA owners' BF16 partials; K3 forms the
+            # same-NUMA owners' partials from their route rows with the same
+            # rounding and sums owners in ascending order (owner_bf16).
+            world = self.config.world_size
+            cross = sum(1 << peer for peer in execution.xnuma.cross)
+            compiled_k3, runtime_k3 = compile_rank_local_combine(
+                combine_bucket,
+                None,
+                output_bucket,
+                inputs.topk_ids,
+                world_size=world,
+                num_experts_per_rank=self.config.local_experts,
+                stream=root_cuda,
+                scattered_owner_mask=cross,
+                local_partial_owner_mask=((1 << world) - 1) & ~cross,
+            )
         else:
             # Unrouted (negative) slots of a valid token have no K2 row in
             # combine_output; K3 must skip them rather than read stale rows.
@@ -1223,6 +1251,7 @@ def allocate_workspace(
     split_shared_bytes = {}
     split_fsplits: list[int] = []
     split_packs: list[bool] = []
+    split_modes: dict[int, tuple[bool, int, bool]] = {}
     push_buckets: list[int] = []
     for bucket in buckets:
         frontend = MegaMoESm120Nvfp4Frontend(
@@ -1239,6 +1268,11 @@ def allocate_workspace(
             split_shared_bytes[bucket] = bundle.shared_workspace_bytes
             split_fsplits.append(spec.kernel.xnuma_fsplit)
             split_packs.append(_xnuma_pack(spec.kernel))
+            split_modes[bucket] = (
+                _xnuma_pack(spec.kernel),
+                _xnuma_chunks(spec.kernel),
+                _xnuma_owner_combine(config, spec.kernel, bucket),
+            )
         if (
             getattr(spec.kernel, "push_dispatch", False)
             and spec.kernel.kernel_comm_backend == "p2p_direct"
@@ -1273,6 +1307,9 @@ def allocate_workspace(
         xnuma_fsplit = _uniform_xnuma_fsplit(split_fsplits)
         # One control-region placement for every p2p_split bucket: commit
         # words are cumulative signal-adds keyed by address.
+        split_modes = _uniform_xnuma_modes(
+            {b: split_modes[b] for b in split_buckets}, shadow.num_cross, config.local_experts
+        )
         region = XnumaLayout(
             fsplit=xnuma_fsplit,
             world=config.world_size,
@@ -1281,7 +1318,9 @@ def allocate_workspace(
             tokens_per_rank=max(split_buckets),
             topk=config.num_topk,
             hidden=config.hidden,
-            pack=any(split_packs),
+            pack=any(mode[0] for mode in split_modes.values()),
+            chunks=max(mode[1] for mode in split_modes.values()),
+            ocomb=any(mode[2] for mode in split_modes.values()),
         )
         reserved_bytes = region.reserved_bytes
         # Shadows cover the inputs and output, then each p2p_split bucket's
@@ -1391,6 +1430,7 @@ def allocate_workspace(
             else None
         ),
         _xnuma_fsplit=xnuma_fsplit if split_buckets else 2,
+        _xnuma_modes=dict(split_modes) if split_buckets else {},
     )
     return workspace
 
@@ -1401,6 +1441,68 @@ def _xnuma_pack(kernel_config) -> bool:
     if env in ("0", "1"):
         return env == "1"
     return bool(getattr(kernel_config, "xnuma_pack", False))
+
+
+def _xnuma_chunks(kernel_config) -> int:
+    """p2p_split chunked dispatch chunk count (0 = off): MEGAMOE_XNUMA_CHUNKS
+    overrides the selected config (table knob / heuristic default)."""
+    env = os.environ.get("MEGAMOE_XNUMA_CHUNKS", "").strip()
+    chunks = int(env) if env else int(getattr(kernel_config, "xnuma_chunks", 0) or 0)
+    return max(chunks, 0)
+
+
+def _xnuma_owner_combine(config, kernel_config, bucket: int) -> bool:
+    """p2p_split forwarder-side owner combine: MEGAMOE_XNUMA_OWNER_COMBINE=0|1,
+    else ``heuristic.select_xnuma_owner_combine`` (owner_bf16, TP1 and no
+    rank-local combine, as in the standalone runner)."""
+    from moe_sm120_nvfp4_split.heuristic import select_xnuma_owner_combine
+    from moe_sm120_nvfp4_split.runtime.green_context import query_sm_resource_info
+
+    eligible = (
+        config.numerical_contract == "owner_bf16"
+        and config.tensor_parallel_size == 1
+        and not kernel_config.rank_local_combine
+    )
+    env = os.environ.get("MEGAMOE_XNUMA_OWNER_COMBINE", "")
+    if env in ("0", "1"):
+        if env == "1" and not eligible:
+            raise ValueError(
+                "MEGAMOE_XNUMA_OWNER_COMBINE=1 needs the owner_bf16 contract, TP1 "
+                "and rank_local_combine off"
+            )
+        return env == "1"
+    if not eligible:
+        return False
+    num_sms = query_sm_resource_info()[0]
+    return select_xnuma_owner_combine(
+        bucket,
+        config.world_size,
+        signature=(
+            config.hidden,
+            2 * config.intermediate // config.tensor_parallel_size,
+            config.num_topk,
+            config.num_total_experts,
+        ),
+        num_sms=num_sms,
+    )
+
+
+def _uniform_xnuma_modes(modes, n_cross: int, experts_per_rank: int):
+    """Make the p2p_split buckets' dispatch modes fit one shared control region.
+
+    All buckets of a workspace share one region placement (commit words keep
+    fixed addresses), so packed and chunked dispatch cannot both appear, and
+    every chunked bucket must use the same chunk count. On a conflict the
+    chunked dispatch is dropped (span / packed dispatch, the previous
+    behaviour); owner combine composes with either."""
+    from moe_sm120_nvfp4_split.transport.xnuma_layout import max_chunks
+
+    limit = max_chunks(n_cross, experts_per_rank)
+    modes = {b: (p, min(c, limit) if c else 0, o) for b, (p, c, o) in modes.items()}
+    chunk_counts = {c for _, c, _ in modes.values() if c}
+    if len(chunk_counts) > 1 or (chunk_counts and any(p for p, _, _ in modes.values())):
+        modes = {b: (p, 0, o) for b, (p, _, o) in modes.items()}
+    return {b: (p and not c, c, o) for b, (p, c, o) in modes.items()}
 
 
 def _uniform_xnuma_fsplit(selected: list[int]) -> int:

@@ -890,15 +890,11 @@ def select_megamoe_config(
             raise ValueError("rank_local_combine requires p2p_direct")
         if config.token_back_mode != "epi_warps":
             raise ValueError("rank_local_combine requires epi_warps token-back")
-        if shape.expert_parallel_size > shape.num_topk:
-            raise ValueError(
-                "rank_local_combine requires expert_parallel_size <= num_topk"
-            )
         if shape.tensor_parallel_size != 1:
             raise ValueError("rank_local_combine is currently validated only for TP1")
-        if config.k2_tail_reclaim or config.k2_warps == 12:
+        if config.k2_warps == 12:
             raise ValueError(
-                "rank_local_combine is not compatible with experimental K2 tail paths"
+                "rank_local_combine is not compatible with the 12-warp K2"
             )
     if config.dispatch_local_handoff_windows <= 0:
         raise ValueError("dispatch_local_handoff_windows must be positive")

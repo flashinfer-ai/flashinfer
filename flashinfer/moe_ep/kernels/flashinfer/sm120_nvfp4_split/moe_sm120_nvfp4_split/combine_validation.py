@@ -83,10 +83,24 @@ def rank_local_staging_report(tester) -> dict:
     expected = torch.stack([p[start:start + tokens] for p in partials], dim=1)
     owners = t.my_topk_idx // t.problem.num_experts_per_rank
     active = torch.stack([(owners == owner).any(1) for owner in range(t.world_size)], dim=1)
+    # Owner o's partial lives at the token's first top-k slot routed to o.
+    first = torch.zeros((tokens, t.world_size), dtype=torch.int64, device=owners.device)
+    for slot in reversed(range(t.problem.num_topk)):
+        hit = owners[:, slot][:, None] == torch.arange(t.world_size, device=owners.device)[None, :]
+        first = torch.where(hit, slot, first)
+    actual = torch.gather(
+        t.combine_output, 1, first[:, :, None].expand(-1, -1, t.combine_output.shape[2]))
     epoch = int(t.rank_combine_ready[-1, 0])
+    ready = t.rank_combine_ready[:-1]
+    xnuma = getattr(t, "_xnuma", None)
+    if xnuma is not None:
+        # p2p_split: cross-NUMA owners' partials arrive through the xnuma
+        # scatter (stream-ordered before K3), not with a ready flag.
+        ready = ready.clone()
+        for peer in xnuma.cross:
+            ready[:, peer] = torch.where(active[:, peer], epoch, 0)
     errors.update(check_staging_delivery(
-        expected, t.combine_output[:, :t.world_size], t.output_tensor,
-        t.rank_combine_ready[:-1], active=active, epoch=epoch,
+        expected, actual, t.output_tensor, ready, active=active, epoch=epoch,
     ))
     return {
         "status": "PASS" if not any(errors.values()) else "FAIL",

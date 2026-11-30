@@ -251,7 +251,7 @@ class CombineReferenceTests(unittest.TestCase):
         tree = ast.parse(Path(__file__).with_name("mega_runner.py").read_text())
         cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MegaMoETester")
         methods = [n for n in cls.body if isinstance(n, ast.FunctionDef)
-                   and n.name in ("validate", "_agree_combine_report")]
+                   and n.name in ("validate", "_agree_combine_report", "_owner_grouped_output")]
         namespace = dict(torch=torch, os=os, json=json,
                          make_combine_report=make_combine_report,
                          enforce_combine_reports=enforce_combine_reports,
@@ -261,6 +261,7 @@ class CombineReferenceTests(unittest.TestCase):
         class Tester:
             validate = namespace["validate"]
             _agree_combine_report = namespace["_agree_combine_report"]
+            _owner_grouped_output = namespace["_owner_grouped_output"]
             _validate_token_back_exact = lambda _: {"status": "NOT_CHECKED"}
             def _ep_all_gather(self, outputs, value):
                 for out in outputs:

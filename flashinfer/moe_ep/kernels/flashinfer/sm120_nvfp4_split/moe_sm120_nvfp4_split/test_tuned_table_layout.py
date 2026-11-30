@@ -185,3 +185,14 @@ def test_tuner_incumbent_entry(tmp_path):
     assert t.incumbent_entry(path, [1, 2, 3, 4], "ep8_2numa", (110, 8, 8), 256)["tokens"] == 128  # tie -> smaller
     assert t.incumbent_entry(path, [1, 2, 3, 4], "ep8_2numa", (110, 8, 8), 300)["tokens"] == 512
     assert t.incumbent_entry(path, [1, 2, 3, 4], "ep8_2numa", (156, 8, 8), 300) is None
+
+
+def test_tuner_passes_the_contract_explicitly(tmp_path):
+    """The runner defaults to owner_bf16; ordinary_topk trials must say so."""
+    import argparse
+    t = _tuner()
+    for contract in ("ordinary_topk", "owner_bf16"):
+        args = argparse.Namespace(work_dir=str(tmp_path / contract), shape=None, model="dsv41", routes="balanced",
+                                  numerical_contract=contract, warmup=1, rounds=1)
+        flags = t.Tuner(args).runner_args(16, 9341)
+        assert flags[flags.index("--numerical_contract") + 1] == contract

@@ -158,5 +158,86 @@ class XnumaPackTests(unittest.TestCase):
         self.assertGreaterEqual(packed.pack_stride, 32 * 2560 + packed.pack_small_bytes)
 
 
+class XnumaChunksTests(unittest.TestCase):
+    SIGS = {"dsv41": (5120, 4608, 6, 384), "glm53": (4096, 4096, 8, 288)}
+
+    def test_rule(self):
+        from .heuristic import (XNUMA_CHUNKS_ANCHORS, XNUMA_CHUNKS_G, XNUMA_CHUNKS_MEASURED,
+                                select_xnuma_chunks)
+
+        for ep, measured in XNUMA_CHUNKS_MEASURED.items():
+            n_cross = 4 if ep == 8 else ep - 4
+            for model, sig in self.SIGS.items():
+                e = sig[3] // ep
+                anchors = XNUMA_CHUNKS_ANCHORS.get((ep, sig), ())
+                for a in measured:
+                    want = XNUMA_CHUNKS_G[ep] if a in anchors else 0
+                    self.assertEqual(select_xnuma_chunks(a, ep, n_cross, e, sig, 110), want, (ep, model, a))
+                    self.assertEqual(select_xnuma_chunks(a, ep, n_cross, e, sig, 188), 0)
+                    self.assertEqual(select_xnuma_chunks(a, ep, n_cross, e, None, 110), 0)
+                    self.assertEqual(select_xnuma_chunks(a, ep, 0, e, sig, 110), 0)  # one P2P domain
+                self.assertEqual(select_xnuma_chunks(2 * max(measured) + 1, ep, n_cross, e, sig, 110), 0)
+        self.assertEqual(select_xnuma_chunks(4096, 4, 0, 96, self.SIGS["dsv41"], 110), 0)
+        # nearest measured anchor: EP8 dsv41 T256..T1024 follow the T512 decision
+        dsv = self.SIGS["dsv41"]
+        if 512 in XNUMA_CHUNKS_ANCHORS.get((8, dsv), ()):
+            self.assertEqual(select_xnuma_chunks(256, 8, 4, 48, dsv, 110), XNUMA_CHUNKS_G[8])
+            self.assertEqual(select_xnuma_chunks(1024, 8, 4, 48, dsv, 110), XNUMA_CHUNKS_G[8])
+            self.assertEqual(select_xnuma_chunks(1025, 8, 4, 48, dsv, 110), 0)
+
+    def test_overlay_default_and_override(self):
+        from .heuristic import XNUMA_CHUNKS_ANCHORS, XNUMA_CHUNKS_G
+
+        def split_shape(tokens, ep, model="dsv41", domain=4):
+            return tuned_table.with_ep_layout(shape(tokens, ep=ep, same=ep - 1, model=model),
+                                              num_hosts=max(1, ep // 8), p2p_domain_size=domain)
+
+        for ep, model, tokens in ((8, "dsv41", 512), (8, "dsv41", 128), (8, "glm53", 128),
+                                  (16, "dsv41", 128), (16, "glm53", 16)):
+            on = tokens in XNUMA_CHUNKS_ANCHORS.get((ep, self.SIGS[model]), ())
+            cfg = resolve(split_shape(tokens, ep, model))
+            self.assertEqual(cfg.xnuma_chunks, XNUMA_CHUNKS_G[ep] if on else 0, (ep, model, tokens))
+            if on:
+                self.assertFalse(cfg.xnuma_pack)  # the chunked dispatch replaces pack
+            self.assertEqual(resolve(split_shape(tokens, ep, model, domain=ep)).xnuma_chunks, 0)
+        forced = resolve(split_shape(128, 16), TransportOverlay(xnuma_chunks=4))
+        self.assertEqual(forced.xnuma_chunks, 4)
+        self.assertFalse(forced.xnuma_pack)
+        off = resolve(split_shape(128, 16), TransportOverlay(xnuma_chunks=0))
+        self.assertEqual(off.xnuma_chunks, 0)
+        self.assertTrue(off.xnuma_pack)
+        self.assertEqual(resolve(split_shape(16, 8), TransportOverlay(xnuma_chunks=8)).xnuma_chunks, 8)
+
+
+class RankLocalCombineAboveTopkTests(unittest.TestCase):
+    def test_forced_rlc_legal_above_topk_on_p2p_split(self):
+        # Owner partials are indexed by the token's first top-k slot on the
+        # owner, so EP > top-k fits [tokens, topk, hidden]; p2p_split (cross
+        # peers folded into the same-NUMA count) returns cross-NUMA partials
+        # through the xnuma forwarder. Never selected by default.
+        from .heuristic import MegaMoEHeuristicOverrides
+
+        for ep, model, tokens in ((8, "dsv41", 64), (16, "dsv41", 16), (16, "glm53", 128)):
+            shp = shape(tokens, ep=ep, same=ep - 1, model=model)
+            self.assertGreater(ep, shp.num_topk)
+            self.assertFalse(select_megamoe_config(shp, numerical_contract="owner_bf16").rank_local_combine)
+            forced = select_megamoe_config(
+                shp, MegaMoEHeuristicOverrides(rank_local_combine=True), numerical_contract="owner_bf16")
+            self.assertTrue(forced.rank_local_combine)
+
+    def test_owner_combine_selector(self):
+        from .heuristic import XNUMA_OWNER_COMBINE_ANCHORS, XNUMA_OWNER_COMBINE_WINDOWS, select_xnuma_owner_combine
+
+        sigs = {"dsv41": (5120, 4608, 6, 384), "glm53": (4096, 4096, 8, 288)}
+        for ep in (4, 8, 16):
+            for model, sig in sigs.items():
+                anchors = XNUMA_OWNER_COMBINE_ANCHORS.get((ep, sig), ())
+                for t in (1, 16, 31, 32, 64, 90, 91, 128, 129, 512):
+                    want = any(lo <= t <= hi for a, (lo, hi) in XNUMA_OWNER_COMBINE_WINDOWS.items() if a in anchors)
+                    self.assertEqual(select_xnuma_owner_combine(t, ep, sig, 110), want, (ep, model, t))
+                    self.assertFalse(select_xnuma_owner_combine(t, ep, sig, 188))
+                    self.assertFalse(select_xnuma_owner_combine(t, ep, None, 110))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -128,7 +128,7 @@ class Ep8ResourcePolicyTests(unittest.TestCase):
     def test_anchor_fields_and_other_overrides_exclude_rule(self):
         a=args();s=shape(a);base=select_megamoe_config(s,numerical_contract='owner_bf16')
         for field,value in vars(base).items():
-            if field in ('k1_ctas_per_sm','k2_launch_factor','weight_prefetch_ahead','xnuma_fsplit','k1_t0_prefetch','push_dispatch','xnuma_pack'):continue  # validated at construction; overlay knobs are resolved after the policies
+            if field in ('k1_ctas_per_sm','k2_launch_factor','weight_prefetch_ahead','xnuma_fsplit','k1_t0_prefetch','push_dispatch','xnuma_pack','xnuma_chunks'):continue  # validated at construction; overlay knobs are resolved after the policies
             changed=(not value if isinstance(value,bool) else value+1 if isinstance(value,(int,float))
                      else 'different' if isinstance(value,str) else (64,16,128) if isinstance(value,tuple) else 3)
             other=replace(base,**{field:changed})
@@ -222,7 +222,7 @@ class Ep8ResourcePolicyTests(unittest.TestCase):
         changes=dict(k1_ready_major=False,k2_token_stripe=4,fc2_ready_bundle_k_tiles=8,
             fc2_packed_store=True,num_ab_stages_override=3,enable_globaltimer=True,
             enable_k2_tile_trace=True)
-        self.assertEqual(set(changes),set(vars(Sm120JitConfig()))-{'fc1_utility_postprocess','weight_eviction_policy','activation_eviction_policy'})
+        self.assertEqual(set(changes),set(vars(Sm120JitConfig()))-{'fc1_utility_postprocess','weight_eviction_policy','activation_eviction_policy','mainloop_opt'})
         for model in ('dsv','glm'):
             for field,value in changes.items():
                 with self.subTest(model=model,field=field):
@@ -233,6 +233,16 @@ class Ep8ResourcePolicyTests(unittest.TestCase):
                     self.assertEqual(sms(c),(48,30,16,16))
                     self.assertFalse(spec.jit.fc1_utility_postprocess)
                     self.assertFalse(j.fc1_utility_postprocess)
+
+    def test_mainloop_opt_keeps_the_calibrated_selection(self):
+        for model in ('dsv','glm'):
+            base=api.select_compile_spec(**args(model))
+            for opt in (1,4,8,32,45):
+                with self.subTest(model=model,opt=opt):
+                    spec=api.select_compile_spec(**args(model),jit=Sm120JitConfig(mainloop_opt=opt))
+                    self.assertEqual(spec.kernel,base.kernel)
+                    self.assertEqual(spec.jit,replace(base.jit,mainloop_opt=opt))
+                    self.assertNotEqual(spec.cache_key,base.cache_key)
 
     def test_every_nondefault_build_field_excludes_api_resources(self):
         changes=dict(group_hint=40,flag_batch=8,epi_flag_batch=(2,1),

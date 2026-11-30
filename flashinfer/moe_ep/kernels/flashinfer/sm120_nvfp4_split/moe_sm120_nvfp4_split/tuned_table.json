@@ -205,10 +205,60 @@
     },
     {
      "tokens": 2048,
-     "knobs": {},
-     "p50_us": 4089.3,
-     "default_us": 4362.8,
-     "note": "power-law screen 2026-11-26 (ABBA x2, .16 GPUs 4-7): entry 5133.7 us vs default 5099.4 us (+0.67 %); default kept"
+     "knobs": {
+      "sms": [
+       64,
+       0,
+       0,
+       46
+      ],
+      "k2_stages": 3
+     },
+     "p50_us": 3808.8,
+     "default_us": 4140.3,
+     "note": "2026-11-27 prefill retune on the opt-33 main loop (b2f08899; .9 GPUs 0-3, ABBA new/inc/def x seeds 9341+6197 x balanced+power_law): K1/K2 64/46, K2 3 stages; owner_bf16: rank-local combine 64/46, K1 5 stages",
+     "owner_bf16": {
+      "rank_local_combine": "on",
+      "sms": [
+       64,
+       0,
+       0,
+       46
+      ],
+      "k1_stages": 5
+     },
+     "owner_bf16_gate": {
+      "seeds": "6197,9341",
+      "blocks": 1,
+      "routes": {
+       "balanced": {
+        "default_us": 4237.1,
+        "incumbent_us": 4235.1,
+        "new_us": 3330.3
+       },
+       "power_law": {
+        "default_us": 4796.5,
+        "incumbent_us": 4793.5,
+        "new_us": 4077.2
+       }
+      }
+     },
+     "gate": {
+      "seeds": "6197,9341",
+      "blocks": 1,
+      "routes": {
+       "balanced": {
+        "default_us": 4140.3,
+        "incumbent_us": 4140.9,
+        "new_us": 3808.8
+       },
+       "power_law": {
+        "default_us": 4686.3,
+        "incumbent_us": 4691.4,
+        "new_us": 4418.5
+       }
+      }
+     }
     },
     {
      "tokens": 4096,
@@ -216,13 +266,65 @@
       "k2_stages": 3
      },
      "p50_us": 7599.5,
-     "default_us": 7794.6
+     "default_us": 7794.6,
+     "owner_bf16": {
+      "rank_local_combine": "on",
+      "sms": [
+       64,
+       0,
+       0,
+       46
+      ],
+      "k1_stages": 5
+     },
+     "owner_bf16_gate": {
+      "seeds": "6197,9341",
+      "blocks": 1,
+      "routes": {
+       "balanced": {
+        "default_us": 6728.6,
+        "incumbent_us": 6152.7,
+        "new_us": 5765.2
+       },
+       "power_law": {
+        "default_us": 7628.6,
+        "incumbent_us": 7351.6,
+        "new_us": 6969.5
+       }
+      }
+     }
     },
     {
      "tokens": 8192,
      "knobs": {},
      "p50_us": 15086.1,
-     "default_us": 15086.1
+     "default_us": 15086.1,
+     "owner_bf16": {
+      "rank_local_combine": "on",
+      "sms": [
+       64,
+       0,
+       0,
+       46
+      ],
+      "k1_stages": 5
+     },
+     "owner_bf16_gate": {
+      "seeds": "9341",
+      "blocks": 1,
+      "routes": {
+       "balanced": {
+        "default_us": 11901.0,
+        "incumbent_us": 11903.9,
+        "new_us": 10655.6
+       },
+       "power_law": {
+        "default_us": 13837.9,
+        "incumbent_us": 13833.8,
+        "new_us": 13073.3
+       }
+      }
+     }
     },
     {
      "tokens": 12288,
@@ -277,64 +379,281 @@
      "tokens": 16,
      "knobs": {
       "backend": "p2p_split",
-      "k2_n": 64,
+      "k1_n": 16,
+      "k2_n": 16,
+      "k2_warps": 8,
+      "k2_launch_factor": 2,
       "fc1_utility_postprocess": "on",
-      "weight_prefetch_ahead": 4,
-      "xnuma_fsplit": 4,
-      "k1_n": 16
+      "k1_ctas_per_sm": 2,
+      "k2_tail_reclaim": "on",
+      "k2_stages": 3
      },
-     "p50_us": 939.0,
-     "default_us": 1077.2,
+     "p50_us": 779.5,
+     "default_us": 956.1,
      "confirm": {
-      "best_us": 942.1,
-      "default_us": 1074.2,
-      "seed": 6197
+      "best_us": 879.8,
+      "default_us": 1026.7,
+      "seed": 6197,
+      "routes": {
+       "balanced": {
+        "best_us": 960.5,
+        "default_us": 1108.0
+       },
+       "power_law": {
+        "best_us": 805.9,
+        "default_us": 951.3
+       }
+      }
      },
-     "note": "retuned 2026-11-25 on the ported decode transport"
+     "gate": {
+      "seeds": "9341,6197",
+      "blocks": 1,
+      "routes": {
+       "balanced": {
+        "new_us": 887.6,
+        "default_us": 1076.7,
+        "incumbent_us": 942.0
+       },
+       "power_law": {
+        "new_us": 680.1,
+        "default_us": 834.3,
+        "incumbent_us": 724.6
+       }
+      }
+     },
+     "routes": {
+      "balanced": {
+       "best_us": 907.3,
+       "default_us": 1109.0
+      },
+      "power_law": {
+       "best_us": 669.7,
+       "default_us": 824.3
+      }
+     }
     },
     {
      "tokens": 32,
      "knobs": {
       "backend": "p2p_split",
-      "k2_n": 64,
+      "k1_n": 32,
+      "k2_n": 16,
+      "k2_warps": 8,
+      "k2_launch_factor": 2,
       "fc1_utility_postprocess": "on",
-      "weight_prefetch_ahead": 4,
-      "xnuma_fsplit": 4,
-      "k1_n": 16
+      "k1_ctas_per_sm": 2,
+      "k2_tail_reclaim": "on",
+      "k2_stages": 3,
+      "xnuma_fsplit": 4
      },
-     "p50_us": 1030.1,
-     "default_us": 1169.1,
+     "p50_us": 982.9,
+     "default_us": 1210.9,
      "confirm": {
-      "best_us": 1031.5,
-      "default_us": 1168.4,
-      "seed": 6197
+      "best_us": 1072.4,
+      "default_us": 1261.8,
+      "seed": 6197,
+      "routes": {
+       "balanced": {
+        "best_us": 1093.1,
+        "default_us": 1264.1
+       },
+       "power_law": {
+        "best_us": 1052.0,
+        "default_us": 1259.5
+       }
+      }
      },
-     "note": "retuned 2026-11-25 on the ported decode transport"
+     "gate": {
+      "seeds": "9341,6197",
+      "blocks": 1,
+      "routes": {
+       "balanced": {
+        "new_us": 965.4,
+        "default_us": 1170.0,
+        "incumbent_us": 1034.7
+       },
+       "power_law": {
+        "new_us": 886.3,
+        "default_us": 1133.6,
+        "incumbent_us": 986.4
+       }
+      }
+     },
+     "routes": {
+      "balanced": {
+       "best_us": 1094.6,
+       "default_us": 1261.5
+      },
+      "power_law": {
+       "best_us": 882.7,
+       "default_us": 1162.2
+      }
+     }
     },
     {
      "tokens": 64,
      "knobs": {
       "backend": "p2p_split",
-      "k1_n": 64,
+      "k1_stages": 3,
       "k2_n": 64,
       "weight_prefetch_ahead": 4,
+      "k1_n": 64,
+      "k2_tail_reclaim": "on",
       "xnuma_fsplit": 4
      },
-     "p50_us": 1309.7,
-     "default_us": 1351.8,
-     "note": "2026-11-25 retune (K1 N16) kept off: -6.6% balanced but +18.1% power-law and slower end to end"
+     "p50_us": 1148.0,
+     "default_us": 1496.4,
+     "confirm": {
+      "best_us": 1169.4,
+      "default_us": 1440.9,
+      "seed": 6197,
+      "routes": {
+       "balanced": {
+        "best_us": 1179.8,
+        "default_us": 1305.6
+       },
+       "power_law": {
+        "best_us": 1159.2,
+        "default_us": 1590.2
+       }
+      }
+     },
+     "gate": {
+      "seeds": "9341,6197",
+      "blocks": 1,
+      "routes": {
+       "balanced": {
+        "new_us": 1037.9,
+        "default_us": 1202.6,
+        "incumbent_us": 1143.9
+       },
+       "power_law": {
+        "new_us": 1057.0,
+        "default_us": 1563.9,
+        "incumbent_us": 1186.3
+       }
+      }
+     },
+     "routes": {
+      "balanced": {
+       "best_us": 1187.4,
+       "default_us": 1311.7
+      },
+      "power_law": {
+       "best_us": 1110.0,
+       "default_us": 1707.0
+      }
+     }
     },
     {
      "tokens": 128,
      "knobs": {
       "backend": "p2p_split",
+      "k1_stages": 3,
       "k2_n": 64,
-      "fc1_utility_postprocess": "on",
       "weight_prefetch_ahead": 4,
+      "k2_tail_reclaim": "on",
+      "fc1_utility_postprocess": "on",
+      "xnuma_fsplit": 4,
+      "k1_t0_prefetch": 64
+     },
+     "p50_us": 1289.0,
+     "default_us": 1632.5,
+     "confirm": {
+      "best_us": 1301.3,
+      "default_us": 1665.7,
+      "seed": 6197,
+      "routes": {
+       "balanced": {
+        "best_us": 1203.2,
+        "default_us": 1391.6
+       },
+       "power_law": {
+        "best_us": 1407.5,
+        "default_us": 1993.7
+       }
+      }
+     },
+     "gate": {
+      "seeds": "9341,6197",
+      "blocks": 1,
+      "routes": {
+       "balanced": {
+        "new_us": 1069.3,
+        "default_us": 1313.0,
+        "incumbent_us": 1156.5
+       },
+       "power_law": {
+        "new_us": 1360.9,
+        "default_us": 1900.1,
+        "incumbent_us": 1577.5
+       }
+      }
+     },
+     "routes": {
+      "balanced": {
+       "best_us": 1207.3,
+       "default_us": 1383.9
+      },
+      "power_law": {
+       "best_us": 1376.3,
+       "default_us": 1925.6
+      }
+     }
+    },
+    {
+     "tokens": 256,
+     "knobs": {
+      "backend": "p2p_split",
+      "k1_stages": 3,
+      "k2_n": 64,
+      "weight_prefetch_ahead": 4,
+      "k2_tail_reclaim": "on",
       "xnuma_fsplit": 4
      },
-     "p50_us": 1339.9,
-     "default_us": 1393.2
+     "p50_us": 1593.5,
+     "default_us": 1812.0,
+     "confirm": {
+      "best_us": 1600.9,
+      "default_us": 1841.3,
+      "seed": 6197,
+      "routes": {
+       "balanced": {
+        "best_us": 1399.1,
+        "default_us": 1545.4
+       },
+       "power_law": {
+        "best_us": 1831.9,
+        "default_us": 2193.9
+       }
+      }
+     },
+     "gate": {
+      "seeds": "9341,6197",
+      "blocks": 1,
+      "routes": {
+       "balanced": {
+        "new_us": 1276.1,
+        "default_us": 1488.1,
+        "incumbent_us": Infinity
+       },
+       "power_law": {
+        "new_us": 1767.7,
+        "default_us": 2095.6,
+        "incumbent_us": Infinity
+       }
+      }
+     },
+     "routes": {
+      "balanced": {
+       "best_us": 1404.9,
+       "default_us": 1542.6
+      },
+      "power_law": {
+       "best_us": 1807.3,
+       "default_us": 2128.4
+      }
+     }
     },
     {
      "tokens": 512,
@@ -342,10 +661,28 @@
       "backend": "p2p_split",
       "k2_n": 64,
       "k1_stages": 3,
-      "weight_prefetch_ahead": 4
+      "weight_prefetch_ahead": 4,
+      "k2_tail_reclaim": "on"
      },
-     "p50_us": 1986.5,
-     "default_us": 2274.8
+     "p50_us": 1691.0,
+     "default_us": 2243.8,
+     "gate": {
+      "seeds": "6197,9341",
+      "blocks": 1,
+      "routes": {
+       "balanced": {
+        "default_us": 2243.8,
+        "incumbent_us": 1912.6,
+        "new_us": 1691.0
+       },
+       "power_law": {
+        "default_us": 3536.7,
+        "incumbent_us": 3080.1,
+        "new_us": 2710.0
+       }
+      }
+     },
+     "note": "2026-11-27 prefill retune (.9, 2 x 4 GPUs, ABBA new/inc/def x balanced+power_law): early forwarder + 4-row copies need K2 tail reclaim"
     },
     {
      "tokens": 1024,
@@ -362,16 +699,34 @@
       "backend": "p2p_split",
       "k1_stages": 3,
       "sms": [
-       80,
+       64,
        0,
        0,
-       30
+       46
       ],
       "dispatch_rank_cache": "on",
-      "weight_prefetch_ahead": 4
+      "weight_prefetch_ahead": 4,
+      "k2_tail_reclaim": "on"
      },
-     "p50_us": 5783.2,
-     "default_us": 6600.4
+     "p50_us": 4222.5,
+     "default_us": 6585.8,
+     "gate": {
+      "seeds": "6197,9341",
+      "blocks": 1,
+      "routes": {
+       "balanced": {
+        "default_us": 6585.8,
+        "incumbent_us": 5650.1,
+        "new_us": 4222.5
+       },
+       "power_law": {
+        "default_us": 10677.1,
+        "incumbent_us": 8757.7,
+        "new_us": 7348.6
+       }
+      }
+     },
+     "note": "2026-11-27 prefill retune (.9, 2 x 4 GPUs, ABBA new/inc/def x balanced+power_law): early forwarder + 4-row copies need K2 tail reclaim"
     },
     {
      "tokens": 4096,
@@ -379,16 +734,34 @@
       "backend": "p2p_split",
       "k1_stages": 4,
       "sms": [
-       80,
+       64,
        0,
        0,
-       30
+       46
       ],
       "dispatch_rank_cache": "on",
-      "weight_prefetch_ahead": 4
+      "weight_prefetch_ahead": 4,
+      "k2_tail_reclaim": "on"
      },
-     "p50_us": 9979.5,
-     "default_us": 11991.2
+     "p50_us": 7935.7,
+     "default_us": 12233.4,
+     "gate": {
+      "seeds": "6197,9341",
+      "blocks": 1,
+      "routes": {
+       "balanced": {
+        "default_us": 12233.4,
+        "incumbent_us": 10380.9,
+        "new_us": 7935.7
+       },
+       "power_law": {
+        "default_us": 20770.6,
+        "incumbent_us": 16964.6,
+        "new_us": 14362.4
+       }
+      }
+     },
+     "note": "2026-11-27 prefill retune (.9, 2 x 4 GPUs, ABBA new/inc/def x balanced+power_law): early forwarder + 4-row copies need K2 tail reclaim"
     },
     {
      "tokens": 8192,
@@ -562,11 +935,59 @@
      "tokens": 128,
      "knobs": {
       "backend": "p2p_split",
-      "k1_n": 64,
-      "k1_stages": 4
+      "k1_stages": 4,
+      "k2_n": 64,
+      "sms": [
+       72,
+       0,
+       0,
+       38
+      ]
      },
-     "p50_us": 656.8,
-     "default_us": 740.4
+     "p50_us": 818.0,
+     "default_us": 899.5,
+     "confirm": {
+      "best_us": 843.5,
+      "default_us": 919.9,
+      "seed": 6197,
+      "routes": {
+       "balanced": {
+        "best_us": 643.5,
+        "default_us": 694.8
+       },
+       "power_law": {
+        "best_us": 1105.8,
+        "default_us": 1217.9
+       }
+      }
+     },
+     "gate": {
+      "seeds": "9341,6197",
+      "blocks": 1,
+      "routes": {
+       "balanced": {
+        "new_us": 625.5,
+        "default_us": 686.2,
+        "incumbent_us": 611.2
+       },
+       "power_law": {
+        "new_us": 1092.3,
+        "default_us": 1206.9,
+        "incumbent_us": 1183.8
+       }
+      }
+     },
+     "routes": {
+      "balanced": {
+       "best_us": 630.8,
+       "default_us": 689.7
+      },
+      "power_law": {
+       "best_us": 1060.9,
+       "default_us": 1173.3
+      }
+     },
+     "note": "dual-route candidate of 2026-11-26 re-gated 2026-11-28 (geomean + default floor): vs the previous entry balanced +2.3 %, power_law -7.7 %, geomean -2.8 %"
     },
     {
      "tokens": 256,
@@ -857,16 +1278,34 @@
       "k2_n": 64,
       "k1_stages": 3,
       "sms": [
-       72,
+       64,
        0,
        0,
-       38
+       46
       ],
       "dispatch_rank_cache": "on",
-      "xnuma_fsplit": 4
+      "xnuma_fsplit": 4,
+      "k2_tail_reclaim": "on"
      },
-     "p50_us": 5353.2,
-     "default_us": 5733.4
+     "p50_us": 5102.4,
+     "default_us": 5854.3,
+     "gate": {
+      "seeds": "6197,9341",
+      "blocks": 1,
+      "routes": {
+       "balanced": {
+        "default_us": 5854.3,
+        "incumbent_us": 5407.2,
+        "new_us": 5102.4
+       },
+       "power_law": {
+        "default_us": 10307.1,
+        "incumbent_us": 9886.5,
+        "new_us": 9797.1
+       }
+      }
+     },
+     "note": "2026-11-27 prefill retune (.9, 2 x 4 GPUs, ABBA new/inc/def x balanced+power_law): early forwarder + 4-row copies need K2 tail reclaim"
     },
     {
      "tokens": 4096,
@@ -874,11 +1313,35 @@
       "backend": "p2p_split",
       "k1_stages": 3,
       "k2_stages": 3,
+      "sms": [
+       64,
+       0,
+       0,
+       46
+      ],
       "dispatch_rank_cache": "on",
-      "xnuma_fsplit": 4
+      "xnuma_fsplit": 4,
+      "k2_tail_reclaim": "on"
      },
-     "p50_us": 10325.5,
-     "default_us": 11064.0
+     "p50_us": 9181.6,
+     "default_us": 11403.3,
+     "gate": {
+      "seeds": "6197,9341",
+      "blocks": 1,
+      "routes": {
+       "balanced": {
+        "default_us": 11403.3,
+        "incumbent_us": 10399.1,
+        "new_us": 9181.6
+       },
+       "power_law": {
+        "default_us": 20204.8,
+        "incumbent_us": 18497.2,
+        "new_us": 17441.9
+       }
+      }
+     },
+     "note": "2026-11-27 prefill retune (.9, 2 x 4 GPUs, ABBA new/inc/def x balanced+power_law): early forwarder + 4-row copies need K2 tail reclaim"
     },
     {
      "tokens": 8192,
@@ -886,11 +1349,35 @@
       "backend": "p2p_split",
       "k1_stages": 3,
       "k2_stages": 3,
+      "sms": [
+       64,
+       0,
+       0,
+       46
+      ],
       "dispatch_rank_cache": "on",
-      "xnuma_fsplit": 4
+      "xnuma_fsplit": 4,
+      "k2_tail_reclaim": "on"
      },
-     "p50_us": 20090.4,
-     "default_us": 21295.0
+     "p50_us": 17587.2,
+     "default_us": 22024.3,
+     "gate": {
+      "seeds": "9341",
+      "blocks": 1,
+      "routes": {
+       "balanced": {
+        "default_us": 22024.3,
+        "incumbent_us": 20281.7,
+        "new_us": 17587.2
+       },
+       "power_law": {
+        "default_us": 38177.2,
+        "incumbent_us": 35007.6,
+        "new_us": 34197.9
+       }
+      }
+     },
+     "note": "2026-11-27 prefill retune (.9, 2 x 4 GPUs, ABBA new/inc/def x balanced+power_law): early forwarder + 4-row copies need K2 tail reclaim"
     },
     {
      "tokens": 12288,

@@ -509,6 +509,7 @@ class NativeGreenContextGraph:
         ] = None,
         device: Optional[int] = None,
         xnuma: Optional[Any] = None,
+        early_forwarder: bool = False,
     ) -> "NativeGreenContextGraph":
         """Rebind K1/K2 to Green Contexts; join K3 on the root stream."""
         from cuda.bindings import driver as cuda
@@ -543,7 +544,14 @@ class NativeGreenContextGraph:
             k2_stream.wait_event(capture_ready)
             launch_k1()
             forwarder_done = None
-            if xnuma is not None:
+            if xnuma is not None and early_forwarder:
+                # Early forwarder (p2p_split with K2 tail reclaim, see
+                # heuristic.select_xnuma_early_forwarder): forked at graph
+                # start; the caller lists it with K2's role, so it runs on
+                # K2's Green Context beside the K2 workers and returns each
+                # expert while K1 still runs.
+                forwarder_done = xnuma.launch_forwarder_from(capture_ready)
+            elif xnuma is not None:
                 # Forked once K1 retired: K1's SMs are free and K2 is fully
                 # resident, so the polling forwarder never blocks persistent
                 # residency. K1-stream completion includes it.

@@ -798,10 +798,12 @@ width; the kernel receives twice that width for gate/up. BF16 inputs can be
 quantized during staging, or callers can supply packed E2M1 activations with
 block-16 E4M3 scales.
 
-The default `numerical_contract="ordinary_topk"` preserves direct top-k
-reduction. Set `numerical_contract="owner_bf16"` to permit rank-local combine,
-which rounds each owner partial to BF16 before final FP32 accumulation.
-An explicit `knobs={"rank_local_combine": True}` requires that permission.
+The default `numerical_contract="owner_bf16"` permits rank-local combine and
+the p2p_split owner combine, which round each owner partial to BF16 before
+final FP32 accumulation (deterministic, not bit-identical to direct top-k
+reduction). Set `numerical_contract="ordinary_topk"` to keep direct top-k
+reduction. An explicit `knobs={"rank_local_combine": True}` requires
+`owner_bf16`.
 The numerical contract is part of the workspace sharing key.
 
 Warm up each compile bucket collectively before outer CUDA Graph capture.

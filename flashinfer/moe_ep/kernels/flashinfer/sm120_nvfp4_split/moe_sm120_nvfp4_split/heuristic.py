@@ -44,7 +44,7 @@ _KNOB_DEFAULTS = {"k1_ctas_per_sm": 1, "k2_launch_factor": 1, "weight_prefetch_a
 # Transport overlay knobs: resolved after every selection layer by
 # ``select_transport_overlay`` (explicit value > tuned-table knob > default) and
 # invisible to the policy records while at their defaults.
-_OVERLAY_DEFAULTS = {"k1_t0_prefetch": 0, "push_dispatch": False, "xnuma_pack": False}
+_OVERLAY_DEFAULTS = {"k1_t0_prefetch": 0, "push_dispatch": False, "xnuma_pack": False, "xnuma_chunks": 0}
 
 # Packed p2p_split dispatch (``XnumaLayout.pack``): each source sends a cross
 # owner only the rows routed to it (staged in token order, plus a token ->
@@ -63,6 +63,112 @@ def select_xnuma_pack(tokens_per_rank: int, expert_parallel_size: int) -> bool:
     """Default packed p2p_split dispatch for a call size and EP size."""
     lo = XNUMA_PACK_MIN_TOKENS.get(int(expert_parallel_size))
     return lo is not None and int(tokens_per_rank) >= lo
+
+
+# Chunked p2p_split dispatch (``XnumaLayout.chunks``, "scheme A", port of the
+# W4A8 646d199a): the record (+ token -> packed-row map, scales and weights)
+# is put first with its own commit, so K1's dispatch barrier no longer waits
+# for the activation rows; those follow in ``chunks`` puts ordered by
+# owner-local expert (only the rows routed to the owner), one commit per
+# chunk, and K1's pull waits for the chunk of each cross row it reads. It
+# replaces pack. Unlike W4A8 the NVFP4 decode head is not the cross dispatch
+# (half the row bytes; K1 also waits for the whole sender kernel, which the
+# chunk CTAs lengthen), so it is on only where the ABBA gate passed on the
+# 110-SM device: (EP, (hidden, intermediate, top-k, experts)) -> gated
+# anchors (tokens per rank). A call takes the decision of its nearest measured
+# anchor (XNUMA_CHUNKS_MEASURED, log distance); calls above twice the largest
+# measured anchor were not measured and stay off. Chunks per owner: G.
+# EP8 (seeds 9341 + 6197): dsv41 T512 -2.16 % (bal -3.18, pl -1.13); off: dsv41
+# T16/T64/T128 +0.14/+0.15/-0.14 %, glm53 T16/T64/T128 +0.12/+0.21/+0.48 %.
+# EP16 (G = 4 vs span at T16 / pack from T64; seed 9341, + 6197 where
+# borderline): dsv41 T16/T64/T128 +2.28/+1.58/+0.18 %, glm53 T16 +3.09 %, T64
+# -0.46 %, T128 -0.43 % -> off.
+XNUMA_CHUNKS_G = {8: 8, 16: 4}
+XNUMA_CHUNKS_MEASURED = {8: (16, 64, 128, 512), 16: (16, 64, 128)}
+XNUMA_CHUNKS_ANCHORS: dict = {
+    (8, (5120, 4608, 6, 384)): (512,),
+}
+XNUMA_CHUNKS_NUM_SMS = 110
+
+
+def _nearest_anchor(tokens_per_rank: int, measured) -> Optional[int]:
+    import math
+
+    t = int(tokens_per_rank)
+    if t <= 0 or not measured or t > 2 * max(measured):
+        return None
+    # ties (geometric midpoint) go to the larger anchor
+    return min(measured, key=lambda a: (round(abs(math.log(t) - math.log(a)), 9), -a))
+
+
+def select_xnuma_chunks(tokens_per_rank: int, expert_parallel_size: int, n_cross: int,
+                        experts_per_rank: int, signature=None,
+                        num_sms: int = XNUMA_CHUNKS_NUM_SMS) -> int:
+    """Default chunk count of the chunked p2p_split dispatch (0 = off).
+
+    ``signature`` = (hidden, intermediate per TP rank, top-k, total experts)."""
+    from .transport.xnuma_layout import max_chunks
+
+    ep = int(expert_parallel_size)
+    if (signature is None or int(num_sms) != XNUMA_CHUNKS_NUM_SMS or int(n_cross) <= 0
+            or ep not in XNUMA_CHUNKS_G):
+        return 0
+    anchor = _nearest_anchor(tokens_per_rank, XNUMA_CHUNKS_MEASURED.get(ep, ()))
+    if anchor is None or anchor not in XNUMA_CHUNKS_ANCHORS.get((ep, tuple(int(v) for v in signature)), ()):
+        return 0
+    return min(XNUMA_CHUNKS_G[ep], max_chunks(n_cross, experts_per_rank))
+
+
+# Forwarder-side owner combine (``XnumaLayout.ocomb``, port of the W4A8
+# 8098cc36 / 51c5e066): the p2p_split forwarder returns one BF16 partial per
+# (token, owner) to a cross-NUMA source instead of one row per route; K3 sums
+# owner partials in ascending owner order (owner_bf16 numerical contract
+# only). (EP, (hidden, intermediate, top-k, experts)) -> decode anchors where
+# the ABBA gate passed on the 110-SM device (geomean over balanced/power_law
+# < -0.5 % vs the incumbent, no route > +0.5 % vs owner combine off); a call
+# takes the decision of its nearest measured anchor (16 | 64 | 128 tokens per
+# rank, windows below); larger calls were not measured and stay off.
+# EP8 (seeds 9341 + 6197): dsv41 T128 -0.74 %, glm53 T64 -1.76 %, T128 -2.91 %;
+# off: dsv41 T16 +0.35 %, T64 +0.31 % (balanced +0.66 % vs off), glm53 T16
+# +0.40 %. EP16 (seed 9341, clear margins): glm53 T64 -3.12 %, T128 -3.43 %;
+# off: dsv41 T16 -0.35 % (balanced +0.55 % vs off), T64 +0.22 %, T128 -0.09 %,
+# glm53 T16 +0.56 %.
+XNUMA_OWNER_COMBINE_ANCHORS = {
+    (8, (5120, 4608, 6, 384)): (128,),
+    (8, (4096, 4096, 8, 288)): (64, 128),
+    (16, (4096, 4096, 8, 288)): (64, 128),
+}
+XNUMA_OWNER_COMBINE_WINDOWS = {16: (1, 31), 64: (32, 90), 128: (91, 128)}
+XNUMA_OWNER_COMBINE_NUM_SMS = 110
+
+
+def select_xnuma_owner_combine(
+    tokens_per_rank: int,
+    expert_parallel_size: int,
+    signature=None,
+    num_sms: int = XNUMA_OWNER_COMBINE_NUM_SMS,
+) -> bool:
+    """Default forwarder-side owner combine for a p2p_split call (owner_bf16).
+
+    ``signature`` = (hidden, intermediate per TP rank, top-k, total experts)."""
+    if signature is None or int(num_sms) != XNUMA_OWNER_COMBINE_NUM_SMS:
+        return False
+    anchors = XNUMA_OWNER_COMBINE_ANCHORS.get(
+        (int(expert_parallel_size), tuple(int(v) for v in signature)), ())
+    t = int(tokens_per_rank)
+    return any(
+        XNUMA_OWNER_COMBINE_WINDOWS[a][0] <= t <= XNUMA_OWNER_COMBINE_WINDOWS[a][1]
+        for a in anchors
+    )
+
+
+def xnuma_cross_peers(shape) -> int:
+    """Network (cross P2P domain) peers of a p2p_split rank: EP minus the real
+    P2P domain size attached by ``tuned_table.with_ep_layout`` (0 if unknown
+    or one domain)."""
+    domain = int(getattr(shape, "ep_p2p_domain_size", 0) or 0)
+    ep = int(shape.expert_parallel_size)
+    return ep - domain if 0 < domain < ep else 0
 
 # Push dispatch (``MegaMoEKernelConfig.push_dispatch``): each source writes the
 # rows routed to a same-NUMA peer into a local shadow on that peer, so K1 pulls
@@ -114,6 +220,10 @@ class MegaMoEKernelConfig(_LegacyConfig):
     # p2p_split: send each cross-NUMA owner only its routed rows (packed
     # dispatch) instead of the whole input span (no effect on other backends).
     xnuma_pack: bool = False
+    # p2p_split chunked dispatch: record first, then the routed rows in this
+    # many owner-expert-ordered chunks with one commit each (0 = off; replaces
+    # xnuma_pack; no effect on other backends).
+    xnuma_chunks: int = 0
 
     def __post_init__(self):
         parent = getattr(_LegacyConfig, "__post_init__", None)
@@ -127,6 +237,8 @@ class MegaMoEKernelConfig(_LegacyConfig):
             raise ValueError("weight_prefetch_ahead must be 0, 4 or 8")
         if self.xnuma_fsplit not in (1, 2, 4):
             raise ValueError("xnuma_fsplit must be 1, 2 or 4")
+        if not 0 <= self.xnuma_chunks <= 16:
+            raise ValueError("xnuma_chunks must be 0..16")
         if not 0 <= self.k1_t0_prefetch <= K1_T0_PREFETCH_MAX_K_TILES:
             raise ValueError(f"k1_t0_prefetch must be 0..{K1_T0_PREFETCH_MAX_K_TILES} K tiles")
         if self.k1_ctas_per_sm == 2 and self.dispatch_warps != 1:
@@ -149,6 +261,11 @@ class MegaMoEKernelConfig(_LegacyConfig):
 
 MODEL_VERSION = "candidate-v15-abi27-large-joint-unaccepted"
 NUMERICAL_CONTRACTS = ("ordinary_topk", "owner_bf16")
+# Default contract: owner-rank BF16 partial sums are allowed, so rank-local
+# combine (RLC) can be selected without an explicit opt-in. Callers that need
+# the per-slot top-k reduction pass numerical_contract="ordinary_topk".
+DEFAULT_NUMERICAL_CONTRACT = "owner_bf16"
+
 
 
 @dataclass(frozen=True)
@@ -464,9 +581,12 @@ def legality_errors(shape, c):
             c.comm_backend != "p2p_direct"
             or c.token_back_mode != "epi_warps"
             or shape.tensor_parallel_size != 1
-            or shape.expert_parallel_size > shape.num_topk
+            or shape.expert_parallel_size > 32
+            # K2 tail reclaim is compatible: the drain is the same K2 class
+            # sharing the K2 queue, the rank-local tile/contributor counters
+            # are device-scope atomics on the local workspace and the one-CTA
+            # K2 finalizer replaces K2's own three-barrier tail.
             or (c.k2_warps == 12 and c.k2_tile[1] == 16)
-            or c.k2_tail_reclaim
         ):
             errors.append("RLC layout/protocol incompatibility")
     if c.dispatch_rank_cache and c.comm_backend != "p2p_direct":
@@ -642,6 +762,8 @@ def _full_profiles(shape, numerical_contract):
                             (4, True, False),
                             (4, True, True),
                         ):
+                            # RLC above top-k EP ranks is legal but opt-in
+                            # (not part of the qualified candidate space).
                             for rlc in (
                                 (False, True)
                                 if numerical_contract == "owner_bf16"
@@ -678,7 +800,7 @@ def enumerate_candidates(
     shape,
     overrides=None,
     *,
-    numerical_contract="ordinary_topk",
+    numerical_contract=DEFAULT_NUMERICAL_CONTRACT,
     host_expert_counts=None,
     full_catalog=False,
 ):
@@ -787,7 +909,7 @@ def _select_cached(shape, overrides, numerical_contract, host_expert_counts):
 
 
 def select_compatibility_config(
-    shape, overrides=None, *, numerical_contract="ordinary_topk"
+    shape, overrides=None, *, numerical_contract=DEFAULT_NUMERICAL_CONTRACT
 ):
     # Frozen compatibility path; never represent this as a generalized cost result.
     shape.validate()
@@ -849,6 +971,7 @@ class TransportOverlay:
     k1_t0_prefetch: Optional[int] = None
     push_dispatch: Optional[bool] = None
     xnuma_pack: Optional[bool] = None
+    xnuma_chunks: Optional[int] = None
 
 
 def _default_push_dispatch(shape, config) -> bool:
@@ -910,8 +1033,23 @@ def select_transport_overlay(shape, config, overlay=None):
                 and select_xnuma_pack(shape.tokens_per_rank, shape.expert_parallel_size))
     if config.kernel_comm_backend != "p2p_direct":
         pack = False
-    if (t0, push, pack) != (config.k1_t0_prefetch, config.push_dispatch, config.xnuma_pack):
-        config = replace(config, k1_t0_prefetch=t0, push_dispatch=push, xnuma_pack=pack)
+    chunks = overlay.xnuma_chunks
+    if chunks is None and knobs.get("xnuma_chunks") is not None:
+        chunks = int(knobs["xnuma_chunks"])
+    if chunks is None:
+        chunks = select_xnuma_chunks(
+            shape.tokens_per_rank, shape.expert_parallel_size, xnuma_cross_peers(shape),
+            shape.num_total_experts // shape.expert_parallel_size,
+            signature=(shape.hidden, shape.intermediate, shape.num_topk, shape.num_total_experts),
+            num_sms=shape.num_sms)
+    if config.kernel_comm_backend != "p2p_direct" or chunks < 0:
+        chunks = 0
+    if chunks:
+        pack = False  # the chunked dispatch replaces pack
+    if (t0, push, pack, chunks) != (config.k1_t0_prefetch, config.push_dispatch, config.xnuma_pack,
+                                    config.xnuma_chunks):
+        config = replace(config, k1_t0_prefetch=t0, push_dispatch=push, xnuma_pack=pack,
+                         xnuma_chunks=chunks)
     check_launch_safety(shape, config)
     return config
 
@@ -987,11 +1125,39 @@ def generic_decode_knobs(shape) -> Optional[dict]:
     return knobs
 
 
+# p2p_split early forwarder (``select_xnuma_early_forwarder``): smallest call.
+XNUMA_EARLY_FORWARDER_MIN_TOKENS = 512
+
+
+def select_xnuma_early_forwarder(config, tokens_per_rank: int) -> bool:
+    """p2p_split: fork the cross-NUMA forwarder at graph start on K2's Green
+    Context (co-resident with the K2 workers) instead of after K1 retired.
+
+    The forwarder returns each owner's finished experts to the cross-NUMA
+    sources over GIN (~44 GB/s per GPU on the 2 x 4 RTX PRO 5000 host).
+    Forked after K1, all of it (one BF16 hidden row per cross route) is
+    issued after K1 and lands after K2. Early, it overlaps K1.
+    Only with K2 tail reclaim: the regular K2 workers otherwise end with their
+    own grid tail and a co-resident forwarder serializes K2 (W4A8: 2 x slower
+    cross dispatch, returns after K2 exit). Only for prefill calls (an N128
+    tile, at least XNUMA_EARLY_FORWARDER_MIN_TOKENS tokens per rank): at decode
+    sizes the polling CTAs on K2's SMs cost more than they save (W4A8 T64
+    +2.3 %).
+    """
+    return bool(
+        config.comm_backend == "p2p_direct"
+        and config.kernel_comm_backend == "p2p_direct"
+        and config.k2_tail_reclaim
+        and 128 in (config.k1_tile[1], config.k2_tile[1])
+        and tokens_per_rank >= XNUMA_EARLY_FORWARDER_MIN_TOKENS
+    )
+
+
 def select_megamoe_config(
     shape,
     overrides=None,
     *,
-    numerical_contract="ordinary_topk",
+    numerical_contract=DEFAULT_NUMERICAL_CONTRACT,
     host_expert_counts=None,
     tuning_config=None,
     hardware=None,
@@ -1030,7 +1196,7 @@ def _with_tuned_table(shape, overrides, contract, *, generic_decode_preset=True)
     """
     from . import tuned_table
 
-    entry = tuned_table.lookup(shape)
+    entry = tuned_table.lookup(shape, contract)
     if entry is None and generic_decode_preset:
         knobs = generic_decode_knobs(shape)
         if knobs is not None:
@@ -1042,6 +1208,15 @@ def _with_tuned_table(shape, overrides, contract, *, generic_decode_preset=True)
     user = {k: v for k, v in vars(overrides).items() if v is not None} if overrides else {}
     if "comm_backend" in user and user["comm_backend"] != table.get("comm_backend", user["comm_backend"]):
         return overrides
+    if table.get("rank_local_combine") and (
+            contract != "owner_bf16"
+            or user.get("k2_warps") == 12
+            or user.get("comm_backend", "p2p_direct") != "p2p_direct"
+            or user.get("token_back_mode", "epi_warps") != "epi_warps"):
+        # The anchor's rank-local combine needs the owner_bf16 permission and
+        # the 8-warp K2 / epi-warp token-back; a caller forcing otherwise
+        # keeps the anchor's other knobs without it.
+        table.pop("rank_local_combine")
     if not (set(table) - {"comm_backend"}):
         return overrides  # the default won at this anchor
     anchor = replace(shape, tokens_per_rank=int(entry["tokens"]))
@@ -1087,7 +1262,7 @@ def explain_selection(
     shape,
     overrides=None,
     *,
-    numerical_contract="ordinary_topk",
+    numerical_contract=DEFAULT_NUMERICAL_CONTRACT,
     host_expert_counts=None,
     tuning_config=None,
     hardware=None,
@@ -1159,11 +1334,72 @@ def explain_selection(
     )
 
 
+# Prefill main-loop options (``Sm120JitConfig.mainloop_opt``) chosen when a
+# K1 or K2 token tile is N128 on a p2p_direct world of at most four EP ranks:
+# bit 1 (skip empty 32-token chunks of partial N128 tiles) | bit 32 (K2 output
+# rows staged in SMEM). Decode tiles never read the bits.
+PREFILL_MAINLOOP_OPT = 33
+# Decode: bit 64 only, the expert-grouped K1 publish (groups of 4 token tiles
+# of a multi-tile expert, M-tile major / token-tile minor; single-tile experts
+# keep the per-tile publish). Under power-law routing a hot expert's token
+# tiles are otherwise published as their rows arrive and partly re-stream the
+# expert's FC1 weights. Taken only where the EP4 gate (110 SMs, balanced +
+# power_law, seeds 9341 + 6197) passed: K1 N16 tiles above
+# DECODE_MAINLOOP_OPT_MIN_TOKENS tokens per rank, i.e. DSv4.1 T128 (power_law
+# -2.48 / -1.36 %, balanced -0.04 / +0.07 %). DSv4.1 T16/T64 are neutral
+# (-0.3 .. +0.1 %); GLM5.3 power_law loses at T128 (K1 N32: +2.05 / +1.46 %)
+# and T16 (+0.5 %) with any group size (2/4/8) or order: its extra token tiles
+# are mostly L2-served already, so holding them until the group's last token
+# tile only delays K1 (and the K2 work behind it).
+DECODE_MAINLOOP_OPT = 64
+DECODE_MAINLOOP_OPT_MIN_TOKENS = 65
+DECODE_MAINLOOP_OPT_MAX_TOKENS = 128
+DECODE_MAINLOOP_OPT_MAX_EP = 4
+DECODE_MAINLOOP_OPT_K1_TOKENS = 16
+
+
+def select_mainloop_opt(shape, config) -> int:
+    """Default ``Sm120JitConfig.mainloop_opt`` for a resolved configuration.
+
+    ``PREFILL_MAINLOOP_OPT`` when a K1 or K2 token tile is N128 on a
+    p2p_direct world of at most four EP ranks; ``DECODE_MAINLOOP_OPT`` for
+    decode calls (``DECODE_MAINLOOP_OPT_MIN_TOKENS`` ..
+    ``DECODE_MAINLOOP_OPT_MAX_TOKENS`` tokens per rank, K1 N16 tile, K1 ready
+    queue, no N128 tile) on a single-NUMA p2p_direct world of at most
+    ``DECODE_MAINLOOP_OPT_MAX_EP`` ranks; otherwise 0."""
+    p2p_direct = (config.comm_backend == "p2p_direct"
+                  and config.kernel_comm_backend == "p2p_direct")
+    n128 = config.k1_tile[1] == 128 or config.k2_tile[1] == 128
+    if n128 and shape.expert_parallel_size <= 4 and p2p_direct:
+        return PREFILL_MAINLOOP_OPT
+    if (
+        p2p_direct
+        and not n128
+        and shape.ep_cross_numa_peer_count == 0
+        and shape.expert_parallel_size <= DECODE_MAINLOOP_OPT_MAX_EP
+        and DECODE_MAINLOOP_OPT_MIN_TOKENS <= shape.tokens_per_rank <= DECODE_MAINLOOP_OPT_MAX_TOKENS
+        and config.k1_ready_queue
+        and config.k1_tile[1] == DECODE_MAINLOOP_OPT_K1_TOKENS
+    ):
+        return DECODE_MAINLOOP_OPT
+    return 0
+
+
 __all__ = [
+    "PREFILL_MAINLOOP_OPT",
+    "DECODE_MAINLOOP_OPT",
+    "select_mainloop_opt",
     "K1_T0_PREFETCH_DEFAULT_K_TILES",
     "PUSH_DISPATCH_MAX_TOKENS",
     "XNUMA_PACK_MIN_TOKENS",
     "select_xnuma_pack",
+    "XNUMA_CHUNKS_G",
+    "XNUMA_CHUNKS_MEASURED",
+    "XNUMA_CHUNKS_ANCHORS",
+    "select_xnuma_chunks",
+    "xnuma_cross_peers",
+    "XNUMA_OWNER_COMBINE_ANCHORS",
+    "select_xnuma_owner_combine",
     "K1_T0_PREFETCH_MAX_K_TILES",
     "TransportOverlay",
     "check_launch_safety",
@@ -1181,4 +1417,5 @@ __all__ = [
     "qualification_limits",
     "explain_selection",
     "select_compatibility_config",
+    "select_xnuma_early_forwarder",
 ]

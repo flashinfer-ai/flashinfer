@@ -43,8 +43,8 @@ class ModelPolicyTest(unittest.TestCase):
 
     def test_ordinary_contract_never_uses_owner_rule(self):
         s=shape(16384)
-        self.assertEqual(select_megamoe_config(s),_select_cached(s,None,'ordinary_topk',None))
-        self.assertFalse(select_megamoe_config(s).rank_local_combine)
+        self.assertEqual(select_megamoe_config(s,numerical_contract='ordinary_topk'),_select_cached(s,None,'ordinary_topk',None))
+        self.assertFalse(select_megamoe_config(s,numerical_contract='ordinary_topk').rank_local_combine)
 
     def test_api_custom_jit_retains_compatibility(self):
         p=MegaMoEProblemSpec(tokens_per_rank=16384,hidden=4096,intermediate=4096,

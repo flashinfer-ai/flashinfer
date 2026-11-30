@@ -2,8 +2,8 @@
 
 The raw source under `moe_sm120_nvfp4_split/` comes from `bangyus/cutedsl_megamoe`, branch
 `hanyueh/sm120-nvfp4-split`, commit
-`9ea1198` (on top of `b2fd4cac1d28d6a9be0cdfaf303ccd072ce21f54`). The FlashInfer
-delivery uses ABI `2814542011118` (standalone source ABI `281454205`).
+`9ff486ec` (on top of `b2fd4cac1d28d6a9be0cdfaf303ccd072ce21f54`). The FlashInfer
+delivery uses ABI `2814542101119` (standalone source ABI `281454210`).
 This revision includes continuous decode policies, M128 workers, utility
 defaults, DATA TMA eviction hints and the NCCL memory/transport runtime.
 It adds the measured anchor table (`tuned_table.json`, DSV4.1-Flash and
@@ -119,11 +119,12 @@ execution bucket. The epoch advances with a device operation, including on
 every outer CUDA Graph replay, rather than capturing a host epoch constant.
 Peer-written readiness is not independently cleared by the frontend.
 
-The default `numerical_contract="ordinary_topk"` preserves ordinary top-k
-reduction order and forbids rank-local combine. Explicit
-`numerical_contract="owner_bf16"` permits the selector to choose owner partials:
-each owner partial is rounded to BF16 before final FP32 accumulation. This
-contract is deterministic but not bit-identical to ordinary top-k reduction.
+The default `numerical_contract="owner_bf16"` (as in the standalone selector
+since `0c9a51de`) permits the selector to choose owner partials (rank-local
+combine, the p2p_split owner combine): each owner partial is rounded to BF16
+before final FP32 accumulation. This contract is deterministic but not
+bit-identical to ordinary top-k reduction. `numerical_contract="ordinary_topk"`
+preserves ordinary top-k reduction and forbids owner partials.
 It is included in the workspace pool key. `knobs={"rank_local_combine": False}`
 can disable owner partials under either contract. Compile buckets remain
 separate from workspace capacity; public intermediate width is post-SwiGLU.
@@ -227,3 +228,29 @@ installs the p2p_split hooks on the K2 drain kernel and launches it with one
 CTA per K1 SM for the 8-warp K2. Kernel sources and the cache ABI are unchanged.
 `test_tuned_table_layout.py` skips its tuner/merge tests here because the
 standalone `tools/sm120_nvfp4_tuning` scripts are not vendored.
+
+Drop `9ff486ec` (22 commits after `9ea1198`) adds: K1 reset-barrier elision
+where the K2 finalizer ends each call (p2p_direct, no RLC); prefill N128
+main-loop options (default 33); expert-grouped hot-expert K1 publish for EP4
+decode (mainloop_opt bit 64); RLC with K2 tail reclaim and RLC at EP > top-k
+(owner partial at the first top-k slot); p2p_split chunked cross-NUMA
+dispatch (record first, then expert chunks), forwarder/scatter copies with
+four rows in flight, an early forwarder fork (tail reclaim, N128, >= 512
+tokens per rank) and the forwarder-side owner combine (owner_bf16); phase
+stamps; retuned DSv4.1 EP8 decode anchors and EP4/EP8 prefill anchors; and
+`owner_bf16` as the default numerical contract. FlashInfer adaptations:
+- The shared xnuma control region is laid out for every mode its p2p_split
+  buckets use (pack, chunks, owner combine); slot strides and peer-visible
+  addresses come from the region, record contents and local scratch from the
+  call layout. Packed and chunked buckets cannot share a region and chunked
+  buckets must use one chunk count; otherwise the chunked dispatch is dropped
+  (span / packed dispatch). The chunked dispatch puts land at the owner's
+  shadow-of-me segment base plus the input span offset.
+- The frontend selects the owner combine per bucket like the standalone runner
+  (`heuristic.select_xnuma_owner_combine`, owner_bf16, TP1, no RLC;
+  `MEGAMOE_XNUMA_OWNER_COMBINE=0|1` overrides) and compiles the owner-mask K3
+  (`compile_rank_local_combine` with the scattered cross-NUMA owners).
+- p2p_split with K2-side rank-local combine stays unsupported (the frontend
+  plans such buckets with `gin`), and FlashInfer's p2p_split buckets end at
+  384 tokens, below the early-forwarder threshold, so the forwarder keeps the
+  late fork.

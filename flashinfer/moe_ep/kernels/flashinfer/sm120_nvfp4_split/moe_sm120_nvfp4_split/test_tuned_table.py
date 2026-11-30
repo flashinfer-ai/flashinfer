@@ -78,6 +78,38 @@ def test_table_knobs_reach_the_selection():
         assert explicit.k1_ctas_per_sm == 1
 
 
+OWNER_TABLE = dict(schema=1, tables=[
+    dict(model="glm53", signature=[4096, 4096, 8, 288], topology="ep4_1numa", entries=[
+        dict(tokens=2048, knobs=dict(weight_prefetch_ahead=4),
+             owner_bf16=dict(rank_local_combine="on", sms=[64, 46])),
+        dict(tokens=8192, knobs=dict(rank_local_combine="on", sms=[64, 46])),
+    ]),
+])
+
+
+def test_owner_bf16_knobs_apply_only_to_owner_callers():
+    with patch.object(tuned_table, "_load", return_value=OWNER_TABLE):
+        assert tuned_table.lookup(shape(2048))["knobs"] == dict(weight_prefetch_ahead=4)
+        assert tuned_table.lookup(shape(2048), "owner_bf16")["knobs"]["rank_local_combine"] == "on"
+        assert tuned_table.overrides_for(dict(rank_local_combine="on"))["rank_local_combine"] is True
+        owner = select_megamoe_config(shape(2048), numerical_contract="owner_bf16")
+        assert owner.rank_local_combine and (owner.k1_sms, owner.k2_sms) == (64, 46)
+        assert owner.weight_prefetch_ahead == 0
+        ordinary = select_megamoe_config(shape(2048), numerical_contract="ordinary_topk")
+        assert not ordinary.rank_local_combine and ordinary.weight_prefetch_ahead == 4
+        # A rank-local combine knob in the shared knobs never reaches an
+        # ordinary_topk caller (its other knobs still do).
+        ordinary = select_megamoe_config(shape(8192), numerical_contract="ordinary_topk")
+        assert not ordinary.rank_local_combine and (ordinary.k1_sms, ordinary.k2_sms) == (64, 46)
+        # Callers win; forcing K2 tail reclaim keeps the anchor's rank-local combine.
+        c = select_megamoe_config(shape(2048), MegaMoEHeuristicOverrides(rank_local_combine=False),
+                                  numerical_contract="owner_bf16")
+        assert not c.rank_local_combine and (c.k1_sms, c.k2_sms) == (64, 46)
+        c = select_megamoe_config(shape(2048), MegaMoEHeuristicOverrides(k2_tail_reclaim=True),
+                                  numerical_contract="owner_bf16")
+        assert c.rank_local_combine and c.k2_tail_reclaim
+
+
 def _shipped_cases():
     for table in tuned_table._load()["tables"]:
         h, i, k, e = table["signature"]
@@ -98,12 +130,18 @@ def test_shipped_table_entries_select_legal_configs():
     cases = list(_shipped_cases())
     for s, entry in cases:
         assert tuned_table.lookup(s) is entry
-        c = select_megamoe_config(s)
+        c = select_megamoe_config(s, numerical_contract="ordinary_topk")
         assert not legality_errors(s, c), (s.tokens_per_rank, entry)
         assert not semantic_errors(c, "ordinary_topk"), (s.tokens_per_rank, entry)
         for key, value in tuned_table.overrides_for(entry["knobs"]).items():
-            if key != "comm_backend":
+            if key not in ("comm_backend", "rank_local_combine"):
                 assert getattr(c, key) == value, (s.tokens_per_rank, key, entry)
+        if entry.get("owner_bf16") is not None:
+            c = select_megamoe_config(s, numerical_contract="owner_bf16")
+            assert not legality_errors(s, c), (s.tokens_per_rank, entry)
+            for key, value in tuned_table.overrides_for(entry["owner_bf16"]).items():
+                if key != "comm_backend":
+                    assert getattr(c, key) == value, (s.tokens_per_rank, key, entry)
 
 
 def test_ep16_two_host_topology_uses_the_split_rule():

@@ -125,11 +125,12 @@ table knob > default rule) and part of the kernel config / cache key:
 
 - `push_dispatch` (default: one host, EP <= 8, up to 64 tokens per rank;
   `--push_dispatch on|off`, `MEGA_SPLIT_PUSH_DISPATCH=0|1`, table knob).
-  PCIe peer reads are slow, so right after the reset barrier every source K1
-  writes the activation, scale and top-k weight rows of each token routed to
-  a same-NUMA peer into that peer's local shadow of the source's inputs
+  PCIe peer reads are slow, so right after the reset barrier (at K1 entry
+  where it is elided, see below) every source K1 writes the activation, scale
+  and top-k weight rows of each token routed to a same-NUMA peer into that peer's local shadow of the source's inputs
   (posted 8-byte peer stores) and the owner's token-strided pull reads its
-  shadows. The reset barrier orders a source's writes after the owner's pull
+  shadows. The reset barrier (where elided: the K2 finalizer barrier that
+  ended the previous call) orders a source's writes after the owner's pull
   of the previous call, the dispatch barrier orders them before this call's
   pull. Callers allocate the shadows: `world * stride` symmetric bytes placed
   directly after the input span (activation, scales, top-k ids, top-k
@@ -152,16 +153,101 @@ table knob > default rule) and part of the kernel config / cache key:
   token order) and puts those plus a `map[token] -> packed row | weights |
   scales` block instead of the whole input span; the owner's pull reads the
   map for cross sources.
+- `xnuma_chunks` (p2p_split chunked dispatch, "scheme A"; default
+  `heuristic.select_xnuma_chunks`: gated anchors per EP and model signature
+  on the 110-SM device, a call taking its nearest measured anchor's decision;
+  `--xnuma_chunks G` with 0 = off, `MEGAMOE_XNUMA_CHUNKS=G`, table knob;
+  replaces `xnuma_pack`): the sender
+  runs one record CTA and G chunk CTAs per cross owner. The record CTA puts
+  the record, `map[token] -> packed row | chunk << 24`, the rows per chunk
+  and one aux row (scales | top-k weights) per routed row with its own commit
+  (`dsig`), so K1 CTA 0 waits only for the records before the dispatch
+  barrier. Chunk CTA c stages the rows whose smallest owner-local expert lies
+  in expert range c (chunk(e) = e * G / E) and puts them with a commit per
+  chunk (`csig`); `MEGAMOE_XNUMA_RECORD_FIRST_US=N` (W4A8 default 30, NVFP4
+  default 0) makes chunk CTAs wait up to N us for their owner's record put,
+  which in NVFP4 only delays K1's launch (K1 follows the whole sender kernel
+  in stream order). The expert-major pull reads
+  the map from the inbox and waits once per warp and (source, chunk) for a
+  cross row's chunk, so same-NUMA rows and early chunks are pulled while
+  later chunks are in flight. Phase stamps `sender_rec_out` and
+  `k1_xchunk_last`; `MEGAMOE_XNUMA_CHUNK_WAIT_ALL=1` (diagnostic) restores the
+  CTA-0 wait for every chunk. The per-chunk commit words sit 64 B apart: the
+  GIN runtime keys its signal shadow table (linear probing) by the commit
+  word address, and 32 consecutive words formed a probe cluster that
+  slowed the forwarder's later commits by up to ~25 us. In NVFP4 decode the
+  cross dispatch is rarely the head (half the row bytes; K1 also waits for
+  the whole sender kernel), so the gate keeps it off at EP8 T16-T128 and
+  turns it on where the routed rows dominate (DSv4.1 EP8 T512: -2.2 %).
 
 Default-on front path (`=0` restores the old form): `MEGA_SPLIT_FUSED_RESET`
 issues the graph-owned replay reset as one fill kernel instead of a chain of
 fill nodes; `MEGA_SPLIT_FENCED_PUBLISH` publishes a K1 ready tile with the one
 GPU fence that precedes it and relaxed stores / counter adds. Opt-in:
 `MEGA_SPLIT_LATE_FORWARDER_JOIN=1` joins the p2p_split forwarder after the K2
-finalizer (measured neutral). Diagnostics: `MEGA_SPLIT_DIAG_JITTER_US=N`
+finalizer (measured neutral).
+
+p2p_split prefill: with K2 tail reclaim, an N128 tile and at least 512 tokens
+per rank the cross-NUMA forwarder is forked at graph start on K2's Green
+Context (`heuristic.select_xnuma_early_forwarder`; `MEGAMOE_XNUMA_FWD_CTX=
+k2|after_k1` overrides), so the returns overlap K1 instead of following it;
+from 512 tokens per rank the forwarder and scatter copies keep four rows in
+flight per CTA (`MEGAMOE_XNUMA_COPY_ROWS` overrides). The 110-SM EP8
+p2p_split prefill anchors run K2 tail reclaim (and 64/46 from T2048) for
+this. Diagnostics: `MEGA_SPLIT_DIAG_JITTER_US=N`
 injects per-call 0..N us delays in K1 before the reset barrier and before the
 pull; `MEGA_SPLIT_K1_STATIC_ORDER=1` gives the static queue order without the
-prefetch.
+prefetch; `MEGA_SPLIT_PHASE_STAMPS=1` records per-call `%globaltimer` stamps
+(K1 entry, after the reset barrier, push, dispatch_prep, the p2p_split
+cross-NUMA dispatch wait, dispatch barrier, pull, first/last K1 and K2 tile,
+K1/K2 exit, p2p_split sender, forwarder puts and scatter, K2 finalizer
+barriers) and prints per-rank medians in `--pr_timing` runs.
+
+Rank-local combine (RLC) needs `numerical_contract="owner_bf16"` and works
+with K2 tail reclaim (the drain shares the K2 queue and the device-scope
+rank-local tile counters; the one-CTA finalizer replaces K2's own tail); only
+the 12-warp K2 excludes it. Table anchors may carry `owner_bf16` knobs that
+replace the anchor's knobs for owner_bf16 callers only (knob
+`rank_local_combine` among them); `ordinary_topk` selections never change
+through them (`tuned_table.for_contract`). The 110-SM DSv4.1 EP4 anchors
+T2048/T4096/T8192 use RLC with a 64/46 K1/K2 split there (K2 is the long pole
+on NVFP4: FP4 x FP4 K1 tiles are fast), and 5 K1 stages; the ordinary T2048 anchor uses 64/46 with 3 K2 stages.
+
+Owner partials live in `combine_output[token, s]`, `s` = the token's first
+top-k slot routed to that owner (owners have disjoint slot sets), so RLC fits
+any EP size; K3 still sums owner partials in ascending owner order in FP32
+with one BF16 cast (same bits as the former `[token, owner]` layout). Above
+top-k EP ranks RLC is legal but never selected by default. p2p_split carries
+RLC across NUMA nodes: sources skip cross-NUMA destinations when publishing
+contributor counts / plans / epochs, and the owner's K1 CTA 0 derives them
+from the xnuma record (slot bits ORed per (source, token), then popcount and
+plan) before the dispatch barrier; the K2 contributor completing a cross-
+source partial queues it for the xnuma forwarder (`--rank_local_combine on`,
+opt-in). Forwarder-side owner combine (`--xnuma_owner_combine on|off`,
+`MEGAMOE_XNUMA_OWNER_COMBINE`, default `heuristic.select_xnuma_owner_combine`
+on gated 110-SM anchors, owner_bf16 contract only, K2 unchanged): the xnuma
+forwarder sums each cross-NUMA source token's route rows in ascending slot
+order in FP32 and returns one BF16 partial per (token, owner) instead of one
+row per route; K3 (vectorized for p2p_split) forms the same-NUMA owners'
+partials from their route rows with the same rounding, so the output equals
+the RLC contract bit for bit.
+
+Reset-barrier elision (`MEGA_SPLIT_ELIDE_RESET_BARRIER=1|0`, default on;
+`=0` keeps the barrier): K1's replay-entry peer barrier orders a source's peer
+writes of call n+1 (push shadows, route-list entries, dispatch counts) after
+every owner's reads of call n and after the owner's graph-owned replay reset.
+Where a K2
+finalizer is built (K2 tail reclaim or dual N16 K2, i.e. the EP4 decode
+presets) the finalizer already provides both: its first barrier is reached
+only after K1 and K2 of the call drained on every rank, it clears the shared
+dispatch counts itself before its second barrier, and the replay reset then
+clears only rank-local regions. The barrier is therefore elided for
+`p2p_direct` without rank-local combine, xnuma or gin and with a barrier mask
+covering the whole world (`token_comm.reset_barrier_elided`); everything else
+keeps it. `[reset barrier] elided=...` is printed at setup. Measured on EP4
+DSv4.1/GLM5.3 T16-T128 (balanced and power-law, cold L2): -0.74 % geomean
+p50, -0.2 to -1.8 % per route except GLM T16 balanced (+0.19 %); the barrier
+itself mostly waited behind the t=0 weight prefetch's DRAM traffic.
 
 Backend default for cross-NUMA worlds without `--comm_backend`: the 110-SM
 table anchor's backend, else `p2p_split` up to 8192 tokens per rank and
@@ -177,6 +263,56 @@ it).
 `heuristic.check_launch_safety` (run by the overlay) rejects
 `k2_launch_factor=2` with K2 tail reclaim off on an 8-warp K2 N16 tile, which
 never finishes its first launch.
+
+## Main-loop options (prefill N128, decode grouped publish)
+
+`Sm120JitConfig.mainloop_opt` (benchmark env `MEGA_SPLIT_MAINLOOP_OPT`) is a
+bitmask for the N128 (prefill) K1/K2 main loops; it is part of the compile
+spec and cache key. `None` (default) lets `heuristic.select_mainloop_opt`
+choose; an explicit value always wins and does not change the selected
+kernel configuration. Decode tiles (N16/N32/N64) never read the bits.
+
+- Bit 1: partial N128 token tiles skip their empty 32-token chunks (the
+  compact N32/N64 main-loop variants). With bits 4/8, a token half without
+  valid rows only waits on and releases the stages.
+- Bit 4 / bit 8: K1 / K2 dual-N64 compute groups. Eight compute warps (two per
+  SMSP) split the N128 token tile and share its A/B stages (packed SFB words
+  per half). K1 runs 16 warps (compute 184 registers, other warpgroups 72),
+  K2 12 warps (216 / 72).
+- Bit 16: the K1 weight (A + SFA) pipeline gets the SMEM left after the
+  selected token (B + SFB) depth (at most 5 stages).
+- Bit 32: K2 stages its M64 x N128 BF16 output tile in SMEM (144-byte rows)
+  and stores whole 128-byte token rows with 16-byte stores to the same
+  destination rows (not with the GIN direct-staging path).
+- Bit 64 (any K1 tile with the ready queue, the only bit decode kernels
+  read): expert-grouped K1 publish. An expert with several token tiles has
+  them published in aligned groups of 4 (trailing partial group merged, sizes
+  4..7) once the group's last token tile is complete, M-tile major /
+  token-tile minor, so the CTAs claiming consecutive queue positions read each
+  FC1 weight tile together instead of re-streaming it once per token tile. A
+  group counter per task tile is appended to `l1_arrival_count` (same replay
+  reset). Experts with one token tile keep the per-tile publish. Under the t=0
+  prefetch's static queue order a group takes its token tiles' static
+  positions. With `weight_eviction_policy=evict_first`, the weight tiles of
+  multi-tile experts (`moe_utils.hot_weight_tile`) load with the normal L2
+  policy in K1 FC1 and both K2 kernels (`MEGA_SPLIT_HOT_WEIGHT_NORMAL=0`
+  disables; no EP4 decode default runs evict_first today).
+  Diagnostics (not in the cache key): `MEGA_SPLIT_K1_EXPERT_GROUP=<G>`,
+  `MEGA_SPLIT_K1_EXPERT_NMAJOR=1` (token-tile-major order inside a group).
+
+Default: 33 (1|32) whenever the K1 or K2 token tile is N128 on a p2p_direct
+world of at most four EP ranks (`heuristic.PREFILL_MAINLOOP_OPT`); 64
+(`heuristic.DECODE_MAINLOOP_OPT`) for decode with a K1 N16 tile at 65..128
+tokens per rank on a single-NUMA p2p_direct world of at most four ranks (EP4:
+DSv4.1 T128; power_law -2.5 / -1.4 %, balanced neutral; GLM5.3 runs K1 N32
+there and lost up to 2 % with the bit, DSv4.1 T16/T64 neutral); 0
+elsewhere. Gate on a 110-SM RTX Pro 5000 EP4 (new / incumbent / default,
+balanced + power_law, seeds 9341 + 6197): DSv4.1 T1024/2048/4096 -8.1 %
+geomean (-1.2 .. -14.3 %), GLM5.3 -2.3 % (power_law -1.5 .. -9.9 %,
+balanced +0.0 .. +0.3 %). The dual-N64 groups (4/8) add < 1 % once K2's
+stores are staged (K2 then waits on FC2 weights) and cost 3 % at DSv4.1
+T1024; bit 16 is slower at the selected AB3 depth (its extra weight stream
+competes with K2). Both stay opt-in.
 
 ## Production API and cache
 

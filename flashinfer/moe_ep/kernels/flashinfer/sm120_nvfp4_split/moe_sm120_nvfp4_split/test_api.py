@@ -177,11 +177,21 @@ def test_p2p_dispatch_admission_does_not_depend_on_rank_local_combine() -> None:
     # These must be direct statements in the P2P branch, not RLC-conditional.
     # Push dispatch (compile-time optional) sits between them: it writes peer
     # shadows only after the admission barrier and before dispatch_prep.
+    def stamp(n):
+        return isinstance(n, ast.Expr) and "_ps_cta0" in ast.unparse(n)
+
     body = [n for n in backend.orelse
-            if not (isinstance(n, ast.If) and "_DIAG_JITTER_US" in ast.unparse(n.test))]
-    admission, push, preparation = body[:3]
+            if not (isinstance(n, ast.If) and "_DIAG_JITTER_US" in ast.unparse(n.test))
+            and not stamp(n)]
+    gate, push, preparation = body[:3]
+    # The admission barrier is compile-time elided only where the K2
+    # finalizer's end-of-call barrier covers it (reset_barrier_elided).
+    assert isinstance(gate, ast.If) and not gate.orelse
+    assert ast.unparse(gate.test) == "cutlass.const_expr(not self.reset_barrier_elided)"
+    admission = gate.body[0]
     assert isinstance(push, ast.If) and "self.push" in ast.unparse(push.test)
-    assert [n.value.func.attr for n in push.body if isinstance(n, ast.Expr)] == ["push_inputs"]
+    assert [n.value.func.attr for n in push.body
+            if isinstance(n, ast.Expr) and not stamp(n)] == ["push_inputs"]
     assert isinstance(admission, ast.Expr) and isinstance(admission.value, ast.Call)
     assert admission.value.func.attr == "nvlink_barrier"
     assert isinstance(preparation, ast.Expr) and isinstance(preparation.value, ast.Call)
@@ -189,3 +199,31 @@ def test_p2p_dispatch_admission_does_not_depend_on_rank_local_combine() -> None:
     options = {kw.arg: ast.literal_eval(kw.value) for kw in admission.value.keywords
                if kw.arg in ("prologue_grid_sync", "epilogue_grid_sync")}
     assert options == {"prologue_grid_sync": True, "epilogue_grid_sync": True}
+
+
+def test_reset_barrier_elision_requires_finalizer_and_plain_p2p(monkeypatch):
+    """The replay-entry barrier may only be elided where the K2 finalizer's
+    end-of-call barrier covers every rank and no peer-written region is
+    cleared by the replay reset (no rank-local combine, no xnuma, no gin)."""
+    from moe_sm120_nvfp4_split import token_comm as tc
+
+    def make(**kw):
+        obj = object.__new__(tc.Sm120SysmemTokenInPullTokenBackPush)
+        base = dict(comm_backend="p2p_direct", xnuma=None, rank_local_combine=False,
+                    world_size=4, call_end_barrier=True)
+        base.update(kw)
+        for k, v in base.items():
+            setattr(obj, k, v)
+        return obj
+
+    monkeypatch.setattr(tc, "_ELIDE_RESET_BARRIER", True)
+    assert make().reset_barrier_elided
+    assert not make(call_end_barrier=False).reset_barrier_elided
+    assert not make(rank_local_combine=True).reset_barrier_elided
+    assert not make(xnuma=object()).reset_barrier_elided
+    assert not make(comm_backend="gin").reset_barrier_elided
+    partial = make()
+    partial.barrier_peer_mask = 0b0111
+    assert not partial.reset_barrier_elided
+    monkeypatch.setattr(tc, "_ELIDE_RESET_BARRIER", False)
+    assert not make().reset_barrier_elided

@@ -15,6 +15,7 @@ import json
 from typing import Any, Dict, Optional, Tuple
 
 from .heuristic import (
+    DEFAULT_NUMERICAL_CONTRACT,
     MegaMoEHeuristicInput,
     MegaMoEHeuristicOverrides,
     MegaMoEKernelConfig,
@@ -39,7 +40,7 @@ from .jit_config import Sm120JitConfig
 # Rank-local combine now reserves a source-generated contributor-plan plane.
 # Version 22 refreshes generated code for whole-warp rank-local reduction;
 # the workspace layout and completion protocol are unchanged.
-KERNEL_CACHE_ABI = 2814542011118  # FlashInfer delivery of standalone 281454205 (push dispatch, t0 prefetch, packed EP16 dispatch)
+KERNEL_CACHE_ABI = 2814542101119  # FlashInfer delivery of standalone 281454210 (grouped hot-expert K1 publish, chunked p2p_split dispatch, RLC at EP > top-k, p2p_split owner combine)
 
 
 @dataclass(frozen=True)
@@ -135,6 +136,9 @@ class MegaMoECompileSpec:
         object.__setattr__(self, "jit", replace(self.jit,
             weight_eviction_policy=self.jit.weight_eviction_policy or "default",
             activation_eviction_policy=self.jit.activation_eviction_policy or "default"))
+        # Direct construction: no policy context, keep the unchanged main loop.
+        if self.jit.mainloop_opt is None:
+            object.__setattr__(self, "jit", replace(self.jit, mainloop_opt=0))
         if self.kernel.k1_tile[0] == 128 or self.kernel.k2_tile[0] == 128:
             k, p = self.kernel, self.problem
             ep4_k1_only = (1 <= p.tokens_per_rank <= 32768 and p.expert_parallel_size == 4
@@ -264,7 +268,10 @@ def is_calibrated_execution(
         dual_k2_ctas_per_sm == 2 and complete_pipeline
         and
         (build is None or build == SplitKernelBuildOptions())
-        and (jit is None or replace(jit, fc1_utility_postprocess=None, weight_eviction_policy=None, activation_eviction_policy=None) == Sm120JitConfig())
+        # mainloop_opt only selects main-loop code for the chosen tiles; it
+        # does not change the resources the cost model describes.
+        and (jit is None or replace(jit, fc1_utility_postprocess=None, weight_eviction_policy=None, activation_eviction_policy=None,
+                                    mainloop_opt=None) == Sm120JitConfig())
     )
 
 
@@ -278,7 +285,7 @@ def select_compile_spec(
     sm_min_partition: int,
     sm_partition_alignment: int,
     overrides: Optional[MegaMoEHeuristicOverrides] = None,
-    numerical_contract: str = "ordinary_topk",
+    numerical_contract: str = DEFAULT_NUMERICAL_CONTRACT,
     host_expert_counts: Optional[Tuple[int, ...]] = None,
     tuning_config=None,
     hardware: Optional[str] = None,
@@ -346,7 +353,7 @@ def select_compile_spec(
     )
     if resolved_jit.fc1_utility_postprocess is None and numerical_contract is not None:
         from .tuned_table import utility_for
-        tabulated = utility_for(heuristic_input, generic_decode_preset, selected)
+        tabulated = utility_for(heuristic_input, generic_decode_preset, selected, numerical_contract)
         if tabulated is not None:
             resolved_jit = replace(resolved_jit, fc1_utility_postprocess=tabulated)
     if resolved_jit.fc1_utility_postprocess is None:
@@ -358,8 +365,11 @@ def select_compile_spec(
                       and problem.gate_up_clamp == 10.0),
         )
         resolved_jit = replace(resolved_jit, fc1_utility_postprocess=enabled)
-    from .heuristic import select_transport_overlay
+    from .heuristic import select_transport_overlay, select_mainloop_opt
     selected = select_transport_overlay(heuristic_input, selected, transport_overlay)
+    if resolved_jit.mainloop_opt is None:
+        resolved_jit = replace(resolved_jit, mainloop_opt=select_mainloop_opt(
+            heuristic_input, selected))
     return MegaMoECompileSpec(
         problem=problem,
         kernel=selected,
@@ -465,7 +475,17 @@ def build_split_kernels(spec: MegaMoECompileSpec) -> SplitKernelBundle:
         green_trace_role=0,
         **common_kwargs,
     )
-    k1.compact_token_rows = config.k1_compact_tokens
+    # mainloop_opt bit 1: partial N128 token tiles run the N32/N64 variants of
+    # the main loop (the qualified compact-token paths) instead of a full N128
+    # tile; decode tiles (N < 128) are unaffected.
+    ml_skip = (spec.jit.mainloop_opt & 1) != 0
+    k1.compact_token_rows = config.k1_compact_tokens or (
+        ml_skip and config.k1_tile[1] == 128 and not spec.jit.fc1_utility_postprocess
+    )
+    if config.k1_ctas_per_sm == 2 and getattr(k1, "k1_dual_n64", False):
+        raise ValueError(
+            "mainloop_opt bit 4 (K1 dual-N64, 16 warps) requires k1_ctas_per_sm=1"
+        )
     if config.k1_ctas_per_sm == 2:
         # Dual residency: natural register allocation so two CTAs fit per SM;
         # at most two pipeline stages unless k1_stages is explicit.
@@ -497,7 +517,11 @@ def build_split_kernels(spec: MegaMoECompileSpec) -> SplitKernelBundle:
         else Sm120Fc2CombineKernel
     )
     k2 = k2_kernel_cls(**k2_common, **common_kwargs)
-    k2.compact_token_rows = config.k2_compact_tokens
+    k2_ml_skip = (
+        ml_skip and config.k2_tile[1] == 128 and config.k2_warps == 8
+        and not config.k2_tail_reclaim
+    )
+    k2.compact_token_rows = config.k2_compact_tokens or k2_ml_skip
 
     k2_drain = None
     k2_finalizer = None
@@ -511,7 +535,7 @@ def build_split_kernels(spec: MegaMoECompileSpec) -> SplitKernelBundle:
             green_trace_role=2,
         )
         k2_drain = k2_kernel_cls(**drain_common, **common_kwargs)
-        k2_drain.compact_token_rows = config.k2_compact_tokens
+        k2_drain.compact_token_rows = config.k2_compact_tokens or k2_ml_skip
 
     if config.k2_tail_reclaim or dual_n16:
         finalizer_common = dict(k2_common)
@@ -530,6 +554,10 @@ def build_split_kernels(spec: MegaMoECompileSpec) -> SplitKernelBundle:
     for kernel in (k1, k2, k2_drain):
         if kernel is not None:
             kernel.weight_prefetch_ahead = config.weight_prefetch_ahead
+    # Every call then ends with the finalizer's two-phase peer barrier after
+    # K1/K2 drained; K1 may elide its replay-entry barrier
+    # (token_comm.reset_barrier_elided, MEGA_SPLIT_ELIDE_RESET_BARRIER).
+    k1.token_comm.call_end_barrier = k2_finalizer is not None
     # t=0 FC1 weight prefetch: the K1 sched warp prefetches the weight tile of
     # its first queue claim; the dispatch publishes at static queue positions.
     t0_prefetch = (config.k1_t0_prefetch
@@ -537,6 +565,9 @@ def build_split_kernels(spec: MegaMoECompileSpec) -> SplitKernelBundle:
     k1.k1_t0_prefetch = t0_prefetch
     k1.token_comm.k1_static_order = t0_prefetch > 0
     expected_threads = 32 * (11 if dual_n16 else config.k2_warps)
+    if getattr(k2, "k2_dual_n64", False):
+        # mainloop_opt bit 8: eight compute warps plus four producer roles.
+        expected_threads = 32 * 12
     if k2.threads_per_cta != expected_threads:
         raise RuntimeError(
             f"K2 requested {expected_threads} threads, got {k2.threads_per_cta}"

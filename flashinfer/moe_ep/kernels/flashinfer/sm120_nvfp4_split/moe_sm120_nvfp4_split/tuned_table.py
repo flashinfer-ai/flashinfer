@@ -29,6 +29,12 @@ alignment]; tables without it were measured on 110-SM RTX PRO 5000 GPUs. A
 lookup only uses tables of the running device, so tables tuned on one SM120
 SKU never apply to another.
 
+An entry may also carry ``owner_bf16``: the knobs measured for callers that
+permit owner-grouped BF16 rounding (``numerical_contract="owner_bf16"``), which
+replace ``knobs`` for those callers only (typically with rank-local combine,
+knob ``rank_local_combine``); ``ordinary_topk`` callers keep ``knobs``. A
+``rank_local_combine`` knob never applies to an ``ordinary_topk`` caller.
+
 Knobs are the runner flags the tuner measured on top of the built-in
 selection. The heuristic applies them as overrides (explicit caller overrides
 win) with the geometry pinned to the configuration measured at the anchor.
@@ -162,13 +168,22 @@ def table_key(shape) -> dict:
                 topology=layout_of(shape), device=list(device_of(shape)))
 
 
-def lookup(shape) -> Optional[dict]:
-    """The anchor entry for this shape and its effective backend, or None."""
+def for_contract(entry: Optional[dict], contract: Optional[str]) -> Optional[dict]:
+    """``entry`` with the knobs that apply under ``contract``: its ``owner_bf16``
+    knobs for owner_bf16 callers where present, else its ``knobs``."""
+    if entry is None or contract != "owner_bf16" or entry.get("owner_bf16") is None:
+        return entry
+    return dict(entry, knobs=entry["owner_bf16"])
+
+
+def lookup(shape, contract: Optional[str] = None) -> Optional[dict]:
+    """The anchor entry for this shape and its effective backend (knobs for
+    the numerical ``contract``, see ``for_contract``), or None."""
     topology = topology_of(shape)
     if topology is None or shape.tokens_per_rank <= 0:
         return None
     signature = (shape.hidden, shape.intermediate, shape.num_topk, shape.num_total_experts)
-    entry = nearest_entry(signature, topology, shape.tokens_per_rank, device_of(shape))
+    entry = for_contract(nearest_entry(signature, topology, shape.tokens_per_rank, device_of(shape)), contract)
     if entry is None:
         return None
     real = _real_layout(shape)
@@ -260,7 +275,7 @@ def overrides_for(knobs: dict) -> dict:
             out[key] = int(knobs[key])
     if knobs.get("k2_ready_queue_bundle") is not None:
         out["ready_queue_bundle"] = int(knobs["k2_ready_queue_bundle"])
-    for key in ("k2_tail_reclaim", "dispatch_rank_cache", "dispatch_compute_overlap"):
+    for key in ("k2_tail_reclaim", "dispatch_rank_cache", "dispatch_compute_overlap", "rank_local_combine"):
         if knobs.get(key) is not None:
             out[key] = knobs[key] == "on"
     sms = knobs.get("sms")
@@ -271,11 +286,12 @@ def overrides_for(knobs: dict) -> dict:
     return out
 
 
-def utility_for(shape, generic_decode_preset: bool = True, config=None) -> Optional[bool]:
+def utility_for(shape, generic_decode_preset: bool = True, config=None,
+                contract: Optional[str] = None) -> Optional[bool]:
     """FC1 utility postprocess measured with the anchor's configuration (or
     set by the generic decode preset, where the resolved ``config`` has an
     N16/N32 K1 tile), or None."""
-    entry = lookup(shape)
+    entry = lookup(shape, contract)
     knobs = entry["knobs"] if entry is not None else None
     if knobs is None and generic_decode_preset:
         from .heuristic import generic_decode_knobs
@@ -289,6 +305,6 @@ def utility_for(shape, generic_decode_preset: bool = True, config=None) -> Optio
     return knobs["fc1_utility_postprocess"] == "on"
 
 
-__all__ = ["LEGACY_TOPOLOGIES", "SPLIT_RULE_MAX_TOKENS", "TABLE_DEVICE", "device_of", "ep_layout_name",
+__all__ = ["for_contract", "LEGACY_TOPOLOGIES", "SPLIT_RULE_MAX_TOKENS", "TABLE_DEVICE", "device_of", "ep_layout_name",
            "hybrid_available", "layout_of", "lookup", "nearest_entry", "overrides_for", "preferred_ep8_backend",
            "rule_backend", "table_device", "table_key", "topology_of", "utility_for", "with_ep_layout"]

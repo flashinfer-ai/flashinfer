@@ -43,10 +43,10 @@ def test_selected_configuration_matches_measured_fixture(case, monkeypatch):
 @pytest.mark.parametrize('tokens', [16, 512, 1024, 8192, 24576])
 def test_default_contract_cannot_change_bf16_association(tokens):
     s = shape(tokens)
-    assert not select_megamoe_config(s).rank_local_combine
-    assert all(not c.config.rank_local_combine for c in enumerate_candidates(s))
+    assert not select_megamoe_config(s, numerical_contract='ordinary_topk').rank_local_combine
+    assert all(not c.config.rank_local_combine for c in enumerate_candidates(s, numerical_contract='ordinary_topk'))
     with pytest.raises(ValueError):
-        select_megamoe_config(s, MegaMoEHeuristicOverrides(rank_local_combine=True))
+        select_megamoe_config(s, MegaMoEHeuristicOverrides(rank_local_combine=True), numerical_contract='ordinary_topk')
 
 
 def test_owner_contract_allows_rlc_but_opt_out_is_authoritative():
@@ -55,6 +55,32 @@ def test_owner_contract_allows_rlc_but_opt_out_is_authoritative():
     c = select_megamoe_config(s, MegaMoEHeuristicOverrides(rank_local_combine=False),
                              numerical_contract='owner_bf16')
     assert not c.rank_local_combine
+
+
+@pytest.mark.parametrize('tokens', [1024, 2048, 8192])
+def test_owner_contract_allows_rlc_with_k2_tail_reclaim(tokens):
+    s = shape(tokens)
+    c = select_megamoe_config(s, MegaMoEHeuristicOverrides(rank_local_combine=True, k2_tail_reclaim=True),
+                             numerical_contract='owner_bf16')
+    assert c.rank_local_combine and c.k2_tail_reclaim
+    assert not legality_errors(s, c)
+    c = select_compatibility_config(s, MegaMoEHeuristicOverrides(rank_local_combine=True, k2_tail_reclaim=True),
+                                    numerical_contract='owner_bf16')
+    assert c.rank_local_combine and c.k2_tail_reclaim
+    # The 12-warp K2 (N16 dual group) stays excluded.
+    dual = replace(c, k2_warps=12, k2_tile=(64, 16, 128), k1_tile=(64, 16, 128))
+    assert any('RLC' in e for e in legality_errors(s, dual))
+
+
+def test_xnuma_early_forwarder_rule():
+    from .heuristic import select_xnuma_early_forwarder
+    c = select_megamoe_config(shape(2048), MegaMoEHeuristicOverrides(k2_tail_reclaim=True))
+    assert c.k2_tile[1] == 128 and select_xnuma_early_forwarder(c, 2048)
+    assert not select_xnuma_early_forwarder(c, 256)  # decode sizes keep the late fork
+    assert not select_xnuma_early_forwarder(replace(c, k2_tail_reclaim=False), 2048)
+    small = replace(c, k1_tile=(64, 64, 128), k2_tile=(64, 64, 128))
+    assert not select_xnuma_early_forwarder(small, 2048)
+    assert not select_xnuma_early_forwarder(replace(c, comm_backend="gin_hybrid"), 2048)
 
 
 @pytest.mark.parametrize('overrides', [
@@ -88,7 +114,7 @@ def test_uncalibrated_shapes_use_compatibility_path(updates):
     s = replace(shape(), **updates)
     assert enumerate_candidates(s) == ()
     assert select_megamoe_config(s) == select_compatibility_config(s)
-    assert not select_megamoe_config(s).rank_local_combine
+    assert not select_megamoe_config(s, numerical_contract='ordinary_topk').rank_local_combine
     assert explain_selection(s)['mode'] == 'legacy_compatibility_fallback'
 
 

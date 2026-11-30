@@ -322,7 +322,7 @@ def test_cold_execution_rejects_capture_before_synchronization(monkeypatch) -> N
 
 def test_numerical_contract_validation():
     config = Sm120_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(2048, 6)
-    assert config.numerical_contract == "ordinary_topk"
+    assert config.numerical_contract == "owner_bf16"
     with pytest.raises(ValueError, match="unknown NVFP4 numerical contract"):
         Sm120_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
             2048, 6, numerical_contract="unknown"

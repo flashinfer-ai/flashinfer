@@ -41,9 +41,11 @@ def test_invalid_or_undersized_collective_rejected(counts):
 
 
 def test_api_default_contract_disables_rlc_and_owner_contract_enables_it():
-    ordinary = select_compile_spec(problem=problem(), **OPTIONS)
+    ordinary = select_compile_spec(problem=problem(), numerical_contract='ordinary_topk', **OPTIONS)
     owner = select_compile_spec(problem=problem(), numerical_contract='owner_bf16', **OPTIONS)
     assert not ordinary.kernel.rank_local_combine and owner.kernel.rank_local_combine
+    # The default contract is owner_bf16.
+    assert select_compile_spec(problem=problem(), **OPTIONS).cache_key == owner.cache_key
     assert ordinary.cache_key != owner.cache_key
 
 

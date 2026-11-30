@@ -51,7 +51,7 @@ def test_offline_content_and_hardware_separate_final_cache_entries():
 def test_contract_override_and_counts_separate_cache_entries():
     s = shape(16384)
     owner = h.select_megamoe_config(s, numerical_contract='owner_bf16')
-    ordinary = h.select_megamoe_config(s)
+    ordinary = h.select_megamoe_config(s, numerical_contract='ordinary_topk')
     assert not ordinary.rank_local_combine
     o = h.MegaMoEHeuristicOverrides(k2_stages=2)
     assert h.select_megamoe_config(s, o, numerical_contract='owner_bf16').k2_stages == 2
