@@ -427,8 +427,9 @@ def legality_errors(shape, c):
         errors.append("K2 warp mode unsupported")
     if (c.k2_warps == 12 and c.k2_tile[0] == 64) and c.k2_tile[1] != 16:
         errors.append("dual group requires K2N16")
-    if c.k2_tail_reclaim and c.k2_warps != 12:
-        errors.append("tail catalog requires dual group")
+    # K2 tail reclaim (a drain K2 grid on the K1 partition after K1, sharing the K2 queue)
+    # runs with the 8-warp K2 as well as the N16 dual group: references pass on every rank
+    # for EP4/EP8/EP16 x DSv4.1/GLM5.3 (2026-11-26).
     if c.total_sms != shape.num_sms:
         errors.append("SM coverage mismatch")
     counts = (
@@ -976,7 +977,7 @@ def generic_decode_knobs(shape) -> Optional[dict]:
     if topology not in GENERIC_DECODE_TOPOLOGIES:
         return None
     signature = (shape.hidden, shape.intermediate, shape.num_topk, shape.num_total_experts)
-    if tuned_table.device_of(shape) == tuned_table.TABLE_DEVICE and tuned_table.has_table(signature, topology):
+    if tuned_table.has_table(signature, topology, tuned_table.device_of(shape)):
         return None
     knobs = dict(GENERIC_DECODE_KNOBS)
     if shape.tokens_per_rank > GENERIC_DECODE_K1_STAGES3_MIN_TOKENS:
@@ -1044,6 +1045,8 @@ def _with_tuned_table(shape, overrides, contract, *, generic_decode_preset=True)
     if not (set(table) - {"comm_backend"}):
         return overrides  # the default won at this anchor
     anchor = replace(shape, tokens_per_rank=int(entry["tokens"]))
+    tuned_table.with_ep_layout(anchor, num_hosts=getattr(shape, "ep_num_hosts", 0),
+                               p2p_domain_size=getattr(shape, "ep_p2p_domain_size", 0))
     try:
         measured = _select_with_profiles(
             anchor, MegaMoEHeuristicOverrides(**table), contract, None, None, None)[0]

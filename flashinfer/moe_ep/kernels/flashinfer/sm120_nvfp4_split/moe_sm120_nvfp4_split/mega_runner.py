@@ -4420,6 +4420,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         world_size = 1
         same_numa_remote_peers = 0
         cross_numa_remote_peers = 0
+        ep_num_hosts, ep_p2p_domain_size = 1, 1
     else:
         from moe_sm120_nvfp4_split.runtime.parallelism import (
             init_nccl_memory,
@@ -4436,6 +4437,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         topology = parallel_context.ep_transport_topology
         same_numa_remote_peers = topology.same_numa_peer_count
         cross_numa_remote_peers = topology.cross_numa_peer_count
+        # Real layout before any p2p_split folding: tuned tables are keyed by it.
+        ep_num_hosts = len({peer.host for peer in topology.peers})
+        ep_p2p_domain_size = same_numa_remote_peers + 1
         if args.comm_backend is None and cross_numa_remote_peers > 0:
             # No explicit backend: a cross-NUMA EP takes the backend of the
             # tuned table's nearest anchor, else the rule (p2p_split up to
@@ -4453,6 +4457,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 ep_same_numa_peer_count=same_numa_remote_peers,
                 ep_cross_numa_peer_count=cross_numa_remote_peers,
                 num_sms=_sms, sm_min_partition=_min_part, sm_partition_alignment=_align)
+            from moe_sm120_nvfp4_split.tuned_table import with_ep_layout as _with_layout
+            _with_layout(_probe, num_hosts=ep_num_hosts, p2p_domain_size=ep_p2p_domain_size)
             if preferred_ep8_backend(_probe) == "p2p_split":
                 args.comm_backend = "p2p_split"
         if args.comm_backend == "gin_hybrid":
@@ -4500,6 +4506,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         sm_min_partition=sm_min_partition,
         sm_partition_alignment=sm_partition_alignment,
     )
+    from moe_sm120_nvfp4_split.tuned_table import table_key as _table_key, with_ep_layout as _with_layout
+    _with_layout(heuristic_input, num_hosts=ep_num_hosts, p2p_domain_size=ep_p2p_domain_size)
+    if rank == 0:
+        # The (signature, topology, device) key of tuned_table.json this run
+        # looks up; tools/sm120_nvfp4_tuning/tune_table.py records it.
+        print(f"[tuned_table key] {json.dumps(_table_key(heuristic_input), sort_keys=True)}", flush=True)
     p2p_split = args.comm_backend == "p2p_split"
     heuristic_overrides = MegaMoEHeuristicOverrides(
         comm_backend=(None if p2p_split else args.comm_backend),

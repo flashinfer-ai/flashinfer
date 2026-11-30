@@ -14,8 +14,20 @@ Topologies (110-SM SM120, DP1/TP1, 8-SM partition granularity):
   is ``p2p_split`` (LSA + cross-NUMA shadow transport) or ``gin_hybrid``;
   its knobs are valid only for that backend.
 * ``ep16_2x2numa``: EP16 over two hosts of 2 x 4 GPUs (P2P only inside a
-  NUMA node, every other peer through GIN). Not tabulated yet; the backend
-  rule below applies.
+  NUMA node, every other peer through GIN).
+* ``ep<EP>_<H>h_d<D>``: any other layout, named by its structure: ``H`` hosts
+  and ``D`` GPUs per P2P domain (one host's NUMA node), e.g. ``ep32_4h_d4`` for
+  4 hosts x 8 GPUs on two NUMA nodes each. The three names above are these
+  structures' historical aliases (``(4, 1, 4)``, ``(8, 1, 4)``, ``(16, 2, 4)``).
+
+The structured names need the real layout, which callers attach with
+``with_ep_layout`` (the runner does; the public API takes ``ep_num_hosts`` and
+``ep_p2p_domain_size``). Without it the historical peer-count rules apply.
+
+A table may carry ``device`` = [num_sms, Green Context min partition,
+alignment]; tables without it were measured on 110-SM RTX PRO 5000 GPUs. A
+lookup only uses tables of the running device, so tables tuned on one SM120
+SKU never apply to another.
 
 Knobs are the runner flags the tuner measured on top of the built-in
 selection. The heuristic applies them as overrides (explicit caller overrides
@@ -28,6 +40,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Optional, Tuple
@@ -37,7 +50,9 @@ _PATH = Path(__file__).with_name("tuned_table.json")
 
 @lru_cache(maxsize=1)
 def _load() -> dict:
-    if not _PATH.exists():
+    # MEGAMOE_TUNED_TABLE=0 ignores the table (the tuner measures every trial
+    # relative to the rule-based selection this way).
+    if not _PATH.exists() or os.environ.get("MEGAMOE_TUNED_TABLE", "1") == "0":
         return dict(schema=1, tables=[])
     data = json.loads(_PATH.read_text())
     if data.get("schema") != 1:
@@ -48,9 +63,11 @@ def _load() -> dict:
 # (EP size, same-domain peers, network peers) of the real NUMA-split layouts.
 _SPLIT_LAYOUTS = {8: ("ep8_2numa", 3, 4), 16: ("ep16_2x2numa", 3, 12)}
 
+# Historical names of (EP size, hosts, GPUs per P2P domain).
+LEGACY_TOPOLOGIES = {(4, 1, 4): "ep4_1numa", (8, 1, 4): "ep8_2numa", (16, 2, 4): "ep16_2x2numa"}
 
-# The tables were measured on 110-SM RTX PRO 5000 GPUs (8-SM Green Context
-# partition granularity); other devices use the rules only.
+# Device of tables without a ``device`` field: 110-SM RTX PRO 5000 GPUs with
+# 8-SM Green Context partition granularity.
 TABLE_DEVICE = (110, 8, 8)
 
 
@@ -58,10 +75,34 @@ def device_of(shape) -> Tuple[int, int, int]:
     return (shape.num_sms, shape.sm_min_partition, shape.sm_partition_alignment)
 
 
+def table_device(table: dict) -> Tuple[int, int, int]:
+    return tuple(table.get("device") or TABLE_DEVICE)
+
+
+def ep_layout_name(ep: int, num_hosts: int, p2p_domain_size: int) -> str:
+    """Topology key of an EP world of ``num_hosts`` hosts with
+    ``p2p_domain_size`` GPUs per P2P domain."""
+    return LEGACY_TOPOLOGIES.get((ep, num_hosts, p2p_domain_size)) or f"ep{ep}_{num_hosts}h_d{p2p_domain_size}"
+
+
+def with_ep_layout(shape, *, num_hosts: int, p2p_domain_size: int):
+    """Attach the real EP layout (before any p2p_split folding of the peer
+    counts) to a heuristic input. These are plain attributes, not dataclass
+    fields, so qualified policy records keyed by ``asdict(shape)`` still match."""
+    if num_hosts > 0 and p2p_domain_size > 0:
+        object.__setattr__(shape, "ep_num_hosts", int(num_hosts))
+        object.__setattr__(shape, "ep_p2p_domain_size", int(p2p_domain_size))
+    return shape
+
+
+def _real_layout(shape):
+    hosts = getattr(shape, "ep_num_hosts", 0)
+    domain = getattr(shape, "ep_p2p_domain_size", 0)
+    return (hosts, domain) if hosts > 0 and domain > 0 else None
+
+
 def topology_of(shape) -> Optional[str]:
     """Topology key of a heuristic input, or None if no table can apply."""
-    if device_of(shape) != TABLE_DEVICE:
-        return None
     return layout_of(shape)
 
 
@@ -71,6 +112,9 @@ def layout_of(shape) -> Optional[str]:
         return None
     ep, same, cross = (shape.expert_parallel_size, shape.ep_same_numa_peer_count,
                        shape.ep_cross_numa_peer_count)
+    real = _real_layout(shape)
+    if real is not None:
+        return ep_layout_name(ep, *real)
     if ep == 4 and (same, cross) == (3, 0) and not getattr(shape, "ep_numa_split", False):
         return "ep4_1numa"
     if ep in _SPLIT_LAYOUTS:
@@ -88,12 +132,17 @@ def layout_of(shape) -> Optional[str]:
 def _folded(shape) -> bool:
     ep = shape.expert_parallel_size
     folded = (shape.ep_same_numa_peer_count, shape.ep_cross_numa_peer_count) == (ep - 1, 0)
+    real = _real_layout(shape)
+    if real is not None:
+        return folded and real[1] < ep
     return getattr(shape, "ep_numa_split", folded)
 
 
-def nearest_entry(signature: Tuple[int, int, int, int], topology: str, tokens: int) -> Optional[dict]:
+def nearest_entry(signature: Tuple[int, int, int, int], topology: str, tokens: int,
+                  device: Tuple[int, int, int] = TABLE_DEVICE) -> Optional[dict]:
     for table in _load().get("tables", []):
-        if tuple(table["signature"]) == tuple(signature) and table["topology"] == topology:
+        if (tuple(table["signature"]) == tuple(signature) and table["topology"] == topology
+                and table_device(table) == tuple(device)):
             entries = table["entries"]
             if not entries:
                 return None
@@ -101,9 +150,16 @@ def nearest_entry(signature: Tuple[int, int, int, int], topology: str, tokens: i
     return None
 
 
-def has_table(signature: Tuple[int, int, int, int], topology: str) -> bool:
-    """Whether (signature, topology) has a table with anchors."""
-    return nearest_entry(signature, topology, 1) is not None
+def has_table(signature: Tuple[int, int, int, int], topology: str,
+              device: Tuple[int, int, int] = TABLE_DEVICE) -> bool:
+    """Whether (signature, topology, device) has a table with anchors."""
+    return nearest_entry(signature, topology, 1, device) is not None
+
+
+def table_key(shape) -> dict:
+    """The (signature, topology, device) a lookup for this shape uses."""
+    return dict(signature=[shape.hidden, shape.intermediate, shape.num_topk, shape.num_total_experts],
+                topology=layout_of(shape), device=list(device_of(shape)))
 
 
 def lookup(shape) -> Optional[dict]:
@@ -112,10 +168,12 @@ def lookup(shape) -> Optional[dict]:
     if topology is None or shape.tokens_per_rank <= 0:
         return None
     signature = (shape.hidden, shape.intermediate, shape.num_topk, shape.num_total_experts)
-    entry = nearest_entry(signature, topology, shape.tokens_per_rank)
+    entry = nearest_entry(signature, topology, shape.tokens_per_rank, device_of(shape))
     if entry is None:
         return None
-    if topology != "ep4_1numa":
+    real = _real_layout(shape)
+    cross_domain = real[1] < shape.expert_parallel_size if real is not None else topology != "ep4_1numa"
+    if cross_domain:
         want = "p2p_split" if _folded(shape) else "gin_hybrid"
         if entry["knobs"].get("backend", "gin_hybrid") != want:
             return None  # knobs were tuned for the other backend
@@ -165,20 +223,18 @@ def rule_backend(shape) -> Optional[str]:
 
 
 def preferred_ep8_backend(shape) -> Optional[str]:
-    """``p2p_split`` / ``gin_hybrid`` for a real NUMA-split EP shape (EP8 on
-    2 x 4 GPUs or EP16 on two such hosts, network peers not yet folded) on any
-    device: the nearest 110-SM table anchor's
-    backend (a ``gin_hybrid`` anchor reads ``p2p_split`` where the hybrid
-    cannot run), else ``rule_backend``. None when the shape is not a
-    cross-NUMA world or no backend can serve it."""
+    """``p2p_split`` / ``gin_hybrid`` for an EP shape with peers outside its
+    P2P domain (network peers not yet folded), on any device: the nearest
+    anchor's backend of this device's table (a ``gin_hybrid`` anchor reads
+    ``p2p_split`` where the hybrid cannot run), else ``rule_backend``. None when
+    the shape has no cross-domain peers or no backend can serve it. Validated
+    layouts: EP8 2 x 4 and EP16 2 x (2 x 4); others use the same rule."""
     if shape.ep_cross_numa_peer_count <= 0 or _folded(shape):
         return None
-    if layout_of(shape) not in ("ep8_2numa", "ep16_2x2numa"):
-        return None  # only the validated NUMA-split layouts
     topology = topology_of(shape)
     if topology is not None:
         signature = (shape.hidden, shape.intermediate, shape.num_topk, shape.num_total_experts)
-        entry = nearest_entry(signature, topology, shape.tokens_per_rank)
+        entry = nearest_entry(signature, topology, shape.tokens_per_rank, device_of(shape))
         if entry is not None:
             backend = entry["knobs"].get("backend", "gin_hybrid")
             if backend == "gin_hybrid" and not hybrid_available(shape):
@@ -233,5 +289,6 @@ def utility_for(shape, generic_decode_preset: bool = True, config=None) -> Optio
     return knobs["fc1_utility_postprocess"] == "on"
 
 
-__all__ = ["SPLIT_RULE_MAX_TOKENS", "TABLE_DEVICE", "device_of", "hybrid_available", "layout_of", "lookup",
-           "nearest_entry", "overrides_for", "preferred_ep8_backend", "rule_backend", "topology_of", "utility_for"]
+__all__ = ["LEGACY_TOPOLOGIES", "SPLIT_RULE_MAX_TOKENS", "TABLE_DEVICE", "device_of", "ep_layout_name",
+           "hybrid_available", "layout_of", "lookup", "nearest_entry", "overrides_for", "preferred_ep8_backend",
+           "rule_backend", "table_device", "table_key", "topology_of", "utility_for", "with_ep_layout"]

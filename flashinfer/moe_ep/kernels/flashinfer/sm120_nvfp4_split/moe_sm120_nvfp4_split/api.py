@@ -286,12 +286,19 @@ def select_compile_spec(
     build: Optional[SplitKernelBuildOptions] = None,
     transport_overlay=None,
     generic_decode_preset: bool = True,
+    ep_num_hosts: int = 0,
+    ep_p2p_domain_size: int = 0,
 ) -> MegaMoECompileSpec:
     """Resolve and reuse an immutable compile spec (bounded process-local cache).
 
     The key includes the EP rank, build/JIT options, numerical contract, already
     host route counts and the content-identified offline tuning profile. No GPU
     objects, tensor pointers or CUDA contexts are retained by this cache.
+
+    ``ep_num_hosts`` / ``ep_p2p_domain_size`` (hosts in the EP world, GPUs per
+    P2P domain before any p2p_split folding; 0 = unknown) select the tuned
+    tables of the real layout (``tuned_table.layout_of``); unknown keeps the
+    historical peer-count rules.
     """
 
     problem.validate()
@@ -310,6 +317,9 @@ def select_compile_spec(
         sm_min_partition=sm_min_partition,
         sm_partition_alignment=sm_partition_alignment,
     )
+    from .tuned_table import with_ep_layout
+
+    with_ep_layout(heuristic_input, num_hosts=ep_num_hosts, p2p_domain_size=ep_p2p_domain_size)
     # Nondefault launch/JIT plumbing changes actual CTA/supply/resource features.
     # Preserve it explicitly via compatibility fallback until separately calibrated.
     selected = (

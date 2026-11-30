@@ -2,7 +2,7 @@
 
 The raw source under `moe_sm120_nvfp4_split/` comes from `bangyus/cutedsl_megamoe`, branch
 `hanyueh/sm120-nvfp4-split`, commit
-`db07ca3` (on top of `b2fd4cac1d28d6a9be0cdfaf303ccd072ce21f54`). The FlashInfer
+`9ea1198` (on top of `b2fd4cac1d28d6a9be0cdfaf303ccd072ce21f54`). The FlashInfer
 delivery uses ABI `2814542011118` (standalone source ABI `281454205`).
 This revision includes continuous decode policies, M128 workers, utility
 defaults, DATA TMA eviction hints and the NCCL memory/transport runtime.
@@ -213,3 +213,17 @@ decode anchors were slower on power-law routes (the retune scored balanced
 routes only) and are back at their `29f8a02` values: DSv4.1 EP8 T64 (K1 N64),
 DSv4.1 EP16 T32 (K1 N32) and GLM5.3 EP16 T256 (K1 3 stages). Kernel sources and
 the cache ABI are unchanged.
+
+Drop `9ea1198` keys the tuned tables by the real EP layout and the device
+(`ep<EP>_<H>h_d<D>`, H hosts and D GPUs per P2P domain; the three historical
+names stay; tables may carry `device` = [SMs, min partition, alignment]), allows
+K2 tail reclaim with the 8-warp K2 (the drain grid is generic), and updates
+anchors tuned on balanced and power-law routes (DSv4.1 EP16 T32/T256, GLM5.3
+EP16 T16/T32/T256; the DSv4.1 EP4 T2048 anchor keeps the default).
+`MEGAMOE_TUNED_TABLE=0` ignores the table. FlashInfer passes the real layout
+(hosts and same-domain GPUs of the unfolded transport topology) to
+`select_compile_spec` and to the p2p_split bucket plan; FlashInfer already
+installs the p2p_split hooks on the K2 drain kernel and launches it with one
+CTA per K1 SM for the 8-warp K2. Kernel sources and the cache ABI are unchanged.
+`test_tuned_table_layout.py` skips its tuner/merge tests here because the
+standalone `tools/sm120_nvfp4_tuning` scripts are not vendored.

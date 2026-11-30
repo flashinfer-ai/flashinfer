@@ -32,6 +32,17 @@ _WARNED_DECODE_CAPACITY_FALLBACKS: set[int] = set()
 P2P_SPLIT_MAX_TOKENS_ENV = "FLASHINFER_MEGAMOE_P2P_SPLIT_MAX_TOKENS"
 
 
+def ep_layout(topology) -> tuple[int, int]:
+    """(hosts, GPUs per P2P domain) of the real EP world, before any p2p_split
+    folding of the peer counts; (0, 0) when unknown (the tuned table then
+    applies its historical peer-count rules)."""
+    peers = getattr(topology, "peers", None) or ()
+    hosts = {getattr(peer, "host", "") for peer in peers}
+    if not peers or "" in hosts:
+        return 0, 0
+    return len(hosts), int(topology.same_numa_peer_count) + 1
+
+
 def plan_p2p_split_buckets(config, topology, buckets) -> set[int]:
     """Compile buckets that run p2p_split on an EP spanning NUMA nodes.
 
@@ -54,7 +65,10 @@ def plan_p2p_split_buckets(config, topology, buckets) -> set[int]:
     from moe_sm120_nvfp4_split.tuned_table import (
         SPLIT_MAX_EXPERTS_PER_RANK,
         preferred_ep8_backend,
+        with_ep_layout,
     )
+
+    num_hosts, domain_size = ep_layout(topology)
 
     if config.local_experts > SPLIT_MAX_EXPERTS_PER_RANK:
         return set()
@@ -88,6 +102,7 @@ def plan_p2p_split_buckets(config, topology, buckets) -> set[int]:
             sm_min_partition=minimum,
             sm_partition_alignment=alignment,
         )
+        with_ep_layout(shape, num_hosts=num_hosts, p2p_domain_size=domain_size)
         if preferred_ep8_backend(shape) == "p2p_split":
             chosen.add(bucket)
     return chosen
@@ -463,6 +478,7 @@ class MegaMoESm120Nvfp4Frontend:
             overrides = dataclasses.replace(overrides, comm_backend="gin_hybrid")
         same_numa = self.workspace._topology.same_numa_peer_count
         cross_numa = self.workspace._topology.cross_numa_peer_count
+        num_hosts, domain_size = ep_layout(self.workspace._topology)
         if p2p_split:
             # Same folded view as the native runner: one P2P group.
             same_numa, cross_numa = same_numa + cross_numa, 0
@@ -470,6 +486,8 @@ class MegaMoESm120Nvfp4Frontend:
             problem=problem,
             ep_same_numa_peer_count=same_numa,
             ep_cross_numa_peer_count=cross_numa,
+            ep_num_hosts=num_hosts,
+            ep_p2p_domain_size=domain_size,
             num_sms=num_sms,
             sm_min_partition=minimum,
             sm_partition_alignment=alignment,
