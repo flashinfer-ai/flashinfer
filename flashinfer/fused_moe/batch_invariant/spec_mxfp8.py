@@ -30,6 +30,11 @@ from ...gemm.batch_invariant.spec import spec_fingerprint as gemm_fingerprint
 from .mterm import Term, TermAlgebra, fingerprint
 from .spec import SOFTMAX_RENORM, MoESpec, RoutingMethod
 
+#: The parts the MXFP8 MoE classes run on (the runner's device rule; no kernel module behind this constant).
+MOE_MXFP8_ARCHS = ((10, 0), (10, 3), (10, 7))
+#: The weight view's pair tag of the MXFP8 x MXFP8 pair.
+VIEW_PAIR = "mxfp8"
+
 CLASS = "moe.mxfp8"
 #: The instruction classes of the dense MXFP8 GEMM (`flashinfer.gemm.batch_invariant.schedule.mx_class_for`).
 MX_CLASSES = ("mxfp8", "mxfp8_k64")

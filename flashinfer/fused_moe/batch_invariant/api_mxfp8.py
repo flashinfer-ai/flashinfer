@@ -65,7 +65,7 @@ from .blocks.epilogue_mx import MxChain
 from .blocks.scheduler import MAX_E
 from .blocks.swap import PLAN_MAX_E, PLAN_MAX_SLOTS
 from .spec_mxfp4w8a import MX_CLASSES as MX_MIXED_CLASSES
-from .spec_mxfp8 import BLOCK, CLASS, MX_CLASSES
+from .spec_mxfp8 import BLOCK, CLASS, MOE_MXFP8_ARCHS, MX_CLASSES, VIEW_PAIR
 
 #: The padded group alignment (rows): one 128x4 scale-factor atom.
 GROUP_ALIGN = 128
@@ -95,7 +95,6 @@ def _is_mixed(in_fmt: str) -> bool:
 
 
 #: The compute capabilities the classes are stated for (the dense MXFP8 GEMM class's parts).
-MOE_MXFP8_ARCHS: Tuple[Tuple[int, int], ...] = ((10, 0), (10, 3), (10, 7))
 
 
 def sf_numel(rows: int, K: int) -> int:
@@ -107,7 +106,9 @@ def padded_sf_cols(K: int) -> int:
     return _padded_sf_cols(K, BLOCK, "128x4")
 
 
-def check_shape_mxfp8(H: int, I: int, E: int, k: Optional[int] = None) -> None:
+def check_shape_mxfp8(
+    H: int, I: int, E: int, k: Optional[int] = None, gated: bool = True
+) -> None:
     """The complete acceptance rule of the class on ``(H, I, E, k)``; anything else raises
     :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`. Everything else about a shape (the padded group
     layout, the tile scheduler, the records, the per-expert tensor maps) is a placement.
@@ -117,8 +118,9 @@ def check_shape_mxfp8(H: int, I: int, E: int, k: Optional[int] = None) -> None:
       ``I % 8``, implied);
     * ``1 <= E <= MAX_E`` (the routing kernel's buckets, the group tables), ``1 <= k <= min(E, MAX_TOP_K)`` (the shared
       bounds of the MoE classes);
-    * ``chunks_for(2I, H) == chunks_for(H, I) == 1`` for the MX class: the grouped classes take unsplit expert weight shapes
-      (the dense class K-splits a weight only when ``K`` is very large against ``N``)."""
+    * ``chunks_for(N1, H) == chunks_for(H, I) == 1`` for the MX class, ``N1`` GEMM1's width (``2I`` gated, ``I`` ungated):
+      the grouped classes take unsplit expert weight shapes (the dense class K-splits a weight only when ``K`` is very
+      large against ``N``)."""
     if H <= 0 or I <= 0 or H % BLOCK or I % BLOCK:
         raise unsupported(
             CLASS,
@@ -131,10 +133,11 @@ def check_shape_mxfp8(H: int, I: int, E: int, k: Optional[int] = None) -> None:
         raise unsupported(
             CLASS, f"top_k {k}", f"1 <= top_k <= min(num_experts, {S.MAX_TOP_K})"
         )
-    if chunks_for(2 * I, H, "mxfp8") != 1 or chunks_for(H, I, "mxfp8") != 1:
+    n1 = 2 * I if gated else I
+    if chunks_for(n1, H, "mxfp8") != 1 or chunks_for(H, I, "mxfp8") != 1:
         raise unsupported(
             CLASS,
-            f"expert weights (2I = {2 * I}, H = {H}) / (H = {H}, I = {I})",
+            f"expert weights (N1 = {n1}, H = {H}) / (H = {H}, I = {I})",
             "weight shapes the dense MXFP8 class folds in one chunk (the grouped class takes unsplit weights)",
         )
 
@@ -166,6 +169,13 @@ def quantize_activations_mxfp8(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Ten
         raise TypeError("quantize_activations_mxfp8 takes a bf16 [T, H]")
     if x.shape[1] % BLOCK:
         raise unsupported(CLASS, f"hidden_size {x.shape[1]}", f"a multiple of {BLOCK}")
+    if (
+        x.shape[0] == 0
+    ):  # the empty pack: no rows to quantize (the layer's empty forward)
+        return (
+            torch.empty((0, x.shape[1]), dtype=torch.float8_e4m3fn, device=x.device),
+            torch.empty((0, x.shape[1] // BLOCK), dtype=torch.uint8, device=x.device),
+        )
     return quantize_mxfp8_rows(x.contiguous(), swizzled=False)
 
 
@@ -232,7 +242,6 @@ def check_activation_pack(
 # ----------------------------------------------------------------------------- weights
 
 #: The weight view's pair tag (``quant``): the fp8-block backend's views share one key, so a view names its pair.
-VIEW_PAIR = "mxfp8"
 
 
 @dataclass
@@ -296,7 +305,7 @@ class MoEWeightsMXFP8:
             raise ValueError(
                 f"fc2 {tuple(fc2.shape)} does not match fc1 {tuple(fc1.shape)} (gated={gated})"
             )
-        check_shape_mxfp8(H, I, E)
+        check_shape_mxfp8(H, I, E, gated=gated)
         dev = fc1.device if device is None else torch.device(device)
         if dev.type != "cuda":
             raise unsupported(
@@ -529,6 +538,11 @@ def grouped_gemm_mxfp8(
             raise ValueError(
                 f"{name}: the dense packing's scale rows must cover the padded positions of the live rows "
                 f"(at least padded_rows_bound({n_live}, 1, {E}) = {padded_rows_bound(n_live, 1, E)} rows)"
+            )
+        if n_live is not None and Tk < n_live + DENSE_TAIL:
+            raise ValueError(
+                f"{name}: the dense packing's rows must cover the live rows and the tail the last tiles' boxes read "
+                f"(at least n_live + DENSE_TAIL = {n_live + DENSE_TAIL} rows, got {Tk})"
             )
     else:
         if sf_rows is not None and sf_rows != Tk:
@@ -980,7 +994,7 @@ def fused_moe_mxfp8(
             )
         gather = decode = False
     else:
-        check_shape_mxfp8(H, I, E, k)
+        check_shape_mxfp8(H, I, E, k, gated=w.gated)
         in_fmt = in_fmt or mx_class_of(dev)
         if _is_mixed(in_fmt):
             raise ValueError(f"{name}: {in_fmt!r} is a mixed instruction class")

@@ -601,7 +601,7 @@ def _moe_mxfp8_fingerprint(
         n_group,
         topk_group,
     )
-    check_shape_mxfp8(H, I, num_experts, top_k)
+    check_shape_mxfp8(H, I, num_experts, top_k, gated=gated)
     fmt = mx_class_for("mxfp8", _mx_family(arch, "fused_moe_mxfp8"))
     return spec_fingerprint_mxfp8(
         H, I, top_k, num_experts, rm, name, params, gated, fmt

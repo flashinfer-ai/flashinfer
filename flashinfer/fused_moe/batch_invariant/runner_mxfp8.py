@@ -28,9 +28,8 @@ import torch
 
 from ...batch_invariant.support import unsupported
 from ..api import MoEActivationPack, MoEWeightPack
-from .api_mxfp8 import MOE_MXFP8_ARCHS, VIEW_PAIR
 from .runner_fp8_block import PAIR_MXFP8, BatchInvariantFp8BlockRunner
-from .spec_mxfp8 import BLOCK, CLASS
+from .spec_mxfp8 import BLOCK, CLASS, MOE_MXFP8_ARCHS, VIEW_PAIR
 
 
 class BatchInvariantMxfp8Runner(BatchInvariantFp8BlockRunner):
@@ -134,7 +133,11 @@ class BatchInvariantMxfp8Runner(BatchInvariantFp8BlockRunner):
             )
         cfg = self.config
         check_shape_mxfp8(
-            H, cfg.experts.intermediate_size, cfg.routing.num_experts, cfg.routing.top_k
+            H,
+            cfg.experts.intermediate_size,
+            cfg.routing.num_experts,
+            cfg.routing.top_k,
+            gated=self._activation().gated,
         )
         return [x, sf]
 

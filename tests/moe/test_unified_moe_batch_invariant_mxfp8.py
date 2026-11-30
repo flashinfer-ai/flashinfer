@@ -385,6 +385,11 @@ def test_shape_rules_and_padded_bound():
         (2560, 640, 1024, 16),
     ):
         check_shape_mxfp8(H, I, E, k)
+    # GEMM1's width is the chain's: an ungated chain's N1 is I, and the dense class splits (N = 64, K = 2048) where it
+    # folds (N = 128, K = 2048) in one chunk
+    check_shape_mxfp8(2048, 64, 128, 8)
+    with pytest.raises(BatchInvariantUnsupportedError, match="one chunk"):
+        check_shape_mxfp8(2048, 64, 128, 8, gated=False)
     for args in (
         (2048 + 16, 768, 128),
         (2048, 768 + 8, 128),
@@ -2968,6 +2973,12 @@ def test_fingerprint_refuses_the_shapes_the_layer_refuses():
     from flashinfer.fused_moe.batch_invariant.api_mxfp8 import check_shape_mxfp8
 
     op = "fused_moe_mxfp8"
+    # the ungated chain's GEMM1 width: the receipt follows the layer's refusal of (H = 2048, I = 64) under ReLU2 alone
+    assert bi.fingerprint(op, H=2048, I=64, top_k=1, num_experts=4, arch="sm_107")
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="one chunk"):
+        bi.fingerprint(
+            op, H=2048, I=64, top_k=1, num_experts=4, act="relu2", arch="sm_107"
+        )
     for H, I, k, E in ((65536, 32, 1, 1), (8192, 64, 1, 4)):
         with pytest.raises(bi.BatchInvariantUnsupportedError, match="one chunk"):
             check_shape_mxfp8(H, I, E, k)
@@ -3420,8 +3431,8 @@ def test_grouped_gemm_refuses_scale_rows_below_the_padded_bound_before_any_launc
     reads the token rows' scales there, so the scale rows must cover the padded positions of the live rows (the host bound
     ``padded_rows_bound(n_live, 1, E)``), not the rows alone: the box form with ``n_live``, and the gather record (which
     takes ``n_live`` and whose ``src`` and output cover the slots) and the decode form (its output covers the slots) are
-    refused on the host with the bound named, before any record or kernel is consulted. Device-free: CPU tensors, the
-    instruction class given."""
+    refused on the host with the bound named, before any record or kernel is consulted; the dense packing's codes buffer
+    covers the live rows and the tail the last tiles' boxes read. Device-free: CPU tensors, the instruction class given."""
     from flashinfer.fused_moe.batch_invariant.api_mxfp8 import (
         DENSE_TAIL,
         MoEWeightsMXFP8,
@@ -3450,6 +3461,14 @@ def test_grouped_gemm_refuses_scale_rows_below_the_padded_bound_before_any_launc
             grouped_gemm_mxfp8(
                 a, sf, w, w_sf, cnt, cfg, W.chain1_quant, "mxfp8_k64",
                 dense_a=True, sf_rows=short, n_live=n_live,
+            )  # fmt: skip
+    # the rows themselves: the dense packing's codes cover the live rows and the tail the last tiles' boxes read
+    for cfg in (box, dense):
+        sf = torch.zeros(sf_numel(bound, K), dtype=torch.uint8)
+        with pytest.raises(ValueError, match="the tail"):
+            grouped_gemm_mxfp8(
+                a[: rows - 128], sf, w, w_sf, cnt, cfg, W.chain1_quant, "mxfp8_k64",
+                dense_a=True, sf_rows=bound, n_live=n_live,
             )  # fmt: skip
     gather = dataclasses.replace(box, gather_a=True)
     x = torch.zeros(4, K, dtype=torch.float8_e4m3fn)
@@ -3926,3 +3945,65 @@ def test_tuned_tactic_captured_in_a_graph_replays_while_the_other_packing_runs_e
         assert torch.equal(bits(out), ref)
         assert torch.equal(bits(layer(other, W)), ref_other)
     assert torch.equal(bits(layer(act, W)), ref)
+
+
+def test_prepare_activations_of_no_tokens_is_the_empty_pack():
+    """``prepare_activations`` on ``[0, H]`` rows gives the empty canonical pack (e4m3 ``[0, H]``, UE8M0 ``[0, H / 32]``) on the
+    rows' device without a kernel, as the fp4 pairs' preparation does; the hidden-size rule still applies."""
+    x0 = torch.empty(0, 256, dtype=torch.bfloat16)
+    xq, sf = BatchInvariantFp8BlockConfig.prepare_activations(x0, quant=_QUANT)
+    assert tuple(xq.shape) == (0, 256) and xq.dtype == torch.float8_e4m3fn
+    assert tuple(sf.shape) == (0, 256 // BLOCK) and sf.dtype == torch.uint8
+    assert xq.device == x0.device and sf.device == x0.device
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="multiple of"):
+        BatchInvariantFp8BlockConfig.prepare_activations(
+            torch.empty(0, 40, dtype=torch.bfloat16), quant=_QUANT
+        )
+
+
+def test_a_missing_cute_dsl_is_refused_as_no_eligible_backend():
+    """Without the CuTe DSL the backend is one more ineligible candidate, never an import error: the runner modules import no
+    kernel module, so with the DSL's import blocked in a fresh interpreter the layer on a CUDA device raises
+    ``NoEligibleBackend`` naming the missing package, and without a device the runner's own support check raises the mode's
+    error (the device rule, ahead of the package rule)."""
+    import subprocess
+    import sys
+
+    code = """
+import sys
+sys.modules["cutlass"] = None  # `import cutlass` raises ImportError from here on
+import torch
+from flashinfer.batch_invariant import BatchInvariantUnsupportedError
+from flashinfer.fused_moe import (
+    BackendOptions, BatchInvariantFp8BlockConfig, ExpertConfig, MoEConfig, MoELayer, QuantConfig, QuantFormat,
+    RoutingConfig,
+)
+from flashinfer.fused_moe.batch_invariant.runner_fp8_block import BatchInvariantFp8BlockRunner
+from flashinfer.fused_moe.layer import NoEligibleBackend
+cfg = MoEConfig(
+    routing=RoutingConfig(num_experts=8, top_k=2),
+    quant=QuantConfig(weight=QuantFormat.MXFP8, activation=QuantFormat.MXFP8),
+    experts=ExpertConfig(intermediate_size=64),
+    backend=BackendOptions((BatchInvariantFp8BlockConfig(),)),
+)
+try:
+    if torch.cuda.is_available():
+        MoELayer(cfg, device=torch.device("cuda", 0))
+    else:
+        BatchInvariantFp8BlockRunner.implementation(cfg.quant.pair)(cfg, torch.device("cpu")).check_support()
+except NoEligibleBackend as e:
+    print("NoEligibleBackend:", "CuTe DSL" in str(e)); sys.exit(0)
+except BatchInvariantUnsupportedError as e:
+    print("BatchInvariantUnsupportedError:", "CUDA device" in str(e)); sys.exit(0)
+except BaseException as e:
+    print(type(e).__name__ + ":", str(e)[:300].replace("\\n", " ")); sys.exit(1)
+print("accepted"); sys.exit(2)
+"""
+    r = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=600
+    )
+    assert r.returncode == 0, (r.stdout[-600:], r.stderr[-1500:])
+    assert r.stdout.strip() in (
+        "NoEligibleBackend: True",
+        "BatchInvariantUnsupportedError: True",
+    ), r.stdout

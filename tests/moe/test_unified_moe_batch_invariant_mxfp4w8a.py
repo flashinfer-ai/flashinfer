@@ -2627,3 +2627,13 @@ def test_tactic_of_the_other_packing_replays_with_the_bits():
                 c1.describe(),
                 c2.describe(),
             )
+
+
+def test_prepare_activations_of_no_tokens_is_the_empty_pack():
+    """The mixed pair's ``prepare_activations`` on ``[0, H]`` rows gives the empty canonical MXFP8 pack (e4m3 ``[0, H]``, UE8M0
+    ``[0, H / 32]``) on the rows' device without a kernel, as the fp4 pairs' preparation does."""
+    x0 = torch.empty(0, 256, dtype=torch.bfloat16)
+    xq, sf = BatchInvariantFp4Config.prepare_activations(x0, quant=_QUANT)
+    assert tuple(xq.shape) == (0, 256) and xq.dtype == torch.float8_e4m3fn
+    assert tuple(sf.shape) == (0, 256 // BLOCK) and sf.dtype == torch.uint8
+    assert xq.device == x0.device and sf.device == x0.device
