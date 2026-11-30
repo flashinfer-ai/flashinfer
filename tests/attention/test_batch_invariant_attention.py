@@ -1867,7 +1867,7 @@ def _both(res):
 @pytest.mark.parametrize("D", [64, 128, 256])
 @pytest.mark.parametrize("Hq,Hkv", [(32, 8), (8, 8)])
 def test_lse_matches_reference(D, Hq, Hkv):
-    pr = Problem([300, 1000, 64], [700, 2500, 3000], Hq, Hkv, D, 16, seed=1)
+    pr = Problem([300, 1000, 64], klens(D, [700, 2500, 3000]), Hq, Hkv, D, 16, seed=1)
     _, ref = reference(pr, return_lse=True)
     tol = 1e-3 * max(1.0, ref.abs().max().item())
     _, ln = run_paged_prefill(pr, run_kw=dict(LSE, lse_base="ln"))
@@ -1884,7 +1884,9 @@ def test_lse_matches_reference(D, Hq, Hkv):
 def test_lse_request_leaves_output_bits(D, kind):
     """The LSE reads the ``(m, l)`` that normalise the output: the output bits are the same without it, with it in base 2
     and (prefill) in base e."""
-    pr = Problem([1] * 6, [1024, 4096, 33, 700, 2500, 1], 32, 8, D, 16, seed=40)
+    pr = Problem(
+        [1] * 6, klens(D, [1024, 4096, 33, 700, 2500, 1]), 32, 8, D, 16, seed=40
+    )
     w, args, _, _ = _wrapper_case(kind, pr)
     plain = bits(w.run(*args)).clone()
     out, lse = w.run(*args, return_lse=True)
@@ -1895,7 +1897,7 @@ def test_lse_request_leaves_output_bits(D, kind):
         out_e, _ = w.run(*args, return_lse=True, lse_base="ln")
         assert torch.equal(bits(out_e), plain)
     # prefill-shaped units (fused multi-chunk, the paired placement at D = 64)
-    big = Problem([2048, 300, 1], [4096, 700, 3000], 32, 8, D, 16, seed=41)
+    big = Problem([2048, 300, 1], klens(D, [4096, 700, 3000]), 32, 8, D, 16, seed=41)
     plain = bits(run_paged_prefill(big))
     for base in ("log2", "ln"):
         out, _ = run_paged_prefill(big, run_kw=dict(LSE, lse_base=base))
@@ -1908,7 +1910,9 @@ def test_lse_request_leaves_output_bits(D, kind):
 def test_lse_prefill_equals_decode_equals_ragged(D, layout):
     """R4 for the LSE: a token's LSE is the same bits as a paged prefill row, a ragged prefill row, a decode step and a row of
     a multi-token decode."""
-    pr = Problem([256, 4, 1024, 33], [1500, 2500, 1024, 4096], 32, 8, D, 16, seed=2)
+    pr = Problem(
+        [256, 4, 1024, 33], klens(D, [1500, 2500, 1024, 4096]), 32, 8, D, 16, seed=2
+    )
     out, lse = _both(run_paged_prefill(pr, layout, run_kw=LSE))
     out_r, lse_r = _both(run_ragged_prefill(pr, layout, run_kw=LSE))
     assert torch.equal(out, out_r) and torch.equal(lse, lse_r)
@@ -1949,7 +1953,7 @@ def test_lse_prefill_equals_decode_equals_ragged(D, layout):
 @pytest.mark.parametrize("D", [64, 128, 256])
 def test_lse_batch_permutation_and_subbatch_invariance(D):
     """R2 for the LSE: a request's LSE bits do not depend on its neighbours, its position in the batch or the batch size."""
-    q_lens, kv_lens = [300, 1000, 64, 2048, 1], [700, 2500, 3000, 2048, 5000]
+    q_lens, kv_lens = [300, 1000, 64, 2048, 1], klens(D, [700, 2500, 3000, 2048, 5000])
     pr = Problem(q_lens, kv_lens, 32, 8, D, 16, seed=5)
     out, full = _both(run_paged_prefill(pr, run_kw=LSE))
     rows = [
@@ -1986,7 +1990,7 @@ def test_lse_batch_permutation_and_subbatch_invariance(D):
 @pytest.mark.parametrize("D", [64, 128, 256])
 def test_lse_decode_batch_invariance(D):
     """R2 for decode: a request's LSE in a batch of one (a fresh page table) and in a batch of eight is the same bits."""
-    kv = [1024, 4096, 33, 700, 2500, 8192, 1, 1500]
+    kv = klens(D, [1024, 4096, 33, 700, 2500, 8192, 1, 1500])
     pr = Problem([1] * 8, kv, 32, 8, D, 16, seed=6)
     (_, lse8), _ = run_decode(pr, run_kw=LSE)
     for i in (0, 1, 5, 6):
@@ -2008,8 +2012,11 @@ def test_lse_decode_batch_invariance(D):
 def test_lse_chunked_prefill_equals_full(D):
     """R4 for incremental prefill: the LSE of a token is the same bits whether its request is prefilled in one shot or in two
     chunks (the second over the first's cached keys)."""
-    kv = [1700, 1000]
-    cut = [700, 512]
+    from flashinfer.attention.batch_invariant.spec import chunk_len
+
+    C = chunk_len(D)
+    kv = [3 * C + 164, 2 * C - 24]
+    cut = [C + 188, C]
     full = Problem(kv, kv, 32, 8, D, 16, seed=12)
     _, lse_full = _both(run_paged_prefill(full, run_kw=LSE))
     rows = [slice(int(full.qo_indptr[i]), int(full.qo_indptr[i + 1])) for i in range(2)]
@@ -2058,9 +2065,11 @@ def test_lse_config_agreement(D):
         prefill = Problem([2048, 2048, 1], [4096, 3000, 1000], 32, 8, D, 16, seed=8)
     else:
         prefill = Problem(
-            [256, 1, 1000, 1], [3000, 2500, 1000, 5000], 32, 8, D, 16, seed=8
+            [256, 1, 1000, 1], klens(D, [3000, 2500, 1000, 5000]), 32, 8, D, 16, seed=8
         )
-    decode = Problem([1] * 6, [1024, 4096, 33, 700, 2500, 1], 32, 8, D, 16, seed=42)
+    decode = Problem(
+        [1] * 6, klens(D, [1024, 4096, 33, 700, 2500, 1]), 32, 8, D, 16, seed=42
+    )
     space = engine.all_valid_configs(D)
     cfgs = list(space[::7] if D == 64 else space)
     if D == 64:
@@ -2132,7 +2141,9 @@ def test_lse_natural_log_is_the_declared_multiply(D):
     reproduces it bit for bit."""
     from flashinfer.attention.batch_invariant.spec import LN2
 
-    pr = Problem([300, 1, 1000, 64], [700, 2500, 2500, 3000], 32, 8, D, 16, seed=43)
+    pr = Problem(
+        [300, 1, 1000, 64], klens(D, [700, 2500, 2500, 3000]), 32, 8, D, 16, seed=43
+    )
     ln2 = torch.tensor(LN2, dtype=torch.float32)
     for run in (run_paged_prefill, run_ragged_prefill):
         _, log2 = run(pr, run_kw=LSE)
@@ -2224,16 +2235,20 @@ def test_lse_graph_replay(D):
 
 
 @needs_device
-def test_lse_sliding_window():
-    pr = Problem([256, 1, 2000], [1500, 2500, 5000], 32, 8, 128, 16, seed=9)
-    out, lse = _both(run_paged_prefill(pr, window_left=600, run_kw=LSE))
-    (dec, dec_lse), last = run_decode(pr, window_left=600, run_kw=LSE)
+@pytest.mark.parametrize("D", [128, 256])
+def test_lse_sliding_window(D):
+    """A window of more than one chunk of the class (600 keys with 512-key chunks): the LSE of a row whose visible range starts
+    inside one chunk and ends in a later one."""
+    win = klen(D, 600)
+    pr = Problem([256, 1, 2000], klens(D, [1500, 2500, 5000]), 32, 8, D, 16, seed=9)
+    out, lse = _both(run_paged_prefill(pr, window_left=win, run_kw=LSE))
+    (dec, dec_lse), last = run_decode(pr, window_left=win, run_kw=LSE)
     assert torch.equal(bits(dec), out[last]) and torch.equal(bits(dec_lse), lse[last])
-    _, lse_r = _both(run_ragged_prefill(pr, window_left=600, run_kw=LSE))
+    _, lse_r = _both(run_ragged_prefill(pr, window_left=win, run_kw=LSE))
     assert torch.equal(lse_r, lse)
     assert not torch.equal(lse, _both(run_paged_prefill(pr, run_kw=LSE))[1])
-    _, ref = reference(pr, window_left=600, return_lse=True)
-    _, ln = run_paged_prefill(pr, window_left=600, run_kw=dict(LSE, lse_base="ln"))
+    _, ref = reference(pr, window_left=win, return_lse=True)
+    _, ln = run_paged_prefill(pr, window_left=win, run_kw=dict(LSE, lse_base="ln"))
     assert (ln - ref).abs().max().item() < 1e-3 * max(1.0, ref.abs().max().item())
 
 
@@ -2558,7 +2573,7 @@ def test_sink_term_is_declared():
 @pytest.mark.parametrize("D", [64, 128, 256])
 @pytest.mark.parametrize("Hq,Hkv", [(32, 8), (8, 8)])
 def test_sinks_match_reference(D, Hq, Hkv):
-    pr = Problem([300, 1000, 64], [700, 2500, 3000], Hq, Hkv, D, 16, seed=1)
+    pr = Problem([300, 1000, 64], klens(D, [700, 2500, 3000]), Hq, Hkv, D, 16, seed=1)
     sinks = sink_logits(pr, seed=D)
     ref, ref_lse = sink_reference(pr, sinks)
     out, ln = run_paged_prefill(pr, run_kw=dict(LSE, lse_base="ln", sinks=sinks))
@@ -2579,7 +2594,9 @@ def test_sinks_match_reference(D, Hq, Hkv):
 def test_sinks_prefill_equals_decode_equals_ragged(D, layout):
     """R4 with sinks: a token's output and LSE are the same bits as a paged prefill row, a ragged prefill row (the wrapper's
     ``_sinks``), a decode step and a row of a multi-token decode."""
-    pr = Problem([256, 4, 1024, 33], [1500, 2500, 1024, 4096], 32, 8, D, 16, seed=2)
+    pr = Problem(
+        [256, 4, 1024, 33], klens(D, [1500, 2500, 1024, 4096]), 32, 8, D, 16, seed=2
+    )
     sinks = sink_logits(pr, seed=D)
     kw = dict(LSE, sinks=sinks)
     out, lse = _both(run_paged_prefill(pr, layout, run_kw=kw))
@@ -2599,7 +2616,9 @@ def test_sinks_prefill_equals_decode_equals_ragged(D, layout):
 def test_no_sinks_is_the_class_without_the_sink_step(D, kind):
     """``sinks=None`` runs the class without sinks: the bits of the wrapper before and after a call with sinks. A sink of
     ``-inf`` adds ``+0`` to the sum and rescales by ``1.0``: the same bits again, output and LSE."""
-    pr = Problem([1] * 6, [1024, 4096, 33, 700, 2500, 1], 32, 8, D, 16, seed=40)
+    pr = Problem(
+        [1] * 6, klens(D, [1024, 4096, 33, 700, 2500, 1]), 32, 8, D, 16, seed=40
+    )
     w, args, _, _ = _wrapper_case(kind, pr)
     plain, plain_lse = _both(w.run(*args, return_lse=True))
     plain, plain_lse = plain.clone(), plain_lse.clone()
@@ -2620,7 +2639,7 @@ def test_no_sinks_is_the_class_without_the_sink_step(D, kind):
         w._sinks = None
     assert torch.equal(bits(w.run(*args)), plain)
     # prefill-shaped units (fused multi-chunk, split groups, the paired placement at D = 64)
-    big = Problem([2048, 300, 1], [4096, 700, 3000], 32, 8, D, 16, seed=41)
+    big = Problem([2048, 300, 1], klens(D, [4096, 700, 3000]), 32, 8, D, 16, seed=41)
     plain = _both(run_paged_prefill(big, run_kw=LSE))
     off = torch.full((big.Hq,), float("-inf"), device=big.device)
     got = _both(run_paged_prefill(big, run_kw=dict(LSE, sinks=off)))
@@ -2632,7 +2651,7 @@ def test_no_sinks_is_the_class_without_the_sink_step(D, kind):
 def test_sinks_batch_permutation_and_subbatch_invariance(D):
     """R2 with sinks: a request's output and LSE bits do not depend on its neighbours, its position in the batch or the
     batch size, in prefill and in decode."""
-    q_lens, kv_lens = [300, 1000, 64, 2048, 1], [700, 2500, 3000, 2048, 5000]
+    q_lens, kv_lens = [300, 1000, 64, 2048, 1], klens(D, [700, 2500, 3000, 2048, 5000])
     pr = Problem(q_lens, kv_lens, 32, 8, D, 16, seed=5)
     sinks = sink_logits(pr, seed=D)
     kw = dict(LSE, sinks=sinks)
@@ -2667,7 +2686,7 @@ def test_sinks_batch_permutation_and_subbatch_invariance(D):
         assert torch.equal(p_out[off : off + n], out[rows[i]]), i
         off += n
     # decode: a request in a batch of eight and alone (a fresh page table)
-    kvd = [1024, 4096, 33, 700, 2500, 8192, 1, 1500]
+    kvd = klens(D, [1024, 4096, 33, 700, 2500, 8192, 1, 1500])
     dp = Problem([1] * 8, kvd, 32, 8, D, 16, seed=6)
     (out8, lse8), _ = run_decode(dp, run_kw=kw)
     for i in (0, 1, 5, 6):
@@ -2687,8 +2706,11 @@ def test_sinks_batch_permutation_and_subbatch_invariance(D):
 def test_sinks_chunked_prefill_equals_full(D):
     """R4 for incremental prefill with sinks: the step is taken once per row after its last chunk, however the prefill was
     cut."""
-    kv = [1700, 1000]
-    cut = [700, 512]
+    from flashinfer.attention.batch_invariant.spec import chunk_len
+
+    C = chunk_len(D)
+    kv = [3 * C + 164, 2 * C - 24]
+    cut = [C + 188, C]
     full = Problem(kv, kv, 32, 8, D, 16, seed=12)
     sinks = sink_logits(full, seed=D)
     kw = dict(LSE, sinks=sinks)
@@ -2736,9 +2758,11 @@ def test_sinks_config_agreement(D):
         prefill = Problem([2048, 2048, 1], [4096, 3000, 1000], 32, 8, D, 16, seed=8)
     else:
         prefill = Problem(
-            [256, 1, 1000, 1], [3000, 2500, 1000, 5000], 32, 8, D, 16, seed=8
+            [256, 1, 1000, 1], klens(D, [3000, 2500, 1000, 5000]), 32, 8, D, 16, seed=8
         )
-    decode = Problem([1] * 6, [1024, 4096, 33, 700, 2500, 1], 32, 8, D, 16, seed=42)
+    decode = Problem(
+        [1] * 6, klens(D, [1024, 4096, 33, 700, 2500, 1]), 32, 8, D, 16, seed=42
+    )
     sinks = sink_logits(prefill, seed=D)
     space = engine.all_valid_configs(D)
     cfgs = list(space[::7] if D == 64 else space)
@@ -2808,7 +2832,9 @@ def test_sinks_head_subset_invariance(D):
     head for head, the bits of the run over all heads -- the sink is read by the row's query head."""
     Hq, Hkv = 32, 8
     g = Hq // Hkv
-    pr = Problem([300, 1, 1000, 64], [700, 2500, 2500, 3000], Hq, Hkv, D, 16, seed=16)
+    pr = Problem(
+        [300, 1, 1000, 64], klens(D, [700, 2500, 2500, 3000]), Hq, Hkv, D, 16, seed=16
+    )
     sinks = sink_logits(pr, seed=D, spread=3.0)
     kw = dict(LSE, sinks=sinks)
     full_pre = _both(run_paged_prefill(pr, run_kw=kw))
@@ -2880,11 +2906,41 @@ def test_sinks_sliding_window_gpt_oss_shape():
 
 
 @needs_device
+@pytest.mark.parametrize("D", [128, 256])
+def test_sinks_sliding_window_across_chunks(D):
+    """Sinks under a window of more than one chunk of the class (600 keys with 512-key chunks): a row drops its leading chunks,
+    merges the chunks its window spans and takes the sink step after the last of them; prefill (paged and ragged) and decode
+    agree bit for bit, output and LSE, and match the fp32 reference."""
+    win = klen(D, 600)
+    pr = Problem([256, 1, 2000], klens(D, [1500, 2500, 5000]), 32, 8, D, 16, seed=53)
+    sinks = sink_logits(pr, seed=53)
+    kw = dict(LSE, sinks=sinks)
+    res = run_paged_prefill(pr, window_left=win, run_kw=kw)
+    out, lse = _both(res)
+    got_r = _both(run_ragged_prefill(pr, window_left=win, run_kw=LSE, sinks=sinks))
+    assert torch.equal(got_r[0], out) and torch.equal(got_r[1], lse)
+    (dec, dec_lse), last = run_decode(pr, window_left=win, run_kw=kw)
+    assert torch.equal(bits(dec), out[last]) and torch.equal(bits(dec_lse), lse[last])
+    ref, ref_lse = sink_reference(pr, sinks, window_left=win)
+    err = (res[0].float() - ref).abs().max().item()
+    assert err < 2e-2 + 1e-2 * ref.abs().max().item(), err
+    ln = run_paged_prefill(
+        pr, window_left=win, run_kw=dict(LSE, lse_base="ln", sinks=sinks)
+    )[1]
+    assert (ln - ref_lse).abs().max().item() < 1e-3 * max(
+        1.0, ref_lse.abs().max().item()
+    )
+    assert not torch.equal(out, bits(run_paged_prefill(pr, window_left=win)))
+
+
+@needs_device
 @pytest.mark.parametrize("D", [64, 128, 256])
 def test_sinks_lse_natural_log_is_the_declared_multiply(D):
     from flashinfer.attention.batch_invariant.spec import LN2
 
-    pr = Problem([300, 1, 1000, 64], [700, 2500, 2500, 3000], 32, 8, D, 16, seed=43)
+    pr = Problem(
+        [300, 1, 1000, 64], klens(D, [700, 2500, 2500, 3000]), 32, 8, D, 16, seed=43
+    )
     sinks = sink_logits(pr, seed=D)
     ln2 = torch.tensor(LN2, dtype=torch.float32)
     out2, log2 = run_paged_prefill(pr, run_kw=dict(LSE, sinks=sinks))
@@ -2908,7 +2964,7 @@ def test_sinks_edge_values(D):
     from flashinfer.attention.batch_invariant.spec import LOG2E
     from flashinfer.batch_invariant.sampling.mufu_device import lg2_device
 
-    pr = Problem([300, 1, 700, 1], [700, 2500, 700, 1], 32, 8, D, 16, seed=51)
+    pr = Problem([300, 1, 700, 1], klens(D, [700, 2500, 700, 1]), 32, 8, D, 16, seed=51)
     plain, plain_lse = _both(run_paged_prefill(pr, run_kw=LSE))
     mixed = sink_logits(pr, seed=D)
     ref, ref_lse = _both(run_paged_prefill(pr, run_kw=dict(LSE, sinks=mixed)))
@@ -5052,7 +5108,9 @@ def test_noncausal_members_match_reference(D, with_sinks):
     """The LSE (both bases) and, with sinks, the output of the non-causal class against fp32 non-causal attention; with sinks
     also against the repository's sink reference under a full mask. Requesting the LSE leaves the output bits; a request with
     more query tokens than keys is a member."""
-    pr = Problem([300, 1000, 64, 40], [700, 2500, 3000, 17], 32, 8, D, 16, seed=61)
+    pr = Problem(
+        [300, 1000, 64, 40], klens(D, [700, 2500, 3000, 17]), 32, 8, D, 16, seed=61
+    )
     kw, sinks = _nc_run_kw(pr, with_sinks, seed=D)
     ref, ref_lse = reference_noncausal_members(pr, sinks)
     out, log2 = run_paged_prefill(pr, causal=False, run_kw=kw)
@@ -5093,7 +5151,9 @@ def test_noncausal_members_match_reference(D, with_sinks):
         without = run_paged_prefill(pr, causal=False)
         assert (without.float() - ref).abs().max().item() > 4 * err
     # the members of the causal class are other terms: the same tokens, other bits (the last row of a request aside)
-    causal = Problem([300, 1000, 64], [700, 2500, 3000], 32, 8, D, 16, seed=61)
+    causal = Problem(
+        [300, 1000, 64], klens(D, [700, 2500, 3000]), 32, 8, D, 16, seed=61
+    )
     ckw, _ = _nc_run_kw(causal, with_sinks, seed=D)
     a = _both(run_paged_prefill(causal, causal=True, run_kw=ckw))
     b = _both(run_paged_prefill(causal, causal=False, run_kw=ckw))
@@ -5111,7 +5171,9 @@ def test_noncausal_members_prefill_equals_multi_token_decode(D, layout, with_sin
     give a token the same output and LSE bits; the position does not enter (the same query elsewhere in its request has the
     same LSE); a sink of ``-inf`` gives the bits of the call without sinks."""
     q_len = 4
-    pr = Problem([256, 33, 1024, 7], [1500, 2500, 1024, 4096], 32, 8, D, 16, seed=62)
+    pr = Problem(
+        [256, 33, 1024, 7], klens(D, [1500, 2500, 1024, 4096]), 32, 8, D, 16, seed=62
+    )
     kw, sinks = _nc_run_kw(pr, with_sinks, seed=D)
     out, lse = _both(run_paged_prefill(pr, layout, causal=False, run_kw=kw))
     out_r, lse_r = _both(_nc_ragged(pr, kw, layout))
@@ -5154,7 +5216,7 @@ def test_noncausal_members_prefill_equals_multi_token_decode(D, layout, with_sin
 def test_noncausal_members_batch_permutation_and_subbatch_invariance(D, with_sinks):
     """R2 for the members of the non-causal class: a request's output and LSE rows are the same bits in a batch of one, in a
     permuted batch and in a sub-batch; paged prefill, ragged prefill and multi-token decode."""
-    q_lens, kv_lens = [300, 1, 1000, 64, 4], [700, 2500, 2500, 3000, 4]
+    q_lens, kv_lens = [300, 1, 1000, 64, 4], klens(D, [700, 2500, 2500, 3000, 4])
     pr = Problem(q_lens, kv_lens, 32, 8, D, 16, seed=63)
     kw, sinks = _nc_run_kw(pr, with_sinks, seed=D)
     full_p = _both(run_paged_prefill(pr, causal=False, run_kw=kw))
@@ -5192,7 +5254,13 @@ def test_noncausal_members_batch_permutation_and_subbatch_invariance(D, with_sin
                 assert torch.equal(got_p[m][sa:sb], full_p[m][qa:qb]), (sel, i, m)
                 assert torch.equal(got_r[m][sa:sb], full_r[m][qa:qb]), (sel, i, m)
     pr4 = Problem(
-        [300, 8, 1000, 64, 4], [700, 2500, 2500, 3000, 4], 32, 8, D, 16, seed=65
+        [300, 8, 1000, 64, 4],
+        klens(D, [700, 2500, 2500, 3000, 4]),
+        32,
+        8,
+        D,
+        16,
+        seed=65,
     )
     res, _ = run_decode_noncausal(pr4, 4, **kw)
     dec = _both(res)
@@ -5219,9 +5287,11 @@ def test_noncausal_members_config_agreement(D):
         prefill = Problem([2048, 2048, 1], [4096, 3000, 1000], 32, 8, D, 16, seed=67)
     else:
         prefill = Problem(
-            [256, 1, 1000, 1], [3000, 2500, 1000, 5000], 32, 8, D, 16, seed=67
+            [256, 1, 1000, 1], klens(D, [3000, 2500, 1000, 5000]), 32, 8, D, 16, seed=67
         )
-    small = Problem([1] * 6, [1024, 4096, 33, 700, 2500, 1], 32, 8, D, 16, seed=68)
+    small = Problem(
+        [1] * 6, klens(D, [1024, 4096, 33, 700, 2500, 1]), 32, 8, D, 16, seed=68
+    )
     space = engine.all_valid_configs(D)
     cfgs = list(space[::7] if D == 64 else space)
     if D == 64:
@@ -5318,7 +5388,9 @@ def test_noncausal_members_large_batch_equals_single_requests(D):
 
     rng = random.Random(72 + D)
     n = 40
-    kv_lens = [rng.choice([40, 513, 1100, 2100, 3300, 5000]) for _ in range(n)]
+    kv_lens = [
+        rng.choice(klens(D, [40, 513, 1100, 2100, 3300, 5000])) for _ in range(n)
+    ]
     q_lens = [rng.choice([1, 3, 130, 600]) for _ in range(n)]
     pr = Problem(q_lens, kv_lens, 8, 2, D, 16, seed=72)
     sinks = sink_logits(pr, seed=D)
@@ -5417,7 +5489,13 @@ def test_noncausal_members_on_the_swaps_body(D):
 
     q_len, Hq, Hkv = 4, 16, 8
     pr = Problem(
-        [256, 33, 1024, 7, 4], [1500, 2500, 1024, 4096, 3], Hq, Hkv, D, 16, seed=69
+        [256, 33, 1024, 7, 4],
+        klens(D, [1500, 2500, 1024, 4096, 3]),
+        Hq,
+        Hkv,
+        D,
+        16,
+        seed=69,
     )
     sinks = sink_logits(pr, seed=D)
     for kw in (LSE, dict(LSE, sinks=sinks)):
