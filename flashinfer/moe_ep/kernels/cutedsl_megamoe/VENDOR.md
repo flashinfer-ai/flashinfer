@@ -91,6 +91,10 @@ the GenPhase patch path. In
 the patch adds `sf_pusher_cta_count` to the positive-value checks in
 `GenphaseTokenComm` and removes an obsolete profiling-note reference.
 
+Then apply the FlashInfer EPLB staging patch from the source export records.
+The `pre_unification/comm/inputs_process.py` launcher and its NVFP4 and MXFP8
+kernels accept a replica-table tuple for the routing repacker.
+
 Verify every Python file against the manifest and reject missing or extra
 files. The exporter, provider patches and release patch are maintained with
 the source export records and are not included in this package. Make kernel
