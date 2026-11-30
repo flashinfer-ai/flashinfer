@@ -121,12 +121,14 @@ from b12x.moe._shared.kernels.w4a16.route_pack import (
 from b12x.moe._shared.kernels.w4a16.host import (
     _W4A16_ALLOWED_ROUTED_SIZES,
     max_packed_route_slots,
+    packed_e4m3_fc1_n_tail,
     packed_gemm_scratch_elements,
     plan_w4a16_buffers,
     prefill_fused_sum_eligible,
     prefill_fused_sum_enabled,
     select_route_block_size_m,
     validate_activation,
+    w4a16_fc1_scratch_cols,
 )
 from b12x._lib.runtime_control import (
     raise_if_kernel_resolution_frozen,
@@ -499,7 +501,8 @@ _W4A16_REGS_SM121 = {
     (128, 4, 8, 4, False): 255,
     # tile_k = 32 FC2 tiles for intermediate sizes that are 32 mod 64, measured
     # from the fused kernel (CUPTI, SM120). The 256-thread (32, 512) entries
-    # were measured with the 256-thread FC1 tile that fits each route block.
+    # were measured at intermediate 224 with FC1 pinned to (128, 128) for route
+    # blocks up to 16 and (64, 256) above.
     (128, 1, 16, 2, True): 113,
     (128, 1, 16, 2, False): 128,
     (128, 2, 16, 2, False): 167,
@@ -1379,14 +1382,13 @@ class W4A16GemmKernel:
                     "E8M0 K/32 weights and packed E4M3 N tails"
                 )
             if int(size_n) % 16 != 0:
-                raise ValueError(
-                    "native E8M0 W4A16 tail tiles require size_n % 16 == 0"
-                )
+                raise ValueError("W4A16 logical tail tiles require size_n % 16 == 0")
             if int(size_k) % 8 != 0:
-                raise ValueError("native E8M0 W4A16 tail tiles require size_k % 8 == 0")
+                raise ValueError("W4A16 logical tail tiles require size_k % 8 == 0")
             if int(tile_k) % scale_group_size != 0:
                 raise ValueError(
-                    "native E8M0 W4A16 tail tiles require tile_k multiples of 32"
+                    "W4A16 logical tail tiles require tile_k multiples of "
+                    f"{scale_group_size}"
                 )
         else:
             if size_n % tile_n != 0:
@@ -5512,9 +5514,7 @@ class W4A16GemmKernel:
                 + Int32(i * self.cta_threads)
                 + tid,
             )
-            if cutlass.const_expr(
-                self.weight_layout == "packed" and self.packed_n_tail
-            ):
+            if cutlass.const_expr(self.packed_n_tail):
                 # A packed row holds all N of one K16 block (b_gl_stride int4s).
                 # Only the last N tile can run past it.
                 if output_n_tile < Int32(self.n_tiles - 1):
@@ -10686,14 +10686,13 @@ def compile_w4a16_fused_moe(
         and scale_format == "e8m0_k32"
         and int(intermediate_size) % 128 != 0
     )
-    # A gated FC1 with intermediate 32 mod 64 has N = 64 mod 128 (e.g. 320),
-    # which only tile_n = 64 divides. An N tail lets it run tile_n = 128 tiles,
-    # since each extra N tile would re-read the expert's input rows.
-    allow_fc1_logical_tail = allow_native_logical_tail or (
-        weight_layout == "packed"
-        and scale_format == "e4m3_k16"
-        and int(fc1_cols) % 128 != 0
-        and int(fc1_cols) % 64 == 0
+    # Each extra FC1 N tile re-reads the expert's input rows, so a gated FC1
+    # with N = 64 mod 128 runs tile_n >= 128 tiles with a logical N tail.
+    allow_fc1_logical_tail = allow_native_logical_tail or packed_e4m3_fc1_n_tail(
+        fc1_cols,
+        weight_layout=weight_layout,
+        scale_format=scale_format,
+        is_gated=is_gated,
     )
     fc1_tile_k, fc1_tile_n, fc1_cta_threads, _ = _select_tile_config(
         problem_m=size_m,
@@ -11139,7 +11138,13 @@ def compile_w4a16_fused_moe(
         cutlass.Float32,
         (
             max(
-                fc1_cols * compile_route_slots,
+                w4a16_fc1_scratch_cols(
+                    fc1_cols,
+                    weight_layout=weight_layout,
+                    scale_format=scale_format,
+                    is_gated=is_gated,
+                )
+                * compile_route_slots,
                 4 * 256 * moe_block_size * 256,
             ),
         ),
@@ -14340,7 +14345,12 @@ def run_w4a16_moe(
         fc2_out = intermediate_cache13_flat[: capacity_routed_rows * hidden_size]
     fc1_scratch = _get_c_tmp(
         packed_gemm_scratch_elements(
-            size_n=fc1_cols,
+            size_n=w4a16_fc1_scratch_cols(
+                fc1_cols,
+                weight_layout=weight_layout,
+                scale_format=scale_format,
+                is_gated=is_gated,
+            ),
             route_slots=int(route_slots_for_scratch),
             moe_block_size=block_size_m,
             sms=sms,

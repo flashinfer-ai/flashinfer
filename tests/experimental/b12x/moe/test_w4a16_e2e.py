@@ -906,19 +906,22 @@ def _assert_matches_oracle(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("hidden", [256, 2560])
 @pytest.mark.parametrize("intermediate_size", [160, 224])
-@pytest.mark.parametrize("tokens", [4, 40, 300])
+@pytest.mark.parametrize("tokens", [4, 16, 40, 64, 300])
 def test_w4a16_packed_intermediate_32_mod_64_matches_oracle(
-    tokens: int, intermediate_size: int
+    tokens: int, intermediate_size: int, hidden: int
 ) -> None:
     """Unpadded intermediate sizes that are 32 mod 64 (e.g. 640 at TP4).
 
-    FC2 runs tile_k = 32 tiles, including route blocks of 16+ rows (tokens=40
-    and 300), and FC1 (N = 64 mod 128) runs tile_n = 128 tiles with a partial
-    last N tile.
+    FC2 runs tile_k = 32 tiles on route blocks of 8, 16, 32, 48 and 64 rows,
+    and FC1 (N = 64 mod 128) runs tile_n = 128 or 256 tiles with a partial
+    last N tile. hidden=256 selects the 128-thread tiles. hidden=2560 also
+    reaches the 256-thread (32, 512) FC2 tile with FC1 (128, 128) at tokens=4
+    and with FC1 (64, 256) at tokens=300, intermediate_size=224.
     """
-    torch.manual_seed(20261129 + intermediate_size + tokens)
-    experts, hidden, topk = 8, 256, 4
+    torch.manual_seed(20261129 + intermediate_size + tokens + hidden)
+    experts, topk = 8, 4
     raw = _make_weights(
         experts=experts,
         hidden_size=hidden,
@@ -932,6 +935,56 @@ def test_w4a16_packed_intermediate_32_mod_64_matches_oracle(
     expected = _reference_w4a16(x, *raw, ids, weights, activation="silu")
     assert torch.isfinite(actual).all() and torch.count_nonzero(actual)
     _assert_matches_oracle(actual, expected, activation="silu")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("intermediate_size", [160, 224])
+def test_w4a16_packed_fc1_n_tail_stays_inside_planned_scratch(
+    intermediate_size: int,
+) -> None:
+    """FC1 split-K slots span whole N tiles, which cover N rounded up to 128
+    with the packed E4M3 N tail. The planned FC1 scratch must cover that."""
+    torch.manual_seed(20261130 + intermediate_size)
+    experts, hidden, topk, tokens = 8, 256, 4, 300
+    raw = _make_weights(
+        experts=experts,
+        hidden_size=hidden,
+        intermediate_size=intermediate_size,
+        activation="silu",
+    )
+    prepared = prepare_w4a16_weights(
+        *raw, activation="silu", params_dtype=torch.bfloat16
+    )
+    buffers = make_w4a16_buffers(
+        prepared, m=tokens, topk=topk, dtype=torch.bfloat16, device="cuda"
+    )
+    planned = buffers.fc1_c_tmp.numel()
+    sentinel = 12345.0
+    guarded = torch.full((2 * planned,), sentinel, device="cuda")
+    x = (torch.randn(tokens, hidden, device="cuda") * 0.125).to(torch.bfloat16)
+    ids = torch.rand(tokens, experts, device="cuda").topk(topk, dim=1).indices
+    weights = torch.softmax(torch.randn(tokens, topk, device="cuda"), dim=-1)
+    run_w4a16_moe(
+        x,
+        prepared,
+        weights,
+        ids.to(torch.int32),
+        activation="silu",
+        fast_math=True,
+        intermediate_cache13=buffers.intermediate_cache13,
+        intermediate_cache2=buffers.intermediate_cache2,
+        output=buffers.output,
+        fc1_c_tmp=guarded[:planned],
+        fc2_c_tmp=buffers.fc2_c_tmp,
+        packed_route_indices=buffers.packed_route_indices,
+        block_expert_ids=buffers.block_expert_ids,
+        packed_route_count=buffers.packed_route_count,
+        expert_offsets=buffers.expert_offsets,
+    )
+    torch.cuda.synchronize()
+    # The split-K partials went to the planned buffer and stayed inside it.
+    assert (guarded[:planned] != sentinel).any()
+    assert (guarded[planned:] == sentinel).all()
 
 
 @pytest.mark.parametrize("scale_format", ["e4m3_k16", "e8m0_k32"])

@@ -1,5 +1,9 @@
 import pytest
 
+from b12x.moe._shared.kernels.w4a16.host import (
+    packed_e4m3_fc1_n_tail,
+    w4a16_fc1_scratch_cols,
+)
 from b12x.moe._shared.kernels.w4a16.kernel import (
     _DEFAULT_MAX_SHARED_MEM,
     _K32_TILE_CONFIGS,
@@ -166,6 +170,22 @@ def test_intermediate_160_selects_wide_fc1_and_k32_fc2() -> None:
     )
     assert fc1_tile_n >= 128
     assert fc2_tile_k == 32
+
+
+def test_packed_e4m3_fc1_n_tail_is_for_gated_fc1_only() -> None:
+    packed = dict(weight_layout="packed", scale_format="e4m3_k16")
+    assert packed_e4m3_fc1_n_tail(320, is_gated=True, **packed)
+    # Non-gated FC1 with I = 64 mod 128 already ran untailed tiles.
+    assert not packed_e4m3_fc1_n_tail(192, is_gated=False, **packed)
+    assert not packed_e4m3_fc1_n_tail(384, is_gated=True, **packed)
+    assert not packed_e4m3_fc1_n_tail(
+        320, is_gated=True, weight_layout="modelopt", scale_format="e8m0_k32"
+    )
+    # The split-K scratch covers whole N tiles of up to round_up(N, 128).
+    assert w4a16_fc1_scratch_cols(320, is_gated=True, **packed) == 384
+    assert w4a16_fc1_scratch_cols(448, is_gated=True, **packed) == 512
+    assert w4a16_fc1_scratch_cols(192, is_gated=False, **packed) == 192
+    assert w4a16_fc1_scratch_cols(384, is_gated=True, **packed) == 384
 
 
 def test_block_48_route_tile_has_a_resource_model() -> None:
