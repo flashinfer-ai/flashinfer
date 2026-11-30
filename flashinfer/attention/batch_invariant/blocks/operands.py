@@ -265,7 +265,8 @@ class StaticPlan:
         # warpgroup) under the paired placement at D = 64 on the 228 KB parts with the hardware row maximum (sm_103), the one build
         # they measured faster in (slower for the one-warpgroup body and on sm_107). The same columns reach the same registers, and
         # the mask and the masked tile's register maximum follow the load, so the choice is the same in both mask modes; the sink
-        # kernels take it too (the sink step belongs to the correction warpgroup, after the row's last tile)
+        # kernels take it too (the sink step belongs to the correction warpgroup, after the row's last tile), and so do the
+        # kernels of a fixed launch, whose paired body is this one for every plan (a unit alone in its pair included)
         self.s_load_cols = (
             64 if q2 and D == 64 and hw_rowmax and self.cap < (300 << 10) else 32
         )
@@ -296,7 +297,7 @@ class StaticPlan:
         self.box_rows = min(page, self.slot_keys)  # keys per TMA box
         # the producer reads a slot's page ids before it acquires the slot (producer.issue_slot) on a two-slot ring, where it waits for
         # nearly every slot; with a deeper ring the slot is usually free and the plain order measured as fast or faster. The load
-        # warp reads the unit's tile range only, so both mask modes and the sink kernels take it
+        # warp reads the unit's tile range only, so both mask modes, the sink kernels and the kernels of a fixed launch take it
         self.lookup_ahead = self.n_slots <= 2 and not ragged
         self.boxes_per_slot = self.slot_keys // self.box_rows  # per 64-wide half
         self.boxes_per_tile = self.T // self.box_rows
