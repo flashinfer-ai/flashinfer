@@ -2143,25 +2143,70 @@ def _copy_stream(index: int, device: torch.device) -> torch.cuda.Stream:
 # lands on any launch's seed-done words whatever their N H).  Eager calls take the resident buffer of their (device,
 # stream), stream-ordered like repeated calls, replaced by a larger zeroed one on demand (the caching allocator reuses
 # the old block only behind that stream's work).  A CUDA graph capture takes the warmed buffer of the capturing stream
-# (the usual warm-up runs the batch on that stream first), else one zeroed in the graph, and owns it for the life of
-# the process (keyed by the capture and its stream), so replays never share a workspace with eager calls, another
-# graph or another stream of the same capture.  Replays of one graph must not overlap each other.
+# (the usual warm-up runs the batch on that stream first), else one zeroed in the graph, and owns it as long as the
+# graph lives (keyed by the capture and its stream), so replays never share a workspace with eager calls, another
+# graph or another stream of the same capture.  Replays of one graph must not overlap each other.  The graph
+# retains a CUDA user object whose destructor (the native planner's ``v6_release_hook``, no CUDA call) sets a word
+# once the graph and every executable graph of it are destroyed and their launches done; the next capture or
+# workspace growth then drops the buffers of released graphs (``_release_split_workspaces``).  Without the hook a
+# captured buffer is kept for the life of the process.
 _SPLIT_WS_EAGER: dict[tuple[int, int], tuple[torch.Tensor, int]] = {}
 _SPLIT_WS_CAPTURED: dict[tuple[int, int, int], tuple[torch.Tensor, int]] = {}
-# every buffer a capture took (a graph may read it at any replay)
-_SPLIT_WS_IN_GRAPHS: list[torch.Tensor] = []
+# every buffer a capture took (a graph may read it at any replay) and the word its graph's release sets (None: kept)
+_SPLIT_WS_IN_GRAPHS: list[tuple[torch.Tensor, Optional[ctypes.c_int32]]] = []
 
 
-def _capture_id(stream: int) -> int:
+def _capture_info(stream: int) -> tuple[int, Any]:
     """CUDA's id of the capture the raw stream ``stream`` takes part in (two captures are distinct even on one
-    stream)."""
+    stream) and the graph it captures into."""
 
     from cuda.bindings import runtime as cudart
 
     info = cudart.cudaStreamGetCaptureInfo(stream)
     if info[0] != cudart.cudaError_t.cudaSuccess:
         raise RuntimeError(f"cudaStreamGetCaptureInfo failed: {info[0]!r}")
-    return int(info[2])
+    return int(info[2]), info[3]
+
+
+def _graph_release_word(graph) -> Optional[ctypes.c_int32]:
+    """A word that becomes 1 once ``graph`` (a graph being captured) is released: a CUDA user object the graph
+    retains, destroyed with the graph and every executable graph of it, whose destructor sets the word.  None when
+    the native hook is not available or CUDA refuses the object."""
+
+    native = _loader._v6_native_module()
+    hook = getattr(native, "v6_release_hook", None) if native is not None else None
+    if hook is None:
+        return None
+    from cuda.bindings import runtime as cudart
+
+    word = ctypes.c_int32(0)
+    err, obj = cudart.cudaUserObjectCreate(
+        ctypes.addressof(word),
+        cudart.cudaHostFn_t(int(hook())),
+        1,
+        cudart.cudaUserObjectFlags.cudaUserObjectNoDestructorSync,
+    )
+    if err != cudart.cudaError_t.cudaSuccess:
+        return None
+    # the graph takes over this reference: the object lives as long as the graph and its executable graphs
+    (err,) = cudart.cudaGraphRetainUserObject(
+        graph, obj, 1, cudart.cudaUserObjectRetainFlags.cudaGraphUserObjectMove
+    )
+    if err != cudart.cudaError_t.cudaSuccess:
+        cudart.cudaUserObjectRelease(obj, 1)
+        return None
+    return word
+
+
+def _release_split_workspaces() -> None:
+    """Drop the buffers (and capture entries) of the graphs released since the last call."""
+
+    gone = {id(buf) for buf, word in _SPLIT_WS_IN_GRAPHS if word is not None and word.value}
+    if not gone:
+        return
+    _SPLIT_WS_IN_GRAPHS[:] = [x for x in _SPLIT_WS_IN_GRAPHS if id(x[0]) not in gone]
+    for key in [k for k, (buf, _zero) in _SPLIT_WS_CAPTURED.items() if id(buf) in gone]:
+        del _SPLIT_WS_CAPTURED[key]
 
 
 def _split_workspace(
@@ -2187,9 +2232,11 @@ def _split_workspace(
     index = device.index or 0
     stream = torch.cuda.current_stream(device).cuda_stream
     if torch.cuda.is_current_stream_capturing():
-        key = (index, _capture_id(stream), stream)
+        capture, graph = _capture_info(stream)
+        key = (index, capture, stream)
         entry = _SPLIT_WS_CAPTURED.get(key)
         if not fits(entry):
+            _release_split_workspaces()
             warm = _SPLIT_WS_EAGER.get((index, stream))
             if fits(warm):
                 del _SPLIT_WS_EAGER[(index, stream)]
@@ -2197,10 +2244,11 @@ def _split_workspace(
             else:
                 entry = fresh(entry)
             _SPLIT_WS_CAPTURED[key] = entry
-            _SPLIT_WS_IN_GRAPHS.append(entry[0])
+            _SPLIT_WS_IN_GRAPHS.append((entry[0], _graph_release_word(graph)))
     else:
         entry = _SPLIT_WS_EAGER.get((index, stream))
         if not fits(entry):
+            _release_split_workspaces()
             entry = _SPLIT_WS_EAGER[(index, stream)] = fresh(entry)
     buf, zero = entry
     return buf[4 * (zero - flag_words) : 4 * (zero + echo_words)]
