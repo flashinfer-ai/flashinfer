@@ -104,6 +104,23 @@ on the ragged prefill wrapper, `jit_args`, non-causal masks (also `causal` left 
 masks, multi-item scoring arguments, `window_right`, fused RoPE, `use_fp16_qk_reduction`, `use_token_head_sf` over a KV
 cache that is not fp8, `v_indptr` / `o_indptr`. `workspace_size()` does not look at the split arguments.
 
+**Attention: the low-bit KV classes under these rules and under CUDA graphs.** The rules above hold for every KV cache
+format, with the arguments a low-bit class consumes taken as its operands instead: `k_scale` / `v_scale` for the
+per-tensor classes (`attention.e4m3kv` / `attention.e5m2kv` / `attention.nvfp4kv`; unit-only for the bf16 and the
+token-head-scale classes), `kv_cache_sf` for the NVFP4 and the token-head-scale classes, `use_token_head_sf` over an fp8
+cache. An owned scale goes through the same reader as a unit scale (`neutral.resolve_scale`): a number, or a one-element
+tensor read once per tensor version and never inside a capture. `disable_split_kv`, `fixed_split_size`, `seq_lens` /
+`seq_lens_q` / `block_tables` and a decode request without pages (a null request) behave as for the bf16 class.
+`use_cuda_graph=True` on the two wrappers of `ATTENTION_CUDA_GRAPH_WRAPPERS` runs every low-bit class on the fixed launch
+with the bits of an eager call of that class on the same batch (the low-bit kernels are the row body's for every geometry;
+their fixed-launch variants read the same counts table). Frozen at the first plan besides the bf16 class's options: the KV
+cache dtype, `use_token_head_sf` and `v_sf_swizzled` (`fast_decode_plan`, which has no argument for the last two, keeps
+them). The NVFP4 block scales and the token-head scale tensors are read in place by every replay, like the cache. The
+per-tensor `k_scale` / `v_scale` are launch constants of the captured kernels (the key scale inside the softmax constant,
+the value scale as the epilogue's multiplier): they are frozen at the wrapper's first `run()`, a later `run()` with another
+value raises, and a new value written into a scale tensor after the capture does not reach a replay -- a cache with other
+per-tensor scales needs another wrapper (`tests/attention/test_batch_invariant_attention_lowbit_graph.py`).
+
 ## The dispatcher and the launch grid
 
 Each class has an enumerated configuration space (tile, cluster shape, 2-CTA pairing, raster order, swizzle band, chunk

@@ -3390,6 +3390,14 @@ class BatchPrefillWithPagedKVCacheWrapper:
             and ``disable_split_kv`` (either value: the plan is the default plan). None of them
             changes an output bit.
 
+            Low-bit KV caches under ``use_cuda_graph=True``: every class above runs under graphs with this contract and
+            the bits of an eager call of the class on the same batch. The KV cache dtype, ``use_token_head_sf`` and
+            ``v_sf_swizzled`` are frozen at the first plan. The ``kv_cache_sf`` scale tensors of the capture are read in
+            place by every replay. The per-tensor ``k_scale`` / ``v_scale`` are constants of the captured launch: they
+            are frozen at the first ``run()`` (a later ``run()`` with another value raises
+            :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`; a cache with other per-tensor scales
+            needs another wrapper), and a device-tensor scale must have been passed to a call before the capture.
+
         jit_args : Optional[List[Any]]
             If provided, the wrapper will use the provided arguments to create the JIT module,
             otherwise, the wrapper will use default attention implementation.

@@ -138,7 +138,24 @@ Call shapes of serving engines: an engine passes one argument list on every ``pl
 a feature is off. The arguments the class does not consume are accepted at the values that ask for nothing (``neutral.py``
 states the rule of each: unit ``q_scale`` / ``k_scale`` / ``v_scale`` / ``o_scale``, ``seq_lens`` / ``seq_lens_q`` /
 ``block_tables`` that restate the CSR metadata, ``fixed_split_size``, ``disable_split_kv``) and refused at every other value;
-none of them changes an output bit.
+none of them changes an output bit. The rules are the same for every KV cache format; ``k_scale`` / ``v_scale`` are operands
+of the per-tensor low-bit KV classes and unit-only for the others (above).
+
+The low-bit KV classes under ``use_cuda_graph=True`` (the paged decode and prefill wrappers; the ragged wrapper refuses the
+flag for every class): every class runs on the fixed launch, with the same contract and capacities. The kernels of a low-bit
+cache are the row body's for every geometry (their fixed-launch variants read the unit and group counts from the counts
+table like the bf16 ones; the conversion stage walks the same units), so a replay's bits are those of an eager call of the
+same class on the same batch. Frozen with the mask mode at the first plan: the KV cache dtype, ``use_token_head_sf`` and
+``v_sf_swizzled`` (they select the captured kernels; ``fast_decode_plan``, which has no argument for the last two, keeps
+them). Scales:
+
+* the NVFP4 block scales and the token-head scale tensors of ``kv_cache_sf`` are operands the captured kernels read in
+  place, like the cache: the tensors of the capture are those of every replay, and a replay reads their current contents;
+* the per-tensor ``k_scale`` / ``v_scale`` reach the kernels as launch constants (the key scale inside the softmax constant
+  ``c``, the value scale as the epilogue's multiplier), which a captured graph holds. They are frozen at the wrapper's first
+  ``run()``: a later ``run()`` with another value raises, since a replay could not follow it. A device-tensor scale is read
+  once per tensor version and never inside a capture (``neutral.resolve_scale``: a tensor the wrapper has not seen before
+  the capture raises there); writing a new value into the tensor after the capture does not reach a replay.
 """
 
 from __future__ import annotations
@@ -207,6 +224,7 @@ class BatchInvariantAttention:
     _has_sinks: Optional[bool] = None
     _qo_buffer: Optional[torch.Tensor] = None
     _max_rows: Optional[int] = None
+    _frozen_scales: Optional[Tuple[float, float]] = None
 
     def __init__(
         self,
@@ -268,6 +286,9 @@ class BatchInvariantAttention:
         self._fixed = None
         self._frozen_plan = None
         self._frozen_run = None
+        # the softmax constant and the value scale of the first run() of a per-tensor low-bit KV plan (launch constants of
+        # the captured kernels)
+        self._frozen_scales = None
         self._has_sinks = (
             None  # the sinks declaration of a use_cuda_graph=True wrapper's plans
         )
@@ -625,7 +646,7 @@ class BatchInvariantAttention:
         use_fp16_qk_reduction: bool = False,
         fixed_split_size: Optional[int] = None,
         disable_split_kv: bool = False,
-        use_token_head_sf: bool = False,
+        use_token_head_sf: Optional[bool] = False,
         rope_scale: Optional[float] = None,
         rope_theta: Optional[float] = None,
         seq_lens: Optional[torch.Tensor] = None,
@@ -633,7 +654,7 @@ class BatchInvariantAttention:
         block_tables: Optional[torch.Tensor] = None,
         kv_indptr_host: Optional[torch.Tensor] = None,
         fast: bool = False,
-        v_sf_swizzled: bool = False,
+        v_sf_swizzled: Optional[bool] = False,
         has_sinks: Optional[bool] = None,
     ) -> None:
         """The wrappers' ``plan`` arguments; every input outside the class raises before any work. ``has_sinks`` declares
@@ -644,6 +665,9 @@ class BatchInvariantAttention:
         given, which the bytes cannot tell: ``False`` is the linear layout ``nvfp4_quantize_append_paged_kv_cache`` writes,
         ``True`` the 4-token swizzle trtllm-gen reads (``engine.check_v_sf_layout``). The K block scales are linear either way.
         The layout is an address of the same scale bytes: the class, its terms and its fingerprint do not depend on it.
+        ``use_token_head_sf`` / ``v_sf_swizzled`` of ``None``: a replan that cannot restate them
+        (``flashinfer.decode.fast_decode_plan`` has neither argument) keeps those of the wrapper's last plan, as it keeps the
+        mask mode; the KV cache dtype is an argument of that function and is restated.
 
         Arguments the class does not consume, at the values serving engines pass on every call (``neutral.py``):
         ``fixed_split_size`` of ``None`` / ``-1`` or any positive size is accepted and not used (the chunk length is a class
@@ -687,6 +711,10 @@ class BatchInvariantAttention:
                     "bf16 queries and output (the KV cache may be bf16, float8_e4m3fn, float8_e5m2 or packed NVFP4)",
                 )
         page_size = self._check_page_size(page_size)
+        if use_token_head_sf is None:
+            use_token_head_sf = self._kv_fmt in TH_KV_FMTS
+        if v_sf_swizzled is None:
+            v_sf_swizzled = self._v_sf_swizzled
         try:
             engine.check_v_sf_layout(
                 v_sf_swizzled, kv_fmt, self.kind == "ragged", page_size
@@ -1630,6 +1658,21 @@ class BatchInvariantAttention:
                     f"{self._frozen_run}",
                     "the LSE mode and the presence of sinks of the wrapper's first run() (they select the captured kernels)",
                 )
+            if (
+                lowbit
+                and not th
+                and self._frozen_scales is not None
+                and (c, vs) != self._frozen_scales
+            ):
+                # the kernels take the softmax constant (the key scale inside it) and the value scale as launch arguments: a
+                # captured graph holds the values of its capture, and a replay cannot follow another scale
+                raise unsupported(
+                    cls,
+                    f"run() of a use_cuda_graph=True wrapper with k_scale {k_scale} / v_scale {v_scale} (the softmax "
+                    f"constant and the value scale {(c, vs)}) after a first run() with {self._frozen_scales}",
+                    "the k_scale / v_scale of the wrapper's first run(): they are launch constants of the captured kernels, "
+                    "which a replay cannot change (build another wrapper for a cache with other per-tensor scales)",
+                )
         if sinks is not None:
             # the HN layout's copy writes the caller's buffer after the launch
             written = (out, lse_nh, lse if return_lse else None, *storage)
@@ -1656,6 +1699,8 @@ class BatchInvariantAttention:
         if self.graph and self._frozen_run is None:
             # frozen once every check has passed: a refused first run() leaves the wrapper as it was
             self._frozen_run = asked
+        if self.graph and lowbit and not th and self._frozen_scales is None:
+            self._frozen_scales = (c, vs)
         engine._run_attention_validated(
             self._planned,
             q,

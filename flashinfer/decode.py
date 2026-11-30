@@ -1567,6 +1567,14 @@ class BatchDecodeWithPagedKVCacheWrapper:
             and ``disable_split_kv`` (either value: the plan is the default plan). None of them
             changes an output bit.
 
+            Low-bit KV caches under ``use_cuda_graph=True``: every class above runs under graphs with this contract and
+            the bits of an eager call of the class on the same batch. The KV cache dtype, ``use_token_head_sf`` and
+            ``v_sf_swizzled`` are frozen at the first plan (:func:`flashinfer.decode.fast_decode_plan` restates the dtype and keeps the other two). The ``kv_cache_sf`` scale tensors of the capture are read in
+            place by every replay. The per-tensor ``k_scale`` / ``v_scale`` are constants of the captured launch: they
+            are frozen at the first ``run()`` (a later ``run()`` with another value raises
+            :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`; a cache with other per-tensor scales
+            needs another wrapper), and a device-tensor scale must have been passed to a call before the capture.
+
         jit_args : Optional[List[Any]]
             If provided, the wrapper will use the provided arguments to create the JIT module,
             otherwise, the wrapper will use default attention implementation.
@@ -2427,17 +2435,18 @@ class BatchDecodeWithPagedKVCacheWrapper:
         fixed_split_size: Optional[int],
         disable_split_kv: bool,
         q_len_per_req: int,
-        use_token_head_sf: bool = False,
+        use_token_head_sf: Optional[bool] = False,
         indptr_host: Optional[torch.Tensor] = None,
         fast: bool = False,
         has_sinks: Optional[bool] = None,
         block_tables: Optional[torch.Tensor] = None,
-        v_sf_swizzled: bool = False,
+        v_sf_swizzled: Optional[bool] = False,
         causal: Optional[bool],
     ) -> None:
         """``plan()`` of the batch-invariant class; ``fast`` is the replan of :func:`fast_decode_plan`. ``causal``: the mask
         mode (no default: ``plan()`` derives it from ``q_len_per_req`` and ``is_causal``); ``None`` is only for the fast
-        replan, which has no such argument and keeps the mode of the wrapper's last plan."""
+        replan, which has no such argument and keeps the mode of the wrapper's last plan. ``use_token_head_sf`` /
+        ``v_sf_swizzled`` of ``None`` are likewise the fast replan's: it keeps those of the wrapper's last plan."""
         assert self._batch_invariant is not None
         self._batch_invariant.plan(
             qo_indptr=None,
@@ -5906,7 +5915,9 @@ def fast_decode_plan(
     A ``batch_invariant=True`` wrapper replans through its own planner: under
     ``use_cuda_graph=True`` without device readbacks (``global_override_indptr_cpu``
     is the host copy of ``indptr``, every last-page length is 1 at page size 1,
-    the page indices are not range-checked).
+    the page indices are not range-checked). A wrapper planned for a low-bit KV
+    cache restates ``kv_data_type`` here and keeps the ``use_token_head_sf`` and
+    ``v_sf_swizzled`` of its last plan, which this function has no argument for.
 
     Outside CUDA graphs, ``indptr``, ``indices`` and ``last_page_len`` become the
     wrapper's buffers without copying, so they must already be on the wrapper's
@@ -5939,6 +5950,10 @@ def fast_decode_plan(
             q_len_per_req=q_len_per_req,
             indptr_host=global_override_indptr_cpu,
             fast=self.is_cuda_graph_enabled,
+            # nor has it use_token_head_sf / v_sf_swizzled: a replan keeps those of the wrapper's last plan (the KV cache
+            # dtype is an argument of this function and is restated)
+            use_token_head_sf=None,
+            v_sf_swizzled=None,
             # this function has no is_causal: a single token per request is the causal class, and a multi-token replan keeps
             # the mask mode of the wrapper's last plan
             causal=True if q_len_per_req <= 1 else None,
