@@ -107,19 +107,24 @@ def _causal_ends(rows, context):
 
 
 @pytest.mark.parametrize(
-    "top_k,keys,dense",
+    "top_k,keys,dense,rows",
     [
-        (4096, 8192, True),
-        (4096, 10240, True),
-        (4096, 16384, False),
-        (8192, 16384, True),
-        (8192, 32768, False),
-        (16384, 32768, True),
+        (4096, 8192, True, 64),
+        (4096, 10240, True, 64),
+        (4096, 16384, False, 64),
+        (8192, 16384, True, 64),
+        (8192, 32768, False, 64),
+        (16384, 32768, True, 64),
+        (16384, 65536, False, 64),
+        # The dense route's top-k stage picks its backend from the shape: more
+        # than 16384 columns with few rows is the multi-CTA radix, 256 rows or
+        # more is the filtered radix.
+        (8192, 20480, True, 64),
+        (4096, 8192, True, 320),
     ],
 )
-def test_large_topk_routes_capture_and_replan(top_k, keys, dense):
+def test_large_topk_routes_capture_and_replan(top_k, keys, dense, rows):
     """Both routes stay exact when the payload and the plan change on replay."""
-    rows = 64
     q, weights, k, scales = _inputs(rows, keys, seed=5)
     op = _wrapper(top_k, rows, keys)
     qo = torch.tensor([0, rows], device="cuda", dtype=torch.int32)

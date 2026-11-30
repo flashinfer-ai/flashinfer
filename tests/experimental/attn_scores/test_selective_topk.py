@@ -1146,6 +1146,12 @@ def _check_selective_capacity_padding(
         ("fp8", "relu_strict", torch.float32, torch.bfloat16, 4, 4096, 16384),
         ("mxfp4", "native_bf16", torch.bfloat16, torch.bfloat16, 32, 4096, 16384),
         ("mxfp8", "native_fp16", torch.float16, torch.bfloat16, 4, 4096, 16384),
+        # the sampled H64 chain at the largest top_k, and generic chains above 4096
+        ("fp8", "relu_fast", torch.float32, torch.float32, 64, 16384, 65536),
+        ("fp8", "relu_strict", torch.float32, torch.float32, 32, 8192, 32768),
+        ("fp8", "relu_strict", torch.float32, torch.float32, 32, 16384, 65536),
+        ("mxfp4", "relu_fast", torch.float32, torch.float32, 64, 8192, 32768),
+        ("fp8", "relu_strict", torch.float32, torch.bfloat16, 4, 8192, 32768),
     ],
 )
 def test_cutedsl_precision_modes_against_oracle(

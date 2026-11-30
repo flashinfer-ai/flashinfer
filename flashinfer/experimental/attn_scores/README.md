@@ -29,8 +29,9 @@ the physical key count N of the wrapper (`num_keys`):
   sampled threshold prunes little, so this route skips sampling, candidate
   records and recovery, and holds one FP32 score per (query row, key) instead
   of the candidate arena.
-- longer contexts, and half-precision logits: the sampled chain, with rows
-  barely wider than TopK selected in place instead of through recovery.
+- longer contexts, and half-precision logits: the sampled chain. Outside the
+  native half-precision math modes, rows barely wider than TopK are selected
+  in place instead of through recovery.
 
 H4/H32 and block-scaled inputs run the generic sampled chain for these TopK
 values. They are exact but not tuned. Measured on B200 with FP8 inputs and
