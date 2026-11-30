@@ -236,8 +236,9 @@ class SwappedGroupedGemm:
         block-scaled chain's body (0: the format's one swizzle atom of K; a multiple of the instruction's K step: several
         atoms, the MXFP8 classes' two-atom decode stage), a placement of the same fold; ``plan_in_kernel``: the decode form
         of the block-scaled gather record -- the scale-factor warp builds the group tables and the dense row map from the
-        routing's ids itself (``PLAN_MAX_SLOTS`` slots, ``PLAN_MAX_E`` experts), the plan launch gone; the first CTA stores
-        ``counts`` and ``dest`` for the kernels after it. The same integers as the plan kernel's."""
+        routing's ids itself (``PLAN_MAX_SLOTS`` slots, ``PLAN_MAX_E`` experts), the plan launch gone; every CTA stores
+        ``counts`` and ``dest`` for the kernels after it (identical values; the grid has one CTA along x, the index the
+        store tests, and the body reads only its shared-memory tables). The same integers as the plan kernel's."""
         if isinstance(chain, str):
             chain = GroupedChain.legacy(chain, "bf16")
         assert isinstance(chain, GroupedEpilogueBlock), chain
@@ -494,7 +495,8 @@ class SwappedGroupedGemm:
     ):
         """:meth:`block_scaled_quant_gathered` with the plan built in the kernel: ``ids [>= n_slots]`` the routing's expert ids in
         slot order (an id outside the expert range is a dropped slot; slot ``i`` is token ``i // k_div``), ``counts [E]`` and
-        ``dest [n_slots]`` written by the first CTA (the plan kernel's integers) for the kernels after this one."""
+        ``dest [n_slots]`` written by every CTA of the one-wide grid (the plan kernel's integers) for the kernels after this
+        one."""
         assert self.gather and self.plan_in_kernel and self.operands.block_scaled
         assert self.chain.quant and not self.chain.operands, self.chain
         self._launch(
@@ -1066,7 +1068,8 @@ class SwappedGroupedGemm:
                     # the plan from the ids: the histogram by shared-memory atomics (integers: exact in every order), the
                     # tables from it, the rank of every slot = its group's offset + the slots of its expert before it
                     # (the expert's membership mask over the slots, each lane adding its own bit: a sum of distinct bits is
-                    # their union); the dense row map for the producers; the first CTA stores counts and dest
+                    # their union); the dense row map for the producers; every CTA stores counts and dest (the grid is one
+                    # CTA wide along x, the index tested below; the values are identical and the body reads only its tables)
                     lane = cute.arch.lane_idx()
                     s_hist = storage.plan_hist.get_tensor(cute.make_layout((MAX_E,)))
                     s_mask = storage.plan_mask.get_tensor(

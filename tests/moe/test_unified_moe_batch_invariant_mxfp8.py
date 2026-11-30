@@ -458,6 +458,12 @@ def test_swapped_k_block_is_a_shape_rule():
         assert swapped_kernel_name(cfg, mx, k_block=256).endswith(
             "_kb256"
         ) and not swapped_kernel_name(cfg, mx).endswith("_kb256")
+        # one source for the stage: a record carrying its k-block and the explicit argument name the same object, with
+        # one token; the argument wins over the record
+        rec = dataclasses.replace(cfg, k_block=256)
+        assert swapped_kernel_name(rec, mx) == swapped_kernel_name(cfg, mx, k_block=256)
+        assert swapped_kernel_name(rec, mx).count("_kb") == 1
+        assert swapped_kernel_name(rec, mx, k_block=128).endswith("_kb128")
         assert can_implement_swapped_mxfp8(cfg, 256, 2048, 8, f32, fmt, 256)
         assert not can_implement_swapped_mxfp8(cfg, 256, 640, 8, f32, fmt, 256), (
             "a k-block that does not divide K is refused"

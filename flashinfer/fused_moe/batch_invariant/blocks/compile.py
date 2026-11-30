@@ -470,7 +470,8 @@ def swapped_kernel_name(
     """``swapped_<format>_<chain>_<record>[_gather][_sflin][_kb<K>][_e<W>][_ikp]``: the swapped record (its weight and token tiles)
     names the object beside the chain; the bf16 gather form (the token box gathered from the unpermuted rows) appends ``_gather``
     (the block-scaled gather record carries its own suffix), the linear scale source ``_sflin``; a block-scaled body's stage of
-    ``k_block`` elements of K (the MXFP8 classes' two-atom stage) appends ``_kb<k_block>``; an epilogue over several warpgroups
+    ``k_block`` elements of K (the MXFP8 classes' two-atom stage; the record's own ``k_block`` when the argument is 0: one
+    value names the object and sets the compiled stage) appends ``_kb<k_block>``; an epilogue over several warpgroups
     (the chains on the shared swapped epilogue at the wider token tiles) ``_e<W>``; the in-kernel plan ``_ikp``. The scale
     source is the gather form's: the box form reads the 128x4 buffer alone, so ``sf_src="linear"`` with a box record is
     refused (two objects under one name otherwise)."""
@@ -480,12 +481,13 @@ def swapped_kernel_name(
             "sf_src='linear' is the gather form's scale source (gather=True or a record with gather_a); the box form "
             "reads the 128x4 scale buffer"
         )
-    knobs = dataclasses.replace(cfg, grid_clusters=0)
+    kb = k_block or cfg.k_block
+    knobs = dataclasses.replace(cfg, grid_clusters=0, k_block=0)
     return jit.sanitize_symbol_name(
         f"swapped_{fmt_tag(chain.in_fmt)}_{chain.describe()}_{knobs.describe()}"
         + ("_gather" if gather else "")
         + ("_sflin" if sf_src == "linear" else "")
-        + (f"_kb{k_block}" if k_block else "")
+        + (f"_kb{kb}" if kb else "")
         + ("_ikp" if plan_in_kernel else "")
         + (
             f"_e{_swap_epi_wgs(chain, knobs.tile_n)}"
@@ -756,10 +758,12 @@ def get_compiled_swapped(
     gather form ``kernel(x2, src, k_div, w3, out2, counts, grid)`` (the bf16 classes); the block-scaled gather record
     (``cfg.gather_a``): ``kernel(x3, sfx, src, k_div, w3, sfw, out2, [out_sf,] counts, [alpha, pts, [aux,]] grid)`` -- ``x (T,
     K/2, 1)`` the unpermuted packed token rows, ``sfx`` their flat scale buffer (``sf_src``), ``pts (T,)`` or ``(1,)``.
-    ``k_block``: a block-scaled body's K elements per stage (0: the format's atom), one object per value."""
+    ``k_block``: a block-scaled body's K elements per stage (0: the record's own ``k_block``, else the format's atom), one
+    object per value; the name's token and the compiled stage come from that one value."""
     chain = as_chain(chain, out_fmt)
     assert is_swapped_record(cfg, chain.in_fmt), (cfg, chain.in_fmt)
     assert sf_src in ("128x4", "linear"), sf_src
+    k_block = k_block or cfg.k_block
     name = swapped_kernel_name(
         cfg,
         chain,

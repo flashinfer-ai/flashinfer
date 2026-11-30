@@ -4874,7 +4874,8 @@ def test_tuned_gather_winner_replayed_on_a_linear_pack_takes_the_box_form(pair):
         if can_implement_swapped_blockscaled(c, 2 * I, H, E, W.chain1, in1)
     )
     independent = _tactic_fp4(twin, runner._ranked(T, H)[1][0])
-    assert independent[7] and not independent[15]
+    c1_ind, c2_ind = _configs_from_tactic_fp4(independent)
+    assert c1_ind.gather_a and not c2_ind.gather_a
     replayed = gather + [independent]
     for t in replayed:
         out = runner.forward(runner.pack_inputs(actlin, W_pack), tactic=t)
