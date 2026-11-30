@@ -24083,6 +24083,18 @@ V6_NATIVE_E2 = 32
 V6_NATIVE_E2_FORCE = 64
 V6_NATIVE_E2_TAKEN = 4
 _E2_NATIVE_PARAMS = _e2_native_params()
+
+
+def _v6_native_param_parts_e2(e2_params: bytes) -> dict[str, tuple[bytes, bytes]]:
+    """The parts of ``_v6_native_params`` per arch with the slow-gate words ``e2_params`` after the tail, so a call
+    of the slow-gate pass joins its parameter words in one concatenation."""
+    return {
+        arch: (head, tail + e2_params)
+        for arch, (head, tail) in _V6_NATIVE_PARAM_PARTS.items()
+    }
+
+
+_V6_NATIVE_PARAM_PARTS_E2 = _v6_native_param_parts_e2(_E2_NATIVE_PARAMS)
 _E2_NATIVE_FLAGS = {"auto": V6_NATIVE_E2, "force": V6_NATIVE_E2 | V6_NATIVE_E2_FORCE}
 
 
@@ -24146,9 +24158,9 @@ def prefill_v6_launch(
     alt_name = _E2_ALT_PROGRAMS.get(arch) if state_dtype == "f32" and not pool else None
     e2 = 0 if alt_name is None else _E2_NATIVE_FLAGS.get(E2_MODE, 0)
     if native is not None:
-        params = _v6_native_params(arch, H)
-        if e2:
-            params += _E2_NATIVE_PARAMS
+        # ``_v6_native_params``, with the slow-gate words after them when the pass runs
+        head, tail = (_V6_NATIVE_PARAM_PARTS_E2 if e2 else _V6_NATIVE_PARAM_PARTS)[arch]
+        params = head + _V6_INT64.pack(split_span_min(H, arch)) + tail
     if hybrid and rows is not None and n in rows[1]:
         # HYBRID ROWS may take the call; without one-token rows it returns the whole batch's launch
         if native is not None:

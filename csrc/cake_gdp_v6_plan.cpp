@@ -1218,6 +1218,10 @@ i64 E2WholeAt(const Vec<i64>& E) {
 // -1 outside the classes.  O(1): the batch's sequences by length.
 i64 E2Whole(const Vec<i64>& E, const Batch& bt) {
   if (bt.empty || bt.by_len.size() > 2) return -1;
+  const i64 at = E2WholeAt(E);
+  bool heads = false;  // a class of the batch's heads (before the batch's sequences are read)
+  for (i64 c = 0; c < E[at + 1] && !heads; ++c) heads = E[at + 2 + 4 * c] == bt.H;
+  if (!heads) return -1;
   i64 q = -1, len = 0, ones = 0;
   for (const auto& [l, seqs] : bt.by_len) {
     if (l == 1) {
@@ -1229,7 +1233,6 @@ i64 E2Whole(const Vec<i64>& E, const Batch& bt) {
     }
   }
   if (q < 0) return -1;
-  const i64 at = E2WholeAt(E);
   for (i64 c = 0; c < E[at + 1]; ++c) {
     const i64* k = &E[at + 2 + 4 * c];
     if (bt.H == k[0] && len == k[1] && ones >= k[2] && ones <= k[3]) return q;
@@ -1422,16 +1425,16 @@ Choice ChooseIn(Chooser& ch, Cands& cs, PickPrep* keep = nullptr) {
 int E2FromPlan(Chooser& ch, const SplitCand& cand, const Plan& plan, bool record, const Vec<i64>& E,
                bool force, E2Pick& pick);
 
-// The pick of a batch; with ``e2`` (the E2Param words) the slow-gate pass of a split pick too
-// (``force``: E2_MODE "force").
+// The pick of a batch; with ``e2`` (the E2Param words, on the slow-gate search route) the slow-gate
+// pass of a split pick too (``force``: E2_MODE "force").
 Choice Choose(const Params& P, const Batch& bt, bool judge, const Vec<i64>* e2 = nullptr,
               bool force = false) {
   Chooser ch(P, bt, judge);
   Cands cs = MakeCands(P, bt, ch);
   Choice choice = ChooseIn(ch, cs);
   choice.record_cuts = RecordCuts(ch, choice.cand, choice.plan);
-  // a batch of the whole-sequence classes is decided by ``SlowGate`` alone
-  if (e2 != nullptr && choice.cand != nullptr && choice.plan.split && E2Whole(*e2, bt) < 0)
+  // ``e2`` on the search route only (``RouteE2``)
+  if (e2 != nullptr && choice.cand != nullptr && choice.plan.split)
     choice.e2 =
         E2FromPlan(ch, *choice.cand, choice.plan, choice.record_cuts, *e2, force, choice.e2pick);
   choice.cand = nullptr;  // ``cs`` ends here
@@ -1509,20 +1512,25 @@ void AppendItems(const Choice& choice, const Vec<i64>& cu, i64 sm_count, int64_t
   TVM_FFI_ICHECK(plan.grid >= 1 && plan.grid <= sm_count)
       << "cake_gdp_v6_plan: grid " << plan.grid << " outside 1.." << sm_count;
   bool csr = flags & (plan.split ? 1 : 4), guard = flags & (plan.split ? 2 : 8);
-  size_t head = words.size();
-  words.reserve(head + 4 * std::max<size_t>(plan.rows.size(), 1) + (csr ? plan.offsets.size() : 0) +
-                (guard ? cu.size() + 1 : 0));
-  if (plan.rows.empty()) words.insert(words.end(), 4, 0);
-  for (const Row& r : plan.rows)
-    for (i64 v : r) words.push_back(static_cast<int32_t>(v));
-  if (csr) {
-    TVM_FFI_ICHECK(!plan.offsets.empty())
-        << "cake_gdp_v6_plan: the csr build runs a plan with row offsets";
-    for (i64 o : plan.offsets) words.push_back(static_cast<int32_t>(o));
+  const size_t head = words.size();
+  TVM_FFI_ICHECK(!csr || !plan.offsets.empty())
+      << "cake_gdp_v6_plan: the csr build runs a plan with row offsets";
+  // sized once, then written in place: the rows (one zero row when none), the csr offsets and
+  // the guard
+  words.resize(head + 4 * std::max<size_t>(plan.rows.size(), 1) + (csr ? plan.offsets.size() : 0) +
+               (guard ? cu.size() + 1 : 0));
+  int32_t* d = words.data() + head;
+  if (plan.rows.empty()) d += 4;
+  for (const Row& r : plan.rows) {
+    d[0] = static_cast<int32_t>(r[0]), d[1] = static_cast<int32_t>(r[1]);
+    d[2] = static_cast<int32_t>(r[2]), d[3] = static_cast<int32_t>(r[3]);
+    d += 4;
   }
+  if (csr)
+    for (i64 o : plan.offsets) *d++ = static_cast<int32_t>(o);
   if (guard) {
-    words.push_back(static_cast<int32_t>(cu.size() - 1));
-    for (i64 c : cu) words.push_back(static_cast<int32_t>(c));
+    *d++ = static_cast<int32_t>(cu.size() - 1);
+    for (i64 c : cu) *d++ = static_cast<int32_t>(c);
   }
   words[0] = static_cast<int32_t>(choice.name);
   words[1] = (plan.split ? 1 : 0) | (choice.record_cuts ? 2 : 0);
@@ -1566,44 +1574,56 @@ i64 E2AltTime(const Params& P, const Batch& bt, const Vec<i64>& load0, const Vec
 // stable sort when they are many
 void E2Ctas(const Vec<i64>& load0, i64 sm, Vec<i64>& ctas) {
   ctas.resize(sm);
-  Vec<i64> vals;
-  for (i64 b = 0; b < sm && static_cast<i64>(vals.size()) <= 16; ++b)
-    if (std::find(vals.begin(), vals.end(), load0[b]) == vals.end()) vals.push_back(load0[b]);
-  if (static_cast<i64>(vals.size()) <= 16) {
-    std::sort(vals.begin(), vals.end());
-    Vec<i64> at(vals.size() + 1, 0);
-    for (i64 b = 0; b < sm; ++b)
-      ++at[1 + (std::lower_bound(vals.begin(), vals.end(), load0[b]) - vals.begin())];
-    for (size_t v = 0; v + 1 < at.size(); ++v) at[v + 1] += at[v];
-    for (i64 b = 0; b < sm; ++b)
-      ctas[at[std::lower_bound(vals.begin(), vals.end(), load0[b]) - vals.begin()]++] = b;
-  } else {
-    std::iota(ctas.begin(), ctas.end(), 0);
-    std::stable_sort(ctas.begin(), ctas.end(), [&](i64 a, i64 b) { return load0[a] < load0[b]; });
+  // each CTA's distinct load, one pass (at most 16 values)
+  i64 vals[16];
+  int nv = 0;
+  Vec<uint8_t> idx(sm);
+  i64 b = 0;
+  for (; b < sm; ++b) {
+    int v = 0;
+    while (v < nv && vals[v] != load0[b]) ++v;
+    if (v == nv) {
+      if (nv == 16) break;
+      vals[nv++] = load0[b];
+    }
+    idx[b] = static_cast<uint8_t>(v);
   }
+  if (b < sm) {  // more distinct loads: a stable sort
+    std::iota(ctas.begin(), ctas.end(), 0);
+    std::stable_sort(ctas.begin(), ctas.end(), [&](i64 a, i64 c) { return load0[a] < load0[c]; });
+    return;
+  }
+  // the CTAs counted by the rank of their load, in index order per load
+  int rank[16], at[17] = {0};
+  for (int v = 0; v < nv; ++v) {
+    rank[v] = 0;
+    for (int u = 0; u < nv; ++u) rank[v] += vals[u] < vals[v];
+  }
+  for (b = 0; b < sm; ++b) ++at[rank[idx[b]] + 1];
+  for (int v = 0; v < nv; ++v) at[v + 1] += at[v];
+  for (b = 0; b < sm; ++b) ctas[at[rank[idx[b]]]++] = b;
 }
 
-// ``_e2_layouts`` and the pick of ``_e2_apply``: the layout of the long sequences ``longs`` of
-// least worst regret over the needs, placed on the CTAs by ``load0`` (the CTAs' load of the rows
-// of the other sequences); false when no layout fits.  Of each form (kind 0: one span,
-// ``lead = S``; kind 1: a lead row, ``lead = min(cap, S + W)``, where it differs from S) the
-// E2_LAYOUTS_KEPT least spans of the candidate set that fit.  A form's row count only falls as S
-// grows, so the spans that fit are those from the least one that fits, ``fit[k]`` (a bisection),
-// and the candidates below the lesser of the two are never read (each candidate stream falls as
-// its piece count grows).
-bool E2PickLayout(const Params& P, const Vec<i64>& E, const Batch& bt, const Vec<i64>& longs,
-                  const Vec<i64>& load0, E2Pick& pick) {
-  const i64 H = bt.H, n = bt.n, sm = bt.sm;
-  const i64 nneeds = E[kE2NumNeeds];
-  const i64* needs = &E[kE2Needs];
-  const i64 near = P[kNearChunks];
-  const i64 Wslow = E[kE2WSlow], align = SplitAlign(n), cap = near / align * align;
-  const i64 Wlead = Wslow / align * align, kept = E[kE2Kept];
+// ``lead`` of the form ``k`` of the span S (``_e2_layouts``): kind 0 one span (``lead = S``), kind
+// 1 a lead row (``lead = min(cap, S + W)``, W E2_W_SLOW aligned down)
+i64 E2Lead(const Params& P, const Vec<i64>& E, i64 align, i64 S, int k) {
+  return k == 0 ? S : std::min(P[kNearChunks] / align * align, S + E[kE2WSlow] / align * align);
+}
+
+// ``_e2_layouts``: the candidate spans ``kinds[k]`` (ascending) of each form ``k`` of the long
+// sequences ``longs``; false when no layout fits.  Of each form the E2_LAYOUTS_KEPT least spans of
+// the candidate set that fit.  A form's row count only falls as S grows, so the spans that fit are
+// those from the least one that fits, ``fit[k]`` (a bisection), and the candidates below the lesser
+// of the two are never read (each candidate stream falls as its piece count grows).
+bool E2Spans(const Params& P, const Vec<i64>& E, const Batch& bt, const Vec<i64>& longs,
+             Vec<i64> (&kinds)[2]) {
+  const i64 H = bt.H, sm = bt.sm;
+  const i64 Wslow = E[kE2WSlow], align = SplitAlign(bt.n), cap = P[kNearChunks] / align * align;
+  const i64 kept = E[kE2Kept], smax_p = P[kSplitMax];
   if (kept <= 0 || longs.empty()) return false;
   auto up = [&](i64 x) { return std::max(align, CeilDiv(x, align) * align); };
-  auto lead_of = [&](i64 S, int k) { return k == 0 ? S : std::min(cap, S + Wlead); };
   auto fits = [&](i64 S, int k) {
-    const i64 lead = lead_of(S, k);
+    const i64 lead = E2Lead(P, E, align, S, k);
     i64 top = 0, sum = 0;
     for (i64 q : longs) {
       const i64 chunks = bt.chunks[q];
@@ -1611,7 +1631,7 @@ bool E2PickLayout(const Params& P, const Vec<i64>& E, const Batch& bt, const Vec
       top = std::max(top, ps);
       sum += ps;
     }
-    return top <= P[kSplitMax] && H * sum <= sm;
+    return top <= smax_p && H * sum <= sm;
   };
   i64 smax = align;  // the largest candidate: ``up(chunks)`` of the longest sequence (p = 1)
   for (i64 q : longs) smax = std::max(smax, up(bt.chunks[q]));
@@ -1632,10 +1652,11 @@ bool E2PickLayout(const Params& P, const Vec<i64>& E, const Batch& bt, const Vec
   }
   const i64 floor_s = std::min(fit[0], fit[1]);
   if (floor_s == kNone) return false;
-  Vec<i64> kinds[2];
+  kinds[0].reserve(kept);
+  kinds[1].reserve(kept);
   auto offer = [&](i64 S) {
     for (int k = 0; k < 2; ++k) {
-      if (S < fit[k] || (k == 1 && lead_of(S, 1) == S)) continue;
+      if (S < fit[k] || (k == 1 && E2Lead(P, E, align, S, 1) == S)) continue;
       Vec<i64>& v = kinds[k];
       const size_t at = std::lower_bound(v.begin(), v.end(), S) - v.begin();
       if (at < v.size() && v[at] == S) continue;
@@ -1648,39 +1669,75 @@ bool E2PickLayout(const Params& P, const Vec<i64>& E, const Batch& bt, const Vec
   };
   for (i64 q : longs) {
     const i64 chunks = bt.chunks[q];
-    for (i64 p = 1; p <= P[kSplitMax]; ++p) {
+    for (i64 p = 1; p <= smax_p; ++p) {
       const i64 S = up(CeilDiv(chunks, p));
       if (S < floor_s) break;
       offer(S);
     }
-    for (i64 p = 1; p <= P[kSplitMax]; ++p) {
+    for (i64 p = 1; p <= smax_p; ++p) {
       const i64 S = up(CeilDiv(chunks - Wslow, p));
       if (S < floor_s) break;
       offer(S);
     }
-    for (i64 p = 2; p <= P[kSplitMax]; ++p) {
+    for (i64 p = 2; p <= smax_p; ++p) {
       const i64 S = up(CeilDiv(chunks - cap, p - 1));
       if (S < floor_s) break;
       offer(S);
     }
   }
-  if (kinds[0].empty() && kinds[1].empty()) return false;
+  return !(kinds[0].empty() && kinds[1].empty());
+}
+
+// The costliest row of the layout ``(S, lead)`` of the long sequences ``longs`` at the need W
+// (``_e2_row_cost`` of its pieces, ``_e2_cuts``): ``_e2_alt_time`` of the layout at W, whatever
+// its placement, is at least ``fixed`` plus this (a CTA's load of the other rows is not negative)
+i64 E2TopRow(const Params& P, const Batch& bt, const Vec<i64>& longs, i64 S, i64 lead, i64 W) {
+  i64 top = 0;
+  for (i64 q : longs) {
+    const i64 chunks = bt.chunks[q];
+    if (lead >= chunks) {
+      top = std::max(top, E2RowCost(P, chunks, 0, chunks, W));
+      continue;
+    }
+    top = std::max(top, E2RowCost(P, chunks, 0, lead, W));
+    for (i64 cut = lead; cut < chunks; cut += S)
+      top = std::max(top, E2RowCost(P, chunks, cut, S, W));
+  }
+  return top;
+}
+
+// The pick of ``_e2_apply`` among the candidate spans ``kinds`` (``E2Spans``): the layout of least
+// worst regret over the needs, placed on the CTAs by ``load0`` (the CTAs' load of the rows of the
+// other sequences).
+void E2PickLayout(const Params& P, const Vec<i64>& E, const Batch& bt, const Vec<i64>& longs,
+                  const Vec<i64> (&kinds)[2], const Vec<i64>& load0, E2Pick& pick) {
+  const i64 H = bt.H, sm = bt.sm;
+  const i64 nneeds = E[kE2NumNeeds];
+  const i64* needs = &E[kE2Needs];
+  const i64 Wslow = E[kE2WSlow], align = SplitAlign(bt.n);
   // ``_e2_place``: the CTAs by (load, index)
   Vec<i64>& ctas = pick.ctas;
   E2Ctas(load0, sm, ctas);
   // the candidates, the rows of each by (-cost at E2_W_SLOW, index)
   Vec<E2Layout> cands;
-  Vec<std::array<i64, 2>> cuts;
+  cands.reserve(kinds[0].size() + kinds[1].size());
   Vec<i64> pcost;
   for (int k = 0; k < 2; ++k)
     for (i64 S : kinds[k]) {
-      E2Layout c{S, lead_of(S, k), {}, {}, {}};
-      for (i64 q : longs) {
-        E2Cuts(bt.chunks[q], S, c.lead, cuts);
-        for (const auto& [cut, span] : cuts) c.pieces.push_back({q, cut, span});
-      }
-      const i64 np = c.pieces.size();
+      E2Layout c{S, E2Lead(P, E, align, S, k), {}, {}, {}};
+      i64 np = 0;
+      for (i64 q : longs) np += c.lead >= bt.chunks[q] ? 1 : 1 + CeilDiv(bt.chunks[q] - c.lead, S);
       TVM_FFI_ICHECK(H * np <= sm) << "cake_gdp_v6_plan: a slow-gate layout of more rows than CTAs";
+      c.pieces.reserve(np);
+      for (i64 q : longs) {  // ``_e2_cuts``
+        const i64 chunks = bt.chunks[q];
+        if (c.lead >= chunks) {
+          c.pieces.push_back({q, 0, chunks});
+          continue;
+        }
+        c.pieces.push_back({q, 0, c.lead});
+        for (i64 cut = c.lead; cut < chunks; cut += S) c.pieces.push_back({q, cut, S});
+      }
       pcost.resize(np);
       for (i64 p = 0; p < np; ++p)
         pcost[p] = E2RowCost(P, bt.chunks[c.pieces[p][0]], c.pieces[p][1], c.pieces[p][2], Wslow);
@@ -1690,8 +1747,22 @@ bool E2PickLayout(const Params& P, const Vec<i64>& E, const Batch& bt, const Vec
         for (; b > 0 && pcost[c.sorted[b - 1]] < pcost[a]; --b) c.sorted[b] = c.sorted[b - 1];
         c.sorted[b] = a;
       }
-      for (i64 j = 0; j < nneeds; ++j)
-        c.times.push_back(E2AltTime(P, bt, load0, ctas, c, needs[j]));
+      // ``E2AltTime`` at every need in one pass over the rows: the j-th piece's heads go to
+      // ctas[j H .. j H + H - 1], the last of them the most loaded; a row's cost is its span part
+      // plus, past cut 0, the warm-up of the need
+      c.times.assign(nneeds, H * np < sm ? load0[ctas[sm - 1]] : 0);
+      for (i64 j = 0; j < np; ++j) {
+        const auto& pc = c.pieces[c.sorted[j]];
+        const i64 at = load0[ctas[j * H + H - 1]];
+        const i64 chunks = bt.chunks[pc[0]], cut = pc[1];
+        const i64 span = (std::min(cut + pc[2], chunks) - cut) * P[kChunk] + P[kItem];
+        for (i64 k = 0; k < nneeds; ++k) {
+          const i64 cost =
+              cut ? span + std::max(P[kWarmup], std::min(needs[k], cut) * P[kChunk]) : span;
+          c.times[k] = std::max(c.times[k], at + cost);
+        }
+      }
+      for (i64 k = 0; k < nneeds; ++k) c.times[k] += P[kFixed];
       cands.push_back(std::move(c));
     }
   Vec<i64> least(nneeds);
@@ -1699,16 +1770,15 @@ bool E2PickLayout(const Params& P, const Vec<i64>& E, const Batch& bt, const Vec
     least[j] = cands[0].times[j];
     for (const E2Layout& c : cands) least[j] = std::min(least[j], c.times[j]);
   }
-  const E2Layout* best = nullptr;
+  E2Layout* best = nullptr;
   std::array<i64, 3> best_key{};
-  for (const E2Layout& c : cands) {
+  for (E2Layout& c : cands) {
     i64 worst = 0;
     for (i64 j = 0; j < nneeds; ++j) worst = std::max(worst, FloorDiv(c.times[j] * 1000, least[j]));
     std::array<i64, 3> key{worst, -c.S, -c.lead};
     if (best == nullptr || key < best_key) best = &c, best_key = key;
   }
-  pick.best = *best;
-  return true;
+  pick.best = std::move(*best);
 }
 
 // The band rule and the switch need of ``_e2_apply``: false when the picked layout is not
@@ -1724,10 +1794,17 @@ bool E2Switch(const Params& P, const Vec<i64>& E, const Batch& bt, const Vec<i64
   auto faster = [&](i64 W, i64 percent) {
     return E2AltTime(P, bt, load0, pick.ctas, pick.best, W) * (100 + percent) <= 100 * scen(W);
   };
-  if (!faster(Wslow, E[kE2Band])) return false;
+  // the band rule at E2_W_SLOW: the picked layout's time there when it is one of the needs
+  const i64* need = std::find(&E[kE2Needs], &E[kE2Needs] + nneeds, Wslow);
+  const i64 at_slow = need - &E[kE2Needs];
+  const i64 alt_slow = at_slow < nneeds ? pick.best.times[at_slow]
+                                        : E2AltTime(P, bt, load0, pick.ctas, pick.best, Wslow);
+  if (alt_slow * (100 + E[kE2Band]) > 100 * scen(Wslow)) return false;
   i64 lo = 0, hi = std::find(sw, sw + nsw, Wslow) - sw;
   TVM_FFI_ICHECK(hi < nsw) << "cake_gdp_v6_plan: the switch needs hold no " << Wslow;
-  while (lo < hi) {
+  // once every need left in [lo, hi] is at most E2_WSW_MIN the switch need is E2_WSW_MIN, so the
+  // search stops there (the same need as the full bisection)
+  while (lo < hi && sw[hi] > E[kE2WswMin]) {
     i64 mid = (lo + hi) / 2;
     if (faster(sw[mid], 0)) {
       hi = mid;
@@ -1764,6 +1841,70 @@ int E2FromPlan(Chooser& ch, const SplitCand& cand, const Plan& plan, bool record
   for (i64 q : cand.longs) cut_seq[q] = 1;
   for (i64 q : longs)
     if (!cut_seq[q]) return -1;
+  Vec<i64> kinds[2];
+  if (!E2Spans(P, E, bt, longs, kinds)) return 0;
+  // ``_v6_scenario_time`` of the plan at W (the near-start rule unless ``record``)
+  const i64 C = P[kChunk], I = P[kItem], Wu = P[kWarmup];
+  Vec<i64> loads;
+  i64 memo_w = -1, memo_t = 0;  // the last need's time (the band rule reads E2_W_SLOW twice)
+  auto scen = [&](i64 W) {
+    if (W == memo_w) return memo_t;
+    const bool live = W <= P[kWarmupCap];
+    const i64 warm = live ? std::max(Wu, W * C) : 0;
+    loads.assign(plan.fixed.begin(), plan.fixed.end());
+    i64 c = 0;  // the CTA of the next cut row (round-robin)
+    for (i64 q : cand.longs) {
+      const i64 chunks = bt.chunks[q];
+      const Decision d = cand.dec.at(chunks);
+      const CutShape& cs = ch.model.Shape(chunks, d);
+      const bool longer = !record && chunks > near;
+      const i64 R = static_cast<i64>(cs.rows.size());
+      // the cost of the shape's row j at W
+      auto cost = [&](i64 j) {
+        const Row& r = cs.rows[j];
+        const i64 cut = r[2], next = cut + cs.ks[j];
+        if (cut == 0) {
+          i64 end = longer ? next : chunks;
+          if (!longer && live && next < chunks) {
+            // the first cut at or past W from ``next`` in steps of the span (or slot)
+            const i64 step = r[3] > 0 ? r[3] : -r[3];
+            const i64 past = next < W ? next + CeilDiv(W - next, step) * step : next;
+            end = std::min(past, chunks);
+          }
+          return end * C + I;
+        }
+        if (longer) return (next - cut) * C + I + std::max(Wu, std::min(cut, W) * C);
+        return live && cut >= W ? (next - cut) * C + I + warm : I;
+      };
+      if (d.p > 0 && R == d.p * H) {
+        // ``MakeCutShape``'s rows of d.p cuts: cut-major, the H heads of a cut alike
+        for (i64 j = 0; j < R; j += H) {
+          const i64 v = cost(j);
+          for (i64 h = 0; h < H; ++h, c = c + 1 == G ? 0 : c + 1) loads[c] += v;
+        }
+        continue;
+      }
+      for (i64 j = 0; j < R; ++j, c = c + 1 == G ? 0 : c + 1)
+        if (cs.kinds[j] >= 0) loads[c] += cost(j);  // a pad row (kind -1): no cost
+    }
+    i64 top = 0;
+    for (i64 v : loads) top = std::max(top, v);
+    memo_w = W;
+    memo_t = P[kFixed] + top;
+    return memo_t;
+  };
+  if (!force) {
+    // the band rule before any placement: a layout's ``_e2_alt_time`` at E2_W_SLOW is at least
+    // ``fixed`` plus its costliest row (``E2TopRow``), so when the least of these over the
+    // candidates is not E2_BAND_PERCENT faster than the plan, the band rejects the pick (as
+    // ``E2Switch`` would) without the placement
+    const i64 align = SplitAlign(bt.n), Wslow = E[kE2WSlow];
+    i64 least = std::numeric_limits<i64>::max();
+    for (int k = 0; k < 2; ++k)
+      for (i64 S : kinds[k])
+        least = std::min(least, E2TopRow(P, bt, longs, S, E2Lead(P, E, align, S, k), Wslow));
+    if ((P[kFixed] + least) * (100 + E[kE2Band]) > 100 * scen(Wslow)) return 0;
+  }
   // the CTAs' load of the other sequences' rows: the uncut rows, then the cut rows of the cut
   // sequences that are not long (their calibrated costs, ``SplitRowCost``)
   Vec<i64> load0(sm, 0);
@@ -1780,48 +1921,11 @@ int E2FromPlan(Chooser& ch, const SplitCand& cand, const Plan& plan, bool record
     const Vec<i64>& costs = ch.model.CutCosts(chunks, d, false);
     for (i64 j = 0; j < R; ++j, b = b + 1 == G ? 0 : b + 1) load0[b] += costs[j];
   }
-  if (!E2PickLayout(P, E, bt, longs, load0, pick)) return 0;
+  E2PickLayout(P, E, bt, longs, kinds, load0, pick);
   if (force) {
     pick.wsw = 0;
     return 1;
   }
-  // ``_v6_scenario_time`` of the plan at W (the near-start rule unless ``record``)
-  const i64 C = P[kChunk], I = P[kItem], Wu = P[kWarmup];
-  Vec<i64> loads;
-  auto scen = [&](i64 W) {
-    const bool live = W <= P[kWarmupCap];
-    const i64 warm = live ? std::max(Wu, W * C) : 0;
-    loads.assign(plan.fixed.begin(), plan.fixed.end());
-    i64 c = 0;  // the CTA of the next cut row (round-robin)
-    for (i64 q : cand.longs) {
-      const i64 chunks = bt.chunks[q];
-      const CutShape& cs = ch.model.Shape(chunks, cand.dec.at(chunks));
-      const bool longer = !record && chunks > near;
-      const i64 R = static_cast<i64>(cs.rows.size());
-      for (i64 j = 0; j < R; ++j, c = c + 1 == G ? 0 : c + 1) {
-        if (cs.kinds[j] < 0) continue;  // a pad row: no cost
-        const Row& r = cs.rows[j];
-        const i64 cut = r[2], next = cut + cs.ks[j];
-        if (cut == 0) {
-          i64 end = longer ? next : chunks;
-          if (!longer && live && next < chunks) {
-            const i64 step = r[3] > 0 ? r[3] : -r[3];
-            i64 past = next;
-            while (past < W) past += step;
-            end = std::min(past, chunks);
-          }
-          loads[c] += end * C + I;
-        } else if (longer) {
-          loads[c] += (next - cut) * C + I + std::max(Wu, std::min(cut, W) * C);
-        } else {
-          loads[c] += live && cut >= W ? (next - cut) * C + I + warm : I;
-        }
-      }
-    }
-    i64 top = 0;
-    for (i64 v : loads) top = std::max(top, v);
-    return P[kFixed] + top;
-  };
   return E2Switch(P, E, bt, load0, pick, scen) ? 1 : 0;
 }
 
@@ -1865,7 +1969,9 @@ bool E2Decide(const Params& P, const Vec<i64>& E, const Batch& bt, const int32_t
       Row r = row_at(i);
       if (!is_long[r[0]]) load0[b] += SplitRowCost(P, r, bt.chunks[r[0]], bt.lens[r[0]], n);
     }
-  if (!E2PickLayout(P, E, bt, longs, load0, pick)) return false;
+  Vec<i64> kinds[2];
+  if (!E2Spans(P, E, bt, longs, kinds)) return false;
+  E2PickLayout(P, E, bt, longs, kinds, load0, pick);
   if (force) {
     pick.wsw = 0;
     return true;
@@ -1956,68 +2062,78 @@ bool E2Decide(const Params& P, const Vec<i64>& E, const Batch& bt, const int32_t
   return E2Switch(P, E, bt, load0, pick, scen);
 }
 
-// The item words of the ``alt`` program for the pick: per CTA the plan's rows (those of a sequence
-// of the layout tagged, or dropped under "force"), then the slow-gate rows in row order; the csr
-// offsets, the plan guard and ``wsw``.  ``w``, ``nw``, ``grid``, ``count`` as ``E2Decide`` reads
-// them.
-void E2Emit(const Params& P, const Vec<i64>& E, const Batch& bt, const E2Pick& pick,
-            const int32_t* w, i64 nw, i64 grid, i64 count, bool force, Vec<int32_t>& out,
-            i64& grid_out, i64& rows_out) {
+// The result of the ``alt`` program's launch for the pick, as ``V6Launch`` returns it: the header
+// words of ``words`` (its first ``head``) with the split word's bit 2, the grid, the rows and the
+// word count of the slow-gate table, then that table: per CTA the plan's rows (those of a sequence
+// of the layout tagged ALT_FAST, or dropped under "force"), then its slow-gate row (the k-th row by
+// (-cost, index) goes to ``ctas[k]``, so each CTA takes at most one); the csr offsets, the plan
+// guard and ``wsw``.  The plan's item words follow the header of ``words``.  Written once, into
+// the returned bytes.
+tvm::ffi::Bytes E2Emit(const Vec<i64>& E, const Batch& bt, const E2Pick& pick,
+                       const Vec<int32_t>& words, size_t head, bool force) {
   const i64 H = bt.H;
-  auto row_at = [&](i64 i) { return Row{w[4 * i], w[4 * i + 1], w[4 * i + 2], w[4 * i + 3]}; };
-  const int32_t* off = &w[4 * count];
+  const int32_t* w = words.data() + head;
+  const i64 nw = static_cast<i64>(words.size() - head), grid = words[2], count = words[3];
   const i64 guard_at = 4 * count + grid + 1;
   TVM_FFI_ICHECK(nw >= guard_at) << "cake_gdp_v6_plan: " << nw << " item words for " << count
                                  << " rows and " << grid << " CTAs";
+  const int32_t* off = &w[4 * count];
   const E2Layout& best = pick.best;
   // the sequences of the layout (the long ones, or the whole-sequence layout's one)
   Vec<char> laid(bt.chunks.size(), 0);
   for (const auto& pc : best.pieces) laid[pc[0]] = 1;
-  auto is_long = [&](i64 q) { return laid[q] != 0; };
-  // the best layout's rows (row index piece * H + head) and their CTAs
+  // the slow-gate row of each CTA (row index piece * H + head; -1 none)
   const i64 np = best.pieces.size(), R = H * np;
-  Vec<i64> at(R, 0);
+  i64 G2 = std::max<i64>(grid, 1);
+  for (i64 k = 0; k < R; ++k) G2 = std::max(G2, pick.ctas[k] + 1);
+  TVM_FFI_ICHECK(G2 <= bt.sm) << "cake_gdp_v6_plan: slow-gate grid " << G2 << " outside 1.."
+                              << bt.sm;
+  Vec<i64> slow(G2, -1);
   for (i64 j = 0, k = 0; j < np; ++j)
-    for (i64 h = 0; h < H; ++h, ++k) at[best.sorted[j] * H + h] = pick.ctas[k];
-  const i64 G = std::max<i64>(grid, 1);
-  i64 G2 = G;
-  for (i64 b : at) G2 = std::max(G2, b + 1);
-  Vec<int32_t> csr(G2 + 1, 0);
-  for (i64 b = 0; b < grid; ++b) {
-    i64 kept = 0;
-    for (i64 i = off[b]; i < off[b + 1]; ++i) kept += !(force && is_long(w[4 * i]));
-    csr[b + 1] = kept;
-  }
-  for (i64 b : at) ++csr[b + 1];
-  for (i64 b = 0; b < G2; ++b) csr[b + 1] += csr[b];
-  const i64 nrows = csr[G2];
-  out.assign(4 * nrows + G2 + 1 + (nw - guard_at) + 1, 0);
-  Vec<int32_t> pos(csr.begin(), csr.end() - 1);
-  auto put = [&](i64 b, const Row& r) {
-    int32_t* d = &out[4 * pos[b]++];
-    for (int t = 0; t < 4; ++t) d[t] = static_cast<int32_t>(r[t]);
-  };
-  for (i64 b = 0; b < grid; ++b)
-    for (i64 i = off[b]; i < off[b + 1]; ++i) {
-      Row r = row_at(i);
-      if (is_long(r[0])) {
-        if (force) continue;
-        r[1] |= E[kE2KindFast] << E[kE2KindShift];
-      }
-      put(b, r);
-    }
+    for (i64 h = 0; h < H; ++h, ++k) slow[pick.ctas[k]] = best.sorted[j] * H + h;
+  i64 dropped = 0;
+  if (force)
+    for (i64 i = 0; i < count; ++i) dropped += laid[w[4 * i]];
+  const i64 nrows = count - dropped + R;
+  const i64 total = static_cast<i64>(head) + 4 * nrows + G2 + 1 + (nw - guard_at) + 1;
+  std::string buf(4 * total, '\0');
+  char* d = &buf[0];
+  auto put = [&](i64 at, const int32_t* v, i64 n) { std::memcpy(d + 4 * at, v, 4 * n); };
+  put(0, words.data(), head);
+  const int32_t hdr[4] = {words[1] | 4, static_cast<int32_t>(G2), static_cast<int32_t>(nrows),
+                          static_cast<int32_t>(total - static_cast<i64>(head))};
+  put(1, hdr, 4);
+  const int32_t fast = static_cast<int32_t>(E[kE2KindFast] << E[kE2KindShift]);
   const i64 tag = E[kE2KindSlow] << E[kE2KindShift] | (best.lead != best.S ? best.lead : 0)
                                                           << E[kE2LeadShift];
-  for (i64 p = 0, i = 0; p < np; ++p) {
-    const auto& pc = best.pieces[p];
-    for (i64 h = 0; h < H; ++h, ++i) put(at[i], Row{pc[0], h | tag, pc[1], pc[2]});
+  i64 at = static_cast<i64>(head), csr_at = at + 4 * nrows, n = 0;
+  const int32_t zero = 0;
+  put(csr_at, &zero, 1);
+  for (i64 b = 0; b < G2; ++b) {
+    if (b < grid)
+      for (i64 i = off[b]; i < off[b + 1]; ++i) {
+        int32_t r[4] = {w[4 * i], w[4 * i + 1], w[4 * i + 2], w[4 * i + 3]};
+        if (laid[r[0]]) {
+          if (force) continue;
+          r[1] |= fast;
+        }
+        put(at, r, 4);
+        at += 4, ++n;
+      }
+    if (slow[b] >= 0) {
+      const auto& pc = best.pieces[slow[b] / H];
+      const int32_t r[4] = {static_cast<int32_t>(pc[0]), static_cast<int32_t>(slow[b] % H | tag),
+                            static_cast<int32_t>(pc[1]), static_cast<int32_t>(pc[2])};
+      put(at, r, 4);
+      at += 4, ++n;
+    }
+    const int32_t c = static_cast<int32_t>(n);
+    put(csr_at + 1 + b, &c, 1);
   }
-  i64 o = 4 * nrows;
-  for (i64 b = 0; b <= G2; ++b) out[o++] = csr[b];
-  for (i64 i = guard_at; i < nw; ++i) out[o++] = w[i];
-  out[o++] = static_cast<int32_t>(pick.wsw);
-  grid_out = G2;
-  rows_out = nrows;
+  put(csr_at + G2 + 1, w + guard_at, nw - guard_at);
+  const int32_t wsw = static_cast<int32_t>(pick.wsw);
+  put(total - 1, &wsw, 1);
+  return tvm::ffi::Bytes(std::move(buf));
 }
 
 // The E2Param words of the ``params`` argument (after the parameter words), checked.
@@ -2052,16 +2168,40 @@ void E2WholePick(const Params& P, const Vec<i64>& E, const Batch& bt, const int3
   pick.wsw = force ? 0 : E[E2WholeAt(E)];
 }
 
+// The slow-gate ROUTE of a batch (flags bit 5), decided from the batch's shape in O(1) before any
+// layout search: ``kE2Whole`` a batch of the whole-sequence classes (``E2Whole``: its sequence
+// ``q``, no search), ``kE2Search`` a batch of a long sequence (more than V6_NEAR_START_CHUNKS
+// chunks: the layout search of ``E2FromPlan`` / ``E2Decide``), ``kE2None`` any other batch (the
+// pass would leave its launch as it is, so none runs).  A closed-form route of a further batch
+// class goes here, ahead of the search.
+enum E2RouteKind : int { kE2None, kE2Whole, kE2Search };
+struct E2Route {
+  E2RouteKind kind = kE2None;
+  i64 q = -1;
+};
+
+E2Route RouteE2(const Params& P, const Vec<i64>& E, const Batch& bt, int64_t flags) {
+  E2Route r;
+  if (!(flags & kE2)) return r;
+  r.q = E2Whole(E, bt);
+  if (r.q >= 0)
+    r.kind = kE2Whole;
+  else if (!bt.distinct.empty() && bt.distinct.back() > P[kNearChunks])
+    r.kind = kE2Search;
+  return r;
+}
+
 // The slow-gate pass on the result ``words`` of ``V6Launch`` / ``V6HybridLaunch`` (header words 0-4
 // as ``AppendItems`` writes them, the item words from ``head`` on) of the pick ``choice``: a split
 // launch in the band takes the ``alt`` program's item table, its grid and rows, and the split
 // word's bit 2.  A batch of the whole-sequence classes (``E2Whole``) always takes its layout;
 // otherwise the pick's own pass (``E2FromPlan``) decides when it could, else ``E2Decide``.
-void SlowGate(const Params& P, const Vec<i64>& E, const Batch& bt, int64_t flags,
-              const Choice& choice, Vec<int32_t>& words, size_t head) {
-  if (!(words[1] & 1)) return;
-  const i64 whole = E2Whole(E, bt);
-  if (whole < 0 && choice.e2 == 0) return;
+bool SlowGate(const Params& P, const Vec<i64>& E, const Batch& bt, int64_t flags,
+              const E2Route& route, const Choice& choice, const Vec<int32_t>& words, size_t head,
+              tvm::ffi::Bytes& result) {
+  if (route.kind == kE2None || !(words[1] & 1)) return false;
+  const i64 whole = route.kind == kE2Whole ? route.q : -1;
+  if (whole < 0 && choice.e2 == 0) return false;
   TVM_FFI_ICHECK(flags & 1) << "cake_gdp_v6_plan: the slow-gate layout runs a csr split build";
   const int32_t* w = words.data() + head;
   const i64 nw = static_cast<i64>(words.size() - head), grid = words[2], count = words[3];
@@ -2072,20 +2212,11 @@ void SlowGate(const Params& P, const Vec<i64>& E, const Batch& bt, int64_t flags
     E2WholePick(P, E, bt, w, nw, grid, count, whole, force, local);
     pick = &local;
   } else if (choice.e2 < 0) {
-    if (!E2Decide(P, E, bt, w, nw, grid, count, (words[1] & 2) != 0, force, local)) return;
+    if (!E2Decide(P, E, bt, w, nw, grid, count, (words[1] & 2) != 0, force, local)) return false;
     pick = &local;
   }
-  Vec<int32_t> alt;
-  i64 grid2 = 0, rows = 0;
-  E2Emit(P, E, bt, *pick, w, nw, grid, count, force, alt, grid2, rows);
-  TVM_FFI_ICHECK(grid2 >= 1 && grid2 <= bt.sm)
-      << "cake_gdp_v6_plan: slow-gate grid " << grid2 << " outside 1.." << bt.sm;
-  words.resize(head);
-  words.insert(words.end(), alt.begin(), alt.end());
-  words[1] |= 4;
-  words[2] = static_cast<int32_t>(grid2);
-  words[3] = static_cast<int32_t>(rows);
-  words[4] = static_cast<int32_t>(alt.size());
+  result = E2Emit(E, bt, *pick, words, head, force);
+  return true;
 }
 
 // The launch of one batch: ``offsets`` the ``N + 1`` host offsets (``width``-byte integers),
@@ -2107,11 +2238,13 @@ tvm::ffi::Bytes V6Launch(tvm::ffi::Bytes offsets, int64_t width, int64_t num_hea
   TVM_FFI_ICHECK(sm_count > 0 && num_heads > 0 && num_householder > 0)
       << "cake_gdp_v6_plan: positive heads, householder steps and SM count";
   Batch bt = MakeBatch(cu, num_heads, num_householder, sm_count, total_tokens);
-  Choice choice =
-      Choose(P, bt, !(flags & kPlanOnly), flags & kE2 ? &E : nullptr, (flags & kE2Force) != 0);
+  const E2Route route = RouteE2(P, E, bt, flags);
+  Choice choice = Choose(P, bt, !(flags & kPlanOnly), route.kind == kE2Search ? &E : nullptr,
+                         (flags & kE2Force) != 0);
   Vec<int32_t> words(5);
   AppendItems(choice, cu, sm_count, flags, words);
-  if (flags & kE2) SlowGate(P, E, bt, flags, choice, words, 5);
+  tvm::ffi::Bytes alt;
+  if (SlowGate(P, E, bt, flags, route, choice, words, 5, alt)) return alt;
   return Words(words);
 }
 
@@ -2205,6 +2338,7 @@ tvm::ffi::Bytes V6HybridLaunch(tvm::ffi::Bytes offsets, int64_t width, int64_t n
       << "cake_gdp_v6_plan: positive heads, householder steps and SM count";
   i64 N = cu.size() - 1, total = total_tokens;
   Batch bt = MakeBatch(cu, num_heads, num_householder, sm_count, total);
+  const E2Route route = RouteE2(P, E, bt, flags);
   Vec<i64> ones, keep;
   for (i64 s = 0; s < N; ++s) {
     if (0 <= cu[s] && cu[s + 1] == cu[s] + 1 && cu[s + 1] <= total)
@@ -2216,9 +2350,11 @@ tvm::ffi::Bytes V6HybridLaunch(tvm::ffi::Bytes offsets, int64_t width, int64_t n
   if (ones.empty() || (!keep.empty() && static_cast<i64>(ones.size()) * num_heads < h[5])) {
     // no one-token sequence, or too few one-token row-heads for a search: the whole batch's pick,
     // as ``V6Launch`` makes it
-    Choice choice = Choose(P, bt, true, flags & kE2 ? &E : nullptr, (flags & kE2Force) != 0);
+    Choice choice =
+        Choose(P, bt, true, route.kind == kE2Search ? &E : nullptr, (flags & kE2Force) != 0);
     AppendItems(choice, cu, sm_count, flags, words);
-    if (flags & kE2) SlowGate(P, E, bt, flags, choice, words, 6);
+    tvm::ffi::Bytes alt;
+    if (SlowGate(P, E, bt, flags, route, choice, words, 6, alt)) return alt;
     return Words(words);
   }
   Chooser wch(P, bt, true);
@@ -2285,11 +2421,12 @@ tvm::ffi::Bytes V6HybridLaunch(tvm::ffi::Bytes offsets, int64_t width, int64_t n
     return Words(words);
   }
   whole.record_cuts = RecordCuts(wch, whole.cand, whole.plan);
-  if ((flags & kE2) && whole.cand != nullptr && whole.plan.split && E2Whole(E, bt) < 0)
+  if (route.kind == kE2Search && whole.cand != nullptr && whole.plan.split)
     whole.e2 = E2FromPlan(wch, *whole.cand, whole.plan, whole.record_cuts, E,
                           (flags & kE2Force) != 0, whole.e2pick);
   AppendItems(whole, cu, sm_count, flags, words);
-  if (flags & kE2) SlowGate(P, E, bt, flags, whole, words, 6);
+  tvm::ffi::Bytes alt;
+  if (SlowGate(P, E, bt, flags, route, whole, words, 6, alt)) return alt;
   return Words(words);
 }
 

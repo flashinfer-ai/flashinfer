@@ -1461,7 +1461,9 @@ def test_the_native_slow_gate_layout_is_the_python_one(arch, monkeypatch):
                 monkeypatch.setattr(loader, "E2_MODE", mode)
                 monkeypatch.setattr(loader, "E2_BAND_PERCENT", band)
                 monkeypatch.setattr(
-                    loader, "_E2_NATIVE_PARAMS", loader._e2_native_params()
+                    loader,
+                    "_V6_NATIVE_PARAM_PARTS_E2",
+                    loader._v6_native_param_parts_e2(loader._e2_native_params()),
                 )
                 loader.clear_plan_caches()
                 got = loader.prefill_v6_launch(
