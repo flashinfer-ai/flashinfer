@@ -107,7 +107,6 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
   int32_t const warpIdx = __shfl_sync(0xffffffff, threadIdx.x / WarpSize, 0);
   int32_t const laneIdx = cutlass::arch::LaneId();
   auto scoreOffset = warpIdx * params.mNumExperts;
-  bool validToken = warpIdx < routingActiveTokenCount(params);
 
   static constexpr int VecSize = KernelParams::MaxNumExperts / WarpSize;
   static constexpr int totalExpertCounts = BlockKernelMaxNumTokens * MaxNumExperts;
@@ -136,6 +135,10 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
     cudaTriggerProgrammaticLaunchCompletion();
   }
 #endif
+
+  // The device token count is an input like the scores: read once, after the wait.
+  int32_t const numActiveTokens = routingActiveTokenCount(params);
+  bool const validToken = warpIdx < numActiveTokens;
 
   if (params.mPtrTopKIds != nullptr) {
     if (validToken) {
@@ -306,7 +309,7 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
     params.mPtrNumNonExitingCtas[0] = numNonExitingCtas;
   }
 
-  for (int tokenIdx = 0; tokenIdx < routingActiveTokenCount(params); tokenIdx++) {
+  for (int tokenIdx = 0; tokenIdx < numActiveTokens; tokenIdx++) {
 #pragma unroll
     for (int e = 0; e < ExpertsPerThread; e++) {
       int expert = threadIdx.x * ExpertsPerThread + e;
@@ -808,7 +811,9 @@ __global__ void routingIndicesDynBlockKernel(KernelParams params) {
   int32_t const numWarps = blockDim.x / WarpSize;
 
   extern __shared__ char dynSmem[];
-  int const numSlots = routingActiveTokenCount(params) * MaxNumExperts;
+  // Laid out and cleared for the host token count, which sized the launch's dynamic shared
+  // memory; the phases below visit the live tokens only.
+  int const numSlots = params.mNumTokens * MaxNumExperts;
   int8_t* smemKIdx = reinterpret_cast<int8_t*>(dynSmem);
   int16_t* smemOffset = reinterpret_cast<int16_t*>(dynSmem + numSlots);
   char* warpBase = dynSmem + numSlots + numSlots * 2;
@@ -834,8 +839,11 @@ __global__ void routingIndicesDynBlockKernel(KernelParams params) {
   }
 #endif
 
+  // The device token count is an input like the top-k ids: read once, after the wait.
+  int32_t const numActiveTokens = routingActiveTokenCount(params);
+
   // Phase 1: TopK — one warp per token (loop when numTokens > numWarps)
-  for (int tokenIdx = warpIdx; tokenIdx < routingActiveTokenCount(params); tokenIdx += numWarps) {
+  for (int tokenIdx = warpIdx; tokenIdx < numActiveTokens; tokenIdx += numWarps) {
     if (params.mPtrTopKIds != nullptr) {
       if (laneIdx < params.mTopK) {
         auto const expandedIdx = tokenIdx * params.mTopK + laneIdx;
@@ -903,7 +911,7 @@ __global__ void routingIndicesDynBlockKernel(KernelParams params) {
       accExpertCount[e] = 0;
       if (isLocal) {
         int offset = expert;
-        for (int j = 0; j < routingActiveTokenCount(params); j++) {
+        for (int j = 0; j < numActiveTokens; j++) {
           if (smemKIdx[offset] >= 0) {
             smemOffset[offset] = static_cast<int16_t>(accExpertCount[e]);
             accExpertCount[e]++;
@@ -1009,7 +1017,7 @@ __global__ void routingIndicesDynBlockKernel(KernelParams params) {
 
   // Phase 5: Permutation
   if (threadIdx.x < NumThreadsExperts) {
-    for (int tokenIdx = 0; tokenIdx < routingActiveTokenCount(params); tokenIdx++) {
+    for (int tokenIdx = 0; tokenIdx < numActiveTokens; tokenIdx++) {
 #pragma unroll
       for (int e = 0; e < ExpertsPerThread; e++) {
         int expert = threadIdx.x * ExpertsPerThread + e;
@@ -1795,13 +1803,14 @@ __device__ __forceinline__ void routingIndicesClusterKernelBody(
   int32_t const laneIdx = cutlass::arch::LaneId();
   auto warpTokenIdx = clusterBlockRank * ClusterNumWarps + warpIdx;
   auto scoreOffset = warpTokenIdx * params.mNumExperts;
-  bool validToken = warpTokenIdx < routingActiveTokenCount(params);
   auto block = cg::this_thread_block();
   auto warp = cg::tiled_partition<WarpSize>(block);
 
   if (params.mUsePdl) {
     cudaGridDependencySynchronize();
   }
+  // The device token count is an input like the scores: read once, after the wait.
+  bool const validToken = warpTokenIdx < routingActiveTokenCount(params);
 
   if (params.mPtrScores != nullptr) {
     BaseType warpTopKScore[KernelParams::MaxNumTopExperts];
@@ -2166,10 +2175,11 @@ __global__ void __launch_bounds__(
   int32_t globalThreadStride = gridDim.x * NumThreadsBlock;
   initArr(globalThreadIdx, expertCountsNum, globalThreadStride, params.mPtrExpertCounts, 0);
 
+  // The device token count is an input like the scores: read once, after the wait.
+  int32_t const numActiveTokens = routingActiveTokenCount(params);
   // in this case, each warp represents a token, and we use a grid-stride loop
   // over all warps/tokens
-  for (int tokenIdx = globalWarpIdx; tokenIdx < routingActiveTokenCount(params);
-       tokenIdx += globalWarpStride) {
+  for (int tokenIdx = globalWarpIdx; tokenIdx < numActiveTokens; tokenIdx += globalWarpStride) {
     auto scoreOffset = tokenIdx * params.mNumExperts;
 
     BaseType laneTopKScore;
