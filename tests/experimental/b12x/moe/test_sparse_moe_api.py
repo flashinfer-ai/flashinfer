@@ -828,14 +828,20 @@ def test_prepared_sparse_run_matches_dense_run() -> None:
     assert torch.equal(dense_output, sparse_output)
 
 
-def _make_prepared_state(config: MoeDecodeConfig, sentinel: object):
+def _make_prepared_state(
+    config: MoeDecodeConfig, sentinel: object, deterministic_output: bool = False
+):
+    from types import SimpleNamespace
+
     from b12x.moe.fused_moe._preparation import (
         _FusedMoeState,
     )
 
     return _FusedMoeState(
         experts=object(),
-        scratch=object(),
+        scratch=SimpleNamespace(
+            caps=SimpleNamespace(deterministic_output=deterministic_output)
+        ),
         config=config,
         route_query=object(),
         launchers=object(),
@@ -858,7 +864,9 @@ def _make_precomputed_routing_binding(decode_config):
 
 def test_prepared_run_sparse_forwards_plan_config(monkeypatch) -> None:
     sentinel = object()
-    state = _make_prepared_state(_make_decode_config(), sentinel)
+    state = _make_prepared_state(
+        _make_decode_config(), sentinel, deterministic_output=True
+    )
     binding = _make_precomputed_routing_binding(None)
     calls: list[dict] = []
 
@@ -873,6 +881,7 @@ def test_prepared_run_sparse_forwards_plan_config(monkeypatch) -> None:
     assert calls[0]["binding"] is binding
     assert calls[0]["decode_config"] is state.config
     assert calls[0]["route_topk_launcher"] is sentinel
+    assert calls[0]["deterministic_output"] is True
 
 
 def test_prepared_run_sparse_rejects_mismatched_decode_config(monkeypatch) -> None:

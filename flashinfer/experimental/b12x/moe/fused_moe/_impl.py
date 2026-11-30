@@ -9848,6 +9848,7 @@ def build_tp_moe_fp4_binding(
     layer_idx: int | None = None,
     route_expert_map: torch.Tensor | None = None,
     output_expert_map: torch.Tensor | None = None,
+    deterministic_output: bool | None = None,
 ) -> TPMoEFP4Binding:
     workspace = scratch
     if not isinstance(experts, B12XFP4ExpertWeights):
@@ -9902,10 +9903,12 @@ def build_tp_moe_fp4_binding(
         hidden_size=k,
     )
     num_topk = int(topk_ids.shape[1])
-    requested_deterministic_output = _dynamic_deterministic_output_enabled(
-        quant_mode=quant_mode,
-        device=a.device,
-    )
+    if deterministic_output is None:
+        deterministic_output = _dynamic_deterministic_output_enabled(
+            quant_mode=quant_mode,
+            device=a.device,
+        )
+    requested_deterministic_output = bool(deterministic_output)
     plan = plan_tp_moe_execution(
         num_tokens=m,
         num_topk=num_topk,
@@ -14522,6 +14525,7 @@ def b12x_sparse_moe_fp4(
     binding: TPMoESparseFP4Binding,
     route_topk_launcher=None,
     decode_config: MoeDecodeConfig | None = None,
+    deterministic_output: bool | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, B12XTopKRouting]:
     """Execute a fully bound ``gate -> top-k -> routed experts`` block."""
     if not isinstance(binding, TPMoESparseFP4Binding):
@@ -14618,6 +14622,7 @@ def b12x_sparse_moe_fp4(
         activation_amax=activation_amax,
         layer_idx=layer_idx,
         decode_config=config,
+        deterministic_output=deterministic_output,
     )
     routed_output = b12x_moe_fp4(binding=moe_binding)
     if routed_scaling_factor != 1.0:

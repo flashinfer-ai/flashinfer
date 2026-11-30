@@ -1120,6 +1120,7 @@ class _FusedMoeState:
             binding=binding,
             route_topk_launcher=self.route_launcher,
             decode_config=self.config,
+            deterministic_output=self.scratch.caps.deterministic_output,
         )
 
 
