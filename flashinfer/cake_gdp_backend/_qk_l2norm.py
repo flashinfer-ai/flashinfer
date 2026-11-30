@@ -13,7 +13,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-The q / k L2 normalization of the Cake GDP prefill (``use_qk_l2norm_in_kernel=True``) on SM100 / SM103: one launch
+The q / k L2 normalization of the Cake GDP prefill (``use_qk_l2norm_in_kernel=True``) on SM90 / SM100 / SM103: one launch
 of ``cake_gdp_qk_l2norm.cu`` over q and k, each 128-element row ``x * rsqrt(sum(x^2) + 1e-6)`` in FP32, rounded
 once to BF16 (the operand dtype of the prefill kernels).  The library is built through FlashInfer's JIT, named by
 the digest of its source.
@@ -29,8 +29,9 @@ from typing import Any, Optional
 import torch
 
 _SOURCE = Path(__file__).with_name("cake_gdp_qk_l2norm.cu")
-# Architectures of the Blackwell prefill body, as ``device_arch`` names them.
+# Architectures of the prefill bodies, as ``device_arch`` names them.
 _GENCODE = {
+    "sm_90a": "-gencode=arch=compute_90a,code=sm_90a",
     "sm_100a": "-gencode=arch=compute_100a,code=sm_100a",
     "sm_103a": "-gencode=arch=compute_103a,code=sm_103a",
 }
