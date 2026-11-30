@@ -723,25 +723,44 @@ def test_sm120_w4a8_four_rank_tail_wave_and_cuda_graph_replay(
 @pytest.mark.gpu_8
 @pytest.mark.arch_sm120
 @pytest.mark.parametrize(
-    "tokens_by_rank,skewed_routing",
+    "tokens_by_rank,skewed_routing,knobs,owner_combine",
     (
-        ((67, 64, 19, 1, 0, 7, 33, 64), False),
-        ((16, 16, 16, 16, 16, 16, 16, 16), True),
-        ((383, 192, 7, 0, 255, 1, 64, 300), True),
+        ((67, 64, 19, 1, 0, 7, 33, 64), False, None, None),
+        ((16, 16, 16, 16, 16, 16, 16, 16), True, None, None),
+        ((383, 192, 7, 0, 255, 1, 64, 300), True, None, None),
+        ((67, 64, 19, 1, 0, 7, 33, 64), False, None, True),
+        ((383, 192, 7, 0, 255, 1, 64, 300), True, {"k2_tail_reclaim": True}, True),
     ),
-    ids=("decode-uneven", "decode-skewed", "bucket384-skewed"),
+    ids=(
+        "decode-uneven",
+        "decode-skewed",
+        "bucket384-skewed",
+        "decode-uneven-owner-combine",
+        "bucket384-owner-combine-early-forwarder",
+    ),
 )
 def test_sm120_w4a8_eight_rank_p2p_split_and_cuda_graph_replay(
     tokens_by_rank: tuple[int, ...],
     skewed_routing: bool,
+    knobs: dict | None,
+    owner_combine: bool | None,
+    monkeypatch,
 ) -> None:
-    """EP8 on two NUMA nodes runs p2p_split (same-NUMA P2P + NCCL GIN)."""
+    """EP8 on two NUMA nodes runs p2p_split (same-NUMA P2P + NCCL GIN).
+
+    Buckets from 128 rows use the chunked cross-NUMA dispatch, smaller ones
+    the span dispatch; both share one control region. ``owner_combine``
+    forces the forwarder-side owner combine (owner-grouped BF16 output); with
+    K2 tail reclaim the N128 bucket forks the forwarder early on K2's Green
+    Context."""
 
     import torch.distributed as dist
 
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     if world_size != 8:
         pytest.skip("requires exactly eight ranks")
+    if owner_combine is not None:
+        monkeypatch.setenv("MEGAMOE_XNUMA_OWNER_COMBINE", "1" if owner_combine else "0")
     rank = int(os.environ["RANK"])
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     # Skewed routing sends every route to experts 0-7, owned by ranks 0-3
@@ -757,7 +776,7 @@ def test_sm120_w4a8_eight_rank_p2p_split_and_cuda_graph_replay(
     small = _problem(
         rank, world_size, tokens=7, capacity=4096, experts=16, seed_offset=23
     )["inputs"]
-    layer = _make_layer(rank, world_size, problem)
+    layer = _make_layer(rank, world_size, problem, knobs=knobs)
     bucket = max(tokens_by_rank)
     try:
         eager_outputs = []
@@ -775,7 +794,20 @@ def test_sm120_w4a8_eight_rank_p2p_split_and_cuda_graph_replay(
         )
         assert workspace._comm_backend == expected_backend
         if expected_backend == "p2p_split":
-            assert workspace._executions[compiled_bucket].xnuma is not None
+            from moe_sm120_mxfp4mxfp8_split.heuristic import select_xnuma_chunks
+
+            execution = workspace._executions[compiled_bucket]
+            layout = execution.xnuma.layout
+            assert layout.chunks == select_xnuma_chunks(
+                compiled_bucket,
+                world_size,
+                layout.n_cross,
+                layout.experts_per_rank,
+            )
+            if owner_combine is not None:
+                assert layout.ocomb == owner_combine
+            if knobs and knobs.get("k2_tail_reclaim"):
+                assert execution.spec.kernel.k2_tail_reclaim
         torch.testing.assert_close(eager0, eager1, atol=0.0, rtol=0.0)
 
         global_problem = _global_weight_problem(problem)

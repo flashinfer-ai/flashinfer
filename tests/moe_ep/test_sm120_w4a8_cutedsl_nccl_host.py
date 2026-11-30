@@ -244,6 +244,27 @@ def test_xnuma_region_covers_every_bucket() -> None:
     offsets = region.offsets
     assert offsets["stage"] - offsets["ret"] == 4 * 2 * 512 * topk * (16 + 2 * hidden)
 
+    # A region carrying the chunk and owner-combine regions covers span and
+    # chunked buckets alike (one inbox stride, one placement of every word).
+    full = dataclasses.replace(region, chunks=8, ocomb=True)
+    assert {"csig", "txc", "cstage", "oslot", "ostate"} <= set(full.offsets)
+    for bucket in buckets:
+        for chunks in (0, 8):
+            for ocomb in (False, True):
+                layout = dataclasses.replace(
+                    full, tokens_per_rank=bucket, chunks=chunks, ocomb=ocomb
+                )
+                assert layout.record_stride <= full.record_stride
+                assert layout.reserved_bytes <= full.reserved_bytes
+                if chunks:
+                    # Record | map | aux rows fit the region's inbox stride.
+                    assert (
+                        layout.record_bytes
+                        + layout.map_bytes
+                        + bucket * layout.aux_row_bytes
+                        <= full.record_stride
+                    )
+
 
 def test_workspace_buckets_respect_capacity() -> None:
     assert workspace_compile_buckets(7) == (7,)
@@ -425,7 +446,12 @@ def test_k1_t0_prefetch_follows_push_dispatch(model) -> None:
         ep4 = _spec(model, tokens, ep=4, same=3, cross=0, split=False)
         split = _spec(model, tokens, ep=8, same=7, cross=0, split=True)
         assert ep4.kernel.k1_t0_prefetch == expected
-        assert split.kernel.k1_t0_prefetch == expected
+        # An EP8 anchor may pin the prefetch (GLM-5.3 T128 ships it).
+        entry = tuned_table.lookup(
+            _shape(model, tokens, ep=8, same=7, cross=0, split=True)
+        )
+        pinned = entry["knobs"].get("k1_t0_prefetch")
+        assert split.kernel.k1_t0_prefetch == (expected if pinned is None else pinned)
 
 
 def test_push_shadow_stride_covers_the_staged_inputs() -> None:
@@ -525,3 +551,99 @@ def test_untabulated_decode_uses_the_generic_preset(
             )
             is None
         )
+
+
+def _xnuma_options(model, bucket: int, *, num_sms: int = 110, pull="token_strided"):
+    from flashinfer.moe_ep.shims.sm120.split_cutedsl.runtime import (
+        select_xnuma_options,
+    )
+
+    spec = _spec(model, bucket, ep=8, same=7, cross=0, split=True)
+    bundle = SimpleNamespace(
+        k1=SimpleNamespace(token_comm=SimpleNamespace(dispatch_pull_mode=pull))
+    )
+    config = _config(model, rank=0, world_size=8)
+    return select_xnuma_options(config, bucket, spec, bundle, 4, num_sms)
+
+
+@pytest.mark.parametrize(
+    "model,owner_combine_buckets",
+    ((DSV41, (32, 64)), (GLM53, (128,))),
+    ids=("dsv41", "glm53"),
+)
+def test_p2p_split_xnuma_options_follow_the_vendored_defaults(
+    model, owner_combine_buckets, monkeypatch
+) -> None:
+    """Chunked dispatch from 128 tokens per rank (EP8, 8 chunks); owner combine
+    at the gated 110-SM decode anchors only (DSv4.1 T64 window [32, 90],
+    GLM-5.3 T128 window [91, 128])."""
+    from moe_sm120_mxfp4mxfp8_split.api import KERNEL_CACHE_ABI
+
+    assert KERNEL_CACHE_ABI == 50
+    monkeypatch.delenv("MEGAMOE_XNUMA_CHUNKS", raising=False)
+    monkeypatch.delenv("MEGAMOE_XNUMA_OWNER_COMBINE", raising=False)
+    for bucket in (7, 16, 32, 64, 128, 168, 256, 512):
+        chunks, owner_combine = _xnuma_options(model, bucket)
+        assert chunks == (8 if bucket >= 128 else 0), bucket
+        assert owner_combine == (bucket in owner_combine_buckets), bucket
+        # Measured on the 110-SM device only; the tile-cooperative pull has
+        # no chunk wait, so it keeps the span dispatch.
+        assert _xnuma_options(model, bucket, num_sms=156)[1] is False
+        assert _xnuma_options(model, bucket, pull="tile_cooperative")[0] == 0
+
+    monkeypatch.setenv("MEGAMOE_XNUMA_CHUNKS", "0")
+    monkeypatch.setenv("MEGAMOE_XNUMA_OWNER_COMBINE", "1")
+    assert _xnuma_options(model, 256) == (0, True)
+    monkeypatch.setenv("MEGAMOE_XNUMA_CHUNKS", "4")
+    monkeypatch.setenv("MEGAMOE_XNUMA_OWNER_COMBINE", "0")
+    assert _xnuma_options(model, 16) == (4, False)
+    with pytest.raises(ValueError, match="token-strided"):
+        _xnuma_options(model, 16, pull="tile_cooperative")
+    monkeypatch.setenv("MEGAMOE_XNUMA_OWNER_COMBINE", "yes")
+    with pytest.raises(ValueError, match="expected 0 or 1"):
+        _xnuma_options(model, 16)
+
+
+def test_p2p_split_early_forwarder_only_with_prefill_tail_reclaim(
+    monkeypatch,
+) -> None:
+    from flashinfer.moe_ep.shims.sm120.split_cutedsl.runtime import (
+        select_xnuma_early_forwarder,
+    )
+
+    monkeypatch.delenv("MEGAMOE_XNUMA_FWD_CTX", raising=False)
+    decode = _spec(DSV41, 16, ep=8, same=7, cross=0, split=True).kernel
+    assert not select_xnuma_early_forwarder(decode)
+    # The DSv4.1 EP8 T2048 anchor runs N128 tiles with K2 tail reclaim.
+    prefill = _spec(DSV41, 2048, ep=8, same=7, cross=0, split=True).kernel
+    assert prefill.k2_tail_reclaim and prefill.k2_tile[1] == 128
+    assert select_xnuma_early_forwarder(prefill)
+    assert not select_xnuma_early_forwarder(
+        dataclasses.replace(prefill, k2_tail_reclaim=False)
+    )
+    monkeypatch.setenv("MEGAMOE_XNUMA_FWD_CTX", "k2")
+    assert select_xnuma_early_forwarder(decode)
+    monkeypatch.setenv("MEGAMOE_XNUMA_FWD_CTX", "after_k1")
+    assert not select_xnuma_early_forwarder(prefill)
+
+
+@pytest.mark.parametrize("model", (DSV41, GLM53), ids=("dsv41", "glm53"))
+def test_mainloop_options_follow_the_vendored_defaults(model) -> None:
+    """mainloop_opt 61 for N128 (prefill) kernels on EP4 p2p_direct and EP8
+    p2p_split; the grouped K1 publish (64) for EP4 p2p_direct decode only."""
+    from moe_sm120_mxfp4mxfp8_split.heuristic import (
+        DECODE_MAINLOOP_OPT,
+        PREFILL_MAINLOOP_OPT,
+    )
+
+    for tokens in (16, 128, 2048):
+        for ep, same, split in ((4, 3, False), (8, 7, True)):
+            spec = _spec(model, tokens, ep=ep, same=same, cross=0, split=split)
+            n128 = 128 in (spec.kernel.k1_tile[1], spec.kernel.k2_tile[1])
+            if n128 and spec.kernel.k1_ctas_per_sm == 1:
+                expected = PREFILL_MAINLOOP_OPT
+            elif not split and not n128 and tokens <= 128:
+                expected = DECODE_MAINLOOP_OPT
+            else:
+                expected = 0
+            assert spec.jit.mainloop_opt == expected, (tokens, ep)
