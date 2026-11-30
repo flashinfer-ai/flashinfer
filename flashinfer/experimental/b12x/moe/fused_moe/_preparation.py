@@ -1079,6 +1079,13 @@ class _FusedMoeState:
     def run(self, binding):
         return binding.run()
 
+    def sparse_quant_mode(self, requested: str | None = None) -> str:
+        """Return the scratch plan's concrete mode, the one the dense path binds."""
+        lowered = self.scratch.caps.quant_mode
+        if requested is not None and str(requested).lower() != lowered:
+            raise ValueError("quant_mode differs from the prepared plan's quant mode")
+        return lowered
+
     def _check_route(self, route):
         if (
             route.score_func != self.route_query.score_func
@@ -1103,6 +1110,9 @@ class _FusedMoeState:
     def run_sparse(self, binding):
         if binding.decode_config is not None and binding.decode_config != self.config:
             raise ValueError("decode_config differs from the prepared plan's config")
+        quant_mode = self.sparse_quant_mode(binding.quant_mode)
+        if binding.quant_mode != quant_mode:
+            binding = replace(binding, quant_mode=quant_mode)
         from ._impl import b12x_sparse_moe_fp4
 
         fast_math = self.scratch.caps.w4a16_fast_math
@@ -1127,7 +1137,7 @@ class _FusedMoeState:
             route_topk_launcher=self.route_launcher,
             decode_config=self.config,
             deterministic_output=self.scratch.caps.deterministic_output,
-            unit_scale_contract=_quant_mode(self.experts, self.config) == "w4a16",
+            unit_scale_contract=quant_mode == "w4a16",
             compact_launches=self.compact_launches,
             fast_math=fast_math,
         )
@@ -1149,14 +1159,18 @@ class _FusedMoeCapacityState:
     variants: MappingProxyType
     a16_max_tokens: int = 0
 
+    def variant(self, tokens: int):
+        """Select the planned variant for a token count (dense and sparse)."""
+        tokens = int(tokens)
+        if 0 < tokens <= self.a16_max_tokens and tokens not in self.variants:
+            return self.variants[self.a16_max_tokens]
+        return variant_for(self.variants, tokens)
+
     def bind(self, **kwargs):
         activations = kwargs.get("a")
         if not isinstance(activations, torch.Tensor) or activations.ndim != 2:
             raise TypeError("fused MoE binding requires a rank-two activation tensor")
-        tokens = activations.shape[0]
-        if 0 < tokens <= self.a16_max_tokens and tokens not in self.variants:
-            return self.variants[self.a16_max_tokens].bind(**kwargs)
-        return variant_for(self.variants, tokens).bind(**kwargs)
+        return self.variant(activations.shape[0]).bind(**kwargs)
 
     def run(self, binding):
         return binding.run()

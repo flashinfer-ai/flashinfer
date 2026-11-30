@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import fields, replace
 from unittest.mock import patch
 
 import pytest
@@ -871,6 +872,8 @@ def _make_prepared_state(
     config: MoeDecodeConfig,
     sentinel: object,
     deterministic_output: bool = False,
+    quant_mode: str = "nvfp4",
+    experts: object = None,
     compact_launches: object = None,
     fast_math: bool = True,
 ):
@@ -881,10 +884,12 @@ def _make_prepared_state(
     )
 
     return _FusedMoeState(
-        experts=object(),
+        experts=object() if experts is None else experts,
         scratch=SimpleNamespace(
             caps=SimpleNamespace(
-                deterministic_output=deterministic_output, w4a16_fast_math=fast_math
+                deterministic_output=deterministic_output,
+                quant_mode=quant_mode,
+                w4a16_fast_math=fast_math,
             )
         ),
         config=config,
@@ -921,13 +926,17 @@ def test_prepared_run_sparse_forwards_plan_config(monkeypatch) -> None:
         return "result"
 
     monkeypatch.setattr(tp_moe, "b12x_sparse_moe_fp4", fake_sparse)
-    from b12x.moe.fused_moe import _preparation
-
-    monkeypatch.setattr(_preparation, "_quant_mode", lambda experts, config: "nvfp4")
 
     assert state.run_sparse(binding) == "result"
     assert len(calls) == 1
-    assert calls[0]["binding"] is binding
+    forwarded = calls[0]["binding"]
+    assert forwarded is not binding
+    assert all(
+        getattr(forwarded, field.name) is getattr(binding, field.name)
+        for field in fields(binding)
+        if field.name != "quant_mode"
+    )
+    assert forwarded.quant_mode == "nvfp4"
     assert calls[0]["decode_config"] is state.config
     assert calls[0]["route_topk_launcher"] is sentinel
     assert calls[0]["deterministic_output"] is True
@@ -948,17 +957,136 @@ def test_prepared_run_sparse_rejects_mismatched_decode_config(monkeypatch) -> No
     assert calls == []
 
 
+def test_prepared_run_sparse_forwards_plan_quant_mode(monkeypatch) -> None:
+    state = _make_prepared_state(_make_decode_config(), object(), quant_mode="w4a16")
+    binding = _make_precomputed_routing_binding(None)
+    assert binding.quant_mode is None
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        tp_moe, "b12x_sparse_moe_fp4", lambda **kw: calls.append(kw) or "result"
+    )
+
+    assert state.run_sparse(binding) == "result"
+    assert calls[0]["binding"].quant_mode == "w4a16"
+    assert binding.quant_mode is None
+
+
+def test_prepared_run_sparse_accepts_matching_quant_mode(monkeypatch) -> None:
+    state = _make_prepared_state(_make_decode_config(), object(), quant_mode="nvfp4")
+    binding = _make_precomputed_routing_binding(None)
+    binding = replace(binding, quant_mode="NVFP4")
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        tp_moe, "b12x_sparse_moe_fp4", lambda **kw: calls.append(kw) or "result"
+    )
+
+    assert state.run_sparse(binding) == "result"
+    assert calls[0]["binding"].quant_mode == "nvfp4"
+
+
+def test_prepared_run_sparse_rejects_mismatched_quant_mode(monkeypatch) -> None:
+    state = _make_prepared_state(_make_decode_config(), object(), quant_mode="w4a16")
+    binding = replace(_make_precomputed_routing_binding(None), quant_mode="nvfp4")
+    calls: list[dict] = []
+    monkeypatch.setattr(tp_moe, "b12x_sparse_moe_fp4", lambda **kw: calls.append(kw))
+
+    with pytest.raises(ValueError, match="quant_mode"):
+        state.run_sparse(binding)
+
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "requested,lowered,error",
+    [
+        (None, "w4a16", False),
+        (None, "nvfp4", False),
+        ("w4a16", "w4a16", False),
+        ("W4A16", "w4a16", False),
+        ("nvfp4", "w4a16", True),
+        ("w4a16", "nvfp4", True),
+    ],
+)
+def test_bind_sparse_supplies_plan_quant_mode(
+    monkeypatch, requested, lowered, error
+) -> None:
+    from types import SimpleNamespace
+
+    from b12x.moe.fused_moe import api
+
+    hidden = torch.randn(2, 4)
+    experts = _make_experts(hidden_size=4)
+    state = _make_prepared_state(
+        _make_decode_config(),
+        object(),
+        quant_mode=lowered,
+        experts=SimpleNamespace(_impl=experts),
+    )
+    monkeypatch.setattr(api, "_state_for", lambda plan, hidden_states: state)
+    captured: list[dict] = []
+
+    def fake_build(**kwargs):
+        captured.append(kwargs)
+        return _make_sparse_binding(
+            hidden,
+            experts,
+            routing=B12XTopKRouting(
+                topk_weights=torch.ones(2, 1), topk_ids=torch.zeros(2, 1).long()
+            ),
+        )
+
+    monkeypatch.setattr(api, "build_tp_moe_sparse_fp4_binding", fake_build)
+    kwargs = {} if requested is None else {"quant_mode": requested}
+    if error:
+        with pytest.raises(ValueError, match="quant_mode"):
+            api.bind_sparse(object(), hidden_states=hidden, scratch=object(), **kwargs)
+        assert captured == []
+        return
+    api.bind_sparse(object(), hidden_states=hidden, scratch=object(), **kwargs)
+    assert captured[0]["quant_mode"] == lowered
+
+
+def test_state_for_and_dense_bind_select_the_same_variant(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from b12x.moe.fused_moe import api
+    from b12x.moe.fused_moe._preparation import _FusedMoeCapacityState
+
+    class _Variant:
+        def __init__(self, count):
+            self.count = count
+
+        def bind(self, **kwargs):
+            return self.count
+
+    variants = {count: _Variant(count) for count in (1, 8, 4096)}
+    root = _FusedMoeCapacityState(variants, a16_max_tokens=8)
+    monkeypatch.setattr(api, "require_prepared", lambda *a, **k: root)
+    expected = {1: 1, 2: 8, 3: 8, 7: 8, 8: 8, 9: 4096, 100: 4096, 4096: 4096}
+    for tokens, count in expected.items():
+        hidden = torch.empty(tokens, 4)
+        dense = root.bind(a=hidden)
+        sparse = api._state_for(SimpleNamespace(), hidden)
+        assert dense == count
+        assert sparse is variants[count]
+    for tokens in (0, 4097):
+        with pytest.raises(ValueError, match="exceeds prepared MoE capacity 4096"):
+            root.bind(a=torch.empty(tokens, 4))
+        with pytest.raises(ValueError, match="exceeds prepared MoE capacity 4096"):
+            api._state_for(SimpleNamespace(), torch.empty(tokens, 4))
+
+
 @pytest.mark.parametrize("lowered", ["w4a16", "nvfp4"])
 def test_prepared_run_sparse_forwards_retained_launch_state(
     monkeypatch, lowered
 ) -> None:
-    from b12x.moe.fused_moe import _preparation
-
     compact = object()
     state = _make_prepared_state(
-        _make_decode_config(), object(), compact_launches=compact
+        _make_decode_config(),
+        object(),
+        quant_mode=lowered,
+        compact_launches=compact,
     )
-    monkeypatch.setattr(_preparation, "_quant_mode", lambda experts, config: lowered)
     calls: list[dict] = []
     monkeypatch.setattr(
         tp_moe, "b12x_sparse_moe_fp4", lambda **kw: calls.append(kw) or "result"
@@ -1099,17 +1227,6 @@ def test_sparse_moe_fp4_plans_compact_launches_at_compiled_capacity() -> None:
     assert "_plan_tokens" not in captured[2]
 
 
-def _dense_variant(root, tokens):
-    """Select the planned variant exactly as the dense capacity bind does."""
-    from b12x.moe.fused_moe._preparation import variant_for
-
-    if not hasattr(root, "variants"):
-        return root
-    if 0 < tokens <= getattr(root, "a16_max_tokens", 0) and tokens not in root.variants:
-        return root.variants[root.a16_max_tokens]
-    return variant_for(root.variants, tokens)
-
-
 def _assert_prepared_sparse_matches_dense(
     plan,
     source,
@@ -1166,7 +1283,7 @@ def _assert_prepared_sparse_matches_dense(
         )
         root = require_prepared(plan, "moe.decode", device)
         for m in token_counts:
-            state = _dense_variant(root, m)
+            state = root.variant(m) if hasattr(root, "variant") else root
             dense_output = torch.empty_like(source[:m])
             dense = moe.bind(
                 plan,
@@ -1192,6 +1309,7 @@ def _assert_prepared_sparse_matches_dense(
             )
             sparse_output = moe.run_sparse(plan, binding=sparse)
             torch.cuda.synchronize()
+            assert sparse.quant_mode == state.scratch.caps.quant_mode, m
             assert torch.isfinite(dense_output).all(), m
             assert torch.count_nonzero(dense_output), m
             if m in close_counts:
@@ -1206,6 +1324,68 @@ def _random_routing(device, tokens, e, topk):
         [torch.randperm(e, device=device)[:topk] for _ in range(tokens)]
     ).to(torch.int32)
     return ids, torch.softmax(torch.randn(tokens, topk, device=device), -1)
+
+
+def test_prepared_sparse_run_matches_dense_run_for_auto_a16_plan() -> None:
+    """An AUTO plan with an A16 cutoff selects the same variant and recipe."""
+    from b12x.moe import fused_moe as moe
+
+    from ..conftest import require_b12x
+    from .test_fused_moe import make_modelopt_weights
+
+    require_b12x()
+    device = torch.device("cuda", torch.cuda.current_device())
+    e, h, n, topk = 8, 256, 256, 2
+    cutoff, max_tokens = 8, 32
+    warmup = (1, 8, 32)
+    w13, s13, g13, w2, s2, g2 = make_modelopt_weights(
+        experts=e, hidden_size=h, intermediate_size=n
+    )
+    ones = torch.ones(e, device=device)
+    weight_plan = moe.plan_weights(
+        source=moe.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
+        activation=moe.ActivationSpec(
+            mode="auto",
+            nonlinearity="silu",
+            io_dtype=torch.bfloat16,
+            a16_max_tokens=cutoff,
+        ),
+        geometry=moe.MoEGeometry(num_experts=e, hidden_size=h, intermediate_size=n),
+    )
+    experts = moe.prepare_weights(
+        plan=weight_plan,
+        weights=moe.PackedWeights(
+            w13=w13,
+            w2=w2,
+            w13_block_scales=s13,
+            w2_block_scales=s2,
+            w13_global_scales=g13,
+            w2_global_scales=g2,
+            input_scale=ones,
+            intermediate_scale=ones.clone(),
+        ),
+    )
+    assert len(weight_plan._impl.quant_modes) > 1
+    plan = moe.plan_execution(
+        experts=experts,
+        capacity=moe.ExecutionCapacity(
+            max_tokens=max_tokens, warmup_token_counts=warmup, top_k=topk
+        ),
+        invocation={"fast_math": False},
+        routing=moe.RoutingSpec(deterministic_output=True),
+    )
+    source = torch.randn(max_tokens, h, dtype=torch.bfloat16, device=device) * 0.1
+    ids, weights = _random_routing(device, max_tokens, e, topk)
+    _assert_prepared_sparse_matches_dense(
+        plan,
+        source,
+        ids,
+        weights,
+        warmup=warmup,
+        token_counts=(1, 3, 8, 9, 20, 32),
+        close_counts=(3,),
+        device=device,
+    )
 
 
 @pytest.mark.parametrize(
