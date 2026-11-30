@@ -3674,6 +3674,7 @@ class BatchInvariantFp8PerTensorConfig:
 
 # Union type for backend config
 BackendConfigType = Union[
+    W4A16MxFp4LatentConfig,
     BatchInvariantBf16Config,
     FrostLowLatencyConfig,
     CudnnFrostBf16Config,
@@ -3718,10 +3719,10 @@ BackendConfigType = Union[
     B12xNvfp4Config,
     B12xW4A16Config,
     BatchInvariantFp8PerTensorConfig,
-    W4A16MxFp4LatentConfig,
 ]
 
 ALL_BACKEND_CONFIGS = (
+    W4A16MxFp4LatentConfig,
     BatchInvariantBf16Config,
     FrostLowLatencyConfig,
     CudnnFrostBf16Config,
@@ -3766,7 +3767,6 @@ ALL_BACKEND_CONFIGS = (
     B12xNvfp4Config,
     B12xW4A16Config,
     BatchInvariantFp8PerTensorConfig,
-    W4A16MxFp4LatentConfig,
 )
 
 

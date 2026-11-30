@@ -136,6 +136,7 @@ from .utils import map_to_hybrid_bucket
 
 # Concrete host runners for configured candidates; device kernel loading stays deferred.
 _RunnerT = Union[
+    W4A16MxFp4LatentRunner,
     BatchInvariantMoeRunner,
     BatchInvariantFp8PerTensorRunner,
     FrostLowLatencyRunner,
@@ -181,11 +182,11 @@ _RunnerT = Union[
     TrtllmMxInt4RoutedRunner,
     B12xNvfp4Runner,
     B12xW4A16Runner,
-    W4A16MxFp4LatentRunner,
 ]
 
 # Map backend-config class -> runner class
 _BACKEND_RUNNERS: Dict[type, Type[_RunnerT]] = {
+    W4A16MxFp4LatentConfig: W4A16MxFp4LatentRunner,
     BatchInvariantBf16Config: BatchInvariantMoeRunner,
     FrostLowLatencyConfig: FrostLowLatencyRunner,
     CakeStepFunConfig: CakeStepFunRunner,
@@ -231,7 +232,6 @@ _BACKEND_RUNNERS: Dict[type, Type[_RunnerT]] = {
     B12xNvfp4Config: B12xNvfp4Runner,
     B12xW4A16Config: B12xW4A16Runner,
     BatchInvariantFp8PerTensorConfig: BatchInvariantFp8PerTensorRunner,
-    W4A16MxFp4LatentConfig: W4A16MxFp4LatentRunner,
 }
 
 
