@@ -27,7 +27,8 @@ first merge and the single-chunk epilogue copy have no ``O_m`` operand and keep 
 ``copy_oc_to_om_tmem``) -- the epilogue's round trips sit on the unit boundary of short units, where the softmax waits for the
 correction warpgroup to be free. The paired placement holds the accumulator stage through its merges and its epilogue (``O_m`` in
 shared memory), so all four of its piece buffers carry loads in flight: four pieces in the rescale and the single-chunk read, two
-O_c pieces next to the two ``O_m`` pieces in a merge.
+O_c pieces next to the two ``O_m`` pieces in a merge. The sink step and the LSE store read a row's final ``(m, l)`` and no piece
+buffer, so the kernels of both members take the same loads.
 
 The running merged state ``O_m`` lives in TMEM at D <= 128 (``S | P | O_c | O_m`` <= 448 columns) and in a per-CTA
 global scratch at D = 256 (``st.om_tmem`` False: TMEM holds ``S | P | O_c`` = 448; the scratch row of this CTA and

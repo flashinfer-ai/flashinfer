@@ -445,7 +445,8 @@ def build_plan(
     if split_policy != "split":
         # every unit fused and no Swaps-body batch: the table as one array (the rows and the order of the loop below). "auto" fuses
         # every tile from 2 x SM tiles up when the merged state is in TMEM (no narrow or wide split, no D = 256 decode-unit rule).
-        # Both mask modes: the unit kinds read the tile count only, the mode enters through the tiles' visible ranges
+        # Both mask modes: the unit kinds read the tile count only, the mode enters through the tiles' visible ranges. The LSE and
+        # sink members are choices of a run (a plan's sinks declaration is checked there), so their batches take this path as well
         n_tiles, max_rows = fused_units_count(qo_indptr, Hkv, g, tpt)
         if (
             n_tiles >= ARRAY_PLAN_MIN_UNITS
