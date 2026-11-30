@@ -17,7 +17,13 @@ from flashinfer import batch_invariant as bi
 from flashinfer.attention.batch_invariant import neutral, wrappers
 from flashinfer.page import get_seq_lens
 
-from .test_batch_invariant_attention import Problem, bits, needs_device, workspace
+from .test_batch_invariant_attention import (
+    Problem,
+    bits,
+    klens,
+    needs_device,
+    workspace,
+)
 
 CLASS = wrappers.CLASS
 BF16 = torch.bfloat16
@@ -846,7 +852,7 @@ def _mixed(D, page, seed=21, Hq=32, Hkv=8):
     # three decodes (one beyond a chunk, one short, one beyond several chunks), then three prefills (a fresh prompt, a
     # prefix-cache hit, a long prompt that the default plan may split)
     q_lens = [1, 1, 1, 40, 17, 600]
-    kv_lens = [900, 37, 2500, 40, 517, 1800]
+    kv_lens = klens(D, [900, 37, 2500, 40, 517, 1800])
     return Problem(q_lens, kv_lens, Hq, Hkv, D, page, seed=seed)
 
 
@@ -1007,7 +1013,7 @@ def _sglang_prefill(pr, split, scale, **begin):
 @needs_device
 @pytest.mark.parametrize("D", [64, 128, 256])
 def test_sglang_eager_call_sequence_equals_the_minimal_call(D):
-    pr = Problem([1, 12, 300, 1], [900, 37, 1300, 2500], 32, 8, D, 1, seed=31)
+    pr = Problem([1, 12, 300, 1], klens(D, [900, 37, 1300, 2500]), 32, 8, D, 1, seed=31)
     ws = workspace(pr.device)
     kw = dict(q_data_type=BF16, kv_data_type=BF16)
     w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(ws, "NHD", batch_invariant=True)
@@ -1112,7 +1118,7 @@ def test_restated_metadata_on_the_device(kind, where):
 def test_disable_split_kv_selects_nothing(D):
     """Long KV at a small batch, where the default plan splits: with ``disable_split_kv=True`` the plan is the default plan
     (the same descriptor and group tables, split units included) and the bits are the same, on the three wrappers."""
-    pr = Problem([1, 300], [9000, 5000], 32, 8, D, 16, seed=51)
+    pr = Problem([1, 300], klens(D, [9000, 5000]), 32, 8, D, 16, seed=51)
     kw = dict(q_data_type=BF16, kv_data_type=BF16)
     outs, tables = {}, {}
 

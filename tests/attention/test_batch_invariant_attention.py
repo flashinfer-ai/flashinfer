@@ -141,6 +141,23 @@ def klens(D, ns):
     return [klen(D, n) for n in ns]
 
 
+def kscale(D, n):
+    """``klen`` without the bound on the whole chunks: a key count stated for 512-key chunks with the same number of chunks
+    and the same remainder at the head dim's chunk length (for the tests that need a long chain of chunks)."""
+    from flashinfer.attention.batch_invariant.spec import chunk_len
+
+    return n // 512 * chunk_len(D) + n % 512
+
+
+def ksteps(D, steps, at=0, scale=klen):
+    """The steps of a replan sequence (tuples whose entry ``at`` is the KV lengths per request slot, stated for 512-key
+    chunks) at the head dim's chunk length, and the longest KV length among them: the capacity of the problem's requests."""
+    mapped = [
+        (*step[:at], [scale(D, n) for n in step[at]], *step[at + 1 :]) for step in steps
+    ]
+    return mapped, max(max(step[at]) for step in mapped)
+
+
 def workspace(device, mb=128):
     return torch.empty(mb << 20, dtype=torch.uint8, device=device)
 
@@ -5690,7 +5707,6 @@ def test_planner_fixed_capacity_budget():
             for c in range(d[P.F_CHUNK_LO], d[P.F_CHUNK_HI])
         )
 
-    kv = [0, 256, 320, 330]  # 4096, 1024 and 160 keys at page 16
     last = [16, 16, 16]
     qo = [0, 1, 2, 3]
     for D, heads, swap in (
@@ -5698,6 +5714,9 @@ def test_planner_fixed_capacity_budget():
         (256, (32, 8), False),
         (64, (8, 8), True),
     ):
+        # eight chunks, two chunks and 160 keys at page 16 (4096, 1024 and 160 keys with 512-key chunks): two split classes
+        pages = [kscale(D, n) // 16 for n in (4096, 1024, 160)]
+        kv = [0, pages[0], pages[0] + pages[1], pages[0] + pages[1] + pages[2]]
         kw = dict(sm_count=148, small_swap=swap, swap_max_rows=8)
         free = P.build_plan(qo, kv, last, *heads, D, 16, split_policy="split", **kw)
         fused = P.build_plan(qo, kv, last, *heads, D, 16, split_policy="fused", **kw)
@@ -5757,6 +5776,7 @@ def test_planner_decode_arrays_equal_the_reference():
     import numpy as np
 
     from flashinfer.attention.batch_invariant import plan as P
+    from flashinfer.attention.batch_invariant import spec
 
     rng = random.Random(7)
     kinds = set()
@@ -5889,8 +5909,9 @@ def test_planner_decode_arrays_equal_the_reference():
                 **dict(opts, causal=not causal),
             )
             tpt = 128 // (Hq // Hkv)
+            T = spec.tile_keys(D)
             tile_ends = [
-                (-(-L // 128), -(-(L - n + min(tpt, n)) // 128))
+                (-(-L // T), -(-(L - n + min(tpt, n)) // T))
                 for n, L in zip(q_lens, kv_lens, strict=True)
                 if n and L
             ]
@@ -5916,6 +5937,154 @@ def test_planner_decode_arrays_equal_the_reference():
     assert any(k[1] for k in kinds) and any(k[2] for k in kinds)
     assert 100 < rewritten < 600  # both ways of planning the next step were taken
     assert modes[False] > 100 and mode_matters > 10, (modes, mode_matters)
+
+
+@pytest.mark.parametrize("D", [64, 128, 256])
+def test_graph_mode_plan_is_the_eager_plan_at_every_head_dim(D):
+    """Device-free: the plan of a fixed launch (``use_cuda_graph=True``: the array planner held to the launch's capacities)
+    is the eager plan of the same batch, entry for entry, with the tiles and chunks of the head dim's class -- single-token
+    and multi-token decode, prefill, both mask modes, batches that split and batches that stay fused, key counts on both
+    sides of a chunk boundary -- and a fast replan one key later (the tables of the last plan with the lengths rewritten,
+    or a fresh plan where a request crossed a tile or chunk boundary) is the eager plan of that batch. The capacities of
+    the launch come from the query geometry and the SM count, never from a chunk length; the members (LSE, sinks) read the
+    same plan: neither is an input of a planner."""
+    import inspect
+
+    import numpy as np
+
+    from flashinfer.attention.batch_invariant import engine, spec
+    from flashinfer.attention.batch_invariant import plan as P
+
+    T, C = spec.tile_keys(D), spec.chunk_len(D)
+    for planner in (P.build_plan, P.build_array_plan, engine.plan_attention):
+        assert not {"sinks", "lse", "return_lse"} & set(
+            inspect.signature(planner).parameters
+        )
+    Hq, Hkv, page = 32, 8, 16
+    g = Hq // Hkv
+    tpt = 128 // g
+    swaps = D in engine.SWAPS_DIMS
+    row_budget = (128 << 20) // 4 // P.ws_row(D)
+    edge = [C - 1, C, C + 1, 3 * C + T + 5, 40, 2 * C, T, C + T - 1]
+    cases = []  # (q_lens, kv_lens, decode q_len or None, causal)
+    for causal in (True, False):
+        for q_len in (1, 4):
+            if q_len == 1 and not causal:
+                continue  # a single token per request is the causal class
+            cases += [
+                ([q_len] * 3, edge[:3], q_len, causal),
+                ([q_len] * 8, edge, q_len, causal),
+                ([q_len] * 5, [3 * C + 1, 0, C, 0, 77], q_len, causal),
+                ([q_len] * 320, (edge * 40)[:320], q_len, causal),
+            ]
+        cases += [
+            (
+                [300, 200, 150, 50],
+                [C + 300, 2 * C + 176, 150, 3 * C + 40],
+                None,
+                causal,
+            ),
+            ([5, 0, 130, 0], [C + 88, 0, 3 * C + 340, 0], None, causal),
+            ([257, 64, 250, 129], [2 * C + 1, C, 3 * C + 440, C + 1], None, causal),
+            ([700], [3 * C + 440], None, causal),
+        ]
+    split_seen = fused_seen = rewritten = fresh = 0
+    for sm in (148, 204):
+        for q_lens, kv_lens, q_len, causal in cases:
+            decode = q_len is not None
+            batch = len(q_lens)
+            # the capacities of engine.FixedLaunch for this geometry
+            if decode:
+                fused_units = batch * Hkv * -(-q_len // tpt)
+                rows_max = min(tpt, q_len) * g
+                max_rows = batch * q_len
+            else:
+                max_rows = sum(q_lens)
+                fused_units = Hkv * (-(-max_rows // tpt) + batch - 1)
+                rows_max = min(tpt, max_rows) * g
+            unit_cap = max(1, fused_units, engine.GRAPH_UNIT_WAVES * sm)
+            n_pad = decode and swaps and rows_max <= engine.SWAPS_MAX_ROWS
+
+            def tables(lens):
+                pages = [-(-L // page) for L in lens]
+                indptr = [0]
+                for n in pages:
+                    indptr.append(indptr[-1] + n)
+                last = [
+                    L - (n - 1) * page if n else 0
+                    for L, n in zip(lens, pages, strict=False)
+                ]
+                return indptr, last
+
+            def eager(lens):
+                indptr, last = tables(lens)
+                qo = [sum(q_lens[:b]) for b in range(batch + 1)]
+                return P.build_plan(
+                    qo,
+                    indptr,
+                    last,
+                    Hq,
+                    Hkv,
+                    D,
+                    page,
+                    sm_count=sm,
+                    small_swap=swaps,
+                    swap_max_rows=engine.SWAPS_MAX_ROWS,
+                    null_requests=decode,
+                    causal=causal,
+                )
+
+            def graph(lens, previous=None):
+                return P.build_array_plan(
+                    np.array(q_lens),
+                    np.array(lens),
+                    Hq,
+                    Hkv,
+                    D,
+                    sm_count=sm,
+                    small_swap=bool(n_pad),
+                    swap_max_rows=engine.SWAPS_MAX_ROWS,
+                    unit_budget=unit_cap,
+                    row_budget=row_budget,
+                    null_requests=decode,
+                    previous=previous,
+                    kv_indptr=np.array(tables(lens)[0]),
+                    causal=causal,
+                )
+
+            def same(got, ref, what):
+                assert got.desc == ref.desc, what
+                assert got.groups == ref.groups, what
+                assert got.group_inkernel == ref.group_inkernel, what
+                assert got.fixup_groups == ref.fixup_groups, what
+                assert (got.ws_rows, got.grid) == (ref.ws_rows, ref.grid), what
+
+            what = (D, sm, q_lens[:4], kv_lens[:8], q_len, causal)
+            ref, got = eager(kv_lens), graph(kv_lens)
+            # the eager plan fits the launch: the budget fuses nothing here
+            assert ref.num_units <= unit_cap and len(ref.groups) <= max(1, fused_units)
+            assert ref.ws_rows <= row_budget, what
+            same(got, ref, what)
+            # the units are cut at the head dim's tiles and chunks
+            for d in ref.desc:
+                L = d[P.F_KVLEN]
+                assert d[P.F_CHUNK_HI] <= -(-L // C) and d[P.F_TILE_HI] <= -(-L // T)
+                if d[P.F_MODE] == 1:
+                    assert d[P.F_CHUNK_HI] - d[P.F_CHUNK_LO] == 1
+                    assert d[P.F_TILE_HI] - d[P.F_TILE_LO] <= C // T
+            live = [d[P.F_REQ] for d in ref.desc]
+            assert set(live) == {
+                b for b in range(batch) if q_lens[b] and (kv_lens[b] or not decode)
+            }
+            split_seen += bool(ref.groups)
+            fused_seen += not ref.groups
+            # the next step of a decode loop / a prefill over one more key: a fast replan from the last plan
+            grown = [L + 1 if L else 0 for L in kv_lens]
+            nxt = graph(grown, previous=got)
+            same(nxt, eager(grown), what)
+            rewritten += nxt.shape is got.shape
+            fresh += nxt.shape is not got.shape
+    assert split_seen and fused_seen and rewritten and fresh
 
 
 def _prefix_tables(pr: Problem, kv_lens, reqs=None):
@@ -6132,8 +6301,8 @@ class _GraphDecode:
 
 
 GRAPH_STEPS = (
-    # (KV lengths, replan entry point): short, long over several 512-key chunks, lengths around the chunk and tile
-    # boundaries, short again
+    # (KV lengths, replan entry point), stated for 512-key chunks and mapped onto the head dim's chunk length (``ksteps``):
+    # short, long over several chunks, lengths around the chunk and tile boundaries, short again
     ([300, 40, 129], "plan"),
     ([3000, 1500, 700], "fast"),
     ([513, 2049, 64], "partial"),
@@ -6162,10 +6331,11 @@ def test_cuda_graph_decode_replan_equals_eager(D, Hq, Hkv, q_len, page):
     """``use_cuda_graph=True`` on the decode wrapper: one capture of ``run()``, then replans with changing KV lengths (through
     ``plan``, ``fast_decode_plan`` and the ``begin_forward`` partial) each followed by a replay, give the bits of an eager
     wrapper on the same batch -- the Swaps body (at most 8 live rows per unit) and the row body, pages of 1 and 16."""
-    pr = Problem([1, 1, 1], [5120, 5120, 5120], Hq, Hkv, D, page, seed=11)
+    steps, cap = ksteps(D, GRAPH_STEPS)
+    pr = Problem([1, 1, 1], [cap] * 3, Hq, Hkv, D, page, seed=11)
     gd = _GraphDecode(pr, q_len)
     fixed = None
-    for kv_lens, how in GRAPH_STEPS:
+    for kv_lens, how in steps:
         plan = gd.check(kv_lens, how)
         launch = gd.w._batch_invariant._fixed
         assert fixed is None or launch is fixed  # one launch for the wrapper's lifetime
@@ -6187,7 +6357,21 @@ def test_cuda_graph_fixed_launch_unit_kinds_and_budget(D, q_len):
     from flashinfer.attention.batch_invariant import engine
     from flashinfer.attention.batch_invariant import plan as P
 
-    pr = Problem([1, 1, 1], [3000, 3000, 3000], 32, 8, D, 16, seed=12)
+    from flashinfer.attention.batch_invariant.spec import chunk_len
+
+    steps, cap = ksteps(
+        D,
+        (
+            ([3000, 1500, 700], "split", "auto"),
+            ([300, 40, 129], "split", "fixup"),
+            ([3000, 3000, 3000], "fused", "auto"),
+            ([513, 2049, 64], "split", "inkernel"),
+            ([1024, 512, 2000], "auto", "auto"),
+            ([3000, 1500, 700], "split", "fixup"),
+            ([8, 4, 77], "auto", "auto"),
+        ),
+    )
+    pr = Problem([1, 1, 1], [cap] * 3, 32, 8, D, 16, seed=12)
     dev = pr.device
     k, v = pr.cache("NHD")
     q = pr.q[:1].repeat(3 * q_len, 1, 1).contiguous()
@@ -6195,15 +6379,6 @@ def test_cuda_graph_fixed_launch_unit_kinds_and_budget(D, q_len):
     sm_scale = 1.0 / math.sqrt(D)
     qo = torch.arange(4, dtype=torch.int32) * q_len
     cfg = engine.default_config(D=D)
-    steps = (
-        ([3000, 1500, 700], "split", "auto"),
-        ([300, 40, 129], "split", "fixup"),
-        ([3000, 3000, 3000], "fused", "auto"),
-        ([513, 2049, 64], "split", "inkernel"),
-        ([1024, 512, 2000], "auto", "auto"),
-        ([3000, 1500, 700], "split", "fixup"),
-        ([8, 4, 77], "auto", "auto"),
-    )
     for unit_cap, walkers in ((None, None), (64, None), (None, 7)):
         fixed = engine.FixedLaunch(
             3,
@@ -6239,9 +6414,18 @@ def test_cuda_graph_fixed_launch_unit_kinds_and_budget(D, q_len):
             indices_buf[: idx.numel()].copy_(idx)
             plan = planned.plan
             assert plan.num_units <= fixed.unit_cap
-            if unit_cap and (kv_lens, policy) == ([3000, 1500, 700], "split"):
-                # room for the six chunks of the longest request's units only: the others stay fused
-                assert plan.num_units == 64 and len(plan.groups) == 8
+            if unit_cap and (kv_lens, policy) == (steps[0][0], "split"):
+                # 24 fused units; the split classes are taken longest first while their chunks fit the capacity (with
+                # 512-key chunks: room for the six chunks of the longest request's units only), the others stay fused
+                units, groups = 24, 0
+                for chunks in sorted(
+                    (-(-L // chunk_len(D)) for L in kv_lens), reverse=True
+                ):
+                    if chunks == 1 or units + 8 * (chunks - 1) > unit_cap:
+                        break
+                    units, groups = units + 8 * (chunks - 1), groups + 8
+                assert 0 < groups < 24
+                assert (plan.num_units, len(plan.groups)) == (units, groups)
             kinds.add(
                 (
                     any(d[P.F_MODE] == 1 for d in plan.desc),
@@ -6287,17 +6471,19 @@ def test_cuda_graph_split_budget_exhausted(D, monkeypatch):
     from flashinfer.attention.batch_invariant import engine
 
     monkeypatch.setattr(engine, "GRAPH_UNIT_WAVES", 1)
-    pr = Problem([1, 1], [16000, 16000], 32, 8, D, 16, seed=13)
+    # the lengths keep their chunk counts at every head dim (16000 keys are 32 chunks of 512)
+    k16, k15, k3, k2, k15c = (kscale(D, n) for n in (16000, 15000, 3000, 2000, 1500))
+    pr = Problem([1, 1], [k16, k16], 32, 8, D, 16, seed=13)
     gd = _GraphDecode(pr, 1)
     gd.check([700, 300], "plan")
     fixed = gd.w._batch_invariant._fixed
     assert fixed.unit_cap == engine.device_sm_count(pr.device)
-    long = gd.check([16000, 15000], "fast")
+    long = gd.check([k16, k15], "fast")
     # the eager planner is free to split these 16 units into their 32 and 30 chunks; the fixed launch has no room for the
     # longer class, so every unit stays fused
     free = engine.plan_attention(
         torch.arange(3, dtype=torch.int32),
-        *_prefix_tables(pr, [16000, 15000])[::2],
+        *_prefix_tables(pr, [k16, k15])[::2],
         32,
         8,
         D,
@@ -6307,9 +6493,9 @@ def test_cuda_graph_split_budget_exhausted(D, monkeypatch):
     if free.groups:
         assert free.num_units > fixed.unit_cap
         assert long.num_units == 16 and not long.groups
-    gd.check([3000, 1500], "fast")
-    gd.check([16000, 2000], "partial")
-    assert gd.check([16000, 16000], "plan").num_units == 16
+    gd.check([k3, k15c], "fast")
+    gd.check([k16, k2], "partial")
+    assert gd.check([k16, k16], "plan").num_units == 16
 
 
 @needs_device
@@ -6319,16 +6505,20 @@ def test_cuda_graph_null_requests(D, q_len, lse):
     """Padded slots of a captured batch -- requests without pages -- are null requests under ``use_cuda_graph=True``: their
     output rows are zeros (LSE ``-inf``) and the other requests keep the bits of an eager call on the live sub-batch; the
     slots change from replan to replan. A request with fewer keys than query tokens is still refused."""
-    pr = Problem([1] * 4, [2100, 1300, 1300, 2100], 32, 8, D, 16, seed=14)
+    steps, cap = ksteps(
+        D,
+        (
+            ([700, 0, 1300, 0], "plan"),
+            ([0, 50, 0, 2100], "fast"),
+            ([0, 0, 0, 0], "fast"),
+            ([2100, 1300, 1300, 2100], "partial"),
+            ([0, 0, 0, 3], "plan"),
+        ),
+    )
+    pr = Problem([1] * 4, [cap] * 4, 32, 8, D, 16, seed=14)
     gd = _GraphDecode(pr, q_len, lse=lse)
     kw = dict(run_kw=LSE) if lse else {}
-    for kv_lens, how in (
-        ([700, 0, 1300, 0], "plan"),
-        ([0, 50, 0, 2100], "fast"),
-        ([0, 0, 0, 0], "fast"),
-        ([2100, 1300, 1300, 2100], "partial"),
-        ([0, 0, 0, 3], "plan"),
-    ):
+    for kv_lens, how in steps:
         gd.check(kv_lens, how, **kw)
     if q_len > 1:
         with pytest.raises(bi.BatchInvariantUnsupportedError):
@@ -6341,17 +6531,22 @@ def test_cuda_graph_lse_and_sinks_replay(D, q_len):
     """The LSE member and the sink member under replan and replay: the caller's LSE buffer and sinks tensor are captured by
     address, the sinks are read in place at every replay, and every replay equals the eager wrapper's ``(out, lse)``; a null
     request's rows are zeros and ``-inf`` with sinks too."""
-    pr = Problem([1] * 3, [5120, 5120, 5120], 32, 8, D, 16, seed=15)
-    first, second = sink_logits(pr, seed=3), sink_logits(pr, seed=4)
-    sinks = first.clone()
+    steps, cap = ksteps(
+        D,
+        (
+            ([300, 40, 129], "plan", 0),
+            ([3000, 1500, 700], "fast", 0),
+            ([3000, 1500, 700], "fast", 1),
+            ([513, 0, 64], "partial", 1),
+            ([5120, 5120, 5120], "fast", 0),
+        ),
+    )
+    pr = Problem([1] * 3, [cap] * 3, 32, 8, D, 16, seed=15)
+    logits = sink_logits(pr, seed=3), sink_logits(pr, seed=4)
+    sinks = logits[0].clone()
     gd = _GraphDecode(pr, q_len, lse=True, sinks=sinks)
-    for kv_lens, how, values in (
-        ([300, 40, 129], "plan", first),
-        ([3000, 1500, 700], "fast", first),
-        ([3000, 1500, 700], "fast", second),
-        ([513, 0, 64], "partial", second),
-        ([5120, 5120, 5120], "fast", first),
-    ):
+    for kv_lens, how, which in steps:
+        values = logits[which]
         sinks.copy_(values)
         gd.check(kv_lens, how, run_kw=dict(LSE, sinks=values))
 
@@ -6482,15 +6677,17 @@ def test_cuda_graph_replans_without_synchronization(D, q_len):
     """A decode loop as serving engines run it: replan and replay step after step with no synchronisation in between (the
     plan's table copies are asynchronous and stream-ordered with the replays). Every step's output, cloned on the stream,
     equals the eager wrapper's."""
-    pr = Problem([1] * 4, [4200] * 4, 32, 8, D, 16, seed=18)
-    gd = _GraphDecode(pr, q_len)
-    gd.check([300, 40, 129, 2000])
     g = torch.Generator(device="cpu").manual_seed(5)
     steps = [
         [int(x) for x in torch.randint(q_len, 4200, (4,), generator=g)]
         for _ in range(24)
     ]
     steps[5][2] = steps[11][0] = steps[11][3] = 0  # padded slots come and go
+    steps, cap = ksteps(D, [(kv,) for kv in [[300, 40, 129, 2000]] + steps])
+    first, *steps = (step[0] for step in steps)
+    pr = Problem([1] * 4, [cap] * 4, 32, 8, D, 16, seed=18)
+    gd = _GraphDecode(pr, q_len)
+    gd.check(first)
     outs = []
     for i, kv_lens in enumerate(steps):
         gd.plan(kv_lens, ("fast", "partial", "plan")[i % 3])
@@ -6689,8 +6886,9 @@ class _GraphPrefill:
 
 
 PREFILL_GRAPH_STEPS = (
-    # (query lengths, KV lengths) per request slot: a full bucket, slots without rows, prefixes growing across 512-key
-    # chunks, Q tiles of 128 rows and more, a nearly empty batch, an empty one, the full bucket again
+    # (query lengths, KV lengths) per request slot, the KV lengths stated for 512-key chunks and mapped onto the head dim's
+    # chunk length (``ksteps``): a full bucket, slots without rows, prefixes growing across chunks, Q tiles of 128 rows and
+    # more, a nearly empty batch, an empty one, the full bucket again
     ([300, 200, 150, 50], [300, 1200, 150, 2600]),
     ([5, 0, 130, 0], [600, 0, 2900, 0]),
     ([129, 1, 0, 33], [129, 3000, 77, 545]),
@@ -6719,9 +6917,10 @@ def test_cuda_graph_prefill_replan_equals_eager(D, Hq, Hkv, page):
     then plans that change every slot's query and KV lengths (zero-length slots, prefixes growing across chunks, Q tiles
     of 128 rows and more, a full and a nearly empty bucket) each followed by a replay, give the bits of an eager wrapper
     on the same batch in the planned rows and leave the rows beyond untouched."""
-    pr = Problem([1] * 4, [3000] * 4, Hq, Hkv, D, page, seed=21)
+    steps, cap = ksteps(D, PREFILL_GRAPH_STEPS, at=1)
+    pr = Problem([1] * 4, [cap] * 4, Hq, Hkv, D, page, seed=21)
     gp = _GraphPrefill(pr, 700)
-    for q_lens, kv_lens in PREFILL_GRAPH_STEPS:
+    for q_lens, kv_lens in steps:
         plan = gp.check(q_lens, kv_lens)
         fixed = gp.w._batch_invariant._fixed
         assert plan.num_units <= fixed.unit_cap and plan.num_groups <= fixed.group_cap
@@ -6769,7 +6968,20 @@ def test_cuda_graph_prefill_fixed_launch_unit_kinds_and_budget(D):
     from flashinfer.attention.batch_invariant import engine
     from flashinfer.attention.batch_invariant import plan as P
 
-    pr = Problem([1] * 3, [3000] * 3, 32, 8, D, 16, seed=23)
+    steps, cap = ksteps(
+        D,
+        (
+            ([200, 100, 100], [3000, 1500, 700], "split", "auto"),
+            ([40, 0, 9], [300, 0, 129], "split", "fixup"),
+            ([100, 200, 100], [3000, 3000, 3000], "fused", "auto"),
+            ([3, 300, 1], [513, 2049, 64], "split", "inkernel"),
+            ([64, 65, 0], [1024, 512, 0], "auto", "auto"),
+            ([200, 100, 100], [3000, 1500, 700], "split", "fixup"),
+            ([1, 1, 1], [8, 4, 77], "auto", "auto"),
+        ),
+        at=1,
+    )
+    pr = Problem([1] * 3, [cap] * 3, 32, 8, D, 16, seed=23)
     dev = pr.device
     k, v = pr.cache("NHD")
     max_rows = 400
@@ -6777,15 +6989,6 @@ def test_cuda_graph_prefill_fixed_launch_unit_kinds_and_budget(D):
     q = (torch.randn(max_rows, 32, D, generator=g) * 1.5).to(torch.bfloat16).to(dev)
     sm_scale = 1.0 / math.sqrt(D)
     cfg = engine.default_config(D=D)
-    steps = (
-        ([200, 100, 100], [3000, 1500, 700], "split", "auto"),
-        ([40, 0, 9], [300, 0, 129], "split", "fixup"),
-        ([100, 200, 100], [3000, 3000, 3000], "fused", "auto"),
-        ([3, 300, 1], [513, 2049, 64], "split", "inkernel"),
-        ([64, 65, 0], [1024, 512, 0], "auto", "auto"),
-        ([200, 100, 100], [3000, 1500, 700], "split", "fixup"),
-        ([1, 1, 1], [8, 4, 77], "auto", "auto"),
-    )
     for unit_cap in (None, 150):
         fixed = engine.FixedLaunch(
             3,
@@ -6864,18 +7067,24 @@ def test_cuda_graph_prefill_lse_and_sinks_replay(D, layout):
     """The LSE member (base e, both layouts) and the sink member of a prefill wrapper under replan and replay: the caller's
     LSE buffer and sinks tensor are captured by address, the sinks are read in place, and the planned rows equal the eager
     wrapper's ``(out, lse)``."""
-    pr = Problem([1] * 3, [3000] * 3, 32, 8, D, 16, seed=24)
-    first, second = sink_logits(pr, seed=5), sink_logits(pr, seed=6)
-    sinks = first.clone()
+    steps, cap = ksteps(
+        D,
+        (
+            ([200, 250, 50], [300, 1200, 150], 0),
+            ([5, 0, 130], [600, 0, 2900], 0),
+            ([5, 0, 130], [600, 0, 2900], 1),
+            ([129, 1, 33], [129, 3000, 545], 1),
+            ([200, 250, 50], [3000, 2600, 150], 0),
+        ),
+        at=1,
+    )
+    pr = Problem([1] * 3, [cap] * 3, 32, 8, D, 16, seed=24)
+    logits = sink_logits(pr, seed=5), sink_logits(pr, seed=6)
+    sinks = logits[0].clone()
     lse = dict(lse_base="ln", lse_layout=layout)
     gp = _GraphPrefill(pr, 500, lse=lse, sinks=sinks)
-    for q_lens, kv_lens, values in (
-        ([200, 250, 50], [300, 1200, 150], first),
-        ([5, 0, 130], [600, 0, 2900], first),
-        ([5, 0, 130], [600, 0, 2900], second),
-        ([129, 1, 33], [129, 3000, 545], second),
-        ([200, 250, 50], [3000, 2600, 150], first),
-    ):
+    for q_lens, kv_lens, which in steps:
+        values = logits[which]
         sinks.copy_(values)
         gp.check(q_lens, kv_lens, run_kw=dict(LSE, sinks=values, **lse))
 
@@ -7056,10 +7265,14 @@ def test_cuda_graph_prefill_frozen_shape_violations():
 def test_cuda_graph_decode_loop_token_by_token(D):
     """A decode loop on one captured graph: every step grows every request by one key, replans (``plan()`` and
     ``fast_decode_plan`` in turn) and replays -- 620 steps, across the 128-key tile and the 512-key chunk boundaries one
-    token at a time -- and every step's output equals an eager wrapper's."""
-    pr = Problem([1] * 3, [1000] * 3, 32, 8, D, 16, seed=31)
+    token at a time with 512-key chunks; the third request starts 212 keys before the head dim's chunk boundary -- and every
+    step's output equals an eager wrapper's."""
+    from flashinfer.attention.batch_invariant.spec import chunk_len
+
+    C = chunk_len(D)
+    pr = Problem([1] * 3, [C + 488] * 3, 32, 8, D, 16, seed=31)
     gd = _GraphDecode(pr, 1)
-    start = [1, 60, 300]
+    start = [1, 60, C - 212]
     gd.check(start)
     eager = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
         workspace(pr.device), "NHD", batch_invariant=True
@@ -7498,25 +7711,25 @@ def test_cuda_graph_noncausal_decode_replan_equals_eager(D, members, monkeypatch
     keys as null requests, as under the causal class. The launch's kernels are the non-causal ones of a fixed launch, by
     name, and another mask mode after the first plan raises."""
     names = _record_kernel_names(monkeypatch)
-    pr = Problem([1] * 4, [3000] * 4, 32, 8, D, 16, seed=41)
+    steps, cap = ksteps(
+        D,
+        (
+            ([300, 40, 129, 2100], "plan"),
+            ([3000, 1500, 700, 5], "fast"),
+            # a padded slot: a null request in this class too
+            ([513, 0, 64, 2049], "partial"),
+            # fewer keys than query tokens: members of the non-causal class
+            ([2, 1, 3000, 0], "fast"),
+            ([1024, 512, 2600, 77], "plan"),
+            ([0, 0, 0, 0], "fast"),
+        ),
+    )
+    pr = Problem([1] * 4, [cap] * 4, 32, 8, D, 16, seed=41)
     sinks = sink_logits(pr, seed=3) if members == "lse_sinks" else None
     gd = _GraphDecode(pr, 3, lse=sinks is not None, sinks=sinks)
     gd.is_causal = False
     run_kw = dict(LSE, sinks=sinks) if sinks is not None else None
-    for kv_lens, how in (
-        ([300, 40, 129, 2100], "plan"),
-        ([3000, 1500, 700, 5], "fast"),
-        (
-            [513, 0, 64, 2049],
-            "partial",
-        ),  # a padded slot: a null request in this class too
-        (
-            [2, 1, 3000, 0],
-            "fast",
-        ),  # fewer keys than query tokens: members of the non-causal class
-        ([1024, 512, 2600, 77], "plan"),
-        ([0, 0, 0, 0], "fast"),
-    ):
+    for kv_lens, how in steps:
         gd.check(kv_lens, how, run_kw=run_kw)
         assert gd.w._batch_invariant._planned.causal is False, (kv_lens, how)
         assert gd.w._batch_invariant._causal is False
@@ -7577,18 +7790,23 @@ def test_cuda_graph_noncausal_prefill_replan_equals_eager(D, Hq, Hkv, monkeypatc
     leave the rows beyond untouched. The kernels are the non-causal ones of a fixed launch; a slot with rows and no key
     and another mask mode are refused."""
     names = _record_kernel_names(monkeypatch)
-    pr = Problem([1] * 4, [3000] * 4, Hq, Hkv, D, 16, seed=43)
+    steps, cap = ksteps(
+        D,
+        (
+            ([300, 200, 150, 50], [300, 1200, 150, 2600]),
+            ([5, 0, 130, 0], [3000, 0, 7, 0]),
+            ([129, 1, 0, 33], [1, 3000, 77, 545]),
+            ([0, 700, 0, 0], [0, 2049, 0, 0]),
+            ([0, 0, 0, 0], [0, 40, 0, 0]),
+            ([257, 64, 250, 129], [1025, 512, 3000, 513]),
+            ([300, 200, 150, 50], [300, 1200, 150, 2600]),
+        ),
+        at=1,
+    )
+    pr = Problem([1] * 4, [cap] * 4, Hq, Hkv, D, 16, seed=43)
     gp = _GraphPrefill(pr, 700)
     gp.causal = False
-    for q_lens, kv_lens in (
-        ([300, 200, 150, 50], [300, 1200, 150, 2600]),
-        ([5, 0, 130, 0], [3000, 0, 7, 0]),
-        ([129, 1, 0, 33], [1, 3000, 77, 545]),
-        ([0, 700, 0, 0], [0, 2049, 0, 0]),
-        ([0, 0, 0, 0], [0, 40, 0, 0]),
-        ([257, 64, 250, 129], [1025, 512, 3000, 513]),
-        ([300, 200, 150, 50], [300, 1200, 150, 2600]),
-    ):
+    for q_lens, kv_lens in steps:
         plan = gp.check(q_lens, kv_lens)
         fixed = gp.w._batch_invariant._fixed
         assert plan.num_units <= fixed.unit_cap and plan.num_groups <= fixed.group_cap
