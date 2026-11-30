@@ -115,11 +115,15 @@ def test_reference_library_snapshot_stays_bound_to_record(
 
     class Spec:
         name = "reference"
-        lock_path = lock.lock_file
 
         def build(self, *, need_lock):
             assert lock.is_locked and not need_lock
             cached.write_bytes(b"reference binary")
+
+    def generate(args):
+        # module_spec() writes the generated sources; it must run under the lock.
+        assert lock.is_locked
+        return Spec()
 
     def record(spec, checkout):
         assert lock.is_locked
@@ -134,15 +138,20 @@ def test_reference_library_snapshot_stays_bound_to_record(
     monkeypatch.setitem(sys.modules, "torch", ModuleType("torch"))
     monkeypatch.setattr(sys, "path", sys.path.copy())
     monkeypatch.setattr("filelock.FileLock", lambda *args, **kwargs: lock)
-    monkeypatch.setattr(benchmark, "module_spec", lambda args: Spec())
+    monkeypatch.setattr(benchmark, "module_lock_path", lambda args: lock.lock_file)
+    monkeypatch.setattr(benchmark, "module_spec", generate)
     monkeypatch.setattr(benchmark, "module_record", record)
     monkeypatch.setattr(shutil, "copyfile", copy_locked)
     metadata = tmp_path / "reference_module.json"
-    benchmark.build_module(SimpleNamespace(checkout=tmp_path, module_record=metadata))
+    args = SimpleNamespace(checkout=tmp_path, module_record=metadata)
+    benchmark.build_module(args)
     cached.write_bytes(b"another build")
     result = json.loads(metadata.read_text())
     assert Path(result["library"]).read_bytes() == b"reference binary"
     assert result["sha256"] == benchmark.sha(result["library"])
+    assert not lock.is_locked
+    # Sequential reuse of the same workspace still works.
+    benchmark.build_module(args)
     assert not lock.is_locked
 
 

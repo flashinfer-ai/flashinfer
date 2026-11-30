@@ -47,10 +47,8 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def module_spec(args):
-    from flashinfer.jit.mamba.checkpointing_ssu import gen_checkpointing_ssu_module
-
-    return gen_checkpointing_ssu_module(
+def module_args(args):
+    return (
         getattr(torch, DTYPES[args.state_dtype]),
         torch.bfloat16,
         getattr(torch, args.dt_dtype),
@@ -67,6 +65,21 @@ def module_spec(args):
         args.philox_rounds,
         False,
     )
+
+
+def module_spec(args):
+    from flashinfer.jit.mamba.checkpointing_ssu import gen_checkpointing_ssu_module
+
+    return gen_checkpointing_ssu_module(*module_args(args))
+
+
+def module_lock_path(args):
+    # Known before module_spec() writes FLASHINFER_GEN_SRC_DIR/<uri>, and the
+    # same lock FlashInfer's own JIT takes for that URI.
+    from flashinfer.jit.core import get_tmpdir
+    from flashinfer.jit.mamba.checkpointing_ssu import get_checkpointing_ssu_uri
+
+    return get_tmpdir() / f"{get_checkpointing_ssu_uri(*module_args(args))}.lock"
 
 
 def module_record(spec, checkout):
@@ -123,9 +136,11 @@ def build_module(args):
     import torch
     from filelock import FileLock
 
-    spec = copy.copy(module_spec(args))
-    spec.name += "_markov_reference"
-    with FileLock(spec.lock_path, thread_local=False):
+    # Hold one lock from source generation through the library copy so another
+    # checkout sharing --reference-workspace cannot rewrite the sources mid-build.
+    with FileLock(module_lock_path(args), thread_local=False):
+        spec = copy.copy(module_spec(args))
+        spec.name += "_markov_reference"
         spec.build(need_lock=False)
         record = module_record(spec, args.checkout.resolve())
         library = args.module_record.with_suffix(".so")
