@@ -182,6 +182,13 @@ __global__ void routingMainKernel(KernelParams params) {
   }
 #endif
 
+  // Rows at or beyond the device token count hold no token: this block has nothing to route.
+  // The expert-count initialisation above is the one duty it shares with the other blocks, and
+  // the exit counts as its trigger for the dependent kernels.
+  if (blockIdx.x >= routingActiveTokenCount(params)) {
+    return;
+  }
+
   if (params.mPtrScores != nullptr) {
     // get our assigned thread score; each warp represents one expert group
     float score =
