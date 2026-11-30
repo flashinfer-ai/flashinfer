@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import os
+import shutil
 from pathlib import Path
 from typing import Any, Optional
 
@@ -45,6 +47,17 @@ def _missing_cuda_toolchain(error: RuntimeError) -> bool:
         return message.endswith("doesn't exist")
     if not message.startswith("Ninja build failed."):
         return False
+    if message == "Ninja build failed.":
+        # Verbose builds stream ninja's diagnostics instead of including them in the error.
+        nvcc = os.environ.get("FLASHINFER_NVCC")
+        if nvcc is None:
+            try:
+                from flashinfer.jit.cpp_ext import get_cuda_path
+
+                nvcc = str(Path(get_cuda_path()) / "bin" / "nvcc")
+            except RuntimeError as cuda_error:
+                return _missing_cuda_toolchain(cuda_error)
+        return shutil.which(nvcc) is None
     for line in message.splitlines():
         shell, _, diagnostic = line.partition(": ")
         if (
