@@ -49,6 +49,21 @@ constexpr unsigned int MASK_ALL_LANES = 0xFFFFFFFFu;
 constexpr unsigned int num_bits_uint32 = 32u;
 }  // namespace constants
 
+// Programmatic dependent launch. griddepcontrol needs sm_90+; on older targets
+// the launch attribute has no effect and stream order already serializes the
+// kernels, so both helpers compile to nothing there.
+__device__ __forceinline__ void gdc_wait() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  cudaGridDependencySynchronize();
+#endif
+}
+
+__device__ __forceinline__ void gdc_launch_dependents() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
 // Element offset of a slot's ring_start / prev_num_accepted: 32-bit operands,
 // 64-bit product (slot * stride can exceed 2^31).  The host checks that the
 // stride fits in int32; cache slots are << 2^31.  The tracker loads sit on the
