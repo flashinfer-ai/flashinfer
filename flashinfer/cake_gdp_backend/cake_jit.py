@@ -24421,7 +24421,20 @@ def v6_state_form(name: str) -> tuple[str, bool]:
     )
 
 
-def _v6_route_names(arch: str) -> tuple[str, ...]:
+# The Blackwell prefill programs of an arch: their names in route order, their state forms and their householder
+# counts.  Functions of ROUTES and MODULES, which never change, so each call reads them here instead of walking the
+# route; the entry of an arch is derived again when ROUTES is another object (a test that replaces the table).
+_V6_ROUTE_INFO: dict[
+    str, tuple[Any, tuple[str, ...], frozenset[tuple[str, bool]], frozenset[int]]
+] = {}
+
+
+def _v6_route_info(
+    arch: str,
+) -> tuple[Any, tuple[str, ...], frozenset[tuple[str, bool]], frozenset[int]]:
+    info = _V6_ROUTE_INFO.get(arch)
+    if info is not None and info[0] is ROUTES:
+        return info
     names = []
     for name in ROUTES.get(arch, {}).get(PREFILL_ROUTE, ()):
         record = MODULES[name]
@@ -24433,7 +24446,18 @@ def _v6_route_names(arch: str) -> tuple[str, ...]:
                 f"not a Cake GDP Blackwell prefill selection rule: {rule!r}"
             )
         names.append(name)
-    return tuple(names)
+    info = (
+        ROUTES,
+        tuple(names),
+        frozenset(v6_state_form(name) for name in names),
+        frozenset(int(MODULES[name]["build"]["householders"]) for name in names),
+    )
+    _V6_ROUTE_INFO[arch] = info
+    return info
+
+
+def _v6_route_names(arch: str) -> tuple[str, ...]:
+    return _v6_route_info(arch)[1]
 
 
 def v6_route_builds(
@@ -24458,23 +24482,21 @@ def v6_route_builds(
     return builds
 
 
-def v6_state_forms(arch: str) -> set[tuple[str, bool]]:
+def v6_state_forms(arch: str) -> frozenset[tuple[str, bool]]:
     """The state forms ``(state_dtype, pool)`` the Blackwell prefill programs of ``arch`` ship."""
 
-    return {v6_state_form(name) for name in _v6_route_names(arch)}
+    return _v6_route_info(arch)[2]
 
 
 # the ``alt`` program per arch (SLOW-GATE LAYOUT): a constant of the route tables
 _E2_ALT_PROGRAMS = {arch: e2_alt_program(arch) for arch in V6_ARCHES}
 
 
-def v6_householders(arch: str) -> set[int]:
+def v6_householders(arch: str) -> frozenset[int]:
     """The ``num_householder`` values the Blackwell prefill programs of ``arch`` build for (the body reads ``n`` as
     a build constant)."""
 
-    return {
-        int(MODULES[name]["build"]["householders"]) for name in _v6_route_names(arch)
-    }
+    return _v6_route_info(arch)[3]
 
 
 def selected_v6_module(
@@ -24617,6 +24639,7 @@ def run_module(
     device_index: int,
     tiles: int | None = None,
     sm_count: int | None = None,
+    arch: str | None = None,
 ) -> None:
     """Launch one exported module with logical argument ``values``.
 
@@ -24624,7 +24647,8 @@ def run_module(
     ``PREFILL_LOGICAL_TENSORS`` / ``PREFILL_LOGICAL_SCALARS`` (prefill) to tensors and Python scalars; the module
     record maps its kernel parameter names onto that vocabulary.  The launch grid follows the module's recorded
     grid rule (``launch_grid``: ``batch`` rows of ``heads`` state heads, or ``tiles`` persistent tiles on a device of
-    ``sm_count`` SMs) and the kernel runs on the current torch stream.
+    ``sm_count`` SMs) and the kernel runs on the current torch stream.  ``arch``: the device's exported architecture
+    when the caller has it (else ``device_arch``).
     """
 
     record = MODULES[name]
@@ -24642,7 +24666,7 @@ def run_module(
                 f"module {name} needs {logical_name!r} (kernel parameter {key!r})"
             )
         args.append(values[logical_name])
-    module = load(name, device_arch(device_index))
+    module = load(name, arch if arch is not None else device_arch(device_index))
     with tvm_ffi.use_torch_stream():
         getattr(module, record["ffi_entry"])(*args)
 
