@@ -1,0 +1,838 @@
+# Copyright (c) 2026 by FlashInfer team.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Correctness, numerical stress, CUDA Graph, and concurrency tests for the
+experimental SM90 Mamba2 SSD prefill backend (Issue #9563)."""
+
+import math
+from typing import Optional, Tuple
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from flashinfer.experimental.sm90_ssd_combined import (
+    bmm_cb,
+    chunk_cumsum,
+    chunk_scan,
+    chunk_state,
+    pass_state,
+    sm90_ssd_combined_fwd,
+)
+from flashinfer.utils import get_compute_capability
+
+
+def _is_sm90() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    major, _ = get_compute_capability(torch.device("cuda"))
+    return major == 9
+
+
+_requires_sm90 = pytest.mark.skipif(
+    not _is_sm90(),
+    reason="SM90 Mamba2 SSD prefill tests require an SM90 (Hopper) GPU",
+)
+
+
+# ---------------------------------------------------------------------------
+# Reference Oracle & Test Helpers
+# ---------------------------------------------------------------------------
+
+
+def _fp64_reference(
+    x: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    D: Optional[torch.Tensor] = None,
+    z: Optional[torch.Tensor] = None,
+    dt_bias: Optional[torch.Tensor] = None,
+    dt_softplus: bool = False,
+    dt_limit: Tuple[float, float] = (0.0, float("inf")),
+    initial_states: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Exact token-by-token FP64 recurrence oracle."""
+    batch, seqlen, nheads, headdim = x.shape
+    _, _, ngroups, dstate = B.shape
+    rep = nheads // ngroups
+
+    xf = x.to(torch.float64)
+    dtf = dt.to(torch.float64)
+    if dt_bias is not None:
+        dtf = dtf + dt_bias.to(torch.float64)[None, None, :]
+    if dt_softplus:
+        dtf = F.softplus(dtf)
+    dtf = dtf.clamp(min=dt_limit[0], max=dt_limit[1])
+
+    Af = A.to(torch.float64)
+    Bf = B.to(torch.float64).repeat_interleave(rep, dim=2)
+    Cf = C.to(torch.float64).repeat_interleave(rep, dim=2)
+    Df = (
+        None
+        if D is None
+        else (
+            D.to(torch.float64).reshape(nheads, 1)
+            if D.ndim == 1
+            else D.to(torch.float64)
+        )
+    )
+    zf = z.to(torch.float64) if z is not None else None
+
+    if initial_states is not None:
+        h = initial_states.to(torch.float64).clone()
+    else:
+        h = torch.zeros(
+            batch, nheads, headdim, dstate, dtype=torch.float64, device=x.device
+        )
+
+    out = torch.empty_like(xf)
+    for t in range(seqlen):
+        step = dtf[:, t, :]
+        decay = torch.exp(step * Af[None, :])
+        h = decay[:, :, None, None] * h + step[:, :, None, None] * (
+            xf[:, t, :, :, None] * Bf[:, t, :, None, :]
+        )
+        y = torch.einsum("bhdn,bhn->bhd", h, Cf[:, t, :, :])
+        if Df is not None:
+            y = y + Df[None, :, :] * xf[:, t, :, :]
+        if zf is not None:
+            zt = zf[:, t, :, :]
+            y = y * (zt * torch.sigmoid(zt))
+        out[:, t, :, :] = y
+
+    return out, h
+
+
+def _make_inputs(
+    batch: int,
+    seqlen: int,
+    nheads: int,
+    ngroups: int,
+    headdim: int,
+    dstate: int,
+    *,
+    seed: int = 42,
+    scale: float = 1.0,
+    d_mode: Optional[str] = "1d",
+    use_z: bool = True,
+    use_dt_bias: bool = True,
+    use_initial_states: bool = True,
+    device: str = "cuda",
+) -> dict:
+    """Create reproducible random inputs matching the SM90 SSD contract."""
+    gen = torch.Generator(device=device).manual_seed(seed)
+
+    def _randn(shape, dtype=torch.float32, mult=1.0):
+        return (
+            torch.randn(shape, generator=gen, device=device, dtype=torch.float32) * mult
+        ).to(dtype)
+
+    x = _randn((batch, seqlen, nheads, headdim), dtype=torch.bfloat16, mult=0.5 * scale)
+    B = _randn(
+        (batch, seqlen, ngroups, dstate), dtype=torch.bfloat16, mult=0.25 * scale
+    )
+    C = _randn(
+        (batch, seqlen, ngroups, dstate), dtype=torch.bfloat16, mult=0.25 * scale
+    )
+    dt = _randn((batch, seqlen, nheads), dtype=torch.float32) - 1.5
+    A = -(
+        torch.rand((nheads,), generator=gen, device=device, dtype=torch.float32) * 0.5
+        + 0.1
+    )
+    dt_bias = _randn((nheads,), dtype=torch.float32, mult=0.3) if use_dt_bias else None
+
+    if d_mode == "1d":
+        D = _randn((nheads,), dtype=torch.bfloat16)
+    elif d_mode == "2d":
+        D = _randn((nheads, headdim), dtype=torch.bfloat16)
+    else:
+        D = None
+
+    z = (
+        _randn((batch, seqlen, nheads, headdim), dtype=torch.bfloat16)
+        if use_z
+        else None
+    )
+    initial_states = (
+        _randn((batch, nheads, headdim, dstate), dtype=torch.float32, mult=0.2 * scale)
+        if use_initial_states
+        else None
+    )
+
+    return dict(
+        x=x,
+        dt=dt,
+        A=A,
+        B=B,
+        C=C,
+        D=D,
+        z=z,
+        dt_bias=dt_bias,
+        initial_states=initial_states,
+    )
+
+
+def _assert_ssd_close(
+    got_out: torch.Tensor,
+    got_fs: Optional[torch.Tensor],
+    ref_out: torch.Tensor,
+    ref_fs: Optional[torch.Tensor],
+    *,
+    out_rel_l2_tol: float = 1e-2,
+    out_peak_tol: float = 2e-2,
+    max_outlier_frac: float = 0.01,
+    fs_rel_l2_tol: float = 1e-3,
+) -> None:
+    """Assert numerical accuracy against the FP64 recurrence oracle."""
+    assert torch.isfinite(got_out).all(), "out contains non-finite values"
+    out_diff = (got_out.to(torch.float64) - ref_out).abs()
+    out_rel_l2 = float(
+        out_diff.norm().item() / max(float(ref_out.norm().item()), 1e-12)
+    )
+    out_peak = float(
+        out_diff.max().item() / max(float(ref_out.abs().max().item()), 1e-12)
+    )
+    ref_f32 = ref_out.float()
+    outlier_frac = float(
+        ((got_out.float() - ref_f32).abs() > (1e-2 + 1e-2 * ref_f32.abs()))
+        .float()
+        .mean()
+        .item()
+    )
+    assert out_rel_l2 <= out_rel_l2_tol, (
+        f"out rel_l2={out_rel_l2:.4e} > {out_rel_l2_tol}"
+    )
+    assert out_peak <= out_peak_tol, f"out peak_err={out_peak:.4e} > {out_peak_tol}"
+    assert outlier_frac <= max_outlier_frac, (
+        f"out outlier_frac={outlier_frac:.4%} > {max_outlier_frac:.2%}"
+    )
+
+    if ref_fs is not None:
+        assert got_fs is not None, "Expected final_states tensor, got None"
+        assert torch.isfinite(got_fs).all(), "final_states contains non-finite values"
+        fs_diff = (got_fs.to(torch.float64) - ref_fs).abs()
+        fs_rel_l2 = float(
+            fs_diff.norm().item() / max(float(ref_fs.norm().item()), 1e-12)
+        )
+        assert fs_rel_l2 <= fs_rel_l2_tol, (
+            f"final_states rel_l2={fs_rel_l2:.4e} > {fs_rel_l2_tol}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Section A: Stage-by-Stage Parity & Caller Buffer Contract
+# ---------------------------------------------------------------------------
+
+
+@_requires_sm90
+def test_combined_matches_five_stage_pipeline_bitwise():
+    inputs = _make_inputs(
+        batch=2,
+        seqlen=300,
+        nheads=8,
+        ngroups=1,
+        headdim=64,
+        dstate=128,
+        d_mode="2d",
+        use_z=True,
+        use_dt_bias=True,
+        use_initial_states=True,
+    )
+    dt_softplus = True
+    dt_limit = (0.0, 20.0)
+
+    # Run the 5 stages individually
+    dt_proc, dA_cs = chunk_cumsum(
+        inputs["dt"],
+        inputs["A"],
+        chunk_size=128,
+        dt_bias=inputs["dt_bias"],
+        dt_softplus=dt_softplus,
+        dt_limit=dt_limit,
+    )
+    S_local = chunk_state(inputs["x"], inputs["B"], dt_proc, dA_cs)
+    S_in, fs_5stage = pass_state(S_local, dA_cs, init_state=inputs["initial_states"])
+    CB = bmm_cb(inputs["B"], inputs["C"], chunk_size=128)
+    out_5stage = chunk_scan(
+        inputs["x"],
+        inputs["C"],
+        CB,
+        dt_proc,
+        dA_cs,
+        S_in,
+        D=inputs["D"],
+        z=inputs["z"],
+    )
+
+    # Run the single-call combined entry point
+    out_comb, fs_comb = sm90_ssd_combined_fwd(
+        **inputs,
+        dt_softplus=dt_softplus,
+        dt_limit=dt_limit,
+    )
+
+    assert fs_comb is not None
+    assert torch.equal(out_comb, out_5stage)
+    assert torch.equal(fs_comb, fs_5stage)
+
+
+@_requires_sm90
+def test_caller_buffers_and_return_final_states_flag():
+    inputs = _make_inputs(
+        batch=2,
+        seqlen=300,
+        nheads=8,
+        ngroups=1,
+        headdim=64,
+        dstate=128,
+        d_mode="2d",
+        use_z=True,
+        use_dt_bias=True,
+        use_initial_states=True,
+    )
+    dt_softplus = True
+    dt_limit = (0.0, 20.0)
+
+    out_ref, fs_ref = sm90_ssd_combined_fwd(
+        **inputs,
+        dt_softplus=dt_softplus,
+        dt_limit=dt_limit,
+    )
+
+    out_buf = torch.full_like(inputs["x"], float("nan"))
+    fs_buf = torch.full_like(inputs["initial_states"], float("nan"))
+
+    out_got, fs_got = sm90_ssd_combined_fwd(
+        **inputs,
+        dt_softplus=dt_softplus,
+        dt_limit=dt_limit,
+        out=out_buf,
+        final_states=fs_buf,
+    )
+
+    assert fs_got is not None
+    assert out_got.data_ptr() == out_buf.data_ptr()
+    assert fs_got.data_ptr() == fs_buf.data_ptr()
+    assert torch.equal(out_got, out_ref)
+    assert torch.equal(fs_got, fs_ref)
+
+    out_nf, fs_nf = sm90_ssd_combined_fwd(
+        **inputs,
+        dt_softplus=dt_softplus,
+        dt_limit=dt_limit,
+        return_final_states=False,
+    )
+
+    assert fs_nf is None
+    assert torch.equal(out_nf, out_ref)
+
+    with pytest.raises(ValueError, match="return_final_states=False"):
+        sm90_ssd_combined_fwd(
+            **inputs,
+            dt_softplus=dt_softplus,
+            dt_limit=dt_limit,
+            final_states=fs_buf,
+            return_final_states=False,
+        )
+
+    with pytest.raises(ValueError, match="overlap"):
+        sm90_ssd_combined_fwd(
+            **inputs, dt_softplus=dt_softplus, dt_limit=dt_limit, out=inputs["x"]
+        )
+
+    with pytest.raises(ValueError, match="overlap"):
+        sm90_ssd_combined_fwd(
+            **inputs, dt_softplus=dt_softplus, dt_limit=dt_limit, out=inputs["z"]
+        )
+
+    with pytest.raises(ValueError, match="overlap"):
+        sm90_ssd_combined_fwd(
+            **inputs,
+            dt_softplus=dt_softplus,
+            dt_limit=dt_limit,
+            final_states=inputs["initial_states"],
+        )
+
+
+# ---------------------------------------------------------------------------
+# Section B: Functional & Shape Matrix vs FP64 Oracle
+# ---------------------------------------------------------------------------
+
+
+@_requires_sm90
+@pytest.mark.parametrize(
+    "seqlen", [1, 3, 37, 63, 64, 65, 127, 128, 129, 257, 300, 4240]
+)
+def test_seqlen_edge_and_partial_chunks(seqlen: int):
+    inputs = _make_inputs(
+        batch=1,
+        seqlen=seqlen,
+        nheads=8,
+        ngroups=1,
+        headdim=64,
+        dstate=128,
+        d_mode="2d",
+        use_z=True,
+        use_dt_bias=True,
+        use_initial_states=True,
+    )
+    dt_softplus = True
+    dt_limit = (0.0, 20.0)
+
+    out_ref, fs_ref = _fp64_reference(
+        **inputs,
+        dt_softplus=dt_softplus,
+        dt_limit=dt_limit,
+    )
+
+    out_got, fs_got = sm90_ssd_combined_fwd(
+        **inputs,
+        dt_softplus=dt_softplus,
+        dt_limit=dt_limit,
+    )
+
+    _assert_ssd_close(out_got, fs_got, out_ref, fs_ref)
+
+
+@_requires_sm90
+@pytest.mark.parametrize(
+    "batch,nheads,ngroups,headdim,dstate",
+    [
+        (1, 8, 1, 64, 128),  # Primary Nemotron-3-Ultra target
+        (2, 8, 1, 64, 128),  # Batched Nemotron target
+        (1, 8, 2, 64, 64),  # Multi-group + smaller state
+        (1, 8, 8, 128, 128),  # G == H + larger D & N (64 KB SMEM)
+        (1, 16, 1, 64, 128),  # H=16 scale check
+    ],
+)
+def test_geometry_matrix(
+    batch: int, nheads: int, ngroups: int, headdim: int, dstate: int
+):
+    inputs = _make_inputs(
+        batch=batch,
+        seqlen=300,
+        nheads=nheads,
+        ngroups=ngroups,
+        headdim=headdim,
+        dstate=dstate,
+        d_mode="2d",
+        use_z=True,
+        use_dt_bias=True,
+        use_initial_states=True,
+    )
+
+    dt_softplus = True
+    dt_limit = (0.0, 20.0)
+
+    out_ref, fs_ref = _fp64_reference(
+        **inputs,
+        dt_softplus=dt_softplus,
+        dt_limit=dt_limit,
+    )
+
+    out_got, fs_got = sm90_ssd_combined_fwd(
+        **inputs,
+        dt_softplus=dt_softplus,
+        dt_limit=dt_limit,
+    )
+
+    _assert_ssd_close(out_got, fs_got, out_ref, fs_ref)
+
+
+@_requires_sm90
+@pytest.mark.parametrize("d_mode", [None, "1d", "2d"])
+@pytest.mark.parametrize("use_z", [False, True])
+@pytest.mark.parametrize("use_dt_bias", [False, True])
+@pytest.mark.parametrize("dt_softplus", [False, True])
+@pytest.mark.parametrize("use_initial_states", [False, True])
+def test_optional_arguments_matrix(
+    d_mode: Optional[str],
+    use_z: bool,
+    use_dt_bias: bool,
+    dt_softplus: bool,
+    use_initial_states: bool,
+):
+    inputs = _make_inputs(
+        batch=1,
+        seqlen=193,
+        nheads=8,
+        ngroups=2,
+        headdim=64,
+        dstate=128,
+        d_mode=d_mode,
+        use_z=use_z,
+        use_dt_bias=use_dt_bias,
+        use_initial_states=use_initial_states,
+    )
+
+    dt_limit = (0.0, 20.0)
+
+    out_ref, fs_ref = _fp64_reference(
+        **inputs,
+        dt_softplus=dt_softplus,
+        dt_limit=dt_limit,
+    )
+
+    out_got, fs_got = sm90_ssd_combined_fwd(
+        **inputs,
+        dt_softplus=dt_softplus,
+        dt_limit=dt_limit,
+    )
+
+    _assert_ssd_close(out_got, fs_got, out_ref, fs_ref)
+
+
+# ---------------------------------------------------------------------------
+# Section C: Numerical & Adversarial Stress Tests (Issue #9563 / PR #9574)
+# ---------------------------------------------------------------------------
+
+
+@_requires_sm90
+def test_4x_operand_magnitude_scaling():
+    inputs = _make_inputs(
+        batch=2,
+        seqlen=300,
+        nheads=8,
+        ngroups=1,
+        headdim=64,
+        dstate=128,
+        d_mode="2d",
+        scale=4.0,
+        use_z=True,
+        use_dt_bias=True,
+        use_initial_states=True,
+    )
+    dt_softplus = True
+    dt_limit = (0.0, 20.0)
+
+    out_ref, fs_ref = _fp64_reference(
+        **inputs,
+        dt_softplus=dt_softplus,
+        dt_limit=dt_limit,
+    )
+
+    out_got, fs_got = sm90_ssd_combined_fwd(
+        **inputs,
+        dt_softplus=dt_softplus,
+        dt_limit=dt_limit,
+    )
+
+    _assert_ssd_close(out_got, fs_got, out_ref, fs_ref)
+
+
+@_requires_sm90
+@pytest.mark.parametrize(
+    "dt_val,A_val,dt_softplus",
+    [
+        (1e-6, -0.5, False),  # Tiny dt (near-identity decay)
+        (10.0, -0.5, False),  # Large dt (fast decay)
+        (0.0, -1.0, False),  # Exact zero dt (zero decay, zero update)
+        (0.5, -10.0, False),  # Large negative A
+    ],
+)
+def test_extreme_dt_and_A_regimes(dt_val: float, A_val: float, dt_softplus: bool):
+    inputs = _make_inputs(
+        batch=2,
+        seqlen=300,
+        nheads=8,
+        ngroups=1,
+        headdim=64,
+        dstate=128,
+        d_mode="1d",
+        use_z=True,
+        use_dt_bias=False,  # Keep exact dt_val without bias shift
+        use_initial_states=True,
+    )
+    inputs["dt"] = torch.full_like(inputs["dt"], dt_val)
+    inputs["A"] = torch.full_like(inputs["A"], A_val)
+
+    dt_limit = (0.0, 20.0)
+
+    out_ref, fs_ref = _fp64_reference(
+        **inputs,
+        dt_softplus=dt_softplus,
+        dt_limit=dt_limit,
+    )
+
+    out_got, fs_got = sm90_ssd_combined_fwd(
+        **inputs,
+        dt_softplus=dt_softplus,
+        dt_limit=dt_limit,
+    )
+
+    _assert_ssd_close(out_got, fs_got, out_ref, fs_ref)
+
+
+@_requires_sm90
+@pytest.mark.parametrize("seqlen", [3, 129])
+def test_large_step_prefix_sum_absorption(seqlen: int):
+    # PR #9574 Review #34 repro: a single giant dt step must not absorb
+    # subsequent smaller dA steps in the FP32 prefix sum.
+    device = torch.device("cuda")
+    x = torch.full((1, seqlen, 1, 1), 2.0**-30, device=device, dtype=torch.bfloat16)
+    dt = torch.zeros((1, seqlen, 1), device=device, dtype=torch.float32)
+    dt[0, 0, 0] = float(2**30)
+    A = torch.tensor([-1.0], device=device, dtype=torch.float32)
+    B = torch.zeros((1, seqlen, 1, 4), device=device, dtype=torch.bfloat16)
+    C = torch.zeros((1, seqlen, 1, 4), device=device, dtype=torch.bfloat16)
+    B[:, :, :, 0] = 1.0
+    C[:, :, :, 0] = 1.0
+
+    out_ref, fs_ref = _fp64_reference(x, dt, A, B, C, dt_softplus=True)
+    out_got, fs_got = sm90_ssd_combined_fwd(x, dt, A, B, C, dt_softplus=True)
+
+    assert fs_got is not None
+    assert torch.isfinite(out_got).all() and torch.isfinite(fs_got).all()
+    got_first3 = out_got[0, :3, 0, 0].float()
+    ref_first3 = out_ref[0, :3, 0, 0].float()
+    assert torch.allclose(got_first3, ref_first3, atol=1e-2, rtol=1e-2), (
+        f"Prefix-sum absorption detected: got {got_first3.tolist()}, expected {ref_first3.tolist()}"
+    )
+    assert torch.allclose(fs_got.float(), fs_ref.float(), atol=1e-5, rtol=1e-5)
+
+
+@_requires_sm90
+@pytest.mark.parametrize("seqlen,boundary", [(65, 64), (129, 128), (193, 128)])
+def test_cross_boundary_cancellation(seqlen: int, boundary: int):
+    # PR #9574 Review #62 repro: large cancelling state components across
+    # chunk/sub-chunk boundaries must preserve the small 2^-10 signal.
+    device = torch.device("cuda")
+    x = torch.zeros((1, seqlen, 1, 1), device=device, dtype=torch.bfloat16)
+    x[:, boundary - 2 : boundary, :, :] = 1024.0
+    B = torch.zeros((1, seqlen, 1, 4), device=device, dtype=torch.bfloat16)
+    B[:, boundary - 2, :, 0] = 1.0
+    B[:, boundary - 2, :, 1] = 1.0
+    B[:, boundary - 1, :, 0] = 2.0**-10
+    C = torch.zeros((1, seqlen, 1, 4), device=device, dtype=torch.bfloat16)
+    C[:, boundary, :, 0] = 1.0
+    C[:, boundary, :, 1] = -1.0
+    dt = torch.zeros((1, seqlen, 1), device=device, dtype=torch.float32)
+    A = torch.tensor([-1.0], device=device, dtype=torch.float32)
+
+    out_ref, _ = _fp64_reference(x, dt, A, B, C, dt_softplus=True)
+    out_got, _ = sm90_ssd_combined_fwd(x, dt, A, B, C, dt_softplus=True)
+
+    got_val = float(out_got[0, boundary, 0, 0].float().item())
+    ref_val = float(out_ref[0, boundary, 0, 0].item())
+    expected = math.log(2.0) / 2.0
+    assert abs(ref_val - expected) < 1e-6
+    assert abs(got_val - ref_val) < 5e-3, (
+        f"Cross-boundary cancellation lost at boundary={boundary}: "
+        f"got={got_val:.6f}, expected={ref_val:.6f}"
+    )
+
+
+@_requires_sm90
+def test_bitwise_determinism():
+    inputs = _make_inputs(
+        batch=2,
+        seqlen=300,
+        nheads=8,
+        ngroups=1,
+        headdim=64,
+        dstate=128,
+        d_mode="2d",
+        use_z=True,
+        use_dt_bias=True,
+        use_initial_states=True,
+    )
+    out1, fs1 = sm90_ssd_combined_fwd(**inputs, dt_softplus=True)
+    out2, fs2 = sm90_ssd_combined_fwd(**inputs, dt_softplus=True)
+
+    assert fs1 is not None and fs2 is not None
+    assert torch.equal(out1, out2)
+    assert torch.equal(fs1, fs2)
+
+
+# ---------------------------------------------------------------------------
+# Section D: CUDA Graph Replay & Multi-Stream Concurrency (PR #9574)
+# ---------------------------------------------------------------------------
+
+
+@_requires_sm90
+def test_cuda_graph_changed_input_replay():
+    inputs = _make_inputs(
+        batch=1,
+        seqlen=300,
+        nheads=8,
+        ngroups=1,
+        headdim=64,
+        dstate=128,
+        d_mode="2d",
+        use_z=True,
+        use_dt_bias=True,
+        use_initial_states=True,
+    )
+
+    out_buf = torch.empty_like(inputs["x"])
+    fs_buf = torch.empty_like(inputs["initial_states"])
+
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        sm90_ssd_combined_fwd(
+            **inputs, dt_softplus=True, out=out_buf, final_states=fs_buf
+        )
+    torch.cuda.current_stream().wait_stream(s)
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        sm90_ssd_combined_fwd(
+            **inputs, dt_softplus=True, out=out_buf, final_states=fs_buf
+        )
+
+    new_inputs = _make_inputs(
+        batch=1,
+        seqlen=300,
+        nheads=8,
+        ngroups=1,
+        headdim=64,
+        dstate=128,
+        seed=123,
+        d_mode="2d",
+        use_z=True,
+        use_dt_bias=True,
+        use_initial_states=True,
+    )
+
+    out_buf.fill_(float("nan"))
+    fs_buf.fill_(float("nan"))
+
+    for k, v in new_inputs.items():
+        if v is not None:
+            inputs[k].copy_(v)
+
+    g.replay()
+
+    # Verify bitwise equality against fresh eager run
+    out_ref = torch.empty_like(inputs["x"])
+    fs_ref = torch.empty_like(inputs["initial_states"])
+    sm90_ssd_combined_fwd(
+        **new_inputs, dt_softplus=True, out=out_ref, final_states=fs_ref
+    )
+    assert torch.equal(out_buf, out_ref)
+    assert torch.equal(fs_buf, fs_ref)
+
+
+@_requires_sm90
+def test_cuda_graph_cold_shape_capture():
+    # 1. Warm up JIT on tiny shape T=3 (D=64, N=128) on a non-default stream.
+    warm_inputs = _make_inputs(
+        batch=1, seqlen=3, nheads=8, ngroups=1, headdim=64, dstate=128, seed=7
+    )
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        sm90_ssd_combined_fwd(**warm_inputs, dt_softplus=True)
+    torch.cuda.current_stream().wait_stream(s)
+
+    # 2. Capture a different, never-warmed shape (T=5350, D=64, N=128) into a CUDAGraph.
+    cold_inputs = _make_inputs(
+        batch=1, seqlen=5350, nheads=8, ngroups=1, headdim=64, dstate=128, seed=99
+    )
+    out_buf = torch.full_like(cold_inputs["x"], float("nan"))
+    fs_buf = torch.full_like(cold_inputs["initial_states"], float("nan"))
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        sm90_ssd_combined_fwd(
+            **cold_inputs, dt_softplus=True, out=out_buf, final_states=fs_buf
+        )
+
+    out_buf.fill_(float("nan"))
+    fs_buf.fill_(float("nan"))
+    g.replay()
+    torch.cuda.synchronize()
+
+    out_ref, fs_ref = sm90_ssd_combined_fwd(**cold_inputs, dt_softplus=True)
+    assert fs_ref is not None
+    assert torch.equal(out_buf, out_ref)
+    assert torch.equal(fs_buf, fs_ref)
+
+
+@_requires_sm90
+def test_concurrent_two_stream_execution():
+    inputs_a = _make_inputs(
+        batch=1, seqlen=512, nheads=8, ngroups=1, headdim=64, dstate=128, seed=11
+    )
+    inputs_b = _make_inputs(
+        batch=2, seqlen=300, nheads=8, ngroups=2, headdim=64, dstate=128, seed=29
+    )
+
+    # Serial ground-truth controls on default stream
+    ref_out_a, ref_fs_a = sm90_ssd_combined_fwd(**inputs_a, dt_softplus=True)
+    ref_out_b, ref_fs_b = sm90_ssd_combined_fwd(**inputs_b, dt_softplus=True)
+    torch.cuda.synchronize()
+    assert ref_fs_a is not None and ref_fs_b is not None
+
+    stream_a = torch.cuda.Stream()
+    stream_b = torch.cuda.Stream()
+
+    for _ in range(5):
+        with torch.cuda.stream(stream_a):
+            got_out_a, got_fs_a = sm90_ssd_combined_fwd(**inputs_a, dt_softplus=True)
+        with torch.cuda.stream(stream_b):
+            got_out_b, got_fs_b = sm90_ssd_combined_fwd(**inputs_b, dt_softplus=True)
+
+        stream_a.synchronize()
+        stream_b.synchronize()
+
+        assert got_fs_a is not None and got_fs_b is not None
+        assert torch.equal(got_out_a, ref_out_a)
+        assert torch.equal(got_fs_a, ref_fs_a)
+        assert torch.equal(got_out_b, ref_out_b)
+        assert torch.equal(got_fs_b, ref_fs_b)
+
+
+# ---------------------------------------------------------------------------
+# Section E: CPU-Only Validation Tests (must pass with CUDA_VISIBLE_DEVICES="")
+# ---------------------------------------------------------------------------
+
+
+def test_cpu_validation_rejects_invalid_inputs():
+    x_cpu = torch.zeros((1, 16, 8, 64), dtype=torch.bfloat16)
+    dt_cpu = torch.zeros((1, 16, 8), dtype=torch.float32)
+    A_cpu = -torch.ones((8,), dtype=torch.float32)
+    B_cpu = torch.zeros((1, 16, 1, 128), dtype=torch.bfloat16)
+    C_cpu = torch.zeros((1, 16, 1, 128), dtype=torch.bfloat16)
+    dt_proc_cpu = torch.zeros((1, 8, 1, 128), dtype=torch.float32)
+    dA_cs_cpu = torch.zeros((1, 8, 1, 128), dtype=torch.float32)
+    S_cpu = torch.zeros((1, 1, 8, 64, 128), dtype=torch.float32)
+    CB_cpu = torch.zeros((1, 1, 1, 128, 128), dtype=torch.float32)
+
+    with pytest.raises(ValueError, match="chunk_size must be 128"):
+        sm90_ssd_combined_fwd(x_cpu, dt_cpu, A_cpu, B_cpu, C_cpu, chunk_size=64)
+
+    with pytest.raises(ValueError, match="4D"):
+        sm90_ssd_combined_fwd(x_cpu[0], dt_cpu, A_cpu, B_cpu, C_cpu)
+
+    with pytest.raises(ValueError, match="CUDA"):
+        sm90_ssd_combined_fwd(x_cpu, dt_cpu, A_cpu, B_cpu, C_cpu)
+
+    with pytest.raises(ValueError, match="CUDA"):
+        chunk_cumsum(dt_cpu, A_cpu)
+
+    with pytest.raises(ValueError, match="CUDA"):
+        chunk_state(x_cpu, B_cpu, dt_proc_cpu, dA_cs_cpu)
+
+    with pytest.raises(ValueError, match="CUDA"):
+        pass_state(S_cpu, dA_cs_cpu)
+
+    with pytest.raises(ValueError, match="CUDA"):
+        bmm_cb(B_cpu, C_cpu)
+
+    with pytest.raises(ValueError, match="CUDA"):
+        chunk_scan(x_cpu, C_cpu, CB_cpu, dt_proc_cpu, dA_cs_cpu, S_cpu)
