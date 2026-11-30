@@ -38,9 +38,29 @@ _GENCODE = {
 _VECTOR_BYTES = 16
 
 
+def _missing_cuda_toolchain(error: RuntimeError) -> bool:
+    """Whether the compiler was unavailable, rather than present but unable to compile the source."""
+    message = str(error)
+    if message.startswith("Could not find nvcc and default cuda_home="):
+        return message.endswith("doesn't exist")
+    if not message.startswith("Ninja build failed."):
+        return False
+    for line in message.splitlines():
+        shell, _, diagnostic = line.partition(": ")
+        if (
+            shell.rsplit("/", 1)[-1] in {"sh", "bash", "dash"}
+            and "nvcc" in diagnostic
+            and diagnostic.endswith(
+                (": not found", ": command not found", ": No such file or directory")
+            )
+        ):
+            return True
+    return False
+
+
 @functools.cache
 def _module(arch: str) -> Any:
-    """The loaded library of ``arch``, or None without FlashInfer's JIT (a package vendored without FlashInfer)."""
+    """The loaded library of ``arch``, or None without FlashInfer's JIT or a CUDA compiler."""
 
     try:
         from flashinfer.jit.core import MissingJITCacheError, gen_jit_spec
@@ -58,6 +78,10 @@ def _module(arch: str) -> Any:
         return spec.build_and_load()
     except MissingJITCacheError:
         return None
+    except RuntimeError as error:
+        if _missing_cuda_toolchain(error):
+            return None
+        raise
 
 
 def _readable(x: torch.Tensor) -> torch.Tensor:
@@ -79,7 +103,7 @@ def qk_l2norm(
 ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
     """Dense BF16 ``(l2norm(q), l2norm(k))`` of q ``[T, H, 128]`` and k ``[T n, H, 128]`` (BF16 or FP16, one
     dtype) in one launch on the current stream, capturable in a CUDA graph; None when the library cannot be built
-    here (no FlashInfer JIT)."""
+    here (no FlashInfer JIT or CUDA compiler)."""
 
     import tvm_ffi
 
