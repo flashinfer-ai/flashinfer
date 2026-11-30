@@ -2498,8 +2498,20 @@ tvm::ffi::Function V6HybridPair(tvm::ffi::Function first, tvm::ffi::Bytes first_
   });
 }
 
+// The destructor of the CUDA user object with which a CUDA graph releases the split workspace
+// it took (``_split_workspace`` in __init__.py): it sets the 32-bit word ``word`` to 1 and makes no
+// CUDA call (CUDA may run it on an internal thread once the graph and every executable graph of it
+// are destroyed).
+void ReleaseWord(void* word) {
+  __atomic_store_n(static_cast<int32_t*>(word), 1, __ATOMIC_RELEASE);
+}
+
+// The address of ``ReleaseWord`` (a ``cudaHostFn_t``).
+int64_t V6ReleaseHook() { return static_cast<int64_t>(reinterpret_cast<intptr_t>(&ReleaseWord)); }
+
 }  // namespace
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_launch, V6Launch);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_hybrid_launch, V6HybridLaunch);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_hybrid_pair, V6HybridPair);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_release_hook, V6ReleaseHook);

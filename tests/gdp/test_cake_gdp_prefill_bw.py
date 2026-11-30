@@ -26,11 +26,14 @@ independently.  State pools and BF16 / FP16 state: ``test_cake_gdp_prefill_state
 
 from __future__ import annotations
 
+import gc
 import itertools
 import json
 import os
 import subprocess
 import sys
+import time
+import weakref
 
 import pytest
 import torch
@@ -722,9 +725,62 @@ def test_split_workspaces_of_streams_and_graphs_are_their_own():
         for name, got in (("a", got_a), ("b", got_b), ("g", (out, state))):
             assert torch.equal(got[0], alone[name][0]), (round_, name, "output")
             assert torch.equal(got[1], alone[name][1]), (round_, name, "state")
-    graphs = {t.data_ptr() for t in backend._SPLIT_WS_IN_GRAPHS}
+    graphs = {t.data_ptr() for t, _word in backend._SPLIT_WS_IN_GRAPHS}
     for s in (s_a, s_b):
         assert _resident(s)[0].data_ptr() not in graphs
+
+
+def test_a_graphs_split_workspace_is_released_with_the_graph():
+    """Each graph keeps the split workspace it took while it lives: destroying one graph releases its buffer alone
+    (dropped at the next capture or workspace growth, with its capture entry), the other graph keeps its buffer and
+    replays bit for bit, and a graph captured afterwards takes a workspace of its own."""
+    H = 10
+    lengths = {"a": [1] * 3 + [8189], "b": [1] * 5 + [6139], "c": [7168]}
+    assert all(_plan(lens, H).split for lens in lengths.values())
+    ins = {
+        name: _inputs(lens, H, [1] * len(lens), seed=81 + i, gate_shift=6.0)
+        for i, (name, lens) in enumerate(lengths.items())
+    }
+    alone = {name: _call(x, "cake") for name, x in ins.items()}
+    torch.cuda.synchronize()
+    bufs = {
+        name: (
+            torch.empty(sum(lens), H, V, dtype=torch.bfloat16, device=_device()),
+            torch.empty(len(lens), H, V, K, device=_device()),
+        )
+        for name, lens in lengths.items()
+    }
+    graphs, taken = {}, {}
+    for name in ("a", "b"):
+        graphs[name] = _graph(ins[name], *bufs[name])
+        taken[name] = backend._SPLIT_WS_IN_GRAPHS[-1]
+        assert taken[name][1] is not None, "no release word: the user-object hook is not available"
+    refs = {name: weakref.ref(buf) for name, (buf, _word) in taken.items()}
+    words = {name: word for name, (_buf, word) in taken.items()}
+    del taken
+    graphs.pop("b")
+    gc.collect()
+    torch.cuda.synchronize()
+    deadline = time.monotonic() + 30.0
+    while not words["b"].value and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert words["b"].value == 1, "the destroyed graph's release word was not set"
+    assert words["a"].value == 0, "a live graph's release word was set"
+    graphs["c"] = _graph(ins["c"], *bufs["c"])  # the next capture drops the released buffer
+    gc.collect()
+    assert refs["b"]() is None, "the destroyed graph's workspace is still held"
+    assert refs["a"]() is not None, "a live graph's workspace was dropped"
+    held = {buf.data_ptr() for buf, _word in backend._SPLIT_WS_IN_GRAPHS}
+    assert refs["a"]().data_ptr() in held
+    assert not any(buf is refs["a"]() for buf, _zero in backend._SPLIT_WS_EAGER.values())
+    for name in ("a", "c"):
+        out, state = bufs[name]
+        out.fill_(float("nan"))
+        state.fill_(float("nan"))
+        graphs[name].replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out, alone[name][0]), (name, "output")
+        assert torch.equal(state, alone[name][1]), (name, "state")
 
 
 def test_repeated_calls_are_bitwise_equal():
