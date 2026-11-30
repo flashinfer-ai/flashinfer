@@ -81,7 +81,9 @@ class SwapsKernel:
         causal: bool = True,
         sinks: bool = False,
         fixed: bool = False,
+        gather: bool = False,
     ):
+        self.gather = gather  # the gather body: two CTAs per SM, K / V copied by the loader warps through the page table
         self.sinks = (
             sinks  # the sink step where a row is completed: a kernel of its own
         )
@@ -122,6 +124,7 @@ class SwapsKernel:
             self.ragged,
             self.cap,
             causal=self.causal,
+            gather=self.gather,
         )
         st.sinks = self.sinks
         self.st = st

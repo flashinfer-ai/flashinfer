@@ -237,9 +237,11 @@ class SwapsPlan:
         cap: int = 0,
         *,
         causal: bool = True,
+        gather: bool = False,
     ):
         assert D in (64, 128, 256) and n_pad in N_PADS and 1 <= g <= 32, (D, n_pad, g)
         self.causal = causal  # the mask mode (blocks/operands.StaticPlan.causal)
+        self.gather = gather  # the gather body (kernel.SwapsKernel)
         assert page >= 1 and (
             page <= TILE_KEYS and TILE_KEYS % page == 0 or page % TILE_KEYS == 0
         ), page

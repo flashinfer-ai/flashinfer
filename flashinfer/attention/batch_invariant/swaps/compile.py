@@ -32,12 +32,14 @@ def kernel_name(
     causal: bool = True,
     sinks: bool = False,
     fixed: bool = False,
+    gather: bool = False,
 ) -> str:
     return jit.sanitize_symbol_name(
         f"attn_swaps_d{D}_g{g}_p{page}_n{n_pad}"
         + ("_rg" if ragged else "")
-        + ("_sp" if split_pages(page, ragged) else "")
-        + ("r" if run_pages(page, ragged) else "")
+        + ("_ga" if gather else "")
+        + ("_sp" if split_pages(page, ragged) and not gather else "")
+        + ("r" if run_pages(page, ragged) and not gather else "")
         + (f"_c{cap >> 10}" if cap else "")
         + ("_pdl" if pdl else "")
         + ("" if causal else "_nc")
@@ -59,8 +61,10 @@ def get_compiled_swaps(
     causal: bool = True,
     sinks: bool = False,
     fixed: bool = False,
+    gather: bool = False,
 ):
-    """``fixed``: the kernel of a fixed launch (``engine.FixedLaunch``: the unit count and the walking CTAs read from the counts
+    """``gather``: the gather body (two CTAs per SM, K / V by per-thread 16-byte copies through the page table), part of its
+    name. ``fixed``: the kernel of a fixed launch (``engine.FixedLaunch``: the unit count and the walking CTAs read from the counts
     table), part of its name. ``sinks``: the kernel of the class's sink member, part of its name. ``cap``: the shared-memory capacity the ring is sized for (the execution device's; the current device's when 0): part of
     the kernel's identity in this process's cache and on disk; ``pdl``: launched as a programmatic dependent (its load warp waits
     for the preceding grid before the first TMA). ``causal``: the mask mode, a compile-time constant (``_nc`` names the non-causal
@@ -69,7 +73,17 @@ def get_compiled_swaps(
 
     cap = cap or arch_smem_cap()
     name = kernel_name(
-        D, g, page, n_pad, ragged, cap, pdl, causal=causal, sinks=sinks, fixed=fixed
+        D,
+        g,
+        page,
+        n_pad,
+        ragged,
+        cap,
+        pdl,
+        causal=causal,
+        sinks=sinks,
+        fixed=fixed,
+        gather=gather,
     )
 
     def compile_fn():
@@ -138,7 +152,17 @@ def get_compiled_swaps(
         )
         stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         k = SwapsKernel(
-            D, g, page, n_pad, ragged, cap, pdl, causal=causal, sinks=sinks, fixed=fixed
+            D,
+            g,
+            page,
+            n_pad,
+            ragged,
+            cap,
+            pdl,
+            causal=causal,
+            sinks=sinks,
+            fixed=fixed,
+            gather=gather,
         )
         return cute.compile(
             k,
