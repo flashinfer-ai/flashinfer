@@ -1121,6 +1121,8 @@ class _FusedMoeState:
             route_topk_launcher=self.route_launcher,
             decode_config=self.config,
             deterministic_output=self.scratch.caps.deterministic_output,
+            unit_scale_contract=_quant_mode(self.experts, self.config) == "w4a16",
+            compact_launches=self.compact_launches,
         )
 
 

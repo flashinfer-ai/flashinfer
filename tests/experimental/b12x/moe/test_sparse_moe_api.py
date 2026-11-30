@@ -829,7 +829,10 @@ def test_prepared_sparse_run_matches_dense_run() -> None:
 
 
 def _make_prepared_state(
-    config: MoeDecodeConfig, sentinel: object, deterministic_output: bool = False
+    config: MoeDecodeConfig,
+    sentinel: object,
+    deterministic_output: bool = False,
+    compact_launches: object = None,
 ):
     from types import SimpleNamespace
 
@@ -846,6 +849,7 @@ def _make_prepared_state(
         route_query=object(),
         launchers=object(),
         route_launcher=sentinel,
+        compact_launches=compact_launches,
     )
 
 
@@ -875,6 +879,9 @@ def test_prepared_run_sparse_forwards_plan_config(monkeypatch) -> None:
         return "result"
 
     monkeypatch.setattr(tp_moe, "b12x_sparse_moe_fp4", fake_sparse)
+    from b12x.moe.fused_moe import _preparation
+
+    monkeypatch.setattr(_preparation, "_quant_mode", lambda experts, config: "nvfp4")
 
     assert state.run_sparse(binding) == "result"
     assert len(calls) == 1
@@ -897,3 +904,234 @@ def test_prepared_run_sparse_rejects_mismatched_decode_config(monkeypatch) -> No
         state.run_sparse(binding)
 
     assert calls == []
+
+
+@pytest.mark.parametrize("lowered", ["w4a16", "nvfp4"])
+def test_prepared_run_sparse_forwards_retained_launch_state(
+    monkeypatch, lowered
+) -> None:
+    from b12x.moe.fused_moe import _preparation
+
+    compact = object()
+    state = _make_prepared_state(
+        _make_decode_config(), object(), compact_launches=compact
+    )
+    monkeypatch.setattr(_preparation, "_quant_mode", lambda experts, config: lowered)
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        tp_moe, "b12x_sparse_moe_fp4", lambda **kw: calls.append(kw) or "result"
+    )
+
+    assert state.run_sparse(_make_precomputed_routing_binding(None)) == "result"
+    assert calls[0]["compact_launches"] is compact
+    assert calls[0]["unit_scale_contract"] is (lowered == "w4a16")
+
+
+def test_sparse_moe_fp4_attaches_compact_launches_and_unit_scale_contract() -> None:
+    compact = object()
+    captured: list[dict] = []
+
+    def fake_build(**kwargs):
+        captured.append(kwargs)
+        return _make_fp4_binding_from_kwargs(**kwargs)
+
+    experts = _make_experts(hidden_size=4)
+    binding = _make_sparse_binding(
+        torch.randn(2, 4),
+        experts,
+        routing=B12XTopKRouting(
+            topk_weights=torch.ones(2, 1), topk_ids=torch.zeros(2, 1).long()
+        ),
+    )
+    seen: list[object] = []
+
+    def fake_run(*, binding):
+        seen.append(binding)
+        return torch.zeros(2, 4)
+
+    with (
+        patch.object(tp_moe, "build_tp_moe_fp4_binding", fake_build),
+        patch.object(tp_moe, "b12x_moe_fp4", fake_run),
+    ):
+        b12x_sparse_moe_fp4(
+            binding=binding,
+            decode_config=_make_decode_config(),
+            unit_scale_contract=True,
+            compact_launches=compact,
+        )
+        b12x_sparse_moe_fp4(binding=binding, decode_config=_make_decode_config())
+
+    assert captured[0]["unit_scale_contract"] is True
+    assert seen[0].compact_launches is compact
+    assert captured[1]["unit_scale_contract"] is False
+    assert seen[1].compact_launches is None
+
+
+def _dense_variant(root, tokens):
+    """Select the planned variant exactly as the dense capacity bind does."""
+    from b12x.moe.fused_moe._preparation import variant_for
+
+    if not hasattr(root, "variants"):
+        return root
+    if 0 < tokens <= getattr(root, "a16_max_tokens", 0) and tokens not in root.variants:
+        return root.variants[root.a16_max_tokens]
+    return variant_for(root.variants, tokens)
+
+
+def _assert_prepared_sparse_matches_dense(
+    plan,
+    source,
+    ids,
+    weights,
+    *,
+    warmup,
+    token_counts,
+    device,
+    close_counts=(),
+    **bind_kwargs,
+):
+    """Run dense and sparse binds of one prepared plan and compare the outputs.
+
+    Outputs must be bitwise equal, except for the token counts in
+    ``close_counts``. For those counts the dense path runs the program of a
+    larger planned variant, while the sparse workspace pool plans a launch for
+    the exact token count. The recipe is the same, but the tile shape and so
+    the accumulation order can differ.
+    """
+    from b12x.moe import fused_moe as moe
+    from b12x.preparation import PreparationSession, PreparedCall
+    from b12x.preparation.types import require_prepared
+
+    def make_call(m):
+        def call(state):
+            scratch = tuple(
+                torch.empty(s.shape, dtype=s.dtype, device=device)
+                for s in state.scratch.scratch_specs()
+            )
+            out = torch.empty_like(source[:m])
+            binding = state.bind(
+                a=source[:m],
+                topk_ids=ids[:m],
+                topk_weights=weights[:m],
+                output=out,
+                scratch=scratch,
+                **bind_kwargs,
+            )
+            return PreparedCall(
+                run=lambda: state.run(binding), output=out, owners=(scratch, binding)
+            )
+
+        return call
+
+    with PreparationSession(device=device, autotune=False, compile_workers=0) as sess:
+        sess.prepare(
+            (
+                plan.request(
+                    name="sparse-vs-dense",
+                    prepare_calls={m: make_call(m) for m in warmup},
+                ),
+            )
+        )
+        root = require_prepared(plan, "moe.decode", device)
+        for m in token_counts:
+            state = _dense_variant(root, m)
+            dense_output = torch.empty_like(source[:m])
+            dense = moe.bind(
+                plan,
+                a=source[:m],
+                topk_ids=ids[:m],
+                topk_weights=weights[:m],
+                output=dense_output,
+                scratch=tuple(
+                    torch.empty(s.shape, dtype=s.dtype, device=device)
+                    for s in state.scratch.scratch_specs()
+                ),
+                **bind_kwargs,
+            )
+            moe.run(binding=dense)
+
+            sparse = moe.bind_sparse(
+                plan,
+                hidden_states=source[:m],
+                scratch=tp_moe.TPMoEWorkspacePool(),
+                routing=B12XTopKRouting(topk_weights=weights[:m], topk_ids=ids[:m]),
+                fast_math=False,
+                **bind_kwargs,
+            )
+            sparse_output = moe.run_sparse(plan, binding=sparse)
+            torch.cuda.synchronize()
+            assert torch.isfinite(dense_output).all(), m
+            assert torch.count_nonzero(dense_output), m
+            if m in close_counts:
+                # Default BF16 tolerances: about one ulp per element.
+                torch.testing.assert_close(sparse_output, dense_output)
+            else:
+                assert torch.equal(dense_output, sparse_output), m
+
+
+def _random_routing(device, tokens, e, topk):
+    ids = torch.stack(
+        [torch.randperm(e, device=device)[:topk] for _ in range(tokens)]
+    ).to(torch.int32)
+    return ids, torch.softmax(torch.randn(tokens, topk, device=device), -1)
+
+
+def test_prepared_sparse_run_matches_dense_run_for_compact_w4a8_plan() -> None:
+    """A compact MXFP4 W4A8 micro plan runs sparse with its retained launchers.
+
+    Bitwise equality is asserted: with 1-8 tokens the plan uses the compact
+    micro kernel, whose reduction order does not depend on how it was bound.
+    """
+    from b12x.moe import fused_moe as moe
+
+    from ..conftest import require_b12x
+
+    require_b12x()
+    device = torch.device("cuda", torch.cuda.current_device())
+    e, h, n, topk, max_tokens = 8, 512, 192, 2, 8
+    warmup = (1, 3, 8)
+    r = lambda hi, *shape: torch.randint(  # noqa: E731
+        0, hi, shape, dtype=torch.uint8, device=device
+    )
+    w13, w2 = r(256, e, 2 * n, h // 2), r(256, e, h, n // 2)
+    s13 = torch.randint(120, 126, (e, 2 * n, h // 32), dtype=torch.uint8, device=device)
+    s2 = torch.randint(120, 126, (e, h, n // 32), dtype=torch.uint8, device=device)
+    one = torch.ones(e, device=device)
+    weight_plan = moe.plan_weights(
+        source=moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w31"),
+        activation=moe.ActivationSpec(
+            mode="a8", nonlinearity="silu", io_dtype=torch.bfloat16
+        ),
+        geometry=moe.MoEGeometry(num_experts=e, hidden_size=h, intermediate_size=n),
+    )
+    experts = moe.prepare_weights(
+        plan=weight_plan,
+        weights=moe.PackedWeights(
+            w13=w13,
+            w2=w2,
+            w13_block_scales=s13,
+            w2_block_scales=s2,
+            w13_global_scales=one,
+            w2_global_scales=one,
+        ),
+    )
+    plan = moe.plan_execution(
+        experts=experts,
+        capacity=moe.ExecutionCapacity(
+            max_tokens=max_tokens, warmup_token_counts=warmup, top_k=topk
+        ),
+        invocation={"fast_math": False},
+        routing=moe.RoutingSpec(deterministic_output=False),
+    )
+    source = torch.randn(max_tokens, h, dtype=torch.bfloat16, device=device) * 0.1
+    ids, weights = _random_routing(device, max_tokens, e, topk)
+    _assert_prepared_sparse_matches_dense(
+        plan,
+        source,
+        ids,
+        weights,
+        warmup=warmup,
+        token_counts=warmup,
+        device=device,
+        input_scales_static=True,
+    )

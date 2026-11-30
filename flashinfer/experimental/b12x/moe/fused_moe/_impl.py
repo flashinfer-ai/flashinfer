@@ -4397,6 +4397,7 @@ def _alloc_workspace(
     dynamic_tile_n: int | None = None,
     dynamic_route_mode: str | None = None,
     nvfp4_materialize_intermediate: bool = False,
+    source_format: str = "modelopt_nvfp4",
     pool: TPMoEWorkspacePool | None = None,
     storage_key: tuple | None = None,
 ) -> TPMoEWorkspace | TPW4A16Workspace:
@@ -4423,6 +4424,7 @@ def _alloc_workspace(
         dynamic_tile_n=dynamic_tile_n,
         dynamic_route_mode=dynamic_route_mode,
         nvfp4_materialize_intermediate=nvfp4_materialize_intermediate,
+        source_format=source_format,
     )
     if pool is not None:
         if storage_key is None:
@@ -8143,6 +8145,7 @@ def _resolve_workspace(
             dynamic_tile_n=plan.execution.tile_n,
             dynamic_route_mode=plan.decode_config.dynamic_route_mode,
             nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
+            source_format=plan.spec.source_format,
             pool=workspace,
             storage_key=key,
         )
@@ -8218,6 +8221,7 @@ def _resolve_workspace(
             dynamic_tile_n=plan.execution.tile_n,
             dynamic_route_mode=plan.decode_config.dynamic_route_mode,
             nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
+            source_format=plan.spec.source_format,
             pool=workspace,
             storage_key=key,
         )
@@ -14526,8 +14530,15 @@ def b12x_sparse_moe_fp4(
     route_topk_launcher=None,
     decode_config: MoeDecodeConfig | None = None,
     deterministic_output: bool | None = None,
+    unit_scale_contract: bool = False,
+    compact_launches: object | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, B12XTopKRouting]:
-    """Execute a fully bound ``gate -> top-k -> routed experts`` block."""
+    """Execute a fully bound ``gate -> top-k -> routed experts`` block.
+
+    ``unit_scale_contract`` and ``compact_launches`` carry the prepared plan's
+    numerical contract and retained compact launchers to the inner expert
+    binding, as the dense prepared bind does. Direct callers leave them unset.
+    """
     if not isinstance(binding, TPMoESparseFP4Binding):
         raise TypeError("binding must be a TPMoESparseFP4Binding")
     config = decode_config if decode_config is not None else binding.decode_config
@@ -14623,7 +14634,10 @@ def b12x_sparse_moe_fp4(
         layer_idx=layer_idx,
         decode_config=config,
         deterministic_output=deterministic_output,
+        unit_scale_contract=unit_scale_contract,
     )
+    if compact_launches is not None:
+        moe_binding = replace(moe_binding, compact_launches=compact_launches)
     routed_output = b12x_moe_fp4(binding=moe_binding)
     if routed_scaling_factor != 1.0:
         routed_output.mul_(routed_scaling_factor)
