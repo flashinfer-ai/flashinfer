@@ -244,13 +244,34 @@ def _get_tensor(
     kwargs: Dict[str, Any],
     param: str,
     tuple_idx: Optional[int] = None,
+    rank: Optional[int] = None,
 ) -> Optional[torch.Tensor]:
+    """One declared tensor input, from the argument the API was called with.
+
+    Some APIs take one parameter in more than one shape while their template
+    describes only one. ``topk_ids`` is one packed int32 tensor or an
+    ``(ids, weights)`` tuple depending on the caller; ``paged_kv_cache`` is one
+    combined tensor or a ``(k, v)`` pair. When the caller passes the tensor
+    form, the argument *is* the declared input rather than a tuple holding it.
+
+    ``rank`` is the declared number of dimensions. A tensor binds as this input
+    only if its rank matches, and only at ``tuple_idx == 0``: the packed
+    ``topk_ids`` is not also the weights, and a combined ``[pages, 2, ...]`` KV
+    cache is not the ``k_cache`` its 4-D declaration describes. Any other
+    mismatch stays absent, as before.
+    """
     val = kwargs.get(param)
     if val is None:
         return None
     if tuple_idx is not None:
         if isinstance(val, (tuple, list)) and len(val) > tuple_idx:
             val = val[tuple_idx]
+        elif (
+            isinstance(val, torch.Tensor)
+            and tuple_idx == 0
+            and (rank is None or val.ndim == rank)
+        ):
+            pass
         else:
             return None
     return val if isinstance(val, torch.Tensor) else None
@@ -647,10 +668,10 @@ class TraceTemplate:
         extractors: Dict[str, Callable[[Dict[str, Any]], Optional[int]]] = {}
 
         def _make_tensor_extractor(
-            p: str, ti: Optional[int], di: int
+            p: str, ti: Optional[int], di: int, rank: int
         ) -> Callable[[Dict[str, Any]], Optional[int]]:
             def extractor(kw: Dict[str, Any]) -> Optional[int]:
-                t = _get_tensor(kw, p, ti)
+                t = _get_tensor(kw, p, ti, rank)
                 if t is None or di >= t.ndim:
                     return None
                 return int(t.shape[di])
@@ -691,7 +712,10 @@ class TraceTemplate:
                     continue
                 param = descriptor.param if descriptor.param is not None else json_key
                 return _make_tensor_extractor(
-                    param, descriptor.tuple_idx, descriptor.dim_names.index(axis_name)
+                    param,
+                    descriptor.tuple_idx,
+                    descriptor.dim_names.index(axis_name),
+                    len(descriptor.dim_names),
                 )
             return None
 
@@ -805,7 +829,9 @@ class TraceTemplate:
                     param = (
                         descriptor.param if descriptor.param is not None else json_key
                     )
-                    t = _get_tensor(kwargs, param, descriptor.tuple_idx)
+                    t = _get_tensor(
+                        kwargs, param, descriptor.tuple_idx, len(descriptor.dim_names)
+                    )
                     if t is not None:
                         input_dtype = _dtype_str(t.dtype)
                     elif descriptor.optional and descriptor.dtype is not None:
@@ -865,7 +891,12 @@ class TraceTemplate:
                                     if in_desc.param is not None
                                     else in_key
                                 )
-                                ref_t = _get_tensor(kwargs, in_param, in_desc.tuple_idx)
+                                ref_t = _get_tensor(
+                                    kwargs,
+                                    in_param,
+                                    in_desc.tuple_idx,
+                                    len(in_desc.dim_names),
+                                )
                                 if ref_t is not None:
                                     dtype = _dtype_str(ref_t.dtype)
                                     break
