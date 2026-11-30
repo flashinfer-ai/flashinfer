@@ -1904,9 +1904,13 @@ def hopper_mxfp4_mega_moe(
     # Launch the full padded workspace.  topk_idx[n:] == -1 masks tail rows;
     # this matches the kernel-team fused driver and keeps compile shape stable.
     if not direct:
-        out = frontend.run_with_addend(
-            inputs, num_tokens=None, sync=False, output_addend=None, before_reduce=None
-        )
+        if output_addend is not None and n > 0:
+            # The launch stores into the workspace output before the addend is read.
+            a0, a1 = _tensor_byte_span(output_addend)
+            w0, w1 = _tensor_byte_span(symm_buffer.output_activation)
+            if a0 < w1 and w0 < a1:
+                raise ValueError("output_addend must not overlap the workspace output.")
+        out = frontend.run(inputs, num_tokens=None, sync=False)
     else:
         inputs.output_activation = y
         # The reduce tail adds the addend where it can; else a separate add.
@@ -1917,16 +1921,21 @@ def hopper_mxfp4_mega_moe(
         if launch_cached(frontend, inputs, *tail_args):
             out = y
         else:
-            out = frontend.run_with_addend(
-                inputs,
-                num_tokens=None,
-                sync=False,
-                output_addend=tail_args[0],
-                before_reduce=tail_args[1],
-            )
-            fold = fold and out is not None
-            adopt_launch(frontend, inputs)
-            _forget_caller_output_launch(frontend)
+            try:
+                if fold:
+                    out = frontend.run_with_addend(
+                        inputs,
+                        num_tokens=None,
+                        sync=False,
+                        output_addend=output_addend,
+                        before_reduce=before_reduce,
+                    )
+                else:
+                    out = frontend.run(inputs, num_tokens=None, sync=False)
+                fold = fold and out is not None
+                adopt_launch(frontend, inputs)
+            finally:
+                _forget_caller_output_launch(frontend)
     if y is None:
         result = out[:n] if out is not None else symm_buffer.output_activation[:0]
     else:

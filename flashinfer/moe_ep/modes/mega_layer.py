@@ -792,6 +792,7 @@ class MoEEpMegaLayer(nn.Module):
         if (
             transformed_weights is None
             or output is None
+            or not self._mega_config.quantize_input
             or self._input_signature(t)
             != self._forward_signatures.get(id(backend_workspace))
         ):

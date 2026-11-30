@@ -1455,13 +1455,13 @@ fields as requested.
 
 | field | default | effect |
 |---|---|---|
-| `solo_dispatch_preamble` | `false` | CTA 0 alone prepares the dispatch, pushes the counts and passes the first NVLink barrier; the other CTAs wait at a one-sided gate, so the launch does not need every SM at its start. Workspaces up to 64 tokens, not with `warpgroup_reg_budget`. |
+| `solo_dispatch_preamble` | `false` | CTA 0 alone prepares the dispatch, pushes the counts and passes the first NVLink barrier; the other CTAs wait at a one-sided gate, so the launch does not need every SM at its start. Workspaces up to 64 tokens and at most 13 preparation passes, `ceil(capacity / ((32 // top_k) * active_dispatch_warps))` (top-10 with one dispatch warp: up to 39 tokens); not with `warpgroup_reg_budget`. |
 | `early_cta_exit` | `false` | Every CTA but CTA 0 returns after its roles; CTA 0 runs the cross-rank tail. Workspaces up to 128 tokens. |
 | `warpgroup_reg_budget` | `null` | `[math, producers, dispatch]` registers per thread of the unfolded layout (e.g. `[184, 96, 48]`; multiples of 8, math 128..256, the others 24..128, `8 * math + 4 * producers + 4 * dispatch <= 2048`) in place of the fitted warpgroup plan, with the FC1 store offload as requested; `null` keeps the fitted plan. |
 | `k128_mainloop_prefetch` | `true` | Load the next K128 stage while the current WGMMAs run (N64 / N72 / N80 tiles); off in the Qwen3.8 8192-token entry, as measured. With `warpgroup_reg_budget` it is built up to 1024 tokens per rank only. |
 | `skip_empty_epilogue` | `false` | Skip FC1 store chunks of a task without a valid token (MXFP4, K128 tiles). |
 | `dispatch_choose_unroll` | `-1` | `0`: the row choose of the serial pull is one run-time loop. |
-| `dispatch_count_loop` | `false` | The count push of CTA 0 is one run-time loop. |
+| `dispatch_count_loop` | `false` | The count push of CTA 0 is one run-time loop. Built only on the non-zero count push (not with `dedup_dispatch`) and when that push takes 2 to 31 passes, `ceil(experts / (32 * active_dispatch_warps))` over the experts of all ranks. |
 | `tail_width_select` | `false` | A task whose valid tokens fit 8 or 16 runs FC1 and FC2 with that WGMMA token width (MXFP4, M256 N32 K128 tile). |
 | `dispatch_count_exchange` | `false` | The send-count atomics of the dispatch preparation are issued back to back instead of one per store. Workspaces up to 64 tokens, N16 / N32 tiles, not with the solo preamble. |
 
@@ -1527,8 +1527,10 @@ They yield to the shared FP4 defaults: a workspace in a bucket those serve
 and NVFP4.
 Their keys are the workspace capacities they ran at, not the token buckets: a
 workspace takes the entry of the smallest key at or above its capacity, and
-`MoEEpMegaLayer.default_workspace_capacities` returns the keys. NVFP4 takes
-the same entries with lockstep scales (`NVFP4_EP8_OVERRIDES` lists the
+`MoEEpMegaLayer.default_workspace_capacities` returns the keys. A capacity
+above the largest key (512 for DeepSeek-V4-Pro, 8192 for the other two) takes
+that key's entry; the entries were tuned at the keys, not above them. NVFP4
+takes the same entries with lockstep scales (`NVFP4_EP8_OVERRIDES` lists the
 differences); NV autotuning does not measure them, so a winner it caches
 replaces them.
 The DeepSeek-V4-Pro 512 entry sets `compact_pull_buffer`, and NVFP4 sets

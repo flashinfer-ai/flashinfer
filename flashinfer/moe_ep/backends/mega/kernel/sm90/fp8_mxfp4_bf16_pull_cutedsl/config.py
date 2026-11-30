@@ -58,7 +58,7 @@ class Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig:
     enable_in_kernel_fc2_reduce: Literal[False] = False
     # Build megakernel + a separate reduce tail that can add the caller's
     # ``forward(output_addend=...)`` tensor (MXFP4).
-    enable_output_addend: bool = False
+    enable_output_addend: bool = field(default=False, kw_only=True)
     token_back_mode: (
         Literal["epi_warps", "standalone_warps", "reuse_dispatch_warps"] | None
     ) = None
