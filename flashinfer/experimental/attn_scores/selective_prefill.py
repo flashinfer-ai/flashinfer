@@ -298,6 +298,9 @@ class _CapacitySelectiveTopKPlan:
                         _score_ends=self._score_ends,
                         # Validate live rows/scales on replay; capacity padding is inactive.
                         _validate_numerics=False,
+                        # The metadata kernel publishes start = 0 for live rows
+                        # and start = end for inactive ones.
+                        _prefix_rows=True,
                     )
                     self._template_engine = engine
                     self._template_keys, self._template_scales = keys, self._k_scale

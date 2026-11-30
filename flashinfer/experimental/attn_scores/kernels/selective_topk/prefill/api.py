@@ -48,7 +48,7 @@ class ThrowawayTopK:
 
     def __init__(self, q, k, weights, starts, ends, *, k_scale=None, q_scale=None,
                  top_k=2048, logits_dtype=torch.float32, phase='prefill',
-                 capacity=None, _filter_config=None, chunk_rows=256, pdl=True, math_mode='relu_strict', out=None, _score_ends=None, _validate_numerics=True, compression_ratio=1):
+                 capacity=None, _filter_config=None, chunk_rows=256, pdl=True, math_mode='relu_strict', out=None, _score_ends=None, _validate_numerics=True, compression_ratio=1, _prefix_rows=False):
         self.pdl = bool(pdl)
         if phase != 'prefill':
             raise ValueError('this backend implements prefill')
@@ -87,7 +87,13 @@ class ThrowawayTopK:
                    and not (_filter_config or {}).get('dsv4', False))
         # The dense buffer holds m rows of ceil256(n) scores; keep its element
         # count within the 32-bit offsets of the dense top-k kernels.
-        dense_route = (large_k and logits_dtype == torch.float32 and n <= _dense_route_max_keys(top_k)
+        # The dense top-k selects within the prefix [0, end - start) of a row, so
+        # the route also needs the caller's promise that every row's visible keys
+        # are a prefix (start == 0) or empty (start == end). The public adapter's
+        # metadata kernel publishes exactly that; raw callers may pass any window
+        # and keep the sampled route.
+        dense_route = (large_k and _prefix_rows and logits_dtype == torch.float32
+                       and n <= _dense_route_max_keys(top_k)
                        and m * ((n + 255) // 256 * 256) < 2**31)
         open_clamped_rank = large_k and not dense_route
         self.dense_route = dense_route
@@ -361,10 +367,17 @@ class ThrowawayTopK:
         """
         from ......topk_varlen.topk_varlen import top_k_varlen
 
+        # top_k_varlen may route to gvr_2, whose default workspace is tied to the
+        # stream of its first eager call. A wrapper-owned slab keeps the stage
+        # capturable on any stream, whichever backend auto resolves to.
+        from ......topk_varlen.kernels.gvr2_topk_host import workspace_bytes
+        self.dense_topk_workspace = torch.zeros(workspace_bytes(), device=self.output.device, dtype=torch.uint8).view(torch.int32)
+        workspace = {'gvr2_workspace': self.dense_topk_workspace}
+
         def dense_topk(scores, row_starts, row_ends, lengths, out):
             torch.sub(row_ends, row_starts, out=lengths)
             top_k_varlen(scores, lengths, top_k, next_n=1, compress_ratio=1, backend='auto',
-                         return_values=False, out_indices=out)
+                         return_values=False, out_indices=out, workspace=workspace)
 
         topk_args = (self.dense_scores, starts, ends, self.dense_lengths, self.output)
         self.stages = [
