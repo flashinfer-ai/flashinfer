@@ -32,6 +32,9 @@ from .core import (
     gen_tgv_gemm_sm10x_module,
     gen_gemm_sm90_module,
 )
+from .specialized_fp8_blockwise_sm120 import (
+    gen_specialized_gemm_fp8_blockwise_sm120_module,
+)
 from .svdquant_sm120 import gen_gemm_sm120_module_cutlass_nvfp4_svdquant
 from .deepgemm import gen_deepgemm_sm100_module
 from .fp8_blockscale import gen_fp8_blockscale_gemm_sm90_module
@@ -41,11 +44,9 @@ from .cake_grouped_fp8_fused_silu_quant import (
     gen_cake_grouped_fp8_fused_silu_quant_module,
 )
 from .cake_batch_deepgemm_fp8 import gen_cake_batch_deepgemm_fp8_module
-from .specialized_fp8_blockwise_sm120 import (
-    gen_specialized_gemm_fp8_blockwise_sm120_module,
-)
 
 __all__ = [
+    "gen_specialized_gemm_fp8_blockwise_sm120_module",
     "gen_gemm_module",
     "gen_gemm_sm100_module_cutlass_fp4",
     "gen_gemm_sm100_module_cutlass_nvfp4_svdquant",
@@ -69,5 +70,4 @@ __all__ = [
     "gen_cake_grouped_fp8_gemm_module",
     "gen_cake_grouped_fp8_fused_silu_quant_module",
     "gen_cake_batch_deepgemm_fp8_module",
-    "gen_specialized_gemm_fp8_blockwise_sm120_module",
 ]
