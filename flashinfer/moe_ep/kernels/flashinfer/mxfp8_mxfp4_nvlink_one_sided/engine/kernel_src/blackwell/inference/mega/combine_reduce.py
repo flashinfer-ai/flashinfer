@@ -534,7 +534,7 @@ class CombineTopkReduce:
                 if thread_idx == Int32(0):
                     self._advance_round(tickets, epoch_word, epoch, entered)
             if cutlass.const_expr(self.reset_landing):
-                while landing_row < Int32(self.world_size) * rows_per_source:
+                while landing_row < Int32(self.landing_rows):
                     self._reset_landing_row(
                         landing_row,
                         lane,
@@ -776,12 +776,11 @@ class CombineTopkReduce:
         global_warp: Int32,
         lane: Int32,
         device_workspace: DeviceWorkspace,
-        rows_per_source: Int32,
     ) -> Int64:
-        """Address of lane ``lane``'s top-k inbox id of landing row ``global_warp`` among ``rows_per_source`` per source."""
+        """Address of lane ``lane``'s top-k inbox id of landing row ``global_warp`` (``capacity`` rows per source)."""
         comm = self.token_comm
-        source = global_warp // rows_per_source
-        token = global_warp % rows_per_source
+        source = global_warp // Int32(self.capacity)
+        token = global_warp % Int32(self.capacity)
         inbox_word = (
             source * Int32(comm.topk_slab_elements)
             + token * Int32(self.num_topk)
@@ -799,15 +798,15 @@ class CombineTopkReduce:
         device_workspace: DeviceWorkspace,
         rows_per_source: Int32,
     ) -> Uint32:
-        """Lane ``lane``'s top-k inbox id of landing row ``global_warp``, or the sentinel past the rows."""
+        """Lane ``lane``'s top-k inbox id of landing row ``global_warp``, or the sentinel past the rows sent."""
         inbox_id = Uint32(sentinel_ptx.WORD_SENTINEL)
-        if (global_warp < Int32(self.world_size) * rows_per_source) & (
-            lane < Int32(self.num_topk)
+        if (
+            (global_warp < Int32(self.landing_rows))
+            & (global_warp % Int32(self.capacity) < rows_per_source)
+            & (lane < Int32(self.num_topk))
         ):
             inbox_id = sentinel_ptx.ld_volatile_u32(
-                self._inbox_id_address(
-                    global_warp, lane, device_workspace, rows_per_source
-                )
+                self._inbox_id_address(global_warp, lane, device_workspace)
             )
         return inbox_id
 
@@ -823,9 +822,10 @@ class CombineTopkReduce:
     ) -> None:
         """Reset one ``(source rank, source token)`` landing row and its top-k inbox words.
 
-        ``global_warp`` counts ``rows_per_source`` rows per source rank: the
-        tokens below the launch's largest token count over the ranks, the rows
-        whose ids every source sent; no source sent an id or a row past them.
+        ``global_warp`` counts ``capacity`` rows per source rank, of which the
+        first ``rows_per_source`` are reset: the tokens below the launch's largest
+        token count over the ranks, the rows whose ids every source sent; no
+        source sent an id or a row past them.
 
         Lane ``k`` passes the token's ``k``-th inbox id as it last read it, possibly
         before the communication grid completed. An id word holds the sentinel
@@ -836,9 +836,9 @@ class CombineTopkReduce:
         afterwards, whatever it held, by the lane that read it.
         """
         comm = self.token_comm
-        if global_warp < Int32(self.world_size) * rows_per_source:
-            source = global_warp // rows_per_source
-            token = global_warp % rows_per_source
+        source = global_warp // Int32(self.capacity)
+        token = global_warp % Int32(self.capacity)
+        if (global_warp < Int32(self.landing_rows)) & (token < rows_per_source):
             inbox_word = (
                 source * Int32(comm.topk_slab_elements)
                 + token * Int32(self.num_topk)
@@ -848,9 +848,7 @@ class CombineTopkReduce:
             if lane < Int32(self.num_topk):
                 if inbox_id == Uint32(sentinel_ptx.WORD_SENTINEL):
                     inbox_id = sentinel_ptx.ld_volatile_u32(
-                        self._inbox_id_address(
-                            global_warp, lane, device_workspace, rows_per_source
-                        )
+                        self._inbox_id_address(global_warp, lane, device_workspace)
                     )
                 local_expert = Int32(inbox_id) - local_rank * Int32(
                     self.experts_per_rank

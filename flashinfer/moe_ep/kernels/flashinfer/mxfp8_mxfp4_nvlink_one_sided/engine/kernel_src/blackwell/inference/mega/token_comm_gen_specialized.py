@@ -3268,12 +3268,13 @@ class GenphaseTokenComm(KernelComponent):
                 cute.make_layout((self.topk_slab_elements,)),
             )
 
+        # The rounds cover the capacity's vectors, a compile-time count; only the
+        # vectors of the launch's rows are stored.
         vectors = plane_routes // Int32(4)
-        for vector_round in cutlass.range(
-            (vectors + Int32(self.threads_per_cta - 1)) // Int32(self.threads_per_cta),
-            unroll=1,
+        for vector_round in cutlass.range_constexpr(
+            ceil_div(self.routes_per_rank // 4, self.threads_per_cta)
         ):
-            vector = vector_round * Int32(self.threads_per_cta) + thread_idx
+            vector = Int32(vector_round * self.threads_per_cta) + thread_idx
             if vector < vectors:
                 words = cute.make_rmem_tensor((4,), Uint32)
                 for element in cutlass.range_constexpr(4):
@@ -5108,9 +5109,14 @@ class GenphaseTokenComm(KernelComponent):
         A thread takes whole 16-byte vectors of the W id planes, issues every load
         before testing any and reloads only the vectors still holding a sentinel
         word; planes beyond one pass of ``planner_id_slots`` vectors per thread
-        take several passes. Its first vectors of ``source_rank``'s score plane are
-        loaded before the ids and polled in the same sweeps, so they have landed by
-        the scatter, which finds them in the returned words after the id slots.
+        take several passes. The passes walk the vectors of the capacity's planes,
+        a compile-time grid whose source and offset follow from compile-time
+        divisors, and load only the vectors of the launch's rows: a source's
+        vector ``v`` holds routes ``4v .. 4v + 3`` of its plane, sent when ``v``
+        is below ``plane_routes / 4``. Its first vectors of ``source_rank``'s score
+        plane are loaded before the ids and polled in the same sweeps, so they
+        have landed by the scatter, which finds them in the returned words after
+        the id slots.
 
         Every planner counts all W planes, so that each derives every source's
         counts without a hand-off (see "Sentinel top-k inbox"). A local route
@@ -5127,7 +5133,8 @@ class GenphaseTokenComm(KernelComponent):
         threads = self.threads_per_cta
         buckets = self.local_expert_bucket_count
         plane_vectors = plane_routes // Int32(4)
-        id_vectors = Int32(self.world_size) * plane_vectors
+        capacity_vectors = self.routes_per_rank // 4
+        id_vectors = self.world_size * capacity_vectors
         id_slots = self.planner_id_slots
         score_slots = self.planner_score_slots
         slots = id_slots + score_slots
@@ -5161,21 +5168,21 @@ class GenphaseTokenComm(KernelComponent):
                         words[slot * 4 + element] = loaded[element]
 
         for pass_idx in cutlass.range(
-            (id_vectors + Int32(threads * id_slots - 1)) // Int32(threads * id_slots),
-            unroll=1,
+            ceil_div(id_vectors, threads * id_slots), unroll=1
         ):
             first_vector = pass_idx * Int32(threads * id_slots) + thread_idx
             for slot in cutlass.range_constexpr(id_slots):
                 vector = first_vector + Int32(slot * threads)
+                source = vector // Int32(capacity_vectors)
+                plane_vector = vector - source * Int32(capacity_vectors)
                 addresses[slot] = Int64(0)
                 for element in cutlass.range_constexpr(4):
                     words[slot * 4 + element] = Uint32(0)
-                if vector < Int32(id_vectors):
-                    source = vector // Int32(plane_vectors)
+                if (vector < Int32(id_vectors)) & (plane_vector < plane_vectors):
                     addresses[slot] = (
                         index_inbox
                         + Int64(source) * Int64(slab_bytes)
-                        + Int64(vector - source * Int32(plane_vectors)) * Int64(16)
+                        + Int64(plane_vector) * Int64(16)
                     )
                     loaded = sentinel_ptx.ld_volatile_v4(addresses[slot])
                     for element in cutlass.range_constexpr(4):
@@ -5187,12 +5194,12 @@ class GenphaseTokenComm(KernelComponent):
             offsets = cute.make_rmem_tensor((id_slots * 4,), Int32)
             for slot in cutlass.range_constexpr(id_slots):
                 vector = first_vector + Int32(slot * threads)
+                source = vector // Int32(capacity_vectors)
+                plane_vector = vector - source * Int32(capacity_vectors)
                 for element in cutlass.range_constexpr(4):
                     offsets[slot * 4 + element] = Int32(-1)
-                if vector < Int32(id_vectors):
-                    segments = count_matrix.iterator + (
-                        vector // Int32(plane_vectors)
-                    ) * Int32(buckets)
+                if (vector < Int32(id_vectors)) & (plane_vector < plane_vectors):
+                    segments = count_matrix.iterator + source * Int32(buckets)
                     for element in cutlass.range_constexpr(4):
                         local_expert = (
                             Int32(words[slot * 4 + element]) - local_expert_begin
@@ -5208,12 +5215,11 @@ class GenphaseTokenComm(KernelComponent):
                             )
             for slot in cutlass.range_constexpr(id_slots):
                 vector = first_vector + Int32(slot * threads)
-                if vector < Int32(id_vectors):
-                    source = vector // Int32(plane_vectors)
+                source = vector // Int32(capacity_vectors)
+                plane_vector = vector - source * Int32(capacity_vectors)
+                if (vector < Int32(id_vectors)) & (plane_vector < plane_vectors):
                     if source == source_rank:
-                        first_route = (vector - source * Int32(plane_vectors)) * Int32(
-                            4
-                        )
+                        first_route = plane_vector * Int32(4)
                         for element in cutlass.range_constexpr(4):
                             offset = offsets[slot * 4 + element]
                             local_expert = (
@@ -5514,10 +5520,8 @@ class GenphaseTokenComm(KernelComponent):
                 self._scatter_route_vector(
                     device_workspace, smem_base, source_rank, vector, scores
                 )
-        if cutlass.const_expr(
-            ceil_div(self.routes_per_rank // 4, threads) > held_rounds
-        ):
-            vector_rounds = (plane_vectors + Int32(threads - 1)) // Int32(threads)
+        vector_rounds = ceil_div(self.routes_per_rank // 4, threads)
+        if cutlass.const_expr(vector_rounds > held_rounds):
             for vector_round in cutlass.range(held_rounds, vector_rounds, unroll=1):
                 vector = vector_round * Int32(threads) + thread_idx
                 if vector < plane_vectors:
