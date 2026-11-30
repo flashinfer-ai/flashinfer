@@ -279,6 +279,43 @@ def test_large_topk_nan_scores_rank_as_negative_infinity(top_k, keys, dense):
     _assert_exact(result[1:], scores, ends[1:], top_k)
 
 
+def test_large_topk_raw_windows_keep_the_sampled_route():
+    """The raw kernel interface accepts any [start, end) window per row.
+
+    The dense route selects inside a row prefix, so it is reserved for the
+    public adapter, whose rows start at key 0. A raw caller with the same
+    shape and nonzero starts must get the sampled route and the exact top-k
+    of its window.
+    """
+    from flashinfer.experimental.attn_scores.kernels.selective_topk.api import (
+        ThrowawayTopK,
+    )
+
+    rows, keys, top_k, first = 64, 8192, 4096, 100
+    q, weights, k, scales = _inputs(rows, keys, seed=37)
+    starts = torch.full((rows,), first, device="cuda", dtype=torch.int32)
+    ends = _causal_ends(rows, keys).to(torch.int32)
+    engine = ThrowawayTopK(
+        q,
+        k,
+        weights,
+        starts,
+        ends,
+        k_scale=scales,
+        top_k=top_k,
+        logits_dtype=torch.float32,
+        compression_ratio=1,
+        math_mode="relu_fast",
+    )
+    assert not engine.dense_route
+    selected = engine.run().clone()
+    torch.cuda.synchronize()
+    assert bool((selected >= first).all())
+    scores = _reference(q, weights, k, scales)
+    scores[:, :first] = -torch.inf
+    _assert_exact(selected, scores, ends, top_k)
+
+
 @pytest.mark.parametrize("top_k", [0, 256, 3000, 4095, 32768])
 def test_large_topk_rejects_unsupported_values(top_k):
     with pytest.raises(ValueError, match="top_k"):

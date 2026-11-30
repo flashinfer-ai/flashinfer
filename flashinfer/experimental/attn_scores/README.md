@@ -33,8 +33,11 @@ the physical key count N of the wrapper (`num_keys`):
   barely wider than TopK selected in place instead of through recovery.
 
 H4/H32 and block-scaled inputs run the generic sampled chain for these TopK
-values. They are exact but not tuned: below about 4 TopK keys they can be
-slower than `fp8_paged_mqa_logits` followed by `top_k_varlen`.
+values. They are exact but not tuned. Measured on B200 with FP8 inputs and
+TopK 8192, relative to `fp8_paged_mqa_logits` followed by `top_k_varlen`:
+H32 is about 0.9x at N = 2 TopK and ahead from about 4 TopK keys; H4 stays
+behind (0.5x at N = 2 TopK, 0.7x at N = 8 TopK), so prefer the full route for
+H4 at these TopK values.
 
 `model_config` may select a named model policy. Its shape must match the
 wrapper configuration. Qwen's fixed-weight and unit-scale numerical contract
