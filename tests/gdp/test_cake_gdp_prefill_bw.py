@@ -754,7 +754,9 @@ def test_a_graphs_split_workspace_is_released_with_the_graph():
     for name in ("a", "b"):
         graphs[name] = _graph(ins[name], *bufs[name])
         taken[name] = backend._SPLIT_WS_IN_GRAPHS[-1]
-        assert taken[name][1] is not None, "no release word: the user-object hook is not available"
+        assert taken[name][1] is not None, (
+            "no release word: the user-object hook is not available"
+        )
     refs = {name: weakref.ref(buf) for name, (buf, _word) in taken.items()}
     words = {name: word for name, (_buf, word) in taken.items()}
     del taken
@@ -766,13 +768,16 @@ def test_a_graphs_split_workspace_is_released_with_the_graph():
         time.sleep(0.01)
     assert words["b"].value == 1, "the destroyed graph's release word was not set"
     assert words["a"].value == 0, "a live graph's release word was set"
-    graphs["c"] = _graph(ins["c"], *bufs["c"])  # the next capture drops the released buffer
+    # the next capture drops the released buffer
+    graphs["c"] = _graph(ins["c"], *bufs["c"])
     gc.collect()
     assert refs["b"]() is None, "the destroyed graph's workspace is still held"
     assert refs["a"]() is not None, "a live graph's workspace was dropped"
     held = {buf.data_ptr() for buf, _word in backend._SPLIT_WS_IN_GRAPHS}
     assert refs["a"]().data_ptr() in held
-    assert not any(buf is refs["a"]() for buf, _zero in backend._SPLIT_WS_EAGER.values())
+    assert not any(
+        buf is refs["a"]() for buf, _zero in backend._SPLIT_WS_EAGER.values()
+    )
     for name in ("a", "c"):
         out, state = bufs[name]
         out.fill_(float("nan"))
