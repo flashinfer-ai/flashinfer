@@ -107,6 +107,13 @@ class MoEEpMegaLayer(nn.Module):
     the one the graph writes on every replay — consume that same tensor
     across replays (standard graph practice). Lazy compile/alloc/autotune
     paths raise if they would fire mid-capture instead of corrupting it.
+
+    Per-call engines: a backend may pick each call's engine from the call's
+    largest token count over the EP ranks, ``MoEEpTensors.
+    runtime_max_tokens_per_rank`` (or ``compile_tokens_per_rank`` of
+    :meth:`stage_inputs`), within the workspace's capacity. Every EP rank then
+    passes the same value for a call, call after call in the same order, as
+    for any collective; a captured graph keeps the engine of its capture.
     """
 
     def __init__(
