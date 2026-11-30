@@ -24640,6 +24640,7 @@ def run_module(
     tiles: int | None = None,
     sm_count: int | None = None,
     arch: str | None = None,
+    stream: int | None = None,
 ) -> None:
     """Launch one exported module with logical argument ``values``.
 
@@ -24648,7 +24649,8 @@ def run_module(
     record maps its kernel parameter names onto that vocabulary.  The launch grid follows the module's recorded
     grid rule (``launch_grid``: ``batch`` rows of ``heads`` state heads, or ``tiles`` persistent tiles on a device of
     ``sm_count`` SMs) and the kernel runs on the current torch stream.  ``arch``: the device's exported architecture
-    when the caller has it (else ``device_arch``).
+    when the caller has it (else ``device_arch``); ``stream``: the raw handle of the current torch stream of the
+    device when the caller has it (else read from torch).
     """
 
     record = MODULES[name]
@@ -24667,8 +24669,21 @@ def run_module(
             )
         args.append(values[logical_name])
     module = load(name, arch if arch is not None else device_arch(device_index))
-    with tvm_ffi.use_torch_stream():
+    if stream is None:
+        with tvm_ffi.use_torch_stream():
+            getattr(module, record["ffi_entry"])(*args)
+        return
+    ffi_device = _FFI_CUDA_DEVICES.get(device_index)
+    if ffi_device is None:
+        ffi_device = _FFI_CUDA_DEVICES[device_index] = tvm_ffi.device(
+            f"cuda:{device_index}"
+        )
+    with tvm_ffi.use_raw_stream(ffi_device, stream):
         getattr(module, record["ffi_entry"])(*args)
+
+
+# the tvm-ffi device of each CUDA device index (a per-process constant)
+_FFI_CUDA_DEVICES: dict[int, Any] = {}
 
 
 __all__ = [
