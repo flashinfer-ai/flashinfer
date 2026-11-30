@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import dataclasses
+import math
+from typing import TYPE_CHECKING, cast
 
 import torch
 
@@ -25,6 +27,12 @@ from .genphase_config import GenphaseConfigMixin
 from .common.activation_batch_invariant import batch_invariant_numerical_metadata
 
 if TYPE_CHECKING:
+    from .....config import FleetParams
+    from .....tensors import EplbRouting, MoEEpTensors
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import (
+        Sm100BlockScaledMoeConfig,
+    )
+
     from .mxfp8_mxfp4_bf16_cutedsl.config import (
         Sm100_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
     )
@@ -44,6 +52,8 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
     )
     supports_output_view = True
     supports_auto_workspaces = True
+    supports_live_token_tuning = True
+    _workspace_mismatch = "Standard configuration differs across EP ranks"
     quant_kind: str | None = None
 
     def __init__(self, config):
@@ -59,7 +69,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             )
         if config.kernel_variant == "genphase":
             self._init_genphase_config()
-        self.supports_live_token_tuning = config.kernel_variant == "genphase"
+        self._standard_profiles: dict[tuple, Sm100BlockScaledMoeConfig] = {}
         if config.knobs not in (None, "auto") and not isinstance(config.knobs, dict):
             raise MoEEpConfigError("knobs must be a dictionary, 'auto', or None.")
         self.supports_unfinalized_output = config.finalize_mode is FinalizeMode.NONE
@@ -80,18 +90,36 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         return get_tuned_knobs(workspace)
 
     def live_token_buckets(self, fleet_params):
-        if (
-            self._config.kernel_variant != "genphase"
-            or self._config.knobs is not None
-            or self._genphase_constraints()
-            or not torch.cuda.is_available()
-        ):
+        if self._config.knobs is not None or not torch.cuda.is_available():
             return []
+        if self._config.kernel_variant == "genphase":
+            if self._genphase_constraints():
+                return []
+            from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import (
+                genphase_live_token_buckets,
+            )
+
+            return genphase_live_token_buckets(self._genphase_base_config(fleet_params))
         from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import (
-            genphase_live_token_buckets,
+            knob_cache,
         )
 
-        return genphase_live_token_buckets(self._genphase_base_config(fleet_params))
+        config = self._standard_base_config(fleet_params)
+        return knob_cache.live_token_buckets(
+            config, constraints=self._standard_cache_constraints(config, fleet_params)
+        )
+
+    def _standard_cache_constraints(self, config, fleet):
+        if not self._config.enable_in_kernel_fc2_reduce:
+            return {"reduce_topk_in_kernel": False}
+        # Turning off in-kernel reduction would require a different finalizer
+        # and therefore a different cache key for a persistent request.
+        if (
+            config.reduce_topk_in_kernel
+            and self._finalize_mode(fleet) is FinalizeMode.PERSISTENT
+        ):
+            return {"reduce_topk_in_kernel": True}
+        return None
 
     def _finalize_mode(self, fleet):
         """Resolve AUTO for inference; GenPhase requires default finalization."""
@@ -145,6 +173,42 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         )
         self._workspace_config(fleet_params)
 
+    def _gather_workspace_proposals(self, error, proposal=None):
+        """Share preparation errors before returning the ranks' proposals."""
+        import torch.distributed as dist
+
+        reports = [None] * self.ep_world_size
+        dist.all_gather_object(reports, (error, proposal), group=self.ep_comm_group)
+        failures = [
+            f"rank {rank}: {error}"
+            for rank, (error, _) in enumerate(reports)
+            if error is not None
+        ]
+        if failures:
+            raise MoEEpConfigError(
+                "Workspace preparation failed on EP ranks: " + "; ".join(failures)
+            )
+        return [proposal for _, proposal in reports]
+
+    def _workspace_proposal(self, fleet_params):
+        config = self._workspace_config(fleet_params)
+        return dataclasses.replace(config, rank=0)
+
+    def _workspace_pool_request(self, fleet_params):
+        """Agree on tuning mode and geometry before any rank checks the pool."""
+        if self._config.kernel_variant == "inference" and self.ep_world_size > 1:
+            error, proposal = None, None
+            try:
+                knobs = self._config.knobs
+                mode = "explicit" if isinstance(knobs, dict) else knobs
+                proposal = mode, self._workspace_proposal(fleet_params)
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+            proposals = self._gather_workspace_proposals(error, proposal)
+            if any(p != proposal for p in proposals):
+                raise MoEEpConfigError(self._workspace_mismatch)
+        return super()._workspace_pool_request(fleet_params)
+
     def _default_knobs(self, fleet):
         """Return the inherited block-scaled profile for this buffer capacity."""
         if getattr(self._config, "batch_invariant", False):
@@ -167,11 +231,34 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         )
 
     def _workspace_config(self, fleet):
-        """Resolve GenPhase geometry or translate inference knobs to native options."""
+        """Resolve a fixed profile or the initial geometry for automatic tuning."""
         if self._config.kernel_variant == "genphase":
             config = self._genphase_config(fleet)
             self._check_genphase_selection(config)
             return config
+        config = self._standard_base_config(fleet)
+        if self._config.knobs is not None or not torch.cuda.is_available():
+            return config
+        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import (
+            knob_cache,
+        )
+
+        key = (config, fleet.tuning_live_tokens, torch.cuda.current_device())
+        # Workspace pooling and allocation must use the same selection even if
+        # another process updates the cache after this profile is resolved.
+        if key not in self._standard_profiles:
+            knobs = knob_cache.lookup_knobs(
+                config,
+                live_tokens=fleet.tuning_live_tokens,
+                constraints=self._standard_cache_constraints(config, fleet),
+            )
+            self._standard_profiles[key] = (
+                dataclasses.replace(config, **knobs) if knobs is not None else config
+            )
+        return self._standard_profiles[key]
+
+    def _standard_base_config(self, fleet):
+        """Translate fixed overrides or capacity defaults to native options."""
         from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import (
             Sm100BlockScaledMoeConfig,
         )
@@ -515,7 +602,121 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
                     f"{name} requires one FP32 value per local NVFP4 expert."
                 )
 
-    def stage_inputs(self, t, workspace, *, quantize_input):
+    def validate_eplb_routing(
+        self,
+        t: MoEEpTensors,
+        fleet_params: FleetParams,
+        eplb_routing: EplbRouting,
+        *,
+        quantize_input: bool,
+    ) -> None:
+        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
+            fused_quant_stage_supported,
+        )
+
+        kind = self._kind()
+        if (
+            kind not in ("mxfp4_mxfp8", "mxfp8_e4m3", "mxfp8_e5m2", "nvfp4")
+            or self._config.knobs == "auto"
+            or self._config.batch_invariant
+            or not self._staging()._use_fused_stage()
+        ):
+            raise MoEEpConfigError(
+                "EPLB routing requires fixed Blackwell fused block-scaled "
+                "staging with batch invariance disabled"
+            )
+        if quantize_input and kind == "nvfp4":
+            config = cast("Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig", self._config)
+            if (
+                not math.isfinite(config.input_norm_const)
+                or config.input_norm_const <= 0
+            ):
+                raise MoEEpConfigError(
+                    "NVFP4 EPLB staging requires a finite positive input_norm_const"
+                )
+        x, ids, scores = t.hidden_states, t.topk_ids, t.topk_weights
+        input_dtypes: tuple[torch.dtype, ...] = (torch.bfloat16,)
+        if not quantize_input:
+            if kind == "nvfp4":
+                input_dtypes = (
+                    torch.uint8,
+                    getattr(torch, "float4_e2m1fn_x2", torch.uint8),
+                )
+            else:
+                input_dtypes = (self._staging()._mxfp8_data_dtype(kind),)
+        input_width = fleet_params.token_hidden_size // (
+            2 if kind == "nvfp4" and not quantize_input else 1
+        )
+        if (
+            x.ndim != 2
+            or not x.is_cuda
+            or x.dtype not in input_dtypes
+            or x.shape[1] != input_width
+            or ids.shape != (x.shape[0], self._config.top_k)
+            or scores.shape != ids.shape
+            or ids.device != x.device
+            or scores.device != x.device
+            or ids.dtype not in (torch.int32, torch.int64)
+            or scores.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        ):
+            raise MoEEpConfigError(
+                "Blackwell EPLB requires matching activation and routing tensors"
+            )
+        if quantize_input and (
+            not x.is_contiguous()
+            or not fused_quant_stage_supported(x, quant_type=kind)
+            or ids.shape[1] > 128
+            or any(
+                not value.is_contiguous() or value.data_ptr() % 16
+                for value in (ids, scores)
+            )
+        ):
+            raise MoEEpConfigError(
+                "Blackwell EPLB requires the fused BF16 staging layout"
+            )
+        if not quantize_input:
+            scales = t.scales
+            scale_dtypes = (
+                (torch.float8_e4m3fn, torch.uint8)
+                if kind == "nvfp4"
+                else (torch.float8_e8m0fnu,)
+            )
+            scale_width = fleet_params.token_hidden_size // (
+                16 if kind == "nvfp4" else 32
+            )
+            if (
+                scales is None
+                or scales.ndim != 2
+                or scales.shape[0] != x.shape[0]
+                or scales.shape[1] < scale_width
+                or scales.dtype not in scale_dtypes
+                or scales.device != x.device
+            ):
+                raise MoEEpConfigError(
+                    "Prequantized Blackwell EPLB requires matching activation scales"
+                )
+        if (
+            eplb_routing.expert_load.numel() != fleet_params.num_experts
+            or eplb_routing.expert_load.device != x.device
+        ):
+            raise MoEEpConfigError(
+                "EPLB routing requires one load counter per physical expert "
+                "on the input CUDA device"
+            )
+
+    def stage_inputs_with_eplb(
+        self,
+        t: MoEEpTensors,
+        workspace,
+        eplb_routing: EplbRouting,
+        *,
+        quantize_input: bool,
+    ) -> None:
+        self.stage_inputs(
+            t, workspace, quantize_input=quantize_input, eplb_routing=eplb_routing
+        )
+
+    def stage_inputs(self, t, workspace, *, quantize_input, eplb_routing=None):
         """Stage quantized activations, mask padded routes and refresh live scales."""
         n = t.hidden_states.shape[0]
         cfg = workspace.config
@@ -541,6 +742,8 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
                     ),
                 )
             )
+            if eplb_routing is not None:
+                kwargs["eplb_tables"] = eplb_routing._tensors()
             # The shared stager rounds scale columns to four; the native
             # workspace keeps a wider row stride for its TMA alignment.
             self._staging().stage_mega_moe_inputs(
@@ -560,7 +763,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             workspace.x_sf[:n, :width].view(torch.uint8).copy_(
                 t.scales[:, :width].view(torch.uint8)
             )
-            if self._kind() == "mxfp4_mxfp8":
+            if self._kind() == "mxfp4_mxfp8" or eplb_routing is not None:
                 from ..routing_staging import stage_routes
 
                 stage_routes(
@@ -569,6 +772,8 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
                     workspace.topk_idx,
                     workspace.topk_weights,
                     workspace=workspace,
+                    zero_masked_scores=self._kind() == "mxfp4_mxfp8",
+                    eplb_routing=eplb_routing,
                 )
             else:
                 workspace.topk_idx[:n].copy_(t.topk_ids)
@@ -745,6 +950,9 @@ class StandardMxfp8Backend(_StandardBlockScaledBackend):
 @register_mega_kernel("sm100_mxfp8_mxfp4_bf16_cutedsl")
 class StandardMxfp8Mxfp4Backend(_StandardBlockScaledBackend):
     quant_kind = "mxfp4_mxfp8"
+    _workspace_mismatch = (
+        "MXFP4 configuration or active cluster count differs across EP ranks"
+    )
 
     # Expected rows per expert = world_size * capacity * top_k / num_experts.
     # Capacity determines the profile, including underfilled graph replays.
@@ -770,23 +978,6 @@ class StandardMxfp8Mxfp4Backend(_StandardBlockScaledBackend):
             torch.cuda.current_stream()
             return max_active_clusters(cluster_size)
 
-    def _gather_workspace_proposals(self, error, proposal=None):
-        """Share preparation errors before returning the ranks' proposals."""
-        import torch.distributed as dist
-
-        reports = [None] * self.ep_world_size
-        dist.all_gather_object(reports, (error, proposal), group=self.ep_comm_group)
-        failures = [
-            f"rank {rank}: {error}"
-            for rank, (error, _) in enumerate(reports)
-            if error is not None
-        ]
-        if failures:
-            raise MoEEpConfigError(
-                "MXFP4 workspace preparation failed on EP ranks: " + "; ".join(failures)
-            )
-        return [proposal for _, proposal in reports]
-
     def validate_init(self, bootstrap, fleet_params):
         """Coordinate validation failures when the EP group is available."""
         self._ensure_ep_bootstrap(bootstrap)
@@ -805,30 +996,10 @@ class StandardMxfp8Mxfp4Backend(_StandardBlockScaledBackend):
             error = f"{type(exc).__name__}: {exc}"
         self._gather_workspace_proposals(error)
 
-    def prepare_workspace(self, bootstrap, fleet_params):
-        """Agree on workspace proposals or local failures before pool lookup."""
-        self._ensure_ep_bootstrap(bootstrap)
-        if self._config.kernel_variant == "inference" and self.ep_world_size > 1:
-            import dataclasses
-
-            error, proposal = None, None
-            try:
-                config = self._workspace_config(fleet_params)
-                cluster = config.cluster_shape_mn
-                proposal = (
-                    dataclasses.replace(config, rank=0),
-                    self._active_clusters(cluster[0] * cluster[1]),
-                )
-            except Exception as exc:
-                error = f"{type(exc).__name__}: {exc}"
-            # Agree before pool lookup so every rank participates even when
-            # a peer's probe failed or another layer owns a matching workspace.
-            proposals = self._gather_workspace_proposals(error, proposal)
-            if any(p != proposal for p in proposals):
-                raise MoEEpConfigError(
-                    "MXFP4 configuration or active cluster count differs across EP ranks"
-                )
-        return super().prepare_workspace(bootstrap, fleet_params)
+    def _workspace_proposal(self, fleet_params):
+        config = super()._workspace_proposal(fleet_params)
+        m, n = config.cluster_shape_mn
+        return config, self._active_clusters(m * n)
 
     def _default_knobs(self, fleet):
         """Choose MXFP4 defaults by expert fill and FC1 work per cluster."""

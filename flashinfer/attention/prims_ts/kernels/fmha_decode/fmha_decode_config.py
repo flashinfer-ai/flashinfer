@@ -789,6 +789,12 @@ class FmhaDecodeConfig:
     # logical lengths are runtime launch operands and stay out of the compiled
     # program and its cache identity (see ``compile_signature``).
     fixed_seqlen: bool = False
+    # The Q-only half of ``fixed_seqlen``: every request's Q length equals
+    # ``max_seq_len_q`` while K/V lengths stay runtime (one compiled kernel per
+    # query length). The Q geometry then decides at compile time whether Q
+    # tiles are full, so complete grouped tiles drop the per-tile inactive-row
+    # score mask. ``max_seq_len_q`` stays in the compile signature.
+    fixed_seqlen_q: bool = False
     # Whether a grouped sparse route carries a packed-membership table. Runtime Q
     # lengths cannot imply it, and a single-token route keeps the lean layout, so
     # the launch policy records it before the lengths leave the identity.
@@ -1080,6 +1086,23 @@ class FmhaDecodeConfig:
         if self.share_pattern_across_kv_heads is None:
             return not self.use_block_sparse
         return self.share_pattern_across_kv_heads
+
+    @property
+    def uses_longest_first_route_order(self) -> bool:
+        """Persistent grouped QToken routes take CLC work longest first.
+
+        The metadata kernel then writes ``route_order`` (route IDs by
+        descending KV128 tiles) right after the per-route lengths, and the
+        work queue maps CLC index i to ``route_order[i]``: long routes start
+        in the first wave instead of extending the last.
+        """
+        return (
+            self.balanced_scheduler
+            and self.use_q_token_kv_block_sparse_route
+            and self.use_persistent_scheduler
+            and self.shares_sparse_pattern
+            and not self.fixed_seqlen
+        )
 
     @property
     def widens_sparse_metadata_rows_per_head(self) -> bool:
@@ -1801,9 +1824,46 @@ class FmhaDecodeConfig:
         Fragments of at least 128 bytes stay dense.
         """
         live_bytes = self.num_tokens_per_page * self.smem_kv_sf_bytes_per_token
-        if not self.use_paged_kv or live_bytes % 128 == 0:
+        if (
+            not self.use_paged_kv
+            or live_bytes % 128 == 0
+            or self.uses_nvfp4_scale_gather4
+        ):
             return live_bytes
         return (live_bytes + 127) // 128 * 128
+
+    @property
+    def uses_nvfp4_scale_gather4(self) -> bool:
+        """Whether the Keeps raw ring gathers four fragments' scales per copy.
+
+        Compact scale tensors make each page fragment's scale rows one
+        contiguous row of a flat 2-D map (D256 four-token fragments: 64
+        bytes), so one TMA gather4 stages four selected fragments back to back
+        where 4-D copies need one instruction per fragment. With separate
+        scale tensors those copies doubled the raw ring's TMA issues, which
+        bound the one-stage Q128 ring (GB300, 16 Q heads per KV head, G8:
+        about 7% of the attention time). Each lane-parallel loader warp
+        stages a multiple of four fragments; gather4 slots are the live 64
+        bytes, 256-byte aligned per copy.
+        """
+        if not (
+            self.flat_nvfp4_scale_num_heads > 0
+            and self.uses_keeps_transformed_kv
+            and self.uses_nvfp4_scale_tensors
+            and self.use_paged_kv
+            and self.sf_tma_reshape_factor == 1
+            and self.load_num_warps > 1
+        ):
+            return False
+        fragments = self.tile_size_kv // self.num_tokens_per_page
+        per_warp = fragments // min(fragments, self.load_num_warps)
+        fragment_bytes = self.num_tokens_per_page * self.smem_kv_sf_bytes_per_token
+        return (
+            per_warp % 4 == 0
+            and per_warp <= 32
+            and fragment_bytes % 32 == 0
+            and fragment_bytes // 4 <= 256
+        )
 
     @property
     def smem_kv_sf_tile_bytes(self) -> int:
@@ -2390,6 +2450,10 @@ class FmhaDecodeConfig:
     # Enable persistent scheduling: one physical worker may consume multiple
     # logical work tiles. Mutually exclusive with split-KV mode.
     use_persistent_scheduler: bool = False
+    # Balanced persistent scheduling: CLC hands out work tiles longest first
+    # (QToken routes: the metadata kernel writes their order after seq_lens).
+    # Resolved by the plan; part of the compile signature.
+    balanced_scheduler: bool = False
     # Split-KV: split the K-sequence across several CTAs that produce partial
     # O/stats, with a GMEM reduction epilogue.
     use_split_kv: bool = False
@@ -2419,6 +2483,10 @@ class FmhaDecodeConfig:
     use_flat_native_kv_tma: bool = False
     # Prepared locators count the complete physical head span between pages.
     flat_native_kv_num_heads: int = 1
+    # KV heads of compact NVFP4 scale tensors viewed as one 2-D map of page
+    # fragment rows (FmhaDecodeConfig.uses_nvfp4_scale_gather4); 0 keeps the
+    # 4-D per-fragment scale copies.
+    flat_nvfp4_scale_num_heads: int = 0
     # Maximum number of pages per (batch, head_kv) — sizes the page index
     # table stride.
     max_num_pages_per_seq_kv: int = 1
@@ -3370,6 +3438,9 @@ class FmhaDecodeConfig:
         if not self.fixed_seqlen:
             policy = replace(self, fixed_seqlen=True)
             for name in LENGTH_DERIVED_FIELDS:
+                # no need to derive max_seq_len_q if seq len q is a fixed length
+                if name == "max_seq_len_q" and self.fixed_seqlen_q:
+                    continue
                 del items[name]
             items.update(
                 use_variable_seqlens_q=True,
@@ -3696,7 +3767,11 @@ class FmhaDecodeConfig:
             and self.heads_q_per_kv % self.tile_size_q == 0
         ):
             return True
-        if self.use_variable_seqlens_q or not self.fixed_seqlen:
+        # Exact Q length outranks the packed-Q ABI: fixed-Q wrapper plans launch
+        # through packed offsets, but every request still owns max_seq_len_q rows.
+        if not self.fixed_seqlen_q and (
+            self.use_variable_seqlens_q or not self.fixed_seqlen
+        ):
             return False
         if self.uses_nontrivial_grouped_q_layout:
             return (
@@ -5967,8 +6042,12 @@ def _resolve_grouped_q_launch_candidates(
     if probe.use_keeps_mma_ab:
         # A lone resident CTA cannot hide pipeline fills behind another CTA.
         # Keep underfilled grids within one wave unless the native SM107
-        # BF16-output converter qualifies for long extra waves.
-        multi_wave = multi_wave and (fills_wave or sm107_smem_transform)
+        # BF16-output converter qualifies for long extra waves. D512 NVFP4
+        # Keeps Q64 scores the same extra waves as Swaps Q64, so a long
+        # max_kv_len plan keeps Keeps instead of falling back to Swaps.
+        multi_wave = multi_wave and (
+            fills_wave or sm107_smem_transform or probe.headdim == 512
+        )
 
     split_candidates = (
         (cfg.splits_kv if cfg.use_split_kv else 1,)
