@@ -1531,8 +1531,9 @@ workspace takes the entry of the smallest key at or above its capacity, and
 above the largest key (512 for DeepSeek-V4-Pro, 8192 for the other two) takes
 that key's entry; the entries were tuned at the keys, not above them. NVFP4
 takes the same entries with lockstep scales (`NVFP4_EP8_OVERRIDES` lists the
-differences); NV autotuning does not measure them, so a winner it caches
-replaces them.
+differences) at `nvfp4_kperm=64`, its default; with another K order it does
+not take them and `default_workspace_capacities` returns `None`. NV autotuning
+does not measure them, so a winner it caches replaces them.
 The DeepSeek-V4-Pro 512 entry sets `compact_pull_buffer`, and NVFP4 sets
 `nvfp4_lut_replicas` to 1 in the three DeepSeek-V4-Pro entries (H200 kernel
 timing in December 2026, same output bytes).
