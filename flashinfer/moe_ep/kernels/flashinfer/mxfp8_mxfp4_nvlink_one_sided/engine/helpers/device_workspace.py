@@ -25,6 +25,7 @@ BufferResetAttr = Literal["data", "zero_on_first_allocate", "tail_reset"]
 BufferSpace = Literal["local", "shared"]
 
 _reset_order = {"tail_reset": 0, "zero_on_first_allocate": 1, "data": 2}
+_buffer_spaces: Tuple[BufferSpace, ...] = ("local", "shared")
 
 
 def _footprint_from_shape_stride(shape: Tuple, stride: Tuple) -> int:
@@ -86,6 +87,120 @@ class DeviceRegion:
             object.__setattr__(self, "stride", resolved_stride)
 
 
+@dataclasses.dataclass(frozen=True)
+class LayoutEntry:
+    """Where one region lies in its buffer space: its byte offset and the bytes reserved for it."""
+
+    name: str
+    reset: BufferResetAttr
+    byte_alignment: int
+    nbytes: int
+    offset: int
+
+
+@dataclasses.dataclass(frozen=True)
+class WorkspaceLayout:
+    """The byte layout of a workspace: per buffer space, its regions in placement order.
+
+    Regions are placed in reset order (``tail_reset``, then
+    ``zero_on_first_allocate``, then ``data``), each class in registration order,
+    every region at its own alignment; the ``tail_reset`` span starts and ends on
+    16 bytes. ``zero_leading`` holds, per space, the bytes from the start through
+    the last region that is not ``data``, which allocation zeroes; ``tail_leading``
+    the bytes through the last ``tail_reset`` region, which the end of every round
+    zeroes; ``totals`` the space's size.
+    """
+
+    local: Tuple[LayoutEntry, ...]
+    shared: Tuple[LayoutEntry, ...]
+    totals: Tuple[int, int]
+    zero_leading: Tuple[int, int]
+    tail_leading: Tuple[int, int]
+
+    def entries(self, buffer_space: BufferSpace) -> Tuple[LayoutEntry, ...]:
+        return self.local if buffer_space == "local" else self.shared
+
+    def entry(self, buffer_space: BufferSpace, name: str) -> Optional[LayoutEntry]:
+        return next(
+            (entry for entry in self.entries(buffer_space) if entry.name == name),
+            None,
+        )
+
+    @classmethod
+    def place(cls, specs: Dict[BufferSpace, List[Tuple[str, str, int, int]]]):
+        """Lay out ``(name, reset, byte_alignment, nbytes)`` per space, already in placement order."""
+        placed: Dict[BufferSpace, Tuple[LayoutEntry, ...]] = {}
+        totals, zero_leading, tail_leading = [], [], []
+        for buffer_space in _buffer_spaces:
+            ordered = specs.get(buffer_space, [])
+            entries = []
+            cursor = zero = tail = 0
+            for index, (name, reset, byte_alignment, nbytes) in enumerate(ordered):
+                if reset == "tail_reset" and (
+                    index == 0 or ordered[index - 1][1] != "tail_reset"
+                ):
+                    cursor = round_up(cursor, 16)
+                cursor = round_up(cursor, byte_alignment)
+                entries.append(LayoutEntry(name, reset, byte_alignment, nbytes, cursor))
+                cursor += nbytes
+                is_last_tail_reset_region = reset == "tail_reset" and (
+                    index + 1 == len(ordered) or ordered[index + 1][1] != "tail_reset"
+                )
+                if is_last_tail_reset_region:
+                    cursor = round_up(cursor, 16)
+                if reset != "data":
+                    zero = cursor
+                if is_last_tail_reset_region:
+                    tail = cursor
+            placed[buffer_space] = tuple(entries)
+            totals.append(round_up(cursor, 16))
+            zero_leading.append(zero)
+            tail_leading.append(tail)
+        return cls(
+            placed["local"],
+            placed["shared"],
+            tuple(totals),
+            tuple(zero_leading),
+            tuple(tail_leading),
+        )
+
+    @classmethod
+    def union(cls, layouts) -> "WorkspaceLayout":
+        """One layout holding every region of ``layouts`` at one offset.
+
+        Each region takes the largest size and alignment any layout gives it. In
+        each space and reset class the regions keep the order in which they first
+        appear, walking ``layouts`` in order, so the union of one layout is that
+        layout. A region must keep its space and reset class across layouts.
+        """
+        layouts = tuple(layouts)
+        if not layouts:
+            raise ValueError("A layout union needs at least one layout.")
+        specs: Dict[BufferSpace, List[Tuple[str, str, int, int]]] = {}
+        seen: Dict[str, Tuple[BufferSpace, str]] = {}
+        for buffer_space in _buffer_spaces:
+            merged: Dict[str, List] = {}
+            for reset in sorted(_reset_order, key=_reset_order.get):
+                for layout in layouts:
+                    for entry in layout.entries(buffer_space):
+                        if entry.reset != reset:
+                            continue
+                        if seen.setdefault(entry.name, (buffer_space, reset)) != (
+                            buffer_space,
+                            reset,
+                        ):
+                            raise ValueError(
+                                f"Region {entry.name!r} changes its buffer space or reset class between layouts."
+                            )
+                        current = merged.setdefault(
+                            entry.name, [entry.name, reset, 1, 0]
+                        )
+                        current[2] = max(current[2], entry.byte_alignment)
+                        current[3] = max(current[3], entry.nbytes)
+            specs[buffer_space] = [tuple(spec) for spec in merged.values()]
+        return cls.place(specs)
+
+
 class DeviceWorkspace:
     """Single source of truth for GMEM region layout and device pointer derivation."""
 
@@ -104,6 +219,7 @@ class DeviceWorkspace:
         self._zero_leading: Dict[BufferSpace, int] = {"local": 0, "shared": 0}
         self._tail_leading: Dict[BufferSpace, int] = {"local": 0, "shared": 0}
         self._base: Dict[BufferSpace, Any] = {"local": None, "shared": None}
+        self._layout: Optional[WorkspaceLayout] = None
         self._finalized = False
 
     def __extract_mlir_values__(self) -> list:
@@ -149,52 +265,72 @@ class DeviceWorkspace:
             )
         )
 
-    def finalize(self) -> None:
+    def finalize(self, layout: Optional[WorkspaceLayout] = None) -> None:
+        """Place every registered region, by its own sizes or over ``layout``.
+
+        Over a layout (one that ``WorkspaceLayout.union`` made from this
+        workspace's own and others') each region lies at the layout's offset,
+        which reserves at least its bytes, and the totals and reset spans are the
+        layout's; regions of the layout this workspace does not register keep
+        their bytes reserved.
+        """
         if self._finalized:
             raise RuntimeError("DeviceWorkspace.finalize() may only be called once.")
-        for buffer_space in ("local", "shared"):
+        specs: Dict[BufferSpace, List[Tuple[str, str, int, int]]] = {}
+        for buffer_space in _buffer_spaces:
             ordered = sorted(
                 self._registered[buffer_space],
                 key=lambda region: _reset_order[region.reset],
             )
-            cursor = 0
-            for region_index, region in enumerate(ordered):
+            specs[buffer_space] = []
+            for region in ordered:
                 stride = region.stride
                 if stride is None:
                     raise RuntimeError(
                         f"Region {region.name!r} stride was not resolved."
                     )
-                cosize = cosize_from_shape_stride_tuples(region.shape, stride)
                 nbytes = (
                     _footprint_from_shape_stride(region.shape, stride)
                     * int(region.dtype.width)
                     + 7
                 ) // 8
-                if region.reset == "tail_reset" and (
-                    region_index == 0 or ordered[region_index - 1].reset != "tail_reset"
-                ):
-                    cursor = round_up(cursor, 16)
-                byte_alignment = region.byte_alignment
-                cursor = round_up(cursor, byte_alignment)
                 self._region_by_name[region.name] = region
-                self._offset[region.name] = cursor
                 self._stride[region.name] = stride
-                self._cosize[region.name] = cosize
-                self._nbytes[region.name] = nbytes
-                self._byte_alignment[region.name] = byte_alignment
-                cursor += nbytes
-                is_last_tail_reset_region = region.reset == "tail_reset" and (
-                    region_index + 1 == len(ordered)
-                    or ordered[region_index + 1].reset != "tail_reset"
+                self._cosize[region.name] = cosize_from_shape_stride_tuples(
+                    region.shape, stride
                 )
-                if is_last_tail_reset_region:
-                    cursor = round_up(cursor, 16)
-                if region.reset != "data":
-                    self._zero_leading[buffer_space] = cursor
-                if is_last_tail_reset_region:
-                    self._tail_leading[buffer_space] = cursor
-            self._total[buffer_space] = round_up(cursor, 16)
+                self._nbytes[region.name] = nbytes
+                self._byte_alignment[region.name] = region.byte_alignment
+                specs[buffer_space].append(
+                    (region.name, region.reset, region.byte_alignment, nbytes)
+                )
+        if layout is None:
+            layout = WorkspaceLayout.place(specs)
+        for buffer_space_index, buffer_space in enumerate(_buffer_spaces):
+            for name, reset, byte_alignment, nbytes in specs[buffer_space]:
+                entry = layout.entry(buffer_space, name)
+                if (
+                    entry is None
+                    or entry.reset != reset
+                    or entry.byte_alignment % byte_alignment
+                    or entry.nbytes < nbytes
+                ):
+                    raise ValueError(
+                        f"Region {name!r} ({buffer_space}, {reset}, {nbytes} bytes at alignment "
+                        f"{byte_alignment}) does not fit the workspace layout."
+                    )
+                self._offset[name] = entry.offset
+            self._total[buffer_space] = layout.totals[buffer_space_index]
+            self._zero_leading[buffer_space] = layout.zero_leading[buffer_space_index]
+            self._tail_leading[buffer_space] = layout.tail_leading[buffer_space_index]
+        self._layout = layout
         self._finalized = True
+
+    @property
+    def layout(self) -> WorkspaceLayout:
+        """The layout this workspace's regions lie in: its own, or the one ``finalize`` was given."""
+        self._require_finalized()
+        return self._layout
 
     def regions(self, buffer_space: BufferSpace) -> Tuple[DeviceRegion, ...]:
         return tuple(self._registered[buffer_space])

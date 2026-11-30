@@ -153,6 +153,7 @@ communication, scheduling and epilogue are the same code on both.
 
 import dataclasses
 import functools
+import hashlib
 import math
 from typing import ClassVar, Optional, Tuple
 
@@ -182,7 +183,7 @@ from .....helpers.cute_py_helpers import (
     make_tcgen05_tmem_plan,
     tcgen05_block_scaled_acc_dtype,
 )
-from .....helpers.device_workspace import DeviceWorkspace
+from .....helpers.device_workspace import DeviceWorkspace, WorkspaceLayout
 from .....helpers.dsl_helpers import spin_wait
 from ......comm import ptx as sentinel_ptx
 from .....helpers.iket_compat import iket
@@ -403,6 +404,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             "shared_fc2_placement": OptionalRequirement(str),
             "shared_token_tile_rows": OptionalRequirement(Optional[int]),
             "shared_head_token_tiles": OptionalRequirement(Optional[int]),
+            "workspace_layout": OptionalRequirement(Optional[WorkspaceLayout]),
         }
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
@@ -590,6 +592,10 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         # FC1 weight bytes, in the scheduler's expert order, that the epilogue warps
         # prefetch into L2 while the dispatched payload is still arriving.
         self.entry_prefetch_bytes = impl_desc.get("entry_prefetch_bytes", 0)
+        # The byte layout of the local and symmetric workspaces, when kernels of
+        # other configurations run on the same workspaces (``WorkspaceLayout.union``);
+        # None lays the regions out by this configuration's own sizes.
+        self.workspace_layout = impl_desc.get("workspace_layout")
         self.weight_layout = impl_desc.get("weight_layout", "kmajor")
         self.weight_block_rows = impl_desc.get("weight_block_rows", 128)
         if self.weight_layout not in ("kmajor", "blockmajor"):
@@ -1418,7 +1424,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         if self.tail_signal is not None:
             self.tail_signal.register_device_workspace(device_workspace)
         self.token_comm.register_device_workspace(device_workspace)
-        device_workspace.finalize()
+        device_workspace.finalize(self.workspace_layout)
         # The ping and pong buffers alternate by round. Their stride is a whole
         # number of dense activation rows, so one Gather4 descriptor spanning both
         # reaches the pong buffer's row r at row r + gather_pong_row_offset.
@@ -1431,6 +1437,18 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             device_workspace.total_bytes("shared"), math.lcm(4096, data_row_bytes)
         )
         self.gather_pong_row_offset = self.pingpong_buffer_bytes // data_row_bytes
+        # The rows of the symmetric workspace from the dense plane's first row on.
+        # FC1's Gather4 descriptor spans all of them, so the row of any gather index
+        # a padding row of the pool still holds from an earlier round, possibly of
+        # another configuration laid out over the same workspace, is in bounds.
+        landing_offset = (
+            device_workspace.offset(self.token_comm.plain_activation_region)
+            if self.token_comm.lands_rows
+            else 0
+        )
+        self.gather_row_count = (
+            2 * self.pingpong_buffer_bytes - landing_offset
+        ) // data_row_bytes
         self.token_comm.pingpong_buffer_bytes = self.pingpong_buffer_bytes
         # Regions whose bytes announce their own arrival; armed with 0xFF at allocation.
         landing_regions = [
@@ -1559,7 +1577,15 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             f"{self.token_comm.variant_suffix()}{alternate}"
             f"{'_dielocal' if self.die_local_weights else ''}"
             f"{self._shared_expert_name()}"
+            f"{self._workspace_layout_name()}"
         )
+
+    def _workspace_layout_name(self) -> str:
+        """A digest of ``workspace_layout`` for ``name()``: empty for the configuration's own layout."""
+        if self.workspace_layout is None:
+            return ""
+        digest = hashlib.sha256(repr(self.workspace_layout).encode()).hexdigest()
+        return f"_layout{digest[:12]}"
 
     def _shared_expert_name(self) -> str:
         """The shared expert's part of ``name()``: empty without one."""
@@ -1929,7 +1955,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             fc1_b_plane = self.token_comm.dense_activation_tensor(
                 self._device_workspace
             )
-            fc1_b_rows = self.gather_pong_row_offset + fc1_b_plane.shape[0]
+            fc1_b_rows = self.gather_row_count
         fc1_b = cute.make_tensor(
             fc1_b_plane.iterator,
             cute.make_layout(
