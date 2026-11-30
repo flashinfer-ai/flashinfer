@@ -666,9 +666,79 @@ def test_fingerprint_sample_rule():
             assert sexpr(sc.output(rc, 1)) == sexpr(sn.output(rn, 1))
 
 
+def test_member_receipts_follow_the_sample_rule():
+    """The LSE and sink receipts hash their member on the rows the class digest hashes (``spec.fingerprint_samples``), in its
+    composition: one full row where the chunk is at most ``FINGERPRINT_SAMPLE_KEYS`` keys (the published head dim 64 / 128
+    receipts, pinned by the member tests); at head dim 256 the bounded row and then the reduced instance's row after its
+    ``(T', C')``. The reduced row has two chunks, so its LSE reads a state that went through a chunk-to-chunk merge and its sink
+    step follows that merge, as it follows a row's last chunk merge in the class."""
+    import hashlib
+
+    from flashinfer.attention.batch_invariant import spec
+    from flashinfer.batch_invariant.fp_interface.term import fingerprint, sexpr
+
+    def digest(D, causal, tags, terms, n_samples=None):
+        T, C = spec.tile_keys(D), spec.chunk_len(D)
+        parts = [f"D={D}", f"T={T}", f"C={C}"]
+        parts += [] if causal else ["mask=noncausal"]
+        parts += tags
+        samples = spec.fingerprint_samples(D, T, C, causal=causal)
+        for i, (s, r) in enumerate(samples[:n_samples]):
+            parts += [f"T'={s.T}", f"C'={s.C}"] if i else []
+            parts += [fingerprint(t) for t in terms(s, r)]
+        return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
+
+    def lse(base, sinks):
+        return lambda s, r: [s.lse(r, base, sinks=sinks)]
+
+    def sink_out(s, r):
+        return [s.output(r, 0, sinks=True), s.output(r, 1, sinks=True)]
+
+    D = 256
+    assert len(spec.fingerprint_samples(D, spec.tile_keys(D), spec.chunk_len(D))) == 2
+    got = spec.lse_fingerprint(D, "log2")
+    assert got == f"attn-bf16-d{D}-lse-log2-" + digest(
+        D, True, ["base=log2"], lse("log2", False)
+    )
+    # both rows are inside: the bounded row alone is another digest
+    assert not got.endswith(digest(D, True, ["base=log2"], lse("log2", False), 1))
+    got = spec.lse_fingerprint(D, "ln", True, causal=False)
+    assert got == f"attn-bf16-d{D}-nc-sink-lse-ln-" + digest(
+        D, False, ["sinks", "base=ln"], lse("ln", True)
+    )
+    got = spec.sink_fingerprint(D, causal=False)
+    assert got == f"attn-bf16-d{D}-nc-sink-" + digest(D, False, ["sinks"], sink_out)
+    assert not got.endswith(digest(D, False, ["sinks"], sink_out, 1))
+    # one full row at the head dims whose chunk is materialised: the composition without a reduced instance
+    for causal in (True, False):
+        nc = "" if causal else "nc-"
+        assert spec.lse_fingerprint(
+            128, "ln", causal=causal
+        ) == f"attn-bf16-d128-{nc}lse-ln-" + digest(
+            128, causal, ["base=ln"], lse("ln", False)
+        )
+    for causal in (True, False):
+        bounded, reduced = spec.fingerprint_samples(D, 128, 2048, causal=causal)
+        for (s, r), merges in ((bounded, 2), (reduced, 3)):
+            st = s.state(r, 0)
+            m, l = sexpr(st.m), sexpr(st.l)
+            # the row maximum: one ``-inf`` per chunk fold and one for the merge chain (two chunks on the reduced row)
+            assert m.count("(const -inf)") == merges
+            sk = spec.sink_merge(s.alg, st, s.sink, s.c)
+            ms = "(mul " + " ".join(sorted([m, "(sym c)"])) + ")"
+            s2 = "(mul " + " ".join(sorted(["(sym sink)", f"(const {spec.LOG2E!r})"]))
+            # the sink step reads the merged (m, l): after the chunk-to-chunk merge on the reduced row
+            assert sexpr(sk.m) == "(fmax " + " ".join(sorted([ms, s2 + ")"])) + ")"
+            assert l in sexpr(sk.l) and "(sym sink)" in sexpr(sk.l)
+            for base in spec.LSE_BASES:
+                assert l in sexpr(s.lse(r, base)) and ms in sexpr(s.lse(r, base))
+                assert sexpr(sk.l) in sexpr(s.lse(r, base, sinks=True))
+
+
 def test_fingerprint_evaluation_stays_small():
-    """The receipts (both mask modes) of the head dim with the longest chunks are evaluated in a fresh process well under a
-    minute and a few GB."""
+    """The receipts of the head dim with the longest chunks -- the class digests and the LSE, sink and sink-LSE members, in both
+    mask modes -- are evaluated in a fresh process in a couple of minutes and a few GB: no receipt materialises a full
+    2048-key row."""
     import subprocess
     import sys
 
@@ -676,19 +746,39 @@ def test_fingerprint_evaluation_stays_small():
         "import resource, time; t = time.time();"
         "from flashinfer.attention.batch_invariant import spec;"
         "fp = spec.spec_fingerprint(256); nc = spec.spec_fingerprint(256, causal=False);"
-        "print(fp, nc, time.time() - t, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20)"
+        "t1 = time.time() - t;"
+        "m = [f(256, causal=c) for c in (True, False) for f in (spec.sink_fingerprint,"
+        " *(lambda D, causal, b=b, s=s: spec.lse_fingerprint(D, b, s, causal=causal)"
+        " for s in (False, True) for b in spec.LSE_BASES))];"
+        "print(fp, nc, *m, t1, time.time() - t, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20)"
     )
     out = subprocess.run(
         [sys.executable, "-W", "ignore", "-c", code],
         capture_output=True,
         text=True,
-        timeout=600,
+        timeout=900,
         check=True,
     ).stdout.split()
-    fp, nc, seconds, gib = out[-4], out[-3], float(out[-2]), float(out[-1])
+    fp, nc, members = out[-15], out[-14], out[-13:-3]
+    seconds, total, gib = float(out[-3]), float(out[-2]), float(out[-1])
     assert fp == "attn-bf16-d256-66130d3648d80cbb"
     assert nc == "attn-bf16-d256-nc-38c18f7d35ad0f32"
-    assert seconds < 60 and gib < 12, (seconds, gib)
+    assert members == [
+        "attn-bf16-d256-sink-660853bf2713e288",
+        "attn-bf16-d256-lse-log2-5252692ac9e09a30",
+        "attn-bf16-d256-lse-ln-edb96dfd25793baa",
+        "attn-bf16-d256-sink-lse-log2-b87e34d33733ccdc",
+        "attn-bf16-d256-sink-lse-ln-bcda2ec2ebba29b6",
+        "attn-bf16-d256-nc-sink-4b8b1d323724fa7b",
+        "attn-bf16-d256-nc-lse-log2-8ac959f141bdeaf7",
+        "attn-bf16-d256-nc-lse-ln-79fcd3b6b6b67f97",
+        "attn-bf16-d256-nc-sink-lse-log2-390d180da457dcb4",
+        "attn-bf16-d256-nc-sink-lse-ln-deb3bad4a3e9ab1c",
+    ]
+    assert seconds < 60 and total < 180 and gib < 12, (seconds, total, gib)
+    print(
+        f"d256 receipts: class {seconds:.1f} s, all {total:.1f} s, peak {gib:.2f} GiB"
+    )
 
 
 @pytest.mark.parametrize("op", WRAPPERS)
@@ -706,8 +796,8 @@ def test_lse_fingerprints_are_pinned(op):
         (64, "ln"): "attn-bf16-d64-lse-ln-d94f46b73185b273",
         (128, "log2"): "attn-bf16-d128-lse-log2-c9084818e797cacf",
         (128, "ln"): "attn-bf16-d128-lse-ln-8e4f2608bce73f6c",
-        (256, "log2"): "attn-bf16-d256-lse-log2-ad95fa9071f86c5c",
-        (256, "ln"): "attn-bf16-d256-lse-ln-54b51dc083581fce",
+        (256, "log2"): "attn-bf16-d256-lse-log2-5252692ac9e09a30",
+        (256, "ln"): "attn-bf16-d256-lse-ln-edb96dfd25793baa",
     }
     assert pins == spec.LSE_FINGERPRINTS
     for (D, base), fp in pins.items():
@@ -2386,15 +2476,15 @@ def test_sink_fingerprints_are_pinned(op):
     pins = {
         64: "attn-bf16-d64-sink-a239bf124352c39c",
         128: "attn-bf16-d128-sink-08ebe33f73cbe897",
-        256: "attn-bf16-d256-sink-97a726a039ac102d",
+        256: "attn-bf16-d256-sink-660853bf2713e288",
     }
     lse_pins = {
         (64, "log2"): "attn-bf16-d64-sink-lse-log2-ce5540cea8c9060a",
         (64, "ln"): "attn-bf16-d64-sink-lse-ln-411e595f84dacdf6",
         (128, "log2"): "attn-bf16-d128-sink-lse-log2-d06a4faff7897362",
         (128, "ln"): "attn-bf16-d128-sink-lse-ln-911ada9a2df50aef",
-        (256, "log2"): "attn-bf16-d256-sink-lse-log2-fcdaa847d25ab16a",
-        (256, "ln"): "attn-bf16-d256-sink-lse-ln-8bd8ede7bafb8ca0",
+        (256, "log2"): "attn-bf16-d256-sink-lse-log2-b87e34d33733ccdc",
+        (256, "ln"): "attn-bf16-d256-sink-lse-ln-bcda2ec2ebba29b6",
     }
     assert pins == spec.SINK_FINGERPRINTS and lse_pins == spec.SINK_LSE_FINGERPRINTS
     c = dict(causal=True)
@@ -4731,21 +4821,21 @@ def test_noncausal_member_fingerprints_are_pinned(op):
         (64, "ln"): "attn-bf16-d64-nc-lse-ln-f1552997d639d2ce",
         (128, "log2"): "attn-bf16-d128-nc-lse-log2-66ad5536ca59cb76",
         (128, "ln"): "attn-bf16-d128-nc-lse-ln-8953d00478ded858",
-        (256, "log2"): "attn-bf16-d256-nc-lse-log2-9bfafd1d8cbeb36d",
-        (256, "ln"): "attn-bf16-d256-nc-lse-ln-67f2e98028fae0ef",
+        (256, "log2"): "attn-bf16-d256-nc-lse-log2-8ac959f141bdeaf7",
+        (256, "ln"): "attn-bf16-d256-nc-lse-ln-79fcd3b6b6b67f97",
     }
     nc_sink = {
         64: "attn-bf16-d64-nc-sink-e2b883b827085097",
         128: "attn-bf16-d128-nc-sink-f380a0e936c103f3",
-        256: "attn-bf16-d256-nc-sink-f0a0bf2c7f86e1b7",
+        256: "attn-bf16-d256-nc-sink-4b8b1d323724fa7b",
     }
     nc_sink_lse = {
         (64, "log2"): "attn-bf16-d64-nc-sink-lse-log2-e973b28b732c6827",
         (64, "ln"): "attn-bf16-d64-nc-sink-lse-ln-2a3b2f4f2e221fe6",
         (128, "log2"): "attn-bf16-d128-nc-sink-lse-log2-760246bf1153b0c1",
         (128, "ln"): "attn-bf16-d128-nc-sink-lse-ln-43249ae085aa93a0",
-        (256, "log2"): "attn-bf16-d256-nc-sink-lse-log2-edc47c7137f23613",
-        (256, "ln"): "attn-bf16-d256-nc-sink-lse-ln-5e999137d1b8c7e3",
+        (256, "log2"): "attn-bf16-d256-nc-sink-lse-log2-390d180da457dcb4",
+        (256, "ln"): "attn-bf16-d256-nc-sink-lse-ln-deb3bad4a3e9ab1c",
     }
     assert nc == spec.NC_FINGERPRINTS and nc_lse == spec.NC_LSE_FINGERPRINTS
     assert nc_sink == spec.NC_SINK_FINGERPRINTS
