@@ -1087,9 +1087,7 @@ class FP4PrefillMQALogitsKernel:
             sample_scalar = smem.allocate_tensor(
                 cutlass.Int32, cute.make_layout(8), byte_alignment=16
             )
-        # Each sampled key has a unique slot in every staged query block;
-        # math reads it after the KV/UMMA acquire, and the whole Q tile owns
-        # the array until all math consumers release Q. No ring reuse race.
+        # Each staged Q tile owns its sample slots until all math consumers release it.
         if cutlass.const_expr(self.num_heads in (4, 32) or self.dsv4_positions):
             sample_positions = smem.allocate_tensor(
                 cutlass.Int32,

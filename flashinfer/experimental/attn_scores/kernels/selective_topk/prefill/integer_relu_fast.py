@@ -9,14 +9,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""ALU-pipe ReLU helpers for bounded dot products and either-sign NaNs.
+"""ALU-pipe ReLU for D128 E4M3FN or MXFP4 dot products.
 
-``integer_relu`` is a single NaN-propagating FMNMX: it takes the ALU pipe
-while the remaining heads use the FMA pipe (x + |x|), so the two ReLU forms
-balance the epilogue across both pipes.
-The caller must preserve its existing safe-path contract: E4M3FN D128, or
-MXFP4 D128 with every E8M0 scale byte <=159. The latter bounds the raw dot
-by 128*36*2**64, so the doubled-value ReLU trick cannot overflow either.
+FMNMX propagates NaNs. The complementary FMA path computes x + |x|.
+MXFP4 scale bytes must be at most 159 to keep the doubled dot product finite.
 """
 
 from ..packed import add_packed_f32x2 as indexer_add_packed_f32x2

@@ -468,9 +468,7 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
         q_cons_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Consumer, self.num_q_stages
         )
-        # UMMA warps observe Q pipeline (wait only, no release)
-        # to ensure Q is in SMEM before GEMM. Critical for UMMA warp 1
-        # since TMA warp 1 only loads KV1 (not Q).
+        # Both UMMA warps wait for Q in SMEM. TMA warp 1 loads only KV.
         q_cons_state_umma_0 = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Consumer, self.num_q_stages
         )
@@ -530,9 +528,7 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
             defer_sync=True,
         )
 
-        # Both UMMA warps must finish reading SFB before warp 0 overwrites it.
-        # Each warp commits its final MMA to this single-stage mbarrier; warp 0
-        # waits for both commits. A named barrier orders issue, not MMA completion.
+        # Wait for both MMA commits before warp 0 reuses SFB. A named barrier only orders issue.
         sfb_war_pipeline = pipeline.PipelineUmmaAsync.create(
             barrier_storage=storage.sfb_war_mbar.data_ptr(),
             num_stages=1,
@@ -571,9 +567,7 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
         tmem_alloc_barrier = pipeline.NamedBarrier(
             barrier_id=1, num_threads=tmem_alloc_num_threads
         )
-        # Warp 0 copies Q scales into shared SFB TMEM; warp 1 reads that region.
-        # Synchronize both UMMA warps after the copy: the Q pipeline orders TMA-to-SMEM,
-        # not cross-warp TMEM visibility.
+        # Order warp 0's TMEM scale copy before warp 1 reads SFB. The Q pipeline covers SMEM.
         _sfb_sync_barrier = pipeline.NamedBarrier(
             barrier_id=2, num_threads=32 * self.num_groups
         )
@@ -1017,9 +1011,7 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
                             )
                             tCtSFB_s2t = thr_copy_s2t_sfb.partition_D(tCtSFB_compact)
                             cute.copy(tiled_copy_s2t_sfb, tCsSFB_s2t, tCtSFB_s2t)
-                        # Make both SFB writes visible before warp 1 reads the second
-                        # query pair. The fence orders async s2t; the barrier
-                        # establishes visibility across the UMMA warps.
+                        # Fence both S2T writes, then synchronize the UMMA warps before warp 1 reads SFB.
                         tmem_thread_fence(before=True)
                         subset_barrier(
                             barrier_id=2, number_of_threads=32 * self.num_groups

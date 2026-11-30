@@ -59,6 +59,7 @@ class ThrowawayTopK:
         candidate_k_block_ids=None,
         candidate_valid_lens=None,
         _candidate_error=None,
+        _kv_base_pointers=None,
         deterministic=False,
         sort=False,
     ):
@@ -94,7 +95,9 @@ class ThrowawayTopK:
             or k.shape[1] != width
         ):
             raise ValueError("requires H4/H32/H64 prefill, D128 inputs")
-        max_keys = 1048576 + (q.shape[0] if candidate_k_block_ids is not None else 0)
+        max_keys = 1048576
+        if candidate_k_block_ids is not None:
+            max_keys += (_filter_config or {}).get("candidate_chunk_size", q.shape[0])
         if q.shape[0] == 0 or not 0 < k.shape[0] <= max_keys:
             raise ValueError(f"requires nonempty Q and 1..{max_keys} K entries")
         if weights.shape != q.shape[:2] or weights.dtype not in (
@@ -261,6 +264,7 @@ class ThrowawayTopK:
             candidate_k_block_ids=candidate_k_block_ids,
             candidate_valid_lens=candidate_valid_lens,
             _candidate_error=_candidate_error,
+            _kv_base_pointers=_kv_base_pointers,
             deterministic=deterministic,
             sort=sort,
         )

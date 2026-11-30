@@ -283,8 +283,7 @@ class FP8PrefillMQALogitsKernel:
         self.num_epi_subtiles = num_epi_subtiles
         self.epi_dtype = epi_dtype
         self.weight_dtype = weight_dtype
-        # Native head math caches packed weight pairs for H32 like the H64 path: one conversion per
-        # query instead of one per KV tile. FP16 pairs carry the fixed FP8 x512 rebalance.
+        # Cache native H32 weight pairs per query, with the 512x FP16 rescale.
         self.packed_native_weights = self.native_lowp
         self.weight_bytes = 2 if weight_dtype == cutlass.BFloat16 else 4
         # The optional ReLU identity (x+abs(x))/2 can overflow for x >= 2**127.

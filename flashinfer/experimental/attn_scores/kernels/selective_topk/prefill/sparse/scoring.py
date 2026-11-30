@@ -363,6 +363,7 @@ class SparseScore:
         stream: cuda.CUstream,
         bounds=None,
         enabled: cutlass.Int32 = 1,
+        kv_base_pointers=None,
     ):
         self.kernel(
             q,
@@ -381,6 +382,7 @@ class SparseScore:
             error,
             bounds,
             enabled,
+            kv_base_pointers,
         ).launch(
             grid=(self.sms, 1, 1),
             block=(self.threads, 1, 1),
@@ -409,6 +411,7 @@ class SparseScore:
         error,
         bounds,
         enabled,
+        pointers,
     ):
         tid = cute.arch.thread_idx()[0]
         lane = cute.arch.lane_idx()
@@ -891,6 +894,12 @@ class SparseScore:
                             qi = 0
                             qp = qp ^ 1
         elif warp < self.math_warps + 3 + self.groups:
+            key_base = cutlass.Uint64(k.iterator.toint())
+            scale_base = cutlass.Uint64(ks.iterator.toint())
+            if cutlass.const_expr(pointers is not None):
+                if pointers[0] != 0:
+                    key_base = cutlass.Uint64(pointers[0])
+                    scale_base = cutlass.Uint64(pointers[1])
             ki = cutlass.Int32(0)
             kp = cutlass.Int32(0)
             cw = warp - self.math_warps - 3
@@ -924,7 +933,7 @@ class SparseScore:
                                     + ki * self.s_stride
                                     + (cw * 16 + lane // 2) * 32
                                     + (lane % 2) * 16,
-                                    cutlass.Uint64(ks.iterator.toint())
+                                    scale_base
                                     + cutlass.Uint64(key) * 4
                                     + (lane % 2) * 16,
                                 ),
@@ -942,7 +951,7 @@ class SparseScore:
                                         kaddr
                                         + ki * self.k_stride
                                         + ((cw * 16 + bo) * 32 + sw) * 16,
-                                        cutlass.Uint64(k.iterator.toint())
+                                        key_base
                                         + cutlass.Uint64(key) * 64
                                         + chunk * 16,
                                     )

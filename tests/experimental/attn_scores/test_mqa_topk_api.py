@@ -295,10 +295,13 @@ def test_context_capacity_rejected_before_cuda(benchmark, monkeypatch, capacity)
     or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
     reason="requires SM100/SM103 and CuTe DSL",
 )
-def test_fixed_context_capacity_keeps_live_oracle_bounds(benchmark):
+@pytest.mark.parametrize("batch_size,encoding", [(1, "fp8"), (2, "fp8"), (4, "mxfp4")])
+def test_fixed_context_capacity_keeps_live_oracle_bounds(
+    benchmark, batch_size, encoding
+):
     args = SimpleNamespace(
-        q=64,
-        batch_size=1,
+        q=64 // batch_size,
+        batch_size=batch_size,
         compression_ratio=4,
         max_context_length=65536,
         backend="cutedsl",
@@ -306,7 +309,7 @@ def test_fixed_context_capacity_keeps_live_oracle_bounds(benchmark):
         head_dim=128,
         page_size=128,
         top_k=512,
-        qkv_dtype="fp8",
+        qkv_dtype=encoding,
         logits_dtype="float32",
         input_distribution="model",
         model_profile="DS-V4-Flash",
@@ -326,7 +329,10 @@ def test_fixed_context_capacity_keeps_live_oracle_bounds(benchmark):
     assert result["max_context_length"] == 65536
     assert result["physical_capacity"] == 16384
     assert result["capacity_pages_per_request"] == 128
-    assert result["full_config"]["logical_score_width"] == 16384
+    assert result["total_q"] == 64
+    assert result["full_config"]["logical_score_width"] == (
+        16384 if encoding == "fp8" else 1024
+    )
     assert result["correctness"]["rows"] == 64
     assert result["correctness"]["exact_error"] == 0
     assert result["correctness"]["max_topk_value_error_before"]["selective"] < 1e-4
@@ -437,7 +443,7 @@ def test_continuous_public_dispatch_and_signatures(monkeypatch):
         def run(self, *args, **kw):
             return args, kw
 
-    monkeypatch.setattr(attn_scores, "_continuous_plan_type", lambda backend: Plan)
+    monkeypatch.setattr(attn_scores, "_continuous_plan_factory", lambda backend: Plan)
     public = flashinfer.FP8MQATopKWrapper
     assert public is flashinfer.attn_scores.FP8MQATopKWrapper
     assert (
@@ -525,7 +531,7 @@ def test_candidate_public_dispatch(
             seen["run"] = kwargs
             return output
 
-    monkeypatch.setattr(attn_scores, "_continuous_plan_type", lambda backend: Plan)
+    monkeypatch.setattr(attn_scores, "_continuous_plan_factory", lambda backend: Plan)
     op = flashinfer.FP8MQATopKWrapper(
         max_context_length=32768,
         max_chunk_size=8,
@@ -605,8 +611,10 @@ def test_benchmark_cli_smoke(tmp_path):
         [
             sys.executable,
             str(script),
-            "--q",
+            "--total-q",
             "64",
+            "--batch-size",
+            "2",
             "--kv",
             "4096",
             "--num-heads",
@@ -634,6 +642,11 @@ def test_benchmark_cli_smoke(tmp_path):
     )
     assert run.returncode == 0, run.stdout + run.stderr
     data = json.loads(output.read_text())
+    assert (
+        data["rows"][0]["bs"],
+        data["rows"][0]["q"],
+        data["rows"][0]["total_q"],
+    ) == (2, 32, 64)
     assert data["status"] == "complete" and "PASS H64" in run.stdout
     assert data["rows"][0]["deterministic"] is True and data["rows"][0]["sort"] is True
     assert len(data["rows"]) == 1 and data["rows"][0]["correctness"]["exact_error"] == 0

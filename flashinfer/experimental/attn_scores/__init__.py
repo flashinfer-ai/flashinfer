@@ -15,7 +15,7 @@ import threading
 
 
 @functools.cache
-def _continuous_plan_type(backend):
+def _continuous_plan_factory(backend):
     outcome = []
 
     def load():
@@ -23,9 +23,18 @@ def _continuous_plan_type(backend):
             # Load capture helpers without retaining caller tensors.
             from . import _capture_status  # noqa: F401
 
-            from .selective_prefill import _CapacitySelectiveTopKPlan as Plan
+            from .selective_prefill import _CapacitySelectiveTopKPlan
+            from .batched_prefill import _BatchedSelectiveTopKPlan
 
-            outcome.append(Plan)
+            def make_plan(**options):
+                cls = (
+                    _BatchedSelectiveTopKPlan
+                    if options["max_batch_size"] != 1
+                    else _CapacitySelectiveTopKPlan
+                )
+                return cls(**options)
+
+            outcome.append(make_plan)
         except BaseException as error:
             outcome.append(error)
 

@@ -95,5 +95,5 @@ class SparseSelectivePrefillMetadata(SelectivePrefillMetadata):
                 else cutlass.Int32(0)
             )
 
-        if block == 0 and lane == 0:
-            error[0] = error[0] | (bad * 16)
+        if block == 0 and lane == 0 and bad != 0:
+            cute.arch.atomic_or(error.iterator.llvm_ptr, cutlass.Int32(16), sem="relaxed", scope="gpu")

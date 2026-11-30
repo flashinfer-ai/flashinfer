@@ -21,6 +21,7 @@ pause after each block. KV lengths count original tokens, including Q.
 Examples::
 
     python benchmarks/bench_fp8_mqa_selective_logits.py --q 8192 --kv 8192 --num-heads 64 --top-k 512 --compression-ratio 4
+    python benchmarks/bench_fp8_mqa_selective_logits.py --total-q 8192 --batch-size 4 --kv 32768 --num-heads 64 --top-k 2048
     python benchmarks/bench_fp8_mqa_selective_logits.py --summarize results/*.json
 
 Use --output to save raw JSON. The summary runs without PyTorch or CUDA.
@@ -749,9 +750,7 @@ class _DenseGVR:
         from flashinfer import top_k_varlen
         from flashinfer.topk_varlen.kernels.gvr2_topk_host import workspace_bytes
 
-        if len(keys) != 1:
-            raise ValueError("dense fallback supports one request")
-        rows, width = q.shape[0], keys[0].shape[0]
+        rows, width = q.shape[0], max(key.shape[0] for key in keys)
         self.output = torch.empty((rows, top_k), device=q.device, dtype=torch.int32)
         self.scores = torch.empty((rows, max(width, top_k, 8192)), device=q.device)
         self.scorer_chunks = []
@@ -764,17 +763,20 @@ class _DenseGVR:
             ).view(torch.int32)
         }
         query = q.float()
-        key = keys[0].float()
-        self.workspace_owners = (ends, workspace, query, key)
+        key_views = [key.float() for key in keys]
+        self.workspace_owners = (ends, workspace, query, key_views)
         self.step = lambda: None
 
         def layer():
             scores = self.scores[:, :width]
             scores.zero_()
-            for head in range(query.shape[1]):
-                dots = query[:, head, :] @ key.T
-                scores.add_(dots.relu() * weights[:, head, None])
-            scores.mul_(scales[0][None, :])
+            for i, (key, scale) in enumerate(zip(key_views, scales, strict=True)):
+                first, stop = groups.q_prefix[i : i + 2]
+                local = scores[first:stop, : key.shape[0]]
+                for head in range(query.shape[1]):
+                    dots = query[first:stop, head, :] @ key.T
+                    local.add_(dots.relu() * weights[first:stop, head, None])
+                local.mul_(scale[None, :])
             top_k_varlen(
                 self.scores[:, :width],
                 ends,
@@ -1207,6 +1209,7 @@ def run_row(kv_len: int, args) -> dict:
         max_context_length=max_context,
         max_chunk_size=q.shape[0],
         max_batch_size=args.batch_size,
+        max_query_rows_per_request=args.q,
         device=q.device,
         num_keys=dense_keys.shape[0],
         qkv_dtype=encoding,
@@ -1350,6 +1353,7 @@ def run_row(kv_len: int, args) -> dict:
         "weights_dtype": getattr(args, "weights_dtype", "float32"),
         "logits_dtype": logits_name,
         "q": args.q,
+        "total_q": total_rows,
         "kv": kv_len,
         "physical_kv": physical_length,
         "max_context_length": max_context,
@@ -1373,7 +1377,9 @@ def run_row(kv_len: int, args) -> dict:
             "config_scope": "PyTorch FP32 dense fallback"
             if fp4 or mxfp8
             else "public FP8 paged scorer",
-            "logical_score_width": physical_capacity,
+            "logical_score_width": physical_length
+            if fp4 or mxfp8
+            else physical_capacity,
             "scorer_max_seq_len": full.scorer_width,
             "query_materialization": "head padding when required"
             if not (fp4 or mxfp8)
@@ -1443,7 +1449,9 @@ def run_row(kv_len: int, args) -> dict:
                 else "one layer graph replay; separate per-step setup graph pair"
             ),
             "selective_inputs": "Q/weights/indptr staging outside timing; "
-            "continuous K/scales bound directly",
+            "continuous K/scales bound directly"
+            if args.batch_size == 1
+            else "packed input staging outside timing; request-local copies inside layer timing",
             "layer_work": "full logits+GVR2; selective run including resets, "
             "publication, selection, repair and output",
             "step_work": "per-step setup: full row/group metadata and request IDs, "
@@ -1477,7 +1485,11 @@ def main() -> None:
         metavar="JSON",
         help="Validate existing result JSON and print Markdown without Torch/CUDA.",
     )
-    parser.add_argument("--q", type=int, default=4096)
+    query = parser.add_mutually_exclusive_group()
+    query.add_argument("--q", type=int, default=4096, help="Query rows per request.")
+    query.add_argument(
+        "--total-q", type=int, help="Split this total equally across requests."
+    )
     parser.add_argument(
         "--math-mode",
         choices=("relu_strict", "relu_fast", "native_bf16", "native_fp16"),
@@ -1579,10 +1591,14 @@ def main() -> None:
     args.compression_ratio = _compression_ratio(
         args.model_config, args.compression_ratio
     )
+    if args.total_q is not None:
+        if args.batch_size <= 0 or args.total_q % args.batch_size:
+            parser.error("--total-q must be divisible by a positive --batch-size")
+        args.q = args.total_q // args.batch_size
     if args.q <= 0 or args.batch_size <= 0 or args.warmups < 0:
         raise ValueError("q and batch-size must be positive; warmups nonnegative")
-    if args.batch_size != 1 or args.num_heads not in (4, 32, 64):
-        raise ValueError("selective prefill requires batch size 1 and H4/H32/H64")
+    if args.num_heads not in (4, 32, 64):
+        raise ValueError("selective prefill requires H4/H32/H64")
     if args.full_query_tile is not None and args.full_query_tile <= 0:
         raise ValueError("full-query-tile must be positive")
     if not args.kv or any(length < args.q for length in args.kv):

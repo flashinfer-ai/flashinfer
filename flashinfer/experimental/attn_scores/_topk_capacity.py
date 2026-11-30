@@ -58,12 +58,9 @@ def _drain_deferred_metadata_modules():
 
 
 def _bind_metadata_module_lifetime(compiled):
-    """Retire private metadata libraries with their callable owner.
+    """Defer JIT module unloading to an eager boundary.
 
-    CuTe 4.7 can leave the JIT module in a reference cycle after its compiled
-    callable is gone. Letting cyclic GC unload that library during an unrelated
-    caller capture invalidates the capture. The finalizer owns only the module,
-    not the callable or plan, and queues it for a later eager boundary.
+    A finalizer may run during CUDA graph capture on another thread.
     """
     module = getattr(compiled, "jit_module", None)
     if module is not None:
@@ -130,6 +127,7 @@ class _CapacityStepInputs:
         qkv_dtype,
         weights_dtype,
         refresh_type,
+        max_query_rows=None,
     ):
         from ._topk_runtime import _require_cute
 
@@ -196,6 +194,7 @@ class _CapacityStepInputs:
             capacity.max_batch_size,
             capacity.compression_ratio,
             num_keys,
+            max_query_rows=max_query_rows,
         )
         self._compiled = None
         self._next_n = 0

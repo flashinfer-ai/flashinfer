@@ -5,11 +5,15 @@ It uses `backend="cutedsl"`, the only supported backend.
 
 Selective prefill accepts
 H4/H32/H64, D128, TopK 512/1024/2048, compression ratio 1, 2 or 4, and FP8,
-MXFP8 or MXFP4 inputs. Full-domain prefill supports a single request and at
-most 1,048,576 keys after pooling; decode is unsupported. Candidate consumption
+MXFP8 or MXFP4 inputs. Full-domain prefill supports packed requests with up to
+1,048,576 keys per request after pooling. Each request may contribute any number
+of Q rows within its capacity, including zero or one. There is no dedicated
+decode backend. Candidate consumption
 allows 1,048,576 + max_chunk_size keys in the source pool. Q capacity must be a
 multiple of 64, 8 or 4 for H4, H32 or H64 respectively. Output indices are
-request-local and followed by -1 padding. By default, both their order and
+request-local and followed by -1 padding. Pack Q and KV by request and pass
+original-token prefix arrays of length `B + 1`. Round down the physical KV
+length separately for each request before concatenating the keys and scales. By default, both their order and
 the choice among keys tied at the cutoff score are unspecified.
 
 `deterministic=True` breaks cutoff ties toward smaller logical token
@@ -31,9 +35,19 @@ MXFP4, and `relu_strict` for MXFP8. Candidate publication and consumption
 default to `relu_strict` and reject explicit `relu_fast`. MXFP8 also rejects
 `relu_fast`.
 
+Fast mode requires finite weights, either zero or at least `2**-125` in
+magnitude. MXFP4 scale bytes must be at most 159. The plan checks these
+bounds on every replay.
+
+Native modes accumulate QK in FP32, round the ReLU result and weights to
+the native dtype, and combine four native FMA chains as `(c0+c2)+(c1+c3)`.
+For FP8 inputs, `native_fp16` divides QK by 512 and multiplies weights by
+512 to avoid overflowing FP16. FP8 applies the FP32 K scale after the head
+sum. MXFP4 applies block scales inside the dot product.
+
 `model_config` may select a named model policy. Its shape must match the
-wrapper configuration. Qwen's fixed-weight and unit-scale numerical contract
-applies only when `model_config="Qwen3.8-Flash-Next"` is explicitly supplied.
+wrapper configuration. Explicit `model_config="Qwen3.8-Flash-Next"` requires weights of
+`1/sqrt(128)` rounded to the planned weight dtype and unit K scales for FP8.
 Other inputs with the same shape retain the general numerical contract.
 
 > [!NOTE]
@@ -82,7 +96,7 @@ Kimi-K3.1-Pro full-domain indexing supports the same nine combinations.
 Candidate blocks are contiguous CUDA int32 `[Q, 2048]`, with eight keys per
 block. Each row's live prefix contains `min(ceil(visible_keys / 8), 2048)`
 sorted, unique block IDs, including the latest visible block; the remaining
-entries are INT32_MAX. IDs address the supplied K pool. Consumers require
+entries are INT32_MAX. IDs address the owning request’s physical K rows. Consumers require
 these device-value conditions from the caller; publishers produce this format.
 K1 checks range, order, uniqueness, the latest block and padding before
 reading candidate KV on every run, including graph replay. Invalid active rows
@@ -103,9 +117,9 @@ positions in the candidate table.
 
 Calling `FP8MQATopKWrapper` is explicit opt-in and emits `ExperimentalWarning`.
 It is not chosen by automatic routing; this API accepts `backend="cutedsl"`,
-not `backend="auto"`. It supports batch-1 prefill on SM100/SM103, H4/H32/H64,
+not `backend="auto"`. It supports packed prefill on SM100/SM103, H4/H32/H64,
 D128, TopK 512/1024/2048, and compression ratios 1, 2 or 4. The full-domain
-capacity limit is 1,048,576 keys after pooling; candidate consumption allows
+capacity limit is 1,048,576 keys per request after pooling; candidate consumption allows
 an additional `max_chunk_size` keys in the source pool. A table produced by this
 wrapper is limited to the publisher capacity. A consumer can also use an externally
 supplied table over a larger source pool.
@@ -124,6 +138,50 @@ Pools on the same wrapper share workspace. Serialize their calls. A captured
 `num_query_rows`. The live prefix can change within that extent. Keys tied at the
 TopK boundary may yield different indices with the same selected score multiset.
 
+Batched plans bind K and its scales directly for the first request. Later requests
+gather their live K rows using the device prefixes. Depending on the shape and
+precision, the plan uses one to eight streams, each with its own reusable scoring
+workspace. Native BF16 candidate consumers can read a request directly from the
+packed K pool when both boundaries align to eight keys. Other requests gather
+into their stream’s workspace. The calling stream waits for all outputs.
+Set `max_query_rows_per_request` to bound the Q rows per workspace. Its default
+is the total `max_chunk_size`. Exceeding the per-request bound sets error bit 4.
+
+### Packed prefill limits
+
+- Pass original-token KV prefixes. At ratio 4, requests of lengths 2387 and 67
+  occupy 596 and 16 physical rows. Pack their keys and scales back to back
+  with offsets `[0, 596, 612]`. `physical_kv_indptr` exposes these device
+  offsets after planning and updates on replay. Read `[:B + 1]` for the current
+  step. The remaining entries up to `max_batch_size + 1` repeat the final offset.
+- Performance measurements cover batch sizes through 16. Correctness tests
+  also cover 17. Capacity, int32 prefixes and
+  available device memory constrain larger batches. Empty requests are legal.
+  Size each worker for the longest request that can occur in a step. Omitting
+  this bound permits a single request to own the whole chunk.
+- The plan owns shared packed inputs, outputs and metadata. Add one local
+  scoring workspace per worker, including Q, staged K and scales, candidate
+  and recovery storage. Its size depends on per-request Q and physical K
+  capacities. `max_workers` (1–8, default 8) limits concurrent workspaces;
+  use 1 to serialize requests. Read `num_workers` for the actual count.
+  A captured graph launches the prepared request slots on every replay.
+  Group requests by batch size and capture a smaller plan for each bucket
+  if most steps use only a few slots.
+- Long-context ordinary and publisher benchmarks set `math_mode="relu_strict"`,
+  FP32 weights and logits, and `max_query_rows_per_request` to the actual Q
+  rows per request. Candidate consumer benchmarks use native BF16. With both
+  options omitted, ordinary FP8/MXFP4 uses `relu_fast` and the whole chunk
+  as its per-request Q capacity. That route uses one worker.
+- To budget device memory, load the input pools first. On an otherwise idle
+  device, record `torch.cuda.memory_allocated()` before constructing the wrapper
+  and again after preparing its pools. The difference measures retained PyTorch
+  allocations for that plan. Measure graph capture separately if serving uses
+  graphs. Allocator reservation and peak usage are separate counters.
+- Invalid prefixes or capacities (error bits 1, 2 or 4) invalidate the batch.
+  A fast-mode or Qwen numerical violation (repair bit 16) invalidates the
+  request. An invalid candidate list (repair bit 32) invalidates its query row.
+  Invalid token outputs contain -1.
+
 A candidate consumer reserves 8 KiB per query row for the stable int32
 candidate table, including when a full aligned caller table is used directly.
 Its two largest additional buffers are:
@@ -140,7 +198,8 @@ These figures exclude samples, outputs, other scratch and allocator overhead.
 ## Publication workspace and bounds
 
 The raw publisher limits its output to 65,535 query rows. The wrapper additionally
-requires an H32 query capacity divisible by eight, so its maximum is 65,528.
+requires an H32 query capacity divisible by eight, so the maximum aligned
+request workspace holds 65,528 rows.
 Live query counts may be smaller than that prepared capacity.
 Block scores occupy `Q * ceil(N / 256) * 32 * sizeof(effective_logits_dtype)` bytes
 (the key dimension is padded to 256)

@@ -21,6 +21,10 @@ from ._topk_capacity import (
 class _SelectiveStepInputs(_CapacityStepInputs):
     """Stage MXFP4 scales with the same cross-alias checks as Q and weights."""
 
+    @property
+    def num_workers(self):
+        return 1
+
     def input_buffers(self):
         result = super().input_buffers()
         if getattr(self, "q_scale", None) is not None:
@@ -45,12 +49,16 @@ class _CapacitySelectiveTopKPlan:
     all four scoring stages on graph replay.
     """
 
+    _supports_packed = False
+    _packed_kv_addresses = None
+
     def __init__(
         self,
         *,
         max_context_length,
         max_chunk_size,
         max_batch_size,
+        max_query_rows_per_request=None,
         num_keys=None,
         device=None,
         num_heads=8,
@@ -64,6 +72,8 @@ class _CapacitySelectiveTopKPlan:
         model_config=None,
         publish_candidate_blocks=False,
         candidate_capacity=0,
+        _candidate_chunk_size=None,
+        max_workers=8,
         deterministic=False,
         sort=False,
     ):
@@ -71,16 +81,14 @@ class _CapacitySelectiveTopKPlan:
             raise TypeError("sort must be bool")
         if type(deterministic) is not bool:
             raise TypeError("deterministic must be bool")
+        if type(max_workers) is not int or not 1 <= max_workers <= 8:
+            raise ValueError("max_workers must be an integer in [1, 8]")
         self._deterministic = deterministic
         self._sort = sort
         if type(publish_candidate_blocks) is not bool:
             raise TypeError("publish_candidate_blocks must be bool")
         if num_heads not in (4, 32, 64) or head_dim != 128:
             raise ValueError("backend='cutedsl' supports H4/H32/H64 and head_dim=128")
-        if max_batch_size != 1:
-            raise ValueError(
-                "backend='cutedsl' supports single-request prefill only; decode is unsupported"
-            )
         if qkv_dtype not in ("fp8", "mxfp4", "mxfp8"):
             raise ValueError("cutedsl qkv_dtype must be 'fp8', 'mxfp4' or 'mxfp8'")
         if logits_dtype not in (torch.float16, torch.bfloat16, torch.float32):
@@ -113,7 +121,19 @@ class _CapacitySelectiveTopKPlan:
             max_chunk_size,
             max_batch_size,
         )
-        if publish_candidate_blocks and max_chunk_size > 65535:
+        if max_batch_size > 1 and not self._supports_packed:
+            raise ValueError("multiple requests require a packed prefill plan")
+        if max_query_rows_per_request is None:
+            max_query_rows_per_request = max_chunk_size
+        if (
+            type(max_query_rows_per_request) is not int
+            or not 0 < max_query_rows_per_request <= max_chunk_size
+        ):
+            raise ValueError("max_query_rows_per_request must fit max_chunk_size")
+        publisher_rows = (
+            max_chunk_size if max_batch_size == 1 else max_query_rows_per_request
+        )
+        if publish_candidate_blocks and (publisher_rows + 7) // 8 * 8 > 65535:
             raise ValueError("candidate publication supports at most 65535 query rows")
         if type(candidate_capacity) is not int:
             raise TypeError("candidate_capacity must be an int")
@@ -121,7 +141,12 @@ class _CapacitySelectiveTopKPlan:
             raise ValueError("candidate_capacity must be 0 or 2048")
         self._candidate_capacity = candidate_capacity
         # Consumer pools include both history and the current query chunk.
-        key_limit = _MAX_POOLED_KEYS + (max_chunk_size if candidate_capacity else 0)
+        self._candidate_chunk_size = (
+            max_chunk_size if _candidate_chunk_size is None else _candidate_chunk_size
+        )
+        key_limit = _MAX_POOLED_KEYS + (
+            self._candidate_chunk_size if candidate_capacity else 0
+        )
         physical = capacity.max_context_length // compression_ratio
         if physical > key_limit:
             raise ValueError(
@@ -175,9 +200,10 @@ class _CapacitySelectiveTopKPlan:
 
         _validate_topk_device(torch.device(device))
         if num_keys is None:
-            num_keys = physical
-        if type(num_keys) is not int or not 0 < num_keys <= key_limit:
-            raise ValueError(f"cutedsl num_keys must be in 1..{key_limit}")
+            num_keys = physical * max_batch_size
+        pool_limit = min(2**31 - 1, key_limit * max_batch_size)
+        if type(num_keys) is not int or not 0 < num_keys <= pool_limit:
+            raise ValueError(f"cutedsl num_keys must be in 1..{pool_limit}")
         if qkv_dtype in ("mxfp4", "mxfp8") and num_keys % 256:
             raise ValueError(
                 "Block-scaled K storage must have a multiple of 256 rows; plan describes the live extent"
@@ -198,6 +224,7 @@ class _CapacitySelectiveTopKPlan:
             qkv_dtype=qkv_dtype,
             weights_dtype=weights_dtype,
             refresh_type=SelectiveContinuousCapacityRefreshKernel,
+            max_query_rows=max_query_rows_per_request,
         )
         self._engines = {}
         self._scale_owners = {}
@@ -245,6 +272,10 @@ class _CapacitySelectiveTopKPlan:
 
     def _refresh_schedules(self):
         pass
+
+    @property
+    def num_workers(self):
+        return 1
 
     def input_buffers(self):
         return self._state.input_buffers()
@@ -329,7 +360,7 @@ class _CapacitySelectiveTopKPlan:
             self._layout(scale),
         )
 
-    def prepare_pool(self, keys, *, k_scale=None):
+    def prepare_pool(self, keys, *, k_scale=None, _bindings=()):
         """Warm each K/scale binding; CUDA graphs belong to the caller."""
         _drain_deferred_metadata_modules()
         scale = self._k_scale if k_scale is None else k_scale
@@ -392,6 +423,7 @@ class _CapacitySelectiveTopKPlan:
                         ),
                         # Validate live rows/scales on replay; capacity padding is inactive.
                         _validate_numerics=False,
+                        _kv_base_pointers=self._packed_kv_addresses,
                         _filter_config=(
                             dict(
                                 publish_blocks=True,
@@ -399,7 +431,9 @@ class _CapacitySelectiveTopKPlan:
                                 shared_kv_queries=False,
                             )
                             if self._publish_candidate_blocks
-                            else None
+                            else dict(
+                                candidate_chunk_size=self._candidate_chunk_size,
+                            )
                         ),
                     )
                     if self._candidate_capacity:
@@ -413,7 +447,7 @@ class _CapacitySelectiveTopKPlan:
                     self._template_engine = engine
                     self._template_keys, self._template_scales = keys, self._k_scale
                 else:
-                    engine = self._bind_engine(keys, self._k_scale)
+                    engine = self._bind_engine(keys, self._k_scale, _bindings)
                 self._engines[key] = self._engine = engine
                 self._prepare_layer_inputs(keys, warmup=True)
                 self._engine.run()
@@ -430,34 +464,50 @@ class _CapacitySelectiveTopKPlan:
             self._pool_bindings[key] = (keys, ())
             self._cache_protected_ranges()
 
-    def _bind_engine(self, keys, scales):
+    def _bind_engine(self, keys, scales, bindings=()):
         """Rebind K/scale views while sharing the four-stage scratch workspace."""
         import copy
         from dataclasses import replace
         from cutlass import testing
 
-        def rebind(arg, source, target):
-            if arg.data_ptr() != source.data_ptr():
-                # K2 may consume scale storage prepared by K1 in the shared
-                # workspace. That argument is deliberately not rebound.
+        from ._topk_runtime import _byte_range
+
+        regions = [
+            (*_byte_range(src), dst)
+            for src, dst in (
+                *bindings,
+                (self._template_keys, keys),
+                (self._template_scales, scales),
+            )
+        ]
+
+        def rebind(arg):
+            if not isinstance(arg, torch.Tensor):
                 return arg
-            view = target.view(arg.dtype)
-            return view.as_strided(arg.shape, arg.stride(), view.storage_offset())
+            if not arg.numel():
+                return arg
+            begin, end = _byte_range(arg)
+            for lo, hi, target in regions:
+                if lo < end and begin < hi:
+                    if not lo <= begin < end <= hi:
+                        raise ValueError("stage argument spans multiple pool bindings")
+                    offset, remainder = divmod(begin - lo, arg.element_size())
+                    if remainder:
+                        raise ValueError("misaligned stage argument in pool binding")
+                    view = target.view(arg.dtype)
+                    return view.as_strided(
+                        arg.shape, arg.stride(), view.storage_offset() + offset
+                    )
+            return arg
 
         def bind_stage(stage):
-            args = []
-            for arg in stage.arguments.args:
-                if isinstance(arg, torch.Tensor):
-                    arg = rebind(arg, self._template_keys, keys)
-                    arg = rebind(arg, self._template_scales, scales)
-                args.append(arg)
-            return replace(
-                stage,
-                arguments=testing.JitArguments(*args, **stage.arguments.kwargs),
-            )
+            args = [rebind(arg) for arg in stage.arguments.args]
+            kwargs = {key: rebind(arg) for key, arg in stage.arguments.kwargs.items()}
+            return replace(stage, arguments=testing.JitArguments(*args, **kwargs))
 
         engine = copy.copy(self._template_engine)
-        # The copy starts from the stages of max_chunk_size rows, whatever rows the template is bound to now.
+        engine.output = rebind(engine.output)
+        # Rebind from the full-capacity stages even when the template uses fewer rows.
         capacity_stages = engine.__dict__.pop("_row_stages", {}).get(
             self._capacity.max_chunk_size, engine.stages
         )
@@ -779,13 +829,10 @@ class _CapacitySelectiveTopKPlan:
         next_n=None,
         host_length_hints=None,
     ):
-        """Refresh prefixes, map and schedules once for all serialized layers.
+        """Refresh device bounds and reset status for the step's layers.
 
-        num_query_rows is the supplied Q storage extent, not a device value.
-        It defaults to max_chunk_size. Each layer supplies that many rows.
-        Token-only plans can launch K1-K3 for this prefix. Candidate layers
-        may launch at capacity. Rows beyond the device query prefix are inactive.
-        Status is cleared here and survives every layer until the next step.
+        Each layer supplies ``num_query_rows`` rows. The live device prefix
+        may be shorter than this storage extent.
         """
         _drain_deferred_metadata_modules()
         self._step_prepared = False
@@ -855,6 +902,10 @@ class _CapacitySelectiveTopKPlan:
         return self._repair_error
 
     @property
+    def physical_kv_indptr(self):
+        return self._state.physical_kv_indptr
+
+    @property
     def active_shape(self) -> torch.Tensor:
         return self._state.active_shape
 
@@ -871,26 +922,7 @@ class _CapacitySelectiveTopKPlan:
         candidate_blocks=None,
     ):
         """Score a layer; consume/copy the shared output before the next layer."""
-        from ._topk_runtime import _byte_range, _overlap
-
-        # Payload metadata checks precede allocation or staging. Output alias
-        # checks below include the storage of a lazily prepared first pool.
-        selected = self._selected[: q.shape[0]]
-        if out is not None:
-            if out.data_ptr() != selected.data_ptr():
-                bounds = _byte_range(out)
-                # Static intervals are sorted and disjoint; only the nearest
-                # predecessor can overlap. Per-call inputs add three checks.
-                static_overlap = self._overlaps_plan(bounds)
-                inputs = tuple(
-                    _byte_range(tensor)
-                    for tensor in (q, weights, kv_fused)
-                    if isinstance(tensor, torch.Tensor)
-                )
-                if static_overlap or any(_overlap(bounds, other) for other in inputs):
-                    raise ValueError(
-                        "out must not overlap inputs or plan-owned storage"
-                    )
+        selected = self._check_output(q, weights, kv_fused, out)
         self._k_scale = k_scale
         with torch.cuda.device(self._state.device):
             capturing = torch.cuda.is_current_stream_capturing()
@@ -911,3 +943,22 @@ class _CapacitySelectiveTopKPlan:
                 out.copy_(selected)
                 self._check_caller_capture(capturing, "layer output copy")
         return selected if out is None else out
+
+    def _check_output(self, q, weights, kv_fused, out):
+        from ._topk_runtime import _byte_range, _overlap
+
+        selected = self._selected[: q.shape[0]]
+        if out is not None:
+            if out.data_ptr() != selected.data_ptr():
+                bounds = _byte_range(out)
+                static_overlap = self._overlaps_plan(bounds)
+                inputs = tuple(
+                    _byte_range(tensor)
+                    for tensor in (q, weights, kv_fused)
+                    if isinstance(tensor, torch.Tensor)
+                )
+                if static_overlap or any(_overlap(bounds, other) for other in inputs):
+                    raise ValueError(
+                        "out must not overlap inputs or plan-owned storage"
+                    )
+        return selected

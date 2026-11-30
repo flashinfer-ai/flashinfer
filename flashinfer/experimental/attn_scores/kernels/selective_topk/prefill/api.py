@@ -56,6 +56,7 @@ class ThrowawayTopK:
         candidate_k_block_ids=None,
         candidate_valid_lens=None,
         _candidate_error=None,
+        _kv_base_pointers=None,
         deterministic=False,
         sort=False,
     ):
@@ -100,11 +101,8 @@ class ThrowawayTopK:
         )
         native_bf16 = math_mode == "native_bf16"
         native_fp16 = math_mode == "native_fp16"
-        # Skip sampling when selecting whole rows costs less: either the query
-        # span covers physical K (rows average half of it), or every row is
-        # short. The candidate arena then holds every key. The H32/K2048
-        # block-scaled short selector reads FP32 entries more slowly than
-        # sampling saves for native head math.
+        # Exhaustive selection stores every key. Native H32/K2048 block-scaled
+        # inputs use sampling to limit FP32 candidate reads.
         exhaustive = (
             not (
                 (native_bf16 or native_fp16)
@@ -118,7 +116,9 @@ class ThrowawayTopK:
                 or n <= min(4 * top_k, max(2 * top_k, 2048))
             )
         )
-        max_keys = 1048576 + (m if candidate_k_block_ids is not None else 0)
+        max_keys = 1048576
+        if candidate_k_block_ids is not None:
+            max_keys += (_filter_config or {}).get("candidate_chunk_size", m)
         if m == 0 or not 0 < n <= max_keys:
             raise ValueError(f"requires nonempty Q and 1..{max_keys} keys")
         if weights.shape != q.shape[:2] or weights.dtype not in (
@@ -234,6 +234,7 @@ class ThrowawayTopK:
                     q_scale=q_scale.view(torch.int32).reshape(m, heads),
                     k_scale=k_scale,
                     candidate_blocks=candidate_k_block_ids,
+                    packed_kv_addresses=_kv_base_pointers,
                     candidate_valid_lens=candidate_valid_lens,
                     error=_candidate_error
                     if _candidate_error is not None
@@ -961,6 +962,19 @@ class ThrowawayTopK:
             and logits_dtype == torch.float32
             and n > 4 * top_k
         )
+        strict_fp8_fp32 = (
+            self.qkv_dtype == "fp8"
+            and math_mode == "relu_strict"
+            and logits_dtype == torch.float32
+            and weights.dtype == torch.float32
+        )
+        h32_interleave = (
+            strict_fp8_fp32
+            and heads == 32
+            and top_k == 512
+            and m % 8 == 0
+            and 32 * top_k <= n <= 128 * top_k
+        )
         filt = compile_filter(
             self.qkv_dtype,
             top_k,
@@ -1005,8 +1019,13 @@ class ThrowawayTopK:
                 == 0
             ),
             heads=heads,
-            small_head_large_kv=(heads in (4, 32) and n >= 128 * top_k),
-            dense_candidates=(heads in (4, 32) and n < 64 * top_k),
+            narrow_h4_tile=heads == 4
+            and (
+                n >= 128 * top_k
+                or (strict_fp8_fp32 and m <= 8 * sms)
+                or (strict_fp8_fp32 and n >= 32 * top_k and m <= 16 * sms)
+            ),
+            dense_candidates=(heads in (4, 32) and n < 64 * top_k) or h32_interleave,
             qsa_weights=qsa_weights,
             qsa_unit_scale=qsa_unit_scale,
             offsets32=(heads in (4, 32) and self.candidates.numel() < 2**31),
@@ -1063,7 +1082,8 @@ class ThrowawayTopK:
             publish_blocks=policy.get("publish_blocks", False),
             row_readiness=row_readiness,
             bank_local_candidates=short_publisher,
-            enable_strict_interleave=bool(policy.get("strict_interleave")),
+            enable_strict_interleave=bool(policy.get("strict_interleave"))
+            or h32_interleave,
             persistent_grid_multiplier=1 if short_native_ordinary else 0,
             native_broadcast_sum=(short_native_ordinary and shared_kv_queries),
             native_loop_unroll=16

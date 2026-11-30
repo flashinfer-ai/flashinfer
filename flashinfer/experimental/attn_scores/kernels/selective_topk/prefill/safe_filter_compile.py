@@ -27,7 +27,7 @@ def compile_filter(
     epi=8,
     full_q_blocks=False,
     heads=64,
-    small_head_large_kv=False,
+    narrow_h4_tile=False,
     dense_candidates=False,
     qsa_weights=0,
     qsa_unit_scale=False,
@@ -207,7 +207,7 @@ def compile_filter(
         attrs.update(num_epi_subtiles=1, max_w_in_reg=heads)
         if qkv == "fp8":
             attrs.update(
-                umma_n=64 if heads == 4 and small_head_large_kv else 128,
+                umma_n=64 if heads == 4 and narrow_h4_tile else 128,
                 num_sms=sms * 2,
             )
     if heads == 32 and qkv == "mxfp4":
@@ -399,7 +399,9 @@ def compile_filter(
                 DTYPES[d], dims, stride_order=order, assumed_align=16
             )
         tensors.append(t)
-    if enable_strict_interleave and GEMM.__module__.endswith(".fp8_safe_filter"):
+    if enable_strict_interleave and GEMM.__module__.endswith(
+        (".fp8_safe_filter", ".fp8_fulltile_filter")
+    ):
         if qkv != "fp8":
             raise ValueError("strict interleaving requires FP8")
         attrs["enable_strict_interleave"] = True

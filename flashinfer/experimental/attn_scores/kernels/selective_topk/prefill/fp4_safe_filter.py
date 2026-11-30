@@ -281,8 +281,7 @@ class FP4PrefillMQALogitsKernel:
         self.num_epi_subtiles = num_epi_subtiles
         self.epi_dtype = epi_dtype
         self.weight_dtype = weight_dtype
-        # Native head math caches packed weight pairs for H32 (as fp8_safe_filter and the H64 path do):
-        # one conversion per query instead of one per KV tile.
+        # Cache packed H32 weight pairs once per query for native head reduction.
         self.packed_native_weights = self.native_lowp
         self.cached_native_heads = 28
         self.weight_bytes = 2 if weight_dtype == cutlass.BFloat16 else 4

@@ -14,6 +14,8 @@ class SelectivePrefillMetadata:
     may preload those bounds but must wait before reading flags or updating outputs.
     """
 
+    packed = False
+
     def __init__(
         self, heads, qwen, fast, block_scaled, check_ctas=256, top_k=512, pdl=True
     ):
@@ -71,16 +73,27 @@ class SelectivePrefillMetadata:
         tid, _, _ = cute.arch.thread_idx()
         lane = tid % 32
         warp = tid // 32
-        block, _, _ = cute.arch.block_idx()
+        if cutlass.const_expr(self.packed):
+            request, block, _ = cute.arch.block_idx()
+        else:
+            block, _, _ = cute.arch.block_idx()
         if cutlass.const_expr(self.pdl):
             cute.arch.griddepcontrol_launch_dependents()
         bad = cutlass.Int32(0)
         # Eight warps per CTA cover live weights/scales without the long
         # strided loop of a single-warp CTA. Publish one flag per CTA.
         index = block * 256 + tid
-        live_weights = active[0] * self.heads
+        if cutlass.const_expr(self.packed):
+            weight_base = cutlass.Int64(active[request]) * self.heads
+            live_weights = (active[request + 1] - active[request]) * self.heads
+            key_base = physical_kv[request]
+            live_keys = physical_kv[request + 1] - key_base
+        else:
+            weight_base = key_base = 0
+            live_weights = active[0] * self.heads
+            live_keys = physical_kv[1]
         while index < live_weights:
-            w = weights[index]
+            w = weights[weight_base + index]
             if cutlass.const_expr(self.qwen):
                 # Compare against the representable input constant. The DSL
                 # can fold a BF16 -> FP32 constant cast before rounding it.
@@ -97,7 +110,7 @@ class SelectivePrefillMetadata:
                 )
             bad = bad | cutlass.Int32(not good)
             if cutlass.const_expr(self.fast and self.block_scaled):
-                bits = cutlass.Uint32(q_scales[index])
+                bits = cutlass.Uint32(q_scales[weight_base + index])
                 for shift in cutlass.range_constexpr(4):
                     bad = bad | cutlass.Int32(((bits >> (shift * 8)) & 255) > 159)
             index += self.check_ctas * 256
@@ -105,13 +118,15 @@ class SelectivePrefillMetadata:
             (self.qwen and not self.block_scaled) or (self.fast and self.block_scaled)
         ):
             index = block * 256 + tid
-            while index < physical_kv[1]:
+            while index < live_keys:
                 if cutlass.const_expr(self.block_scaled):
-                    bits = cutlass.Uint32(scales[index])
+                    bits = cutlass.Uint32(scales[key_base + index])
                     for shift in cutlass.range_constexpr(4):
                         bad = bad | cutlass.Int32(((bits >> (shift * 8)) & 255) > 159)
                 else:
-                    bad = bad | cutlass.Int32(scales[index] != cutlass.Float32(1))
+                    bad = bad | cutlass.Int32(
+                        scales[key_base + index] != cutlass.Float32(1)
+                    )
                 index += self.check_ctas * 256
         bad = cute.arch.warp_redux_sync(bad, "max")
         warp_flags = SmemAllocator().allocate_tensor(
@@ -126,7 +141,10 @@ class SelectivePrefillMetadata:
                 bad = warp_flags[lane]
             bad = cute.arch.warp_redux_sync(bad, "max")
             if lane == 0:
-                flags[block] = bad
+                if cutlass.const_expr(self.packed):
+                    flags[cutlass.Int64(request) * self.check_ctas + block] = bad
+                else:
+                    flags[block] = bad
 
     @cute.kernel
     def publish(
@@ -171,5 +189,21 @@ class SelectivePrefillMetadata:
             # K3 emits all keys directly for these rows. K1/K2 see an empty
             # scoring interval, while K3/K4 retain the original valid bounds.
             score_ends[row] = bound if bound - start > self.top_k else start
-        if block == 0 and lane == 0:
-            error[0] = error[0] | (bad * 16)
+        if block == 0 and lane == 0 and bad != 0:
+            cute.arch.atomic_or(
+                error.iterator.llvm_ptr, cutlass.Int32(16), sem="relaxed", scope="gpu"
+            )
+
+
+class PackedPrefillValidation(SelectivePrefillMetadata):
+    """Validate all request ranges before their scoring workspaces are populated."""
+
+    packed = True
+
+    @cute.jit
+    def __call__(self, args, stream: cuda.CUstream):
+        self.validate(*args).launch(
+            grid=(args[3].shape[0] - 1, self.check_ctas, 1),
+            block=(256, 1, 1),
+            stream=stream,
+        )

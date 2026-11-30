@@ -141,6 +141,7 @@ class FP8PrefillMQALogitsKernel:
         glm_single_q_stage: bool = False,
         glm_two_math_wg: bool = False,
         glm_full_tiles: bool = False,
+        enable_strict_interleave: bool = False,
         pdl: bool = False,
     ):
         self.pdl = bool(pdl)
@@ -218,7 +219,7 @@ class FP8PrefillMQALogitsKernel:
             and not glm_two_math_wg
             and glm_integer_period == 0
             and weights_prepared
-            and use_relu_trick
+            and (use_relu_trick or enable_strict_interleave)
         )
         if self.interleaved_queries:
             num_epi_subtiles = 1

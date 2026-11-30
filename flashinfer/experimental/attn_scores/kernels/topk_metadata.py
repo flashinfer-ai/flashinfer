@@ -29,9 +29,12 @@ class TopKCapacityRefreshKernel:
     owner -1; error bits 1, 2 and 4 identify extent, prefix and capacity errors.
     """
 
-    def __init__(self, max_context, max_rows, max_batch, ratio, num_keys):
+    def __init__(
+        self, max_context, max_rows, max_batch, ratio, num_keys, *, max_query_rows=None
+    ):
         self.max_context = max_context
         self.max_rows = max_rows
+        self.max_query_rows = max_rows if max_query_rows is None else max_query_rows
         self.max_batch = max_batch
         self.ratio = ratio
         self.num_keys = num_keys
@@ -81,6 +84,9 @@ class TopKCapacityRefreshKernel:
                     local = local | 2
                 if (next_n != 0) & (qe - qb != next_n):
                     local = local | 2
+                if cutlass.const_expr(self.max_query_rows < self.max_rows):
+                    if qe - qb > self.max_query_rows:
+                        local = local | 4
                 if (qe > supplied_rows) | (ke - kb > self.max_context):
                     local = local | 4
                 request = request + _REFRESH_THREADS

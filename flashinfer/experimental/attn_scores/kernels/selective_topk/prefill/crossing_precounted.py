@@ -487,8 +487,7 @@ class Crossing:
         else:
             pdl_prologue(self.pdl)
         if cutlass.const_expr(self.precounted):
-            # K3 is bound by each row's dependent load chain (8 CTAs per SM): issue every independent per-row
-            # load right after the PDL wait instead of behind the row-class branches.
+            # Issue independent row loads together after the PDL wait.
             pre_n = self.read_count(counts, row)
             pre_start = starts[row]
             pre_end = ends[row]
