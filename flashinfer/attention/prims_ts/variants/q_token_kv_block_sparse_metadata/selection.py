@@ -175,7 +175,8 @@ def prefers_nvfp4_keeps(q_dtype_key: str, group_size: int, heads_q_per_kv: int) 
     recipe's per-K-row softmax over transformed NVFP4, and for groups of more
     than ``SWAPS_MAX_ROWS_D256`` rows. The choice cannot depend on the scale
     layout, which plan() does not see; below that row bound neither recipe
-    wins for both layouts.
+    wins for both layouts. BF16 Q over FP8 E4M3 K/V consults the same rule
+    and therefore always takes Keeps.
     """
     rows = group_size * heads_q_per_kv
     if rows > MAX_SWAPS_TILE_SIZE_Q or group_size > 8:

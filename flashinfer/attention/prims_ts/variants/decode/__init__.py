@@ -517,7 +517,11 @@ def suggest_q_token_kv_block_sparse_group_size(
     head_dim : int
         Common Q/K/V head dimension: 64, 128, or 256.
     q_dtype : torch.dtype
-        Q/K/V dtype used to select the matching dense MMA recipe.
+        Q dtype used to select the matching dense MMA recipe (K/V storage may
+        differ, see ``nvfp4_kv``). For BF16 Q over an FP8 E4M3 cache pass
+        ``torch.bfloat16`` with ``nvfp4_kv=False``: the suggestion follows the
+        BF16 coverage rule, while ``plan`` takes the one-instance Keeps recipe
+        for that cache as it does for NVFP4.
     split_kv : bool
         Allow automatic split-KV fanout when True (default); False forces
         one KV partition. Pass False for prefill and True for decode,
