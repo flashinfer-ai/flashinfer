@@ -12,6 +12,7 @@ CUDA 13.1 structured SM split the GIN-ring hybrid needs; see
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Optional, Tuple
@@ -158,6 +159,39 @@ RESIDENCY_DOUBLING_MAX_ROWS_PER_EXPERT = 32.0
 # EP4/EP8 ABBA: -1.1 to -3.7 % at 16-64 tokens, +1.1 to +2.6 % at 128, where
 # pushing every routed row costs more than the slower pull).
 PUSH_DISPATCH_MAX_TOKENS = 64
+# Prefill main-loop options (``Sm120JitConfig.mainloop_opt``) chosen when the
+# caller leaves them unset: 1|4|8|16|32 (partial-tile chunk skip, K1/K2
+# dual-N64 compute groups, deeper K1 weight pipeline, K2 staged row stores).
+# Every bit acts only on a kernel whose token tile is N128, so N16/N32/N64
+# kernels compile the original code. Qualified on the 110-SM p2p_direct EP4
+# DSv4.1-Flash / GLM-5.3 shapes (reference checks, 300-replay determinism,
+# ABBA p50 at T1024..8192); not yet on EP8/EP16 or the network backends.
+PREFILL_MAINLOOP_OPT = 61
+PREFILL_MAINLOOP_OPT_MAX_EP = 4
+# p2p_split worlds (``ep_numa_split``: same-NUMA P2P plus cross-NUMA shadows)
+# up to this EP size also take the options.
+PREFILL_MAINLOOP_OPT_SPLIT_MAX_EP = 8
+# Decode (no N128 tile, up to DECODE_MAINLOOP_OPT_MAX_TOKENS tokens per rank):
+# bit 64 only, the expert-grouped K1 publish. A hot expert's token tiles are
+# otherwise published one by one as their rows arrive and each re-streams the
+# expert's whole FC1 weight set from DRAM (power-law decode: the hot rank runs
+# 1.3-1.4x the balanced K1 tile count at the same touched-expert bytes).
+# Grouped, the CTAs claiming consecutive positions read each weight tile
+# together (M-tile major / token-tile minor). Experts with one token tile
+# (balanced decode) keep the per-tile publish. Qualified on 110-SM
+# p2p_direct EP4 (DSv4.1 / GLM-5.3, T16-T128).
+DECODE_MAINLOOP_OPT = 64
+# K1 reset-barrier elision under the K2 finalizer (``token_comm.reset_barrier_elided``)
+# applies to K1 grids of at most this many resident CTAs (k1_sms * k1_ctas_per_sm).
+# Without the barrier every K1 CTA starts its push while the t=0 FC1 weight
+# prefetch burst (one weight tile per CTA) is in flight; the reset barrier used
+# to overlap that burst. EP4 ABBA (elided vs kept, p50): -0.2..-0.7 % on GLM-5.3
+# T16/T64 (88/72 CTAs) and DSv4.1 T64/T128 (128 CTAs), but +0.3/+0.7 %
+# (balanced/power-law) on the DSv4.1 T7-T32 preset with 160 CTAs (80 SMs x 2),
+# whose ~26 MB burst delays the push and the dispatch barrier by 4-6 us.
+RESET_BARRIER_ELISION_MAX_K1_CTAS = 128
+DECODE_MAINLOOP_OPT_MAX_TOKENS = 128
+DECODE_MAINLOOP_OPT_MAX_EP = 4
 
 # t=0 FC1 weight prefetch (``MegaMoEKernelConfig.k1_t0_prefetch``), in K tiles
 # of the K1 MMA tile; values above the K extent prefetch the whole tile. The
@@ -181,10 +215,76 @@ K1_T0_PREFETCH_MAX_EP = 8
 XNUMA_PACK_MIN_TOKENS = {16: 32}
 
 
+# Forwarder-side owner combine (``XnumaLayout.ocomb``): the p2p_split forwarder
+# returns one BF16 partial per (token, owner) to a cross-NUMA source instead of
+# one row per route (EP8 top-k 6: 4.4 instead of 6 rows per token); K3 sums
+# owner partials in ascending owner order (rank-local numerical contract).
+# Default only where the ABBA gate passed (110-SM RTX Pro 5000, table defaults
+# otherwise; geomean over balanced/power_law < -0.5 % vs the incumbent and no
+# route > +0.5 % vs the owner-combine-off default):
+# (EP, (hidden, intermediate, top-k, experts)) -> gated decode anchors. A call
+# uses the decision of its nearest measured anchor (16 | 64 | 128 tokens per
+# rank, windows below); larger calls were not measured and keep it off.
+# Re-gated on top of the chunked dispatch (XNUMA_CHUNKS; EP8 2 seeds, EP16 1-2):
+# EP8 dsv41 T64 -1.29 %, glm53 T128 -4.83 %; EP16 dsv41 T128 -0.95 %, glm53 T64
+# -2.79 %, T128 -4.66 %. Off: T16 everywhere (EP8 dsv41 +0.21 %, glm53 -0.41 %;
+# EP16 dsv41 +0.15 % with balanced +0.76 %, glm53 -0.39 %), EP8 dsv41 T128
+# -0.28 %, EP8 glm53 T64 +0.15 %, EP16 dsv41 T64 -0.36 %.
+XNUMA_OWNER_COMBINE_ANCHORS = {
+    (8, (5120, 4608, 6, 384)): (64,),
+    (8, (4096, 4096, 8, 288)): (128,),
+    (16, (5120, 4608, 6, 384)): (128,),
+    (16, (4096, 4096, 8, 288)): (64, 128),
+}
+XNUMA_OWNER_COMBINE_WINDOWS = {16: (1, 31), 64: (32, 90), 128: (91, 128)}
+XNUMA_OWNER_COMBINE_NUM_SMS = 110
+
+
+def select_xnuma_owner_combine(
+    tokens_per_rank: int,
+    expert_parallel_size: int,
+    signature=None,
+    num_sms: int = XNUMA_OWNER_COMBINE_NUM_SMS,
+) -> bool:
+    """Default forwarder-side owner combine for a p2p_split call.
+
+    ``signature`` = (hidden, intermediate per TP rank, top-k, total experts)."""
+    if signature is None or int(num_sms) != XNUMA_OWNER_COMBINE_NUM_SMS:
+        return False
+    anchors = XNUMA_OWNER_COMBINE_ANCHORS.get(
+        (int(expert_parallel_size), tuple(int(v) for v in signature)), ())
+    t = int(tokens_per_rank)
+    return any(
+        XNUMA_OWNER_COMBINE_WINDOWS[a][0] <= t <= XNUMA_OWNER_COMBINE_WINDOWS[a][1]
+        for a in anchors
+    )
+
+
 def select_xnuma_pack(tokens_per_rank: int, expert_parallel_size: int) -> bool:
     """Default packed p2p_split dispatch for a call size and EP size."""
     lo = XNUMA_PACK_MIN_TOKENS.get(int(expert_parallel_size))
     return lo is not None and int(tokens_per_rank) >= lo
+
+
+# Chunked p2p_split dispatch (``XnumaLayout.chunks``, "scheme A"): the record
+# (+ token -> packed-row map, scales and weights) is put first with its own
+# commit, so K1's dispatch barrier no longer waits for the activation rows;
+# those follow in ``chunks`` puts ordered by owner-local expert (only the rows
+# routed to the owner), one commit per chunk, and K1's pull waits for the
+# chunk of each cross row it reads. Per EP size: (minimum tokens per rank,
+# chunk count); EP sizes not listed keep the span / packed dispatch.
+XNUMA_CHUNKS = {8: (128, 8), 16: (16, 4)}
+
+
+def select_xnuma_chunks(tokens_per_rank: int, expert_parallel_size: int, n_cross: int,
+                        experts_per_rank: int) -> int:
+    """Default chunk count of the chunked p2p_split dispatch (0 = off)."""
+    from .transport.xnuma_layout import max_chunks
+
+    entry = XNUMA_CHUNKS.get(int(expert_parallel_size))
+    if entry is None or int(tokens_per_rank) < entry[0]:
+        return 0
+    return min(entry[1], max_chunks(n_cross, experts_per_rank))
 
 
 @dataclass(frozen=True)
@@ -464,7 +564,8 @@ class MegaMoEKernelConfig:
         if self.k2_launch_factor == 2 and self.k2_warps == 12:
             raise ValueError("k2_launch_factor=2 applies to 8-warp K2 only (12-warp K2 already runs two CTAs/SM)")
         if (self.k1_ctas_per_sm == 2 or self.k2_launch_factor == 2) and (
-                self.expected_rows_per_expert > RESIDENCY_DOUBLING_MAX_ROWS_PER_EXPERT):
+                self.expected_rows_per_expert > RESIDENCY_DOUBLING_MAX_ROWS_PER_EXPERT
+                and os.environ.get("MEGA_SPLIT_ALLOW_DUAL_RESIDENCY", "0") != "1"):
             # Two CTAs of one kernel per SM produce intermittent wrong rows at
             # higher load (dsv41 EP4 T1024: 5/20 runs; 0/16 at <= 32 rows).
             raise ValueError(
@@ -985,10 +1086,8 @@ def select_legacy_config(
         and (
             config.comm_backend != "p2p_direct"
             or config.token_back_mode != "epi_warps"
-            or shape.expert_parallel_size > shape.num_topk
             or shape.tensor_parallel_size != 1
             or config.dispatch_rank_cache_debug
-            or config.k2_tail_reclaim
             or config.k2_warps == 12
         )
     ):
@@ -998,19 +1097,15 @@ def select_legacy_config(
             raise ValueError("rank_local_combine requires p2p_direct")
         if config.token_back_mode != "epi_warps":
             raise ValueError("rank_local_combine requires epi_warps token-back")
-        if shape.expert_parallel_size > shape.num_topk:
-            raise ValueError(
-                "rank_local_combine requires expert_parallel_size <= num_topk"
-            )
         if shape.tensor_parallel_size != 1:
             raise ValueError("rank_local_combine is currently validated only for TP1")
         if config.dispatch_rank_cache_debug:
             raise ValueError(
                 "rank_local_combine is incompatible with dispatch_rank_cache_debug"
             )
-        if config.k2_tail_reclaim or config.k2_warps == 12:
+        if config.k2_warps == 12:
             raise ValueError(
-                "rank_local_combine is not compatible with experimental K2 tail paths"
+                "rank_local_combine is not compatible with the 12-warp dual-N8 K2"
             )
     if config.dispatch_local_handoff_windows <= 0:
         raise ValueError("dispatch_local_handoff_windows must be positive")
@@ -1150,6 +1245,13 @@ def _with_tuned_table(shape, overrides):
         if doubled:
             merged["k1_stages"] = None
     merged.update(user)
+    if (merged.get("rank_local_combine") and "rank_local_combine" not in user
+            and (merged.get("k2_warps") == 12
+                 or merged.get("dispatch_rank_cache_debug")
+                 or merged.get("token_back_mode", "epi_warps") != "epi_warps")):
+        # The anchor's owner-rank combine cannot run with a path the caller
+        # forced; the caller's choice wins and the ordinary combine serves it.
+        merged["rank_local_combine"] = False
     return MegaMoEHeuristicOverrides(**merged)
 
 
@@ -1308,6 +1410,8 @@ def select_config_and_dispatch(shape, overrides=None, *, use_tuned_defaults=True
     The policy is a performance hint shared by FC1, FC2 and tail drain. It
     changes neither synchronization nor tile/transport resource selection.
     """
+    table_dispatch = (_tuned_table_dispatch_warps(shape, overrides)
+                      if use_tuned_defaults else None)
     if use_tuned_defaults:
         overrides = _with_tuned_table(shape, overrides)
     elif overrides is not None and overrides.generic_decode_preset is not None:
@@ -1338,7 +1442,28 @@ def select_config_and_dispatch(shape, overrides=None, *, use_tuned_defaults=True
                      k1_t0_prefetch=(t0_explicit if t0_explicit is not None
                                      else _select_k1_t0_prefetch(shape, config)))
     check_launch_safety(shape, config)
+    if table_dispatch is not None:
+        dispatch = table_dispatch
     return config, dispatch
+
+
+def _tuned_table_dispatch_warps(shape, overrides) -> Optional[int]:
+    """K1 dispatch warp count of the tuned-table anchor (knob
+    ``dispatch_warps``), or None. Like the other table knobs it applies only
+    when the anchor's table is used (not when the caller forces another
+    backend). It enters the JIT config as ``dispatch_warp_count``; an explicit
+    JIT value (``MEGA_DISPATCH_WARPS``) still wins.
+    """
+    from . import tuned_table
+
+    entry = tuned_table.lookup(shape)
+    if entry is None or entry["knobs"].get("dispatch_warps") is None:
+        return None
+    forced = overrides.comm_backend if overrides is not None else None
+    if forced is not None and forced != tuned_table.overrides_for(entry["knobs"]).get(
+            "comm_backend", "p2p_direct"):
+        return None
+    return int(entry["knobs"]["dispatch_warps"])
 
 
 def check_launch_safety(shape, config) -> None:
@@ -1386,6 +1511,64 @@ def _select_push_dispatch(shape, config) -> bool:
     )
 
 
+def select_mainloop_opt(expert_parallel_size: int, config: "MegaMoEKernelConfig",
+                        ep_numa_split: bool = False,
+                        tokens_per_rank: Optional[int] = None) -> int:
+    """Default ``Sm120JitConfig.mainloop_opt`` for a resolved configuration.
+
+    ``PREFILL_MAINLOOP_OPT`` when the K1 or the K2 token tile is N128 (each
+    bit applies only to the N128 kernel(s)) on a p2p_direct-kernel world of
+    at most ``PREFILL_MAINLOOP_OPT_MAX_EP`` ranks (one P2P domain) or a
+    p2p_split world (``ep_numa_split``) of at most
+    ``PREFILL_MAINLOOP_OPT_SPLIT_MAX_EP`` ranks, with one K1 CTA per SM
+    (the K1 dual-N64 groups need the whole SM). Decode calls
+    (``tokens_per_rank`` up to ``DECODE_MAINLOOP_OPT_MAX_TOKENS``, no N128
+    tile, K1 ready queue) on a p2p_direct world of at most
+    ``DECODE_MAINLOOP_OPT_MAX_EP`` ranks take ``DECODE_MAINLOOP_OPT`` (the
+    expert-grouped K1 publish). Otherwise 0, the original code of every
+    decode-size (N16/N32/N64) kernel.
+    """
+    max_ep = PREFILL_MAINLOOP_OPT_SPLIT_MAX_EP if ep_numa_split else PREFILL_MAINLOOP_OPT_MAX_EP
+    p2p_direct = (config.comm_backend == "p2p_direct"
+                  and config.kernel_comm_backend == "p2p_direct")
+    if (p2p_direct
+            and expert_parallel_size <= max_ep
+            and config.k1_ctas_per_sm == 1
+            and 128 in (config.k1_tile[1], config.k2_tile[1])):
+        return PREFILL_MAINLOOP_OPT
+    if (p2p_direct
+            and not ep_numa_split
+            and tokens_per_rank is not None
+            and 1 <= tokens_per_rank <= DECODE_MAINLOOP_OPT_MAX_TOKENS
+            and expert_parallel_size <= DECODE_MAINLOOP_OPT_MAX_EP
+            and config.k1_ready_queue
+            and 128 not in (config.k1_tile[1], config.k2_tile[1])):
+        return DECODE_MAINLOOP_OPT
+    return 0
+
+
+def select_xnuma_early_forwarder(config: "MegaMoEKernelConfig") -> bool:
+    """p2p_split: fork the cross-NUMA forwarder at graph start on K2's Green
+    Context (co-resident with the K2 workers) instead of after K1 retired.
+
+    The forwarder returns each owner's finished experts to the cross-NUMA
+    sources over GIN (~44 GB/s per GPU on the 2 x 4 RTX Pro 5000 host). Forked
+    after K1, all of it (one BF16 hidden row per cross route: 63 MB per owner
+    for DSv4.1 EP8 T2048) is issued after K1 and lands ~1 ms after K2. Early,
+    it overlaps K1.
+    Only with K2 tail reclaim: the regular K2 workers end with their own grid
+    tail, and a co-resident forwarder then serializes K2 (measured 2 x slower
+    cross dispatch and returns after K2 exit). Only for N128 (prefill) tiles:
+    at decode sizes the polling CTAs on K2's SMs cost more than they save.
+    """
+    return (
+        config.comm_backend == "p2p_direct"
+        and config.kernel_comm_backend == "p2p_direct"
+        and bool(config.k2_tail_reclaim)
+        and 128 in (config.k1_tile[1], config.k2_tile[1])
+    )
+
+
 def select_megamoe_config(shape, overrides=None, *, use_tuned_defaults=True):
     """Select built-in defaults with explicit overrides and legacy fallback."""
     return select_config_and_dispatch(shape, overrides,
@@ -1397,9 +1580,14 @@ __all__ = [
     "K1_T0_PREFETCH_DEFAULT_K_TILES",
     "K1_T0_PREFETCH_MAX_K_TILES",
     "XNUMA_PACK_MIN_TOKENS",
+    "select_xnuma_owner_combine",
     "select_xnuma_pack",
+    "XNUMA_CHUNKS",
+    "select_xnuma_chunks",
     "MegaMoEHeuristicInput",
     "MegaMoEHeuristicOverrides",
     "MegaMoEKernelConfig",
+    "select_mainloop_opt",
+    "select_xnuma_early_forwarder",
     "select_megamoe_config",
 ]

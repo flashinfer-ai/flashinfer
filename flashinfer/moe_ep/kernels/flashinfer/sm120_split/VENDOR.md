@@ -1,7 +1,7 @@
 # SM120 W4A8 Split Kernel Drop
 
 This directory contains the SM120 MXFP4/MXFP8 split implementation at commit
-`3b377cd` (on top of the previous drop `5f76519`).
+`51c5e066` (on top of the previous drop `3b377cd`).
 
 The raw package is named `moe_sm120_mxfp4mxfp8_split`; its weight/activation
 contract is MXFP4 E2M1 x MXFP8 E4M3 with E8M0 K32 scales.
@@ -9,6 +9,132 @@ The FI adapter is `flashinfer/moe_ep/shims/sm120/split_cutedsl/`.
 Backends use its package exports rather than raw modules.
 
 ## Changes since the previous drop
+
+`KERNEL_CACHE_ABI=50` (46: K2 proxy fence, 48: grouped K1 publish and reset
+barrier elision, 49: chunked cross-NUMA dispatch, 50: rank-local combine at
+EP > top-k and the `p2p_split` owner combine). Standalone measurements below
+are p50 us, cold L2, whole graph, 110-SM RTX Pro 5000.
+
+Decode:
+
+- K2 fences its stage reads before the A/B stage release
+  (`fence_view_async_shared`; port of the NVFP4 fix: a prefetched TMA refill
+  could overwrite rows a warp had not read yet).
+- K3 takes `topk_idx` (`compile_combine_reduce(..., topk_idx=)`, plan element
+  6 / runtime keyword `topk_idx_cute`; also the gated and persistent
+  streaming K3) and skips negative (unrouted) slots instead of summing stale
+  combine rows. The persistent streaming K3 reduces each token once (per-CTA
+  done mask; it could retire before late tokens and leave rows zero).
+- `mainloop_opt` bit 64 (grouped K1 publish: an expert's token tiles are
+  published together, M-tile major) for any K1 ready-queue tile, default 64
+  for `p2p_direct` EP <= 4 decode up to 128 tokens per rank without an N128
+  tile; weight tiles of multi-tile experts keep the normal L2 policy under
+  evict-first. EP4 GLM-5.3 T128 power-law 1257 -> 1158.
+- K1 reset-barrier elision: with a K2 finalizer, `p2p_direct`, no xnuma /
+  rank-local combine, a whole-world barrier mask and <= 128 resident K1 CTAs,
+  K1 skips its replay-entry peer barrier (`token_comm.reset_barrier_elided`,
+  `MEGA_SPLIT_ELIDE_RESET_BARRIER=0` keeps it). `api.build_split_kernels` sets
+  `token_comm.call_end_barrier`.
+- Rank-local combine at EP > top-k: owner r stores token t's partial at
+  `combine_output[t, s]`, s = the first top-k slot of t routed to r (same
+  contract and bits as before at EP4); the EP <= top-k guard is gone, and it
+  is compatible with K2 tail reclaim (only the 12-warp K2 stays excluded).
+- Tables: dual-route (balanced + power-law) retunes of the DSv4.1 / GLM-5.3
+  EP8 (`ep8_2numa`) and EP16 decode anchors (new EP8 T32/T256 anchors; e.g.
+  DSv4.1 EP8 T128 power-law 1530.5 -> 1432.1, GLM-5.3 EP8 T256 power-law
+  2275.5 -> 1804.5); gated against the shipped table selection.
+
+Prefill:
+
+- `Sm120JitConfig.mainloop_opt` (bitmask, None = heuristic): 1 skips the
+  empty 32-token chunks of partial N128 tiles, 2 drops K1 `setmaxnreg`, 4/8
+  K1/K2 dual-N64 compute groups (8 compute warps), 16 a deeper K1 weight
+  pipeline, 32 an SMEM-staged K2 output tile stored as whole token rows.
+  `heuristic.select_mainloop_opt` defaults to 61 (1|4|8|16|32) whenever the
+  K1 or K2 tile is N128 with one K1 CTA per SM on `p2p_direct` EP <= 4 and on
+  `p2p_split` EP <= 8; `api.select_compile_spec` resolves it (the shim passes
+  no JIT config, so it follows automatically; `MEGA_SPLIT_MAINLOOP_OPT`
+  overrides). DSv4.1 EP4 T2048/T4096 -11 / -9 % (bit 32 alone), EP8
+  `p2p_split` T512/T1024/T2048 -12.1/-8.8/-4.9 %.
+- EP4 prefill anchors: DSv4.1 T2048/T4096/T8192 owner-rank combine + FC1
+  utility (64/46, 72/38), T628..1024 tail reclaim + utility, T1025..2896 the
+  T2048 knobs; re-gated with the opt-61 default. Table knob `dispatch_warps`
+  (DSv4.1 EP4 T4096: one K1 dispatch warp at 64/46, -6.0 %); it enters the
+  JIT config like `MEGA_DISPATCH_WARPS`, which still wins.
+- A table anchor's owner-rank combine survives a caller-forced K2 tail
+  reclaim; only the 12-warp K2, the debug rank cache and non-epi token-back
+  drop it.
+
+Transport (`p2p_split`):
+
+- Forwarder and scatter keep four rows in flight from 512 tokens per rank
+  (`MEGAMOE_XNUMA_COPY_ROWS` diagnostic).
+- Early forwarder (`heuristic.select_xnuma_early_forwarder`: K2 tail reclaim
+  and an N128 tile): forked at graph start and bound to K2's Green Context
+  (`NativeGreenContextGraph.capture(early_forwarder=True)`, forwarder listed
+  with the K2 role), so the cross-NUMA returns overlap K1. DSv4.1 EP8
+  T512/T1024/T2048 -14.3/-11.5/-14.2 % (the T2048 anchor becomes tail
+  reclaim + 64/46).
+- Chunked cross-NUMA dispatch (`XnumaLayout.chunks`,
+  `heuristic.select_xnuma_chunks`: EP8 from 128 tokens per rank with 8
+  chunks, EP16 from 16 with 4, replacing `pack`): the record (+ token -> row
+  map, scales and weights) is put first with its own commit, so K1's dispatch
+  barrier no longer waits for activation rows; those follow in
+  expert-ordered chunks with one commit each, which the token-strided K1 pull
+  waits for per (source, chunk). EP8 DSv4.1 T256/T512/T2048 -6..-7 %, GLM-5.3
+  T128 -3.6 / -1.3 % (balanced / power-law).
+- Forwarder-side owner combine (`XnumaLayout.ocomb`,
+  `heuristic.select_xnuma_owner_combine`: only at the gated 110-SM decode
+  anchors, EP8 DSv4.1 T32..90 and GLM-5.3 T91..128): the forwarder sums a
+  token's route rows of one cross-NUMA owner into one BF16 partial and returns
+  that instead of one row per route; K3 is the rank-local kernel without
+  ready flags (`compile_rank_local_combine(..., scattered_owner_mask=,
+  local_partial_owner_mask=)`), so the output follows the owner-grouped BF16
+  contract of `rank_local_combine`. EP8 GLM-5.3 T128 -4.8 %, DSv4.1 T64
+  -1.3 %.
+- K2-side rank-local combine over `p2p_split` (`XnumaLayout.rlc`, K2
+  `xnuma_rlc` return queue, `XnumaTransport.set_rlc_counts`; opt-in in the
+  standalone runner, no table anchor selects it).
+- New xnuma regions are appended after the existing ones (chunk regions,
+  then `rlcq`/`rlcn`/`rscr`/`oslot`/`ostate`); the inbox / txrec stride is
+  `XnumaLayout.record_stride`.
+
+Tooling: standalone `tools/sm120_w4a8_tuning` (dual-route `tune_table.py`,
+`gate_abba.py`, `merge_table.py`, `MEGAMOE_TUNED_TABLE=0`) is not vendored
+(FlashInfer has no copy of `tools/`); `MEGAMOE_TUNED_TABLE=0` itself is part
+of `tuned_table.py`.
+
+### Shim (`flashinfer/moe_ep/shims/sm120/split_cutedsl/runtime.py`)
+
+- K3 passes `topk_idx` (padded rows carry -1 ids and now reduce to zero).
+- `select_xnuma_options` resolves each compile bucket's `(chunks,
+  owner_combine)` at workspace allocation (vendored defaults,
+  `MEGAMOE_XNUMA_CHUNKS` / `MEGAMOE_XNUMA_OWNER_COMBINE=0|1` overrides; the
+  chunked dispatch needs the token-strided pull and `hidden % 1024 == 0`,
+  the owner combine TP1 and `hidden % 512 == 0`). The shared control region
+  carries the chunk regions (one chunk count for every chunked bucket) and
+  the owner-combine regions if any bucket uses them.
+- With the owner combine, K3 is `compile_rank_local_combine` with the
+  cross-NUMA owners as scattered owners and the same-NUMA owners formed
+  locally.
+- `select_xnuma_early_forwarder` (vendored rule,
+  `MEGAMOE_XNUMA_FWD_CTX=k2|after_k1` override) lists the bucket's compiled
+  forwarder with the K2 role of the Green graph.
+- `mainloop_opt`, `dispatch_warps` and the reset-barrier elision need no shim
+  change; `FLASHINFER_MEGAMOE_LOG_COMPILE_SPEC=1` prints them with the xnuma
+  options.
+
+### Not ported
+
+- K2-side rank-local combine over `p2p_split` (`XnumaLayout.rlc`): the shim
+  keeps forcing `rank_local_combine=False` on `p2p_split` (no `ep8_2numa`
+  anchor selects it; its region is exclusive with the owner combine's). The
+  vendored `xnuma.py` keeps the code path (region checks included) but the
+  shim never sets `rlc`, `set_rlc_counts` or `xnuma_rlc`.
+- The packed EP16 dispatch (`XnumaLayout.pack`) stays off (see FlashInfer
+  adaptations); FlashInfer does not run EP16.
+
+## Changes in the `3b377cd` drop
 
 - Generic decode preset (`heuristic.generic_decode_knobs`): a shape without
   a tuned table for its (signature, topology, device) and outside the
@@ -181,10 +307,17 @@ These are preserved when applying upstream kernel changes:
   view to the heuristic so that the `ep8_2numa` anchor entries apply.
 - `transport/xnuma.py` accepts a shared control-region layout, a shared
   device epoch and per-input put regions, so one workspace serves every
-  compile bucket from one reserved region. It keeps those span puts: the
-  standalone packed EP16 dispatch (`XnumaLayout.pack`) is not ported, and
-  `XnumaK1Config` has no `pack` field (the K1 hook treats it as off). `transport/nccl/device.bind`
-  accepts the owning session instead of the process-global session.
+  compile bucket from one reserved region: offsets, the inbox / txrec stride
+  (`region.record_stride`), the return-slot stride and the per-source chunk
+  signal rows come from the region, record contents from the call layout,
+  and the region must carry the call's chunk / owner-combine / RLC regions.
+  The span dispatch puts each input region separately; the chunked dispatch
+  puts its rows at the activation offset of the owner's shadow-of-me
+  segment (table field 1 is the segment base). The standalone packed EP16
+  dispatch (`XnumaLayout.pack`) is not ported: the transport rejects it and
+  `XnumaK1Config` has no `pack` field (the K1 hook treats it as off).
+  `transport/nccl/device.bind` accepts the owning session instead of the
+  process-global session.
 - `transport/nccl/runtime.py` tries roots registered in `PREFERRED_ROOTS`
   first (the adapter registers FlashInfer's NCCL discovery: `NCCL_HOME`, then
   the `nvidia-nccl-cu13` wheel), then `MEGAMOE_NCCL_ROOT`, then the NCCL
@@ -216,7 +349,11 @@ compile bucket up to `max_tokens_per_rank` and suballocates all of them in
 one collective order. With `p2p_split` the arena additionally holds one
 shadow segment per cross-NUMA peer (4 for EP8) and a control region whose
 return rows take `2 * n_cross * 2 * T * topk * (16 + 2 * hidden)` bytes for
-`T = max_tokens_per_rank` (DSv4.1-Flash: about 1 MB per token).
+`T = max_tokens_per_rank` (DSv4.1-Flash: about 1 MB per token). If any
+bucket uses the chunked dispatch the region adds `n_cross * T * hidden` bytes
+of staged rows and grows the inbox / txrec records by `T * (4 + scale row +
+4 * topk)` bytes each; the owner combine adds `n_cross * T * (topk + 1) * 4`
+bytes.
 
 Layers with identical geometry share activation, routing, K1/K2 scratch, and
 combine buffers through FlashInfer's process-level workspace pool. Each layer

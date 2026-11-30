@@ -27,6 +27,20 @@ Topologies (DP1/TP1):
   (``MEGAMOE_P2P_DOMAIN=host``; the other host's 8 peers through GIN);
   ``p2p_split`` only.
 
+Knob ``rank_local_combine`` (``on``/``off``) selects owner-rank BF16
+pre-reduction before token-back; it changes the numerical contract (one
+extra BF16 rounding per owner rank, see the package README), so an entry sets
+it only where the reference check passed. A caller override of
+``rank_local_combine``, or a caller-forced path it cannot run with, wins.
+
+Knob ``dispatch_warps`` (1/2/4) is the K1 dispatch warp count; it is not a
+``MegaMoEHeuristicOverrides`` field but the dispatch value that
+``heuristic.select_config_and_dispatch`` returns (``Sm120JitConfig.
+dispatch_warp_count``; an explicit JIT value wins).
+
+``MEGAMOE_TUNED_TABLE=0`` (read once per process) ignores the table, as if no
+anchor existed; the tuning tools run every trial that way.
+
 The table is a performance hint. Explicit overrides always win, and shapes,
 topologies, devices or backends it does not cover fall back to the
 rule-based selector (``rule_backend`` for the cross-NUMA backend,
@@ -37,6 +51,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Optional, Tuple
@@ -46,7 +61,9 @@ _PATH = Path(__file__).with_name("tuned_table.json")
 
 @lru_cache(maxsize=1)
 def _load() -> dict:
-    if not _PATH.exists():
+    # MEGAMOE_TUNED_TABLE=0 ignores the table (the tuner measures every trial
+    # relative to the rule-based selection this way).
+    if not _PATH.exists() or os.environ.get("MEGAMOE_TUNED_TABLE", "1") == "0":
         return dict(schema=1, tables=[])
     data = json.loads(_PATH.read_text())
     if data.get("schema") != 1:
@@ -206,7 +223,7 @@ def overrides_for(knobs: dict) -> dict:
         out["k2_warps"] = int(knobs["k2_warps"])
     if knobs.get("k2_ready_queue_bundle") is not None:
         out["ready_queue_bundle"] = int(knobs["k2_ready_queue_bundle"])
-    for key in ("k2_tail_reclaim", "fc1_utility_postprocess", "push_dispatch"):
+    for key in ("k2_tail_reclaim", "fc1_utility_postprocess", "push_dispatch", "rank_local_combine"):
         if knobs.get(key) is not None:
             out[key] = knobs[key] == "on"
     if knobs.get("weight_eviction_policy") is not None:

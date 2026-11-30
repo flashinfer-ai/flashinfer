@@ -22,6 +22,7 @@ SLOTS = (
     ("t0", "max"),            # caller stream, right after the start event
     ("sender_in", "min"),
     ("sender_out", "max"),
+    ("sender_rec_out", "max"),  # chunked xnuma dispatch: last record put issued
     ("k1_entry", "min"),
     ("k1_entry_last", "max"),
     ("k1_bar0", "max"),       # CTA 0 dispatch warps: after the reset barrier
@@ -37,11 +38,14 @@ SLOTS = (
     ("k1_pull_exit_min", "min"),  # first dispatch warp out of the pull loop
     ("k1_row_min", "min"),    # first pulled row published
     ("k1_row_max", "max"),    # last pulled row published
+    ("k1_xchunk_last", "max"),  # chunked xnuma dispatch: last cross-chunk wait satisfied
     ("k1_exit", "max"),
     ("k2_entry", "min"),
     ("k2_first_tile", "min"),
     ("k2_last_tile", "max"),
     ("k2_exit", "max"),
+    ("fwd_first_put", "min"),  # forwarder: first return put issued
+    ("fwd_last_put", "max"),   # forwarder: last return put issued
     ("fwd_out", "max"),
     ("scatter_in", "min"),
     ("scatter_wait", "max"),
@@ -52,9 +56,10 @@ SLOTS = (
     ("pull_choose_ns", "add"),
     ("pull_fetch_ns", "add"),     # TMA load issue .. TMA store retired
     ("pull_publish_ns", "add"),
+    ("pull_xwait_ns", "add"),     # chunked xnuma dispatch: wait for a cross row's chunk
 )
 SLOT = {name: i for i, (name, _) in enumerate(SLOTS)}
-N_SLOTS = 32
+N_SLOTS = 40
 _INT64_MAX = (1 << 63) - 1
 
 _buffers = {}

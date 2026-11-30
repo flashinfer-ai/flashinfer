@@ -28,7 +28,7 @@ from .custom_ext import Sm120SwapABMxfp8Fc12SchedExtension
 from .fc1_fc2_fuse_sched import BlockPhase, MoEFusedFc12SchedulerParams
 from .megamoe_kernel import Sm120MegaMoEMxfp8SwapABKernel
 from .moe_persistent_scheduler import WorkTileState
-from .moe_utils import spin_wait, spin_wait_i32_ge_inline
+from .moe_utils import hot_weight_tile, spin_wait, spin_wait_i32_ge_inline
 from .sm120_mma import (
     MMA_N,
     issue_m64n8k32_mxfp8_packed_sfb,
@@ -400,6 +400,14 @@ class Sm120Fc2CombineN16DualGroupKernel(Sm120MegaMoEMxfp8SwapABKernel):
                     if cutlass.const_expr(self.mma_tiler_sfa[0] != self.mma_tiler[0]):
                         sfa_tile_m = mma_tile_m // cutlass.Int32(self.mma_tiler_sfa[0] // self.mma_tiler[0])
                     tAgSFA_slice = tAgSFA[None, sfa_tile_m, None, 0]
+                # Weight L2 hint for this tile (hot_weight_policy): evict_first except for
+                # the tiles of a multi-token-tile expert under the grouped K1 publish.
+                weight_cache_policy = cutlass.Int64(
+                    0x12F0000000000000 if self.weight_eviction_policy == "evict_first" else 0
+                )
+                if cutlass.const_expr(self.hot_weight_normal_eviction):
+                    if hot_weight_tile(work_tile_info, self.mma_tiler[1]):
+                        weight_cache_policy = cutlass.Int64(0)
                 a_producer.reset()
                 peek_ab_empty_status = a_producer.try_acquire()
                 for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
@@ -426,10 +434,7 @@ class Sm120Fc2CombineN16DualGroupKernel(Sm120MegaMoEMxfp8SwapABKernel):
                         tma_atom_fc2_weight,
                         tAgA_slice[None, handle.count],
                         tAsA[None, handle.index],
-                        cache_policy=cutlass.Int64(
-                            0x12F0000000000000
-                            if self.weight_eviction_policy == "evict_first" else 0
-                        ),
+                        cache_policy=weight_cache_policy,
                         tma_bar_ptr=handle.barrier,
                         tma_desc_ptr=desc_ptr_a,
                         mcast_mask=a_full_mcast_mask,
@@ -872,6 +877,10 @@ class Sm120Fc2CombineN16DualGroupKernel(Sm120MegaMoEMxfp8SwapABKernel):
                                 tile_ldsm_qmma_ns += (
                                     read_globaltimer() - tile_compute_start
                                 )
+                    # The A/B stages are refilled by TMA (async proxy) once released; order
+                    # this warp's ldmatrix/ld.shared reads (generic proxy) before the release,
+                    # or a fast (L2-prefetched) refill can overwrite rows still being read.
+                    cute.arch.fence_view_async_shared()
                     handle_a.release()
                     handle_b.release()
                 if cutlass.const_expr(green_trace is not None):

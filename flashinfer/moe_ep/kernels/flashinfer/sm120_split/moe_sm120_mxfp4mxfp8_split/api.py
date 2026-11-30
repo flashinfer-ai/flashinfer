@@ -19,6 +19,8 @@ from .heuristic import (
     MegaMoEHeuristicInput,
     MegaMoEHeuristicOverrides,
     MegaMoEKernelConfig,
+    select_mainloop_opt,
+    RESET_BARRIER_ELISION_MAX_K1_CTAS,
     select_megamoe_config,
     select_config_and_dispatch,
 )
@@ -48,7 +50,16 @@ from .jit_config import Sm120JitConfig
 # and one fence per published K1 ready tile.
 # ABI45: t=0 FC1 weight prefetch with static K1 ready-queue positions
 # (MegaMoEKernelConfig.k1_t0_prefetch).
-KERNEL_CACHE_ABI = 45
+# ABI46: proxy fence before every K2 consumer A/B stage release.
+# ABI48: expert-grouped K1 publish (mainloop_opt bit 64) for any K1 tile, on
+# by default for p2p_direct EP4 decode; K1 reset-barrier elision under the
+# K2 finalizer (token_comm.reset_barrier_elided).
+# ABI49: p2p_split chunked cross-NUMA dispatch (record-first commit, per-chunk
+# commits waited in the K1 pull; XnumaLayout.chunks).
+# ABI50: rank-local combine at EP > top-k (owner partial at the token's first
+# top-k slot routed to that owner), p2p_split K2-side RLC return queue and
+# forwarder-side owner combine (XnumaLayout.rlc / ocomb).
+KERNEL_CACHE_ABI = 50
 
 
 @dataclass(frozen=True)
@@ -250,7 +261,12 @@ def _resolve_jit_config(
     problem: MegaMoEProblemSpec,
     kernel: MegaMoEKernelConfig,
     jit: Sm120JitConfig,
+    ep_numa_split: bool = False,
 ) -> Sm120JitConfig:
+    if jit.mainloop_opt is None:
+        jit = replace(jit, mainloop_opt=select_mainloop_opt(
+            problem.expert_parallel_size, kernel, ep_numa_split,
+            tokens_per_rank=problem.tokens_per_rank))
     if jit.dispatch_warp_count is not None:
         return jit
     if kernel.k1_ctas_per_sm == 2:
@@ -313,11 +329,11 @@ def select_compile_spec(
         dispatch = 1  # dual K1 residency needs one dispatch warp
     if dispatch is not None and jit_config.dispatch_warp_count is None:
         jit_config = replace(jit_config, dispatch_warp_count=dispatch)
-    jit_config = _resolve_jit_config(problem, kernel, jit_config)
+    jit_config = _resolve_jit_config(problem, kernel, jit_config, ep_numa_split)
     # Automatic hints require the measured default code generation; explicit
     # weight and activation overrides are independently honored.
     reference_jit = _resolve_jit_config(
-        problem, kernel, Sm120JitConfig(dispatch_warp_count=dispatch))
+        problem, kernel, Sm120JitConfig(dispatch_warp_count=dispatch), ep_numa_split)
     if jit_config != reference_jit:
         updates = {name: "default" for name in
                    ("weight_eviction_policy", "activation_eviction_policy")
@@ -334,7 +350,7 @@ def select_compile_spec(
 def build_split_kernels(spec: MegaMoECompileSpec) -> SplitKernelBundle:
     """Construct K1/K2/K2-tail objects without benchmark-runner dependencies."""
 
-    if spec.jit.dispatch_warp_count is None:
+    if spec.jit.dispatch_warp_count is None or spec.jit.mainloop_opt is None:
         spec = replace(
             spec,
             jit=_resolve_jit_config(spec.problem, spec.kernel, spec.jit),
@@ -433,6 +449,10 @@ def build_split_kernels(spec: MegaMoECompileSpec) -> SplitKernelBundle:
     # The flag is part of the immutable compile spec/cache key. Only K1
     # consumes the extra descriptor and handoff barriers; K2 stays unchanged.
     k1.fc1_utility_postprocess = config.fc1_utility_postprocess
+    if config.k1_ctas_per_sm == 2 and getattr(k1, "k1_dual_n64", False):
+        raise ValueError(
+            "mainloop_opt bit 4 (K1 dual-N64, 13+ warps) requires k1_ctas_per_sm=1"
+        )
     if config.k1_ctas_per_sm == 2:
         # Dual residency: natural register allocation (no warpgroup
         # realloc) so two CTAs fit per SM; callers double the K1 grid.
@@ -514,6 +534,9 @@ def build_split_kernels(spec: MegaMoECompileSpec) -> SplitKernelBundle:
     # The dual-N8 policy reserves the twelfth role in the config/cache key but
     # physically omits the idle aux warp at launch.
     expected_threads = 32 * (11 if config.k2_warps == 12 else config.k2_warps)
+    if getattr(k2, "k2_dual_n64", False):
+        # mainloop_opt bit 8: eight compute warps plus four producer roles.
+        expected_threads = 32 * 12
     if k2.threads_per_cta != expected_threads:
         raise RuntimeError(
             f"K2 requested {expected_threads} threads, got {k2.threads_per_cta}"
@@ -525,6 +548,15 @@ def build_split_kernels(spec: MegaMoECompileSpec) -> SplitKernelBundle:
             kernel.weight_eviction_policy = config.weight_eviction_policy
             kernel.activation_eviction_policy = config.activation_eviction_policy
             kernel.weight_prefetch_ahead = config.weight_prefetch_ahead
+    # Every call then ends with the finalizer's peer barriers after K1/K2
+    # drained; K1 may elide its replay-entry barrier
+    # (token_comm.reset_barrier_elided, MEGA_SPLIT_ELIDE_RESET_BARRIER).
+    # Scoped to K1 grids of at most RESET_BARRIER_ELISION_MAX_K1_CTAS
+    # resident CTAs (see heuristic).
+    k1.token_comm.call_end_barrier = (
+        k2_finalizer is not None
+        and config.k1_sms * config.k1_ctas_per_sm <= RESET_BARRIER_ELISION_MAX_K1_CTAS
+    )
     workspace_sizes = k1.get_workspace_sizes()
     peers = [k2]
     if k2_drain is not None:
