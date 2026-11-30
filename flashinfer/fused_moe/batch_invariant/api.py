@@ -809,7 +809,13 @@ def permute_plan(
     ``(..., dest_pad [T, k] int32, pos_pad [Tk] int32)`` follow -- the positions with the groups padded to ``pad_align``
     rows and the padded position of every dense row (the block-scaled classes' dense packing: the rows dense, the scale
     factors at the padded positions). The same integers as ``route_plan``'s forms."""
-    from .permute import PLAN_BLOCK, get_compiled_plan, get_compiled_plan_multi
+    from .permute import (
+        PLAN_BLOCK,
+        THREADS,
+        get_compiled_plan,
+        get_compiled_plan_multi,
+        plan_threads,
+    )
 
     if not 1 <= E <= MAX_E:
         raise ValueError(
@@ -850,7 +856,8 @@ def permute_plan(
             flat, counts, dest, src, dest_pad, pos_pad, hist_blk, n, E, nb
         )
     else:
-        get_compiled_plan(align, dual, pad_align)(
+        # the dual form's CTA width follows the slot count (`plan_threads`: a placement of the same tables)
+        get_compiled_plan(align, dual, pad_align, plan_threads(n) if dual else THREADS)(
             flat, counts, dest, src, dest_pad, pos_pad, n, E
         )
     if dual:
