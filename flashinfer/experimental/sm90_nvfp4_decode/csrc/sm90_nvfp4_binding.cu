@@ -17,6 +17,9 @@
 // Destination-passing style: every output and workspace view is allocated by the Python backend
 // (flashinfer/experimental/sm90_nvfp4_decode/backend.py), which also validates shapes first; the
 // checks here are the last line of defence against misuse from other callers.
+#include <cmath>
+#include <cstdint>
+
 #include "sm90_nvfp4_decode.cuh"
 #include "tvm_ffi_utils.h"
 
@@ -48,6 +51,12 @@ void sm90_nvfp4_paged_decode(TensorView q, TensorView kv_cache, TensorView block
   CHECK_DEVICE(block_tables, q);
   CHECK_DEVICE(seq_lens, q);
   CHECK_DEVICE(out, q);
+  CHECK_DEVICE(o_partial, q);
+  CHECK_DEVICE(ml_partial, q);
+  // TMA bulk copies need a 16-byte-aligned source; the page stride (9216) keeps every page aligned
+  // once the base is.
+  TVM_FFI_ICHECK(reinterpret_cast<uintptr_t>(kv_cache.data_ptr()) % 16 == 0)
+      << "kv_cache must start at a 16-byte-aligned address";
   const int64_t batch = q.size(0), num_qo_heads = q.size(1), num_kv_heads = kv_cache.size(1);
   TVM_FFI_ICHECK_EQ(q.size(2), kHeadDim) << "head_dim must be 128";
   TVM_FFI_ICHECK_EQ(kv_cache.size(2), kPageBytes)
@@ -59,6 +68,10 @@ void sm90_nvfp4_paged_decode(TensorView q, TensorView kv_cache, TensorView block
       << "num_qo_heads / num_kv_heads must be 4 or 8, got " << group;
   TVM_FFI_ICHECK_EQ(block_tables.size(0), batch);
   TVM_FFI_ICHECK_EQ(seq_lens.size(0), batch);
+  // The launch puts the batch in grid.z (limit 65535); stage bounds are computed in int32.
+  TVM_FFI_ICHECK(batch <= 65535) << "batch must be at most 65535";
+  TVM_FFI_ICHECK(block_tables.size(1) <= (int64_t{INT32_MAX} - 256) / 64)
+      << "max_num_pages too large: 64 * max_num_pages must stay well below 2^31";
   TVM_FFI_ICHECK(num_splits >= 1) << "num_splits must be >= 1";
   TVM_FFI_ICHECK_EQ(o_partial.numel(), batch * num_kv_heads * num_splits * group * kHeadDim);
   TVM_FFI_ICHECK_EQ(ml_partial.numel(), batch * num_kv_heads * num_splits * group * 2);
@@ -68,7 +81,10 @@ void sm90_nvfp4_paged_decode(TensorView q, TensorView kv_cache, TensorView block
   if (maybe_lse.has_value()) {
     TensorView lse = maybe_lse.value();
     CHECK_INPUT_AND_TYPE(lse, dl_float32);
-    TVM_FFI_ICHECK_EQ(lse.numel(), batch * num_qo_heads) << "lse must be [batch, num_qo_heads]";
+    CHECK_DEVICE(lse, q);
+    CHECK_DIM(2, lse);
+    TVM_FFI_ICHECK(lse.size(0) == batch && lse.size(1) == num_qo_heads)
+        << "lse must be [batch, num_qo_heads]";
     lse_ptr = static_cast<float*>(lse.data_ptr());
   }
 
@@ -90,6 +106,10 @@ void sm90_nvfp4_paged_decode(TensorView q, TensorView kv_cache, TensorView block
   // and V.
   p.score_mul = static_cast<float>(sm_scale * 1.4426950408889634 * k_scale * 16384.0);
   p.out_mul = static_cast<float>(v_scale * 16384.0);
+  // The 2^14 factors must not overflow FP32 (the Python API takes any positive finite scale).
+  TVM_FFI_ICHECK(std::isfinite(p.score_mul) && p.score_mul > 0.f && std::isfinite(p.out_mul) &&
+                 p.out_mul > 0.f)
+      << "sm_scale * k_scale * 2^14 and v_scale * 2^14 must be positive and finite in fp32";
 
   ffi::CUDADeviceGuard device_guard(q.device().device_id);
   const cudaStream_t stream = get_stream(q.device());

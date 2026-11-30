@@ -69,7 +69,7 @@ def _time(fn, cupti):
 def bench_nvfp4(b, s, splits_list, cupti):
     dev = "cuda"
     q = torch.randn(b, HQ, D, device=dev, dtype=torch.bfloat16)
-    npg = s // PAGE
+    npg = -(-s // PAGE)  # round up: seq_lens = s may end inside the last page
     bt = torch.arange(b * npg, dtype=torch.int32, device=dev).view(b, npg)
     seq_lens = torch.full((b,), s, dtype=torch.int32, device=dev)
     # random E2M1 codes, every E4M3 block scale 1.0
@@ -256,6 +256,9 @@ def main():
         if not args.no_fa2:
             for fmt in fa2:
                 for pg in map(int, args.fa2_pages.split(",")):
+                    # as for XQA: a partial last page would time a shorter context
+                    if s % pg:
+                        continue
                     for tc in (False, True):
                         try:
                             fa2[fmt][(pg, tc)] = bench_fa2(
@@ -272,7 +275,8 @@ def main():
         t_def, t_best = r4[dflt][0], r4[best][0]
         print(
             f"{b:4d} {s:7d} | {t_def:10.4f} ms (sp {dflt:2d}) | {t_best:10.4f} ms (sp {best:2d}) | "
-            f"{t_x:9.4f} ms (p{pbest:3d}) | {t_f8:9.4f} ms ({_tag(k8)}) | {t_f4:9.4f} ms ({_tag(k4)}) | "
+            f"{t_x:9.4f} ms ({f'p{pbest:3d}' if pbest is not None else ' n/a'}) | "
+            f"{t_f8:9.4f} ms ({_tag(k8)}) | {t_f4:9.4f} ms ({_tag(k4)}) | "
             f"{t_x / t_def:5.2f}x {t_f8 / t_def:5.2f}x {t_f4 / t_def:5.2f}x",
             flush=True,
         )

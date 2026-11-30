@@ -300,6 +300,9 @@ def test_decode_cuda_graph_replay():
         "head_dim_64",
         "cache_bytes",
         "block_table_int64",
+        "cache_misaligned",
+        "workspace_misaligned",
+        "lse_flat",
     ],
 )
 def test_decode_rejects_unsupported(case):
@@ -318,6 +321,16 @@ def test_decode_rejects_unsupported(case):
     cache = _pool(1, H, dev)
     if case == "cache_bytes":
         cache = cache[..., :8704].contiguous()
+    # a contiguous view that starts one byte into its storage
+    if case == "cache_misaligned":
+        buf = torch.empty(cache.numel() + 16, dtype=torch.uint8, device=dev)
+        cache = buf[1 : 1 + cache.numel()].view(cache.shape)
+    ws = None
+    if case == "workspace_misaligned":
+        ws = torch.empty(1 << 20, dtype=torch.uint8, device=dev)[1:]
+    lse = None
+    if case == "lse_flat":
+        lse = torch.empty(H * G, dtype=torch.float32, device=dev)
     bt = torch.zeros(
         1,
         1,
@@ -326,11 +339,13 @@ def test_decode_rejects_unsupported(case):
     )
     seq_lens = torch.ones(1, dtype=torch.int32, device=dev)
     with pytest.raises(ValueError):
-        sm90_nvfp4_batch_decode_with_kv_cache(q, cache, None, bt, seq_lens, 1.0, 1.0)
+        sm90_nvfp4_batch_decode_with_kv_cache(
+            q, cache, ws, bt, seq_lens, 1.0, 1.0, lse=lse, return_lse=lse is not None
+        )
 
 
 @requires_sm90
-@pytest.mark.parametrize("bad_scale", [0.0, -1.0, float("nan"), float("inf")])
+@pytest.mark.parametrize("bad_scale", [0.0, -1.0, float("nan"), float("inf"), 1e35])
 def test_decode_rejects_bad_global_scale(bad_scale):
     from flashinfer.decode import sm90_nvfp4_batch_decode_with_kv_cache
 
@@ -342,3 +357,46 @@ def test_decode_rejects_bad_global_scale(bad_scale):
         sm90_nvfp4_batch_decode_with_kv_cache(
             q, _pool(1, H, dev), None, bt, seq_lens, bad_scale, 1.0
         )
+
+
+# layout edge cases (CPU)
+
+
+def test_page_tables_returns_a_copy():
+    t = layout.page_tables()
+    t.zero_()
+    assert not torch.equal(t, layout.page_tables())
+
+
+def test_pack_pages_empty_batch():
+    out = layout.pack_pages(
+        torch.zeros(0, 1, layout.PAGE_SIZE, D, dtype=torch.uint8),
+        torch.zeros(0, 1, layout.PAGE_SIZE, layout.NUM_SCALE_GROUPS, dtype=torch.uint8),
+        torch.zeros(0, 1, layout.PAGE_SIZE, D, dtype=torch.uint8),
+        torch.zeros(0, 1, layout.PAGE_SIZE, layout.NUM_SCALE_GROUPS, dtype=torch.uint8),
+    )
+    assert out.shape == (0, 1, layout.PAGE_BYTES)
+
+
+def test_unpack_pages_byte_offset_view():
+    g = torch.Generator().manual_seed(0)
+    page = torch.randint(
+        0, 256, (1, 1, layout.PAGE_BYTES), dtype=torch.uint8, generator=g
+    )
+    storage = torch.empty(layout.PAGE_BYTES + 1, dtype=torch.uint8)
+    view = storage[1:].view(1, 1, layout.PAGE_BYTES)
+    view.copy_(page)
+    for a, b in zip(layout.unpack_pages(view), layout.unpack_pages(page), strict=False):
+        assert torch.equal(a, b)
+
+
+def test_dequantize_is_fp32_under_float64_default():
+    old = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float64)
+    try:
+        codes = torch.zeros(1, D, dtype=torch.uint8)
+        # 0x38 is E4M3 1.0
+        sf = torch.full((1, layout.NUM_SCALE_GROUPS), 0x38, dtype=torch.uint8)
+        assert layout.dequantize(codes, sf, 1.0).dtype == torch.float32
+    finally:
+        torch.set_default_dtype(old)

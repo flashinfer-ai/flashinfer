@@ -29,7 +29,7 @@ and vice versa.
 
 | | |
 |---|---|
-| GPU | compute capability 9.0 (`sm_90a`), CUDA 12.3+ |
+| GPU | compute capability 9.0 (`sm_90a`), CUDA 12.8+ (FlashInfer's JIT passes `--compress-mode=size`, an nvcc 12.8 option) |
 | head dim | 128 |
 | query heads per kv head | 4 or 8 |
 | page size | 64 tokens |
@@ -40,7 +40,10 @@ and vice versa.
 Not supported: sliding window, logits soft-cap, attention sinks inside the kernel, speculative
 decode (`q_len_per_req > 1`), other head dims or ratios. Attention-sink tokens kept outside the
 cache can be merged by the caller through the returned LSE (e.g. `flashinfer.cascade.merge_state`).
-Preconditions not checked on the device: `1 <= seq_lens[b] <= 64 * max_num_pages`.
+Preconditions not checked on the device: `1 <= seq_lens[b] <= 64 * max_num_pages`, and every
+`block_tables[b, j]` with `64 * j < seq_lens[b]` is a valid page id in `[0, num_pages)` (the kernel copies those
+pages by TMA without a range check, as FlashInfer's other paged kernels do). Checked on the host: `kv_cache` and
+`workspace_buffer` start at 16-byte-aligned addresses on the query's device; `batch_size <= 65535`.
 
 ## Page layout contract
 

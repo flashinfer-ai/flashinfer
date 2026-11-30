@@ -415,7 +415,8 @@ def sm90_nvfp4_batch_decode_with_kv_cache(
         uint8 with at least ``workspace_size(batch_size, num_kv_heads, group_size, num_splits)`` bytes
         (``flashinfer.experimental.sm90_nvfp4_decode.backend``); allocated per call when ``None``.
     block_tables : torch.Tensor
-        int32 ``[batch_size, max_num_pages]`` page ids per request.
+        int32 ``[batch_size, max_num_pages]`` page ids per request. Entries that cover a token below
+        ``seq_lens[b]`` must be valid page ids (not checked on the device).
     seq_lens : torch.Tensor
         int32 ``[batch_size]`` KV lengths, each in ``[1, 64 * max_num_pages]`` (not checked on the device).
     k_scale, v_scale : float

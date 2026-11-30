@@ -227,7 +227,8 @@ def _page_tables_cpu() -> torch.Tensor:
 
 def page_tables(device: torch.device | str = "cpu") -> torch.Tensor:
     """Page-local position tables of the layout (see ``TABLE_SIZE``), int32 [17664] on ``device``."""
-    return _page_tables_cpu().to(device)
+    # a copy: callers must not alter the cached table
+    return _page_tables_cpu().to(device, copy=True)
 
 
 def _split_tables(tab: torch.Tensor):
@@ -259,8 +260,12 @@ def unpack_pages(
         page_tables(kv_cache.device)
     )
     P, H = kv_cache.shape[:2]
+    # clone: fresh, aligned storage (a view may start at any byte, and .view(int32) needs 4)
     kw = (
-        kv_cache[..., K_CODE_OFF:K_SCALE_OFF].contiguous().view(torch.int32).long()
+        kv_cache[..., K_CODE_OFF:K_SCALE_OFF]
+        .clone(memory_format=torch.contiguous_format)
+        .view(torch.int32)
+        .long()
         & 0xFFFFFFFF
     )
     kw = kw.reshape(P, H, PAGE_SIZE, 16)
@@ -270,7 +275,12 @@ def unpack_pages(
     k_sf = kv_cache[..., K_SCALE_OFF:V_CODE_OFF][..., kspos].reshape(
         P, H, PAGE_SIZE, NUM_SCALE_GROUPS
     )
-    vw = kv_cache[..., V_CODE_OFF:V_SCALE_OFF].contiguous().view(torch.int32).long()
+    vw = (
+        kv_cache[..., V_CODE_OFF:V_SCALE_OFF]
+        .clone(memory_format=torch.contiguous_format)
+        .view(torch.int32)
+        .long()
+    )
     vw = vw & 0xFFFFFFFF  # (P, H, 1024)
     v_codes = _codes_from_words(
         torch.gather(vw, 2, vword.view(1, 1, -1).expand(P, H, -1)), vbits
@@ -291,7 +301,7 @@ def dequantize(
     codes: torch.Tensor, sf: torch.Tensor, global_scale: float
 ) -> torch.Tensor:
     """E2M1 codes (..., 128) uint8 and E4M3 scale bytes (..., 8) uint8 -> fp32 values (..., 128)."""
-    grid = torch.tensor(E2M1_GRID, device=codes.device)
+    grid = torch.tensor(E2M1_GRID, dtype=torch.float32, device=codes.device)
     c = codes.long()
     mag = grid[c & 7]
     val = torch.where((c & 8) != 0, -mag, mag)
@@ -330,12 +340,18 @@ def pack_pages(
     )
     out = torch.empty(P, H, PAGE_BYTES, dtype=torch.uint8, device=k_codes.device)
     out[..., K_CODE_OFF:K_SCALE_OFF] = (
-        _words_from_codes(k_codes, kword, kbits, 16).view(torch.uint8).reshape(P, H, -1)
+        _words_from_codes(k_codes, kword, kbits, 16)
+        .view(torch.uint8)
+        .reshape(P, H, K_SCALE_OFF - K_CODE_OFF)  # explicit sizes: P may be 0
     )
-    out[..., K_SCALE_OFF + kspos] = k_sf.reshape(P, H, -1)
-    v_words = _words_from_codes(v_codes.reshape(P, H, -1), vword, vbits, 1024)
-    out[..., V_CODE_OFF:V_SCALE_OFF] = v_words.view(torch.uint8).reshape(P, H, -1)
-    out[..., V_SCALE_OFF + vspos] = v_sf.reshape(P, H, -1)
+    out[..., K_SCALE_OFF + kspos] = k_sf.reshape(P, H, kspos.numel())
+    v_words = _words_from_codes(
+        v_codes.reshape(P, H, PAGE_SIZE * HEAD_DIM), vword, vbits, 1024
+    )
+    out[..., V_CODE_OFF:V_SCALE_OFF] = v_words.view(torch.uint8).reshape(
+        P, H, V_SCALE_OFF - V_CODE_OFF
+    )
+    out[..., V_SCALE_OFF + vspos] = v_sf.reshape(P, H, vspos.numel())
     return out
 
 

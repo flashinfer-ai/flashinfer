@@ -61,6 +61,11 @@ def _check_global_scale(name: str, value: float) -> float:
         raise ValueError(
             f"{name} must be a positive finite global decode scale, got {value}"
         )
+    # the kernel folds 2^14 (E2M1 bit placement) into the scale in fp32
+    if value * 16384.0 > 3.0e38:
+        raise ValueError(
+            f"{name} is too large for fp32 after the 2^14 factor, got {value}"
+        )
     return value
 
 
@@ -81,6 +86,8 @@ def check_kv_cache(kv_cache: torch.Tensor) -> None:
         )
     if not kv_cache.is_contiguous():
         raise ValueError("kv_cache must be contiguous")
+    if kv_cache.data_ptr() % 16 != 0:  # TMA bulk copies need a 16-byte-aligned source
+        raise ValueError("kv_cache must start at a 16-byte-aligned address")
 
 
 def default_num_splits(batch_size: int, num_kv_heads: int, device: torch.device) -> int:
@@ -145,6 +152,8 @@ def decode(
         )
     check_kv_cache(kv_cache)
     batch_size, num_qo_heads = query.shape[:2]
+    if batch_size > 65535:  # the launch puts the batch in grid.z
+        raise ValueError(f"batch_size must be at most 65535, got {batch_size}")
     num_kv_heads = kv_cache.shape[1]
     if num_kv_heads == 0 or num_qo_heads % num_kv_heads != 0:
         raise ValueError("num_qo_heads must be a multiple of num_kv_heads")
@@ -178,11 +187,16 @@ def decode(
         workspace_buffer = torch.empty(need, dtype=torch.uint8, device=query.device)
     elif workspace_buffer.dtype != torch.uint8 or workspace_buffer.numel() < need:
         raise ValueError(f"workspace_buffer must be uint8 with at least {need} bytes")
+    elif workspace_buffer.device != query.device:
+        raise ValueError("workspace_buffer must be on the query's device")
+    elif workspace_buffer.data_ptr() % 16 != 0:
+        raise ValueError("workspace_buffer must start at a 16-byte-aligned address")
     o_partial, ml_partial = _carve(
         workspace_buffer.view(-1), batch_size, num_kv_heads, group_size, num_splits
     )
     if out is None:
-        out = torch.empty_like(query)
+        # contiguous even when query is a strided view
+        out = torch.empty(query.shape, dtype=query.dtype, device=query.device)
     elif (
         out.shape != query.shape
         or out.dtype != torch.bfloat16
@@ -192,6 +206,15 @@ def decode(
     if return_lse and lse is None:
         lse = torch.empty(
             batch_size, num_qo_heads, dtype=torch.float32, device=query.device
+        )
+    elif lse is not None and (
+        lse.shape != (batch_size, num_qo_heads)
+        or lse.dtype != torch.float32
+        or lse.device != query.device
+        or not lse.is_contiguous()
+    ):
+        raise ValueError(
+            "lse must be a contiguous float32 tensor [batch_size, num_qo_heads] on the query's device"
         )
     _module().sm90_nvfp4_paged_decode(
         query.contiguous(),
