@@ -66,8 +66,10 @@ from .api import (
     CuTileNvfp4Bf16Config,
     CuTileNvfp4Config,
     CuteDslConfig,
+    FireflyNvfp4Config,
     BatchInvariantBf16Config,
     BatchInvariantFp8PerTensorConfig,
+    BatchInvariantFp4Config,
     FrostLowLatencyConfig,
     MoEActivationPack,
     MoEConfig,
@@ -113,6 +115,7 @@ from .runners import (
     CuTileNvfp4Bf16Runner,
     CuTileNvfp4Runner,
     CuteDslRunner,
+    FireflyNvfp4Runner,
     PrimsTsRunner,
     SM12xFp8Runner,
     SM12xMxfp8Mxfp4Runner,
@@ -132,6 +135,7 @@ from .backends.frost_low_latency.runner import FrostLowLatencyRunner
 from .backends.specialized.runner import SpecializedMoERunner
 from .batch_invariant.runner import BatchInvariantMoeRunner
 from .batch_invariant.runner_fp8 import BatchInvariantFp8PerTensorRunner
+from .batch_invariant.runner_fp4 import BatchInvariantFp4Runner
 from .utils import map_to_hybrid_bucket
 
 # Concrete host runners for configured candidates; device kernel loading stays deferred.
@@ -169,6 +173,7 @@ _RunnerT = Union[
     CuTileNvfp4Bf16Runner,
     CuTileNvfp4Runner,
     CuteDslRunner,
+    FireflyNvfp4Runner,
     PrimsTsRunner,
     SM12xFp8Runner,
     SM12xMxfp8Mxfp4Runner,
@@ -181,6 +186,7 @@ _RunnerT = Union[
     TrtllmMxInt4RoutedRunner,
     B12xNvfp4Runner,
     B12xW4A16Runner,
+    BatchInvariantFp4Runner,
     SpecializedMoERunner,
 ]
 
@@ -218,6 +224,7 @@ _BACKEND_RUNNERS: Dict[type, Type[_RunnerT]] = {
     CuTileNvfp4Bf16Config: CuTileNvfp4Bf16Runner,
     CuTileNvfp4Config: CuTileNvfp4Runner,
     CuteDslConfig: CuteDslRunner,
+    FireflyNvfp4Config: FireflyNvfp4Runner,
     PrimsTsConfig: PrimsTsRunner,
     SM12xFp8Config: SM12xFp8Runner,
     SM12xMxfp8Mxfp4Config: SM12xMxfp8Mxfp4Runner,
@@ -231,6 +238,7 @@ _BACKEND_RUNNERS: Dict[type, Type[_RunnerT]] = {
     B12xNvfp4Config: B12xNvfp4Runner,
     B12xW4A16Config: B12xW4A16Runner,
     BatchInvariantFp8PerTensorConfig: BatchInvariantFp8PerTensorRunner,
+    BatchInvariantFp4Config: BatchInvariantFp4Runner,
     SpecializedMoEConfig: SpecializedMoERunner,
 }
 
