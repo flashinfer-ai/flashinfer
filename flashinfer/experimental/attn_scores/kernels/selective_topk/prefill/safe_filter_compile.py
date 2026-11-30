@@ -37,7 +37,6 @@ def compile_filter(
     dsv4=False,
     aligned_k=False,
     glm_integer_period=0,
-    dsv32_short=False,
     glm_short_tile=False,
     glm_dual_kv=False,
     glm_prepare_sf=False,
@@ -262,7 +261,8 @@ def compile_filter(
         attrs.update(
             dsv4_integer_period=64, dsv4_integer_offset=32, dsv4_finite_integer=True
         )
-    if heads == 64 and k == 2048 and qkv == "fp8" and dsv32_short:
+    if heads == 64 and k == 2048 and qkv == "fp8":
+        # One head in eight takes the ALU ReLU; the rest use the FMA pipe.
         attrs.update(dsv4_integer_period=32)
     if heads == 32 and qkv == "mxfp4":
         attrs.update(glm_dual_kv=glm_dual_kv)

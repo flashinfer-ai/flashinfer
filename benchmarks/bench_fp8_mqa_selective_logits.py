@@ -1173,6 +1173,8 @@ def run_row(kv_len: int, args) -> dict:
         qkv_dtype=encoding,
         logits_dtype=logits_dtype,
         model_config=model,
+        deterministic=getattr(args, "deterministic", False),
+        sort=getattr(args, "sort", False),
     )
     staged = selective.input_buffers()
     staged["q"].copy_(q)
@@ -1444,6 +1446,16 @@ def main() -> None:
         "--logits-dtype", choices=("float32", "float16", "bfloat16"), default="float32"
     )
     parser.add_argument("--exact-oracle", action="store_true")
+    parser.add_argument(
+        "--deterministic",
+        action="store_true",
+        help="Break cutoff ties toward smaller token indices.",
+    )
+    parser.add_argument(
+        "--sort",
+        action="store_true",
+        help="Return each row's indices in ascending token order.",
+    )
     parser.add_argument(
         "--input-distribution",
         choices=("signed", "model"),

@@ -42,14 +42,14 @@ class FP8MQATopKWrapper:
     Length policies use physical K rows, including the queries' compressed keys.
 
     .. note::
-       Kimi-K3.1-Pro and GLM-5.3 share H32/D128/K2048/ratio-1. Shape inference
-       selects GLM-5.3. Naming Kimi selects a distinct policy only for
-       token-scaled FP8 with ``math_mode="relu_strict"``.
+       Kimi-K3.1-Pro and GLM-5.3 share H32/D128/K2048/ratio-1 and one
+       policy; shape inference selects GLM-5.3.
 
     .. note::
        ``logits_dtype`` defines score ordering, including conversion ties,
-       but does not always select internal storage. Kimi FP8 ``relu_strict``
-       normally uses FP32; full-domain DS-V4.1-Flash MXFP4 ``native_bf16``
+       but does not always select internal storage. H32/K2048 FP8
+       ``relu_strict`` with FP32 weights (Kimi-K3.1-Pro, GLM-5.3) normally
+       uses FP32; full-domain DS-V4.1-Flash MXFP4 ``native_bf16``
        normally uses BF16. Deterministic selection preserves ties introduced
        by conversion to the requested dtype.
        Budget scratch using the effective dtype: an FP32 tensor uses twice
@@ -101,8 +101,10 @@ class FP8MQATopKWrapper:
     capture inputs alive until the caller discards its graphs. Calls on a
     wrapper must be serialized. Output is shared int32[Q, top_k] storage with
     request-local indices and trailing -1 padding. Set ``deterministic=True``
-    to prefer smaller indices at the score cutoff. Set ``sort=True`` to return
-    the selected token indices in ascending order. Both flags default to False.
+    to prefer smaller indices at the score cutoff; NaN scores rank with -inf.
+    Set ``sort=True`` to return each row's indices in ascending token order
+    (index order, not score order as in ``flashinfer.top_k(sorted=True)``).
+    Both flags are fixed at construction and default to False.
     """
 
     is_experimental = True

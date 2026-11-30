@@ -9,7 +9,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Integer ReLU for bounded dot products and either-sign NaNs.
+"""ALU-pipe ReLU helpers for bounded dot products and either-sign NaNs.
+
+``integer_relu`` is a single NaN-propagating FMNMX: it takes the ALU pipe
+while the remaining heads use the FMA pipe (x + |x|), so the two ReLU forms
+balance the epilogue across both pipes.
 The caller must preserve its existing safe-path contract: E4M3FN D128, or
 MXFP4 D128 with every E8M0 scale byte <=159. The latter bounds the raw dot
 by 128*36*2**64, so the doubled-value ReLU trick cannot overflow either.
@@ -27,7 +31,7 @@ def integer_relu(x, *, loc=None, ip=None):
     r = llvm.inline_asm(
         cutlass.Float32.mlir_type,
         [cutlass.Float32(x).ir_value(loc=loc, ip=ip)],
-        "{ .reg .b32 bits; .reg .pred keep; mov.b32 bits,$1; setp.gt.s32 keep,bits,-8388608; selp.b32 $0,bits,0,keep; }",
+        "max.NaN.f32 $0,$1,0f00000000;",
         "=f,f",
         has_side_effects=False,
         loc=loc,

@@ -1167,6 +1167,8 @@ def _check_selective_capacity_padding(
         ("fp8", "native_fp16", torch.float16, torch.bfloat16, 64, 512),
         ("mxfp8", "native_fp16", torch.float16, torch.bfloat16, 4, 1024),
         ("mxfp8", "native_bf16", torch.bfloat16, torch.bfloat16, 32, 2048),
+        # Short rows take the exhaustive short-domain path for MXFP8 too.
+        ("mxfp8", "relu_strict", torch.float32, torch.float32, 32, 2048),
         ("mxfp4", "native_fp16", torch.float16, torch.bfloat16, 4, 1024),
         ("mxfp4", "native_bf16", torch.bfloat16, torch.bfloat16, 32, 2048),
         ("fp8", "relu_strict", torch.float32, torch.bfloat16, 4, 1024),
@@ -2045,7 +2047,11 @@ def test_model_logits_and_reduction_matrix(
     check(eager)
     engine = op._capacity_plan._engine
     effective = logits_dtype
-    if path == "kimi" and math_mode == "relu_strict":
+    if (
+        path in ("kimi", "glm")
+        and math_mode == "relu_strict"
+        and weights.dtype == torch.float32
+    ):
         effective = torch.float32
     if path in ("ds_full", "ds_publish") and math_mode == "native_bf16":
         effective = torch.bfloat16
@@ -2191,8 +2197,9 @@ def test_native_bf16_monotone_output_conversion(path, weight_scale, logits_dtype
 @pytest.mark.parametrize("weight_scale", [2.0**18, 2.0**-24])
 @pytest.mark.parametrize("logits_dtype", [torch.float16, torch.bfloat16])
 def test_fp32_monotone_output_conversion(weight_scale, logits_dtype):
+    # FP32 weights select the shared H32/K2048 FP32-ranking policy.
     test_model_logits_and_reduction_matrix(
-        "kimi", "relu_strict", logits_dtype, torch.bfloat16, weight_scale
+        "kimi", "relu_strict", logits_dtype, torch.float32, weight_scale
     )
 
 
@@ -4386,6 +4393,67 @@ def test_deterministic_candidate_layers(role, math_mode, logits, sort, determini
                 ),
             )
         assert op.repair_error.item() == 0
+
+
+@pytest.mark.parametrize("logits", [torch.float32, torch.bfloat16])
+def test_deterministic_consumer_nan_ties_at_negative_infinity(logits):
+    """NaN-scaled keys rank with -inf, as in full-domain scoring; ties go by index."""
+    _blackwell()
+    rows, keys = 16, 32768
+    one, six = 2, 7  # E2M1 codes for 1.0 and 6.0
+    q = torch.zeros(rows, 32, 64, dtype=torch.uint8, device="cuda")
+    q[:, :, (0, 16, 32, 48)] = one
+    qs = torch.full((rows, 32, 4), 127, dtype=torch.uint8, device="cuda")
+    weights = -torch.ones(rows, 32, device="cuda", dtype=torch.bfloat16)
+    block = torch.arange(keys, device="cuda") // 8
+    finite = block % 128 == 0
+    nan = ~finite & (block < 3584)
+    key = torch.zeros(keys, 64, dtype=torch.uint8, device="cuda")
+    key[:, (0, 16, 32, 48)] = torch.where(finite, one, six).to(torch.uint8)[:, None]
+    ks = torch.full((keys, 4), 127, dtype=torch.uint8, device="cuda")
+    ks[nan] = 255  # E8M0 NaN scale: NaN score.
+    ks[~finite & ~nan] = 254  # Overflowing dot, negative weights: -inf score.
+    op = FP8MQATopKWrapper(
+        max_context_length=keys,
+        max_chunk_size=rows,
+        max_batch_size=1,
+        num_keys=keys,
+        device="cuda",
+        num_heads=32,
+        top_k=512,
+        compression_ratio=1,
+        qkv_dtype="mxfp4",
+        logits_dtype=logits,
+        weights_dtype=weights.dtype,
+        math_mode="relu_strict",
+        model_config="DS-V4.1-Flash",
+        candidate_capacity=2048,
+        deterministic=True,
+        sort=True,
+    )
+    qo = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    kv = torch.tensor([0, keys], device="cuda", dtype=torch.int32)
+    op.plan(qo, kv)
+    latest = (keys - rows + torch.arange(rows, device="cuda", dtype=torch.int32)) // 8
+    blocks = (2 * torch.arange(2048, device="cuda", dtype=torch.int32)).repeat(rows, 1)
+    blocks[:, -1] = latest
+    out = op.run(q, weights, key, q_scale=qs, k_scale=ks, candidate_blocks=blocks)
+    # 256 finite slots (blocks 0, 128, ...) win; the remaining 256 are the
+    # lowest-index NaN slots, which tie with every -inf slot.
+    tokens = (blocks[0, :, None] * 8 + torch.arange(8, device="cuda")).flatten()
+    winners = torch.cat((tokens[finite[tokens]], tokens[nan[tokens]][:256]))
+    expected = winners.sort().values.int().expand(rows, -1)
+    assert torch.equal(out, expected)
+    # A forced -inf cutoff publishes every live slot and must agree.
+    engine = op._capacity_plan._engine
+    split = [name for name, _ in engine.stages].index("K2")
+    for _, stage in engine.stages[:split]:
+        stage.run()
+    engine.thresholds[:rows].fill_(float("-inf"))
+    for _, stage in engine.stages[split:]:
+        stage.run()
+    assert torch.equal(out, expected)
+    assert op.repair_error.item() == 0
 
 
 @pytest.mark.parametrize(

@@ -221,10 +221,17 @@ def publish(ptr, score, col, length, cursor):
     )
 
 
+NATIVE_TYPES = {"native_bf16": "bf16", "native_fp16": "f16"}
+
+
 def typed_reduce_code(mode, weight_bytes):
-    code = "{ .reg .f32 v<32>,a<4>,w,t; .reg .b16 x,y,z; .reg .b32 wa,ta; "
-    for i in range(4):
-        code += f"mov.f32 a{i},0f00000000; "
+    """Score one key from TMEM. Operands: $1 TMEM address, $2 empty barrier.
+
+    FP32 mode reads the weights from shared memory ($3). Native modes take 16
+    registers ($3..$18) of weights packed per head pair by `pack_weights_code`.
+    """
+    native = NATIVE_TYPES.get(mode)
+    code = "{ .reg .f32 v<32>,a<4>,u<4>,t; .reg .b16 l,h,e<4>; .reg .b32 ta,x,c0,c1; "
     for offset in (0, 16):
         code += f"add.u32 ta,$1,{offset}; "
         code += (
@@ -232,30 +239,47 @@ def typed_reduce_code(mode, weight_bytes):
             + ",".join(f"v{i}" for i in range(offset, offset + 16))
             + "}, [ta]; tcgen05.wait::ld.sync.aligned; "
         )
-    code += "tcgen05.fence::before_thread_sync; mbarrier.arrive.release.cta.shared::cta.b64 _,[$3]; "
-    native = {"native_bf16": "bf16", "native_fp16": "f16"}.get(mode)
-    for h in range(32):
-        code += f"add.u32 wa,$2,{h * weight_bytes}; "
-        if weight_bytes == 4:
-            code += "ld.shared.f32 w,[wa]; "
-        else:
-            code += "ld.shared.b16 y,[wa]; cvt.f32.bf16 w,y; "
-        code += f"max.f32 t,v{h},0f00000000; "
-        a = h % 4
-        if native:
-            code += (
-                f"cvt.rn.{native}.f32 x,t; cvt.rn.{native}.f32 y,w; "
-                f"cvt.rn.{native}.f32 z,a{a}; fma.rn.{native} z,x,y,z; cvt.f32.{native} a{a},z; "
-            )
-        else:
-            code += f"fma.rn.f32 a{a},t,w,a{a}; "
+    code += "tcgen05.fence::before_thread_sync; mbarrier.arrive.release.cta.shared::cta.b64 _,[$2]; "
     if native:
-        code += f"add.f32 t,a0,a2; cvt.rn.{native}.f32 x,t; cvt.f32.{native} a0,x; "
-        code += f"add.f32 t,a1,a3; cvt.rn.{native}.f32 y,t; cvt.f32.{native} a1,y; "
-        code += f"add.f32 t,a0,a1; cvt.rn.{native}.f32 z,t; cvt.f32.{native} $0,z; "
-    else:
-        code += "add.f32 a0,a0,a1; add.f32 a0,a0,a2; add.f32 $0,a0,a3; "
+        # Head h accumulates into a[h % 4]. Head pair p holds a[2*(p%2)] and
+        # a[2*(p%2)+1], so packed lanes keep the scalar order and rounding.
+        # cvt.relu propagates NaN like the full-domain paths.
+        code += "mov.b32 c0,0; mov.b32 c1,0; "
+        for p in range(16):
+            code += (
+                f"cvt.rn.relu.{native}x2.f32 x,v{2 * p + 1},v{2 * p}; "
+                f"fma.rn.{native}x2 c{p % 2},x,${3 + p},c{p % 2}; "
+            )
+        for p in range(2):
+            code += f"mov.b32 {{l,h}},c{p}; cvt.f32.{native} a{2 * p},l; cvt.f32.{native} a{2 * p + 1},h; "
+        code += f"add.f32 t,a0,a2; cvt.rn.{native}.f32 l,t; cvt.f32.{native} a0,l; "
+        code += f"add.f32 t,a1,a3; cvt.rn.{native}.f32 h,t; cvt.f32.{native} a1,h; "
+        code += f"add.f32 t,a0,a1; cvt.rn.{native}.f32 l,t; cvt.f32.{native} $0,l; "
+        return code + "}"
+    for i in range(4):
+        code += f"mov.f32 a{i},0f00000000; "
+    # Four heads per shared load; head h still accumulates into a[h % 4].
+    for g in range(8):
+        if weight_bytes == 4:
+            code += f"ld.shared.v4.f32 {{u0,u1,u2,u3}},[$3+{16 * g}]; "
+        else:
+            code += f"ld.shared.v4.b16 {{e0,e1,e2,e3}},[$3+{8 * g}]; "
+            code += "".join(f"cvt.f32.bf16 u{i},e{i}; " for i in range(4))
+        for i in range(4):
+            # ReLU propagates NaN like the full-domain paths.
+            code += f"max.NaN.f32 t,v{4 * g + i},0f00000000; fma.rn.f32 a{i},t,u{i},a{i}; "
+    code += "add.f32 a0,a0,a1; add.f32 a0,a0,a2; add.f32 $0,a0,a3; "
     return code + "}"
+
+
+def pack_weights_code(mode, weight_bytes):
+    """Load weights of heads 2p and 2p+1 from $1 as one native pair (head 2p low)."""
+    native = NATIVE_TYPES[mode]
+    if weight_bytes == 4:
+        load = "ld.shared.v2.f32 {a,b},[$1]; "
+    else:
+        load = "ld.shared.v2.b16 {l,h},[$1]; cvt.f32.bf16 a,l; cvt.f32.bf16 b,h; "
+    return "{ .reg .f32 a,b; .reg .b16 l,h; " + load + f"cvt.rn.{native}x2.f32 $0,b,a; }}"
 
 
 @cute.jit
@@ -281,6 +305,11 @@ class SparseScore:
         self.weight_bytes = weight_bytes
         self.reduce_code = (
             typed_reduce_code(math_mode, weight_bytes) if self.typed else ""
+        )
+        # Native typed modes keep the row's weights in registers as packed pairs.
+        self.packed = math_mode in NATIVE_TYPES
+        self.pack_code = (
+            pack_weights_code(math_mode, weight_bytes) if self.packed else ""
         )
         self.unroll = 8
         self.sms = sms * (2 if stage == 2 else 1)
@@ -498,6 +527,18 @@ class SparseScore:
                     if cutlass.const_expr(not self.typed):
                         for j in cutlass.range_constexpr(16):
                             weights_r[j] = load_shared(waddr + qi * 128 + j * 4)
+                    if cutlass.const_expr(self.packed):
+                        for j in cutlass.range_constexpr(16):
+                            weights_r[j] = instruction(
+                                self.pack_code,
+                                "=r,r,~{memory}",
+                                (
+                                    cutlass.Int32(
+                                        waddr + qi * 128 + j * 2 * self.weight_bytes
+                                    ),
+                                ),
+                                cutlass.Uint32,
+                            )
                     length = lengths[row]
                     begin = load_shared(qctrl + qi * 16 + 12)
                     tau = thresholds[row]
@@ -514,16 +555,28 @@ class SparseScore:
                             ta + (warp // 4) * self.acc_stride + ((warp % 4) * 32 << 16)
                         )
                         if cutlass.const_expr(self.typed):
-                            score = instruction(
-                                self.reduce_code,
-                                "=f,r,r,r,~{memory}",
-                                (
-                                    cutlass.Int32(addr),
-                                    waddr + qi * 128,
-                                    tempty + (warp // 4) * 8,
-                                ),
-                                cutlass.Float32,
-                            )
+                            if cutlass.const_expr(self.packed):
+                                score = instruction(
+                                    self.reduce_code,
+                                    "=f,r,r," + ",".join(["r"] * 16) + ",~{memory}",
+                                    (
+                                        cutlass.Int32(addr),
+                                        tempty + (warp // 4) * 8,
+                                        *(weights_r[j] for j in range(16)),
+                                    ),
+                                    cutlass.Float32,
+                                )
+                            else:
+                                score = instruction(
+                                    self.reduce_code,
+                                    "=f,r,r,r,~{memory}",
+                                    (
+                                        cutlass.Int32(addr),
+                                        tempty + (warp // 4) * 8,
+                                        waddr + qi * 128,
+                                    ),
+                                    cutlass.Float32,
+                                )
                             score = cutlass.Float32(dense.element_type(score))
                             if score != score:
                                 score = cutlass.Float32(float("-inf"))

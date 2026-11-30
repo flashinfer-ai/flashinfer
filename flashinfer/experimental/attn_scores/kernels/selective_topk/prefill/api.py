@@ -100,13 +100,23 @@ class ThrowawayTopK:
         )
         native_bf16 = math_mode == "native_bf16"
         native_fp16 = math_mode == "native_fp16"
-        # Use exhaustive candidates only when the query span covers physical K.
-        # Earlier context still requires sampled thresholds.
+        # Skip sampling when selecting whole rows costs less: either the query
+        # span covers physical K (rows average half of it), or every row is
+        # short. The candidate arena then holds every key. The H32/K2048
+        # block-scaled short selector reads FP32 entries more slowly than
+        # sampling saves for native head math.
         exhaustive = (
-            not (heads in (4, 32) and (native_bf16 or native_fp16))
-            and self.qkv_dtype != "mxfp8"
-            and n <= 4 * top_k
-            and n * compression_ratio <= m
+            not (
+                (native_bf16 or native_fp16)
+                and self.qkv_dtype in ("mxfp4", "mxfp8")
+                and heads == 32
+                and top_k == 2048
+                and logits_dtype == torch.float32
+            )
+            and (
+                (n <= 8 * top_k and n * compression_ratio <= m)
+                or n <= min(4 * top_k, max(2 * top_k, 2048))
+            )
         )
         max_keys = 1048576 + (m if candidate_k_block_ids is not None else 0)
         if m == 0 or not 0 < n <= max_keys:
@@ -390,7 +400,7 @@ class ThrowawayTopK:
             candidate_cols = min(candidate_cols, 10 * top_k)
         # A short physical domain fits in the candidate arena in full. Avoid
         # overflowing conservative thresholds when K is a large fraction of N.
-        if n <= 4 * top_k:
+        if n <= 4 * top_k or exhaustive:
             candidate_cols = cols
         recovery_words = 32 * top_k + 8
         words_per_recovery_row = cols * score_bytes // 8 + recovery_words
@@ -753,7 +763,7 @@ class ThrowawayTopK:
         short_fp8_samples = (
             1024
             if (
-                policy.get("kimi")
+                policy.get("strict_interleave")
                 and self.qkv_dtype == "fp8"
                 and heads == 32
                 and top_k == 2048
@@ -1035,7 +1045,6 @@ class ThrowawayTopK:
                 )
                 and n % 128 == 0
             ),
-            dsv32_short=(heads == 64 and top_k == 2048 and n <= 32 * top_k),
             glm_integer_period=32
             if heads == 32
             and top_k == 2048
@@ -1052,7 +1061,7 @@ class ThrowawayTopK:
             publish_blocks=policy.get("publish_blocks", False),
             row_readiness=row_readiness,
             bank_local_candidates=short_publisher,
-            enable_strict_interleave=bool(policy.get("kimi")),
+            enable_strict_interleave=bool(policy.get("strict_interleave")),
             persistent_grid_multiplier=1 if short_native_ordinary else 0,
             native_broadcast_sum=(short_native_ordinary and shared_kv_queries),
             native_loop_unroll=16

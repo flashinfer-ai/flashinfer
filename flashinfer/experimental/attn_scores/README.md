@@ -9,7 +9,15 @@ MXFP8 or MXFP4 inputs. Full-domain prefill supports a single request and at
 most 1,048,576 keys after pooling; decode is unsupported. Candidate consumption
 allows 1,048,576 + max_chunk_size keys in the source pool. Q capacity must be a
 multiple of 64, 8 or 4 for H4, H32 or H64 respectively. Output indices are
-request-local and padded with -1; their order is unspecified.
+request-local and followed by -1 padding. By default, both their order and
+the choice among keys tied at the cutoff score are unspecified.
+
+`deterministic=True` breaks cutoff ties toward smaller logical token
+indices, so repeated runs return the same set. NaN scores rank with -inf.
+`sort=True` returns each row's indices in ascending token order, followed by
+the -1 padding. It sorts indices, not scores. Both flags are fixed at
+construction and default to False. Without `deterministic`, `sort` adds a
+final sort launch; with it, selection writes sorted rows directly.
 
 FP8 uses E4M3FN Q/K and FP32 per-key scales. MXFP8 uses E4M3FN Q/K and
 UE8M0 scales per 32 elements. MXFP4 packs two values per byte and uses the
@@ -29,10 +37,9 @@ applies only when `model_config="Qwen3.8-Flash-Next"` is explicitly supplied.
 Other inputs with the same shape retain the general numerical contract.
 
 > [!NOTE]
-> Kimi-K3.1-Pro and GLM-5.3 share H32/D128/K2048/ratio-1. Shape inference
-> selects GLM-5.3. Set `model_config="Kimi-K3.1-Pro"` for the Kimi-specific
-> token-scaled FP8 `relu_strict` policy. Other encoding and mode combinations
-> use the same policy as GLM-5.3.
+> Kimi-K3.1-Pro and GLM-5.3 share H32/D128/K2048/ratio-1 and use one policy.
+> Shape inference selects GLM-5.3. For token-scaled FP8 `relu_strict` with
+> FP32 weights, both rank in FP32 with the interleaved FP32 epilogue.
 
 Construct the wrapper outside CUDA graph capture, plan each step and prepare
 every layer pool before capture. Calls sharing a wrapper must be serialized;
@@ -52,8 +59,11 @@ Kimi-K3.1-Pro full-domain indexing supports the same nine combinations.
 
 > [!NOTE]
 > `logits_dtype` defines score ordering, including conversion ties, but does
-> not always select internal storage. Kimi FP8 `relu_strict` uses FP32;
-> full-domain DS-V4.1-Flash MXFP4 `native_bf16` uses BF16. Budget scratch using
+> not always select internal storage. H32/K2048 FP8 `relu_strict` with FP32
+> weights uses FP32; full-domain DS-V4.1-Flash MXFP4 `native_bf16` uses BF16.
+> With `deterministic=True`, the former ranks in the requested dtype and
+> DS-V4.1 keeps FP16 logits in FP16, so ties introduced by conversion are
+> broken by index. Budget scratch using
 > the effective dtype, exposed by the raw engine as `effective_logits_dtype`
 > alongside `requested_logits_dtype`. An FP32 tensor uses twice the bytes of
 > an equally sized FP16/BF16 tensor; total workspace need not double.

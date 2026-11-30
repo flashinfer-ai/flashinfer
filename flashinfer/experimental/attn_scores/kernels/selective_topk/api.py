@@ -148,14 +148,17 @@ class ThrowawayTopK:
             ):
                 raise ValueError("unknown indexer model_config")
             if (
-                model_config == "Kimi-K3.1-Pro"
+                model_config in ("Kimi-K3.1-Pro", "GLM-5.3")
                 and self.qkv_dtype == "fp8"
                 and math_mode == "relu_strict"
+                and weights.dtype == torch.float32
             ):
-                # Only indices are returned. Narrowing adds ties but preserves order.
+                # The shared H32/K2048 policy: the interleaved FP32 epilogue
+                # needs FP32 weights. Only indices are returned, and FP32
+                # ranking refines the requested order (narrowing adds ties).
                 if not deterministic:
                     logits_dtype = torch.float32
-                _filter_config = dict(_filter_config or {}, kimi=True)
+                _filter_config = dict(_filter_config or {}, strict_interleave=True)
             if model_config == "DS-V4.1-Flash":
                 if q.shape[1] != 32 or top_k != 512:
                     raise ValueError("DS-V4.1-Flash requires prefill H32/K512")
