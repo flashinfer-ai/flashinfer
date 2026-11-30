@@ -4082,6 +4082,7 @@ def test_w4a16_tile_k32_fc2_matches_oracle_for_large_route_blocks(m, monkeypatch
     move data into the next row once route blocks have more than 8 rows."""
     from b12x.moe._shared.kernels.w4a16 import kernel as w4a16_kernel
 
+    torch.manual_seed(20261129 + m)
     experts, hidden_size, intermediate_size, topk = 8, 2560, 192, 4
     monkeypatch.setattr(w4a16_kernel, "_FUSED_CACHE", {})
     # The 32x512 FC2 tile only has a register budget for 8-row route blocks.
