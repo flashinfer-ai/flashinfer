@@ -1341,8 +1341,17 @@ def test_ts_async_umma_commit_uses_2sm_cluster_arrive():
     source = inspect.getsource(ts_pipeline.TSPipelineAsyncUmma.producer_commit)
 
     # The 2SM commit arrives on the even (pair-leader) rank's full barrier.
-    assert "cta_rank & cutlass.Int32(-2)" in source
-    assert source.count("self.sync_object_full.arrive(state.index, leader_rank") == 1
+    # CUTLASS DSL 4.8.0 clears the rank bit of the shared::cluster address in
+    # inline PTX; later DSLs pass the leader rank to the native arrive.
+    inline_ptx_form = (
+        "0xFEFFFFFF" in source
+        and source.count("mbarrier.arrive.shared::cluster.b64") == 1
+    )
+    leader_rank_form = (
+        "cta_rank & cutlass.Int32(-2)" in source
+        and source.count("self.sync_object_full.arrive(state.index, leader_rank") == 1
+    )
+    assert inline_ptx_form or leader_rank_form
 
 
 @pytest.mark.cpu_only

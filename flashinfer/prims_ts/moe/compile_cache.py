@@ -73,7 +73,9 @@ class _CompiledGemm:
     prepare_descriptors: Any = None
 
 
-_COMPILED_GEMM_CACHE: dict[tuple[str, str, str, bool, int, str], _CompiledGemm] = {}
+_COMPILED_GEMM_CACHE: dict[
+    tuple[str, str, str, bool, bool, int, str], _CompiledGemm
+] = {}
 
 
 def clear_compiled_gemm_cache() -> None:
@@ -267,6 +269,7 @@ def get_compiled_gemm(cfg_hash: str, fc1_or_fc2: str, io: dict, stream: Any) -> 
         fc1_or_fc2,
         get_compile_options(),
         reencode_tma,
+        clc_exit_cluster_barrier_required(),
         device_index,
         compile_arch,
     )
