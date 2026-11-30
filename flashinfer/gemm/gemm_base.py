@@ -86,6 +86,7 @@ from .gemm_mm_fp4_cute_dsl import (
     per_token_alpha_mode,
     precompile_mm_fp4_tactics,
 )
+from .gemm_bf16_cute_dsl_precompile import precompile_bf16_cute_dsl_tactics
 from .gemm_mm_mxfp8_precompile import precompile_mm_mxfp8_tactics
 from .mxfp8_smallm_sm107 import (
     SpecializedMxfp8SmallMRunner,
@@ -3410,6 +3411,32 @@ class _CuteDSLBf16Runner(TunableRunner):
             self.compute_capability,
         )
 
+    def _compile_requests(self, inputs: List[torch.Tensor], tactics: list) -> list:
+        """``(family, params)`` of the kernels the default tactic and
+        ``tactics`` compile for ``inputs`` (see
+        ``precompile_bf16_cute_dsl_tactics``)."""
+        return []
+
+    def precompile_tactics(
+        self,
+        inputs: List[torch.Tensor],
+        tactics: List[Any],
+        profile: OptimizationProfile,
+        **kwargs,
+    ) -> bool:
+        try:
+            requests = self._compile_requests(
+                inputs, [tactic for tactic in tactics if tactic != -1]
+            )
+            if requests:
+                precompile_bf16_cute_dsl_tactics(requests, inputs[0].device)
+        except Exception as exc:
+            logger.warning(
+                "BF16 CuTe-DSL precompilation failed; compiling on demand: %s", exc
+            )
+        # The autotuner's preparation call still runs the default tactic.
+        return False
+
 
 @functools.cache
 def _cute_dsl_splitk_bf16_gemm_runner(
@@ -3417,6 +3444,7 @@ def _cute_dsl_splitk_bf16_gemm_runner(
 ):
     from .kernels.dense_bf16_gemm_sm100_splitk import (
         SplitKTactic,
+        _leading_dims,
         autotune_tactics,
         default_tactic,
         run_splitk_dense,
@@ -3444,6 +3472,29 @@ def _cute_dsl_splitk_bf16_gemm_runner(
             return list(
                 dict.fromkeys(astuple(config) for config in (default, *tactics))
             )
+
+        def _compile_requests(self, inputs: List[torch.Tensor], tactics: list) -> list:
+            a, b, bias, pdl, out, *_ = inputs
+            configs = [tuple(tactic) for tactic in tactics]
+            try:
+                m, k = a.shape
+                configs.append(astuple(default_tactic(m, b.shape[1], k)))
+            except ValueError:
+                pass
+            leading_dims = _leading_dims(a, b, out)
+            return [
+                (
+                    "splitk",
+                    dict(
+                        dtype=str(a.dtype),
+                        tactic=config,
+                        use_pdl=bool(pdl),
+                        has_bias=bias is not None,
+                        leading_dims=leading_dims,
+                    ),
+                )
+                for config in configs
+            ]
 
         def forward(
             self,
@@ -3515,6 +3566,29 @@ def _cute_dsl_warp_splitk_bf16_gemm_runner(compute_capability: int):
                     astuple(config)
                     for config in autotune_tactics(a.shape[0], b.shape[1], a.shape[1])
                 ]
+
+        def _compile_requests(self, inputs: List[torch.Tensor], tactics: list) -> list:
+            if not self.supports_inputs(inputs):
+                return []
+            a, b, bias, pdl, *_ = inputs
+            m, k = a.shape
+            n = b.shape[1]
+            with torch.cuda.device(a.device):
+                default = astuple(default_tactic(m, n, k))
+            return [
+                (
+                    "warp_splitk",
+                    dict(
+                        dtype=str(a.dtype),
+                        n=n,
+                        k=k,
+                        tactic=tuple(config),
+                        use_pdl=bool(pdl),
+                        has_bias=bias is not None,
+                    ),
+                )
+                for config in (*tactics, default)
+            ]
 
         def forward(
             self,
@@ -3600,6 +3674,27 @@ def _cute_dsl_direct_bf16_gemm_runner(
             return [
                 astuple(config)
                 for config in autotune_tactics(a.shape[0], b.shape[1], a.shape[1])
+            ]
+
+        def _compile_requests(self, inputs: List[torch.Tensor], tactics: list) -> list:
+            if not self.supports_inputs(inputs):
+                return []
+            a, b, _, pdl, *_ = inputs
+            m, k = a.shape
+            n = b.shape[1]
+            default = astuple(default_tactic(m, n, k))
+            return [
+                (
+                    "direct",
+                    dict(
+                        dtype=str(a.dtype),
+                        n=n,
+                        k=k,
+                        tactic=tuple(config),
+                        use_pdl=bool(pdl),
+                    ),
+                )
+                for config in (*tactics, default)
             ]
 
         def forward(

@@ -1171,6 +1171,67 @@ def _to_cute_swap(a, b, out, bias):
     )
 
 
+#: On-disk module of the compiled kernels (see ``flashinfer.jit.cute_dsl_core``).
+_DISK_MODULE = "bf16_gemm_splitk"
+
+
+def _disk_kernel_name(
+    dtype,
+    tactic: SplitKTactic,
+    use_pdl: bool,
+    has_bias: bool,
+    leading_dims: tuple[int, int, int],
+    arch: str,
+) -> str:
+    """On-disk name covering every compile parameter; M, N and K are dynamic."""
+    return (
+        f"{str(dtype).removeprefix('torch.')}_{arch}_mma{tactic.mma_m}x{tactic.mma_n}"
+        f"_sk{tactic.split_k}_st{tactic.ab_stages}_pdl{int(use_pdl)}"
+        f"_bias{int(has_bias)}_ld{''.join(map(str, leading_dims))}"
+    )
+
+
+def _make_compile_fn(
+    device_index: int,
+    dtype,
+    tactic: SplitKTactic,
+    use_pdl: bool,
+    has_bias: bool,
+    leading_dims: tuple[int, int, int],
+):
+    def compile_fn():
+        with _torch.cuda.device(device_index):
+            compile_tensors = _make_compile_repr_tensors(dtype, has_bias, *leading_dims)
+            return cute_ext.compile(
+                _bmm_bias if has_bias else _bmm_no_bias,
+                SplitKDenseGemmKernel(
+                    tactic=tactic,
+                    use_pdl=use_pdl,
+                    has_bias=has_bias,
+                    arch=_arch(device_index),
+                ),
+                *(compile_tensors if has_bias else compile_tensors[:3]),
+                _cuda.CUstream(_torch.cuda.current_stream().cuda_stream),
+            )
+
+    return compile_fn
+
+
+def _cache_key_files() -> tuple[str, ...]:
+    # The kernel reuses helpers of the warp split-K module.
+    from . import dense_bf16_gemm_warp_splitk
+
+    return (__file__, dense_bf16_gemm_warp_splitk.__file__)
+
+
+def _leading_dims(a: _torch.Tensor, b: _torch.Tensor, out: _torch.Tensor):
+    """Leading dims of the swapped operands, as ``_to_cute_swap`` computes them."""
+    return tuple(
+        _detect_leading_dim(tensor.unsqueeze(0).transpose(-2, -1))
+        for tensor in (b, a, out)
+    )
+
+
 @functools.cache
 def _get_compiled_splitk_kernel(
     device_index: int,
@@ -1185,18 +1246,20 @@ def _get_compiled_splitk_kernel(
             f"split-K dense GEMM supports {_SUPPORTED_TORCH_DTYPES}; got {dtype}"
         )
 
+    from ...jit.cute_dsl_core import build_and_load_cute_dsl_kernel
+
+    # The on-disk module directory and its metadata name the current device's arch.
     with _torch.cuda.device(device_index):
-        compile_tensors = _make_compile_repr_tensors(dtype, has_bias, *leading_dims)
-        return cute_ext.compile(
-            _bmm_bias if has_bias else _bmm_no_bias,
-            SplitKDenseGemmKernel(
-                tactic=tactic,
-                use_pdl=use_pdl,
-                has_bias=has_bias,
-                arch=_arch(device_index),
+        return build_and_load_cute_dsl_kernel(
+            _DISK_MODULE,
+            _disk_kernel_name(
+                dtype, tactic, use_pdl, has_bias, leading_dims, _arch(device_index)
             ),
-            *(compile_tensors if has_bias else compile_tensors[:3]),
-            _cuda.CUstream(_torch.cuda.current_stream().cuda_stream),
+            _make_compile_fn(
+                device_index, dtype, tactic, use_pdl, has_bias, leading_dims
+            ),
+            extra_key_files=_cache_key_files(),
+            enable_tvm_ffi=False,
         )
 
 

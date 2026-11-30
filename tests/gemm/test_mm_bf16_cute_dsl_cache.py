@@ -1,0 +1,314 @@
+"""Disk cache and parallel precompilation of the BF16 CuTe-DSL GEMM kernels.
+
+Covers the three ``mm_bf16(backend="cute-dsl")`` kernel families (direct, warp
+split-K, cluster split-K): numerics through the disk-cache path, reuse across
+processes, parallel precompilation, concurrent processes sharing one cache, the
+cache-disabled and single-worker fallbacks, and CUDA graph capture of kernels
+loaded from disk. Multi-process cases run scripts in subprocesses with their
+own ``FLASHINFER_WORKSPACE_BASE``.
+"""
+
+import dataclasses
+import json
+import os
+import subprocess
+import sys
+import textwrap
+
+import pytest
+import torch
+
+pytest.importorskip("cutlass.cute")
+
+from flashinfer.utils import get_compute_capability  # noqa: E402
+
+
+def _is_sm10x() -> bool:
+    return (
+        torch.cuda.is_available()
+        and get_compute_capability(torch.device("cuda"))[0] == 10
+    )
+
+
+pytestmark = pytest.mark.skipif(
+    not _is_sm10x(), reason="BF16 CuTe-DSL GEMM kernels need SM100-family GPUs"
+)
+
+M, N, K = 4, 4096, 5120
+
+# Runs the three families (with and without bias where supported), checks the
+# results and prints the kernels compiled in this process as JSON.
+_SCRIPT_PRELUDE = textwrap.dedent(
+    """
+    import json, os, sys, torch
+    from flashinfer.jit import cute_dsl_core
+    builds = []
+    _build = cute_dsl_core.JitSpecCuteDsl.build
+    def build(self):
+        builds.append(self.name)
+        _build(self)
+    cute_dsl_core.JitSpecCuteDsl.build = build
+    from flashinfer.gemm.kernels import dense_bf16_gemm_direct as d
+    from flashinfer.gemm.kernels import dense_bf16_gemm_sm100_splitk as s
+    from flashinfer.gemm.kernels import dense_bf16_gemm_warp_splitk as w
+    M, N, K = {m}, {n}, {k}
+    torch.manual_seed(0)
+    a = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+    b = (torch.randn(N, K, device="cuda", dtype=torch.bfloat16) * 0.05).t()
+    bias = torch.randn(N, device="cuda", dtype=torch.bfloat16)
+    CALLS = {{
+        "direct": lambda out: d.run_direct_dense(a, b, out, True, d.default_tactic(M, N, K)),
+        "warp": lambda out: w.run_warp_splitk_dense(a, b, out, True, w.default_tactic(M, N, K)),
+        "warp_bias": lambda out: w.run_warp_splitk_dense(a, b, out, True, w.default_tactic(M, N, K), bias),
+        "splitk": lambda out: s.run_splitk_dense(a, b, None, out, True, s.default_tactic(M, N, K)),
+        "splitk_bias": lambda out: s.run_splitk_dense(a, b, bias, out, True, s.default_tactic(M, N, K)),
+    }}
+    def check(name, out):
+        ref = a.float() @ b.float() + (bias.float() if name.endswith("bias") else 0)
+        torch.testing.assert_close(out.float(), ref, rtol=2e-2, atol=2e-2)
+    """
+).format(m=M, n=N, k=K)
+
+_RUN_ALL = _SCRIPT_PRELUDE + textwrap.dedent(
+    """
+    for name, call in CALLS.items():
+        out = torch.empty(M, N, device="cuda", dtype=torch.bfloat16)
+        call(out)
+        torch.cuda.synchronize()
+        check(name, out)
+    print("RESULT " + json.dumps({"builds": builds}))
+    """
+)
+
+# Autotunes mm_bf16(cute-dsl) on one shape: the runners precompile in workers.
+_TUNE = textwrap.dedent(
+    """
+    import json, torch
+    from flashinfer.jit import cute_dsl_core
+    builds = []
+    _build = cute_dsl_core.JitSpecCuteDsl.build
+    def build(self):
+        builds.append(self.name)
+        _build(self)
+    cute_dsl_core.JitSpecCuteDsl.build = build
+    from flashinfer import mm_bf16
+    from flashinfer.autotuner import autotune
+    torch.manual_seed(0)
+    w = torch.randn({n}, {k}, device="cuda", dtype=torch.bfloat16) * 0.05
+    with autotune(tuning_buckets=(1, 2), round_up=True):
+        mm_bf16(torch.randn(2, {k}, device="cuda", dtype=torch.bfloat16), w.t(),
+                pdl=True, backend="cute-dsl")
+    for m in (1, 2):
+        a = torch.randn(m, {k}, device="cuda", dtype=torch.bfloat16)
+        out = mm_bf16(a, w.t(), pdl=True, backend="cute-dsl")
+        torch.testing.assert_close(out.float(), a.float() @ w.float().t(),
+                                   rtol=2e-2, atol=2e-2)
+    print("RESULT " + json.dumps({{"builds": builds}}))
+    """
+).format(n=N, k=K)
+
+
+def _env(workspace, **extra):
+    env = dict(os.environ, FLASHINFER_WORKSPACE_BASE=str(workspace))
+    env.pop("FLASHINFER_CUTE_DSL_DISABLE_CACHE", None)
+    env.update(extra)
+    return env
+
+
+def _run(script, env):
+    proc = subprocess.run(
+        [sys.executable, "-c", script], env=env, capture_output=True, text=True
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    line = [x for x in proc.stdout.splitlines() if x.startswith("RESULT ")][-1]
+    return json.loads(line.removeprefix("RESULT "))
+
+
+def _artifacts(workspace, module="bf16_gemm"):
+    """Exported kernels of the BF16 modules (``<module>_<arch>_cute_dsl``)."""
+    return sorted(p.name for p in workspace.rglob(f"{module}*_cute_dsl/*.o"))
+
+
+def test_families_reuse_disk_cache_across_processes(tmp_path):
+    """Correct results on a cold cache, then a second process compiles nothing."""
+    env = _env(tmp_path)
+    first = _run(_RUN_ALL, env)
+    assert len(first["builds"]) == 5
+    for module in ("bf16_gemm_direct", "bf16_gemm_warp_splitk", "bf16_gemm_splitk"):
+        assert _artifacts(tmp_path, module), module
+    second = _run(_RUN_ALL, env)
+    assert second["builds"] == []
+
+
+def test_disabled_cache_compiles_in_process_without_artifacts(tmp_path):
+    """FLASHINFER_CUTE_DSL_DISABLE_CACHE=1 keeps working and writes nothing."""
+    env = _env(tmp_path, FLASHINFER_CUTE_DSL_DISABLE_CACHE="1")
+    _run(_RUN_ALL, env)
+    assert not any(tmp_path.rglob("*.o"))
+
+
+def test_autotune_precompiles_in_workers(tmp_path):
+    """With workers the tuned kernels are compiled outside the tuning process."""
+    env = _env(tmp_path, FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS="2")
+    result = _run(_TUNE, env)
+    artifacts = _artifacts(tmp_path)
+    assert len(artifacts) > 4
+    # Single leftover kernels compile in the caller; the bulk comes from workers.
+    assert len(result["builds"]) < len(artifacts) // 2
+    assert _run(_TUNE, env)["builds"] == []
+
+
+def test_single_worker_falls_back_to_sequential(tmp_path):
+    """One worker means no subprocesses: every kernel compiles in the caller."""
+    env = _env(tmp_path, FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS="1")
+    result = _run(_TUNE, env)
+    assert len(result["builds"]) == len(_artifacts(tmp_path)) > 4
+
+
+def test_concurrent_processes_share_one_cache(tmp_path):
+    """Processes tuning the same shapes at once all succeed on one cache."""
+    env = _env(tmp_path, FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS="2")
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", _TUNE],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(3)
+    ]
+    for proc in procs:
+        out, err = proc.communicate()
+        assert proc.returncode == 0, out + err
+    # Every kernel was published once under its name, without temporaries.
+    names = _artifacts(tmp_path)
+    assert names and len(names) == len(set(names))
+    assert not list(tmp_path.rglob("*.tmp.*"))
+    assert _run(_TUNE, env)["builds"] == []
+
+
+def test_kernels_loaded_from_disk_capture_in_cuda_graphs(tmp_path):
+    """Disk-loaded kernels replay correctly in a CUDA graph with new inputs."""
+    env = _env(tmp_path)
+    _run(_RUN_ALL, env)
+    script = _SCRIPT_PRELUDE + textwrap.dedent(
+        """
+        outs = {n: torch.empty(M, N, device="cuda", dtype=torch.bfloat16) for n in CALLS}
+        for name, call in CALLS.items():
+            call(outs[name])  # load before capture
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            for name, call in CALLS.items():
+                call(outs[name])
+        a.normal_()
+        graph.replay()
+        torch.cuda.synchronize()
+        for name in CALLS:
+            check(name, outs[name])
+        print("RESULT " + json.dumps({"builds": builds}))
+        """
+    )
+    assert _run(script, env)["builds"] == []
+
+
+def test_precompile_deduplicates_by_compile_key(tmp_path, monkeypatch):
+    """Requests naming one kernel compile it once; cached ones are skipped."""
+    from flashinfer.gemm import gemm_bf16_cute_dsl_precompile as pre
+    from flashinfer.gemm.kernels import dense_bf16_gemm_warp_splitk as w
+    from flashinfer.jit import cute_dsl_core
+
+    monkeypatch.setattr(cute_dsl_core.jit_env, "FLASHINFER_JIT_DIR", tmp_path)
+    monkeypatch.setattr(cute_dsl_core, "get_tmpdir", lambda: tmp_path)
+    monkeypatch.setenv("FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS", "2")
+    monkeypatch.delenv("FLASHINFER_CUTE_DSL_DISABLE_CACHE", raising=False)
+    mapped = []
+
+    class FakeWorkers:
+        def map(self, payloads):
+            mapped.append([p["kernel_name"] for p in payloads])
+            return [(p["kernel_name"], None) for p in payloads]
+
+    monkeypatch.setattr(
+        "flashinfer.autotuner._resources.get_tuning_resource",
+        lambda key, factory: FakeWorkers(),
+    )
+    tactics = w.autotune_tactics(M, N, K)[:3]
+    requests = [
+        (
+            "warp_splitk",
+            dict(
+                dtype="torch.bfloat16",
+                n=N,
+                k=K,
+                tactic=dataclasses.astuple(t),
+                use_pdl=True,
+                has_bias=False,
+            ),
+        )
+        for t in tactics
+    ]
+    pre.precompile_bf16_cute_dsl_tactics(requests + requests, torch.device("cuda"))
+    assert len(mapped) == 1 and len(mapped[0]) == len(set(mapped[0])) == 3
+
+
+@pytest.mark.parametrize(
+    "family, base, changes",
+    [
+        (
+            "direct",
+            dict(n=N, k=K, tactic=(128, 2, 4), use_pdl=True),
+            [
+                dict(n=N + 8),
+                dict(k=K + 64),
+                dict(tactic=(64, 2, 4)),
+                dict(use_pdl=False),
+            ],
+        ),
+        (
+            "warp_splitk",
+            dict(n=N, k=K, tactic=(32, 8, 256, 11, 2), use_pdl=True, has_bias=False),
+            [
+                dict(n=N + 32),
+                dict(k=K + 256),
+                dict(tactic=(32, 8, 256, 10, 2)),
+                dict(use_pdl=False),
+                dict(has_bias=True),
+            ],
+        ),
+        (
+            "splitk",
+            dict(
+                tactic=(64, 8, 2, 12),
+                use_pdl=True,
+                has_bias=False,
+                leading_dims=(2, 1, 1),
+                arch="sm_100",
+            ),
+            [
+                dict(tactic=(64, 8, 2, 11)),
+                dict(use_pdl=False),
+                dict(has_bias=True),
+                dict(leading_dims=(1, 1, 1)),
+                dict(arch="sm_107"),
+            ],
+        ),
+    ],
+)
+def test_disk_names_cover_compile_parameters(family, base, changes):
+    """Every compile parameter changes the on-disk name; dtype is included."""
+    from flashinfer.gemm import gemm_bf16_cute_dsl_precompile as pre
+
+    def name(**overrides):
+        params = dict(base, dtype="torch.bfloat16", **overrides)
+        arch = params.pop("arch", None)
+        module, args = pre._module_args(family, params)
+        if arch is not None:
+            args["arch"] = arch
+        return module._disk_kernel_name(**args)
+
+    names = [name()] + [name(**change) for change in changes]
+    assert len(set(names)) == len(names)
+    assert "bfloat16" in names[0]
+    assert name() == names[0]

@@ -335,6 +335,42 @@ def _make_compile_repr_tensors(dtype, rows_per_block: int, n: int, k: int):
     )
 
 
+#: On-disk module of the compiled kernels (see ``flashinfer.jit.cute_dsl_core``).
+_DISK_MODULE = "bf16_gemm_direct"
+
+
+def _disk_kernel_name(
+    dtype, n: int, k: int, tactic: DirectTactic, use_pdl: bool
+) -> str:
+    """On-disk name covering every compile parameter; M is dynamic."""
+    return (
+        f"{str(dtype).removeprefix('torch.')}_n{n}_k{k}_bs{tactic.block_size}"
+        f"_opb{tactic.outputs_per_block}_rpb{tactic.rows_per_block}_pdl{int(use_pdl)}"
+    )
+
+
+def _make_compile_fn(device_index: int, dtype, n: int, k: int, tactic, use_pdl):
+    def compile_fn():
+        with _torch.cuda.device(device_index):
+            return cute_ext.compile(
+                DirectDenseGemmKernel(
+                    element_type=cutlass.BFloat16,
+                    k_extent=k,
+                    tactic=tactic,
+                    use_pdl=use_pdl,
+                ),
+                *_make_compile_repr_tensors(dtype, tactic.rows_per_block, n, k),
+                _cuda.CUstream(_torch.cuda.current_stream().cuda_stream),
+                options=_COMPILE_OPTIONS,
+            )
+
+    return compile_fn
+
+
+def _cache_key_files() -> tuple[str, ...]:
+    return (__file__,)
+
+
 @functools.cache
 def _get_compiled_direct_kernel(
     device_index: int,
@@ -347,17 +383,16 @@ def _get_compiled_direct_kernel(
     if dtype != _torch.bfloat16:
         raise ValueError(f"direct GEMM supports BF16; got {dtype}")
 
+    from ...jit.cute_dsl_core import build_and_load_cute_dsl_kernel
+
+    # The on-disk module directory and its metadata name the current device's arch.
     with _torch.cuda.device(device_index):
-        return cute_ext.compile(
-            DirectDenseGemmKernel(
-                element_type=cutlass.BFloat16,
-                k_extent=k,
-                tactic=tactic,
-                use_pdl=use_pdl,
-            ),
-            *_make_compile_repr_tensors(dtype, tactic.rows_per_block, n, k),
-            _cuda.CUstream(_torch.cuda.current_stream().cuda_stream),
-            options=_COMPILE_OPTIONS,
+        return build_and_load_cute_dsl_kernel(
+            _DISK_MODULE,
+            _disk_kernel_name(dtype, n, k, tactic, use_pdl),
+            _make_compile_fn(device_index, dtype, n, k, tactic, use_pdl),
+            extra_key_files=_cache_key_files(),
+            enable_tvm_ffi=False,
         )
 
 
