@@ -145,6 +145,118 @@ def select_comm_backend(config: "MegaMoESm120W4A8Config", topology: Any) -> str:
     return "p2p_split"
 
 
+def _env_switch(name: str) -> bool | None:
+    """``name=0|1`` (diagnostic override, same value on every rank) or None."""
+
+    value = os.environ.get(name, "").strip()
+    if value in ("", "auto"):
+        return None
+    if value not in ("0", "1"):
+        raise ValueError(f"{name}={value!r}: expected 0 or 1")
+    return value == "1"
+
+
+def select_xnuma_options(
+    config: "MegaMoESm120W4A8Config",
+    bucket: int,
+    spec: Any,
+    bundle: Any,
+    n_cross: int,
+    num_sms: int,
+) -> tuple[int, bool]:
+    """``p2p_split`` cross-NUMA options of one compile bucket:
+    ``(chunks, owner_combine)``.
+
+    * ``chunks``: chunked dispatch (records first with their own commit, then
+      the routed rows in expert-ordered chunks); vendored default
+      ``heuristic.select_xnuma_chunks`` (EP8 from 128 tokens per rank),
+      ``MEGAMOE_XNUMA_CHUNKS=N`` overrides (0 = off). Needs the token-strided
+      K1 pull and ``hidden % 1024 == 0``; otherwise the span dispatch is kept.
+    * ``owner_combine``: forwarder-side owner combine (one BF16 partial per
+      (token, cross-NUMA owner); owner-grouped BF16 output, the same contract
+      as ``rank_local_combine``); vendored default
+      ``heuristic.select_xnuma_owner_combine`` (gated 110-SM DSv4.1 / GLM-5.3
+      decode anchors), ``MEGAMOE_XNUMA_OWNER_COMBINE=0|1`` overrides. Needs
+      TP1, no K2-side rank-local combine and ``hidden % 512 == 0``.
+
+    Every rank derives the same options from the same inputs (the control
+    region and its commit words are planned from them).
+    """
+
+    from moe_sm120_mxfp4mxfp8_split.heuristic import (
+        select_xnuma_chunks,
+        select_xnuma_owner_combine,
+    )
+    from moe_sm120_mxfp4mxfp8_split.transport.xnuma_layout import (
+        SENDER_THREADS,
+        max_chunks,
+    )
+
+    experts = config.local_experts
+    forced = os.environ.get("MEGAMOE_XNUMA_CHUNKS", "").strip()
+    if forced:
+        chunks = int(forced)
+        chunks = min(chunks, max_chunks(n_cross, experts)) if chunks > 0 else 0
+    else:
+        chunks = select_xnuma_chunks(bucket, config.world_size, n_cross, experts)
+    if chunks and (
+        bundle.k1.token_comm.dispatch_pull_mode != "token_strided"
+        or (config.hidden // 8) % SENDER_THREADS
+    ):
+        if forced:
+            raise ValueError(
+                "MEGAMOE_XNUMA_CHUNKS needs the token-strided K1 pull and "
+                f"hidden % {8 * SENDER_THREADS} == 0 (bucket {bucket})"
+            )
+        chunks = 0
+
+    problem = spec.problem
+    owner_combine = _env_switch("MEGAMOE_XNUMA_OWNER_COMBINE")
+    forced_combine = owner_combine is not None
+    if owner_combine is None:
+        owner_combine = select_xnuma_owner_combine(
+            bucket,
+            config.world_size,
+            signature=(
+                problem.hidden,
+                problem.intermediate,
+                problem.num_topk,
+                problem.num_total_experts,
+            ),
+            num_sms=num_sms,
+        )
+    if owner_combine and (
+        spec.kernel.rank_local_combine
+        or config.tensor_parallel_size != 1
+        or (config.hidden * 2 // 8) % 128
+    ):
+        if forced_combine:
+            raise ValueError(
+                "MEGAMOE_XNUMA_OWNER_COMBINE=1 needs TP1, rank_local_combine off "
+                f"and hidden % 512 == 0 (bucket {bucket})"
+            )
+        owner_combine = False
+    return chunks, bool(owner_combine)
+
+
+def select_xnuma_early_forwarder(kernel_config: Any) -> bool:
+    """``p2p_split`` forwarder placement: forked at graph start on K2's Green
+    Context (vendored ``heuristic.select_xnuma_early_forwarder``: K2 tail
+    reclaim with an N128 tile) instead of after K1.
+    ``MEGAMOE_XNUMA_FWD_CTX=k2|after_k1`` overrides (diagnostic)."""
+
+    env = os.environ.get("MEGAMOE_XNUMA_FWD_CTX", "").strip()
+    if env:
+        if env not in ("k2", "after_k1"):
+            raise ValueError(f"MEGAMOE_XNUMA_FWD_CTX={env!r}: expected k2 or after_k1")
+        return env == "k2"
+    from moe_sm120_mxfp4mxfp8_split.heuristic import (
+        select_xnuma_early_forwarder as select,
+    )
+
+    return bool(select(kernel_config))
+
+
 def select_graph_compile_bucket(
     requested_tokens_per_rank: int | None,
     workspace_capacity: int,
@@ -296,9 +408,10 @@ class MegaMoESm120W4A8Workspace:
     # suballocated from the session arena in one collective order.
     _symmetric_buffers: dict[int, tuple[Any, Any, Any]] = field(default_factory=dict)
     # p2p_split: control-region layout and device epoch shared by every
-    # bucket's cross-NUMA transport.
+    # bucket's cross-NUMA transport, and each bucket's (chunks, owner_combine).
     _xnuma_region: Any = None
     _xnuma_epoch: Any = None
+    _xnuma_options: dict[int, tuple[int, bool]] = field(default_factory=dict)
     _capture_streams: Any = None
     _storages: dict[int, _ExecutionStorage] = field(default_factory=dict)
     _execution_plans: dict[int, tuple[Any, Any]] = field(default_factory=dict)
@@ -608,6 +721,7 @@ class MegaMoESm120W4A8Frontend:
                 f"dispatch_warps={spec.jit.dispatch_warp_count} "
                 f"k1_ctas_per_sm={kernel.k1_ctas_per_sm} "
                 f"k2_launch_factor={kernel.k2_launch_factor} "
+                f"mainloop_opt={spec.jit.mainloop_opt} "
                 f"backend={'p2p_split' if self._p2p_split else kernel.comm_backend} "
                 f"green={kernel.k1_sms}/{kernel.k2_sms}",
                 flush=True,
@@ -663,6 +777,7 @@ class MegaMoESm120W4A8Frontend:
 
         workspace, cfg, bucket = self.workspace, self.config, self.compile_bucket
         region = workspace._xnuma_region
+        chunks, owner_combine = workspace._xnuma_options.get(bucket, (0, False))
         layout = XnumaLayout(
             world=cfg.world_size,
             n_cross=region.n_cross,
@@ -670,6 +785,8 @@ class MegaMoESm120W4A8Frontend:
             tokens_per_rank=bucket,
             topk=cfg.num_topk,
             hidden=cfg.hidden,
+            chunks=chunks,
+            ocomb=owner_combine,
         )
         inputs = (
             workspace.x[:bucket],
@@ -697,7 +814,8 @@ class MegaMoESm120W4A8Frontend:
             input_regions=inputs,
             zero_reserved=False,
         )
-        # Compile-time hooks; set before K1/K2 are compiled for this bucket.
+        # Compile-time hooks; set before K1/K2 are compiled for this bucket
+        # (the K1 pull waits for chunk commits when the dispatch is chunked).
         bundle.k1.token_comm.xnuma = transport.k1_config()
         for kernel in (bundle.k2, bundle.k2_drain):
             if kernel is not None:
@@ -911,6 +1029,7 @@ class MegaMoESm120W4A8Frontend:
 
         combine_bucket = combine_output[: self.compile_bucket]
         output_bucket = inputs.output[: self.compile_bucket]
+        xnuma = execution.xnuma
         if spec.kernel.rank_local_combine:
             if rank_combine_ready is None:
                 raise RuntimeError("rank-local combine ready storage is missing")
@@ -923,11 +1042,33 @@ class MegaMoESm120W4A8Frontend:
                 num_experts_per_rank=self.config.local_experts,
                 stream=root_cuda,
             )
+        elif xnuma is not None and xnuma.layout.ocomb:
+            # p2p_split forwarder-side owner combine: the scatter (stream
+            # ordered before K3) writes each cross-NUMA owner's BF16 partial at
+            # the token's first top-k slot routed to it; K3 forms the same-NUMA
+            # owners' partials from their route rows with the same rounding and
+            # sums owner partials in ascending owner order (no ready flags).
+            cross_mask = sum(1 << peer for peer in xnuma.cross)
+            compiled_k3, runtime_k3 = compile_rank_local_combine(
+                combine_bucket,
+                None,
+                output_bucket,
+                inputs.topk_ids,
+                world_size=self.config.world_size,
+                num_experts_per_rank=self.config.local_experts,
+                stream=root_cuda,
+                scattered_owner_mask=cross_mask,
+                local_partial_owner_mask=((1 << self.config.world_size) - 1)
+                & ~cross_mask,
+            )
         else:
+            # Negative (unrouted or padded) top-k slots get no K2 row this
+            # call; K3 skips them instead of summing stale combine rows.
             k3_plan = compile_combine_reduce(
                 combine_bucket,
                 output_bucket,
                 None,
+                topk_idx=inputs.topk_ids,
                 stream=root_cuda,
             )
             (
@@ -936,12 +1077,14 @@ class MegaMoESm120W4A8Frontend:
                 output_cute,
                 score_cute,
                 k3_stream,
+                topk_idx_cute,
             ) = k3_plan
             runtime_k3 = dict(
                 combine_cute=combine_cute,
                 reduced_cute=output_cute,
                 topk_score_cute=score_cute,
                 stream=k3_stream,
+                topk_idx_cute=topk_idx_cute,
             )
         if bundle.k2_finalizer is not None:
             # The one-CTA finalizer runs after both worker streams retire.
@@ -967,6 +1110,13 @@ class MegaMoESm120W4A8Frontend:
                     execution, reset_dispatch_rank_cache=False, fused=True
                 )
             torch.cuda.synchronize()
+        # p2p_split early forwarder (K2 tail reclaim + N128): forked at graph
+        # start and bound to K2's Green Context beside the K2 workers.
+        early_forwarder = (
+            xnuma.compiled_forwarder
+            if xnuma is not None and select_xnuma_early_forwarder(spec.kernel)
+            else None
+        )
         graph = NativeGreenContextGraph.capture(
             root_stream=root_stream,
             k1_stream=k1_stream,
@@ -977,12 +1127,18 @@ class MegaMoESm120W4A8Frontend:
             k3_executor=k3_executor,
             compiled_kernels=tuple(
                 k
-                for k in (compiled_k1, compiled_k2, compiled_drain, compiled_k3)
+                for k in (
+                    compiled_k1,
+                    compiled_k2,
+                    compiled_drain,
+                    compiled_k3,
+                    early_forwarder,
+                )
                 if k is not None
             ),
             compiled_role_owners={
                 0: (compiled_k1, compiled_drain),
-                1: (compiled_k2,),
+                1: (compiled_k2, early_forwarder),
             },
             launch_k1=lambda: k1_executor(**runtime_k1),
             launch_k2=lambda: k2_executor(**runtime_k2),
@@ -1018,7 +1174,8 @@ class MegaMoESm120W4A8Frontend:
             k1_sm_count=spec.kernel.k1_sms,
             k1_grid_blocks=tuple(k1_graph_grid_blocks),
             k2_grid_blocks=k2_launch_clusters,
-            xnuma=execution.xnuma,
+            xnuma=xnuma,
+            early_forwarder=early_forwarder is not None,
         )
         graph_captured = time.monotonic()
         if os.environ.get("FLASHINFER_MEGAMOE_LOG_COMPILE_SPEC") == "1":
@@ -1028,7 +1185,16 @@ class MegaMoESm120W4A8Frontend:
                 f"bucket={self.compile_bucket} "
                 f"k2_launch_ctas={k2_launch_clusters} "
                 f"k2_drain_launch_ctas={k2_drain_launch_clusters} "
-                f"layer={len(self.workspace._frontends)} "
+                f"reset_barrier_elided="
+                f"{bundle.k1.token_comm.reset_barrier_elided} "
+                + (
+                    f"xnuma_chunks={xnuma.layout.chunks} "
+                    f"owner_combine={xnuma.layout.ocomb} "
+                    f"early_forwarder={early_forwarder is not None} "
+                    if xnuma is not None
+                    else ""
+                )
+                + f"layer={len(self.workspace._frontends)} "
                 f"k12_compile={kernels_compiled - profile_start:.3f}s "
                 f"k3_compile={all_kernels_ready - kernels_compiled:.3f}s "
                 f"graph={graph_captured - all_kernels_ready:.3f}s "
@@ -1253,9 +1419,26 @@ def allocate_workspace(
             from moe_sm120_mxfp4mxfp8_split.transport.nccl.shadow import ShadowLayout
             from moe_sm120_mxfp4mxfp8_split.transport.xnuma_layout import XnumaLayout
 
+            from moe_sm120_mxfp4mxfp8_split.runtime.green_context import (
+                query_sm_resource_info,
+            )
+
             shadow = ShadowLayout.from_topology(topology, config.rank)
+            num_sms = query_sm_resource_info()[0]
+            workspace._xnuma_options = {
+                bucket: select_xnuma_options(
+                    config, bucket, spec, bundle, shadow.num_cross, num_sms
+                )
+                for bucket, (spec, bundle) in plans.items()
+            }
+            chunk_counts = {c for c, _ in workspace._xnuma_options.values() if c}
+            if len(chunk_counts) > 1:
+                raise RuntimeError(
+                    f"p2p_split buckets select different chunk counts {chunk_counts}"
+                )
             # One control-region placement for every bucket: commit words are
-            # cumulative signal-adds keyed by address.
+            # cumulative signal-adds keyed by address. It carries the chunk
+            # and owner-combine regions if any bucket uses them.
             workspace._xnuma_region = XnumaLayout(
                 world=config.world_size,
                 n_cross=shadow.num_cross,
@@ -1263,6 +1446,8 @@ def allocate_workspace(
                 tokens_per_rank=max(buckets),
                 topk=config.num_topk,
                 hidden=config.hidden,
+                chunks=max(chunk_counts, default=0),
+                ocomb=any(oc for _, oc in workspace._xnuma_options.values()),
             )
             reserved_bytes = workspace._xnuma_region.reserved_bytes
             workspace._xnuma_epoch = torch.zeros((1,), dtype=torch.int64, device="cuda")
@@ -1373,6 +1558,8 @@ __all__ = [
     "run_split_mega_moe",
     "select_comm_backend",
     "select_graph_compile_bucket",
+    "select_xnuma_early_forwarder",
+    "select_xnuma_options",
     "set_compile_tokens_per_rank",
     "workspace_compile_buckets",
 ]
