@@ -1066,11 +1066,13 @@ class BatchInvariantAttention:
                     "the presence of sinks of the wrapper's first run()",
                 )
         total_q = int(qo_host[-1].item()) if qo_host.numel() else 0
-        if self._fixed is None:
+        # the launch and the row capacity of a first plan become the wrapper's only once that plan has succeeded
+        fixed, max_rows = self._fixed, self._max_rows
+        if fixed is None:
             decode = self.kind == "decode"
-            if not decode and self._max_rows is None:
-                self._max_rows = total_q
-            self._fixed = engine.FixedLaunch(
+            if not decode and max_rows is None:
+                max_rows = total_q
+            fixed = engine.FixedLaunch(
                 qo_host.numel() - 1,
                 q_len_per_req if decode else None,
                 Hq,
@@ -1080,7 +1082,7 @@ class BatchInvariantAttention:
                 config,
                 self.workspace,
                 self.device,
-                max_rows=None if decode else self._max_rows,
+                max_rows=None if decode else max_rows,
                 kv_indptr=indptr_buf,
                 causal=causal,
             )
@@ -1088,7 +1090,7 @@ class BatchInvariantAttention:
             from dataclasses import replace
 
             # the kernel is the first plan's; the unit kind is this plan's
-            config = replace(self._fixed.config, split_policy=config.split_policy)
+            config = replace(fixed.config, split_policy=config.split_policy)
         planned = engine.plan_attention(
             qo_host,
             kv_indptr_host,
@@ -1100,7 +1102,7 @@ class BatchInvariantAttention:
             window_left,
             config,
             causal=causal,
-            fixed=self._fixed,
+            fixed=fixed,
             non_blocking=non_blocking,
             has_sinks=self._has_sinks if has_sinks is None else bool(has_sinks),
         )
@@ -1121,6 +1123,7 @@ class BatchInvariantAttention:
             buf[: src.numel()].copy_(src, non_blocking=non_blocking)
         if has_sinks is not None:
             self._has_sinks = bool(has_sinks)
+        self._fixed, self._max_rows = fixed, max_rows
         self._planned = planned
         self._config = config
         self._kv_indptr = indptr_buf
