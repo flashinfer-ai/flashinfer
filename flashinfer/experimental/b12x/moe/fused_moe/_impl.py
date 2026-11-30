@@ -3367,6 +3367,7 @@ def _plan_core_workspace(
             prefill_fused_sum_eligible,
             route_block_sizes_for_capacity,
             select_route_block_size_m,
+            w4a16_fc1_scratch_cols,
         )
         from b12x.moe._shared.kernels.w4a16.kernel import (
             _MAX_DIRECT_TOPK_ROUTE_M,
@@ -3554,6 +3555,14 @@ def _plan_core_workspace(
             )
         routed_capacity = max(int(routed_rows), 1)
         fc1_cols = _activation_w1_rows(activation, int(n))
+        # Split-K slots span whole FC1 N tiles, which the packed E4M3 N tail
+        # rounds up to 128 columns.
+        fc1_scratch_cols = w4a16_fc1_scratch_cols(
+            fc1_cols,
+            weight_layout=weight_layout,
+            scale_format=scale_format,
+            is_gated=is_gated_moe_activation(activation),
+        )
         route_slots_capacity = 1
         route_blocks_capacity = 1
         fc1_c_tmp_elements = 1
@@ -3604,7 +3613,7 @@ def _plan_core_workspace(
             fc1_c_tmp_elements = max(
                 fc1_c_tmp_elements,
                 packed_gemm_scratch_elements(
-                    size_n=fc1_cols,
+                    size_n=fc1_scratch_cols,
                     route_slots=scratch_route_slots,
                     moe_block_size=int(block_size),
                     sms=sms,
@@ -3653,7 +3662,7 @@ def _plan_core_workspace(
                 fc1_c_tmp_elements = max(
                     fc1_c_tmp_elements,
                     packed_gemm_scratch_elements(
-                        size_n=fc1_cols,
+                        size_n=fc1_scratch_cols,
                         route_slots=direct_route_slots,
                         moe_block_size=direct_block_size,
                         sms=sms,
