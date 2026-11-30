@@ -1599,8 +1599,10 @@ def _make_decode_compile_spec(
     out_dtype_key: str,
     direct_q1_spec: Optional[_DirectQ1CompileSpec] = None,
     flat_native_kv_tma: bool = False,
+    flat_nvfp4_scale_num_heads: int = 0,
     lse_mode: str = "none",
     runtime_kv_lengths: bool = False,
+    runtime_q_lengths: bool = True,
     scale_types: tuple[bool, bool] = (False, False),
     packed_query: Optional[bool] = None,
     kv_prefix_mode: Literal["dynamic", "planned_full"] = "dynamic",
@@ -1615,7 +1617,35 @@ def _make_decode_compile_spec(
 
     if launch_spec.config.fixed_seqlen:
         raise ValueError("cached TS decode compiles runtime sequence lengths only")
-    config_items = dict(launch_spec.config.compile_signature())
+    packed_query = (
+        launch_spec.config.use_variable_seqlens_q
+        if packed_query is None
+        else packed_query
+    ) or direct_q1_spec is not None
+    signature_items = launch_spec.config.compile_signature()
+    if not runtime_q_lengths:
+        # Keying on the exact Q length forfeits kernel reuse across Q lengths,
+        # so take it only when complete Q tiles then drop the inactive-row
+        # score mask; otherwise the runtime-length kernel is identical work.
+        # Evaluate both kernels in the Q-offset mode the launch binds: the
+        # launcher sets uniform_query_offsets for fixed-Q inputs, which already
+        # lets guarded NVFP4 Swaps and FP8 Keeps profiles drop the mask.
+        exact_items = replace(
+            launch_spec.config, fixed_seqlen_q=True
+        ).compile_signature()
+        config_type = type(launch_spec.config)
+
+        def launched(items: tuple[tuple[str, object], ...]) -> "FmhaDecodeConfig":
+            return replace(
+                config_type(**dict(items)), uniform_query_offsets=not packed_query
+            )
+
+        if (
+            launched(signature_items).q_score_rows_need_mask
+            and not launched(exact_items).q_score_rows_need_mask
+        ):
+            signature_items = exact_items
+    config_items = dict(signature_items)
     # Public wrapper plans use runtime KV metadata in compiled kernels. False is retained only
     # for internal prepared/sparse recipes with a fixed native layout.
     if runtime_kv_lengths:
@@ -1635,6 +1665,7 @@ def _make_decode_compile_spec(
     config_items["lse_mode"] = lse_mode
     config_items["use_flat_native_kv_tma"] = flat_native_kv_tma
     config_items["flat_native_kv_num_heads"] = num_kv_heads if flat_native_kv_tma else 1
+    config_items["flat_nvfp4_scale_num_heads"] = flat_nvfp4_scale_num_heads
     return _DecodeCompileSpec(
         device_index=device_index,
         config_items=tuple(config_items.items()),
@@ -1646,18 +1677,34 @@ def _make_decode_compile_spec(
         k_dtype_key=k_dtype_key,
         v_dtype_key=v_dtype_key,
         out_dtype_key=out_dtype_key,
-        packed_query=(
-            launch_spec.config.use_variable_seqlens_q
-            if packed_query is None
-            else packed_query
-        )
-        or direct_q1_spec is not None,
+        packed_query=packed_query,
         max_active_clusters=launch_spec.max_active_clusters,
         kv_prefix_mode=kv_prefix_mode,
         kv_lengths_mode=kv_lengths_mode,
         direct_q1_spec=direct_q1_spec,
         runtime_kv_lengths=runtime_kv_lengths,
         scale_types=scale_types,
+    )
+
+
+def _decode_reducer_compile_spec(
+    compile_spec: _DecodeCompileSpec,
+) -> _DecodeCompileSpec:
+    """Return the standalone reducer's compile identity.
+
+    The reducer reads every request's Q rows through runtime offsets and only
+    specializes on the Q length under ``fixed_seqlen``, so an exact-Q main
+    kernel shares the runtime-Q reducer across Q lengths. Scales never reach
+    the reducer.
+    """
+    items = dict(compile_spec.config_items)
+    if items.get("fixed_seqlen_q"):
+        items["fixed_seqlen_q"] = False
+        del items["max_seq_len_q"]
+    return replace(
+        compile_spec,
+        config_items=tuple(items.items()),
+        scale_types=(False, False),
     )
 
 
@@ -2175,10 +2222,12 @@ def _get_compiled_decode(
         compiled_reducer = None
         if cfg.use_separate_reduction_kernel:
             assert reduction_tensor_adapter is not None
+            reducer_spec = _decode_reducer_compile_spec(compile_spec)
+            reducer_cfg = FmhaDecodeConfig(**dict(reducer_spec.config_items))
             compiled_reducer = build_and_load_attention_kernel(
                 "decode",
                 "reducer",
-                replace(compile_spec, scale_types=(False, False)),
+                reducer_spec,
                 _COMPILE_OPTIONS,
                 lambda: cute.compile(
                     reduction_tensor_adapter,
@@ -2194,7 +2243,7 @@ def _get_compiled_decode(
                     direct_q1_fake,
                     Int32(0),
                     stream_fake,
-                    cfg,
+                    reducer_cfg,
                     num_qo_heads,
                     num_kv_heads,
                     head_dim,
@@ -2801,6 +2850,8 @@ class PrimsTSBatchDecodePlan:
     _output_scale: GlobalScale
     _direct_q1_inputs: tuple[Optional[torch.Tensor], ...] = ()
     _flat_locator_heads: int = 1
+    # Persistent grouped QToken launches read the metadata's route order.
+    _uses_route_order: bool = False
     _lse_mode: str = "none"
     _use_attention_sinks: bool = False
     _requested_splits: int = 1
@@ -3524,6 +3575,7 @@ def suggest_q_token_kv_block_sparse_group_size(
     nvfp4_kv: bool = False,
     seq_len_kv: Optional[int] = None,
     packed_query: bool = False,
+    nvfp4_interleaved_kv: bool = False,
 ) -> int:
     """Suggest a QToken-KvBlock-Sparse-Attention group (G1-G8, G16 or G32).
 
@@ -3601,6 +3653,11 @@ def suggest_q_token_kv_block_sparse_group_size(
         are suggested only for NVFP4 K/V when True and ``kv_block_size`` is at
         most 16; ``plan`` rejects them for fixed-shape queries. Default False
         (G1-G8).
+    nvfp4_interleaved_kv : bool
+        Whether the NVFP4 K/V cache stores interleaved rows (payload and
+        scales in one row, ``kv_scale_factors=None`` at run) rather than
+        separate scale tensors; the two layouts have separate latency
+        constants. Default False. Used with ``nvfp4_kv=True`` only.
 
     Returns
     -------
@@ -3630,6 +3687,8 @@ def suggest_q_token_kv_block_sparse_group_size(
         raise TypeError("split_kv must be a bool")
     if not isinstance(packed_query, bool):
         raise TypeError("packed_query must be a bool")
+    if not isinstance(nvfp4_interleaved_kv, bool):
+        raise TypeError("nvfp4_interleaved_kv must be a bool")
     kv_tokens = (
         0 if seq_len_kv is None else _validate_positive_int(seq_len_kv, "seq_len_kv")
     )
@@ -3648,6 +3707,7 @@ def suggest_q_token_kv_block_sparse_group_size(
         nvfp4_kv=bool(nvfp4_kv),
         kv_tokens=kv_tokens,
         packed_query=packed_query,
+        nvfp4_interleaved_kv=nvfp4_interleaved_kv,
     )
 
 
@@ -3912,6 +3972,7 @@ def _prepare_prims_ts_batch_decode_plan(
     lse_mode: Literal["none", "base2"] = "none",
     softmax_scale: Optional[GlobalScale] = None,
     output_scale: GlobalScale = 1.0,
+    balanced_scheduler: Optional[bool] = None,
 ) -> tuple[PrimsTSBatchDecodePlan, torch.Tensor]:
     """Validate and freeze one dense-block-table PrimTS launch contract."""
 
@@ -4063,6 +4124,29 @@ def _prepare_prims_ts_batch_decode_plan(
         *policy_args,
         use_attention_sinks=use_attention_sinks,
     )
+    if balanced_scheduler is not False and (
+        use_q_token_kv_block_sparse_route
+        and packed_query
+        and seq_len_q > 1
+        and not direct_q1_inputs
+        and spec.config.use_persistent_scheduler
+        and spec.config.shares_sparse_pattern
+    ):
+        # Longest-first CLC dispatch pays when work spans more than one wave of
+        # SMs (within one wave every route starts at once) and routes can read
+        # more than one KV128 tile (one-tile routes leave nothing to balance).
+        # The order costs about 1-2 us, which routes of up to four tiles repay
+        # only over three or more waves. True forces it.
+        tile = _sparse_policy.TILE_SIZE_KV
+        work_items = batch_size * num_kv_heads
+        sm_count = get_device_sm_count(torch.device("cuda", device_index))
+        enable = balanced_scheduler or (
+            work_items > sm_count
+            and max_kv_len > tile
+            and (work_items >= 3 * sm_count or max_kv_len > 4 * tile)
+        )
+        if enable:
+            spec = replace(spec, config=replace(spec.config, balanced_scheduler=True))
     nvfp4_keeps = spec.config.uses_keeps_transformed_kv
     policy_config = replace(spec.config, fixed_seqlen=True)
     if query_major_memberships:
@@ -4183,6 +4267,21 @@ def _prepare_prims_ts_batch_decode_plan(
             <= NVFP4_GATHER4_MAX_FRAGMENT_BYTES
         )
     )
+    # Compact separate scale tensors view every page fragment's scale rows
+    # as one row of a flat 2-D map, which the Keeps raw ring gathers four
+    # fragments at a time (FmhaDecodeConfig.uses_nvfp4_scale_gather4).
+    flat_nvfp4_scale_num_heads = 0
+    if (
+        use_q_token_kv_block_sparse_route
+        and spec.config.uses_nvfp4_scale_tensors
+        and k_sf_cache.is_contiguous()
+        and v_sf_cache.is_contiguous()
+        and k_sf_cache.numel() // max(1, page_size * k_sf_cache.shape[-1]) < (1 << 31)
+        and replace(
+            spec.config, flat_nvfp4_scale_num_heads=num_kv_heads
+        ).uses_nvfp4_scale_gather4
+    ):
+        flat_nvfp4_scale_num_heads = num_kv_heads
     compile_spec = _make_decode_compile_spec(
         spec,
         device_index=device_index,
@@ -4196,6 +4295,7 @@ def _prepare_prims_ts_batch_decode_plan(
         out_dtype_key=_dtype_key(out_dtype),
         direct_q1_spec=direct_q1_spec,
         flat_native_kv_tma=flat_native_kv_tma,
+        flat_nvfp4_scale_num_heads=flat_nvfp4_scale_num_heads,
         lse_mode=lse_mode,
         scale_types=scale_types(softmax_scale, output_scale),
     )
@@ -4238,6 +4338,7 @@ def _prepare_prims_ts_batch_decode_plan(
         _output_scale=output_scale,
         _direct_q1_inputs=direct_q1_inputs,
         _flat_locator_heads=num_kv_heads if flat_native_kv_tma else 1,
+        _uses_route_order=bool(spec.config.uses_longest_first_route_order),
         _lse_mode=lse_mode,
         _use_attention_sinks=use_attention_sinks,
         _requested_splits=spec.requested_splits or int(spec.config.splits_kv),
@@ -4646,6 +4747,9 @@ class BatchDecodePagedTSWrapper:
             scale_types=scale_types(softmax_scale, output_scale),
             runtime_kv_lengths=not fixed_uniform_kv
             and (cfg.runtime_split_kv or not cfg.use_split_kv),
+            # Fixed-Q queries are [B, SQ, Hq, D] and run() requires the planned
+            # SQ, so a fixed-Q plan may compile its exact Q length.
+            runtime_q_lengths=packed_query,
         )
         compiled_main, compiled_reducer = _get_compiled_decode(compile_spec)
         policy = spec.policy + (
