@@ -6786,6 +6786,7 @@ def _resolve_q_token_kv_block_sparse_policy_for_test(
     max_kv_len: int = 2051,
     qkv_dtype: str = "bfloat16",
     out_dtype: str = "bfloat16",
+    kv_dtype: str | None = None,
     packed_query: bool = False,
     head_dim: int = 256,
     page_size: int = 4,
@@ -6793,10 +6794,16 @@ def _resolve_q_token_kv_block_sparse_policy_for_test(
     window_left: int = -1,
     split_kv: bool = True,
 ):
-    """Resolve QToken-KvBlock-Sparse-Attention policy without requiring a CUDA device in host tests."""
+    """Resolve QToken-KvBlock-Sparse-Attention policy without requiring a CUDA device in host tests.
+
+    ``kv_dtype`` overrides the K/V storage dtype key (``qkv_dtype`` names Q
+    and, by default, K/V).
+    """
 
     from contextlib import nullcontext
 
+    if kv_dtype is None:
+        kv_dtype = qkv_dtype
     _patch_decode_config(
         monkeypatch,
         "get_max_active_clusters_for_cluster_size",
@@ -6815,8 +6822,8 @@ def _resolve_q_token_kv_block_sparse_policy_for_test(
             max_kv_len,
             group_size,
             qkv_dtype,
-            qkv_dtype,
-            qkv_dtype,
+            kv_dtype,
+            kv_dtype,
             out_dtype,
             "HND",
             mask_type,
@@ -6944,6 +6951,54 @@ def test_attention_ts_decode_q_token_kv_block_sparse_policy_is_structural(
             "matching output",
             id="mismatched-output-dtype",
         ),
+        pytest.param(
+            {
+                "qkv_dtype": "float16",
+                "kv_dtype": "float8_e4m3fn",
+                "out_dtype": "float16",
+            },
+            "BF16 Q with FP8 E4M3 K/V",
+            id="fp16-q-fp8-kv",
+        ),
+        pytest.param(
+            {
+                "qkv_dtype": "bfloat16",
+                "kv_dtype": "float8_e4m3fn",
+                "out_dtype": "float16",
+            },
+            "BF16 Q with FP8 E4M3 K/V",
+            id="bf16-q-fp8-kv-fp16-out",
+        ),
+        pytest.param(
+            {"qkv_dtype": "float8_e4m3fn", "kv_dtype": "bfloat16"},
+            "BF16 Q with FP8 E4M3 K/V",
+            id="fp8-q-bf16-kv",
+        ),
+        pytest.param(
+            {"qkv_dtype": "bfloat16", "kv_dtype": "float8_e4m3fn", "head_dim": 128},
+            "only with head_dim=256",
+            id="fp8-kv-d128",
+        ),
+        pytest.param(
+            {
+                "qkv_dtype": "bfloat16",
+                "kv_dtype": "float8_e4m3fn",
+                "packed_query": True,
+            },
+            "only for fixed queries with at most 64 Q rows",
+            id="fp8-kv-packed",
+        ),
+        pytest.param(
+            {
+                "qkv_dtype": "bfloat16",
+                "kv_dtype": "float8_e4m3fn",
+                "num_qo_heads": 96,
+                "num_kv_heads": 1,
+                "group_size": 1,
+            },
+            "at most 64 Q rows per KV head",
+            id="fp8-kv-96-rows",
+        ),
     ),
 )
 def test_attention_ts_decode_q_token_kv_block_sparse_rejects_unsupported_contracts(
@@ -6956,6 +7011,76 @@ def test_attention_ts_decode_q_token_kv_block_sparse_rejects_unsupported_contrac
 
     with pytest.raises(ValueError, match=message):
         _resolve_q_token_kv_block_sparse_policy_for_test(monkeypatch, **overrides)
+
+
+@pytest.mark.parametrize(
+    (
+        "batch_size",
+        "num_qo_heads",
+        "num_kv_heads",
+        "expected_splits",
+        "expected_persistent",
+    ),
+    (
+        (64, 3, 1, 2, False),
+        (128, 12, 1, 1, False),
+        (256, 6, 1, 1, True),
+        (64, 24, 2, 1, False),
+        # 32 and 64 Q rows per KV head fill the Q64 tile; 65 and more are refused.
+        (16, 32, 1, 9, False),
+        (8, 64, 1, 16, False),
+    ),
+)
+def test_attention_ts_decode_q_token_kv_block_sparse_fp8_kv_bf16_q_takes_keeps_transform(
+    monkeypatch,
+    batch_size: int,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    expected_splits: int,
+    expected_persistent: bool,
+) -> None:
+    """BF16 Q over E4M3 K/V resolves to the one-instance Keeps band transform.
+
+    The raw E4M3 ring stages 128-channel bands (16 KB), TransformKvTask expands
+    each into one BF16 D128-band ring stage, and both MMAs run BF16 with FP32
+    accumulation (the BF16 route's arithmetic on the exactly expanded cache).
+    """
+    _mock_decode_hardware(monkeypatch)
+
+    spec = _resolve_q_token_kv_block_sparse_policy_for_test(
+        monkeypatch,
+        batch_size=batch_size,
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        group_size=1,
+        max_kv_len=2051,
+        qkv_dtype="bfloat16",
+        kv_dtype="float8_e4m3fn",
+        out_dtype="bfloat16",
+        page_size=4,
+        split_kv=True,
+    )
+    cfg = spec.config
+    assert cfg.use_q_token_kv_block_sparse_route and cfg.use_keeps_mma_ab
+    assert cfg.tile_size_q == 64 and cfg.tile_size_kv == 128
+    assert cfg.num_insts_kv == 1 and cfg.o_stages == 1
+    assert cfg.use_transform_kv and cfg.use_fp8_kv and not cfg.use_nvfp4_kv
+    assert cfg.uses_keeps_transformed_kv and not cfg.store_transformed_kv_in_tmem
+    assert not cfg.uses_nvfp4_raw_register_capture
+    assert cfg.qk_dtype == cfg.pv_dtype == cutlass.BFloat16
+    assert cfg.head_dim_per_stage_kv == 128 and cfg.raw_kv_head_dim_stage == 128
+    assert cfg.num_raw_kv_head_dim_stages == cfg.num_head_dim_stages_kv == 2
+    assert cfg.smem_kv_tile_bytes == 128 * 128
+    assert cfg.smem_transformed_kv_tile_bytes == 128 * 128 * 2
+    assert cfg.transformed_kv_stages == 2 and cfg.kv_stages == 3
+    assert cfg.transform_kv_warp_idx == 16 and cfg.transform_kv_num_warps == 8
+    assert cfg.load_warp_idx == 8 and cfg.load_num_warps == 4
+    assert cfg.splits_kv == expected_splits
+    assert cfg.use_persistent_scheduler is expected_persistent
+    # The rings have the plain BF16 D128-band Keeps geometry.
+    ring_cfg = cfg.keeps_transformed_kv_ring_cfg
+    assert ring_cfg.k_dtype == ring_cfg.v_dtype == cutlass.BFloat16
+    assert ring_cfg.smem_k_tile_bytes == 128 * 128 * 2
 
 
 def test_attention_ts_decode_fixed_storage_subpages_do_not_infer_q_token_kv_block_sparse(
