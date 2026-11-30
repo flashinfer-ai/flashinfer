@@ -39,6 +39,7 @@ from .plan import (
     G_ROWS,
     G_SLOT,
     GROUP_FIELDS,
+    N_FIXUP_GROUPS,
     ws_row,
 )
 from .spec import chunk_len
@@ -478,10 +479,14 @@ class SplitKVFixup:
         *,
         causal: bool = True,
         sinks: bool = False,
+        fixed: bool = False,
     ):
         self.D, self.g, self.scaled, self.pdl = D, g, scaled, pdl
         self.causal = causal  # the mask mode (a class dimension; compile-time)
         self.sinks = sinks  # the sink step after the fold: a kernel of its own
+        self.fixed = (
+            fixed  # a fixed launch: the group count is read from the counts table
+        )
         self.C = chunk_len(D)
         self.WS = ws_row(D)
 
@@ -499,12 +504,13 @@ class SplitKVFixup:
         window_left: Int32,
         Hq: Int32,
         num_groups: Int32,
+        mCounts: cute.Tensor,
         grid_y: Int32,
         max_rows: Int32,
         lse_mode: Int32,
         stream,
     ):
-        # grid: (row blocks of a group, min(groups, MAX_GRID_Y)); a block handles 128 / (D / V) rows (2 / 2 / 1 at D = 64 / 128 / 256),
+        # grid: (row blocks of a group, min(groups, MAX_GRID_Y)), or a fixed capacity of both; a block handles 128 / (D / V) rows (2 / 2 / 1 at D = 64 / 128 / 256),
         # V = wide_vec(D) output columns per thread, and strides over the groups beyond grid.y
         rows_per_block = THREADS // (self.D // wide_vec(self.D))
         self.kernel(
@@ -519,6 +525,7 @@ class SplitKVFixup:
             window_left,
             Hq,
             num_groups,
+            mCounts,
             lse_mode,
         ).launch(
             grid=[cute.ceil_div(max_rows, rows_per_block), grid_y, 1],
@@ -541,6 +548,7 @@ class SplitKVFixup:
         window_left: Int32,
         Hq: Int32,
         num_groups: Int32,
+        mCounts: cute.Tensor,
         lse_mode: Int32,
     ):
         D, g, C = self.D, self.g, self.C
@@ -569,6 +577,10 @@ class SplitKVFixup:
         wl = window_left
         if cutlass.const_expr(not self.causal):
             wl = Int32(-1)  # no window in the non-causal class
+        if cutlass.const_expr(self.fixed):
+            # a fixed launch: the plan's count of groups to fold, from its counts table (a plan constant, like the group
+            # table); a block beyond it folds nothing
+            num_groups = mCounts[N_FIXUP_GROUPS]
         for grp in cutlass.range(grp0, num_groups, grid_y):
             rows = mGroups[(grp, G_ROWS)]
             # every thread of the block reaches the fold's barriers: a row past the group's rows folds a clamped (valid) row and stores nothing
@@ -651,22 +663,32 @@ def kernel_name(
     *,
     causal: bool = True,
     sinks: bool = False,
+    fixed: bool = False,
 ) -> str:
     return jit.sanitize_symbol_name(
         f"attn_fixup_d{D}_g{g}_pdl{int(PDL)}"
         + ("_vs" if scaled else "")
         + ("" if causal else "_nc")
         + ("_sink" if sinks else "")
+        + ("_cg" if fixed else "")
     )
 
 
 @functools.cache
 def get_fixup(
-    D: int, g: int, scaled: bool = False, *, causal: bool = True, sinks: bool = False
+    D: int,
+    g: int,
+    scaled: bool = False,
+    *,
+    causal: bool = True,
+    sinks: bool = False,
+    fixed: bool = False,
 ):
     """``scaled``: the low-bit-KV classes' kernel (the value scale in the epilogue; ``_vs`` in its name). ``sinks``: the kernel
-    that takes the sink step after the fold (its own name, in either mask mode)."""
-    name = kernel_name(D, g, scaled, causal=causal, sinks=sinks)
+    that takes the sink step after the fold (its own name, in either mask mode). ``fixed``: the
+    kernel of a fixed launch (``engine.FixedLaunch``), which reads its group count from the counts table (``_cg``, the
+    last suffix of the name)."""
+    name = kernel_name(D, g, scaled, causal=causal, sinks=sinks, fixed=fixed)
 
     def compile_fn():
         f32, i32, bf16 = cutlass.Float32, cutlass.Int32, cutlass.BFloat16
@@ -688,9 +710,12 @@ def get_fixup(
         groups_fake = cute.runtime.make_fake_tensor(
             i32, (cute.sym_int(32), GROUP_FIELDS), (GROUP_FIELDS, 1), assumed_align=4
         )
+        counts_fake = cute.runtime.make_fake_tensor(
+            i32, (cute.sym_int(32),), (1,), assumed_align=4
+        )
         stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         return cute.compile(
-            SplitKVFixup(D, g, scaled, causal=causal, sinks=sinks),
+            SplitKVFixup(D, g, scaled, causal=causal, sinks=sinks, fixed=fixed),
             ws_fake,
             o_fake,
             lse_fake,
@@ -702,6 +727,7 @@ def get_fixup(
             Int32(-1),
             Int32(1),
             Int32(1),
+            counts_fake,
             Int32(1),
             Int32(1),
             Int32(0),

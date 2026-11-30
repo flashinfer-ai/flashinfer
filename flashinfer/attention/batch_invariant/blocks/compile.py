@@ -17,7 +17,10 @@ Q as ``(D, Hq, total_q)`` (strides ``(1, D, Hq*D)`` for a packed ``(total_q, Hq,
 ``(total_q * Hq,)`` (written under a nonzero ``lse_mode``: 1 base 2, 2 base e; any one-element tensor otherwise), the fp32
 sinks as ``(Hq,)`` (read by a kernel compiled with ``sinks``; any one-element tensor otherwise), the fp32
 workspace flat, the fp32 per-CTA ``O_m`` scratch flat (``grid x 128 x D`` at D = 256, one element otherwise), the int32 split-group table ``(num_groups, GROUP_FIELDS)`` and the per-group arrival
-counters (the in-kernel chunk fold), the int32 descriptor table ``(num_units, 16)``, ``kv_indptr`` and ``kv_indices``.
+counters (the in-kernel chunk fold), the int32 descriptor table ``(num_units, 16)``, ``kv_indptr`` and ``kv_indices``, and the
+int32 counts table (``plan.COUNT_FIELDS``), which a kernel compiled for a fixed launch (``fixed``, part of the kernel's name) reads
+at entry for the unit count and the number of CTAs that walk the units; the other kernels take the unit count as an argument and
+never read the table (any int32 tensor).
 """
 
 from __future__ import annotations
@@ -50,6 +53,7 @@ def kernel_name(
     *,
     causal: bool = True,
     sinks: bool = False,
+    fixed: bool = False,
 ) -> str:
     return jit.sanitize_symbol_name(
         f"attn_d{D}_g{g}_p{page}_s{kv_slots}_w{n_wg}"
@@ -61,6 +65,7 @@ def kernel_name(
         + ("_vsfswz" if v_sf_swizzled else "")
         + ("" if causal else "_nc")
         + ("_sink" if sinks else "")
+        + ("_cg" if fixed else "")
     )
 
 
@@ -80,6 +85,7 @@ def get_compiled_attention(
     *,
     causal: bool = True,
     sinks: bool = False,
+    fixed: bool = False,
 ):
     """``hw_rowmax``: the softmax's row maximum from the TMEM load (``engine.hw_row_max_enabled``); part of the kernel's name.
     ``cap``: the shared-memory capacity the smem plan is checked against (the execution device's; the current device's when 0).
@@ -88,7 +94,9 @@ def get_compiled_attention(
     ``causal``: the mask mode, a compile-time constant of the body (the non-causal kernel is a separate object, ``_nc``; the causal
     body's code is unchanged).
     ``sinks``: the kernel of the class's sink member (the sink step where a row is completed), in either mask mode; part of the
-    kernel's name (``_sink``, after the mode)."""
+    kernel's name (``_sink``, after the mode).
+    ``fixed``: the kernel of a fixed launch (``engine.FixedLaunch``: the unit count and the walking CTAs read from the counts
+    table); part of the kernel's name (``_cg``, the last suffix)."""
     from .operands import arch_smem_cap
 
     cap = cap or arch_smem_cap()
@@ -106,6 +114,7 @@ def get_compiled_attention(
         v_sf_swizzled,
         causal=causal,
         sinks=sinks,
+        fixed=fixed,
     )
 
     def compile_fn():
@@ -223,6 +232,9 @@ def get_compiled_attention(
         indices_fake = cute.runtime.make_fake_tensor(
             i32, (s_nidx,), (1,), assumed_align=4
         )
+        counts_fake = cute.runtime.make_fake_tensor(
+            i32, (cute.sym_int(32),), (1,), assumed_align=4
+        )
         stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         k = AttentionKernel(
             D,
@@ -238,6 +250,7 @@ def get_compiled_attention(
             v_sf_swizzled,
             causal=causal,
             sinks=sinks,
+            fixed=fixed,
         )
         return cute.compile(
             k,
@@ -261,6 +274,7 @@ def get_compiled_attention(
             cutlass.Float32(1.0),
             cutlass.Int32(-1),
             cutlass.Int32(1),
+            counts_fake,
             cutlass.Int32(1),
             cutlass.Int32(0),
             stream_fake,
