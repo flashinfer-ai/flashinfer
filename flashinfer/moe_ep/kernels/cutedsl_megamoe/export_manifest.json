@@ -227,7 +227,7 @@
     "pre_unification/moe_nvfp4_swapab/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "pre_unification/moe_nvfp4_swapab/contract.py": "81486e231cc56eaf4ddf1b78ee06a4d27c800463ee351b38b56614192fa9c99e",
     "pre_unification/moe_nvfp4_swapab/custom_ext.py": "426148e63e403c079a4e0da239cca4665ffe5d64b07b1413aa4552bacc77b4ca",
-    "pre_unification/moe_nvfp4_swapab/cute_ref_ops.py": "5f8315960ed53af02fbb45f9de05b57927d575b0cc1b565a140a278a718027c9",
+    "pre_unification/moe_nvfp4_swapab/cute_ref_ops.py": "5ca9b023c0a42335779167e442d63855580b112f43eb3163dc448c420ad6229a",
     "pre_unification/moe_nvfp4_swapab/dynamic_mainloop.py": "cd5ab1fd8fab7eff5fcbaf1ebd6c93a2b5f24b6feedb03ecdd1cc248ad4bb879",
     "pre_unification/moe_nvfp4_swapab/epilogue.py": "22af7c519ed9d47e1bd0446201a138d3cff829fb5fd38210a741f87c328f4b5b",
     "pre_unification/moe_nvfp4_swapab/epilogue_refactor.py": "f412490e3b61de22b8a7e915ace831922aac687230dd28e489d05e9ee4239e27",
