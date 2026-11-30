@@ -858,7 +858,8 @@ class GroupedQueryAttentionDecodePaged:
         sM_mutex_nbar = nbar(14, softmax_threads * softmax_warpgroups)
         if cutlass.const_expr(packed_v is not None):
             assert packed_sf is not None
-            assert self.headdim == 128 and page_size == 64
+            assert self.headdim in (128, 256) and page_size == 64
+            assert tiles_dm <= _PACKED_STAGES
             assert (
                 softmax_warpgroups == 1 and not enable_blasst and not use_reg_reconfig
             )
@@ -1430,14 +1431,23 @@ class GroupedQueryAttentionDecodePaged:
                                 )
                                 cmd = cmd_send.acquire_and_advance()
                                 ci = cmd.index
+                                # Both H256 channel tiles consume the same packed page.
+                                # Raw slots advance per page group; command slots advance
+                                # per MMA tile. FIFO command release protects raw-slot reuse.
+                                ri = (
+                                    (s * tiles_sk + sk) % mixed_slots
+                                    if cutlass.const_expr(tiles_dm > 1)
+                                    else ci
+                                )
                                 bar_addr = Int32(stage_bar.toint())
                                 desc = cute.make_tensor(
                                     mixed_desc_ptr, mixed_desc_layout
                                 )
-                                with cute.arch.elect_one():
-                                    cute.arch.mbarrier_arrive_and_expect_tx(
-                                        raw_bar + ci, pages_k * raw_page
-                                    )
+                                if cutlass.const_expr(dm == 0):
+                                    with cute.arch.elect_one():
+                                        cute.arch.mbarrier_arrive_and_expect_tx(
+                                            raw_bar + ri, pages_k * raw_page
+                                        )
                                 for pk in cutlass.range_constexpr(pages_k):
                                     page_id = rPT[pk, sk]
                                     pg = cutlass.Int64(
@@ -1451,20 +1461,21 @@ class GroupedQueryAttentionDecodePaged:
                                     ss = packed_sf.iterator + packed_sf.layout(
                                         (pg, coord_hk, 0, 0)
                                     )
-                                    dest = raw_ptr + (ci * pages_k + pk) * raw_page
+                                    dest = raw_ptr + (ri * pages_k + pk) * raw_page
                                     with cute.arch.elect_one():
-                                        _mixed_bulk_copy(
-                                            dest,
-                                            vv,
-                                            page_size * self.headdim // 2,
-                                            raw_bar + ci,
-                                        )
-                                        _mixed_bulk_copy(
-                                            dest + page_size * self.headdim // 2,
-                                            ss,
-                                            page_size * self.headdim // 16,
-                                            raw_bar + ci,
-                                        )
+                                        if cutlass.const_expr(dm == 0):
+                                            _mixed_bulk_copy(
+                                                dest,
+                                                vv,
+                                                page_size * self.headdim // 2,
+                                                raw_bar + ri,
+                                            )
+                                            _mixed_bulk_copy(
+                                                dest + page_size * self.headdim // 2,
+                                                ss,
+                                                page_size * self.headdim // 16,
+                                                raw_bar + ri,
+                                            )
                                         # A physical page can be partially written. The
                                         # converter must zero its tail before FP8 PV MMA.
                                         logical_page = (
@@ -1519,15 +1530,19 @@ class GroupedQueryAttentionDecodePaged:
             if cutlass.const_expr(packed_v is not None):
                 desc = cute.make_tensor(mixed_desc_ptr, mixed_desc_layout)
                 turns = page_size * mma_tile_m // (16 * warpgroup_threads)
-                cmd_number = 0
-                for _ in cutlass.range(iters_s * tiles_sk):
+                for group_idx in cutlass.range(iters_s * tiles_sk):
                     for dm in cutlass.range_constexpr(tiles_dm):
                         cmd = cmd_recv.wait_and_advance()
                         ci = cmd.index
-                        cute.arch.mbarrier_wait(
-                            raw_bar + ci, (cmd_number // mixed_slots) % 2
+                        ri = (
+                            group_idx % mixed_slots
+                            if cutlass.const_expr(tiles_dm > 1)
+                            else ci
                         )
-                        cmd_number += 1
+                        if cutlass.const_expr(dm == 0):
+                            cute.arch.mbarrier_wait(
+                                raw_bar + ri, (group_idx // mixed_slots) % 2
+                            )
                         stage_idx = desc[pages_k, ci]
                         bar_addr = desc[pages_k + 1, ci]
                         for pk in cutlass.range_constexpr(pages_k):
@@ -1545,7 +1560,7 @@ class GroupedQueryAttentionDecodePaged:
                                 group = dm * (mma_tile_m // 16) + x
                                 st = token // 4 * 4 + group // (self.headdim // 64)
                                 sg = (group % (self.headdim // 64)) * 4 + token % 4
-                                pbase = raw_ptr + (ci * pages_k + pk) * raw_page
+                                pbase = raw_ptr + (ri * pages_k + pk) * raw_page
                                 src = pbase + token * (self.headdim // 2) + group * 8
                                 sf = cute.make_tensor(
                                     pbase
