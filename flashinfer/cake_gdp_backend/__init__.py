@@ -2135,44 +2135,75 @@ def _copy_stream(index: int, device: torch.device) -> torch.cuda.Stream:
     return copy
 
 
-# A zeroed split workspace of at most this many bytes rides on the first upload of an eager call's item table
-_ZEROS_WITH_TABLE_MAX = 1 << 16
+# The workspace of a Blackwell split launch: the N x H seed-done words, which every launch leaves zero (the owner of a
+# sequence's end clears the count it waited for; a stale plan runs no row and moves no word), then two plan-echo words
+# per row, which the kernel's plan prologue writes before any role reads them.  So a buffer zeroed once serves every
+# later launch without a fill: a resident buffer of F zero words then an echo area, each launch's view starting F - N H
+# words in (its seed-done words the last N H of the zero words, its echo the area after them, so no launch's echo
+# lands on any launch's seed-done words whatever their N H).  Eager calls take the resident buffer of their (device,
+# stream), stream-ordered like repeated calls, replaced by a larger zeroed one on demand (the caching allocator reuses
+# the old block only behind that stream's work).  A CUDA graph capture takes the warmed buffer of the capturing stream
+# (the usual warm-up runs the batch on that stream first), else one zeroed in the graph, and owns it for the life of
+# the process (keyed by the capture and its stream), so replays never share a workspace with eager calls, another
+# graph or another stream of the same capture.  Replays of one graph must not overlap each other.
+_SPLIT_WS_EAGER: dict[tuple[int, int], tuple[torch.Tensor, int]] = {}
+_SPLIT_WS_CAPTURED: dict[tuple[int, int, int], tuple[torch.Tensor, int]] = {}
+# every buffer a capture took (a graph may read it at any replay)
+_SPLIT_WS_IN_GRAPHS: list[torch.Tensor] = []
 
 
-def _item_table_and_zeros(key: bytes, device: torch.device, zero_bytes: int):
-    """``(_item_table(None, device, key=key), zeros)``: ``zeros`` a ``zero_bytes`` uint8 device buffer of zeros that
-    the table's upload cleared (one host-to-device copy instead of a fill launch), when the call uploads the table
-    (eager, not cached) and the buffer is small; else None.  The cached table is the word prefix of the upload."""
+def _capture_id(stream: int) -> int:
+    """CUDA's id of the capture the raw stream ``stream`` takes part in (two captures are distinct even on one
+    stream)."""
+
+    from cuda.bindings import runtime as cudart
+
+    info = cudart.cudaStreamGetCaptureInfo(stream)
+    if info[0] != cudart.cudaError_t.cudaSuccess:
+        raise RuntimeError(f"cudaStreamGetCaptureInfo failed: {info[0]!r}")
+    return int(info[2])
+
+
+def _split_workspace(
+    device: torch.device, flag_words: int, echo_words: int
+) -> torch.Tensor:
+    """The split workspace of a launch of ``flag_words`` (N x H) seed-done words, all zero, and ``echo_words`` echo
+    words: a view of the resident buffer of the current (device, stream), or of a capture's own buffer."""
+
+    def fits(entry):
+        return (
+            entry is not None
+            and entry[1] >= flag_words
+            and entry[0].numel() >= 4 * (entry[1] + echo_words)
+        )
+
+    def fresh(old):
+        zero = max(flag_words, 2 * old[1] if old is not None else 0)
+        echo = max(
+            echo_words, 2 * (old[0].numel() // 4 - old[1]) if old is not None else 0
+        )
+        return torch.zeros((4 * (zero + echo),), dtype=torch.uint8, device=device), zero
 
     index = device.index or 0
-    cache_key = (index, key)
-    if (
-        zero_bytes <= 0
-        or zero_bytes > _ZEROS_WITH_TABLE_MAX
-        or zero_bytes % 4
-        or cache_key in _ITEM_TABLES_CAPTURED
-        or cache_key in _ITEM_TABLES_EAGER
-        or torch.cuda.is_current_stream_capturing()
-    ):
-        return _item_table(None, device, key=key), None
-    n, z = len(key) // 4, zero_bytes // 4
-    at = -(-n // 64) * 64  # the zeros start 256-byte aligned
-    words = bytearray(4 * (at + z))  # zero filled
-    words[: len(key)] = key
-    host = torch.frombuffer(words, dtype=torch.int32)
-    stream = torch.cuda.current_stream(device)
-    copy = _copy_stream(index, device)
-    with torch.cuda.stream(copy):
-        upload = torch.empty((at + z,), dtype=torch.int32, device=device)
-        upload.copy_(host, non_blocking=True)
-    copy.synchronize()  # the table and the zeros are complete before any stream reads them
-    # the call's kernel reads the table and writes the zeros on its stream
-    upload.record_stream(stream)
-    table = upload[:n]
-    _ITEM_TABLES_EAGER[cache_key] = table
-    if len(_ITEM_TABLES_EAGER) > _ITEM_TABLES_EAGER_MAX:
-        _ITEM_TABLES_EAGER.popitem(last=False)
-    return table, upload[at:].view(torch.uint8)
+    stream = torch.cuda.current_stream(device).cuda_stream
+    if torch.cuda.is_current_stream_capturing():
+        key = (index, _capture_id(stream), stream)
+        entry = _SPLIT_WS_CAPTURED.get(key)
+        if not fits(entry):
+            warm = _SPLIT_WS_EAGER.get((index, stream))
+            if fits(warm):
+                del _SPLIT_WS_EAGER[(index, stream)]
+                entry = warm
+            else:
+                entry = fresh(entry)
+            _SPLIT_WS_CAPTURED[key] = entry
+            _SPLIT_WS_IN_GRAPHS.append(entry[0])
+    else:
+        entry = _SPLIT_WS_EAGER.get((index, stream))
+        if not fits(entry):
+            entry = _SPLIT_WS_EAGER[(index, stream)] = fresh(entry)
+    buf, zero = entry
+    return buf[4 * (zero - flag_words) : 4 * (zero + echo_words)]
 
 
 def _item_table(
@@ -2274,8 +2305,8 @@ def _run_blackwell_v6(
     instead: the prefill-rows launch of its one-token sequences, then the prefill launch over its multi-token
     sequences, both on the caller's stream.  Every input is prepared on the
     device or uploaded from pinned memory: the call issues no synchronization and captures into a CUDA graph (the
-    item table cached on the device after an eager call of the same batch, the split build's workspace cleared in
-    the graph, then the kernel)."""
+    item table cached on the device after an eager call of the same batch, the split build's resident workspace of
+    the capturing stream (``_split_workspace``), then the kernel: one node)."""
 
     initial_in, output_in = state.initial, state.output
     if T == 0:
@@ -2326,11 +2357,9 @@ def _run_blackwell_v6(
         return
     # the rows, the CTAs' row offsets and the planned offsets the kernel checks against the device ``cu_seqlens``
     if launch.split:
-        # the N x H seed-done flags (the kernel leaves them zero) and two plan-echo words per row, zero at launch
-        ws_bytes = 4 * (N * H + 2 * launch.num_items)
-        items, split_ws = _item_table_and_zeros(launch.words, device, ws_bytes)
-        if split_ws is None:
-            split_ws = torch.zeros((ws_bytes,), dtype=torch.uint8, device=device)
+        # the N x H seed-done flags and two plan-echo words per row: the resident workspace of this stream
+        items = _item_table(None, device, key=launch.words)
+        split_ws = _split_workspace(device, N * H, 2 * launch.num_items)
     else:
         items = _item_table(None, device, key=launch.words)
         split_ws = torch.empty(
