@@ -47,7 +47,8 @@ namespace {
 
 // A per-call bump arena (thread local): every container of the chooser allocates from it and
 // nothing is freed until the next call resets it, which keeps one block (the last, largest) unless
-// the call grew it past 4 MiB.
+// the call grew it past 64 MiB.  Kept, a large batch's block is not mapped again (and its pages
+// faulted in again) on every call.
 class Arena {
  public:
   void* Get(size_t n, size_t align) {
@@ -62,7 +63,7 @@ class Arena {
   void Reset() {
     used_ = 0;
     if (blocks_.empty()) return;
-    if (total_ > (size_t{4} << 20)) {
+    if (total_ > (size_t{64} << 20)) {
       blocks_.clear();
       cur_ = nullptr;
       cap_ = total_ = 0;
