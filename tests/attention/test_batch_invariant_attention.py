@@ -759,6 +759,107 @@ def test_planner_array_path_matches_loop(monkeypatch):
         # the pairing of any table (split units included) through the array form
         rows = np.array(ref.desc, dtype=np.int32).reshape(-1, P.DESC_FIELDS)
         assert E.pair_units_array(rows, sm).tolist() == E.pair_units(ref.desc, sm)
+    # the LSE and sink members add no plan-time input (the sinks declaration is carried on the planned record, the LSE is asked at
+    # run): under every declaration the engine's table, launch count and groups are those of the loop
+    calls = []
+    fused_units_array = P.fused_units_array
+    monkeypatch.setattr(
+        P,
+        "fused_units_array",
+        lambda *a, **k: calls.append(1) or fused_units_array(*a, **k),
+    )
+    for (reqs, Hq, Hkv, D, page, wl, policy, sm, grid, arrayed), causal in modes:
+        if policy != "auto" or grid:
+            continue
+        meta = [torch.tensor(x, dtype=torch.int32) for x in batch(reqs, page)]
+
+        def planned(has_sinks):
+            return E.plan_attention(
+                *meta,
+                Hq,
+                Hkv,
+                D,
+                page,
+                wl,
+                None,
+                None,
+                torch.device("cpu"),
+                sm,
+                causal=causal,
+                has_sinks=has_sinks,
+            )
+
+        with monkeypatch.context() as m:
+            m.setattr(P, "ARRAY_PLAN_MIN_UNITS", 1 << 62)
+            ref = planned(None)
+        assert not calls
+        for has_sinks in (None, True, False):
+            got = planned(has_sinks)
+            assert len(calls) == int(arrayed), (reqs[:2], D, causal, has_sinks)
+            calls.clear()
+            assert got.has_sinks is has_sinks
+            assert got.plan.num_launch == ref.plan.num_launch
+            assert got.plan.num_units == ref.plan.num_units
+            assert torch.equal(got.desc, ref.desc), (reqs[:2], D, causal, has_sinks)
+            assert torch.equal(got.groups, ref.groups)
+            assert torch.equal(got.fixup_groups, ref.fixup_groups)
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128])
+@pytest.mark.parametrize("causal", [True, False])
+def test_array_planned_batch_members_match_loop(D, causal, monkeypatch):
+    """The LSE and sink members on a prefill batch large enough for the array planner and the paired placement: the output and
+    the LSE bits (both bases, with the sinks declared at plan) are those of the same batch planned by the per-unit loop, and the
+    run without the members keeps its bits; both mask modes, paged and ragged."""
+    from flashinfer.attention.batch_invariant import engine as E
+    from flashinfer.attention.batch_invariant import plan as P
+
+    Hq, Hkv, page = 32, 8, 16
+    tpt = 128 // (Hq // Hkv)
+    sm = E.device_sm_count(torch.device("cuda"))
+    n = max(
+        2, -(-4 * sm * tpt // (2048 * Hkv))
+    )  # 2048-token requests for 4 units per SM
+    q_lens = [2048] * n + [1100, 37]
+    kv_lens = [4096] + [2048] * (n - 1) + [1100, 5000]
+    pr = Problem(q_lens, kv_lens, Hq, Hkv, D, page, seed=77 + D)
+    sinks = sink_logits(pr, seed=D)
+    calls = []
+    fused_units_array = P.fused_units_array
+    monkeypatch.setattr(
+        P,
+        "fused_units_array",
+        lambda *a, **k: calls.append(1) or fused_units_array(*a, **k),
+    )
+
+    def runs():
+        res = [bits(run_paged_prefill(pr, causal=causal))]
+        for base in ("log2", "ln"):
+            kw = dict(LSE, lse_base=base)
+            res += _both(run_paged_prefill(pr, causal=causal, run_kw=kw))
+            kw["sinks"] = sinks
+            res += _both(
+                run_paged_prefill(pr, causal=causal, run_kw=kw, has_sinks=True)
+            )
+        res += _both(
+            run_ragged_prefill(
+                pr, causal=causal, run_kw=LSE, sinks=sinks, has_sinks=True
+            )
+        )
+        return res
+
+    got = runs()
+    assert len(calls) == 6
+    with monkeypatch.context() as m:
+        m.setattr(P, "ARRAY_PLAN_MIN_UNITS", 1 << 62)
+        ref = runs()
+    assert len(calls) == 6
+    for i, (a, b) in enumerate(zip(got, ref, strict=True)):
+        assert torch.equal(a, b), (D, causal, i)
+    # the members are present: sinks change the output, and the paged and the ragged runs of the sink member agree
+    assert torch.equal(got[0], got[1]) and not torch.equal(got[0], got[3])
+    assert torch.equal(got[3], got[-2]) and torch.equal(got[4], got[-1])
 
 
 def test_planner_swaps_unit_kinds():
