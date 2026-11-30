@@ -41,6 +41,7 @@ from .plan import (
     N_WALK,
     build_array_plan,
     build_plan,
+    kv_lengths,
     lone_units_array,
     pair_units_array,
     snake_order,
@@ -888,12 +889,17 @@ def plan_attention(
     ).contiguous()
     if null_requests:
         # the packed rows of the requests without keys: they have no unit, and run_attention fills them (null_row_values)
+        # by the planner's own key counts: a request whose pages hold no key (a last-page length of zero) is one too
         qo = qo_indptr.cpu().tolist()
-        kv = kv_indptr.cpu().tolist()
+        kv_lens = kv_lengths(
+            kv_indptr.cpu().tolist(),
+            None if kv_last_page_len is None else kv_last_page_len.cpu().tolist(),
+            page,
+        )
         rows = [
             r
             for b in range(len(qo) - 1)
-            if kv[b + 1] == kv[b]
+            if kv_lens[b] == 0
             for r in range(qo[b], qo[b + 1])
         ]
         if rows:
