@@ -202,11 +202,20 @@ class CombineTopkReduce:
 
     threads: ClassVar[int] = 128
     hidden_per_thread: ClassVar[int] = 8
-    # The grid is persistent: at most this many CTAs per SM, each striding over
-    # its role's work. The launch bounds keep this many resident per SM, so the
-    # whole grid can run at once when the main kernel has left the SMs; progress
-    # does not depend on it, since no CTA waits for another to enter.
-    ctas_per_sm: ClassVar[int] = 8
+    # The grid is persistent: at most ``ctas_per_sm`` CTAs per SM, each striding
+    # over its role's work. The launch bounds keep that many resident per SM, so
+    # the whole grid can run at once when the main kernel has left the SMs;
+    # progress does not depend on it, since no CTA waits for another to enter.
+    # A poller thread holds all of its token's combine slots at once: per slot
+    # four words of the row and the slot's 64-bit address (``registers_per_slot``),
+    # beside eight sums and eight lanes (``registers_per_thread_base``).
+    # ``ctas_per_sm`` is the most CTAs, at most ``max_ctas_per_sm``, whose threads
+    # the register file can give that many registers, so the slots never spill
+    # to local memory: eight CTAs up to eight slots per token, four at sixteen.
+    max_ctas_per_sm: ClassVar[int] = 8
+    registers_per_sm: ClassVar[int] = 65536
+    registers_per_slot: ClassVar[int] = 6
+    registers_per_thread_base: ClassVar[int] = 16
 
     def __init__(
         self,
@@ -288,6 +297,17 @@ class CombineTopkReduce:
             raise ValueError(
                 "Landing reset checks one route per lane, so topk must be at most 32."
             )
+        thread_registers = (
+            self.registers_per_slot * self.slots_per_token
+            + self.registers_per_thread_base
+        )
+        self.ctas_per_sm = max(
+            1,
+            min(
+                self.max_ctas_per_sm,
+                self.registers_per_sm // (self.threads * thread_registers),
+            ),
+        )
         self.hidden_tiles = self.hidden // self.hidden_per_thread
         self.workers = self.capacity * self.hidden_tiles
         self.landing_rows = self.world_size * self.capacity
