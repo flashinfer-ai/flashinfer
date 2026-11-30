@@ -28,7 +28,9 @@ with ``--cupti`` (and cupti-python installed) the CUPTI kernel-time column is ad
   query and output; NVFP4 with ``kv_cache_sf`` block scales), best of the page sizes in ``--fa2-pages`` and of
   ``use_tensor_cores`` in {False, True}.
 
-Cache contents are random (timing does not depend on the values).
+Cache contents are random (timing does not depend on the values). Each shape runs ``--rounds`` rounds (default 4);
+the order of the four implementations rotates by one each round, so with 4 rounds each one runs once in every
+position. Reported times are medians over rounds; the executed order and per-round times are printed at the end.
 
     python benchmarks/bench_sm90_nvfp4_decode.py --shapes 1x16384,8x65536,32x16384,128x16384 --sweep
 """
@@ -198,6 +200,34 @@ def bench_fa2(b, s, fmt, page, tensor_cores, fa2_ws, cupti):
     return r
 
 
+def _fa2_group(b, s, fmt, fa2_pages, fa2_ws, cupti, report):
+    res = {}
+    for pg in fa2_pages:
+        # as for XQA: a partial last page would time a shorter context
+        if s % pg:
+            continue
+        for tc in (False, True):
+            try:
+                res[(pg, tc)] = bench_fa2(b, s, fmt, pg, tc, fa2_ws, cupti)
+            # a kernel that is not built for this config must not stop the run
+            except Exception as e:
+                if report:
+                    print(
+                        f"  fa2 {fmt} p{pg} tc={int(tc)}: {type(e).__name__}: {str(e)[:160]}",
+                        flush=True,
+                    )
+    return res
+
+
+def _median_rounds(rounds):
+    """Per config that ran in every round, the median over rounds of (graph ms, cupti ms)."""
+    keys = [k for k in rounds[0] if all(k in r for r in rounds)]
+    return {
+        k: tuple(statistics.median(r[k][i] for r in rounds) for i in (0, 1))
+        for k in keys
+    }
+
+
 def _tag(key):
     return f"p{key[0]:3d},tc{int(key[1])}" if key else "  n/a   "
 
@@ -228,7 +258,16 @@ def main():
     p.add_argument(
         "--cupti", action="store_true", help="add the CUPTI kernel-time column"
     )
+    p.add_argument(
+        "--rounds",
+        type=int,
+        default=4,
+        help="measurement rounds per shape; the implementation order rotates each round, "
+        "and every reported time is the median over rounds",
+    )
     args = p.parse_args()
+    if args.rounds < 1:
+        p.error("--rounds must be >= 1")
     torch.manual_seed(0)
     xqa_ws = torch.zeros(512 * 2**20, dtype=torch.uint8, device="cuda")
     fa2_ws = torch.zeros(256 * 2**20, dtype=torch.uint8, device="cuda")
@@ -240,35 +279,50 @@ def main():
         f"{'B':>4} {'S':>7} | {'nvfp4 default':>20} | {'nvfp4 best':>20} | {'xqa fp8 best':>18} | "
         f"{'fa2 fp8 best':>22} | {'fa2 nvfp4 best':>22} | ours (default) vs xqa / fa2 fp8 / fa2 nvfp4"
     )
+    xqa_pages = [int(x) for x in args.xqa_pages.split(",")]
+    fa2_pages = [int(x) for x in args.fa2_pages.split(",")]
     detail = []
     for shape in args.shapes.split(","):
         b, s = map(int, shape.split("x"))
         dflt = default_num_splits(b, HKV, torch.device("cuda"))
         splits = sorted({dflt, *(SWEEP if args.sweep and b * HKV <= 64 else ())})
-        r4 = bench_nvfp4(b, s, splits, args.cupti)
-        best = min(r4, key=lambda k: r4[k][0])
-        r8 = {
-            pg: bench_xqa(b, s, pg, xqa_ws, args.cupti)
-            for pg in map(int, args.xqa_pages.split(","))
-            if s % pg == 0
-        }
-        fa2 = {"fp8": {}, "nvfp4": {}}
+        # each group returns {config: (graph ms, cupti ms)}; r is the round index
+        groups = [
+            ("nvfp4", lambda r, b=b, s=s, sp=splits: bench_nvfp4(b, s, sp, args.cupti)),
+            (
+                "xqa",
+                lambda r, b=b, s=s: {
+                    pg: bench_xqa(b, s, pg, xqa_ws, args.cupti)
+                    for pg in xqa_pages
+                    if s % pg == 0
+                },
+            ),
+        ]
         if not args.no_fa2:
-            for fmt in fa2:
-                for pg in map(int, args.fa2_pages.split(",")):
-                    # as for XQA: a partial last page would time a shorter context
-                    if s % pg:
-                        continue
-                    for tc in (False, True):
-                        try:
-                            fa2[fmt][(pg, tc)] = bench_fa2(
-                                b, s, fmt, pg, tc, fa2_ws, args.cupti
-                            )
-                        except Exception as e:  # a kernel that is not built for this config must not stop the run
-                            print(
-                                f"  fa2 {fmt} p{pg} tc={int(tc)}: {type(e).__name__}: {str(e)[:160]}",
-                                flush=True,
-                            )
+            for fmt in ("fp8", "nvfp4"):
+                groups.append(
+                    (
+                        f"fa2 {fmt}",
+                        lambda r, b=b, s=s, fmt=fmt: _fa2_group(
+                            b, s, fmt, fa2_pages, fa2_ws, args.cupti, r == 0
+                        ),
+                    )
+                )
+        # Rotate the order each round, so with rounds = len(groups) every implementation runs once in every
+        # position; record the order with the raw times, and report the median over rounds.
+        raw = {name: [] for name, _ in groups}
+        orders = []
+        for r in range(args.rounds):
+            k = r % len(groups)
+            order = groups[k:] + groups[:k]
+            orders.append([name for name, _ in order])
+            for name, fn in order:
+                raw[name].append(fn(r))
+                torch.cuda.empty_cache()  # this group's caches went out of scope with its bench_* call
+        med = {name: _median_rounds(rs) if rs[0] else {} for name, rs in raw.items()}
+        r4, r8 = med["nvfp4"], med["xqa"]
+        fa2 = {fmt: med.get(f"fa2 {fmt}", {}) for fmt in ("fp8", "nvfp4")}
+        best = min(r4, key=lambda k: r4[k][0])
         pbest, (t_x, _) = _best(r8)
         k8, (t_f8, _) = _best(fa2["fp8"])
         k4, (t_f4, _) = _best(fa2["nvfp4"])
@@ -280,10 +334,9 @@ def main():
             f"{t_x / t_def:5.2f}x {t_f8 / t_def:5.2f}x {t_f4 / t_def:5.2f}x",
             flush=True,
         )
-        detail.append((b, s, r4, r8, fa2))
-        torch.cuda.empty_cache()  # the caches of this shape went out of scope with the bench_* calls
-    print("\ndetail (graph ms / cupti kernel ms):")
-    for b, s, r4, r8, fa2 in detail:
+        detail.append((b, s, r4, r8, fa2, orders, raw))
+    print(f"\ndetail (median over {args.rounds} rounds, graph ms / cupti kernel ms):")
+    for b, s, r4, r8, fa2, _, _ in detail:
         print(
             f"  {b}x{s} nvfp4 "
             + " ".join(f"sp{k}={v[0]:.4f}/{v[1]:.4f}" for k, v in r4.items())
@@ -299,6 +352,15 @@ def main():
                     f"p{k[0]},tc{int(k[1])}={v[0]:.4f}/{v[1]:.4f}" for k, v in r.items()
                 )
             )
+    print("\nrounds (executed order; per round, graph ms of each config):")
+    for b, s, _, _, _, orders, raw in detail:
+        for r, order in enumerate(orders):
+            print(f"  {b}x{s} round {r}: {' > '.join(order)}")
+            for name in order:
+                print(
+                    f"    {name:9s} "
+                    + " ".join(f"{k}={v[0]:.4f}" for k, v in raw[name][r].items())
+                )
 
 
 if __name__ == "__main__":
