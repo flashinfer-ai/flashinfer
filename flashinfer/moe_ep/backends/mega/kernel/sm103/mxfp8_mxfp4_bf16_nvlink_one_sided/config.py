@@ -89,8 +89,9 @@ class Sm103_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig:
     and has each die's clusters claim the tiles of their own half. It changes
     the weight layout, so it is a field of its own rather than a knob, and the
     backend's weight preparation produces that layout. ``None`` takes the
-    engine's default where the device has two locality domains: on Blackwell
-    from 64 expected routes per local expert, on Rubin at every load.
+    engine's default: on wherever the configuration admits it on a device with
+    two locality domains, at every capacity, since every tactic of a workspace
+    shares the layer's weights.
 
     ``reduce_topk_in_kernel`` sums the top-k partials in the fused kernel: under
     the Fence combine every target rank's FC2 epilogue adds each route's BF16

@@ -122,18 +122,6 @@ SENTINEL_DISPATCH_ENTRY_PREFETCH_BYTES = 128 * 1024 * 1024
 SENTINEL_DISPATCH_ENTRY_PREFETCH_MIN_TOKENS = 129
 SENTINEL_DISPATCH_ENTRY_PREFETCH_MAX_TOKENS = 256
 
-# Expected routes per local expert from which die-local weights are on by
-# default on Blackwell (``die_local_weights``; Rubin keeps them at every load,
-# ``Sm107GenphaseMoeConfig``). From there each weight M tile feeds a token
-# tile of 64 rows or more, the grouped GEMMs wait on the weight stream's latency
-# rather than on HBM's rate, and on one GPU at large loads they run at the power
-# cap; die-matched reads shorten both: V4.1-Flash gains 4-12 us per layer at
-# 64-512 routes on one GPU and 2-6.5 us on eight, where the incoming NVLink
-# bounds the largest loads. Below it the weight stream runs at about 6.3 TB/s
-# with either placement, short of both placements' streaming ceilings, and the
-# layer gains at most about 2 us.
-DIE_LOCAL_WEIGHTS_MIN_EXPECTED_LOAD = 64
-
 # Token tile N and expected routes per local expert from which the main kernel
 # issues FC1's Gather4 token loads from eight Gather-B warps instead of four by
 # default. A warp issues its four-row groups one at a time, and from N192 each
@@ -378,9 +366,7 @@ class BlockScaledMoeConfig:
     # counter per die (``die_local.py``). The launch paths convert weights
     # prepared without it once and keep the copy with them. None: on where the
     # configuration admits it (``_admits_die_local_weights``) and the current
-    # device has two locality domains, on Blackwell from
-    # DIE_LOCAL_WEIGHTS_MIN_EXPECTED_LOAD expected routes per local expert and on
-    # Rubin at every load.
+    # device has two locality domains (``resolved_die_local_weights``).
     die_local_weights: Optional[bool] = None
     # Compile lazy work claims, under which a launch whose tile counts
     # favour them claims a cluster's next tile only once the current one has passed
@@ -1069,20 +1055,19 @@ class BlockScaledMoeConfig:
 
     @property
     def resolved_die_local_weights(self) -> bool:
-        """Whether the weights are die-local; the default also asks the current device for two locality domains."""
+        """Whether the weights are die-local; by default wherever admitted on a device with two locality domains.
+
+        The weight layout belongs to the layer, so it cannot follow a call's
+        token count: every tactic of a workspace places its weights the same
+        way. Die-matched reads shorten the weight stream's latency, which the
+        grouped GEMMs wait on once every weight tile feeds a token tile of 64
+        routes or more, and raise its rate where a stream across both dies'
+        memory falls short of a die-local one; at smaller loads either
+        placement streams the weights about as fast.
+        """
         if self.die_local_weights is not None:
             return self.die_local_weights
-        expected_load = (
-            self.max_tokens_per_rank
-            * self.world_size
-            * self.num_topk
-            / self.num_total_experts
-        )
-        return (
-            expected_load >= DIE_LOCAL_WEIGHTS_MIN_EXPECTED_LOAD
-            and self._admits_die_local_weights
-            and _device_has_two_locality_domains()
-        )
+        return self._admits_die_local_weights and _device_has_two_locality_domains()
 
     @property
     def resolved_entry_prefetch_bytes(self) -> int:

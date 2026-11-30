@@ -47,12 +47,11 @@ from, or, in a case pinned by a knob, into the token pool that FC1 loads by
 tiled TMA.
 
 Die-local weights (each die's half of every weight matrix in its own HBM) are
-on by default on a device with two locality domains: on Blackwell from 64
-expected routes per local expert, so at EP4 and EP8 the grouped and 1024-token
-cases above run them, and on Rubin in every case. A separate test sets them on
-and off through the backend config and requires bit-identical outputs, with
-weights prepared by the backend, by the public helper in the die-local layout,
-and in the plain layout (converted on the first launch).
+on by default wherever the configuration admits them on a device with two
+locality domains, so every case above runs them there. A separate test sets
+them on and off through the backend config and requires bit-identical outputs,
+with weights prepared by the backend, by the public helper in the die-local
+layout, and in the plain layout (converted on the first launch).
 
 The in-kernel top-k reduce (``reduce_topk_in_kernel``, opt-in) adds every FC2
 partial into its source token's BF16 output row as it is pushed. A separate test
