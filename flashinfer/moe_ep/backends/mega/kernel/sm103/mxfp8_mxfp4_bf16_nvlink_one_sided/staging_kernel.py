@@ -12,14 +12,19 @@ One kernel writes everything the MegaMoE launch reads from the staging planes:
   the power of two and rounded to E4M3 with saturation. Pre-quantized E4M3
   rows and their UE8M0 scales are copied. Either way the sentinel rewrites of
   ``staging.py`` apply: no staged data byte or scale byte is ``0xFF``.
-- **Shared expert scales.** With a fused shared expert each staged scale also
+- **Shared expert rows.** With a fused shared expert each staged scale also
   goes to the shared expert's scale plane, at the 32x4x4 atom swizzle of its
   slot row (``BlockScaledSymmBuffer.shared_expert_scale_layout``), for the
   live rows only: the shared expert's outputs past the token count are never
-  read.
+  read. Every slot row of the selected tactic's shared token tiles gets a
+  top-k score of one, and every token of its capacity the routing record that
+  sends its FC2 row to this rank's own shared combine slot
+  (``shared_expert_routing_layout``), which a larger tactic's routed rows may
+  have overwritten.
 - **Routing.** Top-k ids are narrowed to the workspace's int32 and the FP32
-  routing weights copied; every row from the token count to the capacity gets
-  ``-1`` ids, so rows a larger earlier batch left behind dispatch nothing.
+  routing weights copied; every row from the token count to the rows the
+  selected tactic reads (``selected_rows``) gets ``-1`` ids, so rows a larger
+  earlier batch left behind dispatch nothing.
 
 The kernel takes raw device addresses; ``stage`` checks the layouts it relies
 on and returns False for the others, which keep the Torch staging. Compiled
@@ -304,12 +309,17 @@ def _kernel_class():
             ids_out: Int64,
             weights_out: Int64,
             shared_sf_out: Int64,
+            shared_records_out: Int64,
+            shared_scores_out: Int64,
+            shared_record_high: Int32,
+            shared_tokens: Int32,
+            shared_score_rows: Int32,
             num_tokens: Int32,
             capacity: Int32,
             grid: Int32,
             stream: cuda.CUstream,
         ):
-            """Launch ``grid`` CTAs, enough lanes for every block and routing entry."""
+            """Launch ``grid`` CTAs, enough lanes for every block, routing entry and shared row."""
             self.kernel(
                 x,
                 x_stride,
@@ -323,6 +333,11 @@ def _kernel_class():
                 ids_out,
                 weights_out,
                 shared_sf_out,
+                shared_records_out,
+                shared_scores_out,
+                shared_record_high,
+                shared_tokens,
+                shared_score_rows,
                 num_tokens,
                 capacity,
             ).launch(grid=(grid, 1, 1), block=(_THREADS, 1, 1), stream=stream)
@@ -342,10 +357,15 @@ def _kernel_class():
             ids_out: Int64,
             weights_out: Int64,
             shared_sf_out: Int64,
+            shared_records_out: Int64,
+            shared_scores_out: Int64,
+            shared_record_high: Int32,
+            shared_tokens: Int32,
+            shared_score_rows: Int32,
             num_tokens: Int32,
             capacity: Int32,
         ):
-            """Lane ``i`` stages block ``i`` (row-major) and routing entry ``i``."""
+            """Lane ``i`` stages block ``i`` (row-major), routing entry ``i`` and shared row ``i``."""
             hidden: cutlass.Constexpr[int] = self.hidden
             top_k: cutlass.Constexpr[int] = self.top_k
             row_blocks: cutlass.Constexpr[int] = hidden // _SF_VEC
@@ -405,6 +425,22 @@ def _kernel_class():
                     )
                 store_b32(ids_out + Int64(lane) * Int64(4), route)
 
+            if cutlass.const_expr(self.shared_tiles is not None):
+                if lane < shared_score_rows:
+                    # FP32 one.
+                    store_b32(
+                        shared_scores_out + Int64(lane) * Int64(4), Int32(0x3F800000)
+                    )
+                if lane < shared_tokens:
+                    tile_rows, slot_rows = self.shared_tiles
+                    slot = lane // Int32(tile_rows) * Int32(slot_rows) + lane % Int32(
+                        tile_rows
+                    )
+                    # TokenSrcMetadata, little-endian: the token, then rank and slot.
+                    record = shared_records_out + Int64(slot) * Int64(8)
+                    store_b32(record, lane)
+                    store_b32(record + Int64(4), shared_record_high)
+
     return Stager
 
 
@@ -438,6 +474,11 @@ def _compiled(key: tuple):
         address,
         address,
         address,
+        address,
+        address,
+        count,
+        count,
+        count,
         count,
         count,
         count,
@@ -480,16 +521,28 @@ def stage(
 
     ``quantize`` takes BF16 ``hidden_states``; otherwise E4M3 ``hidden_states``
     with UE8M0 ``scales``. The live rows get their data, scales and routing;
-    the rows from the token count to the capacity get ``-1`` ids and keep
-    everything else. Returns False, staging nothing, for layouts the kernel
+    the rows from the token count to the selected tactic's rows get ``-1`` ids
+    and keep everything else. Returns False, staging nothing, for layouts the kernel
     does not take: rows not 32-byte aligned or without unit column stride,
     non-contiguous routing or routing planes, or inputs that overlap the
     staging planes (the kernel reads and writes every row at once).
     """
     num_tokens, hidden = hidden_states.shape
-    capacity, top_k = workspace.topk_idx.shape
+    capacity, top_k = workspace.selected_rows, workspace.topk_idx.shape[1]
     shared = workspace.config.shared_expert is not None
-    lanes = max(num_tokens * (hidden // _SF_VEC), capacity * top_k, 1)
+    shared_tokens = shared_score_rows = shared_record_high = 0
+    if shared:
+        records, scores, shared_tokens, shared_record_high = (
+            workspace.shared_expert_routing_layout()
+        )
+        shared_score_rows = scores.numel()
+    lanes = max(
+        num_tokens * (hidden // _SF_VEC),
+        capacity * top_k,
+        shared_tokens,
+        shared_score_rows,
+        1,
+    )
     # The shared expert's scale swizzle takes scale columns in groups of four.
     if (
         hidden != workspace.config.hidden
@@ -523,9 +576,13 @@ def stage(
         shared_sf, tile_rows, slot_rows = workspace.shared_expert_scale_layout()
         shared_tiles = (int(tile_rows), int(slot_rows))
         shared_address = shared_sf.data_ptr()
-        planes.append(shared_sf)
+        if not (records.is_contiguous() and scores.is_contiguous()):
+            return False
+        records_address, scores_address = records.data_ptr(), scores.data_ptr()
+        planes += [shared_sf, records, scores]
     else:
         shared_tiles, shared_address = None, 0
+        records_address = scores_address = 0
     inputs = [hidden_states, topk_ids, topk_weights] + ([] if quantize else [scales])
     plane_extents = [_extent(plane) for plane in planes]
     if any(
@@ -552,6 +609,11 @@ def stage(
         workspace.topk_idx.data_ptr(),
         workspace.topk_weights.data_ptr(),
         shared_address,
+        records_address,
+        scores_address,
+        shared_record_high,
+        shared_tokens,
+        shared_score_rows,
         num_tokens,
         capacity,
         -(-lanes // _THREADS),

@@ -4,12 +4,13 @@
 
 ``stage_inputs`` stages a batch in one CuTe DSL launch (``staging_kernel``)
 and keeps a Torch sequence (``quantize_mxfp8_block32``, copies, sentinel
-rewrites, masked tail, shared expert's scale plane) for layouts the kernel
-does not take. Every test here stages one batch both ways from the same
+rewrites, masked tail, shared expert's scale plane and routing) for layouts
+the kernel does not take. Every test here stages one batch both ways from the same
 workspace state and requires equal bytes in every staging plane: data,
 scales, top-k ids and weights and, with a fused shared expert, its scale
-plane. The workspace is a single-GPU stand-in with the staging planes of
-``BlockScaledSymmBuffer`` and its shared-expert scale methods.
+plane and its routing records and scores. The workspace is a single-GPU
+stand-in with the staging planes of ``BlockScaledSymmBuffer`` and its
+shared-expert methods.
 
 BF16 inputs cover every finite block amax, every BF16 value under one amax of
 each scale exponent, blocks with an infinity or a NaN (scaled by ``2**-126``,
@@ -64,13 +65,18 @@ def _workspace(capacity, hidden, top_k, *, shared_tiles=None, sf_pad=4, seed=0):
     """Staging planes of a ``BlockScaledSymmBuffer``, holding arbitrary bytes."""
     from flashinfer.moe_ep.kernels.flashinfer.mxfp8_mxfp4_nvlink_one_sided.frontend.block_scaled import (
         BlockScaledSymmBuffer,
+        _SharedExpertRows,
     )
 
     class Workspace:
         note_staged_tokens = BlockScaledSymmBuffer.note_staged_tokens
         staged_tokens = BlockScaledSymmBuffer.staged_tokens
         shared_expert_scale_layout = BlockScaledSymmBuffer.shared_expert_scale_layout
+        shared_expert_routing_layout = (
+            BlockScaledSymmBuffer.shared_expert_routing_layout
+        )
         stage_shared_expert_scales = BlockScaledSymmBuffer.stage_shared_expert_scales
+        stage_shared_expert_rows = BlockScaledSymmBuffer.stage_shared_expert_rows
 
     gen = torch.Generator(device="cuda").manual_seed(seed)
 
@@ -91,23 +97,33 @@ def _workspace(capacity, hidden, top_k, *, shared_tiles=None, sf_pad=4, seed=0):
     ws.x_sf = noise(capacity, hidden_sf + sf_pad, dtype=torch.float8_e8m0fnu)
     ws.topk_idx = noise(capacity, 4 * top_k, dtype=torch.int32)
     ws.topk_weights = noise(capacity, 4 * top_k, dtype=torch.float32)
+    ws.selected_rows = capacity
     if shared_tiles is not None:
         tile_rows, slot_rows = shared_tiles
-        tokens = torch.arange(capacity, device="cuda")
+        tokens = torch.arange(capacity, dtype=torch.int64, device="cuda")
         token_tiles = -(-capacity // tile_rows)
         sf_rows = -(-token_tiles * slot_rows // 128) * 128
-        ws.kernel = SimpleNamespace(
-            shared_expert_tiles=SimpleNamespace(
-                tile_rows=tile_rows, slot_rows=slot_rows
-            )
+        # Rank 3, top-k slot top_k; the routing planes start dirty, as a larger
+        # tactic of the region may leave them.
+        record_high = (3 << 16) | top_k
+        ws._selected = SimpleNamespace(
+            kernel=SimpleNamespace(
+                shared_expert_tiles=SimpleNamespace(
+                    tile_rows=tile_rows, slot_rows=slot_rows
+                )
+            ),
+            shared_expert_rows=_SharedExpertRows(
+                records=noise(8 * token_tiles * slot_rows, dtype=torch.int64),
+                scores=noise(4 * token_tiles * slot_rows, dtype=torch.float32),
+                slot_rows=tokens // tile_rows * slot_rows + tokens % tile_rows,
+                record_high=record_high,
+                record_values=(record_high << 32) | tokens,
+                scales=noise(sf_rows * hidden_sf, dtype=torch.uint8),
+                scale_scratch=torch.zeros(
+                    (sf_rows, hidden_sf), dtype=torch.uint8, device="cuda"
+                ),
+            ),
         )
-        ws._shared_expert_scale_rows = (
-            tokens // tile_rows * slot_rows + tokens % tile_rows
-        )
-        ws._shared_expert_scale_scratch = torch.zeros(
-            (sf_rows, hidden_sf), dtype=torch.uint8, device="cuda"
-        )
-        ws._shared_expert_scales = noise(sf_rows * hidden_sf, dtype=torch.uint8)
     return ws
 
 
@@ -119,7 +135,8 @@ def _planes(ws):
         ws.topk_weights,
     ]
     if ws.config.shared_expert is not None:
-        planes.append(ws.shared_expert_scale_layout()[0])
+        records, scores, _, _ = ws.shared_expert_routing_layout()
+        planes += [ws.shared_expert_scale_layout()[0], records, scores]
     return planes
 
 

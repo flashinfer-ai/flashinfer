@@ -1712,6 +1712,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             ),
             stream=make_fake_stream(),
             num_tokens=Int32(tokens),
+            max_num_tokens=Int32(tokens),
         )
         if self.quant_kind.uses_global_scale:
             fake_arguments.update(
@@ -1832,6 +1833,11 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         shared_fc1_weight_sf: Optional[cute.Tensor] = None,
         shared_fc2_weight: Optional[cute.Tensor] = None,
         shared_fc2_weight_sf: Optional[cute.Tensor] = None,
+        # The largest token count of this launch over the EP ranks, the same on
+        # every rank, at least num_tokens and at most max_tokens_per_rank (None:
+        # max_tokens_per_rank). Under the Sentinel dispatch the ranks exchange
+        # and reset only the top-k rows below it.
+        max_num_tokens: Optional[Int32] = None,
     ) -> None:
         """Launch generation-phase dispatch, fused FC12, and the optional top-k reduce."""
 
@@ -1880,6 +1886,9 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             self._device_workspace,
             stream,
             staging_peer_rank_ptr_mapper_host,
+            max_num_tokens=max_num_tokens
+            if cutlass.const_expr(self.dispatch_protocol == "sentinel")
+            else None,
         )
 
         self._device_workspace.assign_device_members(local_workspace, shared_workspace)
@@ -2348,6 +2357,9 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             num_tokens,
             topk_scores=topk_scores
             if cutlass.const_expr(self._topk_reduce.weight_routes)
+            else None,
+            max_num_tokens=max_num_tokens
+            if cutlass.const_expr(self._topk_reduce.reset_landing)
             else None,
         )
 

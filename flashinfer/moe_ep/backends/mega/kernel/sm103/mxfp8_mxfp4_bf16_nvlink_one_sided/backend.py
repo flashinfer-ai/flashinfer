@@ -1,19 +1,25 @@
 """SM100 / SM103 NVLinkOneSided MegaMoE: MXFP8 activations, MXFP4 weights.
 
-Wraps ``flashinfer.moe_ep.kernels.flashinfer.mxfp8_mxfp4_nvlink_one_sided``. The engine
-configuration is static: ``nvlink_one_sided_tiling`` picks the token tile, cluster,
-schedule and protocols from the workspace capacity, EP size, routing shape and
-``sync_protocol``, and ``knobs`` may override any of those fields but the
-protocols. On an SM100 or SM103
-device ``validate_init`` builds the engine for that configuration (no
+Wraps ``flashinfer.moe_ep.kernels.flashinfer.mxfp8_mxfp4_nvlink_one_sided``. The
+workspace capacity, ``FleetParams.max_tokens_per_rank``, sizes the memory; each
+call's tactic follows its largest token count over the EP ranks,
+``MoEEpTensors.runtime_max_tokens_per_rank`` (or ``compile_tokens_per_rank`` of
+``MoEEpMegaLayer.stage_inputs``). A workspace holds one tactic per capacity of
+``tactic_capacities``, whose engine configuration ``nvlink_one_sided_tiling``
+picks from that capacity, the EP size, the routing shape and ``sync_protocol``,
+with ``knobs`` overriding any of those fields but the protocols; a call runs the
+first tactic whose capacity reaches its count, and a call without one the
+workspace capacity's own. Every EP rank must give each call the same count, call
+after call in the same order. On an SM100 or SM103
+device ``validate_init`` builds the engines of those configurations (no
 allocation, no compile; the CuTe DSL targets the device's own architecture),
-so its geometry and shared-memory checks run at layer construction. The SM107
+so their geometry and shared-memory checks run at layer construction. The SM107
 backend (``sm107_mxfp8_mxfp4_bf16_nvlink_one_sided``) is this class with Rubin's
 capabilities and engine config.
 Workspaces are torch symmetric-memory allocations on the EP process group,
-shared by every layer with the same engine configuration. The kernel compiles
-on a workspace's first launch, so a workspace is captured into a CUDA graph
-only after an eager launch.
+shared by every layer with the same engine configuration. The first launch on a
+workspace compiles every tactic's kernels, so a workspace is captured into a
+CUDA graph, of any count, only after an eager launch.
 """
 
 from __future__ import annotations
@@ -204,6 +210,23 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
         self._engine_configs[key] = config
         return config
 
+    def _tactic_configs(self, fleet_params: FleetParams) -> tuple:
+        """Engine configs of the workspace's tactics, in rising capacity, the last the capacity's own."""
+        import dataclasses
+
+        return tuple(
+            self._engine_config(
+                dataclasses.replace(fleet_params, max_tokens_per_rank=capacity)
+            )
+            for capacity in _frontend().tactic_capacities(
+                fleet_params.max_tokens_per_rank,
+                self.ep_world_size,
+                fleet_params.num_experts,
+                self._kernel_config.top_k,
+                sync_protocol=self._kernel_config.sync_protocol,
+            )
+        )
+
     def validate_init(
         self,
         bootstrap: BootstrapConfig,
@@ -224,10 +247,12 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
             top_k=self._kernel_config.top_k,
             alignment=128,
         )
-        config = self._engine_config(fleet_params)
+        # The capacity's own engine config is the last tactic's.
+        tactics = self._tactic_configs(fleet_params)
         if on_device:
             try:
-                _build_engine(config)
+                for tactic in tactics:
+                    _build_engine(tactic)
             except MoEEpConfigError as exc:
                 if not self._forces_sentinel(fleet_params):
                     raise
@@ -266,29 +291,31 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
                     f"{self.kernel_name()} engine configuration differs across EP ranks"
                 )
 
-    def _create_workspace(self, config) -> Any:
+    def _create_workspace(self, config, tactics) -> Any:
         try:
             return _frontend().genphase_symm_buffer_type(config)(
-                config, process_group=self._ep_comm_group
+                config, process_group=self._ep_comm_group, tactics=tactics
             )
         except ValueError as exc:
             raise MoEEpConfigError(str(exc)) from exc
 
     def _workspace_pool_request(self, fleet_params: FleetParams):
         config = self._engine_config(fleet_params)
+        tactics = self._tactic_configs(fleet_params)
         self._check_selection(config)
         key = (
             self.kernel_name(),
             torch.cuda.current_device(),
             id(self._ep_comm_group),
             config,
+            tactics,
         )
-        return key, lambda: self._create_workspace(config)
+        return key, lambda: self._create_workspace(config, tactics)
 
     def _allocate_workspace(self, fleet_params: FleetParams) -> Any:
         config = self._engine_config(fleet_params)
         self._check_selection(config)
-        return self._create_workspace(config)
+        return self._create_workspace(config, self._tactic_configs(fleet_params))
 
     def preprocess_weights(
         self,
@@ -329,6 +356,25 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
             quantize_input=quantize_input,
         )
 
+    def set_compile_tokens_per_rank(
+        self,
+        workspace: Any,
+        compile_tokens_per_rank: int | None,
+    ) -> None:
+        """Take the next call's largest token count over the EP ranks from ``compile_tokens_per_rank``.
+
+        ``MoEEpMegaLayer`` sets it on every call (``None`` on ``forward``); a
+        call without it takes ``MoEEpTensors.runtime_max_tokens_per_rank``.
+        """
+        if compile_tokens_per_rank is not None and not (
+            0 <= int(compile_tokens_per_rank) <= workspace.config.max_tokens_per_rank
+        ):
+            raise MoEEpConfigError(
+                f"compile_tokens_per_rank={compile_tokens_per_rank} must be in "
+                f"[0, {workspace.config.max_tokens_per_rank}] (the workspace capacity)"
+            )
+        workspace.compile_tokens_per_rank = compile_tokens_per_rank
+
     def stage_inputs(
         self,
         t: "MoEEpTensors",
@@ -336,6 +382,25 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
         *,
         quantize_input: bool,
     ) -> None:
+        """Select the call's tactic from its largest token count over the EP ranks, then stage.
+
+        The count is ``compile_tokens_per_rank`` where the layer set one, else
+        ``t.runtime_max_tokens_per_rank``; ``None`` runs the workspace
+        capacity's tactic. It must be the same on every EP rank, at least this
+        rank's token count and at most the capacity.
+        """
+        bound = getattr(workspace, "compile_tokens_per_rank", None)
+        if bound is None:
+            bound = t.runtime_max_tokens_per_rank
+        if bound is not None and not (
+            t.num_tokens <= int(bound) <= workspace.config.max_tokens_per_rank
+        ):
+            raise MoEEpConfigError(
+                f"runtime_max_tokens_per_rank={bound} must be at least this rank's "
+                f"{t.num_tokens} tokens and at most max_tokens_per_rank="
+                f"{workspace.config.max_tokens_per_rank}"
+            )
+        workspace.select_tactic(bound)
         stage_inputs(t, workspace, quantize_input=quantize_input)
 
     def workspace_output(self, workspace: Any) -> torch.Tensor:
@@ -346,15 +411,15 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
         workspace: Any,
         transformed_weights: TransformedMegaWeights,
     ) -> None:
-        """Reject capture before staging unless the workspace's kernel is compiled.
+        """Reject capture before staging unless the workspace's kernels are compiled.
 
-        Compilation runs on a workspace's first launch and cannot run during
-        capture; rebinding a compiled kernel to other weights or another stream
-        is host-only and stays legal.
+        Compilation of every tactic runs on a workspace's first launch and
+        cannot run during capture; rebinding a compiled kernel to other weights
+        or another stream is host-only and stays legal.
         """
         if workspace._destroyed:
             raise MoEEpConfigError(f"{self.kernel_name()} workspace has been destroyed")
-        if workspace._compiled is None:
+        if not workspace.compiled:
             raise MoEEpConfigError(
                 f"{self.kernel_name()} workspace is not compiled for CUDA graph capture; "
                 "run layer.warmup(...) (with workspace= for an explicit handle) "

@@ -83,14 +83,18 @@ def validate_forward_inputs(t, fleet_params, *, top_k: int, quantize_input: bool
 def stage_inputs(t, workspace, *, quantize_input: bool) -> None:
     """Write activations, scales and routing for ``t.num_tokens`` rows.
 
-    Rows past the token count are masked (``topk_idx = -1``) so a smaller
-    batch never dispatches rows a previous batch left behind. With a shared
-    expert the scales also go to its scale plane. One CuTe DSL launch
-    (``staging_kernel``) quantizes BF16 inputs or copies pre-quantized ones
-    and stages the routing; it writes the shared expert's scale plane for the
-    live rows only, since the shared expert's outputs past the token count
-    are never read. Layouts the kernel does not take stage through the Torch
-    sequence below, with the same bytes.
+    Rows past the token count, up to the rows the selected tactic reads
+    (``selected_rows``), are masked (``topk_idx = -1``) so a smaller batch
+    never dispatches rows a previous batch left behind. With a shared
+    expert the scales also go to its scale plane, the selected tactic's
+    (``select_tactic``), and that tactic's shared routing records and scores
+    are written, which a larger tactic of its region may have overwritten.
+    One CuTe DSL launch (``staging_kernel``) quantizes BF16 inputs or copies
+    pre-quantized ones, stages the routing and writes the shared rows; it
+    writes the shared expert's scale plane for the live rows only, since the
+    shared expert's outputs past the token count are never read. Layouts the
+    kernel does not take stage through the Torch sequence below, with the same
+    bytes.
     """
     from ......kernels.flashinfer.mxfp8_mxfp4_nvlink_one_sided.frontend.kernel_helpers import (
         quantize_mxfp8_block32,
@@ -124,7 +128,8 @@ def stage_inputs(t, workspace, *, quantize_input: bool) -> None:
         data.masked_fill_(data == 0xFF, 0x7F)
         workspace.topk_idx[:num_tokens].copy_(t.topk_ids)
         workspace.topk_weights[:num_tokens].copy_(t.topk_weights)
-    workspace.topk_idx[num_tokens:].fill_(-1)
+    workspace.topk_idx[num_tokens : workspace.selected_rows].fill_(-1)
     if workspace.config.shared_expert is not None:
         workspace.stage_shared_expert_scales()
+        workspace.stage_shared_expert_rows()
     workspace.note_staged_tokens(num_tokens)

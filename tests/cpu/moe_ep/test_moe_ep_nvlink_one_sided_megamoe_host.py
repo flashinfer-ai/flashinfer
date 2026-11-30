@@ -2,8 +2,9 @@
 
 ``sm103_mxfp8_mxfp4_bf16_nvlink_one_sided`` without a GPU and without
 importing the CuTe DSL: registration and exports, config and knob validation,
-``sync_protocol`` and the engine protocols it selects,
-the shapes and devices ``validate_init`` rejects, the CUDA graph capture guard,
+``sync_protocol`` and the engine protocols it selects, the tactics a
+workspace holds and how a call's largest token count over the ranks picks
+one, the shapes and devices ``validate_init`` rejects, the CUDA graph capture guard,
 the activation (SwiGLU or SiTU) and its engine configs, the shared expert's
 config and weights, and the host mirror of the main kernel's token tile
 choice; and the same backend on SM107
@@ -428,8 +429,11 @@ def test_init_admits_sm100_and_sm103(dist_not_initialized, monkeypatch):
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: capability)
         built.clear()
         if capability in ((10, 0), (10, 3)):
-            _kernel(4).validate_init(bootstrap, _fleet(128))
-            assert len(built) == 1
+            kernel = _kernel(4)
+            kernel.validate_init(bootstrap, _fleet(128))
+            # Every tactic's engine, the capacity's own last.
+            assert built == list(kernel._tactic_configs(_fleet(128)))
+            assert built[-1] == kernel._engine_config(_fleet(128))
         else:
             with pytest.raises(MoEEpArchError, match="sm_100 or sm_103"):
                 _kernel(4).validate_init(bootstrap, _fleet(128))
@@ -527,7 +531,10 @@ def test_sm107_backend(dist_not_initialized, monkeypatch):
         built.clear()
         if capability == (10, 7):
             rubin.validate_init(bootstrap, _fleet(128))
-            assert len(built) == 1 and type(built[0]) is Sm107GenphaseMoeConfig
+            # Every tactic's engine, the capacity's own last.
+            assert built == list(rubin._tactic_configs(_fleet(128)))
+            assert built[-1] == rubin._engine_config(_fleet(128))
+            assert all(type(config) is Sm107GenphaseMoeConfig for config in built)
         else:
             with pytest.raises(MoEEpArchError, match="sm_107"):
                 rubin.validate_init(bootstrap, _fleet(128))
@@ -550,14 +557,98 @@ def test_capture_requires_compiled_workspace():
     """The capture guard runs before staging, so nothing is recorded on failure."""
     backend = create_mega_kernel(_config())
     for workspace, message in (
-        (SimpleNamespace(_destroyed=False, _compiled=None), "warmup"),
-        (SimpleNamespace(_destroyed=True, _compiled=None), "destroyed"),
+        (SimpleNamespace(_destroyed=False, compiled=False), "warmup"),
+        (SimpleNamespace(_destroyed=True, compiled=False), "destroyed"),
     ):
         with pytest.raises(MoEEpConfigError, match=message):
             backend.validate_capture_ready(workspace, None)
     backend.validate_capture_ready(
-        SimpleNamespace(_destroyed=False, _compiled=object()), None
+        SimpleNamespace(_destroyed=False, compiled=True), None
     )
+
+
+@pytest.mark.parametrize(
+    "capacity, world, experts, topk, protocol, capacities",
+    [
+        # 384 experts, top-6, EP8 (at most 1.5 routes per reached rank): the Sentinel
+        # dispatch to 256, a power of two.
+        (8192, 8, 384, 6, "auto", tuple(1 << n for n in range(14))),
+        (2048, 8, 384, 6, "auto", tuple(1 << n for n in range(12))),
+        # 896 experts, top-16, EP16 and EP8: the Sentinel dispatch to 192.
+        (
+            2048,
+            16,
+            896,
+            16,
+            "auto",
+            (1, 2, 4, 8, 16, 32, 64, 128, 192, 256, 512, 1024, 2048),
+        ),
+        (300, 8, 896, 16, "auto", (1, 2, 4, 8, 16, 32, 64, 128, 192, 256, 300)),
+        # Below the Sentinel bound the capacity is the last tactic.
+        (100, 8, 896, 16, "auto", (1, 2, 4, 8, 16, 32, 64, 100)),
+        (1, 8, 384, 6, "auto", (1,)),
+        # A forced protocol has no protocol boundary.
+        (2048, 16, 896, 16, "fence", tuple(1 << n for n in range(12))),
+        (300, 8, 896, 16, "sentinel", (1, 2, 4, 8, 16, 32, 64, 128, 256, 300)),
+    ],
+)
+def test_tactic_capacities(capacity, world, experts, topk, protocol, capacities):
+    """A tactic per power of two below the capacity, at the capacity, and under "auto" at the Sentinel bound."""
+    from flashinfer.moe_ep.kernels.flashinfer.mxfp8_mxfp4_nvlink_one_sided.frontend import (
+        dispatch_protocol,
+        sentinel_max_tokens,
+        tactic_capacities,
+    )
+
+    tactics = tactic_capacities(capacity, world, experts, topk, sync_protocol=protocol)
+    assert tactics == capacities
+    # Every count runs the first tactic that reaches it, whose protocol is the
+    # one the rule picks for the count itself.
+    bound = sentinel_max_tokens(world, experts, topk)
+    assert dispatch_protocol(bound, world, experts, topk) == "sentinel"
+    assert dispatch_protocol(bound + 1, world, experts, topk) == "pull"
+    if protocol == "auto":
+        for count in range(1, capacity + 1):
+            tactic = next(t for t in tactics if count <= t)
+            assert dispatch_protocol(tactic, world, experts, topk) == dispatch_protocol(
+                count, world, experts, topk
+            )
+
+
+def test_tactic_configs(dist_not_initialized):
+    """A workspace's tactics: the engine config of each capacity, the last the capacity's own.
+
+    Under "auto" the Sentinel protocols run up to the rule's bound and the
+    Fence protocols above it; a forced protocol runs at every tactic; every
+    tactic places its weights as the capacity does, since the weights belong to
+    the layer.
+    """
+    for world, capacity in ((2, 1024), (8, 1024), (8, 4096)):
+        for protocol in ("auto", "sentinel", "fence"):
+            kernel = _kernel(world, sync_protocol=protocol)
+            tactics = kernel._tactic_configs(_fleet(capacity))
+            assert tactics[-1] == kernel._engine_config(_fleet(capacity))
+            assert [config.max_tokens_per_rank for config in tactics] == sorted(
+                {config.max_tokens_per_rank for config in tactics}
+            )
+            for config in tactics:
+                assert config == kernel._engine_config(
+                    _fleet(config.max_tokens_per_rank)
+                )
+                assert config.die_local_weights is None
+                expected = (
+                    "pull"
+                    if protocol == "fence"
+                    else "sentinel"
+                    if protocol == "sentinel"
+                    else None
+                )
+                if expected is not None:
+                    assert config.dispatch_protocol == expected
+    auto = _kernel(8)._tactic_configs(_fleet(1024))
+    assert [config.dispatch_protocol for config in auto] == ["sentinel"] * 9 + [
+        "pull"
+    ] * 2
 
 
 def test_situ_config(dist_not_initialized):

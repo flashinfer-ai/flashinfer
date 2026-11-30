@@ -53,6 +53,18 @@ them on and off through the backend config and requires bit-identical outputs,
 with weights prepared by the backend, by the public helper in the die-local
 layout, and in the plain layout (converted on the first launch).
 
+Per-call tactics: a layer of 1024 tokens per rank runs each call's tactic from
+the call's ``runtime_max_tokens_per_rank``, the Sentinel protocols for small
+counts and the Fence protocols for large ones, on one workspace with a region
+per protocol. Separate tests switch protocols in every order, starting with
+either, eagerly and in CUDA graph replays whose protocol's region is first
+used inside its capture; run a long sequence of counts with a different token
+count on every rank; replay one CUDA graph per tactic in a shuffled order; run
+a fused shared expert across the tactics of each region; and force each
+protocol at every count. Every output matches, bit for bit, a layer whose
+capacity is the call's largest count. A host-side test checks that the tactics
+of one protocol lie over one layout.
+
 The in-kernel top-k reduce (``reduce_topk_in_kernel``, opt-in) adds every FC2
 partial into its source token's BF16 output row as it is pushed. A separate test
 runs it under the Fence protocols (forced at 128 and 256 tokens per rank, and at
@@ -202,6 +214,26 @@ PULL_DEDUP_KNOBS = {"pull_walk_dedup": True}
 # The walking CTAs counting landed routes per expert, with whole claims for the
 # first wave: FC1 tiles wait for their whole expert.
 PULL_EXPERT_GATE_KNOBS = {"pull_tile_ready": False, "comm_pull_lead_rows": 8}
+# Per-call tactics: a workspace whose capacity spans both protocols at every EP
+# size, a call's largest token count over the ranks under the Sentinel
+# protocols and one under the Fence protocols at every EP size (the Sentinel
+# dispatch runs up to 192 tokens per rank at EP2 and EP4 and to 256 at EP8),
+# and the largest counts a long sequence draws from: the lazy-claim Sentinel
+# tactic (up to 16), the eager ones, both sides of the protocol boundary at
+# every EP size, and Fence tactics on N64, N128 and wider token tiles.
+TACTIC_CAPACITY = 1024
+TACTIC_SENTINEL = 8
+TACTIC_FENCE = 300
+TACTIC_MAXIMA = (1, 4, 16, 17, 100, 192, 193, 256, 257, 512, 700, 1024)
+TACTIC_SEQUENCE_CALLS = 24
+# One CUDA graph per largest count, each tactic and both sides of every protocol
+# boundary at every EP size, replayed in a shuffled order.
+TACTIC_GRAPH_MAXIMA = (1, 16, 17, 128, 192, 193, 256, 257, 512, 700, 1024)
+TACTIC_GRAPH_ROUNDS = 2
+# A fused shared expert across tactics of one region: every larger call routes
+# all of its tokens to rank 0's first experts, which fills that rank's pool past
+# the rows the smaller tactics keep the shared expert's routing records in.
+TACTIC_SHARED_SEQUENCE = (128, 16, 256, 1, 1024, 300, 64, 512, 8, 1024, 17)
 
 
 # ----------------------------------------------------------------------------
@@ -2468,4 +2500,492 @@ def test_situ(request, case):
         torch.cuda.synchronize()
         for other in reversed(layers):
             other.destroy()
+        dist.barrier()
+
+
+# ----------------------------------------------------------------------------
+# Per-call tactics
+# ----------------------------------------------------------------------------
+
+
+def _runtime_tensors(batch: _Batch, runtime_max: int):
+    """The batch's prequantized tensors, naming ``runtime_max`` as the call's largest token count over the ranks."""
+    t = _tensors(batch, quantize_input=False)
+    t.runtime_max_tokens_per_rank = runtime_max
+    return t
+
+
+def _uneven_count(runtime_max: int, step: int, rank: int, world: int) -> int:
+    """This rank's token count in ``step``: the largest on one rank, fewer, down to none, on the others."""
+    if rank == step % world:
+        return runtime_max
+    return runtime_max * ((rank + step) % world) // world
+
+
+def _bitwise(a, b) -> bool:
+    import torch
+
+    return a.shape == b.shape and torch.equal(a.view(torch.int16), b.view(torch.int16))
+
+
+class _FreshLayers:
+    """Layers of capacity equal to a call's largest token count over the ranks, one per count, as references.
+
+    ``pack`` builds each layer's weights (default: the routed experts alone).
+    """
+
+    def __init__(self, weights, rank: int, world: int, pack=None, **fields) -> None:
+        self.weights, self.rank, self.world, self.fields = weights, rank, world, fields
+        self.pack = pack or (lambda: _prequantized_pack(weights))
+        self.layers = {}
+
+    def forward(self, runtime_max: int, batch: _Batch):
+        if runtime_max not in self.layers:
+            self.layers[runtime_max] = _layer(
+                runtime_max,
+                self.pack(),
+                rank=self.rank,
+                world=self.world,
+                quantize_input=False,
+                **self.fields,
+            )
+        return (
+            self.layers[runtime_max]
+            .forward(_tensors(batch, quantize_input=False))
+            .clone()
+        )
+
+    def destroy(self) -> None:
+        for layer in reversed(list(self.layers.values())):
+            layer.destroy()
+
+
+def test_workspace_layout_union(dist_not_initialized):
+    """A workspace's tactics of one protocol share one layout, the union of their own.
+
+    At 1024 tokens per rank on EP8 the Sentinel tactics (every power of two to
+    256 tokens per rank) and the Fence tactics (512 and 1024) each lie over
+    their protocol's union: every region they share sits at one offset in all
+    of them, holds at least each one's own bytes, and the reset spans and
+    totals are the union's. The union of one layout is that layout.
+    """
+    import torch
+
+    from flashinfer.moe_ep import BootstrapConfig
+    from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
+    from flashinfer.moe_ep.kernels.flashinfer.mxfp8_mxfp4_nvlink_one_sided.engine.helpers.device_workspace import (
+        WorkspaceLayout,
+    )
+    from flashinfer.moe_ep.kernels.flashinfer.mxfp8_mxfp4_nvlink_one_sided.frontend import (
+        genphase_symm_buffer_type,
+    )
+
+    supported = torch.cuda.is_available() and torch.cuda.get_device_capability() in (
+        *BLACKWELL_CAPABILITIES,
+        RUBIN_CAPABILITY,
+    )
+    if not supported:
+        pytest.skip("the NVLinkOneSided MegaMoE requires SM100, SM103 or SM107")
+    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+    backend = create_mega_kernel(
+        _config_type()(
+            intermediate_size=INTERMEDIATE, top_k=TOPK, activation_clamp=CLAMP
+        )
+    )
+    backend.bind_ep_bootstrap(
+        BootstrapConfig(world_size=8, rank=3, auto_bootstrap=False)
+    )
+    from flashinfer.moe_ep import FleetParams
+
+    tactics = backend._tactic_configs(
+        FleetParams(
+            num_experts=EXPERTS,
+            max_tokens_per_rank=TACTIC_CAPACITY,
+            token_hidden_size=HIDDEN,
+        )
+    )
+    buffer_type = genphase_symm_buffer_type(tactics[-1])
+    buffer_type._configure_dsl()
+    built = buffer_type._build_tactics(tactics)
+    assert [tactic.config.max_tokens_per_rank for tactic in built] == [
+        1 << n for n in range(11)
+    ]
+    for protocol in ("sentinel", "pull"):
+        group = [
+            tactic for tactic in built if tactic.config.dispatch_protocol == protocol
+        ]
+        assert len({id(tactic.region) for tactic in group}) == 1
+        layout = group[0].region.layout
+        own = [buffer_type._build_kernel(tactic.config) for tactic in group]
+        for kernel in own:
+            assert WorkspaceLayout.union([kernel._device_workspace.layout]) == (
+                kernel._device_workspace.layout
+            )
+        assert layout == WorkspaceLayout.union(
+            kernel._device_workspace.layout for kernel in reversed(own)
+        )
+        for tactic, kernel in zip(group, own, strict=True):
+            workspace = tactic.kernel._device_workspace
+            assert workspace.layout == layout
+            for space in ("local", "shared"):
+                for entry in kernel._device_workspace.layout.entries(space):
+                    placed = layout.entry(space, entry.name)
+                    assert placed.offset == workspace.offset(entry.name)
+                    assert placed.nbytes >= entry.nbytes
+            assert (
+                tactic.kernel.pingpong_buffer_bytes
+                == group[0].kernel.pingpong_buffer_bytes
+            )
+    assert built[0].region is not built[-1].region
+
+
+def _check_against_fresh(layer, fresh, runtime_max, batch, group, label):
+    """Run ``batch`` on ``layer`` under ``runtime_max`` and require the fresh layer's bits (collective)."""
+    y = layer.forward(_runtime_tensors(batch, runtime_max)).clone()
+    _assert_all_ranks(
+        _bitwise(y, fresh.forward(runtime_max, batch)),
+        group,
+        f"{label}: the output differs from a layer of capacity {runtime_max}",
+    )
+    return y
+
+
+def _launched_protocol(layer) -> str:
+    return layer._ensure_workspace()._launched.config.dispatch_protocol
+
+
+@pytest.mark.gpu_2
+@pytest.mark.parametrize("first", ["sentinel", "fence"])
+def test_runtime_tactic_switching(request, first):
+    """One workspace switches protocols call by call, eagerly and in CUDA graph replays.
+
+    A layer of capacity ``TACTIC_CAPACITY`` runs each call's tactic from the
+    call's ``runtime_max_tokens_per_rank``: the Sentinel protocols at
+    ``TACTIC_SENTINEL`` tokens per rank and the Fence protocols at
+    ``TACTIC_FENCE``. Its first call takes the ``first`` protocol, then every
+    transition follows (same, other, same, back), each rank with its own token
+    count, and every output matches, bit for bit, a layer of capacity equal to
+    that call's largest count. A second layer warms up under the other
+    protocol, captures one graph per protocol, the ``first`` protocol's region
+    first used inside its capture, and replays them in every order; each replay
+    gives its eager reference's bits.
+    """
+    import torch
+    import torch.distributed as dist
+
+    rank, world = _init_distributed()
+    group = dist.group.WORLD
+    weights = _make_weights(EXPERTS // world, seed=1301 * rank + 7)
+    seed = 7451 * (rank + 1)
+    maxima = {"sentinel": TACTIC_SENTINEL, "fence": TACTIC_FENCE}
+    other = "fence" if first == "sentinel" else "sentinel"
+    protocol_of = {"sentinel": "sentinel", "fence": "pull"}
+    order = (first, first, other, other, first)
+    fresh = _FreshLayers(weights, rank, world)
+    layers = []
+    try:
+        layer = _layer(
+            TACTIC_CAPACITY,
+            _prequantized_pack(weights),
+            rank=rank,
+            world=world,
+            quantize_input=False,
+        )
+        layers.append(layer)
+        workspace = layer._ensure_workspace()
+        assert len(workspace._regions()) == 2
+        batches, outputs = {}, {}
+        for step, protocol in enumerate(order):
+            runtime_max = maxima[protocol]
+            batch = _make_batch(
+                _uneven_count(runtime_max, step, rank, world), seed + step
+            )
+            y = _check_against_fresh(
+                layer,
+                fresh,
+                runtime_max,
+                batch,
+                group,
+                f"eager step {step} ({protocol})",
+            )
+            assert _launched_protocol(layer) == protocol_of[protocol]
+            if protocol not in batches:
+                _check(
+                    y,
+                    batch,
+                    weights,
+                    TACTIC_CAPACITY,
+                    group,
+                    label=f"{protocol} call of a {TACTIC_CAPACITY}-token workspace",
+                )
+                batches[protocol], outputs[protocol] = batch, y
+
+        captured = _layer(
+            TACTIC_CAPACITY,
+            _prequantized_pack(weights),
+            rank=rank,
+            world=world,
+            quantize_input=False,
+        )
+        layers.append(captured)
+        # The warm-up compiles every tactic and runs only the other protocol.
+        captured.warmup(_runtime_tensors(batches[other], maxima[other]))
+        statics, graphs = {}, {}
+        stream = torch.cuda.Stream()
+        for protocol in (first, other):
+            static = _runtime_tensors(batches[protocol], maxima[protocol])
+            static.output = torch.empty_like(outputs[protocol])
+            graph = torch.cuda.CUDAGraph()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.graph(graph, stream=stream):
+                captured.forward(static)
+            torch.cuda.current_stream().wait_stream(stream)
+            statics[protocol], graphs[protocol] = static, graph
+        for step, protocol in enumerate(order + (other, first, first, other)):
+            statics[protocol].output.zero_()
+            graphs[protocol].replay()
+            _assert_all_ranks(
+                _bitwise(statics[protocol].output, outputs[protocol]),
+                group,
+                f"graph replay {step} ({protocol}) differs from its eager output",
+            )
+        del graphs
+    finally:
+        torch.cuda.synchronize()
+        for layer in reversed(layers):
+            layer.destroy()
+        fresh.destroy()
+        dist.barrier()
+
+
+@pytest.mark.gpu_2
+def test_runtime_tactic_sequence(request):
+    """A long EP-uniform sequence of largest token counts on one workspace, with uneven counts per rank.
+
+    Every call draws its largest count over the ranks from ``TACTIC_MAXIMA``,
+    the same on every rank, and each rank its own count up to it; each output
+    matches, bit for bit, a layer of capacity equal to that call's largest count.
+    Every third call names its count through ``compile_tokens_per_rank`` of
+    ``stage_inputs`` instead of ``runtime_max_tokens_per_rank``.
+    """
+    import random
+
+    import torch
+    import torch.distributed as dist
+
+    rank, world = _init_distributed()
+    group = dist.group.WORLD
+    weights = _make_weights(EXPERTS // world, seed=1381 * rank + 11)
+    seed = 7529 * (rank + 1)
+    draw = random.Random(4099)
+    sequence = [draw.choice(TACTIC_MAXIMA) for _ in range(TACTIC_SEQUENCE_CALLS)]
+    fresh = _FreshLayers(weights, rank, world)
+    layer = _layer(
+        TACTIC_CAPACITY,
+        _prequantized_pack(weights),
+        rank=rank,
+        world=world,
+        quantize_input=False,
+    )
+    try:
+        for step, runtime_max in enumerate(sequence):
+            batch = _make_batch(
+                _uneven_count(runtime_max, step, rank, world), seed + step
+            )
+            label = f"step {step}, largest count {runtime_max}"
+            if step % 3 != 2:
+                _check_against_fresh(layer, fresh, runtime_max, batch, group, label)
+                continue
+            layer.stage_inputs(
+                _tensors(batch, quantize_input=False),
+                compile_tokens_per_rank=runtime_max,
+            )
+            y = layer.compute_staged(output=None)[: batch.count].clone()
+            _assert_all_ranks(
+                _bitwise(y, fresh.forward(runtime_max, batch)),
+                group,
+                f"{label} (compile_tokens_per_rank): the output differs from a layer "
+                f"of capacity {runtime_max}",
+            )
+    finally:
+        torch.cuda.synchronize()
+        layer.destroy()
+        fresh.destroy()
+        dist.barrier()
+
+
+@pytest.mark.gpu_2
+def test_runtime_tactic_graphs(request):
+    """One CUDA graph per largest token count on one workspace, replayed in a shuffled order.
+
+    A layer of capacity ``TACTIC_CAPACITY`` warms up once, then captures one
+    graph per count of ``TACTIC_GRAPH_MAXIMA`` (every tactic of both protocols),
+    each rank with its own token count up to it. The graphs replay
+    ``TACTIC_GRAPH_ROUNDS`` times each in one order drawn alike on every rank,
+    and every replay gives, bit for bit, the output of a layer of capacity equal
+    to its largest count.
+    """
+    import random
+
+    import torch
+    import torch.distributed as dist
+
+    rank, world = _init_distributed()
+    group = dist.group.WORLD
+    weights = _make_weights(EXPERTS // world, seed=1453 * rank + 17)
+    seed = 7681 * (rank + 1)
+    fresh = _FreshLayers(weights, rank, world)
+    layer = _layer(
+        TACTIC_CAPACITY,
+        _prequantized_pack(weights),
+        rank=rank,
+        world=world,
+        quantize_input=False,
+    )
+    graphs = {}
+    try:
+        batches = {
+            runtime_max: _make_batch(
+                _uneven_count(runtime_max, step, rank, world), seed + step
+            )
+            for step, runtime_max in enumerate(TACTIC_GRAPH_MAXIMA)
+        }
+        references = {
+            runtime_max: fresh.forward(runtime_max, batch)
+            for runtime_max, batch in batches.items()
+        }
+        layer.warmup(_runtime_tensors(batches[TACTIC_CAPACITY], TACTIC_CAPACITY))
+        stream = torch.cuda.Stream()
+        for runtime_max, batch in batches.items():
+            static = _runtime_tensors(batch, runtime_max)
+            static.output = torch.empty_like(references[runtime_max])
+            graph = torch.cuda.CUDAGraph()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.graph(graph, stream=stream):
+                layer.forward(static)
+            torch.cuda.current_stream().wait_stream(stream)
+            graphs[runtime_max] = (static, graph)
+        order = list(TACTIC_GRAPH_MAXIMA) * TACTIC_GRAPH_ROUNDS
+        random.Random(4111).shuffle(order)
+        for step, runtime_max in enumerate(order):
+            static, graph = graphs[runtime_max]
+            static.output.zero_()
+            graph.replay()
+            _assert_all_ranks(
+                _bitwise(static.output, references[runtime_max]),
+                group,
+                f"graph replay {step} (largest count {runtime_max}) differs from a "
+                f"layer of capacity {runtime_max}",
+            )
+    finally:
+        torch.cuda.synchronize()
+        graphs.clear()
+        layer.destroy()
+        fresh.destroy()
+        dist.barrier()
+
+
+@pytest.mark.gpu_2
+def test_runtime_tactic_shared_expert(request):
+    """A fused shared expert keeps its routing records across the tactics of one region.
+
+    The calls of ``TACTIC_SHARED_SEQUENCE`` alternate larger and smaller
+    tactics of each protocol; every larger call routes all its tokens to rank
+    0's first experts. Every output matches, bit for bit, a shared-expert layer
+    of capacity equal to that call's largest count.
+    """
+    import torch.distributed as dist
+
+    rank, world = _init_distributed()
+    group = dist.group.WORLD
+    weights = _make_weights(EXPERTS // world, seed=1489 * rank + 19)
+    shared = _make_shared_expert(seed=4127)
+    weights.w13_bf16 = weights.w2_bf16 = None
+    seed = 7759 * (rank + 1)
+    fields = {"shared_expert": "fp8_in_kernel"}
+    fresh = _FreshLayers(
+        weights, rank, world, pack=lambda: _shared_pack(weights, shared), **fields
+    )
+    layer = _layer(
+        TACTIC_CAPACITY,
+        _shared_pack(weights, shared),
+        rank=rank,
+        world=world,
+        quantize_input=False,
+        **fields,
+    )
+    try:
+        for step, runtime_max in enumerate(TACTIC_SHARED_SEQUENCE):
+            larger = step + 1 < len(TACTIC_SHARED_SEQUENCE) and (
+                runtime_max > TACTIC_SHARED_SEQUENCE[step + 1]
+            )
+            batch = _make_batch(
+                _uneven_count(runtime_max, step, rank, world),
+                seed + step,
+                skewed=larger,
+            )
+            _check_against_fresh(
+                layer,
+                fresh,
+                runtime_max,
+                batch,
+                group,
+                f"shared expert step {step}, largest count {runtime_max}",
+            )
+    finally:
+        import torch
+
+        torch.cuda.synchronize()
+        layer.destroy()
+        fresh.destroy()
+        dist.barrier()
+
+
+@pytest.mark.gpu_2
+@pytest.mark.parametrize("sync_protocol", ["sentinel", "fence"])
+def test_runtime_tactic_forced_protocol(request, sync_protocol):
+    """A forced protocol runs at every largest token count and allocates its own region alone.
+
+    Under ``sync_protocol="sentinel"`` or ``"fence"`` every tactic runs that
+    protocol, the workspace holds one region, and calls of either size match a
+    layer of capacity equal to their largest count under the same protocol.
+    """
+    import torch
+    import torch.distributed as dist
+
+    rank, world = _init_distributed()
+    group = dist.group.WORLD
+    weights = _make_weights(EXPERTS // world, seed=1427 * rank + 13)
+    seed = 7603 * (rank + 1)
+    capacity = (
+        SENTINEL_FORCED_CAPACITY if sync_protocol == "sentinel" else TACTIC_CAPACITY
+    )
+    protocol = "sentinel" if sync_protocol == "sentinel" else "pull"
+    fresh = _FreshLayers(weights, rank, world, sync_protocol=sync_protocol)
+    layer = _layer(
+        capacity,
+        _prequantized_pack(weights),
+        rank=rank,
+        world=world,
+        quantize_input=False,
+        sync_protocol=sync_protocol,
+    )
+    try:
+        workspace = layer._ensure_workspace()
+        assert len(workspace._regions()) == 1
+        assert {config.dispatch_protocol for config in workspace.tactics} == {protocol}
+        for step, runtime_max in enumerate(
+            (TACTIC_SENTINEL, TACTIC_FENCE, TACTIC_SENTINEL)
+        ):
+            batch = _make_batch(
+                _uneven_count(runtime_max, step, rank, world), seed + step
+            )
+            _check_against_fresh(
+                layer, fresh, runtime_max, batch, group, f"{sync_protocol} step {step}"
+            )
+            assert _launched_protocol(layer) == protocol
+    finally:
+        torch.cuda.synchronize()
+        layer.destroy()
+        fresh.destroy()
         dist.barrier()

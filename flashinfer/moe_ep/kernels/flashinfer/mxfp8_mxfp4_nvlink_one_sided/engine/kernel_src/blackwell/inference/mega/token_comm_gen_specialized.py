@@ -128,7 +128,10 @@ Sentinel top-k inbox
 Under the Sentinel dispatch the top-k planes carry their own arrival too. Both
 inbox planes start with the 0xFFFFFFFF init sentinel in both ping-pong buffers,
 and each exchange CTA writes this rank's whole id and score planes into its
-peer's slab with volatile 16-byte vector stores. The exchange CTAs then turn
+peer's slab with volatile 16-byte vector stores: the rows of the launch's
+largest token count over the ranks (``max_num_tokens``, the same on every rank;
+a rank's rows past its own count carry no route), so every planner knows every
+word it waits for. The exchange CTAs then turn
 into W replicated planners: each one polls every source's id plane, counts the
 routes per (source, expert) in SMEM and runs the same deterministic fold,
 processing order and data-row scan as every other planner, which give it each
@@ -2505,13 +2508,17 @@ class GenphaseTokenComm(KernelComponent):
         device_workspace: DeviceWorkspace,
         stream: cuda.CUstream,
         staging_peer_rank_ptr_mapper_host=None,
+        max_num_tokens: Optional[Int32] = None,
     ) -> None:
         """Launch the communication kernel ahead of the dependent main kernel.
 
         ``staging_peer_rank_ptr_mapper_host`` carries the peer offsets of the
         allocation that holds ``args.activation`` and ``args.activation_sf``; the
         walking CTAs of the pull dispatch read peers' rows through it, and no
-        other role uses it.
+        other role uses it. ``max_num_tokens`` (Sentinel dispatch; None: the
+        capacity) is the launch's largest token count over the ranks, the same
+        on every rank, a multiple of ``4 / gcd(topk, 4)``: the rows of the
+        top-k planes the ranks exchange.
         """
         if cutlass.const_expr(self.apply_topk_at_fc1 and args.topk_scores is None):
             raise ValueError("apply_topk_at_fc1 requires topk_scores.")
@@ -2574,6 +2581,7 @@ class GenphaseTokenComm(KernelComponent):
             peer_rank_ptr_mapper_host.make_device_object(),
             device_workspace,
             staging_peer_rank_ptr_mapper,
+            max_num_tokens,
         ).launch(
             grid=[self.launch_cluster_width, 1, self.launch_cluster_count],
             cluster=(self.launch_cluster_width, 1, 1),
@@ -2595,6 +2603,7 @@ class GenphaseTokenComm(KernelComponent):
         peer_rank_ptr_mapper: SymmetricBufferDevice,
         device_workspace: DeviceWorkspace,
         staging_peer_rank_ptr_mapper: Optional[SymmetricBufferDevice],
+        max_num_tokens: Optional[Int32],
     ) -> None:
         """Dispatch CTA roles.
 
@@ -2628,10 +2637,13 @@ class GenphaseTokenComm(KernelComponent):
         smem_base = storage.buffer.data_ptr()
 
         if cutlass.const_expr(self.dispatch_protocol == "sentinel"):
+            plane_routes = self._plane_routes(max_num_tokens)
             # The top-k planes do not depend on the round's ping-pong buffer, so their
             # load leaves before the epoch read and the two latencies overlap.
             if linear_cta_idx < Int32(self.world_size):
-                self._issue_topk_load(topk_indices, topk_scores, smem_base, thread_idx)
+                self._issue_topk_load(
+                    topk_indices, topk_scores, smem_base, thread_idx, plane_routes
+                )
         pingpong_buffer = self.select_pingpong_buffer(
             device_workspace, local_workspace, shared_workspace
         )
@@ -2651,9 +2663,15 @@ class GenphaseTokenComm(KernelComponent):
                     linear_cta_idx,
                     pingpong_buffer,
                     thread_idx,
+                    plane_routes,
                 )
                 self._run_planner(
-                    device_workspace, local_rank, smem_base, linear_cta_idx, thread_idx
+                    device_workspace,
+                    local_rank,
+                    smem_base,
+                    linear_cta_idx,
+                    thread_idx,
+                    plane_routes,
                 )
                 if thread_idx == Int32(0):
                     self.stamp(device_workspace, self.stamp_comm_exit, linear_cta_idx)
@@ -3137,14 +3155,23 @@ class GenphaseTokenComm(KernelComponent):
         iket.range_pop()
 
     @cute.jit
+    def _plane_routes(self, max_num_tokens: Optional[Int32]) -> Int32:
+        """Routes of a top-k plane the Sentinel dispatch exchanges: ``max_num_tokens`` rows, by default the capacity."""
+        plane_routes = Int32(self.routes_per_rank)
+        if cutlass.const_expr(max_num_tokens is not None):
+            plane_routes = max_num_tokens * Int32(self.topk)
+        return plane_routes
+
+    @cute.jit
     def _issue_topk_load(
         self,
         topk_indices: cute.Tensor,
         topk_scores: Optional[cute.Tensor],
         smem_base: cute.Pointer,
         thread_idx: Int32,
+        plane_routes: Int32,
     ) -> None:
-        """Start the bulk load of this rank's top-k planes into the exchange stage.
+        """Start the bulk load of this rank's first ``plane_routes`` top-k routes into the exchange stage.
 
         The first thread initializes the stage's barrier and issues the copies
         itself, so no CTA barrier precedes them; ``_send_topk_inbox`` publishes
@@ -3154,16 +3181,16 @@ class GenphaseTokenComm(KernelComponent):
             load_mbarrier = self._smem_workspace.ptr(
                 self.exchange_mbarrier_region, smem_base
             )
-            index_plane_bytes = (
-                self.routes_per_rank * int(self.topk_index_dtype.width) // 8
+            index_plane_bytes = plane_routes * Int32(
+                int(self.topk_index_dtype.width) // 8
             )
-            score_plane_bytes = self.routes_per_rank * 4
+            score_plane_bytes = plane_routes * Int32(4)
             staged_bytes = index_plane_bytes
             if cutlass.const_expr(self.apply_topk_at_fc1):
                 staged_bytes = index_plane_bytes + score_plane_bytes
             cute.arch.mbarrier_init(load_mbarrier, 1)
             cute.arch.mbarrier_init_fence()
-            cute.arch.mbarrier_arrive_and_expect_tx(load_mbarrier, Int32(staged_bytes))
+            cute.arch.mbarrier_arrive_and_expect_tx(load_mbarrier, staged_bytes)
             index_stage = self._smem_workspace.tensor(
                 self.exchange_topk_stage_region, smem_base
             )
@@ -3171,7 +3198,7 @@ class GenphaseTokenComm(KernelComponent):
                 index_stage.iterator,
                 topk_indices.iterator,
                 load_mbarrier,
-                Int32(index_plane_bytes),
+                index_plane_bytes,
             )
             if cutlass.const_expr(self.apply_topk_at_fc1):
                 score_stage = self._smem_workspace.tensor(
@@ -3181,7 +3208,7 @@ class GenphaseTokenComm(KernelComponent):
                     score_stage.iterator,
                     topk_scores.iterator,
                     load_mbarrier,
-                    Int32(score_plane_bytes),
+                    score_plane_bytes,
                 )
 
     @cute.jit
@@ -3194,6 +3221,7 @@ class GenphaseTokenComm(KernelComponent):
         destination_rank: Int32,
         pingpong_buffer: Int32,
         thread_idx: Int32,
+        plane_routes: Int32,
     ) -> None:
         """Write this rank's top-k planes into one peer's Sentinel inbox.
 
@@ -3201,10 +3229,10 @@ class GenphaseTokenComm(KernelComponent):
         0xFFFFFFFF words, which no word sent here takes: an index is canonicalized
         to ``[0, expert_count]``, with ``expert_count`` for a route no rank owns,
         and a score whose bits are 0xFFFFFFFF (a NaN) is sent as 0x7FFFFFFF. The
-        whole ``max_tokens_per_rank * topk`` plane goes, so the receiver knows
-        every word it waits for. A thread stores whole 16-byte vectors of 32-bit
-        elements, each single-copy atomic, and a warp covers 512 contiguous bytes
-        per plane.
+        first ``plane_routes`` routes of each plane go, the rows of the launch's
+        largest token count over the ranks, so the receiver knows every word it
+        waits for. A thread stores whole 16-byte vectors of 32-bit elements, each
+        single-copy atomic, and a warp covers 512 contiguous bytes per plane.
 
         The ``topk_ready`` release that follows covers every thread's stores
         through the CTA barrier before it. The receiver reads the planes without
@@ -3240,12 +3268,13 @@ class GenphaseTokenComm(KernelComponent):
                 cute.make_layout((self.topk_slab_elements,)),
             )
 
-        vectors = self.routes_per_rank // 4
-        for vector_round in cutlass.range_constexpr(
-            ceil_div(vectors, self.threads_per_cta)
+        vectors = plane_routes // Int32(4)
+        for vector_round in cutlass.range(
+            (vectors + Int32(self.threads_per_cta - 1)) // Int32(self.threads_per_cta),
+            unroll=1,
         ):
-            vector = Int32(vector_round * self.threads_per_cta) + thread_idx
-            if vector < Int32(vectors):
+            vector = vector_round * Int32(self.threads_per_cta) + thread_idx
+            if vector < vectors:
                 words = cute.make_rmem_tensor((4,), Uint32)
                 for element in cutlass.range_constexpr(4):
                     raw_index = index_stage[vector * Int32(4) + Int32(element)]
@@ -4943,8 +4972,9 @@ class GenphaseTokenComm(KernelComponent):
         smem_base: cute.Pointer,
         source_rank: Int32,
         thread_idx: Int32,
+        plane_routes: Int32,
     ) -> None:
-        """Plan this rank's dispatch from every source's top-k plane (Sentinel dispatch).
+        """Plan this rank's dispatch from every source's first ``plane_routes`` top-k routes (Sentinel dispatch).
 
         Every exchange CTA runs the same deterministic plan over the W landed
         planes: per-(source, expert) route counts, per-expert loads, the
@@ -4979,7 +5009,12 @@ class GenphaseTokenComm(KernelComponent):
                 count_matrix[cell // Int32(buckets), cell % Int32(buckets)] = Int32(0)
         cute.arch.sync_threads()
         words = self._count_inbox_routes(
-            device_workspace, local_rank, source_rank, smem_base, thread_idx
+            device_workspace,
+            local_rank,
+            source_rank,
+            smem_base,
+            thread_idx,
+            plane_routes,
         )
         cute.arch.sync_threads()
         iket.range_pop()
@@ -5031,7 +5066,7 @@ class GenphaseTokenComm(KernelComponent):
 
         iket.range_push("planner.scatter")
         self._scatter_planned_routes(
-            device_workspace, smem_base, source_rank, words, thread_idx
+            device_workspace, smem_base, source_rank, words, thread_idx, plane_routes
         )
         cute.arch.sync_threads()
         if thread_idx == Int32(0):
@@ -5066,8 +5101,9 @@ class GenphaseTokenComm(KernelComponent):
         source_rank: Int32,
         smem_base: cute.Pointer,
         thread_idx: Int32,
+        plane_routes: Int32,
     ) -> cute.Tensor:
-        """Wait for every source's id plane and count this rank's routes in it.
+        """Wait for every source's id plane (its first ``plane_routes`` routes) and count this rank's routes in it.
 
         A thread takes whole 16-byte vectors of the W id planes, issues every load
         before testing any and reloads only the vectors still holding a sentinel
@@ -5090,8 +5126,8 @@ class GenphaseTokenComm(KernelComponent):
         """
         threads = self.threads_per_cta
         buckets = self.local_expert_bucket_count
-        plane_vectors = self.routes_per_rank // 4
-        id_vectors = self.world_size * plane_vectors
+        plane_vectors = plane_routes // Int32(4)
+        id_vectors = Int32(self.world_size) * plane_vectors
         id_slots = self.planner_id_slots
         score_slots = self.planner_score_slots
         slots = id_slots + score_slots
@@ -5118,14 +5154,15 @@ class GenphaseTokenComm(KernelComponent):
                 addresses[slot] = Int64(0)
                 for element in cutlass.range_constexpr(4):
                     words[slot * 4 + element] = Uint32(0)
-                if vector < Int32(plane_vectors):
+                if vector < plane_vectors:
                     addresses[slot] = score_plane + Int64(vector) * Int64(16)
                     loaded = sentinel_ptx.ld_volatile_v4(addresses[slot])
                     for element in cutlass.range_constexpr(4):
                         words[slot * 4 + element] = loaded[element]
 
         for pass_idx in cutlass.range(
-            ceil_div(id_vectors, threads * id_slots), unroll=1
+            (id_vectors + Int32(threads * id_slots - 1)) // Int32(threads * id_slots),
+            unroll=1,
         ):
             first_vector = pass_idx * Int32(threads * id_slots) + thread_idx
             for slot in cutlass.range_constexpr(id_slots):
@@ -5456,31 +5493,34 @@ class GenphaseTokenComm(KernelComponent):
         source_rank: Int32,
         words: cute.Tensor,
         thread_idx: Int32,
+        plane_routes: Int32,
     ) -> None:
-        """Write the gather index, routing record and score of ``source_rank``'s local routes.
+        """Write the gather index, routing record and score of ``source_rank``'s local routes among its first ``plane_routes``.
 
         A thread takes the score vectors ``_count_inbox_routes`` polled for it,
         whose words follow the id slots in ``words``. Planes with more vectors than
         ``planner_score_slots`` passes of the CTA load and poll the rest here.
         """
         threads = self.threads_per_cta
-        plane_vectors = self.routes_per_rank // 4
-        vector_rounds = ceil_div(plane_vectors, threads)
+        plane_vectors = plane_routes // Int32(4)
         held_rounds = self.planner_score_slots
         id_slots = self.planner_id_slots
         for vector_round in cutlass.range_constexpr(held_rounds):
             vector = Int32(vector_round * threads) + thread_idx
-            if vector < Int32(plane_vectors):
+            if vector < plane_vectors:
                 scores = cute.make_rmem_tensor((4,), Uint32)
                 for element in cutlass.range_constexpr(4):
                     scores[element] = words[(id_slots + vector_round) * 4 + element]
                 self._scatter_route_vector(
                     device_workspace, smem_base, source_rank, vector, scores
                 )
-        if cutlass.const_expr(vector_rounds > held_rounds):
+        if cutlass.const_expr(
+            ceil_div(self.routes_per_rank // 4, threads) > held_rounds
+        ):
+            vector_rounds = (plane_vectors + Int32(threads - 1)) // Int32(threads)
             for vector_round in cutlass.range(held_rounds, vector_rounds, unroll=1):
                 vector = vector_round * Int32(threads) + thread_idx
-                if vector < Int32(plane_vectors):
+                if vector < plane_vectors:
                     scores = cute.make_rmem_tensor((4,), Uint32)
                     for element in cutlass.range_constexpr(4):
                         scores[element] = Uint32(0)

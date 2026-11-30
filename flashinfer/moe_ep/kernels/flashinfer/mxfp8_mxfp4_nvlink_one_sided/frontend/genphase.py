@@ -282,6 +282,59 @@ def dispatch_protocol(
     return "pull"
 
 
+def sentinel_max_tokens(world_size: int, num_experts: int, num_topk: int) -> int:
+    """The largest tokens per rank at which ``dispatch_protocol`` picks the Sentinel dispatch."""
+    routes = routes_per_target_token(world_size, num_experts, num_topk)
+    return max(
+        [SENTINEL_MAX_TOKENS]
+        + [
+            max_tokens
+            for max_routes, max_tokens in SENTINEL_DISPATCH_THRESHOLDS
+            if routes <= max_routes
+        ]
+    )
+
+
+def tactic_capacities(
+    max_tokens_per_rank: int,
+    world_size: int,
+    num_experts: int,
+    num_topk: int,
+    sync_protocol: str = "auto",
+) -> tuple:
+    """Capacities of a workspace's tactics, in tokens per rank, rising to ``max_tokens_per_rank``.
+
+    A call runs the first tactic whose capacity reaches the largest token count
+    of the call over the EP ranks, the engine ``nvlink_one_sided_tiling``
+    gives that capacity: one tactic per power of two below the workspace's
+    capacity and one at the capacity itself, and under ``"auto"`` one at
+    ``sentinel_max_tokens``, so every call runs the protocol
+    ``dispatch_protocol`` picks for its largest count. The tiling's thresholds
+    in tokens per rank are powers of two or the Sentinel bound; between them
+    the token tile follows the expected load, and the main kernel picks its
+    N128 alternate from each call's plan. Each tactic compiles its own kernel
+    (``BlockScaledSymmBuffer``), so a workspace compiles one per power of two,
+    not one per token count.
+    """
+    if sync_protocol not in SYNC_PROTOCOLS:
+        raise ValueError(
+            f"sync_protocol must be one of {SYNC_PROTOCOLS}, got {sync_protocol!r}"
+        )
+    capacities = {max_tokens_per_rank}
+    capacity = 1
+    while capacity < max_tokens_per_rank:
+        capacities.add(capacity)
+        capacity *= 2
+    if sync_protocol == "auto":
+        capacities.add(
+            min(
+                sentinel_max_tokens(world_size, num_experts, num_topk),
+                max_tokens_per_rank,
+            )
+        )
+    return tuple(sorted(capacities))
+
+
 def nvlink_one_sided_tiling(
     max_tokens_per_rank: int,
     world_size: int,
@@ -443,16 +496,19 @@ class Sm100GenphaseSymmBuffer(BlockScaledSymmBuffer):
                 f"Restart Python with CUTE_DSL_ARCH={target} before importing CuTe DSL."
             )
 
-    def __init__(self, config: Sm100GenphaseMoeConfig, process_group=None) -> None:
+    def __init__(
+        self, config: Sm100GenphaseMoeConfig, process_group=None, tactics=None
+    ) -> None:
         if not isinstance(config, Sm100GenphaseMoeConfig):
             raise TypeError("Blackwell GenPhase requires Sm100GenphaseMoeConfig.")
-        super().__init__(config, process_group)
+        super().__init__(config, process_group, tactics)
 
     def retune(self, knobs) -> None:
         """Collectively replace kernel storage before capture, preserving I/O views.
 
-        Only ``TUNING_FIELDS`` may change, to values the config validates.
-        Call it on an unpooled workspace, on every rank with the same knobs.
+        Only ``TUNING_FIELDS`` may change, to values the config validates; they
+        apply to every tactic. Call it on an unpooled workspace, on every rank
+        with the same knobs.
         """
         from . import comm
 
@@ -464,17 +520,19 @@ class Sm100GenphaseSymmBuffer(BlockScaledSymmBuffer):
         config = dataclasses.replace(self.config, **knobs)
         if config == self.config:
             return
-        kernel = self._build_kernel(config)
+        tactics = self._build_tactics(
+            tuple(dataclasses.replace(tactic, **knobs) for tactic in self.tactics)
+        )
         torch.cuda.synchronize()
-        self._compiled = self._launch_key = self._launch_kwargs = None
-        self._launch_weights = None
+        self._release_tactics()
+        self._launch_kwargs = self._launch_weights = None
         self._pre_reduced_activation = self._pre_reduced_activation_sf = None
-        comm.free_sym_tensor(self.shared_workspace)
-        self.shared_workspace = None
-        self.local_workspace = None
         self.config = config
-        self.kernel = kernel
-        self._allocate_kernel_workspace(kernel)
+        self._tactics = tactics
+        self.kernel = tactics[-1].kernel
+        self._selected = self._launched = tactics[-1]
+        self._selected_max_tokens = None
+        self._allocate_kernel_workspace()
 
 
 class Sm107GenphaseSymmBuffer(Sm100GenphaseSymmBuffer):
@@ -491,10 +549,12 @@ class Sm107GenphaseSymmBuffer(Sm100GenphaseSymmBuffer):
         if cc != (10, 7):
             raise RuntimeError(f"Rubin GenPhase requires SM107; got {cc}.")
 
-    def __init__(self, config: Sm107GenphaseMoeConfig, process_group=None) -> None:
+    def __init__(
+        self, config: Sm107GenphaseMoeConfig, process_group=None, tactics=None
+    ) -> None:
         if not isinstance(config, Sm107GenphaseMoeConfig):
             raise TypeError("Rubin GenPhase requires Sm107GenphaseMoeConfig.")
-        super().__init__(config, process_group)
+        super().__init__(config, process_group, tactics)
 
 
 def genphase_symm_buffer_type(
@@ -542,6 +602,8 @@ def validate_genphase_weights(transformed, config, device: torch.device) -> None
 
 __all__ = [
     "TUNING_FIELDS",
+    "sentinel_max_tokens",
+    "tactic_capacities",
     "chosen_token_tile_n",
     "concatenate_genphase_weights",
     "Sm100GenphaseMoeConfig",

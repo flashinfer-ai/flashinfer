@@ -41,8 +41,12 @@ class MoEEpTensors:
     # every rank. ``MoEEpSplitLayer`` passes it to
     # :meth:`MoEEpCommunication.dispatch` as ``runtime_max_tokens_per_rank``,
     # which sizes the receive rows and the inner kernel's batch; ``None``
-    # uses ``FleetParams.max_tokens_per_rank``. Fleet/Handle transports and
-    # ``MoEEpMegaLayer`` ignore it.
+    # uses ``FleetParams.max_tokens_per_rank``. ``MoEEpMegaLayer`` hands it to
+    # its backend, where the NVLinkOneSided MegaMoE picks the step's tactic
+    # (synchronization protocol and schedule) from it while the capacity only
+    # sizes the workspace; every rank then passes the same value, step after
+    # step in the same order. Fleet/Handle transports and the other mega
+    # backends ignore it.
     runtime_max_tokens_per_rank: Optional[int] = None
     # Shared-expert input when routed activations are already quantized in a
     # different format. BF16 is quantized by the backend; MXFP8 also needs scales.

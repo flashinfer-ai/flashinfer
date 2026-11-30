@@ -1333,12 +1333,88 @@ class BlockScaledMoeConfig:
         return _KIND_TABLE[self.quant_kind][1]
 
 
+@dataclasses.dataclass(eq=False)
+class _Region:
+    """One synchronization protocol's local and symmetric workspaces, shared by its tactics.
+
+    The tactics' kernels lie over one layout, the union of their own
+    (``WorkspaceLayout.union``), so the region holds one copy of every buffer,
+    sized for the largest tactic that has it, and one round epoch: the
+    protocol's calls alternate its ping and pong buffers whatever calls of the
+    other protocol run between them, and no call of the other protocol reads or
+    writes them.
+    """
+
+    layout: Any
+    pingpong_buffer_bytes: int
+    local_workspace: Optional[torch.Tensor] = None
+    shared_workspace: Optional[torch.Tensor] = None
+    symmetric_base: int = 0
+    peer_offsets: Tuple[int, ...] = ()
+
+
+@dataclasses.dataclass(eq=False)
+class _SharedExpertRows:
+    """A tactic's rows of a fused shared expert in its region's pools (``SharedExpertTiles``).
+
+    ``records`` and ``scores`` are the region's routing-record and top-k score
+    planes from the shared rows' first pool row on, one entry per slot row of
+    the shared token tiles. Token ``t`` of the tactic's capacity lies at slot
+    row ``slot_rows[t]``, and its record sends its FC2 row to this rank's own
+    combine slot ``topk``: ``record_high << 32 | t`` (``record_values``). Every
+    shared score is one. ``scales`` is the shared expert's token scale plane, at
+    the same slot rows, and ``scale_scratch`` the unswizzled rows the Torch
+    staging fills first.
+    """
+
+    records: torch.Tensor
+    scores: torch.Tensor
+    slot_rows: torch.Tensor
+    record_high: int
+    record_values: torch.Tensor
+    scales: torch.Tensor
+    scale_scratch: torch.Tensor
+
+    def write_routing(self) -> None:
+        """Write the shared rows' routing records and top-k scores (the Torch staging)."""
+        self.records[self.slot_rows] = self.record_values
+        self.scores.fill_(1.0)
+
+
+@dataclasses.dataclass(eq=False)
+class _Tactic:
+    """One engine configuration of a workspace: its kernel, its region and its compiled launch.
+
+    It serves every call whose largest token count over the EP ranks is at
+    most its capacity, ``config.max_tokens_per_rank``, and above the previous
+    tactic's.
+    """
+
+    config: BlockScaledMoeConfig
+    kernel: Any
+    region: _Region
+    compiled: Any = None
+    workspace_kwargs: Optional[dict] = None
+    shared_expert_rows: Optional[_SharedExpertRows] = None
+
+
 class BlockScaledSymmBuffer:
     """Shared session workspace for the block-scaled inference mega kernel.
 
     Owns the staging tensors the backend fills (``x``, ``x_sf``, ``topk_idx``,
-    ``topk_weights``), the kernel + device workspaces, and the compile cache.
-    Construct through an architecture-specific subclass.
+    ``topk_weights``), the output, the kernels and their device workspaces, and
+    the compile cache. Construct through an architecture-specific subclass.
+
+    A workspace runs one or more tactics, engine configurations of one problem
+    that differ in capacity: a call runs the first tactic whose capacity
+    reaches its largest token count over the EP ranks (``select_tactic``), and
+    a call without one the last tactic, whose configuration is ``config``.
+    Every tactic compiles its own kernel. The staging tensors and the output
+    have the workspace's capacity and serve every tactic. Each synchronization
+    protocol has a region of its own, a local and a symmetric workspace shared
+    by its tactics (``_Region``); allocation zeroes both and puts every byte a
+    Sentinel landing region of any tactic covers at the init sentinel, so the
+    first call of either protocol, eager or captured, finds its region ready.
     """
 
     _architecture: str
@@ -1355,11 +1431,18 @@ class BlockScaledSymmBuffer:
             "An architecture adapter must select the compiler target."
         )
 
-    def __init__(self, config: BlockScaledMoeConfig, process_group=None) -> None:
+    def __init__(
+        self,
+        config: BlockScaledMoeConfig,
+        process_group=None,
+        tactics: Optional[Tuple[BlockScaledMoeConfig, ...]] = None,
+    ) -> None:
         """Allocate staging, output and kernel storage collectively before capture.
 
         Symmetric allocations and the arming barrier run over ``process_group``
         (default: the world group), whose rank and size must be the config's.
+        ``tactics`` are the configurations of the workspace's tactics in rising
+        capacity, the last of them ``config`` (None: ``config`` alone).
         """
         comm.ensure_not_capturing("block-scaled mega workspace allocation")
         self._require_device()
@@ -1382,7 +1465,16 @@ class BlockScaledSymmBuffer:
                     f"{dist.get_world_size(group)}."
                 )
 
-        kernel = self._build_kernel(cfg)
+        configs = tuple(tactics) if tactics else (config,)
+        if configs[-1] != config or any(
+            lower.max_tokens_per_rank >= upper.max_tokens_per_rank
+            for lower, upper in zip(configs, configs[1:], strict=False)
+        ):
+            raise ValueError(
+                "tactics must rise in capacity and end with the workspace's configuration."
+            )
+        self._tactics = self._build_tactics(configs)
+        kernel = self._tactics[-1].kernel
         self.kernel = kernel
 
         tokens = cfg.padded_tokens_per_rank
@@ -1400,7 +1492,9 @@ class BlockScaledSymmBuffer:
         )
         # GenPhase's in-kernel top-k reduce adds into the output from every peer, so
         # the output joins that allocation and its offset table.
-        genphase_output = cfg.reduce_topk_in_kernel and cfg.kernel_variant == "genphase"
+        genphase_output = cfg.kernel_variant == "genphase" and any(
+            tactic.config.reduce_topk_in_kernel for tactic in self._tactics
+        )
         staging = comm.sym_zeros_views(
             (
                 ((tokens, data_columns), cfg.torch_act_data_dtype),
@@ -1445,9 +1539,8 @@ class BlockScaledSymmBuffer:
                 (tokens, cfg.hidden), dtype=torch.bfloat16, device="cuda"
             )
 
-        self._allocate_kernel_workspace(kernel)
+        self._allocate_kernel_workspace()
 
-        self._compiled: Optional[Any] = None
         self._launch_key: Optional[tuple] = None
         self._launch_kwargs: Optional[dict] = None
         self._launch_weights: Optional[
@@ -1460,36 +1553,123 @@ class BlockScaledSymmBuffer:
             ]
         ] = None
         self._staged_tokens: Optional[int] = None
+        # The next call's largest token count over the EP ranks where the
+        # caller names one apart from its tensors (``compile_tokens_per_rank``).
+        self.compile_tokens_per_rank: Optional[int] = None
+        self._selected = self._tactics[-1]
+        self._selected_max_tokens: Optional[int] = None
+        self._launched = self._tactics[-1]
         self._destroyed = False
 
-    def _allocate_kernel_workspace(self, kernel) -> None:
-        """Allocate kernel-owned storage; staging and output pointers stay stable."""
-        cfg = self.config
-        tokens = cfg.padded_tokens_per_rank
-        workspace = kernel._device_workspace
-        local_bytes = int(workspace.total_bytes("local"))
-        # Allocated fully zeroed, which covers require_zero_workspace_leading_bytes.
-        self.local_workspace = torch.zeros(
-            (max(local_bytes, 1),), dtype=torch.uint8, device="cuda"
-        )
-        # The ping and pong buffers alternate by round. Every landing region starts
-        # with the 0xFF init sentinel in both, and no peer may push before every rank
-        # has written it.
-        buffer_bytes = int(kernel.pingpong_buffer_bytes)
-        self.shared_workspace = comm.sym_zeros(
-            (2 * buffer_bytes,), torch.uint8, self.process_group
-        )
-        for pingpong_buffer in range(2):
-            for region in kernel.sentinel_landing_regions:
-                start = pingpong_buffer * buffer_bytes + workspace.offset(region)
-                self.shared_workspace[start : start + workspace.nbytes(region)].fill_(
-                    0xFF
+    @classmethod
+    def _build_tactics(
+        cls, configs: Tuple[BlockScaledMoeConfig, ...]
+    ) -> Tuple[_Tactic, ...]:
+        """One kernel per tactic of ``configs``, laid out over one region per synchronization protocol.
+
+        A tactic's kernel is the one a workspace of its capacity alone would
+        run, so a call costs what it costs on that workspace. The kernels of
+        one protocol are built once to learn their own layouts, and again over
+        the union where it differs from theirs; the largest tactic's regions
+        usually span the others', so its own layout is the union.
+        """
+        if len({cfg.resolved_die_local_weights for cfg in configs}) > 1:
+            raise ValueError(
+                "every tactic of a workspace must place its weights the same way (die_local_weights)."
+            )
+        tactics = []
+        for protocol in ("sentinel", "pull"):
+            group = [cfg for cfg in configs if cfg.dispatch_protocol == protocol]
+            if not group:
+                continue
+            kernels = [cls._build_kernel(cfg) for cfg in group]
+            if len(kernels) > 1:
+                from ..engine.helpers.device_workspace import WorkspaceLayout
+
+                layout = WorkspaceLayout.union(
+                    kernel._device_workspace.layout for kernel in reversed(kernels)
                 )
+                kernels = [
+                    kernel
+                    if kernel._device_workspace.layout == layout
+                    else cls._build_kernel(cfg, layout)
+                    for cfg, kernel in zip(group, kernels, strict=True)
+                ]
+            if len({kernel.pingpong_buffer_bytes for kernel in kernels}) != 1:
+                raise RuntimeError("the tactics of one region disagree on its layout.")
+            region = _Region(
+                layout=kernels[0]._device_workspace.layout,
+                pingpong_buffer_bytes=int(kernels[0].pingpong_buffer_bytes),
+            )
+            tactics += [
+                _Tactic(cfg, kernel, region)
+                for cfg, kernel in zip(group, kernels, strict=True)
+            ]
+        return tuple(
+            sorted(tactics, key=lambda tactic: tactic.config.max_tokens_per_rank)
+        )
+
+    @property
+    def tactics(self) -> Tuple[BlockScaledMoeConfig, ...]:
+        """The configurations of this workspace's tactics, in rising capacity."""
+        return tuple(tactic.config for tactic in self._tactics)
+
+    @property
+    def compiled(self) -> bool:
+        """Whether every tactic's kernel is compiled (its first launch compiles them all)."""
+        return all(tactic.compiled is not None for tactic in self._tactics)
+
+    @property
+    def local_workspace(self) -> Optional[torch.Tensor]:
+        """The local workspace of the last tactic's region."""
+        return self._tactics[-1].region.local_workspace
+
+    @property
+    def shared_workspace(self) -> Optional[torch.Tensor]:
+        """The symmetric workspace of the last tactic's region."""
+        return self._tactics[-1].region.shared_workspace
+
+    def _regions(self) -> Tuple[_Region, ...]:
+        regions: list = []
+        for tactic in self._tactics:
+            if all(region is not tactic.region for region in regions):
+                regions.append(tactic.region)
+        return tuple(regions)
+
+    def _allocate_kernel_workspace(self) -> None:
+        """Allocate every region; staging and output pointers stay stable."""
+        cfg = self.config
+        for region in self._regions():
+            layout = region.layout
+            # Allocated fully zeroed, which covers require_zero_workspace_leading_bytes.
+            region.local_workspace = torch.zeros(
+                (max(layout.totals[0], 1),), dtype=torch.uint8, device="cuda"
+            )
+            # The ping and pong buffers alternate by round. Every landing region starts
+            # with the 0xFF init sentinel in both, and no peer may push before every rank
+            # has written it.
+            buffer_bytes = region.pingpong_buffer_bytes
+            region.shared_workspace = comm.sym_zeros(
+                (2 * buffer_bytes,), torch.uint8, self.process_group
+            )
+            landing = {
+                name
+                for tactic in self._tactics
+                if tactic.region is region
+                for name in tactic.kernel.sentinel_landing_regions
+            }
+            for pingpong_buffer in range(2):
+                for name in sorted(landing):
+                    entry = layout.entry("shared", name)
+                    start = pingpong_buffer * buffer_bytes + entry.offset
+                    region.shared_workspace[start : start + entry.nbytes].fill_(0xFF)
         if not comm._no_dist():
             import torch.distributed as dist
 
             torch.cuda.synchronize()
             dist.barrier(group=self.process_group)
+        kernel = self.kernel
+        workspace = kernel._device_workspace
         self._pre_reduced_activation = None
         self._pre_reduced_activation_sf = None
         if not cfg.reduce_topk_in_kernel:
@@ -1503,109 +1683,125 @@ class BlockScaledSymmBuffer:
             # Byte views also cover packed FP4/FP8 payloads, which do not
             # support Torch masked_fill directly.
             self._pre_reduced_activation = self.shared_workspace[start:end].view(
-                tokens, getattr(kernel, "combine_slots_per_token", cfg.num_topk), -1
+                cfg.padded_tokens_per_rank,
+                getattr(kernel, "combine_slots_per_token", cfg.num_topk),
+                -1,
             )
             if cfg.combine_dtype != "bf16":
                 region = kernel.token_comm.pre_reduced_activation_sf_region
                 start = workspace.offset(region)
                 end = start + workspace.nbytes(region)
                 self._pre_reduced_activation_sf = self.shared_workspace[start:end].view(
-                    tokens, cfg.num_topk, -1
+                    cfg.padded_tokens_per_rank, cfg.num_topk, -1
                 )
-        if cfg.kernel_variant == "genphase" and cfg.gather_padding_spread:
-            # The router writes gather indices only for routed rows; the padding
-            # rows of every token tile keep whatever the plane holds. Zero-filled,
-            # they all gather dense row 0, so every CTA's padded Gather4 rows hit
-            # the same 128-byte lines each K step: an L2 hot spot whose cost
-            # depends on where that row is homed. Seed the plane with distinct
-            # in-bounds rows; later launches only overwrite routed rows with
-            # other in-bounds rows.
-            region = kernel.token_comm.gather_index_region
-            start = workspace.offset(region)
-            gather_index = self.local_workspace[
-                start : start + workspace.nbytes(region)
-            ].view(torch.int32)
-            dense_rows = cfg.world_size * cfg.padded_tokens_per_rank
-            torch.remainder(
-                torch.arange(
-                    gather_index.numel(), dtype=torch.int32, device=gather_index.device
-                ),
-                dense_rows,
-                out=gather_index,
+        for region in self._regions():
+            tactics = [tactic for tactic in self._tactics if tactic.region is region]
+            region_kernel = tactics[-1].kernel
+            if cfg.kernel_variant == "genphase" and cfg.gather_padding_spread:
+                # The router writes gather indices only for routed rows; the padding
+                # rows of every token tile keep whatever the plane holds. Zero-filled,
+                # they all gather dense row 0, so every CTA's padded Gather4 rows hit
+                # the same 128-byte lines each K step: an L2 hot spot whose cost
+                # depends on where that row is homed. Seed the plane with distinct
+                # rows of the smallest tactic's dense plane; later launches only
+                # overwrite routed rows with rows of their own plane, which FC1's
+                # Gather4 descriptor of every tactic spans.
+                entry = region.layout.entry(
+                    "local", region_kernel.token_comm.gather_index_region
+                )
+                gather_index = region.local_workspace[
+                    entry.offset : entry.offset + entry.nbytes
+                ].view(torch.int32)
+                dense_rows = cfg.world_size * min(
+                    tactic.config.padded_tokens_per_rank for tactic in tactics
+                )
+                torch.remainder(
+                    torch.arange(
+                        gather_index.numel(),
+                        dtype=torch.int32,
+                        device=gather_index.device,
+                    ),
+                    dense_rows,
+                    out=gather_index,
+                )
+            if (
+                region.local_workspace.data_ptr() % 128 != 0
+                or region.shared_workspace.data_ptr() % 128 != 0
+            ):
+                raise RuntimeError(
+                    "block-scaled mega workspaces must be 128-byte aligned."
+                )
+            if cfg.resolved_die_local_weights:
+                from .die_local import sm_die_map
+
+                name = region_kernel.scheduler.sm_die_table_region
+                start = region_kernel._device_workspace.offset(name)
+                table = sm_die_map(self.device).table()
+                region.local_workspace[
+                    start : start + region_kernel._device_workspace.nbytes(name)
+                ].view(torch.int32).copy_(table)
+            region.symmetric_base, region.peer_offsets = comm.compute_peer_offsets(
+                region.shared_workspace, cfg.world_size
             )
-        if (
-            self.local_workspace.data_ptr() % 128 != 0
-            or self.shared_workspace.data_ptr() % 128 != 0
-        ):
-            raise RuntimeError("block-scaled mega workspaces must be 128-byte aligned.")
-
-        if cfg.shared_expert:
-            self._initialize_shared_expert_rows(kernel)
-        if cfg.resolved_die_local_weights:
-            from .die_local import sm_die_map
-
-            region = kernel.scheduler.sm_die_table_region
-            start = workspace.offset(region)
-            table = sm_die_map(self.device).table()
-            self.local_workspace[start : start + workspace.nbytes(region)].view(
-                torch.int32
-            ).copy_(table)
-        base, peer_offsets = comm.compute_peer_offsets(
-            self.shared_workspace, cfg.world_size
-        )
-        self._symmetric_base = base
-        self._peer_offsets = peer_offsets
+            if cfg.shared_expert:
+                for tactic in tactics:
+                    self._initialize_shared_expert_rows(tactic)
+        self._symmetric_base = self._tactics[-1].region.symmetric_base
+        self._peer_offsets = self._tactics[-1].region.peer_offsets
         self._staging_base, self._staging_peer_offsets = comm.compute_peer_offsets(
             self.x, cfg.world_size
         )
 
-    def _initialize_shared_expert_rows(self, kernel) -> None:
-        """Write the shared expert's routing records and top-k scores, and prepare its scale-factor staging.
+    def _initialize_shared_expert_rows(self, tactic: _Tactic) -> None:
+        """Locate ``tactic``'s shared expert rows and write their routing records and top-k scores.
 
-        Its rows of the data pool follow the routed worst case (``SharedExpertTiles``):
-        every token's record sends its FC2 row to this rank's own combine slot
-        ``topk``, and its top-k score is one. They never change, so they are
-        written once with the workspace. Its token scale factors (the canonical
-        pool's rows past the routed ones) follow the staged input on every
-        launch (``stage_shared_expert_scales``).
+        Its rows of the data pool follow the tactic's routed worst case
+        (``SharedExpertTiles``). Their records and scores never change, but the
+        routed rows of a larger tactic of the same region may cover them, so the
+        staging writes them again on every launch of the tactic
+        (``shared_expert_routing_layout``), with its token scale factors (the
+        canonical pool's rows past the routed ones, ``shared_expert_scale_layout``).
         """
-        cfg = self.config
+        cfg = tactic.config
+        kernel = tactic.kernel
+        local_workspace = tactic.region.local_workspace
         comm_regions = kernel.token_comm
         workspace = kernel._device_workspace
         tiles = kernel.shared_expert_tiles
         tokens = torch.arange(tiles.tokens, dtype=torch.int64, device=self.device)
-        slot_rows = (
-            tokens // tiles.tile_rows * tiles.slot_rows + tokens % tiles.tile_rows
+        rows = slice(
+            tiles.data_base, tiles.data_base + tiles.token_tiles * tiles.slot_rows
         )
         start = workspace.offset(comm_regions.token_src_metadata_region)
-        records = self.local_workspace[
+        records = local_workspace[
             start : start + workspace.nbytes(comm_regions.token_src_metadata_region)
-        ].view(torch.int64)
-        # TokenSrcMetadata: rank (16 bits), top-k slot (16 bits), token (32 bits).
-        records[tiles.data_base + slot_rows] = (
-            ((cfg.rank << 16) | cfg.num_topk) << 32
-        ) | tokens
+        ].view(torch.int64)[rows]
         start = workspace.offset(comm_regions.fc1_topk_scores_region)
-        scores = self.local_workspace[
+        scores = local_workspace[
             start : start + workspace.nbytes(comm_regions.fc1_topk_scores_region)
-        ].view(torch.float32)
-        scores[
-            tiles.data_base : tiles.data_base + tiles.token_tiles * tiles.slot_rows
-        ] = 1.0
+        ].view(torch.float32)[rows]
         hidden_sf = cfg.hidden // cfg.sf_vec_size
         start = workspace.offset(comm_regions.canonical_activation_sf_region)
         sf_rows = round_up(tiles.token_tiles * tiles.slot_rows, kernel.sf_padding_block)
         begin = start + tiles.sf_base * hidden_sf
-        self._shared_expert_scales = self.local_workspace[
-            begin : begin + sf_rows * hidden_sf
-        ]
-        self._shared_expert_scale_rows = slot_rows
-        self._shared_expert_scale_scratch = torch.zeros(
-            (sf_rows, hidden_sf), dtype=torch.uint8, device=self.device
+        # TokenSrcMetadata: rank (16 bits), top-k slot (16 bits), token (32 bits).
+        record_high = (cfg.rank << 16) | cfg.num_topk
+        tactic.shared_expert_rows = _SharedExpertRows(
+            records=records,
+            scores=scores,
+            slot_rows=tokens // tiles.tile_rows * tiles.slot_rows
+            + tokens % tiles.tile_rows,
+            record_high=record_high,
+            record_values=(record_high << 32) | tokens,
+            scales=local_workspace[begin : begin + sf_rows * hidden_sf],
+            scale_scratch=torch.zeros(
+                (sf_rows, hidden_sf), dtype=torch.uint8, device=self.device
+            ),
         )
+        tactic.shared_expert_rows.write_routing()
 
     def shared_expert_scale_layout(self) -> Tuple[torch.Tensor, int, int]:
-        """(scale plane, token tile rows, slot rows) of the shared expert's token scale factors.
+        """(scale plane, token tile rows, slot rows) of the selected tactic's shared expert token scale factors.
 
         The plane is the workspace's uint8 view of them: token ``t``'s scale
         column ``c`` (UE8M0, one per 32 values) belongs at the 32x4x4 atom
@@ -1614,29 +1810,55 @@ class BlockScaledSymmBuffer:
         (row // 32 % 4) * 4 + c % 4``. ``stage_shared_expert_scales`` writes it
         from ``x_sf``; a caller with its own staging kernel may write it there.
         """
-        tiles = self.kernel.shared_expert_tiles
-        return self._shared_expert_scales, tiles.tile_rows, tiles.slot_rows
+        tactic = self._selected
+        tiles = tactic.kernel.shared_expert_tiles
+        return tactic.shared_expert_rows.scales, tiles.tile_rows, tiles.slot_rows
+
+    def shared_expert_routing_layout(
+        self,
+    ) -> Tuple[torch.Tensor, torch.Tensor, int, int]:
+        """(records, scores, tokens, record high word) of the selected tactic's shared expert rows.
+
+        ``records`` (int64) and ``scores`` (FP32) start at the shared rows'
+        first pool row. Token ``t`` below ``tokens`` (the tactic's capacity)
+        lies at slot row ``t // tile_rows * slot_rows + t % tile_rows``
+        (``shared_expert_scale_layout``), where its record is ``high << 32 | t``;
+        every entry of ``scores`` is one. The staging writes them on every launch.
+        """
+        shared = self._selected.shared_expert_rows
+        return (
+            shared.records,
+            shared.scores,
+            shared.slot_rows.numel(),
+            shared.record_high,
+        )
 
     def stage_shared_expert_scales(self) -> None:
-        """Copy the staged token scales (``x_sf``) into the shared expert's scale plane, every row of the capacity.
+        """Copy the staged token scales (``x_sf``) into the selected tactic's shared expert scale plane, every row of its capacity.
 
         The shared expert runs every row, so rows past a launch's token count
         keep whatever ``x_sf`` holds; their outputs are never read.
         """
         hidden_sf = self.config.hidden // self.config.sf_vec_size
-        scratch = self._shared_expert_scale_scratch
+        shared = self._selected.shared_expert_rows
+        scratch = shared.scale_scratch
         scratch.index_copy_(
             0,
-            self._shared_expert_scale_rows,
-            self.x_sf[:, :hidden_sf].view(torch.uint8),
+            shared.slot_rows,
+            self.x_sf[: shared.slot_rows.numel(), :hidden_sf].view(torch.uint8),
         )
         rows = scratch.shape[0]
-        self._shared_expert_scales.view(rows // 128, hidden_sf // 4, 32, 4, 4).copy_(
+        shared.scales.view(rows // 128, hidden_sf // 4, 32, 4, 4).copy_(
             scratch.view(rows // 128, 4, 32, hidden_sf // 4, 4).permute(0, 3, 2, 1, 4)
         )
 
+    def stage_shared_expert_rows(self) -> None:
+        """Write the selected tactic's shared expert routing records and scores (``shared_expert_routing_layout``)."""
+        self._selected.shared_expert_rows.write_routing()
+
     @classmethod
-    def _build_kernel(cls, cfg: BlockScaledMoeConfig):
+    def _build_kernel(cls, cfg: BlockScaledMoeConfig, workspace_layout=None):
+        """The engine of ``cfg``, its workspaces laid out by its own sizes or over ``workspace_layout``."""
         import cutlass
         from ..engine import BlackwellInferenceGenphaseMegaMoE
         from ..engine.api import ImplDesc, ProblemDesc
@@ -1809,6 +2031,8 @@ class BlockScaledSymmBuffer:
             )
             impl_fields["preferred_cluster_count"] = preferred_count
             impl_fields["fallback_cluster_count"] = fallback_count
+        if workspace_layout is not None:
+            impl_fields["workspace_layout"] = workspace_layout
         return BlackwellInferenceGenphaseMegaMoE(problem_desc, ImplDesc(impl_fields))
 
     @classmethod
@@ -1868,12 +2092,14 @@ class BlockScaledSymmBuffer:
         Reads the main kernel's record (one int32 in the local workspace) after a
         device synchronization.
         """
-        region = getattr(self.kernel, "token_tile_record_region", None)
-        if not getattr(self.kernel, "alternate_tile_n", 0) or region is None:
+        tactic = self._launched
+        region = getattr(tactic.kernel, "token_tile_record_region", None)
+        if not getattr(tactic.kernel, "alternate_tile_n", 0) or region is None:
             return None
         torch.cuda.synchronize()
-        start = self.kernel._device_workspace.offset(region)
-        return int(self.local_workspace[start : start + 4].view(torch.int32).item())
+        start = tactic.kernel._device_workspace.offset(region)
+        local_workspace = tactic.region.local_workspace
+        return int(local_workspace[start : start + 4].view(torch.int32).item())
 
     def recorded_token_pool(self) -> Optional[Tuple[int, int]]:
         """The latest launch's routes and token pool capacity, or None without a pool capacity.
@@ -1883,13 +2109,46 @@ class BlockScaledSymmBuffer:
         capacity of 0 means every tile fell back. Reads the main kernel's record
         (two int32 in the local workspace) after a device synchronization.
         """
-        region = getattr(self.kernel, "token_pool_record_region", None)
-        if not getattr(self.kernel, "token_pool_capacity", 0) or region is None:
+        tactic = self._launched
+        region = getattr(tactic.kernel, "token_pool_record_region", None)
+        if not getattr(tactic.kernel, "token_pool_capacity", 0) or region is None:
             return None
         torch.cuda.synchronize()
-        start = self.kernel._device_workspace.offset(region)
-        words = self.local_workspace[start : start + 8].view(torch.int32)
+        start = tactic.kernel._device_workspace.offset(region)
+        words = tactic.region.local_workspace[start : start + 8].view(torch.int32)
         return int(words[0].item()), int(words[1].item())
+
+    def select_tactic(self, max_num_tokens: Optional[int]) -> BlockScaledMoeConfig:
+        """Select the tactic of the next launch from its largest token count over the EP ranks; return its configuration.
+
+        Every EP rank must select with the same value, launch after launch in
+        the same order: a launch exchanges with its peers through the region of
+        its tactic's protocol, and under the Sentinel protocols every rank sends
+        exactly that many rows of its top-k planes. ``None`` selects the last
+        tactic, the workspace's own configuration, and the launch exchanges
+        rows for the whole capacity.
+        """
+        if max_num_tokens is None:
+            self._selected = self._tactics[-1]
+        else:
+            max_num_tokens = int(max_num_tokens)
+            if not 0 <= max_num_tokens <= self.config.max_tokens_per_rank:
+                raise ValueError(
+                    f"max_num_tokens ({max_num_tokens}) out of range "
+                    f"[0, {self.config.max_tokens_per_rank}]."
+                )
+            self._selected = next(
+                tactic
+                for tactic in self._tactics
+                if max_num_tokens <= tactic.config.max_tokens_per_rank
+            )
+        self._selected_max_tokens = max_num_tokens
+        return self._selected.config
+
+    @property
+    def selected_rows(self) -> int:
+        """Staging rows the selected tactic's kernels read: its padded capacity."""
+        return self._selected.config.padded_tokens_per_rank
 
     def note_staged_tokens(self, num_tokens: int) -> None:
         self._staged_tokens = int(num_tokens)
@@ -1897,17 +2156,17 @@ class BlockScaledSymmBuffer:
     def staged_tokens(self) -> Optional[int]:
         return self._staged_tokens
 
-    def _peer_mapper(self, staging: bool = False):
-        """Peer offsets of the shared workspace, or of the staging allocation."""
+    def _peer_mapper(self, region: Optional[_Region] = None, staging: bool = False):
+        """Peer offsets of a region's symmetric workspace, or of the staging allocation."""
         from ..engine.communication.nvlink_domain.symmetric_buffer import (
             SymmetricBufferHost,
         )
 
-        base, offsets = (
-            (self._staging_base, self._staging_peer_offsets)
-            if staging
-            else (self._symmetric_base, self._peer_offsets)
-        )
+        if staging:
+            base, offsets = self._staging_base, self._staging_peer_offsets
+        else:
+            region = region or self._tactics[-1].region
+            base, offsets = region.symmetric_base, region.peer_offsets
         return SymmetricBufferHost(
             base_address=base,
             offsets=tuple(offsets),
@@ -1923,6 +2182,7 @@ class BlockScaledSymmBuffer:
             Tuple[TransformedBlockScaledWeights, TransformedBlockScaledWeights]
         ] = None,
     ) -> dict:
+        """The launch arguments every tactic shares: the weights and the stream."""
         stream = torch.cuda.current_stream()
         shared = {}
         if shared_legs is not None:
@@ -1934,26 +2194,34 @@ class BlockScaledSymmBuffer:
             }
         return {
             **shared,
-            "activation": _to_cute(self.x),
-            "activation_sf": _to_cute(self.x_sf),
-            "topk_indices": _to_cute(self.topk_idx),
-            "topk_scores": _to_cute(self.topk_weights, assumed_align=4),
             "fc1_weight": _to_cute(transformed_l1[0]),
             "fc1_weight_sf": _to_cute(transformed_l1[1]),
             "fc2_weight": _to_cute(transformed_l2[0]),
             "fc2_weight_sf": _to_cute(transformed_l2[1]),
-            "output_activation": _to_cute(self.output_activation),
-            "local_workspace": _to_cute_ptr(self.local_workspace),
-            "shared_workspace": _to_cute_ptr(self.shared_workspace),
-            "peer_rank_ptr_mapper_host": self._peer_mapper(),
-            "staging_peer_rank_ptr_mapper_host": self._peer_mapper(staging=True),
             "stream": _cu_stream(stream),
-            **{
-                name: _to_cute(getattr(self, name), assumed_align=4)
-                for name in ("fc1_alpha", "fc2_alpha", "fc1_norm_const")
-                if self.config.quant_kind == "nvfp4"
-            },
         }
+
+    def _workspace_kwargs(self, tactic: _Tactic) -> dict:
+        """A tactic's launch arguments on this workspace: the staging and output rows of its capacity, and its region."""
+        if tactic.workspace_kwargs is None:
+            tokens = tactic.config.padded_tokens_per_rank
+            tactic.workspace_kwargs = {
+                "activation": _to_cute(self.x[:tokens]),
+                "activation_sf": _to_cute(self.x_sf[:tokens]),
+                "topk_indices": _to_cute(self.topk_idx[:tokens]),
+                "topk_scores": _to_cute(self.topk_weights[:tokens], assumed_align=4),
+                "output_activation": _to_cute(self.output_activation[:tokens]),
+                "local_workspace": _to_cute_ptr(tactic.region.local_workspace),
+                "shared_workspace": _to_cute_ptr(tactic.region.shared_workspace),
+                "peer_rank_ptr_mapper_host": self._peer_mapper(tactic.region),
+                "staging_peer_rank_ptr_mapper_host": self._peer_mapper(staging=True),
+                **{
+                    name: _to_cute(getattr(self, name), assumed_align=4)
+                    for name in ("fc1_alpha", "fc2_alpha", "fc1_norm_const")
+                    if self.config.quant_kind == "nvfp4"
+                },
+            }
+        return tactic.workspace_kwargs
 
     def launch(
         self,
@@ -1964,13 +2232,17 @@ class BlockScaledSymmBuffer:
         ] = None,
         num_tokens: Optional[int] = None,
     ) -> None:
-        """Compile on first use, then launch the fused mega kernel.
+        """Compile every tactic on first use, then launch the selected tactic's fused mega kernel.
 
         ``shared_legs`` are the shared expert's (FC1, FC2) legs, which a
         workspace with a shared expert requires. ``num_tokens`` is the launch's
         staged token count (default: the capacity); the top-k reduce sums only
-        those rows of the output.
+        those rows of the output. The tactic is the one ``select_tactic`` chose,
+        and a launch it chose from a token count over the ranks passes that
+        count, rounded up to whole 16-byte vectors of the top-k planes, as the
+        rows the Sentinel dispatch exchanges.
         """
+        import cutlass
         import cutlass.cute as cute
 
         if self._destroyed:
@@ -1986,6 +2258,24 @@ class BlockScaledSymmBuffer:
             raise ValueError(
                 "a workspace with a shared expert launches with its weights, and one without with none."
             )
+        tactic = self._selected
+        if num_tokens is None:
+            num_tokens = self.config.max_tokens_per_rank
+        max_num_tokens = self._selected_max_tokens
+        if max_num_tokens is None:
+            max_num_tokens = tactic.config.padded_tokens_per_rank
+        elif num_tokens > max_num_tokens:
+            raise ValueError(
+                f"num_tokens ({num_tokens}) exceeds the selected largest token count "
+                f"over the ranks ({max_num_tokens})."
+            )
+        else:
+            # The top-k planes travel in 16-byte vectors of four routes.
+            multiple = 4 // math.gcd(self.config.num_topk, 4)
+            max_num_tokens = min(
+                round_up(max(max_num_tokens, 1), multiple),
+                tactic.config.padded_tokens_per_rank,
+            )
         key = (
             transformed_l1[0].data_ptr(),
             transformed_l1[1].data_ptr(),
@@ -1995,22 +2285,25 @@ class BlockScaledSymmBuffer:
         )
         if shared_legs is not None:
             key += tuple(t.data_ptr() for leg in shared_legs for t in leg)
-        if self._compiled is None or self._launch_key != key:
-            if self._compiled is None:
+        if self._launch_key != key:
+            if not self.compiled:
                 comm.ensure_not_capturing("block-scaled mega kernel compile")
             # DLPack metadata binding and stream conversion are host-only.
             # A warmed workspace may bind another layer or stream in capture.
-            kwargs = self._runtime_kwargs(transformed_l1, transformed_l2, shared_legs)
-            if self._compiled is None:
-                import cutlass
-
-                self._compiled = cute.compile(
-                    self.kernel,
-                    **kwargs,
-                    num_tokens=cutlass.Int32(self.config.max_tokens_per_rank),
-                )
+            self._launch_kwargs = self._runtime_kwargs(
+                transformed_l1, transformed_l2, shared_legs
+            )
+            for other in self._tactics:
+                if other.compiled is None:
+                    capacity = cutlass.Int32(other.config.padded_tokens_per_rank)
+                    other.compiled = cute.compile(
+                        other.kernel,
+                        **self._launch_kwargs,
+                        **self._workspace_kwargs(other),
+                        num_tokens=capacity,
+                        max_num_tokens=capacity,
+                    )
             self._launch_key = key
-            self._launch_kwargs = kwargs
             # Keep pointers alive until the cached bindings are replaced.
             self._launch_weights = (transformed_l1, transformed_l2, shared_legs)
         if (
@@ -2020,7 +2313,7 @@ class BlockScaledSymmBuffer:
             # red.add accumulation base: zero the output every launch. GenPhase
             # zeroes it inside the kernel.
             self.output_activation.zero_()
-        elif not getattr(self.kernel, "masks_invalid_combine_slots", False):
+        elif not getattr(tactic.kernel, "masks_invalid_combine_slots", False):
             # Invalid routes do not write a combine slot. Clear those slots on
             # every launch so a masked route cannot reuse an earlier result.
             invalid = (self.topk_idx < 0) | (
@@ -2033,9 +2326,13 @@ class BlockScaledSymmBuffer:
                 self._pre_reduced_activation_sf.masked_fill_(
                     invalid.unsqueeze(-1), sf_byte
                 )
-        if num_tokens is None:
-            num_tokens = self.config.max_tokens_per_rank
-        self._compiled(**self._launch_kwargs, num_tokens=num_tokens)
+        tactic.compiled(
+            **self._launch_kwargs,
+            **self._workspace_kwargs(tactic),
+            num_tokens=num_tokens,
+            max_num_tokens=max_num_tokens,
+        )
+        self._launched = tactic
 
     def destroy(self) -> None:
         if self._destroyed:
@@ -2045,21 +2342,31 @@ class BlockScaledSymmBuffer:
         # rank's device first. Peers' launches may also write here, so callers
         # destroy only after every rank has synchronized.
         torch.cuda.synchronize()
-        self._compiled = None
+        self._release_tactics()
         self._launch_kwargs = None
         self._launch_weights = None
         self._pre_reduced_activation = None
         self._pre_reduced_activation_sf = None
-        for name in ("x", "x_sf", "topk_weights", "shared_workspace"):
+        for name in ("x", "x_sf", "topk_weights"):
             comm.free_sym_tensor(getattr(self, name, None))
             setattr(self, name, None)
         if self.config.reduce_topk_in_kernel:
             comm.free_sym_tensor(self.output_activation)
         self.output_activation = None
-        self.local_workspace = None
         self.topk_idx = None
         self.fc1_alpha = self.fc2_alpha = self.fc1_norm_const = None
         self._destroyed = True
+
+    def _release_tactics(self) -> None:
+        """Drop every tactic's compiled launch and free every region's workspaces."""
+        for tactic in self._tactics:
+            tactic.compiled = tactic.workspace_kwargs = None
+            tactic.shared_expert_rows = None
+        for region in self._regions():
+            comm.free_sym_tensor(region.shared_workspace)
+            region.shared_workspace = None
+            region.local_workspace = None
+        self._launch_key = None
 
 
 def _expected_weight_shapes(
