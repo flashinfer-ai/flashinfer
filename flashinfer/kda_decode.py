@@ -1083,10 +1083,10 @@ def kda_delta_rule_mtp_ucache_flush(
     Requests whose fill level ``hist_len[b]`` reaches ``flush_min`` also fold
     their ring into the checkpoint state at ``initial_state_indices[b]``.
 
-    Experimental: SM90+ only, bf16 only (fp32 ``g_cache``, ``A_log`` and
-    ``dt_bias``), ``K == V == 128``, ``H == HV``, draft length ``T`` in
-    ``{4, 8}`` (``T`` in ``1..8`` with the SM10x UMMA backend), contiguous
-    pools. The kernel is JIT-compiled with
+    Experimental: SM90+ only, bf16 q / k / v / g / b, rings and output (fp32
+    ``g_cache``, ``A_log`` and ``dt_bias``); the state pool is bf16, or fp16 on
+    the SM10x UMMA backend. ``K == V == 128``, ``H == HV``, draft length ``T``
+    in ``{4, 8}`` (``T`` in ``1..8`` with the UMMA backend), contiguous pools. The kernel is JIT-compiled with
     ``cute.compile`` on first use per configuration (no on-disk cache).
 
     Parameters
@@ -1147,10 +1147,12 @@ def kda_delta_rule_mtp_ucache_flush(
         ``"auto"`` (default), ``"hmma"`` (mma.sync kernel, SM90+) or
         ``"umma"`` (tcgen05 / TMEM kernel, SM10x only). ``"umma"`` raises
         ``ValueError`` for configurations it does not support; ``"auto"``
-        selects ``"hmma"`` for ``T`` in ``{4, 8}`` and ``"umma"`` for any
-        other ``T`` (``NotImplementedError`` when UMMA is unavailable). The
-        UMMA kernel ignores ``tma_late``. An fp16 pool or stochastic
-        rounding routes ``"auto"`` to UMMA.
+        selects ``"umma"`` on SM100 (B200) and SM107 (Rubin) whenever UMMA
+        supports the configuration, and ``"hmma"`` otherwise (SM90, other
+        SM10x parts, ``pdl_trigger=True``); ``T`` outside ``{4, 8}``, an fp16
+        pool or stochastic rounding always route ``"auto"`` to UMMA
+        (``NotImplementedError`` / ``ValueError`` when UMMA is unavailable).
+        The UMMA kernel ignores ``tma_late``.
     stochastic_rounding : str, optional
         Rounding of the flushed fp16 state (UMMA only): ``None`` / ``"none"``
         (round to nearest), ``"philox"`` (Philox4x32, key ``rand_seed``,

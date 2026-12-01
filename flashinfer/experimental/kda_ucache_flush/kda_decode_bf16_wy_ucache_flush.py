@@ -2665,6 +2665,8 @@ def kda_delta_rule_mtp_ucache_flush(
       ``backend="hmma"``; T in 1..8 on ``backend="umma"`` (SM10x). ``"auto"``
       routes T outside {4, 8} to UMMA and raises ``NotImplementedError`` when
       UMMA is unavailable.
+    - ``output`` (optional): [B, T, H, V] on the inputs' device; any dtype and
+      strides (a non-bf16 or strided ``output`` receives the live rows by copy).
     - ``initial_state_indices``: [B] int32, each -1 (padded row: the CTA
       retires, its output row is left untouched) or a slot in [0, pool);
       non-negative slots must be unique.
@@ -2962,6 +2964,13 @@ def kda_delta_rule_mtp_ucache_flush(
     g = g.contiguous()
     b = b.contiguous()
 
+    if output is not None:
+        # Checked before any launch: the final masked copy into a non-aliasable
+        # ``output`` runs after the rings and cursors are updated.
+        _check(
+            output.device == dev,
+            f"output must be on the inputs' device {dev}; got {output.device}.",
+        )
     _out_aliased = False
     if (
         output is not None

@@ -14,6 +14,7 @@ strings unless noted. Update this reference alongside setting changes.
 - [Validation, autotuning, and routing](#validation-autotuning-routing-and-kernel-selection)
 - [Ulysses PCIe/RDMA](#ulysses-pcie-and-rdma-transport-experimental)
 - [KDA output-only decode](#experimental-kda-output-only-decode-tuning)
+- [KDA ReplaySSM profiling](#experimental-kda-replayssm-profiling)
 - [KDA packed decode](#experimental-packed-kda-decode-tuning)
 - [Additional backend controls](#additional-backend-controls)
 
@@ -215,6 +216,12 @@ for benchmarking and bring-up.
 | `FLASHINFER_KDA_OO_REC_KS` | batch policy | Override the grouped recurrent backend's K-slices per state column. |
 | `FLASHINFER_KDA_OO_REC_VSPLIT` | batch policy | Override the grouped recurrent backend's value-column split per CTA. |
 | `FLASHINFER_KDA_OO_MBP` | grid policy | Override the WY kernel's minimum-blocks-per-SM launch-bound hint. |
+
+## Experimental KDA ReplaySSM profiling
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `KDA_UMMA_IKET` | `0` | `1` compiles IKET warp-phase ranges into the persistent KDA ReplaySSM UMMA kernel (`flashinfer/experimental/kda_ucache_flush/kda_replay_mtp_umma_persistent.py`, read once at import) for `pic-c --warp-phase-trace` studies; also needs `CUTE_DSL_COMPILER_OPT=iket`. Off by default, when no probe code is emitted. |
 
 ## Experimental packed KDA decode tuning
 

@@ -1448,6 +1448,29 @@ def test_output_not_aliasable_keeps_padded_rows(kind):
     assert bool((out[~live] == 7.0).all())
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_output_on_another_device_rejected_before_mutation(dtype):
+    """An ``output`` on another device raises ``ValueError`` before any launch: the pool,
+    the rings and the cursors are untouched (the final masked copy would otherwise fail
+    after they were updated)."""
+    mod = _load_flush()
+    B = 4
+    case = list(_make_case(B, [13, 5, 13, 0], seed=93))
+    before = [c.clone() for c in case]
+    q, k, v, g, b, A_log, dt_bias, pool, kc, uc, gc, hl, cb, idx = case
+    out = torch.zeros((B, T, H, V), dtype=dtype, device="cpu")
+    with pytest.raises(ValueError, match="output must be on the inputs' device"):
+        mod.kda_delta_rule_mtp_ucache_flush(
+            A_log, g, dt_bias, lower_bound=LOWER_BOUND, q=q, k=k, v=v, b=b,
+            initial_state_source=pool, initial_state_indices=idx, k_cache=kc,
+            u_cache=uc, g_cache=gc, hist_len=hl, cache_base=cb, scale=SCALE,
+            flush_min=FLUSH_MIN, restart_hist_on_flush=True, output=out,
+        )  # fmt: skip
+    torch.cuda.synchronize()
+    for a, b0 in zip(case, before, strict=True):
+        assert torch.equal(a, b0)
+
+
 def test_restart_commit_skips_padded_rows():
     """restart_hist_on_flush=True commits cursors of processed flush rows only: padded
     rows (index -1) keep their hist_len / cache_base."""
