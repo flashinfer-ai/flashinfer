@@ -7,86 +7,69 @@ import torch
 from flashinfer.cudnn import prefill as cudnn_prefill
 import flashinfer
 
-# name, paired Q/KV lengths, Hq/Hkv, metadata location, causal admission.
-_PAGED_D128_CASES = [
-    ("prefix_floor", [64], [2048], 64, 8, "cpu", True),
-    ("prefix_q_below", [63], [2048], 64, 8, "cpu", False),
-    ("work_below", [64], [2048], 32, 8, "cpu", False),
-    ("work_floor", [128], [8192], 8, 8, "cpu", True),
-    ("prefix_upper", [1024], [4096], 8, 4, "cpu", True),
-    ("extended_prefix", [1025], [4096], 8, 2, "cpu", True),
-    ("mixed_q128", [128, 129, 129, 129, 129], [2048] * 5, 16, 1, "cpu", False),
-    ("mixed_q129", [129] * 5, [2048] * 5, 16, 1, "cpu", True),
-    ("square_floor", [1024], [1024], 8, 4, "cpu", True),
-    ("square_below", [1023], [1023], 8, 4, "cpu", False),
-    ("square_batch5", [1024] * 5, [1024] * 5, 8, 4, "cpu", True),
-    ("square_upper", [16384], [16384], 8, 1, "cpu", True),
-    ("device_prefix", [128], [8192], 8, 8, "cuda", True),
-    ("device_square", [1024], [1024], 8, 4, "cuda", False),
-    ("long_kv", [128, 257], [32768, 16385], 8, 2, "cpu", True),
-]
-
-
-_PAGED_D256_CASES = [
-    ("work_floor", [128], [4096], 32, 8, "cpu", True),
-    ("work_below", [128], [4095], 32, 8, "cpu", False),
-    ("q_floor_gqa2", [64], [4096], 64, 32, "cpu", True),
-    ("q_below", [63], [8192], 64, 32, "cpu", False),
-    ("q_upper", [1024], [4096], 8, 1, "cpu", True),
-    ("q_above", [1025], [8192], 8, 1, "cpu", False),
-    ("long_kv", [64], [32768], 8, 4, "cpu", True),
-    ("mixed_short", [64, 128], [8192, 4096], 16, 2, "cpu", True),
-    ("mixed_long", [129, 257], [8192, 4097], 16, 1, "cpu", True),
-    ("mixed_q_class", [128, 129], [8192, 8192], 16, 4, "cpu", False),
-    ("batch4", [64, 64, 64, 64], [2048, 2048, 2048, 2048], 32, 8, "cpu", True),
+# name, dim, paired Q/KV lengths, Hq/Hkv, layout, page, metadata location, causal admission.
+# Both sides of each guard of the Blackwell paged-auto rule: the 4 Mi causal-work
+# floor; short-query batches (every request <= 128 tokens) on NHD, with a group
+# that is not a power of two, or at D64 / D256 over caches longer than 32K; and
+# device-only lengths (declared bound).
+_CASES = [
+    ("d128_work_floor", 128, [256], [2176], 8, 1, "HND", 16, "cpu", True),
+    ("d128_work_below", 128, [256], [2172], 8, 1, "HND", 16, "cpu", False),
+    ("d128_short_hnd", 128, [64] * 4, [8192] * 4, 32, 8, "HND", 16, "cpu", True),
+    ("d128_short_nhd", 128, [64] * 4, [8192] * 4, 32, 8, "NHD", 16, "cpu", False),
+    ("d128_long_nhd", 128, [256] * 2, [8192] * 2, 32, 8, "NHD", 64, "cpu", True),
+    ("d128_short_group5", 128, [64] * 4, [8192] * 4, 40, 8, "HND", 16, "cpu", False),
+    ("d128_long_group5", 128, [512], [8192], 40, 8, "HND", 32, "cpu", True),
     (
-        "batch5",
-        [64, 64, 64, 64, 64],
-        [2048, 2048, 2048, 2048, 2048],
+        "d128_mixed",
+        128,
+        [16, 700, 48],
+        [9016, 30700, 2048],
         32,
         8,
+        "HND",
+        16,
+        "cpu",
+        True,
+    ),
+    ("d128_square", 128, [1024] * 2, [1024] * 2, 8, 1, "HND", 16, "cpu", True),
+    ("d128_device_lengths", 128, [128], [131072], 8, 1, "HND", 16, "cuda", True),
+    ("d64_short", 64, [128] * 2, [32768] * 2, 32, 8, "HND", 16, "cpu", True),
+    (
+        "d64_short_long_cache",
+        64,
+        [128] * 2,
+        [32769] * 2,
+        32,
+        8,
+        "HND",
+        16,
         "cpu",
         False,
     ),
-    ("mha", [128], [16384], 8, 8, "cpu", False),
-    ("device_lengths", [128], [16384], 8, 4, "cuda", False),
-    ("kv_below", [128], [2047], 64, 8, "cpu", False),
-    ("kv_above", [128], [32769], 8, 1, "cpu", False),
-    ("kv_ratio_below", [1024], [4095], 8, 1, "cpu", False),
-    ("gqa16", [128], [8192], 16, 1, "cpu", True),
-]
-
-_CASES = [
-    (dim, case)
-    for dim, cases in ((128, _PAGED_D128_CASES), (256, _PAGED_D256_CASES))
-    for case in cases
+    ("d256_short_long_cache", 256, [64], [65536], 32, 2, "HND", 16, "cpu", False),
+    ("d64_long_nhd", 64, [1024], [9216], 32, 8, "NHD", 16, "cpu", True),
+    ("d256_long", 256, [512], [8704], 16, 8, "HND", 64, "cpu", True),
+    ("d256_long_nhd", 256, [256] * 2, [16384] * 2, 32, 2, "NHD", 16, "cpu", True),
+    ("d256_mha", 256, [512], [8192], 8, 8, "HND", 16, "cpu", True),
 ]
 
 
-@pytest.mark.parametrize(
-    "dim,case", _CASES, ids=[f"d{dim}_{case[0]}" for dim, case in _CASES]
-)
+@pytest.mark.parametrize("case", _CASES, ids=[case[0] for case in _CASES])
 @pytest.mark.parametrize("causal", [True, False])
-def test_paged_auto_boundary_replay(dim, case, causal):
+def test_paged_auto_boundary_replay(case, causal):
     """Exercise both sides of real admission rules, then replay changed Q/K/V."""
-    from flashinfer.prefill import (
-        _cudnn_supports_paged_auto,
-        _cudnn_supports_paged_gqa_auto,
-    )
+    from flashinfer.prefill import _cudnn_supports_paged_auto_head_dim
 
+    name, dim, qs, ks, hq, hk, layout, page, metadata_device, admitted = case
     if (
         not cudnn_prefill.CUDNN_AVAILABLE
-        or torch.cuda.get_device_capability() != (10, 0)
-        or not (
-            _cudnn_supports_paged_auto()
-            if dim == 128
-            else _cudnn_supports_paged_gqa_auto(dim)
-        )
+        or torch.cuda.get_device_capability() not in ((10, 0), (10, 3))
+        or not _cudnn_supports_paged_auto_head_dim(dim)
     ):
-        pytest.skip("requires SM100 and the cuDNN paged-auto runtime")
-    name, qs, ks, hq, hk, metadata_device, admitted = case
+        pytest.skip("requires SM100/SM103 and the cuDNN paged-auto runtime")
     torch.manual_seed(1781)
-    dtype, page = torch.bfloat16, 16
+    dtype = torch.bfloat16
     qptr = torch.tensor(
         [0] + list(torch.tensor(qs).cumsum(0).tolist()), dtype=torch.int32
     )
@@ -99,9 +82,10 @@ def test_paged_auto_boundary_replay(dim, case, causal):
     lengths = torch.tensor(ks, dtype=torch.int32, device=metadata_device)
     packed = torch.randn(sum(qs), 3, hq, dim, device="cuda", dtype=dtype)
     q = packed[:, 0]
-    kv = torch.randn(sum(pages), 2, hk, page, dim, device="cuda", dtype=dtype)
+    shape = (hk, page) if layout == "HND" else (page, hk)
+    kv = torch.randn(sum(pages), 2, *shape, dim, device="cuda", dtype=dtype)
     ws = torch.empty(128 << 20, dtype=torch.uint8, device="cuda")
-    auto = flashinfer.BatchPrefillWithPagedKVCacheWrapper(ws, "HND", backend="auto")
+    auto = flashinfer.BatchPrefillWithPagedKVCacheWrapper(ws, layout, backend="auto")
     kwargs = dict(
         causal=causal,
         q_data_type=dtype,
@@ -118,7 +102,7 @@ def test_paged_auto_boundary_replay(dim, case, causal):
     )
     ws_ref = torch.empty_like(ws)
     native = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
-        ws_ref, "HND", backend="fa2"
+        ws_ref, layout, backend="fa2"
     )
     native.plan(*args, **kwargs)
     out = torch.empty_like(q)
@@ -146,8 +130,11 @@ def test_paged_auto_boundary_replay(dim, case, causal):
             )
             rows = torch.tensor(chosen, device="cuda")
             ids = indices[int(pptr[b]) : int(pptr[b + 1])].long()
-            k = kv[ids, 0].transpose(1, 2).reshape(-1, hk, dim)[:nk].double()
-            v = kv[ids, 1].transpose(1, 2).reshape(-1, hk, dim)[:nk].double()
+            k, v = kv[ids, 0], kv[ids, 1]
+            if layout == "HND":
+                k, v = k.transpose(1, 2), v.transpose(1, 2)
+            k = k.reshape(-1, hk, dim)[:nk].double()
+            v = v.reshape(-1, hk, dim)[:nk].double()
             for h in range(hq):
                 scores = (
                     q[int(qptr[b]) + rows, h].double()
