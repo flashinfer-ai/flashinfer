@@ -270,7 +270,8 @@ def set_decode_body(mode: Optional[str]) -> Optional[str]:
 
 @contextlib.contextmanager
 def decode_body(mode: Optional[str]):
-    """``set_decode_body(mode)`` for the plans made inside the ``with`` block."""
+    """``set_decode_body(mode)`` for the plans made inside the ``with`` block. The override is the process-wide one: blocks
+    that overlap in several threads are not isolated from each other."""
     previous = set_decode_body(mode)
     try:
         yield
@@ -894,7 +895,10 @@ def plan_attention(
     )
     qo_host = qo_indptr.cpu().tolist()
     kv_host = kv_indptr.cpu().tolist()
-    # the Swaps path's body, from the batch's geometry: its widest unit and its unit count with every unit fused
+    kv_last_host = kv_last_page_len.cpu().tolist()
+    # the Swaps path's body, from the batch's geometry: its widest unit and its unit count with every unit fused (the
+    # planner's units: a request whose pages hold no key has none)
+    kv_lens = kv_lengths(kv_host, kv_last_host, page)
     g = Hq // Hkv
     tpt = 128 // g
     q_lens = [
@@ -907,14 +911,19 @@ def plan_attention(
         page,
         ragged,
         g * min(tpt, max(q_lens, default=0)),
-        Hkv * sum(-(-n // tpt) for n in q_lens),
+        Hkv
+        * sum(
+            -(-(qo_host[b + 1] - qo_host[b]) // tpt)
+            for b in range(len(qo_host) - 1)
+            if kv_lens[b] > 0 or not null_requests
+        ),
         sm,
         config,
     )
     plan = build_plan(
         qo_host,
         kv_host,
-        kv_last_page_len.cpu().tolist(),
+        kv_last_host,
         Hq,
         Hkv,
         D,
