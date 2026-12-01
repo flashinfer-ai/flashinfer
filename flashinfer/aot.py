@@ -50,6 +50,7 @@ from .jit.attention.modules import (
 from .jit.attention.utils import _is_nvfp4_kv_dtype
 from .jit.cascade import gen_cascade_module
 from .jit.cake_fmha import gen_cake_fmha_compat_module
+from .jit.cake_fmha_super_nvfp4 import gen_cake_fmha_super_nvfp4_module
 from .jit.cake_fp4_allreduce import gen_cake_fp4_allreduce_aot_modules
 from .jit.cpp_ext import get_cuda_version
 from .jit.fp4_quantization import (
@@ -134,6 +135,7 @@ from .jit.monomoe import gen_monomoe_module
 from .jit.cute_sm12x_gemm import gen_gemm_sm120_module_cute
 from .jit.gemm import (
     gen_fp8_blockscale_gemm_sm90_module,
+    gen_fp8bs_gemm_decodem_sm90_module,
     gen_gemm_module,
     gen_gemm_sm90_module,
     gen_gemm_sm100_module,
@@ -751,6 +753,9 @@ def gen_all_modules(
         jit_specs.append(gen_cake_fmha_compat_module("sm100a"))
     if has_sm103a_exact:
         jit_specs.append(gen_cake_fmha_compat_module("sm103a"))
+    # Cake FMHA super_nvfp4 routes: sm_100a only, CUDA 13.0 or newer.
+    if has_sm100a_exact and get_cuda_version() >= Version("13.0"):
+        jit_specs.append(gen_cake_fmha_super_nvfp4_module())
     # Fused MLA context K/V pack (attention side, not MoE), two backends behind
     # concat_mla_kv_quant_fp8: the Cake programs, one per head group, one
     # library each per exact target (the loader spells the targets "sm_100a" /
@@ -995,8 +1000,10 @@ def gen_all_modules(
             jit_specs.append(gen_gemm_sm90_module())
             # fp8 blockscale GEMM (SM90)
             jit_specs.append(gen_fp8_blockscale_gemm_sm90_module())
-            # The software conversions compile CUDA 12.8's E8M0 type, as on SM80
+            # Match the toolkit gate for the enabled stock block-scale op, and the
+            # software conversions compile CUDA 12.8's E8M0 type, as on SM80
             if get_cuda_version() >= Version("12.8"):
+                jit_specs.append(gen_fp8bs_gemm_decodem_sm90_module())
                 jit_specs.append(gen_fp4_quantization_sm90_module())
                 jit_specs.append(gen_mxfp8_quantization_sm100_module("90"))
             # The generic module only: the device-specific prebuilt-D variants are
@@ -1200,6 +1207,13 @@ def gen_all_modules(
         # absent: Ulysses is JIT-only, and the PCIe module additionally links
         # -libverbs -lmlx5 -lcuda, which an AOT wheel builder cannot be assumed
         # to have.
+        # RDMA MoE AlltoAll also remains JIT-only. Its GIN module compiles
+        # against external NCCL device headers and links a matching libnccl;
+        # the verified SDK/library identity is part of its cache key. Generic
+        # AOT builders cannot assume that installation or reuse its binary
+        # safely with a different NCCL already loaded by the application.
+        # Both loaders in jit.rdma_moe_alltoall are intentionally unregistered;
+        # their sources ship through the standard csrc/include package data.
 
     if add_misc:
         jit_specs += [

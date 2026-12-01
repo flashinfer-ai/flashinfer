@@ -511,7 +511,7 @@ def cake_gated_delta_product_mtp(
         state_dtype=state_dtype,
         # The launch class (host values, so a captured call keeps its program): an FP16 pool's round count and
         # whether the call stores per-token snapshots pick a program's sibling (snapshot_noise, draw_share,
-        # stochastic_forms or scaled_rolled), or on SM90 a row-split program, where it is faster.
+        # stochastic_forms, scaled_rolled or owner_band), or on SM90 a row-split program, where it is faster.
         philox_rounds=rounds,
         use_ssm_state_indices=bool(use_scatter),
     )
