@@ -229,10 +229,11 @@ class Case:
     def decode(
         self, q_len, layout="NHD", is_causal=False, unit=False, run=None, **plan
     ):
-        """The decode wrapper on the LAST ``q_len`` tokens of every request; returns the output and those query rows."""
+        """The decode wrapper on the LAST ``q_len`` tokens of every request; returns the output and those query rows (the
+        wrapper stays in ``self.decode_wrapper``)."""
         pr = self.pr
         rows = last_rows(pr, q_len)
-        w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        w = self.decode_wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
             workspace(pr.device), layout, batch_invariant=True
         )
         w.plan(
@@ -740,8 +741,12 @@ def test_noncausal_refusals_and_single_token_decode(kind):
     # the single-token decode step: one class whatever is_causal says, the causal class's last row -- which is also the
     # non-causal class's (the last token sees every key in both)
     last = last_rows(pr, 1)
-    outs = [
-        bits(c.decode(1, is_causal=flag)[0]).clone() for flag in (None, True, False)
-    ]
+    outs = []
+    for flag in (None, True, False):
+        outs.append(bits(c.decode(1, is_causal=flag)[0]).clone())
+        # the plan itself is the causal class's: the bits below could not tell the two classes apart on a last row
+        assert c.decode_wrapper._batch_invariant._planned.causal is True
+    c.decode(2, is_causal=False)
+    assert c.decode_wrapper._batch_invariant._planned.causal is False
     assert torch.equal(outs[0], outs[1]) and torch.equal(outs[0], outs[2])
     assert torch.equal(outs[0], causal[last]) and torch.equal(outs[0], expected[last])

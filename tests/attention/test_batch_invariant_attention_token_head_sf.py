@@ -36,6 +36,7 @@ from tests.attention.test_batch_invariant_attention import (
     bits,
     workspace,
 )
+from tests.attention.test_batch_invariant_attention_lowbit_kv import parse_term
 
 needs_device = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -289,8 +290,9 @@ def reference64(tp: THProblem, window_left=-1, sm_scale=None, parts=False):
     """fp64 causal attention over the dequantized cache (``fp8 * scale`` in fp64): the yardstick for accuracy, never for bits.
     With ``parts``, also returns per output element the sum of the keys' absolute contributions ``sum_j p_j |vs_j v_j|`` (the
     scale of the element's rounding errors) and the part of it that comes from keys whose weight relative to the row's
-    maximum is below ``2^-120``: the kernels' ``ex2`` flushes probabilities below ``2^-126`` to zero, so those keys add
-    nothing whatever their value scale."""
+    maximum is below ``2^-125``: the kernels' ``ex2`` flushes probabilities below ``2^-126`` to zero, so those keys add
+    nothing whatever their value scale (one binade of margin for the kernels' fp32 scores next to this fp64 reference;
+    ``test_weights_down_to_the_flush_boundary_are_kept`` holds the boundary itself, exactly)."""
     pr = tp.pr
     outs, mags, lost = [], [], []
     tok_q = tok_kv = 0
@@ -313,7 +315,7 @@ def reference64(tp: THProblem, window_left=-1, sm_scale=None, parts=False):
         outs.append(torch.einsum("hqk,khd->qhd", p, v))
         if parts:
             mags.append(torch.einsum("hqk,khd->qhd", p, v.abs()))
-            low = (s - s.amax(-1, keepdim=True)) < -120 * math.log(2.0)
+            low = (s - s.amax(-1, keepdim=True)) < -125 * math.log(2.0)
             lost.append(torch.einsum("hqk,khd->qhd", p * low, v.abs()))
         tok_q += ql
         tok_kv += kl
@@ -488,6 +490,15 @@ def exact_problem(q_lens, kv_lens, Hq, Hkv, D, page, seed, dtype, v_scales=V_SCA
     )
 
 
+def term_nodes(node):
+    """Every node of a parsed term (``parse_term``), parents first."""
+    if isinstance(node, str):
+        return
+    yield node
+    for child in node:
+        yield from term_nodes(child)
+
+
 def strip_scale(sx: str, leaf: str) -> str:
     """``sx`` with every ``(mul X (<leaf> n))`` replaced by ``X``."""
     pat = re.compile(r" \(" + leaf + r"(?: \d+)?\)\)")
@@ -613,6 +624,32 @@ def test_term_scales_each_key_once():
         assert len(own) == th4.count("(sfk ")
         operands = re.findall(r"\(cvt bf16 \(mul \(ex2 ", th4)
         assert len(operands) == th4.count("(sfvt ") > 0
+        # which key's scales: lane i of PV step vt is key 16 vt + i -- its operand is that key's probability (the score
+        # of that key's K leaves, times that key's sfk) times that key's sfvt, and a masked key's lane holds +0
+        lanes = 0
+        for node in term_nodes(parse_term(th4)):
+            if node[0] != "op:pv_kslice":
+                continue
+            p_slice, v_leaf = node[1], node[2]
+            assert p_slice[0] == "op:p_slice" and len(p_slice) == 1 + spec.MMA_K
+            assert v_leaf[0] == "widen" and v_leaf[2][0] == "op:v_slice"
+            vt = int(v_leaf[2][1])
+            for i, lane in enumerate(p_slice[1:]):
+                key = spec.MMA_K * vt + i
+                assert lane[:2] == ("cvt", "bf16")
+                if key not in visible:
+                    assert lane[2] == ("const", "0.0")
+                    continue
+                mul = lane[2]
+                assert mul[0] == "mul" and mul[2] == ("sfvt", str(key))
+                ex2 = mul[1]
+                assert ex2[0] == "ex2" and ex2[1][0] == "fma"
+                score = ex2[1][1]
+                assert score[0] == "mul" and score[2] == ("sfk", str(key))
+                keys_of_score = {int(n[2]) for n in term_nodes(score[1]) if n[0] == "b"}
+                assert keys_of_score == {key}
+                lanes += 1
+        assert lanes == len(operands)
         # without the scales it is the per-tensor term without its value scale
         assert strip_scale(strip_scale(th4, "sfk"), "sfvt") == strip_scale(
             e4, "sym v_scale"
@@ -920,6 +957,54 @@ def test_flushed_probability_drops_the_key_whatever_its_value_scale():
         BF16
     )  # p_0 = 1, l = 1: the row is key 0's operand times its value
     assert torch.equal(bits(out[1:]), bits(key0.expand(L - 1, H, D)))
+
+
+@needs_device
+def test_weights_down_to_the_flush_boundary_are_kept():
+    """Softmax weights are kept down to ``2^-126`` of the row's maximum, and each reaches the output with its own value
+    scale: four keys of one tile with exact scores 0, -121, -126 and -127 (``c = 1``) and value scales ``1``, ``2^120``,
+    ``2^126`` and ``2^127``. The operands are ``1``, ``2^-121 2^120 = 0.5``, ``2^-126 2^126 = 1`` and ``+0`` (the last
+    weight is below the floor), the normaliser rounds to 1, so row ``i`` (keys ``0 .. i``) is the exact sum of its keys'
+    operands times their values -- bit for bit, for the three wrappers."""
+    L, D, H = 4, 128, 2
+    tp = problem([L], [L], H, H, D, 16, 101, E4)
+    dev = tp.pr.device
+    g = torch.Generator().manual_seed(102)
+    q = torch.zeros(L, H, D)
+    q[:, :, 5] = 1.0  # one-hot queries: the score of key j is k[j, h, 5] * ks[j]
+    k = torch.zeros(L, H, D)
+    k[1:, :, 5] = -1.0
+    ks = torch.tensor([1.0, 121.0, 126.0, 127.0])[:, None].expand(L, H)
+    v = torch.randint(1, 5, (L, H, D), generator=g).float()
+    vs = torch.tensor([1.0, 2.0**120, 2.0**126, 2.0**127])[:, None].expand(L, H)
+    tp = subproblem(
+        tp,
+        [L],
+        [L],
+        q.to(BF16).to(dev),
+        k.to(E4).to(dev),
+        ks.contiguous().to(dev),
+        v.to(E4).to(dev),
+        vs.contiguous().to(dev),
+        seed=103,
+    )
+    operand = torch.tensor([1.0, 0.5, 1.0, 0.0])
+    want = torch.stack(
+        [(operand[: i + 1, None, None] * v[: i + 1]).sum(0) for i in range(L)]
+    )
+    assert torch.equal(want.to(BF16).float(), want)
+    assert not torch.equal(want[1], want[0]) and not torch.equal(want[2], want[1])
+    assert torch.equal(want[3], want[2])  # the fourth key's weight is flushed
+    want = bits(want.to(BF16).to(dev))
+    out = run_paged_prefill(tp, sm_scale=SM_EXACT)
+    assert torch.equal(bits(out), want)
+    assert torch.equal(bits(run_ragged_prefill(tp, sm_scale=SM_EXACT)), want)
+    dec, last = run_decode(tp, sm_scale=SM_EXACT)
+    assert torch.equal(bits(dec), want[last])
+    # the fp64 reference, which keeps every weight, agrees on the three kept keys and adds the fourth key's value
+    ref = reference64(tp, sm_scale=SM_EXACT).cpu()
+    assert torch.equal(ref[:3].float(), out[:3].float().cpu())
+    assert ((ref[3] - out[3].double().cpu() - v[3].double()).abs() < 1e-6).all()
 
 
 @needs_device
@@ -1622,6 +1707,19 @@ def test_run_refusals(kind):
     )
     after.copy_(ksf)
     assert torch.equal(bits(run(kv_cache_sf=(after, vsf), out=out)), ref)
+    # scales inside the float workspace buffer, where the launch stores its split-KV partials
+    ws = next(
+        t
+        for t in engine.plan_storage(w._batch_invariant._planned)
+        if t.dtype == torch.uint8
+    )
+    in_ws = ws[4096 : 4096 + 4 * ksf.numel()].view(torch.float32).view(ksf.shape)
+    in_ws.copy_(ksf)
+    with _unsupported("workspace"):
+        run(kv_cache_sf=(in_ws, vsf))
+    in_ws.copy_(vsf)
+    with _unsupported("workspace"):
+        run(kv_cache_sf=(ksf, in_ws))
     assert torch.equal(bits(run(kv_cache_sf=sf)), ref)
 
 

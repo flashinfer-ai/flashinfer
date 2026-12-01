@@ -14,6 +14,7 @@ scale, so a key has the same fp8 bytes in both layouts.
 """
 
 import math
+import re
 from dataclasses import replace
 
 import pytest
@@ -95,6 +96,30 @@ class LowbitProblem:
         w.k_nhd, w.v_nhd = self.k_nhd.to(torch.bfloat16), self.v_nhd.to(torch.bfloat16)
         w.k_rag, w.v_rag = self.k_rag.to(torch.bfloat16), self.v_rag.to(torch.bfloat16)
         return w
+
+
+def parse_term(sx: str):
+    """A term's s-expression (``fp_interface.term.sexpr``) as nested tuples of strings."""
+    stack: list = [[]]
+    for tok in re.findall(r"\(|\)|[^\s()]+", sx):
+        if tok == "(":
+            stack.append([])
+        elif tok == ")":
+            node = tuple(stack.pop())
+            stack[-1].append(node)
+        else:
+            stack[-1].append(tok)
+    (root,) = stack[0]
+    return root
+
+
+def rewrite_term(node, rule):
+    """``node`` with ``rule`` applied to every node, leaves first: ``rule(node)`` is the replacement, or ``None`` to keep it."""
+    if isinstance(node, str):
+        return node
+    node = tuple(rewrite_term(x, rule) for x in node)
+    out = rule(node)
+    return node if out is None else out
 
 
 def problem(q_lens, kv_lens, Hq, Hkv, D, page, seed, dtype, jitter=1.0):
@@ -261,13 +286,18 @@ def test_spec_terms_of_the_fp8_classes():
         and "(sym v_scale)" in e4
     )
     assert e4.replace("e4m3", "e5m2") == e5 and e4 != e5
-    # the bf16 term is the fp8 term with the widenings erased and the value scale removed
-    stripped = (
-        e4.replace("(widen e4m3 ", "")
-        .replace("(sym v_scale)", "")
-        .replace("(mul  ", "(mul ")
-    )
-    assert len(stripped) < len(e4)
+    # the bf16 term is the fp8 term with the widenings erased and the value scale removed: node for node
+    for fmt, term in (("e4m3", e4), ("e5m2", e5)):
+
+        def plain(n, fmt=fmt):
+            if n[0] == "widen" and n[1] == fmt:
+                return n[2]
+            if n[0] == "mul" and n[2] == ("sym", "v_scale"):
+                return n[1]
+            return None
+
+        assert rewrite_term(parse_term(term), plain) == parse_term(bf)
+        assert term.count("(sym v_scale)") == 1
     # the key scale is not a term node: it is inside the one constant c (formed once on the host)
     assert spec.scale_log2(0.5, 2.0) == spec.scale_log2(1.0)
     assert spec.scale_log2(1.0 / 8, 3.0) == spec.to_f32(3.0 / 8 / math.log(2.0))
@@ -1390,21 +1420,22 @@ def test_nvfp4_refusals():
     w8.plan(*plan_args, causal=True, q_data_type=torch.bfloat16, kv_data_type=E4)
     with pytest.raises(bi.BatchInvariantUnsupportedError, match="kv_cache_sf"):
         w8.run(pr.q, (pr.k_nhd.to(E4), pr.v_nhd.to(E4)), kv_cache_sf=(fp.k_sf, fp.v_sf))
-    with pytest.raises(ValueError):  # the functional API: an NVFP4 cache without scales
-        planned = engine.plan_attention(
-            pr.qo_indptr,
-            pr.kv_indptr,
-            pr.kv_last,
-            32,
-            8,
-            128,
-            16,
-            -1,
-            None,
-            None,
-            pr.device,
-            kv_fmt="nvfp4",
-        )
+    # the functional API: an NVFP4 cache without scales (the plan itself succeeds)
+    planned = engine.plan_attention(
+        pr.qo_indptr,
+        pr.kv_indptr,
+        pr.kv_last,
+        32,
+        8,
+        128,
+        16,
+        -1,
+        None,
+        None,
+        pr.device,
+        kv_fmt="nvfp4",
+    )
+    with pytest.raises(ValueError, match="kv_cache_sf"):
         engine.run_attention(
             planned,
             pr.q,
@@ -2557,3 +2588,17 @@ def test_collected_scale_tensor_leaves_no_cache_entry(readbacks):
     )  # the stale reference's death did not drop the live entry
     assert neutral.resolve_scale("attention.bf16", "q_scale", live) == 2.0
     assert readbacks[0] == 2
+    # the cleanup callback of a replaced entry: called late, it leaves the entry that took its key and removes only its own
+    first = torch.ones(1, device=dev)
+    assert neutral.resolve_scale("attention.bf16", "q_scale", first) == 1.0
+    key = id(first)
+    own = neutral._DEVICE_SCALES[key]
+    obsolete, callback = own[0], own[0].__callback__
+    assert callback is not None
+    replacement = (weakref.ref(live), live._version, 2.0)
+    neutral._DEVICE_SCALES[key] = replacement
+    callback(obsolete)
+    assert neutral._DEVICE_SCALES[key] is replacement
+    neutral._DEVICE_SCALES[key] = own
+    callback(obsolete)
+    assert key not in neutral._DEVICE_SCALES
