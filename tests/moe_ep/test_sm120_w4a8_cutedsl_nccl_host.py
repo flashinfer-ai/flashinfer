@@ -574,17 +574,18 @@ def _xnuma_options(model, bucket: int, *, num_sms: int = 110, pull="token_stride
 def test_p2p_split_xnuma_options_follow_the_vendored_defaults(
     model, owner_combine_buckets, monkeypatch
 ) -> None:
-    """Chunked dispatch from 128 tokens per rank (EP8, 8 chunks); owner combine
-    at the gated 110-SM decode anchors only (DSv4.1 T64 window [32, 90],
-    GLM-5.3 T128 window [91, 128])."""
+    """Chunked dispatch from 128 to 256 tokens per rank (EP8, 8 chunks; the
+    prefill buckets keep the span dispatch); owner combine at the gated 110-SM
+    decode anchors only (DSv4.1 T64 window [32, 90], GLM-5.3 T128 window
+    [91, 128])."""
     from moe_sm120_mxfp4mxfp8_split.api import KERNEL_CACHE_ABI
 
     assert KERNEL_CACHE_ABI == 50
     monkeypatch.delenv("MEGAMOE_XNUMA_CHUNKS", raising=False)
     monkeypatch.delenv("MEGAMOE_XNUMA_OWNER_COMBINE", raising=False)
-    for bucket in (7, 16, 32, 64, 128, 168, 256, 512):
+    for bucket in (7, 16, 32, 64, 128, 168, 256, 320, 384, 512, 1024, 4096):
         chunks, owner_combine = _xnuma_options(model, bucket)
-        assert chunks == (8 if bucket >= 128 else 0), bucket
+        assert chunks == (8 if 128 <= bucket <= 256 else 0), bucket
         assert owner_combine == (bucket in owner_combine_buckets), bucket
         # Measured on the 110-SM device only; the tile-cooperative pull has
         # no chunk wait, so it keeps the span dispatch.
@@ -602,6 +603,28 @@ def test_p2p_split_xnuma_options_follow_the_vendored_defaults(
     monkeypatch.setenv("MEGAMOE_XNUMA_OWNER_COMBINE", "yes")
     with pytest.raises(ValueError, match="expected 0 or 1"):
         _xnuma_options(model, 16)
+
+
+def test_p2p_split_prefill_buckets_keep_the_span_dispatch() -> None:
+    """Regression: the chunked p2p_split dispatch sends each cross-NUMA owner
+    only its routed rows, so skewed routes oversubscribe the hot owners' NICs
+    (2 x a line rate for DSv4.1 top-6 at EP8 with balanced routes, where two
+    owners get no routes); on RoCE the ECN / DCQCN rate cuts then stalled
+    single EP8 prefill calls for 10-100 ms. EP8 buckets above 256 tokens per
+    rank therefore default to the span dispatch; EP16 is unchanged."""
+    from moe_sm120_mxfp4mxfp8_split.heuristic import (
+        XNUMA_CHUNKS_MAX_TOKENS,
+        select_xnuma_chunks,
+    )
+
+    assert XNUMA_CHUNKS_MAX_TOKENS[8] == 256
+    for experts in (36, 48):  # GLM-5.3 / DSv4.1 experts per rank at EP8
+        assert select_xnuma_chunks(64, 8, 4, experts) == 0
+        for tokens in (128, 168, 256):
+            assert select_xnuma_chunks(tokens, 8, 4, experts) == 8, tokens
+        for tokens in (257, 320, 384, 512, 1024, 2048, 4096, 8192):
+            assert select_xnuma_chunks(tokens, 8, 4, experts) == 0, tokens
+    assert select_xnuma_chunks(4096, 16, 12, 24) == 4
 
 
 def test_p2p_split_early_forwarder_only_with_prefill_tail_reclaim(

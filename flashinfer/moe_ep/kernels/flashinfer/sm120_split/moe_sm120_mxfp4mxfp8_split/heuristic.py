@@ -274,6 +274,21 @@ def select_xnuma_pack(tokens_per_rank: int, expert_parallel_size: int) -> bool:
 # chunk of each cross row it reads. Per EP size: (minimum tokens per rank,
 # chunk count); EP sizes not listed keep the span / packed dispatch.
 XNUMA_CHUNKS = {8: (128, 8), 16: (16, 4)}
+# Largest tokens per rank that still defaults to the chunked dispatch (EP
+# sizes not listed: no bound). The chunked dispatch sends each cross owner
+# only its routed rows, so a source splits its NIC rate over the owners it
+# routes to; the span dispatch puts the same span to every cross owner, so a
+# receiving NIC never gets more than one line rate. With skewed routes (an
+# owner taking more than 1/n_cross of every source's rows: power-law hot
+# experts, or owners without routes) the hot owners' NICs are oversubscribed,
+# the RoCE switch ECN-marks them and DCQCN cuts the senders' QP rates, which
+# recover slowly: at EP8 (2 x 4 RTX Pro 5000, one 400G RoCE NIC per GPU)
+# from 512 tokens per rank single calls stalled for 10-100 ms (DSv4.1 top-6
+# with two owners without routes; GLM-5.3 / DSv4.1 power-law T2048 / T4096),
+# with ~3M ECN-marked packets per run against 10^4..10^5 for the span
+# dispatch. Up to 384 tokens per rank no chunked call stalled; 128 and 256
+# gain 2-6 % from the chunks, 384 and above gain nothing or lose.
+XNUMA_CHUNKS_MAX_TOKENS = {8: 256}
 
 
 def select_xnuma_chunks(tokens_per_rank: int, expert_parallel_size: int, n_cross: int,
@@ -283,6 +298,9 @@ def select_xnuma_chunks(tokens_per_rank: int, expert_parallel_size: int, n_cross
 
     entry = XNUMA_CHUNKS.get(int(expert_parallel_size))
     if entry is None or int(tokens_per_rank) < entry[0]:
+        return 0
+    upper = XNUMA_CHUNKS_MAX_TOKENS.get(int(expert_parallel_size))
+    if upper is not None and int(tokens_per_rank) > upper:
         return 0
     return min(entry[1], max_chunks(n_cross, experts_per_rank))
 

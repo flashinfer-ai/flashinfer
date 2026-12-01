@@ -169,7 +169,9 @@ def select_xnuma_options(
 
     * ``chunks``: chunked dispatch (records first with their own commit, then
       the routed rows in expert-ordered chunks); vendored default
-      ``heuristic.select_xnuma_chunks`` (EP8 from 128 tokens per rank),
+      ``heuristic.select_xnuma_chunks`` (EP8 128..256 tokens per rank;
+      larger buckets keep the span dispatch, see
+      ``heuristic.XNUMA_CHUNKS_MAX_TOKENS``),
       ``MEGAMOE_XNUMA_CHUNKS=N`` overrides (0 = off). Needs the token-strided
       K1 pull and ``hidden % 1024 == 0``; otherwise the span dispatch is kept.
     * ``owner_combine``: forwarder-side owner combine (one BF16 partial per

@@ -82,7 +82,8 @@ Transport (`p2p_split`):
   barrier no longer waits for activation rows; those follow in
   expert-ordered chunks with one commit each, which the token-strided K1 pull
   waits for per (source, chunk). EP8 DSv4.1 T256/T512/T2048 -6..-7 %, GLM-5.3
-  T128 -3.6 / -1.3 % (balanced / power-law).
+  T128 -3.6 / -1.3 % (balanced / power-law). FlashInfer keeps the span
+  dispatch above 256 tokens per rank at EP8 (see FlashInfer adaptations).
 - Forwarder-side owner combine (`XnumaLayout.ocomb`,
   `heuristic.select_xnuma_owner_combine`: only at the gated 110-SM decode
   anchors, EP8 DSv4.1 T32..90 and GLM-5.3 T91..128): the forwarder sums a
@@ -307,6 +308,29 @@ These are preserved when applying upstream kernel changes:
   32/64-row groups of hot (multi-block) experts were wrong in some calls
   (power-law routing; EP4 T384/T512). Unchanged when the K2 tile is at least
   the ready tile.
+- `heuristic.py`: `XNUMA_CHUNKS_MAX_TOKENS = {8: 256}` bounds the default
+  chunked `p2p_split` dispatch (`select_xnuma_chunks`) to 128..256 tokens per
+  rank at EP8; larger buckets keep the span dispatch (EP16 unchanged). The
+  chunked dispatch puts each cross-NUMA owner only its routed rows, so a
+  source splits its NIC rate over the owners it routes to, while the span
+  dispatch puts the same span to every cross owner and never offers a
+  receiving NIC more than one line rate. With skewed routes the hot owners'
+  NICs are oversubscribed (DSv4.1 top-6 at EP8 with the benchmark's balanced
+  routes: owners 6/7 get no routes, so ranks 0-3 offer 2 x a line rate to
+  ranks 4/5); on the RoCE fabric of the 2 x 4 RTX Pro 5000 host the switch
+  ECN-marked ~3M packets per run (span: 10^4..10^5) and the DCQCN rate cuts
+  (min rate 1 Mb/s, slow additive recovery) stalled K1's cross-NUMA chunk /
+  record waits for 10-100 ms in single calls. FlashInfer EP8, 20 rounds,
+  cold L2, median (max) us, chunked -> span: DSv4.1 balanced T1024 4863
+  (74174) -> 3839 (3888), T4096 30146 (108197) -> 17329 (17391); GLM-5.3
+  power-law T2048 27374 (98057) -> 10829 (10884), T4096 26470 (104854) ->
+  21357 (21409); random routes pay +1.5..4 % from 512 tokens per rank
+  (DSv4.1 T4096 13260 -> 13814). The standalone runner reproduces it at
+  7ecf9b9f with these routes (DSv4.1 EP8 100 iterations: T512 max 31 ms at
+  a 2.0 ms p50, T4096 p90 32 ms / max 99 ms at a 19.6 ms p50; span T512 max
+  within 3 % of the p50). Up to 384 tokens per rank no chunked call
+  stalled (40 rounds, balanced and power-law, both models); 384 gains
+  nothing from chunks (-1..+4 %), 128/256 keep their -2..-6 %.
 - Vendored import paths (`src/token_comm.py` imports
   `moe_sm120_mxfp4mxfp8_split.moe_utils`) and release-prepared comments.
 - `runtime/green_context.py` injects the native Green Context graph as a
