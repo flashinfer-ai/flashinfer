@@ -212,7 +212,7 @@ def test_every_placement_traces_to_the_canonical_trees(N):
     """The engine coupling: every member of the configuration space (single-CTA, cluster and staged) executes the
     canonical maximum and sum trees in every unit (``canon.verify`` on the symbolic terms)."""
     sp = S.LSESpec(N)
-    cfgs = C.all_valid_configs(N, 2)
+    cfgs = C.lse_valid_configs(N, 2)
     assert cfgs
     for cfg in cfgs:
         pl = cfg.placement(N)
@@ -225,7 +225,7 @@ def test_dispatcher_picks_are_members_of_the_space():
     both element widths and the SM counts of the SM100 / SM103 / SM107 parts, is a member of the enumerated space."""
     for N in (64, 1000, 4097, 32000, 152064, 65537, 262145):
         for eb in (2, 4):
-            space = set(C.all_valid_configs(N, eb))
+            space = set(C.lse_valid_configs(N, eb))
             for M in (1, 4, 37, 256, 4096):
                 for sm in SM_COUNTS:
                     for row_output in (True, False):
@@ -233,46 +233,279 @@ def test_dispatcher_picks_are_members_of_the_space():
                         assert cfg in space, (N, eb, M, sm, row_output, cfg.describe())
 
 
-def test_b200_rule_picks_are_the_sweeps_and_constant_in_the_rows():
-    """The B200-class throughput rule: the picks the B200 whole-space sweep chose at the trainer shapes, the same at every row
-    count from the SM count up (a deployment compiles one kernel per (vocabulary, dtype, member) in the regime), and the
-    Rubin-class picks untouched."""
-    expect = {  # (N, elem_bytes, row_output) -> the pick on a 148-SM part at M >= 148
-        (151936, 4, True): "T512_R1_V4_RR",
-        (151936, 4, False): "T512_R1_V2_RR",
-        (151936, 2, True): "T512_R1_V8_RR",
-        (151936, 2, False): "T512_R1_V4_RR",
-        (128256, 4, True): "T128_R1_V4_C8",
-        (128256, 4, False): "T128_R1_V4_C8",
-        (128256, 2, True): "T512_R1_V4_RR",
-        (128256, 2, False): "T256_R1_V4_RR",
-        (65536, 4, True): "T128_R1_V4_C4",
-        (65536, 2, True): "T512_R1_V8_RR",
-        (65536, 2, False): "T256_R1_V4_RR",
-        (262144, 4, True): "T512_R1_V4_RR",
-        (262144, 2, True): "T128_R1_V8_C8",
-        (151643, 4, True): "T1024_R1_V1_RR",
-        (151643, 2, False): "T1024_R1_V1_RR",
-        (49155, 4, True): "T512_R1_V1_RR",
-        (49155, 2, False): "T512_R1_V1_RR",
+def test_long_row_rule_picks_are_the_sweeps_and_constant_in_the_rows():
+    """The throughput rule of the long rows: a re-reading cluster of 128-thread CTAs with about 64 KB of the tree per CTA (64
+    blocks of fp32, 128 of a 16-bit dtype or of a narrow-vector member), at most 8 CTAs on the B200 class and 16 on the Rubin
+    class (16 for the B200 class's fp32 rows from 2048 blocks); one 256-thread re-reading CTA where that cluster would have
+    one or two CTAs. The same pick at every row count from the SM count up (a deployment compiles one kernel per
+    (vocabulary, dtype, member)) and for both output kinds -- except: the B200 class's two-pass members of fp32 rows from
+    1024 blocks take the narrow-vector member of the same cluster (its wave of rows fits L2); and the two-pass members of
+    aligned rows under 1024 blocks keep the earlier rules' pick (a read-once register cluster exists there and leads up to
+    ~1000-4000 rows). The B200 class's single-CTA pick of 16-bit rows (256 blocks) takes 8-byte vectors."""
+    b200 = {  # (N, elem_bytes) -> the pick on a 148 / 152-SM part at M >= SMs
+        (151936, 4): "T128_R1_V4_RR_C8",
+        (151936, 2): "T128_R1_V8_RR_C8",
+        (128256, 4): "T128_R1_V4_RR_C8",
+        (128256, 2): "T128_R1_V8_RR_C4",
+        (65536, 4): "T128_R1_V4_RR_C4",
+        (65536, 2): "T256_R1_V4_RR",
+        (262144, 4): "T128_R1_V4_RR_C8",
+        (262144, 2): "T128_R1_V8_RR_C8",
+        (151643, 4): "T128_R1_V1_RR_C8",
+        (151643, 2): "T128_R1_V1_RR_C8",
+        (49155, 4): "T256_R1_V1_RR",
+        (49155, 2): "T256_R1_V1_RR",
     }
-    for (N, eb, ro), want in expect.items():
-        for M in (152, 256, 1024, 4096, 16384):
-            for sm in (148, 152):
-                assert C.default_config(N, M, eb, sm, ro).describe() == want, (
+    rubin = dict(b200)
+    rubin.update(
+        {
+            (151936, 4): "T128_R1_V4_RR_C16",
+            (262144, 4): "T128_R1_V4_RR_C16",
+            (
+                65536,
+                4,
+            ): "T256_R1_V4_C2",  # aligned rows of 256 blocks: the earlier picks
+            (65536, 2): "T256_R1_V8",
+        }
+    )
+    b200_scalar = {  # the two-pass members' exceptions
+        (151936, 4): "T128_R1_V1_RR_C8",  # the narrow-vector member (L2 occupancy)
+        (262144, 4): "T128_R1_V1_RR_C8",
+        (128256, 4): "T128_R1_V4_C8",  # the read-once register clusters
+        (65536, 4): "T128_R1_V4_C4",
+        (128256, 2): "T128_R1_V8_C4",
+    }
+    rubin_scalar = {
+        (128256, 4): "T128_R1_V4_C8",
+        (65536, 4): "T128_R1_V4_C4",
+        (128256, 2): "T128_R1_V8_C4",
+        (65536, 2): "T128_R1_V8_C2",
+    }
+    for sms, expect, scalar in (
+        ((148, 152), b200, b200_scalar),
+        ((204, 212, 224), rubin, rubin_scalar),
+    ):
+        for (N, eb), want in expect.items():
+            assert C.padded_blocks(N) >= C.TP_LONG_KP_MIN
+            for sm in sms:
+                for M in (sm, 256, 1024, 4096, 16384):
+                    for ro in (True, False):
+                        if sm <= M:
+                            w = want if ro else scalar.get((N, eb), want)
+                            assert C.default_config(N, M, eb, sm, ro).describe() == w, (
+                                N,
+                                eb,
+                                ro,
+                                M,
+                                sm,
+                            )
+    assert (
+        C.TP_LONG_SCALAR_NARROW_KP == C.TP_LONG_SCALAR_KP_MIN == 1024
+        and C.TP_LONG_KP_MIN_RUBIN == 512
+    )
+    # the two-pass picks under 1024 blocks are the pre-campaign dispatcher's on both part classes
+    for sm in (148, 204):
+        for (N, eb), want in rubin_scalar.items():
+            if (
+                (N, eb) != (65536, 2) or sm == 204
+            ):  # (the B200 rule of the shorter rows: T256_R1_V4_RR at 65536 x 16-bit)
+                assert C.default_config(N, 4096, eb, sm, False).describe() == want, (
                     N,
                     eb,
-                    ro,
-                    M,
                     sm,
                 )
+    assert C.padded_blocks(128256) == 512 and C.padded_blocks(65536) == 256
+    assert C.padded_blocks(151936) == C.padded_blocks(262144) == 1024
+    # the B200 class's fp32 rows from 2048 blocks: 16 CTAs (128 KB per CTA again); its 16-bit rows keep 8
+    for sm in (148, 152):
+        for N in (262208, 524288):
+            assert C.padded_blocks(N) == 2048
+            assert (
+                C.default_config(N, 4096, 4, sm, True).describe() == "T128_R1_V4_RR_C16"
+            )
+            assert (
+                C.default_config(N, 4096, 4, sm, False).describe()
+                == "T128_R1_V1_RR_C16"
+            )
+            assert (
+                C.default_config(N, 4096, 2, sm, True).describe() == "T128_R1_V8_RR_C8"
+            )
+        assert (
+            C.default_config(262209, 4096, 4, sm, True).describe()
+            == "T128_R1_V1_RR_C16"
+        )
+    assert (
+        C.default_config(262208, 4096, 4, 204, False).describe() == "T128_R1_V4_RR_C16"
+    )
     assert 152 < C.B200_FAMILY_SM_MAX <= 204
-    assert C.default_config(151936, 4096, 4, 204, True).describe() == "T1024_R1_V4_RR"
-    assert C.default_config(128256, 4096, 4, 204, True).describe() == "T256_R1_V4_C4"
-    assert C.default_config(151936, 4096, 2, 212, False).describe() == "T512_R1_V4_RR"
+    # rows under TP_LONG_KP_MIN blocks and the latency regime keep the earlier rules: no re-reading cluster is picked there
+    for sm in (148, 212):
+        for N in (4096, 8192, 32000, 32768):
+            for eb in (2, 4):
+                for M in (1, 8, 64, 147, sm, 4096):
+                    c = C.default_config(N, M, eb, sm, True)
+                    assert not (c.stage == "reread" and c.cluster > 1), (
+                        N,
+                        eb,
+                        M,
+                        sm,
+                        c.describe(),
+                    )
+        for N in (128256, 151936, 151643):
+            for M in (1, 8, 64, 147):
+                c = C.default_config(N, M, 4, sm, True)
+                assert not (c.stage == "reread" and c.cluster > 1), (
+                    N,
+                    M,
+                    sm,
+                    c.describe(),
+                )
     assert C.default_config(151936, 64, 4, 148, True) == C.default_config(
         151936, 64, 4, 204, True
     )
+
+
+@pytest.mark.parametrize("N", [4096, 4097, 19008])
+def test_group_form_is_the_member_tree(N):
+    """The re-reading members' group form: the member's placement with the thread's block factor split into (G, kpw / G) is
+    a placement of the same trees, and the kernel's slicing of it -- one group's leaves through ``_grp_reduce``, the groups'
+    partials through ``_grp_combine`` -- is the plan's own register-level result of every thread, node for node (a dead
+    group's partial is absent here; the kernel publishes the combine's identity for it)."""
+    pytest.importorskip("cutlass")
+    from flashinfer.batch_invariant.sampling.kernel import _grp_combine, _grp_reduce
+
+    sp = S.LSESpec(N, temperature=True)
+    rm, rs = sp.max_reduction(0), sp.sum_reduction(0)
+    refs = {id(rm): rm.canonical(sp.alg), id(rs): rs.canonical(sp.alg)}
+    seen = set()
+    for eb in (2, 4):
+        for cfg in C.lse_valid_configs(N, eb):
+            for row_output in (True, False):
+                G = C.group_blocks(cfg, N, eb, row_output)
+                key = (
+                    cfg.threads_per_row,
+                    cfg.cluster,
+                    G,
+                )  # the grouped placement depends on nothing else
+                if not G or key in seen:
+                    continue
+                seen.add(key)
+                n = cfg.blocks_per_warp(N) // G
+                plg = C.grouped_placement(cfg, N, G)
+                for red in (rm, rs):
+                    p = canon.plan(red, plg)
+                    assert canon.verify(p, sp.alg) is refs[id(red)], (cfg.describe(), G)
+                    n_reg = sum(1 for st in p.steps if st.level == "reg")
+                    assert n_reg == 3 and all(st.level == "reg" for st in p.steps[:3])
+                    for c in range(p.units["cta"]):
+                        for w in range(p.units["warp"]):
+                            for lane in (0, 31):
+                                coords = {"cta": c, "warp": w, "lane": lane, "grid": 0}
+                                st, start = canon.init_state(
+                                    p,
+                                    sp.alg,
+                                    lambda k_, red=red, p=p, coords=coords: red.leaf(
+                                        sp.alg, p.leaf_index(coords, k_)
+                                    ),
+                                )
+                                for i in range(start, n_reg):
+                                    st = canon.apply_step(
+                                        p, p.steps[i], st, None, sp.alg
+                                    )
+                                parts = [
+                                    _grp_reduce(
+                                        p,
+                                        sp.alg,
+                                        lambda k_, g=g, red=red, p=p, coords=coords: (
+                                            red.leaf(
+                                                sp.alg,
+                                                p.leaf_index(coords, (k_[0], k_[1], g)),
+                                            )
+                                        ),
+                                        G,
+                                    )
+                                    for g in range(n)
+                                ]
+                                assert (
+                                    _grp_combine(p, sp.alg, parts, n) is st[p.final_key]
+                                ), (cfg.describe(), G, c, w, lane)
+    assert seen
+
+
+def test_group_blocks_live_ctas_and_mixed_width_pieces():
+    """The group size is a function of the member (and the element size / pass count), at most half the thread's share; a
+    cluster's live CTAs are those that own a block inside N -- more than half the cluster, every dropped CTA owns padding
+    only; the mixed-width pieces tile the thread's run with aligned powers of two, as few as the alignment class allows."""
+    for N in (4096, 4097, 19008, 32000, 49155, 128256, 151643, 151936, 262144):
+        for eb in (2, 4):
+            for cfg in C.lse_valid_configs(N, eb):
+                kpw = cfg.blocks_per_warp(N)
+                for row_output in (True, False):
+                    G = C.group_blocks(cfg, N, eb, row_output)
+                    assert G == 0 or (
+                        cfg.stage == "reread"
+                        and kpw % G == 0
+                        and kpw // G >= 2
+                        and G & (G - 1) == 0
+                    ), (
+                        cfg.describe(),
+                        G,
+                    )
+                    assert (G != 0) == (cfg.stage == "reread" and kpw >= 2), (
+                        cfg.describe()
+                    )
+                if cfg.cluster > 1:
+                    live = cfg.live_ctas(N)
+                    assert cfg.cluster // 2 < live <= cfg.cluster, (
+                        cfg.describe(),
+                        N,
+                        live,
+                    )
+                    assert all(
+                        min(cfg.owned_blocks(N, 0, c)) >= C.num_blocks(N)
+                        for c in range(live, cfg.cluster)
+                    )
+                    assert min(cfg.owned_blocks(N, 0, live - 1)) < C.num_blocks(N)
+        if (
+            N >= 19008
+        ):  # the re-reading cluster members are in the space of every long row
+            assert any(
+                c.stage == "reread" and c.cluster in C.CLUSTERS
+                for c in C.lse_valid_configs(N, 4)
+            ), N
+    # the two-pass cluster members take 16 loads per group (8 blocks of 4-element vectors, 16 of 8-element ones), the
+    # narrow-vector members 8 blocks; the re-reading cluster members also exist at vector width 1 (within the bound on a
+    # thread's loads per pass)
+    assert C.group_blocks(C.LSEConfig(128, 1, 8, "reread", 8), 151936, 2, False) == 16
+    assert C.group_blocks(C.LSEConfig(128, 1, 4, "reread", 8), 151936, 4, False) == 8
+    assert C.group_blocks(C.LSEConfig(128, 1, 1, "reread", 8), 151936, 4, False) == 8
+    for N, eb in ((151936, 4), (151936, 2), (128256, 4)):
+        rrc = [
+            c
+            for c in C.lse_valid_configs(N, eb)
+            if c.stage == "reread" and c.cluster > 1
+        ]
+        narrow = {(c.threads_per_row, c.cluster) for c in rrc if c.vec_elems == 1}
+        assert narrow and narrow <= {
+            (c.threads_per_row, c.cluster) for c in rrc if c.vec_elems > 1
+        }, (N, eb)
+        assert (128, 8) in narrow, (N, eb)
+    assert C.LSEConfig(128, 1, 4, "reread", 4) not in C.lse_valid_configs(
+        128256, 2
+    )  # no half-vector re-reading clusters
+    assert C.LSEConfig(128, 1, 2, "reread", 8) not in C.lse_valid_configs(128256, 4)
+    assert C.MIX_MAX == C.GROUP_NARROW_VEC == 4
+    for a in range(C.MIX_MAX):
+        ps = C.mix_pieces(a)
+        assert [o for o, _ in ps] == [
+            sum(n for _, n in ps[:i]) for i in range(len(ps))
+        ] and sum(n for _, n in ps) == C.V
+        for o, n in ps:
+            assert n in (1, 2, 4) and (a + o) % n == 0
+            assert (
+                n == C.MIX_MAX or (a + o) % (2 * n) or o + 2 * n > C.V
+            )  # no larger aligned piece fits there
+    assert [len(C.mix_pieces(a)) for a in range(4)] == [2, 4, 3, 4]
 
 
 def test_unsupported_inputs_raise_before_any_kernel():
@@ -331,9 +564,9 @@ def test_symbolic_oracle(dtype, N):
 
 
 def _config_sample(N, dtype):
-    """Single-CTA (register and re-read), cluster and staged members: the whole space for bf16 at one vocabulary,
-    one member of each kind elsewhere."""
-    cfgs = C.all_valid_configs(N, dtype.itemsize)
+    """Single-CTA (register and re-read), cluster (register and re-read) and staged members: the whole space for bf16 at
+    one vocabulary, one member of each kind elsewhere."""
+    cfgs = C.lse_valid_configs(N, dtype.itemsize)
     if dtype == torch.bfloat16 and N == 1000:
         return cfgs
     out = []
@@ -341,6 +574,7 @@ def _config_sample(N, dtype):
         ("regs", 1),
         ("reread", 1),
         ("regs", 4),
+        ("reread", 4),
         ("smem", 1),
         ("smem", 4),
     ):
@@ -366,6 +600,74 @@ def test_configuration_agreement(dtype, N):
         got = run_all(x, temps, ids, config=cfg)
         for k in ref:
             assert same(got[k], ref[k]), f"{k}: config {cfg.describe()} differs (N={N})"
+
+
+#: The re-reading members' forms: an aligned vocabulary, an odd one in the upper half of its bucket (rows of all four
+#: alignment classes; dead groups and, in the clusters, CTAs that are not launched) and one with N = 2 mod 4 (two classes).
+GROUP_NS = [32000, 19011, 19010]
+
+
+def _reread_members(N, dtype):
+    """A register-kept single-CTA member (the reference) and every re-reading member at one row per CTA -- single-CTA and
+    cluster -- plus the 128-thread ones at two rows per CTA (tail rows)."""
+    cfgs = C.lse_valid_configs(N, dtype.itemsize)
+    ref = next(c for c in cfgs if c.stage == "regs" and c.cluster == 1)
+    rr = [
+        c
+        for c in cfgs
+        if c.stage == "reread"
+        and (c.rows_per_cta == 1 or (c.rows_per_cta == 2 and c.threads_per_row == 128))
+    ]
+    return ref, rr
+
+
+@needs_device
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["f32", "bf16"])
+@pytest.mark.parametrize("N", GROUP_NS)
+def test_group_and_mixed_width_forms(dtype, N):
+    """The re-reading members' group form -- full groups unpredicated, the boundary group predicated, dead groups skipped;
+    the narrow-vector members' aligned pieces by the row's alignment class; the clusters' live CTAs -- against a
+    register-kept member and the exact model: every output, bit for bit. Thirteen rows: every class occurs, and the two-row
+    CTAs end in a tail row. Then views whose rows start at other addresses (the classes shift; the input and output rows
+    differ in class, the one-element form of pass 3)."""
+    ref, rr = _reread_members(N, dtype)
+    assert rr and any(c.cluster > 1 for c in rr) and any(c.cluster == 1 for c in rr)
+    M = 13
+    x = logits(M, N, dtype, seed=3)
+    ids = ids_for(x)
+    temps = torch.rand(M, device="cuda") * 1.5 + 0.25
+
+    def outs(c, xx):
+        o = [
+            softmax_batch_invariant(xx, temps, config=c),
+            log_softmax_batch_invariant(xx, temps, config=c),
+        ]
+        o += list(log_probs_batch_invariant(xx, ids, temps, return_lse=True, config=c))
+        if dtype != torch.float32:
+            o.append(log_softmax_batch_invariant(xx, temps, out_dtype=dtype, config=c))
+        return o
+
+    want = outs(ref, x)
+    model = R.lse_reference(x, temps, ids)
+    assert (
+        same(want[0], model["probs"])
+        and same(want[1], model["logprobs"])
+        and same(want[2], model["logp"])
+    )
+    for c in rr:
+        got = outs(c, x)
+        assert all(same(a, b) for a, b in zip(got, want, strict=True)), (
+            f"{c.describe()} differs from {ref.describe()} (N={N}, {dtype})"
+        )
+    for off in (1, 2, 3):
+        base = torch.full((M, N + 8), float("nan"), dtype=dtype, device="cuda")
+        base[:, off : off + N] = x
+        xv = base[:, off : off + N]
+        for c in rr[off::4]:
+            got = outs(c, xv)
+            assert all(same(a, b) for a, b in zip(got, want, strict=True)), (
+                f"{c.describe()} differs on a view at column offset {off} (N={N}, {dtype})"
+            )
 
 
 @needs_device
@@ -901,7 +1203,7 @@ def test_space_members_are_bounded_in_loads_per_thread():
     and the dispatcher still returns a member for both regimes, both output kinds and every SM count."""
     for N in (4097, 65537, 131073, 152065, 262145, 524289, 1048577):
         for eb in (2, 4):
-            space = C.all_valid_configs(N, eb)
+            space = C.lse_valid_configs(N, eb)
             assert space, (N, eb)
             for cfg in space:
                 assert (
@@ -947,7 +1249,7 @@ def test_configuration_agreement_large_odd_vocabulary():
     ids = ids_for(x)
     got = run_all(x, ids=ids)
     check_ref(got, x, ids=ids)
-    space = C.all_valid_configs(N, 2)
+    space = C.lse_valid_configs(N, 2)
     heaviest = max(
         (c for c in space if c.stage == "reread"),
         key=lambda c: c.elems_per_thread(N) // c.vec_elems,
@@ -1070,7 +1372,7 @@ def test_every_vocabulary_up_to_the_covered_size_has_a_member():
     )
     for N in (n for n in ns if n <= C.VOCAB_COVERED):
         for eb in (2, 4):
-            space = C.all_valid_configs(N, eb)
+            space = C.lse_valid_configs(N, eb)
             assert space, (N, eb)
             assert C.default_config(N, 64, eb, 148, True) in set(space), (N, eb)
     with pytest.raises(ValueError, match="no configuration"):
