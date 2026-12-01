@@ -562,8 +562,8 @@ _TRTLLM_ROUTED_ARCHS = (100, 103, 107)
 # compiles for major 12 as well, but those cubins fail at runtime on SM120/121.
 _TRTLLM_ROUTED_FP8_ARCHS = (100, 103, 107)
 
-# Prims-TS (CUTLASS primitives + task scheduling) GEMMs are SM100/SM103 only.
-_PRIMS_TS_ARCHS = (100, 103)
+# Prims-TS also requires an installed DSL that natively targets the device.
+_PRIMS_TS_ARCHS = (100, 103, 107)
 
 # Dense BF16 follows the architecture dispatch already exposed by the flat
 # CUTLASS API.
@@ -1211,7 +1211,7 @@ def _block_major_k_fp4_weights(view: dict, *, block_bytes: int) -> dict:
 
 @dataclass(frozen=True)
 class PrimsTsConfig:
-    """Explicit Prims-TS backend for SM100 and SM103.
+    """Explicit Prims-TS backend for SM100/SM103, plus NVFP4×NVFP4 on SM107.
 
     Opt-in only: this config is never part of the default backend list.
     NVFP4×NVFP4, MXFP4×MXFP8, and MXFP4×BF16 reuse
@@ -1224,8 +1224,17 @@ class PrimsTsConfig:
     shuffles the weight payloads (epilogue tile 64); do not register that
     dictionary under ``"trtllm_fp8_block"``.
 
-    The GEMM middle stage is Prims-TS; routing and finalize stay on the
-    TRT-LLM Gen path.
+    GEMMs use Prims-TS and routing uses TRT-LLM Gen. Rubin NVFP4 swap-AB
+    tactics use token tiles of 8, 16, 32, 64, 128, or 256 rows and follow
+    the caller's PDL setting. Rubin non-swap-AB tactics use 512 or 1024 rows,
+    disable PDL, and can fuse finalize into FC2 using BF16 atomic reductions. Set
+    ``MoEFinalizeConfig(use_fused_finalize=False)`` for the separate FP32
+    finalizer; deterministic PyTorch execution and unsupported tactics also
+    use the separate path. Pass ``nvfp4_weight_layout`` to :meth:`prepare_weights`
+    to choose how to pack NVFP4 weights. On SM100, SM103, and SM107, the
+    runner infers ``MajorK`` from 3D weights and ``BlockMajorK`` from 4D
+    weights. Both layouts share one shuffled weight set across decode and
+    prefill tactics.
     """
 
     @classmethod
@@ -1246,16 +1255,30 @@ class PrimsTsConfig:
         permute_cache=None,
         hidden_states_scale_global=None,
         intermediate_scale_global=None,
+        nvfp4_weight_layout: Literal["MajorK", "BlockMajorK"] = "MajorK",
     ):
         """Build the Prims-TS weight view for one supported quant pair.
 
         Register the returned dictionary with
         ``MoEWeightPack.prepare_for("prims_ts", view)``. Except for
-        DeepSeekFp8 and MXFP4×MXFP8, the same dictionary may also be
-        registered for the matching TRT-LLM backend key. The Prims-TS backend
-        also accepts the MajorK TRT-LLM MXFP4×MXFP8 view.
+        DeepSeekFp8, MXFP4×MXFP8 and BlockMajorK NVFP4, the same dictionary
+        may also be registered for the matching TRT-LLM backend key. The
+        Prims-TS backend also accepts the MajorK TRT-LLM MXFP4×MXFP8 view.
+        NVFP4 defaults to 3D ``MajorK`` weights. Choosing ``BlockMajorK``
+        requires hidden and intermediate sizes divisible by 256. The packer
+        stores the shuffled payload as ``[E, K/256, N, 128]`` packed bytes
+        and keeps the existing scale layout.
         """
         pair = quant.pair
+        if nvfp4_weight_layout not in ("MajorK", "BlockMajorK"):
+            raise ValueError("nvfp4_weight_layout must be MajorK or BlockMajorK.")
+        if nvfp4_weight_layout == "BlockMajorK":
+            if pair != (QuantFormat.NVFP4, QuantFormat.NVFP4):
+                raise ValueError("nvfp4_weight_layout applies only to NVFP4×NVFP4.")
+            if hidden_size % 256 or intermediate_size % 256:
+                raise ValueError(
+                    "BlockMajorK NVFP4 requires dimensions divisible by 256."
+                )
         if pair == (QuantFormat.MXFP4, QuantFormat.MXFP8):
             view = TrtllmFp4Config.prepare_weights(
                 w1_bf16,
@@ -1273,7 +1296,7 @@ class PrimsTsConfig:
             (QuantFormat.NVFP4, QuantFormat.NVFP4),
             (QuantFormat.MXFP4, QuantFormat.BF16),
         ):
-            return TrtllmFp4Config.prepare_weights(
+            view = TrtllmFp4Config.prepare_weights(
                 w1_bf16,
                 w2_bf16,
                 quant=quant,
@@ -1284,6 +1307,9 @@ class PrimsTsConfig:
                 device=device,
                 permute_cache=permute_cache,
             )
+            if nvfp4_weight_layout == "BlockMajorK":
+                return _block_major_k_fp4_weights(view, block_bytes=128)
+            return view
         if pair == (QuantFormat.BF16, QuantFormat.BF16):
             return TrtllmBf16Config.prepare_weights(
                 w1_bf16,
@@ -2742,6 +2768,80 @@ class CuteDslConfig:
 
 
 @dataclass(frozen=True)
+class FireflyNvfp4Config:
+    """Firefly: NVFP4×NVFP4 routed MoE on SM100 / SM103 in CuTe DSL
+    (experimental backend :mod:`flashinfer.experimental.firefly`).
+
+    Pre-routed packs only (``PackedPrecomputed`` or ``UnpackedPrecomputed``;
+    ids outside this rank's experts, negative ids included, are skipped):
+    ``uint8 [M, H/2]`` values and linear ``float8_e4m3fn [M, H/16]`` block
+    scales, with ``float32 [M]`` per-token scales under
+    ``QuantConfig(per_token_scale=True)``, or a unit global scale under
+    ``per_token_scale=False`` / ``None`` (per-tensor: fold a calibrated
+    activation scale into the view's ``w1_gs``, as into other backends'
+    ``w1_alpha``); BF16 output, ``do_finalize=True`` (fused or not). Activations:
+    SwiGLU (alpha, beta, limit), SwiGLUStep, GeGLU, GeGLUTanh, SiTU without
+    ``clamp_limit``, ReLU2. Expert parallelism; no NVFP4 4over6 recipe.
+    Shapes: H % 256 == 0, I % 128 == 0, 1 <= top_k <= min(E, 32), E <= 1024.
+    Each token's ``topk_ids`` must name distinct experts, as a top-k selection
+    does (not checked: repeated ids cause no out-of-bounds access, but their
+    result is unspecified).
+    The GEMM2 input is quantized with block scales only (no per-token scale),
+    except on the per-token direct path, where it also gets one: M <= 4 with a
+    gated activation, I = 512 or 768 and H >= 512.
+
+    The weight view differs from ``cute_dsl``'s: build it with
+    :meth:`prepare_weights` and register it under ``"firefly_nvfp4"``. Never
+    part of the default backend list; opting in is listing
+    ``FireflyNvfp4Config()`` among the candidates (warns once as an
+    experimental backend).
+    """
+
+    @classmethod
+    def supported(cls, arch: int) -> bool:
+        # datacenter Blackwell with tcgen05 (firefly.moe.SUPPORTED_ARCHS)
+        return arch in (100, 103)
+
+    @staticmethod
+    def prepare_weights(
+        w1_bf16,
+        w2_bf16,
+        *,
+        quant: QuantConfig = _NVFP4_NVFP4,
+        num_local_experts: int,
+        hidden_size: int,
+        intermediate_size: int,
+        activation: Optional[ActivationConfig] = None,
+        device=None,
+        nvfp4_4over6: Optional[NVFP44Over6Config] = None,
+    ):
+        """Build the ``firefly_nvfp4`` weight view from canonical BF16 weights.
+
+        ``w1_bf16`` is ``[E, 2I, H]`` with the rows [up, gate] for a gated
+        activation (``[E, I, H]`` for ReLU2), ``w2_bf16`` ``[E, H, I]``; the
+        same arguments as :meth:`CuteDslConfig.prepare_weights` (``nvfp4_4over6``
+        must resolve to ``None``). One global scale per expert from its amax.
+        Register the result with ``MoEWeightPack.prepare_for("firefly_nvfp4", ...)``.
+        """
+        from ..experimental.firefly.weights import prepare_view
+
+        return prepare_view(
+            w1_bf16,
+            w2_bf16,
+            quant=quant,
+            num_local_experts=num_local_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            activation=activation,
+            device=device,
+            nvfp4_4over6=nvfp4_4over6,
+        )
+
+    def __repr__(self) -> str:
+        return "FireflyNvfp4Config()"
+
+
+@dataclass(frozen=True)
 class SM12xFp8Config:
     """SM120/SM121 CuTe-DSL DeepSeek FP8 backend."""
 
@@ -3933,6 +4033,7 @@ BackendConfigType = Union[
     CutlassW4A8Config,
     CutlassHummingConfig,
     CuteDslConfig,
+    FireflyNvfp4Config,
     SM12xFp8Config,
     SM12xMxfp8Mxfp4Config,
     SM12xNvfp4Bf16Config,
@@ -3983,6 +4084,7 @@ ALL_BACKEND_CONFIGS = (
     CutlassW4A8Config,
     CutlassHummingConfig,
     CuteDslConfig,
+    FireflyNvfp4Config,
     SM12xFp8Config,
     SM12xMxfp8Mxfp4Config,
     SM12xNvfp4Bf16Config,

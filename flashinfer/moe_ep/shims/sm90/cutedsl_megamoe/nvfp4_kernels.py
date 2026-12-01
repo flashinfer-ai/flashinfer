@@ -28,6 +28,7 @@ from cutlass._mlir.dialects import llvm
 import cutlass.utils.hopper_helpers as sm90_utils
 
 from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.kernel_mxfp4_fp8_glu_fc12_swapab import (
+    FC2_ROW_K256_TILE,
     Sm90SwapABSwigluMxfp4Fp8Fc12Kernel,
 )
 from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_nvfp4_swapab.fc1_fc2_fuse_sched import (
@@ -341,6 +342,20 @@ class Sm90SwapABSwigluNvfp4Fp8Fc12Kernel(Sm90SwapABSwigluMxfp4Fp8Fc12Kernel):
         num_ab_stage = self.nvfp4_smem_budget["num_ab_stage"]
         return 1, num_ab_stage, num_sched_stages
 
+    # FC2 row store (the MXFP4 kernel's epilogue and FC1 store stage)
+
+    def fc2_row_store_blocker(self):
+        """The MXFP4 allow-list; the K256 tile only with the default FC1
+        schedule (no conversion overlap, lockstep scale slots)."""
+        why = super().fc2_row_store_blocker()
+        if (
+            why is None
+            and tuple(int(v) for v in self.mma_tiler_mnk) == FC2_ROW_K256_TILE
+            and (self.nvfp4_fc1_k256_overlap or self._weight_sf_decoupled())
+        ):
+            return "unsupported NVFP4 FC1 K256 schedule on the K256 tile"
+        return why
+
     # ------------------------------------------------------------------
     # LDSM -> PRMT -> RS WGMMA consumer
     # ------------------------------------------------------------------
@@ -607,6 +622,9 @@ class Sm90SwapABSwigluNvfp4Fp8Fc12Kernel(Sm90SwapABSwigluMxfp4Fp8Fc12Kernel):
                 scale_plane=cutlass.Int32(0),
                 tidx=tidx,
             )
+            # Order the scale loads above before the async-proxy refill.
+            cute.arch.fence_proxy("async.shared", space="cta")
+            cute.arch.sync_warp()
             if cutlass.const_expr(not self._weight_sf_decoupled()):
                 weight_sf_pipeline.consumer_release(release_state)
             ab_pipeline.consumer_release(release_state)
@@ -632,6 +650,7 @@ class Sm90MegaMoESwapABNvfp4Fp8Kernel(
         *args,
         mxfp4_fc2_tail_n8=False,
         mxfp4_fc1_ready_mode="tile",
+        mxfp4_fc2_row_store=False,
         nvfp4_fc1_k256_overlap=False,
         nvfp4_conversion=NVFP4_DEFAULT_CONVERSION,
         **kwargs,
@@ -642,6 +661,7 @@ class Sm90MegaMoESwapABNvfp4Fp8Kernel(
             *args,
             mxfp4_fc2_tail_n8=mxfp4_fc2_tail_n8,
             mxfp4_fc1_ready_mode=mxfp4_fc1_ready_mode,
+            mxfp4_fc2_row_store=mxfp4_fc2_row_store,
             **kwargs,
         )
         if not isinstance(nvfp4_fc1_k256_overlap, bool):

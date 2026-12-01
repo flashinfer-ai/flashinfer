@@ -57,6 +57,7 @@ def stage_mega_moe_inputs(
     *,
     kind: str = "mxfp8_e4m3",
     batch_invariant: bool = False,
+    eplb_tables: tuple[torch.Tensor, ...] | None = None,
 ) -> None:
     """bf16 ``hidden_states`` → MXFP8 activation + E8M0 block scales.
 
@@ -123,9 +124,12 @@ def stage_mega_moe_inputs(
             mxfp8_normal_scales=mixed or batch_invariant,
             batch_invariant=batch_invariant,
             batch_invariant_quant_kind=kind if batch_invariant and not mixed else None,
+            eplb_tables=eplb_tables,
         )
         return
 
+    if eplb_tables is not None:
+        raise MoEEpConfigError("EPLB requires fused MXFP8 staging")
     if batch_invariant:
         raise ValueError("batch_invariant MX requires the fused staging layout")
 
@@ -290,11 +294,7 @@ def stage_genphase_inputs(t, workspace, *, quantize_input: bool) -> None:
             workspace.topk_idx,
             workspace.topk_weights,
             kind=workspace.config.quant_kind,
-            **(
-                {"batch_invariant": True}
-                if getattr(workspace.config, "batch_invariant", False)
-                else {}
-            ),
+            batch_invariant=getattr(workspace.config, "batch_invariant", False),
         )
     else:
         from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
