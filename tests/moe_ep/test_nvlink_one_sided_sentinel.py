@@ -1431,10 +1431,10 @@ def test_combine_takes_its_dispatch_protocol(group):
 @collective
 def test_mixed_configs(group, monkeypatch):
     """Ranks constructed with different configs fail or agree alike: a
-    sync_protocol or a deprecated lamport_max_tokens of rank 0 that differs
-    from the others' fails on every rank, and rank 0 alone unable to run the
-    sentinel protocol turns it off on every rank, whose steps then match the
-    fence instance."""
+    sync_protocol or auto_sentinel_max_tokens (or deprecated
+    lamport_max_tokens) of rank 0 that differs from the others' fails on every
+    rank, and rank 0 alone unable to run the sentinel protocol turns it off on
+    every rank, whose steps then match the fence instance."""
     num_experts = 32 * group.world
     first = group.rank == 0
     failures = []
@@ -1452,6 +1452,20 @@ def test_mixed_configs(group, monkeypatch):
     except ValueError as exc:
         if "sync_protocol must be the same" not in str(exc):
             failures.append(f"unexpected ValueError: {exc}")
+    try:
+        _instance(
+            "bf16",
+            8,
+            num_experts,
+            2048,
+            16,
+            sync_protocol="auto",
+            auto_sentinel_max_tokens=8 if first else 12,
+        )
+        failures.append("different auto_sentinel_max_tokens were accepted")
+    except ValueError as exc:
+        if "auto_sentinel_max_tokens must be the same" not in str(exc):
+            failures.append(f"unexpected ValueError: {exc}")
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", DeprecationWarning)
         try:
@@ -1466,7 +1480,7 @@ def test_mixed_configs(group, monkeypatch):
             )
             failures.append("different lamport_max_tokens were accepted")
         except ValueError as exc:
-            if "lamport_max_tokens must be the same" not in str(exc):
+            if "auto_sentinel_max_tokens must be the same" not in str(exc):
                 failures.append(f"unexpected ValueError: {exc}")
     if not any(issubclass(w.category, DeprecationWarning) for w in caught):
         failures.append("lamport_max_tokens did not warn")
