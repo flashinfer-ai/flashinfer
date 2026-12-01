@@ -243,7 +243,6 @@ def _rank_grouped_fp8bs(
 
     check_block(block)
     fam = family or "sm_107"
-    dense_n = (n_active or E) * N
     dense = (
         []
         if swap is True
@@ -273,7 +272,8 @@ def _rank_grouped_fp8bs(
     if rows <= TOKEN_BOX_ROWS // 4:
         # the dense block-scale dispatcher's few-token rule: the 128-row token box is at least three quarters zero-fill, a TMA
         # cost per block per CTA that the N-cluster's multicast issues once per cluster; the widest N-cluster shares it most
-        # while its clusters still fit the part in one wave (every active expert's tiles count)
+        # while its clusters still fit the part in one wave. A cluster never spans experts, so the count is the grouped
+        # scheduler's: every active expert's own cluster tiles (one row block each at these row counts)
         cap4 = capacity_for(fam, sm_count, nominal).get(4) or max(
             1, (sm_count or PART_TABLE[fam].sm_count) // 4
         )
@@ -281,7 +281,7 @@ def _rank_grouped_fp8bs(
             c
             for c in guarded
             if c.cluster_n == 4
-            and ((dense_n + c.tile_n - 1) // c.tile_n + 3) // 4 <= cap4
+            and (n_active or E) * ((N + 4 * c.tile_n - 1) // (4 * c.tile_n)) <= cap4
         ]
         guarded = wide or guarded
     nodes = chain_nodes_fp8bs(chain)

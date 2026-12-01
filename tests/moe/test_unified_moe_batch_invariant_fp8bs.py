@@ -2780,6 +2780,45 @@ def test_quantizer_outputs_are_aligned_and_do_not_share_storage():
     assert not _shares_storage(torch.zeros(1, 1).expand(1, 1))
 
 
+def test_few_token_cluster_guard_counts_every_experts_own_cluster_tiles():
+    """The few-token rule keeps the 4-wide N-cluster records alone only while their clusters fit the part in one wave by
+    the grouped scheduler's count -- every active expert's own ``ceil(N / (4 * tile_n))`` cluster tiles, since a cluster
+    never spans experts. With 64 single-row experts of one 128-wide tile each the wide records do not fit (64 clusters;
+    the tiles laid end to end would count 16), so the rule does not apply and a narrower record ranks first; where the
+    rule keeps the wide records alone, each of them fits."""
+    from flashinfer.fused_moe.batch_invariant.blocks.epilogue_fp8bs import GEMM2_CHAIN
+    from flashinfer.fused_moe.batch_invariant.schedule_fp8bs import rank_grouped_fp8bs
+    from flashinfer.gemm.batch_invariant.heuristic import capacity_for
+
+    def ranked(rows, N, K, E, n_active, part):
+        fam, sm = part
+        return rank_grouped_fp8bs(
+            rows, N, K, E, GEMM2_CHAIN, sm, fam, 8, True, n_active, False
+        )
+
+    for part in (("sm_100", 148), ("sm_107", 212)):
+        cap4 = capacity_for(*part, True)[4]
+        assert (64 + 3) // 4 <= cap4 < 64
+        assert ranked(1, 128, 1024, 64, 64, part)[0].cluster_n != 4, part
+        kept = 0
+        for rows, N, K, E, n_active in (
+            (1, 768, 2048, 128, 8),
+            (1, 1536, 2048, 128, 8),
+            (2, 2048, 768, 128, 16),
+            (4, 1280, 1024, 64, 40),
+            (32, 2816, 1024, 16, 16),
+        ):
+            records = ranked(rows, N, K, E, n_active, part)
+            if all(c.cluster_n == 4 for c in records):
+                kept += 1
+                for c in records:
+                    assert n_active * -(-N // (4 * c.tile_n)) <= cap4, (
+                        part,
+                        c.describe(),
+                    )
+        assert kept, part
+
+
 def test_pack_layout_and_tactic_fields_are_pinned():
     """The packed inputs are ``[xq, sx, ids, wts, w1, w1_sf, w2, w2_sf, out]`` followed by the plan: the head counts the base
     runner slices by, the weight tensors in the order the view reader rebuilds them (the block read off the scales); the
