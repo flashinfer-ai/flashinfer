@@ -148,6 +148,27 @@
       ]
     },
     {
+      "arch": "sm_103a",
+      "closure_sha256": "98fd95ced29a80a751a7af749c2039f6d1fbbbada097093e362dc32ed3f75704",
+      "entry": "run",
+      "gencode": "-gencode=arch=compute_103a,code=sm_103a",
+      "min_cuda": "12.9",
+      "name": "cake_gdp_09bb00edd78db7943b84_sm_103a",
+      "nvcc_flags": [
+        "--use_fast_math"
+      ],
+      "nvcc_flags_if": [],
+      "path": "aot/cake_gdp_09bb00edd78db7943b84_sm_103a.so",
+      "sha256": {
+        "csrc/cake_gdp_09bb00edd78db7943b84_binding.cu": "8873e984b5cc93306c334e76c166b75f84a7e0acc14eda0846da16b6afca060c",
+        "csrc/cake_gdp_09bb00edd78db7943b84_kernel.cu": "ab5b6491e8f66ff1923cb7e4c3deeb1e4dd2cb69265f3a7f20822c53a7716747"
+      },
+      "sources": [
+        "csrc/cake_gdp_09bb00edd78db7943b84_kernel.cu",
+        "csrc/cake_gdp_09bb00edd78db7943b84_binding.cu"
+      ]
+    },
+    {
       "arch": "sm_90a",
       "closure_sha256": "4c3b6fb4b1f9b8e0d6c5733e313c2eceb6b274aa7440a206b1416e8ceda94d9e",
       "entry": "run",
@@ -2665,6 +2686,27 @@
       "sources": [
         "csrc/cake_gdp_874cd0d41f13ca97e6b4_kernel.cu",
         "csrc/cake_gdp_874cd0d41f13ca97e6b4_binding.cu"
+      ]
+    },
+    {
+      "arch": "sm_100a",
+      "closure_sha256": "33191111c5a9b4117e1c71178cb37b19395e8651ad4674fe1cb198dcb81b94ab",
+      "entry": "run",
+      "gencode": "-gencode=arch=compute_100a,code=sm_100a",
+      "min_cuda": "12.8",
+      "name": "cake_gdp_87b1bea659d4ad7966bc_sm_100a",
+      "nvcc_flags": [
+        "--use_fast_math"
+      ],
+      "nvcc_flags_if": [],
+      "path": "aot/cake_gdp_87b1bea659d4ad7966bc_sm_100a.so",
+      "sha256": {
+        "csrc/cake_gdp_87b1bea659d4ad7966bc_binding.cu": "550f9a4c8f4e6115b7502b5d3325b9e1a3eadf222783559bb4635cd4f843d5c4",
+        "csrc/cake_gdp_87b1bea659d4ad7966bc_kernel.cu": "196ecc9cd3ce0fbb2bccca1b430f5cce22624ed002458fb04775575ec86764d0"
+      },
+      "sources": [
+        "csrc/cake_gdp_87b1bea659d4ad7966bc_kernel.cu",
+        "csrc/cake_gdp_87b1bea659d4ad7966bc_binding.cu"
       ]
     },
     {
@@ -5339,6 +5381,27 @@
     },
     {
       "arch": "sm_103a",
+      "closure_sha256": "87dedd8a286715ecfe333342f51761364d9f04d4d1a3b9596b761b69541e8c28",
+      "entry": "run",
+      "gencode": "-gencode=arch=compute_103a,code=sm_103a",
+      "min_cuda": "12.9",
+      "name": "cake_gdp_fb9786d340ef0ac460b2_sm_103a",
+      "nvcc_flags": [
+        "--use_fast_math"
+      ],
+      "nvcc_flags_if": [],
+      "path": "aot/cake_gdp_fb9786d340ef0ac460b2_sm_103a.so",
+      "sha256": {
+        "csrc/cake_gdp_fb9786d340ef0ac460b2_binding.cu": "0e97a0c79dc64af9f85b18474e72b9697e75ecb9b297f63e47154605f851745f",
+        "csrc/cake_gdp_fb9786d340ef0ac460b2_kernel.cu": "914d137276eac4003e185da8601875104226475c681c2cc3de013fd8fd1a43e2"
+      },
+      "sources": [
+        "csrc/cake_gdp_fb9786d340ef0ac460b2_kernel.cu",
+        "csrc/cake_gdp_fb9786d340ef0ac460b2_binding.cu"
+      ]
+    },
+    {
+      "arch": "sm_103a",
       "closure_sha256": "d26212eb51df980301036bf9b7875818d08aa020a6498e675958e19b4bc43341",
       "entry": "run",
       "gencode": "-gencode=arch=compute_103a,code=sm_103a",
@@ -5356,6 +5419,27 @@
       "sources": [
         "csrc/cake_gdp_fd8357a2aa7fe77c8bbd_kernel.cu",
         "csrc/cake_gdp_fd8357a2aa7fe77c8bbd_binding.cu"
+      ]
+    },
+    {
+      "arch": "sm_100a",
+      "closure_sha256": "622be042e86495b960406f322ebb454dc0f07bdd6e7af3916e1f09c484f67237",
+      "entry": "run",
+      "gencode": "-gencode=arch=compute_100a,code=sm_100a",
+      "min_cuda": "12.8",
+      "name": "cake_gdp_fea6177f82937d647f00_sm_100a",
+      "nvcc_flags": [
+        "--use_fast_math"
+      ],
+      "nvcc_flags_if": [],
+      "path": "aot/cake_gdp_fea6177f82937d647f00_sm_100a.so",
+      "sha256": {
+        "csrc/cake_gdp_fea6177f82937d647f00_binding.cu": "f5f11e16c355d8bc0c98fc42c427f2460b4425e7a71d2bcb38857d4ce6c4cd95",
+        "csrc/cake_gdp_fea6177f82937d647f00_kernel.cu": "700c73fa0d0bf353336e4dff43e50b5cec29343b5a5114ecbc4c6d688ae05659"
+      },
+      "sources": [
+        "csrc/cake_gdp_fea6177f82937d647f00_kernel.cu",
+        "csrc/cake_gdp_fea6177f82937d647f00_binding.cu"
       ]
     },
     {
