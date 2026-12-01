@@ -82,8 +82,8 @@ def _bytes(cu):
     return array.array("q", cu).tobytes()
 
 
-def test_the_route_is_off_unless_asked():
-    assert loader._ZX_ON is (os.environ.get(loader.ZX_ROUTE_ENV) == "1")
+def test_the_route_is_on_unless_turned_off():
+    assert loader._ZX_ON is (os.environ.get(loader.ZX_ROUTE_ENV, "1") != "0")
 
 
 def test_a_class_batch_has_no_zx_launch_with_the_route_off():
