@@ -536,6 +536,7 @@ def make_mla_decode_compile_spec(
     cp_world: int = 1,
     cp_interleave_size: int = 1,
     zero_empty_rows: bool = True,
+    enable_pdl: bool = True,
 ) -> MLADecodeCompileSpec:
     """Keep policy resolution plan-specific and JIT identity batch-free."""
 
@@ -545,6 +546,7 @@ def make_mla_decode_compile_spec(
     kernel.cp_world = cp_world
     kernel.cp_interleave_size = cp_interleave_size
     kernel.zero_empty_rows = cp_world > 1 and zero_empty_rows
+    kernel.enable_pdl = enable_pdl
     return MLADecodeCompileSpec(
         device_index=device_index,
         kernel_signature=mla_kernel_compile_signature(kernel),
