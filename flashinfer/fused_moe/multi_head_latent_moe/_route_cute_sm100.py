@@ -10,10 +10,12 @@ Same contract and numerics as :mod:`._route_cute` (whose mma.sync kernel runs at
   one term (ring), 128-byte swizzle.
 - MMA: tcgen05 128 x E_pad x 16, fp32 accumulators in TMEM (two stages: a tile's epilogue overlaps the next tile's MMAs), in
   the order d chunk -> term (hi, mid, lo) -> 4 k16 steps (the portable kernel's order: the two kernels select bitwise alike).
-- epilogue: tcgen05.ld 32 columns at a time, one thread = one token row, the two warpgroups take alternate 32-column subtiles:
-  sigmoid (ex2.approx, div.full) + bias -> int32 key, running top-k by an insertion network in registers (experts in ascending
-  order, strict compares: lowest index on ties); warpgroup 1 hands its list to warpgroup 0 through shared memory, which merges
-  it (key, then expert index) and writes probs and idx. The rank atomics of a tile are stored one tile later, so the
+- epilogue: tcgen05.ld 32 columns at a time, one thread = one token row, the two warpgroups take alternate 32-column subtiles
+  (a rolled loop, which keeps the code in the instruction cache): sigmoid (ex2.approx, div.full) + bias -> int32 key, running
+  top-k by an insertion network in registers (experts in ascending order, strict compares: lowest index on ties). The first
+  subtile is inserted key by key; in the later ones only keys above the current K-th key are inserted (the others cannot enter
+  the list), found through shared memory and a per-thread bit mask. Warpgroup 1 hands its list to warpgroup 0 through shared
+  memory, which merges it (key, then expert index) and writes probs and idx. The rank atomics of a tile are stored one tile later, so the
   epilogue never waits on an atomic's round trip.
 """
 
@@ -28,7 +30,9 @@ import torch
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
-from ._route_cute import _I32_MIN, _bits_f32, _div_full, _ex2, _f32_bits
+from cutlass.cutlass_dsl import dsl_user_op
+
+from ._route_cute import _I32_MIN, _asm_f32, _bits_f32, _div_full, _ex2, _f32_bits
 
 BM = 128
 BK = 64
@@ -58,6 +62,35 @@ def _insert(bk, be, c, v, e, K, lex):
     be[c, 0] = cutlass.select_(gt[0], ev, be[c, 0])
 
 
+@dsl_user_op
+def _ex2_ftz(a, *, loc=None, ip=None):
+    return _asm_f32(
+        [cutlass.Float32(a).ir_value(loc=loc, ip=ip)],
+        "ex2.approx.ftz.f32 $0, $1;",
+        "=f,f",
+    )
+
+
+def _key(acc, bias, ftz=False):
+    """Selection key of one score: int32 whose signed order is the fp32 order of sigmoid(acc) + bias.
+    ``ftz``: ex2.approx.ftz instead of ex2.approx; both are the same MUFU.EX2 for inputs >= -126, below that the
+    non-ftz result is a denormal (at most 2^-126) and 1 + either rounds to exactly 1, so the key is bitwise the same."""
+    e = _ex2_ftz(acc * -1.4426950408889634) if ftz else _ex2(acc * -1.4426950408889634)
+    sig = _div_full(1.0, 1.0 + e)
+    bits = _f32_bits(sig + bias)
+    return bits ^ ((bits >> 31) & 0x7FFFFFFF)
+
+
+def _key_insert_all(bk, be, acc, bias, col0, E, EP, K, chains, ftz=False):
+    """Keys of the EPI_N columns col0.. of a subtile, inserted in ascending column order."""
+    for j in range(EPI_N):
+        col = col0 + j
+        v = _key(acc[j], bias[j], ftz)
+        if EP != E:
+            v = cutlass.select_(col < E, v, cutlass.Int32(_I32_MIN))
+        _insert(bk, be, j % chains, v, col, K, False)
+
+
 class _RouterSm100:
     def __init__(
         self,
@@ -68,15 +101,26 @@ class _RouterSm100:
         rank: bool,
         epi_wgs=2,
         chains=1,
+        queue=True,
+        sub_unroll=1,
+        ftz=True,
     ):
         self.D, self.E, self.K = dim, experts, top_k
         self.EP = (experts + EPI_N - 1) // EPI_N * EPI_N
         self.normalize, self.rank = normalize, rank
         self.chunks = dim // BK
         self.mma_tiler = (BM, self.EP, BK)
+        self.epi_wgs = epi_wgs if (self.EP // EPI_N) % epi_wgs == 0 else 1
+        self.queue, self.ftz = queue, ftz
+        self.chains = 1 if queue else chains
+        self.n_sub = self.EP // EPI_N // self.epi_wgs  # subtiles per epilogue warpgroup
+        self.sub_unroll = sub_unroll or self.n_sub  # 0: fully unrolled subtile loop
+        self.nlist = max(1, self.epi_wgs - 1)
         self.a_stages = min(self.chunks, 4)
         b_bytes = self.EP * BK * 2
-        lists_bytes = 3 * BM * (2 * top_k + 1) * 4
+        lists_bytes = self.nlist * BM * (2 * top_k + 1) * 4 + 16
+        if queue:  # per-thread key stash of a subtile
+            lists_bytes += EPI_N * 128 * self.epi_wgs * 4 + 16
         self.b_stages = min(
             8,
             (SMEM_CAPACITY - _RESERVED - lists_bytes - self.a_stages * BM * BK * 2)
@@ -87,8 +131,6 @@ class _RouterSm100:
                 f"router tile of E={experts} experts does not fit shared memory"
             )
         self.acc_stages = 2
-        self.epi_wgs = epi_wgs if (self.EP // EPI_N) % epi_wgs == 0 else 1
-        self.chains = chains
         self.vec_bias = experts == self.EP and experts % 4 == 0
         self.epi_warps = tuple(range(4 * self.epi_wgs))
         self.mma_warp = 4 * self.epi_wgs
@@ -222,8 +264,12 @@ class _RouterSm100:
             acc_mbar: cute.struct.MemRange[cutlass.Int64, self.acc_stages * 2]
             tmem_holding_buffer: cutlass.Int32
             lists: cute.struct.Align[
+                cute.struct.MemRange[cutlass.Int32, self.nlist * BM * (2 * self.K + 1)],
+                16,
+            ]
+            qbuf: cute.struct.Align[
                 cute.struct.MemRange[
-                    cutlass.Int32, max(1, self.epi_wgs - 1) * BM * (2 * self.K + 1)
+                    cutlass.Int32, EPI_N * 128 * self.epi_wgs if self.queue else 1
                 ],
                 16,
             ]
@@ -231,7 +277,13 @@ class _RouterSm100:
         smem = utils.SmemAllocator()
         storage = smem.allocate(SharedStorage)
         sList = storage.lists.get_tensor(
-            cute.make_layout(max(1, self.epi_wgs - 1) * BM * (2 * K + 1))
+            cute.make_layout(self.nlist * BM * (2 * K + 1))
+        )
+        sQ = storage.qbuf.get_tensor(
+            cute.make_layout(
+                (EPI_N, 128 * self.epi_wgs) if self.queue else 1,
+                stride=(128 * self.epi_wgs, 1) if self.queue else 1,
+            )
         )
         tmem_alloc_barrier = pipeline.NamedBarrier(
             barrier_id=1, num_threads=32 * (1 + len(self.epi_warps))
@@ -403,14 +455,14 @@ class _RouterSm100:
             sL = cute.make_tensor(
                 sList.iterator,
                 cute.make_layout(
-                    (BM, 2 * K, max(1, self.epi_wgs - 1)),
+                    (BM, 2 * K, self.nlist),
                     stride=(2 * K + 1, 1, BM * (2 * K + 1)),
                 ),
             )
             pend_rk = cute.make_rmem_tensor((K,), cutlass.Int32)
             pend_row = cute.make_rmem_tensor((1,), cutlass.Int64)
             pend_row[0] = cutlass.Int64(-1)
-            n_sub = self.EP // EPI_N // self.epi_wgs
+            n_sub = self.n_sub
             tile = bidx
             while tile < num_tiles:
                 tb = tile // heads
@@ -423,13 +475,13 @@ class _RouterSm100:
                     for k in cutlass.range_constexpr(K):
                         bk[c, k] = cutlass.Int32(_I32_MIN)
                         be[c, k] = cutlass.Int32(1 << 30)
-                for si in cutlass.range_constexpr(n_sub):
-                    s = (
-                        si * self.epi_wgs + wg
-                    )  # this warpgroup's subtiles (ascending columns)
+                # a rolled loop over this warpgroup's subtiles (ascending columns): the fully unrolled one is ~4x the code
+                # and the epilogue warps stalled on instruction fetch
+                for si in cutlass.range(n_sub, unroll=self.sub_unroll):
+                    s = si * self.epi_wgs + wg
                     cute.copy(tiled_t2r, tTR_tAcc[(None, None, None, 0, s)], tTR_rAcc)
                     cute.arch.fence_view_async_tmem_load()
-                    if cutlass.const_expr(si == n_sub - 1):
+                    if si == n_sub - 1:
                         with cute.arch.elect_one():
                             acc_full.release()
                     col0 = s * EPI_N
@@ -444,16 +496,50 @@ class _RouterSm100:
                             rB[j] = 0.0
                             if col0 + j < E:
                                 rB[j] = mBias[hE + col0 + j]
-                    for j in cutlass.range_constexpr(EPI_N):
-                        col = col0 + j
-                        sig = _div_full(
-                            1.0, 1.0 + _ex2(tTR_rAcc[j] * -1.4426950408889634)
+                    if cutlass.const_expr(not self.queue):
+                        _key_insert_all(
+                            bk,
+                            be,
+                            tTR_rAcc,
+                            rB,
+                            col0,
+                            E,
+                            self.EP,
+                            K,
+                            self.chains,
+                            self.ftz,
                         )
-                        bits = _f32_bits(sig + rB[j])
-                        v = bits ^ ((bits >> 31) & 0x7FFFFFFF)
-                        if cutlass.const_expr(self.EP != E):
-                            v = cutlass.select_(col < E, v, cutlass.Int32(_I32_MIN))
-                        _insert(bk, be, j % self.chains, v, col, K, False)
+                    elif si == 0:
+                        _key_insert_all(
+                            bk, be, tTR_rAcc, rB, col0, E, self.EP, K, 1, self.ftz
+                        )
+                    else:
+                        # threshold early-out: a key <= the current K-th key cannot enter the list (thresholds only
+                        # rise, and with the experts in ascending order it loses every tie), so inserting it is a
+                        # no-op. Keys go to shared memory, the candidates to a bit mask; the warp then inserts each
+                        # thread's candidates in ascending column order, as many rounds as its busiest thread needs.
+                        thr = bk[0, K - 1]
+                        mask = cutlass.Int32(0)
+                        for j in cutlass.range_constexpr(EPI_N):
+                            v = _key(tTR_rAcc[j], rB[j], self.ftz)
+                            if cutlass.const_expr(self.EP != E):
+                                v = cutlass.select_(
+                                    col0 + j < E, v, cutlass.Int32(_I32_MIN)
+                                )
+                            sQ[j, tidx] = v
+                            mask = mask | cutlass.select_(
+                                v > thr,
+                                cutlass.Int32(1 << j if j < 31 else _I32_MIN),
+                                cutlass.Int32(0),
+                            )
+                        while cute.arch.vote_any_sync(mask != 0):
+                            low = mask & (cutlass.Int32(0) - mask)
+                            mask = mask ^ low
+                            jj = cute.arch.popc(low - 1) & (EPI_N - 1)
+                            vq = cutlass.select_(
+                                low != 0, sQ[jj, tidx], cutlass.Int32(_I32_MIN)
+                            )
+                            _insert(bk, be, 0, vq, col0 + jj, K, False)
                 for c in cutlass.range_constexpr(1, self.chains):
                     for k in cutlass.range_constexpr(K):
                         _insert(bk, be, 0, bk[c, k], be[c, k], K, True)

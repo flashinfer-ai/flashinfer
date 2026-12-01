@@ -112,3 +112,53 @@ def test_route_ties_lowest_index(kernel):
         idx, torch.arange(K, dtype=torch.int32, device="cuda").expand(tokens * heads, K)
     )
     assert torch.allclose(probs, torch.full_like(probs, 4.9 / K))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="SM100 router kernel variants",
+)
+@pytest.mark.parametrize("experts", [256, 200, 40])
+@pytest.mark.parametrize(
+    "case", ["normal", "zero", "denormal", "saturated", "integer", "mixed"]
+)
+def test_route_sm100_epilogue_variants_bitwise(case, experts):
+    """The SM100 epilogue's threshold early-out and ex2.approx.ftz select bitwise like the plain insertion network with
+    ex2.approx and like the portable kernel, on ties (zero / integer tokens, zero bias), saturated sigmoids (|logit| > 88:
+    ex2 overflows to inf or its non-ftz result is denormal), denormal-scale logits, and -0.0 / denormal bias entries."""
+    heads, tokens, dim, K = 3, 700, 256, 6
+    g = torch.Generator(device="cuda").manual_seed(experts)
+    xn = torch.randn(tokens, heads, dim, generator=g, device="cuda")
+    x = {
+        "normal": xn,
+        "zero": torch.zeros_like(xn),
+        "denormal": xn * 1e-37,
+        "saturated": xn * 1e3,
+        "integer": xn.round().clamp(-2, 2),
+        "mixed": torch.cat((xn[:200] * 1e3, xn[200:400] * 30, xn[400:] * 1e-37)),
+    }[case].bfloat16()
+    gate = torch.randn(heads, experts, dim, generator=g, device="cuda") * dim**-0.5
+    bias = torch.randn(heads, experts, generator=g, device="cuda") * 0.01
+    if case in ("zero", "integer"):
+        bias.zero_()
+    if case in ("denormal", "mixed"):
+        bias[:, ::3] = -0.0
+        bias[:, 1::5] = 1e-40
+    router3 = _route_cute.split_router_weight(gate)
+    outs = []
+    for knobs in (
+        {},
+        {"sm100_queue": False, "sm100_sub_unroll": 0, "sm100_ftz": False},
+        {"sm100_ftz": False},
+        {"portable": True},
+    ):
+        _route_cute._KNOBS.clear()
+        _route_cute._KNOBS.update(knobs)
+        try:
+            idx, probs = _route_cute.route(x, router3, bias, K, 4.9)
+        finally:
+            _route_cute._KNOBS.clear()
+        outs.append((idx, probs.view(torch.int32)))
+    for idx, probs in outs[1:]:
+        assert torch.equal(idx, outs[0][0])
+        assert torch.equal(probs, outs[0][1])
