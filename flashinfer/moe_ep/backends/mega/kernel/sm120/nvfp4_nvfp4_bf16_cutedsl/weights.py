@@ -78,14 +78,14 @@ def validate_transformed_mega_weights(
         ),
     )
     for name, tensor, columns in expected_scales:
-        shape = (local_experts, columns)
+        scale_shape = (local_experts, columns)
         if (
-            tuple(tensor.shape) != shape
+            tuple(tensor.shape) != scale_shape
             or tensor.dtype != SCALE_DTYPE
             or not tensor.is_cuda
         ):
             raise ValueError(
-                f"{name} must be CUDA {SCALE_DTYPE} with shape {shape}, got "
+                f"{name} must be CUDA {SCALE_DTYPE} with shape {scale_shape}, got "
                 f"{tensor.dtype} {tuple(tensor.shape)}"
             )
 

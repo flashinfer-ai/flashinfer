@@ -7,7 +7,7 @@ import os
 import time
 import warnings
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import torch
 
@@ -1254,8 +1254,12 @@ def allocate_workspace(
     split_modes: dict[int, tuple[bool, int, bool]] = {}
     push_buckets: list[int] = []
     for bucket in buckets:
+        # Planning runs the frontend selection on a namespace that carries the
+        # workspace fields it reads (config, topology, plans, backends).
         frontend = MegaMoESm120Nvfp4Frontend(
-            planned, compile_bucket=bucket, control_group=control_group
+            cast(MegaMoESm120Nvfp4Workspace, planned),
+            compile_bucket=bucket,
+            control_group=control_group,
         )
         spec, bundle = frontend._ensure_plan(bucket)
         if bucket in split_buckets and not _p2p_split_plan_supported(spec, bundle):

@@ -136,7 +136,7 @@ class PeerMemorySession:
         self.cursor = 0
         self.handle = C.c_void_p()
         self.closed = False
-        self.registered_arenas = []
+        self.registered_arenas: list[torch.Tensor] = []
         self.capacity = _align(capacity)
         self.shadow = shadow
         self.p2p = _ArenaBase(self)
