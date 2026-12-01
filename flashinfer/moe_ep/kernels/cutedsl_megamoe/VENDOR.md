@@ -137,6 +137,11 @@ The hybrid FP4 stage-release fences in
 in-tree change made after the export (manifest hash updated); preserve them
 across future snapshot refreshes.
 
+The hybrid FP4 FC2 row-store changes in
+`pre_unification/moe_hopper_fp8/{epilogue_fp8_swapab,kernel_mxfp4_fp8_glu_fc12_swapab,megamoe_kernel_fp8}.py`
+are further in-tree changes made after the export (manifest hashes updated);
+preserve them across future snapshot refreshes.
+
 ## FlashInfer selectors
 
 SM100's unsuffixed `sm100_nvfp4_nvfp4_bf16_cutedsl` and
