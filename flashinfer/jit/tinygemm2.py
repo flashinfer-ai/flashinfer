@@ -87,6 +87,7 @@ def gen_tinygemm2_sm100_module() -> JitSpec:
     if archs:
         return spec
     targets = sorted(current_compilation_context.TARGET_CUDA_ARCHS)
+    assert isinstance(spec, JitSpecNvcc)
     return _PrebuiltOnlyJitSpec(
         **{field.name: getattr(spec, field.name) for field in dataclasses.fields(spec)},
         reason=(
