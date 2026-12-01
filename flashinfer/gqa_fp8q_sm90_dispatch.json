@@ -1,10 +1,14 @@
 {
-  "comment": "Geometry and limits describe the explicit SM90 FP8-Q kernel contract, not a qualified performance region. No automatic kernel admission is qualified after the precision repair. These geometry keys also delimit the existing plan-time kill-switch composable fallback for auto.",
-  "backends": ["auto", "specialized", "fa2"],
+  "comment": "The envelope describes explicit specialization. Default automatic selection uses the stricter mixed-row H200 region documented below and implemented in prefill.py; other calls retain native FP8 FA3. The geometry keys also delimit the existing plan-time kill-switch composable fallback.",
+  "backends": [
+    "auto",
+    "specialized",
+    "fa2"
+  ],
   "kill_switch": "FLASHINFER_SPECIALIZED_KERNEL_DISABLE",
   "ops": {
     "context": {
-      "auto_admission": false,
+      "auto_admission": true,
       "kv_layout": "NHD",
       "causal": true,
       "num_qo_heads": 8,
@@ -14,12 +18,44 @@
       "q_dtype": "float8_e4m3fn",
       "kv_dtype": "float8_e4m3fn",
       "o_dtype": "bfloat16",
-      "compute_capability": [9, 0],
+      "compute_capability": [
+        9,
+        0
+      ],
       "envelope": {
         "max_batch_size": 128,
         "max_total_q": 32768,
         "max_kv_len": 262144,
         "max_referenced_pages": 131072
+      },
+      "auto_region": {
+        "device": "NVIDIA H200",
+        "sm_count": 132,
+        "min_device_memory_gib": 130,
+        "batch_size": [
+          2,
+          13
+        ],
+        "long_query_requests": 1,
+        "long_query_tokens": [
+          2048,
+          8192
+        ],
+        "long_kv_tokens": "long_q <= long_kv <= 32768",
+        "other_query_tokens": [
+          1,
+          8
+        ],
+        "max_short_kv_tokens": [
+          196608,
+          262144
+        ],
+        "causal_work_limit": "long_q * (2 * long_kv - long_q + 1) <= 720 * max_short_kv",
+        "interaction_work_limit": "long_q * sum_short_kv <= 65536 * max_short_kv",
+        "referenced_page_coverage": "logical_pages <= max_page_id + 1 <= min(2 * logical_pages, 131072)",
+        "runtime_descales": "None or numeric unit scalars; tensor/non-unit descales retain native FA3",
+        "plan_index_dtype": "int32",
+        "native_plan": "fa3"
       }
     }
   }

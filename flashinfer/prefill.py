@@ -2498,16 +2498,17 @@ def _eagle_verify_fp8kv_sm90_dispatch(
 #   kv_data_type=float8_e4m3fn, o_data_type=bfloat16)`` on an SM90 device
 #   selects it explicitly; a plan or call it cannot serve RAISES with the
 #   refusal reason — an explicitly selected backend never falls back; only
-# - ``backend="auto"`` retains stock resolution. No shape/device region is
-#   qualified for automatic selection of the FP32-accumulating kernel.
+# - ``backend="auto"`` keeps the native FP8 FA3 plan and may dispatch this
+#   kernel for the bounded H200 mixed-row region below. Other plans and
+#   ineligible calls retain native execution.
 #   The plan-time kill switch retains the composable fallback on the former
 #   auto geometry; clearing it later never opts that plan into the kernel.
 # - A caller who names a stock backend (``fa2``/``fa3``/``cudnn``/...) is
 #   NEVER served by this kernel: an explicitly selected backend is never
 #   silently swapped.
 #
-# The underlying plan of an armed wrapper is always made for the exact
-# bf16-dequantised query on the stock fa2 route; ``run()`` dispatches the
+# Explicit specialization and disabled composable fallback use an underlying
+# plan for the exact bf16-dequantised query on the stock fa2 route; ``run()`` dispatches the
 # specialized kernel at the supported contract and otherwise serves the call
 # on that composable route (fallback-only plans) or raises (explicit plans).
 # ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` (read at plan and run time; the
@@ -2690,7 +2691,7 @@ def _transactional_fp8_graph_replan(plan):
         if getattr(wrapper, "_gqa_ctx_fp8q_sm90_capture_rows", None) is None:
             return plan(wrapper, *args, **kwargs)
 
-        # Only a preflighted native FA2 candidate can pass the retained-capture
+        # Only a preflighted native FA2/FA3 candidate can pass the retained-capture
         # gate. Its Python fields are replacements; writes through shared tensor
         # references are journaled below. Never publish a partial module/plan pair.
         with torch.cuda.device(wrapper.device):
@@ -2751,6 +2752,11 @@ def _journal_fp8_graph_writes(wrapper, candidate, num_indices, num_lengths):
     ):
         destinations.append(buf.as_strided((buf.numel(),), (1,)).view(torch.uint8))
 
+    if getattr(candidate, "auto_pages", 0):
+        # Conservatively preserve the full caller workspace span passed to FA3.
+        buf = wrapper._float_workspace_buffer
+        destinations.append(buf.as_strided((buf.numel(),), (1,)).view(torch.uint8))
+
     # One slot per write destination, not per shape or pointer. Install the
     # replacement tuple on the staged wrapper only. Slots contain scratch,
     # never references to the live destination or a previous transaction.
@@ -2801,11 +2807,10 @@ def _gqa_ctx_fp8q_sm90_auto_composable(
     causal: bool,
 ) -> Tuple[bool, Optional[str]]:
     """Select the existing composable FA2 fallback when disabled at plan time."""
-    # Precision repair invalidated the old performance envelope. Ordinary
-    # auto retains the stock dispatcher; only the user's plan-time kill switch
-    # selects the existing composable fallback on the former geometry.
+    # This helper selects only the plan-time kill-switch fallback. Default
+    # kernel admission is separate and retains the native FP8 FA3 plan.
     if not _gqa_ctx_fp8q_sm90_disabled():
-        return False, "no qualified automatic admission"
+        return False, "composable fallback not requested"
     table = _gqa_fp8q_sm90_dispatch_table()
     if table is None:
         return False, "dispatch allowlist unavailable"
@@ -2845,7 +2850,7 @@ def _gqa_ctx_fp8q_sm90_backend_order(
 def _gqa_ctx_fp8q_sm90_stats() -> Dict[str, Any]:
     """Introspection for benchmarks and tests: per-process plan/run census and
     build state of the specialized SM90 fp8-Q context kernel (one JIT module,
-    five kernels, no per-shape variants)."""
+    no per-shape compilation)."""
     stats: Dict[str, Any] = dict(_gqa_ctx_fp8q_sm90_counters)
     stats["module_loaded"] = _gqa_ctx_fp8q_sm90_module is not None
     stats["module_error"] = _gqa_ctx_fp8q_sm90_module_error
@@ -2955,6 +2960,129 @@ def _gqa_ctx_fp8q_sm90_plan_eligibility(
     return None
 
 
+def _gqa_ctx_fp8q_sm90_auto_pages(qo, kv):
+    """Return the logical page count in the frozen mixed-row region, else zero."""
+    if not (qo.device.type == kv.device.type == "cpu" and qo.ndim == kv.ndim == 1):
+        return 0
+    if qo.dtype not in (torch.int32, torch.int64) or kv.dtype not in (
+        torch.int32,
+        torch.int64,
+    ):
+        return 0
+    bounds, lengths = qo.tolist(), kv.tolist()
+    if not (
+        2 <= len(lengths) <= 13 and len(bounds) == len(lengths) + 1 and bounds[0] == 0
+    ):
+        return 0
+    long_rows, short_kv = [], []
+    for start, stop, k in zip(bounds[:-1], bounds[1:], lengths, strict=True):
+        q = stop - start
+        if 2048 <= q <= 8192 and q <= k <= 32768:
+            long_rows.append((q, k))
+        elif 1 <= q <= 8 and q <= k <= 262144:
+            short_kv.append(k)
+        else:
+            return 0
+    if len(long_rows) != 1 or not 196608 <= max(short_kv) <= 262144:
+        return 0
+    q, k = long_rows[0]
+    if q * (2 * k - q + 1) > 720 * max(short_kv) or q * sum(short_kv) > 65536 * max(
+        short_kv
+    ):
+        return 0
+    return sum((k + 15) // 16 for k in lengths)
+
+
+def _gqa_ctx_fp8q_sm90_raw_plan(
+    qo, pi, last, lengths, ids, page_size, *, native_equivalent=False
+):
+    # Work on the original arguments, not the int32 native length mirror.
+    # Python integer subtraction/multiplication cannot wrap. The indices
+    # buffer may have a reserved suffix; it is not part of this plan.
+    def vector(t, n, name):
+        if (
+            t.ndim != 1
+            or t.numel() != n
+            or t.dtype not in (torch.int32, torch.int64, torch.uint32)
+        ):
+            raise ValueError(f"invalid {name} vector")
+        return t.cpu().tolist()
+
+    if page_size <= 0:
+        raise ValueError("page_size must be positive")
+    b = qo.numel() - 1
+    if not 1 <= b <= _GQA_CTX_FP8Q_SM90_MAX_BATCH:
+        raise ValueError("batch outside specialized envelope")
+    cu = vector(qo, b + 1, "qo_indptr")
+    p = vector(pi, b + 1, "paged_kv_indptr")
+    tails = vector(last, b, "last_page_len")
+    lens = None if lengths is None else vector(lengths.flatten(), b, "seq_lens")
+    if ids.ndim != 1 or ids.dtype not in (torch.int32, torch.int64, torch.uint32):
+        raise ValueError("invalid page index vector")
+    if cu[0] != 0 or p[0] != 0 or not 0 < p[-1] <= min(ids.numel(), 2**31 - 1):
+        raise ValueError("invalid indptr start or page end")
+    if not 1 <= cu[-1] <= _GQA_CTX_FP8Q_SM90_MAX_TOTAL_Q:
+        raise ValueError("query end outside specialized envelope")
+    checked_lengths = []
+    for i, tail in enumerate(tails):
+        count = p[i + 1] - p[i]
+        qlen = cu[i + 1] - cu[i]
+        if not 1 <= count <= (2**31 - 1 - 96) // page_size or (
+            lens is None and not 1 <= tail <= page_size
+        ):
+            raise ValueError("invalid page count or last-page length")
+        derived = (count - 1) * page_size + tail
+        k = derived if lens is None else lens[i]
+        if native_equivalent and (not 1 <= tail <= page_size or k != derived):
+            raise ValueError("native paged length mismatch")
+        checked_lengths.append(k)
+        if k > count * page_size:
+            raise NotImplementedError("seq_lens exceeds listed page span")
+        if not (0 <= qlen <= k and 1 <= k <= _GQA_CTX_FP8Q_SM90_MAX_KV_LEN):
+            raise ValueError("invalid query prefix or KV length")
+    # Widen uint32 losslessly for reduction. Never take extrema after an int32 cast.
+    live = ids[: p[-1]]
+    lo, hi = torch.aminmax(live.to(torch.int64) if live.dtype == torch.uint32 else live)
+    if int(lo) < 0 or int(hi) >= _GQA_CTX_FP8Q_SM90_MAX_VT_PAGES:
+        raise ValueError("physical page id outside specialized envelope")
+    return dict(
+        qo=cu, page_indptr=p, kv=checked_lengths, low_page=int(lo), high_page=int(hi)
+    )
+
+
+def _gqa_ctx_fp8q_sm90_scratch_key(state):
+    # All plan-owned operands baked into a launch, including S=1 placeholders.
+    names = (
+        "block_table",
+        "seq_lens",
+        "qo_indptr",
+        "unit_descale",
+        "vt",
+        "po",
+        "pml",
+        "po2",
+        "pml2",
+        "tasks",
+        "guard_dec",
+        "guard_pre",
+        "guard_ext",
+        "repair_flags",
+    )
+    return (
+        state.device_index,
+        state.batch_size,
+        state.cap_rows,
+        state.psplit,
+        state.block_table.shape[1],
+        state.block_table.stride(),
+        state.vt_pages,
+        tuple(
+            (name, getattr(state, name).data_ptr(), getattr(state, name).numel())
+            for name in names
+        ),
+    )
+
+
 def _gqa_ctx_fp8q_sm90_prepare(
     wrapper: Any,
     causal: bool,
@@ -2980,6 +3108,7 @@ def _gqa_ctx_fp8q_sm90_prepare(
     token_pos_in_items_len: int,
     disable_split_kv: bool = False,
     composable_only: bool = False,
+    validated_metadata=None,
 ) -> None:
     """Plan-time half of the dispatch: decide eligibility, JIT-build the
     module (first time in the process), opt the kernels into their dynamic
@@ -2991,6 +3120,13 @@ def _gqa_ctx_fp8q_sm90_prepare(
     only launches. One host sync (paged_kv_indices.max()) sizes the V^T
     scratch."""
     counters = _gqa_ctx_fp8q_sm90_counters
+    if validated_metadata is not None:
+        # Private metadata uses checked wide values; native operands stay untouched.
+        qo_indptr_host = torch.tensor(validated_metadata["qo"], dtype=torch.int64)
+        paged_kv_indptr_host = torch.tensor(
+            validated_metadata["page_indptr"], dtype=torch.int64
+        )
+        kv_lens_arr_host = torch.tensor(validated_metadata["kv"], dtype=torch.int64)
     wrapper._gqa_ctx_fp8q_sm90_state = None
     wrapper._gqa_ctx_fp8q_sm90_row_seq = None
     wrapper._gqa_ctx_fp8q_sm90_row_seq_batch = None
@@ -3002,7 +3138,7 @@ def _gqa_ctx_fp8q_sm90_prepare(
     # inside a CUDA-graph capture (the dequant fallback cannot be captured
     # anyway, so the map is useless there).
     try:
-        if not (
+        if not getattr(wrapper, "auto_pages", 0) and not (
             hasattr(torch.cuda, "is_current_stream_capturing")
             and torch.cuda.is_current_stream_capturing()
         ):
@@ -3157,7 +3293,18 @@ def _gqa_ctx_fp8q_sm90_prepare(
         return
     # One host sync, at plan time: the V^T scratch must cover every physical
     # page the batch references (the kernel reads V through it).
-    vt_pages = int(paged_kv_indices[:num_indices].max().item()) + 1
+    auto_pages = getattr(wrapper, "auto_pages", 0)
+    if validated_metadata is None:
+        live_ids = paged_kv_indices[:num_indices]
+        low, high = torch.aminmax(
+            live_ids.to(torch.int64) if live_ids.dtype == torch.uint32 else live_ids
+        )
+    else:
+        low, high = validated_metadata["low_page"], validated_metadata["high_page"]
+    vt_pages = int(high) + 1
+    if int(low) < 0 or (auto_pages and vt_pages > 2 * auto_pages):
+        _gqa_ctx_fp8q_sm90_fallback("plan: active page coverage")
+        return
     if vt_pages > _GQA_CTX_FP8Q_SM90_MAX_VT_PAGES:
         counters["plans_ineligible"] += 1
         _gqa_ctx_fp8q_sm90_fallback("plan: V^T scratch bound exceeded")
@@ -3172,38 +3319,67 @@ def _gqa_ctx_fp8q_sm90_prepare(
 
     # Buffer-capacity rows: in CUDA-graph mode size for the wrapper's fixed
     # row capacity so replans never have to swap pointers under a capture.
-    cap_rows = max(int(total_num_rows), int(max_total_num_rows or 0))
-    psplit = int(module.plan_psplit(int(total_num_rows), max_seqlen_q, batch_size))
+    graph_mode = bool(getattr(wrapper, "is_cuda_graph_enabled", False))
+    cap_rows = (
+        int(max_total_num_rows)
+        if graph_mode and max_total_num_rows is not None
+        else int(total_num_rows)
+    )
+    if not total_num_rows <= cap_rows <= 2**31 - 1 - 15:
+        _gqa_ctx_fp8q_sm90_fallback("plan: row capacity")
+        return
+    bufs = dict(getattr(wrapper, "_gqa_ctx_fp8q_sm90_bufs", {}))
+    p = paged_kv_indptr_host.tolist()
+    nb = max(stop - start for start, stop in zip(p[:-1], p[1:], strict=True))
+    bt = bufs.get("block_table")
+    reuse_bt = (
+        bt is not None
+        and bt.device == device
+        and bt.shape[0] >= batch_size
+        and bt.shape[1] >= nb
+        and bt.is_contiguous()
+    )
+    if reuse_bt:
+        nb = int(bt.shape[1])
+    elif graph_mode and bt is not None:
+        _gqa_ctx_fp8q_sm90_fallback("plan: graph-retained workspace capacity")
+        return
+    if not 1 <= nb <= (2**31 - 1 - 96) // 16:
+        _gqa_ctx_fp8q_sm90_fallback("plan: block table grid")
+        return
+    retained = getattr(wrapper, "_gqa_ctx_fp8q_sm90_capture_contract", None)
+    # The planner is a heuristic, not a required minimum split count. Both
+    # S=1 and dynamic S>1 handle long rows; decode is always present.
+    psplit = (
+        retained[3]
+        if retained is not None
+        else int(module.plan_psplit(cap_rows, max_seqlen_q, batch_size, nb))
+    )
+    if not 1 <= psplit <= 32:
+        _gqa_ctx_fp8q_sm90_fallback("plan: invalid split count")
+        return
     npt = int(module.plan_num_tasks(cap_rows, batch_size))
 
-    bufs = dict(getattr(wrapper, "_gqa_ctx_fp8q_sm90_bufs", {}))
-
-    graph_mode = bool(getattr(wrapper, "is_cuda_graph_enabled", False))
-
-    # Launch-schedule coverage under CUDA graphs: a capture bakes the kernel
-    # LAUNCHES of its plan, not only their buffer pointers. The launcher skips
-    # the split-KV decode kernels and their merge on a pure single-request
-    # prefill step (batch 1, q_len > 16), so a replan that crosses that
-    # boundary in either direction would replay a capture whose launch set
-    # cannot cover the new rows (e.g. 32 captured prefill rows replanned to 16
-    # decode-class rows emit no prefill tasks and no decode kernels: nothing
-    # writes the output). Decline the crossing replan; per the documented
-    # declined-replan contract the caller re-captures.
-    if graph_mode:
-        sched_all_prefill = (
-            batch_size == 1 and int(total_num_rows) > _GQA_CTX_FP8Q_SM90_BQ
+    # Check byte products in Python integers before allocating scratch. The
+    # 3072 MiB planner budget applies only to the prefill numerator.
+    d = 64 * batch_size * 16 * 8
+    f = psplit * cap_rows * 8 if psplit > 1 else 0
+    if not (
+        1 <= npt <= 2**31 - 1 - 128
+        and f * 128 * 4 <= 3072 * 1024**2
+        and max(
+            d * 128 * 4,
+            f * 128 * 4,
+            8 * npt,
+            4 * nb * batch_size,
+            2048 * vt_pages,
+            8 * cap_rows,
+            12 * batch_size,
         )
-        prev_sched = getattr(wrapper, "_gqa_ctx_fp8q_sm90_sched", None)
-        if prev_sched is not None and prev_sched != sched_all_prefill:
-            counters["plans_ineligible"] += 1
-            _gqa_ctx_fp8q_sm90_fallback("plan: graph-retained launch schedule")
-            logger.info_once(
-                "gqa_context_fp8_paged_sm90: not dispatched for this plan (a "
-                "CUDA-graph replan crossed the single-request prefill "
-                "boundary, which changes the captured kernel launch set); "
-                "the stock path serves it — re-capture to use the kernel"
-            )
-            return
+        <= 2**63 - 1
+    ):
+        _gqa_ctx_fp8q_sm90_fallback("plan: workspace product or task grid")
+        return
 
     def _buf(name, numel, dtype):
         t = bufs.get(name)
@@ -3224,6 +3400,12 @@ def _gqa_ctx_fp8q_sm90_prepare(
     hd = _GQA_CTX_FP8Q_SM90_HEAD_DIM
     bq = _GQA_CTX_FP8Q_SM90_BQ
     try:
+        guard_dec = _buf("guard_dec", 20 * nsp * batch_size * bq * hq, torch.uint8)
+        guard_pre = _buf(
+            "guard_pre", 20 * psplit * cap_rows * hq if psplit > 1 else 1, torch.uint8
+        )
+        guard_ext = _buf("guard_ext", 12 * batch_size, torch.uint8)
+        repair_flags = _buf("repair_flags", hq * cap_rows, torch.uint8)
         po = _buf("po", nsp * batch_size * bq * hq * hd, torch.float32)
         pml = _buf("pml", nsp * batch_size * bq * hq * 2, torch.float32)
         if psplit > 1:
@@ -3248,37 +3430,25 @@ def _gqa_ctx_fp8q_sm90_prepare(
             prev_vt = bufs.get("vt")
             if prev_vt is not None:
                 vt_pages = max(vt_pages, prev_vt.numel() // 2048)
+        if auto_pages and vt_pages > 2 * auto_pages:
+            _gqa_ctx_fp8q_sm90_fallback("plan: graph high-water page coverage")
+            return
         vt = _buf("vt", vt_pages * 2048, torch.uint8)[: vt_pages * 2048]
         tasks = _buf("tasks", 2 * npt, torch.int32)
         seq_lens_buf = _buf("seq_lens", batch_size, torch.int32)
-        if graph_mode:
+        native_cu = wrapper._qo_indptr_buf
+        copy_cu = (
+            graph_mode
+            or native_cu.dtype != torch.int32
+            or native_cu.device != device
+            or not native_cu.is_contiguous()
+        )
+        if copy_cu:
             cu = _buf("qo_indptr", batch_size + 1, torch.int32)[: batch_size + 1]
         else:
-            cu = wrapper._qo_indptr_buf
+            cu = native_cu
 
-        nb = 0
-        if batch_size:
-            nb = int(
-                (
-                    paged_kv_indptr_host[1 : batch_size + 1]
-                    - paged_kv_indptr_host[:batch_size]
-                ).max()
-            )
-        nb = max(nb, 1)
-        bt = bufs.get("block_table")
-        if (
-            bt is not None
-            and bt.device == device
-            and bt.shape[0] >= batch_size
-            and bt.shape[1] >= nb
-        ):
-            # refresh the retained table in place (the builder zero-pads the
-            # unused tails; the kernel never reads past a request's page
-            # count), keeping its pointer stable for retained captures
-            nb = int(bt.shape[1])
-        else:
-            if bt is not None and graph_mode:
-                raise _GqaCtxFp8qSm90Capacity("block_table")
+        if not reuse_bt:
             bt = torch.empty((batch_size, nb), dtype=torch.int32, device=device)
             bufs["block_table"] = bt
             counters["workspace_allocs"] += 1
@@ -3318,7 +3488,7 @@ def _gqa_ctx_fp8q_sm90_prepare(
             paged_kv_indptr_host, paged_kv_indices, batch_size, device, out=block_table
         )
         seq_lens_dev.copy_(kv_lens_arr_host[:batch_size], non_blocking=True)
-        if graph_mode:
+        if copy_cu:
             cu.copy_(qo_indptr_host, non_blocking=True)
         unit_descale.fill_(1.0)
 
@@ -3333,8 +3503,13 @@ def _gqa_ctx_fp8q_sm90_prepare(
     wrapper._gqa_ctx_fp8q_sm90_state = SimpleNamespace(
         batch_size=batch_size,
         total_q=int(total_num_rows),
+        cap_rows=cap_rows,
         max_seqlen_q=max_seqlen_q,
         psplit=psplit,
+        guard_dec=guard_dec,
+        guard_pre=guard_pre,
+        guard_ext=guard_ext,
+        repair_flags=repair_flags,
         qo_indptr=cu,
         vt_pages=vt_pages,
         block_table=block_table,
@@ -3349,10 +3524,10 @@ def _gqa_ctx_fp8q_sm90_prepare(
         device_index=device_index,
     )
     if graph_mode:
-        # record the armed plan's launch-schedule class: a capture made now
-        # bakes this launch set, and the guard above declines any replan that
-        # would cross it
-        wrapper._gqa_ctx_fp8q_sm90_sched = sched_all_prefill
+        # Kept for existing staged-state transfer sites, not a decode gate.
+        wrapper._gqa_ctx_fp8q_sm90_sched = _gqa_ctx_fp8q_sm90_scratch_key(
+            wrapper._gqa_ctx_fp8q_sm90_state
+        )
     counters["plans_prepared"] += 1
 
 
@@ -3425,8 +3600,17 @@ def _gqa_ctx_fp8q_sm90_run_eligibility(
         window_left = getattr(wrapper, "_window_left", -1)
     if window_left is not None and window_left >= 0:
         return f"window_left={window_left}"
+    launch_rows = state.total_q
+    if (
+        wrapper._requested_backend == "specialized"
+        and wrapper.is_cuda_graph_enabled
+        and torch.cuda.is_current_stream_capturing()
+    ):
+        if q.ndim != 3 or not state.total_q <= q.shape[0] <= state.cap_rows:
+            return "graph query launch capacity"
+        launch_rows = q.shape[0]
     expected_shape = (
-        state.total_q,
+        launch_rows,
         _GQA_CTX_FP8Q_SM90_NUM_QO_HEADS,
         _GQA_CTX_FP8Q_SM90_HEAD_DIM,
     )
@@ -3528,7 +3712,15 @@ def _gqa_ctx_fp8q_sm90_dispatch(
     stock path allocates it in the same place)."""
     global _gqa_ctx_fp8q_sm90_announced
     # A process-wide module cache or retained scratch is not a kernel opt-in.
-    if wrapper._requested_backend != "specialized":
+    native_auto = (
+        wrapper._requested_backend == "auto"
+        and getattr(wrapper, "_gqa_ctx_fp8q_sm90_auto", False)
+        and wrapper._backend == "fa3"
+        and wrapper._jit_module is None
+        and wrapper._plan_info is not None
+        and wrapper._cached_module is not None
+    )
+    if wrapper._requested_backend != "specialized" and not native_auto:
         return None
     state = getattr(wrapper, "_gqa_ctx_fp8q_sm90_state", None)
     if state is None:
@@ -3569,6 +3761,18 @@ def _gqa_ctx_fp8q_sm90_dispatch(
             skip_softmax_threshold_scale_factor,
             extra_args,
         )
+        if native_auto and reason is None:
+            if not all(
+                s is None
+                or (isinstance(s, (int, float)) and not isinstance(s, bool) and s == 1)
+                for s in (q_scale, k_scale, v_scale)
+            ):
+                reason = "non-unit or tensor descale"
+            elif (
+                max(k_cache.shape[0], v_cache.shape[0])
+                > _GQA_CTX_FP8Q_SM90_MAX_VT_PAGES
+            ):
+                reason = "physical cache capacity"
         qds = kds = vds = None
         if reason is None:
             qds, reason = _gqa_ctx_fp8q_sm90_descale_arg(q_scale, state, "q_scale")
@@ -3619,15 +3823,23 @@ def _gqa_ctx_fp8q_sm90_dispatch(
         state.pml2,
         state.tasks,
         state.psplit,
+        state.guard_dec,
+        state.guard_pre,
+        state.guard_ext,
+        state.repair_flags,
     )
     counters["runs_dispatched"] += 1
     _gqa_ctx_fp8q_sm90_backend_dispatches["specialized"] += 1
     if capturing:
         counters["runs_dispatched_capturing"] += 1
         if wrapper.is_cuda_graph_enabled:
-            wrapper._gqa_ctx_fp8q_sm90_capture_rows = min(
-                state.total_q,
-                getattr(wrapper, "_gqa_ctx_fp8q_sm90_capture_rows", state.total_q),
+            L = int(q.shape[0])
+            previous = getattr(wrapper, "_gqa_ctx_fp8q_sm90_capture_rows", None)
+            wrapper._gqa_ctx_fp8q_sm90_capture_rows = (
+                L if previous is None else min(previous, L)
+            )
+            wrapper._gqa_ctx_fp8q_sm90_capture_contract = (
+                wrapper._gqa_ctx_fp8q_sm90_sched
             )
     if not _gqa_ctx_fp8q_sm90_announced:
         # one line per process so a measurement can name the kernel behind
@@ -4733,6 +4945,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
         # `auto` is re-resolved on every plan() (its answer depends on plan
         # arguments such as window_left); _backend holds the resolved value.
         self._requested_backend = backend
+        self._gqa_ctx_fp8q_sm90_bufs: Dict[str, torch.Tensor] = {}
+        self._gqa_ctx_fp8q_sm90_capture_contract: Optional[tuple] = None
         self._backend = backend
         self._plan_info = None
         self._cuda_graph_backend: Optional[str] = None
@@ -5113,7 +5327,18 @@ class BatchPrefillWithPagedKVCacheWrapper:
         paged_kv_last_page_len = paged_kv_last_page_len.contiguous()
         if seq_lens is not None:
             seq_lens = seq_lens.contiguous()
-        # paged_kv_indices is only length-checked here, so it is left as given.
+        if (
+            self._requested_backend == "specialized"
+            and not _gqa_ctx_fp8q_sm90_disabled()
+        ):
+            _gqa_ctx_fp8q_sm90_raw_plan(
+                qo_indptr,
+                paged_kv_indptr,
+                paged_kv_last_page_len,
+                seq_lens,
+                paged_kv_indices,
+                page_size,
+            )
 
         batch_size = len(qo_indptr) - 1
         qo_indptr_host = qo_indptr.to("cpu")
@@ -5352,8 +5577,11 @@ class BatchPrefillWithPagedKVCacheWrapper:
             page size 16, NHD, causal chunked prefill, per-sequence float32
             descales, batch <= 128, total query tokens <= 32768, kv_len <=
             262144). An explicit plan or call it cannot serve raises.
-            Auto retains stock backend resolution; no current performance
-            region qualifies the precision-corrected kernel for auto selection.
+            Auto may use this kernel on full H200 GPUs for bounded mixed
+            batches with one long query and short queries over long KV caches.
+            The limits are described in gqa_fp8q_sm90_dispatch.json.
+            Other shapes, non-unit or tensor descales, and unsupported run
+            arguments retain the native FP8 FA3 path.
             ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` refuses explicit
             specialization. If set before an eligible auto plan, it selects
             the existing dequantisation + stock FA2 fallback. Clearing it
@@ -5530,12 +5758,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 q_data_type = torch.bfloat16
             else:
                 _gqa_ctx_fp8q_sm90_fallback(f"auto: {_auto_reason}")
-                logger.info_once(
-                    "gqa_context_fp8_paged_sm90: backend='auto' does not "
-                    "route to 'specialized' for this plan (%s); the stock "
-                    "auto resolution serves it",
-                    _auto_reason,
-                )
+                # Ordinary auto retains its native FP8 planner. Candidate
+                # admission, if any, is a separate decision below.
         if self._batch_invariant is not None:
             _check_batch_invariant_paged_dtypes(q_data_type, kv_data_type, o_data_type)
             self._batch_invariant.refuse(
@@ -5609,6 +5833,27 @@ class BatchPrefillWithPagedKVCacheWrapper:
         if fixed_split_size is None:
             fixed_split_size = -1
 
+        # Keep raw inputs for specialized validation; common planning can cast
+        # lengths and bind int32 graph mirrors. Do not validate those instead.
+        raw_fp8_plan = (
+            qo_indptr,
+            paged_kv_indptr,
+            paged_kv_last_page_len,
+            seq_lens,
+            paged_kv_indices,
+            page_size,
+        )
+        raw_fp8_checked = None
+        if _gqa_ctx_fp8q_sm90_armed_explicit:
+            if fixed_split_size > 0:
+                raise NotImplementedError(
+                    "backend='specialized' does not implement fixed_split_size"
+                )
+            try:
+                raw_fp8_checked = _gqa_ctx_fp8q_sm90_raw_plan(*raw_fp8_plan)
+            except NotImplementedError as exc:
+                _gqa_ctx_fp8q_sm90_fallback(str(exc))
+                raise
         # Reject incompatible graph replans before changing any accepted plan state.
         qo_indptr = qo_indptr.contiguous()
         qo_indptr_host = qo_indptr.to("cpu")
@@ -5763,48 +6008,111 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 f"{self._jit_use_token_head_sf}, plan() passed use_token_head_sf={use_token_head_sf}"
             )
 
-        candidate = None
-        if capture_rows is not None:
-            # The graph bypasses Python. Test the actual prepare decision,
-            # not just its geometry allowlist, before common plan state or
-            # the caller's graph buffers are touched.
-            reason = None
-            if not _gqa_ctx_fp8q_sm90_armed_explicit or planned_backend != "fa2":
-                reason = "graph-retained specialized provider"
-            elif _gqa_ctx_fp8q_sm90_disabled():
-                reason = "kill switch"
-            elif batch_size != self._fixed_batch_size:
-                reason = "graph-retained batch size"
-            elif (
-                batch_size == 1 and total_num_rows > _GQA_CTX_FP8Q_SM90_BQ
-            ) != getattr(self, "_gqa_ctx_fp8q_sm90_sched", None):
-                reason = "graph-retained launch schedule"
-            elif total_num_rows > capture_rows:
-                reason = "graph-retained query/output capacity"
-            elif len(paged_kv_indices) > len(self._paged_kv_indices_buf):
-                reason = "graph-retained index capacity"
-            if reason is not None:
-                _gqa_ctx_fp8q_sm90_fallback(f"plan: {reason}")
-                raise NotImplementedError(f"{reason}; use a new CUDA graph wrapper")
-            if kv_lens_arr_host is None:
-                paged_kv_indptr_host, paged_kv_last_page_len_host, kv_lens_arr_host = (
-                    _paged_kv_host_metadata(
-                        paged_kv_indptr, paged_kv_last_page_len, seq_lens, page_size
+        native_candidate = (
+            self._requested_backend == "auto"
+            and _gqa_fp8q_contract_ok
+            and not _gqa_ctx_fp8q_sm90_armed
+            and planned_backend == auto_backend == "fa3"
+            and not _gqa_ctx_fp8q_sm90_disabled()
+            and self._kv_layout == "NHD"
+            and (num_qo_heads, num_kv_heads, head_dim_qk, head_dim_vo, page_size)
+            == (8, 1, 128, 128, 16)
+            and causal
+            and pos_encoding_mode == "NONE"
+            and not use_fp16_qk_reduction
+            and window_left == -1
+            and logits_soft_cap == 0
+            and (
+                sm_scale is None
+                or (
+                    type(sm_scale) in (int, float)
+                    and sm_scale == _GQA_CTX_FP8Q_SM90_SM_SCALE
+                )
+            )
+            and seq_lens_q is None
+            and block_tables is None
+            and prefix_len_ptr is None
+            and token_pos_in_items_ptr is None
+            and max_item_len_ptr is None
+            and not token_pos_in_items_len
+            and getattr(self, "_sinks", None) is None
+            and not self._variant_owns_mask
+            and custom_mask is None
+            and packed_custom_mask is None
+            and (not self.is_cuda_graph_enabled or self._custom_mask_buf is None)
+            and fixed_split_size == -1
+            and not disable_split_kv
+            and uniform_q_len is None
+            and paged_kv_indices.ndim == 1
+            and all(
+                t.dtype == torch.int32
+                for t in (
+                    qo_indptr,
+                    paged_kv_indptr,
+                    paged_kv_indices,
+                    paged_kv_last_page_len,
+                )
+            )
+            and (
+                not self.is_cuda_graph_enabled
+                or all(
+                    t.dtype == torch.int32
+                    for t in (
+                        self._qo_indptr_buf,
+                        self._paged_kv_indptr_buf,
+                        self._paged_kv_indices_buf,
+                        self._paged_kv_last_page_len_buf,
                     )
                 )
-            candidate = SimpleNamespace(
+            )
+            and (
+                seq_lens is None
+                or seq_lens.dtype in (torch.int32, torch.int64, torch.uint32)
+            )
+        )
+
+        def prepare_candidate(auto):
+            pages = 0
+            checked = raw_fp8_checked
+            if auto:
+                # Cheap negative filters precede any page-index scan or host readback.
+                if not _gqa_ctx_fp8q_sm90_auto_pages(qo_indptr_host, kv_lens_arr_host):
+                    return None
+                props = torch.cuda.get_device_properties(self.device)
+                if not (
+                    props.name == "NVIDIA H200"
+                    and props.multi_processor_count == 132
+                    and props.total_memory >= 130 * 1024**3
+                ):
+                    return None
+                try:
+                    checked = _gqa_ctx_fp8q_sm90_raw_plan(
+                        *raw_fp8_plan, native_equivalent=True
+                    )
+                except (ValueError, NotImplementedError) as exc:
+                    _gqa_ctx_fp8q_sm90_fallback(f"plan: {exc}")
+                    return None
+                pages = _gqa_ctx_fp8q_sm90_auto_pages(
+                    torch.tensor(checked["qo"], dtype=torch.int64),
+                    torch.tensor(checked["kv"], dtype=torch.int64),
+                )
+                if not pages:
+                    return None
+            staged = SimpleNamespace(
                 device=self.device,
-                is_cuda_graph_enabled=True,
+                is_cuda_graph_enabled=self.is_cuda_graph_enabled,
                 defer_metadata=True,
+                auto_pages=pages,
                 _kv_layout=self._kv_layout,
                 _jit_module=self._jit_module,
-                _gqa_ctx_fp8q_sm90_sched=getattr(
-                    self, "_gqa_ctx_fp8q_sm90_sched", None
+                _qo_indptr_buf=self._qo_indptr_buf,
+                _gqa_ctx_fp8q_sm90_capture_contract=getattr(
+                    self, "_gqa_ctx_fp8q_sm90_capture_contract", None
                 ),
                 _gqa_ctx_fp8q_sm90_bufs=getattr(self, "_gqa_ctx_fp8q_sm90_bufs", {}),
             )
             _gqa_ctx_fp8q_sm90_prepare(
-                candidate,
+                staged,
                 causal,
                 num_qo_heads,
                 num_kv_heads,
@@ -5829,11 +6137,54 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 prefix_len_ptr,
                 token_pos_in_items_len,
                 disable_split_kv,
+                validated_metadata=checked,
             )
-            if candidate._gqa_ctx_fp8q_sm90_state is None:
+            return staged if staged._gqa_ctx_fp8q_sm90_state is not None else None
+
+        candidate = None
+        if capture_rows is not None:
+            # The graph bypasses Python. Test the actual prepare decision,
+            # not just its geometry allowlist, before common plan state or
+            # the caller's graph buffers are touched.
+            reason = None
+            if not (
+                (_gqa_ctx_fp8q_sm90_armed_explicit and planned_backend == "fa2")
+                or (
+                    native_candidate
+                    and getattr(self, "_gqa_ctx_fp8q_sm90_auto", False)
+                    and self._cuda_graph_backend == "fa3"
+                )
+            ):
+                reason = "graph-retained specialized provider"
+            elif _gqa_ctx_fp8q_sm90_disabled():
+                reason = "kill switch"
+            elif batch_size != self._fixed_batch_size:
+                reason = "graph-retained batch size"
+            elif total_num_rows > capture_rows:
+                reason = "graph-retained query/output capacity"
+            elif len(paged_kv_indices) > len(self._paged_kv_indices_buf):
+                reason = "graph-retained index capacity"
+            if reason is not None:
+                _gqa_ctx_fp8q_sm90_fallback(f"plan: {reason}")
+                raise NotImplementedError(f"{reason}; use a new CUDA graph wrapper")
+            if kv_lens_arr_host is None:
+                paged_kv_indptr_host, paged_kv_last_page_len_host, kv_lens_arr_host = (
+                    _paged_kv_host_metadata(
+                        paged_kv_indptr, paged_kv_last_page_len, seq_lens, page_size
+                    )
+                )
+            candidate = prepare_candidate(native_candidate)
+            if candidate is None:
                 raise NotImplementedError(
                     f"{_gqa_ctx_fp8q_sm90_last_fallback or 'plan not prepared'}; "
                     "use a new CUDA graph wrapper"
+                )
+            if (
+                candidate._gqa_ctx_fp8q_sm90_sched
+                != self._gqa_ctx_fp8q_sm90_capture_contract
+            ):
+                raise NotImplementedError(
+                    "graph-retained specialized launch operands changed; use a new CUDA graph wrapper"
                 )
             _journal_fp8_graph_writes(
                 self, candidate, len(paged_kv_indices), len(kv_lens_arr_host)
@@ -5851,6 +6202,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
         else:
             self._gqa_ctx_fp8q_sm90_requested = False
             self._gqa_ctx_fp8q_sm90_explicit = False
+        self._gqa_ctx_fp8q_sm90_auto = False
         self._eagle_verify_fp8kv_sm90_state = None
         # A candidate replan is committed only after the common planner succeeds.
         # Keep the accepted specialized plan available if that planner refuses.
@@ -6354,6 +6706,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                         token_pos_in_items_len,
                         disable_split_kv=disable_split_kv,
                         composable_only=not _gqa_ctx_fp8q_sm90_armed_explicit,
+                        validated_metadata=raw_fp8_checked,
                     )
         if (
             getattr(self, "_gqa_ctx_fp8q_sm90_explicit", False)
@@ -6551,9 +6904,24 @@ class BatchPrefillWithPagedKVCacheWrapper:
             self._cuda_graph_backend = self._backend
 
         if candidate is not None:
-            # Common planning, including any retained cuDNN mirrors, succeeded.
-            # This last in-place refresh is itself covered by the journal.
+            # A retained-capture refresh failure must reach the rollback decorator.
             candidate.refresh_metadata()
+        elif native_candidate:
+            # The FP8 FA3 plan is complete. No candidate operation below writes
+            # native scheduling state, even if metadata staging fails part-way.
+            try:
+                candidate = prepare_candidate(True)
+                if candidate is not None:
+                    candidate.refresh_metadata()
+            except Exception as exc:
+                candidate = None
+                _gqa_ctx_fp8q_sm90_fallback(f"optional auto preparation: {exc}"[:300])
+        if native_candidate and candidate is not None:
+            self._gqa_ctx_fp8q_sm90_state = candidate._gqa_ctx_fp8q_sm90_state
+            self._gqa_ctx_fp8q_sm90_bufs = candidate._gqa_ctx_fp8q_sm90_bufs
+            if self.is_cuda_graph_enabled:
+                self._gqa_ctx_fp8q_sm90_sched = candidate._gqa_ctx_fp8q_sm90_sched
+            self._gqa_ctx_fp8q_sm90_auto = True
 
     @flashinfer_api
     def prewarm_paged_kv_stride_variant(self, variant: str = "independent") -> None:
@@ -6828,6 +7196,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
               (``lse_layout="NH"``, default) or ``[num_qo_heads, qo_indptr[-1]]``
               (``"HN"``), in the base selected by :attr:`lse_base`.
         """
+        requested_pdl = enable_pdl
         if enable_pdl is None:
             enable_pdl = device_support_pdl(q.device)
         k_cache, v_cache = _unpack_paged_kv_cache(paged_kv_cache, self._kv_layout)
@@ -6851,6 +7220,46 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 use_fp16_softmax=use_fp16_softmax,
                 uses_spcompress=uses_spcompress,
             )
+        if getattr(self, "_gqa_ctx_fp8q_sm90_auto", False):
+            if (
+                lse is None
+                and requested_pdl is not True
+                and use_fp16_softmax is None
+                and uses_spcompress is None
+                and self._window_left == -1
+                and window_left in (None, -1)
+                and self._prefix_len_ptr is None
+                and self._custom_mask_buf is None
+                and getattr(self, "_sinks", None) is None
+                and (
+                    self._sm_scale is None
+                    or (
+                        type(self._sm_scale) in (float, int)
+                        and self._sm_scale == _GQA_CTX_FP8Q_SM90_SM_SCALE
+                    )
+                )
+            ):
+                result = _gqa_ctx_fp8q_sm90_dispatch(
+                    self,
+                    q,
+                    k_cache,
+                    v_cache,
+                    out,
+                    q_scale,
+                    k_scale,
+                    v_scale,
+                    return_lse,
+                    window_left,
+                    sinks,
+                    kv_cache_sf,
+                    skip_softmax_threshold_scale_factor,
+                    args,
+                )
+                if result is not None:
+                    return result
+            else:
+                _gqa_ctx_fp8q_sm90_fallback("run: native call options")
+            # Nothing launched. Leave the original arguments for native FP8.
         if (
             getattr(self, "_gqa_ctx_fp8q_sm90_requested", False)
             and getattr(self, "_gqa_ctx_fp8q_sm90_explicit", False)
@@ -6888,6 +7297,13 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     "stock fp8 kernels, while this plan's fallback "
                     "dequantises Q to bf16 and would silently drop them. "
                     "Pass q_scale=, k_scale= and v_scale= keywords instead."
+                )
+            if getattr(self, "_gqa_ctx_fp8q_sm90_explicit", False):
+                check_trtllm_gen_sm107_only_feature(
+                    use_fp16_softmax, "use_fp16_softmax", q.device
+                )
+                check_trtllm_gen_sm107_only_feature(
+                    uses_spcompress, "uses_spcompress", q.device
                 )
             # fp8 Q on the SM90 paged route, armed by backend="specialized"
             # or a fallback-only auto plan. Explicit specialization launches

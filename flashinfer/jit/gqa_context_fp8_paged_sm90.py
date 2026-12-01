@@ -17,17 +17,15 @@ limitations under the License.
 from . import env as jit_env
 from .core import JitSpec, gen_jit_spec, sm90a_nvcc_flags
 
-# ``gen_jit_spec`` compiles every module with ``-use_fast_math``. This kernel's
-# numbers (performance and the disclosed fp8-PV accuracy record) were measured
-# from a plain ``-O3`` nvcc build, so the three precision knobs that
-# ``-use_fast_math`` implies are explicitly restored (nvcc honours the last
-# occurrence); ``exp2f`` lowers to ``ex2.approx.f32`` either way.
-_PRECISE_MATH_FLAGS = ["--prec-div=true", "--prec-sqrt=true", "--ftz=false"]
+# Keep IEEE division, square root, and subnormal handling for the numerical
+# guard and repair path. Intentional approximate PTX exponentials remain local
+# to the fast kernel; compiler-wide fast math is not appropriate here.
 
 
 def gen_gqa_context_fp8_paged_sm90_module() -> JitSpec:
     return gen_jit_spec(
         "gqa_context_fp8_paged_sm90",
         [jit_env.FLASHINFER_CSRC_DIR / "gqa_context_fp8_paged_sm90.cu"],
-        extra_cuda_cflags=sm90a_nvcc_flags + _PRECISE_MATH_FLAGS,
+        extra_cuda_cflags=sm90a_nvcc_flags,
+        use_fast_math=False,
     )

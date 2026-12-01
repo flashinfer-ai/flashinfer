@@ -149,7 +149,7 @@ def test_dispatch_table_loads_and_matches_guard_constants():
     assert table["kill_switch"] == DISABLE_ENV
     assert "specialized" in table["backends"]
     op = table["ops"]["context"]
-    assert op["auto_admission"] is False
+    assert op["auto_admission"] is True
     assert op["num_qo_heads"] == H_QO
     assert op["num_kv_heads"] == H_KV
     assert op["head_dim"] == HEAD_DIM
@@ -167,7 +167,7 @@ def test_auto_composable_requires_plan_time_disable_and_matching_geometry(monkey
     ok, reason = _gqa_ctx_fp8q_sm90_auto_composable(
         H_QO, H_KV, HEAD_DIM, HEAD_DIM, PAGE, "NHD", True
     )
-    assert not ok and "no qualified" in reason
+    assert not ok and "composable fallback not requested" in reason
     monkeypatch.setenv(DISABLE_ENV, "1")
     ok, reason = _gqa_ctx_fp8q_sm90_auto_composable(
         H_QO, H_KV, HEAD_DIM, HEAD_DIM, PAGE, "NHD", True
@@ -572,7 +572,7 @@ def test_graph_capture_replays_bitwise_equal_to_eager():
 
 
 @pytest.mark.parametrize(
-    "q_len,kv_len", [(4, 4096), (12, 4096), (32, 4096), (8192, 32768)]
+    "q_len,kv_len", [(4, 4096), (12, 4096), (32, 4096), (8192, 8192), (8192, 32768)]
 )
 def test_raw_score_range_and_unit_pv(q_len, kv_len):
     _sm90_or_skip()
@@ -583,7 +583,8 @@ def test_raw_score_range_and_unit_pv(q_len, kv_len):
     b["v_cache"].view(torch.uint8).fill_(0x38)  # constant 1
     w = _plan_wrapper(b, device)
     if q_len == 8192:
-        assert w._gqa_ctx_fp8q_sm90_state.psplit == 1
+        # Cover both unsplit accumulation and the corrected long-KV split path.
+        assert w._gqa_ctx_fp8q_sm90_state.psplit == (1 if kv_len == 8192 else 4)
     scale = torch.tensor([[1 / 32]], device=device)
     out = w.run(b["q"], (b["k_cache"], b["v_cache"]), q_scale=scale, k_scale=scale)
     torch.testing.assert_close(out, torch.ones_like(out), atol=0, rtol=0)
@@ -629,7 +630,7 @@ def test_refused_captured_replan_preserves_last_plan(monkeypatch):
 
     state = w._gqa_ctx_fp8q_sm90_state
     for rows, disabled, opts, reason in (
-        (16, False, {}, "launch schedule"),
+        (33, False, {}, "query/output capacity"),
         (24, True, {}, "kill switch"),
         (24, False, {"disable_split_kv": True}, "disable_split_kv"),
     ):
@@ -1369,26 +1370,38 @@ def test_disable_split_kv_declines_specialized():
     assert any("disable_split_kv" in r for r in stats["fallback_reasons"]), stats
 
 
-def test_graph_replan_across_prefill_boundary_declines():
-    """A CUDA graph bakes its plan's kernel LAUNCH SET, not only buffer
-    pointers: the launcher skips the split-KV decode kernels on a pure
-    single-request prefill step (batch 1, q_len > 16). A graph-mode replan
-    that crosses that boundary is declined (the capture could not cover the
-    new rows); a same-class replan still arms."""
+def test_graph_replan_across_prefill_boundary_preserves_capture():
+    """Live metadata can move between prefill and decode within captured capacity."""
     _sm90_or_skip()
     device = torch.device("cuda:0")
-    big = _make_batch([32], [64], device)
-    wrapper = _plan_wrapper(big, device, use_cuda_graph=True)
-    out = wrapper.run(big["q"], (big["k_cache"], big["v_cache"]))
-    assert _gqa_ctx_fp8q_sm90_stats()["runs_dispatched"] == 1
-    assert _matched_ratio(out, _reference(big)) >= MATCHED
+    batch = _make_batch([32], [10003], device)
+    wrapper = _plan_wrapper(batch, device, use_cuda_graph=True)
+    q = batch["q"]
+    kv = (batch["k_cache"], batch["v_cache"])
+    # Keep original request metadata apart from the writable graph mirrors.
+    indices = batch["kv_indices"].clone()
+    indptr = batch["kv_indptr"].clone()
+    last = batch["last_page_len"].clone()
+    wrapper.run(q, kv)
+    state = wrapper._gqa_ctx_fp8q_sm90_state
+    assert state.psplit == 2
+    out = torch.empty_like(q, dtype=torch.bfloat16)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        wrapper.run(q, kv, out=out)
+    captured = wrapper._gqa_ctx_fp8q_sm90_capture_contract
+    pointers = {
+        name: value.data_ptr()
+        for name, value in wrapper._gqa_ctx_fp8q_sm90_bufs.items()
+    }
 
-    def _replan(b):
+    for rows in (8, 9, 16, 17, 24, 32):
+        cu = batch["qo_indptr"].new_tensor([0, rows])
         wrapper.plan(
-            b["qo_indptr"],
-            b["kv_indptr"],
-            b["kv_indices"],
-            b["last_page_len"],
+            cu,
+            indptr,
+            indices,
+            last,
             H_QO,
             H_KV,
             HEAD_DIM,
@@ -1398,23 +1411,31 @@ def test_graph_replan_across_prefill_boundary_declines():
             kv_data_type=torch.float8_e4m3fn,
             o_data_type=torch.bfloat16,
         )
-
-    # same class (single-request prefill, fits retained buffers): arms
-    mid = _make_batch([24], [64], device)
-    _replan(mid)
-    assert wrapper._gqa_ctx_fp8q_sm90_state is not None
-    out = wrapper.run(mid["q"], (mid["k_cache"], mid["v_cache"]))
-    assert _matched_ratio(out, _reference(mid)) >= MATCHED
-
-    # crossing to decode-class rows: declined (explicit backend raises; an
-    # auto-armed plan would fall back to the stock path), and the wrapper is
-    # left unarmed
-    short = _make_batch([16], [64], device)
-    with pytest.raises(NotImplementedError, match="launch schedule"):
-        _replan(short)
-    assert wrapper._gqa_ctx_fp8q_sm90_state is None
-    stats = _gqa_ctx_fp8q_sm90_stats()
-    assert any("launch schedule" in r for r in stats["fallback_reasons"]), stats
+        state = wrapper._gqa_ctx_fp8q_sm90_state
+        assert state.psplit == 2
+        assert wrapper._gqa_ctx_fp8q_sm90_capture_contract == captured
+        assert {
+            name: wrapper._gqa_ctx_fp8q_sm90_bufs[name].data_ptr() for name in pointers
+        } == pointers
+        eager = wrapper.run(q[:rows], kv)
+        for field in ("po", "pml", "po2", "pml2"):
+            getattr(state, field).fill_(float("nan"))
+        state.guard_dec.fill_(255)
+        state.guard_pre.fill_(255)
+        out.fill_(123)
+        graph.replay()
+        assert torch.equal(out[:rows], eager)
+        assert torch.all(out[rows:] == 123)
+        assert torch.any(state.repair_flags[: rows * H_QO] == 0)
+        reference_batch = dict(
+            batch,
+            q=q[:rows],
+            qo_indptr=cu,
+            kv_indptr=indptr,
+            kv_indices=indices,
+            last_page_len=last,
+        )
+        assert _matched_ratio(out[:rows], _reference(reference_batch)) >= MATCHED
 
 
 def test_fp8_query_flavor_mismatch_raises():
@@ -1552,3 +1573,192 @@ def test_distinct_large_raw_scores_preserve_attention_weights():
     assert expected.abs().min() > 0.5
     assert torch.isfinite(out).all()
     assert _matched_ratio(out, expected) >= MATCHED
+
+
+@pytest.mark.parametrize("q_len", [1, 9, 17])
+@pytest.mark.parametrize("placement", ["within_k32", "between_k32", "equal_dot"])
+def test_small_qk_contributions_survive_large_common_score(q_len, placement):
+    """Unequal small terms must survive; equal sums must not depend on placement."""
+    _sm90_or_skip()
+    device = torch.device("cuda:0")
+    batch = _make_batch([q_len], [96], device)
+    q = torch.zeros((q_len, H_QO, HEAD_DIM), dtype=torch.float32, device=device)
+    k = torch.zeros((96, HEAD_DIM), dtype=torch.float32, device=device)
+    signs = (1 - 2 * (torch.arange(96, device=device) % 2)).float()
+    if placement == "equal_dot":
+        q[..., 0] = q[..., 96] = 128
+        q[..., 32:64] = 1 / 128
+        k[::2, 0] = 1
+        k[1::2, 96] = 1
+        k[:, 32:64] = 1
+        gap = 0.0  # both classes have the exact dyadic dot 128.25
+    else:
+        indices = list(range(1, 32)) if placement == "within_k32" else [32, 64, 96]
+        q[..., 0] = 256
+        q[..., indices] = 1 / 128
+        k[:, 0] = 1
+        k[:, indices] = signs[:, None]
+        gap = len(indices) / 128
+    batch["q"].copy_(q)
+    batch["k_cache"].copy_(k.reshape_as(batch["k_cache"]))
+    batch["v_cache"].copy_(
+        signs[:, None].expand(-1, HEAD_DIM).reshape_as(batch["v_cache"])
+    )
+    wrapper = _plan_wrapper(batch, device, use_cuda_graph=True)
+    # Use the stored float32 descale in the analytic oracle.
+    descale = torch.tensor([math.sqrt(HEAD_DIM)], dtype=torch.float32, device=device)
+    stored_descale = float(descale.cpu()[0])
+    expected = []
+    for visible in range(97 - q_len, 97):
+        plus, minus = (visible + 1) // 2, visible // 2
+        centered = gap * stored_descale / math.sqrt(HEAD_DIM)
+        expected.append(math.tanh(centered + 0.5 * math.log(plus / minus)))
+    reference = torch.tensor(expected, device=device, dtype=torch.bfloat16)[
+        :, None, None
+    ]
+    reference = reference.expand(q_len, H_QO, HEAD_DIM)
+    out = torch.empty_like(reference)
+    wrapper.run(
+        batch["q"], (batch["k_cache"], batch["v_cache"]), k_scale=descale, out=out
+    )
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        wrapper.run(
+            batch["q"], (batch["k_cache"], batch["v_cache"]), k_scale=descale, out=out
+        )
+    out.fill_(float("nan"))
+    graph.replay()
+    match = torch.isfinite(out) & (
+        (out.float() - reference.float()).abs() <= ATOL + RTOL * reference.float().abs()
+    )
+    assert bool((match.float().mean(-1) >= MATCHED).all())
+
+
+def _replan_contract(w, b, **opts):
+    w.plan(
+        b["qo_indptr"],
+        b["kv_indptr"],
+        b["kv_indices"],
+        b["last_page_len"],
+        H_QO,
+        H_KV,
+        HEAD_DIM,
+        PAGE,
+        causal=True,
+        q_data_type=torch.float8_e4m3fn,
+        kv_data_type=torch.float8_e4m3fn,
+        o_data_type=torch.bfloat16,
+        **opts,
+    )
+
+
+def test_explicit_wide_metadata_and_wrapper_isolation():
+    _sm90_or_skip()
+    device = torch.device("cuda:0")
+    a = _make_batch([3, 17], [31, 48], device)
+    b = _make_batch([17, 3], [48, 31], device, seed=7)
+    for batch in (a, b):
+        for key in ("qo_indptr", "kv_indptr", "kv_indices", "last_page_len"):
+            batch[key] = batch[key].long()
+        # Only the live span participates, not the allocator's reserved suffix.
+        batch["kv_indices"] = torch.cat(
+            (batch["kv_indices"], batch["kv_indices"].new_tensor([2**32]))
+        )
+    wa = _plan_wrapper(a, device)
+    wb = _plan_wrapper(b, device)
+    for w, batch in ((wb, b), (wa, a)):
+        state = w._gqa_ctx_fp8q_sm90_state
+        assert w._qo_indptr_buf.dtype == torch.int64
+        assert state.qo_indptr.dtype == torch.int32
+        assert state.qo_indptr.data_ptr() != w._qo_indptr_buf.data_ptr()
+        assert state.qo_indptr.tolist() == batch["qo_indptr"].tolist()
+        y = w.run(batch["q"], (batch["k_cache"], batch["v_cache"]))
+        assert _matched_ratio(y, _reference(batch)) >= MATCHED
+
+    def owned_storage(w):
+        return {
+            t.untyped_storage().data_ptr() for t in w._gqa_ctx_fp8q_sm90_bufs.values()
+        }
+
+    assert owned_storage(wa).isdisjoint(owned_storage(wb))
+
+
+def test_captured_short_b1_replan_refusals_then_long_replay():
+    _sm90_or_skip()
+    device = torch.device("cuda:0")
+    b = _make_batch([32], [64], device)
+    # Separate inputs from graph mirrors. Establish capacity 32, but actually
+    # capture with a short live request; the earlier crossing test captures long.
+    w = _plan_wrapper(
+        dict(
+            b,
+            **{
+                k: b[k].clone()
+                for k in ("qo_indptr", "kv_indptr", "kv_indices", "last_page_len")
+            },
+        ),
+        device,
+        use_cuda_graph=True,
+    )
+    short = dict(b, qo_indptr=b["qo_indptr"].new_tensor([0, 8]))
+    _replan_contract(w, short)
+    q, kv = b["q"], (b["k_cache"], b["v_cache"])
+    expected = w.run(q[:8], kv).clone()
+    out = torch.empty_like(q, dtype=torch.bfloat16)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        w.run(q, kv, out=out)
+    assert _gqa_ctx_fp8q_sm90_stats()["runs_dispatched_capturing"] == 1
+    state = w._gqa_ctx_fp8q_sm90_state
+    module, info = w._cached_module, w._plan_info
+    bad_ids = b["kv_indices"].long()
+    bad_ids[0] += 2**32  # Would narrow to the valid physical page 0.
+    for candidate, opts, error, message in (
+        (b, {"fixed_split_size": 1}, NotImplementedError, "fixed_split_size"),
+        (dict(b, kv_indices=bad_ids), {}, ValueError, "physical page id"),
+        (
+            b,
+            {"seq_lens": b["seq_lens"].long() + 2**32},
+            (ValueError, NotImplementedError),
+            None,
+        ),
+    ):
+        with pytest.raises(error, match=message):
+            _replan_contract(w, candidate, **opts)
+        assert w._cached_module is module and w._plan_info is info
+        assert w._gqa_ctx_fp8q_sm90_state is state
+        assert w._qo_indptr_buf.tolist() == [0, 8]
+        assert torch.equal(w.run(q[:8], kv), expected)
+        out.fill_(123)
+        g.replay()
+        assert torch.equal(out[:8], expected) and bool((out[8:] == 123).all())
+    _replan_contract(w, b)
+    out.fill_(float("nan"))
+    g.replay()
+    assert torch.equal(out, w.run(q, kv))
+    assert _matched_ratio(out, _reference(b)) >= MATCHED
+
+
+def test_independent_wrappers_keep_queued_outputs_on_separate_streams():
+    _sm90_or_skip()
+    device = torch.device("cuda:0")
+    batches = [_make_batch([8, 17], [4099, 97], device, seed=seed) for seed in (43, 97)]
+    wrappers = [_plan_wrapper(b, device) for b in batches]
+    expected = [_reference(b) for b in batches]
+    streams = [torch.cuda.Stream(device=device) for _ in batches]
+    outputs = [
+        [torch.empty_like(b["q"], dtype=torch.bfloat16) for _ in range(4)]
+        for b in batches
+    ]
+    for stream in streams:
+        stream.wait_stream(torch.cuda.current_stream(device))
+    # Interleave asynchronous submissions while every output has its own storage.
+    for i in range(4):
+        for w, b, stream, dst in zip(wrappers, batches, streams, outputs, strict=True):
+            with torch.cuda.stream(stream):
+                w.run(b["q"], (b["k_cache"], b["v_cache"]), out=dst[i])
+    for stream in streams:
+        stream.synchronize()
+    for dst, ref in zip(outputs, expected, strict=True):
+        assert all(_matched_ratio(y, ref) >= MATCHED for y in dst)
+        assert all(torch.equal(dst[0], y) for y in dst[1:])
