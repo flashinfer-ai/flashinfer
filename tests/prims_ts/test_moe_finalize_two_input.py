@@ -574,8 +574,11 @@ def test_finalize_is_batch_size_invariant(
     expanded = torch.randperm(total, device=device).to(torch.int32)
     expanded = expanded.reshape(big_tokens, top_k)
     # Some slots on other ranks, and every 7th token with no local expert.
-    expanded[torch.rand(expanded.shape, device=device) < 0.2] = -1
-    expanded[::7] = -1
+    # Token 0 keeps every slot, so the 1-token batch sums all top_k terms.
+    other_rank = torch.rand(expanded.shape, device=device) < 0.2
+    other_rank[0] = False
+    expanded[other_rank] = -1
+    expanded[3::7] = -1
     expert_weights = (
         torch.rand((big_tokens, top_k), device=device).to(weights_dtype)
         if weights_dtype is not None
@@ -607,6 +610,8 @@ def test_finalize_is_batch_size_invariant(
     reference = finalize(big_tokens)
     for num_tokens in (1, 3, 8, 16, 32):
         small = finalize(num_tokens)
+        # Token 0 has local experts, so its row must be a real sum.
+        assert small[0].abs().amax() > 0, "token 0 wrote a zero row"
         assert torch.equal(
             small.view(torch.int16), reference[:num_tokens].view(torch.int16)
         ), (
