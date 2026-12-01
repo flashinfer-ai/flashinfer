@@ -12,10 +12,10 @@ import torch
 from ...api_logging import flashinfer_api
 from . import _combine_cute, _route_cute
 
-BACKENDS = ("auto", "sm120")
-# compute capability major -> CuTe DSL backend; the SM90 and SM100 backends land in follow-up PRs
-_ARCH_BACKENDS = {12: "sm120"}
-_PENDING_ARCHS = {9: "SM90", 10: "SM100"}
+BACKENDS = ("auto", "sm90", "sm120")
+# compute capability major -> CuTe DSL backend; the SM100 backend lands in a follow-up PR
+_ARCH_BACKENDS = {9: "sm90", 12: "sm120"}
+_PENDING_ARCHS = {10: "SM100"}
 
 
 @dataclass(frozen=True)
@@ -29,7 +29,7 @@ class MultiHeadLatentMoEWeights:
 
 
 def _load(backend: str):
-    """The CuTe DSL backend modules (``_sm120``) are imported only when used."""
+    """The CuTe DSL backend modules (``_sm90``, ``_sm120``) are imported only when used."""
     return importlib.import_module(f"._{backend}", __package__)
 
 
@@ -51,12 +51,12 @@ def _device_backend(device) -> str:
     arch = _ARCH_BACKENDS.get(major)
     if arch is None:
         hint = (
-            " (SM90/SM100 backends land in follow-up PRs)"
+            " (the SM100 backend lands in a follow-up PR)"
             if major in _PENDING_ARCHS
             else ""
         )
         raise NotImplementedError(
-            f"multi_head_latent_moe supports SM120 / SM121 GPUs only, got compute capability {major}.{minor}{hint}"
+            f"multi_head_latent_moe supports SM90 and SM120 / SM121 GPUs only, got compute capability {major}.{minor}{hint}"
         )
     return arch
 
@@ -65,6 +65,10 @@ def _resolve_backend(backend: str, dim: int, inter: int, experts: int, device) -
     if backend not in BACKENDS:
         raise ValueError(f"backend must be one of {BACKENDS}, got {backend!r}")
     arch = _device_backend(device)
+    if backend not in ("auto", arch):
+        raise ValueError(
+            f"backend {backend!r} cannot run on {device} (its backend is {arch!r})"
+        )
     if not _supports(arch, dim, inter, experts, device):
         raise ValueError(
             f"backend {arch!r} does not support D={dim}, I={inter}, E={experts} on {device}"
@@ -82,8 +86,9 @@ def prepare_weights(
     """Checkpoint layout -> kernel layout, once at load time.
 
     ``w_gate`` / ``w_up`` [H*E, D, I] and ``w_down`` [H*E, I, D] bf16 (``y = x @ W``), ``router_weight`` fp32 [H, E, D].
-    ``backend``: ``"auto"`` (the CuTe DSL backend of this GPU) or ``"sm120"``. An unsupported GPU raises
-    ``NotImplementedError``; an unsupported shape (SM120: D = 256) raises ``ValueError``.
+    ``backend``: ``"auto"`` (the CuTe DSL backend of this GPU) or its name (``"sm90"``, ``"sm120"``). An unsupported GPU
+    raises ``NotImplementedError``; an unsupported shape (SM120: D = 256; SM90: see ``_sm90.supports_sm90``) raises
+    ``ValueError``.
     """
     _, experts, dim = router_weight.shape
     inter = w_gate.shape[-1]
@@ -166,7 +171,10 @@ def multi_head_latent_moe(
         raise ValueError(
             f"weights were prepared for backend {weights.backend!r}, but {x.device} runs {arch!r}"
         )
-    shapes = ((groups, inter // 16, 12288),)  # see _sm120.prepare_sm120_weights
+    shapes = {  # see prepare_sm90_weights / prepare_sm120_weights
+        "sm90": ((groups, 2 * inter, dim), (groups, dim, inter)),
+        "sm120": ((groups, inter // 16, 12288),),
+    }[weights.backend]
     got = tuple(tuple(w.shape) for w in weights.experts)
     if got != shapes or any(w.dtype != torch.bfloat16 for w in weights.experts):
         raise ValueError(
@@ -179,17 +187,18 @@ def multi_head_latent_moe(
     ):
         if t.device != x.device or not t.is_contiguous():
             raise ValueError(f"{name} must be a contiguous tensor on {x.device}")
-    sm120 = _load("sm120")
+    backend = _load(weights.backend)
     idx, probs, pos, blk_e, m_max, nvb, src = _route_cute.route_plan(
-        x, router3, expert_bias, top_k, route_scale, sm120.BLOCK_M, norm_eps
+        x, router3, expert_bias, top_k, route_scale, backend.BLOCK_M, norm_eps
     )
     x_rows = x.reshape(tokens * heads, dim).contiguous()
-    y = sm120.run_experts_sm120(
+    run_experts = getattr(backend, f"run_experts_{weights.backend}")
+    y = run_experts(
         x_rows,
         src,
         blk_e,
         nvb,
-        weights.experts[0],
+        *weights.experts,
         m_max,
         swiglu_alpha,
         swiglu_limit,

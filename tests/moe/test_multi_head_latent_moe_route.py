@@ -1,7 +1,7 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
 """CuTe DSL router of the multi-head latent MoE: selection and weights vs the fp64 reference, the rank contract of route_plan,
-determinism (the router kernel runs on any SM90+ GPU; the op uses it on SM120)."""
+determinism (the router kernel runs on any SM90+ GPU; the op uses it on SM90 and SM120)."""
 
 import pytest
 import torch

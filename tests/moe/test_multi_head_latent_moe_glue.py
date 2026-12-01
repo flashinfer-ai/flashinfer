@@ -217,7 +217,7 @@ def test_router_exact_ties_take_lower_index():
 
 
 def test_unsupported_gpu_raises():
-    """Without a backend for this GPU (this PR: SM120 / SM121 only) prepare_weights raises NotImplementedError naming the
+    """Without a backend for this GPU (SM90 and SM120 / SM121 so far) prepare_weights raises NotImplementedError naming the
     supported architectures; it never falls back silently."""
     if torch.cuda.get_device_capability()[0] in api._ARCH_BACKENDS:
         pytest.skip("this GPU has a backend")
