@@ -72,9 +72,26 @@ def test_rubin_mapper_materializes_2x_mma_k(mapper, expected_mma_k):
         )
 
 
-def test_default_falls_back_from_invalid_register_budgets():
-    # These legacy N=256 rows match the dtype/layout but cannot construct a
-    # task manager. Explicit requests must retain the diagnostic and their IDs.
+def test_rubin_nvfp4_explicit_tile_256_preserves_tactic_id():
+    pair = map_trtllm_nvfp4_moe_tactic([256, 0], sm_arch=107)
+    assert (pair.tile_n, pair.moe_config_index) == (256, 0)
+
+
+def test_default_falls_back_from_invalid_register_budgets(monkeypatch):
+    from flashinfer.prims_ts.moe import config_mapper
+
+    make_pair = config_mapper._make_json_moe_config_pair
+
+    def with_legacy_register_budgets(**kwargs):
+        pair = make_pair(**kwargs)
+        if pair is not None and pair.tile_n == 256:
+            # PaddingTask and WorkScheduleTask share an FC1 warp group.
+            pair.fc1.cfg.kwargs.update(padding_regs=88, workid_regs=96)
+        return pair
+
+    monkeypatch.setattr(
+        config_mapper, "_make_json_moe_config_pair", with_legacy_register_budgets
+    )
     mapper = map_trtllm_nvfp4_moe_tactic
     with pytest.raises(ValueError, match="different num_registers"):
         mapper([256, 0], sm_arch=107)
