@@ -46,7 +46,10 @@ JUNK = 3.0
 
 
 def _graph_marks():
-    if PAGED not in getattr(bi, "ATTENTION_CUDA_GRAPH_CUSTOM_MASK_WRAPPERS", ()):
+    exported = PAGED in getattr(bi, "ATTENTION_CUDA_GRAPH_CUSTOM_MASK_WRAPPERS", ())
+    # "on" (the default) runs the graph cases whatever the export says: a missing export then fails them
+    # (``test_cuda_graph_custom_mask_capability_is_exported``) instead of skipping the file's graph half
+    if not exported and GRAPH_MASKS != "on":
         return [
             pytest.mark.skip(
                 reason="no custom masks under use_cuda_graph=True on the paged prefill wrapper"
@@ -581,6 +584,14 @@ def _replan_steps(pr):
     ]
 
 
+@pytest.mark.skipif(GRAPH_MASKS != "on", reason="FLASHINFER_BI_MASK_GRAPH is not on")
+def test_cuda_graph_custom_mask_capability_is_exported():
+    """The public capability a serving engine keys on: the paged prefill wrapper is listed among the wrappers that take
+    custom masks under ``use_cuda_graph=True`` (and among those that take ``use_cuda_graph=True`` at all)."""
+    assert PAGED in bi.ATTENTION_CUDA_GRAPH_CUSTOM_MASK_WRAPPERS
+    assert PAGED in bi.ATTENTION_CUDA_GRAPH_WRAPPERS
+
+
 @needs_device
 @graph_only
 @pytest.mark.parametrize("Hq,Hkv,D,draft,page", CASES)
@@ -638,6 +649,7 @@ def test_cuda_graph_replans_without_synchronization(
     ]
     outs = []
     torch.cuda.synchronize()
+    previous = torch.cuda.get_sync_debug_mode()
     torch.cuda.set_sync_debug_mode("error")
     try:
         for step, args, mask, q in staged:
@@ -647,7 +659,7 @@ def test_cuda_graph_replans_without_synchronization(
             gv.graph.replay()
             outs.append(gv.out.clone())
     finally:
-        torch.cuda.set_sync_debug_mode("default")
+        torch.cuda.set_sync_debug_mode(previous)
     torch.cuda.synchronize()
     for (step, *_), out in zip(staged, outs, strict=True):
         if step.total:
@@ -675,6 +687,7 @@ def test_cuda_graph_back_to_back_replans_follow_the_last_plan(mask_device):
     ]
     assert len(staged) >= 6
     torch.cuda.synchronize()
+    previous = torch.cuda.get_sync_debug_mode()
     torch.cuda.set_sync_debug_mode("error")
     try:
         outs = []
@@ -693,7 +706,7 @@ def test_cuda_graph_back_to_back_replans_follow_the_last_plan(mask_device):
             gv.graph.replay()
             outs.append((step, gv.out.clone()))
     finally:
-        torch.cuda.set_sync_debug_mode("default")
+        torch.cuda.set_sync_debug_mode(previous)
     torch.cuda.synchronize()
     for step, out in outs:
         assert torch.equal(bits(out[: step.total]), bits(run_eager(pr, step)))

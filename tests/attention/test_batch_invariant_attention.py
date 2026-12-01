@@ -9263,7 +9263,8 @@ def test_cuda_graph_masked_prefill_rows_and_slots_without_a_key(lse):
             )
         if q_lens[2]:
             masks[2][3] = False  # one row without a visible key among live ones
-            masks[2][5, : kv_lens[2] - 1] = False  # the last key alone
+            masks[2][5] = False
+            masks[2][5, -1] = True  # the last key alone
         gp.check(q_lens, kv_lens, masks, run_kw=run_kw)
         off = 0
         for ql, m in zip(q_lens, masks, strict=True):
@@ -9684,3 +9685,77 @@ def test_engine_entry_points_refuse_what_they_would_otherwise_ignore():
         key_tiles=(ks.tile_first, ks.tile_last),
     )
     assert [d[P.F_REQ] for d in plan.desc] == [1] * len(plan.desc) and plan.desc
+
+
+@needs_device
+def test_page_table_metadata_is_one_dimensional_before_anything_is_planned():
+    """Page-table metadata that is not one-dimensional (the regular wrappers' contract) is refused before a plan touches
+    anything: on a captured graph wrapper the unit tables, the key bits and the page-table buffers are those of the last
+    plan and its replay is bit for bit what it was -- without the check, a two-dimensional ``paged_kv_indices`` of the
+    right element count failed in the page-table refresh, after the new tables were published. The eager wrappers refuse
+    it the same way, and the sizing call of a graph wrapper refuses the packed mask its ``plan()`` refuses."""
+    E = bi.BatchInvariantUnsupportedError
+    pr = Problem([1] * 3, [3000] * 3, 32, 8, 128, 16, seed=76)
+    q_lens, kv_lens = [10, 7, 30], [300, 40, 129]
+    masks = _slot_masks(q_lens, kv_lens, seed=3)
+    gp = _GraphPrefillMasked(pr, 64, 1 << 16)
+    gp.check(q_lens, kv_lens, masks)
+    good = bits(gp.out).clone()
+    d = gp.w._batch_invariant
+    fixed, planned = d._fixed, d._planned
+    torch.cuda.synchronize()
+    watched = (fixed.table, fixed.key_words, gp.indptr_buf, gp.indices_buf, gp.last_buf)
+    snapshot = [t.clone() for t in watched]
+    new_q, new_kv = [30, 10, 7], [129, 700, 513]
+    new = _slot_masks(new_q, new_kv, seed=5)
+    indptr, idx, last = _prefix_tables(pr, new_kv)
+    qo = torch.tensor([0, 30, 40, 47], dtype=torch.int32)
+    kw = dict(
+        custom_mask=_flat(new, pr.device),
+        q_data_type=torch.bfloat16,
+        kv_data_type=torch.bfloat16,
+    )
+    for bad in (
+        (qo, indptr, idx.view(1, -1), last),
+        (qo, indptr, idx.view(-1, 1), last),
+        (qo, indptr, idx, last.view(1, -1)),
+        (qo, indptr.view(-1, 1), idx, last),
+        (qo.view(1, -1), indptr, idx, last),
+    ):
+        with pytest.raises(E, match="one-dimensional"):
+            gp.w.plan(*bad, pr.Hq, pr.Hkv, pr.D, pr.page, **kw)
+        torch.cuda.synchronize()
+        assert d._planned is planned and d._fixed is fixed
+        for before, after in zip(snapshot, watched, strict=True):
+            assert torch.equal(before, after)
+        gp.launch()
+        torch.cuda.synchronize()
+        assert torch.equal(bits(gp.out), good)
+    gp.check(new_q, new_kv, new)  # the same batch with one-dimensional metadata
+    sizing = (qo, indptr, idx, last, pr.Hq, pr.Hkv, pr.D, pr.page)
+    with pytest.raises(E, match="packed_custom_mask"):
+        gp.w.workspace_size(*sizing, packed_custom_mask=_packed(new, pr.device))
+    assert gp.w.workspace_size(*sizing, custom_mask=kw["custom_mask"])[0] >= 0
+    # eager: refused at plan(), and the previous plan runs on
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        workspace(pr.device, mb=8), "NHD", batch_invariant=True
+    )
+    eager_kw = dict(
+        causal=True, q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16
+    )
+    paged = (pr.qo_indptr, pr.kv_indptr, pr.kv_indices, pr.kv_last)
+    w.plan(*paged, pr.Hq, pr.Hkv, pr.D, pr.page, **eager_kw)
+    ref = bits(w.run(pr.q, pr.cache("NHD"))).clone()
+    with pytest.raises(E, match="one-dimensional"):
+        w.plan(
+            pr.qo_indptr,
+            pr.kv_indptr,
+            pr.kv_indices.view(1, -1),
+            pr.kv_last,
+            pr.Hq,
+            pr.Hkv,
+            pr.D,
+            pr.page,
+            **eager_kw,
+        )
+    assert torch.equal(bits(w.run(pr.q, pr.cache("NHD"))), ref)

@@ -546,9 +546,13 @@ def test_engine_takes_one_mask_mode_per_plan():
     kv = torch.tensor([0, 1])
     last = torch.tensor([16])
     ks = engine.pack_key_sets([4], [16], torch.ones(64))
-    with pytest.raises(ValueError):
+    # two inputs that are each valid on their own: the refusal is the one of stating two modes
+    ranges = torch.zeros(4, 2, dtype=torch.int32)
+    engine.plan_attention(qo, kv, last, 8, 8, 128, 16, device="cpu", ranges=ranges)
+    engine.plan_attention(qo, kv, last, 8, 8, 128, 16, device="cpu", key_sets=ks)
+    with pytest.raises(ValueError, match="not both"):
         engine.plan_attention(
-            qo, kv, last, 8, 8, 128, 16, key_sets=ks, ranges=torch.zeros(4, 2)
+            qo, kv, last, 8, 8, 128, 16, device="cpu", key_sets=ks, ranges=ranges
         )
     with pytest.raises(ValueError):  # the key_ranges mode is sized with the ranges
         engine.workspace_bytes(qo, kv, last, 8, 8, 128, 16, mask_mode="key_ranges")
