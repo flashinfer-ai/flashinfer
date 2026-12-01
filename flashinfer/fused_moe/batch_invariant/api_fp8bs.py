@@ -171,6 +171,7 @@ def fp8_block_quantize_plan(
             "fp8_block_quantize_plan: experts must be a contiguous int32 [T, k]"
         )
     dev = x.device
+    check_device(dev, "fp8bs.quant", MOE_FP8BS_ARCHS)
     KB = K // block
     q = torch.empty(M, K, dtype=torch.float8_e4m3fn, device=dev)
     s = torch.empty(KB, M, dtype=torch.float32, device=dev)
@@ -231,6 +232,8 @@ def fp8_block_quantize(
             )
     if M == 0:
         return q, s
+    # rows off a CUDA device of the class's parts: the mode's error, before the launch
+    check_device(x.device, "fp8bs.quant", MOE_FP8BS_ARCHS)
     s_view = (
         s.t() if scale_layout == "MN" else s
     )  # the kernel addresses (M, KB) through the tensor's strides

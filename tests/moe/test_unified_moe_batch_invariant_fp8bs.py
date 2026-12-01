@@ -2853,6 +2853,33 @@ def test_few_token_cluster_guard_counts_every_experts_own_cluster_tiles():
         assert kept, part
 
 
+def test_quantizer_refuses_rows_off_a_cuda_device_with_the_modes_error():
+    """Rows on the CPU reach no launch: ``prepare_activations`` and the quantizer's two entries refuse them with the mode's
+    error naming the device rule (as the MXFP8 pair's quantizer does), after the input rules and before any kernel is
+    fetched; the empty rows give the empty outputs."""
+    from flashinfer.fused_moe.batch_invariant.api_fp8bs import (
+        fp8_block_quantize,
+        fp8_block_quantize_plan,
+    )
+
+    x = torch.zeros(4, 256, dtype=torch.bfloat16)
+    ids = torch.zeros(4, 2, dtype=torch.int32)
+    for call in (
+        lambda: BatchInvariantFp8BlockConfig.prepare_activations(x, quant=QUANT),
+        lambda: BatchInvariantFp8BlockConfig.prepare_activations(
+            x, quant=QUANT, deepseek_fp8_block_size=32
+        ),
+        lambda: fp8_block_quantize(x),
+        lambda: fp8_block_quantize(x, "K", block=32),
+        lambda: fp8_block_quantize_plan(x, ids, 8),
+    ):
+        with pytest.raises(bi.BatchInvariantUnsupportedError, match="CUDA device") as e:
+            call()
+        assert "fp8bs.quant" in str(e.value) and "cpu" in str(e.value)
+    q, s = fp8_block_quantize(x[:0])
+    assert q.shape == (0, 256) and s.shape == (2, 0)
+
+
 def test_pack_layout_and_tactic_fields_are_pinned():
     """The packed inputs are ``[xq, sx, ids, wts, w1, w1_sf, w2, w2_sf, out]`` followed by the plan: the head counts the base
     runner slices by, the weight tensors in the order the view reader rebuilds them (the block read off the scales); the
