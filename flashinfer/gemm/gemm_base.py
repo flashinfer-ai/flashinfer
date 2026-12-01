@@ -7282,8 +7282,8 @@ def mm_fp8(
           :func:`bmm_fp8` (batch 1) on the unprocessed weight.
         - "auto": picks by weight layout. The prepared weight runs
           "trtllm_low_latency". The unprocessed weight runs cuBLAS / CUTLASS / cuDNN,
-          autotuned over the three when autotuning is on; untuned it runs cuBLAS
-          first on SM107 and CUTLASS first elsewhere (as ``bmm_fp8(backend="auto")``).
+          autotuned over the three when autotuning is on; untuned it uses the same
+          architecture- and M-dependent preference order as ``bmm_fp8(backend="auto")``.
         - "cake": the generated sm_107a FP8 decode programs
           (``flashinfer.gemm.cake_fp8_e4m3_e5m2_decode_gemm``): ``a`` e4m3 and the
           unprocessed ``b`` e5m2, both contiguous, ``alpha=None`` (no scale),
@@ -12111,7 +12111,9 @@ def _heuristic_func_bmm_fp8(
     # competitive. Autotuning still tries every suitable backend.
     if is_sm120_supported and "cutlass_sm12x" in heuristic_backends:
         if m <= 2:
-            sm12x_preference = ("cudnn", "cublas", "cutlass_sm12x")
+            # cuBLAS matches cuDNN closely in measured decode cases and avoids
+            # requiring an eager cuDNN plan build before CUDA Graph capture.
+            sm12x_preference = ("cublas", "cudnn", "cutlass_sm12x")
         elif m <= 32:
             sm12x_preference = ("cutlass_sm12x", "cublas", "cudnn")
         elif m <= 128:
