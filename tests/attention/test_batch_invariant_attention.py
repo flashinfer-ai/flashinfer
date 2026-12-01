@@ -4,6 +4,7 @@
 acceptance criterion), the device-free checks of the fingerprint and the cache key, and the "unsupported raises, nothing falls
 back" rule."""
 
+import copy
 import math
 
 import pytest
@@ -1342,6 +1343,97 @@ def test_sliding_window_prefill_equals_decode():
     dec, last = run_decode(pr, window_left=600)
     assert torch.equal(bits(pre[last]), bits(dec))
     assert torch.equal(bits(pre), bits(run_ragged_prefill(pr, window_left=600)))
+
+
+def _nan_before(pr: Problem, lo: list) -> Problem:
+    """``pr`` with NaN K and V in every page of request ``r`` that lies wholly before key ``lo[r]`` (what a serving engine's null
+    block may hold once it replaces the pages before the window)."""
+    k, v = pr.k_nhd.clone(), pr.v_nhd.clone()
+    idx, ptr = pr.kv_indices.tolist(), pr.kv_indptr.tolist()
+    for r, lo_r in enumerate(lo):
+        pages = idx[ptr[r] : ptr[r] + lo_r // pr.page]
+        k[pages] = float("nan")
+        v[pages] = float("nan")
+    out = copy.copy(pr)
+    out.k_nhd, out.v_nhd = k, v
+    return out
+
+
+# requests whose window-start tile (128 keys) holds pages wholly before the window, for the first query token and the last
+_WIN_Q, _WIN_KV = [8, 1, 300], [1000, 1201, 2000]
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+@pytest.mark.parametrize("Hq,Hkv", [(8, 1), (32, 8), (32, 2)])
+def test_sliding_window_ignores_nan_pages_before_the_window(D, Hq, Hkv):
+    """A unit's first tile starts at the 128-key tile holding its window's first key, so it reads keys before the window; their
+    weight is +0 and their V rows are zeroed, so a NaN page there (flashinfer#10195) leaves the bits of the clean cache. Paged prefill
+    (one-warpgroup body) and decode (the Swaps body at g <= 8, the row body at g = 16), windows of 127 and 600 keys."""
+    pr = Problem(_WIN_Q, _WIN_KV, Hq, Hkv, D, 16, seed=31)
+    for win in (127, 600):
+        lo = [kv - q - win for q, kv in zip(_WIN_Q, _WIN_KV, strict=True)]
+        lo_dec = [kv - 1 - win for kv in _WIN_KV]
+        if win == 127:  # a whole page between the tile start and the window start
+            assert all(x // 16 * 16 > x // 128 * 128 for x in lo + lo_dec)
+        pre = run_paged_prefill(_nan_before(pr, lo), window_left=win)
+        assert torch.equal(bits(pre), bits(run_paged_prefill(pr, window_left=win)))
+        dec, _ = run_decode(_nan_before(pr, lo_dec), window_left=win)
+        assert torch.equal(bits(dec), bits(run_decode(pr, window_left=win)[0]))
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128])
+def test_paired_sliding_window_ignores_nan_pages_before_the_window(D):
+    """The paired placement streams one K / V tile range for two Q tiles of a request: the V rows before the earlier tile's window
+    are zeroed (flashinfer#10195), and the bits are the one-warpgroup body's on the clean cache."""
+    from dataclasses import replace
+
+    from flashinfer.attention.batch_invariant import engine
+    from flashinfer.attention.batch_invariant.swaps.operands import arch_smem_cap
+
+    big = arch_smem_cap(torch.device("cuda")) >= (300 << 10)
+    if not engine.Q2_RING[D][big]:
+        pytest.skip(f"the paired placement at D = {D} needs a 328 KB part")
+    cfg = replace(
+        engine.default_config(D=D),
+        softmax_wgs=2,
+        q2=True,
+        kv_slots=engine.Q2_RING[D][big],
+    )
+    pr = Problem(_WIN_Q, _WIN_KV, 32, 8, D, 16, seed=32)
+    for win in (127, 600):
+        lo = [kv - q - win for q, kv in zip(_WIN_Q, _WIN_KV, strict=True)]
+        bad = _nan_before(pr, lo)
+        planned = engine.plan_attention(
+            pr.qo_indptr,
+            pr.kv_indptr,
+            pr.kv_last,
+            32,
+            8,
+            D,
+            16,
+            win,
+            cfg,
+            None,
+            pr.device,
+            sm_count=1,
+        )
+        assert planned.plan.num_launch is not None  # paired
+        out = engine.run_attention(
+            planned,
+            bad.q,
+            bad.k_nhd,
+            bad.v_nhd,
+            bad.kv_indptr,
+            bad.kv_indices,
+            1.0 / math.sqrt(D),
+            win,
+            "NHD",
+            None,
+            cfg,
+        )
+        assert torch.equal(bits(out), bits(run_paged_prefill(pr, window_left=win)))
 
 
 def _paired_d128(engine):
