@@ -20,10 +20,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+from contextlib import nullcontext
+
 import pytest
 import torch
 
-from flashinfer import mxfp8_dequantize_host, mxfp8_quantize
+from flashinfer import autotune, mxfp8_dequantize_host, mxfp8_quantize
 from flashinfer.utils import get_compute_capability, is_sm100a_supported
 from flashinfer.quantization.nvfp4_quantization_utils import NVFP44Over6Config
 from flashinfer.fused_moe import (
@@ -4581,22 +4583,28 @@ def test_moe_situ_lora_large_token_bucket(cache_permute_indices, activation_type
     )
 
 
-@pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float32])
-def test_fp8_block_scale_routed_num_active_tokens(output_dtype):
-    """Routed MXFP8 MoE with a device token count: rows at or beyond it carry stale local ids and
-    must be ignored and left untouched; the live rows match the unbounded call; fp32 output is the
-    bf16 result converted on the finalize store."""
+# ---------------------------------------------------------------------------
+# Device-side token count (num_active_tokens) on the routed MXFP8 MoE
+# ---------------------------------------------------------------------------
+_NAT_FILL = 7.0
+
+
+def _skip_unless_sm100_family():
     compute_capability = get_compute_capability(torch.device(device="cuda"))
     if compute_capability[0] not in [10]:
         pytest.skip("These tests are only guaranteed to work on SM100 and SM103 GPUs.")
 
-    torch.manual_seed(0)
+
+def _routed_num_active_tokens_case(num_tokens, num_active, *, seed=0):
+    """A routed MXFP8 case for the device token count: 64 experts with 16 local on this rank,
+    top-k 8, ReLU². Rows at or beyond ``num_active`` carry stale routing ids that name a local
+    expert, so a kernel that reads them does extra work and writes their rows. The last live row
+    routes only to remote experts, so the finalize has to produce the zero row of a live token
+    without a local expert."""
+    torch.manual_seed(seed)
     device = torch.device("cuda:0")
-    num_tokens, num_active = 64, 40
     hidden_size, intermediate_size, num_experts, top_k = 512, 512, 64, 8
     local_expert_offset, local_num_experts = 16, 16
-    activation_type = ActivationType.Relu2.value
-    fp8_quantization_type = Fp8QuantizationType.MxFp8
 
     routing_logits = torch.randn((num_tokens, num_experts), device=device).to(
         torch.bfloat16
@@ -4626,7 +4634,9 @@ def test_fp8_block_scale_routed_num_active_tokens(output_dtype):
     expert_weights = expert_weights_full.view(num_tokens, num_experts)[
         torch.arange(num_tokens, device=device).unsqueeze(1), topk_ids
     ].to(torch.bfloat16)
-    # Stale rows beyond the live prefix route to local experts; they must not be read.
+    # The last live row routes to experts 0 .. top_k-1, all on another rank.
+    topk_ids[num_active - 1] = torch.arange(top_k, device=device, dtype=torch.int32)
+    # Stale rows beyond the live prefix route to a local expert; they must not be read.
     topk_ids[num_active:] = local_expert_offset
     packed_topk_ids = pack_topk_for_routed_moe(topk_ids, expert_weights)
 
@@ -4649,33 +4659,156 @@ def test_fp8_block_scale_routed_num_active_tokens(output_dtype):
         use_shuffled_weight=True,
         weight_layout=WeightLayout.MajorK.value,
         enable_pdl=True,
-        fp8_quantization_type=fp8_quantization_type,
-        activation_type=activation_type,
+        fp8_quantization_type=Fp8QuantizationType.MxFp8,
+        activation_type=ActivationType.Relu2.value,
     )
-    reference = trtllm_fp8_block_scale_routed_moe(
-        topk_ids=packed_topk_ids[:num_active].contiguous(),
-        hidden_states=quant_inputs["hidden_states"][:num_active].contiguous(),
-        hidden_states_scale=quant_inputs["hidden_states_scale"][
-            :num_active
-        ].contiguous(),
-        **common,
-    ).to(torch.float)
+    return dict(
+        hidden=quant_inputs["hidden_states"],
+        scale=quant_inputs["hidden_states_scale"],
+        packed=packed_topk_ids,
+        num_tokens=num_tokens,
+        num_active=num_active,
+        hidden_size=hidden_size,
+        count=torch.tensor([num_active], dtype=torch.int32, device=device),
+        common=common,
+        device=device,
+    )
 
-    output = torch.full(
-        (num_tokens, hidden_size), 7.0, dtype=output_dtype, device=device
+
+def _routed_call(case, output_dtype, rows=None, **overrides):
+    """Run the routed kernel on the first ``rows`` rows of the case (all when None) into a
+    pre-filled output of ``output_dtype``."""
+    n = case["num_tokens"] if rows is None else rows
+    out = torch.full(
+        (n, case["hidden_size"]), _NAT_FILL, dtype=output_dtype, device=case["device"]
     )
-    num_active_tokens = torch.tensor([num_active], dtype=torch.int32, device=device)
     result = trtllm_fp8_block_scale_routed_moe(
-        topk_ids=packed_topk_ids,
-        hidden_states=quant_inputs["hidden_states"],
-        hidden_states_scale=quant_inputs["hidden_states_scale"],
-        output=output,
-        num_active_tokens=num_active_tokens,
-        **common,
+        topk_ids=case["packed"][:n].contiguous(),
+        hidden_states=case["hidden"][:n].contiguous(),
+        hidden_states_scale=case["scale"][:n].contiguous(),
+        output=out,
+        **dict(case["common"], **overrides),
     )
-    assert result is output
-    live = output[:num_active].to(torch.bfloat16).to(torch.float)
-    close = torch.isclose(reference, live, atol=1e-2, rtol=1e-2)
-    mismatch_pct = (~close).float().mean().item() * 100
-    assert mismatch_pct < 10, f"Mismatch percentage is {mismatch_pct:.2f}%"
-    assert torch.equal(output[num_active:], torch.full_like(output[num_active:], 7.0))
+    assert result is out
+    return out
+
+
+def _routed_check(case, out, ref):
+    """The contract: live rows match the unbounded kernel, rows past the count are untouched,
+    and a live row without a local expert is zeroed. A zero or negative count has no live row,
+    so every row is untouched."""
+    n = max(case["num_active"], 0)
+    if n > 0:
+        live = out[:n].to(torch.bfloat16).to(torch.float)
+        close = torch.isclose(ref.to(torch.float), live, atol=1e-2, rtol=1e-2)
+        mismatch_pct = (~close).float().mean().item() * 100
+        assert mismatch_pct < 10, f"Mismatch percentage is {mismatch_pct:.2f}%"
+        assert torch.equal(out[n - 1], torch.zeros_like(out[n - 1])), (
+            "live row without a local expert"
+        )
+    assert torch.equal(out[n:], torch.full_like(out[n:], _NAT_FILL)), (
+        "rows past the count written"
+    )
+
+
+@pytest.mark.parametrize(
+    "num_tokens,num_active,use_autotune",
+    [
+        (64, 40, False),
+        (1024, 700, False),
+        (1024, 700, True),
+        (64, 0, False),
+        (64, -5, False),
+    ],
+)
+def test_fp8_block_scale_routed_num_active_tokens(num_tokens, num_active, use_autotune):
+    """Routed MXFP8 MoE with a device token count: rows at or beyond it carry stale local ids
+    and are ignored and left untouched, the live rows match the unbounded call, and the fp32
+    output is the bf16 output's accumulation before its final rounding. (64, 40) runs the block
+    finalize, (1024, 700) the warp-per-token finalize on its persistent grid, once plain and
+    once under autotuning, which runs the tuner's runner with the count; a zero count (a rank
+    without live tokens inside a replayed graph) and a negative one, clamped to zero, leave
+    every row untouched."""
+    _skip_unless_sm100_family()
+    case = _routed_num_active_tokens_case(num_tokens, num_active)
+    n = max(num_active, 0)
+    ref = _routed_call(case, torch.bfloat16, rows=n) if n > 0 else None
+    with autotune(True) if use_autotune else nullcontext():
+        out_bf16 = _routed_call(case, torch.bfloat16, num_active_tokens=case["count"])
+        out_fp32 = _routed_call(case, torch.float32, num_active_tokens=case["count"])
+    torch.cuda.synchronize()
+    _routed_check(case, out_bf16, ref)
+    _routed_check(case, out_fp32, ref)
+    assert torch.equal(out_fp32[:n].to(torch.bfloat16), out_bf16[:n])
+
+
+def test_fp8_block_scale_routed_num_active_tokens_cuda_graph_replay():
+    """One captured graph replayed at two counts over rewritten inputs: each replay equals the
+    eager bounded call, rows between the second and the first count keep the first replay's
+    values, rows past the first count keep the fill. The count is the fixed-address int32 scalar
+    the API is for."""
+    _skip_unless_sm100_family()
+    num_tokens, first, second = 1024, 700, 300
+    case = _routed_num_active_tokens_case(num_tokens, first)
+    out = torch.full(
+        (num_tokens, case["hidden_size"]), _NAT_FILL, dtype=torch.float32, device="cuda"
+    )
+
+    def captured_call():
+        result = trtllm_fp8_block_scale_routed_moe(
+            topk_ids=case["packed"],
+            hidden_states=case["hidden"],
+            hidden_states_scale=case["scale"],
+            output=out,
+            num_active_tokens=case["count"],
+            **case["common"],
+        )
+        assert result is out
+
+    for _ in range(2):  # runner construction and allocator warm-up outside the capture
+        captured_call()
+    torch.cuda.synchronize()
+    out.fill_(_NAT_FILL)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured_call()
+    torch.cuda.synchronize()
+
+    def rewrite_inputs(seed, num_active):
+        fresh = _routed_num_active_tokens_case(num_tokens, num_active, seed=seed)
+        for name in ("hidden", "scale", "packed"):
+            case[name].copy_(fresh[name])
+        case["count"].fill_(num_active)
+        case["num_active"] = num_active
+
+    rewrite_inputs(1, first)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(
+        out, _routed_call(case, torch.float32, num_active_tokens=case["count"])
+    )
+    after_first = out.clone()
+
+    rewrite_inputs(2, second)
+    graph.replay()
+    torch.cuda.synchronize()
+    expected = _routed_call(case, torch.float32, num_active_tokens=case["count"])
+    assert torch.equal(out[:second], expected[:second])
+    assert torch.equal(out[second:], after_first[second:])
+
+
+@pytest.mark.parametrize(
+    "bad_count,message",
+    [
+        (lambda count: count.cpu(), "Invalid device of num_active_tokens"),
+        (lambda count: count.to(torch.int64), "Invalid dtype of num_active_tokens"),
+        (lambda count: count.repeat(2), "Invalid shape of num_active_tokens"),
+    ],
+    ids=["cpu", "int64", "two_elements"],
+)
+def test_fp8_block_scale_routed_num_active_tokens_rejections(bad_count, message):
+    """The count is validated before any kernel work."""
+    _skip_unless_sm100_family()
+    case = _routed_num_active_tokens_case(64, 40)
+    with pytest.raises(ValueError, match=message):
+        _routed_call(case, torch.bfloat16, num_active_tokens=bad_count(case["count"]))
