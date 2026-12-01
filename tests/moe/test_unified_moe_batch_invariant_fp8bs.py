@@ -459,6 +459,21 @@ def test_quantizer_vectorised_model_equals_exact_model_and_weight_reference():
         assert (
             s_k[1, 0].item() == fp32.to_f32(1e-12) and (codes_k[1, :BLOCK] == 0).all()
         )  # the zero block
+        # a NaN element is skipped by the block maximum in both models (the fmaxc fold): the NaN code alone
+        xn = x.clone()
+        xn[0, 5], xn[2, BLOCK : 2 * BLOCK] = float("nan"), float("nan")
+        codes_n, s_n = RB.quantize_rows_reference(xn, "K")
+        for r, b in ((0, 0), (2, 1)):
+            s_e, _, codes_e = RB.exact_block(
+                xn[r, b * BLOCK : (b + 1) * BLOCK].float().tolist()
+            )
+            got = codes_n[r, b * BLOCK : (b + 1) * BLOCK].tolist()
+            assert s_e == s_n[r, b].item(), (dtype, r, b)
+            assert all(
+                (e != e and g != g) or e == g for e, g in zip(codes_e, got, strict=True)
+            ), (dtype, r, b)
+        assert s_n[2, 1].item() == fp32.to_f32(1e-12)
+        assert torch.isnan(codes_n[2, BLOCK : 2 * BLOCK]).all()
         assert codes_k.abs().max().item() <= 448.0
         by, _ = RB.quantize_rows_bytes(x, "K")
         assert torch.equal(by, RB.e4m3_bytes(codes_k)) and by.dtype == torch.uint8
@@ -1168,14 +1183,15 @@ def test_bf16_activations_quantize_in_the_plan_launch():
 @needs_device
 def test_input_quantization_is_the_class_on_the_device():
     """``prepare_activations`` runs the ``fp8bs.quant`` kernel: codes and block scales == the class's reference bit for bit on
-    adversarial rows, in both output layouts of the standalone quantizer and every warps-per-row placement; R1 / R2 at op
-    level; the layer takes the pair in the DeepSeek layout alone (the token-major layout is refused naming it), and
+    adversarial rows, in both output layouts of the standalone quantizer and every warps-per-row placement, and on rows
+    with NaN elements (the block maximum skips them); R1 / R2 at op level; the layer takes the pair in the DeepSeek layout alone (the token-major layout is refused naming it), and
     FlashInfer's own DeepSeek pack as given."""
     from flashinfer.fused_moe.batch_invariant import reference_fp8bs as RB
     from flashinfer.fused_moe.batch_invariant.api_fp8bs import (
         fp8_block_quantize,
         quant_warps_per_row,
     )
+    from flashinfer.fused_moe.batch_invariant.spec_fp8bs import SCALE_EPS
 
     for M, K in [(1, 128), (37, 256), (300, 2048), (1000, 512), (129, 384)]:
         x = _adversarial_rows(M, K, M + K).cuda()
@@ -1194,6 +1210,24 @@ def test_input_quantization_is_the_class_on_the_device():
         assert torch.equal(q.view(torch.uint8).cpu(), rq) and torch.equal(
             bits(s.cpu()), bits(rs)
         )
+    # NaN elements: the block maximum skips them on the device and in the reference -- the NaN code in its place, the
+    # block's scale and its other codes those of the finite elements; a block of NaNs alone takes the floor scale
+    x = _adversarial_rows(5, 384, 11).cuda()
+    q0, s0 = fp8_block_quantize(x)
+    xn = x.clone()
+    for r, c in ((0, 7), (3, 130)):
+        blk = x[r, c // BLOCK * BLOCK :][:BLOCK].float().abs()
+        xn[r, c + (1 if int(blk.argmax()) == c % BLOCK else 0)] = float("nan")
+    xn[4, 256:384] = float("nan")
+    nan = torch.isnan(xn)
+    q, s = fp8_block_quantize(xn)
+    rq, rs = RB.quantize_rows_bytes(xn, "MN")
+    assert torch.equal(q.view(torch.uint8).cpu(), rq)
+    assert torch.equal(bits(s.cpu()), bits(rs))
+    assert bool((q.view(torch.uint8)[nan] == 0x7F).all())
+    assert torch.equal(q.view(torch.uint8)[~nan], q0.view(torch.uint8)[~nan])
+    moved = bits(s) != bits(s0)
+    assert int(moved.sum()) == 1 and bool(moved[2, 4]) and s[2, 4].item() == SCALE_EPS
     x = _adversarial_rows(200, 1024, 3).cuda()
     q, s = fp8_block_quantize(x)
     perm = torch.randperm(200, generator=torch.Generator().manual_seed(1)).cuda()
@@ -3375,10 +3409,13 @@ def test_prepare_weights_quantizes_one_expert_at_a_time_into_the_pack():
 
 @needs_device
 def test_weights_with_a_nan_element_quantize_to_nan_codes_in_their_block():
-    """The class's own quantization of the experts: a NaN weight gives the NaN code in its place and its block's scale the
-    chain's floor (the block amax takes the finite operand), every other block the clean bits -- the NaN propagates, nothing
-    is rewritten; an all-zero expert quantizes to zero codes at the floor scale (finite, positive, normal); an infinite
-    weight makes its block's scale infinite and is refused naming the expert."""
+    """The class's own quantization of the experts: a NaN weight gives the NaN code in its place and nothing else moves --
+    the block maximum is the class's, which skips a NaN element, so the block's scale and its other codes are those of the
+    finite elements, as for an activation row; a block of NaNs alone takes the chain's floor scale; the bits are the CPU
+    reference's. An all-zero expert quantizes to zero codes at the floor scale (finite, positive, normal); an infinite
+    weight makes its block's scale infinite and is refused naming the expert, also beside a NaN in its block (the
+    maximum skips the NaN, not the infinity), in either weight."""
+    from flashinfer.fused_moe.batch_invariant import reference_fp8bs as RB
     from flashinfer.fused_moe.batch_invariant.api_fp8bs import MoEWeightsE4M3BS
     from flashinfer.fused_moe.batch_invariant.spec_fp8bs import SCALE_EPS
 
@@ -3386,22 +3423,26 @@ def test_weights_with_a_nan_element_quantize_to_nan_codes_in_their_block():
     _, _, w1, w2 = _problem(4, 2, H, I, E, seed=5, gated=False)
     clean = MoEWeightsE4M3BS.prepare(w1, w2, gated=False)
     w1n = w1.clone()
-    w1n[1, 130, 7] = float("nan")  # block row 1, block column 0 of expert 1
+    # block row 1, block column 0 of expert 1: an element that is not the block's maximum
+    assert w1n[1, 128:256, 0:128].float().abs().argmax().item() != 2 * 128 + 7
+    w1n[1, 130, 7] = float("nan")
+    w1n[0, 128:256, 128:256] = float("nan")  # a block of NaNs alone
     W = MoEWeightsE4M3BS.prepare(w1n, w2, gated=False)
     assert torch.isfinite(W.w1_sf).all() and bool((W.w1_sf > 0).all())
-    assert W.w1_sf[1, 1, 0].item() == SCALE_EPS
     other = torch.ones_like(W.w1_sf, dtype=torch.bool)
-    other[1, 1, 0] = False
+    other[0, 1, 1] = False
     assert torch.equal(bits(W.w1_sf)[other], bits(clean.w1_sf)[other])
+    assert W.w1_sf[0, 1, 1].item() == SCALE_EPS
     codes, ref = W.w1.view(torch.uint8), clean.w1.view(torch.uint8)
-    assert codes[1, 130, 7].item() == 0x7F  # the e4m3 NaN byte
-    block = torch.zeros_like(codes, dtype=torch.bool)
-    block[1, 128:256, 0:128] = True
-    assert torch.equal(codes[~block], ref[~block])
-    inside = codes[block].view(128, 128)
-    inside[2, 7] = 0
-    assert not torch.isnan(inside.view(torch.float8_e4m3fn).float()).any()
+    nan = torch.isnan(w1n)
+    assert int(nan.sum()) == 1 + 128 * 128
+    assert bool((codes[nan] == 0x7F).all())  # the e4m3 NaN byte
+    assert torch.equal(codes[~nan], ref[~nan])
     assert torch.equal(W.w2.view(torch.uint8), clean.w2.view(torch.uint8))
+    for e in range(E):
+        rc, rs = RB.quantize_weight_reference(w1n[e])
+        assert torch.equal(RB.e4m3_bytes(rc), codes[e].cpu())
+        assert torch.equal(bits(rs), bits(W.w1_sf[e].cpu()))
     w1z = w1.clone()
     w1z[0] = 0.0
     Wz = MoEWeightsE4M3BS.prepare(w1z, w2, gated=False)
@@ -3414,6 +3455,17 @@ def test_weights_with_a_nan_element_quantize_to_nan_codes_in_their_block():
     with pytest.raises(bi.BatchInvariantUnsupportedError, match="expert 1") as e:
         MoEWeightsE4M3BS.prepare(w1i, w2, gated=False)
     assert "finite" in str(e.value)
+    w1i[1, 6, 10] = float("nan")  # the same block
+    with pytest.raises(
+        bi.BatchInvariantUnsupportedError, match="w1 block scales of expert 1"
+    ):
+        MoEWeightsE4M3BS.prepare(w1i, w2, gated=False)
+    w2i = w2.clone()
+    w2i[0, 3, 4], w2i[0, 9, 9] = float("-inf"), float("nan")
+    with pytest.raises(
+        bi.BatchInvariantUnsupportedError, match="w2 block scales of expert 0"
+    ):
+        MoEWeightsE4M3BS.prepare(w1, w2i, gated=False)
 
 
 @needs_device

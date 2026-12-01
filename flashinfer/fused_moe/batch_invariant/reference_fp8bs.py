@@ -33,6 +33,15 @@ def _f32(t: torch.Tensor) -> torch.Tensor:
     return t.detach().to("cpu", torch.float32)
 
 
+def block_amax(x: torch.Tensor, dims) -> torch.Tensor:
+    """The class's block maximum of ``fabs(x)`` over ``dims`` (kept): the ``fmaxc`` fold from ``+0`` (IEEE maximumNumber), so
+    a NaN element is skipped and a block of NaNs alone gives ``+0`` -- torch's ``amax`` would propagate the NaN; exact in
+    every order."""
+    a = x.abs()
+    a.nan_to_num_(nan=0.0, posinf=float("inf"))
+    return a.amax(dim=dims, keepdim=True)
+
+
 def quantize_rows_reference(
     x: torch.Tensor, scale_layout: str = "MN", block: int = BLOCK
 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -48,7 +57,7 @@ def quantize_rows_reference(
             f"fp8bs.quant: K = {K} is not a whole number of {block}-element blocks"
         )
     blocks = xf.view(M, K // block, block)
-    amax = TorchF32.fabs(blocks).amax(dim=-1, keepdim=True)  # exact
+    amax = block_amax(blocks, -1)
     s, inv = block_chain(TorchF32, amax)
     codes = quant_elem(TorchF32, blocks, inv).view(M, K)
     s = s.view(M, K // block)
@@ -78,7 +87,7 @@ def quantize_weight_reference(
     blocks = wf.view(N // block, block, K // block, block).permute(
         0, 2, 1, 3
     )  # (NB, KB, block, block)
-    amax = TorchF32.fabs(blocks).amax(dim=(-1, -2), keepdim=True)
+    amax = block_amax(blocks, (-1, -2))
     s, inv = block_chain(TorchF32, amax)
     codes = quant_elem(TorchF32, blocks, inv).permute(0, 2, 1, 3).reshape(N, K)
     return codes, s[..., 0, 0].contiguous()

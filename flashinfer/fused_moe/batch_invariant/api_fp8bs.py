@@ -46,6 +46,7 @@ from .api import (
 from .blocks.epilogue_fp8bs import GEMM2_CHAIN, OUT_FMT_QUANT, Fp8BsChain, gemm1_chain
 from .blocks.scheduler import MAX_E
 from .reference import TorchF32
+from .reference_fp8bs import block_amax
 from .spec_fp8bs import BLOCK as QBLOCK
 from .spec_fp8bs import (
     BLOCKS,
@@ -260,9 +261,9 @@ def quantize_weight_blocks(
     w: torch.Tensor, block: int = QBLOCK
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """The class per ``block x block`` block of ``w [N, K]`` (bf16): ``(q [N, K] float8_e4m3fn, s [N / block, K / block] fp32)``
-    as torch ops on the device, each a single IEEE rounding (``amax`` exact, ``div`` / ``mul`` correctly rounded, the saturating
-    RNE conversion of the exact model); the rounded values are e4m3 values, so the final cast is exact. The same chain as the
-    activations' blocks."""
+    as torch ops on the device, each a single IEEE rounding (the block maximum exact and the class's: a NaN element is
+    skipped; ``div`` / ``mul`` correctly rounded, the saturating RNE conversion of the exact model); the rounded values are
+    e4m3 values, so the final cast is exact. The same chain as the activations' blocks."""
     if w.dim() != 2 or w.dtype != torch.bfloat16:
         raise unsupported(
             "fp8bs.quant", f"weight {tuple(w.shape)} of {w.dtype}", "a 2-D bf16 weight"
@@ -278,7 +279,7 @@ def quantize_weight_blocks(
         .view(N // block, block, K // block, block)
         .permute(0, 2, 1, 3)
     )
-    amax = blocks.abs().amax(dim=(-1, -2), keepdim=True)
+    amax = block_amax(blocks, (-1, -2))
     s, inv = block_chain(_on_device(w.device), amax)
     # the conversion: torch's RNE cast after the clamp to the e4m3 range (the clamp makes it the saturating conversion on
     # finite values)
@@ -366,7 +367,8 @@ class MoEWeightsE4M3BS:
         the canonical rows'). The pack lives on ``device`` (the weights' by default), a CUDA device of the class: it is
         preallocated and filled one expert at a time, each expert's slice moved and cast right before its quantization, so
         the peak memory beyond the inputs is the pack plus one expert's temporaries; a block whose scale is not finite (an
-        infinite weight) is refused naming the expert, a NaN weight gives NaN codes in its block. ``quantized = (w1_q, w1_sf,
+        infinite weight, also beside a NaN) is refused naming the expert, a NaN weight gives the NaN code in its place (the
+        block maximum skips it, so the block's scale and its other codes are those of the finite elements). ``quantized = (w1_q, w1_sf,
         w2_q, w2_sf)``: a caller's block quantization of the canonical (non-interleaved) weights, e4m3 ``[E, N1, H]`` with
         fp32 ``[E, N1 / block, H / block]`` scales (FlashInfer's DeepSeek weight view: ``gemm1_weights`` /
         ``gemm1_weights_scale`` / ``gemm2_weights`` / ``gemm2_weights_scale``), taken as given: the codes interleaved into the
