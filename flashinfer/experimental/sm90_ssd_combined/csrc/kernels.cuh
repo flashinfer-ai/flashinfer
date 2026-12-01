@@ -18,20 +18,45 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
+
+#include "mma_utils.cuh"
 
 namespace flashinfer::sm90_ssd_combined {
 
+constexpr int kMaxCudaDevices = 64;
 constexpr int kChunkSize = 128;
 constexpr int kWarpSize = 32;
 
-template <typename KernelT>
-inline cudaError_t ensure_dynamic_smem(KernelT kernel, int smem_bytes, int static_smem_bytes = 0) {
-  if (smem_bytes + static_smem_bytes > 48 * 1024) {
-    return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
+template <auto Kernel>
+inline cudaError_t ensure_dynamic_smem(int smem_bytes, int static_smem_bytes = 0) {
+  if (smem_bytes + static_smem_bytes <= 48 * 1024) {
+    return cudaSuccess;
   }
-  return cudaSuccess;
+  int dev = 0;
+  cudaError_t err = cudaGetDevice(&dev);
+  if (err != cudaSuccess) return err;
+
+  static std::atomic<int> configured_smem[kMaxCudaDevices]{};
+  static std::mutex mu;
+  if (dev >= 0 && dev < kMaxCudaDevices) {
+    if (smem_bytes <= configured_smem[dev].load(std::memory_order_acquire)) {
+      return cudaSuccess;
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    if (smem_bytes <= configured_smem[dev].load(std::memory_order_relaxed)) {
+      return cudaSuccess;
+    }
+    err = cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
+    if (err != cudaSuccess) return err;
+
+    configured_smem[dev].store(smem_bytes, std::memory_order_release);
+    return cudaSuccess;
+  }
+  return cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
 }
 
 __device__ __forceinline__ float warp_prefix_sum(float val) {
@@ -213,7 +238,7 @@ inline cudaError_t launch_chunk_state(const __nv_bfloat16* x,  // [batch, seq_le
 
   const int smem_bytes = kChunkSize * (dDim + nDim) * static_cast<int>(sizeof(__nv_bfloat16));
   const int static_smem_bytes = kChunkSize * static_cast<int>(sizeof(float));
-  cudaError_t attr_err = ensure_dynamic_smem(chunk_state_kernel, smem_bytes, static_smem_bytes);
+  cudaError_t attr_err = ensure_dynamic_smem<chunk_state_kernel>(smem_bytes, static_smem_bytes);
   if (attr_err != cudaSuccess) return attr_err;
 
   chunk_state_kernel<<<grid, block, smem_bytes, stream>>>(x, B, dt_proc, dA_cs, seq_len, ngroups,
@@ -325,19 +350,176 @@ __global__ void bmm_cb_kernel(
   }
 }
 
+// Computes the 3 lower-triangular 64x64 tiles of CB = C @ B^T per (b, ch, g).
+// Only entries with row >= col are defined; the upper-right 64x64 block is skipped.
+__global__ void bmm_cb_tc_kernel(
+    const __nv_bfloat16* __restrict__ B,  // [batch, seq_len, ngroups, nDim]
+    const __nv_bfloat16* __restrict__ C,  // [batch, seq_len, ngroups, nDim]
+    int seq_len, int nDim,
+    float* __restrict__ CB  // [batch, nchunks, ngroups, 128, 128]
+) {
+  __shared__ __align__(16) __nv_bfloat16 sB[2 * 64 * 64];
+  __shared__ __align__(16) __nv_bfloat16 sC[2 * 64 * 64];
+
+  constexpr int kAtomM = 2, kAtomN = 4;
+
+  const int ngroups = gridDim.y, nchunks = gridDim.x / 3;
+  const int b = blockIdx.z, g = blockIdx.y, ch = blockIdx.x / 3, ch_tile_id = blockIdx.x % 3;
+  const int ch_row_base = (ch_tile_id == 0) ? 0 : 64, ch_col_base = (ch_tile_id < 2) ? 0 : 64;
+
+  const int tid = threadIdx.x;
+  const int warp = tid / 32, lane = tid % 32;
+  const int warp_m = warp / 2, warp_n = warp % 2;
+
+  const __nv_bfloat16* B_base = B + static_cast<int64_t>(b) * seq_len * ngroups * nDim;
+  const __nv_bfloat16* C_base = C + static_cast<int64_t>(b) * seq_len * ngroups * nDim;
+
+  auto load_stage = [&](int stage, int k_tile) {
+    // each thread load 16B once,
+    // 8 threads 1 row, 128 threads 16 rows,
+    // 4 iterations to cover 64 rows
+    __nv_bfloat16* sB_stage = sB + stage * (64 * 64);
+    __nv_bfloat16* sC_stage = sC + stage * (64 * 64);
+
+    const int row_inside = tid >> 3;
+    const int col = (tid & 7) * 8;
+    const int k = k_tile * 64 + col;
+
+#pragma unroll
+    for (int r0 = 0; r0 < 64; r0 += 16) {
+      const int row = r0 + row_inside;
+      const int swiz = swizzle_64_offset(row, col);
+
+      const int t_b = ch * kChunkSize + ch_col_base + row;
+      const bool valid_b = (t_b < seq_len) && (k < nDim);
+      const __nv_bfloat16* g_b =
+          valid_b ? B_base + (static_cast<int64_t>(t_b) * ngroups + g) * nDim + k : B_base;
+      cp_async_cg_16B(sB_stage + swiz, g_b, valid_b ? 16 : 0);
+
+      const int t_c = ch * kChunkSize + ch_row_base + row;
+      const bool valid_c = (t_c < seq_len) && (k < nDim);
+      const __nv_bfloat16* g_c =
+          valid_c ? C_base + (static_cast<int64_t>(t_c) * ngroups + g) * nDim + k : C_base;
+      cp_async_cg_16B(sC_stage + swiz, g_c, valid_c ? 16 : 0);
+    }
+  };
+
+  float acc[kAtomM][kAtomN][4] = {};
+
+  // prologue
+  load_stage(0, 0);
+  cp_async_commit();
+
+  const int num_k_tiles = (nDim + 63) / 64;
+
+  for (int k_tile = 0; k_tile < num_k_tiles; ++k_tile) {
+    const int cur = k_tile & 1;
+    const int nxt = cur ^ 1;
+
+    if (k_tile + 1 < num_k_tiles) {
+      load_stage(nxt, k_tile + 1);
+      cp_async_commit();
+      cp_async_wait_group<1>();
+    } else {
+      cp_async_wait_group<0>();
+    }
+
+    __syncthreads();
+
+    __nv_bfloat16* sB_cur = sB + cur * 64 * 64;
+    __nv_bfloat16* sC_cur = sC + cur * 64 * 64;
+
+#pragma unroll
+    for (int k0 = 0; k0 < 64; k0 += 16) {
+      const int comp = lane / 8;
+      uint32_t frag_a[kAtomM][4];
+      uint32_t frag_b[kAtomN / 2][4];
+
+#pragma unroll
+      for (int atom_m = 0; atom_m < kAtomM; ++atom_m) {
+        const int c_row = warp_m * 32 + atom_m * 16 + (comp % 2) * 8 + (lane % 8);
+        const int c_col = k0 + (comp / 2) * 8;
+        ldmatrix_x4(frag_a[atom_m][0], frag_a[atom_m][1], frag_a[atom_m][2], frag_a[atom_m][3],
+                    sC_cur + swizzle_64_offset(c_row, c_col));
+      }
+
+#pragma unroll
+      for (int nb = 0; nb < kAtomN / 2; ++nb) {
+        const int b_row = warp_n * 32 + nb * 16 + (comp / 2) * 8 + (lane % 8);
+        const int b_col = k0 + (comp % 2) * 8;
+        ldmatrix_x4(frag_b[nb][0], frag_b[nb][1], frag_b[nb][2], frag_b[nb][3],
+                    sB_cur + swizzle_64_offset(b_row, b_col));
+      }
+
+#pragma unroll
+      for (int atom_m = 0; atom_m < kAtomM; ++atom_m) {
+#pragma unroll
+        for (int nb = 0; nb < kAtomN / 2; ++nb) {
+          mma_m16n8k16_bf16(acc[atom_m][nb * 2][0], acc[atom_m][nb * 2][1], acc[atom_m][nb * 2][2],
+                            acc[atom_m][nb * 2][3], frag_a[atom_m][0], frag_a[atom_m][1],
+                            frag_a[atom_m][2], frag_a[atom_m][3], frag_b[nb][0], frag_b[nb][1]);
+          mma_m16n8k16_bf16(acc[atom_m][nb * 2 + 1][0], acc[atom_m][nb * 2 + 1][1],
+                            acc[atom_m][nb * 2 + 1][2], acc[atom_m][nb * 2 + 1][3],
+                            frag_a[atom_m][0], frag_a[atom_m][1], frag_a[atom_m][2],
+                            frag_a[atom_m][3], frag_b[nb][2], frag_b[nb][3]);
+        }
+      }
+    }
+
+    if (k_tile + 2 < num_k_tiles) {
+      __syncthreads();
+    }
+  }
+
+  float* out_base =
+      CB + ((static_cast<int64_t>(b) * nchunks + ch) * ngroups + g) * kChunkSize * kChunkSize;
+
+#pragma unroll
+  for (int atom_m = 0; atom_m < kAtomM; ++atom_m) {
+    const int r0 = ch_row_base + warp_m * 32 + atom_m * 16 + (lane >> 2);
+    const int r1 = r0 + 8;
+#pragma unroll
+    for (int atom_n = 0; atom_n < kAtomN; ++atom_n) {
+      const int c0 = ch_col_base + warp_n * 32 + atom_n * 8 + (lane & 3) * 2;
+      float v0 = acc[atom_m][atom_n][0];
+      float v1 = acc[atom_m][atom_n][1];
+      float v2 = acc[atom_m][atom_n][2];
+      float v3 = acc[atom_m][atom_n][3];
+      if (ch_tile_id != 1) {
+        if (r0 < c0) v0 = 0.0f;
+        if (r0 < c0 + 1) v1 = 0.0f;
+        if (r1 < c0) v2 = 0.0f;
+        if (r1 < c0 + 1) v3 = 0.0f;
+      }
+      *reinterpret_cast<float2*>(&out_base[r0 * kChunkSize + c0]) = make_float2(v0, v1);
+      *reinterpret_cast<float2*>(&out_base[r1 * kChunkSize + c0]) = make_float2(v2, v3);
+    }
+  }
+}
+
 inline cudaError_t launch_bmm_cb(const __nv_bfloat16* B,  // [batch, seq_len, ngroups, nDim]
                                  const __nv_bfloat16* C,  // [batch, seq_len, ngroups, nDim]
                                  int batch, int seq_len, int nchunks, int ngroups, int nDim,
                                  float* CB,  // [batch, nchunks, ngroups, 128, 128]
                                  cudaStream_t stream) {
-  dim3 grid(nchunks, ngroups, batch);
-  dim3 block(256);
+  const bool use_tc = (nDim % 8 == 0) && (reinterpret_cast<uintptr_t>(B) % 16 == 0) &&
+                      (reinterpret_cast<uintptr_t>(C) % 16 == 0) &&
+                      (reinterpret_cast<uintptr_t>(CB) % 8 == 0);
+  if (!use_tc) {
+    dim3 grid(nchunks, ngroups, batch);
+    dim3 block(256);
 
-  const int smem_bytes = 2 * kChunkSize * nDim * static_cast<int>(sizeof(__nv_bfloat16));
-  cudaError_t attr_err = ensure_dynamic_smem(bmm_cb_kernel, smem_bytes);
-  if (attr_err != cudaSuccess) return attr_err;
+    const int smem_bytes = 2 * kChunkSize * nDim * static_cast<int>(sizeof(__nv_bfloat16));
+    cudaError_t attr_err = ensure_dynamic_smem<bmm_cb_kernel>(smem_bytes);
+    if (attr_err != cudaSuccess) return attr_err;
 
-  bmm_cb_kernel<<<grid, block, smem_bytes, stream>>>(B, C, seq_len, nDim, CB);
+    bmm_cb_kernel<<<grid, block, smem_bytes, stream>>>(B, C, seq_len, nDim, CB);
+  } else {
+    dim3 grid(nchunks * 3, ngroups, batch);
+    dim3 block(128);
+
+    bmm_cb_tc_kernel<<<grid, block, 0, stream>>>(B, C, seq_len, nDim, CB);
+  }
   return cudaGetLastError();
 }
 
@@ -461,7 +643,7 @@ inline cudaError_t launch_chunk_scan(
 
   const int smem_bytes = kChunkSize * (dDim + nDim) * static_cast<int>(sizeof(__nv_bfloat16));
   const int static_smem_bytes = 2 * kChunkSize * static_cast<int>(sizeof(float));
-  cudaError_t attr_err = ensure_dynamic_smem(chunk_scan_kernel, smem_bytes, static_smem_bytes);
+  cudaError_t attr_err = ensure_dynamic_smem<chunk_scan_kernel>(smem_bytes, static_smem_bytes);
   if (attr_err != cudaSuccess) return attr_err;
 
   chunk_scan_kernel<<<grid, block, smem_bytes, stream>>>(
