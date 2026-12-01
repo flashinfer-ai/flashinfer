@@ -82,6 +82,7 @@ class MegaMoEHopperInt4Frontend(MegaMoEHopperMxfp4Frontend):
             ("optimization_policy", c.optimizations.identity()),
             ("compact_pull_buffer", c.compact_pull_buffer),
             ("dispatch_pull", c.dispatch_pull_batch, c.dispatch_pull_rotate),
+            ("fc2_row_store", c.fc2_row_store),
             *MegaMoEHopperFp8Frontend._mega_compile_key(self),
         )
 

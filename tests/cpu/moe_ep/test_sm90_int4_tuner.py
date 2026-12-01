@@ -112,6 +112,25 @@ def _check_cache(monkeypatch, cache_path):
     ):
         assert cache.lookup_knobs(**{**key, **changed}) is None
 
+    frontend = int4.MegaMoEHopperInt4Frontend(
+        int4.MegaMoEHopperInt4Config(
+            rank=0,
+            world_size=2,
+            num_tokens_per_rank=2048,
+            num_topk=8,
+            num_total_experts=256,
+            hidden=3072,
+            intermediate=1024,
+            **winner,
+        )
+    )
+    frontend.apply_knobs(winner)
+    compile_key = frontend._mega_compile_key()
+    frontend.apply_knobs({**winner, "fc2_row_store": False})
+    assert frontend._mega_compile_key() != compile_key
+    frontend.apply_knobs(winner)
+    assert frontend._mega_compile_key() == compile_key
+
 
 def _check_clamp(monkeypatch, cache_path):
     frontend = importlib.import_module(_SHIM + ".hopper_int4")
