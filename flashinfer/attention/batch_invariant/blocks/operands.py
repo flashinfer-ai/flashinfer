@@ -32,8 +32,8 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.tcgen05 import OperandMajorMode, OperandSource
 
 from ..plan import om_in_tmem as _om_in_tmem
-from ..plan import ws_row
-from ..spec import MMA_K, TILE_KEYS, tiles_per_chunk
+from ..plan import keys_are_data, ws_row
+from ..spec import MASK_CAUSAL, MMA_K, TILE_KEYS, check_mask_mode, tiles_per_chunk
 
 ACC_DTYPE = cutlass.Float32
 IN_DTYPE = cutlass.BFloat16
@@ -45,6 +45,31 @@ RING_BYTES = (
     128 << 10
 )  # K/V bytes in flight per CTA at every D: 512 / D ring slots of 128 x D bf16
 SMEM_CAP = 227 << 10  # the opt-in dynamic smem of one CTA on sm_100 / sm_107
+SPLIT_WARPS = 3  # the warps that issue K / V boxes under the split placement: the load warp and the two otherwise idle warps
+RUN_PAGE_MAX = 2  # pages of at most this many keys load runs of consecutive pages as run boxes (run_pages)
+RUN_KEYS = 8  # keys of a run box: 8 consecutive keys whose pages are consecutive in the pool load as one box per half
+SPLIT_LOOP_PAGE_MAX = 2  # pages of at most this many keys issue their boxes in a run-time loop (producer.issue_slot_split)
+SPLIT_PAGE_MAX = (
+    4  # pages of at most this many keys take the split placement (split_pages)
+)
+
+
+def run_pages(page: int, ragged: bool = False) -> bool:
+    """Whether a paged pool of ``page`` keys per page takes run boxes under the split placement (``producer.issue_slot_runs``):
+    pages of 1 and 2 keys, where a group of 8 keys is 8 or 4 page boxes per half. At 4 keys per page a group is two boxes
+    and the plain split placement measures faster."""
+    return split_pages(page, ragged) and page <= RUN_PAGE_MAX
+
+
+def split_pages(page: int, ragged: bool = False) -> bool:
+    """Whether the K / V boxes of a paged pool of ``page`` keys per page are issued under the split placement. A tile of small pages
+    is hundreds of boxes of one to four 128-byte rows each (``128 / page`` per 64-wide half of a 128-key slot), and the load warp,
+    not the softmax, paces the unit: every box waits on the global load of its own page index, and the boxes of one warp are
+    issued one at a time. Under the split placement the slot's page indices are read once, ahead of its boxes
+    (``producer.slot_page_ids``), and ``SPLIT_WARPS`` warps issue a third of the boxes each onto the slot's one barrier. The
+    boxes, and the bytes they deliver, are those of the unsplit placement. From 8 keys per page up the boxes hide under the
+    tile's softmax; the ragged pool is one box per half at any length."""
+    return not ragged and page <= SPLIT_PAGE_MAX
 
 
 def slot_bytes(D: int) -> int:
@@ -126,6 +151,8 @@ REGS_SOFTMAX, REGS_OTHER = 192, 32
 # every prefill shape on SM107 (the paired placement keeps 192 / 96: its budget is full)
 REGS_1WG_DIMS = (64,)
 REGS_SOFTMAX_1WG, REGS_CORRECTION_1WG = 200, 96
+REGS_Q2_DIMS = (128,)
+REGS_Q2_128 = (184, 80, 64)
 
 
 class Roles:
@@ -153,6 +180,11 @@ class Roles:
         self.regs_other = REGS_OTHER
         if two_slices:
             self.regs_correction = REGS_CORRECTION_W2
+        elif q2 and D in REGS_Q2_DIMS:
+            # the paired placement at D = 128: the MMA / load warpgroup at 64 so the MMA warp's two Q tiles' descriptors and pipeline
+            # state stay in registers (its spills miss L1 next to the 300 KB smem plan and sit on every tile's chain), the correction
+            # at 80 with 8-column pieces, the softmax at 184 with the streamed exponential form (StaticPlan.streamed)
+            self.regs_softmax, self.regs_correction, self.regs_other = REGS_Q2_128
         elif q2:
             self.regs_correction = 96
         elif D in REGS_1WG_DIMS:
@@ -186,10 +218,22 @@ class StaticPlan:
         ragged: bool = False,
         hw_rowmax: bool = False,
         cap: int = 0,
+        *,
+        mask_mode: str = MASK_CAUSAL,
     ):
-        """``hw_rowmax``: the softmax takes a tile's row maximum from the TMEM load itself (``tcgen05.ld.red``, the parts that
+        """``mask_mode`` (keyword-only; ``spec.MASK_MODES``): what a row sees, a compile-time constant of the body
+        (``compile.kernel_name``); the causal mode's code is unchanged. Causal rows see ``[0, p]``, or ``[max(0, p -
+        window_left), p]`` with a window; ``"non_causal"`` rows see every key of the request, ``[0, kv_len)`` (the causal masking
+        code at the request's last position, no window). ``"key_set"``, the explicit-key-set class: the softmax reads
+        every row's visible keys of a tile as bits (the key-set words of the request's row-visibility block, ``plan.F_VIS``). Under
+        every mode whose keys are data (``keys_are_data``) the correction stores ``+0`` for a row without a visible key and the
+        in-kernel chunk fold takes the present chunks from the partials.
+        ``hw_rowmax``: the softmax takes a tile's row maximum from the TMEM load itself (``tcgen05.ld.red``, the parts that
         have it) instead of the register tree -- the same exact maximum; part of the kernel's identity (``compile.kernel_name``)."""
         self.hw_rowmax = hw_rowmax
+        self.mask_mode = check_mask_mode(mask_mode)
+        self.keys_are_data = keys_are_data(mask_mode)
+        self.sinks = False  # set by the kernel compiled for attention sinks
         assert D % HALF == 0 and D in HEAD_DIMS_BODY, D
         # q2: the paired placement -- a unit is TWO Q tiles (A, B) of one request and KV head over one chunk range; softmax warpgroup k owns
         # Q tile k whole (every key of its rows, the one-warpgroup tile step), so the two tiles' softmax chains are independent and overlap on
@@ -223,6 +267,15 @@ class StaticPlan:
         )  # smem: q_stages(D) Q stages + ring + payloads <= 227 KB
         self.D, self.g, self.page, self.kv_slots = D, g, page, kv_slots
         self.roles = Roles(n_wg, D, q2)
+        # the K / V boxes of small pages are issued under the split placement, by kv_warps warps (the load warp alone otherwise)
+        self.split = split_pages(page, ragged)
+        self.kv_warps = SPLIT_WARPS if self.split else 1
+        self.split_loop = self.split and page <= SPLIT_LOOP_PAGE_MAX
+        self.runs = run_pages(page, ragged)  # run boxes (producer.issue_slot_runs)
+        self.run_tma: tuple = ()  # set by the kernel: the per-pool run atoms and TMA tensors
+        self.ring_run: object = (
+            None  # set by the kernel: the ring as run boxes address it
+        )
         self.n_wg = n_wg
         self.softmax_threads = 128 * n_wg
         self.ct = (
@@ -248,6 +301,9 @@ class StaticPlan:
         # tile whenever one warpgroup worked alone; at D = 128 its P exchange and four-slice stats payload would also not leave room for
         # the third ring slot next to the two Q tiles and the smem O_m
         self.rep_ok = g <= REP_ROWS and not q2
+        # the softmax's exponential form: streamed (the P words take the scores' registers) for the one-warpgroup body and the paired
+        # placement at D = 128, where the register split needs the smaller live set; packed for the paired placement at D = 64
+        self.streamed = not q2 or D in (128,)
         self.tokens_rep = REP_ROWS // g if self.rep_ok else 1
         self.rep_rows = self.tokens_rep * g if self.rep_ok else 0
         self.n_slices = (
@@ -373,6 +429,22 @@ class StaticPlan:
                     self.slot_keys * HALF,
                     self.kv_slot_elems,
                 ),
+            ),
+        )
+        # the run box of the split placement: (64 d, page keys, 1, 8 / page consecutive pages) = 8 keys of one half, and the ring as
+        # run boxes address it: (d in half, key in page, 1, page in run, run, half, slot) -- the bytes of the page boxes it replaces
+        self.run_box = (HALF, min(page, RUN_KEYS), 1, max(1, RUN_KEYS // page))
+        run_stride = (1, HALF, 0, HALF * min(page, RUN_KEYS))
+        self.run_slab_layout = cute.make_composed_layout(
+            self.swizzle, 0, cute.make_layout(self.run_box, stride=run_stride)
+        )
+        self.run_view_layout = cute.make_composed_layout(
+            self.swizzle,
+            0,
+            cute.make_layout(
+                self.run_box + (self.slot_keys // RUN_KEYS, self.halves, self.n_slots),
+                stride=run_stride
+                + (HALF * RUN_KEYS, self.slot_keys * HALF, self.kv_slot_elems),
             ),
         )
         # the producer's view of the Q tile: (d in half, head, token, half, stage)
@@ -564,3 +636,13 @@ class TmaSetup:
         self.atom_v, self.tensor_v = cpasync.make_tiled_tma_atom(
             op, mV, st.kv_slab_layout, (HALF, st.box_rows, 1, 1)
         )
+        # the run boxes of the split placement (the page boxes' atoms again where no build issues a run box)
+        self.atom_k_run, self.tensor_k_run = self.atom_k, self.tensor_k
+        self.atom_v_run, self.tensor_v_run = self.atom_v, self.tensor_v
+        if st.runs:
+            self.atom_k_run, self.tensor_k_run = cpasync.make_tiled_tma_atom(
+                op, mK, st.run_slab_layout, st.run_box
+            )
+            self.atom_v_run, self.tensor_v_run = cpasync.make_tiled_tma_atom(
+                op, mV, st.run_slab_layout, st.run_box
+            )

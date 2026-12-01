@@ -409,7 +409,8 @@ def recurrent_kda(
             Checkpoint interval. Zero disables checkpoints; a positive value
             must be divisible by 32, except that the SM100-family exact-N16
             frozen route also accepts multiples of 16. SGLang normally uses
-            64 or a larger cache-page-aligned multiple.
+            64 or a larger cache-page-aligned multiple. With
+            ``batch_invariant=True`` only 16, and only without ``initial_state``.
         backend (Literal["auto", "cute-dsl", "cute-dsl-persistent", "tirx", "ptx", "cake", "small-bh", "cudnn"]):
             Implementation backend. ``"cute-dsl-persistent"`` explicitly selects
             the SM100/SM103 persistent prefill kernel with token-strided BF16
@@ -486,21 +487,35 @@ def recurrent_kda(
             guarantee is stated for finite inputs: a non-finite value inside
             a 16-token chunk shows from the chunk's first row in a prefill
             and from its own row in a decode step.
+            Without ``initial_state`` the call is stateless (the form of a
+            trainer's forward pass): every sequence is whole and runs from the
+            zero state, also a sequence of one token, its rows are bit for
+            bit the rows the pool calls return for it, no state is kept or
+            returned, and ``ssm_state_indices`` and
+            ``output_final_state=True`` are refused. The rows carry no
+            ``grad_fn``, also when an input requires grad: the class has no
+            backward. For a backward that reads the forward's states, the
+            stateless call takes ``checkpoint_every_n_tokens=16`` (with
+            optional ``state_checkpoints`` and ``checkpoint_cu_starts``) and
+            returns ``(output, None, state_checkpoints)``: the state before
+            every 16-token chunk of every sequence, bf16 or fp32, in fp32
+            bit for bit the pool's state after that many tokens.
             Requires ``backend="auto"``, bf16 activations, head dim 128,
             ``HV == H`` (a multiple of 8, or 1 to 10 or 12), ``A_log`` / ``dt_bias`` with
             ``use_gate_in_kernel``, ``use_qk_l2norm_in_kernel`` and
-            ``beta_is_logit``, a finite negative ``lower_bound``; checkpoints,
-            ``initial_state_source``, ``seq_order``, ``prefill_workspace`` and
-            the frozen-verify arguments are not in the class. Speculative
-            decode is: ``num_spec_tokens=S`` with ``1 + S`` tokens per
-            sequence and one slot per sequence (``ssm_state_indices`` ``[N]``;
-            the class keeps the drafts next to the pool, so the ``[N, 1 + S]``
-            checkpoint form is refused) returns the rows ``1 + S`` single
-            decode steps give, in one launch of the step kernel, and
-            ``num_accepted_tokens`` (int32 ``[N]``, the count kept of each
-            slot's previous verify; ``None`` keeps all, where the backends
-            read it as checkpoint slot 0) first takes a slot that kept fewer
-            back to the state that many decode steps leave; at most 16
+            ``beta_is_logit``, a finite negative ``lower_bound``; checkpoints
+            with a state pool or at another interval,
+            ``checkpoint_state_indices``, ``initial_state_source``, ``seq_order``,
+            ``prefill_workspace`` and the frozen-verify arguments are not in
+            the class. Speculative decode is: ``num_spec_tokens=S`` with
+            ``1 + S`` tokens per sequence and one slot per sequence
+            (``ssm_state_indices`` ``[N]``; the class keeps the drafts next to
+            the pool, so the ``[N, 1 + S]`` checkpoint form is refused) returns
+            the rows ``1 + S`` single decode steps give, in one launch of the
+            step kernel, and ``num_accepted_tokens`` (int32 ``[N]``, the count
+            kept of each slot's previous verify; ``None`` keeps all, where the
+            backends read it as checkpoint slot 0) first takes a slot that kept
+            fewer back to the state that many decode steps leave; at most 16
             tokens per sequence; see
             ``recurrent_kda_batch_invariant_verify`` and
             ``recurrent_kda_batch_invariant_accept`` in
@@ -558,14 +573,14 @@ def recurrent_kda(
             backend=backend,
             num_spec_tokens=num_spec_tokens,
             num_accepted_tokens=num_accepted_tokens,
+            state_checkpoints=state_checkpoints,
+            checkpoint_cu_starts=checkpoint_cu_starts,
+            checkpoint_every_n_tokens=checkpoint_every_n_tokens,
             refused=dict(
                 initial_state_source=initial_state_source,
                 initial_state_indices=initial_state_indices,
                 seq_order=seq_order,
                 prefill_workspace=prefill_workspace,
-                state_checkpoints=state_checkpoints,
-                checkpoint_cu_starts=checkpoint_cu_starts,
-                checkpoint_every_n_tokens=checkpoint_every_n_tokens,
                 checkpoint_state_indices=checkpoint_state_indices,
                 disable_state_update=disable_state_update,
                 correction_cache=correction_cache,
