@@ -104,6 +104,66 @@ def test_course_means_are_averaged_before_trimming(markov):
     assert result["effects"]["AB"]["iqm_us_saved"] == 25.0
 
 
+@pytest.mark.parametrize("sr_rng", ["philox", "shared_seed"])
+@pytest.mark.parametrize("supports_shared_seed", [False, True])
+def test_reference_lock_matches_generation_policy(
+    markov, monkeypatch, tmp_path, sr_rng, supports_shared_seed
+):
+    benchmark = importlib.import_module("bench_checkpointing_ssu_markov")
+    uri_calls, generation_calls = [], []
+
+    def uri(*values, sr_rng="philox"):
+        uri_calls.append((values, sr_rng))
+        return f"reference_{sr_rng}"
+
+    def generate(*values, sr_rng="philox"):
+        generation_calls.append((values, sr_rng))
+        return SimpleNamespace(name=f"reference_{sr_rng}")
+
+    def legacy_uri(*values):
+        return uri(*values)
+
+    def legacy_generate(*values):
+        return generate(*values)
+
+    for name in ("flashinfer", "flashinfer.jit", "flashinfer.jit.mamba"):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    module = ModuleType("flashinfer.jit.mamba.checkpointing_ssu")
+    module.get_checkpointing_ssu_uri = uri if supports_shared_seed else legacy_uri
+    module.gen_checkpointing_ssu_module = (
+        generate if supports_shared_seed else legacy_generate
+    )
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    core = ModuleType("flashinfer.jit.core")
+    core.get_tmpdir = lambda: tmp_path
+    monkeypatch.setitem(sys.modules, core.__name__, core)
+    monkeypatch.setattr(
+        benchmark,
+        "torch",
+        SimpleNamespace(float16="f16", bfloat16="bf16", float32="f32", int32="i32"),
+        raising=False,
+    )
+    args = SimpleNamespace(
+        state_dtype="fp16",
+        dt_dtype="float32",
+        weight_dtype="bfloat16",
+        tokens=8,
+        philox_rounds=5,
+        sr_rng=sr_rng,
+    )
+    if sr_rng == "shared_seed" and not supports_shared_seed:
+        for call in (benchmark.module_lock_path, benchmark.module_spec):
+            with pytest.raises(ValueError, match="does not support"):
+                call(args)
+        assert not uri_calls and not generation_calls
+    else:
+        lock_path = benchmark.module_lock_path(args)
+        assert not generation_calls
+        spec = benchmark.module_spec(args)
+        assert lock_path == tmp_path / f"{spec.name}.lock"
+        assert uri_calls == generation_calls
+
+
 def test_reference_library_snapshot_stays_bound_to_record(
     markov, monkeypatch, tmp_path
 ):

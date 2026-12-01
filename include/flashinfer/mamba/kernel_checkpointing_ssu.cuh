@@ -51,6 +51,7 @@
 // Phase 3: old_x / old_dt / old_cumAdt cache writes.
 
 #include "kernel_checkpointing_ssu_common.cuh"
+#include "stochastic_rounding.cuh"
 
 namespace flashinfer::mamba::checkpointing {
 
@@ -182,13 +183,10 @@ struct CheckpointingSsuStorage {
 };
 
 // =============================================================================
-// Stochastic-round one fp32 pair to a packed f16x2 u32 with amortized philox
-// refresh.  rand_idx[4] is mutated in place every 4th call (when pair_idx & 3
-// == 0): a single philox_randint4x feeds 4 consecutive cvt_rs calls, then
-// gets refreshed.  Each refresh uses a per-lane unique `philox_off` so the
-// generated randints don't collide across threads.  Triton bit-equality is
-// intentionally given up here; unbiasedness still holds since each pair's
-// cvt_rs gets its own dedicated 32-bit randint.
+// Round an fp32 pair to packed f16x2. The default Philox policy refreshes
+// rand_idx[4] every fourth call using a per-lane unique offset. Shared-seed
+// mode keeps the same refresh sites but repeats correlated low32 seed bits.
+// The packed conversion and store ownership are identical under both policies.
 // =============================================================================
 template <int PHILOX_ROUNDS>
 __device__ __forceinline__ uint32_t
@@ -196,8 +194,8 @@ stochastic_round_pair_with_philox_refresh(float a, float b, int pair_idx, int64_
                                           int64_t philox_off, uint32_t (&rand_idx)[4]) {
   int const rand_pos = pair_idx & 3;
   if (rand_pos == 0) {
-    conversion::philox_randint4x<PHILOX_ROUNDS>(rand_seed, philox_off, rand_idx[0], rand_idx[1],
-                                                rand_idx[2], rand_idx[3]);
+    conversion::sr_random4x<PHILOX_ROUNDS>(rand_seed, philox_off, rand_idx[0], rand_idx[1],
+                                           rand_idx[2], rand_idx[3]);
   }
   return conversion::cvt_rs_f16x2_f32(a, b, rand_idx[rand_pos]);
 }
@@ -1237,8 +1235,8 @@ __device__ __forceinline__ void ssu_checkpoint(SmemT& smem, CheckpointingSsuPara
   int64_t const rand_seed = (PHILOX_ROUNDS > 0) ? *params.rand_seed : 0;
   // `state_ptr_offset` is int64 — matches Triton's `base_rand =
   // cache_batch_idx * stride_state_batch + ...` (cache_batch_idx is .to(int64)).
-  // Full 64 bits flow through `philox_randint4x`, which splits low/high
-  // across Philox c0/c1.  No collision risk at large serving cache sizes.
+  // Under the Philox policy, all 64 bits flow through `philox_randint4x`,
+  // which splits low/high across c0/c1. Shared-seed rounding ignores the offset.
   int64_t const state_ptr_offset =
       cache_slot * params.state_stride_seq + (int64_t)head * DIM * DSTATE;
   state_t* const state_w_base = reinterpret_cast<state_t*>(params.state) +

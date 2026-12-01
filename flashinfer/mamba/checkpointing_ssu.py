@@ -70,6 +70,7 @@ def _get_module(
     num_groups: int,
     philox_rounds: int = 0,
     enable_pdl: bool = False,
+    sr_rng: str = "philox",
 ):
     return gen_checkpointing_ssu_module(
         state_dtype,
@@ -87,6 +88,7 @@ def _get_module(
         num_groups,
         philox_rounds,
         enable_pdl,
+        sr_rng=sr_rng,
     ).build_and_load()
 
 
@@ -327,6 +329,12 @@ class CheckpointingSSURunner(TunableRunner):
         optional_tensor_presence: tuple[bool, ...],
     ) -> None:
         self._module_base_args = module_base_args
+        # Only non-default RNG policies extend the persistent tuning key.
+        self._tuning_module_args = (
+            module_base_args[:-1]
+            if module_base_args[-1] == "philox"
+            else module_base_args
+        )
         self._dt_softplus = dt_softplus
         self._pad_slot_id = pad_slot_id
         self._requested_algorithm = requested_algorithm
@@ -428,7 +436,7 @@ class CheckpointingSSURunner(TunableRunner):
                 d_splits,
             )
         return (
-            self._module_base_args,
+            self._tuning_module_args,
             self._dt_softplus,
             self._pad_slot_id,
             self._requested_d_split,
@@ -611,6 +619,7 @@ def _checkpointing_ssu(
     max_window: int,
     heads_per_group: int,
     num_groups: int,
+    sr_rng: str = "philox",
 ) -> None:
     """Internal function registered with torch.library for torch.compile() support."""
     module_base_args = (
@@ -629,6 +638,7 @@ def _checkpointing_ssu(
         num_groups,
         philox_rounds,
         enable_pdl,
+        sr_rng,
     )
     inputs = [
         state,
@@ -746,6 +756,7 @@ def _checkpointing_ssu_fake(
     max_window: int,
     heads_per_group: int,
     num_groups: int,
+    sr_rng: str = "philox",
 ) -> None:
     """Fake implementation for torch.compile() meta tensor propagation."""
     pass
@@ -783,6 +794,7 @@ def checkpointing_ssu(
     cb_old: Optional[torch.Tensor] = None,
     precompute_heads_per_cta: int = 0,
     algorithm: str = "auto",
+    sr_rng: str = "philox",
     main_pipeline_stages: int = 0,
     main_ctas_per_sm: int = 0,
 ) -> torch.Tensor:
@@ -841,7 +853,18 @@ def checkpointing_ssu(
         Single-element int64 CUDA tensor on the same device as ``state`` for
         the stochastic rounding seed.
     philox_rounds : int
-        Philox PRNG rounds for stochastic rounding (default 10).
+        Philox rounds for stochastic rounding (default 10). Under
+        sr_rng='philox', omitting rand_seed selects RN. Shared-seed mode does
+        not run Philox: zero is normalized to 10, positive counts are retained
+        for JIT compatibility, and negative values are rejected.
+    sr_rng : str
+        'philox' (default) preserves the original random sequence.
+        'shared_seed' reuses the low 32 seed bits for all checkpoint
+        conversions; the random words are correlated across elements. The low
+        32 bits must be uniform and fresh per invocation, with each layer using
+        its own seed. Requires a seed and FP16, FP8 E4M3 or INT8 state.
+        No Philox is run
+        in shared_seed mode.
     d_split : Optional[int]
         Per-head DIM split factor.  This is only exposed for benchmarking.
         Do not use it cause it will make things slow.
@@ -964,6 +987,19 @@ def checkpointing_ssu(
             f"state_scale must be None for non-quantized state.dtype={state.dtype}"
             f" (allowed quantized dtypes: {_quantized_state_dtypes})"
         )
+
+    if sr_rng not in ("philox", "shared_seed"):
+        raise ValueError(f"sr_rng must be 'philox' or 'shared_seed', got {sr_rng!r}")
+    if sr_rng == "shared_seed":
+        if rand_seed is None:
+            raise ValueError("shared_seed requires rand_seed")
+        if philox_rounds < 0:
+            raise ValueError("shared_seed requires nonnegative philox_rounds")
+        if state.dtype not in (torch.float16, torch.float8_e4m3fn, torch.int8):
+            raise ValueError(
+                "shared_seed SR supports FP16, FP8 E4M3 and INT8 state only"
+            )
+        philox_rounds = philox_rounds or 10
 
     # Validate rand_seed / philox_rounds
     if rand_seed is not None:
@@ -1139,6 +1175,7 @@ def checkpointing_ssu(
         algorithm_int,
         enable_pdl,
         philox_rounds=philox_rounds,
+        sr_rng=sr_rng,
         state_dtype=state.dtype,
         input_dtype=x.dtype,
         dt_dtype=dt.dtype,
