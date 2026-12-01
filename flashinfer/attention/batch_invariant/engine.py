@@ -433,6 +433,10 @@ def _host_ranges(ranges: Optional[torch.Tensor], total_q: int):
         raise ValueError(
             f"ranges of shape {tuple(ranges.shape)}: one (a, b) pair per packed query token is ({total_q}, 2)"
         )
+    if ranges.is_floating_point() or ranges.is_complex() or ranges.dtype == torch.bool:
+        raise ValueError(
+            f"ranges of dtype {ranges.dtype}: the (a, b) pairs are integer key indices"
+        )
     host = ranges.to("cpu").to(torch.int64)
     if bool(
         ((host[:, 0] < 0) | (host[:, 0] > host[:, 1]) | (host[:, 1] >= 2**31)).any()
@@ -523,6 +527,12 @@ def pack_key_sets(
     shifts = torch.arange(8, dtype=torch.uint8, device=dev)
     parts: List[torch.Tensor] = []
     spans: List[torch.Tensor] = []
+
+    def no_key_spans(ql: int) -> torch.Tensor:
+        # the summary has one entry per packed query token: a request without keys has no words, and its tokens the
+        # span of a token without a visible key (first > last)
+        return torch.tensor([[0] * ql, [-1] * ql], dtype=torch.int64, device=dev)
+
     row_start: List[int] = []
     rows = 0
     off = 0
@@ -533,12 +543,14 @@ def pack_key_sets(
             seg = src[off : off + nbytes]
             off += nbytes
             if nbits == 0:
+                spans.append(no_key_spans(ql))
                 continue
             bits = ((seg[:, None] >> shifts) & 1).reshape(-1)[:nbits].to(torch.bool)
         else:
             seg = src[off : off + nbits]
             off += nbits
             if nbits == 0:
+                spans.append(no_key_spans(ql))
                 continue
             bits = seg.to(torch.bool)
         bits = bits.reshape(ql, kl)
@@ -598,32 +610,36 @@ def key_set_layout(q_lens, kv_lens) -> tuple:
     return words, rows, np.cumsum(rows) - rows, int(rows.sum())
 
 
-def pack_key_words(
+def prepare_key_words(
     custom_mask: torch.Tensor,
     q_lens,
     kv_lens,
-    out: torch.Tensor,
+    device: torch.device,
     window_left: int = -1,
     scratch: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    """``pack_key_sets``' words of a flat ``custom_mask``, written into ``out`` (uint8, at least ``64 * rows`` bytes, on the
-    mask's device) in the layout of ``key_set_layout``, with work that is queued on the mask's device and never read back:
-    one strided copy per request into a zeroed byte-per-key scratch (the padding and the masked keys stay zero; the window
-    is ANDed in as ``pack_key_sets`` does), then the eight key bytes of every output byte packed in place. ``scratch``: a
-    uint8 tensor of at least ``512 * rows`` bytes to reuse (allocated when omitted or too small); returns the scratch used.
-    The caller has checked the mask's element count against the lengths."""
+    non_blocking: bool = True,
+) -> tuple:
+    """``pack_key_sets``' words of a flat ``custom_mask`` in the layout of ``key_set_layout``, packed on ``device`` into a
+    scratch that no launch reads, with work that is queued and never read back: one strided copy per request into a zeroed
+    byte-per-key block (the padding and the masked keys stay zero; the window is ANDed in as ``pack_key_sets`` does), then
+    the eight key bytes of every output byte packed in place. Returns ``(scratch, packed)``: the scratch used (``scratch``
+    when it is on ``device`` and holds ``512 * rows`` bytes, else a new one) and the words as an int64 tensor of one byte
+    value per element (``None`` for a batch without words), ready for one copy into the table a launch reads
+    (``pack_key_words``). Everything that can fail -- the scratch allocation, the mask's transfer -- happens here, before
+    that table is touched. The caller has checked the mask's element count against the lengths; a host mask is moved with
+    ``non_blocking`` (a page-locked host mask is then read when the copy runs, as with every non-blocking plan input)."""
     words, _, row_start, need_rows = key_set_layout(q_lens, kv_lens)
     n_bytes = KEY_ROW_BYTES * need_rows
-    dev = out.device
+    dev = torch.device(device)
     if scratch is None or scratch.numel() < 8 * n_bytes or scratch.device != dev:
         scratch = torch.empty(max(8 * n_bytes, 8), dtype=torch.uint8, device=dev)
     if n_bytes == 0:
-        return scratch
+        return scratch, None
     bits = scratch[: 8 * n_bytes]
     bits.zero_()
     mask = custom_mask.reshape(-1)
     if mask.device != dev:
-        mask = mask.to(dev, non_blocking=True)
+        mask = mask.to(dev, non_blocking=non_blocking)
     if mask.dtype != torch.bool:
         mask = mask != 0
     off = 0
@@ -644,7 +660,24 @@ def pack_key_words(
     packed.mul_(_KEY_BYTE_PACK)
     packed.bitwise_right_shift_(56)
     packed.bitwise_and_(255)
-    out[:n_bytes].copy_(packed)
+    return scratch, packed
+
+
+def pack_key_words(
+    custom_mask: torch.Tensor,
+    q_lens,
+    kv_lens,
+    out: torch.Tensor,
+    window_left: int = -1,
+    scratch: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """``prepare_key_words`` and the copy of its words into ``out`` (uint8, at least ``64 * rows`` bytes, on the device the
+    words are packed on); returns the scratch used."""
+    scratch, packed = prepare_key_words(
+        custom_mask, q_lens, kv_lens, out.device, window_left, scratch
+    )
+    if packed is not None:
+        out[: packed.numel()].copy_(packed)
     return scratch
 
 
@@ -1148,17 +1181,24 @@ def plan_attention(
             mask_mode=mask_mode,
             vis_rows=vis_rows,
         )
-        fixed.last_plan = fixed_plan
-        fixed.fill(fixed_plan, non_blocking)
+        # a replan is one transaction on what the captured launch reads: everything that can fail is done first, off to the
+        # side -- the plan on the host, the key bits in a scratch --, and only then are the unit tables and the key bits
+        # written, by plain copies; a plan that fails before that leaves the last plan's replay as it was
+        packed = None
         if key_mask is not None:
-            fixed._key_scratch = pack_key_words(
+            fixed._key_scratch, packed = prepare_key_words(
                 key_mask,
                 q_lens.tolist(),
                 kv_lens.tolist(),
-                fixed.key_words,
+                fixed.table.device,
                 window_left,
                 fixed._key_scratch,
+                non_blocking,
             )
+        fixed.fill(fixed_plan, non_blocking)
+        if packed is not None:
+            fixed.key_words[: packed.numel()].copy_(packed)
+        fixed.last_plan = fixed_plan
         if fixed.owns_kv_indptr:
             fixed.kv_indptr.copy_(kv_indptr.to(torch.int32), non_blocking=non_blocking)
         planned = _Planned(
@@ -1182,6 +1222,10 @@ def plan_attention(
         planned.kv_indptr = fixed.kv_indptr
         planned.workspace = workspace
         return planned
+    if key_mask is not None:
+        raise ValueError(
+            "key_mask is the custom mask of a fixed launch; a plan without one takes key_sets=pack_key_sets(...)"
+        )
     if ragged:
         page = 1
         kv_last_page_len = torch.ones(max(0, kv_indptr.numel() - 1), dtype=torch.int32)
@@ -1436,7 +1480,7 @@ def plan_tables(planned: _Planned) -> tuple:
             planned.kv_indptr,
             planned.counts,
             # the key_set mode under a fixed launch: the key bits in the caller's mask buffer
-            planned.fixed.key_table if planned.fixed is not None else None,
+            getattr(getattr(planned, "fixed", None), "key_table", None),
         )
         if t is not None
     )
@@ -1699,6 +1743,11 @@ def run_attention(
     if supplied_out and _overlaps_any(out, storage):
         raise ValueError(
             "out must not alias the plan's workspace: output rows and split-KV partials are stored by the same launch"
+        )
+    if supplied_out and _overlaps_any(out, (kv_indices, *plan_tables(planned))):
+        raise ValueError(
+            "out must not alias the plan's tables, the page indices or a fixed launch's key table: CTAs store output rows "
+            "while others still read them"
         )
     c = check_sm_scale(sm_scale)
     lse_mode = 0
