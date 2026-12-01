@@ -710,10 +710,11 @@ class BatchPrefillWithCausalBidirectionalRangesWrapper(
     token without a range gets the bits the causal batch-invariant wrappers
     give it. The mode takes bf16 queries, keys, values and output at head
     dimensions 64 / 128 / 256 on SM100 / SM103 / SM107; everything else this
-    wrapper accepts (a quantized or packed NVFP4 KV cache, calibration scales,
-    the log-sum-exp, CUDA-graph buffers) raises
+    wrapper accepts (a quantized or packed NVFP4 KV cache, calibration scales
+    other than 1, CUDA-graph buffers) raises
     :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`, and
-    nothing falls back. :meth:`run` reads the range tensor back to the host
+    nothing falls back. ``return_lse=True`` returns the class's log-sum-exp
+    member (fp32, base 2; the output bits are the same with and without it). :meth:`run` reads the range tensor back to the host
     once per call to build the work units for it; the units of a range tensor
     and window pair are kept until the next :meth:`plan`, so the layers of one
     forward pass plan once. The readback makes :meth:`run` an eager call under

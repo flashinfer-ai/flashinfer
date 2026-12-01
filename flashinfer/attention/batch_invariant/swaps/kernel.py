@@ -40,6 +40,8 @@ from ..plan import (
     F_SLOT,
     F_TILE_HI,
     F_TILE_LO,
+    N_UNITS,
+    N_WALK,
 )
 from ..spec import MASK_CAUSAL
 from .correction import correction_loop
@@ -78,7 +80,13 @@ class SwapsKernel:
         pdl: bool = False,
         *,
         mask_mode: str = MASK_CAUSAL,
+        sinks: bool = False,
+        fixed: bool = False,
     ):
+        self.sinks = (
+            sinks  # the sink step where a row is completed: a kernel of its own
+        )
+        self.fixed = fixed  # a fixed launch: the unit count and the walking CTAs are read from the counts table
         self.D, self.g, self.page, self.n_pad, self.ragged = D, g, page, n_pad, ragged
         self.cap = cap  # the shared-memory capacity the ring is sized for (0: the current device's)
         self.pdl = pdl  # launched as a programmatic dependent: the load warp waits for the preceding grid before its first TMA
@@ -91,6 +99,8 @@ class SwapsKernel:
         mK: cute.Tensor,
         mV: cute.Tensor,
         mO: cute.Tensor,
+        mLse: cute.Tensor,
+        mSink: cute.Tensor,
         mWs: cute.Tensor,
         mGroups: cute.Tensor,
         mCounters: cute.Tensor,
@@ -100,7 +110,9 @@ class SwapsKernel:
         nc: Float32,
         window_left: Int32,
         num_units: Int32,
+        mCounts: cute.Tensor,
         grid: Int32,
+        lse_mode: Int32,
         stream: cuda.CUstream,
     ):
         st = SwapsPlan(
@@ -112,6 +124,7 @@ class SwapsKernel:
             self.cap,
             mask_mode=self.mask_mode,
         )
+        st.sinks = self.sinks
         self.st = st
         tma = SwapsTma(st, mQ, mK, mV)
 
@@ -132,6 +145,8 @@ class SwapsKernel:
             tma.atom_v,
             tma.tensor_v,
             mO,
+            mLse,
+            mSink,
             mWs,
             mGroups,
             mCounters,
@@ -141,6 +156,8 @@ class SwapsKernel:
             nc,
             window_left,
             num_units,
+            mCounts,
+            lse_mode,
             st.qk_tiled_mma,
             st.pv_tiled_mma,
             st.q_smem_layout,
@@ -168,6 +185,8 @@ class SwapsKernel:
         atom_v: cute.CopyAtom,
         tV: cute.Tensor,
         mO: cute.Tensor,
+        mLse: cute.Tensor,
+        mSink: cute.Tensor,
         mWs: cute.Tensor,
         mGroups: cute.Tensor,
         mCounters: cute.Tensor,
@@ -177,6 +196,8 @@ class SwapsKernel:
         nc: Float32,
         window_left: Int32,
         num_units: Int32,
+        mCounts: cute.Tensor,
+        lse_mode: Int32,
         qk_tiled_mma: cute.TiledMma,
         pv_tiled_mma: cute.TiledMma,
         q_smem_layout: cute.ComposedLayout,
@@ -192,6 +213,15 @@ class SwapsKernel:
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         bidx, _, _ = cute.arch.block_idx()
         grid_size, _, _ = cute.arch.grid_dim()
+        first = bidx
+        walk = grid_size
+        if cutlass.const_expr(self.fixed):
+            # a fixed launch: the plan's unit count and the CTAs that walk the units, from its counts table. A CTA beyond
+            # either walks no unit (no TMA load, no global store)
+            num_units = mCounts[N_UNITS]
+            walk = mCounts[N_WALK]
+            if bidx >= walk:
+                first = num_units
         if warp_idx == R.load_warp:
             cpasync.prefetch_descriptor(atom_q)
             cpasync.prefetch_descriptor(atom_k)
@@ -325,29 +355,59 @@ class SwapsKernel:
                 # the preceding grid's stores (Q, the KV cache, the output and workspace it may have produced) are visible from here;
                 # every store of this kernel depends on loads issued after this point. The descriptors are plan constants
                 cute.arch.griddepcontrol_wait()
-            for u in range(bidx, num_units, grid_size):
-                q_prod, kv_prod = load_loop(
-                    st,
-                    atom_q,
-                    tQ,
-                    atom_k,
-                    tK,
-                    atom_v,
-                    tV,
-                    sQ_view,
-                    sKV_view,
-                    q_prod,
-                    kv_prod,
-                    mKvIndices,
-                    mDesc[(u, F_KVPTR0)],
-                    mDesc[(u, F_NPAGES)],
-                    mDesc[(u, F_QBASE)] + mDesc[(u, F_QTOK0)],
-                    mDesc[(u, F_KVHEAD)],
-                    mDesc[(u, F_TILE_LO)],
-                    mDesc[(u, F_TILE_HI)],
-                    storage.kv_mbar.data_ptr(),
-                    u == bidx,
-                )
+            if cutlass.const_expr(self.fixed):
+                # the same walk as below with the counts re-read at the loop's head: held across a unit they take registers from
+                # its TMA issue sequence, one box per page, which at 1- and 2-key pages is what bounds the launch. The table
+                # is not written while the launch runs
+                u = first
+                while u < mCounts[N_UNITS]:
+                    q_prod, kv_prod = load_loop(
+                        st,
+                        atom_q,
+                        tQ,
+                        atom_k,
+                        tK,
+                        atom_v,
+                        tV,
+                        sQ_view,
+                        sKV_view,
+                        q_prod,
+                        kv_prod,
+                        mKvIndices,
+                        mDesc[(u, F_KVPTR0)],
+                        mDesc[(u, F_NPAGES)],
+                        mDesc[(u, F_QBASE)] + mDesc[(u, F_QTOK0)],
+                        mDesc[(u, F_KVHEAD)],
+                        mDesc[(u, F_TILE_LO)],
+                        mDesc[(u, F_TILE_HI)],
+                        storage.kv_mbar.data_ptr(),
+                        u == bidx,
+                    )
+                    u = u + mCounts[N_WALK]
+            else:
+                for u in range(first, num_units, walk):
+                    q_prod, kv_prod = load_loop(
+                        st,
+                        atom_q,
+                        tQ,
+                        atom_k,
+                        tK,
+                        atom_v,
+                        tV,
+                        sQ_view,
+                        sKV_view,
+                        q_prod,
+                        kv_prod,
+                        mKvIndices,
+                        mDesc[(u, F_KVPTR0)],
+                        mDesc[(u, F_NPAGES)],
+                        mDesc[(u, F_QBASE)] + mDesc[(u, F_QTOK0)],
+                        mDesc[(u, F_KVHEAD)],
+                        mDesc[(u, F_TILE_LO)],
+                        mDesc[(u, F_TILE_HI)],
+                        storage.kv_mbar.data_ptr(),
+                        u == bidx,
+                    )
             cute.arch.griddepcontrol_launch_dependents()
         if warp_idx == R.mma_warp:
             cute.arch.setmaxregister_decrease(R.regs_other)
@@ -364,7 +424,7 @@ class SwapsKernel:
             pv_low = canon.BlockedFold(
                 "kstep", st.k_steps
             )  # blocks = the tiles of a chunk, reset on the chunk's first step
-            for u in range(bidx, num_units, grid_size):
+            for u in range(first, num_units, walk):
                 q_cons, kv_cons, s_prod, p_cons, o_prod, qk_tiled_mma, pv_tiled_mma = (
                     mma_loop(
                         st,
@@ -407,7 +467,7 @@ class SwapsKernel:
             stats_prod.advance(2 * k)
             hm_prod.advance(k)
             hm_cons.advance(1 - k)
-            for u in range(bidx, num_units, grid_size):
+            for u in range(first, num_units, walk):
                 s_cons, p_prod, stats_prod, hm_prod, hm_cons = unit_loop(
                     st,
                     k,
@@ -448,7 +508,7 @@ class SwapsKernel:
                 for sl in range(st.slots_per_tile)
             )
             s_fold = storage.s_fold
-            for u in range(bidx, num_units, grid_size):
+            for u in range(first, num_units, walk):
                 o_cons, stats_cons = correction_loop(
                     st,
                     pv_thr_mma,
@@ -476,6 +536,9 @@ class SwapsKernel:
                     mDesc[(u, F_TILE_HI)],
                     mDesc[(u, F_MODE)],
                     mDesc[(u, F_SLOT)],
+                    mLse,
+                    mSink,
+                    lse_mode,
                 )
                 fold_group(
                     st,
@@ -489,6 +552,9 @@ class SwapsKernel:
                     nc,
                     window_left,
                     Hq,
+                    mLse,
+                    mSink,
+                    lse_mode,
                 )
             cute.arch.griddepcontrol_launch_dependents()
             tmem.relinquish_alloc_permit()

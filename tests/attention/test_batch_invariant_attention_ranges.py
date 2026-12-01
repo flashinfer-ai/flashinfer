@@ -74,13 +74,16 @@ def make_wrapper(pr, layout="NHD", ws=None, **plan_kw):
     return w
 
 
-def run_ranges(pr, ranges, causal_window=-1, range_window=-1, layout="NHD", ws=None):
+def run_ranges(
+    pr, ranges, causal_window=-1, range_window=-1, layout="NHD", ws=None, **run_kw
+):
     return make_wrapper(pr, layout, ws).run(
         pr.q,
         pr.cache(layout),
         ranges,
         causal_window_left=causal_window,
         range_window_left=range_window,
+        **run_kw,
     )
 
 
@@ -1036,8 +1039,6 @@ def test_unsupported_inputs_raise_and_nothing_falls_back():
     with pytest.raises(RuntimeError):
         w.run(pr.q, pr.cache("NHD"), ranges)
     for kw in (
-        dict(fixed_split_size=4096),
-        dict(disable_split_kv=True),
         dict(sm_scale=float("nan")),
         dict(sm_scale=-1.0),
     ):
@@ -1067,10 +1068,15 @@ def test_unsupported_inputs_raise_and_nothing_falls_back():
     w.plan(*plan_args)
     kv = pr.cache("NHD")
     good = w.run(pr.q, kv, ranges)
+    # the arguments that ask for nothing are accepted, as on the other wrappers: unit scales, an unused LSE buffer
     for kw in (
-        dict(return_lse=True),
-        dict(lse=torch.empty(64, 8, device=pr.device)),
         dict(q_scale=1.0),
+        dict(q_scale=1.0, k_scale=1.0, v_scale=1.0),
+        dict(lse=torch.empty(64, 8, device=pr.device)),
+    ):
+        assert torch.equal(bits(w.run(pr.q, kv, ranges, **kw)), bits(good)), kw
+    for kw in (
+        dict(q_scale=0.5),
         dict(k_scale=0.5),
         dict(v_scale=2.0),
         dict(kv_cache_sf=torch.zeros(1, dtype=torch.uint8, device=pr.device)),
@@ -1078,8 +1084,13 @@ def test_unsupported_inputs_raise_and_nothing_falls_back():
     ):
         with pytest.raises(E):
             w.run(pr.q, kv, ranges, **kw)
-    with pytest.raises(E):
-        w.run_return_lse(pr.q, kv, ranges)
+    out_lse, lse = w.run_return_lse(pr.q, kv, ranges)
+    assert torch.equal(bits(out_lse), bits(good)) and lse.shape == (64, 8)
+    # the neutral split arguments of the serving call shapes plan the same units
+    for kw in (dict(fixed_split_size=4096), dict(disable_split_kv=True)):
+        w.plan(*plan_args, **kw)
+        assert torch.equal(bits(w.run(pr.q, kv, ranges)), bits(good)), kw
+    w.plan(*plan_args)
     with pytest.raises(E):
         w.run(pr.q[:32], kv, ranges[:32].contiguous())
     with pytest.raises(E):
@@ -1232,3 +1243,93 @@ def test_wrappers_map_causal_onto_the_mask_mode():
     ) == wr._batch_invariant.workspace_bytes(
         *paged[:2], pr.kv_last, pr.Hq, pr.Hkv, pr.D, pr.page, causal=True
     )
+
+
+# ------------------------------------------------------------------------------------------------------ the LSE member
+def reference_lse(pr, ranges, causal_window=-1, range_window=-1):
+    """The natural-log LSE of every row's visible scaled scores under the wrapper's mask, ``(total_q, Hq)`` fp32."""
+    lses = []
+    tok_q = tok_kv = 0
+    g = pr.Hq // pr.Hkv
+    for ql, kl in zip(pr.q_lens, pr.kv_lens, strict=True):
+        q = pr.q[tok_q : tok_q + ql].float()
+        k = pr.k_rag[tok_kv : tok_kv + kl].float().repeat_interleave(g, dim=1)
+        s = torch.einsum("qhd,khd->hqk", q, k) / math.sqrt(pr.D)
+        pos = torch.arange(kl - ql, kl, device=pr.device)[:, None]
+        key = torch.arange(kl, device=pr.device)[None, :]
+        mask = key <= pos
+        if causal_window >= 0:
+            mask &= pos - key <= causal_window
+        r = ranges[tok_q : tok_q + ql].to(torch.int64)
+        in_range = (key >= r[:, :1]) & (key <= r[:, 1:])
+        if range_window > 0:
+            in_range &= pos - key < range_window
+        mask |= in_range
+        lses.append(torch.logsumexp(s.masked_fill(~mask[None], float("-inf")), -1).t())
+        tok_q += ql
+        tok_kv += kl
+    return torch.cat(lses)
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+def test_lse_member_of_the_ranged_class(D):
+    """``return_lse`` on the ranges wrapper: the output bits of the run without it; the LSE of each row's visible keys (the
+    reference within tolerance, every row finite: a row always has its causal keys); the LSE bits the explicit-key-set class
+    gives the same visible sets; a row without a range has the causal class's LSE bits and a row whose range is its whole
+    request the non-causal class's; both layouts of the LSE and both KV layouts agree."""
+    pr = span_problem(D)
+    g = torch.Generator(device="cpu").manual_seed(5)
+    rows = []
+    for ql, kl in zip(pr.q_lens, pr.kv_lens, strict=True):
+        a = torch.randint(0, kl, (ql,), generator=g)
+        b = torch.minimum(
+            a + torch.randint(0, 700, (ql,), generator=g), torch.tensor(kl - 1)
+        )
+        r = torch.stack((a, b), dim=1)
+        r[::3] = -1  # every third token has no range
+        rows.append(r)
+    ranges = torch.cat(rows).to(torch.int32).to(pr.device)
+    plain = bits(run_ranges(pr, ranges))
+    out, lse = run_ranges(pr, ranges, return_lse=True)
+    assert torch.equal(bits(out), plain)
+    assert lse.shape == (sum(pr.q_lens), pr.Hq) and lse.dtype == torch.float32
+    assert torch.isfinite(lse).all()
+    ref = reference_lse(pr, ranges) / math.log(2.0)
+    assert (lse - ref).abs().max().item() < 2e-2
+    lse_bits = lse.view(torch.int32)
+    out_h, lse_h = run_ranges(pr, ranges, layout="HND", return_lse=True)
+    assert torch.equal(bits(out_h), plain)
+    assert torch.equal(lse_h.view(torch.int32), lse_bits)
+    for cw, rw in ((200, -1), (-1, 300)):
+        o_w, l_w = run_ranges(pr, ranges, cw, rw, return_lse=True)
+        assert torch.equal(bits(o_w), bits(run_ranges(pr, ranges, cw, rw)))
+        ref_w = reference_lse(pr, ranges, cw, rw) / math.log(2.0)
+        assert (l_w - ref_w).abs().max().item() < 2e-2
+    # the same visible sets as a custom mask: the same LSE bits
+    o_m, l_m = _base.run_masked(pr, visible_masks(pr, ranges), run_kw=_base.LSE)
+    assert torch.equal(bits(o_m), plain)
+    assert torch.equal(l_m.view(torch.int32), lse_bits)
+    # no range: the causal class; the whole request: the non-causal class
+    none = torch.full_like(ranges, -1)
+    o_c, l_c = _base.run_paged_prefill(pr, run_kw=_base.LSE)
+    o_r, l_r = run_ranges(pr, none, return_lse=True)
+    assert torch.equal(bits(o_r), bits(o_c))
+    assert torch.equal(l_r.view(torch.int32), l_c.view(torch.int32))
+    o_n, l_n = _base.run_paged_prefill(pr, causal=False, run_kw=_base.LSE)
+    o_w, l_w = run_ranges(pr, _whole_request_ranges(pr), return_lse=True)
+    assert torch.equal(bits(o_w), bits(o_n))
+    assert torch.equal(l_w.view(torch.int32), l_n.view(torch.int32))
+
+
+@pytest.mark.cpu_only
+def test_ranged_receipt_takes_the_lse_base():
+    from flashinfer.attention.batch_invariant import spec
+
+    for D in spec.HEAD_DIMS:
+        assert bi.fingerprint(RANGES_WRAPPER, head_dim=D) == FINGERPRINTS[D]
+        for base in spec.LSE_BASES:
+            fp = bi.fingerprint(RANGES_WRAPPER, head_dim=D, lse_base=base)
+            assert fp == spec.RANGE_LSE_FINGERPRINTS[(D, base)] != FINGERPRINTS[D]
+        with pytest.raises(ValueError):
+            bi.fingerprint(RANGES_WRAPPER, head_dim=D, lse_base="log10")
