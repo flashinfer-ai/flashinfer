@@ -5,9 +5,15 @@ deprecation. Calling the entry point is the opt-in (one `ExperimentalWarning` pe
 process); there is no automatic backend selection, no autotuning and no trace-apply.
 JIT-only (never registered in `flashinfer/aot.py`). Tracking issue: #10098.
 
+The release wheel on PyPI is built with `FLASHINFER_WHEEL_EXCLUDE_EXPERIMENTAL_SOURCES=1`, which
+omits this package's `csrc/` (see `flashinfer/experimental/README.md`), so with that wheel the call
+raises when it first compiles the kernel. Use a nightly wheel from https://flashinfer.ai/whl or a
+source install.
+
 ## What it is
 
-Paged GQA decode over an NVFP4 KV cache on SM90 (H100 / H200):
+Paged GQA decode over an NVFP4 KV cache on SM90 (validated on H200 SXM and H200 NVL; H100 not yet
+tested):
 
 - `flashinfer.decode.sm90_nvfp4_batch_decode_with_kv_cache(query, kv_cache, workspace_buffer, block_tables, seq_lens, k_scale, v_scale, *, sm_scale=None, num_splits=None, out=None, lse=None, return_lse=False)`
 
@@ -29,7 +35,7 @@ and vice versa.
 
 | | |
 |---|---|
-| GPU | compute capability 9.0 (`sm_90a`), CUDA 12.8+ (FlashInfer's JIT passes `--compress-mode=size`, an nvcc 12.8 option) |
+| GPU | compute capability 9.0 (`sm_90a`), CUDA 12.8+ (FlashInfer's JIT passes `--compress-mode=size`, an nvcc 12.8 option); validated on H200 SXM and H200 NVL, H100 not yet tested |
 | head dim | 128 |
 | query heads per kv head | 4 or 8 |
 | page size | 64 tokens |

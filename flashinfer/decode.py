@@ -394,7 +394,7 @@ def sm90_nvfp4_batch_decode_with_kv_cache(
     lse: Optional[torch.Tensor] = None,
     return_lse: bool = False,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-    r"""Paged GQA decode over an NVFP4 KV cache on SM90 (H100 / H200), one query token per request.
+    r"""Paged GQA decode over an NVFP4 KV cache on SM90, one query token per request.
 
     The cache holds standard NVFP4 numbers (E2M1 codes, one E4M3 scale per 16 values, fp32 global scales
     ``k_scale`` / ``v_scale``) in a write-time permuted page layout (contract and a pure-torch reference
@@ -439,7 +439,9 @@ def sm90_nvfp4_batch_decode_with_kv_cache(
 
     Notes
     -----
-    Experimental, ``sm_90a`` only. Supported: head dimension 128, 4 or 8 query heads per kv head,
+    Experimental, ``sm_90a`` only; validated on H200 SXM and H200 NVL, H100 not yet tested. The
+    release wheel on PyPI omits this kernel's sources (see the package README); use a nightly wheel
+    or a source install. Supported: head dimension 128, 4 or 8 query heads per kv head,
     64-token pages, bfloat16 query and output, one query token per request. No sliding window, logits
     soft-cap, attention sinks or speculative (``q_len_per_req > 1``) decode; attention sinks kept outside
     the cache can be merged by the caller through ``lse`` (e.g. :func:`flashinfer.cascade.merge_state`).
