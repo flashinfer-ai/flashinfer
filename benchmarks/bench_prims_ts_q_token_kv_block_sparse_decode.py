@@ -60,7 +60,13 @@ UPCAST_MAX_ULPS = 2
 
 
 def bf16_ulp(magnitude: float) -> float:
-    """Spacing of BF16 values at ``magnitude`` (eight significand bits)."""
+    """Spacing of BF16 values at ``magnitude`` (eight significand bits).
+
+    NaN for a non-finite magnitude: a tolerance built from it fails its
+    comparison, so a NaN or infinite output is recorded as a mismatch.
+    """
+    if not math.isfinite(magnitude):
+        return math.nan
     magnitude = max(magnitude, torch.finfo(torch.bfloat16).tiny)
     return 2.0 ** (math.floor(math.log2(magnitude)) - 7)
 
@@ -341,7 +347,7 @@ def main():
                 ref = reference(
                     p, k8, v8, heads_kv, args.kv_block_size, args.head_dim**-0.5
                 )
-                # ``not err <= tol`` also catches a NaN error.
+                # ``not err <= tol`` also catches a NaN error or tolerance.
                 for arm, out in outs.items():
                     err = (out - ref).abs().max().item()
                     tol = REFERENCE_TOLERANCE[arm]
