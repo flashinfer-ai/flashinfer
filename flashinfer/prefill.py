@@ -2576,7 +2576,9 @@ def _hopper_paged_auto_cudnn(
 ):
     """H100 D256 admission after the native planner has selected FA3."""
     if not (
-        layout == "HND"
+        layout in ("HND", "NHD")
+        # The extra storage layouts were qualified only for causal attention.
+        and (causal or (layout == "HND" and page_size == 16))
         and q_dtype == kv_dtype == o_dtype
         and q_dtype in (torch.float16, torch.bfloat16)
         and head_dim_qk == head_dim_vo == 256
@@ -2585,7 +2587,7 @@ def _hopper_paged_auto_cudnn(
         and hk > 0
         and hq % hk == 0
         and hq // hk in (1, 2, 4, 8, 16)
-        and page_size == 16
+        and page_size in (16, 32, 64, 128)
         and 65 <= max_q <= 16384
         and max_q <= max_kv <= 32768
         and qo_indptr_host.device.type == "cpu"
@@ -3357,7 +3359,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
             raises :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`), and ``plan()`` before every
             replay may change every request's query length (zero included: a slot without rows) and KV length. The
             captured ``run()`` then computes the planned rows -- the first ``qo_indptr[-1]`` rows of the ``q`` / ``out``
-            / ``lse`` tensors of the capture, which stay the tensors of every replay; rows beyond are not written --
+            / ``lse`` tensors of the capture, which stay the tensors of every replay; rows beyond are not written
+            (an ``lse`` buffer in the ``"HN"`` layout is rewritten whole, with zeros beyond the plan) --
             with the bits of an eager call on the same batch. The page indices are range-checked at the first plan
             only. ``plan()`` runs a host-side planner whose cost grows with the number of requests (of the order of
             10 us per request; an array planner under ``use_cuda_graph=True``).

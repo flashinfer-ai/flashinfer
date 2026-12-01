@@ -385,6 +385,7 @@ class MegaMoEHopperNvfp4Frontend(MegaMoEHopperMxfp4Frontend):
             ("compact_pull_buffer", c.compact_pull_buffer),
             ("fc2_act_scale_k", c.fc2_act_scale_k),
             ("dispatch_pull", c.dispatch_pull_batch, c.dispatch_pull_rotate),
+            ("fc2_row_store", c.fc2_row_store),
             *MegaMoEHopperFp8Frontend._mega_compile_key(self),
         )
 
