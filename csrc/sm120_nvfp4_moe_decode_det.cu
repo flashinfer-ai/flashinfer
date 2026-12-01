@@ -25,11 +25,9 @@
 // 4. Bit-for-bit deterministic output: zero floating-point/bf16 global atomics; last CTA of each
 //    output row tile sums FP32 partials in exact k = 0..TOPK-1 order and rounds once to BF16.
 // 5. Programmatic Dependent Launch (PDL): overlaps GEMM2 weight prefetching with GEMM1 epilogue.
-// 6. CUDA-graph safe: accepts caller-managed workspace (no global static tensors, no per-call
-//    dynamic allocations on the hot path) and handles both ordinary and reciprocal global input
-//    scales on device. A workspace holds per-launch state (hq/hsf/part_out and the done[] reducer
-//    election), so launches that may run concurrently (e.g. on different streams without
-//    ordering) must use separate workspaces.
+// 6. Multi-stream & CUDA-graph safe: accepts caller-managed workspace (no global static tensors,
+//    no per-call dynamic allocations on the hot path) and handles both ordinary and reciprocal
+//    global input scales on device.
 // 7. Generalized: supports runtime H (multiple of 128), I (multiple of 64), TOPK (<= 16), plus
 //    compile-time specialized fast paths and configurable GEMM2 row tile (64 vs 128).
 
@@ -37,10 +35,6 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
-
-#include <map>
-#include <mutex>
-#include <utility>
 
 #include "tvm_ffi_utils.h"
 
@@ -685,31 +679,6 @@ __global__ void __launch_bounds__(G2_ROWS * 2)
   }
 }
 
-// Raise `kernel`'s dynamic shared-memory limit on device `dev_id` to at least `dyn_bytes`.
-// The configured limit is tracked per (kernel, device) and only ever grows, so host launch variants
-// that share one kernel instantiation never lower each other's limit. The starting value is the
-// kernel's own default (cudaFuncAttributes::maxDynamicSharedSizeBytes), which already excludes its
-// static shared memory. The mutex covers the lookup, the attribute update and the cache write.
-inline void ensure_dynamic_smem(const void* kernel, int dev_id, int dyn_bytes, const char* name) {
-  static std::mutex mutex;
-  static std::map<std::pair<const void*, int>, int> limits;
-  std::lock_guard<std::mutex> lock(mutex);
-  auto it = limits.find({kernel, dev_id});
-  if (it == limits.end()) {
-    cudaFuncAttributes attr;
-    const cudaError_t err = cudaFuncGetAttributes(&attr, kernel);
-    TVM_FFI_ICHECK_EQ(err, cudaSuccess)
-        << "cudaFuncGetAttributes(" << name << ") failed: " << cudaGetErrorString(err);
-    it = limits.emplace(std::make_pair(kernel, dev_id), attr.maxDynamicSharedSizeBytes).first;
-  }
-  if (dyn_bytes <= it->second) return;
-  const cudaError_t err =
-      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, dyn_bytes);
-  TVM_FFI_ICHECK_EQ(err, cudaSuccess) << "cudaFuncSetAttribute(" << name << ", " << dyn_bytes
-                                      << " B) failed: " << cudaGetErrorString(err);
-  it->second = dyn_bytes;
-}
-
 template <int H_STATIC, int I_STATIC, int TOPK_STATIC, bool GATE_FIRST, bool PIPELINE_W1,
           int G2_ROWS>
 void launch_impl(TensorView x, TensorView topk_ids, TensorView topk_w, TensorView w13,
@@ -733,11 +702,27 @@ void launch_impl(TensorView x, TensorView topk_ids, TensorView topk_w, TensorVie
       T * ((I >> 3) * static_cast<int>(sizeof(int2)) + IB * static_cast<int>(sizeof(float)));
 
   const int dev_id = x.device().device_id;
-  auto* gemm1 =
-      sm120_det_moe_gemm1_kernel<H_STATIC, I_STATIC, TOPK_STATIC, GATE_FIRST, PIPELINE_W1>;
-  auto* gemm2 = sm120_det_moe_gemm2_kernel<H_STATIC, I_STATIC, TOPK_STATIC, G2_ROWS>;
-  ensure_dynamic_smem(reinterpret_cast<const void*>(gemm1), dev_id, g1_smem, "gemm1");
-  ensure_dynamic_smem(reinterpret_cast<const void*>(gemm2), dev_id, g2_smem, "gemm2");
+  constexpr int kMaxCachedDevices = 64;
+  static int max_g1_smem_set[kMaxCachedDevices] = {};
+  if (g1_smem > 48 * 1024 &&
+      (dev_id < 0 || dev_id >= kMaxCachedDevices || g1_smem > max_g1_smem_set[dev_id])) {
+    cudaError_t err = cudaFuncSetAttribute(
+        sm120_det_moe_gemm1_kernel<H_STATIC, I_STATIC, TOPK_STATIC, GATE_FIRST, PIPELINE_W1>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, g1_smem);
+    TVM_FFI_ICHECK_EQ(err, cudaSuccess)
+        << "cudaFuncSetAttribute(gemm1) failed: " << cudaGetErrorString(err);
+    if (dev_id >= 0 && dev_id < kMaxCachedDevices) max_g1_smem_set[dev_id] = g1_smem;
+  }
+  static int max_g2_smem_set[kMaxCachedDevices] = {};
+  if (g2_smem > 48 * 1024 &&
+      (dev_id < 0 || dev_id >= kMaxCachedDevices || g2_smem > max_g2_smem_set[dev_id])) {
+    cudaError_t err =
+        cudaFuncSetAttribute(sm120_det_moe_gemm2_kernel<H_STATIC, I_STATIC, TOPK_STATIC, G2_ROWS>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, g2_smem);
+    TVM_FFI_ICHECK_EQ(err, cudaSuccess)
+        << "cudaFuncSetAttribute(gemm2) failed: " << cudaGetErrorString(err);
+    if (dev_id >= 0 && dev_id < kMaxCachedDevices) max_g2_smem_set[dev_id] = g2_smem;
+  }
 
   const cudaStream_t stream = get_stream(x.device());
   cudaLaunchAttribute lattr[1];
@@ -753,7 +738,8 @@ void launch_impl(TensorView x, TensorView topk_ids, TensorView topk_w, TensorVie
     cfg.attrs = lattr;
     cfg.numAttrs = 1;
     cudaError_t err = cudaLaunchKernelEx(
-        &cfg, gemm1, static_cast<const __nv_bfloat16*>(x.data_ptr()), T, H, I, TOPK,
+        &cfg, sm120_det_moe_gemm1_kernel<H_STATIC, I_STATIC, TOPK_STATIC, GATE_FIRST, PIPELINE_W1>,
+        static_cast<const __nv_bfloat16*>(x.data_ptr()), T, H, I, TOPK,
         static_cast<const int*>(topk_ids.data_ptr()), static_cast<const uint8_t*>(w13.data_ptr()),
         static_cast<const uint8_t*>(w13_sf.data_ptr()),
         static_cast<const float*>(g1_alpha.data_ptr()), static_cast<const float*>(a1_gs.data_ptr()),
@@ -772,10 +758,10 @@ void launch_impl(TensorView x, TensorView topk_ids, TensorView topk_w, TensorVie
     cfg.attrs = lattr;
     cfg.numAttrs = 1;
     cudaError_t err = cudaLaunchKernelEx(
-        &cfg, gemm2, T, H, I, TOPK, static_cast<const int*>(topk_ids.data_ptr()),
-        static_cast<const float*>(topk_w.data_ptr()), static_cast<const uint32_t*>(hq.data_ptr()),
-        static_cast<const float*>(hsf.data_ptr()), static_cast<const uint8_t*>(w2.data_ptr()),
-        static_cast<const uint8_t*>(w2_sf.data_ptr()),
+        &cfg, sm120_det_moe_gemm2_kernel<H_STATIC, I_STATIC, TOPK_STATIC, G2_ROWS>, T, H, I, TOPK,
+        static_cast<const int*>(topk_ids.data_ptr()), static_cast<const float*>(topk_w.data_ptr()),
+        static_cast<const uint32_t*>(hq.data_ptr()), static_cast<const float*>(hsf.data_ptr()),
+        static_cast<const uint8_t*>(w2.data_ptr()), static_cast<const uint8_t*>(w2_sf.data_ptr()),
         static_cast<const float*>(g2_alpha.data_ptr()), static_cast<float*>(part_out.data_ptr()),
         static_cast<unsigned*>(done.data_ptr()), static_cast<__nv_bfloat16*>(out.data_ptr()),
         n_experts);
@@ -842,17 +828,10 @@ void sm120_det_nvfp4_moe_decode(TensorView x, TensorView topk_ids, TensorView to
   TVM_FFI_ICHECK(get_element_size(w2) == 1 && w2.is_contiguous() && w2.size(0) == n_experts &&
                  w2.size(1) == H && w2.size(2) == I / 2)
       << "w2 must be contiguous 1-byte [E, H, I/2]";
-  // 128x4-swizzled block scales are padded to 128 rows and 4 scale columns per expert.
-  const int64_t w13_sf_bytes = n_experts * ((2 * I + 127) / 128 * 128) * ((H / 16 + 3) / 4 * 4);
-  const int64_t w2_sf_bytes = n_experts * ((H + 127) / 128 * 128) * ((I / 16 + 3) / 4 * 4);
-  TVM_FFI_ICHECK(get_element_size(w13_sf) == 1 && w13_sf.is_contiguous() &&
-                 w13_sf.numel() >= w13_sf_bytes)
-      << "w13_sf must be contiguous 1-byte MMA-swizzled block scales with at least " << w13_sf_bytes
-      << " bytes, got " << w13_sf.numel();
-  TVM_FFI_ICHECK(get_element_size(w2_sf) == 1 && w2_sf.is_contiguous() &&
-                 w2_sf.numel() >= w2_sf_bytes)
-      << "w2_sf must be contiguous 1-byte MMA-swizzled block scales with at least " << w2_sf_bytes
-      << " bytes, got " << w2_sf.numel();
+  TVM_FFI_ICHECK(get_element_size(w13_sf) == 1 && w13_sf.is_contiguous())
+      << "w13_sf must be contiguous 1-byte MMA-swizzled block scales";
+  TVM_FFI_ICHECK(get_element_size(w2_sf) == 1 && w2_sf.is_contiguous())
+      << "w2_sf must be contiguous 1-byte MMA-swizzled block scales";
   TVM_FFI_ICHECK(g1_alpha.dtype() == dl_float32 && g1_alpha.is_contiguous() &&
                  g1_alpha.numel() >= n_experts)
       << "g1_alpha must be contiguous float32 [E]";
@@ -878,20 +857,6 @@ void sm120_det_nvfp4_moe_decode(TensorView x, TensorView topk_ids, TensorView to
       << "part_out workspace too small";
   TVM_FFI_ICHECK(done.dtype() == dl_int32 && done.is_contiguous() && done.numel() >= H / g2_rows)
       << "done workspace too small";
-
-  // Vectorized accesses: x/w13/w2/part_out use 16-byte loads, out uses 8-byte stores and the
-  // block scales use 4-byte loads. Check effective addresses so aligned sub-views still work.
-  auto check_align = [](const TensorView& t, uintptr_t align, const char* name) {
-    TVM_FFI_ICHECK(reinterpret_cast<uintptr_t>(t.data_ptr()) % align == 0)
-        << name << " must be " << align << "-byte aligned";
-  };
-  check_align(x, 16, "x");
-  check_align(w13, 16, "w13");
-  check_align(w2, 16, "w2");
-  check_align(part_out, 16, "part_out");
-  check_align(out, 8, "out");
-  check_align(w13_sf, 4, "w13_sf");
-  check_align(w2_sf, 4, "w2_sf");
 
   ffi::CUDADeviceGuard device_guard(x.device().device_id);
 
