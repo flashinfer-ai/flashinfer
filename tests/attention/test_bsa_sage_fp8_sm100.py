@@ -259,9 +259,22 @@ def test_wrapper_partial_kv_tail(fp8, splits, sk):
 
 
 def test_auto_split_uses_active_counts_and_capture_bound(monkeypatch):
+    _check_auto_split_capture(monkeypatch, other_device_current=False)
+
+
+def _check_auto_split_capture(monkeypatch, other_device_current):
     from flashinfer.cute_dsl.sparse import bsa_attn_sm100_blk64 as module
 
     q, k, v, index, kwargs = inputs(64, 16384, variable=True)
+    ambient_device = q.device
+    if other_device_current:
+        if torch.cuda.device_count() < 2:
+            pytest.skip("requires two CUDA devices")
+        ambient_device = torch.device(
+            "cuda", (q.device.index + 1) % torch.cuda.device_count()
+        )
+        # Initialize the other device before capture starts.
+        torch.empty(1, device=ambient_device)
     index.copy_(torch.arange(255, -1, -1, device="cuda", dtype=torch.int32))
     kwargs["q2k_block_nums"].fill_(32)
     monkeypatch.setattr(module, "get_sm100_device_num_sms", lambda _: 160)
@@ -292,12 +305,88 @@ def test_auto_split_uses_active_counts_and_capture_bound(monkeypatch):
     assert selected[-1] == 4  # 32 active blocks, rather than index capacity 256.
     fn(16)  # Warm the conservative capture specialization before capture.
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with torch.cuda.graph(graph), torch.cuda.device(ambient_device):
         fn("auto")
     assert selected[-1] == 16  # No GPU-to-host counts readback during capture.
     graph.replay()
     expected, _ = reference(q, k, v, index, kwargs)
     torch.testing.assert_close(out.float(), expected, atol=0.04, rtol=0.04)
+
+
+@pytest.mark.parametrize("order", [(1, 65), (65, 1)])
+def test_scale_layout_cache_warmup_order(monkeypatch, order):
+    from flashinfer.cute_dsl.sparse import bsa_attn_sm100_blk64 as module
+    from flashinfer.cute_dsl.sparse.bsa_utils.cache_utils import JITCache
+
+    cases = {}
+    cold = {}
+    for sk in order:
+        q, k, v, index, kwargs = inputs(64, sk)
+        # contiguous() can retain a non-unit singleton stride for Sk=1.
+        # Force the reported (1, 4, 1)/(1, 4, 5) contiguous scale layouts.
+        kwargs["k_scale"] = torch.empty(
+            kwargs["k_scale"].shape, device="cuda", dtype=torch.float32
+        ).copy_(kwargs["k_scale"])
+        # Match all non-scale compile settings, including sparse capacity.
+        padded_index = torch.zeros((1, 4, 1, 2), device="cuda", dtype=torch.int32)
+        padded_index[..., : index.shape[-1]].copy_(index)
+        kwargs["q2k_block_nums"] = torch.full(
+            (1, 4, 1), index.shape[-1], device="cuda", dtype=torch.int32
+        )
+        cases[sk] = (q, k, v, padded_index, kwargs)
+        monkeypatch.setattr(module, "_sm100_blk64_compile_cache", JITCache())
+        cold[sk] = check(cases[sk])
+
+    monkeypatch.setattr(module, "_sm100_blk64_compile_cache", JITCache())
+    for sk in order:
+        actual = check(cases[sk])
+        for warmed, expected in zip(actual, cold[sk], strict=True):
+            torch.testing.assert_close(warmed, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("name", ["q_scale", "k_scale", "v_scale"])
+@pytest.mark.parametrize("layout", ["aliased", "transposed", "strided", "broadcast"])
+def test_scale_views(name, layout):
+    case = inputs(64, 65)
+    kwargs = case[-1]
+    scale = kwargs[name]
+    if layout == "aliased":
+        # More than one nontrivial axis has stride 1.
+        storage = torch.rand(sum(scale.shape), device="cuda") * 0.002 + 0.004
+        kwargs[name] = storage.as_strided(scale.shape, (1,) * scale.ndim)
+    elif layout == "transposed":
+        kwargs[name] = scale.transpose(-1, -2).contiguous().transpose(-1, -2)
+    elif layout == "strided":
+        storage = torch.empty((*scale.shape, 2), device="cuda")
+        storage[..., 0].copy_(scale)
+        kwargs[name] = storage[..., 0]
+    else:
+        kwargs[name] = scale[..., :1].expand_as(scale)
+    actual = check(case)
+    kwargs[name] = kwargs[name].contiguous()
+    contiguous = check(case)
+    for view_result, contiguous_result in zip(actual, contiguous, strict=True):
+        torch.testing.assert_close(view_result, contiguous_result, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+@pytest.mark.parametrize("splits,clc", [(1, False), (1, True), (4, False)])
+def test_negative_logits_with_empty_warp_pair(fp8, splits, clc):
+    case = inputs(64, 65, fp8=fp8)
+    q, k, v, _, kwargs = case
+    q.copy_(torch.full(q.shape, 4.0, device="cuda").to(q.dtype))
+    k.copy_(torch.full(k.shape, -4.0, device="cuda").to(k.dtype))
+    v.copy_(torch.ones(v.shape, device="cuda").to(v.dtype))
+    for scale in kwargs.values():
+        scale.fill_(1.0)
+    # One block contributes; the other pair and three heads are fully masked.
+    sizes = torch.zeros((1, 4, 2), device="cuda", dtype=torch.int32)
+    sizes[0, 0, 0] = 64
+    kwargs["block_sizes"] = sizes
+    actual, lse = check(case, splits, clc)
+    torch.testing.assert_close(actual[:, :, 0], torch.ones_like(actual[:, :, 0]))
+    assert (actual[:, :, 1:] == 0).all()
+    assert torch.isneginf(lse[:, 1:]).all()
 
 
 @pytest.mark.parametrize("layout", ["offset", "strided"])

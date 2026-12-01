@@ -3254,7 +3254,11 @@ class BlockSparseAttnForwardSm100Blk64:
 
         partner_sum = oStats[(corr_warp * 64) + lane_idx * 2 + 0]
         partner_max = oStats[(corr_warp * 64) + lane_idx * 2 + 1]
-        max_total = cutlass.max(my_max, partner_max)
+        # Empty pairs publish a safe maximum of zero, which must not dominate
+        # valid negative logits from the other pair.
+        my_max_valid = my_max if my_sum > Float32(0.0) else -Float32.inf
+        partner_max_valid = partner_max if partner_sum > Float32(0.0) else -Float32.inf
+        max_total = cutlass.max(my_max_valid, partner_max_valid)
         max_total_safe = max_total if max_total > -Float32.inf else Float32(0.0)
         my_rescale = (
             cute.math.exp2(

@@ -146,15 +146,24 @@ def sm100_blk64_requires_int64_kv_strides(
     return False
 
 
-def _tensor_dynamic_layout_compile_key(t: torch.Tensor, leading_dim: int = -1):
+def sm100_blk64_scale_leading_dim(t: Optional[torch.Tensor]) -> Optional[int]:
+    """Choose a unit-stride axis explicitly, including for aliased scale views."""
+    if t is None:
+        return None
+    return next((i for i in reversed(range(t.ndim)) if t.stride(i) == 1), None)
+
+
+def _tensor_dynamic_layout_compile_key(
+    t: torch.Tensor, leading_dim: Optional[int] = -1
+):
     """Match the static rank/dtype/broadcast parts of mark_layout_dynamic()."""
     if leading_dim == -1:
         leading_dim = t.ndim - 1
     return (
         t.dtype,
         t.ndim,
-        int(leading_dim),
-        int(t.stride(leading_dim)),
+        leading_dim,
+        int(t.stride(leading_dim)) if leading_dim is not None else None,
         tuple(s == 0 for s in t.stride()),
     )
 
@@ -163,7 +172,7 @@ def dynamic_tensors_compile_key(
     namespace: str,
     config: tuple,
     tensors: Tuple[Optional[torch.Tensor], ...],
-    leading_dims: Optional[Tuple[int, ...]] = None,
+    leading_dims: Optional[Tuple[Optional[int], ...]] = None,
 ):
     """Build a compile-cache key from static config plus per-tensor layout facts.
 
@@ -172,7 +181,8 @@ def dynamic_tensors_compile_key(
     ``mark_layout_dynamic()`` bakes into a compiled specialization. Omitting
     this would risk cache hits against a specialization compiled for an
     incompatible tensor layout (e.g. a broadcast scale tensor), which is a
-    correctness bug, not just a perf one.
+    correctness bug, not just a perf one. A ``None`` leading dimension denotes
+    an all-dynamic-stride tensor with no unit-stride axis.
     """
     if leading_dims is None:
         leading_dims = tuple(-1 for _ in tensors)
@@ -501,42 +511,28 @@ def make_sm100_blk64_cute_args(
     enable_tvm_ffi: bool,
 ) -> tuple:
     """Build the SM100 blk64 CuTe ABI without changing optional arguments."""
+
+    def scale_tensor(t):
+        if t is None:
+            return None
+        leading_dim = sm100_blk64_scale_leading_dim(t)
+        return to_cute_tensor(
+            t,
+            assumed_align=4,
+            leading_dim=leading_dim,
+            fully_dynamic=leading_dim is None,
+            enable_tvm_ffi=enable_tvm_ffi,
+        )
+
     return (
         to_cute_tensor(q, enable_tvm_ffi=enable_tvm_ffi),
         to_cute_tensor(k, enable_tvm_ffi=enable_tvm_ffi),
         to_cute_tensor(v, enable_tvm_ffi=enable_tvm_ffi),
         to_cute_tensor(out, enable_tvm_ffi=enable_tvm_ffi),
         to_cute_tensor(lse, assumed_align=4, enable_tvm_ffi=enable_tvm_ffi),
-        (
-            to_cute_tensor(
-                q_scale,
-                assumed_align=4,
-                fully_dynamic=True,
-                enable_tvm_ffi=enable_tvm_ffi,
-            )
-            if q_scale is not None
-            else None
-        ),
-        (
-            to_cute_tensor(
-                k_scale,
-                assumed_align=4,
-                fully_dynamic=True,
-                enable_tvm_ffi=enable_tvm_ffi,
-            )
-            if k_scale is not None
-            else None
-        ),
-        (
-            to_cute_tensor(
-                v_scale,
-                assumed_align=4,
-                fully_dynamic=True,
-                enable_tvm_ffi=enable_tvm_ffi,
-            )
-            if v_scale is not None
-            else None
-        ),
+        scale_tensor(q_scale),
+        scale_tensor(k_scale),
+        scale_tensor(v_scale),
         softmax_scale,
         to_cute_tensor(q2k_block_index, enable_tvm_ffi=enable_tvm_ffi),
         (

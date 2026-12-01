@@ -36,6 +36,7 @@ from .sm100_blk64.dispatch_helpers import (
     torch2cute_dtype_map,
     validate_sm100_blk64_int32_bounds,
     sm100_blk64_requires_int64_kv_strides,
+    sm100_blk64_scale_leading_dim,
     dynamic_tensors_compile_key,
     sm100_blk64_auto_kv_splits,
     sm100_blk64_auto_fp8_kv_splits,
@@ -342,9 +343,10 @@ def bsa_attn_sm100_blk64_fwd(
                 if (
                     batch_size * num_head * num_q_blocks < num_sms
                     and not is_fake_mode()
-                    and not torch.cuda.is_current_stream_capturing()
                 ):
-                    policy_blocks = int(q2k_block_nums.max())
+                    with torch.cuda.device(q.device):
+                        if not torch.cuda.is_current_stream_capturing():
+                            policy_blocks = int(q2k_block_nums.max())
             kv_splits_i = sm100_blk64_auto_fp8_kv_splits(
                 policy_blocks, num_head, seqlen_q, batch=batch_size, num_sms=num_sms
             )
@@ -467,7 +469,7 @@ def bsa_attn_sm100_blk64_fwd(
             use_exact_kv_layout,
             block_sizes_mode,
             is_sage_fp8,
-            "tvm_ffi_bsa9_native_tails_v2",
+            "tvm_ffi_bsa9_native_tails_v3",
         ),
         (
             q_bhsd,
@@ -483,6 +485,8 @@ def bsa_attn_sm100_blk64_fwd(
             k_scale,
             v_scale,
         ),
+        leading_dims=(-1,) * 9
+        + tuple(sm100_blk64_scale_leading_dim(t) for t in (q_scale, k_scale, v_scale)),
     )
 
     if compile_key not in _sm100_blk64_compile_cache:

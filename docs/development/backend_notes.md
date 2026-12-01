@@ -272,6 +272,12 @@ counts. Warm the capture specialization before capture, or specify a split
 count when the application needs a fixed workspace bound. Do not read back
 metadata or change captured tensor storage during graph replay.
 
+Check capture status on the input device, even when another device is current.
+Scale conversion and compile keys use the same explicit unit-stride axis
+(preferring the last axis); scales without a unit stride keep all strides
+dynamic. This also accepts aliased scale views with multiple unit-stride axes
+without making a contiguous copy.
+
 Unsplit FP8 writes contiguous, aligned BSHD outputs directly. Other requested
 output layouts use an aligned temporary and copy back. The split combine also
 writes directly to aligned caller outputs. This reduces live

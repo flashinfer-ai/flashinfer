@@ -647,8 +647,9 @@ class BlockSparseAttentionWrapper:
             float32. Only supported for the ``vsa_sm100_blk64`` backend, and only when
             ``q``/``k``/``v`` are ``float8_e4m3fn``. Must be provided together with
             ``k_scale``/``v_scale``, or not at all. The Sage FP8 path additionally
-            requires ``batch_size == 1``, ``num_qo_heads in (4, 8)``, and dense
-            (non-variable) block sparsity -- see :func:`bsa_attn_sm100_blk64_fwd`.
+            requires ``batch_size == 1`` and ``num_qo_heads in (4, 8)``. Block
+            counts may vary by row, but empty rows are not supported by this
+            wrapper -- see :func:`bsa_attn_sm100_blk64_fwd`.
         k_scale : torch.Tensor, optional
             Sage FP8 quantization scale for ``k``, shape
             ``(1, num_qo_heads, ceil(seqlen_k / 16))``, float32. See ``q_scale``.

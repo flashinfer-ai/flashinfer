@@ -231,6 +231,44 @@ aligned/offset/strided caller output; and replay with changing data, scales,
 indices, counts and sizes. Eager auto uses active counts; capture uses index
 capacity without a host readback.
 
+## PR #10104 review follow-up
+
+The [PR review](https://github.com/flashinfer-ai/flashinfer/pull/10104) identified
+five issues, addressed in the local follow-up:
+
+| Finding | Fix |
+| --- | --- |
+| Capture status queried on the ambient device | Query under the input device before any active-count readback. |
+| Scale conversion and compile keys disagree on static strides | Share an explicit unit-stride-axis policy and bump the forward cache schema. |
+| Empty warp pairs dominate negative softmax maxima | Exclude zero-sum pairs from the maximum; preserve zero output and negative-infinite LSE for fully empty rows. |
+| Wrapper documentation claims fixed sparse counts | Document variable nonempty row counts. |
+| Aliased scales with multiple unit-stride axes fail conversion | Explicitly select a unit-stride axis, with no scale copy. |
+
+Follow-up validation on NVIDIA B200, using CuTe DSL 4.8.1, TVM-FFI 0.1.16
+and isolated dependencies under `/tmp`:
+
+- Affected attention files: 162 passed, 33 skipped, including the separate
+  node-exclusive multi-GPU capture regression.
+- CPU split policy with no GPU visible: 9 passed.
+- Both scale-cache warmup orders match cold results. Aliased, transposed,
+  strided and broadcast Q/K/V scales match contiguous copies bit for bit.
+- Unchanged-HEAD module copies reproduce the aliased-scale conversion errors,
+  short-to-long K-scale cache mismatch, and erroneous zero outputs for negative
+  logits in BF16 and FP8. No checkout edits are needed for these controls.
+- Memcheck: 18 scale-view/negative-logit cases passed, zero errors, using CUDA
+  bindings 13.2.0. An initial run with automatically selected bindings 13.5.0
+  reported driver-version API probe errors; the compatible-version rerun uses
+  no error suppression.
+- Changed-file pre-commit hooks passed, including mypy and Ruff.
+
+The latest forced-contiguous scale-cache regressions were also rerun separately:
+2 passed. These fixes do not requalify the original performance measurements
+above. SM103 and SM107 hardware validation remains outstanding.
+
+Suggested targeted CI paths are the four attention files below; the public
+runner also runs the CPU lane. Full-scope CI is not required for these focused
+dispatch, scale-layout and epilogue fixes.
+
 ## Reproduction
 
 Run from each checkout root in the compatible environment above. Copy the same
@@ -247,7 +285,7 @@ python benchmarks/check_bsa_sage_fp8_accuracy.py --label before --output before.
 python benchmarks/check_bsa_sage_fp8_accuracy.py --label after --baseline before.pt --output after.json --tensor-output after.pt
 # Run on each checkout with the corresponding label:
 python benchmarks/check_bsa_sage_fp8_accuracy.py --label after --reproduce-tail --output tail.json --tensor-output tail.pt
-pytest tests/attention/test_bsa_sage_fp8_sm100.py tests/attention/test_vsa_block_sparse.py tests/attention/test_cake_sage_block_sparse_attention_sm100_api.py
+pytest tests/attention/test_bsa_sage_fp8_sm100.py tests/attention/test_bsa_sage_fp8_multigpu.py tests/attention/test_vsa_block_sparse.py tests/attention/test_cake_sage_block_sparse_attention_sm100_api.py
 CUDA_VISIBLE_DEVICES='' pytest tests/cpu/attention/test_bsa_fp8_split_policy.py
 ```
 
