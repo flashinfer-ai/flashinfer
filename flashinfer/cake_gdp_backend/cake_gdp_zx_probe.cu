@@ -27,10 +27,10 @@
 // reads (on a fast call it returns at once).  On a slow call it also zeroes the ZX program's flag
 // words, which that launch leaves zero again.
 //
-// The C program and the ZX program after it are programmatic dependents (PDL): the probe lets the
-// C program launch at its first instruction, so the C program's prologue runs beside the probe and
-// waits for the probe's completion (griddepcontrol.wait) before its first read of a route word.
-// The probe loads its gates and the item table in one round trip (no load depends on another).
+// The C program is the probe's programmatic dependent (PDL): the probe lets it launch once the mode
+// is decided, so the C program's prologue runs beside the probe's stores, and it waits for the
+// probe's completion (griddepcontrol.wait) before its first read of a route word. The probe loads
+// its gates and the item table in one round trip (no load depends on another).
 
 #include <cuda_runtime.h>
 #include <tvm/ffi/error.h>
@@ -91,9 +91,6 @@ __device__ __forceinline__ int window_rest(const Args& a, int k, int head, int l
 }
 
 __global__ void __launch_bounds__(kThreads) zx_probe_kernel(Args a) {
-  // the C program (this launch's programmatic dependent) may launch now: it reads no route word
-  // before its grid dependency wait, which returns after this launch completes
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   __shared__ int fast_any;
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -145,6 +142,11 @@ __global__ void __launch_bounds__(kThreads) zx_probe_kernel(Args a) {
   if (lane == 0 && fast) atomicOr(&fast_any, 1);
   __syncthreads();
   const int slow = fast_any ? 0 : 1;
+  // the C program (this launch's programmatic dependent) may launch now: it reads no route word
+  // before its grid dependency wait, which returns after this launch completes (a trigger at the
+  // kernel's start lands the C program's CTAs earlier, and the routed call's ZX launch after the C
+  // program then costs more)
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   // the item table, on a slow call with every CTA's item list empty
   const int c0 = a.csr_at;
   const int c1 = a.csr_at + a.csr_words;
