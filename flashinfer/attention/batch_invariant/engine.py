@@ -21,8 +21,10 @@ run time). ``run`` launches the kernel and, for split units, the fixup.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import math
+import os
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
@@ -240,6 +242,82 @@ SWAPS_MAX_ROWS = 8  # units of at most this many live rows take the Swaps-AB ker
 # the row body at every D (its per-row chains and register spills), so 9-32-row units keep the row
 # body's replicated placement (the 16 / 32-row kernels stay built and IR-pinned as retired placements)
 SWAPS_DIMS = (64, 128, 256)  # head dims the Swaps-AB kernel implements
+
+
+GATHER_PAGE_MAX = {
+    64: 2,
+    128: 4,
+    256: 4,
+}  # per head dim: paged pools of at most this many keys per page take the gather body (measured faster than the Swaps
+# body's boxes there; at D = 64 the boxes of 4-key pages are as fast)
+GATHER_MIN_UNITS_PER_SM = 0  # under "auto": the fused unit count per SM from which the gather body is selected (0: every batch)
+DECODE_BODY_ENV = "FLASHINFER_BI_DECODE_BODY"
+DECODE_BODIES = ("auto", "gather", "swaps")
+_decode_body: Optional[str] = None
+
+
+def set_decode_body(mode: Optional[str]) -> Optional[str]:
+    """Force the body of the Swaps-path batches planned from here on: ``"gather"`` (the gather body wherever it is implemented),
+    ``"swaps"`` (never), ``"auto"`` (the selection rule) or ``None`` (the ``FLASHINFER_BI_DECODE_BODY`` environment variable,
+    ``"auto"`` when unset). Read at plan time; a fixed launch keeps the body of its first plan. Returns the previous override.
+    A placement: every body computes the class."""
+    global _decode_body
+    if mode is not None and mode not in DECODE_BODIES:
+        raise ValueError(f"decode body {mode!r}: one of {DECODE_BODIES} or None")
+    previous, _decode_body = _decode_body, mode
+    return previous
+
+
+@contextlib.contextmanager
+def decode_body(mode: Optional[str]):
+    """``set_decode_body(mode)`` for the plans made inside the ``with`` block. The override is the process-wide one: blocks
+    that overlap in several threads are not isolated from each other."""
+    previous = set_decode_body(mode)
+    try:
+        yield
+    finally:
+        set_decode_body(previous)
+
+
+def decode_body_mode() -> str:
+    mode = _decode_body or os.environ.get(DECODE_BODY_ENV, "") or "auto"
+    if mode not in DECODE_BODIES:
+        raise ValueError(f"{DECODE_BODY_ENV}={mode!r}: one of {DECODE_BODIES}")
+    return mode
+
+
+def gather_body_implemented(
+    D: int, page: int, ragged: bool, rows_max: int, config: "AttnConfig"
+) -> bool:
+    """Whether the gather body exists for a batch: a paged pool of small pages (where the TMA boxes of a tile, not the softmax,
+    pace a unit) at a head dim it is selected at (``GATHER_PAGE_MAX``), and units the Swaps path takes (at most
+    ``SWAPS_MAX_ROWS`` live rows)."""
+    return (
+        not ragged
+        and page <= GATHER_PAGE_MAX.get(D, 0)
+        and config.small == "swap"
+        and 1 <= rows_max <= SWAPS_MAX_ROWS
+    )
+
+
+def gather_body_selected(
+    D: int,
+    page: int,
+    ragged: bool,
+    rows_max: int,
+    fused_units: int,
+    sm_count: int,
+    config: "AttnConfig",
+) -> bool:
+    """The body of a Swaps-path batch, decided at plan time from its geometry alone (``fused_units``: its unit count with every
+    unit fused): the gather body where it is implemented and, under ``"auto"``, the batch has ``GATHER_MIN_UNITS_PER_SM`` units
+    per SM (measured faster than the Swaps body's boxes from one unit up, so the threshold is zero)."""
+    mode = decode_body_mode()
+    if mode == "swaps" or not gather_body_implemented(
+        D, page, ragged, rows_max, config
+    ):
+        return False
+    return mode == "gather" or fused_units >= GATHER_MIN_UNITS_PER_SM * sm_count
 
 
 Q2_MIN_UNITS_PER_SM = {
@@ -464,6 +542,16 @@ class FixedLaunch:
             if swaps and 1 <= self.rows_max <= SWAPS_MAX_ROWS
             else 0
         )
+        # the body of the Swaps path: one for the wrapper's lifetime, like the kernel
+        self.body = "row"
+        if self.n_pad:
+            self.body = (
+                "gather"
+                if gather_body_selected(
+                    D, page, False, self.rows_max, fused_units, sm, config
+                )
+                else "swaps"
+            )
         self.grid = max(1, min(config.grid or sm, self.unit_cap))
         rows_per_block = THREADS // (D // wide_vec(D))
         # a fixup group is one tile split into at least two units, and the tiles a plan holds vary (a decode slot without
@@ -657,6 +745,8 @@ class _Planned:
         # the packed rows of the requests without keys of a decode plan (None: no such request)
         self.null_rows: Optional[torch.Tensor] = None
         self.ragged = False  # the packed-token KV layout (set by plan_attention)
+        # the unit body the plan was made for: "gather", "swaps" or "row" (set by plan_attention; a fixed launch's is its own)
+        self.body: str = fixed.body if fixed is not None else "row"
         # what the descriptor table was built for; run_attention refuses anything else (the table holds one unit per KV head
         # and per Q tile, the configuration decides pairing and the unit body)
         self.heads: Optional[tuple] = None  # (Hq, Hkv)
@@ -803,10 +893,37 @@ def plan_attention(
         if sm_count is not None
         else (device_sm_count(device) if device.type == "cuda" else 204)
     )
+    qo_host = qo_indptr.cpu().tolist()
+    kv_host = kv_indptr.cpu().tolist()
+    kv_last_host = kv_last_page_len.cpu().tolist()
+    # the Swaps path's body, from the batch's geometry: its widest unit and its unit count with every unit fused (the
+    # planner's units: a request whose pages hold no key has none)
+    kv_lens = kv_lengths(kv_host, kv_last_host, page)
+    g = Hq // Hkv
+    tpt = 128 // g
+    q_lens = [
+        qo_host[b + 1] - qo_host[b]
+        for b in range(len(qo_host) - 1)
+        if kv_host[b + 1] > kv_host[b] or not null_requests
+    ]
+    gather = gather_body_selected(
+        D,
+        page,
+        ragged,
+        g * min(tpt, max(q_lens, default=0)),
+        Hkv
+        * sum(
+            -(-(qo_host[b + 1] - qo_host[b]) // tpt)
+            for b in range(len(qo_host) - 1)
+            if kv_lens[b] > 0 or not null_requests
+        ),
+        sm,
+        config,
+    )
     plan = build_plan(
-        qo_indptr.cpu().tolist(),
-        kv_indptr.cpu().tolist(),
-        kv_last_page_len.cpu().tolist(),
+        qo_host,
+        kv_host,
+        kv_last_host,
         Hq,
         Hkv,
         D,
@@ -876,6 +993,8 @@ def plan_attention(
         torch.zeros(max(1, len(plan.groups)), dtype=torch.int32, device=device),
     )
     planned.ragged = ragged
+    if config.small == "swap" and D in SWAPS_DIMS and swaps_n_pad(plan):
+        planned.body = "gather" if gather else "swaps"
     planned.workspace = workspace
     planned.heads = (int(Hq), int(Hkv))
     planned.total_q = int(qo_indptr[-1]) if qo_indptr.numel() else 0
@@ -1430,6 +1549,7 @@ def _run_attention_validated(
             causal=causal,
             sinks=with_sinks,
             fixed=is_fixed,
+            gather=planned.body == "gather",
         )
         kernel(
             q_view,
