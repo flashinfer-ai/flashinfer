@@ -3899,8 +3899,9 @@ def test_layer_forward_captured_in_every_dispatcher_form():
 def test_tuned_tactic_captured_in_a_graph_replays_while_another_pack_form_runs_eagerly():
     """A layer autotuned at a decode token count (``reset_winner`` first), its forward captured in a CUDA graph with the
     tuned tactic: the same layer then serves the raw bf16 rows at that count (the other pack form, the tuned tactic reused)
-    and a prefill count whose first picks run the other body eagerly (autotuned there too), and the graph replays unchanged
-    (the tuned records, the eager bits) before, between and after those calls."""
+    and a prefill count whose first picks run the other body eagerly (autotuned there too: the layer's first call at that
+    count is the tuned one, the reference coming from an untuned twin layer), and the graph replays unchanged (the tuned
+    records, the eager bits) before, between and after those calls."""
     from flashinfer.autotuner import autotune
 
     k, H, I, E = 4, 256, 128, 16
@@ -3925,9 +3926,12 @@ def test_tuned_tactic_captured_in_a_graph_replays_while_another_pack_form_runs_e
     other = _logits_pack(xq2, sx2, logits2)
     if _family() == "sm_107":
         assert _form_of(layer.runners[0], 4, H) != _form_of(layer.runners[0], 512, H)
-    ref_other = bits(layer(other, W))
+    # the reference from a twin layer: this layer's first call at the prefill count selects its winner under tuning
+    ref_other = bits(_layer(k, E, I, tune_max=1024)(other, W))
+    winners = len(layer._winners)
     with autotune(True):
         assert torch.equal(bits(layer(other, W)), ref_other)
+    assert len(layer._winners) == winners + 1
     for _ in range(2):
         out.fill_(float("nan"))
         g.replay()
