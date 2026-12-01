@@ -3374,7 +3374,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
             raises :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`), and ``plan()`` before every
             replay may change every request's query length (zero included: a slot without rows) and KV length. The
             captured ``run()`` then computes the planned rows -- the first ``qo_indptr[-1]`` rows of the ``q`` / ``out``
-            / ``lse`` tensors of the capture, which stay the tensors of every replay; rows beyond are not written --
+            / ``lse`` tensors of the capture, which stay the tensors of every replay; rows beyond are not written
+            (an ``lse`` buffer in the ``"HN"`` layout is rewritten whole, with zeros beyond the plan) --
             with the bits of an eager call on the same batch. The page indices are range-checked at the first plan
             only. ``plan()`` runs a host-side planner whose cost grows with the number of requests (of the order of
             10 us per request; an array planner under ``use_cuda_graph=True``).
