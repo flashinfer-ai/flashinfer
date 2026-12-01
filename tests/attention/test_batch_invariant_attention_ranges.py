@@ -1333,3 +1333,35 @@ def test_ranged_receipt_takes_the_lse_base():
             assert fp == spec.RANGE_LSE_FINGERPRINTS[(D, base)] != FINGERPRINTS[D]
         with pytest.raises(ValueError):
             bi.fingerprint(RANGES_WRAPPER, head_dim=D, lse_base="log10")
+
+
+@needs_device
+@pytest.mark.parametrize("dtype", [torch.int64, torch.int32])
+def test_plan_snapshots_host_metadata_for_the_units_built_at_run(dtype):
+    """``plan()`` is a snapshot on this wrapper too, although its unit tables are built at ``run()``: a caller that passes
+    CPU metadata (``int64`` tensors reach the delegate as they are) and reuses its arrays for another batch between
+    ``plan()`` and ``run()`` gets the planned batch's bits, for a range tensor first seen after the change as well."""
+    pr = Problem([64, 40], [200, 300], 8, 4, 128, 16, seed=37)
+    ranges = span_rows(pr, [[(150, 180)], [(10, 90)]])
+    other = span_rows(pr, [[(20, 60)], [(200, 280)]])
+    want = bits(run_ranges(pr, ranges)).clone()
+    want_other = bits(run_ranges(pr, other)).clone()
+    qo, indptr, last = (
+        t.to("cpu", dtype).clone() for t in (pr.qo_indptr, pr.kv_indptr, pr.kv_last)
+    )
+    w = flashinfer.BatchPrefillWithCausalBidirectionalRangesWrapper(
+        workspace(pr.device),
+        "NHD",
+        head_dim_qk=pr.D,
+        head_dim_vo=pr.D,
+        batch_invariant=True,
+    )
+    w.plan(qo, indptr, pr.kv_indices, last, pr.Hq, pr.Hkv, pr.D, pr.page)
+    kv = pr.cache("NHD")
+    assert torch.equal(bits(w.run(pr.q, kv, ranges)), want)
+    # the caller's arrays now describe another batch (shorter requests, one query token less)
+    last.fill_(1)
+    indptr[1:] -= 1
+    qo[-1] -= 1
+    assert torch.equal(bits(w.run(pr.q, kv, other)), want_other)
+    assert torch.equal(bits(w.run(pr.q, kv, ranges)), want)

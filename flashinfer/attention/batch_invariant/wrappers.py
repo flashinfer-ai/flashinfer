@@ -1110,7 +1110,11 @@ class BatchInvariantAttention:
         range_meta = None
         planned = None
         if self.kind == "ranges":
-            # the unit table needs the ranges, which arrive at run(): keep what it is built from (host snapshots)
+            # the unit table needs the ranges, which arrive at run(): keep what it is built from, as host snapshots -- the
+            # conversions above return the caller's own tensors for CPU int64 metadata, and a caller may reuse its arrays
+            # in place between plan() and run()
+            qo_host, kv_indptr_host = qo_host.clone(), kv_indptr_host.clone()
+            last_host = last_host.clone() if last_host is not None else None
             q_len_t = qo_host[1:] - qo_host[:-1]
             kv_len_t = torch.tensor(kv_lens, dtype=torch.int64)
             first = kv_len_t - q_len_t  # the position of a request's first query token
