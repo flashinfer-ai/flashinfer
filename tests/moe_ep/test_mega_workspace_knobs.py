@@ -1417,7 +1417,9 @@ def test_blackwell_genphase_tuning_backend_selection_memo_separates_devices(
     resolve = mock.Mock(return_value=(selected, "heuristic"))
     monkeypatch.setattr(pkg, "resolve_genphase_knobs", resolve)
     backend = create_mega_kernel(
-        Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig(1024, 8, kernel_variant="genphase")
+        Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig(
+            1024, 8, kernel_variant="genphase", knobs="cache"
+        )
     )
     backend.bind_ep_bootstrap(
         BootstrapConfig(rank=0, world_size=1, auto_bootstrap=False)

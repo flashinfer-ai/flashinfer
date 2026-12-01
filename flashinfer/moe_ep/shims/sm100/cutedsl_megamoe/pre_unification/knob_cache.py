@@ -782,10 +782,12 @@ def resolve_knobs(
     situ_linear_beta: Optional[float] = None,
     per_token_scale: bool = False,
     handoff_norm: bool = False,
+    use_cache: bool = True,
 ) -> Tuple[Dict[str, Any], str]:
     """Pure-lookup knob resolution: cache hit, else built-in heuristic.
 
     Returns ``(knobs, source)`` where source is ``"cache"`` or ``"heuristic"``.
+    ``use_cache=False`` selects the same fallback without reading the file.
     Cheap and deterministic — safe on the engine hot path (called once per
     buffer creation, never per forward).
 
@@ -797,33 +799,34 @@ def resolve_knobs(
     ``--allow-nondeterministic`` stays safe to share with sessions that need a
     reproducible combine.
     """
-    cached = lookup_knobs(
-        dtype=dtype,
-        world_size=world_size,
-        hidden=hidden,
-        intermediate=intermediate,
-        num_experts=num_experts,
-        topk=topk,
-        max_tokens=max_tokens,
-        live_tokens=live_tokens,
-        combine_dtype=combine_dtype,
-        enable_in_kernel_fc2_reduce=enable_in_kernel_fc2_reduce,
-        apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
-        use_custom_finalize=use_custom_finalize,
-        batch_invariant=batch_invariant,
-        batch_invariant_version=batch_invariant_version,
-        gate_up_clamp=gate_up_clamp,
-        input_norm_const=input_norm_const,
-        activation=activation,
-        swiglu_alpha=swiglu_alpha,
-        swiglu_beta=swiglu_beta,
-        situ_beta=situ_beta,
-        situ_linear_beta=situ_linear_beta,
-        per_token_scale=per_token_scale,
-        handoff_norm=handoff_norm,
-    )
-    if cached is not None:
-        return cached, "cache"
+    if use_cache:
+        cached = lookup_knobs(
+            dtype=dtype,
+            world_size=world_size,
+            hidden=hidden,
+            intermediate=intermediate,
+            num_experts=num_experts,
+            topk=topk,
+            max_tokens=max_tokens,
+            live_tokens=live_tokens,
+            combine_dtype=combine_dtype,
+            enable_in_kernel_fc2_reduce=enable_in_kernel_fc2_reduce,
+            apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
+            use_custom_finalize=use_custom_finalize,
+            batch_invariant=batch_invariant,
+            batch_invariant_version=batch_invariant_version,
+            gate_up_clamp=gate_up_clamp,
+            input_norm_const=input_norm_const,
+            activation=activation,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_beta=swiglu_beta,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+            per_token_scale=per_token_scale,
+            handoff_norm=handoff_norm,
+        )
+        if cached is not None:
+            return cached, "cache"
     if batch_invariant and dtype == "nvfp4":
         from flashinfer.moe_ep.backends.mega.kernel.sm100.common.nvfp4_batch_invariant import (
             nvfp4_batch_invariant_default_knobs,

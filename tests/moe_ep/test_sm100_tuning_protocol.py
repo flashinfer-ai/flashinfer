@@ -649,7 +649,7 @@ def test_standard_fixed_workspace_profiles(monkeypatch, tmp_path):
     for live, knobs in ((128, full), (16, decode), (4, reduced)):
         assert knob_cache.record_knobs(knobs, base, live_tokens=live, p50_us=1.0)
 
-    fixed = backend(None)
+    fixed = backend("cache")
     profile = dataclasses.replace(fleet, tuning_live_tokens=16)
     assert fixed.supports_live_token_tuning
     assert fixed.live_token_buckets(fleet) == [16, 128]
@@ -673,9 +673,12 @@ def test_standard_fixed_workspace_profiles(monkeypatch, tmp_path):
     assert backend(full)._workspace_config(profile) == dataclasses.replace(base, **full)
     assert automatic._workspace_config(profile) == base
     assert automatic.live_token_buckets(fleet) == []
+    defaults = backend(None)
+    assert defaults._workspace_config(profile) == base
+    assert defaults.live_token_buckets(fleet) == []
 
     persistent = backend(
-        None,
+        "cache",
         finalize_mode=FinalizeMode.PERSISTENT,
         num_valid_tokens_tensor=torch.tensor([16], dtype=torch.int32),
         enable_in_kernel_fc2_reduce=True,
@@ -686,7 +689,9 @@ def test_standard_fixed_workspace_profiles(monkeypatch, tmp_path):
     # An existing selection stays paired with its workspace pool key.
     assert knob_cache.record_knobs(full, base, live_tokens=16, p50_us=0.9)
     assert fixed._workspace_config(profile) is selected
-    assert backend(None)._workspace_config(profile) == dataclasses.replace(base, **full)
+    assert backend("cache")._workspace_config(profile) == dataclasses.replace(
+        base, **full
+    )
 
 
 @pytest.mark.parametrize("live_tokens", [None, 16])
@@ -704,7 +709,7 @@ def test_standard_cached_workspace_agrees_before_pool_lookup(
     group = object()
     fleet = FleetParams(8, 128, 512, tuning_live_tokens=live_tokens)
     cfg = Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
-        256, 2, enable_in_kernel_fc2_reduce=True
+        256, 2, knobs="cache", enable_in_kernel_fc2_reduce=True
     )
 
     def bind(rank):
@@ -724,7 +729,7 @@ def test_standard_cached_workspace_agrees_before_pool_lookup(
     second = right._workspace_config(fleet)
     assert first.reduce_topk_in_kernel and not second.reduce_topk_in_kernel
 
-    peer = None, dataclasses.replace(second, rank=0)
+    peer = "cache", dataclasses.replace(second, rank=0)
 
     def gather(reports, report, *, group):
         assert group is left.ep_comm_group
@@ -777,7 +782,7 @@ def test_genphase_auto_ignores_fixed_profile_count(monkeypatch, tmp_path):
             major=10, minor=0, name="test-device", multi_processor_count=148
         ),
     )
-    fixed = create_mega_kernel(dataclasses.replace(cfg, knobs=None))
+    fixed = create_mega_kernel(dataclasses.replace(cfg, knobs="cache"))
     fixed.bind_ep_bootstrap(BootstrapConfig(rank=0, world_size=1))
     base = fixed._genphase_base_config(fleet)
     candidates = tuning.sm100_genphase_candidates(base, sm_count=148)
@@ -788,6 +793,16 @@ def test_genphase_auto_ignores_fixed_profile_count(monkeypatch, tmp_path):
         assert fixed._genphase_config(
             dataclasses.replace(fleet, tuning_live_tokens=live)
         ) == dataclasses.replace(base, **knobs)
+    read = Mock(side_effect=AssertionError("fixed defaults must not read the cache"))
+    monkeypatch.setattr(knob_cache, "_read", read)
+    for overrides in (None, {"schedule_policy": ("grouped", 333)}):
+        defaults = create_mega_kernel(
+            dataclasses.replace(cfg, knobs=overrides, schedule_policy=("grouped", 333))
+        )
+        defaults.bind_ep_bootstrap(BootstrapConfig(rank=0, world_size=1))
+        assert defaults._genphase_config(fleet).schedule_policy == ("grouped", 333)
+        assert defaults.live_token_buckets(fleet) == []
+    read.assert_not_called()
 
 
 def _subgroup_worker(rank, rendezvous):

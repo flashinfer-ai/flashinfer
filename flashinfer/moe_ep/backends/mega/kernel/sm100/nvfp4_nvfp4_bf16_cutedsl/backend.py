@@ -94,7 +94,7 @@ class Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
                 "knobs='auto' runs a COLLECTIVE multi-minute compile+timing "
                 "sweep at the first forward — never use it inside a serving "
                 "engine. Tune offline instead (python -m flashinfer.moe_ep.tune"
-                "); winners persist in the knob cache and knobs=None then "
+                "); winners persist in the knob cache and knobs='cache' then "
                 "resolves them with a pure lookup.",
                 UserWarning,
                 stacklevel=3,

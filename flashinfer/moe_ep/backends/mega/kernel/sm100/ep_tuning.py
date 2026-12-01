@@ -38,6 +38,8 @@ def _legacy_knobs(config):
 class BlackwellEpTuningMixin:
     """Freeze a prepared plan while leaving arithmetic in its original backend."""
 
+    _default_knobs_from_cache = False
+
     def ep_weight_pack(self, weights):
         # The outer selector accepts [up, gate]; Mega kernels accept [gate, up].
         import torch

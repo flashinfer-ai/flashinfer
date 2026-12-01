@@ -513,6 +513,9 @@ workaround; 4.5.3 / 4.6.0 / 4.6.1 verified natively fast); < 4.5.2 unsupported
   point).
 - Backend configs (`Nvfp4/Mxfp8/Bf16/Bf16_Mxfp8 ..._Cutedsl_MegaMoeConfig.knobs`): explicit dict
   overrides the heuristic ENTIRELY (pin every knob you care about);
+  `None` uses built-in defaults and `"cache"` loads offline results with
+  heuristic fallback. Callers that used `None` for offline lookup must switch
+  to `"cache"`.
   `"auto"` runs the online autotuner at the first forward.
 - `autotune.py` — collective online tuner: every EP rank compiles+times the
   same candidate list in lockstep, per-candidate medians are all-reduced
@@ -539,7 +542,8 @@ workaround; 4.5.3 / 4.6.0 / 4.6.1 verified natively fast); < 4.5.2 unsupported
 
 Knobs are **compile-time** kernel parameters, resolved **once per session**
 at workspace allocation and keyed on the buffer capacity `num_max_tokens` —
-never on the runtime token count.  `knobs=None` resolves through the
+never on the runtime token count. `knobs=None` uses built-in defaults without
+reading the cache. Set `knobs="cache"` to resolve through the
 persistent knob cache (`flashinfer/moe_ep/shims/sm100/cutedsl_megamoe/pre_unification/knob_cache.py`, offline-tuned winners keyed on
 device/dtype/world-size/geometry/wire/token-bucket; path via
 `FLASHINFER_MOE_EP_KNOB_CACHE`) before falling back to the built-in
@@ -559,7 +563,7 @@ a shape comes in:
   runs the throughput profile even for an 8-token decode step; size the
   buffer to the workload (or pin `knobs=`) if that matters.
 - **No in-engine tuning.**  Persistence is write-once/offline: rank 0
-  records `"auto"` winners into the knob cache, and later `knobs=None`
+  records `"auto"` winners into the knob cache, and later `knobs="cache"`
   sessions look them up — but nothing tunes inside a serving process
   (the ~24 `cute.compile`s + collective barriers of a live sweep are why
   `"auto"` is unusable in-engine).  `flashinfer/autotuner.py` /
@@ -594,7 +598,8 @@ W4A16's built-in weighted reducer uses fused multiply-add. A caller's separate
 multiply and sum can therefore round differently despite identical per-route rows.
 
 These backends require `enable_in_kernel_fc2_reduce=False` and reject
-`knobs="auto"` in this mode. Use `knobs=None` or an explicit knob dictionary.
+`knobs="auto"` in this mode. Use `knobs=None` for defaults, `knobs="cache"`
+for offline results, or an explicit knob dictionary.
 The `--no-do-finalize` offline tuning CLI remains specific to SM100 NVFP4.
 
 ### Offline tuning for unfinalized NVFP4 output
@@ -626,11 +631,11 @@ output; entries from the removed explicit startup tuner are ignored.
 Use the actual per-rank workspace capacities for `--max-tokens`. The cache records
 `--live-tokens` alongside capacity, so distinct workload winners at the same
 capacity can share one cache file. Serving loads the winner with
-`knobs=None` and the matching `finalize_mode` / `apply_routing_weights_before_fc2` settings,
+`knobs="cache"` and the matching `finalize_mode` / `apply_routing_weights_before_fc2` settings,
 falling back to the heuristic on a cache miss. Retune NVFP4 entries previously
 recorded without the correct routing-weight placement.
 
-### Session setup + steady-state forward (`knobs=None` / explicit dict)
+### Session setup + steady-state forward (defaults, cache or explicit dict)
 
 ```mermaid
 sequenceDiagram
@@ -644,6 +649,7 @@ sequenceDiagram
 
     Note over L,C: session setup — knobs bind HERE, once,<br/>keyed on num_max_tokens
     L->>B: _allocate_workspace(fleet_params)
+    Note over B: None resolves built-in defaults;<br/>cache resolves offline results or defaults before allocation
     B->>S: get_symm_buffer_for_mega_moe(..., enable_ikr, combine_dtype, knobs)
     alt knobs is an explicit dict
         S->>T: with_knobs(cfg, knobs) — overrides heuristic ENTIRELY

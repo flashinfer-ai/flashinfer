@@ -78,8 +78,12 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         if config.kernel_variant == "genphase":
             self._init_genphase_config()
         self._standard_profiles: dict[tuple, Sm100BlockScaledMoeConfig] = {}
-        if config.knobs not in (None, "auto") and not isinstance(config.knobs, dict):
-            raise MoEEpConfigError("knobs must be a dictionary, 'auto', or None.")
+        if config.knobs not in (None, "cache", "auto") and not isinstance(
+            config.knobs, dict
+        ):
+            raise MoEEpConfigError(
+                "knobs must be a dictionary, 'cache', 'auto', or None."
+            )
         self.supports_unfinalized_output = config.finalize_mode is FinalizeMode.NONE
         if config.kernel_variant == "inference" and any(
             getattr(config, name, None) is not None
@@ -98,7 +102,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         return get_tuned_knobs(workspace)
 
     def live_token_buckets(self, fleet_params):
-        if self._config.knobs is not None or not torch.cuda.is_available():
+        if self._config.knobs != "cache" or not torch.cuda.is_available():
             return []
         if self._config.kernel_variant == "genphase":
             if self._genphase_constraints():
@@ -251,7 +255,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             self._check_genphase_selection(config)
             return config
         config = self._standard_base_config(fleet)
-        if self._config.knobs is not None or not torch.cuda.is_available():
+        if self._config.knobs != "cache" or not torch.cuda.is_available():
             return config
         from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import (
             knob_cache,

@@ -139,6 +139,8 @@ class MegaKernelBackend(ABC):
     supports_output_view: bool = False
     supports_unfinalized_output: bool = False
     supports_live_token_tuning: bool = False
+    # Opt-out adapters must support use_cache=False in their knob resolver.
+    _default_knobs_from_cache: bool = True
     supports_auto_workspaces: bool = False
     _knob_cache_module: str
 
@@ -365,6 +367,8 @@ class MegaKernelBackend(ABC):
         knobs = getattr(self._config, "knobs", None)
         if isinstance(knobs, dict) or knobs == "auto":
             return []
+        if knobs is None and not self._default_knobs_from_cache:
+            return []
         return self._tuning_cache().live_token_buckets(**self._tuning_key(fleet_params))
 
     def _workspace_knobs(self, fleet_params: "FleetParams") -> dict | None:
@@ -375,9 +379,13 @@ class MegaKernelBackend(ABC):
             return None
         key = (fleet_params.max_tokens_per_rank, fleet_params.tuning_live_tokens)
         if key not in self._profile_knobs:
+            options = {}
+            if knobs is None and not self._default_knobs_from_cache:
+                options["use_cache"] = False
             self._profile_knobs[key] = self._tuning_cache().resolve_knobs(
                 **self._tuning_key(fleet_params),
                 live_tokens=fleet_params.tuning_live_tokens,
+                **options,
             )[0]
         return self._profile_knobs[key]
 

@@ -605,11 +605,20 @@ weight, staging and shared-workspace graph-replay checks.
 
 The `sm100_nvfp4_nvfp4_bf16_cutedsl` and
 `sm100_mxfp8_mxfp8_bf16_cutedsl` selectors support `knobs="auto"` through
-`autotune_v2()`. With `knobs=None`, standard inference uses a compatible
+`autotune_v2()`. With `knobs="cache"`, standard inference uses a compatible
 saved profile, then falls back to heuristics. To pin
 a result, pass the dictionary returned by `get_tuned_knobs()` to
 `create_workspace(..., knobs=knobs)`. The retained NVFP4 `_legacy`
 selector has its own knobs and tuner.
+
+Blackwell CuTeDSL configs now use `knobs=None` for configured fields and built-in
+defaults, without reading tuning caches or searching. This matches Rubin.
+Callers that previously relied on Blackwell's default `None` to load offline
+results must set `knobs="cache"`. That mode retains cache lookup and heuristic
+fallback without searching. GenPhase dictionaries no longer fill unspecified
+knobs from a cached profile; those knobs use defaults. Automatic tuning retains
+its existing behavior. `create_workspace(..., knobs=None)` still inherits the
+layer's configuration; it does not reset the layer's mode.
 
 The standard search varies tile N, uniform or mixed-cluster launch, epilogue
 flag batches and FC2 bulk stores. In-kernel reduction is considered only with
@@ -664,7 +673,7 @@ backend = MegaConfig(
         top_k=6,
         gate_up_clamp=10.0,
         kernel_variant="genphase",
-        knobs=None,  # cached winner, otherwise geometry-based heuristics
+        knobs="cache",  # cached winner, otherwise geometry-based heuristics
     ),
     quantize_input=True,
     preprocess_weights=True,
@@ -695,7 +704,7 @@ per-token FC1 scales, SiTU and custom finalization remain unsupported.
 finalization and is rejected. Explicit `finalize_mode=DEFAULT` remains a
 static-capacity path, even when a live-token count tensor is supplied.
 
-With `knobs=None` (the default), GenPhase uses the same fixed-variant replay
+With `knobs="cache"`, GenPhase uses the same fixed-variant replay
 rule. Its fallback estimate uses EP size, expert count, top-k, intermediate width,
 SM count and the planned live-token bucket (capacity when no bucket is known).
 The estimate favors N64 for sparse expert batches and CGA2 when estimated FC1
@@ -761,7 +770,7 @@ To replay the overall choice, set both `kernel_variant="auto"` and
 `knobs="auto"`, then warm up under `autotune_v2(mode="replay")` with the same
 per-rank live-token counts. An explicit variant replays only that variant's
 tactics. Fixed-variant file lookup also remains available: construct a layer
-with `knobs=None` and prepare the profile before capture:
+with `knobs="cache"` and prepare the profile before capture:
 
 ```python
 workspace = layer.create_workspace(1024, live_tokens=65)

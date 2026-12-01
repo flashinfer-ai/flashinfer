@@ -875,6 +875,33 @@ def test_fixed_variant_capacity_replay(
         capacities = [{r["problem"]["max_tokens_per_rank"] for r in records}]
         dist.broadcast_object_list(capacities, src=0)
         assert capacities == [{64, 128}]
+        monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", str(tmp_path / "knobs.json"))
+        fixed_knobs = {**layer.get_tuned_knobs(), "schedule_policy": ("grouped", 1)}
+        assert knob_cache.record_knobs(
+            fixed_knobs, layer._workspace.config, live_tokens=64, p50_us=1.0
+        )
+        for mode in (None, "cache"):
+            fixed = MoEEpMegaLayer(
+                bootstrap,
+                moe_ep.FleetParams(4 * world, 128, hidden),
+                None,
+                moe_ep.MegaConfig(
+                    megakernel=config(kind, variant, knobs=mode),
+                    transformed_weights=layer.get_transformed_weights(),
+                ),
+            )
+            layers.append(fixed)
+            with autotune_v2(cache_root=root):
+                fixed.warmup(tensors)
+            assert (fixed._workspace.config.schedule_policy == ("grouped", 1)) == (
+                mode == "cache"
+            )
+            assert fixed.live_token_buckets(128) == ([64] if mode == "cache" else [])
+            check(fixed.forward(tensors), indices, expected)
+        assert calls == [64, 128]
+        graph.replay()
+        torch.cuda.synchronize()
+        check(captured, indices, expected)
         graph.reset()
     except BaseException:
         layers.clear()

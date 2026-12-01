@@ -152,7 +152,7 @@ sources-backed standard and GenPhase adapters use managed autotune v2; see
 [their tuning notes](../../flashinfer/moe_ep/shims/sm100/cutedsl_megamoe/TUNING.md)
 and [the managed tuner](autotuner_v2.md).
 
-The retained implementation's `knobs` accepts three values; resolution happens
+The retained implementation's `knobs` accepts four values; resolution happens
 when the symmetric-memory session is created (and, for `"auto"`, at the first
 `compute()`):
 
@@ -160,7 +160,8 @@ when the symmetric-memory session is created (and, for `"auto"`, at the first
 flowchart TD
     A["MegaConfig(megakernel=cfg)"] --> B{"cfg.knobs?"}
     B -- "dict" --> C["validate via tuner.is_valid<br/>→ pin exactly these knobs"]
-    B -- "None (default)" --> D{"knob cache hit?<br/>FLASHINFER_MOE_EP_KNOB_CACHE<br/>key: device, dtype, world_size,<br/>geometry, combine_dtype + max_tokens bucket"}
+    B -- "None (default)" --> N["use built-in defaults<br/>without cache lookup"]
+    B -- "cache" --> D{"knob cache hit?<br/>FLASHINFER_MOE_EP_KNOB_CACHE<br/>key: device, dtype, world_size,<br/>geometry, combine_dtype + max_tokens bucket"}
     D -- "hit" --> E["use recorded winner<br/>(pure dict lookup — no compiles,<br/>no collectives)"]
     D -- "miss" --> F["tuner.default_knobs(max_tokens)<br/>measured token-count profiles<br/>(NVFP4: 4 profiles, MXFP8: 2)"]
     B -- "auto" --> G["defer to first compute()"]
@@ -168,10 +169,11 @@ flowchart TD
     H --> I["per candidate, on every rank in lockstep:<br/>cute.compile → barrier →<br/>timed launches → barrier"]
     I --> J["all-reduce per-candidate time with MAX<br/>(slowest rank = real collective latency)<br/>→ argmin winner identical on all ranks"]
     J --> K["apply winner to the session"]
-    K --> L["rank 0 records winner into the knob cache<br/>→ later sessions with knobs=None hit E"]
+    K --> L["rank 0 records winner into the knob cache<br/>→ later sessions with knobs=cache hit E"]
     C --> M["cute.compile session<br/>(memoized per knobs+geometry)"]
     E --> M
     F --> M
+    N --> M
 ```
 
 The knobs split into two classes (`shims/sm100/cutedsl_megamoe/pre_unification/tuner.py`):
@@ -192,7 +194,10 @@ compilable combinations.
 
 ### Detailed example: `sm100_nvfp4_nvfp4_bf16_cutedsl_legacy`
 
-**1. Default (**`knobs=None`**).** The session resolves the knob cache first;
+**1. Default (**`knobs=None`**).** Use built-in defaults without reading tuning
+caches or running a search.
+
+**2. Cached (**`knobs="cache"`**).** The session resolves the knob cache first;
 on a miss it falls back to four measured token-count profiles keyed on the
 compile-time buffer capacity (`max_tokens_per_rank * world`):
 
@@ -205,7 +210,7 @@ compile-time buffer capacity (`max_tokens_per_rank * world`):
 
 `in_kernel_fc2_reduce` defaults to the value of `enable_in_kernel_fc2_reduce`
 
-**2. Pinned (**`knobs=dict`**).** E.g. a winner from the kernel team's tester
+**3. Pinned (**`knobs=dict`**).** E.g. a winner from the kernel team's tester
 sweep:
 
 ```python
@@ -220,7 +225,7 @@ Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
 )
 ```
 
-**3. Online (**`knobs="auto"`**).** At the first `compute()` every rank runs the
+**4. Online (**`knobs="auto"`**).** At the first `compute()` every rank runs the
 same ~24-candidate sweep (`nvfp4_candidates()`: tile {256×128, 256×256} ×
 `flag_batch` {4, 8} × three `token_back_mode` values × ikr {off, on}, over a
 fixed base of `cluster (2,1,1)`, `group_hint 512`, `epi_flag_batch (2,4)`,
@@ -229,7 +234,7 @@ sweep is a multi-minute, collective, once-per-session event — **never run it
 inside a serving engine**. The winner is applied and rank 0 records it in the
 knob cache.
 
-**4. Offline CLI (the intended production flow).** Run the same sweep outside
+**5. Offline CLI (the intended production flow).** Run the same sweep outside
 the engine, with the production EP world size, GPU model, and geometry:
 
 ```shell
@@ -244,7 +249,7 @@ Winners land in the JSON knob cache (default
 intermediate, num_experts, topk, combine_dtype) plus a `max_tokens` bucket
 (exact bucket when present, else the smallest recorded bucket ≥ the request,
 else the largest below). The engine then constructs the layer with the
-default `knobs=None` and gets the tuned winner as a pure lookup — no
+explicit `knobs="cache"` and gets the tuned winner as a pure lookup — no
 compiles, no collectives, no timing on the hot path. Nondeterministic ikr
 candidates are excluded from the CLI sweep unless
 `--allow-nondeterministic` is passed.
@@ -1395,7 +1400,10 @@ Use the same cache and allocation order on all EP ranks. Select the handle using
 the EP-wide maximum padded token count; the handle retains its tactic and
 addresses through capture and replay. Equal tactics at the same capacity share
 buffers; distinct tactics require additional memory. Restart to reload tuning.
-Explicit knob dictionaries override offline tuning; SM107 requires `knobs="cache"`.
+Explicit knob dictionaries override offline tuning. SM100 and SM107 CuTeDSL
+configs require `knobs="cache"` for this file lookup; `None` uses built-in
+defaults. Existing Blackwell callers that used `None` to load offline results
+must switch to `"cache"`.
 
 For decode capacity 512 and prefill capacity 16384, record workloads separately
 under each capacity, for example `--max-tokens 512 --live-tokens 128` and
