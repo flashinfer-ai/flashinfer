@@ -95,6 +95,55 @@ Avoid rerunning legacy scheduled runs after cutover: their original issue-report
 code cannot see the new workflow history and may reopen the shared tracking
 issue. If a legacy scheduled run is rerun, verify the tracking issue afterward.
 
+## Release runner workflow identity
+
+Release and Nightly Release call
+`flashinfer-ai/flashinfer/.github/workflows/release-build.yml@main`.
+Release CI Docker calls
+`flashinfer-ai/flashinfer/.github/workflows/release-ci-docker-build.yml@main`.
+Nightly GPU tests call `nightly-release-test.yml@main`, and AOT cache seeds call
+`aot-cache-seed-build.yml@main`. The two manual qualification callers use
+`megamoe-batch-invariant-test.yml@main` and `moe-ep-sm107-test.yml@main`.
+The runner group needs these selected-workflow entries:
+
+```text
+flashinfer-ai/flashinfer/.github/workflows/release-build.yml@refs/heads/main
+flashinfer-ai/flashinfer/.github/workflows/release-ci-docker-build.yml@refs/heads/main
+flashinfer-ai/flashinfer/.github/workflows/nightly-release-test.yml@refs/heads/main
+flashinfer-ai/flashinfer/.github/workflows/aot-cache-seed-build.yml@refs/heads/main
+flashinfer-ai/flashinfer/.github/workflows/megamoe-batch-invariant-test.yml@refs/heads/main
+flashinfer-ai/flashinfer/.github/workflows/moe-ep-sm107-test.yml@refs/heads/main
+```
+
+Only jobs directly defined in a selected workflow gain runner access. Adding
+`release.yml` does not authorize the jobs in `release-build.yml`, and selecting
+`release-ci-docker.yml@main` does not admit jobs defined at a PR merge ref.
+Each reusable runner workflow first calls `release-authorize.yml@main` on a
+GitHub-hosted runner, without checking out caller code. PR builds require the GitHub-supplied
+`run-ci`/`run-ci-focused` label event targeting this repository's `main` (directly
+or through a stack). Release PR triggers listen only for label events; opening
+or updating a PR does not start runner jobs. Main-branch wheel builds accept
+scheduled/manual runs; image builds accept push/manual runs. Other events,
+repositories and branch dispatches are rejected inside the trusted interface.
+Nightly GPU tests accept only scheduled/manual events on `main`; AOT cache seeds
+accept only push/manual events on `main`. Qualification jobs accept only manual
+events on `main`. These three policies reject PR events even when they carry an
+approval label; every checkout uses the verified triggering commit.
+
+The callers pass source refs and repositories independently: release builds use
+the PR head or release tag, nightly builds use the triggering commit, and Docker
+builds use the triggering commit (the merge commit for PRs). Admission checks
+these inputs against the triggering event and passes only verified source
+outputs to the build jobs. Release tags are resolved once to an immutable commit.
+Docker builds also receive the source's CUDA matrix and generated image tag.
+PR image builds still smoke-test without logging in to Docker Hub or publishing
+images.
+
+The authorization and reusable runner workflows must exist on `main` before
+their pinned callers can validate. Deploy these interfaces and their admission
+policies first, then enable the callers and selected workflow entries. The new
+files cannot be resolved remotely from this topic branch; do not enable a runner entry for an older, ungated build interface.
+
 ## The command vocabulary
 
 The bot answers a comment in one of four ways, and this vocabulary is load-bearing —
