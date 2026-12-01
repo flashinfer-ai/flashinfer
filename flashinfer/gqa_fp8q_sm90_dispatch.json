@@ -52,7 +52,7 @@
         ],
         "causal_work_limit": "long_q * (2 * long_kv - long_q + 1) <= 720 * max_short_kv",
         "interaction_work_limit": "long_q * sum_short_kv <= 65536 * max_short_kv",
-        "referenced_page_coverage": "logical_pages <= max_page_id + 1 <= min(2 * logical_pages, 131072)",
+        "referenced_page_coverage": "0 < max_page_id + 1 <= min(2 * logical_pages, 131072); shared pages may make physical extent smaller than logical_pages",
         "runtime_descales": "None or numeric unit scalars; tensor/non-unit descales retain native FA3",
         "plan_index_dtype": "int32",
         "native_plan": "fa3"

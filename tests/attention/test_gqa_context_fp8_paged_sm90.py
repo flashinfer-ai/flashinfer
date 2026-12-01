@@ -1895,3 +1895,53 @@ def test_eager_auto_scale_miss_preserves_native_plan(monkeypatch):
         if vs == 4.0:
             # Ensure the comparison would catch silently dropping the scale.
             assert _matched_ratio(result, references[1.0]) < MATCHED
+
+
+@pytest.mark.parametrize("shared_prefix", [False, True])
+def test_eager_auto_page_coverage_supports_shared_prefix(monkeypatch, shared_prefix):
+    _sm90_or_skip()
+    device = torch.device("cuda:0")
+    actual = torch.cuda.get_device_properties(device)
+
+    class AdmissionProperties:
+        name = "NVIDIA H200"
+        multi_processor_count = 132
+        total_memory = 141 * 1024**3
+
+        def __getattr__(self, name):
+            return getattr(actual, name)
+
+    # Exercise H200 admission on SM90 CI hosts, without changing CUDA execution.
+    if "H200" not in actual.name:
+        monkeypatch.setattr(
+            torch.cuda, "get_device_properties", lambda *args: AdmissionProperties()
+        )
+    batch = _make_batch([1, 2048], [196608, 2048], device, seed=9576)
+    if shared_prefix:
+        # Both requests reference the same first 128 pages. Shared pages are
+        # part of the independently qualified automatic dispatch region.
+        shared = torch.arange(128, dtype=torch.int32, device=device)
+        batch["kv_indices"][-128:] = shared
+        batch["block_table"][1, :128] = shared
+    original_ids = batch["kv_indices"].clone()
+    auto = _plan_wrapper(batch, device, backend="auto")
+    native = _plan_wrapper(batch, device, backend="fa3")
+    assert auto._backend == "fa3"
+    assert auto._gqa_ctx_fp8q_sm90_auto
+    assert auto._gqa_ctx_fp8q_sm90_state is not None
+    q, kv = batch["q"], (batch["k_cache"], batch["v_cache"])
+    out = torch.full_like(q, float("nan"), dtype=torch.bfloat16)
+    before = _gqa_ctx_fp8q_sm90_stats()["runs_dispatched"]
+    result = auto.run(q, kv, out=out)
+    assert result.data_ptr() == out.data_ptr() and torch.isfinite(result).all()
+    assert _gqa_ctx_fp8q_sm90_stats()["runs_dispatched"] - before == 1
+    assert _gqa_ctx_fp8q_sm90_stats()["runs_dequant_fallback"] == 0
+    assert _matched_ratio(result, native.run(q, kv)) >= MATCHED
+    reference = _reference(batch)
+    assert _matched_ratio(result, reference) >= MATCHED
+    if shared_prefix:
+        explicit = _plan_wrapper(batch, device, backend="specialized")
+        before = _gqa_ctx_fp8q_sm90_stats()["runs_dispatched"]
+        assert _matched_ratio(explicit.run(q, kv), reference) >= MATCHED
+        assert _gqa_ctx_fp8q_sm90_stats()["runs_dispatched"] == before + 1
+    assert torch.equal(batch["kv_indices"], original_ids)
