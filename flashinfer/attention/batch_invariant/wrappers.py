@@ -386,6 +386,15 @@ class BatchInvariantAttention:
                 "a float workspace buffer that is not 16-byte aligned",
                 "a 16-byte-aligned workspace",
             )
+        if self._mask_buffer is not None and engine._overlaps_any(
+            self._mask_buffer, (float_workspace_buffer,)
+        ):
+            # the rule of bind_graph_buffers, for a workspace given later: a launch stores its partials there
+            raise unsupported(
+                CLASS,
+                "a float workspace buffer that shares bytes with custom_mask_buf",
+                "a workspace whose byte span is disjoint from the mask buffer",
+            )
         self.workspace = float_workspace_buffer
         # the ranged unit tables are built lazily: the ones built in the old buffer are not reused
         self._range_plans = {}
