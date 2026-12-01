@@ -442,24 +442,24 @@ cudaError_t PODWithKVCacheTensorDispatched(PrefillParams prefill_params,
             // Post-kernel stuff for split-kv prefill
             if (!(num_chunks <= 1 || tmp_p == nullptr)) {
               if constexpr (PrefillAttentionVariant::use_softmax) {
-                FLASHINFER_CUDA_CALL(MergeStates(tmp_p, tmp_lse, o_p, lse_p, num_chunks, qo_len,
-                                                 num_qo_heads, HEAD_DIM_VO, stream));
+                FLASHINFER_CUDA_CALL(MergeStatesDispatched<HEAD_DIM_VO>(
+                    tmp_p, tmp_lse, o_p, lse_p, num_chunks, qo_len, num_qo_heads, stream));
               } else {
-                FLASHINFER_CUDA_CALL(AttentionSum(tmp_p, o_p, num_chunks, qo_len, num_qo_heads,
-                                                  HEAD_DIM_VO, stream));
+                FLASHINFER_CUDA_CALL(AttentionSumDispatched<HEAD_DIM_VO>(
+                    tmp_p, o_p, num_chunks, qo_len, num_qo_heads, stream));
               }
             }
             // Post-kernel stuff for split-kv decode
             if (tmp_v != nullptr) {
               if constexpr (DecodeAttentionVariant::use_softmax) {
-                FLASHINFER_CUDA_CALL(VariableLengthMergeStates(
+                FLASHINFER_CUDA_CALL(VariableLengthMergeStatesDispatched<HEAD_DIM_VO>(
                     tmp_v, tmp_s, decode_params.merge_indptr, o_d, lse_d,
                     decode_params.max_total_num_rows, decode_params.total_num_rows, num_qo_heads,
-                    HEAD_DIM_VO, enable_pdl, stream));
+                    enable_pdl, stream));
               } else {
-                FLASHINFER_CUDA_CALL(VariableLengthAttentionSum(
+                FLASHINFER_CUDA_CALL(VariableLengthAttentionSumDispatched<HEAD_DIM_VO>(
                     tmp_v, decode_params.merge_indptr, o_d, decode_params.max_total_num_rows,
-                    decode_params.total_num_rows, num_qo_heads, HEAD_DIM_VO, enable_pdl, stream));
+                    decode_params.total_num_rows, num_qo_heads, enable_pdl, stream));
               }
             }
           }
