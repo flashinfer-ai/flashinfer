@@ -1,11 +1,11 @@
-name: Authorize Release Source
+name: Authorize Runner Source
 
-# Called from the trusted build workflows before any source code is executed.
+# Called from the trusted runner workflows before any source code is executed.
 on:
   workflow_call:
     inputs:
       kind:
-        description: 'Runner policy: wheel, image, nightly, or seed'
+        description: 'Runner policy: wheel, image, nightly, seed, or qualification'
         type: string
         required: true
       ref:
@@ -55,10 +55,11 @@ jobs:
               "image": {"push", "workflow_dispatch"},
               "nightly": {"schedule", "workflow_dispatch"},
               "seed": {"push", "workflow_dispatch"},
+              "qualification": {"workflow_dispatch"},
           }
           if kind not in allowed_events or os.environ["GITHUB_REPOSITORY"] != trusted_repo:
               raise SystemExit(
-                  "Release builds require the upstream repository and a known build policy"
+                  "Runner jobs require the upstream repository and a known build policy"
               )
 
           tag = ""
@@ -75,7 +76,7 @@ jobs:
                   and (base.get("ref") == "main" or stack.get("base", {}).get("ref") == "main")
               ):
                   raise SystemExit(
-                      "Release PR builds require an approved label event targeting main"
+                      "PR runner jobs require an approved label event targeting main"
                   )
               source_ref = pr["head"]["sha"] if kind == "wheel" else os.environ["GITHUB_SHA"]
               source_repo = pr["head"]["repo"]["full_name"] if kind == "wheel" else trusted_repo
@@ -88,7 +89,7 @@ jobs:
               source_repo = trusted_repo
           else:
               raise SystemExit(
-                  "Release builds require an approved PR label or an allowed main-branch event"
+                  "Runner jobs require an approved PR label or an allowed main-branch event"
               )
 
           if (os.environ["INPUT_REF"] or source_ref) != source_ref or (

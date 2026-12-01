@@ -132,6 +132,9 @@ def test_pr_must_target_this_repository_main_or_a_stack_on_main(tmp_path):
         ("seed", "workflow_dispatch", "refs/heads/main", True),
         ("nightly", "push", "refs/heads/main", False),
         ("seed", "schedule", "refs/heads/main", False),
+        ("qualification", "workflow_dispatch", "refs/heads/main", True),
+        ("qualification", "push", "refs/heads/main", False),
+        ("qualification", "workflow_dispatch", "refs/heads/topic", False),
     ],
 )
 def test_main_event_policy(tmp_path, kind, event_name, ref, allowed):
@@ -184,7 +187,7 @@ def test_release_tag_cannot_differ_from_dispatch(tmp_path):
     assert not outputs
 
 
-@pytest.mark.parametrize("kind", ["nightly", "seed"])
+@pytest.mark.parametrize("kind", ["nightly", "seed", "qualification"])
 def test_main_only_policies_reject_even_approved_pr_events(tmp_path, kind):
     result, outputs = admit(tmp_path, kind)
     assert result.returncode != 0
@@ -197,6 +200,8 @@ def test_every_release_runner_depends_on_trusted_admission():
         ("release-ci-docker-build.yml", "image"),
         ("nightly-release-test.yml", "nightly"),
         ("aot-cache-seed-build.yml", "seed"),
+        ("megamoe-batch-invariant-test.yml", "qualification"),
+        ("moe-ep-sm107-test.yml", "qualification"),
     ]:
         jobs = workflow(filename)["jobs"]
         authorize = jobs["authorize"]
@@ -228,7 +233,12 @@ def test_every_release_runner_depends_on_trusted_admission():
 
 
 def test_main_only_callers_pin_their_runner_workflows():
-    for filename in ["nightly-release.yml", "aot-cache-seed.yml"]:
+    for filename in [
+        "nightly-release.yml",
+        "aot-cache-seed.yml",
+        "megamoe-batch-invariant.yml",
+        "moe-ep-sm107.yml",
+    ]:
         for job in workflow(filename)["jobs"].values():
             assert "self-hosted" not in str(job.get("runs-on", ""))
             if "uses" in job:
