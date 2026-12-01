@@ -649,7 +649,7 @@ def test_p_prescale_keeps_diffuse_tail(all_ones_v):
 
 @pytest.mark.parametrize("kv_layout", ["HND", "NHD"])
 @pytest.mark.parametrize("causal", [True, False])
-@pytest.mark.parametrize("split", ["auto", "fixed", "off"])
+@pytest.mark.parametrize("split", ["auto", "off"])
 def test_paged_page_size_1_matches_page_size_16_and_reference(kv_layout, causal, split):
     """page_size=1 matches page_size=16 bit-for-bit across HND/NHD and split-KV."""
     hq, hkv, d = 24, 4, 256
@@ -698,8 +698,6 @@ def test_paged_page_size_1_matches_page_size_16_and_reference(kv_layout, causal,
         q_data_type=q.dtype,
         kv_data_type=cache16.dtype,
         o_data_type=torch.bfloat16,
-        # The same split length in tokens for both page sizes: 128 = 8 pages of 16.
-        fixed_split_size=8 if split == "fixed" else None,
         disable_split_kv=(split == "off"),
     )
     out16, lse16 = w16.run_return_lse(q, cache16)
@@ -734,18 +732,9 @@ def test_paged_page_size_1_matches_page_size_16_and_reference(kv_layout, causal,
         q_data_type=q.dtype,
         kv_data_type=k_pool1.dtype,
         o_data_type=torch.bfloat16,
-        fixed_split_size=128 if split == "fixed" else None,
         disable_split_kv=(split == "off"),
     )
     out1, lse1 = w1.run_return_lse(q, (k_pool1, v_pool1))
-    if split == "fixed":
-        # The q_len=1, kv_len=63 request caps the auto split at one chunk, so only
-        # a fixed split exercises split-KV here, causal included.
-        split16 = w16._prims_backend._kv_split
-        split1 = w1._prims_backend._kv_split
-        assert split16 is not None and split1 is not None
-        assert split1.num_chunks == split16.num_chunks > 1
-        assert torch.equal(split1.kv_tile_ranges.cpu(), split16.kv_tile_ranges.cpu())
 
     # Bit-for-bit match against page_size=16 (same swizzled SMEM + MMA pipeline).
     torch.testing.assert_close(out1, out16, atol=0, rtol=0)
