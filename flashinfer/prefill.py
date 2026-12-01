@@ -4409,6 +4409,9 @@ class BatchPrefillWithPagedKVCacheWrapper:
             planned_backend == "cudnn" and trtllm_gen_serves
         )
         if self._cudnn_sinks_on_trtllm_gen:
+            self._trtllm_gen_kv_indptr = paged_kv_indptr.to(
+                self.device, dtype=torch.int32, non_blocking=non_blocking
+            )
             self._trtllm_gen_multi_ctas_kv_counter_buffer = (
                 _get_trtllm_gen_multi_ctas_kv_counter_buffer(
                     batch_size,
@@ -5658,7 +5661,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 1.0,
                 self._batch_size,
                 self._qo_indptr_buf,
-                self._paged_kv_indptr_buf,
+                self._trtllm_gen_kv_indptr,
                 window_left=window_left,
                 out=out,
                 kv_layout="HND",
