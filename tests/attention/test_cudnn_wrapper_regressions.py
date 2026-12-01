@@ -1385,10 +1385,11 @@ def test_prefill_scales_capture_replay(paged, scale_type, dtype):
     [
         ([128], [8192], "cudnn"),
         ([1024, 1536], [1024, 1536], "cudnn"),
-        ([128, 1536], [1024, 1536], "fa2"),
+        ([128, 1536], [1024, 1536], "cudnn"),
         ([256] * 6, [4096] * 6, "cudnn"),
         ([2048], [4096], "cudnn"),
         ([1024] * 6, [1024] * 6, "cudnn"),
+        ([64, 96], [1024, 1536], "fa2"),
     ],
     ids=[
         "prefix",
@@ -1397,6 +1398,7 @@ def test_prefill_scales_capture_replay(paged, scale_type, dtype):
         "large_batch",
         "long_query",
         "large_full",
+        "short_queries_short_cache",
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])

@@ -47,8 +47,10 @@ caller's setup job. The test matrix retains PR fail-fast and scheduled-run
 coverage. The caller passes only the two sccache secrets; the reusable jobs
 retain their existing token permissions. The reusable workflow independently
 authorizes the GitHub-supplied triggering event on a GitHub-hosted runner before
-either self-hosted job can start. It accepts only `run-ci`/`run-ci-focused` label events on PRs targeting this
-repository's `main`, or scheduled/manual events on this repository's `main`.
+either self-hosted job can start. It accepts only `run-ci`/`run-ci-focused` label
+events on PRs targeting this repository's `main` directly or through a stack,
+or scheduled/manual events on this repository's `main`. Every PR in a stack
+requires its own CI run; stack admission uses GitHub's event metadata.
 Caller inputs cannot grant admission. For `run-ci-focused`, the trusted check
 requires both snapshot fields, binds checkout to the event's PR head, reads the
 published commit statuses independently, and verifies the base, tree, and scope
