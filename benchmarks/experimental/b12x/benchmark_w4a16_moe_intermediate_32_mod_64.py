@@ -157,11 +157,13 @@ def main() -> None:
         del prepared
         torch.cuda.empty_cache()
 
-    print(
-        f"{torch.cuda.get_device_name()}  experts={args.experts} top_k={args.topk} "
-        f"hidden={args.hidden}  intermediate {args.intermediate} vs padded {padded}"
-    )
-    print(f"{'tokens':>8} {'padded us':>11} {'unpadded us':>12} {'change':>8}")
+    if not args.json:
+        print(
+            f"{torch.cuda.get_device_name()}  experts={args.experts} "
+            f"top_k={args.topk} hidden={args.hidden}  "
+            f"intermediate {args.intermediate} vs padded {padded}"
+        )
+        print(f"{'tokens':>8} {'padded us':>11} {'unpadded us':>12} {'change':>8}")
     for tokens in args.tokens:
         base, new = results[padded][tokens], results[args.intermediate][tokens]
         change = 100.0 * (new / base - 1.0)
