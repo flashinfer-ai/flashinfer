@@ -352,23 +352,20 @@ def test_disk_names_cover_compile_parameters(family, base, changes):
 
 
 def _live_workers(parents):
-    """PIDs of running BF16 CuTe-DSL compile workers started by ``parents``.
-
-    Each pool is one interpreter, a child of the tuning process, that forks
-    the workers; both run the worker entry point.
-    """
-    compile_procs = {}
+    """PIDs of running BF16 CuTe-DSL compile workers started by ``parents``."""
+    pids = []
     for pid in filter(str.isdigit, os.listdir("/proc")):
         try:
             with open(f"/proc/{pid}/cmdline", "rb") as f:
                 if b"gemm_bf16_cute_dsl_precompile import _worker_main" not in f.read():
                     continue
             with open(f"/proc/{pid}/stat") as f:
-                compile_procs[int(pid)] = int(f.read().rsplit(")", 1)[1].split()[1])
+                parent = int(f.read().rsplit(")", 1)[1].split()[1])
         except (OSError, IndexError, ValueError):  # exited meanwhile
             continue
-    pools = {pid for pid, parent in compile_procs.items() if parent in parents}
-    return [pid for pid, parent in compile_procs.items() if parent in pools]
+        if parent in parents:
+            pids.append(pid)
+    return pids
 
 
 _GPU_FREE_COMPILE = textwrap.dedent(
