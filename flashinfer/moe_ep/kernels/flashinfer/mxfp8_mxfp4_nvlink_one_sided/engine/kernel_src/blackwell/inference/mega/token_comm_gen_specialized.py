@@ -175,6 +175,15 @@ are the round's first wait on the peers, so they wait for a peer that has not
 launched for as long as it takes, and trap only once every source's
 ``topk_ready`` is set and a word is still missing.
 
+The helper CTA issues those releases, one per peer, once every exchange CTA has
+counted its inbox stores into ``inbox_sent`` (a gpu-scope release the helper
+acquires, so the chain still orders every inbox store before the peer's
+acquire). An exchange CTA that released ``topk_ready`` itself would hold its
+later gpu-scope releases as a planner, of ``sizes_ready`` and
+``metadata_ready``, until the peer had acknowledged the system-scope one, and
+both are on the main kernel's path to its first FC1 tile; the helper's own
+releases, of ``fc1_sf_ready``, come long after its system-scope ones complete.
+
 Pull dispatch
 -------------
 Under the pull dispatch no source rank sends payload. The expert-id lists and
@@ -652,8 +661,13 @@ class GenphaseTokenComm(KernelComponent):
     sentinel_layout_pad_regions: ClassVar[tuple] = (
         "genphase.token_comm.sentinel_layout_pad0",
         "genphase.token_comm.sentinel_layout_pad1",
-        "genphase.token_comm.sentinel_layout_pad2",
     )
+    # Sentinel dispatch: exchange CTAs whose inbox stores are out, counted for the
+    # helper's ``topk_ready`` releases (see "Sentinel top-k inbox").
+    sentinel_inbox_sent_region: ClassVar[str] = (
+        "genphase.token_comm.sentinel_inbox_sent"
+    )
+
     sentinel_exchange_pad_region: ClassVar[str] = (
         "genphase.token_comm.smem.sentinel_layout_pad"
     )
@@ -1962,7 +1976,7 @@ class GenphaseTokenComm(KernelComponent):
         # 128-byte lines, which they are polled and released through. Under the
         # pull dispatch `metadata_ready` starts a line that the refine counters
         # and the first experts' `fc1_sf_ready` share; under the Sentinel dispatch
-        # a spare word leads the counters, and all of them, 16 bytes apart, share
+        # ``inbox_sent`` leads the counters, and all of them, 16 bytes apart, share
         # one line with the first four experts' `fc1_sf_ready`. Placements with
         # these counters spread differently measured 1-2 us slower end to end at
         # small batches, in a direction that depends on the dispatch.
@@ -1974,7 +1988,7 @@ class GenphaseTokenComm(KernelComponent):
             self.refine_work_counter_region,
         )
         if sentinel_layout:
-            counters = (self.sentinel_layout_pad_regions[2],) + counters
+            counters = (self.sentinel_inbox_sent_region,) + counters
         for region_name in counters:
             workspace.register(
                 region_name,
@@ -2729,7 +2743,6 @@ class GenphaseTokenComm(KernelComponent):
                     local_rank,
                     smem_base,
                     linear_cta_idx,
-                    pingpong_buffer,
                     thread_idx,
                     plane_routes,
                 )
@@ -2760,9 +2773,18 @@ class GenphaseTokenComm(KernelComponent):
                 )
         elif linear_cta_idx == Int32(self.helper_cta_index):
             # The planners publish everything the helper would under the Sentinel
-            # dispatch, so there it goes straight to the refine.
+            # dispatch, so there it releases the peers' `topk_ready` and goes on to
+            # the refine.
             if cutlass.const_expr(self.dispatch_protocol == "pull"):
                 self._run_helper(device_workspace, local_rank, smem_base, thread_idx)
+            if cutlass.const_expr(self.dispatch_protocol == "sentinel"):
+                self._release_inboxes_sent(
+                    device_workspace,
+                    peer_rank_ptr_mapper,
+                    local_rank,
+                    pingpong_buffer,
+                    thread_idx,
+                )
         else:
             # Under the pull dispatch the target ranks fetch the payload, so the
             # pusher CTAs push nothing.
@@ -3287,7 +3309,6 @@ class GenphaseTokenComm(KernelComponent):
         local_rank: Int32,
         smem_base: cute.Pointer,
         destination_rank: Int32,
-        pingpong_buffer: Int32,
         thread_idx: Int32,
         plane_routes: Int32,
     ) -> None:
@@ -3302,9 +3323,10 @@ class GenphaseTokenComm(KernelComponent):
         waits for. A thread stores whole 16-byte vectors of 32-bit elements, each
         single-copy atomic, and a warp covers 512 contiguous bytes per plane.
 
-        The ``topk_ready`` release that follows covers every thread's stores
-        through the CTA barrier before it. The receiver reads the planes without
-        it and acquires it only after planning; see "Sentinel top-k inbox" above.
+        The ``inbox_sent`` add that follows covers every thread's stores through
+        the CTA barrier before it; the helper forwards it to the peer as
+        ``topk_ready``, which the receiver acquires only after planning. See
+        "Sentinel top-k inbox" above.
         """
         iket.range_push("exchange.inbox")
         load_mbarrier = self._smem_workspace.ptr(
@@ -3371,14 +3393,48 @@ class GenphaseTokenComm(KernelComponent):
                     )
         cute.arch.sync_threads()
         if thread_idx == Int32(0):
-            self._clear_previous_topk_ready(
-                device_workspace, destination_rank, pingpong_buffer
-            )
-            own_ready_slot = device_workspace.ptr(self.topk_ready_region) + local_rank
-            red_async_add_release_sys_u32(
-                own_ready_slot.toint() + peer_offset, Int32(1)
+            red_async_add_release_gpu_s32(
+                device_workspace.ptr(self.sentinel_inbox_sent_region), Int32(1)
             )
         iket.range_pop()
+
+    @cute.jit
+    def _release_inboxes_sent(
+        self,
+        device_workspace: DeviceWorkspace,
+        peer_rank_ptr_mapper: SymmetricBufferDevice,
+        local_rank: Int32,
+        pingpong_buffer: Int32,
+        thread_idx: Int32,
+    ) -> None:
+        """Release ``topk_ready`` to every peer once every exchange CTA has written its inbox (Sentinel helper).
+
+        The first thread acquires ``inbox_sent`` at gpu scope once all
+        ``exchange_cta_count`` adds are in; after the CTA barrier the first lane
+        of warp ``d % warps`` releases peer d (``_release_topk_ready``), so each
+        system-scope release follows, through that acquire, every inbox store
+        of this rank.
+        """
+        warps = self.threads_per_cta // 32
+        warp_idx = cute.arch.make_warp_uniform(thread_idx // Int32(32))
+        lane_idx = thread_idx % Int32(32)
+        if thread_idx == Int32(0):
+            spin_wait(
+                device_workspace.ptr(self.sentinel_inbox_sent_region),
+                lambda value: value == Int32(self.exchange_cta_count),
+                scope="gpu",
+            )
+        cute.arch.sync_threads()
+        for release_round in cutlass.range_constexpr(ceil_div(self.world_size, warps)):
+            released = Int32(release_round * warps) + warp_idx
+            if (lane_idx == Int32(0)) & (released < Int32(self.world_size)):
+                self._release_topk_ready(
+                    device_workspace,
+                    peer_rank_ptr_mapper,
+                    local_rank,
+                    released,
+                    pingpong_buffer,
+                )
 
     @cute.jit
     def _release_topk_ready(
@@ -3389,11 +3445,13 @@ class GenphaseTokenComm(KernelComponent):
         destination: Int32,
         pingpong_buffer: Int32,
     ) -> None:
-        """Add one to ``destination``'s ``topk_ready[local_rank]`` with a system-scope release (pull dispatch).
+        """Add one to ``destination``'s ``topk_ready[local_rank]`` with a system-scope release.
 
-        One add per exchange CTA of this rank, after it zeroed the slot that
-        ``destination`` writes in the other ping-pong buffer
-        (``_clear_previous_topk_ready``); the destination acquires all of them.
+        One add per exchange CTA of this rank under the pull dispatch, one from
+        the helper under the Sentinel dispatch (``_release_inboxes_sent``), each
+        after zeroing the slot that ``destination`` writes in the other ping-pong
+        buffer (``_clear_previous_topk_ready``); the destination acquires all of
+        them.
         """
         self._clear_previous_topk_ready(device_workspace, destination, pingpong_buffer)
         peer_offset = peer_rank_ptr_mapper.map(Int64(0), destination, Int64(0))
@@ -3409,7 +3467,8 @@ class GenphaseTokenComm(KernelComponent):
     ) -> None:
         """Zero this rank's ``topk_ready[peer]`` in the other ping-pong buffer.
 
-        ``peer``'s exchange CTAs are the slot's only writers. Their last writes
+        ``peer``'s exchange CTAs (its helper under the Sentinel dispatch) are the
+        slot's only writers. Their last writes
         there came in the previous round, and this rank acquired them in a launch
         that completed before this one began. Their next writes there come in the
         next round, from a launch that follows the peer's acquire of the
