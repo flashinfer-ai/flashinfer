@@ -5596,13 +5596,12 @@ class GenphaseTokenComm(KernelComponent):
             device_workspace, smem_base, thread_idx
         )
         self._wait_refine_open(device_workspace, linear_cta_idx, thread_idx)
-        # Consecutive refine warps sit on consecutive refine CTAs, so the first
-        # routes of the processing order, the only ones a small batch has, spread
-        # over the refine's SMs, and the helper, which reaches the refine first,
-        # takes the very first.
-        refine_warp = warp_idx * Int32(1 + self.pusher_cta_count) + (
-            linear_cta_idx - Int32(self.helper_cta_index)
-        )
+        # The helper, which pushes nothing and reaches the refine first, holds
+        # the first refine warps, so the first routes of the processing order,
+        # the hottest expert's, do not wait for a pusher to finish its pushes.
+        refine_warp = (linear_cta_idx - Int32(self.helper_cta_index)) * Int32(
+            self.threads_per_cta // 32
+        ) + warp_idx
         self._refine_route_rows(device_workspace, route_table, refine_warp, lane)
 
     @cute.jit
