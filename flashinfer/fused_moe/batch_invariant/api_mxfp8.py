@@ -153,8 +153,9 @@ def quantize_mxfp8_rows(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """The ``mxfp8.quant`` class on bf16 rows ``[M, K]``: ``(codes [M, K] float8_e4m3fn, sf)`` with ``sf`` the flat uint8
     UE8M0 bytes in the 128x4 swizzled layout (``sf_numel(M, K)``: the block-scaled GEMMs' operand) or the token-major
-    ``[M, K / 32]`` bytes (the activation pack). ``valid`` (int32 ``[M]``, negative = skip): only the rows marked live are
-    read and written (the padded operand's padding rows hold unspecified bytes no stored value depends on)."""
+    ``[M, K / 32]`` bytes (the activation pack). ``valid`` (int32 ``[M]``, negative = skip): the rows marked live are
+    quantized as in the plain pass; a dead row's codes are not written and its scale bytes are zero (the padded operand's
+    padding rows: no stored value depends on them)."""
     codes, sf = mxfp8_quantize_batch_invariant(
         x, "128x4" if swizzled else "linear", BLOCK, enable_pdl, valid=valid
     )

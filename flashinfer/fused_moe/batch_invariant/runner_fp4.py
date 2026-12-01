@@ -459,7 +459,7 @@ class BatchInvariantFp4Runner(MoERunner):
             raise unsupported(
                 cls,
                 "a per-token scale",
-                "no per-token scale (the MX pair's scales are the block scales alone)",
+                "no per-token scale (the MX pairs' scales are the block scales alone)",
             )
         else:
             if tuple(pts.shape) != (T,):

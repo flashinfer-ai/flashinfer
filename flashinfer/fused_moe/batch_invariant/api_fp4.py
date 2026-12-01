@@ -302,7 +302,7 @@ class MoEWeightsFp4:
         with one UE8M0 scale per 32 elements of a row. The gate / up interleave is a row permutation applied before the
         quantization. ``act`` defaults to the class's default chain of the gating. ``intermediate="static"`` selects the
         NVFP4 static class with the per-expert ``intermediate_scales [E]`` (f32 multipliers; default ones) and is refused
-        for the MX pair. The pack lives on ``device`` (the weights' by default). The per-expert global scales, the
+        for the MX pairs. The pack lives on ``device`` (the weights' by default). The per-expert global scales, the
         caller's or the computed ones, are validated before any expert is quantized (finite, positive and normal:
         :func:`fp4_global_scales`). The experts are quantized one at a time into the preallocated pack, each expert's
         slice moved to the pack's device and cast to bf16 right before its quantization (a same-device bf16 slice as it
@@ -499,7 +499,7 @@ class MoEWeightsFp4:
 
     def view(self) -> Dict[str, object]:
         """The weight view a :class:`flashinfer.fused_moe.MoEWeightPack` stores for the backend (``quant`` names the pair:
-        the pairs share the view key; ``intermediate`` names the intermediate's class for both pairs, the MX pair's being
+        the pairs share the view key; ``intermediate`` names the intermediate's class for every pair, the MX pairs' being
         the per-token class alone)."""
         v: Dict[str, object] = {
             "quant": self.pair.name,
@@ -567,7 +567,7 @@ def _operands(
     dense_a: bool,
 ) -> int:
     """The pair's scale operands and the padded row count of the scale factors: the NVFP4 pair's ``pts`` (f32, one per padded
-    row) and ``alpha [E]`` (f32), none for the MX pair, which names ``rows_sf`` itself on the dense packing."""
+    row) and ``alpha [E]`` (f32), none for the MXFP4 x MXFP4 pair, which names ``rows_sf`` itself on the dense packing."""
     if pair.scaled:
         if (
             pts is None

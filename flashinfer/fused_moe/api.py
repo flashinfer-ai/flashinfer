@@ -3585,8 +3585,9 @@ class BatchInvariantFp8BlockConfig:
     two GEMMs are grouped placements of the dense batch-invariant MXFP8 GEMM class of the part (the block scales are
     operands of the block-scaled step; the SM107 instruction folds 64 elements per step, the SM100 / SM103 one 32: the
     architecture is a dimension of the class, as for ``mm_mxfp8``), the activation chain is the bf16 classes' on the
-    dequantised fp32 accumulators, the intermediate is quantized by the same quantizer class on the materialised bf16 row,
-    the combine is the slot-order fp32 fold. The arithmetic is exact (every step of the chain correctly rounded, no SFU
+    dequantised fp32 accumulators, the intermediate is requantized by the same quantizer class from the chain's bf16 value
+    (fused into GEMM1's epilogue by default, the row never materialised; the standalone pass on the materialised row gives
+    the same bytes), the combine is the slot-order fp32 fold. The arithmetic is exact (every step of the chain correctly rounded, no SFU
     table enters the bits; the instruction class of the part is the one architecture dimension). Every output bit is a
     function of the token's own quantized row, its ``top_k`` experts and routing weights and the quantized expert
     weights alone. ``MoEFinalizeConfig.do_finalize`` must stay ``True`` and ``use_fused_finalize`` is ignored; fused

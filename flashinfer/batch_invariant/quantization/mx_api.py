@@ -183,7 +183,7 @@ def mxfp8_quantize_batch_invariant(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """``flashinfer.mxfp8_quantize(input, ..., backend="auto", batch_invariant=True)``: the class ``mxfp8.quant``.
     ``valid`` (int32, one mark per row, negative = skip) restricts the pass to the rows marked live (the MoE classes'
-    padded operands); the other rows' bytes are left as they are.
+    padded operands); a dead row's codes are left as they are and its scale bytes are zero, as the padding rows'.
 
     FlashInfer's contract is reproduced exactly: ``x_q`` is a ``float8_e4m3fn`` tensor of shape
     ``(*input.shape[:-1], padded_K)`` with ``padded_K = ceil(K / alignment) * alignment`` (the padding columns are zero
