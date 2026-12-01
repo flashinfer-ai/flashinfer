@@ -168,11 +168,11 @@ class MlaInterleavedTask(MlaTask):
 
             super().__init__(*args, **kwargs)
             # The lane is the schedule's fixed ``domain_loop`` start.
-            self._lane = int(self._first_domain_loop().start)
+            self.lane = int(self.first_domain_loop().start)
             self.cumulative_k_parity = cutlass.Int32(0)
-            self.mapped_domain_start = cutlass.Int32(self._lane)
+            self.mapped_domain_start = cutlass.Int32(self.lane)
             self.actual_domain = cutlass.Int32(0)
-            self.fixed_loop_end = cutlass.Int32(self._lane)
+            self.fixed_loop_end = cutlass.Int32(self.lane)
 
         @cute.jit
         def get_domain(self, tile_coord):
@@ -183,7 +183,7 @@ class MlaInterleavedTask(MlaTask):
             """
 
             work_queue = self._find_work_tile_loop().work_queue
-            fixed_lane = cutlass.Int32(self._lane)
+            fixed_lane = cutlass.Int32(self.lane)
             self.actual_domain = work_queue.k_tile_count_for_tile(tile_coord)
             self.mapped_domain_start = (
                 fixed_lane + self.cumulative_k_parity
@@ -195,7 +195,7 @@ class MlaInterleavedTask(MlaTask):
             return self.fixed_loop_end
 
         @cute.jit
-        def _end_work_tile(self, skip, work_tile) -> None:
+        def end_work_tile(self, skip, work_tile) -> None:
             """Carry the lane's parity into the next tile (zero for skipped tiles)."""
 
             self.cumulative_k_parity = (
@@ -209,7 +209,7 @@ class MlaInterleavedTask(MlaTask):
             return replace(
                 base_info,
                 loop_offset=self.mapped_domain_start
-                + (cutlass.Int32(base_info.loop_offset) - cutlass.Int32(self._lane)),
+                + (cutlass.Int32(base_info.loop_offset) - cutlass.Int32(self.lane)),
                 loop_start=self.mapped_domain_start,
                 loop_end=self.actual_domain,
             )

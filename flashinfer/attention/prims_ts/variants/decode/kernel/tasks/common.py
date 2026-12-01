@@ -283,9 +283,9 @@ class DecodeGenTask(TaskCacheStageInfoMixin, Task):
 
     def get_domain(self, tile_coord: cute.Coord) -> cutlass.Int32 | int:
         """Return this task's loop domain for one static or persistent tile."""
-        return self._resolve_domain(tile_coord, self.domain)
+        return self.resolve_domain(tile_coord, self.domain)
 
-    def _resolve_domain(
+    def resolve_domain(
         self, tile_coord: cute.Coord, static_domain: cutlass.Int32 | int
     ) -> cutlass.Int32 | int:
         """Resolve one tile's loop domain, falling back to the schedule's ``static_domain``.
@@ -390,7 +390,7 @@ class DecodeGenTask(TaskCacheStageInfoMixin, Task):
         return work_tile
 
     @cute.jit
-    def _begin_work_tile(self, work_tile: Any) -> None:
+    def begin_work_tile(self, work_tile: Any) -> None:
         """Point the packed-Q resources at this persistent tile's batch."""
         if cutlass.const_expr(
             self.cfg is not None
@@ -400,7 +400,7 @@ class DecodeGenTask(TaskCacheStageInfoMixin, Task):
             self.refresh_packed_q_bounds(work_tile)
 
     @cute.jit
-    def _end_work_tile(self, skip: Any, work_tile: Any) -> None:
+    def end_work_tile(self, skip: Any, work_tile: Any) -> None:
         """Keep persistent tasks on one logical tile until sink tails drain.
 
         Attention sinks extend correction's tail beyond the ordinary task

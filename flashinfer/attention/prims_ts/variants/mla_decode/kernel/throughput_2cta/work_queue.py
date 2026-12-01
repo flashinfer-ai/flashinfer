@@ -275,7 +275,7 @@ class MlaWorkQueue(WorkQueue):
                 stage_response_ptr
             )
             return self.work_tile_from_clc_tile(work_tile)
-        return self._next_static_work_tile(stage_info.work_tile)
+        return self.next_static_work_tile(stage_info.work_tile)
 
     @consumer_work(returns=work_tile)
     @cute.jit
@@ -330,21 +330,21 @@ class MlaWorkQueue(WorkQueue):
         if cutlass.const_expr(TS_TREE_WALKING_TASK and not self.use_clc_dynamic):
             # The tree-walking work-tile loop starts from the real first tile;
             # older tasks computed it themselves.
-            return self._initial_static_work_tile()
+            return self.initial_static_work_tile()
         work_tile = self.tile_scheduler.initial_work_tile_info()
         if cutlass.const_expr(self.use_clc_dynamic):
             return self.work_tile_from_clc_tile(work_tile)
         return self.wrap_work_tile(work_tile)
 
     @cute.jit
-    def _initial_static_work_tile(self):
+    def initial_static_work_tile(self):
         """First tile of a static launch: this CTA's block, or grid-stride lane."""
         if cutlass.const_expr(self.tile_sched_params.is_persistent):
             return self.work_tile_from_linear_idx(cute.arch.block_idx()[0])
         return self.work_tile_from_block_idx(cute.arch.block_idx())
 
     @cute.jit
-    def _next_static_work_tile(self, work_tile):
+    def next_static_work_tile(self, work_tile):
         """Grid-stride to the next tile; a non-persistent launch has only one."""
         if cutlass.const_expr(self.tile_sched_params.is_persistent):
             return self.work_tile_from_linear_idx(

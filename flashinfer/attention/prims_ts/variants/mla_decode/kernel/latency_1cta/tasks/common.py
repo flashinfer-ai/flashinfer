@@ -44,7 +44,7 @@ class MlaDecodeTask(TaskCacheStageInfoMixin, Task):
 
     # HEAD/TAIL work reads the K loop state from ``StageInfo``.
     restore_loop_state_outside_loop = True
-    # ``_resolve_domain`` caches the KV length that ``make_task_cache`` reports,
+    # ``resolve_domain`` caches the KV length that ``make_task_cache`` reports,
     # including for the short merged tasks whose loop bounds are static.
     resolve_domain_every_tile = True
 
@@ -78,9 +78,9 @@ class MlaDecodeTask(TaskCacheStageInfoMixin, Task):
 
     def get_domain(self, tile_coord):
         """Return the runtime loop domain for the current 1CTA work tile."""
-        return self._resolve_domain(tile_coord, self.domain)
+        return self.resolve_domain(tile_coord, self.domain)
 
-    def _resolve_domain(self, tile_coord, static_domain):
+    def resolve_domain(self, tile_coord, static_domain):
         """Resolve one tile's loop domain, falling back to the schedule's ``static_domain``."""
         if self.cfg is None:
             return static_domain

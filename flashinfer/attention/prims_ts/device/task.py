@@ -88,27 +88,27 @@ if TS_TREE_WALKING_TASK:
         ``DomainLoop`` for the current tile, and ``loop_offset`` of 0 in head work
         (before that loop) or the last iteration's index in tail work (after it).
 
-        It also exposes ``_begin_work_tile`` / ``_end_work_tile`` hooks around each
+        It also exposes ``begin_work_tile`` / ``end_work_tile`` hooks around each
         persistent work tile, which the tree-walking ``Task`` has no override
         point for (older tasks overrode ``_run_task_body_impl``).
         """
 
         restore_loop_state_outside_loop = False
-        # Set when ``_resolve_domain`` caches per-tile values that ``make_task_cache``
+        # Set when ``resolve_domain`` caches per-tile values that ``make_task_cache``
         # reads, so it must run for every work tile even with static loop bounds.
         resolve_domain_every_tile = False
 
         def _resolve_bound(self, bound, work_tile):
-            """Resolve a loop bound, running ``_resolve_domain`` for its side effects.
+            """Resolve a loop bound, running ``resolve_domain`` for its side effects.
 
             Pre-tree-walking tasks called ``get_domain`` for every work tile, and a
-            task's ``_resolve_domain`` may cache per-tile values (such as the KV
+            task's ``resolve_domain`` may cache per-tile values (such as the KV
             length behind ``make_task_cache``) as a side effect. The tree walker
             resolves only callable bounds, so a task whose loops have static
             bounds would keep the zero-initialized cache for all of its work.
             """
             if self.resolve_domain_every_tile and not callable(bound):
-                self._resolve_domain(work_tile.tile_idx, bound)
+                self.resolve_domain(work_tile.tile_idx, bound)
             return super()._resolve_bound(bound, work_tile)
 
         def __init__(self, *args, **kwargs):
@@ -117,12 +117,12 @@ if TS_TREE_WALKING_TASK:
             # is traced inside it, where generators and new attributes are not allowed.
             # Only Python values are kept: a runtime loop bound stored on the task
             # would be threaded through the walker's staged loops as task state.
-            self._has_domain_loop = False
-            self._step_follows_domain_loop = {}
+            self.has_domain_loop = False
+            self.step_follows_domain_loop = {}
             if self.restore_loop_state_outside_loop:
-                self._classify_steps_around_domain_loop()
+                self.classify_steps_around_domain_loop()
 
-        def _first_domain_loop(self):
+        def first_domain_loop(self):
             """The schedule's first ``DomainLoop``, or ``None``."""
 
             def walk(nodes):
@@ -137,17 +137,17 @@ if TS_TREE_WALKING_TASK:
 
             return walk(self.schedule.body)
 
-        def _classify_steps_around_domain_loop(self):
+        def classify_steps_around_domain_loop(self):
             """Record each step's position relative to the first ``DomainLoop``."""
             seen_loop = [False]
 
             def walk(nodes):
                 for node in nodes:
                     if isinstance(node, DomainLoop):
-                        self._has_domain_loop = True
+                        self.has_domain_loop = True
                         seen_loop[0] = True
                     elif isinstance(node, Step):
-                        self._step_follows_domain_loop[id(node)] = seen_loop[0]
+                        self.step_follows_domain_loop[id(node)] = seen_loop[0]
                     elif isinstance(node, (ConditionalBlock, WorkTileLoop)):
                         walk(node.body)
 
@@ -155,14 +155,14 @@ if TS_TREE_WALKING_TASK:
 
         def run_nodes(self, nodes, ctx):
             """Bracket each persistent work tile's body with the per-tile hooks."""
-            if not self._is_work_tile_loop_body(nodes):
+            if not self.is_work_tile_loop_body(nodes):
                 return super().run_nodes(nodes, ctx)
-            self._begin_work_tile(ctx.work_tile)
+            self.begin_work_tile(ctx.work_tile)
             advanced_tile = super().run_nodes(nodes, ctx)
-            self._end_work_tile(ctx.skip, ctx.work_tile)
+            self.end_work_tile(ctx.skip, ctx.work_tile)
             return advanced_tile
 
-        def _is_work_tile_loop_body(self, nodes):
+        def is_work_tile_loop_body(self, nodes):
             """Whether ``nodes`` is the persistent loop's per-tile body.
 
             The walker passes the body as a shallow copy, so compare its nodes, and
@@ -178,16 +178,16 @@ if TS_TREE_WALKING_TASK:
                 )
             )
 
-        def _begin_work_tile(self, work_tile):
+        def begin_work_tile(self, work_tile):
             """Per-tile hook run before the body; ``work_tile`` is this tile."""
 
-        def _end_work_tile(self, skip, work_tile):
+        def end_work_tile(self, skip, work_tile):
             """Per-tile hook run after the body; ``skip`` is None or a runtime flag."""
 
         def _create_stage_info(self, step, ctx):
             values = dict(super()._create_stage_info(step, ctx).__dict__)
-            if self._has_domain_loop and ctx.loop is None:
-                loop = self._first_domain_loop()
+            if self.has_domain_loop and ctx.loop is None:
+                loop = self.first_domain_loop()
                 start_bound, end_bound, step_bound = loop.start, loop.end, loop.step
                 start = self._resolve_bound(start_bound, ctx.work_tile)
                 end = self._resolve_bound(end_bound, ctx.work_tile)
@@ -195,7 +195,7 @@ if TS_TREE_WALKING_TASK:
                 values["loop_start"] = start
                 values["loop_end"] = end
                 values["loop_step"] = stride
-                if self._step_follows_domain_loop.get(id(step), False):
+                if self.step_follows_domain_loop.get(id(step), False):
                     last_iteration = (end - start + stride - 1) // stride - 1
                     values["loop_offset"] = start + last_iteration * stride
                 else:
@@ -241,11 +241,11 @@ def runtime_domain_end(domain):
     Pre-tree-walking tasks always asked their ``get_domain`` override for the
     runtime domain and used the schedule's static end as its fallback
     (``self.domain``). The tree walker resolves only callable bounds, so route
-    those through the task's ``_resolve_domain(tile_coord, static_domain)``,
+    those through the task's ``resolve_domain(tile_coord, static_domain)``,
     which holds the same logic with ``domain`` as the fallback.
 
     The schedule validator folds a callable bound by probing it with a plain
-    ``(0, 0, 0)`` tuple outside any kernel trace, where ``_resolve_domain``
+    ``(0, 0, 0)`` tuple outside any kernel trace, where ``resolve_domain``
     cannot run. Answer that probe with the static ``domain``, which is what the
     pre-tree-walking validator saw; kernel tracing passes DSL coordinates.
     """
@@ -255,6 +255,6 @@ def runtime_domain_end(domain):
     def runtime_domain(task, tile_coord):
         if all(isinstance(coord, int) for coord in tile_coord):
             return domain
-        return task._resolve_domain(tile_coord, domain)
+        return task.resolve_domain(tile_coord, domain)
 
     return runtime_domain
