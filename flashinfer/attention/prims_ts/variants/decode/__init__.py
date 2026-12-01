@@ -481,6 +481,7 @@ def suggest_q_token_kv_block_sparse_group_size(
     seq_len_kv: Optional[int] = None,
     packed_query: bool = False,
     nvfp4_interleaved_kv: bool = False,
+    kv_dtype: Optional[torch.dtype] = None,
 ) -> int:
     """Suggest a QToken-KvBlock-Sparse-Attention group (G1-G8, G16 or G32).
 
@@ -526,10 +527,7 @@ def suggest_q_token_kv_block_sparse_group_size(
         Common Q/K/V head dimension: 64, 128, or 256.
     q_dtype : torch.dtype
         Q dtype used to select the matching dense MMA recipe (K/V storage may
-        differ, see ``nvfp4_kv``). For BF16 Q over an FP8 E4M3 cache pass
-        ``torch.bfloat16`` with ``nvfp4_kv=False``: the suggestion follows the
-        BF16 coverage rule, while ``plan`` takes the one-instance Keeps recipe
-        for that cache as it does for NVFP4.
+        differ, see ``kv_dtype`` and ``nvfp4_kv``).
     split_kv : bool
         Allow automatic split-KV fanout when True (default); False forces
         one KV partition. Pass False for prefill and True for decode,
@@ -567,12 +565,24 @@ def suggest_q_token_kv_block_sparse_group_size(
         scales in one row, ``kv_scale_factors=None`` at run) rather than
         separate scale tensors; the two layouts have separate latency
         constants. Default False. Used with ``nvfp4_kv=True`` only.
+    kv_dtype : torch.dtype, optional
+        K/V storage dtype, as passed to ``plan``. ``None`` (default) or
+        ``q_dtype`` means K/V stored in Q's dtype. Pass
+        ``torch.float8_e4m3fn`` with ``q_dtype=torch.bfloat16`` for BF16 Q
+        over an FP8 E4M3 cache: the suggestion follows the BF16 coverage rule
+        restricted to the groups ``plan`` accepts for that cache, those with
+        ``G * num_qo_heads / num_kv_heads <= 64``. That cache requires
+        ``head_dim=256``, ``packed_query=False`` and
+        ``num_qo_heads / num_kv_heads <= 64``; other values raise
+        ``ValueError``, as does any other ``kv_dtype`` that differs from
+        ``q_dtype``. Leave ``None`` with ``nvfp4_kv=True``.
 
     Returns
     -------
     int
         One of G1--G8, or G16/G32 for packed NVFP4 queries, subject to the
-        TileQ128 head-capacity bound.
+        TileQ128 head-capacity bound (``G * num_qo_heads / num_kv_heads <=
+        128``), or to the 64-row bound above for BF16 Q over FP8 E4M3 K/V.
     """
     from ..q_token_kv_block_sparse_metadata.grouping import suggest_group_size
 
@@ -592,6 +602,7 @@ def suggest_q_token_kv_block_sparse_group_size(
         seq_len_kv=seq_len_kv,
         packed_query=packed_query,
         nvfp4_interleaved_kv=nvfp4_interleaved_kv,
+        kv_dtype=kv_dtype,
     )
 
 
