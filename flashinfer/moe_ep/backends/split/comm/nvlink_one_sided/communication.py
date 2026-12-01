@@ -135,8 +135,8 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
 
     Every rank maps the workspace of every rank of the EP group (MNNVL
     symmetric memory). :meth:`dispatch` writes each token, with its scale
-    factors, expert ids and routing weights, straight into the receive rows of
-    the ranks that own its experts; :meth:`combine` reads the expert outputs
+    factors, expert ids, routing weights and any extra payloads, straight into
+    the receive rows of the ranks that own its experts; :meth:`combine` reads the expert outputs
     back from those ranks and sums each token's results on its source rank.
     :class:`NVLinkOneSidedConfig` selects how a rank learns that rows have
     arrived (the fence or the sentinel protocol) and the optional features.
@@ -431,15 +431,20 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         hidden_states_scale: "torch.Tensor | None",
         topk_weights: "torch.Tensor | None",
         eplb_local_stats: "torch.Tensor | None",
+        extra_payloads: "Sequence[torch.Tensor]",
     ) -> bool:
         """Whether this step takes the sentinel protocol: few enough tokens, no
-        EPLB statistics and payloads in the instance's format. The fence
-        protocol takes the other steps.
+        EPLB statistics or extra payloads, and payloads in the instance's
+        format. The fence protocol takes the other steps.
 
         Depends only on values every rank passes alike, so all ranks take the
         same protocol.
         """
-        if tokens_per_rank > self.sentinel_max_tokens or eplb_local_stats is not None:
+        if (
+            tokens_per_rank > self.sentinel_max_tokens
+            or eplb_local_stats is not None
+            or extra_payloads
+        ):
             return False
         row = self._sentinel_row
 
@@ -491,6 +496,7 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         hidden_states_scale: "torch.Tensor | None" = None,
         runtime_max_tokens_per_rank: Optional[int] = None,
         eplb_local_stats: "torch.Tensor | None" = None,
+        extra_payloads: "Sequence[torch.Tensor]" = (),
         active_rank_mask: "torch.Tensor | None" = None,
     ) -> MoEEpDispatchResult:
         """Send each token to the ranks that own its experts.
@@ -526,6 +532,15 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         eplb_local_stats : torch.Tensor, optional
             This rank's EPLB statistics, a 1-D ``int32`` tensor of at most
             ``eplb_stats_num_experts`` values, all-gathered with the dispatch.
+        extra_payloads : Sequence[torch.Tensor]
+            Further ``[local_num_tokens, *]`` contiguous tensors of any dtype,
+            starting 16-byte aligned, sent with the tokens bytes unchanged.
+            Every rank passes the same number of them, with the same row
+            widths and dtypes, in a step; a mismatch is not detected. Their
+            rows need room in the workspace (``extra_payload_bytes_per_token``)
+            and the step takes the fence protocol. A dispatch carries up to
+            six payloads, ``hidden_states``, ``topk_ids`` and the optional
+            ``hidden_states_scale`` and ``topk_weights`` included.
         active_rank_mask : torch.Tensor, optional
             Live ranks, from :meth:`active_rank_mask`; tokens routed to a
             masked-off rank are dropped. Requires ``enable_rank_mask=True``.
@@ -534,10 +549,12 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         -------
         MoEEpDispatchResult
             Views of this rank's workspace, valid until :meth:`combine`:
-            ``hidden_states``, ``hidden_states_scale``, ``topk_ids`` and
-            ``topk_weights`` with ``ep_size * tokens_per_rank`` rank-major
-            rows, the step's ``tokens_per_rank``, and ``eplb_gathered_stats``
-            (``[ep_size, n]``) when ``eplb_local_stats`` was passed.
+            ``hidden_states``, ``hidden_states_scale``, ``topk_ids``,
+            ``topk_weights`` and ``extra_payloads`` with ``ep_size *
+            tokens_per_rank`` rank-major rows, the step's ``tokens_per_rank``,
+            and ``eplb_gathered_stats`` (``[ep_size, n]``) when
+            ``eplb_local_stats`` was passed. Rows that hold no token are
+            unspecified apart from their expert ids.
         """
         import torch
 
@@ -559,6 +576,8 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         payloads.append(topk_ids)
         if topk_weights is not None:
             payloads.append(topk_weights)
+        extra_index = len(payloads)
+        payloads.extend(extra_payloads)
 
         use_sentinel = self._sentinel_carries(
             tokens_per_rank,
@@ -566,6 +585,7 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
             hidden_states_scale,
             topk_weights,
             eplb_local_stats,
+            extra_payloads,
         )
         recv_offsets, combine_offset, eplb_offset = self._module.moe_a2a_dispatch(
             topk_ids,
@@ -629,6 +649,7 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
             else None,
             tokens_per_rank=tokens_per_rank,
             eplb_gathered_stats=eplb_gathered_stats,
+            extra_payloads=tuple(recv[extra_index:]),
         )
 
     def get_combine_input_buffer(self, dtype: "torch.dtype") -> "torch.Tensor":

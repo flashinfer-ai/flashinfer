@@ -57,9 +57,9 @@ class NVLinkOneSidedConfig:
         launch. ``None`` (default) enables it on compute capability 9.0 and
         newer.
     extra_payload_bytes_per_token : int
-        Bytes reserved per token in the dispatch receive region beyond its
-        activations (``MoEEpCommParams.dispatch_format``), scale factors and
-        routing. Default 0.
+        Bytes reserved per token in the dispatch receive region for the
+        ``extra_payloads`` of :meth:`NVLinkOneSidedAlltoAll.dispatch`: the sum
+        of their row sizes. Default 0.
     eplb_stats_num_experts : int
         Largest number of EPLB statistics a rank contributes to a dispatch
         (see Notes); at most ``MoEEpCommParams.num_experts``. 0 (default)
@@ -82,9 +82,9 @@ class NVLinkOneSidedConfig:
     and a BF16, ``MXFP8``, ``DeepSeekFp8`` or ``NVFP4`` dispatch format with
     ``hidden_size`` a multiple of 8, 256, 512 or 256 respectively. If any rank
     does not support it, every rank uses the fence protocol (logged as a
-    warning under ``"sentinel"``). Steps with ``eplb_local_stats``, or whose
-    rows differ in width from the instance's format, also take the fence
-    protocol. Formats of equal row widths look alike to it (MXFP8 and
+    warning under ``"sentinel"``). Steps with ``eplb_local_stats`` or
+    ``extra_payloads``, or whose rows differ in width from the instance's
+    format, also take the fence protocol. Formats of equal row widths look alike to it (MXFP8 and
     ``DeepSeekFp8`` scales of the same ``hidden_size``), so every step's
     payloads must be in the instance's ``dispatch_format``.
 
