@@ -35,7 +35,9 @@ import itertools
 import math
 import os
 import statistics
+import sys
 import threading
+import types
 from dataclasses import replace
 
 import pytest
@@ -300,6 +302,18 @@ def _clear_cake_mla_memos():
     _clear_all_cake_mla_memos()
     yield
     _clear_all_cake_mla_memos()
+
+
+# The second stage's cool-down, kept for the tests of the wait itself.
+_COOL_DOWN = core._mla_cake_cool_down
+
+
+@pytest.fixture(autouse=True)
+def _no_cool_down(monkeypatch):
+    """Tuning in these tests does not wait for the GPU before the second
+    stage (``_mla_cake_cool_down``); the tests of the wait call
+    ``_COOL_DOWN``."""
+    monkeypatch.setattr(core, "_mla_cake_cool_down", lambda device: None)
 
 
 @pytest.fixture
@@ -1033,6 +1047,9 @@ class _StubIncumbent:
     def times_profile(self, profile):
         return True
 
+    def cool_down_once(self, inputs):
+        pass
+
 
 def _staged(runner, winner=WINNER):
     """``runner`` with a first-stage winner, as the second stage sets it."""
@@ -1528,7 +1545,13 @@ class _Stages:
         def profile(tuner, runner, inputs, tactic, tuning_config, **kwargs):
             timed = type(runner).__name__
             if isinstance(runner, core._MlaStageOneWinnerRunner):
-                timed = tactic[0]
+                # The default tactic -1 (raced inside autotune_v2 contexts)
+                # runs the first first-stage runner.
+                timed = (
+                    tactic[0]
+                    if isinstance(tactic, tuple)
+                    else type(runner._runners[0]).__name__
+                )
             batch = inputs[0].size(0)
             self.profiled.append((type(runner).__name__, timed, batch))
             self.tolerances.append((type(runner).__name__, batch, tuner._tie_tolerance))
@@ -2043,6 +2066,154 @@ def test_second_stage_times_a_single_cold_replay(monkeypatch, stages, round_up):
         (core._MLA_CAKE_MARGIN_OP, "cold"),
     }
     assert _margin_policies(stages.tuner) == {"cold"}
+
+
+@pytest.mark.parametrize("v2", [False, True])
+@pytest.mark.parametrize("groups", ["one", "several"])
+def test_second_stage_cools_down_once_before_it_times(monkeypatch, stages, v2, groups):
+    """A tuned call waits for the GPU once, after the first stage's profiling
+    and before the second stage's first measurement, also when the second
+    stage times its buckets in several ``choose_one`` calls (one per tie
+    tolerance) and inside an ``autotune_v2`` context (where the first-stage
+    winner is enumerated first and its default tactic is raced first, also
+    after the wait). A call whose second-stage buckets are all cached, and a
+    lookup, do not wait. No GPU needed."""
+    events = []
+    monkeypatch.setattr(
+        core, "_mla_cake_cool_down", lambda device: events.append(len(stages.profiled))
+    )
+    margin_calls = []
+    choose_one = AutoTuner.choose_one
+
+    def count(tuner, custom_op, *args, **kwargs):
+        if custom_op == core._MLA_CAKE_MARGIN_OP:
+            margin_calls.append(custom_op)
+        return choose_one(tuner, custom_op, *args, **kwargs)
+
+    monkeypatch.setattr(AutoTuner, "choose_one", count)
+    if groups == "several":
+        # A first-stage time per bucket gives each bucket its own tolerance.
+        stages.times["_FakeCuteDsl"] = lambda batch: 0.004 * batch
+
+    def context():
+        # A context manager object is entered once: a new one per use.
+        if v2:
+            return autotune_v2(mode="tune", persistent_cache=False)
+        return contextlib.nullcontext()
+
+    with context():
+        stages.select(4, tune=True)
+    stage_two = {core._CAKE_MLA_RUNNER, "_MlaStageOneWinnerRunner"}
+    (at,) = events
+    assert all(entry[0] not in stage_two for entry in stages.profiled[:at])
+    assert {entry[0] for entry in stages.profiled[at:]} == stage_two
+    if v2:
+        # The incumbent's default tactic, raced first, runs after the wait.
+        assert stages.profiled[at] == ("_MlaStageOneWinnerRunner", "_FakeTrtllmGen", 1)
+    elif groups == "several":
+        assert len(margin_calls) > 1
+    with context():
+        stages.select(4, tune=True)
+        stages.select(1, tune=True)
+    stages.select(4)
+    assert len(events) == 1
+
+
+class _FakeNvml(types.ModuleType):
+    """A ``pynvml`` whose clock event reasons follow ``reasons`` (the last
+    value repeats); ``fail`` names a call that raises."""
+
+    def __init__(self, reasons, fail=None):
+        super().__init__("pynvml")
+        self.reasons, self.fail = list(reasons), fail
+        self.reads, self.handles, self.shutdowns = 0, [], 0
+
+    def nvmlInit(self):
+        if self.fail == "init":
+            raise RuntimeError("NVML is not available")
+
+    def nvmlShutdown(self):
+        self.shutdowns += 1
+
+    def nvmlDeviceGetHandleByUUID(self, uuid):
+        self.handles.append(uuid)
+        return uuid
+
+    def nvmlDeviceGetCurrentClocksEventReasons(self, handle):
+        if self.fail == "read":
+            raise RuntimeError("not supported")
+        value = self.reasons[min(self.reads, len(self.reasons) - 1)]
+        self.reads += 1
+        return value
+
+
+@pytest.mark.parametrize(
+    "reasons,fail,polls,fixed",
+    [
+        # Capped twice, then two polls without the cap (0x1, GPU idle, is
+        # not the cap): three poll periods.
+        ([0x4, 0x4, 0x1, 0x0], None, 3, False),
+        # Not capped: one poll period.
+        ([0x0], None, 1, False),
+        # Capped throughout: the longest wait, with a warning once.
+        ([0x4 | 0x1], None, None, False),
+        # NVML cannot read the reasons: the fixed wait.
+        ([0x0], "init", 0, True),
+        ([0x0], "read", 0, True),
+    ],
+)
+def test_cool_down_waits_for_the_power_cap(monkeypatch, reasons, fail, polls, fixed):
+    """The second stage's cool-down: after the device's queued work, the NVML
+    wait polls until two polls show no software power cap or the longest
+    wait passes (warning once per process when it passes), the fixed wait
+    replaces it where NVML cannot read the reasons, and a CPU device never
+    waits. No GPU needed."""
+    clock = types.SimpleNamespace(now=0.0, sleeps=[])
+
+    def sleep(seconds):
+        clock.sleeps.append(seconds)
+        clock.now += seconds
+
+    monkeypatch.setattr(
+        core, "time", types.SimpleNamespace(sleep=sleep, monotonic=lambda: clock.now)
+    )
+    syncs, logs = [], []
+    monkeypatch.setattr(torch.cuda, "synchronize", syncs.append)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda index: types.SimpleNamespace(uuid="0f00"),
+    )
+    monkeypatch.setattr(
+        core,
+        "logger",
+        types.SimpleNamespace(
+            warning=lambda *args: logs.append("warning"),
+            debug=lambda *args: logs.append("debug"),
+        ),
+    )
+    monkeypatch.setattr(core, "_MLA_CAKE_COOL_DOWN_WARNED", [False])
+    nvml = _FakeNvml(reasons, fail)
+    monkeypatch.setitem(sys.modules, "pynvml", nvml)
+
+    _COOL_DOWN(torch.device("cpu"))
+    assert clock.sleeps == [] and syncs == []
+    device = torch.device("cuda", 0)
+    _COOL_DOWN(device)
+    assert syncs == [device]
+    poll = core._MLA_CAKE_COOL_DOWN_POLL_S
+    polled = [seconds for seconds in clock.sleeps if seconds == poll]
+    if polls is None:
+        longest = core._MLA_CAKE_COOL_DOWN_MAX_S
+        assert longest <= clock.now < longest + 1.5 * poll
+        assert logs == ["warning"]
+        _COOL_DOWN(device)
+        assert logs == ["warning", "debug"]
+    else:
+        assert len(polled) == polls and logs == []
+    assert clock.sleeps.count(core._MLA_CAKE_COOL_DOWN_S) == (1 if fixed else 0)
+    if fail != "init":
+        assert nvml.handles[0] == "GPU-0f00" and nvml.shutdowns == len(nvml.handles)
 
 
 def test_untuned_call_never_selects_cake(stages):
@@ -2578,14 +2749,22 @@ def test_offered_batch_ranges_follow_the_offer_table(monkeypatch, cake_families)
         for key, units in core._CAKE_MLA_AUTO_OFFERS.items():
             if key[:2] != (arch, num_sms):
                 continue
-            _, _, dtype_name, page_size, q_len, _ = key
+            _, _, dtype_name, page_size, q_len, has_sinks = key
             dtype = getattr(torch, dtype_name)
             for bucket in {unit[1] for unit in units}:
                 for max_seq_len in (bucket // 2 + 1, bucket):
+                    # The key's own sinks flag: a key with sinks lists its own
+                    # buckets, which the key without sinks need not list.
                     expected = tuple(
                         (first, last)
                         for _, first, last in core._cake_mla_auto_offer_ranges(
-                            arch, num_sms, dtype, page_size, q_len, False, max_seq_len
+                            arch,
+                            num_sms,
+                            dtype,
+                            page_size,
+                            q_len,
+                            has_sinks,
+                            max_seq_len,
                         )
                     )
                     assert expected
@@ -2595,7 +2774,7 @@ def test_offered_batch_ranges_follow_the_offer_table(monkeypatch, cake_families)
                         core._CAKE_MLA_RANGES_MEMO[0] = None
                         assert (
                             core._cake_mla_auto_batch_ranges(
-                                0, dtype, page_size, q_len, False, max_seq_len
+                                0, dtype, page_size, q_len, has_sinks, max_seq_len
                             )
                             == expected
                         ), (key, max_seq_len)
@@ -4561,6 +4740,77 @@ def test_tuned_auto_selects_once_then_reuses_the_decision(
         _assert_matches_reference(output, case, f"memoized {_name(runner)}")
 
 
+def _nvml_reads_clock_event_reasons(device) -> bool:
+    """Whether NVML reads the clock event reasons of CUDA ``device`` here (not,
+    e.g., without NVML in the container or on a MIG instance)."""
+    try:
+        import pynvml
+
+        from flashinfer.cake_locality import _nvml_uuid
+
+        pynvml.nvmlInit()
+        try:
+            handle = pynvml.nvmlDeviceGetHandleByUUID(_nvml_uuid(device.index))
+            read_reasons = getattr(
+                pynvml, "nvmlDeviceGetCurrentClocksEventReasons", None
+            )
+            if read_reasons is None:
+                read_reasons = pynvml.nvmlDeviceGetCurrentClocksThrottleReasons
+            read_reasons(handle)
+        finally:
+            pynvml.nvmlShutdown()
+        return True
+    except Exception:
+        return False
+
+
+def test_tuned_auto_cools_down_once_before_the_second_stage(monkeypatch, fresh_tuner):
+    """On the GPU, a tuned call of a listed batch waits once, between the
+    first stage's last measurement and the second stage's first, through the
+    NVML wait where NVML reads the device's clock event reasons (else the
+    fixed wait); a second tuned call and a lookup do not wait."""
+    _require_cake_arch()
+    case = _make_case(batch_size=4, page_size=64)
+    _offer_case(monkeypatch, case)
+    events = []
+    profile = AutoTuner._profile_single_kernel
+
+    def record(tuner, runner, *args, **kwargs):
+        events.append(type(runner).__name__)
+        return profile(tuner, runner, *args, **kwargs)
+
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", record)
+    waits = []
+    wait = core._mla_cake_wait_for_power_cap
+
+    def wait_for_power_cap(device):
+        waits.append(wait(device))
+        return waits[-1]
+
+    monkeypatch.setattr(core, "_mla_cake_wait_for_power_cap", wait_for_power_cap)
+
+    def spy(device):
+        assert device == case["query"].device
+        events.append("cool_down")
+        _COOL_DOWN(device)
+
+    monkeypatch.setattr(core, "_mla_cake_cool_down", spy)
+    with autotune(True, tuning_buckets=TUNING_BUCKETS):
+        _decode(case)
+    assert events.count("cool_down") == 1
+    at = events.index("cool_down")
+    stage_two = {core._CAKE_MLA_RUNNER, "_MlaStageOneWinnerRunner"}
+    assert not stage_two.intersection(events[:at])
+    assert set(events[at + 1 :]) == stage_two
+    assert waits == [_nvml_reads_clock_event_reasons(case["query"].device)]
+    with autotune(True, tuning_buckets=TUNING_BUCKETS):
+        _decode(case)
+    with autotune(False):
+        _decode(case)
+    torch.cuda.synchronize()
+    assert events.count("cool_down") == 1
+
+
 def test_auto_without_a_cake_result_memoizes_the_first_stage(monkeypatch, fresh_tuner):
     """Tuned where Cake lost, with no Cake result in any winner source, the
     Cake candidate gate is closed. The first call of a listed batch evaluates
@@ -5252,3 +5502,163 @@ def test_unoffered_calls_build_no_cake_runner(monkeypatch, clean_tuner):
         _decode(case)
     assert reasons and results
     assert len(core._CAKE_MLA_AUTO_MEMO) == 1
+
+
+# --- The FP8 page-64 head reducer through the memoized second stage ---
+
+# (FP8 page-64 query rows, max_seq_len) of the resolved-launch check: at one and
+# two query rows the head build of the split reducer serves B200 and GB300.
+_FP8_HEAD_LAUNCHES = ((1, 4096), (1, 32768), (2, 4096), (2, 32768))
+
+
+@pytest.mark.parametrize("bmm2_scale", [1.0, 0.5])
+@pytest.mark.parametrize("q_len", [1, 2])
+@pytest.mark.parametrize("facts", [("sm_100a", 148), ("sm_103a", 152)])
+def test_resolved_fp8_head_launch_matches_the_dispatcher(
+    monkeypatch, facts, q_len, bmm2_scale
+):
+    """At one and two FP8 page-64 query rows the launch the second stage
+    resolves once (``_launch_plan``) makes the same family call with the same
+    arguments as the stateless dispatcher, on both simulated devices; its split
+    count is ``plan_num_split``'s and its reducer CTA count
+    ``plan_fp8_reduce_ctas``'s, the head build's where ``fp8_head_reduce``
+    takes it. Nothing is built or launched; any CUDA device."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    arch, num_sms = facts
+    monkeypatch.setattr(cake_module, "_device_facts", lambda index: facts)
+    runs = _record_runs(monkeypatch)
+    device = torch.device("cuda", torch.cuda.current_device())
+    lut = cake_module._fp8_lut(device)
+    dtype, page_size = torch.float8_e4m3fn, 64
+    checked = heads = 0
+    for rows, max_seq_len in _FP8_HEAD_LAUNCHES:
+        if rows % q_len:
+            continue
+        batch_size = rows // q_len
+        width = -(-max_seq_len // page_size)
+        query = torch.empty(
+            batch_size, q_len, NUM_HEADS, QK_DIM, dtype=dtype, device=device
+        )
+        # Every page-table entry names page 0: a small pool suffices.
+        kv_cache = torch.empty(4, page_size, QK_DIM, dtype=dtype, device=device)
+        block_tables = torch.zeros(batch_size, width, dtype=torch.int32, device=device)
+        seq_lens = torch.ones(batch_size, dtype=torch.int32, device=device)
+        out = torch.empty(
+            batch_size, q_len, NUM_HEADS, LATENT, dtype=torch.bfloat16, device=device
+        )
+        inputs = [query, block_tables, seq_lens, out]
+        runner = _cpu_runner(
+            dtype,
+            page_size,
+            max_seq_len,
+            kv_cache=kv_cache,
+            bmm1_scale=1.0 / (192**0.5),
+            bmm2_scale=bmm2_scale,
+            sinks=None,
+        )
+        label = (facts, rows, q_len, max_seq_len, bmm2_scale)
+        domain = runner._domain(inputs, num_sms, arch=arch)
+        assert domain == cake_module.DOMAIN_FP8_PAGE64, label
+        plan = runner._launch_plan(inputs)
+        assert plan is not None, label
+        roles = {
+            query.data_ptr(): "query",
+            kv_cache.data_ptr(): "kv_cache",
+            block_tables.data_ptr(): "block_tables",
+            seq_lens.data_ptr(): "seq_lens",
+            out.data_ptr(): "out",
+            lut.data_ptr(): "fp8_table",
+        }
+        runs.clear()
+        runner._plan = plan
+        assert runner.forward(inputs) is out
+        resolved = _normalized_runs(runs, roles)
+        runs.clear()
+        runner._plan = None
+        runner.forward(inputs)
+        dispatched = _normalized_runs(runs, roles)
+        assert resolved == dispatched, label
+        [(name, values)] = resolved
+        assert name == cake_module.launch_family(domain, arch, num_sms, rows), label
+        # The scalars end with (num_split, work items, table width, reducer
+        # CTAs, q_len) and the stream.
+        num_split, reduce_ctas = values[-6], values[-3]
+        assert values[-5] == rows and values[-2] == q_len, label
+        assert num_split == cake_module.plan_num_split(rows, max_seq_len, num_sms)
+        assert reduce_ctas == cake_module.plan_fp8_reduce_ctas(
+            rows, num_split, num_sms, arch
+        ), label
+        head = cake_module.fp8_head_reduce(rows, num_split, reduce_ctas, arch)
+        if head:
+            assert reduce_ctas == min(128, num_sms // rows), label
+        assert head == (rows <= cake_module._FP8_HEAD_REDUCE_MAX_ROWS[arch]), label
+        checked += 1
+        heads += head
+    assert checked >= 2
+    if cake_module._FP8_HEAD_REDUCE_MAX_ROWS[arch] >= 2:
+        assert heads == checked
+
+
+# name: (FP8 page-64 query rows, max_seq_len)
+_FP8_HEAD_GEOMETRIES = {
+    "fp8_p64_rows1_kv4096": (1, 4096),
+    "fp8_p64_rows2_kv4096": (2, 4096),
+    "fp8_p64_rows2_kv32768": (2, 32768),
+}
+
+
+@pytest.mark.parametrize("q_len", [1, 2])
+@pytest.mark.parametrize("geometry", sorted(_FP8_HEAD_GEOMETRIES))
+def test_memoized_fp8_head_call_matches_explicit_cake_bitwise(
+    monkeypatch, clean_tuner, geometry, q_len
+):
+    """At one and two FP8 page-64 query rows a repeated call reuses the
+    memoized decision and its resolved launch, whose reducer CTA count is
+    ``plan_fp8_reduce_ctas``'s (the head build's where the device's rule takes
+    it); its output equals, bit for bit, the first call's, explicit
+    ``backend="cake"`` on the same values and the stateless dispatcher, with a
+    padded request where the call has two."""
+    _require_cake_arch()
+    rows, max_seq_len = _FP8_HEAD_GEOMETRIES[geometry]
+    if rows % q_len:
+        pytest.skip("the row count is not a multiple of q_len")
+    arch, num_sms = cake_module._device_facts(torch.cuda.current_device())
+    batch_size = rows // q_len
+    case = _make_case(
+        dtype=torch.float8_e4m3fn,
+        batch_size=batch_size,
+        q_len=q_len,
+        page_size=64,
+        max_seq_len=max_seq_len,
+    )
+    if batch_size >= 2:
+        _pad(case["seq_lens"], q_len)
+    selected = _force_cake(monkeypatch, case)
+    launches = _spy_cake_forward(monkeypatch)
+    results = _spy_stage_two(monkeypatch)
+    first = _decode(dict(case, out=_nan_out(case)))
+    looked_up = len(selected)
+    second = _decode(dict(case, out=_nan_out(case)))
+    third = _decode(dict(case, out=_nan_out(case)))
+    assert len(selected) == looked_up == 1
+    assert [_name(runner) for runner, _ in results] == ["cake"]
+    assert len(launches) == 3 and all(runner._plan is not None for runner in launches)
+    launch = launches[-1]._plan[0]
+    num_split = cake_module.plan_num_split(rows, max_seq_len, num_sms)
+    assert launch.scratch == (rows, num_split)
+    reduce_ctas = launch.args[5]
+    assert reduce_ctas == cake_module.plan_fp8_reduce_ctas(
+        rows, num_split, num_sms, arch
+    )
+    head_ctas = min(128, num_sms // rows)
+    if cake_module.fp8_head_reduce(rows, num_split, head_ctas, arch):
+        assert reduce_ctas == head_ctas
+    explicit = _explicit_cake(case, case["seq_lens"], case["block_tables"])
+    stateless = _stateless_cake(case)
+    torch.cuda.synchronize()
+    for label, output in (("second", second), ("third", third)):
+        assert torch.equal(output, first), label
+    assert torch.equal(first, explicit)
+    assert torch.equal(first, stateless)
+    _assert_live_and_padded(first, case, f"{geometry} q_len{q_len} memoized")

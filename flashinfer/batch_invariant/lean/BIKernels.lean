@@ -3,6 +3,7 @@
 import BIKernels.GEMM
 import BIKernels.GEMMConfig
 import BIKernels.Attention
+import BIKernels.AttentionRanges
 import BIKernels.Export
 import BIKernels.Cases
 import BIKernels.Canon
@@ -20,8 +21,16 @@ import BIKernels.SamplingCases
 import BIKernels.MoE
 import BIKernels.MoEFp8
 import BIKernels.MoECases
+import BIKernels.MoENvfp4
+import BIKernels.MoENvfp4Cases
+import BIKernels.MoEMxfp4
+import BIKernels.MoEMxfp4Cases
 import BIKernels.MegaMoE
 import BIKernels.MegaMoECases
+import BIKernels.MoEMxfp8
+import BIKernels.MoEMxfp8Cases
+import BIKernels.MoEMxfp4w8a
+import BIKernels.MoEMxfp4w8aCases
 import BIKernels.NVFP4MegaMoE
 import BIKernels.NVFP4MegaMoECases
 import BIKernels.MXFP4MegaMoE
