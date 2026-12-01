@@ -27,10 +27,18 @@ from flashinfer.fused_moe import (
 
 
 def measure(call):
+    # All ranks must execute each collective the same number of times.
+    device = torch.device("cuda", torch.cuda.current_device())
+    warming = torch.ones((), dtype=torch.int32, device=device)
     start = time.monotonic()
-    while time.monotonic() - start < 2:
-        call()
-        torch.cuda.synchronize()
+    while True:
+        for _ in range(8):
+            call()
+            torch.cuda.synchronize()
+        warming.fill_(int(time.monotonic() - start < 2))
+        dist.all_reduce(warming, op=dist.ReduceOp.MAX)
+        if not warming.item():
+            break
     dist.barrier()
     begin = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)
@@ -39,7 +47,10 @@ def measure(call):
         call()
     end.record()
     end.synchronize()
-    reps = max(3, math.ceil(100 / max(begin.elapsed_time(end) / 4, 0.001)))
+    local_reps = max(3, math.ceil(100 / max(begin.elapsed_time(end) / 4, 0.001)))
+    block_reps = torch.tensor(local_reps, dtype=torch.int64, device=device)
+    dist.all_reduce(block_reps, op=dist.ReduceOp.MAX)
+    reps = int(block_reps.item())
     events = [torch.cuda.Event(enable_timing=True) for _ in range(8)]
     for event in events[:-1]:
         event.record()
