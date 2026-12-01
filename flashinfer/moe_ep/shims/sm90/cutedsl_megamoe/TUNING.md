@@ -30,8 +30,9 @@ config per point is the drop's token-bucket heuristic table
 (`moe_hopper_fp8/heuristic_config.py`, geometry derived from the kernel
 team's 2026-08-19 four-rank H200 sweep at the same vendored kernel
 sources, plus the locally added per-bucket `token_back_mode` column from
-the 2026-08-23 epi-vs-reuse sweep, and the kernel team's 2026-09-18/19
-tail-split / group_hint / token-back retunes — see the knob list below).
+the 2026-08-23 epi-vs-reuse sweep, the kernel team's 2026-09-18/19
+tail-split / group_hint / token-back retunes, and the 2026-09-22 per_tensor
+2048-32768 switch back to reuse_dispatch_warps — see the knob list below).
 Raw rows: `benchmark_data/20260919/20260919_064746_mega_sm90_heuristic_both.csv`
 (local archive, not committed).
 
@@ -63,7 +64,7 @@ now selects (`epi` = `epi_warps`, `reuse` = `reuse_dispatch_warps`; blank
 group hint = one wave of clusters).  All other knobs are at their config
 defaults — notably `active_dispatch_warps=1` (see "The knob surface").
 
-**per_tensor** — peak 1004 TFLOPS/rank:
+**per_tensor** — peak 1084 TFLOPS/rank:
 
 | tok/rank | heuristic config                   | token back | group hint | tail split | compute µs | TFLOPS | e2e µs   | e2e TFLOPS |
 |---------:|------------------------------------|:----------:|-----------:|:----------:|-----------:|-------:|---------:|-----------:|
@@ -75,11 +76,25 @@ defaults — notably `active_dispatch_warps=1` (see "The knob surface").
 |      256 | swap-AB M256N32 CGA2x1             |    epi     |        264 |            |     1653.5 |  122.7 |   1754.0 |      115.7 |
 |      512 | swap-AB M256N64 CGA1x1             |    epi     |        264 |            |     1685.6 |  240.8 |   1815.0 |      223.6 |
 |     1024 | swap-AB ping-pong M128N64 CGA1x2   |    epi     |        264 |    yes     |     1744.2 |  465.4 |   1845.4 |      439.9 |
-|     2048 | swap-AB ping-pong M128N128 CGA1x2  |    epi     |        264 |    yes     |     2239.7 |  724.9 |   2355.4 |      689.3 |
-|     4096 | swap-AB ping-pong M128N128 CGA1x2  |    epi     |        264 |    yes     |     3679.3 |  882.5 |   3870.3 |      839.0 |
-|     8192 | swap-AB ping-pong M128N128 CGA1x2  |    epi     |        264 |    yes     |     6935.0 |  936.4 |   7201.6 |      901.7 |
-|    16384 | swap-AB ping-pong M128N128 CGA1x2  |    epi     |            |    yes     |    13148.5 |  987.8 |  13648.2 |      951.6 |
-|    32768 | swap-AB ping-pong M128N128 CGA1x2  |    epi     |            |    yes     |    25877.2 | 1003.8 |  26978.5 |      962.8 |
+|     2048 | swap-AB ping-pong M128N128 CGA1x2  |   reuse    |        264 |    yes     |     2114.5 |  764.7 |   2235.1 |      725.5 |
+|     4096 | swap-AB ping-pong M128N128 CGA1x2  |   reuse    |        264 |    yes     |     3379.6 |  953.2 |   3586.0 |      903.9 |
+|     8192 | swap-AB ping-pong M128N128 CGA1x2  |   reuse    |        264 |    yes     |     6167.0 | 1024.8 |   6770.9 |      974.4 |
+|    16384 | swap-AB ping-pong M128N128 CGA1x2  |   reuse    |            |    yes     |    12282.5 | 1073.0 |  12726.1 |     1025.9 |
+|    32768 | swap-AB ping-pong M128N128 CGA1x2  |   reuse    |            |    yes     |    23980.6 | 1084.4 |  25147.2 |     1033.7 |
+
+per_tensor 2048-32768 rows: token-back switched to `reuse_dispatch_warps`
+and re-measured 2026-09-22 on a 1830 MHz locked 4x H200 node (heuristic
+mode, `benchmark_data/20260922/20260922_032656_mega_sm90_heuristic_per_tensor.csv`,
+local archive); the rest of the table is the 2026-09-19 session, so those
+five rows are cross-session.  The same-node two-round interleaved A/B
+(2026-09-22, no other GPU tenants) gave reuse_dispatch_warps over the
+previous epi_warps rows +4.5 / +4.1 / +3.9 / +5.0 / +5.1% e2e and
++4.6 / +7.1 / +6.4 / +4.4 / +5.5% compute (2048 / 4096 / 8192 / 16384 /
+32768), both rounds agreeing; the 2026-09-19 session had scored the two
+placements a tie there.  These reuse rows apply to the tuned shape (384
+experts, top-6) only (`TUNED_SHAPE_OVERRIDES`): Qwen3.8 Flash Next (2560
+hidden, 512 experts, top-10) ran 30-50% slower with them at 2048 / 8192 on
+four and eight H100s (2026-11-28), so other shapes keep `epi_warps`.
 
 **blockwise** — peak 852 TFLOPS/rank:
 
@@ -98,6 +113,37 @@ defaults — notably `active_dispatch_warps=1` (see "The knob surface").
 |     8192 | non-swap M64N256 CGA2x1            |    epi     |        264 |    yes     |     8191.9 |  792.7 |   8839.1 |      734.7 |
 |    16384 | non-swap M64N256 CGA1x2            |   reuse    |            |            |    17097.8 |  759.6 |  18637.3 |      696.9 |
 |    32768 | non-swap M64N256 CGA2x1            |   reuse    |            |            |    30479.6 |  852.2 |  33407.6 |      777.5 |
+
+The blockwise table predates the 2026-10-27 kernel-repo sync, which moved
+the FC2-activation scales to 1x128 and the 32 / 256 / 4096 rows to swap-AB
+M256N8 CGA1x1 / swap-AB M256N32 CGA2x1 / non-swap M64N256 CGA2x1 with tail
+split (group hint 264 each); the next paragraph has the same-node deltas.
+
+**Before/after on one node (2026-10-27 session, unlocked 1980 MHz node)** —
+the kernel repo `main` sync (1x128 blockwise FC2-activation scales, so FC2
+promotes once per K tile; the three blockwise rows above) versus the
+pre-sync tree, with a merge-only tree (flashinfer `main` merged, no sync)
+as a third arm, ABC-CBA interleaved, 2 rounds, the pre-sync benchmark
+script for all three, mean of the max-rank time: blockwise geomean
+compute **+4.6%**, e2e **+4.4%** (merge-only -> sync: +4.4% / +4.3%);
+per_tensor +0.2% / +0.1%, every bucket within ±2.1% (pt32768 +2.1%
+compute, noisy; the pt16384 −1.1% compute is already there between the
+pre-sync and merge-only trees).
+Per bucket (compute / e2e): bw4096 **+27.7% / +26.9%**, all of it from the
+new row: in a 2x2 on the same node the old row (cooperative CGA1x1, one-wave
+group) runs 1.5% slower on the synced kernel than on the pre-sync one, and
+the new row 28.5% faster than the old one on the synced kernel; bw8192 **+8.4% / +6.9%**,
+bw256 **+6.8% / +6.2%** (new row replacing ping-pong M128N32), bw2048
++3.9% / +5.2%, bw1024 +3.3% / +3.2%, bw16384 +2.6% / +1.3%, bw32768
++11.3% / +8.7% with ±5% round to round (one GPU of this node idles at
+62 °C against ~30 °C and the long points drift), bw32 −0.5% / −0.5% (the
+ping-pong M128N16 row is illegal at 1x128; cooperative M256N8 ties it),
+the other blockwise buckets within ±0.5% compute.  All 26 points
+reference-checked `pass` in all three trees and both rounds.  This node
+is much slower than the table's on the long points (bw32768 39-44 ms
+against 30.5 ms), so the table stays until a re-sweep on a clock-locked
+node.  Raw rows:
+`benchmark_data/20261027/P1_*.csv` (local archive, not committed).
 
 **Before/after on one node (2026-09-19 session, unlocked 1980 MHz node)** —
 `group_hint` 264 on the 8-256 buckets (kernel team's retune; every bucket
@@ -197,17 +243,20 @@ now carries the SM100-style tuning stack (`flashinfer/moe_ep/shims/sm90/cutedsl_
 `flashinfer/moe_ep/shims/sm90/cutedsl_megamoe/autotune.py`, `flashinfer/moe_ep/shims/sm90/cutedsl_megamoe/knob_cache.py`): the config's `knobs=` field
 accepts a knob dict, `"auto"` (collective online autotune on first
 compute, winner persisted to the knob cache), or `None` (cache lookup,
-then the heuristic table).  The autotune candidate set is the heuristic
+then the heuristic table; a cached entry the current kernel rejects —
+e.g. a blockwise M128 / ping-pong winner recorded before the 1x128
+FC2-activation scales — is skipped with a warning).  The autotune candidate set is the heuristic
 winner plus every geometry that wins some bucket of the table (19 today
 — tile / cluster / ping-pong together with the row's `group_hint` and
 `tail_split_pairs`, derived programmatically) crossed with both validated
-token-back modes — 38 candidates.  From 1024 tokens per rank (one active
+token-back modes — 38 candidates per_tensor (blockwise: only the N256 / M256
+non-ping-pong geometries are legal with 1x128 h scales, see below).  From 1024 tokens per rank (one active
 dispatch warp, no `dedup_dispatch`), every `epi_warps` candidate also gets
 three dispatch-pull variants (rotation alone; three rows in flight in the
 4-slot buffer, without and with rotation; see `dispatch_pull_batch` below),
 ping-pong candidates the rotation only (batching never measured faster on
-them) — 81 candidates.  Blockwise also gets the swap-AB M256 N72/N80 cga(1,1,1)
-`epi_warps` tiles (40 candidates, 89 from 1024 tokens per rank).
+them).  Blockwise also gets the swap-AB M256 N72/N80 cga(1,1,1)
+`epi_warps` tiles.
 
 Online autotuning controls `compact_pull_buffer` through each tactic instead
 of preserving the caller's bool. Applying any knob dict, including `{}`,
@@ -218,7 +267,20 @@ overrides are described in the field entries below.
 - `fp8_scale_mode` — `"per_tensor"` (per-expert weight scalar + static
   activation calibration scalars, identical on all EP ranks by contract) or
   `"blockwise"` (DeepGEMM-style 128-block fp32 scales; requires
-  hidden/intermediate %128).
+  hidden/intermediate %128).  Blockwise quantizes the FC1 output (FC2's A
+  operand) with one fp32 scale per token row and 128 channels
+  (`Fp8Fc2ActivationScaleK`, 64 before the 2026-10-26 sync), so FC2
+  promotes once per K tile like FC1 instead of twice.  The FC1 epilogue
+  forms that block from the channels of one task tile (the two epilogue
+  warpgroups exchange their per-row amax through SMEM and named barrier
+  4), hence blockwise needs N=256 non-swap / M=256 swap-AB tiles and has
+  no ping-pong geometry; the config, `tuner.is_valid` and the kernels
+  reject the rest.  The Hopper MXFP4 / NVFP4 x FP8 backends
+  (`mxfp4_hybrid`) and the INT4 x FP8 backend share these code paths.
+  Their `fc2_act_scale_k` (unset) defaults per shape: 128 (the 1x128 block,
+  same tile rules) for 384 experts / top-6, 64 otherwise; the 1x64 block
+  also admits M=128 and ping-pong tactics (see "1x128 hybrid h scales" in
+  the Humming MXFP4 section).
 - `swap_ab` + `pingpong` + `mma_tiler_mnk` + `cluster_shape_mnk` — layout,
   scheduling, tile, and CGA shape.  Leave ALL four `None` to use the drop's
   token-bucket heuristic table (`moe_hopper_fp8/heuristic_config.py`, keyed
@@ -232,13 +294,14 @@ overrides are described in the field entries below.
   pair tasks, see `tail_split_pairs` / `group_hint` below);
   setting any one switches to
   manual mode with
-  drop-driver defaults for the rest (non-swap (64, 128, 128), swap-AB
-  (256, 32, 128), (128, 32, 128) with ping-pong; cluster (1, 1, 1)).
+  drop-driver defaults for the rest (non-swap (64, 128, 128) — (64, 256,
+  128) under blockwise — swap-AB (256, 32, 128), (128, 32, 128) with
+  ping-pong; cluster (1, 1, 1)).
   Kernel-legal geometry: non-swap M∈{64}, N∈{128,256}; swap-AB M∈{128,256},
   N∈{8,16,32,64,128}, blockwise also N∈{72,80} with M=256 (see below)
   (N=8 = wgmma m64n8k32, admitted 2026-09-10 and used by
   the per_tensor 32/64/128 rows; bit-exact for per_tensor
-  ping-pong / cooperative and blockwise ping-pong / cooperative
+  ping-pong / cooperative and blockwise cooperative
   since 2026-09-10 — the blockwise token-scale box (n×4 fp32 = n·16 B) used
   to ride B's cluster-M multicast, whose per-CTA sub-box is n/cluster_m·16 B
   = 64 B at n=8, below TMA's 128 B smem-destination alignment; the kernel now
@@ -249,18 +312,20 @@ overrides are described in the field entries below.
   N must be a multiple of 16 (`BLOCK_M % 16 == 0` static_assert); its
   `kMinCandidateBlockM = 8` only sizes pool padding.
   Ping-pong needs one physical warpgroup per task tile: N=128 non-swap,
-  M=128 swap-AB.
-- `load_balance_mode` — `"static"` (default, used by the correctness
-  tests) or `"atomic_counter"` (the drop's perf-sweep setting; used by the
-  benchmark for reference parity).
+  M=128 swap-AB (per_tensor only, see `fp8_scale_mode`).
+- `load_balance_mode` — `"static"` (default; also the benchmarks' and the
+  kernel repo runner's default) or `"atomic_counter"`.  The two modes can
+  rank tile geometries differently, so tune in `static`.
 - `token_back_mode` — `epi_warps`, `reuse_dispatch_warps`, or
   `standalone_warps` (four dedicated token-back warps).  Left unset it
   follows the per-token-bucket heuristic table (2026-08-23 four-rank H200
   sweep: epi_warps small/mid buckets, reuse_dispatch_warps at the
   GEMM-bound tail; the 2026-09-18 retune moved every per_tensor bucket
   and blockwise 1024-8192 back to epi_warps — with `group_hint` 264 the
-  epilogue-warp write-back wins or ties there — so reuse_dispatch_warps
-  remains only on blockwise >= 16384) and is a tuner candidate axis.  All six token_back x reduce combinations are
+  epilogue-warp write-back wins or ties there — leaving reuse_dispatch_warps
+  only on blockwise >= 16384; the 2026-09-22 two-round A/B on a 1830 MHz
+  locked node then put per_tensor 2048-32768 back on reuse_dispatch_warps,
+  +4-5% e2e over epi_warps on those five rows) and is a tuner candidate axis.  All six token_back x reduce combinations are
   kernel-supported; `epi_warps` / `reuse_dispatch_warps` /
   `standalone_warps` are all bit-validated by the `mega_sm90` multirank
   oracles.  `token_back_by_dispatch` remains as a legacy bool alias
@@ -324,6 +389,21 @@ overrides are described in the field entries below.
   one round).  Test
   `test_..._generate_c` (both layouts x both scale modes vs the multi-rank
   torch reference's `return_fc1_gateup`).
+- `deterministic` (default False) — launch-order-independent dispatch
+  slots: a route's pool slot is the rank of its `(token, topk)` among this
+  rank's routes to the expert (per-warp SMEM histograms ranked with
+  `match.any` + `popc`, cross-CTA bases from a per-CTA routing histogram
+  `cta_expert_hist` scanned between two software grid syncs) instead of
+  arrival-order atomics, so the expert-major pool row order — and
+  `fc1_c` under `generate_c` — is identical on every launch.  The output
+  is reproducible without it (each pool row's GEMMs do not depend on its
+  position) as long as the separate TopkReduce sums topk in fixed order;
+  `in_kernel_fc2_reduce` adds in arrival order and is rejected, and so are
+  the internode GIN path (its dispatch reserves slots per rail source) and
+  `dedup_dispatch` / `grouped_token_back` (their slots come from the
+  atomic path).
+  Test `test_..._multirank_deterministic` (relaunches compared bit for bit,
+  both layouts and scale modes); bench `--deterministic`.
 - `compact_pull_buffer` (default True) — size the dispatch pull buffer by
   the *active* dispatch warps (`active_dispatch_warps` x
   `max(hidden_bytes, tb_chunk_bytes)` = 7 KiB at hidden=7168) instead of
@@ -578,6 +658,369 @@ shape, the data recipe, the routing, AND the timed region before comparing
 tail and the host-launch gap inside its CUDA-event window, while the
 drop's `*_mega_us` columns are profiler-extracted kernel time only.
 
+## Internode NCCL GIN, two nodes x eight H100 (EP16, 2026-10-29)
+
+Two DGX H100 nodes (NDR 400 Gb/s, one rail NIC per GPU; driver 535
+with the CUDA 13.4 forward-compat user-mode driver), EP=16 with eight
+ranks per node, the P03 geometry above, FP8 blockwise,
+`benchmarks/bench_moe_ep_sm90_mega_internode.py`, max-rank median µs of
+20 timed iterations, one allocation.  Baselines are DeepEP V2 / NCCL-EP LL
+/ NCCL-EP HT dispatch and combine around an FP8-input grouped GEMM — the
+TRT-LLM block-scale runner (`cutlass`) or this tree's standalone FC12
+kernels (`fc12`, same heuristic table, re-measured with the EP16 rows at
+256-4096) — with their handoff stage included.
+
+| tokens/rank | mega before | mega now | DeepEP cutlass / fc12 | LL cutlass / fc12 | HT cutlass / fc12 | now / best |
+|---|---|---|---|---|---|---|
+| 8    | 698  | 664  | 830 / 834   | 777 / 793   | 942 / 1049  | 0.85 |
+| 64   | 776  | 741  | 993 / 884   | 878 / 829   | 1135 / 1147 | 0.89 |
+| 256  | 1623 | 845  | 1164 / 1079 | 1094 / 1083 | 1264 / 1285 | 0.78 |
+| 1024 | 2116 | 1903 | 2273 / 2138 | 2735 / 2605 | 2602 / 2458 | 0.89 |
+| 4096 | 5925 | 5518 | 7229 / 6814 | 9667 / 9299 | 7932 / 7505 | 0.81 |
+
+(mega before / now: two interleaved rounds each; the 8 / 64 fc12 baselines
+use rows the EP16 change does not touch.)
+
+* **EP16 rows** (`heuristic_config.EP16_OVERRIDES`).  Sixteen ranks ran on
+  the four-rank table, but an expert sees four times the rows of the same
+  four-rank bucket.  At 256 tokens (64 rows per expert) the swap-AB M256N32
+  row splits every expert into two to three token tiles and reads its
+  weights once per tile: GEMM phase ~1350 µs against 614 µs of CUTLASS
+  compute.  Two interleaved sweeps per bucket: bw256 non-swap M64N256
+  CGA2x2 859 µs (the four-rank 1024 row, which holds the same 64 rows per
+  expert), CGA2x1 871-891 (tail split 866, one-wave group 885), CGA1x1
+  1113, against the swap row's 1569-1605; bw128 the same M64N256 CGA2x2
+  782 / 791 against swap M256N16 1487 / 1513 (M256N32 994-997); bw512 /
+  1024 / 2048 / 4096 the EP8 row (CGA2x1 + tail split + one-wave group)
+  1166-1188 / 1909 / 3178-3189 / 5543-5680 against the four-rank rows'
+  1655-1664 (CGA1x1) / 2028-2125 (CGA2x2) / 3425-3440 (CGA2x2) /
+  5800-5864 (group_hint 264), i.e. -29 / -6 / -7 / -3..-4%.  bw8 (M256N8
+  680-690 vs N16 684-697) and bw64 (non-swap 762 vs swap 744) stay on the
+  four-rank rows.
+* **Node reduce in the epilogue branch.**  The rail-peer node reduce ran in
+  `kernel_tail`, which every warp executes after the role branches merge,
+  so ptxas compiled it under the folded dispatch group's 48-register
+  budget and the four-column unroll (24 16-byte loads per lane) spilled:
+  ~50 µs per token row, 55 / 107 / 229 µs at 256 / 1024 / 4096 tokens with
+  at most four rows per warp.  The epilogue warps now run their share of
+  the tail (the same kernel-tail barrier arrivals plus the reduce) at the
+  end of their own branch (`token_comm_hook_epilogue_tail` ->
+  `TokenInPullTokenBackPush.kernel_tail_reduce_warps`) and `kernel_tail`
+  skips them: reduce 17 / 27 / 91 µs; e2e with the old rows (two
+  interleaved rounds) 8 -6.3%, 64 -7.3%, 256 -2.4%, 1024 -3.5%,
+  4096 -2.4%.
+* **Tried and dropped: chunked return.**  Reduce warps counting finished
+  token chunks and CTA 0 posting one return put per chunk as soon as the
+  grid had reduced it (adaptive, >= 256 rows per chunk), to overlap the
+  reduce with the return RDMA.  A GIN put costs ~10 µs to post from one
+  thread, so 4 / 8 fixed chunks lost 31 / 78 µs at 8 tokens; the
+  counter-gated single put (no grid sync before the put) gained 1.4-2.1%
+  at 8 / 64 and the chunks ~1% at 1024 / 4096 — under the bar for the
+  extra synchronisation.
+
+Where the time goes now (`--stamps`, slowest rank, µs): kernel 873 / 1875 /
+5395 at 256 / 1024 / 4096 tokens = node barrier before the GEMM 90 / 67 /
+85, GEMM done 746 / 1505 / 4045 (fastest rank 687 / 1312 / 3896), node
+reduce 17 / 27 / 91, return put 96 / 329 / 1231 (line rate, ~45 GB/s).
+
+### Early return (2026-11-02, 2 x 8 H100)
+
+The proxied origins' FC2 was the last segment of the schedule, so the
+return put was a pure tail (17% of the kernel at 1024 tokens, 23% at 4096).
+From 1024 tokens per rank the non-swap epi_warps layout now returns the
+node partials while the GEMM still runs:
+
+* the segment-major schedule defers the node-local blocks' FC2 to a third
+  segment (`defer_local_fc2`: local FC1, remote FC1 + FC2, local FC2);
+  those tiles carry signal level 1 (work-tile bits 18-19,
+  `custom_ext.py` `segment_level`);
+* every epilogue warp counts itself in `gin_seg1_done` (after a
+  system-scope fence) before its first deferred tile; CTA 0's dispatch warp
+  waits for the whole rank and bumps every node rank's monotonic
+  `gin_seg1_flag`; at `ranks_per_node * (epoch + 1)` every landing row of
+  this rank is final;
+* the dispatch warps of CTAs 1.. reduce the proxied tokens chunk by chunk
+  (one hit-mask read per token, 512-byte row segments through a 4-stage
+  bulk-copy ring in SMEM, the same FP32 sums as before) and count each
+  chunk; CTA 0 posts one return put per chunk (8 chunks of >= 128 rows,
+  the last put carrying the remaining RET increments);
+* `kernel_tail` keeps B1 / B2 and only waits for the RET signal.
+
+NEW vs the previous commit on the same nodes (two interleaved rounds,
+max-rank median µs): 1024 1992 -> 1879 (-5.7%), 2048 3349 -> 3095 (-7.6%),
+4096 5832 -> 5236 (-10.2%); 8-512 tokens unchanged (+-1%, early return
+off).  Below 1024 the return is too short to pay for the deferred FC2's
+lost L2 reuse of the FC1 output (it measured +1.6 / +3.2 / +2.5% at 128 /
+256 / 512).  At 4096 (IKET + stamps) the node's remote-origin FC2 ends at
+~3.5 ms, bounded by the pull (one dispatch warp per CTA, ~115 GB/s, done at
+~1.6 ms) that seg 1 waits for; the reduce of 8 chunks takes ~600 µs (the
+first version, one topk-index load per 512-byte unit, took ~950 µs), but
+the put now overlaps the GEMM and runs at ~36 GB/s instead of the ~47 GB/s
+it reaches alone, so the kernel still ends ~1.6 ms after seg 1.
+
+### Two return phases (2026-11-03, 2 x 8 H100)
+
+From 2048 tokens per rank the early return runs in two phases
+(`ret_phases`): every remote origin's even tokens are computed, reduced and
+returned while its odd tokens are still computed.
+
+* proxy prep: odd tokens reserve in their own `expert_send_count` set and
+  fill each (expert, source) slot list from its end, so the even tokens
+  stay a dense prefix; the published count is `total | even << 32`;
+* the pull runs three passes (node-local rows, remote rows up to the first
+  cluster block past the even rows, the rest); the scheduler splits the
+  remote blocks at the same boundary (`_segment_blocks`): segment 1 holds
+  the even rows (and the straddling block), segment 2 the rest, and the
+  deferred local segment becomes segment 3 (signal levels 0 / 1 / 2);
+* `gin_seg1_done` keeps one 16-bit count per phase (a warp that skips a
+  level counts in every phase it passed; a single counter let phase 0 fire
+  while slower warps still stored phase-0 rows); per phase CTA 0 bumps the
+  flag to `ranks_per_node * (2 * epoch + p + 1)`, CTAs 1.. reduce the
+  phase's tokens and CTA 0 posts its 4 chunks;
+* return rows are phase-major (token t in row `(t % 2) * ceil(T / 2) +
+  t // 2`), which `InternodeTopkReduce` reads back;
+* only the first two thirds of the experts run their local FC1 ahead of the
+  remote blocks (`seg0_fc1_experts`; enough to cover the remote rows'
+  arrival); the rest joins the deferred segment, so both returns start
+  earlier.
+
+Two interleaved rounds on the same two nodes (max-rank median µs; the
+rounds agree within 0.3%):
+
+| config                     | 1024         | 2048         | 4096         |
+|----------------------------|--------------|--------------|--------------|
+| one phase (previous)       | 1880         | 3077         | 5185         |
+| two phases                 | 1930 (+2.7%) | 3011 (-2.2%) | 4987 (-3.8%) |
+| local FC1 split 2/3        | 1891 (+0.6%) | 3027 (-1.6%) | 5095 (-1.7%) |
+| two phases + split 2/3     | 1956 (+4.0%) | 2930 (-4.8%) | 4828 (-6.9%) |
+| two phases + split 1/2     | 1949 (+3.6%) | 2963 (-3.7%) | 4960 (-4.3%) |
+
+Adopted: two phases + the 2/3 split from 2048 tokens; 1024 keeps one phase
+(an expert's ~128 remote rows fill about one 128-row cluster block there,
+so segment 2 is nearly empty and the split only adds cost).  IKET at 4096
+(rank 0, one phase -> two phases): the wait after the GEMM drops from
+~1050 µs to ~430 µs, but each expert's remote blocks are now split over two
+segments and its weights are read twice: FC1 tasks +7%, FC2 tasks +17%
+(16.6 -> 19.4 µs), FC2's `fc1_done` spin x2.3, and the GEMM ends ~415 µs
+later (4054 -> 4469 µs).  From the first return put (~2.9 ms) the NIC is
+busy to the end at ~30 GB/s, so more phases would buy little: the tail is
+bound by the return put's throughput under GEMM load.
+
+Final, NEW vs the previous commit on the same nodes (two interleaved rounds,
+max-rank median µs): 8-512 tokens within +-1% (8 689/688, 64 760/762, 128
+801/803, 256 881/873, 512 1204/1203), 1024 1872/1889 (-0.9%, one phase),
+2048 2930/3093 (-5.3%), 4096 4820/5210 (-7.5%).  `--stamps` at 4096 (rank
+0, µs): even phase final 2621, odd 3688, GEMM done 4520, RET landed 4717,
+tail done 4723 -- ~200 µs after the GEMM instead of ~1 ms.
+
+Against the split baselines on the same nodes (DeepEP / NCCL-EP LL / HT
+dispatch + combine around the fc12 or cutlass grouped GEMM, all FP8 input,
+`--check` passing), best baseline / mega: 8 LL+cutlass 745 / 689 (1.08x),
+64 LL+cutlass 889 / 760 (1.17x), 256 DeepEP+cutlass 1103 / 881 (1.25x),
+512 DeepEP+fc12 1459 / 1204 (1.21x), 1024 DeepEP+fc12 2155 / 1872 (1.15x),
+2048 DeepEP+fc12 3816 / 2930 (1.30x), 4096 DeepEP+fc12 7009 / 4820 (1.45x).
+
+### 8-32768 sweep and the single-node check (2026-11-03, 2 x 8 H100)
+
+Every power of two from 8 to 32768 tokens per rank, internode EP16 against
+the six split baselines, and one node of eight H100 (no GIN) before
+(a192faac9, the parent of the first GIN commit) and after the GIN work,
+with the same bench and nodes.  CSVs and an HTML report:
+`benchmark_data/20261103_ep16_internode_vs_baselines/` (local).
+
+* Single node: per_tensor is faster or equal in every bucket (-0.4% to
+  -33%).  Blockwise lost only 256: +39%, from the 1x128-scale kernel sync
+  (1d22e7465), which made the M128N32 ping-pong row illegal and moved 256 to
+  the swap-AB M256N32 row; 128 / 512 were slow on their rows as well.  The
+  EP8 1024 row (non-swap M64N256, cga 2x1, tail split) wins all three (two
+  rounds on each of two nodes): 128 -23%, 256 -31%, 512 -28%, so
+  `EP8_OVERRIDES` takes it there.  With it blockwise is faster or equal
+  everywhere (-1% to -30%; 16384 +0.4%, within the runs' spread).
+* Blockwise 16384 on one node of eight ran 21.4-21.5 ms on the four-rank
+  row (cga 1x2, reuse_dispatch_warps), between 8.4 ms at 8192 and 32.7 ms
+  at 32768.  Two rounds on each of two nodes: the EP8 row (cga 2x1, tail
+  split, epi_warps) 16.2-16.4 ms (-24%), cga 2x1 with reuse 16.6-16.7, with
+  reuse and tail split 16.4-16.5, the four-rank 8192 row (plus group_hint
+  264) 16.1-16.3; `EP8_OVERRIDES` takes the EP8 row.  32768 keeps its row
+  (tail split / epi_warps within 1%).  Four ranks on H100 show the same gap
+  (22.0 -> 16.2-16.3 ms with the EP8 row, -26%), but the four-rank table
+  was tuned on H200; re-measure there before moving it.
+* EP16 rows: 32 takes the 16-token row (swap-AB M256N16 cga 1x1; the M256N8
+  row ran 910 us between 715 and 761 at 16 / 64): -19.5%; 8192 / 16384 take
+  the 512-4096 row: -4.2% / -39.8% (16384's row returned tokens with
+  reuse_dispatch_warps, so the early return was off and the whole return
+  stayed in the tail).
+* 32768 tokens per rank does not fit an 80 GB H100 at sixteen ranks: the
+  mega kernel sizes its receive pool for the worst case (every token of the
+  world on one rank, 73.7 GiB), and the baselines run out too (NCCL-EP HT +
+  CUTLASS already at 16384).
+
+Final internode EP16 (max-rank median µs, mega mean of two runs; best
+baseline / mega): 8 688 (1.08x LL+cutlass), 16 714 (1.14x), 32 740 (1.23x
+DeepEP+cutlass), 64 767 (1.17x), 128 799 (1.20x), 256 872 (1.21x), 512 1214
+(1.19x DeepEP+fc12), 1024 1875 (1.16x), 2048 2934 (1.30x), 4096 4812
+(1.46x), 8192 8488 (1.61x), 16384 16498 (1.78x DeepEP+cutlass).
+
+Internode levers left:
+
+1. **Return put under GEMM load** — the put overlaps the GEMM but runs at
+   ~22-30 GB/s there (one phase: ~13 MB of 58 MB leave before the GEMM
+   ends at 4096 tokens; the NIC's reads of GPU memory compete with the
+   GEMM's HBM traffic, which re-reads each expert's weights per token
+   block); alone it reaches ~47 GB/s.
+2. **Weight reuse across the remote segments** — two return phases read
+   each expert's remote-block weights twice (see above); an order that
+   keeps the weights of the experts at the segment boundary in L2, or a
+   token-fast order inside the remote segments, would recover part of it.
+3. **Rank skew before B1** — the slowest local rank finishes the GEMM
+   150-190 µs after the fastest at 1024 / 4096: with 24 experts of 256 ± 16
+   rows (1024 tokens) the per-rank 64-row tile count already spreads ~7%
+   max/mean, before any clock difference between GPUs.
+4. **Pull bandwidth** — one active dispatch warp per CTA pulls ~100-115
+   GB/s.  At 1024 tokens IKET shows the TMA-A warps waiting ~100 µs per CTA
+   for node-local rows in the first ~200 µs, and with the early return the
+   pull end bounds how early the remote-origin FC2 can finish.
+5. **group_hint at 1024 / 4096** — re-swept on 2 x 8 H100 (None = one wave,
+   132, 198, 264, two rounds): the one-wave group of the EP8 row stays best
+   (1985-1991 / 5830-5836 µs against 1996-2121 / 5868-6170).
+
+### Cross-node token dedup (2026-11-13, 2 x 8 H100)
+
+`gin_node_dedup` / `FLASHINFER_MOE_EP_GIN_NODE_DEDUP` (`off` / `on` /
+`auto`).  Before, an origin put its whole token prefix (META, weights, SF,
+rows) to every remote node's rail peer, zero-copy from the input buffers,
+and the combine returned all of those rows.  With dedup the origin sends a
+remote node only the tokens that route there:
+
+* before D2, warp 0 of every CTA counts per remote slot the tokens of its
+  block that hit the slot's node (`gin_dd_count[slot, cta]`);
+* after D2 every CTA prefix-sums the counts, decides per slot (`on`: always;
+  `auto`: when `hits * 8 <= valid * 7`), writes topk / weights / SF of its
+  hitting tokens to per-slot send planes at the compacted index (token
+  order), records the index in `gin_dd_row[slot, t]` and pads the META rows
+  past the hit count with -1; CTA 0 stores `gin_dd_mode[slot]` (hit count,
+  or -1 for the full prefix);
+* the D3 puts read the send planes for compacted slots; the rows are bulk
+  copied through the pull buffer after D4 and their put is posted after a
+  grid sync at the end of dispatch;
+* the rail peer is unchanged: it treats the compacted index as the token,
+  so proxy prep, the pull, FC2 rows, the node reduce and the return all
+  shrink to the hitting tokens; `InternodeTopkReduce` maps a token to its
+  return row through `gin_dd_row` when `gin_dd_mode >= 0`.
+
+EP16 FP8 blockwise, two interleaved rounds, max-rank median µs, change
+against `off` (node-limited = `--route-nodes 1`, each token's top-6 on one
+node; uniform routing hits the other node with ~98% of the tokens):
+
+| tokens | uniform auto | uniform on | node-lim. auto (no gate) | node-lim. on |
+|--------|--------------|------------|--------------------------|--------------|
+| 8-64   | +0..+2%      | +2.4..+4%  | +0.6..+3.0%              | +2.2..+2.8%  |
+| 128    | +0.2%        | +2.4%      | 0.0%                     | -0.3%        |
+| 256    | -0.1%        | +1.9%      | -2.5%                    | -3.4%        |
+| 512    | +1.3%        | +1.9%      | -5.4%                    | -5.3%        |
+| 1024   | +0.1%        | +1.1%      | -9.4%                    | -9.1%        |
+| 2048   | +0.4%        | +0.1%      | -4.7%                    | -4.8%        |
+| 4096   | +0.1%        | +1.6%      | -2.0%                    | -2.0%        |
+| 8192   | +0.2%        | 0.0%       | -0.9%                    | -2.5%        |
+| 16384  | +0.4%        | +0.4%      | -1.3%                    | -1.2%        |
+
+Below 256 tokens the launch is latency bound: the count pass, the extra
+grid sync and the per-row copies cost more than the saved bytes, so `auto`
+is built in only from 256 tokens per rank (`off` below; default `auto`).
+Final build, auto / off: uniform within run-to-run noise (-1.5..+1.4%);
+node-limited 256 855 / 879 (-2.8%), 512 1140 / 1212 (-5.9%), 1024 1709 /
+1877 (-8.9%), 2048 2791 / 2929 (-4.7%), 4096 4688 / 4775 (-1.8%), 8192 /
+16384 -0.8 / -0.7%.  The split baselines re-run with the same routing gain
+too (DeepEP and NCCL-EP HT send each token once per node): best baseline /
+mega auto 1.14x (8) .. 1.26x (256), 1.19x (1024), 1.35x (4096), 1.55x
+(16384).  Tests: the 8 `node_dedup` cases (forced compaction under uniform
+and node-limited routing, early return with one and two phases, `auto`,
+`off`) match the I11 sum tree bitwise; data in
+`benchmark_data/20261103_ep16_internode_vs_baselines/node_dedup_ab.csv`
+(local).
+
+### Top-k dedup at large tokens (2026-11-03, one node of H100)
+
+`dedup_dispatch` and `grouped_token_back` came back with the kernel-repo sync
+(1d22e7465); the internode (GIN) path rejects both.  Drop-parity bench
+(`benchmarks/moe_ep/backends/mega/kernel/sm90/bench_moe_ep_sm90_mega.py`,
+block-permutation routing, heuristic rows), 2048 / 4096 / 8192 / 16384 /
+32768 tokens per rank, compute (kernel + TopkReduce) max-rank median against
+the same round's heuristic run:
+
+* `dedup_dispatch` (two rounds, the second reversed): blockwise EP4 +1.2 /
+  -1.9 / -3.0 / +0.7 / +0.2%, EP8 -1.8 / -1.2 / -1.1 / -0.3 / +0.1%;
+  per_tensor EP4 +0.4 / -0.2 / -0.2 / +1.3 / +2.0%, EP8 -0.7 / +1.0 / +0.6 /
+  +1.5 / +1.8%.  It drops 45% / 26% of the remote rows at EP4 / EP8 (13.8%
+  at EP16), but the pull overlaps the GEMM.
+* `grouped_token_back` (one round): blockwise +17 to +27%, per_tensor +33 to
+  +55% (with `dedup_dispatch` the same plus ~1%).  It needs
+  reuse_dispatch_warps (+5 to +8% alone at blockwise 2048-8192), and under
+  the fold layout a single dispatch warp per CTA runs every group's FP32
+  pre-reduce.  With four active dispatch warps (fold off) it is within
+  +-1% of that layout up to 16384 and -3 / -5% at 32768 (EP4 / EP8), but the
+  no-fold layout itself costs +43 to +58% blockwise and 15-19x per_tensor
+  (swap-AB ping-pong; see the 2-WG pathology below).
+* EP16: the rail-proxy design already crosses RDMA once per token and
+  remote node (PAY) and returns one node partial per token (RET).  Rank
+  dedup would only shrink the NVLink pull, which ends at ~1.65 ms of the
+  4.72 ms kernel at 4096 tokens; not pursued.
+
+### Kernel-repo Hopper forward port (2026-11-29, H100 + H200, one node)
+
+Forward-only port of the kernel repo's Hopper changes (workload launch
+policy, rank dedup, canonical FC1 weight layout, dispatch pull pipeline,
+whole-warpgroup register policy).  Shapes: DeepSeek-V4 Pro (H7168 / I3072,
+384 experts, top-6) and Qwen3.8 Flash Next (H2560 / I640, 512 experts,
+top-10), EP4 / EP8, 64 / 512 / 2048 / 8192 tokens per rank; flashinfer
+drop-parity bench (compute max-rank µs) plus the kernel repo's
+`mega_runner.py`.
+
+* **Launch policy.**  With full shape / EP context FP8 and BF16 now select
+  through `hopper/workload.py` (rows per expert mu, hidden, intermediate,
+  experts per rank, EP); the token tables stay for internode, 1x64 FC2
+  activation scales and partial context.  Four inference rules added on top
+  (both repos): per_tensor h >= 2048, mu >= 128 -> swap M128N128 ping-pong
+  tail-split cga 1x2 (reuse_dispatch_warps at h >= 4096): dsv4 -15..-19%,
+  flash -7%; per_tensor h >= 4096, mu <= 8 -> swap M128N8 cga 1x2 (1-5%);
+  per_tensor h < 4096, 32 <= mu < 128 -> swap M256N64 (2-5%); blockwise
+  h < 4096, 32 <= mu < 128 -> native M64N256 without cluster (3-14%).
+  BF16 uses the kernel repo's workload policy unchanged (dsv4 EP8 64 / 512
+  -24%, flash EP8 64 / 512 -6..-11%).  Two EP4 512-token exceptions (one
+  swap M128N64 FC1 group for flash and dsv4) were dropped: they only won
+  under the benches' former `load_balance_mode=atomic_counter` default.
+  With the provider's `static` mode (H200, compute max-rank µs) the policy
+  launch is faster: flash native M64N256 group 264 438-442 vs 474-481, dsv4
+  group 264 3207-3209 vs 3356-3361; the kernel repo's runner agrees
+  (387 vs 423, 3150 vs 3303).  The SM90 benches now default to `static`.
+* **One dispatch dedup.**  The carrier-table `dedup_dispatch` is removed;
+  `dedup_dispatch=True` is now an alias of the provider's
+  `rank_dedup="dispatch"` for FP8, MXFP4 and NVFP4 (which therefore need
+  E4M3, a BF16 combine, no grouped token-back and the separate top-k
+  reduce).  Before the switch (H100, table geometry, ratio to off): the
+  carrier table stayed within +-3%; `rank_dedup="dispatch"` +1..+17% at
+  <= 512 tokens, flash 8192 -13..-17% (EP4); `rank_dedup="both"` up to +34%
+  at <= 512, flash EP4 blockwise 8192 -21%, dsv4 slower everywhere.  FP4
+  (H200): the default rows that enabled the carrier table (DeepSeek-V4 Pro
+  EP4 64, EP8 512) run as fast or 1.6% faster with dedup off, and provider
+  dedup on every row costs up to +17% at small flash token counts, so the
+  FP4 defaults now leave dedup off.  `grouped_token_back` stays: it also
+  hosts the quantized (fp8 e8m0) combine encoder.
+* **Unfolded register placement.**  The whole-warpgroup policy raised the
+  epilogue budget from a block shared by every role; ptxas sizes the code
+  after that merge for the smallest setmaxnreg (48), so the epilogue body
+  spilled (287 STL/LDL, MXFP4 / NVFP4 flash 4-7x slower).  The epilogue
+  raise now sits inside the epilogue branch (as on the fold path).  With
+  the old non-uniform immediates ptxas had dropped every setmaxnreg (all
+  warps at the launch 128), which is why pre-port FP4 did not spill; the
+  "old-layout 2-WG pathology" below is likely the same mechanism and is
+  worth re-measuring.  Kernel repo, `--no_fold_producer_warps`: flash
+  per_tensor 64 810 -> 212 µs, dsv4 blockwise 512 2123 -> 1683 µs.
+* **Lean store server.**  A swap-AB token tile N <= 64 keeps the FC1 store
+  offload with the whole producer group at 104 registers and 176 for math
+  (no spills); FP4 on H200 0.5-2% faster than inline stores and within
+  +-1% of the pre-port kernel.
+
 ## Next levers
 
 1. **Fused staging kernel** — port the SM100 tree's single-launch
@@ -783,6 +1226,19 @@ and node, so a ballpark only), BF16 compute is 1.75-2.0x the FP8 time on
 every bucket: twice the operand bytes and half the WGMMA rate on the
 GEMM-bound tail, twice the dispatch bytes on the latency-bound head.
 
+**2026-10-27 kernel-repo sync (same node as the FP8 2026-10-27 paragraph)** —
+the BF16 table rows did not change; the sync adds the deterministic option
+(off) and the training hooks, including the kernel-tail
+`expert_token_sizes_snapshot` copy that every launch runs (one CTA-wide
+barrier plus CTA 0 copying the per-expert counts).  Merge-only tree versus
+the synced tree, AB-BA, 2 rounds, 8-1024: geomean compute −0.1%, e2e −0.2%,
+every bucket within ±0.5%.  A first session read −0.3% compute / −1% e2e
+there but did not reproduce, and a tree without the snapshot copy measures
+the same as the synced one (−0.2%), so the hooks cost nothing measurable.
+2048-16384 within ±1.2%; 32768 unusable on that node (compute 90-98 ms with
+14% spread).  Raw rows: `benchmark_data/20261027/{B1,B2,A2}_*.csv` (local
+archive, not committed).
+
 ## Humming MXFP4 development and tuning
 
 The `sm90_fp8_mxfp4_bf16_pull_cutedsl` backend combines FP8 E4M3
@@ -962,6 +1418,31 @@ cached or default tactic: an explicit compact buffer or dispatch-side
 `token_back_mode` drops the tactic's batch to 1 (a dispatch-side mode also its
 rotation), and an explicit batch above 1 drops the tactic's compact buffer.
 
+`fc2_row_store` is a tactic field as well, on when omitted;
+`fc2_row_store: false` keeps the per-token-group stores. It returns the FC2
+output as 128-byte chunks of one combine row, staged through the math
+warpgroup's FC1 store buffer, and writes the same bytes as the per-token-group
+stores. The kernel builds it only on the layouts `fc2_row_store_blocker`
+admits (epilogue token-back, BF16 combine, no in-kernel top-k reduction,
+complete channel clusters as for the paired stores above), with the option
+values it was verified with:
+
+- M256 N64 K128 tile with the FC1 store offload: one CTA per cluster, 2
+  dispatch warps without `dedup_dispatch` or 4 dispatch warps with it;
+- M256 N32 K128 tile with the FC1 store offload: one CTA per cluster, 2 or 4
+  dispatch warps, no `dedup_dispatch`;
+- M256 N80 K256 tile: two CTAs per cluster, folded producer warps (one
+  dispatch warp, no FC1 store offload), no `dedup_dispatch`; NVFP4 only with
+  `nvfp4_fc1_k256_overlap` off and without the scale ring.
+
+On any other layout or option value the kernel is unchanged. The effective
+tactic reports the field as requested, not whether the kernel built the row
+store: its normalized form carries `fc2_row_store: false` only after an
+explicit opt-out, so applying or caching an effective tactic never changes the
+request. No default table or tuning candidate names the field, so their
+identities and the cache provenance are unchanged; cached tactics and the
+per-bucket defaults below were measured with the per-token-group stores.
+
 Untuned launches use per-bucket defaults measured on H200 with
 block-permutation routing in October 2026
 (`flashinfer/moe_ep/shims/sm90/cutedsl_megamoe/mxfp4_optimization.py::_FUSED_DEFAULTS`). They cover the FP8
@@ -1117,6 +1598,147 @@ complete requested tactic.
 | 8192 | 256,64,256 | 1,2,1 | 528 | 1 | True | True | tile |
 | 16384 | 256,64,256 | 1,2,1 | 528 | 1 | True | True | tile |
 | 32768 | 256,64,256 | 1,2,1 | 512 | 1 | True | False | tile |
+
+### 1x128 hybrid h scales (`fc2_act_scale_k=128`, 2026-10-27)
+
+The MXFP4 / NVFP4 x FP8 path quantizes the FC1 output (h, FC2's A operand)
+with one FP32 scale per routed row and block of channels. With
+`fc2_act_scale_k` unset, the backend and shim configs pick it per shape
+(`default_fp4_fc2_act_scale_k`): 128, one scale per 128 channels as FP8
+blockwise does, for 384 experts / top-6 (tuned there, 2026-11-28), and the
+original 64-channel block elsewhere (Qwen3.8 Flash Next measured 1-4% slower
+with 128). INT4 follows the same rule since 2026-12-01. With 128, the two FC1
+epilogue warpgroups fold each other's amax, and FC2 sums both K64 halves of
+each K128 in one WGMMA accumulator and promotes once instead of twice. Where
+registers allow (folded producer warps, or N16 tiles), the second half's FP4
+conversion overlaps the first half's WGMMA; the unfolded layout runs at 128
+registers, where that overlap spilled from N32 up (ptxas `-v`: 28 B at K128,
+52 B at K256), so it waits for the first half instead. A block is
+the output of one M=256 task tile, so it needs swap-AB M=256 without
+ping-pong; every current MXFP4 and NVFP4 default tactic qualifies. Autotune
+(`knobs="auto"`) and the heuristic fallback consider only those tactics, and
+1x128 winners are cached under their own tuning identity (1x64 entries keep
+theirs). Manual geometry without a tile defaults to M=256 for 1x128.
+
+The block size changes numerics. On synthetic data (the
+benchmark's BF16 randn/sqrt(K) weights quantized to MXFP4, per-token FP8
+input, clamp 10, H2048/I1024, 512 tokens) the FC2 output error against an
+unquantized h grows from 2.09% to 2.26% relative L2 (+8%); with 1% of the h
+channels scaled 20x, from 1.09% to 1.26% (+15%). At the A/B shape below, the
+128 and 64 outputs differ by 2.11-2.14% relative L2 for every bucket, rank
+and format. Model-level accuracy has not been measured.
+
+Same-node A/B on four H200 GPUs at 1980 MHz, EP4, H7168/I3072/E384, top-k 6,
+clamp 10, block-permutation routing and dense inputs. Both arms use the
+bucket's default tactic and differ only in `fc2_act_scale_k`; the benchmark
+checked the compiled kernel's h block for each arm. Compute is MegaMoE plus
+top-k reduction: 10 warmups, 50 iterations, 5-second cooldown, maximum of
+the four rank medians, four rounds in alternating order. Latency is the
+median over rounds; the change is the median of the per-round 128/64 ratios,
+with their range:
+
+| Tokens/rank | MX tile M,N,K | MXFP4 64 (µs) | MXFP4 128 (µs) | Change [range] | NVFP4 64 (µs) | NVFP4 128 (µs) | Change [range] |
+|---:|:---|---:|---:|:---|---:|---:|:---|
+| 32 | 256,16,256 | 795.1 | 789.7 | -0.7% [-0.8, -0.5] | 825.3 | 822.8 | -0.3% [-0.4, -0.0] |
+| 256 | 256,32,128 | 1002.1 | 995.8 | -0.6% [-0.9, -0.5] | 1029.5 | 1023.1 | -0.6% [-0.7, -0.5] |
+| 512 | 256,64,256 | 1271.6 | 1207.3 | -5.2% [-6.7, -3.7] | 1281.2 | 1240.3 | -3.8% [-8.0, -1.3] |
+| 1024 | 256,64,256 | 1686.1 | 1597.4 | -5.1% [-6.1, -4.3] | 1625.2 | 1571.8 | -3.2% [-3.4, -2.5] |
+| 2048 | 256,64,256 | 2948.8 | 2863.1 | -3.0% [-4.6, -1.0] | 2832.4 | 2705.6 | -4.4% [-5.0, -3.6] |
+| 4096 | 256,64,256 | 5419.1 | 5188.2 | -4.3% [-4.4, -2.7] | 5145.6 | 4989.9 | -3.1% [-3.3, -2.4] |
+| 8192 | 256,64,256 | 10155.2 | 9705.2 | -4.4% [-5.0, -3.4] | 9778.8 | 9381.3 | -4.1% [-4.1, -3.4] |
+
+NVFP4 uses the same tiles except 256,32,256 at T256. With N64 FC2 tiles
+(T512 and above) every round favored 128, by 1-8%, consistent with FC2
+draining the WGMMA pipeline once per K128 instead of twice. At N16 and N32
+(T32, T256) the gain is under 1%. Before the unfolded layout stopped
+overlapping, T256 was 1.1% (MXFP4) and 0.8% (NVFP4) slower with 128 in every
+round. The T32 / T2048 / T8192 rows, the T512 / T1024 / T4096 rows and the
+T256 row come from three sessions on the same node.
+
+### Folded producer warps and token tile N at small capacities (2026-10-28)
+
+The defaults below T512 use the unfolded layout (one to four dispatch warps,
+128 registers per thread because setmaxnreg is not applied there) with N16
+or N32 tiles; T512 and above fold the producer warps (168 entry registers,
+setmaxnreg effective) with N64. A sweep checked whether folding, and the
+larger N its register budget allows, helps the small capacities. Each arm
+kept the bucket's default tactic, then set one dispatch warp, folded producer
+warps (with early FC1 publication and no store offload) and N16, N32 or N64;
+N8 tails and K256 readiness were turned off where N is not 64. Four H200
+GPUs at 1980 MHz, EP4, H7168/I3072/E384, top-k 6, block-permutation routing,
+`fc2_act_scale_k=128`, four alternating rounds; the change is the median of
+the per-round ratios against the default tactic (every arm's output matched
+the default bitwise; the N64 arm at T512 and above is the default tactic, an
+A/A control within 0.4%):
+
+| Tokens/rank | Default | MX fold N16 | MX fold N32 | MX fold N64 | NV fold N16 | NV fold N32 | NV fold N64 |
+|---:|:---|---:|---:|---:|---:|---:|---:|
+| 32 | N16, unfolded | +1.5% | +8.4% | +30.4% | +1.7% | +6.6% | +25.2% |
+| 128 | N16, unfolded | +1.2% | +5.8% | +28.5% | +1.4% | +5.7% | +24.2% |
+| 256 | N32, unfolded | +34.5% | -2.3% | +19.6% | +30.4% | +0.8% | +17.1% |
+| 512 | N64, folded | +53.8% | +8.8% | -0.1% | +50.1% | +11.1% | +0.4% |
+| 1024 | N64, folded | +102.4% | +35.0% | -0.1% | +101.9% | +41.6% | +0.3% |
+| 2048 | N64, folded | +117.4% | +37.8% | -0.1% | +115.3% | +33.4% | +0.0% |
+
+The best N follows the routed tokens per expert (about 2 at T32, 8 at T128,
+16 at T256): a larger N only adds padded MMA work, so the folded register
+budget does not pay below T512, and folding at the default N costs 1-2% at
+T32 and T128. The one gain, MXFP4 T256 folded N32 (-2.3%, K128), comes from
+the 1x128 FC2 conversion overlap that only the folded layout keeps; the
+heuristic table is unchanged.
+
+### Shared FP4 / INT4 defaults for two more shapes (2026-12-01)
+
+Shapes without a measured MXFP4 table (and outside the NVFP4 reference
+profile) fall back to the legacy 8-bucket heuristic, whose tile for an
+H2560 or H7168 EP8 shape was never measured there. A sweep of the
+h-block-legal base union at those shapes, followed by paired replication,
+found three bucket overrides that win on all three formats. They live in
+`mxfp4_optimization._SHARED_FP4_DEFAULTS` and are consulted after the
+format's own measured default (MXFP4 table, NVFP4 profile) and before the
+legacy heuristic (INT4: before the first search candidate). Each tactic is
+already in every format's candidate domain, so tuning-cache identities are
+unchanged and a cached winner still takes precedence.
+
+H200 GPUs (EP8 on one 8-GPU node, EP4 on four GPUs of another),
+block-permutation routing, clamp 10, top-k reduction included; 10 warmups,
+50 iterations, maximum of the rank medians, three rounds in alternating
+order. Latency is the median over rounds; the change is the median of the
+per-round new/legacy ratios (all rounds within 2.5% of it). EP8 used the
+shape's default `fc2_act_scale_k=128`, EP4 64. Legacy tactics:
+EP8 T128 256,16,256 / cluster 2x1x1 / static; EP4 256,32,128 unfolded, two
+dispatch warps.
+
+| Shape | Tokens/rank | New tactic | NVFP4 (µs) | MXFP4 (µs) | INT4 (µs) |
+|:---|---:|:---|:---|:---|:---|
+| H7168/I3072/E384/top-6 EP8 | 32 | 256,32,128 (not used) | 518.9 → 538.7 (+3.8%) | 486.8 → 517.9 (+6.3%) | 522.0 → 568.3 (+8.9%) |
+| | 64 | 256,32,128 (not used) | 525.9 → 545.5 (+3.7%) | 500.8 → 527.8 (+5.4%) | 534.1 → 574.6 (+7.5%) |
+| | **128** | **256,32,128** | 684.5 → 556.2 (-18.7%) | 640.9 → 535.6 (-16.7%) | 709.8 → 584.9 (-17.6%) |
+| | 256 | 256,32,128 (= legacy) | 795.0 → 795.6 (+0.1%) | 774.3 → 772.6 (-0.2%) | 867.9 → 867.5 (-0.1%) |
+| H2560/I640/E512/top-10 EP4 | **8** | **256,16,128** | 109.6 → 105.7 (-3.5%) | 107.2 → 104.4 (-3.4%) | 110.7 → 106.9 (-3.5%) |
+| | **16** | **256,16,128** | 142.1 → 134.8 (-5.1%) | 137.6 → 129.2 (-6.5%) | 146.9 → 139.5 (-5.1%) |
+| | **32** | **256,16,128** | 155.5 → 148.4 (-4.5%) | 154.2 → 144.8 (-6.1%) | 161.8 → 151.9 (-6.0%) |
+| | **64** | **256,16,128** | 165.7 → 158.1 (-4.7%) | 160.7 → 153.3 (-4.6%) | 171.0 → 164.3 (-4.0%) |
+| | **128** | **256,16,128** | 171.4 → 164.6 (-4.0%) | 165.3 → 155.8 (-5.6%) | 175.7 → 167.9 (-4.5%) |
+| | 256 | 256,16,128 (not used) | 177.4 → 245.2 (+38.2%) | 176.2 → 240.6 (+36.2%) | 184.2 → 263.8 (+43.2%) |
+| | 256 | folded 256,64,128 (not used) | 180.7 → 228.8 (+26.7%) | 174.9 → 214.6 (+22.7%) | 185.2 → 226.2 (+22.1%) |
+| | **512** | **folded 256,64,128** | 287.0 → 261.3 (-9.0%) | 280.4 → 252.1 (-10.1%) | 298.2 → 258.0 (-13.4%) |
+| | 1024 | folded 256,64,128 (not used) | 418.4 → 425.0 (+1.8%) | 407.6 → 418.6 (+2.7%) | 438.3 → 425.4 (-3.0%) |
+
+Bold rows are the overrides. The unfolded tactics use cluster 1x1x1, group
+hint 330, one scheduler stage, two dispatch warps, FC1 store offload and
+atomic-counter load balance; the folded one is the K128 folded N64 tactic of
+the H2560 EP2 table at group hint 264. At EP8 T128 the legacy K256 N16 tile
+with a 2x1x1 cluster is the outlier: its neighbours T32/T64 keep it and are
+faster with it. At EP4 the N16 tile pays while routed rows per expert stay
+below the N32 tile (about 10 at T128); at T256 it doubles the tile count.
+The h block was A/B'd at these shapes with identical tactics. For
+H7168/E384/top-6, 1x128 was neutral (within 1.2%) up to T128 and 0.3-4.2%
+faster from T512 up at both EP4 and EP8 on all three formats, so INT4 now
+takes the same E384/top-6 default of 128 as NVFP4 and MXFP4 (its K128
+reference reproduces the kernel bitwise on M256 tiles). For
+H2560/E512/top-10, 128 was 0.6-3.6% slower at EP8 T2048/T8192 and within 2%
+either way at EP4, so 64 stays. No h128-legal tile beat these defaults.
 
 ### Reproducing tuning and direct benchmark runs
 

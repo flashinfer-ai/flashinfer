@@ -266,11 +266,11 @@ def _workflow(name: str) -> dict:
     )
 
 
-@pytest.mark.parametrize("caller", ["release.yml", "nightly-release.yml"])
+@pytest.mark.parametrize("caller", ["release.yml", "nightly-release-dispatch.yml"])
 def test_release_workflows_share_build_pipeline(caller):
     """The wheel build lives once in release-build.yml; callers only publish."""
     jobs = _workflow(caller)["jobs"]
-    shared = "./.github/workflows/release-build.yml"
+    shared = "flashinfer-ai/flashinfer/.github/workflows/release-build.yml@main"
 
     assert jobs["build"]["uses"] == shared
     # Builds moved into the shared workflow must not be redefined in a caller.
@@ -286,6 +286,7 @@ def test_release_build_workflow_defines_expected_jobs():
 
     assert {"ref", "repository", "dev_suffix", "wheel_version"} <= set(inputs)
     assert set(workflow["jobs"]) == {
+        "authorize",
         "setup",
         "build-flashinfer-python",
         "build-flashinfer-cubin",
