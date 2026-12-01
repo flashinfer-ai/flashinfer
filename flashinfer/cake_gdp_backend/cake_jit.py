@@ -25401,8 +25401,8 @@ _E2_ALT_PROGRAMS = {arch: e2_alt_program(arch) for arch in V6_ARCHES}
 # mode only picks the faster one, from the call's own gates (no state across calls, no early stop of either program).
 # The route is closed-form: no slow-gate search runs for a class batch. A call whose output state shares memory with
 # its initial state is not routed (a stale plan's marker of the C program would reach the ZX program's initial state).
-# The route is off unless FLASHINFER_CAKE_GDP_ZX_ROUTE is "1" when the registry loads (``set_zx_route`` switches it).
-ZX_ROUTE_ENV = "FLASHINFER_CAKE_GDP_ZX_ROUTE"  # "1": calls of a class are routed; otherwise none is
+# The route is on unless FLASHINFER_CAKE_GDP_ZX_ROUTE is "0" when the registry loads (``set_zx_route`` switches it).
+ZX_ROUTE_ENV = "FLASHINFER_CAKE_GDP_ZX_ROUTE"  # "0": no call is routed; otherwise calls of a class are
 ZX_PROBE_CHUNKS = 3  # one probe window (chunks of 64 rows of n tokens)
 ZX_PROBE_WINDOWS = 8  # windows per call, spread evenly from q's first token to its last
 ZX_PROBE_WSW = 48  # the window the threshold is scaled from (chunks)
@@ -25448,10 +25448,37 @@ _ZX_CLASSES_SM103 = (
     (40, 1537, 2048, 0, 0, 2, 1100, 2000, _SG, 2200, 2200, 4),
     (40, 3073, 4096, 0, 0, 2, 1000, 3000, _SG, 2200, 2200, 4),
 )
+# the SM100a classes (B200): each row's best layout and schedule on SM100a
+_ZX_CLASSES_SM100 = (
+    (10, 6145, 8192, 0, 0, 4, 1150, 2500, _SG, 2200, 2200, 2),
+    (10, 6145, 8192, 1, 1, 4, 1150, 2500, _SG, 2200, 2200, 2),
+    (10, 6145, 8192, 4, 4, 4, 1000, 2000, _RR, 0, 0, 1),
+    (10, 12289, 16384, 0, 0, 2, 1050, 3000, _SG, 2200, 2200, 2),
+    (10, 12289, 16384, 1, 1, 2, 1050, 3000, _SG, 2200, 2200, 2),
+    (10, 12289, 16384, 4, 4, 2, 1000, 2000, _RR, 0, 0, 1),
+    (10, 24577, 32768, 0, 0, 2, 1050, 2000, _SG, 2200, 2200, 2),
+    (10, 24577, 32768, 1, 1, 2, 1050, 3000, _SG, 2000, 2000, 4),
+    (20, 769, 1024, 0, 0, 4, 1100, 0, _RR, 0, 0, 1),
+    (20, 1537, 2048, 0, 0, 4, 1100, 2000, _RR, 0, 0, 1),
+    (20, 1537, 2048, 1, 1, 4, 1100, 2000, _RR, 0, 0, 1),
+    (20, 3073, 4096, 0, 0, 2, 1100, 3000, _RR, 0, 0, 1),
+    (20, 3073, 4096, 1, 1, 2, 1000, 2000, _RR, 0, 0, 1),
+    (20, 6145, 8192, 0, 0, 2, 1100, 2000, _SG, 2200, 2200, 4),
+    (20, 6145, 8192, 1, 1, 2, 1100, 3000, _SG, 2200, 2200, 4),
+    (20, 12289, 16384, 0, 0, 2, 1050, 2500, _SG, 2200, 2200, 2),
+    (24, 769, 1024, 0, 0, 4, 1000, 2000, _RR, 0, 0, 1),
+    (24, 1537, 2048, 0, 0, 2, 1100, 3000, _RR, 0, 0, 1),
+    (24, 1537, 2048, 1, 1, 2, 1100, 3000, _RR, 0, 0, 1),
+    (24, 3073, 4096, 0, 0, 2, 1000, 2000, _RR, 0, 0, 1),
+    (24, 3073, 4096, 1, 1, 2, 1000, 2000, _RR, 0, 0, 1),
+    (24, 6145, 8192, 0, 0, 4, 1000, 0, _SG, 2200, 2200, 4),
+    (24, 12289, 16384, 0, 0, 2, 1050, 3000, _SG, 2200, 2200, 2),
+    (40, 1537, 2048, 0, 0, 2, 1100, 2000, _LS, 1000, 1300, 4),
+    (40, 3073, 4096, 0, 0, 2, 1000, 3000, _LS, 1000, 1300, 4),
+)
 ZX_CLASSES: dict[str, tuple[tuple[int, ...], ...]] = {
     "sm_103a": _ZX_CLASSES_SM103,
-    # the SM103a knobs (the SM100a rates below); not tuned on SM100a
-    "sm_100a": _ZX_CLASSES_SM103,
+    "sm_100a": _ZX_CLASSES_SM100,
 }
 # per arch: the block costs (milli-us per 64-token block) and intercepts of a ZI segment (B1, C1) and of a seg0 row (B0,
 # C0), and the chain model's M load and X publication (milli-us)
@@ -25518,7 +25545,7 @@ def _zx_c_programs() -> dict[str, str]:
 
 
 _ZX_C_PROGRAMS = _zx_c_programs()
-_ZX_ON = os.environ.get(ZX_ROUTE_ENV, "0") == "1"
+_ZX_ON = os.environ.get(ZX_ROUTE_ENV, "1") != "0"
 _ZX_TABLES: dict[tuple, Any] = {}
 
 
