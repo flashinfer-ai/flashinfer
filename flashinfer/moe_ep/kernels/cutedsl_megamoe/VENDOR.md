@@ -155,7 +155,11 @@ The hybrid FP4 decode forms, single-barrier tail and split reduce tail in
 `pre_unification/moe_nvfp4_swapab/fc1_fc2_fuse_sched.py` and
 `pre_unification/moe_hopper_fp8/{epilogue_fp8_swapab,kernel_fp8_glu_fc12_swapab,kernel_mxfp4_fp8_glu_fc12_swapab,megamoe_kernel_fp8,mxfp4_policy,mxfp4_reduce_tail}.py`
 are an in-tree change made after the export (manifest hashes updated, one file
-added); preserve them across future snapshot refreshes.
+added); preserve them across future snapshot refreshes. The added file is
+`mxfp4_reduce_tail.py`: only the SM90 MXFP4 adapter imports it and the
+manifest's module selection does not name it, so the export does not produce
+it. On a refresh, copy it into the staged tree with the other in-tree changes
+before verifying against the manifest.
 
 ## FlashInfer selectors
 

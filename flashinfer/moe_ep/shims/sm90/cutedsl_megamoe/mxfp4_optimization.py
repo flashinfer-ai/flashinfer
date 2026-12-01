@@ -731,7 +731,11 @@ def hopper_mxfp4_fused_default_tactic(
     routing_profile: str = MXFP4_BLOCK_PERMUTATION_ROUTING_PROFILE,
     num_topk: int | None = None,
 ) -> dict[str, Any] | None:
-    """Return the measured per-bucket fused default, clamping above 32768 tokens.
+    """Return the measured fused default, clamping above the table's largest key.
+
+    The lookup takes the entry of the smallest key at or above ``max_tokens``.
+    The 2-rank and 4-rank tables end at 32768 tokens; the 8-rank tables end at
+    their largest measured capacity.
 
     With ``num_topk``, a folded M256 N64 default takes the token-tile width of
     64/72/80 that needs the fewest tiles for the balanced rows per expert,
