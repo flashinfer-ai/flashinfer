@@ -1915,6 +1915,111 @@ def _run_ws2_cross_stream_worker(
     dist.destroy_process_group()
 
 
+def _run_ws2_graph_replay_ordering_worker(
+    world_size, rank, dtype, hidden_dim, distributed_init_port, gpu_offset=0
+):
+    """CUDA-graph replays are not ordered by the launcher, so the caller orders them. Graph G1
+    (one specialized call on workspace a) is captured on stream s1 and graph G2 (one specialized
+    call on workspace b) on stream s2. Two schedules: replay/replay (G1 on s1, G2 on s2) and
+    replay/eager (G1 on s1, an eager call on workspace b on s2), each in both issue orders, with
+    the second launch ordered after the first by an event and one rank's first stream delayed
+    by a GPU sleep. Every launch must finish (within the launcher's time box) with correct
+    results."""
+    device = _ws2_setup(world_size, rank, distributed_init_port, gpu_offset)
+    workspaces = {
+        "a": _ws2_workspace(world_size, rank, "specialized"),
+        "b": _ws2_workspace(world_size, rank, "specialized"),
+    }
+    streams = {"a": torch.cuda.Stream(), "b": torch.cuda.Stream()}
+    tokens = {"a": _ws2_inside(0.9), "b": _ws2_inside(0.7)}
+    for name, ws in workspaces.items():
+        assert ws.has_specialized_kernels, _ws2_stats()["last_state_rejection"]
+        assert _ws2_expect_dispatch(ws, tokens[name]), tokens[name]
+    # Static buffers of the captured calls: [x, residual, gamma, residual_out, norm_out].
+    static = {}
+    for k, name in enumerate("ab"):
+        x, residual, gamma = _ws2_inputs(tokens[name], rank, 2000 + k, device)
+        static[name] = [x, residual, gamma, *_ws2_alias("separate", x, residual)]
+
+    def call(name, buffers):
+        _ws2_call(workspaces[name], *buffers)
+
+    # Eager warm-up on each stream, then capture G1 (a) on s1 and G2 (b) on s2. Replays do not
+    # count as dispatches, so the count during each capture shows that the graph holds one
+    # specialized launch.
+    for name in "ab":
+        streams[name].wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(streams[name]):
+            call(name, static[name])
+    torch.cuda.synchronize()
+    dist.barrier()
+    graphs = {}
+    for name in "ab":
+        before = _ws2_stats()["dispatch_count"]
+        graphs[name] = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graphs[name], stream=streams[name]):
+            call(name, static[name])
+        torch.cuda.synchronize()
+        captured = _ws2_stats()["dispatch_count"] - before
+        assert captured == 1, f"graph {name}: captured {captured} specialized launches"
+    dist.barrier()
+
+    # About 50 ms of GPU sleep at any clock this test runs at.
+    sleep_cycles = int(1e8)
+    rnd = 0
+    for schedule in ("replay/replay", "replay/eager"):
+        for delayed_rank, order in ((1, "ab"), (0, "ba")):
+            calls = {}
+            for k, name in enumerate(order):
+                x, residual, gamma = _ws2_inputs(
+                    tokens[name], rank, 3000 + 10 * rnd + k, device
+                )
+                if name == "a" or schedule == "replay/replay":
+                    buffers = static[name]
+                    buffers[0].copy_(x)
+                    buffers[1].copy_(residual)
+                    buffers[2].copy_(gamma)
+                    buffers[3].fill_(float("nan"))
+                    buffers[4].fill_(float("nan"))
+                    launch = graphs[name].replay
+                else:  # the eager call on workspace b
+                    buffers = [x.clone(), residual.clone(), gamma]
+                    buffers += _ws2_alias("separate", x, residual)
+                    launch = lambda b=buffers: call("b", b)  # noqa: E731
+                calls[name] = (x, residual, gamma, buffers, launch)
+            torch.cuda.synchronize()
+            dist.barrier()
+            before = _ws2_stats()["dispatch_count"]
+            ordered = None
+            for k, name in enumerate(order):
+                stream = streams[name]
+                stream.wait_stream(torch.cuda.current_stream())
+                if ordered is not None:
+                    stream.wait_event(ordered)  # the caller's ordering
+                with torch.cuda.stream(stream):
+                    if k == 0 and rank == delayed_rank:
+                        torch.cuda._sleep(sleep_cycles)
+                    calls[name][4]()
+                    ordered = torch.cuda.Event()
+                    ordered.record(stream)
+            torch.cuda.synchronize()
+            eager = int(schedule == "replay/eager")
+            assert _ws2_stats()["dispatch_count"] == before + eager
+            for name in order:
+                x, residual, gamma, buffers, _ = calls[name]
+                what = f"rank {rank} {schedule} order {order} workspace {name}"
+                x_all = [torch.empty_like(x) for _ in range(world_size)]
+                dist.all_gather(x_all, x)
+                _, h, norm = _ws2_torch_reference(x_all, residual, gamma, 1.0)
+                _ws2_assert_match(buffers[3], h, f"{what} residual_out", 0.99, 0.9999)
+                _ws2_assert_match(buffers[4], norm, f"{what} norm_out", 0.98, 0.999)
+            rnd += 1
+    del graphs
+    dist.barrier()
+    _ws2_close(*workspaces.values())
+    dist.destroy_process_group()
+
+
 @pytest.mark.parametrize("backend", ["auto", "specialized"])
 def test_trtllm_allreduce_fusion_ws2_specialized_divergent_allocation_failure(backend):
     _ws2_skip_unless_target()
@@ -1936,6 +2041,12 @@ def test_trtllm_allreduce_fusion_ws2_specialized_divergent_alignment():
 def test_trtllm_allreduce_fusion_ws2_specialized_cross_stream_progress():
     _ws2_skip_unless_target()
     _ws2_launch(_run_ws2_cross_stream_worker, timeout_s=300)
+
+
+def test_trtllm_allreduce_fusion_ws2_specialized_graph_replay_ordering():
+    # Unordered replays on different streams are not tested: their outcome is a cross-rank hang.
+    _ws2_skip_unless_target()
+    _ws2_launch(_run_ws2_graph_replay_ordering_worker, timeout_s=300)
 
 
 @pytest.mark.parametrize(
