@@ -408,6 +408,7 @@ class Bf16Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBacken
                 if (
                     source.device == destination.device
                     and source.is_contiguous()
+                    and not source.is_neg()
                     and source.dtype == destination.dtype
                     and source.shape == destination.shape
                     and not any(

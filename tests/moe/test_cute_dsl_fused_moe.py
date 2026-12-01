@@ -2522,6 +2522,7 @@ class TestCuteDslMoeW4A16:
         """CU_STREAM_PER_THREAD (0x2) counters are owned by thread lifetime and
         stay alive after thread exit until queued GPU work completes."""
         import gc
+        import os
         import threading
         import weakref
 
@@ -2529,6 +2530,8 @@ class TestCuteDslMoeW4A16:
 
         if is_sm107():
             pytest.skip("swap_ab W4A16 requires Blackwell SM100 or SM103")
+        if os.environ.get("CUDA_LAUNCH_BLOCKING", "0") not in ("", "0"):
+            pytest.skip("CUDA_LAUNCH_BLOCKING blocks gated async stream work")
         from flashinfer.fused_moe.cute_dsl.blackwell import moe_w4a16
 
         device = torch.device("cuda")
@@ -2584,10 +2587,17 @@ class TestCuteDslMoeW4A16:
                 gate.fill_(1)
             release_stream.synchronize()
 
+        def join_or_unblock(worker: threading.Thread, name: str) -> None:
+            worker.join(timeout=10.0)
+            if worker.is_alive():
+                release_gate()
+                worker.join(timeout=10.0)
+                pytest.fail(f"{name} timed out before gate release")
+
         try:
             t1 = threading.Thread(target=worker1)
             t1.start()
-            t1.join()
+            join_or_unblock(t1, "worker1")
             assert not errors, f"Worker1 errors: {errors}"
 
             event1 = worker1_state["event"]
@@ -2613,7 +2623,7 @@ class TestCuteDslMoeW4A16:
 
             t2 = threading.Thread(target=worker2)
             t2.start()
-            t2.join()
+            join_or_unblock(t2, "worker2")
             assert not errors, f"Worker2 errors: {errors}"
             assert not worker2_state["same_as_worker1"]
             assert worker2_state["counter_ptr"] != counter1_ptr
