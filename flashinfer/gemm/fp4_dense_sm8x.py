@@ -627,19 +627,18 @@ def sm8x_mm_fp4_runner(
     m, k, n = int(a.shape[0]), 2 * int(a.shape[1]), int(b.shape[1])
     if k % 32:
         raise ValueError(f"mm_fp4 on SM8x requires K % 32 == 0, got K={k}")
-    if tuple(out.shape) != (m, n):
+    if out.shape != (m, n):  # torch.Size is a tuple: equal to the tuple (m, n)
         raise ValueError(f"out shape {tuple(out.shape)} != expected {(m, n)}")
     if out.dtype != out_dtype:
         raise TypeError(f"out dtype {out.dtype} != requested out_dtype {out_dtype}")
-    if any(
-        t is not None and t.device != a.device
-        for t in (b, a_descale, b_descale, alpha, out)
-    ):
-        raise ValueError(
-            "a, b, a_descale, b_descale, alpha and out must be on one device"
-        )
+    device = a.device
+    for t in (b, a_descale, b_descale, alpha, out):
+        if t is not None and t.device != device:
+            raise ValueError(
+                "a, b, a_descale, b_descale, alpha and out must be on one device"
+            )
     if alpha is None:
-        _ones(a.device)  # outside a tuner's graph capture
+        _ones(device)  # outside a tuner's graph capture
     return Sm8xMmFp4Runner(shuffled, use_8x4_sf_layout)
 
 

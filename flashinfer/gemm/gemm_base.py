@@ -11680,27 +11680,6 @@ def mm_fp4(
     else:
         tuning_config = _MM_FP4_TUNING_CONFIG_128x4
 
-    backend_to_runner_factory = {
-        "cudnn": lambda: _cudnn_gemm_fp4_runner(tuning_config),
-        "trtllm": lambda: get_trtllm_gemm_module().trtllm_fp4_gemm_runner(
-            use_8x4_sf_layout
-        ),
-        "cutlass": lambda: get_cutlass_fp4_gemm_module(
-            major, minor
-        ).cutlass_fp4_gemm_runner(),
-        "cute-dsl": lambda: _cute_dsl_gemm_fp4_runner(
-            major, minor, enable_pdl, out_dtype, use_nvfp4
-        ),
-        "cutedsl_low_latency": lambda: _cutedsl_low_latency_blockscaled_gemm_runner(
-            major * 10 + minor, enable_pdl
-        ),
-        "b12x": lambda: _b12x_gemm_fp4_runner(
-            major, minor, enable_pdl, out_dtype, use_nvfp4
-        ),
-        "cake": lambda: _cake_per_token_auto_candidate().cake_gemm_fp4_runner(
-            use_8x4_sf_layout, enable_pdl
-        ),
-    }
     if major == 8:  # every backend runs the SM8x dense GEMM
         from .fp4_dense_sm8x import sm8x_mm_fp4_runner
 
@@ -11711,6 +11690,27 @@ def mm_fp4(
             )
         ]  # fmt: skip
     else:
+        backend_to_runner_factory = {
+            "cudnn": lambda: _cudnn_gemm_fp4_runner(tuning_config),
+            "trtllm": lambda: get_trtllm_gemm_module().trtllm_fp4_gemm_runner(
+                use_8x4_sf_layout
+            ),
+            "cutlass": lambda: get_cutlass_fp4_gemm_module(
+                major, minor
+            ).cutlass_fp4_gemm_runner(),
+            "cute-dsl": lambda: _cute_dsl_gemm_fp4_runner(
+                major, minor, enable_pdl, out_dtype, use_nvfp4
+            ),
+            "cutedsl_low_latency": lambda: _cutedsl_low_latency_blockscaled_gemm_runner(
+                major * 10 + minor, enable_pdl
+            ),
+            "b12x": lambda: _b12x_gemm_fp4_runner(
+                major, minor, enable_pdl, out_dtype, use_nvfp4
+            ),
+            "cake": lambda: _cake_per_token_auto_candidate().cake_gemm_fp4_runner(
+                use_8x4_sf_layout, enable_pdl
+            ),
+        }
         runners = [backend_to_runner_factory[cur_backend]() for cur_backend in backends]
 
     inputs = [
