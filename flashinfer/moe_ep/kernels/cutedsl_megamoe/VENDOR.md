@@ -125,6 +125,11 @@ shared-expert fusion, deduplicated combine, GenPhase inbox lifetime and rollover
 handling, and batch-invariant arithmetic. Both variants keep their supported
 communication settings and separate compiled identities.
 
+The reference-op helper kernels in
+`pre_unification/moe_nvfp4_swapab/cute_ref_ops.py` launch on the caller's current
+CUDA stream, passed as a launch argument. Preserve this across future snapshot
+refreshes.
+
 Hopper retains FlashInfer's hybrid FP4 path, grouped and deduplicated return,
 batched and rotated pulls, segmented readiness and SM90 reduction routines.
 Its FP8 FC2 activation scale block is configurable: provider classes default
@@ -136,6 +141,11 @@ The hybrid FP4 stage-release fences in
 `pre_unification/moe_hopper_fp8/kernel_mxfp4_fp8_glu_fc12_swapab.py` are an
 in-tree change made after the export (manifest hash updated); preserve them
 across future snapshot refreshes.
+
+The hybrid FP4 FC2 row-store changes in
+`pre_unification/moe_hopper_fp8/{epilogue_fp8_swapab,kernel_mxfp4_fp8_glu_fc12_swapab,megamoe_kernel_fp8}.py`
+are further in-tree changes made after the export (manifest hashes updated);
+preserve them across future snapshot refreshes.
 
 ## FlashInfer selectors
 
