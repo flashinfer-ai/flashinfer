@@ -43,8 +43,9 @@ namespace cake_gdp_zx_probe {
 
 constexpr int kThreads =
     256;  // eight warps: warp w probes head (w % 4) H / 4 over windows of parity w / 4
-constexpr int kCopy = 8;   // item table words per thread loaded with the gates
-constexpr int kGates = 8;  // gates per thread loaded with the table words
+constexpr int kCopy = 8;        // item table words per thread loaded with the gates
+constexpr int kWin = 4;         // windows per warp loaded with the table words (windows <= 8)
+constexpr int kRounds = 2;      // 32-token rounds per window loaded with them (window <= 64)
 constexpr int kMaxWindows = 16;
 
 struct Args {
@@ -57,19 +58,36 @@ struct Args {
   int32_t ctab_words;
   int32_t csr_at;  // the item table's CTA list offsets: words csr_at .. csr_at + csr_words
   int32_t csr_words;
-  int32_t rs;  // the long sequence's first token
-  int32_t re;  // one past its last token
   int32_t heads;
-  int32_t total;
-  int32_t window;   // tokens of one probe window
+  int32_t win;      // tokens of one probe window (at most the sequence's)
   int32_t windows;  // probe windows, spread evenly over the sequence
   int32_t bound;    // fast iff a head's fixed-point sum <= bound
   int32_t mode_at;  // word index of the mode word in ``out``
+  int32_t start[kMaxWindows];  // each window's first token (the host's)
 };
 
 __device__ __forceinline__ int term(float g) {
   const int v = __float2int_rn(log2f(g + 1e-10f) * 65536.0f);
   return v < 0 ? v : 0;
+}
+
+// window k's first token (k < kMaxWindows; a select over the parameter words, no local copy)
+__device__ __forceinline__ int window_start(const Args& a, int k) {
+  int s = 0;
+#pragma unroll
+  for (int m = 0; m < kMaxWindows; ++m) s = m == k ? a.start[m] : s;
+  return s;
+}
+
+// the sum of window k's terms over this lane's tokens from round j0 on (the rounds past the
+// registers)
+__device__ __forceinline__ int window_rest(const Args& a, int k, int head, int lane, int j0) {
+  const int s = window_start(a, k);
+  int part = 0;
+  for (int t = lane + 32 * j0; t < a.win; t += 32) {
+    part += term(__ldg(a.gate + static_cast<int64_t>(s + t) * a.heads + head));
+  }
+  return part;
 }
 
 __global__ void __launch_bounds__(kThreads) zx_probe_kernel(Args a) {
@@ -80,51 +98,46 @@ __global__ void __launch_bounds__(kThreads) zx_probe_kernel(Args a) {
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   if (threadIdx.x == 0) fast_any = 0;
-  const int s0 = a.rs < 0 ? 0 : (a.rs > a.total ? a.total : a.rs);
-  const int e0 = a.re < s0 ? s0 : (a.re > a.total ? a.total : a.re);
-  const int len = e0 - s0;
-  const int win = a.window < len ? a.window : len;
   const int head = (warp & 3) * a.heads / 4;
   const int first = warp >> 2;  // this warp's windows: first, first + 2, ...
-  const int mine = first < a.windows ? (a.windows - first + 1) / 2 : 0;
-  const int rounds = win > 0 ? (win + 31) >> 5 : 1;  // 32-token rounds per window
-  // window k starts (len - win) k / (windows - 1) tokens in (the first at the sequence's first
-  // token, the last ends at its last)
-  auto start = [&](int k) {
-    return s0 + (a.windows > 1
-                     ? static_cast<int>(static_cast<int64_t>(len - win) * k / (a.windows - 1))
-                     : 0);
-  };
-  // one round trip: the table's first kCopy words of each thread and its first kGates gates
-  // (slot s: window first + 2 (s / rounds), tokens lane + 32 (s % rounds); 1 = no term)
+  // one round trip: the table's first kCopy words of each thread and the first kRounds rounds of
+  // this warp's first kWin windows (1 = no term)
   int32_t w[kCopy];
 #pragma unroll
   for (int k = 0; k < kCopy; ++k) {
     const int i = k * kThreads + threadIdx.x;
     w[k] = i < a.ctab_words ? __ldg(a.ctab + i) : 0;
   }
-  float g[kGates];
+  float g[kWin][kRounds];
 #pragma unroll
-  for (int s = 0; s < kGates; ++s) {
-    const int i = s / rounds;
-    const int t = lane + 32 * (s - i * rounds);
-    g[s] = i < mine && t < win
-               ? __ldg(a.gate + static_cast<int64_t>(start(first + 2 * i) + t) * a.heads + head)
-               : 1.0f;
+  for (int i = 0; i < kWin; ++i) {
+    const int k = first + 2 * i;
+    const int s = window_start(a, k);
+#pragma unroll
+    for (int j = 0; j < kRounds; ++j) {
+      const int t = lane + 32 * j;
+      g[i][j] = k < a.windows && t < a.win
+                    ? __ldg(a.gate + static_cast<int64_t>(s + t) * a.heads + head)
+                    : 1.0f;
+    }
   }
   int fast = 0;
-  for (int i = 0; i < mine; ++i) {
-    int part = 0;
 #pragma unroll
-    for (int s = 0; s < kGates; ++s) {
-      if (s >= i * rounds && s < (i + 1) * rounds) part += term(g[s]);
+  for (int i = 0; i < kWin; ++i) {
+    const int k = first + 2 * i;
+    if (k < a.windows) {
+      int part = 0;
+#pragma unroll
+      for (int j = 0; j < kRounds; ++j) part += term(g[i][j]);
+      if (a.win > 32 * kRounds) part += window_rest(a, k, head, lane, kRounds);
+#pragma unroll
+      for (int sh = 16; sh > 0; sh >>= 1) part += __shfl_xor_sync(0xffffffffu, part, sh);
+      fast |= part <= a.bound ? 1 : 0;
     }
-    // the slots past the registers (a window of more than kGates / rounds 32-token rounds)
-    const int k0 = start(first + 2 * i);
-    for (int s = (i * rounds > kGates ? i * rounds : kGates); s < (i + 1) * rounds; ++s) {
-      const int t = lane + 32 * (s - i * rounds);
-      if (t < win) part += term(__ldg(a.gate + static_cast<int64_t>(k0 + t) * a.heads + head));
-    }
+  }
+  // the windows past the registers (more than 2 kWin windows)
+  for (int k = first + 2 * kWin; k < a.windows; k += 2) {
+    int part = window_rest(a, k, head, lane, 0);
 #pragma unroll
     for (int sh = 16; sh > 0; sh >>= 1) part += __shfl_xor_sync(0xffffffffu, part, sh);
     fast |= part <= a.bound ? 1 : 0;
@@ -177,12 +190,17 @@ void Run(int64_t gate, int64_t ctab, int64_t ctab_words, int64_t out, int64_t ou
   a.ctab_words = static_cast<int32_t>(ctab_words);
   a.csr_at = static_cast<int32_t>(csr_at);
   a.csr_words = static_cast<int32_t>(csr_words);
-  a.rs = static_cast<int32_t>(rs);
-  a.re = static_cast<int32_t>(re);
   a.heads = static_cast<int32_t>(heads);
-  a.total = static_cast<int32_t>(total);
-  a.window = static_cast<int32_t>(window);
+  // window k starts (len - win) k / (windows - 1) tokens in (the first at the sequence's first
+  // token, the last ends at its last)
+  const int64_t len = re - rs;
+  const int64_t win = window < len ? window : len;
+  a.win = static_cast<int32_t>(win);
   a.windows = static_cast<int32_t>(windows);
+  for (int k = 0; k < kMaxWindows; ++k) {
+    a.start[k] = static_cast<int32_t>(
+        rs + (k < windows && windows > 1 ? (len - win) * k / (windows - 1) : 0));
+  }
   a.bound = static_cast<int32_t>(bound);
   a.mode_at = static_cast<int32_t>(mode_at);
   a.flags = reinterpret_cast<int32_t*>(flags);
