@@ -19,8 +19,8 @@ concurrency:
   # rewrite the shared wheel index; if two overlapped, an older run could write
   # its index rows last, with hashes for assets a newer run has since replaced.
   # update-wheel-index also runs when tests fail, so a slow failing run reaches
-  # that step too. Other refs are dry runs and only queue behind their own
-  # branch. `queue: max` keeps every pending run (up to GitHub's limit of 100)
+  # that step too. Manual runs must select main. `queue: max` keeps every
+  # pending run (up to GitHub's limit of 100)
   # instead of the default single slot, where a newly queued run cancels the
   # pending one: a scheduled run waiting behind a manual dispatch would
   # otherwise be dropped by the next dispatch, and its date never published.
@@ -80,8 +80,11 @@ jobs:
 
   build:
     needs: setup
-    uses: ./.github/workflows/release-build.yml
+    # Keep runner job definitions on the allowlisted main ref.
+    uses: flashinfer-ai/flashinfer/.github/workflows/release-build.yml@main
     with:
+      ref: ${{ github.sha }}
+      repository: ${{ github.repository }}
       dev_suffix: ${{ needs.setup.outputs.dev_suffix }}
       wheel_version: ${{ needs.setup.outputs.version }}.dev${{ needs.setup.outputs.dev_suffix }}
       clean_self_hosted_runners: true
@@ -92,8 +95,7 @@ jobs:
 
   create-release:
     needs: [setup, build]
-    # Publish only from main: a workflow_dispatch on any other branch runs the
-    # builds and tests as a dry run without touching the nightly release/index.
+    # Keep publication restricted to main, matching the build admission policy.
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:

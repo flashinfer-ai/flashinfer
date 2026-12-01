@@ -95,6 +95,53 @@ Avoid rerunning legacy scheduled runs after cutover: their original issue-report
 code cannot see the new workflow history and may reopen the shared tracking
 issue. If a legacy scheduled run is rerun, verify the tracking issue afterward.
 
+## Release runner workflow identity
+
+Release and Nightly Release call
+`flashinfer-ai/flashinfer/.github/workflows/release-build.yml@main`.
+Release CI Docker calls
+`flashinfer-ai/flashinfer/.github/workflows/release-ci-docker-build.yml@main`.
+The runner group needs these additional selected-workflow entries:
+
+```text
+flashinfer-ai/flashinfer/.github/workflows/release-build.yml@refs/heads/main
+flashinfer-ai/flashinfer/.github/workflows/release-ci-docker-build.yml@refs/heads/main
+```
+
+Only jobs directly defined in a selected workflow gain runner access. Adding
+`release.yml` does not authorize the jobs in `release-build.yml`, and selecting
+`release-ci-docker.yml@main` does not admit jobs defined at a PR merge ref.
+Both build workflows first call `release-authorize.yml@main` on a GitHub-hosted
+runner, without checking out caller code. PR builds require the GitHub-supplied
+`run-ci`/`run-ci-focused` label event targeting this repository's `main` (directly
+or through a stack). Release PR triggers listen only for label events; opening
+or updating a PR does not start runner jobs. Main-branch wheel builds accept
+scheduled/manual runs; image builds accept push/manual runs. Other events,
+repositories and branch dispatches are rejected inside the trusted interface.
+
+The callers pass source refs and repositories independently: release builds use
+the PR head or release tag, nightly builds use the triggering commit, and Docker
+builds use the triggering commit (the merge commit for PRs). Admission checks
+these inputs against the triggering event and passes only verified source
+outputs to the build jobs. Release tags are resolved once to an immutable commit.
+Docker builds also receive the source's CUDA matrix and generated image tag.
+PR image builds still smoke-test without logging in to Docker Hub or publishing
+images.
+
+The authorization and Docker reusable workflows must exist on `main` before
+their pinned callers can validate. Deploy these interfaces and the admission
+changes in `release-build.yml` first, then enable the callers and selected
+workflow entries. The new files cannot be resolved remotely from this topic
+branch; do not enable a runner entry for an older, ungated build interface.
+
+The workflow audit also found direct runner jobs in `nightly-release.yml`
+(the GPU tests), `aot-cache-seed.yml`, `megamoe-batch-invariant.yml`, and
+`moe-ep-sm107.yml`. Each needs its own workflow entry pinned to `refs/heads/main`
+when using this runner group. Scheduled/push runs on `main` retain that identity;
+manual dispatches on other branches do not. Those workflows still need to be
+launched from `main` under a main-only allowlist. Supporting branch dispatches
+would require extracting those jobs into pinned reusable workflows too.
+
 ## The command vocabulary
 
 The bot answers a comment in one of four ways, and this vocabulary is load-bearing —
