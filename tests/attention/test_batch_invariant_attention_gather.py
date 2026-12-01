@@ -96,7 +96,12 @@ class _Launches:
     def expect(self, body, fixed=False):
         paged = _paged_bodies(self.names, fixed)
         assert paged, (body, self.names)
-        wrong = [n for n in paged if _is_gather(n) is not (body == "gather")]
+        wrong = [
+            n
+            for n in paged
+            if not n.startswith("attn_swaps_")
+            or _is_gather(n) is not (body == "gather")
+        ]
         assert not wrong, (body, wrong)
         self.seen[body] = sorted(set(paged))
 
@@ -157,8 +162,8 @@ def _problem(kv_lens, Hq, Hkv, D, page, seed, q_len=1, run_len=0):
     )
 
 
-def _subset(pr, idx, run_len=0):
-    """Requests ``idx`` of ``pr``, in that order, in a fresh pool and page order."""
+def _subset(pr, idx, run_len=0, seed=None):
+    """Requests ``idx`` of ``pr``, in that order, in a fresh pool and page order (``seed``: of that page order)."""
     sub = Problem(
         [pr.q_lens[i] for i in idx],
         [pr.kv_lens[i] for i in idx],
@@ -172,7 +177,7 @@ def _subset(pr, idx, run_len=0):
     sub.q = torch.cat([pr.q[q0[i] : q0[i + 1]] for i in idx]).contiguous()
     sub.k_rag = torch.cat([pr.k_rag[kv0[i] : kv0[i + 1]] for i in idx]).contiguous()
     sub.v_rag = torch.cat([pr.v_rag[kv0[i] : kv0[i + 1]] for i in idx]).contiguous()
-    return _repack(sub, run_len)
+    return _repack(sub, run_len, seed)
 
 
 def _rows(pr, idx):
@@ -300,7 +305,7 @@ def test_gather_selection_rule_is_a_function_of_the_geometry(
     no_override, two_units_per_sm
 ):
     """Where the gather body is implemented (a paged pool of pages of 1 and 2 keys at head dim 64 and of 1, 2 and 4 keys at
-    head dim 128, units of at most 8 live rows on the Swaps path) and when the rule selects it there
+    head dims 128 and 256, units of at most 8 live rows on the Swaps path) and when the rule selects it there
     (``GATHER_MIN_UNITS_PER_SM`` fused units per SM); ``"gather"`` drops the unit threshold only, ``"swaps"`` never
     selects it."""
     from dataclasses import replace
@@ -325,7 +330,10 @@ def test_gather_selection_rule_is_a_function_of_the_geometry(
             rep=sel(128, 1, False, 2, units, sm, replace(cfg[128], small="rep")),
         )
 
-    implemented = dict(shapes=SHAPES, rows=list(range(1, 9)), ragged=False, rep=False)
+    assert engine.GATHER_PAGE_MAX == {64: 2, 128: 4, 256: 4}
+    shapes = [(64, 1), (64, 2)] + [(D, p) for D in (128, 256) for p in (1, 2, 4)]
+    assert shapes == SHAPES
+    implemented = dict(shapes=shapes, rows=list(range(1, 9)), ragged=False, rep=False)
     nowhere = dict(shapes=[], rows=[], ragged=False, rep=False)
     assert where(need) == implemented and where(need - 1) == nowhere
     assert sel(64, 2, False, 8, 2 * need, 2 * sm, cfg[64])
@@ -336,11 +344,15 @@ def test_gather_selection_rule_is_a_function_of_the_geometry(
         assert where(1) == nowhere and where(100 * need) == nowhere
 
 
-def _host_plan(batch, D=128, page=1, Hq=16, Hkv=8, q_len=1, sm=148, null=0, **kw):
-    """A decode-shaped plan made without a device: ``batch`` requests of 300 keys, the first ``null`` without keys."""
+def _host_plan(
+    batch, D=128, page=1, Hq=16, Hkv=8, q_len=1, sm=148, null=0, empty=0, **kw
+):
+    """A decode-shaped plan made without a device: ``batch`` requests of 300 keys, the first ``null`` without keys and the
+    next ``empty`` with one page that holds no key."""
     i32 = dict(dtype=torch.int32)
-    kv_lens = [0] * null + [300] * (batch - null)
+    kv_lens = [0] * (null + empty) + [300] * (batch - null - empty)
     pages = [-(-n // page) for n in kv_lens]
+    pages[null : null + empty] = [1] * empty
     return engine.plan_attention(
         torch.arange(batch + 1, **i32) * q_len,
         torch.tensor([0] + pages, **i32).cumsum(0).to(torch.int32),
@@ -360,7 +372,7 @@ def _host_plan(batch, D=128, page=1, Hq=16, Hkv=8, q_len=1, sm=148, null=0, **kw
         None,
         torch.device("cpu"),
         sm_count=sm,
-        null_requests=bool(null),
+        null_requests=bool(null + empty),
         **kw,
     )
 
@@ -406,6 +418,23 @@ def test_gather_plan_records_its_body(no_override, two_units_per_sm):
                 g16="row",
                 ragged="swaps",
             ), mode
+
+
+def test_gather_requests_with_pages_and_no_keys_are_not_units(no_override, monkeypatch):
+    """A request whose pages hold no key (a last-page length of zero) has no unit, like one without pages: it changes
+    neither the body of the batch nor, under a unit threshold, the count the rule compares."""
+    for live in (1, 3, 37, 40):
+        for mode in engine.DECODE_BODIES:
+            with engine.decode_body(mode):
+                want = _host_plan(live).body
+                assert _host_plan(live + 2, empty=2).body == want, (live, mode)
+                assert _host_plan(live + 3, null=1, empty=2).body == want, (live, mode)
+    monkeypatch.setattr(engine, "GATHER_MIN_UNITS_PER_SM", 2)
+    need = -(-2 * 148 // 8)
+    assert _host_plan(need + 1, empty=2).body == "swaps"
+    assert _host_plan(need + 2, empty=2).body == "gather"
+    assert _host_plan(need + 2, null=1, empty=2).body == "swaps"
+    assert _host_plan(need + 3, null=1, empty=2).body == "gather"
 
 
 # ------------------------------------------------------------------------------------------------------ eager
@@ -1102,11 +1131,13 @@ def test_gather_stress(seed, monkeypatch):
             (perm[-1:], 3),
         ):
             rows = _rows(pr, idx)
-            got = decode(_subset(pr, idx, run_len))
+            # the page order of the cut is the stress seed's too: the printed command rebuilds the same pools
+            repack = int(torch.randint(0, 1 << 30, (1,), generator=g))
+            got = decode(_subset(pr, idx, run_len, repack))
             check(
                 got,
                 (full[0][rows], full[1][rows]),
-                f"requests {idx[:6]}",
+                f"requests {idx[:6]} (page order seed {repack})",
                 [kv[i] for i in idx],
             )
         for i in range(8):

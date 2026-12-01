@@ -79,7 +79,9 @@ class Problem:
         n_pages = [(L + page - 1) // page for L in kv_lens]
         pool_pages = sum(n_pages) + 7
         perm = torch.randperm(pool_pages, generator=g).tolist()
-        if run_len:
+        if run_len >= pool_pages:
+            perm = list(range(pool_pages))  # one run: the pool in order
+        elif run_len:
             # a pool filled in runs: consecutive pages in chunks of 1 .. run_len pages, the chunks in a random order
             cuts = [0]
             while cuts[-1] < pool_pages:
@@ -1000,9 +1002,10 @@ def test_decode_batch_invariance_and_page_table_junk(D):
         assert torch.equal(bits(out1), bits(out8[i : i + 1])), i
 
 
-def _repack(p: Problem, run_len=0) -> Problem:
-    """Rebuild the paged pool of ``p`` from its ragged keys (after the ragged keys were replaced), with a page table in runs
-    of at most ``run_len`` consecutive pool pages (0: scattered)."""
+def _repack(p: Problem, run_len=0, seed=None) -> Problem:
+    """Rebuild the paged pool of ``p`` from its ragged keys (after the ragged keys were replaced), with a page table in
+    chunks of 1 .. ``run_len`` consecutive pool pages in a random order (0: scattered; the pool's size or more: one run).
+    ``seed``: of the new page table (default: drawn from the global generator)."""
     fresh = Problem(
         p.q_lens,
         p.kv_lens,
@@ -1010,7 +1013,7 @@ def _repack(p: Problem, run_len=0) -> Problem:
         p.Hkv,
         p.D,
         p.page,
-        seed=int(torch.randint(0, 1 << 30, (1,)).item()),
+        seed=int(torch.randint(0, 1 << 30, (1,)).item()) if seed is None else seed,
         run_len=run_len,
     )
     fresh.q, fresh.k_rag, fresh.v_rag = p.q, p.k_rag, p.v_rag
