@@ -7526,8 +7526,8 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             )
             self._max_qo_len = max_qo_len
             self._cutlass_graph_planned = True
-        elif self._backend == "fmha_v2":
-            # fmha_v2 handles planning internally — no JIT module plan needed
+        elif self._backend in ("fmha_v2", "trtllm-gen"):
+            # Planned above; no JIT module plan needed.
             pass
         elif self._backend not in (
             "cudnn",
