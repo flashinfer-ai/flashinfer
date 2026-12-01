@@ -38,7 +38,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, ClassVar, Optional
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Optional, Sequence
 
 if TYPE_CHECKING:
     import torch
@@ -140,6 +140,8 @@ class MoEEpDispatchResult:
     All tensors have ``ep_size * tokens_per_rank`` rows (see the module
     docstring for the row contract). They may be views into backend-owned
     buffers that stay valid until the matching :meth:`combine`.
+    ``extra_payloads`` holds the received rows of the dispatch's
+    ``extra_payloads``, in their order.
     """
 
     hidden_states: "torch.Tensor"
@@ -148,6 +150,7 @@ class MoEEpDispatchResult:
     tokens_per_rank: int
     hidden_states_scale: "torch.Tensor | None" = None
     eplb_gathered_stats: "torch.Tensor | None" = None
+    extra_payloads: "tuple[torch.Tensor, ...]" = ()
 
 
 class MoEEpCommunication(ABC):
@@ -218,6 +221,7 @@ class MoEEpCommunication(ABC):
         hidden_states_scale: "torch.Tensor | None" = None,
         runtime_max_tokens_per_rank: Optional[int] = None,
         eplb_local_stats: "torch.Tensor | None" = None,
+        extra_payloads: "Sequence[torch.Tensor]" = (),
     ) -> MoEEpDispatchResult:
         """Send each token to the ranks that own its selected experts.
 
@@ -242,6 +246,11 @@ class MoEEpCommunication(ABC):
         eplb_local_stats : torch.Tensor, optional
             This rank's expert-load statistics, all-gathered alongside the
             dispatch by backends that support it.
+        extra_payloads : Sequence[torch.Tensor]
+            Further ``[local_num_tokens, *]`` per-token tensors of any dtype,
+            forwarded row-aligned with ``hidden_states``, bytes unchanged.
+            Every rank passes the same number of them, with the same row
+            widths and dtypes, in a step.
         """
 
     @abstractmethod
