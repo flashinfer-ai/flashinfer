@@ -232,6 +232,17 @@ misaligned view, raises on that rank and leaves its peer waiting in the
 kernel.  Pass ``residual_out`` and ``norm_out``, and keep every tensor 16-byte
 aligned, so that the call allocates nothing.
 
+Eager calls of the kernel on one device run one at a time, in the order the
+host issues them, also across streams; calls issued concurrently from several
+host threads must be issued in the same order on every rank.  Calls captured in
+a CUDA graph are not reordered: a replay follows the stream it is replayed on.
+Like any collective whose kernels spin on peer ranks, the MNNVL CuTe DSL
+kernels and NCCL included, two graphs that contain these collectives, or a
+graph and an eager call, must not run concurrently on different streams unless
+the caller orders them, for example with an event.  Otherwise the ranks can
+start them in different orders, and since the kernel occupies every SM and
+waits on its peer, they can deadlock.
+
 ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` is read in two places; set it
 identically on every rank.  At creation it is read in the ranks' vote, so only
 inside the envelope above: ``backend="auto"`` then returns the stock workspace,
