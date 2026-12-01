@@ -25022,14 +25022,24 @@ def prefill_v6_launch(
     alt_name = _E2_ALT_PROGRAMS.get(arch) if state_dtype == "f32" and not pool else None
     e2 = 0 if alt_name is None else _E2_NATIVE_FLAGS.get(E2_MODE, 0)
     # ZX ROUTE: a batch of a class takes neither the slow-gate pass nor hybrid rows (closed form, before any search)
-    zx_hit = None
+    zx_hit = zx_out = None
     if (
         _ZX_ON
         and state_dtype == "f32"
         and not pool
         and len(data) // width - 2 <= _ZX_MAX_ONES.get(arch, -1)
     ):
-        zx_hit = _zx_match(data, width, H, arch, total)
+        route = _zx_native_route(native)
+        if route is not None:
+            # the class and its ZX table in one native call (bit for bit _zx_match and zx_launch)
+            zx_out = route(
+                data, width, H, sm, total, _ZX_ROUTE_WORDS[arch], _ZX_RATE_WORDS[arch]
+            )
+            q, k = _ZX_ROUTE_HEAD.unpack_from(zx_out)
+            if q >= 0:
+                zx_hit = (q, _ZX_ROUTE_CLASSES[arch][k])
+        else:
+            zx_hit = _zx_match(data, width, H, arch, total)
         if zx_hit is not None:
             e2 = 0
     if native is not None:
@@ -25113,21 +25123,37 @@ def prefill_v6_launch(
         program = alt_name
         candidate = candidate + ("/e2f" if e2 & V6_NATIVE_E2_FORCE else "/e2")
     zx = None
-    if zx_hit is not None and not taken:
+    # the routed call's C program: the plan's program built with the grid dependency wait (pdl_wait)
+    twin = _ZX_C_PROGRAMS.get(program) if zx_hit is not None and not taken else None
+    if twin is not None:
         q, cls = zx_hit
-        zx = zx_launch(arch, H, sm, q, data, width, total, cls)
-        # the routed call's C program: the plan's program built with the grid dependency wait (pdl_wait)
-        twin = _ZX_C_PROGRAMS.get(program)
-        if zx is not None and twin is None:
-            zx = None
+        if zx_out is not None:
+            if len(zx_out) > _ZX_ROUTE_HEAD.size:
+                zx = _zx_routed(
+                    _ZX_PROGRAMS[arch][cls[5]],
+                    H,
+                    q,
+                    zx_out,
+                    data,
+                    width,
+                    words,
+                    ("zx", *key, cls),
+                )
+        else:
+            zx = zx_launch(arch, H, sm, q, data, width, total, cls)
+            if zx is not None:
+                at = (
+                    -(-len(zx.words) // (4 * ZX_TABLE_ALIGN_WORDS))
+                    * ZX_TABLE_ALIGN_WORDS
+                )
+                zx = zx._replace(
+                    joint=zx.words + bytes(4 * at - len(zx.words)) + bytes(words),
+                    at=at,
+                    ident=("zx", *key, cls),
+                )
         if zx is not None:
             program = twin
             candidate = candidate + "/zx"
-            # one item table for both programs: the C program's words, then (aligned) the ZX program's
-            at = -(-len(words) // (4 * ZX_TABLE_ALIGN_WORDS)) * ZX_TABLE_ALIGN_WORDS
-            zx = zx._replace(
-                joint=bytes(words) + bytes(4 * at - len(words)) + zx.words, at=at
-            )
     # every field positional (rows_name, num_rows, rows_at, flags): the uncached call's cheapest form
     launch = V6Launch(
         program, candidate, split, grid, count, words, None, 0, 0, kflags, zx
@@ -25500,7 +25526,7 @@ ZX_XSLOT_BYTES = 2 * 64 * 128 * 2  # one X image slot
 ZX_TMAP_SLOT_BYTES = (
     128  # a CTA's tensormap slot in tmap_ws (the mode word follows the grid's)
 )
-ZX_TABLE_ALIGN_WORDS = 32  # the ZX program's items start this many words aligned after the C program's in one table
+ZX_TABLE_ALIGN_WORDS = 32  # the C program's items start this many words aligned after the ZX program's in one table
 
 
 def _zx_programs(arch: str) -> dict[int, str]:
@@ -25550,9 +25576,9 @@ _ZX_TABLES: dict[tuple, Any] = {}
 
 
 def _zx_index(classes: dict[str, tuple[tuple[int, ...], ...]]):
-    """Per arch: the most 1-token sequences of any class, and ``(heads, 1-token count) -> classes`` (those whose
-    program ships)."""
-    most, by = {}, {}
+    """Per arch: the most 1-token sequences of any class, ``(heads, 1-token count) -> classes`` (those whose
+    program ships), and those classes in table order (the native zx_route's words and tuples)."""
+    most, by, shipped = {}, {}, {}
     for arch, cls in classes.items():
         progs = _ZX_PROGRAMS.get(arch, {})
         most[arch] = max((c[4] for c in cls), default=-1)
@@ -25563,10 +25589,21 @@ def _zx_index(classes: dict[str, tuple[tuple[int, ...], ...]]):
             for d in range(c[3], c[4] + 1):
                 table.setdefault((c[0], d), []).append(c)
         by[arch] = {k: tuple(v) for k, v in table.items()}
-    return most, by
+        shipped[arch] = tuple(c for c in cls if c[5] in progs)
+    return most, by, shipped
 
 
-_ZX_MAX_ONES, _ZX_BY_KEY = _zx_index(ZX_CLASSES)
+def _zx_route_words(
+    shipped: dict[str, tuple[tuple[int, ...], ...]],
+) -> dict[str, bytes]:
+    return {
+        arch: b"".join(struct.pack("<12q", *c) for c in cls)
+        for arch, cls in shipped.items()
+    }
+
+
+_ZX_MAX_ONES, _ZX_BY_KEY, _ZX_ROUTE_CLASSES = _zx_index(ZX_CLASSES)
+_ZX_ROUTE_WORDS = _zx_route_words(_ZX_ROUTE_CLASSES)
 
 
 def set_zx_route(
@@ -25574,10 +25611,11 @@ def set_zx_route(
 ) -> None:
     """Switch ZX ROUTE on or off for later launches (and replace the class table when ``classes`` is given); the
     cached launches are dropped."""
-    global _ZX_ON, _ZX_MAX_ONES, _ZX_BY_KEY
+    global _ZX_ON, _ZX_MAX_ONES, _ZX_BY_KEY, _ZX_ROUTE_CLASSES, _ZX_ROUTE_WORDS
     _ZX_ON = bool(on)
     if classes is not None:
-        _ZX_MAX_ONES, _ZX_BY_KEY = _zx_index(classes)
+        _ZX_MAX_ONES, _ZX_BY_KEY, _ZX_ROUTE_CLASSES = _zx_index(classes)
+        _ZX_ROUTE_WORDS = _zx_route_words(_ZX_ROUTE_CLASSES)
     clear_plan_caches()
 
 
@@ -25585,8 +25623,9 @@ class ZxLaunch(NamedTuple):
     """The ZX program's launch of a routed call: the program, its grid, row count and item words, its tile capacity
     (``tcap``), the bytes of its tile workspace and workspace, the byte offset and count of the workspace's flag words
     (zero at launch, left zero by the device), the call's long sequence ``q`` (the probe's), the call's one item
-    table (the C program's words, then from word ``at`` the ZX program's: one upload for both) and ``q``'s tokens
-    ``q_start .. q_end`` (the host offsets: the probe's window bounds)."""
+    table (the ZX program's words, then from word ``at`` the C program's: one upload for both), ``q``'s tokens
+    ``q_start .. q_end`` (the host offsets: the probe's window bounds) and the joint table's cache identity (the
+    call's plan key: the table is a function of it)."""
 
     name: str
     grid: int
@@ -25602,6 +25641,7 @@ class ZxLaunch(NamedTuple):
     at: int = 0
     q_start: int = 0
     q_end: int = 0
+    ident: tuple = ()
 
 
 def _zx_match(data: bytes, width: int, H: int, arch: str, total: int):
@@ -25719,6 +25759,62 @@ def _zx_result(
 
 
 _ZX_NATIVE_HEADER = struct.Struct("<5i")
+_ZX_ROUTE_HEAD = struct.Struct(
+    "<2i"
+)  # the native zx_route's q (-1: no class) and class index
+
+
+def _zx_routed(
+    name: str,
+    H: int,
+    q: int,
+    out: bytes,
+    data: bytes,
+    width: int,
+    words: bytes,
+    ident: tuple,
+) -> ZxLaunch:
+    """The ZxLaunch of a routed call from the native ``zx_route`` result ``out`` (its class's table), with the call's
+    one item table (the ZX program's words, then from word ``at`` the C program's ``words``: the probe's source; the
+    ZX launch reads the table from its start), ``q``'s host token range and the table's cache identity ``ident`` (the
+    call's plan key and class: the table is a function of them). The sizes are ``_zx_result``'s."""
+    head = _ZX_ROUTE_HEAD.size
+    grid, n_items, tcap, P, _n = _ZX_NATIVE_HEADER.unpack_from(out, head)
+    zw = bytes(out[head + _ZX_NATIVE_HEADER.size :])
+    at = -(-len(zw) // (4 * ZX_TABLE_ALIGN_WORDS)) * ZX_TABLE_ALIGN_WORDS
+    tw0 = n_items * tcap * ZX_C_TILE_BYTES + n_items * ZX_STATE_BYTES
+    nflag = n_items + H * P + 1
+    xs = (tw0 + 4 * nflag + 1023) // 1024 * 1024
+    q_start, q_end = struct.unpack_from("<2q" if width == 8 else "<2i", data, q * width)
+    return ZxLaunch(
+        name,
+        grid,
+        n_items,
+        zw,
+        tcap,
+        max(16, n_items * tcap * ZX_T_TILE_BYTES),
+        xs + H * P * ZX_XSLOT_BYTES,
+        tw0,
+        4 * nflag,
+        q,
+        zw + bytes(4 * at - len(zw)) + bytes(words),
+        at,
+        q_start,
+        q_end,
+        ident,
+    )
+
+
+# the native zx_route of the loaded chooser (resolved once; None without it)
+_ZX_NATIVE_ROUTE: list = []
+
+
+def _zx_native_route(native):
+    if native is None:
+        return None
+    if not _ZX_NATIVE_ROUTE or _ZX_NATIVE_ROUTE[0] is not native:
+        _ZX_NATIVE_ROUTE[:] = [native, getattr(native, "zx_route", None)]
+    return _ZX_NATIVE_ROUTE[1]
 
 
 def zx_launch(
@@ -26058,27 +26154,50 @@ def run_module(
     """
 
     record = MODULES[name]
-    logical = record["logical"]
     grid = launch_grid(record, batch, heads, tiles=tiles, sm_count=sm_count)
-    grid_values = {"grid_x": grid[0], "grid_y": grid[1], "grid_z": grid[2]}
     args = []
-    for kind, key in record["arg_plan"]:
-        if kind == "grid":
-            args.append(grid_values[key])
-            continue
-        logical_name = logical[key]
-        if logical_name not in values:
-            raise ValueError(
-                f"module {name} needs {logical_name!r} (kernel parameter {key!r})"
-            )
-        args.append(values[logical_name])
-    module = load(name, arch if arch is not None else device_arch(device_index))
+    for at, key in _arg_plan(name):
+        if at >= 0:
+            args.append(grid[at])
+        elif key in values:
+            args.append(values[key])
+        else:
+            raise ValueError(f"module {name} needs {key!r}")
+    entry = _entry(name, arch if arch is not None else device_arch(device_index))
     if stream is None:
         with tvm_ffi.use_torch_stream():
-            getattr(module, record["ffi_entry"])(*args)
+            entry(*args)
         return
     with tvm_ffi.use_raw_stream(ffi_cuda_device(device_index), stream):
-        getattr(module, record["ffi_entry"])(*args)
+        entry(*args)
+
+
+# per record: its arguments in kernel order, each (grid axis, "") or (-1, logical name); and the loaded entry of each
+# (record, arch). Constants of the records and of the loaded libraries (as ``load``), not of any call.
+_ARG_PLANS: dict[str, tuple[tuple[int, str], ...]] = {}
+_ENTRIES: dict[tuple[str, str], Any] = {}
+_GRID_AXES = {"grid_x": 0, "grid_y": 1, "grid_z": 2}
+
+
+def _arg_plan(name: str) -> tuple[tuple[int, str], ...]:
+    plan = _ARG_PLANS.get(name)
+    if plan is None:
+        record = MODULES[name]
+        logical = record["logical"]
+        plan = _ARG_PLANS[name] = tuple(
+            (_GRID_AXES[key], "") if kind == "grid" else (-1, logical[key])
+            for kind, key in record["arg_plan"]
+        )
+    return plan
+
+
+def _entry(name: str, arch: str) -> Any:
+    entry = _ENTRIES.get((name, arch))
+    if entry is None:
+        entry = _ENTRIES[(name, arch)] = getattr(
+            load(name, arch), MODULES[name]["ffi_entry"]
+        )
+    return entry
 
 
 # the tvm-ffi device of each CUDA device index (a per-process constant)

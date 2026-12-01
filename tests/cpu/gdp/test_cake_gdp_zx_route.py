@@ -255,6 +255,70 @@ def test_the_native_zx_table_is_the_python_table(arch):
     assert kinds == {(s, e) for s in (0, 1, 2) for e in (False, True)}, kinds
 
 
+@pytest.mark.parametrize("arch", ARCHES)
+def test_the_native_zx_route_is_the_python_match_and_table(arch):
+    """The one-call native zx_route (the launch's): the class of ``_zx_match`` and the table of ``_zx_table``, bit for
+    bit, for every class at its bounds and for batches of no class."""
+    native = loader._v6_native_module()
+    route = loader._zx_native_route(native)
+    if route is None:
+        pytest.skip("the native Blackwell prefill planner does not build here")
+    rng = random.Random(11)
+    hits = 0
+    for cls in loader.ZX_CLASSES[arch]:
+        H, lo, hi, dmin, dmax = cls[:5]
+        batches = [
+            [1] * at + [L] + [1] * (d - at)
+            for L in (lo, (lo + hi) // 2, hi)
+            for d in (dmin, dmax)
+            for at in {0, d, rng.randint(0, d)}
+        ]
+        batches += [
+            [hi, 64],
+            [hi, 0],
+            [0, hi],
+            [1] * dmin + [hi + 1],
+            [1] * dmin + [lo - 1],
+            [1, 1],
+        ]
+        for lengths in batches:
+            cu = _cu(lengths)
+            for sm in (SMS[arch], 100):
+                out = route(
+                    _bytes(cu),
+                    8,
+                    H,
+                    sm,
+                    cu[-1],
+                    loader._ZX_ROUTE_WORDS[arch],
+                    loader._ZX_RATE_WORDS[arch],
+                )
+                q, k = loader._ZX_ROUTE_HEAD.unpack_from(out)
+                hit = loader._zx_match(_bytes(cu), 8, H, arch, cu[-1])
+                if hit is None:
+                    assert q == -1 and len(out) == loader._ZX_ROUTE_HEAD.size, (
+                        lengths,
+                        q,
+                    )
+                    continue
+                assert (q, loader._ZX_ROUTE_CLASSES[arch][k]) == hit, (lengths, q, k)
+                name = loader._ZX_PROGRAMS[arch][hit[1][5]]
+                want = loader._zx_table(name, arch, H, sm, q, tuple(cu), cu[-1], hit[1])
+                if want is None:
+                    assert len(out) == loader._ZX_ROUTE_HEAD.size, (lengths, sm)
+                    continue
+                hits += 1
+                got = loader._zx_routed(name, H, q, out, _bytes(cu), 8, b"\0" * 12, ())
+                assert got.words == want.words, (lengths, sm)
+                assert got[1:10] == want[1:10], (lengths, sm)
+                assert (got.q_start, got.q_end) == (cu[q], cu[q + 1])
+                assert (
+                    got.joint[: len(want.words)] == want.words
+                    and got.joint[4 * got.at :] == b"\0" * 12
+                )
+    assert hits >= len(loader.ZX_CLASSES[arch]), hits
+
+
 def _tiles(zx):
     """Every correction tile word of a ZX table and each CTA's tiles."""
     words = array.array("i", zx.words)
@@ -369,11 +433,11 @@ def test_a_routed_batch_launches_the_plan_and_the_zx_program(arch, route_on):
             assert list(words[at : at + len(cu) + 1]) == [len(cu) - 1, *cu]
             # the joint table
             assert zx.at % loader.ZX_TABLE_ALIGN_WORDS == 0 and 4 * zx.at >= len(
-                launch.words
+                zx.words
             )
-            assert zx.joint[: len(launch.words)] == bytes(launch.words)
-            assert zx.joint[4 * zx.at :] == zx.words and not any(
-                zx.joint[len(launch.words) : 4 * zx.at]
+            assert zx.joint[: len(zx.words)] == zx.words
+            assert zx.joint[4 * zx.at :] == bytes(launch.words) and not any(
+                zx.joint[len(zx.words) : 4 * zx.at]
             )
     cu = _cu([20000, 20000])
     launch = loader.prefill_v6_launch(

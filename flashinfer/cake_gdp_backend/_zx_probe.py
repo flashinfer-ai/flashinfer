@@ -25,7 +25,6 @@ import hashlib
 from pathlib import Path
 from typing import Any
 
-import torch
 
 _SOURCE = Path(__file__).with_name("cake_gdp_zx_probe.cu")
 _GENCODE = {
@@ -60,10 +59,14 @@ def zx_probe_available(arch: str) -> bool:
 
 
 def zx_probe(
-    gate: torch.Tensor,
-    ctab: torch.Tensor,
-    out: torch.Tensor,
-    workspace: torch.Tensor,
+    gate: int,
+    ctab: int,
+    ctab_words: int,
+    out: int,
+    out_words: int,
+    mode: int,
+    flags: int,
+    flag_words: int,
     *,
     rs: int,
     re: int,
@@ -72,33 +75,29 @@ def zx_probe(
     window: int,
     windows: int,
     bound: int,
-    mode_at: int,
-    flag_at: int,
-    flag_bytes: int,
     csr_at: int,
     csr_words: int,
     arch: str,
     device_index: int,
     stream: int,
 ) -> None:
-    """The probe launch on the raw CUDA stream ``stream`` of device ``device_index`` (capturable), from the operands'
-    device addresses: ``out`` (int32) receives the C program's item table (words ``0 .. len(ctab)``: ``ctab``, on a
-    slow call with the CTA list offsets, words ``csr_at .. csr_at + csr_words``, zero) and the call's mode (word
-    ``mode_at``: 1 slow, 0 fast) from ``windows`` windows of ``window`` tokens spread evenly over the tokens
-    ``rs .. re`` of the long sequence (the plan's host offsets; ``gate`` f32 [T, heads] dense); on a slow call the ZX
-    workspace's flag words (``flag_bytes`` from byte ``flag_at`` of ``workspace``) are zeroed. The launch follows every
-    earlier launch of ``stream`` and lets the next launch (the C program, a programmatic dependent) start at once."""
+    """The probe launch on the raw CUDA stream ``stream`` of device ``device_index`` (capturable), from device
+    addresses (no tensor per call): ``out`` (int32, ``out_words`` words) receives the C program's item table (words
+    ``0 .. ctab_words`` of ``ctab``, on a slow call with the CTA list offsets, words ``csr_at .. csr_at + csr_words``,
+    zero), the int32 word at ``mode`` the call's mode (1 slow, 0 fast) from ``windows`` windows of ``window`` tokens
+    spread evenly over the tokens ``rs .. re`` of the long sequence (the plan's host offsets; ``gate`` f32
+    [T, heads] dense); on a slow call the ZX workspace's ``flag_words`` flag words at ``flags`` are zeroed. The launch
+    follows every earlier launch of ``stream`` and lets the next launch (the C program, a programmatic dependent)
+    start once the mode is decided."""
 
-    if flag_at + flag_bytes > workspace.numel() or flag_bytes % 4:
-        raise ValueError("the probe's flag words lie outside the ZX workspace")
     _module(arch).run(
-        gate.data_ptr(),
-        ctab.data_ptr(),
-        ctab.numel(),
-        out.data_ptr(),
-        out.numel(),
-        workspace.data_ptr() + flag_at,
-        flag_bytes // 4,
+        gate,
+        ctab,
+        ctab_words,
+        out,
+        out_words,
+        flags,
+        flag_words,
         rs,
         re,
         heads,
@@ -106,7 +105,7 @@ def zx_probe(
         window,
         windows,
         bound,
-        mode_at,
+        mode,
         csr_at,
         csr_words,
         device_index,

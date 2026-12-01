@@ -2856,17 +2856,14 @@ void ReleaseWord(void* word) { __atomic_store_n(static_cast<int32_t*>(word), 1, 
 
 constexpr i64 kZxSchedRR = 0, kZxSchedLS = 1, kZxSchedSG = 2;
 
-CAKE_ZX_NO_CONTRACT tvm::ffi::Bytes ZxTable(tvm::ffi::Bytes offsets, int64_t width, int64_t q,
-                                            int64_t H, int64_t sm, int64_t total,
-                                            tvm::ffi::Bytes cls_words, tvm::ffi::Bytes rate_words) {
+// The table of ``ZxTable`` from the read words (``cls`` the class's 12 words), written to ``out``
+// from word ``prefix`` on (``out`` resized); false (``out`` unchanged) when the layout does not
+// fit.
+CAKE_ZX_NO_CONTRACT bool ZxTableInto(Vec<int32_t>& out, size_t prefix, const Vec<i64>& cu, i64 q,
+                                     i64 H, i64 sm, i64 total, const i64* cls, const Vec<i64>& rt) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
-  tls_arena.Reset();
-  const Vec<i64> cu = ReadInts(offsets, width, "offsets");
-  const Vec<i64> cls = ReadInts(cls_words, 8, "zx class");
-  const Vec<i64> rt = ReadInts(rate_words, 8, "zx rates");
-  TVM_FFI_ICHECK(cls.size() == 12 && rt.size() == 6) << "cake_gdp_v6_plan: zx words";
   const i64 N = static_cast<i64>(cu.size()) - 1;
   TVM_FFI_ICHECK(q >= 0 && q < N) << "cake_gdp_v6_plan: zx q out of range";
   auto clamp = [&](i64 c) { return std::min(std::max<i64>(c, 0), total); };
@@ -2878,7 +2875,7 @@ CAKE_ZX_NO_CONTRACT tvm::ffi::Bytes ZxTable(tvm::ffi::Bytes offsets, int64_t wid
   const i64 NB = std::max(H, (nbase + 1) / 2);
   i64 P = 1 + (sm - NB) / H;
   const i64 blocks = (length + 63) / 64;
-  if (P < 2 || blocks < P) return tvm::ffi::Bytes();
+  if (P < 2 || blocks < P) return false;
   const double bal = cls[6] / 1000.0, sg = cls[7] / 1000.0, tau = cls[9] / 1000.0,
                sig = cls[10] / 1000.0;
   const i64 sched = cls[8];
@@ -2897,7 +2894,7 @@ CAKE_ZX_NO_CONTRACT tvm::ffi::Bytes ZxTable(tvm::ffi::Bytes offsets, int64_t wid
       --sb;
       ab = blocks - sb * (P - 1);
     }
-    if (ab < 1) return tvm::ffi::Bytes();
+    if (ab < 1) return false;
     cuts.push_back(0);
     spans.push_back(ab);
     for (i64 p = 0; p < P - 1; ++p) {
@@ -2934,16 +2931,16 @@ CAKE_ZX_NO_CONTRACT tvm::ffi::Bytes ZxTable(tvm::ffi::Bytes offsets, int64_t wid
       spans.push_back(bounds[i + 1] - bounds[i]);
     }
     for (i64 v : spans)
-      if (v < 1) return tvm::ffi::Bytes();
+      if (v < 1) return false;
   }
   const i64 ab = spans[0];
   P = static_cast<i64>(spans.size());
-  if (P < 2 || ns > P - 1) return tvm::ffi::Bytes();
+  if (P < 2 || ns > P - 1) return false;
   const i64 S = NB - H;
   const i64 nones = H * d;
   const i64 grid = H + std::min(S, nones) + H * (P - 1);
   const i64 rest = nones - std::min(S, nones);
-  if (grid > sm || rest > NB) return tvm::ffi::Bytes();
+  if (grid > sm || rest > NB) return false;
   const i64 n_items = grid + rest;
   Vec<int32_t> rows;
   rows.reserve(4 * n_items);
@@ -2966,11 +2963,18 @@ CAKE_ZX_NO_CONTRACT tvm::ffi::Bytes ZxTable(tvm::ffi::Bytes offsets, int64_t wid
   Vec<i64> roles(grid, -1);
   for (i64 h = 0; h < H; ++h)
     for (i64 js = 0; js < ns; ++js) roles[NB + h * (P - 1) + js] = (h << 8) | js;
-  // the correction tiles in assignment order and their CTAs (each CTA's list in that order)
-  Vec<int32_t> tw, tc;
+  // the correction tiles in assignment order and their CTAs (each CTA's list in that order): one
+  // tile per two blocks of each (segment, unit), so their count is known before the schedule
+  i64 ntiles = 0;
+  for (i64 p = 1; p < P; ++p) ntiles += H * ((spans[p] + 1) / 2);
+  Vec<int32_t> tw(ntiles), tc(ntiles);
+  int32_t* const twp = tw.data();
+  int32_t* const tcp = tc.data();
+  i64 nput = 0;
   auto put = [&](i64 c, int32_t w) {
-    tw.push_back(w);
-    tc.push_back(static_cast<int32_t>(c));
+    twp[nput] = w;
+    tcp[nput] = static_cast<int32_t>(c);
+    ++nput;
   };
   auto tile_word = [&](i64 u, i64 p, i64 b) {
     const i64 nb = std::min<i64>(2, spans[p] - b);
@@ -3066,46 +3070,109 @@ CAKE_ZX_NO_CONTRACT tvm::ffi::Bytes ZxTable(tvm::ffi::Bytes offsets, int64_t wid
       for (i64 t = 0; t < g.nb; ++t) put(c, tile_word(g.u, g.p, g.b0 + 2 * t));
     }
   }
+  TVM_FFI_ICHECK(nput == ntiles) << "cake_gdp_v6_plan: zx tile count";
   const i64 tcap = 3 * *std::max_element(spans.begin() + 1, spans.end());
   // each CTA's tiles, in assignment order (a counting sort by CTA)
-  const i64 ntiles = static_cast<i64>(tw.size());
   Vec<i64> toff(grid + 1, 0);
-  for (int32_t c : tc) ++toff[c + 1];
+  for (i64 k = 0; k < ntiles; ++k) ++toff[tcp[k] + 1];
   for (i64 c = 0; c < grid; ++c) toff[c + 1] += toff[c];
-  Vec<int32_t> sorted(ntiles);
-  {
-    Vec<i64> at(toff.begin(), toff.end() - 1);
-    for (i64 k = 0; k < ntiles; ++k) sorted[at[tc[k]]++] = tw[k];
-  }
-  // the item words: rows, the planned offsets, the tail table (tiles of four words)
-  Vec<int32_t> out;
-  out.reserve(5 + rows.size() + 1 + cu.size() + 4 + 3 * H + 4 * ntiles + 2 * grid + 1);
-  for (i64 v : {grid, n_items, tcap, P, i64{0}}) out.push_back(static_cast<int32_t>(v));
-  out.insert(out.end(), rows.begin(), rows.end());
-  out.push_back(static_cast<int32_t>(N));
-  for (i64 c : cu) out.push_back(static_cast<int32_t>(c));
-  out.push_back(static_cast<int32_t>(H));
-  out.push_back(static_cast<int32_t>(ns));
-  out.push_back(static_cast<int32_t>(ntiles));
-  out.push_back(static_cast<int32_t>(P));
+  // the item words: [grid, rows, tcap, P, words], then the rows, the planned offsets, the tail
+  // table (tiles of four words), written in place
+  const i64 nrows = static_cast<i64>(rows.size());
+  const i64 ncu = static_cast<i64>(cu.size());
+  const i64 total_words = 5 + nrows + 1 + ncu + 4 + 3 * H + 4 * ntiles + (grid + 1) + grid;
+  out.resize(prefix + total_words);
+  int32_t* o = out.data() + prefix;
+  for (i64 v : {grid, n_items, tcap, P, total_words - 5}) *o++ = static_cast<int32_t>(v);
+  std::memcpy(o, rows.data(), sizeof(int32_t) * nrows);
+  o += nrows;
+  *o++ = static_cast<int32_t>(N);
+  for (i64 c : cu) *o++ = static_cast<int32_t>(c);
+  *o++ = static_cast<int32_t>(H);
+  *o++ = static_cast<int32_t>(ns);
+  *o++ = static_cast<int32_t>(ntiles);
+  *o++ = static_cast<int32_t>(P);
   for (i64 h = 0; h < H; ++h) {
-    out.push_back(static_cast<int32_t>(h));
-    out.push_back(static_cast<int32_t>(NB + h * (P - 1)));
-    out.push_back(static_cast<int32_t>(P));
+    *o++ = static_cast<int32_t>(h);
+    *o++ = static_cast<int32_t>(NB + h * (P - 1));
+    *o++ = static_cast<int32_t>(P);
   }
-  for (int32_t w : sorted) {
-    const i64 u = w >> 21, nb = ((w >> 20) & 1) + 1, p = (w >> 12) & 255, b = w & 4095;
-    const i64 it = NB + u * (P - 1) + p - 1;
-    const i64 tok = (cuts[p] + b) * 64;
-    const i64 nval = std::max<i64>(0, std::min<i64>(nb * 64, length - tok));
-    out.push_back(w);
-    out.push_back(static_cast<int32_t>(it * tcap + b));
-    out.push_back(static_cast<int32_t>(s0 + tok));
-    out.push_back(static_cast<int32_t>((nval << 8) | u));
+  {
+    int32_t* const tiles = o;
+    Vec<i64> at(toff.begin(), toff.end() - 1);
+    i64* const atp = at.data();
+    for (i64 k = 0; k < ntiles; ++k) {
+      const int32_t w = twp[k];
+      const i64 u = w >> 21, nb = ((w >> 20) & 1) + 1, p = (w >> 12) & 255, b = w & 4095;
+      const i64 it = NB + u * (P - 1) + p - 1;
+      const i64 tok = (cuts[p] + b) * 64;
+      const i64 nval = std::max<i64>(0, std::min<i64>(nb * 64, length - tok));
+      int32_t* d = tiles + 4 * atp[tcp[k]]++;
+      d[0] = w;
+      d[1] = static_cast<int32_t>(it * tcap + b);
+      d[2] = static_cast<int32_t>(s0 + tok);
+      d[3] = static_cast<int32_t>((nval << 8) | u);
+    }
+    o = tiles + 4 * ntiles;
   }
-  for (i64 c = 0; c <= grid; ++c) out.push_back(static_cast<int32_t>(toff[c]));
-  for (i64 c = 0; c < grid; ++c) out.push_back(static_cast<int32_t>(roles[c]));
-  out[4] = static_cast<int32_t>(out.size() - 5);
+  for (i64 c = 0; c <= grid; ++c) *o++ = static_cast<int32_t>(toff[c]);
+  for (i64 c = 0; c < grid; ++c) *o++ = static_cast<int32_t>(roles[c]);
+  TVM_FFI_ICHECK(o == out.data() + prefix + total_words) << "cake_gdp_v6_plan: zx table size";
+  return true;
+}
+
+tvm::ffi::Bytes ZxTable(tvm::ffi::Bytes offsets, int64_t width, int64_t q, int64_t H, int64_t sm,
+                        int64_t total, tvm::ffi::Bytes cls_words, tvm::ffi::Bytes rate_words) {
+  tls_arena.Reset();
+  const Vec<i64> cu = ReadInts(offsets, width, "offsets");
+  const Vec<i64> cls = ReadInts(cls_words, 8, "zx class");
+  const Vec<i64> rt = ReadInts(rate_words, 8, "zx rates");
+  TVM_FFI_ICHECK(cls.size() == 12 && rt.size() == 6) << "cake_gdp_v6_plan: zx words";
+  Vec<int32_t> out;
+  if (!ZxTableInto(out, 0, cu, q, H, sm, total, cls.data(), rt)) return tvm::ffi::Bytes();
+  return Words(out);
+}
+
+// ZX ROUTE in one call (``prefill_v6_launch``): the class of a call (``_zx_match``: one sequence of
+// more than one token beside 1-token ones, the first of ``classes`` (12 words each, the shipped
+// classes of the arch in table order) whose heads, 1-token count and length range hold it) and its
+// ZX table. The result: [q, class index] (q -1: no class), then ``ZxTable``'s words when the
+// class's layout fits.
+tvm::ffi::Bytes ZxRoute(tvm::ffi::Bytes offsets, int64_t width, int64_t H, int64_t sm,
+                        int64_t total, tvm::ffi::Bytes class_words, tvm::ffi::Bytes rate_words) {
+  tls_arena.Reset();
+  const Vec<i64> cu = ReadInts(offsets, width, "offsets");
+  const Vec<i64> cls = ReadInts(class_words, 8, "zx classes");
+  const Vec<i64> rt = ReadInts(rate_words, 8, "zx rates");
+  TVM_FFI_ICHECK(cls.size() % 12 == 0 && rt.size() == 6) << "cake_gdp_v6_plan: zx words";
+  Vec<int32_t> out(2, -1);
+  const i64 N = static_cast<i64>(cu.size()) - 1;
+  auto clamp = [&](i64 c) { return std::min(std::max<i64>(c, 0), total); };
+  i64 start = N >= 0 ? clamp(cu[0]) : 0, q = -1, length = 0, ones = 0;
+  for (i64 i = 1; i <= N; ++i) {
+    const i64 raw = cu[i];
+    const i64 ln = std::min(std::max(raw, start), total) - start;
+    start = clamp(raw);
+    if (ln == 1) {
+      ++ones;
+    } else if (q >= 0 || ln == 0) {
+      return Words(out);
+    } else {
+      q = i - 1;
+      length = ln;
+    }
+  }
+  if (q < 0) return Words(out);
+  const i64 ncls = static_cast<i64>(cls.size()) / 12;
+  for (i64 k = 0; k < ncls; ++k) {
+    const i64* c = cls.data() + 12 * k;
+    if (c[0] == H && c[3] <= ones && ones <= c[4] && c[1] <= length && length <= c[2]) {
+      out[0] = static_cast<int32_t>(q);
+      out[1] = static_cast<int32_t>(k);
+      ZxTableInto(out, 2, cu, q, H, sm, total, c, rt);
+      return Words(out);
+    }
+  }
   return Words(out);
 }
 
@@ -3119,3 +3186,4 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_hybrid_launch, V6HybridLaunch);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_hybrid_pair, V6HybridPair);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_release_hook, V6ReleaseHook);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(zx_table, ZxTable);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(zx_route, ZxRoute);
