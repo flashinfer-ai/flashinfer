@@ -246,6 +246,7 @@ SWAPS_DIMS = (64, 128, 256)  # head dims the Swaps-AB kernel implements
 GATHER_PAGE_MAX = {
     64: 2,
     128: 4,
+    256: 4,
 }  # per head dim: paged pools of at most this many keys per page take the gather body (measured faster than the Swaps
 # body's boxes there; at D = 64 the boxes of 4-key pages are as fast)
 GATHER_MIN_UNITS_PER_SM = 0  # under "auto": the fused unit count per SM from which the gather body is selected (0: every batch)
