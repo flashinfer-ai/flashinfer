@@ -1785,6 +1785,57 @@ def test_plan_takes_an_sm_scale_whose_constant_needs_the_key_scale():
             planned(bad)
 
 
+def test_lowbit_kernels_have_no_split_placement():
+    """The split placement of small pages (three issuing warps, run boxes) and the gather decode body are the bf16 class's:
+    a low-bit kernel stages raw bytes through its load warp alone at every page size, and its name carries neither."""
+    pytest.importorskip("cutlass")
+    from flashinfer.attention.batch_invariant.blocks.compile import kernel_name
+
+    for page in (1, 2, 4):
+        assert "_sp" in kernel_name(128, 4, page, 4)
+        for fmt in spec.KV_FMTS:
+            if fmt == "bf16":
+                continue
+            name = kernel_name(128, 4, page, 4, kv_fmt=fmt)
+            assert name == f"attn_d128_g4_p{page}_s4_w1_kv{fmt}", name
+    for D in spec.HEAD_DIMS:
+        cfg = engine.default_config(D, kv_fmt="e4m3")
+        assert cfg.small == "rep" and cfg.well_formed(D, lowbit=True)
+        assert not replace(cfg, small="swap").well_formed(D, lowbit=True)
+
+
+@needs_device
+@pytest.mark.parametrize("page", [1, 4])
+@pytest.mark.parametrize("kind", ["e4m3", "nvfp4"])
+def test_lowbit_small_page_decode_runs_the_row_body(kind, page, monkeypatch):
+    """A low-bit decode over a pool of small pages -- the geometry where the bf16 class takes the gather body -- is planned
+    for the row body whatever decode body is forced, launches no Swaps-path kernel, and gives the rows of the ragged
+    prefill of the same keys bit for bit."""
+    from tests.attention.test_batch_invariant_attention import _record_kernel_names
+
+    names = _record_kernel_names(monkeypatch)
+    q_lens, kv_lens = [1, 1, 1, 1], [700, 2500, 130, 1025]
+    if kind == "nvfp4":
+        fp = fp4_problem(q_lens, kv_lens, 32, 8, 128, page, 31)
+        want = bits(fp4_run_ragged_prefill(fp))
+        runs = [fp4_run_decode(fp)]
+        with engine.decode_body("gather"):
+            runs.append(fp4_run_decode(fp))
+    else:
+        lp = problem(q_lens, kv_lens, 32, 8, 128, page, 31, E4)
+        want = bits(run_ragged_prefill(lp))
+        runs = [run_decode(lp)]
+        with engine.decode_body("gather"):
+            runs.append(run_decode(lp))
+    for out, last in runs:
+        assert torch.equal(bits(out), want[last])
+    body = [n for n in names if not n.startswith("attn_fixup")]
+    assert body and all(
+        f"_kv{kind}" in n and "swaps" not in n and "_sp" not in n and "_ga" not in n
+        for n in body
+    ), names
+
+
 # ------------------------------------------------------------------------------------------------------ scale edge cases
 def test_scale_constants_outside_binary32_are_refused():
     """``engine.check_sm_scale`` / ``engine.check_v_scale`` are the one place the scales of the chain are checked: the constant
