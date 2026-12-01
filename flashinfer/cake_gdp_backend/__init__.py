@@ -2149,7 +2149,7 @@ def _copy_stream(index: int, device: torch.device) -> torch.cuda.Stream:
 # graph or another stream of the same capture.  Replays of one graph must not overlap each other.  A captured
 # buffer is kept for the life of the process while all such kept buffers stay within ``_GRAPH_KEEP_BYTES`` (a split
 # workspace is a few KiB): a graph that retains a CUDA user object pays about 2 us at every replay, as the driver
-# tracks each launch's completion for the object.  Past that budget (large ZX route buffers, or very many captures)
+# tracks each launch's completion for the object.  Past that budget (very many captures)
 # the graph retains a user object whose destructor (the native planner's ``v6_release_hook``, no CUDA call) sets a
 # word once the graph and every executable graph of it are destroyed and their launches done; the next capture or
 # workspace growth then drops the buffers of released graphs (``_release_split_workspaces``).  Without the hook a
@@ -2234,8 +2234,6 @@ def _release_split_workspaces() -> None:
     _SPLIT_WS_IN_GRAPHS[:] = [x for x in _SPLIT_WS_IN_GRAPHS if id(x[0]) not in gone]
     for key in [k for k, (buf, _zero) in _SPLIT_WS_CAPTURED.items() if id(buf) in gone]:
         del _SPLIT_WS_CAPTURED[key]
-    for key in [k for k, bufs in _ZX_BUFS_CAPTURED.items() if id(bufs.route) in gone]:
-        del _ZX_BUFS_CAPTURED[key]
 
 
 def _split_workspace(
@@ -2290,12 +2288,15 @@ def _split_workspace(
 
 
 # ZX ROUTE (see the registry): a routed call's route words (the ZX program's tensormap slots, the mode word after them
-# and the probe's copy of the C program's item table) and the ZX program's tile workspace and workspace. As the split
-# workspace: eager calls take the resident buffers of their (device, stream), replaced by larger ones on demand; a CUDA
-# graph capture takes the warmed buffers of the capturing stream (else buffers of its own), shared by the capture's
-# routed calls on that stream (stream-ordered) and kept as a captured split workspace is. No buffer needs zeros at the
-# launch: the probe writes the route words and, on a slow call, zeroes the workspace's flag words; every other word is
-# scratch the launch writes before it reads.
+# and the probe's copy of the C program's item table) and the ZX program's tile workspace and workspace. No buffer
+# needs zeros at the launch: the probe writes the route words and, on a slow call, zeroes the workspace's flag words;
+# every other word is scratch the launch writes before it reads, so no word lives from one call to the next. Eager
+# calls take the resident buffers of their (device, stream), replaced by larger ones on demand (stream-ordered). A
+# routed call under CUDA graph capture takes buffers of its own, allocated in the capture as the C program's tensormap
+# workspace is: a capture through torch takes them from the graph's private memory pool, which keeps them as long as
+# the graph lives and gives them to no other work meanwhile, so the graph retains no user object (about 2 us at every
+# replay) for buffers of up to about 530 MiB.  The capture drops the stream's resident buffers (the next eager call on
+# it takes new ones), so the capture and its warm-up hold one set of buffers between them, as before.
 _ZX_SLOT_WORDS = (
     _loader.ZX_TMAP_SLOT_BYTES // 4
 )  # one tensormap slot of the ZX program (int32 words)
@@ -2366,7 +2367,6 @@ class _ZxBufs:
 
 
 _ZX_BUFS_EAGER: dict[tuple[int, int], _ZxBufs] = {}
-_ZX_BUFS_CAPTURED: dict[tuple[int, int, int], _ZxBufs] = {}
 
 
 def _zx_buffers(
@@ -2379,8 +2379,8 @@ def _zx_buffers(
     capturing: bool,
 ) -> _ZxBufs:
     """The buffers of a routed launch (at least ``ctab_words`` words of the C program's copy, ``slots`` tensormap slots
-    and the workspaces' bytes).  ``stream`` is the current stream of ``device`` and ``capturing`` whether it
-    captures."""
+    and the workspaces' bytes): the resident buffers of an eager call's stream, or a captured call's own.  ``stream``
+    is the current stream of ``device`` and ``capturing`` whether it captures."""
 
     def fresh(old):
         sizes = [ctab_words, slots, tws_bytes, cws_bytes]
@@ -2407,28 +2407,9 @@ def _zx_buffers(
     index = device.index or 0
     raw = stream.cuda_stream
     if capturing:
-        capture, graph = _capture_info(raw)
-        key = (index, capture, raw)
-        bufs = _ZX_BUFS_CAPTURED.get(key)
-        if bufs is None or not bufs.fits(ctab_words, slots, tws_bytes, cws_bytes):
-            _release_split_workspaces()
-            warm = _ZX_BUFS_EAGER.get((index, raw))
-            if warm is not None and warm.fits(ctab_words, slots, tws_bytes, cws_bytes):
-                del _ZX_BUFS_EAGER[(index, raw)]
-                bufs = warm
-            else:
-                bufs = fresh(bufs)
-            _ZX_BUFS_CAPTURED[key] = bufs
-            word = _graph_buffer_word(
-                graph,
-                sum(
-                    b.numel() * b.element_size()
-                    for b in (bufs.route, bufs.tws, bufs.cws)
-                ),
-            )
-            for buf in (bufs.route, bufs.tws, bufs.cws):
-                _SPLIT_WS_IN_GRAPHS.append((buf, word))
-        return bufs
+        # the call's own buffers, allocated in the capture (the graph's memory): no user object, nothing kept here
+        _ZX_BUFS_EAGER.pop((index, raw), None)
+        return fresh(None)
     bufs = _ZX_BUFS_EAGER.get((index, raw))
     if bufs is None or not bufs.fits(ctab_words, slots, tws_bytes, cws_bytes):
         _release_split_workspaces()
