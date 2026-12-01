@@ -308,9 +308,16 @@ def _check_auto_split_capture(monkeypatch, other_device_current):
     with torch.cuda.graph(graph), torch.cuda.device(ambient_device):
         fn("auto")
     assert selected[-1] == 16  # No GPU-to-host counts readback during capture.
-    graph.replay()
-    expected, _ = reference(q, k, v, index, kwargs)
-    torch.testing.assert_close(out.float(), expected, atol=0.04, rtol=0.04)
+    for count in (32, 0, 256, 1):
+        kwargs["q2k_block_nums"].fill_(count)
+        out.fill_(torch.nan)
+        with torch.cuda.device(ambient_device):
+            graph.replay()
+        expected, _ = reference(q, k, v, index, kwargs)
+        torch.testing.assert_close(out.float(), expected, atol=0.04, rtol=0.04)
+        if count == 0:
+            assert (out == 0).all()
+    assert selected[-1] == 16  # Replays must retain the captured split policy.
 
 
 @pytest.mark.parametrize("order", [(1, 65), (65, 1)])
@@ -346,7 +353,12 @@ def test_scale_layout_cache_warmup_order(monkeypatch, order):
 
 @pytest.mark.parametrize("name", ["q_scale", "k_scale", "v_scale"])
 @pytest.mark.parametrize("layout", ["aliased", "transposed", "strided", "broadcast"])
-def test_scale_views(name, layout):
+@pytest.mark.parametrize("view_first", [False, True])
+def test_scale_views(monkeypatch, name, layout, view_first):
+    from flashinfer.cute_dsl.sparse import bsa_attn_sm100_blk64 as module
+    from flashinfer.cute_dsl.sparse.bsa_utils.cache_utils import JITCache
+
+    monkeypatch.setattr(module, "_sm100_blk64_compile_cache", JITCache())
     case = inputs(64, 65)
     kwargs = case[-1]
     scale = kwargs[name]
@@ -362,29 +374,52 @@ def test_scale_views(name, layout):
         kwargs[name] = storage[..., 0]
     else:
         kwargs[name] = scale[..., :1].expand_as(scale)
-    actual = check(case)
-    kwargs[name] = kwargs[name].contiguous()
-    contiguous = check(case)
-    for view_result, contiguous_result in zip(actual, contiguous, strict=True):
-        torch.testing.assert_close(view_result, contiguous_result, atol=0, rtol=0)
+    view = kwargs[name]
+    contiguous = view.contiguous()
+    layouts = (view, contiguous) if view_first else (contiguous, view)
+    results = []
+    # Alternate twice so both specializations are exercised again on cache hits.
+    for scale in layouts * 2:
+        kwargs[name] = scale
+        results.append(check(case))
+    for actual in results[1:]:
+        for result, expected in zip(actual, results[0], strict=True):
+            torch.testing.assert_close(result, expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("fp8", [False, True])
 @pytest.mark.parametrize("splits,clc", [(1, False), (1, True), (4, False)])
-def test_negative_logits_with_empty_warp_pair(fp8, splits, clc):
-    case = inputs(64, 65, fp8=fp8)
+@pytest.mark.parametrize("active_blocks", [(), (0,), (1,), (0, 1)])
+def test_negative_logits_with_empty_warp_pair(fp8, splits, clc, active_blocks):
+    case = inputs(65, 65, fp8=fp8)
     q, k, v, _, kwargs = case
     q.copy_(torch.full(q.shape, 4.0, device="cuda").to(q.dtype))
     k.copy_(torch.full(k.shape, -4.0, device="cuda").to(k.dtype))
     v.copy_(torch.ones(v.shape, device="cuda").to(v.dtype))
+    v[:, 64:] = 3.0
     for scale in kwargs.values():
         scale.fill_(1.0)
-    # One block contributes; the other pair and three heads are fully masked.
+    # Exercise either pair, both pairs, and neither; other heads remain empty.
     sizes = torch.zeros((1, 4, 2), device="cuda", dtype=torch.int32)
-    sizes[0, 0, 0] = 64
+    for block in active_blocks:
+        sizes[0, 0, block] = 64
     kwargs["block_sizes"] = sizes
     actual, lse = check(case, splits, clc)
-    torch.testing.assert_close(actual[:, :, 0], torch.ones_like(actual[:, :, 0]))
+    tokens = sum(64 if block == 0 else 1 for block in active_blocks)
+    value = sum(64 if block == 0 else 3 for block in active_blocks) / max(tokens, 1)
+    torch.testing.assert_close(
+        actual[:, :, 0].float(),
+        torch.full_like(actual[:, :, 0], value, dtype=torch.float32),
+        atol=0.008,
+        rtol=0,
+    )
+    if tokens:
+        expected_lse = -16 * 128 / math.sqrt(128) + math.log(tokens)
+        torch.testing.assert_close(
+            lse[:, 0], torch.full_like(lse[:, 0], expected_lse), atol=2e-3, rtol=0
+        )
+    else:
+        assert torch.isneginf(lse).all()
     assert (actual[:, :, 1:] == 0).all()
     assert torch.isneginf(lse[:, 1:]).all()
 

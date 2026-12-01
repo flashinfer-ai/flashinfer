@@ -269,6 +269,45 @@ Suggested targeted CI paths are the four attention files below; the public
 runner also runs the CPU lane. Full-scope CI is not required for these focused
 dispatch, scale-layout and epilogue fixes.
 
+### Boundary-test quality follow-up
+
+The review regressions additionally cover:
+
+- Isolated scale-view cache warmup in both contiguous-first and view-first
+  order, followed by repeated cache hits, for all four Q/K/V scale view layouts.
+- Negative logits with either physical block active, both active, or neither
+  active. A 65-token Q/KV length exercises partial Q and KV tiles. Distinct V
+  values in the full block and one-token tail check weighted output, with an
+  independent analytic LSE check for nonempty rows.
+- Single- and multi-GPU graph replay as active counts change through
+  `32, 0, 256, 1`, including NaN output sentinels and exact zero checks for
+  empty rows.
+
+On B200 with the same isolated CuTe DSL 4.8.1 / TVM-FFI 0.1.16 environment,
+the focused single-GPU selection passed 51 cases; the separate two-GPU capture
+test passed one case. No precompiled `flashinfer-jit-cache` package was installed.
+The existing JIT workspace was reused; these are correctness results, not
+cold-start or performance measurements.
+
+Memcheck passed all 48 scale-view/negative-logit cases with zero errors, using
+CUDA bindings 13.2.0 and `--error-exitcode 99`, without error suppression.
+Changed-file pre-commit hooks passed.
+
+As a negative control, temporary module copies from the first PR commit,
+`06084e97e`, were loaded against the current tests without changing the checkout.
+The cache/aliased-scale/negative-logit selection produced 18 expected failures
+and 14 passes, reproducing stride mismatch, ambiguous scale conversion, and
+incorrect zero outputs. The separate multi-GPU control failed at the active-count
+readback during capture, as expected. SM103/SM107 remain untested on hardware.
+
+```bash
+pytest tests/attention/test_bsa_sage_fp8_sm100.py -q -k 'scale_layout_cache or scale_views or negative_logits or auto_split'
+# Run separately, with at least two supported GPUs visible:
+pytest tests/attention/test_bsa_sage_fp8_multigpu.py -q
+# Use driver-compatible CUDA bindings (13.2.0 in this validation):
+compute-sanitizer --tool memcheck --error-exitcode 99 python -m pytest tests/attention/test_bsa_sage_fp8_sm100.py -q -k 'scale_views or negative_logits'
+```
+
 ## Reproduction
 
 Run from each checkout root in the compatible environment above. Copy the same
