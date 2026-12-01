@@ -643,8 +643,26 @@ def _det_decode_candidate(k: int, n: int, num_topk: int) -> bool:
     return is_sm120_det_decode_supported(
         num_tokens=1,
         hidden_size=k,
-        intermediate_size=n,
+        intermediate_size=_det_decode_extent(n),
         top_k=num_topk,
+    )
+
+
+def _det_decode_extent(n: int) -> int:
+    """Intermediate extent the det_decode launch sees (the static family's ``family_n``).
+
+    Single-slice shapes run on the 256-aligned static family copies, so their
+    det_decode planes must be sized for that extent, not the true one.
+    """
+    return _STATIC_MIN_EXTENT if static_needs_256_extent(n) else n
+
+
+def _det_decode_workspace_sizes(k: int, n: int, num_topk: int):
+    return det_decode_workspace_sizes(
+        hidden_size=k,
+        intermediate_size=_det_decode_extent(n),
+        top_k=num_topk,
+        max_t=_SM120_NVFP4_DET_DECODE_MAX_TOKENS,
     )
 
 
@@ -782,11 +800,8 @@ def allocate_sm120_static_workspace(
         and state_E == weight_E
         and _det_decode_candidate(k, n, num_topk)
     ):
-        det_hq_n, det_hsf_n, det_part_n, det_done_n = det_decode_workspace_sizes(
-            hidden_size=k,
-            intermediate_size=n,
-            top_k=num_topk,
-            max_t=_SM120_NVFP4_DET_DECODE_MAX_TOKENS,
+        det_hq_n, det_hsf_n, det_part_n, det_done_n = _det_decode_workspace_sizes(
+            k, n, num_topk
         )
         workspace.det_hq = torch.empty(det_hq_n, dtype=torch.int32, device=device)
         workspace.det_hsf = torch.empty(det_hsf_n, dtype=torch.float32, device=device)
@@ -4508,11 +4523,8 @@ def _validate_static_workspace_for_launch(
         and state_E == weight_E
         and _det_decode_candidate(k, n, num_topk)
     ):
-        det_hq_n, det_hsf_n, det_part_n, det_done_n = det_decode_workspace_sizes(
-            hidden_size=k,
-            intermediate_size=n,
-            top_k=num_topk,
-            max_t=_SM120_NVFP4_DET_DECODE_MAX_TOKENS,
+        det_hq_n, det_hsf_n, det_part_n, det_done_n = _det_decode_workspace_sizes(
+            k, n, num_topk
         )
         tensors.update(
             {

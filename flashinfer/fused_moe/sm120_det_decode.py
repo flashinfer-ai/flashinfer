@@ -20,7 +20,9 @@ wall for decode-sized batches (T = 1..8) on SM120 (addresses #5561).
 Properties:
 - Zero routing / compaction pre-pass; exact cross-token expert deduplication.
 - Zero floating-point/bf16 global atomics; deterministic k = 0..top_k-1 FP32 reduction.
-- Zero per-call dynamic allocations; caller-owned workspace is CUDA-graph & multi-stream safe.
+- Zero per-call dynamic allocations; caller-owned workspace is CUDA-graph safe. A workspace
+  carries per-launch state, so launches that can run concurrently (for example on two
+  streams without ordering between them) must each use their own workspace.
 - Native zero-copy compatibility with FlashInfer b12x NVFP4 weights and 128x4 MMA scales.
 """
 
@@ -194,7 +196,14 @@ def det_decode_workspace_sizes(
 
 @dataclass
 class SM120DetMoEWorkspace:
-    """Pre-allocated caller-owned workspace (CUDA-graph & multi-stream safe)."""
+    """Pre-allocated caller-owned workspace for the deterministic decode kernel.
+
+    The kernel re-arms ``done`` to zero at the end of every launch, so one workspace can
+    be reused by any number of launches that are ordered with respect to each other
+    (same stream, event-synchronized streams, or CUDA-graph replays).  ``hq``, ``hsf``,
+    ``part_out`` and the ``done`` reducer election are per-launch state, so launches that
+    can run concurrently must not share a workspace: allocate one per stream.
+    """
 
     hq: torch.Tensor
     hsf: torch.Tensor
