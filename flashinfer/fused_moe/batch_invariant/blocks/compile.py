@@ -283,9 +283,10 @@ def _fakes(chain: GroupedEpilogueBlock, packing: str = "dense"):
         f["src"] = cute.runtime.make_fake_tensor(
             Int32, (cute.sym_int(32),), (1,), assumed_align=16
         )
-        # the in-kernel plan's ids (slot order) and its dest output
+        # the in-kernel plan's ids (slot order; read one element at a time, so an int32 view of the caller's buffer at
+        # 4-byte alignment, as the plan kernels take it) and its dest output
         f["ids"] = cute.runtime.make_fake_tensor(
-            Int32, (cute.sym_int(32),), (1,), assumed_align=16
+            Int32, (cute.sym_int(32),), (1,), assumed_align=4
         )
         f["dest"] = cute.runtime.make_fake_tensor(
             Int32, (cute.sym_int(32),), (1,), assumed_align=16

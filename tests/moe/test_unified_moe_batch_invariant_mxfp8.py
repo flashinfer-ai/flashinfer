@@ -4186,3 +4186,35 @@ print("accepted"); sys.exit(2)
         "NoEligibleBackend: True",
         "BatchInvariantUnsupportedError: True",
     ), r.stdout
+
+
+@needs_device
+def test_decode_form_reads_the_ids_at_four_byte_alignment():
+    """The in-kernel plan reads the routing ids one element at a time: a contiguous int32 view whose base is off the 16-byte
+    alignment (a slice of a larger buffer, as a serving engine hands them) gives the bits of the ids themselves, through
+    the op with the swapped records (the decode form) and through the layer."""
+    from flashinfer.fused_moe.batch_invariant import api_mxfp8 as F
+    from flashinfer.fused_moe.batch_invariant.api import route
+    from flashinfer.fused_moe.batch_invariant.schedule_mxfp8 import default_configs_mx
+
+    T, k, H, I, E = 5, 2, 512, 256, 64
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=19, adversarial=True)
+    xq, xsf = _quant(x)
+    W = F.MoEWeightsMXFP8.prepare(w1, w2, gated=True, act="silu")
+    ids, weights = route(logits, k)
+    sm_count, family = F._part(xq.device)
+    c1, c2 = default_configs_mx(
+        T, k, H, I, E, W.chain1, F.mx_class_of(xq.device), sm_count, family, swap=True
+    )
+    buf = torch.empty((T + 1, k), dtype=torch.int32, device=ids.device)
+    buf[1:] = ids
+    view = buf[1:]
+    assert view.is_contiguous() and view.data_ptr() % 16 == 8
+    ref = F.fused_moe_mxfp8((xq, xsf), ids, weights, W, config1=c1, config2=c2)
+    got = F.fused_moe_mxfp8((xq, xsf), view, weights, W, config1=c1, config2=c2)
+    assert torch.equal(bits(got), bits(ref))
+    layer, pack = _layer(k, E, I), _weights(w1, w2)
+    assert torch.equal(
+        bits(layer(_routed_pack(x, view, weights), pack)),
+        bits(layer(_routed_pack(x, ids, weights), pack)),
+    )

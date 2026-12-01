@@ -2728,3 +2728,30 @@ def test_prepare_activations_of_no_tokens_is_the_empty_pack():
     assert tuple(xq.shape) == (0, 256) and xq.dtype == torch.float8_e4m3fn
     assert tuple(sf.shape) == (0, 256 // BLOCK) and sf.dtype == torch.uint8
     assert xq.device == x0.device and sf.device == x0.device
+
+
+@needs_device
+def test_decode_form_reads_the_ids_at_four_byte_alignment():
+    """The mixed pair's in-kernel plan reads the routing ids one element at a time: a contiguous int32 view whose base is
+    off the 16-byte alignment gives the bits of the ids themselves, through the op with the swapped records and through
+    the layer."""
+    from flashinfer.fused_moe.batch_invariant import api_mxfp4w8a as F
+    from flashinfer.fused_moe.batch_invariant.api import route
+
+    T, k, H, I, E = 5, 2, 512, 256, 64
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=19, adversarial=True)
+    xq, xsf = _quant(x)
+    W = MoEWeightsFp4.prepare(MXFP4W8A, w1, w2, gated=True, act="silu")
+    ids, weights = route(logits, k)
+    buf = torch.empty((T + 1, k), dtype=torch.int32, device=ids.device)
+    buf[1:] = ids
+    view = buf[1:]
+    assert view.is_contiguous() and view.data_ptr() % 16 == 8
+    ref = F.fused_moe_mxfp4w8a((xq, xsf), ids, weights, W, swap=True)
+    got = F.fused_moe_mxfp4w8a((xq, xsf), view, weights, W, swap=True)
+    assert torch.equal(bits(got), bits(ref))
+    layer, pack = _layer(k, E, I), _weights(w1, w2)
+    assert torch.equal(
+        bits(layer(_routed_pack(x, view, weights), pack)),
+        bits(layer(_routed_pack(x, ids, weights), pack)),
+    )
