@@ -43,6 +43,7 @@ from .plan import (
     N_WALK,
     build_array_plan,
     build_plan,
+    kv_lengths,
     lone_units_array,
     pair_units_array,
     snake_order,
@@ -552,16 +553,16 @@ class FixedLaunch:
             )
         self.grid = max(1, min(config.grid or sm, self.unit_cap))
         rows_per_block = THREADS // (D // wide_vec(D))
+        # a fixup group is one tile split into at least two units, and the tiles a plan holds vary (a decode slot without
+        # keys, a prefill slot without rows): at most one group per tile and at most half the unit capacity
+        self.fixup_cap = min(fused_units, self.unit_cap // 2)
         if decode:
-            self.fixup_cap = min(fused_units, self.unit_cap - fused_units)
             self.fixup_grid_y = min(self.fixup_cap, MAX_GRID_Y)
         else:
-            # a fixup group costs at least one unit beyond its tile's, and the tiles vary: at most half the capacity. Its
-            # launch is bounded too (the blocks stride over the groups beyond grid.y): a prefill group has up to 128 rows
-            self.fixup_cap = min(fused_units, self.unit_cap // 2)
+            # the launch is bounded too (the blocks stride over the groups beyond grid.y): a prefill group has up to 128 rows
+            row_blocks = max(1, -(-self.rows_max // rows_per_block))
             self.fixup_grid_y = min(
-                self.fixup_cap,
-                max(1, FIXUP_BLOCKS_PER_SM * sm // -(-self.rows_max // rows_per_block)),
+                self.fixup_cap, max(1, FIXUP_BLOCKS_PER_SM * sm // row_blocks)
             )
         # the split partials: the whole workspace, as rows of ws_row(D) fp32
         floats = workspace.numel() * workspace.element_size() // 4
@@ -998,12 +999,17 @@ def plan_attention(
     ).contiguous()
     if null_requests:
         # the packed rows of the requests without keys: they have no unit, and run_attention fills them (null_row_values)
+        # by the planner's own key counts: a request whose pages hold no key (a last-page length of zero) is one too
         qo = qo_indptr.cpu().tolist()
-        kv = kv_indptr.cpu().tolist()
+        kv_lens = kv_lengths(
+            kv_indptr.cpu().tolist(),
+            None if kv_last_page_len is None else kv_last_page_len.cpu().tolist(),
+            page,
+        )
         rows = [
             r
             for b in range(len(qo) - 1)
-            if kv[b + 1] == kv[b]
+            if kv_lens[b] == 0
             for r in range(qo[b], qo[b + 1])
         ]
         if rows:

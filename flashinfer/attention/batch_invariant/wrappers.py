@@ -71,7 +71,7 @@ fixed launch is sized for any split of the row capacity over the slots; its kern
 paired placement's kernel where that is the wrapper's default, a batch too small to pair running every unit alone in its pair
 -- since the batch can no longer choose the body. ``run()`` is captured on the caller's ``q`` / ``out`` (/ ``lse``) of the
 capture, which are the tensors of every replay: a plan's rows are their first ``qo_indptr[-1]`` rows, and no row beyond is
-written (with ``lse_layout="HN"`` the transposed copy covers the whole buffer). A request with fewer keys than query tokens is
+written (with ``lse_layout="HN"`` the transposed copy covers the whole buffer: its columns beyond the plan are zeros). A request with fewer keys than query tokens is
 refused as in eager mode, with no key at all too (the error names the slot). A full ``plan()`` range-checks the page indices
 and compares ``block_tables``; this wrapper's plans after the first, and ``fast_decode_plan`` on the decode wrapper, do not
 (a check is a device readback, and those plans run before every replay): the caller's page table is trusted there, as on the
@@ -1066,11 +1066,13 @@ class BatchInvariantAttention:
                     "the presence of sinks of the wrapper's first run()",
                 )
         total_q = int(qo_host[-1].item()) if qo_host.numel() else 0
-        if self._fixed is None:
+        # the launch and the row capacity of a first plan become the wrapper's only once that plan has succeeded
+        fixed, max_rows = self._fixed, self._max_rows
+        if fixed is None:
             decode = self.kind == "decode"
-            if not decode and self._max_rows is None:
-                self._max_rows = total_q
-            self._fixed = engine.FixedLaunch(
+            if not decode and max_rows is None:
+                max_rows = total_q
+            fixed = engine.FixedLaunch(
                 qo_host.numel() - 1,
                 q_len_per_req if decode else None,
                 Hq,
@@ -1080,7 +1082,7 @@ class BatchInvariantAttention:
                 config,
                 self.workspace,
                 self.device,
-                max_rows=None if decode else self._max_rows,
+                max_rows=None if decode else max_rows,
                 kv_indptr=indptr_buf,
                 causal=causal,
             )
@@ -1088,7 +1090,7 @@ class BatchInvariantAttention:
             from dataclasses import replace
 
             # the kernel is the first plan's; the unit kind is this plan's
-            config = replace(self._fixed.config, split_policy=config.split_policy)
+            config = replace(fixed.config, split_policy=config.split_policy)
         planned = engine.plan_attention(
             qo_host,
             kv_indptr_host,
@@ -1100,7 +1102,7 @@ class BatchInvariantAttention:
             window_left,
             config,
             causal=causal,
-            fixed=self._fixed,
+            fixed=fixed,
             non_blocking=non_blocking,
             has_sinks=self._has_sinks if has_sinks is None else bool(has_sinks),
         )
@@ -1121,6 +1123,7 @@ class BatchInvariantAttention:
             buf[: src.numel()].copy_(src, non_blocking=non_blocking)
         if has_sinks is not None:
             self._has_sinks = bool(has_sinks)
+        self._fixed, self._max_rows = fixed, max_rows
         self._planned = planned
         self._config = config
         self._kv_indptr = indptr_buf
@@ -1426,6 +1429,11 @@ class BatchInvariantAttention:
         if self.graph and self._frozen_run is None:
             # frozen once every check has passed: a refused first run() leaves the wrapper as it was
             self._frozen_run = asked
+        if self.graph and return_lse and lse_layout == "HN":
+            # the captured copy below covers the caller's whole buffer, whatever the plan: the rows no kernel writes are
+            # zeroed here at every replay, so the columns beyond the plan are zeros instead of an earlier plan's rows
+            with torch.inference_mode():
+                lse_nh.zero_()
         engine._run_attention_validated(
             self._planned,
             q,

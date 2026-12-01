@@ -6099,9 +6099,10 @@ def test_cuda_graph_frozen_shape_violations():
 @needs_device
 @pytest.mark.parametrize("D,q_len", [(128, 1), (256, 4)])
 def test_cuda_graph_replans_without_synchronization(D, q_len):
-    """A decode loop as serving engines run it: replan and replay step after step with no synchronisation in between (the
-    plan's table copies are asynchronous and stream-ordered with the replays). Every step's output, cloned on the stream,
-    equals the eager wrapper's."""
+    """A decode loop as serving engines run it: ``fast_decode_plan`` on host page tables and a replay, step after step
+    with no synchronisation in between (the plan's table copies are stream-ordered with the replays). The loop runs
+    under ``torch.cuda.set_sync_debug_mode("error")``, so a device readback in the replan would raise. Every step's
+    output, cloned on the stream, equals the eager wrapper's."""
     pr = Problem([1] * 4, [4200] * 4, 32, 8, D, 16, seed=18)
     gd = _GraphDecode(pr, q_len)
     gd.check([300, 40, 129, 2000])
@@ -6111,12 +6112,33 @@ def test_cuda_graph_replans_without_synchronization(D, q_len):
         for _ in range(24)
     ]
     steps[5][2] = steps[11][0] = steps[11][3] = 0  # padded slots come and go
+    # every step's page table on the host, built before anything is queued
+    tables = [tuple(t.cpu() for t in _prefix_tables(pr, kv_lens)) for kv_lens in steps]
+    opts = dict(
+        q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16, q_len_per_req=q_len
+    )
     outs = []
-    for i, kv_lens in enumerate(steps):
-        gd.plan(kv_lens, ("fast", "partial", "plan")[i % 3])
-        gd.out.fill_(3.0)
-        gd.graph.replay()
-        outs.append(gd.out.clone())
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        for indptr, idx, last in tables:
+            flashinfer.decode.fast_decode_plan(
+                gd.w,
+                indptr,
+                idx,
+                last,
+                pr.Hq,
+                pr.Hkv,
+                pr.D,
+                pr.page,
+                global_override_indptr_cpu=indptr,
+                **opts,
+            )
+            gd.out.fill_(3.0)
+            gd.graph.replay()
+            outs.append(gd.out.clone())
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
     torch.cuda.synchronize()
     for kv_lens, out in zip(steps, outs, strict=True):
         rows, ref = _eager_decode(pr, gd.q, kv_lens, q_len)
@@ -6303,7 +6325,10 @@ class _GraphPrefill:
             live = self.lse[:, :total] if self.hn else self.lse[:total]
             if ref is not None:
                 assert torch.equal(bits(live), bits(ref_lse)), (q_lens, kv_lens)
-            if not self.hn:
+            if self.hn:
+                # one transposed copy rewrites the whole buffer: zeros beyond the plan, whatever earlier plans held
+                assert not bits(self.lse[:, total:]).any(), (q_lens, kv_lens)
+            else:
                 assert bool((self.lse[total:] == self.JUNK).all()), (q_lens, kv_lens)
         return self.w._batch_invariant._planned.plan
 
@@ -6484,14 +6509,16 @@ def test_cuda_graph_prefill_fixed_launch_unit_kinds_and_budget(D):
 @needs_device
 @pytest.mark.parametrize("D", [64, 128, 256])
 @pytest.mark.parametrize("layout", ["NH", "HN"])
-def test_cuda_graph_prefill_lse_and_sinks_replay(D, layout):
-    """The LSE member (base e, both layouts) and the sink member of a prefill wrapper under replan and replay: the caller's
-    LSE buffer and sinks tensor are captured by address, the sinks are read in place, and the planned rows equal the eager
-    wrapper's ``(out, lse)``."""
+@pytest.mark.parametrize("base", ["log2", "ln"])
+def test_cuda_graph_prefill_lse_and_sinks_replay(D, layout, base):
+    """The LSE member (both bases, both layouts) and the sink member of a prefill wrapper under replan and replay: the
+    caller's LSE buffer and sinks tensor are captured by address, the sinks are read in place, and the planned rows equal
+    the eager wrapper's ``(out, lse)``. Beyond a plan's rows the ``"NH"`` buffer is untouched and the ``"HN"`` buffer,
+    which one transposed copy rewrites whole, holds zeros -- also after a longer plan had written those rows."""
     pr = Problem([1] * 3, [3000] * 3, 32, 8, D, 16, seed=24)
     first, second = sink_logits(pr, seed=5), sink_logits(pr, seed=6)
     sinks = first.clone()
-    lse = dict(lse_base="ln", lse_layout=layout)
+    lse = dict(lse_base=base, lse_layout=layout)
     gp = _GraphPrefill(pr, 500, lse=lse, sinks=sinks)
     for q_lens, kv_lens, values in (
         ([200, 250, 50], [300, 1200, 150], first),
@@ -6526,8 +6553,9 @@ def test_cuda_graph_prefill_uniform_window_and_chunked(D):
 
 @needs_device
 def test_cuda_graph_prefill_replans_without_synchronization():
-    """A sequence of prefill plans and replays with no synchronisation in between: every step's planned rows, cloned on the
-    stream, equal the eager wrapper's."""
+    """A sequence of prefill plans on host metadata and replays with no synchronisation in between, under
+    ``torch.cuda.set_sync_debug_mode("error")`` (a device readback in a plan after the first would raise): every step's
+    planned rows, cloned on the stream, equal the eager wrapper's."""
     pr = Problem([1] * 4, [3000] * 4, 32, 8, 128, 16, seed=27)
     gp = _GraphPrefill(pr, 600)
     gp.check([300, 100, 150, 50], [300, 1200, 150, 2600])
@@ -6542,11 +6570,25 @@ def test_cuda_graph_prefill_replans_without_synchronization():
             )
         ]
         steps.append((ql, kv))
-    outs = []
+    # every step's metadata on the host, built before anything is queued
+    tables = []
     for q_lens, kv_lens in steps:
-        gp.plan(q_lens, kv_lens)
-        gp.launch()
-        outs.append(gp.out.clone())
+        qo = torch.tensor(
+            [sum(q_lens[:b]) for b in range(len(q_lens) + 1)], dtype=torch.int32
+        )
+        tables.append((qo, *(t.cpu() for t in _prefix_tables(pr, kv_lens))))
+    opts = dict(causal=True, q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16)
+    outs = []
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        for step in tables:
+            gp.w.plan(*step, pr.Hq, pr.Hkv, pr.D, pr.page, **opts)
+            gp.out.fill_(gp.JUNK)
+            gp.graph.replay()
+            outs.append(gp.out.clone())
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
     torch.cuda.synchronize()
     for (q_lens, kv_lens), out in zip(steps, outs, strict=True):
         total = sum(q_lens)
@@ -7624,3 +7666,148 @@ def test_small_pages_noncausal_cuda_graph_replan_equals_eager(
         (placement in n or "_ga_" in n) and n.endswith("_nc_cg") for n in launched
     ), names
     assert all("_nc" in n for n in names), names
+
+
+@needs_device
+@pytest.mark.parametrize("D", [128, 256])
+def test_cuda_graph_fixup_capacity_with_slots_without_keys(D):
+    """The fixup capacity of a decode launch bounds the groups of any plan that fits the unit capacity, not only of plans
+    with every slot live: with two of three slots without keys, the one live request's units all split into fixup groups
+    within a unit capacity that the full batch's fused units alone would exhaust."""
+    from dataclasses import replace
+
+    from flashinfer.attention.batch_invariant import engine
+
+    pr = Problem([1, 1, 1], [3000, 3000, 3000], 32, 8, D, 16, seed=51)
+    dev = pr.device
+    k, v = pr.cache("NHD")
+    q = pr.q[:3].contiguous()
+    cfg = replace(engine.default_config(D=D), split_policy="split", merge="fixup")
+    fixed = engine.FixedLaunch(
+        3, 1, 32, 8, D, 16, cfg, workspace(dev), dev, unit_cap=24, causal=True
+    )
+    assert fixed.unit_cap == 24 and fixed.fixup_cap >= 8
+    qo = torch.arange(4, dtype=torch.int32)
+    indptr, idx, last = _prefix_tables(pr, [1025, 0, 0])
+    planned = engine.plan_attention(
+        qo, indptr, last, 32, 8, D, 16, config=cfg, fixed=fixed
+    )
+    plan = planned.plan
+    assert plan.num_units == 24 and plan.num_fixup_groups == 8
+    out = torch.full_like(q, 3.0)
+    engine.run_attention(planned, q, k, v, indptr, idx, 1.0 / math.sqrt(D), out=out)
+    torch.cuda.synchronize()
+    ref = engine.attention_paged(
+        q[:1], k, v, qo[:2].to(dev), indptr[:2], idx, last[:1], config=cfg
+    )
+    assert torch.equal(bits(out[:1]), bits(ref)) and not bits(out[1:]).any()
+
+
+@needs_device
+def test_cuda_graph_prefill_first_plan_without_rows():
+    """A prefill wrapper without ``max_total_num_rows`` takes its row capacity from its first plan: a first plan without
+    any query row gives a launch of no capacity (no fixup either), and a later plan with rows is refused as beyond it."""
+    pr = Problem([1] * 3, [3000] * 3, 32, 8, 128, 16, seed=52)
+    gp = _GraphPrefill(pr, 400, declare=False)
+    gp.plan([0, 0, 0], [0, 0, 0])
+    fixed = gp.w._batch_invariant._fixed
+    assert (fixed.max_rows, fixed.rows_max, fixed.fixup_cap, fixed.fixup_grid_y) == (
+        0,
+        0,
+        0,
+        0,
+    )
+    gp.plan([0, 0, 0], [300, 0, 40])
+    with pytest.raises(ValueError):
+        gp.plan([1, 0, 0], [300, 0, 40])
+
+
+@needs_device
+@pytest.mark.parametrize("with_sinks", [False, True])
+def test_decode_request_whose_pages_hold_no_key(with_sinks):
+    """A decode request with a page and a last-page length of zero has no key, like one without pages: it is a null
+    request in an eager run (its rows are filled, not left as they were) and under ``use_cuda_graph=True``, with the
+    same rows either way."""
+    pr = Problem([1] * 4, [3000] * 4, 32, 8, 128, 16, seed=53)
+    cache = pr.cache("NHD")
+    sinks = sink_logits(pr, seed=4) if with_sinks else None
+    run_kw = dict(return_lse=True, **(dict(sinks=sinks) if with_sinks else {}))
+    indptr, idx, last = _prefix_tables(pr, [300, 16, 129, 64])
+    last[1] = 0  # one page, none of its keys
+    kv_lens = [300, 0, 129, 64]
+    g = torch.Generator(device="cpu").manual_seed(8)
+    q = (torch.randn(4, pr.Hq, pr.D, generator=g) * 1.5).to(torch.bfloat16)
+    q = q.to(pr.device)
+    opts = dict(q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16)
+    w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        workspace(pr.device), "NHD", batch_invariant=True
+    )
+    w.plan(indptr, idx, last, pr.Hq, pr.Hkv, pr.D, pr.page, **opts)
+    assert w._batch_invariant._planned.null_rows.tolist() == [1]
+    out = torch.full_like(q, 3.0)
+    lse = torch.full((4, pr.Hq), 3.0, device=pr.device)
+    w.run(q, cache, out=out, lse=lse, **run_kw)
+    rows, ref = _eager_decode(pr, q, kv_lens, 1, run_kw=run_kw)
+    assert torch.equal(bits(out[rows]), bits(ref[0]))
+    assert torch.equal(bits(lse[rows]), bits(ref[1]))
+    assert not bits(out[1]).any()
+    if with_sinks:
+        assert torch.equal(bits(lse[1]), bits(_sink_only_lse(sinks)))
+    else:
+        assert bool((lse[1] == float("-inf")).all())
+    gd = _GraphDecode(pr, 1, lse=True, sinks=sinks)
+    gd.q = q
+    gd.w.plan(indptr, idx, last, pr.Hq, pr.Hkv, pr.D, pr.page, **opts)
+    g_out, g_lse = gd.replay()
+    assert torch.equal(g_out, bits(out)) and torch.equal(g_lse, bits(lse))
+
+
+def test_array_planner_keeps_its_own_query_lengths():
+    """The array planner's shortcut for a batch of the previous plan's shape compares query lengths too: a caller that
+    reuses its length array for the next batch gets that batch's tables, not the previous plan's with new KV lengths."""
+    import numpy as np
+
+    from flashinfer.attention.batch_invariant import plan as P
+
+    q_lens = np.array([1, 2], dtype=np.int64)
+    kv_lens = np.array([128, 128], dtype=np.int64)
+    first = P.build_array_plan(q_lens, kv_lens, 8, 8, 128, causal=False)
+    q_lens[:] = [2, 1]
+    again = P.build_array_plan(q_lens, kv_lens, 8, 8, 128, causal=False, previous=first)
+    fresh = P.build_array_plan(np.array([2, 1]), kv_lens, 8, 8, 128, causal=False)
+    assert again.desc == fresh.desc and again.desc != first.desc
+    assert [d[P.F_QBASE] for d in again.desc[-8:]] == [2] * 8
+
+
+@needs_device
+@pytest.mark.parametrize("kind", ["decode", "prefill"])
+def test_cuda_graph_failed_first_plan_leaves_the_wrapper_unplanned(kind, monkeypatch):
+    """A first plan of a ``use_cuda_graph=True`` wrapper that fails inside the planner leaves nothing behind: no fixed
+    launch and no row capacity, so the next plan is the wrapper's first, with its own options and rows."""
+    from flashinfer.attention.batch_invariant import engine
+
+    pr = Problem([1] * 3, [3000] * 3, 32, 8, 128, 16, seed=54)
+    g = (
+        _GraphDecode(pr, 1)
+        if kind == "decode"
+        else _GraphPrefill(pr, 400, declare=False)
+    )
+    real = engine.plan_attention
+
+    def failing(*args, **kw):
+        raise RuntimeError("planner failure")
+
+    monkeypatch.setattr(engine, "plan_attention", failing)
+    with pytest.raises(RuntimeError, match="planner failure"):
+        if kind == "decode":
+            g.plan([300, 40, 129])
+        else:
+            g.plan([10, 7, 30], [300, 40, 129])
+    d = g.w._batch_invariant
+    assert d._fixed is None and d._frozen_plan is None and d._planned is None
+    assert kind == "decode" or d._max_rows is None
+    monkeypatch.setattr(engine, "plan_attention", real)
+    if kind == "decode":
+        g.check([3000, 1500, 700])
+    else:
+        g.check([100, 200, 90], [300, 3000, 129])  # more rows than the failed plan had
