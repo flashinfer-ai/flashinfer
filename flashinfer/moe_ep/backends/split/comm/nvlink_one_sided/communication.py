@@ -237,7 +237,7 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         # Every rank must agree on the protocol (it decides each step's protocol
         # and the workspace layout) and on whether all of them support the
         # sentinel protocol: one collective for both.
-        protocol = config._effective_sync_protocol()
+        protocol = config.sync_protocol
         sentinel_reason = None
         if protocol != "fence":
             sentinel_reason = _sentinel_unsupported_reason(

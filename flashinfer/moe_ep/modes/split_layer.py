@@ -310,17 +310,8 @@ def _communication_backend(backend, kernel: SplitKernelBackend):
         return backend
     if isinstance(backend, str) and backend == NVLinkOneSidedConfig.backend_name:
         backend = NVLinkOneSidedConfig()
-    if (
-        isinstance(backend, NVLinkOneSidedConfig)
-        and backend._effective_sync_protocol() != "fence"
-    ):
-        return dataclasses.replace(
-            backend,
-            sync_protocol="fence",
-            cft=None,
-            cft_max_tokens_for_dispatch=None,
-            cft_max_tokens_for_combine=None,
-        )
+    if isinstance(backend, NVLinkOneSidedConfig) and backend.sync_protocol != "fence":
+        return dataclasses.replace(backend, sync_protocol="fence")
     return backend
 
 

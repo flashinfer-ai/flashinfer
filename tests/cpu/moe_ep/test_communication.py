@@ -9,7 +9,6 @@ test_moe_ep_communication_multirank.py.
 from __future__ import annotations
 
 import dataclasses
-import warnings
 
 import pytest
 import torch
@@ -735,62 +734,14 @@ def test_cft_probe_failure_is_a_reason(monkeypatch) -> None:
 
 @pytest.mark.cpu_only
 def test_nvlink_one_sided_config_sync_protocol() -> None:
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", DeprecationWarning)
-        assert NVLinkOneSidedConfig().sync_protocol == "auto"
-        for protocol in ("auto", "fence", "sentinel"):
-            config = NVLinkOneSidedConfig(sync_protocol=protocol)
-            assert config._effective_sync_protocol() == protocol
-            assert dataclasses.replace(config, timeout_sec=5).sync_protocol == protocol
-        fence = dataclasses.replace(NVLinkOneSidedConfig(), sync_protocol="fence")
-        assert fence == NVLinkOneSidedConfig(sync_protocol="fence")
+    assert NVLinkOneSidedConfig().sync_protocol == "auto"
+    for protocol in ("auto", "fence", "sentinel"):
+        config = NVLinkOneSidedConfig(sync_protocol=protocol)
+        assert dataclasses.replace(config, timeout_sec=5).sync_protocol == protocol
+    fence = dataclasses.replace(NVLinkOneSidedConfig(), sync_protocol="fence")
+    assert fence == NVLinkOneSidedConfig(sync_protocol="fence")
     with pytest.raises(ValueError, match="sync_protocol must be one of"):
         NVLinkOneSidedConfig(sync_protocol="lamport")
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    ("name", "value"),
-    [
-        ("cft", False),
-        ("cft_max_tokens_for_dispatch", 128),
-        ("cft_max_tokens_for_combine", 128),
-    ],
-)
-def test_nvlink_one_sided_config_deprecated_field_warns(name, value) -> None:
-    with pytest.warns(
-        DeprecationWarning, match=rf"NVLinkOneSidedConfig\.{name} is deprecated"
-    ) as record:
-        NVLinkOneSidedConfig(**{name: value})
-    assert len(record) == 1
-    # Attributed to the code that constructs the config.
-    assert record[0].filename == __file__
-
-
-@pytest.mark.cpu_only
-def test_nvlink_one_sided_config_deprecated_fields_select_a_protocol() -> None:
-    """cft=True selects the fence protocol; cft combines with "auto" only, the
-    CFT limits with every protocol."""
-
-    def effective(**fields):
-        with pytest.warns(DeprecationWarning):
-            return NVLinkOneSidedConfig(**fields)._effective_sync_protocol()
-
-    assert effective(cft=True) == "fence"
-    assert effective(cft=False) == "auto"
-    assert effective(cft_max_tokens_for_dispatch=8, sync_protocol="sentinel") == (
-        "sentinel"
-    )
-    assert effective(cft_max_tokens_for_combine=8, sync_protocol="fence") == "fence"
-    for fields in (
-        {"cft": False, "sync_protocol": "fence"},
-        {"cft": True, "sync_protocol": "sentinel"},
-    ):
-        with (
-            pytest.warns(DeprecationWarning),
-            pytest.raises(ValueError, match="cannot be combined with sync_protocol"),
-        ):
-            NVLinkOneSidedConfig(**fields)
 
 
 @pytest.mark.cpu_only
@@ -817,8 +768,6 @@ def test_nvlink_one_sided_sentinel_selection(fake_one_sided, monkeypatch) -> Non
     assert extended == [256, 3, 1000]
     monkeypatch.setattr(config_module, "AUTO_SENTINEL_MAX_TOKENS", 1)
     assert limit(3) == 1 and limit(3, sync_protocol="sentinel") == 3
-    with pytest.warns(DeprecationWarning):
-        assert limit(3, cft=True) == 0
 
     comm = _one_sided(_params(num_experts=8, top_k=4))
     hidden = torch.ones(3, 8, dtype=torch.bfloat16)
@@ -896,8 +845,8 @@ def test_split_layer_step_bound_selects_sentinel(
 @pytest.mark.cpu_only
 def test_split_layer_keeps_packed_rows_on_fence() -> None:
     """A split-layer kernel that packs its dispatch rows into other bytes gets
-    NVLink one-sided's fence protocol, also when the comm backend is a name;
-    the deprecated fields are cleared, so the new config warns no more."""
+    NVLink one-sided's fence protocol, also when the comm backend is a
+    name."""
     from types import SimpleNamespace
 
     from flashinfer.moe_ep.modes.split_layer import _communication_backend
@@ -905,37 +854,23 @@ def test_split_layer_keeps_packed_rows_on_fence() -> None:
     packing = SimpleNamespace(packs_dispatch_payload=True)
     plain = SimpleNamespace(packs_dispatch_payload=False)
     fence = NVLinkOneSidedConfig(sync_protocol="fence")
-    with pytest.warns(DeprecationWarning):
-        deprecated = [
-            NVLinkOneSidedConfig(
-                cft=False,
-                cft_max_tokens_for_dispatch=64,
-                cft_max_tokens_for_combine=64,
-                timeout_sec=7,
-            ),
-        ]
-        deprecated_fence = [NVLinkOneSidedConfig(cft=True)]
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", DeprecationWarning)
-        for config in (
-            NVLinkOneSidedConfig(),
-            NVLinkOneSidedConfig(sync_protocol="sentinel", timeout_sec=7),
-            *deprecated,
-        ):
-            fenced = _communication_backend(config, packing)
-            assert fenced is not config
-            assert fenced == dataclasses.replace(fence, timeout_sec=config.timeout_sec)
-            assert _communication_backend(config, plain) is config
-        assert _communication_backend("nvlink_one_sided", packing) == fence
-        assert _communication_backend("nvlink_one_sided", plain) == "nvlink_one_sided"
-        for config in (fence, *deprecated_fence):
-            assert _communication_backend(config, packing) is config
-        for other in (
-            CakeAlltoAllConfig(),
-            SimpleNamespace(backend_name="cake"),
-            "cake",
-        ):
-            assert _communication_backend(other, packing) is other
+    for config in (
+        NVLinkOneSidedConfig(),
+        NVLinkOneSidedConfig(sync_protocol="sentinel", timeout_sec=7),
+    ):
+        fenced = _communication_backend(config, packing)
+        assert fenced is not config
+        assert fenced == dataclasses.replace(fence, timeout_sec=config.timeout_sec)
+        assert _communication_backend(config, plain) is config
+    assert _communication_backend("nvlink_one_sided", packing) == fence
+    assert _communication_backend("nvlink_one_sided", plain) == "nvlink_one_sided"
+    assert _communication_backend(fence, packing) is fence
+    for other in (
+        CakeAlltoAllConfig(),
+        SimpleNamespace(backend_name="cake"),
+        "cake",
+    ):
+        assert _communication_backend(other, packing) is other
 
 
 @pytest.mark.cpu_only
@@ -1028,12 +963,6 @@ def test_nvlink_one_sided_mixed_configs(fake_one_sided, monkeypatch) -> None:
     fail(construct(auto, sentinel), "sync_protocol")
     assert limits(construct(auto, auto, unsupported=(0,))) == [0] * 2
     assert limits(construct(sentinel, sentinel, unsupported=(1,))) == [0] * 2
-
-    # The deprecated cft votes as the protocol it selects.
-    with pytest.warns(DeprecationWarning):
-        cft_on = NVLinkOneSidedConfig(cft=True)
-    assert limits(construct(cft_on, fence)) == [0] * 2
-    fail(construct(cft_on, auto), "sync_protocol")
 
 
 @pytest.mark.cpu_only
