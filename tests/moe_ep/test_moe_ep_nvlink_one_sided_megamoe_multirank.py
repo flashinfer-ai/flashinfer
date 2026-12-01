@@ -2560,10 +2560,11 @@ def test_workspace_layout_union(dist_not_initialized):
     """A workspace's tactics of one protocol share one layout, the union of their own.
 
     At 1024 tokens per rank on EP8 the Sentinel tactics (every power of two to
-    256 tokens per rank) and the Fence tactics (512 and 1024) each lie over
-    their protocol's union: every region they share sits at one offset in all
-    of them, holds at least each one's own bytes, and the reset spans and
-    totals are the union's. The union of one layout is that layout.
+    256 tokens per rank and the rule's bound, 496) and the Fence tactics (512
+    and 1024) each lie over their protocol's union: every region they share
+    sits at one offset in all of them, holds at least each one's own bytes, and
+    the reset spans and totals are the union's. The union of one layout is that
+    layout.
     """
     import torch
 
@@ -2604,7 +2605,10 @@ def test_workspace_layout_union(dist_not_initialized):
     buffer_type._configure_dsl()
     built = buffer_type._build_tactics(tactics)
     assert [tactic.config.max_tokens_per_rank for tactic in built] == [
-        1 << n for n in range(11)
+        *(1 << n for n in range(9)),
+        496,
+        512,
+        1024,
     ]
     for protocol in ("sentinel", "pull"):
         group = [
