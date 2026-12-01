@@ -60,45 +60,49 @@ def _sm_count(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
-def _cute_tensor(t: torch.Tensor, leading_dim: int):
-    from cutlass.cute.runtime import from_dlpack
+def _fake(rank: int):
+    """Compile-time stand-in for a bf16 / int32 operand with the dynamic layout the kernels were written for: int32 extents,
+    int64 strides, stride 1 on mode 1 (rank 2 and 3: rows x K [x experts]) or mode 0 (rank 1 vectors). The compiled
+    functions take torch tensors directly through TVM FFI (no per-call DLPack wrappers)."""
+    import cutlass
+    import cutlass.cute as cute
 
-    return from_dlpack(t, assumed_align=16).mark_layout_dynamic(leading_dim=leading_dim)
+    if rank == 1:
+        return cute.runtime.make_fake_tensor(
+            cutlass.Int32, (cute.sym_int(),), (1,), assumed_align=16
+        )
+    shape = tuple(cute.sym_int() for _ in range(rank))
+    stride = (cute.sym_int64(), 1) + tuple(cute.sym_int64() for _ in range(rank - 2))
+    return cute.runtime.make_fake_tensor(
+        cutlass.BFloat16, shape, stride, assumed_align=16
+    )
+
+
+def _compile(kernel, n_bf16: tuple, n_vec: int):
+    """``cute.compile`` with TVM FFI and the env stream: bf16 operands of the given ranks, ``n_vec`` int32 vectors, then
+    alpha, limit, grid size."""
+    import cutlass
+    import cutlass.cute as cute
+
+    return cute.compile(
+        kernel,
+        *(_fake(r) for r in n_bf16),
+        *(_fake(1) for _ in range(n_vec)),
+        cutlass.Float32(1.0),
+        cutlass.Float32(1.0),
+        cutlass.Int32(1),
+        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+        options="--enable-tvm-ffi",
+    )
 
 
 @functools.cache
 def _compiled(k_dim: int, n_dim: int, swiglu: bool, bn: int, gather: bool):
-    """Compile one GEMM for these static dims on representative tensors (shapes and strides stay dynamic)."""
-    import cuda.bindings.driver as cuda
-    import cutlass
-    import cutlass.cute as cute
-
+    """Compile one GEMM for these static dims (shapes and strides stay dynamic)."""
     from ._sm100_gemm import GroupedGemmSm100
 
     gemm = GroupedGemmSm100(k_dim, n_dim, swiglu, bn, gather_resident=gather)
-    dev = torch.cuda.current_device()
-    m = 2 * _BM
-    a = torch.zeros(m, k_dim, dtype=torch.bfloat16, device=dev)
-    b = torch.zeros(2, n_dim, k_dim, dtype=torch.bfloat16, device=dev)
-    c_dtype = torch.bfloat16
-    c = torch.zeros(m, n_dim // 2 if swiglu else n_dim, dtype=c_dtype, device=dev)
-    blk = torch.zeros(m // _BM, dtype=torch.int32, device=dev)
-    nvb = torch.zeros(1, dtype=torch.int32, device=dev)
-    src = torch.zeros(m, dtype=torch.int32, device=dev)
-    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    return cute.compile(
-        gemm,
-        _cute_tensor(a, 1),
-        _cute_tensor(b.permute(1, 2, 0), 1),
-        _cute_tensor(c, 1),
-        _cute_tensor(blk, 0),
-        _cute_tensor(nvb, 0),
-        _cute_tensor(src, 0),
-        cutlass.Float32(1.0),
-        cutlass.Float32(1.0),
-        cutlass.Int32(1),
-        stream,
-    )
+    return _compile(gemm, (2, 3, 2), 3)
 
 
 def _launch(
@@ -118,24 +122,11 @@ def _launch(
     m_rows,
     ctas=None,
 ):
-    import cuda.bindings.driver as cuda
-
     fn = _compiled(k_dim, n_dim, swiglu, bn, gather)
     n_tiles = n_dim // bn
     units = m_rows // _BM if gather else (m_rows // _BM) * n_tiles
     ctas = ctas or max(1, min(_sm_count(c.device.index or 0), units))
-    fn(
-        _cute_tensor(a, 1),
-        _cute_tensor(b.permute(1, 2, 0), 1),
-        _cute_tensor(c, 1),
-        _cute_tensor(blk_e, 0),
-        _cute_tensor(nvb, 0),
-        _cute_tensor(src, 0),
-        float(alpha),
-        float(limit),
-        ctas,
-        cuda.CUstream(torch.cuda.current_stream(c.device).cuda_stream),
-    )
+    fn(a, b.permute(1, 2, 0), c, blk_e, nvb, src, float(alpha), float(limit), ctas)
 
 
 def _gather_in_kernel(dim: int) -> bool:
@@ -146,42 +137,10 @@ def _gather_in_kernel(dim: int) -> bool:
 
 @functools.cache
 def _compiled_2cta(k_dim: int, n_dim: int, swiglu: bool, gather: bool):
-    import cuda.bindings.driver as cuda
-    import cutlass
-    import cutlass.cute as cute
-
     from ._sm100_gemm2cta import GroupedGemm2CtaSm100
 
     gemm = GroupedGemm2CtaSm100(k_dim, n_dim, swiglu, 256, gather_resident=gather)
-    dev = torch.cuda.current_device()
-    m = 2 * _BM
-    a = torch.zeros(m, k_dim, dtype=torch.bfloat16, device=dev)
-    b = torch.zeros(2, n_dim, k_dim, dtype=torch.bfloat16, device=dev)
-    c_dtype = torch.bfloat16
-    c = torch.zeros(m, n_dim // 2 if swiglu else n_dim, dtype=c_dtype, device=dev)
-    i32 = dict(dtype=torch.int32, device=dev)
-    blk, nvb, src = (
-        torch.zeros(m // _BM, **i32),
-        torch.zeros(1, **i32),
-        torch.zeros(m, **i32),
-    )
-    units, n_units = torch.zeros(m // _BM, **i32), torch.zeros(1, **i32)
-    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    return cute.compile(
-        gemm,
-        _cute_tensor(a, 1),
-        _cute_tensor(b.permute(1, 2, 0), 1),
-        _cute_tensor(c, 1),
-        _cute_tensor(blk, 0),
-        _cute_tensor(nvb, 0),
-        _cute_tensor(src, 0),
-        _cute_tensor(units, 0),
-        _cute_tensor(n_units, 0),
-        cutlass.Float32(1.0),
-        cutlass.Float32(1.0),
-        cutlass.Int32(1),
-        stream,
-    )
+    return _compile(gemm, (2, 3, 2), 5)
 
 
 def pair_units(blk_e: torch.Tensor, nvb: torch.Tensor):
@@ -208,8 +167,6 @@ def _launch_2cta(
     limit,
     ctas=None,
 ):
-    import cuda.bindings.driver as cuda
-
     fn = _compiled_2cta(k_dim, n_dim, swiglu, gather)
     clusters = (
         max(1, ctas // 2)
@@ -217,18 +174,17 @@ def _launch_2cta(
         else max(1, min(_sm_count(c.device.index or 0) // 2, blk_e.numel()))
     )
     fn(
-        _cute_tensor(a, 1),
-        _cute_tensor(b.permute(1, 2, 0), 1),
-        _cute_tensor(c, 1),
-        _cute_tensor(blk_e, 0),
-        _cute_tensor(nvb, 0),
-        _cute_tensor(src, 0),
-        _cute_tensor(units[0], 0),
-        _cute_tensor(units[1], 0),
+        a,
+        b.permute(1, 2, 0),
+        c,
+        blk_e,
+        nvb,
+        src,
+        units[0],
+        units[1],
         float(alpha),
         float(limit),
         clusters,
-        cuda.CUstream(torch.cuda.current_stream(c.device).cuda_stream),
     )
 
 
@@ -354,43 +310,9 @@ def supports_fused_sm100(dim: int, inter: int) -> bool:
 
 @functools.cache
 def _compiled_fused(dim: int, inter: int, **opts):
-    import cuda.bindings.driver as cuda
-    import cutlass
-    import cutlass.cute as cute
-
     from ._sm100_fused import FusedMlp2CtaSm100
 
-    kern = FusedMlp2CtaSm100(dim, inter, **opts)
-    dev = torch.cuda.current_device()
-    m = 2 * _BM
-    i32 = dict(dtype=torch.int32, device=dev)
-    a = torch.zeros(m, dim, dtype=torch.bfloat16, device=dev)
-    w13 = torch.zeros(2, 2 * inter, dim, dtype=torch.bfloat16, device=dev)
-    w2 = torch.zeros(2, dim, inter, dtype=torch.bfloat16, device=dev)
-    y = torch.zeros(m, dim, dtype=torch.bfloat16, device=dev)
-    blk, nvb, src = (
-        torch.zeros(m // _BM, **i32),
-        torch.zeros(1, **i32),
-        torch.zeros(m, **i32),
-    )
-    units, n_units = torch.zeros(m // _BM, **i32), torch.zeros(1, **i32)
-    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    return cute.compile(
-        kern,
-        _cute_tensor(a, 1),
-        _cute_tensor(w13.permute(1, 2, 0), 1),
-        _cute_tensor(w2.permute(1, 2, 0), 1),
-        _cute_tensor(y, 1),
-        _cute_tensor(blk, 0),
-        _cute_tensor(nvb, 0),
-        _cute_tensor(src, 0),
-        _cute_tensor(units, 0),
-        _cute_tensor(n_units, 0),
-        cutlass.Float32(1.0),
-        cutlass.Float32(1.0),
-        cutlass.Int32(1),
-        stream,
-    )
+    return _compile(FusedMlp2CtaSm100(dim, inter, **opts), (2, 3, 3, 2), 5)
 
 
 def fused_sm100(
@@ -398,8 +320,6 @@ def fused_sm100(
 ):
     """``y = swiglu7(x_rows[src] @ W13[e]) @ W_down[e]`` per used block in one kernel (h on chip); bitwise equal to
     ``up_sm100`` + ``down_sm100``. ``y`` [m_max, D] bf16; ``ctas``: grid override (tests)."""
-    import cuda.bindings.driver as cuda
-
     dim, inter = x_rows.shape[1], w2t.shape[2]
     units = pair_units(blk_e, nvb) if units is None else units
     if y.dtype != torch.bfloat16:
@@ -411,37 +331,47 @@ def fused_sm100(
         else max(1, min(_sm_count(y.device.index or 0) // 2, blk_e.numel()))
     )
     fn(
-        _cute_tensor(x_rows, 1),
-        _cute_tensor(w13t.permute(1, 2, 0), 1),
-        _cute_tensor(w2t.permute(1, 2, 0), 1),
-        _cute_tensor(y, 1),
-        _cute_tensor(blk_e, 0),
-        _cute_tensor(nvb, 0),
-        _cute_tensor(src, 0),
-        _cute_tensor(units[0], 0),
-        _cute_tensor(units[1], 0),
+        x_rows,
+        w13t.permute(1, 2, 0),
+        w2t.permute(1, 2, 0),
+        y,
+        blk_e,
+        nvb,
+        src,
+        units[0],
+        units[1],
         float(alpha),
         float(limit),
         clusters,
-        cuda.CUstream(torch.cuda.current_stream(y.device).cuda_stream),
     )
     return y
 
 
+def needs_units(dim: int, inter: int) -> bool:
+    """True when :func:`run_experts_sm100` consumes the 2-CTA pair units (the plan workspace then holds them)."""
+    return (
+        (USE_FUSED and supports_fused_sm100(dim, inter))
+        or _up_2cta(dim)
+        or _down_2cta(dim)
+    )
+
+
 def run_experts_sm100(
-    x_rows, src, blk_e, nvb, w13t, w2t, m_max, alpha, limit, fused=None
+    x_rows, src, blk_e, nvb, w13t, w2t, m_max, alpha, limit, fused=None, units=None
 ):
     """Expert MLPs over the planned rows. ``x_rows`` [T*H, D] bf16; returns ``y`` [m_max, D] bf16 (one rounding of the fp32
     accumulators) at the sorted rows (unweighted; padding rows hold anything). ``fused``
-    (default: ``USE_FUSED`` where ``supports_fused_sm100``) runs the fused kernel, else the up and down GEMMs; same bits."""
+    (default: ``USE_FUSED`` where ``supports_fused_sm100``) runs the fused kernel, else the up and down GEMMs; same bits.
+    ``units``: precomputed ``pair_units(blk_e, nvb)`` (e.g. from the plan workspace)."""
     dim = x_rows.shape[1]
     inter = w2t.shape[2]
     if fused is None:
         fused = USE_FUSED and supports_fused_sm100(dim, inter)
     if fused:
         y = torch.empty((m_max, dim), dtype=torch.bfloat16, device=x_rows.device)
-        return fused_sm100(x_rows, src, w13t, w2t, blk_e, nvb, y, alpha, limit)
-    units = pair_units(blk_e, nvb) if _up_2cta(dim) or _down_2cta(dim) else None
+        return fused_sm100(x_rows, src, w13t, w2t, blk_e, nvb, y, alpha, limit, units)
+    if units is None and (_up_2cta(dim) or _down_2cta(dim)):
+        units = pair_units(blk_e, nvb)
     h = torch.empty((m_max, inter), dtype=torch.bfloat16, device=x_rows.device)
     up_sm100(x_rows, src, w13t, blk_e, nvb, h, alpha, limit, units)
     y = torch.empty((m_max, dim), dtype=torch.bfloat16, device=x_rows.device)

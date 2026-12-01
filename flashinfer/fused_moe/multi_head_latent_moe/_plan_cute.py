@@ -460,6 +460,96 @@ def plan_buffers(n: int, groups: int, device):
     )
 
 
+_SEG = 32  # workspace segments start at 128-byte boundaries
+
+
+def _seg(n: int) -> int:
+    return -(-n // _SEG) * _SEG
+
+
+def _memset0(t: torch.Tensor) -> None:
+    """Zero an int32 tensor with one ``cuMemsetD32Async`` on the current stream (cheaper on the host than ``zero_``)."""
+    import cuda.bindings.driver as drv
+
+    (err,) = drv.cuMemsetD32Async(
+        t.data_ptr(), 0, t.numel(), torch._C._cuda_getCurrentRawStream(_dev(t))
+    )
+    if err != drv.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"cuMemsetD32Async failed: {err}")
+
+
+class Workspace:
+    """All per-call int32 / fp32 buffers of :func:`route_plan`-style launches in ONE allocation (one ``torch.empty`` and one
+    memset of ``counts`` instead of a dozen allocator calls). Segments, in order: counts [G] (zeroed), ranks [n], idx [n],
+    probs [n] (fp32 bits), offs [G], ends [G], nvb [1], blk_e [m_max / bm], pos [n], src [m_max], then (``units``) the SM100
+    pair units [m_max / bm] and their count [1]. Every segment starts 128-byte aligned."""
+
+    __slots__ = (
+        "counts",
+        "ranks",
+        "idx",
+        "probs",
+        "offs",
+        "ends",
+        "nvb",
+        "blk_e",
+        "pos",
+        "src",
+        "units",
+        "m_max",
+    )
+
+    def __init__(self, n: int, groups: int, bm: int, m_max: int, device, units=False):
+        mb = m_max // bm
+        sizes = [groups, n, n, n, groups, groups, 1, mb, n, m_max]
+        if units:
+            sizes += [mb, 1]
+        parts: list[int] = []
+        for k in sizes:
+            parts += (k, _seg(k) - k)
+        segs = torch.empty(sum(parts), dtype=torch.int32, device=device).split(parts)[
+            ::2
+        ]
+        if groups:
+            _memset0(segs[0])
+        (
+            self.counts,
+            self.ranks,
+            self.idx,
+            probs,
+            self.offs,
+            self.ends,
+            self.nvb,
+            self.blk_e,
+            self.pos,
+            self.src,
+        ) = segs[:10]
+        self.probs = probs.view(torch.float32)
+        self.units = (segs[10], segs[11]) if units else None
+        self.m_max = m_max
+
+
+def plan_into(ws: Workspace, top_k: int, heads: int, experts: int, bm: int):
+    """Plan launches (scan, fill, and the SM100 pair units when ``ws.units``) on a :class:`Workspace` whose counts / ranks /
+    idx the router (or the rank kernel) filled."""
+    d = _dev(ws.counts)
+    _scan(bm, d)(ws.counts, ws.offs, ws.ends, ws.nvb)
+    if ws.m_max:
+        _fill(experts, top_k, bm, d)(
+            ws.idx,
+            ws.ranks,
+            ws.counts,
+            ws.offs,
+            ws.ends,
+            ws.pos,
+            ws.src,
+            ws.blk_e,
+            heads,
+        )
+    if ws.units is not None:
+        _pair(d)(ws.blk_e, ws.nvb, *ws.units)
+
+
 def plan_finish(
     idx: torch.Tensor,
     counts: torch.Tensor,

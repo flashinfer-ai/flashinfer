@@ -641,6 +641,13 @@ def supports_route(dim: int, experts: int, top_k: int) -> bool:
     )
 
 
+@functools.cache
+def _device_info(device_index: int):
+    """(compute capability major, SM count) of a device, queried once."""
+    props = torch.cuda.get_device_properties(device_index)
+    return props.major, props.multi_processor_count
+
+
 def _route_launch(
     x,
     router3,
@@ -651,17 +658,23 @@ def _route_launch(
     normalize,
     counts=None,
     ranks=None,
+    idx=None,
+    probs=None,
 ):
+    """Router launch. ``idx`` / ``probs``: optional preallocated flat outputs [T*H*K] (int32 / fp32); returned as [T*H, K]."""
     tokens, heads, dim = x.shape
     experts = router3.shape[2]
     if not supports_route(dim, experts, top_k):
         raise ValueError(
             f"router needs D % {CHUNK_D} == 0, E <= {MAX_EXPERTS}, top_k <= min(E, 32); got D={dim} E={experts} K={top_k}"
         )
-    idx = torch.empty((tokens * heads, top_k), dtype=torch.int32, device=x.device)
-    probs = torch.empty((tokens * heads, top_k), dtype=torch.float32, device=x.device)
+    if idx is None:
+        idx = torch.empty(tokens * heads * top_k, dtype=torch.int32, device=x.device)
+        probs = torch.empty(
+            tokens * heads * top_k, dtype=torch.float32, device=x.device
+        )
     if tokens == 0:
-        return idx, probs
+        return idx.view(-1, top_k), probs.view(-1, top_k)
     rank = counts is not None
     device = (
         x.device.index if x.device.index is not None else torch.cuda.current_device()
@@ -670,30 +683,31 @@ def _route_launch(
         x.contiguous().view(tokens * heads, dim),
         router3.view(-1, dim),
         expert_bias.reshape(-1),
-        idx.view(-1),
-        probs.view(-1),
-        counts if rank else idx.view(-1),
-        ranks if rank else idx.view(-1),
+        idx,
+        probs,
+        counts if rank else idx,
+        ranks if rank else idx,
         tokens,
         heads,
         float(route_scale),
         float(norm_eps),
     )
-    major = torch.cuda.get_device_capability(device)[0]
+    major, sms = _device_info(device)
     if major == 10 and not _KNOBS.get("portable"):
         from ._route_cute_sm100 import compiled_sm100
 
         tiles = heads * ((tokens + 127) // 128)
-        ctas = min(
-            tiles, torch.cuda.get_device_properties(device).multi_processor_count
-        )
-        sm100_knobs = tuple(
-            sorted((k[6:], v) for k, v in _KNOBS.items() if k.startswith("sm100_"))
+        sm100_knobs = (
+            tuple(
+                sorted((k[6:], v) for k, v in _KNOBS.items() if k.startswith("sm100_"))
+            )
+            if _KNOBS
+            else ()
         )
         compiled_sm100(dim, experts, top_k, bool(normalize), rank, device, sm100_knobs)(
-            *args, ctas
+            *args, min(tiles, sms)
         )
-        return idx, probs
+        return idx.view(-1, top_k), probs.view(-1, top_k)
     cfg = dict(_PORTABLE_CFG.get(major, _PORTABLE_CFG[12]))
     cfg.update(
         (k, v)
@@ -703,7 +717,7 @@ def _route_launch(
     _compiled(
         dim, experts, top_k, bool(normalize), rank, device, tuple(sorted(cfg.items()))
     )(*args)
-    return idx, probs
+    return idx.view(-1, top_k), probs.view(-1, top_k)
 
 
 def route(x, router3, expert_bias, top_k, route_scale, norm_eps=1e-12, normalize=True):
@@ -713,20 +727,34 @@ def route(x, router3, expert_bias, top_k, route_scale, norm_eps=1e-12, normalize
     )
 
 
-def route_plan(x, router3, expert_bias, top_k, route_scale, bm, norm_eps=1e-12):
+def route_plan(
+    x, router3, expert_bias, top_k, route_scale, bm, norm_eps=1e-12, units=False
+):
     """:func:`route` with the slot ranks taken by the router (atomics on the per-(head, expert) counts), then the CuTe DSL plan
-    from those counts and ranks. Returns idx, probs, pos, blk_e, m_max, nvb, src."""
+    from those counts and ranks, all in one :class:`._plan_cute.Workspace` allocation. Returns idx, probs, pos, blk_e, m_max,
+    nvb, src (and the SM100 pair units ``(units, n_units)`` when ``units``)."""
     from . import _plan_cute
 
     tokens, heads, _ = x.shape
     experts = router3.shape[2]
-    _plan_cute.max_sorted_rows(
-        tokens * heads * top_k, heads * experts, bm
-    )  # refuse before any launch
-    counts, ranks = _plan_cute.plan_buffers(
-        tokens * heads * top_k, heads * experts, x.device
-    )
+    n, groups = tokens * heads * top_k, heads * experts
+    if groups > 65536:
+        raise ValueError("the plan supports up to 65536 (head, expert) groups")
+    m_max = _plan_cute.max_sorted_rows(n, groups, bm)  # refuse before any launch
+    ws = _plan_cute.Workspace(n, groups, bm, m_max, x.device, units)
     idx, probs = _route_launch(
-        x, router3, expert_bias, top_k, route_scale, norm_eps, True, counts, ranks
+        x,
+        router3,
+        expert_bias,
+        top_k,
+        route_scale,
+        norm_eps,
+        True,
+        ws.counts,
+        ws.ranks,
+        ws.idx,
+        ws.probs,
     )
-    return (idx, probs) + _plan_cute.plan_finish(idx, counts, ranks, heads, experts, bm)
+    _plan_cute.plan_into(ws, top_k, heads, experts, bm)
+    out = (idx, probs, ws.pos, ws.blk_e, m_max, ws.nvb, ws.src)
+    return out + (ws.units,) if units else out

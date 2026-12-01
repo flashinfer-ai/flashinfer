@@ -227,7 +227,7 @@ def run_up_sm90(
         else out
     )
     num_ctas = num_ctas or _max_ctas(cluster_m, _device_index(a_rows))
-    stream = torch.cuda.current_stream(a_rows.device).cuda_stream
+    stream = torch._C._cuda_getCurrentRawStream(_device_index(a_rows))
     ptrs = (
         a_rows.data_ptr(),
         w13.data_ptr(),
@@ -263,7 +263,7 @@ def run_down_sm90(
     groups, dim, inter = w2.shape
     y = _slot_rows(m_max, dim, h.device, out)
     num_ctas = num_ctas or _max_ctas(cluster_m, _device_index(h))
-    stream = torch.cuda.current_stream(h.device).cuda_stream
+    stream = torch._C._cuda_getCurrentRawStream(_device_index(h))
     ptrs = (h.data_ptr(), w2.data_ptr(), y.data_ptr(), blk_e.data_ptr(), nvb.data_ptr())
     fn = _compiled(
         "down",
@@ -304,7 +304,7 @@ def run_fused_sm90(
     _check_rows(x_rows.shape[0], m_max)
     y = _slot_rows(m_max, dim, x_rows.device, out)
     num_ctas = num_ctas or _max_ctas(1, _device_index(x_rows))
-    stream = torch.cuda.current_stream(x_rows.device).cuda_stream
+    stream = torch._C._cuda_getCurrentRawStream(_device_index(x_rows))
     ptrs = (
         x_rows.data_ptr(),
         w13.data_ptr(),

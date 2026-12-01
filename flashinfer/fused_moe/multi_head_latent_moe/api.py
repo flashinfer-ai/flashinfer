@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Public entry points of the multi-head latent MoE."""
 
+import functools
 import importlib
 import math
 from dataclasses import dataclass
@@ -30,6 +31,7 @@ class MultiHeadLatentMoEWeights:
     inter: int
 
 
+@functools.cache
 def _load(backend: str):
     """The CuTe DSL backend modules (``_sm90``, ``_sm100``, ``_sm120``) are imported only when used."""
     return importlib.import_module(f"._{backend}", __package__)
@@ -49,7 +51,14 @@ def _device_backend(device) -> str:
     device = torch.device(device)
     if device.type != "cuda":
         raise ValueError(f"multi_head_latent_moe needs a CUDA device, got {device}")
-    major, minor = torch.cuda.get_device_capability(device)
+    return _cuda_backend(
+        device.index if device.index is not None else torch.cuda.current_device()
+    )
+
+
+@functools.cache
+def _cuda_backend(device_index: int) -> str:
+    major, minor = torch.cuda.get_device_capability(device_index)
     arch = _ARCH_BACKENDS.get(major)
     if arch is None:
         raise NotImplementedError(
@@ -100,6 +109,55 @@ def prepare_weights(
     )
 
 
+def _check_weights(
+    weights: MultiHeadLatentMoEWeights, heads: int, dim: int, device
+) -> None:
+    """Shape / dtype / layout / device checks of ``weights`` against x [T, H, D] on ``device``. A full check runs once per
+    (weights object, H, D, device); later calls with the same key reuse it (the dataclass is frozen and its tensors are
+    validated as contiguous, so their metadata cannot change without replacing the object)."""
+    key = (heads, dim, device)
+    if weights.__dict__.get("_checked") == key:
+        return
+    if dim < 64 or dim & (dim - 1):
+        raise ValueError(f"head dim D={dim} must be a power of two >= 64")
+    router3 = weights.router3
+    if (
+        router3.dtype != torch.bfloat16
+        or router3.dim() != 4
+        or router3.shape[0] != 3
+        or router3.shape[1] != heads
+        or router3.shape[3] != dim
+    ):
+        raise ValueError(
+            f"router3 must be bf16 [3, H={heads}, E, D={dim}] from prepare_weights, got {tuple(router3.shape)}"
+        )
+    experts = router3.shape[2]
+    groups, inter = heads * experts, weights.inter
+    if weights.backend not in _ARCH_BACKENDS.values():
+        raise ValueError(
+            f"weights.backend must be one of {tuple(_ARCH_BACKENDS.values())}, got {weights.backend!r}"
+        )
+    arch = _device_backend(device)
+    if weights.backend != arch:
+        raise ValueError(
+            f"weights were prepared for backend {weights.backend!r}, but {device} runs {arch!r}"
+        )
+    shapes = {  # see prepare_sm90_weights / prepare_sm100_weights / prepare_sm120_weights
+        "sm90": ((groups, 2 * inter, dim), (groups, dim, inter)),
+        "sm100": ((groups, 2 * inter, dim), (groups, dim, inter)),
+        "sm120": ((groups, inter // 16, 12288),),
+    }[weights.backend]
+    got = tuple(tuple(w.shape) for w in weights.experts)
+    if got != shapes or any(w.dtype != torch.bfloat16 for w in weights.experts):
+        raise ValueError(
+            f"expert weights must be bf16 {shapes} for backend {weights.backend!r}, got {got}"
+        )
+    for name, t in (("router3", router3), *(("experts", w) for w in weights.experts)):
+        if t.device != device or not t.is_contiguous():
+            raise ValueError(f"{name} must be a contiguous tensor on {device}")
+    object.__setattr__(weights, "_checked", key)
+
+
 @flashinfer_api
 def multi_head_latent_moe(
     x: torch.Tensor,
@@ -126,27 +184,18 @@ def multi_head_latent_moe(
     if x.dim() != 3 or x.dtype != torch.bfloat16 or not x.is_cuda:
         raise ValueError("x must be a bf16 CUDA tensor [T, H, D]")
     tokens, heads, dim = x.shape
-    if dim < 64 or dim & (dim - 1):
-        raise ValueError(f"head dim D={dim} must be a power of two >= 64")
-    router3 = weights.router3
+    device = x.device
+    _check_weights(weights, heads, dim, device)
+    experts = weights.router3.shape[2]
     if (
-        router3.dtype != torch.bfloat16
-        or router3.dim() != 4
-        or router3.shape[0] != 3
-        or router3.shape[1] != heads
-        or router3.shape[3] != dim
+        expert_bias.dtype != torch.float32
+        or expert_bias.shape != (heads, experts)
+        or expert_bias.device != device
+        or not expert_bias.is_contiguous()
     ):
         raise ValueError(
-            f"router3 must be bf16 [3, H={heads}, E, D={dim}] from prepare_weights, got {tuple(router3.shape)}"
-        )
-    experts = router3.shape[2]
-    groups, inter = heads * experts, weights.inter
-    if expert_bias.dtype != torch.float32 or tuple(expert_bias.shape) != (
-        heads,
-        experts,
-    ):
-        raise ValueError(
-            f"expert_bias must be fp32 [H={heads}, E={experts}], got {expert_bias.dtype} {tuple(expert_bias.shape)}"
+            f"expert_bias must be a contiguous fp32 [H={heads}, E={experts}] tensor on {device}, got "
+            f"{expert_bias.dtype} {tuple(expert_bias.shape)} on {expert_bias.device}"
         )
     if not 1 <= top_k <= experts:
         raise ValueError(f"top_k={top_k} must be in [1, E={experts}]")
@@ -160,35 +209,18 @@ def multi_head_latent_moe(
         raise ValueError(f"route_scale must be finite, got {route_scale}")
     if not (math.isfinite(norm_eps) and norm_eps > 0):
         raise ValueError(f"norm_eps must be finite and > 0, got {norm_eps}")
-    if weights.backend not in _ARCH_BACKENDS.values():
-        raise ValueError(
-            f"weights.backend must be one of {tuple(_ARCH_BACKENDS.values())}, got {weights.backend!r}"
-        )
-    arch = _device_backend(x.device)
-    if weights.backend != arch:
-        raise ValueError(
-            f"weights were prepared for backend {weights.backend!r}, but {x.device} runs {arch!r}"
-        )
-    shapes = {  # see prepare_sm90_weights / prepare_sm100_weights / prepare_sm120_weights
-        "sm90": ((groups, 2 * inter, dim), (groups, dim, inter)),
-        "sm100": ((groups, 2 * inter, dim), (groups, dim, inter)),
-        "sm120": ((groups, inter // 16, 12288),),
-    }[weights.backend]
-    got = tuple(tuple(w.shape) for w in weights.experts)
-    if got != shapes or any(w.dtype != torch.bfloat16 for w in weights.experts):
-        raise ValueError(
-            f"expert weights must be bf16 {shapes} for backend {weights.backend!r}, got {got}"
-        )
-    for name, t in (
-        ("router3", router3),
-        ("expert_bias", expert_bias),
-        *(("experts", w) for w in weights.experts),
-    ):
-        if t.device != x.device or not t.is_contiguous():
-            raise ValueError(f"{name} must be a contiguous tensor on {x.device}")
     backend = _load(weights.backend)
-    idx, probs, pos, blk_e, m_max, nvb, src = _route_cute.route_plan(
-        x, router3, expert_bias, top_k, route_scale, backend.BLOCK_M, norm_eps
+    units = getattr(backend, "needs_units", None)
+    units = units is not None and units(dim, weights.inter)
+    idx, probs, pos, blk_e, m_max, nvb, src, *pair = _route_cute.route_plan(
+        x,
+        weights.router3,
+        expert_bias,
+        top_k,
+        route_scale,
+        backend.BLOCK_M,
+        norm_eps,
+        units,
     )
     x_rows = x.reshape(tokens * heads, dim).contiguous()
     run_experts = getattr(backend, f"run_experts_{weights.backend}")
@@ -201,8 +233,9 @@ def multi_head_latent_moe(
         m_max,
         swiglu_alpha,
         swiglu_limit,
+        **({"units": pair[0]} if units else {}),
     )
-    out = torch.empty((tokens * heads, dim), dtype=torch.bfloat16, device=x.device)
+    out = torch.empty((tokens * heads, dim), dtype=torch.bfloat16, device=device)
     _combine_cute.combine(y, pos, probs, out)
     out = out.view(tokens, heads, dim)
     if return_routing:
