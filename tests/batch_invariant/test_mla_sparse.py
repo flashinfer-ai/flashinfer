@@ -1385,6 +1385,60 @@ def test_list_validation_during_capture_and_arrays_in_refused_slots():
         stable(rows, qk_rope_head_dim=False)
 
 
+@pytest.mark.parametrize(
+    "capture_plan_device", [True, False], ids=["plan-device", "caller-device"]
+)
+def test_list_validation_checks_capture_on_plan_device(
+    capture_plan_device, monkeypatch
+):
+    from flashinfer.batch_invariant import mla
+
+    device = torch.device("cuda:1")
+    if torch.cuda.device_count() < 2 or not bi.is_supported_device(
+        device, spec.MLA_ARCHS
+    ):
+        pytest.skip("needs two CUDA devices with sparse MLA supported on cuda:1")
+
+    with torch.cuda.device(device):
+        plan = mla.plan(
+            device, 8, q_dtype=torch.bfloat16, qk_rope_head_dim=0, softmax_scale=SCALE
+        )
+        query = torch.zeros((1, 8, 512), dtype=torch.bfloat16, device=device)
+        kv = torch.ones((1, 512), dtype=torch.bfloat16, device=device)
+        indices = torch.zeros((1, 1), dtype=torch.int32, device=device)
+        lengths = torch.ones((1,), dtype=torch.int32, device=device)
+        out = torch.empty_like(query)
+        plan.run(query, kv, indices, lengths, out=out)
+        expected = out.clone()
+        out.zero_()
+
+    def fail_host_read(_):
+        raise AssertionError("validation tried to read a CUDA tensor during capture")
+
+    with torch.cuda.device(device if capture_plan_device else 0):
+        marker = torch.zeros((), device="cuda")
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        graph = torch.cuda.CUDAGraph()
+        # Allow unrelated eager work on cuda:1 while cuda:0 is capturing.
+        with torch.cuda.graph(graph, stream=stream, capture_error_mode="relaxed"):
+            marker.add_(1)
+            with torch.cuda.device(0):
+                if capture_plan_device:
+                    # Report an attempted host read without invalidating the graph.
+                    with monkeypatch.context() as patch:
+                        patch.setattr(torch.Tensor, "item", fail_host_read)
+                        with pytest.raises(
+                            RuntimeError, match="list validation reads the list"
+                        ):
+                            plan.run(query, kv, indices, lengths, out=out)
+                else:
+                    plan.run(query, kv, indices, lengths, out=out)
+
+    if not capture_plan_device:
+        assert same_bits(out, expected)
+
+
 @needs_device
 @pytest.mark.parametrize("cfg", [CONFIGS[1], CONFIGS[4]], ids=["e4m3", "bf16"])
 def test_an_unvalidated_live_count_above_the_width_stays_in_its_row(cfg):
