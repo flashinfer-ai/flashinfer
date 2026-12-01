@@ -236,11 +236,12 @@ def test_planner_takes_the_hull_of_the_visible_keys():
         **kw,
     )
     assert as_array.desc == plan.desc
-    with pytest.raises(AssertionError):
+    # a range past the request's keys is an input error whatever the interpreter's optimisation level
+    with pytest.raises(ValueError, match="outside the request's keys"):
         bad = [list(r) for r in none]
         bad[0] = [0, 701]  # past the request's keys
         P.build_plan(qo, kv_indptr, last, ranges=bad, **kw)
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError, match="outside the request's keys"):
         P.build_plan(qo, kv_indptr, last, ranges=np.array(bad, dtype=np.int32), **kw)
 
 
@@ -485,25 +486,12 @@ def test_planner_gives_the_non_causal_mode_the_request_key_range():
     )
     causal = P.build_plan(qo, kv, last, 32, 8, 128, 16, **kw)
     assert geo(nc) == geo(ks) == geo(kr) != geo(causal)
-    with pytest.raises(TypeError):  # keyword-only
-        P.build_plan(
-            qo,
-            kv,
-            last,
-            32,
-            8,
-            128,
-            16,
-            -1,
-            "auto",
-            204,
-            128,
-            "auto",
-            False,
-            32,
-            0,
-            True,
-            "non_causal",
+    # keyword-only: the mode cannot be bound by position (a positional string would land in another parameter)
+    import inspect
+
+    for fn in (P.build_plan, P.build_array_plan):
+        assert inspect.signature(fn).parameters["mask_mode"].kind is (
+            inspect.Parameter.KEYWORD_ONLY
         )
     with pytest.raises(AssertionError):  # no window in the non-causal class
         P.build_plan(qo, kv, last, 32, 8, 128, 16, 4, mask_mode="non_causal")
