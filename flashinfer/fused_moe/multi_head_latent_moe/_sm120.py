@@ -22,7 +22,7 @@ Two kernels (``block_m``; plan with the same ``bm``):
   bf16 h exchanged between the two warps of a row group through a double-buffered shared tile and a named barrier.
 
 Both compute every row with the same K order and chunk order, so their outputs are bitwise identical. Output: slot rows
-``y[m_max, 256]`` in fp32 or bf16 (the fp32 accumulators rounded once; unweighted, the combine applies the routing weights in a
+``y[m_max, 256]`` in bf16 (the fp32 accumulators rounded once; unweighted, the combine applies the routing weights in a
 fixed slot order); padding rows hold unspecified values. Deterministic: fixed accumulation order everywhere.
 """
 
@@ -101,24 +101,6 @@ def _bulk_g2s(dst, src, nbytes, mbar, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _st_cs_f32x2(addr, a, b, *, loc=None, ip=None):
-    """Streaming (evict-first) store of two fp32 to global address ``addr``: y is never re-read, keep L2 for the weights."""
-    llvm.inline_asm(
-        None,
-        [
-            cutlass.Int64(addr).ir_value(loc=loc, ip=ip),
-            cutlass.Float32(a).ir_value(loc=loc, ip=ip),
-            cutlass.Float32(b).ir_value(loc=loc, ip=ip),
-        ],
-        "st.global.cs.v2.f32 [$0], {$1, $2};",
-        "l,f,f",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-    )
-
-
-@dsl_user_op
 def _st_cs_bf16x2(addr, a, b, *, loc=None, ip=None):
     """Streaming store of (a, b) rounded to bf16 (round to nearest even, as ``.to(bf16)``), ``a`` at the lower address."""
     llvm.inline_asm(
@@ -148,14 +130,11 @@ def _k_perm(dim: int = HEAD_DIM) -> list:
 
 
 class _FusedMlpSm120:
-    def __init__(self, inter: int, out_dtype=cutlass.Float32):
+    def __init__(self, inter: int):
         if inter % CHUNK:
             raise ValueError(f"intermediate size {inter} must be a multiple of {CHUNK}")
         self.inter = inter
         self.chunks = inter // CHUNK
-        self.out_dtype = (
-            out_dtype  # slot rows: fp32, or bf16 (the fp32 accumulators rounded once)
-        )
 
     @cute.jit
     def __call__(
@@ -165,7 +144,7 @@ class _FusedMlpSm120:
         mBlk: cute.Tensor,  # (m_max / 64,) int32: expert of every block
         mNvb: cute.Tensor,  # (1,) int32: number of used blocks
         mW: cute.Tensor,  # (G * C * 12288,) bf16: prepare_sm120_weights
-        mY: cute.Tensor,  # (m_max, 256) fp32 or bf16
+        mY: cute.Tensor,  # (m_max * 256,) bf16, flat (64-bit offsets)
         half_alpha: cutlass.Float32,
         limit: cutlass.Float32,
         num_ctas: cutlass.Int32,
@@ -369,13 +348,15 @@ class _FusedMlpSm120:
                         half_alpha,
                         limit,
                     )
-                gY = cute.local_tile(mY, (BLOCK_M_64, D), (tile, 0))
-                if cutlass.const_expr(self.out_dtype == cutlass.Float32):
-                    cute.autovec_copy(acc2, thr_mma.partition_C(gY))
-                else:
-                    acc_out = cute.make_rmem_tensor(acc2.layout, self.out_dtype)
-                    acc_out.store(acc2.load().to(self.out_dtype))
-                    cute.autovec_copy(acc_out, thr_mma.partition_C(gY))
+                # bf16 y: 64-bit block base, 32-bit offsets inside the block (m_max * 256 may exceed 2**31)
+                gY = cute.make_tensor(
+                    mY.iterator
+                    + cute.assume(cutlass.Int64(tile * BLOCK_M_64) * D, divby=D),
+                    cute.make_layout((BLOCK_M_64, D), stride=(D, 1)),
+                )
+                acc_out = cute.make_rmem_tensor(acc2.layout, bf16)
+                acc_out.store(acc2.load().to(bf16))
+                cute.autovec_copy(acc_out, thr_mma.partition_C(gY))
                 # release the block's last stage only now (after the loop, i.e. after the MMAs that read its W2)
                 cute.arch.mbarrier_arrive(empty + (ntile * C + C - 1) % STAGES)
                 ntile += 1
@@ -465,12 +446,11 @@ class _FusedMlpSm120Bm128:
     16 x 16 h tile are exactly the mma A fragment of FC2), so there is no h exchange and no named barrier. The weight stream
     is issued by thread 0 from inside the consumer loop (no producer warp: 8 warps get 255 registers each), 4-stage ring."""
 
-    def __init__(self, inter: int, out_dtype=cutlass.Float32):
+    def __init__(self, inter: int):
         if inter % CHUNK:
             raise ValueError(f"intermediate size {inter} must be a multiple of {CHUNK}")
         self.inter = inter
         self.chunks = inter // CHUNK
-        self.out_dtype = out_dtype
 
     @cute.jit
     def __call__(
@@ -654,21 +634,21 @@ class _FusedMlpSm120Bm128:
     @cute.jit
     def store_y(self, mY: cute.Tensor, acc2: cute.Tensor, tile, xrow, lane):
         """This warp's 16 y rows with streaming (evict-first) stores: y is never re-read here, and keeping it out of L2 leaves
-        L2 to the expert weights the CTAs on the expert's other blocks re-read (fp32 y: 13.06 -> 12.31 ms at H=12)."""
+        L2 to the expert weights the CTAs on the expert's other blocks re-read. Addresses are 64-bit (m_max * 256 may exceed
+        2**31): one 64-bit row base per thread, constant offsets inside the warp's 16 rows."""
         D, BM = HEAD_DIM, BLOCK_M_128
-        # thread: rows 16 w + lane // 4 (+ 8), columns 8 n + 2 (lane % 4) (+ 1) of every n8 atom
-        esz = 4 if cutlass.const_expr(self.out_dtype == cutlass.Float32) else 2
+        # thread: rows 16 w + lane // 4 (+ 8), columns 8 n + 2 (lane % 4) (+ 1) of every n8 atom; bf16 = 2 bytes
         y0 = (
             _gmem_i64(mY.iterator)
-            + (cutlass.Int64(tile * BM + xrow) * D + 2 * (lane % 4)) * esz
+            + (cutlass.Int64(tile * BM + xrow) * D + 2 * (lane % 4)) * 2
         )
         for v1 in cutlass.range_constexpr(2):
             for n in cutlass.range_constexpr(D // 8):
-                a = y0 + (8 * v1 * D + 8 * n) * esz
-                if cutlass.const_expr(self.out_dtype == cutlass.Float32):
-                    _st_cs_f32x2(a, acc2[2 * v1, 0, n], acc2[2 * v1 + 1, 0, n])
-                else:
-                    _st_cs_bf16x2(a, acc2[2 * v1, 0, n], acc2[2 * v1 + 1, 0, n])
+                _st_cs_bf16x2(
+                    y0 + (8 * v1 * D + 8 * n) * 2,
+                    acc2[2 * v1, 0, n],
+                    acc2[2 * v1 + 1, 0, n],
+                )
 
     @cute.jit
     def issue(
@@ -782,36 +762,26 @@ def _fake_vec(dtype, align, wide=False):
     return cute.runtime.make_fake_tensor(dtype, (n,), (1,), assumed_align=align)
 
 
-_OUT_DTYPES = {torch.float32: cutlass.Float32, torch.bfloat16: cutlass.BFloat16}
-
-
 _KERNELS = {BLOCK_M_64: _FusedMlpSm120, BLOCK_M_128: _FusedMlpSm120Bm128}
 
 
 @functools.cache
-def _compiled(
-    inter: int,
-    device_index: int,
-    out_dtype: torch.dtype = torch.float32,
-    block_m: int = BLOCK_M,
-):
+def _compiled(inter: int, device_index: int, block_m: int = BLOCK_M):
     major, minor = torch.cuda.get_device_capability(device_index)
     arch = f"sm_{major}{minor}a"
-    out = _OUT_DTYPES[out_dtype]
     x = cute.runtime.make_fake_tensor(
         cutlass.BFloat16, (cute.sym_int(), HEAD_DIM), (HEAD_DIM, 1), assumed_align=16
     )
-    y = cute.runtime.make_fake_tensor(
-        out, (cute.sym_int(), HEAD_DIM), (HEAD_DIM, 1), assumed_align=16
-    )
     return cute.compile(
-        _KERNELS[block_m](inter, out),
+        _KERNELS[block_m](inter),
         x,
         _fake_vec(cutlass.Int32, 4),
         _fake_vec(cutlass.Int32, 4),
         _fake_vec(cutlass.Int32, 4),
         _fake_vec(cutlass.BFloat16, 16, wide=True),
-        y,
+        _fake_vec(
+            cutlass.BFloat16, 16, wide=True
+        ),  # y [m_max * 256] flat: only its base pointer is used, offsets are 64-bit
         cutlass.Float32(0.851),
         cutlass.Float32(7.0),
         cutlass.Int32(1),
@@ -869,24 +839,11 @@ def prepare_sm120_weights(
 
 
 def run_experts_sm120(
-    x_rows,
-    src,
-    blk_e,
-    nvb,
-    w,
-    m_max,
-    alpha,
-    limit,
-    num_ctas=None,
-    slot_dtype=torch.float32,
-    block_m=BLOCK_M,
+    x_rows, src, blk_e, nvb, w, m_max, alpha, limit, num_ctas=None, block_m=BLOCK_M
 ):
     """Fused expert MLP. ``x_rows`` [T*H, 256] bf16; ``src``/``blk_e``/``nvb``/``m_max`` from ``plan(..., bm=block_m)`` (128 or 64,
-    default :data:`BLOCK_M`); ``w`` from
-    :func:`prepare_sm120_weights`. Returns y [m_max, 256] in ``slot_dtype`` (fp32, or bf16 = the fp32 accumulators rounded
-    once) at the sorted row positions; padding rows unspecified."""
-    if slot_dtype not in _OUT_DTYPES:
-        raise ValueError("slot_dtype must be torch.float32 or torch.bfloat16")
+    default :data:`BLOCK_M`); ``w`` from :func:`prepare_sm120_weights`. Returns bf16 slot rows y [m_max, 256] (the fp32
+    accumulators rounded once) at the sorted row positions; padding rows unspecified."""
     groups, chunks, stage = w.shape
     if stage != _STAGE_ELEMS or w.dtype != torch.bfloat16 or not w.is_contiguous():
         raise ValueError("w must come from prepare_sm120_weights (head dim 256)")
@@ -904,10 +861,10 @@ def run_experts_sm120(
             f"m_max must be a multiple of {block_m} (plan with bm={block_m})"
         )
     if (
-        m_max * HEAD_DIM >= 2**31
-    ):  # slot-row offsets are 32-bit in the kernel (x and weight offsets are 64-bit)
-        raise ValueError("m_max * 256 must be below 2**31")
-    y = torch.empty((m_max, HEAD_DIM), dtype=slot_dtype, device=x_rows.device)
+        m_max >= 2**31 or x_rows.shape[0] >= 2**31
+    ):  # row indices (src, sorted rows) are int32; all byte offsets are 64-bit
+        raise ValueError("m_max and the number of x rows must be below 2**31")
+    y = torch.empty((m_max, HEAD_DIM), dtype=torch.bfloat16, device=x_rows.device)
     if m_max == 0:
         return y
     device = (
@@ -917,14 +874,14 @@ def run_experts_sm120(
     )
     if num_ctas is None:
         num_ctas = torch.cuda.get_device_properties(device).multi_processor_count
-    fn = _compiled(chunks * CHUNK, device, slot_dtype, block_m)
+    fn = _compiled(chunks * CHUNK, device, block_m)
     fn(
         x_rows,
         src,
         blk_e,
         nvb,
         w.view(-1),
-        y,
+        y.view(-1),
         0.5 * float(alpha),
         float(limit),
         int(num_ctas),

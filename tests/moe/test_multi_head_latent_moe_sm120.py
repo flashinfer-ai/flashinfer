@@ -86,7 +86,7 @@ def test_matches_reference(shape, bm):
         shape, bm=bm
     )
     y = _sm120.run_experts_sm120(
-        x_rows, src, blk_e, nvb, w, m_max, ALPHA, LIMIT, slot_dtype=SLOT, block_m=bm
+        x_rows, src, blk_e, nvb, w, m_max, ALPHA, LIMIT, block_m=bm
     )
     assert y.shape == (m_max, 256) and y.dtype == SLOT
     valid = src >= 0
@@ -129,7 +129,6 @@ def test_deterministic_and_schedule_independent(bm):
         ALPHA,
         LIMIT,
         num_ctas=n,
-        slot_dtype=SLOT,
         block_m=bm,
     )[valid]
     first = run(None)
@@ -146,7 +145,7 @@ def test_block_sizes_agree_bitwise(shape):
     for bm in BMS:
         pos, blk_e, m_max, nvb, src = ref.sorted_plan(idx_r, heads, experts, bm)[0]
         y = _sm120.run_experts_sm120(
-            x_rows, src, blk_e, nvb, w, m_max, ALPHA, LIMIT, slot_dtype=SLOT, block_m=bm
+            x_rows, src, blk_e, nvb, w, m_max, ALPHA, LIMIT, block_m=bm
         )
         outs.append(_combine(y, pos, probs_r, tokens, heads))
     assert torch.equal(outs[0], outs[1])
@@ -165,7 +164,7 @@ def test_op_bitwise_equal_with_sort_free_plan(bm):
     ):
         pos, blk_e, m_max, nvb, src = plan
         y = _sm120.run_experts_sm120(
-            x_rows, src, blk_e, nvb, w, m_max, ALPHA, LIMIT, slot_dtype=SLOT, block_m=bm
+            x_rows, src, blk_e, nvb, w, m_max, ALPHA, LIMIT, block_m=bm
         )
         outs.append(_combine(y, pos, probs_r, tokens, heads))
     assert torch.equal(outs[0], outs[1])
@@ -178,7 +177,7 @@ def test_poisoned_slot_rows_written(bm):
     _, _, (pos, blk_e, m_max, nvb, src), x_rows, w = _setup(SHAPES[2], seed=9, bm=bm)
     valid = src >= 0
     clean = _sm120.run_experts_sm120(
-        x_rows, src, blk_e, nvb, w, m_max, ALPHA, LIMIT, slot_dtype=SLOT, block_m=bm
+        x_rows, src, blk_e, nvb, w, m_max, ALPHA, LIMIT, block_m=bm
     )
     torch.cuda.synchronize()
     torch.cuda.empty_cache()
@@ -188,7 +187,7 @@ def test_poisoned_slot_rows_written(bm):
     ]
     del poison
     y = _sm120.run_experts_sm120(
-        x_rows, src, blk_e, nvb, w, m_max, ALPHA, LIMIT, slot_dtype=SLOT, block_m=bm
+        x_rows, src, blk_e, nvb, w, m_max, ALPHA, LIMIT, block_m=bm
     )
     assert torch.isfinite(y[valid].float()).all() and torch.equal(
         y[valid], clean[valid]
@@ -232,3 +231,47 @@ def test_rejects_bad_arguments():
         _sm120.run_experts_sm120(
             x_rows.float(), src, blk_e, nvb, w, m_max, ALPHA, LIMIT
         )
+
+
+@pytest.mark.parametrize("bm", BMS)
+def test_slot_rows_beyond_32bit_offsets(bm):
+    """y element offsets above 2**31 (m_max * 256 > 2**31, e.g. H=3 T=462400): the last blocks of a plan with
+    m_max = 2**23 + 2 * bm rows hold real rows and must equal the same rows computed at the start of a small plan."""
+    if torch.cuda.mem_get_info()[0] < 8 << 30:
+        pytest.skip("needs 8 GB of free GPU memory")
+    _, _, (pos, blk_e, m_max, nvb, src), x_rows, w = _setup(SHAPES[0], seed=13, bm=bm)
+    rows = src[
+        : 2 * bm
+    ].clone()  # first two blocks of the small plan (expert blk_e[0], blk_e[1])
+    small = _sm120.run_experts_sm120(
+        x_rows,
+        src[: 2 * bm].contiguous(),
+        blk_e[:2].contiguous(),
+        torch.tensor([2], dtype=torch.int32, device="cuda"),
+        w,
+        2 * bm,
+        ALPHA,
+        LIMIT,
+        block_m=bm,
+    )
+    big_m = (1 << 23) + 2 * bm  # (2**23 + 2 bm) * 256 > 2**31 elements
+    nb = big_m // bm
+    big_src = torch.full((big_m,), -1, dtype=torch.int32, device="cuda")
+    big_src[-2 * bm :] = rows
+    big_blk = torch.full((nb,), int(blk_e[0]), dtype=torch.int32, device="cuda")
+    big_blk[-2:] = blk_e[:2]
+    big = _sm120.run_experts_sm120(
+        x_rows,
+        big_src,
+        big_blk,
+        torch.tensor([nb], dtype=torch.int32, device="cuda"),
+        w,
+        big_m,
+        ALPHA,
+        LIMIT,
+        block_m=bm,
+    )
+    valid = rows >= 0
+    assert big.shape == (big_m, 256) and torch.equal(
+        big[-2 * bm :][valid], small[valid]
+    )

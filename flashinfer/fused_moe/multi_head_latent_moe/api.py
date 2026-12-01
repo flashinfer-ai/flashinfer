@@ -193,7 +193,6 @@ def multi_head_latent_moe(
         m_max,
         swiglu_alpha,
         swiglu_limit,
-        slot_dtype=torch.bfloat16,
     )
     out = torch.empty((tokens * heads, dim), dtype=torch.bfloat16, device=x.device)
     _combine_cute.combine(y, pos, probs, out)
