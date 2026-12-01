@@ -25,11 +25,10 @@ import torch
 
 from ...batch_invariant.support import unsupported
 from ..api import MoEActivationPack, MoEWeightPack
-from .api_fp8bs import MOE_FP8BS_ARCHS, VIEW_PAIR
 from .runner import _TACTIC_FIELDS, _configs_from_tactic, _tactic
 from .runner_fp8_block import PAIR_DEEPSEEK_FP8, BatchInvariantFp8BlockRunner
 from .spec_fp8bs import BLOCK as QBLOCK
-from .spec_fp8bs import CLASS, CLASS_OF
+from .spec_fp8bs import CLASS, CLASS_OF, MOE_FP8BS_ARCHS, VIEW_PAIR
 
 #: Positions of the packed inputs: the e4m3 activations, their block scales, the expert ids, the routing weights, the two
 #: quantized weights with their block scales and the output.

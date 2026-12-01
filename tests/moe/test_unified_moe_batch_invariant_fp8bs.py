@@ -2693,6 +2693,60 @@ def test_pack_layout_and_tactic_fields_are_pinned():
     assert r.TACTIC_TAG.startswith("moe.e4m3bs")
 
 
+def test_a_missing_cute_dsl_is_refused_as_no_eligible_backend():
+    """Without the CuTe DSL the pair is one more ineligible candidate, never an import error: the pair's runner module
+    imports no kernel module, so with the DSL's import blocked in a fresh interpreter the layer on a CUDA device raises
+    ``NoEligibleBackend`` naming the missing package (on a device of another architecture, the architecture or the
+    package), and without a device the runner's own support check raises the mode's error (the device rule, ahead of the
+    package rule)."""
+    import subprocess
+    import sys
+
+    from flashinfer.utils import get_compute_capability
+
+    code = """
+import sys
+sys.modules["cutlass"] = None  # `import cutlass` raises ImportError from here on
+import torch
+from flashinfer.batch_invariant import BatchInvariantUnsupportedError
+from flashinfer.fused_moe import (
+    BackendOptions, BatchInvariantFp8BlockConfig, ExpertConfig, MoEConfig, MoELayer, QuantConfig, QuantFormat,
+    RoutingConfig,
+)
+from flashinfer.fused_moe.batch_invariant.runner_fp8_block import BatchInvariantFp8BlockRunner
+from flashinfer.fused_moe.layer import NoEligibleBackend
+cfg = MoEConfig(
+    routing=RoutingConfig(num_experts=8, top_k=2),
+    quant=QuantConfig(weight=QuantFormat.DeepSeekFp8, activation=QuantFormat.DeepSeekFp8),
+    experts=ExpertConfig(intermediate_size=128),
+    backend=BackendOptions((BatchInvariantFp8BlockConfig(),)),
+)
+try:
+    if torch.cuda.is_available():
+        MoELayer(cfg, device=torch.device("cuda", 0))
+    else:
+        BatchInvariantFp8BlockRunner.implementation(cfg.quant.pair)(cfg, torch.device("cpu")).check_support()
+except NoEligibleBackend as e:
+    print("NoEligibleBackend:", "package" if "CuTe DSL" in str(e) else "other"); sys.exit(0)
+except BatchInvariantUnsupportedError as e:
+    print("BatchInvariantUnsupportedError:", "CUDA device" in str(e)); sys.exit(0)
+except BaseException as e:
+    print(type(e).__name__ + ":", str(e)[:300].replace("\\n", " ")); sys.exit(1)
+print("accepted"); sys.exit(2)
+"""
+    r = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=600
+    )
+    assert r.returncode == 0, (r.stdout[-600:], r.stderr[-1500:])
+    if not torch.cuda.is_available():
+        want = ("BatchInvariantUnsupportedError: True",)
+    elif get_compute_capability(torch.device("cuda", 0)) in MOE_FP8BS_ARCHS:
+        want = ("NoEligibleBackend: package",)
+    else:  # a device of another architecture: the layer may refuse the architecture before the package
+        want = ("NoEligibleBackend: package", "NoEligibleBackend: other")
+    assert r.stdout.strip() in want, r.stdout
+
+
 def test_pack_contract_flags_and_shards_are_refused_at_support():
     """The configuration's rules the pack contract states, refused at the support check before any device is consulted:
     ``QuantConfig(swizzled_scale_factors=True)`` names a layout the class does not take (the fp32 block scales have one

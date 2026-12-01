@@ -50,6 +50,10 @@ from .spec import ACTS, SOFTMAX_RENORM, UNGATED_ACTS, MoESpec, RoutingMethod
 
 CLASS = "moe.e4m3bs"
 IN_FMT = "e4m3_bs"
+#: The compute capabilities the classes are stated for (the dense block-scale GEMM class's parts).
+MOE_FP8BS_ARCHS = ((10, 0), (10, 3), (10, 7))
+#: The weight view's pair tag (``quant``): the backend's views share one key, so a view names its pair.
+VIEW_PAIR = "deepseek_fp8"
 #: Elements per fp32 scale of the 128-wide class (FlashInfer's ``scale_granularity_mnk = (1, 128, 128)``).
 BLOCK = 128
 #: The block sizes of the two classes (``deepseek_fp8_block_size``).
@@ -392,9 +396,11 @@ __all__ = [
     "E4M3_MAX",
     "Fp8BsMoESpec",
     "IN_FMT",
+    "MOE_FP8BS_ARCHS",
     "PLACEMENT_VS",
     "SCALE_EPS",
     "UNGATED_ACTS",
+    "VIEW_PAIR",
     "block_amax_placement",
     "block_chain",
     "block_reduction",

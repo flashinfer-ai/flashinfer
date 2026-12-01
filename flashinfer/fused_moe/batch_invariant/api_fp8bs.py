@@ -53,16 +53,14 @@ from .spec_fp8bs import (
     CLASS_OF,
     E4M3_MAX,
     IN_FMT_OF,
+    MOE_FP8BS_ARCHS,
+    VIEW_PAIR,
     block_chain,
     check_block,
     quant_pre,
 )
 
 ALIGN_E4M3 = 16  # e4m3 elements per 16-byte row: the TMA alignment of every operand
-#: The compute capabilities the classes are stated for (the dense block-scale GEMM class's parts).
-MOE_FP8BS_ARCHS: Tuple[Tuple[int, int], ...] = ((10, 0), (10, 3), (10, 7))
-#: The weight view's pair tag (``quant``): the backend's views share one key, so a view names its pair.
-VIEW_PAIR = "deepseek_fp8"
 TAIL_ROWS = 256  # rows past the live rows of every packed buffer: the largest cluster tile's TMA box stays in bounds
 _OUT_DTYPE = {"bf16": torch.bfloat16, "f32": torch.float32}
 _DTYPE_STR = {torch.bfloat16: "bf16"}  # the quantizer's input: the layer's bf16 rows
