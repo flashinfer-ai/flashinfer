@@ -585,16 +585,19 @@ class _PrimsTsMoERunnerMixin:
             routing_logits=None,
         )
         enable_pdl = bool(kwargs.get("enable_pdl", False))
+        do_finalize = bool(kwargs.get("do_finalize", True))
         self._cache_key_static_extras = (
             ("enable_pdl", enable_pdl),
-            ("do_finalize", bool(kwargs.get("do_finalize", True))),
+            ("do_finalize", do_finalize),
             (
                 "zero_rows_without_local_expert",
                 bool(kwargs.get("zero_rows_without_local_expert", True)),
             ),
             (
+                # Key the effective flag: without do_finalize nothing is fused.
                 "use_fused_finalize",
-                bool(
+                do_finalize
+                and bool(
                     kwargs.get(
                         "use_fused_finalize", getattr(self, "use_fused_finalize", False)
                     )

@@ -329,6 +329,43 @@ def test_routing_tile_n_single_slot(experts, monkeypatch, num_tokens, tuned):
     assert torch.equal(out[0], want)
 
 
+def test_routing_tile_n_hits_unfinalized_warmup(experts, monkeypatch):
+    """An ordinary do_finalize=False call warmed with default arguments keys the query."""
+    AutoTuner.get().clear_cache()
+    quant, view = experts
+    num_tokens = 512
+    hidden_states, scale = _activations(quant, num_tokens, seed=5)
+    routing = _routing(num_tokens, seed=5)
+    tune = dict(tune_max_num_tokens=num_tokens)
+    with autotune(True):  # The public default use_fused_finalize=True.
+        _call(
+            view, hidden_states, scale, routing, False, use_fused_finalize=True, **tune
+        )
+
+    hits, search = [], AutoTuner.search_cache
+
+    def spy(self, *args, **kwargs):
+        found = search(self, *args, **kwargs)
+        hits.append(found[0])
+        return found
+
+    monkeypatch.setattr(AutoTuner, "search_cache", spy)
+    prims_ts_fp4_block_scale_moe_routing_tile_n(
+        routing,
+        hidden_states.to("meta"),
+        scale.to("meta"),
+        view["gemm1_weights"],
+        view["gemm1_weights_scale"],
+        NUM_EXPERTS,
+        TOP_K,
+        INTERMEDIATE,
+        LOCAL,
+        do_finalize=False,
+        **tune,
+    )
+    assert hits and all(hits)
+
+
 def _partitioned_call(num_tokens: int):
     """The partitioned op on the partition tests' NVFP4 workload, with packed routing."""
     from tests.prims_ts.test_moe_partition_execution import (

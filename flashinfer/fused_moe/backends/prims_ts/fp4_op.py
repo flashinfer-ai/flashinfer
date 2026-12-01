@@ -594,7 +594,8 @@ def prims_ts_fp4_block_scale_moe(
         With ``do_finalize=False`` the returned routing outputs share the slot's storage:
         consume them before the slot is repopulated, or copy them to keep them.
         With ``do_finalize=True`` the separate finalize kernel runs; the FC2-fused
-        finalize (``use_fused_finalize``) is not used.
+        finalize (``use_fused_finalize``) is not used, so warm such calls with
+        ``use_fused_finalize=False`` to share their tactics.
         Default ``None`` (route inside the call).
 
     Returns
