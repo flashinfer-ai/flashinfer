@@ -5822,7 +5822,7 @@ def test_cuda_graph_fixed_launch_unit_kinds_and_budget(D, q_len):
             workspace(dev),
             dev,
             unit_cap=unit_cap,
-            causal=True,
+            mask_mode="causal",
         )
         if walkers and not fixed.n_pad:
             continue  # the row body walks its units on the launch grid
@@ -6405,7 +6405,7 @@ def test_cuda_graph_prefill_fixed_launch_unit_kinds_and_budget(D):
             dev,
             unit_cap=unit_cap,
             max_rows=max_rows,
-            causal=True,
+            mask_mode="causal",
         )
         indptr_buf = torch.zeros(4, dtype=torch.int32, device=dev)
         indices_buf = torch.zeros(pr.kv_indices.numel(), dtype=torch.int32, device=dev)
