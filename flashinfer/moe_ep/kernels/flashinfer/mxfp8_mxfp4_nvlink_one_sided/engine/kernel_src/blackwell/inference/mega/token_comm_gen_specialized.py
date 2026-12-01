@@ -136,12 +136,11 @@ into W replicated planners: each one polls every source's id plane, counts the
 routes per (source, expert) in SMEM and runs the same deterministic fold,
 processing order and data-row scan as every other planner, which give it each
 expert's data-row base and its own source's segment base. Planner 0 publishes
-the sizes, the processing order and ``sizes_ready``, then the data-row, SF-row
-and SF-block bases; above 32 local experts it alone runs the SF-row and
-SF-block prefixes (``_plan_bases``). Every planner scatters the routes of
-the source it exchanged with and adds one to ``metadata_ready``, whose target is
-then W. No hand-off between CTAs precedes either counter, and the helper goes
-straight to the refine. The end-of-round reduce resets every inbox word once the
+the sizes, the processing order and ``sizes_ready``, from which the refine
+derives the row bases itself. Every planner scatters the routes of the source
+it exchanged with and adds one to ``metadata_ready``, whose target is then W.
+No hand-off between CTAs precedes either counter, and the helper goes straight
+to the refine. The end-of-round reduce resets every inbox word once the
 round's planners are done with it.
 
 Every route this rank receives is thus counted W times, once by each planner,
@@ -543,7 +542,7 @@ class GenphaseTokenComm(KernelComponent):
     # of them under the pull dispatch, one per planner under the Sentinel one)
     stamp_sort_done: ClassVar[int] = 2
     # Column 0: sizes_ready; column 1: prefix_ready, or under the Sentinel dispatch
-    # planner 0's row-space bases published.
+    # planner 0's data-row bases planned.
     stamp_helper: ClassVar[int] = 3
     stamp_push_done: ClassVar[int] = 4  # last bulk push issued, per pusher CTA
     stamp_published: ClassVar[int] = 5  # pushes drained, per pusher CTA
@@ -5013,10 +5012,10 @@ class GenphaseTokenComm(KernelComponent):
         Every exchange CTA runs the same deterministic plan over the W landed
         planes: per-(source, expert) route counts, per-expert loads, the
         processing order and the data-row bases. Planner 0 alone publishes the
-        sizes and the processing order with ``sizes_ready``, then the bases the
-        refine reads; every planner scatters ``source_rank``'s routes and adds one
-        to ``metadata_ready``. Each planner counts every source itself, so no
-        planner waits for another (see "Sentinel top-k inbox").
+        sizes and the processing order with ``sizes_ready``; every planner
+        scatters ``source_rank``'s routes and adds one to ``metadata_ready``.
+        Each planner counts every source itself, so no planner waits for
+        another (see "Sentinel top-k inbox").
 
         Placement inside a (source, expert) segment comes from SMEM atomics and
         varies from launch to launch. No output depends on it: a route's FC1 and
@@ -5084,11 +5083,9 @@ class GenphaseTokenComm(KernelComponent):
 
         iket.range_push("planner.bases")
         self._plan_bases(
-            device_workspace,
             smem_base,
             local_rank,
             source_rank,
-            publishes,
             thread_idx,
             lane_idx,
             warp_idx,
@@ -5372,11 +5369,9 @@ class GenphaseTokenComm(KernelComponent):
     @cute.jit
     def _plan_bases(
         self,
-        device_workspace: DeviceWorkspace,
         smem_base: cute.Pointer,
         local_rank: Int32,
         source_rank: Int32,
-        publishes: cutlass.Boolean,
         thread_idx: Int32,
         lane_idx: Int32,
         warp_idx: Int32,
@@ -5385,12 +5380,8 @@ class GenphaseTokenComm(KernelComponent):
 
         Sources are laid out in ring order from this rank
         (``_store_plan_bases``), the order the pull index copy gives the
-        segments as well. With ``publishes`` the data-row, SF-row and
-        SF-block bases and the SF block total go out as well, for the
-        refine, which reads them once ``metadata_ready`` is complete. Up to 32
-        buckets one warp scans both row spaces with shuffles in every planner;
-        above, every planner runs the helper's CTA-wide scan of the data rows,
-        and only the publishing one the SF-row and SF-block prefixes.
+        segments as well. Up to 32 buckets one warp scans the data rows with
+        shuffles; above, the CTA runs the helper's CTA-wide scan.
         """
         buckets = self.local_expert_bucket_count
         expert_num_tokens_in_order = self._smem_workspace.tensor(
@@ -5399,7 +5390,6 @@ class GenphaseTokenComm(KernelComponent):
         expert_order = self._smem_workspace.tensor(
             self.helper_expert_order_region, smem_base
         )
-        expert_token_base = device_workspace.tensor(self.expert_token_base_region)
         ring_position = (source_rank - local_rank + Int32(self.world_size)) % Int32(
             self.world_size
         )
@@ -5416,31 +5406,11 @@ class GenphaseTokenComm(KernelComponent):
                     self.token_tile_n,
                     self.token_slot_rows,
                 )
-                sf_rows = expert_pool_rows(
-                    load, self.sf_padding_block, self.token_tile_n, self.token_slot_rows
-                )
                 data_base = _warp_inclusive_sum(data_rows, lane_idx) - data_rows
-                sf_end = _warp_inclusive_sum(sf_rows, lane_idx)
-                sf_base = sf_end - sf_rows
                 if lane_idx < Int32(buckets):
                     self._store_plan_bases(
                         smem_base, expert, data_base, local_rank, ring_position
                     )
-                    if publishes:
-                        expert_token_base[expert] = data_base
-                        device_workspace.tensor(self.expert_sf_base_region)[expert] = (
-                            sf_base
-                        )
-                        device_workspace.tensor(self.expert_sf_block_base_region)[
-                            expert
-                        ] = sf_base // Int32(self.sf_padding_block)
-                # Lanes past the bucket count add nothing, so the last lane's sum
-                # is the whole SF-row extent.
-                if publishes:
-                    if lane_idx == Int32(31):
-                        device_workspace.tensor(self.num_sf_blocks_region)[0] = (
-                            sf_end // Int32(self.sf_padding_block)
-                        )
             cute.arch.sync_threads()
         else:
             scan_input = self._smem_workspace.tensor(
@@ -5469,34 +5439,7 @@ class GenphaseTokenComm(KernelComponent):
                     self._store_plan_bases(
                         smem_base, expert, prefix[scan_entry], local_rank, ring_position
                     )
-                    if publishes:
-                        expert_token_base[expert] = prefix[scan_entry]
             cute.arch.sync_threads()
-            if publishes:
-                self._publish_padded_prefix(
-                    device_workspace,
-                    expert_num_tokens_in_order,
-                    expert_order,
-                    scan_input,
-                    prefix,
-                    warp_totals,
-                    self.sf_padding_block,
-                    self.expert_sf_base_region,
-                    thread_idx,
-                    lane_idx,
-                    warp_idx,
-                )
-                self._publish_expert_sf_block_base(
-                    device_workspace,
-                    expert_num_tokens_in_order,
-                    expert_order,
-                    scan_input,
-                    prefix,
-                    warp_totals,
-                    thread_idx,
-                    lane_idx,
-                    warp_idx,
-                )
 
     @cute.jit
     def _store_plan_bases(
