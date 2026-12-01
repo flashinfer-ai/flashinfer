@@ -759,6 +759,11 @@ class FixedLaunch:
         self._copied: List[Optional[torch.cuda.Event]] = [None, None]
         self._turn = 0
 
+    @property
+    def causal(self) -> bool:
+        """The callers' spelling of the launch's mode: ``False`` exactly for the non-causal class."""
+        return self.mask_mode != MASK_NON_CAUSAL
+
     def _views(self, block: torch.Tensor) -> tuple:
         return torch.split(block, self._sections)
 
