@@ -17,8 +17,10 @@ class MultiHeadLatentMoEEP:
     """Copy-engine dispatch and fused peer combine for equal token and head shards.
 
     Construct and close collectively on a single-node NCCL group, with each process's
-    current CUDA device set to its GPU. All members use identical geometry and chunk
-    count. Each rank supplies BF16 input [tokens_per_rank, heads, head_dim] and weights
+    current CUDA device set to its GPU. For group size P, rank r owns heads
+    [r * (heads // P), (r + 1) * (heads // P)). The total head count must be
+    divisible by P. All members use the same token count and chunk count.
+    Each rank supplies BF16 input [tokens_per_rank, heads, head_dim] and weights
     for its contiguous group-rank slice of heads. CUDA peer access and PyTorch symmetric
     memory are required. Initialization and close synchronize; run enqueues on the caller's
     stream. Order successive calls on the same stream or with caller-owned events.

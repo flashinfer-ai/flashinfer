@@ -1,6 +1,6 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""Four peer-connected GPUs. Compare the public EP path to two NCCL all-to-alls."""
+"""Compare the public EP path to two NCCL all-to-alls."""
 
 from datetime import timedelta
 
@@ -12,25 +12,34 @@ import torch.multiprocessing as mp
 pytestmark = pytest.mark.node_exclusive
 
 
-def _rank_worker(rank, init_method):
+def _rank_worker(rank, init_method, num_devices, subgroups):
     from flashinfer.fused_moe import (
         MultiHeadLatentMoEEP,
         multi_head_latent_moe,
         prepare_multi_head_latent_moe_weights,
     )
 
-    world, tokens, local_heads, dim, inter, experts = 4, 19, 2, 256, 256, 8
+    tokens, local_heads, dim, inter, experts = 19, 2, 256, 256, 8
     device = torch.device("cuda", rank)
     torch.cuda.set_device(device)
     dist.init_process_group(
         "nccl",
         init_method=init_method,
         rank=rank,
-        world_size=world,
+        world_size=num_devices,
         device_id=device,
         timeout=timedelta(minutes=3),
     )
     try:
+        group = dist.group.WORLD
+        if subgroups:
+            # Group ranks differ from CUDA device indices on both interleaved groups.
+            for start in (0, 1):
+                members = list(range(start, num_devices, 2))
+                subgroup = dist.new_group(ranks=members)
+                if rank in members:
+                    group = subgroup
+        world = dist.get_world_size(group)
         gen = torch.Generator(device=device).manual_seed(928 + rank)
 
         def rand(*shape):
@@ -50,7 +59,7 @@ def _rank_worker(rank, init_method):
         def reference():
             send = x.view(tokens, world, local_heads, dim).transpose(0, 1).contiguous()
             dispatched = torch.empty_like(send)
-            dist.all_to_all_single(dispatched, send)
+            dist.all_to_all_single(dispatched, send, group=group)
             values = multi_head_latent_moe(
                 dispatched.view(-1, local_heads, dim),
                 weights,
@@ -59,17 +68,17 @@ def _rank_worker(rank, init_method):
                 route_scale=4.9,
             )
             recv = torch.empty_like(send)
-            dist.all_to_all_single(recv, values.view_as(send))
+            dist.all_to_all_single(recv, values.view_as(send), group=group)
             return recv.transpose(0, 1).reshape_as(x)
 
         def check(actual, expected):
             ok = torch.tensor(int(torch.equal(actual, expected)), device=device)
-            dist.all_reduce(ok, op=dist.ReduceOp.MIN)
+            dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
             assert ok.item() == 1, "EP output differs from NCCL exchange"
 
         for chunks in (1, 4):
             with MultiHeadLatentMoEEP(
-                dist.group.WORLD,
+                group,
                 tokens_per_rank=tokens,
                 heads=heads,
                 head_dim=dim,
@@ -100,16 +109,26 @@ def _rank_worker(rank, init_method):
         dist.destroy_process_group()
 
 
-def test_four_rank_multi_head_latent_moe_ep(tmp_path):
-    if not dist.is_nccl_available() or torch.cuda.device_count() < 4:
-        pytest.skip("needs four GPUs and NCCL")
+@pytest.mark.parametrize(
+    ("num_devices", "subgroups"),
+    [(2, False), (3, False), (4, False), (4, True)],
+    ids=["ep2", "ep3", "ep4", "ep2-subgroups"],
+)
+def test_multi_head_latent_moe_ep(tmp_path, num_devices, subgroups):
+    if not dist.is_nccl_available() or torch.cuda.device_count() < num_devices:
+        pytest.skip(f"needs {num_devices} GPUs and NCCL")
     if torch.cuda.get_device_capability()[0] not in (9, 10, 12):
         pytest.skip("needs an SM90, SM100 or SM120 GPU")
     if not all(
         torch.cuda.can_device_access_peer(i, j)
-        for i in range(4)
-        for j in range(4)
+        for i in range(num_devices)
+        for j in range(num_devices)
         if i != j
     ):
-        pytest.skip("needs direct peer access between all four GPUs")
-    mp.spawn(_rank_worker, args=(f"file://{tmp_path}/group",), nprocs=4, join=True)
+        pytest.skip("needs direct peer access between the participating GPUs")
+    mp.spawn(
+        _rank_worker,
+        args=(f"file://{tmp_path}/group", num_devices, subgroups),
+        nprocs=num_devices,
+        join=True,
+    )

@@ -1,9 +1,11 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""Four-GPU MAGI-2 layer microbenchmark.
+"""Single-node head expert-parallel MoE microbenchmark.
 
-torchrun --standalone --nproc-per-node=4 benchmarks/bench_multi_head_latent_moe_ep.py
-All ranks start with their local tokens and all 12 heads. Time includes input
+torchrun --standalone --nproc-per-node="$EP_SIZE" benchmarks/bench_multi_head_latent_moe_ep.py
+By default each rank owns three expert heads and starts with 28,900, 85,000
+or 170,000 local tokens. With four ranks this reproduces the MAGI-2 shapes.
+Use --heads and --shapes to supply a total head count and global token counts. Time includes input
 dispatch, local MoE and the return of combined rows. The reference uses NCCL
 all-to-all in both directions. T is the global token count.
 """
@@ -58,9 +60,12 @@ def bench(tokens, chunks, weights, bias):
     world = dist.get_world_size()
     rank = dist.get_rank()
     local = tokens // world
-    hl, dim = 12 // world, 256
+    hl, dim = bias.shape[0], 256
+    heads = world * hl
     gen = torch.Generator(device="cuda").manual_seed(1234 + rank)
-    x = torch.randn(local, 12, dim, generator=gen, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(
+        local, heads, dim, generator=gen, device="cuda", dtype=torch.bfloat16
+    )
 
     def nccl():
         send = x.view(local, world, hl, dim).transpose(0, 1).contiguous()
@@ -74,7 +79,11 @@ def bench(tokens, chunks, weights, bias):
         return result.transpose(0, 1).reshape_as(x)
 
     with MultiHeadLatentMoEEP(
-        dist.group.WORLD, tokens_per_rank=local, heads=12, head_dim=dim, chunks=chunks
+        dist.group.WORLD,
+        tokens_per_rank=local,
+        heads=heads,
+        head_dim=dim,
+        chunks=chunks,
     ) as workspace:
 
         def peer():
@@ -84,7 +93,7 @@ def bench(tokens, chunks, weights, bias):
         ok = torch.tensor(int(torch.equal(reference, peer())), device=x.device)
         dist.all_reduce(ok, op=dist.ReduceOp.MIN)
         if not ok.item():
-            raise AssertionError("four-rank peer output differs from NCCL")
+            raise AssertionError("peer output differs from NCCL")
         del reference
         times = {"nccl": [], "peer": []}
         for label in ("nccl", "peer", "peer", "nccl"):
@@ -95,6 +104,8 @@ def bench(tokens, chunks, weights, bias):
                 + json.dumps(
                     dict(
                         gpu=torch.cuda.get_device_name(),
+                        ranks=world,
+                        heads=heads,
                         T=tokens,
                         chunks=chunks,
                         bitwise=True,
@@ -110,9 +121,12 @@ def bench(tokens, chunks, weights, bias):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--heads", type=int, help="Total heads (default: three per rank)"
+    )
+    parser.add_argument(
         "--shapes",
         nargs="+",
-        default=["115600:1", "340000:1", "680000:4"],
+        help="Global tokens and chunks for each case",
         metavar="T:CHUNKS",
     )
     args = parser.parse_args()
@@ -120,28 +134,42 @@ def main():
     torch.cuda.set_device(rank)
     dist.init_process_group("nccl", device_id=torch.device("cuda", rank))
     try:
-        if dist.get_world_size() != 4:
-            raise ValueError("launch four ranks on one node")
+        world = dist.get_world_size()
+        heads = 3 * world if args.heads is None else args.heads
+        if heads <= 0 or heads % world:
+            parser.error(
+                "--heads must be positive and divisible by the process-group size"
+            )
+        local_heads = heads // world
+        cases = [
+            (local * world, chunks)
+            for local, chunks in ((28900, 1), (85000, 1), (170000, 4))
+        ]
+        if args.shapes:
+            try:
+                cases = [tuple(map(int, item.split(":"))) for item in args.shapes]
+                for tokens, chunks in cases:
+                    if tokens % world or not 1 <= chunks <= tokens // world:
+                        raise ValueError
+            except ValueError:
+                parser.error(
+                    "each T:CHUNKS needs equal token shards and 1 <= CHUNKS <= T/group_size"
+                )
         gen = torch.Generator(device="cuda").manual_seed(7 + rank)
 
         def weight(shape, scale, dtype):
             return (torch.randn(shape, generator=gen, device="cuda") * scale).to(dtype)
 
-        g = 3 * 256
+        g = local_heads * 256
         weights = prepare_multi_head_latent_moe_weights(
             weight((g, 256, 1280), 256**-0.5, torch.bfloat16),
             weight((g, 256, 1280), 256**-0.5, torch.bfloat16),
             weight((g, 1280, 256), 1280**-0.5, torch.bfloat16),
-            weight((3, 256, 256), 256**-0.5, torch.float32),
+            weight((local_heads, 256, 256), 256**-0.5, torch.float32),
         )
-        bias = weight((3, 256), 0.01, torch.float32)
-        for case in args.shapes:
-            t, c = map(int, case.split(":"))
-            if t % 4:
-                raise ValueError(
-                    "global tokens must divide evenly across the four ranks"
-                )
-            bench(t, c, weights, bias)
+        bias = weight((local_heads, 256), 0.01, torch.float32)
+        for tokens, chunks in cases:
+            bench(tokens, chunks, weights, bias)
     finally:
         dist.destroy_process_group()
 
