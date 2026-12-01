@@ -18,7 +18,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
-from cutlass import Float32, Int32, Int64
+from cutlass import Float32, Int32
 from cutlass.cute.nvgpu import cpasync
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
@@ -38,6 +38,7 @@ from ..plan import (
     F_SLOT,
     F_TILE_HI,
     F_TILE_LO,
+    N_UNITS,
 )
 from .correction import correction_loop, correction_loop_q2, fold_group
 from .mma import mma_loop, mma_loop_q2
@@ -45,13 +46,11 @@ from .operands import (
     ACC_DTYPE,
     BAR_CORRECTION,
     BAR_TMEM_ALLOC,
-    IN_DTYPE,
     Q_ROWS,
-    REGS_OTHER,
-    REGS_SOFTMAX,
     TMEM_COLS,
     StaticPlan,
     TmaSetup,
+    shared_storage_struct,
 )
 from .producer import load_loop, load_loop_q2
 from .softmax import softmax_loop
@@ -90,8 +89,9 @@ def tmem_views(
 
 
 class AttentionKernel:
-    """``AttentionKernel(D, g, page, kv_slots, n_wg)`` compiled once per static tuple; shapes, strides, the
-    page table, the work units and the scale are runtime arguments."""
+    """``AttentionKernel(D, g, page, kv_slots, n_wg, q2, ragged, cap)`` compiled once per static tuple; shapes, strides, the
+    page table, the work units and the scale are runtime arguments. ``cap`` is the shared-memory capacity the smem plan is
+    checked against (0: the current device's)."""
 
     def __init__(
         self,
@@ -102,7 +102,17 @@ class AttentionKernel:
         n_wg: int = 1,
         q2: bool = False,
         ragged: bool = False,
+        hw_rowmax: bool = False,
+        cap: int = 0,
+        *,
+        causal: bool = True,
+        sinks: bool = False,
+        fixed: bool = False,
     ):
+        self.sinks = (
+            sinks  # the sink step where a row is completed: a kernel of its own
+        )
+        self.fixed = fixed  # a fixed launch: the unit count and the walking CTAs are read from the counts table
         self.D, self.g, self.page, self.kv_slots, self.n_wg, self.q2, self.ragged = (
             D,
             g,
@@ -112,6 +122,9 @@ class AttentionKernel:
             q2,
             ragged,
         )
+        self.hw_rowmax = hw_rowmax
+        self.cap = cap
+        self.causal = causal  # the mask mode (a class dimension; compile-time)
 
     # ------------------------------------------------------------------ host (trace time)
     @cute.jit
@@ -121,6 +134,8 @@ class AttentionKernel:
         mK: cute.Tensor,
         mV: cute.Tensor,
         mO: cute.Tensor,
+        mLse: cute.Tensor,
+        mSink: cute.Tensor,
         mWs: cute.Tensor,
         mScratch: cute.Tensor,
         mGroups: cute.Tensor,
@@ -132,51 +147,31 @@ class AttentionKernel:
         nc: Float32,
         window_left: Int32,
         num_units: Int32,
+        mCounts: cute.Tensor,
         grid: Int32,
+        lse_mode: Int32,
         stream: cuda.CUstream,
     ):
         """``grid`` CTAs walk the ``num_units`` work units persistently (unit ``u`` on CTA ``u % grid``): a launch
-        parameter, never a quantity that reaches the bits (I10). ``mScratch`` is the per-CTA ``O_m`` scratch (``grid x 128 x D``
+        parameter, never a quantity that reaches the bits (I10). A kernel compiled for a fixed launch takes the unit count from
+        ``mCounts`` instead (``plan.COUNT_FIELDS``), so the CTAs beyond a plan's units idle. ``mScratch`` is the per-CTA ``O_m`` scratch (``grid x 128 x D``
         fp32) when ``O_m`` is not in TMEM (D = 256), else any one-element tensor."""
         st = StaticPlan(
-            self.D, self.g, self.page, self.kv_slots, self.n_wg, self.q2, self.ragged
+            self.D,
+            self.g,
+            self.page,
+            self.kv_slots,
+            self.n_wg,
+            self.q2,
+            self.ragged,
+            self.hw_rowmax,
+            self.cap,
+            causal=self.causal,
         )
+        st.sinks = self.sinks
         self.st = st
         tma = TmaSetup(st, mQ, mK, mV)
-
-        @cute.struct
-        class SharedStorage:
-            q_mbar: cute.struct.MemRange[Int64, 2 * st.q_stages]
-            kv_mbar: cute.struct.MemRange[Int64, 2 * st.n_slots]
-            s_mbar: cute.struct.MemRange[Int64, 2 * st.s_stages]
-            p_mbar: cute.struct.MemRange[Int64, 2 * max(st.s_stages, st.n_q)]
-            o_mbar: cute.struct.MemRange[Int64, 2 * st.n_q]
-            stats_mbar: cute.struct.MemRange[Int64, 2 * st.stats_slots]
-            tmem_dealloc_mbar: Int64
-            tmem_holding_buf: Int32
-            s_fold: Int32
-            s_alpha: cute.struct.MemRange[Float32, st.stats_slots * Q_ROWS]
-            s_m: cute.struct.MemRange[Float32, st.stats_slots * Q_ROWS]
-            s_r: cute.struct.MemRange[
-                Float32, st.stats_slots * 4 * st.n_slices * Q_ROWS
-            ]
-            s_p: cute.struct.Align[
-                cute.struct.MemRange[Float32, self.n_wg * 3 * 32 * 16], 16
-            ]
-            sOm: cute.struct.Align[
-                cute.struct.MemRange[
-                    Float32, st.n_q * Q_ROWS * st.D if st.om_smem else 4
-                ],
-                16,
-            ]
-            sQ: cute.struct.Align[
-                cute.struct.MemRange[IN_DTYPE, st.q_tiles * st.q_tile_elems], 1024
-            ]
-            sKV: cute.struct.Align[
-                cute.struct.MemRange[IN_DTYPE, st.n_slots * st.kv_slot_elems], 1024
-            ]
-
-        self.shared_storage = SharedStorage
+        self.shared_storage = shared_storage_struct(st)
         self.kernel(
             tma.atom_q,
             tma.tensor_q,
@@ -187,6 +182,8 @@ class AttentionKernel:
             tma.atom_v,
             tma.tensor_v,
             mO,
+            mLse,
+            mSink,
             mWs,
             mScratch,
             mGroups,
@@ -198,6 +195,8 @@ class AttentionKernel:
             nc,
             window_left,
             num_units,
+            mCounts,
+            lse_mode,
             st.qk_tiled_mma,
             st.qks_tiled_mma,
             st.pv_tiled_mma,
@@ -229,6 +228,8 @@ class AttentionKernel:
         atom_v: cute.CopyAtom,
         tV: cute.Tensor,
         mO: cute.Tensor,
+        mLse: cute.Tensor,
+        mSink: cute.Tensor,
         mWs: cute.Tensor,
         mScratch: cute.Tensor,
         mGroups: cute.Tensor,
@@ -240,6 +241,8 @@ class AttentionKernel:
         nc: Float32,
         window_left: Int32,
         num_units: Int32,
+        mCounts: cute.Tensor,
+        lse_mode: Int32,
         qk_tiled_mma: cute.TiledMma,
         qks_tiled_mma: cute.TiledMma,
         pv_tiled_mma: cute.TiledMma,
@@ -257,6 +260,13 @@ class AttentionKernel:
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         bidx, _, _ = cute.arch.block_idx()
         grid_size, _, _ = cute.arch.grid_dim()
+        first = bidx
+        walk = grid_size
+        if cutlass.const_expr(self.fixed):
+            # a fixed launch: the plan's unit count, from its counts table. A CTA beyond it walks no unit (no TMA load, no
+            # global store). The walk is the launch grid's (the row body's plans have no grid of their own), so nothing
+            # else stays live through the unit walk
+            num_units = mCounts[N_UNITS]
         if warp_idx == R.load_warp:
             cpasync.prefetch_descriptor(atom_q)
             cpasync.prefetch_descriptor(atom_q_rep)
@@ -362,11 +372,14 @@ class AttentionKernel:
             cute.make_layout((st.stats_slots, Q_ROWS))
         )  # ... m' and the slices' row-sum partials (late)
         s_r = storage.s_r.get_tensor(
-            cute.make_layout((st.stats_slots, 4 * st.n_slices, Q_ROWS))
+            cute.make_layout((st.stats_slots, st.r_slices, Q_ROWS))
         )
         s_p_all = storage.s_p.get_tensor(
-            cute.make_layout((st.n_wg, 3, 32, 16))
-        )  # per warpgroup: the P slices of its warps 1..3
+            cute.make_layout((st.n_wg, 3, 32, 16) if st.rep_ok else (1, 1, 1, 4))
+        )  # per warpgroup: the P slices of its warps 1..3 (a stub without the replicated placement)
+        s_mx = storage.s_mx.get_tensor(
+            cute.make_layout((2, st.n_slices, Q_ROWS))
+        )  # the key slices' row-maximum partials, exchanged between the softmax warpgroups (two tile parities)
         qk_thr_mma = qk_tiled_mma.get_slice(0)
         qks_thr_mma = qks_tiled_mma.get_slice(0)
         pv_thr_mma = pv_tiled_mma.get_slice(0)
@@ -385,9 +398,9 @@ class AttentionKernel:
 
         # ---- roles: every role walks the same units in the same order (u = bidx, bidx + grid, ...)
         if warp_idx == R.load_warp:
-            cute.arch.setmaxregister_decrease(REGS_OTHER)
+            cute.arch.setmaxregister_decrease(R.regs_other)
             if cutlass.const_expr(st.q2):
-                for u in range(bidx, num_units, grid_size):
+                for u in range(first, num_units, walk):
                     ua = 2 * u
                     ub = ua + 1
                     q_prod, kv_prod = load_loop_q2(
@@ -419,7 +432,7 @@ class AttentionKernel:
                         mDesc[(ub, F_TILE_HI)],
                     )
             if cutlass.const_expr(not st.q2):
-                for u in range(bidx, num_units, grid_size):
+                for u in range(first, num_units, walk):
                     q_prod, kv_prod = load_loop(
                         st,
                         atom_q,
@@ -446,13 +459,13 @@ class AttentionKernel:
                     )
             cute.arch.griddepcontrol_launch_dependents()
         if warp_idx == R.mma_warp:
-            cute.arch.setmaxregister_decrease(REGS_OTHER)
+            cute.arch.setmaxregister_decrease(R.regs_other)
             tmem.wait_for_alloc()
             tmem_ptr = tmem.retrieve_ptr(ACC_DTYPE)
             tStS, tOtOc, tOtOm, tOrP = tmem_views(
                 st, qk_thr_mma, pv_thr_mma, p_tmem_layout, tmem_ptr
             )
-            # the S accumulator per ring slot of K: the whole S (one slot per tile) or its two 64-column halves (half-tile slots); stage 0
+            # the S accumulator per ring slot of K: the whole S (one slot per tile; two 64-column halves with half-tile slots); stage 0
             # (a tile's stage adds stage * tmem_s_stride columns: mma.py)
             ss_shape = qks_thr_mma.partition_shape_C((Q_ROWS, st.slot_keys))
             ss_layout = qks_thr_mma.make_fragment_C(ss_shape).layout
@@ -474,7 +487,7 @@ class AttentionKernel:
                 tOtOc_b = cute.make_tensor(
                     tOtOc.iterator + st.tmem_q2_stride, tOtOc.layout
                 )
-                for u in range(bidx, num_units, grid_size):
+                for u in range(first, num_units, walk):
                     ua = 2 * u
                     ub = ua + 1
                     (
@@ -518,7 +531,7 @@ class AttentionKernel:
                         mDesc[(ua, F_KVLEN)],
                     )
             if cutlass.const_expr(not st.q2):
-                for u in range(bidx, num_units, grid_size):
+                for u in range(first, num_units, walk):
                     (
                         q_cons,
                         kv_cons,
@@ -555,7 +568,10 @@ class AttentionKernel:
             warp_idx < R.correction_warps[0]
         ):  # the softmax warpgroups: one code copy, warpgroup k = key slice k (dynamic)
             k = cute.arch.make_warp_uniform(warp_idx // 4)
-            cute.arch.setmaxregister_increase(REGS_SOFTMAX)
+            if cutlass.const_expr(R.regs_softmax > R.regs_launch):
+                cute.arch.setmaxregister_increase(R.regs_softmax)
+            else:
+                cute.arch.setmaxregister_decrease(R.regs_softmax)
             tmem.wait_for_alloc()
             tmem_ptr = tmem.retrieve_ptr(ACC_DTYPE)
             tStS, tOtOc, tOtOm, tOrP = tmem_views(
@@ -566,7 +582,7 @@ class AttentionKernel:
                 s_cons.advance(k)
                 p_prod.advance(k)
                 stats_prod.advance(2 * k)
-                for u in range(bidx, num_units, grid_size):
+                for u in range(first, num_units, walk):
                     uk = 2 * u + k
                     s_cons, p_prod, stats_prod = softmax_loop(
                         st,
@@ -580,6 +596,7 @@ class AttentionKernel:
                         s_m,
                         s_r,
                         s_p_all,
+                        s_mx,
                         c,
                         nc,
                         window_left,
@@ -591,7 +608,7 @@ class AttentionKernel:
                         mDesc[(uk, F_TILE_HI)],
                     )
             if cutlass.const_expr(not st.q2):
-                for u in range(bidx, num_units, grid_size):
+                for u in range(first, num_units, walk):
                     s_cons, p_prod, stats_prod = softmax_loop(
                         st,
                         k,
@@ -604,6 +621,7 @@ class AttentionKernel:
                         s_m,
                         s_r,
                         s_p_all,
+                        s_mx,
                         c,
                         nc,
                         window_left,
@@ -630,7 +648,7 @@ class AttentionKernel:
             if cutlass.const_expr(st.q2):
                 _, stats_cons_b = stats_pipe.make_participants()
                 stats_cons_b.advance(2)  # Q tile B's stats entries: 2, 3 of every four
-                for u in range(bidx, num_units, grid_size):
+                for u in range(first, num_units, walk):
                     ua = 2 * u
                     ub = ua + 1
                     o_cons, o_cons_b, stats_cons, stats_cons_b = correction_loop_q2(
@@ -670,6 +688,9 @@ class AttentionKernel:
                         mDesc[(ub, F_TILE_HI)],
                         mDesc[(ub, F_MODE)],
                         mDesc[(ub, F_SLOT)],
+                        mLse,
+                        mSink,
+                        lse_mode,
                     )
                     fold_group(
                         st,
@@ -683,6 +704,9 @@ class AttentionKernel:
                         nc,
                         window_left,
                         Hq,
+                        mLse,
+                        mSink,
+                        lse_mode,
                     )
                     if mDesc[(ub, F_TILE_HI)] > mDesc[(ub, F_TILE_LO)]:
                         fold_group(
@@ -697,9 +721,12 @@ class AttentionKernel:
                             nc,
                             window_left,
                             Hq,
+                            mLse,
+                            mSink,
+                            lse_mode,
                         )
             if cutlass.const_expr(not st.q2):
-                for u in range(bidx, num_units, grid_size):
+                for u in range(first, num_units, walk):
                     o_cons, stats_cons = correction_loop(
                         st,
                         pv_thr_mma,
@@ -727,6 +754,9 @@ class AttentionKernel:
                         mDesc[(u, F_TILE_HI)],
                         mDesc[(u, F_MODE)],
                         mDesc[(u, F_SLOT)],
+                        mLse,
+                        mSink,
+                        lse_mode,
                     )
                     fold_group(
                         st,
@@ -740,6 +770,9 @@ class AttentionKernel:
                         nc,
                         window_left,
                         Hq,
+                        mLse,
+                        mSink,
+                        lse_mode,
                     )
             cute.arch.griddepcontrol_launch_dependents()
             tmem.relinquish_alloc_permit()
@@ -748,4 +781,4 @@ class AttentionKernel:
             ).arrive_and_wait()
             tmem.free(tmem_ptr)
         if warp_idx >= R.empty_warps[0]:
-            cute.arch.setmaxregister_decrease(REGS_OTHER)
+            cute.arch.setmaxregister_decrease(R.regs_other)
