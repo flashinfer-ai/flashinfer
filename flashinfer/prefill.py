@@ -10346,6 +10346,14 @@ def get_trtllm_gen_fmha_module():
     return op
 
 
+@functools.cache
+def trtllm_context_supports_independent_kv_strides() -> bool:
+    """Whether the loaded paged context kernel honors separate K and V strides."""
+    return hasattr(
+        get_trtllm_gen_fmha_module(), "trtllm_paged_attention_context_strided_kv"
+    )
+
+
 def trtllm_sage_attention_quantize(
     query: torch.Tensor,
     key: torch.Tensor,

@@ -3,7 +3,10 @@
 import pytest
 import torch
 
-from flashinfer.prefill import trtllm_batch_context_with_kv_cache
+from flashinfer.prefill import (
+    trtllm_batch_context_with_kv_cache,
+    trtllm_context_supports_independent_kv_strides,
+)
 
 
 @pytest.mark.parametrize(
@@ -16,6 +19,7 @@ def test_context_independent_kv_strides(dim, hkv, hq, shared):
         (10, 3),
     ):
         pytest.skip("requires SM100 or SM103")
+    assert trtllm_context_supports_independent_kv_strides()
     p, pages, qlen, b = 64, 8, 8, 2
     dev, fp8 = "cuda", torch.float8_e4m3fn
     rng = torch.Generator(device=dev).manual_seed(1234)
