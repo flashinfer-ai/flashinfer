@@ -730,10 +730,38 @@ def test_split_workspaces_of_streams_and_graphs_are_their_own():
         assert _resident(s)[0].data_ptr() not in graphs
 
 
-def test_a_graphs_split_workspace_is_released_with_the_graph():
+def test_a_small_captured_split_workspace_takes_no_release_word(monkeypatch):
+    """Within the keep budget a capture's split workspace is kept for the life of the process and its graph retains
+    no user object (no release word); past the budget the graph takes one."""
+    H = 10
+    lens = [1] * 3 + [8189]
+    assert _plan(lens, H).split
+    x = _inputs(lens, H, [1] * len(lens), seed=91, gate_shift=6.0)
+    want = _call(x, "cake")
+    torch.cuda.synchronize()
+    out = torch.empty(sum(lens), H, V, dtype=torch.bfloat16, device=_device())
+    state = torch.empty(len(lens), H, V, K, device=_device())
+    monkeypatch.setattr(backend, "_graph_kept_bytes", 0)
+    graph = _graph(x, out, state)
+    buf, word = backend._SPLIT_WS_IN_GRAPHS[-1]
+    assert word is None and backend._graph_kept_bytes == buf.numel()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, want[0]) and torch.equal(state, want[1])
+    monkeypatch.setattr(backend, "_GRAPH_KEEP_BYTES", 0)
+    graph2 = _graph(x, out, state)
+    assert backend._SPLIT_WS_IN_GRAPHS[-1][1] is not None, (
+        "no release word past the budget: the user-object hook is not available"
+    )
+    del graph, graph2
+
+
+def test_a_graphs_split_workspace_is_released_with_the_graph(monkeypatch):
     """Each graph keeps the split workspace it took while it lives: destroying one graph releases its buffer alone
     (dropped at the next capture or workspace growth, with its capture entry), the other graph keeps its buffer and
-    replays bit for bit, and a graph captured afterwards takes a workspace of its own."""
+    replays bit for bit, and a graph captured afterwards takes a workspace of its own.  (No keep budget, so every
+    graph takes a release word.)"""
+    monkeypatch.setattr(backend, "_GRAPH_KEEP_BYTES", 0)
     H = 10
     lengths = {"a": [1] * 3 + [8189], "b": [1] * 5 + [6139], "c": [7168]}
     assert all(_plan(lens, H).split for lens in lengths.values())
