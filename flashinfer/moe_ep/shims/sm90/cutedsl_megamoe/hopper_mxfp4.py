@@ -154,6 +154,10 @@ class MegaMoEHopperMxfp4Config(MegaMoEHopperFp8Config):
     # Only these two bounded performance strategies are optional.
     fc2_tail_n8: bool = field(default=False, kw_only=True)
     fc1_ready_mode: Literal["tile", "k256"] = field(default="tile", kw_only=True)
+    # FC2 token-back as 128-byte chunks of one combine row (same bytes). A
+    # tactic field, on when omitted; the kernel builds it only on the layouts
+    # its fc2_row_store_blocker admits and is unchanged elsewhere.
+    fc2_row_store: bool = field(default=True, kw_only=True)
     routing_profile: str = field(
         default=SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
         kw_only=True,
@@ -218,6 +222,7 @@ class MegaMoEHopperMxfp4Config(MegaMoEHopperFp8Config):
             "fc1_early_done_publish",
             "fold_producer_warps",
             "tail_split_pairs",
+            "fc2_row_store",
         ):
             if not isinstance(getattr(self, field_name), bool):
                 raise ValueError(f"{field_name} must be a bool.")
@@ -247,11 +252,12 @@ class MegaMoEHopperMxfp4Config(MegaMoEHopperFp8Config):
         }
         base_kwargs["fp8_scale_mode"] = "blockwise"
         tile_m, tile_n, tile_k = self.mma_tiler_mnk
-        # Packed FP4 adds swap-AB token tiles N72/N80: one task holds an
-        # expert's 65-80 rows where N64 needs a second, nearly empty tile.
-        # FP8 keeps its own widths; the proxy only checks the whitelist on N.
-        if tile_n in (72, 80):
-            base_kwargs["mma_tiler_mnk"] = (tile_m, 64, tile_k)
+        # The packed FP4 constraints below check the actual N and K geometry.
+        base_kwargs["mma_tiler_mnk"] = (
+            tile_m,
+            64 if tile_n in (72, 80) else tile_n,
+            128,
+        )
         MegaMoEHopperFp8Config(**base_kwargs)
         from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_optimization import (
             _normalize_pull_fields,
@@ -422,6 +428,10 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
                 "tail_split_pairs": bool(kernel.tail_split_pairs),
                 "fc2_tail_n8": kernel.mxfp4_optimizations.fc2_tail_n8,
                 "fc1_ready_mode": kernel.mxfp4_optimizations.fc1_ready_mode,
+                # The request, not what the kernel built: a layout outside
+                # the allow-list must not turn into an opt-out when this
+                # tactic is applied again, tuned again or cached.
+                "fc2_row_store": bool(c.fc2_row_store),
                 **self._dispatch_tactic(kernel),
                 **self._conversion_tactic(kernel),
             },
@@ -453,6 +463,7 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
             ("fc2_logical_storage_k", c.intermediate, c.intermediate // 2),
             ("compact_pull_buffer", c.compact_pull_buffer),
             ("dispatch_pull", c.dispatch_pull_batch, c.dispatch_pull_rotate),
+            ("fc2_row_store", c.fc2_row_store),
             *super()._mega_compile_key(),
         )
 
@@ -613,6 +624,7 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
             generate_c=False,
             mxfp4_fc2_tail_n8=c.fc2_tail_n8,
             mxfp4_fc1_ready_mode=c.fc1_ready_mode,
+            mxfp4_fc2_row_store=c.fc2_row_store,
             tail_split_pairs=c.tail_split_pairs,
             **self._kernel_extra_kwargs(),
         )
