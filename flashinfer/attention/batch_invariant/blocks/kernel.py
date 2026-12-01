@@ -43,7 +43,7 @@ from ..plan import (
 )
 from ..spec import MASK_CAUSAL
 from .correction import correction_loop, correction_loop_q2, fold_group
-from .mma import mma_loop, mma_loop_q2
+from .mma import first_key, mma_loop, mma_loop_q2
 from .operands import (
     ACC_DTYPE,
     BAR_CORRECTION,
@@ -608,6 +608,13 @@ class AttentionKernel:
                         mDesc[(ua, F_TILE_HI)],
                         mDesc[(ub, F_TILE_LO)],
                         mDesc[(ub, F_TILE_HI)],
+                        first_key(  # Q tile A's: B is the same request's later tokens (pair_units), so its window starts later
+                            st,
+                            mDesc[(ua, F_KVLEN)],
+                            mDesc[(ua, F_QLEN)],
+                            mDesc[(ua, F_QTOK0)],
+                            window_left,
+                        ),
                         mDesc[(ua, F_KVLEN)],
                     )
             if cutlass.const_expr(not st.q2):
@@ -641,6 +648,13 @@ class AttentionKernel:
                         o_prod,
                         mDesc[(u, F_TILE_LO)],
                         mDesc[(u, F_TILE_HI)],
+                        first_key(
+                            st,
+                            mDesc[(u, F_KVLEN)],
+                            mDesc[(u, F_QLEN)],
+                            mDesc[(u, F_QTOK0)],
+                            window_left,
+                        ),
                         mDesc[(u, F_KVLEN)],
                     )
             cute.arch.griddepcontrol_launch_dependents()
