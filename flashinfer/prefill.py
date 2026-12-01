@@ -2668,12 +2668,16 @@ def _blackwell_paged_auto_cudnn(
         and hk > 0
         and hq % hk == 0
         and qo_indptr_host.device.type == "cpu"
-        and (seq_lens_q is None or seq_lens_q.device.type == "cpu")
     ):
         return False
     bounds = qo_indptr_host.tolist()
     capacities = [end - start for start, end in zip(bounds, bounds[1:], strict=False)]
-    queries = capacities if seq_lens_q is None else seq_lens_q.flatten().tolist()
+    # Device query lengths are bounded by the host capacities; never read them back.
+    queries = (
+        seq_lens_q.flatten().tolist()
+        if seq_lens_q is not None and seq_lens_q.device.type == "cpu"
+        else capacities
+    )
     if not (
         len(capacities) == len(queries) == batch
         and bounds[0] == 0
@@ -4785,7 +4789,11 @@ class BatchPrefillWithPagedKVCacheWrapper:
             self._seq_lens_q = self._cudnn_q_lens_buffer[:batch_size].view(
                 batch_size, 1, 1, 1
             )
-            if block_tables is None:
+            # Retained-metadata maintenance refreshes an owned table that an
+            # earlier capture may hold, but only a cuDNN plan creates one.
+            if block_tables is None and (
+                self._backend == "cudnn" or self._cudnn_block_tables is not None
+            ):
                 page_indptr_host = paged_kv_indptr.to("cpu")
                 offsets = page_indptr_host.tolist()[: batch_size + 1]
                 max_pages = max(

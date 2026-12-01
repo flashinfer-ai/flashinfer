@@ -312,3 +312,8 @@ def test_owned_block_table_budget():
     wrapper = _graph_wrapper(batch, capacity)
     wrapper.plan(*args, **kwargs, block_tables=table)
     assert wrapper._backend == "cudnn"
+    # Dropping the caller table selects FA2, which must not create the owned
+    # table the budget refused.
+    wrapper.plan(*args, **kwargs)
+    assert wrapper._backend == "fa2"
+    assert wrapper._cudnn_block_tables is None

@@ -165,7 +165,11 @@ def test_device_lengths_use_the_declared_bound(monkeypatch):
     assert route(monkeypatch, [256], [32768], kv_lens=DeviceOnly())
     assert route(monkeypatch, [256], [32768], kv_lens=None)
     assert not route(monkeypatch, [16], [8192], hq=8, hk=1, kv_lens=DeviceOnly())
-    assert not route(monkeypatch, [256], [32768], seq_lens_q=DeviceOnly())
+    # Device query lengths are bounded by the host capacities.
+    assert route(monkeypatch, [256], [32768], seq_lens_q=DeviceOnly())
+    assert not route(
+        monkeypatch, [64] * 4, [32768] * 4, seq_lens_q=DeviceOnly(), layout="NHD"
+    )
     # Short queries are classified from the host offsets, not the declaration.
     short = dict(layout="NHD", max_q=256, kv_lens=DeviceOnly())
     assert not route(monkeypatch, [64] * 4, [32768] * 4, **short)
