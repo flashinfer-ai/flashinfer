@@ -1,4 +1,5 @@
 import multiprocessing as mp
+import tempfile
 
 import pytest
 import torch
@@ -6,7 +7,6 @@ import torch.distributed as dist
 
 import flashinfer.comm as comm
 from flashinfer.comm.mnnvl import TorchDistBackend
-from tests.comm.test_helpers.ulysses import fresh_rendezvous_path
 
 
 FP8_MAX = float(torch.finfo(torch.float8_e4m3fn).max)
@@ -294,7 +294,7 @@ def test_trtllm_allreduce_dynamic_fp8_quant(
     """Spawn ranks and validate TRT-LLM dynamic FP8 fusion correctness."""
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"requires at least {world_size} GPUs")
-    rendezvous = fresh_rendezvous_path()
+    rendezvous = tempfile.mktemp(prefix="flashinfer_dist_store_")
     ctx = mp.get_context("spawn")
     procs = [
         ctx.Process(
@@ -325,7 +325,7 @@ def test_trtllm_allreduce_dynamic_fp8_cuda_graph_replay(use_oneshot: bool) -> No
     world_size = 2
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"requires at least {world_size} GPUs")
-    rendezvous = fresh_rendezvous_path()
+    rendezvous = tempfile.mktemp(prefix="flashinfer_dist_store_")
     ctx = mp.get_context("spawn")
     procs = [
         ctx.Process(

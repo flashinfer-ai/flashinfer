@@ -12,6 +12,7 @@ Usage:
 
 import multiprocessing as mp
 from typing import Any
+import tempfile
 
 import numpy as np
 import pytest
@@ -25,7 +26,6 @@ from flashinfer.comm import (
     allreduce_fusion,
 )
 from flashinfer.comm.workspace_base import AllReduceFusionWorkspace
-from tests.comm.test_helpers.ulysses import fresh_rendezvous_path
 
 MAX_TOKEN_NUM = 2048
 HIDDEN_SIZE = 7168
@@ -49,7 +49,7 @@ def multi_process_parallel(
 ) -> None:
     mp.set_start_method("spawn", force=True)
     procs = []
-    rendezvous = fresh_rendezvous_path()
+    rendezvous = tempfile.mktemp(prefix="flashinfer_dist_store_")
     for i in range(world_size):
         proc_args = (world_size, i, dtype, rendezvous) + target_args
         proc = mp.Process(target=test_target, args=proc_args, name=f"Worker-{i}")

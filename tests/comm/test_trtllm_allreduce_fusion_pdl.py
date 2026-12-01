@@ -14,6 +14,7 @@ rather than being merely numerically wrong.
 import multiprocessing as mp
 import pathlib
 from typing import Any
+import tempfile
 
 import pytest
 import torch
@@ -22,7 +23,6 @@ from torch.utils.cpp_extension import load_inline
 
 import flashinfer.comm as comm
 from flashinfer.utils import get_compute_capability
-from tests.comm.test_helpers.ulysses import fresh_rendezvous_path
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -227,7 +227,7 @@ def multi_process_parallel(
     mp.set_start_method("spawn", force=True)
 
     procs = []
-    rendezvous = fresh_rendezvous_path()
+    rendezvous = tempfile.mktemp(prefix="flashinfer_dist_store_")
     for i in range(world_size):
         proc_args = (
             (

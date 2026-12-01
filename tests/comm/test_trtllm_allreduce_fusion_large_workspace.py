@@ -8,6 +8,7 @@ gets new inputs, so a sub-buffer left with the data of an earlier call shows.
 
 import multiprocessing as mp
 import time
+import tempfile
 
 import pytest
 import torch
@@ -15,7 +16,6 @@ import torch.distributed as dist
 
 import flashinfer.comm as comm
 from flashinfer.comm.mnnvl import TorchDistBackend
-from tests.comm.test_helpers.ulysses import fresh_rendezvous_path
 
 WORLD_SIZE = 2
 HIDDEN = 8192
@@ -40,7 +40,7 @@ def _init_process_group(rank: int, rendezvous: str, backend: str = "nccl") -> No
 def _run_ranks(worker) -> None:
     """Run one process per rank."""
     ctx = mp.get_context("spawn")
-    rendezvous = fresh_rendezvous_path()
+    rendezvous = tempfile.mktemp(prefix="flashinfer_dist_store_")
     procs = [
         ctx.Process(target=worker, args=(rank, rendezvous))
         for rank in range(WORLD_SIZE)

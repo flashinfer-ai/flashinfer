@@ -14,6 +14,7 @@ regression that the loose 8e-1 check would miss still trips this one.
 """
 
 import multiprocessing as mp
+import tempfile
 
 import pytest
 import torch
@@ -22,7 +23,6 @@ import torch.distributed as dist
 import flashinfer.comm as comm
 from flashinfer.comm.mnnvl import TorchDistBackend
 from flashinfer.norm import gemma_fused_add_rmsnorm
-from tests.comm.test_helpers.ulysses import fresh_rendezvous_path
 
 
 def _run_gemma_worker(world_size, rank, rendezvous):
@@ -155,7 +155,7 @@ def test_gemma_rmsnorm_ar_fusion(world_size):
         pytest.skip(f"world_size {world_size} > available GPUs {available_gpus}")
 
     mp.set_start_method("spawn", force=True)
-    rendezvous = fresh_rendezvous_path()
+    rendezvous = tempfile.mktemp(prefix="flashinfer_dist_store_")
     procs = []
     for rank in range(world_size):
         p = mp.Process(

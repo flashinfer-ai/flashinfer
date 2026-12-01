@@ -1,11 +1,11 @@
 import sys
 from pathlib import Path
+import tempfile
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from tests.comm.test_helpers.ulysses import fresh_rendezvous_path
 
 
 def test_protocol_restore_resets_inference_flags(monkeypatch) -> None:
@@ -143,7 +143,12 @@ def test_graph_replay_after_symmetric_memory_remap(
 
     mp.spawn(
         _run_worker,
-        args=(2, fresh_rendezvous_path(), num_tokens, use_oneshot),
+        args=(
+            2,
+            tempfile.mktemp(prefix="flashinfer_dist_store_"),
+            num_tokens,
+            use_oneshot,
+        ),
         nprocs=2,
         join=True,
     )

@@ -1,5 +1,6 @@
 import multiprocessing as mp
 from typing import Any
+import tempfile
 
 import numpy as np
 import pytest
@@ -7,7 +8,6 @@ import torch
 import torch.distributed as dist
 
 import flashinfer.comm as comm
-from tests.comm.test_helpers.ulysses import fresh_rendezvous_path
 
 # todo(Yingyi): add benchmark and quant test
 
@@ -271,7 +271,7 @@ def multi_process_parallel(
     mp.set_start_method("spawn", force=True)
 
     procs = []
-    rendezvous = fresh_rendezvous_path()
+    rendezvous = tempfile.mktemp(prefix="flashinfer_dist_store_")
     for i in range(world_size):
         proc_args = (world_size, i, dtype, rendezvous) + target_args
         proc = mp.Process(target=test_target, args=proc_args, name=f"Worker-{i}")
