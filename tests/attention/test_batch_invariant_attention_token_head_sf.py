@@ -666,9 +666,9 @@ def test_configuration_space_and_kernel_identity():
 
     for D in (64, 128, 256):
         for fmt in ("e4m3th", "e5m2th"):
-            cfg = engine.default_config(D, fmt)
+            cfg = engine.default_config(D, kv_fmt=fmt)
             assert cfg.well_formed(D, lowbit=True) and cfg.small == "rep"
-            assert cfg == engine.default_config(D, "e4m3")
+            assert cfg == engine.default_config(D, kv_fmt="e4m3")
     assert kernel_name(128, 4, 16, 4) == "attn_d128_g4_p16_s4_w1"
     assert kernel_name(128, 4, 16, 4, kv_fmt="e4m3") == "attn_d128_g4_p16_s4_w1_kve4m3"
     assert kernel_name(128, 4, 16, 4, kv_fmt="e5m2") == "attn_d128_g4_p16_s4_w1_kve5m2"
@@ -1358,7 +1358,9 @@ def test_config_agreement(D, dtype):
     for cfg in engine.all_valid_configs(D, lowbit=True):
         assert torch.equal(bits(run(cfg)), ref), cfg
     for sm in (1, 8, 1000):
-        assert torch.equal(bits(run(engine.default_config(D, fmt), sm_count=sm)), ref)
+        assert torch.equal(
+            bits(run(engine.default_config(D, kv_fmt=fmt), sm_count=sm)), ref
+        )
     single = engine.attention_paged(
         pr.q,
         tp.k_nhd,

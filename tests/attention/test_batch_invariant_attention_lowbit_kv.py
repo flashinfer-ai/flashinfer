@@ -330,8 +330,8 @@ def test_lowbit_configuration_space_and_kernel_identity():
         assert all(c.softmax_wgs == 1 and c.small == "rep" and not c.q2 for c in space)
         assert all(c in engine.all_valid_configs(D) for c in space)
     assert not engine.default_config(128).well_formed(128, lowbit=True)
-    assert engine.default_config(128, "e4m3").well_formed(128, lowbit=True)
-    assert engine.default_config(128, "e4m3").small == "rep"
+    assert engine.default_config(128, kv_fmt="e4m3").well_formed(128, lowbit=True)
+    assert engine.default_config(128, kv_fmt="e4m3").small == "rep"
     a = kernel_name(128, 4, 16, 4)
     b = kernel_name(128, 4, 16, 4, kv_fmt="e4m3")
     c = kernel_name(128, 4, 16, 4, kv_fmt="e5m2")
@@ -377,7 +377,7 @@ def test_conversion_stage_roles_and_raw_staging():
         bf = operands.Roles(1, D)
         assert bf.threads == 384 and bf.convert_threads == 0
         assert bf.regs_warpgroups == (bf.regs_softmax, bf.regs_correction, 32)
-        cfg = engine.default_config(D, "e4m3")
+        cfg = engine.default_config(D, kv_fmt="e4m3")
         assert cfg.kv_slots == engine.DEFAULT_RING_LOWBIT[D] and cfg.well_formed(
             D, lowbit=True
         )
@@ -627,7 +627,7 @@ def test_config_agreement(D, dtype):
         )
         assert torch.equal(bits(out), ref), cfg
     for sm in (1, 8, 1000):
-        cfg = engine.default_config(D, fmt)
+        cfg = engine.default_config(D, kv_fmt=fmt)
         planned = engine.plan_attention(
             pr.qo_indptr,
             pr.kv_indptr,
@@ -1680,7 +1680,7 @@ def test_workspace_query_takes_the_cache_format():
 
         assert query() == query(kv_fmt="bf16") == 0
         low = query(kv_fmt="e4m3")
-        assert low == query(engine.default_config(D, "e4m3")) > 0
+        assert low == query(engine.default_config(D, kv_fmt="e4m3")) > 0
         for fmt in spec.KV_FMTS:
             if fmt != "bf16":
                 assert query(kv_fmt=fmt) == low

@@ -539,7 +539,7 @@ DEFAULT_RING_LOWBIT = {
 # (blocks.operands.RAW_STAGING), which keep as many tiles in flight at half the bytes or less
 
 
-def default_config(D: int = 128, kv_fmt: str = "bf16"):
+def default_config(D: int = 128, *, kv_fmt: str = "bf16"):
     """The default placement of the class at head dim ``D``: the ring depth of ``DEFAULT_RING`` (4 / 4 / 2 at D = 64 / 128 / 256;
     ``DEFAULT_RING_LOWBIT`` for the low-bit-KV kernels), one softmax warpgroup, the planner's unit kind and fold placement
     (``plan.build_plan``: per head dim). The low-bit-KV classes (every ``kv_fmt`` but ``"bf16"``) take the row body for small
@@ -937,8 +937,8 @@ def plan_attention(
     device=None,
     sm_count: Optional[int] = None,
     ragged: bool = False,
-    kv_fmt: str = "bf16",
     *,
+    kv_fmt: str = "bf16",
     causal: bool = True,
     fixed: Optional[FixedLaunch] = None,
     non_blocking: bool = True,
@@ -1647,10 +1647,10 @@ def run_attention(
         out,
         config,
         ragged,
-        kv_fmt,
-        vs,
-        k_sf,
-        v_sf,
+        kv_fmt=kv_fmt,
+        vs=vs,
+        k_sf=k_sf,
+        v_sf=v_sf,
         v_sf_swizzled=v_sf_swizzled,
         lse=lse,
         lse_mode=lse_mode,
@@ -1672,15 +1672,16 @@ def _run_attention_validated(
     out: torch.Tensor,
     config: AttnConfig,
     ragged: bool,
+    enable_pdl: Optional[bool] = None,
+    lse: Optional[torch.Tensor] = None,
+    lse_mode: int = 0,
+    sinks: Optional[torch.Tensor] = None,
+    *,
     kv_fmt: str = "bf16",
     vs: float = 1.0,
     k_sf: Optional[torch.Tensor] = None,
     v_sf: Optional[torch.Tensor] = None,
-    enable_pdl: Optional[bool] = None,
     v_sf_swizzled: bool = False,
-    lse: Optional[torch.Tensor] = None,
-    lse_mode: int = 0,
-    sinks: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Launch after the public engine or wrapper has checked inputs; ``kv_indptr`` is the plan's snapshot (``plan_kv_indptr``), ``c``
     is the binary32 log2 scale (the key scale inside it for the per-tensor-scale classes), ``vs`` the binary32 value scale (1.0
@@ -1861,8 +1862,8 @@ def _run_attention_validated(
                 ragged,
                 hwm,
                 cap,
-                kv_fmt,
-                v_sf_swizzled,
+                kv_fmt=kv_fmt,
+                v_sf_swizzled=v_sf_swizzled,
                 causal=causal,
                 sinks=with_sinks,
                 fixed=is_fixed,
@@ -1878,8 +1879,8 @@ def _run_attention_validated(
                 ragged,
                 hwm,
                 cap,
-                kv_fmt,
-                v_sf_swizzled,
+                kv_fmt=kv_fmt,
+                v_sf_swizzled=v_sf_swizzled,
                 causal=causal,
                 sinks=with_sinks,
                 fixed=is_fixed,
@@ -1930,7 +1931,12 @@ def _run_attention_validated(
         # the plan's groups fold nothing
         if fixed.fixup_cap:
             get_fixup(
-                D, g, lowbit and not th, causal=causal, sinks=with_sinks, fixed=True
+                D,
+                g,
+                scaled=lowbit and not th,
+                causal=causal,
+                sinks=with_sinks,
+                fixed=True,
             )(
                 planned.ws,
                 o_view,
@@ -1950,7 +1956,7 @@ def _run_attention_validated(
             )
     elif fx:
         max_rows = max(gr[1] for gr in fx)
-        get_fixup(D, g, lowbit and not th, causal=causal, sinks=with_sinks)(
+        get_fixup(D, g, scaled=lowbit and not th, causal=causal, sinks=with_sinks)(
             planned.ws,
             o_view,
             lse_view,

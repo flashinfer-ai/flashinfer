@@ -625,12 +625,12 @@ def test_member_kernel_identity():
         "_kve5m2th_sink"
     )
     assert "kv" not in kernel_name(128, 4, 16, 4, causal=False, sinks=True)
-    assert fixup.kernel_name(128, 4, True, causal=False, sinks=True).endswith(
+    assert fixup.kernel_name(128, 4, scaled=True, causal=False, sinks=True).endswith(
         "_vs_nc_sink"
     )
-    assert fixup.kernel_name(128, 4, True, sinks=True).endswith("_vs_sink")
+    assert fixup.kernel_name(128, 4, scaled=True, sinks=True).endswith("_vs_sink")
     assert fixup.kernel_name(128, 4, causal=False, sinks=True) == fixup.kernel_name(
-        128, 4, False, causal=False, sinks=True
+        128, 4, scaled=False, causal=False, sinks=True
     )
     assert "_vs" not in fixup.kernel_name(128, 4, causal=False, sinks=True)
     names = {

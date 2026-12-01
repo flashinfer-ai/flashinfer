@@ -474,9 +474,9 @@ class SplitKVFixup:
         self,
         D: int,
         g: int,
-        scaled: bool = False,
         pdl: bool = PDL,
         *,
+        scaled: bool = False,
         causal: bool = True,
         sinks: bool = False,
         fixed: bool = False,
@@ -659,8 +659,8 @@ MAX_GRID_Y = (
 def kernel_name(
     D: int,
     g: int,
-    scaled: bool = False,
     *,
+    scaled: bool = False,
     causal: bool = True,
     sinks: bool = False,
     fixed: bool = False,
@@ -678,8 +678,8 @@ def kernel_name(
 def get_fixup(
     D: int,
     g: int,
-    scaled: bool = False,
     *,
+    scaled: bool = False,
     causal: bool = True,
     sinks: bool = False,
     fixed: bool = False,
@@ -688,7 +688,7 @@ def get_fixup(
     that takes the sink step after the fold (its own name, in either mask mode). ``fixed``: the
     kernel of a fixed launch (``engine.FixedLaunch``), which reads its group count from the counts table (``_cg``, the
     last suffix of the name)."""
-    name = kernel_name(D, g, scaled, causal=causal, sinks=sinks, fixed=fixed)
+    name = kernel_name(D, g, scaled=scaled, causal=causal, sinks=sinks, fixed=fixed)
 
     def compile_fn():
         f32, i32, bf16 = cutlass.Float32, cutlass.Int32, cutlass.BFloat16
@@ -715,7 +715,7 @@ def get_fixup(
         )
         stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         return cute.compile(
-            SplitKVFixup(D, g, scaled, causal=causal, sinks=sinks, fixed=fixed),
+            SplitKVFixup(D, g, scaled=scaled, causal=causal, sinks=sinks, fixed=fixed),
             ws_fake,
             o_fake,
             lse_fake,

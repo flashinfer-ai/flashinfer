@@ -605,7 +605,9 @@ def test_noncausal_config_agreement(kind):
     for cfg in engine.all_valid_configs(D, lowbit=True):
         assert torch.equal(bits(run(cfg)), ref), cfg
     for sm in (1, 8, 1000):
-        assert torch.equal(bits(run(engine.default_config(D, fmt), sm_count=sm)), ref)
+        assert torch.equal(
+            bits(run(engine.default_config(D, kv_fmt=fmt), sm_count=sm)), ref
+        )
     single = engine.attention_paged(
         pr.q,
         c.pool["k"],

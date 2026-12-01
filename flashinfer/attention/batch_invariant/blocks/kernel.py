@@ -113,9 +113,9 @@ class AttentionKernel:
         ragged: bool = False,
         hw_rowmax: bool = False,
         cap: int = 0,
+        *,
         kv_fmt: str = "bf16",
         v_sf_swizzled: bool = False,
-        *,
         causal: bool = True,
         sinks: bool = False,
         fixed: bool = False,
@@ -186,8 +186,8 @@ class AttentionKernel:
             self.ragged,
             self.hw_rowmax,
             self.cap,
-            self.kv_fmt,
-            self.v_sf_swizzled,
+            kv_fmt=self.kv_fmt,
+            v_sf_swizzled=self.v_sf_swizzled,
             causal=self.causal,
         )
         st.sinks = self.sinks
