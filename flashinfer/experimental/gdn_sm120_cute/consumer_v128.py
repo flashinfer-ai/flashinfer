@@ -327,6 +327,9 @@ class FusedForward128(KeyedCompileMixin):
                     ):
                         value = delta[i] * gr[row]
                     delta[i] = value
+                # sn aliases sv[buf], which every warp of this group was still reading (ldmatrix) as the
+                # delta GEMM's B operand: wait for all four warps before overwriting it.
+                _sync(barrier_id=6, number_of_threads=128)
                 _store(delta, sn, 32, 128)
                 cute.arch.mbarrier_arrive(bars + 8)
                 cute.arch.mbarrier_wait(bars + 8, chunk % 2)
