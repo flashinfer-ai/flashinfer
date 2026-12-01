@@ -33,7 +33,7 @@ class MultiHeadLatentMoEWeights:
 
 @dataclass(frozen=True)
 class EPCombineTarget:
-    """EXPERIMENTAL (expert parallelism, one node): makes :func:`multi_head_latent_moe` store its result straight into
+    """For expert parallelism within one node. Makes :func:`multi_head_latent_moe` store its result straight into
     the token owners' buffers instead of returning ``out``.
 
     ``x`` is then the rank-major EP-dispatched input [n * tokens_per_rank, local_heads, D] (tokens
@@ -179,35 +179,18 @@ def _check_weights(
     object.__setattr__(weights, "_checked", key)
 
 
-@flashinfer_api
-def multi_head_latent_moe(
-    x: torch.Tensor,
-    weights: MultiHeadLatentMoEWeights,
-    expert_bias: torch.Tensor,
-    *,
-    top_k: int,
-    route_scale: float = 1.0,
-    norm_eps: float = 1e-12,
-    swiglu_alpha: float = 1.702,
-    swiglu_limit: float = 7.0,
-    return_routing: bool = False,
-    ep_combine: Optional[EPCombineTarget] = None,
+def _validate_moe_args(
+    weights,
+    expert_bias,
+    heads,
+    dim,
+    device,
+    top_k,
+    route_scale,
+    norm_eps,
+    swiglu_alpha,
+    swiglu_limit,
 ):
-    """Routed experts of a multi-head latent MoE layer (MAGI-2; one head is a plain latent MoE).
-
-    ``x`` [T, H, D] bf16; ``weights`` from :func:`prepare_weights`; ``expert_bias`` fp32 [H, E] (steers the selection only).
-    Per head: fp32 sigmoid router, top-k (ties to the lower expert index), weights
-    ``score / max(sum(score), norm_eps) * route_scale``, clamped SwiGLU experts
-    ``min(g, limit) * sigmoid(alpha * min(g, limit)) * (clamp(u, -limit, limit) + 1)``, fixed-order fp32 weighted sum, one
-    bf16 rounding. Unweighted expert outputs (slot rows) are stored in bf16, the precision class of other BF16 MoE kernels;
-    the SwiGLU sigmoid uses ``tanh.approx``. The output is bitwise deterministic and batch invariant.
-    Returns ``out`` [T, H, D] bf16 (and ``idx`` int32, ``probs`` fp32 [T, H, K] if ``return_routing``).
-    EXPERIMENTAL ``ep_combine``: see :class:`EPCombineTarget`; ``out`` is then ``None`` (stored to the owners instead).
-    """
-    if x.dim() != 3 or x.dtype != torch.bfloat16 or not x.is_cuda:
-        raise ValueError("x must be a bf16 CUDA tensor [T, H, D]")
-    tokens, heads, dim = x.shape
-    device = x.device
     _check_weights(weights, heads, dim, device)
     experts = weights.router3.shape[2]
     if (
@@ -232,6 +215,50 @@ def multi_head_latent_moe(
         raise ValueError(f"route_scale must be finite, got {route_scale}")
     if not (math.isfinite(norm_eps) and norm_eps > 0):
         raise ValueError(f"norm_eps must be finite and > 0, got {norm_eps}")
+
+
+@flashinfer_api
+def multi_head_latent_moe(
+    x: torch.Tensor,
+    weights: MultiHeadLatentMoEWeights,
+    expert_bias: torch.Tensor,
+    *,
+    top_k: int,
+    route_scale: float = 1.0,
+    norm_eps: float = 1e-12,
+    swiglu_alpha: float = 1.702,
+    swiglu_limit: float = 7.0,
+    return_routing: bool = False,
+    ep_combine: Optional[EPCombineTarget] = None,
+):
+    """Routed experts of a multi-head latent MoE layer (MAGI-2; one head is a plain latent MoE).
+
+    ``x`` [T, H, D] bf16; ``weights`` from :func:`prepare_weights`; ``expert_bias`` fp32 [H, E] (steers the selection only).
+    Per head: fp32 sigmoid router, top-k (ties to the lower expert index), weights
+    ``score / max(sum(score), norm_eps) * route_scale``, clamped SwiGLU experts
+    ``min(g, limit) * sigmoid(alpha * min(g, limit)) * (clamp(u, -limit, limit) + 1)``, fixed-order fp32 weighted sum, one
+    bf16 rounding. Unweighted expert outputs (slot rows) are stored in bf16, the precision class of other BF16 MoE kernels;
+    the SwiGLU sigmoid uses ``tanh.approx``. The output is bitwise deterministic and batch invariant.
+    Returns ``out`` [T, H, D] bf16 (and ``idx`` int32, ``probs`` fp32 [T, H, K] if ``return_routing``).
+    Pass an ``ep_combine`` target to store output in mapped owner buffers and return ``None`` for ``out``.
+    :class:`MultiHeadLatentMoEEP` manages dispatch, mapped buffers and synchronization.
+    """
+    if x.dim() != 3 or x.dtype != torch.bfloat16 or not x.is_cuda:
+        raise ValueError("x must be a bf16 CUDA tensor [T, H, D]")
+    tokens, heads, dim = x.shape
+    device = x.device
+    _validate_moe_args(
+        weights,
+        expert_bias,
+        heads,
+        dim,
+        device,
+        top_k,
+        route_scale,
+        norm_eps,
+        swiglu_alpha,
+        swiglu_limit,
+    )
     backend = _load(weights.backend)
     units = getattr(backend, "needs_units", None)
     units = units is not None and units(dim, weights.inter)
