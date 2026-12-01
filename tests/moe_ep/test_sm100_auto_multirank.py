@@ -771,4 +771,117 @@ def test_auto_variant_single_rank(
 @pytest.mark.gpu_2
 @pytest.mark.parametrize("kind", ["nvfp4", "mxfp8_e4m3", "mxfp4_mxfp8"])
 def test_auto_variant_multirank(kind, blackwell_bootstrap, monkeypatch, tmp_path):
+    if blackwell_bootstrap.world_size < 2:
+        pytest.skip("requires at least two ranks")
     _check_auto_variant(kind, "genphase", blackwell_bootstrap, monkeypatch, tmp_path)
+
+
+@pytest.mark.arch_blackwell
+@pytest.mark.gpu_2
+@pytest.mark.parametrize("kind", ["nvfp4", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4_mxfp8"])
+@pytest.mark.parametrize("variant", ["inference", "genphase"])
+def test_fixed_variant_capacity_replay(
+    kind, variant, blackwell_bootstrap, monkeypatch, tmp_path
+):
+    bootstrap = blackwell_bootstrap
+    if bootstrap.world_size < 2:
+        pytest.skip("requires at least two ranks")
+    rank, world = bootstrap.rank, bootstrap.world_size
+    monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
+    tuner = AutoTuner.get()
+    tuner.clear_cache()
+    tuner._managed_cache = None
+    tuner._managed_stores.clear()
+    generator = torch.Generator(device="cuda").manual_seed(913 + rank)
+    hidden, intermediate = 512, 256
+    weights = moe_ep.MoEWeightPack(
+        (
+            torch.randn(4, 2 * intermediate, hidden, device="cuda", generator=generator)
+            / hidden**0.5
+        ).bfloat16(),
+        (
+            torch.randn(4, hidden, intermediate, device="cuda", generator=generator)
+            / intermediate**0.5
+        ).bfloat16(),
+    )
+    ids = (
+        torch.rand(64 - rank, 4 * world, device="cuda", generator=generator)
+        .topk(3, dim=-1)
+        .indices
+    )
+    tensors = moe_ep.MoEEpTensors(
+        torch.randn(64 - rank, hidden, device="cuda", generator=generator).bfloat16(),
+        ids.int(),
+        torch.full_like(ids, 1 / 3, dtype=torch.float32),
+    )
+    sweep = native._sweep_sm100_mega_moe
+    calls = []
+
+    def measure(*args, **kwargs):
+        assert kwargs["make_trial"] is not None
+        kwargs.update(warmup_iters=1, timed_iters=2, calls_per_sample=1)
+        kwargs["candidates"] = kwargs["candidates"][:1]
+        calls.append(args[3].config.max_tokens_per_rank)
+        return sweep(*args, **kwargs)
+
+    monkeypatch.setattr(native, "_sweep_sm100_mega_moe", measure)
+    layers = []
+    graph = torch.cuda.CUDAGraph()
+    root = str(tmp_path / "managed")
+
+    def check(output, indices, expected):
+        error = torch.tensor(pkg.output_error(output, indices, expected), device="cuda")
+        dist.all_reduce(error, op=dist.ReduceOp.MAX)
+        assert error.item() < 0.02
+
+    try:
+        for capacity in (64, 128):
+            layer = MoEEpMegaLayer(
+                bootstrap,
+                moe_ep.FleetParams(4 * world, capacity, hidden),
+                weights,
+                moe_ep.MegaConfig(
+                    megakernel=config(kind, variant),
+                    transformed_weights=layers[0].get_transformed_weights()
+                    if layers
+                    else None,
+                ),
+            )
+            layers.append(layer)
+            with autotune_v2(
+                mode="tune" if capacity == 64 else "replay", cache_root=root
+            ):
+                layer.warmup(tensors)
+            assert calls == [64]
+            assert layer.get_tuned_knobs() == layers[0].get_tuned_knobs()
+            indices, expected = pkg.sampled_reference(
+                layer._workspace, *layer.get_transformed_weights(), tensors.num_tokens
+            )
+            output = layer.forward(tensors)
+            check(output, indices, expected)
+        layer = layers[-1]
+        previous = layer._workspace
+        with torch.cuda.graph(graph):
+            captured = layer.forward(tensors)
+        with autotune_v2(cache_root=root):
+            layer.warmup(tensors)
+        assert calls == [64, 128]
+        assert layer._workspace is not previous
+        assert previous in layer._retired_tuning_workspaces
+        graph.replay()
+        torch.cuda.synchronize()
+        check(captured, indices, expected)
+        records = tuner.get_protocol_records(tuning_protocol.NAMESPACE).values()
+        capacities = [{r["problem"]["max_tokens_per_rank"] for r in records}]
+        dist.broadcast_object_list(capacities, src=0)
+        assert capacities == [{64, 128}]
+        graph.reset()
+    except BaseException:
+        layers.clear()
+        raise
+    finally:
+        for layer in reversed(layers):
+            layer.destroy()
+        tuner.clear_cache()
+        tuner._managed_cache = None
+        tuner._managed_stores.clear()

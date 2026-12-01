@@ -906,8 +906,9 @@ boundary for finalized output, restricted to that variant. The native offline
 CLI also measures staging, compute and writing an owned output, matching the
 default layer forward with BF16 inputs. Pass `--kernel-variant auto` to search
 both eligible variants and save their knobs and the overall selection. An
-explicit variant restricts the search. Offline searches bypass cached winners
-and leave installation to the caller.
+explicit variant restricts the search. Offline searches measure fresh timings
+and leave installation to the caller. Schedule-only sweeps can use cached knobs
+to pin the geometry before measuring the requested schedules.
 Output copies are measured when the selected path requires them. Input generation, weight preparation, compilation and correctness
 checks are outside measurement. Match the deployment's input and output layouts
 when reusing automatic results; kernel-only records do not satisfy this objective.
@@ -920,8 +921,10 @@ and execution contract. Enabled tuning reuses fixed-variant records only
 when their capacity, EP-wide live-token count, and permission to search
 in-kernel reduction match. At the same capacity, fixed-variant replay on
 Blackwell and Rubin prefers an exact live count, then the smallest compatible
-upper count, then the largest lower count. Rubin can also use compatible
-capacity fallbacks. On an overall miss, cached winners are checked
+upper count, then the largest lower count. Without a usable record at that
+capacity, replay can use a full-capacity record from the smallest compatible
+upper capacity or the largest lower capacity. Knobs must remain valid for the
+requested workspace; reused records retain their original workload. On an overall miss, cached winners are checked
 and timed before comparing variants. A rejected cached choice triggers a
 fresh search within that variant. Reused records retain their search score.
 Managed variant replay can restore the winner's missing compatibility file

@@ -115,10 +115,10 @@ def prepare_auto_configuration(
     if backend._config.knobs != "auto":
         return
     inputs = getattr(workspace, "_tuning_inputs", None)
-    workspace._tuning_inputs = None
     context = tuning_context()
     state = workspace._tuning_state
     if prepared_for_serving(state, context):
+        workspace._tuning_inputs = None
         return
     select = needs_selection(workspace, context)
     import torch
@@ -137,6 +137,7 @@ def prepare_auto_configuration(
         select = any(pending for _, pending in decisions)
     if not select:
         record_prepared(state, context)
+        workspace._tuning_inputs = None
         return
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.autotune import (
         autotune_sm100_block_scaled_mega_moe,
@@ -188,6 +189,7 @@ def prepare_auto_configuration(
     if winner is None and state.graph_captured:
         # Captured explicit handles retain their prepared configuration.
         record_prepared(state, context)
+        workspace._tuning_inputs = None
         return
     if winner is None and state.winner is not None:
         from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.autotune import (
@@ -212,3 +214,4 @@ def prepare_auto_configuration(
         ),
     )
     record_prepared(state, context)
+    workspace._tuning_inputs = None

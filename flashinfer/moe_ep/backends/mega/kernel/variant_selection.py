@@ -44,7 +44,9 @@ class VariantBackend(MegaKernelBackend):
     def _validate_context(context: TuningContext) -> None:
         """Validate the autotuner options supported by the native backend."""
 
-    _measurement_settings = staticmethod(measurement_settings)
+    @staticmethod
+    def _measurement_settings(context: TuningContext) -> dict:
+        return measurement_settings(context)
 
     @abstractmethod
     def _protocol(self, workspace, weights, output):

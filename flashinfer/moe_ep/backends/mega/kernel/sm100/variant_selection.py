@@ -13,6 +13,7 @@ from flashinfer.autotuner import TuningResult
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import knob_cache
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.autotune import (
     NoPassingCandidate,
+    PreparationFailed,
     _prepare_collectively,
     _sweep_sm100_mega_moe,
 )
@@ -202,11 +203,15 @@ class _VariantProtocol:
             variant, knob_cache._decode(record, configs[variant])
         )
         workspace = kernel._allocate_workspace(self.owner.fleet)
-        _prepare_collectively(
-            lambda: kernel.ep_prepare_fixed(workspace, self.weights),
-            self.collective.world,
-            self.collective.group,
-        )
+        try:
+            _prepare_collectively(
+                lambda: kernel.ep_prepare_fixed(workspace, self.weights),
+                self.collective.world,
+                self.collective.group,
+            )
+        except PreparationFailed:
+            workspace.destroy()
+            raise
         self.owner.kernel.destroy(self.owner.workspace)
         self.owner.kernel, self.owner.workspace = kernel, workspace
 
@@ -235,9 +240,13 @@ class _VariantProtocol:
                 self.tensors, workspace, quantize_input=owner.quantize_input
             )
 
-        _prepare_collectively(
-            prepare_inputs, self.collective.world, self.collective.group
-        )
+        try:
+            _prepare_collectively(
+                prepare_inputs, self.collective.world, self.collective.group
+            )
+        except PreparationFailed:
+            workspace.destroy()
+            raise
         counts = dict(
             num_tokens=self.tensors.num_tokens,
             warmup_iters=self.warmup_iters,
@@ -286,6 +295,9 @@ class _VariantProtocol:
         except NoPassingCandidate:
             workspace.destroy()
             return None
+        except PreparationFailed:
+            workspace.destroy()
+            raise
         workspace.destroy()
         if knobs is None or score is None:
             raise RuntimeError("Blackwell variant measurement did not return a winner")
@@ -380,6 +392,11 @@ class _VariantProtocol:
         }
         if self.install_winner:
             self._install(record, configs)
+            owner._tuning_state.record_selection(
+                record,
+                backend._cache_identity(context),
+                backend._identity(context) if context.tuning_enabled else None,
+            )
         self.collective.publish(context, key, record)
         if cache_hit and context.disk_cache_enabled and "knob_record" in record:
 
@@ -388,13 +405,6 @@ class _VariantProtocol:
                     knob_cache.write_record(record["knob_record"], overwrite=False)
 
             self.collective.prepare(restore_knob_record)
-        if self.install_winner:
-            state = owner._tuning_state
-            state.record_selection(
-                record,
-                backend._cache_identity(context),
-                backend._identity(context) if context.tuning_enabled else None,
-            )
         return TuningResult(
             record,
             cache_hit=cache_hit,

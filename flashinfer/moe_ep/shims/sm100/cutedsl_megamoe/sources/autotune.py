@@ -21,6 +21,10 @@ class NoPassingCandidate(RuntimeError):
     """No candidate passed the sweep's admission and reference checks."""
 
 
+class PreparationFailed(RuntimeError):
+    """All ranks agreed that local preparation failed before a kernel launch."""
+
+
 def _sweep_sm100_mega_moe(
     y,
     transformed_l1,
@@ -227,11 +231,15 @@ def _sweep_sm100_mega_moe(
             trial.prepare(transformed_l1, transformed_l2)
             return trial if make_trial is None else make_trial(trial)
 
-        measured_trial = _prepare_collectively(
-            prepare_trial,
-            cfg.world_size,
-            process_group,
-        )
+        try:
+            measured_trial = _prepare_collectively(
+                prepare_trial,
+                cfg.world_size,
+                process_group,
+            )
+        except PreparationFailed:
+            trial.destroy()
+            raise
         barrier()
         measured_trial.launch(transformed_l1, transformed_l2)
         torch.cuda.synchronize()
@@ -307,7 +315,7 @@ def _prepare_collectively(prepare, world_size, process_group):
         dist.all_gather_object(errors, error, group=process_group)
     if any(errors):
         result = None
-        raise RuntimeError(f"MegaMoE preparation failed on EP ranks: {errors}")
+        raise PreparationFailed(f"MegaMoE preparation failed on EP ranks: {errors}")
     return result
 
 

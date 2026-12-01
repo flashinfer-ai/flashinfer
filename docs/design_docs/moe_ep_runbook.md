@@ -606,7 +606,7 @@ weight, staging and shared-workspace graph-replay checks.
 The `sm100_nvfp4_nvfp4_bf16_cutedsl` and
 `sm100_mxfp8_mxfp8_bf16_cutedsl` selectors support `knobs="auto"` through
 `autotune_v2()`. With `knobs=None`, standard inference uses a compatible
-saved profile at the workspace capacity. To pin
+saved profile, then falls back to heuristics. To pin
 a result, pass the dictionary returned by `get_tuned_knobs()` to
 `create_workspace(..., knobs=knobs)`. The retained NVFP4 `_legacy`
 selector has its own knobs and tuner.
@@ -757,9 +757,11 @@ torchrun --standalone --nproc_per_node=2 -m flashinfer.moe_ep.tune \
 
 Use `--kernel-variant auto` to compare the eligible variants and save the choice.
 Runs with `--max-candidates` are smoke tests and keep their results in memory.
-Use `knobs="auto"` with `autotune_v2(mode="replay")` to consume the managed
-results. The existing file-based lookup also remains available: construct a
-layer with `knobs=None` and prepare the matching profile before capture:
+To replay the overall choice, set both `kernel_variant="auto"` and
+`knobs="auto"`, then warm up under `autotune_v2(mode="replay")` with the same
+per-rank live-token counts. An explicit variant replays only that variant's
+tactics. Fixed-variant file lookup also remains available: construct a layer
+with `knobs=None` and prepare the profile before capture:
 
 ```python
 workspace = layer.create_workspace(1024, live_tokens=65)
@@ -773,8 +775,10 @@ workspace handle use the layer's default capacity profile; they do not select
 a live-token profile from the incoming batch automatically.
 `FLASHINFER_MOE_EP_KNOB_CACHE` controls the cache path (`off` disables it).
 Entries require matching GPU/SM count, CUDA/Torch/DSL compiler stack, compiler
-options, implementation
-revision, operation attributes, EP geometry, capacity and live-token bucket.
+options, implementation revision, operation attributes and EP geometry.
+Enabled tuning requires exact capacity and live-token coverage. Fixed-variant
+replay prefers a live-token bucket at the requested capacity, then a compatible
+full-capacity record from the smallest upper capacity or largest lower capacity.
 The native compiler target has the same cache identity before and after the
 first workspace configures CuTe DSL, including its bare architecture alias.
 Collective tuning waits for rank 0 to finish the cache write before returning.

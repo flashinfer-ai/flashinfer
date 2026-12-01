@@ -265,7 +265,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
                 config,
                 live_tokens=fleet.tuning_live_tokens,
                 constraints=self._standard_cache_constraints(config, fleet),
-                allow_live_token_fallback=True,
+                allow_replay_fallback=True,
             )
             self._standard_profiles[key] = (
                 dataclasses.replace(config, **knobs) if knobs is not None else config

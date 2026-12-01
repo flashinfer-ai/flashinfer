@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any
 
 from flashinfer.autotuner import TuningContext, TuningResult
 from flashinfer.jit.core import logger
-from flashinfer.moe_ep.core.tuning import token_bucket_sort_key
 
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import knob_cache
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.autotune import (
@@ -124,7 +123,14 @@ class BlackwellTuningProtocol:
         )
 
     def _compatible(
-        self, record, contract, context, measurement, *, kernel_replay=False
+        self,
+        record,
+        contract,
+        context,
+        measurement,
+        *,
+        kernel_replay=False,
+        allow_capacity_fallback=False,
     ):
         if not isinstance(record, dict):
             return False
@@ -134,9 +140,13 @@ class BlackwellTuningProtocol:
         boundary = "complete_forward" if complete_forward else "kernel"
         if record.get("timing_boundary", "kernel") != boundary:
             return False
-        if complete_forward and record.get("protocol_contract") != contract:
+        saved_contract = record.get("protocol_contract")
+        if allow_capacity_fallback:
+            saved_contract = knob_cache._without_capacity(saved_contract)
+            contract = knob_cache._without_capacity(contract)
+        if complete_forward and saved_contract != contract:
             return False
-        if record.get("protocol_contract") not in (None, contract):
+        if saved_contract not in (None, contract):
             return False
         policy = context.measurement_policy
         policy_fields = policy.manifest_fields() if policy is not None else {}
@@ -183,7 +193,7 @@ class BlackwellTuningProtocol:
         measurement,
         *,
         kernel_replay=False,
-        allow_live_token_fallback=False,
+        allow_replay_fallback=False,
     ):
         records = {}
         for rank_entries in self._gather(entries):
@@ -194,30 +204,37 @@ class BlackwellTuningProtocol:
                     continue
         workload = (
             {key: value for key, value in query.items() if key != "live_tokens"}
-            if allow_live_token_fallback
+            if allow_replay_fallback
             else query
         )
         entries = [
             e
             for e in records.values()
-            if isinstance(e, dict) and all(e.get(k) == v for k, v in workload.items())
-        ]
-        if allow_live_token_fallback:
-            entries = knob_cache._replay_entries(
-                reversed(entries), query["live_tokens"], self.cfg.max_tokens_per_rank
+            if knob_cache._matches(
+                e, workload, allow_capacity_fallback=allow_replay_fallback
             )
+        ]
         valid = [
             self._compatible(
-                e, contract, context, measurement, kernel_replay=kernel_replay
+                e,
+                contract,
+                context,
+                measurement,
+                kernel_replay=kernel_replay,
+                allow_capacity_fallback=allow_replay_fallback,
             )
             for e in entries
         ]
         ranks = self._gather(valid)
         matches = [e for i, e in enumerate(entries) if all(rank[i] for rank in ranks)]
+        if allow_replay_fallback:
+            matches = knob_cache._replay_entries(
+                reversed(matches), query["live_tokens"], self.cfg.max_tokens_per_rank
+            )
         # Agree even if ranks loaded different winners from independent stores.
         if not matches:
             return None
-        return matches[0] if allow_live_token_fallback else matches[-1]
+        return matches[0] if allow_replay_fallback else matches[-1]
 
     def _sweep(self, candidates, measurement):
         from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.autotune import (
@@ -416,7 +433,7 @@ class BlackwellTuningProtocol:
                     contract,
                     context,
                     measurement,
-                    allow_live_token_fallback=True,
+                    allow_replay_fallback=True,
                 )
                 if kernel_replay_allowed:
                     kernel_record = self._lookup(
@@ -426,14 +443,16 @@ class BlackwellTuningProtocol:
                         context,
                         measurement,
                         kernel_replay=True,
-                        allow_live_token_fallback=True,
+                        allow_replay_fallback=True,
                     )
                     if kernel_record is not None and (
                         record is None
-                        or token_bucket_sort_key(
-                            kernel_record["live_tokens"], live_tokens
+                        or knob_cache._replay_sort_key(
+                            kernel_record, live_tokens, cfg.max_tokens_per_rank
                         )
-                        < token_bucket_sort_key(record["live_tokens"], live_tokens)
+                        < knob_cache._replay_sort_key(
+                            record, live_tokens, cfg.max_tokens_per_rank
+                        )
                     ):
                         record = kernel_record
                         record_contract = contract["kernel"]
@@ -445,6 +464,11 @@ class BlackwellTuningProtocol:
             except NoPassingCandidate:
                 record = None
         cache_hit = record is not None
+        if cache_hit:
+            # A replayed measurement keeps its original capacity and contract.
+            record_contract = record.get("protocol_contract") or {
+                name: record[name] for name in knob_cache._key(cfg)
+            }
         if record is None:
             if not context.tuning_enabled:
                 state.lookup_scope = (
