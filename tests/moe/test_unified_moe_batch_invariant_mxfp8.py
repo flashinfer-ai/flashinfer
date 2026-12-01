@@ -4218,3 +4218,50 @@ def test_decode_form_reads_the_ids_at_four_byte_alignment():
         bits(layer(_routed_pack(x, view, weights), pack)),
         bits(layer(_routed_pack(x, ids, weights), pack)),
     )
+
+
+@needs_device
+def test_masked_quantizer_dead_rows_keep_their_codes_and_zero_their_scales():
+    """The masked MX quantizer (the MoE classes' padded operands) writes the live rows' bytes as the plain pass does,
+    leaves a dead row's codes untouched and writes zero scale bytes for it and for the padding rows of the 128-row atoms,
+    in both scale layouts, also when the last real row is dead."""
+    from flashinfer.batch_invariant.quantization.layout import (
+        padded_sf_cols,
+        sf_numel,
+        sf_offset_128x4,
+    )
+    from flashinfer.batch_invariant.quantization.mx_api import format_of, mx_quantize
+
+    M, K = 200, 256
+    x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+    valid = torch.arange(M, device="cuda", dtype=torch.int32)
+    dead = [0, 7, 65, M - 1]
+    valid[dead] = -1
+    live = torch.ones(M, dtype=torch.bool, device="cuda")
+    live[dead] = False
+    fmt = format_of("mxfp8")
+    for layout in ("128x4", "linear"):
+        codes_ref, sf_ref = mx_quantize(x, fmt, layout)
+        codes = torch.full((M, K), 0xAB, dtype=torch.uint8, device="cuda")
+        sf = torch.full(
+            (sf_numel(M, K, BLOCK, layout),), 0xFF, dtype=torch.uint8, device="cuda"
+        )
+        codes, sf = mx_quantize(x, fmt, layout, valid=valid, out=(codes, sf))
+        assert torch.equal(codes[live], codes_ref[live]), layout
+        assert (codes[~live] == 0xAB).all(), layout
+        if layout == "linear":
+            got, want = sf.view(M, K // BLOCK), sf_ref.view(M, K // BLOCK)
+            assert torch.equal(got[live], want[live]) and not got[~live].any()
+        else:
+            pcols = padded_sf_cols(K, BLOCK, layout)
+            rows = sf_numel(M, K, BLOCK, layout) // pcols
+            idx = torch.tensor(
+                [
+                    [sf_offset_128x4(r, c, pcols) for c in range(pcols)]
+                    for r in range(rows)
+                ],
+                device="cuda",
+            )
+            got, want = sf[idx], sf_ref[idx]
+            assert torch.equal(got[:M][live], want[:M][live])
+            assert not got[:M][~live].any() and not got[M:].any()

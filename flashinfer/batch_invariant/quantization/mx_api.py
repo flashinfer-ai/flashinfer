@@ -99,8 +99,8 @@ def mx_quantize(
     valid: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Quantize ``x`` (bf16 / f16 / fp32, last dim ``K`` a multiple of 32) to the MX format ``fmt``. ``valid`` (int32
-    ``[M]``, negative = skip) restricts the pass to the rows marked live: the same bytes on those rows, the others
-    untouched (the MoE classes' padded operands).
+    ``[M]``, negative = skip) restricts the pass to the rows marked live: the same bytes on those rows; a dead row's
+    codes are not written and its scale bytes are zero, as the padding rows' (the MoE classes' padded operands).
 
     Returns ``(codes, sf)``: ``codes`` uint8 of shape ``(..., K)`` (e4m3 bytes); ``sf`` the flat uint8 UE8M0 scale bytes in the layout ``swizzled``
     names: ``"128x4"`` (rows padded to 128, scale columns to 4, padding zero), ``"8x4"`` (rows padded to 8, columns to 4)

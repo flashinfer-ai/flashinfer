@@ -383,7 +383,7 @@ class MXQuantKernel:
                     self, fp, frag, kk, state[self._key_for(kk)], fy_words
                 )
                 if part0:
-                    sbuf[sf_lane_off[kk] + r_off] = sf_byte.to(Uint8)
+                    sbuf[sf_lane_off[kk] + r_off] = _live_byte(sf_byte, live)
             pY = predicate(
                 thr_y.partition_S(cute.local_tile(idY, tiler_out, (row, bidx))),
                 M,
@@ -478,18 +478,18 @@ class MXQuantKernel:
             )
             blk = self.plan.digit_value("blk", coords, self._key_for(kk))
             if cutlass.const_expr(self.layout == "128x4"):
-                if part0 & (blk < pcols) & (row < padded_M) & live:
-                    mS[sf_offset_128x4_dev(row, blk, pcols)] = sf_byte.to(Uint8)
+                if part0 & (blk < pcols) & (row < padded_M):
+                    mS[sf_offset_128x4_dev(row, blk, pcols)] = _live_byte(sf_byte, live)
             elif cutlass.const_expr(self.layout == "8x4"):
-                if part0 & (blk < pcols) & (row < padded_M) & live:
-                    mS[sf_offset_8x4_dev(row, blk, pcols)] = sf_byte.to(Uint8)
+                if part0 & (blk < pcols) & (row < padded_M):
+                    mS[sf_offset_8x4_dev(row, blk, pcols)] = _live_byte(sf_byte, live)
             else:
-                if part0 & (blk < nb) & (row < M) & live:
-                    mS[sf_offset_linear_dev(row, blk, nb)] = sf_byte.to(Uint8)
+                if part0 & (blk < nb) & (row < M):
+                    mS[sf_offset_linear_dev(row, blk, nb)] = _live_byte(sf_byte, live)
         cute.copy(atom_y, fy, gY, pred=pY)
         if cutlass.const_expr(self.swizzled and self.Kbp < SF_COL_TILE):
             # the swizzled layouts pad scale columns to 4; a bucket of 1 or 2 blocks owns none of columns Kbp..3
-            if (t == 0) & (w == 0) & (row < padded_M) & live:
+            if (t == 0) & (w == 0) & (row < padded_M):
                 for c in cutlass.range_constexpr(self.Kbp, SF_COL_TILE):
                     if cutlass.const_expr(self.layout == "128x4"):
                         mS[sf_offset_128x4_dev(row, Int32(c), pcols)] = Uint8(0)
@@ -504,8 +504,20 @@ def _live_row(k, mValid: cute.Tensor, row: Int64, M: Int64) -> cutlass.Boolean:
     """Whether ``row`` is live: every row of the plain variant; the masked variant reads its int32 mark (>= 0)."""
     live = cutlass.Boolean(True)
     if cutlass.const_expr(k.masked):
-        live = mValid[cutlass.min(cutlass.max(row, Int64(0)), M - Int64(1))] >= Int32(0)
+        # a padding row (at or past M) is live as in the plain pass: its zero-filled loads give the zero scale bytes the
+        # layouts promise; a real row carries its mark
+        mark = mValid[cutlass.min(cutlass.max(row, Int64(0)), M - Int64(1))] >= Int32(0)
+        live = (row >= M) | mark
     return live
+
+
+@cute.jit
+def _live_byte(sf_byte, live: cutlass.Boolean) -> Uint8:
+    """A live row's scale byte; a dead row's scale byte is zero (its codes are not written)."""
+    b = Uint8(0)
+    if live:
+        b = sf_byte.to(Uint8)
+    return b
 
 
 @cute.jit
