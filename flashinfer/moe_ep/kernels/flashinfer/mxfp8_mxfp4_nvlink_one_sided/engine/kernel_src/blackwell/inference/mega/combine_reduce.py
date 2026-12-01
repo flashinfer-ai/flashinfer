@@ -35,15 +35,20 @@ entry, so its CTAs start as soon as SMs free up. They take one of two roles:
                      local FC1 read of this round's dispatch landing rows and
                      every planner read of its top-k inbox is done, and under
                      the counter combine for every rank's tail signal. Under the
-                     Sentinel dispatch each of their warps resets one
+                     Sentinel dispatch they acquire every source's
+                     ``topk_ready``, which orders the source's inbox stores
+                     before their resets (the token comm's "Sentinel top-k
+                     inbox"), and each of their warps resets one
                      ``(source rank, source token)`` landing row if that token
                      routed here, and that token's top-k inbox words in any
                      case; every thread clears its share of the local and
                      counters shared by the ping-pong buffers that the round used
 
-A housekeeping warp reads its first row's inbox ids before it waits: an id word
-holds either the sentinel or this round's final value, so only a sentinel needs
-reading again afterwards, and the wait is followed by stores alone.
+A housekeeping warp reads its first row's inbox ids, and its CTA acquires the
+sources' ``topk_ready``, before it waits: an id word holds either the sentinel
+or this round's final value, so only a sentinel needs reading again afterwards,
+and every source has released its ``topk_ready`` early in its communication
+grid, so the wait is followed by stores alone.
 
 Under the in-kernel top-k reduce (``reduce_slots`` off) the main kernel's FC2
 pushes sum every route into the output and no combine slots exist, so the grid
@@ -553,6 +558,7 @@ class CombineTopkReduce:
                 inbox_id = self._load_inbox_id(
                     landing_row, lane, device_workspace, rows_per_source
                 )
+                self._acquire_inbox_sources(device_workspace, thread_idx)
             entered = Uint32(0)
             if advances:
                 if thread_idx == Int32(0):
@@ -584,6 +590,42 @@ class CombineTopkReduce:
             # write that buffer two rounds later, after this rank's next top-k
             # publication.
             device_workspace.reset_tail_space("shared", worker, housekeeping_threads)
+
+    @cute.jit
+    def _acquire_inbox_sources(
+        self, device_workspace: DeviceWorkspace, thread_idx: Int32
+    ) -> None:
+        """Acquire every source's ``topk_ready`` of this round, then join the CTA (Sentinel dispatch).
+
+        Thread ``s`` acquires source ``s``'s slot at system scope; the source's
+        helper released it once every inbox store of the source into this rank
+        was out, so the CTA barrier after the acquires orders those stores
+        before every reset of this CTA's warps. The slot held zero before the
+        source's one add to it this round (``_clear_previous_topk_ready``), so
+        any other nonzero value is a count left from an earlier round.
+        """
+        comm = self.token_comm
+        for source_round in cutlass.range_constexpr(
+            (self.world_size + self.threads - 1) // self.threads
+        ):
+            source = Int32(source_round * self.threads) + thread_idx
+            if source < Int32(self.world_size):
+                ready_slot = device_workspace.ptr(comm.topk_ready_region) + source
+                ready = cute.arch.load(ready_slot, Int32, sem="acquire", scope="sys")
+                while ready == Int32(0):
+                    sentinel_ptx.nanosleep(Int32(150))
+                    ready = cute.arch.load(
+                        ready_slot, Int32, sem="acquire", scope="sys"
+                    )
+                if ready != Int32(comm.topk_ready_target):
+                    cute.printf(
+                        "sentinel dispatch: topk_ready of source %d holds %d, not %d\n",
+                        source,
+                        ready,
+                        Int32(comm.topk_ready_target),
+                    )
+                    sentinel_ptx.trap()
+        cute.arch.sync_threads()
 
     @cute.jit
     def _wait_entered_before_main(self, tickets: cute.Pointer) -> Uint32:

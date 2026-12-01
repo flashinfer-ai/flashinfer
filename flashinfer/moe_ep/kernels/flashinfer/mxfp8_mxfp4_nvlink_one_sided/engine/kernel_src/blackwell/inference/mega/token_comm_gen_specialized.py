@@ -165,14 +165,19 @@ scatters them. The offsets of one (c, expert) segment then all come from one
 CTA and are 0 to the segment's count minus one, each once; which route takes
 which offset varies from launch to launch and changes no output.
 
-``topk_ready`` keeps its system-scope release, a one issued after the inbox
-stores, which the planner acquires after it has published. Planes observed
-through volatile loads order nothing, and this edge is what orders a rank's
-reduce, which resets the inbox its peers write two rounds later, before
-those writes. It also tells a late peer from a lost word: the planners' polls
-are the round's first wait on the peers, so they wait for a peer that has not
-launched for as long as it takes, and trap only once every source's
-``topk_ready`` is set and a word is still missing.
+``topk_ready`` keeps its system-scope release, one issued after the inbox
+stores, which the end-of-round reduce acquires before it resets the inbox
+(``CombineTopkReduce``). Planes observed through volatile loads order nothing,
+and this edge orders two things: a source's stores into this rank's inbox
+before this rank's reduce of the same round resets them, and that reset before
+the source's stores two rounds later, which follow, in the source's stream, its
+own reduce's acquire of this rank's ``topk_ready`` of the round in between. It
+also tells a late peer from a lost word: the planners' polls are the round's
+first wait on the peers, so they wait for a peer that has not launched for as
+long as it takes, and trap only once every source's ``topk_ready`` is set and a
+word is still missing. Nothing in the dispatch grid needs the edge, so no
+planner waits for it: the planners release their SMs at their scatter rather
+than when their sources' helpers have released.
 
 The helper CTA issues those releases, one per peer, once every exchange CTA has
 counted its inbox stores into ``inbox_sent`` (a gpu-scope release the helper
@@ -310,7 +315,6 @@ from .....helpers.ptx_helpers import (
     exit,
     ldg_volatile_b32_if,
     lds128_v4_b32,
-    nanosleep,
     red_async_add_release_gpu_s32,
     red_async_add_release_sys_u32,
     stg_b32,
@@ -3237,8 +3241,8 @@ class GenphaseTokenComm(KernelComponent):
 
         The ``inbox_sent`` add that follows covers every thread's stores through
         the CTA barrier before it; the helper forwards it to the peer as
-        ``topk_ready``, which the receiver acquires only after planning. See
-        "Sentinel top-k inbox" above.
+        ``topk_ready``, which the receiver's end-of-round kernel acquires before
+        it resets the inbox. See "Sentinel top-k inbox" above.
         """
         iket.range_push("exchange.inbox")
         load_mbarrier = self._smem_workspace.ptr(
@@ -5105,23 +5109,6 @@ class GenphaseTokenComm(KernelComponent):
                 device_workspace.ptr(self.metadata_ready_region), Int32(1)
             )
             self.stamp(device_workspace, self.stamp_sort_done, source_rank)
-            # Nothing above waited for this release; see "Sentinel top-k inbox".
-            # The slot held zero before the source's one add to it this round
-            # (`_clear_previous_topk_ready`), so any other nonzero value is a count
-            # left from an earlier round.
-            ready_slot = device_workspace.ptr(self.topk_ready_region) + source_rank
-            ready = cute.arch.load(ready_slot, Int32, sem="acquire", scope="sys")
-            while ready == Int32(0):
-                nanosleep(150)
-                ready = cute.arch.load(ready_slot, Int32, sem="acquire", scope="sys")
-            if ready != Int32(self.topk_ready_target):
-                cute.printf(
-                    "sentinel dispatch: topk_ready of source %d holds %d, not %d\n",
-                    source_rank,
-                    ready,
-                    Int32(self.topk_ready_target),
-                )
-                sentinel_ptx.trap()
         iket.range_pop()
 
     @cute.jit
