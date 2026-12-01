@@ -82,7 +82,9 @@ PrefillLaunchResult dispatch_prefill(const execution::AttentionParams& p,
       constexpr bool Inline = decltype(inline_scale)::value;
       constexpr bool FullHeadTiles = decltype(full_head_tiles)::value;
       constexpr cute_prefill::ScaleMode Scale = decltype(scale_mode)::value;
-      static bool configured[32] = {};
+      // Per-thread like decode: H=8/16 SG launches share this instantiation and
+      // may first-launch concurrently from different host threads.
+      static thread_local bool configured[kMaxCachedCudaDevices] = {};
       auto kernel = prefill<Mega, 32, FullHeadTiles, Inline, Scale>;
       auto status = configure_dynamic_smem_per_device(kernel, sizeof(Shared), configured);
       if (status != cudaSuccess) return {status, "configure_dynamic_smem_per_device"};
