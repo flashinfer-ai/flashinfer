@@ -952,6 +952,23 @@ The raw megakernel config must be wrapped in `MegaConfig` — `MoEEpLayer` route
 `MegaConfig` → `MoEEpMegaLayer` → `create_mega_kernel(cfg)`, which looks up
 `cfg.kernel_name` in `_MEGA_KERNEL_REGISTRY`.
 
+## Logical routes for block-scaled MegaMoE
+
+On SM100, SM103, and SM107, pass `EplbRouting` as `eplb_routing` to
+`warmup()` and `forward()`. For BF16 inputs, staging maps logical top-k
+IDs during quantization when the fused quantizer is used. For prequantized
+inputs, the route-staging kernel maps the IDs as it writes them.
+
+This is available for native NVFP4, MXFP4 weights with MXFP8 activations,
+and MXFP8 E4M3/E5M2. SM107 also supports MXFP4 activations with MXFP4
+weights. Use fixed knobs with fused staging enabled and batch invariance
+disabled. On SM107, disable route-value checks. Set the recording flag to
+false during warmup to leave expert loads alone.
+
+The caller owns the replica tables and load counters. Keep their allocations
+alive across graph replay. Copy weights into their prepared physical slots
+before publishing updated logical maps on the execution stream.
+
 ## CUDA graphs (split layer)
 
 `MoEEpSplitLayer.forward()` on its own is **not** capturable, by construction:

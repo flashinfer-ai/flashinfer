@@ -22,7 +22,7 @@ FP64 token-serial reference of the same math (inputs at their BF16 values,
 the state rounded to FP32 after each real token) at ``atol = 1e-2``,
 ``rtol = 5e-3`` with no mismatch allowed; every slot the call must not touch
 is checked bitwise.  The matrix covers ``num_householder`` 1 to 4, the head
-counts 1 to 80, batches 1 to 257 and token counts 1 to 16 (the 144 decode shapes
+counts 1 to 80, batches 1 to 3169 and token counts 1 to 16 (the 144 decode shapes
 of record among them), distinct write slots, padding rows (negative read
 slots, whose output rows keep the caller's values), rows without writeback,
 per-token state scatter with holes, ``disable_state_update``, the scale
@@ -66,9 +66,11 @@ cell, a ``draw_share`` sibling (the same body and variant, computing each draw
 once and sharing it by a lane shuffle) the stochastic calls of its cell, an
 SM90 ``stochastic_forms`` or ``scaled_rolled`` sibling (the same body and
 variant, with faster forms of the same integer rounding) the stochastic calls
-of its cells, and their plain program the other classes; on SM90 a row-split
-program takes the calls of its cells from the program of its token count that
-would run them otherwise.  The test records the program
+of its cells, an SM90 ``owner_band`` sibling (the same body and variant, with
+faster forms of the same rounding and no snapshot loop) the stochastic calls
+without snapshots of its cells, and their plain program the other classes; on
+SM90 a row-split program takes the calls of its cells from the program of its
+token count that would run them otherwise.  The test records the program
 each call launches and the store paths it takes, and fails unless every
 program took every path of its classes and every class of a band is owned.  These calls use an FP16 pool with one
 guard slot on each side; after each call the slots it must not touch and both
@@ -1691,13 +1693,16 @@ def _fp16_matrix() -> list:
     within it and from 11 above 124 x SM, on SM90 from 5 rounds within (2 x SM, 3 x SM]; on SM90 also at T = 6 above
     2 x SM), SM90's ``stochastic_forms`` siblings (stochastic calls at T = 4 within (3 x SM, 4.5 x SM] and above
     13.5 x SM without snapshots, within (6 x SM, 13.5 x SM] with 5 to 9 rounds without them and within
-    (2.5 x SM, 4.5 x SM] and above 5 x SM with them; at T = 6 within (2 x SM, 4.5 x SM] and above 12 x SM, and
-    within (10.5 x SM, 12 x SM] with 5 to 9 rounds, without snapshots; at T = 8 within (2 x SM, 4.5 x SM] and
-    above 5 x SM, and on ``l8r2`` within (SM / 2, SM]; at T = 16 above 19 x SM without snapshots; on the T = 1 row
-    partition within (SM, 1.5 x SM] without snapshots) and ``scaled_rolled`` sibling (stochastic calls on the
-    runtime program of n = 4 above 1.5 x SM), SM90's row-split programs (the calls of these rows up to 2.5 x SM
-    state heads, by token count; at T = 4 and 80 state heads the call that rounds to nearest even runs ``l4r2``
-    instead; at T = 6 a call without a state update), a padded pool, padding rows and ``disable_state_update``."""
+    (2.5 x SM, 4.5 x SM] and above 5 x SM with them; at T = 6 within (2 x SM, 4.5 x SM] without snapshots; at
+    T = 8 within (2 x SM, 4.5 x SM] and (5 x SM, 9.5 x SM] and, with snapshots, above 9.5 x SM, and on ``l8r2``
+    within (SM / 2, SM]; at T = 16 above 19 x SM without snapshots; on the T = 1 row partition within
+    (SM, 1.5 x SM] without snapshots), ``scaled_rolled`` sibling (stochastic calls on the runtime program of n = 4
+    above 1.5 x SM) and ``owner_band`` siblings (stochastic calls without snapshots: at T = 6 within
+    (6 x SM, 19 x SM], and with ``lane_draws`` above 19 x SM; with ``lane_draws`` at T = 7 above 24 x SM, at T = 8
+    above 9.5 x SM and at T = 5 on ``l8r2`` within (SM / 2, SM]), SM90's row-split programs (the calls of these rows
+    up to 2.5 x SM state heads, by token count; at T = 4 and 80 state heads the call that rounds to nearest even
+    runs ``l4r2`` instead; at T = 6 a call without a state update), a padded pool, padding rows and
+    ``disable_state_update``."""
     rows = [
         # (n, T, H, B, options)
         # 160 state heads: the row partition; on SM90 a stochastic call without snapshots runs its stochastic_forms
@@ -1728,22 +1733,42 @@ def _fp16_matrix() -> list:
         (3, 16, 24, 20, {"scatter_tokens": True, "holes": True}),
         # 480 > 2 x SM at T = 6: l8r4 (on SM90 its own build); on SM90 a stochastic call that stores snapshots runs
         # that program's snapshot_noise sibling, one without snapshots its stochastic_forms sibling on 132 / 114 SMs
-        # (within (2 x SM, 4.5 x SM]) and the program on 78 (6.15 x SM, within (4.5 x SM, 10.5 x SM]), and a call that
-        # rounds to nearest even the program
+        # (within (2 x SM, 4.5 x SM]) and its owner_band sibling on 78 (6.15 x SM, within (6 x SM, 19 x SM]), and a
+        # call that rounds to nearest even the program
         (3, 6, 24, 20, {"scatter_tokens": True}),
         (3, 6, 24, 20, {"distinct_write": True}),
-        # 1387 and 1584 state heads at T = 6 (10.5 x SM + 1 and 12 x SM on 132 SMs): on SM90 a stochastic call without
-        # snapshots runs the stochastic_forms sibling with 5 to 9 rounds (within (10.5 x SM, 12 x SM]) and the program
-        # from 10 on 132 SMs, and the sibling with every round count above 12 x SM (on 114 and 78 SMs)
+        # T = 6 without snapshots: on SM90 a stochastic call above 6 x SM runs an owner_band sibling, the one with
+        # lane_draws above 19 x SM, and a call that rounds to nearest even the program.  1387 and 1584 state heads
+        # (10.51 and 12 x SM on 132 SMs) run the sibling without lane_draws on 132 and 114 SMs, and 1584 the one with
+        # it on 78 (20.31 x SM).  793, 2508 and 2509 are 6 x SM + 1, 19 x SM and 19 x SM + 1 on 132 SMs; the rows
+        # from 3894 state heads run the one with lane_draws on 132, 114 and 78 SMs
         (3, 6, 19, 73, {}),
         (3, 6, 24, 66, {}),
+        (3, 6, 13, 61, {}),
+        (3, 6, 76, 33, {}),
+        (3, 6, 13, 193, {}),
+        (3, 6, 66, 59, {}),
+        (3, 6, 19, 205, {}),
+        (3, 6, 66, 77, {}),
+        (3, 6, 23, 221, {}),
+        (3, 6, 47, 132, {}),
+        (3, 6, 79, 259, {}),
+        (3, 6, 66, 311, {}),
+        # T = 7 and T = 8 without snapshots: on SM90 a stochastic call above 24 x SM (T = 7) or above 9.5 x SM
+        # (T = 8) runs the program's owner_band sibling (with lane_draws), and a call that rounds to nearest even the
+        # program.  3169 (T = 7) and 1255 (T = 8) state heads are 24 x SM + 1 and 9.5 x SM + 1 on 132 SMs; 3169,
+        # 5120 (T = 7), 1255 and 1280 (T = 8) run the owner_band sibling on 132, 114 and 78 SMs
+        (3, 7, 1, 3169, {}),
+        (3, 7, 64, 80, {}),
+        (3, 8, 5, 251, {}),
+        (3, 8, 80, 16, {}),
         # 480 state heads at T = 4, 8 and 16 and on the runtime program of n = 4 (T = 3), and 2688 at T = 16: on SM90
         # a stochastic call without snapshots runs the program's stochastic_forms sibling where its cells admit the
         # call (T = 4: within (3 x SM, 4.5 x SM] on 132 / 114 SMs, on 78 at 6.15 x SM within (6 x SM, 13.5 x SM] with
-        # 5 to 9 rounds and the program from 10; T = 8: within (2 x SM, 4.5 x SM] on 132 / 114 SMs and above 5 x SM on
-        # 78; T = 16: above 19 x SM, at 2688 state heads on up to 141 SMs, the program at 480) or, for n = 4, its
-        # scaled_rolled sibling (above 1.5 x SM), and a call that rounds to nearest even the program; the other
-        # architectures run the program in every class
+        # 5 to 9 rounds and the program from 10; T = 8: within (2 x SM, 4.5 x SM] on 132 / 114 SMs and within
+        # (5 x SM, 9.5 x SM] on 78; T = 16: above 19 x SM, at 2688 state heads on up to 141 SMs, the program at 480)
+        # or, for n = 4, its scaled_rolled sibling (above 1.5 x SM), and a call that rounds to nearest even the
+        # program; the other architectures run the program in every class
         (3, 4, 24, 20, {}),
         (3, 8, 24, 20, {}),
         (3, 16, 24, 20, {"distinct_write": True}),
@@ -1756,7 +1781,14 @@ def _fp16_matrix() -> list:
         (3, 4, 13, 61, {}),
         (3, 4, 22, 81, {}),
         (3, 16, 10, 3, {"scatter_tokens": True}),  # l8r2: the shared snapshot noise
+        # 84 state heads at T = 5 (l8r2): on SM90 within (SM / 2, SM] on 132 and 114 SMs, where a stochastic call
+        # without snapshots runs the program's owner_band sibling (with lane_draws); the row-split program on 78 SMs
+        # (1.08 x SM).  67 and 132 state heads are SM / 2 + 1 and SM on 132 SMs: both run that sibling there, 67
+        # also on 114 and 78 SMs; 132 runs the row-split program on 114 SMs (1.16 x SM) and the program on 78
+        # (1.69 x SM)
         (3, 5, 12, 7, {"padded_pool": True}),
+        (3, 5, 67, 1, {}),
+        (3, 5, 66, 2, {}),
         (3, 2, 6, 5, {"disable_state_update": True}),
         # 24 state heads at T = 6: on SM90 the row-split program, here without a state update (it fills its shared
         # noise only for a call that stores the state)
@@ -2008,12 +2040,22 @@ def test_fp16_rejects_invalid_rounding_arguments() -> None:
     cake_gated_delta_product_mtp(*args, **kwargs, rand_seed=seed.reshape(()))
 
 
-# The build flags of an FP16 program's siblings: the snapshot-only shared noise, the shared draw and SM90's faster
-# forms of the integer rounding (the stochastic store forms, and the scaled form with a rolled sequence-end store).
-SIBLING_FLAGS = ("snapshot_noise", "draw_share", "stochastic_forms", "scaled_rolled")
-# The sibling flags whose cells admit stochastic calls of either snapshot use (``rounds_at_least``), the plain
-# program keeping the calls that round to nearest even.
-ROUND_SPLIT_FLAGS = ("draw_share", "stochastic_forms", "scaled_rolled")
+# The build flags of an FP16 program's siblings: the snapshot-only shared noise, the shared draw, SM90's faster
+# forms of the integer rounding (the stochastic store forms, and the scaled form with a rolled sequence-end store)
+# and SM90's owner-band siblings of the 6-, 7- and 8-token l8r4 programs and the 5-token l8r2 program (faster store
+# forms without the snapshot loop, for the calls without snapshots; ``lane_draws`` only beside ``owner_band``, on the
+# siblings whose scaled-form draws take the high word of the lane's first counter).
+SIBLING_FLAGS = (
+    "snapshot_noise",
+    "draw_share",
+    "stochastic_forms",
+    "scaled_rolled",
+    "owner_band",
+    "lane_draws",
+)
+# The sibling flags whose cells admit stochastic calls (``rounds_at_least``; of either snapshot use, an
+# ``owner_band`` sibling's without snapshots only), the plain program keeping the calls that round to nearest even.
+ROUND_SPLIT_FLAGS = ("draw_share", "stochastic_forms", "scaled_rolled", "owner_band")
 
 
 def _is_sibling(record: dict) -> bool:
@@ -2148,9 +2190,11 @@ def test_fp16_records_are_twins_of_the_fp32_records() -> None:
     exactly one of the plain FP16 twin and its siblings admits the call where the FP32 twin admits it and the
     row-split program does not, and none of them elsewhere.  Only FP16 cells carry launch-class keys; a
     ``snapshot_noise`` sibling's cells each admit stochastic calls with snapshots only, a ``draw_share``,
-    ``stochastic_forms`` or ``scaled_rolled`` sibling's stochastic calls only, and a sibling has a plain FP16 record
-    of the same twin key in the same routes, delivered on each of the sibling's architectures (SM90's
-    ``stochastic_forms`` and ``scaled_rolled`` siblings ship on SM90 alone).  A row-split program is an FP16 record
+    ``stochastic_forms`` or ``scaled_rolled`` sibling's stochastic calls only, an ``owner_band`` sibling's
+    stochastic calls without snapshots only (``lane_draws`` is set on an ``owner_band`` sibling alone), and a
+    sibling has a plain FP16 record of the same twin key in the same routes, delivered on each of the sibling's
+    architectures (SM90's ``stochastic_forms``, ``scaled_rolled`` and ``owner_band`` siblings ship on SM90
+    alone).  A row-split program is an FP16 record
     with cells and the seed and round-count arguments whose FP32 build ships on no route (:func:`_fp16_partners`).
     On every architecture, every FP32 decode record of a route has its plain FP16 twin in that route, delivered for
     that architecture, so an FP16 pool has a route wherever an FP32 pool has one.  For every probe and every launch
@@ -2191,7 +2235,13 @@ def test_fp16_records_are_twins_of_the_fp32_records() -> None:
                             name,
                             cell,
                         )
-        assert sum(bool(record["build"].get(flag)) for flag in SIBLING_FLAGS) <= 1, name
+                        if flag == "owner_band":
+                            assert cell["snapshot"] is False, (name, cell)
+        if record["build"].get("lane_draws"):
+            assert record["build"]["lane_draws"] is True, name
+            assert record["build"].get("owner_band") is True, name
+        flags = [flag for flag in SIBLING_FLAGS if record["build"].get(flag)]
+        assert len([flag for flag in flags if flag != "lane_draws"]) <= 1, name
         if _is_row_split(record):
             assert not _is_sibling(record) and cells, name
             continue
@@ -2343,11 +2393,13 @@ def test_fp16_calls_select_exactly_one_program() -> None:
     """On every architecture that ships a row-split program, for every decode route, every static token count of the
     route's FP16 programs and the first token count beyond them (the runtime programs'), every SM count of
     :data:`_PARTITION_SM_COUNTS`, every state-head count from 1 to 20 x SM + 2 (each half-wave edge of the cells, up
-    to the 19 x SM of SM90's 16-token ``stochastic_forms`` sibling, and the counts next to it) and 20480, and every
-    launch class: exactly one FP16 program of that token count admits the call (a static one at a static token
-    count, so the runtime program never serves it; else a runtime one), and it is the row-split program of that
-    token count exactly where one of its cells admits the call, else the sibling or the plain FP16 twin of the FP32
-    pool's program, as :func:`test_fp16_records_are_twins_of_the_fp32_records` requires on its probes."""
+    to the 19 x SM of SM90's 16-token ``stochastic_forms`` sibling, and the counts next to it), every half-wave edge
+    k x SM / 2 from 20.5 x SM to 160 x SM and the counts next to it (the 24 x SM edge of the 7-token ``l8r4``
+    program's SM90 cells among them) and 20480, and every launch class: exactly one FP16 program of that token
+    count admits the call (a static one at a static token count, so the runtime program never serves it; else a
+    runtime one), and it is the row-split program of that token count exactly where one of its cells admits the
+    call, else the sibling or the plain FP16 twin of the FP32 pool's program, as
+    :func:`test_fp16_records_are_twins_of_the_fp32_records` requires on its probes."""
     twins, siblings, row_splits, _ = _fp16_partners()
     arches = sorted({arch for arch, _ in row_splits})
     assert arches, "no row-split program in the registry"
@@ -2379,6 +2431,7 @@ def test_fp16_calls_select_exactly_one_program() -> None:
                 ]
                 for state_heads in (
                     *range(1, 20 * sms + 3),
+                    *(k * sms // 2 + d for k in range(41, 321) for d in (-1, 0, 1)),
                     20480,
                 ):
                     picked = loader.selected_module(
@@ -2433,7 +2486,8 @@ def test_round_split_siblings_take_the_stochastic_calls_of_their_cells() -> None
     above 1 x SM, has none from 160 SMs), and the registry has a sibling of each of these flags (on SM90: the
     ``l8r4`` programs of 4, 6, 8 and 16 tokens, the ``l8r2`` program of 8 tokens and the one-token
     ``splitv8_tile8`` program with their ``stochastic_forms`` siblings, the runtime program of n = 4 with its
-    ``scaled_rolled`` sibling)."""
+    ``scaled_rolled`` sibling, the ``l8r4`` programs of 6, 7 and 8 tokens and the ``l8r2`` program of 5 tokens with
+    their ``owner_band`` siblings)."""
     twins, _, _, twin_of = _fp16_partners()
     sm_counts = sorted({*SM_COUNTS, *_PARTITION_SM_COUNTS})
     flags_seen = set()
@@ -2513,6 +2567,144 @@ def test_round_split_siblings_take_the_stochastic_calls_of_their_cells() -> None
                         for snapshot in (False, True)
                     ), (name, arch, sms)
     assert flags_seen == set(ROUND_SPLIT_FLAGS), flags_seen
+
+
+# The program each launch class picks on SM90 with 132 SMs (H100 SXM) on each side of the wave bounds of the FP16
+# cells of the owner-band siblings and of the programs whose cells they cut, and at a few counts above them:
+# (T, B x HV, philox_rounds, use_ssm_state_indices, program), n = 3 with use_qk_l2norm; philox_rounds 0 rounds to
+# nearest even.
+SM90_FP16_PICKS_132 = (
+    (6, 2508, 10, False, "cake_gdp_3c2def0bd51218107043"),
+    (6, 2508, 5, False, "cake_gdp_3c2def0bd51218107043"),
+    (6, 2508, 0, False, "cake_gdp_11085a9519b214993653"),
+    (6, 2508, 10, True, "cake_gdp_8aabe827188edf904960"),
+    (6, 2509, 10, False, "cake_gdp_0b1f1ac52e0fc7952612"),
+    (6, 2509, 5, False, "cake_gdp_0b1f1ac52e0fc7952612"),
+    (6, 2509, 0, False, "cake_gdp_11085a9519b214993653"),
+    (6, 2509, 10, True, "cake_gdp_8aabe827188edf904960"),
+    (6, 3894, 10, False, "cake_gdp_0b1f1ac52e0fc7952612"),
+    (6, 3894, 5, False, "cake_gdp_0b1f1ac52e0fc7952612"),
+    (6, 3894, 0, False, "cake_gdp_11085a9519b214993653"),
+    (6, 3894, 10, True, "cake_gdp_8aabe827188edf904960"),
+    (6, 3895, 10, False, "cake_gdp_0b1f1ac52e0fc7952612"),
+    (6, 3895, 5, False, "cake_gdp_0b1f1ac52e0fc7952612"),
+    (6, 3895, 0, False, "cake_gdp_11085a9519b214993653"),
+    (6, 3895, 10, True, "cake_gdp_8aabe827188edf904960"),
+    (6, 5082, 10, False, "cake_gdp_0b1f1ac52e0fc7952612"),
+    (6, 5082, 5, False, "cake_gdp_0b1f1ac52e0fc7952612"),
+    (6, 5082, 0, False, "cake_gdp_11085a9519b214993653"),
+    (6, 5082, 10, True, "cake_gdp_8aabe827188edf904960"),
+    (6, 5083, 10, False, "cake_gdp_0b1f1ac52e0fc7952612"),
+    (6, 5083, 5, False, "cake_gdp_0b1f1ac52e0fc7952612"),
+    (6, 5083, 0, False, "cake_gdp_11085a9519b214993653"),
+    (6, 5083, 10, True, "cake_gdp_8aabe827188edf904960"),
+    (6, 6204, 10, False, "cake_gdp_0b1f1ac52e0fc7952612"),
+    (6, 6204, 5, False, "cake_gdp_0b1f1ac52e0fc7952612"),
+    (6, 6204, 0, False, "cake_gdp_11085a9519b214993653"),
+    (6, 6204, 10, True, "cake_gdp_8aabe827188edf904960"),
+    (6, 6205, 10, False, "cake_gdp_0b1f1ac52e0fc7952612"),
+    (6, 6205, 5, False, "cake_gdp_0b1f1ac52e0fc7952612"),
+    (6, 6205, 0, False, "cake_gdp_11085a9519b214993653"),
+    (6, 6205, 10, True, "cake_gdp_8aabe827188edf904960"),
+    (6, 20460, 10, False, "cake_gdp_0b1f1ac52e0fc7952612"),
+    (6, 20460, 5, False, "cake_gdp_0b1f1ac52e0fc7952612"),
+    (6, 20460, 0, False, "cake_gdp_11085a9519b214993653"),
+    (6, 20460, 10, True, "cake_gdp_8aabe827188edf904960"),
+    (6, 20461, 10, False, "cake_gdp_0b1f1ac52e0fc7952612"),
+    (6, 20461, 5, False, "cake_gdp_0b1f1ac52e0fc7952612"),
+    (6, 20461, 0, False, "cake_gdp_11085a9519b214993653"),
+    (6, 20461, 10, True, "cake_gdp_8aabe827188edf904960"),
+    (6, 20526, 10, False, "cake_gdp_0b1f1ac52e0fc7952612"),
+    (6, 20526, 5, False, "cake_gdp_0b1f1ac52e0fc7952612"),
+    (6, 20526, 0, False, "cake_gdp_11085a9519b214993653"),
+    (6, 20526, 10, True, "cake_gdp_8aabe827188edf904960"),
+    (6, 20527, 10, False, "cake_gdp_0b1f1ac52e0fc7952612"),
+    (6, 20527, 5, False, "cake_gdp_0b1f1ac52e0fc7952612"),
+    (6, 20527, 0, False, "cake_gdp_11085a9519b214993653"),
+    (6, 20527, 10, True, "cake_gdp_8aabe827188edf904960"),
+    (6, 100000, 10, False, "cake_gdp_0b1f1ac52e0fc7952612"),
+    (6, 100000, 5, False, "cake_gdp_0b1f1ac52e0fc7952612"),
+    (6, 100000, 0, False, "cake_gdp_11085a9519b214993653"),
+    (6, 100000, 10, True, "cake_gdp_8aabe827188edf904960"),
+    (6, 262144, 10, False, "cake_gdp_0b1f1ac52e0fc7952612"),
+    (6, 262144, 5, False, "cake_gdp_0b1f1ac52e0fc7952612"),
+    (6, 262144, 0, False, "cake_gdp_11085a9519b214993653"),
+    (6, 262144, 10, True, "cake_gdp_8aabe827188edf904960"),
+    (7, 3168, 10, False, "cake_gdp_bc76e12e0c247b44a27d"),
+    (7, 3168, 5, False, "cake_gdp_bc76e12e0c247b44a27d"),
+    (7, 3168, 0, False, "cake_gdp_bc76e12e0c247b44a27d"),
+    (7, 3168, 10, True, "cake_gdp_bc76e12e0c247b44a27d"),
+    (7, 3169, 10, False, "cake_gdp_65488f33c4ca2d8d92b6"),
+    (7, 3169, 5, False, "cake_gdp_65488f33c4ca2d8d92b6"),
+    (7, 3169, 0, False, "cake_gdp_bc76e12e0c247b44a27d"),
+    (7, 3169, 10, True, "cake_gdp_bc76e12e0c247b44a27d"),
+    (7, 20480, 10, False, "cake_gdp_65488f33c4ca2d8d92b6"),
+    (7, 20480, 5, False, "cake_gdp_65488f33c4ca2d8d92b6"),
+    (7, 20480, 0, False, "cake_gdp_bc76e12e0c247b44a27d"),
+    (7, 20480, 10, True, "cake_gdp_bc76e12e0c247b44a27d"),
+    (7, 100000, 10, False, "cake_gdp_65488f33c4ca2d8d92b6"),
+    (7, 100000, 5, False, "cake_gdp_65488f33c4ca2d8d92b6"),
+    (7, 100000, 0, False, "cake_gdp_bc76e12e0c247b44a27d"),
+    (7, 100000, 10, True, "cake_gdp_bc76e12e0c247b44a27d"),
+    (7, 262144, 10, False, "cake_gdp_65488f33c4ca2d8d92b6"),
+    (7, 262144, 5, False, "cake_gdp_65488f33c4ca2d8d92b6"),
+    (7, 262144, 0, False, "cake_gdp_bc76e12e0c247b44a27d"),
+    (7, 262144, 10, True, "cake_gdp_bc76e12e0c247b44a27d"),
+    (8, 1254, 10, False, "cake_gdp_6460d305a7436a5eda12"),
+    (8, 1254, 5, False, "cake_gdp_6460d305a7436a5eda12"),
+    (8, 1254, 0, False, "cake_gdp_bb55d7d5e4db0d95acce"),
+    (8, 1254, 10, True, "cake_gdp_6460d305a7436a5eda12"),
+    (8, 1255, 10, False, "cake_gdp_9a2185b028945a2e23ba"),
+    (8, 1255, 5, False, "cake_gdp_9a2185b028945a2e23ba"),
+    (8, 1255, 0, False, "cake_gdp_bb55d7d5e4db0d95acce"),
+    (8, 1255, 10, True, "cake_gdp_6460d305a7436a5eda12"),
+    (8, 20480, 10, False, "cake_gdp_9a2185b028945a2e23ba"),
+    (8, 20480, 5, False, "cake_gdp_9a2185b028945a2e23ba"),
+    (8, 20480, 0, False, "cake_gdp_bb55d7d5e4db0d95acce"),
+    (8, 20480, 10, True, "cake_gdp_6460d305a7436a5eda12"),
+    (8, 100000, 10, False, "cake_gdp_9a2185b028945a2e23ba"),
+    (8, 100000, 5, False, "cake_gdp_9a2185b028945a2e23ba"),
+    (8, 100000, 0, False, "cake_gdp_bb55d7d5e4db0d95acce"),
+    (8, 100000, 10, True, "cake_gdp_6460d305a7436a5eda12"),
+    (8, 262144, 10, False, "cake_gdp_9a2185b028945a2e23ba"),
+    (8, 262144, 5, False, "cake_gdp_9a2185b028945a2e23ba"),
+    (8, 262144, 0, False, "cake_gdp_bb55d7d5e4db0d95acce"),
+    (8, 262144, 10, True, "cake_gdp_6460d305a7436a5eda12"),
+    (5, 66, 10, False, "cake_gdp_2bbb0a6eea719d10ec5c"),
+    (5, 66, 5, False, "cake_gdp_2bbb0a6eea719d10ec5c"),
+    (5, 66, 0, False, "cake_gdp_ee0cdd5d391a7f594356"),
+    (5, 66, 10, True, "cake_gdp_2bbb0a6eea719d10ec5c"),
+    (5, 67, 10, False, "cake_gdp_04f3afb0aadb604df670"),
+    (5, 67, 5, False, "cake_gdp_04f3afb0aadb604df670"),
+    (5, 67, 0, False, "cake_gdp_ee0cdd5d391a7f594356"),
+    (5, 67, 10, True, "cake_gdp_ee0cdd5d391a7f594356"),
+    (5, 132, 10, False, "cake_gdp_04f3afb0aadb604df670"),
+    (5, 132, 5, False, "cake_gdp_04f3afb0aadb604df670"),
+    (5, 132, 0, False, "cake_gdp_ee0cdd5d391a7f594356"),
+    (5, 132, 10, True, "cake_gdp_ee0cdd5d391a7f594356"),
+    (5, 133, 10, False, "cake_gdp_2bbb0a6eea719d10ec5c"),
+    (5, 133, 5, False, "cake_gdp_2bbb0a6eea719d10ec5c"),
+    (5, 133, 0, False, "cake_gdp_2bbb0a6eea719d10ec5c"),
+    (5, 133, 10, True, "cake_gdp_2bbb0a6eea719d10ec5c"),
+)
+
+
+def test_sm90_fp16_picks_at_the_moved_wave_bounds() -> None:
+    """On SM90 at 132 SMs, on each side of the wave bounds of the FP16 cells of the owner-band siblings and of the
+    programs whose cells they cut, each launch class picks the program of :data:`SM90_FP16_PICKS_132`."""
+    for T, state_heads, rounds, snapshot, name in SM90_FP16_PICKS_132:
+        picked = loader.selected_module(
+            "sm_90a",
+            3,
+            T,
+            state_heads,
+            sm_count=132,
+            use_qk_l2norm=True,
+            state_dtype=torch.float16,
+            philox_rounds=rounds,
+            use_ssm_state_indices=snapshot,
+        )
+        assert picked == name, (T, state_heads, rounds, snapshot, picked)
 
 
 def test_half_wave_bounds_compare_exactly() -> None:
@@ -3035,15 +3227,15 @@ _STATE_HEAD_PROBES = (
     26289,
     26784,
     26785,
-    # the half-wave edges k x sm / 2 and +1 (k = 1 to 10: up to 5 x sm; k = 12, 21, 24, 27 and 38: the 6, 10.5, 12,
-    # 13.5 and 19 x sm bounds of SM90's stochastic_forms cells) for every SM count of :data:`SM_COUNTS`: the wave
-    # bounds of SM90's row-split programs, of the FP16 cells they split and of SM90's stochastic_forms and
-    # scaled_rolled siblings are multiples of 1/2
+    # the half-wave edges k x sm / 2 and +1 (k = 1 to 10: up to 5 x sm; k = 12, 19, 27, 38 and 48: the 6, 9.5,
+    # 13.5, 19 and 24 x sm bounds of SM90's stochastic_forms and owner_band cells and of the cells they cut) for
+    # every SM count of :data:`SM_COUNTS`: the wave bounds of SM90's row-split programs, of the FP16 cells they split
+    # and of SM90's stochastic_forms, scaled_rolled and owner_band siblings are multiples of 1/2
     *sorted(
         {
             k * sm // 2 + d
             for sm in SM_COUNTS
-            for k in (*range(1, 11), 12, 21, 24, 27, 38)
+            for k in (*range(1, 11), 12, 19, 27, 38, 48)
             for d in (0, 1)
         }
     ),
