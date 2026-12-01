@@ -572,8 +572,9 @@ class BatchInvariantAttention:
         comparison shares the one readback of the page-index bounds.
 
         ``fast`` (``flashinfer.decode.fast_decode_plan``): the replan of a ``use_cuda_graph=True`` wrapper without device
-        readbacks -- ``kv_indptr_host`` is the host copy of ``kv_indptr`` when given, every last-page length is 1 at page
-        size 1 (as that function assumes), and the page indices are not range-checked."""
+        readbacks -- ``kv_indptr_host`` is the host copy of ``kv_indptr`` when given, the page indices are not range-checked,
+        and at page size 1 last-page lengths given on the device are not read (a request's key count is its page count,
+        as that function assumes); last-page lengths given on the host are read."""
         D = self._check_head_dim(head_dim_qk)
         if head_dim_vo is not None and int(head_dim_vo) != D:
             raise unsupported(
@@ -765,7 +766,9 @@ class BatchInvariantAttention:
                     "a paged plan without kv_indices / kv_last_page_len",
                     "the paged KV CSR triple",
                 )
-            if fast and page_size == 1:
+            if fast and page_size == 1 and kv_last_page_len.device.type != "cpu":
+                # a fast replan reads nothing back from the device: with one-key pages a request's key count is its page
+                # count (a request without keys has no page); last-page lengths given on the host are read below
                 last_host = torch.ones(kv_spans.numel(), dtype=torch.int64)
             else:
                 last_host = kv_last_page_len.to("cpu", non_blocking=False).to(

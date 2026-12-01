@@ -5884,8 +5884,10 @@ def fast_decode_plan(
 
     A ``batch_invariant=True`` wrapper replans through its own planner: under
     ``use_cuda_graph=True`` without device readbacks (``global_override_indptr_cpu``
-    is the host copy of ``indptr``, every last-page length is 1 at page size 1,
-    the page indices are not range-checked).
+    is the host copy of ``indptr``, the page indices are not range-checked, and
+    at page size 1 last-page lengths given on the device are not read: a
+    request's key count is then its page count, so a request without keys has
+    no page; last-page lengths given on the host are read).
 
     Outside CUDA graphs, ``indptr``, ``indices`` and ``last_page_len`` become the
     wrapper's buffers without copying, so they must already be on the wrapper's
