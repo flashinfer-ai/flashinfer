@@ -12110,7 +12110,10 @@ def _heuristic_func_bmm_fp8(
     # they win, but retain CUTLASS at tile-sized and large M where it is
     # competitive. Autotuning still tries every suitable backend.
     if is_sm120_supported and "cutlass_sm12x" in heuristic_backends:
-        if m <= 2:
+        if k % 16 != 0:
+            # cuBLASLt FP8 can find no algorithm for unaligned K; CUTLASS pads K.
+            sm12x_preference = ("cutlass_sm12x", "cublas", "cudnn")
+        elif m <= 2:
             # cuBLAS matches cuDNN closely in measured decode cases and avoids
             # requiring an eager cuDNN plan build before CUDA Graph capture.
             sm12x_preference = ("cublas", "cudnn", "cutlass_sm12x")
