@@ -914,7 +914,7 @@ def build_array_plan(
         (Hq, Hkv, D, window_left, split_policy, sm_count, q_rows, merge)
         + (small_swap, swap_max_rows, grid, grid_search, unit_budget, row_budget)
         + (null_requests, bool(causal)),
-        q_lens,
+        q_lens.copy(),  # the caller may reuse its array for the next batch
         live,
         lo_min // T,
         -(-l_max // T),
