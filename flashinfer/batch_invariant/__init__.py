@@ -971,7 +971,8 @@ def fingerprint(op: str, **dims) -> str:
     its own mask row (ANDed with the window) instead of a range of its position or request. The mask replaces the
     position-derived keys, so ``causal`` is neither required nor read with ``custom_mask=True`` (as ``plan()`` does not read it
     with a mask). The mask is data of that class, like the KV position of the causal one: one receipt covers every mask; a mask
-    row equal to a causal range gives the causal class's bits and an all-ones mask the non-causal class's.
+    row whose visible keys (after the window) are a causal range gives the causal class's bits, and a row that sees every
+    key of its request (an all-ones mask row with no window cutting it) the non-causal class's.
     ``BatchPrefillWithCausalBidirectionalRangesWrapper`` takes ``head_dim`` alone (it has one mask mode) and names the ranged
     class (``attn-bf16-d<D>-br-*``): the same tiles, chunks, softmax step and merge over the causal keys united with the token's
     bidirectional key range. The ranges and the two windows are per-call inputs like the KV position; a token without a
@@ -980,14 +981,17 @@ def fingerprint(op: str, **dims) -> str:
 
     >>> fingerprint("BatchPrefillWithPagedKVCacheWrapper", head_dim=128, custom_mask=True)  # doctest: +SKIP
     'attn-bf16-d128-mask-...'
-    calls too. The optional ``lse_base`` (``"log2"`` or ``"ln"``) names the LSE member the wrappers return with
+
+    The optional ``lse_base`` (``"log2"`` or ``"ln"``) names the LSE member the wrappers return with
     ``return_lse=True`` -- ``add.rn(mul.rn(m, c), lg2.approx.ftz(l))`` of the row's final maximum and sum, times
     ``fp32(ln 2)`` in base e -- with its own receipt per head dim, mode and base; the receipt without it is the attention
     output's and does not depend on whether the LSE is requested. The optional ``sinks=True`` names the sink member, the
     class of a call with attention sinks (one more merge per row, of its final state with a virtual key of the head's sink
     logit: ``attn-bf16-d<D>-sink-...``, and with ``lse_base`` the LSE that includes the sink); the sink values are per-call
-    inputs, and the receipts without ``sinks`` are those of calls without sinks. Both members exist in both mask modes;
-    the mode precedes the members in the name (``attn-bf16-d<D>-nc-lse-<base>-...``, ``attn-bf16-d<D>-nc-sink-...``,
+    inputs, and the receipts without ``sinks`` are those of calls without sinks. The LSE member exists under all four mask
+    modes (``custom_mask=True`` and the ranges wrapper take ``lse_base`` too); the sink member exists under the causal and the
+    non-causal mode only (``custom_mask=True`` with ``sinks=True`` raises, and the ranges wrapper takes no ``sinks``).
+    The mode precedes the members in the name (``attn-bf16-d<D>-nc-lse-<base>-...``, ``attn-bf16-d<D>-nc-sink-...``,
     ``attn-bf16-d<D>-nc-sink-lse-<base>-...``).
 
     >>> fingerprint("mm_bf16", N=4096, K=4096)  # doctest: +SKIP
