@@ -4351,6 +4351,144 @@ class BatchInvariantFp4Config:
         )
 
 
+@dataclass(frozen=True)
+class SpecializedMoEConfig:
+    """Specialized backend: MoE kernels generated for one served configuration each.
+
+    Each kernel serves exactly one configuration (a model's expert geometry,
+    routing, quantization and token counts on one GPU architecture) and computes
+    the data path of an existing backend, whose prepared weight view it reads.
+    The kernels are registered automatically, one subpackage of
+    ``flashinfer/fused_moe/backends/specialized/kernels/`` each, and
+    ``flashinfer.fused_moe.backends.specialized.registered_kernels()`` lists them
+    with their declarations. A layer binds the kernels whose guard admits its
+    configuration; for any other configuration the layer skips this backend.
+
+    It is the first entry of the default backend list, so a default
+    ``MoELayer`` needs no extra preparation: any call that no bound kernel admits
+    (token count, tensor layout, the first call of a token count under CUDA-graph
+    capture, a kernel not yet built) runs on the other candidates. A kernel
+    admits only the calls where it was measured faster than the other backends,
+    so the backend prefers itself where it admits a call
+    (``prefer_when_accepted``): outside ``flashinfer.autotune(True)``,
+    ``MoELayer`` takes it there without timing it against the other candidates;
+    under ``autotune(True)`` it is timed against them like any candidate. A
+    kernel is built for a device by the first eager call it admits, never inside
+    a capture. ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` keeps every call on
+    the other candidates.
+
+    A kernel may instead own its weight view (one layout for all of its token
+    counts): :meth:`prepare_weights` builds that view for a layer the kernel
+    serves, and the caller registers it with
+    ``MoEWeightPack.prepare_for("specialized", view)``. Such a kernel serves the
+    whole layer, so the choice is made once per layer, when the weights are
+    prepared: for a layer it does not serve, or while
+    ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` is set, :meth:`prepare_weights`
+    raises ``NotImplementedError`` and the caller prepares the view of another
+    backend for that layer. A layer holding the kernel's view runs every call
+    on it; the first eager call (or :meth:`prepare_weights` given the layer's
+    ``MoEConfig``) builds every token count up to
+    ``ExecutionConfig.tune_max_num_tokens``, so run one eager call before
+    CUDA-graph capture.
+
+    The registered kernel that owns its view is ``mxfp4_w4a4_sm100``:
+    MXFP4 x MXFP4 (``QuantConfig(weight=MXFP4, activation=MXFP4)``) on
+    SM100 / SM103, top-k 8, 128 to 384 experts (all local or an equal slice of
+    at least 1/64 of them), hidden size 4096 to 7168 and intermediate size 256 to
+    2048 in multiples of 256, the default ``SwiGLU()``, BF16 output, any token
+    count (it builds up to 16384 tokens per launch and runs a larger call in
+    slices). It takes BF16 activations
+    (``MoEActivationPack.hidden_states_q`` ``bfloat16 [M, H]`` with
+    ``hidden_states_scale=None``; it quantizes them to MXFP4 in-kernel), and
+    pre-routed top-k ids with FP32 weights or, with single-group
+    ``RoutingMethodType.DeepSeekV3`` routing, router logits. A MXFP4 x MXFP4
+    layer outside that envelope is prepared for :class:`BatchInvariantFp4Config`
+    instead, so each layer holds exactly one weight view and one ``MoELayer``
+    configuration serves both kinds of layer::
+
+        quant = QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP4)
+        weights = MoEWeightPack()
+        try:
+            weights.prepare_for(
+                "specialized",
+                SpecializedMoEConfig.prepare_weights(w1, w2, quant=quant, config=config, ...),
+            )
+        except NotImplementedError:
+            weights.prepare_for(
+                "batch_invariant_fp4",
+                BatchInvariantFp4Config.prepare_weights(w1, w2, quant=quant, ...),
+            )
+        layer = MoELayer(replace(config, backend=BackendOptions(
+            (SpecializedMoEConfig(), BatchInvariantFp4Config()))))
+
+    The batch-invariant backend is the correctness and rollback path of these
+    layers, not an accelerated one: the layers outside the envelope (intermediate
+    size 128, i.e. GLM-5.3 at MoE TP16; top-k other than 8; grouped DeepSeek-V3
+    routing; more than 384 experts) run correctly on it, and the kill switch moves
+    every layer onto it at about 1.1x to 2.2x the kernel's time per call (the
+    widest gap at one token and at intermediate size 256). Give it pre-routed
+    top-k ids where the caller has them: its router-logits path adds 7 to 23 us
+    per call at one token. It serves the full expert set only, so an
+    expert-parallel shard the kernel declines (outside the envelope, or any shard
+    while ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` is set) has no MXFP4 x MXFP4
+    backend on SM100 / SM103: given the layer's ``MoEConfig``,
+    :meth:`prepare_weights` raises ``NoEligibleBackend`` naming the reason while
+    the weights are loaded (and building its ``MoELayer`` raises it too), never at
+    the layer's first call.
+    """
+
+    @classmethod
+    def supported(cls, arch: int) -> bool:
+        from .backends.specialized.registry import supports_arch
+
+        return supports_arch(arch)
+
+    @staticmethod
+    def prepare_weights(
+        w1_bf16,
+        w2_bf16,
+        *,
+        quant: QuantConfig,
+        num_local_experts: int,
+        hidden_size: int,
+        intermediate_size: int,
+        activation: Optional[ActivationConfig] = None,
+        device=None,
+        config: Optional["MoEConfig"] = None,
+    ):
+        """Build the ``specialized`` weight view of a layer served by a kernel
+        that owns its view, from canonical BF16 weights.
+
+        Register the result with ``MoEWeightPack.prepare_for("specialized", ...)``.
+        Raises ``NotImplementedError`` when no such kernel serves the layer
+        (quantization, activation, device, expert geometry) or while
+        ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` is set; prepare another
+        backend's view for the layer then (for MXFP4 x MXFP4,
+        :meth:`BatchInvariantFp4Config.prepare_weights`). ``config``, the layer's
+        ``MoEConfig``, also checks its routing and expert-parallel slice here, and
+        builds the kernel for its token ceiling, so that no call compiles. With
+        ``config``, an expert-parallel shard that is declined and that no other
+        backend serves raises ``NoEligibleBackend`` instead (pass ``config`` so
+        that such a layer fails while the weights are loaded).
+        """
+        from .backends.specialized.runner import prepare_own_view
+
+        return prepare_own_view(
+            w1_bf16,
+            w2_bf16,
+            quant=quant,
+            num_local_experts=num_local_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            activation=activation,
+            device=device,
+            config=config,
+        )
+
+    def __repr__(self) -> str:
+        return "SpecializedMoEConfig()"
+
+
 # Union type for backend config
 BackendConfigType = Union[
     SpecializedW4A16Config,
@@ -4404,6 +4542,7 @@ BackendConfigType = Union[
     BatchInvariantFp8BlockConfig,
     BatchInvariantFp8PerTensorConfig,
     BatchInvariantFp4Config,
+    SpecializedMoEConfig,
 ]
 
 ALL_BACKEND_CONFIGS = (
@@ -4458,6 +4597,7 @@ ALL_BACKEND_CONFIGS = (
     BatchInvariantFp8BlockConfig,
     BatchInvariantFp8PerTensorConfig,
     BatchInvariantFp4Config,
+    SpecializedMoEConfig,
 )
 
 
@@ -4504,6 +4644,9 @@ class BackendOptions:
 # Default backend search order
 _DEFAULT_BACKEND = BackendOptions(
     candidates=(
+        # Kernels specialized for one served configuration, taken first where
+        # they admit a call (see SpecializedMoEConfig).
+        SpecializedMoEConfig(),
         TrtllmFp4Config(),
         TrtllmFp8BlockConfig(),
         TrtllmFp8PerTensorConfig(),
@@ -4720,6 +4863,9 @@ class MoEActivationPack:
       ``CutlassMxfp8Mxfp4Config``): ``float8_e4m3fn [M, H]`` MXFP8 values with
       token-major ``float8_e4m3fn [M, H/32]`` tensors carrying UE8M0 scale
       bytes, matching the TRTLLM FP4 launcher ABI.
+    * MXFP4×MXFP4 on SM100/SM103 (``BatchInvariantFp4Config`` and the
+      ``SpecializedMoEConfig`` kernel with its own weight view): raw
+      ``bfloat16 [M, H]`` with no scale, quantized to MXFP4 inside the op.
     * MXFP4 x MXFP8 with ``SM12xMxfp8Mxfp4Config``: raw ``bfloat16 [M, H]``
       values without an activation scale; K128 MXFP8 quantization runs internally.
     * DeepSeek FP8 with ``SM12xFp8Config``: raw ``bfloat16 [M, H]`` values

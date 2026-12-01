@@ -744,6 +744,7 @@ Key mechanisms (and where they live):
 - **Breaking change — `CutlassConfig` removed.** The deprecated, unregistered `CutlassConfig` placeholder is gone. It was never a runnable `MoELayer` backend (`supported()` always returned false; it was not in `_BACKEND_RUNNERS`). Import, annotate, serialize, or feature-detect a quant-specific type instead (`CutlassBf16Config`, `CutlassNvfp4Config`, `CutlassFp8PerTensorConfig`, `CutlassFp8BlockConfig`, `CutlassMxfp8Config`, `CutlassMxfp8Mxfp4Config`, `CutlassW4A16Config`, `CutlassW4A8Config`, `CutlassHummingConfig`). Historical **Anchor:** / CR1 quotes earlier in this document still mention `CutlassConfig` as review history, not current API.
 - **Two-stage cross-backend autotune** (`MoELayer._select_winner`, runners' delegation): for each candidate, the `AutoTuner.choose_one` picks the best *within-backend tactic* (each backend tuned in its own native input schema), then `bench_gpu_time` compares the candidates at their winning tactics and the fastest backend is dispatched. This comparison captures `pack_inputs` plus `forward`, including per-call GPU conversions and routing-ID packing. One-time preparation runs before capture; Python overhead is excluded from graph replay timing. A single `choose_one` over both runners is not possible because their input schemas differ — hence the explicit two stages.
 - **Winner caching is per token-bucket** (`map_to_hybrid_bucket`): reusing one `MoELayer` across token counts re-selects per bucket; `winner_backend` reports the most-recent choice and `reset_winner()` clears the cache.
+- **Untimed selections.** A backend whose runner sets `prefer_when_accepted` (meant for a backend whose acceptance envelope is exactly where it measured faster than the other backends, such as one of kernels specialized for a single served configuration; no stock backend sets it) wins every bucket it accepts without cross-backend timing, outside `flashinfer.autotune(True)`. Under `autotune(True)` all eligible backends are timed, and a bucket whose winner was taken untimed is selected again. Nothing is timed, tuned or precompiled inside a CUDA-graph capture, also under `autotune(True)`, since each synchronizes the device: a cached winner is replayed, and a first call of a bucket takes the first eligible candidate in configured order (leaving out runners that set `capture_requires_eager_selection`), with the tactic the autotuner already has for it (else the fallback tactic), and caches it as untimed, so the next call of the bucket outside a capture selects again. A capture-time selection of one candidate is also selected again on its next eager call, which tunes it and precompiles its bucket. Capture is checked on the layer's device, not only on the current one.
 - **Fail-fast scope:** each runner declares MMA ``(weight, activation)`` pairs
   plus ``supported_output_formats``; ``QuantConfig`` only checks that each axis
   is a ``QuantFormat``. Unsupported combinations are filtered before build, the
@@ -1012,6 +1013,135 @@ same: it reuses the SwiGLU alpha/beta channels, whose null default is
 b12x runners keep their flat-proven activation subsets. Weight preparation
 derives GEMM1 rows from `activation.is_gated` across backends (`2I` gated, `I`
 non-gated) and forwards the gated mode into TRTLLM row permutations.
+
+### Specialized backend (`specialized`)
+
+`SpecializedMoEConfig()` is the one backend for MoE kernels generated for a
+single served configuration: a model's expert geometry, routing, quantization and
+token counts on one GPU architecture (for example by a kernel-generation workflow
+from serving logs). Such a kernel is a fused fast path for that configuration
+only, so it does not get a backend of its own; it registers as a kernel of this
+backend.
+
+- **Registration.** Each kernel is a self-contained subpackage of
+  `flashinfer/fused_moe/backends/specialized/kernels/` that exports `KERNEL`, a
+  `SpecializedMoEKernel` subclass (`backends/specialized/kernel.py`) named after
+  the subpackage. The subpackage holds the kernel's configuration guard, per-call
+  guard, token-count allowlist (package data), lazy per-device build, launch and
+  diagnostics; its CUDA or CuTe DSL sources stay in the usual places (`csrc/`,
+  `flashinfer/jit/`, `flashinfer/fused_moe/cute_dsl/`).
+  `backends/specialized/registry.py` finds the subpackages, so adding a kernel
+  edits no shared file. `registered_kernels()` lists them, `stats()` returns
+  their diagnostics, and kernels with AOT modules hand them to `flashinfer.aot`
+  through the registry.
+- **Selection.** `SpecializedMoEConfig.supported(arch)` is true when a registered
+  kernel runs on that architecture. At `MoELayer` construction the runner
+  (`SpecializedMoERunner`) binds every kernel whose declarations (quantization
+  pair, output format, activation class, routing modes, expert parallelism,
+  fused shared experts) and configuration guard admit the layer's configuration;
+  with none bound, the layer skips the backend. The runner's class declarations
+  are the union of the registered kernels', so the backend is left out of the
+  generated activation matrix above, which lists backends whose capabilities are
+  fixed in code.
+- **Weights and numerics.** A kernel reads the weight view of the backend whose
+  data path it computes (for example `trtllm_bf16_routed` or
+  `trtllm_fp8_block`), so a default `MoELayer` needs no extra preparation, and it
+  keeps that backend's roundings and fp32 accumulation. A kernel that owns its
+  weight view is the exception (below).
+- **Per call.** `accepts()` asks the bound kernels in name order and the first
+  that admits the call runs it. A call no kernel admits (token count outside its
+  allowlist, tensor layout, device) runs on the other candidates. A kernel's
+  allowlist holds only the calls where it was measured faster than the other
+  backends, so the backend is first in the default list and prefers itself
+  (`prefer_when_accepted`): outside `flashinfer.autotune(True)`, `MoELayer`
+  runs an admitted call on it without timing the other candidates; under
+  `autotune(True)` it is timed against them like any candidate.
+- **Build and CUDA graphs.** A kernel is built for a device by the first eager
+  call it admits, never at import or construction. Under CUDA-graph capture a
+  call is admitted only when the kernel is built and the layer already admitted
+  that token count eagerly, so its winner was selected outside capture; otherwise,
+  including the first call of a token count under capture, the call is captured
+  on another candidate, untimed. That needs another configured backend that
+  accepts the call with its weight view prepared (in the default list, the backend
+  whose view the kernel reads); with the specialized backend alone such a call
+  raises `NotImplementedError`, so make an eager call of every token count before
+  capturing it. `MoELayer.reset_winner()` forgets those admissions with
+  the winners, and a winner-cache miss under capture leaves the backend out of
+  the selection and caches it for the remaining candidates only, so a later eager
+  call of that bucket still selects among all of them. Nothing is built or timed
+  inside a capture.
+- **Kill switch.** `FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`, read at call time,
+  keeps every call on the other candidates (the runner rejects the call before
+  asking any kernel). A selection stored outside `MoELayer.__call__`
+  (`_prepare_tactic` / `_run_tactic`) is re-checked against `accepts()`
+  (`stored_selection_requires_accepts`), so it falls back to an ordinary
+  selection too.
+- **Kernels that own their weight view.** A kernel whose pipelines need a
+  weight layout no other backend prepares sets `owns_weight_view` (its
+  `weight_view` is `"specialized"`). `SpecializedMoEConfig.prepare_weights`
+  builds that view from the canonical BF16 weights
+  (`SpecializedMoEKernel.prepare_view`, tagged with the kernel's name) for the
+  first registered kernel of that kind that serves the layer
+  (`view_rejection`; with the layer's `MoEConfig` also `config_rejection`), and
+  the caller registers it under `"specialized"`. Keeping a second copy of the
+  experts for a per-call fallback is not an option for such a kernel, so it
+  serves whole layers and every decision is made once per layer, when the
+  weights are prepared: the kill switch, the device and the weight geometry. A
+  layer it does not serve (or any layer while the switch is set) gets
+  `NotImplementedError` and is prepared for another backend instead (for
+  MXFP4 x MXFP4, `BatchInvariantFp4Config`, which serves the full expert set
+  only; a layer is built with both backends as candidates and holds exactly
+  one of the two views). A layer holding the view admits every call
+  that keeps the kernel's tensor contract, also after the switch is set and
+  under capture. The kernel builds every token count up to
+  `tune_max_num_tokens` on the layer's first eager call (or in
+  `prepare_weights` when given the `MoEConfig`): it compiles one program set
+  per token bucket (a maximal token range served by one pipeline with one
+  compile key) and launches each once on a dummy problem, so no capture
+  compiles; a call captured before any eager call raises. The workspaces are
+  shared by the layers of one geometry on a device, sized for the largest token
+  count each pipeline serves, so the calls of those layers must run in stream
+  order on one stream, as a model's layers do.
+- **`mxfp4_w4a4_sm100`.** The registered kernel that owns its view: routed
+  MXFP4 x MXFP4 MoE on SM100/SM103 with BF16 activations quantized in-kernel
+  (the `mxfp4_quantize` rule), GEMM1, SwiGLU, the MXFP4 intermediate, GEMM2 and
+  the fp32 routing-weighted sum.
+  Its envelope (`envelope.json`): top-k 8; 128 to 384 experts, all local or an
+  equal slice of at least 1/64 of them; hidden size 4096 to 7168 and intermediate
+  size 256 to 2048, both multiples of 256; the default `SwiGLU()`; pre-routed
+  calls, and router-logits calls with single-group DeepSeek-V3 routing; any
+  token count: the pipelines are built for up to 16384 tokens per launch
+  (`max_tokens`, or the layer's smaller `tune_max_num_tokens`), and a larger
+  call runs as consecutive row slices of near-equal size on the same
+  workspaces (views of the call's tensors, so nothing is allocated and the
+  slices record into a CUDA graph like one call). The batch-invariant backend
+  is the correctness and rollback path of the layers outside the envelope
+  (functional, not accelerated: about 1.1x to 2.2x the kernel's time per call,
+  which is also the cost of the kill switch; its router-logits path adds 7 to
+  23 us at one token, so pre-routed packs are preferred). It refuses
+  expert-parallel shards, so a shard the kernel declines (outside the envelope,
+  or any shard under the kill switch) has no MXFP4 x MXFP4 backend on
+  SM100/SM103: `SpecializedMoEConfig.prepare_weights` given the layer's
+  `MoEConfig` raises `NoEligibleBackend` with the reason while the weights are
+  loaded (`_expert_parallel_dead_end`: no other backend of the quantization on
+  the device declares `supports_expert_parallelism`), and its `MoELayer` raises
+  it with both backends' reasons; the layer never fails first at a call. Each call runs one of several CuTe DSL pipelines chosen
+  from its token count, `T * top_k` and the geometry (compact decode, small
+  batch, blocked prefill, and N-block-major GEMM2 variants), all reading one
+  weight layout. The choice is a pure function of the token count and the
+  geometry, set from per-call measurements on SM100 and SM103 against the
+  trtllm-gen NVFP4 and MXFP4 x MXFP8 backends: GLM-5.3 at MoE TP1 to TP8, EP8
+  to EP64 (every slice of EP16), TP x EP combinations and MTP token counts,
+  each correct against the MXFP4 reference. No pipeline waits on a grid-wide barrier: the small-batch
+  decode runs its BF16 finalize as its own launch, and overlapped stages
+  (GEMM1 and GEMM2, GEMM2 and the finalize) are separate grids that wait only
+  on counters published by the earlier grid, so a call completes while other
+  streams hold SMs. With GLM-5.3 TP4 geometry and a ceiling of 8192 tokens the
+  build compiles 20 buckets (about a minute) and the workspaces take about
+  2.9 GB per device; with a ceiling of 16384 tokens or more (the launch
+  ceiling), 21 buckets in 50-65 s and 3.9 GB (TP8 18 buckets / 3.8 GB, TP2
+  4.5 GB, TP1 4.7 GB, EP8 / EP16 / EP64 2.3-2.4 GB), once per geometry and
+  device, shared by all of its layers.
 
 ### Today's MVP Cut
 
