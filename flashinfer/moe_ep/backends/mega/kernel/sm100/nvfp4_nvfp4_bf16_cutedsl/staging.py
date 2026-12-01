@@ -44,6 +44,7 @@ def stage_mega_moe_inputs(
     *,
     norm_const: float = 1.0,
     batch_invariant: bool = False,
+    eplb_tables: tuple[torch.Tensor, ...] | None = None,
 ) -> None:
     """bf16 ``hidden_states`` → NVFP4 activation + fp8 block scales.
 
@@ -90,9 +91,12 @@ def stage_mega_moe_inputs(
             quant_type="nvfp4",
             norm_const=norm_const,
             batch_invariant=batch_invariant,
+            eplb_tables=eplb_tables,
         )
         return
 
+    if eplb_tables is not None:
+        raise MoEEpConfigError("EPLB requires fused NVFP4 staging")
     activation_fp32 = hidden_states.to(torch.float32)
     q, sf = nvfp4_quantize_per_block_16(activation_fp32, norm_const)
 
