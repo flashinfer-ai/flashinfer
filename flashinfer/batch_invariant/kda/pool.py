@@ -32,7 +32,6 @@ from __future__ import annotations
 
 import functools
 import math
-import threading
 import weakref
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -46,10 +45,6 @@ _Key = Tuple[int, int, Tuple[int, ...]]
 _POOLS: Dict[_Key, Tuple["ExactPool", Any]] = {}
 #: Side states an overlapping extent took over from: kept with the buffer, since a captured graph may still write them.
 _RETIRED: Dict[_Key, "ExactPool"] = {}
-#: Held while a pool's side state or a verify record is created.
-_LOCK = threading.Lock()
-#: The thread inside a creation (meaningful only while the lock is held).
-_OWNER: List[Optional[int]] = [None]
 
 
 @functools.cache
@@ -67,28 +62,10 @@ def _verify_module():
 
 
 def _release(storage: int) -> None:
-    # no lock: a free never waits for a creation, and the creation reads the tables through snapshots
+    # a creation reads the tables through snapshots: a free may run inside it
     for table in (_POOLS, _RETIRED):
         for key in [k for k in list(table) if k[0] == storage]:
             table.pop(key, None)
-
-
-def _create(make):
-    """Run ``make`` as the one creation in progress. A creation asked for from inside one (a finalizer the collector
-    runs there) is refused, since the tables are half-changed."""
-    me = threading.get_ident()
-    if _OWNER[0] == me and _LOCK.locked():
-        raise unsupported(
-            CLASS,
-            "a first call on a pool, or a first verify, made while the same thread creates another pool's state (a finalizer run by the collector)",
-            "one eager call on the pool before objects whose finalizers use it are released",
-        )
-    with _LOCK:
-        try:
-            _OWNER[0] = me
-            return make()
-        finally:
-            _OWNER[0] = None
 
 
 def _own_tensors():
@@ -119,7 +96,7 @@ def get_pool(pool: torch.Tensor) -> "ExactPool":
     entry = _POOLS.get(key)
     if entry is not None and not entry[1].expired():
         return entry[0]
-    return _create(lambda: _new_pool(pool, key))
+    return _new_pool(pool, key)
 
 
 def _new_pool(pool: torch.Tensor, key: _Key) -> "ExactPool":
@@ -347,12 +324,8 @@ class ExactPool:
                     "a verify or a settlement first run on a pool inside a CUDA graph capture",
                     "one eager verify on the pool before the capture",
                 )
-            _create(self._make_record)
-        return self.record
-
-    def _make_record(self) -> None:
-        if self.record is None:
             self.record = VerifyRecord(self.slots, self.H, CHUNK, self.device)
+        return self.record
 
     def settle(
         self,
