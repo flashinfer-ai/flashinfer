@@ -856,15 +856,20 @@ def test_unsupported_inputs_raise_and_nothing_falls_back():
         bi.BatchInvariantUnsupportedError
     ):  # an fp8 cache over a bf16 plan
         wb.run(pr.q, (k, v))
-    # an sm_scale whose constant is subnormal in binary32 is refused at plan(), for every class
-    for kv in (torch.bfloat16, E4):
+    # an sm_scale whose constant is subnormal in binary32 is refused at plan() by the classes without a per-tensor key
+    # scale (a per-tensor class checks the constant it forms with k_scale at run():
+    # test_plan_takes_an_sm_scale_whose_constant_needs_the_key_scale)
+    for kw in (
+        dict(kv_data_type=torch.bfloat16),
+        dict(kv_data_type=E4, use_token_head_sf=True),
+    ):
         with pytest.raises(bi.BatchInvariantUnsupportedError, match="sm_scale"):
             wb.plan(
                 *plan_args,
                 causal=True,
                 q_data_type=torch.bfloat16,
-                kv_data_type=kv,
                 sm_scale=1e-40,
+                **kw,
             )
     assert torch.equal(bits(wb.run(pr.q, pr.cache("NHD"))), bref)  # the plan survived
     # the functional API: a plan of one format cannot run another; scales with a bf16 cache raise
