@@ -116,7 +116,8 @@ def fused_moe_mxfp4w8a(
 ) -> Any:
     """The mixed MXFP4 x MXFP8 MoE FFN for pre-routed tokens: :func:`.api_mxfp8.fused_moe_mxfp8` on the mixed pair's weights
     (``w`` a :class:`.api_fp4.MoEWeightsFp4` of :data:`.api_fp4.MXFP4W8A`) at a mixed instruction class (``in_fmt``: the
-    device's by default). ``x`` a bf16 ``[T, H]`` (quantized here per token by the ``mxfp8.quant`` class) or the quantized
+    device's by default, the layer's only choice; another class of the family runs that class's body on this device, for
+    verification against its own fingerprint). ``x`` a bf16 ``[T, H]`` (quantized here per token by the ``mxfp8.quant`` class) or the quantized
     pack ``(xq [T, H] e4m3, xsf [T, H / 32] uint8 / UE8M0)`` taken as given; the records, the packing (``path``), the plan,
     the requantization spelling and ``w_round`` as for the MXFP8 op; ``swap``: the dispatcher's record spaces when the records
     are not given (None ranks both, True the swapped decode records only, False the grouped records only; placements). The

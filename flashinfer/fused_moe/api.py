@@ -3817,7 +3817,8 @@ class BatchInvariantFp4Config:
     """The batch-invariant fp4 MoE backend of the unified layer: one backend for the 4-bit-weight quantization pairs, grouped
     as :class:`TrtllmFp4Config` groups them, ``QuantConfig(weight=..., activation=...)`` selecting the pair: ``quant``
     defaults to the NVFP4 x NVFP4 pair in ``prepare_weights`` / ``prepare_activations`` (``quant=None``), and the MXFP4 x
-    MXFP4 pair must be named (``QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP4)``). The pairs served, on SM100 / SM103 / SM107, one class
+    MXFP4 and MXFP4 x MXFP8 pairs must be named (``QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP4)`` /
+    ``QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP8)``). The pairs served, on SM100 / SM103 / SM107, one class
     per typed activation and parameter set as the bf16 backend, documented in ``flashinfer/batch_invariant/README.md``:
     NVFP4 x NVFP4, the W4A4 classes ``moe.nvfp4.<act>`` (NVFP4 experts with one per-tensor global scale per expert and GEMM,
     per-token NVFP4 activations), MXFP4 x MXFP4, the classes ``moe.mxfp4.<act>`` (MXFP4 experts and MXFP4 activations,
@@ -3925,8 +3926,9 @@ class BatchInvariantFp4Config:
     ) -> Dict[str, Any]:
         """The backend's weight view for the pair ``quant`` selects, to register under
         ``BatchInvariantFp4Runner.backend_key``: ``quant`` defaults to the NVFP4 x NVFP4 pair (``None``), and the MXFP4 x
-        MXFP4 pair must be named (``QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP4)``; a pack prepared
-        for one pair is refused by a layer configured for the other); the activation's chain is part of the view (``activation`` defaults to
+        MXFP4 and MXFP4 x MXFP8 pairs must be named (``QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP4)`` /
+        ``QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP8)``; a pack prepared
+        for one pair is refused by a layer configured for another); the activation's chain is part of the view (``activation`` defaults to
         ``SwiGLU()``). NVFP4 x NVFP4: every expert quantized to NVFP4 with its own per-tensor global scale (the gate / up
         rows interleaved first for a gated activation), the 128x4 swizzled block scales and the alphas
         (``1 / global scale``); ``intermediate`` / ``intermediate_scales`` select the static-intermediate class and its

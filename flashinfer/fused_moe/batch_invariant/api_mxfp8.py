@@ -27,8 +27,8 @@ buffer is zero-filled before the launch where they exist, and GEMM2's scale boxe
 of a k-tile.
 
 The expanded rows are permuted into groups padded to whole 128-row scale-factor atoms (the swizzled scale layout is affine
-only inside an atom); one scatter launch moves the e4m3 rows and re-tiles the linear scale bytes into the atoms, zero-filling
-the padding rows. The GEMM outputs are allocated uninitialised: a padding row of the intermediate holds unspecified bytes,
+only inside an atom); one scatter launch moves the e4m3 rows and re-tiles the linear scale bytes into the atoms; the padding
+rows are never written (unspecified bytes the row-local MMA reads into rows no tile stores). The GEMM outputs are allocated uninitialised: a padding row of the intermediate holds unspecified bytes,
 is quantized to some codes and read by the padded tiles, and no stored value depends on it (the step is row-local, the
 store predicate is the group's real end).
 """
@@ -442,7 +442,7 @@ def grouped_gemm_mxfp8(
     K]`` e4m3 -- or, at a mixed instruction class, ``w [E, N, K / 2]`` the byte-packed e2m1 weight (uint8, two codes per byte;
     K in whole granules of the class, the swapped record's own k-block, no gather or decode form) -- ``w_sf [E, sf_numel(N,
     K)]``. ``chain``: a bf16 class chain (no scale) or the fused requantization chain
-    (``out_fmt == "mxfp8"``: returns ``(codes, sf)``); ``in_fmt`` the instruction class (the device's by default); ``out
+    (``out_fmt == "mxfp8"``: returns ``(codes, sf)``); ``in_fmt`` the instruction class (the device's by default, the layer's only choice; another class of the family runs that class's body on this device, for verification against its own fingerprint); ``out
     [Tk_pad, Nout]`` of the chain's dtype (rows past a group's real end are never stored). ``dense_a``: the dense packing --
     ``a`` the groups' rows back to back (any row count; the rows past the last group never stored), ``a_sf`` the scales at
     the padded positions (``sf_numel(sf_rows, K)`` bytes, ``sf_rows`` the padded rows incl. the tail; derived from the
@@ -918,7 +918,7 @@ def fused_moe_mxfp8(
     entry): ``x`` a bf16 ``[T, H]`` (quantized here per token by the
     ``mxfp8.quant`` class) or the quantized pack ``(xq [T, H] e4m3, xsf [T, H / 32] uint8 / UE8M0)`` taken as given;
     ``token_selected_experts [T, k]`` int32, ``token_final_scales [T, k]`` fp32; the output bf16 ``[T, H]``. ``in_fmt``
-    names the instruction class (the device's by default); ``config1`` / ``config2`` the records (any record of either
+    names the instruction class (the device's by default, the layer's only choice; another class of the family runs that class's body on this device, for verification against its own fingerprint); ``config1`` / ``config2`` the records (any record of either
     space gives the same bits; the dispatcher's picks by default). ``path``: the packing of the expanded rows (a placement:
     the same bits) -- ``"padded"`` (every group padded to whole 128-row atoms, the GEMMs' A boxes read the atoms) or
     ``"dense"`` (the rows back to back, the scale factors at the padded positions: the swapped decode body's packing, which
