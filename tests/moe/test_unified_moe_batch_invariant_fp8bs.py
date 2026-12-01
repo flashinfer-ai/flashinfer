@@ -3080,9 +3080,10 @@ def test_prepare_weights_rejects_dimensions_that_disagree_with_the_weights():
 def test_trtllm_view_scales_are_copied_and_validated():
     """``from_trtllm_view`` takes FlashInfer's DeepSeek view's codes as given and its block scales as copies: a scale that is
     not finite, positive and normal (NaN, zero, negative, infinite, subnormal) is refused naming the expert before any device
-    is consulted, a scale tensor of another shape too; the pack lives on a CUDA device (the view's, or ``device=``); a later
-    write to the caller's scales does not reach the pack, and scales on another device than the codes are moved to the
-    pack's device (a placement: the same bits)."""
+    is consulted, a scale tensor of another shape too; the block is the scales' own (32-wide scales give the 32-wide
+    class's view, scales tiling neither block are refused); the pack lives on a CUDA device (the view's, or ``device=``); a
+    later write to the caller's scales does not reach the pack, and scales on another device than the codes are moved to
+    the pack's device (a placement: the same bits)."""
     from flashinfer.fused_moe.batch_invariant.api_fp8bs import MoEWeightsE4M3BS
 
     E, I, H = 3, 128, 256
@@ -3123,8 +3124,25 @@ def test_trtllm_view_scales_are_copied_and_validated():
         )
     with pytest.raises(bi.BatchInvariantUnsupportedError, match="device"):
         BatchInvariantFp8BlockConfig.from_trtllm_view(fi_view, quant=QUANT)
+
+    def reblocked(block):
+        return dict(
+            fi_view,
+            gemm1_weights_scale=torch.ones(E, 2 * I // block, H // block),
+            gemm2_weights_scale=torch.ones(E, H // block, I // block),
+        )
+
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="scale block of 64"):
+        BatchInvariantFp8BlockConfig.from_trtllm_view(reblocked(64), quant=QUANT)
     if not _supported:
         return
+    v32 = BatchInvariantFp8BlockConfig.from_trtllm_view(
+        reblocked(32), quant=QUANT, device=torch.device("cuda")
+    )
+    assert v32["deepseek_fp8_block_size"] == 32 and v32["quant"] == "deepseek_fp8"
+    W32 = MoEWeightsE4M3BS.from_view(v32)
+    assert W32.block == 32 and tuple(W32.w1_sf.shape) == (E, 2 * I // 32, H // 32)
+    assert tuple(W32.w2_sf.shape) == (E, H // 32, I // 32)
     W = MoEWeightsE4M3BS.from_view(
         BatchInvariantFp8BlockConfig.from_trtllm_view(
             fi_view, quant=QUANT, device=torch.device("cuda")
@@ -3647,6 +3665,58 @@ def test_scale_layout_is_taken_as_given_and_the_empty_pack_runs():
     assert fused_moe_fp8bs(xb0, None, ids[:0], wts[:0], W).shape == (0, H)
     assert layer(_routed_pack(xb0, None, ids[:0], wts[:0]), W_pack).shape == (0, H)
     assert layer(_logits_pack(xb0, None, logits[:0]), W_pack).shape == (0, H)
+
+
+@needs_device
+def test_empty_pack_fetches_no_kernel(monkeypatch):
+    """A zero-token call returns the empty ``[0, H]`` output before any kernel is fetched, so nothing is compiled or
+    launched for it: the e4m3 pair and the raw bf16 rows, pre-routed and from logits, through the op and the layer, with
+    every kernel getter of the class and of the shared flow replaced by a failure."""
+    from flashinfer.fused_moe.batch_invariant import (
+        combine,
+        permute,
+        route,
+        route_plan,
+    )
+    from flashinfer.fused_moe.batch_invariant.api_fp8bs import (
+        MoEWeightsE4M3BS,
+        fused_moe_fp8bs,
+    )
+    from flashinfer.fused_moe.batch_invariant.blocks import compile as bodies
+    from flashinfer.fused_moe.batch_invariant.blocks import fp8bs_small
+
+    k, H, I, E = 2, 256, 128, 8
+    x, logits, w1, w2 = _problem(4, k, H, I, E, seed=12)
+    layer, W_pack = _layer(k, E, I), _weights(w1, w2)
+    W = MoEWeightsE4M3BS.from_view(W_pack.get_view(KEY))
+    ids, wts = _reference_route(logits, k, RoutingMethodType.Renormalize)
+    ids, wts = ids.cuda(), wts.cuda()
+
+    def fetched(*args, **kwargs):
+        raise AssertionError("a kernel was fetched for an empty pack")
+
+    for module in (bodies, fp8bs_small, permute, combine, route, route_plan):
+        getters = [n for n in vars(module) if n.startswith("get_compiled")]
+        assert getters, module.__name__
+        for name in getters:
+            monkeypatch.setattr(module, name, fetched)
+    for xq, sx in (
+        (
+            torch.empty(0, H, dtype=torch.float8_e4m3fn, device="cuda"),
+            torch.empty(H // BLOCK, 0, device="cuda"),
+        ),
+        (torch.empty(0, H, dtype=torch.bfloat16, device="cuda"), None),
+    ):
+        for out in (
+            fused_moe_fp8bs(xq, sx, ids[:0], wts[:0], W),
+            layer(_routed_pack(xq, sx, ids[:0], wts[:0]), W_pack),
+            layer(_logits_pack(xq, sx, logits[:0]), W_pack),
+        ):
+            assert out.shape == (0, H) and out.dtype == torch.bfloat16
+    with pytest.raises(
+        AssertionError, match="fetched"
+    ):  # the getters are the ones a live call uses
+        layer(_logits_pack(*_xq(x), logits), W_pack)
 
 
 @needs_device
