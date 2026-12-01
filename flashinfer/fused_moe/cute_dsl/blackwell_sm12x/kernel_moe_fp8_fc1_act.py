@@ -977,6 +977,10 @@ class CuteDslSm120MoeFp8Fc1Act:
                             N,
                         )
                     tile = cons.get_next_tile(sWork, sfull, sempty)
+                # Retire this warp's own cp.async copies before it exits: they complete only through
+                # cp.async.mbarrier.arrive.noinc, and exiting with copies in flight is undefined in PTX.
+                cute.arch.cp_async_commit_group()
+                cute.arch.cp_async_wait_group(0)
 
             if warp_idx == cfg.load_warp_1:
                 cons = moe_scheduler.MoeSchedConsumer.create(cfg.sched_stages)
@@ -1025,6 +1029,10 @@ class CuteDslSm120MoeFp8Fc1Act:
                             cfg.load_sf.gran_n,
                         )
                     tile = cons.get_next_tile(sWork, sfull, sempty)
+                # Retire this warp's own cp.async copies before it exits: they complete only through
+                # cp.async.mbarrier.arrive.noinc, and exiting with copies in flight is undefined in PTX.
+                cute.arch.cp_async_commit_group()
+                cute.arch.cp_async_wait_group(0)
 
         else:
             cute.arch.setmaxregister_increase(cfg.reg_math)
