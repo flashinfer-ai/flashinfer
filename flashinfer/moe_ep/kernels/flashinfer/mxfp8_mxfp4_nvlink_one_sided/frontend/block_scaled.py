@@ -144,6 +144,16 @@ EIGHT_GATHER_B_WARPS_MIN_EXPECTED_LOAD = 256
 # cost memory.
 FC1_TOKEN_POOL_MIN_EXPECTED_LOAD = 256
 
+# Tokens per rank from which the pull dispatch's Fence combine pushes its FC2
+# rows with warp-wide stores rather than bulk copies (``combine_warp_stores``).
+# Bulk copies into peers' slots drain at the link's pace through the TMA unit
+# that also issues the mainloop's loads, which costs once the pushes take most
+# of the incoming links over most of the engine; below that the warp stores
+# hold the epilogue warps longer than a bulk copy's issue does, and cost more
+# than they save. The choice is the push mechanism's alone: the schedule
+# groups are pipelined either way.
+COMBINE_WARP_STORES_MIN_TOKENS = 1024
+
 # Rows of the token pool by default, as a multiple of the routes a rank receives
 # under balanced routing (tokens per rank times top-k). The pool holds one row
 # per route in processing order, and the token tiles past it fall back to
@@ -385,7 +395,7 @@ class BlockScaledMoeConfig:
     # Counter combine (GenPhase): the FC2 epilogue pushes its rows to the combine
     # slots with warp-wide 16-byte stores instead of one bulk copy per row, keeping
     # the pushes off the TMA unit the mainloop loads through (None: under the pull
-    # dispatch with pipelined schedule groups).
+    # dispatch from COMBINE_WARP_STORES_MIN_TOKENS tokens per rank).
     combine_warp_stores: Optional[bool] = None
     epi_flag_batches: Tuple[int, int] = (4, 2)
     token_in_flag_batch: int = 1
@@ -1281,7 +1291,7 @@ class BlockScaledMoeConfig:
             self.kernel_variant == "genphase"
             and self.combine_protocol == "counter"
             and self.dispatch_protocol == "pull"
-            and self.pipelined_groups
+            and self.max_tokens_per_rank >= COMBINE_WARP_STORES_MIN_TOKENS
         )
 
     @property

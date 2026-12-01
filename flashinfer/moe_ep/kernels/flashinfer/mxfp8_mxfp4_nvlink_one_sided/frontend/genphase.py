@@ -121,7 +121,6 @@ SENTINEL_MAX_ROUTED_BYTES = 12 * 1024 * 1024
 SYNC_PROTOCOLS = ("auto", "fence", "sentinel")
 SYNC_PROTOCOL_DISPATCH = {"sentinel": "sentinel", "fence": "pull"}
 SINGLE_GROUP_MAX_TOKENS = 256
-PIPELINED_GROUPS_MIN_TOKENS = 1024
 PULL_LAZY_CLAIMS_MIN_TOKENS = 512
 # The window model of a fused shared expert's entry head (``shared_head_token_tiles``
 # "window"), measured on B300 at EP8 (DeepSeek-V4.1-Flash, H=5120, one shared expert,
@@ -339,21 +338,23 @@ def nvlink_one_sided_tiling(
     FC1. Above it groups of whole experts spread the FC2 tiles, and with them the
     combine traffic, over the kernel instead of bunching every push into its last
     quarter; the kernel sizes them in rounds of its clusters (the hint left None,
-    ``_resolve_schedule_hint``). From ``PIPELINED_GROUPS_MIN_TOKENS`` tokens per
-    rank, where the combine needs most of the NVLink bandwidth, the groups are
-    pipelined: a group's FC2 tiles are claimed among the next group's FC1 tiles,
-    so the pushes leave at the rate of the whole engine rather than during a
-    group's FC2 third, and an FC2 tile's FC1 tiles have had a whole group's time
-    to finish. Below it the combine's bursts cost little, and the grouped order
-    keeps each group's FC2 tiles next to their FC1 tiles. Under the pull dispatch
-    the pipelined groups are half the size: a target rank's incoming link carries
+    ``_resolve_schedule_hint``). The groups are pipelined: a group's FC2 tiles
+    are claimed among the next group's FC1 tiles, so the pushes leave at the
+    rate of the whole engine rather than during a group's FC2 third, an FC2
+    tile's FC1 tiles have had a whole group's time to finish, and no cluster
+    waits for a group's FC1 tiles to drain before it can take FC2 work. That
+    matters most where a rank's experts are uneven: hot experts come first in
+    the processing order, and their FC2 tiles would otherwise queue behind their
+    own FC1 tiles. Under the pull dispatch the pipelined groups are half the
+    size: a target rank's incoming link carries
     its fetches and its peers' pushes together, close to the engine's own time,
     and the pushes of the last group's FC2 tiles, which no FC1 tile is left to
     space out, leave faster than the link drains them. Halving the group halves
-    that last burst and starts the pushes a group earlier. There the FC2 epilogue
-    also pushes with warp-wide stores
-    (``combine_warp_stores``): bulk copies into peers' slots drain at the link's
-    pace through the TMA unit that also issues the mainloop's loads. From
+    that last burst and starts the pushes a group earlier. From
+    ``COMBINE_WARP_STORES_MIN_TOKENS`` the FC2 epilogue there also pushes with
+    warp-wide stores (``combine_warp_stores``): bulk copies into peers' slots
+    drain at the link's pace through the TMA unit that also issues the
+    mainloop's loads. From
     ``PULL_LAZY_CLAIMS_MIN_TOKENS`` the pull dispatch claims work lazily: a
     cluster takes its next tile only once the current one has passed its readiness
     gate, so FC2 tiles are not claimed long before their FC1 tiles finish and the
@@ -375,13 +376,12 @@ def nvlink_one_sided_tiling(
         max_tokens_per_rank, world_size, num_topk, hidden
     )
     single_group = max_tokens_per_rank <= SINGLE_GROUP_MAX_TOKENS
-    pipelined = max_tokens_per_rank >= PIPELINED_GROUPS_MIN_TOKENS
     return dict(
         mma_tiler_mnk=(256, tile_n, 128),
         cluster_shape_mn=(2, 1),
         fc2_tma_stages=None if tile_n == 64 else 1,
         schedule_policy=("grouped", 4096 if single_group else None),
-        pipelined_groups=pipelined,
+        pipelined_groups=not single_group,
         lazy_claims=(
             True
             if dispatch == "pull" and max_tokens_per_rank >= PULL_LAZY_CLAIMS_MIN_TOKENS

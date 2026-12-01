@@ -335,7 +335,6 @@ def test_sync_protocol(dist_not_initialized, capacity, world):
         LAZY_CLAIMS_MAX_TOKENS,
     )
     from flashinfer.moe_ep.kernels.flashinfer.mxfp8_mxfp4_nvlink_one_sided.frontend.genphase import (
-        PIPELINED_GROUPS_MIN_TOKENS,
         PULL_LAZY_CLAIMS_MIN_TOKENS,
         SINGLE_GROUP_MAX_TOKENS,
     )
@@ -357,12 +356,12 @@ def test_sync_protocol(dist_not_initialized, capacity, world):
     for name in ("mma_tiler_mnk", "cluster_shape_mn", "fc2_tma_stages"):
         assert getattr(sentinel, name) == getattr(fence, name)
     # Up to SINGLE_GROUP_MAX_TOKENS one schedule group holds every FC1 tile;
-    # above it the kernel sizes the groups in rounds of its clusters (no hint).
-    # Lazy claims: the pull dispatch's from PULL_LAZY_CLAIMS_MIN_TOKENS, the
-    # Sentinel dispatch's at the smallest capacities.
+    # above it the kernel sizes the groups in rounds of its clusters (no hint)
+    # and pipelines them. Lazy claims: the pull dispatch's from
+    # PULL_LAZY_CLAIMS_MIN_TOKENS, the Sentinel dispatch's at the smallest
+    # capacities.
     single = capacity <= SINGLE_GROUP_MAX_TOKENS
-    pipelined = capacity >= PIPELINED_GROUPS_MIN_TOKENS
-    assert sentinel.pipelined_groups == fence.pipelined_groups == pipelined
+    assert sentinel.pipelined_groups == fence.pipelined_groups == (not single)
     assert sentinel.schedule_policy == fence.schedule_policy
     assert sentinel.schedule_policy == ("grouped", 4096 if single else None)
     assert fence.resolved_lazy_claims == (capacity >= PULL_LAZY_CLAIMS_MIN_TOKENS)

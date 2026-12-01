@@ -32,8 +32,8 @@ runs the Sentinel (data-as-flag) dispatch and combine, capacity 16 the same with
 lazy work claims, capacity 256 the Sentinel protocols at every EP size, and,
 under ``sync_protocol="fence"``, the pull dispatch with the counter (Fence)
 combine; capacity 288 under the Fence protocols runs the pull dispatch at every
-EP size on N64 token tiles, whose FC1 tiles wait for their whole expert;
-capacity 1024 runs the pull dispatch with
+EP size on N64 token tiles in pipelined schedule groups, whose FC1 tiles wait
+for their whole expert; capacity 1024 runs the pull dispatch with
 pipelined schedule groups of 128 FC1 tiles (at EP4 on the N128 token tile, at
 EP8 on the N240 one), a case pinned to the N240 token tile covers the widest
 tile at 256 tokens per rank, two cases force the Sentinel protocols
@@ -882,14 +882,14 @@ LAZY_PATH = _same("sentinel/sentinel N64 grouped4096 lazy")
 PULL_256_PATH = _same("pull/counter N64 grouped4096 walkers expertgate")
 # 256 tokens per rank: the Sentinel protocols at every EP size.
 CAPACITY_256_PATH = SENTINEL_PATH
-PULL_N64_PATH = _same("pull/counter N64 grouped walkers expertgate")
+PULL_N64_PATH = _same("pull/counter N64 grouped+pipelined walkers expertgate")
 N240_PATH = _same("sentinel/sentinel N240|N128 grouped4096")
-# The Sentinel protocols forced above 256 tokens per rank: groups of 256 FC1
-# tiles, pipelined from 1024 tokens per rank, without lazy claims.
+# The Sentinel protocols forced above 256 tokens per rank: pipelined groups of
+# 256 FC1 tiles, without lazy claims.
 SENTINEL_512_PATH = (
-    "sentinel/sentinel N64 grouped",
-    "sentinel/sentinel N64 grouped",
-    "sentinel/sentinel N128 grouped",
+    "sentinel/sentinel N64 grouped+pipelined",
+    "sentinel/sentinel N64 grouped+pipelined",
+    "sentinel/sentinel N128 grouped+pipelined",
 )
 # 1024 tokens per rank: the pull dispatch with pipelined groups of 128 FC1 tiles
 # and lazy claims, on a token tile that grows with the EP size (N240 and
