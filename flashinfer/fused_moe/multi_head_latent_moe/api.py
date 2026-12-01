@@ -1,0 +1,203 @@
+# Copyright (c) 2026 by FlashInfer team.
+# SPDX-License-Identifier: Apache-2.0
+"""Public entry points of the multi-head latent MoE."""
+
+import importlib
+import math
+from dataclasses import dataclass
+from typing import Tuple
+
+import torch
+
+from ...api_logging import flashinfer_api
+from . import _combine_cute, _route_cute
+
+BACKENDS = ("auto", "sm120")
+# compute capability major -> CuTe DSL backend; the SM90 and SM100 backends land in follow-up PRs
+_ARCH_BACKENDS = {12: "sm120"}
+_PENDING_ARCHS = {9: "SM90", 10: "SM100"}
+
+
+@dataclass(frozen=True)
+class MultiHeadLatentMoEWeights:
+    """Kernel-layout weights from :func:`prepare_weights`; ``experts`` holds the chosen backend's own expert layout."""
+
+    backend: str
+    router3: torch.Tensor
+    experts: Tuple[torch.Tensor, ...]
+    inter: int
+
+
+def _load(backend: str):
+    """The CuTe DSL backend modules (``_sm120``) are imported only when used."""
+    return importlib.import_module(f"._{backend}", __package__)
+
+
+def _supports(backend: str, dim: int, inter: int, experts: int, device) -> bool:
+    try:
+        return getattr(_load(backend), f"supports_{backend}")(
+            dim, inter, experts, device
+        )
+    except ImportError:  # no nvidia-cutlass-dsl
+        return False
+
+
+def _device_backend(device) -> str:
+    """The CuTe DSL backend of ``device``'s architecture; raises for any other GPU."""
+    device = torch.device(device)
+    if device.type != "cuda":
+        raise ValueError(f"multi_head_latent_moe needs a CUDA device, got {device}")
+    major, minor = torch.cuda.get_device_capability(device)
+    arch = _ARCH_BACKENDS.get(major)
+    if arch is None:
+        hint = (
+            " (SM90/SM100 backends land in follow-up PRs)"
+            if major in _PENDING_ARCHS
+            else ""
+        )
+        raise NotImplementedError(
+            f"multi_head_latent_moe supports SM120 / SM121 GPUs only, got compute capability {major}.{minor}{hint}"
+        )
+    return arch
+
+
+def _resolve_backend(backend: str, dim: int, inter: int, experts: int, device) -> str:
+    if backend not in BACKENDS:
+        raise ValueError(f"backend must be one of {BACKENDS}, got {backend!r}")
+    arch = _device_backend(device)
+    if not _supports(arch, dim, inter, experts, device):
+        raise ValueError(
+            f"backend {arch!r} does not support D={dim}, I={inter}, E={experts} on {device}"
+        )
+    return arch
+
+
+def prepare_weights(
+    w_gate: torch.Tensor,
+    w_up: torch.Tensor,
+    w_down: torch.Tensor,
+    router_weight: torch.Tensor,
+    backend: str = "auto",
+) -> MultiHeadLatentMoEWeights:
+    """Checkpoint layout -> kernel layout, once at load time.
+
+    ``w_gate`` / ``w_up`` [H*E, D, I] and ``w_down`` [H*E, I, D] bf16 (``y = x @ W``), ``router_weight`` fp32 [H, E, D].
+    ``backend``: ``"auto"`` (the CuTe DSL backend of this GPU) or ``"sm120"``. An unsupported GPU raises
+    ``NotImplementedError``; an unsupported shape (SM120: D = 256) raises ``ValueError``.
+    """
+    _, experts, dim = router_weight.shape
+    inter = w_gate.shape[-1]
+    backend = _resolve_backend(backend, dim, inter, experts, w_gate.device)
+    prepared = getattr(_load(backend), f"prepare_{backend}_weights")(
+        w_gate, w_up, w_down
+    )
+    expert_weights = prepared if isinstance(prepared, tuple) else (prepared,)
+    return MultiHeadLatentMoEWeights(
+        backend, _route_cute.split_router_weight(router_weight), expert_weights, inter
+    )
+
+
+@flashinfer_api
+def multi_head_latent_moe(
+    x: torch.Tensor,
+    weights: MultiHeadLatentMoEWeights,
+    expert_bias: torch.Tensor,
+    *,
+    top_k: int,
+    route_scale: float = 1.0,
+    norm_eps: float = 1e-12,
+    swiglu_alpha: float = 1.702,
+    swiglu_limit: float = 7.0,
+    return_routing: bool = False,
+):
+    """Routed experts of a multi-head latent MoE layer (MAGI-2; one head is a plain latent MoE).
+
+    ``x`` [T, H, D] bf16; ``weights`` from :func:`prepare_weights`; ``expert_bias`` fp32 [H, E] (steers the selection only).
+    Per head: fp32 sigmoid router, top-k (ties to the lower expert index), weights
+    ``score / max(sum(score), norm_eps) * route_scale``, clamped SwiGLU experts
+    ``min(g, limit) * sigmoid(alpha * min(g, limit)) * (clamp(u, -limit, limit) + 1)``, fixed-order fp32 weighted sum, one
+    bf16 rounding. Unweighted expert outputs (slot rows) are stored in bf16, the precision class of other BF16 MoE kernels;
+    the SwiGLU sigmoid uses ``tanh.approx``. The output is bitwise deterministic and batch invariant.
+    Returns ``out`` [T, H, D] bf16 (and ``idx`` int32, ``probs`` fp32 [T, H, K] if ``return_routing``).
+    """
+    if x.dim() != 3 or x.dtype != torch.bfloat16 or not x.is_cuda:
+        raise ValueError("x must be a bf16 CUDA tensor [T, H, D]")
+    tokens, heads, dim = x.shape
+    if dim < 64 or dim & (dim - 1):
+        raise ValueError(f"head dim D={dim} must be a power of two >= 64")
+    router3 = weights.router3
+    if (
+        router3.dtype != torch.bfloat16
+        or router3.dim() != 4
+        or router3.shape[0] != 3
+        or router3.shape[1] != heads
+        or router3.shape[3] != dim
+    ):
+        raise ValueError(
+            f"router3 must be bf16 [3, H={heads}, E, D={dim}] from prepare_weights, got {tuple(router3.shape)}"
+        )
+    experts = router3.shape[2]
+    groups, inter = heads * experts, weights.inter
+    if expert_bias.dtype != torch.float32 or tuple(expert_bias.shape) != (
+        heads,
+        experts,
+    ):
+        raise ValueError(
+            f"expert_bias must be fp32 [H={heads}, E={experts}], got {expert_bias.dtype} {tuple(expert_bias.shape)}"
+        )
+    if not 1 <= top_k <= experts:
+        raise ValueError(f"top_k={top_k} must be in [1, E={experts}]")
+    if not swiglu_limit > 0:  # also NaN; +inf is allowed and disables the clamp
+        raise ValueError(
+            f"swiglu_limit must be > 0 (inf disables the clamp), got {swiglu_limit}"
+        )
+    if not math.isfinite(swiglu_alpha):
+        raise ValueError(f"swiglu_alpha must be finite, got {swiglu_alpha}")
+    if not math.isfinite(route_scale):
+        raise ValueError(f"route_scale must be finite, got {route_scale}")
+    if not (math.isfinite(norm_eps) and norm_eps > 0):
+        raise ValueError(f"norm_eps must be finite and > 0, got {norm_eps}")
+    if weights.backend not in _ARCH_BACKENDS.values():
+        raise ValueError(
+            f"weights.backend must be one of {tuple(_ARCH_BACKENDS.values())}, got {weights.backend!r}"
+        )
+    arch = _device_backend(x.device)
+    if weights.backend != arch:
+        raise ValueError(
+            f"weights were prepared for backend {weights.backend!r}, but {x.device} runs {arch!r}"
+        )
+    shapes = ((groups, inter // 16, 12288),)  # see _sm120.prepare_sm120_weights
+    got = tuple(tuple(w.shape) for w in weights.experts)
+    if got != shapes or any(w.dtype != torch.bfloat16 for w in weights.experts):
+        raise ValueError(
+            f"expert weights must be bf16 {shapes} for backend {weights.backend!r}, got {got}"
+        )
+    for name, t in (
+        ("router3", router3),
+        ("expert_bias", expert_bias),
+        *(("experts", w) for w in weights.experts),
+    ):
+        if t.device != x.device or not t.is_contiguous():
+            raise ValueError(f"{name} must be a contiguous tensor on {x.device}")
+    sm120 = _load("sm120")
+    idx, probs, pos, blk_e, m_max, nvb, src = _route_cute.route_plan(
+        x, router3, expert_bias, top_k, route_scale, sm120.BLOCK_M, norm_eps
+    )
+    x_rows = x.reshape(tokens * heads, dim).contiguous()
+    y = sm120.run_experts_sm120(
+        x_rows,
+        src,
+        blk_e,
+        nvb,
+        weights.experts[0],
+        m_max,
+        swiglu_alpha,
+        swiglu_limit,
+        slot_dtype=torch.bfloat16,
+    )
+    out = torch.empty((tokens * heads, dim), dtype=torch.bfloat16, device=x.device)
+    _combine_cute.combine(y, pos, probs, out)
+    out = out.view(tokens, heads, dim)
+    if return_routing:
+        return out, idx.view(tokens, heads, top_k), probs.view(tokens, heads, top_k)
+    return out
