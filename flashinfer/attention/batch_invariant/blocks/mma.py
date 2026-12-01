@@ -17,7 +17,7 @@ every chunk start.
 
 Before the PV of a tile that reaches past the request's live length, or that starts before the first key any row of the
 unit sees (the window's start: the unit's first tile under a sliding window), the V rows outside the unit's key range are
-zeroed in smem (through the SW128 swizzle: 16-byte granule ``^= row % 8``), so the fold's identity step holds
+zeroed in smem (whole 128-byte rows: the SW128 swizzle stays inside a row), so the fold's identity step holds
 whatever the pool holds there (a masked key's weight is ``+0``, and ``+0 * NaN`` would be NaN).
 """
 
@@ -82,6 +82,24 @@ def first_key(st, kv_len: Int32, q_len: Int32, q_tok0: Int32, window_left: Int32
 
 
 @cute.jit
+def zero_v_rows(
+    st, sKV_flat: cute.Tensor, zeros8: cute.Tensor, row0: Int32, n_rows: Int32
+):
+    """+0 the rows ``[row0, row0 + n_rows)`` of a V slot, ``row0`` given as the element offset of the first row in the slot's first
+    half. The SW128 swizzle permutes the 16-byte granules inside a 128-byte row, so whole rows are a contiguous range in each
+    half: lane ``l`` stores the granules ``l, l + 32, ...`` of the range (one warp pass = four rows)."""
+    for gran in range(cute.arch.lane_idx(), n_rows * 8, 32):
+        for half in cutlass.range_constexpr(st.halves):
+            cute.autovec_copy(
+                zeros8,
+                cute.make_tensor(
+                    sKV_flat.iterator + row0 + gran * 8 + half * (st.slot_keys * HALF),
+                    cute.make_layout((8,)),
+                ),
+            )
+
+
+@cute.jit
 def zero_v_outside(
     st,
     sKV_flat: cute.Tensor,
@@ -95,40 +113,25 @@ def zero_v_outside(
     ``[0, key_lo - key0)`` precede the first key any row of the unit sees (``first_key``: only the unit's first tile under a sliding
     window holds them), rows ``[kv_len - key0, slot_keys)`` are past the live length. Every row's weight there is ``+0``; a NaN or inf
     left in the pool (a page the caller freed before the window) would make it ``+0 * NaN = NaN``. One warp-uniform branch per slot,
-    as before: a tile with no row outside the range stores nothing."""
+    as before: a slot with every row inside the range (an interior tile) takes that one test and stores nothing."""
     SK = st.slot_keys
-    lane = cute.arch.lane_idx()
-    lead = key_lo - key0  # rows [0, lead) are before the window
-    if lead < 0:
-        lead = Int32(0)
-    if lead > SK:
-        lead = Int32(SK)
-    first = (
-        kv_len - key0
-    )  # rows [first, SK) are past the live length (first >= lead: key_lo < kv_len)
-    if first < lead:
-        first = lead
-    if first > SK:
-        first = Int32(SK)
-    n_rows = lead + SK - first
-    if n_rows > 0:
+    # a row outside the range: at least one row to zero
+    if (key0 < key_lo) | (key0 + SK > kv_len):
+        lead = key_lo - key0  # rows [0, lead) are before the window
+        if lead < 0:
+            lead = Int32(0)
+        if lead > SK:
+            lead = Int32(SK)
+        first = (
+            kv_len - key0
+        )  # rows [first, SK) are past the live length (first >= lead: key_lo < kv_len)
+        if first < lead:
+            first = lead
+        if first > SK:
+            first = Int32(SK)
         base = slot * st.kv_slot_elems
-        n_gran = n_rows * 8
-        for idx in range((n_gran + 31) // 32):
-            e = lane + idx * 32
-            if e < n_gran:
-                r = e // 8
-                if r >= lead:
-                    r = r + first - lead  # the tail rows follow the leading ones
-                gran = e % 8
-                for half in cutlass.range_constexpr(st.halves):
-                    phys = base + half * (SK * HALF) + r * HALF + ((gran ^ (r % 8)) * 8)
-                    cute.autovec_copy(
-                        zeros8,
-                        cute.make_tensor(
-                            sKV_flat.iterator + phys, cute.make_layout((8,))
-                        ),
-                    )
+        zero_v_rows(st, sKV_flat, zeros8, base, lead)
+        zero_v_rows(st, sKV_flat, zeros8, base + first * HALF, SK - first)
         cute.arch.fence_proxy("async.shared", space="cta")
     cute.arch.sync_warp()
 
