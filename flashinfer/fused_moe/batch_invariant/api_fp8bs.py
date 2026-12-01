@@ -563,7 +563,8 @@ def scale_mn_view(
     """The block scales of ``rows`` rows in the DeepSeek layout ``[KB, rows]`` (one fp32 scale per 1x``block`` block of each
     row: the layout ``TrtllmFp8BlockConfig.prepare_activations`` hands around and the grouped GEMM's row-scale ring reads),
     taken as given, as the kernel's ``(rows, KB)`` view with the tensor's own strides; another shape -- a ``[rows, KB]``
-    tensor among them, never transposed into the layout -- or another dtype is refused naming the layout. The empty pack
+    tensor among them, never transposed into the layout -- or another dtype is refused naming the layout. A square tensor
+    (``rows = KB``) has both layouts' shape and is read as this one: the shape cannot tell them apart. The empty pack
     (``rows = 0``) takes any empty tensor."""
     if not isinstance(s, torch.Tensor) or s.dtype != torch.float32:
         raise unsupported(

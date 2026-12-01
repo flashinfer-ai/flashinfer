@@ -3584,9 +3584,10 @@ def test_routing_ids_are_read_at_four_byte_alignment():
 def test_scale_layout_is_taken_as_given_and_the_empty_pack_runs():
     """The pack's scales are the DeepSeek layout ``[H / 128, T]``, taken as given: the token-major ``[T, H / 128]`` tensor,
     rows of another count, a 3-D tensor, another dtype and a flat tensor are refused by the layer and the op with the mode's
-    error naming the layout, before any kernel; a strided tensor of the layout is copied once (a placement: the bits). The
-    empty pack (``T = 0``) of any empty scale shape, and the empty raw-bf16 pack, give the empty ``[0, H]`` output through
-    the layer (from logits and pre-routed) and the op."""
+    error naming the layout, before any kernel; a strided tensor of the layout is copied once (a placement: the bits). A
+    square tensor (``T = H / 128``) has both layouts' shape and is read as the DeepSeek layout, never refused. The empty
+    pack (``T = 0``) of any empty scale shape, and the empty raw-bf16 pack, give the empty ``[0, H]`` output through the
+    layer (from logits and pre-routed) and the op."""
     from flashinfer.fused_moe.batch_invariant.api_fp8bs import (
         MoEWeightsE4M3BS,
         fused_moe_fp8bs,
@@ -3619,6 +3620,19 @@ def test_scale_layout_is_taken_as_given_and_the_empty_pack_runs():
     assert torch.equal(bits(layer(_routed_pack(xq, strided, ids, wts), W_pack)), ref)
     assert torch.equal(bits(fused_moe_fp8bs(xq, strided, ids, wts, W)), ref)
     assert torch.equal(bits(layer(_routed_pack(xq, sx, ids, wts), W_pack)), ref)
+    # T = KB: the layout's shape and the token-major one coincide; the tensor is the DeepSeek layout's
+    xs, sxs = _xq(x[:KB].contiguous())
+    ids_s, wts_s = ids[:KB].contiguous(), wts[:KB].contiguous()
+    assert tuple(sxs.shape) == (KB, KB)
+    square = bits(fused_moe_fp8bs(xs, sxs, ids_s, wts_s, W))
+    assert torch.equal(square, ref[:KB])
+    assert torch.equal(bits(layer(_routed_pack(xs, sxs, ids_s, wts_s), W_pack)), square)
+    token_major = sxs.t().contiguous()
+    for got in (
+        fused_moe_fp8bs(xs, token_major, ids_s, wts_s, W),
+        layer(_routed_pack(xs, token_major, ids_s, wts_s), W_pack),
+    ):  # accepted and read as [KB, T]: other scales, other bits
+        assert got.shape == (KB, H) and not torch.equal(bits(got), square)
     x0 = torch.empty(0, H, dtype=torch.float8_e4m3fn, device="cuda")
     for s0 in (
         torch.empty(KB, 0, device="cuda"),
