@@ -251,12 +251,17 @@ def resolve_decode_config(
             "or BF16 Q with FP8 E4M3 K/V and BF16 output, "
             "and a causal non-windowed mask"
         )
-    if use_fp8_transform_kv and (packed_query or group_size * heads_q_per_kv > 64):
+    if use_fp8_transform_kv and (
+        packed_query
+        or group_size * heads_q_per_kv > sparse_selection.MAX_FP8_TRANSFORM_TILE_SIZE_Q
+    ):
         # Packed queries and the Q128 tile have no qualified E4M3 band
         # transform: the fixed-Q Q64 tile is the one measured and tested.
+        # ``suggest_group_size`` applies the same bounds to its suggestion.
         raise ValueError(
             "PrimTS QToken-KvBlock-Sparse-Attention supports FP8 E4M3 K/V with "
-            "BF16 Q only for fixed queries with at most 64 Q rows per KV head "
+            "BF16 Q only for fixed queries with at most "
+            f"{sparse_selection.MAX_FP8_TRANSFORM_TILE_SIZE_Q} Q rows per KV head "
             f"(one Q64 KeepsMmaAb tile); got {'packed' if packed_query else 'fixed'} "
             f"queries and {group_size * heads_q_per_kv} Q rows per KV head"
         )
@@ -404,6 +409,7 @@ def suggest_group_size(
     seq_len_kv: Optional[int],
     packed_query: bool,
     nvfp4_interleaved_kv: bool = False,
+    kv_dtype: Optional[torch.dtype] = None,
 ) -> int:
     """Implementation of ``suggest_q_token_kv_block_sparse_group_size``."""
 
@@ -430,6 +436,27 @@ def suggest_group_size(
         raise TypeError("packed_query must be a bool")
     if not isinstance(nvfp4_interleaved_kv, bool):
         raise TypeError("nvfp4_interleaved_kv must be a bool")
+    use_fp8_transform_kv = kv_dtype == torch.float8_e4m3fn and q_dtype == torch.bfloat16
+    if kv_dtype is not None and (
+        nvfp4_kv or not (kv_dtype == q_dtype or use_fp8_transform_kv)
+    ):
+        raise ValueError(
+            "kv_dtype must be None, q_dtype, or float8_e4m3fn with bfloat16 "
+            "q_dtype; NVFP4 K/V is selected by nvfp4_kv=True with kv_dtype=None"
+        )
+    max_tile_size_q = sparse_selection.MAX_TILE_SIZE_Q
+    if use_fp8_transform_kv:
+        # The bounds ``resolve_decode_config`` enforces for this cache: a
+        # suggestion outside them would be refused by planning.
+        max_tile_size_q = sparse_selection.MAX_FP8_TRANSFORM_TILE_SIZE_Q
+        if head_dim != 256 or packed_query or heads_q_per_kv > max_tile_size_q:
+            raise ValueError(
+                "PrimTS QToken-KvBlock-Sparse-Attention supports FP8 E4M3 K/V with "
+                "BF16 Q only with head_dim=256, fixed queries and at most "
+                f"{max_tile_size_q} Q heads per KV head; got head_dim={head_dim}, "
+                f"{'packed' if packed_query else 'fixed'} queries and "
+                f"{heads_q_per_kv} Q heads per KV head"
+            )
     kv_tokens = (
         0 if seq_len_kv is None else validate_positive_int(seq_len_kv, "seq_len_kv")
     )
@@ -449,6 +476,7 @@ def suggest_group_size(
         kv_tokens=kv_tokens,
         packed_query=packed_query,
         nvfp4_interleaved_kv=nvfp4_interleaved_kv,
+        max_tile_size_q=max_tile_size_q,
     )
 
 

@@ -291,6 +291,129 @@ def test_q_token_kv_block_sparse_recommendation_rejects_invalid_recipe(kwargs):
 
 
 @pytest.mark.parametrize(
+    ("batch", "seq_len_q", "num_qo_heads", "num_kv_heads"),
+    (
+        # 152 requests of 8 tokens, 16 Q heads per KV head, 152 SMs: the BF16
+        # coverage rule returns G8, 128 Q rows per KV head.
+        (152, 8, 16, 1),
+        (1, 8, 64, 1),
+        (64, 8, 12, 1),
+        (16, 3, 96, 2),
+        (2, 8, 8, 1),
+    ),
+)
+def test_q_token_sparse_recommendation_for_fp8_kv_is_accepted_by_planning(
+    monkeypatch, batch: int, seq_len_q: int, num_qo_heads: int, num_kv_heads: int
+) -> None:
+    """The group suggested for BF16 Q over E4M3 K/V is one planning accepts."""
+    _mock_decode_hardware(monkeypatch)
+    heads_q_per_kv = num_qo_heads // num_kv_heads
+
+    group = suggest_prims_ts_q_token_kv_block_sparse_group_size(
+        batch,
+        seq_len_q,
+        2048,
+        num_qo_heads,
+        num_kv_heads,
+        152,
+        kv_dtype=torch.float8_e4m3fn,
+    )
+
+    assert 1 <= group <= min(8, seq_len_q)
+    assert group * heads_q_per_kv <= 64
+    spec = _resolve_q_token_kv_block_sparse_policy_for_test(
+        monkeypatch,
+        batch_size=batch,
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        group_size=group,
+        max_kv_len=2048,
+        kv_dtype="float8_e4m3fn",
+    )
+    assert spec.config.use_keeps_mma_ab
+    assert spec.config.tile_size_q == 64
+
+
+def test_q_token_sparse_recommendation_for_fp8_kv_stays_within_64_q_rows(
+    monkeypatch,
+) -> None:
+    """Without ``kv_dtype`` the BF16 rule suggests a group E4M3 K/V refuses."""
+    _mock_decode_hardware(monkeypatch)
+    arguments = (152, 8, 2048, 16, 1, 152)
+
+    bf16_group = suggest_prims_ts_q_token_kv_block_sparse_group_size(*arguments)
+    fp8_kv_group = suggest_prims_ts_q_token_kv_block_sparse_group_size(
+        *arguments, kv_dtype=torch.float8_e4m3fn
+    )
+
+    assert bf16_group == 8
+    assert fp8_kv_group == 4
+    assert bf16_group == suggest_prims_ts_q_token_kv_block_sparse_group_size(
+        *arguments, kv_dtype=torch.bfloat16
+    )
+    with pytest.raises(ValueError, match="at most 64 Q rows per KV head"):
+        _resolve_q_token_kv_block_sparse_policy_for_test(
+            monkeypatch,
+            batch_size=152,
+            num_qo_heads=16,
+            group_size=bf16_group,
+            max_kv_len=2048,
+            kv_dtype="float8_e4m3fn",
+        )
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    (
+        pytest.param(
+            {"kv_dtype": torch.float8_e4m3fn, "head_dim": 128},
+            "only with head_dim=256, fixed queries",
+            id="fp8-kv-d128",
+        ),
+        pytest.param(
+            {"kv_dtype": torch.float8_e4m3fn, "packed_query": True},
+            "got head_dim=256, packed queries",
+            id="fp8-kv-packed",
+        ),
+        pytest.param(
+            {"kv_dtype": torch.float8_e4m3fn, "num_qo_heads": 96},
+            "96 Q heads per KV head",
+            id="fp8-kv-96-heads",
+        ),
+        pytest.param(
+            {"kv_dtype": torch.float8_e4m3fn, "q_dtype": torch.float16},
+            "kv_dtype must be None, q_dtype, or float8_e4m3fn with bfloat16",
+            id="fp16-q-fp8-kv",
+        ),
+        pytest.param(
+            {"kv_dtype": torch.bfloat16, "q_dtype": torch.float8_e4m3fn},
+            "kv_dtype must be None, q_dtype, or float8_e4m3fn with bfloat16",
+            id="fp8-q-bf16-kv",
+        ),
+        pytest.param(
+            {"kv_dtype": torch.float8_e4m3fn, "nvfp4_kv": True},
+            "NVFP4 K/V is selected by nvfp4_kv=True with kv_dtype=None",
+            id="fp8-kv-with-nvfp4",
+        ),
+        pytest.param(
+            {"kv_dtype": "float8_e4m3fn"},
+            "kv_dtype must be None, q_dtype, or float8_e4m3fn with bfloat16",
+            id="kv-dtype-string",
+        ),
+    ),
+)
+def test_q_token_sparse_recommendation_rejects_unplannable_kv_dtype(
+    kwargs: dict[str, object], message: str
+) -> None:
+    arguments: dict[str, object] = {"num_qo_heads": 12, **kwargs}
+    num_qo_heads = arguments.pop("num_qo_heads")
+    with pytest.raises(ValueError, match=message):
+        suggest_prims_ts_q_token_kv_block_sparse_group_size(
+            8, 4, 2048, num_qo_heads, 1, 152, **arguments
+        )
+
+
+@pytest.mark.parametrize(
     ("query_starts", "num_query_tokens", "group_size", "expected"),
     [
         ([0, 4, 7], 7, 4, [0, 4, 7]),
