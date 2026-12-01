@@ -775,9 +775,20 @@ class MegaMoEHopperFp8Frontend:
         mega = self._ensure_mega_compiled(inputs)
         if mega.launch_key == key:
             return None
+        self._cache_launch(mega, launch_inputs, key)
+
+    def _cache_launch(
+        self,
+        mega: _CompiledMega,
+        launch_inputs: MegaMoEHopperFp8Inputs,
+        key: tuple,
+    ) -> None:
+        # The executor args are built from launch_kwargs, so they go stale
+        # together: drop them whenever the kwargs are rebuilt.
         mega.launch_kwargs = self._build_mega_runtime_kwargs(launch_inputs, mega)
         mega.launch_key = key
         mega.launch_output = launch_inputs.output_activation
+        mega.launch_exe = None
 
     def validate_launch(
         self,
@@ -831,10 +842,7 @@ class MegaMoEHopperFp8Frontend:
             if launch_inputs is None:
                 return None
             mega = self._ensure_mega_compiled(inputs)
-            mega.launch_kwargs = self._build_mega_runtime_kwargs(launch_inputs, mega)
-            mega.launch_key = key
-            mega.launch_output = launch_inputs.output_activation
-            mega.launch_exe = None
+            self._cache_launch(mega, launch_inputs, key)
         if reset_counters:
             reset_compiled_mega_workspaces(mega)
         if self.config.in_kernel_fc2_reduce:
