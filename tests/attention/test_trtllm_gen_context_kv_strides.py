@@ -3,10 +3,19 @@
 import pytest
 import torch
 
-from flashinfer.prefill import (
-    trtllm_batch_context_with_kv_cache,
-    trtllm_context_supports_independent_kv_strides,
+from flashinfer.prefill import trtllm_batch_context_with_kv_cache
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="requires SM100 or SM103",
 )
+
+
+def test_context_advertises_independent_cache_strides():
+    from flashinfer.prefill import trtllm_context_supports_independent_kv_strides
+
+    assert trtllm_context_supports_independent_kv_strides()
 
 
 @pytest.mark.parametrize(
@@ -14,12 +23,6 @@ from flashinfer.prefill import (
 )
 @pytest.mark.parametrize("shared", [False, True])
 def test_context_independent_kv_strides(dim, hkv, hq, shared):
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
-        (10, 0),
-        (10, 3),
-    ):
-        pytest.skip("requires SM100 or SM103")
-    assert trtllm_context_supports_independent_kv_strides()
     p, pages, qlen, b = 64, 8, 8, 2
     dev, fp8 = "cuda", torch.float8_e4m3fn
     rng = torch.Generator(device=dev).manual_seed(1234)
