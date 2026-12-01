@@ -1435,6 +1435,10 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
                     )
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
+            # The MMA warp releases P with an async tcgen05.commit multicast to both CTAs of the pair. Wait
+            # for the last release of this group's own P stage (the two groups alternate stages, so a
+            # full producer_tail would also wait on the other group's stage) before the warps exit.
+            p_mma_pipeline.producer_acquire(p_mma_producer_state)
 
         # ///////////////////////////////////////////////////////////////////////////////
         #  Compute warp - second group (g1, warps 12-15, odd k-tiles).
@@ -1569,6 +1573,10 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
                     )
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
+            # The MMA warp releases P with an async tcgen05.commit multicast to both CTAs of the pair. Wait
+            # for the last release of this group's own P stage (the two groups alternate stages, so a
+            # full producer_tail would also wait on the other group's stage) before the warps exit.
+            p_mma_pipeline.producer_acquire(p_mma_producer_state)
 
         # ///////////////////////////////////////////////////////////////////////////////
         #  Correction warp
