@@ -226,9 +226,10 @@ def test_a_graph_captured_first_follows_the_gates_of_each_replay(
         assert torch.equal(out, want_out) and torch.equal(state, want_state)
 
 
-def test_two_routed_calls_of_one_capture_share_its_buffers(route):
-    """Two routed calls captured into one graph (the second reads the first's output state): the capture takes one
-    set of ZX buffers on its stream, and each replay is bit for bit the eager pair."""
+def test_two_routed_calls_of_one_capture_take_buffers_of_the_graph(route):
+    """Two routed calls captured into one graph (the second reads the first's output state): each takes ZX buffers of
+    its own in the capture (the graph's memory: the capture keeps none and the graph retains no release word for
+    them), and each replay is bit for bit the eager pair."""
     if not ZX_SHAPES:
         pytest.skip("no ZX class on this arch")
     H, lengths, with_state = ZX_SHAPES[0]
@@ -239,13 +240,16 @@ def test_two_routed_calls_of_one_capture_share_its_buffers(route):
     args["g"] = slow["g"].clone()
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
+    kept = len(pkg._SPLIT_WS_IN_GRAPHS)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
         out1, state1 = bw._call(args, "cake")
         args2 = dict(args)
         args2["initial_state"] = state1
         out2, state2 = bw._call(args2, "cake")
-    assert len([k for k in pkg._ZX_BUFS_CAPTURED if k[2] == stream.cuda_stream]) == 1
+    assert (bw._device().index or 0, stream.cuda_stream) not in pkg._ZX_BUFS_EAGER
+    # the capture keeps no ZX buffer (at most a split workspace of a few KiB)
+    assert all(buf.numel() < (1 << 20) for buf, _word in pkg._SPLIT_WS_IN_GRAPHS[kept:])
     for inputs in (slow, fast, slow):
         args["g"].copy_(inputs["g"])
         graph.replay()
