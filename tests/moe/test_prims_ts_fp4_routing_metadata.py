@@ -249,6 +249,14 @@ def _run_tile_slot(monkeypatch, call, routing, tile_n, **metadata_kwargs):
     return out
 
 
+class _Profiled(BaseException):
+    """Not an Exception: choose_one skips a tactic whose profiling raises one."""
+
+
+def _no_profiling(*args, **kwargs):
+    raise _Profiled("the routing tile query must not profile")
+
+
 @pytest.mark.parametrize("num_tokens", [8, 512])
 @pytest.mark.parametrize("tuned", [False, True])
 def test_routing_tile_n_single_slot(experts, monkeypatch, num_tokens, tuned):
@@ -276,7 +284,10 @@ def test_routing_tile_n_single_slot(experts, monkeypatch, num_tokens, tuned):
     if tuned:
         default = tile_n()
         with autotune(True):
-            assert tile_n() == default  # Lookup only: the default tile.
+            with monkeypatch.context() as m:  # Lookup only: the query never profiles.
+                for name in ("_profile_single_kernel", "_profile_single_kernel_cupti"):
+                    m.setattr(AutoTuner, name, _no_profiling)
+                assert tile_n() == default
             _call(view, hidden_states, scale, routing, True, **tune)
     want = _call(view, hidden_states, scale, routing, True, **tune)[0]
     out = _run_tile_slot(

@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple, Union, cast
 
 import torch
 
@@ -181,7 +181,11 @@ def _routing_metadata_tactic(
     """Pick the tactic and the metadata slot it runs with."""
     inputs = moe_inputs.to_list()
     tile_n = _tactic_tile_n(runner, moe_inputs, tactic, kwargs)
-    slots = getattr(routing_metadata, "slots", None) or (routing_metadata,)
+    # A collection's slots, else the bare slot itself.
+    slots = cast(
+        "Sequence[TrtllmMoERoutingMetadataSlot]",
+        getattr(routing_metadata, "slots", None) or (routing_metadata,),
+    )
     slot_by_tile = {int(slot.tile_n): slot for slot in slots}
     if tile_n in slot_by_tile:
         return tactic, slot_by_tile[tile_n]
@@ -1251,16 +1255,18 @@ def prims_ts_fp4_block_scale_moe_routing_tile_n(
     tactic = -1
     tuner = AutoTuner.get()
     # Outside tuning mode choose_one is the call's own cache lookup; it never profiles.
-    if not tuner.is_tuning_mode:
-        _, tactic = tuner.choose_one(
-            "flashinfer::prims_ts_fp4_block_scale_moe_partitioned"
-            if shards
-            else "flashinfer::prims_ts_fp4_block_scale_moe",
-            [runner],
-            tuning_config,
-            moe_inputs.to_list(),
-            **kwargs,
-        )
+    # Held across both so another thread cannot enter autotune() in between (RLock).
+    with tuner._lock:
+        if not tuner.is_tuning_mode:
+            _, tactic = tuner.choose_one(
+                "flashinfer::prims_ts_fp4_block_scale_moe_partitioned"
+                if shards
+                else "flashinfer::prims_ts_fp4_block_scale_moe",
+                [runner],
+                tuning_config,
+                moe_inputs.to_list(),
+                **kwargs,
+            )
     if tactic == -1 and shards:
         try:  # forward() runs the first tactic the partition geometry allows.
             tactic = runner.get_valid_tactics(moe_inputs.to_list(), None)[0]
