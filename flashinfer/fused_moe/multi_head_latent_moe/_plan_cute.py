@@ -9,6 +9,7 @@ inside its group, from the router's atomics or :func:`plan_fast`'s rank kernel).
   ``ends[g] = sum_{g' <= g} nb[g']`` and ``nvb = sum nb``.
 - fill: ``pos[s] = offs[g] + ranks[s]``, ``src[pos[s]] = s // K``; ``blk_e[b]`` = first g with ``ends[g] > b`` (``groups`` for
   unused blocks), ``src = -1`` on every row of a block that is not one of its group's slots.
+- pair units (SM100 2-CTA kernels): see :func:`pair_units`.
 
 ``m_max = ceil((n + min(groups, n) * (bm - 1)) / bm) * bm`` with ``n = T*H*K`` is a host-known bound on the sorted rows. All
 indices are int32 (m_max <= 2^31 - 1024, see :func:`max_sorted_rows`); nothing here scales by D, so slot rows x D beyond 2^31
@@ -25,6 +26,8 @@ SCAN_THREADS = 1024
 FILL_THREADS = 256
 FILL_ITEMS = 4  # slots and sorted rows per thread: a fill CTA covers 1024 of each
 _FILL_SPAN = FILL_THREADS * FILL_ITEMS
+UNIT_THREADS = 1024
+UNIT_ITEMS = 4  # blocks per thread per chunk of the pair-units scan
 
 
 def _arch(device_index: int) -> str:
@@ -52,6 +55,15 @@ def _warp_scan_add(v: cutlass.Int32, lane: cutlass.Int32) -> cutlass.Int32:
 
 
 @cute.jit
+def _warp_scan_max(v: cutlass.Int32, lane: cutlass.Int32) -> cutlass.Int32:
+    for i in cutlass.range_constexpr(5):
+        u = cute.arch.shuffle_sync_up(v, 1 << i)
+        if lane >= (1 << i):
+            v = cutlass.max(v, u)
+    return v
+
+
+@cute.jit
 def _block_scan_add(
     v: cutlass.Int32, sWarp: cute.Tensor, tidx: cutlass.Int32, warps: cutlass.Constexpr
 ):
@@ -73,6 +85,28 @@ def _block_scan_add(
     if warp > 0:
         v = v + sWarp[warp - 1]
     return v, sWarp[warps - 1]
+
+
+@cute.jit
+def _block_scan_max(
+    v: cutlass.Int32, sWarp: cute.Tensor, tidx: cutlass.Int32, warps: cutlass.Constexpr
+):
+    lane, warp = tidx % 32, tidx // 32
+    v = _warp_scan_max(v, lane)
+    if lane == 31:
+        sWarp[warp] = v
+    cute.arch.sync_threads()
+    if warp == 0:
+        w = cutlass.Int32(-1)
+        if lane < warps:
+            w = sWarp[lane]
+        w = _warp_scan_max(w, lane)
+        if lane < warps:
+            sWarp[lane] = w
+    cute.arch.sync_threads()
+    if warp > 0:
+        v = cutlass.max(v, sWarp[warp - 1])
+    return v
 
 
 class _Scan:
@@ -260,6 +294,90 @@ class _Rank:
                 )
 
 
+class _PairUnits:
+    """One CTA scans ``blk_e[0 : nvb]`` in chunks of 4096 blocks (4 consecutive blocks per thread): run start of every block by
+    a max-scan of the run starts (carried across chunks), leaders = blocks at an even rank within their expert's run, written
+    in block order by a sum-scan of the leader flags."""
+
+    @cute.jit
+    def __call__(
+        self,
+        mBlk: cute.Tensor,
+        mNvb: cute.Tensor,
+        mUnits: cute.Tensor,
+        mN: cute.Tensor,
+        stream,
+    ):
+        self.kernel(mBlk, mNvb, mUnits, mN).launch(
+            grid=(1, 1, 1), block=(UNIT_THREADS, 1, 1), stream=stream
+        )
+
+    @cute.kernel
+    def kernel(
+        self, mBlk: cute.Tensor, mNvb: cute.Tensor, mUnits: cute.Tensor, mN: cute.Tensor
+    ):
+        IT, W = UNIT_ITEMS, UNIT_THREADS // 32
+        CH = UNIT_THREADS * IT
+        tidx, _, _ = cute.arch.thread_idx()
+        nvb = cutlass.min(mNvb[0], mBlk.shape[0])
+        sWarp = cutlass.utils.SmemAllocator().allocate_tensor(
+            cutlass.Int32, cute.make_layout(W + 1), 16
+        )
+        e = cute.make_rmem_tensor(cute.make_layout(IT + 1), cutlass.Int32)
+        n = cutlass.Int32(0)
+        run_start = cutlass.Int32(
+            0
+        )  # first block of the run that continues into the chunk
+        for c0 in cutlass.range(0, nvb, CH, unroll=1):
+            b0 = c0 + tidx * IT
+            # e[0] = blk_e[b0 - 1] (-1 before block 0), e[1 + i] = blk_e[b0 + i]
+            e[0] = -1
+            if b0 > 0 and b0 - 1 < nvb:
+                e[0] = mBlk[b0 - 1]
+            last = cutlass.Int32(-1)  # last run start among this thread's blocks
+            for i in cutlass.range_constexpr(IT):
+                e[1 + i] = -2
+                if b0 + i < nvb:
+                    e[1 + i] = mBlk[b0 + i]
+                if b0 + i < nvb and e[1 + i] != e[i]:
+                    last = b0 + i
+            incl = _block_scan_max(last, sWarp, tidx, W)
+            seg = cute.arch.shuffle_sync_up(
+                incl, 1
+            )  # exclusive: run start before this thread's blocks
+            if tidx % 32 == 0:
+                seg = cutlass.Int32(-1)
+                if tidx > 0:
+                    seg = sWarp[tidx // 32 - 1]
+            if seg < 0:
+                seg = run_start
+            cnt = cutlass.Int32(0)
+            lead = cutlass.Int32(0)  # leader bits of this thread's blocks
+            for i in cutlass.range_constexpr(IT):
+                if b0 + i < nvb:
+                    if e[1 + i] != e[i]:
+                        seg = b0 + i
+                    if (b0 + i - seg) % 2 == 0:
+                        lead = lead | (1 << i)
+                        cnt += 1
+            chunk_start = sWarp[
+                W - 1
+            ]  # max run start of the chunk (all threads read it before the next scan's writes)
+            cute.arch.sync_threads()
+            incl_n, total = _block_scan_add(cnt, sWarp, tidx, W)
+            w = n + incl_n - cnt
+            for i in cutlass.range_constexpr(IT):
+                if (lead & (1 << i)) != 0:
+                    mUnits[w] = b0 + i
+                    w += 1
+            n += total
+            if chunk_start >= 0:
+                run_start = chunk_start
+            cute.arch.sync_threads()
+        if tidx == 0:
+            mN[0] = n
+
+
 @functools.cache
 def _scan(bm: int, device_index: int):
     return cute.compile(
@@ -293,6 +411,19 @@ def _rank(experts: int, top_k: int, device_index: int):
         _vec(),
         _vec(),
         cutlass.Int32(1),
+        _stream(),
+        options=_arch(device_index),
+    )
+
+
+@functools.cache
+def _pair(device_index: int):
+    return cute.compile(
+        _PairUnits(),
+        _vec(),
+        _vec(),
+        _vec(),
+        _vec(),
         _stream(),
         options=_arch(device_index),
     )
@@ -375,3 +506,15 @@ def plan_fast(idx: torch.Tensor, heads: int, experts: int, bm: int):
             idx.contiguous().view(-1), counts, ranks, heads
         )
     return plan_finish(idx, counts, ranks, heads, experts, bm)
+
+
+def pair_units(blk_e: torch.Tensor, nvb: torch.Tensor):
+    """SM100 2-CTA work units: pairs of consecutive blocks of the same (head, expert). A unit starts at every used block whose
+    rank within its expert's run of blocks is even (its partner is the next block when that has the same expert). Returns
+    ``(units [m_blocks] int32, n_units [1] int32)``: the first block of every unit in block order (entries past n_units are
+    unspecified), and their count. One launch, no host sync."""
+    mb = blk_e.numel()
+    units = torch.empty(mb, dtype=torch.int32, device=blk_e.device)
+    n_units = torch.empty(1, dtype=torch.int32, device=blk_e.device)
+    _pair(_dev(blk_e))(blk_e, nvb, units, n_units)
+    return units, n_units

@@ -1,7 +1,7 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU tests of the router (through the public op), the CuTe DSL plan and combine of the multi-head latent MoE against
-plain-torch definitions, and the error raised on GPUs without a backend."""
+"""GPU tests of the router (through the public op), the CuTe DSL plan, pair units and combine of the multi-head latent MoE
+against plain-torch definitions, and the error raised on GPUs without a backend."""
 
 import pytest
 import torch
@@ -76,6 +76,28 @@ def test_plan_matches_sorted_definition(case, bm):
         (torch.arange(idx.numel(), device="cuda") // idx.shape[1]).int(),
     )
     assert torch.equal(fast[4] < 0, want[4] < 0)
+
+
+def _pair_units_definition(blk_e, nvb):
+    e, units = blk_e[:nvb].tolist(), []
+    run = 0
+    for b in range(nvb):
+        if b == 0 or e[b] != e[b - 1]:
+            run = b
+        if (b - run) % 2 == 0:
+            units.append(b)
+    return units
+
+
+@pytest.mark.parametrize("case", _cases(), ids=lambda c: c[0])
+def test_pair_units_match_definition(case):
+    """SM100 2-CTA work units: the first block of every pair of same-expert blocks, in block order."""
+    _, idx, heads, experts = case
+    plan, _, _ = _sorted_plan(idx.cuda(), heads, experts, 128)
+    units, n_units = cute_plan.pair_units(plan[1], plan[3])
+    expect = _pair_units_definition(plan[1].cpu(), int(plan[3].item()))
+    assert int(n_units.item()) == len(expect)
+    assert units[: len(expect)].tolist() == expect
 
 
 def _fma_chain(y, pos, probs):
