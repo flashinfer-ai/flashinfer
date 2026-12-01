@@ -1,0 +1,366 @@
+# Copyright (c) 2026 by FlashInfer team.
+# SPDX-License-Identifier: Apache-2.0
+"""Routing plan of the multi-head latent MoE, CuTe DSL (SIMT, any SM90+ GPU): deterministic integer work, no host sync.
+
+Inputs: ``idx`` [T*H, K] int32 (expert within its head), per-(head, expert) ``counts`` and per-slot ``ranks`` (the slot's index
+inside its group, from the router's atomics or :func:`plan_fast`'s rank kernel). Group of slot s: ``g = (s // K % H) * E + idx[s]``.
+
+- scan (one CTA): ``nb[g] = ceil(counts[g] / bm)``; ``offs[g] = bm * sum_{g' < g} nb[g']`` (first sorted row of the group),
+  ``ends[g] = sum_{g' <= g} nb[g']`` and ``nvb = sum nb``.
+- fill: ``pos[s] = offs[g] + ranks[s]``, ``src[pos[s]] = s // K``; ``blk_e[b]`` = first g with ``ends[g] > b`` (``groups`` for
+  unused blocks), ``src = -1`` on every row of a block that is not one of its group's slots.
+
+``m_max = ceil((n + min(groups, n) * (bm - 1)) / bm) * bm`` with ``n = T*H*K`` is a host-known bound on the sorted rows. All
+indices are int32 (m_max < 2^31); nothing here scales by D, so slot rows x D beyond 2^31 elements need no 64-bit math.
+"""
+
+import functools
+
+import cutlass
+import cutlass.cute as cute
+import torch
+
+SCAN_THREADS = 1024
+FILL_THREADS = 256
+FILL_ITEMS = 4  # slots and sorted rows per thread: a fill CTA covers 1024 of each
+_FILL_SPAN = FILL_THREADS * FILL_ITEMS
+
+
+def _arch(device_index: int) -> str:
+    major, minor = torch.cuda.get_device_capability(device_index)
+    return f"--enable-tvm-ffi --gpu-arch=sm_{major}{minor}a"
+
+
+def _vec(dtype=cutlass.Int32):
+    return cute.runtime.make_fake_tensor(
+        dtype, (cute.sym_int(),), (1,), assumed_align=4
+    )
+
+
+def _stream():
+    return cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+
+
+@cute.jit
+def _warp_scan_add(v: cutlass.Int32, lane: cutlass.Int32) -> cutlass.Int32:
+    for i in cutlass.range_constexpr(5):
+        u = cute.arch.shuffle_sync_up(v, 1 << i)
+        if lane >= (1 << i):
+            v = v + u
+    return v
+
+
+@cute.jit
+def _block_scan_add(
+    v: cutlass.Int32, sWarp: cute.Tensor, tidx: cutlass.Int32, warps: cutlass.Constexpr
+):
+    """Inclusive sum over the CTA's threads (thread order) and the CTA total. ``sWarp``: ``warps + 1`` int32 of shared memory;
+    the caller syncs before reusing it."""
+    lane, warp = tidx % 32, tidx // 32
+    v = _warp_scan_add(v, lane)
+    if lane == 31:
+        sWarp[warp] = v
+    cute.arch.sync_threads()
+    if warp == 0:
+        w = cutlass.Int32(0)
+        if lane < warps:
+            w = sWarp[lane]
+        w = _warp_scan_add(w, lane)
+        if lane < warps:
+            sWarp[lane] = w  # inclusive warp totals
+    cute.arch.sync_threads()
+    if warp > 0:
+        v = v + sWarp[warp - 1]
+    return v, sWarp[warps - 1]
+
+
+class _Scan:
+    """One CTA: thread t owns groups [t * per, (t + 1) * per); block offsets by a CTA-wide scan of the per-thread block counts."""
+
+    def __init__(self, bm: int):
+        self.bm = bm
+
+    @cute.jit
+    def __call__(
+        self,
+        mCnt: cute.Tensor,
+        mOffs: cute.Tensor,
+        mEnds: cute.Tensor,
+        mNvb: cute.Tensor,
+        stream,
+    ):
+        self.kernel(mCnt, mOffs, mEnds, mNvb).launch(
+            grid=(1, 1, 1), block=(SCAN_THREADS, 1, 1), stream=stream
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        mCnt: cute.Tensor,
+        mOffs: cute.Tensor,
+        mEnds: cute.Tensor,
+        mNvb: cute.Tensor,
+    ):
+        BM = self.bm
+        tidx, _, _ = cute.arch.thread_idx()
+        groups = mCnt.shape[0]
+        per = (groups + SCAN_THREADS - 1) // SCAN_THREADS
+        g0 = tidx * per
+        g1 = cutlass.min(g0 + per, groups)
+        s = cutlass.Int32(0)
+        for g in cutlass.range(g0, g1, unroll=1):
+            s += (mCnt[g] + BM - 1) // BM
+        sWarp = cutlass.utils.SmemAllocator().allocate_tensor(
+            cutlass.Int32, cute.make_layout(SCAN_THREADS // 32 + 1), 16
+        )
+        incl, total = _block_scan_add(s, sWarp, tidx, SCAN_THREADS // 32)
+        run = incl - s
+        for g in cutlass.range(g0, g1, unroll=1):
+            mOffs[g] = run * BM
+            run += (mCnt[g] + BM - 1) // BM
+            mEnds[g] = run
+        if tidx == 0:
+            mNvb[0] = total
+
+
+class _Fill:
+    """CTA c: slots [1024 c, 1024 c + 1024) (pos, src of slot rows) and sorted rows [1024 c, 1024 c + 1024) (blk_e of their
+    1024 / bm blocks, src = -1 on padding rows). The two kinds of src writes cover disjoint rows."""
+
+    def __init__(self, experts: int, top_k: int, bm: int):
+        if bm < 1 or _FILL_SPAN % bm:
+            raise ValueError(f"bm={bm} must divide {_FILL_SPAN}")
+        self.experts, self.top_k, self.bm = experts, top_k, bm
+        self.blocks = _FILL_SPAN // bm  # blocks per CTA
+
+    @cute.jit
+    def __call__(
+        self,
+        mIdx: cute.Tensor,  # (n,) int32
+        mRank: cute.Tensor,  # (n,) int32
+        mCnt: cute.Tensor,  # (groups,) int32
+        mOffs: cute.Tensor,  # (groups,) int32
+        mEnds: cute.Tensor,  # (groups,) int32
+        mPos: cute.Tensor,  # (n,) int32
+        mSrc: cute.Tensor,  # (m_max,) int32
+        mBlk: cute.Tensor,  # (m_max / bm,) int32
+        heads: cutlass.Int32,
+        stream,
+    ):
+        m_max = mSrc.shape[0]
+        self.kernel(mIdx, mRank, mCnt, mOffs, mEnds, mPos, mSrc, mBlk, heads).launch(
+            grid=((m_max + _FILL_SPAN - 1) // _FILL_SPAN, 1, 1),
+            block=(FILL_THREADS, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        mIdx: cute.Tensor,
+        mRank: cute.Tensor,
+        mCnt: cute.Tensor,
+        mOffs: cute.Tensor,
+        mEnds: cute.Tensor,
+        mPos: cute.Tensor,
+        mSrc: cute.Tensor,
+        mBlk: cute.Tensor,
+        heads: cutlass.Int32,
+    ):
+        E, K, BM, NB = self.experts, self.top_k, self.bm, self.blocks
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        n = mIdx.shape[0]
+        groups = mCnt.shape[0]
+        n_blocks = mBlk.shape[0]
+        base = bidx * _FILL_SPAN
+        # slot rows (coalesced: item j of thread t is slot base + 256 j + t)
+        for j in cutlass.range_constexpr(FILL_ITEMS):
+            s = base + j * FILL_THREADS + tidx
+            if s < n:
+                row = s // K
+                g = (row % heads) * E + mIdx[s]
+                p = mOffs[g] + mRank[s]
+                mPos[s] = p
+                mSrc[p] = row
+        # blocks of this CTA's sorted rows: one thread per block, binary search for the first group with ends > b
+        sLo = cutlass.utils.SmemAllocator().allocate_tensor(
+            cutlass.Int32, cute.make_layout((NB, 3)), 16
+        )
+        if tidx < NB:
+            b = bidx * NB + tidx
+            if b < n_blocks:
+                lo = cutlass.Int32(0)
+                hi = groups
+                while lo < hi:
+                    mid = (lo + hi) >> 1
+                    if mEnds[mid] <= b:
+                        lo = mid + 1
+                    else:
+                        hi = mid
+                mBlk[b] = lo
+                seg = cutlass.Int32(0)
+                cnt = cutlass.Int32(0)
+                if lo < groups:
+                    seg = mOffs[lo]
+                    cnt = mCnt[lo]
+                sLo[tidx, 0] = seg
+                sLo[tidx, 1] = cnt
+        cute.arch.sync_threads()
+        m_max = mSrc.shape[0]
+        for j in cutlass.range_constexpr(FILL_ITEMS):
+            r = base + j * FILL_THREADS + tidx
+            if r < m_max:
+                lb = (j * FILL_THREADS + tidx) // BM
+                if r - sLo[lb, 0] >= sLo[lb, 1]:  # unused blocks: seg = cnt = 0
+                    mSrc[r] = -1
+
+
+class _Rank:
+    """ranks[s] = atomic_add(counts[g(s)], 1): the slot's index inside its group (atomic order)."""
+
+    def __init__(self, experts: int, top_k: int):
+        self.experts, self.top_k = experts, top_k
+
+    @cute.jit
+    def __call__(
+        self,
+        mIdx: cute.Tensor,
+        mCnt: cute.Tensor,
+        mRank: cute.Tensor,
+        heads: cutlass.Int32,
+        stream,
+    ):
+        n = mIdx.shape[0]
+        self.kernel(mIdx, mCnt, mRank, heads).launch(
+            grid=((n + _FILL_SPAN - 1) // _FILL_SPAN, 1, 1),
+            block=(FILL_THREADS, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        mIdx: cute.Tensor,
+        mCnt: cute.Tensor,
+        mRank: cute.Tensor,
+        heads: cutlass.Int32,
+    ):
+        E, K = self.experts, self.top_k
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        n = mIdx.shape[0]
+        for j in cutlass.range_constexpr(FILL_ITEMS):
+            s = bidx * _FILL_SPAN + j * FILL_THREADS + tidx
+            if s < n:
+                g = (s // K % heads) * E + mIdx[s]
+                mRank[s] = cute.arch.atomic_add(
+                    mCnt.iterator + g, cutlass.Int32(1), sem="relaxed", scope="gpu"
+                )
+
+
+@functools.cache
+def _scan(bm: int, device_index: int):
+    return cute.compile(
+        _Scan(bm),
+        _vec(),
+        _vec(),
+        _vec(),
+        _vec(),
+        _stream(),
+        options=_arch(device_index),
+    )
+
+
+@functools.cache
+def _fill(experts: int, top_k: int, bm: int, device_index: int):
+    v = [_vec() for _ in range(8)]
+    return cute.compile(
+        _Fill(experts, top_k, bm),
+        *v,
+        cutlass.Int32(1),
+        _stream(),
+        options=_arch(device_index),
+    )
+
+
+@functools.cache
+def _rank(experts: int, top_k: int, device_index: int):
+    return cute.compile(
+        _Rank(experts, top_k),
+        _vec(),
+        _vec(),
+        _vec(),
+        cutlass.Int32(1),
+        _stream(),
+        options=_arch(device_index),
+    )
+
+
+def _dev(t: torch.Tensor) -> int:
+    return t.device.index if t.device.index is not None else torch.cuda.current_device()
+
+
+def plan_buffers(n: int, groups: int, device):
+    """Zeroed per-group ``counts`` and per-slot ``ranks`` for the router's (or :func:`plan_fast`'s) rank atomics."""
+    if groups > 65536:
+        raise ValueError("the plan supports up to 65536 (head, expert) groups")
+    return torch.zeros(groups, dtype=torch.int32, device=device), torch.empty(
+        n, dtype=torch.int32, device=device
+    )
+
+
+def plan_finish(
+    idx: torch.Tensor,
+    counts: torch.Tensor,
+    ranks: torch.Tensor,
+    heads: int,
+    experts: int,
+    bm: int,
+):
+    """Plan from per-group counts and per-slot ranks: one scan launch, then one fill launch that writes pos, src (slot rows and
+    -1 padding rows) and blk_e. Returns ``(pos [n], blk_e [m_max / bm], m_max, nvb [1], src [m_max])``, all int32."""
+    rows, top_k = idx.shape
+    groups = heads * experts
+    n = rows * top_k
+    if groups > 65536:
+        raise ValueError("the plan supports up to 65536 (head, expert) groups")
+    if not (idx.is_contiguous() and ranks.is_contiguous() and counts.is_contiguous()):
+        raise ValueError("idx, counts and ranks must be contiguous")
+    m_max = (
+        (n + min(groups, n) * (bm - 1) + bm - 1) // bm * bm
+    )  # every used group pads by < bm rows
+    if (
+        m_max >= 2**31
+    ):  # slot and row indices are int32 (element offsets slot * D are 64-bit in the kernels)
+        raise ValueError(
+            f"{n} slots need {m_max} sorted rows, more than the plan's int32 indices hold"
+        )
+    dev = idx.device
+    offs = torch.empty(groups, dtype=torch.int32, device=dev)
+    ends = torch.empty(groups, dtype=torch.int32, device=dev)
+    nvb = torch.empty(1, dtype=torch.int32, device=dev)
+    blk_e = torch.empty(m_max // bm, dtype=torch.int32, device=dev)
+    pos = torch.empty(n, dtype=torch.int32, device=dev)
+    src = torch.empty(m_max, dtype=torch.int32, device=dev)
+    d = _dev(idx)
+    _scan(bm, d)(counts, offs, ends, nvb)
+    if m_max:
+        _fill(experts, top_k, bm, d)(
+            idx.view(-1), ranks.view(-1), counts, offs, ends, pos, src, blk_e, heads
+        )
+    return pos, blk_e, m_max, nvb, src
+
+
+def plan_fast(idx: torch.Tensor, heads: int, experts: int, bm: int):
+    """Plan of ``idx`` [T*H, K] int32 without a sort: per-group counts and slot ranks by atomics (rows inside a group come out
+    in atomic order; every sorted row is computed on its own, so the op output is still bitwise deterministic), then
+    :func:`plan_finish`."""
+    rows, top_k = idx.shape
+    n = rows * top_k
+    counts, ranks = plan_buffers(n, heads * experts, idx.device)
+    if n:
+        _rank(experts, top_k, _dev(idx))(
+            idx.contiguous().view(-1), counts, ranks, heads
+        )
+    return plan_finish(idx, counts, ranks, heads, experts, bm)
