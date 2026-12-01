@@ -8,8 +8,11 @@ import torch
 torch_npu = pytest.importorskip("torch_npu")
 pytest.importorskip("catlass")
 
-from flashinfer.catlass_dsl.indexer_prologue_qw_new_optim import clear_caches, run
-from golden import indexer_prologue_qw_golden, make_inputs
+from flashinfer.catlass_dsl.indexer_prologue_qw_new_optim import (  # noqa: E402
+    clear_caches,
+    run,
+)
+from golden import indexer_prologue_qw_golden, make_inputs  # noqa: E402
 
 
 DIM = 5120
