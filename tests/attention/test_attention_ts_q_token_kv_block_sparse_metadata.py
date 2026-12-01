@@ -6244,3 +6244,59 @@ def test_qtoken_direct_q1_pdl_query_offsets():
         out.fill_(torch.nan)
         execute()
         check(0.125, 0.75)
+
+
+@_REQUIRES_PRIMS_TS_ATTENTION
+def test_q_token_kv_block_sparse_plan_rejects_integer_balanced_scheduler_atomically() -> None:
+    """Require SM100/SM103/SM107; integer 1 must not substitute for scheduler True."""
+    query = torch.empty((1, 1, 2, 12, 256), dtype=torch.bfloat16, device="cuda")
+    k_cache = torch.empty((2, 1, 16, 256), dtype=query.dtype, device=query.device)
+    block_table = torch.tensor([[1, 0]], dtype=torch.int32, device=query.device)
+    workspace = torch.empty(
+        get_q_token_kv_block_sparse_workspace_size(
+            query,
+            k_cache,
+            block_table,
+            block_topk=2,
+            max_seq_len_kv=32,
+            group_size=2,
+            kv_block_size=4,
+            split_kv=False,
+        ),
+        dtype=torch.uint8,
+        device=query.device,
+    )
+    plan_arguments = dict(
+        batch_size=1,
+        num_qo_heads=12,
+        num_kv_heads=1,
+        head_dim=256,
+        kv_block_size=4,
+        page_size=16,
+        block_topk=2,
+        max_seq_len_kv=32,
+        device=query.device,
+        workspace_buffer=workspace,
+        group_size=2,
+        split_kv=False,
+        q_dtype=query.dtype,
+        kv_dtype=k_cache.dtype,
+        out_dtype=query.dtype,
+    )
+    wrapper = QTokenKvBlockSparsePagedTSWrapper()
+    wrapper.plan(**plan_arguments, balanced_scheduler=False)
+    previous_config = wrapper._require_config()
+    assert previous_config.balanced_scheduler is False
+
+    with pytest.raises(
+        TypeError, match="balanced_scheduler must be None or a bool"
+    ):
+        wrapper.plan(**plan_arguments, balanced_scheduler=1)
+
+    assert wrapper._require_config() is previous_config
+    assert previous_config.balanced_scheduler is False
+
+    wrapper.plan(**plan_arguments, balanced_scheduler=True)
+    assert wrapper._require_config() is not previous_config
+    assert wrapper._require_config().balanced_scheduler is True
+
