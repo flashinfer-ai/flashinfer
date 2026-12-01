@@ -271,13 +271,15 @@ class _RouterCute:
         )
         thr_g2s = tiled_g2s.get_slice(tidx)
         thr_g2s_w = tiled_g2s_w.get_slice(tidx)
+        # the CTA's x tile from a 64-bit base (T * H * D may exceed 2**31); offsets inside the 64-token tile stay 32-bit
         xh = cute.make_tensor(
-            mX.iterator + cute.assume(h * D, divby=CHUNK_D),
+            mX.iterator
+            + cute.assume(cutlass.Int64(t0) * (heads * D) + h * D, divby=CHUNK_D),
             cute.make_layout(
-                (tokens, D), stride=(cute.assume(heads * D, divby=CHUNK_D), 1)
+                (BLOCK_T, D), stride=(cute.assume(heads * D, divby=CHUNK_D), 1)
             ),
         )
-        gX = cute.local_tile(xh, (BLOCK_T, CHUNK_D), (bx, None))  # (64, 64, D / 64)
+        gX = cute.local_tile(xh, (BLOCK_T, CHUNK_D), (0, None))  # (64, 64, D / 64)
         tXgX = thr_g2s.partition_S(gX)
         tXsX = thr_g2s.partition_D(sX)
         tXcX = thr_g2s.partition_S(cute.make_identity_tensor((BLOCK_T, CHUNK_D)))
@@ -700,6 +702,9 @@ def route_plan(x, router3, expert_bias, top_k, route_scale, bm, norm_eps=1e-12):
 
     tokens, heads, _ = x.shape
     experts = router3.shape[2]
+    _plan_cute.max_sorted_rows(
+        tokens * heads * top_k, heads * experts, bm
+    )  # refuse before any launch
     counts, ranks = _plan_cute.plan_buffers(
         tokens * heads * top_k, heads * experts, x.device
     )

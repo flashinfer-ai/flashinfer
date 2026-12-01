@@ -11,7 +11,8 @@ inside its group, from the router's atomics or :func:`plan_fast`'s rank kernel).
   unused blocks), ``src = -1`` on every row of a block that is not one of its group's slots.
 
 ``m_max = ceil((n + min(groups, n) * (bm - 1)) / bm) * bm`` with ``n = T*H*K`` is a host-known bound on the sorted rows. All
-indices are int32 (m_max < 2^31); nothing here scales by D, so slot rows x D beyond 2^31 elements need no 64-bit math.
+indices are int32 (m_max <= 2^31 - 1024, see :func:`max_sorted_rows`); nothing here scales by D, so slot rows x D beyond 2^31
+elements need no 64-bit math.
 """
 
 import functools
@@ -301,6 +302,24 @@ def _dev(t: torch.Tensor) -> int:
     return t.device.index if t.device.index is not None else torch.cuda.current_device()
 
 
+_MAX_ROWS = (
+    2**31 - _FILL_SPAN
+)  # the fill grid's last CTA indexes up to m_max + _FILL_SPAN - 1 rows in int32
+
+
+def max_sorted_rows(n: int, groups: int, bm: int) -> int:
+    """``m_max`` of ``n`` slots in ``groups`` groups; raises ``ValueError`` when the plan's int32 slot and row indices cannot
+    hold it (element offsets ``row * D`` are 64-bit in the kernels, so only the row count is bounded)."""
+    m_max = (
+        (n + min(groups, n) * (bm - 1) + bm - 1) // bm * bm
+    )  # every used group pads by < bm rows
+    if m_max > _MAX_ROWS:
+        raise ValueError(
+            f"{n} slots (T * H * top_k) need {m_max} sorted rows; the plan's int32 indices hold at most {_MAX_ROWS}"
+        )
+    return m_max
+
+
 def plan_buffers(n: int, groups: int, device):
     """Zeroed per-group ``counts`` and per-slot ``ranks`` for the router's (or :func:`plan_fast`'s) rank atomics."""
     if groups > 65536:
@@ -327,15 +346,7 @@ def plan_finish(
         raise ValueError("the plan supports up to 65536 (head, expert) groups")
     if not (idx.is_contiguous() and ranks.is_contiguous() and counts.is_contiguous()):
         raise ValueError("idx, counts and ranks must be contiguous")
-    m_max = (
-        (n + min(groups, n) * (bm - 1) + bm - 1) // bm * bm
-    )  # every used group pads by < bm rows
-    if (
-        m_max >= 2**31
-    ):  # slot and row indices are int32 (element offsets slot * D are 64-bit in the kernels)
-        raise ValueError(
-            f"{n} slots need {m_max} sorted rows, more than the plan's int32 indices hold"
-        )
+    m_max = max_sorted_rows(n, groups, bm)
     dev = idx.device
     offs = torch.empty(groups, dtype=torch.int32, device=dev)
     ends = torch.empty(groups, dtype=torch.int32, device=dev)
