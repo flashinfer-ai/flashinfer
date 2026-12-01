@@ -21,6 +21,7 @@ import inspect
 import math
 from types import SimpleNamespace
 from typing import Literal, Optional, Sequence
+import sys
 import warnings
 
 import pytest
@@ -39,50 +40,67 @@ from cutlass.cute.runtime import make_ptr
 from cutlass import utils as cutlass_utils
 from cutlass.experimental.task_scheduling.memory import SmemAllocation
 
+import flashinfer.attention.prims_ts.variants.decode as decode_package
+import flashinfer.attention.prims_ts.variants.decode.launch as decode_launch
+import flashinfer.attention.prims_ts.variants.decode.plan as decode_plan
+import flashinfer.attention.prims_ts.variants.decode.validation as decode_validation
+from flashinfer.attention.prims_ts.variants.decode.kernel import (
+    selection as decode_selection,
+)
 from flashinfer.attention.prims_ts import (
     BatchDecodePagedTSWrapper,
     batch_decode_with_paged_kv_cache,
 )
-from flashinfer.attention.prims_ts.decode import (
-    _DECODE_MAX_KV_LEN,
-    _DECODE_MAX_KV_TILE_SIZE,
-    _DecodePlanState,
-    _get_compiled_decode,
-    _make_decode_workspace_layout,
-    _resolve_decode_launch_spec,
-    _validate_prims_ts_q_token_kv_block_sparse_group_layout,
-    _validate_q_token_kv_block_sparse_route_offsets_cpu,
-    _validate_decode_query_head_extent,
-    _validate_decode_policy_kv_tile_size,
-    _validate_dtype_pair,
-    _validate_block_table_metadata,
-    _validate_head_geometry,
-    _validate_max_kv_len,
-    _validate_storage_page_size,
+from flashinfer.attention.prims_ts.variants.decode.validation import (
+    DECODE_MAX_KV_LEN,
+    DECODE_MAX_KV_TILE_SIZE,
+    validate_decode_query_head_extent,
+    validate_decode_policy_kv_tile_size,
+    validate_dtype_pair,
+    validate_head_geometry,
+    validate_max_kv_len,
+    validate_storage_page_size,
 )
-from flashinfer.attention.prims_ts.split_kv_mode_policy import select_split_kv_modes
-from flashinfer.attention.prims_ts.q_token_kv_block_sparse_metadata import (
+from flashinfer.attention.prims_ts.variants.decode.plan import DecodePlanState
+from flashinfer.attention.prims_ts.variants.decode.launch import (
+    decode_reducer_compile_spec,
+    get_compiled_decode,
+    make_decode_compile_spec,
+    make_decode_workspace_layout,
+    resolve_decode_launch_spec,
+)
+from flashinfer.attention.prims_ts.variants.q_token_kv_block_sparse_metadata.grouping import (
+    validate_group_layout,
+    validate_route_offsets_cpu,
+)
+from flashinfer.attention.prims_ts.common.paged_kv import validate_block_table_metadata
+from flashinfer.attention.prims_ts.common.split_kv_mode import select_split_kv_modes
+from flashinfer.attention.prims_ts.variants.q_token_kv_block_sparse_metadata import (
     QTokenKvBlockSparsePagedTSWrapper,
     get_q_token_kv_block_sparse_workspace_size,
 )
-from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
-from flashinfer.attention.prims_ts.kernels import tcgen05_compat
-from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_config import (
-    FmhaDecodeConfig,
+from flashinfer.attention.prims_ts.variants.decode.kernel import (
+    config as fmha_decode_config,
+)
+from flashinfer.attention.prims_ts.device import tcgen05 as tcgen05_compat
+from flashinfer.attention.prims_ts.variants.decode.kernel.config import FmhaDecodeConfig
+from flashinfer.attention.prims_ts.variants.decode.kernel.selection import (
     make_decode_config,
 )
-from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_constants import (
+from flashinfer.attention.prims_ts.variants.decode.kernel.device.constants import (
     Q_TOKEN_KV_BLOCK_SPARSE_PAGE_MEMBERSHIP_BITS,
     Q_TOKEN_KV_BLOCK_SPARSE_PAGE_MEMBERSHIPS_PER_WORD,
 )
-from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_kernel import (
-    _build_decode_gen_schedule,
-    _decode_min_blocks_per_mp,
+from flashinfer.attention.prims_ts.variants.decode.kernel.schedule import (
+    build_decode_gen_schedule,
+)
+from flashinfer.attention.prims_ts.variants.decode.kernel.kernel import (
+    decode_min_blocks_per_mp,
     build_decode_task_manager,
 )
-from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_resources.helpers_kv_tile_idx import (
-    _runtime_last_valid_page_idx,
-    _runtime_total_kv_tiles,
+from flashinfer.attention.prims_ts.variants.decode.kernel.device.kv_tile_idx import (
+    runtime_last_valid_page_idx,
+    runtime_total_kv_tiles,
 )
 from flashinfer.decode import (
     get_prims_ts_batch_decode_workspace_size,
@@ -92,6 +110,35 @@ from flashinfer.decode import (
     validate_q_token_kv_block_sparse_group_size as validate_prims_ts_q_token_kv_block_sparse_group_size,
 )
 from flashinfer.utils import is_sm100a_supported
+
+
+_DECODE_MODULES = (decode_package, decode_launch, decode_plan, decode_validation)
+
+
+def _patch_decode_config(monkeypatch, name, value):
+    """Patch a decode-config helper in every module that looks it up."""
+    from flashinfer.attention.prims_ts.variants.decode.kernel import (
+        config,
+        selection,
+        warp_roles,
+    )
+
+    patched = False
+    for module in (config, selection, warp_roles):
+        if hasattr(module, name):
+            monkeypatch.setattr(module, name, value)
+            patched = True
+    assert patched, name
+
+
+def _patch_decode(monkeypatch, name, value):
+    """Patch a helper in every split module that looks it up."""
+    patched = False
+    for module in _DECODE_MODULES:
+        if hasattr(module, name):
+            monkeypatch.setattr(module, name, value)
+            patched = True
+    assert patched, name
 
 
 @pytest.mark.parametrize(
@@ -145,12 +192,9 @@ def test_prims_ts_q_token_kv_block_sparse_fixed_group_validation(
     )
     if expected_group_size is None:
         with pytest.raises(ValueError):
-            _validate_prims_ts_q_token_kv_block_sparse_group_layout(*args)
+            validate_group_layout(*args)
     else:
-        assert (
-            _validate_prims_ts_q_token_kv_block_sparse_group_layout(*args)
-            == expected_group_size
-        )
+        assert validate_group_layout(*args) == expected_group_size
 
 
 def test_prims_ts_q_token_kv_block_sparse_fixed_group_validation_is_public() -> None:
@@ -236,6 +280,7 @@ def test_suggest_prims_ts_q_token_kv_block_sparse_group_size_rejects_invalid_ext
         {"q_dtype": torch.float32},
         {"q_dtype": "bfloat16"},
         {"split_kv": 1},
+        {"packed_query": 1},
     ),
 )
 def test_q_token_kv_block_sparse_recommendation_rejects_invalid_recipe(kwargs):
@@ -285,7 +330,7 @@ def test_q_token_kv_block_sparse_cpu_route_offsets_must_be_safe_before_upload(
     group_size: int,
 ) -> None:
     with pytest.raises(ValueError):
-        _validate_q_token_kv_block_sparse_route_offsets_cpu(
+        validate_route_offsets_cpu(
             route_offsets,
             num_query_tokens=num_query_tokens,
             group_size=group_size,
@@ -332,10 +377,10 @@ _FP8_NUM_KV_INSTANCES = 2
 
 def _mock_decode_hardware(monkeypatch):
     """Keep host dispatch tests independent of a live CUDA context."""
-    from flashinfer.attention.prims_ts import decode as decode_module
+    from flashinfer.attention.prims_ts.variants.decode import launch as decode_launch
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (10, 0))
-    monkeypatch.setattr(decode_module, "get_device_sm_count", lambda _device: 152)
+    monkeypatch.setattr(decode_launch, "get_device_sm_count", lambda _device: 152)
     monkeypatch.setattr(
         cutlass_utils,
         "HardwareInfo",
@@ -359,13 +404,13 @@ def _runtime_int32_kv_ceil_div_kernel(
 
     index, _, _ = cute.arch.block_idx()
     seq_len_kv = Int32(values[index])
-    output[index * Int32(2)] = _runtime_total_kv_tiles(
+    output[index * Int32(2)] = runtime_total_kv_tiles(
         cfg,
         seq_len_kv,
         Int32(1),
         Int32(0),
     )
-    output[index * Int32(2) + Int32(1)] = _runtime_last_valid_page_idx(
+    output[index * Int32(2) + Int32(1)] = runtime_last_valid_page_idx(
         cfg,
         seq_len_kv,
     )
@@ -1043,6 +1088,8 @@ def _make_mixed_precision_decode_case(
     seed: int,
     splits_kv: int = 1,
     num_insts_kv: int = _FP8_NUM_KV_INSTANCES,
+    q_tokens_per_cta: int = 1,
+    mask_type: str = "dense",
 ) -> tuple[_DecodeCase, Optional[tuple[torch.Tensor, torch.Tensor]]]:
     """Build a nonzero mixed-Q/KV case and its independent reference."""
 
@@ -1148,9 +1195,10 @@ def _make_mixed_precision_decode_case(
             output_scale=1.0,
             out_dtype=out_dtype,
             o_scale=1.0,
-            mask_type="dense",
+            mask_type=mask_type,
             splits_kv=splits_kv,
             num_insts_kv=num_insts_kv,
+            q_tokens_per_cta=q_tokens_per_cta,
         )
     else:
         reference = _decode_reference(
@@ -1164,7 +1212,7 @@ def _make_mixed_precision_decode_case(
             q_scale=1.0,
             k_scale=1.0,
             v_scale=1.0,
-            mask_type="dense",
+            mask_type=mask_type,
         )
     reference = reference.to(out_dtype).float()
     return (
@@ -1182,7 +1230,7 @@ def _make_mixed_precision_decode_case(
             paged_kv_last_page_len=last_page_len,
             reference_real=reference,
             out_dtype=out_dtype,
-            mask_type="dense",
+            mask_type=mask_type,
             softmax_scale=softmax_scale,
             output_scale=1.0,
             q_scale=1.0,
@@ -1616,6 +1664,7 @@ def _plan_case(
     max_q_len: Optional[int] = None,
     kv_scale_factors=None,
     dynamic_kv: bool = True,
+    lse_mode: str = "none",
 ):
     wrapper = BatchDecodePagedTSWrapper(kv_layout="HND")
     seq_len_q = 1 if case.q.ndim == 3 else int(case.q.shape[1])
@@ -1645,6 +1694,7 @@ def _plan_case(
         window_left=case.window_left,
         max_q_len=seq_len_q if max_q_len is None else max_q_len,
         seq_lens_kv=seq_lens_kv,
+        lse_mode=lse_mode,
     )
 
     return wrapper
@@ -1698,7 +1748,7 @@ def _run_case(
     validate: bool = True,
     kv_scale_factors=None,
 ):
-    if seq_lens_kv is None and wrapper._plan_state.planned_seq_lens_kv_device is None:
+    if seq_lens_kv is None and wrapper.plan_state.planned_seq_lens_kv_device is None:
         seq_lens_kv = case.seq_lens_kv
     return wrapper.run(
         case.q,
@@ -1829,8 +1879,8 @@ def _exercise_public_paths(
     """Always check eager; reserve standalone/graph parity for anchor rows."""
 
     if case.q.dtype == _FP8:
-        policy = dict(wrapper._policy)
-        state = wrapper._plan_state
+        policy = dict(wrapper.policy)
+        state = wrapper.plan_state
         assert state is not None
         case = _with_reference(
             case,
@@ -1845,7 +1895,7 @@ def _exercise_public_paths(
             ),
         )
     runtime_seq_lens_kv = (
-        seq_lens_kv if wrapper._plan_state.planned_seq_lens_kv_device is None else None
+        seq_lens_kv if wrapper.plan_state.planned_seq_lens_kv_device is None else None
     )
     eager = _run_case(
         wrapper,
@@ -1884,7 +1934,7 @@ def _exercise_public_paths(
     torch.cuda.synchronize()
     _assert_case_correct(graph_out, case)
     torch.testing.assert_close(graph_out, eager, rtol=0, atol=0)
-    policy = dict(wrapper._policy)
+    policy = dict(wrapper.policy)
     if (
         qo_indptr is None
         and runtime_seq_lens_kv is not None
@@ -2009,7 +2059,7 @@ def _exercise_auto_case(
         max_q_len=max_q_len,
         dynamic_kv=dynamic_kv,
     )
-    policy = dict(wrapper._policy)
+    policy = dict(wrapper.policy)
     _assert_auto_policy(policy, {}, device=case.q.device)
     _exercise_public_paths(
         wrapper,
@@ -2034,10 +2084,7 @@ def _exercise_explicit_profile_case(
 ) -> dict[str, object]:
     """Run a public path with ``explicit_profile`` pinned over automatic selection."""
 
-    from flashinfer.attention.prims_ts import decode as decode_module
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
-
-    original_make_decode_config = fmha_decode_config.make_decode_config
+    original_make_decode_config = decode_selection.make_decode_config
 
     def _make_explicit_config(*args, **kwargs):
         source = kwargs.get("args")
@@ -2046,13 +2093,13 @@ def _exercise_explicit_profile_case(
         )
         return original_make_decode_config(*args, **kwargs)
 
-    monkeypatch.setattr(
-        fmha_decode_config,
+    _patch_decode_config(
+        monkeypatch,
         "make_decode_config",
         _make_explicit_config,
     )
-    decode_module._resolve_decode_launch_spec.cache_clear()
-    decode_module._get_compiled_decode.cache_clear()
+    decode_launch.resolve_decode_launch_spec.cache_clear()
+    decode_launch.get_compiled_decode.cache_clear()
     try:
         return _exercise_auto_case(
             case,
@@ -2061,8 +2108,8 @@ def _exercise_explicit_profile_case(
             exercise_all_paths=exercise_all_paths,
         )
     finally:
-        decode_module._resolve_decode_launch_spec.cache_clear()
-        decode_module._get_compiled_decode.cache_clear()
+        decode_launch.resolve_decode_launch_spec.cache_clear()
+        decode_launch.get_compiled_decode.cache_clear()
 
 
 def _exercise_explicit_kv256_case(
@@ -2251,26 +2298,26 @@ def test_attention_ts_decode_paged_wide_head_group_graph(dtype, page_size):
 def test_attention_ts_decode_storage_page_size_contract() -> None:
     """An encoded fragment must divide its physical cache page."""
 
-    assert _validate_storage_page_size(4, 4) == 4
-    assert _validate_storage_page_size(4, 16) == 16
+    assert validate_storage_page_size(4, 4) == 4
+    assert validate_storage_page_size(4, 16) == 16
     with pytest.raises(ValueError, match="divisible by page_size"):
-        _validate_storage_page_size(4, 18)
-    assert _validate_storage_page_size(8, 32) == 32
-    assert _validate_storage_page_size(16, 32) == 32
+        validate_storage_page_size(4, 18)
+    assert validate_storage_page_size(8, 32) == 32
+    assert validate_storage_page_size(16, 32) == 32
     with pytest.raises(ValueError, match="divisible by page_size"):
-        _validate_storage_page_size(16, 24)
+        validate_storage_page_size(16, 24)
     with pytest.raises(TypeError, match="must be a positive integer"):
-        _validate_storage_page_size(4, True)
+        validate_storage_page_size(4, True)
 
 
 def test_attention_ts_decode_dtype_pair_guards() -> None:
     """Reject unsupported mixes while allowing transformed KV and FP8 PV."""
 
-    _validate_dtype_pair(
+    validate_dtype_pair(
         torch.bfloat16, torch.bfloat16, torch.float8_e4m3fn, torch.bfloat16
     )
     with pytest.raises(NotImplementedError, match=r"attention-ts decode supports"):
-        _validate_dtype_pair(
+        validate_dtype_pair(
             torch.float16, torch.float8_e4m3fn, torch.float16, torch.float16
         )
     for q_dtype, v_dtype in (
@@ -2279,32 +2326,32 @@ def test_attention_ts_decode_dtype_pair_guards() -> None:
         (torch.bfloat16, torch.float16),
     ):
         with pytest.raises(NotImplementedError, match=r"attention-ts decode supports"):
-            _validate_dtype_pair(q_dtype, q_dtype, v_dtype, torch.float16)
+            validate_dtype_pair(q_dtype, q_dtype, v_dtype, torch.float16)
 
 
 @pytest.mark.parametrize("kv_dtype", (torch.float8_e4m3fn, torch.uint8))
 def test_attention_ts_decode_common_kv_dtype_alias(kv_dtype):
-    from flashinfer.attention.prims_ts.decode import _resolve_kv_dtypes
+    from flashinfer.attention.prims_ts.common.attention_args import resolve_kv_dtypes
 
-    assert _resolve_kv_dtypes(torch.bfloat16, None, None, kv_dtype) == (
+    assert resolve_kv_dtypes(torch.bfloat16, None, None, kv_dtype) == (
         kv_dtype,
         kv_dtype,
     )
-    assert _resolve_kv_dtypes(torch.bfloat16, kv_dtype, kv_dtype, kv_dtype) == (
+    assert resolve_kv_dtypes(torch.bfloat16, kv_dtype, kv_dtype, kv_dtype) == (
         kv_dtype,
         kv_dtype,
     )
     with pytest.raises(ValueError, match="must agree"):
-        _resolve_kv_dtypes(torch.bfloat16, torch.bfloat16, None, kv_dtype)
+        resolve_kv_dtypes(torch.bfloat16, torch.bfloat16, None, kv_dtype)
     with pytest.raises(ValueError, match="must agree"):
-        _resolve_kv_dtypes(torch.bfloat16, None, torch.bfloat16, kv_dtype)
+        resolve_kv_dtypes(torch.bfloat16, None, torch.bfloat16, kv_dtype)
 
 
 def test_attention_ts_decode_public_query_geometry_guards() -> None:
     """Reject unsafe Q extents and head ratios above 128."""
 
     int32_max = 2**31 - 1
-    _validate_decode_query_head_extent(
+    validate_decode_query_head_extent(
         batch_size=int32_max,
         num_qo_heads=1,
         max_q_len=1,
@@ -2313,18 +2360,18 @@ def test_attention_ts_decode_public_query_geometry_guards() -> None:
         NotImplementedError,
         match=r"batch_size \* max_q_len \* num_qo_heads.*signed int32",
     ):
-        _validate_decode_query_head_extent(
+        validate_decode_query_head_extent(
             batch_size=int32_max + 1,
             num_qo_heads=1,
             max_q_len=1,
         )
 
     for supported_ratio in range(1, 129):
-        _validate_head_geometry(supported_ratio, 1)
+        validate_head_geometry(supported_ratio, 1)
     with pytest.raises(ValueError, match="must be divisible"):
-        _validate_head_geometry(127, 2)
+        validate_head_geometry(127, 2)
     with pytest.raises(ValueError, match=r"1 <= Hq/Hkv <= 128"):
-        _validate_head_geometry(129, 1)
+        validate_head_geometry(129, 1)
 
 
 @pytest.mark.parametrize(
@@ -2354,18 +2401,16 @@ def test_attention_ts_decode_fp8_head_ratio_buckets(
     _mock_decode_hardware(monkeypatch)
 
     from contextlib import nullcontext
-    from flashinfer.attention.prims_ts import decode as decode_module
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
 
     monkeypatch.setattr(torch.cuda, "device", lambda *_args, **_kwargs: nullcontext())
-    monkeypatch.setattr(
-        fmha_decode_config,
+    _patch_decode_config(
+        monkeypatch,
         "get_max_active_clusters_for_cluster_size",
         lambda cluster_size: 152 // cluster_size,
     )
-    decode_module._resolve_decode_launch_spec.cache_clear()
+    decode_launch.resolve_decode_launch_spec.cache_clear()
     try:
-        spec = decode_module._resolve_decode_launch_spec(
+        spec = decode_launch.resolve_decode_launch_spec(
             0,
             256,
             head_ratio,
@@ -2384,7 +2429,7 @@ def test_attention_ts_decode_fp8_head_ratio_buckets(
             -1,
         )
     finally:
-        decode_module._resolve_decode_launch_spec.cache_clear()
+        decode_launch.resolve_decode_launch_spec.cache_clear()
 
     policy = dict(spec.policy)
     assert policy["mma_variant"] == expected_mma
@@ -2395,35 +2440,35 @@ def test_attention_ts_decode_fp8_head_ratio_buckets(
 def test_attention_ts_decode_reserves_int32_kv_tile_padding() -> None:
     """The public K/V bound leaves room for the final exclusive tile endpoint."""
 
-    safe_max = 2**31 - _DECODE_MAX_KV_TILE_SIZE
-    assert safe_max == _DECODE_MAX_KV_LEN
-    assert _validate_max_kv_len(safe_max, "max_kv_len") == safe_max
-    assert safe_max + _DECODE_MAX_KV_TILE_SIZE - 1 == 2**31 - 1
+    safe_max = 2**31 - DECODE_MAX_KV_TILE_SIZE
+    assert safe_max == DECODE_MAX_KV_LEN
+    assert validate_max_kv_len(safe_max, "max_kv_len") == safe_max
+    assert safe_max + DECODE_MAX_KV_TILE_SIZE - 1 == 2**31 - 1
     assert (
-        safe_max + _DECODE_MAX_KV_TILE_SIZE - 1
-    ) // _DECODE_MAX_KV_TILE_SIZE * _DECODE_MAX_KV_TILE_SIZE <= 2**31 - 1
+        safe_max + DECODE_MAX_KV_TILE_SIZE - 1
+    ) // DECODE_MAX_KV_TILE_SIZE * DECODE_MAX_KV_TILE_SIZE <= 2**31 - 1
     assert (
-        safe_max + 1 + _DECODE_MAX_KV_TILE_SIZE - 1
-    ) // _DECODE_MAX_KV_TILE_SIZE * _DECODE_MAX_KV_TILE_SIZE == 2**31
+        safe_max + 1 + DECODE_MAX_KV_TILE_SIZE - 1
+    ) // DECODE_MAX_KV_TILE_SIZE * DECODE_MAX_KV_TILE_SIZE == 2**31
 
     with pytest.raises(
         NotImplementedError,
         match=rf"max_kv_len must be <= {safe_max}.*signed int32",
     ):
-        _validate_max_kv_len(safe_max + 1, "max_kv_len")
+        validate_max_kv_len(safe_max + 1, "max_kv_len")
 
-    _validate_decode_policy_kv_tile_size(
-        type("Config", (), {"tile_size_kv": _DECODE_MAX_KV_TILE_SIZE})()
+    validate_decode_policy_kv_tile_size(
+        type("Config", (), {"tile_size_kv": DECODE_MAX_KV_TILE_SIZE})()
     )
-    unsupported_tile_size = _DECODE_MAX_KV_TILE_SIZE * 2
+    unsupported_tile_size = DECODE_MAX_KV_TILE_SIZE * 2
     with pytest.raises(
         RuntimeError,
         match=(
-            rf"K/V tile no larger than {_DECODE_MAX_KV_TILE_SIZE}"
+            rf"K/V tile no larger than {DECODE_MAX_KV_TILE_SIZE}"
             rf".*got {unsupported_tile_size}"
         ),
     ):
-        _validate_decode_policy_kv_tile_size(
+        validate_decode_policy_kv_tile_size(
             type("Config", (), {"tile_size_kv": unsupported_tile_size})()
         )
 
@@ -2436,12 +2481,12 @@ def test_attention_ts_decode_workspace_layout_uses_explicit_reducer_mode() -> No
         (2, 3, 4, 5),
         (2, 3, 5),
     )
-    separate = _make_decode_workspace_layout(
+    separate = make_decode_workspace_layout(
         scratch_shapes,
         torch.float8_e4m3fn,
         use_separate_reduction_kernel=True,
     )
-    inline = _make_decode_workspace_layout(
+    inline = make_decode_workspace_layout(
         scratch_shapes,
         torch.float8_e4m3fn,
         use_separate_reduction_kernel=False,
@@ -2527,8 +2572,8 @@ def test_attention_ts_decode_register_reallocation_fits_initial_cta_pool(
     transformed_tmem: bool,
 ) -> None:
     """Padding, active tasks and transforms must fit the initial CTA pool."""
-    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_config import (
-        _active_warp_roles,
+    from flashinfer.attention.prims_ts.variants.decode.kernel.warp_roles import (
+        active_warp_roles,
     )
 
     mixed_precision = q_dtype != kv_dtype
@@ -2551,7 +2596,7 @@ def test_attention_ts_decode_register_reallocation_fits_initial_cta_pool(
     threads = config.threads_per_cta
     requested = 0
     warpgroup_budgets: dict[int, set[int]] = {}
-    for role in _active_warp_roles(config):
+    for role in active_warp_roles(config):
         if role.is_padding:
             budget = config.padding_task_num_registers(
                 role.preferred_warp_idx, role.num_warps
@@ -2590,7 +2635,7 @@ def test_attention_ts_decode_launch_and_plan_reject_unsafe_int32_kv_bound() -> N
             num_kv_heads=1,
             head_dim=64,
             page_size=page_size,
-            max_kv_len=_DECODE_MAX_KV_LEN,
+            max_kv_len=DECODE_MAX_KV_LEN,
             device=device,
         )
         > 0
@@ -2601,7 +2646,7 @@ def test_attention_ts_decode_launch_and_plan_reject_unsafe_int32_kv_bound() -> N
     block_tables = paged_kv_indices.view(1, 1)
     last_page_len = torch.tensor((page_size,), dtype=torch.int32, device=device)
     seq_lens_kv = last_page_len.clone()
-    unsafe_max = _DECODE_MAX_KV_LEN + 1
+    unsafe_max = DECODE_MAX_KV_LEN + 1
 
     with pytest.raises(
         NotImplementedError, match=r"padded FMHA decode K/V coordinates"
@@ -2744,12 +2789,12 @@ def test_attention_ts_decode_wrapper_has_compile_oriented_contract() -> None:
     assert run_parameters["validate"].kind is inspect.Parameter.KEYWORD_ONLY
     assert run_parameters["validate"].default is True
 
-    assert _DecodePlanState.__dataclass_params__.frozen is True
+    assert DecodePlanState.__dataclass_params__.frozen is True
     assert {"batch_size", "max_kv_len", "max_q_len", "seq_lens_kv"}.issubset(
         inspect.signature(BatchDecodePagedTSWrapper.plan).parameters
     )
     request_fields = {"qo_indptr", "block_tables"}
-    assert request_fields.isdisjoint(_DecodePlanState.__dataclass_fields__)
+    assert request_fields.isdisjoint(DecodePlanState.__dataclass_fields__)
 
 
 _FORBIDDEN_DECODE_TUNING_PARAMETERS = frozenset(
@@ -2876,7 +2921,7 @@ def test_attention_ts_decode_bound_wrapper_trace_uses_plan_state():
 
     # A successful plan publishes one frozen state. A minimal stand-in keeps
     # this trace dispatcher contract test CPU-only.
-    wrapper._plan_state = type(
+    wrapper.plan_state = type(
         "_TraceDecodePlanState",
         (),
         {
@@ -3053,7 +3098,7 @@ def _build_decode_resources(cfg):
             smem_allocator,
             tmem_allocator,
             _correction_resources,
-        ) = _build_decode_gen_schedule(
+        ) = build_decode_gen_schedule(
             cfg,
             total_kv_tiles=cfg.total_kv_tiles,
             # Resource construction stores but does not dereference this marker.
@@ -3211,8 +3256,8 @@ def test_attention_ts_decode_prepared_dynamic_block_table_eager_and_graph() -> N
     # This BS8/Hkv1 geometry resolves to fused split-KV on GB300. Starting
     # from nonzero workspace bytes proves preparation owns the sole explicit
     # counter initialization.
-    assert plan._workspace.split_kv_counter.numel() > 1
-    assert not torch.count_nonzero(plan._workspace.split_kv_counter).item()
+    assert plan.workspace.split_kv_counter.numel() > 1
+    assert not torch.count_nonzero(plan.workspace.split_kv_counter).item()
 
     dynamic_q = case.q.clone()
     eager_out = torch.empty_like(representative_out)
@@ -3226,7 +3271,7 @@ def test_attention_ts_decode_prepared_dynamic_block_table_eager_and_graph() -> N
         is eager_out
     )
     _assert_case_correct(eager_out, case)
-    assert not torch.count_nonzero(plan._workspace.split_kv_counter).item()
+    assert not torch.count_nonzero(plan.workspace.split_kv_counter).item()
 
     graph_out = torch.empty_like(representative_out)
     graph = torch.cuda.CUDAGraph()
@@ -3241,7 +3286,7 @@ def test_attention_ts_decode_prepared_dynamic_block_table_eager_and_graph() -> N
     graph.replay()
     torch.cuda.synchronize()
     _assert_case_correct(graph_out, case)
-    assert not torch.count_nonzero(plan._workspace.split_kv_counter).item()
+    assert not torch.count_nonzero(plan.workspace.split_kv_counter).item()
 
     with pytest.raises(ValueError, match="query must preserve"):
         plan.run(
@@ -3358,8 +3403,8 @@ def test_q_token_membership_keep_word16():
     import cutlass.cute as cute
     from cutlass import Int32, Uint32
     from cutlass.cute.runtime import from_dlpack
-    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_resources.smem_resources import (
-        _q_token_membership_keep_word16,
+    from flashinfer.attention.prims_ts.variants.decode.kernel.resources.smem_resources import (
+        q_token_membership_keep_word16,
     )
 
     rows, queries, expected = [], [], []
@@ -3391,7 +3436,7 @@ def test_q_token_membership_keep_word16():
         i = cute.arch.thread_idx()[0] + cute.arch.block_idx()[0] * 128
         if i < output.shape[0]:
             output[i] = Int32(
-                _q_token_membership_keep_word16(
+                q_token_membership_keep_word16(
                     Uint32(words[i, 0]),
                     Uint32(words[i, 1]),
                     Uint32(words[i, 2]),
@@ -3421,13 +3466,14 @@ def test_attention_ts_decode_grouped_keeps_split_reduction(
 ) -> None:
     """Merge grouped BF16 rows with the standard split-KV reducer."""
 
-    from flashinfer.attention.prims_ts import decode as decode_module
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
+    from flashinfer.attention.prims_ts.variants.decode.kernel import (
+        config as fmha_decode_config,
+    )
 
     kv_tokens = max(2528, splits * 256 + 32)
     storage_page_size = 16
     issuers = 8
-    cfg = fmha_decode_config.make_decode_config(
+    cfg = decode_selection.make_decode_config(
         headdim=256,
         args={
             "use_keeps_mma_ab": True,
@@ -3465,7 +3511,7 @@ def test_attention_ts_decode_grouped_keeps_split_reduction(
     )
     assert cfg.splits_kv == splits
     assert cfg.use_separate_reduction_kernel
-    spec = decode_module._decode_launch_spec_from_config(
+    spec = decode_launch.decode_launch_spec_from_config(
         cfg,
         batch_size=1,
         num_qo_heads=12,
@@ -3476,12 +3522,12 @@ def test_attention_ts_decode_grouped_keeps_split_reduction(
             fmha_decode_config.get_max_active_clusters_for_cluster_size(1)
         ),
     )
-    monkeypatch.setattr(
-        decode_module,
-        "_resolve_decode_launch_spec",
+    _patch_decode(
+        monkeypatch,
+        "resolve_decode_launch_spec",
         lambda *_args, **_kwargs: spec,
     )
-    decode_module._get_compiled_decode.cache_clear()
+    decode_launch.get_compiled_decode.cache_clear()
 
     case = _make_decode_case(
         kv_lens=(kv_tokens,),
@@ -3536,7 +3582,7 @@ def test_attention_ts_decode_grouped_keeps_split_reduction(
     )
     workspace = torch.zeros(workspace_size, dtype=torch.uint8, device="cuda")
     try:
-        plan, prepared_output = decode_module._prepare_prims_ts_batch_decode_plan(
+        plan, prepared_output = decode_plan.prepare_batch_decode_plan(
             case.q,
             packed_cache,
             workspace,
@@ -3563,7 +3609,7 @@ def test_attention_ts_decode_grouped_keeps_split_reduction(
         )
         torch.cuda.synchronize()
     finally:
-        decode_module._get_compiled_decode.cache_clear()
+        decode_launch.get_compiled_decode.cache_clear()
 
     assert result is output
     _assert_case_correct(output, case)
@@ -3579,8 +3625,9 @@ def test_attention_ts_decode_q4_keeps_kv128_d256_page_membership(
 ) -> None:
     """Apply each packed page-membership bit to the corresponding Q token."""
 
-    from flashinfer.attention.prims_ts import decode as decode_module
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
+    from flashinfer.attention.prims_ts.variants.decode.kernel import (
+        config as fmha_decode_config,
+    )
 
     storage_page_size = 16
     kv_lens = tuple(kv_tokens - 32 * batch_idx for batch_idx in range(batch_size))
@@ -3600,7 +3647,7 @@ def test_attention_ts_decode_q4_keeps_kv128_d256_page_membership(
         "load_warp_idx": 16,
         "load_num_warps": 8,
     }
-    cfg = fmha_decode_config.make_decode_config(
+    cfg = decode_selection.make_decode_config(
         headdim=256,
         args=config_args,
         seq_len_q=4,
@@ -3619,7 +3666,7 @@ def test_attention_ts_decode_q4_keeps_kv128_d256_page_membership(
         mask_type="causal",
         auto_tuner=False,
     )
-    spec = decode_module._decode_launch_spec_from_config(
+    spec = decode_launch.decode_launch_spec_from_config(
         cfg,
         batch_size=batch_size,
         num_qo_heads=12,
@@ -3630,12 +3677,12 @@ def test_attention_ts_decode_q4_keeps_kv128_d256_page_membership(
             fmha_decode_config.get_max_active_clusters_for_cluster_size(1)
         ),
     )
-    monkeypatch.setattr(
-        decode_module,
-        "_resolve_decode_launch_spec",
+    _patch_decode(
+        monkeypatch,
+        "resolve_decode_launch_spec",
         lambda *_args, **_kwargs: spec,
     )
-    decode_module._get_compiled_decode.cache_clear()
+    decode_launch.get_compiled_decode.cache_clear()
 
     case = _make_decode_case(
         kv_lens=kv_lens,
@@ -3737,7 +3784,7 @@ def test_attention_ts_decode_q4_keeps_kv128_d256_page_membership(
     )
     workspace = torch.zeros(workspace_size, dtype=torch.uint8, device="cuda")
     try:
-        plan, prepared_output = decode_module._prepare_prims_ts_batch_decode_plan(
+        plan, prepared_output = decode_plan.prepare_batch_decode_plan(
             case.q,
             packed_cache,
             workspace,
@@ -3764,7 +3811,7 @@ def test_attention_ts_decode_q4_keeps_kv128_d256_page_membership(
         )
         torch.cuda.synchronize()
     finally:
-        decode_module._get_compiled_decode.cache_clear()
+        decode_launch.get_compiled_decode.cache_clear()
 
     reference = torch.empty_like(output, dtype=torch.float32)
     for batch_idx in range(batch_size):
@@ -3892,18 +3939,18 @@ def test_attention_ts_decode_q128_tmem_p_aliases_consumed_s_region(
     )
     assert cfg.uses_two_inst_tmem_p
     resources, smem_allocator, tmem_allocator = _build_decode_resources(cfg)
-    s0 = resources["tmemS0"]._alloc
-    s1 = resources["tmemS1"]._alloc
-    p0 = resources["smemP0"]._tmem_alloc
-    p1 = resources["smemP1"]._tmem_alloc
-    output = resources["tmemO"]._alloc
+    s0 = resources["tmemS0"].alloc
+    s1 = resources["tmemS1"].alloc
+    p0 = resources["smemP0"].tmem_alloc
+    p1 = resources["smemP1"].tmem_alloc
+    output = resources["tmemO"].alloc
 
     for name in ("tmemSoftmaxLocal0", "tmemSoftmaxLocal1"):
         stats = resources[name]
         if cfg.keeps_stats_via_smem:
-            assert stats._alloc is None
+            assert stats.alloc is None
         else:
-            assert stats._alloc is not None
+            assert stats.alloc is not None
     if cfg.streams_tmem_p_fragments:
         # Streamed P fragments overlay S from its first column so every
         # 16-column P store lands on consumed scores; O leads the layout.
@@ -3917,8 +3964,8 @@ def test_attention_ts_decode_q128_tmem_p_aliases_consumed_s_region(
         assert p1.offset == s1.offset + cfg.tmem_stats_cols
         assert output.offset >= s1.offset + s1.num_columns
     else:
-        stats0 = resources["tmemSoftmaxLocal0"]._alloc
-        stats1 = resources["tmemSoftmaxLocal1"]._alloc
+        stats0 = resources["tmemSoftmaxLocal0"].alloc
+        stats1 = resources["tmemSoftmaxLocal1"].alloc
         assert p0.offset == s0.offset
         assert p1.offset == s1.offset
         assert stats0.offset == s1.offset + s1.num_columns
@@ -3931,8 +3978,8 @@ def test_attention_ts_decode_q128_tmem_p_aliases_consumed_s_region(
     assert p0.offset + p0.num_columns <= s0.offset + s0.num_columns
     assert s1.offset <= p1.offset
     assert p1.offset + p1.num_columns <= s1.offset + s1.num_columns
-    assert resources["smemP0"]._alloc is None
-    assert resources["smemP1"]._alloc is None
+    assert resources["smemP0"].alloc is None
+    assert resources["smemP1"].alloc is None
     assert {"smemK0", "smemK1", "smemV0", "smemV1"} <= resources.keys()
     assert tmem_allocator.total_tmem_columns == cfg.tmem_total_cols <= 512
     _assert_decode_smem_within_capacity(cfg, smem_allocator)
@@ -3945,11 +3992,11 @@ def test_attention_ts_decode_kv256_uses_fragment_ready_p_policy() -> None:
     resources, smem_allocator, _tmem_allocator = _build_decode_resources(cfg)
 
     assert cfg.keeps_stats_via_smem
-    assert resources["tmemSoftmaxLocal0"]._alloc is None
-    assert resources["tmemSoftmaxLocal1"]._alloc is None
-    assert resources["tmemO"]._alloc.offset == 0
-    assert resources["smemP0"]._tmem_alloc.offset == resources["tmemS0"]._alloc.offset
-    assert resources["smemP1"]._tmem_alloc.offset == resources["tmemS1"]._alloc.offset
+    assert resources["tmemSoftmaxLocal0"].alloc is None
+    assert resources["tmemSoftmaxLocal1"].alloc is None
+    assert resources["tmemO"].alloc.offset == 0
+    assert resources["smemP0"].tmem_alloc.offset == resources["tmemS0"].alloc.offset
+    assert resources["smemP1"].tmem_alloc.offset == resources["tmemS1"].alloc.offset
 
     # One score generation advances both P-ready parity and the matching
     # two-stage O completion credit exactly once per instance. These structural
@@ -3963,8 +4010,8 @@ def test_attention_ts_decode_kv256_uses_fragment_ready_p_policy() -> None:
         p = resources[name]
         assert p.pipeline_config is None
         assert p.tmem_o_ref is resources["tmemO"]
-        assert isinstance(p._fragment_ready_alloc, SmemAllocation)
-        assert p._fragment_ready_alloc.size_bytes == (
+        assert isinstance(p.fragment_ready_alloc, SmemAllocation)
+        assert p.fragment_ready_alloc.size_bytes == (
             cfg.num_softmax_score_fragments * 8
         )
     _assert_decode_smem_within_capacity(cfg, smem_allocator)
@@ -4160,7 +4207,7 @@ def test_attention_ts_decode_kv256_uses_dedicated_fragment_exchange(
 ) -> None:
     """Direct KV256 correction owns a compact exchange outside the K/V ring."""
 
-    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_resources.tmem_corr import (
+    from flashinfer.attention.prims_ts.variants.decode.kernel.resources.tmem_corr import (
         TmemCorrResource,
     )
 
@@ -4176,7 +4223,7 @@ def test_attention_ts_decode_kv256_uses_dedicated_fragment_exchange(
     # The tail exchanges 128 float4 stats plus one padded D32 fragment per
     # logical output row, so the buffer no longer has to alias the K/V ring
     # and the load warp can stream the next tile while correction finishes.
-    assert tmem_corr1._kv_tile_256_exchange_entries() * 4 == 11_264
+    assert tmem_corr1.kv_tile_256_exchange_entries() * 4 == 11_264
     assert exchange_alloc.size_bytes == 11_264
 
     if not persistent:
@@ -4201,7 +4248,7 @@ def test_attention_ts_decode_kv256_split_uses_compact_exchange(
 ) -> None:
     """Both KV256 split reducers exchange only 64 logical output rows."""
 
-    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_resources.tmem_corr import (
+    from flashinfer.attention.prims_ts.variants.decode.kernel.resources.tmem_corr import (
         TmemCorrResource,
     )
 
@@ -4222,7 +4269,7 @@ def test_attention_ts_decode_kv256_split_uses_compact_exchange(
     )
     exchange_alloc = tmem_corr1.get_smem_requirements()[-1]
 
-    assert tmem_corr1._kv_tile_256_exchange_entries() * 4 == 11_264
+    assert tmem_corr1.kv_tile_256_exchange_entries() * 4 == 11_264
     assert exchange_alloc.size_bytes == 11_264
 
 
@@ -4230,10 +4277,10 @@ def test_attention_ts_decode_kv256_register_launch_bound_is_amortized() -> None:
     """Only long KV256 mainloops pay for dynamic register hand-off."""
 
     cfg = _make_contiguous_kv256_config()
-    assert _decode_min_blocks_per_mp(cfg, 31 * cfg.tile_size_kv) == 0
-    assert _decode_min_blocks_per_mp(cfg, 31 * cfg.tile_size_kv + 1) == 1
+    assert decode_min_blocks_per_mp(cfg, 31 * cfg.tile_size_kv) == 0
+    assert decode_min_blocks_per_mp(cfg, 31 * cfg.tile_size_kv + 1) == 1
     # Runtime KV lengths cannot amortize, so they always keep the bound.
-    assert _decode_min_blocks_per_mp(cfg, None) == 1
+    assert decode_min_blocks_per_mp(cfg, None) == 1
 
 
 def test_attention_ts_decode_kv256_register_budget_matches_launch_bound() -> None:
@@ -4295,20 +4342,20 @@ def test_attention_ts_decode_q64_keeps_p_in_smem_within_capacity(
     )
     assert not cfg.uses_tmem_p
     resources, smem_allocator, tmem_allocator = _build_decode_resources(cfg)
-    s0 = resources["tmemS0"]._alloc
-    s1 = resources["tmemS1"]._alloc
-    output = resources["tmemO"]._alloc
+    s0 = resources["tmemS0"].alloc
+    s1 = resources["tmemS1"].alloc
+    output = resources["tmemO"].alloc
     for name in ("tmemSoftmaxLocal0", "tmemSoftmaxLocal1"):
         stats = resources[name]
         if cfg.keeps_stats_via_smem:
-            assert stats._alloc is None
+            assert stats.alloc is None
         else:
-            assert stats._alloc is not None
+            assert stats.alloc is not None
     if cfg.keeps_stats_via_smem:
         assert output.offset == 0
     else:
-        stats0 = resources["tmemSoftmaxLocal0"]._alloc
-        stats1 = resources["tmemSoftmaxLocal1"]._alloc
+        stats0 = resources["tmemSoftmaxLocal0"].alloc
+        stats1 = resources["tmemSoftmaxLocal1"].alloc
         assert stats0.offset == 0
         assert stats1.offset == stats0.offset + stats0.num_columns
         assert output.offset == stats1.offset + stats1.num_columns
@@ -4317,9 +4364,9 @@ def test_attention_ts_decode_q64_keeps_p_in_smem_within_capacity(
     assert s1.offset + s1.num_columns == cfg.tmem_total_cols
     for name in ("smemP0", "smemP1"):
         p = resources[name]
-        assert isinstance(p._alloc, SmemAllocation)
-        assert p._alloc.size_bytes == cfg.smem_p_tile_bytes
-        assert p._tmem_alloc is None
+        assert isinstance(p.alloc, SmemAllocation)
+        assert p.alloc.size_bytes == cfg.smem_p_tile_bytes
+        assert p.tmem_alloc is None
     assert "tmemStatsDone0" not in resources
     assert "tmemStatsDone1" not in resources
     assert tmem_allocator.total_tmem_columns == cfg.tmem_total_cols <= 512
@@ -4341,18 +4388,18 @@ def test_attention_ts_decode_d256_staged_tmem_p_has_separate_stats(
     )
     assert cfg.uses_staged_one_inst_tmem_p
     resources, smem_allocator, tmem_allocator = _build_decode_resources(cfg)
-    s = resources["tmemS0"]._alloc
-    p = resources["smemP0"]._tmem_alloc
+    s = resources["tmemS0"].alloc
+    p = resources["smemP0"].tmem_alloc
 
     assert cfg.keeps_stats_via_smem
-    assert resources["tmemSoftmaxLocal0"]._alloc is None
-    assert isinstance(resources["tmemSoftmaxLocal0"]._smem_alloc, SmemAllocation)
+    assert resources["tmemSoftmaxLocal0"].alloc is None
+    assert isinstance(resources["tmemSoftmaxLocal0"].smem_alloc, SmemAllocation)
     assert p.offset == s.offset + cfg.tmem_stats_cols
 
     # Same-warp MMA A reads precede later MMA D writes to the aliased slot.
     # The softmax-local pipeline independently protects the SMEM statistics.
     assert cfg.mma_num_warps == 1
-    assert resources["smemP0"]._alloc is None
+    assert resources["smemP0"].alloc is None
     assert s.offset <= p.offset
     assert p.offset + p.num_columns <= s.offset + s.num_columns
     assert cfg.tmem_total_cols <= tmem_allocator.total_tmem_columns <= 512
@@ -4385,15 +4432,186 @@ def test_attention_ts_decode_nvfp4_defaults_to_transformed_tmem(
     assert cfg.head_dim_kv_stage == 128
     assert cfg.smem_kv_sf_bytes_per_token == headdim // 16
     assert cfg.smem_kv_sf_tile_bytes == cfg.tile_size_kv * headdim // 16
-    assert cfg.smem_kv_storage_tile_bytes == 2 * cfg.smem_kv_tile_bytes
+    # The unpacking B4X16_P64 layout pads every FP4 value to a byte; the
+    # packed payload (dense D512 Q8 default) stores the transferred bytes.
+    assert (
+        cfg.smem_kv_storage_tile_bytes
+        == (1 if cfg.use_packed_nvfp4_raw_payload else 2) * cfg.smem_kv_tile_bytes
+    )
     assert "tmemTransformedKv" in resources
     assert "smemTransformedKv" not in resources
     transformed = resources["tmemTransformedKv"]
-    assert transformed._alloc.num_columns == (
-        cfg.tmem_transformed_kv_stage_cols * cfg.transformed_kv_stages
+    # transformed_kv_stages counts ring slots; a slot holds
+    # transformed_kv_hd_stages_per_slot head-dim stages.
+    assert cfg.tmem_transformed_kv_slot_cols == (
+        cfg.tmem_transformed_kv_stage_cols * cfg.transformed_kv_hd_stages_per_slot
+    )
+    assert transformed.alloc.num_columns == (
+        cfg.tmem_transformed_kv_slot_cols * cfg.transformed_kv_stages
     )
     assert tmem_allocator.total_tmem_columns == cfg.tmem_total_cols <= 512
     _assert_decode_smem_within_capacity(cfg, smem_allocator)
+
+
+def test_attention_ts_decode_nvfp4_d512_q8_groups_transformed_slots() -> None:
+    """Dense D512 Swaps Q8 NVFP4 converts with two warp groups into one TMEM
+    slot per K/V tile; other profiles keep per-head-dim-stage slots."""
+
+    def config(**overrides):
+        return make_decode_config(
+            headdim=512,
+            args=overrides or None,
+            seq_len_q=1,
+            seq_len_kv=32768,
+            batch_size=32,
+            num_heads_q=32,
+            num_heads_kv=4,
+            qkv_dtype=Float8E4M3FN,
+            kv_dtype=Float4E2M1FN,
+            o_dtype=Float16,
+            qkv_layout="pagedKv",
+            num_tokens_per_page=64,
+            auto_tuner=False,
+        )
+
+    cfg = config()
+    assert cfg.tile_size_q == 8 and cfg.store_transformed_kv_in_tmem
+    # Whole-tile packed stages use one converter group (see the policy).
+    assert (cfg.transform_kv_warp_idx, cfg.transform_kv_num_warps) == (16, 4)
+    assert cfg.uses_fused_slot_mma_issue
+    assert cfg.transformed_kv_hd_stages_per_slot == cfg.num_head_dim_stages_kv == 4
+    assert cfg.tmem_transformed_kv_slot_cols == 4 * cfg.tmem_transformed_kv_stage_cols
+    assert cfg.transformed_kv_stages >= 2
+    assert cfg.tmem_total_cols <= 512
+    # Whole-tile packed raw stages: one raw stage per K or V tile holding all
+    # four packed D128 slices plus the scale rows once.
+    assert cfg.use_packed_nvfp4_raw_payload and cfg.use_whole_tile_nvfp4_raw_stage
+    assert cfg.num_raw_kv_head_dim_stages == 1
+    assert cfg.smem_kv_tile_bytes == cfg.tile_size_kv * 512 // 2
+    assert cfg.raw_nvfp4_slice_bytes == cfg.tile_size_kv * 128 // 2
+    assert cfg.permutes_nvfp4_v_rows
+    assert 2 <= cfg.kv_stages <= 4
+    # The dense packed multiply keeps K in logical order. The even-then-odd
+    # order is opt-in; persistent schedules derive Q descriptors on several
+    # paths, so it stays off there (both sides read the same property).
+    assert not cfg.use_permuted_packed_k_order
+    assert config(use_permuted_packed_k_order=True).uses_permuted_packed_k_order
+    persistent = config(use_persistent_scheduler=True)
+    assert not persistent.uses_permuted_packed_k_order
+    assert not config(
+        use_persistent_scheduler=True, use_permuted_packed_k_order=True
+    ).uses_permuted_packed_k_order
+    # Fused slot issue needs a routed Q descriptor; schedules that derive Q
+    # from q_ref keep per-stage issue.
+    assert persistent.uses_fused_slot_mma_issue == (not persistent.uses_q_desc_ref)
+    # Explicit two-group override still resolves (the edit 1 layout).
+    assert config(transform_kv_num_warps=8).transform_kv_num_warps == 8
+    resources, smem_allocator, tmem_allocator = _build_decode_resources(cfg)
+    assert resources["tmemTransformedKv"].alloc.num_columns == (
+        cfg.tmem_transformed_kv_slot_cols * cfg.transformed_kv_stages
+    )
+    assert tmem_allocator.total_tmem_columns == cfg.tmem_total_cols <= 512
+    _assert_decode_smem_within_capacity(cfg, smem_allocator)
+
+    # Explicit per-stage slots remain available.
+    assert (
+        config(transformed_kv_hd_stages_per_slot=1).transformed_kv_hd_stages_per_slot
+        == 1
+    )
+    # An explicit ring depth keeps counting head-dim stages, as before slots
+    # were grouped, and stays within the TMEM budget.
+    for depth in (4, 8):
+        pinned = config(transformed_kv_stages=depth)
+        assert pinned.transformed_kv_stages == depth
+        assert pinned.transformed_kv_hd_stages_per_slot == 1
+        assert pinned.tmem_total_cols <= 512
+    # The packed/whole-tile defaults belong to the TMEM converter; an explicit
+    # SMEM converter keeps one four-warp group and per-stage staging.
+    smem = config(store_transformed_kv_in_tmem=False)
+    assert not smem.store_transformed_kv_in_tmem
+    assert (smem.transform_kv_warp_idx, smem.transform_kv_num_warps) == (4, 4)
+    assert smem.transformed_kv_hd_stages_per_slot == 1
+    assert not (
+        smem.use_packed_nvfp4_raw_payload
+        or smem.use_whole_tile_nvfp4_raw_stage
+        or smem.use_permuted_packed_k_order
+        or smem.use_fused_slot_mma_issue
+    )
+    # Grouping must divide the head-dim stages.
+    with pytest.raises(ValueError, match="transformed_kv_hd_stages_per_slot"):
+        config(transformed_kv_hd_stages_per_slot=3)
+
+
+def test_attention_ts_decode_nvfp4_d512_keeps_ring_depths_fit() -> None:
+    """D512 grouped Keeps NVFP4 converted-ring depths and raw depth fit SMEM."""
+
+    def config(**overrides):
+        return make_decode_config(
+            headdim=512,
+            args={
+                "use_keeps_mma_ab": True,
+                "groups_tokens_heads_q": True,
+                "tile_size_q": 64,
+                "use_persistent_scheduler": False,
+                **overrides,
+            },
+            seq_len_q=8,
+            seq_len_kv=32768,
+            batch_size=8,
+            num_heads_q=32,
+            num_heads_kv=4,
+            q_dtype=Float8E4M3FN,
+            k_dtype=Float4E2M1FN,
+            v_dtype=Float4E2M1FN,
+            o_dtype=BFloat16,
+            qkv_layout="pagedKv",
+            num_tokens_per_page=64,
+            mask_type="causal",
+            split_kv_mode="disabled",
+            auto_tuner=False,
+        )
+
+    cfg = config()
+    assert cfg.keeps_o_uses_lane_panels and cfg.uses_stage_sliced_nvfp4_sf
+    assert (cfg.transformed_kv_stages, cfg.transformed_v_stages) == (4, 3)
+    # K/V rows stay in logical order unless the even-then-odd order is opted in.
+    assert not (cfg.uses_permuted_packed_k_order or cfg.uses_permuted_packed_v_order)
+    opted = config(use_permuted_packed_k_order=True, use_permuted_packed_v_order=True)
+    assert opted.uses_permuted_packed_k_order and opted.uses_permuted_packed_v_order
+    # An explicit V depth of zero shares the K depth; three slots each fit.
+    shared = config(transformed_v_stages=0)
+    assert (shared.transformed_kv_stages, shared.transformed_v_stages) == (3, 0)
+    # The inferred raw depth reserves both converted rings and keeps complete
+    # head-dim rounds, so an explicit launch at that depth still fits.
+    raw_stages = cfg.infer_kv_stages(cap_kv_staging=False)
+    assert raw_stages % (2 * cfg.num_head_dim_stages_kv) == 0
+    for checked in (cfg, shared, config(kv_stages=raw_stages)):
+        _, smem_allocator, _ = _build_decode_resources(checked)
+        _assert_decode_smem_within_capacity(checked, smem_allocator)
+
+
+def test_attention_ts_decode_whole_tile_nvfp4_stage_requires_full_slices() -> None:
+    """Whole-tile NVFP4 staging copies full D128 slices, so D192 is rejected."""
+    with pytest.raises(ValueError, match="use_whole_tile_nvfp4_raw_stage"):
+        make_decode_config(
+            headdim=192,
+            args={
+                "head_dim_per_stage_kv": 128,
+                "use_packed_nvfp4_raw_payload": True,
+                "use_whole_tile_nvfp4_raw_stage": True,
+            },
+            seq_len_q=1,
+            seq_len_kv=4096,
+            batch_size=4,
+            num_heads_q=8,
+            num_heads_kv=1,
+            qkv_dtype=Float8E4M3FN,
+            kv_dtype=Float4E2M1FN,
+            o_dtype=Float16,
+            qkv_layout="pagedKv",
+            num_tokens_per_page=8,
+            auto_tuner=False,
+        )
 
 
 @pytest.mark.parametrize(
@@ -4406,16 +4624,12 @@ def test_attention_ts_decode_nvfp4_defaults_to_transformed_tmem(
     ),
 )
 def test_attention_ts_mixed_dtype_contract(q_dtype, kv_dtype, out_dtype):
-    from flashinfer.attention.prims_ts import decode as decode_module
-
-    decode_module._validate_dtype_pair(q_dtype, kv_dtype, kv_dtype, out_dtype)
+    decode_validation.validate_dtype_pair(q_dtype, kv_dtype, kv_dtype, out_dtype)
 
 
 def test_attention_ts_rejects_unsupported_fp16_q_fp8_kv():
-    from flashinfer.attention.prims_ts import decode as decode_module
-
     with pytest.raises(NotImplementedError, match=r"BF16 Q \+ FP8 K/V"):
-        decode_module._validate_dtype_pair(
+        decode_validation.validate_dtype_pair(
             torch.float16,
             torch.float8_e4m3fn,
             torch.float8_e4m3fn,
@@ -4464,13 +4678,11 @@ def test_attention_ts_decode_mixed_wide_heads_use_swaps_fallback(
 ):
     """Wide mixed-precision groups must avoid unsupported D256 Keeps profiles."""
 
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
-
-    monkeypatch.setattr(
-        fmha_decode_config, "_select_auto_launch_mode", lambda **_kwargs: "static"
+    _patch_decode_config(
+        monkeypatch, "select_auto_launch_mode", lambda **_kwargs: "static"
     )
-    monkeypatch.setattr(
-        fmha_decode_config,
+    _patch_decode_config(
+        monkeypatch,
         "get_max_active_clusters_for_cluster_size",
         lambda _cluster_size: 148,
     )
@@ -4518,29 +4730,35 @@ def test_attention_ts_decode_rejects_mismatched_o_stages_and_kv_insts():
 
 
 def test_attention_ts_nvfp4_cache_contract():
-    from flashinfer.attention.prims_ts import decode as decode_module
+    from flashinfer.attention.prims_ts.common import paged_kv
 
     packed = torch.empty((2, 1, 64, 32), dtype=torch.uint8)
     scales = torch.empty((2, 1, 64, 4), dtype=torch.float8_e4m3fn)
-    normalized = decode_module._normalize_paged_kv_cache(
+    normalized = paged_kv.normalize_paged_kv_cache(
         (packed, packed),
         expected_device=packed.device,
         logical_head_dim=64,
     )
     assert normalized[5] == 64
-    k_sf, v_sf, k_sf_page_stride, v_sf_page_stride = (
-        decode_module._normalize_paged_kv_scale_factors(
-            (scales, scales),
-            k_cache=packed,
-            logical_head_dim=64,
-        )
+    k_sf, v_sf, k_sf_strides, v_sf_strides = paged_kv.normalize_paged_kv_scale_factors(
+        (scales, scales),
+        k_cache=packed,
+        logical_head_dim=64,
     )
     assert k_sf is scales
     assert v_sf is scales
-    assert k_sf_page_stride == scales.stride(0)
-    assert v_sf_page_stride == scales.stride(0)
+    assert k_sf_strides == v_sf_strides == scales.stride()[:3]
+    # D64 scale rows (4 bytes) are copied several tokens per TMA box row, so
+    # they must be token-contiguous; a transposed token-major view is not.
+    token_major = torch.empty((2, 64, 2, 4), dtype=torch.float8_e4m3fn)
+    with pytest.raises(ValueError, match="token-contiguous"):
+        paged_kv.normalize_paged_kv_scale_factors(
+            (token_major.transpose(1, 2),) * 2,
+            k_cache=torch.empty((2, 2, 64, 32), dtype=torch.uint8),
+            logical_head_dim=64,
+        )
     with pytest.raises(ValueError, match="requires kv_scale_factors"):
-        decode_module._normalize_paged_kv_scale_factors(
+        paged_kv.normalize_paged_kv_scale_factors(
             None,
             k_cache=packed,
             logical_head_dim=64,
@@ -4593,7 +4811,10 @@ def _check_workspace_and_graph(
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         run_with_workspace(False)
+    # Clear the eager result so a replay that writes nothing cannot pass.
+    explicit_out.fill_(float("nan"))
     graph.replay()
+    torch.cuda.synchronize()
     _assert_case_correct(explicit_out, case)
 
     plan = prepare_prims_ts_batch_decode_with_kv_cache(
@@ -4622,43 +4843,18 @@ def _check_workspace_and_graph(
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         run_plan()
+    explicit_out.fill_(float("nan"))
     graph.replay()
+    torch.cuda.synchronize()
     _assert_case_correct(explicit_out, case)
 
 
-@_REQUIRES_PRIMTS_GPU
-@pytest.mark.parametrize("batch_size", [1, 4], ids=lambda value: f"b{value}")
-@pytest.mark.parametrize(
-    "seq_len_kv",
-    [128, 2048, 4096, 8192],
-    ids=lambda value: f"kv{value}",
-)
-@pytest.mark.parametrize(
-    "seq_len_q",
-    [1, 4, 8],
-    ids=lambda value: f"q{value}",
-)
-@pytest.mark.parametrize(
-    ("num_qo_heads", "num_kv_heads"),
-    [(32, 4)],
-    ids=["gqa32x4"],
-)
-@pytest.mark.parametrize(
-    "head_dim,page_size,qkv_dtype",
-    [
-        pytest.param(d, p, kind, id=f"d{d}-p{p}-{kind}")
-        for d in (64, 128, 256, 512)
-        for p in (16, 64)
-        for kind in (
-            "bf16q-fp8kv",
-            "bf16q-nvfp4kv",
-            "fp8q-nvfp4kv",
-            "fp8q-nvfp4kv-bf16o",
-        )
-        if not (d == 64 and p == 16 and "nvfp4" in kind)
-    ],
-)
-def test_attention_ts_decode_mixed_precision(
+_MixedPrecisionKind = Literal[
+    "bf16q-fp8kv", "bf16q-nvfp4kv", "fp8q-nvfp4kv", "fp8q-nvfp4kv-bf16o"
+]
+
+
+def run_mixed_precision_decode_case(
     batch_size: int,
     seq_len_kv: int,
     seq_len_q: int,
@@ -4666,10 +4862,13 @@ def test_attention_ts_decode_mixed_precision(
     num_kv_heads: int,
     head_dim: int,
     page_size: int,
-    qkv_dtype: Literal[
-        "bf16q-fp8kv", "bf16q-nvfp4kv", "fp8q-nvfp4kv", "fp8q-nvfp4kv-bf16o"
-    ],
+    qkv_dtype: _MixedPrecisionKind,
 ):
+    """Check one mixed-precision decode case on every public entry point.
+
+    Shared with test_attention_ts_decode_mixed_precision.py, which holds the
+    full grid in its own file so it gets its own CI time budget.
+    """
     dtype_dict = {
         "bf16q-fp8kv": (torch.bfloat16, _FP8, torch.bfloat16),
         "bf16q-nvfp4kv": (torch.bfloat16, torch.uint8, torch.bfloat16),
@@ -4683,7 +4882,7 @@ def test_attention_ts_decode_mixed_precision(
         # FP8-P rounding follows each split's local max. Model the actual
         # schedule after dequantizing NVFP4, just as homogeneous FP8 tests do.
         kv_dtype_key = "float4_e2m1fn" if kv_dtype == torch.uint8 else "float8_e4m3fn"
-        reference_spec = _resolve_decode_launch_spec(
+        reference_spec = resolve_decode_launch_spec(
             torch.cuda.current_device(),
             batch_size,
             num_qo_heads,
@@ -4765,6 +4964,39 @@ def test_attention_ts_decode_mixed_precision(
 
 
 @_REQUIRES_PRIMTS_GPU
+@pytest.mark.parametrize(
+    "head_dim,page_size,qkv_dtype",
+    [
+        (128, 4, "fp8q-nvfp4kv-bf16o"),
+        (128, 8, "fp8q-nvfp4kv-bf16o"),
+        (256, 4, "fp8q-nvfp4kv-bf16o"),
+        (256, 4, "fp8q-nvfp4kv"),
+        (256, 4, "bf16q-nvfp4kv"),
+    ],
+    ids=lambda value: str(value),
+)
+def test_attention_ts_decode_nvfp4_small_page_scale_fragments(
+    head_dim: int, page_size: int, qkv_dtype: str
+):
+    """Scale fragments below 128 bytes occupy padded SMEM slots.
+
+    Every converter, including the row-per-thread Keeps FP8 converter that
+    FP8 Q with BF16 output selects here, must skip that padding.
+    """
+    assert page_size * head_dim // 16 < 128
+    run_mixed_precision_decode_case(
+        batch_size=8,
+        seq_len_kv=2048,
+        seq_len_q=8,
+        num_qo_heads=32,
+        num_kv_heads=4,
+        head_dim=head_dim,
+        page_size=page_size,
+        qkv_dtype=qkv_dtype,
+    )
+
+
+@_REQUIRES_PRIMTS_GPU
 @pytest.mark.parametrize("out_dtype", (torch.bfloat16, torch.float16))
 def test_attention_ts_decode_nvfp4_padded_scale_page_stride(out_dtype):
     """Consume zero-copy scale views embedded in a larger physical page."""
@@ -4778,7 +5010,7 @@ def test_attention_ts_decode_nvfp4_padded_scale_page_stride(out_dtype):
     q_dtype = _FP8
     kv_dtype = torch.uint8
     # FP8-P rounding follows each split's local max; model the planned split.
-    reference_spec = _resolve_decode_launch_spec(
+    reference_spec = resolve_decode_launch_spec(
         torch.cuda.current_device(),
         batch_size,
         num_qo_heads,
@@ -4866,11 +5098,9 @@ def test_attention_ts_decode_mixed_precision_more_loaders_than_pages(
     monkeypatch, q_dtype, kv_dtype, out_dtype
 ):
     """Inactive loader warps must not duplicate payload or scale-factor copies."""
-    from flashinfer.attention.prims_ts import decode as decode_module
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
 
-    decode_module._resolve_decode_launch_spec.cache_clear()
-    original_make_decode_config = fmha_decode_config.make_decode_config
+    decode_launch.resolve_decode_launch_spec.cache_clear()
+    original_make_decode_config = decode_selection.make_decode_config
 
     def make_multiwarp_config(*args, **kwargs):
         # Config sources are layered; the last layer takes precedence.
@@ -4886,11 +5116,11 @@ def test_attention_ts_decode_mixed_precision_more_loaders_than_pages(
         assert cfg.tile_size_kv // cfg.num_tokens_per_page < cfg.load_num_warps
         return cfg
 
-    monkeypatch.setattr(fmha_decode_config, "make_decode_config", make_multiwarp_config)
-    monkeypatch.setattr(
-        decode_module,
-        "_resolve_decode_launch_spec",
-        decode_module._resolve_decode_launch_spec.__wrapped__,
+    _patch_decode_config(monkeypatch, "make_decode_config", make_multiwarp_config)
+    _patch_decode(
+        monkeypatch,
+        "resolve_decode_launch_spec",
+        decode_launch.resolve_decode_launch_spec.__wrapped__,
     )
     case, kv_scale_factors = _make_mixed_precision_decode_case(
         batch_size=1,
@@ -5033,8 +5263,6 @@ def test_attention_ts_decode_one_shot_forwards_split_kv(
 
     from unittest.mock import Mock
 
-    from flashinfer.attention.prims_ts import decode as decode_module
-
     q = torch.empty((1, 8, 64), dtype=torch.bfloat16)
     storage_head_dim = 32 if k_dtype == torch.uint8 else 64
     cache = torch.empty((1, 1, 32, storage_head_dim), dtype=k_dtype)
@@ -5048,7 +5276,7 @@ def test_attention_ts_decode_one_shot_forwards_split_kv(
     block_tables = torch.zeros((1, 1), dtype=torch.int32)
     workspace = torch.empty(128, dtype=torch.int8)
     wrapper = Mock()
-    wrapper._require_plan_state.return_value = SimpleNamespace(
+    wrapper.require_plan_state.return_value = SimpleNamespace(
         workspace_layout=SimpleNamespace(
             partial_stats=SimpleNamespace(byte_offset=0, byte_size=0),
             split_kv_counter=SimpleNamespace(byte_size=0),
@@ -5056,19 +5284,17 @@ def test_attention_ts_decode_one_shot_forwards_split_kv(
     )
     workspace_size = Mock(return_value=workspace.numel())
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    monkeypatch.setattr(
-        decode_module, "BatchDecodePagedTSWrapper", Mock(return_value=wrapper)
+    _patch_decode(monkeypatch, "BatchDecodePagedTSWrapper", Mock(return_value=wrapper))
+    _patch_decode(
+        monkeypatch, "get_prims_ts_batch_decode_workspace_size", workspace_size
     )
-    monkeypatch.setattr(
-        decode_module, "get_prims_ts_batch_decode_workspace_size", workspace_size
+    _patch_decode(
+        monkeypatch, "validate_block_table_metadata", lambda *_: (q.device, 1, 1)
     )
-    monkeypatch.setattr(
-        decode_module, "_validate_block_table_metadata", lambda *_: (q.device, 1, 1)
-    )
-    monkeypatch.setattr(decode_module, "_validate_q", lambda *_, **__: None)
-    monkeypatch.setattr(
-        decode_module,
-        "_normalize_paged_kv_cache_views",
+    _patch_decode(monkeypatch, "validate_q", lambda *_, **__: None)
+    _patch_decode(
+        monkeypatch,
+        "normalize_paged_kv_cache_views",
         lambda *_, **__: (cache, v_cache, 1, 1, 32, 64),
     )
 
@@ -5110,10 +5336,8 @@ def test_attention_ts_decode_run_validate_false_skips_explicit_checks(
 ) -> None:
     """The trusted run path canonicalizes and launches without validators."""
 
-    from flashinfer.attention.prims_ts import decode as decode_module
-
     wrapper = BatchDecodePagedTSWrapper()
-    wrapper._plan_state = type(
+    wrapper.plan_state = type(
         "_TrustedDecodePlanState",
         (),
         {
@@ -5142,20 +5366,20 @@ def test_attention_ts_decode_run_validate_false_skips_explicit_checks(
     def fail_validation(*_args, **_kwargs):
         raise AssertionError("explicit validation must be skipped")
 
-    monkeypatch.setattr(
-        decode_module,
-        "_validate_block_table_metadata",
+    _patch_decode(
+        monkeypatch,
+        "validate_block_table_metadata",
         fail_validation,
     )
-    monkeypatch.setattr(decode_module, "_prepare_decode_runtime", fail_validation)
-    monkeypatch.setattr(
-        decode_module,
-        "_validate_decode_run_metadata_values",
+    _patch_decode(monkeypatch, "prepare_decode_runtime", fail_validation)
+    _patch_decode(
+        monkeypatch,
+        "validate_decode_run_metadata_values",
         fail_validation,
     )
-    monkeypatch.setattr(
-        decode_module,
-        "_prepare_decode_runtime_unchecked",
+    _patch_decode(
+        monkeypatch,
+        "prepare_decode_runtime_unchecked",
         lambda *_args, **_kwargs: runtime,
     )
 
@@ -5164,7 +5388,7 @@ def test_attention_ts_decode_run_validate_false_skips_explicit_checks(
             fail_validation()
         return output
 
-    monkeypatch.setattr(decode_module, "_launch_decode", launch)
+    _patch_decode(monkeypatch, "launch_decode", launch)
 
     assert (
         wrapper.run(
@@ -5184,10 +5408,8 @@ def test_attention_ts_decode_run_validates_control_and_q_mode(
 ) -> None:
     """Validation control is Boolean and Q offsets follow the planned mode."""
 
-    from flashinfer.attention.prims_ts import decode as decode_module
-
     wrapper = BatchDecodePagedTSWrapper()
-    wrapper._plan_state = type(
+    wrapper.plan_state = type(
         "_DecodeQModePlanState",
         (),
         {
@@ -5204,15 +5426,15 @@ def test_attention_ts_decode_run_validates_control_and_q_mode(
     with pytest.raises(TypeError, match="validate must be a bool"):
         wrapper.run(*args, validate=1)
 
-    monkeypatch.setattr(
-        decode_module,
-        "_validate_block_table_metadata",
+    _patch_decode(
+        monkeypatch,
+        "validate_block_table_metadata",
         lambda *_args, **_kwargs: (torch.device("cuda:0"), 2, 1),
     )
     with pytest.raises(ValueError, match="qo_indptr is required"):
         wrapper.run(*args)
 
-    wrapper._plan_state = type(
+    wrapper.plan_state = type(
         "_DecodeQModePlanState",
         (),
         {
@@ -5249,7 +5471,7 @@ def test_attention_ts_decode_runtime_owned_seq_lens_remain_dynamic_in_graph() ->
     )
     wrapper = BatchDecodePagedTSWrapper()
     wrapper.plan(case.q.device, 1, 8, 1, 64, 16, 128)
-    policy = dict(wrapper._policy)
+    policy = dict(wrapper.policy)
     assert policy["kv_prefix_mode"] == "dynamic"
     assert policy["kv_lengths_mode"] == "dynamic"
 
@@ -5373,7 +5595,7 @@ def test_attention_ts_decode_block_table_structure_accepts_padded_rows() -> None
 
     assert block_tables.shape == (2, 2)
     assert block_tables.stride() == (4, 1)
-    assert _validate_block_table_metadata(block_tables, seq_lens_kv) == (
+    assert validate_block_table_metadata(block_tables, seq_lens_kv) == (
         seq_lens_kv.device,
         2,
         2,
@@ -5381,13 +5603,13 @@ def test_attention_ts_decode_block_table_structure_accepts_padded_rows() -> None
 
     noncompact_rows = backing[:, ::2]
     with pytest.raises(ValueError, match="contiguous within each row"):
-        _validate_block_table_metadata(noncompact_rows, seq_lens_kv)
+        validate_block_table_metadata(noncompact_rows, seq_lens_kv)
 
     overlapping_rows = torch.empty(3, dtype=torch.int32, device=device).as_strided(
         (2, 2), (1, 1)
     )
     with pytest.raises(ValueError, match="rows must not overlap"):
-        _validate_block_table_metadata(overlapping_rows, seq_lens_kv)
+        validate_block_table_metadata(overlapping_rows, seq_lens_kv)
 
 
 @pytest.mark.parametrize(
@@ -5501,18 +5723,16 @@ def test_attention_ts_decode_rejects_per_request_causal_q_longer_than_kv(
 def test_attention_ts_decode_device_resolution_does_not_validate(
     monkeypatch, device, expected
 ):
-    from flashinfer.attention.prims_ts import decode as decode_module
+    from flashinfer.attention.prims_ts.common import tensors
 
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
 
     def unexpected_validation(*_args, **_kwargs):
         pytest.fail("device resolution must not check runtime CUDA support")
 
-    monkeypatch.setattr(
-        decode_module, "_validate_runtime_device", unexpected_validation
-    )
+    monkeypatch.setattr(tensors, "validate_runtime_device", unexpected_validation)
     monkeypatch.setattr(torch.cuda, "get_device_capability", unexpected_validation)
-    resolved, device_index = decode_module._resolve_cuda_device(device)
+    resolved, device_index = tensors.resolve_cuda_device(device)
     assert resolved == torch.device(expected)
     assert device_index == resolved.index
 
@@ -5567,9 +5787,11 @@ def test_attention_ts_decode_auto_launch_persists_only_above_one_sm_wave(
 ):
     """A partial second CTA wave is the general persistence boundary."""
 
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
-    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_config import (
-        _select_auto_launch_mode,
+    from flashinfer.attention.prims_ts.variants.decode.kernel import (
+        config as fmha_decode_config,
+    )
+    from flashinfer.attention.prims_ts.variants.decode.kernel.selection import (
+        select_auto_launch_mode,
     )
 
     class _FourSmHardware:
@@ -5578,7 +5800,7 @@ def test_attention_ts_decode_auto_launch_persists_only_above_one_sm_wave(
 
     monkeypatch.setattr(fmha_decode_config.utils, "HardwareInfo", _FourSmHardware)
     modes = tuple(
-        _select_auto_launch_mode(
+        select_auto_launch_mode(
             batch_size=ctas,
             num_heads_kv=1,
             seq_len_kv=128,
@@ -5604,7 +5826,9 @@ def test_attention_ts_decode_auto_split_threshold_scales_with_kv_tile(
 ) -> None:
     """Equivalent scheduled KV work reaches split at either tile width."""
 
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
+    from flashinfer.attention.prims_ts.variants.decode.kernel import (
+        config as fmha_decode_config,
+    )
 
     class _FourSmHardware:
         def get_device_multiprocessor_count(self) -> int:
@@ -5613,7 +5837,7 @@ def test_attention_ts_decode_auto_split_threshold_scales_with_kv_tile(
     monkeypatch.setattr(fmha_decode_config.utils, "HardwareInfo", _FourSmHardware)
 
     modes = tuple(
-        fmha_decode_config._select_auto_launch_mode(
+        decode_selection.select_auto_launch_mode(
             batch_size=1,
             num_heads_kv=1,
             seq_len_kv=seq_len_kv,
@@ -5634,7 +5858,7 @@ def test_attention_ts_decode_config_accepts_arbitrary_positive_q_length(
     """The public fixed-Q geometry is not restricted to power-of-two lengths."""
 
     from cutlass import BFloat16
-    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_config import (
+    from flashinfer.attention.prims_ts.variants.decode.kernel.selection import (
         make_decode_config,
     )
 
@@ -5746,15 +5970,13 @@ def test_attention_ts_decode_config_requires_positive_head_counts(
 def _make_auto_kv_tile_config(monkeypatch, **overrides):
     """Resolve one automatic KV-tile candidate without compiling a kernel."""
 
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
-
-    monkeypatch.setattr(
-        fmha_decode_config,
-        "_select_auto_launch_mode",
+    _patch_decode_config(
+        monkeypatch,
+        "select_auto_launch_mode",
         lambda **_kwargs: "static",
     )
-    monkeypatch.setattr(
-        fmha_decode_config,
+    _patch_decode_config(
+        monkeypatch,
         "get_max_active_clusters_for_cluster_size",
         lambda _cluster_size: 148,
     )
@@ -5774,7 +5996,7 @@ def _make_auto_kv_tile_config(monkeypatch, **overrides):
         "mask_type": "dense",
         "auto_tuner": True,
     }
-    return fmha_decode_config.make_decode_config(**{**kwargs, **overrides})
+    return decode_selection.make_decode_config(**{**kwargs, **overrides})
 
 
 def test_attention_ts_decode_cluster_preserves_resident_fanout(monkeypatch):
@@ -5783,12 +6005,12 @@ def test_attention_ts_decode_cluster_preserves_resident_fanout(monkeypatch):
 
     _mock_decode_hardware(monkeypatch)
     monkeypatch.setattr(torch.cuda, "device", lambda *_a, **_k: nullcontext())
-    monkeypatch.setattr(
-        fmha_decode_config,
+    _patch_decode_config(
+        monkeypatch,
         "get_max_active_clusters_for_cluster_size",
         lambda size: 152 // size,
     )
-    spec = _resolve_decode_launch_spec.__wrapped__(
+    spec = resolve_decode_launch_spec.__wrapped__(
         0,
         32,
         16,
@@ -5996,17 +6218,15 @@ def test_attention_ts_decode_auto_kv_tile_policy(
 ) -> None:
     """Cover KV/Q composition at utilization and compatibility boundaries."""
 
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
-
     events = []
     launch_kv_tiles = []
     launch_persistent_flags = []
     q_cost_kv_tiles = []
     grouped_q_selections = []
-    original_q_selector = fmha_decode_config._apply_auto_grouped_q_mma_config
-    original_kv_promoter = fmha_decode_config._try_apply_auto_kv256_profile
-    original_launch_selector = fmha_decode_config._apply_auto_launch_mode
-    original_make_q_recipe = fmha_decode_config.make_grouped_q_launch_candidate
+    original_q_selector = decode_selection.apply_auto_grouped_q_mma_config
+    original_kv_promoter = decode_selection.try_apply_auto_kv256_profile
+    original_launch_selector = decode_selection.apply_auto_launch_mode
+    original_make_q_recipe = decode_selection.make_grouped_q_launch_candidate
 
     def _spy_q_selector(*args, **kwargs):
         events.append("q")
@@ -6030,24 +6250,24 @@ def test_attention_ts_decode_auto_kv_tile_policy(
         launch_persistent_flags.append(args[0].use_persistent_scheduler)
         return original_launch_selector(*args, **kwargs)
 
-    monkeypatch.setattr(
-        fmha_decode_config,
-        "_apply_auto_grouped_q_mma_config",
+    _patch_decode_config(
+        monkeypatch,
+        "apply_auto_grouped_q_mma_config",
         _spy_q_selector,
     )
-    monkeypatch.setattr(
-        fmha_decode_config,
-        "_try_apply_auto_kv256_profile",
+    _patch_decode_config(
+        monkeypatch,
+        "try_apply_auto_kv256_profile",
         _spy_kv_promoter,
     )
-    monkeypatch.setattr(
-        fmha_decode_config,
+    _patch_decode_config(
+        monkeypatch,
         "make_grouped_q_launch_candidate",
         _spy_make_q_recipe,
     )
-    monkeypatch.setattr(
-        fmha_decode_config,
-        "_apply_auto_launch_mode",
+    _patch_decode_config(
+        monkeypatch,
+        "apply_auto_launch_mode",
         _spy_launch_selector,
     )
     cfg = _make_auto_kv_tile_config(monkeypatch, **overrides)
@@ -6087,7 +6307,7 @@ def test_attention_ts_decode_auto_config_selection_is_device_agnostic(monkeypatc
 def test_attention_ts_decode_split_work_floor_is_explicit() -> None:
     """Specialized bounded routes may lower the dense split-work floor."""
 
-    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_config import (
+    from flashinfer.attention.prims_ts.variants.decode.kernel.selection import (
         select_splits_kv,
     )
 
@@ -6179,7 +6399,7 @@ def test_dense_split_control_graph_and_workspace(dtype, packed, split_kv):
         max_q_len=sq,
     )
     if not split_kv:
-        assert not dict(wrapper._policy)["use_split_kv"]
+        assert not dict(wrapper.policy)["use_split_kv"]
 
     from flashinfer.fi_trace import fi_trace
 
@@ -6239,28 +6459,25 @@ def test_attention_ts_decode_public_sq1_head_band_stays_kv128(monkeypatch) -> No
 
     from contextlib import nullcontext
 
-    from flashinfer.attention.prims_ts import decode as decode_module
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
-
-    monkeypatch.setattr(
-        fmha_decode_config,
-        "_select_auto_launch_mode",
+    _patch_decode_config(
+        monkeypatch,
+        "select_auto_launch_mode",
         lambda **_kwargs: "gmem_reduction",
     )
-    monkeypatch.setattr(
-        fmha_decode_config,
+    _patch_decode_config(
+        monkeypatch,
         "select_splits_kv",
         lambda **_kwargs: 4,
     )
-    monkeypatch.setattr(
-        fmha_decode_config,
+    _patch_decode_config(
+        monkeypatch,
         "get_max_active_clusters_for_cluster_size",
         lambda cluster_size: 148 // cluster_size,
     )
     make_config_calls = []
     kv_q_candidates = []
-    original_make_decode_config = fmha_decode_config.make_decode_config
-    original_kv_promoter = fmha_decode_config._try_apply_auto_kv256_profile
+    original_make_decode_config = decode_selection.make_decode_config
+    original_kv_promoter = decode_selection.try_apply_auto_kv256_profile
 
     def _record_make_decode_config(*args, **kwargs):
         cfg = original_make_decode_config(*args, **kwargs)
@@ -6271,20 +6488,20 @@ def test_attention_ts_decode_public_sq1_head_band_stays_kv128(monkeypatch) -> No
         kv_q_candidates.append(q_candidate)
         return original_kv_promoter(*args, q_candidate=q_candidate, **kwargs)
 
-    monkeypatch.setattr(
-        fmha_decode_config,
+    _patch_decode_config(
+        monkeypatch,
         "make_decode_config",
         _record_make_decode_config,
     )
-    monkeypatch.setattr(
-        fmha_decode_config,
-        "_try_apply_auto_kv256_profile",
+    _patch_decode_config(
+        monkeypatch,
+        "try_apply_auto_kv256_profile",
         _record_kv_promoter,
     )
     monkeypatch.setattr(torch.cuda, "device", lambda *_args, **_kwargs: nullcontext())
-    decode_module._resolve_decode_launch_spec.cache_clear()
+    decode_launch.resolve_decode_launch_spec.cache_clear()
     try:
-        public_spec = decode_module._resolve_decode_launch_spec(
+        public_spec = decode_launch.resolve_decode_launch_spec(
             0,
             1,
             16,
@@ -6303,7 +6520,7 @@ def test_attention_ts_decode_public_sq1_head_band_stays_kv128(monkeypatch) -> No
             -1,
         )
     finally:
-        decode_module._resolve_decode_launch_spec.cache_clear()
+        decode_launch.resolve_decode_launch_spec.cache_clear()
 
     assert len(make_config_calls) == 2
     grouped_cfg, head_band_cfg = make_config_calls
@@ -6340,18 +6557,15 @@ def _resolve_q_token_kv_block_sparse_policy_for_test(
 
     from contextlib import nullcontext
 
-    from flashinfer.attention.prims_ts import decode as decode_module
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
-
-    monkeypatch.setattr(
-        fmha_decode_config,
+    _patch_decode_config(
+        monkeypatch,
         "get_max_active_clusters_for_cluster_size",
         lambda cluster_size: 148 // cluster_size,
     )
     monkeypatch.setattr(torch.cuda, "device", lambda *_args, **_kwargs: nullcontext())
-    decode_module._resolve_decode_launch_spec.cache_clear()
+    decode_launch.resolve_decode_launch_spec.cache_clear()
     try:
-        return decode_module._resolve_decode_launch_spec(
+        return decode_launch.resolve_decode_launch_spec(
             0,
             batch_size,
             num_qo_heads,
@@ -6373,7 +6587,7 @@ def _resolve_q_token_kv_block_sparse_policy_for_test(
             split_kv=split_kv,
         )
     finally:
-        decode_module._resolve_decode_launch_spec.cache_clear()
+        decode_launch.resolve_decode_launch_spec.cache_clear()
 
 
 @pytest.mark.parametrize(
@@ -6407,10 +6621,10 @@ def test_attention_ts_decode_q_token_kv_block_sparse_policy_is_structural(
 ) -> None:
     """Fixed G must fit Q capacity, useful KV work, and one split service wave."""
     _mock_decode_hardware(monkeypatch)
-    from flashinfer.attention.prims_ts._q_token_kv_block_sparse_policy import (
+    from flashinfer.attention.prims_ts.variants.q_token_kv_block_sparse_metadata.selection import (
         MAX_SPLITS_KV,
     )
-    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_config import (
+    from flashinfer.attention.prims_ts.variants.decode.kernel.device.constants import (
         MIN_LOOP_ITERS_PER_SPLIT,
     )
 
@@ -6512,11 +6726,12 @@ def test_attention_ts_decode_fixed_storage_subpages_do_not_infer_q_token_kv_bloc
 
     from contextlib import nullcontext
 
-    from flashinfer.attention.prims_ts import decode as decode_module
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
+    from flashinfer.attention.prims_ts.variants.decode.kernel import (
+        config as fmha_decode_config,
+    )
 
-    monkeypatch.setattr(
-        fmha_decode_config,
+    _patch_decode_config(
+        monkeypatch,
         "get_max_active_clusters_for_cluster_size",
         lambda cluster_size: 148 // cluster_size,
     )
@@ -6527,9 +6742,9 @@ def test_attention_ts_decode_fixed_storage_subpages_do_not_infer_q_token_kv_bloc
 
     monkeypatch.setattr(fmha_decode_config.utils, "HardwareInfo", _B200Hardware)
     monkeypatch.setattr(torch.cuda, "device", lambda *_args, **_kwargs: nullcontext())
-    decode_module._resolve_decode_launch_spec.cache_clear()
+    decode_launch.resolve_decode_launch_spec.cache_clear()
     try:
-        spec = decode_module._resolve_decode_launch_spec(
+        spec = decode_launch.resolve_decode_launch_spec(
             0,
             1,
             12,
@@ -6549,7 +6764,7 @@ def test_attention_ts_decode_fixed_storage_subpages_do_not_infer_q_token_kv_bloc
             16,
         )
     finally:
-        decode_module._resolve_decode_launch_spec.cache_clear()
+        decode_launch.resolve_decode_launch_spec.cache_clear()
 
     assert spec.config.has_storage_subpages
     assert not spec.config.uses_scattered_page_route
@@ -6566,11 +6781,12 @@ def test_attention_ts_decode_public_head_band_does_not_reduce_kv_fanout(
 
     from contextlib import nullcontext
 
-    from flashinfer.attention.prims_ts import decode as decode_module
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
+    from flashinfer.attention.prims_ts.variants.decode.kernel import (
+        config as fmha_decode_config,
+    )
 
-    monkeypatch.setattr(
-        fmha_decode_config,
+    _patch_decode_config(
+        monkeypatch,
         "get_max_active_clusters_for_cluster_size",
         lambda cluster_size: 148 // cluster_size,
     )
@@ -6581,9 +6797,9 @@ def test_attention_ts_decode_public_head_band_does_not_reduce_kv_fanout(
 
     monkeypatch.setattr(fmha_decode_config.utils, "HardwareInfo", _B200Hardware)
     monkeypatch.setattr(torch.cuda, "device", lambda *_args, **_kwargs: nullcontext())
-    decode_module._resolve_decode_launch_spec.cache_clear()
+    decode_launch.resolve_decode_launch_spec.cache_clear()
     try:
-        spec = decode_module._resolve_decode_launch_spec(
+        spec = decode_launch.resolve_decode_launch_spec(
             0,
             3,
             32,
@@ -6602,7 +6818,7 @@ def test_attention_ts_decode_public_head_band_does_not_reduce_kv_fanout(
             -1,
         )
     finally:
-        decode_module._resolve_decode_launch_spec.cache_clear()
+        decode_launch.resolve_decode_launch_spec.cache_clear()
 
     cfg = spec.config
 
@@ -6623,23 +6839,22 @@ def test_attention_ts_decode_split_workspace_is_plan_invariant(monkeypatch) -> N
 
     from contextlib import nullcontext
 
-    from flashinfer.attention.prims_ts import decode as decode_module
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
+    from flashinfer.attention.prims_ts.variants import decode as decode_module
 
     sm_count = 152
-    monkeypatch.setattr(
-        fmha_decode_config,
+    _patch_decode_config(
+        monkeypatch,
         "get_max_active_clusters_for_cluster_size",
         lambda cluster_size: sm_count // cluster_size,
     )
     monkeypatch.setattr(torch.cuda, "device", lambda *_args, **_kwargs: nullcontext())
-    decode_module._resolve_decode_launch_spec.cache_clear()
+    decode_launch.resolve_decode_launch_spec.cache_clear()
     specs = []
     try:
         # Fused, separate and cluster splits of several fanouts, then no split.
         for seq_len_q in (2, 4):
             for batch_size in (1, 2, 3, 4, 5, 8, 26, 39):
-                spec = decode_module._resolve_decode_launch_spec(
+                spec = decode_launch.resolve_decode_launch_spec(
                     0,
                     batch_size,
                     16,
@@ -6684,7 +6899,7 @@ def test_attention_ts_decode_split_workspace_is_plan_invariant(monkeypatch) -> N
             > 0
         )
     finally:
-        decode_module._resolve_decode_launch_spec.cache_clear()
+        decode_launch.resolve_decode_launch_spec.cache_clear()
     assert specs
     compact_fanouts = {
         spec.requested_splits for spec in specs if spec.config.uses_compact_split_grid
@@ -6692,7 +6907,7 @@ def test_attention_ts_decode_split_workspace_is_plan_invariant(monkeypatch) -> N
     assert len(compact_fanouts) > 1
 
     layouts = [
-        decode_module._make_decode_workspace_layout(
+        decode_launch.make_decode_workspace_layout(
             spec.scratch_shapes,
             torch.float16,
             use_separate_reduction_kernel=spec.config.use_separate_reduction_kernel,
@@ -6704,7 +6919,7 @@ def test_attention_ts_decode_split_workspace_is_plan_invariant(monkeypatch) -> N
     buffer = torch.zeros(
         max(layout.total_bytes for layout in layouts), dtype=torch.uint8
     )
-    views = [decode_module._bind_decode_workspace(buffer, layout) for layout in layouts]
+    views = [decode_launch.bind_decode_workspace(buffer, layout) for layout in layouts]
     assert len({view.split_kv_counter.data_ptr() for view in views}) == 1
     state_begin = min(
         tensor.data_ptr()
@@ -6778,14 +6993,14 @@ def test_attention_ts_decode_plans_share_one_zeroed_workspace():
             )
         expected = private.run(query, (k, v), lengths, table)
         plans.append((shared, (query, (k, v), lengths, table), expected))
-    assert len({dict(plan[0]._policy)["splits_kv"] for plan in plans}) > 1
+    assert len({dict(plan[0].policy)["splits_kv"] for plan in plans}) > 1
 
     for index in (0, 1, 0, 2, 3, 2, 1, 3, 0):
         shared, args, expected = plans[index]
         assert torch.equal(shared.run(*args), expected)
     torch.cuda.synchronize()
     for shared, _, _ in plans:
-        assert not torch.any(shared._plan_state.workspace.split_kv_counter)
+        assert not torch.any(shared.plan_state.workspace.split_kv_counter)
 
 
 def test_attention_ts_decode_explicit_kv_does_not_change_sq1_q_policy(
@@ -6793,15 +7008,13 @@ def test_attention_ts_decode_explicit_kv_does_not_change_sq1_q_policy(
 ) -> None:
     """Keep explicit KV materialization independent of the SQ1 Q policy."""
 
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
-
-    monkeypatch.setattr(
-        fmha_decode_config,
-        "_select_auto_launch_mode",
+    _patch_decode_config(
+        monkeypatch,
+        "select_auto_launch_mode",
         lambda **_kwargs: "static",
     )
-    monkeypatch.setattr(
-        fmha_decode_config,
+    _patch_decode_config(
+        monkeypatch,
         "get_max_active_clusters_for_cluster_size",
         lambda cluster_size: 148 // cluster_size,
     )
@@ -6821,8 +7034,8 @@ def test_attention_ts_decode_explicit_kv_does_not_change_sq1_q_policy(
         mask_type="dense",
         auto_tuner=True,
     )
-    implicit = fmha_decode_config.make_decode_config(**common)
-    explicit = fmha_decode_config.make_decode_config(
+    implicit = decode_selection.make_decode_config(**common)
+    explicit = decode_selection.make_decode_config(
         **common,
         args={"tile_size_kv": 128},
     )
@@ -6910,11 +7123,11 @@ def test_attention_ts_decode_effective_mma_precision(
 ):
     """KV storage width must not select transformed MMA or P precision."""
     from cutlass.experimental import primitives as prims
-    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_resources.helpers_common import (
-        _mma_k_step_pv,
-        _mma_k_step_qk,
-        _mma_kind_for_pv,
-        _mma_kind_for_qk,
+    from flashinfer.attention.prims_ts.variants.decode.kernel.device.mma_kinds import (
+        mma_k_step_pv,
+        mma_k_step_qk,
+        mma_kind_for_pv,
+        mma_kind_for_qk,
     )
 
     cfg = FmhaDecodeConfig(
@@ -6928,12 +7141,12 @@ def test_attention_ts_decode_effective_mma_precision(
     )
     assert cfg.qk_dtype == q_dtype
     assert cfg.pv_dtype == pv_dtype
-    assert _mma_k_step_qk(cfg) == qk_step
-    assert _mma_k_step_pv(cfg) == pv_step
-    assert _mma_kind_for_qk(cfg) == (
+    assert mma_k_step_qk(cfg) == qk_step
+    assert mma_k_step_pv(cfg) == pv_step
+    assert mma_kind_for_qk(cfg) == (
         prims.Tcgen05MMAKind.F8F6F4 if qk_step == 32 else prims.Tcgen05MMAKind.F16
     )
-    assert _mma_kind_for_pv(cfg) == (
+    assert mma_kind_for_pv(cfg) == (
         prims.Tcgen05MMAKind.F8F6F4 if pv_step == 32 else prims.Tcgen05MMAKind.F16
     )
     assert cfg.smem_p_tile_bytes == p_bytes
@@ -7129,7 +7342,7 @@ def test_attention_ts_decode_mixed_kv_dtype_accuracy(
         )
     )
 
-    original_make_decode_config = fmha_decode_config.make_decode_config
+    original_make_decode_config = decode_selection.make_decode_config
     explicit_profile = {
         "use_keeps_mma_ab": use_keeps_mma_ab,
         "tile_size_q": tile_size_q,
@@ -7144,14 +7357,141 @@ def test_attention_ts_decode_mixed_kv_dtype_accuracy(
         )
         return original_make_decode_config(*args, **kwargs)
 
-    monkeypatch.setattr(fmha_decode_config, "make_decode_config", _make_explicit_config)
-    _resolve_decode_launch_spec.cache_clear()
-    _get_compiled_decode.cache_clear()
+    _patch_decode_config(monkeypatch, "make_decode_config", _make_explicit_config)
+    resolve_decode_launch_spec.cache_clear()
+    get_compiled_decode.cache_clear()
     try:
         _exercise_auto_case(case, exercise_all_paths=True)
     finally:
-        _resolve_decode_launch_spec.cache_clear()
-        _get_compiled_decode.cache_clear()
+        resolve_decode_launch_spec.cache_clear()
+        get_compiled_decode.cache_clear()
+
+
+_FP8_KEY = "float8_e4m3fn"
+_NVFP4_KEY = "float4_e2m1fn"
+
+
+@pytest.mark.parametrize(
+    (
+        "kv_dtype_key",
+        "packed_query",
+        "runtime_q_lengths",
+        "seq_len_q",
+        "batch_size",
+        "expect_fixed",
+    ),
+    (
+        # Complete grouped Q tiles drop the inactive-row score mask.
+        (_FP8_KEY, False, False, 4, 16, True),
+        # Packed Q keeps one kernel across lengths.
+        (_FP8_KEY, True, True, 4, 16, False),
+        # A partial final token band still needs the mask: no gain, keep reuse.
+        (_FP8_KEY, False, False, 3, 16, False),
+        # One-request tiles are already full without the exact length.
+        (_FP8_KEY, False, False, 4, 1, False),
+        # Callers that do not opt in (prepared sparse plans) are unchanged.
+        (_FP8_KEY, False, True, 4, 16, False),
+        # Guarded FP8 Keeps and NVFP4 Swaps already drop the mask once the
+        # launch binds uniform Q offsets, so the exact length buys nothing.
+        (_FP8_KEY, False, False, 8, 16, False),
+        (_NVFP4_KEY, False, False, 6, 16, False),
+        # Unguarded NVFP4 Keeps gains; its standalone reducer stays shared.
+        (_NVFP4_KEY, False, False, 8, 16, True),
+    ),
+    ids=(
+        "fixed-q4",
+        "packed-q4",
+        "fixed-q3",
+        "fixed-q4-b1",
+        "default-runtime-q",
+        "guarded-fp8-keeps-q8",
+        "guarded-nvfp4-swaps-q6",
+        "nvfp4-keeps-q8",
+    ),
+)
+def test_attention_ts_decode_fixed_q_compiles_exact_q_length(
+    monkeypatch: pytest.MonkeyPatch,
+    kv_dtype_key: str,
+    packed_query: bool,
+    runtime_q_lengths: bool,
+    seq_len_q: int,
+    batch_size: int,
+    expect_fixed: bool,
+):
+    """Fixed-Q plans key the kernel on the Q length only when it drops a mask."""
+    _mock_decode_hardware(monkeypatch)
+
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(torch.cuda, "device", lambda *_args, **_kwargs: nullcontext())
+    _patch_decode_config(
+        monkeypatch,
+        "get_max_active_clusters_for_cluster_size",
+        lambda cluster_size: 152 // cluster_size,
+    )
+
+    def compile_spec_for(runtime_q_lengths: bool):
+        spec = resolve_decode_launch_spec(
+            0,
+            batch_size,
+            32,
+            4,
+            128,
+            32,
+            1024 if batch_size == 1 else 4096,
+            seq_len_q,
+            _FP8_KEY,
+            kv_dtype_key,
+            kv_dtype_key,
+            "bfloat16",
+            "HND",
+            "causal",
+            packed_query,
+            -1,
+        )
+        compile_spec = make_decode_compile_spec(
+            spec,
+            device_index=0,
+            num_qo_heads=32,
+            num_kv_heads=4,
+            head_dim=128,
+            page_size=32,
+            q_dtype_key=_FP8_KEY,
+            k_dtype_key=kv_dtype_key,
+            v_dtype_key=kv_dtype_key,
+            out_dtype_key="bfloat16",
+            packed_query=packed_query,
+            runtime_q_lengths=runtime_q_lengths,
+        )
+        assert compile_spec.packed_query == packed_query
+        return compile_spec
+
+    # Planner results are cached per process; keep mocked hardware out of them.
+    resolve_decode_launch_spec.cache_clear()
+    try:
+        compile_spec = compile_spec_for(runtime_q_lengths)
+        runtime_spec = compile_spec_for(True)
+    finally:
+        resolve_decode_launch_spec.cache_clear()
+    items = dict(compile_spec.config_items)
+    assert items["fixed_seqlen_q"] is expect_fixed
+    assert ("max_seq_len_q" in items) is expect_fixed
+    if expect_fixed:
+        assert items["max_seq_len_q"] == seq_len_q
+        launched = replace(FmhaDecodeConfig(**items), uniform_query_offsets=True)
+        assert not launched.q_score_rows_need_mask
+        assert compile_spec != runtime_spec
+        if kv_dtype_key == _NVFP4_KEY:
+            # This profile launches the standalone reducer, so sharing it
+            # across Q lengths saves a JIT build per Q length.
+            assert FmhaDecodeConfig(**items).use_separate_reduction_kernel
+    else:
+        assert compile_spec == runtime_spec
+    # The standalone reducer reads Q through runtime offsets, so every Q-length
+    # specialization of the main kernel shares the runtime-Q reducer.
+    assert decode_reducer_compile_spec(compile_spec) == decode_reducer_compile_spec(
+        runtime_spec
+    )
 
 
 @pytest.mark.parametrize(
@@ -7184,8 +7524,8 @@ def test_attention_ts_decode_mixed_kv_dtype_auto_selects_mma_layout(
 
     from contextlib import nullcontext
 
-    monkeypatch.setattr(
-        fmha_decode_config,
+    _patch_decode_config(
+        monkeypatch,
         "get_max_active_clusters_for_cluster_size",
         lambda cluster_size: 148 // cluster_size,
     )
@@ -7196,9 +7536,9 @@ def test_attention_ts_decode_mixed_kv_dtype_auto_selects_mma_layout(
 
     monkeypatch.setattr(fmha_decode_config.utils, "HardwareInfo", _B200Hardware)
     monkeypatch.setattr(torch.cuda, "device", lambda *_args, **_kwargs: nullcontext())
-    _resolve_decode_launch_spec.cache_clear()
+    resolve_decode_launch_spec.cache_clear()
     try:
-        spec = _resolve_decode_launch_spec(
+        spec = resolve_decode_launch_spec(
             0,
             batch_size,
             32,
@@ -7217,7 +7557,7 @@ def test_attention_ts_decode_mixed_kv_dtype_auto_selects_mma_layout(
             -1,
         )
     finally:
-        _resolve_decode_launch_spec.cache_clear()
+        resolve_decode_launch_spec.cache_clear()
 
     assert spec.config.use_keeps_mma_ab is expected_use_keeps_mma_ab
     assert spec.config.tile_size_q == expected_tile_size_q
@@ -7269,12 +7609,10 @@ def test_attention_ts_decode_q_cost_uses_kv128_with_explicit_kv256(
 ) -> None:
     """Keep explicit KV materialization downstream of the TileQ cost model."""
 
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
-
     q_cost_kv_tiles = []
     selected_q_candidates = []
-    original_make_q_recipe = fmha_decode_config.make_grouped_q_launch_candidate
-    original_kv_promoter = fmha_decode_config._try_apply_auto_kv256_profile
+    original_make_q_recipe = decode_selection.make_grouped_q_launch_candidate
+    original_kv_promoter = decode_selection.try_apply_auto_kv256_profile
 
     def _record_q_cost_kv_tile(*args, **kwargs):
         q_cost_kv_tiles.append(kwargs["tile_size_kv"])
@@ -7284,14 +7622,14 @@ def test_attention_ts_decode_q_cost_uses_kv128_with_explicit_kv256(
         selected_q_candidates.append(q_candidate)
         return original_kv_promoter(*args, q_candidate=q_candidate, **kwargs)
 
-    monkeypatch.setattr(
-        fmha_decode_config,
+    _patch_decode_config(
+        monkeypatch,
         "make_grouped_q_launch_candidate",
         _record_q_cost_kv_tile,
     )
-    monkeypatch.setattr(
-        fmha_decode_config,
-        "_try_apply_auto_kv256_profile",
+    _patch_decode_config(
+        monkeypatch,
+        "try_apply_auto_kv256_profile",
         _record_q_winner,
     )
 
@@ -7332,7 +7670,9 @@ def test_attention_ts_decode_runtime_q_features_use_structural_persistence(
     """Packed-Q and sliding-window grids persist only above one CTA wave."""
 
     from cutlass import BFloat16
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
+    from flashinfer.attention.prims_ts.variants.decode.kernel import (
+        config as fmha_decode_config,
+    )
 
     class _FourSmHardware:
         def get_device_multiprocessor_count(self) -> int:
@@ -7344,8 +7684,8 @@ def test_attention_ts_decode_runtime_q_features_use_structural_persistence(
     monkeypatch.setattr(fmha_decode_config.utils, "HardwareInfo", _FourSmHardware)
     # Pin Q8/KV128 so this tests launch-mode persistence at a fixed Q grid.
     # Joint grouped-Q selection has its own occupancy search.
-    monkeypatch.setattr(
-        fmha_decode_config,
+    _patch_decode_config(
+        monkeypatch,
         "get_max_active_clusters_for_cluster_size",
         lambda cluster_size: 4 // cluster_size,
     )
@@ -7371,9 +7711,9 @@ def test_attention_ts_decode_runtime_q_features_use_structural_persistence(
         attention_window_size=128 if sliding_window else 0,
         auto_tuner=True,
     )
-    one_wave = fmha_decode_config.make_decode_config(batch_size=1, **common)
+    one_wave = decode_selection.make_decode_config(batch_size=1, **common)
     # Five requests exceed four SMs even if a wider tile groups all Q rows.
-    multi_wave = fmha_decode_config.make_decode_config(batch_size=5, **common)
+    multi_wave = decode_selection.make_decode_config(batch_size=5, **common)
 
     assert one_wave.use_persistent_scheduler is False
     assert multi_wave.use_persistent_scheduler is True
@@ -7540,7 +7880,7 @@ def _check_window_grouped_graph_live_metadata(
         window_left=window_left,
         split_kv=False,
     )
-    policy = dict(wrapper._policy)
+    policy = dict(wrapper.policy)
     reference_kwargs = dict(
         num_insts_kv=int(policy["num_insts_kv"]),
         q_tokens_per_cta=(
@@ -7636,7 +7976,7 @@ def test_attention_ts_decode_persistent_d256_graph_reloads_page_ids():
         _plan_case(case, max_kv_len=256, dynamic_kv=False)
 
     wrapper = _plan_case(case, max_kv_len=257)
-    policy = dict(wrapper._policy)
+    policy = dict(wrapper.policy)
     assert policy["use_persistent_scheduler"] is True
     assert policy["kv_lengths_mode"] == "dynamic"
 
@@ -7702,7 +8042,7 @@ def test_attention_ts_decode_static_fp8_d128_odd_kv_tail_is_finite(kv_len: int):
         seed=31103,
     )
     wrapper = _plan_case(case, max_kv_len=kv_len)
-    policy = dict(wrapper._policy)
+    policy = dict(wrapper.policy)
     assert policy["tile_size_q"] == 8
     assert policy["groups_tokens_heads_q"] is True
     assert policy["use_persistent_scheduler"] is False
@@ -7963,7 +8303,7 @@ def test_attention_ts_decode_packed_q_sliding_window_public_parity():
         qo_indptr=qo_indptr,
         max_q_len=max_q_len,
     )
-    policy = dict(wrapper._policy)
+    policy = dict(wrapper.policy)
     assert policy["packed_query"] is True
     assert policy["max_q_len"] == max_q_len
     assert policy["window_left"] == 127
@@ -8202,8 +8542,8 @@ def test_attention_ts_decode_compact_variable_k_acceptance(
     assert bool((seq_lens_kv[1:] % page_size != 0).all().item())
 
     wrapper = _plan_case(case, max_kv_len=max(case_kwargs["kv_lens"]))
-    policy = dict(wrapper._policy)
-    assert policy["splits_kv"] == wrapper._plan_state.requested_splits
+    policy = dict(wrapper.policy)
+    assert policy["splits_kv"] == wrapper.plan_state.requested_splits
     _assert_auto_policy(policy, expected_policy, device=case.q.device)
 
     _exercise_public_paths(
@@ -8285,11 +8625,9 @@ def test_attention_ts_decode_q64_kv256_split_launch(
 ) -> None:
     """Exercise KV256 split-KV across distinct reducers and fanout shapes."""
 
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
-
     if forced_mode is not None:
-        monkeypatch.setattr(
-            fmha_decode_config,
+        _patch_decode_config(
+            monkeypatch,
             "select_split_kv_modes",
             lambda **_kwargs: (forced_mode,),
         )
@@ -8568,8 +8906,8 @@ def test_attention_ts_decode_reuses_compiled_topology_across_batch_sizes(
         _assert_case_correct(output, case)
         wrappers.append(wrapper)
 
-    first_state = wrappers[0]._require_plan_state()
-    second_state = wrappers[1]._require_plan_state()
+    first_state = wrappers[0].require_plan_state()
+    second_state = wrappers[1].require_plan_state()
     assert first_state.compiled_main is second_state.compiled_main
     assert first_state.compiled_reducer is second_state.compiled_reducer
 
@@ -8614,7 +8952,7 @@ def test_attention_ts_decode_head_dim_gqa_product(
     assert bool((seq_lens_kv % page_size != 0).all().item())
 
     wrapper = _plan_case(case, max_kv_len=max_kv_len)
-    policy = dict(wrapper._policy)
+    policy = dict(wrapper.policy)
     _assert_auto_policy(policy, {}, device=case.q.device)
     if policy["groups_tokens_heads_q"]:
         assert int(policy["tile_size_q"]) >= num_qo_heads_per_kv
@@ -9432,10 +9770,10 @@ def test_q_token_sparse_membership_capacity_and_per_head_reduction(
         )
 
     run()
-    prepared = wrapper._prepared_plan
-    assert (prepared._attention_plan._compiled_reducer is not None) == split_kv
+    prepared = wrapper.prepared_plan
+    assert (prepared.attention_plan.compiled_reducer is not None) == split_kv
     if not shared:
-        lengths = prepared._metadata_plan.seq_lens.view(batch, hkv)
+        lengths = prepared.metadata_plan.seq_lens.view(batch, hkv)
         assert bool(torch.all(lengths[:, 1] > lengths[:, 0]))
     check()
     graph = torch.cuda.CUDAGraph()
@@ -9455,7 +9793,7 @@ def test_q_token_sparse_membership_capacity_and_per_head_reduction(
 )
 @pytest.mark.parametrize("shared", (False, True))
 def test_block_sparse_pattern_heads_graph(storage, fmt, shared):
-    from flashinfer.attention.prims_ts.block_sparse import (
+    from flashinfer.attention.prims_ts.variants.block_sparse import (
         BlockSparseTSWrapper,
         BlockSparsePagedTSWrapper,
         block_sparse_attention,
@@ -9601,7 +9939,7 @@ def test_block_sparse_pattern_heads_graph(storage, fmt, shared):
 @pytest.mark.parametrize("dtype", (torch.bfloat16,))
 def test_dense_encoded_eight_token_fragments(dtype):
     """The common paged loader also accepts eight-token encoded fragments."""
-    from flashinfer.attention.prims_ts.decode import BatchDecodePagedTSWrapper
+    from flashinfer.attention.prims_ts.variants.decode import BatchDecodePagedTSWrapper
     from flashinfer.fi_trace import fi_trace
 
     torch.manual_seed(4173)
@@ -9788,7 +10126,7 @@ def test_attention_ts_decode_replanned_sizes(dtype, packed_query, layout):
 
         output = run()
         check(output, case)
-        assert wrapper._plan_state.workspace_buffer.data_ptr() == workspace.data_ptr()
+        assert wrapper.plan_state.workspace_buffer.data_ptr() == workspace.data_ptr()
     out = torch.empty_like(output)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -9935,11 +10273,11 @@ def test_attention_ts_decode_final_statistics(
         )
 
     out, lse = run(return_lse=True)
-    state = wrapper._plan_state
+    state = wrapper.plan_state
     counts = (1, state.config.splits_kv, 2) if state.config.use_split_kv else (1,)
     for count in counts:
         if state.config.use_split_kv:
-            wrapper._plan_state = replace(state, requested_splits=count)
+            wrapper.plan_state = replace(state, requested_splits=count)
         run(out=out, lse=lse)
         torch.testing.assert_close(out.float(), ref, atol=0.02, rtol=0.05)
         torch.testing.assert_close(lse, expected, atol=0.015, rtol=0.002)
@@ -9969,6 +10307,127 @@ def test_attention_ts_decode_final_statistics(
     torch.testing.assert_close(lse, expected, atol=0.015, rtol=0.002)
 
 
+@_REQUIRES_PRIMTS_GPU
+@pytest.mark.parametrize("packed", (False, True), ids=("uniform_q", "packed_q"))
+def test_attention_ts_decode_persistent_sinks_skip_inactive_requests(packed):
+    """Persistent sinks skip inactive requests in eager and graph replay."""
+    from tests.attention.test_attention_ts_context import _softmax_statistics_reference
+
+    # Two requests per SM exceed one CTA wave, so the planner persists.
+    num_requests = 2 * torch.cuda.get_device_properties("cuda").multi_processor_count
+    heads, dim, page_size, nk = 8, 64, 32, 257
+    q_lens = tuple((3, 5, 7)[i % 3] if packed else 3 for i in range(num_requests))
+    case = _make_decode_case(
+        kv_lens=(nk,) * num_requests,
+        num_qo_heads=heads,
+        num_kv_heads=1,
+        head_dim=dim,
+        seq_len_q=max(q_lens),
+        page_size=page_size,
+        qkv_dtype=torch.bfloat16,
+        out_dtype=torch.bfloat16,
+        cache_form="tuple",
+        mask_type="causal",
+        device="cuda",
+        seed=12012,
+    )
+    offsets = None
+    if packed:
+        case, offsets = _pack_decode_case(case, q_lens)
+    sinks = torch.linspace(-4, 4, heads, device="cuda")
+    wrapper = BatchDecodePagedTSWrapper("HND")
+    wrapper.plan(
+        device="cuda",
+        batch_size=num_requests,
+        num_qo_heads=heads,
+        num_kv_heads=1,
+        head_dim=dim,
+        page_size=page_size,
+        max_kv_len=nk,
+        max_q_len=max(q_lens),
+        packed_query=packed,
+        q_dtype=torch.bfloat16,
+        mask_type="causal",
+        use_attention_sinks=True,
+        split_kv=False,
+    )
+    assert dict(wrapper.policy)["use_persistent_scheduler"] is True
+
+    # Tasks without skip_if still visit these tiles; they must not wait on the
+    # sink barrier that the skipping tasks never reach.
+    inactive = {1: 0, num_requests // 2: -1}
+    lengths = torch.full((num_requests,), nk, dtype=torch.int32, device="cuda")
+    for request, length in inactive.items():
+        lengths[request] = length
+    out = torch.full_like(case.q, 8)
+
+    def run(*, validate=True):
+        wrapper.run(
+            case.q,
+            (case.k_cache, case.v_cache),
+            lengths,
+            case.block_tables,
+            qo_indptr=offsets,
+            softmax_scale=case.softmax_scale,
+            output_scale=case.output_scale,
+            attention_sinks=sinks,
+            out=out,
+            validate=validate,
+        )
+
+    run()
+
+    expected = torch.empty_like(out, dtype=torch.float32)
+    pages_per_request = (nk + page_size - 1) // page_size
+    bounds = offsets.tolist() if packed else None
+    for request in range(num_requests):
+        rows = slice(bounds[request], bounds[request + 1]) if packed else request
+        pages = case.block_tables[request, :pages_per_request].long()
+        k, v = (
+            t[pages].transpose(1, 2).reshape(-1, 1, dim)[:nk]
+            for t in (case.k_cache, case.v_cache)
+        )
+        ref, _ = _softmax_statistics_reference(
+            case.q[rows], k, v, scale=case.softmax_scale, sinks=sinks
+        )
+        expected[rows] = ref * case.output_scale
+
+    active_rows = torch.ones(out.shape[:-2], dtype=torch.bool, device=out.device)
+    for request in inactive:
+        rows = slice(bounds[request], bounds[request + 1]) if packed else request
+        active_rows[rows] = False
+
+    def check_output(has_inactive, sentinel):
+        rows = active_rows if has_inactive else slice(None)
+        torch.testing.assert_close(
+            out[rows].float(), expected[rows], atol=0.02, rtol=0.05
+        )
+        if has_inactive:
+            inactive_output = out[~active_rows]
+            torch.testing.assert_close(
+                inactive_output,
+                torch.full_like(inactive_output, sentinel),
+                rtol=0,
+                atol=0,
+            )
+
+    check_output(True, 8)
+
+    # The eager run warmed up this kernel. Replay the same graph while only
+    # device metadata changes: all active, mixed inactive, then all active.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run(validate=False)
+    for inactive_requests, sentinel in (({}, 8), (inactive, 9), ({}, 10)):
+        lengths.fill_(nk)
+        for request, length in inactive_requests.items():
+            lengths[request] = length
+        # A new sentinel each time exposes stale output as well as wrong writes.
+        out.fill_(sentinel)
+        graph.replay()
+        check_output(bool(inactive_requests), sentinel)
+
+
 @pytest.mark.parametrize(
     "head_dim,dtype,out_dtype,page_size,tile_q,splits,seq_len_q",
     (
@@ -9984,6 +10443,7 @@ def test_attention_ts_decode_final_statistics(
         (128, _FP8, _FP8, 8, 128, 1, 5),
         (256, _FP8, torch.float16, 16, 64, 1, 5),
         (128, _FP8, _FP8, 64, 64, 3, 5),
+        (128, _FP8, torch.float16, 64, 64, 4, 8),
         (256, _FP8, torch.float16, 128, 128, 3, 5),
         (64, _FP8, _FP8, 4, 8, 4, 1),
         (256, _FP8, torch.float16, 128, 8, 4, 1),
@@ -10012,7 +10472,7 @@ def test_attention_ts_decode_paged_keeps_partial_query_groups(
             mask_type="causal",
         ),
     )
-    original = fmha_decode_config.make_decode_config
+    original = decode_selection.make_decode_config
 
     def configured(*args, **kwargs):
         profile = dict(
@@ -10033,14 +10493,14 @@ def test_attention_ts_decode_paged_keeps_partial_query_groups(
         )
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(fmha_decode_config, "make_decode_config", configured)
-    _resolve_decode_launch_spec.cache_clear()
-    _get_compiled_decode.cache_clear()
+    _patch_decode_config(monkeypatch, "make_decode_config", configured)
+    resolve_decode_launch_spec.cache_clear()
+    get_compiled_decode.cache_clear()
     try:
         _exercise_auto_case(case, exercise_all_paths=True, dynamic_kv=True)
     finally:
-        _resolve_decode_launch_spec.cache_clear()
-        _get_compiled_decode.cache_clear()
+        resolve_decode_launch_spec.cache_clear()
+        get_compiled_decode.cache_clear()
 
 
 @pytest.mark.parametrize("kv_len", (8193, 163840, 1048576))
@@ -10103,7 +10563,7 @@ def test_attention_ts_decode_fp8_speculative_runtime_reduction(out_dtype):
 @_REQUIRES_PRIMTS_GPU
 def test_decode_global_scales_graph_and_prepared(monkeypatch):
     """Device scales stay live through the standalone reducer and prepared API."""
-    original = fmha_decode_config.make_decode_config
+    original = decode_selection.make_decode_config
 
     def configured(*args, **kwargs):
         profile = dict(
@@ -10121,8 +10581,8 @@ def test_decode_global_scales_graph_and_prepared(monkeypatch):
         )
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(fmha_decode_config, "make_decode_config", configured)
-    _resolve_decode_launch_spec.cache_clear()
+    _patch_decode_config(monkeypatch, "make_decode_config", configured)
+    resolve_decode_launch_spec.cache_clear()
     try:
         generator = torch.Generator(device="cuda").manual_seed(81)
         dtype = torch.bfloat16
@@ -10155,7 +10615,7 @@ def test_decode_global_scales_graph_and_prepared(monkeypatch):
             out_dtype=out.dtype,
             **scales,
         )
-        assert wrapper._plan_state.config.use_separate_reduction_kernel
+        assert wrapper.plan_state.config.use_separate_reduction_kernel
         args = (q, (k, v), lengths, table)
 
         def check(sm, output):
@@ -10174,7 +10634,7 @@ def test_decode_global_scales_graph_and_prepared(monkeypatch):
             scale.mul_(1.5)
         graph.replay()
         check(0.1875, 1.125)
-        workspace = wrapper._plan_state.workspace_buffer
+        workspace = wrapper.plan_state.workspace_buffer
         batch_decode_with_paged_kv_cache(
             q,
             (k, v),
@@ -10205,4 +10665,659 @@ def test_decode_global_scales_graph_and_prepared(monkeypatch):
         prepared_graph.replay()
         check(0.09375, 0.5625)
     finally:
-        _resolve_decode_launch_spec.cache_clear()
+        resolve_decode_launch_spec.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "head_dim,keeps,tile,overrides,error",
+    (
+        (128, True, 64, {"transformed_kv_stages": 0}, None),
+        (256, True, 64, {"transformed_kv_stages": 0}, None),
+        (128, True, 64, {"transformed_kv_stages": 3}, None),
+        (256, True, 64, {"transformed_kv_stages": 3}, None),
+        (128, True, 64, {"transform_kv1_num_warps": 2}, "KeepsMmaAb transform-KV"),
+        (256, True, 64, {"transform_kv1_num_warps": 2}, "KeepsMmaAb transform-KV"),
+        (128, False, 48, {"tmem_stats_cols": 24}, "sufficient TMEM"),
+        (128, False, 48, {"tmem_stats_cols": 31}, "sufficient TMEM"),
+        (128, False, 48, {"tmem_stats_cols": 32}, None),
+    ),
+)
+def test_attention_ts_decode_nvfp4_resource_overrides(
+    head_dim, keeps, tile, overrides, error
+):
+    """Explicit NVFP4 resources honor auto depth and reject incomplete coverage."""
+
+    def make_config():
+        return make_decode_config(
+            headdim=head_dim,
+            args={
+                "use_keeps_mma_ab": keeps,
+                "groups_tokens_heads_q": True,
+                "tile_size_q": tile,
+                "kv_stages": 4,
+                "use_persistent_scheduler": False,
+                **overrides,
+            },
+            seq_len_q=6 if tile == 48 else 8,
+            seq_len_kv=769,
+            batch_size=2,
+            num_heads_q=8,
+            num_heads_kv=1,
+            q_dtype=Float8E4M3FN,
+            k_dtype=Float4E2M1FN,
+            v_dtype=Float4E2M1FN,
+            o_dtype=BFloat16,
+            qkv_layout="pagedKv",
+            num_tokens_per_page=64,
+            mask_type="causal",
+            split_kv_mode="disabled",
+            auto_tuner=False,
+        )
+
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            make_config()
+    else:
+        cfg = make_config()
+        if "transformed_kv_stages" in overrides:
+            requested = overrides["transformed_kv_stages"]
+            assert cfg.transformed_kv_stages > 0
+            if requested:
+                assert cfg.transformed_kv_stages == requested
+
+
+def _resolve_d512_decode_policy(
+    monkeypatch,
+    *,
+    batch_size,
+    num_heads_q,
+    seq_len_q,
+    kv_dtype_key,
+    max_kv_len,
+    return_spec=False,
+):
+    """Resolve the automatic D512 launch spec on a mocked 148-SM SM100 device."""
+    from contextlib import nullcontext
+
+    _patch_decode_config(
+        monkeypatch,
+        "get_max_active_clusters_for_cluster_size",
+        lambda cluster_size: 148 // cluster_size,
+    )
+
+    class _B200Hardware:
+        def get_device_multiprocessor_count(self) -> int:
+            return 148
+
+    monkeypatch.setattr(fmha_decode_config.utils, "HardwareInfo", _B200Hardware)
+    monkeypatch.setattr(torch.cuda, "device", lambda *_args, **_kwargs: nullcontext())
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_args: (10, 0))
+    # Split plans clamp the fanout to the device SM count.
+    _patch_decode(monkeypatch, "get_device_sm_count", lambda _device: 148)
+    decode_launch.resolve_decode_launch_spec.cache_clear()
+    try:
+        spec = decode_launch.resolve_decode_launch_spec(
+            0,
+            batch_size,
+            num_heads_q,
+            4,
+            512,
+            64,
+            max_kv_len,
+            seq_len_q,
+            "float8_e4m3fn",
+            kv_dtype_key,
+            kv_dtype_key,
+            "bfloat16",
+            "HND",
+            "causal",
+            False,
+            -1,
+        )
+        return spec if return_spec else spec.config
+    finally:
+        decode_launch.resolve_decode_launch_spec.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("batch_size", "max_kv_len"),
+    (
+        (8, 32768),
+        (16, 32768),
+        (32, 32768),
+        (13, 8192),
+        (8, 262144),
+        (16, 262144),
+        (32, 262144),
+    ),
+)
+@pytest.mark.parametrize("kv_dtype_key", ("float4_e2m1fn", "float8_e4m3fn"))
+def test_attention_ts_decode_d512_q8_auto_selects_grouped_keeps(
+    monkeypatch, batch_size, kv_dtype_key, max_kv_len
+):
+    """Eight-token D512 decode at eight Q heads per KV head runs grouped Keeps Q64.
+
+    Underfilled grids (B13, or a plan made at the model context) keep Keeps.
+    """
+    spec = _resolve_d512_decode_policy(
+        monkeypatch,
+        batch_size=batch_size,
+        num_heads_q=32,
+        seq_len_q=8,
+        kv_dtype_key=kv_dtype_key,
+        max_kv_len=max_kv_len,
+        return_spec=True,
+    )
+    cfg = spec.config
+    assert cfg.use_keeps_mma_ab
+    assert cfg.groups_tokens_heads_q
+    assert cfg.tile_size_q == 64
+    assert not cfg.use_cluster_smem_reduction
+    nvfp4_splits = {(13, 8192): 5, (8, 262144): 9, (16, 262144): 9, (32, 262144): 8}
+    if kv_dtype_key == "float4_e2m1fn" and (batch_size, max_kv_len) in nvfp4_splits:
+        # Underfilled grids keep the multi-wave split fanout, not one-wave Keeps.
+        assert cfg.use_split_kv
+        assert spec.requested_splits == nvfp4_splits[(batch_size, max_kv_len)]
+    if cfg.use_split_kv:
+        # D512 Keeps publishes partials for the standalone reducer, whose
+        # tail is shorter than the in-kernel GMEM reduction.
+        assert cfg.use_separate_reduction_kernel
+
+
+def test_attention_ts_decode_d512_keeps_policy_scope(monkeypatch):
+    """D512 Keeps stays limited to the qualified head ratio and token counts."""
+    wide = _resolve_d512_decode_policy(
+        monkeypatch,
+        batch_size=16,
+        num_heads_q=64,
+        seq_len_q=8,
+        kv_dtype_key="float4_e2m1fn",
+        max_kv_len=32768,
+    )
+    assert not wide.use_keeps_mma_ab
+    # Ratios above 32 take the wide-head fallback, which also stays off D512
+    # grouped Keeps.
+    wider = _resolve_d512_decode_policy(
+        monkeypatch,
+        batch_size=4,
+        num_heads_q=160,
+        seq_len_q=8,
+        kv_dtype_key="float4_e2m1fn",
+        max_kv_len=32768,
+    )
+    assert not (wider.use_keeps_mma_ab and wider.groups_tokens_heads_q)
+    single = _resolve_d512_decode_policy(
+        monkeypatch,
+        batch_size=32,
+        num_heads_q=32,
+        seq_len_q=1,
+        kv_dtype_key="float4_e2m1fn",
+        max_kv_len=32768,
+    )
+    assert not single.use_keeps_mma_ab
+    assert single.tile_size_q == 8
+    with pytest.raises(ValueError, match="PrimTS head_dim=512"):
+        _resolve_d512_decode_policy(
+            monkeypatch,
+            batch_size=16,
+            num_heads_q=64,
+            seq_len_q=8,
+            kv_dtype_key="float8_e4m3fn",
+            max_kv_len=32768,
+        )
+
+
+@_REQUIRES_BLACKWELL_PRIMTS_GPU
+@pytest.mark.parametrize(
+    ("kv_lens", "seq_len_q", "mask_type", "out_dtype"),
+    (
+        ((8192, 4100), 8, "causal", torch.bfloat16),
+        ((3000,) * 16, 8, "dense", torch.bfloat16),
+        ((4097, 1025, 520), 5, "causal", torch.float16),
+    ),
+)
+def test_attention_ts_decode_d512_fp8_kv_grouped_keeps(
+    kv_lens, seq_len_q, mask_type, out_dtype
+):
+    """Stored FP8 K/V D512 grouped Keeps matches the reference, including LSE."""
+    from tests.attention.test_attention_ts_context import (
+        _softmax_statistics_reference,
+    )
+
+    case = _make_decode_case(
+        kv_lens=kv_lens,
+        num_qo_heads=32,
+        num_kv_heads=4,
+        head_dim=512,
+        seq_len_q=seq_len_q,
+        page_size=64,
+        qkv_dtype=_FP8,
+        out_dtype=out_dtype,
+        cache_form="tuple",
+        mask_type=mask_type,
+        device="cuda",
+        seed=9602,
+    )
+    wrapper = _plan_case(case, max_kv_len=max(kv_lens), lse_mode="base2")
+    policy = dict(wrapper.policy)
+    assert policy["mma_variant"] == "keeps_mma_ab"
+    assert int(policy["tile_size_q"]) == 64
+    # The FP8 oracle models P quantization per split and per K/V instance
+    # stream, so build it from the planned partition.
+    case = _with_reference(
+        case,
+        splits_kv=wrapper.plan_state.requested_splits,
+        num_insts_kv=int(policy["num_insts_kv"]),
+        q_tokens_per_cta=int(policy["tile_size_q"]) // 8,
+    )
+    lse = torch.full(case.q.shape[:-1], torch.nan, device="cuda")
+    out = torch.empty_like(case.q, dtype=out_dtype)
+    wrapper.run(
+        case.q,
+        case.paged_kv_cache,
+        case.seq_lens_kv,
+        case.block_tables,
+        softmax_scale=case.softmax_scale,
+        output_scale=case.output_scale,
+        out=out,
+        lse=lse,
+    )
+    _assert_case_correct(out, case)
+
+    # Base-2 LSE of the scaled scores per (request, token, Q head); causal rows
+    # see the prefix that ends at their own position.
+    for batch, length in enumerate(kv_lens):
+        pages = case.block_tables[batch, : (length + 63) // 64].long()
+        keys = case.k_cache[pages].transpose(1, 2).reshape(-1, 4, 512)[:length]
+        _, stats = _softmax_statistics_reference(
+            case.q[batch],
+            keys,
+            torch.zeros_like(keys, dtype=torch.float32),
+            scale=case.softmax_scale,
+            sinks=torch.full((32,), -torch.inf, device="cuda"),
+            causal=mask_type == "causal",
+        )
+        torch.testing.assert_close(
+            lse[batch], stats / math.log(2), atol=2e-2, rtol=2e-3
+        )
+
+
+@_REQUIRES_PRIMTS_GPU
+@pytest.mark.parametrize(
+    "head_dim,tile_size_q,seq_len_q,seq_len_kv,heads_q_per_kv,output_dtype,split_kv_mode,page_size,use_keeps_mma_ab",
+    (
+        (128, 48, 6, 65, 8, torch.float16, "disabled", 64, False),
+        (256, 48, 7, 769, 16, torch.bfloat16, "gmem_reduction", 32, False),
+        (
+            128,
+            48,
+            7,
+            769,
+            8,
+            torch.float16,
+            "gmem_reduction_with_separate_kernel",
+            64,
+            False,
+        ),
+        (128, 64, 6, 769, 8, torch.float16, "gmem_reduction", 32, False),
+        (
+            128,
+            64,
+            8,
+            8193,
+            8,
+            torch.float16,
+            "gmem_reduction_with_separate_kernel",
+            64,
+            False,
+        ),
+        (256, 64, 6, 65, 16, torch.bfloat16, "disabled", 64, False),
+        (128, 128, 12, 769, 8, torch.float16, "disabled", 64, False),
+        (
+            256,
+            128,
+            7,
+            8193,
+            16,
+            torch.bfloat16,
+            "gmem_reduction_with_separate_kernel",
+            32,
+            False,
+        ),
+        (512, 64, 6, 769, 8, torch.float16, "gmem_reduction", 16, False),
+        # Page64 enables D512 V-scale swizzling. Five/six query tokens exercise
+        # partial/aligned 16-row output bands, including LSE publication.
+        (512, 64, 5, 769, 8, torch.float16, "disabled", 64, False),
+        (512, 64, 6, 769, 8, torch.float16, "disabled", 64, False),
+        (512, 128, 12, 769, 8, torch.float16, "disabled", 32, False),
+        # Keeps Q64 with SMEM-converted NVFP4 K/V: per-instance converters at
+        # D128, separate K and V converters at D256.
+        (128, 64, 8, 769, 8, torch.float16, "disabled", 64, True),
+        (128, 64, 7, 8193, 8, torch.bfloat16, "gmem_reduction", 32, True),
+        (
+            128,
+            64,
+            8,
+            8193,
+            8,
+            torch.float16,
+            "gmem_reduction_with_separate_kernel",
+            16,
+            True,
+        ),
+        (256, 64, 8, 769, 8, torch.bfloat16, "disabled", 64, True),
+        (256, 64, 7, 8193, 16, torch.float16, "gmem_reduction", 32, True),
+        # D512 Keeps Q64: O head-dim stages 2/3 in TMEM lanes 16-31.
+        (512, 64, 8, 769, 8, torch.bfloat16, "disabled", 64, True),
+        (512, 64, 5, 769, 8, torch.float16, "disabled", 64, True),
+        (512, 64, 8, 8193, 8, torch.bfloat16, "gmem_reduction", 64, True),
+        (
+            512,
+            64,
+            8,
+            8193,
+            8,
+            torch.bfloat16,
+            "gmem_reduction_with_separate_kernel",
+            64,
+            True,
+        ),
+        (
+            512,
+            64,
+            5,
+            8193,
+            8,
+            torch.float16,
+            "gmem_reduction_with_separate_kernel",
+            64,
+            True,
+        ),
+        (
+            512,
+            64,
+            12,
+            8193,
+            8,
+            torch.bfloat16,
+            "gmem_reduction_with_separate_kernel",
+            64,
+            True,
+        ),
+    ),
+)
+def test_attention_ts_decode_large_tile_size_q(
+    monkeypatch,
+    head_dim: int,
+    tile_size_q: int,
+    split_kv_mode: str,
+    heads_q_per_kv: int,
+    output_dtype: torch.dtype,
+    seq_len_kv: int,
+    seq_len_q: int,
+    page_size: int,
+    use_keeps_mma_ab: bool,
+) -> None:
+    """Q48/Q64/Q128 NVFP4 tiles preserve every row through tails and split merge."""
+
+    def make_config():
+        return make_decode_config(
+            headdim=head_dim,
+            args={
+                "use_keeps_mma_ab": use_keeps_mma_ab,
+                "groups_tokens_heads_q": True,
+                "tile_size_q": tile_size_q,
+                "use_persistent_scheduler": False,
+            },
+            seq_len_q=seq_len_q,
+            seq_len_kv=seq_len_kv,
+            batch_size=2,
+            num_heads_q=heads_q_per_kv,
+            num_heads_kv=1,
+            q_dtype=Float8E4M3FN,
+            k_dtype=Float4E2M1FN,
+            v_dtype=Float4E2M1FN,
+            o_dtype=Float16 if output_dtype == torch.float16 else BFloat16,
+            qkv_layout="pagedKv",
+            num_tokens_per_page=page_size,
+            mask_type="causal",
+            split_kv_mode=split_kv_mode,
+            splits_kv=2 if split_kv_mode != "disabled" else -1,
+            max_splits_kv=2 if split_kv_mode != "disabled" else None,
+            auto_tuner=False,
+            split_kv=split_kv_mode != "disabled",
+        )
+
+    if head_dim == 512 and tile_size_q == 128:
+        with pytest.raises(ValueError, match="O stages cannot wrap TMEM rows"):
+            make_config()
+        return
+    cfg = make_config()
+    spec = decode_launch.decode_launch_spec_from_config(
+        cfg,
+        batch_size=2,
+        num_qo_heads=heads_q_per_kv,
+        num_kv_heads=1,
+        head_dim=head_dim,
+        seq_len_q=seq_len_q,
+        max_active_clusters=fmha_decode_config.get_max_active_clusters_for_cluster_size(
+            1
+        ),
+    )
+    _patch_decode(
+        monkeypatch, "resolve_decode_launch_spec", lambda *_args, **_kwargs: spec
+    )
+    case, scale_factors = _make_mixed_precision_decode_case(
+        batch_size=2,
+        seq_len_kv=seq_len_kv,
+        num_qo_heads=heads_q_per_kv,
+        num_kv_heads=1,
+        head_dim=head_dim,
+        seq_len_q=seq_len_q,
+        page_size=page_size,
+        q_dtype=_FP8,
+        kv_dtype=torch.uint8,
+        out_dtype=output_dtype,
+        device="cuda",
+        seed=6979,
+        splits_kv=cfg.splits_kv,
+        num_insts_kv=cfg.num_insts_kv,
+        q_tokens_per_cta=cfg.q_tokens_per_cta,
+        mask_type="causal",
+    )
+    check_lse = not cfg.use_split_kv and not use_keeps_mma_ab
+    wrapper = _plan_case(
+        case,
+        max_kv_len=seq_len_kv,
+        kv_scale_factors=scale_factors,
+        lse_mode="base2" if check_lse else "none",
+    )
+    out = torch.empty_like(case.q, dtype=output_dtype)
+    lse = None
+    if check_lse:
+        from tests.attention.test_attention_ts_context import (
+            _softmax_statistics_reference,
+        )
+
+        lse = torch.full(case.q.shape[:-1], torch.nan, device="cuda")
+        k_cache = _dequantize_nvfp4_cache(case.k_cache, scale_factors[0], _FP8)
+        expected_lse = []
+        sinks = torch.full((heads_q_per_kv,), -torch.inf, device="cuda")
+        for batch in range(case.q.shape[0]):
+            length = int(case.seq_lens_kv[batch])
+            pages = case.block_tables[batch, : (length + page_size - 1) // page_size]
+            keys = k_cache[pages.long()].transpose(1, 2).reshape(-1, 1, head_dim)
+            keys = keys[:length]
+            # One-token decode stores Q as [batch, heads, dim].
+            _, stats = _softmax_statistics_reference(
+                case.q[batch].reshape(seq_len_q, heads_q_per_kv, head_dim),
+                keys,
+                torch.zeros_like(keys, dtype=torch.float32),
+                scale=case.softmax_scale,
+                sinks=sinks,
+            )
+            expected_lse.append((stats / math.log(2)).reshape(lse.shape[1:]))
+        expected_lse = torch.stack(expected_lse)
+
+    def run():
+        return wrapper.run(
+            case.q,
+            case.paged_kv_cache,
+            case.seq_lens_kv,
+            case.block_tables,
+            softmax_scale=case.softmax_scale,
+            output_scale=case.output_scale,
+            kv_scale_factors=scale_factors,
+            out=out,
+            lse=lse,
+            validate=False,
+        )
+
+    run()
+    _assert_case_correct(out, case)
+    if check_lse:
+        torch.testing.assert_close(lse, expected_lse, atol=0.015, rtol=0.002)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    out.fill_(float("nan"))
+    if check_lse:
+        lse.fill_(torch.nan)
+    graph.replay()
+    torch.cuda.synchronize()
+    _assert_case_correct(out, case)
+    if check_lse:
+        torch.testing.assert_close(lse, expected_lse, atol=0.015, rtol=0.002)
+
+
+@_REQUIRES_PRIMTS_GPU
+@pytest.mark.parametrize(
+    ("use_keeps_mma_ab", "tile_size_q", "seq_len_q", "overrides"),
+    (
+        (False, 8, 1, {"use_permuted_packed_k_order": True}),
+        (
+            True,
+            64,
+            8,
+            {"use_permuted_packed_k_order": True, "use_permuted_packed_v_order": True},
+        ),
+    ),
+)
+def test_attention_ts_decode_nvfp4_d512_even_odd_order_opt_in(
+    monkeypatch, use_keeps_mma_ab, tile_size_q, seq_len_q, overrides
+) -> None:
+    """The opt-in even-then-odd K/V order (padded multiply) matches the reference."""
+    module = sys.modules[__name__]
+    original_make_decode_config = module.make_decode_config
+    resolved = []
+
+    def make_with_overrides(*args, **kwargs):
+        kwargs["args"] = {**kwargs["args"], **overrides}
+        cfg = original_make_decode_config(*args, **kwargs)
+        resolved.append(cfg)
+        return cfg
+
+    monkeypatch.setattr(module, "make_decode_config", make_with_overrides)
+    test_attention_ts_decode_large_tile_size_q(
+        monkeypatch,
+        head_dim=512,
+        tile_size_q=tile_size_q,
+        split_kv_mode="disabled",
+        heads_q_per_kv=8,
+        output_dtype=torch.bfloat16,
+        seq_len_kv=769,
+        seq_len_q=seq_len_q,
+        page_size=64,
+        use_keeps_mma_ab=use_keeps_mma_ab,
+    )
+    assert resolved and resolved[-1].uses_permuted_packed_k_order
+    assert resolved[-1].uses_permuted_packed_v_order == use_keeps_mma_ab
+
+
+@_REQUIRES_PRIMTS_GPU
+@pytest.mark.parametrize("queries", (1, 12), ids=lambda value: f"q{value}")
+@pytest.mark.parametrize("page", (64, 128), ids=lambda value: f"p{value}")
+def test_attention_ts_decode_large_grouped_nvfp4_grid(queries: int, page: int):
+    """Padded Q1 and large grouped grids share public workspace and graph paths."""
+    batch, heads_q, heads_kv, dim, context = 64, 32, 4, 256, 2048
+    spec = resolve_decode_launch_spec(
+        torch.cuda.current_device(),
+        batch,
+        heads_q,
+        heads_kv,
+        dim,
+        page,
+        context,
+        queries,
+        "float8_e4m3fn",
+        "float4_e2m1fn",
+        "float4_e2m1fn",
+        "bfloat16",
+        "HND",
+        "dense",
+        False,
+        -1,
+    )
+    case, scales = _make_mixed_precision_decode_case(
+        batch_size=batch,
+        seq_len_kv=context,
+        num_qo_heads=heads_q,
+        num_kv_heads=heads_kv,
+        head_dim=dim,
+        seq_len_q=queries,
+        page_size=page,
+        q_dtype=_FP8,
+        kv_dtype=torch.uint8,
+        out_dtype=torch.bfloat16,
+        device="cuda",
+        seed=9311,
+        splits_kv=spec.requested_splits or 1,
+        num_insts_kv=spec.config.num_insts_kv,
+        q_tokens_per_cta=spec.config.q_tokens_per_cta,
+        mask_type="dense",
+    )
+    _check_workspace_and_graph(
+        case,
+        scales,
+        seq_len_kv=context,
+        seq_len_q=queries,
+        page_size=page,
+    )
+
+
+@_REQUIRES_PRIMTS_GPU
+@pytest.mark.parametrize(("seq_len_q", "num_qo_heads"), ((8, 128), (4, 256)))
+def test_attention_ts_decode_fp8_q128_streamed_swaps_causal(
+    monkeypatch, seq_len_q: int, num_qo_heads: int
+):
+    """FP8 Swaps Q128 streams Q32 score bands and masks only boundary tiles.
+
+    Unaligned causal lengths put per-row causal ends inside one K tile, so
+    both the masked and the skipped per-band branches run.
+    """
+    case = _make_decode_case(
+        kv_lens=(1000, 2055, 4099, 3001),
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=8,
+        head_dim=128,
+        seq_len_q=seq_len_q,
+        page_size=32,
+        qkv_dtype=_FP8,
+        out_dtype=torch.bfloat16,
+        cache_form="tuple",
+        mask_type="causal",
+        device="cuda",
+        seed=921121,
+    )
+    policy = _exercise_explicit_profile_case(
+        monkeypatch,
+        case,
+        {
+            "use_keeps_mma_ab": False,
+            "tile_size_q": 128,
+            "tile_size_kv": 128,
+            "use_persistent_scheduler": False,
+        },
+    )
+    assert policy["mma_variant"] == "swaps_mma_ab"
+    assert (policy["tile_size_q"], policy["num_insts_kv"]) == (128, 1)

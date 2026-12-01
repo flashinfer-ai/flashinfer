@@ -60,7 +60,7 @@ from flashinfer.fused_moe.api import (
 )
 from flashinfer.fused_moe.layer import _BACKEND_RUNNERS
 from flashinfer.prims_ts.utils import is_prims_ts_available
-from flashinfer.tllm_enums import RoutingMethodType
+from flashinfer.tllm_enums import RoutingMethodType, WeightLayout
 from flashinfer.utils import get_compute_capability
 from tests.moe.test_unified_moe import (
     SMALL,
@@ -173,13 +173,13 @@ class TestPrimsTsBackendOptions:
         }
         assert not PrimsTsRunner.supports_fused_shared_experts
 
-    def test_sm100_family_only(self):
+    def test_supported_architectures(self):
         opts = BackendOptions((PrimsTsConfig(),))
         assert eval(repr(opts)) == opts
         assert opts.valid_for(90) == []
         assert opts.valid_for(100) == list(opts)
         assert opts.valid_for(103) == list(opts)
-        assert opts.valid_for(107) == []
+        assert opts.valid_for(107) == list(opts)
         assert opts.valid_for(120) == []
 
     def test_repr_round_trip(self):
@@ -195,6 +195,114 @@ class TestPrimsTsBackendOptions:
 
 
 class TestPrimsTsPrepare:
+    @pytest.mark.parametrize(
+        "quant,hidden,layout,error",
+        [
+            (_BF16, 256, "BlockMajorK", "applies only to NVFP4"),
+            (_NVFP4, 128, "BlockMajorK", "divisible by 256"),
+            (_NVFP4, 256, "unknown", "nvfp4_weight_layout"),
+        ],
+    )
+    def test_rejects_invalid_weight_preparation(self, quant, hidden, layout, error):
+        with pytest.raises(ValueError, match=error):
+            PrimsTsConfig.prepare_weights(
+                torch.empty(0),
+                torch.empty(0),
+                quant=quant,
+                num_local_experts=1,
+                hidden_size=hidden,
+                intermediate_size=256,
+                nvfp4_weight_layout=layout,
+            )
+
+    @pytest.mark.parametrize(
+        "fc1_shape,fc2_shape,error",
+        [
+            ((32, 1024, 512), (32, 2, 1024, 128), "same layout"),
+            ((32, 4, 1024, 128), (32, 1024, 256), "same layout"),
+            ((32, 8, 1024, 64), (32, 2, 1024, 128), "gemm1_weights.*128-byte"),
+            ((32, 4, 1024, 128), (32, 4, 1024, 64), "gemm2_weights.*128-byte"),
+        ],
+    )
+    def test_rubin_rejects_invalid_nvfp4_storage(
+        self, monkeypatch, fc1_shape, fc2_shape, error
+    ):
+        monkeypatch.setattr(
+            "flashinfer.fused_moe.runners.get_compute_capability", lambda _: (10, 7)
+        )
+        runner = PrimsTsRunner(
+            _config(execution=ExecutionConfig(enable_pdl=False)),
+            torch.device("cpu"),
+        )
+        with pytest.raises(ValueError, match=error):
+            runner._validate_fp4_tensors(
+                None,
+                {
+                    "gemm1_weights": torch.empty(
+                        fc1_shape, device="meta", dtype=torch.uint8
+                    ),
+                    "gemm2_weights": torch.empty(
+                        fc2_shape, device="meta", dtype=torch.uint8
+                    ),
+                },
+                1024,
+            )
+
+    @pytest.mark.parametrize("minor", (0, 3, 7))
+    @pytest.mark.parametrize(
+        "block", (None, 64, 128), ids=("MajorK", "block64", "block128")
+    )
+    def test_infers_nvfp4_layout(self, monkeypatch, minor, block):
+        monkeypatch.setattr(
+            "flashinfer.fused_moe.runners.get_compute_capability", lambda _: (10, minor)
+        )
+        runner = PrimsTsRunner(
+            _config(execution=ExecutionConfig(enable_pdl=False)), torch.device("cpu")
+        )
+
+        def weight(rows, k):
+            shape = (
+                (32, rows, k // 2)
+                if block is None
+                else (32, k // (2 * block), rows, block)
+            )
+            return torch.empty(shape, device="meta", dtype=torch.uint8)
+
+        act = MoEActivationPack(
+            topk_ids=torch.empty((4, 2), device="meta", dtype=torch.int32),
+            topk_weights=torch.empty((4, 2), device="meta", dtype=torch.float32),
+            hidden_states_q=torch.empty((4, 512), device="meta", dtype=torch.uint8),
+            hidden_states_scale=torch.empty(
+                (4, 64), device="meta", dtype=torch.float8_e4m3fn
+            ),
+        )
+        view = dict(
+            gemm1_weights=weight(1024, 1024),
+            gemm2_weights=weight(1024, 512),
+            gemm1_weights_scale=torch.empty(
+                (32, 1024, 64), device="meta", dtype=torch.float8_e4m3fn
+            ),
+            gemm2_weights_scale=torch.empty(
+                (32, 1024, 32), device="meta", dtype=torch.float8_e4m3fn
+            ),
+        )
+        if minor == 7 and block == 64:
+            with pytest.raises(ValueError, match="128-byte K blocks"):
+                runner._validate_fp4_tensors(act, view, 1024)
+            return
+        assert runner._validate_fp4_tensors(act, view, 1024) is act.hidden_states_scale
+        assert runner._weight_layout(view) == (
+            WeightLayout.MajorK if block is None else WeightLayout.BlockMajorK
+        )
+        if minor != 7:
+            assert not runner._effective_fused_finalize()
+        elif block == 128:
+            view["gemm2_weights"] = (
+                view["gemm2_weights"].transpose(1, 2).contiguous().transpose(1, 2)
+            )
+            with pytest.raises(ValueError, match="gemm2_weights.*contiguous"):
+                runner._validate_fp4_tensors(act, view, 1024)
+
     def test_prepare_weights_rejects_unsupported_pairs(self):
         with pytest.raises(ValueError, match="does not support"):
             PrimsTsConfig.prepare_weights(
@@ -252,6 +360,9 @@ class TestPrimsTsUnifiedValidation:
             "flashinfer.prims_ts.utils.is_prims_ts_available", lambda: True
         )
         monkeypatch.setattr(
+            "flashinfer.prims_ts.utils.is_prims_ts_arch_available", lambda *args: True
+        )
+        monkeypatch.setattr(
             "flashinfer.utils.get_compute_capability", lambda _: (10, 0)
         )
 
@@ -265,10 +376,24 @@ class TestPrimsTsUnifiedValidation:
 
     def test_unsupported_arch_rejected(self, monkeypatch):
         monkeypatch.setattr(
-            "flashinfer.utils.get_compute_capability", lambda _: (10, 7)
+            "flashinfer.utils.get_compute_capability", lambda _: (12, 0)
         )
         runner = self._runner(_config())
         with pytest.raises(NotImplementedError, match="SM100/SM103"):
+            runner.check_support()
+
+    def test_rubin_requires_native_dsl(self, monkeypatch):
+        monkeypatch.setattr(
+            "flashinfer.utils.get_compute_capability", lambda _: (10, 7)
+        )
+        runner = self._runner(_config())
+        runner.check_support()
+        with pytest.raises(NotImplementedError, match="NVFP4×NVFP4 only"):
+            self._runner(_config(variant=_BF16)).check_support()
+        monkeypatch.setattr(
+            "flashinfer.prims_ts.utils.is_prims_ts_arch_available", lambda *args: False
+        )
+        with pytest.raises(RuntimeError, match="natively targets SM107"):
             runner.check_support()
 
     def test_bf16_rejects_per_token_scale_config(self):
@@ -494,6 +619,35 @@ class TestPrimsTsUnifiedGpu:
         direct_out = runner.forward(packed, tactic=-1)
         _bf16_check(direct_out, reference, "prims_ts bf16 direct")
 
+    def test_layer_writes_the_packs_output_buffer(self):
+        """A pack's ``output`` buffer receives the finalized output in place."""
+        act, weights, config, _tensors = _make_bf16_packs_and_config(
+            16,
+            hidden_size=256,
+            intermediate_size=256,
+            num_experts=8,
+            top_k=2,
+            max_tokens=16,
+        )
+        act, weights, config = _with_prims_ts_backend(
+            act, weights, config, "trtllm_bf16_routed"
+        )
+        layer = MoELayer(config)
+        expected = layer(act, weights)
+        buffer = torch.full_like(expected, float("nan"))
+        out = layer(dataclasses.replace(act, output=buffer), weights)
+        assert out.data_ptr() == buffer.data_ptr()
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        rows, hidden = buffer.shape
+        for invalid in (
+            buffer[:, :128],
+            buffer.new_empty((rows, 2 * hidden))[:, ::2],
+            buffer.cpu(),
+            buffer.new_empty(rows * hidden + 1)[1:].view(rows, hidden),
+        ):
+            with pytest.raises(ValueError, match="output must be a contiguous"):
+                layer(dataclasses.replace(act, output=invalid), weights)
+
     def test_tuning_pre_hook_binds_each_packs_static_extras(self):
         """Two packs on one runner: each pack's tuning pre-hook installs its own
         inner static extras, so tactic enumeration never reads the other's."""
@@ -603,6 +757,256 @@ class TestPrimsTsUnifiedGpu:
         assert prims_bf16.keys() == trtllm_bf16.keys()
         for key, tensor in prims_bf16.items():
             torch.testing.assert_close(tensor, trtllm_bf16[key])
+
+        mxfp4 = QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP8)
+        mx_w1 = torch.randn(4, 512, 256, device=device, dtype=torch.bfloat16)
+        mx_w2 = torch.randn(4, 256, 256, device=device, dtype=torch.bfloat16)
+        mx_kwargs = dict(
+            quant=mxfp4,
+            num_local_experts=4,
+            hidden_size=256,
+            intermediate_size=256,
+            activation=SwiGLU(),
+            device=device,
+        )
+        prims_mx = PrimsTsConfig.prepare_weights(mx_w1, mx_w2, **mx_kwargs)
+        trtllm_mx = TrtllmFp4Config.prepare_weights(mx_w1, mx_w2, **mx_kwargs)
+        assert prims_mx.keys() == trtllm_mx.keys()
+        for key in ("gemm1_weights", "gemm2_weights"):
+            # BlockMajorK [experts, K_bytes / 64, Mn, 64] of the MajorK weights.
+            num_experts, mn, k_bytes = trtllm_mx[key].shape
+            assert prims_mx[key].shape == (num_experts, k_bytes // 64, mn, 64)
+
+    @pytest.mark.parametrize("num_tokens", [6, 300])
+    def test_mxfp4_mxfp8_local_expert_subset_matches_trtllm(
+        self, num_tokens, monkeypatch
+    ):
+        """Tokens with no, one and two local experts.
+
+        Two of sixteen experts per token over four local experts average under
+        one local expert per token, so the FC2 epilogue stores the
+        single-expert tokens and the finalize zeroes and reduces the rest.
+        """
+        from flashinfer.prims_ts.moe import runner as prims_runner
+
+        fused = []
+        apply_fused_finalize = prims_runner.apply_fused_finalize
+
+        def recording_apply(pair, **kwargs):
+            pair = apply_fused_finalize(pair, **kwargs)
+            fused.append(pair.fc2.cfg.build().fused_finalize_top_k)
+            return pair
+
+        monkeypatch.setattr(prims_runner, "apply_fused_finalize", recording_apply)
+
+        torch.manual_seed(0)
+        device = torch.device("cuda", torch.cuda.current_device())
+        num_experts, local, offset, top_k = 16, 4, 4, 2
+        hidden, intermediate = 256, 256
+        quant = QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP8)
+        x = torch.randn(num_tokens, hidden, device=device, dtype=torch.bfloat16)
+        w1 = torch.randn(
+            local, intermediate * 2, hidden, device=device, dtype=torch.bfloat16
+        )
+        w2 = torch.randn(
+            local, hidden, intermediate, device=device, dtype=torch.bfloat16
+        )
+        topk_ids = torch.stack(
+            [
+                torch.randperm(num_experts, device=device)[:top_k]
+                for _ in range(num_tokens)
+            ]
+        ).to(torch.int32)
+        # Local experts are 4..7: no, one and two local experts.
+        topk_ids[:3] = torch.tensor(
+            [[0, 9], [5, 12], [4, 7]], device=device, dtype=torch.int32
+        )
+        routing_weights = torch.softmax(
+            torch.randn(num_tokens, top_k, device=device), dim=-1
+        ).to(torch.bfloat16)
+
+        x_q, x_scale = PrimsTsConfig.prepare_activations(x, quant=quant)
+        view_kwargs = dict(
+            quant=quant,
+            num_local_experts=local,
+            hidden_size=hidden,
+            intermediate_size=intermediate,
+            activation=SwiGLU(),
+            device=device,
+        )
+        prims_weights = MoEWeightPack()
+        prims_weights.prepare_for(
+            "prims_ts",
+            PrimsTsConfig.prepare_weights(w1.clone(), w2.clone(), **view_kwargs),
+        )
+        trtllm_weights = MoEWeightPack()
+        trtllm_weights.prepare_for(
+            "trtllm_fp4_routed",
+            TrtllmFp4Config.prepare_weights(w1.clone(), w2.clone(), **view_kwargs),
+        )
+        act = MoEActivationPack(
+            x_q,
+            x_scale,
+            topk_ids,
+            routing_weights,
+            routing_input_mode=RoutingInputMode.UnpackedPrecomputed,
+        )
+        config = MoEConfig(
+            routing=RoutingConfig(num_experts=num_experts, top_k=top_k),
+            quant=quant,
+            experts=ExpertConfig(
+                intermediate_size=intermediate,
+                local_expert_offset=offset,
+                local_num_experts=local,
+            ),
+            activation=SwiGLU(),
+            execution=ExecutionConfig(tune_max_num_tokens=num_tokens),
+        )
+        prims_layer = MoELayer(
+            dataclasses.replace(config, backend=BackendOptions((PrimsTsConfig(),)))
+        )
+        prims_out = prims_layer(act, prims_weights)
+        trtllm_out = MoELayer(
+            dataclasses.replace(config, backend=BackendOptions((TrtllmFp4Config(),)))
+        )(act, trtllm_weights)
+
+        assert fused and all(k == top_k for k in fused)
+        _nvfp4_check(prims_out, trtllm_out.float(), "prims_ts local expert subset")
+        is_local = (topk_ids >= offset) & (topk_ids < offset + local)
+        no_local = ~is_local.any(dim=1)
+        assert torch.equal(prims_out[no_local], torch.zeros_like(prims_out[no_local]))
+
+        # The same routing weights in FP32, through the same layer and tactics.
+        fp32_out = prims_layer(
+            dataclasses.replace(act, topk_weights=routing_weights.float()),
+            prims_weights,
+        )
+        assert torch.equal(fp32_out, prims_out)
+
+        # Without zero rows, the rows of tokens without a local expert keep what
+        # the output buffer held, and every other row is the same.
+        buffer = torch.full_like(prims_out, float("nan"))
+        kept = prims_layer(
+            dataclasses.replace(
+                act, output=buffer, zero_rows_without_local_expert=False
+            ),
+            prims_weights,
+        )
+        assert kept.data_ptr() == buffer.data_ptr()
+        assert torch.isnan(kept[no_local]).all()
+        assert torch.equal(kept[~no_local], prims_out[~no_local])
+
+    def test_mxfp4_mxfp8_fused_finalize_two_cta_fc2_past_hidden(self, monkeypatch):
+        """A two-CTA FC2 tile that ends past the hidden size.
+
+        Hidden size 384 is three 128-row tiles, so the second CTA of the last
+        two-CTA tile covers rows 384..511. The fused epilogue stores only the
+        rows below the hidden size; with unit routing weights it matches the
+        unfused finalize bit for bit. The tactic is pinned because the
+        autotuner need not pick a two-CTA FC2 tile.
+        """
+        from flashinfer.prims_ts.moe import runner as prims_runner
+        from flashinfer.prims_ts.moe.config_mapper import (
+            map_trtllm_mxfp4_mxfp8_moe_tactic,
+            valid_prims_ts_mxfp4_mxfp8_moe_tactics,
+        )
+
+        torch.manual_seed(0)
+        device = torch.device("cuda", torch.cuda.current_device())
+        num_tokens, num_experts, local, offset, top_k = 300, 16, 4, 4, 2
+        hidden, intermediate = 384, 256
+        quant = QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP8)
+        x = torch.randn(num_tokens, hidden, device=device, dtype=torch.bfloat16)
+        w1 = torch.randn(
+            local, intermediate * 2, hidden, device=device, dtype=torch.bfloat16
+        )
+        w2 = torch.randn(
+            local, hidden, intermediate, device=device, dtype=torch.bfloat16
+        )
+        topk_ids = torch.stack(
+            [
+                torch.randperm(num_experts, device=device)[:top_k]
+                for _ in range(num_tokens)
+            ]
+        ).to(torch.int32)
+
+        x_q, x_scale = PrimsTsConfig.prepare_activations(x, quant=quant)
+        weights = MoEWeightPack()
+        weights.prepare_for(
+            "prims_ts",
+            PrimsTsConfig.prepare_weights(
+                w1,
+                w2,
+                quant=quant,
+                num_local_experts=local,
+                hidden_size=hidden,
+                intermediate_size=intermediate,
+                activation=SwiGLU(),
+                device=device,
+            ),
+        )
+        act = MoEActivationPack(
+            x_q,
+            x_scale,
+            topk_ids,
+            torch.ones(num_tokens, top_k, device=device, dtype=torch.bfloat16),
+            routing_input_mode=RoutingInputMode.UnpackedPrecomputed,
+        )
+        config = MoEConfig(
+            routing=RoutingConfig(num_experts=num_experts, top_k=top_k),
+            quant=quant,
+            experts=ExpertConfig(
+                intermediate_size=intermediate,
+                local_expert_offset=offset,
+                local_num_experts=local,
+            ),
+            activation=SwiGLU(),
+            execution=ExecutionConfig(tune_max_num_tokens=num_tokens),
+            backend=BackendOptions((PrimsTsConfig(),)),
+        )
+        runner = _build_direct_runner(PrimsTsRunner, config, device)
+        inputs = runner.pack_inputs(act, weights)
+
+        major, minor = get_compute_capability(device)
+        tactic_kwargs = dict(
+            sm_arch=major * 10 + minor,
+            num_tokens=num_tokens,
+            top_k=top_k,
+            num_local_experts=local,
+            num_experts=num_experts,
+            weight_layout=int(WeightLayout.BlockMajorK),
+        )
+        two_cta = [
+            tactic
+            for tactic in valid_prims_ts_mxfp4_mxfp8_moe_tactics(**tactic_kwargs)
+            if int(
+                map_trtllm_mxfp4_mxfp8_moe_tactic(
+                    tactic, **tactic_kwargs
+                ).fc2.cfg.kwargs.get("umma_cta_count", 1)
+            )
+            == 2
+        ]
+        assert two_cta
+
+        fused = []
+        apply_fused_finalize = prims_runner.apply_fused_finalize
+
+        def recording_apply(pair, **kwargs):
+            pair = apply_fused_finalize(pair, **kwargs)
+            fused.append(pair.fc2.cfg.build().fused_finalize_top_k)
+            return pair
+
+        def forward(apply):
+            with monkeypatch.context() as patch:
+                patch.setattr(prims_runner, "apply_fused_finalize", apply)
+                return runner.forward(
+                    inputs, tactic=two_cta[0], **runner.launch_kwargs_for(inputs)
+                ).clone()
+
+        fused_out = forward(recording_apply)
+        plain_out = forward(lambda pair, **kwargs: pair)
+        assert fused and all(k == top_k for k in fused)
+        assert torch.equal(fused_out, plain_out)
 
     @pytest.mark.parametrize(
         "quant",
@@ -831,6 +1235,9 @@ class TestPrimsTsUnifiedGpu:
             assert prims_view.keys() == trtllm_view.keys()
             for key, tensor in prims_view.items():
                 other = trtllm_view[key]
+                if tensor.ndim == 4 and other.ndim == 3:
+                    # BlockMajorK MXFP4 weights, [experts, K_bytes / block, Mn, block].
+                    tensor = tensor.permute(0, 2, 1, 3).reshape(other.shape)
                 assert tensor.dtype == other.dtype and tensor.shape == other.shape
                 # MXFP4 stores UE8M0 bytes in float8_e4m3fn. assert_close
                 # rejects those encodings even when the bytes match. 0-dim
@@ -869,3 +1276,126 @@ class TestPrimsTsUnifiedGpu:
             dataclasses.replace(config, backend=BackendOptions((trtllm_config,)))
         )(act, trtllm_weights)
         _nvfp4_check(prims_out, trtllm_out.float(), f"prims_ts {quant.pair} vs trtllm")
+        if quant.pair == (QuantFormat.MXFP4, QuantFormat.MXFP8):
+            # Prims-TS also takes the MajorK weights of the TRT-LLM view.
+            major_k_weights = MoEWeightPack()
+            major_k_weights.prepare_for("prims_ts", trtllm_view)
+            major_k_out = MoELayer(
+                dataclasses.replace(config, backend=BackendOptions((PrimsTsConfig(),)))
+            )(act, major_k_weights)
+            assert torch.equal(major_k_out, prims_out)
+
+
+def test_prims_ts_tuning_cache_distinguishes_finalize_and_weight_layout(monkeypatch):
+    from flashinfer.fused_moe.runners import _TrtllmLaunchState, _TrtllmPackedInputs
+
+    monkeypatch.setattr(
+        "flashinfer.fused_moe.runners.get_compute_capability", lambda device: (10, 7)
+    )
+    keys = set()
+    for fused in (False, True):
+        cfg = _config(
+            finalize=MoEFinalizeConfig(use_fused_finalize=fused),
+            execution=ExecutionConfig(enable_pdl=False),
+        )
+        runner = PrimsTsRunner(cfg, torch.device("cpu"))
+        original_hash = hash(runner)
+        for layout, shape in (
+            (WeightLayout.MajorK, (32, 1024, 512)),
+            (WeightLayout.BlockMajorK, (32, 4, 1024, 128)),
+        ):
+            inferred = runner._weight_layout(
+                {"gemm1_weights": torch.empty(shape, device="meta", dtype=torch.uint8)}
+            )
+            assert inferred == layout
+            inputs = _TrtllmPackedInputs(
+                [],
+                tuning_config=None,
+                launch_state=_TrtllmLaunchState(dict(weight_layout=inferred)),
+            )
+            key = runner.get_cache_key_extras(inputs)
+            assert key != runner.get_cache_key_extras([])
+            keys.add(key)
+            assert hash(runner) == original_hash
+    assert len(keys) == 4
+
+
+def test_prims_ts_unified_cache_tracks_effective_finalize_for_each_call(monkeypatch):
+    from types import SimpleNamespace
+    from flashinfer.fused_moe.runners import _TrtllmLaunchState, _TrtllmPackedInputs
+    from flashinfer.fused_moe.shared.inputs import MoeRunnerInputs
+    from flashinfer.prims_ts.moe import runner as module
+
+    monkeypatch.setattr(
+        "flashinfer.fused_moe.runners.get_compute_capability", lambda device: (10, 7)
+    )
+    monkeypatch.setattr(module, "_sm_arch_for_tensor", lambda tensor: 107)
+    deterministic = False
+    monkeypatch.setattr(
+        torch, "are_deterministic_algorithms_enabled", lambda: deterministic
+    )
+    runner = PrimsTsRunner(
+        _config(execution=ExecutionConfig(enable_pdl=False)), torch.device("cpu")
+    )
+    inner = module.PrimsTsNvfp4MoERunner(
+        None, top_k=2, num_local_experts=32, hidden_size=1024, intermediate_size=512
+    )
+    runner._inner = inner
+    monkeypatch.setattr(runner, "_require_built", lambda: None)
+    tensors = MoeRunnerInputs(
+        torch.empty(8192, 1024, device="meta", dtype=torch.bfloat16),
+        torch.empty(8192, 32, device="meta"),
+        None,
+        None,
+        torch.empty(8192, 512, device="meta", dtype=torch.uint8),
+        torch.empty(8192, 64, device="meta", dtype=torch.uint8),
+        None,
+        None,
+    ).to_list()
+    packed = _TrtllmPackedInputs(
+        tensors,
+        tuning_config=None,
+        launch_state=_TrtllmLaunchState(
+            dict(weight_layout=int(WeightLayout.MajorK), do_finalize=True)
+        ),
+    )
+    original_hash = hash(runner)
+    fused_key = runner.get_cache_key_extras(packed)
+    assert (
+        len(
+            [
+                t
+                for t in runner.get_valid_tactics(packed, None)
+                if t != -1 and t[0] == 512
+            ]
+        )
+        == 16
+    )
+    bare_key = runner.get_cache_key_extras(list(packed))
+    assert "weight_layout" not in bare_key
+    for overrides in (
+        {"use_fused_finalize": False},
+        {"do_finalize": False},
+        {"zero_rows_without_local_expert": False},
+    ):
+        unfused = packed.with_launch_overrides(**overrides)
+        assert runner.get_cache_key_extras(unfused) != fused_key
+        assert [
+            t
+            for t in runner.get_valid_tactics(unfused, None)
+            if t != -1 and t[0] == 512
+        ] == [[512, 0], [512, 1]]
+        # Bare lists carry no call options and must not inherit mutable inner
+        # state. Profiling retains the packed input's launch metadata instead.
+        assert runner.get_cache_key_extras(list(unfused)) == bare_key
+        # A previously packed call must not inherit another call's options.
+        assert runner.get_cache_key_extras(packed) == fused_key
+    deterministic = True
+    assert runner.get_cache_key_extras(packed) != fused_key
+    assert [
+        t for t in runner.get_valid_tactics(packed, None) if t != -1 and t[0] == 512
+    ] == [[512, 0], [512, 1]]
+    assert hash(runner) == original_hash
+    deterministic = False
+    runner._inner = SimpleNamespace(_is_partitioned=True)
+    assert runner.get_cache_key_extras(packed) != fused_key
