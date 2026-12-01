@@ -525,20 +525,16 @@ def test_fully_masked_rows_are_zero(Hq, Hkv, D, draft, page, graph):
 def test_fully_masked_rows_have_an_lse_of_minus_infinity(
     Hq, Hkv, D, draft, page, graph
 ):
-    """Where the wrapper returns the LSE: ``-inf`` for a row without a visible key, the fp64 log-sum-exp elsewhere (in
-    the wrapper's default base, e or 2), and the output bits of the call without the LSE."""
+    """The LSE of a masked call: ``-inf`` for a row without a visible key, the fp64 log-sum-exp elsewhere in the wrapper's
+    default base 2, and the output bits of the call without the LSE."""
     pr = problem(Hq, Hkv, D, draft, page, seed=45)
     step, empty = _with_masked_rows(pr, seed=4)
-    try:
-        run_eager(pr, Step(pr, "tree", seed=4), lse=True)
-    except bi.BatchInvariantUnsupportedError as e:
-        pytest.skip(f"no LSE with a custom mask on this base: {e}")
     out, lse = run_masked(pr, step, graph, lse=True)
     assert torch.equal(bits(out), bits(run_masked(pr, step, graph)))
     assert bool((lse[empty] == float("-inf")).all())
     g = pr.Hq // pr.Hkv
     off = 0
-    err = {1.0: 0.0, math.log(2.0): 0.0}
+    err = 0.0
     for b, ql, kl, m in zip(
         step.reqs, step.q_lens, step.kv_lens, step.masks, strict=True
     ):
@@ -550,10 +546,11 @@ def test_fully_masked_rows_have_an_lse_of_minus_infinity(
         live = m.any(-1).to(pr.device)
         got = lse[off : off + ql][live].double()
         if got.numel():
-            for unit in err:
-                err[unit] = max(err[unit], (got * unit - ref[live]).abs().max().item())
+            assert bool(torch.isfinite(got).all())
+            # base 2 by default: times ln 2 it is the natural-log reference
+            err = max(err, (got * math.log(2.0) - ref[live]).abs().max().item())
         off += ql
-    assert min(err.values()) < 2e-2, err
+    assert err < 2e-2, err
 
 
 def _replan_steps(pr):
@@ -655,6 +652,51 @@ def test_cuda_graph_replans_without_synchronization(
     for (step, *_), out in zip(staged, outs, strict=True):
         if step.total:
             assert torch.equal(bits(out[: step.total]), bits(run_eager(pr, step)))
+        assert bool((out[step.total :] == JUNK).all())
+
+
+@needs_device
+@graph_only
+@pytest.mark.parametrize("mask_device", ["cuda", "cpu"])
+def test_cuda_graph_back_to_back_replans_follow_the_last_plan(mask_device):
+    """Several replans in a row with no replay and no synchronisation between them, under
+    ``torch.cuda.set_sync_debug_mode("error")``: every plan's table copies and key bits are queued behind the previous
+    plan's, so the one replay that follows has the last plan's eager bits -- never a mix of two plans. (The fixed launch
+    stages its tables in two page-locked blocks used in turn and waits for a block's last copy before rewriting it: a
+    host wait at most, never a device readback and never a block rewritten under a pending copy.)"""
+    pr = problem(32, 8, 128, 8, 1, seed=53)
+    gv = GraphVerify(pr, len(pr.prefix))
+    steps = _replan_steps(pr)
+    gv.run(steps[0])
+    staged = [
+        (step, step.plan_args(pr, "cpu"), step.flat(mask_device), step.q(pr))
+        for step in steps[1:]
+        if step.total
+    ]
+    assert len(staged) >= 6
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        outs = []
+        for first in range(0, len(staged), 3):
+            burst = staged[first : first + 3]
+            for (
+                _,
+                args,
+                mask,
+                _,
+            ) in burst:  # three plans queued back to back, none replayed but the last
+                gv.w.plan(*args, custom_mask=mask, non_blocking=True, **DTYPES)
+            step, _, _, q = burst[-1]
+            gv.q[: step.total].copy_(q)
+            gv.out.fill_(JUNK)
+            gv.graph.replay()
+            outs.append((step, gv.out.clone()))
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    torch.cuda.synchronize()
+    for step, out in outs:
+        assert torch.equal(bits(out[: step.total]), bits(run_eager(pr, step)))
         assert bool((out[step.total :] == JUNK).all())
 
 
