@@ -587,8 +587,10 @@ class AttentionKernel:
                 for u in range(first, num_units, walk):
                     uk = 2 * u + k
                     vis_row = Int32(0)
+                    vis_table = mDesc
                     if cutlass.const_expr(st.keys_are_data):
                         vis_row = mDesc[(uk, F_VIS)]
+                        vis_table = mSink
                     s_cons, p_prod, stats_prod = softmax_loop(
                         st,
                         k,
@@ -611,14 +613,16 @@ class AttentionKernel:
                         mDesc[(uk, F_QLEN)],
                         mDesc[(uk, F_TILE_LO)],
                         mDesc[(uk, F_TILE_HI)],
-                        mDesc,
+                        vis_table,
                         vis_row,
                     )
             if cutlass.const_expr(not st.q2):
                 for u in range(first, num_units, walk):
                     vis_row = Int32(0)
+                    vis_table = mDesc
                     if cutlass.const_expr(st.keys_are_data):
                         vis_row = mDesc[(u, F_VIS)]
+                        vis_table = mSink
                     s_cons, p_prod, stats_prod = softmax_loop(
                         st,
                         k,
@@ -641,7 +645,7 @@ class AttentionKernel:
                         mDesc[(u, F_QLEN)],
                         mDesc[(u, F_TILE_LO)],
                         mDesc[(u, F_TILE_HI)],
-                        mDesc,
+                        vis_table,
                         vis_row,
                     )
             cute.arch.griddepcontrol_launch_dependents()

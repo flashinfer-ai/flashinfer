@@ -856,15 +856,21 @@ class ArrayPlan:
             )
         )
 
-    def with_kv_lens(self, kv_lens: np.ndarray, kv_indptr: np.ndarray) -> "ArrayPlan":
+    def with_kv_lens(
+        self,
+        kv_lens: np.ndarray,
+        kv_indptr: np.ndarray,
+        vis_rows: Optional[np.ndarray] = None,
+    ) -> "ArrayPlan":
         """This plan for other KV lengths of the same shape: the same units, groups and order; the lengths and the requests'
-        page-table ranges rewritten."""
+        page-table ranges rewritten. ``vis_rows`` (the ``key_set`` mode): the table row of every request's row-visibility
+        block, which field 14 holds under that mode in the place of the page-table offset (``F_VIS``)."""
 
         def rewrite(table: np.ndarray) -> np.ndarray:
             table = table.copy()
             req = table[:, F_REQ]
             table[:, F_KVLEN] = kv_lens[req]
-            table[:, F_KVPTR0] = kv_indptr[req]
+            table[:, F_KVPTR0] = kv_indptr[req] if vis_rows is None else vis_rows[req]
             table[:, F_NPAGES] = kv_indptr[req + 1] - kv_indptr[req]
             return table
 
@@ -970,6 +976,7 @@ def build_array_plan(
     kv_indptr: Optional[np.ndarray] = None,
     *,
     mask_mode: str,
+    vis_rows: Optional[np.ndarray] = None,
 ) -> ArrayPlan:
     """``build_plan`` computed over arrays: request ``b`` has ``q_lens[b]`` query tokens over ``kv_lens[b]`` keys and its packed
     rows start at ``sum(q_lens[:b])``. The tables and the grid are those of ``build_plan`` with the same arguments, entry for
@@ -979,13 +986,25 @@ def build_array_plan(
     Q tile on the same key tiles and chunks -- a decode loop between two tile boundaries --, the tables are that plan's with
     the lengths rewritten (``ArrayPlan.with_kv_lens``), the same tables as planning afresh. ``kv_indptr``: the page-table
     offsets the descriptors carry (``F_KVPTR0`` / ``F_NPAGES``); one key per page when omitted. ``mask_mode`` (keyword-only): what a row
-    sees, as in ``build_plan`` (no default here: a caller that forgot it would plan another class's key ranges); the two modes
-    whose key ranges follow from the request metadata alone (``"causal"``, ``"non_causal"``)."""
+    sees, as in ``build_plan`` (no default here: a caller that forgot it would plan another class's key ranges). The modes a
+    fixed launch runs: ``"causal"``, ``"non_causal"`` and ``"key_set"``. Under ``"key_set"`` a row block spans its request's
+    whole key range ``[0, kv_len)`` -- the non-causal geometry, with no summary of the key sets (a tile without a visible key
+    of a row is that row's null step) --, ``window_left`` is not read (the window is folded into the sets) and ``vis_rows``
+    gives, per request, the table row at which its row-visibility block starts: the value of every unit's ``F_VIS``."""
     assert merge in ("auto", "fixup", "inkernel"), merge
-    assert check_mask_mode(mask_mode) in (MASK_CAUSAL, MASK_NON_CAUSAL), (
-        f"the array planner plans the causal and the non-causal mode, not {mask_mode!r}"
+    assert check_mask_mode(mask_mode) != MASK_KEY_RANGES, (
+        "the array planner does not plan the key_ranges mode (its row blocks' hulls are data)"
+    )
+    masked = mask_mode == MASK_KEY_SET
+    assert masked == (vis_rows is not None), (
+        "the key_set mode plans with the requests' row-visibility rows, the other modes without"
+    )
+    assert not (small_swap and masked), (
+        "the Swaps body runs the causal and the non-causal mode alone"
     )
     causal = mask_mode == MASK_CAUSAL
+    if masked:
+        window_left = -1  # not a parameter of the geometry: the sets hold the window
     assert causal or window_left < 0, (
         "window_left is not a parameter of the non-causal class"
     )
@@ -1013,7 +1032,7 @@ def build_array_plan(
     else:
         short = live[kv_lens[live] < 1]
         assert not short.size, (
-            f"request {int(short[0]) if short.size else 0}: query tokens over no key (a non-causal row needs a visible key)"
+            f"request {int(short[0]) if short.size else 0}: query tokens over no key (a row needs a key of its request)"
         )
     # the Q tiles in the planner's order: request, first token, KV head
     tiles_r = -(-q_lens[live] // tpt)
@@ -1041,7 +1060,7 @@ def build_array_plan(
         -(-l_max // T),
     )
     if previous is not None and previous.same_shape(shape):
-        return previous.with_kv_lens(kv_lens, kv_indptr)
+        return previous.with_kv_lens(kv_lens, kv_indptr, vis_rows)
     n_tiles = req.size * Hkv
 
     def tiles(a: np.ndarray) -> np.ndarray:
@@ -1179,7 +1198,8 @@ def build_array_plan(
     desc[:, F_TILE_HI] = tile_hi
     desc[:, F_QBASE] = qbase_t[tile]
     desc[:, F_GROUP] = np.where(split_u, grp_t[tile], -1)
-    desc[:, F_KVPTR0] = kv_indptr[b_t[tile]]
+    # field 14: the request's page-table offset, or under the key_set mode the row of its row-visibility block (F_VIS)
+    desc[:, F_KVPTR0] = (kv_indptr if vis_rows is None else vis_rows)[b_t[tile]]
     desc[:, F_NPAGES] = kv_indptr[b_t[tile] + 1] - kv_indptr[b_t[tile]]
     # longest first (stable), then the waves of the launch grid in alternating direction: build_plan's order
     if num_units:

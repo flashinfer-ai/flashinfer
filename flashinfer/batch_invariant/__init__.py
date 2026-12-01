@@ -1071,7 +1071,14 @@ ATTENTION_CUDA_GRAPH_WRAPPERS = (
     "BatchPrefillWithPagedKVCacheWrapper",
 )
 
+#: The wrappers among ``ATTENTION_CUDA_GRAPH_WRAPPERS`` that also take custom masks under ``use_cuda_graph=True`` with
+#: ``batch_invariant=True``: built with ``custom_mask_buf`` / ``mask_indptr_buf``, every ``plan(custom_mask=...)`` before a
+#: replay brings the batch's mask (the tree-verify step of speculative decoding). A wrapper that is not listed refuses a
+#: mask buffer, or a mask, in that mode. Engines test membership here.
+ATTENTION_CUDA_GRAPH_CUSTOM_MASK_WRAPPERS = ("BatchPrefillWithPagedKVCacheWrapper",)
+
 __all__ = [
+    "ATTENTION_CUDA_GRAPH_CUSTOM_MASK_WRAPPERS",
     "ATTENTION_CUDA_GRAPH_WRAPPERS",
     "CLASSES",
     "ClassInfo",

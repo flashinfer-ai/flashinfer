@@ -50,8 +50,24 @@ classes -- a row's final ``(m, l)`` over its own visible set, with the receipts 
 ``attn-bf16-d<D>-br-lse-<base>-...``; a row of a custom mask without a visible key stores ``+0`` and the LSE ``-inf``
 (``spec.output_elem_or_zero``, ``spec.lse_term_or_empty``), and a ranged row always has its causal keys. Sinks are refused with
 either (``has_sinks=True`` at ``plan()``, ``sinks`` at ``run()``): the two classes have no sink member. The neutral arguments
-of the serving call shapes are accepted as everywhere else. ``use_cuda_graph=True`` is refused on the ranges wrapper and, on the
-paged prefill wrapper, for a plan with a custom mask.
+of the serving call shapes are accepted as everywhere else. ``use_cuda_graph=True`` is refused on the ranges wrapper.
+
+Custom masks under ``use_cuda_graph=True`` (the paged prefill wrapper built with ``custom_mask_buf`` / ``mask_indptr_buf``; the
+tree-verify step of speculative decoding): the mask buffer selects the explicit-key-set class for the wrapper's lifetime, so
+every ``plan()`` brings a ``custom_mask`` (a plan without one raises, as does a mask on a wrapper built without the buffer: the
+captured kernels are those of one mask mode) and ``causal`` is not read, at ``plan()`` or at ``forward()``. A plan packs the
+flat mask's key bits on the mask's device into the caller's buffer, in the layout of the eager plan's key sets
+(``engine.pack_key_words``; ``window_left`` ANDed in), and the captured row body reads them there: queued work and no readback,
+so a replan with host ``qo_indptr`` / ``paged_kv_indptr`` / ``paged_kv_last_page_len`` and a device mask never synchronises.
+For the same reason the planner takes no summary of the mask: every row block spans its request's whole key range and a tile
+without a visible key of a row is that row's null step -- the eager plan's bits, with more null steps where an eager plan
+would have trimmed leading or trailing tiles (a mask with a window folded into it; not the verify mask, whose rows all see
+the prefix). The capacity is the buffer's size in that layout -- per request ``q_len`` rows of ``16 * ceil(kv_len / 128)``
+bytes, rounded up to 64 bytes, from a 64-byte boundary of the buffer; beyond it ``plan()`` raises ``ValueError`` --, the
+buffer's content after a plan is that layout (not ``segment_packbits`` output) and ``mask_indptr_buf`` is accepted and not
+written. Wrappers may share one mask buffer as they may share a workspace: a replay must follow its own wrapper's plan.
+``packed_custom_mask`` is refused under ``use_cuda_graph=True``. A replay has the bits of an eager masked call on the same
+batch; ``flashinfer.batch_invariant.ATTENTION_CUDA_GRAPH_CUSTOM_MASK_WRAPPERS`` names the wrapper for engines to test.
 
 ``BatchPrefillWithCausalBidirectionalRangesWrapper`` takes the delegate of kind ``"ranges"``: the ranged class, whose rows also see
 a key range of their request (``run_ranges``). The ranges arrive at ``run()``, so ``plan()`` checks and keeps the batch metadata
@@ -174,6 +190,9 @@ class BatchInvariantAttention:
     _has_sinks: Optional[bool] = None
     _qo_buffer: Optional[torch.Tensor] = None
     _max_rows: Optional[int] = None
+    _mask_buffer: Optional[torch.Tensor] = None
+    _mask_indptr_buffer: Optional[torch.Tensor] = None
+    _masked: bool = False
 
     def __init__(
         self,
@@ -255,12 +274,45 @@ class BatchInvariantAttention:
         paged_kv_last_page_len_buffer: torch.Tensor,
         qo_indptr_buffer: Optional[torch.Tensor] = None,
         max_total_num_rows: Optional[int] = None,
+        custom_mask_buffer: Optional[torch.Tensor] = None,
+        mask_indptr_buffer: Optional[torch.Tensor] = None,
     ) -> None:
         """The wrappers' page-table buffers under ``use_cuda_graph=True`` (``paged_kv_*_buffer`` on the decode wrapper,
         ``*_buf`` on the prefill wrapper, with its ``qo_indptr_buf`` and ``max_total_num_rows``): ``plan()`` refreshes them
         and the captured kernels read the KV offsets and page indices in place, so they are int32 tensors on the wrapper's
-        device."""
+        device. ``custom_mask_buffer`` / ``mask_indptr_buffer`` (the prefill wrapper's ``custom_mask_buf`` /
+        ``mask_indptr_buf``): a wrapper built with the mask buffer runs custom masks for its lifetime -- every ``plan()``
+        brings one, and the captured kernels read the wrapper's work-unit rows and the masks' key bits from that buffer
+        (a contiguous uint8 tensor on the device, whose size is the capacity); the indptr buffer is accepted and not
+        written (a request's bits are found through its units)."""
         assert self.graph
+        if custom_mask_buffer is not None:
+            if self.kind != "prefill":
+                raise unsupported(
+                    CLASS,
+                    f"custom_mask_buf on the {self.kind} wrapper",
+                    "custom masks on the paged prefill wrapper",
+                )
+            t = custom_mask_buffer
+            if (
+                not isinstance(t, torch.Tensor)
+                or t.dtype != torch.uint8
+                or t.device != self.device
+                or t.dim() != 1
+                or not t.is_contiguous()
+            ):
+                raise unsupported(
+                    CLASS,
+                    "custom_mask_buf of "
+                    + (
+                        f"dtype {t.dtype}, shape {tuple(t.shape)} on {t.device}"
+                        if isinstance(t, torch.Tensor)
+                        else f"type {type(t).__name__}"
+                    ),
+                    f"a contiguous one-dimensional uint8 buffer on {self.device}",
+                )
+        self._mask_buffer = custom_mask_buffer
+        self._mask_indptr_buffer = mask_indptr_buffer
         self._qo_buffer = qo_indptr_buffer
         self._max_rows = max_total_num_rows
         for name, t in (
@@ -981,8 +1033,6 @@ class BatchInvariantAttention:
             neutral.check_lengths(CLASS, "seq_lens_q", seq_lens_q, q_lens, "qo_indptr")
         key_sets = None
         if masked:
-            # the rows' key sets in the kernels' layout, from a snapshot of the caller's mask (a later in-place change cannot reach
-            # the plan); the window is ANDed into the sets here
             for name, t in (
                 ("custom_mask", custom_mask),
                 ("packed_custom_mask", packed_custom_mask),
@@ -991,6 +1041,11 @@ class BatchInvariantAttention:
                     raise unsupported(
                         CLASS, f"{name} of type {type(t).__name__}", "a torch.Tensor"
                     )
+        if self.graph and self.kind == "prefill":
+            self._check_graph_mask(custom_mask, packed_custom_mask, q_lens, kv_lens)
+        elif masked:
+            # the rows' key sets in the kernels' layout, from a snapshot of the caller's mask (a later in-place change cannot reach
+            # the plan); the window is ANDed into the sets here
             try:
                 key_sets = engine.pack_key_sets(
                     q_lens,
@@ -1023,12 +1078,6 @@ class BatchInvariantAttention:
             if slots:
                 config = replace(config, softmax_wgs=2, q2=True, kv_slots=slots)
         if self.graph:
-            if masked:
-                raise unsupported(
-                    CLASS,
-                    "a custom mask on a use_cuda_graph=True wrapper",
-                    "an eager wrapper for custom masks (capture run() after plan(): a replay reproduces the planned batch)",
-                )
             # the fixed launch's tables and the page-table buffers are written in place. Under inference mode the writes are legal
             # for tensors created inside it (a wrapper built or first planned under torch.inference_mode()) and outside it alike,
             # so a wrapper may be built, planned and replanned on either side
@@ -1054,8 +1103,9 @@ class BatchInvariantAttention:
                     qo_indptr,
                     has_sinks,
                     mask_mode=mask_mode,
+                    key_mask=custom_mask if masked else None,
                 )
-            self._masked = False
+            self._masked = masked
             return
         range_meta = None
         planned = None
@@ -1119,6 +1169,58 @@ class BatchInvariantAttention:
         self._heads = (num_qo_heads, num_kv_heads, D)
         self._page = page_size
         self._masked = masked
+
+    def _check_graph_mask(
+        self,
+        custom_mask: Optional[torch.Tensor],
+        packed_custom_mask: Optional[torch.Tensor],
+        q_lens: list,
+        kv_lens: list,
+    ) -> None:
+        """A paged prefill plan under ``use_cuda_graph=True`` against the wrapper's mask buffer: the buffer decides, for the
+        wrapper's lifetime, whether its plans bring a custom mask (the captured kernels are those of one mask mode)."""
+        masked = custom_mask is not None or packed_custom_mask is not None
+        if not masked:
+            if self._mask_buffer is not None:
+                raise unsupported(
+                    CLASS,
+                    "a plan() without a custom mask on a use_cuda_graph=True wrapper built with custom_mask_buf",
+                    "a custom mask at every plan (the buffer selects the explicit-key-set class for the wrapper's lifetime), "
+                    "or a wrapper built without custom_mask_buf",
+                )
+            return
+        # the regular wrapper's two errors, by their text, as the class's typed error (a ``ValueError`` too)
+        for name, buf in (
+            ("custom_mask_buf", self._mask_buffer),
+            ("mask_indptr_buf", self._mask_indptr_buffer),
+        ):
+            if buf is None:
+                raise unsupported(
+                    CLASS,
+                    f"a custom mask on a use_cuda_graph=True wrapper built without {name} ({name} must be initialized "
+                    "with a torch.Tensor in cuda graph mode if we use custom mask in attention computation)",
+                    "a wrapper built with custom_mask_buf and mask_indptr_buf",
+                )
+        if packed_custom_mask is not None:
+            raise unsupported(
+                CLASS,
+                "packed_custom_mask on a use_cuda_graph=True wrapper",
+                "the unpacked custom_mask (its bits are packed on the device at every plan)",
+            )
+        assert custom_mask is not None
+        if custom_mask.device != self.device and custom_mask.device.type != "cpu":
+            raise unsupported(
+                CLASS,
+                f"a custom_mask on {custom_mask.device}",
+                f"a mask on the wrapper's device {self.device} or on the CPU",
+            )
+        want = sum(ql * kl for ql, kl in zip(q_lens, kv_lens, strict=True))
+        if custom_mask.numel() != want:
+            raise unsupported(
+                CLASS,
+                f"custom_mask: {custom_mask.numel()} elements; the batch's masks have sum(q_len * kv_len) = {want}",
+                "a custom_mask of sum(q_len * kv_len) elements",
+            )
 
     def _plan_units(
         self,
@@ -1221,6 +1323,7 @@ class BatchInvariantAttention:
         has_sinks: Optional[bool] = None,
         *,
         mask_mode: str,
+        key_mask: Optional[torch.Tensor] = None,
     ) -> None:
         """The plan of a ``use_cuda_graph=True`` wrapper: the first builds the fixed launch, every one is written into its
         tables and the wrapper's page-table buffers (``engine.FixedLaunch``), after the frozen options are checked. A prefill
@@ -1270,11 +1373,13 @@ class BatchInvariantAttention:
                     "the presence of sinks of the wrapper's first run()",
                 )
         total_q = int(qo_host[-1].item()) if qo_host.numel() else 0
-        if self._fixed is None:
+        # the launch and the row capacity of a first plan become the wrapper's only once that plan has succeeded
+        fixed, max_rows = self._fixed, self._max_rows
+        if fixed is None:
             decode = self.kind == "decode"
-            if not decode and self._max_rows is None:
-                self._max_rows = total_q
-            self._fixed = engine.FixedLaunch(
+            if not decode and max_rows is None:
+                max_rows = total_q
+            fixed = engine.FixedLaunch(
                 qo_host.numel() - 1,
                 q_len_per_req if decode else None,
                 Hq,
@@ -1284,15 +1389,16 @@ class BatchInvariantAttention:
                 config,
                 self.workspace,
                 self.device,
-                max_rows=None if decode else self._max_rows,
+                max_rows=None if decode else max_rows,
                 kv_indptr=indptr_buf,
                 mask_mode=mask_mode,
+                key_buffer=self._mask_buffer if key_mask is not None else None,
             )
         else:
             from dataclasses import replace
 
             # the kernel is the first plan's; the unit kind is this plan's
-            config = replace(self._fixed.config, split_policy=config.split_policy)
+            config = replace(fixed.config, split_policy=config.split_policy)
         planned = engine.plan_attention(
             qo_host,
             kv_indptr_host,
@@ -1304,9 +1410,10 @@ class BatchInvariantAttention:
             window_left,
             config,
             causal=mask_mode != MASK_NON_CAUSAL,
-            fixed=self._fixed,
+            fixed=fixed,
             non_blocking=non_blocking,
             has_sinks=self._has_sinks if has_sinks is None else bool(has_sinks),
+            key_mask=key_mask,
         )
         # the captured kernels read the page table from the wrapper's buffers: refreshed here unless the caller's tensors are
         # those buffers
@@ -1325,6 +1432,7 @@ class BatchInvariantAttention:
             buf[: src.numel()].copy_(src, non_blocking=non_blocking)
         if has_sinks is not None:
             self._has_sinks = bool(has_sinks)
+        self._fixed, self._max_rows = fixed, max_rows
         self._planned = planned
         self._config = config
         self._kv_indptr = indptr_buf

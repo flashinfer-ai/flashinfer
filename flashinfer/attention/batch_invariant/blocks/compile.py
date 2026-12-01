@@ -15,8 +15,10 @@ counters (the in-kernel chunk fold), the int32 descriptor table ``(num_units, 16
 int32 counts table (``plan.COUNT_FIELDS``), which a kernel compiled for a fixed launch (``fixed``, part of the kernel's name) reads
 at entry for the unit count and the number of CTAs that walk the units; the other kernels take the unit count as an argument and
 never read the table (any int32 tensor). Under a
-mask mode whose keys are data (``plan.keys_are_data``) the descriptor table continues with the requests' row-visibility blocks
-(``plan.F_VIS``, ``engine.plan_attention``).
+mask mode whose keys are data (``plan.keys_are_data``) the kernel has no sink member and takes, in the sinks' place, the int32
+table ``(rows, 16)`` that holds the requests' row-visibility blocks, a unit's block ``plan.F_VIS`` table rows from its start: the
+descriptor table itself, which an eager plan continues with the blocks (``engine.plan_attention``), or a fixed launch's key table
+(``engine.FixedLaunch``).
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ import cutlass
 import cutlass.cute as cute
 
 from ....batch_invariant import jit
-from ..plan import GROUP_FIELDS, MASK_SUFFIX
+from ..plan import GROUP_FIELDS, MASK_SUFFIX, keys_are_data
 from ..spec import MASK_CAUSAL, check_mask_mode
 from .kernel import AttentionKernel
 
@@ -153,6 +155,11 @@ def get_compiled_attention(
         sink_fake = cute.runtime.make_fake_tensor(
             f32, (cute.sym_int(32),), (1,), assumed_align=4
         )
+        if keys_are_data(mask_mode):
+            # these classes have no sink member: the operand is their row-visibility table (``plan.F_VIS``)
+            sink_fake = cute.runtime.make_fake_tensor(
+                i32, (cute.sym_int(32), 16), (16, 1), assumed_align=16
+            )
         ws_fake = cute.runtime.make_fake_tensor(f32, (s_ws,), (1,), assumed_align=16)
         scratch_fake = cute.runtime.make_fake_tensor(
             f32, (cute.sym_int(32),), (1,), assumed_align=16

@@ -3351,7 +3351,14 @@ class BatchPrefillWithPagedKVCacheWrapper:
             ``fingerprint(..., custom_mask=True)``), ``window_left`` is ANDed in, a row without a visible key outputs zeros
             (and an LSE of ``-inf``); ``packed_custom_mask`` is the ``segment_packbits(..., bitorder="little")`` layout
             (every request's bits from a byte boundary). A plan with a mask returns the LSE member like the others and
-            refuses sinks and ``use_cuda_graph=True``. Inputs outside the classes (dtypes other than bf16, head dims other than 64 / 128 / 256, a window
+            refuses sinks. With
+            ``use_cuda_graph=True`` a wrapper built with ``custom_mask_buf`` / ``mask_indptr_buf`` takes a
+            ``custom_mask`` at every :meth:`plan` (the buffer selects the masked class for the wrapper's lifetime; a
+            plan without a mask, a mask without the buffer and ``packed_custom_mask`` raise): the mask's key bits are
+            packed on the device into ``custom_mask_buf`` (its size is the capacity, in the class's layout of
+            ``16 * ceil(kv_len / 128)`` bytes per query row; ``mask_indptr_buf`` is not written), nothing is read
+            back, and a replay has the bits of an eager masked call (the tree-verify step of speculative decoding;
+            ``flashinfer.batch_invariant.ATTENTION_CUDA_GRAPH_CUSTOM_MASK_WRAPPERS``). Inputs outside the classes (dtypes other than bf16, head dims other than 64 / 128 / 256, a window
             with ``causal=False`` and no mask, logits soft cap, RoPE, non-unit scales) raise
             :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`; nothing falls back. ``return_lse=True`` returns
             the class's LSE member (fp32; the output bits are the same with and without it). ``run(..., sinks=)`` with an
@@ -3542,6 +3549,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 paged_kv_last_page_len_buf,
                 qo_indptr_buf,
                 max_total_num_rows,
+                custom_mask_buf,
+                mask_indptr_buf,
             )
         # `auto` is re-resolved on every plan() (its answer depends on plan
         # arguments such as window_left); _backend holds the resolved value.
