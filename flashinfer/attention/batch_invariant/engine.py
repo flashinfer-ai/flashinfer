@@ -139,6 +139,43 @@ def check_token_head_scales(
         )
 
 
+def check_block_scales(
+    k_sf, v_sf, k_cache: torch.Tensor, v_cache: torch.Tensor, D: int
+) -> Optional[str]:
+    """What is wrong with the NVFP4-KV class's block scales (``None`` when the kernels can read them): e4m3 bytes
+    (``float8_e4m3fn`` or ``uint8`` storage) on the cache's device, of the cache's leading dimensions with ``D / 16``
+    unit-stride scales per row."""
+    for name, sf, cache in (("k_sf", k_sf, k_cache), ("v_sf", v_sf, v_cache)):
+        if not isinstance(sf, torch.Tensor):
+            return f"{name} of type {type(sf).__name__}"
+        if sf.dtype not in (torch.float8_e4m3fn, torch.uint8):
+            return f"{name} of dtype {sf.dtype} (the block scales are e4m3: float8_e4m3fn or uint8 bytes)"
+        if sf.device != cache.device:
+            return f"{name} on {sf.device} (the cache is on {cache.device})"
+        if (
+            sf.dim() != cache.dim()
+            or tuple(sf.shape[:-1]) != tuple(cache.shape[:-1])
+            or sf.shape[-1] != D // SF_BLOCK
+            or sf.stride(-1) != 1
+        ):
+            return (
+                f"{name} of shape {tuple(sf.shape)} (strides {tuple(sf.stride())}) for a cache of shape "
+                f"{tuple(cache.shape)} (the block scales take the cache's leading dimensions and {D // SF_BLOCK} unit-stride "
+                "scales per row)"
+            )
+    return None
+
+
+def scales_overlap_storage(storage, *scales) -> bool:
+    """Whether a scale tensor (any strides) shares bytes with one of the tensors a launch writes besides the output
+    (``plan_storage``)."""
+    return any(
+        s is not None and o.device == s.device and _output_overlaps_kv(o, s, s)
+        for o in storage
+        for s in scales
+    )
+
+
 PAGE_SIZES = (
     1,
     2,
@@ -1400,23 +1437,21 @@ def run_attention(
         k_scale = v_scale = None
         k_sf, v_sf = kv_cache_sf
     elif fp4:
-        if kv_cache_sf is None or len(kv_cache_sf) != 2:
+        if not isinstance(kv_cache_sf, (tuple, list)) or len(kv_cache_sf) != 2:
             raise ValueError(
                 "an NVFP4 KV cache needs kv_cache_sf=(k_sf, v_sf): the e4m3 block scales, one per 16 elements of the head dim"
             )
+        # the storage dtypes are checked before the byte views: another dtype of a matching byte width is not this cache
+        if KV_FORMAT_OF_DTYPE.get(v_cache.dtype) != "nvfp4":
+            raise ValueError(
+                f"K and V caches of different formats ({k_cache.dtype}, {v_cache.dtype}): an NVFP4 cache is packed bytes "
+                "(uint8) for both"
+            )
+        bad = check_block_scales(*kv_cache_sf, k_cache, v_cache, D)
+        if bad is not None:
+            raise ValueError(f"kv_cache_sf: {bad}")
         k_cache, v_cache = k_cache.view(torch.uint8), v_cache.view(torch.uint8)
         k_sf, v_sf = (t.view(torch.uint8) for t in kv_cache_sf)
-        for name, sf, cache in (("k_sf", k_sf, k_cache), ("v_sf", v_sf, v_cache)):
-            if (
-                sf.dim() != cache.dim()
-                or tuple(sf.shape[:-1]) != tuple(cache.shape[:-1])
-                or sf.shape[-1] != D // SF_BLOCK
-                or sf.stride(-1) != 1
-            ):
-                raise ValueError(
-                    f"{name} of shape {tuple(sf.shape)} for a cache of shape {tuple(cache.shape)}: the block scales take the "
-                    f"cache's leading dimensions and {D // SF_BLOCK} unit-stride scales per row"
-                )
     elif kv_cache_sf is not None:
         raise ValueError(
             "kv_cache_sf with a bf16 or fp8 KV cache: the NVFP4-KV class takes block scales, the token-head-scale classes "
@@ -1525,7 +1560,16 @@ def run_attention(
         )
     if th:
         check_token_head_scales(k_sf, v_sf, k_cache, v_cache, out)
+    if fp4 and supplied_out and _output_overlaps_kv(out, k_sf, v_sf):
+        raise ValueError(
+            "out must not alias the NVFP4 block scales: CTAs store output rows while others still read scales"
+        )
     storage = plan_storage(planned)
+    if scales_overlap_storage(storage, k_sf, v_sf):
+        raise ValueError(
+            "kv_cache_sf must not alias the plan's workspace: the launch stores its split-KV partials there while CTAs read "
+            "the scales"
+        )
     if supplied_out and _overlaps_any(out, storage):
         raise ValueError(
             "out must not alias the plan's workspace: output rows and split-KV partials are stored by the same launch"

@@ -76,7 +76,8 @@ and a sink (a key of zero value) adds to the denominator alone -- the per-tensor
 the sink's normaliser. The receipts take the cache format
 (``fingerprint(<wrapper>, head_dim=..., causal=..., kv_dtype=..., lse_base=... | sinks=True)``:
 ``attn-<kv>-d<D>-[nc-][sink-]lse-<base>-...``, ``attn-<kv>-d<D>-[nc-]sink-...``). An ``lse`` buffer must also be disjoint from
-the scale tensors (``kv_cache_sf``).
+the scale tensors (``kv_cache_sf``), and the scale tensors from the output and from the float workspace buffer (a launch
+stores output rows and split-KV partials while other CTAs still read scales): an overlap raises.
 
 CUDA graphs: capture ``run()`` after ``plan()``; a replay reproduces the planned batch (the descriptor table and the launch grid are
 the plan's), and a new ``plan()`` needs a new capture -- unless the wrapper is the decode wrapper built with
@@ -1587,6 +1588,12 @@ class BatchInvariantAttention:
         k_sf = v_sf = None
         if fp4:
             k_sf, v_sf = self._block_scales(kv_cache_sf, k, v, D, cls)
+            if engine._output_overlaps_kv(out, k_sf, v_sf):
+                raise unsupported(
+                    cls,
+                    "an output that aliases the NVFP4 block scales",
+                    "an output byte span disjoint from kv_cache_sf (CTAs store rows while others still read scales)",
+                )
         if th:
             k_sf, v_sf = kv_cache_sf
             try:
@@ -1598,6 +1605,13 @@ class BatchInvariantAttention:
                     "float32 (k_sf, v_sf) on the wrapper's device, each of its cache's shape minus the head dim, disjoint "
                     "from out",
                 ) from None
+        if engine.scales_overlap_storage(storage, k_sf, v_sf):
+            raise unsupported(
+                cls,
+                "kv_cache_sf that aliases the float workspace buffer",
+                "scale tensors disjoint from the workspace (the launch stores its split-KV partials there while CTAs read "
+                "the scales)",
+            )
         c, vs = self._scale_log2, 1.0
         if lowbit and not th:
             # the fp8-KV chain: the key scale inside the one log2 constant (formed in double, rounded once), the value scale as the
