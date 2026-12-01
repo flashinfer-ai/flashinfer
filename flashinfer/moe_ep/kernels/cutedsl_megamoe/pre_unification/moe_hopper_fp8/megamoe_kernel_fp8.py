@@ -2157,7 +2157,7 @@ class Sm90MegaMoESwapABMxfp4Fp8Kernel(
         tc.dispatch_count_exchange = (
             bool(dispatch_count_exchange)
             and overlap
-            and int(self.mma_tiler_mnk[1]) in (16, 32)
+            and int(self.mma_tiler_mnk[1]) in (8, 16, 32)
         )
 
     def _overlap_layout_ok(self) -> bool:

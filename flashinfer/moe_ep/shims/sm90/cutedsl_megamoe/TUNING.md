@@ -1463,7 +1463,7 @@ fields as requested.
 | `dispatch_choose_unroll` | `-1` | `0`: the row choose of the serial pull is one run-time loop. |
 | `dispatch_count_loop` | `false` | The count push of CTA 0 is one run-time loop. Built only on the non-zero count push (not with `dedup_dispatch`) and when that push takes 2 to 31 passes, `ceil(experts / (32 * active_dispatch_warps))` over the experts of all ranks. |
 | `tail_width_select` | `false` | A task whose valid tokens fit 8 or 16 runs FC1 and FC2 with that WGMMA token width (MXFP4, M256 N32 K128 tile). |
-| `dispatch_count_exchange` | `false` | The send-count atomics of the dispatch preparation are issued back to back instead of one per store. Workspaces up to 64 tokens, N16 / N32 tiles, not with the solo preamble. |
+| `dispatch_count_exchange` | `false` | The send-count atomics of the dispatch preparation are issued back to back instead of one per store. Workspaces up to 64 tokens, N8 / N16 / N32 tiles, not with the solo preamble. |
 
 The solo preamble, the early exit and the count exchange need more than one
 rank on one node, the unfolded layout with the FC1 store offload, one

@@ -192,7 +192,7 @@ def _resolve_swapab_fc1_group_chunks(
 ) -> int:
     """Select the measured MXFP4 chunk count from the physical token tile."""
     if fp8_scale_mode == "mxfp4_hybrid":
-        return 1 if token_group_count is not None and token_group_count >= 8 else 2
+        return 1 if token_group_count is not None and (token_group_count >= 8 or token_group_count < 2) else 2
     if fp8_scale_mode == "blockwise":
         return configured_chunks
     return 1
