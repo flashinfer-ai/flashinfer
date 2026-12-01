@@ -1805,6 +1805,10 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
                         self.world_size,
                         self.combine_format,
                         sm_arch=get_cutedsl_target_arch(),
+                        sum_order=(
+                            "sequential" if self.combine_format.is_quantized
+                            else "four_chain"
+                        ),
                     )(
                         combine_target,
                         combine_sf_view,
@@ -1819,6 +1823,10 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
                         self.num_topk,
                         self.combine_format,
                         sm_arch=get_cutedsl_target_arch(),
+                        sum_order=(
+                            "four_chain" if self.apply_topk_in_fc1 and self.num_topk <= 32
+                            else "sequential"
+                        ),
                     )(
                         combine_target,
                         None,

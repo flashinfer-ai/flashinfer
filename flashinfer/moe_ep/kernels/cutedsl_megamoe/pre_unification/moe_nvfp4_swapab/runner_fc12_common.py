@@ -61,6 +61,7 @@ from .runner_common import (
     round_up,
     slice_tensor_logical_dim,
 )
+from ..common.grouping_policy import decode_group_hint
 from ..common.host_utils import kind_data_dtype, kind_scale_dtype, kind_sf_vec_size, compare_and_report_mismatches
 
 
@@ -256,6 +257,9 @@ class ProblemDesc:
 # One-group sentinel: larger than any FC1 tile count while keeping
 # ``base_fc1 + group_hint`` inside Int32 on the device.
 ONE_GROUP_HINT = 1 << 29
+# Load-aware hints are tagged strictly above 1 << 29 (grouping_policy); the
+# one-group sentinel must keep decoding as a static hint.
+assert decode_group_hint(ONE_GROUP_HINT) == (ONE_GROUP_HINT, False)
 
 
 def resolve_group_hint(group_hint, max_active_clusters: int) -> int:

@@ -7967,14 +7967,15 @@ class TokenInPullTokenBackPush:
 
 
         phase_bit = Int32(0)
-        # Pipelined pulls (dispatch_pull_depth > 1): rows issued / retired, and
-        # one lane per ring slot keeps that slot's destination metadata in
-        # registers; a shuffle retrieves it when the warp retires the slot.
-        issued = Int32(0)
-        consumed = Int32(0)
-        queued_pool_idx = Int32(0)
-        queued_task_idx = Int32(0)
-        queued_weight_idx = Int32(0)
+        if cutlass.const_expr(self.dispatch_pull_depth > 1):
+            # Pipelined pulls: rows issued / retired, and one lane per ring
+            # slot keeps that slot's destination metadata in registers; a
+            # shuffle retrieves it when the warp retires the slot.
+            issued = Int32(0)
+            consumed = Int32(0)
+            queued_pool_idx = Int32(0)
+            queued_task_idx = Int32(0)
+            queued_weight_idx = Int32(0)
 
         current_expert_idx = Int32(-1)
         expert_start_idx = Int32(0)

@@ -1104,6 +1104,10 @@ class Sm90MegaMoEBf16Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluBf16
                     self.num_topk,
                     self.combine_format,
                     sm_arch=get_cutedsl_target_arch(),
+                    sum_order=(
+                        "four_chain" if self.apply_topk_in_fc1 and self.num_topk <= 32
+                        else "sequential"
+                    ),
                 )(
                     combine_target,
                     None,

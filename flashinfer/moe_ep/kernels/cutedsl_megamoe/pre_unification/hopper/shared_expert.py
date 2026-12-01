@@ -452,7 +452,11 @@ class SharedExpertFusion:
         score = None if self.backward or self.owner.apply_topk_in_fc1 else routed_kwargs["topk_weights"]
         TopkReduce(
             self.owner.hidden, self.owner.num_topk, self.owner.combine_format,
-            sm_arch=get_cutedsl_target_arch(), sum_order=self.reduction_order,
+            sm_arch=get_cutedsl_target_arch(),
+            sum_order=(
+                self.reduction_order
+                if score is None and self.owner.num_topk <= 32 else "sequential"
+            ),
         )(
             cute.recast_tensor(token_args.combine_output, cutlass.BFloat16), None,
             routed_kwargs["output_activation"], score, stream,

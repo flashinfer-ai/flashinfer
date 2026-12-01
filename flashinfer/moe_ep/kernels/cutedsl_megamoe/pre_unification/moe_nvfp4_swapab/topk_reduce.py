@@ -268,10 +268,10 @@ class TopkReduce:
         combine_slot_indexed: bool = False,
         f4cvt_use_manual: bool = False,
         dprob_cols: int = 0,
-        # SM90 BF16 terms without routing scores: "four_chain" accumulates in
-        # four independent FMA chains (combined once at the end) for ILP;
-        # "sequential" keeps one chain in top-k order.
-        sum_order: str = "four_chain",
+        # "sequential" sums in top-k order. "four_chain" (SM90 static BF16
+        # reduction of unweighted terms only) accumulates term k in chain
+        # k % 4 and combines the chains once at the end, for ILP.
+        sum_order: str = "sequential",
     ) -> None:
         if sum_order not in ("four_chain", "sequential"):
             raise ValueError("sum_order must be four_chain or sequential")
@@ -407,6 +407,15 @@ class TopkReduce:
             )
             self.num_ctas = self.ctas_per_sm * self.num_sms
             self.warps_per_cta = self._threads // self._Lanes
+        if self.sum_order == "four_chain" and not (
+            self.use_scalar_math and not combine_format.is_quantized
+            and self.num_topk <= 32 and not self.persistent
+            and not self.num_remote_nodes and not self.batch_invariant
+        ):
+            raise ValueError(
+                "sum_order='four_chain' requires SM90 static BF16 reduction "
+                "with num_topk <= 32."
+            )
 
     # -- arch-dispatched packed math -------------------------------------------
 
@@ -471,6 +480,7 @@ class TopkReduce:
         token_node_slot: Optional[cute.Tensor] = None,
         counters: Optional[cute.Tensor] = None,  # persistent only: int32 x1 work cursor, caller-zeroed per launch
         num_tokens_dev: Optional[cute.Tensor] = None,  # persistent only: int32 x1 in gmem
+        *,
         topk_indices: Optional[cute.Tensor] = None,  # (token, topk); BF16 only, masks invalid routes
         slot_mask: Optional[cute.Tensor] = None,  # SM90 static: live rank-slot bits
         shared_term: Optional[cute.Tensor] = None,  # (token, hidden) shared-expert output
@@ -487,11 +497,7 @@ class TopkReduce:
         stale or garbage value can never index past the workspace.
         """
         shared = shared_term is not None or shared_extra is not None
-        if cutlass.const_expr(shared_gate is not None and shared_term is None):
-            raise ValueError("A shared gate requires a shared MLP output")
-        if cutlass.const_expr(shared and self.combine_format.is_quantized):
-            raise ValueError("Shared output reduction currently requires BF16 combine")
-        if cutlass.const_expr(
+        sm90_static = (
             (
                 self._use_sm90_static
                 or (
@@ -504,7 +510,19 @@ class TopkReduce:
             )
             and internode_combine is None
             and topk_indices is None
+        )
+        if cutlass.const_expr(
+            self.sum_order == "four_chain"
+            and (topk_score is not None or not sm90_static)
         ):
+            raise ValueError(
+                "sum_order='four_chain' requires unweighted SM90 static reduction"
+            )
+        if cutlass.const_expr(shared_gate is not None and shared_term is None):
+            raise ValueError("A shared gate requires a shared MLP output")
+        if cutlass.const_expr(shared and self.combine_format.is_quantized):
+            raise ValueError("Shared output reduction currently requires BF16 combine")
+        if cutlass.const_expr(sm90_static):
             if cutlass.const_expr(num_tokens_dev is not None):
                 raise ValueError("num_tokens_dev requires persistent=True.")
             self._launch_sm90(
@@ -779,10 +797,7 @@ class TopkReduce:
         needs_guard = self.require_predicate
         prefetch = self.prefetch
         out_dtype = reduced_output.element_type
-        four_chain = (
-            self.use_scalar_math and self.sum_order == "four_chain"
-            and topk_score is None and num_topk <= 32
-        )
+        four_chain = self.sum_order == "four_chain"
 
         worker_idx = cute.arch.block_idx()[0] * Int32(threads) + cute.arch.thread_idx()[0]
         token_idx = worker_idx // hidden_tiles

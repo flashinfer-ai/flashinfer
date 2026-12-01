@@ -68,7 +68,7 @@ _ATOL = 1e-2
 _RTOL = 1e-2
 _CUTEDSL_SOURCE = "flashinfer/moe_ep/kernels/cutedsl_megamoe/pre_unification/moe_nvfp4_swapab/topk_reduce.py"
 _CUTEDSL_SOURCE_SHA256 = (
-    "832260967b4a322936aceced0635fa8b32ba19c892d7b65db573198701a7acd2"
+    "14203549ef0ecc225686ed7034cc751131f853436fc91ef8509d6df59cbf33b8"
 )
 _RUBIN_CUTEDSL_SOURCE = (
     "flashinfer/moe_ep/kernels/cutedsl_megamoe/sources/helpers/topk_reduce.py"
