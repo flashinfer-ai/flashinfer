@@ -472,16 +472,22 @@ class GenphaseTokenComm(KernelComponent):
     # NVLink bandwidth of one GPU in each direction, GB/s, per architecture:
     # NVLink 5 on Blackwell, NVLink 6 on Rubin.
     nvlink_gbps: ClassVar[dict[str, int]] = {"sm_100": 900, "sm_107": 1800}
+    # NVLink as the pull dispatch's walk meets it, per architecture, measured
+    # rather than specified: the rate at which one rank pulls from all its
+    # peers through SM loads while every rank of the domain does the same
+    # (GB/s), and the round trip of one row's fetch as the walk sees it, the
+    # latency its fetches tend to as it keeps fewer bytes in flight (ns).
+    # Their product is the bytes the walk keeps in flight to pull at that
+    # rate (``walking_cta_count``).
+    nvlink_pull_gbps: ClassVar[dict[str, int]] = {"sm_100": 690, "sm_107": 1010}
+    nvlink_round_trip_ns: ClassVar[dict[str, int]] = {"sm_100": 2400, "sm_107": 3500}
     # Fetches each walking warp keeps in flight under the pull dispatch, per
     # 900 GB/s of NVLink. Its ring holds one more slot, which drains a store
     # while the others hold fetches; the ring is that deep by default when the
-    # rows fit the SMEM budget (``comm_pull_depth`` overrides it). A fetch
-    # crosses NVLink, so the walk has to cover the link's bandwidth-delay
-    # product: three fetches per warp of 14 walking CTAs keep about 1.7 MB in
-    # flight per rank at 5 KB rows on Blackwell, and Rubin's link, twice as
-    # fast, needs twice as many. More rows in flight pull no faster once the
-    # links saturate, and they slow the main kernel's combine traffic on the
-    # same links.
+    # rows fit the SMEM budget (``comm_pull_depth`` overrides it). A deeper ring
+    # puts more of the link's bandwidth-delay product in flight on the same
+    # SM: Rubin's link, twice as fast, takes twice as many. The walking CTAs
+    # make up the rest (``walking_cta_count``).
     pull_fetches_per_900_gbps: ClassVar[int] = 3
     # SMEM the walk needs besides its rings: the expert table and claim table.
     pull_smem_reserve_bytes: ClassVar[int] = 4096
@@ -497,9 +503,9 @@ class GenphaseTokenComm(KernelComponent):
     main_pull_chunk_rows: ClassVar[int] = 1
     # Walking CTAs: the expected expert load (routes) up to which the experts of
     # the first wave take lead claims by default (``comm_pull_lead_rows``). The
-    # first wave of lead claims (for each of 112 walking warps by default, as
-    # many routes as the warp keeps in flight: 3 on Blackwell) then holds the
-    # first experts' first token tiles, which count in one fetch round. An expert expected to hold half a wave more than that
+    # first wave of lead claims (for each walking warp, as many routes as the
+    # warp keeps in flight: 3 on Blackwell) then holds the first experts' first
+    # token tiles, which count in one fetch round. An expert expected to hold half a wave more than that
     # stretches its smaller claims well past the first wave, where they only
     # slow it down.
     pull_lead_max_expected_load: ClassVar[int] = 384
@@ -842,6 +848,75 @@ class GenphaseTokenComm(KernelComponent):
             "shared_expert_rows": OptionalRequirement(tuple),
         }
 
+    @classmethod
+    def default_pull_depth(
+        cls, architecture: str, row_bytes: int, smem_limit_bytes: int
+    ) -> int:
+        """Default ring slots of a walking warp whose data rows take ``row_bytes``.
+
+        ``pull_fetches_per_900_gbps`` fetches per 900 GB/s of the
+        architecture's NVLink and the slot that drains a store, as far as
+        the rings of a CTA's warps fit its SMEM.
+        """
+        ring_row_bytes = cls.threads_per_cta // 32 * row_bytes
+        ring_budget = smem_limit_bytes - cls.pull_smem_reserve_bytes
+        link_depth = (
+            1 + cls.pull_fetches_per_900_gbps * cls.nvlink_gbps[architecture] // 900
+        )
+        return min(link_depth, ring_budget // ring_row_bytes)
+
+    @classmethod
+    def walking_cta_count(
+        cls,
+        architecture: str,
+        hidden_size: int,
+        quant_kind: QuantKind,
+        smem_limit_bytes: Optional[int] = None,
+        pull_depth: Optional[int] = None,
+    ) -> int:
+        """Walking CTAs (the helper and the pusher CTAs) whose fetches can fill a rank's NVLink ingress.
+
+        A walking warp keeps a fetch of one data row in every slot of its
+        ring but the draining one (``default_pull_depth``, or ``pull_depth``),
+        so a walking CTA keeps ``warps * (depth - 1) * row bytes`` in flight.
+        The walk lands what it keeps in flight once per fetch round trip, so it
+        pulls at the link's rate once its CTAs together keep the link's
+        bandwidth-delay product in flight (``nvlink_pull_gbps`` times
+        ``nvlink_round_trip_ns``): this is the fewest CTAs that do, and fewer
+        pull proportionally slower.
+
+        Every fetch shares the rank's incoming link with the combine's pushes,
+        and the round trip grows with the bytes in flight, so past that
+        product a further CTA adds less to the walk's rate than the SM it
+        holds is worth to the GEMMs wherever the walk is not what they wait
+        for. Up to it the walk gains in step with its CTAs, which matters on
+        the rank that receives the most routes under skewed routing: its walk
+        paces its FC1 tiles. The CTAs leave as the walk ends, and the
+        main-kernel clusters waiting for their SMs start then.
+
+        Three fetches per warp of 5 KB rows on Blackwell take 14 CTAs; six of
+        3.5 KB rows on Rubin take 21.
+        """
+        quant_kind = QuantKind(quant_kind)
+        element_bits = int(quant_kind.activation_dtype.width)
+        row_bytes = (
+            int(round_up(hidden_size, cls.plain_row_byte_alignment * 8 // element_bits))
+            * element_bits
+            // 8
+        )
+        if smem_limit_bytes is None:
+            smem_limit_bytes = cls.default_smem_limit_bytes
+        if pull_depth is None:
+            pull_depth = cls.default_pull_depth(
+                architecture, row_bytes, smem_limit_bytes
+            )
+        # A ring too shallow to hold a fetch fails the depth check on construction.
+        in_flight_bytes = cls.threads_per_cta // 32 * max(pull_depth - 1, 1) * row_bytes
+        link_bytes = (
+            cls.nvlink_pull_gbps[architecture] * cls.nvlink_round_trip_ns[architecture]
+        )
+        return -(-link_bytes // in_flight_bytes)
+
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
         self._validate_desc_inputs(problem_desc, impl_desc)
 
@@ -904,22 +979,15 @@ class GenphaseTokenComm(KernelComponent):
         self.smem_limit_bytes = impl_desc.get(
             "smem_limit_bytes", self.default_smem_limit_bytes
         )
-        ring_row_bytes = (
-            self.pull_warp_count
-            * self.plain_activation_row_elements
-            * int(self.activation_dtype.width)
-            // 8
-        )
-        ring_budget = self.smem_limit_bytes - self.pull_smem_reserve_bytes
-        architecture = impl_desc.get("architecture", "sm_100")
-        link_depth = (
-            1
-            + type(self).pull_fetches_per_900_gbps
-            * type(self).nvlink_gbps[architecture]
-            // 900
-        )
         self.pull_pipeline_depth = impl_desc.get(
-            "comm_pull_depth", min(link_depth, ring_budget // ring_row_bytes)
+            "comm_pull_depth",
+            type(self).default_pull_depth(
+                impl_desc.get("architecture", "sm_100"),
+                self.plain_activation_row_elements
+                * int(self.activation_dtype.width)
+                // 8,
+                self.smem_limit_bytes,
+            ),
         )
         # Under the walking CTAs' pull: routes per claim of the experts that start
         # within the first wave, one such claim per walking warp

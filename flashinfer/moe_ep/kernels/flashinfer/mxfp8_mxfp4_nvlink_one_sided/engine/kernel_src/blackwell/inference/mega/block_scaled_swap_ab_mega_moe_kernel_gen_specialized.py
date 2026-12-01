@@ -312,10 +312,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
     # CTA per peer in addition to these pushers, which also verify landing rows.
     pusher_cta_count: ClassVar[int] = 27
     # Under the pull dispatch these CTAs fetch instead of pushing, and with the
-    # helper they walk this rank's routes. Fourteen walking CTAs keep the walk
-    # ahead of the experts the main kernel consumes while 14 more SMs run it;
-    # twice as many pull at the links' speed and hold those SMs instead.
-    pull_pusher_cta_count: ClassVar[int] = 13
+    # helper they walk this rank's routes: as many walking CTAs as keep the
+    # link's bandwidth-delay product in flight (``pull_pusher_ctas``).
     # With the main kernel's pull warps these CTAs only copy slices of the index
     # lists beside the exchange CTAs and leave with the plan: the copy is
     # throughput bound at large capacities, and the SMs come back with the plan.
@@ -406,6 +404,27 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             "shared_head_token_tiles": OptionalRequirement(Optional[int]),
             "workspace_layout": OptionalRequirement(Optional[WorkspaceLayout]),
         }
+
+    @classmethod
+    def pull_pusher_ctas(
+        cls,
+        architecture: str,
+        hidden_size: int,
+        quant_kind,
+        smem_limit_bytes: Optional[int] = None,
+        pull_depth: Optional[int] = None,
+    ) -> int:
+        """Default pusher CTAs under the pull dispatch: the walking CTAs but the helper.
+
+        ``GenphaseTokenComm.walking_cta_count`` derives the walking CTAs from
+        the link and the bytes each keeps in flight.
+        """
+        return (
+            GenphaseTokenComm.walking_cta_count(
+                architecture, hidden_size, quant_kind, smem_limit_bytes, pull_depth
+            )
+            - 1
+        )
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
         self._validate_desc_inputs(problem_desc, impl_desc)
@@ -535,7 +554,13 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             # communication grid only copy the index lists.
             default_pusher_ctas = type(self).pull_copy_cta_count
         elif self.dispatch_protocol == "pull":
-            default_pusher_ctas = type(self).pull_pusher_cta_count
+            default_pusher_ctas = type(self).pull_pusher_ctas(
+                self.architecture,
+                self.hidden_size,
+                self.quant_kind,
+                impl_desc.get("smem_limit_bytes"),
+                impl_desc.get("comm_pull_depth"),
+            )
         else:
             default_pusher_ctas = type(self).pusher_cta_count
         self.pusher_cta_count = impl_desc.get("comm_pusher_ctas", default_pusher_ctas)

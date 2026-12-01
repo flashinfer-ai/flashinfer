@@ -2070,7 +2070,12 @@ class BlockScaledSymmBuffer:
             comm_ctas = cfg.comm_pusher_ctas
             if comm_ctas is None:
                 comm_ctas = (
-                    kernel_class.pull_pusher_cta_count
+                    kernel_class.pull_pusher_ctas(
+                        cls._architecture,
+                        cfg.hidden,
+                        cfg.quant_kind,
+                        pull_depth=cfg.comm_pull_depth,
+                    )
                     if cfg.dispatch_protocol == "pull"
                     else kernel_class.pusher_cta_count
                 )
