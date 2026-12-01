@@ -16,10 +16,13 @@ application's ``__main__`` in every worker.
 Resources: the kernels compile from fake tensors, so the workers run with no
 visible GPU (no CUDA context, no device memory). One set of workers exists per
 FlashInfer cache directory, i.e. across the TP ranks of a host: the process
-that starts workers holds a file lock until they exit, and a process that
-cannot take it starts none and compiles what it still misses in process.
-Ranks also compile under a common lock, so waiting ranks reuse the kernels
-another rank has just published instead of compiling them again.
+that starts workers holds a file lock until they exit. A process that cannot
+take it waits for the kernels the workers publish, compiles what it still
+misses in process, and tries the lock again on its next request.
+
+Failures are not fatal: a worker that crashes or does not answer within
+``FLASHINFER_BF16_CUTE_DSL_COMPILE_TIMEOUT`` seconds is stopped, and its
+kernels compile in the caller on first use. Workers exit when the caller does.
 """
 
 import collections
@@ -27,9 +30,11 @@ import contextlib
 import logging
 import os
 import pickle
+import select
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import Future
 
 import torch
@@ -62,6 +67,11 @@ def _get_bf16_cute_dsl_compile_workers() -> int:
     available = _available_host_memory_bytes()
     memory_cap = workers if available is None else available // (1 << 30)
     return min(workers, cpu_count, memory_cap)
+
+
+def _compile_timeout() -> float:
+    """Seconds a worker may take for one kernel (including its start-up)."""
+    return float(os.environ.get("FLASHINFER_BF16_CUTE_DSL_COMPILE_TIMEOUT", "300"))
 
 
 def _module_args(family: str, params: dict):
@@ -111,8 +121,21 @@ def _bf16_cute_dsl_precompile_worker(payload):
 _WORKER_ENV = "FLASHINFER_BF16_CUTE_DSL_PRECOMPILE_WORKER_FD"
 
 
+def _exit_with_parent() -> None:
+    """End this worker once the process that started it is gone."""
+    parent = os.getppid()
+
+    def watch():
+        while os.getppid() == parent:
+            time.sleep(1)
+        os._exit(1)
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
 def _worker_main() -> None:
     """Compile the payloads read from stdin; write each result to the pipe."""
+    _exit_with_parent()
     with os.fdopen(int(os.environ[_WORKER_ENV]), "wb") as results:
         while True:
             try:
@@ -162,9 +185,11 @@ class _CompileWorkers:
                     os.close(write_fd)
                 self._workers.append((proc, os.fdopen(read_fd, "rb")))
                 # The caller's import paths: editable/source installs load the
-                # same FlashInfer in the workers.
-                pickle.dump(sys.path, proc.stdin)
-                proc.stdin.flush()
+                # same FlashInfer in the workers. A worker that already exited
+                # is noticed by its driver thread.
+                with contextlib.suppress(OSError):
+                    pickle.dump(sys.path, proc.stdin)
+                    proc.stdin.flush()
             for worker in self._workers:
                 thread = threading.Thread(target=self._drive, args=worker, daemon=True)
                 thread.start()
@@ -175,6 +200,12 @@ class _CompileWorkers:
 
     def __len__(self) -> int:
         return len(self._workers)
+
+    @property
+    def alive(self) -> bool:
+        """Whether a worker is left to take payloads."""
+        with self._cond:
+            return bool(self._threads) and not self._closing
 
     def submit(self, payloads: list, *, urgent: bool = False) -> list:
         """Queue ``payloads``; ``urgent`` puts them, queued or new, first."""
@@ -231,10 +262,13 @@ class _CompileWorkers:
             try:
                 pickle.dump(payload, proc.stdin)
                 proc.stdin.flush()
+                if not select.select([out], [], [], _compile_timeout())[0]:
+                    raise TimeoutError(f"no result in {_compile_timeout():.0f} s")
                 result = pickle.load(out)
-            except Exception as exc:  # noqa: BLE001 -- the worker died
+            except Exception as exc:  # noqa: BLE001 -- the worker died or hangs
+                proc.kill()
                 self._finish(
-                    [(future, (payload["kernel_name"], f"worker exited: {exc}"))]
+                    [(future, (payload["kernel_name"], f"worker failed: {exc!r}"))]
                 )
                 with self._cond:
                     self._threads.remove(threading.current_thread())
@@ -308,36 +342,74 @@ def _precompile_lock() -> FileLock:
     return FileLock(get_tmpdir() / "bf16_cute_dsl.precompile.lock", thread_local=False)
 
 
-@contextlib.contextmanager
-def _compile_workers(workers: int, device_index: int, busy_lock=None):
-    """Start workers if no other process on this cache runs them, else none.
+class _WorkerSlot:
+    """This cache's compile workers for one autotune context, if this process
+    holds the cache's worker slot.
 
-    The slot lock is held until the workers exit, so idle workers count too.
-    It is taken without waiting: waiting here could deadlock ranks that
-    synchronize while tuning.
+    The slot lock is taken without waiting (waiting could deadlock ranks that
+    synchronize while tuning) and held until the workers exit, so idle workers
+    count too. A process that finds the slot busy tries again on its next
+    request, so it starts workers once the slot owner's context has ended.
     """
-    from ..jit.core import get_tmpdir
 
-    slot = FileLock(
-        get_tmpdir() / "bf16_cute_dsl_compile_workers.lock", thread_local=False
-    )
-    try:
-        slot.acquire(timeout=0)
-    except Timeout:
-        logger.info(
-            "[bf16 cute-dsl] another process runs the compile workers; "
-            "compiling missing kernels in process"
+    def __init__(self, workers: int, device_index: int, busy_lock=None) -> None:
+        from ..jit.core import get_tmpdir
+
+        self._lock = FileLock(
+            get_tmpdir() / "bf16_cute_dsl_compile_workers.lock", thread_local=False
         )
-        yield []
-        return
+        self._args = (workers, device_index, busy_lock)
+        self._pool = None
+        self._failed = False
+        self._reported_busy = False
+
+    def pool(self):
+        """The workers, or None while another process holds the slot or after
+        the workers failed to start or all exited."""
+        if self._pool is None and not self._failed:
+            try:
+                self._lock.acquire(timeout=0)
+            except Timeout:
+                if not self._reported_busy:
+                    self._reported_busy = True
+                    logger.info(
+                        "[bf16 cute-dsl] another process runs the compile workers; "
+                        "compiling missing kernels in process"
+                    )
+                return None
+            workers, device_index, busy_lock = self._args
+            try:
+                self._pool = _CompileWorkers(
+                    workers, _worker_env(device_index), busy_lock
+                )
+            except Exception as exc:  # noqa: BLE001 -- compile in process instead
+                self._failed = True
+                self._lock.release()
+                logger.warning(
+                    "[bf16 cute-dsl] cannot start compile workers (%s); "
+                    "compiling in process",
+                    exc,
+                )
+        if self._pool is not None and not self._pool.alive:
+            return None
+        return self._pool
+
+    def close(self) -> None:
+        if self._pool is not None:
+            try:
+                self._pool.close()
+            finally:
+                self._pool = None
+                self._lock.release()
+
+
+@contextlib.contextmanager
+def _worker_slot(workers: int, device_index: int, busy_lock=None):
+    slot = _WorkerSlot(workers, device_index, busy_lock)
     try:
-        pool = _CompileWorkers(workers, _worker_env(device_index), busy_lock)
-        try:
-            yield pool
-        finally:
-            pool.close()
+        yield slot
     finally:
-        slot.release()
+        slot.close()
 
 
 def _bf16_cute_dsl_payloads(requests, device_index: int) -> list:
@@ -408,11 +480,11 @@ def precompile_bf16_cute_dsl_tactics(requests, device, *, wait: bool = True) -> 
     # One new kernel is cheaper to compile in the caller.
     if len(payloads) < 2:
         return
-    pool = get_tuning_resource(
+    slot = get_tuning_resource(
         ("bf16_cute_dsl_compile_workers", device_index),
-        lambda: _compile_workers(workers, device_index, _precompile_lock()),
+        lambda: _worker_slot(workers, device_index, _precompile_lock()),
     )
-    if pool is None:
+    if slot is None:
         # Outside an autotune context: workers for this call only. Processes
         # on one cache compile one at a time; disk entries are checked again
         # after the lock, so a waiting process reuses what another published.
@@ -420,12 +492,14 @@ def precompile_bf16_cute_dsl_tactics(requests, device, *, wait: bool = True) -> 
             payloads = _bf16_cute_dsl_payloads(requests, device_index)
             if len(payloads) < 2:
                 return
-            with _compile_workers(min(workers, len(payloads)), device_index) as pool:
-                if len(pool):
+            with _worker_slot(min(workers, len(payloads)), device_index) as own:
+                pool = own.pool()
+                if pool is not None:
                     for future in pool.submit(payloads):
                         future.result()
         return
-    if not len(pool):
+    pool = slot.pool()
+    if pool is None:
         # Another process runs the workers and holds the lock while they
         # compile; afterwards the forward loads what they published.
         if wait:

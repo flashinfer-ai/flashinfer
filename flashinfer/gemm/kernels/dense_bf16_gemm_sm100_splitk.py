@@ -1210,10 +1210,11 @@ def _make_compile_fn(
 
 
 def _cache_key_files() -> tuple[str, ...]:
-    # The kernel reuses helpers of the warp split-K module.
+    # The kernel reuses helpers of the warp split-K module, whose key files
+    # include the precompile module.
     from . import dense_bf16_gemm_warp_splitk
 
-    return (__file__, dense_bf16_gemm_warp_splitk.__file__)
+    return (__file__, *dense_bf16_gemm_warp_splitk._cache_key_files())
 
 
 def _leading_dims(a: _torch.Tensor, b: _torch.Tensor, out: _torch.Tensor):

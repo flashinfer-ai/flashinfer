@@ -19,6 +19,7 @@ from concurrent.futures import Future
 
 import pytest
 import torch
+from filelock import FileLock, Timeout
 
 pytest.importorskip("cutlass.cute")
 
@@ -191,24 +192,27 @@ def test_concurrent_processes_share_one_cache(tmp_path, monkeypatch):
     """Processes tuning the same shapes at once all succeed on one cache."""
     _require_two_workers(monkeypatch)
     env = _env(tmp_path, FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS="2")
-    procs = [
-        subprocess.Popen(
-            [sys.executable, "-c", _TUNE],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        for _ in range(3)
-    ]
+    # Output goes to files: undrained pipes would block the processes (and
+    # their workers) once the compile logs fill them.
+    logs = [tmp_path / f"tune{i}.log" for i in range(3)]
+    procs = []
+    for log in logs:
+        with open(log, "w") as out:
+            procs.append(
+                subprocess.Popen(
+                    [sys.executable, "-c", _TUNE],
+                    env=env,
+                    stdout=out,
+                    stderr=subprocess.STDOUT,
+                )
+            )
     tuners = {proc.pid for proc in procs}
     peak = 0
     while any(proc.poll() is None for proc in procs):
         peak = max(peak, len(_live_workers(tuners)))
         time.sleep(0.05)
-    for proc in procs:
-        out, err = proc.communicate()
-        assert proc.returncode == 0, out + err
+    for proc, log in zip(procs, logs, strict=True):
+        assert proc.wait() == 0, log.read_text()
     # One set of workers for all processes on the cache, never more.
     assert 0 < peak <= 2
     # Every kernel was published once under its name, without temporaries.
@@ -259,6 +263,9 @@ def test_precompile_deduplicates_by_compile_key(tmp_path, monkeypatch):
     class FakeWorkers:
         def __len__(self):
             return 2
+
+        def pool(self):
+            return self
 
         def submit(self, payloads, urgent=False):
             mapped.append([p["kernel_name"] for p in payloads])
@@ -468,6 +475,9 @@ def test_schedule_queues_what_profiling_requests(tmp_path, monkeypatch):
         def __len__(self):
             return 2
 
+        def pool(self):
+            return self
+
         def submit(self, payloads, urgent=False):
             submits.append((urgent, [p["kernel_name"] for p in payloads]))
             futures = [Future() for _ in payloads]
@@ -518,3 +528,117 @@ def _disk_names(requests):
         module, args = pre._module_args(family, params)
         names.append(module._disk_kernel_name(**args))
     return names
+
+
+def _object_sms(path):
+    """SM versions of the CUDA ELF images embedded in an exported kernel."""
+    import struct
+
+    data = path.read_bytes()
+    sms = set()
+    start = data.find(b"\x7fELF", 1)
+    while start > 0:
+        if data[start + 4] == 2 and len(data) > start + 52:
+            (machine,) = struct.unpack_from("<H", data, start + 18)
+            if machine == 190:  # EM_CUDA
+                (flags,) = struct.unpack_from("<I", data, start + 48)
+                abi_version = data[start + 8]
+                sms.add((flags >> 8) & 0xFF if abi_version >= 8 else flags & 0xFF)
+        start = data.find(b"\x7fELF", start + 1)
+    return sms
+
+
+def test_worker_kernels_target_the_device(tmp_path, monkeypatch):
+    """Kernels built by the GPU-less workers carry this GPU's SM version."""
+    _require_two_workers(monkeypatch)
+    env = _env(tmp_path, FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS="2")
+    result = _run(_TUNE, env)
+    objects = list(tmp_path.rglob("bf16_gemm*_cute_dsl/*.o"))
+    assert len(result["builds"]) < len(objects) // 2  # mostly worker-built
+    major, minor = torch.cuda.get_device_capability()
+    sms = set().union(*(_object_sms(o) for o in objects))
+    assert sms == {major * 10 + minor}
+
+
+_BROKEN_WORKERS = {
+    "exits at start": "import sys; sys.exit(3)",
+    "fails to import": "import flashinfer_no_such_module",
+    "hangs": "import sys, time; sys.stdin.buffer.read(1); time.sleep(600)",
+}
+
+
+@pytest.mark.parametrize(
+    "entry", list(_BROKEN_WORKERS.values()), ids=list(_BROKEN_WORKERS)
+)
+def test_broken_workers_fail_their_kernels_and_exit(entry, monkeypatch):
+    """Crashing, failing or hanging workers resolve every queued kernel with an
+    error within the timeout, and close() leaves no process behind."""
+    from flashinfer.gemm import gemm_bf16_cute_dsl_precompile as pre
+
+    monkeypatch.setenv("FLASHINFER_BF16_CUTE_DSL_COMPILE_TIMEOUT", "3")
+    monkeypatch.setattr(pre._CompileWorkers, "_ENTRY", entry)
+    pool = pre._CompileWorkers(2, dict(os.environ))
+    procs = [proc for proc, _ in pool._workers]
+    payloads = [dict(module_name="m", kernel_name=f"k{i}") for i in range(5)]
+    start = time.monotonic()
+    try:
+        results = [f.result(timeout=30) for f in pool.submit(payloads)]
+        assert all(error for _, error in results)
+        assert time.monotonic() - start < 20
+        assert not pool.alive
+    finally:
+        pool.close()
+    assert all(proc.poll() is not None for proc in procs)
+
+
+_TUNE_BROKEN_WORKERS = (
+    "from flashinfer.gemm import gemm_bf16_cute_dsl_precompile as pre\n"
+    "pre._CompileWorkers._ENTRY = 'import sys; sys.exit(3)'\n"
+) + _TUNE
+
+
+def test_autotune_compiles_in_process_when_workers_fail(tmp_path):
+    """Tuning still completes, with correct results, when every worker dies."""
+    env = _env(tmp_path, FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS="2")
+    result = _run(_TUNE_BROKEN_WORKERS, env)
+    assert len(result["builds"]) == len(_artifacts(tmp_path)) > 4
+    assert result["children"] == 0
+
+
+def test_busy_worker_slot_is_retried(tmp_path, monkeypatch):
+    """A process that found the worker slot busy starts workers once it is free."""
+    from flashinfer.gemm import gemm_bf16_cute_dsl_precompile as pre
+    from flashinfer.jit import core
+
+    monkeypatch.setattr(core, "get_tmpdir", lambda: tmp_path)
+    started = []
+
+    class FakeWorkers:
+        alive = True
+
+        def __init__(self, workers, env, busy_lock=None):
+            started.append(workers)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(pre, "_CompileWorkers", FakeWorkers)
+    monkeypatch.setattr(pre, "_worker_env", lambda device_index: {})
+    holder = FileLock(tmp_path / "bf16_cute_dsl_compile_workers.lock")
+    holder.acquire()
+    try:
+        with pre._worker_slot(2, 0) as slot:
+            assert slot.pool() is None
+            assert slot.pool() is None
+            holder.release()
+            assert isinstance(slot.pool(), FakeWorkers)
+            assert slot.pool() is slot.pool()
+            # The slot is held while the workers live.
+            with pytest.raises(Timeout):
+                FileLock(tmp_path / "bf16_cute_dsl_compile_workers.lock").acquire(
+                    timeout=0
+                )
+        assert started == [2]
+        FileLock(tmp_path / "bf16_cute_dsl_compile_workers.lock").acquire(timeout=0)
+    finally:
+        holder.release(force=True)

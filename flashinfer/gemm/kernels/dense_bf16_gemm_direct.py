@@ -375,7 +375,11 @@ def _make_compile_fn(dtype, n: int, k: int, tactic: DirectTactic, use_pdl: bool)
 
 
 def _cache_key_files() -> tuple[str, ...]:
-    return (__file__,)
+    # The precompile module sets the target of the kernels its workers build
+    # (they have no GPU), so it is part of what an artifact depends on.
+    from .. import gemm_bf16_cute_dsl_precompile
+
+    return (__file__, gemm_bf16_cute_dsl_precompile.__file__)
 
 
 @functools.cache
