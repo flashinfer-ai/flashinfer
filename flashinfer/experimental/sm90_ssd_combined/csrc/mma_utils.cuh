@@ -49,6 +49,14 @@ __device__ __forceinline__ void ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t
                : "r"(addr));
 }
 
+__device__ __forceinline__ void ldmatrix_x4_trans(uint32_t& r0, uint32_t& r1, uint32_t& r2,
+                                                  uint32_t& r3, const void* smem_ptr) {
+  uint32_t addr = smem_u32addr(smem_ptr);
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+               : "r"(addr));
+}
+
 __device__ __forceinline__ void mma_m16n8k16_bf16(float& d0, float& d1, float& d2, float& d3,
                                                   uint32_t a0, uint32_t a1, uint32_t a2,
                                                   uint32_t a3, uint32_t b0, uint32_t b1) {
@@ -61,5 +69,9 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(float& d0, float& d1, float& d
 
 __device__ __forceinline__ int swizzle_64_offset(int row, int col) {
   return row * 64 + (((col >> 3) ^ (row & 7)) << 3);
+}
+
+__device__ __forceinline__ int swizzle_64_elem(int row, int col) {
+  return row * 64 + (((col >> 3) ^ (row & 7)) << 3) + (col & 7);
 }
 }  // namespace flashinfer::sm90_ssd_combined
