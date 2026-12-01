@@ -234,6 +234,7 @@ def _fp4_moe_setup(
     tune_max_num_tokens: int,
     norm_topk_prob: bool,
     routing_replay_out: Optional[torch.Tensor],
+    use_fused_finalize: bool = True,
     routing_metadata=None,
     gemm1_bias: Optional[torch.Tensor] = None,
     gemm2_bias: Optional[torch.Tensor] = None,
@@ -422,6 +423,8 @@ def _fp4_moe_setup(
             partition_fc1_scales=gemm1_weights_scale,
             partition_fc2_scales=gemm2_weights_scale,
         )
+    else:
+        common_kwargs.update(use_fused_finalize=use_fused_finalize)
     runner.set_cache_key_static_extras(**common_kwargs)
     tuning_config = runner._make_tuning_config(
         moe_inputs,
@@ -480,6 +483,7 @@ def prims_ts_fp4_block_scale_moe(
     topk_ids: Optional[torch.Tensor] = None,
     topk_weights: Optional[torch.Tensor] = None,
     num_fused_shared_experts: Optional[int] = None,
+    use_fused_finalize: bool = True,
     routing_metadata: Optional[
         Union["TrtllmMoERoutingMetadataSlot", "TrtllmMoERoutingMetadata"]
     ] = None,
@@ -568,6 +572,14 @@ def prims_ts_fp4_block_scale_moe(
         Precomputed routing weights when not routing from logits.
     num_fused_shared_experts : Optional[int]
         Number of fused shared experts (default ``None`` / ``0``).
+
+    use_fused_finalize : bool
+        Fuse router weighting and BF16 atomic reduction into the FC2 epilogue
+        of Rubin non-swap-AB 512/1024 tactics (default ``True``). Reduction
+        order is unspecified.
+        Fusion is disabled for other tactics, ``do_finalize=False``,
+        or when PyTorch deterministic algorithms are enabled.
+
     routing_metadata : Optional[Union[TrtllmMoERoutingMetadataSlot, TrtllmMoERoutingMetadata]]
         Routing metadata already built from ``topk_ids`` by
         :func:`~flashinfer.fused_moe.populate_trtllm_moe_routing_metadata_`. When given,
@@ -640,6 +652,7 @@ def prims_ts_fp4_block_scale_moe(
         routing_method_type=routing_method_type,
         weight_layout=weight_layout,
         do_finalize=do_finalize,
+        use_fused_finalize=use_fused_finalize,
         enable_pdl=enable_pdl,
         activation_type=activation_type,
         per_token_scale=per_token_scale,
@@ -652,6 +665,8 @@ def prims_ts_fp4_block_scale_moe(
         routing_input_mode=routing_input_mode,
         num_fused_shared_experts=num_fused_shared_experts,
     )
+    if do_finalize and not moe_inputs.output.is_contiguous():
+        raise ValueError("output must be contiguous")
     if not ok:
         raise RuntimeError(reason)
 
@@ -923,6 +938,8 @@ def _fake_prims_ts_fp4_block_scale_moe(
     routing_input_mode: int = RoutingInputMode.FromLogits,
     topk_ids: Optional[torch.Tensor] = None,
     topk_weights: Optional[torch.Tensor] = None,
+    num_fused_shared_experts: Optional[int] = None,
+    use_fused_finalize: bool = True,
 ) -> List[torch.Tensor]:
     del (
         routing_logits,
@@ -959,6 +976,8 @@ def _fake_prims_ts_fp4_block_scale_moe(
         routing_input_mode,
         topk_ids,
         topk_weights,
+        num_fused_shared_experts,
+        use_fused_finalize,
     )
     hidden_size = (
         hidden_states.shape[-1] * 2
@@ -1009,11 +1028,12 @@ def prims_ts_fp4_block_scale_routed_moe(
     per_token_scale: Optional[torch.Tensor] = None,
     output: Optional[torch.Tensor] = None,
     tune_max_num_tokens: int = 8192,
+    use_fused_finalize: bool = True,
     routing_metadata: Optional[
         Union["TrtllmMoERoutingMetadataSlot", "TrtllmMoERoutingMetadata"]
     ] = None,
 ) -> List[torch.Tensor]:
-    r"""FP4 block-scaled MoE with precomputed routing (Prims-TS / SM100).
+    r"""FP4 block-scaled MoE with precomputed routing (Prims-TS / SM100/SM103/SM107).
 
     Same arguments and return value as
     :func:`~flashinfer.fused_moe.trtllm_fp4_block_scale_routed_moe`.
@@ -1085,6 +1105,11 @@ def prims_ts_fp4_block_scale_routed_moe(
         Optional in-place output tensor.
     tune_max_num_tokens : int
         Autotune token-bucket upper bound (default ``8192``).
+
+    use_fused_finalize : bool
+        Fuse FC2 finalization for Rubin non-swap-AB 512/1024 tactics (default
+        ``True``) with the same BF16 atomic reduction and fallback rules as the flat API.
+
     routing_metadata : Optional[Union[TrtllmMoERoutingMetadataSlot, TrtllmMoERoutingMetadata]]
         Prebuilt routing metadata; see
         :func:`~flashinfer.fused_moe.prims_ts_fp4_block_scale_moe`.
@@ -1132,6 +1157,7 @@ def prims_ts_fp4_block_scale_routed_moe(
         routing_method_type=routing_method_type,
         weight_layout=weight_layout,
         do_finalize=do_finalize,
+        use_fused_finalize=use_fused_finalize,
         enable_pdl=enable_pdl,
         activation_type=activation_type,
         per_token_scale=per_token_scale,

@@ -308,6 +308,19 @@ def test_mm_bf16_tgv_tactic_rejects():
     num_tactics = tgv_gemm_cute_ext.get_tgv_cute_ext_tactic_num()
     with pytest.raises(ValueError, match="not valid"):
         mm_bf16(a, b, backend="tgv", tactic=num_tactics)
+    with pytest.raises(ValueError, match="not valid"):
+        mm_bf16(a, b, backend="tgv", tactic=-1)
+    # skip_check=True skips the requirement checks; the tactic path still guards.
+    with pytest.raises(ValueError, match="backend='tgv'"):
+        mm_bf16(a, b, backend="cudnn", tactic=1, skip_check=True)
+    with pytest.raises(ValueError, match="backend='tgv'"):
+        mm_bf16(a, b, backend="tgv", tactic=-1, skip_check=True)
+    with pytest.raises(ValueError):
+        mm_bf16(a[:, :1020], b[:1020], backend="tgv", tactic=1, skip_check=True)
+    valid = tgv_gemm_cute_ext.get_tgv_cute_ext_valid_tactics(torch.device("cuda"))
+    if 29 not in valid:  # SM100/SM103: an SM107-only id is rejected
+        with pytest.raises(ValueError):
+            mm_bf16(a, b, backend="tgv", tactic=29)
     with pytest.raises(ValueError, match="batch_invariant"):
         mm_bf16(a, b, backend="auto", batch_invariant=True, tactic=1)
     with pytest.raises(ValueError, match="TGV backend supports bfloat16"):
@@ -575,6 +588,10 @@ _EXPLICIT_PDL_TRUE = {
     "cutile": "raises",
     "cute-dsl": "pdl",
 }
+# A backend that serves only a few shapes and is no tuning candidate of
+# backend="auto": what it does with pdl=True is tested with its shapes in its
+# own file (cake: raises NotImplementedError, tests/gemm/test_cake_bf16_lm_head_gemm.py).
+_SHAPE_SPECIFIC_PDL_TRUE = {"cake": "raises"}
 # backend="auto" lists every backend except cuTile, and CUTLASS only without
 # bias (no bias epilogue).
 _AUTO_PDL_CASES = [
@@ -589,7 +606,11 @@ _AUTO_PDL_CASES = [
 def test_mm_bf16_pdl_matrix_covers_every_backend():
     """A new mm_bf16 backend must state above what it does with pdl=True."""
     backend_hint = inspect.signature(mm_bf16).parameters["backend"].annotation
-    assert set(typing.get_args(backend_hint)) == {*_EXPLICIT_PDL_TRUE, "auto"}
+    assert set(typing.get_args(backend_hint)) == {
+        *_EXPLICIT_PDL_TRUE,
+        *_SHAPE_SPECIFIC_PDL_TRUE,
+        "auto",
+    }
 
 
 def _skip_unless_supported(backend: str) -> None:
