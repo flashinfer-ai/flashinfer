@@ -29,9 +29,9 @@ from flashinfer.fused_moe.runners import (
     FireflyNvfp4Runner,
     MoERunner,
     PrimsTsRunner,
-    RecordsNvfp4Runner,
     TrtllmFp4RoutedRunner,
 )
+from flashinfer.fused_moe.records_runners_sm8x import RecordsNvfp4Runner
 
 from flashinfer.fused_moe.batch_invariant.runner_fp4 import BatchInvariantFp4Runner
 

@@ -91,9 +91,6 @@ from .api import (
 from .runners import (
     B12xNvfp4Runner,
     B12xW4A16Runner,
-    RecordsNvfp4Bf16Runner,
-    RecordsNvfp4Runner,
-    RecordsMxfp4Runner,
     CakeStepFunRunner,
     CakeWarpDecodeRunner,
     CudnnGroupedGemmBf16Runner,
@@ -131,6 +128,11 @@ from .runners import (
     TrtllmFp8BlockRunner,
     TrtllmFp8PerTensorRunner,
     TrtllmMxInt4RoutedRunner,
+)
+from .records_runners_sm8x import (
+    RecordsMxfp4Runner,
+    RecordsNvfp4Bf16Runner,
+    RecordsNvfp4Runner,
 )
 from .backends.cudnn_frost.bf16.moe import CudnnFrostBf16MoeRunner
 from .backends.cudnn_frost.mxfp8.moe import CudnnFrostMxfp8MoeRunner

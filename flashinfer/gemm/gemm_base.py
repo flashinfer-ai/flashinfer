@@ -2109,7 +2109,7 @@ def ragged_block_scaled_bmm(
         The ragged block-scaled output tensor.
     """
     if get_compute_capability(a.device)[0] == 8:  # SM8x runs it on its dense GEMM
-        from .sm8x_fp8_dense import sm8x_ragged_block_scaled_bmm
+        from .fp8_dense_sm8x import sm8x_ragged_block_scaled_bmm
 
         return sm8x_ragged_block_scaled_bmm(
             a, b, a_scale, b_scale, m_indptr, max_m_device, out_dtype, segment_alignment
@@ -2212,7 +2212,7 @@ def masked_scaled_bmm(
         The output tensor ``C`` of shape ``(Q, M, N)``.
     """
     if get_compute_capability(a.device)[0] == 8:  # SM8x runs it on its dense GEMM
-        from .sm8x_fp8_dense import sm8x_masked_scaled_bmm
+        from .fp8_dense_sm8x import sm8x_masked_scaled_bmm
 
         return sm8x_masked_scaled_bmm(
             a, b, a_scale, b_scale, masked_m, block_scale_type, max_m_device,
@@ -2329,7 +2329,7 @@ def ragged_scaled_bmm(
         The ragged block-scaled output tensor ``C`` of shape ``(total_m, N)``.
     """
     if get_compute_capability(a.device)[0] == 8:  # SM8x runs it on its dense GEMM
-        from .sm8x_fp8_dense import sm8x_ragged_scaled_bmm
+        from .fp8_dense_sm8x import sm8x_ragged_scaled_bmm
 
         return sm8x_ragged_scaled_bmm(
             a, b, a_scale, b_scale, m_indptr, block_scale_type, transpose_a,
@@ -3936,7 +3936,7 @@ def fp8_gemm_sm100(
     # SM8x has no FP8 MMA: every backend runs the SM8x dense GEMM, but SM89 keeps
     # its native cuBLAS / cuDNN runners
     if major == 8 and (minor != 9 or not {"cublas", "cudnn"} & set(runner_names)):
-        from .sm8x_fp8_dense import Sm8xFp8Runner
+        from .fp8_dense_sm8x import Sm8xFp8Runner
 
         runners = [Sm8xFp8Runner(runner_names)]
     else:
@@ -7811,7 +7811,7 @@ def _get_sm100_block_scaled_tactics(
 # SM100 CuTe-DSL kernel has the per-row alpha epilogue, and SM103 runs that
 # same kernel. The SM103 3xFP4 and SM107 kernels have no such epilogue, and the
 # SM100 kernel has not been validated with it on SM107, so SM107 is not
-# claimed. SM8x runs every backend on one dense GEMM (sm8x_fp4_dense), which
+# claimed. SM8x runs every backend on one dense GEMM (fp4_dense_sm8x), which
 # has the per-row alpha. _cute_dsl_gemm_fp4_requirement is the single place that enforces
 # this; the other FP4 backends never see a per-token alpha because
 # _heuristic_func_mm_fp4 drops them and _check_mm_fp4_problem_size rejects them
@@ -9307,7 +9307,7 @@ def mm_mxfp8(
 
     runners: List[TunableRunner] = []
     if major == 8:  # SM8x has no FP8 MMA: every backend runs the SM8x dense GEMM
-        from .sm8x_fp8_dense import sm8x_mxfp8_runner
+        from .fp8_dense_sm8x import sm8x_mxfp8_runner
 
         runners.append(
             sm8x_mxfp8_runner(a.device, list(backends) == ["trtllm"], use_8x4_sf_layout)
@@ -11702,7 +11702,7 @@ def mm_fp4(
         ),
     }
     if major == 8:  # every backend runs the SM8x dense GEMM
-        from .sm8x_fp4_dense import sm8x_mm_fp4_runner
+        from .fp4_dense_sm8x import sm8x_mm_fp4_runner
 
         runners = [
             sm8x_mm_fp4_runner(
@@ -12453,7 +12453,7 @@ def gemm_fp8_nt_groupwise(
     if (
         get_compute_capability(a.device)[0] == 8
     ):  # SM8x runs every backend on its dense GEMM
-        from .sm8x_fp8_dense import sm8x_gemm_fp8_nt_groupwise
+        from .fp8_dense_sm8x import sm8x_gemm_fp8_nt_groupwise
 
         sm8x_gemm_fp8_nt_groupwise(
             a, b, a_scale, b_scale, out, scale_major_mode, mma_sm, scale_granularity_mnk, backend
@@ -12987,7 +12987,7 @@ def group_gemm_fp8_nt_groupwise(
     if (
         get_compute_capability(a.device)[0] == 8
     ):  # SM8x runs both backends on its dense GEMM
-        from .sm8x_fp8_dense import sm8x_group_gemm_fp8_nt_groupwise
+        from .fp8_dense_sm8x import sm8x_group_gemm_fp8_nt_groupwise
 
         sm8x_group_gemm_fp8_nt_groupwise(
             a, b, a_scale, b_scale, m_indptr, out, scale_granularity_mnk, scale_major_mode,
@@ -13246,7 +13246,7 @@ def group_gemm_mxfp8_mxfp4_nt_groupwise(
         out = torch.empty(out_shape, dtype=out_dtype, device=a.device)
 
     if get_compute_capability(a.device)[0] == 8:
-        from .sm8x_fp8_dense import sm8x_group_gemm_mxfp8_mxfp4_nt_groupwise
+        from .fp8_dense_sm8x import sm8x_group_gemm_mxfp8_mxfp4_nt_groupwise
 
         sm8x_group_gemm_mxfp8_mxfp4_nt_groupwise(a, b, a_scale, b_scale, m_indptr, out)
     elif is_sm12x_supported(a.device):
@@ -13711,7 +13711,7 @@ def group_deepgemm_fp8_nt_groupwise(
         out = torch.empty(a.shape[0], b.shape[1], dtype=out_dtype, device=a.device)
 
     if get_compute_capability(a.device)[0] == 8:  # SM8x runs its dense GEMM
-        from .sm8x_fp8_dense import sm8x_deepgemm_fp8_nt_groupwise
+        from .fp8_dense_sm8x import sm8x_deepgemm_fp8_nt_groupwise
 
         sm8x_deepgemm_fp8_nt_groupwise(
             a, b, a_scale, b_scale, m_indices, out, scale_granularity_mnk
@@ -13921,7 +13921,7 @@ def group_gemm_fp8_nt_groupwise_contiguous(
     if a.shape[0] == 0:
         return out
     if get_compute_capability(a.device)[0] == 8:  # the SM8x group GEMM over the runs
-        from .sm8x_fp8_dense import sm8x_group_gemm_fp8_nt_groupwise
+        from .fp8_dense_sm8x import sm8x_group_gemm_fp8_nt_groupwise
 
         groups = torch.arange(b.shape[0] + 1, dtype=torch.int32, device=a.device)
         m_indptr = torch.searchsorted(m_indices, groups, out_int32=True)
@@ -14244,7 +14244,7 @@ def batch_deepgemm_fp8_nt_groupwise(
         )
 
     if get_compute_capability(a.device)[0] == 8:  # SM8x runs its dense GEMM
-        from .sm8x_fp8_dense import sm8x_deepgemm_fp8_nt_groupwise
+        from .fp8_dense_sm8x import sm8x_deepgemm_fp8_nt_groupwise
 
         sm8x_deepgemm_fp8_nt_groupwise(
             a, b, a_scale, b_scale, masked_m, out, scale_granularity_mnk
@@ -14816,7 +14816,7 @@ def mxfp8_gemm_sm100(
     runners = []
     # SM8x serves every backend name on the SM8x dense GEMM
     if get_compute_capability(a.device)[0] == 8:
-        from .sm8x_fp8_dense import sm8x_mxfp8_runner
+        from .fp8_dense_sm8x import sm8x_mxfp8_runner
 
         runners.append(sm8x_mxfp8_runner(a.device))
     elif "cudnn" in runner_names:

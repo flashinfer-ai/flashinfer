@@ -15,7 +15,6 @@ import torch
 
 from .....fused_moe.api import QuantFormat, RoutingInputMode
 from .....fused_moe.runners import (
-    CutlassMxfp8Runner,
     MoERunner,
     _validate_prerouted_inputs,
 )
@@ -55,17 +54,6 @@ _TAG = "cudnn_frost-mxfp8-moe-v2"
 _UNSUPPORTED = (
     "cuDNN Frost MXFP8 MoE kernels require SM80, SM86, SM87, SM89, SM107a or SM120a"
 )
-
-
-class _Sm8xRunner(CutlassMxfp8Runner):
-    """CUTLASS's SM8x MXFP8 pipeline with the activation on GEMM1's float32
-    output, as Frost's own kernels run it."""
-
-    @staticmethod
-    def _sm8x_body_class():
-        from .....fused_moe.sm8x_fp8_moe import Sm8xFrostMxfp8MoE
-
-        return Sm8xFrostMxfp8MoE
 
 
 @functools.lru_cache(maxsize=None)
@@ -431,7 +419,9 @@ class CudnnFrostMxfp8MoeRunner(FrostRunnerMixin, MoERunner):
                 "cuDNN Frost MXFP8 MoE requires finalized output without per-token scales"
             )
         if sm8x:
-            self._attach_sm8x(_Sm8xRunner)
+            from ..moe_sm8x import Sm8xFrostMxfp8Runner
+
+            self._attach_sm8x(Sm8xFrostMxfp8Runner)
             return
         sources = tuple(
             sorted(

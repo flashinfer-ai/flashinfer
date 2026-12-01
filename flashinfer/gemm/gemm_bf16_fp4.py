@@ -164,7 +164,7 @@ def _blackwell_bf16_fp4_requirement(
     """Source-built Blackwell backends: the checks the compute path runs itself."""
     del enable_pdl
     from .gemm_bf16_fp4_blackwell import _validate_blackwell_bf16_fp4
-    from .sm8x_fp4_dense import check_sm8x_blackwell_records
+    from .fp4_dense_sm8x import check_sm8x_blackwell_records
 
     args = (a, b, b_descale, alpha, out_dtype or a.dtype, out, block_size, backend)
     if not check_sm8x_blackwell_records(*args):
@@ -255,7 +255,7 @@ def prepare_bf16_fp4_weights(
         and b.is_cuda
         and get_compute_capability(b.device)[0] == 8
     ):
-        from .sm8x_fp4_dense import sm8x_prepare_bf16_fp4
+        from .fp4_dense_sm8x import sm8x_prepare_bf16_fp4
 
         return sm8x_prepare_bf16_fp4(b, b_descale, alpha, block_size, backend)
     if backend == "cute-dsl-native":
@@ -351,7 +351,7 @@ def mm_bf16_fp4(
     """
     out_dtype = out_dtype or a.dtype
     if get_compute_capability(a.device)[0] == 8:
-        from .sm8x_fp4_dense import sm8x_mm_bf16_fp4
+        from .fp4_dense_sm8x import sm8x_mm_bf16_fp4
 
         return sm8x_mm_bf16_fp4(
             a, b, b_descale, alpha, backend=backend, out_dtype=out_dtype, out=out

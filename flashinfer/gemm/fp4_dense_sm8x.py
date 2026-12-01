@@ -37,8 +37,8 @@ from ..autotuner import (
     TunableRunner,
     TuningConfig,
 )
-from ..fused_moe.core import _RECORDS_NO_EXT, _w4a16_moe_sm80_module
-from ..fused_moe.prepare import (
+from ..fused_moe.records_moe_sm8x import _RECORDS_NO_EXT, _w4a16_moe_sm80_module
+from ..fused_moe.records_prepare_sm8x import (
     W4A16_SM80_TACTICS,
     _w4a16_records,
     _w4a16_records_geometry,

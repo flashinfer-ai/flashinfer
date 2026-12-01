@@ -17,8 +17,8 @@ from .kernels.grouped_gemm_masked_blackwell import (
     Sm100BlockScaledPersistentDenseGemmKernel,
     atomic_add_release_global,
 )
-from .sm8x_fp4_dense import _pad
-from .sm8x_fp8_dense import _OUT, _tuned_mx8, _tuned_rows_fp4
+from .fp4_dense_sm8x import _pad
+from .fp8_dense_sm8x import _OUT, _tuned_mx8, _tuned_rows_fp4
 
 _SAT = {torch.float8_e4m3fn: 448.0, torch.float8_e5m2: 57344.0}
 _NAME = "grouped_gemm_nt_masked_sm8x"

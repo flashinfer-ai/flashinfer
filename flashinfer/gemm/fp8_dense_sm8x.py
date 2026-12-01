@@ -34,9 +34,9 @@ from ..autotuner import (
     TunableRunner,
     TuningConfig,
 )
-from ..fused_moe.core import _w4a16_moe_sm80_module
+from ..fused_moe.records_moe_sm8x import _w4a16_moe_sm80_module
 from ..utils import get_shared_bytes_per_block_optin
-from .sm8x_fp4_dense import _ones, _out_module, _pad
+from .fp4_dense_sm8x import _ones, _out_module, _pad
 
 _E4M3, _E5M2 = torch.float8_e4m3fn, torch.float8_e5m2
 _FMT = {_E4M3: 1, _E5M2: 2}
@@ -1054,8 +1054,9 @@ def _rows_tuning_config(sf_div: int) -> TuningConfig:
             ConstraintSpec(
                 2,
                 0,
-                lambda s: _pad(s[0][0] + 127 * s[1][0], 128)
-                * _pad(s[0][1] // sf_div, 4),
+                lambda s: (
+                    _pad(s[0][0] + 127 * s[1][0], 128) * _pad(s[0][1] // sf_div, 4)
+                ),
             ),
             ConstraintSpec(8, 0, lambda s: s[0][0]),
         ),

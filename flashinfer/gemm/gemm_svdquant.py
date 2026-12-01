@@ -1125,7 +1125,7 @@ def mm_nvfp4_svdquant(
                     raise ValueError(f"{name} must be 16-byte aligned for TMA")
             if bias is not None and not bias.is_contiguous():
                 raise ValueError("bias must be contiguous")
-        from .sm8x_fp4_dense import sm8x_mm_nvfp4_svdquant
+        from .fp4_dense_sm8x import sm8x_mm_nvfp4_svdquant
 
         sm8x_mm_nvfp4_svdquant(a, b, a_sf, b_sf, alpha_scalar, d, l1, bias, out)
         return out

@@ -543,7 +543,7 @@ _TRTLLM_ROUTED_ARCHS = (100, 103, 107)
 # The FP8 kernels are validated on the SM100 family only — the outer JIT module
 # compiles for major 12 as well, but those cubins fail at runtime on SM120/121.
 # SM80 / SM86 / SM87 / SM89 run the runners' semantics on the SM8x grouped GEMMs
-# (``sm8x_fp8_moe``).
+# (``fp8_moe_sm8x``).
 _TRTLLM_ROUTED_FP8_ARCHS = (80, 86, 87, 89, 100, 103, 107)
 
 # Prims-TS (CUTLASS primitives + task scheduling) GEMMs are SM100/SM103 only.
@@ -551,7 +551,7 @@ _PRIMS_TS_ARCHS = (100, 103)
 
 # Dense BF16 follows the architecture dispatch already exposed by the flat
 # CUTLASS API; SM80/86/87, which the CUTLASS module has no kernel for, run
-# ``sm8x_fp8_moe``.
+# ``fp8_moe_sm8x``.
 _CUTLASS_BF16_ARCHS = (80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121)
 
 # W4A16 uses Hopper-specific mixed-input weight and scale layouts.
@@ -578,11 +578,11 @@ _CUTILE_SUPPORTED_ACTIVATIONS = (
 
 # NVFP4 CUTLASS fused MoE matches the flat-API skip: SM100/SM110/SM12x.
 # Major 10/11/12 covers SM100/103/107, SM110, and SM120/121. SM8x runs
-# ``sm8x_fp8_moe``.
+# ``fp8_moe_sm8x``.
 _CUTLASS_NVFP4_ARCHS = (80, 86, 87, 89, 100, 103, 107, 110, 120, 121)
 
 # Per-tensor FP8 follows the dense CUTLASS architecture list; SM80/86/87, which
-# the CUTLASS module has no FP8 kernel for, run ``sm8x_fp8_moe``.
+# the CUTLASS module has no FP8 kernel for, run ``fp8_moe_sm8x``.
 _CUTLASS_FP8_ARCHS = (80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121)
 
 # DeepSeek-style 128x128 FP8 block scaling is Hopper-only in the flat API.
@@ -591,12 +591,12 @@ _CUTLASS_FP8_BLOCK_ARCHS = (90,)
 # MXFP8 activations x MXFP4 weights matches a *wider* flat-API skip than
 # MXFP8 x MXFP8: ``capability[0] not in [10, 11, 12]`` (SM100/103/107, SM110,
 # SM120/121). Do not collapse this to ``_CUTLASS_MXFP8_ARCHS``. SM8x runs
-# ``sm8x_fp8_moe``.
+# ``fp8_moe_sm8x``.
 _CUTLASS_MXFP8_MXFP4_ARCHS = (80, 86, 87, 89, 100, 103, 107, 110, 120, 121)
 
 # MXFP8 x MXFP8 follows the narrower flat skip: ``capability[0] not in [10]``
 # (SM10x only, including B300 SM103). Not claimed on SM11x/SM12x. SM8x runs
-# ``sm8x_fp8_moe``.
+# ``fp8_moe_sm8x``.
 _CUTLASS_MXFP8_ARCHS = (80, 86, 87, 89, 100, 103, 107)
 
 # INT4 W4A8 and Humming MXFP4 x FP8 are Hopper mixed-input paths.
@@ -3095,11 +3095,12 @@ class RecordsNvfp4Bf16Config:
 
         Register it with ``MoEWeightPack.prepare_for("records_nvfp4_bf16", ...)``
         or ``"records_nvfp4"``. See
-        :func:`flashinfer.fused_moe.prepare.prepare_records_nvfp4_weights`. The
+        :func:`flashinfer.fused_moe.records_prepare_sm8x.prepare_records_nvfp4_weights`. The
         view keeps ``hidden_size`` and ``intermediate_size``, which the runners
         check the inputs against.
         """
-        from .prepare import _activation_param_view, prepare_records_nvfp4_weights
+        from .prepare import _activation_param_view
+        from .records_prepare_sm8x import prepare_records_nvfp4_weights
 
         activation = activation or SwiGLU()
         view = prepare_records_nvfp4_weights(
@@ -3155,7 +3156,7 @@ class RecordsMxfp4Config:
     precomputed routing, no expert parallelism or fused shared experts,
     ``do_finalize=True``), with every runner's activations of each pair (limits
     in output units), on the records of
-    :func:`flashinfer.fused_moe.prepare.prepare_records_mxfp4_weights`.
+    :func:`flashinfer.fused_moe.records_prepare_sm8x.prepare_records_mxfp4_weights`.
     """
 
     @classmethod
@@ -3181,7 +3182,8 @@ class RecordsMxfp4Config:
         The view keeps ``hidden_size`` and ``intermediate_size``, which the
         runner checks the inputs against.
         """
-        from .prepare import _activation_param_view, prepare_records_mxfp4_weights
+        from .prepare import _activation_param_view
+        from .records_prepare_sm8x import prepare_records_mxfp4_weights
 
         activation = activation or SwiGLU()
         view = prepare_records_mxfp4_weights(

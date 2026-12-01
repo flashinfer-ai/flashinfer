@@ -7,7 +7,7 @@ quantization pair or the TRT-LLM fused-MoE kernels do not exist.
 ``_CutlassRunnerBase``, ``TrtllmFp8BlockRunner`` and ``TrtllmFp8PerTensorRunner``
 delegate to these: the cuDNN grouped-GEMM pipeline
 (``moe_sort`` -> ``moe_permute`` -> GEMM1 -> activation -> GEMM2 -> ``moe_unpermute``) with
-the ``sm8x_fp8_dense`` grouped GEMMs and the delegating runner's activation set and scale
+the ``fp8_dense_sm8x`` grouped GEMMs and the delegating runner's activation set and scale
 conventions.
 """
 
@@ -18,8 +18,8 @@ from typing import Any, ClassVar, Dict, List, Mapping, Optional, Union
 import torch
 import torch.nn.functional as F
 
-from ..gemm.sm8x_fp4_dense import _unswizzle
-from ..gemm.sm8x_fp8_dense import (
+from ..gemm.fp4_dense_sm8x import _unswizzle
+from ..gemm.fp8_dense_sm8x import (
     _run_group_groupwise,
     sm8x_grouped_mm_fp4,
     sm8x_grouped_mm_fp8,
@@ -633,7 +633,8 @@ class _Sm8xTrtllmFp8MoEBase(_Sm8xCutlassMoEBase):
         its launch ``kwargs``: the finalized output ``inputs[0]``, or SM100's unfinalized
         ``[gemm2_out, expert_weights, expanded_idx_to_permuted_idx]``."""
         from .api import RoutingInputMode
-        from .core import _trtllm_routing_sm80, _validate_routing_replay_out
+        from .core import _validate_routing_replay_out
+        from .records_moe_sm8x import _trtllm_routing_sm80
 
         name = type(self).__name__
         out, logits, topk_ids, expert_weights, hidden, hidden_scale, lora, pts = inputs

@@ -105,9 +105,6 @@ from .da_runtime import (  # noqa: F401
 from .runners import (  # noqa: F401
     B12xNvfp4Runner,
     B12xW4A16Runner,
-    RecordsNvfp4Bf16Runner,
-    RecordsNvfp4Runner,
-    RecordsMxfp4Runner,
     CakeStepFunRunner,
     CakeWarpDecodeRunner,
     CudnnGroupedGemmBf16Runner,
@@ -211,9 +208,16 @@ from .prepare import (
     interleave_cute_dsl_moe_weights,
     interleave_moe_scales_for_sm90_mixed_gemm,
     interleave_moe_weights_for_sm90_mixed_gemm,
+    preprocess_moe_weights_for_sm90_mixed_gemm_humming,
+)
+from .records_prepare_sm8x import (
     prepare_records_mxfp4_weights,
     prepare_records_nvfp4_weights,
-    preprocess_moe_weights_for_sm90_mixed_gemm_humming,
+)
+from .records_runners_sm8x import (
+    RecordsMxfp4Runner,
+    RecordsNvfp4Bf16Runner,
+    RecordsNvfp4Runner,
 )
 
 from ..tllm_enums import (
