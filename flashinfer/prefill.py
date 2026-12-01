@@ -6254,7 +6254,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
 
             Serving call shapes: the arguments the class does not consume are accepted at the values that ask for
             nothing and raise at every other value -- ``q_scale`` / ``k_scale`` / ``v_scale`` / ``o_scale`` of ``None`` or exactly
-            ``1.0``, ``seq_lens`` / ``seq_lens_q`` that restate ``kv_indptr`` / ``qo_indptr``,
+            ``1.0`` (``k_scale`` / ``v_scale`` are operands of the per-tensor low-bit KV classes), ``seq_lens`` / ``seq_lens_q`` that restate ``kv_indptr`` / ``qo_indptr``,
             ``fixed_split_size`` (``None`` / ``-1`` or any positive size: not used, the chunk length is a class constant)
             and ``disable_split_kv`` (either value: the plan is the default plan). None of them
             changes an output bit.

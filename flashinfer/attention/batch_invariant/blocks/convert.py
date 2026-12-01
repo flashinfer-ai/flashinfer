@@ -438,7 +438,13 @@ def stage_slot(
     page and ragged addressing). The NVFP4 kernels use the stage's side words ``sSide``: with ``st.sf_staged`` the load warp
     stages the stage's block scales in them (``stage_sf``) before its last box, so that the stage's full barrier, which completes
     with its TMA boxes, covers them too; otherwise it records every box's page, with which the conversion threads address the
-    block scales in global memory (``load_sf``)."""
+    block scales in global memory (``load_sf``).
+
+    The side words need no barrier of their own. Every lane stores its side words before the TMA copy that follows them in
+    its program, and that copy is issued under ``elect.sync``, which lets the issuing lane go on only when every lane of the
+    warp has reached it; the stage's full barrier is armed for all of the stage's bytes, so it completes after the last
+    box is issued, hence after every side word of the stage is stored. A conversion thread reads the side words between
+    its wait on that barrier and its release of the stage, and the load warp writes a stage again only after the release."""
     page = st.page
     PB = 8  # boxes whose page loads are issued together (their latencies overlap) ahead of the boxes
     r_pg = cute.make_rmem_tensor(cute.make_layout((PB,)), Int32)

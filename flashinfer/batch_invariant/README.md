@@ -100,9 +100,10 @@ replays both engines' eager call sequences against the minimal call):
 | `use_tensor_cores` (decode constructor) | either | the class has one kernel family |
 
 Still refused, as before: any other value of the arguments above, `backend` other than `"auto"`, `use_cuda_graph=True`
-on the ragged prefill wrapper, `jit_args`, non-causal masks (also `causal` left at its default `False` on a prefill `plan` / `begin_forward`), custom
+on the ragged prefill wrapper, `jit_args`, a window with the non-causal class, custom
 masks, multi-item scoring arguments, `window_right`, fused RoPE, `use_fp16_qk_reduction`, `use_token_head_sf` over a KV
-cache that is not fp8, `v_indptr` / `o_indptr`. `workspace_size()` does not look at the split arguments.
+cache that is not fp8, `v_indptr` / `o_indptr`. A prefill `plan` / `begin_forward` that omits `causal` plans the non-causal class (the default of the
+regular wrappers), and a later `forward(causal=True)` raises. `workspace_size()` does not look at the split arguments.
 
 **Attention: the low-bit KV classes under these rules and under CUDA graphs.** The rules above hold for every KV cache
 format, with the arguments a low-bit class consumes taken as its operands instead: `k_scale` / `v_scale` for the
