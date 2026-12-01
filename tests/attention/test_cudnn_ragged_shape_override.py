@@ -1027,3 +1027,40 @@ def test_graph_query_capacity_replan_and_capture(
     finally:
         for capture in captures:
             capture.reset()
+
+
+@pytest.mark.parametrize(
+    "fe_bound,shape,applies",
+    [
+        (
+            131072,
+            (1, 512, 65536, 16, 16),
+            True,
+        ),  # a chunk over a long cache: cuDNN's split
+        (
+            32768,
+            (1, 512, 65536, 16, 16),
+            False,
+        ),  # an FE without the raised bound keeps trtllm-gen
+        (131072, (1, 512, 65536, 128, 128), False),  # past 64 heads
+        (131072, (4, 1024, 8192, 64, 64), False),  # a full wave: FE does not split
+        (131072, (1, 2048, 32768, 16, 16), False),  # past 1024 queries
+        (131072, (1, 512, 1024, 16, 16), False),  # 4 * S_q > KV
+    ],
+)
+def test_ragged_mla_auto_takes_cudnn_only_where_it_splits(
+    monkeypatch, fe_bound, shape, applies
+):
+    import flashinfer.prefill as fi_prefill
+
+    monkeypatch.setattr(
+        cudnn_prefill, "_cudnn_bounded_ragged_max_kv", lambda head_dim_qk: fe_bound
+    )
+    monkeypatch.setattr(
+        cudnn_prefill, "_cudnn_supports_bounded_ragged", lambda d128=False: True
+    )
+    monkeypatch.setattr(fi_prefill, "get_device_sm_count", lambda device: 148)
+    assert (
+        fi_prefill._cudnn_mla_ragged_split_applies(torch.device("cuda"), *shape)
+        == applies
+    )

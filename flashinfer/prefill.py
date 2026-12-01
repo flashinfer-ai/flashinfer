@@ -2630,6 +2630,39 @@ def _hopper_paged_auto_cudnn(
 _CUDNN_OWNED_BLOCK_TABLE_BYTES = 256 << 20
 
 
+def _cudnn_mla_ragged_split_applies(
+    device, batch_size, max_q, max_kv, num_qo_heads, num_kv_heads
+):
+    """True where cuDNN plans its single-CTA split for ragged MLA prefill (192 / 128): the
+    bounded declaration applies (cudnn/prefill.py ``_override_cache_shape``) out to FE's
+    split bound, and FE's split rule would split that declaration (one wave of
+    128-row tiles with room for two splits). There cuDNN beats trtllm-gen; an FE
+    without the raised split bound (NVIDIA/cudnn-frontend#3058) never qualifies."""
+    from .cudnn.prefill import (
+        _cudnn_bounded_ragged_max_kv,
+        _cudnn_supports_bounded_ragged,
+    )
+
+    max_kv_bound = _cudnn_bounded_ragged_max_kv(192)
+    if (
+        max_kv_bound <= 32768
+        or not _cudnn_supports_bounded_ragged(d128=False)
+        or num_qo_heads != num_kv_heads
+        or not 4 <= num_qo_heads <= 64
+        or not 1 <= batch_size <= 4
+        or not 2 <= max_q <= 1024
+        or not 2048 <= max_kv <= max_kv_bound
+        or 4 * max_q > max_kv
+    ):
+        return False
+    pow2 = lambda n: 1 << (int(n) - 1).bit_length()  # noqa: E731
+    decl_b, decl_q, decl_kv = pow2(batch_size), pow2(max(128, max_q)), pow2(max_kv)
+    if decl_kv > max_kv_bound or 4 * decl_q > decl_kv:
+        return False
+    units = decl_b * (decl_q // 128) * num_qo_heads
+    return 2 * units <= get_device_sm_count(device) and decl_kv // 128 // 2 >= 4
+
+
 def _blackwell_ragged_auto_trtllm_gen(
     device,
     layout,
@@ -2646,6 +2679,7 @@ def _blackwell_ragged_auto_trtllm_gen(
     has_multi_item_scoring,
     has_sinks,
     cuda_graph_enabled,
+    shape=None,
 ):
     """Ragged DeepSeek MLA prefill (192 / 128) on B200 / B300: trtllm-gen, the kernel
     ``trtllm_ragged_attention_deepseek`` runs, ahead of cuDNN and CUTLASS.
@@ -2655,7 +2689,16 @@ def _blackwell_ragged_auto_trtllm_gen(
     1.13x trtllm-gen's time (geomean; 0.97-1.32x), CUTLASS slower still. Causal and
     dense BF16 without a window, sinks, masks or soft-capping. The
     FLASHINFER_RAGGED_AUTO_BACKEND_ORDER override keeps its explicit order.
+    ``shape`` (batch, max q, max kv, q heads, kv heads) leaves the chunks where
+    cuDNN's bounded split applies (:func:`_cudnn_mla_ragged_split_applies`) to the
+    cuDNN walk.
     """
+    if (
+        shape is not None
+        and device.type == "cuda"
+        and _cudnn_mla_ragged_split_applies(device, *shape)
+    ):
+        return False
     return (
         device.type == "cuda"
         and get_compute_capability(device) in ((10, 0), (10, 3))
@@ -7283,6 +7326,15 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                     ),
                     has_sinks=getattr(self, "_sinks", None) is not None,
                     cuda_graph_enabled=self.is_cuda_graph_enabled,
+                    shape=(
+                        batch_size,
+                        int((qo_indptr_host[1:] - qo_indptr_host[:-1]).max().item()),
+                        int((kv_indptr_host[1:] - kv_indptr_host[:-1]).max().item()),
+                        num_qo_heads,
+                        num_kv_heads,
+                    )
+                    if batch_size > 0
+                    else None,
                 ):
                     self._backend = "trtllm-gen"
                 elif self._backend == "fa2":
