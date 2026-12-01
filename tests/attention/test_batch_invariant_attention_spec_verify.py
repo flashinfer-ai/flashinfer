@@ -445,6 +445,47 @@ def test_all_visible_and_chain_masks_equal_the_classes(Hq, Hkv, D, draft, page, 
 
 @needs_device
 @pytest.mark.parametrize("graph", MODES)
+@pytest.mark.parametrize("body", ["auto", "gather"])
+@pytest.mark.parametrize("page", [1, 2, 4])
+def test_small_page_masks_run_the_row_body_of_the_split_placement(
+    page, body, graph, monkeypatch
+):
+    """Pages of 1, 2 and 4 keys with units of four live rows -- the geometry whose kernels without a mask are the Swaps
+    path's, the gather body where it is selected: a masked step runs the row body of the page size's split placement and
+    of the ``key_set`` mode alone, eagerly and as a fixed launch, under either setting of the decode body. Its rows match
+    the fp64 reference, and under the all-visible mask they are the bits of the non-causal class, whatever body that
+    class's kernel is."""
+    import re
+
+    from flashinfer.attention.batch_invariant import engine
+
+    from .test_batch_invariant_attention import _record_kernel_names
+
+    names = _record_kernel_names(monkeypatch)
+    pr = problem(8, 8, 128, 4, page, seed=47)
+    tree, ones = Step(pr, "tree", seed=3), Step(pr, "ones", seed=3)
+    with engine.decode_body(body):
+        close(run_masked(pr, tree, graph), reference(pr, tree))
+        masked = run_masked(pr, ones, graph)
+        bodies = [n for n in names if not n.startswith("attn_fixup_")]
+        want = re.compile(
+            r"attn_d128_g1_p%d_s\d+_w\d+%s(_hwm)?(_c\d+)?_mk%s"
+            % (page, "_spr" if page <= 2 else "_sp", "_cg" if graph else "")
+        )
+        assert bodies and all(want.fullmatch(n) for n in bodies), bodies
+        assert all(
+            n.endswith("_mk_cg" if graph else "_mk") for n in names if n not in bodies
+        ), names
+        names.clear()
+        plain = run_class(pr, ones, causal=False)
+        assert any(n.startswith("attn_swaps_") for n in names), names
+        if body == "gather":
+            assert all("_ga" in n for n in names if n.startswith("attn_swaps_")), names
+    assert torch.equal(bits(masked), bits(plain))
+
+
+@needs_device
+@pytest.mark.parametrize("graph", MODES)
 @pytest.mark.parametrize("Hq,Hkv,D,draft,page", FEW)
 def test_tree_mask_batch_permutation_and_subbatch_invariance(
     Hq, Hkv, D, draft, page, graph

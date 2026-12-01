@@ -8797,6 +8797,249 @@ def test_mask_mode_is_keyword_only_at_every_kernel_facing_signature():
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("page", [1, 2, 4])
+def test_small_page_masked_plans_take_the_row_body_never_a_decode_body(
+    monkeypatch, page
+):
+    """Device-free: over pages of 1, 2 and 4 keys a decode-shaped batch without a mask takes the Swaps path and, where it is
+    selected, its gather body; the same batch with a custom mask or with key ranges takes the row body under every setting
+    of the decode body and on both sides of the selection rule's unit threshold -- with a request without keys and a row
+    without a visible key in it. The unit count the rule reads is the planner's: the fused plan's of either mode and the
+    array planner's (the non-causal walk a masked fixed launch plans with) agree with it."""
+    from dataclasses import replace
+
+    import numpy as np
+
+    from flashinfer.attention.batch_invariant import engine
+    from flashinfer.attention.batch_invariant import plan as P
+
+    D, Hq, Hkv, sm = 128, 16, 8, 148
+    q_lens, kv_lens = [1, 1, 1, 1], [300, 0, 40, 129]
+    n_pages = [-(-n // page) for n in kv_lens]
+    qo, kv = _i32([0, 1, 2, 3, 4]), _i32([0] + list(np.cumsum(n_pages)))
+    last = _i32(
+        [n - (p - 1) * page if p else 0 for n, p in zip(kv_lens, n_pages, strict=True)]
+    )
+    mask = torch.ones(sum(kv_lens), dtype=torch.bool)
+    mask[: kv_lens[0]] = False
+    ranges = torch.tensor([[0, 0], [0, 0], [3, 40], [0, 129]], dtype=torch.int32)
+    cfg = replace(engine.default_config(D=D), split_policy="fused")
+    fused = Hkv * sum(1 for n in kv_lens if n)
+
+    def plan(**kw):
+        return engine.plan_attention(
+            qo,
+            kv,
+            last,
+            Hq,
+            Hkv,
+            D,
+            page,
+            -1,
+            cfg,
+            None,
+            torch.device("cpu"),
+            sm_count=sm,
+            null_requests=True,
+            **kw,
+        )
+
+    monkeypatch.delenv(engine.DECODE_BODY_ENV, raising=False)
+    for threshold in (0, 1, 2):
+        monkeypatch.setattr(engine, "GATHER_MIN_UNITS_PER_SM", threshold)
+        for body in engine.DECODE_BODIES:
+            with engine.decode_body(body):
+                plain = plan(causal=False)
+                want = (
+                    "gather"
+                    if body == "gather" or body == "auto" and fused >= threshold * sm
+                    else "swaps"
+                )
+                assert plain.body == want, (threshold, body)
+                masked = plan(
+                    causal=False, key_sets=engine.pack_key_sets(q_lens, kv_lens, mask)
+                )
+                ranged = plan(causal=False, ranges=ranges)
+                for p, mode in ((masked, "key_set"), (ranged, "key_ranges")):
+                    assert (p.body, p.mask_mode) == ("row", mode), (threshold, body)
+                    assert not any(d[P.F_REQ] == 1 for d in p.plan.desc)
+                assert len(plain.plan.desc) == len(masked.plan.desc) == fused
+    walk = P.build_array_plan(
+        np.array(q_lens),
+        np.array(kv_lens),
+        Hq,
+        Hkv,
+        D,
+        split_policy="fused",
+        sm_count=sm,
+        null_requests=True,
+        mask_mode="key_set",
+        vis_rows=np.arange(4),
+    )
+    assert len(walk.desc) == fused
+    assert [d[P.F_VIS] for d in walk.desc] == [d[P.F_REQ] for d in walk.desc]
+
+
+@pytest.mark.cpu_only
+def test_small_page_row_body_reads_the_page_table_offset_from_its_operand():
+    """Device-free: descriptor field 14 is the page-table offset for the Swaps path's bodies and the row of the request's
+    row-visibility block under a mode whose keys are data. The row body -- the only body of those modes -- takes a request's
+    page range from the page-table operand at every page size, the split placement included, and names neither page-table
+    field of the descriptor; the Swaps path, which reads them, refuses those modes."""
+    import inspect
+
+    from flashinfer.attention.batch_invariant import plan as P
+    from flashinfer.attention.batch_invariant.blocks import kernel as row_kernel
+    from flashinfer.attention.batch_invariant.blocks import producer as row_producer
+    from flashinfer.attention.batch_invariant.blocks import softmax as row_softmax
+    from flashinfer.attention.batch_invariant.swaps import compile as swaps
+    from flashinfer.attention.batch_invariant.swaps import kernel as swaps_kernel
+    from flashinfer.attention.batch_invariant.swaps.operands import SwapsPlan
+
+    assert P.F_VIS == P.F_KVPTR0 == 14 and P.F_NPAGES == 15
+    for module in (row_kernel, row_producer, row_softmax):
+        src = inspect.getsource(module)
+        assert "F_KVPTR0" not in src and "F_NPAGES" not in src, module.__name__
+    src = inspect.getsource(row_producer)
+    assert src.count("kv_ptr0 = mKvIndptr[req]") == 2
+    assert src.count("n_pages = mKvIndptr[req + 1] - kv_ptr0") == 2
+    assert "F_KVPTR0" in inspect.getsource(swaps_kernel)
+    for mode in ("key_set", "key_ranges"):
+        for gather in (False, True):
+            with pytest.raises(ValueError, match="Swaps body"):
+                swaps.kernel_name(128, 1, 1, 8, mask_mode=mode, gather=gather)
+            with pytest.raises(ValueError, match="Swaps body"):
+                SwapsPlan(128, 1, 1, 8, mask_mode=mode, gather=gather)
+
+
+@pytest.mark.cpu_only
+def test_kernel_names_are_distinct_across_placements_modes_members_and_launches():
+    """Device-free: every kernel the engine can ask for has its own name -- the row body over (page placement, ragged pool,
+    mask mode, sink member, fixed launch), the Swaps path over (page placement or the gather body, the two modes it
+    implements, sink member, fixed launch) and the fixup -- with the suffixes in one order: placement, mode, ``_sink``,
+    ``_cg``. The combinations no kernel exists for raise."""
+    from flashinfer.attention.batch_invariant import engine, fixup
+    from flashinfer.attention.batch_invariant.blocks import compile as row
+    from flashinfer.attention.batch_invariant.swaps import compile as swaps
+
+    flags = (False, True)
+    modes = ("causal", "non_causal", "key_ranges", "key_set")
+    suffix = {"causal": "", "non_causal": "_nc", "key_ranges": "_br", "key_set": "_mk"}
+    place = {1: "_spr", 2: "_spr", 4: "_sp", 8: "", 16: "", 64: ""}
+    names, count = set(), 0
+    for D in (64, 128, 256):
+        cfg = engine.default_config(D=D)
+        for page, ragged in [(p, False) for p in place] + [(1, True)]:
+            sp = "_rg" if ragged else place[page]
+            for sinks in flags:
+                for fixed in flags:
+                    tail = ("_sink" if sinks else "") + ("_cg" if fixed else "")
+                    for mode in modes:
+                        # the modes whose keys are data have no sink member, and a fixed launch does not run key ranges
+                        if (sinks and mode in ("key_ranges", "key_set")) or (
+                            fixed and mode == "key_ranges"
+                        ):
+                            continue
+                        name = row.kernel_name(
+                            D,
+                            2,
+                            page,
+                            4,
+                            ragged=ragged,
+                            mask_mode=mode,
+                            sinks=sinks,
+                            fixed=fixed,
+                        )
+                        assert (
+                            name
+                            == f"attn_d{D}_g2_p{page}_s4_w1{sp}{suffix[mode]}{tail}"
+                        )
+                        names.add(name)
+                        count += 1
+                    for mode in modes[:2]:
+                        bodies = [False]
+                        if engine.gather_body_implemented(D, page, ragged, 8, cfg):
+                            bodies.append(True)
+                        for gather in bodies:
+                            name = swaps.kernel_name(
+                                D,
+                                2,
+                                page,
+                                8,
+                                ragged,
+                                mask_mode=mode,
+                                sinks=sinks,
+                                fixed=fixed,
+                                gather=gather,
+                            )
+                            body = "_ga" if gather else sp
+                            assert (
+                                name
+                                == f"attn_swaps_d{D}_g2_p{page}_n8{body}{suffix[mode]}{tail}"
+                            )
+                            names.add(name)
+                            count += 1
+        for mode in modes:
+            for fixed in flags:
+                if fixed and mode == "key_ranges":
+                    continue
+                names.add(fixup.kernel_name(D, 4, mask_mode=mode, fixed=fixed))
+                count += 1
+    assert len(names) == count
+    # the gather body exists for paged pools of small pages alone, and no Swaps-path kernel for a mode whose keys are data
+    assert not engine.gather_body_implemented(
+        128, 8, False, 8, engine.default_config(D=128)
+    )
+    assert not engine.gather_body_implemented(
+        128, 1, True, 8, engine.default_config(D=128)
+    )
+    for mode in modes[2:]:
+        for gather in flags:
+            with pytest.raises(ValueError):
+                swaps.kernel_name(128, 2, 1, 8, mask_mode=mode, gather=gather)
+    with pytest.raises(ValueError):
+        row.kernel_name(128, 2, 1, 4, mask_mode="masked")
+    # the engine refuses the members no kernel is named for
+    i32 = dict(dtype=torch.int32)
+    tables = (
+        torch.tensor([0, 1], **i32),
+        torch.tensor([0, 9], **i32),
+        torch.tensor([1], **i32),
+    )
+    host = dict(sm_count=148)
+    with pytest.raises(ValueError, match="has_sinks"):
+        engine.plan_attention(
+            *tables,
+            8,
+            8,
+            128,
+            1,
+            -1,
+            None,
+            None,
+            torch.device("cpu"),
+            has_sinks=True,
+            key_sets=engine.pack_key_sets([1], [9], torch.ones(9)),
+            **host,
+        )
+    with pytest.raises(ValueError, match="has_sinks"):
+        engine.plan_attention(
+            *tables,
+            8,
+            8,
+            128,
+            1,
+            -1,
+            None,
+            None,
+            torch.device("cpu"),
+            has_sinks=True,
+            ranges=torch.tensor([[0, 9]], **i32),
+            **host,
+        )
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("kind", ["prefill", "ragged"])
 def test_masked_plan_reaches_the_key_set_kernels_with_and_without_the_lse(
     monkeypatch, kind
