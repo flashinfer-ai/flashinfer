@@ -49,6 +49,7 @@ from .jit.attention.modules import (
 )
 from .jit.attention.utils import _is_nvfp4_kv_dtype
 from .jit.cascade import gen_cascade_module
+from .jit.gqa_context_fp8_paged_sm90 import gen_gqa_context_fp8_paged_sm90_module
 from .jit.cake_fmha import gen_cake_fmha_compat_module
 from .jit.cake_fp4_allreduce import gen_cake_fp4_allreduce_aot_modules
 from .jit.cpp_ext import get_cuda_version
@@ -442,6 +443,18 @@ def gen_attention(
                 use_sliding_window=use_sliding_window,
                 use_logits_soft_cap=use_logits_soft_cap,
             )
+
+    # The default SM90 FP8 context path must also work with JIT disabled.
+    # Respect the requested AOT dtype, head-dimension, and mask feature sets.
+    if (
+        has_sm90
+        and torch.bfloat16 in f16_dtype_
+        and torch.float8_e4m3fn in f8_dtype_
+        and (128, 128) in fa3_head_dim_
+        and False in use_sliding_window_
+        and False in use_logits_soft_cap_
+    ):
+        yield gen_gqa_context_fp8_paged_sm90_module()
 
     # Gemma
     if add_gemma:
