@@ -645,9 +645,18 @@ sampling_from_probs_trace = TraceTemplate(
 
 
 @torch.no_grad()
-def _sampling_from_logits_reference(logits, indices=None, **_unused):
-    probs = torch.softmax(logits.to(torch.float32), dim=-1)
-    return _sampling_from_probs_reference(probs, indices=indices)
+def _sampling_from_logits_reference(
+    logits, indices=None, return_logprob=False, **_unused
+):
+    rows = logits.to(torch.float32)
+    if indices is not None:
+        rows = rows[indices.long()]
+    probs = torch.softmax(rows, dim=-1)
+    samples = probs.argmax(dim=-1).to(torch.int32)
+    if not return_logprob:
+        return samples
+    logprobs = rows.log_softmax(-1).gather(1, samples.long()[:, None]).squeeze(1)
+    return samples, logprobs
 
 
 def _sampling_from_logits_init(
@@ -657,11 +666,15 @@ def _sampling_from_logits_init(
     num_indices: int = 0,
     device: str = "cuda",
     seed: int = 0,
+    return_logprob: bool = False,
 ):
     """Build inputs for ``flashinfer.sampling_from_logits``."""
     del num_indices
     torch.manual_seed(seed)
-    return {"logits": make_logits(batch_size, vocab_size, device=device)}
+    inputs = {"logits": make_logits(batch_size, vocab_size, device=device)}
+    if return_logprob:
+        inputs["return_logprob"] = True
+    return inputs
 
 
 sampling_from_logits_trace = TraceTemplate(
@@ -669,18 +682,23 @@ sampling_from_logits_trace = TraceTemplate(
     name_prefix="sampling_from_logits",
     description=(
         "Fused sampling from logits (equivalent to softmax + sampling). "
-        "Reference uses softmax + argmax."
+        "Optional selected-token log-probabilities avoid a full output matrix. "
+        "Reference uses softmax + argmax and log_softmax + gather."
     ),
     axes=dict(_sampling_common_axes),
     inputs={
         "logits": Tensor(["batch_size", "vocab_size"]),
+        "return_logprob": Scalar("bool", optional=True),
         "indices": Tensor(
             ["num_indices"],
             dtype="int32",
             optional=True,
         ),
     },
-    outputs={"samples": Tensor(["batch_size"], dtype="int32")},
+    outputs={
+        "samples": Tensor(["batch_size"], dtype="int32"),
+        "logprobs": Tensor(["batch_size"], dtype="float32", optional=True),
+    },
     tags=["status:verified"],
     reference=_sampling_from_logits_reference,
     init=_sampling_from_logits_init,

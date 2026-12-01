@@ -28,7 +28,7 @@ void sampling_from_probs(TensorView probs, TensorView output, TensorView valid,
 void sampling_from_logits(TensorView logits, TensorView output, Optional<TensorView> maybe_indices,
                           bool deterministic, Optional<TensorView> maybe_seed_arr,
                           uint64_t seed_val, Optional<TensorView> maybe_offset_arr,
-                          uint64_t offset_val);
+                          uint64_t offset_val, Optional<TensorView> maybe_logprobs);
 
 void top_p_sampling_from_probs(TensorView probs, TensorView output, TensorView valid,
                                Optional<TensorView> maybe_indices,
