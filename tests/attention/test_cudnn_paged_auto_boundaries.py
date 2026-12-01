@@ -176,3 +176,123 @@ def test_paged_auto_boundary_replay(case, causal):
     lse.fill_(torch.nan)
     graph.replay()
     check()
+
+
+def _graph_wrapper(batch, index_capacity, page=16):
+    ws = torch.empty(512 << 20, dtype=torch.uint8, device="cuda")
+    return flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        ws,
+        "HND",
+        backend="auto",
+        use_cuda_graph=True,
+        qo_indptr_buf=torch.zeros(batch + 1, dtype=torch.int32, device="cuda"),
+        paged_kv_indptr_buf=torch.zeros(batch + 1, dtype=torch.int32, device="cuda"),
+        paged_kv_indices_buf=torch.zeros(
+            index_capacity, dtype=torch.int32, device="cuda"
+        ),
+        paged_kv_last_page_len_buf=torch.zeros(batch, dtype=torch.int32, device="cuda"),
+    )
+
+
+def _skip_unless_blackwell_runtime():
+    from flashinfer.prefill import _cudnn_supports_paged_auto_head_dim
+
+    if (
+        not cudnn_prefill.CUDNN_AVAILABLE
+        or torch.cuda.get_device_capability() not in ((10, 0), (10, 3))
+        or not _cudnn_supports_paged_auto_head_dim(128)
+    ):
+        pytest.skip("requires SM100/SM103 and the cuDNN paged-auto runtime")
+
+
+def test_captured_replan_across_kv_bucket():
+    """A captured cuDNN plan replans to FA2 and past a power-of-two KV bucket within its reserved pages."""
+    _skip_unless_blackwell_runtime()
+    torch.manual_seed(1787)
+    dtype, page, hq, hk, dim, nq = torch.bfloat16, 16, 32, 8, 128, 256
+    capacity = 32784 // page
+    kv = torch.randn(capacity, 2, hk, page, dim, device="cuda", dtype=dtype)
+    q = torch.randn(nq, hq, dim, device="cuda", dtype=dtype)
+    indices = torch.randperm(capacity, device="cuda", dtype=torch.int32)
+    wrapper = _graph_wrapper(1, capacity)
+    out = torch.empty_like(q)
+
+    def plan(nk, backend="cudnn"):
+        pages = (nk + page - 1) // page
+        args = (
+            torch.tensor([0, nq], dtype=torch.int32),
+            torch.tensor([0, pages], dtype=torch.int32),
+            indices[:pages],
+            torch.tensor([(nk - 1) % page + 1], dtype=torch.int32),
+            hq,
+            hk,
+            dim,
+            page,
+        )
+        kwargs = dict(
+            causal=True,
+            q_data_type=dtype,
+            seq_lens=torch.tensor([nk], dtype=torch.int32),
+        )
+        wrapper.plan(*args, **kwargs)
+        assert wrapper._backend == backend
+        ref = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            torch.empty(512 << 20, dtype=torch.uint8, device="cuda"),
+            "HND",
+            backend="fa2",
+        )
+        ref.plan(*args, **kwargs)
+        return ref.run(q, kv)
+
+    expected = plan(32768)
+    wrapper.run(q, kv, out=out)
+    torch.testing.assert_close(out, expected, atol=0.02, rtol=0.02)
+    capture = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(capture):
+        wrapper.run(q, kv, out=out)
+    expected = plan(32784)
+    out.fill_(torch.nan)
+    capture.replay()
+    torch.testing.assert_close(out, expected, atol=0.02, rtol=0.02)
+    # Below the work floor FA2 runs; the retained cuDNN capture must still see the
+    # updated lengths and mappings.
+    expected = plan(512, backend="fa2")
+    wrapper.run(q, kv, out=out)
+    torch.testing.assert_close(out, expected, atol=0.02, rtol=0.02)
+    out.fill_(torch.nan)
+    capture.replay()
+    torch.testing.assert_close(out, expected, atol=0.02, rtol=0.02)
+
+
+def test_owned_block_table_budget():
+    """Graph-mode auto keeps FA2 when its owned block table would be large."""
+    _skip_unless_blackwell_runtime()
+    from flashinfer.prefill import _CUDNN_OWNED_BLOCK_TABLE_BYTES
+
+    batch, page, nq, nk, hq, hk, dim = 64, 16, 256, 2048, 32, 8, 128
+    pages = nk // page
+    capacity = 2 * _CUDNN_OWNED_BLOCK_TABLE_BYTES // (4 * batch)
+    args = (
+        torch.arange(batch + 1, dtype=torch.int32) * nq,
+        torch.arange(batch + 1, dtype=torch.int32) * pages,
+        torch.arange(batch * pages, device="cuda", dtype=torch.int32),
+        torch.full((batch,), page, dtype=torch.int32),
+        hq,
+        hk,
+        dim,
+        page,
+    )
+    kwargs = dict(
+        causal=True,
+        q_data_type=torch.bfloat16,
+        seq_lens=torch.full((batch,), nk, dtype=torch.int32),
+    )
+    wrapper = _graph_wrapper(batch, capacity)
+    wrapper.plan(*args, **kwargs)
+    assert wrapper._backend == "fa2"
+    table = torch.arange(batch * pages, device="cuda", dtype=torch.int32).view(
+        batch, pages
+    )
+    wrapper = _graph_wrapper(batch, capacity)
+    wrapper.plan(*args, **kwargs, block_tables=table)
+    assert wrapper._backend == "cudnn"

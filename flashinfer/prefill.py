@@ -2626,6 +2626,10 @@ def _hopper_paged_auto_cudnn(
     )
 
 
+# Upper bound on the block table `auto` lets a captured cuDNN paged plan own.
+_CUDNN_OWNED_BLOCK_TABLE_BYTES = 256 << 20
+
+
 def _blackwell_paged_auto_cudnn(
     device,
     layout,
@@ -2687,11 +2691,12 @@ def _blackwell_paged_auto_cudnn(
         work = hq * sum(
             q * kv - q * (q - 1) // 2 for q, kv in zip(queries, lengths, strict=True)
         )
-        short, longest = max(queries) <= 128, max(lengths)
+        longest = max(lengths)
     else:
         # Never read device lengths back to the host; bound the work instead.
         work = hq * total_q * max_kv
-        short, longest = max_q <= 128, max_kv
+        longest = max_kv
+    short = max(queries) <= 128
     group = hq // hk
     if short and not (
         layout == "HND"
@@ -4162,6 +4167,16 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     not self.is_cuda_graph_enabled
                     or self._qo_indptr_buf.dtype == torch.int32
                 )
+                # A captured wrapper without caller block tables owns one row per
+                # request as wide as the padded reserved-index capacity.
+                and (
+                    not self.is_cuda_graph_enabled
+                    or block_tables is not None
+                    or batch_size
+                    * (1 << max(self._paged_kv_indices_buf.numel() - 1, 0).bit_length())
+                    * 4
+                    <= _CUDNN_OWNED_BLOCK_TABLE_BYTES
+                )
                 and cudnn_admission(
                     self.device,
                     self._kv_layout,
@@ -4780,11 +4795,12 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     index_capacity = self._paged_kv_indices_buf.numel()
                     max_pages = max(max_pages, index_capacity)
                     if self._cudnn_paged_bounds is not None:
-                        # Blackwell buckets can additionally require padding.
-                        admitted_pages = min(index_capacity, 32768 // page_size)
+                        # Blackwell buckets round the KV bound up to a power of
+                        # two; size for the largest bucket the reserved indices
+                        # can reach so a later replan never needs a wider table.
                         max_pages = max(
                             max_pages,
-                            1 << (admitted_pages - 1).bit_length(),
+                            1 << (index_capacity - 1).bit_length(),
                         )
                 old_table = self._cudnn_block_tables
                 if (
