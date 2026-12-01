@@ -1212,7 +1212,8 @@ class BatchInvariantAttention:
             D,
             page,
             window_left,
-            c,
+            # a per-tensor class forms its constant with k_scale at run(): its plan is identified by sm_scale itself
+            sm_scale if _per_tensor(kv_fmt) else c,
             bool(causal),
             kv_fmt,
             bool(v_sf_swizzled),
@@ -1367,8 +1368,13 @@ class BatchInvariantAttention:
                 f"sm_scale {sm_scale}",
                 "a positive finite sm_scale whose log2 scale is a normal binary32 number",
             ) from None
-        # The kernel consumes a binary32 log2 scale, not the caller's Python float.
-        if c != self._scale_log2:
+        # The kernel consumes a binary32 log2 scale, not the caller's Python float; a per-tensor class forms it with
+        # k_scale at run(), from the planned sm_scale itself.
+        if (
+            effective_scale != self._sm_scale
+            if _per_tensor(self._kv_fmt)
+            else c != self._scale_log2
+        ):
             raise unsupported(
                 CLASS,
                 f"sm_scale {effective_scale} at forward() after planning {self._sm_scale}",
@@ -1769,8 +1775,15 @@ class BatchInvariantAttention:
             sinks=sinks,
             **lowbit_kw,
         )
-        if self.graph and lowbit and not th and self._frozen_scales is None:
-            # the launch constants of the kernels a capture holds: frozen by the first launch that was issued
+        if (
+            self.graph
+            and lowbit
+            and not th
+            and self._frozen_scales is None
+            and q.shape[0]
+        ):
+            # the launch constants of the kernels a capture holds: frozen by the first launch that was issued (an empty
+            # query issues none)
             self._frozen_scales = (c, vs)
         if not return_lse:
             return out
