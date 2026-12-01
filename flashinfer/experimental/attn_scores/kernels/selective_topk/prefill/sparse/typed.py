@@ -103,6 +103,12 @@ def prepare_typed_stages(self, x, math_mode, logits_dtype):
     sms = torch.cuda.get_device_properties(device).multi_processor_count
     stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
     tensors = tuple(from_dlpack(t, assumed_align=16) for t in self.args)
+    pointers = x["packed_kv_addresses"]
+    fake_pointers = from_dlpack(pointers) if pointers is not None else None
+    request_kv = x["request_kv"]
+    fake_request_kv = (
+        None if request_kv is None else tuple(from_dlpack(t) for t in request_kv)
+    )
     self.compiled = {
         stage: cute.compile(
             SparseScore(
@@ -114,6 +120,8 @@ def prepare_typed_stages(self, x, math_mode, logits_dtype):
             ),
             *tensors,
             stream,
+            kv_base_pointers=fake_pointers,
+            request_kv=fake_request_kv,
             options="--enable-tvm-ffi",
         )
         for stage in (1, 2, 4)
@@ -123,7 +131,12 @@ def prepare_typed_stages(self, x, math_mode, logits_dtype):
         fn = self.compiled[stage]
 
         def launch(*args):
-            fn(*args, cuda.CUstream(torch.cuda.current_stream(device).cuda_stream))
+            fn(
+                *args,
+                cuda.CUstream(torch.cuda.current_stream(device).cuda_stream),
+                kv_base_pointers=pointers,
+                request_kv=request_kv,
+            )
 
         return launch
 

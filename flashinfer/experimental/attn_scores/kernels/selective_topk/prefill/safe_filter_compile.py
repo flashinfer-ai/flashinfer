@@ -51,6 +51,7 @@ def compile_filter(
     shared_kv_queries=False,
     shared_fp8_queries=False,
     publish_blocks=False,
+    local_blocks=False,
     row_readiness=False,
     bank_local_candidates=False,
     persistent_grid_multiplier=0,
@@ -348,7 +349,9 @@ def compile_filter(
             from .fp4_safe_filter import FP4PrefillMQALogitsKernel as GEMM
         attrs["weight_dtype"] = weight_dtype
     if publish_blocks:
-        attrs.update(publish_blocks=True, branchless_publish=False)
+        attrs.update(
+            publish_blocks=True, local_blocks=local_blocks, branchless_publish=False
+        )
     if bank_local_candidates and not glm_dual_kv:
         raise ValueError("bank-local publication requires dual KV groups")
     if bank_local_candidates:

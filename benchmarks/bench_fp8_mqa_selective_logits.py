@@ -1209,7 +1209,6 @@ def run_row(kv_len: int, args) -> dict:
         max_context_length=max_context,
         max_chunk_size=q.shape[0],
         max_batch_size=args.batch_size,
-        max_query_rows_per_request=args.q,
         device=q.device,
         num_keys=dense_keys.shape[0],
         qkv_dtype=encoding,

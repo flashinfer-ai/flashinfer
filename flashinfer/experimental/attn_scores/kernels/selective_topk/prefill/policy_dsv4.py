@@ -20,6 +20,7 @@ from .policy_glm_short import (
 from .policy_q4_128 import individual_sample_key as previous_key
 from .policy_qwen import runtime_samples as qwen_samples
 from .sample_policy import proposal_rank
+from .sample_count_policy import stratified_sample_key
 
 
 @cute.jit
@@ -98,10 +99,14 @@ def individual_sample_key(
         lower = starts[min(first, nq - 1)]
         for token in cutlass.range_constexpr(1, bq):
             lower = min(lower, starts[min(nq - 1, first + token)])
-        upper = ends[min(nq - 1, first + bq - 1)]
-        return dsv4_cached_sample_key(
-            pos, qb, lower, upper, k, coverage=4, sample_count=sample_count, fp4=fp4
+        last = min(nq - 1, first + bq - 1)
+        upper = ends[last]
+        samples = (
+            cutlass.Int32(sample_count)
+            if cutlass.const_expr(sample_count > 0)
+            else runtime_samples(upper - starts[last], k, dsv4=True, fp4=fp4)
         )
+        return stratified_sample_key(pos, qb, lower, upper, samples, sample_count)
     else:
         return previous_key(pos, qb, starts, ends, nq, bq, k)
 
@@ -122,35 +127,6 @@ def model_proposal_rank(
         return rank
     else:
         return previous_rank(width, samples, k, sigma, heads)
-
-
-from .policy_qwen import sample_hash_u32
-
-
-@cute.jit
-def dsv4_cached_sample_key(
-    pos,
-    qb,
-    lower,
-    upper,
-    k: cutlass.Constexpr = 512,
-    coverage: cutlass.Constexpr = 4,
-    sample_count: cutlass.Constexpr = 0,
-    fp4: cutlass.Constexpr = False,
-):
-    width = max(1, upper - lower)
-    samples = (
-        cutlass.Int32(sample_count)
-        if cutlass.const_expr(sample_count > 0)
-        else runtime_samples(upper, k, dsv4=True, fp4=fp4)
-    )
-    shift = 31 - cutlass.Int32(cute.arch.clz(cutlass.Uint32(samples)))
-    h = sample_hash_u32(pos, qb)
-    begin = cutlass.Int32((cutlass.Int64(pos) * cutlass.Int64(width)) >> shift)
-    finish = cutlass.Int32((cutlass.Int64(pos + 1) * cutlass.Int64(width)) >> shift)
-    span = max(1, finish - begin)
-    offset = begin + cutlass.Int32((cutlass.Uint64(h) * cutlass.Uint64(span)) >> 32)
-    return max(cutlass.Int32(0), min(upper - 1, lower + offset))
 
 
 from .policy_glm_short import model_sample_key as model_sample_key

@@ -847,6 +847,7 @@ class FP4PrefillMQALogitsKernel:
                         num_kv_tokens
                         if cutlass.const_expr(self.pro_common_domain)
                         else mCuSeqLenKEnd[q_last_token_clamped]
+                        - mCuSeqLenKStart[q_last_token_clamped]
                     ),
                     self.top_k,
                     heads=self.num_heads,
@@ -1371,15 +1372,15 @@ class FP4PrefillMQALogitsKernel:
                         )
                         sample_positions[
                             sample_q_stage * 1024 + kv_idx * 128 + owned_row
-                        ] = dsv4_cached_sample_key(
+                        ] = stratified_sample_key(
                             kv_idx * 128 + owned_row,
                             0
                             if cutlass.const_expr(self.pro_common_domain)
                             else q_block_idx,
                             sample_lower,
                             sample_upper,
-                            self.top_k,
-                            coverage=4,
+                            num_kv * 128,
+                            self.fixed_samples,
                         )
                     cute.arch.sync_warp()
                 for chunk in cutlass.range(8):
@@ -1387,17 +1388,17 @@ class FP4PrefillMQALogitsKernel:
                         chunk * 8 + lane // 4 + (warp_idx - self.tma_warp_base) * 64
                     )
                     if cutlass.const_expr(self.num_heads in (4, 32)):
-                        physical = model_sample_key(
+                        physical = stratified_sample_key(
                             kv_idx * 128 + local_row,
-                            q_block_idx,
+                            0
+                            if cutlass.const_expr(
+                                self.num_heads == 32 and self.top_k == 2048
+                            )
+                            else q_block_idx,
                             sample_lower,
                             sample_upper,
-                            self.top_k,
-                            heads=self.num_heads,
-                            coverage=4
-                            if self.qsa_weights == 2 or self.num_heads == 32
-                            else 8,
-                            common=(self.num_heads == 32 and self.top_k == 2048),
+                            num_kv * 128,
+                            self.fixed_samples,
                         )
                         position_index = kv_idx * 128 + local_row
                         if cutlass.const_expr(
@@ -1413,15 +1414,15 @@ class FP4PrefillMQALogitsKernel:
                                     sample_q_stage * 1024 + kv_idx * 128 + local_row
                                 ]
                             else:
-                                physical = dsv4_cached_sample_key(
+                                physical = stratified_sample_key(
                                     kv_idx * 128 + local_row,
                                     0
                                     if cutlass.const_expr(self.pro_common_domain)
                                     else q_block_idx,
                                     sample_lower,
                                     sample_upper,
-                                    self.top_k,
-                                    coverage=4,
+                                    num_kv * 128,
+                                    self.fixed_samples,
                                 )
                             if (not self.dsv4_bulk_positions) and lane % 4 == 0:
                                 sample_positions[
@@ -1481,6 +1482,7 @@ class FP4PrefillMQALogitsKernel:
                                         num_kv_tokens
                                         if cutlass.const_expr(self.pro_common_domain)
                                         else mCuSeqLenKEnd[q_last_next]
+                                        - mCuSeqLenKStart[q_last_next]
                                     ),
                                     self.top_k,
                                     heads=self.num_heads,
@@ -1537,28 +1539,6 @@ class FP4PrefillMQALogitsKernel:
                     q_block_idx = next_q_block_idx
                     kv_idx = next_kv_idx
                     num_kv = next_num_kv
-                    if cutlass.const_expr(self.mode == "sample"):
-                        num_kv = (
-                            cutlass.Int32(self.fixed_samples)
-                            if cutlass.const_expr(self.fixed_samples > 0)
-                            else block_samples(
-                                q_block_idx,
-                                mCuSeqLenKEnd,
-                                num_q_tokens,
-                                block_q_val,
-                                self.top_k,
-                                heads=self.num_heads,
-                                coverage=4
-                                if self.qsa_weights == 2 or self.num_heads == 32
-                                else 8,
-                                dsv4=self.dsv4,
-                                anchor_upper=(
-                                    num_kv_tokens
-                                    if cutlass.const_expr(self.pro_common_domain)
-                                    else 0
-                                ),
-                            )
-                        ) // 128
 
                     # Wait for Q pipeline when the Q block changes
                     if q_block_idx != q_block_idx_old:
@@ -1702,6 +1682,7 @@ class FP4PrefillMQALogitsKernel:
                                                 self.pro_common_domain
                                             )
                                             else mCuSeqLenKEnd[q_last_next]
+                                            - mCuSeqLenKStart[q_last_next]
                                         ),
                                         self.top_k,
                                         heads=self.num_heads,
@@ -1773,17 +1754,17 @@ class FP4PrefillMQALogitsKernel:
                     while kv_idx < num_kv:
                         sample_pos = kv_idx * 128 + m_coord
                         if cutlass.const_expr(self.num_heads in (4, 32)):
-                            kv_pos = model_sample_key(
+                            kv_pos = stratified_sample_key(
                                 sample_pos,
-                                q_block_idx,
+                                0
+                                if cutlass.const_expr(
+                                    self.num_heads == 32 and self.top_k == 2048
+                                )
+                                else q_block_idx,
                                 sample_lower,
                                 sample_upper,
-                                self.top_k,
-                                heads=self.num_heads,
-                                coverage=4
-                                if self.qsa_weights == 2 or self.num_heads == 32
-                                else 8,
-                                common=(self.num_heads == 32 and self.top_k == 2048),
+                                num_kv * 128,
+                                self.fixed_samples,
                             )
                         else:
                             kv_pos = cutlass.Int32(0)
@@ -1894,27 +1875,7 @@ class FP4PrefillMQALogitsKernel:
                         scalar = cute.make_tensor(
                             sample_scalar.iterator + query_slot * 2, cute.make_layout(2)
                         )
-                        samples = (
-                            cutlass.Int32(self.fixed_samples)
-                            if cutlass.const_expr(self.fixed_samples > 0)
-                            else block_samples(
-                                q_block_idx,
-                                mCuSeqLenKEnd,
-                                num_q_tokens,
-                                self.block_q,
-                                self.top_k,
-                                heads=self.num_heads,
-                                coverage=4
-                                if self.qsa_weights == 2 or self.num_heads == 32
-                                else 8,
-                                dsv4=self.dsv4,
-                                anchor_upper=(
-                                    num_kv_tokens
-                                    if cutlass.const_expr(self.pro_common_domain)
-                                    else 0
-                                ),
-                            )
-                        )
+                        samples = num_kv * 128
                         rank = short_margin_rank(
                             (
                                 max(1, num_kv_tokens)
@@ -2016,6 +1977,7 @@ class FP4PrefillMQALogitsKernel:
                                     num_kv_tokens
                                     if cutlass.const_expr(self.pro_common_domain)
                                     else mCuSeqLenKEnd[q_last_next]
+                                    - mCuSeqLenKStart[q_last_next]
                                 ),
                                 self.top_k,
                                 heads=self.num_heads,
@@ -2162,27 +2124,7 @@ class FP4PrefillMQALogitsKernel:
                         hist = cute.make_tensor(
                             sample_hist.iterator + slot * 256, cute.make_layout(256)
                         )
-                        samples = (
-                            cutlass.Int32(self.fixed_samples)
-                            if cutlass.const_expr(self.fixed_samples > 0)
-                            else block_samples(
-                                q_block_idx,
-                                mCuSeqLenKEnd,
-                                num_q_tokens,
-                                self.block_q,
-                                self.top_k,
-                                heads=self.num_heads,
-                                coverage=4
-                                if self.qsa_weights == 2 or self.num_heads == 32
-                                else 8,
-                                dsv4=self.dsv4,
-                                anchor_upper=(
-                                    num_kv_tokens
-                                    if cutlass.const_expr(self.pro_common_domain)
-                                    else 0
-                                ),
-                            )
-                        )
+                        samples = num_kv * 128
                         rank = short_margin_rank(
                             (
                                 max(1, num_kv_tokens)
@@ -2316,6 +2258,7 @@ class FP4PrefillMQALogitsKernel:
                                     num_kv_tokens
                                     if cutlass.const_expr(self.pro_common_domain)
                                     else mCuSeqLenKEnd[q_last_next]
+                                    - mCuSeqLenKStart[q_last_next]
                                 ),
                                 self.top_k,
                                 heads=self.num_heads,
@@ -2355,11 +2298,9 @@ from .proposal_warp_128 import propose_warp_128
 
 from .policy_dsv4 import (
     runtime_samples,
-    block_samples,
-    model_sample_key,
 )
 
-from .policy_dsv4 import dsv4_cached_sample_key
+from .sample_count_policy import stratified_sample_key
 
 from .sample_policy import proposal_rank as margin_proposal_rank
 

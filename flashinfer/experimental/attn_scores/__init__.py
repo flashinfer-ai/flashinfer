@@ -24,15 +24,14 @@ def _continuous_plan_factory(backend):
             from . import _capture_status  # noqa: F401
 
             from .selective_prefill import _CapacitySelectiveTopKPlan
-            from .batched_prefill import _BatchedSelectiveTopKPlan
+            from .batched_prefill import _PackedCandidatePlan, _PackedWindowPlan
 
             def make_plan(**options):
-                cls = (
-                    _BatchedSelectiveTopKPlan
-                    if options["max_batch_size"] != 1
-                    else _CapacitySelectiveTopKPlan
-                )
-                return cls(**options)
+                if options["max_batch_size"] > 1 and options.get("candidate_capacity"):
+                    return _PackedCandidatePlan(**options)
+                if options["max_batch_size"] > 1:
+                    return _PackedWindowPlan(**options)
+                return _CapacitySelectiveTopKPlan(**options)
 
             outcome.append(make_plan)
         except BaseException as error:

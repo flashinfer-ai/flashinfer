@@ -47,13 +47,14 @@ def individual_sample_key(
         lower = min(lower, starts[min(nq - 1, first + token)])
     upper = ends[min(nq - 1, first + bq - 1)]
     width = max(1, upper - lower)
-    samples = runtime_samples(upper, k)
+    request_width = upper - starts[min(nq - 1, first + bq - 1)]
+    samples = runtime_samples(request_width, k)
     shift = 31 - cutlass.Int32(cute.arch.clz(cutlass.Uint32(samples)))
     # One reproducible pseudorandom offset per stratum and query tile avoids
     # systematic midpoint aliasing. The seed is fixed, never fitted to inputs.
     sample_qb = qb
     if cutlass.const_expr(k == 2048):
-        if upper <= 8 * k:
+        if request_width <= 8 * k:
             sample_qb = cutlass.Int32(0)
     h = (
         cutlass.Uint32(pos)

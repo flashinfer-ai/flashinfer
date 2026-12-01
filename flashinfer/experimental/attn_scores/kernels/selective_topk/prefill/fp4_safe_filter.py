@@ -141,6 +141,7 @@ class FP4PrefillMQALogitsKernel:
         self,
         block_kv: int = 128,
         publish_blocks: bool = False,
+        local_blocks: bool = False,
         bank_local_candidates: bool = False,
         num_heads: int = 64,
         head_dim: int = 128,
@@ -200,6 +201,7 @@ class FP4PrefillMQALogitsKernel:
             and glm_dual_kv
         )
         self.publish_blocks = bool(publish_blocks)
+        self.local_blocks = local_blocks
         assert not publish_blocks or num_heads == 32
         self.pdl = bool(pdl)
         assert input_dtype in (cutlass.Float4E2M1FN, cutlass.Float8E4M3FN)
@@ -337,7 +339,7 @@ class FP4PrefillMQALogitsKernel:
             and not self.native_lowp
             and output_dtype == cutlass.Float32
         )
-        self.filter_unroll = 4
+        self.filter_unroll = 2 if local_blocks and self.paired_fp32_blocks else 4
 
         self.num_math_threads = self.num_groups * 256
         self.num_specialized_threads = 128
@@ -2874,21 +2876,16 @@ class FP4PrefillMQALogitsKernel:
                                     + (query_slot + 1) * queries_per_wg
                                     <= num_q_tokens
                                 )
-                                while (
-                                    (
-                                        kv_idx
-                                        + (self.filter_unroll - 1) * self.num_groups
-                                        < num_kv
-                                    )
-                                    & (
-                                        kv_idx
-                                        + (self.filter_unroll - 1) * self.num_groups
-                                        + math_group
-                                        < full_upper // 128
-                                    )
-                                    & ((kv_idx + math_group) * 128 >= full_lower)
-                                    & full_rows
+                                full_stop = (
+                                    min(num_kv, full_upper // 128 - math_group)
+                                    - (self.filter_unroll - 1) * self.num_groups
+                                )
+                                if (
+                                    not full_rows
+                                    or (kv_idx + math_group) * 128 < full_lower
                                 ):
+                                    full_stop = cutlass.Int32(0)
+                                while kv_idx < full_stop:
                                     for _kv_unroll in cutlass.range_constexpr(
                                         self.filter_unroll
                                     ):
@@ -3326,10 +3323,18 @@ class FP4PrefillMQALogitsKernel:
                                                 if cutlass.const_expr(
                                                     self.publish_blocks
                                                 ):
+                                                    block_key = kv_pos
+                                                    if cutlass.const_expr(
+                                                        self.local_blocks
+                                                    ):
+                                                        # Intersecting rows share one disjoint request segment.
+                                                        block_key -= start_cache[
+                                                            pair_q * 2
+                                                        ]
                                                     write_block_pair_interior(
                                                         mLogits,
                                                         pair_row,
-                                                        kv_pos,
+                                                        block_key,
                                                         scores[pair_q * 2],
                                                         scores[pair_q * 2 + 1],
                                                         already_rounded=self.native_lowp
@@ -3940,19 +3945,38 @@ class FP4PrefillMQALogitsKernel:
                                                 + pair_q * 2
                                             )
                                             if cutlass.const_expr(self.publish_blocks):
-                                                write_block_pair(
-                                                    mLogits,
-                                                    pair_row,
-                                                    kv_pos,
-                                                    end_cache[pair_q * 2],
-                                                    end_cache[pair_q * 2 + 1],
-                                                    scores[pair_q * 2],
-                                                    scores[pair_q * 2 + 1],
-                                                    already_rounded=self.native_lowp
-                                                    and self.native_dtype
-                                                    == self.output_dtype,
-                                                    paired_fp32=self.paired_fp32_blocks,
-                                                )
+                                                if cutlass.const_expr(
+                                                    self.local_blocks
+                                                ):
+                                                    write_local_block_pair(
+                                                        mLogits,
+                                                        pair_row,
+                                                        kv_pos,
+                                                        start_cache[pair_q * 2],
+                                                        start_cache[pair_q * 2 + 1],
+                                                        end_cache[pair_q * 2],
+                                                        end_cache[pair_q * 2 + 1],
+                                                        scores[pair_q * 2],
+                                                        scores[pair_q * 2 + 1],
+                                                        self.native_lowp
+                                                        and self.native_dtype
+                                                        == self.output_dtype,
+                                                        self.paired_fp32_blocks,
+                                                    )
+                                                else:
+                                                    write_block_pair(
+                                                        mLogits,
+                                                        pair_row,
+                                                        kv_pos,
+                                                        end_cache[pair_q * 2],
+                                                        end_cache[pair_q * 2 + 1],
+                                                        scores[pair_q * 2],
+                                                        scores[pair_q * 2 + 1],
+                                                        already_rounded=self.native_lowp
+                                                        and self.native_dtype
+                                                        == self.output_dtype,
+                                                        paired_fp32=self.paired_fp32_blocks,
+                                                    )
                                             bank_span = (candidates.shape[1] - 8) // (
                                                 4 * self.num_groups
                                             )
@@ -4526,18 +4550,36 @@ class FP4PrefillMQALogitsKernel:
                                         + pair_q * 2
                                     )
                                     if cutlass.const_expr(self.publish_blocks):
-                                        write_block_pair(
-                                            mLogits,
-                                            pair_row,
-                                            kv_pos,
-                                            end_cache[pair_q * 2],
-                                            end_cache[pair_q * 2 + 1],
-                                            scores[pair_q * 2],
-                                            scores[pair_q * 2 + 1],
-                                            already_rounded=self.native_lowp
-                                            and self.native_dtype == self.output_dtype,
-                                            paired_fp32=self.paired_fp32_blocks,
-                                        )
+                                        if cutlass.const_expr(self.local_blocks):
+                                            write_local_block_pair(
+                                                mLogits,
+                                                pair_row,
+                                                kv_pos,
+                                                start_cache[pair_q * 2],
+                                                start_cache[pair_q * 2 + 1],
+                                                end_cache[pair_q * 2],
+                                                end_cache[pair_q * 2 + 1],
+                                                scores[pair_q * 2],
+                                                scores[pair_q * 2 + 1],
+                                                self.native_lowp
+                                                and self.native_dtype
+                                                == self.output_dtype,
+                                                self.paired_fp32_blocks,
+                                            )
+                                        else:
+                                            write_block_pair(
+                                                mLogits,
+                                                pair_row,
+                                                kv_pos,
+                                                end_cache[pair_q * 2],
+                                                end_cache[pair_q * 2 + 1],
+                                                scores[pair_q * 2],
+                                                scores[pair_q * 2 + 1],
+                                                already_rounded=self.native_lowp
+                                                and self.native_dtype
+                                                == self.output_dtype,
+                                                paired_fp32=self.paired_fp32_blocks,
+                                            )
                                     bank_span = (candidates.shape[1] - 8) // (
                                         4 * self.num_groups
                                     )
@@ -5062,18 +5104,36 @@ class FP4PrefillMQALogitsKernel:
                                         + pair_q * 2
                                     )
                                     if cutlass.const_expr(self.publish_blocks):
-                                        write_block_pair(
-                                            mLogits,
-                                            pair_row,
-                                            kv_pos,
-                                            end_cache[pair_q * 2],
-                                            end_cache[pair_q * 2 + 1],
-                                            scores[pair_q * 2],
-                                            scores[pair_q * 2 + 1],
-                                            already_rounded=self.native_lowp
-                                            and self.native_dtype == self.output_dtype,
-                                            paired_fp32=self.paired_fp32_blocks,
-                                        )
+                                        if cutlass.const_expr(self.local_blocks):
+                                            write_local_block_pair(
+                                                mLogits,
+                                                pair_row,
+                                                kv_pos,
+                                                start_cache[pair_q * 2],
+                                                start_cache[pair_q * 2 + 1],
+                                                end_cache[pair_q * 2],
+                                                end_cache[pair_q * 2 + 1],
+                                                scores[pair_q * 2],
+                                                scores[pair_q * 2 + 1],
+                                                self.native_lowp
+                                                and self.native_dtype
+                                                == self.output_dtype,
+                                                self.paired_fp32_blocks,
+                                            )
+                                        else:
+                                            write_block_pair(
+                                                mLogits,
+                                                pair_row,
+                                                kv_pos,
+                                                end_cache[pair_q * 2],
+                                                end_cache[pair_q * 2 + 1],
+                                                scores[pair_q * 2],
+                                                scores[pair_q * 2 + 1],
+                                                already_rounded=self.native_lowp
+                                                and self.native_dtype
+                                                == self.output_dtype,
+                                                paired_fp32=self.paired_fp32_blocks,
+                                            )
                                     bank_span = (candidates.shape[1] - 8) // (
                                         4 * self.num_groups
                                     )
@@ -5468,7 +5528,11 @@ from .native_heads import head_zero, head_sum, native_head_fma4
 
 from .native_heads import native_weight_pair
 
-from .candidate_blocks import write_block_pair, write_block_pair_interior
+from .candidate_blocks import (
+    write_block_pair,
+    write_block_pair_interior,
+    write_local_block_pair,
+)
 
 from .native_lowp_math import native_bf16_pair_sum_fp32
 

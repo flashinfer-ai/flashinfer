@@ -86,7 +86,6 @@ class FP8PrefillMQALogitsKernel:
         persistent_sample: bool = True,
         sample_sigma: int = 4,
         sample_rank_sigma: float = 0.0,
-        sample_count_override: int = 0,
         num_kv_stages: int = 0,
         sample_shared: bool = False,
         glm_short_quantile: bool = False,
@@ -129,7 +128,6 @@ class FP8PrefillMQALogitsKernel:
         self.splits, self.packed = splits, packed
         self.sample_sigma = sample_sigma
         self.sample_rank_sigma = sample_rank_sigma
-        self.sample_count_override = sample_count_override
         self.dsv4_positions = dsv4_positions
         self.dsv4_bulk_positions = dsv4_bulk_positions
         self.glm_bulk_positions = (
@@ -636,6 +634,7 @@ class FP8PrefillMQALogitsKernel:
                         num_kv_tokens
                         if cutlass.const_expr(self.pro_common_domain)
                         else mCuSeqLenKEnd[q_last_token_clamped]
+                        - mCuSeqLenKStart[q_last_token_clamped]
                     ),
                     self.top_k,
                     heads=self.num_heads,
@@ -1087,23 +1086,20 @@ class FP8PrefillMQALogitsKernel:
                                             sample_q_stage * self.sample_position_stride
                                             + kv_idx * 128
                                             + owned_row
-                                        ] = shape_sample_key(
-                                            self.sample_count_override,
+                                        ] = stratified_sample_key(
                                             kv_idx * 128 + owned_row,
                                             q_block_idx,
                                             sample_lower,
                                             sample_upper,
-                                            self.top_k,
-                                            heads=self.num_heads,
-                                            coverage=4,
-                                            common=False,
+                                            num_kv * 128,
+                                            self.fixed_samples,
                                         )
                                     else:
                                         sample_positions[
                                             sample_q_stage * self.sample_position_stride
                                             + kv_idx * 128
                                             + owned_row
-                                        ] = dsv4_cached_sample_key(
+                                        ] = stratified_sample_key(
                                             kv_idx * 128 + owned_row,
                                             0
                                             if cutlass.const_expr(
@@ -1112,15 +1108,8 @@ class FP8PrefillMQALogitsKernel:
                                             else q_block_idx,
                                             sample_lower,
                                             sample_upper,
-                                            self.top_k,
-                                            coverage=4,
-                                            sample_count=(
-                                                256
-                                                if self.dsv4
-                                                and self.top_k == 512
-                                                and self.fixed_samples == 256
-                                                else 0
-                                            ),
+                                            num_kv * 128,
+                                            self.fixed_samples,
                                         )
                                 cute.arch.sync_warp()
                             for row_group in cutlass.range(16):
@@ -1135,20 +1124,21 @@ class FP8PrefillMQALogitsKernel:
                                             + local_row
                                         ]
                                     else:
-                                        physical = shape_sample_key(
-                                            self.sample_count_override,
+                                        physical = stratified_sample_key(
                                             kv_idx * 128 + local_row,
-                                            q_block_idx,
-                                            sample_lower,
-                                            sample_upper,
-                                            self.top_k,
-                                            heads=self.num_heads,
-                                            coverage=4 if self.num_heads == 32 else 8,
-                                            common=(
+                                            0
+                                            if cutlass.const_expr(
                                                 self.num_heads == 32
                                                 and self.top_k == 2048
-                                                and self.output_dtype == cutlass.Float16
-                                            ),
+                                                and (
+                                                    self.output_dtype == cutlass.Float16
+                                                )
+                                            )
+                                            else q_block_idx,
+                                            sample_lower,
+                                            sample_upper,
+                                            num_kv * 128,
+                                            self.fixed_samples,
                                         )
                                     if (
                                         (not self.dsv4_bulk_positions)
@@ -1173,7 +1163,7 @@ class FP8PrefillMQALogitsKernel:
                                                 + local_row
                                             ]
                                         else:
-                                            physical = dsv4_cached_sample_key(
+                                            physical = stratified_sample_key(
                                                 kv_idx * 128 + local_row,
                                                 0
                                                 if cutlass.const_expr(
@@ -1182,15 +1172,8 @@ class FP8PrefillMQALogitsKernel:
                                                 else q_block_idx,
                                                 sample_lower,
                                                 sample_upper,
-                                                self.top_k,
-                                                coverage=4,
-                                                sample_count=(
-                                                    256
-                                                    if self.dsv4
-                                                    and self.top_k == 512
-                                                    and self.fixed_samples == 256
-                                                    else 0
-                                                ),
+                                                num_kv * 128,
+                                                self.fixed_samples,
                                             )
                                         if (
                                             (not self.dsv4_bulk_positions)
@@ -1287,16 +1270,13 @@ class FP8PrefillMQALogitsKernel:
                                                 * self.sample_position_stride
                                                 + kv_idx * 128
                                                 + owned_row
-                                            ] = shape_sample_key(
-                                                self.sample_count_override,
+                                            ] = stratified_sample_key(
                                                 kv_idx * 128 + owned_row,
                                                 q_block_idx,
                                                 sample_lower,
                                                 sample_upper,
-                                                self.top_k,
-                                                heads=self.num_heads,
-                                                coverage=4,
-                                                common=False,
+                                                num_kv * 128,
+                                                self.fixed_samples,
                                             )
                                         else:
                                             sample_positions[
@@ -1304,7 +1284,7 @@ class FP8PrefillMQALogitsKernel:
                                                 * self.sample_position_stride
                                                 + kv_idx * 128
                                                 + owned_row
-                                            ] = dsv4_cached_sample_key(
+                                            ] = stratified_sample_key(
                                                 kv_idx * 128 + owned_row,
                                                 0
                                                 if cutlass.const_expr(
@@ -1313,15 +1293,8 @@ class FP8PrefillMQALogitsKernel:
                                                 else q_block_idx,
                                                 sample_lower,
                                                 sample_upper,
-                                                self.top_k,
-                                                coverage=4,
-                                                sample_count=(
-                                                    256
-                                                    if self.dsv4
-                                                    and self.top_k == 512
-                                                    and self.fixed_samples == 256
-                                                    else 0
-                                                ),
+                                                num_kv * 128,
+                                                self.fixed_samples,
                                             )
                                     cute.arch.sync_warp()
                                 for row_group in cutlass.range(16):
@@ -1337,23 +1310,22 @@ class FP8PrefillMQALogitsKernel:
                                                 + local_row
                                             ]
                                         else:
-                                            physical = shape_sample_key(
-                                                self.sample_count_override,
+                                            physical = stratified_sample_key(
                                                 kv_idx * 128 + local_row,
-                                                q_block_idx,
-                                                sample_lower,
-                                                sample_upper,
-                                                self.top_k,
-                                                heads=self.num_heads,
-                                                coverage=4
-                                                if self.num_heads == 32
-                                                else 8,
-                                                common=(
+                                                0
+                                                if cutlass.const_expr(
                                                     self.num_heads == 32
                                                     and self.top_k == 2048
-                                                    and self.output_dtype
-                                                    == cutlass.Float16
-                                                ),
+                                                    and (
+                                                        self.output_dtype
+                                                        == cutlass.Float16
+                                                    )
+                                                )
+                                                else q_block_idx,
+                                                sample_lower,
+                                                sample_upper,
+                                                num_kv * 128,
+                                                self.fixed_samples,
                                             )
                                         if (
                                             (not self.dsv4_bulk_positions)
@@ -1379,7 +1351,7 @@ class FP8PrefillMQALogitsKernel:
                                                     + local_row
                                                 ]
                                             else:
-                                                physical = dsv4_cached_sample_key(
+                                                physical = stratified_sample_key(
                                                     kv_idx * 128 + local_row,
                                                     0
                                                     if cutlass.const_expr(
@@ -1388,15 +1360,8 @@ class FP8PrefillMQALogitsKernel:
                                                     else q_block_idx,
                                                     sample_lower,
                                                     sample_upper,
-                                                    self.top_k,
-                                                    coverage=4,
-                                                    sample_count=(
-                                                        256
-                                                        if self.dsv4
-                                                        and self.top_k == 512
-                                                        and self.fixed_samples == 256
-                                                        else 0
-                                                    ),
+                                                    num_kv * 128,
+                                                    self.fixed_samples,
                                                 )
                                             if (
                                                 (not self.dsv4_bulk_positions)
@@ -1523,21 +1488,18 @@ class FP8PrefillMQALogitsKernel:
                                 )
                                 if cutlass.const_expr(self.glm_bulk_positions):
                                     sample_positions[kv_idx * 128 + owned_row] = (
-                                        shape_sample_key(
-                                            self.sample_count_override,
+                                        stratified_sample_key(
                                             kv_idx * 128 + owned_row,
                                             q_block_idx,
                                             sample_lower,
                                             sample_upper,
-                                            self.top_k,
-                                            heads=self.num_heads,
-                                            coverage=4,
-                                            common=False,
+                                            num_kv * 128,
+                                            self.fixed_samples,
                                         )
                                     )
                                 else:
                                     sample_positions[kv_idx * 128 + owned_row] = (
-                                        dsv4_cached_sample_key(
+                                        stratified_sample_key(
                                             kv_idx * 128 + owned_row,
                                             0
                                             if cutlass.const_expr(
@@ -1546,15 +1508,8 @@ class FP8PrefillMQALogitsKernel:
                                             else q_block_idx,
                                             sample_lower,
                                             sample_upper,
-                                            self.top_k,
-                                            coverage=4,
-                                            sample_count=(
-                                                256
-                                                if self.dsv4
-                                                and self.top_k == 512
-                                                and self.fixed_samples == 256
-                                                else 0
-                                            ),
+                                            num_kv * 128,
+                                            self.fixed_samples,
                                         )
                                     )
                             cute.arch.sync_warp()
@@ -1566,20 +1521,19 @@ class FP8PrefillMQALogitsKernel:
                                         kv_idx * 128 + local_row
                                     ]
                                 else:
-                                    physical = shape_sample_key(
-                                        self.sample_count_override,
+                                    physical = stratified_sample_key(
                                         kv_idx * 128 + local_row,
-                                        q_block_idx,
-                                        sample_lower,
-                                        sample_upper,
-                                        self.top_k,
-                                        heads=self.num_heads,
-                                        coverage=4 if self.num_heads == 32 else 8,
-                                        common=(
+                                        0
+                                        if cutlass.const_expr(
                                             self.num_heads == 32
                                             and self.top_k == 2048
-                                            and self.output_dtype == cutlass.Float16
-                                        ),
+                                            and (self.output_dtype == cutlass.Float16)
+                                        )
+                                        else q_block_idx,
+                                        sample_lower,
+                                        sample_upper,
+                                        num_kv * 128,
+                                        self.fixed_samples,
                                     )
                                 if (
                                     (not self.dsv4_bulk_positions)
@@ -1599,7 +1553,7 @@ class FP8PrefillMQALogitsKernel:
                                             kv_idx * 128 + local_row
                                         ]
                                     else:
-                                        physical = dsv4_cached_sample_key(
+                                        physical = stratified_sample_key(
                                             kv_idx * 128 + local_row,
                                             0
                                             if cutlass.const_expr(
@@ -1608,15 +1562,8 @@ class FP8PrefillMQALogitsKernel:
                                             else q_block_idx,
                                             sample_lower,
                                             sample_upper,
-                                            self.top_k,
-                                            coverage=4,
-                                            sample_count=(
-                                                256
-                                                if self.dsv4
-                                                and self.top_k == 512
-                                                and self.fixed_samples == 256
-                                                else 0
-                                            ),
+                                            num_kv * 128,
+                                            self.fixed_samples,
                                         )
                                     if (
                                         (not self.dsv4_bulk_positions)
@@ -1687,21 +1634,18 @@ class FP8PrefillMQALogitsKernel:
                                     )
                                     if cutlass.const_expr(self.glm_bulk_positions):
                                         sample_positions[kv_idx * 128 + owned_row] = (
-                                            shape_sample_key(
-                                                self.sample_count_override,
+                                            stratified_sample_key(
                                                 kv_idx * 128 + owned_row,
                                                 q_block_idx,
                                                 sample_lower,
                                                 sample_upper,
-                                                self.top_k,
-                                                heads=self.num_heads,
-                                                coverage=4,
-                                                common=False,
+                                                num_kv * 128,
+                                                self.fixed_samples,
                                             )
                                         )
                                     else:
                                         sample_positions[kv_idx * 128 + owned_row] = (
-                                            dsv4_cached_sample_key(
+                                            stratified_sample_key(
                                                 kv_idx * 128 + owned_row,
                                                 0
                                                 if cutlass.const_expr(
@@ -1710,15 +1654,8 @@ class FP8PrefillMQALogitsKernel:
                                                 else q_block_idx,
                                                 sample_lower,
                                                 sample_upper,
-                                                self.top_k,
-                                                coverage=4,
-                                                sample_count=(
-                                                    256
-                                                    if self.dsv4
-                                                    and self.top_k == 512
-                                                    and self.fixed_samples == 256
-                                                    else 0
-                                                ),
+                                                num_kv * 128,
+                                                self.fixed_samples,
                                             )
                                         )
                                 cute.arch.sync_warp()
@@ -1732,20 +1669,21 @@ class FP8PrefillMQALogitsKernel:
                                             kv_idx * 128 + local_row
                                         ]
                                     else:
-                                        physical = shape_sample_key(
-                                            self.sample_count_override,
+                                        physical = stratified_sample_key(
                                             kv_idx * 128 + local_row,
-                                            q_block_idx,
-                                            sample_lower,
-                                            sample_upper,
-                                            self.top_k,
-                                            heads=self.num_heads,
-                                            coverage=4 if self.num_heads == 32 else 8,
-                                            common=(
+                                            0
+                                            if cutlass.const_expr(
                                                 self.num_heads == 32
                                                 and self.top_k == 2048
-                                                and self.output_dtype == cutlass.Float16
-                                            ),
+                                                and (
+                                                    self.output_dtype == cutlass.Float16
+                                                )
+                                            )
+                                            else q_block_idx,
+                                            sample_lower,
+                                            sample_upper,
+                                            num_kv * 128,
+                                            self.fixed_samples,
                                         )
                                     if (
                                         (not self.dsv4_bulk_positions)
@@ -1765,7 +1703,7 @@ class FP8PrefillMQALogitsKernel:
                                                 kv_idx * 128 + local_row
                                             ]
                                         else:
-                                            physical = dsv4_cached_sample_key(
+                                            physical = stratified_sample_key(
                                                 kv_idx * 128 + local_row,
                                                 0
                                                 if cutlass.const_expr(
@@ -1774,15 +1712,8 @@ class FP8PrefillMQALogitsKernel:
                                                 else q_block_idx,
                                                 sample_lower,
                                                 sample_upper,
-                                                self.top_k,
-                                                coverage=4,
-                                                sample_count=(
-                                                    256
-                                                    if self.dsv4
-                                                    and self.top_k == 512
-                                                    and self.fixed_samples == 256
-                                                    else 0
-                                                ),
+                                                num_kv * 128,
+                                                self.fixed_samples,
                                             )
                                         if (
                                             (not self.dsv4_bulk_positions)
@@ -1856,26 +1787,6 @@ class FP8PrefillMQALogitsKernel:
                     q_block_idx = next_q_block_idx
                     kv_idx = next_kv_idx
                     num_kv = next_num_kv
-                    if cutlass.const_expr(self.mode == "sample"):
-                        num_kv = (
-                            cutlass.Int32(self.fixed_samples)
-                            if cutlass.const_expr(self.fixed_samples > 0)
-                            else block_samples(
-                                q_block_idx,
-                                mCuSeqLenKEnd,
-                                num_q_tokens,
-                                block_q_val,
-                                self.top_k,
-                                heads=self.num_heads,
-                                coverage=4 if self.num_heads == 32 else 8,
-                                dsv4=self.dsv4,
-                                anchor_upper=(
-                                    num_kv_tokens
-                                    if cutlass.const_expr(self.pro_common_domain)
-                                    else 0
-                                ),
-                            )
-                        ) // 128
 
                     if q_block_idx != q_block_idx_old:
                         if q_block_idx_old < num_q_blocks:
@@ -1927,6 +1838,7 @@ class FP8PrefillMQALogitsKernel:
                                                 self.pro_common_domain
                                             )
                                             else mCuSeqLenKEnd[q_last_next]
+                                            - mCuSeqLenKStart[q_last_next]
                                         ),
                                         self.top_k,
                                         heads=self.num_heads,
@@ -1997,20 +1909,19 @@ class FP8PrefillMQALogitsKernel:
                     while kv_idx < num_kv:
                         sample_pos = kv_idx * 128 + m_coord
                         if cutlass.const_expr(self.num_heads in (4, 32)):
-                            kv_pos = shape_sample_key(
-                                self.sample_count_override,
+                            kv_pos = stratified_sample_key(
                                 sample_pos,
-                                q_block_idx,
-                                sample_lower,
-                                sample_upper,
-                                self.top_k,
-                                heads=self.num_heads,
-                                coverage=4 if self.num_heads == 32 else 8,
-                                common=(
+                                0
+                                if cutlass.const_expr(
                                     self.num_heads == 32
                                     and self.top_k == 2048
-                                    and self.output_dtype == cutlass.Float16
-                                ),
+                                    and (self.output_dtype == cutlass.Float16)
+                                )
+                                else q_block_idx,
+                                sample_lower,
+                                sample_upper,
+                                num_kv * 128,
+                                self.fixed_samples,
                             )
                         else:
                             kv_pos = cutlass.Int32(0)
@@ -2190,25 +2101,7 @@ class FP8PrefillMQALogitsKernel:
                         scalar = cute.make_tensor(
                             sample_scalar.iterator + query_slot * 2, cute.make_layout(2)
                         )
-                        samples = (
-                            cutlass.Int32(self.fixed_samples)
-                            if cutlass.const_expr(self.fixed_samples > 0)
-                            else block_samples(
-                                q_block_idx,
-                                mCuSeqLenKEnd,
-                                num_q_tokens,
-                                self.block_q,
-                                self.top_k,
-                                heads=self.num_heads,
-                                coverage=4 if self.num_heads == 32 else 8,
-                                dsv4=self.dsv4,
-                                anchor_upper=(
-                                    num_kv_tokens
-                                    if cutlass.const_expr(self.pro_common_domain)
-                                    else 0
-                                ),
-                            )
-                        )
+                        samples = num_kv * 128
                         rank = model_proposal_rank(
                             (
                                 max(1, num_kv_tokens)
@@ -2292,6 +2185,7 @@ class FP8PrefillMQALogitsKernel:
                                     num_kv_tokens
                                     if cutlass.const_expr(self.pro_common_domain)
                                     else mCuSeqLenKEnd[q_last_next]
+                                    - mCuSeqLenKStart[q_last_next]
                                 ),
                                 self.top_k,
                                 heads=self.num_heads,
@@ -2505,25 +2399,7 @@ class FP8PrefillMQALogitsKernel:
                         hist = cute.make_tensor(
                             sample_hist.iterator + slot * 256, cute.make_layout(256)
                         )
-                        samples = (
-                            cutlass.Int32(self.fixed_samples)
-                            if cutlass.const_expr(self.fixed_samples > 0)
-                            else block_samples(
-                                q_block_idx,
-                                mCuSeqLenKEnd,
-                                num_q_tokens,
-                                self.block_q,
-                                self.top_k,
-                                heads=self.num_heads,
-                                coverage=4 if self.num_heads == 32 else 8,
-                                dsv4=self.dsv4,
-                                anchor_upper=(
-                                    num_kv_tokens
-                                    if cutlass.const_expr(self.pro_common_domain)
-                                    else 0
-                                ),
-                            )
-                        )
+                        samples = num_kv * 128
                         rank = model_proposal_rank(
                             (
                                 max(1, num_kv_tokens)
@@ -2641,15 +2517,13 @@ from .weighted_heads import weighted_heads_partial
 
 from .policy_dsv4 import (
     runtime_samples,
-    block_samples,
     model_proposal_rank,
 )
 
-from .policy_dsv4 import dsv4_cached_sample_key
+from .sample_count_policy import stratified_sample_key
 
 from .sample_rank_margin import shape_margin_rank
 
-from .sample_count_policy import shape_sample_key
 
 from .native_lowp_math import (
     native_fma,
@@ -2667,8 +2541,6 @@ from .native_heads import native_weight_pair
 
 # Scale the H32 FP8 K2048 sample count with the visible key span.
 from .policy_dsv4 import runtime_samples as _base_runtime_samples
-from .sample_count_policy import shape_sample_key as _base_shape_key
-from .policy_qwen import sample_hash_u32 as _sample_hash
 
 
 @cute.jit
@@ -2686,53 +2558,3 @@ def runtime_samples(
         if length > 256 * k:
             samples = cutlass.Int32(4096)
     return samples
-
-
-@cute.jit
-def block_samples(
-    qb,
-    ends,
-    nq,
-    bq: cutlass.Constexpr,
-    k: cutlass.Constexpr = 2048,
-    heads: cutlass.Constexpr = 64,
-    coverage: cutlass.Constexpr = 8,
-    dsv4: cutlass.Constexpr = False,
-    anchor_upper=0,
-):
-    length = ends[min(nq - 1, qb * bq + bq - 1)]
-    if cutlass.const_expr(dsv4 and k == 1024):
-        if anchor_upper > 0:
-            length = anchor_upper
-    return runtime_samples(length, k, heads, coverage, dsv4)
-
-
-@cute.jit
-def shape_sample_key(
-    sample_count: cutlass.Constexpr,
-    pos,
-    qb,
-    lower,
-    upper,
-    k: cutlass.Constexpr = 512,
-    heads: cutlass.Constexpr = 64,
-    coverage: cutlass.Constexpr = 8,
-    common: cutlass.Constexpr = False,
-):
-    if cutlass.const_expr(sample_count == 0 and heads == 32 and k == 2048):
-        width = max(1, upper - lower)
-        samples = runtime_samples(upper, k, heads, coverage)
-        shift = 31 - cutlass.Int32(cute.arch.clz(cutlass.Uint32(samples)))
-        h = _sample_hash(
-            pos, cutlass.Int32(0) if cutlass.const_expr(common and k == 2048) else qb
-        )
-        begin = cutlass.Int32((cutlass.Int64(pos) * cutlass.Int64(width)) >> shift)
-        finish = cutlass.Int32((cutlass.Int64(pos + 1) * cutlass.Int64(width)) >> shift)
-        offset = begin + cutlass.Int32(
-            (cutlass.Uint64(h) * cutlass.Uint64(max(1, finish - begin))) >> 32
-        )
-        return max(cutlass.Int32(0), min(upper - 1, lower + offset))
-    else:
-        return _base_shape_key(
-            sample_count, pos, qb, lower, upper, k, heads, coverage, common
-        )

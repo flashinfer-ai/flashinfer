@@ -138,40 +138,39 @@ Pools on the same wrapper share workspace. Serialize their calls. A captured
 `num_query_rows`. The live prefix can change within that extent. Keys tied at the
 TopK boundary may yield different indices with the same selected score multiset.
 
-Batched plans bind K and its scales directly for the first request. Later requests
-gather their live K rows using the device prefixes. Depending on the shape and
-precision, the plan uses one to eight streams, each with its own reusable scoring
-workspace. Native BF16 candidate consumers can read a request directly from the
-packed K pool when both boundaries align to eight keys. Other requests gather
-into their stream’s workspace. The calling stream waits for all outputs.
-Set `max_query_rows_per_request` to bound the Q rows per workspace. Its default
-is the total `max_chunk_size`. Exceeding the per-request bound sets error bit 4.
+Batched plans run K1–K4 on the caller's stream. CTAs take tiles from the
+packed query grid. Each row has its own visible KV interval and candidate
+storage. The public output uses request-local token indices. Candidate-block
+publishers align each request's keys to eight rows. Consumers read the caller's
+K pool directly when all request starts are eight-row aligned and stage an
+aligned pool otherwise.
+A packed publisher supports up to 65,528 query rows per request. Exceeding
+this bound sets error bit 4.
 
 ### Packed prefill limits
 
+- Each request owns a contiguous, non-overlapping segment of the K pool.
+  Shared physical prefix pages must be packed into separate segments.
 - Pass original-token KV prefixes. At ratio 4, requests of lengths 2387 and 67
   occupy 596 and 16 physical rows. Pack their keys and scales back to back
-  with offsets `[0, 596, 612]`. `physical_kv_indptr` exposes these device
-  offsets after planning and updates on replay. Read `[:B + 1]` for the current
-  step. The remaining entries up to `max_batch_size + 1` repeat the final offset.
+  with offsets `[0, 596, 612]`. For query `i` within a request, the dense MQA
+  window starts at the request’s physical offset and ends at that offset plus
+  `floor((KV - Q + i + 1) / ratio)`. Output indices are relative to the start.
 - Performance measurements cover batch sizes through 16. Correctness tests
   also cover 17. Capacity, int32 prefixes and
   available device memory constrain larger batches. Empty requests are legal.
-  Size each worker for the longest request that can occur in a step. Omitting
-  this bound permits a single request to own the whole chunk.
-- The plan owns shared packed inputs, outputs and metadata. Add one local
-  scoring workspace per worker, including Q, staged K and scales, candidate
-  and recovery storage. Its size depends on per-request Q and physical K
-  capacities. `max_workers` (1–8, default 8) limits concurrent workspaces;
-  use 1 to serialize requests. Read `num_workers` for the actual count.
-  A captured graph launches the prepared request slots on every replay.
-  Group requests by batch size and capture a smaller plan for each bucket
-  if most steps use only a few slots.
-- Long-context ordinary and publisher benchmarks set `math_mode="relu_strict"`,
-  FP32 weights and logits, and `max_query_rows_per_request` to the actual Q
-  rows per request. Candidate consumer benchmarks use native BF16. With both
-  options omitted, ordinary FP8/MXFP4 uses `relu_fast` and the whole chunk
-  as its per-request Q capacity. That route uses one worker.
+- A packed plan retains its batch addressing even with one active request.
+  With 8192 query rows and a 64K KV context, a DS-V4.1-Flash publisher on
+  B200 took about 2% longer than a single-request plan. For predominantly
+  single-request steps, a separate BS=1 plan and graph avoid this overhead.
+- Exhaustive selection uses physical pool capacity. A packed batch of short
+  requests may therefore use threshold sampling for rows with more than K visible keys.
+- The scoring workspace is sized for the plan's Q, KV and batch capacities.
+  Candidate-block publishers store one block score per eight request-local
+  keys. Candidate-block consumers gather from the published block list.
+  Both reserve a shared alignment buffer on first pool preparation. Its size
+  is 68 bytes times `num_keys + 7 * max_batch_size` rounded up to 256 rows
+  before multiplying. Include it even when consumers read an aligned pool directly.
 - To budget device memory, load the input pools first. On an otherwise idle
   device, record `torch.cuda.memory_allocated()` before constructing the wrapper
   and again after preparing its pools. The difference measures retained PyTorch

@@ -364,6 +364,7 @@ class SparseScore:
         bounds=None,
         enabled: cutlass.Int32 = 1,
         kv_base_pointers=None,
+        request_kv=None,
     ):
         self.kernel(
             q,
@@ -383,6 +384,7 @@ class SparseScore:
             bounds,
             enabled,
             kv_base_pointers,
+            request_kv,
         ).launch(
             grid=(self.sms, 1, 1),
             block=(self.threads, 1, 1),
@@ -412,6 +414,7 @@ class SparseScore:
         bounds,
         enabled,
         pointers,
+        request_kv,
     ):
         tid = cute.arch.thread_idx()[0]
         lane = cute.arch.lane_idx()
@@ -492,7 +495,12 @@ class SparseScore:
                         bounds[3][row] = end
                         bounds[4][row] = end if end - start > 512 else start
                         bounds[5][row] = raw
-                invalid = validate_candidate_row(blocks, row, raw, k.shape[0])
+                capacity = k.shape[0]
+                if cutlass.const_expr(request_kv is not None):
+                    row_requests, physical_prefix, _ = request_kv
+                    owner = max(0, row_requests[row])
+                    capacity = physical_prefix[owner + 1] - physical_prefix[owner]
+                invalid = validate_candidate_row(blocks, row, raw, capacity)
                 kept = min(2048, (max(0, raw) + 7) // 8)
                 length = (
                     (kept - 1) * 8 + (raw - 1) % 8 + 1
@@ -727,6 +735,11 @@ class SparseScore:
                     )
                 instruction("fence.proxy.async.shared::cta;", "~{memory}")
                 async_arrive(qfull + qi * 8)
+                key_offset = cutlass.Int32(0)
+                if cutlass.const_expr(request_kv is not None):
+                    row_requests, _, key_offsets = request_kv
+                    owner = max(0, row_requests[row])
+                    key_offset = key_offsets[owner] if length > 0 else cutlass.Int32(0)
                 for split in cutlass.range(ns):
                     wait(kvempty + ki * 8, kp)
                     nb = min(
@@ -735,6 +748,8 @@ class SparseScore:
                     )
                     if lane == 0:
                         store_shared(hdr + ki * 16 + 4, nb)
+                        if cutlass.const_expr(request_kv is not None):
+                            store_shared(hdr + ki * 16, key_offset)
                     if cutlass.const_expr(self.stage == 1):
                         index = split * self.groups * 16 + lane
                         kept = min(2048, (length + 7) // 8)
@@ -924,6 +939,8 @@ class SparseScore:
                                     )
                                     * 8
                                 )
+                            if cutlass.const_expr(request_kv is not None):
+                                physical += load_shared(hdr + ki * 16)
                             key = cute.arch.shuffle_sync(physical, lane // 2)
                             instruction(
                                 "cp.async.cg.shared::cta.global.L2::64B [$0],[$1],16;",

@@ -24,6 +24,70 @@ from .queue_recovery_compile import _compile_gemm
 from .crossing_precounted_mxfp4 import compile_selector as compile_mxfp4_selector
 
 
+def _ds41_sampling(window_rows, publish_blocks, native_bf16):
+    if window_rows <= 65536:
+        count = 512
+    elif window_rows <= 131072 or not native_bf16:
+        count = 2048
+    else:
+        count = 4096
+    sigma = 5.0 if publish_blocks and window_rows >= 1048576 else 4.5
+    return count, sigma
+
+
+def _row_sampling_policy(
+    window_rows,
+    query_rows,
+    top_k,
+    heads,
+    encoding,
+    logits_dtype,
+    strict_interleave,
+    dsv4,
+):
+    fp8 = encoding == "fp8"
+    h32 = heads == 32
+    count = 0
+    sigma = 0.0
+    if query_rows >= 8192 and h32 and fp8 and logits_dtype == torch.float32:
+        if top_k == 2048:
+            if strict_interleave and 65536 < window_rows <= 131072:
+                count = 1024
+            if 4 * top_k < window_rows <= 8 * top_k:
+                sigma = 5.0
+        elif top_k == 512:
+            if 256 * top_k <= window_rows < 512 * top_k:
+                count, sigma = 512, 6.0
+            elif 64 * top_k <= window_rows < 256 * top_k:
+                count = 256
+
+    fixed = 0
+    if heads == 4 and window_rows <= 32 * top_k:
+        fixed = 256
+    elif dsv4 and fp8 and top_k == 512 and 16 * top_k < window_rows < 32 * top_k:
+        fixed = 256
+    elif top_k == 512 and (h32 or dsv4) and window_rows <= 64 * top_k:
+        fixed = 128
+    elif dsv4 and top_k == 1024 and window_rows < 32 * top_k:
+        fixed = 256
+
+    return dict(
+        count_override=count,
+        rank_sigma=sigma,
+        fixed_samples=fixed,
+        short_domain=(h32 and window_rows <= 64 * top_k)
+        or (dsv4 and 32 * top_k <= window_rows <= 128 * top_k),
+        glm_short_quantile=h32
+        and top_k == 2048
+        and logits_dtype != torch.float32
+        and window_rows <= 8 * top_k,
+        glm_short_margin=h32 and top_k == 512 and not fp8 and window_rows < 32 * top_k,
+        pro_common_domain=dsv4
+        and top_k == 1024
+        and 16 * top_k <= window_rows <= 128 * top_k,
+    )
+
+
 class ThrowawayTopK:
     """Prepare prefill stages over device bounds supplied by the caller.
 
@@ -57,6 +121,8 @@ class ThrowawayTopK:
         candidate_valid_lens=None,
         _candidate_error=None,
         _kv_base_pointers=None,
+        _local_ends=None,
+        _request_kv=None,
         deterministic=False,
         sort=False,
     ):
@@ -116,9 +182,13 @@ class ThrowawayTopK:
                 or n <= min(4 * top_k, max(2 * top_k, 2048))
             )
         )
-        max_keys = 1048576
+        max_keys = (
+            2**31 - 1 if (_filter_config or {}).get("packed_windows") else 1048576
+        )
         if candidate_k_block_ids is not None:
             max_keys += (_filter_config or {}).get("candidate_chunk_size", m)
+            if _request_kv is not None:
+                max_keys = 2**31 - 1
         if m == 0 or not 0 < n <= max_keys:
             raise ValueError(f"requires nonempty Q and 1..{max_keys} keys")
         if weights.shape != q.shape[:2] or weights.dtype not in (
@@ -235,6 +305,7 @@ class ThrowawayTopK:
                     k_scale=k_scale,
                     candidate_blocks=candidate_k_block_ids,
                     packed_kv_addresses=_kv_base_pointers,
+                    request_kv=_request_kv,
                     candidate_valid_lens=candidate_valid_lens,
                     error=_candidate_error
                     if _candidate_error is not None
@@ -249,15 +320,21 @@ class ThrowawayTopK:
         if candidate_valid_lens is not None:
             raise ValueError("candidate_valid_lens requires candidate_k_block_ids")
         policy = _filter_config or {}
+        window_rows = min(n, policy.get("window_capacity", n))
         if policy.get("publish_blocks") and self.qkv_dtype == "mxfp8":
             raise ValueError("candidate publication does not support MXFP8")
-        if policy.get("publish_blocks") and m > 65535:
-            raise ValueError("candidate publication supports at most 65535 query rows")
+        if (
+            policy.get("publish_blocks")
+            and m > 65528
+            and not policy.get("packed_windows")
+        ):
+            raise ValueError("candidate publication supports at most 65528 query rows")
         if "query_tile" in policy or "selection_cache_twelve" in policy:
             raise ValueError("unsupported private filter configuration")
         short_publisher = bool(
             policy.get("ds41")
             and policy.get("publish_blocks")
+            and not policy.get("packed_windows")
             and native_bf16
             and logits_dtype == torch.bfloat16
             and self.qkv_dtype == "mxfp4"
@@ -407,7 +484,74 @@ class ThrowawayTopK:
             candidate_cols = min(candidate_cols, 4 * top_k)
         recovery_words = 32 * top_k + 8
         words_per_recovery_row = cols * score_bytes // 8 + recovery_words
-        sample_target = max(256, min(2048, (n * 4 + top_k - 1) // top_k))
+        ds41_sample_count, ds41_sample_sigma = _ds41_sampling(
+            window_rows, policy.get("publish_blocks"), native_bf16
+        )
+        if (
+            policy.get("ds41")
+            and native_bf16
+            and logits_dtype == torch.bfloat16
+            and m >= 8192
+            and policy.get("shared_kv_queries")
+            and not policy.get("publish_blocks")
+        ):
+            if window_rows > 131072:
+                ds41_sample_count, ds41_sample_sigma = 2048, 6.0
+            elif window_rows > 65536:
+                ds41_sample_count, ds41_sample_sigma = 768, 5.0
+        if (
+            policy.get("ds41")
+            and policy.get("publish_blocks")
+            and not policy.get("packed_windows")
+            and native_bf16
+            and logits_dtype == torch.bfloat16
+            and self.qkv_dtype == "mxfp4"
+            and heads == 32
+            and top_k == 512
+            and compression_ratio == 1
+            and m >= 8192
+            and 256 * top_k < n <= 512 * top_k
+        ):
+            ds41_sample_count = 2048
+        if short_publisher:
+            ds41_sample_count, ds41_sample_sigma = 1024, 5.0
+        separate_span_loops = short_publisher or bool(
+            policy.get("ds41")
+            and policy.get("shared_kv_queries")
+            and native_bf16
+            and logits_dtype == torch.bfloat16
+            and heads == 32
+            and top_k == 512
+            and self.qkv_dtype == "mxfp4"
+            and compression_ratio == 2
+            and m >= 8192
+            and m % 4 == 0
+            and 32768 < window_rows <= 65536
+            and not policy.get("publish_blocks")
+        )
+        short_native_ordinary = separate_span_loops and not short_publisher
+        if short_native_ordinary:
+            ds41_sample_sigma = 4.75
+        sampling = _row_sampling_policy(
+            window_rows,
+            m,
+            top_k,
+            heads,
+            self.qkv_dtype,
+            logits_dtype,
+            policy.get("strict_interleave") and math_mode == "relu_strict",
+            dsv4,
+        )
+        if policy.get("ds41") and self.qkv_dtype == "mxfp4":
+            sampling.update(
+                count_override=ds41_sample_count, rank_sigma=ds41_sample_sigma
+            )
+        # A zero-based common domain would sample other requests in a packed pool.
+        if policy.get("packed_windows"):
+            sampling["pro_common_domain"] = False
+        fixed_count = sampling["count_override"] or sampling["fixed_samples"]
+        sample_domain = n if sampling["pro_common_domain"] else window_rows
+        sample_target = max(256, min(2048, (sample_domain * 4 + top_k - 1) // top_k))
         if (
             m >= 8192
             and heads == 4
@@ -424,7 +568,7 @@ class ThrowawayTopK:
             and 32 * top_k <= n < 64 * top_k
         ):
             candidate_cols = min(candidate_cols, 19 * top_k // 2)
-        sample_extent = (1 << (sample_target - 1).bit_length()) * 2
+        sample_extent = max(fixed_count, (1 << (sample_target - 1).bit_length()) * 2)
         # Public indices remain int32. Only compact K2/K3 payloads use index16.
         self.packed = (
             (
@@ -644,8 +788,11 @@ class ThrowawayTopK:
             m,
             kb.shape[0],
         )
+        block_columns = cols // 8
+        if policy.get("packed_windows") and policy.get("publish_blocks"):
+            block_columns = (window_rows + 255) // 256 * 32
         self.block_scores = (
-            empty((m, cols // 8), logits_dtype)
+            empty((m, block_columns), logits_dtype)
             if policy.get("publish_blocks")
             else None
         )
@@ -680,7 +827,7 @@ class ThrowawayTopK:
             and compression_ratio == 2
             and m >= 8192
             and m % 4 == 0
-            and (n <= 65536 or n >= 524288)
+            and (window_rows <= 65536 or window_rows >= 524288)
             and not policy.get("publish_blocks")
         )
         recovery_inputs = gemm_inputs
@@ -713,70 +860,6 @@ class ThrowawayTopK:
                 result.append((t.dtype, shape))
             return tuple(result)
 
-        ds41_sample_count = (
-            512 if n <= 65536 else 2048 if n <= 131072 or not native_bf16 else 4096
-        )
-        ds41_sample_sigma = (
-            5.0 if policy.get("publish_blocks") and n >= 1048576 else 4.5
-        )
-        if (
-            policy.get("ds41")
-            and native_bf16
-            and logits_dtype == torch.bfloat16
-            and m >= 8192
-            and policy.get("shared_kv_queries")
-            and not policy.get("publish_blocks")
-        ):
-            if n > 131072:
-                ds41_sample_count, ds41_sample_sigma = 2048, 6.0
-            elif n > 65536:
-                ds41_sample_count, ds41_sample_sigma = 768, 5.0
-        if (
-            policy.get("ds41")
-            and policy.get("publish_blocks")
-            and native_bf16
-            and logits_dtype == torch.bfloat16
-            and self.qkv_dtype == "mxfp4"
-            and heads == 32
-            and top_k == 512
-            and compression_ratio == 1
-            and m >= 8192
-            and 256 * top_k < n <= 512 * top_k
-        ):
-            ds41_sample_count = 2048
-        if short_publisher:
-            ds41_sample_count, ds41_sample_sigma = 1024, 5.0
-        separate_span_loops = short_publisher or bool(
-            policy.get("ds41")
-            and policy.get("shared_kv_queries")
-            and native_bf16
-            and logits_dtype == torch.bfloat16
-            and heads == 32
-            and top_k == 512
-            and self.qkv_dtype == "mxfp4"
-            and compression_ratio == 2
-            and m >= 8192
-            and m % 4 == 0
-            and 32768 < n <= 65536
-            and not policy.get("publish_blocks")
-        )
-        short_native_ordinary = separate_span_loops and not short_publisher
-        if short_native_ordinary:
-            ds41_sample_sigma = 4.75
-        short_fp8_samples = (
-            1024
-            if (
-                policy.get("strict_interleave")
-                and self.qkv_dtype == "fp8"
-                and heads == 32
-                and top_k == 2048
-                and logits_dtype == torch.float32
-                and not (native_bf16 or native_fp16 or safe)
-                and m >= 8192
-                and 65536 < n <= 131072
-            )
-            else 0
-        )
         async_sample = bool(
             policy.get("ds41")
             and policy.get("shared_kv_queries")
@@ -787,7 +870,7 @@ class ThrowawayTopK:
             and top_k == 512
             and compression_ratio == 2
             and m >= 8192
-            and n >= 32768
+            and window_rows >= 32768
         )
         sampler = compile_sampler(
             self.qkv_dtype,
@@ -799,91 +882,21 @@ class ThrowawayTopK:
             signature(sample_args, ()),
             safe,
             2,
-            rank_sigma=(
-                ds41_sample_sigma
-                if policy.get("ds41") and self.qkv_dtype == "mxfp4"
-                else 5.0
-                if m >= 8192
-                and heads == 32
-                and top_k == 2048
-                and self.qkv_dtype == "fp8"
-                and logits_dtype == torch.float32
-                and 4 * top_k < n <= 8 * top_k
-                else 6.0
-                if m >= 8192
-                and heads == 32
-                and top_k == 512
-                and self.qkv_dtype == "fp8"
-                and logits_dtype == torch.float32
-                and 256 * top_k <= n < 512 * top_k
-                else 0.0
-            ),
-            count_override=(
-                ds41_sample_count
-                if policy.get("ds41") and self.qkv_dtype == "mxfp4"
-                else short_fp8_samples
-                if short_fp8_samples
-                else 512
-                if m >= 8192
-                and heads == 32
-                and top_k == 512
-                and self.qkv_dtype == "fp8"
-                and logits_dtype == torch.float32
-                and 256 * top_k <= n < 512 * top_k
-                else 256
-                if m >= 8192
-                and heads == 32
-                and top_k == 512
-                and self.qkv_dtype == "fp8"
-                and logits_dtype == torch.float32
-                and 64 * top_k <= n < 128 * top_k
-                else 0
-            ),
-            glm_short_margin=(
-                heads == 32
-                and top_k == 512
-                and self.qkv_dtype in ("mxfp4", "mxfp8")
-                and n < 32 * top_k
-            ),
+            **sampling,
             glm_prepare_sf=prepare_kv_sf,
-            fixed_samples=(
-                256
-                if heads == 4 and n <= 32 * top_k
-                else 256
-                if dsv4
-                and self.qkv_dtype == "fp8"
-                and top_k == 512
-                and 16 * top_k < n < 32 * top_k
-                else 128
-                if top_k == 512 and (heads == 32 or dsv4) and n <= 64 * top_k
-                else 256
-                if dsv4 and top_k == 1024 and n < 32 * top_k
-                else 0
-            ),
-            glm_short_quantile=(
-                heads == 32
-                and top_k == 2048
-                and logits_dtype in (torch.float16, torch.bfloat16)
-                and n <= 8 * top_k
-            ),
             heads=heads,
             qsa_weights=qsa_weights,
             qsa_unit_scale=qsa_unit_scale,
-            short_domain=(
-                (heads == 32 and n <= 64 * top_k)
-                or (dsv4 and 32 * top_k <= n <= 128 * top_k)
-            ),
             dsv4=dsv4,
-            pro_common_domain=(
-                dsv4 and top_k == 1024 and 16 * top_k <= n <= 128 * top_k
-            ),
             pdl=self.pdl,
             exhaustive=exhaustive,
             native_bf16=native_bf16,
             native_fp16=native_fp16,
             cache_native_weights=short_publisher,
             separate_span_loops=separate_span_loops,
-            pair_native_queries=(short_native_ordinary or (async_sample and n > 65536)),
+            pair_native_queries=(
+                short_native_ordinary or (async_sample and window_rows > 65536)
+            ),
             async_gather=async_sample,
             inline_extrema=bool(
                 policy.get("ds41")
@@ -973,7 +986,7 @@ class ThrowawayTopK:
             and heads == 32
             and top_k == 512
             and m % 8 == 0
-            and 32 * top_k <= n <= 128 * top_k
+            and 32 * top_k <= window_rows <= 128 * top_k
         )
         filt = compile_filter(
             self.qkv_dtype,
@@ -1025,7 +1038,8 @@ class ThrowawayTopK:
                 or (strict_fp8_fp32 and m <= 8 * sms)
                 or (strict_fp8_fp32 and n >= 32 * top_k and m <= 16 * sms)
             ),
-            dense_candidates=(heads in (4, 32) and n < 64 * top_k) or h32_interleave,
+            dense_candidates=(heads in (4, 32) and window_rows < 64 * top_k)
+            or h32_interleave,
             qsa_weights=qsa_weights,
             qsa_unit_scale=qsa_unit_scale,
             offsets32=(heads in (4, 32) and self.candidates.numel() < 2**31),
@@ -1080,6 +1094,9 @@ class ThrowawayTopK:
             shared_kv_queries=shared_kv_queries,
             shared_fp8_queries=shared_fp8_queries,
             publish_blocks=policy.get("publish_blocks", False),
+            local_blocks=bool(
+                policy.get("packed_windows") and policy.get("publish_blocks")
+            ),
             row_readiness=row_readiness,
             bank_local_candidates=short_publisher,
             enable_strict_interleave=bool(policy.get("strict_interleave"))
@@ -1122,17 +1139,19 @@ class ThrowawayTopK:
             and n <= 4 * top_k
         ):
             from .crossing_glmfull_short import compile_selector as compile_selection
-        if (
+        glm_mid_window = (
             heads == 32
             and top_k == 512
             and self.qkv_dtype == "fp8"
-            and 32 * top_k <= n < 64 * top_k
-        ):
+            and 32 * top_k <= window_rows < 64 * top_k
+        )
+        if glm_mid_window and n <= 1 << 20:
             from .crossing_glmflash_mid import compile_selector as compile_selection
         # Fix the selector geometry from allocated capacity, never live candidate counts.
         publisher_narrow = bool(
             policy.get("ds41")
             and policy.get("publish_blocks")
+            and not policy.get("packed_windows")
             and native_bf16
             and logits_dtype == torch.bfloat16
             and heads == 32
@@ -1158,12 +1177,22 @@ class ThrowawayTopK:
             and top_k == 512
             and compression_ratio == 2
             and m >= 8192
-            and 256 * top_k <= n < 512 * top_k
+            and 256 * top_k <= window_rows < 512 * top_k
         ):
             capacity_policy["narrow_cache"] = True
+        if n > 1 << 20:
+            capacity_policy["wide_indices"] = True
         if row_readiness:
             capacity_policy["row_readiness"] = True
-        if short_native_ordinary:
+        wide_cache = (
+            (heads in (4, 32) or (dsv4 and top_k != 512)) and n >= 256 * top_k
+        ) or (
+            dsv4
+            and top_k == 1024
+            and self.qkv_dtype in ("mxfp4", "mxfp8")
+            and 32 * top_k <= n < 128 * top_k
+        )
+        if short_native_ordinary and self.packed and not wide_cache:
             capacity_policy["copy_full_cache"] = True
         if compile_selection is compile_mxfp4_selector:
             capacity_policy["native_bf16"] = native_bf16
@@ -1173,6 +1202,7 @@ class ThrowawayTopK:
         # Use the smaller K3 CTA for K512 because live rows may be much shorter than capacity.
         det_cross = (
             deterministic
+            and n <= 1048576
             and heads == 32
             and compile_selection
             in (compile_precounted_selector, compile_mxfp4_selector)
@@ -1185,7 +1215,7 @@ class ThrowawayTopK:
             selector = compile_call(
                 CandidateSelector(
                     top_k,
-                    n,
+                    window_rows,
                     qtile,
                     banks,
                     dtype,
@@ -1193,6 +1223,7 @@ class ThrowawayTopK:
                     self.pdl,
                     row_readiness,
                     sort=sort,
+                    local_bitmap=bool(policy.get("packed_windows")),
                 ),
                 select_args,
             )
@@ -1207,7 +1238,7 @@ class ThrowawayTopK:
                 **capacity_policy,
                 **({"det_capacity": n, "sort": sort} if det_cross else {}),
                 exhaustive=exhaustive,
-                pro_short=(dsv4 and top_k == 1024 and n < 32 * top_k),
+                pro_short=(dsv4 and top_k == 1024 and window_rows < 32 * top_k),
                 compact=(heads == 32 or dsv4),
                 glm_short=(
                     heads == 32
@@ -1222,17 +1253,9 @@ class ThrowawayTopK:
                     and logits_dtype in (torch.float16, torch.bfloat16)
                     and n <= 64 * top_k
                 ),
-                wide_cache=(
-                    ((heads in (4, 32) or (dsv4 and top_k != 512)) and n >= 256 * top_k)
-                    or (
-                        dsv4
-                        and top_k == 1024
-                        and self.qkv_dtype in ("mxfp4", "mxfp8")
-                        and 32 * top_k <= n < 128 * top_k
-                    )
-                ),
+                wide_cache=wide_cache,
                 **(
-                    dict(glm_mid_bins=16 * top_k <= n < 32 * top_k)
+                    dict(glm_mid_bins=16 * top_k <= window_rows < 32 * top_k)
                     if heads == 32
                     and top_k == 2048
                     and self.qkv_dtype == "fp8"
@@ -1251,7 +1274,7 @@ class ThrowawayTopK:
                     else {}
                 ),
                 **(
-                    dict(boundary_extremes=n >= 64 * top_k)
+                    dict(boundary_extremes=window_rows >= 64 * top_k)
                     if heads == 4 and self.qkv_dtype in ("mxfp4", "mxfp8")
                     else {}
                 ),
@@ -1284,7 +1307,8 @@ class ThrowawayTopK:
             tuning["max_umma_pipeline"] = True
         recovery_splits = (
             16
-            if self.qkv_dtype == "fp8" or (self.single_row_recovery and n >= 524288)
+            if self.qkv_dtype == "fp8"
+            or (self.single_row_recovery and window_rows >= 524288)
             else 8
         )
         recovery = _compile_gemm(
@@ -1295,14 +1319,7 @@ class ThrowawayTopK:
             False,
             dtype,
             min(
-                (
-                    2
-                    if heads == 32
-                    and top_k == 512
-                    and self.qkv_dtype == "fp8"
-                    and 32 * top_k <= n < 64 * top_k
-                    else sms // recovery_splits
-                ),
+                (2 if glm_mid_window else sms // recovery_splits),
                 batch_tasks,
             )
             * recovery_splits,
@@ -1312,12 +1329,7 @@ class ThrowawayTopK:
             safe,
             tuple(sorted(tuning.items())),
             heads=heads,
-            glm_mid_idle=(
-                heads == 32
-                and top_k == 512
-                and self.qkv_dtype == "fp8"
-                and 32 * top_k <= n < 64 * top_k
-            ),
+            glm_mid_idle=glm_mid_window,
             glm_short_recovery=(
                 heads == 32
                 and top_k == 512
@@ -1346,28 +1358,23 @@ class ThrowawayTopK:
             self.candidate_valid_lens = empty((m,), torch.int32)
             block_args = (
                 self.block_scores,
-                ends,
+                _local_ends if _local_ends is not None else ends,
                 self.candidate_blocks,
                 self.candidate_valid_lens,
-                starts,
+                torch.zeros_like(starts) if policy.get("packed_windows") else starts,
             )
-            block_stage = (
-                "K3.blocks",
-                KernelLaunch(
-                    compile_block_selector(
-                        dtype,
-                        cols // 8,
-                        6 * sms if parallel_blocks else 0,
-                        deterministic,
-                    ),
-                    testing.JitArguments(*block_args),
-                    self.candidate_blocks,
-                ),
+            fn = compile_block_selector(
+                dtype, block_columns, 6 * sms if parallel_blocks else 0, deterministic
             )
+            block_stages = []
+            for begin in range(0, m, 65528):
+                chunk = tuple(arg[begin : begin + 65528] for arg in block_args)
+                launch = KernelLaunch(fn, testing.JitArguments(*chunk), chunk[2])
+                block_stages.append(("K3.blocks", launch))
             if parallel_blocks:
-                self.stages.insert(2, block_stage)
+                self.stages[2:2] = block_stages
             else:
-                self.stages.append(block_stage)
+                self.stages.extend(block_stages)
         self.stages.append(
             ("K4", KernelLaunch(recovery, testing.JitArguments(*recovery_args), dense))
         )

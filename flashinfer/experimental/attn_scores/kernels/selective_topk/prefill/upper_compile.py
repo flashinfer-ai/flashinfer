@@ -165,8 +165,6 @@ def compile_sampler(
         attrs.update(sample_rank_sigma=rank_sigma)
     if common_samples:
         attrs.update(sample_common=True)
-    if count_override > 0:
-        attrs.update(sample_count_override=count_override)
     if count_override > 0 and qkv == "fp8":
         attrs.update(
             num_kv_stages=2,

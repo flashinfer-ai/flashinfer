@@ -102,6 +102,10 @@ def prepare_stages(self, x, math_mode, logits_dtype):
     fake = tuple(from_dlpack(t, assumed_align=16) for t in self.score_args)
     pointers = x["packed_kv_addresses"]
     fake_pointers = from_dlpack(pointers) if pointers is not None else None
+    request_kv = x["request_kv"]
+    fake_request_kv = (
+        None if request_kv is None else tuple(from_dlpack(t) for t in request_kv)
+    )
     stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
     self.compiled = {
         stage: cute.compile(
@@ -109,6 +113,7 @@ def prepare_stages(self, x, math_mode, logits_dtype):
             *fake,
             stream,
             kv_base_pointers=fake_pointers,
+            request_kv=fake_request_kv,
             options="--enable-tvm-ffi",
         )
         for stage in (1, 2, 4)
@@ -122,6 +127,7 @@ def prepare_stages(self, x, math_mode, logits_dtype):
                 *args,
                 cuda.CUstream(torch.cuda.current_stream(device).cuda_stream),
                 kv_base_pointers=pointers,
+                request_kv=request_kv,
             )
 
         return launch
@@ -146,6 +152,10 @@ def prepare_live_bounds(self, row_ends, active, starts, ends, score_ends):
     fake = tuple(from_dlpack(t, assumed_align=16) for t in self.score_args)
     pointers = x["packed_kv_addresses"]
     fake_pointers = from_dlpack(pointers) if pointers is not None else None
+    request_kv = x["request_kv"]
+    fake_request_kv = (
+        None if request_kv is None else tuple(from_dlpack(t) for t in request_kv)
+    )
     fake_bounds = tuple(from_dlpack(t, assumed_align=4) for t in bounds)
     device = x["q"].device
     sms = torch.cuda.get_device_properties(device).multi_processor_count
@@ -157,6 +167,7 @@ def prepare_live_bounds(self, row_ends, active, starts, ends, score_ends):
         fake_bounds,
         cutlass.Int32(1),
         kv_base_pointers=fake_pointers,
+        request_kv=fake_request_kv,
         options="--enable-tvm-ffi",
     )
 
@@ -168,6 +179,7 @@ def prepare_live_bounds(self, row_ends, active, starts, ends, score_ends):
                 bounds,
                 enabled,
                 kv_base_pointers=pointers,
+                request_kv=request_kv,
             )
 
         return KernelLaunch(

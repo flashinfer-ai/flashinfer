@@ -216,6 +216,7 @@ def select_entries(
     words,
     dynamic: cutlass.Constexpr = False,
     sort: cutlass.Constexpr = True,
+    index_base=0,
 ):
     packed = cutlass.const_expr(source.element_type == cutlass.Int32)
     pivot, need, equal = cutoff(
@@ -254,6 +255,7 @@ def select_entries(
                 if cutlass.const_expr(pass_id == 1):
                     keep = (key < pivot) | (keep & (idx <= tie_limit))
                 if keep:
+                    idx -= index_base
                     cute.arch.atomic_or(
                         (bits.iterator + idx // 32).llvm_ptr,
                         cutlass.Uint32(1) << (idx % 32),
@@ -281,7 +283,11 @@ def select_entries(
                     word = bits[wi]
                     while word != 0:
                         low = word & (~word + cutlass.Uint32(1))
-                        out[row, pos] = wi * 32 + cutlass.Int32(cute.arch.popc(low - 1))
+                        out[row, pos] = (
+                            index_base
+                            + wi * 32
+                            + cutlass.Int32(cute.arch.popc(low - 1))
+                        )
                         word &= word - 1
                         pos += 1
             else:
@@ -299,8 +305,10 @@ def select_entries(
                             for _ in cutlass.range(need - pos - 1):
                                 word &= word - 1
                             low = word & (~word + cutlass.Uint32(1))
-                            scratch[0] = wi * 32 + cutlass.Int32(
-                                cute.arch.popc(low - 1)
+                            scratch[0] = (
+                                index_base
+                                + wi * 32
+                                + cutlass.Int32(cute.arch.popc(low - 1))
                             )
                         pos += size
                 sync()
@@ -309,7 +317,20 @@ def select_entries(
 
 
 class CandidateSelector:
-    def __init__(self, k, n, qtile, banks, dtype, bank_local, pdl, row_readiness=False, sort=True):
+    def __init__(
+        self,
+        k,
+        n,
+        qtile,
+        banks,
+        dtype,
+        bank_local,
+        pdl,
+        row_readiness=False,
+        sort=True,
+        local_bitmap=False,
+    ):
+        self.local_bitmap = local_bitmap
         self.sort = sort
         self.row_readiness = row_readiness
         self.k = k
@@ -410,6 +431,7 @@ class CandidateSelector:
                 self.bank_local,
                 self.words,
                 sort=self.sort,
+                index_base=starts[row] if cutlass.const_expr(self.local_bitmap) else 0,
             )
 
         if cutlass.const_expr(self.row_readiness):

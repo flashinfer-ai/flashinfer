@@ -70,6 +70,7 @@ def block_pair_store(
     and.b32 t,$4,7; setp.eq.u32 p,t,0;
     setp.lt.and.s32 p0,$3,$9,p;
     add.u32 r,$3,1; setp.lt.and.s32 p1,r,$9,p;
+    setp.lt.and.s32 p0,$4,$5,p0; setp.lt.and.s32 p1,$4,$6,p1;
     shl.b32 bytes,$2,1;
     mad.wide.u32 addr0,$3,bytes,$1;
     shl.b32 offset,i,1; cvt.u64.u32 addr1,offset; add.u64 addr0,addr0,addr1;
@@ -141,6 +142,48 @@ def write_block_pair(
         else:
             write_block_max(scores, row, key, end0, value0)
             write_block_max(scores, row + 1, key, end1, value1)
+
+
+@cute.jit
+def write_local_block_pair(
+    scores,
+    row,
+    key,
+    start0,
+    start1,
+    end0,
+    end1,
+    value0,
+    value1,
+    already_rounded: cutlass.Constexpr,
+    paired_fp32: cutlass.Constexpr,
+):
+    if start0 == start1:
+        local = key - start0 if key >= start0 else cutlass.Int32(2147483647)
+        write_block_pair(
+            scores,
+            row,
+            local,
+            end0 - start0,
+            end1 - start0,
+            value0,
+            value1,
+            already_rounded,
+            paired_fp32,
+        )
+    else:
+        for i in cutlass.range_constexpr(2):
+            start = start0 if i == 0 else start1
+            end = end0 if i == 0 else end1
+            value = value0 if i == 0 else value1
+            local = key - start if key >= start else cutlass.Int32(2147483647)
+            write_block_max(
+                scores,
+                row + i,
+                local,
+                end - start,
+                cutlass.Float32(scores.element_type(value)),
+            )
 
 
 @cute.jit

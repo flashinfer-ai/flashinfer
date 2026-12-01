@@ -120,8 +120,6 @@ class Crossing:
             and k == 2048
             and not exact_ties
         )
-        if wide_indices and dtype != cutlass.BFloat16:
-            raise ValueError("wide indices require BF16 selection")
         self.barrier_id = 0 if qblock > 4 or compact or self.ds_meta else 13
         self.precounted = precounted
         self.threads = (
@@ -569,7 +567,7 @@ class Crossing:
                 state[0] = tid * 2
                 state[1] = cumulative - count
                 state[2] = count0
-                if cutlass.const_expr(self.ds_meta):
+                if cutlass.const_expr(self.ds_meta and self.dtype == cutlass.BFloat16):
                     # The unique crossing owner reuses the existing publication barrier.
                     proof = False
                     if (count0 > 32) & (count0 != required - (cumulative - count)):
@@ -585,7 +583,7 @@ class Crossing:
                 state[0] = tid * 2 + 1
                 state[1] = cumulative - count1
                 state[2] = count1
-                if cutlass.const_expr(self.ds_meta):
+                if cutlass.const_expr(self.ds_meta and self.dtype == cutlass.BFloat16):
                     # The unique crossing owner reuses the existing publication barrier.
                     proof = False
                     if (count1 > 32) & (count1 != required - (cumulative - count1)):

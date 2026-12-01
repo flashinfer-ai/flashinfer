@@ -19,7 +19,23 @@ from .qsa_publish import publish as fused_publish, pack_half_index
 from .half_filter_boundary import filter_boundary
 
 from cutlass.cutlass_dsl import dsl_user_op
-from cutlass._mlir.dialects import llvm
+from cutlass._mlir.dialects import arith, llvm
+
+
+@dsl_user_op
+def _within_length(pos, start, length, *, loc=None, ip=None):
+    delta = arith.subi(
+        pos.ir_value(loc=loc, ip=ip), start.ir_value(loc=loc, ip=ip), loc=loc, ip=ip
+    )
+    return cutlass.Boolean(
+        arith.cmpi(
+            arith.CmpIPredicate.ult,
+            delta,
+            length.ir_value(loc=loc, ip=ip),
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @dsl_user_op
@@ -2822,10 +2838,6 @@ class FP8PrefillMQALogitsKernel:
                                     cutlass.Int32(0),
                                 )
                             )
-                            # A row past the live prefix has an empty range (start == end == N) and must
-                            # reject every position: with start 0 and length 0 the test below does.
-                            if end_cache[local_q] <= start_cache[local_q]:
-                                start_cache[local_q] = cutlass.Int32(0)
                         tau_cache[local_q] = filter_boundary(
                             thresholds[token_idx], self.output_dtype
                         )
@@ -3462,11 +3474,13 @@ class FP8PrefillMQALogitsKernel:
                                                             score,
                                                             (
                                                                 (
-                                                                    cutlass.Uint32(
-                                                                        kv_pos
-                                                                        - kv_start
+                                                                    _within_length(
+                                                                        kv_pos,
+                                                                        kv_start,
+                                                                        len_cache[
+                                                                            local_q
+                                                                        ],
                                                                     )
-                                                                    < len_cache[local_q]
                                                                 )
                                                                 if cutlass.const_expr(
                                                                     self.num_heads == 4
@@ -4033,11 +4047,13 @@ class FP8PrefillMQALogitsKernel:
                                                             score,
                                                             (
                                                                 (
-                                                                    cutlass.Uint32(
-                                                                        kv_pos
-                                                                        - kv_start
+                                                                    _within_length(
+                                                                        kv_pos,
+                                                                        kv_start,
+                                                                        len_cache[
+                                                                            local_q
+                                                                        ],
                                                                     )
-                                                                    < len_cache[local_q]
                                                                 )
                                                                 if cutlass.const_expr(
                                                                     self.num_heads == 4
@@ -4528,10 +4544,11 @@ class FP8PrefillMQALogitsKernel:
                                                     score,
                                                     (
                                                         (
-                                                            cutlass.Uint32(
-                                                                kv_pos - kv_start
+                                                            _within_length(
+                                                                kv_pos,
+                                                                kv_start,
+                                                                len_cache[local_q],
                                                             )
-                                                            < len_cache[local_q]
                                                         )
                                                         if cutlass.const_expr(
                                                             self.num_heads == 4
@@ -4957,8 +4974,11 @@ class FP8PrefillMQALogitsKernel:
                                             score,
                                             (
                                                 (
-                                                    cutlass.Uint32(kv_pos - kv_start)
-                                                    < len_cache[local_q]
+                                                    _within_length(
+                                                        kv_pos,
+                                                        kv_start,
+                                                        len_cache[local_q],
+                                                    )
                                                 )
                                                 if cutlass.const_expr(
                                                     self.num_heads == 4

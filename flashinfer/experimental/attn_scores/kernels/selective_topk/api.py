@@ -60,6 +60,8 @@ class ThrowawayTopK:
         candidate_valid_lens=None,
         _candidate_error=None,
         _kv_base_pointers=None,
+        _local_ends=None,
+        _request_kv=None,
         deterministic=False,
         sort=False,
     ):
@@ -95,9 +97,13 @@ class ThrowawayTopK:
             or k.shape[1] != width
         ):
             raise ValueError("requires H4/H32/H64 prefill, D128 inputs")
-        max_keys = 1048576
+        max_keys = (
+            2**31 - 1 if (_filter_config or {}).get("packed_windows") else 1048576
+        )
         if candidate_k_block_ids is not None:
             max_keys += (_filter_config or {}).get("candidate_chunk_size", q.shape[0])
+            if _request_kv is not None:
+                max_keys = 2**31 - 1
         if q.shape[0] == 0 or not 0 < k.shape[0] <= max_keys:
             raise ValueError(f"requires nonempty Q and 1..{max_keys} K entries")
         if weights.shape != q.shape[:2] or weights.dtype not in (
@@ -188,12 +194,15 @@ class ThrowawayTopK:
                 policy["ds41"] = True
                 if self.qkv_dtype == "mxfp4":
                     policy.setdefault("prepare_kv_scales", True)
+                    window_rows = min(
+                        k.shape[0], policy.get("window_capacity", k.shape[0])
+                    )
                     if (
                         math_mode == "native_bf16"
                         and logits_dtype == torch.bfloat16
                         and (
-                            k.shape[0] >= 262144
-                            or (q.shape[0] >= 8192 and k.shape[0] >= 65536)
+                            window_rows >= 262144
+                            or (q.shape[0] >= 8192 and window_rows >= 65536)
                         )
                         and not policy.get("publish_blocks")
                     ):
@@ -265,6 +274,8 @@ class ThrowawayTopK:
             candidate_valid_lens=candidate_valid_lens,
             _candidate_error=_candidate_error,
             _kv_base_pointers=_kv_base_pointers,
+            _local_ends=_local_ends,
+            _request_kv=_request_kv,
             deterministic=deterministic,
             sort=sort,
         )

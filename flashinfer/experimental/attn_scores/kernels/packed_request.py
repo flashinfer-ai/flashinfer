@@ -1,190 +1,157 @@
 # Copyright (c) 2026 by FlashInfer team.
 # Licensed under the Apache License, Version 2.0.
-"""Copy one request between packed storage and the reusable scoring workspace."""
+"""Address request-local windows in packed prefill storage."""
 
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 
 
-class PackedRequestCopy:
-    def __init__(self, width):
-        self.width = width
+class PackedScoreWindows:
+    """Publish monotone physical windows for the persistent query-tile scheduler."""
 
-    @cute.jit
-    def __call__(
-        self,
-        src: cute.Tensor,
-        dst: cute.Tensor,
-        prefix: cute.Tensor,
-        request: cutlass.Int32,
-        words: cutlass.Int32,
-        scatter: cutlass.Int32,
-        tail_rows: cutlass.Int32,
-        padding: cutlass.Int32,
-        stream: cuda.CUstream,
-    ):
-        self.copy(src, dst, prefix, request, words, scatter, tail_rows, padding).launch(
-            grid=(256, 1, 1), block=(256, 1, 1), stream=stream
-        )
-
-    @cute.kernel
-    def copy(
-        self,
-        src: cute.Tensor,
-        dst: cute.Tensor,
-        prefix: cute.Tensor,
-        request: cutlass.Int32,
-        words: cutlass.Int32,
-        scatter: cutlass.Int32,
-        tail_rows: cutlass.Int32,
-        padding: cutlass.Int32,
-    ):
-        tx, _, _ = cute.arch.thread_idx()
-        bx, _, _ = cute.arch.block_idx()
-        first = cutlass.Int64(prefix[request]) * words
-        count = cutlass.Int64(prefix[request + 1] - prefix[request]) * words
-        source = cutlass.Int64(0)
-        target = first
-        if scatter == 0:
-            source = first
-            target = cutlass.Int64(0)
-        lane = cutlass.Int64(bx * 256 + tx)
-        i = lane * self.width
-        while i < count:
-            src_tile = cute.make_tensor(
-                (src.iterator + (source + i)).align(self.width * 4),
-                cute.make_layout(self.width),
-            )
-            dst_tile = cute.make_tensor(
-                (dst.iterator + (target + i)).align(self.width * 4),
-                cute.make_layout(self.width),
-            )
-            dst_tile.store(src_tile.load())
-            i += 65536 * self.width
-        if tail_rows != 0:
-            i = first + count + lane
-            while i < cutlass.Int64(tail_rows) * words:
-                dst[i] = padding
-                i += 65536
-
-
-class PackedRequestGather:
-    """Gather disjoint fields and publish live bounds in the same launch."""
-
-    def __init__(self, rows, fields, top_k, validation_ctas=0, direct_sparse_kv=False):
-        if direct_sparse_kv and validation_ctas:
-            raise ValueError("sparse KV pointers and Qwen validation are exclusive")
-        self.direct_sparse_kv = direct_sparse_kv
-        self.kv_fields = tuple((i, f[1]) for i, f in enumerate(fields) if f[0])
-        self.validation_ctas = validation_ctas
+    def __init__(self, checks, top_k, align_blocks=False):
         self.top_k = top_k
-        self.bounds_blocks = (rows + 255) // 256
-        self.fields = []
-        blocks = self.bounds_blocks
-        for kv, words, width, elements in fields:
-            count = min(1024, (elements + 256 * width - 1) // (256 * width))
-            self.fields.append((kv, words, width, blocks, count))
-            blocks += count
-        self.blocks = blocks
+        self.checks = checks
+        self.align_blocks = align_blocks
 
     @cute.jit
-    def __call__(
-        self, bounds, sources, targets, request: cutlass.Int32, stream: cuda.CUstream
-    ):
-        self.gather(bounds, sources, targets, request).launch(
-            grid=(self.blocks, 1, 1), block=(256, 1, 1), stream=stream
+    def __call__(self, args, stream: cuda.CUstream):
+        self.kernel(*args).launch(
+            grid=(cute.ceil_div(args[0].shape[0], 8), 1, 1),
+            block=(256, 1, 1),
+            stream=stream,
         )
 
     @cute.kernel
-    def gather(self, bounds, sources, targets, request: cutlass.Int32):
-        tx, _, _ = cute.arch.thread_idx()
-        bx, _, _ = cute.arch.block_idx()
-        (
-            qp,
-            kp,
-            ends,
-            active,
-            local_kv,
-            local_ends,
-            starts,
-            limits,
-            score_limits,
-            local_qp,
-            row_requests,
-        ) = bounds[:11]
-        if bx < self.bounds_blocks:
-            first = qp[request]
-            rows = qp[request + 1] - first
-            row = bx * 256 + tx
-            if row == 0:
-                if cutlass.const_expr(self.direct_sparse_kv):
-                    pointers = cute.make_tensor(
-                        cute.recast_ptr(bounds[11].iterator, dtype=cutlass.Uint64),
-                        cute.make_layout(2),
-                    )
-                    pointers[0] = cutlass.Uint64(0)
-                    pointers[1] = cutlass.Uint64(0)
-                    if ((kp[request] | kp[request + 1]) & 7) == 0:
-                        for i in cutlass.range_constexpr(len(self.kv_fields)):
-                            f, stride = self.kv_fields[i]
-                            pointers[i] = cutlass.Uint64(
-                                sources[f].iterator.toint()
-                            ) + (cutlass.Uint64(kp[request]) * stride * 4)
-                active[0] = rows
-                active[1] = 1
-                local_qp[1] = rows
-                local_kv[1] = kp[request + 1] - kp[request]
-            bad = cutlass.Int32(0)
-            if cutlass.const_expr(self.validation_ctas > 0):
-                lane = tx % 32
-                if lane < self.validation_ctas:
-                    bad = bounds[11][
-                        cutlass.Int64(request) * self.validation_ctas + lane
-                    ]
+    def kernel(
+        self, owners, prefix, local_ends, active, starts, ends, score_ends, flags, error
+    ):
+        tid = cute.arch.thread_idx()[0]
+        row = cute.arch.block_idx()[0] * 8 + tid // 32
+        lane = tid % 32
+        if row < starts.shape[0]:
+            owner = owners[row]
+            base = prefix[max(owner, 0)]
+            if cutlass.const_expr(self.align_blocks):
+                base = aligned_base(base, max(owner, 0))
+            end = base + local_ends[row]
+            if owner < 0:
+                end = prefix[active[1]]
+                if cutlass.const_expr(self.align_blocks):
+                    end = aligned_base(end, active[1])
+                base = end
+            if cutlass.const_expr(self.checks > 0):
+                bad = cutlass.Int32(0)
+                if owner >= 0 and lane < self.checks:
+                    bad = flags[cutlass.Int64(owner) * self.checks + lane]
                 bad = cute.arch.warp_redux_sync(bad, "max")
-                if row == 0 and bad != 0:
-                    cute.arch.atomic_or(
-                        bounds[12].iterator.llvm_ptr,
-                        cutlass.Int32(16),
-                        sem="relaxed",
-                        scope="gpu",
-                    )
-            if row < local_ends.shape[0]:
-                row_requests[row] = (
-                    cutlass.Int32(0) if row < rows else cutlass.Int32(-1)
+                if bad != 0:
+                    base = end
+                    if lane == 0:
+                        cute.arch.atomic_or(
+                            error.iterator.llvm_ptr,
+                            cutlass.Int32(16),
+                            sem="relaxed",
+                            scope="gpu",
+                        )
+            if lane == 0:
+                starts[row] = base
+                ends[row] = end
+                if cutlass.const_expr(not self.align_blocks):
+                    score_ends[row] = end if end - base > self.top_k else base
+
+
+class LocalTokenIndices:
+    @cute.jit
+    def __call__(self, indices, starts, ends, stream: cuda.CUstream):
+        self.kernel(indices, starts, ends).launch(
+            grid=(indices.shape[0], 1, 1),
+            block=(256, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(self, indices, starts, ends):
+        row = cute.arch.block_idx()[0]
+        base = starts[row]
+        if (base != 0) & (ends[row] > base):
+            for col in cutlass.range(cute.arch.thread_idx()[0], indices.shape[1], 256):
+                idx = indices[row, col]
+                indices[row, col] = idx - base if idx >= base else -1
+
+
+@cute.jit
+def aligned_base(offset, request):
+    return cutlass.Int32((cutlass.Int64(offset) + 7 * cutlass.Int64(request)) // 8 * 8)
+
+
+class ConsumerPoolLayout:
+    """Use the caller's pool directly when all block starts are aligned."""
+
+    @cute.jit
+    def __call__(self, args, stream: cuda.CUstream):
+        self.kernel(*args).launch(grid=(1, 1, 1), block=(32, 1, 1), stream=stream)
+
+    @cute.kernel
+    def kernel(self, prefix, keys, scales, offsets, pointers):
+        lane = cute.arch.lane_idx()
+        mask = cutlass.Int32(0)
+        for r in cutlass.range(lane, prefix.shape[0] - 1, 32):
+            mask |= prefix[r] & 7
+        aligned = cute.arch.warp_redux_sync(mask, "or") == 0
+        if lane == 0:
+            pointers[0] = (
+                cutlass.Int64(keys.iterator.toint()) if aligned else cutlass.Int64(0)
+            )
+            pointers[1] = (
+                cutlass.Int64(scales.iterator.toint()) if aligned else cutlass.Int64(0)
+            )
+        for r in cutlass.range(lane, prefix.shape[0] - 1, 32):
+            offsets[r] = prefix[r] if aligned else aligned_base(prefix[r], r)
+
+
+class AlignBlockKeys:
+    """Align request-local candidate blocks in the staged K and scale pool."""
+
+    def __init__(self, local_capacity, direct=False):
+        self.direct = direct
+        self.blocks = min(64 if direct else 512, (local_capacity + 63) // 64)
+
+    @cute.jit
+    def __call__(self, args, stream: cuda.CUstream):
+        self.kernel(*args).launch(
+            grid=(args[0].shape[0] - 1, self.blocks, 1),
+            block=(256, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(self, prefix, keys, scales, packed_keys, packed_scales, pointers):
+        request, tile, _ = cute.arch.block_idx()
+        tid = cute.arch.thread_idx()[0]
+        first = prefix[request]
+        count = prefix[request + 1] - first
+        dst = aligned_base(first, request)
+        if cutlass.const_expr(self.direct):
+            if pointers[0] != 0:
+                count = cutlass.Int32(0)
+        while tile * 64 < count:
+            row = tile * 64 + tid // 4
+            if row < count:
+                col = (tid % 4) * 4
+                src = cute.make_tensor(
+                    (keys.iterator + cutlass.Int64(first + row) * 16 + col).align(16),
+                    cute.make_layout(4),
                 )
-                local_end = cutlass.Int32(0)
-                if row < rows:
-                    local_end = ends[first + row]
-                local_ends[row] = local_end
-            if cutlass.const_expr(self.top_k > 0):
-                if row < limits.shape[0]:
-                    end = cutlass.Int32(0)
-                    if rows > 0 and bad == 0:
-                        end = ends[first + min(row, rows - 1)]
-                    start = cutlass.Int32(0) if row < rows else end
-                    starts[row] = start
-                    limits[row] = end
-                    score_limits[row] = end if end - start > self.top_k else start
-        for f in cutlass.range_constexpr(len(self.fields)):
-            kv, words, width, base, blocks = self.fields[f]
-            if bx >= base and bx < base + blocks:
-                prefix = kp if cutlass.const_expr(kv) else qp
-                first = cutlass.Int64(prefix[request]) * words
-                count = cutlass.Int64(prefix[request + 1] - prefix[request]) * words
-                if cutlass.const_expr(kv and self.direct_sparse_kv):
-                    if ((kp[request] | kp[request + 1]) & 7) == 0:
-                        count = cutlass.Int64(0)
-                i = cutlass.Int64((bx - base) * 256 + tx) * width
-                while i < count:
-                    src = cute.make_tensor(
-                        (sources[f].iterator + (first + i)).align(width * 4),
-                        cute.make_layout(width),
-                    )
-                    dst = cute.make_tensor(
-                        (targets[f].iterator + i).align(width * 4),
-                        cute.make_layout(width),
-                    )
-                    dst.store(src.load())
-                    i += blocks * 256 * width
+                out = cute.make_tensor(
+                    (packed_keys.iterator + cutlass.Int64(dst + row) * 16 + col).align(
+                        16
+                    ),
+                    cute.make_layout(4),
+                )
+                out.store(src.load())
+            row = tile * 64 + tid
+            if tid < 64 and row < count:
+                packed_scales[dst + row] = scales[first + row]
+            tile += self.blocks

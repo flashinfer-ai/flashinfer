@@ -21,10 +21,6 @@ from ._topk_capacity import (
 class _SelectiveStepInputs(_CapacityStepInputs):
     """Stage MXFP4 scales with the same cross-alias checks as Q and weights."""
 
-    @property
-    def num_workers(self):
-        return 1
-
     def input_buffers(self):
         result = super().input_buffers()
         if getattr(self, "q_scale", None) is not None:
@@ -51,6 +47,8 @@ class _CapacitySelectiveTopKPlan:
 
     _supports_packed = False
     _packed_kv_addresses = None
+    _request_kv = None
+    _packed_windows = False
 
     def __init__(
         self,
@@ -58,7 +56,6 @@ class _CapacitySelectiveTopKPlan:
         max_context_length,
         max_chunk_size,
         max_batch_size,
-        max_query_rows_per_request=None,
         num_keys=None,
         device=None,
         num_heads=8,
@@ -73,7 +70,6 @@ class _CapacitySelectiveTopKPlan:
         publish_candidate_blocks=False,
         candidate_capacity=0,
         _candidate_chunk_size=None,
-        max_workers=8,
         deterministic=False,
         sort=False,
     ):
@@ -81,8 +77,6 @@ class _CapacitySelectiveTopKPlan:
             raise TypeError("sort must be bool")
         if type(deterministic) is not bool:
             raise TypeError("deterministic must be bool")
-        if type(max_workers) is not int or not 1 <= max_workers <= 8:
-            raise ValueError("max_workers must be an integer in [1, 8]")
         self._deterministic = deterministic
         self._sort = sort
         if type(publish_candidate_blocks) is not bool:
@@ -123,18 +117,8 @@ class _CapacitySelectiveTopKPlan:
         )
         if max_batch_size > 1 and not self._supports_packed:
             raise ValueError("multiple requests require a packed prefill plan")
-        if max_query_rows_per_request is None:
-            max_query_rows_per_request = max_chunk_size
-        if (
-            type(max_query_rows_per_request) is not int
-            or not 0 < max_query_rows_per_request <= max_chunk_size
-        ):
-            raise ValueError("max_query_rows_per_request must fit max_chunk_size")
-        publisher_rows = (
-            max_chunk_size if max_batch_size == 1 else max_query_rows_per_request
-        )
-        if publish_candidate_blocks and (publisher_rows + 7) // 8 * 8 > 65535:
-            raise ValueError("candidate publication supports at most 65535 query rows")
+        if publish_candidate_blocks and max_batch_size == 1 and max_chunk_size > 65528:
+            raise ValueError("candidate publication supports at most 65528 query rows")
         if type(candidate_capacity) is not int:
             raise TypeError("candidate_capacity must be an int")
         if candidate_capacity not in (0, 2048):
@@ -224,7 +208,9 @@ class _CapacitySelectiveTopKPlan:
             qkv_dtype=qkv_dtype,
             weights_dtype=weights_dtype,
             refresh_type=SelectiveContinuousCapacityRefreshKernel,
-            max_query_rows=max_query_rows_per_request,
+            max_query_rows=min(max_chunk_size, 65528)
+            if publish_candidate_blocks
+            else max_chunk_size,
         )
         self._engines = {}
         self._scale_owners = {}
@@ -272,10 +258,6 @@ class _CapacitySelectiveTopKPlan:
 
     def _refresh_schedules(self):
         pass
-
-    @property
-    def num_workers(self):
-        return 1
 
     def input_buffers(self):
         return self._state.input_buffers()
@@ -360,6 +342,12 @@ class _CapacitySelectiveTopKPlan:
             self._layout(scale),
         )
 
+    def _scoring_pool(self, keys, scale):
+        return keys, scale
+
+    def _discard_pool_metadata(self, key):
+        self._metadata_args.pop(key, None)
+
     def prepare_pool(self, keys, *, k_scale=None, _bindings=()):
         """Warm each K/scale binding; CUDA graphs belong to the caller."""
         _drain_deferred_metadata_modules()
@@ -372,6 +360,7 @@ class _CapacitySelectiveTopKPlan:
             self._state.prepare()
             self._state.refresh()
             if key in self._pool_bindings:
+                self._refresh_schedules()
                 self._engine = self._engines[key]
                 return
             previous_engine = self._engine
@@ -383,12 +372,13 @@ class _CapacitySelectiveTopKPlan:
             self._keys, self._scales = keys, self._k_scale
             try:
                 self._prepare_metadata(keys)
+                score_keys, score_scale = self._scoring_pool(keys, scale)
                 if previous_template[0] is None:
                     from .kernels.selective_topk.api import ThrowawayTopK
 
                     engine = ThrowawayTopK(
                         self._state.q,
-                        keys,
+                        score_keys,
                         self._state.weights,
                         self._candidate_starts
                         if self._candidate_capacity
@@ -396,7 +386,7 @@ class _CapacitySelectiveTopKPlan:
                         self._candidate_ends
                         if self._candidate_capacity
                         else self._ends,
-                        k_scale=self._k_scale,
+                        k_scale=score_scale,
                         q_scale=self._q_scale,
                         top_k=self.top_k,
                         logits_dtype=self._logits_dtype,
@@ -424,15 +414,25 @@ class _CapacitySelectiveTopKPlan:
                         # Validate live rows/scales on replay; capacity padding is inactive.
                         _validate_numerics=False,
                         _kv_base_pointers=self._packed_kv_addresses,
+                        _request_kv=self._request_kv,
+                        _local_ends=self._state.row_ends
+                        if self._packed_windows and self._publish_candidate_blocks
+                        else None,
                         _filter_config=(
                             dict(
                                 publish_blocks=True,
                                 prepare_kv_scales=True,
                                 shared_kv_queries=False,
+                                packed_windows=self._packed_windows,
+                                window_capacity=self._capacity.max_context_length
+                                // self._capacity.compression_ratio,
                             )
                             if self._publish_candidate_blocks
                             else dict(
                                 candidate_chunk_size=self._candidate_chunk_size,
+                                packed_windows=self._packed_windows,
+                                window_capacity=self._capacity.max_context_length
+                                // self._capacity.compression_ratio,
                             )
                         ),
                     )
@@ -445,9 +445,9 @@ class _CapacitySelectiveTopKPlan:
                             self._score_ends,
                         )
                     self._template_engine = engine
-                    self._template_keys, self._template_scales = keys, self._k_scale
+                    self._template_keys, self._template_scales = score_keys, score_scale
                 else:
-                    engine = self._bind_engine(keys, self._k_scale, _bindings)
+                    engine = self._bind_engine(score_keys, score_scale, _bindings)
                 self._engines[key] = self._engine = engine
                 self._prepare_layer_inputs(keys, warmup=True)
                 self._engine.run()
@@ -458,7 +458,7 @@ class _CapacitySelectiveTopKPlan:
                     previous_template
                 )
                 self._engines.pop(key, None)
-                self._metadata_args.pop(key, None)
+                self._discard_pool_metadata(key)
                 raise
             self._scale_owners[key] = self._k_scale
             self._pool_bindings[key] = (keys, ())
@@ -902,12 +902,11 @@ class _CapacitySelectiveTopKPlan:
         return self._repair_error
 
     @property
-    def physical_kv_indptr(self):
-        return self._state.physical_kv_indptr
-
-    @property
     def active_shape(self) -> torch.Tensor:
         return self._state.active_shape
+
+    def _localize_indices(self):
+        pass
 
     def _run_layer(
         self,
@@ -938,6 +937,7 @@ class _CapacitySelectiveTopKPlan:
                 self._engine.run()
             else:
                 self._engine.run(candidate_blocks)
+            self._localize_indices()
             self._check_caller_capture(capturing, "layer execution")
             if out is not None and out.data_ptr() != selected.data_ptr():
                 out.copy_(selected)

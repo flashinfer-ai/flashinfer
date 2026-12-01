@@ -27,9 +27,8 @@ class FP8MQATopKWrapper:
     ``max_batch_size * (max_context_length // compression_ratio)`` physical
     rows. Pad MXFP4 and MXFP8 storage to a multiple of 256 rows.
 
-    ``max_chunk_size`` bounds total Q rows. ``max_query_rows_per_request``
-    bounds each worker's Q rows and defaults to the whole chunk. ``max_workers``
-    (1–8, default 8) caps concurrent scoring workspaces.
+    ``max_chunk_size`` bounds total Q rows. Batched prefill schedules query
+    tiles on the caller's stream.
 
     Model selection uses head count, head dimension, TopK and compression ratio.
     Kimi-K3.1-Pro and GLM-5.3 share a policy. Explicit Qwen selection requires
@@ -65,8 +64,6 @@ class FP8MQATopKWrapper:
         strategy: Literal["selective"] = "selective",
         backend: Literal["cutedsl"] = "cutedsl",
         num_heads: int,
-        max_query_rows_per_request: int | None = None,
-        max_workers: int = 8,
         head_dim=128,
         top_k=512,
         math_mode=None,
@@ -91,8 +88,6 @@ class FP8MQATopKWrapper:
             max_context_length=max_context_length,
             max_chunk_size=max_chunk_size,
             max_batch_size=max_batch_size,
-            max_query_rows_per_request=max_query_rows_per_request,
-            max_workers=max_workers,
             device=device,
             num_heads=num_heads,
             head_dim=head_dim,
@@ -145,8 +140,8 @@ class FP8MQATopKWrapper:
             Extent of the supplied Q storage. Defaults to ``max_chunk_size``.
             Capture a separate run for each supplied row count. The live query
             prefix may change on replay within that extent. Single-request token-only
-            plans can limit K1–K3 to that extent. Packed plans launch each
-            worker at its prepared per-request capacity.
+            plans can limit K1–K3 to that extent. Batched CTAs use device
+            prefixes to map each active query tile to its KV windows.
         next_n : int, optional
             Assert that each request has exactly this many query rows.
         host_length_hints : tuple[torch.Tensor, torch.Tensor], optional
@@ -182,6 +177,7 @@ class FP8MQATopKWrapper:
     ) -> torch.Tensor:
         """Select token TopK from continuous K storage.
 
+        The pair ``(k, k_scale)`` corresponds to the scaled KV input of dense MQA.
         The batch owns a packed K pool. Full-domain scoring uses the current
         request's keys. Candidate consumption gathers keys from that request
         according to the supplied block table.
@@ -282,20 +278,6 @@ class FP8MQATopKWrapper:
     @property
     def repair_error(self):
         return self._capacity_plan.repair_error
-
-    @property
-    def num_workers(self) -> int:
-        """Number of request-scoring workspaces selected for this plan."""
-        return self._capacity_plan.num_workers
-
-    @property
-    def physical_kv_indptr(self):
-        """Read-only CUDA int32 offsets of length ``max_batch_size + 1``.
-
-        After ``plan``, use ``[:B + 1]`` for the current step. The remaining
-        entries repeat the total number of live physical K rows.
-        """
-        return self._capacity_plan.physical_kv_indptr
 
     @property
     def active_shape(self):
