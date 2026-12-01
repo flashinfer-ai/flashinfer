@@ -23,7 +23,10 @@ with ``--cupti`` (and cupti-python installed) the CUPTI kernel-time column is ad
 - NVFP4 (this API): the whole call (decode, plus the split merge when num_splits > 1), default split rule and, with
   ``--sweep``, the best of 1..32 splits;
 - XQA FP8: ``xqa_batch_decode_with_kv_cache`` as vLLM calls it on SM90 (HND FP8 E4M3 cache, bf16 query,
-  bmm1_scale = sm_scale, bmm2_scale = 1), best of the page sizes in ``--xqa-pages``;
+  bmm1_scale = sm_scale, bmm2_scale = 1), best of the page sizes in ``--xqa-pages``, in two columns: the default
+  ``enable_pdl`` (on for SM90, as vLLM calls it) and ``enable_pdl=False``. With PDL on, back-to-back XQA calls in
+  one graph overlap, which makes XQA slower at some shapes; a decode step whose previous kernel is not XQA does not
+  pay that, so the PDL-off column is shown next to the default;
 - FA2 FP8 and FA2 NVFP4: ``BatchDecodeWithPagedKVCacheWrapper(backend="fa2")`` (HND, CUDA-graph wrapper, bf16
   query and output; NVFP4 with ``kv_cache_sf`` block scales), best of the page sizes in ``--fa2-pages`` and of
   ``use_tensor_cores`` in {False, True}.
@@ -100,7 +103,7 @@ def bench_nvfp4(b, s, splits_list, cupti):
     return res
 
 
-def bench_xqa(b, s, page, xqa_ws, cupti):
+def bench_xqa(b, s, page, pdl, xqa_ws, cupti):
     dev = "cuda"
     sm = 1.0 / math.sqrt(D)
     q = torch.randn(b, HQ, D, device=dev, dtype=torch.bfloat16)
@@ -127,6 +130,7 @@ def bench_xqa(b, s, page, xqa_ws, cupti):
             bmm2_scale=1.0,
             out=out,
             kv_layout="HND",
+            enable_pdl=pdl,
         )
 
     run()
@@ -279,9 +283,11 @@ def main():
         "| timing: CUDA graph replay" + (" + CUPTI" if args.cupti else ""),
     )
     print(
-        f"{'B':>4} {'S':>7} | {'nvfp4 default':>20} | {'nvfp4 best':>20} | {'xqa fp8 best':>18} | "
-        f"{'fa2 fp8 best':>22} | {'fa2 nvfp4 best':>22} | ours (default) vs xqa / fa2 fp8 / fa2 nvfp4"
+        f"{'B':>4} {'S':>7} | {'nvfp4 default':>20} | {'nvfp4 best':>20} | {'xqa fp8 (default pdl)':>21} | "
+        f"{'xqa fp8 (pdl off)':>21} | {'fa2 fp8 best':>22} | {'fa2 nvfp4 best':>22} | "
+        "ours (default) vs xqa default / xqa pdl off / fa2 fp8 / fa2 nvfp4"
     )
+    fastest = []  # per shape: fastest FP8 / ours, with XQA at the default PDL and with PDL off
     xqa_pages = [int(x) for x in args.xqa_pages.split(",")]
     fa2_pages = [int(x) for x in args.fa2_pages.split(",")]
     detail = []
@@ -295,8 +301,9 @@ def main():
             (
                 "xqa",
                 lambda r, b=b, s=s: {
-                    pg: bench_xqa(b, s, pg, xqa_ws, args.cupti)
+                    (pg, pdl): bench_xqa(b, s, pg, pdl, xqa_ws, args.cupti)
                     for pg in xqa_pages
+                    for pdl in (True, False)
                     if s % pg == 0
                 },
             ),
@@ -327,18 +334,30 @@ def main():
         r4, r8 = med["nvfp4"], med["xqa"]
         fa2 = {fmt: med.get(f"fa2 {fmt}", {}) for fmt in ("fp8", "nvfp4")}
         best = min(r4, key=lambda k: r4[k][0])
-        pbest, (t_x, _) = _best(r8)
+        pon, (t_xon, _) = _best({k: v for k, v in r8.items() if k[1]})
+        poff, (t_xoff, _) = _best({k: v for k, v in r8.items() if not k[1]})
         k8, (t_f8, _) = _best(fa2["fp8"])
         k4, (t_f4, _) = _best(fa2["nvfp4"])
         t_def, t_best = r4[dflt][0], r4[best][0]
+        fastest.append((b, s, min(t_xon, t_f8) / t_def, min(t_xoff, t_f8) / t_def))
         print(
             f"{b:4d} {s:7d} | {t_def:10.4f} ms (sp {dflt:2d}) | {t_best:10.4f} ms (sp {best:2d}) | "
-            f"{t_x:9.4f} ms ({f'p{pbest:3d}' if pbest is not None else ' n/a'}) | "
+            f"{t_xon:9.4f} ms ({f'p{pon[0]:3d}' if pon is not None else ' n/a'}) | "
+            f"{t_xoff:9.4f} ms ({f'p{poff[0]:3d}' if poff is not None else ' n/a'}) | "
             f"{t_f8:9.4f} ms ({_tag(k8)}) | {t_f4:9.4f} ms ({_tag(k4)}) | "
-            f"{t_x / t_def:5.2f}x {t_f8 / t_def:5.2f}x {t_f4 / t_def:5.2f}x",
+            f"{t_xon / t_def:5.2f}x {t_xoff / t_def:5.2f}x {t_f8 / t_def:5.2f}x {t_f4 / t_def:5.2f}x",
             flush=True,
         )
         detail.append((b, s, r4, r8, fa2, orders, raw))
+    print("\nfastest FP8 (xqa, fa2 fp8) / ours (default):")
+    for b, s, on, off in fastest:
+        print(f"  {b}x{s}: xqa default pdl {on:.2f}x, xqa pdl off {off:.2f}x")
+    if fastest:
+        ons, offs = [f[2] for f in fastest], [f[3] for f in fastest]
+        print(
+            f"  range: xqa default pdl {min(ons):.2f}-{max(ons):.2f}x, "
+            f"xqa pdl off {min(offs):.2f}-{max(offs):.2f}x"
+        )
     print(f"\ndetail (median over {args.rounds} rounds, graph ms / cupti kernel ms):")
     for b, s, r4, r8, fa2, _, raw in detail:
         print(
@@ -347,7 +366,9 @@ def main():
         )
         print(
             f"  {b}x{s} xqa   "
-            + " ".join(f"p{k}={v[0]:.4f}/{v[1]:.4f}" for k, v in r8.items())
+            + " ".join(
+                f"p{k[0]},pdl{int(k[1])}={v[0]:.4f}/{v[1]:.4f}" for k, v in r8.items()
+            )
         )
         for fmt, r in fa2.items():
             print(
