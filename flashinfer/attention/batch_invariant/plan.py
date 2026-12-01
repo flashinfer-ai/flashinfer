@@ -500,9 +500,8 @@ def range_hulls(ranges, tok0: int, q_len: int, tpt: int, kv_len: int) -> tuple:
 
         seg = ranges[tok0 : tok0 + q_len]
         has = seg[:, 0] < seg[:, 1]
-        assert bool(((seg[:, 0] >= 0) & (seg[:, 1] <= kv_len))[has].all()), (
-            f"a range outside the request's keys [0, {kv_len})"
-        )
+        if not bool(((seg[:, 0] >= 0) & (seg[:, 1] <= kv_len))[has].all()):
+            raise ValueError(f"a range outside the request's keys [0, {kv_len})")
         a = np.full(n_blk * tpt, kv_len, dtype=np.int64)
         e = np.zeros(n_blk * tpt, dtype=np.int64)
         a[:q_len] = np.where(has, seg[:, 0], kv_len)
@@ -513,7 +512,10 @@ def range_hulls(ranges, tok0: int, q_len: int, tpt: int, kv_len: int) -> tuple:
     los, his = [kv_len] * n_blk, [0] * n_blk
     for i, (a, e) in enumerate(ranges[tok0 : tok0 + q_len]):
         if a < e:
-            assert a >= 0 and e <= kv_len, (a, e, kv_len)
+            if a < 0 or e > kv_len:
+                raise ValueError(
+                    f"range ({a}, {e}) outside the request's keys [0, {kv_len})"
+                )
             los[i // tpt] = min(los[i // tpt], a)
             his[i // tpt] = max(his[i // tpt], e)
     return los, his

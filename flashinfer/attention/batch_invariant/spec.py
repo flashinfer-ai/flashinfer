@@ -616,8 +616,8 @@ class AttentionSpec:
     def output(self, row: RowSpec, d: int, sinks: bool = False) -> Term:
         st = self.state(row, d)
         if sinks:
-            assert st is not None, (
-                "the sink member is not stated for a row without a visible key"
+            assert row.mask_mode in (MASK_CAUSAL, MASK_NON_CAUSAL), (
+                "the classes whose rows' keys are data have no sink member"
             )
             return output_elem_sink(self.alg, st, self.sink, self.c, self.out_fmt)
         # one epilogue for every mode: a row without a visible key (possible under the key-set mode alone) is +0
@@ -626,8 +626,8 @@ class AttentionSpec:
     def lse(self, row: RowSpec, base: str = "log2", sinks: bool = False) -> Term:
         st = self.state(row, 0)
         if sinks:
-            assert st is not None, (
-                "the sink member is not stated for a row without a visible key"
+            assert row.mask_mode in (MASK_CAUSAL, MASK_NON_CAUSAL), (
+                "the classes whose rows' keys are data have no sink member"
             )
             return lse_term_sink(
                 self.alg, sink_merge(self.alg, st, self.sink, self.c), base
