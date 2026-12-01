@@ -30,7 +30,6 @@ import contextlib
 import logging
 import os
 import pickle
-import select
 import subprocess
 import sys
 import threading
@@ -119,11 +118,16 @@ def _bf16_cute_dsl_precompile_worker(payload):
 #: Set in a worker's environment to the file descriptor of its result pipe;
 #: precompilation is a no-op in workers.
 _WORKER_ENV = "FLASHINFER_BF16_CUTE_DSL_PRECOMPILE_WORKER_FD"
+#: Set in a worker's environment to the PID of the process that started it.
+_PARENT_ENV = "FLASHINFER_BF16_CUTE_DSL_PRECOMPILE_PARENT"
 
 
 def _exit_with_parent() -> None:
-    """End this worker once the process that started it is gone."""
-    parent = os.getppid()
+    """End this worker once the process that started it is gone (also if it
+    was already gone when the worker started)."""
+    parent = int(os.environ[_PARENT_ENV])
+    if os.getppid() != parent:
+        os._exit(1)
 
     def watch():
         while os.getppid() == parent:
@@ -144,6 +148,17 @@ def _worker_main() -> None:
                 return
             pickle.dump(_bf16_cute_dsl_precompile_worker(payload), results)
             results.flush()
+
+
+def _remove_export_temporaries(payload: dict, pid: int) -> None:
+    """Remove the export temporaries a killed worker left for ``payload``
+    (``JitSpecCuteDsl._export`` names them after the writing process)."""
+    module_dir = payload.get("module_dir")
+    if module_dir is None:
+        return
+    for name in (f"{payload['kernel_name']}.o.tmp.{pid}", f"meta.json.tmp.{pid}"):
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(module_dir, name))
 
 
 class _CompileWorkers:
@@ -179,8 +194,17 @@ class _CompileWorkers:
                         [sys.executable, "-c", self._ENTRY],
                         stdin=subprocess.PIPE,
                         pass_fds=(write_fd,),
-                        env=dict(env, **{_WORKER_ENV: str(write_fd)}),
+                        env=dict(
+                            env,
+                            **{
+                                _WORKER_ENV: str(write_fd),
+                                _PARENT_ENV: str(os.getpid()),
+                            },
+                        ),
                     )
+                except BaseException:
+                    os.close(read_fd)
+                    raise
                 finally:
                     os.close(write_fd)
                 self._workers.append((proc, os.fdopen(read_fd, "rb")))
@@ -259,14 +283,18 @@ class _CompileWorkers:
                 if not self._queue:
                     return
                 payload, future = self._queue.popleft()
+            # The whole exchange has a deadline: killing the worker ends a
+            # blocked write or a (partial) read with an error.
+            deadline = threading.Timer(_compile_timeout(), proc.kill)
+            deadline.start()
             try:
                 pickle.dump(payload, proc.stdin)
                 proc.stdin.flush()
-                if not select.select([out], [], [], _compile_timeout())[0]:
-                    raise TimeoutError(f"no result in {_compile_timeout():.0f} s")
                 result = pickle.load(out)
             except Exception as exc:  # noqa: BLE001 -- the worker died or hangs
                 proc.kill()
+                proc.wait()
+                _remove_export_temporaries(payload, proc.pid)
                 self._finish(
                     [(future, (payload["kernel_name"], f"worker failed: {exc!r}"))]
                 )
@@ -284,6 +312,8 @@ class _CompileWorkers:
                         ]
                     )
                 return
+            finally:
+                deadline.cancel()
             self._finish([(future, result)])
 
     def close(self) -> None:
@@ -362,6 +392,9 @@ class _WorkerSlot:
         self._pool = None
         self._failed = False
         self._reported_busy = False
+        #: Requests already queued for the background (see
+        #: ``bf16_cute_dsl_scheduled``).
+        self.scheduled: set = set()
 
     def pool(self):
         """The workers, or None while another process holds the slot or after
@@ -485,6 +518,8 @@ def precompile_bf16_cute_dsl_tactics(requests, device, *, wait: bool = True) -> 
         lambda: _worker_slot(workers, device_index, _precompile_lock()),
     )
     if slot is None:
+        if not wait:  # only the worker scope compiles in the background
+            return
         # Outside an autotune context: workers for this call only. Processes
         # on one cache compile one at a time; disk entries are checked again
         # after the lock, so a waiting process reuses what another published.
@@ -512,3 +547,21 @@ def precompile_bf16_cute_dsl_tactics(requests, device, *, wait: bool = True) -> 
     if wait:
         for future in futures:
             future.result()
+
+
+def bf16_cute_dsl_scheduled(device):
+    """The set of request signatures already queued in the background during
+    the current autotune context for ``device``, or None outside one (nothing
+    is queued in the background there)."""
+    from ..autotuner._resources import get_tuning_resource
+
+    if _get_bf16_cute_dsl_compile_workers() <= 1:
+        return None
+    device_index = get_device_index(device)
+    slot = get_tuning_resource(
+        ("bf16_cute_dsl_compile_workers", device_index),
+        lambda: _worker_slot(
+            _get_bf16_cute_dsl_compile_workers(), device_index, _precompile_lock()
+        ),
+    )
+    return None if slot is None else slot.scheduled

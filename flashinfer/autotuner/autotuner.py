@@ -956,14 +956,17 @@ class TunableRunner(ABC):
         self,
         inputs: List[torch.Tensor],
         profiles: List[OptimizationProfile],
+        tactic_filter: Callable[["TunableRunner", List[Any]], List[Any]],
     ) -> None:
         """Optionally start compile-only work for ``profiles`` in the background.
 
         Called once per tuning call, before the first profile that misses the
         cache is profiled, with that profile and the ones after it. ``inputs``
-        are the caller's inputs, not synthesized ones. It must not block on
-        the compilation, launch GPU work or change what ``get_valid_tactics``
-        returns; ``precompile_tactics`` still runs for every profiled profile.
+        are the caller's inputs, not synthesized ones; ``tactic_filter(runner,
+        tactics)`` drops the tactics the autotuner would not profile (the
+        tactics blocklist). It must not block on the compilation, launch GPU
+        work or change what ``get_valid_tactics`` returns;
+        ``precompile_tactics`` still runs for every profiled profile.
         """
         return None
 
@@ -3597,7 +3600,13 @@ class AutoTuner:
                             # ahead for it and the remaining profiles.
                             for r in runners:
                                 try:
-                                    r.schedule_precompile(inputs, profiles[_step:])
+                                    r.schedule_precompile(
+                                        inputs,
+                                        profiles[_step:],
+                                        functools.partial(
+                                            self._blocklist.filter, custom_op
+                                        ),
+                                    )
                                 except Exception as exc:  # noqa: BLE001 -- a hint only
                                     logger.debug(
                                         "[Autotuner]: schedule_precompile failed for %s: %s",

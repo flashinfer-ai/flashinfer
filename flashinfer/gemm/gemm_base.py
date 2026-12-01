@@ -87,7 +87,10 @@ from .gemm_mm_fp4_cute_dsl import (
     per_token_alpha_mode,
     precompile_mm_fp4_tactics,
 )
-from .gemm_bf16_cute_dsl_precompile import precompile_bf16_cute_dsl_tactics
+from .gemm_bf16_cute_dsl_precompile import (
+    bf16_cute_dsl_scheduled,
+    precompile_bf16_cute_dsl_tactics,
+)
 from .gemm_mm_mxfp8_precompile import precompile_mm_mxfp8_tactics
 from .mxfp8_smallm_sm107 import (
     SpecializedMxfp8SmallMRunner,
@@ -3442,12 +3445,12 @@ class _CuteDSLBf16Runner(TunableRunner):
         self,
         inputs: List[torch.Tensor],
         profiles: List[OptimizationProfile],
+        tactic_filter,
     ) -> None:
         """Queue the kernels every runner of the backend will compile for
         ``profiles``, profile by profile, so the workers compile while earlier
         profiles are profiled. The runners share the workers; the first one
-        called queues for all of them."""
-        global _cute_dsl_bf16_scheduled
+        called in an autotune context queues for all of them."""
         signature = (
             tuple(
                 (tuple(t.shape), t.stride(), t.dtype) if torch.is_tensor(t) else t
@@ -3455,16 +3458,19 @@ class _CuteDSLBf16Runner(TunableRunner):
             ),
             tuple(p.get_opt_shapes() for p in profiles),
         )
-        if signature == _cute_dsl_bf16_scheduled:
+        scheduled = bf16_cute_dsl_scheduled(inputs[0].device)
+        if scheduled is None or signature in scheduled:
             return
-        _cute_dsl_bf16_scheduled = signature
+        scheduled.add(signature)
         try:
             runners = _cute_dsl_bf16_runners(inputs)
             requests = []
             for profile in profiles:
                 tensors = _profile_shaped_inputs(inputs, profile)
                 for runner in runners:
-                    tactics = runner.get_valid_tactics(tensors, profile)
+                    tactics = tactic_filter(
+                        runner, runner.get_valid_tactics(tensors, profile)
+                    )
                     if tactics:
                         requests += runner._compile_requests(
                             tensors, [tactic for tactic in tactics if tactic != -1]
@@ -3472,14 +3478,11 @@ class _CuteDSLBf16Runner(TunableRunner):
             if requests:
                 precompile_bf16_cute_dsl_tactics(requests, inputs[0].device, wait=False)
         except Exception as exc:
+            scheduled.discard(signature)  # a later call may try again
             logger.warning(
                 "BF16 CuTe-DSL precompile scheduling failed; compiling on demand: %s",
                 exc,
             )
-
-
-#: Inputs and profiles last passed to ``_CuteDSLBf16Runner.schedule_precompile``.
-_cute_dsl_bf16_scheduled = None
 
 
 def _profile_shaped_inputs(

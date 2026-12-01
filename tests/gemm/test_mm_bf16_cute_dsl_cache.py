@@ -196,23 +196,35 @@ def test_concurrent_processes_share_one_cache(tmp_path, monkeypatch):
     # their workers) once the compile logs fill them.
     logs = [tmp_path / f"tune{i}.log" for i in range(3)]
     procs = []
-    for log in logs:
-        with open(log, "w") as out:
-            procs.append(
-                subprocess.Popen(
-                    [sys.executable, "-c", _TUNE],
-                    env=env,
-                    stdout=out,
-                    stderr=subprocess.STDOUT,
-                )
-            )
-    tuners = {proc.pid for proc in procs}
     peak = 0
-    while any(proc.poll() is None for proc in procs):
-        peak = max(peak, len(_live_workers(tuners)))
-        time.sleep(0.05)
+    deadline = time.monotonic() + 1200
+    try:
+        for log in logs:
+            with open(log, "w") as out:
+                procs.append(
+                    subprocess.Popen(
+                        [sys.executable, "-c", _TUNE],
+                        env=env,
+                        stdout=out,
+                        stderr=subprocess.STDOUT,
+                    )
+                )
+        tuners = {proc.pid for proc in procs}
+        while any(proc.poll() is None for proc in procs):
+            if time.monotonic() > deadline:
+                pytest.fail(
+                    "tuning processes did not finish:\n"
+                    + "\n".join(log.read_text()[-2000:] for log in logs)
+                )
+            peak = max(peak, len(_live_workers(tuners)))
+            time.sleep(0.05)
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
     for proc, log in zip(procs, logs, strict=True):
-        assert proc.wait() == 0, log.read_text()
+        assert proc.returncode == 0, log.read_text()
     # One set of workers for all processes on the cache, never more.
     assert 0 < peak <= 2
     # Every kernel was published once under its name, without temporaries.
@@ -468,10 +480,12 @@ def test_schedule_queues_what_profiling_requests(tmp_path, monkeypatch):
     monkeypatch.setattr(cute_dsl_core, "get_tmpdir", lambda: tmp_path)
     monkeypatch.setattr(pre, "_get_bf16_cute_dsl_compile_workers", lambda: 2)
     monkeypatch.delenv("FLASHINFER_CUTE_DSL_DISABLE_CACHE", raising=False)
-    monkeypatch.setattr(gemm_base, "_cute_dsl_bf16_scheduled", None)
     submits = []
 
     class FakeWorkers:
+        def __init__(self):
+            self.scheduled = set()
+
         def __len__(self):
             return 2
 
@@ -485,9 +499,10 @@ def test_schedule_queues_what_profiling_requests(tmp_path, monkeypatch):
                 future.set_result((payload["kernel_name"], None))
             return futures
 
+    scope = FakeWorkers()  # one autotune context
     monkeypatch.setattr(
         "flashinfer.autotuner._resources.get_tuning_resource",
-        lambda key, factory: FakeWorkers(),
+        lambda key, factory: scope,
     )
     a = torch.randn(2, K, device="cuda", dtype=torch.bfloat16)
     b = (torch.randn(N, K, device="cuda", dtype=torch.bfloat16) * 0.05).t()
@@ -499,9 +514,13 @@ def test_schedule_queues_what_profiling_requests(tmp_path, monkeypatch):
     with autotune(tuning_buckets=(1, 4, 16, 32), round_up=True):
         config = tuner._apply_tuning_overrides(gemm_base._BF16_GEMM_SM100_TUNING_CONFIG)
         profiles = tuner._generate_optimization_profiles(config, inputs)
-        runners[0].schedule_precompile(inputs, profiles)
+
+        def keep(runner, tactics):
+            return tactics
+
+        runners[0].schedule_precompile(inputs, profiles, keep)
         for runner in runners[1:]:  # the other runners add nothing
-            runner.schedule_precompile(inputs, profiles)
+            runner.schedule_precompile(inputs, profiles, keep)
         assert len(submits) == 1 and submits[0][0] is False
         scheduled = submits[0][1]
         assert len(scheduled) == len(set(scheduled))
@@ -518,6 +537,16 @@ def test_schedule_queues_what_profiling_requests(tmp_path, monkeypatch):
                         )
                     )
     assert scheduled == list(dict.fromkeys(expected))
+    # A new autotune context schedules again.
+    scope = FakeWorkers()
+    with autotune(tuning_buckets=(1, 4, 16, 32), round_up=True):
+        runners[0].schedule_precompile(inputs, profiles, keep)
+    assert len(submits) == 2 and submits[1][1] == scheduled
+    # Tactics the filter (the blocklist) drops are not queued.
+    scope = FakeWorkers()
+    with autotune(tuning_buckets=(1, 4, 16, 32), round_up=True):
+        runners[0].schedule_precompile(inputs, profiles, lambda runner, tactics: [])
+    assert len(submits) == 2
 
 
 def _disk_names(requests):
@@ -538,7 +567,7 @@ def _object_sms(path):
     sms = set()
     start = data.find(b"\x7fELF", 1)
     while start > 0:
-        if data[start + 4] == 2 and len(data) > start + 52:
+        if len(data) >= start + 52 and data[start + 4] == 2:
             (machine,) = struct.unpack_from("<H", data, start + 18)
             if machine == 190:  # EM_CUDA
                 (flags,) = struct.unpack_from("<I", data, start + 48)
@@ -593,14 +622,23 @@ def test_broken_workers_fail_their_kernels_and_exit(entry, monkeypatch):
 
 _TUNE_BROKEN_WORKERS = (
     "from flashinfer.gemm import gemm_bf16_cute_dsl_precompile as pre\n"
-    "pre._CompileWorkers._ENTRY = 'import sys; sys.exit(3)'\n"
+    "pre._CompileWorkers._ENTRY = ("
+    "'import os, pathlib, sys; "
+    'pathlib.Path(os.environ["BROKEN_WORKER_MARKER"]).touch(); sys.exit(3)\')\n'
 ) + _TUNE
 
 
-def test_autotune_compiles_in_process_when_workers_fail(tmp_path):
+def test_autotune_compiles_in_process_when_workers_fail(tmp_path, monkeypatch):
     """Tuning still completes, with correct results, when every worker dies."""
-    env = _env(tmp_path, FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS="2")
+    _require_two_workers(monkeypatch)
+    marker = tmp_path / "worker_started"
+    env = _env(
+        tmp_path,
+        FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS="2",
+        BROKEN_WORKER_MARKER=str(marker),
+    )
     result = _run(_TUNE_BROKEN_WORKERS, env)
+    assert marker.exists()  # workers were started (and died)
     assert len(result["builds"]) == len(_artifacts(tmp_path)) > 4
     assert result["children"] == 0
 
