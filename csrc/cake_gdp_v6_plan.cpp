@@ -3035,22 +3035,61 @@ CAKE_ZX_NO_CONTRACT bool ZxTableInto(Vec<int32_t>& out, size_t prefix, const Vec
           groups.push_back({rv[p], p, u, 2 * t, std::min(run, ntile - t)});
     }
     // each group to the CTA that can start it first: the lowest-index CTA free by its readiness (a
-    // bit set), else the earliest free one (then the lowest index; a heap); readiness never
-    // decreases along the groups
+    // bit set), else the earliest free one (then the lowest index); readiness never decreases along
+    // the groups. The CTAs wait in (free time, index) order: a heap of their first free times, and
+    // per tile count nb a FIFO of the CTAs that took a group of nb tiles (free at the group's start
+    // plus tau nb). The groups' starts never decrease, so each FIFO is pushed in (time, index)
+    // order (a push that rounds onto an equal time with a lower index is sorted in place), and the
+    // earliest waiting CTA is the least of the heap's top and the FIFOs' heads: the heap's order,
+    // in O(run) per group.
     using FreeCta = std::pair<double, i64>;
-    std::vector<FreeCta> heap_store;
-    heap_store.reserve(grid);
-    std::priority_queue<FreeCta, std::vector<FreeCta>, std::greater<FreeCta>> waiting(
-        std::greater<FreeCta>(), std::move(heap_store));
+    Vec<FreeCta> heap;
+    heap.reserve(grid);
+    for (i64 c = 0; c < grid; ++c) heap.push_back({free[c], c});
+    std::make_heap(heap.begin(), heap.end(), std::greater<FreeCta>());
+    const size_t nq = static_cast<size_t>(run);
+    Vec<Vec<FreeCta>> fifo(nq);
+    Vec<size_t> fhead(nq, 0);
+    for (auto& f : fifo) f.reserve(groups.size());
+    // the queue of the earliest waiting CTA (nq: the heap), or -1 when none waits
+    auto least = [&]() -> i64 {
+      i64 at = heap.empty() ? -1 : static_cast<i64>(nq);
+      const FreeCta* best = heap.empty() ? nullptr : &heap.front();
+      for (size_t k = 0; k < nq; ++k) {
+        if (fhead[k] == fifo[k].size()) continue;
+        const FreeCta& h = fifo[k][fhead[k]];
+        if (best == nullptr || h < *best) {
+          best = &h;
+          at = static_cast<i64>(k);
+        }
+      }
+      return at;
+    };
+    auto top = [&](i64 at) -> const FreeCta& {
+      return at == static_cast<i64>(nq) ? heap.front() : fifo[at][fhead[at]];
+    };
+    auto pop = [&](i64 at) {
+      if (at == static_cast<i64>(nq)) {
+        std::pop_heap(heap.begin(), heap.end(), std::greater<FreeCta>());
+        heap.pop_back();
+      } else {
+        ++fhead[at];
+      }
+    };
+    auto push = [&](i64 nb, double t, i64 c) {
+      Vec<FreeCta>& f = fifo[nb - 1];
+      f.push_back({t, c});
+      for (size_t i = f.size() - 1; i > fhead[nb - 1] && f[i] < f[i - 1]; --i)
+        std::swap(f[i], f[i - 1]);
+    };
     Vec<uint64_t> ready((grid + 63) / 64, 0);
     i64 nready = 0;
-    for (i64 c = 0; c < grid; ++c) waiting.push({free[c], c});
     for (const Group& g : groups) {
-      while (!waiting.empty() && waiting.top().first <= g.rd) {
-        const i64 c = waiting.top().second;
+      for (i64 at = least(); at >= 0 && top(at).first <= g.rd; at = least()) {
+        const i64 c = top(at).second;
         ready[c >> 6] |= uint64_t{1} << (c & 63);
         ++nready;
-        waiting.pop();
+        pop(at);
       }
       double best;
       i64 c;
@@ -3062,11 +3101,13 @@ CAKE_ZX_NO_CONTRACT bool ZxTableInto(Vec<int32_t>& out, size_t prefix, const Vec
         --nready;
         best = g.rd;
       } else {
-        c = waiting.top().second;
-        best = waiting.top().first;
-        waiting.pop();
+        const i64 at = least();
+        c = top(at).second;
+        best = top(at).first;
+        pop(at);
       }
-      waiting.push({best + tau * g.nb, c});
+      TVM_FFI_ICHECK(g.nb >= 1 && g.nb <= run) << "cake_gdp_v6_plan: zx group size";
+      push(g.nb, best + tau * g.nb, c);
       for (i64 t = 0; t < g.nb; ++t) put(c, tile_word(g.u, g.p, g.b0 + 2 * t));
     }
   }
@@ -3138,14 +3179,10 @@ tvm::ffi::Bytes ZxTable(tvm::ffi::Bytes offsets, int64_t width, int64_t q, int64
 // classes of the arch in table order) whose heads, 1-token count and length range hold it) and its
 // ZX table. The result: [q, class index] (q -1: no class), then ``ZxTable``'s words when the
 // class's layout fits.
-tvm::ffi::Bytes ZxRoute(tvm::ffi::Bytes offsets, int64_t width, int64_t H, int64_t sm,
-                        int64_t total, tvm::ffi::Bytes class_words, tvm::ffi::Bytes rate_words) {
-  tls_arena.Reset();
-  const Vec<i64> cu = ReadInts(offsets, width, "offsets");
-  const Vec<i64> cls = ReadInts(class_words, 8, "zx classes");
-  const Vec<i64> rt = ReadInts(rate_words, 8, "zx rates");
-  TVM_FFI_ICHECK(cls.size() % 12 == 0 && rt.size() == 6) << "cake_gdp_v6_plan: zx words";
-  Vec<int32_t> out(2, -1);
+// The class of a call (``_zx_match``): ``(q, class index)`` of one sequence of more than one token
+// beside 1-token ones in the first of ``cls`` (12 words each) whose heads, 1-token count and length
+// range hold it, else ``(-1, -1)``.
+std::pair<i64, i64> ZxClass(const Vec<i64>& cu, i64 H, i64 total, const Vec<i64>& cls) {
   const i64 N = static_cast<i64>(cu.size()) - 1;
   auto clamp = [&](i64 c) { return std::min(std::max<i64>(c, 0), total); };
   i64 start = N >= 0 ? clamp(cu[0]) : 0, q = -1, length = 0, ones = 0;
@@ -3156,23 +3193,82 @@ tvm::ffi::Bytes ZxRoute(tvm::ffi::Bytes offsets, int64_t width, int64_t H, int64
     if (ln == 1) {
       ++ones;
     } else if (q >= 0 || ln == 0) {
-      return Words(out);
+      return {-1, -1};
     } else {
       q = i - 1;
       length = ln;
     }
   }
-  if (q < 0) return Words(out);
+  if (q < 0) return {-1, -1};
   const i64 ncls = static_cast<i64>(cls.size()) / 12;
   for (i64 k = 0; k < ncls; ++k) {
     const i64* c = cls.data() + 12 * k;
-    if (c[0] == H && c[3] <= ones && ones <= c[4] && c[1] <= length && length <= c[2]) {
-      out[0] = static_cast<int32_t>(q);
-      out[1] = static_cast<int32_t>(k);
-      ZxTableInto(out, 2, cu, q, H, sm, total, c, rt);
-      return Words(out);
-    }
+    if (c[0] == H && c[3] <= ones && ones <= c[4] && c[1] <= length && length <= c[2])
+      return {q, k};
   }
+  return {-1, -1};
+}
+
+// ZX ROUTE in one call: the class of a call (``ZxClass``) and its ZX table. The result: [q, class
+// index] (q -1: no class), then ``ZxTable``'s words when the class's layout fits.
+tvm::ffi::Bytes ZxRoute(tvm::ffi::Bytes offsets, int64_t width, int64_t H, int64_t sm,
+                        int64_t total, tvm::ffi::Bytes class_words, tvm::ffi::Bytes rate_words) {
+  tls_arena.Reset();
+  const Vec<i64> cu = ReadInts(offsets, width, "offsets");
+  const Vec<i64> cls = ReadInts(class_words, 8, "zx classes");
+  const Vec<i64> rt = ReadInts(rate_words, 8, "zx rates");
+  TVM_FFI_ICHECK(cls.size() % 12 == 0 && rt.size() == 6) << "cake_gdp_v6_plan: zx words";
+  Vec<int32_t> out(2, -1);
+  const auto [q, k] = ZxClass(cu, H, total, cls);
+  if (q < 0) return Words(out);
+  out[0] = static_cast<int32_t>(q);
+  out[1] = static_cast<int32_t>(k);
+  ZxTableInto(out, 2, cu, q, H, sm, total, cls.data() + 12 * k, rt);
+  return Words(out);
+}
+
+// A routed call's launch in one call (``prefill_v6_launch``): the class of the call
+// (``ZxClass``), its ZX table and the launch of ``V6Launch`` under ``flags`` (which hold neither
+// the slow-gate pass nor the plan-only bit: a routed batch takes neither the pass nor hybrid
+// rows), as one item table. The result (int32 words): [q, class index] (q -1: no class, nothing
+// else); when the class's layout fits, ``ZxTable``'s five header words, then the call's item table
+// (the ZX table's words, zeros up to a multiple of ``align`` words, the C program's item words),
+// then the five header words of ``V6Launch`` (candidate, split, grid, rows, words); else nothing
+// more (the caller plans the C program alone).
+tvm::ffi::Bytes V6ZxLaunch(tvm::ffi::Bytes offsets, int64_t width, int64_t num_heads,
+                           int64_t num_householder, int64_t sm_count, int64_t total_tokens,
+                           tvm::ffi::Bytes params, int64_t flags, tvm::ffi::Bytes class_words,
+                           tvm::ffi::Bytes rate_words, int64_t align) {
+  tls_arena.Reset();
+  TVM_FFI_ICHECK(!(flags & (kPlanOnly | kE2 | kE2Force)))
+      << "cake_gdp_v6_plan: a routed launch takes neither the plan-only bit nor the slow-gate pass";
+  TVM_FFI_ICHECK(align > 0) << "cake_gdp_v6_plan: zx table alignment";
+  const Vec<i64> cu = ReadInts(offsets, width, "offsets");
+  TVM_FFI_ICHECK(cu.size() >= 2) << "cake_gdp_v6_plan: at least two offsets";
+  TVM_FFI_ICHECK(sm_count > 0 && num_heads > 0 && num_householder > 0)
+      << "cake_gdp_v6_plan: positive heads, householder steps and SM count";
+  const Vec<i64> cls = ReadInts(class_words, 8, "zx classes");
+  const Vec<i64> rt = ReadInts(rate_words, 8, "zx rates");
+  TVM_FFI_ICHECK(cls.size() % 12 == 0 && rt.size() == 6) << "cake_gdp_v6_plan: zx words";
+  Vec<int32_t> out(2, -1);
+  const auto [q, k] = ZxClass(cu, num_heads, total_tokens, cls);
+  if (q < 0) return Words(out);
+  out[0] = static_cast<int32_t>(q);
+  out[1] = static_cast<int32_t>(k);
+  if (!ZxTableInto(out, 2, cu, q, num_heads, sm_count, total_tokens, cls.data() + 12 * k, rt))
+    return Words(out);
+  // the C program's launch, as ``V6Launch`` plans it under these flags
+  Vec<i64> E;
+  Params P = ReadParams(params, nullptr);
+  Batch bt = MakeBatch(cu, num_heads, num_householder, sm_count, total_tokens);
+  const E2Route route = RouteE2(P, E, bt, flags);
+  Choice choice = Choose(P, bt, true, nullptr, false, route.kind == kE2Few);
+  Vec<int32_t> words(5);
+  AppendItems(choice, cu, sm_count, flags, words);
+  const size_t at = 7, nzx = out.size() - at;
+  out.resize(at + (nzx + align - 1) / align * align, 0);
+  out.insert(out.end(), words.begin() + 5, words.end());
+  out.insert(out.end(), words.begin(), words.begin() + 5);
   return Words(out);
 }
 
@@ -3187,3 +3283,4 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_hybrid_pair, V6HybridPair);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_release_hook, V6ReleaseHook);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(zx_table, ZxTable);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(zx_route, ZxRoute);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_zx_launch, V6ZxLaunch);

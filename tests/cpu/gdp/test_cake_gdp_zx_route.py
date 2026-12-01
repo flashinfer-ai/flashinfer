@@ -260,7 +260,7 @@ def test_the_native_zx_route_is_the_python_match_and_table(arch):
     """The one-call native zx_route (the launch's): the class of ``_zx_match`` and the table of ``_zx_table``, bit for
     bit, for every class at its bounds and for batches of no class."""
     native = loader._v6_native_module()
-    route = loader._zx_native_route(native)
+    route = loader._zx_native_route(native)[0]
     if route is None:
         pytest.skip("the native Blackwell prefill planner does not build here")
     rng = random.Random(11)
@@ -319,9 +319,105 @@ def test_the_native_zx_route_is_the_python_match_and_table(arch):
     assert hits >= len(loader.ZX_CLASSES[arch]), hits
 
 
+@pytest.mark.parametrize("arch", ARCHES)
+def test_the_native_joint_launch_is_the_route_and_the_plan(arch):
+    """The one-call native v6_zx_launch (a routed launch's): the class and ZX table of zx_route and the launch of
+    v6_launch without the slow-gate pass, bit for bit, as one item table (the ZX table's words, zeros up to the
+    table alignment, the plan's item words) with the plan's header last; a batch of no class returns the class words
+    alone."""
+    native = loader._v6_native_module()
+    route, joint = loader._zx_native_route(native)
+    if route is None or joint is None:
+        pytest.skip("the native Blackwell prefill planner does not build here")
+    _builds, flags, _rows = loader._v6_launch_builds(arch, "f32", False)
+    rng = random.Random(13)
+    hits = 0
+    for cls in loader.ZX_CLASSES[arch]:
+        H, lo, hi, dmin, dmax = cls[:5]
+        head, tail = loader._V6_NATIVE_PARAM_PARTS[arch]
+        params = head + loader._V6_INT64.pack(loader.split_span_min(H, arch)) + tail
+        batches = [
+            [1] * at + [L] + [1] * (d - at)
+            for L in (lo, (lo + hi) // 2, hi)
+            for d in (dmin, dmax)
+            for at in {0, d, rng.randint(0, d)}
+        ] + [[hi, 64], [1] * dmin + [hi + 1], [1, 1]]
+        for lengths in batches:
+            cu = _cu(lengths)
+            for sm in (SMS[arch], 100):
+                args = (_bytes(cu), 8, H, 3, sm, cu[-1], params, flags)
+                got = joint(
+                    *args,
+                    loader._ZX_ROUTE_WORDS[arch],
+                    loader._ZX_RATE_WORDS[arch],
+                    loader.ZX_TABLE_ALIGN_WORDS,
+                )
+                want = route(
+                    _bytes(cu),
+                    8,
+                    H,
+                    sm,
+                    cu[-1],
+                    loader._ZX_ROUTE_WORDS[arch],
+                    loader._ZX_RATE_WORDS[arch],
+                )
+                head_size = loader._ZX_ROUTE_HEAD.size
+                assert got[:head_size] == want[:head_size], (lengths, sm)
+                if len(want) == head_size:
+                    assert len(got) == head_size, (lengths, sm)
+                    continue
+                hits += 1
+                plan = native.v6_launch(*args)
+                nplan = loader._V6_NATIVE_HEADER.size
+                zx = want[head_size:]
+                align = 4 * loader.ZX_TABLE_ALIGN_WORDS
+                nzx = len(zx) - loader._ZX_NATIVE_HEADER.size
+                padded = -(-nzx // align) * align
+                assert got[head_size:] == (
+                    zx + bytes(padded - nzx) + plan[nplan:] + plan[:nplan]
+                ), (lengths, sm)
+    assert hits >= len(loader.ZX_CLASSES[arch]), hits
+
+
+@pytest.mark.parametrize("arch", ARCHES)
+def test_a_routed_launch_is_the_launch_of_the_route_and_the_plan(arch, route_on):
+    """prefill_v6_launch of a class batch from the one native call is the launch the separate route and plan calls
+    give (program, candidate, grid, rows, item words, flags and every field of the ZX launch)."""
+    sm = SMS[arch]
+    for cls in loader.ZX_CLASSES[arch]:
+        H, hi, d = cls[0], cls[2], cls[4]
+        cu = _cu([1] * d + [hi])
+        kw = dict(
+            num_heads=H,
+            num_householder=3,
+            sm_count=sm,
+            arch=arch,
+            total_tokens=cu[-1],
+            hybrid=True,
+        )
+        got = loader.prefill_v6_launch(cu, **kw)
+        loader.clear_plan_caches()
+        saved = loader._ZX_NATIVE_ROUTE[:]
+        try:
+            loader._ZX_NATIVE_ROUTE[:] = [
+                loader._v6_native_module(),
+                (loader._zx_native_route(loader._v6_native_module())[0], None),
+            ]
+            want = loader.prefill_v6_launch(cu, **kw)
+        finally:
+            loader._ZX_NATIVE_ROUTE[:] = saved
+            loader.clear_plan_caches()
+        assert want.zx is not None and got.zx is not None, cls
+        assert got[:6] == want[:6] and got[6:10] == want[6:10], cls
+        assert tuple(got.zx[:3]) == tuple(want.zx[:3]) and got.zx[4:10] == want.zx[4:10]
+        assert bytes(got.zx.words) == bytes(want.zx.words)
+        assert bytes(got.zx.joint) == bytes(want.zx.joint) and got.zx.at == want.zx.at
+        assert got.zx[12:] == want.zx[12:]
+
+
 def _tiles(zx):
     """Every correction tile word of a ZX table and each CTA's tiles."""
-    words = array.array("i", zx.words)
+    words = array.array("i", bytes(zx.words))
     n = 4 * zx.num_items
     N = words[n]
     t = n + 1 + N + 1
@@ -344,7 +440,7 @@ def test_each_table_covers_every_block_once(arch):
         assert zx is not None, cls
         h, ns, P, tiles, offs, roles = _tiles(zx)
         assert h == H and ns == cls[5] and offs[0] == 0 and offs[-1] == len(tiles)
-        words = array.array("i", zx.words)
+        words = array.array("i", bytes(zx.words))
         spans = {}
         for i in range(zx.num_items):
             seq, head, cut, span = words[4 * i : 4 * i + 4]
@@ -424,7 +520,7 @@ def test_a_routed_batch_launches_the_plan_and_the_zx_program(arch, route_on):
                 and 1 <= zx.grid <= sm
                 and zx.q == d
             )
-            words = array.array("i", zx.words)
+            words = array.array("i", bytes(zx.words))
             rows = [tuple(words[4 * i : 4 * i + 4]) for i in range(zx.num_items)]
             seen = {(r[0], r[1] & 0xFFFF) for r in rows}
             assert seen == {(s, h) for s in range(len(lengths)) for h in range(H)}
