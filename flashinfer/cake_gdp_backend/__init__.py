@@ -2120,11 +2120,11 @@ def _run_hopper_pool(
 # A table first seen during capture is copied inside the graph from a pinned buffer; both are kept as long as the
 # process, but that table is never served to another call: its memory holds the table only once the graph has
 # replayed, so a later eager call or another capture of the same batch makes its own complete copy.
-_ITEM_TABLES_EAGER: collections.OrderedDict[tuple[int, bytes], torch.Tensor] = (
+_ITEM_TABLES_EAGER: collections.OrderedDict[tuple[int, object], torch.Tensor] = (
     collections.OrderedDict()
 )
 _ITEM_TABLES_EAGER_MAX = 64
-_ITEM_TABLES_CAPTURED: dict[tuple[int, bytes], torch.Tensor] = {}
+_ITEM_TABLES_CAPTURED: dict[tuple[int, object], torch.Tensor] = {}
 _ITEM_TABLES_IN_GRAPHS: list[tuple[torch.Tensor, torch.Tensor]] = []
 _COPY_STREAMS: dict[int, torch.cuda.Stream] = {}
 
@@ -2210,7 +2210,7 @@ def _release_split_workspaces() -> None:
     _SPLIT_WS_IN_GRAPHS[:] = [x for x in _SPLIT_WS_IN_GRAPHS if id(x[0]) not in gone]
     for key in [k for k, (buf, _zero) in _SPLIT_WS_CAPTURED.items() if id(buf) in gone]:
         del _SPLIT_WS_CAPTURED[key]
-    for key in [k for k, bufs in _ZX_BUFS_CAPTURED.items() if id(bufs[0]) in gone]:
+    for key in [k for k, bufs in _ZX_BUFS_CAPTURED.items() if id(bufs.route) in gone]:
         del _ZX_BUFS_CAPTURED[key]
 
 
@@ -2264,48 +2264,103 @@ def _split_workspace(
     return buf[4 * (zero - flag_words) : 4 * (zero + echo_words)]
 
 
-# ZX ROUTE (see the registry): a routed call's route words (the C program's item table, the ZX program's tensormap slots
-# and the mode word after them) and the ZX program's tile workspace and workspace. As the split workspace: eager calls
-# take the resident buffers of their (device, stream), replaced by larger ones on demand; a CUDA graph capture takes the
-# warmed buffers of the capturing stream (else buffers of its own), shared by the capture's routed calls on that stream
-# (stream-ordered) and kept until the graph is released. No buffer needs zeros at the launch: the probe writes the
-# route words and, on a slow call, zeroes the workspace's flag words; every other word is scratch the launch writes
-# before it reads.
-_ZX_BUFS_EAGER: dict[
-    tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]
-] = {}
-_ZX_BUFS_CAPTURED: dict[
-    tuple[int, int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]
-] = {}
+# ZX ROUTE (see the registry): a routed call's route words (the ZX program's tensormap slots, the mode word after them
+# and the probe's copy of the C program's item table) and the ZX program's tile workspace and workspace. As the split
+# workspace: eager calls take the resident buffers of their (device, stream), replaced by larger ones on demand; a CUDA
+# graph capture takes the warmed buffers of the capturing stream (else buffers of its own), shared by the capture's
+# routed calls on that stream (stream-ordered) and kept until the graph is released. No buffer needs zeros at the
+# launch: the probe writes the route words and, on a slow call, zeroes the workspace's flag words; every other word is
+# scratch the launch writes before it reads.
+_ZX_SLOT_WORDS = (
+    _loader.ZX_TMAP_SLOT_BYTES // 4
+)  # one tensormap slot of the ZX program (int32 words)
+
+
+class _ZxBufs:
+    """The buffers of routed launches. ``route`` (int32): words ``0 .. 32 slots`` the ZX program's tensormap slots
+    (32 words each; a launch of ``grid`` CTAs takes the last ``32 grid`` of them), word ``32 slots`` the mode word,
+    from word ``32 slots + 32`` the probe's copy of the C program's item table (``ctab``); ``tws`` / ``cws`` (uint8) the ZX
+    program's tile workspace and workspace. The views and addresses are made once per buffer (none per call)."""
+
+    __slots__ = (
+        "route",
+        "tws",
+        "cws",
+        "slots",
+        "ctab",
+        "ctab_ptr",
+        "ctab_words",
+        "mode",
+        "cws_ptr",
+        "tmaps",
+    )
+
+    def __init__(self, route, tws, cws, slots):
+        self.route, self.tws, self.cws, self.slots = route, tws, cws, slots
+        m = _ZX_SLOT_WORDS * slots
+        self.ctab = route[m + 32 :]
+        self.ctab_ptr = self.ctab.data_ptr()
+        self.ctab_words = self.ctab.numel()
+        self.mode = route.data_ptr() + 4 * m
+        self.cws_ptr = cws.data_ptr()
+        self.tmaps: dict[int, torch.Tensor] = {}
+
+    def tmap(self, grid: int) -> torch.Tensor:
+        """The tensormap slots of a ZX launch of ``grid`` CTAs and the mode word after them (uint8)."""
+        view = self.tmaps.get(grid)
+        if view is None:
+            m = _ZX_SLOT_WORDS * self.slots
+            view = self.tmaps[grid] = self.route.view(torch.uint8)[
+                4 * (m - _ZX_SLOT_WORDS * grid) : 4 * m + 4
+            ]
+        return view
+
+    def fits(self, ctab_words: int, slots: int, tws_bytes: int, cws_bytes: int) -> bool:
+        return (
+            self.slots >= slots
+            and self.ctab_words >= ctab_words
+            and self.tws.numel() >= tws_bytes
+            and self.cws.numel() >= cws_bytes
+        )
+
+
+_ZX_BUFS_EAGER: dict[tuple[int, int], _ZxBufs] = {}
+_ZX_BUFS_CAPTURED: dict[tuple[int, int, int], _ZxBufs] = {}
 
 
 def _zx_buffers(
     device: torch.device,
-    route_words: int,
+    ctab_words: int,
+    slots: int,
     tws_bytes: int,
     cws_bytes: int,
     stream: torch.cuda.Stream,
     capturing: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """``(route words int32, tile workspace uint8, workspace uint8)`` of a routed launch (buffers of at least the
-    sizes asked).  ``stream`` is the current stream of ``device`` and ``capturing`` whether it captures."""
-
-    def fits(bufs):
-        return (
-            bufs is not None
-            and bufs[0].numel() >= route_words
-            and bufs[1].numel() >= tws_bytes
-            and bufs[2].numel() >= cws_bytes
-        )
+) -> _ZxBufs:
+    """The buffers of a routed launch (at least ``ctab_words`` words of the C program's copy, ``slots`` tensormap slots
+    and the workspaces' bytes).  ``stream`` is the current stream of ``device`` and ``capturing`` whether it
+    captures."""
 
     def fresh(old):
-        sizes = (route_words, tws_bytes, cws_bytes)
+        sizes = [ctab_words, slots, tws_bytes, cws_bytes]
         if old is not None:
-            sizes = tuple(max(a, b.numel()) for a, b in zip(sizes, old, strict=True))
-        return (
-            torch.empty((sizes[0],), dtype=torch.int32, device=device),
-            torch.empty((sizes[1],), dtype=torch.uint8, device=device),
+            sizes = [
+                max(a, b)
+                for a, b in zip(
+                    sizes,
+                    (old.ctab_words, old.slots, old.tws.numel(), old.cws.numel()),
+                    strict=True,
+                )
+            ]
+        return _ZxBufs(
+            torch.empty(
+                (_ZX_SLOT_WORDS * sizes[1] + 32 + sizes[0],),
+                dtype=torch.int32,
+                device=device,
+            ),
             torch.empty((sizes[2],), dtype=torch.uint8, device=device),
+            torch.empty((sizes[3],), dtype=torch.uint8, device=device),
+            sizes[1],
         )
 
     index = device.index or 0
@@ -2314,24 +2369,38 @@ def _zx_buffers(
         capture, graph = _capture_info(raw)
         key = (index, capture, raw)
         bufs = _ZX_BUFS_CAPTURED.get(key)
-        if not fits(bufs):
+        if bufs is None or not bufs.fits(ctab_words, slots, tws_bytes, cws_bytes):
             _release_split_workspaces()
             warm = _ZX_BUFS_EAGER.get((index, raw))
-            if fits(warm):
+            if warm is not None and warm.fits(ctab_words, slots, tws_bytes, cws_bytes):
                 del _ZX_BUFS_EAGER[(index, raw)]
                 bufs = warm
             else:
                 bufs = fresh(bufs)
             _ZX_BUFS_CAPTURED[key] = bufs
             word = _graph_release_word(graph)
-            for buf in bufs:
+            for buf in (bufs.route, bufs.tws, bufs.cws):
                 _SPLIT_WS_IN_GRAPHS.append((buf, word))
         return bufs
     bufs = _ZX_BUFS_EAGER.get((index, raw))
-    if not fits(bufs):
+    if bufs is None or not bufs.fits(ctab_words, slots, tws_bytes, cws_bytes):
         _release_split_workspaces()
         bufs = _ZX_BUFS_EAGER[(index, raw)] = fresh(bufs)
     return bufs
+
+
+# the split workspace of a launch without the split (never read): one per device
+_SPLIT_WS_PLACEHOLDERS: dict[int, torch.Tensor] = {}
+
+
+def _split_placeholder(device: torch.device) -> torch.Tensor:
+    index = device.index or 0
+    buf = _SPLIT_WS_PLACEHOLDERS.get(index)
+    if buf is None:
+        buf = _SPLIT_WS_PLACEHOLDERS[index] = torch.empty(
+            (_loader.V6_SPLIT_WS_PLACEHOLDER,), dtype=torch.uint8, device=device
+        )
+    return buf
 
 
 def _zx_shared(a: Optional[torch.Tensor], b: Optional[torch.Tensor]) -> bool:
@@ -2351,6 +2420,7 @@ def _item_table(
     device: torch.device,
     *,
     key: Optional[bytes] = None,
+    ident: Optional[tuple] = None,
     stream: Optional[torch.cuda.Stream] = None,
     capturing: Optional[bool] = None,
 ) -> torch.Tensor:
@@ -2359,7 +2429,8 @@ def _item_table(
     the capturing stream, a copy in the graph from pinned host memory).  ``key`` is the bytes of ``words`` as int32
     when the caller has them already; ``words`` None reads the words from ``key`` (the item words of
     ``prefill_v6_launch`` on SM100 / SM103).  ``stream`` / ``capturing``: the current stream of ``device`` and
-    whether it captures, when the caller has looked already."""
+    whether it captures, when the caller has looked already.  ``ident``: the cache identity of ``key`` when the
+    caller has a smaller one (a routed call's table: the call's offsets and plan arguments), else ``key``."""
 
     host = None
     if key is None:
@@ -2377,7 +2448,7 @@ def _item_table(
         return torch.tensor(words, dtype=torch.int32).pin_memory()
 
     index = device.index or 0
-    cache_key = (index, key)
+    cache_key = (index, key if ident is None else ident)
     table = _ITEM_TABLES_CAPTURED.get(cache_key)
     if table is not None:
         return table
@@ -2520,11 +2591,16 @@ def _run_blackwell_v6(
     if zx is not None and _zx_shared(initial_in, output_in):
         zx = None  # an in-place state: the C program alone (ZX ROUTE)
     if zx is not None:
-        # ZX ROUTE: one table, the C program's words then the ZX program's
-        joint = _item_table(
-            None, device, key=zx.joint, stream=stream, capturing=capturing
+        # ZX ROUTE: one table, the ZX program's words then the C program's (the probe's source), cached under the
+        # call's small identity (no hash of the table's bytes)
+        items = _item_table(
+            None,
+            device,
+            key=zx.joint,
+            ident=zx.ident,
+            stream=stream,
+            capturing=capturing,
         )
-        items = joint[: len(launch.words) // 4]
     else:
         items = _item_table(
             None, device, key=launch.words, stream=stream, capturing=capturing
@@ -2535,9 +2611,7 @@ def _run_blackwell_v6(
             device, N * H, 2 * launch.num_items, stream, capturing
         )
     else:
-        split_ws = torch.empty(
-            (_loader.V6_SPLIT_WS_PLACEHOLDER,), dtype=torch.uint8, device=device
-        )
+        split_ws = _split_placeholder(device)
     # the state bits, and the launch's own (its cut rules: V6_FLAG_RECORD_CUTS)
     flags = (
         (_loader.V6_FLAG_INITIAL_STATE if initial_in is not None else 0)
@@ -2612,20 +2686,21 @@ def _run_blackwell_v6(
         # program runs this call or, as the probe's mode of this call's gates says, runs no item / returns at once);
         # the C and ZX programs are programmatic dependents (their records' launches), each waiting for the launch
         # before it ahead of its first read of the route words
-        ctab = items
-        ncw = ctab.numel()
-        tmap_at = -(-ncw // 32) * 32
-        mode_at = tmap_at + zx.grid * (_loader.ZX_TMAP_SLOT_BYTES // 4)
-        route, tws, cws = _zx_buffers(
-            device, mode_at + 32, zx.tws_bytes, zx.cws_bytes, stream, capturing
+        ncw = len(launch.words) // 4
+        bufs = _zx_buffers(
+            device, ncw, sm_count, zx.tws_bytes, zx.cws_bytes, stream, capturing
         )
         raw = stream.cuda_stream
         with torch.cuda.device(device):
             _zx_probe.zx_probe(
-                gate,
-                ctab,
-                route,
-                cws,
+                gate.data_ptr(),
+                items.data_ptr() + 4 * zx.at,
+                ncw,
+                bufs.ctab_ptr,
+                bufs.ctab_words,
+                bufs.mode,
+                bufs.cws_ptr + zx.flag_at,
+                zx.flag_bytes // 4,
                 rs=zx.q_start,
                 re=zx.q_end,
                 heads=H,
@@ -2633,16 +2708,13 @@ def _run_blackwell_v6(
                 window=(_loader.ZX_PROBE_CHUNKS * 64 + n - 1) // n,
                 windows=_loader.ZX_PROBE_WINDOWS,
                 bound=_loader.ZX_PROBE_BOUND,
-                mode_at=mode_at,
-                flag_at=zx.flag_at,
-                flag_bytes=zx.flag_bytes,
                 csr_at=4 * launch.num_items,
                 csr_words=launch.grid + 1,
                 arch=arch,
                 device_index=device_index,
                 stream=raw,
             )
-            values["items"] = route  # the copy in its first ncw words
+            values["items"] = bufs.ctab  # the probe's copy
             _loader.run_module(
                 name,
                 values,
@@ -2655,18 +2727,16 @@ def _run_blackwell_v6(
                 stream=raw,
             )
             # the ZX program's arguments (the C program's launch has read the others already)
-            values["items"] = joint[zx.at :]
+            values["items"] = (
+                items  # the joint table from its start: the ZX program's words
+            )
             values["num_items"] = zx.num_items
-            values["tensormap_workspace"] = route.view(torch.uint8)[
-                4 * tmap_at : 4 * mode_at + 4
-            ]
+            values["tensormap_workspace"] = bufs.tmap(zx.grid)
             if launch.split:
-                values["split_workspace"] = torch.empty(
-                    (_loader.V6_SPLIT_WS_PLACEHOLDER,), dtype=torch.uint8, device=device
-                )
+                values["split_workspace"] = _split_placeholder(device)
             values["flags"] = flags & ~launch.flags
-            values["zx_tile_workspace"] = tws  # at least the launch's bytes
-            values["zx_workspace"] = cws
+            values["zx_tile_workspace"] = bufs.tws  # at least the launch's bytes
+            values["zx_workspace"] = bufs.cws
             values["zx_tile_capacity"] = zx.tcap
             _loader.run_module(
                 zx.name,

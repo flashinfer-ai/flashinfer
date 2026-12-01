@@ -43,26 +43,25 @@ namespace cake_gdp_zx_probe {
 
 constexpr int kThreads =
     256;  // eight warps: warp w probes head (w % 4) H / 4 over windows of parity w / 4
-constexpr int kCopy = 8;        // item table words per thread loaded with the gates
-constexpr int kWin = 4;         // windows per warp loaded with the table words (windows <= 8)
-constexpr int kRounds = 2;      // 32-token rounds per window loaded with them (window <= 64)
+constexpr int kCopy = 8;    // item table words per thread loaded with the gates
+constexpr int kWin = 4;     // windows per warp loaded with the table words (windows <= 8)
+constexpr int kRounds = 2;  // 32-token rounds per window loaded with them (window <= 64)
 constexpr int kMaxWindows = 16;
 
 struct Args {
   const float* gate;    // [T, H]
   const int32_t* ctab;  // the plan's item table of the C program
-  int32_t*
-      out;  // the route words: the C program's item table (words 0 .. ctab_words), the mode word
-  int32_t* flags;  // the ZX program's flag words
+  int32_t* out;         // the C program's item table (words 0 .. ctab_words): the probe's copy
+  int32_t* flags;       // the ZX program's flag words
   int32_t flag_words;
   int32_t ctab_words;
   int32_t csr_at;  // the item table's CTA list offsets: words csr_at .. csr_at + csr_words
   int32_t csr_words;
   int32_t heads;
-  int32_t win;      // tokens of one probe window (at most the sequence's)
-  int32_t windows;  // probe windows, spread evenly over the sequence
-  int32_t bound;    // fast iff a head's fixed-point sum <= bound
-  int32_t mode_at;  // word index of the mode word in ``out``
+  int32_t win;                 // tokens of one probe window (at most the sequence's)
+  int32_t windows;             // probe windows, spread evenly over the sequence
+  int32_t bound;               // fast iff a head's fixed-point sum <= bound
+  int32_t* mode;               // the mode word (after the ZX program's tensormap slots)
   int32_t start[kMaxWindows];  // each window's first token (the host's)
 };
 
@@ -161,23 +160,26 @@ __global__ void __launch_bounds__(kThreads) zx_probe_kernel(Args a) {
   if (slow) {
     for (int i = threadIdx.x; i < a.flag_words; i += kThreads) a.flags[i] = 0;
   }
-  if (threadIdx.x == 0) a.out[a.mode_at] = slow;
+  if (threadIdx.x == 0) *a.mode = slow;
 }
 
 // The probe launch, from device addresses (no tensor conversion per call): ``gate`` f32 [T, H]
 // (dense), ``ctab`` int32 (the plan's item table of the C program, ``ctab_words`` words), ``out``
-// int32 (the route words, ``out_words`` words: at least ctab's, and mode_at + 1), ``flags`` the ZX
+// int32 (the C program's copy, ``out_words`` words: at least ctab's), ``mode`` the int32 mode word
+// (outside ``out``), ``flags`` the ZX
 // program's flag words (``flag_words``), all on device ``device``; ``rs`` / ``re`` the long
 // sequence's token range (the plan's host offsets). The launch goes to the raw CUDA stream
 // ``stream`` of that device, after every earlier launch of the stream (no programmatic attribute:
 // the earlier call's programs read the route words).
 void Run(int64_t gate, int64_t ctab, int64_t ctab_words, int64_t out, int64_t out_words,
          int64_t flags, int64_t flag_words, int64_t rs, int64_t re, int64_t heads, int64_t total,
-         int64_t window, int64_t windows, int64_t bound, int64_t mode_at, int64_t csr_at,
+         int64_t window, int64_t windows, int64_t bound, int64_t mode, int64_t csr_at,
          int64_t csr_words, int64_t device, int64_t stream) {
-  TVM_FFI_ICHECK(gate != 0 && ctab != 0 && out != 0 && flags != 0) << "a null probe address";
+  TVM_FFI_ICHECK(gate != 0 && ctab != 0 && out != 0 && flags != 0 && mode != 0 && mode % 4 == 0)
+      << "a null or misaligned probe address";
   TVM_FFI_ICHECK(rs >= 0 && rs <= re && re <= total) << "the probed sequence lies outside the call";
-  TVM_FFI_ICHECK(mode_at >= ctab_words && mode_at < out_words) << "out too small";
+  TVM_FFI_ICHECK(ctab_words <= out_words) << "out too small";
+  TVM_FFI_ICHECK(mode < out || mode >= out + 4 * out_words) << "the mode word lies inside out";
   TVM_FFI_ICHECK(csr_at >= 0 && csr_words >= 0 && csr_at + csr_words <= ctab_words)
       << "csr words out of the table";
   TVM_FFI_ICHECK(heads >= 4) << "the probe reads four heads";
@@ -204,7 +206,7 @@ void Run(int64_t gate, int64_t ctab, int64_t ctab_words, int64_t out, int64_t ou
         rs + (k < windows && windows > 1 ? (len - win) * k / (windows - 1) : 0));
   }
   a.bound = static_cast<int32_t>(bound);
-  a.mode_at = static_cast<int32_t>(mode_at);
+  a.mode = reinterpret_cast<int32_t*>(mode);
   a.flags = reinterpret_cast<int32_t*>(flags);
   a.flag_words = static_cast<int32_t>(flag_words);
   zx_probe_kernel<<<1, kThreads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(a);
