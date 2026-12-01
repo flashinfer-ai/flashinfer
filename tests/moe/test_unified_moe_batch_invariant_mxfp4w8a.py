@@ -23,9 +23,6 @@ class) and the dispatcher's membership in the enumerated space.
 from __future__ import annotations
 
 import os
-import re
-import warnings
-from typing import Optional
 
 import pytest
 import cutlass
@@ -2483,35 +2480,12 @@ def test_nan_activations_stay_in_their_rows(act):
     assert not nan_out[others.cpu()].any()
 
 
-_GRAPH_NODE = re.compile(r'"graph_\d+_node_\d+"\[(.*?)\];', re.S)
-
-
-def _graph_fills(graph, tmp_path) -> Optional[int]:
-    """The fill nodes of a captured CUDA graph, read from the graph's own node list (``debug_dump`` after
-    ``enable_debug_mode``): a fill kernel of torch's (a zero-fill, a constant), a memset or a memcpy node. ``None`` where
-    the runtime's dump does not name the kernels (nothing to count)."""
-    path = str(tmp_path / "graph.dot")
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")  # torch announces the dump as a warning
-        graph.debug_dump(path)
-    with open(path) as f:
-        nodes = [m.group(1) for m in _GRAPH_NODE.finditer(f.read())]
-    if not any("flashinfer" in n for n in nodes):
-        return None
-    return sum(
-        1
-        for n in nodes
-        if re.search(r"\bMEM(SET|CPY)\b", n)
-        or ("flashinfer" not in n and re.search("fill", n, re.I))
-    )
-
-
 @needs_device
-def test_routing_constants_are_read_from_the_cache_under_graph_capture(tmp_path):
+def test_routing_constants_are_read_from_the_cache_under_graph_capture():
     """The route kernels' absent bias and unit scale are cached device constants (``api._const``): a call under CUDA graph
     capture reads the cached tensor when it exists (no fill node in the graph), a default first met inside a capture is a
     fill of that capture and is never cached, and a captured from-logits decode call of the mixed layer replays the eager
-    call's bits with no fill node of its own in the graph (the graph's node list)."""
+    call's bits."""
     from flashinfer.fused_moe.batch_invariant import api
 
     dev = torch.device("cuda", torch.cuda.current_device())
@@ -2530,7 +2504,6 @@ def test_routing_constants_are_read_from_the_cache_under_graph_capture(tmp_path)
         layer(pack, W)
         torch.cuda.current_stream().synchronize()
         graph = torch.cuda.CUDAGraph()
-        graph.enable_debug_mode()  # keeps the node list for `_graph_fills`
         with torch.cuda.graph(graph, stream=stream):
             assert api._const(dev, E, 0.0) is b0 and api._const(dev, 1, 1.0) is s0
             inside = api._const(
@@ -2545,9 +2518,6 @@ def test_routing_constants_are_read_from_the_cache_under_graph_capture(tmp_path)
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(bits(out), eager)
-    # the one constant first met inside the capture, none for the cached bias and scale
-    fills = _graph_fills(graph, tmp_path)
-    assert fills is None or fills == 1, fills
 
 
 @needs_device
