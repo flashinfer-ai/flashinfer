@@ -6382,6 +6382,82 @@ def test_cuda_graph_fast_replan_key_counts(D, page, where, body):
 
 
 @needs_device
+@pytest.mark.parametrize("inference", [False, True])
+@pytest.mark.parametrize("where", ["host", "device"])
+@pytest.mark.parametrize("window_left", [40, 100])
+@pytest.mark.parametrize("page", [1, 16])
+def test_cuda_graph_fast_replan_with_sliding_window(
+    page, window_left, where, inference
+):
+    """The fast replan's key counts under a sliding window shorter than a key tile (the window is frozen at the wrapper's
+    first plan): ``fast_decode_plan`` replans of a ``use_cuda_graph=True`` decode wrapper with requests without pages, one
+    page without a key and ``n`` pages whose last holds no key, last-page lengths on the host or on the device, equal an
+    eager wrapper with the same window bit for bit (output and LSE); requests without keys are null rows. ``inference``:
+    the wrapper is built, planned, captured and replanned under ``torch.inference_mode()`` and runs with unit scales as
+    device tensors created in that mode."""
+    import contextlib
+
+    pr = Problem([1] * 4, [600] * 4, 32, 8, 128, page, seed=31)
+    counted = where == "device" and page == 1  # the key count is the page count
+
+    def c(keys):
+        pages = -(-keys // page)
+        return (pages, keys - (pages - 1) * page if pages else 0)
+
+    n = c(129)[0] + 1  # n pages whose last holds no key
+    held = (n - 1) * page
+    cases = [
+        # (slots as (pages, last-page length), the keys when the lengths are read, the keys when they are not)
+        ([c(300), (0, 0), c(129), c(40)], [300, 0, 129, 40], [300, 0, 129, 40]),
+        ([c(300), (1, 0), c(7), c(41)], [300, 0, 7, 41], [300, 1, 7, 41]),
+        ([c(101), c(39), (n, 0), c(600)], [101, 39, held, 600], [101, 39, n, 600]),
+        ([(1, 0), (0, 0), (n, 0), c(512)], [0, 0, held, 512], [1, 0, n, 512]),
+    ]
+    opts = dict(
+        window_left=window_left,
+        q_data_type=torch.bfloat16,
+        kv_data_type=torch.bfloat16,
+        q_len_per_req=1,
+    )
+    with torch.inference_mode() if inference else contextlib.nullcontext():
+        gd = _GraphDecode(pr, 1, window_left=window_left, lse=True)
+        if inference:
+            scales = {
+                name: torch.ones((), device=pr.device)
+                for name in ("q_scale", "k_scale", "v_scale")
+            }
+            assert all(t.is_inference() for t in scales.values())
+            gd.run_kw.update(scales)
+        gd.check([300, 40, 129, 600], run_kw=LSE)
+        for slots, read, unread in cases:
+            want = unread if counted else read
+            indptr, idx, last = _page_tables(
+                pr, slots, "cpu" if where == "host" else pr.device
+            )
+            flashinfer.decode.fast_decode_plan(
+                gd.w,
+                indptr,
+                idx,
+                last,
+                pr.Hq,
+                pr.Hkv,
+                pr.D,
+                pr.page,
+                global_override_indptr_cpu=indptr.cpu(),
+                **opts,
+            )
+            out, lse = gd.replay()
+            rows, ref = _eager_decode(pr, gd.q, want, 1, window_left, LSE)
+            null = torch.ones(out.shape[0], dtype=torch.bool, device=out.device)
+            null[rows] = False
+            assert torch.equal(out[rows], bits(ref[0])), (slots, want)
+            assert torch.equal(lse[rows], bits(ref[1])), (slots, want)
+            assert not out[null].any(), (slots, want)
+            assert bool((gd.lse[null] == float("-inf")).all()), (slots, want)
+            assert null.tolist() == [k == 0 for k in want], (slots, want)
+
+
+@needs_device
 @pytest.mark.parametrize("where", ["host", "device"])
 @pytest.mark.parametrize("page", [1, 4])
 def test_cuda_graph_refused_fast_replan_keeps_the_last_plan(page, where):
