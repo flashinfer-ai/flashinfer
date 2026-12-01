@@ -2630,6 +2630,49 @@ def _hopper_paged_auto_cudnn(
 _CUDNN_OWNED_BLOCK_TABLE_BYTES = 256 << 20
 
 
+def _blackwell_paged_auto_trtllm_gen(
+    device,
+    q_dtype,
+    kv_dtype,
+    o_dtype,
+    head_dim_qk,
+    head_dim_vo,
+    hq,
+    hk,
+    page_size,
+):
+    """Paged prefill on B200 / B300 that cuDNN does not take: trtllm-gen, the kernel
+    ``trtllm_batch_context_with_kv_cache`` runs, ahead of fa2.
+
+    It serves causal and dense prefill, a causal sliding window and attention sinks,
+    at head_dim 64 / 128 / 256, for 16-bit Q / KV and for an e4m3 query over an
+    e4m3 cache, in HND pages of 16, 32 or 64 tokens (the caller checks the layout).
+    Against it cuDNN wins only part of its own envelope (``versus_trtllm_gen`` in
+    _blackwell_paged_auto_cudnn), measured with CUDA-graph replay on B200 / B300
+    over 799 HND vLLM chunked-prefill shapes: short-query chunks over caches longer
+    than 8K at 0.22x of trtllm-gen's time (geomean, 98 cases; worst 1.03x on B300),
+    fresh D128 prompts of 32+ heads and 128 Mi of causal work at 0.72-0.95x. The
+    rest of cuDNN's envelope is near parity with losses up to 2.6x on B300.
+    """
+    return (
+        device.type == "cuda"
+        and get_compute_capability(device) in ((10, 0), (10, 3))
+        and (q_dtype, kv_dtype)
+        in (
+            (torch.bfloat16, torch.bfloat16),
+            (torch.float16, torch.float16),
+            (torch.float8_e4m3fn, torch.float8_e4m3fn),
+        )
+        and o_dtype in (torch.bfloat16, torch.float16)
+        and (q_dtype == torch.float8_e4m3fn or o_dtype == q_dtype)
+        and head_dim_qk == head_dim_vo
+        and head_dim_qk in (64, 128, 256)
+        and page_size in (16, 32, 64)
+        and hk > 0
+        and hq % hk == 0
+    )
+
+
 def _blackwell_paged_auto_cudnn(
     device,
     layout,
@@ -2648,6 +2691,7 @@ def _blackwell_paged_auto_cudnn(
     qo_indptr_host,
     kv_lens,
     seq_lens_q=None,
+    versus_trtllm_gen=False,
 ):
     """Causal paged prefill on B200 / B300: cuDNN once the attended work amortizes its launch.
 
@@ -2696,12 +2740,22 @@ def _blackwell_paged_auto_cudnn(
             q * kv - q * (q - 1) // 2 for q, kv in zip(queries, lengths, strict=True)
         )
         longest = max(lengths)
+        fresh = queries == lengths
     else:
         # Never read device lengths back to the host; bound the work instead.
         work = hq * total_q * max_kv
         longest = max_kv
+        fresh = all(q == max_kv for q in queries)
     short = max(queries) <= 128
     group = hq // hk
+    if versus_trtllm_gen and not (
+        # Where trtllm-gen also serves the plan, cuDNN must beat it (see
+        # _blackwell_paged_auto_trtllm_gen): short-query chunks over a cache
+        # longer than 8K, and fresh D128 prompts of 32+ heads and 128 Mi of work.
+        (short and longest > 8192)
+        or (head_dim_qk == 128 and fresh and hq >= 32 and work >= 128 * 1024 * 1024)
+    ):
+        return False
     if short and not (
         layout == "HND"
         and group & (group - 1) == 0
@@ -4141,8 +4195,40 @@ class BatchPrefillWithPagedKVCacheWrapper:
         # Per-token/head scales pin FA2; resolve auto without modifying plan state.
         if auto_backend is not None:
             planned_backend = auto_backend
+            trtllm_gen_serves = (
+                planned_backend == "fa2"
+                # A captured trtllm-gen launch bakes max_q_len / max_kv_len and the
+                # wrapper-built block table of its plan.
+                and not self.is_cuda_graph_enabled
+                and self._kv_layout == "HND"
+                and (causal or window_left == -1)
+                and pos_encoding_mode == "NONE"
+                and not use_fp16_qk_reduction
+                and custom_mask is None
+                and packed_custom_mask is None
+                and not self._variant_owns_mask
+                and logits_soft_cap == 0
+                and prefix_len_ptr is None
+                and token_pos_in_items_ptr is None
+                and max_item_len_ptr is None
+                and fixed_split_size == -1
+                and not disable_split_kv
+                and _blackwell_paged_auto_trtllm_gen(
+                    self.device,
+                    q_data_type,
+                    kv_data_type,
+                    o_data_type,
+                    head_dim_qk,
+                    head_dim_vo,
+                    num_qo_heads,
+                    num_kv_heads,
+                    page_size,
+                )
+            )
             cudnn_admission = (
-                _blackwell_paged_auto_cudnn
+                functools.partial(
+                    _blackwell_paged_auto_cudnn, versus_trtllm_gen=trtllm_gen_serves
+                )
                 if planned_backend == "fa2"
                 else functools.partial(_hopper_paged_auto_cudnn, causal=causal)
             )
@@ -4207,6 +4293,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 )
             ):
                 planned_backend = "cudnn"
+            elif trtllm_gen_serves:
+                planned_backend = "trtllm-gen"
 
         _validate_paged_query_lengths(planned_backend, seq_lens_q, qo_indptr_host)
 
@@ -5529,12 +5617,11 @@ class BatchPrefillWithPagedKVCacheWrapper:
         if self._backend == "cudnn":
             # The cuDNN graph declares dense output and Stats strides.
             if (
-                sinks is not None
-                or kv_cache_sf is not None
+                kv_cache_sf is not None
                 or skip_softmax_threshold_scale_factor is not None
             ):
                 raise NotImplementedError(
-                    "cuDNN paged prefill does not support sinks, NVFP4 or skip-softmax"
+                    "cuDNN paged prefill does not support NVFP4 or skip-softmax"
                 )
             if self._kv_layout == "NHD":
                 k_cache = k_cache.transpose(-3, -2)
@@ -5556,6 +5643,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
             plan = self._cudnn_plan
             if (
                 plan is not None
+                and sinks is None
                 and plan.metadata.causal == self._causal
                 and plan.metadata.window_left
                 == (window_left if window_left >= 0 else None)
@@ -5624,6 +5712,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     batch_offsets_stats=self._qo_indptr_buf if return_lse else None,
                     batch_offsets_units="tokens",
                     window_left=window_left if window_left >= 0 else None,
+                    sinks=sinks,
                     out=out,
                     lse=lse,
                     o_data_type=out_dtype,
