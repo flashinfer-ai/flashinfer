@@ -320,8 +320,6 @@ def _communication_backend(backend, kernel: SplitKernelBackend):
             cft=None,
             cft_max_tokens_for_dispatch=None,
             cft_max_tokens_for_combine=None,
-            lamport=None,
-            lamport_max_tokens=None,
         )
     return backend
 

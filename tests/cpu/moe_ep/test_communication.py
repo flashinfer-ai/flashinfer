@@ -758,8 +758,6 @@ def test_nvlink_one_sided_config_sync_protocol() -> None:
         ("cft", False),
         ("cft_max_tokens_for_dispatch", 128),
         ("cft_max_tokens_for_combine", 128),
-        ("lamport", True),
-        ("lamport_max_tokens", 8),
     ],
 )
 def test_nvlink_one_sided_config_deprecated_field_warns(name, value) -> None:
@@ -774,29 +772,20 @@ def test_nvlink_one_sided_config_deprecated_field_warns(name, value) -> None:
 
 @pytest.mark.cpu_only
 def test_nvlink_one_sided_config_deprecated_fields_select_a_protocol() -> None:
-    """lamport=False and cft=True select the fence protocol; the deprecated
-    fields that select a protocol or a limit combine with "auto" only."""
+    """cft=True selects the fence protocol; cft combines with "auto" only, the
+    CFT limits with every protocol."""
 
     def effective(**fields):
         with pytest.warns(DeprecationWarning):
             return NVLinkOneSidedConfig(**fields)._effective_sync_protocol()
 
-    assert effective(lamport=False) == "fence"
     assert effective(cft=True) == "fence"
-    assert effective(lamport=False, cft=True) == "fence"
-    assert effective(lamport=True) == "auto"
     assert effective(cft=False) == "auto"
-    assert effective(lamport=True, cft=False) == "auto"
-    assert effective(lamport_max_tokens=8) == "auto"
     assert effective(cft_max_tokens_for_dispatch=8, sync_protocol="sentinel") == (
         "sentinel"
     )
     assert effective(cft_max_tokens_for_combine=8, sync_protocol="fence") == "fence"
     for fields in (
-        {"lamport": True, "sync_protocol": "fence"},
-        {"lamport": False, "sync_protocol": "sentinel"},
-        {"lamport_max_tokens": 8, "sync_protocol": "sentinel"},
-        {"lamport_max_tokens": 8, "sync_protocol": "fence"},
         {"cft": False, "sync_protocol": "fence"},
         {"cft": True, "sync_protocol": "sentinel"},
     ):
@@ -805,11 +794,6 @@ def test_nvlink_one_sided_config_deprecated_fields_select_a_protocol() -> None:
             pytest.raises(ValueError, match="cannot be combined with sync_protocol"),
         ):
             NVLinkOneSidedConfig(**fields)
-    with (
-        pytest.warns(DeprecationWarning),
-        pytest.raises(ValueError, match="lamport=True and cft=True"),
-    ):
-        NVLinkOneSidedConfig(lamport=True, cft=True)
 
 
 @pytest.mark.cpu_only
@@ -837,10 +821,6 @@ def test_nvlink_one_sided_sentinel_selection(fake_one_sided, monkeypatch) -> Non
     monkeypatch.setattr(config_module, "AUTO_SENTINEL_MAX_TOKENS", 1)
     assert limit(3) == 1 and limit(3, sync_protocol="sentinel") == 3
     with pytest.warns(DeprecationWarning):
-        assert limit(1000, lamport_max_tokens=300) == 300
-        assert limit(3, lamport_max_tokens=300) == 3
-        assert limit(3, lamport=True) == 1
-        assert limit(3, lamport=False) == 0
         assert limit(3, cft=True) == 0
 
     comm = _one_sided(_params(num_experts=8, top_k=4))
@@ -883,19 +863,6 @@ def test_nvlink_one_sided_without_sentinel_support(
         ]
         assert logged == [(level, True)], protocol
     assert extended == []
-
-
-@pytest.mark.cpu_only
-def test_nvlink_one_sided_deprecated_properties(fake_one_sided, monkeypatch) -> None:
-    _fake_sentinel(monkeypatch, fake_one_sided.module)
-    for protocol, limit in (("sentinel", 3), ("fence", 0)):
-        comm = _one_sided(sync_protocol=protocol)
-        assert comm.sentinel_max_tokens == limit
-        assert comm.sentinel_enabled is (limit > 0)
-        with pytest.warns(DeprecationWarning, match="use sentinel_max_tokens"):
-            assert comm.lamport_max_tokens == limit
-        with pytest.warns(DeprecationWarning, match="use sentinel_enabled"):
-            assert comm.lamport_enabled is (limit > 0)
 
 
 @pytest.mark.cpu_only
@@ -944,19 +911,13 @@ def test_split_layer_keeps_packed_rows_on_fence() -> None:
     with pytest.warns(DeprecationWarning):
         deprecated = [
             NVLinkOneSidedConfig(
-                lamport=True,
-                lamport_max_tokens=8,
                 cft=False,
                 cft_max_tokens_for_dispatch=64,
                 cft_max_tokens_for_combine=64,
                 timeout_sec=7,
             ),
-            NVLinkOneSidedConfig(lamport_max_tokens=8),
         ]
-        deprecated_fence = [
-            NVLinkOneSidedConfig(lamport=False),
-            NVLinkOneSidedConfig(cft=True),
-        ]
+        deprecated_fence = [NVLinkOneSidedConfig(cft=True)]
     with warnings.catch_warnings():
         warnings.simplefilter("error", DeprecationWarning)
         for config in (
@@ -982,11 +943,11 @@ def test_split_layer_keeps_packed_rows_on_fence() -> None:
 
 @pytest.mark.cpu_only
 def test_nvlink_one_sided_mixed_configs(fake_one_sided, monkeypatch) -> None:
-    """Every rank votes its protocol, its deprecated lamport_max_tokens and
-    whether it can run the sentinel protocol: ranks that differ in the first
-    two fail alike, and a rank that cannot run the sentinel protocol leaves
-    every rank on the fence protocol. Every rank constructs on its own thread;
-    the group's collectives must pair up."""
+    """Every rank votes its protocol and whether it can run the sentinel
+    protocol: ranks that differ in the protocol fail alike, and a rank that
+    cannot run the sentinel protocol leaves every rank on the fence protocol.
+    Every rank constructs on its own thread; the group's collectives must pair
+    up."""
     import threading
     from types import SimpleNamespace
 
@@ -1071,21 +1032,11 @@ def test_nvlink_one_sided_mixed_configs(fake_one_sided, monkeypatch) -> None:
     assert limits(construct(auto, auto, unsupported=(0,))) == [0] * 2
     assert limits(construct(sentinel, sentinel, unsupported=(1,))) == [0] * 2
 
-    # The deprecated fields vote as the protocol and limit they select.
+    # The deprecated cft votes as the protocol it selects.
     with pytest.warns(DeprecationWarning):
-        lamport_off = NVLinkOneSidedConfig(lamport=False)
-        lamport_off_8 = NVLinkOneSidedConfig(lamport=False, lamport_max_tokens=8)
-        lamport_on = NVLinkOneSidedConfig(lamport=True)
         cft_on = NVLinkOneSidedConfig(cft=True)
-        limit_1, limit_3 = [NVLinkOneSidedConfig(lamport_max_tokens=n) for n in (1, 3)]
-    assert limits(construct(lamport_off, fence)) == [0] * 2
-    assert limits(construct(lamport_off_8, fence)) == [0] * 2
-    assert limits(construct(lamport_on, auto)) == [2] * 2
+    assert limits(construct(cft_on, fence)) == [0] * 2
     fail(construct(cft_on, auto), "sync_protocol")
-    assert limits(construct(limit_1, limit_1)) == [1] * 2
-    assert limits(construct(limit_1, limit_1, unsupported=(1,))) == [0] * 2
-    fail(construct(limit_1, auto), "lamport_max_tokens")
-    fail(construct(limit_1, limit_3), "lamport_max_tokens")
 
 
 @pytest.mark.cpu_only
