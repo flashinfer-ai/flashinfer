@@ -239,12 +239,21 @@ def test_gather_kernel_names():
     )
     assert (
         swaps.kernel_name(
-            128, 2, 2, 8, False, 227 << 10, True, gather=True, causal=False, sinks=True
+            128,
+            2,
+            2,
+            8,
+            False,
+            227 << 10,
+            True,
+            gather=True,
+            mask_mode="non_causal",
+            sinks=True,
         )
         == "attn_swaps_d128_g2_p2_n8_ga_c227_pdl_nc_sink"
     )
     assert (
-        swaps.kernel_name(128, 1, 1, 8, gather=True, causal=False, fixed=True)
+        swaps.kernel_name(128, 1, 1, 8, gather=True, mask_mode="non_causal", fixed=True)
         == "attn_swaps_d128_g1_p1_n8_ga_nc_cg"
     )
     assert swaps.kernel_name(128, 2, 1, 8) == "attn_swaps_d128_g2_p1_n8_spr"
@@ -253,13 +262,13 @@ def test_gather_kernel_names():
     )
     flags = (False, True)
     names = {
-        swaps.kernel_name(D, 2, p, 8, gather=ga, fixed=f, sinks=s, causal=c)
+        swaps.kernel_name(D, 2, p, 8, gather=ga, fixed=f, sinks=s, mask_mode=m)
         for D in DIMS
         for p in PAGES
         for ga in flags
         for f in flags
         for s in flags
-        for c in flags
+        for m in ("causal", "non_causal")
     }
     assert len(names) == len(DIMS) * len(PAGES) * 16
     assert sum(_is_gather(n) for n in names) == len(names) // 2
