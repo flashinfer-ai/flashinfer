@@ -9596,6 +9596,13 @@ def test_cuda_graph_mask_buffer_may_not_share_bytes_with_other_buffers():
     shared = u8[4096 * 4 : 4096 * 4 + (1 << 15)]
     a, b = build(shared), build(shared)
     assert a._batch_invariant._mask_buffer is b._batch_invariant._mask_buffer
+    # a workspace given after construction is held to the same rule, and a refused one leaves the workspace in place
+    inside = shared[1024 : 1024 + (1 << 12)]
+    with pytest.raises(E, match="custom_mask_buf"):
+        a.reset_workspace_buffer(
+            inside, torch.empty(8 << 20, dtype=torch.uint8, device=dev)
+        )
+    assert a._batch_invariant.workspace is ws
     # an output or an LSE buffer inside the mask buffer
     gp = _GraphPrefillMasked(pr, 64, 1 << 20)
     q_lens, kv_lens = [10, 7, 30], [300, 40, 129]
