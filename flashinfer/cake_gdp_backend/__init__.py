@@ -2609,7 +2609,9 @@ def _run_blackwell_v6(
         return
     if zx is not None:
         # ZX ROUTE: the probe, the C program on the probe's copy of its item table, then the ZX program (each
-        # program runs this call or, as the probe's mode of this call's gates says, runs no item / returns at once)
+        # program runs this call or, as the probe's mode of this call's gates says, runs no item / returns at once);
+        # the C and ZX programs are programmatic dependents (their records' launches), each waiting for the launch
+        # before it ahead of its first read of the route words
         ctab = items
         ncw = ctab.numel()
         tmap_at = -(-ncw // 32) * 32
@@ -2621,12 +2623,11 @@ def _run_blackwell_v6(
         with torch.cuda.device(device):
             _zx_probe.zx_probe(
                 gate,
-                cu_in,
                 ctab,
                 route,
                 cws,
-                q=zx.q,
-                num_seqs=N,
+                rs=zx.q_start,
+                re=zx.q_end,
                 heads=H,
                 total=T,
                 window=(_loader.ZX_PROBE_CHUNKS * 64 + n - 1) // n,
