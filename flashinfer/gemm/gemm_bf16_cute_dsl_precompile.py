@@ -27,6 +27,7 @@ import contextlib
 import logging
 import os
 import pickle
+import signal
 import subprocess
 import sys
 import threading
@@ -106,30 +107,77 @@ def _bf16_cute_dsl_precompile_worker(payload):
         return name, f"{type(exc).__name__}: {exc}"
 
 
-#: Set in a worker's environment to the file descriptor of its result pipe;
-#: precompilation is a no-op in workers.
+#: Set in the compile processes' environment (to the workers' pipe file
+#: descriptors); precompilation is a no-op there.
 _WORKER_ENV = "FLASHINFER_BF16_CUTE_DSL_PRECOMPILE_WORKER_FD"
 
 
-def _worker_main() -> None:
-    """Compile the payloads read from stdin; write each result to the pipe."""
-    with os.fdopen(int(os.environ[_WORKER_ENV]), "wb") as results:
+def _serve(payloads_fd: int, results_fd: int) -> None:
+    """Compile the payloads read from one pipe; write each result to the other."""
+    with os.fdopen(payloads_fd, "rb") as payloads, os.fdopen(results_fd, "wb") as out:
         while True:
             try:
-                payload = pickle.load(sys.stdin.buffer)
+                payload = pickle.load(payloads)
             except EOFError:
                 return
-            pickle.dump(_bf16_cute_dsl_precompile_worker(payload), results)
-            results.flush()
+            pickle.dump(_bf16_cute_dsl_precompile_worker(payload), out)
+            out.flush()
+
+
+def _worker_main() -> None:
+    """Import the compiler once, then fork one worker per pipe pair.
+
+    The workers share the imported modules' pages copy-on-write instead of
+    each importing torch, CuTe DSL and the kernel modules on its own. Writes
+    the worker PIDs to the PID pipe and exits once every worker has.
+    """
+    import gc
+    import importlib
+
+    import cutlass.cute  # noqa: F401
+
+    from ..jit import cute_dsl_core  # noqa: F401
+
+    for module in _FAMILY_MODULES.values():
+        importlib.import_module(module)
+    spec, pid_fd = os.environ[_WORKER_ENV].split(":")
+    pairs = [tuple(map(int, pair.split(","))) for pair in spec.split(";")]
+    # Keep the imported objects out of the collector, so it does not write to
+    # (and unshare) their pages in the workers.
+    gc.freeze()
+    pids = []
+    for index, (payloads_fd, results_fd) in enumerate(pairs):
+        pid = os.fork()
+        if pid == 0:
+            code = 0
+            try:
+                os.close(int(pid_fd))
+                for other, fds in enumerate(pairs):
+                    if other != index:
+                        for fd in fds:
+                            os.close(fd)
+                _serve(payloads_fd, results_fd)
+            except BaseException:  # noqa: BLE001 -- the parent sees the pipe close
+                code = 1
+            os._exit(code)
+        pids.append(pid)
+    for fds in pairs:
+        for fd in fds:
+            os.close(fd)
+    with os.fdopen(int(pid_fd), "wb") as out:
+        pickle.dump(pids, out)
+    for pid in pids:
+        os.waitpid(pid, 0)
 
 
 class _CompileWorkers:
-    """Worker interpreters fed one payload at a time from one shared queue.
+    """Worker processes fed one payload at a time from one shared queue.
 
-    ``submit`` queues payloads without waiting and returns a future per
-    payload; a kernel is queued once per pool, so a later request for it
-    shares the first future. While work is queued or running, the pool holds
-    ``busy_lock`` (if given), which other processes on the cache wait on.
+    One interpreter imports the compiler and forks the workers
+    (``_worker_main``). ``submit`` queues payloads without waiting and returns
+    a future per payload; a kernel is queued once per pool, so a later request
+    for it shares the first future. While work is queued or running, the pool
+    holds ``busy_lock`` (if given), which other processes on the cache wait on.
     """
 
     _ENTRY = (
@@ -148,23 +196,34 @@ class _CompileWorkers:
         self._outstanding = 0
         self._closing = False
         self._busy_lock = busy_lock
+        self._process = None
+        self._pids_file = None
+        child_fds: list = []
         try:
+            spec = []
             for _ in range(workers):
-                read_fd, write_fd = os.pipe()
-                try:
-                    proc = subprocess.Popen(
-                        [sys.executable, "-c", self._ENTRY],
-                        stdin=subprocess.PIPE,
-                        pass_fds=(write_fd,),
-                        env=dict(env, **{_WORKER_ENV: str(write_fd)}),
-                    )
-                finally:
-                    os.close(write_fd)
-                self._workers.append((proc, os.fdopen(read_fd, "rb")))
-                # The caller's import paths: editable/source installs load the
-                # same FlashInfer in the workers.
-                pickle.dump(sys.path, proc.stdin)
-                proc.stdin.flush()
+                payloads_r, payloads_w = os.pipe()
+                results_r, results_w = os.pipe()
+                child_fds += [payloads_r, results_w]
+                self._workers.append(
+                    (os.fdopen(payloads_w, "wb"), os.fdopen(results_r, "rb"))
+                )
+                spec.append(f"{payloads_r},{results_w}")
+            pids_r, pids_w = os.pipe()
+            child_fds.append(pids_w)
+            self._pids_file = os.fdopen(pids_r, "rb")
+            self._process = subprocess.Popen(
+                [sys.executable, "-c", self._ENTRY],
+                stdin=subprocess.PIPE,
+                pass_fds=child_fds,
+                env=dict(env, **{_WORKER_ENV: f"{';'.join(spec)}:{pids_w}"}),
+                # Its own process group, so close() can stop the workers too.
+                start_new_session=True,
+            )
+            # The caller's import paths: editable/source installs load the
+            # same FlashInfer in the workers.
+            pickle.dump(sys.path, self._process.stdin)
+            self._process.stdin.close()
             for worker in self._workers:
                 thread = threading.Thread(target=self._drive, args=worker, daemon=True)
                 thread.start()
@@ -172,6 +231,18 @@ class _CompileWorkers:
         except BaseException:
             self.close()
             raise
+        finally:
+            for fd in child_fds:
+                os.close(fd)
+
+    def worker_pids(self) -> list:
+        """PIDs of the workers; waits until they are forked."""
+        if self._pids_file is None:
+            return []
+        try:
+            return pickle.load(self._pids_file)
+        except EOFError:
+            return []
 
     def __len__(self) -> int:
         return len(self._workers)
@@ -220,7 +291,7 @@ class _CompileWorkers:
             if self._outstanding == 0 and self._busy_lock is not None:
                 self._busy_lock.release()
 
-    def _drive(self, proc, out) -> None:
+    def _drive(self, payloads, results) -> None:
         while True:
             with self._cond:
                 while not self._queue and not self._closing:
@@ -229,9 +300,9 @@ class _CompileWorkers:
                     return
                 payload, future = self._queue.popleft()
             try:
-                pickle.dump(payload, proc.stdin)
-                proc.stdin.flush()
-                result = pickle.load(out)
+                pickle.dump(payload, payloads)
+                payloads.flush()
+                result = pickle.load(results)
             except Exception as exc:  # noqa: BLE001 -- the worker died
                 self._finish(
                     [(future, (payload["kernel_name"], f"worker exited: {exc}"))]
@@ -264,15 +335,20 @@ class _CompileWorkers:
             self._finish([(f, (p["kernel_name"], None)) for p, f in dropped])
         for thread in threads:
             thread.join()
-        for proc, out in self._workers:
+        for payloads, _ in self._workers:
             with contextlib.suppress(OSError):
-                proc.stdin.close()
+                payloads.close()
+        if self._process is not None:
             try:
-                proc.wait(timeout=60)
+                self._process.wait(timeout=60)
             except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-            out.close()
+                with contextlib.suppress(OSError):
+                    os.killpg(self._process.pid, signal.SIGKILL)
+                self._process.wait()
+        for _, results in self._workers:
+            results.close()
+        if self._pids_file is not None:
+            self._pids_file.close()
         self._workers = []
 
 
