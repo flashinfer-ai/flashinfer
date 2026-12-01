@@ -41,8 +41,9 @@ entry, so its CTAs start as soon as SMs free up. They take one of two roles:
                      inbox"), and each of their warps resets one
                      ``(source rank, source token)`` landing row if that token
                      routed here, and that token's top-k inbox words in any
-                     case; every thread clears its share of the local and
-                     counters shared by the ping-pong buffers that the round used
+                     case, and their threads every source's count row; every
+                     thread clears its share of the local and counters shared
+                     by the ping-pong buffers that the round used
 
 A housekeeping warp reads its first row's inbox ids, and its CTA acquires the
 sources' ``topk_ready``, before it waits: an id word holds either the sentinel
@@ -585,11 +586,37 @@ class CombineTopkReduce:
                     )
                     landing_row += Int32(housekeeping_threads // 32)
                     inbox_id = Uint32(sentinel_ptx.WORD_SENTINEL)
+                self._reset_count_rows(device_workspace, worker, housekeeping_threads)
             device_workspace.reset_tail_space("local", worker, housekeeping_threads)
             # Peer-incremented counters of this round's ping-pong buffer; peers next
             # write that buffer two rounds later, after this rank's next top-k
             # publication.
             device_workspace.reset_tail_space("shared", worker, housekeeping_threads)
+
+    @cute.jit
+    def _reset_count_rows(
+        self,
+        device_workspace: DeviceWorkspace,
+        worker: Int32,
+        housekeeping_threads: cutlass.Constexpr[int],
+    ) -> None:
+        """Store the sentinel over every source's count row of this round's inbox, one 16-byte vector per housekeeping thread (Sentinel dispatch)."""
+        comm = self.token_comm
+        vectors = self.world_size * comm.local_expert_bucket_count // 4
+        row_base = device_workspace.ptr(comm.topk_count_inbox_region).toint()
+        sentinel = Uint32(sentinel_ptx.WORD_SENTINEL)
+        for vector_round in cutlass.range_constexpr(
+            (vectors + housekeeping_threads - 1) // housekeeping_threads
+        ):
+            vector = Int32(vector_round * housekeeping_threads) + worker
+            if vector < Int32(vectors):
+                sentinel_ptx.st_volatile_v4_words(
+                    row_base + Int64(vector) * Int64(16),
+                    sentinel,
+                    sentinel,
+                    sentinel,
+                    sentinel,
+                )
 
     @cute.jit
     def _acquire_inbox_sources(
