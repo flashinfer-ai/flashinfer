@@ -9,7 +9,7 @@ depends on the number of channels, not on the token count.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, ClassVar, Optional
+from typing import TYPE_CHECKING, Any, ClassVar, Optional, Sequence
 
 from .....core.comm.communication import (
     MoEEpCommParams,
@@ -31,8 +31,9 @@ if TYPE_CHECKING:
 class NVLinkTwoSidedAlltoAll(MoEEpCommunication):
     """Rank-major dispatch/combine with NVLink two-sided all-to-all-v kernels.
 
-    Requires ``num_experts`` divisible by 4. EPLB statistics, when passed to
-    :meth:`dispatch`, must cover all ``num_experts`` experts.
+    Requires ``num_experts`` divisible by 4 and token rows (activations,
+    scale factors, extra payloads) of a multiple of 16 bytes. EPLB statistics,
+    when passed to :meth:`dispatch`, must cover all ``num_experts`` experts.
     """
 
     # FIFO and prepare workspaces keyed by (ep_rank, ep_size). The FIFO
@@ -137,6 +138,7 @@ class NVLinkTwoSidedAlltoAll(MoEEpCommunication):
         hidden_states_scale: "torch.Tensor | None" = None,
         runtime_max_tokens_per_rank: Optional[int] = None,
         eplb_local_stats: "torch.Tensor | None" = None,
+        extra_payloads: "Sequence[torch.Tensor]" = (),
     ) -> MoEEpDispatchResult:
         import torch
 
@@ -185,24 +187,22 @@ class NVLinkTwoSidedAlltoAll(MoEEpCommunication):
 
         # Received rows are laid out rank-major, tokens_per_rank per source.
         recv_rows = self.ep_size * tokens_per_rank
-        recv_hidden = self._alltoallv(
-            hidden_states,
-            hidden_states.new_empty(recv_rows, hidden_states.shape[1]),
-            send_cumsum,
-            send_indices,
-            recv_cumsum,
-            recv_indices,
-        )
-        recv_scale = None
-        if hidden_states_scale is not None:
-            recv_scale = self._alltoallv(
-                hidden_states_scale,
-                hidden_states_scale.new_empty(recv_rows, hidden_states_scale.shape[1]),
+
+        def receive(payload: "torch.Tensor") -> "torch.Tensor":
+            return self._alltoallv(
+                payload,
+                payload.new_empty(recv_rows, payload.shape[1]),
                 send_cumsum,
                 send_indices,
                 recv_cumsum,
                 recv_indices,
             )
+
+        recv_hidden = receive(hidden_states)
+        recv_scale = None
+        if hidden_states_scale is not None:
+            recv_scale = receive(hidden_states_scale)
+        recv_extra = tuple(receive(payload) for payload in extra_payloads)
 
         self._state = {
             "send_cumsum": send_cumsum,
@@ -218,6 +218,7 @@ class NVLinkTwoSidedAlltoAll(MoEEpCommunication):
             topk_weights=recv_topk_weights,
             tokens_per_rank=tokens_per_rank,
             eplb_gathered_stats=gathered_stats,
+            extra_payloads=recv_extra,
         )
 
     def combine(

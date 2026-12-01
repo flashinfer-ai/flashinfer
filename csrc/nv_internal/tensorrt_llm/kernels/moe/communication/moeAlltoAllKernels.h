@@ -27,7 +27,7 @@ namespace kernels::moe_comm
 
 // Configuration constants
 static constexpr int kMaxTopK = 22;      // Maximum top-k experts per token
-static constexpr int kMaxPayloads = 4;   // Maximum number of different payload types
+static constexpr int kMaxPayloads = 6;   // Maximum number of different payload types
 static constexpr int kMaxRanks = 256;    // Maximum supported EP size (covers NVL576 EP256)
 static constexpr int kRankMaskWords = 4; // uint64 words to hold the active-rank bitmask
                                          // (kRankMaskWords * 64 must be >= kMaxRanks)
