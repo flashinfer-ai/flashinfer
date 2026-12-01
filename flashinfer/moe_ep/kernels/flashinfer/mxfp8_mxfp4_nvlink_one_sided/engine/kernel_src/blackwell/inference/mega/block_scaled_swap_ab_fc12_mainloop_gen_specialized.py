@@ -59,7 +59,6 @@ from .....helpers.iket_compat import iket
 from .....helpers.smem_workspace import SmemWorkspace
 from .....helpers.utils import (
     ceil_div,
-    expert_pool_rows,
     round_up,
     strides_equal_ignoring_singletons,
     token_slot_rows,
@@ -2296,7 +2295,6 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         fc1_tile_ready_pointer: Optional[cute.Pointer] = None,
         first_fc1_stamp: Optional[cute.Pointer] = None,
         claim_gate: Optional[cute.Pointer] = None,
-        fc1_ready_counts_routes: bool = False,
         fc2_tma_b_rows_atom: Optional[cute.CopyAtom] = None,
         fc1_tma_b_atom: Optional[cute.CopyAtom] = None,
         fc1_tma_b_rows_atom: Optional[cute.CopyAtom] = None,
@@ -2320,9 +2318,10 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         meets the Gather-B warps on every other tile.
 
         The FC1 scale factors are gated per expert rather than once for the whole
-        pool: the communication kernel counts SF blocks into
-        ``fc1_sf_ready_pointer``, and both sides walk experts in the same order, so
-        this tile only has to outlast its own expert's blocks.
+        pool: the communication kernel counts the expert's routes into
+        ``fc1_sf_ready_pointer`` as their rows and scale factors are in place, and
+        both sides walk experts in the same order, so this tile only has to
+        outlast its own expert's routes.
 
         ``first_fc1_stamp``, when given, receives the %globaltimer at which this
         CTA's first FC1 tile passed that gate.
@@ -2331,8 +2330,6 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         this warp arrives on it once per work tile, when the tile has passed its
         gate (the FC1 scale factors or the FC2 ``fc1_done`` count).
 
-        ``fc1_ready_counts_routes`` makes the gate's target the expert's route
-        count rather than its SF blocks, for a dispatch that counts routes.
         ``fc1_tile_ready_pointer``, when given, gates each FC1 tile on its own
         token tile instead: the slot ``cumulative_token_block_count +
         tile_n_idx`` counts the tile's landed routes, and the gate waits for the
@@ -2365,7 +2362,6 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                 fc1_tile_ready_pointer=fc1_tile_ready_pointer,
                 first_fc1_stamp=first_fc1_stamp,
                 claim_gate=claim_gate,
-                fc1_ready_counts_routes=fc1_ready_counts_routes,
                 fc2_tma_b_rows_atom=fc2_tma_b_rows_atom,
                 fc1_tma_b_atom=fc1_tma_b_atom,
                 fc1_tma_b_rows_atom=fc1_tma_b_rows_atom,
@@ -2421,15 +2417,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                             scope="gpu",
                         )
                     else:
-                        if cutlass.const_expr(fc1_ready_counts_routes):
-                            fc1_ready_target = expert_num_tokens[expert_idx]
-                        else:
-                            fc1_ready_target = expert_pool_rows(
-                                expert_num_tokens[expert_idx],
-                                Int32(self.sf_padding_block),
-                                self.plan_tile_n,
-                                self.token_slot_rows,
-                            ) // Int32(self.sf_padding_block)
+                        fc1_ready_target = expert_num_tokens[expert_idx]
                         spin_wait(
                             fc1_sf_ready_pointer + expert_idx,
                             lambda value: value == fc1_ready_target,
@@ -2838,7 +2826,6 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         fc1_tile_ready_pointer: Optional[cute.Pointer] = None,
         first_fc1_stamp: Optional[cute.Pointer] = None,
         claim_gate: Optional[cute.Pointer] = None,
-        fc1_ready_counts_routes: bool = False,
         fc2_tma_b_rows_atom: Optional[cute.CopyAtom] = None,
         fc1_tma_b_atom: Optional[cute.CopyAtom] = None,
         fc1_tma_b_rows_atom: Optional[cute.CopyAtom] = None,
@@ -2893,7 +2880,6 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             fc1_tile_ready_pointer=fc1_tile_ready_pointer,
             first_fc1_stamp=first_fc1_stamp,
             claim_gate=claim_gate,
-            fc1_ready_counts_routes=fc1_ready_counts_routes,
             fc1_tma_b_atom=fc1_tma_b_atom,
             fc1_tma_b_rows_atom=fc1_tma_b_rows_atom,
             fc1_tma_b_pool_atom=fc1_tma_b_pool_atom,
@@ -2980,7 +2966,6 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         fc1_tile_ready_pointer: Optional[cute.Pointer],
         first_fc1_stamp: Optional[cute.Pointer],
         claim_gate: Optional[cute.Pointer],
-        fc1_ready_counts_routes: bool,
         fc1_tma_b_atom: Optional[cute.CopyAtom],
         fc1_tma_b_rows_atom: Optional[cute.CopyAtom],
         fc1_tma_b_pool_atom: Optional[cute.CopyAtom],
@@ -3006,15 +2991,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                 scope="gpu",
             )
         else:
-            if cutlass.const_expr(fc1_ready_counts_routes):
-                fc1_ready_target = expert_num_tokens[expert_idx]
-            else:
-                fc1_ready_target = expert_pool_rows(
-                    expert_num_tokens[expert_idx],
-                    Int32(self.sf_padding_block),
-                    self.plan_tile_n,
-                    self.token_slot_rows,
-                ) // Int32(self.sf_padding_block)
+            fc1_ready_target = expert_num_tokens[expert_idx]
             spin_wait(
                 fc1_sf_ready_pointer + expert_idx,
                 lambda value: value == fc1_ready_target,

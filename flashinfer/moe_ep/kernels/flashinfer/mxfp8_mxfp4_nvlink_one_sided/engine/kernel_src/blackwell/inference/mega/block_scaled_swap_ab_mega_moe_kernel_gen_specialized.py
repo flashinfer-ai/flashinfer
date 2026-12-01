@@ -3639,7 +3639,6 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 ),
                 first_fc1_stamp=self._first_fc1_stamp_pointer(linear_cta_idx),
                 claim_gate=claim_gate,
-                fc1_ready_counts_routes=self.dispatch_protocol == "pull",
                 fc2_tma_b_rows_atom=fc2_tma_b_rows_atom,
                 fc1_tma_b_atom=fc1_tma_b_atom,
                 fc1_tma_b_rows_atom=fc1_tma_b_rows_atom,

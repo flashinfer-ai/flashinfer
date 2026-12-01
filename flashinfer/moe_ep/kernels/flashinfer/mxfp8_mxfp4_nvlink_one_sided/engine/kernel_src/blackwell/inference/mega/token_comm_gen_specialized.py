@@ -463,12 +463,12 @@ class GenphaseTokenComm(KernelComponent):
     # this only changes placement, so the grid is padded up to a whole cluster and
     # the surplus CTAs leave at entry.
     launch_cluster_width: ClassVar[int] = 2
-    refine_warps_per_group: ClassVar[int] = 4
-    # Landing rows one warp verifies concurrently; each holds nine 16-byte vectors
-    # per lane in registers until it is tested. A warp owns up to 32 rows of a
-    # block. Three per round take the largest block of a random-routing 128-token
-    # batch (about nine rows per warp) in three rounds and a full block in eleven;
-    # two would take five rounds there, and every round waits out a load latency.
+    # Landing rows one refine warp verifies per round; each holds a 16-byte
+    # vector per lane per 512 bytes of the row, plus its scale-factor vector, in
+    # registers until it is tested, and three rows are what the dispatch kernel's
+    # register budget leaves room for. Every round waits out a load latency, so
+    # the refine spreads a rank's routes over all of its warps
+    # (``_refine_route_rows``) rather than holding more rows per warp.
     verify_rows_in_flight: ClassVar[int] = 3
     gather_index_tail_slack: ClassVar[int] = 256
     default_smem_limit_bytes: ClassVar[int] = 227 * 1024
@@ -565,9 +565,6 @@ class GenphaseTokenComm(KernelComponent):
     stamp_main_plan_seen: ClassVar[int] = 15
     stamp_main_last_claim: ClassVar[int] = 16
     stamp_rows: ClassVar[int] = 17
-    # Named barrier ids the refine groups synchronize on. Barrier 0 belongs to the
-    # block-wide `sync_threads`, so the groups start at 1.
-    refine_barrier_base: ClassVar[int] = 1
     # Row-stride padding for the two linear payload planes and the top-k inbox
     # slabs. Sixteen bytes is `cp.async.bulk`'s address and length granularity,
     # which is the only reason this padding exists, so it is a constant rather
@@ -753,15 +750,13 @@ class GenphaseTokenComm(KernelComponent):
     pusher_data_stage_region: ClassVar[str] = "genphase.token_comm.smem.pusher_data"
     pusher_sf_stage_region: ClassVar[str] = "genphase.token_comm.smem.pusher_sf"
     refine_mbarrier_region: ClassVar[str] = "genphase.token_comm.smem.refine_mbarrier"
-    refine_claim_region: ClassVar[str] = "genphase.token_comm.smem.refine_claim"
     refine_expert_table_region: ClassVar[str] = (
         "genphase.token_comm.smem.refine_expert_table"
     )
-    # The SF block total, when the refine derives its table itself.
-    refine_num_sf_blocks_region: ClassVar[str] = (
-        "genphase.token_comm.smem.refine_num_sf_blocks"
+    # Sentinel dispatch only: the refine's route table (rows below).
+    refine_route_table_region: ClassVar[str] = (
+        "genphase.token_comm.smem.refine_route_table"
     )
-    refine_output_region: ClassVar[str] = "genphase.token_comm.smem.refine_output"
     # Pull dispatch only: per walking warp, a ring of data rows and its barriers;
     # per CTA, the claim table (rows below).
     refine_pull_mbarrier_region: ClassVar[str] = (
@@ -810,15 +805,21 @@ class GenphaseTokenComm(KernelComponent):
     pull_lane_size: ClassVar[int] = 3
     pull_lane_fields: ClassVar[int] = 4
 
-    # Fields of `refine_claim`. A claim carries everything its block implies, so
-    # the block body never re-derives which expert it landed in.
-    refine_claim_block: ClassVar[int] = 0
-    refine_claim_data_row: ClassVar[int] = 1
-    refine_claim_sf_row: ClassVar[int] = 2
-    refine_claim_live_rows: ClassVar[int] = 3
-    refine_claim_fields: ClassVar[int] = 4
+    # Rows of `refine_route_table`, one column per local expert bucket. Per
+    # position of the processing order: the routes of the positions up to and
+    # including it, and the expert there. Per expert: its data-row and SF-row
+    # bases, and under strided token slots its routes per token tile
+    # (``balanced_tile_rows``) and their ``tile_rows_reciprocal``.
+    refine_route_end: ClassVar[int] = 0
+    refine_route_expert: ClassVar[int] = 1
+    refine_route_data_base: ClassVar[int] = 2
+    refine_route_sf_base: ClassVar[int] = 3
+    refine_route_tile_rows: ClassVar[int] = 4
+    refine_route_tile_reciprocal: ClassVar[int] = 5
+    refine_route_rows: ClassVar[int] = 6
 
-    # Rows of `refine_expert_table`, staged once per CTA before the claim loop.
+    # Rows of `refine_expert_table` (pull dispatch), staged once per CTA before
+    # the walk.
     refine_table_sf_block_base: ClassVar[int] = 0
     refine_table_expert_num_tokens: ClassVar[int] = 1
     refine_table_token_base: ClassVar[int] = 2
@@ -1220,27 +1221,14 @@ class GenphaseTokenComm(KernelComponent):
                 raise ValueError(
                     f"the Sentinel top-k planners support at most {1 << 15} routes per rank, got {self.routes_per_rank}."
                 )
-        # Each refine group claims and finishes blocks on its own, so it must own
-        # whole warps: the group's named barrier id is warp-uniform only if no warp
-        # straddles two groups, and `bar.sync` is implicitly aligned.
-        refine_threads = (
-            self.refine_participant_groups * self.refine_warps_per_group * 32
-        )
+        # The SMEM plan keeps one mbarrier per refine group, a group being four
+        # warps of the block.
+        refine_threads = self.refine_participant_groups * 128
         if refine_threads != self.threads_per_cta:
             raise ValueError(
-                f"{self.refine_participant_groups} refine groups of "
-                f"{self.refine_warps_per_group} warps cover {refine_threads} threads, "
-                f"which must equal the {self.threads_per_cta}-thread block."
-            )
-        # One thread stages one row of a 128-row block.
-        if self.refine_warps_per_group * 32 != 128:
-            raise ValueError(
-                "A refine group must be exactly four warps so one thread owns one row."
-            )
-        if self.refine_barrier_base + self.refine_participant_groups > 16:
-            raise ValueError(
-                f"{self.refine_participant_groups} refine groups starting at barrier "
-                f"{self.refine_barrier_base} exceed the 16 CTA barriers."
+                f"{self.refine_participant_groups} refine groups of four warps cover "
+                f"{refine_threads} threads, which must equal the "
+                f"{self.threads_per_cta}-thread block."
             )
         self._validate_pipelines()
 
@@ -1497,71 +1485,15 @@ class GenphaseTokenComm(KernelComponent):
         return int(ceil_div(self.topk, 32))
 
     @property
-    def refine_atoms_per_stage(self) -> int:
-        """Atoms flushed per bulk store; four keeps the 16-byte value mode whole."""
-        return 4
-
-    @property
-    def refine_output_stage_elements(self) -> int:
-        return self.refine_atoms_per_stage * 512
-
-    @property
-    def refine_output_slots(self) -> int:
-        """Run slots of a refine group's output stage.
-
-        The refine writes every run of a block before it stores any, so it holds
-        one slot per run.
-        """
-        return self.refine_run_count
-
-    @property
-    def refine_run_columns(self) -> int:
-        """Scale-factor columns one run covers: four per atom, four atoms."""
-        return 4 * self.refine_atoms_per_stage
-
-    @property
     def refine_total_atoms(self) -> int:
         """Atoms along one row. One atom spans four columns, and the hidden extent
         is required to fill whole atoms, so this is always exact."""
         return self.hidden_sf // 4
 
     @property
-    def refine_run_count(self) -> int:
-        """Runs per row, rounded up.
-
-        The atom count need not be a multiple of the four atoms a run holds, so
-        the last run is partial, and only its live atoms are stored.
-        """
-        return int(ceil_div(self.refine_total_atoms, self.refine_atoms_per_stage))
-
-    @property
-    def refine_static_blocks(self) -> int:
-        """Leading SF blocks that are taken without a claim.
-
-        Under the Sentinel dispatch the refine runs in the helper and the pushers
-        only, so every refine group has a fixed index among all of them, and its
-        first block is the block of that index: it needs no atomic round trip.
-        The helper, which pushes nothing and reaches the refine first, gives its
-        first group index 0, the first expert in processing order, and its other
-        groups the last indices, which small batches never reach, so no other
-        group's verification shares block 0's SM. The pushers' groups take the
-        indices between, in CTA order. The work counter hands out the blocks past
-        these.
-        """
-        return (1 + self.pusher_cta_count) * self.refine_participant_groups
-
-    @property
-    def refine_plans_table(self) -> bool:
-        """Whether the refine derives its expert table from the processing order.
-
-        Under the Sentinel dispatch planner 0 publishes the processing order and
-        the experts' token counts in that order with ``sizes_ready``, and the row-space
-        bases only ahead of its ``metadata_ready`` contribution. With at most 32
-        buckets the refine runs planner 0's one-warp scan on the published loads
-        itself, so its table and its first block are settled while the planners
-        still scatter, and ``metadata_ready`` gates the block's rows only.
-        """
-        return self.dispatch_protocol == "sentinel" and self.ranks_experts_in_warp
+    def refine_warp_count(self) -> int:
+        """Warps of the Sentinel refine: every warp of the helper and the pushers."""
+        return (1 + self.pusher_cta_count) * (self.threads_per_cta // 32)
 
     def worst_case_padded_rows(self, block: int) -> int:
         """Tight bound on ``sum_e round_up(size_e, block)`` for this rank's experts.
@@ -2302,43 +2234,24 @@ class GenphaseTokenComm(KernelComponent):
                 byte_alignment=16,
             )
 
-        # The pull walk takes this lifetime too, with the expert table, its claim
-        # bases and its rings only: its warps claim on their own and write
-        # canonical atoms directly.
+        # The Sentinel refine holds its route table only: its warps write
+        # canonical atoms directly. The pull walk takes this lifetime too, with
+        # the expert table, its claim bases and its rings.
         refine = overlay.add_lifetime("refine")
         if self.dispatch_protocol == "sentinel":
             refine.register_tensor(
-                self.refine_claim_region,
+                self.refine_route_table_region,
                 cutlass.Int32,
-                (self.refine_participant_groups, self.refine_claim_fields),
-                stride=(self.refine_claim_fields, 1),
+                (self.refine_route_rows, self.local_expert_bucket_count),
+                stride=(self.local_expert_bucket_count, 1),
                 byte_alignment=16,
             )
-        refine.register_tensor(
-            self.refine_expert_table_region,
-            cutlass.Int32,
-            (self.refine_table_rows, self.local_expert_bucket_count),
-            stride=(self.local_expert_bucket_count, 1),
-            byte_alignment=16,
-        )
-        if self.refine_plans_table:
+        else:
             refine.register_tensor(
-                self.refine_num_sf_blocks_region, cutlass.Int32, (1,), byte_alignment=16
-            )
-        if self.dispatch_protocol == "sentinel":
-            refine.register_tensor(
-                self.refine_output_region,
-                self.activation_sf_dtype,
-                (
-                    self.refine_participant_groups,
-                    self.refine_output_slots,
-                    self.refine_output_stage_elements,
-                ),
-                stride=(
-                    self.refine_output_slots * self.refine_output_stage_elements,
-                    self.refine_output_stage_elements,
-                    1,
-                ),
+                self.refine_expert_table_region,
+                cutlass.Int32,
+                (self.refine_table_rows, self.local_expert_bucket_count),
+                stride=(self.local_expert_bucket_count, 1),
                 byte_alignment=16,
             )
         if self.pull_walks:
@@ -4970,15 +4883,8 @@ class GenphaseTokenComm(KernelComponent):
         A block is one SF padding block of scale-factor rows, the row count of one
         canonical atom. Only blocks holding at least one live route are enumerated:
         padding rows carry scale factors the MMA's dynamic instruction extent never
-        reads.
-
-        This count is also what the main kernel waits for on ``fc1_sf_ready``, so
-        the divisor here and the one it compares against are the same field.
-
-        Scanning in the same order as the row-space bases is not just for
-        symmetry: it makes the linear block index the refine workers claim run
-        through the experts in the order the main kernel processes them, so the
-        scale factors of the expert scheduled first are also refined first.
+        reads. The blocks run through the experts in processing order, as the
+        row-space bases do.
         """
         # The caller has just published the SF-row prefix in this same processing
         # order. Each padded row count is a multiple of sf_padding_block, so
@@ -5733,124 +5639,380 @@ class GenphaseTokenComm(KernelComponent):
         linear_cta_idx: Int32,
         thread_idx: Int32,
     ) -> None:
-        """Verify the landed rows and rewrite their scale factors into the layout the MMA reads (Sentinel dispatch).
+        """Verify the landed rows and write their scale factors into the layout the MMA reads (Sentinel dispatch).
 
-        The table and the first block may be settled from ``sizes_ready`` alone
-        (``refine_plans_table``), so ``metadata_ready`` then gates the first
-        block's rows only.
+        Every warp of the helper and the pushers takes its share of this rank's
+        routes (``_refine_route_rows``). The route table follows from
+        ``sizes_ready`` alone (``_plan_refine_route_table``), so
+        ``metadata_ready``, which completes the gather index, gates the rows
+        only.
         """
-        group_threads = self.refine_warps_per_group * 32
-        group_idx = thread_idx // Int32(group_threads)
-        thread_in_group = thread_idx % Int32(group_threads)
-        # Warp-uniform because a group owns whole warps, which is what makes an
-        # implicitly aligned `bar.sync` on a runtime id legal.
-        group_barrier = Int32(self.refine_barrier_base) + group_idx
-
-        if cutlass.const_expr(not self.refine_plans_table):
-            self._wait_refine_open(device_workspace, linear_cta_idx, thread_idx)
-
-        # One mbarrier per refine group sits in the SMEM plan and is initialized
-        # here, though no refine step waits on it: the plan and this entry keep
-        # the layout and instruction stream the refine was measured with.
-        group_mbarriers = self._smem_workspace.ptr(
-            self.refine_mbarrier_region, smem_base
+        warp_idx = cute.arch.make_warp_uniform(thread_idx // Int32(32))
+        lane = thread_idx % Int32(32)
+        route_table = self._plan_refine_route_table(
+            device_workspace, smem_base, thread_idx
         )
-        if thread_idx < Int32(self.refine_participant_groups):
-            cute.arch.mbarrier_init(group_mbarriers + thread_idx, 1)
-        cute.arch.mbarrier_init_fence()
+        self._wait_refine_open(device_workspace, linear_cta_idx, thread_idx)
+        # Consecutive refine warps sit on consecutive refine CTAs, so the first
+        # routes of the processing order, the only ones a small batch has, spread
+        # over the refine's SMs, and the helper, which reaches the refine first,
+        # takes the very first.
+        refine_warp = warp_idx * Int32(1 + self.pusher_cta_count) + (
+            linear_cta_idx - Int32(self.helper_cta_index)
+        )
+        self._refine_route_rows(device_workspace, route_table, refine_warp, lane)
+
+    @cute.jit
+    def _plan_refine_route_table(
+        self,
+        device_workspace: DeviceWorkspace,
+        smem_base: cute.Pointer,
+        thread_idx: Int32,
+    ) -> cute.Tensor:
+        """Derive the refine's route table (``refine_route_*``) from the sizes published with ``sizes_ready``.
+
+        Planner 0 publishes the processing order and the experts' token counts
+        in that order with ``sizes_ready``. The first warp scans the loads in
+        processing order, one position per lane and 32 positions a round,
+        carrying the running sums from round to round: the same sums over the
+        same values as the planners' scans (``_plan_bases``), so every base
+        agrees with the rows the planners scatter routes to, bit for bit.
+        Positions past the live experts carry no load.
+        """
+        route_table = self._smem_workspace.tensor(
+            self.refine_route_table_region, smem_base
+        )
+        expert_num_tokens_in_order = device_workspace.tensor(
+            self.expert_num_tokens_in_order_region
+        )
+        expert_order = device_workspace.tensor(self.expert_order_region)
+        buckets = self.local_expert_bucket_count
+
+        if thread_idx == Int32(0):
+            spin_wait(
+                device_workspace.ptr(self.sizes_ready_region),
+                lambda value: value == Int32(1),
+                scope="gpu",
+            )
         cute.arch.sync_threads()
-
-        iket.range_push("refine.table")
-        if cutlass.const_expr(self.refine_plans_table):
-            expert_table = self._plan_refine_expert_table(
-                device_workspace, smem_base, thread_idx
-            )
-            num_sf_blocks = self._smem_workspace.tensor(
-                self.refine_num_sf_blocks_region, smem_base
-            )[0]
-        else:
-            expert_table = self._stage_refine_expert_table(
-                device_workspace, smem_base, thread_idx
-            )
-        iket.range_pop()
-        claim = self._smem_workspace.tensor(self.refine_claim_region, smem_base)
-        work_counter = device_workspace.ptr(self.refine_work_counter_region)
-        if cutlass.const_expr(not self.refine_plans_table):
-            num_sf_blocks = device_workspace.tensor(self.num_sf_blocks_region)[0]
-
-        claim_atom = cute.make_copy_atom(
-            cute.nvgpu.CopyUniversalOp(), cutlass.Int32, num_bits_per_copy=128
-        )
-        claimed = cute.make_rmem_tensor((self.refine_claim_fields,), cutlass.Int32)
-
-        fc1_sf_ready = device_workspace.ptr(self.fc1_sf_ready_region)
-        first_block = None
-        if cutlass.const_expr(self.refine_static_blocks > 0):
-            # This group's index among all refine groups; see `refine_static_blocks`.
-            refine_cta = linear_cta_idx - Int32(self.helper_cta_index)
-            first_block = (
-                (refine_cta - Int32(1)) * Int32(self.refine_participant_groups)
-                + Int32(1)
-                + group_idx
-            )
-            if refine_cta == Int32(0):
-                first_block = Int32(0)
-                if group_idx != Int32(0):
-                    first_block = (
-                        Int32(
-                            self.refine_static_blocks - self.refine_participant_groups
+        if thread_idx < Int32(32):
+            lane_idx = thread_idx
+            carried_routes = Int32(0)
+            carried_data_rows = Int32(0)
+            carried_sf_rows = Int32(0)
+            for position_round in cutlass.range_constexpr(ceil_div(buckets, 32)):
+                position = Int32(position_round * 32) + lane_idx
+                load = Int32(0)
+                expert = Int32(0)
+                if position < Int32(buckets):
+                    expert = expert_order[position]
+                    if position < Int32(self.experts_per_rank):
+                        load = expert_num_tokens_in_order[position]
+                data_rows = expert_pool_rows(
+                    load,
+                    self.token_padding_block,
+                    self.token_tile_n,
+                    self.token_slot_rows,
+                )
+                sf_rows = expert_pool_rows(
+                    load, self.sf_padding_block, self.token_tile_n, self.token_slot_rows
+                )
+                route_end = carried_routes + _warp_inclusive_sum(load, lane_idx)
+                data_end = carried_data_rows + _warp_inclusive_sum(data_rows, lane_idx)
+                sf_end = carried_sf_rows + _warp_inclusive_sum(sf_rows, lane_idx)
+                if position < Int32(buckets):
+                    route_table[self.refine_route_end, position] = route_end
+                    route_table[self.refine_route_expert, position] = expert
+                    route_table[self.refine_route_data_base, expert] = (
+                        data_end - data_rows
+                    )
+                    route_table[self.refine_route_sf_base, expert] = sf_end - sf_rows
+                    if cutlass.const_expr(self.token_tile_strided):
+                        tile_rows = balanced_tile_rows(load, self.token_tile_n)
+                        route_table[self.refine_route_tile_rows, expert] = tile_rows
+                        route_table[self.refine_route_tile_reciprocal, expert] = (
+                            tile_rows_reciprocal(tile_rows)
                         )
-                        + group_idx
-                    )
-        owning_expert = self._claim_next_block(
-            claim,
-            expert_table,
-            work_counter,
-            num_sf_blocks,
-            group_idx,
-            thread_in_group,
-            group_barrier,
-            group_threads,
-            static_block=first_block,
-        )
-        cute.copy(claim_atom, claim[group_idx, None], claimed)
-        if cutlass.const_expr(self.refine_plans_table):
-            # The first block is settled; its rows are what the scatter still owes.
-            self._wait_refine_open(device_workspace, linear_cta_idx, thread_idx)
+                carried_routes = Int32(cute.arch.shuffle_sync(route_end, Int32(31)))
+                carried_data_rows = Int32(cute.arch.shuffle_sync(data_end, Int32(31)))
+                carried_sf_rows = Int32(cute.arch.shuffle_sync(sf_end, Int32(31)))
+        cute.arch.sync_threads()
+        return route_table
 
-        while claimed[self.refine_claim_block] < num_sf_blocks:
-            self._refine_one_block(
-                device_workspace,
-                smem_base,
-                claimed[self.refine_claim_data_row],
-                claimed[self.refine_claim_sf_row],
-                claimed[self.refine_claim_live_rows],
-                group_idx,
-                thread_in_group,
-                group_barrier,
-                group_threads,
+    @cute.jit
+    def _route_position(self, route_table: cute.Tensor, route: Int32) -> Int32:
+        """The position of the processing order whose routes include ``route``.
+
+        A binary search for the number of positions whose routes end at or before
+        ``route``, which is the index of the first one ending past it.
+        """
+        buckets = self.local_expert_bucket_count
+        bits = buckets.bit_length()
+        position = Int32(0)
+        for step in cutlass.range_constexpr(bits):
+            candidate = position + Int32(1 << (bits - 1 - step))
+            if candidate <= Int32(buckets):
+                if route_table[self.refine_route_end, candidate - Int32(1)] <= route:
+                    position = candidate
+        return position
+
+    @cute.jit
+    def _refine_route_rows(
+        self,
+        device_workspace: DeviceWorkspace,
+        route_table: cute.Tensor,
+        refine_warp: Int32,
+        lane: Int32,
+    ) -> None:
+        """Verify this warp's share of the rank's routes, store their scale factors as canonical atoms and count them in.
+
+        The rank's routes in processing order (expert after expert, each one's
+        routes in row order) go out in runs of ``verify_rows_in_flight``: round
+        ``k`` of refine warp ``w`` takes run ``k * G + w`` of them, ``G`` being
+        ``refine_warp_count``. Every warp holds a run in every round but its
+        last, whatever the experts' loads, so the refine takes as many rounds
+        as the rank's routes fill the rows all its warps hold in flight, and
+        round ``k`` covers the ``k``-th stretch of the processing order, the
+        first experts first.
+
+        Lane ``i`` resolves the route of the warp's ``i``-th row of a batch of
+        ``32 // verify_rows_in_flight`` rounds before the batch's first round:
+        its expert, its data and SF rows, and its landing row out of
+        ``gather_index``. A round waits until every landing byte of its rows
+        has arrived. Landing rows are initialized to 0xFF and the pushers never
+        send a 0xFF byte, so a row has fully arrived once none of its data or
+        scale bytes is 0xFF; a byte is written atomically by any writer, which
+        is what lets the pushers use bulk copies. Every lane issues all of its
+        vector loads before testing any of them, then reloads only the vectors
+        still holding the sentinel. Each landing byte leaves 0xFF exactly once,
+        for its final value, so the scale-factor vectors held once a round's
+        rows pass are the rows' final scale factors.
+
+        A row's four scale factors of atom ``a`` are one word of the atom's 512
+        bytes, at canonical position ``t = 4 * (b % 32) + b // 32`` for the row's
+        position ``b`` in its 128-row SF block, so the lane holding a vector of
+        them stores its four words straight into the four atoms the vector
+        spans. Once a warp barrier orders every lane's stores, the first lane
+        adds each expert's rows of the round to that expert's ``fc1_sf_ready``,
+        which counts routes. The main kernel's gate acquires it and fences
+        toward the async proxy before its scale-factor and token loads.
+
+        The rows past an expert's routes in its last SF block are never
+        written. They land in atoms the MMA does read, but only in N columns its
+        dynamic instruction extent excludes.
+        """
+        rows_in_flight = self.verify_rows_in_flight
+        warps = self.refine_warp_count
+        rounds_per_batch = 32 // rows_in_flight
+        data_row_bytes = (
+            self.plain_activation_row_elements * int(self.activation_dtype.width) // 8
+        )
+        sf_row_bytes = (
+            self.plain_activation_sf_row_elements
+            * int(self.activation_sf_dtype.width)
+            // 8
+        )
+        data_vectors = self.hidden_size * int(self.activation_dtype.width) // 8 // 16
+        sf_vectors = self.hidden_sf * int(self.activation_sf_dtype.width) // 8 // 16
+        if cutlass.const_expr(data_vectors % 32 != 0 or sf_vectors > 32):
+            raise ValueError(
+                "Landing verification needs whole warps of data vectors and at most 32 scale vectors."
             )
-            iket.range_push("refine.publish_block")
-            cute.arch.cp_async_bulk_wait_group(0)
-            cute.arch.barrier(barrier_id=group_barrier, number_of_threads=group_threads)
-            if thread_in_group == Int32(0):
-                red_async_add_release_gpu_s32(fc1_sf_ready + owning_expert, Int32(1))
-                if cutlass.const_expr(self.stamps):
-                    self.stamp_latest(
-                        device_workspace, self.stamp_expert_ready, owning_expert
+        data_per_lane = data_vectors // 32
+        slots = data_per_lane + 1
+        atoms = self.refine_total_atoms
+        data_base = device_workspace.ptr(self.plain_activation_region).toint()
+        sf_base = device_workspace.ptr(self.plain_activation_sf_region).toint()
+        gather_index = device_workspace.tensor(self.gather_index_region)
+        canonical_words = cute.make_tensor(
+            cute.recast_ptr(
+                self.canonical_activation_sf_tensor(device_workspace).iterator,
+                dtype=Uint32,
+            ),
+            cute.make_layout((self.worst_case_sf_rows * atoms,)),
+        )
+        fc1_sf_ready = device_workspace.ptr(self.fc1_sf_ready_region)
+
+        total_routes = route_table[
+            self.refine_route_end, self.local_expert_bucket_count - 1
+        ]
+        runs = (total_routes + Int32(rows_in_flight - 1)) // Int32(rows_in_flight)
+        warp_rounds = cutlass.max(
+            runs - refine_warp + Int32(warps - 1), Int32(0)
+        ) // Int32(warps)
+        batches = (warp_rounds + Int32(rounds_per_batch - 1)) // Int32(rounds_per_batch)
+        # This lane's row of a batch is row `lane_slot` of the batch's round
+        # `lane_round`; the lanes past the batch's rounds hold no row.
+        lane_round = lane // Int32(rows_in_flight)
+        lane_slot = lane - lane_round * Int32(rows_in_flight)
+
+        words = cute.make_rmem_tensor((rows_in_flight * slots * 4,), Uint32)
+        # Per row slot of a round: its landing row (-1 for a slot without a
+        # route), SF row and expert, and this lane's first data vector and its
+        # scale vector of the landing row; vector v of the data is 512 bytes past
+        # the first. A slot or a lane without a vector holds address 0 and loads
+        # nothing.
+        row_landing = cute.make_rmem_tensor((rows_in_flight,), Int32)
+        row_sf = cute.make_rmem_tensor((rows_in_flight,), Int32)
+        row_expert = cute.make_rmem_tensor((rows_in_flight,), Int32)
+        data_addresses = cute.make_rmem_tensor((rows_in_flight,), Int64)
+        sf_addresses = cute.make_rmem_tensor((rows_in_flight,), Int64)
+        for batch in cutlass.range(batches, unroll=1):
+            lane_landing = Int32(-1)
+            lane_sf_row = Int32(0)
+            lane_expert = Int32(0)
+            route = (
+                (batch * Int32(rounds_per_batch) + lane_round) * Int32(warps)
+                + refine_warp
+            ) * Int32(rows_in_flight) + lane_slot
+            if (lane_round < Int32(rounds_per_batch)) & (route < total_routes):
+                position = self._route_position(route_table, route)
+                expert = route_table[self.refine_route_expert, position]
+                route_begin = Int32(0)
+                if position > Int32(0):
+                    route_begin = route_table[
+                        self.refine_route_end, position - Int32(1)
+                    ]
+                pool_row = route - route_begin
+                if cutlass.const_expr(self.token_tile_strided):
+                    pool_row = slot_physical_row(
+                        pool_row,
+                        route_table[self.refine_route_tile_rows, expert],
+                        route_table[self.refine_route_tile_reciprocal, expert],
+                        self.token_slot_rows,
                     )
-            iket.range_pop()
-            owning_expert = self._claim_next_block(
-                claim,
-                expert_table,
-                work_counter,
-                num_sf_blocks,
-                group_idx,
-                thread_in_group,
-                group_barrier,
-                group_threads,
+                lane_landing = gather_index[
+                    route_table[self.refine_route_data_base, expert] + pool_row
+                ]
+                lane_sf_row = route_table[self.refine_route_sf_base, expert] + pool_row
+                lane_expert = expert
+            rounds = cutlass.min(
+                warp_rounds - batch * Int32(rounds_per_batch), Int32(rounds_per_batch)
             )
-            cute.copy(claim_atom, claim[group_idx, None], claimed)
+            for round_idx in cutlass.range(rounds, unroll=1):
+                for row_slot in cutlass.range_constexpr(rows_in_flight):
+                    row_lane = round_idx * Int32(rows_in_flight) + Int32(row_slot)
+                    # Every lane takes part in the shuffles, whether or not the slot has a route.
+                    row_landing[row_slot] = Int32(
+                        cute.arch.shuffle_sync(lane_landing, row_lane)
+                    )
+                    row_sf[row_slot] = Int32(
+                        cute.arch.shuffle_sync(lane_sf_row, row_lane)
+                    )
+                    row_expert[row_slot] = Int32(
+                        cute.arch.shuffle_sync(lane_expert, row_lane)
+                    )
+                    data_addresses[row_slot] = Int64(0)
+                    sf_addresses[row_slot] = Int64(0)
+                    if row_landing[row_slot] >= Int32(0):
+                        landing = Int64(row_landing[row_slot])
+                        data_addresses[row_slot] = (
+                            data_base
+                            + landing * Int64(data_row_bytes)
+                            + Int64(lane) * Int64(16)
+                        )
+                        if lane < Int32(sf_vectors):
+                            sf_addresses[row_slot] = (
+                                sf_base
+                                + landing * Int64(sf_row_bytes)
+                                + Int64(lane) * Int64(16)
+                            )
+                # A slot that loads nothing holds zeros, which never read as a sentinel.
+                for row_slot in cutlass.range_constexpr(rows_in_flight):
+                    for vector in cutlass.range_constexpr(slots):
+                        slot = row_slot * slots + vector
+                        for word in cutlass.range_constexpr(4):
+                            words[slot * 4 + word] = Uint32(0)
+                        row_vectors = sf_addresses[row_slot]
+                        if cutlass.const_expr(vector < data_per_lane):
+                            row_vectors = data_addresses[row_slot]
+                        if row_vectors != Int64(0):
+                            loaded = sentinel_ptx.ld_volatile_v4(
+                                row_vectors + Int64(vector % data_per_lane * 512)
+                            )
+                            for word in cutlass.range_constexpr(4):
+                                words[slot * 4 + word] = loaded[word]
+                pending = Int32(1)
+                sweeps = Int32(0)
+                while pending != Int32(0):
+                    pending = Int32(0)
+                    for row_slot in cutlass.range_constexpr(rows_in_flight):
+                        for vector in cutlass.range_constexpr(slots):
+                            slot = row_slot * slots + vector
+                            row_vectors = sf_addresses[row_slot]
+                            if cutlass.const_expr(vector < data_per_lane):
+                                row_vectors = data_addresses[row_slot]
+                            missing = (
+                                sentinel_ptx.has_ff_byte(words[slot * 4])
+                                | sentinel_ptx.has_ff_byte(words[slot * 4 + 1])
+                                | sentinel_ptx.has_ff_byte(words[slot * 4 + 2])
+                                | sentinel_ptx.has_ff_byte(words[slot * 4 + 3])
+                            )
+                            if missing:
+                                loaded = sentinel_ptx.ld_volatile_v4(
+                                    row_vectors + Int64(vector % data_per_lane * 512)
+                                )
+                                for word in cutlass.range_constexpr(4):
+                                    words[slot * 4 + word] = loaded[word]
+                                pending = Int32(1)
+                    sweeps += Int32(1)
+                    if sweeps == Int32(sentinel_ptx.POLL_SWEEP_LIMIT):
+                        cute.printf(
+                            "sentinel dispatch: landing row %d never arrived\n",
+                            row_landing[0],
+                        )
+                        sentinel_ptx.trap()
+                if lane < Int32(sf_vectors):
+                    for row_slot in cutlass.range_constexpr(rows_in_flight):
+                        if row_landing[row_slot] >= Int32(0):
+                            block_row = row_sf[row_slot] % Int32(self.sf_padding_block)
+                            atom_word = (
+                                (row_sf[row_slot] // Int32(self.sf_padding_block))
+                                * Int32(atoms * 128)
+                                + (block_row % Int32(32)) * Int32(4)
+                                + block_row // Int32(32)
+                            )
+                            sf_slot = row_slot * slots + data_per_lane
+                            for word in cutlass.range_constexpr(4):
+                                atom = lane * Int32(4) + Int32(word)
+                                canonical_words[atom_word + atom * Int32(128)] = words[
+                                    sf_slot * 4 + word
+                                ]
+                # Orders every lane's scale-factor stores before the first lane's releases.
+                cute.arch.sync_warp()
+                if lane == Int32(0):
+                    # A round's routes are consecutive in processing order, so an
+                    # expert's rows among them are consecutive slots: each run of
+                    # them counts in with one release.
+                    for row_slot in cutlass.range_constexpr(rows_in_flight):
+                        opens = row_landing[row_slot] >= Int32(0)
+                        if cutlass.const_expr(row_slot > 0):
+                            opens = opens & (
+                                row_expert[row_slot] != row_expert[row_slot - 1]
+                            )
+                        if opens:
+                            run_rows = Int32(1)
+                            joined = cutlass.Boolean(True)
+                            for later in cutlass.range_constexpr(
+                                row_slot + 1, rows_in_flight
+                            ):
+                                joined = (
+                                    joined
+                                    & (row_landing[later] >= Int32(0))
+                                    & (row_expert[later] == row_expert[row_slot])
+                                )
+                                run_rows = run_rows + cutlass.select_(
+                                    joined, Int32(1), Int32(0)
+                                )
+                            red_async_add_release_gpu_s32(
+                                fc1_sf_ready + row_expert[row_slot], run_rows
+                            )
+                            if cutlass.const_expr(self.stamps):
+                                self.stamp_latest(
+                                    device_workspace,
+                                    self.stamp_expert_ready,
+                                    row_expert[row_slot],
+                                )
 
     @cute.jit
     def _wait_refine_open(
@@ -5948,173 +6110,6 @@ class GenphaseTokenComm(KernelComponent):
         sentinel_ptx.ld_acquire_sys_u32(ready_address)
 
     @cute.jit
-    def _plan_refine_expert_table(
-        self,
-        device_workspace: DeviceWorkspace,
-        smem_base: cute.Pointer,
-        thread_idx: Int32,
-    ) -> cute.Tensor:
-        """Derive the four per-expert columns the claim loop needs, and the block total.
-
-        See ``refine_plans_table``. The first warp takes one position of the
-        processing order per lane and runs the scan of ``_plan_bases`` on the loads
-        planner 0 published, which is the same scan over the same values, so the
-        bases agree with the ones the planner publishes bit for bit. Positions past
-        the live experts carry no load. The block total lands in
-        ``refine_num_sf_blocks``.
-        """
-        expert_table = self._smem_workspace.tensor(
-            self.refine_expert_table_region, smem_base
-        )
-        block_count = self._smem_workspace.tensor(
-            self.refine_num_sf_blocks_region, smem_base
-        )
-        expert_num_tokens_in_order = device_workspace.tensor(
-            self.expert_num_tokens_in_order_region
-        )
-        expert_order = device_workspace.tensor(self.expert_order_region)
-        buckets = self.local_expert_bucket_count
-
-        if thread_idx == Int32(0):
-            spin_wait(
-                device_workspace.ptr(self.sizes_ready_region),
-                lambda value: value == Int32(1),
-                scope="gpu",
-            )
-        cute.arch.sync_threads()
-        if thread_idx < Int32(32):
-            lane_idx = thread_idx
-            load = Int32(0)
-            expert = Int32(0)
-            if lane_idx < Int32(buckets):
-                expert = expert_order[lane_idx]
-                if lane_idx < Int32(self.experts_per_rank):
-                    load = expert_num_tokens_in_order[lane_idx]
-            data_rows = expert_pool_rows(
-                load, self.token_padding_block, self.token_tile_n, self.token_slot_rows
-            )
-            sf_rows = expert_pool_rows(
-                load, self.sf_padding_block, self.token_tile_n, self.token_slot_rows
-            )
-            data_base = _warp_inclusive_sum(data_rows, lane_idx) - data_rows
-            sf_end = _warp_inclusive_sum(sf_rows, lane_idx)
-            sf_base = sf_end - sf_rows
-            if lane_idx < Int32(buckets):
-                expert_table[self.refine_table_sf_block_base, expert] = (
-                    sf_base // Int32(self.sf_padding_block)
-                )
-                expert_table[self.refine_table_expert_num_tokens, expert] = load
-                expert_table[self.refine_table_token_base, expert] = data_base
-                expert_table[self.refine_table_sf_base, expert] = sf_base
-            # Lanes past the bucket count add nothing, so the last lane's sum is
-            # the whole SF-row extent.
-            if lane_idx == Int32(31):
-                block_count[0] = sf_end // Int32(self.sf_padding_block)
-        cute.arch.sync_threads()
-        return expert_table
-
-    @cute.jit
-    def _claim_next_block(
-        self,
-        claim: cute.Tensor,
-        expert_table: cute.Tensor,
-        work_counter: cute.Pointer,
-        num_sf_blocks: Int32,
-        group_idx: Int32,
-        thread_in_group: Int32,
-        group_barrier: Int32,
-        group_threads: int,
-        static_block: Optional[Int32] = None,
-    ) -> Int32:
-        """Take the next block and publish everything it implies.
-
-        ``static_block``, when given, is the block to take; otherwise the block
-        comes from the work counter, offset past the ``refine_static_blocks``
-        blocks that are never claimed.
-
-        Only the group's first warp resolves the block, and the barrier that has
-        to be here anyway hands the result to the rest. Resolving inside the block
-        body instead would have every warp repeat the same ballot and every thread
-        the same table lookups to reach one group-uniform answer.
-
-        The fields are assembled in registers and published as one 16-byte store,
-        so a reader either sees the whole claim or none of it.
-
-        The owning expert is returned rather than stored with them: only the
-        thread that publishes this block's readiness needs it, and that thread is
-        in the warp that just resolved it. Widening the claim would cost the
-        single-store property for a value no other thread reads.
-        """
-        owning_expert = Int32(-1)
-        if thread_in_group < Int32(32):
-            claimed_block = Int32(0)
-            if cutlass.const_expr(static_block is not None):
-                claimed_block = static_block
-            else:
-                if thread_in_group == Int32(0):
-                    claimed_block = Int32(self.refine_static_blocks) + Int32(
-                        cute.arch.atomic_add(
-                            work_counter, Int32(1), sem="relaxed", scope="gpu"
-                        )
-                    )
-                # Broadcast rather than staged through shared memory: the ballot
-                # below needs the whole warp to agree on the block, and a shuffle
-                # gets it there without a second barrier.
-                claimed_block = Int32(cute.arch.shuffle_sync(claimed_block, Int32(0)))
-
-            resolved = cute.make_rmem_tensor((self.refine_claim_fields,), cutlass.Int32)
-            resolved[self.refine_claim_block] = claimed_block
-            resolved[self.refine_claim_data_row] = Int32(0)
-            resolved[self.refine_claim_sf_row] = Int32(0)
-            resolved[self.refine_claim_live_rows] = Int32(0)
-            if claimed_block < num_sf_blocks:
-                block_rows = Int32(self.sf_padding_block)
-                owning_expert = self._resolve_block_expert(
-                    expert_table, claimed_block, thread_in_group
-                )
-                block_in_expert = (
-                    claimed_block
-                    - expert_table[self.refine_table_sf_block_base, owning_expert]
-                )
-                rows_before = block_in_expert * block_rows
-                token_count = expert_table[
-                    self.refine_table_expert_num_tokens, owning_expert
-                ]
-                data_base = expert_table[self.refine_table_token_base, owning_expert]
-                sf_base = expert_table[self.refine_table_sf_base, owning_expert]
-                resolved[self.refine_claim_data_row] = data_base + rows_before
-                resolved[self.refine_claim_sf_row] = sf_base + rows_before
-                if cutlass.const_expr(self.token_tile_strided):
-                    # A block is one atom of a slot. Its routes are the tile's,
-                    # offset by the atom, and the slot's padding atom has none.
-                    blocks_per_slot = self.token_slot_rows // self.sf_padding_block
-                    block_in_slot = block_in_expert % Int32(blocks_per_slot)
-                    rows_in_slot_before = block_in_slot * block_rows
-                    tile_rows = balanced_tile_rows(token_count, self.token_tile_n)
-                    routes_before = (
-                        block_in_expert // Int32(blocks_per_slot)
-                    ) * tile_rows + rows_in_slot_before
-                    live_rows = cutlass.min(
-                        token_count - routes_before,
-                        cutlass.min(block_rows, tile_rows - rows_in_slot_before),
-                    )
-                    resolved[self.refine_claim_live_rows] = cutlass.max(
-                        live_rows, Int32(0)
-                    )
-                else:
-                    resolved[self.refine_claim_live_rows] = cutlass.min(
-                        token_count - rows_before, block_rows
-                    )
-
-            if thread_in_group == Int32(0):
-                claim_atom = cute.make_copy_atom(
-                    cute.nvgpu.CopyUniversalOp(), cutlass.Int32, num_bits_per_copy=128
-                )
-                cute.copy(claim_atom, resolved, claim[group_idx, None])
-        cute.arch.barrier(barrier_id=group_barrier, number_of_threads=group_threads)
-        return owning_expert
-
-    @cute.jit
     def _stage_refine_expert_table(
         self,
         device_workspace: DeviceWorkspace,
@@ -6155,126 +6150,6 @@ class GenphaseTokenComm(KernelComponent):
         return expert_table
 
     @cute.jit
-    def _refine_one_block(
-        self,
-        device_workspace: DeviceWorkspace,
-        smem_base: cute.Pointer,
-        data_row_begin: Int32,
-        sf_row_begin: Int32,
-        live_rows: Int32,
-        group_idx: Int32,
-        thread_in_group: Int32,
-        group_barrier: Int32,
-        group_threads: int,
-    ) -> None:
-        """Turn one 128-row block of landed scale factors into canonical atoms.
-
-        Takes the rows to move rather than the block to resolve: which expert the
-        block landed in was settled when it was claimed.
-        """
-        iket.range_push("refine.into_smem")
-        self._stage_block_rows(
-            device_workspace,
-            smem_base,
-            data_row_begin,
-            live_rows,
-            group_idx,
-            thread_in_group,
-            group_barrier,
-            group_threads,
-        )
-        iket.range_pop()
-
-        iket.range_push("refine.out_of_smem")
-        self._scatter_block_atoms(
-            device_workspace,
-            smem_base,
-            sf_row_begin,
-            group_idx,
-            thread_in_group,
-        )
-        iket.range_pop()
-
-    @cute.jit
-    def _resolve_block_expert(
-        self, expert_table: cute.Tensor, block_index: Int32, lane_idx: Int32
-    ) -> Int32:
-        """Which local expert owns a linear SF block.
-
-        One lane per bucket, so the answer comes out of a ballot rather than a scan
-        every thread repeats. The whole group works on one block, so a scan would
-        have all `group_threads` threads walk every bucket to reach the same
-        answer, and would read one bucket broadcast to all lanes instead of one
-        bucket per lane.
-
-        Exactly one bucket satisfies the half-open test. Testing the upper bound
-        too, rather than just taking the last bucket whose base fits, is what keeps
-        empty experts from claiming a block that starts where they end.
-        """
-        resolved = Int32(0)
-        for bucket_round in cutlass.range_constexpr(
-            ceil_div(self.local_expert_bucket_count, 32)
-        ):
-            bucket = Int32(bucket_round * 32) + lane_idx
-            bucket_owns_block = cutlass.Boolean(False)
-            if bucket < Int32(self.local_expert_bucket_count):
-                bucket_base = expert_table[self.refine_table_sf_block_base, bucket]
-                bucket_blocks = expert_pool_rows(
-                    expert_table[self.refine_table_expert_num_tokens, bucket],
-                    Int32(self.sf_padding_block),
-                    self.token_tile_n,
-                    self.token_slot_rows,
-                ) // Int32(self.sf_padding_block)
-                bucket_owns_block = (bucket_base <= block_index) & (
-                    block_index < bucket_base + bucket_blocks
-                )
-            owning_lane = _first_matching_lane(bucket_owns_block)
-            if owning_lane >= Int32(0):
-                resolved = Int32(bucket_round * 32) + owning_lane
-        return resolved
-
-    @cute.jit
-    def _stage_block_rows(
-        self,
-        device_workspace: DeviceWorkspace,
-        smem_base: cute.Pointer,
-        data_row_begin: Int32,
-        live_rows: Int32,
-        group_idx: Int32,
-        thread_in_group: Int32,
-        group_barrier: Int32,
-        group_threads: int,
-    ) -> None:
-        """Verify a block's landing rows and write their scale factors into the group's output stage.
-
-        The rows come out of the landing verification: the loads that prove a
-        row has arrived already hold its scale factors, so the lanes holding
-        them write them as atom words straight into the output stage, and the
-        landed rows are never read a second time. Block row ``r`` takes
-        canonical row position ``t = 4 * (r % 32) + r // 32`` of each atom, so
-        the ``gather_index`` read stays sequential.
-
-        Rows past the expert's live count are left holding whatever the previous
-        block put there. They land in atoms the MMA does read, but only in N
-        columns its dynamic instruction extent excludes.
-        """
-        gather_index = device_workspace.tensor(self.gather_index_region)
-        output = self._smem_workspace.tensor(self.refine_output_region, smem_base)
-        self._verify_block_rows(
-            device_workspace,
-            gather_index,
-            data_row_begin,
-            live_rows,
-            output[group_idx, 0, None].iterator,
-            thread_in_group,
-        )
-        # Publish every writer's generic SMEM stores before the async bulk reads
-        # of `_scatter_block_atoms`; every live row is verified and its atoms
-        # written once the whole group is here.
-        cute.arch.fence_proxy(kind="async.shared", space="cta")
-        cute.arch.barrier(barrier_id=group_barrier, number_of_threads=group_threads)
-
-    @cute.jit
     def _run_pull(
         self,
         device_workspace: DeviceWorkspace,
@@ -6308,7 +6183,7 @@ class GenphaseTokenComm(KernelComponent):
         lands and fills the slots the current claim's last rows free with the
         next claim's first fetches, so the ring stays full from claim to claim.
         Then each lane writes its route's scale-factor words into their
-        canonical atoms (``_verify_block_rows`` has the atom layout). Once the
+        canonical atoms (``_refine_route_rows`` has the atom layout). Once the
         data stores have completed, the claim's routes count into the expert's
         ``fc1_sf_ready``, or with ``pull_tile_ready`` into its token tile's
         ``fc1_tile_ready``, which publishes the index lists the claim wrote as
@@ -7366,7 +7241,7 @@ class GenphaseTokenComm(KernelComponent):
         (``_build_pull_lane_table``). For each route the warp claims the
         landing slot and fetches the data row if no other warp has, and copies
         the route's scale factors into their canonical atoms either way
-        (``_verify_block_rows`` has the atom layout). Rows go through registers,
+        (``_refine_route_rows`` has the atom layout). Rows go through registers,
         one at a time: every lane loads its 16-byte vectors out of the source
         rank's staging and stores them into the landing slot. The next claim is
         taken as a claim starts and resolved, with its gather-index load, while
@@ -7864,209 +7739,6 @@ class GenphaseTokenComm(KernelComponent):
         if lane < rows:
             lane_landing = gather_index[data_base + pool_row + lane]
         return expert, rows, sf_base + pool_row, lane_landing
-
-    @cute.jit
-    def _verify_block_rows(
-        self,
-        device_workspace: DeviceWorkspace,
-        gather_index: cute.Tensor,
-        data_row_begin: Int32,
-        live_rows: Int32,
-        atom_stage: cute.Pointer,
-        thread_in_group: Int32,
-    ) -> None:
-        """Wait until every landing byte of the block's live rows has arrived, and
-        write the rows' scale factors as canonical atoms.
-
-        Landing rows are armed with 0xFF and the pushers never send a 0xFF byte, so
-        a row has fully arrived once none of its data or scale bytes is 0xFF. A
-        byte is written atomically by any writer, which is what lets the pushers
-        use bulk copies. Each warp checks whole rows, ``verify_rows_in_flight`` at
-        a time: every lane issues all of its vector loads before testing any of
-        them, then reloads only the vectors still holding the sentinel. The
-        warp's landing rows come out of ``gather_index`` once, one per lane,
-        before the first round, so a round waits on its landing loads alone.
-
-        Each landing byte leaves 0xFF exactly once, for its final value, so the
-        scale-factor vectors held once a round's rows pass are the rows' final
-        scale factors. A row's four scale factors of atom ``a`` are one word, word
-        ``t`` (the row's canonical position, see ``_stage_block_rows``) of the
-        atom's 512 bytes, so the lane holding a vector writes its four words into
-        the four atoms the vector spans, at ``atom_stage``: this group's output
-        slots, one 512-byte atom after another in row order. The caller's proxy
-        fence and group barrier publish them.
-        """
-        rows_in_flight = self.verify_rows_in_flight
-        warps = self.refine_warps_per_group
-        data_row_bytes = (
-            self.plain_activation_row_elements * int(self.activation_dtype.width) // 8
-        )
-        sf_row_bytes = (
-            self.plain_activation_sf_row_elements
-            * int(self.activation_sf_dtype.width)
-            // 8
-        )
-        data_vectors = self.hidden_size * int(self.activation_dtype.width) // 8 // 16
-        sf_vectors = self.hidden_sf * int(self.activation_sf_dtype.width) // 8 // 16
-        if cutlass.const_expr(data_vectors % 32 != 0 or sf_vectors > 32):
-            raise ValueError(
-                "Landing verification needs whole warps of data vectors and at most 32 scale vectors."
-            )
-        data_per_lane = data_vectors // 32
-        slots = data_per_lane + 1
-        warp = thread_in_group // Int32(32)
-        lane = thread_in_group % Int32(32)
-        data_base = device_workspace.ptr(self.plain_activation_region).toint()
-        sf_base = device_workspace.ptr(self.plain_activation_sf_region).toint()
-        # One word per (atom, row): 128 words an atom, a 16-byte vector spans four atoms.
-        atom_words = cute.make_tensor(
-            cute.recast_ptr(atom_stage, dtype=Uint32),
-            cute.make_layout((self.refine_total_atoms * 128,)),
-        )
-
-        if cutlass.const_expr(self.sf_padding_block > 32 * warps):
-            raise ValueError(
-                "Landing verification keeps a warp's landing rows of a block one per lane."
-            )
-
-        # Lane i holds the landing row of the warp's i-th row of the block.
-        warp_landing_rows = Int32(0)
-        lane_row = warp + lane * Int32(warps)
-        if lane_row < live_rows:
-            warp_landing_rows = gather_index[data_row_begin + lane_row]
-
-        words = cute.make_rmem_tensor((rows_in_flight * slots * 4,), Uint32)
-        # Per row slot, this lane's first data vector and its scale vector of the
-        # slot's landing row; vector v of the data is 512 bytes past the first. A
-        # slot or a lane without a vector holds 0 and loads nothing.
-        data_addresses = cute.make_rmem_tensor((rows_in_flight,), Int64)
-        sf_addresses = cute.make_rmem_tensor((rows_in_flight,), Int64)
-        rows_for_warp = cutlass.max(
-            live_rows - warp + Int32(warps - 1), Int32(0)
-        ) // Int32(warps)
-        rounds = (rows_for_warp + Int32(rows_in_flight - 1)) // Int32(rows_in_flight)
-        for round_idx in cutlass.range(rounds, unroll=1):
-            for row_slot in cutlass.range_constexpr(rows_in_flight):
-                warp_row = round_idx * Int32(rows_in_flight) + Int32(row_slot)
-                # Every lane takes part in the shuffle, whether or not the slot has a row.
-                landing = Int64(
-                    cute.arch.shuffle_sync(
-                        warp_landing_rows, cutlass.min(warp_row, Int32(31))
-                    )
-                )
-                data_addresses[row_slot] = Int64(0)
-                sf_addresses[row_slot] = Int64(0)
-                if warp + warp_row * Int32(warps) < live_rows:
-                    data_addresses[row_slot] = (
-                        data_base
-                        + landing * Int64(data_row_bytes)
-                        + Int64(lane) * Int64(16)
-                    )
-                    if lane < Int32(sf_vectors):
-                        sf_addresses[row_slot] = (
-                            sf_base
-                            + landing * Int64(sf_row_bytes)
-                            + Int64(lane) * Int64(16)
-                        )
-            # A slot that loads nothing holds zeros, which never read as a sentinel.
-            for row_slot in cutlass.range_constexpr(rows_in_flight):
-                for vector in cutlass.range_constexpr(slots):
-                    slot = row_slot * slots + vector
-                    for word in cutlass.range_constexpr(4):
-                        words[slot * 4 + word] = Uint32(0)
-                    row_vectors = sf_addresses[row_slot]
-                    if cutlass.const_expr(vector < data_per_lane):
-                        row_vectors = data_addresses[row_slot]
-                    if row_vectors != Int64(0):
-                        loaded = sentinel_ptx.ld_volatile_v4(
-                            row_vectors + Int64(vector % data_per_lane * 512)
-                        )
-                        for word in cutlass.range_constexpr(4):
-                            words[slot * 4 + word] = loaded[word]
-            pending = Int32(1)
-            sweeps = Int32(0)
-            while pending != Int32(0):
-                pending = Int32(0)
-                for row_slot in cutlass.range_constexpr(rows_in_flight):
-                    for vector in cutlass.range_constexpr(slots):
-                        slot = row_slot * slots + vector
-                        row_vectors = sf_addresses[row_slot]
-                        if cutlass.const_expr(vector < data_per_lane):
-                            row_vectors = data_addresses[row_slot]
-                        missing = (
-                            sentinel_ptx.has_ff_byte(words[slot * 4])
-                            | sentinel_ptx.has_ff_byte(words[slot * 4 + 1])
-                            | sentinel_ptx.has_ff_byte(words[slot * 4 + 2])
-                            | sentinel_ptx.has_ff_byte(words[slot * 4 + 3])
-                        )
-                        if missing:
-                            loaded = sentinel_ptx.ld_volatile_v4(
-                                row_vectors + Int64(vector % data_per_lane * 512)
-                            )
-                            for word in cutlass.range_constexpr(4):
-                                words[slot * 4 + word] = loaded[word]
-                            pending = Int32(1)
-                sweeps += Int32(1)
-                if sweeps == Int32(sentinel_ptx.POLL_SWEEP_LIMIT):
-                    cute.printf(
-                        "sentinel dispatch: landing rows of block at pool row %d never arrived\n",
-                        data_row_begin,
-                    )
-                    sentinel_ptx.trap()
-            if lane < Int32(sf_vectors):
-                for row_slot in cutlass.range_constexpr(rows_in_flight):
-                    row = warp + (
-                        round_idx * Int32(rows_in_flight) + Int32(row_slot)
-                    ) * Int32(warps)
-                    sf_slot = row_slot * slots + data_per_lane
-                    if row < live_rows:
-                        canonical_row = Int32(4) * (row % Int32(32)) + row // Int32(32)
-                        for word in cutlass.range_constexpr(4):
-                            atom = lane * Int32(4) + Int32(word)
-                            atom_words[atom * Int32(128) + canonical_row] = words[
-                                sf_slot * 4 + word
-                            ]
-
-    @cute.jit
-    def _scatter_block_atoms(
-        self,
-        device_workspace: DeviceWorkspace,
-        smem_base: cute.Pointer,
-        sf_row_begin: Int32,
-        group_idx: Int32,
-        thread_in_group: Int32,
-    ) -> None:
-        """Store a block's canonical atoms from the group's output stage.
-
-        The verification has already written every run into its own output
-        slot and published them, so the bulk stores leave back to back in one
-        bulk group, which the caller drains once before it releases the block.
-        One elected thread of the group's first warp stores each slot whole, and
-        only a run's live atoms: a partial last run's other atoms have no place
-        in the pool.
-        """
-        output = self._smem_workspace.tensor(self.refine_output_region, smem_base)
-        canonical = self.canonical_activation_sf_tensor(device_workspace)
-        sf_vec_size = self.quant_kind.sf_vec_size
-        columns_per_run = self.refine_run_columns
-
-        if thread_in_group // Int32(32) == Int32(0):
-            with cute.arch.elect_one():
-                for run in cutlass.range_constexpr(self.refine_run_count):
-                    live_atoms = min(
-                        self.refine_atoms_per_stage,
-                        self.refine_total_atoms - run * self.refine_atoms_per_stage,
-                    )
-                    destination = cute.domain_offset(
-                        (sf_row_begin, Int32(run * columns_per_run * sf_vec_size)),
-                        canonical,
-                    )
-                    cp_async_bulk_s2g(
-                        destination.iterator,
-                        output[group_idx, run, None].iterator,
-                        Int32(live_atoms * 512),
-                    )
-        cute.arch.cp_async_bulk_commit_group()
 
     # ------------------------------------------------------------------
     # DSL plumbing
