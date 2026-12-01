@@ -310,22 +310,26 @@ def test_conversion_stage_roles_and_raw_staging():
     pytest.importorskip("cutlass")
     from flashinfer.attention.batch_invariant.blocks import operands
 
-    for D, fp4 in ((D, fp4) for D in spec.HEAD_DIMS for fp4 in (False, True)):
-        r = operands.Roles(1, D, lowbit=True, fp4=fp4)
+    for D in spec.HEAD_DIMS:
+        r = operands.Roles(1, D, lowbit=True)
         assert r.threads == 512 and r.convert_threads == 192
         assert (
             r.convert_warps[0] == r.empty_warps[0]
             and r.load_warp not in r.convert_warps
         )
-        used = (
-            (r.regs_softmax + r.regs_correction) * 128
-            + (r.regs_other + r.regs_load) * 32
-            + r.regs_convert * r.convert_threads
+        # one register count per warpgroup: the MMA and load warps share a warpgroup with two conversion warps
+        assert r.mma_warp // 4 == r.load_warp // 4 == r.convert_warps[0] // 4
+        assert r.regs_other == r.regs_load == r.regs_convert >= 48
+        assert r.regs_warpgroups == (
+            r.regs_softmax,
+            r.regs_correction,
+            r.regs_convert,
+            r.regs_convert,
         )
-        assert r.regs_load == (64 if fp4 and D <= 128 else 32)
-        assert r.regs_convert >= 48 and used < 65536
+        assert sum(r.regs_warpgroups) * 128 <= 65536
         bf = operands.Roles(1, D)
         assert bf.threads == 384 and bf.convert_threads == 0
+        assert bf.regs_warpgroups == (bf.regs_softmax, bf.regs_correction, 32)
         cfg = engine.default_config(D, "e4m3")
         assert cfg.kv_slots == engine.DEFAULT_RING_LOWBIT[D] and cfg.well_formed(
             D, lowbit=True

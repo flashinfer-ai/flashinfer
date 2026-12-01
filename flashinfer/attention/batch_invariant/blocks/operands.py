@@ -128,10 +128,11 @@ REGS_1WG_DIMS = (64,)
 REGS_SOFTMAX_1WG, REGS_CORRECTION_1WG = 200, 96
 REGS_Q2_DIMS = (128,)
 REGS_Q2_128 = (184, 80, 64)
-REGS_CONVERT = 96  # per conversion thread of the low-bit-KV kernels (blocks/convert.py), where the budget allows: the stage is the two
-# otherwise idle warps of the last warpgroup plus CONVERT_WARPGROUPS further warpgroups; at D = 256 the correction's 208 leave 64
+REGS_CONVERT = 96  # per thread of the low-bit-KV kernels' last two warpgroups (the MMA and load warps and the conversion stage,
+# blocks/convert.py), where the pool allows: the stage is the two otherwise idle warps of the MMA / load warpgroup plus
+# CONVERT_WARPGROUPS further warpgroups. A warpgroup has one register count (setmaxnreg is a warpgroup's request), so the MMA
+# and load warps take the conversion warps' count
 CONVERT_WARPGROUPS = 1
-REGS_LOAD_FP4 = 64
 # the raw staging of the low-bit-KV kernels: (keys per stage, stages), the first that fits the part's shared memory next to the
 # Q stages and the ring. A stage is the TMA's unit (the load warp issues its page boxes of raw cache bytes) and the conversion
 # stage's unit of work; whole-slot stages deal the conversion threads without partial rounds
@@ -150,7 +151,8 @@ class Roles:
     """Warp layout for ``n_wg`` softmax warpgroups (a placement knob): the softmax warpgroups first (all of
     them work on every tile, warpgroup k holding key slice k of the row: the warps of the warpgroups share
     their TMEM lanes), then the correction warpgroup, then MMA, load and empty warps completing the last
-    warpgroup. Register budget: 65536 >= REGS_SOFTMAX x 128 x n_wg + REGS_CORRECTION x 128 + 32 x 128."""
+    warpgroup. Register budget: 65536 >= REGS_SOFTMAX x 128 x n_wg + REGS_CORRECTION x 128 + 32 x 128; every warp of a
+    warpgroup asks for the warpgroup's count (``regs_warpgroups``)."""
 
     def __init__(
         self,
@@ -158,7 +160,6 @@ class Roles:
         D: int = 128,
         q2: bool = False,
         lowbit: bool = False,
-        fp4: bool = False,
     ):
         assert n_wg in (1, 2), n_wg
         assert not (lowbit and (n_wg != 1 or q2)), (
@@ -187,9 +188,6 @@ class Roles:
         two_slices = n_wg == 2 and not q2
         self.regs_softmax = REGS_SOFTMAX_W2 if two_slices else REGS_SOFTMAX
         self.regs_other = REGS_OTHER
-        # the load warp: a TMA issuer, which in the NVFP4 kernels at D <= 128 also holds a group of block scale rows in flight
-        # (convert.stage_sf)
-        self.regs_load = REGS_LOAD_FP4 if fp4 and D <= 128 else REGS_OTHER
         if two_slices:
             self.regs_correction = REGS_CORRECTION_W2
         elif q2 and D in REGS_Q2_DIMS:
@@ -208,26 +206,28 @@ class Roles:
             self.regs_correction = 208 if not om_in_tmem(D) else 128
         self.n_tmem_users = 32 * (4 * n_wg + 4 + 1)
         self.regs_launch = (65536 // self.threads) // 8 * 8
-        fixed = (
-            self.regs_softmax * 128 * n_wg
-            + self.regs_correction * 128
-            + self.regs_other * 32 * (3 - (2 if lowbit else 0))
-            + self.regs_load * 32
-        )
         self.regs_convert = 0
         if lowbit:
-            # 8 registers per conversion thread stay in the pool: with the pool exactly exhausted the roles' register increases never
-            # completed (D = 256)
+            # one count for the MMA / load / conversion warpgroup and the conversion warpgroup: what the softmax and the
+            # correction leave of the pool
+            tail = 128 * (1 + CONVERT_WARPGROUPS)
             self.regs_convert = min(
-                REGS_CONVERT, (65536 - fixed) // self.convert_threads // 8 * 8 - 8
+                REGS_CONVERT,
+                (65536 - (self.regs_softmax + self.regs_correction) * 128)
+                // tail
+                // 8
+                * 8,
             )
-        assert fixed + self.regs_convert * self.convert_threads <= 65536, (
-            n_wg,
-            self.regs_softmax,
-            self.regs_correction,
-            self.regs_other,
-            self.regs_convert,
+            self.regs_other = self.regs_convert
+        self.regs_load = self.regs_other
+        # per warpgroup: the softmax warpgroups, the correction, the MMA / load warpgroup, the conversion warpgroups
+        self.regs_warpgroups = (
+            (self.regs_softmax,) * n_wg
+            + (self.regs_correction, self.regs_other)
+            + (self.regs_convert,) * (CONVERT_WARPGROUPS if lowbit else 0)
         )
+        assert len(self.regs_warpgroups) * 128 == self.threads
+        assert sum(self.regs_warpgroups) * 128 <= 65536, self.regs_warpgroups
 
 
 class StaticPlan:
@@ -323,7 +323,7 @@ class StaticPlan:
             D,
         )  # smem: q_stages(D) Q stages + ring + payloads <= 227 KB
         self.D, self.g, self.page, self.kv_slots = D, g, page, kv_slots
-        self.roles = Roles(n_wg, D, q2, self.lowbit, self.fp4)
+        self.roles = Roles(n_wg, D, q2, self.lowbit)
         self.n_wg = n_wg
         self.softmax_threads = 128 * n_wg
         self.ct = (
