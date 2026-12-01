@@ -908,6 +908,9 @@ class SM120PrimsBatchPrefillBackend:
             compile_sm120_fmha_fp8_ragged_kernel,
         )
 
+        # The wrapper has already overwritten the index buffers the old plan reads,
+        # so a plan that raises must leave the backend unplanned; run() refuses it.
+        self._mode = None
         self._validate_config(
             q_dtype=q_dtype,
             kv_dtype=kv_dtype,
@@ -924,7 +927,6 @@ class SM120PrimsBatchPrefillBackend:
                 "backend='cute-dsl-prims' causal attention requires q_len <= "
                 "kv_len for every request"
             )
-        self._mode = "ragged"
         self._qo_indptr = qo_indptr
         self._kv_indptr = kv_indptr
         self._max_seqlen_q = int(q_lens.max().item())
@@ -955,6 +957,7 @@ class SM120PrimsBatchPrefillBackend:
             **_mask_kwargs(window_left, False),
         )
         self._compiled_variants = {(False, False)}
+        self._mode = "ragged"
 
     def plan_paged(
         self,
@@ -984,6 +987,9 @@ class SM120PrimsBatchPrefillBackend:
             compile_sm120_fmha_fp8_paged_kernel,
         )
 
+        # The wrapper has already overwritten the index buffers the old plan reads,
+        # so a plan that raises must leave the backend unplanned; run() refuses it.
+        self._mode = None
         self._validate_config(
             q_dtype=q_dtype,
             kv_dtype=kv_dtype,
@@ -1004,7 +1010,6 @@ class SM120PrimsBatchPrefillBackend:
                 "backend='cute-dsl-prims' causal attention requires q_len <= "
                 "kv_len for every request"
             )
-        self._mode = "paged"
         self._qo_indptr = qo_indptr
         self._seqlens_kv = seqlens_kv
         self._block_tables = block_tables
@@ -1046,6 +1051,7 @@ class SM120PrimsBatchPrefillBackend:
             disable_split_kv=disable_split_kv,
             use_cuda_graph=use_cuda_graph,
         )
+        self._mode = "paged"
 
     def paged_workspace_size(
         self,

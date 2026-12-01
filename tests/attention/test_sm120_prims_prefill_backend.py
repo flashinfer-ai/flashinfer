@@ -1199,3 +1199,44 @@ def test_cuda_graph_replays_window_and_sinks():
     graph.replay()
     torch.cuda.synchronize()
     assert not torch.equal(out, expected)
+
+
+def test_failed_replan_does_not_run_with_a_half_updated_plan():
+    """A plan that raises must not leave the old plan runnable with the new window."""
+    hq, hkv, d, page_size, kv_len = 2, 1, 64, 16, 4096
+    pages = kv_len // page_size
+    q = _fp8((1, hq, d))
+    cache = _fp8((pages, 2, hkv, page_size, d))
+    # Too small for the 4 chunks that window_left=511 needs with 8-page chunks.
+    workspace = torch.empty(1024, dtype=torch.uint8, device="cuda")
+    wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        workspace, "HND", backend="cute-dsl-prims"
+    )
+
+    def plan(window_left):
+        wrapper.plan(
+            torch.tensor([0, 1], dtype=torch.int32, device="cuda"),
+            torch.tensor([0, pages], dtype=torch.int32, device="cuda"),
+            torch.arange(pages, dtype=torch.int32, device="cuda"),
+            torch.tensor([page_size], dtype=torch.int32, device="cuda"),
+            hq,
+            hkv,
+            d,
+            page_size,
+            causal=True,
+            window_left=window_left,
+            fixed_split_size=8,
+            q_data_type=q.dtype,
+            kv_data_type=cache.dtype,
+            o_data_type=torch.bfloat16,
+        )
+
+    plan(127)
+    assert wrapper._prims_backend._kv_split is None
+    expected = wrapper.run(q, cache)
+    with pytest.raises(ValueError, match="fixed_split_size needs"):
+        plan(511)
+    with pytest.raises(RuntimeError, match="must be planned before run"):
+        wrapper.run(q, cache)
+    plan(127)
+    torch.testing.assert_close(wrapper.run(q, cache), expected, atol=0, rtol=0)
