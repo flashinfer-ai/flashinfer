@@ -256,7 +256,7 @@
     "pre_unification/moe_hopper_fp8/internode_topk_reduce.py": "c5dbf1a2c3b3527f30f7871921c9c6e312d44a8e591031fadd3e8828783ef561",
     "pre_unification/moe_hopper_fp8/kernel_fp8_glu_fc12.py": "dbb13e35779ae1e34fb312f937a1e58737d0711cc679f3ddbaf4d93e06d0d406",
     "pre_unification/moe_hopper_fp8/kernel_fp8_glu_fc12_swapab.py": "5b4c4aa229b9ce44856d9bb54b6fe0c364c5023e208c8daa8fa6d80e80d31300",
-    "pre_unification/moe_hopper_fp8/kernel_mxfp4_fp8_glu_fc12_swapab.py": "f61b8fe684ab7b107893871b58f28ef0a6c7372e28c6756e3d113056e2dc80f6",
+    "pre_unification/moe_hopper_fp8/kernel_mxfp4_fp8_glu_fc12_swapab.py": "2d975f9ddebc375cdfb52ff7ae5df2e1ac1d067421aeedf512d368335cb24295",
     "pre_unification/moe_hopper_fp8/mega_reference_fp8.py": "7215c278e68369e94e8c217b7d44a8cea3037e03a15257e5d20a5564d3abcf9d",
     "pre_unification/moe_hopper_fp8/megamoe_kernel_fp8.py": "d76b2cce8afabca27ba58b6ae9f4efbcae35e20a41e9f8de72d94664c2648c6a",
     "pre_unification/moe_hopper_fp8/mxfp4_cutedsl.py": "6de7fe5696c18d1a8d1eaea0c945da5314b1b86b3afae1883ac096df06b85296",

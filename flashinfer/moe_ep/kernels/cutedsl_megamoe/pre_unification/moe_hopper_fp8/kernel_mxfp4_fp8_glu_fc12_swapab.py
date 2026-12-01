@@ -1098,12 +1098,14 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
             self.token_back_by_dispatch
             or self.fc2_in_kernel_topk_reduce
             or self.tail_split_pairs
+            or self.dedup_combine
         ):
             return "unsupported FC2 token-back form"
         tile = tuple(int(v) for v in self.mma_tiler_mnk)
         cluster = tuple(int(v) for v in self.cluster_shape_mn)
         warps = int(self.token_comm.active_dispatch_warps)
-        dedup = bool(self.dedup_dispatch)
+        # rank_dedup="dispatch" is the former dedup_dispatch (bit-exact).
+        dedup = bool(self.rank_dedup)
         if tile == (256, 64, MXFP4_K_TILE):
             admitted = (
                 self.fc1_store_offload
