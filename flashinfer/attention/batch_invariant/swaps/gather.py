@@ -165,9 +165,12 @@ def gather_loop(
 ):
     """One unit's copies as gather thread ``ltid``: its share of the K slots (``kg_prod``) and the V slots (``v_prod``) in the
     order the MMA warp consumes them, K two tiles ahead of V (``K_0, K_1, V_0, K_2, V_1, ...``). The offsets of the unit's first
-    three tiles are staged up front; step ``n`` stages tile ``n + 3`` over the entry of tile ``n - 1``, whose V slot was issued
-    a step ago, behind the barrier that closed that step."""
+    three tiles are staged up front, behind a barrier of the gather threads (a thread ahead of the others would overwrite
+    the offsets the previous unit's last slots still read); step ``n`` stages tile ``n + 3`` over the entry of tile ``n - 1``,
+    whose V slot was issued a step ago, behind the barrier that closed that step."""
     N = tile_hi - tile_lo
+    # every gather thread has issued the previous unit's last slots: their staged offsets may be overwritten
+    cute.arch.barrier(barrier_id=BAR_GATHER, number_of_threads=st.gather_threads)
     for n0 in cutlass.range_constexpr(3):
         stage_page_offsets(
             st,
