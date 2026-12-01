@@ -129,7 +129,7 @@ class FusedMlp2CtaSm100:
         self.threads = 32 * (self.gather_warp + 1)
         # each epilogue warpgroup owns 128 of the 256 accumulator columns: 64 h units = one 64-wide K atom of h
         self.wg_cols = self.bn // self.epi_wgs
-        self.h_sub = 64  # G1 accumulator columns per tcgen05.ld (32 h units)
+        self.h_sub = 64  # G1 accumulator columns per SwiGLU half (32 h units); one tcgen05.ld takes 2 * h_sub
         self.y_sub = 32  # y columns per tcgen05.ld
 
     @cute.jit
@@ -624,10 +624,11 @@ class FusedMlp2CtaSm100:
                 frag = thr.partition_D(cute.make_identity_tensor((BM, ncols))).shape
                 return tiled, thr, frag
 
-            tiled_h, thr_h, frag_h = t2r(self.h_sub)
+            # one tcgen05.ld of all 2 * h_sub accumulator columns of this warpgroup: the acc1 release then depends on a single
+            # load, so ptxas cannot interleave half of the SwiGLU between two loads and the release (the MMA warp waits on it)
+            tiled_h, thr_h, frag_h = t2r(2 * self.h_sub)
             tiled_y, thr_y, frag_y = t2r(self.y_sub)
-            rAcc0 = cute.make_rmem_tensor(frag_h, cutlass.Float32)
-            rAcc1 = cute.make_rmem_tensor(frag_h, cutlass.Float32)
+            rAcc = cute.make_rmem_tensor(frag_h, cutlass.Float32)
             hw = cute.make_rmem_tensor(
                 cute.make_layout((self.h_sub,)), cutlass.Int32
             )  # 2 x 32 packed bf16x2 words
@@ -636,7 +637,9 @@ class FusedMlp2CtaSm100:
                 cute.make_rmem_tensor(frag_y, cutlass.Float32) for _ in range(n_ysub)
             ]
             tAcc1_epi = thr_h.partition_S(
-                cute.flat_divide(tCtAcc_base[((None, None), 0, 0, 0)], (BM, self.h_sub))
+                cute.flat_divide(
+                    tCtAcc_base[((None, None), 0, 0, 0)], (BM, 2 * self.h_sub)
+                )
             )
             tAccY_epi = thr_y.partition_S(
                 cute.flat_divide(tCtAcc_base[((None, None), 0, 0, 1)], (BM, self.y_sub))
@@ -682,30 +685,25 @@ class FusedMlp2CtaSm100:
                 for c in cutlass.range(self.n_chunks, unroll=1):
                     if active:
                         acc_full = acc_consumer.wait_and_advance()
-                        cute.copy(
-                            tiled_h, tAcc1_epi[(None, None, None, 0, 2 * wg)], rAcc0
-                        )
-                        cute.copy(
-                            tiled_h, tAcc1_epi[(None, None, None, 0, 2 * wg + 1)], rAcc1
-                        )
+                        cute.copy(tiled_h, tAcc1_epi[(None, None, None, 0, wg)], rAcc)
                         cute.arch.fence_view_async_tmem_load()  # tcgen05.wait::ld: the accumulator is in registers
                         with cute.arch.elect_one():
                             acc_full.release()
                         for j in cutlass.range_constexpr(self.h_sub // 4):
                             h0, h1 = _swiglu2(
-                                rAcc0[4 * j],
-                                rAcc0[4 * j + 1],
-                                rAcc0[4 * j + 2],
-                                rAcc0[4 * j + 3],
+                                rAcc[4 * j],
+                                rAcc[4 * j + 1],
+                                rAcc[4 * j + 2],
+                                rAcc[4 * j + 3],
                                 half_alpha,
                                 limit,
                             )
                             hw[j] = _pack_bf16x2(h0, h1)
                             h0, h1 = _swiglu2(
-                                rAcc1[4 * j],
-                                rAcc1[4 * j + 1],
-                                rAcc1[4 * j + 2],
-                                rAcc1[4 * j + 3],
+                                rAcc[self.h_sub + 4 * j],
+                                rAcc[self.h_sub + 4 * j + 1],
+                                rAcc[self.h_sub + 4 * j + 2],
+                                rAcc[self.h_sub + 4 * j + 3],
                                 half_alpha,
                                 limit,
                             )
