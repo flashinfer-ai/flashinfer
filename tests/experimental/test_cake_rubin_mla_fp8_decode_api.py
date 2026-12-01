@@ -1,0 +1,275 @@
+"""
+Copyright (c) 2026 by FlashInfer team.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+Public-route suite of the Cake FP8 MLA paged decode on Rubin:
+``flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(..., backend="cake")``
+on SM107 against an FP32 reference (default BF16 output, returned LSE and its
+bases) and the route's refusals (GPU, SM107); the SM107 hand-off to the
+package (CPU).  The package's own suite is
+``test_cake_rubin_mla_fp8_decode.py``.
+"""
+
+import math
+
+import pytest
+import torch
+
+import flashinfer
+from flashinfer.mla import _core as core
+from flashinfer.utils import get_compute_capability
+
+ROPE = 64
+# Tolerances of the decode (P is E4M3 and the softmax runs in FP16): O 0.1 / 0.1,
+# the base-2 LSE 0.05 + 0.01 |lse|.
+O_ATOL = O_RTOL = 0.1
+LSE_ATOL, LSE_RTOL = 0.05, 0.01
+WORKSPACE_BYTES = 128 << 20
+
+
+def _device_or_skip() -> torch.device:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    device = torch.device("cuda", torch.cuda.current_device())
+    if tuple(get_compute_capability(device)) != (10, 7):
+        pytest.skip("backend='cake' routes FP8 MLA decode to Rubin on SM107 only")
+    return device
+
+
+_WORKSPACE: dict = {}
+
+
+def _workspace(device: torch.device) -> torch.Tensor:
+    # Zero on first use and kept for this decode alone (the merge flags).
+    if device not in _WORKSPACE:
+        _WORKSPACE[device] = torch.zeros(
+            WORKSPACE_BYTES, dtype=torch.uint8, device=device
+        )
+    return _WORKSPACE[device]
+
+
+def _fi_lengths(batch: int, max_len: int) -> list[int]:
+    """The KV lengths ``tests/attention/test_trtllm_gen_mla.py`` draws."""
+    torch.manual_seed(42)
+    lens = [int(torch.randint(1, max_len, (1,)).item()) for _ in range(batch)]
+    lens[-1] = max_len
+    return lens
+
+
+def _case(heads, latent, q_len, lens, page, device, *, codes=True, seed=0):
+    g = torch.Generator(device=device).manual_seed(seed)
+    batch = len(lens)
+    width = -(-max(lens) // page)
+    pages = batch * width
+    dim = latent + ROPE
+
+    def draw(*shape):
+        if codes:  # integers in [-2, 2], exact in E4M3
+            x = torch.randint(-2, 3, shape, device=device, generator=g).float()
+        else:
+            x = torch.randn(shape, device=device, generator=g)
+        return x.to(torch.float8_e4m3fn)
+
+    query = draw(batch, q_len, heads, dim)
+    kv = draw(pages, page, dim)
+    table = (
+        torch.randperm(pages, device=device, generator=g)
+        .to(torch.int32)
+        .view(batch, width)
+    )
+    seq = torch.tensor(lens, device=device, dtype=torch.int32)
+    return query, kv, table, seq
+
+
+def _reference(query, kv, table, lens, sm_scale, o_scale=1.0):
+    """FP32 reference: token s of q_len sees the first n - (q_len - 1) + s keys;
+    the LSE is base 2 of the scaled logits."""
+    batch, q_len, heads, dim = query.shape
+    latent = dim - ROPE
+    page = kv.shape[1]
+    q = query.float()
+    flat = kv.float()
+    out = torch.empty(batch, q_len, heads, latent, device=query.device)
+    lse = torch.empty(batch, q_len, heads, device=query.device)
+    for b, n in enumerate(lens):
+        pages = table[b, : -(-n // page)].long()
+        keys = flat[pages].reshape(-1, dim)[:n]
+        s = torch.einsum("shd,kd->shk", q[b], keys) * (sm_scale * math.log2(math.e))
+        visible = n - (q_len - 1) + torch.arange(q_len, device=query.device)
+        live = torch.arange(n, device=query.device)[None, :] < visible[:, None]
+        s = s.masked_fill(~live[:, None, :], -math.inf)
+        top = s.amax(-1, keepdim=True)
+        p = torch.exp2(s - top)
+        total = p.sum(-1, keepdim=True)
+        out[b] = (p @ keys[:, :latent]) / total * o_scale
+        lse[b] = (top + torch.log2(total)).squeeze(-1)
+    return out, lse
+
+
+def _check(out, lse, ref_out, ref_lse):
+    want = ref_out
+    if out.dtype == torch.float8_e4m3fn:
+        want = ref_out.clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
+    torch.testing.assert_close(out.float(), want, atol=O_ATOL, rtol=O_RTOL)
+    if lse is not None:
+        torch.testing.assert_close(lse, ref_lse, atol=LSE_ATOL, rtol=LSE_RTOL)
+
+
+def _decode(query, kv, table, seq, max_len, **kwargs):
+    latent = query.shape[-1] - ROPE
+    return flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
+        query=query,
+        kv_cache=kv,
+        workspace_buffer=_workspace(query.device),
+        qk_nope_head_dim=128 if latent == 512 else 64,
+        kv_lora_rank=latent,
+        qk_rope_head_dim=ROPE,
+        block_tables=table,
+        seq_lens=seq,
+        max_seq_len=max_len,
+        backend="cake",
+        use_fp16_softmax=True,
+        **kwargs,
+    )
+
+
+# --------------------------------------------------------------------------- GPU
+
+
+# The layer dimensions, batch sizes, page sizes and query tokens of
+# test_trtllm_batch_decode_mla that the decode serves (kv_lora_rank 256 at
+# page 64 only), KV lengths drawn as there (maximum 1024).
+@pytest.mark.parametrize(
+    "heads,latent,page",
+    [(128, 512, 32), (128, 512, 64), (64, 512, 32), (64, 512, 64), (32, 256, 64)],
+)
+@pytest.mark.parametrize("batch", [1, 16])
+@pytest.mark.parametrize("q_len", [1, 2])
+@pytest.mark.parametrize("scale", [1.0, 0.5])
+def test_route_matches_reference(heads, latent, page, batch, q_len, scale):
+    device = _device_or_skip()
+    lens = _fi_lengths(batch, 1024)
+    lens = [max(n, q_len) for n in lens]
+    query, kv, table, seq = _case(heads, latent, q_len, lens, page, device)
+    sm_scale = scale / math.sqrt(128 + 64)
+    out, lse = _decode(
+        query,
+        kv,
+        table,
+        seq,
+        1024,
+        bmm1_scale=sm_scale,
+        bmm2_scale=1.0,
+        return_lse=True,
+    )
+    assert out.dtype == torch.bfloat16
+    _check(out, lse, *_reference(query, kv, table, lens, sm_scale))
+
+
+def test_lse_bases():
+    device = _device_or_skip()
+    lens = [700, 2000]
+    query, kv, table, seq = _case(128, 512, 1, lens, 64, device)
+    _, base2 = _decode(query, kv, table, seq, 2000, bmm1_scale=0.0416, return_lse=True)
+    _, base_e = _decode(
+        query,
+        kv,
+        table,
+        seq,
+        2000,
+        bmm1_scale=0.0416,
+        return_lse=True,
+        return_lse_base="basee",
+    )
+    torch.testing.assert_close(base_e, base2 * math.log(2.0), rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "heads,latent,page,kwargs,match",
+    [
+        (24, 512, 64, {}, "power of two"),
+        (32, 256, 32, {}, "no program"),
+        (128, 512, 64, {"use_fp16_softmax": None}, "use_fp16_softmax=True"),
+        (128, 512, 64, {"enable_pdl": True}, "enable_pdl"),
+        (128, 512, 64, {"skip_softmax_threshold_scale_factor": 1e-3}, "skip_softmax"),
+        (128, 512, 64, {"uses_shared_paged_kv_idx": False}, "uses_shared_paged_kv_idx"),
+        (128, 512, 64, {"bmm1_scale": "tensor"}, "host float"),
+    ],
+)
+def test_refusals_name_the_reason(heads, latent, page, kwargs, match):
+    device = _device_or_skip()
+    query, kv, table, seq = _case(heads, latent, 1, [256, 256], page, device)
+    args = dict(bmm1_scale=0.0416, bmm2_scale=1.0, use_fp16_softmax=True)
+    args.update(kwargs)
+    if args["bmm1_scale"] == "tensor":
+        args["bmm1_scale"] = torch.tensor(0.0416, device=device)
+    with pytest.raises(ValueError, match=match):
+        flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
+            query=query,
+            kv_cache=kv,
+            workspace_buffer=_workspace(device),
+            qk_nope_head_dim=128,
+            kv_lora_rank=latent,
+            qk_rope_head_dim=ROPE,
+            block_tables=table,
+            seq_lens=seq,
+            max_seq_len=256,
+            backend="cake",
+            **args,
+        )
+
+
+def test_refuses_packed_variable_queries():
+    device = _device_or_skip()
+    query, kv, table, seq = _case(128, 512, 2, [256, 256], 64, device)
+    with pytest.raises(ValueError, match="cum_seq_lens_q"):
+        _decode(
+            query.view(4, 128, 576),
+            kv,
+            table,
+            seq,
+            256,
+            bmm1_scale=0.0416,
+            cum_seq_lens_q=torch.tensor([0, 2, 4], dtype=torch.int32, device=device),
+            max_q_len=2,
+        )
+
+
+# --------------------------------------------------------------------------- CPU
+
+
+def test_route_hands_sm107_to_the_rubin_package(monkeypatch):
+    seen = {}
+
+    def fake(**kwargs):
+        seen.update(kwargs)
+        return "rubin"
+
+    monkeypatch.setattr(core, "_cake_mla_is_rubin", lambda device: True)
+    monkeypatch.setattr(core, "_cake_rubin_mla_fp8_decode", fake)
+    query = torch.empty(2, 1, 128, 576, dtype=torch.float8_e4m3fn)
+    result = flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
+        query=query,
+        kv_cache=torch.empty(4, 64, 576, dtype=torch.float8_e4m3fn),
+        workspace_buffer=torch.empty(16, dtype=torch.uint8),
+        qk_nope_head_dim=128,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        block_tables=torch.zeros(2, 2, dtype=torch.int32),
+        seq_lens=torch.full((2,), 128, dtype=torch.int32),
+        max_seq_len=128,
+        backend="cake",
+        use_fp16_softmax=False,
+    )
+    assert result == "rubin" and seen["query"] is query
