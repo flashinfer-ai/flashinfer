@@ -28,6 +28,7 @@ import cutlass.cute as cute
 from cutlass import Int32
 from cutlass.cute.nvgpu import tcgen05
 
+from ..spec import MASK_CAUSAL
 from .operands import HALF, IN_DTYPE
 
 
@@ -71,9 +72,11 @@ def qk_tile(
 @cute.jit
 def first_key(st, kv_len: Int32, q_len: Int32, q_tok0: Int32, window_left: Int32):
     """The first key any row of a unit sees: the window's start for the unit's first token under the causal class with a window
-    (``max(0, p - window_left)`` at ``p = kv_len - q_len + q_tok0``, as the softmax masks it), else ``0``."""
+    (``max(0, p - window_left)`` at ``p = kv_len - q_len + q_tok0``, as the softmax masks it), else ``0``. Only the causal mode's
+    rows are bounded by their position's window: the non-causal class has no window, and under the modes whose keys are data (key
+    ranges, key sets) a row may see keys before it, so no V row inside the unit's tiles is known to be unseen."""
     lo = Int32(0)
-    if cutlass.const_expr(st.causal):
+    if cutlass.const_expr(st.mask_mode == MASK_CAUSAL):
         if window_left >= 0:
             lo = kv_len - q_len + q_tok0 - window_left
             if lo < 0:
