@@ -2517,8 +2517,9 @@ def _eagle_verify_fp8kv_sm90_dispatch(
 # ``FLASHINFER_DISABLE_GQA_CONTEXT_FP8_PAGED_SM90=1`` remains a deprecated
 # alias for one release.
 #
-# Supported contract (outside it, auto fails closed to the dequant + stock
-# path and explicit "specialized" raises):
+# Explicit supported contract (outside it, explicit "specialized" raises).
+# Native auto plans keep their native route when ineligible; fallback-only
+# plans retain the dequant + stock path:
 # 8 query heads / 1 KV head / head_dim 128 per rank, page size 16, NHD, causal
 # (chunked prefill: kv_len >= q_len per request), fp8e4m3 Q and KV, bf16 out,
 # no custom mask / sliding window / soft cap / RoPE-on-the-fly / LSE / sinks,
@@ -2526,20 +2527,23 @@ def _eagle_verify_fp8kv_sm90_dispatch(
 # (1/sqrt(128)), and the measured batch envelope (batch <= 128, total query
 # tokens <= 32768, kv_len <= 262144, covered physical pages <= 131072).
 #
-# OUTPUT PRECISION (part of the API contract, stated in the run() docstring):
-# the kernel quantises the softmax matrix P once to e4m3 and accumulates P.V
-# as an fp8 wgmma — the same in-class P-quantisation the FA3-style fp8q
-# kernels serving this contract use, NOT a precision downgrade of a
-# higher-precision input contract. The resulting tail is deterministic
-# (atomics-free, bit-stable) and scales with input magnitude; its measured
-# record (bit-determinism, fresh-seed matched-ratio, x4/heavy-tail
-# perturbation) is carried in the PR's verification report.
+# OUTPUT PRECISION: The fast path widens finite e4m3 Q, K and V values exactly
+# to fp16. QK and PV use fp16 operands and fp32 accumulators. The online
+# softmax denominator uses fp32 tile-local weights. For each weight p, PV
+# rounds 256*p to the nearest fp16 value, flushes fp16 subnormals to zero,
+# and restores the factor of 1/256 when adding the tile product. Split
+# partials are stored and merged in fp32.
 #
-# QK and PV use fp32 accumulators, including the split partial states.
+# The fast path normalises in fp32, applies the V descale and writes bf16.
+# A numerical guard uses the observed weight-encoding loss, live K/V extrema
+# and row statistics to check each output component. If any component fails,
+# a repair pass recomputes attention for that query row and head from the
+# original inputs in fp64 and overwrites its bf16 output.
 #
 # All allocation, compilation and device queries happen at plan time, outside
-# CUDA-graph capture; run() only launches on the current stream (re-queried
-# per call), so plan/capture/replay works like any other fa2 plan.
+# CUDA-graph capture; run() enqueues kernels and workspace resets on the
+# current stream (re-queried per call). Explicit specialization supports
+# plan/capture/replay; graph-enabled auto retains its native FA3 plan.
 # ---------------------------------------------------------------------------
 # Kill switch shared by FlashInfer's specialized kernels (read at plan and
 # run time): disables the specialized kernel — fallback-only plans keep the
@@ -5590,11 +5594,12 @@ class BatchPrefillWithPagedKVCacheWrapper:
             A graph already planned for FA3 keeps its native backend.
             ``FLASHINFER_DISABLE_GQA_CONTEXT_FP8_PAGED_SM90=1`` is a
             deprecated alias kept for one release.
-            The specialized kernel quantises the softmax
-            matrix P once to e4m3 and accumulates P.V as an fp8 wgmma — the
-            same in-class P-quantisation as the FA3-style fp8q kernels that
-            serve this contract, not a downgrade of a higher-precision input
-            contract. Raw QK scores and PV numerators accumulate in fp32.
+            The specialized fast path widens finite e4m3 Q, K and V values
+            exactly to fp16. QK and PV use fp16 operands and accumulate in
+            fp32. The softmax denominator uses fp32 weights; only PV encodes
+            the scaled tile-local weights in fp16. The output is bf16. If a
+            query row and head fails the numerical guard, the kernel recomputes
+            its attention in fp64 and rounds that result to bf16.
             Once a specialized run is captured in graph mode, a replan that
             cannot refresh that capture raises before installing the new plan,
             preserving the original capture. Use a separate wrapper for the new plan.
@@ -7312,12 +7317,12 @@ class BatchPrefillWithPagedKVCacheWrapper:
             # fp8 Q on the SM90 paged route, armed by backend="specialized"
             # or a fallback-only auto plan. Explicit specialization launches
             # the kernel or raises; the auto fallback performs exact
-            # dequantisation into the stock fa2 plan) otherwise — including
+            # dequantisation into the stock fa2 plan otherwise — including
             # under FLASHINFER_SPECIALIZED_KERNEL_DISABLE (or its deprecated
-            # per-kernel alias). The specialized kernel's P.V product accumulates in
-            # fp8 (e4m3 P x e4m3 V) — the in-class quantisation of this
-            # fp8-Q/fp8-KV contract; see the dispatcher section's precision
-            # note.
+            # per-kernel alias). The specialized fast path uses fp16 operands and
+            # fp32 accumulators for QK and PV. Flagged row/head pairs are
+            # recomputed in fp64; both paths write bf16. See the dispatcher's
+            # precision note.
             res = _gqa_ctx_fp8q_sm90_dispatch(
                 self,
                 q,
