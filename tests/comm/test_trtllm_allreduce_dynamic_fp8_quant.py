@@ -1,5 +1,4 @@
 import multiprocessing as mp
-import socket
 
 import pytest
 import torch
@@ -7,19 +6,13 @@ import torch.distributed as dist
 
 import flashinfer.comm as comm
 from flashinfer.comm.mnnvl import TorchDistBackend
+from tests.comm.test_helpers.ulysses import fresh_rendezvous_path
 
 
 FP8_MAX = float(torch.finfo(torch.float8_e4m3fn).max)
 # E4M3FN's smallest positive subnormal is 2^-9.
 FP8_MIN_SUBNORMAL = 2.0**-9
 MIN_FP8_SCALE = FP8_MIN_SUBNORMAL / FP8_MAX
-
-
-def _get_open_port() -> int:
-    """Return a free localhost port for a spawned NCCL process group."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
 
 
 def _reference(
@@ -80,7 +73,7 @@ def _assert_dynamic_fp8_dequant_close(
 def _worker(
     rank: int,
     world_size: int,
-    port: int,
+    rendezvous: str,
     with_residual: bool,
     num_tokens: int,
     hidden_size: int,
@@ -92,7 +85,7 @@ def _worker(
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{port}",
+        init_method=f"file://{rendezvous}",
         rank=rank,
         world_size=world_size,
     )
@@ -178,7 +171,7 @@ def _worker(
 def _worker_cuda_graph(
     rank: int,
     world_size: int,
-    port: int,
+    rendezvous: str,
     num_tokens: int,
     hidden_size: int,
     dtype: torch.dtype,
@@ -189,7 +182,7 @@ def _worker_cuda_graph(
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{port}",
+        init_method=f"file://{rendezvous}",
         rank=rank,
         world_size=world_size,
     )
@@ -301,7 +294,7 @@ def test_trtllm_allreduce_dynamic_fp8_quant(
     """Spawn ranks and validate TRT-LLM dynamic FP8 fusion correctness."""
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"requires at least {world_size} GPUs")
-    port = _get_open_port()
+    rendezvous = fresh_rendezvous_path()
     ctx = mp.get_context("spawn")
     procs = [
         ctx.Process(
@@ -309,7 +302,7 @@ def test_trtllm_allreduce_dynamic_fp8_quant(
             args=(
                 rank,
                 world_size,
-                port,
+                rendezvous,
                 with_residual,
                 num_tokens,
                 hidden_size,
@@ -332,7 +325,7 @@ def test_trtllm_allreduce_dynamic_fp8_cuda_graph_replay(use_oneshot: bool) -> No
     world_size = 2
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"requires at least {world_size} GPUs")
-    port = _get_open_port()
+    rendezvous = fresh_rendezvous_path()
     ctx = mp.get_context("spawn")
     procs = [
         ctx.Process(
@@ -340,7 +333,7 @@ def test_trtllm_allreduce_dynamic_fp8_cuda_graph_replay(use_oneshot: bool) -> No
             args=(
                 rank,
                 world_size,
-                port,
+                rendezvous,
                 16,
                 4096,
                 torch.bfloat16,

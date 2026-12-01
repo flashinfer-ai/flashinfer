@@ -1,5 +1,4 @@
 import multiprocessing as mp
-import socket
 from typing import Any
 
 import numpy as np
@@ -11,6 +10,7 @@ import flashinfer.comm as comm
 from flashinfer.utils import get_compute_capability
 
 from flashinfer.comm.mnnvl import TorchDistBackend
+from tests.comm.test_helpers.ulysses import fresh_rendezvous_path
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -36,14 +36,14 @@ def _run_correctness_worker(
     rank,
     dtype,
     hidden_dim,
-    distributed_init_port,
+    rendezvous,
     legacy_api=True,
     weight_bias=0.0,
     gpu_offset=0,
 ):
     device = torch.device(f"cuda:{rank + gpu_offset}")
     torch.cuda.set_device(device)
-    distributed_init_method = f"tcp://localhost:{distributed_init_port}"
+    distributed_init_method = f"file://{rendezvous}"
     dist.init_process_group(
         backend="nccl",
         init_method=distributed_init_method,
@@ -427,7 +427,7 @@ def _run_twoshot_growing_grid_worker(
     rank,
     dtype,
     hidden_dim,
-    distributed_init_port,
+    rendezvous,
     small_token_num,
     large_token_num,
     gpu_offset=0,
@@ -438,7 +438,7 @@ def _run_twoshot_growing_grid_worker(
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{distributed_init_port}",
+        init_method=f"file://{rendezvous}",
         rank=rank,
         world_size=world_size,
         device_id=device,
@@ -499,17 +499,6 @@ def _run_twoshot_growing_grid_worker(
         dist.destroy_process_group()
 
 
-def get_open_port() -> int:
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            return s.getsockname()[1]
-    except OSError:
-        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
-            s.bind(("::1", 0))
-            return s.getsockname()[1]
-
-
 def multi_process_parallel(
     world_size: int,
     dtype: torch.dtype,
@@ -521,7 +510,7 @@ def multi_process_parallel(
     mp.set_start_method("spawn", force=True)
 
     procs = []
-    distributed_init_port = get_open_port()
+    rendezvous = fresh_rendezvous_path()
     for i in range(world_size):
         proc_args = (
             (
@@ -529,7 +518,7 @@ def multi_process_parallel(
                 i,
                 dtype,
                 hidden_dim,
-                distributed_init_port,
+                rendezvous,
             )
             + target_args
             + (gpu_offset,)
@@ -550,7 +539,7 @@ def _run_fp32_twoshot_worker(
     rank,
     dtype,
     hidden_dim,
-    distributed_init_port,
+    rendezvous,
     max_token_num,
     gpu_offset=0,
 ):
@@ -560,7 +549,7 @@ def _run_fp32_twoshot_worker(
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{distributed_init_port}",
+        init_method=f"file://{rendezvous}",
         rank=rank,
         world_size=world_size,
         device_id=device,

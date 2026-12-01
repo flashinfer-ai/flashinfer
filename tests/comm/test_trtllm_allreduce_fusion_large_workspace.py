@@ -7,8 +7,6 @@ gets new inputs, so a sub-buffer left with the data of an earlier call shows.
 """
 
 import multiprocessing as mp
-import socket
-import sys
 import time
 
 import pytest
@@ -17,6 +15,7 @@ import torch.distributed as dist
 
 import flashinfer.comm as comm
 from flashinfer.comm.mnnvl import TorchDistBackend
+from tests.comm.test_helpers.ulysses import fresh_rendezvous_path
 
 WORLD_SIZE = 2
 HIDDEN = 8192
@@ -27,63 +26,46 @@ TOKENS = 16
 NUM_CALLS = 9
 # Lamport sub-buffers (3 * comm_size) plus the two-shot buffer (comm_size).
 REQUIRED_BYTES_PER_RANK = 4 * WORLD_SIZE * MAX_TOKEN_NUM * HIDDEN * 2
-# Exit code of a rank whose TCPStore port was taken between _get_open_port and its own bind.
-PORT_IN_USE_EXIT_CODE = 98
-MAX_PORT_ATTEMPTS = 3
 
 
-def _get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
-def _init_process_group(rank: int, port: int, backend: str = "nccl") -> None:
-    try:
-        dist.init_process_group(
-            backend=backend,
-            init_method=f"tcp://localhost:{port}",
-            rank=rank,
-            world_size=WORLD_SIZE,
-        )
-    except RuntimeError as error:
-        if "EADDRINUSE" in str(error) or "address already in use" in str(error):
-            sys.exit(PORT_IN_USE_EXIT_CODE)
-        raise
+def _init_process_group(rank: int, rendezvous: str, backend: str = "nccl") -> None:
+    dist.init_process_group(
+        backend=backend,
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=WORLD_SIZE,
+    )
 
 
 def _run_ranks(worker) -> None:
-    """Run one process per rank; on a taken port, start over on a new one."""
+    """Run one process per rank."""
     ctx = mp.get_context("spawn")
-    for _ in range(MAX_PORT_ATTEMPTS):
-        port = _get_open_port()
-        procs = [
-            ctx.Process(target=worker, args=(rank, port)) for rank in range(WORLD_SIZE)
-        ]
-        for proc in procs:
-            proc.start()
-        # A rank that exits early leaves its peers in the unbounded Lamport
-        # wait (or waiting on the store), so stop them instead of joining.
-        while any(p.is_alive() for p in procs) and all(
-            p.exitcode in (None, 0) for p in procs
-        ):
-            time.sleep(0.2)
-        failed = any(p.exitcode not in (None, 0) for p in procs)
-        port_in_use = any(p.exitcode == PORT_IN_USE_EXIT_CODE for p in procs)
-        for proc in procs:
-            if failed and proc.is_alive():
-                proc.kill()
-            proc.join()
-        if not port_in_use:
-            break
+    rendezvous = fresh_rendezvous_path()
+    procs = [
+        ctx.Process(target=worker, args=(rank, rendezvous))
+        for rank in range(WORLD_SIZE)
+    ]
+    for proc in procs:
+        proc.start()
+    # A rank that exits early leaves its peers in the unbounded Lamport
+    # wait (or waiting on the store), so stop them instead of joining.
+    while any(p.is_alive() for p in procs) and all(
+        p.exitcode in (None, 0) for p in procs
+    ):
+        time.sleep(0.2)
+    failed = any(p.exitcode not in (None, 0) for p in procs)
+    for proc in procs:
+        if failed and proc.is_alive():
+            proc.kill()
+        proc.join()
     exit_codes = [proc.exitcode for proc in procs]
     assert all(code == 0 for code in exit_codes), f"rank exit codes: {exit_codes}"
 
 
-def _worker(rank: int, port: int) -> None:
+def _worker(rank: int, rendezvous: str) -> None:
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
-    _init_process_group(rank, port)
+    _init_process_group(rank, rendezvous)
     group = dist.group.WORLD
     workspace = None
     try:
@@ -124,11 +106,11 @@ def _worker(rank: int, port: int) -> None:
             dist.destroy_process_group()
 
 
-def _moe_finalize_worker(rank: int, port: int) -> None:
+def _moe_finalize_worker(rank: int, rendezvous: str) -> None:
     """The MoE finalize all-reduce, which has its own copy of the Lamport helper."""
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
-    _init_process_group(rank, port)
+    _init_process_group(rank, rendezvous)
     group = dist.group.WORLD
     ipc_handles = None
     try:

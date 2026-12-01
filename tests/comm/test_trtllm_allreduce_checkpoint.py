@@ -1,4 +1,3 @@
-import socket
 import sys
 from pathlib import Path
 
@@ -6,6 +5,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from tests.comm.test_helpers.ulysses import fresh_rendezvous_path
 
 
 def test_protocol_restore_resets_inference_flags(monkeypatch) -> None:
@@ -59,19 +59,13 @@ def test_checkpoint_lifecycle_rejects_torch_symmetric_memory_backing() -> None:
             workspace.checkpoint_restore(None)
 
 
-def _free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
 def _run_worker(
-    rank: int, world_size: int, port: int, num_tokens: int, use_oneshot: bool
+    rank: int, world_size: int, rendezvous: str, num_tokens: int, use_oneshot: bool
 ) -> None:
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=f"file://{rendezvous}",
         rank=rank,
         world_size=world_size,
     )
@@ -149,7 +143,7 @@ def test_graph_replay_after_symmetric_memory_remap(
 
     mp.spawn(
         _run_worker,
-        args=(2, _free_port(), num_tokens, use_oneshot),
+        args=(2, fresh_rendezvous_path(), num_tokens, use_oneshot),
         nprocs=2,
         join=True,
     )

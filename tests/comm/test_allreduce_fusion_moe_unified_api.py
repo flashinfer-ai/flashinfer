@@ -11,7 +11,6 @@ Usage:
 """
 
 import multiprocessing as mp
-import socket
 from typing import Any
 
 import numpy as np
@@ -26,6 +25,7 @@ from flashinfer.comm import (
     allreduce_fusion,
 )
 from flashinfer.comm.workspace_base import AllReduceFusionWorkspace
+from tests.comm.test_helpers.ulysses import fresh_rendezvous_path
 
 MAX_TOKEN_NUM = 2048
 HIDDEN_SIZE = 7168
@@ -44,25 +44,14 @@ def _rms_norm(
     return y
 
 
-def get_open_port() -> int:
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            return s.getsockname()[1]
-    except OSError:
-        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
-            s.bind(("::1", 0))
-            return s.getsockname()[1]
-
-
 def multi_process_parallel(
     world_size: int, dtype: torch.dtype, test_target: Any, target_args: tuple = ()
 ) -> None:
     mp.set_start_method("spawn", force=True)
     procs = []
-    distributed_init_port = get_open_port()
+    rendezvous = fresh_rendezvous_path()
     for i in range(world_size):
-        proc_args = (world_size, i, dtype, distributed_init_port) + target_args
+        proc_args = (world_size, i, dtype, rendezvous) + target_args
         proc = mp.Process(target=test_target, args=proc_args, name=f"Worker-{i}")
         proc.start()
         procs.append(proc)
@@ -99,7 +88,7 @@ def _run_moe_finalize_unified_worker(
     world_size,
     rank,
     dtype,
-    distributed_init_port,
+    rendezvous,
     shared_expert_output,
     fc2_output,
     scale,
@@ -112,7 +101,7 @@ def _run_moe_finalize_unified_worker(
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{distributed_init_port}",
+        init_method=f"file://{rendezvous}",
         rank=rank,
         world_size=world_size,
     )
@@ -373,7 +362,7 @@ def _run_moe_reduction_unified_worker(
     world_size,
     rank,
     dtype,
-    distributed_init_port,
+    rendezvous,
     moe_active_experts_input,
     moe_token_input,
     moe_scale_input,
@@ -385,7 +374,7 @@ def _run_moe_reduction_unified_worker(
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{distributed_init_port}",
+        init_method=f"file://{rendezvous}",
         rank=rank,
         world_size=world_size,
     )

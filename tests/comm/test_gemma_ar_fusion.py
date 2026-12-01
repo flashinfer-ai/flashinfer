@@ -14,7 +14,6 @@ regression that the loose 8e-1 check would miss still trips this one.
 """
 
 import multiprocessing as mp
-import socket
 
 import pytest
 import torch
@@ -23,15 +22,16 @@ import torch.distributed as dist
 import flashinfer.comm as comm
 from flashinfer.comm.mnnvl import TorchDistBackend
 from flashinfer.norm import gemma_fused_add_rmsnorm
+from tests.comm.test_helpers.ulysses import fresh_rendezvous_path
 
 
-def _run_gemma_worker(world_size, rank, distributed_init_port):
+def _run_gemma_worker(world_size, rank, rendezvous):
     """One rank of the Gemma-fusion correctness probe."""
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{distributed_init_port}",
+        init_method=f"file://{rendezvous}",
         rank=rank,
         world_size=world_size,
     )
@@ -147,17 +147,6 @@ def _run_gemma_worker(world_size, rank, distributed_init_port):
         dist.destroy_process_group(group=group)
 
 
-def _get_open_port() -> int:
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            return s.getsockname()[1]
-    except OSError:
-        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
-            s.bind(("::1", 0))
-            return s.getsockname()[1]
-
-
 @pytest.mark.parametrize("world_size", [2])
 def test_gemma_rmsnorm_ar_fusion(world_size):
     """End-to-end Gemma RMSNorm correctness for fused AllReduce path."""
@@ -166,12 +155,12 @@ def test_gemma_rmsnorm_ar_fusion(world_size):
         pytest.skip(f"world_size {world_size} > available GPUs {available_gpus}")
 
     mp.set_start_method("spawn", force=True)
-    port = _get_open_port()
+    rendezvous = fresh_rendezvous_path()
     procs = []
     for rank in range(world_size):
         p = mp.Process(
             target=_run_gemma_worker,
-            args=(world_size, rank, port),
+            args=(world_size, rank, rendezvous),
             name=f"gemma-ar-rank-{rank}",
         )
         p.start()
