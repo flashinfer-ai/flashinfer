@@ -75,8 +75,15 @@ _DUMMY: dict = {}  # per device: the one-element byte tensor the non-NVFP4 kerne
 
 
 def _dummy(device) -> torch.Tensor:
+    """The placeholder of the block-scale slots, one per device, kept for the process. Inside a CUDA-graph capture an
+    uncached tensor is returned instead (it would come from the graph's private pool)."""
     t = _DUMMY.get(device)
     if t is None:
+        if (
+            torch.device(device).type == "cuda"
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            return torch.empty(1, dtype=torch.uint8, device=device)
         t = _DUMMY[device] = torch.zeros(1, dtype=torch.uint8, device=device)
     return t
 
