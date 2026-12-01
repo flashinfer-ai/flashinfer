@@ -243,14 +243,12 @@ SWAPS_MAX_ROWS = 8  # units of at most this many live rows take the Swaps-AB ker
 SWAPS_DIMS = (64, 128, 256)  # head dims the Swaps-AB kernel implements
 
 
-GATHER_PAGE_MAX = (
-    4  # paged pools of at most this many keys per page may take the gather decode body
-)
-GATHER_DIMS = (
-    64,
-    128,
-)  # head dims whose gather body fits two CTAs on one SM (swaps/operands.py: the half-size ring)
-GATHER_MIN_UNITS_PER_SM = 2  # under "auto": the fused unit count per SM from which the gather body is selected
+GATHER_PAGE_MAX = {
+    64: 2,
+    128: 4,
+}  # per head dim: paged pools of at most this many keys per page take the gather body (measured faster than the Swaps
+# body's boxes there; at D = 64 the boxes of 4-key pages are as fast)
+GATHER_MIN_UNITS_PER_SM = 0  # under "auto": the fused unit count per SM from which the gather body is selected (0: every batch)
 DECODE_BODY_ENV = "FLASHINFER_BI_DECODE_BODY"
 DECODE_BODIES = ("auto", "gather", "swaps")
 _decode_body: Optional[str] = None
@@ -288,12 +286,12 @@ def decode_body_mode() -> str:
 def gather_body_implemented(
     D: int, page: int, ragged: bool, rows_max: int, config: "AttnConfig"
 ) -> bool:
-    """Whether the gather decode body exists for a batch: a paged pool of small pages, a head dim whose body fits two CTAs on
-    one SM, and units the Swaps path takes (at most ``SWAPS_MAX_ROWS`` live rows)."""
+    """Whether the gather body exists for a batch: a paged pool of small pages (where the TMA boxes of a tile, not the softmax,
+    pace a unit) at a head dim it is selected at (``GATHER_PAGE_MAX``), and units the Swaps path takes (at most
+    ``SWAPS_MAX_ROWS`` live rows)."""
     return (
         not ragged
-        and page <= GATHER_PAGE_MAX
-        and D in GATHER_DIMS
+        and page <= GATHER_PAGE_MAX.get(D, 0)
         and config.small == "swap"
         and 1 <= rows_max <= SWAPS_MAX_ROWS
     )
@@ -310,7 +308,7 @@ def gather_body_selected(
 ) -> bool:
     """The body of a Swaps-path batch, decided at plan time from its geometry alone (``fused_units``: its unit count with every
     unit fused): the gather body where it is implemented and, under ``"auto"``, the batch has ``GATHER_MIN_UNITS_PER_SM`` units
-    per SM (below that the SMs are not all busy and the per-CTA load rate of the Swaps body is not what bounds the launch)."""
+    per SM (measured faster than the Swaps body's boxes from one unit up, so the threshold is zero)."""
     mode = decode_body_mode()
     if mode == "swaps" or not gather_body_implemented(
         D, page, ragged, rows_max, config

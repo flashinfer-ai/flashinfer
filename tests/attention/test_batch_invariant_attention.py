@@ -7570,8 +7570,11 @@ def test_small_pages_noncausal_prefill_decode_invariance(D, page, run_len, monke
         assert torch.equal(permuted[off : off + q_lens[i]], full[rows[i]]), i
         off += q_lens[i]
     paged = _small_page_kernels(names)
+    # the row body's split placement, or the gather body where the units are the Swaps path's
     placement = "_spr_" if page <= 2 else "_sp_"
-    assert all(f"_p{page}_" in n and placement in n for n in paged), names
+    assert all(f"_p{page}_" in n and (placement in n or "_ga_" in n) for n in paged), (
+        names
+    )
     assert {n.split("_")[1] for n in paged} == {"swaps", f"d{D}"}, names
     assert all("_nc" in n for n in names), names
 
@@ -7617,5 +7620,7 @@ def test_small_pages_noncausal_cuda_graph_replan_equals_eager(
     placement = "_spr_" if page <= 2 else "_sp_"
     launched = _small_page_kernels(names, fixed=True)
     assert {n.split("_")[1] for n in launched} == {"swaps", f"d{D}"}, names
-    assert all(placement in n and n.endswith("_nc_cg") for n in launched), names
+    assert all(
+        (placement in n or "_ga_" in n) and n.endswith("_nc_cg") for n in launched
+    ), names
     assert all("_nc" in n for n in names), names
