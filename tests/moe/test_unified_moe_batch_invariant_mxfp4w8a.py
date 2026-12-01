@@ -2771,10 +2771,10 @@ def test_prepare_activations_of_no_tokens_is_the_empty_pack():
 
 
 @needs_device
-def test_decode_form_reads_the_ids_at_four_byte_alignment():
-    """The mixed pair's in-kernel plan reads the routing ids one element at a time: a contiguous int32 view whose base is
-    off the 16-byte alignment gives the bits of the ids themselves, through the op with the swapped records and through
-    the layer."""
+def test_routing_ids_are_read_at_four_byte_alignment():
+    """The plan launch reads the routing ids one element at a time (the mixed pair has no in-kernel plan): a contiguous
+    int32 view whose base is off the 16-byte alignment gives the bits of the ids themselves, through the op with the
+    swapped records and through the layer."""
     from flashinfer.fused_moe.batch_invariant import api_mxfp4w8a as F
     from flashinfer.fused_moe.batch_invariant.api import route
 
@@ -2795,3 +2795,66 @@ def test_decode_form_reads_the_ids_at_four_byte_alignment():
         bits(layer(_routed_pack(x, view, weights), pack)),
         bits(layer(_routed_pack(x, ids, weights), pack)),
     )
+
+
+_OAI = SwiGLU(alpha=1.702, beta=1.0, limit=7.0)
+
+
+def test_gpt_oss_sizes_are_the_sm107_class_alone():
+    """``hidden_size = intermediate_size = 2880`` (gpt-oss) is whole 32-element scale blocks and not whole 128-element
+    granules: the shape rule and the fingerprint serve it at the SM107 class and refuse it at the SM100 / SM103 class,
+    naming the granule (the rule of the dense mixed class on those parts)."""
+    from flashinfer.batch_invariant import BatchInvariantUnsupportedError
+
+    H = I = 2880
+    assert H % 32 == 0 and H % 128 == 64
+    MXFP4W8A.check_shape(H, I, 128, 4, in_fmt="mxfp4w8a_k64")
+    with pytest.raises(BatchInvariantUnsupportedError, match="128"):
+        MXFP4W8A.check_shape(H, I, 128, 4, in_fmt="mxfp4w8a")
+
+    def fp(arch):
+        return bi.fingerprint(
+            "fused_moe_mxfp4w8a",
+            H=H,
+            I=I,
+            top_k=4,
+            num_experts=128,
+            arch=arch,
+            act=_OAI,
+        )
+
+    assert fp("sm_107").startswith("moe-")
+    for arch in ("sm_100", "sm_103"):
+        with pytest.raises(ValueError, match="multiple of 128"):
+            fp(arch)
+
+
+@needs_device
+def test_layer_at_gpt_oss_sizes():
+    """The layer at ``hidden_size = intermediate_size = 2880`` with the gpt-oss activation: on SM107, from logits and
+    pre-routed, the class composition bit for bit; on SM100 / SM103 the weights' preparation refuses naming the granule
+    and the layer has no eligible backend for the configuration."""
+    from flashinfer.batch_invariant import BatchInvariantUnsupportedError
+    from flashinfer.fused_moe.batch_invariant.spec import activation_of
+    from flashinfer.fused_moe.layer import NoEligibleBackend
+
+    T, k, H, I, E = 6, 4, 2880, 2880, 8
+    chain = activation_of(_OAI)
+    x, logits, w1, w2 = _problem(
+        T, k, H, I, E, seed=2880, gated=chain.gated, adversarial=True
+    )
+    xq, xsf = _quant(x)
+    ids, weights = _reference_route(logits, k, RoutingMethodType.Renormalize)
+    if _family() != "sm_107":
+        # the weights' preparation names the granule; the layer has no eligible backend for the configuration
+        with pytest.raises(BatchInvariantUnsupportedError, match="128"):
+            _weights(w1, w2, _OAI)
+        with pytest.raises(NoEligibleBackend, match="BatchInvariantFp4Config"):
+            _layer(k, E, I, _OAI)
+        return
+    layer, W = _layer(k, E, I, _OAI), _weights(w1, w2, _OAI)
+    ref = _reference_ffn(xq, xsf, ids.cuda(), weights.cuda(), w1, w2, chain)
+    out = layer(_logits_pack((xq, xsf), logits), W)
+    assert torch.equal(bits(out.cpu()), bits(ref))
+    out = layer(_routed_pack((xq, xsf), ids.cuda(), weights.cuda()), W)
+    assert torch.equal(bits(out.cpu()), bits(ref))
