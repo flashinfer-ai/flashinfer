@@ -225,3 +225,119 @@ def test_runtime_dense_kv_domain_graph_replay() -> None:
     finally:
         torch.backends.cuda.matmul.allow_tf32 = original_tf32
         graph.reset()
+
+
+@_REQUIRES_CONTEXT_GPU
+def test_nvfp4_fp8_row_store_sm107_fallback_orders_and_swizzle() -> None:
+    """Requires SM107 and CUTLASS >=4.8 for the non-packed FP4 conversion path.
+
+    Check the production row-store helper directly, independently of decode
+    dispatch, with both element orders and every scale-byte/swizzle position.
+    """
+    if torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("The non-packed NVFP4 row-store fallback requires SM107")
+    cutlass = pytest.importorskip("cutlass", minversion="4.8.0")
+    import cutlass.cute as cute
+    import cuda.bindings.driver as cuda
+    from cutlass.cute.runtime import from_dlpack
+    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_resources.smem_transformed_kv import (
+        store_nvfp4_fp8_row_block,
+    )
+    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_resources.tmem_transformed_kv import (
+        _has_packed_e4m3_e2m1_mul,
+    )
+
+    @cute.kernel
+    def store_rows(packed: cute.Tensor, scales: cute.Tensor, output: cute.Tensor):
+        row = cute.arch.thread_idx()[0]
+        if row < 8:
+            natural_words = cutlass.Array(
+                output.iterator,
+                dtype=cutlass.Int32,
+                shape=(256,),
+                addrspace=1,
+            )
+            permuted_words = cutlass.Array(
+                output.iterator + 256,
+                dtype=cutlass.Int32,
+                shape=(256,),
+                addrspace=1,
+            )
+            for block_idx in cutlass.range_constexpr(8):
+                store_nvfp4_fp8_row_block(
+                    natural_words,
+                    row,
+                    block_idx,
+                    packed[row, block_idx, 0],
+                    packed[row, block_idx, 1],
+                    scales[row, block_idx // 4],
+                    even_odd_order=False,
+                )
+                store_nvfp4_fp8_row_block(
+                    permuted_words,
+                    row,
+                    block_idx,
+                    packed[row, block_idx, 0],
+                    packed[row, block_idx, 1],
+                    scales[row, block_idx // 4],
+                    even_odd_order=True,
+                )
+
+    @cute.jit
+    def launch_rows(
+        packed: cute.Tensor,
+        scales: cute.Tensor,
+        output: cute.Tensor,
+        stream: cuda.CUstream,
+    ):
+        assert not _has_packed_e4m3_e2m1_mul()
+        store_rows(packed, scales, output).launch(
+            grid=(1, 1, 1), block=(32, 1, 1), stream=stream
+        )
+
+    nibbles = (
+        torch.arange(128).reshape(1, 128)
+        + 3 * torch.arange(8).reshape(8, 1)
+    ) % 16
+    payload = (
+        nibbles[:, 0::2] | (nibbles[:, 1::2] << 4)
+    ).to(torch.uint8)
+    packed_words = payload.contiguous().view(torch.int32).reshape(8, 8, 2).cuda()
+    scale_values = torch.tensor(
+        (0.0, 0.0625, 0.1875, 0.3125, 0.6875, 1.125, 1.75, 3.5)
+    )
+    scale_indices = (
+        torch.arange(8).reshape(8, 1) + torch.arange(8).reshape(1, 8)
+    ) % 8
+    scales = scale_values[scale_indices].to(torch.float8_e4m3fn)
+    scale_words = scales.contiguous().view(torch.int32).cuda()
+    output = torch.full(
+        (2, 8, 32), 0x7F7F7F7F, dtype=torch.int32, device="cuda"
+    )
+
+    packed_view = from_dlpack(packed_words, assumed_align=16)
+    scale_view = from_dlpack(scale_words, assumed_align=16)
+    output_view = from_dlpack(output, assumed_align=16)
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    compiled = cute.compile(
+        launch_rows, packed_view, scale_view, output_view, stream
+    )
+    compiled(packed_view, scale_view, output_view, stream)
+    torch.cuda.synchronize()
+
+    lookup = torch.tensor(
+        (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+        + (-0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+    )
+    expected = (
+        lookup[nibbles] * scales.float().repeat_interleave(16, dim=-1)
+    ).to(torch.float8_e4m3fn).view(torch.uint8).reshape(8, 8, 16)
+    expected_permuted = expected.reshape(8, 8, 2, 8)[
+        ..., [0, 2, 4, 6, 1, 3, 5, 7]
+    ].reshape(8, 8, 16)
+    actual = output.cpu().view(torch.uint8).reshape(2, 8, 8, 16)
+    for row in range(8):
+        physical_blocks = torch.arange(8) ^ row
+        _same_bytes(actual[0, row, physical_blocks], expected[row])
+        _same_bytes(actual[1, row, physical_blocks], expected_permuted[row])
+
