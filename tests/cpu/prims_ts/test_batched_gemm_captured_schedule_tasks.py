@@ -24,7 +24,6 @@ import cutlass.pipeline as pipeline
 import pytest
 
 from cutlass.experimental.task_scheduling.enums import (
-    SKIPPABLE,
     PipelineType,
     ScheduleStage,
     SignalingThreads,
@@ -45,6 +44,14 @@ from cutlass.experimental.task_scheduling.schedule_builder import (
     Step,
     WorkTileLoop,
 )
+from cutlass.experimental.task_scheduling.task import Task
+
+try:
+    from cutlass.experimental.task_scheduling.enums import SKIPPABLE
+except ImportError:  # CUTLASS DSL 4.7
+    from cutlass.experimental.task_scheduling.schedule_builder import BlockCondition
+
+    SKIPPABLE = BlockCondition.Skippable
 
 from flashinfer.prims_ts.batched_gemm.batched_gemm_config import (
     ActKind,
@@ -616,6 +623,23 @@ def test_fast_drain_work_queue_omits_smem_when_disabled(
     assert work_queue.get_smem_requirements() == []
 
 
+@pytest.fixture(autouse=True)
+def _record_captured_schedules(monkeypatch):
+    # CUTLASS DSL 4.7/4.8 Tasks lower the captured schedule tree into flat
+    # lists and drop it; keep it so every DSL is checked against the same tree.
+    init = Task.__init__
+
+    def recording_init(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        self._captured_schedule = kwargs["schedule"]
+
+    monkeypatch.setattr(Task, "__init__", recording_init)
+
+
+def _body(task) -> list:
+    return task._captured_schedule.body
+
+
 def _iter_nodes(nodes):
     for node in nodes:
         yield node
@@ -627,9 +651,7 @@ def _steps(nodes) -> list[Step]:
 
 
 def _nodes_of_type(task, node_type) -> list:
-    return [
-        node for node in _iter_nodes(task.schedule.body) if isinstance(node, node_type)
-    ]
+    return [node for node in _iter_nodes(_body(task)) if isinstance(node, node_type)]
 
 
 def _work_tile_loop(task) -> WorkTileLoop:
@@ -664,7 +686,7 @@ def _k_tile_phases(task) -> tuple[list[Step], list[Step], list[Step]]:
             else:
                 visit(getattr(node, "body", ()))
 
-    visit(task.schedule.body)
+    visit(_body(task))
     return head, loop, tail
 
 
@@ -673,7 +695,7 @@ def _stages(steps, resource) -> list[ScheduleStage]:
 
 
 def _top_level_index(task, node) -> int:
-    return next(i for i, child in enumerate(task.schedule.body) if child is node)
+    return next(i for i, child in enumerate(_body(task)) if child is node)
 
 
 def _advance_on_acquire_pipeline_cfg() -> PipelineConfig:
@@ -924,10 +946,10 @@ def test_persistent_task_factories_build_captured_schedule_lists():
     ]
 
     assert len(tasks) == 17
-    assert all(_steps(task.schedule.body) for task in tasks)
+    assert all(_steps(_body(task)) for task in tasks)
     assert _nodes_of_type(load_sfb, DomainLoop)[0].start == 0
 
-    load_a_body = load_a.schedule.body
+    load_a_body = _body(load_a)
     load_a_loop_pos = _top_level_index(load_a, _work_tile_loop(load_a))
     assert any(
         step.memory_resource is pdl_wait
