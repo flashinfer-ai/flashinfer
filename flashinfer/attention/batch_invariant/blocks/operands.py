@@ -793,6 +793,9 @@ class TmaSetup:
             self.atom_v, self.tensor_v = cpasync.make_tiled_tma_atom(
                 op, mV, st.raw_slab_layout, box
             )
+            # no run boxes: the raw boxes' atoms fill the row body's run-box operands
+            self.atom_k_run, self.tensor_k_run = self.atom_k, self.tensor_k
+            self.atom_v_run, self.tensor_v_run = self.atom_v, self.tensor_v
             return
         self.atom_k, self.tensor_k = cpasync.make_tiled_tma_atom(
             op, mK, st.kv_slab_layout, (HALF, st.box_rows, 1, 1)
