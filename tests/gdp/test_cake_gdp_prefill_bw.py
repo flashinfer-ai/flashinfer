@@ -861,7 +861,7 @@ def test_other_householder_counts_are_refused(n):
 
 
 # The slow-gate layout (cake_jit SLOW-GATE LAYOUT): batches whose long sequences the host gives two layouts in one
-# item table, the device running the slow-gate rows of a (sequence, head) iff its gates decay slowly; the last three
+# item table, the device running the slow-gate rows of a (sequence, head) iff its gates decay slowly; the last four
 # are batches of a whole-sequence class (E2_WHOLE: one slow-gate row per head over the whole sequence).
 E2_SHAPES = [
     (10, [36864, 28672], [1, 0]),
@@ -869,8 +869,16 @@ E2_SHAPES = [
     (80, [4096], [0]),
     (80, [1, 1, 4096], [1, 1, 0]),
     (80, [1] * 32 + [4096], [1] * 32 + [0]),
+    (24, [1] * 8 + [4096], [1] * 8 + [0]),
 ]
-E2_IDS = ["C_H10", "H40_d8", "H80_L4096", "H80_L4096_d2", "H80_L4096_d32"]
+E2_IDS = [
+    "C_H10",
+    "H40_d8",
+    "H80_L4096",
+    "H80_L4096_d2",
+    "H80_L4096_d32",
+    "H24_L4096_d8",
+]
 
 
 def _e2_mode(monkeypatch, mode):
