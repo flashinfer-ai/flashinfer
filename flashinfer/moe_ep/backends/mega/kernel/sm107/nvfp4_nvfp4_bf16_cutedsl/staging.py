@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import os
+from typing import TYPE_CHECKING
 
 import torch
+
+if TYPE_CHECKING:
+    from ......tensors import EplbRouting
 
 
 def stage_mega_moe_inputs(
@@ -17,8 +21,10 @@ def stage_mega_moe_inputs(
     topk_weights_out: torch.Tensor,
     *,
     input_norm_const: float = 1.0,
+    batch_invariant: bool = False,
     num_experts: int | None = None,
     workspace=None,
+    eplb_routing: EplbRouting | None = None,
 ) -> int:
     """bf16 ``hidden_states`` -> packed NVFP4 activation + FP8-E4M3 block scales.
 
@@ -26,7 +32,7 @@ def stage_mega_moe_inputs(
     ``input_norm_const * hidden_states``; fc1_alpha must compensate for this
     normalization and any weight normalization. Returns the staged token count.
     """
-    from ......kernel_src.sm107.next_cutedsl_megamoe import (
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
         Nvfp4BlockSize,
         ceil_div,
         quantize_nvfp4_block16,
@@ -34,6 +40,18 @@ def stage_mega_moe_inputs(
     from ..validation import validate_input_norm_const, validate_routing_values
 
     validate_input_norm_const(input_norm_const)
+
+    enable_fused_stage = os.environ.get("FLASHINFER_MEGA_FUSED_STAGE", "1") != "0"
+    enable_route_checks = (
+        os.environ.get("FLASHINFER_SM107_MEGA_CHECK_ROUTES", "0") != "0"
+    )
+    if eplb_routing is not None and (
+        batch_invariant
+        or not enable_fused_stage
+        or enable_route_checks
+        or topk_idx_out.dtype != torch.int32
+    ):
+        raise ValueError("Logical EPLB routes require trusted fused route staging")
 
     num_tokens, hidden = hidden_states.shape
     capacity = x_nvfp4.shape[0]
@@ -44,13 +62,24 @@ def stage_mega_moe_inputs(
     if topk_weights.shape != topk_ids.shape:
         raise ValueError("topk_weights and topk_ids must have the same shape.")
 
+    if batch_invariant:
+        from ...sm100.nvfp4_nvfp4_bf16_cutedsl.staging import (
+            require_batch_invariant_stage_layout,
+        )
+
+        require_batch_invariant_stage_layout(hidden_states, topk_ids, topk_weights)
+
     fused_stage = (
-        os.environ.get("FLASHINFER_MEGA_FUSED_STAGE", "1") != "0"
+        (batch_invariant or enable_fused_stage)
         and hidden_states.is_cuda
         and hidden_states.is_contiguous()
         and hidden_states.data_ptr() % 16 == 0
         and hidden % 64 == 0
-        and x_sf.shape[1] == hidden // 16
+        and (
+            x_sf.shape[1] >= hidden // 16
+            if batch_invariant
+            else x_sf.shape[1] == hidden // 16
+        )
         and topk_ids.shape[1] <= 128
         and topk_ids.is_contiguous()
         and topk_weights.is_contiguous()
@@ -58,10 +87,7 @@ def stage_mega_moe_inputs(
         and topk_weights.data_ptr() % 16 == 0
         and topk_weights.dtype in (torch.float16, torch.bfloat16, torch.float32)
     )
-    check_routes = (
-        num_experts is not None
-        and os.environ.get("FLASHINFER_SM107_MEGA_CHECK_ROUTES", "1") != "0"
-    )
+    check_routes = num_experts is not None and enable_route_checks
     fused_check = (
         check_routes
         and fused_stage
@@ -75,7 +101,7 @@ def stage_mega_moe_inputs(
         )
 
     if fused_stage:
-        from ......kernel_src.sm100.cutedsl_megamoe import (
+        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
             fused_quant_stage,
             note_staged_tokens,
         )
@@ -88,7 +114,9 @@ def stage_mega_moe_inputs(
             topk_ids,
             topk_weights,
             x_nvfp4,
-            x_sf,
+            # Native workspaces pad the physical SF row for communication.
+            # The fused quantizer takes its logical columns and retains that stride.
+            x_sf[:, : hidden // 16] if batch_invariant else x_sf,
             topk_idx_out,
             topk_weights_out,
             quant_type="nvfp4",
@@ -97,8 +125,14 @@ def stage_mega_moe_inputs(
             num_experts=num_experts if fused_check else None,
             fuse_tail_mask=topk_idx_out.dtype == torch.int32
             and os.environ.get("FLASHINFER_SM107_FUSED_TAIL_MASK", "1") != "0",
+            zero_masked_scores=False,
+            batch_invariant=batch_invariant,
+            eplb_tables=eplb_routing._tensors() if eplb_routing is not None else None,
         )
         return num_tokens
+
+    if batch_invariant:
+        raise ValueError("batch_invariant NVFP4 requires the fused staging layout")
 
     q, sf = quantize_nvfp4_block16(
         hidden_states.to(torch.float32), norm_const=input_norm_const
@@ -114,11 +148,20 @@ def stage_mega_moe_inputs(
     x_nvfp4[:num_tokens].view(torch.uint8).copy_(q.view(torch.uint8))
     x_sf[:num_tokens].view(torch.uint8).zero_()
     x_sf[:num_tokens, :hidden_sf_cols].view(torch.uint8).copy_(sf.view(torch.uint8))
-    topk_idx_out[:num_tokens].copy_(topk_ids.to(torch.int32))
-    # Masked scores may be non-finite; zero them before late-weight combine.
-    topk_weights_out[:num_tokens].copy_(
-        topk_weights.to(torch.float32).masked_fill(topk_ids == -1, 0)
-    )
+    if eplb_routing is None:
+        topk_idx_out[:num_tokens].copy_(topk_ids.to(torch.int32))
+        topk_weights_out[:num_tokens].copy_(topk_weights)
+    else:
+        from ..routing_staging import stage_routes
+
+        stage_routes(
+            topk_ids,
+            topk_weights,
+            topk_idx_out,
+            topk_weights_out,
+            workspace=workspace,
+            eplb_routing=eplb_routing,
+        )
     if num_tokens < capacity:
         topk_idx_out[num_tokens:capacity].fill_(-1)
     return num_tokens
