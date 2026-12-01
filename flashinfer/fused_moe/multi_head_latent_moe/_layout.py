@@ -1,11 +1,16 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""Gate/up weight layout of the multi-head latent MoE fused expert kernel.
+"""Gate/up weight layouts of the multi-head latent MoE expert kernels.
 
 The checkpoint stores, for every flattened (head, expert) group, ``W_gate``/``W_up`` as ``[D, I]`` and ``W_down`` as
-``[I, D]`` (``y = x @ W``). The fused flash-MLP kernel wants the ``I`` units cut into chunks of ``chunk`` units, every chunk
-``[gate chunk | up chunk]``, so that the SwiGLU output keeps the accumulator-fragment layout the FC2 MMA consumes.
-:func:`chunk_gate_up` returns ``[G, D, 2*I]`` with the same dtype; it is a pure permutation of columns.
+``[I, D]`` (``y = x @ W``). The kernels want the gate and up columns of one intermediate unit in the same thread:
+
+- chunked (SM120): the ``I`` units are cut into chunks of ``chunk`` units, every chunk ``[gate chunk | up chunk]``, so that
+  the SwiGLU output keeps the accumulator-fragment layout the FC2 MMA consumes (:func:`chunk_gate_up`);
+- interleaved (SM100): column ``2j`` is gate unit ``j`` and ``2j + 1`` up unit ``j``, so one thread's TMEM load holds both
+  (:func:`interleave_gate_up`).
+
+Both return ``[G, D, 2*I]`` with the same dtype; they are pure permutations of columns.
 """
 
 import torch
@@ -14,6 +19,18 @@ import torch
 def _check(w_gate: torch.Tensor, w_up: torch.Tensor) -> None:
     if w_gate.shape != w_up.shape or w_gate.ndim != 3:
         raise ValueError("w_gate and w_up must both be [G, D, I]")
+
+
+def interleave_gate_up(w_gate: torch.Tensor, w_up: torch.Tensor) -> torch.Tensor:
+    _check(w_gate, w_up)
+    g, d, i = w_gate.shape
+    return torch.stack((w_gate, w_up), dim=-1).reshape(g, d, 2 * i)
+
+
+def deinterleave_gate_up(w13: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    g, d, two_i = w13.shape
+    pairs = w13.reshape(g, d, two_i // 2, 2)
+    return pairs[..., 0].contiguous(), pairs[..., 1].contiguous()
 
 
 def chunk_gate_up(w_gate: torch.Tensor, w_up: torch.Tensor, chunk: int) -> torch.Tensor:

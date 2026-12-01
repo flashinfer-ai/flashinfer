@@ -98,6 +98,14 @@ def test_chunk_layout_roundtrip_and_structure(chunk):
     assert torch.equal(gate, w_gate) and torch.equal(up, w_up)
 
 
+def test_interleaved_layout_roundtrip_and_structure():
+    _, _, _, w_gate, w_up, _ = _problem()
+    w13 = _layout.interleave_gate_up(w_gate, w_up)
+    assert torch.equal(w13[..., 0::2], w_gate) and torch.equal(w13[..., 1::2], w_up)
+    gate, up = _layout.deinterleave_gate_up(w13)
+    assert torch.equal(gate, w_gate) and torch.equal(up, w_up)
+
+
 def test_layout_rejects_bad_chunk():
     _, _, _, w_gate, w_up, _ = _problem()
     with pytest.raises(ValueError):
