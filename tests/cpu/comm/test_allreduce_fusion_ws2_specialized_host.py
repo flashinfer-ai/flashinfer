@@ -16,9 +16,10 @@ limitations under the License.
 Host-side checks of the specialized backend of ``allreduce_fusion`` (no GPU): the
 allowlist, the static creation envelope, the guard order, the factory's backend selection,
 the buffer check of the fallback, the creation votes (two simulated ranks) and the
-dispatch path with a stand-in launcher (omitted outputs, misaligned views), and the cleanup
-of the GPU tests' rank launcher. The GPU tests are in
-``tests/comm/test_trtllm_allreduce_fusion.py``.
+dispatch path with a stand-in launcher (omitted outputs, misaligned views), the cleanup
+of the GPU tests' rank launcher and the positive-case precondition of the sub-group test.
+The GPU tests are in ``tests/comm/test_trtllm_allreduce_fusion.py`` and
+``tests/comm/test_trtllm_allreduce_fusion_subgroup.py``.
 """
 
 import multiprocessing as mp
@@ -817,3 +818,31 @@ def test_launch_ranks_stops_started_ranks_when_a_start_fails(monkeypatch):
         ("terminate", "rank0"),
         ("join", "rank0"),
     ]
+
+
+def test_subgroup_positive_case_skips_only_on_environmental_rejections():
+    """The sub-group test's positive case skips only when every rank is on compute capability
+    10.3, the workspace is not specialized and the vote rejected the state for an
+    environmental reason; any other rejection is left to fail the route check."""
+    from tests.comm.test_trtllm_allreduce_fusion_subgroup import (
+        _ws2_positive_case_skip_reason as skip_reason,
+    )
+
+    for reason in ("jit_unavailable", "memory"):
+        rejection = f"{reason}: rank 1: detail: with colons"
+        got = skip_reason(True, False, rejection)
+        assert got is not None and rejection in got
+        # Specialized anyway, or not every rank on 10.3: the positive case is checked.
+        assert skip_reason(True, True, rejection) is None
+        assert skip_reason(False, False, rejection) is None
+    for rejection in (
+        "kill_switch: rank 0: FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1",
+        "allowlist_unavailable: rank 0: missing",
+        "capacity: rank 0: max_token_num=1 < 513",
+        "occupancy: rank 0: max_grid=0",
+        "error: RuntimeError: boom",
+        "memory_typo: rank 0: x",
+        "",
+        None,
+    ):
+        assert skip_reason(True, False, rejection) is None, rejection

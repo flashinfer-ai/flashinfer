@@ -18,6 +18,24 @@ from flashinfer.comm.mnnvl import TorchDistBackend
 
 
 _WS2_DISABLE_ENV = "FLASHINFER_SPECIALIZED_KERNEL_DISABLE"
+# Creation-vote rejections caused by the environment rather than by the code under test
+# (``last_state_rejection`` reasons): the positive case skips on these instead of failing.
+_WS2_ENVIRONMENTAL_REJECTIONS = ("jit_unavailable", "memory")
+
+
+def _ws2_positive_case_skip_reason(
+    group_is_target: bool, is_specialized: bool, last_state_rejection
+):
+    """Why the positive case cannot run, or ``None`` to check it. It cannot run only when every
+    rank of the sub-group has compute capability 10.3 but the creation vote rejected the state
+    for an environmental reason (``last_state_rejection`` is ``"<reason>: <detail>"``). Any
+    other rejection returns ``None``, so the route check fails on it."""
+    if not group_is_target or is_specialized or not last_state_rejection:
+        return None
+    reason = str(last_state_rejection).split(":", 1)[0].strip()
+    if reason in _WS2_ENVIRONMENTAL_REJECTIONS:
+        return f"the specialized kernel was vetoed at creation ({last_state_rejection})"
+    return None
 
 
 def _ws2_group_is_target(group) -> bool:
@@ -122,7 +140,31 @@ def _check_ws2_specialized_veto(
     workspace.destroy()
 
 
+def _ws2_positive_case_skip(workspace, group, group_is_target: bool):
+    """The sub-group's agreed :func:`_ws2_positive_case_skip_reason` (the same on every rank,
+    as the creation vote is)."""
+    from flashinfer.comm._allreduce_fusion_ws2_specialized import (
+        _allreduce_fusion_ws2_specialized_stats as stats,
+    )
+
+    local = _ws2_positive_case_skip_reason(
+        group_is_target,
+        isinstance(workspace, comm.SpecializedAllReduceFusionWorkspace),
+        stats()["last_state_rejection"],
+    )
+    reasons = [None] * dist.get_world_size(group)
+    dist.all_gather_object(reasons, local, group=group)
+    assert len(set(reasons)) == 1, f"the sub-group's ranks disagree: {reasons}"
+    return reasons[0]
+
+
 def _worker_subgroup(tp_size: int, hidden_dim: int, use_unified_api: bool):
+    """Returns ``None``, or the reason the positive specialized case was skipped."""
+    import os
+
+    # The positive case's precondition: an inherited kill switch would veto the kernel.
+    os.environ.pop(_WS2_DISABLE_ENV, None)
+    skip = None
     dist.init_process_group(backend="nccl")
     rank = dist.get_rank()
     world_size = dist.get_world_size()
@@ -156,9 +198,10 @@ def _worker_subgroup(tp_size: int, hidden_dim: int, use_unified_api: bool):
             group=my_tp_group,
         )
         if hidden_dim == 6144:
-            _check_ws2_specialized_call(
-                workspace, my_tp_group, _ws2_group_is_target(my_tp_group)
-            )
+            group_is_target = _ws2_group_is_target(my_tp_group)
+            skip = _ws2_positive_case_skip(workspace, my_tp_group, group_is_target)
+            if skip is None:
+                _check_ws2_specialized_call(workspace, my_tp_group, group_is_target)
             _check_ws2_specialized_veto(my_tp_group, comm_backend, tp_size, tp_rank)
     else:
         comm.trtllm_create_ipc_workspace_for_all_reduce_fusion(
@@ -174,6 +217,7 @@ def _worker_subgroup(tp_size: int, hidden_dim: int, use_unified_api: bool):
         workspace.destroy()
 
     dist.destroy_process_group()
+    return skip
 
 
 def _launch_subgroup_test(tp_size: int, hidden_dim: int, use_unified_api: bool):
@@ -189,7 +233,12 @@ def _launch_subgroup_test(tp_size: int, hidden_dim: int, use_unified_api: bool):
         max_restarts=0,
         start_method="spawn",
     )
-    elastic_launch(config, _worker_subgroup)(tp_size, hidden_dim, use_unified_api)
+    results = elastic_launch(config, _worker_subgroup)(
+        tp_size, hidden_dim, use_unified_api
+    )
+    skips = sorted({r for r in results.values() if r is not None})
+    if skips:
+        pytest.skip("; ".join(skips))
 
 
 @pytest.mark.parametrize("tp_size", [2])
