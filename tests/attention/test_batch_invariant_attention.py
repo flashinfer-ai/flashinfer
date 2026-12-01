@@ -9355,10 +9355,13 @@ def test_cuda_graph_masked_failed_first_plan_leaves_the_wrapper_unplanned(
     gp.check(q_lens, kv_lens, masks)  # more rows than the failed engine plan had
     assert d._max_rows == sum(q_lens) and d._masked
     good = bits(gp.out).clone()
-    fail(gp)
-    gp.launch()
-    torch.cuda.synchronize()
-    assert torch.equal(bits(gp.out), good)
+    if (
+        failure != "engine"
+    ):  # refused before anything is written: the last plan's replay is in place
+        fail(gp)
+        gp.launch()
+        torch.cuda.synchronize()
+        assert torch.equal(bits(gp.out), good)
     gp.check([10, 0, 30], [300, 0, 129], [masks[0], masks[1][:0, :0], masks[2]])
 
 
@@ -9432,17 +9435,26 @@ def test_cuda_graph_masked_fixed_launch_capacities_at_the_verify_shape():
             assert all(d[P.F_ROWS] == draft * (Hq // Hkv) for d in plan.desc)
             seen.add((kv_len, bool(plan.num_groups), bool(plan.num_fixup_groups)))
     torch.cuda.synchronize()
-    # the long prefixes cannot split whole (65 chunks x 512 tiles of units): some units split, within the capacity
-    assert (L, True, True) in seen and (513, True, True) in seen
-    assert (16, False, False) in seen
+    # splitting every unit of the longest prefix into its 65 chunks is far beyond the capacity: those plans stay fused;
+    # the two-chunk prefix splits, into fixup groups too, within it
+    assert not any(kv == L and groups for kv, groups, _ in seen)
+    assert (513, True, True) in seen and (16, False, False) in seen
     del fixed, key_buffer, mask
     # many-chunk prefixes under the fixup kernel on a captured graph: the eager bits
     pr = Problem([1] * 8, [9000] * 8, 32, 8, 64, 1, seed=73)
     gp = _GraphPrefillMasked(pr, 8 * 16, 1 << 20)
-    for i, kv_lens in enumerate(
-        ([8208] * 8, [8208, 600, 4100, 16, 9000, 513, 2049, 1300])
+    folded = 0
+    for i, (q_lens, kv_lens) in enumerate(
+        (
+            ([16] * 8, [8208] * 8),
+            ([16] * 8, [8208, 600, 4100, 16, 9000, 513, 2049, 1300]),
+            # one live slot: few Q tiles, so the planner splits them and the fixup kernel folds 17 chunks per group
+            ([16] + [0] * 7, [8208] + [0] * 7),
+            ([0, 16, 0, 16, 0, 0, 0, 0], [0, 9000, 0, 4100, 0, 0, 0, 0]),
+        )
     ):
-        q_lens = [16] * 8
-        gp.check(
+        plan = gp.check(
             q_lens, kv_lens, _slot_masks(q_lens, kv_lens, seed=40 + i, density=0.9)
         )
+        folded += plan.num_fixup_groups
+    assert folded > 0  # the fixup kernel of the fixed launch folded masked groups
