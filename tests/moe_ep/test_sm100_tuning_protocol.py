@@ -184,6 +184,12 @@ def test_deferred_search_and_fresh_store_replay_writes_native_file(state):
     assert other in contents["entries"]
     records = list(state.root.glob("v2/*/entries/*.json"))
     assert records
+    winner = next(e for e in contents["entries"] if e != other)
+    newer = {**winner, "p50_us": 0.5}
+    assert knob_cache.write_record(newer)
+    with autotune_v2(mode="replay"):
+        assert state.run() == state.knobs
+    assert newer in json.loads(state.path.read_text())["entries"]
     state.path.unlink()
     state.tuner.clear_cache()
     state.tuner._managed_cache = None

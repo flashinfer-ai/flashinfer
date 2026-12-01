@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from flashinfer.moe_ep import BootstrapConfig
+from flashinfer.moe_ep.backends.mega.kernel import variant_selection as shared
 from flashinfer.moe_ep.backends.mega.kernel.sm100 import variant_selection as selection
 from flashinfer.moe_ep.core.tuning_state import AutoTuningState
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import knob_cache
@@ -88,8 +89,9 @@ def test_workspace_cleanup_only_after_agreed_preparation_failure(
     selection_protocol.owner.kernel.destroy.assert_not_called()
 
 
-def test_installed_selection_survives_compatibility_write_failure(
-    protocol, monkeypatch
+@pytest.mark.parametrize("failure", ["publish", "compatibility"])
+def test_installed_selection_survives_publication_failure(
+    protocol, monkeypatch, failure
 ):
     selection_protocol, kernel, workspace = protocol
     backend, owner = selection_protocol.backend, selection_protocol.owner
@@ -100,6 +102,8 @@ def test_installed_selection_survives_compatibility_write_failure(
         disk_cache_enabled=True,
         measurement_policy=None,
         cuda_graph_profile_replays=None,
+        scope=object(),
+        execution_generation=0,
     )
     context.tuner = SimpleNamespace(protocol_context=lambda *args, **kwargs: context)
     monkeypatch.setattr(selection, "validate_context", lambda _: None)
@@ -113,15 +117,50 @@ def test_installed_selection_survives_compatibility_write_failure(
     collective = selection_protocol.collective
     monkeypatch.setattr(collective, "agree", Mock())
     monkeypatch.setattr(collective, "lookup", Mock(return_value=record))
-    monkeypatch.setattr(collective, "publish", Mock())
     monkeypatch.setattr(
-        knob_cache, "write_record", Mock(side_effect=RuntimeError("cache write failed"))
+        collective,
+        "publish",
+        Mock(
+            side_effect=RuntimeError("cache write failed")
+            if failure == "publish"
+            else None
+        ),
     )
+    monkeypatch.setattr(
+        knob_cache,
+        "write_record",
+        Mock(
+            side_effect=RuntimeError("cache write failed")
+            if failure == "compatibility"
+            else None
+        ),
+    )
+    monkeypatch.setattr(shared.torch.cuda, "is_current_stream_capturing", lambda: False)
+    backend._context = lambda: context
+    backend._gather = lambda value: [value]
+    backend._pending = lambda state, _: state.winner is None
+    backend._protocol = lambda *args: selection_protocol
+    backend.variant_namespace = "test-variant"
+    choose = Mock(side_effect=lambda _, protocol: protocol.run(context))
+    monkeypatch.setattr(
+        shared.AutoTuner, "get", lambda: SimpleNamespace(choose_with_protocol=choose)
+    )
+    kernel.compute = Mock(return_value="output")
+    tensors = owner.tensors
     with pytest.raises(RuntimeError, match="cache write failed"):
-        selection_protocol.run(context)
+        shared.VariantBackend.compute(backend, owner, (None, None), output=None)
     assert owner.workspace is workspace
     assert owner.kernel is kernel
     assert owner._tuning_state.winner["variant"] == "genphase"
+    kernel.stage_inputs.assert_called_once_with(tensors, workspace, quantize_input=True)
+    kernel.compute.assert_not_called()
+    assert (
+        shared.VariantBackend.compute(backend, owner, (None, None), output=None)
+        == "output"
+    )
+    choose.assert_called_once()
+    kernel.stage_inputs.assert_called_once()
+    kernel.compute.assert_called_once()
 
     fallback = SimpleNamespace(kernel=object(), workspace=object())
     backend._allocate_workspace = Mock(return_value=fallback)

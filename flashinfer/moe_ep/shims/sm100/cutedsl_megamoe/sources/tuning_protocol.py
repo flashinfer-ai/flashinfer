@@ -544,7 +544,7 @@ class BlackwellTuningProtocol:
                     try:
                         knob_cache.write_record(
                             record,
-                            overwrite=record["live_tokens"] == query["live_tokens"],
+                            overwrite=not cache_hit,
                         )
                     except Exception as exc:
                         logger.warning(

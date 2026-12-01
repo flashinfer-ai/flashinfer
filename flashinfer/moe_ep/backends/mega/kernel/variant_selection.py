@@ -254,16 +254,25 @@ class VariantBackend(MegaKernelBackend):
                 # storage keeps its prepared fallback without another lookup.
                 select = False
             if select:
-                AutoTuner.get().choose_with_protocol(
-                    self.variant_namespace,
-                    self._protocol(workspace, transformed_weights, output),
-                )
-                # Selection can replace the staged storage.
-                workspace.kernel.stage_inputs(
-                    workspace.tensors,
-                    workspace.workspace,
-                    quantize_input=workspace.quantize_input,
-                )
+                staged_workspace = workspace.workspace
+                selection_completed = False
+                try:
+                    AutoTuner.get().choose_with_protocol(
+                        self.variant_namespace,
+                        self._protocol(workspace, transformed_weights, output),
+                    )
+                    selection_completed = True
+                finally:
+                    # Publication may fail after installing new storage.
+                    if (
+                        selection_completed
+                        or workspace.workspace is not staged_workspace
+                    ):
+                        workspace.kernel.stage_inputs(
+                            workspace.tensors,
+                            workspace.workspace,
+                            quantize_input=workspace.quantize_input,
+                        )
             record_prepared(state, context)
         workspace.tensors = None
         return workspace.kernel.compute(
