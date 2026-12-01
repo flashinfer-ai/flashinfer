@@ -57,8 +57,13 @@ tree-verify step of speculative decoding): the mask buffer selects the explicit-
 every ``plan()`` brings a ``custom_mask`` (a plan without one raises, as does a mask on a wrapper built without the buffer: the
 captured kernels are those of one mask mode) and ``causal`` is not read, at ``plan()`` or at ``forward()``. A plan packs the
 flat mask's key bits on the mask's device into the caller's buffer, in the layout of the eager plan's key sets
-(``engine.pack_key_words``; ``window_left`` ANDed in), and the captured row body reads them there: queued work and no readback,
-so a replan with host ``qo_indptr`` / ``paged_kv_indptr`` / ``paged_kv_last_page_len`` and a device mask never synchronises.
+(``engine.prepare_key_words``; ``window_left`` ANDed in), and the captured row body reads them there: queued work and no readback,
+so a replan with host ``qo_indptr`` / ``paged_kv_indptr`` / ``paged_kv_last_page_len`` reads nothing back from the device,
+whether the mask is on the device or on the host. (Like every plan of a fixed launch it stages its tables in two page-locked
+blocks used in turn and waits for a block's last copy before rewriting it: three replans queued with no replay between them
+can wait on the host for the first one's copy -- a wait, never a stale read.) A replan is one transaction on what the captured
+launch reads: the plan and the key bits are prepared off to the side first, and a plan that fails leaves the last plan's replay
+as it was. The mask buffer may not share bytes with the wrapper's page-table buffers or workspace, nor with ``out`` / ``lse``.
 For the same reason the planner takes no summary of the mask: every row block spans its request's whole key range and a tile
 without a visible key of a row is that row's null step -- the eager plan's bits, with more null steps where an eager plan
 would have trimmed leading or trailing tiles (a mask with a window folded into it; not the verify mask, whose rows all see
@@ -311,6 +316,26 @@ class BatchInvariantAttention:
                     ),
                     f"a contiguous one-dimensional uint8 buffer on {self.device}",
                 )
+            # every plan writes the key bits there and the page table into the other buffers, and the captured kernels read
+            # both: a mask buffer that shares bytes with one of them, or with the workspace the launch stores its partials
+            # in, would be overwritten between the plan and the replay (disjoint slices of one allocation are fine, as is
+            # one mask buffer shared by several wrappers)
+            for name, other in (
+                ("paged_kv_indptr_buf", paged_kv_indptr_buffer),
+                ("paged_kv_indices_buf", paged_kv_indices_buffer),
+                ("paged_kv_last_page_len_buf", paged_kv_last_page_len_buffer),
+                ("qo_indptr_buf", qo_indptr_buffer),
+                ("mask_indptr_buf", mask_indptr_buffer),
+                ("the float workspace buffer", self.workspace),
+            ):
+                if isinstance(other, torch.Tensor) and engine._overlaps_any(
+                    t, (other,)
+                ):
+                    raise unsupported(
+                        CLASS,
+                        f"custom_mask_buf that shares bytes with {name}",
+                        "a mask buffer whose byte span is disjoint from the wrapper's other buffers",
+                    )
         self._mask_buffer = custom_mask_buffer
         self._mask_indptr_buffer = mask_indptr_buffer
         self._qo_buffer = qo_indptr_buffer
@@ -446,8 +471,8 @@ class BatchInvariantAttention:
         ranges = None
         if mask_mode == MASK_KEY_RANGES:
             hi = torch.repeat_interleave(
-                torch.tensor(kv_lens, dtype=torch.int64),
-                torch.tensor(q_lens, dtype=torch.int64),
+                torch.tensor(kv_lens, dtype=torch.int64, device="cpu"),
+                torch.tensor(q_lens, dtype=torch.int64, device="cpu"),
             )
             ranges = torch.stack((torch.zeros_like(hi), hi), dim=1)
         return engine.workspace_bytes(
@@ -1116,9 +1141,10 @@ class BatchInvariantAttention:
             qo_host, kv_indptr_host = qo_host.clone(), kv_indptr_host.clone()
             last_host = last_host.clone() if last_host is not None else None
             q_len_t = qo_host[1:] - qo_host[:-1]
-            kv_len_t = torch.tensor(kv_lens, dtype=torch.int64)
+            # host tensors whatever the process's default device
+            kv_len_t = torch.tensor(kv_lens, dtype=torch.int64, device="cpu")
             first = kv_len_t - q_len_t  # the position of a request's first query token
-            tok = torch.arange(int(qo_host[-1]) if qo_host.numel() else 0)
+            tok = torch.arange(int(qo_host[-1]) if qo_host.numel() else 0, device="cpu")
             range_meta = {
                 "qo": qo_host,
                 "kv": kv_indptr_host,
@@ -1761,6 +1787,14 @@ class BatchInvariantAttention:
                 "an output that aliases the float workspace buffer",
                 "an output byte span disjoint from the workspace (the launch stores its split-KV partials there)",
             )
+        elif engine._overlaps_any(
+            out, (self._kv_indices, *engine.plan_tables(planned))
+        ):
+            raise unsupported(
+                CLASS,
+                "an output that aliases the plan's tables, the page-index table or the custom mask buffer",
+                "an output byte span disjoint from them (CTAs store rows while others still read the tables and the key bits)",
+            )
         lse_nh = None
         if return_lse:
             nh_shape = (q.shape[0], Hq)
@@ -1885,7 +1919,8 @@ class BatchInvariantAttention:
     ):
         """``BatchPrefillWithCausalBidirectionalRangesWrapper.run``: token ``i`` sees its causal keys (bounded by
         ``causal_window_left`` as FlashInfer's ``window_left``; negative: unbounded) and the keys of its range row. The unit
-        table of a range tensor and window pair is built at its first call and kept until the next ``plan()``.
+        table of a range tensor and window pair is built at its first call and kept for later calls: the ``RANGE_PLANS_KEPT``
+        most recent pairs, until the next ``plan()`` or a new workspace buffer.
         ``return_lse``: ``(out, lse)`` with the ranged class's LSE member, as ``run()`` returns it."""
         if self.kind != "ranges" or self._range_meta is None:
             raise RuntimeError("plan() must be called before run()")

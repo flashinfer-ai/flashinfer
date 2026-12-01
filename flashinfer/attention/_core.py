@@ -715,9 +715,9 @@ class BatchPrefillWithCausalBidirectionalRangesWrapper(
     :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`, and
     nothing falls back. ``return_lse=True`` returns the class's log-sum-exp
     member (fp32, base 2; the output bits are the same with and without it). :meth:`run` reads the range tensor back to the host
-    once per call to build the work units for it; the units of a range tensor
-    and window pair are kept until the next :meth:`plan`, so the layers of one
-    forward pass plan once. The readback makes :meth:`run` an eager call under
+    once per call to build the work units for it; the units of the eight most
+    recent range tensor and window pairs are kept until the next :meth:`plan`
+    or a new workspace buffer, so the layers of one forward pass plan once. The readback makes :meth:`run` an eager call under
     the mode: capturing it in a CUDA graph raises the same error.
 
     Example
@@ -871,7 +871,7 @@ class BatchPrefillWithCausalBidirectionalRangesWrapper(
                 raise unsupported(
                     CLASS,
                     name,
-                    "no CUDA-graph metadata buffers (capture run() after plan())",
+                    "no CUDA-graph metadata buffers (the mode's run() is an eager call: it reads the range tensor back)",
                 )
         # what plan() and workspace_size() check their arguments against (``_check_specialization``)
         self._spec = {
