@@ -7512,11 +7512,20 @@ def test_cuda_graph_failed_first_plan_leaves_the_wrapper_unplanned(kind, monkeyp
 # The explicit-key-set class behind ``custom_mask`` / ``packed_custom_mask`` on the two prefill wrappers.
 def _random_masks(pr: Problem, seed=0, density=0.5):
     """One boolean ``(q_len, kv_len)`` mask per request (CPU), with the structures the class must get right: rows without a
-    visible key, a tile and a chunk without one inside the range, and rows whose only key sits on a tile or chunk boundary."""
+    visible key, a tile and a chunk without one inside the range, and rows whose only key sits on a tile or chunk boundary
+    (written after the bulk edits, so that each keeps exactly its one key)."""
     g = torch.Generator(device="cpu").manual_seed(seed)
     masks = []
     for ql, kl in zip(pr.q_lens, pr.kv_lens, strict=True):
         m = torch.rand(ql, kl, generator=g) < density
+        if kl > 300:
+            m[: ql // 2, 128:256] = (
+                False  # tile 1 absent for the first half of the rows
+            )
+        if kl > 1100:
+            m[ql // 3 :, 512:1024] = False  # chunk 1 absent for the later rows
+        if ql > 140:
+            m[130:140] = True  # rows of the second Q tile that see every key
         if ql >= 8:
             m[1] = False  # no visible key
             m[2] = False
@@ -7526,14 +7535,7 @@ def _random_masks(pr: Problem, seed=0, density=0.5):
             for i, k in ((4, 127), (5, 128), (6, 511), (7, 512)):
                 m[i] = False
                 m[i, min(k, kl - 1)] = True
-        if kl > 300:
-            m[: ql // 2, 128:256] = (
-                False  # tile 1 absent for the first half of the rows
-            )
-        if kl > 1100:
-            m[ql // 3 :, 512:1024] = False  # chunk 1 absent for the later rows
-        if ql > 140:
-            m[130:140] = True  # rows of the second Q tile that see every key
+            assert m[1].sum() == 0 and all(m[i].sum() == 1 for i in range(2, 8))
         masks.append(m)
     return masks
 
@@ -7694,9 +7696,22 @@ def test_mask_term_is_a_function_of_the_row_key_set():
     assert a is not b and a is S.output(
         RowSpec(p=5, window_left=9, kv_len=70, keys=frozenset({3, 17, 40, 69})), 0
     )
-    # a key set confined to chunk 1 drops chunk 0: the row's first present chunk merges with the init state
+    # a key set confined to chunk 1 drops chunk 0: the term's key leaves are exactly the two visible keys, and it is the
+    # term of the same set over a shorter request and of the same keys seen through a longer one -- no absent key, tile or
+    # chunk enters it
+    import re
+
     only1 = S.output(RowSpec(p=0, kv_len=70, keys=frozenset({33, 47})), 0)
-    assert "(score 0 33" in sexpr(only1) or "33" in sexpr(only1)
+    assert {int(k) for k in re.findall(r"\(b \d+ (\d+)\)", sexpr(only1))} == {33, 47}
+    assert only1 is S.output(RowSpec(p=0, kv_len=48, keys=frozenset({33, 47})), 0)
+    assert only1 is S.output(RowSpec(p=0, kv_len=700, keys=frozenset({33, 47})), 0)
+    with_chunk0 = S.output(RowSpec(p=0, kv_len=70, keys=frozenset({1, 33, 47})), 0)
+    assert {int(k) for k in re.findall(r"\(b \d+ (\d+)\)", sexpr(with_chunk0))} == {
+        1,
+        33,
+        47,
+    }
+    assert sexpr(with_chunk0) != sexpr(only1)
 
 
 def test_mask_key_set_words():
@@ -8878,15 +8893,12 @@ def _eager_masked(pr: Problem, q, q_lens, kv_lens, masks, window_left=-1, run_kw
 
 
 def _slot_masks(q_lens, kv_lens, seed, density=0.5):
-    """Random masks per slot with rows without a visible key, absent tiles and absent leading / trailing chunks."""
+    """Random masks per slot with rows without a visible key, absent tiles and absent leading / trailing chunks, and a row
+    whose only key is the request's last (written after the bulk edits, so that it keeps that key)."""
     g = torch.Generator(device="cpu").manual_seed(seed)
     masks = []
     for ql, kl in zip(q_lens, kv_lens, strict=True):
         m = torch.rand(ql, kl, generator=g) < density
-        if ql >= 4:
-            m[1] = False  # no visible key
-            m[2] = False
-            m[2, kl - 1] = True  # the last key alone
         if kl > 300:
             m[: ql // 2, 128:256] = False  # tile 1 absent for half the rows
         if kl > 1100:
@@ -8894,6 +8906,10 @@ def _slot_masks(q_lens, kv_lens, seed, density=0.5):
             m[: ql // 3, 1024:] = (
                 False  # the chunks past the second absent for the others
             )
+        if ql >= 4:
+            m[1] = False  # no visible key
+            m[2] = False
+            m[2, kl - 1] = True  # the last key alone
         masks.append(m)
     return masks
 
@@ -9438,7 +9454,11 @@ def test_cuda_graph_masked_fixed_launch_capacities_at_the_verify_shape():
     # splitting every unit of the longest prefix into its 65 chunks is far beyond the capacity: those plans stay fused;
     # the two-chunk prefix splits, into fixup groups too, within it
     assert not any(kv == L and groups for kv, groups, _ in seen)
-    assert (513, True, True) in seen and (16, False, False) in seen
+    assert (16, False, False) in seen
+    if (
+        fixed.unit_cap >= 2 * tiles
+    ):  # room for every tile of the two-chunk prefix as two units
+        assert (513, True, True) in seen
     del fixed, key_buffer, mask
     # many-chunk prefixes under the fixup kernel on a captured graph: the eager bits
     pr = Problem([1] * 8, [9000] * 8, 32, 8, 64, 1, seed=73)
@@ -9458,3 +9478,209 @@ def test_cuda_graph_masked_fixed_launch_capacities_at_the_verify_shape():
         )
         folded += plan.num_fixup_groups
     assert folded > 0  # the fixup kernel of the fixed launch folded masked groups
+
+
+@needs_device
+@pytest.mark.parametrize("stage", ["size", "capacity", "prepare", "fill"])
+def test_cuda_graph_masked_replan_is_a_transaction(stage, monkeypatch):
+    """A replan of a masked graph wrapper either takes effect whole or not at all: a failure while the mask is checked
+    (its size, the buffer's capacity), while its key bits are prepared (the scratch allocation) or while the unit tables
+    are staged leaves what the captured launch reads -- the unit tables, the key bits, the page table -- as the last plan
+    left them, so the next replay has that plan's bits, and a correct replan then works. Without the order (prepare
+    first, publish last) a failure after the unit tables were written replayed the new units over the old key bits."""
+    from flashinfer.attention.batch_invariant import engine
+
+    pr = Problem([1] * 3, [3000] * 3, 32, 8, 128, 16, seed=74)
+    q_lens, kv_lens = [10, 7, 30], [300, 40, 129]
+    masks = _slot_masks(q_lens, kv_lens, seed=3)
+    _, _, _, need = engine.key_set_layout(q_lens, kv_lens)
+    # another batch on other key tiles, other units and other key bits; it fits the buffer except in the capacity case
+    new_q, new_kv = [30, 10, 7], [129, 700, 513]
+    new = _slot_masks(new_q, new_kv, seed=5)
+    _, _, _, new_need = engine.key_set_layout(new_q, new_kv)
+    assert new_need > need
+    gp = _GraphPrefillMasked(pr, 64, 64 * (need if stage == "capacity" else new_need))
+    gp.check(q_lens, kv_lens, masks)
+    good = bits(gp.out).clone()
+    d = gp.w._batch_invariant
+    fixed, planned = d._fixed, d._planned
+    torch.cuda.synchronize()
+    snapshot = [
+        t.clone()
+        for t in (
+            fixed.table,
+            fixed.key_words,
+            gp.indptr_buf,
+            gp.indices_buf,
+            gp.last_buf,
+        )
+    ]
+    boom = RuntimeError("CUDA out of memory (injected)")
+
+    def raising(*args, **kw):
+        raise boom
+
+    if stage == "size":
+        with pytest.raises(bi.BatchInvariantUnsupportedError, match="custom_mask"):
+            gp.plan(new_q, new_kv, [m[:-1] for m in new])
+    elif stage == "capacity":
+        with pytest.raises(ValueError, match="custom_mask_buf"):
+            gp.plan(new_q, new_kv, new)
+    else:
+        if stage == "prepare":
+            monkeypatch.setattr(engine, "prepare_key_words", raising)
+        elif stage == "fill":
+            monkeypatch.setattr(engine.FixedLaunch, "fill", raising)
+        with pytest.raises(RuntimeError, match="injected"):
+            gp.plan(new_q, new_kv, new)
+        monkeypatch.undo()
+    torch.cuda.synchronize()
+    assert d._planned is planned and d._fixed is fixed
+    # nothing the captured launch reads moved
+    now = (fixed.table, fixed.key_words, gp.indptr_buf, gp.indices_buf, gp.last_buf)
+    for before, after in zip(snapshot, now, strict=True):
+        assert torch.equal(before, after)
+    gp.launch()
+    torch.cuda.synchronize()
+    assert torch.equal(bits(gp.out), good)
+    # a correct replan afterwards is whole again
+    if stage == "capacity":
+        gp.check(q_lens, kv_lens, _slot_masks(q_lens, kv_lens, seed=6))
+    else:
+        gp.check(new_q, new_kv, new)
+    gp.check(q_lens, kv_lens, masks)
+    assert torch.equal(bits(gp.out), good)
+
+
+@needs_device
+def test_cuda_graph_mask_buffer_may_not_share_bytes_with_other_buffers():
+    """The mask buffer of a graph wrapper is written at every plan and read by the captured kernels: one that shares bytes
+    with the wrapper's page-table buffers, its query or mask indptr buffer or its float workspace is refused when the
+    wrapper is built (disjoint slices of one allocation are accepted, as is one mask buffer under several wrappers), and
+    an ``out`` or ``lse`` that shares bytes with it is refused at ``run()``."""
+    E = bi.BatchInvariantUnsupportedError
+    pr = Problem([1] * 3, [3000] * 3, 32, 8, 128, 16, seed=75)
+    dev = pr.device
+    arena = torch.zeros(1 << 16, dtype=torch.int32, device=dev)
+    ws = workspace(dev)
+
+    def build(mask_buf):
+        return flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            ws,
+            "NHD",
+            use_cuda_graph=True,
+            qo_indptr_buf=arena[0:4],
+            paged_kv_indptr_buf=arena[16:20],
+            paged_kv_indices_buf=arena[64:1024],
+            paged_kv_last_page_len_buf=arena[32:35],
+            custom_mask_buf=mask_buf,
+            mask_indptr_buf=arena[48:52],
+            batch_invariant=True,
+        )
+
+    u8 = arena.view(torch.uint8)
+    for name, lo in (
+        ("qo_indptr_buf", 0),
+        ("paged_kv_indptr_buf", 16 * 4),
+        ("paged_kv_last_page_len_buf", 32 * 4),
+        ("mask_indptr_buf", 48 * 4),
+        ("paged_kv_indices_buf", 64 * 4),
+        ("paged_kv_indices_buf", 1023 * 4),  # the last element alone
+    ):
+        with pytest.raises(E, match=name):
+            build(u8[lo : lo + 8])
+    with pytest.raises(E, match="workspace"):
+        build(ws.view(torch.uint8)[1024 : 1024 + 4096])
+    # disjoint slices of the same allocation, and the same mask buffer under a second wrapper
+    shared = u8[4096 * 4 : 4096 * 4 + (1 << 15)]
+    a, b = build(shared), build(shared)
+    assert a._batch_invariant._mask_buffer is b._batch_invariant._mask_buffer
+    # an output or an LSE buffer inside the mask buffer
+    gp = _GraphPrefillMasked(pr, 64, 1 << 20)
+    q_lens, kv_lens = [10, 7, 30], [300, 40, 129]
+    gp.check(q_lens, kv_lens, _slot_masks(q_lens, kv_lens, seed=3))
+    good = bits(gp.out).clone()
+    cache = pr.cache("NHD")
+    for start in (
+        0,
+        1 << 19,
+    ):  # over the words the plan wrote, and over the rest of the buffer
+        out = gp.mask_buf[start : start + gp.q.numel() * 2].view(torch.bfloat16)
+        with pytest.raises(E, match="custom mask buffer"):
+            gp.w.run(gp.q, cache, out=out.view_as(gp.q))
+        lse = gp.mask_buf[start : start + 64 * 32 * 4].view(torch.float32)
+        with pytest.raises(E, match="lse buffer"):
+            gp.w.run(gp.q, cache, return_lse=True, lse=lse.view(64, 32))
+    gp.launch()
+    torch.cuda.synchronize()
+    assert torch.equal(bits(gp.out), good)
+
+
+@pytest.mark.cpu_only
+def test_engine_entry_points_refuse_what_they_would_otherwise_ignore():
+    """The engine's own entry points, for callers below the wrappers: a ``key_mask`` without a fixed launch (it would be
+    ignored: an eager plan takes ``key_sets``), ranges that are not integers, sinks in the terms of a class whose keys
+    are data (whatever the row's keys), an ``out`` inside the plan's tables; and the key sets' summary holds an entry for
+    every packed query token, also for a request without keys that the planner skips."""
+    from flashinfer.attention.batch_invariant import engine, spec
+    from flashinfer.attention.batch_invariant import plan as P
+
+    one = (_i32([0, 3]), _i32([0, 300]), None, 4, 2, 128, 1, -1, None, None, "cpu")
+    mask = torch.ones(900, dtype=torch.bool)
+    with pytest.raises(ValueError, match="key_mask"):
+        engine.plan_attention(*one, ragged=True, key_mask=mask)
+    for bad in (
+        torch.tensor([[-0.5, 1.5]] * 3),
+        torch.ones(3, 2, dtype=torch.bool),
+    ):
+        with pytest.raises(ValueError, match="integer"):
+            engine.plan_attention(*one, ragged=True, ranges=bad)
+    S = spec.AttentionSpec(64, T=16, C=32)
+    for row in (
+        spec.RowSpec(p=0, kv_len=70, keys=frozenset({1})),
+        spec.RowSpec(p=40, brange=(50, 60)),
+    ):
+        with pytest.raises(AssertionError, match="sink"):
+            S.output(row, 0, sinks=True)
+        with pytest.raises(AssertionError, match="sink"):
+            S.lse(row, "log2", sinks=True)
+    S.output(spec.RowSpec(p=40), 0, sinks=True)
+    S.lse(spec.RowSpec(p=3, causal=False, kv_len=45), "ln", sinks=True)
+    # an output inside the descriptor table of the plan
+    planned = engine.plan_attention(*one, ragged=True)
+    q = torch.zeros(3, 4, 128, dtype=torch.bfloat16)
+    k = torch.zeros(300, 2, 128, dtype=torch.bfloat16)
+    inside = torch.zeros(3 * 4 * 128 // 2 + 64, dtype=torch.int32)
+    planned.desc = inside.view(-1, 16)
+    out = inside.view(torch.bfloat16)[: q.numel()].view_as(q)
+    with pytest.raises(ValueError, match="tables"):
+        engine.run_attention(
+            planned,
+            q,
+            k,
+            k.clone(),
+            _i32([0, 300]),
+            _i32([0]),
+            0.1,
+            ragged=True,
+            out=out,
+        )
+    # one summary entry per packed query token: the first request has a token and no key
+    ks = engine.pack_key_sets([1, 1], [0, 1], torch.ones(1, dtype=torch.bool))
+    assert ks.tile_first == [0, 0] and ks.tile_last == [-1, 0]
+    packed = torch.tensor([1], dtype=torch.uint8)
+    kp = engine.pack_key_sets([1, 1], [0, 1], None, packed)
+    assert (kp.tile_first, kp.tile_last) == (ks.tile_first, ks.tile_last)
+    plan = P.build_plan(
+        [0, 1, 2],
+        [0, 0, 1],
+        [0, 1],
+        8,
+        8,
+        128,
+        1,
+        null_requests=True,
+        mask_mode="key_set",
+        key_tiles=(ks.tile_first, ks.tile_last),
+    )
+    assert [d[P.F_REQ] for d in plan.desc] == [1] * len(plan.desc) and plan.desc
