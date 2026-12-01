@@ -8115,6 +8115,8 @@ def trtllm_fp4_block_scale_routed_moe(
         call runs, the tuned one when there is one. The body
         allocates its own buffers. Not supported with ``gemm1_lora_delta``,
         fused shared experts or ``workspace_buffer`` (``ValueError``).
+        With ``do_finalize=False`` the returned routing outputs share the slot's storage:
+        consume them before the slot is repopulated, or copy them to keep them.
         Default ``None`` (route inside the call).
     localized_weights : Optional[List[Dict[str, torch.Tensor]]]
         Per-locality-domain weight shards for uGPU localization; see

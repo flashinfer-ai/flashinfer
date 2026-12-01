@@ -127,6 +127,8 @@ def _common(view, hidden_states, scale, do_finalize):
 
 
 def _call(view, hidden_states, scale, routing, do_finalize, **overrides):
+    # Metadata calls run the separate finalizer; fused finalize's reduction order is unspecified.
+    overrides.setdefault("use_fused_finalize", False)
     return prims_ts_fp4_block_scale_routed_moe(
         topk_ids=routing,
         routing_bias=None,
@@ -175,6 +177,34 @@ def test_routed_matches_ordinary_call(experts, num_tokens, do_finalize):
         routing_metadata=_metadata(routing),
     )
     assert torch.equal(_result(num_tokens, out, do_finalize), want)
+
+
+@pytest.mark.parametrize("num_tokens", [64, 2048])
+def test_metadata_runs_separate_finalizer(experts, num_tokens):
+    """The default use_fused_finalize=True with metadata runs the separate finalizer, tuned."""
+    AutoTuner.get().clear_cache()
+    quant, view = experts
+    hidden_states, scale = _activations(quant, num_tokens, seed=3)
+    routing = _routing(num_tokens, seed=3)
+    metadata = _metadata(routing)
+    tune = dict(tune_max_num_tokens=num_tokens)
+
+    def run():
+        return _call(
+            view,
+            hidden_states,
+            scale,
+            routing,
+            True,
+            routing_metadata=metadata,
+            use_fused_finalize=True,
+            **tune,
+        )
+
+    with autotune(True):
+        run()
+    want = _call(view, hidden_states, scale, routing, True, **tune)[0]
+    assert torch.equal(run()[0], want)
 
 
 @pytest.mark.parametrize("tile_n", [8, 16])

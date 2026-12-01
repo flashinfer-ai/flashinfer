@@ -1857,6 +1857,11 @@ class PrimsTsNvfp4MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
         if fused_finalize_requested(self, kwargs) and supports_fused_finalize(fc2_cfg):
             fc2_cfg = _fused_finalize_config(fc2_cfg)
             fuse_finalize = bool(fc2_cfg.fuse_moe_finalize)
+        if fuse_finalize and routing_metadata is not None:
+            raise ValueError(
+                "routing_metadata requires use_fused_finalize=False: fused finalize "
+                "reads a route map only the routing kernel writes"
+            )
 
         # Reject unsupported views before routing or zeroing can modify output.
         if fuse_finalize:

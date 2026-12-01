@@ -3747,6 +3747,9 @@ Array<Optional<Tensor>> trtllm_moe_run_routing_fp4_nvfp4(
     }
     launcher->run_routing_kernel(enable_pdl);
   } else {
+    // Fused finalize needs the permuted-to-expanded map the routing kernel writes.
+    TVM_FFI_ICHECK(!FusedFinalize)
+        << "Staged FP4 MoE routing: fused finalize is not supported with routing metadata.";
     // Routing was built earlier into the caller's metadata for this tile: skip the routing kernel.
     auto const metadata = RoutingMetadataBuffers::from_ffi(routing_metadata);
     validateRoutingMetadata(metadata, num_tokens, top_k, num_experts, tile_N,

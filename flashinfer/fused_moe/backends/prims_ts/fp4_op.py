@@ -578,6 +578,7 @@ def prims_ts_fp4_block_scale_moe(
         of Rubin non-swap-AB 512/1024 tactics (default ``True``). Reduction
         order is unspecified.
         Fusion is disabled for other tactics, ``do_finalize=False``,
+        ``routing_metadata`` (its route map comes from the routing kernel),
         or when PyTorch deterministic algorithms are enabled.
 
     routing_metadata : Optional[Union[TrtllmMoERoutingMetadataSlot, TrtllmMoERoutingMetadata]]
@@ -592,6 +593,8 @@ def prims_ts_fp4_block_scale_moe(
         supported with ``routing_replay_out`` or fused shared experts (``ValueError``).
         With ``do_finalize=False`` the returned routing outputs share the slot's storage:
         consume them before the slot is repopulated, or copy them to keep them.
+        With ``do_finalize=True`` the separate finalize kernel runs; the FC2-fused
+        finalize (``use_fused_finalize``) is not used.
         Default ``None`` (route inside the call).
 
     Returns
@@ -652,7 +655,8 @@ def prims_ts_fp4_block_scale_moe(
         routing_method_type=routing_method_type,
         weight_layout=weight_layout,
         do_finalize=do_finalize,
-        use_fused_finalize=use_fused_finalize,
+        # Fused FC2 finalize reads a route map only the routing kernel writes.
+        use_fused_finalize=use_fused_finalize and routing_metadata is None,
         enable_pdl=enable_pdl,
         activation_type=activation_type,
         per_token_scale=per_token_scale,
@@ -1273,6 +1277,8 @@ def prims_ts_fp4_block_scale_moe_routing_tile_n(
         routing_input_mode=RoutingInputMode.PackedPrecomputed
         if topk_weights is None
         else RoutingInputMode.UnpackedPrecomputed,
+        # The call with routing_metadata runs the separate finalizer.
+        use_fused_finalize=False,
         partition_resources=partition_resources,
         partition_strategy=partition_strategy,
     )
