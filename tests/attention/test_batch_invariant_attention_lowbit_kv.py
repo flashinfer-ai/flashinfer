@@ -2696,3 +2696,165 @@ def test_collected_scale_tensor_leaves_no_cache_entry(readbacks):
     neutral._DEVICE_SCALES[key] = own
     callback(obsolete)
     assert key not in neutral._DEVICE_SCALES
+
+
+# ------------------------------------------------------------------------ a sliding window shorter than a tile
+# requests whose window-start tile (128 keys) holds pages wholly before the window, for the first query token and the last
+_WIN_Q, _WIN_KV = [8, 1, 300], [1000, 1201, 2000]
+_WINDOWS = (40, 127)
+
+
+def _window_starts(win):
+    """The first key the first row of each request sees (prefill) and the first key its last row sees (decode)."""
+    lo = [kv - q - win for q, kv in zip(_WIN_Q, _WIN_KV, strict=True)]
+    lo_dec = [kv - 1 - win for kv in _WIN_KV]
+    assert any(x // 16 * 16 > x // 128 * 128 for x in lo)
+    assert any(x // 16 * 16 > x // 128 * 128 for x in lo_dec)
+    return lo, lo_dec
+
+
+def _pages_before(pr: Problem, lo):
+    """The pool pages of every request that lie wholly before key ``lo[r]``."""
+    idx, ptr = pr.kv_indices.tolist(), pr.kv_indptr.tolist()
+    return [
+        p for r, lo_r in enumerate(lo) for p in idx[ptr[r] : ptr[r] + lo_r // pr.page]
+    ]
+
+
+def _poisoned(pool: torch.Tensor, pages) -> torch.Tensor:
+    """``pool`` with NaN in ``pages``: the fp8 NaN code ``0x7F`` in a byte pool, a NaN in a binary32 scale tensor."""
+    out = pool.clone()
+    if out.dtype == torch.float32:
+        out[pages] = float("nan")
+    else:
+        out.view(torch.uint8)[pages] = 0x7F
+    return out
+
+
+def _window_run(pr: Problem, decode, cache, win, plan_kw, run_kw):
+    """Paged prefill, or decode of every request's last token, under ``window_left = win``."""
+    if decode:
+        last = torch.tensor(
+            [int(pr.qo_indptr[i + 1]) - 1 for i in range(len(pr.q_lens))],
+            device=pr.device,
+        )
+        w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+            workspace(pr.device), "NHD", batch_invariant=True
+        )
+        w.plan(
+            pr.kv_indptr,
+            pr.kv_indices,
+            pr.kv_last,
+            pr.Hq,
+            pr.Hkv,
+            pr.D,
+            pr.page,
+            window_left=win,
+            q_data_type=torch.bfloat16,
+            **plan_kw,
+        )
+        return w.run(pr.q[last].contiguous(), cache, **run_kw)
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        workspace(pr.device), "NHD", batch_invariant=True
+    )
+    w.plan(
+        pr.qo_indptr,
+        pr.kv_indptr,
+        pr.kv_indices,
+        pr.kv_last,
+        pr.Hq,
+        pr.Hkv,
+        pr.D,
+        pr.page,
+        causal=True,
+        window_left=win,
+        q_data_type=torch.bfloat16,
+        **plan_kw,
+    )
+    return w.run(pr.q, cache, **run_kw)
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+@pytest.mark.parametrize("dtype", [E4, E5], ids=["e4m3", "e5m2"])
+def test_sliding_window_shorter_than_a_tile(D, dtype):
+    """A window shorter than a 128-key tile: the fp8-KV class with ``v_scale = 1`` is, bit for bit, the bf16 class over the widened
+    cache under the same window (prefill and decode), and NaN codes in the pages before the window -- which the unit's first tile
+    converts into the ring -- leave the bits of the clean cache: the V rows before the window are zeroed after the conversion
+    stage and before the PV product, and the value scale multiplies the finished output."""
+    lp = problem(_WIN_Q, _WIN_KV, 32, 8, D, 16, 41, dtype)
+    pr, wd = lp.pr, lp.widened()
+    last = torch.tensor(
+        [int(pr.qo_indptr[i + 1]) - 1 for i in range(len(_WIN_Q))], device=pr.device
+    )
+    bf16 = dict(kv_data_type=torch.bfloat16, sm_scale=(1.0 / math.sqrt(D)) * lp.k_scale)
+    for win in _WINDOWS:
+        lo, lo_dec = _window_starts(win)
+        unit = dict(k_scale=lp.k_scale, v_scale=1.0)
+        want = _window_run(pr, False, wd.cache("NHD"), win, bf16, {})
+        pre = _window_run(pr, False, lp.cache("NHD"), win, plan_kw(lp), unit)
+        assert torch.equal(bits(pre), bits(want))
+        dec = _window_run(pr, True, lp.cache("NHD"), win, plan_kw(lp), unit)
+        assert torch.equal(bits(dec), bits(want[last]))
+        scaled = dict(k_scale=lp.k_scale, v_scale=lp.v_scale)
+        for decode, starts in ((False, lo), (True, lo_dec)):
+            pages = _pages_before(pr, starts)
+            bad = (_poisoned(lp.k_nhd, pages), _poisoned(lp.v_nhd, pages))
+            assert torch.isnan(bad[1].float()).any()
+            for run_kw in (unit, scaled):
+                clean = _window_run(
+                    pr, decode, lp.cache("NHD"), win, plan_kw(lp), run_kw
+                )
+                got = _window_run(pr, decode, bad, win, plan_kw(lp), run_kw)
+                assert torch.isfinite(got.float()).all()
+                assert torch.equal(bits(got), bits(clean))
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+def test_nvfp4_sliding_window_shorter_than_a_tile(D):
+    """The NVFP4-KV class under a window shorter than a tile: NaN block scales in the pages before the window (K and V) leave the
+    bits of the clean cache, prefill and decode."""
+    fp = fp4_problem(_WIN_Q, _WIN_KV, 32, 8, D, 16, 43)
+    pr = fp.pr
+    for win in _WINDOWS:
+        lo, lo_dec = _window_starts(win)
+        pages = _pages_before(pr, lo)
+        bad = (_poisoned(fp.k_sf, pages), _poisoned(fp.v_sf, pages))
+        got = fp4_run_paged_prefill(fp, window_left=win, sf=bad)
+        assert torch.isfinite(got.float()).all()
+        assert torch.equal(bits(got), bits(fp4_run_paged_prefill(fp, window_left=win)))
+        pages = _pages_before(pr, lo_dec)
+        bad = (_poisoned(fp.k_sf, pages), _poisoned(fp.v_sf, pages))
+        got, _ = fp4_run_decode(fp, window_left=win, sf=bad)
+        assert torch.equal(bits(got), bits(fp4_run_decode(fp, window_left=win)[0]))
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+def test_token_head_scales_sliding_window_shorter_than_a_tile(D):
+    """The per-(token, head) scale class under a window shorter than a tile: NaN codes and NaN scales (K and V) in the pages before
+    the window leave the bits of the clean cache and scales, prefill and decode."""
+    lp = problem(_WIN_Q, _WIN_KV, 32, 8, D, 16, 45, E4)
+    pr = lp.pr
+    g = torch.Generator(device="cpu").manual_seed(46)
+    shape = lp.k_nhd.shape[:-1]
+    k_sf = ((torch.rand(shape, generator=g) + 0.5) * lp.k_scale).to(pr.device)
+    v_sf = ((torch.rand(shape, generator=g) + 0.25) * lp.v_scale).to(pr.device)
+    plan = dict(kv_data_type=E4, use_token_head_sf=True)
+    for win in _WINDOWS:
+        for decode, starts in zip((False, True), _window_starts(win), strict=True):
+            pages = _pages_before(pr, starts)
+            clean = _window_run(
+                pr, decode, lp.cache("NHD"), win, plan, dict(kv_cache_sf=(k_sf, v_sf))
+            )
+            got = _window_run(
+                pr,
+                decode,
+                (_poisoned(lp.k_nhd, pages), _poisoned(lp.v_nhd, pages)),
+                win,
+                plan,
+                dict(kv_cache_sf=(_poisoned(k_sf, pages), _poisoned(v_sf, pages))),
+            )
+            assert torch.isfinite(got.float()).all()
+            assert torch.equal(bits(got), bits(clean))
