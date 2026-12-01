@@ -4,8 +4,10 @@
 """SM100 NVFP4-weight, BF16-activation fused MoE launcher."""
 
 from dataclasses import dataclass
+import sys
 import threading
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
+import weakref
 
 import cutlass
 import cutlass.cute as cute
@@ -57,10 +59,51 @@ class _W4A16Workspace:
 _kernel_cache: Dict[Tuple, object] = {}
 _SCHED_CAPTURE_POOL_CHUNK = 256
 _SCHED_CAPTURE_POOL_REFILL = 64
-_sched_counter_lock = threading.Lock()
-_sched_counters_by_stream: Dict[Tuple[int, int, int], torch.Tensor] = {}
+_sched_counter_lock = threading.RLock()
+_sched_counters_by_stream: Dict[Tuple[int, int], torch.Tensor] = {}
+_sched_per_thread = threading.local()
+_retired_sched_counters: List[Tuple[torch.Tensor, torch.cuda.Event]] = []
 # Exclusive, never-reused pre-zeroed capture slots per device: [tensor, next_idx].
 _sched_capture_pools: Dict[int, list] = {}
+
+
+class _PerThreadSchedCounter:
+    """Thread-lifetime owner for a CU_STREAM_PER_THREAD scheduler counter."""
+
+    __slots__ = ("counter", "event", "__weakref__")
+
+    def __init__(self, counter: torch.Tensor, event: torch.cuda.Event) -> None:
+        self.counter = counter
+        self.event = event
+
+
+def _reap_retired_sched_counters_locked() -> None:
+    if not _retired_sched_counters:
+        return
+    pending = []
+    for counter, event in _retired_sched_counters:
+        try:
+            done = event.query()
+        except RuntimeError:
+            done = True
+        if not done:
+            pending.append((counter, event))
+    _retired_sched_counters[:] = pending
+
+
+def _retire_per_thread_sched_counter(
+    counter: torch.Tensor, event: torch.cuda.Event
+) -> None:
+    if sys.is_finalizing():
+        return
+    try:
+        done = event.query()
+    except RuntimeError:
+        return
+    with _sched_counter_lock:
+        _reap_retired_sched_counters_locked()
+        if not done:
+            _retired_sched_counters.append((counter, event))
 
 
 def _is_stream_capturing(device: torch.device) -> bool:
@@ -105,29 +148,62 @@ def _pop_capture_counter(device: torch.device, dev_idx: int) -> torch.Tensor:
     return torch.zeros((2,), dtype=torch.int32, device=device)
 
 
-def _get_sched_counter(device: torch.device) -> torch.Tensor:
-    """Return a zero-initialized 2-int32 self-resetting scheduler counter.
+def _acquire_sched_counter(
+    device: torch.device,
+) -> Tuple[torch.Tensor, Optional[torch.cuda.Event]]:
+    """Return a zero-initialized 2-int32 self-resetting scheduler counter and
+    optional per-thread completion event.
 
     During CUDA Graph capture, claim an exclusive pre-zeroed slot whose initial
     zero-fill has already completed on device (falling back to capture-local
     allocation if none is ready), avoiding per-replay memset/fill nodes while
     preventing aliasing across graphs and eager streams. Outside capture, keep
     one self-resetting counter per CUDA stream so first-use zero-initialization
-    is ordered on the owning stream and concurrent streams never share state.
+    is ordered on the owning stream and concurrent streams never share state;
+    for CU_STREAM_PER_THREAD (0x2), key by thread lifetime via threading.local
+    and keep exited threads' counters alive until their recorded GPU work ends.
     """
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     if _is_stream_capturing(device):
-        return _pop_capture_counter(device, dev_idx)
-    stream_id = torch.cuda.current_stream(device).cuda_stream
-    # CU_STREAM_PER_THREAD (0x2) resolves to distinct per-thread streams.
-    thread_key = threading.get_ident() if stream_id == 2 else 0
-    key = (dev_idx, stream_id, thread_key)
+        return _pop_capture_counter(device, dev_idx), None
+    if _retired_sched_counters:
+        with _sched_counter_lock:
+            _reap_retired_sched_counters_locked()
+    current_stream = torch.cuda.current_stream(device)
+    stream_id = current_stream.cuda_stream
+    if stream_id == 2:
+        # CU_STREAM_PER_THREAD (0x2) resolves to a distinct stream per thread;
+        # bind counter ownership to thread lifetime so recycled get_ident()
+        # values cannot alias an exited thread's in-flight GPU work.
+        by_dev: Optional[Dict[int, _PerThreadSchedCounter]] = getattr(
+            _sched_per_thread, "counters", None
+        )
+        if by_dev is None:
+            by_dev = {}
+            _sched_per_thread.counters = by_dev
+        entry = by_dev.get(dev_idx)
+        if entry is None:
+            counter = torch.zeros((2,), dtype=torch.int32, device=device)
+            event = torch.cuda.Event()
+            event.record(current_stream)
+            entry = _PerThreadSchedCounter(counter, event)
+            finalizer = weakref.finalize(
+                entry, _retire_per_thread_sched_counter, counter, event
+            )
+            finalizer.atexit = False
+            by_dev[dev_idx] = entry
+        _ensure_capture_pool(device, dev_idx)
+        return entry.counter, entry.event
+    key = (dev_idx, stream_id)
     counter = _sched_counters_by_stream.get(key)
     if counter is None:
-        counter = torch.zeros((2,), dtype=torch.int32, device=device)
-        _sched_counters_by_stream[key] = counter
+        with _sched_counter_lock:
+            counter = _sched_counters_by_stream.get(key)
+            if counter is None:
+                counter = torch.zeros((2,), dtype=torch.int32, device=device)
+                _sched_counters_by_stream[key] = counter
     _ensure_capture_pool(device, dev_idx)
-    return counter
+    return counter, None
 
 
 def _should_use_dynamic_counter(
@@ -367,6 +443,7 @@ def _run_grouped_gemm(
     gather_top_k: int = 1,
     num_experts: Optional[int] = None,
     sched_counter: Optional[torch.Tensor] = None,
+    sched_counter_event: Optional[torch.cuda.Event] = None,
 ) -> None:
     from flashinfer.fused_moe.prepare import _cute_dsl_gated_weight_group_size
 
@@ -407,7 +484,7 @@ def _run_grouped_gemm(
         and num_problem_clusters > max_active_clusters
     )
     if use_dynamic_counter and sched_counter is None:
-        sched_counter = _get_sched_counter(weight.device)
+        sched_counter, sched_counter_event = _acquire_sched_counter(weight.device)
     weight_ptr = make_ptr(
         cutlass.Float4E2M1FN,
         weight.data_ptr(),
@@ -552,6 +629,8 @@ def _run_grouped_gemm(
         num_tokens,
         stream=stream,
     )
+    if sched_counter_event is not None:
+        sched_counter_event.record(torch.cuda.current_stream(weight.device))
 
 
 def launch_w4a16_moe(
@@ -607,8 +686,8 @@ def launch_w4a16_moe(
         route_tile,
     )
     gemm1_cluster_shape = gemm1_tactic[1]
-    gemm1_sched_counter = (
-        _get_sched_counter(x.device)
+    gemm1_sched_counter, gemm1_sched_event = (
+        _acquire_sched_counter(x.device)
         if _should_use_dynamic_counter(
             m=int(w1_weight.size(1)),
             n=int(workspace.intermediate.size(0)),
@@ -624,7 +703,7 @@ def launch_w4a16_moe(
                 gemm1_cluster_shape[0] * gemm1_cluster_shape[1]
             ),
         )
-        else None
+        else (None, None)
     )
 
     (
@@ -673,6 +752,7 @@ def launch_w4a16_moe(
         gather_top_k=top_k,
         num_experts=num_experts,
         sched_counter=gemm1_sched_counter,
+        sched_counter_event=gemm1_sched_event,
     )
     gemm2_output = moe_output if use_fused_finalize else hidden_workspace
     if use_fused_finalize:

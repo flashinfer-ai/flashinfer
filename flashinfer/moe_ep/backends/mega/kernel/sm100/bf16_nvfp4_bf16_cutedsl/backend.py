@@ -390,23 +390,28 @@ class Bf16Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBacken
                     if scalar_buffers is not None and key is not None:
                         scalar_buffers[key] = buffer
                     setattr(workspace, f"_live_{name}", buffer)
-            elif (
-                source.is_cuda
-                and source.is_contiguous()
-                and source.dtype == torch.float32
-            ):
-                # Bind contiguous CUDA FP32 scales directly so eager forwards
-                # and captured graphs observe live values without a copy kernel.
-                setattr(workspace, f"_live_{name}", source)
             else:
                 destination = getattr(workspace, name)
-                destinations.append(destination)
-                epilogue_sources.append(source)
-                setattr(workspace, f"_live_{name}", destination)
+                if (
+                    source.device == destination.device
+                    and source.is_contiguous()
+                    and source.dtype == destination.dtype
+                    and source.shape == destination.shape
+                ):
+                    # Bind contiguous workspace-device FP32 scales directly so
+                    # eager forwards and captured graphs observe live values
+                    # without a copy kernel.
+                    setattr(workspace, f"_live_{name}", source)
+                else:
+                    destinations.append(destination)
+                    epilogue_sources.append(source)
+                    setattr(workspace, f"_live_{name}", destination)
         if epilogue_sources:
-            # Workspace aliases preserve the ordering of the individual copies.
+            # Workspace aliases preserve the ordering of the individual copies,
+            # and peer/host tensors stay on copy_() rather than _foreach_copy_.
             if any(
-                torch._C._overlaps(source, destination)
+                source.device != destination.device
+                or torch._C._overlaps(source, destination)
                 for source in epilogue_sources
                 for destination in destinations
             ):

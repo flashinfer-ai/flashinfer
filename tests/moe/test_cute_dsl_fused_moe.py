@@ -2513,6 +2513,147 @@ class TestCuteDslMoeW4A16:
             for g in graphs:
                 g.reset()
 
+    def test_dynamic_counter_per_thread_stream_thread_exit(self):
+        """CU_STREAM_PER_THREAD (0x2) counters are owned by thread lifetime and
+        stay alive after thread exit until queued GPU work completes."""
+        import gc
+        import threading
+
+        if is_sm107():
+            pytest.skip("swap_ab W4A16 requires Blackwell SM100 or SM103")
+        from flashinfer.fused_moe.cute_dsl.blackwell import moe_w4a16
+
+        num_tokens, hidden_size, intermediate_size = 256, 2048, 5120
+        num_experts, num_local_experts, local_expert_offset, top_k = 512, 64, 64, 22
+        gemm_tactic = ((256, 32, 256), (2, 1), True)
+        tactic = (gemm_tactic, gemm_tactic)
+
+        base = create_moe_tensors(
+            num_tokens=num_tokens,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            num_experts=num_experts,
+            num_local_experts=num_local_experts,
+            top_k=top_k,
+            gated=False,
+            swap_ab=True,
+        )
+
+        def make_batch(seed: int):
+            g = torch.Generator(device="cuda").manual_seed(seed)
+            x = torch.randn(
+                (num_tokens, hidden_size),
+                dtype=torch.bfloat16,
+                device="cuda",
+                generator=g,
+            )
+            scores = torch.randn(
+                (num_tokens, num_experts),
+                dtype=torch.float32,
+                device="cuda",
+                generator=g,
+            )
+            scores[
+                :, local_expert_offset : local_expert_offset + num_local_experts
+            ] += 1.5
+            ids = torch.topk(scores, top_k, dim=-1).indices.to(torch.int32)
+            weights = torch.rand(
+                (num_tokens, top_k),
+                dtype=torch.float32,
+                device="cuda",
+                generator=g,
+            )
+            batch_tensors = {
+                **base,
+                "x_bf16": x,
+                "token_selected_experts": ids,
+                "token_final_scales": weights,
+            }
+            ref = split_w4a16_reference_from_tensors(
+                batch_tensors,
+                swap_ab=True,
+                activation_type=ActivationType.Relu2,
+                local_expert_offset=local_expert_offset,
+            )
+            return x, ids, weights, ref
+
+        def run_moe(x, ids, weights, out):
+            return moe_w4a16.launch_w4a16_moe(
+                x=x,
+                token_selected_experts=ids,
+                token_final_scales=weights,
+                w1_weight=base["w1_weight"],
+                w1_weight_sf=base["w1_weight_sf"],
+                w1_alpha=base["w1_alpha"],
+                w2_weight=base["w2_weight"],
+                w2_weight_sf=base["w2_weight_sf"],
+                w2_alpha=base["w2_alpha"],
+                num_experts=num_experts,
+                num_local_experts=num_local_experts,
+                local_expert_offset=local_expert_offset,
+                moe_output=out,
+                use_fused_finalize=False,
+                enable_pdl=True,
+                activation_type=ActivationType.Relu2,
+                tactic=tactic,
+                swap_ab=True,
+            )
+
+        batches = [make_batch(s) for s in (720, 721, 722, 723)]
+        # Warm up compiled kernels on the main thread before spawning workers.
+        warm_out = torch.empty(
+            (num_tokens, hidden_size), dtype=torch.bfloat16, device="cuda"
+        )
+        run_moe(*batches[0][:3], warm_out)
+        torch.cuda.synchronize()
+        assert_w4a16_bits(warm_out, batches[0][3])
+
+        # Launch back-to-back waves of short-lived threads on CU_STREAM_PER_THREAD
+        # exiting without synchronizing so recycled thread IDs overlap queued GPU work.
+        num_waves = 6
+        threads_per_wave = len(batches)
+        outs = [
+            torch.empty((num_tokens, hidden_size), dtype=torch.bfloat16, device="cuda")
+            for _ in range(num_waves * threads_per_wave)
+        ]
+        errors: list[BaseException] = []
+
+        def worker(out_idx: int, batch_idx: int) -> None:
+            try:
+                per_thread_stream = torch.cuda.ExternalStream(2)
+                x, ids, weights, _ = batches[batch_idx]
+                with torch.cuda.stream(per_thread_stream):
+                    for _ in range(2):
+                        run_moe(x, ids, weights, outs[out_idx])
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        for wave in range(num_waves):
+            workers = [
+                threading.Thread(
+                    target=worker,
+                    args=(wave * threads_per_wave + idx, idx),
+                )
+                for idx in range(threads_per_wave)
+            ]
+            for t in workers:
+                t.start()
+            for t in workers:
+                t.join()
+
+        torch.cuda.synchronize()
+        assert not errors, f"Worker thread errors: {errors}"
+        for wave in range(num_waves):
+            for idx in range(threads_per_wave):
+                assert_w4a16_bits(outs[wave * threads_per_wave + idx], batches[idx][3])
+
+        # Once all GPU work has finished, GC + a follow-up counter acquisition
+        # must reap any retired per-thread counters cleanly.
+        gc.collect()
+        moe_w4a16._acquire_sched_counter(torch.device("cuda"))
+        with moe_w4a16._sched_counter_lock:
+            assert len(moe_w4a16._retired_sched_counters) == 0
+
 
 # =============================================================================
 # Test Class: Functional API (cute_dsl_fused_moe)
