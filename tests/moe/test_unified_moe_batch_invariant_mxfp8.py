@@ -4166,10 +4166,13 @@ def test_prepare_activations_of_no_tokens_is_the_empty_pack():
 def test_a_missing_cute_dsl_is_refused_as_no_eligible_backend():
     """Without the CuTe DSL the backend is one more ineligible candidate, never an import error: the runner modules import no
     kernel module, so with the DSL's import blocked in a fresh interpreter the layer on a CUDA device raises
-    ``NoEligibleBackend`` naming the missing package, and without a device the runner's own support check raises the mode's
-    error (the device rule, ahead of the package rule)."""
+    ``NoEligibleBackend`` naming the missing package (on a device of another architecture, the architecture or the
+    package), and without a device the runner's own support check raises the mode's error (the device rule, ahead of the
+    package rule)."""
     import subprocess
     import sys
+
+    from flashinfer.utils import get_compute_capability
 
     code = """
 import sys
@@ -4194,7 +4197,7 @@ try:
     else:
         BatchInvariantFp8BlockRunner.implementation(cfg.quant.pair)(cfg, torch.device("cpu")).check_support()
 except NoEligibleBackend as e:
-    print("NoEligibleBackend:", "CuTe DSL" in str(e)); sys.exit(0)
+    print("NoEligibleBackend:", "package" if "CuTe DSL" in str(e) else "other"); sys.exit(0)
 except BatchInvariantUnsupportedError as e:
     print("BatchInvariantUnsupportedError:", "CUDA device" in str(e)); sys.exit(0)
 except BaseException as e:
@@ -4205,10 +4208,13 @@ print("accepted"); sys.exit(2)
         [sys.executable, "-c", code], capture_output=True, text=True, timeout=600
     )
     assert r.returncode == 0, (r.stdout[-600:], r.stderr[-1500:])
-    assert r.stdout.strip() in (
-        "NoEligibleBackend: True",
-        "BatchInvariantUnsupportedError: True",
-    ), r.stdout
+    if not torch.cuda.is_available():
+        want = ("BatchInvariantUnsupportedError: True",)
+    elif get_compute_capability(torch.device("cuda", 0)) in MOE_MXFP8_ARCHS:
+        want = ("NoEligibleBackend: package",)
+    else:  # a device of another architecture: the layer may refuse the architecture before the package
+        want = ("NoEligibleBackend: package", "NoEligibleBackend: other")
+    assert r.stdout.strip() in want, r.stdout
 
 
 @needs_device
