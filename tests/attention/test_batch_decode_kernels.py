@@ -1701,8 +1701,19 @@ _PADDED_LANE_CASES = [
 ]
 
 
-@pytest.mark.parametrize("head_dim, kv_dtype, pos_encoding_mode", _PADDED_LANE_CASES)
-@pytest.mark.parametrize("group_size", [1, 4])
+_PADDED_LANE_GROUP_CASES = [
+    (*case, group_size) for case in _PADDED_LANE_CASES for group_size in (1, 4)
+] + [
+    # head_dim 192 with bf16 KV pads to 32 lanes: group 8 is the largest block
+    # (256 threads) and the largest padded shared-memory row.
+    (192, torch.bfloat16, pos_encoding_mode, 8)
+    for pos_encoding_mode in ("NONE", "ROPE_LLAMA")
+]
+
+
+@pytest.mark.parametrize(
+    "head_dim, kv_dtype, pos_encoding_mode, group_size", _PADDED_LANE_GROUP_CASES
+)
 def test_cuda_core_decode_head_dim_not_a_power_of_two_lanes(
     head_dim, kv_dtype, pos_encoding_mode, group_size
 ):

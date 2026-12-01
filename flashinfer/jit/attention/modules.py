@@ -1744,10 +1744,13 @@ def check_cuda_core_decode_head_dim(
     ``include/flashinfer/attention/decode.cuh`` gives each lane
     ``vec_size = max(16 / sizeof(DTypeKV), head_dim / 32)`` elements, loaded with
     128- or 256-bit copies, and pads the lane count to a power of two for its QK
-    reduction. With RoPE a lane must also not straddle ``head_dim / 2``. With KV
-    split, ``include/flashinfer/attention/cascade.cuh`` merges the partial outputs
-    with ``vec_size = max(16 / sizeof(DTypeO), head_dim / 32)`` per lane, under the
-    same copy-width rule.
+    reduction. With RoPE a lane must also not straddle ``head_dim / 2``. A call
+    that splits the KV cache merges the partial outputs in
+    ``include/flashinfer/attention/cascade.cuh`` with
+    ``vec_size = max(16 / sizeof(DTypeO), head_dim / 32)`` per lane, under the same
+    copy-width rule. The module is generated before a call decides whether to
+    split, so the output check is conservative: it also refuses a head_dim that
+    only a split call could not merge.
     """
     rope_llama = pos_encoding_mode == 1  # PosEncodingMode.ROPE_LLAMA
     for head_dim in sorted({head_dim_qk, head_dim_vo}):
