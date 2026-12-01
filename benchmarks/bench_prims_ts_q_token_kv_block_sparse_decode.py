@@ -25,14 +25,17 @@ wrapper on identical block ids and page tables:
 
 ``--refcheck`` compares every arm with an FP32 reference over the selected
 tokens; the ``fp8kv`` arm must also match the ``bf16`` arm planned on the
-upcast E4M3 cache. Timing uses ``bench_gpu_time`` (CUPTI when available) with
-the L2 flushed before every iteration, so back-to-back launches of these
-PDL kernels do not overlap in the measurement.
+upcast E4M3 cache within ``UPCAST_MAX_ULPS`` BF16 ulps. The sweep always
+finishes; any comparison out of tolerance makes the script exit with status 1.
+Timing uses ``bench_gpu_time`` (CUPTI when available) with the L2 flushed
+before every iteration, so back-to-back launches of these PDL kernels do not
+overlap in the measurement.
 """
 
 import argparse
 import importlib.util
 import math
+import sys
 
 import numpy as np
 import torch
@@ -44,6 +47,22 @@ from flashinfer.attention.prims_ts import (
 from flashinfer.testing.utils import bench_gpu_time
 
 FP8 = torch.float8_e4m3fn
+# --refcheck tolerances against the FP32 reference (max absolute error). BF16
+# operands carry BF16 output rounding; the FP8-query arm also quantizes the
+# query and the probabilities.
+REFERENCE_TOLERANCE = {"bf16": 2e-2, "fp8kv": 2e-2, "fp8q": 5e-2}
+# The fp8kv arm computes the bf16 arm's function on identical BF16 operands,
+# so the two outputs differ only by FP32 summation order before the final
+# rounding to BF16, which can move an element by one BF16 ulp. The tolerance
+# is this many ulps at the largest output magnitude; a wrong E4M3 expansion
+# is off by orders of magnitude more.
+UPCAST_MAX_ULPS = 2
+
+
+def bf16_ulp(magnitude: float) -> float:
+    """Spacing of BF16 values at ``magnitude`` (eight significand bits)."""
+    magnitude = max(magnitude, torch.finfo(torch.bfloat16).tiny)
+    return 2.0 ** (math.floor(math.log2(magnitude)) - 7)
 
 
 def make_problem(
@@ -245,6 +264,7 @@ def main():
         + " ".join(f"{arm:>10}" for arm in arms)
         + "   bytes(K+V, fp8)   fp8kv/bf16  fp8kv/fp8q"
     )
+    failures: list[str] = []
     for heads in args.heads.split(","):
         heads_q, heads_kv = (int(x) for x in heads.split("/"))
         for batch in (int(x) for x in args.batch.split(",")):
@@ -321,16 +341,34 @@ def main():
                 ref = reference(
                     p, k8, v8, heads_kv, args.kv_block_size, args.head_dim**-0.5
                 )
+                # ``not err <= tol`` also catches a NaN error.
                 for arm, out in outs.items():
                     err = (out - ref).abs().max().item()
-                    tol = 5e-2 if arm == "fp8q" else 2e-2
+                    tol = REFERENCE_TOLERANCE[arm]
                     status = "ok" if err <= tol else "MISMATCH"
-                    print(f"    refcheck {arm}: max abs error {err:.2e} ({status})")
+                    print(
+                        f"    refcheck {arm}: max abs error {err:.2e} "
+                        f"({status}, tolerance {tol:.0e})"
+                    )
+                    if not err <= tol:
+                        failures.append(
+                            f"{heads} batch {batch}: {arm} vs FP32 reference, "
+                            f"{err:.2e} > {tol:.0e}"
+                        )
                 if "bf16" in outs and "fp8kv" in outs:
                     err = (outs["fp8kv"] - outs["bf16"]).abs().max().item()
+                    tol = UPCAST_MAX_ULPS * bf16_ulp(outs["bf16"].abs().max().item())
+                    status = "ok" if err <= tol else "MISMATCH"
                     print(
-                        f"    refcheck fp8kv vs bf16 route on the upcast cache: max abs {err:.2e}"
+                        "    refcheck fp8kv vs bf16 route on the upcast cache: "
+                        f"max abs {err:.2e} ({status}, tolerance {tol:.2e} = "
+                        f"{UPCAST_MAX_ULPS} BF16 ulps)"
                     )
+                    if not err <= tol:
+                        failures.append(
+                            f"{heads} batch {batch}: fp8kv vs bf16 on the upcast "
+                            f"cache, {err:.2e} > {tol:.2e}"
+                        )
             selected = min(
                 args.block_topk, (p["seq_len"] // args.kv_block_size)
             ) * args.kv_block_size + (
@@ -354,6 +392,13 @@ def main():
             )
             del caches, outs
             torch.cuda.empty_cache()
+    if failures:
+        print(
+            f"refcheck: {len(failures)} comparison(s) out of tolerance", file=sys.stderr
+        )
+        for failure in failures:
+            print(f"  {failure}", file=sys.stderr)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
