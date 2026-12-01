@@ -92,7 +92,7 @@ class _MegaMixedInput(Sm100W4A16GroupedGemmKernel):
         transform_a_source,
         smem_buffer_align_bytes,
         use_fused_finalize,
-        use_clc_scheduler,
+        use_dynamic_scheduler,
     ):
         assert mma_tiler_mnk in (
             (128, 32, 256),
@@ -424,7 +424,7 @@ class Sm100W4A16MegaMoEKernel:
             situ_linear_beta=None,
             use_fused_finalize=False,
             enable_pdl=False,
-            use_clc_scheduler=False,
+            use_dynamic_scheduler=False,
             raster_along_m=True,
             transform_fragment_size=fragment_size,
             m_cluster_aligned=False,

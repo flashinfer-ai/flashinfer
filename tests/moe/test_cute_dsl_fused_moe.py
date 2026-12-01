@@ -2315,7 +2315,7 @@ class TestCuteDslMoeW4A16:
             pytest.skip("swap_ab W4A16 requires Blackwell SM100 or SM103")
         from flashinfer.cute_dsl.utils import get_max_active_clusters
         from flashinfer.fused_moe.cute_dsl.blackwell.moe_w4a16 import (
-            _should_use_dynamic_counter,
+            _uses_dynamic_scheduler,
             launch_w4a16_moe,
         )
         from flashinfer.fused_moe.cute_dsl.moe_utils import (
@@ -2329,16 +2329,10 @@ class TestCuteDslMoeW4A16:
         route_slots = get_max_num_permuted_tokens(
             num_tokens, top_k, num_local_experts, 32
         )
-        assert _should_use_dynamic_counter(
+        assert _uses_dynamic_scheduler(
             m=intermediate_size,
             n=route_slots,
-            k=hidden_size,
-            num_tokens=num_tokens,
             activation_type=ActivationType.Relu2,
-            gather_input=True,
-            gather_top_k=top_k,
-            num_experts=num_experts,
-            num_local_experts=num_local_experts,
             tactic=gemm_tactic,
             max_active_clusters=get_max_active_clusters(2),
         )

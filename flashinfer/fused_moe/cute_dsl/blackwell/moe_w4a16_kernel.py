@@ -34,7 +34,7 @@ then executes BF16 tensor-core MMA with FP32 accumulation.
 """
 
 from math import ceil, log2
-from typing import Any, Optional, Union
+from typing import Any, Optional
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -48,7 +48,7 @@ import cutlass.utils.mixed_input_helpers as mixed_input_utils
 from cutlass.utils.mixed_input_helpers import TransformMode
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass._mlir import ir
-from cutlass._mlir.dialects import builtin, llvm
+from cutlass._mlir.dialects import builtin, llvm, nvvm as _nvvm
 from cutlass.cutlass_dsl import Boolean, Int32, dsl_user_op
 
 from flashinfer.tllm_enums import (
@@ -59,14 +59,7 @@ from flashinfer.tllm_enums import (
 )
 
 from ..moe_utils import validate_cute_dsl_moe_situ_config
-from .moe_w4a16_utils import (
-    atomic_add_acq_rel_gpu_i32,
-    atomic_add_relaxed_gpu_i32,
-    decode_nvfp4_fragment_to_bf16,
-    mbarrier_arrive_expect_tx_on_peer,
-    st_release_gpu_i32,
-    store_i32_to_peer_cluster_smem_async,
-)
+from .moe_w4a16_utils import decode_nvfp4_fragment_to_bf16
 from .utils import (
     blk_reduce_bf16,
     fmin,
@@ -275,7 +268,7 @@ class Sm100W4A16GroupedGemmKernel:
         situ_linear_beta: Optional[float],
         use_fused_finalize: bool,
         enable_pdl: bool,
-        use_clc_scheduler: bool,
+        use_dynamic_scheduler: bool,
         raster_along_m: bool,
         transform_fragment_size: int,
         m_cluster_aligned: bool,
@@ -283,7 +276,6 @@ class Sm100W4A16GroupedGemmKernel:
         gather_input: bool = False,
         gather_top_k: int = 1,
         enable_iket: bool = False,
-        use_dynamic_counter: bool = False,
     ):
         """Initialize the W4A16 grouped GEMM configuration."""
         self.enable_iket = enable_iket
@@ -313,8 +305,7 @@ class Sm100W4A16GroupedGemmKernel:
                 f"unsupported W4A16 epilogue activation: {activation_type}"
             )
         self.fuse_activation = activation_type is not None
-        self.use_clc_scheduler = use_clc_scheduler
-        self.use_dynamic_counter = use_dynamic_counter
+        self.use_dynamic_scheduler = use_dynamic_scheduler
         self.raster_along_m = raster_along_m
         self.transform_fragment_size = transform_fragment_size
         self.m_cluster_aligned = m_cluster_aligned
@@ -486,7 +477,7 @@ class Sm100W4A16GroupedGemmKernel:
             self.transform_a_source,
             self.smem_buffer_align_bytes,
             self.use_fused_finalize,
-            self.use_clc_scheduler,
+            self.use_dynamic_scheduler,
         )
 
         # TMEM allocation requires power-of-two column alignment.
@@ -1158,6 +1149,38 @@ class Sm100W4A16GroupedGemmKernel:
         return num_prev_subtiles, acc_consumer_state
 
     @cute.jit
+    def _publish_tile_info(
+        self,
+        tile_info_pipeline: pipeline.PipelineAsync,
+        tile_info_producer_state: pipeline.PipelineState,
+        sTile_info: cute.Tensor,
+        tile_idx_to_expert_idx: cute.Tensor,
+        tile_idx_to_mn_limit: cute.Tensor,
+        cta_tile_coord_m: cutlass.Int32,
+        route_tile_idx: cutlass.Int32,
+        is_routed_tile: cutlass.Boolean,
+        group_count: cutlass.Constexpr[int],
+    ) -> pipeline.PipelineState:
+        """Publish one routed tile or terminal invalid sentinel to sTile_info."""
+        tile_info_pipeline.producer_acquire(tile_info_producer_state)
+        route_start = cutlass.Int32(-1)
+        group_idx = cutlass.Int32(group_count)
+        distance_to_boundary = cutlass.Int32(-1)
+        if is_routed_tile:
+            route_start = route_tile_idx * self.cta_tile_shape_mnk[1]
+            group_idx = tile_idx_to_expert_idx[route_tile_idx]
+            distance_to_boundary = tile_idx_to_mn_limit[route_tile_idx] - route_start
+        cur_sTile_info = sTile_info[(None, tile_info_producer_state.index)]
+        with cute.arch.elect_one():
+            cur_sTile_info[0] = cta_tile_coord_m
+            cur_sTile_info[1] = route_start
+            cur_sTile_info[2] = group_idx
+            cur_sTile_info[3] = distance_to_boundary
+            tile_info_pipeline.producer_commit(tile_info_producer_state)
+        tile_info_producer_state.advance()
+        return tile_info_producer_state
+
+    @cute.jit
     def wrapper(
         self,
         weight_ptr: cute.Pointer,
@@ -1233,7 +1256,7 @@ class Sm100W4A16GroupedGemmKernel:
         )
         sched_counter = (
             cute.make_tensor(sched_counter_ptr, cute.make_layout((2,)))
-            if cutlass.const_expr(self.use_dynamic_counter)
+            if cutlass.const_expr(self.use_dynamic_scheduler)
             else None
         )
         return self(
@@ -1388,7 +1411,6 @@ class Sm100W4A16GroupedGemmKernel:
             ),
             self.cluster_shape_mn,
             max_active_clusters,
-            self.use_clc_scheduler,
             self.raster_along_m,
         )
 
@@ -1398,6 +1420,10 @@ class Sm100W4A16GroupedGemmKernel:
             c,
             epi_smem_layout,
             self.epi_tile,
+        )
+
+        use_cluster_sched_broadcast = (
+            self.use_dynamic_scheduler and cute.size(self.cluster_shape_mn) > 1
         )
 
         @cute.struct
@@ -1430,8 +1456,15 @@ class Sm100W4A16GroupedGemmKernel:
             tile_info_empty_mbar_ptr: cute.struct.MemRange[
                 cutlass.Int64, self.num_tile_info_stage
             ]
-            clc_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2]
-            clc_response: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 4], 16]
+            sched_mbar_ptr: cute.struct.MemRange[
+                cutlass.Int64, 2 if use_cluster_sched_broadcast else 0
+            ]
+            sched_broadcast: cute.struct.Align[
+                cute.struct.MemRange[
+                    cutlass.Int32, 4 if use_cluster_sched_broadcast else 0
+                ],
+                16,
+            ]
             tmem_dealloc_mbar: cutlass.Int64
             tmem_holding_buf: cutlass.Int32
 
@@ -1505,10 +1538,7 @@ class Sm100W4A16GroupedGemmKernel:
         b_smem_layout: cute.ComposedLayout,
         c_smem_layout_staged: cute.ComposedLayout,
         epi_tile: cute.Tile,
-        tile_sched_params: Union[
-            utils.ClcDynamicPersistentTileSchedulerParams,
-            utils.PersistentTileSchedulerParams,
-        ],
+        tile_sched_params: utils.PersistentTileSchedulerParams,
     ):
         """Run the persistent W4A16 grouped GEMM."""
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
@@ -1535,7 +1565,13 @@ class Sm100W4A16GroupedGemmKernel:
         )
         smem = utils.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
-        clc_response_ptr = storage.clc_response.data_ptr()
+        sched_broadcast_ptr = (
+            storage.sched_broadcast.data_ptr()
+            if cutlass.const_expr(
+                self.use_dynamic_scheduler and cute.size(self.cluster_shape_mn) > 1
+            )
+            else None
+        )
 
         # Initialize load2transform pipeline for the weight operand.
         transform_thread_idx = (
@@ -1619,26 +1655,12 @@ class Sm100W4A16GroupedGemmKernel:
             ),
             defer_sync=True,
         )
-        clc_pipeline = None
-        dyn_cluster_pipeline = None
-        if cutlass.const_expr(self.use_clc_scheduler):
-            clc_pipeline = pipeline.PipelineClcFetchAsync.create(
-                barrier_storage=storage.clc_mbar_ptr.data_ptr(),
-                num_stages=1,
-                producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
-                consumer_group=pipeline.CooperativeGroup(
-                    pipeline.Agent.Thread,
-                    32 * cute.size(self.cluster_shape_mn),
-                ),
-                tx_count=16,
-                cta_layout_vmnk=cluster_layout_vmnk,
-                defer_sync=True,
-            )
-        elif cutlass.const_expr(
-            self.use_dynamic_counter and cute.size(self.cluster_shape_mn) > 1
+        sched_cluster_pipeline = None
+        if cutlass.const_expr(
+            self.use_dynamic_scheduler and cute.size(self.cluster_shape_mn) > 1
         ):
-            dyn_cluster_pipeline = pipeline.PipelineAsync.create(
-                barrier_storage=storage.clc_mbar_ptr.data_ptr(),
+            sched_cluster_pipeline = pipeline.PipelineAsync.create(
+                barrier_storage=storage.sched_mbar_ptr.data_ptr(),
                 num_stages=1,
                 producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
                 consumer_group=pipeline.CooperativeGroup(
@@ -1877,201 +1899,189 @@ class Sm100W4A16GroupedGemmKernel:
                 tile_info_producer_state = pipeline.make_pipeline_state(
                     pipeline.PipelineUserType.Producer, self.num_tile_info_stage
                 )
+                if cutlass.const_expr(
+                    self.use_dynamic_scheduler
+                    and self.enable_pdl
+                    and not self.gather_input
+                ):
+                    griddepcontrol_wait()
                 num_non_exiting_tiles_value = num_non_exiting_tiles[0]
-                if cutlass.const_expr(self.use_clc_scheduler):
-                    tile_sched = utils.ClcDynamicPersistentTileScheduler.create(
-                        tile_sched_params,
-                        (bidx, bidy, bidz),
-                        cute.arch.grid_dim(),
-                        clc_response_ptr,
+                if cutlass.const_expr(self.use_dynamic_scheduler):
+                    num_active_clusters = cutlass.Int32(cute.arch.grid_dim()[2])
+                    num_m_clusters_const = (
+                        tile_sched_params.problem_layout_ncluster_mnl.shape[0]
                     )
-                    work_tile = tile_sched.initial_work_tile_info()
-                    clc_producer_state = pipeline.make_pipeline_state(
-                        pipeline.PipelineUserType.ProducerConsumer, 1
+                    cluster_n = self.cluster_shape_mn[1]
+                    num_n_clusters = (
+                        num_non_exiting_tiles_value
+                        if cutlass.const_expr(cluster_n == 1)
+                        else (
+                            num_non_exiting_tiles_value + cutlass.Int32(cluster_n - 1)
+                        )
+                        // cutlass.Int32(cluster_n)
                     )
-                    clc_consumer_state = pipeline.make_pipeline_state(
+                    total_units = cutlass.Int32(num_m_clusters_const) * num_n_clusters
+                    is_multi_wave = total_units > num_active_clusters
+                    cluster_size = cute.size(self.cluster_shape_mn)
+                    lane_idx = tidx & 31
+                    linear_idx = cutlass.Int32(bidz)
+                    sched_prod_state = pipeline.make_pipeline_state(
+                        pipeline.PipelineUserType.Producer, 1
+                    )
+                    sched_cons_state = pipeline.make_pipeline_state(
                         pipeline.PipelineUserType.Consumer, 1
+                    )
+                    sched_broadcast_view = (
+                        cute.make_tensor(sched_broadcast_ptr, cute.make_layout((1,)))
+                        if cutlass.const_expr(cluster_size > 1)
+                        else None
                     )
                     not_last_tile = cutlass.Boolean(1)
                     while not_last_tile:
                         if cutlass.const_expr(self.enable_iket):
                             _iket.range_push("scheduler_item")
-                        tile_coord_mnl = work_tile.tile_idx
-                        route_tile_idx = tile_coord_mnl[1]
-                        is_routed_tile = work_tile.is_valid_tile and (
-                            route_tile_idx < num_non_exiting_tiles_value
-                        )
-
-                        if is_routed_tile or not work_tile.is_valid_tile:
-                            tile_info_pipeline.producer_acquire(
-                                tile_info_producer_state
-                            )
-
-                        if work_tile.is_valid_tile and is_first_cta_in_cluster:
-                            clc_pipeline.producer_acquire(clc_producer_state)
-                            tile_sched.advance_to_next_work(
-                                clc_pipeline.producer_get_barrier(clc_producer_state)
-                            )
-                            clc_producer_state.advance()
-
-                        if is_routed_tile or not work_tile.is_valid_tile:
-                            cur_sTile_info = sTile_info[
-                                (None, tile_info_producer_state.index)
-                            ]
-                            route_start = cutlass.Int32(-1)
-                            group_idx = cutlass.Int32(group_count)
-                            distance_to_boundary = cutlass.Int32(-1)
-                            if is_routed_tile:
-                                route_start = (
-                                    route_tile_idx * self.cta_tile_shape_mnk[1]
-                                )
-                                group_idx = tile_idx_to_expert_idx[route_tile_idx]
-                                distance_to_boundary = (
-                                    tile_idx_to_mn_limit[route_tile_idx] - route_start
-                                )
-                            with cute.arch.elect_one():
-                                cur_sTile_info[0] = tile_coord_mnl[0]
-                                cur_sTile_info[1] = route_start
-                                cur_sTile_info[2] = group_idx
-                                cur_sTile_info[3] = distance_to_boundary
-                                tile_info_pipeline.producer_commit(
-                                    tile_info_producer_state
-                                )
-                            tile_info_producer_state.advance()
-
-                        if work_tile.is_valid_tile:
-                            if cutlass.const_expr(self.enable_iket):
-                                _iket.range_push("scheduler_clc_ready")
-                            clc_pipeline.consumer_wait(clc_consumer_state)
-                            if cutlass.const_expr(self.enable_iket):
-                                _iket.range_pop()
-                            work_tile = tile_sched.get_current_work()
-                            clc_pipeline.consumer_release(clc_consumer_state)
-                            clc_consumer_state.advance()
-                        else:
-                            not_last_tile = cutlass.Boolean(0)
-                        if cutlass.const_expr(self.enable_iket):
-                            _iket.range_pop()
-
-                    tile_info_pipeline.producer_tail(tile_info_producer_state)
-                    if is_first_cta_in_cluster:
-                        clc_pipeline.producer_tail(clc_producer_state)
-                elif cutlass.const_expr(self.use_dynamic_counter):
-                    num_active_clusters = cutlass.Int32(cute.arch.grid_dim()[2])
-                    num_m_units = cutlass.Int32(
-                        tile_sched_params.problem_layout_ncluster_mnl.shape[0]
-                    )
-                    total_units = num_m_units * num_non_exiting_tiles_value
-                    is_multi_wave = total_units > num_active_clusters
-                    cluster_size = cute.size(self.cluster_shape_mn)
-                    lane_idx = tidx & 31
-                    linear_idx = cutlass.Int32(bidz)
-                    dyn_prod_state = pipeline.make_pipeline_state(
-                        pipeline.PipelineUserType.Producer, 1
-                    )
-                    dyn_cons_state = pipeline.make_pipeline_state(
-                        pipeline.PipelineUserType.Consumer, 1
-                    )
-                    dyn_broadcast = cute.make_tensor(
-                        clc_response_ptr, cute.make_layout((1,))
-                    )
-                    not_last_tile = cutlass.Boolean(1)
-                    while not_last_tile:
-                        tile_info_pipeline.producer_acquire(tile_info_producer_state)
                         is_valid = linear_idx < total_units
                         cta_tile_coord_m = cutlass.Int32(0)
-                        route_start = cutlass.Int32(-1)
-                        group_idx = cutlass.Int32(group_count)
-                        distance_to_boundary = cutlass.Int32(-1)
+                        route_tile_idx = cutlass.Int32(0)
                         if is_valid:
-                            cluster_tile_m = linear_idx % num_m_units
-                            route_tile_idx = linear_idx // num_m_units
+                            if cutlass.const_expr(self.raster_along_m):
+                                cluster_tile_m = linear_idx % num_m_clusters_const
+                                cluster_tile_n = linear_idx // num_m_clusters_const
+                            else:
+                                cluster_tile_n = linear_idx % num_n_clusters
+                                cluster_tile_m = linear_idx // num_n_clusters
                             cta_tile_coord_m = (
                                 cluster_tile_m * self.cluster_shape_mn[0]
                                 + block_in_cluster_coord_vmnk[1]
                                 * cute.size(tiled_mma.thr_id.shape)
                                 + block_in_cluster_coord_vmnk[0]
                             )
-                            route_start = route_tile_idx * self.cta_tile_shape_mnk[1]
-                            group_idx = tile_idx_to_expert_idx[route_tile_idx]
-                            distance_to_boundary = (
-                                tile_idx_to_mn_limit[route_tile_idx] - route_start
+                            route_tile_idx = (
+                                cluster_tile_n * cluster_n
+                                + block_in_cluster_coord_vmnk[2]
                             )
-                        cur_sTile_info = sTile_info[
-                            (None, tile_info_producer_state.index)
-                        ]
-                        with cute.arch.elect_one():
-                            cur_sTile_info[0] = cta_tile_coord_m
-                            cur_sTile_info[1] = route_start
-                            cur_sTile_info[2] = group_idx
-                            cur_sTile_info[3] = distance_to_boundary
-                            tile_info_pipeline.producer_commit(tile_info_producer_state)
-                        tile_info_producer_state.advance()
+                        is_routed = (
+                            is_valid
+                            if cutlass.const_expr(cluster_n == 1)
+                            else (
+                                is_valid
+                                and (route_tile_idx < num_non_exiting_tiles_value)
+                            )
+                        )
+                        if cutlass.const_expr(cluster_n == 1):
+                            tile_info_producer_state = self._publish_tile_info(
+                                tile_info_pipeline,
+                                tile_info_producer_state,
+                                sTile_info,
+                                tile_idx_to_expert_idx,
+                                tile_idx_to_mn_limit,
+                                cta_tile_coord_m,
+                                route_tile_idx,
+                                is_valid,
+                                group_count,
+                            )
+                        elif is_routed or not is_valid:
+                            tile_info_producer_state = self._publish_tile_info(
+                                tile_info_pipeline,
+                                tile_info_producer_state,
+                                sTile_info,
+                                tile_idx_to_expert_idx,
+                                tile_idx_to_mn_limit,
+                                cta_tile_coord_m,
+                                route_tile_idx,
+                                is_routed,
+                                group_count,
+                            )
                         if is_valid:
                             if is_multi_wave:
                                 if cutlass.const_expr(cluster_size == 1):
                                     next_off = cutlass.Int32(0)
                                     if lane_idx == 0:
-                                        next_off = atomic_add_relaxed_gpu_i32(
-                                            sched_counter.iterator, cutlass.Int32(1)
+                                        next_off = cute.arch.atomic_add(
+                                            sched_counter.iterator,
+                                            cutlass.Int32(1),
+                                            sem="relaxed",
+                                            scope="gpu",
                                         )
                                     next_off = cute.arch.shuffle_sync(next_off, 0)
                                     linear_idx = num_active_clusters + next_off
                                 else:
                                     if is_first_cta_in_cluster:
-                                        dyn_cluster_pipeline.producer_acquire(
-                                            dyn_prod_state
+                                        sched_cluster_pipeline.producer_acquire(
+                                            sched_prod_state
                                         )
-                                        full_mbar = dyn_cluster_pipeline.sync_object_full.get_barrier(
-                                            dyn_prod_state.index
+                                        full_mbar = sched_cluster_pipeline.sync_object_full.get_barrier(
+                                            sched_prod_state.index
                                         )
                                         next_off = cutlass.Int32(0)
                                         if lane_idx == 0:
-                                            next_off = atomic_add_relaxed_gpu_i32(
+                                            next_off = cute.arch.atomic_add(
                                                 sched_counter.iterator,
                                                 cutlass.Int32(1),
+                                                sem="relaxed",
+                                                scope="gpu",
                                             )
                                         next_off = cute.arch.shuffle_sync(next_off, 0)
                                         if lane_idx < cutlass.Int32(cluster_size):
-                                            store_i32_to_peer_cluster_smem_async(
-                                                clc_response_ptr,
+                                            cute.arch.store_async_dsmem(
+                                                sched_broadcast_ptr,
                                                 next_off,
                                                 full_mbar,
                                                 lane_idx,
                                             )
-                                            mbarrier_arrive_expect_tx_on_peer(
+                                            cute.arch.mbarrier_arrive_and_expect_tx(
                                                 full_mbar,
                                                 cutlass.Int32(4),
-                                                lane_idx,
+                                                peer_cta_rank_in_cluster=lane_idx,
+                                                relaxed=True,
+                                                scope=_nvvm.MemScopeKind.CLUSTER,
                                             )
-                                    dyn_prod_state.advance()
-                                    dyn_cluster_pipeline.consumer_wait(dyn_cons_state)
-                                    next_off = dyn_broadcast[0]
-                                    cute.arch.fence_acq_rel_cta()
-                                    dyn_cluster_pipeline.sync_object_empty.arrive(
-                                        dyn_cons_state.index, cutlass.Int32(0)
+                                    sched_prod_state.advance()
+                                    sched_cluster_pipeline.consumer_wait(
+                                        sched_cons_state
                                     )
-                                    dyn_cons_state.advance()
+                                    next_off = sched_broadcast_view[0]
+                                    cute.arch.fence_acq_rel_cta()
+                                    sched_cluster_pipeline.sync_object_empty.arrive(
+                                        sched_cons_state.index, cutlass.Int32(0)
+                                    )
+                                    sched_cons_state.advance()
                                     linear_idx = num_active_clusters + next_off
                             else:
                                 linear_idx = total_units
                         else:
                             not_last_tile = cutlass.Boolean(0)
+                        if cutlass.const_expr(self.enable_iket):
+                            _iket.range_pop()
 
-                    tile_info_pipeline.producer_tail(tile_info_producer_state)
+                    # Once a cluster exits the claim loop it never touches
+                    # sched_counter again; reset before producer_tail so the
+                    # exit barrier overlaps with the final wave's epilogue.
                     if is_multi_wave and is_first_cta_in_cluster:
                         if cutlass.const_expr(cluster_size > 1):
-                            dyn_cluster_pipeline.producer_tail(dyn_prod_state)
+                            sched_cluster_pipeline.producer_tail(sched_prod_state)
                         if lane_idx == 0:
                             done_ptr = sched_counter.iterator + 1
-                            old_done = atomic_add_acq_rel_gpu_i32(
-                                done_ptr, cutlass.Int32(1)
+                            old_done = cute.arch.atomic_add(
+                                done_ptr,
+                                cutlass.Int32(1),
+                                sem="acq_rel",
+                                scope="gpu",
                             )
                             if old_done == num_active_clusters - 1:
-                                st_release_gpu_i32(
-                                    sched_counter.iterator, cutlass.Int32(0)
+                                cute.arch.store(
+                                    sched_counter.iterator,
+                                    cutlass.Int32(0),
+                                    sem="release",
+                                    scope="gpu",
                                 )
-                                st_release_gpu_i32(done_ptr, cutlass.Int32(0))
+                                cute.arch.store(
+                                    done_ptr,
+                                    cutlass.Int32(0),
+                                    sem="release",
+                                    scope="gpu",
+                                )
+                    tile_info_pipeline.producer_tail(tile_info_producer_state)
                 else:
                     tile_sched = utils.StaticPersistentRuntimeTileScheduler.create(
                         tile_sched_params,
@@ -2085,9 +2095,6 @@ class Sm100W4A16GroupedGemmKernel:
                         while not_last_tile:
                             if cutlass.const_expr(self.enable_iket):
                                 _iket.range_push("scheduler_item")
-                            tile_info_pipeline.producer_acquire(
-                                tile_info_producer_state
-                            )
                             cluster_tile_coord_mnl = work_tile.tile_idx
                             cta_tile_coord_m = (
                                 cluster_tile_coord_mnl[0] * self.cluster_shape_mn[0]
@@ -2095,37 +2102,24 @@ class Sm100W4A16GroupedGemmKernel:
                                 * cute.size(tiled_mma.thr_id.shape)
                                 + block_in_cluster_coord_vmnk[0]
                             )
-                            cta_tile_offset_n = block_in_cluster_coord_vmnk[2]
                             route_tile_idx = (
                                 cluster_tile_coord_mnl[1] * self.cluster_shape_mn[1]
-                                + cta_tile_offset_n
+                                + block_in_cluster_coord_vmnk[2]
                             )
                             not_last_tile = work_tile.is_valid_tile and (
                                 route_tile_idx < num_non_exiting_tiles_value
                             )
-                            route_start = cutlass.Int32(-1)
-                            group_idx = cutlass.Int32(group_count)
-                            distance_to_boundary = cutlass.Int32(-1)
-                            if not_last_tile:
-                                route_start = (
-                                    route_tile_idx * self.cta_tile_shape_mnk[1]
-                                )
-                                group_idx = tile_idx_to_expert_idx[route_tile_idx]
-                                distance_to_boundary = (
-                                    tile_idx_to_mn_limit[route_tile_idx] - route_start
-                                )
-                            cur_sTile_info = sTile_info[
-                                (None, tile_info_producer_state.index)
-                            ]
-                            with cute.arch.elect_one():
-                                cur_sTile_info[0] = cta_tile_coord_m
-                                cur_sTile_info[1] = route_start
-                                cur_sTile_info[2] = group_idx
-                                cur_sTile_info[3] = distance_to_boundary
-                                tile_info_pipeline.producer_commit(
-                                    tile_info_producer_state
-                                )
-                            tile_info_producer_state.advance()
+                            tile_info_producer_state = self._publish_tile_info(
+                                tile_info_pipeline,
+                                tile_info_producer_state,
+                                sTile_info,
+                                tile_idx_to_expert_idx,
+                                tile_idx_to_mn_limit,
+                                cta_tile_coord_m,
+                                route_tile_idx,
+                                not_last_tile,
+                                group_count,
+                            )
                             tile_sched.advance_to_next_work()
                             work_tile = tile_sched.get_current_work()
                             if cutlass.const_expr(self.enable_iket):
@@ -2141,10 +2135,9 @@ class Sm100W4A16GroupedGemmKernel:
                                 * cute.size(tiled_mma.thr_id.shape)
                                 + block_in_cluster_coord_vmnk[0]
                             )
-                            cta_tile_offset_n = block_in_cluster_coord_vmnk[2]
                             route_tile_idx = (
                                 cluster_tile_coord_mnl[1] * self.cluster_shape_mn[1]
-                                + cta_tile_offset_n
+                                + block_in_cluster_coord_vmnk[2]
                             )
                             # The runtime scheduler leaves its outer mode unbounded.
                             # With N as the inner mode, terminate on the finite M
@@ -2156,36 +2149,18 @@ class Sm100W4A16GroupedGemmKernel:
                             is_routed_tile = has_work and (
                                 route_tile_idx < num_non_exiting_tiles_value
                             )
-
                             if is_routed_tile or not has_work:
-                                tile_info_pipeline.producer_acquire(
-                                    tile_info_producer_state
+                                tile_info_producer_state = self._publish_tile_info(
+                                    tile_info_pipeline,
+                                    tile_info_producer_state,
+                                    sTile_info,
+                                    tile_idx_to_expert_idx,
+                                    tile_idx_to_mn_limit,
+                                    cta_tile_coord_m,
+                                    route_tile_idx,
+                                    is_routed_tile,
+                                    group_count,
                                 )
-                                route_start = cutlass.Int32(-1)
-                                group_idx = cutlass.Int32(group_count)
-                                distance_to_boundary = cutlass.Int32(-1)
-                                if is_routed_tile:
-                                    route_start = (
-                                        route_tile_idx * self.cta_tile_shape_mnk[1]
-                                    )
-                                    group_idx = tile_idx_to_expert_idx[route_tile_idx]
-                                    distance_to_boundary = (
-                                        tile_idx_to_mn_limit[route_tile_idx]
-                                        - route_start
-                                    )
-                                cur_sTile_info = sTile_info[
-                                    (None, tile_info_producer_state.index)
-                                ]
-                                with cute.arch.elect_one():
-                                    cur_sTile_info[0] = cta_tile_coord_m
-                                    cur_sTile_info[1] = route_start
-                                    cur_sTile_info[2] = group_idx
-                                    cur_sTile_info[3] = distance_to_boundary
-                                    tile_info_pipeline.producer_commit(
-                                        tile_info_producer_state
-                                    )
-                                tile_info_producer_state.advance()
-
                             if has_work:
                                 tile_sched.advance_to_next_work()
                                 work_tile = tile_sched.get_current_work()
@@ -2444,12 +2419,7 @@ class Sm100W4A16GroupedGemmKernel:
                 if cutlass.const_expr(self.enable_pdl and self.fuse_activation):
                     with cute.arch.elect_one():
                         if cutlass.const_expr(self.gather_input):
-                            publishes_ancestors = (
-                                (bidx == 0) & (bidy == 0) & (bidz == 0)
-                            )
-                            if cutlass.const_expr(self.use_clc_scheduler):
-                                publishes_ancestors = is_leader_cta
-                            if publishes_ancestors:
+                            if (bidx == 0) & (bidy == 0) & (bidz == 0):
                                 release_gpu()
                         if cutlass.const_expr(self.enable_iket):
                             _iket.range_push("pdl_signal")
@@ -3376,7 +3346,7 @@ class Sm100W4A16GroupedGemmKernel:
         transform_a_source: tcgen05.OperandSource,
         smem_buffer_align_bytes: int,
         use_fused_finalize: bool,
-        use_clc_scheduler: bool,
+        use_dynamic_scheduler: bool,
     ) -> tuple[int, int, int, int, int, int, int]:
         """Fit the load, transform, accumulator, and epilogue pipelines."""
         # Compute tmem columns required for accumulator
@@ -3432,9 +3402,7 @@ class Sm100W4A16GroupedGemmKernel:
         bytes_per_pipeline_stage = 16
         # Limit how far dynamic scheduling can claim work ahead of consumers.
         num_tile_info_stage = (
-            1
-            if (use_clc_scheduler or self.use_dynamic_counter)
-            else max(3, min(accumulator_stage_count, 6))
+            1 if use_dynamic_scheduler else max(3, min(accumulator_stage_count, 6))
         )
         tile_info_bytes = (
             cute.size_in_bytes(cute.Int32, cute.make_layout((4, num_tile_info_stage)))
@@ -3577,13 +3545,9 @@ class Sm100W4A16GroupedGemmKernel:
         cta_tile_shape_mnk: tuple[int, int, int],
         cluster_shape_mn: tuple[int, int],
         max_active_clusters: cutlass.Constexpr,
-        use_clc_scheduler: bool,
         raster_along_m: bool,
     ) -> tuple[
-        Union[
-            utils.ClcDynamicPersistentTileSchedulerParams,
-            utils.PersistentTileSchedulerParams,
-        ],
+        utils.PersistentTileSchedulerParams,
         tuple[int, int, int],
     ]:
         """Build the persistent scheduler and launch grid."""
@@ -3591,22 +3555,12 @@ class Sm100W4A16GroupedGemmKernel:
         gc = cute.zipped_divide(c, tiler=c_shape)
         num_ctas_mnl = gc[(0, (None, None, None))].shape
         cluster_shape_mnl = (*cluster_shape_mn, 1)
-
-        if use_clc_scheduler:
-            tile_sched_params = utils.ClcDynamicPersistentTileSchedulerParams(
-                num_ctas_mnl, cluster_shape_mnl
-            )
-            grid = utils.ClcDynamicPersistentTileScheduler.get_grid_shape(
-                tile_sched_params
-            )
-        else:
-            tile_sched_params = utils.PersistentTileSchedulerParams(
-                num_ctas_mnl,
-                cluster_shape_mnl,
-                raster_along_m=raster_along_m,
-            )
-            grid = (cluster_shape_mn[0], cluster_shape_mn[1], max_active_clusters)
-
+        tile_sched_params = utils.PersistentTileSchedulerParams(
+            num_ctas_mnl,
+            cluster_shape_mnl,
+            raster_along_m=raster_along_m,
+        )
+        grid = (cluster_shape_mn[0], cluster_shape_mn[1], max_active_clusters)
         return tile_sched_params, grid
 
     @staticmethod

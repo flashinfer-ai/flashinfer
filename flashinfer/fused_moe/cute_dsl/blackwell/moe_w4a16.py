@@ -267,56 +267,25 @@ def _acquire_sched_counter(
     return counter, None
 
 
-def _should_use_dynamic_counter(
-    *,
+def _uses_dynamic_scheduler(
     m: int,
     n: int,
-    k: int,
-    num_tokens: int,
     activation_type: Optional[ActivationType],
-    gather_input: bool,
-    gather_top_k: int,
-    num_experts: Optional[int],
-    num_local_experts: int,
     tactic: W4A16GemmTactic,
     max_active_clusters: int,
 ) -> bool:
-    """Select exact-bound dynamic counter scheduling for high-EP GEMM1."""
-    mma_tiler_mnk, cluster_shape_mn, raster_along_m = tactic
-    mma_tiler_m, route_tile, mma_tiler_k = mma_tiler_mnk
+    """Select exact-bound dynamic counter scheduling for multi-wave GEMM1."""
+    if activation_type is None:
+        return False
+    (mma_tiler_m, route_tile, _), cluster_shape_mn, _ = tactic
     cta_group_size = 2 if mma_tiler_m == 256 else 1
     cta_tile_m = mma_tiler_m // cta_group_size
     num_ctas_m = (m + cta_tile_m - 1) // cta_tile_m
     num_ctas_n = (n + route_tile - 1) // route_tile
-    num_m_clusters = (num_ctas_m + cluster_shape_mn[0] - 1) // cluster_shape_mn[0]
-    num_problem_clusters = num_m_clusters * (
-        (num_ctas_n + cluster_shape_mn[1] - 1) // cluster_shape_mn[1]
-    )
-    if not (
-        activation_type is not None
-        and gather_input
-        and raster_along_m
-        and cluster_shape_mn[1] == 1
-        and num_experts is not None
-        and num_local_experts < num_experts
-        and num_problem_clusters > max_active_clusters
-    ):
-        return False
-    # In EP mode, host-sized route buffers hold the worst-case upper bound across
-    # all ranks. When the expected empty-tile padding is large relative to K-loop
-    # depth, hardware CLC wastes cycles draining padded route tiles before any
-    # CTA can exit. Switch to an exact-bound dynamic counter capped at runtime
-    # num_non_exiting_tiles instead.
-    expected_local_slots = (num_tokens * gather_top_k * num_local_experts) // max(
-        num_experts, 1
-    )
-    expected_active_n = min(
-        num_ctas_n,
-        (expected_local_slots + route_tile - 1) // route_tile + num_local_experts,
-    )
-    empty_clc_clusters = num_m_clusters * max(0, num_ctas_n - expected_active_n)
-    k_tiles = (k + mma_tiler_k - 1) // mma_tiler_k
-    return empty_clc_clusters >= 2000 and empty_clc_clusters >= 160 * k_tiles
+    num_problem_clusters = (
+        (num_ctas_m + cluster_shape_mn[0] - 1) // cluster_shape_mn[0]
+    ) * ((num_ctas_n + cluster_shape_mn[1] - 1) // cluster_shape_mn[1])
+    return num_problem_clusters > max_active_clusters
 
 
 def _get_workspace(
@@ -382,8 +351,7 @@ def _get_compiled_kernel(
     situ_linear_beta: Optional[float],
     use_fused_finalize: bool,
     enable_pdl: bool,
-    use_clc_scheduler: bool,
-    use_dynamic_counter: bool,
+    use_dynamic_scheduler: bool,
     mma_tiler_mnk: Tuple[int, int, int],
     cluster_shape_mn: Tuple[int, int],
     raster_along_m: bool,
@@ -409,8 +377,7 @@ def _get_compiled_kernel(
         use_fused_finalize,
         top_k,
         enable_pdl,
-        use_clc_scheduler,
-        use_dynamic_counter,
+        use_dynamic_scheduler,
         mma_tiler_m,
         mma_tiler_k,
         route_tile,
@@ -439,8 +406,7 @@ def _get_compiled_kernel(
             situ_linear_beta=situ_linear_beta,
             use_fused_finalize=use_fused_finalize,
             enable_pdl=enable_pdl,
-            use_clc_scheduler=use_clc_scheduler,
-            use_dynamic_counter=use_dynamic_counter,
+            use_dynamic_scheduler=use_dynamic_scheduler,
             raster_along_m=raster_along_m,
             transform_fragment_size=transform_fragment_size,
             m_cluster_aligned=m_cluster_aligned,
@@ -502,7 +468,6 @@ def _run_grouped_gemm(
     swap_ab: bool,
     gather_input: bool = False,
     gather_top_k: int = 1,
-    num_experts: Optional[int] = None,
     sched_counter: Optional[torch.Tensor] = None,
     sched_counter_event: Optional[torch.cuda.Event] = None,
 ) -> None:
@@ -514,37 +479,17 @@ def _run_grouped_gemm(
     n = int(output.size(0)) if gather_input else int(activations.size(0))
     stream = current_cuda_stream()
     mma_tiler_mnk, cluster_shape_mn, raster_along_m = tactic
-    mma_tiler_m, route_tile, mma_tiler_k = mma_tiler_mnk
     max_active_clusters = get_max_active_clusters(
         cluster_shape_mn[0] * cluster_shape_mn[1]
     )
-    cta_group_size = 2 if mma_tiler_m == 256 else 1
-    cta_tile_m = mma_tiler_m // cta_group_size
-    num_ctas_m = (m + cta_tile_m - 1) // cta_tile_m
-    num_ctas_n = (n + route_tile - 1) // route_tile
-    num_m_clusters = (num_ctas_m + cluster_shape_mn[0] - 1) // cluster_shape_mn[0]
-    num_problem_clusters = num_m_clusters * (
-        (num_ctas_n + cluster_shape_mn[1] - 1) // cluster_shape_mn[1]
-    )
-    use_dynamic_counter = _should_use_dynamic_counter(
+    use_dynamic_scheduler = _uses_dynamic_scheduler(
         m=m,
         n=n,
-        k=k,
-        num_tokens=int(activations.size(0)),
         activation_type=activation_type,
-        gather_input=gather_input,
-        gather_top_k=gather_top_k,
-        num_experts=num_experts,
-        num_local_experts=num_local_experts,
         tactic=tactic,
         max_active_clusters=max_active_clusters,
     )
-    use_clc_scheduler = (
-        not use_dynamic_counter
-        and activation_type is not None
-        and num_problem_clusters > max_active_clusters
-    )
-    if use_dynamic_counter and sched_counter is None:
+    if use_dynamic_scheduler and sched_counter is None:
         sched_counter, sched_counter_event = _acquire_sched_counter(weight.device)
     weight_ptr = make_ptr(
         cutlass.Float4E2M1FN,
@@ -621,7 +566,7 @@ def _run_grouped_gemm(
             cute.AddressSpace.gmem,
             assumed_align=8,
         )
-        if use_dynamic_counter and sched_counter is not None
+        if use_dynamic_scheduler and sched_counter is not None
         else None
     )
     num_tokens = (
@@ -666,8 +611,7 @@ def _run_grouped_gemm(
         situ_linear_beta,
         use_fused_finalize,
         enable_pdl,
-        use_clc_scheduler,
-        use_dynamic_counter,
+        use_dynamic_scheduler,
         mma_tiler_mnk,
         cluster_shape_mn,
         raster_along_m,
@@ -749,16 +693,10 @@ def launch_w4a16_moe(
     gemm1_cluster_shape = gemm1_tactic[1]
     gemm1_sched_counter, gemm1_sched_event = (
         _acquire_sched_counter(x.device)
-        if _should_use_dynamic_counter(
+        if _uses_dynamic_scheduler(
             m=int(w1_weight.size(1)),
             n=int(workspace.intermediate.size(0)),
-            k=int(w1_weight.size(2)) * 2,
-            num_tokens=int(x.size(0)),
             activation_type=activation_type,
-            gather_input=True,
-            gather_top_k=top_k,
-            num_experts=num_experts,
-            num_local_experts=num_local_experts,
             tactic=gemm1_tactic,
             max_active_clusters=get_max_active_clusters(
                 gemm1_cluster_shape[0] * gemm1_cluster_shape[1]
@@ -811,7 +749,6 @@ def launch_w4a16_moe(
         swap_ab=swap_ab,
         gather_input=True,
         gather_top_k=top_k,
-        num_experts=num_experts,
         sched_counter=gemm1_sched_counter,
         sched_counter_event=gemm1_sched_event,
     )
