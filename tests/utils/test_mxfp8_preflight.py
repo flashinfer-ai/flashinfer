@@ -311,6 +311,30 @@ def test_batch_invariant_reuses_its_runtime_validation(monkeypatch):
     unexpected.assert_not_called()
 
 
+def test_batch_invariant_masked_rows_reach_native_kernel(monkeypatch):
+    """Keep the mainline internal valid-row mask through the shared validator."""
+    from flashinfer.batch_invariant.quantization import mx_api
+
+    x = _fake_cuda((2, 32), dtype=torch.bfloat16)
+    valid = _fake_cuda((2,), dtype=torch.int32)
+    codes = _fake_cuda((2, 32), dtype=torch.uint8)
+    scales = _fake_cuda((16,), dtype=torch.uint8)
+    quantize = Mock(return_value=(codes, scales))
+    monkeypatch.setattr(mx_api, "check_device", Mock())
+    monkeypatch.setattr(mx_api, "mx_quantize", quantize)
+    monkeypatch.setattr(utils, "device_support_pdl", lambda device: False)
+    monkeypatch.setattr(utils, "get_compute_capability", lambda device: (10, 0))
+    from flashinfer.cute_dsl import availability
+
+    monkeypatch.setattr(availability, "is_cute_dsl_available", lambda: True)
+    monkeypatch.setattr(availability, "is_cute_dsl_arch_supported", lambda *cc: True)
+
+    mx_api.mxfp8_quantize_batch_invariant(x, sf_swizzle_layout="128x4", valid=valid)
+    assert quantize.call_args.kwargs["valid"] is valid
+    with pytest.raises(TypeError):
+        mxfp8_quantize(x, batch_invariant=True, valid=valid)
+
+
 @pytest.mark.parametrize("major, expected", [(9, []), (10, ["cute-dsl"])])
 def test_benchmark_uses_public_checks_and_keeps_backend_order(
     monkeypatch, capsys, major, expected

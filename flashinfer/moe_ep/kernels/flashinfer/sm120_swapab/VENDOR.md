@@ -72,6 +72,12 @@ replace, what to audit) lives in `SKILL.md`.
   SM120 MMA operation. The inline assembly marks the warp-collective MMA as
   side-effecting. Keep this fix until it is included in the upstream drop.
 
+- `moe_nvfp4_swapab/cute_ref_ops.py` launches its reference-op helper kernels
+  on the caller's current CUDA stream, passed as a launch argument. A launch on
+  the default stream is not ordered with the caller's torch operations when the
+  caller uses another stream. Keep this fix until it is included in the
+  upstream drop.
+
 - Release preparation adjusts source comments and runner messages without
   changing kernel calculations or launch settings.
 
