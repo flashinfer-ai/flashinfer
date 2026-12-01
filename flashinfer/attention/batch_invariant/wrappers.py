@@ -435,6 +435,7 @@ class BatchInvariantAttention:
         *,
         causal: bool = True,
         masked: bool = False,
+        packed: bool = False,
     ) -> int:
         """The wrappers' ``workspace_size``: the float workspace bytes the split-KV plan of this batch needs (0 when every unit is
         fused; a smaller buffer makes ``plan()`` fall back to fused units, which cost parallelism, never bits). ``causal`` and
@@ -447,6 +448,13 @@ class BatchInvariantAttention:
         D = self._check_head_dim(head_dim)
         self._check_heads(num_qo_heads, num_kv_heads)
         page_size = self._check_page_size(page_size)
+        if packed and self.graph:
+            # the size of a plan that plan() refuses is refused as well
+            raise unsupported(
+                CLASS,
+                "packed_custom_mask on a use_cuda_graph=True wrapper",
+                "the unpacked custom_mask (its bits are packed on the device at every plan)",
+            )
         mask_mode, window_left = self._check_mask_mode(causal, window_left, masked)
         qo_host, kv_host = self._host_offsets(qo_indptr, kv_indptr, q_len_per_req)
         last_host = None
@@ -879,6 +887,20 @@ class BatchInvariantAttention:
                     raise ValueError(
                         "The length of paged_kv_indices exceeds the allocated buffer size."
                     )
+        # the page-table metadata is one-dimensional, as on the regular wrappers: refused here, before anything is planned
+        # or written (a use_cuda_graph=True plan copies these into its buffers after its tables are published)
+        for name, t in (
+            ("qo_indptr", qo_indptr),
+            ("kv_indptr", kv_indptr),
+            ("kv_indices", kv_indices),
+            ("kv_last_page_len", kv_last_page_len),
+        ):
+            if t is not None and t.dim() != 1:
+                raise unsupported(
+                    CLASS,
+                    f"{name} of shape {tuple(t.shape)}",
+                    "one-dimensional page-table metadata",
+                )
         kv_indptr_host = (
             (kv_indptr if kv_indptr_host is None else kv_indptr_host)
             .to("cpu", non_blocking=False)

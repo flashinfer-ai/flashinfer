@@ -3355,8 +3355,9 @@ class BatchPrefillWithPagedKVCacheWrapper:
             ``use_cuda_graph=True`` a wrapper built with ``custom_mask_buf`` / ``mask_indptr_buf`` takes a
             ``custom_mask`` at every :meth:`plan` (the buffer selects the masked class for the wrapper's lifetime; a
             plan without a mask, a mask without the buffer and ``packed_custom_mask`` raise): the mask's key bits are
-            packed on the device into ``custom_mask_buf`` (its size is the capacity, in the class's layout of
-            ``16 * ceil(kv_len / 128)`` bytes per query row; ``mask_indptr_buf`` is not written), nothing is read
+            packed on the device into ``custom_mask_buf`` (its size is the capacity, counted from its first
+            64-byte-aligned address, in the class's layout: ``16 * ceil(kv_len / 128)`` bytes per query row, each
+            request's rows rounded up to a multiple of 64 bytes; ``mask_indptr_buf`` is not written), nothing is read
             back, and a replay has the bits of an eager masked call (the tree-verify step of speculative decoding;
             ``flashinfer.batch_invariant.ATTENTION_CUDA_GRAPH_CUSTOM_MASK_WRAPPERS``). Inputs outside the classes (dtypes other than bf16, head dims other than 64 / 128 / 256, a window
             with ``causal=False`` and no mask, logits soft cap, RoPE, non-unit scales) raise
@@ -3838,6 +3839,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 window_left,
                 causal=causal,
                 masked=custom_mask is not None or packed_custom_mask is not None,
+                packed=packed_custom_mask is not None,
             ), 0
         if self._backend == "cute-dsl-prims":
             qo_indptr_host = qo_indptr.to("cpu")
