@@ -1994,6 +1994,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 window_left,
                 q_len_per_req,
                 causal=_batch_invariant_decode_causal(q_len_per_req, is_causal),
+                kv_data_type=kv_data_type,
             ), 0
         if is_causal is not None and is_causal != (q_len_per_req > 1):
             raise NotImplementedError(

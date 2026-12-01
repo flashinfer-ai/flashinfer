@@ -1192,15 +1192,17 @@ def workspace_bytes(
     *,
     causal: bool = True,
     null_requests: bool = False,
+    kv_fmt: str = "bf16",
 ) -> int:
     """The float workspace bytes ``plan_attention`` needs for this batch's split-KV partials (0 when the plan has no split
-    group); the planner runs on the host, nothing is allocated."""
+    group); the planner runs on the host, nothing is allocated. ``kv_fmt``: the cache format the batch will be planned for
+    (its default configuration decides the unit kinds)."""
     if ragged:
         page = 1
         kv_last_page_len = torch.ones(max(0, kv_indptr.numel() - 1), dtype=torch.int32)
     assert kv_last_page_len is not None
     check_supported(D, Hq, Hkv, page)
-    config = config or default_config(D=D)
+    config = config or default_config(D=D, kv_fmt=kv_fmt)
     device = torch.device(device or qo_indptr.device)
     sm = device_sm_count(device) if device.type == "cuda" else 204
     plan = build_plan(

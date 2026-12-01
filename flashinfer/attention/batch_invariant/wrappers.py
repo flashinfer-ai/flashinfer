@@ -424,9 +424,12 @@ class BatchInvariantAttention:
         q_len_per_req: int = 1,
         *,
         causal: bool = True,
+        kv_data_type=None,
     ) -> int:
         """The wrappers' ``workspace_size``: the float workspace bytes the split-KV plan of this batch needs (0 when every unit is
-        fused; a smaller buffer makes ``plan()`` fall back to fused units, which cost parallelism, never bits)."""
+        fused; a smaller buffer makes ``plan()`` fall back to fused units, which cost parallelism, never bits).
+        ``kv_data_type``: the KV cache dtype the batch will be planned with (``None``: bf16); the low-bit classes plan with
+        their own default configuration."""
         D = self._check_head_dim(head_dim)
         self._check_heads(num_qo_heads, num_kv_heads)
         page_size = self._check_page_size(page_size)
@@ -446,6 +449,8 @@ class BatchInvariantAttention:
         self._check_requests(
             qo_host, kv_host, last_host, page_size, causal, self.kind == "decode"
         )
+        # every low-bit format plans with the same configuration; a dtype the classes do not take is plan()'s to refuse
+        kv_fmt = KV_DTYPES.get(_dtype(kv_data_type, "kv_data_type", FAMILY), "bf16")
         return engine.workspace_bytes(
             qo_host,
             kv_host,
@@ -455,7 +460,7 @@ class BatchInvariantAttention:
             D,
             page_size,
             window_left,
-            engine.default_config(D=D),
+            engine.default_config(D=D, kv_fmt=kv_fmt),
             self.device,
             ragged=self.kind == "ragged",
             causal=causal,

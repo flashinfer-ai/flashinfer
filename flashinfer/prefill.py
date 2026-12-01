@@ -3846,6 +3846,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 page_size,
                 window_left,
                 causal=causal,
+                kv_data_type=kv_data_type,
             ), 0
         if self._backend == "cute-dsl-prims":
             qo_indptr_host = qo_indptr.to("cpu")
