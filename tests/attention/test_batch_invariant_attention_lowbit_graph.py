@@ -537,11 +537,45 @@ def test_lowbit_graph_failed_first_launch_does_not_freeze_the_scales(kind, monke
             gd.w.run(gd.q, cache(case), **gd.run_kw())
     assert gd.w._batch_invariant._frozen_scales is None
     gd.scales = dict(host, k_scale=host["k_scale"] * 2.0, v_scale=host["v_scale"] * 0.5)
-    gd.check([300, 40, 129])
+    # the first launch that succeeds freezes them, before any capture
+    gd.w.run(gd.q, cache(case), **gd.run_kw())
     assert gd.w._batch_invariant._frozen_scales is not None
     with pytest.raises(bi.BatchInvariantUnsupportedError, match="first run"):
         gd.w.run(gd.q, cache(case), **dict(gd.run_kw(), k_scale=host["k_scale"]))
+    gd.check([300, 40, 129])
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="first run"):
+        gd.w.run(gd.q, cache(case), **dict(gd.run_kw(), k_scale=host["k_scale"]))
     gd.check([3000, 1500, 700], "fast")
+
+
+@needs_device
+def test_lowbit_graph_empty_query_does_not_freeze_the_scales():
+    """A ``run()`` over an empty query issues no launch, so it freezes no scale: the first launch after a plan with rows
+    may use other scales, and those are the wrapper's."""
+    case = make_case("e4m3", 128, slots=4, seed=41)
+    host = dict(scale_kw(case))
+    gp = GraphPrefill(case, 700)
+    opts = dict(case.plan_kw(), causal=True)
+    gp.w.plan(*gp.tables([300, 200, 150, 50], [300, 1200, 150, 2600]), **opts)
+    gp.w.plan(*gp.tables([0, 0, 0, 0], [0, 40, 0, 0]), **opts)
+    empty = gp.w.run(gp.q[:0], cache(case), **host)
+    assert empty.shape[0] == 0 and gp.w._batch_invariant._frozen_scales is None
+    gp.scales = dict(host, k_scale=host["k_scale"] * 2.0, v_scale=host["v_scale"] * 0.5)
+    gp.check([300, 200, 150, 50], [300, 1200, 150, 2600])
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="first run"):
+        gp.w.run(gp.q, cache(case), out=gp.out, **host)
+
+
+@needs_device
+def test_lowbit_graph_plan_identity_of_a_per_tensor_class_is_sm_scale():
+    """A per-tensor class forms its softmax constant with ``k_scale`` at ``run()``, so a graph-mode replan with another
+    ``sm_scale`` is refused even when both have the same constant under a unit key scale (here: none, both are beyond
+    the binary32 range); the same ``sm_scale`` replans."""
+    gd = GraphDecode(make_case("e4m3", 128, seed=43))
+    gd.plan([300, 40, 129], sm_scale=2.0**130)
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="sm_scale"):
+        gd.plan([300, 40, 129], sm_scale=2.0**131)
+    gd.plan([3000, 1500, 700], sm_scale=2.0**130)
 
 
 @needs_device

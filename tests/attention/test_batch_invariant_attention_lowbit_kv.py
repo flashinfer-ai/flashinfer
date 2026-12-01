@@ -296,8 +296,25 @@ def test_spec_terms_of_the_fp8_classes():
                 return n[1]
             return None
 
-        assert rewrite_term(parse_term(term), plain) == parse_term(bf)
+        tree = parse_term(term)
+        assert rewrite_term(tree, plain) == parse_term(bf)
         assert term.count("(sym v_scale)") == 1
+        # every K and V leaf of the cache is widened: inserting the widenings into the bf16 term gives the fp8 term
+        # without its value scale
+
+        def widen(n, fmt=fmt):
+            return ("widen", fmt, n) if n[0] in ("b", "op:v_slice") else None
+
+        def unscaled(n):
+            return n[1] if n[0] == "mul" and n[2] == ("sym", "v_scale") else None
+
+        assert rewrite_term(parse_term(bf), widen) == rewrite_term(tree, unscaled)
+        # the value scale multiplies the normalised output, once, before the final add and the rounding to bf16
+        assert tree[:2] == ("cvt", "bf16") and tree[2][0] == "add"
+        scaled = tree[2][2]
+        assert scaled[0] == "mul" and scaled[2] == ("sym", "v_scale")
+        assert scaled[1][0] == "mul" and scaled[1][1][0] == "div"
+        assert parse_term(bf)[2][2] == rewrite_term(scaled[1], plain)
     # the key scale is not a term node: it is inside the one constant c (formed once on the host)
     assert spec.scale_log2(0.5, 2.0) == spec.scale_log2(1.0)
     assert spec.scale_log2(1.0 / 8, 3.0) == spec.to_f32(3.0 / 8 / math.log(2.0))
@@ -1744,6 +1761,14 @@ def test_plan_takes_an_sm_scale_whose_constant_needs_the_key_scale():
     ):
         with pytest.raises(bi.BatchInvariantUnsupportedError, match="sm_scale"):
             planned(tiny, **kw)
+    # forward(): the planned sm_scale itself is compared, also where the constant of a unit key scale cannot tell two apart
+    w = planned(2.0**130)
+    scales = dict(k_scale=base * 2.0**-130, v_scale=lp.v_scale)
+    assert torch.equal(
+        bits(w.forward(pr.q, cache, causal=True, sm_scale=2.0**130, **scales)), ref
+    )
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="sm_scale"):
+        w.forward(pr.q, cache, causal=True, sm_scale=2.0**131, **scales)
     for bad in (0.0, -base, float("inf"), float("nan")):
         with pytest.raises(bi.BatchInvariantUnsupportedError, match="sm_scale"):
             planned(bad)
