@@ -1820,3 +1820,78 @@ def test_auto_graph_in_qualified_eager_region_retains_native_replans(monkeypatch
     assert not wrapper._gqa_ctx_fp8q_sm90_auto
     assert getattr(wrapper, "_gqa_ctx_fp8q_sm90_capture_rows", None) is None
     assert _gqa_ctx_fp8q_sm90_stats()["runs_dispatched_capturing"] == 0
+
+
+def test_eager_auto_scale_miss_preserves_native_plan(monkeypatch):
+    _sm90_or_skip()
+    device = torch.device("cuda:0")
+    actual = torch.cuda.get_device_properties(device)
+
+    class AdmissionProperties:
+        name = "NVIDIA H200"
+        multi_processor_count = 132
+        total_memory = 141 * 1024**3
+
+        def __getattr__(self, name):
+            return getattr(actual, name)
+
+    # Exercise the H200 dispatch decision on SM90 CI hosts too.
+    if "H200" not in actual.name:
+        monkeypatch.setattr(
+            torch.cuda, "get_device_properties", lambda *args: AdmissionProperties()
+        )
+    batch = _make_batch([2048, 1], [2048, 196608], device, seed=9576)
+    auto = _plan_wrapper(batch, device, backend="auto")
+    native = _plan_wrapper(batch, device, backend="fa3")
+    assert auto._gqa_ctx_fp8q_sm90_auto and auto._backend == "fa3"
+    plan, module = auto._plan_info, auto._cached_module
+    state = auto._gqa_ctx_fp8q_sm90_state
+    _reset_gqa_ctx_fp8q_sm90_stats()
+    q, kv = batch["q"], (batch["k_cache"], batch["v_cache"])
+    out = torch.empty_like(q, dtype=torch.bfloat16)
+    references = {scale: _reference(batch, qk_descale=scale) for scale in (1.0, 0.5)}
+    tensor_scales = (
+        torch.full((H_QO,), 2.0, device=device),
+        torch.full((H_KV,), 0.25, device=device),
+        torch.full((H_KV,), 2.0, device=device),
+    )
+    unit_tensors = tuple(torch.ones_like(scale) for scale in tensor_scales)
+    cases = [
+        ((None, None, None), False, 1, 1.0, 1.0),
+        ((2.0, 0.5, 4.0), False, 0, 1.0, 4.0),
+        (tensor_scales, True, 0, 0.5, 2.0),
+        (unit_tensors, True, 0, 1.0, 1.0),
+        ((1.0, 1.0, 1.0), False, 1, 1.0, 1.0),
+    ]
+    for scales, positional, dispatch, qk, vs in cases:
+        saved = tuple(s.clone() if torch.is_tensor(s) else s for s in scales)
+        before = _gqa_ctx_fp8q_sm90_stats()["runs_dispatched"]
+        out.fill_(float("nan"))
+        # Native FP8 head scales are positional tensors; calibration scalars
+        # use keywords. Both routes must preserve the original native ABI.
+        args = scales if positional else ()
+        kwargs = (
+            {}
+            if positional
+            else dict(zip(("q_scale", "k_scale", "v_scale"), scales, strict=True))
+        )
+        result = auto.run(q, kv, *args, out=out, **kwargs)
+        expected = native.run(q, kv, *args, **kwargs)
+        ref = (references[qk].float() * vs).to(torch.bfloat16)
+        assert result.data_ptr() == out.data_ptr() and torch.isfinite(result).all()
+        assert _matched_ratio(result, expected) >= MATCHED
+        assert _matched_ratio(result, ref) >= MATCHED
+        stats = _gqa_ctx_fp8q_sm90_stats()
+        assert stats["runs_dispatched"] - before == dispatch
+        assert stats["runs_dequant_fallback"] == 0
+        assert auto._plan_info is plan and auto._cached_module is module
+        assert auto._gqa_ctx_fp8q_sm90_state is state
+        for value, original in zip(scales, saved, strict=True):
+            assert (
+                torch.equal(value, original)
+                if torch.is_tensor(value)
+                else value == original
+            )
+        if vs == 4.0:
+            # Ensure the comparison would catch silently dropping the scale.
+            assert _matched_ratio(result, references[1.0]) < MATCHED
