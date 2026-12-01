@@ -25302,7 +25302,7 @@ def _zx_tiles(ub, grid: int, roles, P: int, cls, sg_free=None, ready=None):
     """Each CTA's correction tile words (u << 21 | (nb - 1) << 20 | p << 12 | b: nb = 1 or 2 blocks of segment p from
     block b) of the class's schedule; ``ub`` the (p, u, blocks) of every unit's ZI segments in (p, u) order."""
     sched, tau, sigma, run = cls[8], cls[9] / 1000, cls[10] / 1000, max(1, cls[11])
-    per = [[] for _ in range(grid)]
+    per: list[list[int]] = [[] for _ in range(grid)]
     if sched == ZX_SCHED_RR:
         ctas = [c for c in range(grid) if roles[c] < 0] or list(range(grid))
         i = 0
