@@ -1596,8 +1596,8 @@ def test_swapped_decode_body_equals_the_padded_body(act):
     W = _weights(w1, w2, act=act)
     runner = layer.runners[0]
     pack = _logits_pack(xq, sx, logits)
-    got = bits(layer(pack, W))  # the launch binds the hidden size the dispatcher reads
-    c1, c2, fused = runner._default(T)
+    got = bits(layer(pack, W))
+    c1, c2, fused = runner._default(T, H)
     assert c1.swap_ab and c2.swap_ab and not fused, (
         c1.describe(),
         c2.describe(),
@@ -2527,6 +2527,77 @@ def test_block32_tactics_and_graph_replay_keep_the_bits():
     assert not torch.equal(bits(out128), ref)
 
 
+@needs_device
+def test_one_layer_serves_both_block_sizes_in_any_order_and_from_two_threads():
+    """The class of a call is its pack's own (the prepared weights' block size), never the runner's or the layer's state:
+    one layer serves a 128-wide and a 32-wide weight pack at one token count and routing mode. A tactic of the 128-wide
+    class with the fused requantization (a spelling the 32-wide class does not have) replays on the 32-wide pack with that
+    class's bits, driven on the runner and through the layer's winner tuned on the 128-wide pack; a 32-wide tactic
+    replays on the 128-wide pack; inputs packed for one block and forwarded after a pack of the other give their own
+    class's bits; and two threads serving the two packs through the one layer give each pack's bits on every call."""
+    import threading
+
+    from flashinfer.autotuner import autotune
+
+    T, k, H, I, E = 512, 4, 256, 128, 16
+    act = ReLU2()  # the ungated chain: the fused requantization is the 128-wide class's default at this token count
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=77, gated=False)
+    W128, W32 = _weights(w1, w2, act), _weights32(w1, w2, act)
+    p128, p32 = _logits_pack(*_xq(x), logits), _logits_pack(*_xq32(x), logits)
+    # each class on a layer of its own
+    ref128 = bits(_layer(k, E, I, act)(p128, W128))
+    ref32 = bits(_layer(k, E, I, act)(p32, W32))
+    assert not torch.equal(ref128, ref32)
+    layer = _layer(k, E, I, act, tune_max=1024)
+    runner = layer.runners[0]
+    assert runner._default(T, H, BLOCK)[2] and not runner._default(T, H, BLOCK32)[2]
+    t128 = runner.get_valid_tactics(runner.pack_inputs(p128, W128), None)
+    t32 = runner.get_valid_tactics(runner.pack_inputs(p32, W32), None)
+    fused = [t for t in t128 if t[14] == 1]
+    assert fused and all(t[14] == 0 for t in t32)
+    for t in (fused[0], fused[-1], t32[0], t32[-1]):
+        for pack, W, ref in ((p32, W32, ref32), (p128, W128, ref128)):
+            got = runner.forward(runner.pack_inputs(pack, W), tactic=t)
+            assert torch.equal(bits(got), ref), t
+    # the layer's winner, tuned on the 128-wide pack, serves the 32-wide pack of the same bucket and mode
+    layer.reset_winner()
+    with autotune(True):
+        assert torch.equal(bits(layer(p128, W128)), ref128)
+    for _ in range(2):
+        assert torch.equal(bits(layer(p32, W32)), ref32)
+        assert torch.equal(bits(layer(p128, W128)), ref128)
+    assert len(layer._winners) == 1
+    # inputs packed for one block, forwarded after a pack of the other
+    in32 = runner.pack_inputs(p32, W32)
+    in128 = runner.pack_inputs(p128, W128)
+    assert torch.equal(bits(runner.forward(in32)), ref32)
+    assert torch.equal(bits(runner.forward(in128)), ref128)
+    assert runner.get_cache_key_extras(in32)[-1] == "moe.e4m3bs32-v1"
+    assert runner.get_cache_key_extras(in128)[-1] == "moe.e4m3bs-v1"
+    # two threads, one pack each, through the one layer
+    failures = []
+
+    def serve(pack, W, ref):
+        try:
+            for i in range(40):
+                if not torch.equal(bits(layer(pack, W)), ref):
+                    failures.append(("bits", i))
+        except (
+            Exception
+        ) as e:  # a refusal or a launch error of the other thread's class
+            failures.append(repr(e))
+
+    threads = [
+        threading.Thread(target=serve, args=a)
+        for a in ((p128, W128, ref128), (p32, W32, ref32))
+    ]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert not failures, failures[:3]
+
+
 # ----------------------------------------------------------------------------- the contract's rules (device-free where possible)
 
 
@@ -2545,10 +2616,10 @@ def _runner(
 
 
 def test_runner_support_state_is_initialised_at_construction():
-    """The routing term's state (``_method``, ``_grouped_other``, ``_logits_refusal``) and the pair's own (``_block``,
-    ``_fused``) exist from construction, so no reader needs a default; a refusal deferred to the from-logits call is kept as
-    the message's arguments (no exception object) and raised afresh there; the layer's protocol still orders the support
-    check before the build."""
+    """The routing term's state (``_method``, ``_grouped_other``, ``_logits_refusal``) exists from construction, so no
+    reader needs a default, and the pair's runner keeps no per-call state (the block and the requantization spelling are a
+    call's own); a refusal deferred to the from-logits call is kept as the message's arguments (no exception object) and
+    raised afresh there; the layer's protocol still orders the support check before the build."""
     import inspect
 
     from flashinfer.fused_moe.batch_invariant.runner import BatchInvariantMoeRunnerBase
@@ -2557,10 +2628,8 @@ def test_runner_support_state_is_initialised_at_construction():
     assert type(r) is BatchInvariantDeepSeekFp8Runner
     assert r._method is None and r._grouped_other is False
     assert r._logits_refusal is None and r._scale is None and r._part is None
-    assert r._block == BLOCK and r._fused is False
-    assert {"_method", "_grouped_other", "_logits_refusal", "_block", "_fused"} <= set(
-        vars(r)
-    )
+    assert {"_method", "_grouped_other", "_logits_refusal"} <= set(vars(r))
+    assert not {"_block", "_fused"} & set(vars(r)) and r._fits == {}
     for cls in (
         BatchInvariantMoeRunnerBase,
         BatchInvariantFp8BlockRunner,
@@ -2673,12 +2742,22 @@ def test_pack_layout_and_tactic_fields_are_pinned():
     W2 = r._weights_from_tensors(a, ts)
     assert (W2.w1, W2.w1_sf, W2.w2, W2.w2_sf) == (W.w1, W.w1_sf, W.w2, W.w2_sf)
     assert (W2.gated, W2.act, W2.params, W2.block) == (a.gated, a.act, a.params, BLOCK)
-    assert r._block == BLOCK
     W32 = MoEWeightsE4M3BS(
         W.w1, torch.ones(1, 8, 4), W.w2, torch.ones(1, 4, 4), block=32
     )
     assert r._weights_from_tensors(a, r._weight_tensors(W32)).block == 32
-    assert r._block == 32
+    # the class of packed inputs is their weight scales' block: it joins the autotuner's key with the inputs, the runner's
+    # hash stays the configuration's
+    key = hash(r)
+    for weights, block, tag in (
+        (W, BLOCK, "moe.e4m3bs-v1"),
+        (W32, 32, "moe.e4m3bs32-v1"),
+    ):
+        inputs = [None] * RF._W1 + r._weight_tensors(weights) + [None]
+        assert r._block_of(inputs) == block
+        assert r._input_cache_key_extras(inputs) == (tag,)
+        assert r.get_cache_key_extras(inputs) == r._cache_key_extras() + (tag,)
+        assert hash(r) == key and not {"_block", "_fused"} & set(vars(r))
     dense, box = grouped_knobs_fp8bs()[0], swapped_knobs_fp8bs()[0]
     for c1, c2 in ((dense, dense), (box, dense), (box, box)):
         for fused in (False, True):
@@ -3086,12 +3165,13 @@ def _capture(layer, act, W):
     return g, out
 
 
-def _form_of(runner, T: int) -> str:
-    """The form the dispatcher picks at ``T`` tokens (the op's rule on the first picks): GEMM1's gather form of a narrow
-    swapped record, the box form of a wide one, the padded body with the standalone requantization or with the fused one."""
+def _form_of(runner, T: int, H: int) -> str:
+    """The form the dispatcher picks at ``T`` tokens of hidden size ``H`` (the op's rule on the first picks): GEMM1's gather
+    form of a narrow swapped record, the box form of a wide one, the padded body with the standalone requantization or with
+    the fused one."""
     from flashinfer.fused_moe.batch_invariant.api import GATHER_TOKEN_TILE_MAX
 
-    c1, _, fused = runner._default(T)
+    c1, _, fused = runner._default(T, H)
     if c1.swap_ab:
         return "gather" if not fused and c1.tile_n <= GATHER_TOKEN_TILE_MAX else "box"
     return "fused" if fused else "padded"
@@ -3681,9 +3761,9 @@ def test_layer_forward_captured_in_every_dispatcher_form():
             ("bf16 routed", _routed_pack(x, None, ids.cuda(), wts.cuda())),
         )
         ref = bits(layer(packs[0][1], W))
-        form = _form_of(layer.runners[0], T)
+        form = _form_of(layer.runners[0], T, H)
         if _family() == "sm_107":
-            assert form == name, (name, form, layer.runners[0]._default(T))
+            assert form == name, (name, form, layer.runners[0]._default(T, H))
         seen[name] = form
         for mode, pack in packs:
             assert torch.equal(bits(layer(pack, W)), ref), (name, mode)
@@ -3726,7 +3806,7 @@ def test_tuned_tactic_captured_in_a_graph_replays_while_another_pack_form_runs_e
     xq2, sx2 = _xq(x2)
     other = _logits_pack(xq2, sx2, logits2)
     if _family() == "sm_107":
-        assert _form_of(layer.runners[0], 4) != _form_of(layer.runners[0], 512)
+        assert _form_of(layer.runners[0], 4, H) != _form_of(layer.runners[0], 512, H)
     ref_other = bits(layer(other, W))
     with autotune(True):
         assert torch.equal(bits(layer(other, W)), ref_other)

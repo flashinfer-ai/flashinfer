@@ -390,6 +390,13 @@ class BatchInvariantMoeRunnerBase(MoERunner):
             raise unsupported(self.CLASS, "hidden_states_scale", self.SCALE_RULE)
         return [x.contiguous()]
 
+    def _act_tensors_of(
+        self, act: MoEActivationPack, weights: MoEWeightPack
+    ) -> Tuple[List[torch.Tensor], Any]:
+        """The pack's activation tensors for this weight pack, and the weights when the class read the view for them (else
+        ``None``: the pack reads it); a class whose activation layout follows the prepared weights overrides this."""
+        return self._act_tensors(act), None
+
     def _plan_form(self, T: int, H: int) -> dict:
         """The fused route + plan launch's form at this token count (``route_plan``'s ``align`` / ``dual`` / ``pad_align``):
         the dense plan by default."""
@@ -411,12 +418,13 @@ class BatchInvariantMoeRunnerBase(MoERunner):
         cfg = self.config
         cls = self.CLASS
         plan: List[torch.Tensor] = []
-        xs = self._act_tensors(act)
+        xs, w = self._act_tensors_of(act, weights)
         x = xs[0]
         T = x.shape[0]
         k, E = cfg.routing.top_k, cfg.routing.num_experts
         e_off, e_local = self._local_experts()
-        w = self._weights_from_view(weights.get_view(self.backend_key))
+        if w is None:
+            w = self._weights_from_view(weights.get_view(self.backend_key))
         if (
             x.shape[1] != w.hidden_size
             or w.num_experts != e_local
@@ -581,15 +589,6 @@ class BatchInvariantMoeRunnerBase(MoERunner):
         r1, r2 = self._ranked(int(inputs[_X].shape[0]))
         return [_tactic(c1, c2) for c1 in r1 for c2 in r2]
 
-    def _pick(self, T: int) -> Tuple[Any, Any]:
-        """The dispatcher's records of the two GEMMs at ``T`` tokens (a forward without a tactic)."""
-        r1, r2 = self._ranked(T)
-        return r1[0], r2[0]
-
-    def _configs_of_tactic(self, tactic: Any) -> Tuple[Any, Any]:
-        """The two records of an autotuner tactic (a class whose tactic carries more than the records overrides this)."""
-        return _configs_from_tactic(tuple(tactic))
-
     def _cache_key_extras(self) -> tuple:
         return MoERunner._cache_key_extras(self) + (self.TACTIC_TAG,)
 
@@ -649,9 +648,10 @@ class BatchInvariantMoeRunnerBase(MoERunner):
         )  # the plan's tensors, in the form the class packed them
         self._hidden = int(xs[0].shape[1])
         if tactic == -1 or tactic is None:
-            c1, c2 = self._pick(int(xs[0].shape[0]))
+            r1, r2 = self._ranked(int(xs[0].shape[0]))
+            c1, c2 = r1[0], r2[0]
         else:
-            c1, c2 = self._configs_of_tactic(tactic)
+            c1, c2 = _configs_from_tactic(tuple(tactic))
         w = self._weights_from_tensors(self._activation(), tensors)
         x = xs[0] if na == 1 else tuple(xs)
         return self._launch(x, ids, wts, w, out, c1, c2, plan, inputs)
