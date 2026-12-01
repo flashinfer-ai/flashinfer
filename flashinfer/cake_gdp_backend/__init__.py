@@ -38,6 +38,7 @@ from typing import Any, NamedTuple, Optional, Union
 import torch
 
 from . import _qk_l2norm
+from . import _zx_probe
 from . import cake_jit as _loader
 from .cake_jit import (
     ARCH_BY_CAPABILITY,
@@ -2209,6 +2210,8 @@ def _release_split_workspaces() -> None:
     _SPLIT_WS_IN_GRAPHS[:] = [x for x in _SPLIT_WS_IN_GRAPHS if id(x[0]) not in gone]
     for key in [k for k, (buf, _zero) in _SPLIT_WS_CAPTURED.items() if id(buf) in gone]:
         del _SPLIT_WS_CAPTURED[key]
+    for key in [k for k, bufs in _ZX_BUFS_CAPTURED.items() if id(bufs[0]) in gone]:
+        del _ZX_BUFS_CAPTURED[key]
 
 
 def _split_workspace(
@@ -2259,6 +2262,88 @@ def _split_workspace(
             entry = _SPLIT_WS_EAGER[(index, raw)] = fresh(entry)
     buf, zero = entry
     return buf[4 * (zero - flag_words) : 4 * (zero + echo_words)]
+
+
+# ZX ROUTE (see the registry): a routed call's route words (the C program's item table, the ZX program's tensormap slots
+# and the mode word after them) and the ZX program's tile workspace and workspace. As the split workspace: eager calls
+# take the resident buffers of their (device, stream), replaced by larger ones on demand; a CUDA graph capture takes the
+# warmed buffers of the capturing stream (else buffers of its own), shared by the capture's routed calls on that stream
+# (stream-ordered) and kept until the graph is released. No buffer needs zeros at the launch: the probe writes the
+# route words and, on a slow call, zeroes the workspace's flag words; every other word is scratch the launch writes
+# before it reads.
+_ZX_BUFS_EAGER: dict[
+    tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+] = {}
+_ZX_BUFS_CAPTURED: dict[
+    tuple[int, int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+] = {}
+
+
+def _zx_buffers(
+    device: torch.device,
+    route_words: int,
+    tws_bytes: int,
+    cws_bytes: int,
+    stream: torch.cuda.Stream,
+    capturing: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``(route words int32, tile workspace uint8, workspace uint8)`` of a routed launch (buffers of at least the
+    sizes asked).  ``stream`` is the current stream of ``device`` and ``capturing`` whether it captures."""
+
+    def fits(bufs):
+        return (
+            bufs is not None
+            and bufs[0].numel() >= route_words
+            and bufs[1].numel() >= tws_bytes
+            and bufs[2].numel() >= cws_bytes
+        )
+
+    def fresh(old):
+        sizes = (route_words, tws_bytes, cws_bytes)
+        if old is not None:
+            sizes = tuple(max(a, b.numel()) for a, b in zip(sizes, old, strict=True))
+        return (
+            torch.empty((sizes[0],), dtype=torch.int32, device=device),
+            torch.empty((sizes[1],), dtype=torch.uint8, device=device),
+            torch.empty((sizes[2],), dtype=torch.uint8, device=device),
+        )
+
+    index = device.index or 0
+    raw = stream.cuda_stream
+    if capturing:
+        capture, graph = _capture_info(raw)
+        key = (index, capture, raw)
+        bufs = _ZX_BUFS_CAPTURED.get(key)
+        if not fits(bufs):
+            _release_split_workspaces()
+            warm = _ZX_BUFS_EAGER.get((index, raw))
+            if fits(warm):
+                del _ZX_BUFS_EAGER[(index, raw)]
+                bufs = warm
+            else:
+                bufs = fresh(bufs)
+            _ZX_BUFS_CAPTURED[key] = bufs
+            word = _graph_release_word(graph)
+            for buf in bufs:
+                _SPLIT_WS_IN_GRAPHS.append((buf, word))
+        return bufs
+    bufs = _ZX_BUFS_EAGER.get((index, raw))
+    if not fits(bufs):
+        _release_split_workspaces()
+        bufs = _ZX_BUFS_EAGER[(index, raw)] = fresh(bufs)
+    return bufs
+
+
+def _zx_shared(a: Optional[torch.Tensor], b: Optional[torch.Tensor]) -> bool:
+    """Whether the storages of ``a`` and ``b`` (both given) overlap."""
+
+    if a is None or b is None:
+        return False
+    a0, b0 = a.data_ptr(), b.data_ptr()
+    return (
+        a0 < b0 + b.numel() * b.element_size()
+        and b0 < a0 + a.numel() * a.element_size()
+    )
 
 
 def _item_table(
@@ -2431,9 +2516,19 @@ def _run_blackwell_v6(
     # one look at the current stream for the item table and the split workspace
     stream = torch.cuda.current_stream(device)
     capturing = torch.cuda.is_current_stream_capturing()
-    items = _item_table(
-        None, device, key=launch.words, stream=stream, capturing=capturing
-    )
+    zx = launch.zx
+    if zx is not None and _zx_shared(initial_in, output_in):
+        zx = None  # an in-place state: the C program alone (ZX ROUTE)
+    if zx is not None:
+        # ZX ROUTE: one table, the C program's words then the ZX program's
+        joint = _item_table(
+            None, device, key=zx.joint, stream=stream, capturing=capturing
+        )
+        items = joint[: len(launch.words) // 4]
+    else:
+        items = _item_table(
+            None, device, key=launch.words, stream=stream, capturing=capturing
+        )
     if launch.split:
         # the N x H seed-done flags and two plan-echo words per row: the resident workspace of this stream
         split_ws = _split_workspace(
@@ -2511,6 +2606,78 @@ def _run_blackwell_v6(
             H,
             values,
         )
+        return
+    if zx is not None:
+        # ZX ROUTE: the probe, the C program on the probe's copy of its item table, then the ZX program (each
+        # program runs this call or, as the probe's mode of this call's gates says, runs no item / returns at once)
+        ctab = items
+        ncw = ctab.numel()
+        tmap_at = -(-ncw // 32) * 32
+        mode_at = tmap_at + zx.grid * (_loader.ZX_TMAP_SLOT_BYTES // 4)
+        route, tws, cws = _zx_buffers(
+            device, mode_at + 32, zx.tws_bytes, zx.cws_bytes, stream, capturing
+        )
+        raw = stream.cuda_stream
+        with torch.cuda.device(device):
+            _zx_probe.zx_probe(
+                gate,
+                cu_in,
+                ctab,
+                route,
+                cws,
+                q=zx.q,
+                num_seqs=N,
+                heads=H,
+                total=T,
+                window=(_loader.ZX_PROBE_CHUNKS * 64 + n - 1) // n,
+                windows=_loader.ZX_PROBE_WINDOWS,
+                bound=_loader.ZX_PROBE_BOUND,
+                mode_at=mode_at,
+                flag_at=zx.flag_at,
+                flag_bytes=zx.flag_bytes,
+                csr_at=4 * launch.num_items,
+                csr_words=launch.grid + 1,
+                arch=arch,
+                device_index=device_index,
+                stream=raw,
+            )
+            values["items"] = route  # the copy in its first ncw words
+            _loader.run_module(
+                name,
+                values,
+                batch=N,
+                heads=H,
+                device_index=device_index,
+                tiles=launch.grid,
+                sm_count=sm_count,
+                arch=arch,
+                stream=raw,
+            )
+            # the ZX program's arguments (the C program's launch has read the others already)
+            values["items"] = joint[zx.at :]
+            values["num_items"] = zx.num_items
+            values["tensormap_workspace"] = route.view(torch.uint8)[
+                4 * tmap_at : 4 * mode_at + 4
+            ]
+            if launch.split:
+                values["split_workspace"] = torch.empty(
+                    (_loader.V6_SPLIT_WS_PLACEHOLDER,), dtype=torch.uint8, device=device
+                )
+            values["flags"] = flags & ~launch.flags
+            values["zx_tile_workspace"] = tws  # at least the launch's bytes
+            values["zx_workspace"] = cws
+            values["zx_tile_capacity"] = zx.tcap
+            _loader.run_module(
+                zx.name,
+                values,
+                batch=N,
+                heads=H,
+                device_index=device_index,
+                tiles=zx.grid,
+                sm_count=sm_count,
+                arch=arch,
+                stream=raw,
+            )
         return
     with torch.cuda.device(device):
         _loader.run_module(
