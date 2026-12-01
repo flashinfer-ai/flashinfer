@@ -232,6 +232,8 @@ class Roles:
     mma_warp = 12
     load_warp = 13
     empty_warps = (14, 15)
+    gather_warp0 = 16  # the first gather warp of the gather body (GatherRoles); this layout has none
+    gather_warps = 0
     threads = 512
     regs_softmax = REGS_SOFTMAX_SWAPS
     regs_correction = REGS_CORRECTION_SWAPS
@@ -249,9 +251,8 @@ class GatherRoles(Roles):
     ``GATHER_WARPS`` gather warps from 16. No ``setmaxnreg``: every warp keeps the launch allocation (65536 / 768 threads), which
     holds the softmax and the correction of this body's units (8 rows at most) and leaves no pool for a role to wait on."""
 
-    gather_warp0 = 16
     gather_warps = GATHER_WARPS
-    threads = 32 * (16 + GATHER_WARPS)
+    threads = 32 * (Roles.gather_warp0 + GATHER_WARPS)
 
 
 class SwapsPlan:
