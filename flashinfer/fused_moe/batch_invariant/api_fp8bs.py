@@ -71,6 +71,16 @@ ROW_WARPS_PER_SM_SMALL = 16
 K_MAX = 16
 
 
+def check_block_size(block: int, name: str = CLASS) -> int:
+    """``deepseek_fp8_block_size`` as one of ``BLOCKS`` under the mode's error: an integer, never truncated (`check_block`)."""
+    try:
+        return check_block(block)
+    except ValueError:
+        raise unsupported(
+            name, f"deepseek_fp8_block_size {block!r}", f"one of {BLOCKS} (an integer)"
+        ) from None
+
+
 # ----------------------------------------------------------------------------- the quantizer
 def quant_warps_per_row(
     M: int, K: int, sms: Optional[int] = None, block: int = QBLOCK
@@ -96,10 +106,7 @@ def _check_quant_input(x: torch.Tensor, block: int) -> Tuple[int, int]:
         raise unsupported(
             "fp8bs.quant", f"input {tuple(x.shape)} of {x.dtype}", "a 2-D bf16 tensor"
         )
-    if block not in BLOCKS:
-        raise unsupported(
-            "fp8bs.quant", f"deepseek_fp8_block_size {block}", f"one of {BLOCKS}"
-        )
+    block = check_block_size(block, "fp8bs.quant")
     M, K = x.shape
     if K <= 0 or K % block:
         raise unsupported(
@@ -272,9 +279,7 @@ def check_shape_fp8bs(
     gated weight's up and gate halves each; the 16-byte e4m3 rows and the gate / up pairing are implied; the 32-wide class
     keeps the rule: its smem stage is four blocks), ``1 <= E <= MAX_E`` (the group tables), ``1 <= k <= min(E, 16)``.
     Everything else about a shape is placement; the classes have no split variant."""
-    if block not in BLOCKS:
-        raise unsupported(CLASS, f"deepseek_fp8_block_size {block}", f"one of {BLOCKS}")
-    name = CLASS_OF[block]
+    name = CLASS_OF[check_block_size(block)]
     if H <= 0 or I <= 0 or H % BLOCK_K or I % BLOCK_K:
         raise unsupported(
             name,
@@ -351,10 +356,7 @@ class MoEWeightsE4M3BS:
         pack per expert, the scales copied onto the pack's device and refused unless finite, positive and normal (the
         reciprocal and the promotion stay finite). ``block``: 128 (the DeepSeek recipe) or 32 (the re-blocked recipe of the
         ``kblock32`` class)."""
-        if block not in BLOCKS:
-            raise unsupported(
-                CLASS, f"deepseek_fp8_block_size {block}", f"one of {BLOCKS}"
-            )
+        block = check_block_size(block)
         name = CLASS_OF[block]
         act = act if act is not None else ("silu" if gated else "relu2")
         if act not in (S.ACTS if gated else S.UNGATED_ACTS):
@@ -952,6 +954,7 @@ __all__ = [
     "MoEWeightsE4M3BS",
     "check_aligned",
     "check_block_scales",
+    "check_block_size",
     "check_shape_fp8bs",
     "fp8_block_quantize",
     "fp8_block_quantize_plan",

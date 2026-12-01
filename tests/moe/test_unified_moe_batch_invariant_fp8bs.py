@@ -2668,6 +2668,9 @@ def test_fingerprint_refuses_the_shapes_the_layer_refuses():
         (dict(top_k=17), "top_k"),
         (dict(top_k=0), "top_k"),
         (dict(deepseek_fp8_block_size=64), "deepseek_fp8_block_size"),
+        (dict(deepseek_fp8_block_size=32.5), "deepseek_fp8_block_size"),
+        (dict(deepseek_fp8_block_size=128.0), "deepseek_fp8_block_size"),
+        (dict(deepseek_fp8_block_size=True), "deepseek_fp8_block_size"),
         (dict(method="Llama4", top_k=2), "Llama4 routing takes top_k = 1"),
     ):
         with pytest.raises(ValueError, match=match):
@@ -2699,6 +2702,47 @@ def test_fingerprint_refuses_the_shapes_the_layer_refuses():
         bi.fingerprint(op, method="Renormalize", n_group=8, topk_group=4, **base)
     one = dict(base, top_k=1)
     assert bi.fingerprint(op, method="Llama4", **one) != bi.fingerprint(op, **one)
+
+
+def test_block_size_is_an_integer_and_never_truncated():
+    """``deepseek_fp8_block_size`` names a class, so it is 128 or 32 as an integer: a fractional value (32.5 is not the
+    32-wide class), a float, a bool or a string is refused by ``prepare_weights``, ``prepare_activations``, the shape rule
+    and the quantizer with the mode's error naming the value, before any device is consulted, and by the fingerprint with
+    its ``ValueError``; the integers of other integral types are the classes."""
+    import numpy as np
+
+    from flashinfer.fused_moe.batch_invariant.api_fp8bs import (
+        check_block_size,
+        check_shape_fp8bs,
+        fp8_block_quantize,
+    )
+    from flashinfer.fused_moe.batch_invariant.spec_fp8bs import check_block
+
+    w1 = torch.zeros(2, 256, 128, dtype=torch.bfloat16)
+    w2 = torch.zeros(2, 128, 128, dtype=torch.bfloat16)
+    x = torch.zeros(2, 128, dtype=torch.bfloat16)
+    for bad in (32.5, 128.0, 32.0, True, "32", 64, None):
+        with pytest.raises(ValueError, match="deepseek_fp8_block_size"):
+            check_block(bad)
+        for call in (
+            lambda: check_block_size(bad),
+            lambda: check_shape_fp8bs(128, 128, 2, 1, bad),
+            lambda: fp8_block_quantize(x, block=bad),
+            lambda: BatchInvariantFp8BlockConfig.prepare_weights(
+                w1, w2, quant=QUANT, deepseek_fp8_block_size=bad
+            ),
+            lambda: BatchInvariantFp8BlockConfig.prepare_activations(
+                x, quant=QUANT, deepseek_fp8_block_size=bad
+            ),
+        ):
+            with pytest.raises(
+                bi.BatchInvariantUnsupportedError, match="deepseek_fp8_block_size"
+            ) as excinfo:
+                call()
+            assert repr(bad) in str(excinfo.value)
+    for good in (128, 32, np.int64(32), np.int32(128)):
+        assert check_block(good) == check_block_size(good) == int(good)
+        assert type(check_block(good)) is int
 
 
 def test_pack_layout_and_tactic_fields_are_pinned():

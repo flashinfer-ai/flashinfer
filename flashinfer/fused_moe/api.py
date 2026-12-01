@@ -4025,9 +4025,10 @@ class BatchInvariantFp8BlockConfig:
                     "deepseek_fp8_block_size is a dimension of the DeepSeekFp8 pair only"
                 )
         else:
-            from .batch_invariant.api_fp8bs import CLASS, CLASS_OF
+            from .batch_invariant.api_fp8bs import CLASS_OF, check_block_size
 
-            cls_name = CLASS_OF.get(int(deepseek_fp8_block_size), CLASS)
+            block = check_block_size(deepseek_fp8_block_size)
+            cls_name = CLASS_OF[block]
         if w1.dim() != 3 or w2.dim() != 3:
             raise TypeError(
                 f"the {cls_name} classes take expert weights w1 [E, N1, H], w2 [E, H, I]"
@@ -4064,7 +4065,7 @@ class BatchInvariantFp8BlockConfig:
             gated=chain.gated,
             act=chain.act,
             params=chain.params,
-            block=int(deepseek_fp8_block_size),
+            block=block,
             device=device,
         ).view()
 
@@ -4149,7 +4150,7 @@ class BatchInvariantFp8BlockConfig:
             return fp8_block_quantize(
                 hidden_states.to(torch.bfloat16).contiguous(),
                 "MN",
-                block=int(deepseek_fp8_block_size),
+                block=deepseek_fp8_block_size,
             )
         raise unsupported_pair(quant)
 

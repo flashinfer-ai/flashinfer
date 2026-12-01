@@ -37,6 +37,7 @@ Every S-expression this module builds is the reference model's (the Lean cases c
 from __future__ import annotations
 
 import hashlib
+import numbers
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from ...batch_invariant.canon import Digit, Placement, Reduction
@@ -81,11 +82,19 @@ def leaf_value(fp: Any, x: Any) -> Any:
 
 
 def check_block(block: int) -> int:
-    if block not in BLOCKS:
+    """``deepseek_fp8_block_size`` as one of ``BLOCKS``: an integer, never a truncated or converted value (a fractional
+    size has no class)."""
+    if type(block) is int and block in BLOCKS:
+        return block
+    if (
+        isinstance(block, bool)
+        or not isinstance(block, numbers.Integral)
+        or block not in BLOCKS
+    ):
         raise ValueError(
-            f"fp8bs.quant: deepseek_fp8_block_size must be one of {BLOCKS}, got {block}"
+            f"fp8bs.quant: deepseek_fp8_block_size must be one of {BLOCKS} (an integer), got {block!r}"
         )
-    return block
+    return int(block)
 
 
 def elem_digit(block: int = BLOCK) -> Digit:

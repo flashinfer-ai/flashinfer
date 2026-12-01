@@ -502,7 +502,7 @@ def _moe_fp8bs_fingerprint(
         n_group,
         topk_group,
     )
-    block = check_block(int(deepseek_fp8_block_size))
+    block = check_block(deepseek_fp8_block_size)
     check_shape_fp8bs(H, I, num_experts, top_k, block)
     return spec_fingerprint_fp8bs(
         H, I, top_k, num_experts, rm, name, params, gated, block=block
