@@ -9,6 +9,8 @@ page count) load a clamped valid page whose rows the MMA warp zeroes / the softm
 
 from __future__ import annotations
 
+import copy
+
 import cutlass
 import cutlass.cute as cute
 from cutlass import Int32
@@ -194,11 +196,33 @@ def load_loop(
     gK = cute.zipped_divide(
         tK, (HALF, st.box_rows, 1, 1)
     )  # ((64, rows, 1, 1), (halves, P/rows, Hkv, pages))
-    gV = cute.zipped_divide(tV, (HALF, st.box_rows, 1, 1))
     sKVg = cute.group_modes(sKV_view, 0, 4)  # ((64, rows, 1, 1), boxes, halves, slots)
     tKsK, tKgK = cpasync.tma_partition(atom_k, 0, cute.make_layout(1), sKVg, gK)
-    tVsV, tVgV = cpasync.tma_partition(atom_v, 0, cute.make_layout(1), sKVg, gV)
     N = tile_hi - tile_lo
+    if cutlass.const_expr(st.gather):
+        # the gather body: the K slots alone, in order, and of each the first k_box_keys keys (the split placement over a plan
+        # whose slot ends there); the gather warps copy the other keys and V (gather.gather_loop)
+        sk = copy.copy(st)
+        sk.slot_keys = st.k_box_keys
+        sk.boxes_per_slot = st.k_box_keys // st.box_rows
+        for n in range(N):
+            kv_prod = issue_tile(
+                sk,
+                tile_lo + n,
+                kv_prod,
+                atom_k,
+                tKgK,
+                tKsK,
+                mKvIndices,
+                kv_ptr0,
+                n_pages,
+                kv_head,
+                part,
+                0,
+            )
+        return q_prod, kv_prod
+    gV = cute.zipped_divide(tV, (HALF, st.box_rows, 1, 1))
+    tVsV, tVgV = cpasync.tma_partition(atom_v, 0, cute.make_layout(1), sKVg, gV)
     kv_prod = issue_tile(
         st,
         tile_lo,

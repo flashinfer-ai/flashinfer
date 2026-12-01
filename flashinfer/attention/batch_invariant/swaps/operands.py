@@ -109,6 +109,7 @@ def shared_storage_struct(
     q_stage_elems: int,
     p_stage_elems: int,
     kv_slot_elems: int,
+    gather: bool = False,
 ):
     """The kernel's ``SharedStorage`` for a ring of ``n_slots`` (the barriers, the stats and exchange payload, then the 1 KB-aligned Q, P
     and K/V tiles); built here so the ring budget below can measure the exact footprint instead of estimating the payload."""
@@ -138,6 +139,17 @@ def shared_storage_struct(
         s_hm=mr[f32, N_SOFTMAX_WGS * 32],
         s_ab=mr[f32, 2 * 128],
         s_inv=mr[f32, 128],
+        # the gather body: the barriers of the gathered slots (the V ring, the gather warps' share of the K slots) and the
+        # staged page offsets of IDX_TILES tiles per pool
+        **(
+            dict(
+                v_mbar=mr[i64, 2 * n_slots],
+                kg_mbar=mr[i64, 2 * n_slots],
+                s_off=mr[i64, 2 * IDX_TILES * TILE_KEYS],
+            )
+            if gather
+            else {}
+        ),
         sQ=cute.struct.Align[mr[IN_DTYPE, q_stages * q_stage_elems], 1024],
         sP=cute.struct.Align[mr[IN_DTYPE, p_stages * p_stage_elems], 1024],
         sKV=cute.struct.Align[mr[IN_DTYPE, n_slots * kv_slot_elems], 1024],
@@ -175,10 +187,11 @@ def _arch_smem_cap(device) -> int:
         return {"sm_107": 334848}.get(key, SMEM_CAP)
 
 
-def ring_slots(D: int, n_pad: int, cap: int | None = None) -> int:
+def ring_slots(D: int, n_pad: int, cap: int | None = None, gather: bool = False) -> int:
     """Physical ring slots: everything left under ``SMEM_CAP`` after the Q and P stages and the payload, then trimmed a tile at a time until
     the exact ``SharedStorage`` fits the compile target's capacity ``cap`` (``arch_smem_cap()``). The ring depth is a placement: it buffers
-    the same tiles in the same order, so a shallower ring on a smaller part gives the same bits."""
+    the same tiles in the same order, so a shallower ring on a smaller part gives the same bits. ``gather``: the storage of the
+    gather body (its barriers and staged page offsets beside the tiles)."""
     cap = SMEM_CAP if cap is None else cap
     free = (
         max(SMEM_CAP, cap)
@@ -200,6 +213,7 @@ def ring_slots(D: int, n_pad: int, cap: int | None = None) -> int:
             n_pad * D,
             n_pad * TILE_KEYS,
             TILE_KEYS * slot_dims(D),
+            gather,
         ).size_in_bytes()
         > cap
     ):
@@ -228,6 +242,16 @@ class Roles:
         4 * regs_launch
         >= 2 * REGS_SOFTMAX_SWAPS + REGS_CORRECTION_SWAPS + REGS_OTHER_SWAPS
     )
+
+
+class GatherRoles(Roles):
+    """Warp layout of the gather body: the Swaps roles (the load warp 13 and the warps 14-15 issue the K boxes) and
+    ``GATHER_WARPS`` gather warps from 16. No ``setmaxnreg``: every warp keeps the launch allocation (65536 / 768 threads), which
+    holds the softmax and the correction of this body's units (8 rows at most) and leaves no pool for a role to wait on."""
+
+    gather_warp0 = 16
+    gather_warps = GATHER_WARPS
+    threads = 32 * (16 + GATHER_WARPS)
 
 
 class SwapsPlan:
@@ -270,7 +294,7 @@ class SwapsPlan:
         self.ring_run: object = (
             None  # set by the kernel: the ring as run boxes address it
         )
-        self.roles = Roles
+        self.roles = GatherRoles if gather else Roles
         self.n_wg = 1  # one softmax warpgroup (fold_group's prefetch depth reads it)
         self.T = TILE_KEYS
         self.tpc = tiles_per_chunk(D)
@@ -279,7 +303,31 @@ class SwapsPlan:
         self.halves = self.slot_dims // HALF  # 64-wide d halves per slot: 1, 2, 2
         self.halves_tile = D // HALF
         self.slot_keys = self.T
-        self.n_slots = ring_slots(D, n_pad, cap or arch_smem_cap())
+        self.n_slots = ring_slots(D, n_pad, cap or arch_smem_cap(), gather)
+        # the gather body: the ring is two, the K slots (boxes for the first k_box_keys keys, gather threads for the rest) and
+        # behind them the V slots (gather threads)
+        self.k_slots, self.v_slot0, self.k_box_keys = self.n_slots, 0, TILE_KEYS
+        if gather:
+            assert not ragged and page < TILE_KEYS and n_pad == N_PADS[0], (page, n_pad)
+            self.k_slots = (
+                self.n_slots // self.slots_per_tile // 2
+            ) * self.slots_per_tile
+            self.v_slot0 = self.k_slots
+            self.k_box_keys = GATHER_K_BOX_KEYS
+            # every gather thread a granule column of the keys key_stride apart; the first pages_per_tile threads stage a
+            # page offset of each tile
+            self.gather_threads = 32 * GatherRoles.gather_warps
+            self.pages_per_tile = TILE_KEYS // page
+            self.key_stride = self.gather_threads // (GRAN * self.halves)
+            assert (
+                self.gather_threads >= self.pages_per_tile
+                and self.key_stride % 8 == 0
+                and self.key_stride % page == 0
+                and TILE_KEYS % self.key_stride == 0
+                and self.k_box_keys % self.key_stride == 0
+                and self.k_box_keys % 32 == 0
+            ), (D, page, self.key_stride)
+        self.v_slots = self.n_slots - self.k_slots
         self.kv_slots = self.n_slots // self.slots_per_tile  # tiles in flight
         self.box_rows = min(page, self.T)  # keys per TMA box
         self.boxes_per_slot = self.T // self.box_rows
@@ -451,3 +499,9 @@ class SwapsTma:
             self.atom_v_run, self.tensor_v_run = cpasync.make_tiled_tma_atom(
                 op, mV, st.run_slab_layout, st.run_box
             )
+        if st.gather:
+            # V has no box under the gather body: in the V places, the gather threads' copy atom and the pool itself
+            from .gather import gather_atom
+
+            self.atom_v = self.atom_v_run = gather_atom()
+            self.tensor_v = self.tensor_v_run = mV

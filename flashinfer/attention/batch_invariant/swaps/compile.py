@@ -63,8 +63,8 @@ def get_compiled_swaps(
     fixed: bool = False,
     gather: bool = False,
 ):
-    """``gather``: the gather body (two CTAs per SM, K / V by per-thread 16-byte copies through the page table), part of its
-    name. ``fixed``: the kernel of a fixed launch (``engine.FixedLaunch``: the unit count and the walking CTAs read from the counts
+    """``gather``: the gather body (gather warps copy V and part of K through the page table beside the K boxes), part of
+    its name. ``fixed``: the kernel of a fixed launch (``engine.FixedLaunch``: the unit count and the walking CTAs read from the counts
     table), part of its name. ``sinks``: the kernel of the class's sink member, part of its name. ``cap``: the shared-memory capacity the ring is sized for (the execution device's; the current device's when 0): part of
     the kernel's identity in this process's cache and on disk; ``pdl``: launched as a programmatic dependent (its load warp waits
     for the preceding grid before the first TMA). ``causal``: the mask mode, a compile-time constant (``_nc`` names the non-causal
