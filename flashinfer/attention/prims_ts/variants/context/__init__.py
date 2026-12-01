@@ -53,6 +53,7 @@ from ..vc_attention import (
     validate_vc_params,
     vc_scale_shapes,
 )
+from flashinfer.utils import resolve_enable_pdl
 
 from flashinfer.api_logging import flashinfer_experimental_api
 from ...common.attention_args import (
@@ -222,6 +223,7 @@ class BatchPrefillTSWrapper:
         use_attention_sinks: bool = False,
         sage: Optional[SageAttentionConfig] = None,
         has_q_offset: bool = True,
+        enable_pdl: Optional[bool] = None,
     ) -> None:
         """Select/cache one execution policy, obtain compiled kernels, and bind resources.
 
@@ -253,6 +255,11 @@ class BatchPrefillTSWrapper:
         q_dtype=k_dtype=torch.float8_e8m0fnu selects MXFP8 Q/K: float8_e4m3fn data
         with one E8M0 scale per 32 channels, E4M3 V by default, fixed dense or causal
         plans only; every run then supplies q_scales and k_scales.
+
+        ``enable_pdl`` launches a Sage plan's scale prepare and the attention
+        kernel with programmatic dependent launch (PDL); each kernel waits
+        in-kernel for the preceding grid before it reads its inputs. ``None``
+        (default) enables it on devices that support PDL.
         """
 
         lse_mode = validate_lse_mode(lse_mode)
@@ -302,6 +309,7 @@ class BatchPrefillTSWrapper:
             sage=sage,
             has_q_offset=has_q_offset,
         )
+        enable_pdl = resolve_enable_pdl(enable_pdl, geometry.device)
         if sage is not None and sage.v_mean and use_attention_sinks:
             raise NotImplementedError(
                 "Sage V-mean restoration does not support attention sinks"
@@ -358,7 +366,9 @@ class BatchPrefillTSWrapper:
                 qk_quant=geometry.qk_dtype in (torch.float8_e4m3fn, torch.int8),
             )
         sage_state = (
-            build_context_sage_state(geometry) if geometry.sage is not None else None
+            build_context_sage_state(geometry, enable_pdl=enable_pdl)
+            if geometry.sage is not None
+            else None
         )
         compiled, policy = get_compiled_context(
             context_compile_spec(
@@ -366,6 +376,7 @@ class BatchPrefillTSWrapper:
                 lse_mode=lse_mode,
                 use_attention_sinks=use_attention_sinks,
                 scale_types=scale_types(softmax_scale, output_scale),
+                enable_pdl=enable_pdl,
             )
         )
         self.plan_state = ContextPlanState(
@@ -719,6 +730,7 @@ class BatchPrefillPagedTSWrapper:
         uniform_packed_lengths: bool = False,
         has_q_offset: bool = True,
         paged_v_tail_is_zero: bool = False,
+        enable_pdl: Optional[bool] = None,
     ) -> None:
         """Select/cache one execution policy, obtain compiled kernels, and bind resources.
 
@@ -734,7 +746,13 @@ class BatchPrefillPagedTSWrapper:
         Tensor values must remain finite and positive; metadata validation never
         reads them back. Types specialize the kernel, while values and addresses
         do not. Softmax scales use natural-exponential units for either type.
-        Equivalent plans reuse policy and compiled-kernel caches."""
+        Equivalent plans reuse policy and compiled-kernel caches.
+
+        ``enable_pdl`` launches the attention kernel with programmatic
+        dependent launch (PDL); it waits in-kernel for the preceding grid
+        before it reads its inputs. ``None`` (default) enables it on devices
+        that support PDL.
+        """
 
         lse_mode = validate_lse_mode(lse_mode)
         if not isinstance(use_attention_sinks, bool):
@@ -770,6 +788,7 @@ class BatchPrefillPagedTSWrapper:
             has_q_offset=has_q_offset,
             paged_v_tail_is_zero=paged_v_tail_is_zero,
         )
+        enable_pdl = resolve_enable_pdl(enable_pdl, geometry.device)
         if softmax_scale is None:
             softmax_scale = geometry.head_dim**-0.5
         softmax_scale = normalize_scale(softmax_scale, "softmax_scale", geometry.device)
@@ -781,6 +800,7 @@ class BatchPrefillPagedTSWrapper:
                 lse_mode=lse_mode,
                 use_attention_sinks=use_attention_sinks,
                 scale_types=scale_types(softmax_scale, output_scale),
+                enable_pdl=enable_pdl,
             )
         )
         policy = tuple(
@@ -963,6 +983,7 @@ def batch_prefill(
     return_lse: bool = False,
     attention_sinks: Optional[torch.Tensor] = None,
     lse_mode: Literal["base2"] = "base2",
+    enable_pdl: Optional[bool] = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Run one-shot fixed or packed-ragged task-scheduled context attention.
 
@@ -1008,6 +1029,10 @@ def batch_prefill(
         otherwise the query dtype.
     out : torch.Tensor, optional
         Caller-owned output tensor.
+    enable_pdl : bool, optional
+        Launch with programmatic dependent launch (PDL). ``None`` (default)
+        enables it on devices that support PDL; see
+        :meth:`BatchPrefillTSWrapper.plan`.
 
     Returns
     -------
@@ -1096,6 +1121,7 @@ def batch_prefill(
         if return_lse or lse is not None
         else "none",
         has_q_offset=geometry.has_q_offset,
+        enable_pdl=enable_pdl,
     )
     return wrapper.run(
         q,
@@ -1136,6 +1162,7 @@ def batch_prefill_with_paged_kv_cache(
     return_lse: bool = False,
     attention_sinks: Optional[torch.Tensor] = None,
     lse_mode: Literal["base2"] = "base2",
+    enable_pdl: Optional[bool] = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Run one-shot packed-Q context attention over HND or NHD page pools.
 
@@ -1187,6 +1214,10 @@ def batch_prefill_with_paged_kv_cache(
         otherwise the query dtype.
     out : torch.Tensor, optional
         Caller-owned output tensor.
+    enable_pdl : bool, optional
+        Launch with programmatic dependent launch (PDL). ``None`` (default)
+        enables it on devices that support PDL; see
+        :meth:`BatchPrefillPagedTSWrapper.plan`.
 
     Returns
     -------
@@ -1266,6 +1297,7 @@ def batch_prefill_with_paged_kv_cache(
         uniform_packed_lengths=False,
         has_q_offset=geometry.has_q_offset,
         paged_v_tail_is_zero=geometry.paged_v_tail_is_zero,
+        enable_pdl=enable_pdl,
     )
     return wrapper.run(
         q,
