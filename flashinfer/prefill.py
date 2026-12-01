@@ -4192,6 +4192,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
             max_kv_len = max_sequence_kv
 
         planned_backend = "fa2" if use_token_head_sf else self._backend
+        trtllm_gen_serves = False
         # Per-token/head scales pin FA2; resolve auto without modifying plan state.
         if auto_backend is not None:
             planned_backend = auto_backend
@@ -4398,6 +4399,20 @@ class BatchPrefillWithPagedKVCacheWrapper:
         self._max_q_len = max_q_len
         self._max_kv_len = max_kv_len
         self._backend = planned_backend
+        # plan() cannot see run-time sinks: a cuDNN pick that trtllm-gen also
+        # serves sends runs with sinks to trtllm-gen (see run()).
+        self._cudnn_sinks_on_trtllm_gen = (
+            planned_backend == "cudnn" and trtllm_gen_serves
+        )
+        if self._cudnn_sinks_on_trtllm_gen:
+            self._trtllm_gen_multi_ctas_kv_counter_buffer = (
+                _get_trtllm_gen_multi_ctas_kv_counter_buffer(
+                    batch_size,
+                    num_qo_heads,
+                    get_device_sm_count(self.device),
+                    self.device,
+                )
+            )
 
         self._cudnn_paged_bounds = None
         if (
@@ -5614,6 +5629,40 @@ class BatchPrefillWithPagedKVCacheWrapper:
             # the guard, so no post-scaling applies
             return out
 
+        if (
+            self._backend == "cudnn"
+            and sinks is not None
+            and getattr(self, "_cudnn_sinks_on_trtllm_gen", False)
+            and not return_lse
+            and q_scale is None
+            and k_scale is None
+            and v_scale is None
+            and kv_cache_sf is None
+            and skip_softmax_threshold_scale_factor is None
+        ):
+            # cuDNN's sink path loses to trtllm-gen on the short chunks auto gives
+            # cuDNN (gpt-oss D64 over 16K-32K caches: 1.4-2.6x).
+            return trtllm_batch_context_with_kv_cache(
+                q,
+                (k_cache, v_cache),
+                self._float_workspace_buffer,
+                self._block_tables,
+                self._kv_lens_buffer[: self._batch_size],
+                self._max_q_len,
+                self._max_kv_len,
+                sm_scale,
+                1.0,
+                self._batch_size,
+                self._qo_indptr_buf,
+                self._paged_kv_indptr_buf,
+                window_left=window_left,
+                out=out,
+                kv_layout="HND",
+                enable_pdl=enable_pdl,
+                sinks=sinks,
+                causal=self._causal,
+                multi_ctas_kv_counter_buffer=self._trtllm_gen_multi_ctas_kv_counter_buffer,
+            )
         if self._backend == "cudnn":
             # The cuDNN graph declares dense output and Stats strides.
             if (

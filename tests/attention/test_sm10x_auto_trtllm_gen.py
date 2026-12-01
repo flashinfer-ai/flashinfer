@@ -307,31 +307,20 @@ def test_prefill_auto_routes_against_trtllm_gen(
         torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
 
 
-def test_prefill_auto_cudnn_takes_sinks():
+def test_prefill_sinks_on_cudnn_and_on_an_auto_cudnn_plan():
+    """Explicit cuDNN takes sinks; an auto plan that picked cuDNN where trtllm-gen also
+    serves runs its sink calls on trtllm-gen, bit for bit."""
     hq, hk, d = 64, 8, 64
     q_lens, kv_lens = [128] * 2, [16384] * 2
     kv, indptr, indices, last, table = _pool(kv_lens, hk, d, torch.bfloat16)
     q = torch.randn(sum(q_lens), hq, d, device="cuda", dtype=torch.bfloat16) * 0.5
     qo = torch.tensor([0, *torch.tensor(q_lens).cumsum(0).tolist()], dtype=torch.int32)
     sinks = torch.randn(hq, device="cuda")
-    w, out = _prefill(
-        "auto", q, kv, qo, indptr, indices, last, table, kv_lens, hq, hk, d, sinks=sinks
-    )
+    args = (q, kv, qo, indptr, indices, last, table, kv_lens, hq, hk, d)
+    _, ref = _prefill("trtllm-gen", *args, sinks=sinks)
+    _, cudnn_out = _prefill("cudnn", *args, sinks=sinks)
+    torch.testing.assert_close(cudnn_out, ref, rtol=2e-2, atol=2e-2)
+    w, out = _prefill("auto", *args, sinks=sinks)
     if w._backend != "cudnn":
         pytest.skip("this cuDNN install does not serve the paged auto rule")
-    _, ref = _prefill(
-        "trtllm-gen",
-        q,
-        kv,
-        qo,
-        indptr,
-        indices,
-        last,
-        table,
-        kv_lens,
-        hq,
-        hk,
-        d,
-        sinks=sinks,
-    )
-    torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
+    assert torch.equal(out, ref)
