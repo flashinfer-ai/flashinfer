@@ -40,7 +40,9 @@ NW = NT // 32
 CAP = 4096  # shared-memory candidate capacity
 SCHUNK = 32  # elements per sample chunk
 NCHUNK = 64  # sample chunks per row (NCHUNK * SCHUNK = 4 * NT samples)
-OVERSAMPLE = 2  # target candidates ~= OVERSAMPLE * TOPK (underflow, ~4 sigma, falls back)
+OVERSAMPLE = (
+    2  # target candidates ~= OVERSAMPLE * TOPK (underflow, ~4 sigma, falls back)
+)
 # (shift, bins) of the three radix levels over the 31 value bits
 L1_SHIFT, L1_BINS = 20, 2048
 L2_SHIFT, L2_BINS = 9, 2048
@@ -116,7 +118,14 @@ def _emit(ctr, mOut: cute.Tensor, r, idx):
 
 @cute.jit
 def _hist_add(hist, b):
-    cute.arch.red(hist.iterator + b, cutlass.Int32(1), op="add", dtype="s32", sem="relaxed", scope="cta")
+    cute.arch.red(
+        hist.iterator + b,
+        cutlass.Int32(1),
+        op="add",
+        dtype="s32",
+        sem="relaxed",
+        scope="cta",
+    )
 
 
 @cute.jit
@@ -229,7 +238,9 @@ def _select_tail(
 
 
 @cute.kernel
-def _topk_kernel(mSi: cute.Tensor, mOff: cute.Tensor, mLen: cute.Tensor, mOut: cute.Tensor):
+def _topk_kernel(
+    mSi: cute.Tensor, mOff: cute.Tensor, mLen: cute.Tensor, mOut: cute.Tensor
+):
     tid, _, _ = cute.arch.thread_idx()
     r, _, _ = cute.arch.block_idx()
     off = mOff[r]
@@ -344,8 +355,24 @@ def _topk_kernel(mSi: cute.Tensor, mOff: cute.Tensor, mLen: cute.Tensor, mOut: c
 
         if m >= TOPK and m <= CAP:
             # ---------------- 3. exact top-512 of the candidates ----------------
-            _select_tail(False, True, mSi, r, off, n, cb, ci, m, cutlass.Int32(0),
-                         cutlass.Int32(TOPK), hist, wsum, ctr, mOut, tid)
+            _select_tail(
+                False,
+                True,
+                mSi,
+                r,
+                off,
+                n,
+                cb,
+                ci,
+                m,
+                cutlass.Int32(0),
+                cutlass.Int32(TOPK),
+                hist,
+                wsum,
+                ctr,
+                mOut,
+                tid,
+            )
         else:
             # ---------------- fallback: two-pass ----------------
             _clear(hist, L1_BINS, tid)
@@ -382,15 +409,53 @@ def _topk_kernel(mSi: cute.Tensor, mOff: cute.Tensor, mLen: cute.Tensor, mOut: c
             cute.arch.sync_threads()
             ncand = ctr[1]
             if ncand <= CAP:
-                _select_tail(False, False, mSi, r, off, n, cb, ci, ncand, t1, need,
-                             hist, wsum, ctr, mOut, tid)
+                _select_tail(
+                    False,
+                    False,
+                    mSi,
+                    r,
+                    off,
+                    n,
+                    cb,
+                    ci,
+                    ncand,
+                    t1,
+                    need,
+                    hist,
+                    wsum,
+                    ctr,
+                    mOut,
+                    tid,
+                )
             else:
-                _select_tail(True, False, mSi, r, off, n, cb, ci, ncand, t1, need,
-                             hist, wsum, ctr, mOut, tid)
+                _select_tail(
+                    True,
+                    False,
+                    mSi,
+                    r,
+                    off,
+                    n,
+                    cb,
+                    ci,
+                    ncand,
+                    t1,
+                    need,
+                    hist,
+                    wsum,
+                    ctr,
+                    mOut,
+                    tid,
+                )
 
 
 @cute.jit
-def _topk_host(mSi: cute.Tensor, mOff: cute.Tensor, mLen: cute.Tensor, mOut: cute.Tensor, stream: cuda.CUstream):
+def _topk_host(
+    mSi: cute.Tensor,
+    mOff: cute.Tensor,
+    mLen: cute.Tensor,
+    mOut: cute.Tensor,
+    stream: cuda.CUstream,
+):
     _topk_kernel(mSi, mOff, mLen, mOut).launch(
         grid=[mOut.shape[0], 1, 1], block=[NT, 1, 1], stream=stream
     )
@@ -409,7 +474,12 @@ def _stream():
     return s
 
 
-def run(scores: torch.Tensor, offsets: torch.Tensor, lengths: torch.Tensor, out: torch.Tensor) -> None:
+def run(
+    scores: torch.Tensor,
+    offsets: torch.Tensor,
+    lengths: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
     """``scores [rows, ld]`` fp32 (unit column stride, 16-byte aligned rows),
     ``offsets``/``lengths [rows]`` int32, ``out [rows, 512]`` int32."""
     if scores.stride(0) % 4 or scores.data_ptr() % 16:
@@ -418,15 +488,25 @@ def run(scores: torch.Tensor, offsets: torch.Tensor, lengths: torch.Tensor, out:
     fn = _COMPILED.get("k")
     if fn is None:
         args = (
-            from_dlpack(si, assumed_align=16, enable_tvm_ffi=True).mark_layout_dynamic(leading_dim=1),
-            from_dlpack(offsets, assumed_align=4, enable_tvm_ffi=True).mark_layout_dynamic(leading_dim=0),
-            from_dlpack(lengths, assumed_align=4, enable_tvm_ffi=True).mark_layout_dynamic(leading_dim=0),
-            from_dlpack(out, assumed_align=4, enable_tvm_ffi=True).mark_layout_dynamic(leading_dim=1),
+            from_dlpack(si, assumed_align=16, enable_tvm_ffi=True).mark_layout_dynamic(
+                leading_dim=1
+            ),
+            from_dlpack(
+                offsets, assumed_align=4, enable_tvm_ffi=True
+            ).mark_layout_dynamic(leading_dim=0),
+            from_dlpack(
+                lengths, assumed_align=4, enable_tvm_ffi=True
+            ).mark_layout_dynamic(leading_dim=0),
+            from_dlpack(out, assumed_align=4, enable_tvm_ffi=True).mark_layout_dynamic(
+                leading_dim=1
+            ),
         )
         fn = build_and_load_cute_dsl_kernel(
             "qsa_indexer_topk_sm90",
             f"k{TOPK}_nt{NT}_cap{CAP}_s{NCHUNK}x{SCHUNK}_os{OVERSAMPLE}",
-            lambda: cute.compile(_topk_host, *args, _stream(), options="--enable-tvm-ffi"),
+            lambda: cute.compile(
+                _topk_host, *args, _stream(), options="--enable-tvm-ffi"
+            ),
             (__file__,),
         )
         _COMPILED["k"] = fn

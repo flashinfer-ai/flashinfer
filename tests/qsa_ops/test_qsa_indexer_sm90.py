@@ -16,13 +16,21 @@ def _is_sm90():
     return torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] == 9
 
 
-pytestmark = pytest.mark.skipif(not _is_sm90(), reason="QSA indexer kernels require SM90")
+pytestmark = pytest.mark.skipif(
+    not _is_sm90(), reason="QSA indexer kernels require SM90"
+)
 
 SCALE = 1.0 / math.sqrt(128)
 
 
 def _ints(shape, scale, g):
-    return torch.randn(shape, generator=g, device="cuda").mul(scale).round().clamp(-60, 60).bfloat16()
+    return (
+        torch.randn(shape, generator=g, device="cuda")
+        .mul(scale)
+        .round()
+        .clamp(-60, 60)
+        .bfloat16()
+    )
 
 
 def _prefill_batch(T, B, prefix, seed=0, ints=True):
@@ -32,7 +40,7 @@ def _prefill_batch(T, B, prefix, seed=0, ints=True):
     ext = [T // B] * B
     ext[0] += T - sum(ext)
     pre = [prefix] + [prefix // (b + 2) // 4 * 4 for b in range(1, B)]
-    seqs = [p + e for p, e in zip(pre, ext)]
+    seqs = [p + e for p, e in zip(pre, ext, strict=True)]
     nblk = [s // 4 for s in seqs]
     cu = [0]
     for nb in nblk:
@@ -60,7 +68,10 @@ def _ref_scores(q, k, st, en, width):
     kf = k.float()
     for r0 in range(0, rows, 256):
         r1 = min(rows, r0 + 256)
-        s = torch.relu(torch.einsum("mhd,nd->mnh", q[r0:r1].float(), kf)).sum(-1) * SCALE
+        s = (
+            torch.relu(torch.einsum("mhd,nd->mnh", q[r0:r1].float(), kf)).sum(-1)
+            * SCALE
+        )
         for r in range(r0, r1):
             a, b = int(st[r]), int(en[r])
             out[r, : b - a] = s[r - r0, a:b]
@@ -73,21 +84,41 @@ def _check_selection(scores_rows, lens, sel, k=512):
         n = int(lens[r])
         s = sel[r]
         if n <= k:
-            exp = torch.cat([torch.arange(n, device="cuda"), torch.full((k - n,), -1, device="cuda")]).int()
-            assert torch.equal(torch.sort(s[:n]).values, exp[:n]) and (s[n:] == -1).all(), f"row {r}"
+            exp = torch.cat(
+                [
+                    torch.arange(n, device="cuda"),
+                    torch.full((k - n,), -1, device="cuda"),
+                ]
+            ).int()
+            assert (
+                torch.equal(torch.sort(s[:n]).values, exp[:n]) and (s[n:] == -1).all()
+            ), f"row {r}"
             continue
-        assert (s >= 0).all() and (s < n).all() and s.unique().numel() == k, f"row {r}: ids"
+        assert (s >= 0).all() and (s < n).all() and s.unique().numel() == k, (
+            f"row {r}: ids"
+        )
         row = scores_rows[r][:n]
         kth = torch.topk(row, k).values[-1]
-        assert (row[s.long()] >= kth).all(), f"row {r}: a selected score is below the cutoff"
+        assert (row[s.long()] >= kth).all(), (
+            f"row {r}: a selected score is below the cutoff"
+        )
         must = (row > kth).nonzero().flatten()
-        assert torch.isin(must, s.long()).all(), f"row {r}: a score above the cutoff is missing"
+        assert torch.isin(must, s.long()).all(), (
+            f"row {r}: a score above the cutoff is missing"
+        )
 
 
 @pytest.mark.parametrize("aligned", [False, True])
 @pytest.mark.parametrize(
     "T,B,prefix",
-    [(64, 1, 0), (100, 1, 300), (256, 2, 4096), (1000, 3, 20000), (777, 5, 33333), (2048, 1, 65536)],
+    [
+        (64, 1, 0),
+        (100, 1, 300),
+        (256, 2, 4096),
+        (1000, 3, 20000),
+        (777, 5, 33333),
+        (2048, 1, 65536),
+    ],
 )
 def test_score_prefill_exact(T, B, prefix, aligned):
     q, k, st, en, width = _prefill_batch(T, B, prefix)
@@ -116,7 +147,9 @@ def test_score_prefill_min_scored_len_skips_short_rows():
     lens = en - st
     assert (out[lens <= 512] == -7.0).all()
     ref = _ref_scores(q, k, st, en, width)
-    valid = (torch.arange(width, device="cuda")[None] < lens[:, None]) & (lens > 512)[:, None]
+    valid = (torch.arange(width, device="cuda")[None] < lens[:, None]) & (lens > 512)[
+        :, None
+    ]
     assert torch.equal(out[valid], ref[valid])
 
 
@@ -127,7 +160,16 @@ def _topk_case(scores, off, lens):
 
 
 @pytest.mark.parametrize(
-    "kind", ["uniform", "mostly_zero", "all_equal", "integer_ties", "negative_zero", "tight_band", "long_rows"]
+    "kind",
+    [
+        "uniform",
+        "mostly_zero",
+        "all_equal",
+        "integer_ties",
+        "negative_zero",
+        "tight_band",
+        "long_rows",
+    ],
 )
 def test_topk_edge_cases(kind):
     torch.manual_seed(0)
@@ -135,7 +177,9 @@ def test_topk_edge_cases(kind):
     if kind == "uniform":
         s = torch.rand(R, W, device="cuda") * 100
     elif kind == "mostly_zero":
-        s = torch.relu(torch.randn(R, W, device="cuda")) * (torch.rand(R, W, device="cuda") < 0.005)
+        s = torch.relu(torch.randn(R, W, device="cuda")) * (
+            torch.rand(R, W, device="cuda") < 0.005
+        )
     elif kind == "all_equal":
         s = torch.full((R, W), 3.5, device="cuda")
     elif kind == "integer_ties":
@@ -155,7 +199,9 @@ def test_topk_edge_cases(kind):
     _topk_case(s, off, lens)
 
 
-@pytest.mark.parametrize("T,B,prefix", [(1000, 3, 20000), (4096, 1, 100000), (300, 2, 1000)])
+@pytest.mark.parametrize(
+    "T,B,prefix", [(1000, 3, 20000), (4096, 1, 100000), (300, 2, 1000)]
+)
 def test_select_prefill_exact(T, B, prefix):
     q, k, st, en, width = _prefill_batch(T, B, prefix, ints=False)
     sel = qo.qsa_indexer_select_prefill(q, k, st, en, width)
@@ -166,14 +212,19 @@ def test_select_prefill_exact(T, B, prefix):
 def test_select_prefill_small_workspace_chunks():
     q, k, st, en, width = _prefill_batch(1000, 2, 30000, ints=False)
     w = qo.prefill_scores_width(width)
-    ws = torch.empty(200 * w, dtype=torch.float32, device="cuda")  # forces 192-row chunks
+    ws = torch.empty(
+        200 * w, dtype=torch.float32, device="cuda"
+    )  # forces 192-row chunks
     sel = qo.qsa_indexer_select_prefill(q, k, st, en, width, workspace=ws)
     _check_selection(_ref_scores(q, k, st, en, width), en - st, sel)
 
 
 def _decode_batch(B, Q, ctx, seed=0, ints=True):
     g = torch.Generator(device="cuda").manual_seed(seed)
-    L = [ctx if b == 0 else max(8, ctx - (b * 40961 + 7919) % max(1, ctx // 2)) for b in range(B)]
+    L = [
+        ctx if b == 0 else max(8, ctx - (b * 40961 + 7919) % max(1, ctx // 2))
+        for b in range(B)
+    ]
     npg = [(l + 63) // 64 for l in L]
     W = max(npg) + 2
     P = sum(npg) + 8
@@ -188,7 +239,11 @@ def _decode_batch(B, Q, ctx, seed=0, ints=True):
     else:
         kc = torch.randn(P, 16, 1, 128, generator=g, device="cuda").bfloat16()
     q8 = torch.zeros(B * Q, 8, 128, device="cuda", dtype=torch.bfloat16)
-    q8[:, :4] = _ints((B * Q, 4, 128), 6, g) if ints else torch.randn(B * Q, 4, 128, generator=g, device="cuda").bfloat16()
+    q8[:, :4] = (
+        _ints((B * Q, 4, 128), 6, g)
+        if ints
+        else torch.randn(B * Q, 4, 128, generator=g, device="cuda").bfloat16()
+    )
     return q8, kc, tab, torch.tensor(L, dtype=torch.int32, device="cuda")
 
 
@@ -206,7 +261,9 @@ def _decode_ref(q8, kc, tab, L, Q):
     return rows, torch.tensor(lens, dtype=torch.int32, device="cuda")
 
 
-@pytest.mark.parametrize("B,Q,ctx", [(1, 1, 5000), (3, 4, 40000), (8, 4, 131072), (5, 2, 1500), (4, 1, 2047)])
+@pytest.mark.parametrize(
+    "B,Q,ctx", [(1, 1, 5000), (3, 4, 40000), (8, 4, 131072), (5, 2, 1500), (4, 1, 2047)]
+)
 def test_decode_scores_and_selection(B, Q, ctx):
     q8, kc, tab, L = _decode_batch(B, Q, ctx)
     ref_rows, ref_lens = _decode_ref(q8, kc, tab, L, Q)
@@ -231,7 +288,9 @@ def test_decode_scores_match_prefill_scorer_bitwise(B, Q, ctx):
         n = int(counts[rows].max())
         keys = kc[tab[b, : -(-n // 16)].long()].reshape(-1, 128)[:n].contiguous()
         st = torch.zeros(Q, dtype=torch.int32, device="cuda")
-        ref = qo.qsa_indexer_score_prefill(q8[rows, :4].contiguous(), keys, st, counts[rows], max(n, 1))
+        ref = qo.qsa_indexer_score_prefill(
+            q8[rows, :4].contiguous(), keys, st, counts[rows], max(n, 1)
+        )
         for i in range(Q):
             c = int(counts[b * Q + i])
             assert torch.equal(scores[b * Q + i, :c], ref[i, :c]), f"seq {b} row {i}"
@@ -240,7 +299,9 @@ def test_decode_scores_match_prefill_scorer_bitwise(B, Q, ctx):
 def test_cuda_graph_capture():
     q, k, st, en, width = _prefill_batch(512, 2, 20000, ints=False)
     out = torch.empty((512, 512), dtype=torch.int32, device="cuda")
-    ws = torch.empty(512 * qo.prefill_scores_width(width), dtype=torch.float32, device="cuda")
+    ws = torch.empty(
+        512 * qo.prefill_scores_width(width), dtype=torch.float32, device="cuda"
+    )
     # float inputs: no exact ties at the cutoff, so eager and replay must agree exactly
     q8, kc, tab, L = _decode_batch(4, 4, 30000, ints=False)
     dsel = torch.empty((16, 512), dtype=torch.int32, device="cuda")
@@ -248,7 +309,9 @@ def test_cuda_graph_capture():
 
     def step():
         qo.qsa_indexer_select_prefill(q, k, st, en, width, out=out, workspace=ws)
-        qo.qsa_indexer_select_decode(q8, kc, tab, L, rows_per_seq=4, out=dsel, scores=dsc)
+        qo.qsa_indexer_select_decode(
+            q8, kc, tab, L, rows_per_seq=4, out=dsel, scores=dsc
+        )
 
     s = torch.cuda.Stream()
     with torch.cuda.stream(s):

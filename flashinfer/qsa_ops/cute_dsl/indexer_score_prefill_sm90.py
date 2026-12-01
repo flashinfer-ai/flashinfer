@@ -41,8 +41,15 @@ WARP_KEYS = BLOCK_N // 4  # keys of the M tile owned by one warp of a warpgroup
 class QsaIndexerScorePrefill:
     """Warp-specialized WGMMA scorer: 1 producer warp + 2 consumer warpgroups."""
 
-    def __init__(self, nstage: int = 6, store: bool = True, aligned: bool = True,
-                 head_major: bool = True, tma_store: bool = True, obuf: int = 4):
+    def __init__(
+        self,
+        nstage: int = 6,
+        store: bool = True,
+        aligned: bool = True,
+        head_major: bool = True,
+        tma_store: bool = True,
+        obuf: int = 4,
+    ):
         self.nstage = nstage
         # head_major=True: the B tile's column n holds (row, head) with
         # n = 16 (row // 4) + 8 (head // 2) + 2 (row % 4) + head % 2, so each
@@ -239,7 +246,9 @@ class QsaIndexerScorePrefill:
         smem = utils.SmemAllocator()
         storage = smem.allocate(SharedStorage)
 
-        tx_k = cute.size_in_bytes(self.ab_dtype, cute.slice_(k_smem_layout, (None, None, 0)))
+        tx_k = cute.size_in_bytes(
+            self.ab_dtype, cute.slice_(k_smem_layout, (None, None, 0))
+        )
         tx_q = cute.size_in_bytes(self.ab_dtype, q_smem_layout)
         kv_pipeline = pipeline.PipelineTmaAsync.create(
             barrier_storage=storage.mbar.data_ptr(),
@@ -432,16 +441,64 @@ class QsaIndexerScorePrefill:
                     cute.nvgpu.warpgroup.wait_group(1)
                     kv_pipeline.consumer_release(rel_state)
                     rel_state.advance()
-                    _epi(acc0, key0, 0,
-                         self, NJ, n_acc, par, m_lo, m_hi, own_off, o_base, o_lo, o_hi, r_base, sO, (tidx // 32) * self.obuf + bsel, lane, tma_atom_o, mO_tma, mO, wg_base, (wtid // 32) * WARP_KEYS, use_tma_i, scale)
+                    _epi(
+                        acc0,
+                        key0,
+                        0,
+                        self,
+                        NJ,
+                        n_acc,
+                        par,
+                        m_lo,
+                        m_hi,
+                        own_off,
+                        o_base,
+                        o_lo,
+                        o_hi,
+                        r_base,
+                        sO,
+                        (tidx // 32) * self.obuf + bsel,
+                        lane,
+                        tma_atom_o,
+                        mO_tma,
+                        mO,
+                        wg_base,
+                        (wtid // 32) * WARP_KEYS,
+                        use_tma_i,
+                        scale,
+                    )
                     kv_pipeline.consumer_wait(read_state)
                     _mma_issue(mma_op, acc0, tCrK, tCrQ, read_state.index, wg, nkb)
                     read_state.advance()
                     cute.nvgpu.warpgroup.wait_group(1)
                     kv_pipeline.consumer_release(rel_state)
                     rel_state.advance()
-                    _epi(acc1, key0 + BLOCK_N, 1,
-                         self, NJ, n_acc, par, m_lo, m_hi, own_off, o_base, o_lo, o_hi, r_base, sO, (tidx // 32) * self.obuf + bsel, lane, tma_atom_o, mO_tma, mO, wg_base, (wtid // 32) * WARP_KEYS, use_tma_i, scale)
+                    _epi(
+                        acc1,
+                        key0 + BLOCK_N,
+                        1,
+                        self,
+                        NJ,
+                        n_acc,
+                        par,
+                        m_lo,
+                        m_hi,
+                        own_off,
+                        o_base,
+                        o_lo,
+                        o_hi,
+                        r_base,
+                        sO,
+                        (tidx // 32) * self.obuf + bsel,
+                        lane,
+                        tma_atom_o,
+                        mO_tma,
+                        mO,
+                        wg_base,
+                        (wtid // 32) * WARP_KEYS,
+                        use_tma_i,
+                        scale,
+                    )
                 key0 = (t_begin + 2 * n_pairs) * BLOCK_N
                 bsel = cutlass.Int32(0)
                 if cutlass.const_expr(self.obuf == 4):
@@ -453,29 +510,123 @@ class QsaIndexerScorePrefill:
                     cute.nvgpu.warpgroup.wait_group(1)
                     kv_pipeline.consumer_release(rel_state)
                     rel_state.advance()
-                    _epi(acc0, key0, 0,
-                         self, NJ, n_acc, par, m_lo, m_hi, own_off, o_base, o_lo, o_hi, r_base, sO, (tidx // 32) * self.obuf + bsel, lane, tma_atom_o, mO_tma, mO, wg_base, (wtid // 32) * WARP_KEYS, use_tma_i, scale)
+                    _epi(
+                        acc0,
+                        key0,
+                        0,
+                        self,
+                        NJ,
+                        n_acc,
+                        par,
+                        m_lo,
+                        m_hi,
+                        own_off,
+                        o_base,
+                        o_lo,
+                        o_hi,
+                        r_base,
+                        sO,
+                        (tidx // 32) * self.obuf + bsel,
+                        lane,
+                        tma_atom_o,
+                        mO_tma,
+                        mO,
+                        wg_base,
+                        (wtid // 32) * WARP_KEYS,
+                        use_tma_i,
+                        scale,
+                    )
                     cute.nvgpu.warpgroup.wait_group(0)
                     kv_pipeline.consumer_release(rel_state)
                     rel_state.advance()
-                    _epi(acc1, key0 + BLOCK_N, 1,
-                         self, NJ, n_acc, par, m_lo, m_hi, own_off, o_base, o_lo, o_hi, r_base, sO, (tidx // 32) * self.obuf + bsel, lane, tma_atom_o, mO_tma, mO, wg_base, (wtid // 32) * WARP_KEYS, use_tma_i, scale)
+                    _epi(
+                        acc1,
+                        key0 + BLOCK_N,
+                        1,
+                        self,
+                        NJ,
+                        n_acc,
+                        par,
+                        m_lo,
+                        m_hi,
+                        own_off,
+                        o_base,
+                        o_lo,
+                        o_hi,
+                        r_base,
+                        sO,
+                        (tidx // 32) * self.obuf + bsel,
+                        lane,
+                        tma_atom_o,
+                        mO_tma,
+                        mO,
+                        wg_base,
+                        (wtid // 32) * WARP_KEYS,
+                        use_tma_i,
+                        scale,
+                    )
                 else:
                     cute.nvgpu.warpgroup.wait_group(0)
                     kv_pipeline.consumer_release(rel_state)
                     rel_state.advance()
-                    _epi(acc0, key0, 0,
-                         self, NJ, n_acc, par, m_lo, m_hi, own_off, o_base, o_lo, o_hi, r_base, sO, (tidx // 32) * self.obuf + bsel, lane, tma_atom_o, mO_tma, mO, wg_base, (wtid // 32) * WARP_KEYS, use_tma_i, scale)
+                    _epi(
+                        acc0,
+                        key0,
+                        0,
+                        self,
+                        NJ,
+                        n_acc,
+                        par,
+                        m_lo,
+                        m_hi,
+                        own_off,
+                        o_base,
+                        o_lo,
+                        o_hi,
+                        r_base,
+                        sO,
+                        (tidx // 32) * self.obuf + bsel,
+                        lane,
+                        tma_atom_o,
+                        mO_tma,
+                        mO,
+                        wg_base,
+                        (wtid // 32) * WARP_KEYS,
+                        use_tma_i,
+                        scale,
+                    )
                 if use_tma_i != 0:
                     if lane == 0:
                         cute.arch.cp_async_bulk_wait_group(0, read=True)
 
 
 @cute.jit
-def _epi(acc, key0, slot: cutlass.Constexpr, kern, NJ: cutlass.Constexpr, n_acc: cutlass.Constexpr,
-         par, m_lo, m_hi, own_off, o_base, o_lo, o_hi, r_base, sO: cute.Tensor, buf0, lane,
-         tma_atom_o: cute.CopyAtom, mO_tma: cute.Tensor, mO: cute.Tensor, wg_base, warp_col,
-         use_tma_i, scale: cutlass.Float32):
+def _epi(
+    acc,
+    key0,
+    slot: cutlass.Constexpr,
+    kern,
+    NJ: cutlass.Constexpr,
+    n_acc: cutlass.Constexpr,
+    par,
+    m_lo,
+    m_hi,
+    own_off,
+    o_base,
+    o_lo,
+    o_hi,
+    r_base,
+    sO: cute.Tensor,
+    buf0,
+    lane,
+    tma_atom_o: cute.CopyAtom,
+    mO_tma: cute.Tensor,
+    mO: cute.Tensor,
+    wg_base,
+    warp_col,
+    use_tma_i,
+    scale: cutlass.Float32,
+):
     """Per-tile epilogue: relu + head sum + scale of one accumulator, then the
     store.  The head sums read the accumulator on the uniform path; only the
     stores sit behind the store-mode / window branches."""
@@ -492,13 +643,46 @@ def _epi(acc, key0, slot: cutlass.Constexpr, kern, NJ: cutlass.Constexpr, n_acc:
         if use_tma_i != 0:
             # a tile entirely before the warpgroup's origin holds none of its keys
             if key0 >= wg_base:
-                _store_tma(outs, NOWN, kern.obuf, m_lo, own_off, sO, buf0 + slot, lane, tma_atom_o, mO_tma,
-                           r_base, key0 - wg_base + warp_col)
+                _store_tma(
+                    outs,
+                    NOWN,
+                    kern.obuf,
+                    m_lo,
+                    own_off,
+                    sO,
+                    buf0 + slot,
+                    lane,
+                    tma_atom_o,
+                    mO_tma,
+                    r_base,
+                    key0 - wg_base + warp_col,
+                )
         else:
-            _store_direct(outs, NOWN, key0 + m_lo, key0 + m_hi, o_base, o_lo, o_hi, r_base,
-                          own_off, mO)
+            _store_direct(
+                outs,
+                NOWN,
+                key0 + m_lo,
+                key0 + m_hi,
+                o_base,
+                o_lo,
+                o_hi,
+                r_base,
+                own_off,
+                mO,
+            )
     elif cutlass.const_expr(kern.store):
-        _store_direct(outs, NOWN, key0 + m_lo, key0 + m_hi, o_base, o_lo, o_hi, r_base, own_off, mO)
+        _store_direct(
+            outs,
+            NOWN,
+            key0 + m_lo,
+            key0 + m_hi,
+            o_base,
+            o_lo,
+            o_hi,
+            r_base,
+            own_off,
+            mO,
+        )
     else:
         # timing probe only: keep the math live without the stores
         s = outs[0]
@@ -509,8 +693,18 @@ def _epi(acc, key0, slot: cutlass.Constexpr, kern, NJ: cutlass.Constexpr, n_acc:
 
 
 @cute.jit
-def _store_direct(outs, NOWN: cutlass.Constexpr, key_lo, key_hi, o_base, o_lo, o_hi, r_base,
-                  own_off, mO: cute.Tensor):
+def _store_direct(
+    outs,
+    NOWN: cutlass.Constexpr,
+    key_lo,
+    key_hi,
+    o_base,
+    o_lo,
+    o_hi,
+    r_base,
+    own_off,
+    mO: cute.Tensor,
+):
     """Predicated direct stores of this lane's outputs (request-relative layout)."""
     for jj in cutlass.range_constexpr(NOWN):
         r = r_base + 4 * jj + own_off
@@ -523,8 +717,20 @@ def _store_direct(outs, NOWN: cutlass.Constexpr, key_lo, key_hi, o_base, o_lo, o
 
 
 @cute.jit
-def _store_tma(outs, NOWN: cutlass.Constexpr, obuf: cutlass.Constexpr, m_lo, own_off, sO: cute.Tensor, buf, lane,
-               tma_atom_o: cute.CopyAtom, mO_tma: cute.Tensor, r_base, col0):
+def _store_tma(
+    outs,
+    NOWN: cutlass.Constexpr,
+    obuf: cutlass.Constexpr,
+    m_lo,
+    own_off,
+    sO: cute.Tensor,
+    buf,
+    lane,
+    tma_atom_o: cute.CopyAtom,
+    mO_tma: cute.Tensor,
+    r_base,
+    col0,
+):
     """Stage this warp's 32-row x 16-key slice in shared memory and store it with
     one TMA bulk copy at (r_base, col0).  Two buffers per warp: before
     overwriting one, lane 0 waits until at most one of its stores (the other
@@ -577,10 +783,12 @@ def _head_sum_hm(acc, jj: cutlass.Constexpr):
     lane's row 4jj + lane % 4; (h0 + h1) + (h2 + h3), the order of _head_sum."""
     j0 = 2 * jj
     j1 = j0 + 1
-    out_lo = (cute.arch.fmax(acc[4 * j0 + 0], 0.0) + cute.arch.fmax(acc[4 * j0 + 1], 0.0)) + (
-        cute.arch.fmax(acc[4 * j1 + 0], 0.0) + cute.arch.fmax(acc[4 * j1 + 1], 0.0))
-    out_hi = (cute.arch.fmax(acc[4 * j0 + 2], 0.0) + cute.arch.fmax(acc[4 * j0 + 3], 0.0)) + (
-        cute.arch.fmax(acc[4 * j1 + 2], 0.0) + cute.arch.fmax(acc[4 * j1 + 3], 0.0))
+    out_lo = (
+        cute.arch.fmax(acc[4 * j0 + 0], 0.0) + cute.arch.fmax(acc[4 * j0 + 1], 0.0)
+    ) + (cute.arch.fmax(acc[4 * j1 + 0], 0.0) + cute.arch.fmax(acc[4 * j1 + 1], 0.0))
+    out_hi = (
+        cute.arch.fmax(acc[4 * j0 + 2], 0.0) + cute.arch.fmax(acc[4 * j0 + 3], 0.0)
+    ) + (cute.arch.fmax(acc[4 * j1 + 2], 0.0) + cute.arch.fmax(acc[4 * j1 + 3], 0.0))
     return out_lo, out_hi
 
 
@@ -599,7 +807,8 @@ def _load_q_head_major(mQ: cute.Tensor, sQ: cute.Tensor, wg, wtid, r_base, rows)
         v.fill(0.0)
         if gr < rows:
             src = cute.make_tensor(
-                (mQ.iterator + (gr * HEADS + head) * HEAD_DIM + kc * 8).align(16), cute.make_layout(8)
+                (mQ.iterator + (gr * HEADS + head) * HEAD_DIM + kc * 8).align(16),
+                cute.make_layout(8),
             )
             cute.autovec_copy(src, v)
         for e in cutlass.range_constexpr(8):
@@ -670,16 +879,30 @@ def run(
     key = (nstage, store, aligned, head_major, tma_store, obuf)
     fn = _COMPILED.get(key)
     if fn is None:
-        kern = QsaIndexerScorePrefill(nstage=nstage, store=store, aligned=aligned, head_major=head_major,
-                                      tma_store=tma_store, obuf=obuf)
+        kern = QsaIndexerScorePrefill(
+            nstage=nstage,
+            store=store,
+            aligned=aligned,
+            head_major=head_major,
+            tma_store=tma_store,
+            obuf=obuf,
+        )
         args = (
-            from_dlpack(q2, assumed_align=16, enable_tvm_ffi=True).mark_layout_dynamic(leading_dim=1),
-            from_dlpack(k, assumed_align=16, enable_tvm_ffi=True).mark_layout_dynamic(leading_dim=1),
-            from_dlpack(out, assumed_align=16 if aligned else 4, enable_tvm_ffi=True).mark_layout_dynamic(
+            from_dlpack(q2, assumed_align=16, enable_tvm_ffi=True).mark_layout_dynamic(
                 leading_dim=1
             ),
-            from_dlpack(row_starts, assumed_align=4, enable_tvm_ffi=True).mark_layout_dynamic(leading_dim=0),
-            from_dlpack(row_ends, assumed_align=4, enable_tvm_ffi=True).mark_layout_dynamic(leading_dim=0),
+            from_dlpack(k, assumed_align=16, enable_tvm_ffi=True).mark_layout_dynamic(
+                leading_dim=1
+            ),
+            from_dlpack(
+                out, assumed_align=16 if aligned else 4, enable_tvm_ffi=True
+            ).mark_layout_dynamic(leading_dim=1),
+            from_dlpack(
+                row_starts, assumed_align=4, enable_tvm_ffi=True
+            ).mark_layout_dynamic(leading_dim=0),
+            from_dlpack(
+                row_ends, assumed_align=4, enable_tvm_ffi=True
+            ).mark_layout_dynamic(leading_dim=0),
         )
         fn = build_and_load_cute_dsl_kernel(
             "qsa_indexer_score_prefill_sm90",
@@ -699,5 +922,17 @@ def run(
             (__file__,),
         )
         _COMPILED[key] = fn
-    fn(q2, k, out, row_starts, row_ends, rows, keys, width, key_splits,
-       min_scored_len, scale, _stream())
+    fn(
+        q2,
+        k,
+        out,
+        row_starts,
+        row_ends,
+        rows,
+        keys,
+        width,
+        key_splits,
+        min_scored_len,
+        scale,
+        _stream(),
+    )

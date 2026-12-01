@@ -54,6 +54,10 @@ _PREFILL_WORKSPACE_BYTES = 512 << 20
 
 
 @functools.lru_cache(maxsize=None)
+def _cdiv(a: int, b: int) -> int:
+    return -(-a // b)
+
+
 def _num_sms(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
@@ -69,7 +73,11 @@ def _check_sm90(t: torch.Tensor, name: str) -> None:
 
 
 def _i32(t: torch.Tensor) -> torch.Tensor:
-    return t if t.dtype == torch.int32 and t.is_contiguous() else t.to(torch.int32).contiguous()
+    return (
+        t
+        if t.dtype == torch.int32 and t.is_contiguous()
+        else t.to(torch.int32).contiguous()
+    )
 
 
 @functools.lru_cache(maxsize=4096)
@@ -144,14 +152,23 @@ def qsa_indexer_score_prefill(
         defined; everything else is unspecified.
     """
     _check_sm90(q, "q")
-    if q.dim() != 3 or q.shape[1] != HEADS or q.shape[2] != HEAD_DIM or q.dtype != torch.bfloat16:
-        raise ValueError(f"q must be bfloat16 [rows, {HEADS}, {HEAD_DIM}], got {tuple(q.shape)} {q.dtype}")
+    if (
+        q.dim() != 3
+        or q.shape[1] != HEADS
+        or q.shape[2] != HEAD_DIM
+        or q.dtype != torch.bfloat16
+    ):
+        raise ValueError(
+            f"q must be bfloat16 [rows, {HEADS}, {HEAD_DIM}], got {tuple(q.shape)} {q.dtype}"
+        )
     if k.dim() == 3:
         if k.shape[1] != 1:
             raise ValueError(f"k must be [keys, 1, {HEAD_DIM}], got {tuple(k.shape)}")
         k = k[:, 0]
     if k.dim() != 2 or k.shape[1] != HEAD_DIM or k.dtype != torch.bfloat16:
-        raise ValueError(f"k must be bfloat16 [keys, {HEAD_DIM}], got {tuple(k.shape)} {k.dtype}")
+        raise ValueError(
+            f"k must be bfloat16 [keys, {HEAD_DIM}], got {tuple(k.shape)} {k.dtype}"
+        )
     q = q.contiguous()
     k = k.contiguous()
     rows = q.shape[0]
@@ -159,8 +176,15 @@ def qsa_indexer_score_prefill(
     if out is None:
         ld = -(-width // 4) * 4
         out = torch.empty((rows, ld), dtype=torch.float32, device=q.device)[:, :width]
-    elif out.shape[0] != rows or out.shape[1] < width or out.dtype != torch.float32 or out.stride(1) != 1:
-        raise ValueError(f"out must be float32 [rows={rows}, >= {width}] with a unit column stride")
+    elif (
+        out.shape[0] != rows
+        or out.shape[1] < width
+        or out.dtype != torch.float32
+        or out.stride(1) != 1
+    ):
+        raise ValueError(
+            f"out must be float32 [rows={rows}, >= {width}] with a unit column stride"
+        )
     out = out[:, :width]
     if rows == 0 or k.shape[0] == 0:
         return out
@@ -204,14 +228,18 @@ def qsa_indexer_topk(
     if topk != TOPK:
         raise NotImplementedError(f"qsa_indexer_topk supports topk={TOPK}, got {topk}")
     if scores.dim() != 2 or scores.dtype != torch.float32 or scores.stride(1) != 1:
-        raise ValueError("scores must be a float32 [rows, cols] tensor with a unit column stride")
+        raise ValueError(
+            "scores must be a float32 [rows, cols] tensor with a unit column stride"
+        )
     rows = scores.shape[0]
     lengths = _i32(lengths)
     offsets = torch.zeros_like(lengths) if offsets is None else _i32(offsets)
     if out is None:
         out = torch.empty((rows, TOPK), dtype=torch.int32, device=scores.device)
     elif out.shape != (rows, TOPK) or out.dtype != torch.int32 or out.stride(1) != 1:
-        raise ValueError(f"out must be int32 [{rows}, {TOPK}] with a unit column stride")
+        raise ValueError(
+            f"out must be int32 [{rows}, {TOPK}] with a unit column stride"
+        )
     if rows == 0:
         return out
     from .cute_dsl import indexer_topk_sm90 as _tk
@@ -270,10 +298,12 @@ def qsa_indexer_select_prefill(
     )
     cap_rows = rows if rows * width <= nfloat else (nfloat // width) // 64 * 64
     if cap_rows < 1:
-        raise ValueError(f"workspace holds {nfloat} floats; one 64-row chunk needs {64 * width}")
+        raise ValueError(
+            f"workspace holds {nfloat} floats; one 64-row chunk needs {64 * width}"
+        )
     # equal chunks (multiples of 64 rows) rather than full chunks plus a remainder
-    nchunks = -(-rows // cap_rows)
-    chunk = rows if nchunks == 1 else -(-(-(-rows // nchunks)) // 64) * 64
+    nchunks = _cdiv(rows, cap_rows)
+    chunk = rows if nchunks == 1 else _cdiv(_cdiv(rows, nchunks), 64) * 64
     if workspace is None:
         ws = torch.empty((chunk, width), dtype=torch.float32, device=q.device)
     else:
@@ -348,10 +378,19 @@ def qsa_indexer_score_decode(
         written, and ``counts [rows]`` int32 = ``(position + 1) // 4``.
     """
     _check_sm90(q, "q")
-    if q.dim() != 3 or q.shape[1] < HEADS or q.shape[2] != HEAD_DIM or q.dtype != torch.bfloat16:
-        raise ValueError(f"q must be bfloat16 [rows, >= {HEADS}, {HEAD_DIM}], got {tuple(q.shape)} {q.dtype}")
+    if (
+        q.dim() != 3
+        or q.shape[1] < HEADS
+        or q.shape[2] != HEAD_DIM
+        or q.dtype != torch.bfloat16
+    ):
+        raise ValueError(
+            f"q must be bfloat16 [rows, >= {HEADS}, {HEAD_DIM}], got {tuple(q.shape)} {q.dtype}"
+        )
     if k_cache.dim() != 4 or k_cache.shape[2] != 1 or k_cache.shape[3] != HEAD_DIM:
-        raise ValueError(f"k_cache must be [num_pages, page_size // 4, 1, {HEAD_DIM}], got {tuple(k_cache.shape)}")
+        raise ValueError(
+            f"k_cache must be [num_pages, page_size // 4, 1, {HEAD_DIM}], got {tuple(k_cache.shape)}"
+        )
     page_size = int(k_cache.shape[1]) * COMPRESS_RATIO
     rows = q.shape[0]
     if max_blocks is None:
@@ -364,7 +403,13 @@ def qsa_indexer_score_decode(
     if rows == 0:
         return out, counts
     scale = float(score_scale if score_scale is not None else 1.0 / math.sqrt(HEAD_DIM))
-    if rows_per_seq <= 4 and page_size == 64 and q.stride(2) == 1 and q.stride(1) == HEAD_DIM and q.stride(0) == q.shape[1] * HEAD_DIM:
+    if (
+        rows_per_seq <= 4
+        and page_size == 64
+        and q.stride(2) == 1
+        and q.stride(1) == HEAD_DIM
+        and q.stride(0) == q.shape[1] * HEAD_DIM
+    ):
         # WGMMA scorer: the same instruction (and op order) as SGLang's TileLang
         # decode scorer, so the scores are bit-identical to it
         from .cute_dsl import indexer_score_decode_sm90 as _dc
@@ -372,8 +417,20 @@ def qsa_indexer_score_decode(
         nseq = rows // rows_per_seq
         tiles = -(-max_blocks // 64)
         # ~4 CTAs per SM (3-stage ring: 52 KB of shared memory per CTA)
-        splits = max(1, min(tiles, -(-4 * _num_sms(q.device.index or 0) // max(nseq, 1))))
-        _dc.run(q, k_cache, _i32(page_table), _i32(seq_lens), out, counts, int(rows_per_seq), splits, scale)
+        splits = max(
+            1, min(tiles, -(-4 * _num_sms(q.device.index or 0) // max(nseq, 1)))
+        )
+        _dc.run(
+            q,
+            k_cache,
+            _i32(page_table),
+            _i32(seq_lens),
+            out,
+            counts,
+            int(rows_per_seq),
+            splits,
+            scale,
+        )
         return out, counts
     from ..experimental.qwen_3_5_block._cudnn_frost.gated_attention_block.kernels.qsa_score_paged import (
         run_qsa_score_paged,

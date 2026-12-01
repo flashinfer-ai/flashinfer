@@ -82,8 +82,20 @@ class QsaIndexerScoreDecode:
             utils.LayoutEnum.ROW_MAJOR, self.tile_mnk, cutlass.BFloat16, 1
         )
         self.kernel(
-            mQ, mK, mTab, mSeq, mO, mCnt, qheads, max_pages, width, splits, scale,
-            tiled_mma, k_smem_layout, q_smem_layout,
+            mQ,
+            mK,
+            mTab,
+            mSeq,
+            mO,
+            mCnt,
+            qheads,
+            max_pages,
+            width,
+            splits,
+            scale,
+            tiled_mma,
+            k_smem_layout,
+            q_smem_layout,
         ).launch(grid=[nseq, splits, 1], block=[NTHR, 1, 1], stream=stream)
 
     @cute.kernel
@@ -174,7 +186,11 @@ class QsaIndexerScoreDecode:
             v.fill(0.0)
             if row < Q:
                 src = cute.make_tensor(
-                    (mQ.iterator + ((b * Q + row) * qheads + head) * HEAD_DIM + kc * 8).align(16),
+                    (
+                        mQ.iterator
+                        + ((b * Q + row) * qheads + head) * HEAD_DIM
+                        + kc * 8
+                    ).align(16),
                     cute.make_layout(8),
                 )
                 cute.autovec_copy(src, v)
@@ -198,7 +214,9 @@ class QsaIndexerScoreDecode:
         tCsQ = thr_mma.partition_B(sQ)
         tCrK = tiled_mma.make_fragment_A(tCsK)
         tCrQ = tiled_mma.make_fragment_B(tCsQ)
-        acc = thr_mma.make_fragment_C(thr_mma.partition_shape_C((self.tile_mnk[0], self.tile_mnk[1])))
+        acc = thr_mma.make_fragment_C(
+            thr_mma.partition_shape_C((self.tile_mnk[0], self.tile_mnk[1]))
+        )
         cS = cute.make_identity_tensor((self.tile_mnk[0], self.tile_mnk[1]))
         m_lo = thr_mma.partition_C(cS)[0][0]
         nkb = cute.size(tCrK, mode=[2])
@@ -207,7 +225,17 @@ class QsaIndexerScoreDecode:
 
         for it in cutlass.range(nt, unroll=1):
             if it + S - 1 < nt:
-                _load_tile(atom, mK, mTab, b, t0 + it + S - 1, (it + S - 1) % S, max_pages, sK, tidx)
+                _load_tile(
+                    atom,
+                    mK,
+                    mTab,
+                    b,
+                    t0 + it + S - 1,
+                    (it + S - 1) % S,
+                    max_pages,
+                    sK,
+                    tidx,
+                )
             cute.arch.cp_async_commit_group()
             cute.arch.cp_async_wait_group(S - 1)
             # every thread's chunks of tile `it` (and the Q tile) have landed; make the
@@ -219,15 +247,23 @@ class QsaIndexerScoreDecode:
             mma_atom = cute.make_mma_atom(mma_op)
             mma_atom.set(cute.nvgpu.warpgroup.Field.ACCUMULATE, False)
             for kb in cutlass.range_constexpr(nkb):
-                cute.gemm(mma_atom, acc, tCrK[(None, None, kb, stage)], tCrQ[(None, None, kb, 0)], acc)
+                cute.gemm(
+                    mma_atom,
+                    acc,
+                    tCrK[(None, None, kb, stage)],
+                    tCrQ[(None, None, kb, 0)],
+                    acc,
+                )
                 mma_atom.set(cute.nvgpu.warpgroup.Field.ACCUMULATE, True)
             cute.nvgpu.warpgroup.commit_group()
             cute.nvgpu.warpgroup.wait_group(0)
             # (h0 + h1) + (h2 + h3), then the scale: SGLang's order
             out_lo = (cute.arch.fmax(acc[0], 0.0) + cute.arch.fmax(acc[1], 0.0)) + (
-                cute.arch.fmax(acc[4], 0.0) + cute.arch.fmax(acc[5], 0.0))
+                cute.arch.fmax(acc[4], 0.0) + cute.arch.fmax(acc[5], 0.0)
+            )
             out_hi = (cute.arch.fmax(acc[2], 0.0) + cute.arch.fmax(acc[3], 0.0)) + (
-                cute.arch.fmax(acc[6], 0.0) + cute.arch.fmax(acc[7], 0.0))
+                cute.arch.fmax(acc[6], 0.0) + cute.arch.fmax(acc[7], 0.0)
+            )
             out_lo = out_lo * scale
             out_hi = out_hi * scale
             key_lo = (t0 + it) * BLOCK_N + m_lo
@@ -242,7 +278,17 @@ class QsaIndexerScoreDecode:
 
 
 @cute.jit
-def _load_tile(atom, mK: cute.Tensor, mTab: cute.Tensor, b, tile, stage, max_pages, sK: cute.Tensor, tidx):
+def _load_tile(
+    atom,
+    mK: cute.Tensor,
+    mTab: cute.Tensor,
+    b,
+    tile,
+    stage,
+    max_pages,
+    sK: cute.Tensor,
+    tidx,
+):
     """cp.async this thread's 8 of the tile's 1024 16-byte key chunks into `stage`."""
     for i in cutlass.range_constexpr(CHUNKS // NTHR):
         cid = tidx + NTHR * i
@@ -255,7 +301,9 @@ def _load_tile(atom, mK: cute.Tensor, mTab: cute.Tensor, b, tile, stage, max_pag
         if page < 0:
             page = cutlass.Int32(0)
         src = cute.make_tensor(
-            (mK.iterator + (page * PAGE_ROWS + krow % PAGE_ROWS) * HEAD_DIM + kc * 8).align(16),
+            (
+                mK.iterator + (page * PAGE_ROWS + krow % PAGE_ROWS) * HEAD_DIM + kc * 8
+            ).align(16),
             cute.make_layout(8),
         )
         # (slicing the swizzled tensor keeps the 16-byte chunk contiguous)
@@ -301,12 +349,24 @@ def run(
     if fn is None:
         kern = QsaIndexerScoreDecode(rows_per_seq, nstage)
         args = (
-            from_dlpack(q2, assumed_align=16, enable_tvm_ffi=True).mark_layout_dynamic(leading_dim=1),
-            from_dlpack(k2, assumed_align=16, enable_tvm_ffi=True).mark_layout_dynamic(leading_dim=1),
-            from_dlpack(page_table, assumed_align=4, enable_tvm_ffi=True).mark_layout_dynamic(leading_dim=1),
-            from_dlpack(seq_lens, assumed_align=4, enable_tvm_ffi=True).mark_layout_dynamic(leading_dim=0),
-            from_dlpack(out, assumed_align=4, enable_tvm_ffi=True).mark_layout_dynamic(leading_dim=1),
-            from_dlpack(counts, assumed_align=4, enable_tvm_ffi=True).mark_layout_dynamic(leading_dim=0),
+            from_dlpack(q2, assumed_align=16, enable_tvm_ffi=True).mark_layout_dynamic(
+                leading_dim=1
+            ),
+            from_dlpack(k2, assumed_align=16, enable_tvm_ffi=True).mark_layout_dynamic(
+                leading_dim=1
+            ),
+            from_dlpack(
+                page_table, assumed_align=4, enable_tvm_ffi=True
+            ).mark_layout_dynamic(leading_dim=1),
+            from_dlpack(
+                seq_lens, assumed_align=4, enable_tvm_ffi=True
+            ).mark_layout_dynamic(leading_dim=0),
+            from_dlpack(out, assumed_align=4, enable_tvm_ffi=True).mark_layout_dynamic(
+                leading_dim=1
+            ),
+            from_dlpack(
+                counts, assumed_align=4, enable_tvm_ffi=True
+            ).mark_layout_dynamic(leading_dim=0),
         )
         fn = build_and_load_cute_dsl_kernel(
             "qsa_indexer_score_decode_sm90",
@@ -326,5 +386,18 @@ def run(
             (__file__,),
         )
         _COMPILED[key] = fn
-    fn(q2, k2, page_table, seq_lens, out, counts, nseq, qheads, page_table.shape[1], out.shape[1],
-       splits, scale, _stream())
+    fn(
+        q2,
+        k2,
+        page_table,
+        seq_lens,
+        out,
+        counts,
+        nseq,
+        qheads,
+        page_table.shape[1],
+        out.shape[1],
+        splits,
+        scale,
+        _stream(),
+    )
