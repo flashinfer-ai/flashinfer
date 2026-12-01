@@ -517,6 +517,26 @@ class TestWithKnobs:
         assert not frontend.config.dispatch_pull_rotate
         assert frontend.config.flag_batch == 4
 
+    def test_load_aware_grouping_follows_its_hint(self):
+        pkg = _pkg()
+        # Blockwise EP8 at 1024 routed rows per expert (h=4096, I=1024).
+        knobs = pkg.default_knobs(
+            8192,
+            fp8_scale_mode="blockwise",
+            world_size=8,
+            num_experts=512,
+            num_topk=8,
+            hidden=4096,
+            intermediate=1024,
+        )
+        assert knobs["group_hint"] == 264 and knobs["adaptive_grouping"]
+        cfg = pkg.with_knobs(self._cfg(), knobs)
+        assert cfg.group_hint == 264 and cfg.adaptive_grouping
+        # Any other hint is static: the mode never outlives its hint.
+        assert not pkg.with_knobs(cfg, {"group_hint": 128}).adaptive_grouping
+        static = pkg.default_knobs(8192, fp8_scale_mode="per_tensor")
+        assert "adaptive_grouping" not in static
+
     def test_none_is_identity_and_invalid_raises(self):
         pkg = _pkg()
         cfg = self._cfg()

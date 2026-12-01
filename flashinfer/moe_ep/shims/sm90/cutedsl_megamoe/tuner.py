@@ -210,6 +210,8 @@ def default_knobs(
         "group_hint": c.group_hint,
         "tail_split_pairs": c.tail_split_pairs,
     }
+    if c.adaptive_grouping:
+        knobs["adaptive_grouping"] = True
     if sel.source == "workload_heuristic":
         knobs.update(
             epi_flag_batch=tuple(c.epi_flag_batch),
@@ -359,6 +361,9 @@ def with_knobs(config: Any, knobs: Optional[Dict[str, Any]]) -> Any:
     overrides = {k: v for k, v in knobs.items() if k in fields}
     if not overrides:
         return config
+    # The load-aware mode belongs to the hint it was selected with.
+    if "group_hint" in overrides and "adaptive_grouping" in fields:
+        overrides.setdefault("adaptive_grouping", False)
     return dataclasses.replace(config, **overrides)
 
 

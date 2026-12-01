@@ -173,6 +173,8 @@ class MegaMoEHopperFp8Config:
     use_2cta_instrs: bool = False
     load_balance_mode: Literal["static", "atomic_counter"] = "static"
     group_hint: Optional[int] = None
+    # Load-aware FC1 grouping with group_hint as the fallback (grouping_policy).
+    adaptive_grouping: bool = False
     force_static_sched: bool = True
     clc_bundle_size: Optional[int] = None
     num_sched_stages: Optional[int] = None
@@ -957,6 +959,7 @@ class MegaMoEHopperFp8Frontend:
             c.use_2cta_instrs,
             c.load_balance_mode,
             c.group_hint,
+            c.adaptive_grouping,
             c.force_static_sched,
             c.clc_bundle_size,
             c.num_sched_stages,
@@ -1081,6 +1084,7 @@ class MegaMoEHopperFp8Frontend:
             cluster_shape_mnk=c.cluster_shape_mnk,
             use_2cta_instrs=c.use_2cta_instrs,
             group_hint=group_hint,
+            adaptive_grouping=c.adaptive_grouping,
             token_padding_block=token_padding_block,
             # The activation-SF TMA addresses token tile t of an expert as
             # (expert SF base + t * N) // N: keep each expert's SF base on the
@@ -1909,6 +1913,8 @@ def resolve_hopper_fp8_mega_moe_config(
             "group_hint": geometry.pop("group_hint"),
             "tail_split_pairs": geometry.pop("tail_split_pairs"),
         }
+        if geometry.pop("adaptive_grouping", False):
+            table_defaults["adaptive_grouping"] = True
         # The workload policy's scheduling companions travel the same way.
         for name in (
             "epi_flag_batch",
@@ -1937,6 +1943,11 @@ def resolve_hopper_fp8_mega_moe_config(
             knob_overrides.pop("token_back_mode", None)
         if group_hint is not None:
             knob_overrides.pop("group_hint", None)
+        # The load-aware mode belongs to the hint it was selected with: keep it
+        # only from the source that supplies the hint, never with a caller's.
+        hint_source = resolved if "group_hint" in resolved else table_defaults
+        if group_hint is not None or not hint_source.get("adaptive_grouping"):
+            knob_overrides.pop("adaptive_grouping", None)
         if tail_split_pairs is not None:
             knob_overrides.pop("tail_split_pairs", None)
         # The combine wire (dedup + format) is a collective correctness

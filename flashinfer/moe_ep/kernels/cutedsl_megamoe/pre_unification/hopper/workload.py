@@ -8,7 +8,6 @@ FFN width; forward runners expose twice that width for the gate/up matrix.
 
 from dataclasses import dataclass
 from typing import Optional, Tuple
-from ..common.grouping_policy import balanced_group_hint
 
 
 def routed_tokens_per_expert(
@@ -130,6 +129,8 @@ class HopperForwardGeometry:
     cluster_scale: float = 1.0
     dispatch_pull_depth: int = 1
     token_back_mode: str = "epi_warps"
+    # Load-aware FC1 grouping with group_hint as the fallback (grouping_policy).
+    adaptive_grouping: bool = False
 
     def __post_init__(self):
         if self.dispatch_pull_depth not in (1, 2, 4, 8):
@@ -153,15 +154,17 @@ class HopperForwardGeometry:
         if fp8:
             values["active_dispatch_warps"] = self.active_dispatch_warps
             values["dispatch_pull_depth"] = self.dispatch_pull_depth
+            values["adaptive_grouping"] = self.adaptive_grouping
         return values
 
 
 def _forward_geometry(swap, m, n, k, cga=(1, 1), *, pingpong=False,
                       tail=False, warps=1, group=264, flag_batch=(2, 4),
-                      cluster_scale=1.0, pull_depth=1, token_back="epi_warps"):
+                      cluster_scale=1.0, pull_depth=1, token_back="epi_warps",
+                      adaptive_group=False):
     return HopperForwardGeometry(
         swap, pingpong, (m, n, k), (*cga, 1), group, tail, warps, flag_batch,
-        cluster_scale, pull_depth, token_back,
+        cluster_scale, pull_depth, token_back, adaptive_group,
     )
 
 
@@ -316,7 +319,7 @@ def select_fp8_forward_geometry(
         # Keep this measured density anchor: adjacent densities can regress.
         # The GPU checks actual counts; skewed/heavy ranks retain 264.
         return _forward_geometry(False, 64, 256, 128, (2, 1), tail=True,
-                                 group=balanced_group_hint(264))
+                                 group=264, adaptive_group=True)
     if not generate_c and not deterministic and ep in (4, 8):
         # EP4 / EP8 inference, measured on H100 and H200 with the FlashInfer
         # benchmark and this repo's mega_runner (DeepSeek-V4 Pro H7168/I3072

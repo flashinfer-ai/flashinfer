@@ -183,6 +183,9 @@ class Sm90SwigluFp8Fc12Kernel:
         fc2_activation_scale_k: Optional[int] = None,
         # Backward specialization: two M64 groups share one M128N128 CTA.
         m_wg_split: bool = False,
+        # Load-aware grouping (MoEFusedFc12SchedulerParams); group_hint is
+        # then the fallback for skewed or heavy ranks.
+        adaptive_grouping: bool = False,
     ) -> None:
         if fc2_activation_scale_k is None:
             fc2_activation_scale_k = fp8_fc2_activation_scale_k(fp8_scale_mode)
@@ -335,6 +338,7 @@ class Sm90SwigluFp8Fc12Kernel:
 
         # Fused fc12 sched-side knobs
         self.group_hint = group_hint
+        self.adaptive_grouping = bool(adaptive_grouping)
         self.token_padding_block = token_padding_block
         self.sf_padding_block = sf_padding_block
         self.load_balance_mode = load_balance_mode
@@ -2906,6 +2910,7 @@ class Sm90SwigluFp8Fc12Kernel:
             cta_tile_shape_mnk=self.cta_tile_shape_mnk,
             cluster_shape_mn=self.cluster_shape_mn,
             group_hint=self.group_hint,
+            adaptive_grouping=self.adaptive_grouping,
             token_padding_block=self.token_padding_block,
             sf_padding_block=self.sf_padding_block,
             load_balance_mode=self.load_balance_mode,

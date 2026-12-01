@@ -1,22 +1,12 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Host-only encoding for an optional load-aware scheduler group hint.
+"""Constants for the optional load-aware scheduler grouping.
 
-The low bits retain the ordinary tile budget used for skewed loads. The
-reserved tag requests one GPU-side decision from actual expert counts;
-untagged hints keep their existing static meaning.
+``MoEFusedFc12SchedulerParams(adaptive_grouping=True)`` makes one GPU-side
+decision from the actual expert counts: balanced, moderately loaded ranks put
+every expert into one group (``WHOLE_GROUP_HINT``); skewed or heavy ranks keep
+the static ``group_hint``. The mode is its own parameter, so every
+``group_hint`` value keeps its static meaning.
 """
-BALANCED_GROUP_TAG = 1 << 29
 WHOLE_GROUP_HINT = 1 << 20
 BALANCED_GROUP_MAX_MEAN = 1280
-
-
-def balanced_group_hint(fallback: int) -> int:
-    if not 0 < fallback < BALANCED_GROUP_TAG:
-        raise ValueError("fallback group hint is outside the encodable range")
-    return BALANCED_GROUP_TAG | fallback
-
-
-def decode_group_hint(hint: int):
-    adaptive = BALANCED_GROUP_TAG < hint < 2 * BALANCED_GROUP_TAG
-    return (hint - BALANCED_GROUP_TAG if adaptive else hint), adaptive

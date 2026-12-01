@@ -4,7 +4,7 @@
 
 from enum import IntEnum
 from ..common.grouping_policy import (
-    decode_group_hint, WHOLE_GROUP_HINT, BALANCED_GROUP_MAX_MEAN,
+    WHOLE_GROUP_HINT, BALANCED_GROUP_MAX_MEAN,
 )
 from typing import List, Literal, Optional, Tuple
 
@@ -377,6 +377,9 @@ class MoEFusedFc12SchedulerParams(MoESchedulerParamsBase):
         # read from DRAM once even when the expert's weights exceed L2.
         fc1_token_fast: bool = False,
         fc2_token_fast: bool = False,
+        # Load-aware grouping (grouping_policy): balanced, moderately loaded
+        # ranks take every expert in one group; others keep group_hint.
+        adaptive_grouping: bool = False,
     ):
         """Create fused fc12 scheduler params.
 
@@ -424,9 +427,8 @@ class MoEFusedFc12SchedulerParams(MoESchedulerParamsBase):
             override_num_stages=override_num_stages,
             is_swap_ab=is_swap_ab,
         )
-        self.group_hint, self.adaptive_grouping = decode_group_hint(group_hint)
-        if self.group_hint <= 0:
-            raise ValueError("adaptive group fallback must be positive")
+        self.group_hint = group_hint
+        self.adaptive_grouping = bool(adaptive_grouping)
         self.token_padding_block = token_padding_block
         self.sf_padding_block = sf_padding_block
         self.load_balance_mode = load_balance_mode

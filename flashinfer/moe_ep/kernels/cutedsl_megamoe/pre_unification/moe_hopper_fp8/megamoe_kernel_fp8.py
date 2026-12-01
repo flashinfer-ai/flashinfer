@@ -197,6 +197,8 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
         combine_format: str = "bf16",
         dispatch_pull_rows: int = 1,
         dispatch_pull_rotate: bool = False,
+        # Load-aware grouping; group_hint is the fallback (grouping_policy).
+        adaptive_grouping: bool = False,
         **base_kwargs,
     ) -> None:
         token_back_by_dispatch = token_back_mode != "epi_warps"
@@ -252,6 +254,7 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
             cluster_shape_mnk=cluster_shape_mnk,
             use_2cta_instrs=use_2cta_instrs,
             group_hint=group_hint,
+            adaptive_grouping=adaptive_grouping,
             token_padding_block=token_padding_block,
             sf_padding_block=sf_padding_block,
             load_balance_mode=load_balance_mode,

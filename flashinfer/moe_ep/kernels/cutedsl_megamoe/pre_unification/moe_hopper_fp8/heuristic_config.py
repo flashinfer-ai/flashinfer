@@ -269,11 +269,13 @@ class HopperFp8Config:
     accum_mode: str = DEFAULT_ACCUM_MODE
     # Cross-rank FC2 write-back placement selected by the workload policy.
     token_back_mode: str = DEFAULT_TOKEN_BACK_MODE
-    # Static FC1 tile budget, or an encoded opt-in from grouping_policy.
-    # None selects one wave of clusters; tagged hints retain a static fallback.
+    # Static FC1 tile budget; None selects one wave of clusters.
     # Several experts per group keep FC2 tiles from spinning on fc1_done right
     # behind their FC1 tiles; only matters for small experts.
     group_hint: Optional[int] = None
+    # Load-aware grouping (grouping_policy): the GPU puts every expert into one
+    # group on balanced, moderately loaded ranks and keeps group_hint otherwise.
+    adaptive_grouping: bool = False
     # Tail-split pair tasks (see fc1_fc2_fuse_sched); legal only with a 2-CTA
     # token cluster: swap-AB cga (1,2,1) or non-swap cga (2,1,1).
     # FP8_TAIL_SPLIT=1 turns it on for every such geometry.
