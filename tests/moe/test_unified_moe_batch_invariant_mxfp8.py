@@ -4239,8 +4239,11 @@ def test_decode_form_reads_the_ids_at_four_byte_alignment():
     buf[1:] = ids
     view = buf[1:]
     assert view.is_contiguous() and view.data_ptr() % 16 == 8
-    ref = F.fused_moe_mxfp8((xq, xsf), ids, weights, W, config1=c1, config2=c2)
-    got = F.fused_moe_mxfp8((xq, xsf), view, weights, W, config1=c1, config2=c2)
+    form = dict(
+        config1=c1, config2=c2, decode=True
+    )  # the in-kernel plan, whatever the ranking picks
+    ref = F.fused_moe_mxfp8((xq, xsf), ids, weights, W, **form)
+    got = F.fused_moe_mxfp8((xq, xsf), view, weights, W, **form)
     assert torch.equal(bits(got), bits(ref))
     layer, pack = _layer(k, E, I), _weights(w1, w2)
     assert torch.equal(
@@ -4294,3 +4297,6 @@ def test_masked_quantizer_dead_rows_keep_their_codes_and_zero_their_scales():
             got, want = sf[idx], sf_ref[idx]
             assert torch.equal(got[:M][live], want[:M][live])
             assert not got[:M][~live].any() and not got[M:].any()
+        # no row: empty outputs, no launch (the masked kernel reads the mark of a clamped row)
+        c0, s0 = mx_quantize(x[:0], fmt, layout, valid=valid[:0])
+        assert c0.shape == (0, K) and s0.numel() == 0

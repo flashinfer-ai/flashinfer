@@ -129,6 +129,9 @@ def mx_quantize(
         sf = sf.view(torch.uint8).view(-1)
         assert sf.is_contiguous() and sf.numel() >= nsf, (sf.numel(), nsf)
         sf = sf[:nsf]
+    if M == 0 and valid is not None:
+        # no row: nothing to write, and no mark for the masked kernel's clamped row to read
+        return codes.view(*x.shape[:-1], kbytes), sf
     if config is None:
         config = default_config(
             M, K, elem_bytes, sm_count or device_sm_count(x.device), swizzled
