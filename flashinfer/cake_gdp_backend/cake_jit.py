@@ -24659,7 +24659,9 @@ def _v6_hybrid_params(arch: str) -> bytes:
 # most V6_NEAR_START_CHUNKS chunks the plan's cuts warm up over at most SPLIT_WARMUP_WITHIN chunks, so past that need no
 # cut of the plan saturates and its rows run the whole sequence on their own (measured: 12-14 % slower than one row per
 # head under ``exp(-softplus(x / 2 - 6))`` gates at H 80 and 4096 tokens).  The classes are the measured ones: the
-# layout's mode probe costs a launch with fast gates about 1 % at H 80 and 2-2.4 % at H 24 (left out).
+# layout's mode probe costs a launch with fast gates about 1 % at H 80 and 2-2.4 % at H 24, so H 24 keeps only the batch
+# of eight 1-token sequences beside 4096 tokens, whose plan alone is no faster than cuDNN under those slow gates (one
+# row per head: 7 % faster there, 1.6 % slower under ``exp(-softplus(x / 2 - 2))`` gates, measured on SM103a).
 # ``E2_MODE``: "auto" (the dual table where the band applies), "off" (the plan alone), "force" (the slow-gate rows
 # alone on the ``alt`` program with ``wsw`` 0, so they run whatever the gates: a measurement arm).
 E2_MODE = "auto"
@@ -24692,7 +24694,7 @@ E2_LEAD_SHIFT = 16
 E2_KIND_ANY, E2_KIND_FAST, E2_KIND_SLOW = 0, 1, 2
 E2_ALT = "warm"
 # (heads, length of the multi-token sequence, least and most 1-token sequences) of each whole-sequence class
-E2_WHOLE = ((80, 4096, 0, 32),)
+E2_WHOLE = ((80, 4096, 0, 32), (24, 4096, 8, 8))
 E2_WHOLE_WSW = 128
 
 
