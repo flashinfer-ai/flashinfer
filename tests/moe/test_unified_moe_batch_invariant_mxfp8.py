@@ -181,6 +181,14 @@ def _quant(x: torch.Tensor):
     return BatchInvariantFp8BlockConfig.prepare_activations(x, quant=_QUANT)
 
 
+def _dense_sf_rows(Tk: int, Tk_pad: int, E: int, tail: int) -> int:
+    """The scale rows of a dense-packed operand: its padded positions and the tail, and at least the entries' static bound
+    of the live rows (``padded_rows_bound``: what a caller without the counts allocates)."""
+    from flashinfer.fused_moe.batch_invariant.api import padded_rows_bound
+
+    return max(Tk_pad + tail, padded_rows_bound(Tk, 1, E))
+
+
 def _logits_pack(x, logits, bias=None) -> MoEActivationPack:
     xq, xsf = x if isinstance(x, tuple) else _quant(x)
     return MoEActivationPack(
@@ -1709,9 +1717,8 @@ def test_every_record_computes_the_class_at_long_k_on_every_instruction_class_of
         a_sf = _swizzle(sfr, K)
         a_dense = torch.zeros(Tk + DENSE_TAIL, K, dtype=torch.uint8, device="cuda")
         a_dense[:Tk] = xq.view(torch.uint8)
-        sf_pad_rows = torch.zeros(
-            Tk_pad + DENSE_TAIL, K // BLOCK, dtype=torch.uint8, device="cuda"
-        )
+        sf_rows = _dense_sf_rows(Tk, Tk_pad, len(counts), DENSE_TAIL)
+        sf_pad_rows = torch.zeros(sf_rows, K // BLOCK, dtype=torch.uint8, device="cuda")
         sf_pad_rows[pos_pad.cuda()] = xsf
         sf_pad = _swizzle(sf_pad_rows, K)
         W = MoEWeightsMXFP8.prepare(
@@ -1779,7 +1786,8 @@ def test_every_record_computes_the_class_at_long_k_on_every_instruction_class_of
                     fmt,
                     out=out32,
                     dense_a=True,
-                    sf_rows=Tk_pad + DENSE_TAIL,
+                    sf_rows=sf_rows,
+                    n_live=Tk,
                 )
                 got = out32[:Tk].cpu()
                 assert torch.equal(bits(got), bits(ref)), (
@@ -1847,12 +1855,10 @@ def test_swapped_body_equals_the_dense_class_per_expert_at_every_token_tile():
         )
         a_dense = torch.zeros(Tk + DENSE_TAIL, K, dtype=torch.uint8, device="cuda")
         a_dense[:Tk] = xq.view(torch.uint8)
-        sf_pad_rows = torch.zeros(
-            Tk_pad + DENSE_TAIL, K // BLOCK, dtype=torch.uint8, device="cuda"
-        )
+        sf_rows = _dense_sf_rows(Tk, Tk_pad, len(counts), DENSE_TAIL)
+        sf_pad_rows = torch.zeros(sf_rows, K // BLOCK, dtype=torch.uint8, device="cuda")
         sf_pad_rows[pos_pad.cuda()] = xsf
         sf_pad = _swizzle(sf_pad_rows, K)
-        sf_rows = Tk_pad + DENSE_TAIL
         W = MoEWeightsMXFP8.prepare(
             (torch.randn(E, N, K, generator=g) * 0.1).to(torch.bfloat16).cuda(),
             (torch.randn(E, K, N // 2, generator=g) * 0.1).to(torch.bfloat16).cuda(),
@@ -1894,6 +1900,7 @@ def test_swapped_body_equals_the_dense_class_per_expert_at_every_token_tile():
                 fmt,
                 dense_a=True,
                 sf_rows=sf_rows,
+                n_live=Tk,
             )
             # every swapped record at every k-block the body admits at this K (the two-atom stage is the rule's pick where it
             # divides K: `swap_k_block`; each is a placement of the same fold)
@@ -1925,6 +1932,7 @@ def test_swapped_body_equals_the_dense_class_per_expert_at_every_token_tile():
                     dense_a=True,
                     sf_rows=sf_rows,
                     k_block=kb,
+                    n_live=Tk,
                 )
                 assert torch.equal(bits(out32[:Tk].cpu()), bits(ref32.cpu())), (
                     counts[:4],
@@ -3640,6 +3648,14 @@ def test_grouped_gemm_refuses_scale_rows_below_the_padded_bound_before_any_launc
             grouped_gemm_mxfp8(
                 a, sf, w, w_sf, cnt, cfg, W.chain1_quant, "mxfp8_k64",
                 dense_a=True, sf_rows=short, n_live=n_live,
+            )  # fmt: skip
+    # the dense packing names its live rows: a call without them is refused, never left to a bound it cannot check
+    for cfg in (box, dense):
+        sf = torch.zeros(sf_numel(bound, K), dtype=torch.uint8)
+        with pytest.raises(ValueError, match="takes n_live"):
+            grouped_gemm_mxfp8(
+                a, sf, w, w_sf, cnt, cfg, W.chain1_quant, "mxfp8_k64",
+                dense_a=True, sf_rows=bound,
             )  # fmt: skip
     # the rows themselves: the dense packing's codes cover the live rows and the tail the last tiles' boxes read
     for cfg in (box, dense):

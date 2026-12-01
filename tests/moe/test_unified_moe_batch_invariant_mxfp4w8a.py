@@ -1126,8 +1126,8 @@ def test_swapped_body_equals_the_dense_class_per_expert():
         E, Tk = len(counts), sum(counts)
         a8, sfr, live, off, Tk_pad = _padded_operand(counts, K, seed=E + 7)
         a_sf = _swizzle(sfr, K)
-        a_dense, sf_dense, pos_pad = _dense_operand(a8, sfr, live, DENSE_TAIL)
-        sf_rows = Tk_pad + DENSE_TAIL
+        a_dense, sf_dense, pos_pad = _dense_operand(a8, sfr, live, DENSE_TAIL, E)
+        sf_rows = _dense_sf_rows(Tk, Tk_pad, E, DENSE_TAIL)
         g = torch.Generator().manual_seed(E + 7)
         W = MoEWeightsFp4.prepare(
             MXFP4W8A,
@@ -1159,6 +1159,7 @@ def test_swapped_body_equals_the_dense_class_per_expert():
                 fmt,
                 dense_a=True,
                 sf_rows=sf_rows,
+                n_live=Tk,
                 **kw,
             )
             for cfg in swapped_knobs_mx(fmt):
@@ -1228,16 +1229,27 @@ def _padded_operand(counts, K, seed):
     return a8, sfr, live, off, Tk_pad
 
 
-def _dense_operand(a8, sfr, live, tail):
-    """The dense packing of a padded operand: ``(a_dense [Tk + tail, K], sf_dense (the scale factors at the padded positions,
-    the buffer carrying ``tail`` rows past the padded rows), pos_pad [Tk])`` -- the swapped body's operand."""
+def _dense_sf_rows(Tk: int, Tk_pad: int, E: int, tail: int) -> int:
+    """The scale rows of a dense-packed operand: its padded positions and the tail, and at least the entries' static bound
+    of the live rows (``padded_rows_bound``: what a caller without the counts allocates)."""
+    from flashinfer.fused_moe.batch_invariant.api import padded_rows_bound
+
+    return max(Tk_pad + tail, padded_rows_bound(Tk, 1, E))
+
+
+def _dense_operand(a8, sfr, live, tail, E):
+    """The dense packing of a padded operand of ``E`` groups: ``(a_dense [Tk + tail, K], sf_dense (the scale factors at the
+    padded positions, the buffer of ``_dense_sf_rows`` rows), pos_pad [Tk])`` -- the swapped body's operand."""
     K = a8.shape[1]
     pos_pad = torch.nonzero(live).view(-1)
     Tk = int(pos_pad.numel())
     a_dense = torch.zeros(Tk + tail, K, dtype=torch.uint8, device="cuda")
     a_dense[:Tk] = a8[pos_pad.cuda()]
     sf_rows = torch.zeros(
-        a8.shape[0] + tail, K // BLOCK, dtype=torch.uint8, device="cuda"
+        _dense_sf_rows(Tk, a8.shape[0], E, tail),
+        K // BLOCK,
+        dtype=torch.uint8,
+        device="cuda",
     )
     sf_rows[: a8.shape[0]] = sfr
     return a_dense, _swizzle(sf_rows, K), pos_pad
@@ -1339,7 +1351,7 @@ def test_swapped_body_rings_stay_inside_the_plans_address_bound():
     counts, N, K = [3, 0, 70, 1, 33], 256, 4096
     E, Tk = len(counts), sum(counts)
     a8, sfr, live, off, Tk_pad = _padded_operand(counts, K, seed=29)
-    a_dense, sf_dense, _ = _dense_operand(a8, sfr, live, DENSE_TAIL)
+    a_dense, sf_dense, _ = _dense_operand(a8, sfr, live, DENSE_TAIL, E)
     g = torch.Generator().manual_seed(29)
     W = MoEWeightsFp4.prepare(
         MXFP4W8A,
@@ -1359,7 +1371,8 @@ def test_swapped_body_rings_stay_inside_the_plans_address_bound():
         GroupedChain("plain", "silu", "f32"),
         fmt,
         dense_a=True,
-        sf_rows=Tk_pad + DENSE_TAIL,
+        sf_rows=_dense_sf_rows(Tk, Tk_pad, E, DENSE_TAIL),
+        n_live=Tk,
     )
     assert torch.equal(bits(got.cpu()[:Tk]), bits(ref)), records[0].describe()
 
@@ -1381,7 +1394,7 @@ def test_every_record_computes_the_class_at_long_k():
     counts, N, K = [3, 0, 70, 1, 33], 512, 8192
     E, Tk = len(counts), sum(counts)
     a8, sfr, live, off, Tk_pad = _padded_operand(counts, K, seed=31)
-    a_dense, sf_dense, _ = _dense_operand(a8, sfr, live, DENSE_TAIL)
+    a_dense, sf_dense, _ = _dense_operand(a8, sfr, live, DENSE_TAIL, E)
     g = torch.Generator().manual_seed(31)
     W = MoEWeightsFp4.prepare(
         MXFP4W8A,
@@ -1424,7 +1437,8 @@ def test_every_record_computes_the_class_at_long_k():
                 f32,
                 fmt,
                 dense_a=True,
-                sf_rows=Tk_pad + DENSE_TAIL,
+                sf_rows=_dense_sf_rows(Tk, Tk_pad, E, DENSE_TAIL),
+                n_live=Tk,
             ).cpu()[:Tk]
             assert torch.equal(bits(got), bits(ref)), (
                 fmt,
@@ -2207,7 +2221,13 @@ def test_grouped_gemm_shape_rules_are_host_errors():
         grouped_gemm_mxfp4w8a(
             a, a_sf, w, w_sf, cnt, cfg, W.chain1_quant, "mxfp4w8a_k64", out=buf[:, :64]
         )
-    # the dense packing's scale rows must cover the padded positions of the live rows (the capacity check before the launch)
+    # the dense packing names its live rows, and its scale rows must cover their padded positions (the capacity check
+    # before the launch)
+    with pytest.raises(ValueError, match="takes n_live"):
+        grouped_gemm_mxfp4w8a(
+            a, a_sf, w, w_sf, cnt, cfg, W.chain1_quant, "mxfp4w8a_k64",
+            dense_a=True, sf_rows=128,
+        )  # fmt: skip
     with pytest.raises(ValueError, match="padded positions"):
         grouped_gemm_mxfp4w8a(
             a, a_sf, w, w_sf, cnt, cfg, W.chain1_quant, "mxfp4w8a_k64",

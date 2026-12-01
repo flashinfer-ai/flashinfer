@@ -455,10 +455,10 @@ def grouped_gemm_mxfp8(
     rows, ``a_sf`` their token-major ``[T, K / 32]`` scale bytes (the activation pack's layout), ``src [>= Tk]`` int32 the
     plan's slot of every dense row (``src[p] // k_div`` its token), ``rows`` the dense rows of the output (the live rows and
     the tail); the body reads the rows itself (no scatter launch), the fused requantization's scale bytes land at the padded
-    positions of ``sf_rows`` rows as in the box form. ``n_live``: the live rows at most (the routing's slots) -- on the dense
-    packing the scale rows must then cover the padded positions of that many rows (:func:`padded_rows_bound`), the
-    positions the body reads and the fused requantization writes; the gather record takes it (``src`` and the output cover
-    the slots)."""
+    positions of ``sf_rows`` rows as in the box form. ``n_live``: the live rows at most (the routing's slots), which the
+    dense packing takes -- its scale rows must cover the padded positions of that many rows (:func:`padded_rows_bound`), the
+    positions the body reads and the fused requantization writes, and its rows the live rows and the tail -- as the gather
+    record does (``src`` and the output cover the slots)."""
     from .blocks.compile import get_compiled_grouped, get_compiled_swapped
     from .schedule_mxfp8 import (
         can_implement_grouped_mxfp8,
@@ -518,18 +518,23 @@ def grouped_gemm_mxfp8(
         )
     a_sf, w_sf = _bytes(a_sf, "a_sf").reshape(-1), _bytes(w_sf, "w_sf").reshape(-1)
     if dense_a:
+        if n_live is None:
+            raise ValueError(
+                f"{name}: the dense packing takes n_live, the live rows at most (the routing's slots): the scale rows "
+                "cover their padded positions and the rows their tail"
+            )
         if sf_rows is None:
             sf_rows = (a_sf.numel() // padded_sf_cols(K)) // GROUP_ALIGN * GROUP_ALIGN
         if sf_rows % GROUP_ALIGN or sf_rows < Tk:
             raise ValueError(
                 f"{name}: the dense packing's scale rows are whole 128-row atoms covering the rows"
             )
-        if n_live is not None and sf_rows < padded_rows_bound(n_live, 1, E):
+        if sf_rows < padded_rows_bound(n_live, 1, E):
             raise ValueError(
                 f"{name}: the dense packing's scale rows must cover the padded positions of the live rows "
                 f"(at least padded_rows_bound({n_live}, 1, {E}) = {padded_rows_bound(n_live, 1, E)} rows)"
             )
-        if n_live is not None and Tk < n_live + DENSE_TAIL:
+        if Tk < n_live + DENSE_TAIL:
             raise ValueError(
                 f"{name}: the dense packing's rows must cover the live rows and the tail the last tiles' boxes read "
                 f"(at least n_live + DENSE_TAIL = {n_live + DENSE_TAIL} rows, got {Tk})"
