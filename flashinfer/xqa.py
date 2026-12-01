@@ -301,9 +301,10 @@ def xqa(
     Note
     ----
     On SM90 with fp8 KV cache, speculative decode runs on the generic kernel
-    instead of the Hopper fp8 kernel when ``sinks`` are provided, a positive
-    ``sliding_win_size`` is used, or PDL is combined with ragged Q or
-    device-tensor scales.
+    instead of the Hopper fp8 kernel when ``sinks`` are provided or a positive
+    ``sliding_win_size`` is used. PDL combined with ragged Q or device-tensor
+    scales uses the generic kernel for ordinary decode as well: the Hopper
+    kernel reads these pointers before its programmatic-launch acquire.
 
     The function automatically infers several parameters from tensor shapes:
     - batch_size from q.shape[0] (or seq_lens.shape[0] with ragged Q)
@@ -420,14 +421,13 @@ def xqa(
         if use_sliding_window:
             # Keep the sliding-window fallback until that combination is qualified.
             run_sm90_fp8_mha = False
-        if enable_pdl and (
-            use_ragged_q
-            or isinstance(q_scale, torch.Tensor)
-            or isinstance(kv_scale, torch.Tensor)
-        ):
-            # Device scales and ragged Q offsets are read before the Hopper
-            # kernel's PDL acquire.
-            run_sm90_fp8_mha = False
+    if enable_pdl and (
+        use_ragged_q
+        or isinstance(q_scale, torch.Tensor)
+        or isinstance(kv_scale, torch.Tensor)
+    ):
+        # Ordinary decode also reads device scales before the kernel's PDL acquire.
+        run_sm90_fp8_mha = False
 
     xqa_module.xqa(
         run_sm90_fp8_mha,
