@@ -1700,6 +1700,17 @@ def test_workspace_size_of_a_lowbit_decode_batch():
     bf16_bytes, _ = w.workspace_size(*args)
     low_bytes, _ = w.workspace_size(*args, kv_data_type=E4)
     assert low_bytes > bf16_bytes
+    # the deprecated data_type names the KV dtype when kv_data_type is not given, as in plan(); kv_data_type wins
+    assert w.workspace_size(*args, data_type=E4)[0] == low_bytes
+    assert w.workspace_size(*args, data_type=torch.bfloat16)[0] == bf16_bytes
+    assert (
+        w.workspace_size(*args, kv_data_type=E4, data_type=torch.bfloat16)[0]
+        == low_bytes
+    )
+    assert (
+        w.workspace_size(*args, kv_data_type=torch.bfloat16, data_type=E4)[0]
+        == bf16_bytes
+    )
     w.plan(*args, **plan_kw(lp))
     rows = w._batch_invariant._planned.plan.ws_rows
     assert low_bytes >= rows * ws_row(pr.D) * 4 > 0
