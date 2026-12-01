@@ -3362,13 +3362,12 @@ kernel_cake_gdp_87b1bea659d4ad7966bc(const __grid_constant__ CUtensorMap Q, cons
             unsigned int _phase_o_stage_ready_0 = 0;
             #pragma unroll 1
             for (unsigned int it11 = ((smem_scan[0] == 0) ? (unsigned int)smem_scan[2] : (unsigned int)smem_scan[1]); it11 < (unsigned int)smem_scan[1]; it11++) {
-                unsigned int iti11 = it11;
                 int w11 = 0;
                 int xh_5 = 0;
-                int seq_5 = items[(int)iti11 * 4];
-                int head_5 = items[(int)iti11 * 4 + 1];
-                int cut_5 = items[(int)iti11 * 4 + 2];
-                int span_5 = items[(int)iti11 * 4 + 3];
+                int seq_5 = items[(int)it11 * 4];
+                int head_5 = items[(int)it11 * 4 + 1];
+                int cut_5 = items[(int)it11 * 4 + 2];
+                int span_5 = items[(int)it11 * 4 + 3];
                 int rs_5 = cu_seqlens[seq_5];
                 int re_5 = cu_seqlens[seq_5 + 1];
                 int start_5 = ((rs_5 < 0) ? 0 : ((rs_5 > total_tokens) ? total_tokens : rs_5));
@@ -3376,7 +3375,7 @@ kernel_cake_gdp_87b1bea659d4ad7966bc(const __grid_constant__ CUtensorMap Q, cons
                 int tok0_5 = start_5 + cut_5 * 64;
                 int tokend_5 = start_5 + (cut_5 + span_5) * 64;
                 tokend_5 = ((end_5 < tokend_5) ? end_5 : tokend_5);
-                int sp_at_5 = num_seqs * num_heads + (int)iti11 * 2;
+                int sp_at_5 = num_seqs * num_heads + (int)it11 * 2;
                 int sp_lo_5 = (int)reinterpret_cast<unsigned int*>(split_ws)[sp_at_5];
                 int sp_num_5 = (int)reinterpret_cast<unsigned int*>(split_ws)[sp_at_5 + 1];
                 int sp_wend_5 = sp_lo_5 + sp_num_5;

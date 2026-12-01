@@ -2483,13 +2483,12 @@ kernel_cake_gdp_fea6177f82937d647f00(const __grid_constant__ CUtensorMap Q, cons
             unsigned int _phase_o_stage_ready_0 = 0;
             #pragma unroll 1
             for (unsigned int it11 = ((smem_scan[0] == 0) ? (unsigned int)bid : (unsigned int)num_items); it11 < num_items; it11 += num_bids) {
-                unsigned int iti11 = it11;
                 int w11 = 0;
                 int xh_5 = 0;
-                int seq_5 = items[(int)iti11 * 4];
-                int head_5 = items[(int)iti11 * 4 + 1];
-                int cut_5 = items[(int)iti11 * 4 + 2];
-                int span_5 = items[(int)iti11 * 4 + 3];
+                int seq_5 = items[(int)it11 * 4];
+                int head_5 = items[(int)it11 * 4 + 1];
+                int cut_5 = items[(int)it11 * 4 + 2];
+                int span_5 = items[(int)it11 * 4 + 3];
                 int rs_5 = cu_seqlens[seq_5];
                 int re_5 = cu_seqlens[seq_5 + 1];
                 int start_5 = ((rs_5 < 0) ? 0 : ((rs_5 > total_tokens) ? total_tokens : rs_5));
