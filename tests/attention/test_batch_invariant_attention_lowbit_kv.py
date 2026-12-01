@@ -873,19 +873,19 @@ def test_unsupported_inputs_raise_and_nothing_falls_back():
         bi.BatchInvariantUnsupportedError
     ):  # an fp8 cache over a bf16 plan
         wb.run(pr.q, (k, v))
-    # an sm_scale whose constant is subnormal in binary32 is refused at plan() by the classes without a per-tensor key
-    # scale (a per-tensor class checks the constant it forms with k_scale at run():
+    # plan() refuses an sm_scale whose constant rounds to zero in binary32 for the bf16 class, and one whose constant is
+    # subnormal for the token-head-scale classes (a per-tensor class checks the constant it forms with k_scale at run():
     # test_plan_takes_an_sm_scale_whose_constant_needs_the_key_scale)
-    for kw in (
-        dict(kv_data_type=torch.bfloat16),
-        dict(kv_data_type=E4, use_token_head_sf=True),
+    for kw, sm in (
+        (dict(kv_data_type=torch.bfloat16), 1e-46),
+        (dict(kv_data_type=E4, use_token_head_sf=True), 1e-40),
     ):
         with pytest.raises(bi.BatchInvariantUnsupportedError, match="sm_scale"):
             wb.plan(
                 *plan_args,
                 causal=True,
                 q_data_type=torch.bfloat16,
-                sm_scale=1e-40,
+                sm_scale=sm,
                 **kw,
             )
     assert torch.equal(bits(wb.run(pr.q, pr.cache("NHD"))), bref)  # the plan survived
@@ -1721,13 +1721,13 @@ def test_plan_takes_an_sm_scale_whose_constant_needs_the_key_scale():
     """A per-tensor class forms ``c = fp32(sm_scale k_scale log2 e)`` at ``run()``: ``plan()`` takes an ``sm_scale`` whose own
     constant is subnormal, the run with the key scale that makes ``c`` normal is the run of any other pair with that ``c``,
     and a key scale that leaves ``c`` subnormal raises at ``run()``. The bf16 and the token-head-scale classes, which have no
-    per-tensor key scale, check the constant at ``plan()``."""
+    per-tensor key scale, check their constant at ``plan()``."""
     lp = problem([64, 1], [700, 300], 32, 8, 128, 16, 12, E4)
     pr = lp.pr
     base = 1.0 / math.sqrt(pr.D)
     tiny = base * 2.0**-127
     with pytest.raises(ValueError):
-        engine.check_sm_scale(tiny)
+        engine.check_sm_scale(tiny, 1.0)
     assert engine.check_sm_scale(tiny, 2.0**127) == spec.scale_log2(base)
 
     def planned(sm_scale, **kw):
@@ -1766,12 +1766,10 @@ def test_plan_takes_an_sm_scale_whose_constant_needs_the_key_scale():
             k_scale=2.0**127,
             v_scale=lp.v_scale,
         )
-    for kw in (
-        dict(q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16),
-        dict(plan_kw(lp), use_token_head_sf=True),
-    ):
-        with pytest.raises(bi.BatchInvariantUnsupportedError, match="sm_scale"):
-            planned(tiny, **kw)
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="sm_scale"):
+        planned(tiny, **dict(plan_kw(lp), use_token_head_sf=True))
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="sm_scale"):
+        planned(1e-46, q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16)
     # forward(): the planned sm_scale itself is compared, also where the constant of a unit key scale cannot tell two apart
     w = planned(2.0**130)
     scales = dict(k_scale=base * 2.0**-130, v_scale=lp.v_scale)
@@ -1844,6 +1842,10 @@ def test_scale_constants_outside_binary32_are_refused():
     sm = 1.0 / math.sqrt(128)
     assert engine.check_sm_scale(sm, 0.25) == spec.scale_log2(sm, 0.25)
     assert engine.check_sm_scale(1e-37) == spec.scale_log2(1e-37) >= spec.FLT_MIN
+    # the bf16 class (no key scale) takes any sm_scale whose constant is a nonzero binary32 number
+    assert engine.check_sm_scale(1e-40) == spec.scale_log2(1e-40) > 0.0
+    with pytest.raises(ValueError):
+        engine.check_sm_scale(1e-46)
     for ks in (0.0, -1.0, float("inf"), float("nan"), 1e39, 2 * spec.FLT_MAX):
         with pytest.raises(ValueError, match="k_scale"):
             engine.check_sm_scale(sm, ks)
@@ -1866,7 +1868,7 @@ def test_scale_constants_outside_binary32_are_refused():
     for s, ks in (
         (sm, 1e-60),  # c rounds to zero
         (sm, 1e-44),  # c subnormal
-        (1e-40, 1.0),  # c subnormal, the bf16 class
+        (1e-40, 1.0),  # c subnormal with a unit key scale
         (1e25, 1e25),  # c beyond binary32
         (float("inf"), 1.0),
         (float("nan"), 1.0),

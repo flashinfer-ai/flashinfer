@@ -387,19 +387,21 @@ def test_noncausal_kernel_identity():
     from flashinfer.attention.batch_invariant.blocks.compile import kernel_name
 
     names = {
-        kernel_name(128, 4, 16, 4, kv_fmt=fmt, causal=causal)
+        kernel_name(
+            128, 4, 16, 4, kv_fmt=fmt, mask_mode="causal" if causal else "non_causal"
+        )
         for fmt in ("bf16", "e4m3")
         for causal in (True, False)
     }
     assert len(names) == 4
-    assert kernel_name(128, 4, 16, 4, kv_fmt="e4m3", causal=False).endswith(
+    assert kernel_name(128, 4, 16, 4, kv_fmt="e4m3", mask_mode="non_causal").endswith(
         "_kve4m3_nc"
     )
     assert kernel_name(
-        128, 4, 16, 4, kv_fmt="nvfp4", v_sf_swizzled=True, causal=False
+        128, 4, 16, 4, kv_fmt="nvfp4", v_sf_swizzled=True, mask_mode="non_causal"
     ).endswith("_kvnvfp4_vsfswz_nc")
-    assert kernel_name(128, 4, 16, 4, causal=False).endswith("_nc")
-    assert "kv" not in kernel_name(128, 4, 16, 4, causal=False)
+    assert kernel_name(128, 4, 16, 4, mask_mode="non_causal").endswith("_nc")
+    assert "kv" not in kernel_name(128, 4, 16, 4, mask_mode="non_causal")
 
 
 # ------------------------------------------------------------------------------------------------------ on the device

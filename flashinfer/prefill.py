@@ -3062,6 +3062,10 @@ class BatchPrefillWithPagedKVCacheWrapper:
     wrapper class manages the lifecycle of these data structures.
     """
 
+    #: the kind of the ``batch_invariant=True`` delegate (``attention.batch_invariant.wrappers``); a subclass with its own
+    #: batch-invariant class names its kind here
+    _BATCH_INVARIANT_KIND = "prefill"
+
     @flashinfer_api
     def __init__(
         self,
@@ -3169,9 +3173,27 @@ class BatchPrefillWithPagedKVCacheWrapper:
             ``run(kv_cache_sf=(k_sf, v_sf))`` brings one ``float32`` scale per (token, KV head) (the cache's shape minus the head
             dim; any strides); the fp8 values are widened exactly and each scale enters once per key: key ``j``'s score is
             multiplied by ``k_sf_j`` before the softmax and its softmax weight by ``v_sf_j`` before the bf16 rounding that forms the
-            P operand of the PV product (the normaliser sums the unscaled weights). Inputs outside the classes (q / o dtypes other
-            than bf16, non-unit scales of an unscaled operand, head dims other than 64 / 128 / 256, a window with ``causal=False``,
-            logits soft cap, custom masks, RoPE) raise
+            P operand of the PV product (the normaliser sums the unscaled weights).
+            ``custom_mask`` / ``packed_custom_mask`` on
+            :meth:`plan` run the explicit-key-set class (a token's bits depend on its own mask row alone) with the regular
+            semantics: the mask replaces the position-derived keys (``causal`` is not read with one, here or by
+            ``fingerprint(..., custom_mask=True)``), ``window_left`` is ANDed in, a row without a visible key outputs zeros
+            (and an LSE of ``-inf``); ``packed_custom_mask`` is the ``segment_packbits(..., bitorder="little")`` layout
+            (every request's bits from a byte boundary). A plan with a mask returns the LSE member like the others and
+            refuses sinks. With
+            ``use_cuda_graph=True`` a wrapper built with ``custom_mask_buf`` / ``mask_indptr_buf`` takes a
+            ``custom_mask`` at every :meth:`plan` (the buffer selects the masked class for the wrapper's lifetime; a
+            plan without a mask, a mask without the buffer and ``packed_custom_mask`` raise): the mask's key bits are
+            packed on the device into ``custom_mask_buf`` (its size is the capacity, counted from its first
+            64-byte-aligned address, in the class's layout: ``16 * ceil(kv_len / 128)`` bytes per query row, each
+            request's rows rounded up to a multiple of 64 bytes; ``mask_indptr_buf`` is not written), nothing is read
+            back, and a replay has the bits of an eager masked call (the tree-verify step of speculative decoding;
+            ``flashinfer.batch_invariant.ATTENTION_CUDA_GRAPH_CUSTOM_MASK_WRAPPERS``).
+            A custom mask is a bf16-KV class: with an fp8 or NVFP4 cache (with or without ``use_token_head_sf``) a
+            plan with a mask raises, eagerly and under ``use_cuda_graph=True``.
+            Inputs outside the classes (q / o dtypes other
+            than bf16, non-unit scales of an unscaled operand, head dims other than 64 / 128 / 256, a window with ``causal=False`` and no mask,
+            logits soft cap, RoPE) raise
             :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`; nothing falls back. Unit scales: ``q_scale`` (and
             the output scale) of ``None`` or exactly ``1.0`` is the unscaled bf16 operand of every class and is accepted, as are
             ``k_scale`` / ``v_scale`` of ``None`` or ``1.0`` with a bf16 KV cache or a ``use_token_head_sf`` plan; any other value
@@ -3257,7 +3279,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
             self._batch_invariant = BatchInvariantAttention(
                 float_workspace_buffer,
                 kv_layout,
-                "prefill",
+                self._BATCH_INVARIANT_KIND,
                 backend,
                 jit_args,
                 use_cuda_graph=use_cuda_graph,
@@ -3377,6 +3399,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 paged_kv_last_page_len_buf,
                 qo_indptr_buf,
                 max_total_num_rows,
+                custom_mask_buf,
+                mask_indptr_buf,
             )
         # `auto` is re-resolved on every plan() (its answer depends on plan
         # arguments such as window_left); _backend holds the resolved value.
@@ -3662,6 +3686,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 page_size,
                 window_left,
                 causal=causal,
+                masked=custom_mask is not None or packed_custom_mask is not None,
+                packed=packed_custom_mask is not None,
                 kv_data_type=kv_data_type,
             ), 0
         if self._backend == "cute-dsl-prims":
@@ -3925,6 +3951,10 @@ class BatchPrefillWithPagedKVCacheWrapper:
         packed_custom_mask : Optional[torch.Tensor]
             The 1D packed uint8 mask tensor, if provided, the :attr:`custom_mask` will be ignored.
             The packed mask tensor is generated by :func:`flashinfer.quantization.packbits`.
+            With ``batch_invariant=True`` the layout is that of
+            :func:`flashinfer.quantization.segment_packbits` with ``bitorder="little"``: every
+            request's ``q_len * kv_len`` bits packed from a byte boundary (for more than one
+            request this differs from ``packbits`` over the whole batch).
         causal : bool
             Whether to apply causal mask to the attention matrix.
             This is only effective when :attr:`custom_mask` is not provided in
@@ -6070,9 +6100,18 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             v_sf))`` brings one ``float32`` scale per (token, KV head) (the cache's shape minus the head dim; any strides); the fp8
             values are widened exactly and each scale enters once per key: key ``j``'s score is multiplied by ``k_sf_j`` before the
             softmax and its softmax weight by ``v_sf_j`` before the bf16 rounding that forms the P operand of the PV product (the
-            normaliser sums the unscaled weights). Inputs outside the classes (q / o dtypes other than bf16, non-unit scales of an
-            unscaled operand, head dims other than 64 / 128 / 256, a window with ``causal=False``, logits soft cap, custom masks,
-            RoPE) raise :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`; nothing falls back. Unit
+            normaliser sums the unscaled weights).
+            ``custom_mask`` / ``packed_custom_mask`` on
+            :meth:`plan` run the explicit-key-set class (a token's bits depend on its own mask row alone) with the regular
+            semantics: the mask replaces the position-derived keys (``causal`` is not read with one, here or by
+            ``fingerprint(..., custom_mask=True)``), ``window_left`` is ANDed in, a row without a visible key outputs zeros
+            (and an LSE of ``-inf``); ``packed_custom_mask`` is the ``segment_packbits(..., bitorder="little")`` layout
+            (every request's bits from a byte boundary). A plan with a mask returns the LSE member like the others and
+            refuses sinks.
+            A custom mask is a bf16-KV class: with an fp8 or NVFP4 cache (with or without ``use_token_head_sf``) a
+            plan with a mask raises, eagerly and under ``use_cuda_graph=True``.
+            Inputs outside the classes (q / o dtypes other than bf16, non-unit scales of an
+            unscaled operand, head dims other than 64 / 128 / 256, a window with ``causal=False`` and no mask, logits soft cap, RoPE) raise :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`; nothing falls back. Unit
             scales: ``q_scale`` (and the output scale) of ``None`` or exactly ``1.0`` is the unscaled bf16 operand of every class
             and is accepted, as are ``k_scale`` / ``v_scale`` of ``None`` or ``1.0`` with a bf16 KV cache or a ``use_token_head_sf``
             plan; any other value raises. A scale is a number or a one-element floating-point tensor; a device tensor is read back
@@ -6379,6 +6418,10 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         packed_custom_mask : Optional[torch.Tensor]
             The 1D packed uint8 mask tensor, if provided, the :attr:`custom_mask` will be ignored.
             The packed mask tensor is generated by :func:`flashinfer.quantization.packbits`.
+            With ``batch_invariant=True`` the layout is that of
+            :func:`flashinfer.quantization.segment_packbits` with ``bitorder="little"``: every
+            request's ``q_len * kv_len`` bits packed from a byte boundary (for more than one
+            request this differs from ``packbits`` over the whole batch).
 
             If provided, the custom mask will be added to the attention matrix before softmax
             and after scaling. The mask tensor should be in the same device as the input tensors.

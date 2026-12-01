@@ -619,22 +619,31 @@ def test_member_kernel_identity():
         "_kve4m3_sink"
     )
     assert kernel_name(
-        128, 4, 16, 4, kv_fmt="nvfp4", v_sf_swizzled=True, causal=False, sinks=True
+        128,
+        4,
+        16,
+        4,
+        kv_fmt="nvfp4",
+        v_sf_swizzled=True,
+        mask_mode="non_causal",
+        sinks=True,
     ).endswith("_kvnvfp4_vsfswz_nc_sink")
     assert kernel_name(128, 4, 16, 4, kv_fmt="e5m2th", sinks=True).endswith(
         "_kve5m2th_sink"
     )
-    assert "kv" not in kernel_name(128, 4, 16, 4, causal=False, sinks=True)
-    assert fixup.kernel_name(128, 4, scaled=True, causal=False, sinks=True).endswith(
-        "_vs_nc_sink"
-    )
+    assert "kv" not in kernel_name(128, 4, 16, 4, mask_mode="non_causal", sinks=True)
+    assert fixup.kernel_name(
+        128, 4, scaled=True, mask_mode="non_causal", sinks=True
+    ).endswith("_vs_nc_sink")
     assert fixup.kernel_name(128, 4, scaled=True, sinks=True).endswith("_vs_sink")
-    assert fixup.kernel_name(128, 4, causal=False, sinks=True) == fixup.kernel_name(
-        128, 4, scaled=False, causal=False, sinks=True
-    )
-    assert "_vs" not in fixup.kernel_name(128, 4, causal=False, sinks=True)
+    assert fixup.kernel_name(
+        128, 4, mask_mode="non_causal", sinks=True
+    ) == fixup.kernel_name(128, 4, scaled=False, mask_mode="non_causal", sinks=True)
+    assert "_vs" not in fixup.kernel_name(128, 4, mask_mode="non_causal", sinks=True)
     names = {
-        kernel_name(128, 4, 16, 4, kv_fmt=f, causal=c, sinks=s)
+        kernel_name(
+            128, 4, 16, 4, kv_fmt=f, mask_mode="causal" if c else "non_causal", sinks=s
+        )
         for f in spec.KV_FMTS
         for c in (True, False)
         for s in (True, False)

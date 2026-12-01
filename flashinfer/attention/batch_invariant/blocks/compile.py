@@ -1,7 +1,7 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
 """Compile wrapper for the attention kernel: one TVM-FFI object per static tuple ``(D, g, page,
-kv_slots, n_wg, q2, ragged, hw_rowmax, cap, kv_fmt, v_sf_swizzled, causal)`` with dynamic shapes, strides, page table, work units and
+kv_slots, n_wg, q2, ragged, hw_rowmax, cap, kv_fmt, v_sf_swizzled, mask_mode)`` with dynamic shapes, strides, page table, work units and
 scales; cache module ``batch_invariant_attention``.
 ``cap`` is the shared-memory capacity the smem plan is sized for (the execution device's): part of the kernel's identity, in-process
 and on disk, so a kernel compiled for one part is never loaded for another. ``kv_fmt`` ``"bf16"`` is the bf16 class's kernel;
@@ -20,7 +20,11 @@ workspace flat, the fp32 per-CTA ``O_m`` scratch flat (``grid x 128 x D`` at D =
 counters (the in-kernel chunk fold), the int32 descriptor table ``(num_units, 16)``, ``kv_indptr`` and ``kv_indices``, and the
 int32 counts table (``plan.COUNT_FIELDS``), which a kernel compiled for a fixed launch (``fixed``, part of the kernel's name) reads
 at entry for the unit count and the number of CTAs that walk the units; the other kernels take the unit count as an argument and
-never read the table (any int32 tensor).
+never read the table (any int32 tensor). Under a
+mask mode whose keys are data (``plan.keys_are_data``) the kernel has no sink member and takes, in the sinks' place, the int32
+table ``(rows, 16)`` that holds the requests' row-visibility blocks, a unit's block ``plan.F_VIS`` table rows from its start: the
+descriptor table itself, which an eager plan continues with the blocks (``engine.plan_attention``), or a fixed launch's key table
+(``engine.FixedLaunch``).
 """
 
 from __future__ import annotations
@@ -31,8 +35,8 @@ import cutlass
 import cutlass.cute as cute
 
 from ....batch_invariant import jit
-from ..plan import GROUP_FIELDS
-from ..spec import TH_KV_FMTS
+from ..plan import GROUP_FIELDS, MASK_SUFFIX, keys_are_data
+from ..spec import MASK_CAUSAL, TH_KV_FMTS, check_mask_mode
 from .kernel import AttentionKernel
 from .operands import run_pages, split_pages
 
@@ -52,7 +56,7 @@ def kernel_name(
     *,
     kv_fmt: str = "bf16",
     v_sf_swizzled: bool = False,
-    causal: bool = True,
+    mask_mode: str = MASK_CAUSAL,
     sinks: bool = False,
     fixed: bool = False,
 ) -> str:
@@ -66,7 +70,7 @@ def kernel_name(
         + (f"_c{cap >> 10}" if cap else "")
         + ("" if kv_fmt == "bf16" else f"_kv{kv_fmt}")
         + ("_vsfswz" if v_sf_swizzled else "")
-        + ("" if causal else "_nc")
+        + MASK_SUFFIX[check_mask_mode(mask_mode)]
         + ("_sink" if sinks else "")
         + ("_cg" if fixed else "")
     )
@@ -86,17 +90,18 @@ def get_compiled_attention(
     *,
     kv_fmt: str = "bf16",
     v_sf_swizzled: bool = False,
-    causal: bool = True,
+    mask_mode: str = MASK_CAUSAL,
     sinks: bool = False,
     fixed: bool = False,
 ):
     """``hw_rowmax``: the softmax's row maximum from the TMEM load (``engine.hw_row_max_enabled``); part of the kernel's name.
     ``cap``: the shared-memory capacity the smem plan is checked against (the execution device's; the current device's when 0).
-    ``v_sf_swizzled``: the NVFP4 kernel reads the V block scales in the 4-token swizzle (``convert.sf_swizzle_coord``); part of
-    the kernel's name.
-    ``causal``: the mask mode, a compile-time constant of the body (the non-causal kernel is a separate object, ``_nc``; the causal
-    body's code is unchanged).
-    ``sinks``: the kernel of the class's sink member (the sink step where a row is completed), in either mask mode; part of the
+    ``kv_fmt``, ``v_sf_swizzled`` (keyword-only): the cache format (``spec.KV_FMTS``) and, for NVFP4, the V block scales read
+    in the 4-token swizzle (``convert.sf_swizzle_coord``); parts of the kernel's name (``_kv<fmt>``, ``_vsfswz``, before the mode).
+    ``mask_mode`` (keyword-only): what a row sees (``spec.MASK_MODES``), a compile-time constant of the body -- one object per
+    mode (``plan.MASK_SUFFIX``); the causal mode's objects keep their names and their code. A mode whose keys are data
+    (``plan.keys_are_data``) exists for the bf16 cache only.
+    ``sinks``: the kernel of the class's sink member (the sink step where a row is completed); part of the
     kernel's name (``_sink``, after the mode).
     ``fixed``: the kernel of a fixed launch (``engine.FixedLaunch``: the unit count and the walking CTAs read from the counts
     table); part of the kernel's name (``_cg``, the last suffix)."""
@@ -115,7 +120,7 @@ def get_compiled_attention(
         cap,
         kv_fmt=kv_fmt,
         v_sf_swizzled=v_sf_swizzled,
-        causal=causal,
+        mask_mode=mask_mode,
         sinks=sinks,
         fixed=fixed,
     )
@@ -216,6 +221,11 @@ def get_compiled_attention(
         sink_fake = cute.runtime.make_fake_tensor(
             f32, (cute.sym_int(32),), (1,), assumed_align=4
         )
+        if keys_are_data(mask_mode):
+            # these classes have no sink member: the operand is their row-visibility table (``plan.F_VIS``)
+            sink_fake = cute.runtime.make_fake_tensor(
+                i32, (cute.sym_int(32), 16), (16, 1), assumed_align=16
+            )
         ws_fake = cute.runtime.make_fake_tensor(f32, (s_ws,), (1,), assumed_align=16)
         scratch_fake = cute.runtime.make_fake_tensor(
             f32, (cute.sym_int(32),), (1,), assumed_align=16
@@ -251,7 +261,7 @@ def get_compiled_attention(
             cap,
             kv_fmt=kv_fmt,
             v_sf_swizzled=v_sf_swizzled,
-            causal=causal,
+            mask_mode=mask_mode,
             sinks=sinks,
             fixed=fixed,
         )

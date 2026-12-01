@@ -32,8 +32,16 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.tcgen05 import OperandMajorMode, OperandSource
 
 from ..plan import om_in_tmem as _om_in_tmem
-from ..plan import ws_row
-from ..spec import KV_FMTS, MMA_K, TH_KV_FMTS, TILE_KEYS, tiles_per_chunk
+from ..plan import keys_are_data, ws_row
+from ..spec import (
+    KV_FMTS,
+    MASK_CAUSAL,
+    MMA_K,
+    TH_KV_FMTS,
+    TILE_KEYS,
+    check_mask_mode,
+    tiles_per_chunk,
+)
 
 ACC_DTYPE = cutlass.Float32
 IN_DTYPE = cutlass.BFloat16
@@ -272,16 +280,22 @@ class StaticPlan:
         *,
         kv_fmt: str = "bf16",
         v_sf_swizzled: bool = False,
-        causal: bool = True,
+        mask_mode: str = MASK_CAUSAL,
     ):
-        """``hw_rowmax``: the softmax takes a tile's row maximum from the TMEM load itself (``tcgen05.ld.red``, the parts that
+        """``mask_mode`` (keyword-only; ``spec.MASK_MODES``): what a row sees, a compile-time constant of the body
+        (``compile.kernel_name``); the causal mode's code is unchanged. Causal rows see ``[0, p]``, or ``[max(0, p -
+        window_left), p]`` with a window; ``"non_causal"`` rows see every key of the request, ``[0, kv_len)`` (the causal masking
+        code at the request's last position, no window). ``"key_set"``, the explicit-key-set class: the softmax reads
+        every row's visible keys of a tile as bits (the key-set words of the request's row-visibility block, ``plan.F_VIS``). Under
+        every mode whose keys are data (``keys_are_data``) the correction stores ``+0`` for a row without a visible key and the
+        in-kernel chunk fold takes the present chunks from the partials.
+        ``hw_rowmax``: the softmax takes a tile's row maximum from the TMEM load itself (``tcgen05.ld.red``, the parts that
         have it) instead of the register tree -- the same exact maximum; part of the kernel's identity (``compile.kernel_name``)."""
         self.hw_rowmax = hw_rowmax
+        self.mask_mode = check_mask_mode(mask_mode)
+        self.keys_are_data = keys_are_data(mask_mode)
         self.sinks = False  # set by the kernel compiled for attention sinks
         assert D % HALF == 0 and D in HEAD_DIMS_BODY, D
-        # the mask mode (a class dimension): causal rows see [0, p], or [max(0, p - window_left), p] with a window (window_left >= 0),
-        # non-causal rows see every key of the request, [0, kv_len). A compile-time constant: the softmax masks and the fold's present chunks read it, the causal code is unchanged
-        self.causal = causal
         # kv_fmt: the K / V cache format. "bf16": the TMA producer fills the ring. "e4m3" / "e5m2": the cache is one byte per element
         # (viewed as uint8); the load warp's TMA brings the raw fp8 tiles into a staging buffer and the conversion stage
         # (blocks/convert.py: Roles.convert_warps) widens them to bf16 exactly and writes the SAME ring bytes the TMA would have
@@ -307,6 +321,8 @@ class StaticPlan:
         # never overwritten while read; one spare
         self.sf_stages = kv_slots + 2 if self.th else 1
         assert not self.lowbit or (n_wg == 1 and not q2), (kv_fmt, n_wg, q2)
+        # the modes whose keys are data exist for the bf16 cache only
+        assert not (self.lowbit and self.keys_are_data), (kv_fmt, mask_mode)
         # v_sf_swizzled: the V block scales of a paged NVFP4 cache are stored in the 4-token swizzle (convert.sf_swizzle_coord)
         # instead of the linear layout the K block scales always have: the conversion stage reads the same scale byte at another
         # address (a placement of the same leaves); a permutation inside groups of four tokens of a page, so the page is a

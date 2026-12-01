@@ -21,7 +21,11 @@ SMEM_CAP = (
         ("e4m3", 16, {}),
         ("nvfp4", 1, {}),
         ("e4m3th", 16, {}),
-        ("nvfp4", 16, dict(v_sf_swizzled=True, causal=False, sinks=True, fixed=True)),
+        (
+            "nvfp4",
+            16,
+            dict(v_sf_swizzled=True, mask_mode="non_causal", sinks=True, fixed=True),
+        ),
     ],
     ids=["e4m3", "nvfp4-page1", "e4m3th", "nvfp4-swizzled-noncausal-sink-cg"],
 )
