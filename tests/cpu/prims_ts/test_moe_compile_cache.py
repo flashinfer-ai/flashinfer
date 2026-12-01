@@ -210,3 +210,51 @@ def test_compiled_gemm_targets_the_launch_device(monkeypatch, request, tmp_path)
     ) as guarded:
         assert compile_cache.get_compiled_gemm("uncacheable", "fc1", io, None) == 1
         guarded.assert_called_once()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.usefixtures("_sm103")
+@pytest.mark.parametrize("hash_error", [OSError, TypeError, SyntaxError, ValueError])
+def test_attention_cache_probe_bypasses_source_hash_failure(
+    monkeypatch, request, hash_error
+):
+    """CPU-only: mocked SM103 capability; no GPU or CUDA compilation required."""
+    from flashinfer.attention.prims_ts import _compile_cache as attention_cache
+    from flashinfer.jit.core import logger
+
+    monkeypatch.delenv("FLASHINFER_CUTE_DSL_DISABLE_CACHE", raising=False)
+    attention_cache._kernel_source_sha256.cache_clear()
+    request.addfinalizer(attention_cache._kernel_source_sha256.cache_clear)
+
+    error = hash_error("attention source fingerprint unavailable")
+    compile_fn = mock.Mock(
+        side_effect=AssertionError("cache availability checks must not compile")
+    )
+    with (
+        mock.patch.object(
+            cute_dsl_core, "_hash_source_files", side_effect=error
+        ) as hash_sources,
+        mock.patch.object(
+            cute_dsl_core,
+            "JitSpecCuteDsl",
+            side_effect=AssertionError("unhashable sources must bypass disk lookup"),
+        ) as jit_spec,
+        mock.patch.object(logger, "warning") as warning,
+    ):
+        assert (
+            attention_cache.is_attention_kernel_cached(
+                family="mla",
+                kind="decode",
+                spec=("bf16", 128),
+                options="",
+                compile_fn=compile_fn,
+            )
+            is False
+        )
+        hash_sources.assert_called_once_with(attention_cache._kernel_source_files())
+        warning.assert_called_once_with(
+            f"Cannot hash PrimTS attention sources ({error}); bypassing the disk cache."
+        )
+        jit_spec.assert_not_called()
+        compile_fn.assert_not_called()
+
