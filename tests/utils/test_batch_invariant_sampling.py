@@ -233,6 +233,48 @@ def test_dispatcher_picks_are_members_of_the_space():
                         assert cfg in space, (N, eb, M, sm, row_output, cfg.describe())
 
 
+def test_b200_rule_picks_are_the_sweeps_and_constant_in_the_rows():
+    """The B200-class throughput rule: the picks the B200 whole-space sweep chose at the trainer shapes, the same at every row
+    count from the SM count up (a deployment compiles one kernel per (vocabulary, dtype, member) in the regime), and the
+    Rubin-class picks untouched."""
+    expect = {  # (N, elem_bytes, row_output) -> the pick on a 148-SM part at M >= 148
+        (151936, 4, True): "T512_R1_V4_RR",
+        (151936, 4, False): "T512_R1_V2_RR",
+        (151936, 2, True): "T512_R1_V8_RR",
+        (151936, 2, False): "T512_R1_V4_RR",
+        (128256, 4, True): "T128_R1_V4_C8",
+        (128256, 4, False): "T128_R1_V4_C8",
+        (128256, 2, True): "T512_R1_V4_RR",
+        (128256, 2, False): "T256_R1_V4_RR",
+        (65536, 4, True): "T128_R1_V4_C4",
+        (65536, 2, True): "T512_R1_V8_RR",
+        (65536, 2, False): "T256_R1_V4_RR",
+        (262144, 4, True): "T512_R1_V4_RR",
+        (262144, 2, True): "T128_R1_V8_C8",
+        (151643, 4, True): "T1024_R1_V1_RR",
+        (151643, 2, False): "T1024_R1_V1_RR",
+        (49155, 4, True): "T512_R1_V1_RR",
+        (49155, 2, False): "T512_R1_V1_RR",
+    }
+    for (N, eb, ro), want in expect.items():
+        for M in (152, 256, 1024, 4096, 16384):
+            for sm in (148, 152):
+                assert C.default_config(N, M, eb, sm, ro).describe() == want, (
+                    N,
+                    eb,
+                    ro,
+                    M,
+                    sm,
+                )
+    assert 152 < C.B200_FAMILY_SM_MAX <= 204
+    assert C.default_config(151936, 4096, 4, 204, True).describe() == "T1024_R1_V4_RR"
+    assert C.default_config(128256, 4096, 4, 204, True).describe() == "T256_R1_V4_C4"
+    assert C.default_config(151936, 4096, 2, 212, False).describe() == "T512_R1_V4_RR"
+    assert C.default_config(151936, 64, 4, 148, True) == C.default_config(
+        151936, 64, 4, 204, True
+    )
+
+
 def test_unsupported_inputs_raise_before_any_kernel():
     x = torch.zeros(4, 64, dtype=torch.bfloat16)
     with pytest.raises(bi.BatchInvariantUnsupportedError, match="lse.row"):

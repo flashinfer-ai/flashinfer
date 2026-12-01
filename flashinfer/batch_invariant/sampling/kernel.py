@@ -71,6 +71,34 @@ def _predicate(tXcX: cute.Tensor, M: Int64, N: Int32) -> cute.Tensor:
     return tXpX
 
 
+@cute.jit
+def _predicate_cols(
+    tXcX: cute.Tensor, row_ok, lim: Int32, vec: cutlass.Constexpr
+) -> cute.Tensor:
+    """The per-vector predicate of one block from two per-thread scalars: ``row_ok`` (the thread's row is within ``M``) and
+    ``lim = N - col0`` (``col0`` the column of the thread's first element of the block). Vector ``v`` covers the columns
+    ``col0 + v vec .. col0 + v vec + vec - 1`` and is present when ``v vec < lim``: ``N`` is a multiple of ``vec`` (the API's
+    vector rule), so a vector is wholly present or wholly absent, and the value is :func:`_predicate`'s ``(row, col) < (M, N)``
+    of the vector's first element, bit for bit. One compare against an immediate per vector instead of the 64-bit row compare,
+    the column compare and the coordinate arithmetic per vector (the vector-width-1 members of the odd vocabularies spent half
+    their instructions there)."""
+    tXpX = cute.make_rmem_tensor(
+        cute.make_layout(
+            (
+                cute.size(tXcX, mode=[0, 1]),
+                cute.size(tXcX, mode=[1]),
+                cute.size(tXcX, mode=[2]),
+            ),
+            stride=(cute.size(tXcX, mode=[2]), 0, 1),
+        ),
+        cutlass.Boolean,
+    )
+    for rest_v in cutlass.range_constexpr(tXpX.shape[0]):
+        for rest_k in cutlass.range_constexpr(tXpX.shape[2]):
+            tXpX[rest_v, 0, rest_k] = row_ok & (lim > rest_v * vec)
+    return tXpX
+
+
 def _select(cond, a, b):
     """``cond ? a : b`` on two values of one numeric type (``selp``; no arithmetic)."""
     ty = type(a)
@@ -144,6 +172,7 @@ class _RowLoader:
         thr_async=None,
         atom_async=None,
         cta_base=None,
+        row_ok=None,
     ):
         self.k, self.plan, self.coords = k, plan, coords
         self.mX, self.idX, self.tiler_mn, self.rg, self.M, self.N = (
@@ -166,6 +195,19 @@ class _RowLoader:
         self.ri_block = plan.reg_index("block")
         self.frags = {}
         self.nm = self.c = None
+        # with the thread's row flag the per-vector predicates take the cheap form (:func:`_predicate_cols`); without it (the
+        # draw / support kernels, whose tile rows are gathered) the coordinate form (:func:`_predicate`)
+        self.row_ok = row_ok
+
+    def predicate(self, kk, tXcX, vec=None):
+        """The per-vector predicate of this thread's vectors of block ``kk`` (``tXcX`` the thread's partition of the block's
+        coordinates; ``vec`` the copy's vector width, the loader's by default)."""
+        if self.row_ok is None:
+            return _predicate(tXcX, self.M, self.N)
+        lim = self.N - (self.k_global(kk) * BLOCK + self.coords["lane"] * V)
+        return _predicate_cols(
+            tXcX, self.row_ok, lim, vec if vec is not None else self.k.vec
+        )
 
     def key_for_block(self, kk):
         key = [0] * self.plan.n_reg
@@ -186,7 +228,7 @@ class _RowLoader:
         for kk in range(n):
             kg = self.k_global(kk)
             cX = cute.local_tile(self.idX, self.tiler_mn, (self.rg, kg))
-            pred = _predicate(self.thr_async.partition_S(cX), self.M, self.N)
+            pred = self.predicate(kk, self.thr_async.partition_S(cX))
             gT = self.thr_async.partition_S(
                 cute.local_tile(self.mX, self.tiler_mn, (self.rg, kg))
             )
@@ -215,7 +257,7 @@ class _RowLoader:
             if self.k.cfg.stage == "smem":
                 if not self._staged:
                     self._stage_all()
-                pred = _predicate(self.thr_async.partition_S(cX), self.M, self.N)
+                pred = self.predicate(kk, self.thr_async.partition_S(cX))
                 gT = self.thr_async.partition_S(
                     cute.local_tile(self.mX, self.tiler_mn, (self.rg, kg))
                 )
@@ -225,7 +267,7 @@ class _RowLoader:
                 fx = cute.make_fragment_like(gT)
                 cute.autovec_copy(dT, fx)
             else:
-                pred = _predicate(self.thr_x.partition_S(cX), self.M, self.N)
+                pred = self.predicate(kk, self.thr_x.partition_S(cX))
                 gX = self.thr_x.partition_S(
                     cute.local_tile(self.mX, self.tiler_mn, (self.rg, kg))
                 )
@@ -334,6 +376,132 @@ class _CutePeers(canon.Peers):
 # without the attribute. The temperature form STAYS a compile-time variant: folded as a runtime select, the plain kernels
 # inherited the per-row variant's cost (the host scale is a constant-bank operand in the plain kernel; the folded form loads the
 # dummy temperature and divides on the critical path before the sweep): +2-12 % on the plain softmax / log_probs cells on Rubin.
+
+
+def _n_reg_steps(plan) -> int:
+    """The plan's leading register-level steps (the elem fold and the thread's block factor): what a thread computes alone."""
+    n = 0
+    while n < len(plan.steps) and plan.steps[n].level == "reg":
+        n += 1
+    return n
+
+
+def _reg_steps(plan, state, start, fp):
+    """Plain Python (traced): the plan's register steps from ``start`` on, then the single remaining value."""
+    for i in range(start, _n_reg_steps(plan)):
+        state = canon.apply_step(plan, plan.steps[i], state, None, fp)
+    return state[plan.final_key]
+
+
+@cute.jit
+def _rr_partial(
+    k,
+    plan,
+    which: cutlass.Constexpr,
+    t: Int32,
+    w: Int32,
+    c_rank: Int32,
+    rg: Int32,
+    M: Int64,
+    N: Int32,
+    row_ok,
+    mX: cute.Tensor,
+    idX: cute.Tensor,
+    tiler_mn: cute.Shape,
+    thr_x,
+    atom_x,
+    nm: Float32,
+    c: Float32,
+) -> Float32:
+    """A live warp's thread-level partial of one pass of a re-reading member: the leaves loaded, the plan's register steps run
+    (the elem fold, then the thread's block factor), nothing else -- the lane / warp / cluster steps run outside, where every
+    warp takes part. ``which`` 0 = the max pass, 1 = the sum pass (``nm`` / ``c`` its shift and scale)."""
+    fp = CuteF32
+    coords = {"lane": t, "warp": w, "cta": c_rank, "grid": 0}
+    loader = _RowLoader(
+        k,
+        plan,
+        coords,
+        mX,
+        idX,
+        tiler_mn,
+        rg,
+        M,
+        N,
+        thr_x,
+        atom_x,
+        cta_base=c_rank * k.cfg.blocks_per_cta(k.N),
+        row_ok=row_ok,
+    )
+    if cutlass.const_expr(which == 0):
+        state, start = canon.init_state(plan, fp, loader.max_leaf)
+    else:
+        loader.nm, loader.c = nm, c
+        state, start = canon.init_state(plan, fp, loader.sum_leaf)
+    return _reg_steps(plan, state, start, fp)
+
+
+@cute.jit
+def _rr_outputs(
+    k,
+    t: Int32,
+    w: Int32,
+    c_rank: Int32,
+    rg: Int32,
+    M: Int64,
+    N: Int32,
+    row_ok,
+    mX: cute.Tensor,
+    mY: cute.Tensor,
+    idX: cute.Tensor,
+    tiler_mn: cute.Shape,
+    thr_x,
+    atom_x,
+    thr_y,
+    atom_y,
+    nm: Float32,
+    c: Float32,
+    inv_s: Float32,
+    nlg: Float32,
+):
+    """A live warp's row outputs (pass 3) of a re-reading member: the blocks re-read, the output elements formed and stored."""
+    fp = CuteF32
+    coords = {"lane": t, "warp": w, "cta": c_rank, "grid": 0}
+    loader = _RowLoader(
+        k,
+        k.plan_sum,
+        coords,
+        mX,
+        idX,
+        tiler_mn,
+        rg,
+        M,
+        N,
+        thr_x,
+        atom_x,
+        cta_base=c_rank * k.cfg.blocks_per_cta(k.N),
+        row_ok=row_ok,
+    )
+    loader.nm, loader.c = nm, c
+    for kk in cutlass.range_constexpr(k.kpw):
+        kg = loader.k_global(kk)
+        cY = cute.local_tile(idX, tiler_mn, (rg, kg))
+        pred_y = loader.predicate(kk, thr_y.partition_S(cY), k.vec_out)
+        gY = thr_y.partition_S(cute.local_tile(mY, tiler_mn, (rg, kg)))
+        fy = cute.make_fragment_like(gY)
+        _row_outputs(
+            k,
+            loader,
+            kk,
+            fy,
+            nm,
+            c,
+            inv_s if k.mode.probs else None,
+            nlg if k.mode.logprobs else None,
+            mY.element_type,
+            fp,
+        )
+        cute.copy(atom_y, fy, gY, pred=pred_y)
 
 
 class LSERowKernel:
@@ -542,6 +710,17 @@ class LSERowKernel:
             c = c_const
 
         # ===== pass 1: the row maximum (driven by the plan) =============================================================
+        # The three-pass re-reading members with 32 to 64 blocks per warp skip the leaf work of the warps whose whole block
+        # range lies beyond N (the padded tail of the Kp bucket: 13 of 32 warps at 151936 under T1024) and take the cheap per-vector
+        # predicate: the skipped warps' partial is the combine's identity either way (every leaf is absent), which they contribute to
+        # the lane / warp / cluster steps exactly as the computed one. Warp-uniform, so no divergence, and one branch region per pass
+        # around the whole unrolled block loop, so the loads inside it hoist as before (a branch per block did not). Every other
+        # member keeps the plain form: the register-kept members carry their fragments across the passes, the two-pass members at
+        # 512 threads lose a CTA per SM to the registers either change costs, the longer re-read forms lose 1.3-1.45x and the
+        # 16-block shares (49155 under T512, 65536 bf16) came out mixed (-7 % log_softmax, +15 % softmax): the regions' fixed cost.
+        skip = (
+            self.cfg.stage == "reread" and self.mode.row_output and 32 <= self.kpw <= 64
+        )
         loader = _RowLoader(
             self,
             self.plan_max,
@@ -558,16 +737,79 @@ class LSERowKernel:
             thr_async,
             atom_async,
             c_rank * self.cfg.blocks_per_cta(self.N),
+            row_ok=row_ok if skip else None,
         )
         peers = _CutePeers(xbuf, row_in_cta, w, lane_idx, cbuf, c_rank)
-        state, start = canon.init_state(self.plan_max, fp, loader.max_leaf)
-        m = canon.run(self.plan_max, state, start, peers, fp)
+        if cutlass.const_expr(skip):
+            first_blk = c_rank * self.cfg.blocks_per_cta(self.N) + w * self.kpw
+            live = (first_blk * BLOCK) < N
+            m_part = Float32(NEG_INF)
+            if live:
+                m_part = _rr_partial(
+                    self,
+                    self.plan_max,
+                    0,
+                    t,
+                    w,
+                    c_rank,
+                    rg,
+                    M,
+                    N,
+                    row_ok,
+                    mX,
+                    idX,
+                    tiler_mn,
+                    thr_x,
+                    atom_x,
+                    Float32(0.0),
+                    Float32(0.0),
+                )
+            m = canon.run(
+                self.plan_max,
+                {self.plan_max.final_key: m_part},
+                _n_reg_steps(self.plan_max),
+                peers,
+                fp,
+            )
+        else:
+            state, start = canon.init_state(self.plan_max, fp, loader.max_leaf)
+            m = canon.run(self.plan_max, state, start, peers, fp)
         nm = fp.neg(m)
 
         # ===== pass 2: the sum of exponentials (the same plan shape) ======================================================
         loader.nm, loader.c = nm, c
-        state, start = canon.init_state(self.plan_sum, fp, loader.sum_leaf)
-        s = canon.run(self.plan_sum, state, start, peers, fp)
+        if cutlass.const_expr(skip):
+            s_part = Float32(0.0)
+            if live:
+                s_part = _rr_partial(
+                    self,
+                    self.plan_sum,
+                    1,
+                    t,
+                    w,
+                    c_rank,
+                    rg,
+                    M,
+                    N,
+                    row_ok,
+                    mX,
+                    idX,
+                    tiler_mn,
+                    thr_x,
+                    atom_x,
+                    nm,
+                    c,
+                )
+            s = canon.run(
+                self.plan_sum,
+                {self.plan_sum.final_key: s_part},
+                _n_reg_steps(self.plan_sum),
+                peers,
+                fp,
+            )
+        else:
+            state, start = canon.init_state(self.plan_sum, fp, loader.sum_leaf)
+            s = canon.run(self.plan_sum, state, start, peers, fp)
 
         # ===== the per-row scalars ===========================================================================================
         lg2s = None
@@ -621,16 +863,41 @@ class LSERowKernel:
             )
             inv_s = inv_sum(fp, s) if cutlass.const_expr(self.mode.probs) else None
             nlg = fp.neg(lg2s) if cutlass.const_expr(self.mode.logprobs) else None
-            for kk in cutlass.range_constexpr(self.kpw):
-                kg = loader.k_global(kk)
-                cY = cute.local_tile(idX, tiler_mn, (rg, kg))
-                pred_y = _predicate(thr_y.partition_S(cY), M, N)
-                gY = thr_y.partition_S(cute.local_tile(mY, tiler_mn, (rg, kg)))
-                fy = cute.make_fragment_like(gY)
-                _row_outputs(
-                    self, loader, kk, fy, nm, c, inv_s, nlg, mY.element_type, fp
-                )
-                cute.copy(atom_y, fy, gY, pred=pred_y)
+            if cutlass.const_expr(skip):
+                if live:
+                    _rr_outputs(
+                        self,
+                        t,
+                        w,
+                        c_rank,
+                        rg,
+                        M,
+                        N,
+                        row_ok,
+                        mX,
+                        mY,
+                        idX,
+                        tiler_mn,
+                        thr_x,
+                        atom_x,
+                        thr_y,
+                        atom_y,
+                        nm,
+                        c,
+                        inv_s if inv_s is not None else Float32(0.0),
+                        nlg if nlg is not None else Float32(0.0),
+                    )
+            else:
+                for kk in cutlass.range_constexpr(self.kpw):
+                    kg = loader.k_global(kk)
+                    cY = cute.local_tile(idX, tiler_mn, (rg, kg))
+                    pred_y = loader.predicate(kk, thr_y.partition_S(cY), self.vec_out)
+                    gY = thr_y.partition_S(cute.local_tile(mY, tiler_mn, (rg, kg)))
+                    fy = cute.make_fragment_like(gY)
+                    _row_outputs(
+                        self, loader, kk, fy, nm, c, inv_s, nlg, mY.element_type, fp
+                    )
+                    cute.copy(atom_y, fy, gY, pred=pred_y)
 
         peers.finish()
         cute.arch.griddepcontrol_launch_dependents()

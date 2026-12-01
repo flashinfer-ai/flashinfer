@@ -298,6 +298,78 @@ def default_config(
     return _rule(int(N), int(M), int(elem_bytes), int(sm_count), bool(row_output))
 
 
+# The B200-class parts in the throughput regime (the 2026-12-01 whole-space sweep on the B200 at 256 .. 16384 rows x {49155,
+# 128256, 131072, 151643, 151936} x bf16 / f32, every member timed, CUPTI kernel time with L2 flushed). The parts disagree
+# physically here, so the rule is keyed by the SM count: the B200's 126 MB L2 holds a wave of re-read rows up to ~256 KB, so its
+# single-CTA re-read forms lead where the Rubin-class picks are register clusters; its unpadded long fp32 rows want the 8-CTA
+# register form of 128-thread CTAs (three per SM; the 256-thread 4-CTA pick compiles to 255 registers = one CTA per SM, 1.2-1.4x
+# slower); its padded rows (> 25 % of the tree) want 512 threads re-reading (1.1x over 1024), the two-pass members with 8-byte
+# vectors; its odd rows (vector width 1) want 128 elements per thread, re-reading (the register form spills; the cluster picks
+# were 1.6-1.7x off at 49155); its 1 MB fp32 rows the 512-thread re-read (the best member there, T128 x 8 CTAs with 1 KB kept per
+# thread, is outside the enumerated space). The picks do not depend on M within the regime, so a deployment compiles no more kernels.
+B200_FAMILY_SM_MAX = 180  # SM counts below this: the sm_100-class parts (B200 148, GB200 152); the Rubin-class parts keep the rule below
+B200_RULE_ROW_BYTES_MIN = (
+    128 * 1024
+)  # the sweeps' coverage starts here (shorter rows keep the general rule)
+B200_F32_CLUSTER_MIN = (
+    256 * 1024
+)  # fp32 rows from here take the 128-thread register cluster (the 65536-row sweep: C4 1.2-1.5x over the re-read)
+B200_CLUSTER_SHARE = (
+    64 * 1024
+)  # bytes of the row per CTA of that cluster (128 threads x 512 bytes kept): C4 at 256 KB, C8 at 512 KB
+B200_V1_ELEMS_PER_THREAD = 128  # odd rows: the thread count that gives this many elements per thread (T512 at Kp 256, T1024 at Kp 1024)
+
+
+def _rule_b200_tp(
+    N: int,
+    elem_bytes: int,
+    row_output: bool,
+    vec: int,
+    Kp: int,
+    row_bytes: int,
+    space,
+) -> Optional[LSEConfig]:
+    """The B200-class pick of the throughput regime, or None where the sweeps have no coverage (the general rule then applies).
+    Every pick is checked against the space (``None`` otherwise), so membership never depends on this branch."""
+
+    def member(T: int, v: int, stage: str, C: int = 1) -> Optional[LSEConfig]:
+        cfg = LSEConfig(T, 1, v, stage, C)
+        return cfg if cfg.is_valid(N) and cfg in space else None
+
+    if vec == 1:  # odd rows: 128 elements per thread, single CTA, re-read
+        return member(_clamp_T(Kp * BLOCK // B200_V1_ELEMS_PER_THREAD, Kp), 1, "reread")
+    if row_bytes < B200_RULE_ROW_BYTES_MIN:
+        return None
+    short_vec = min(
+        vec, 8 // elem_bytes
+    )  # 8-byte vectors: the two-pass members' best at every swept row length
+    if (
+        Kp - num_blocks(N)
+    ) > TP_PAD_MAX * Kp:  # the padded classes: 512 threads re-reading
+        return member(512, vec if row_output else short_vec, "reread")
+    C = pow2ceil(
+        -(-row_bytes // B200_CLUSTER_SHARE)
+    )  # the 128-thread register cluster at 64 KB per CTA
+    if elem_bytes >= 4:
+        if row_bytes < B200_F32_CLUSTER_MIN:
+            return None  # fp32 rows under 256 KB: no coverage
+        if C <= 8:
+            return member(
+                128, vec, "regs", C
+            )  # 256 KB rows C4, 512 KB rows C8 (1.2-1.5x over the 256-thread picks)
+        return member(
+            512, vec, "reread"
+        )  # 1 MB rows: the re-read single CTA (the 16-CTA cluster is 1.4x slower)
+    if C > 4:  # 16-bit rows beyond 256 KB: the 8-CTA register form
+        return member(128, vec, "regs", 8)
+    # 16-bit rows up to 256 KB: the 512-thread re-read for the row outputs -- with 8-byte vectors where the kernel skips its dead
+    # warps (the 512-block bucket and up: the 8-byte member leads the 16-byte one by 4-7 % at 100000 / 128256 / 131072), the
+    # 16-byte ones below (65536: the 16-byte member leads by 1-10 %) -- and the 256-thread 8-byte re-read for the scalars
+    if row_output:
+        return member(512, short_vec if Kp >= 512 else vec, "reread")
+    return member(256, short_vec, "reread")
+
+
 @functools.lru_cache(maxsize=65536)
 def _rule(
     N: int, M: int, elem_bytes: int, sm: int, row_output: bool = True
@@ -347,6 +419,10 @@ def _rule(
                 return cand
             C //= 2
     else:
+        if sm < B200_FAMILY_SM_MAX:
+            cand = _rule_b200_tp(N, elem_bytes, row_output, vec, Kp, row_bytes, space)
+            if cand is not None:
+                return cand
         share = ROW_OUT_SHARE if row_output else ROW_SCALAR_SHARE
         C = min(TP_MAX_CLUSTER, max(1, pow2ceil(-(-row_bytes // share))))
         if (Kp - num_blocks(N)) > TP_PAD_MAX * Kp:
