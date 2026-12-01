@@ -23,6 +23,7 @@ from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 from ....batch_invariant import canon
 from ..blocks.correction import fold_group
+from ..blocks.mma import first_key
 from ..blocks.operands import ACC_DTYPE
 from ..plan import (
     F_CHUNK_HI,
@@ -573,6 +574,13 @@ class SwapsKernel:
                     o_prod,
                     mDesc[(u, F_TILE_LO)],
                     mDesc[(u, F_TILE_HI)],
+                    first_key(
+                        st,
+                        mDesc[(u, F_KVLEN)],
+                        mDesc[(u, F_QLEN)],
+                        mDesc[(u, F_QTOK0)],
+                        window_left,
+                    ),
                     mDesc[(u, F_KVLEN)],
                 )
             cute.arch.griddepcontrol_launch_dependents()
