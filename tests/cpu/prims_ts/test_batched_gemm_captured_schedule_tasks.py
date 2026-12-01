@@ -1458,20 +1458,16 @@ def test_ldgsts_sfb_relay_commits_each_load_without_drain():
     )
 
     assert not smem_sfb.pipeline_config.advance_on_acquire
-    entries = (
-        load_sfb.head_schedule_list
-        + load_sfb.loop_schedule_list
-        + load_sfb.tail_schedule_list
+    assert not any(
+        step.label in ("drain_loop", "drain_tail") for step in _steps(_body(load_sfb))
     )
-    assert not any(entry[-1] in ("drain_loop", "drain_tail") for entry in entries)
-    loop_entries = [
-        entry for entry in load_sfb.loop_schedule_list if entry[0] is smem_sfb
-    ]
-    assert [entry[1] for entry in loop_entries][-2:] == [
+    _, loop, _ = _k_tile_phases(load_sfb)
+    loop_steps = [step for step in loop if step.memory_resource is smem_sfb]
+    assert [step.schedule_stage for step in loop_steps][-2:] == [
         ScheduleStage.ProducerWork,
         ScheduleStage.ProducerCommit,
     ]
-    assert loop_entries[-2][-1] == "load_sfb_tile"
+    assert loop_steps[-2].label == "load_sfb_tile"
 
 
 @pytest.mark.cpu_only

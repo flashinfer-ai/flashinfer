@@ -62,6 +62,8 @@ from cutlass.experimental.task_scheduling.resources import (
     TileSchedulerConfig,
     WorkQueue,
 )
+from cutlass.experimental.task_scheduling.schedule_builder import DomainLoop, Step
+from cutlass.experimental.task_scheduling.task import Task
 from cutlass.experimental.task_scheduling.task_manager import TaskManager
 
 from .batched_gemm_config import (
@@ -356,13 +358,126 @@ def _verify_rank_gated_register_donation(tasks) -> None:
         )
 
 
+# CUTLASS DSL 4.7/4.8 Tasks lower their schedule tree to flat head/loop/tail
+# lists and drop it; 4.9+ Tasks keep only the tree.
+_HAS_SCHEDULE_TREE = hasattr(Task, "_all_steps")
+
+
+def _schedule_sections(task):
+    """Return ``task``'s ``(head, loop, tail)`` ``(resource, stage, label)`` events.
+
+    Loop events run inside the task's domain loop; head and tail events run
+    before and after it, matching the DSL 4.7/4.8 flat schedule lists.
+    """
+    if not _HAS_SCHEDULE_TREE:
+        return tuple(
+            [(entry[0], entry[1], entry[-1]) for entry in entries]
+            for entries in (
+                task.head_schedule_list,
+                task.loop_schedule_list,
+                task.tail_schedule_list,
+            )
+        )
+    from cutlass.experimental.task_scheduling.schedule_builder import _child_nodes
+
+    head, loop, tail = [], [], []
+    seen_domain_loop = False
+
+    def walk(nodes, in_domain_loop):
+        nonlocal seen_domain_loop
+        for node in nodes:
+            if isinstance(node, Step):
+                section = loop if in_domain_loop else tail if seen_domain_loop else head
+                section.append((node.memory_resource, node.schedule_stage, node.label))
+            elif isinstance(node, DomainLoop):
+                seen_domain_loop = True
+                walk(node.body, True)
+            else:
+                walk(_child_nodes(node), in_domain_loop)
+
+    walk(task.schedule.body, False)
+    return head, loop, tail
+
+
+def _fused_member_commit_demotions(task, events) -> list[int]:
+    """Indices of FusedMerge member commits that do not complete their round.
+
+    ``events`` holds ``(resource, stage, round_key)`` per schedule event. The
+    member commits of one round must share ``round_key``; only the last one
+    completes the round for the wheel's schedule printer.
+    """
+    groups = {}
+    for resource, stage, _ in events:
+        group = getattr(resource, "pipeline_group", None)
+        if (
+            stage == ScheduleStage.ProducerCommit
+            and isinstance(group, (DenseTmaPipelineGroup, LdgstsPipelineGroup))
+            and group.mode == PipelineGroupMode.FusedMerge
+        ):
+            groups.setdefault(id(group), (group, set()))[1].add(id(resource))
+    demotions = []
+    for group, members in groups.values():
+        if len(members) < 2:
+            continue
+        if members != {id(member) for member in group.members}:
+            raise ValueError(f"Incomplete fused producer round in {task.name}")
+        pending = {}
+        for index, (resource, stage, round_key) in enumerate(events):
+            if (
+                stage != ScheduleStage.ProducerCommit
+                or getattr(resource, "pipeline_group", None) is not group
+            ):
+                continue
+            if id(resource) in pending:
+                raise ValueError(f"Duplicate fused member commit in {task.name}")
+            pending[id(resource)] = index
+            if len(pending) == len(members):
+                if any(events[i][2] != round_key for i in pending.values()):
+                    raise ValueError(f"Mismatched fused commit guards in {task.name}")
+                demotions.extend(i for i in pending.values() if i != index)
+                pending.clear()
+        if pending:
+            raise ValueError(f"Incomplete fused producer round in {task.name}")
+    return demotions
+
+
 class _BatchedGemmTaskManager(TaskManager):
     def _print_task_schedules(self) -> None:
         # The wheel's linear printer counts committing tasks, whereas its
-        # exhaustive checker counts FusedMerge members. A dense pair loader
+        # exhaustive checker counts FusedMerge members. A pair loader
         # commits both members from one task: only the last commit completes
-        # that task's round. Normalize copies for the printer only; retain the
+        # that task's round. Normalize the printer's input only; retain the
         # original member commits for code generation and exhaustive checking.
+        if not _HAS_SCHEDULE_TREE:
+            self._print_flat_task_schedules()
+            return
+        # The 4.9+ printer imports expand_task when called, so swapping the
+        # module attribute scopes the normalization to this call.
+        from cutlass.experimental.task_scheduling import exhaustive_checker
+
+        expand_task = exhaustive_checker.expand_task
+
+        def expand_for_display(task, **kwargs):
+            ops = list(expand_task(task, **kwargs))
+            events = [
+                (
+                    op.resource,
+                    op.schedule_stage,
+                    (op.phase, op.domain_entry, op.domain_iteration),
+                )
+                for op in ops
+            ]
+            for i in _fused_member_commit_demotions(task, events):
+                ops[i] = replace(ops[i], schedule_stage=ScheduleStage.ProducerAuxWork)
+            return ops
+
+        exhaustive_checker.expand_task = expand_for_display
+        try:
+            super()._print_task_schedules()
+        finally:
+            exhaustive_checker.expand_task = expand_task
+
+    def _print_flat_task_schedules(self) -> None:
         tasks = self.tasks
         display_tasks = []
         for task in tasks:
@@ -373,60 +488,15 @@ class _BatchedGemmTaskManager(TaskManager):
                 "tail_schedule_list",
             ):
                 entries = list(getattr(task, attr))
-                groups = {}
-                for entry in entries:
-                    resource, stage = entry[:2]
-                    group = getattr(resource, "pipeline_group", None)
-                    if (
-                        stage == ScheduleStage.ProducerCommit
-                        and isinstance(group, DenseTmaPipelineGroup)
-                        and group.mode == PipelineGroupMode.FusedMerge
-                    ):
-                        groups.setdefault(id(group), (group, set()))[1].add(
-                            id(resource)
-                        )
-                for group, members in groups.values():
-                    if len(members) < 2:
-                        continue
-                    if members != {id(member) for member in group.members}:
-                        raise ValueError(
-                            f"Incomplete fused producer round in {task.name}"
-                        )
-                    pending = {}
-                    for index, entry in enumerate(entries):
-                        resource, stage = entry[:2]
-                        if (
-                            stage != ScheduleStage.ProducerCommit
-                            or getattr(resource, "pipeline_group", None) is not group
-                        ):
-                            continue
-                        if id(resource) in pending:
-                            raise ValueError(
-                                f"Duplicate fused member commit in {task.name}"
-                            )
-                        pending[id(resource)] = index
-                        if len(pending) == len(members):
-                            # Loop guards must agree before these events can
-                            # be treated as one round in the display model.
-                            if attr == "loop_schedule_list" and any(
-                                entries[i][3] != entry[3] for i in pending.values()
-                            ):
-                                raise ValueError(
-                                    f"Mismatched fused commit guards in {task.name}"
-                                )
-                            for i in pending.values():
-                                if i != index:
-                                    old = entries[i]
-                                    entries[i] = (
-                                        old[0],
-                                        ScheduleStage.ProducerAuxWork,
-                                        *old[2:],
-                                    )
-                            pending.clear()
-                    if pending:
-                        raise ValueError(
-                            f"Incomplete fused producer round in {task.name}"
-                        )
+                # Only loop entries carry an iteration guard.
+                is_loop = attr == "loop_schedule_list"
+                events = [
+                    (entry[0], entry[1], entry[3] if is_loop else None)
+                    for entry in entries
+                ]
+                for i in _fused_member_commit_demotions(task, events):
+                    old = entries[i]
+                    entries[i] = (old[0], ScheduleStage.ProducerAuxWork, *old[2:])
                 setattr(display, attr, entries)
             display_tasks.append(display)
         try:
@@ -519,7 +589,12 @@ class _BatchedGemmTaskManager(TaskManager):
         # scheduler instead has one publishing warp and local CTA consumers.
         assert len(queues) == 1, "Queued static tasks must share one WorkQueue"
         queue = next(iter(queues.values()))
-        assert all(task.is_persistent for task in self.tasks)
+        assert all(
+            task._find_work_tile_loop() is not None
+            if _HAS_SCHEDULE_TREE
+            else task.is_persistent
+            for task in self.tasks
+        )
         producers = [task for task in self.tasks if queue in task.dst_resources]
         assert len(producers) == 1, "Queued static requires one scheduler task"
         producer = producers[0]
@@ -527,14 +602,12 @@ class _BatchedGemmTaskManager(TaskManager):
         auxiliary = {ScheduleStage.ConsumerAuxWork, ScheduleStage.ProducerAuxWork}
         for task in self.tasks:
             assert queue in task.src_resources
+            head, loop, tail = _schedule_sections(task)
             assert not any(
                 resource is queue and stage not in auxiliary
-                for resource, stage, *_ in task.head_schedule_list
-                + task.loop_schedule_list
+                for resource, stage, _ in head + loop
             ), "WorkQueue operations must be in the tail"
-            stages = [
-                entry[1] for entry in task.tail_schedule_list if entry[0] is queue
-            ]
+            stages = [stage for resource, stage, _ in tail if resource is queue]
             expected = (
                 [
                     ScheduleStage.ProducerAcquire,
@@ -555,16 +628,15 @@ class _BatchedGemmTaskManager(TaskManager):
         result = set()
         for task in self.tasks:
             waits, releases = set(), set()
-            for entry in (
-                task.head_schedule_list
-                + task.loop_schedule_list
-                + task.tail_schedule_list
-            ):
-                resource, stage = entry[:2]
+            head, loop, tail = _schedule_sections(task)
+            for resource, stage, _ in head + loop + tail:
                 affected = {resource, *getattr(resource, "members", ())}
-                if stage == ScheduleStage.ConsumerWait:
+                # Early-exit kernels call this under a runtime ``if``, where
+                # newer DSLs reject container writes guarded by a plain Python
+                # condition unless it is declared trace-time invariant.
+                if cutlass.const_expr(stage == ScheduleStage.ConsumerWait):
                     waits.update(affected)
-                elif stage == ScheduleStage.ConsumerRelease:
+                elif cutlass.const_expr(stage == ScheduleStage.ConsumerRelease):
                     releases.update(affected)
             result.update(waits - releases)
         return result
@@ -574,12 +646,8 @@ class _BatchedGemmTaskManager(TaskManager):
         # wheel's check only recognizes literal member schedule entries.
         for task in self.tasks:
             scheduled = set()
-            for entry in (
-                task.head_schedule_list
-                + task.loop_schedule_list
-                + task.tail_schedule_list
-            ):
-                resource = entry[0]
+            head, loop, tail = _schedule_sections(task)
+            for resource, _, _ in head + loop + tail:
                 scheduled.add(id(resource))
                 scheduled.update(id(m) for m in getattr(resource, "members", ()))
             for resource in task.src_resources + task.dst_resources:

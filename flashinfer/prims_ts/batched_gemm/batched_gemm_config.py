@@ -3029,11 +3029,14 @@ def _pack_warp_layout(cfg: BatchedGemmConfig, layout: _WarpOrder) -> None:
                 raise ValueError(f"{name} specifies an inactive loader")
             operand = name.removeprefix("num_load_").removesuffix("_warps")
             routed_operand = "b" if cfg.is_swap_ab else "a"
-            is_routed = (
-                cfg.has_routed_sfs and operand == f"sf{routed_operand}"
-                if operand.startswith("sf")
-                else cfg.has_routed_act and operand == routed_operand
-            )
+            # A conditional expression with short-circuit arms segfaults
+            # CPython under the CuTe DSL trace-time (pyir) bytecode rewriter.
+            if operand.startswith("sf"):
+                is_routed = (
+                    bool(cfg.has_routed_sfs) and operand == f"sf{routed_operand}"
+                )
+            else:
+                is_routed = bool(cfg.has_routed_act) and operand == routed_operand
             if requested != 1 and not is_routed:
                 raise ValueError(
                     f"{name} supports one warp for a non-routed TMA loader; "

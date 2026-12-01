@@ -35,7 +35,7 @@ from cutlass.experimental.task_scheduling.resources import (
     TaskLocalVariable,
     WorkQueue,
     WorkTileInfo,
-    consumer_work,
+    consumer_work as consumer_work_decorator,
     producer_work,
 )
 from cutlass.utils.dynamic_persistent_tile_scheduler import (
@@ -512,7 +512,7 @@ class ProxyClusterBarrierResource(MemoryResource):
         ):
             prims.fence_proxy_async_release_sync_restrict()
 
-    @consumer_work(returns=consumer_stage_idx)
+    @consumer_work_decorator(returns=consumer_stage_idx)
     @cute.jit
     def consumer_work(self, stage_info: StageInfo) -> cutlass.Int32:
         """Make cross-CTA SMEM writes visible and publish the ready stage."""
@@ -522,8 +522,9 @@ class ProxyClusterBarrierResource(MemoryResource):
             prims.fence_proxy_async_acquire_sync_restrict()
         return stage_info.stage_idx
 
+    @consumer_work_decorator(work_attrs=WorkAttr.AUXILIARY)
     @cute.jit
-    def consumer_aux_work(self, stage_info: StageInfo) -> None:
+    def acquire_sf_copy_visibility(self, stage_info: StageInfo) -> None:
         """Acquire visibility for SF copy tasks; MMA owns the proxy release."""
         if cutlass.const_expr(
             not (self.cfg.routed_native_sfa and self.cfg.fuse_operand_sf_loads)
@@ -606,12 +607,16 @@ class StaticBatchedGemmWorkQueue(BatchedGemmWorkQueue):
         cute.arch.fence_proxy("async.shared", space="cta")
         prims.barrier_cta_sync(barrier_id=4, thread_count=32)
 
-    @consumer_work(returns=("work_tile",), work_attrs=WorkAttr.AUXILIARY)
     @cute.jit
-    def advance_static_tile(self, stage_info):
+    def _advance_static_tile_impl(self):
         self.tile_scheduler.advance_to_next_work()
         tile = self.tile_scheduler.get_current_work()
         return WorkTileInfo(tile.tile_idx, tile.is_valid_tile)
+
+    @consumer_work_decorator(returns=("work_tile",), work_attrs=WorkAttr.AUXILIARY)
+    @cute.jit
+    def advance_static_tile(self, stage_info):
+        return self._advance_static_tile_impl()
 
     @cute.jit
     def producer_tail(self):
