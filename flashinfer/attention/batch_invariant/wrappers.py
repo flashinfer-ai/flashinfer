@@ -1737,8 +1737,6 @@ class BatchInvariantAttention:
         if self.graph and self._frozen_run is None:
             # frozen once every check has passed: a refused first run() leaves the wrapper as it was
             self._frozen_run = asked
-        if self.graph and lowbit and not th and self._frozen_scales is None:
-            self._frozen_scales = (c, vs)
         engine._run_attention_validated(
             self._planned,
             q,
@@ -1758,6 +1756,9 @@ class BatchInvariantAttention:
             sinks=sinks,
             **lowbit_kw,
         )
+        if self.graph and lowbit and not th and self._frozen_scales is None:
+            # the launch constants of the kernels a capture holds: frozen by the first launch that was issued
+            self._frozen_scales = (c, vs)
         if not return_lse:
             return out
         if lse_layout == "NH":
