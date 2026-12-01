@@ -4216,7 +4216,7 @@ def _w4a16_fp32_fixture(num_tokens=8):
     return x, w1, w2, s1, s2, ids, scales, limit
 
 
-def _w4a16_fp32_reference(fixture, activation_type, ep_size=1, ep_rank=0):
+def _w4a16_fp32_reference(fixture, activation_type, ep_size=1, ep_rank=0, biases=None):
     x, w1, w2, s1, s2, ids, scales, limit = fixture
     # Decode the original (not interleaved) packed weights independently of
     # CUTLASS. These power-of-two scales and E2M1 values are exact in BF16.
@@ -4226,14 +4226,20 @@ def _w4a16_fp32_reference(fixture, activation_type, ep_size=1, ep_rank=0):
     local_experts = w1.shape[0] // ep_size
     for expert in range(ep_rank * local_experts, (ep_rank + 1) * local_experts):
         rows, slots = torch.where(ids == expert)
-        up, gate = (x[rows].double() @ w1[expert].t()).chunk(2, dim=-1)
+        fc1 = x[rows].double() @ w1[expert].t()
+        if biases is not None:
+            fc1 += biases[0][expert].double()
+        up, gate = fc1.chunk(2, dim=-1)
         act = F.silu(gate)
         if activation_type == ActivationType.SwigluStep:
             act = act.clamp(max=limit[expert].item())
             up = up.clamp(-limit[expert].item(), limit[expert].item())
         # FC1/FC2 retain FP32 outputs, but the FC2 input still rounds to BF16.
         act = (act * up).bfloat16().double()
-        result[rows] += (act @ w2[expert].t()) * scales[rows, slots, None].double()
+        fc2 = act @ w2[expert].t()
+        if biases is not None:
+            fc2 += biases[1][expert].double()
+        result[rows] += fc2 * scales[rows, slots, None].double()
     return result
 
 
@@ -4246,6 +4252,7 @@ def _run_w4a16_fp32_fixture(
     ep_rank=0,
     use_fused_finalize=False,
     use_workspace=False,
+    biases=None,
 ):
     x, w1, w2, s1, s2, ids, scales, limit = fixture
     n = w2.shape[-1] * 2
@@ -4281,6 +4288,11 @@ def _run_w4a16_fp32_fixture(
             use_w4_group_scaling=True,
             use_fused_finalize=use_fused_finalize,
         )
+        if biases is not None:
+            kwargs["fc1_expert_biases"] = torch.cat(
+                (biases[0][:, start:end], biases[0][:, n + start : n + end]), dim=1
+            )[expert_slice].contiguous()
+            kwargs["fc2_expert_biases"] = biases[1][expert_slice].contiguous()
         workspace = None
         if use_workspace:
             ws_bytes = fused_moe.cutlass_fused_moe_workspace_size(
@@ -4333,7 +4345,10 @@ def test_moe_bf16_mxfp4_hopper_fp32_reference(
     out = _run_w4a16_fp32_fixture(
         fixture, activation_type, ep_size=ep_size, ep_rank=ep_rank, use_workspace=True
     )
-    torch.testing.assert_close(out.double(), ref, atol=1e-6, rtol=1e-4)
+    # FP32 activation math can straddle a BF16 rounding midpoint relative to
+    # the FP64 reference; FC2 propagates that one-ULP activation difference.
+    # The TP regression below retains a stricter check for premature GEMM rounding.
+    torch.testing.assert_close(out.double(), ref, atol=1e-4, rtol=1e-2)
 
 
 @pytest.mark.skipif(
@@ -4349,6 +4364,43 @@ def test_moe_bf16_mxfp4_hopper_fp32_tp4_tp8():
     for out in outputs.values():
         torch.testing.assert_close(out.double(), ref, atol=1e-6, rtol=1e-4)
     torch.testing.assert_close(outputs[4], outputs[8], atol=1e-6, rtol=1e-4)
+    bf16 = _run_w4a16_fp32_fixture(fixture, activation, output_dtype=torch.bfloat16)
+    assert not torch.allclose(bf16.double(), ref, atol=1e-6, rtol=1e-4)
+
+
+@pytest.mark.skipif(
+    not is_sm90a_supported(torch.device("cuda")), reason="W4A16 FP32 requires SM90"
+)
+def test_moe_bf16_mxfp4_hopper_fp32_bias():
+    fixture = _w4a16_fp32_fixture(33)
+    x, w1, w2, *_ = fixture
+    e, n, k = w1.shape[0], w2.shape[-1] * 2, x.shape[1]
+    # Distinct, nonzero up/gate and per-expert biases also check the FC1 layout.
+    b1 = (
+        torch.arange(e * 2 * n, device=x.device).reshape(e, 2 * n) % 17 - 8
+    ).float() / 256
+    b2 = (torch.arange(e * k, device=x.device).reshape(e, k) % 13 - 6).float() / 1024
+    biases = (b1, b2)
+    activation = ActivationType.Swiglu
+    ref = _w4a16_fp32_reference(fixture, activation, biases=biases)
+    out = _run_w4a16_fp32_fixture(fixture, activation, biases=biases)
+    torch.testing.assert_close(out.double(), ref, atol=1e-4, rtol=1e-2)
+    without_bias = _run_w4a16_fp32_fixture(fixture, activation)
+    assert not torch.allclose(out, without_bias, atol=1e-4, rtol=1e-2)
+
+
+@pytest.mark.skipif(
+    not is_sm90a_supported(torch.device("cuda")), reason="W4A16 FP32 requires SM90"
+)
+def test_moe_bf16_mxfp4_hopper_fp32_autotune():
+    fixture = _w4a16_fp32_fixture(33)
+    activation = ActivationType.Swiglu
+    ref = _w4a16_fp32_reference(fixture, activation)
+    eager = _run_w4a16_fp32_fixture(fixture, activation)
+    with autotune(True):
+        tuned = _run_w4a16_fp32_fixture(fixture, activation)
+    torch.testing.assert_close(tuned.double(), ref, atol=1e-4, rtol=1e-2)
+    torch.testing.assert_close(tuned, eager, atol=1e-6, rtol=1e-4)
 
 
 @pytest.mark.skipif(

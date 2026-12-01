@@ -1641,10 +1641,12 @@ def cutlass_fused_moe(
             - gemm2 per-local-expert residual scale, including the fixed ``2^6`` compensation
 
     fc1_expert_biases : Optional[torch.Tensor]
-        GEMM1 biases for each expert.
+        GEMM1 biases for each expert. Must have dtype ``output_dtype``;
+        SM90 W4A16 FP32 output therefore requires FP32 biases.
 
     fc2_expert_biases : Optional[torch.Tensor]
-        GEMM2 biases for each expert.
+        GEMM2 biases for each expert. Must have dtype ``output_dtype``;
+        SM90 W4A16 FP32 output therefore requires FP32 biases.
 
     input_sf : Optional[torch.Tensor]
         Input scaling factor for quantization.
