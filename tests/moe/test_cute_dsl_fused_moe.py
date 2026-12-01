@@ -2610,6 +2610,9 @@ class TestCuteDslMoeW4A16:
 
         # Launch back-to-back waves of short-lived threads on CU_STREAM_PER_THREAD
         # exiting without synchronizing so recycled thread IDs overlap queued GPU work.
+        # PyTorch's caching allocator keys free blocks by raw stream handle (2),
+        # so retain per-call workspaces until synchronization prevents cross-thread
+        # scratch reuse while keeping PTDS scheduler counter retirement concurrent.
         num_waves = 6
         threads_per_wave = len(batches)
         outs = [
@@ -2617,6 +2620,15 @@ class TestCuteDslMoeW4A16:
             for _ in range(num_waves * threads_per_wave)
         ]
         errors: list[BaseException] = []
+        retained_workspaces: list[object] = []
+        ws_lock = threading.Lock()
+        orig_get_workspace = moe_w4a16._get_workspace
+
+        def retaining_get_workspace(*args, **kwargs):
+            ws = orig_get_workspace(*args, **kwargs)
+            with ws_lock:
+                retained_workspaces.append(ws)
+            return ws
 
         def worker(out_idx: int, batch_idx: int) -> None:
             try:
@@ -2628,20 +2640,25 @@ class TestCuteDslMoeW4A16:
             except BaseException as exc:  # pragma: no cover - surfaced below
                 errors.append(exc)
 
-        for wave in range(num_waves):
-            workers = [
-                threading.Thread(
-                    target=worker,
-                    args=(wave * threads_per_wave + idx, idx),
-                )
-                for idx in range(threads_per_wave)
-            ]
-            for t in workers:
-                t.start()
-            for t in workers:
-                t.join()
+        moe_w4a16._get_workspace = retaining_get_workspace
+        try:
+            for wave in range(num_waves):
+                workers = [
+                    threading.Thread(
+                        target=worker,
+                        args=(wave * threads_per_wave + idx, idx),
+                    )
+                    for idx in range(threads_per_wave)
+                ]
+                for t in workers:
+                    t.start()
+                for t in workers:
+                    t.join()
 
-        torch.cuda.synchronize()
+            torch.cuda.synchronize()
+        finally:
+            moe_w4a16._get_workspace = orig_get_workspace
+            retained_workspaces.clear()
         assert not errors, f"Worker thread errors: {errors}"
         for wave in range(num_waves):
             for idx in range(threads_per_wave):

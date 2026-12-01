@@ -553,3 +553,57 @@ def test_w4a16_peer_device_config_epilogue_scales(monkeypatch, request):
     finally:
         peer_layer.destroy()
         local_layer.destroy()
+
+
+@pytest.mark.arch_blackwell
+def test_w4a16_aliased_workspace_epilogue_scales(monkeypatch, request):
+    """Passing a workspace epilogue buffer as one scale while another uses the
+    fallback-copy path must preserve the original aliased scale value."""
+    import torch
+
+    from flashinfer.moe_ep import MoEEpTensors
+
+    _require_blackwell()
+    monkeypatch.setenv("MEGA_NO_DIST", "1")
+    request.getfixturevalue("w4a16_single_rank_runtime")
+
+    layer, problem = _single_rank_layer("w4a16")
+    ref_layer, _ = _single_rank_layer("w4a16")
+    try:
+        num_experts = problem["num_experts"]
+        batch = _random_batch(problem, seed=89, num_tokens=32)
+        layer.warmup(batch)
+        ref_layer.warmup(batch)
+
+        ws = layer._workspace
+        ws.fc2_alpha.fill_(2.0)
+        noncontig_fc2 = torch.full(
+            (2 * num_experts,), 3.0, dtype=torch.float32, device="cuda"
+        )[::2]
+        assert not noncontig_fc2.is_contiguous()
+        t_aliased = MoEEpTensors(
+            hidden_states=batch.hidden_states,
+            topk_ids=batch.topk_ids,
+            topk_weights=batch.topk_weights,
+            fc1_alpha=ws.fc2_alpha,
+            fc2_alpha=noncontig_fc2,
+        )
+        y_aliased = layer.forward(t_aliased).clone()
+
+        t_ref = MoEEpTensors(
+            hidden_states=batch.hidden_states,
+            topk_ids=batch.topk_ids,
+            topk_weights=batch.topk_weights,
+            fc1_alpha=torch.full(
+                (num_experts,), 2.0, dtype=torch.float32, device="cuda"
+            ),
+            fc2_alpha=torch.full(
+                (num_experts,), 3.0, dtype=torch.float32, device="cuda"
+            ),
+        )
+        y_ref = ref_layer.forward(t_ref).clone()
+        torch.cuda.synchronize()
+        assert torch.equal(y_aliased, y_ref)
+    finally:
+        layer.destroy()
+        ref_layer.destroy()

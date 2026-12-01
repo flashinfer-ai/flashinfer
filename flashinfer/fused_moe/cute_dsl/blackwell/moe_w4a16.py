@@ -9,6 +9,7 @@ import threading
 from typing import Dict, List, Optional, Tuple
 import weakref
 
+import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
@@ -63,8 +64,36 @@ _sched_counter_lock = threading.RLock()
 _sched_counters_by_stream: Dict[Tuple[int, int], torch.Tensor] = {}
 _sched_per_thread = threading.local()
 _retired_sched_counters: List[Tuple[torch.Tensor, torch.cuda.Event]] = []
-# Exclusive, never-reused pre-zeroed capture slots per device: [tensor, next_idx].
-_sched_capture_pools: Dict[int, list] = {}
+
+
+class _CaptureCounterPool:
+    """Per-device O(1) pool of pre-zeroed exclusive counter slots for graphs."""
+
+    __slots__ = (
+        "active_chunk",
+        "next_idx",
+        "ready_chunks",
+        "retired_chunks",
+        "remaining",
+        "init_stream",
+        "_raw_stream",
+        "refill_lock",
+    )
+
+    def __init__(self) -> None:
+        self.active_chunk: Optional[torch.Tensor] = None
+        self.next_idx: int = 0
+        self.ready_chunks: List[torch.Tensor] = []
+        # Keep exhausted backing chunks alive for live captured graphs without
+        # ever scanning them on future eager or capture acquisitions.
+        self.retired_chunks: List[torch.Tensor] = []
+        self.remaining: int = 0
+        self.init_stream: Optional[torch.cuda.ExternalStream] = None
+        self._raw_stream: Optional[cuda.CUstream] = None
+        self.refill_lock = threading.Lock()
+
+
+_sched_capture_pools: Dict[int, _CaptureCounterPool] = {}
 
 
 class _PerThreadSchedCounter:
@@ -116,34 +145,66 @@ def _is_stream_capturing(device: torch.device) -> bool:
         return torch.cuda.is_current_stream_capturing()
 
 
+def _get_or_create_capture_pool(dev_idx: int) -> _CaptureCounterPool:
+    with _sched_counter_lock:
+        pool = _sched_capture_pools.get(dev_idx)
+        if pool is None:
+            pool = _CaptureCounterPool()
+            _sched_capture_pools[dev_idx] = pool
+        return pool
+
+
 def _ensure_capture_pool(device: torch.device, dev_idx: int) -> None:
     """Keep pre-zeroed exclusive counter slots ready outside graph capture."""
+    pool = _get_or_create_capture_pool(dev_idx)
     with _sched_counter_lock:
-        pools = _sched_capture_pools.get(dev_idx)
-        remaining = sum(chunk.size(0) - idx for chunk, idx in pools) if pools else 0
-        if remaining >= _SCHED_CAPTURE_POOL_REFILL:
+        if pool.remaining >= _SCHED_CAPTURE_POOL_REFILL:
             return
-    # Zero on an isolated stream and synchronize only that stream so caller
-    # stream work is unaffected while guaranteeing device-visible zeros before
-    # any stream or CUDA Graph capture can claim a slot.
-    init_stream = torch.cuda.Stream(device=device)
-    with torch.cuda.stream(init_stream):
-        chunk = torch.zeros(
-            (_SCHED_CAPTURE_POOL_CHUNK, 2), dtype=torch.int32, device=device
-        )
-    init_stream.synchronize()
-    with _sched_counter_lock:
-        _sched_capture_pools.setdefault(dev_idx, []).append([chunk, 0])
+    with pool.refill_lock:
+        with _sched_counter_lock:
+            if pool.remaining >= _SCHED_CAPTURE_POOL_REFILL:
+                return
+        # Zero on a private non-blocking CUstream outside PyTorch's shared
+        # stream pool so synchronizing never blocks on unrelated caller work
+        # while guaranteeing device-visible zeros before any capture claims it.
+        with torch.cuda.device(device):
+            if pool.init_stream is None:
+                torch.cuda.current_stream(device)
+                err, raw_stream = cuda.cuStreamCreate(
+                    cuda.CUstream_flags.CU_STREAM_NON_BLOCKING.value
+                )
+                if err != cuda.CUresult.CUDA_SUCCESS:
+                    raise RuntimeError(
+                        f"cuStreamCreate failed for scheduler counter pool: {err}"
+                    )
+                pool._raw_stream = raw_stream
+                pool.init_stream = torch.cuda.ExternalStream(
+                    int(raw_stream), device=device
+                )
+            with torch.cuda.stream(pool.init_stream):
+                chunk = torch.zeros(
+                    (_SCHED_CAPTURE_POOL_CHUNK, 2), dtype=torch.int32, device=device
+                )
+            pool.init_stream.synchronize()
+        with _sched_counter_lock:
+            pool.ready_chunks.append(chunk)
+            pool.remaining += chunk.size(0)
 
 
 def _pop_capture_counter(device: torch.device, dev_idx: int) -> torch.Tensor:
     """Claim one exclusive pre-zeroed counter slot for a captured graph launch."""
     with _sched_counter_lock:
-        for entry in _sched_capture_pools.get(dev_idx, ()):
-            chunk, idx = entry
-            if idx < chunk.size(0):
-                entry[1] = idx + 1
-                return chunk[idx]
+        pool = _sched_capture_pools.get(dev_idx)
+        if pool is not None and pool.remaining > 0:
+            if pool.active_chunk is None or pool.next_idx >= pool.active_chunk.size(0):
+                if pool.active_chunk is not None:
+                    pool.retired_chunks.append(pool.active_chunk)
+                pool.active_chunk = pool.ready_chunks.pop()
+                pool.next_idx = 0
+            slot = pool.active_chunk[pool.next_idx]
+            pool.next_idx += 1
+            pool.remaining -= 1
+            return slot
     # Fallback when capture occurs before any eager warmup populated the pool.
     return torch.zeros((2,), dtype=torch.int32, device=device)
 
