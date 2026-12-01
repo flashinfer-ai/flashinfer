@@ -1,6 +1,7 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""Router of the multi-head latent MoE in CuTe DSL: a portable mma.sync kernel (SM120 here; it also runs on SM90).
+"""Router of the multi-head latent MoE in CuTe DSL: a portable mma.sync kernel (SM90 / SM120, any SM80+) and, on SM100, the
+tcgen05 kernel of :mod:`._route_cute_sm100` (mma.sync runs at the legacy-MMA rate there).
 
 Per (token t, head h): ``logits[e] = x[t, h] . gate[h, e]`` with the fp32 gate split into three bf16 terms (hi, mid, lo; see
 :func:`split_router_weight`) accumulated in one fp32 accumulator, ``score = sigmoid(logits)``, selection key ``score + bias[h, e]``,
@@ -589,7 +590,9 @@ def _fake_vec(dtype, align=4):
     )
 
 
-_KNOBS: dict[str, object] = {}  # tuning hook: keys override the per-arch config below
+# tuning hook: {"portable": True} runs the portable kernel on SM100; "sm100_*" keys configure the SM100 kernel, other keys
+# override the portable config below
+_KNOBS: dict[str, object] = {}
 # portable kernel config per compute capability major: keys in two expert slices and registers capped at 128 -> two CTAs per
 # SM (one CTA's top-k overlaps the other's MMAs). SM120 (99 KB shared memory per SM) needs 32-wide weight units (~41 KB per
 # CTA); route+plan at H=3 T=115600 / H=12 T=28928: RTX PRO 6000 0.503 / 0.503 ms vs 0.551 / 0.553 ms with one CTA per SM;
@@ -676,12 +679,27 @@ def _route_launch(
         float(route_scale),
         float(norm_eps),
     )
-    cfg = dict(
-        _PORTABLE_CFG.get(
-            torch.cuda.get_device_capability(device)[0], _PORTABLE_CFG[12]
+    major = torch.cuda.get_device_capability(device)[0]
+    if major == 10 and not _KNOBS.get("portable"):
+        from ._route_cute_sm100 import compiled_sm100
+
+        tiles = heads * ((tokens + 127) // 128)
+        ctas = min(
+            tiles, torch.cuda.get_device_properties(device).multi_processor_count
         )
+        sm100_knobs = tuple(
+            sorted((k[6:], v) for k, v in _KNOBS.items() if k.startswith("sm100_"))
+        )
+        compiled_sm100(dim, experts, top_k, bool(normalize), rank, device, sm100_knobs)(
+            *args, ctas
+        )
+        return idx, probs
+    cfg = dict(_PORTABLE_CFG.get(major, _PORTABLE_CFG[12]))
+    cfg.update(
+        (k, v)
+        for k, v in _KNOBS.items()
+        if k != "portable" and not k.startswith("sm100_")
     )
-    cfg.update(_KNOBS)
     _compiled(
         dim, experts, top_k, bool(normalize), rank, device, tuple(sorted(cfg.items()))
     )(*args)

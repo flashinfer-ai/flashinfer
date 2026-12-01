@@ -1,7 +1,7 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
 """CuTe DSL router of the multi-head latent MoE: selection and weights vs the fp64 reference, the rank contract of route_plan,
-determinism (the router kernel runs on any SM90+ GPU; the op uses it on SM90 and SM120)."""
+determinism; on SM100 both the tcgen05 kernel and the portable mma.sync kernel (which runs on any SM90+ GPU)."""
 
 import pytest
 import torch
@@ -25,6 +25,19 @@ SHAPES = [
     dict(heads=2, tokens=5, dim=256, experts=40, top_k=6),
 ]
 
+KERNELS = ["default", "portable"]
+
+
+@pytest.fixture(params=KERNELS)
+def kernel(request):
+    if request.param == "portable" and torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("the portable kernel is the default here")
+    _route_cute._KNOBS.clear()
+    if request.param == "portable":
+        _route_cute._KNOBS["portable"] = True
+    yield request.param
+    _route_cute._KNOBS.clear()
+
 
 def _problem(shape, seed=0):
     heads, tokens, dim, experts = (
@@ -39,7 +52,7 @@ def _problem(shape, seed=0):
     SHAPES,
     ids=lambda s: f"H{s['heads']}T{s['tokens']}D{s['dim']}E{s['experts']}K{s['top_k']}",
 )
-def test_route_matches_fp64(shape):
+def test_route_matches_fp64(shape, kernel):
     x, gate, bias = _problem(shape)
     K = shape["top_k"]
     idx, probs = _route_cute.route(
@@ -60,7 +73,7 @@ def test_route_matches_fp64(shape):
     SHAPES,
     ids=lambda s: f"H{s['heads']}T{s['tokens']}D{s['dim']}E{s['experts']}K{s['top_k']}",
 )
-def test_route_plan_ranks_and_determinism(shape):
+def test_route_plan_ranks_and_determinism(shape, kernel):
     x, gate, bias = _problem(shape, seed=1)
     heads, experts, K = shape["heads"], shape["experts"], shape["top_k"]
     xc, r3, bc = x.cuda(), _route_cute.split_router_weight(gate.cuda()), bias.cuda()
@@ -86,7 +99,7 @@ def test_route_plan_ranks_and_determinism(shape):
     assert torch.equal(out_a[0], out_b[0]) and torch.equal(out_a[1], out_b[1])
 
 
-def test_route_ties_lowest_index():
+def test_route_ties_lowest_index(kernel):
     """All-zero tokens: every score is sigmoid(0) = 0.5, the zero bias ties all experts, so the picks are experts 0..K-1."""
     heads, tokens, dim, experts, K = 2, 70, 256, 40, 6
     x = torch.zeros(tokens, heads, dim, dtype=torch.bfloat16, device="cuda")
