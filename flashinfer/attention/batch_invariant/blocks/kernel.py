@@ -96,6 +96,94 @@ def tmem_views(
     return tStS, tOtOc, tOtOm, tOrP
 
 
+@cute.jit
+def load_units(
+    st,
+    atom_q: cute.CopyAtom,
+    tQ: cute.Tensor,
+    atom_q_rep: cute.CopyAtom,
+    tQr: cute.Tensor,
+    atom_k: cute.CopyAtom,
+    tK: cute.Tensor,
+    atom_v: cute.CopyAtom,
+    tV: cute.Tensor,
+    sQ_view: cute.Tensor,
+    sQ_rep_view: cute.Tensor,
+    sKV_view: cute.Tensor,
+    q_prod,
+    kv_prod,
+    mKvIndptr: cute.Tensor,
+    mKvIndices: cute.Tensor,
+    mDesc: cute.Tensor,
+    first: Int32,
+    num_units: Int32,
+    walk: Int32,
+    part: cutlass.Constexpr,
+):
+    """The unit walk of issuing warp ``part``: the load warp (0: Q, then its K / V boxes) or, under the split placement, one of the
+    other issuing warps (its share of every K / V slot)."""
+    if cutlass.const_expr(st.q2):
+        for u in range(first, num_units, walk):
+            ua = 2 * u
+            ub = ua + 1
+            q_prod, kv_prod = load_loop_q2(
+                st,
+                atom_q,
+                tQ,
+                atom_q_rep,
+                tQr,
+                atom_k,
+                tK,
+                atom_v,
+                tV,
+                sQ_view,
+                sQ_rep_view,
+                sKV_view,
+                q_prod,
+                kv_prod,
+                mKvIndptr,
+                mKvIndices,
+                mDesc[(ua, F_REQ)],
+                mDesc[(ua, F_KVHEAD)],
+                mDesc[(ua, F_QBASE)] + mDesc[(ua, F_QTOK0)],
+                mDesc[(ua, F_ROWS)],
+                mDesc[(ua, F_TILE_LO)],
+                mDesc[(ua, F_TILE_HI)],
+                mDesc[(ub, F_QBASE)] + mDesc[(ub, F_QTOK0)],
+                mDesc[(ub, F_ROWS)],
+                mDesc[(ub, F_TILE_LO)],
+                mDesc[(ub, F_TILE_HI)],
+                part,
+            )
+    if cutlass.const_expr(not st.q2):
+        for u in range(first, num_units, walk):
+            q_prod, kv_prod = load_loop(
+                st,
+                atom_q,
+                tQ,
+                atom_q_rep,
+                tQr,
+                atom_k,
+                tK,
+                atom_v,
+                tV,
+                sQ_view,
+                sQ_rep_view,
+                sKV_view,
+                q_prod,
+                kv_prod,
+                mKvIndptr,
+                mKvIndices,
+                mDesc[(u, F_REQ)],
+                mDesc[(u, F_QBASE)] + mDesc[(u, F_QTOK0)],
+                mDesc[(u, F_KVHEAD)],
+                mDesc[(u, F_ROWS)],
+                mDesc[(u, F_TILE_LO)],
+                mDesc[(u, F_TILE_HI)],
+                part,
+            )
+
+
 class AttentionKernel:
     """``AttentionKernel(D, g, page, kv_slots, n_wg, q2, ragged, cap, kv_fmt, v_sf_swizzled)`` compiled once per static tuple;
     shapes, strides, the page table, the work units and the scales are runtime arguments. ``cap`` is the shared-memory capacity
@@ -203,6 +291,10 @@ class AttentionKernel:
             tma.tensor_k,
             tma.atom_v,
             tma.tensor_v,
+            tma.atom_k_run,
+            tma.tensor_k_run,
+            tma.atom_v_run,
+            tma.tensor_v_run,
             mKsf,
             mVsf,
             mO,
@@ -231,6 +323,7 @@ class AttentionKernel:
             st.k_smem_layout,
             st.v_smem_layout,
             st.ring_view_layout,
+            st.run_view_layout,
             st.p_tmem_layout,
         ).launch(
             grid=[grid, 1, 1],
@@ -252,6 +345,10 @@ class AttentionKernel:
         tK: cute.Tensor,
         atom_v: cute.CopyAtom,
         tV: cute.Tensor,
+        atom_k_run: cute.CopyAtom,
+        tK_run: cute.Tensor,
+        atom_v_run: cute.CopyAtom,
+        tV_run: cute.Tensor,
         tKsf: cute.Tensor,
         tVsf: cute.Tensor,
         mO: cute.Tensor,
@@ -280,6 +377,7 @@ class AttentionKernel:
         k_smem_layout: cute.ComposedLayout,
         v_smem_layout: cute.ComposedLayout,
         ring_view_layout: cute.ComposedLayout,
+        run_view_layout: cute.ComposedLayout,
         p_tmem_layout: cute.ComposedLayout,
     ):
         st = self.st
@@ -300,6 +398,14 @@ class AttentionKernel:
             cpasync.prefetch_descriptor(atom_q_rep)
             cpasync.prefetch_descriptor(atom_k)
             cpasync.prefetch_descriptor(atom_v)
+        if cutlass.const_expr(st.kv_warps > 1):
+            if warp_idx >= R.empty_warps[0]:
+                cpasync.prefetch_descriptor(atom_k)
+                cpasync.prefetch_descriptor(atom_v)
+        if cutlass.const_expr(st.runs):
+            if warp_idx >= R.load_warp:
+                cpasync.prefetch_descriptor(atom_k_run)
+                cpasync.prefetch_descriptor(atom_v_run)
         Hq = tK.shape[2] * st.g  # heads of Q = kv heads x group
 
         # ---- scaffolding
@@ -335,7 +441,9 @@ class AttentionKernel:
             kv_prod, kv_cons = pipeline.PipelineTmaUmma.create(
                 barrier_storage=storage.kv_mbar.data_ptr(),
                 num_stages=st.n_slots,
-                producer_group=_thread_group(1),
+                producer_group=_thread_group(
+                    st.kv_warps
+                ),  # one arrival per issuing warp, each armed with the bytes of its own boxes
                 consumer_group=_thread_group(1),
                 tx_count=st.kv_slot_bytes,
                 defer_sync=True,
@@ -451,6 +559,11 @@ class AttentionKernel:
         # workspace read behind the whole grid). Issued at the kernel start, the blocks sat resident on the SMs of early-retired CTAs
         # while the persistent walk still needed them: slower at every multi-wave fold.
 
+        # the split placement's run boxes: the per-pool atoms and the ring as they address it (producer.issue_slot_runs)
+        st.run_tma = ((atom_k_run, tK_run), (atom_v_run, tV_run))
+        st.ring_run = storage.sKV.get_tensor(
+            run_view_layout.outer, swizzle=run_view_layout.inner
+        )
         # ---- roles: every role walks the same units in the same order (u = bidx, bidx + grid, ...)
         if cutlass.const_expr(st.lowbit):
             # the load warp: Q, then the raw K / V bytes of the unit's tiles into the staging buffer, by TMA; the conversion warps: the
@@ -530,64 +643,29 @@ class AttentionKernel:
         if cutlass.const_expr(not st.lowbit):
             if warp_idx == R.load_warp:
                 cute.arch.setmaxregister_decrease(R.regs_other)
-                if cutlass.const_expr(st.q2):
-                    for u in range(first, num_units, walk):
-                        ua = 2 * u
-                        ub = ua + 1
-                        q_prod, kv_prod = load_loop_q2(
-                            st,
-                            atom_q,
-                            tQ,
-                            atom_q_rep,
-                            tQr,
-                            atom_k,
-                            tK,
-                            atom_v,
-                            tV,
-                            sQ_view,
-                            sQ_rep_view,
-                            sKV_view,
-                            q_prod,
-                            kv_prod,
-                            mKvIndptr,
-                            mKvIndices,
-                            mDesc[(ua, F_REQ)],
-                            mDesc[(ua, F_KVHEAD)],
-                            mDesc[(ua, F_QBASE)] + mDesc[(ua, F_QTOK0)],
-                            mDesc[(ua, F_ROWS)],
-                            mDesc[(ua, F_TILE_LO)],
-                            mDesc[(ua, F_TILE_HI)],
-                            mDesc[(ub, F_QBASE)] + mDesc[(ub, F_QTOK0)],
-                            mDesc[(ub, F_ROWS)],
-                            mDesc[(ub, F_TILE_LO)],
-                            mDesc[(ub, F_TILE_HI)],
-                        )
-                if cutlass.const_expr(not st.q2):
-                    for u in range(first, num_units, walk):
-                        q_prod, kv_prod = load_loop(
-                            st,
-                            atom_q,
-                            tQ,
-                            atom_q_rep,
-                            tQr,
-                            atom_k,
-                            tK,
-                            atom_v,
-                            tV,
-                            sQ_view,
-                            sQ_rep_view,
-                            sKV_view,
-                            q_prod,
-                            kv_prod,
-                            mKvIndptr,
-                            mKvIndices,
-                            mDesc[(u, F_REQ)],
-                            mDesc[(u, F_QBASE)] + mDesc[(u, F_QTOK0)],
-                            mDesc[(u, F_KVHEAD)],
-                            mDesc[(u, F_ROWS)],
-                            mDesc[(u, F_TILE_LO)],
-                            mDesc[(u, F_TILE_HI)],
-                        )
+                load_units(
+                    st,
+                    atom_q,
+                    tQ,
+                    atom_q_rep,
+                    tQr,
+                    atom_k,
+                    tK,
+                    atom_v,
+                    tV,
+                    sQ_view,
+                    sQ_rep_view,
+                    sKV_view,
+                    q_prod,
+                    kv_prod,
+                    mKvIndptr,
+                    mKvIndices,
+                    mDesc,
+                    first,
+                    num_units,
+                    walk,
+                    0,
+                )
                 cute.arch.griddepcontrol_launch_dependents()
         if warp_idx == R.mma_warp:
             cute.arch.setmaxregister_decrease(R.regs_other)
@@ -927,3 +1005,31 @@ class AttentionKernel:
         if cutlass.const_expr(not st.lowbit):
             if warp_idx >= R.empty_warps[0]:
                 cute.arch.setmaxregister_decrease(R.regs_other)
+                if cutlass.const_expr(st.kv_warps > 1):
+                    # the split placement's other issuing warps: the same K / V slots in the same order, their share of each slot's boxes
+                    for k in cutlass.range_constexpr(st.kv_warps - 1):
+                        if warp_idx == R.empty_warps[k]:
+                            load_units(
+                                st,
+                                atom_q,
+                                tQ,
+                                atom_q_rep,
+                                tQr,
+                                atom_k,
+                                tK,
+                                atom_v,
+                                tV,
+                                sQ_view,
+                                sQ_rep_view,
+                                sKV_view,
+                                q_prod,
+                                kv_prod,
+                                mKvIndptr,
+                                mKvIndices,
+                                mDesc,
+                                first,
+                                num_units,
+                                walk,
+                                k + 1,
+                            )
+                    cute.arch.griddepcontrol_launch_dependents()

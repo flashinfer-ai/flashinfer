@@ -34,6 +34,7 @@ from ....batch_invariant import jit
 from ..plan import GROUP_FIELDS
 from ..spec import TH_KV_FMTS
 from .kernel import AttentionKernel
+from .operands import run_pages, split_pages
 
 MODULE = "batch_invariant_attention"
 
@@ -59,6 +60,8 @@ def kernel_name(
         f"attn_d{D}_g{g}_p{page}_s{kv_slots}_w{n_wg}"
         + ("_q2" if q2 else "")
         + ("_rg" if ragged else "")
+        + ("_sp" if split_pages(page, ragged) and kv_fmt == "bf16" else "")
+        + ("r" if run_pages(page, ragged) and kv_fmt == "bf16" else "")
         + ("_hwm" if hw_rowmax else "")
         + (f"_c{cap >> 10}" if cap else "")
         + ("" if kv_fmt == "bf16" else f"_kv{kv_fmt}")
