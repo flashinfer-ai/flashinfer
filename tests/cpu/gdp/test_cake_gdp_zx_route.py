@@ -306,6 +306,25 @@ def test_each_table_covers_every_block_once(arch):
 
 
 @pytest.mark.parametrize("arch", ARCHES)
+def test_each_routed_c_program_is_its_plan_program_with_the_grid_dependency_wait(
+    arch,
+):
+    """Every program a route reaches has its routed twin: the same build with ``pdl_wait``, the same arguments, its
+    launch programmatic (the probe's dependent); no other record launches programmatically."""
+    for name in loader.v6_route_builds(arch).values():
+        twin = loader._ZX_C_PROGRAMS[name]
+        base, record = loader.MODULES[name], loader.MODULES[twin]
+        assert record["build"] == {**base["build"], "pdl_wait": True}
+        assert record["launch"] == {**base["launch"], "use_pdl": True}
+        assert record["arg_plan"] == base["arg_plan"]
+        assert record["logical"] == base["logical"]
+        assert record["select_rule"] == base["select_rule"]
+    assert {
+        name for name, record in loader.MODULES.items() if record["launch"]["use_pdl"]
+    } == set(loader._ZX_C_PROGRAMS.values())
+
+
+@pytest.mark.parametrize("arch", ARCHES)
 def test_a_routed_batch_launches_the_plan_and_the_zx_program(arch, route_on):
     """A class batch: the plan's program without the slow-gate pass or hybrid rows, its item words as the plan's, the
     ZX launch (rows of every head, a grid within the SM count) and one item table of both (the ZX program's words
@@ -331,7 +350,11 @@ def test_a_routed_batch_launches_the_plan_and_the_zx_program(arch, route_on):
                 launch.candidate,
             )
             assert launch.rows_name is None and "/e2" not in launch.candidate
-            assert launch.name in loader.v6_route_builds(arch).values()
+            # the plan's program built with the grid dependency wait (the probe's programmatic dependent)
+            assert launch.name in {
+                loader._ZX_C_PROGRAMS[name]
+                for name in loader.v6_route_builds(arch).values()
+            }
             assert (
                 zx.name == loader._ZX_PROGRAMS[arch][cls[5]]
                 and 1 <= zx.grid <= sm
