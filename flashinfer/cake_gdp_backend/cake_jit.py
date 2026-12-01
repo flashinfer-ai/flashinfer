@@ -25031,8 +25031,37 @@ def prefill_v6_launch(
         and not pool
         and len(data) // width - 2 <= _ZX_MAX_ONES.get(arch, -1)
     ):
-        route = _zx_native_route(native)
-        if route is not None:
+        route, joint_fn = _zx_native_route(native)
+        if joint_fn is not None:
+            # the class, its ZX table and the C program's launch in one native call (bit for bit _zx_match,
+            # zx_launch and v6_launch without the slow-gate pass), its item table the call's one table
+            head, tail = _V6_NATIVE_PARAM_PARTS[arch]
+            out = joint_fn(
+                data,
+                width,
+                H,
+                n,
+                sm,
+                total,
+                head + _V6_INT64.pack(split_span_min(H, arch)) + tail,
+                flags,
+                _ZX_ROUTE_WORDS[arch],
+                _ZX_RATE_WORDS[arch],
+                ZX_TABLE_ALIGN_WORDS,
+            )
+            q, k = _ZX_ROUTE_HEAD.unpack_from(out)
+            if q >= 0:
+                cls = _ZX_ROUTE_CLASSES[arch][k]
+                if len(out) > _ZX_ROUTE_HEAD.size:
+                    launch = _zx_joint_launch(
+                        out, arch, cls, q, key, data, width, H, sm, builds
+                    )
+                    if launch is not None:
+                        _V6_LAUNCHES.put(key, launch, len(launch.words))
+                        return launch
+                zx_hit = (q, cls)
+                zx_out = out[: _ZX_ROUTE_HEAD.size]  # the C program alone (no ZX table)
+        elif route is not None:
             # the class and its ZX table in one native call (bit for bit _zx_match and zx_launch)
             zx_out = route(
                 data, width, H, sm, total, _ZX_ROUTE_WORDS[arch], _ZX_RATE_WORDS[arch]
@@ -25807,16 +25836,82 @@ def _zx_routed(
     )
 
 
-# the native zx_route of the loaded chooser (resolved once; None without it)
+# the native zx_route and v6_zx_launch of the loaded chooser (resolved once; None without it)
 _ZX_NATIVE_ROUTE: list = []
 
 
 def _zx_native_route(native):
+    """``(zx_route, v6_zx_launch)`` of the native chooser ``native`` (each None where it has none)."""
     if native is None:
-        return None
+        return None, None
     if not _ZX_NATIVE_ROUTE or _ZX_NATIVE_ROUTE[0] is not native:
-        _ZX_NATIVE_ROUTE[:] = [native, getattr(native, "zx_route", None)]
+        _ZX_NATIVE_ROUTE[:] = [
+            native,
+            (getattr(native, "zx_route", None), getattr(native, "v6_zx_launch", None)),
+        ]
     return _ZX_NATIVE_ROUTE[1]
+
+
+# the item table's first byte in v6_zx_launch's result, and the size of its last words (the C program's launch header)
+_ZX_JOINT_AT = _ZX_ROUTE_HEAD.size + _ZX_NATIVE_HEADER.size
+_V6_NATIVE_TAIL = _V6_NATIVE_HEADER.size
+
+
+def _zx_joint_launch(out: bytes, arch, cls, q, key, data, width, H, sm, builds):
+    """The V6Launch of a routed call from the native ``v6_zx_launch`` result ``out`` (a class whose ZX table fits):
+    the plan's program built with the grid dependency wait, the C program's item words and the ZX launch over the
+    call's one item table (copied once out of ``out``: the ZX table's words, zeros, the C program's words from word
+    ``at``; the ZxLaunch's ``words`` a view of its first words); None when the plan's program has no routed twin
+    (then the caller plans the C program alone)."""
+    end = len(out) - _V6_NATIVE_TAIL
+    cand, split, grid, count, ncw = _V6_NATIVE_HEADER.unpack_from(out, end)
+    split, kflags, _taken = _V6_SPLIT_WORD[split]
+    _v6_check_grid(grid, sm)
+    program = builds.get(split)
+    twin = _ZX_C_PROGRAMS.get(program) if program is not None else None
+    if twin is None:
+        return None
+    zgrid, n_items, tcap, P, nzx = _ZX_NATIVE_HEADER.unpack_from(
+        out, _ZX_ROUTE_HEAD.size
+    )
+    # the item table (one copy out of the result; the ZX table's words a view of it)
+    joint = out[_ZX_JOINT_AT:end]
+    at = (len(joint) - 4 * ncw) // 4
+    words = joint[4 * at :]
+    tw0 = n_items * tcap * ZX_C_TILE_BYTES + n_items * ZX_STATE_BYTES
+    nflag = n_items + H * P + 1
+    xs = (tw0 + 4 * nflag + 1023) // 1024 * 1024
+    q_start, q_end = struct.unpack_from("<2q" if width == 8 else "<2i", data, q * width)
+    zx = ZxLaunch(
+        _ZX_PROGRAMS[arch][cls[5]],
+        zgrid,
+        n_items,
+        memoryview(joint)[: 4 * nzx],
+        tcap,
+        max(16, n_items * tcap * ZX_T_TILE_BYTES),
+        xs + H * P * ZX_XSLOT_BYTES,
+        tw0,
+        4 * nflag,
+        q,
+        joint,
+        at,
+        q_start,
+        q_end,
+        ("zx", *key, cls),
+    )
+    return V6Launch(
+        twin,
+        V6_PLAN_CANDIDATES[cand] + "/zx",
+        split,
+        grid,
+        count,
+        words,
+        None,
+        0,
+        0,
+        kflags,
+        zx,
+    )
 
 
 def zx_launch(

@@ -2293,13 +2293,18 @@ def _split_workspace(
 _ZX_SLOT_WORDS = (
     _loader.ZX_TMAP_SLOT_BYTES // 4
 )  # one tensormap slot of the ZX program (int32 words)
+_C_SLOT_WORDS = (
+    _loader.V6_TENSORMAP_BYTES // 4
+)  # one tensormap slot of the C program (int32 words)
 
 
 class _ZxBufs:
-    """The buffers of routed launches. ``route`` (int32): words ``0 .. 32 slots`` the ZX program's tensormap slots
-    (32 words each; a launch of ``grid`` CTAs takes the last ``32 grid`` of them), word ``32 slots`` the mode word,
-    from word ``32 slots + 32`` the probe's copy of the C program's item table (``ctab``); ``tws`` / ``cws`` (uint8) the ZX
-    program's tile workspace and workspace. The views and addresses are made once per buffer (none per call)."""
+    """The buffers of routed launches. ``route`` (int32): words ``0 .. c slots`` the C program's tensormap slots
+    (``c`` words each, one per CTA: its ``tensormap_workspace``; a launch of ``grid`` CTAs takes the first ``c grid``),
+    then ``z slots`` words of the ZX program's tensormap slots (``z`` words each; a launch of ``grid`` CTAs takes the
+    last ``z grid`` of them), then the mode word, then from 32 words after it the probe's copy of the C program's
+    item table (``ctab``); ``tws`` / ``cws`` (uint8) the ZX program's tile workspace and workspace. The views
+    and addresses are made once per buffer (none per call)."""
 
     __slots__ = (
         "route",
@@ -2312,25 +2317,36 @@ class _ZxBufs:
         "mode",
         "cws_ptr",
         "tmaps",
+        "ctmaps",
     )
 
     def __init__(self, route, tws, cws, slots):
         self.route, self.tws, self.cws, self.slots = route, tws, cws, slots
-        m = _ZX_SLOT_WORDS * slots
+        m = (_C_SLOT_WORDS + _ZX_SLOT_WORDS) * slots
         self.ctab = route[m + 32 :]
         self.ctab_ptr = self.ctab.data_ptr()
         self.ctab_words = self.ctab.numel()
         self.mode = route.data_ptr() + 4 * m
         self.cws_ptr = cws.data_ptr()
         self.tmaps: dict[int, torch.Tensor] = {}
+        self.ctmaps: dict[int, torch.Tensor] = {}
 
     def tmap(self, grid: int) -> torch.Tensor:
         """The tensormap slots of a ZX launch of ``grid`` CTAs and the mode word after them (uint8)."""
         view = self.tmaps.get(grid)
         if view is None:
-            m = _ZX_SLOT_WORDS * self.slots
+            m = (_C_SLOT_WORDS + _ZX_SLOT_WORDS) * self.slots
             view = self.tmaps[grid] = self.route.view(torch.uint8)[
                 4 * (m - _ZX_SLOT_WORDS * grid) : 4 * m + 4
+            ]
+        return view
+
+    def ctmap(self, grid: int) -> torch.Tensor:
+        """The tensormap slots of the C program's launch of ``grid`` CTAs (uint8)."""
+        view = self.ctmaps.get(grid)
+        if view is None:
+            view = self.ctmaps[grid] = self.route.view(torch.uint8)[
+                : 4 * _C_SLOT_WORDS * grid
             ]
         return view
 
@@ -2373,7 +2389,7 @@ def _zx_buffers(
             ]
         return _ZxBufs(
             torch.empty(
-                (_ZX_SLOT_WORDS * sizes[1] + 32 + sizes[0],),
+                ((_C_SLOT_WORDS + _ZX_SLOT_WORDS) * sizes[1] + 32 + sizes[0],),
                 dtype=torch.int32,
                 device=device,
             ),
@@ -2651,6 +2667,25 @@ def _run_blackwell_v6(
             d for d, key in _loader.PREFILL_STATE_DTYPES.items() if key == state.dtype
         )
         placeholder = torch.empty((1,), dtype=dtype, device=device)
+    if zx is not None:
+        # ZX ROUTE: the route words, the C program's and the ZX program's tensormap slots and the ZX workspaces (the
+        # resident buffers of this stream or capture: no allocation per call)
+        bufs = _zx_buffers(
+            device,
+            len(launch.words) // 4,
+            sm_count,
+            zx.tws_bytes,
+            zx.cws_bytes,
+            stream,
+            capturing,
+        )
+        tmap_ws = bufs.ctmap(launch.grid)
+    else:
+        tmap_ws = torch.empty(
+            (launch.grid * _loader.V6_TENSORMAP_BYTES,),
+            dtype=torch.uint8,
+            device=device,
+        )
     values = {
         "q": q_in,
         "k": k_in,
@@ -2662,11 +2697,7 @@ def _run_blackwell_v6(
         "items": items,
         "initial_state": initial_in if initial_in is not None else placeholder,
         "output_state": output_in if output_in is not None else placeholder,
-        "tensormap_workspace": torch.empty(
-            (launch.grid * _loader.V6_TENSORMAP_BYTES,),
-            dtype=torch.uint8,
-            device=device,
-        ),
+        "tensormap_workspace": tmap_ws,
         "split_workspace": split_ws,
         "state_stride_slot": H * _STATE_ELEMENTS,
         "scale": scale_value,
@@ -2712,9 +2743,6 @@ def _run_blackwell_v6(
         # the C and ZX programs are programmatic dependents (their records' launches), each waiting for the launch
         # before it ahead of its first read of the route words
         ncw = len(launch.words) // 4
-        bufs = _zx_buffers(
-            device, ncw, sm_count, zx.tws_bytes, zx.cws_bytes, stream, capturing
-        )
         raw = stream.cuda_stream
         with torch.cuda.device(device):
             _zx_probe.zx_probe(

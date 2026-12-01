@@ -109,8 +109,8 @@ def _mode(launch, stream=None):
     torch.cuda.synchronize()
     raw = (stream or torch.cuda.current_stream()).cuda_stream
     bufs = pkg._ZX_BUFS_EAGER[(bw._device().index or 0, raw)]
-    # the mode word after the tensormap slots (the last 32 grid words of the slot region)
-    return int(bufs.route[bufs.slots * (loader.ZX_TMAP_SLOT_BYTES // 4)])
+    # the mode word after the tensormap slots
+    return int(bufs.route[(bufs.mode - bufs.route.data_ptr()) // 4])
 
 
 def _check_all(out, state, ref_out, ref_state, lengths, what):
