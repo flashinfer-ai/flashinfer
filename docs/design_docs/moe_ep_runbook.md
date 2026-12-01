@@ -242,6 +242,12 @@ sweep has its own bench script,
 `benchmarks/moe_ep/backends/mega/kernel/sm90/bench_moe_ep_sm90_bf16_pull_mega.py`
 (same CLI minus the FP8-only axes; see that tree's `TUNING.md`).
 
+The [SM90 WINT4 x AFP8 backend](../../flashinfer/moe_ep/shims/sm90/cutedsl_megamoe/INT4.md)
+uses `bash tests/moe_ep/run_tests.sh oracle_sm90_int4` for single-GPU conversion
+and correctness, and `bash tests/moe_ep/run_tests.sh mega_sm90_int4` for public
+API multi-rank correctness and Graph replay. The latter defaults to 4 Hopper
+GPUs; set `NPROC_MULTIRANK=2` or `8` for the other supported EP sizes.
+
 The SM120 MXFP4 x MXFP8 MegaMoE backend (`sm120_mxfp4_mxfp8_bf16_cake`: one
 Cake-generated parametric persistent kernel per deployment, JIT-compiled from
 `flashinfer/moe_ep/shims/sm120/cake_mxfp4/`) has its own target,
@@ -951,6 +957,23 @@ layer.destroy()
 The raw megakernel config must be wrapped in `MegaConfig` — `MoEEpLayer` routes
 `MegaConfig` → `MoEEpMegaLayer` → `create_mega_kernel(cfg)`, which looks up
 `cfg.kernel_name` in `_MEGA_KERNEL_REGISTRY`.
+
+## Logical routes for block-scaled MegaMoE
+
+On SM100, SM103, and SM107, pass `EplbRouting` as `eplb_routing` to
+`warmup()` and `forward()`. For BF16 inputs, staging maps logical top-k
+IDs during quantization when the fused quantizer is used. For prequantized
+inputs, the route-staging kernel maps the IDs as it writes them.
+
+This is available for native NVFP4, MXFP4 weights with MXFP8 activations,
+and MXFP8 E4M3/E5M2. SM107 also supports MXFP4 activations with MXFP4
+weights. Use fixed knobs with fused staging enabled and batch invariance
+disabled. On SM107, disable route-value checks. Set the recording flag to
+false during warmup to leave expert loads alone.
+
+The caller owns the replica tables and load counters. Keep their allocations
+alive across graph replay. Copy weights into their prepared physical slots
+before publishing updated logical maps on the execution stream.
 
 ## CUDA graphs (split layer)
 
