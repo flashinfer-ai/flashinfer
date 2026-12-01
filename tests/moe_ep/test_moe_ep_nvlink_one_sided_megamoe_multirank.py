@@ -29,11 +29,11 @@ local experts in two numerics:
 
 Each case resolves to a different engine configuration: capacity 128 per rank
 runs the Sentinel (data-as-flag) dispatch and combine, capacity 16 the same with
-lazy work claims, capacity 256 the pull dispatch with the counter
-(Fence) combine at EP2 and EP4 and the Sentinel protocols at EP8, and, under
-``sync_protocol="fence"``, the pull dispatch at every EP size; capacity 288 runs
-the pull dispatch by default at every EP size on N64 token tiles, whose FC1
-tiles wait for their whole expert; capacity 1024 runs the pull dispatch with
+lazy work claims, capacity 256 the Sentinel protocols at every EP size, and,
+under ``sync_protocol="fence"``, the pull dispatch with the counter (Fence)
+combine; capacity 288 under the Fence protocols runs the pull dispatch at every
+EP size on N64 token tiles, whose FC1 tiles wait for their whole expert;
+capacity 1024 runs the pull dispatch with
 pipelined schedule groups of 128 FC1 tiles (at EP4 on the N128 token tile, at
 EP8 on the N240 one), a case pinned to the N240 token tile covers the widest
 tile at 256 tokens per rank, two cases force the Sentinel protocols
@@ -172,13 +172,12 @@ SENTINEL_CAPACITY = 128
 # claims by default (``LAZY_CLAIMS_MAX_TOKENS``, an even capacity, so
 # padding for top-6 leaves it unchanged).
 LAZY_CLAIMS_CAPACITY = 16
-# The pull dispatch by default at EP2 and EP4; the Sentinel dispatch at EP8, where
-# a reached rank takes at most 1.5 routes per token.
+# The Sentinel dispatch by default at every EP size (its bound for this problem is
+# 496 tokens per rank, where a rank's routed rows reach 12 MiB).
 CAPACITY_256 = 256
-# The smallest capacities that take the pull dispatch at EP8 run it on N64 token
-# tiles, whose FC1 tiles wait for their whole expert (``pull_tile_ready`` needs
-# N128): above 256 tokens per rank, up to an expected load of 56 routes per
-# expert.
+# The pull dispatch (forced) on N64 token tiles above 256 tokens per rank, up to
+# an expected load of 56 routes per expert at EP8, whose FC1 tiles wait for their
+# whole expert (``pull_tile_ready`` needs N128).
 PULL_N64_CAPACITY = 288
 # Above 256 tokens per rank FC1 tiles are scheduled in groups of 256. At EP4
 # the expected expert load (96 tokens) also selects the N128 token tile with
@@ -217,18 +216,20 @@ PULL_EXPERT_GATE_KNOBS = {"pull_tile_ready": False, "comm_pull_lead_rows": 8}
 # Per-call tactics: a workspace whose capacity spans both protocols at every EP
 # size, a call's largest token count over the ranks under the Sentinel
 # protocols and one under the Fence protocols at every EP size (the Sentinel
-# dispatch runs up to 192 tokens per rank at EP2 and EP4 and to 256 at EP8),
-# and the largest counts a long sequence draws from: the lazy-claim Sentinel
-# tactic (up to 16), the eager ones, both sides of the protocol boundary at
-# every EP size, and Fence tactics on N64, N128 and wider token tiles.
+# dispatch runs up to 496 tokens per rank up to EP8, where a rank's routed rows
+# reach 12 MiB, and to 341 at EP16, where the top-k id plane reaches four polling
+# passes), and the largest counts a long sequence draws from: the lazy-claim
+# Sentinel tactic (up to 16), the eager ones, both sides of the protocol
+# boundary at every EP size, and Fence tactics on N64, N128 and wider token
+# tiles.
 TACTIC_CAPACITY = 1024
 TACTIC_SENTINEL = 8
-TACTIC_FENCE = 300
-TACTIC_MAXIMA = (1, 4, 16, 17, 100, 192, 193, 256, 257, 512, 700, 1024)
+TACTIC_FENCE = 512
+TACTIC_MAXIMA = (1, 4, 16, 17, 100, 256, 341, 342, 496, 497, 700, 1024)
 TACTIC_SEQUENCE_CALLS = 24
 # One CUDA graph per largest count, each tactic and both sides of every protocol
 # boundary at every EP size, replayed in a shuffled order.
-TACTIC_GRAPH_MAXIMA = (1, 16, 17, 128, 192, 193, 256, 257, 512, 700, 1024)
+TACTIC_GRAPH_MAXIMA = (1, 16, 17, 128, 256, 341, 342, 496, 497, 700, 1024)
 TACTIC_GRAPH_ROUNDS = 2
 # A fused shared expert across tactics of one region: every larger call routes
 # all of its tokens to rank 0's first experts, which fills that rank's pool past
@@ -879,15 +880,10 @@ LAZY_PATH = _same("sentinel/sentinel N64 grouped4096 lazy")
 # The pull dispatch on N64 token tiles gates FC1 per expert (up to 256 tokens
 # per rank, one schedule group).
 PULL_256_PATH = _same("pull/counter N64 grouped4096 walkers expertgate")
-# 256 tokens per rank: the pull dispatch at EP2 and EP4, the Sentinel one at EP8,
-# where a reached rank takes at most 1.5 routes per token.
-CAPACITY_256_PATH = (*PULL_256_PATH[:2], SENTINEL_PATH[2])
+# 256 tokens per rank: the Sentinel protocols at every EP size.
+CAPACITY_256_PATH = SENTINEL_PATH
 PULL_N64_PATH = _same("pull/counter N64 grouped walkers expertgate")
-N240_PATH = (
-    "pull/counter N240|N128 grouped4096 walkers",
-    "pull/counter N240|N128 grouped4096 walkers",
-    "sentinel/sentinel N240|N128 grouped4096",
-)
+N240_PATH = _same("sentinel/sentinel N240|N128 grouped4096")
 # The Sentinel protocols forced above 256 tokens per rank: groups of 256 FC1
 # tiles, pipelined from 1024 tokens per rank, without lazy claims.
 SENTINEL_512_PATH = (
@@ -924,8 +920,8 @@ PULL_EXPERT_GATE_PATH = (
 PULL_POOL_PATH = tuple(f"{path} pool" for path in PULL_PATH)
 PULL_N240_PATH = _same("pull/counter N240|N128 grouped+pipelined lazy walkers")
 PULL_POOL_N240_PATH = tuple(f"{path} pool" for path in PULL_N240_PATH)
-# Kimi-K3 runs at EP8 only. Its top-16 reaches a rank with about 2.26 routes:
-# the Sentinel protocols up to 192 tokens per rank, then the pull dispatch on
+# Kimi-K3 runs at EP8 only: the Sentinel protocols up to 212 tokens per rank,
+# where a rank's routed rows reach 12 MiB, then the pull dispatch on
 # token tiles that grow with the load, from 256 expected routes per local expert
 # into the token pool.
 KIMI_K3_PATHS = {
@@ -1237,7 +1233,7 @@ def test_init_builds_engine(dist_not_initialized):
         (LAZY_CLAIMS_CAPACITY, "auto", None),
         (CAPACITY_256, "auto", None),
         (CAPACITY_256, "fence", None),
-        (PULL_N64_CAPACITY, "auto", None),
+        (PULL_N64_CAPACITY, "fence", None),
         (GROUPED_CAPACITY, "auto", None),
         (CAPACITY_256, "auto", N240_KNOBS),
         (SENTINEL_FORCED_CAPACITY, "sentinel", None),
@@ -1351,7 +1347,7 @@ def test_layer_vs_oracle(request, capacity, sync_protocol, knobs):
         assert bf16._ensure_workspace() is workspace
         assert transformed._ensure_workspace() is workspace
         expected = nvlink_one_sided_tiling(
-            capacity, world, EXPERTS, TOPK, sync_protocol=sync_protocol
+            capacity, world, EXPERTS, TOPK, HIDDEN, sync_protocol=sync_protocol
         ) | (knobs or {})
         assert all(getattr(workspace.config, k) == v for k, v in expected.items())
         # The capacity-16 case compiles lazy claims for the Sentinel

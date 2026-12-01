@@ -114,9 +114,9 @@ DISCARD_COMBINE_SLOTS_MIN_BYTES = 80 * 1024 * 1024
 # earlier kernels left in L2 while HBM has time for their write-back, which during
 # the grouped GEMMs slows the weight stream by about 6%. V4.1-Flash on eight GPUs
 # gains 2.6 us at 256 tokens per rank (about 0.5 us at 64 and 128), and the
-# larger prefetch applies up to SENTINEL_DISPATCH_ENTRY_PREFETCH_MAX_TOKENS, the
-# largest capacity at which ``nvlink_one_sided_tiling`` picks the Sentinel
-# dispatch.
+# larger prefetch applies up to SENTINEL_DISPATCH_ENTRY_PREFETCH_MAX_TOKENS tokens
+# per rank, where it was measured; Sentinel tactics above that take
+# ENTRY_PREFETCH_BYTES.
 ENTRY_PREFETCH_BYTES = 64 * 1024 * 1024
 SENTINEL_DISPATCH_ENTRY_PREFETCH_BYTES = 128 * 1024 * 1024
 SENTINEL_DISPATCH_ENTRY_PREFETCH_MIN_TOKENS = 129

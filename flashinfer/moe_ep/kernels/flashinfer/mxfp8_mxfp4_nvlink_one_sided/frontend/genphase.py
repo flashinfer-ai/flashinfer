@@ -105,12 +105,15 @@ class Sm107GenphaseMoeConfig(Sm100GenphaseMoeConfig):
             )
 
 
-# The dispatch rule's bounds, in tokens per rank (``dispatch_protocol``): the
-# Sentinel dispatch up to SENTINEL_MAX_TOKENS, and up to the bounds of
-# SENTINEL_DISPATCH_THRESHOLDS, as (routes per reached target rank, most tokens per
-# rank) pairs, where a reached rank takes few routes per token.
-SENTINEL_MAX_TOKENS = 192
-SENTINEL_DISPATCH_THRESHOLDS = ((1.5, 256),)
+# The dispatch rule's bounds on a tactic of C tokens per rank (``dispatch_protocol``),
+# the two Sentinel costs that delay its first FC1 tile as C grows: the top-k id
+# plane its planners poll before the plan exists, ``world_size * C * num_topk``
+# ids, at most four polling passes of 8192 ids (256 threads holding eight 16-byte
+# vectors of four ids); and the rows a rank receives, ``C * num_topk`` routes of
+# ``hidden`` E4M3 bytes and ``hidden / 32`` UE8M0 scales, which land and are
+# verified before their expert's FC1 opens.
+SENTINEL_MAX_PLANE_IDS = 4 * 8192
+SENTINEL_MAX_ROUTED_BYTES = 12 * 1024 * 1024
 # The synchronization protocols a layer can run (``nvlink_one_sided_tiling``'s
 # ``sync_protocol``) and the dispatch each one selects: "sentinel" the Sentinel
 # dispatch with the Sentinel combine, "fence" the pull dispatch with the Fence
@@ -156,22 +159,6 @@ def token_tile_n(expected_load: float) -> int:
         return 128
     share = largest / math.ceil(largest / 240)
     return 192 if share <= 192 else 240
-
-
-def routes_per_target_token(world_size: int, num_experts: int, num_topk: int) -> float:
-    """Expected routes of one token to one target rank it reaches, under uniform routing.
-
-    ``num_topk`` distinct experts drawn uniformly reach a given rank unless all of
-    them miss its ``num_experts / world_size`` experts; the ratio of the routes to
-    the expected ranks reached is how often the pull dispatch, which fetches a
-    token once per local route, moves a row that one push per target rank would
-    move once.
-    """
-    experts_per_rank = num_experts // world_size
-    miss = 1.0
-    for drawn in range(num_topk):
-        miss *= max(num_experts - experts_per_rank - drawn, 0) / (num_experts - drawn)
-    return num_topk / (world_size * (1.0 - miss))
 
 
 def pull_dispatch_window_us(
@@ -239,67 +226,62 @@ def shared_head_token_tiles(
 
 
 def dispatch_protocol(
-    max_tokens_per_rank: int, world_size: int, num_experts: int, num_topk: int
+    max_tokens_per_rank: int, world_size: int, num_topk: int, hidden: int
 ) -> str:
     """Dispatch protocol the rule picks for a capacity: ``sentinel`` or ``pull``; the combine follows it.
 
-    The rule of ``sync_protocol="auto"`` (``nvlink_one_sided_tiling``).
-
-    The Sentinel dispatch up to ``SENTINEL_MAX_TOKENS`` tokens per rank, and up to
-    the bounds of ``SENTINEL_DISPATCH_THRESHOLDS`` where a reached target rank
-    takes few routes per token; the pull dispatch everywhere else. The Sentinel
+    The rule of ``sync_protocol="auto"`` (``nvlink_one_sided_tiling``): the
+    Sentinel dispatch while the tactic's top-k id plane, ``world_size *
+    max_tokens_per_rank * num_topk`` ids, is at most ``SENTINEL_MAX_PLANE_IDS``
+    and the rows a rank receives, ``max_tokens_per_rank * num_topk`` routes of
+    ``hidden`` E4M3 bytes and ``hidden / 32`` scales, take at most
+    ``SENTINEL_MAX_ROUTED_BYTES``; the pull dispatch above either. The Sentinel
     dispatch runs under the Sentinel combine and the pull dispatch under the
     counter (Fence) combine (``nvlink_one_sided_tiling``).
 
-    The Sentinel dispatch pushes the payload at kernel entry and releases FC1 per
-    expert as its rows verify, and its combine resets only the combine slots the
-    reduce consumed. Its costs grow with the routes a rank receives: it verifies
-    every landing byte while its CTAs hold SMs the engine waits for, and the
-    reduce resets every landing row and combine slot. The pull dispatch fetches
-    only once the plan exists, and fetches a token once per local route where a
-    push moves it once per target rank (``routes_per_target_token``: top-6 of 384
-    experts takes 1.35 routes per reached rank at EP8, 1.8 at EP4, 3.0 at EP2, 6
-    at EP1); its combine's all-rank tail barrier costs 2 to 5 us up to 256 tokens
-    per rank.
+    The two dispatches differ in when the first FC1 tile can start. The pull
+    dispatch's plan needs only each source's count rows, and its walk fetches
+    in processing order and releases FC1 as the rows land, so its first FC1
+    tile starts at about the same time at any capacity. The Sentinel dispatch pushes the payload at
+    kernel entry, but an expert's FC1 opens only once the plan exists and every
+    row of the expert has landed and been verified byte by byte. Two of its
+    costs grow with the capacity and delay that start:
 
-    Measured on B300 (the slowest rank's span), the Sentinel dispatch beats the
-    pull at every point up to 192 tokens per rank: by 5 to 18 us on one to four
-    GPUs, and by 2 to 5 us on Kimi-K3 (top-16 of 896 experts, 2.26 routes per
-    reached rank) and HY4 (top-8 of 256, 1.51) on eight. Above 192 the pull is the
-    faster at EP8 (Kimi-K3 by 11 us at 255; HY4 by up to 7 us at 256), except
-    where a reached rank takes at most 1.5 routes per token: DeepSeek-V4.1-Flash
-    on eight GPUs (1.35) keeps the Sentinel dispatch 5 to 7 us ahead at 256. Past
-    256 the Sentinel's lead shrinks (3 to 6 us at 288 to 320, a tie near 384), and
-    on one to four GPUs it stays 1 to 12 us ahead up to 320, both of which this
-    rule leaves to the pull.
+    - the plan: every planner polls all ``world_size`` id planes of the
+      tactic's capacity, in passes of 8192 ids, before the plan's sizes exist;
+    - the rows: a rank's routed rows land and are verified before their
+      expert's FC1, while the pull overlaps its fetches with the GEMMs.
+
+    In exchange the Sentinel dispatch saves the pull's all-rank tail barrier,
+    its walking CTAs' SMs and its fetch of a token once per local route rather
+    than once per target rank. It stays ahead while its first FC1 tile starts
+    no more than that saving after the pull's, which the two bounds mark: four
+    polling passes, the bound a wide EP group with many routes per token
+    reaches first; and the routed bytes, which wide rows reach first.
     """
-    if max_tokens_per_rank <= SENTINEL_MAX_TOKENS:
+    row_bytes = hidden + hidden // 32
+    if (
+        world_size * max_tokens_per_rank * num_topk <= SENTINEL_MAX_PLANE_IDS
+        and max_tokens_per_rank * num_topk * row_bytes <= SENTINEL_MAX_ROUTED_BYTES
+    ):
         return "sentinel"
-    routes = routes_per_target_token(world_size, num_experts, num_topk)
-    for max_routes, max_tokens in SENTINEL_DISPATCH_THRESHOLDS:
-        if routes <= max_routes and max_tokens_per_rank <= max_tokens:
-            return "sentinel"
     return "pull"
 
 
-def sentinel_max_tokens(world_size: int, num_experts: int, num_topk: int) -> int:
-    """The largest tokens per rank at which ``dispatch_protocol`` picks the Sentinel dispatch."""
-    routes = routes_per_target_token(world_size, num_experts, num_topk)
-    return max(
-        [SENTINEL_MAX_TOKENS]
-        + [
-            max_tokens
-            for max_routes, max_tokens in SENTINEL_DISPATCH_THRESHOLDS
-            if routes <= max_routes
-        ]
+def sentinel_max_tokens(world_size: int, num_topk: int, hidden: int) -> int:
+    """The largest tokens per rank at which ``dispatch_protocol`` picks the Sentinel dispatch (0: none)."""
+    row_bytes = hidden + hidden // 32
+    return min(
+        SENTINEL_MAX_PLANE_IDS // (world_size * num_topk),
+        SENTINEL_MAX_ROUTED_BYTES // (num_topk * row_bytes),
     )
 
 
 def tactic_capacities(
     max_tokens_per_rank: int,
     world_size: int,
-    num_experts: int,
     num_topk: int,
+    hidden: int,
     sync_protocol: str = "auto",
 ) -> tuple:
     """Capacities of a workspace's tactics, in tokens per rank, rising to ``max_tokens_per_rank``.
@@ -325,13 +307,9 @@ def tactic_capacities(
     while capacity < max_tokens_per_rank:
         capacities.add(capacity)
         capacity *= 2
-    if sync_protocol == "auto":
-        capacities.add(
-            min(
-                sentinel_max_tokens(world_size, num_experts, num_topk),
-                max_tokens_per_rank,
-            )
-        )
+    bound = sentinel_max_tokens(world_size, num_topk, hidden)
+    if sync_protocol == "auto" and bound >= 1:
+        capacities.add(min(bound, max_tokens_per_rank))
     return tuple(sorted(capacities))
 
 
@@ -340,6 +318,7 @@ def nvlink_one_sided_tiling(
     world_size: int,
     num_experts: int,
     num_topk: int,
+    hidden: int,
     sync_protocol: str = "auto",
 ) -> dict:
     """Engine geometry, schedule and protocols for a capacity, as config keyword arguments.
@@ -393,7 +372,7 @@ def nvlink_one_sided_tiling(
     expected_load = max_tokens_per_rank * world_size * num_topk / num_experts
     tile_n = token_tile_n(expected_load)
     dispatch = SYNC_PROTOCOL_DISPATCH.get(sync_protocol) or dispatch_protocol(
-        max_tokens_per_rank, world_size, num_experts, num_topk
+        max_tokens_per_rank, world_size, num_topk, hidden
     )
     single_group = max_tokens_per_rank <= SINGLE_GROUP_MAX_TOKENS
     pipelined = max_tokens_per_rank >= PIPELINED_GROUPS_MIN_TOKENS

@@ -175,6 +175,7 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
             self.ep_world_size,
             fleet_params.num_experts,
             k.top_k,
+            fleet_params.token_hidden_size,
             sync_protocol=k.sync_protocol,
         )
         fields.update(self._knob_overrides())
@@ -221,8 +222,8 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
             for capacity in _frontend().tactic_capacities(
                 fleet_params.max_tokens_per_rank,
                 self.ep_world_size,
-                fleet_params.num_experts,
                 self._kernel_config.top_k,
+                fleet_params.token_hidden_size,
                 sync_protocol=self._kernel_config.sync_protocol,
             )
         )
@@ -269,8 +270,8 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
             _frontend().dispatch_protocol(
                 fleet_params.max_tokens_per_rank,
                 self.ep_world_size,
-                fleet_params.num_experts,
                 self._kernel_config.top_k,
+                fleet_params.token_hidden_size,
             )
             != "sentinel"
         )
