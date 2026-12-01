@@ -879,9 +879,13 @@ def fused_moe_fp8bs(
         raise ValueError(
             "fused_moe_fp8bs: the gather form belongs to GEMM1's swapped records without the fused requantization"
         )
-    x_perm = torch.empty(Tk_a, H, dtype=torch.float8_e4m3fn, device=dev)
-    sx_perm = torch.empty(KB, Tk_a, dtype=torch.float32, device=dev)
-    if Tk and (not gather or return_intermediates):
+    x_perm = sx_perm = None
+    if not gather or return_intermediates:
+        # the expanded rows and their scale columns: the box form's operands (the gather form reads the token rows through
+        # the plan's map and allocates neither)
+        x_perm = torch.empty(Tk_a, H, dtype=torch.float8_e4m3fn, device=dev)
+        sx_perm = torch.empty(KB, Tk_a, dtype=torch.float32, device=dev)
+    if Tk and x_perm is not None:
         # the e4m3 rows and their scale columns to the expanded rows in one launch (a copy)
         get_compiled_gather_rows_scales(
             k, warps_per_row(Tk, H // 16, sm_count_of(dev))

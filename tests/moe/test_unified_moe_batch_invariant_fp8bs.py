@@ -3900,6 +3900,56 @@ def test_tuned_tactic_captured_in_a_graph_replays_while_another_pack_form_runs_e
 
 
 @needs_device
+def test_gather_form_allocates_no_expanded_input_buffers(monkeypatch):
+    """GEMM1's gather form reads the token rows and their scales through the plan's map, so the op allocates neither the
+    expanded e4m3 rows nor their scale columns there (the box form's operands); the box form and the diagnostic return
+    allocate both, and the three give the same bits."""
+    from flashinfer.fused_moe.batch_invariant import api_fp8bs as F
+    from flashinfer.fused_moe.batch_invariant.api import route
+    from flashinfer.fused_moe.batch_invariant.schedule_fp8bs import (
+        default_configs_fp8bs,
+    )
+    from flashinfer.gemm.batch_invariant.api import part_of
+
+    T, k, H, I, E = 3, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=71, adversarial=True)
+    xq, sx = _xq(x)
+    Wq = F.MoEWeightsE4M3BS.from_view(_weights(w1, w2).get_view(KEY))
+    ids, wts = route(logits, k)
+    sm, fam = part_of(xq.device)
+    c1, c2 = default_configs_fp8bs(T, k, H, I, E, sm, fam, swap=True)
+    rows = T * k + F.TAIL_ROWS
+    expanded = {
+        (torch.float8_e4m3fn, (rows, H)),
+        (torch.float32, (H // BLOCK, rows)),
+    }
+    made = []
+    empty = torch.empty
+
+    def recording(*size, **kw):
+        shape = (
+            tuple(size[0]) if len(size) == 1 and not isinstance(size[0], int) else size
+        )
+        made.append((kw.get("dtype"), tuple(int(n) for n in shape)))
+        return empty(*size, **kw)
+
+    monkeypatch.setattr(torch, "empty", recording)
+    out = {}
+    for name, form in (
+        ("gather", dict(gather=True)),
+        ("box", dict(gather=False)),
+        ("gather with intermediates", dict(gather=True, return_intermediates=True)),
+    ):
+        made.clear()
+        got = F.fused_moe_fp8bs(xq, sx, ids, wts, Wq, config1=c1, config2=c2, **form)
+        out[name] = bits(got[0] if isinstance(got, tuple) else got)
+        assert (expanded <= set(made)) == (name != "gather"), (name, made)
+        assert not (expanded & set(made)) or name != "gather", (name, made)
+    assert torch.equal(out["gather"], out["box"])
+    assert torch.equal(out["gather"], out["gather with intermediates"])
+
+
+@needs_device
 def test_poisoned_tail_rows_and_intermediates_do_not_reach_the_bits(monkeypatch):
     """The packed row and scale buffers carry tail rows past the live rows (the TMA boxes stay in bounds; the tail is never
     stored) and every intermediate starts from the caching allocator: with the allocator's blocks pre-filled with e4m3 /
