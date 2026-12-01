@@ -29,10 +29,6 @@ class PooledSelector(Crossing):
         candidate_cols=0,
         offsets32=False,
         *,
-        exhaustive=False,
-        dense_record_threads=None,
-        dense_skip_emit_guard=False,
-        recycle_dense_cursor=False,
         recover_failed_row=False,
     ):
         if k <= 0 or not 1 <= qblock <= 32 or segments not in (1, 2, 4, 8):
@@ -51,10 +47,6 @@ class PooledSelector(Crossing):
             compact=qblock <= 4,
             pdl=pdl,
             pooled_segments=segments,
-            exhaustive=exhaustive,
-            dense_record_threads=dense_record_threads,
-            dense_skip_emit_guard=dense_skip_emit_guard,
-            recycle_dense_cursor=recycle_dense_cursor,
             recover_failed_row=recover_failed_row,
         )
         # SASS: pooled selection metadata spills at the 32-register launch bound.
@@ -98,10 +90,6 @@ class PooledSelector(Crossing):
 @disk_cached_compile(
     "pooled_selector",
     omit_defaults=(
-        "exhaustive",
-        "dense_record_threads",
-        "dense_skip_emit_guard",
-        "recycle_dense_cursor",
         "recover_failed_row",
         "arena_cols",
     ),
@@ -115,10 +103,6 @@ def compile_pooled_selector(
     offsets32=False,
     request_recovery=False,
     *,
-    exhaustive=False,
-    dense_record_threads=None,
-    dense_skip_emit_guard=False,
-    recycle_dense_cursor=False,
     recover_failed_row=False,
     arena_cols=0,
 ):
@@ -131,10 +115,6 @@ def compile_pooled_selector(
         pdl,
         candidate_cols,
         offsets32,
-        exhaustive=exhaustive,
-        dense_record_threads=dense_record_threads,
-        dense_skip_emit_guard=dense_skip_emit_guard,
-        recycle_dense_cursor=recycle_dense_cursor,
         recover_failed_row=recover_failed_row,
     )
     rows = cute.sym_int()
