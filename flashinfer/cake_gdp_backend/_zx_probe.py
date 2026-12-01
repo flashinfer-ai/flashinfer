@@ -61,13 +61,12 @@ def zx_probe_available(arch: str) -> bool:
 
 def zx_probe(
     gate: torch.Tensor,
-    cu_seqlens: torch.Tensor,
     ctab: torch.Tensor,
     out: torch.Tensor,
     workspace: torch.Tensor,
     *,
-    q: int,
-    num_seqs: int,
+    rs: int,
+    re: int,
     heads: int,
     total: int,
     window: int,
@@ -85,23 +84,23 @@ def zx_probe(
     """The probe launch on the raw CUDA stream ``stream`` of device ``device_index`` (capturable), from the operands'
     device addresses: ``out`` (int32) receives the C program's item table (words ``0 .. len(ctab)``: ``ctab``, on a
     slow call with the CTA list offsets, words ``csr_at .. csr_at + csr_words``, zero) and the call's mode (word
-    ``mode_at``: 1 slow, 0 fast) from ``windows`` windows of ``window`` tokens spread evenly over sequence ``q``
-    (``gate`` f32 [T, heads] dense, ``cu_seqlens`` int32 [num_seqs + 1]); on a slow call the ZX workspace's flag words
-    (``flag_bytes`` from byte ``flag_at`` of ``workspace``) are zeroed."""
+    ``mode_at``: 1 slow, 0 fast) from ``windows`` windows of ``window`` tokens spread evenly over the tokens
+    ``rs .. re`` of the long sequence (the plan's host offsets; ``gate`` f32 [T, heads] dense); on a slow call the ZX
+    workspace's flag words (``flag_bytes`` from byte ``flag_at`` of ``workspace``) are zeroed. The launch follows every
+    earlier launch of ``stream`` and lets the next launch (the C program, a programmatic dependent) start at once."""
 
     if flag_at + flag_bytes > workspace.numel() or flag_bytes % 4:
         raise ValueError("the probe's flag words lie outside the ZX workspace")
     _module(arch).run(
         gate.data_ptr(),
-        cu_seqlens.data_ptr(),
         ctab.data_ptr(),
         ctab.numel(),
         out.data_ptr(),
         out.numel(),
         workspace.data_ptr() + flag_at,
         flag_bytes // 4,
-        q,
-        num_seqs,
+        rs,
+        re,
         heads,
         total,
         window,

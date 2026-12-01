@@ -24708,7 +24708,12 @@ def prefill_v6_launch(
     if zx_hit is not None and not taken:
         q, cls = zx_hit
         zx = zx_launch(arch, H, sm, q, data, width, total, cls)
+        # the routed call's C program: the plan's program built with the grid dependency wait (pdl_wait)
+        twin = _ZX_C_PROGRAMS.get(program)
+        if zx is not None and twin is None:
+            zx = None
         if zx is not None:
+            program = twin
             candidate = candidate + "/zx"
             # one item table for both programs: the C program's words, then (aligned) the ZX program's
             at = -(-len(words) // (4 * ZX_TABLE_ALIGN_WORDS)) * ZX_TABLE_ALIGN_WORDS
@@ -25081,6 +25086,30 @@ def _zx_programs(arch: str) -> dict[int, str]:
 
 
 _ZX_PROGRAMS = {arch: _zx_programs(arch) for arch in V6_ARCHES}
+
+
+def _zx_c_programs() -> dict[str, str]:
+    """``program -> its routed twin``: a routed call launches the probe, its C program and its ZX program, each the
+    programmatic dependent of the launch before it, so its C program is the plan's program built with the grid
+    dependency wait (``pdl_wait``: the same build otherwise, its record's launch programmatic)."""
+    by_build: dict[tuple[str, tuple[str, ...]], dict[bool, str]] = {}
+    for name, record in MODULES.items():
+        if record.get("body") != V6_BODY:
+            continue
+        build = dict(record["build"])
+        twin = bool(build.pop("pdl_wait", False))
+        if twin and not record["launch"]["use_pdl"]:
+            continue
+        key = (repr(sorted(build.items())), tuple(record.get("arches", ())))
+        by_build.setdefault(key, {})[twin] = name
+    return {
+        names[False]: names[True]
+        for names in by_build.values()
+        if False in names and True in names
+    }
+
+
+_ZX_C_PROGRAMS = _zx_c_programs()
 _ZX_ON = os.environ.get(ZX_ROUTE_ENV, "0") == "1"
 _ZX_TABLES: dict[tuple, Any] = {}
 
@@ -25120,8 +25149,9 @@ def set_zx_route(
 class ZxLaunch(NamedTuple):
     """The ZX program's launch of a routed call: the program, its grid, row count and item words, its tile capacity
     (``tcap``), the bytes of its tile workspace and workspace, the byte offset and count of the workspace's flag words
-    (zero at launch, left zero by the device), the call's long sequence ``q`` (the probe's), and the call's one item
-    table (the C program's words, then from word ``at`` the ZX program's: one upload for both)."""
+    (zero at launch, left zero by the device), the call's long sequence ``q`` (the probe's), the call's one item
+    table (the C program's words, then from word ``at`` the ZX program's: one upload for both) and ``q``'s tokens
+    ``q_start .. q_end`` (the host offsets: the probe's window bounds)."""
 
     name: str
     grid: int
@@ -25135,6 +25165,8 @@ class ZxLaunch(NamedTuple):
     q: int
     joint: bytes = b""
     at: int = 0
+    q_start: int = 0
+    q_end: int = 0
 
 
 def _zx_match(data: bytes, width: int, H: int, arch: str, total: int):
@@ -25285,6 +25317,11 @@ def zx_launch(
     elif name is not None:
         cu = tuple(array.array("q" if width == 8 else "i", data))
         res = _zx_table(name, arch, H, sm, q, cu, total, cls)
+    if res is not None:
+        q_start, q_end = struct.unpack_from(
+            "<2q" if width == 8 else "<2i", data, q * width
+        )
+        res = res._replace(q_start=q_start, q_end=q_end)
     if len(_ZX_TABLES) >= 256:
         _ZX_TABLES.pop(next(iter(_ZX_TABLES)))
     _ZX_TABLES[key] = res
