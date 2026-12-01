@@ -49,6 +49,27 @@ Construct the wrapper outside CUDA graph capture, plan each step and prepare
 every layer pool before capture. Calls sharing a wrapper must be serialized;
 the caller owns its graphs and keeps their inputs alive. Selective trace export is unsupported.
 
+`return_logits=True` (H64 MXFP8 without a DS-V4 policy) makes the engine also
+publish, per run, the score of every returned index and each query's valid
+length; read `logits` (`logits_dtype`, -inf padded, aligned with the indices)
+and `valid_lengths` after `run`. The selector and the recovery stage store the
+score next to each index they emit, so no key is scored twice. Queries that see
+at most TopK keys are the exception: no stage scores their keys, so in this
+mode the selector sends them through recovery, which emits them from its dense
+scores. Measured on B200 with 1,024 queries and 38K-98K visible keys, the
+option adds 0.00-0.02 ms to a 0.5-0.9 ms run.
+
+`ordered=True` adds a stage that writes each query's indices in ascending order
+(scores move with them, the -1 padding goes last) and publishes
+`valid_lengths`. It ranks the selected indices with a bitmap over the keys, so
+it works for every configuration with at most 524,288 stored keys and costs
+about 0.03 ms at TopK 2048 and 0.11 ms at TopK 8192 for 1,024 queries.
+`paired_head_sum=True` (H64 MXFP4/MXFP8, `relu_strict`) reduces the four FP32 head
+chains as `(c0+c2)+(c1+c3)`, the order of cuDNN DSA's dense MXFP8 indexer
+scores. With `return_logits`, `ordered` and `paired_head_sum` the output is the
+(indices, lengths, logits) triple of that reference, up to which of several
+keys tied at the cutoff score is kept.
+
 The selective tests cover independent selection oracles, supported encodings,
 padded capacity, planning, graph replay and lifetime behavior.
 

@@ -29,8 +29,13 @@ def head_zero(dtype: cutlass.Constexpr = None):
 
 
 @cute.jit
-def head_sum(acc, dtype: cutlass.Constexpr = None):
-    if cutlass.const_expr(dtype is None):
+def head_sum(acc, dtype: cutlass.Constexpr = None, flex_reduction: cutlass.Constexpr = False):
+    if cutlass.const_expr(flex_reduction):
+        # The add tree of the flex-mask reference logits: with it the scores
+        # used for selection equal the rescored logits bit for bit, so the
+        # top-k cutoff cannot differ from the reference by a rounding.
+        result = (acc[0] + acc[2]) + (acc[1] + acc[3])
+    elif cutlass.const_expr(dtype is None):
         result = acc[0] + acc[1] + acc[2] + acc[3]
     else:
         result = native_sum_fp32(dtype, native_add(dtype, acc[0], acc[1]))

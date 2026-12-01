@@ -48,7 +48,7 @@ class ThrowawayTopK:
 
     def __init__(self, q, k, weights, starts, ends, *, k_scale=None, q_scale=None,
                  top_k=2048, logits_dtype=torch.float32, phase='prefill',
-                 capacity=None, _filter_config=None, chunk_rows=256, pdl=True, math_mode='relu_strict', out=None, _score_ends=None, _validate_numerics=True, compression_ratio=1, _prefix_rows=False):
+                 capacity=None, _filter_config=None, chunk_rows=256, pdl=True, math_mode='relu_strict', out=None, _score_ends=None, _validate_numerics=True, compression_ratio=1, _prefix_rows=False, values=False, out_values=None, out_lengths=None, ordered=False):
         self.pdl = bool(pdl)
         if phase != 'prefill':
             raise ValueError('this backend implements prefill')
@@ -121,6 +121,13 @@ class ThrowawayTopK:
             raise ValueError('inputs must be contiguous CUDA tensors on one device')
         policy = _filter_config or {}
         dsv4 = policy.get('dsv4',False)
+        # Reduce the four FP32 head chains as (c0+c2)+(c1+c3) in K2 and K4, the
+        # order of the dense indexer scores this engine is compared against;
+        # the scores it ranks by (and publishes) then equal those bit for bit.
+        flex_reduction = bool(policy.get('flex_reduction', False))
+        if flex_reduction and (self.qkv_dtype not in ('mxfp4','mxfp8') or math_mode != 'relu_strict' or heads != 64):
+            # Other head counts keep left-to-right sums on some filter paths.
+            raise ValueError('flex_reduction applies to H64 relu_strict head math on block-scaled inputs')
         if dsv4 and (heads!=64 or top_k not in (512,1024)):raise ValueError('DS-V4 policy requires H64/K512 or K1024')
         # K1 refreshes UTCCP scales per run; K2 reuses them to avoid
         # repeated shared-memory transposes within these shape ranges.
@@ -155,7 +162,61 @@ class ThrowawayTopK:
             return torch.empty(shape, device=q.device, dtype=dtype)
         if out is not None and (out.shape != (m, top_k) or out.dtype != torch.int32 or out.device != q.device or not out.is_contiguous()):
             raise ValueError('out must be contiguous INT32 [M,top_k] on the input device')
+        # Optional per-slot scores and per-row valid lengths. K3 and K4 take no
+        # extra argument for them: they address both relative to the index
+        # block, so the three tensors must share one allocation, in int32 words
+        # [M*top_k] indices, [M,top_k] scores at word M*top_k (16-bit logits use
+        # the first half of that block), [M] lengths at word 2*M*top_k.
+        self.values = bool(values)
+        # ordered: an extra stage (K5) writes the public tensors in ascending
+        # index order, and always publishes the valid lengths.
+        self.ordered = bool(ordered)
+        if out_values is not None and not self.values:
+            raise ValueError('out_values requires values=True')
+        if out_lengths is not None and not (self.values or self.ordered):
+            raise ValueError('out_lengths requires values=True or ordered=True')
+        if self.values and (self.qkv_dtype != 'mxfp8' or heads != 64 or (_filter_config or {}).get('dsv4', False)):
+            raise ValueError('score output supports H64 MXFP8 without a DS-V4 policy')
+        words = m * top_k
+        if self.ordered:
+            # K1-K4 write an engine-owned staging block (laid out as described
+            # above when scores are on); K5 fills the caller's tensors, which
+            # therefore need no particular layout.
+            from .order_topk import MAX_KEYS
+            if cols > MAX_KEYS:
+                raise ValueError(f'ordered output supports at most {MAX_KEYS} keys')
+            if out_lengths is not None and (out_lengths.shape != (m,) or out_lengths.dtype != torch.int32 or out_lengths.device != q.device or not out_lengths.is_contiguous()):
+                raise ValueError('out_lengths must be contiguous INT32 [M] on the input device')
+            if out_values is not None and (out_values.shape != (m, top_k) or out_values.dtype != logits_dtype or out_values.device != q.device or not out_values.is_contiguous()):
+                raise ValueError('out_values must be contiguous [M,top_k] in the logits dtype on the input device')
+            self.output_lengths = empty((m,), torch.int32) if out_lengths is None else out_lengths
+            if self.values:
+                self.output_values = empty((m, top_k), logits_dtype) if out_values is None else out_values
+                block = empty((2 * words + m,), torch.int32)
+                stage_output = block[:words].view(m, top_k)
+                self._stage_values = block[words:2 * words].view(logits_dtype)[:words].view(m, top_k)
+            else:
+                stage_output = empty((m, top_k), torch.int32)
+        elif self.values:
+            if out is None:
+                if out_values is not None or out_lengths is not None:
+                    raise ValueError('out_values and out_lengths require out')
+                block = empty((2 * words + m,), torch.int32)
+                out = block[:words].view(m, top_k)
+                out_values = block[words:2 * words].view(logits_dtype)[:words].view(m, top_k)
+                out_lengths = block[2 * words:]
+            elif (out_values is None or out_lengths is None
+                  or out_values.shape != (m, top_k) or out_values.dtype != logits_dtype or not out_values.is_contiguous()
+                  or out_values.device != q.device or out_lengths.device != q.device
+                  or out_values.data_ptr() != out.data_ptr() + 4 * words
+                  or out_lengths.shape != (m,) or out_lengths.dtype != torch.int32
+                  or out_lengths.data_ptr() != out.data_ptr() + 8 * words):
+                raise ValueError('out, out_values [M,top_k] and out_lengths [M] must share one allocation: '
+                                 'scores 4*M*top_k bytes and lengths 8*M*top_k bytes after out')
+            self.output_values, self.output_lengths = out_values, out_lengths
         self.output = empty((m, top_k), torch.int32) if out is None else out
+        # What K1-K4 write: the public tensor, or the staging block that K5 orders.
+        self._stage_output = stage_output if self.ordered else self.output
         self.counts = empty((m,), torch.int32)
         weight_offset = (m + 31) // 32 * 32
         filter_rows=(m+7)//8*8 if heads==32 and self.qkv_dtype=="fp8" else m
@@ -274,18 +335,18 @@ class ThrowawayTopK:
             sample_inputs = (*gemm_inputs[:2], sq.reshape(-1, sample_n, width).permute(1, 2, 0),
                              ssf.reshape(-1, sample_n).t(), sw.reshape(-1, sample_n).t())
         sample_args = (*sample_inputs, sample_logits, *scoring_tail, sample_candidates,
-                       self.output, self.recovery_queue, m, kb.shape[0])
+                       self._stage_output, self.recovery_queue, m, kb.shape[0])
         if dense_route:
             # One FP32 score per (row, key); half the bytes of the candidate arena
             # this shape would otherwise allocate.
             self.dense_scores = empty((m, cols), torch.float32)
             self.dense_lengths = empty((m,), torch.int32)
-        filter_args = (*filter_inputs, self.dense_scores if dense_route else dense, *scoring_tail, self.candidates, self.output, m, kb.shape[0])
-        select_args = (self.candidates, self.counts, starts, ends, self.output,
+        filter_args = (*filter_inputs, self.dense_scores if dense_route else dense, *scoring_tail, self.candidates, self._stage_output, m, kb.shape[0])
+        select_args = (self.candidates, self.counts, starts, ends, self._stage_output,
                        self.thresholds, self.upper_samples, self.recovery_queue)
         batch_tasks = self.recovery_rows // qtile
         recovery_args = (*gemm_inputs, dense, *tail, self.recovery_candidates,
-                         self.output, self.recovery_counters, self.recovery_queue,
+                         self._stage_output, self.recovery_counters, self.recovery_queue,
                          self.upper_samples, m, kb.shape[0])
         def signature(args, dynamic):
             result = []
@@ -326,10 +387,12 @@ class ThrowawayTopK:
         self.shared_fp8_queries = shared_fp8_queries
         # Validated ends fit N; aligned N contains every complete 128-key tile.
         filt = compile_filter(self.qkv_dtype, top_k, self.capacity, dtype, sms,
-                              signature(filter_args, (len(filter_args) - 9,) if heads in (4,32) else (len(filter_args) - 9, len(filter_args) - 4)), safe, 8, q8192_glm_dual_kv=q8192_glm_dual_kv, q8192_pair_queries=(m>=8192 and heads==32 and top_k==2048 and self.qkv_dtype=='fp8' and logits_dtype==torch.float32 and ((32*top_k<=n<=128*top_k) or (4*top_k<n<=8*top_k)) and n%128==0), q8192_flash_epi=(m>=8192 and heads==32 and top_k==512 and self.qkv_dtype=='fp8' and logits_dtype==torch.float32 and n>=64*top_k), glm_mx_tiny=(heads==32 and top_k==2048 and self.qkv_dtype in ('mxfp4','mxfp8') and n<=4*top_k), packed_store_enabled=dsv4 and n>8*top_k,glm_prepare_sf=prepare_kv_sf, full_q_blocks=((self.qkv_dtype=='fp8' or heads in (4,32)) and m%(256//heads if heads==64 or (heads==32 and self.qkv_dtype=="fp8") else 128//heads)==0), heads=heads, small_head_large_kv=(heads in (4,32) and n>=128*top_k),dense_candidates=(heads in (4,32) and n<64*top_k),qsa_weights=qsa_weights,qsa_unit_scale=qsa_unit_scale,offsets32=(heads in (4,32) and self.candidates.numel()<2**31),glm_kv_parts=glm_kv_parts,glm_dual_kv=glm_dual_kv,glm_short_tile=(heads==32 and (n<32*top_k if top_k==512 else n<=16*top_k)),glm_mid_kv=(heads==32 and self.qkv_dtype in ('mxfp4','mxfp8') and 32*top_k<=n<256*top_k),dsv4=dsv4,aligned_k=((dsv4 or (heads==32 and top_k==512 and (n<32*top_k or n>=64*top_k)) or (heads==32 and top_k==2048 and ((logits_dtype in (torch.float16,torch.bfloat16) and n>=8*top_k) or (logits_dtype==torch.float32 and (n<=16*top_k or n>=64*top_k))))) and n%128==0),dsv32_short=(heads==64 and top_k==2048 and n<=32*top_k),glm_integer_period=32 if heads==32 and top_k==2048 and logits_dtype==torch.float32 and n>=256*top_k else 0, pdl=self.pdl, native_bf16=native_bf16, native_fp16=native_fp16, shared_kv_queries=shared_kv_queries, shared_fp8_queries=shared_fp8_queries, dense_scores=dense_route)
+                              signature(filter_args, (len(filter_args) - 9,) if heads in (4,32) else (len(filter_args) - 9, len(filter_args) - 4)), safe, 8, q8192_glm_dual_kv=q8192_glm_dual_kv, q8192_pair_queries=(m>=8192 and heads==32 and top_k==2048 and self.qkv_dtype=='fp8' and logits_dtype==torch.float32 and ((32*top_k<=n<=128*top_k) or (4*top_k<n<=8*top_k)) and n%128==0), q8192_flash_epi=(m>=8192 and heads==32 and top_k==512 and self.qkv_dtype=='fp8' and logits_dtype==torch.float32 and n>=64*top_k), glm_mx_tiny=(heads==32 and top_k==2048 and self.qkv_dtype in ('mxfp4','mxfp8') and n<=4*top_k), packed_store_enabled=dsv4 and n>8*top_k,glm_prepare_sf=prepare_kv_sf, full_q_blocks=((self.qkv_dtype=='fp8' or heads in (4,32)) and m%(256//heads if heads==64 or (heads==32 and self.qkv_dtype=="fp8") else 128//heads)==0), heads=heads, small_head_large_kv=(heads in (4,32) and n>=128*top_k),dense_candidates=(heads in (4,32) and n<64*top_k),qsa_weights=qsa_weights,qsa_unit_scale=qsa_unit_scale,offsets32=(heads in (4,32) and self.candidates.numel()<2**31),glm_kv_parts=glm_kv_parts,glm_dual_kv=glm_dual_kv,glm_short_tile=(heads==32 and (n<32*top_k if top_k==512 else n<=16*top_k)),glm_mid_kv=(heads==32 and self.qkv_dtype in ('mxfp4','mxfp8') and 32*top_k<=n<256*top_k),dsv4=dsv4,aligned_k=((dsv4 or (heads==32 and top_k==512 and (n<32*top_k or n>=64*top_k)) or (heads==32 and top_k==2048 and ((logits_dtype in (torch.float16,torch.bfloat16) and n>=8*top_k) or (logits_dtype==torch.float32 and (n<=16*top_k or n>=64*top_k))))) and n%128==0),dsv32_short=(heads==64 and top_k==2048 and n<=32*top_k),glm_integer_period=32 if heads==32 and top_k==2048 and logits_dtype==torch.float32 and n>=256*top_k else 0, pdl=self.pdl, native_bf16=native_bf16, native_fp16=native_fp16, shared_kv_queries=shared_kv_queries, shared_fp8_queries=shared_fp8_queries, dense_scores=dense_route, flex_reduction=flex_reduction)
         if dense_route:
             self._finish_dense_route(sampler, sample_args, sample_logits, filt, filter_args, starts, ends, top_k)
             self._owners = (tensors, gemm_inputs, filter_inputs, sample_candidates, dense)
+            if self.ordered:
+                self._append_order_stage(logits_dtype, cols)
             return
         # Dtype-specific epilogues; every KV length uses the same device code.
         compile_selection = compile_precounted_selector if shared_kv_queries or (self.qkv_dtype == 'fp8' and glm_kv_parts==1) or (heads==32 and top_k!=2048 and self.qkv_dtype in ('mxfp4','mxfp8') and not glm_dual_kv) else compile_mxfp4_selector
@@ -343,6 +406,9 @@ class ThrowawayTopK:
             capacity_policy['open_low'] = True
         if compile_selection is compile_mxfp4_selector:
             capacity_policy['native_bf16'] = native_bf16
+            capacity_policy['values'] = self.values
+        elif self.values:
+            raise ValueError('score output is not implemented for this selector')
         selector = compile_selection(top_k, dtype, 15, tuple((t.dtype, t.ndim) for t in select_args), qtile, True,**capacity_policy,exhaustive=exhaustive,pro_short=(dsv4 and top_k==1024 and n<32*top_k),compact=(heads==32 or dsv4),glm_short=(heads==32 and top_k==2048 and self.qkv_dtype=="fp8" and logits_dtype in (torch.float16,torch.bfloat16) and n<=64*top_k),exact_ties=(heads==32 and top_k==2048 and logits_dtype in (torch.float16,torch.bfloat16) and n<=64*top_k),wide_cache=(((heads in (4,32) or dsv4) and n>=256*top_k) or (dsv4 and top_k==1024 and self.qkv_dtype in ('mxfp4','mxfp8') and 32*top_k<=n<128*top_k)),**(dict(glm_mid_bins=16*top_k<=n<32*top_k) if heads==32 and top_k==2048 and self.qkv_dtype=='fp8' and glm_kv_parts==1 else {}),**(dict(cache_twelve=logits_dtype in (torch.float16,torch.bfloat16) and 8*top_k<n<32*top_k) if dsv4 and top_k==1024 and self.qkv_dtype in ('mxfp4','mxfp8') and not shared_kv_queries else {}),**(dict(boundary_extremes=n>=64*top_k) if heads==4 and self.qkv_dtype in ('mxfp4','mxfp8') else {}),**(dict(candidate_cols=self.candidates.shape[1],offsets32=self.candidates.numel()<2**31) if (self.qkv_dtype in ('mxfp4','mxfp8') and (heads==4 or (heads==32 and (top_k==2048 or glm_dual_kv)))) or glm_kv_parts==2 else {}), pdl=self.pdl)
         tuning = dict(max_w_in_reg=16, num_epi_subtiles=4, math_registers=208, store_registers=88)
         if heads in (4,32):tuning.update(max_w_in_reg=heads,num_epi_subtiles=1)
@@ -350,13 +416,24 @@ class ThrowawayTopK:
         recovery_splits = 16 if self.qkv_dtype == 'fp8' else 8
         recovery = _compile_gemm(self.qkv_dtype, 'recover', top_k, self.capacity, False, dtype,
                                  min((2 if heads==32 and top_k==512 and self.qkv_dtype=="fp8" and 32*top_k<=n<64*top_k else sms // recovery_splits), batch_tasks) * recovery_splits, recovery_splits, 512, signature(recovery_args, (len(recovery_args) - 12, len(recovery_args) - 7)),
-                                 safe, tuple(sorted(tuning.items())), heads=heads,glm_mid_idle=(heads==32 and top_k==512 and self.qkv_dtype=="fp8" and 32*top_k<=n<64*top_k),glm_short_recovery=(heads==32 and top_k==512 and self.qkv_dtype in ('mxfp4','mxfp8') and n<32*top_k), pdl=self.pdl, native_bf16=native_bf16, native_fp16=native_fp16)
+                                 safe, tuple(sorted(tuning.items())), heads=heads,glm_mid_idle=(heads==32 and top_k==512 and self.qkv_dtype=="fp8" and 32*top_k<=n<64*top_k),glm_short_recovery=(heads==32 and top_k==512 and self.qkv_dtype in ('mxfp4','mxfp8') and n<32*top_k), pdl=self.pdl, native_bf16=native_bf16, native_fp16=native_fp16, emit_values=self.values, flex_reduction=flex_reduction)
         self.stages = [(name, KernelLaunch(fn, testing.JitArguments(*args), out)) for name, fn, args, out in (
             ('K1', sampler, sample_args, sample_logits),
             ('K2', filt, filter_args, dense),
-            ('K3', selector, select_args, self.output))]
+            ('K3', selector, select_args, self._stage_output))]
         self.stages.append(('K4', KernelLaunch(recovery, testing.JitArguments(*recovery_args), dense)))
         self._owners = (tensors, gemm_inputs, filter_inputs, sample_candidates, dense)
+        if self.ordered:
+            self._append_order_stage(logits_dtype, cols)
+
+    def _append_order_stage(self, logits_dtype, cols):
+        """K5: write the staging rows to the public tensors in ascending index order."""
+        from .order_topk import bitmap_words, compile_order
+
+        order = compile_order(self.top_k, bitmap_words(cols), logits_dtype, self.values, pdl=self.pdl)
+        scores = (self._stage_values, self.output_values) if self.values else (self._stage_output, self.output)
+        args = (self._stage_output, scores[0], self.output, scores[1], self.output_lengths)
+        self.stages.append(('K5', KernelLaunch(order, testing.JitArguments(*args), self.output)))
 
     def _finish_dense_route(self, sampler, sample_args, sample_logits, filt, filter_args, starts, ends, top_k):
         """Stages of the dense route: state reset, dense scoring, dense exact top-k.
@@ -379,7 +456,7 @@ class ThrowawayTopK:
             top_k_varlen(scores, lengths, top_k, next_n=1, compress_ratio=1, backend='auto',
                          return_values=False, out_indices=out, workspace=workspace)
 
-        topk_args = (self.dense_scores, starts, ends, self.dense_lengths, self.output)
+        topk_args = (self.dense_scores, starts, ends, self.dense_lengths, self._stage_output)
         self.stages = [
             ('K1', KernelLaunch(sampler, testing.JitArguments(*sample_args), sample_logits)),
             ('K2', KernelLaunch(filt, testing.JitArguments(*filter_args), self.dense_scores)),

@@ -78,6 +78,19 @@ def candidate_score(value, dtype: cutlass.Constexpr, packed: cutlass.Constexpr):
 
 
 @cute.jit
+def candidate_logit(value, dtype: cutlass.Constexpr, packed: cutlass.Constexpr):
+    """A candidate's score as published next to its index.
+
+    A NaN score ranks as -inf; publish it as -inf too, like the paths that
+    recover the score from the selection key or the dense scratch.
+    """
+    score = candidate_score(value, dtype, packed)
+    if score != score:
+        score = cutlass.Float32(float('-inf'))
+    return dtype(score)
+
+
+@cute.jit
 def candidate_index(value, packed: cutlass.Constexpr):
     index = cutlass.Int32(cutlass.Uint64(value) & 0xFFFFFFFF)
     if cutlass.const_expr(packed):
@@ -302,7 +315,8 @@ def histogram_add(key, active, pivot, shift: cutlass.Constexpr, hist):
 @cute.jit
 def emit_selected(key, active, pivot, tie: cutlass.Constexpr, i, row, source,
                   kind: cutlass.Constexpr, packed: cutlass.Constexpr,
-                  k: cutlass.Constexpr, scalars, out):
+                  k: cutlass.Constexpr, scalars, out, vals=None,
+                  values: cutlass.Constexpr = False):
     hit = active & (key < pivot)
     if cutlass.const_expr(tie == 1):
         hit = active & (key == pivot)
@@ -321,6 +335,10 @@ def emit_selected(key, active, pivot, tie: cutlass.Constexpr, i, row, source,
             elif cutlass.const_expr(kind == 'candidate'):
                 index = candidate_index(load_banked(source,row,i), packed)
             out[row, pos] = index
+            if cutlass.const_expr(values):
+                # Only dense sources hold the score at the emitted position.
+                assert kind == 'dense'
+                vals[row, pos] = source[row, i]
 
 
 @cute.jit

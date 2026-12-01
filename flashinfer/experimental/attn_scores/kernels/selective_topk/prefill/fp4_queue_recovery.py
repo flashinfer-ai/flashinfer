@@ -123,9 +123,18 @@ class FP4PrefillMQALogitsKernel:
         native_bf16: bool = False,
         native_fp16: bool = False,
         input_dtype=cutlass.Float4E2M1FN,
+        emit_values: bool = False,
+        flex_reduction: bool = False,
     ):
         # Static FP4 invariants imposed by the TMEM and SMEM layouts below.
         self.pdl = bool(pdl)
+        # Also store the score of every recovered index, and emit short rows
+        # (which K3 queues in this mode) from the dense scores. The score block
+        # lives behind the index block of ``output``; see the K3 selector.
+        assert not emit_values or num_heads == 64, "score output supports H64 recovery only"
+        self.emit_values = bool(emit_values)
+        # FP32 head reduction (c0+c2)+(c1+c3) instead of a left-to-right sum.
+        self.flex_reduction = bool(flex_reduction)
         assert input_dtype in (cutlass.Float4E2M1FN, cutlass.Float8E4M3FN)
         self.input_dtype = input_dtype
         self.native_lowp = bool(native_bf16 or native_fp16)
@@ -663,6 +672,9 @@ class FP4PrefillMQALogitsKernel:
         recovery_samples=smem.allocate_tensor(cutlass.Float32,cute.make_layout(768),byte_alignment=128)
         last=smem.allocate_tensor(cutlass.Int32,cute.make_layout(1),byte_alignment=16)
         holding=smem.allocate_tensor(cutlass.Int32,cute.make_layout(1),byte_alignment=16)
+        if cutlass.const_expr(self.emit_values):
+            vrows=output.shape[0]
+            vals=cute.make_tensor(cute.recast_ptr(output.iterator+cutlass.Int64(vrows)*output.stride[0],dtype=self.output_dtype),cute.make_layout((vrows,self.top_k),stride=(self.top_k,1)))
         if slot<queue_count:
             task_allocator=indexer_memory.TmemAllocator(
                 holding.iterator,
@@ -712,8 +724,23 @@ class FP4PrefillMQALogitsKernel:
                                 row=row_base+offset
                                 if row<num_q_tokens:
                                     required=min(self.top_k,mCuSeqLenKEnd[row]-mCuSeqLenKStart[row])
-                                    if counts[row]<required:
-                                        finish_recovery(row,tid,task_candidates,counts,mCuSeqLenKStart,mCuSeqLenKEnd,task_logits,hist,scalar,output,thresholds,self.top_k,self.capacity,self.output_dtype,self.packed,recovery_samples)
+                                    if cutlass.const_expr(self.emit_values):
+                                        visible=mCuSeqLenKEnd[row]-mCuSeqLenKStart[row]
+                                        if (visible<=self.top_k)&(visible>0):
+                                            # Every visible key of a short row is selected; its score is in the dense scratch.
+                                            for i in cutlass.range(tid,self.top_k,256):
+                                                if i<visible:
+                                                    col=mCuSeqLenKStart[row]+i
+                                                    output[row,i]=col
+                                                    vals[row,i]=self.output_dtype(cutlass.Float32(task_logits[row,col]))
+                                                else:
+                                                    output[row,i]=-1
+                                                    vals[row,i]=self.output_dtype(float('-inf'))
+                                        elif counts[row]<required:
+                                            finish_recovery(row,tid,task_candidates,counts,mCuSeqLenKStart,mCuSeqLenKEnd,task_logits,hist,scalar,output,thresholds,self.top_k,self.capacity,self.output_dtype,self.packed,recovery_samples,256,vals,True)
+                                    else:
+                                        if counts[row]<required:
+                                            finish_recovery(row,tid,task_candidates,counts,mCuSeqLenKStart,mCuSeqLenKEnd,task_logits,hist,scalar,output,thresholds,self.top_k,self.capacity,self.output_dtype,self.packed,recovery_samples)
                         else:
                             for offset in cutlass.range(self.block_q):
                                 row=row_base+offset
@@ -1949,7 +1976,7 @@ class FP4PrefillMQALogitsKernel:
                                     reduced=native_add(self.output_dtype,s_acc[0],s_acc[1])
                                     result_t=cutlass.Float32(self.output_dtype(native_lo(self.output_dtype,reduced)+native_hi(self.output_dtype,reduced)))
                                 else:
-                                    result_t = s_acc[0] + s_acc[1] + s_acc[2] + s_acc[3]
+                                    result_t = head_sum(s_acc, None, self.flex_reduction)
                             # drop * scale_val (FP4 SF baked into acc).
                             if cutlass.const_expr(self.mode == "filter"):
                                 outrow=q_block_idx*block_q_val+t
@@ -2295,7 +2322,7 @@ class FP4PrefillMQALogitsKernel:
                                     reduced=native_add(self.output_dtype,s_acc[0],s_acc[1])
                                     result_t=cutlass.Float32(self.output_dtype(native_lo(self.output_dtype,reduced)+native_hi(self.output_dtype,reduced)))
                                 else:
-                                    result_t = s_acc[0] + s_acc[1] + s_acc[2] + s_acc[3]
+                                    result_t = head_sum(s_acc, None, self.flex_reduction)
                             # drop * scale_val (FP4 SF baked into acc).
                             if cutlass.const_expr(self.mode == "filter"):
                                 outrow=q_block_idx*block_q_val+t
@@ -2378,4 +2405,4 @@ from .fused_recovery_emit import prepare_threshold
 
 from .native_lowp_math import native_pack, native_pack_relu, native_fma, native_add, native_lo, native_hi
 
-from .native_heads import native_weight_pair
+from .native_heads import native_weight_pair, head_sum
