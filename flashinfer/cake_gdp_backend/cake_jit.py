@@ -229,7 +229,9 @@ import functools
 import hashlib
 import heapq
 import itertools
+import math
 import operator
+import os
 import struct
 import warnings
 from pathlib import Path
@@ -24018,6 +24020,7 @@ class V6Launch(NamedTuple):
     num_rows: int = 0
     rows_at: int = 0
     flags: int = 0
+    zx: Any = None  # a routed call's ZX program launch (ZX ROUTE), or None
 
 
 def clear_plan_caches() -> None:
@@ -24025,6 +24028,7 @@ def clear_plan_caches() -> None:
     native library and the programs of each state form, ``_v6_launch_builds``, stay)."""
     _V6_PLANS.clear()
     _V6_LAUNCHES.clear()
+    _ZX_TABLES.clear()
     for fn in (
         v6_split_count,
         v6_split_bal_slot,
@@ -24609,11 +24613,22 @@ def prefill_v6_launch(
     # and words after the parameter words), else _e2_apply below
     alt_name = _E2_ALT_PROGRAMS.get(arch) if state_dtype == "f32" and not pool else None
     e2 = 0 if alt_name is None else _E2_NATIVE_FLAGS.get(E2_MODE, 0)
+    # ZX ROUTE: a batch of a class takes neither the slow-gate pass nor hybrid rows (closed form, before any search)
+    zx_hit = None
+    if (
+        _ZX_ON
+        and state_dtype == "f32"
+        and not pool
+        and len(data) // width - 2 <= _ZX_MAX_ONES.get(arch, -1)
+    ):
+        zx_hit = _zx_match(data, width, H, arch, total)
+        if zx_hit is not None:
+            e2 = 0
     if native is not None:
         # ``_v6_native_params``, with the slow-gate words after them when the pass runs
         head, tail = (_V6_NATIVE_PARAM_PARTS_E2 if e2 else _V6_NATIVE_PARAM_PARTS)[arch]
         params = head + _V6_INT64.pack(split_span_min(H, arch)) + tail
-    if hybrid and rows is not None and n in rows[1]:
+    if hybrid and rows is not None and n in rows[1] and zx_hit is None:
         # HYBRID ROWS may take the call; without one-token rows it returns the whole batch's launch
         if native is not None:
             out = native.v6_hybrid_launch(
@@ -24689,8 +24704,21 @@ def prefill_v6_launch(
     if taken:
         program = alt_name
         candidate = candidate + ("/e2f" if e2 & V6_NATIVE_E2_FORCE else "/e2")
+    zx = None
+    if zx_hit is not None and not taken:
+        q, cls = zx_hit
+        zx = zx_launch(arch, H, sm, q, data, width, total, cls)
+        if zx is not None:
+            candidate = candidate + "/zx"
+            # one item table for both programs: the C program's words, then (aligned) the ZX program's
+            at = -(-len(words) // (4 * ZX_TABLE_ALIGN_WORDS)) * ZX_TABLE_ALIGN_WORDS
+            zx = zx._replace(
+                joint=bytes(words) + bytes(4 * at - len(words)) + zx.words, at=at
+            )
     # every field positional (rows_name, num_rows, rows_at, flags): the uncached call's cheapest form
-    launch = V6Launch(program, candidate, split, grid, count, words, None, 0, 0, kflags)
+    launch = V6Launch(
+        program, candidate, split, grid, count, words, None, 0, 0, kflags, zx
+    )
     _V6_LAUNCHES.put(key, launch, len(words))
     return launch
 
@@ -24924,6 +24952,8 @@ def v6_route_builds(
             continue
         if MODULES[name]["build"].get("alt", "none") != "none":
             continue  # the dual-layout program (SLOW-GATE LAYOUT), launched by prefill_v6_launch only
+        if MODULES[name]["build"].get("zi", "none") != "none":
+            continue  # a routed ZX program (ZX ROUTE), launched beside the plan's program only
         split = bool(MODULES[name]["select_rule"]["split_items"])
         if split in builds:
             raise ValueError(
@@ -24942,6 +24972,456 @@ def v6_state_forms(arch: str) -> frozenset[tuple[str, bool]]:
 
 # the ``alt`` program per arch (SLOW-GATE LAYOUT): a constant of the route tables
 _E2_ALT_PROGRAMS = {arch: e2_alt_program(arch) for arch in V6_ARCHES}
+
+
+# ---- ZX ROUTE (sm_100a / sm_103a dense FP32 calls of one long slow-gate-prone sequence) ----
+# A call of one multi-token sequence q beside 1-token ones whose heads, length and 1-token count fall in a ZX_CLASSES
+# class of its arch launches three programs in one host call, each choice made on the device for this call alone:
+# the probe (cake_gdp_zx_probe.cu: one CTA reads q's gates over ZX_PROBE_WINDOWS windows of ZX_PROBE_CHUNKS chunks
+# spread evenly over q, for four heads w H / 4, and decides the mode: slow only when no probed (window, head) pair's
+# log2 decay reaches the threshold scaled to the window, so a sequence with a fast part anywhere probed takes the C
+# program), the plan's C program (the plan's pick without the slow-gate pass or hybrid rows, unchanged; its item table
+# is the probe's copy, which on a slow call gives every CTA an empty item list: it runs no item and writes nothing;
+# the stale-plan guard reads the copy's planned offsets as the plan's), then the ZX program (the exact [Z|I] split of
+# q on the block build, zi exact: seg0 rows, ZI segment items, the tcgen05 chain and correction tail), which returns
+# at once on a fast call (its mode word after the grid's tensormap slots). Both programs are exact for any gates; the
+# mode only picks the faster one, from the call's own gates (no state across calls, no early stop of either program).
+# The route is closed-form: no slow-gate search runs for a class batch. A call whose output state shares memory with
+# its initial state is not routed (a stale plan's marker of the C program would reach the ZX program's initial state).
+# The route is off unless FLASHINFER_CAKE_GDP_ZX_ROUTE is "1" when the registry loads (``set_zx_route`` switches it).
+ZX_ROUTE_ENV = "FLASHINFER_CAKE_GDP_ZX_ROUTE"  # "1": calls of a class are routed; otherwise none is
+ZX_PROBE_CHUNKS = 3  # one probe window (chunks of 64 rows of n tokens)
+ZX_PROBE_WINDOWS = 8  # windows per call, spread evenly from q's first token to its last
+ZX_PROBE_WSW = 48  # the window the threshold is scaled from (chunks)
+# the threshold: the inference split builds' (INFERENCE_SPLIT_THR log2, fixed point 65536) scaled by the window
+_ZX_THR_Q = round(-14.43 * 65536)
+ZX_PROBE_BOUND = _ZX_THR_Q - (
+    0 - (0 - _ZX_THR_Q) * (ZX_PROBE_WSW - ZX_PROBE_CHUNKS) // ZX_PROBE_WSW
+)
+# the correction tile schedules of a class: round robin over the CTAs without a chain role (rr), the list schedule in
+# segment order (ls: X_p ready p sigma after the chain starts) and the list schedule over the staggered layout's model
+# (sg: tiles in readiness order)
+ZX_SCHED_RR, ZX_SCHED_LS, ZX_SCHED_SG = 0, 1, 2
+# the layout of a class without a stagger (sg 0): seg0 and ZI segment costs of one chunk (us), seg0's scaled by bal
+ZX_K_T0, ZX_K_T1 = 1.408, 3.39
+# per arch: the classes, each (heads, least length, most length, least / most 1-token sequences, zx_ns, bal (milli),
+# sg (milli: the stagger of the segment ends; 0 the even layout), schedule, tau (milli), sigma (milli), run). A
+# class is one row of the slow-gate set, its length range the quarter below the row's length.
+_RR, _LS, _SG = ZX_SCHED_RR, ZX_SCHED_LS, ZX_SCHED_SG
+_ZX_CLASSES_SM103 = (
+    (10, 6145, 8192, 0, 0, 4, 1000, 2000, _RR, 0, 0, 1),
+    (10, 6145, 8192, 1, 1, 4, 1000, 2000, _RR, 0, 0, 1),
+    (10, 6145, 8192, 4, 4, 4, 1000, 2000, _RR, 0, 0, 1),
+    (10, 12289, 16384, 0, 0, 4, 1020, 2000, _SG, 2200, 2200, 4),
+    (10, 12289, 16384, 1, 1, 4, 1000, 2000, _RR, 0, 0, 1),
+    (10, 12289, 16384, 4, 4, 2, 1100, 3000, _SG, 2200, 2200, 4),
+    (10, 24577, 32768, 0, 0, 2, 1065, 2500, _SG, 2200, 2200, 2),
+    (10, 24577, 32768, 1, 1, 2, 1100, 2000, _SG, 2200, 2200, 4),
+    (20, 769, 1024, 0, 0, 4, 900, 0, _RR, 0, 0, 1),
+    (20, 1537, 2048, 0, 0, 4, 1000, 2000, _RR, 0, 0, 1),
+    (20, 1537, 2048, 1, 1, 4, 1000, 2000, _RR, 0, 0, 1),
+    (20, 3073, 4096, 0, 0, 2, 1100, 3000, _LS, 1000, 1300, 4),
+    (20, 3073, 4096, 1, 1, 2, 1000, 3000, _RR, 0, 0, 1),
+    (20, 6145, 8192, 0, 0, 2, 1100, 2000, _SG, 2200, 2200, 4),
+    (20, 6145, 8192, 1, 1, 2, 1100, 2000, _LS, 1000, 1300, 4),
+    (20, 12289, 16384, 0, 0, 2, 1050, 4000, _SG, 2200, 2200, 4),
+    (24, 769, 1024, 0, 0, 2, 1000, 3000, _RR, 0, 0, 1),
+    (24, 1537, 2048, 0, 0, 2, 1000, 3000, _RR, 0, 0, 1),
+    (24, 1537, 2048, 1, 1, 2, 1100, 2000, _RR, 0, 0, 1),
+    (24, 3073, 4096, 0, 0, 2, 1100, 2000, _SG, 2200, 2200, 4),
+    (24, 3073, 4096, 1, 1, 2, 1100, 2000, _SG, 2200, 2200, 4),
+    (24, 6145, 8192, 0, 0, 4, 1000, 3000, _SG, 2200, 2200, 4),
+    (24, 12289, 16384, 0, 0, 2, 1070, 3000, _SG, 2000, 2000, 4),
+    (40, 1537, 2048, 0, 0, 2, 1100, 2000, _SG, 2200, 2200, 4),
+    (40, 3073, 4096, 0, 0, 2, 1000, 3000, _SG, 2200, 2200, 4),
+)
+ZX_CLASSES: dict[str, tuple[tuple[int, ...], ...]] = {
+    "sm_103a": _ZX_CLASSES_SM103,
+    # the SM103a knobs (the SM100a rates below); not tuned on SM100a
+    "sm_100a": _ZX_CLASSES_SM103,
+}
+# per arch: the block costs (milli-us per 64-token block) and intercepts of a ZI segment (B1, C1) and of a seg0 row (B0,
+# C0), and the chain model's M load and X publication (milli-us)
+ZX_RATES = {
+    "sm_103a": (9540, 15600, 4560, 5000),
+    "sm_100a": (10060, 21400, 4860, 6000),
+}
+ZX_MLOAD_MILLI = ZX_PUB_MILLI = 1500
+ZX_S0_BIT = 1 << 29
+ZX_ZI_BIT = 1 << 30
+ZX_T_TILE_BYTES = (
+    2 * 64 * 64 * 2
+)  # one chunk's T tiles (tile workspace, per item and chunk of tcap)
+ZX_C_TILE_BYTES = (
+    2 * 64 * 64 * 2
+)  # one block's c tile (workspace, per item and block of tcap)
+ZX_STATE_BYTES = 3 * 64 * 128 * 4  # one item's end states
+ZX_XSLOT_BYTES = 2 * 64 * 128 * 2  # one X image slot
+ZX_TMAP_SLOT_BYTES = (
+    128  # a CTA's tensormap slot in tmap_ws (the mode word follows the grid's)
+)
+ZX_TABLE_ALIGN_WORDS = 32  # the ZX program's items start this many words aligned after the C program's in one table
+
+
+def _zx_programs(arch: str) -> dict[int, str]:
+    """``zx_ns -> program`` of the routed ZX programs of ``arch`` (dense FP32 block builds with zi exact, zx_route)."""
+    out = {}
+    # the records (the route tables list the programs a select rule reaches; a ZX program is reached by ZX ROUTE)
+    for name, record in MODULES.items():
+        build = record["build"]
+        if (
+            arch in record.get("arches", ())
+            and record.get("body") == V6_BODY
+            and build.get("zi") == "exact"
+            and build.get("zx_route")
+            and v6_state_form(name) == ("f32", False)
+        ):
+            out[int(build.get("zx_ns", 1))] = name
+    return out
+
+
+_ZX_PROGRAMS = {arch: _zx_programs(arch) for arch in V6_ARCHES}
+_ZX_ON = os.environ.get(ZX_ROUTE_ENV, "0") == "1"
+_ZX_TABLES: dict[tuple, Any] = {}
+
+
+def _zx_index(classes: dict[str, tuple[tuple[int, ...], ...]]):
+    """Per arch: the most 1-token sequences of any class, and ``(heads, 1-token count) -> classes`` (those whose
+    program ships)."""
+    most, by = {}, {}
+    for arch, cls in classes.items():
+        progs = _ZX_PROGRAMS.get(arch, {})
+        most[arch] = max((c[4] for c in cls), default=-1)
+        table: dict[tuple[int, int], list] = {}
+        for c in cls:
+            if c[5] not in progs:
+                continue
+            for d in range(c[3], c[4] + 1):
+                table.setdefault((c[0], d), []).append(c)
+        by[arch] = {k: tuple(v) for k, v in table.items()}
+    return most, by
+
+
+_ZX_MAX_ONES, _ZX_BY_KEY = _zx_index(ZX_CLASSES)
+
+
+def set_zx_route(
+    on: bool, classes: dict[str, tuple[tuple[int, ...], ...]] | None = None
+) -> None:
+    """Switch ZX ROUTE on or off for later launches (and replace the class table when ``classes`` is given); the
+    cached launches are dropped."""
+    global _ZX_ON, _ZX_MAX_ONES, _ZX_BY_KEY
+    _ZX_ON = bool(on)
+    if classes is not None:
+        _ZX_MAX_ONES, _ZX_BY_KEY = _zx_index(classes)
+    clear_plan_caches()
+
+
+class ZxLaunch(NamedTuple):
+    """The ZX program's launch of a routed call: the program, its grid, row count and item words, its tile capacity
+    (``tcap``), the bytes of its tile workspace and workspace, the byte offset and count of the workspace's flag words
+    (zero at launch, left zero by the device), the call's long sequence ``q`` (the probe's), and the call's one item
+    table (the C program's words, then from word ``at`` the ZX program's: one upload for both)."""
+
+    name: str
+    grid: int
+    num_items: int
+    words: bytes
+    tcap: int
+    tws_bytes: int
+    cws_bytes: int
+    flag_at: int
+    flag_bytes: int
+    q: int
+    joint: bytes = b""
+    at: int = 0
+
+
+def _zx_match(data: bytes, width: int, H: int, arch: str, total: int):
+    """``(q, class)`` of a call in a ZX_CLASSES class of ``arch`` (one sequence of more than one token beside
+    1-token ones), or None. The lengths are clamped as ``_V6Batch`` clamps them; an empty sequence or a second sequence
+    of more than one token is no class."""
+    cu = array.array("q" if width == 8 else "i", data)
+    start = min(max(cu[0], 0), total)
+    q, length, ones = -1, 0, 0
+    for i in range(1, len(cu)):
+        raw = cu[i]
+        ln = min(max(raw, start), total) - start
+        start = min(max(raw, 0), total)
+        if ln == 1:
+            ones += 1
+        elif q >= 0 or ln == 0:
+            return None
+        else:
+            q, length = i - 1, ln
+    if q < 0:
+        return None
+    for c in _ZX_BY_KEY.get(arch, {}).get((H, ones), ()):
+        if c[1] <= length <= c[2]:
+            return q, c
+    return None
+
+
+def _zx_layout(blocks: int, P: int, cls, arch: str):
+    """The seg0 span and the ZI segments ``[(cut, span)]`` (blocks) of class ``cls``: the staggered layout (segment p
+    ends sg (P - 1 - p) us before the last, seg0 with the first), or with sg 0 the even layout (ZI segments of one
+    span, seg0 the rest, the spans from the chunk costs); None when no layout of P segments fits."""
+    if P < 2 or blocks < P:
+        return None
+    if cls[7] == 0:
+        t0 = ZX_K_T0 * (cls[6] / 1000)
+        s = 3 * blocks / (ZX_K_T1 / t0 + P - 1)
+        sb = max(1, math.ceil(s / 3))
+        ab = blocks - sb * (P - 1)
+        while ab < 1 and sb > 1:
+            sb -= 1
+            ab = blocks - sb * (P - 1)
+        if ab < 1:
+            return None
+        segs = [
+            (ab + p * sb, min(sb, blocks - ab - p * sb))
+            for p in range(P - 1)
+            if ab + p * sb < blocks
+        ]
+        return ab, segs
+    bal, sg = cls[6] / 1000, cls[7] / 1000
+    B1, C1, B0, C0 = (v / 1000 for v in ZX_RATES[arch])
+    B0 = B0 * bal
+    m = P - 1
+    a = m / B1 + 1.0 / B0
+    acc = 0.0
+    for p in range(1, m + 1):
+        acc += (m - p) * sg
+    b = (acc + m * C1) / B1 + ((m - 1) * sg + C0) / B0
+    E = (blocks + b) / a
+    n = [max(0.5, (E - (m - 1) * sg - C0) / B0)]
+    for p in range(1, m + 1):
+        n.append(max(0.5, (E - (m - p) * sg - C1) / B1))
+    tot = 0.0
+    for v in n:
+        tot += v
+    n = [v * blocks / tot for v in n]
+    cuts, acc = [0], 0.0
+    for v in n[:-1]:
+        acc += v
+        cuts.append(min(blocks - (len(n) - len(cuts)), max(cuts[-1] + 1, round(acc))))
+    cuts.append(blocks)
+    spans = [cuts[i + 1] - cuts[i] for i in range(len(n))]
+    if min(spans) < 1:
+        return None
+    return spans[0], [(cuts[i], spans[i]) for i in range(1, len(n))]
+
+
+def _zx_sg_model(ab: int, segs, cls, arch: str):
+    """Model end times (us) of the staggered layout: the seg0 / ZI CTAs' ends, X_p ready, the tiles' readiness."""
+    bal, sig = cls[6] / 1000, cls[10] / 1000
+    ml, pub = ZX_MLOAD_MILLI / 1000, ZX_PUB_MILLI / 1000
+    B1, C1, B0, C0 = (v / 1000 for v in ZX_RATES[arch])
+    B0 = B0 * bal
+    f = [C0 + ab * B0] + [C1 + sp * B1 for _, sp in segs]
+    m = len(segs)
+    a = [0.0] * (m + 2)
+    a[1] = max(f[0], f[1]) + ml
+    for p in range(1, m + 1):
+        a[p + 1] = max(a[p], f[p + 1] if p + 1 <= m else 0.0) + sig
+    r = [0.0] * (m + 1)
+    for p in range(1, m + 1):
+        r[p] = max(a[p], f[p + 1] if p < m else 0.0) + pub
+    return f, a, r
+
+
+def _zx_result(
+    name: str, H: int, q: int, grid: int, n_items: int, tcap: int, P: int, words: bytes
+) -> ZxLaunch:
+    """The ZxLaunch of a table: its workspaces' sizes from the rows, the tile capacity and the segment count."""
+    tw0 = n_items * tcap * ZX_C_TILE_BYTES + n_items * ZX_STATE_BYTES
+    nflag = n_items + H * P + 1
+    xs = (tw0 + 4 * nflag + 1023) // 1024 * 1024
+    return ZxLaunch(
+        name,
+        grid,
+        n_items,
+        words,
+        tcap,
+        max(16, n_items * tcap * ZX_T_TILE_BYTES),
+        xs + H * P * ZX_XSLOT_BYTES,
+        tw0,
+        4 * nflag,
+        q,
+    )
+
+
+_ZX_NATIVE_HEADER = struct.Struct("<5i")
+
+
+def zx_launch(
+    arch: str, H: int, sm: int, q: int, data: bytes, width: int, total: int, cls
+) -> ZxLaunch | None:
+    """The ZX program's launch of a routed call (``data``: the host offsets, ``width`` bytes each; cached; None when
+    the class's layout does not fit): the seg0 rows and 1-token rows on the first NB CTAs (at most two rows each),
+    then one ZI row per CTA; the chain splits on each unit's first ZI CTAs; the correction tiles of the class's
+    schedule. The native chooser's ``zx_table`` builds the table when it is loaded (bit for bit ``_zx_table``)."""
+    key = (arch, H, sm, q, data, width, total, cls)
+    hit = _ZX_TABLES.get(key, _ZX_TABLES)
+    if hit is not _ZX_TABLES:
+        return hit
+    res = None
+    name = _ZX_PROGRAMS.get(arch, {}).get(cls[5])
+    native = _v6_native_module()
+    if name is not None and native is not None and hasattr(native, "zx_table"):
+        out = native.zx_table(
+            data,
+            width,
+            q,
+            H,
+            sm,
+            total,
+            _ZX_CLASS_WORDS.pack(*cls),
+            _ZX_RATE_WORDS[arch],
+        )
+        if len(out):
+            grid, n_items, tcap, P, nwords = _ZX_NATIVE_HEADER.unpack_from(out)
+            res = _zx_result(name, H, q, grid, n_items, tcap, P, bytes(out[4 * 5 :]))
+    elif name is not None:
+        cu = tuple(array.array("q" if width == 8 else "i", data))
+        res = _zx_table(name, arch, H, sm, q, cu, total, cls)
+    if len(_ZX_TABLES) >= 256:
+        _ZX_TABLES.pop(next(iter(_ZX_TABLES)))
+    _ZX_TABLES[key] = res
+    return res
+
+
+_ZX_CLASS_WORDS = struct.Struct("<12q")
+_ZX_RATE_WORDS = {
+    arch: struct.pack("<6q", *ZX_RATES[arch], ZX_MLOAD_MILLI, ZX_PUB_MILLI)
+    for arch in ZX_RATES
+}
+
+
+def _zx_tiles(ub, grid: int, roles, P: int, cls, sg_free=None, ready=None):
+    """Each CTA's correction tile words (u << 21 | (nb - 1) << 20 | p << 12 | b: nb = 1 or 2 blocks of segment p from
+    block b) of the class's schedule; ``ub`` the (p, u, blocks) of every unit's ZI segments in (p, u) order."""
+    sched, tau, sigma, run = cls[8], cls[9] / 1000, cls[10] / 1000, max(1, cls[11])
+    per = [[] for _ in range(grid)]
+    if sched == ZX_SCHED_RR:
+        ctas = [c for c in range(grid) if roles[c] < 0] or list(range(grid))
+        i = 0
+        for p, u, nblk in ub:
+            for b in range(0, nblk, 2):
+                per[ctas[(i // run) % len(ctas)]].append(
+                    (u << 21) | ((min(2, nblk - b) - 1) << 20) | (p << 12) | b
+                )
+                i += 1
+        return per
+    groups = []
+    for p, u, nblk in ub:
+        g = []
+        for b in range(0, nblk, 2):
+            g.append((u << 21) | ((min(2, nblk - b) - 1) << 20) | (p << 12) | b)
+            if len(g) == run:
+                groups.append(
+                    (p * sigma if sched == ZX_SCHED_LS else ready[p], p, u, g)
+                )
+                g = []
+        if g:
+            groups.append((p * sigma if sched == ZX_SCHED_LS else ready[p], p, u, g))
+    if sched == ZX_SCHED_LS:
+        free = [((P - 1) * sigma if roles[c] >= 0 else 0.0) for c in range(grid)]
+    else:
+        groups.sort(key=lambda x: (x[0], x[1], x[2]))
+        free = list(sg_free)
+    # each group to the CTA that can start it first (least max(free, ready), then the lowest index)
+    for rd, _p, _u, g in groups:
+        best, c = None, 0
+        for k in range(grid):
+            v = free[k] if free[k] > rd else rd
+            if best is None or v < best:
+                best, c = v, k
+        free[c] = best + tau * len(g)
+        per[c] += g
+    return per
+
+
+def _zx_table(
+    name: str, arch: str, H: int, sm: int, q: int, cu: Sequence[int], total: int, cls
+) -> ZxLaunch | None:
+    """``zx_launch`` in Python (the reference of the native ``zx_table``)."""
+    ns = cls[5]
+    N = len(cu) - 1
+    clamp = [min(max(int(c), 0), total) for c in cu]
+    s0 = clamp[q]
+    length = max(clamp[q + 1], s0) - s0
+    ones_seqs = [s for s in range(N) if s != q]
+    d = len(ones_seqs)
+    nbase = H * (1 + d)
+    NB = max(H, (nbase + 1) // 2)
+    P = 1 + (sm - NB) // H
+    blocks = -(-length // 64)
+    lay = _zx_layout(blocks, P, cls, arch)
+    if lay is None:
+        return None
+    ab, segs = lay
+    P = 1 + len(segs)
+    if P < 2 or ns > P - 1:
+        return None
+    S = NB - H
+    ones = [(s, h, 0, 1) for s in ones_seqs for h in range(H)]
+    first = [(q, h | ZX_S0_BIT, 0, ab) for h in range(H)] + ones[:S]
+    rest = ones[S:]
+    zi = [(q, h | ZX_ZI_BIT, cut, span) for h in range(H) for (cut, span) in segs]
+    rows = first + zi
+    grid = len(rows)
+    if grid > sm or len(rest) > NB:
+        return None
+    rows = rows + rest
+    roles = [-1] * grid
+    units = []
+    for h in range(H):
+        z0 = NB + h * (P - 1)
+        units.append((h, z0, P))
+        for js in range(ns):
+            roles[z0 + js] = (h << 8) | js
+    ub = [(p, u, segs[p - 1][1]) for p in range(1, P) for u in range(H)]
+    if cls[8] == ZX_SCHED_SG:
+        f, a, r = _zx_sg_model(ab, segs, cls, arch)
+        free = [5.0] * grid
+        for h in range(H):
+            free[h] = f[0]
+            for p in range(1, P):
+                free[NB + h * (P - 1) + p - 1] = f[p]
+        for c in range(grid):
+            if roles[c] >= 0:
+                free[c] = a[P] + 1.0
+        per = _zx_tiles(ub, grid, roles, P, cls, free, r)
+    else:
+        per = _zx_tiles(ub, grid, roles, P, cls)
+    tcap = 3 * max(sp for _, sp in segs)
+    tiles, toffs = [], [0]
+    for c in range(grid):
+        for w in per[c]:
+            u, nb, p, b = w >> 21, ((w >> 20) & 1) + 1, (w >> 12) & 255, w & 4095
+            it = units[u][1] + p - 1
+            tok = (segs[p - 1][0] + b) * 64
+            nv = max(0, min(nb * 64, length - tok))
+            tiles += [w, it * tcap + b, s0 + tok, (nv << 8) | u]
+        toffs.append(len(tiles) // 4)
+    tail = [
+        H,
+        ns,
+        len(tiles) // 4,
+        P,
+        *(x for un in units for x in un),
+        *tiles,
+        *toffs,
+        *roles,
+    ]
+    words = [x for row in rows for x in row] + [N, *(int(c) for c in cu)] + tail
+    return _zx_result(
+        name, H, q, grid, len(rows), tcap, P, array.array("i", words).tobytes()
+    )
+
+
+# ---- END ZX ROUTE ----
 
 
 def v6_householders(arch: str) -> frozenset[int]:
@@ -25125,17 +25605,22 @@ def run_module(
         with tvm_ffi.use_torch_stream():
             getattr(module, record["ffi_entry"])(*args)
         return
-    ffi_device = _FFI_CUDA_DEVICES.get(device_index)
-    if ffi_device is None:
-        ffi_device = _FFI_CUDA_DEVICES[device_index] = tvm_ffi.device(
-            f"cuda:{device_index}"
-        )
-    with tvm_ffi.use_raw_stream(ffi_device, stream):
+    with tvm_ffi.use_raw_stream(ffi_cuda_device(device_index), stream):
         getattr(module, record["ffi_entry"])(*args)
 
 
 # the tvm-ffi device of each CUDA device index (a per-process constant)
 _FFI_CUDA_DEVICES: dict[int, Any] = {}
+
+
+def ffi_cuda_device(device_index: int) -> Any:
+    """The tvm-ffi device of CUDA device ``device_index`` (cached)."""
+    ffi_device = _FFI_CUDA_DEVICES.get(device_index)
+    if ffi_device is None:
+        ffi_device = _FFI_CUDA_DEVICES[device_index] = tvm_ffi.device(
+            f"cuda:{device_index}"
+        )
+    return ffi_device
 
 
 __all__ = [

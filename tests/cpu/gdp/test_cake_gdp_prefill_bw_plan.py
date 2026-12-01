@@ -42,6 +42,13 @@ from tests.cake.test_helpers.cake_package import cake_package
 
 loader = cake_package("cake_gdp", "cake_jit")
 
+
+@pytest.fixture(autouse=True)
+def _no_zx_route(monkeypatch):
+    """The choosers compared here are the plan's: the ZX ROUTE of a class batch (test_cake_gdp_zx_route.py) is off."""
+    monkeypatch.setattr(loader, "_ZX_ON", False)
+
+
 SMS = {"sm_100a": 148, "sm_103a": 152}  # B200 / GB300
 N_HH = 3
 # The prefill request's workloads: d one-token sequences followed by one long sequence (A), one long sequence (B),

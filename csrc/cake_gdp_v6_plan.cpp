@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -2837,6 +2838,277 @@ tvm::ffi::Function V6HybridPair(tvm::ffi::Function first, tvm::ffi::Bytes first_
 // are destroyed).
 void ReleaseWord(void* word) { __atomic_store_n(static_cast<int32_t*>(word), 1, __ATOMIC_RELEASE); }
 
+// ZX ROUTE (``zx_launch`` in the registry): the ZX program's table of a routed call. ``offsets``
+// the call's host offsets (``width`` bytes each), ``q`` its long sequence, ``cls`` the class words
+// (heads, least / most length, least / most 1-token sequences, zx_ns, bal, sg, schedule, tau,
+// sigma, run; milli where the registry says so), ``rates`` the arch's (B1, C1, B0, C0, M load, X
+// publication) in milli-us. The result: [grid, rows, tcap, P, words] then the item words (rows, the
+// planned offsets, the tail table), or no bytes when the class's layout does not fit. The
+// arithmetic is the registry's, in the same order (doubles, no contraction into fused
+// multiply-adds; the boundaries rounded half to even as Python's round).
+#if defined(__clang__)
+#define CAKE_ZX_NO_CONTRACT
+#elif defined(__GNUC__)
+#define CAKE_ZX_NO_CONTRACT __attribute__((optimize("fp-contract=off")))
+#else
+#define CAKE_ZX_NO_CONTRACT
+#endif
+
+constexpr i64 kZxSchedRR = 0, kZxSchedLS = 1, kZxSchedSG = 2;
+
+CAKE_ZX_NO_CONTRACT tvm::ffi::Bytes ZxTable(tvm::ffi::Bytes offsets, int64_t width, int64_t q,
+                                            int64_t H, int64_t sm, int64_t total,
+                                            tvm::ffi::Bytes cls_words, tvm::ffi::Bytes rate_words) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  tls_arena.Reset();
+  const Vec<i64> cu = ReadInts(offsets, width, "offsets");
+  const Vec<i64> cls = ReadInts(cls_words, 8, "zx class");
+  const Vec<i64> rt = ReadInts(rate_words, 8, "zx rates");
+  TVM_FFI_ICHECK(cls.size() == 12 && rt.size() == 6) << "cake_gdp_v6_plan: zx words";
+  const i64 N = static_cast<i64>(cu.size()) - 1;
+  TVM_FFI_ICHECK(q >= 0 && q < N) << "cake_gdp_v6_plan: zx q out of range";
+  auto clamp = [&](i64 c) { return std::min(std::max<i64>(c, 0), total); };
+  const i64 s0 = clamp(cu[q]);
+  const i64 length = std::max(clamp(cu[q + 1]), s0) - s0;
+  const i64 ns = cls[5];
+  const i64 d = N - 1;
+  const i64 nbase = H * (1 + d);
+  const i64 NB = std::max(H, (nbase + 1) / 2);
+  i64 P = 1 + (sm - NB) / H;
+  const i64 blocks = (length + 63) / 64;
+  if (P < 2 || blocks < P) return tvm::ffi::Bytes();
+  const double bal = cls[6] / 1000.0, sg = cls[7] / 1000.0, tau = cls[9] / 1000.0,
+               sig = cls[10] / 1000.0;
+  const i64 sched = cls[8];
+  const i64 run = std::max<i64>(1, cls[11]);
+  const double B1 = rt[0] / 1000.0, C1 = rt[1] / 1000.0, C0 = rt[3] / 1000.0;
+  const double B0 = (rt[2] / 1000.0) * bal;
+  const double ml = rt[4] / 1000.0, pub = rt[5] / 1000.0;
+  Vec<i64> cuts, spans;  // spans[0] seg0's, spans[p] / cuts[p] ZI segment p's
+  if (cls[7] == 0) {
+    // the even layout (``_zx_layout`` without a stagger)
+    const double t0 = 1.408 * bal;
+    const double s = (3 * blocks) / (3.39 / t0 + static_cast<double>(P) - 1);
+    i64 sb = std::max<i64>(1, static_cast<i64>(std::ceil(s / 3)));
+    i64 ab = blocks - sb * (P - 1);
+    while (ab < 1 && sb > 1) {
+      --sb;
+      ab = blocks - sb * (P - 1);
+    }
+    if (ab < 1) return tvm::ffi::Bytes();
+    cuts.push_back(0);
+    spans.push_back(ab);
+    for (i64 p = 0; p < P - 1; ++p) {
+      if (ab + p * sb >= blocks) continue;
+      cuts.push_back(ab + p * sb);
+      spans.push_back(std::min(sb, blocks - ab - p * sb));
+    }
+  } else {
+    // the staggered layout (``_zx_layout``)
+    const i64 m = P - 1;
+    const double a0 = m / B1 + 1.0 / B0;
+    double acc = 0.0;
+    for (i64 p = 1; p <= m; ++p) acc += (m - p) * sg;
+    const double b0 = (acc + m * C1) / B1 + ((m - 1) * sg + C0) / B0;
+    const double E = (blocks + b0) / a0;
+    Vec<double> nv;
+    nv.push_back(std::max(0.5, (E - (m - 1) * sg - C0) / B0));
+    for (i64 p = 1; p <= m; ++p) nv.push_back(std::max(0.5, (E - (m - p) * sg - C1) / B1));
+    double tot = 0.0;
+    for (double v : nv) tot += v;
+    for (double& v : nv) v = v * blocks / tot;
+    Vec<i64> bounds{0};
+    acc = 0.0;
+    for (size_t i = 0; i + 1 < nv.size(); ++i) {
+      acc += nv[i];
+      const i64 r = static_cast<i64>(std::nearbyint(acc));
+      bounds.push_back(
+          std::min<i64>(blocks - (static_cast<i64>(nv.size()) - static_cast<i64>(bounds.size())),
+                        std::max(bounds.back() + 1, r)));
+    }
+    bounds.push_back(blocks);
+    for (size_t i = 0; i + 1 < bounds.size(); ++i) {
+      cuts.push_back(bounds[i]);
+      spans.push_back(bounds[i + 1] - bounds[i]);
+    }
+    for (i64 v : spans)
+      if (v < 1) return tvm::ffi::Bytes();
+  }
+  const i64 ab = spans[0];
+  P = static_cast<i64>(spans.size());
+  if (P < 2 || ns > P - 1) return tvm::ffi::Bytes();
+  const i64 S = NB - H;
+  const i64 nones = H * d;
+  const i64 grid = H + std::min(S, nones) + H * (P - 1);
+  const i64 rest = nones - std::min(S, nones);
+  if (grid > sm || rest > NB) return tvm::ffi::Bytes();
+  const i64 n_items = grid + rest;
+  Vec<int32_t> rows;
+  rows.reserve(4 * n_items);
+  auto row = [&](i64 a, i64 b, i64 c, i64 e) {
+    rows.push_back(static_cast<int32_t>(a)), rows.push_back(static_cast<int32_t>(b));
+    rows.push_back(static_cast<int32_t>(c)), rows.push_back(static_cast<int32_t>(e));
+  };
+  // the 1-token rows in sequence order, H per sequence
+  auto one_row = [&](i64 k) {  // the k-th 1-token row
+    i64 si = k / H, h = k % H;
+    i64 s = si < q ? si : si + 1;
+    row(s, h, 0, 1);
+  };
+  for (i64 h = 0; h < H; ++h) row(q, h | (int64_t{1} << 29), 0, ab);
+  for (i64 k = 0; k < std::min(S, nones); ++k) one_row(k);
+  for (i64 h = 0; h < H; ++h)
+    for (i64 p = 1; p < P; ++p) row(q, h | (int64_t{1} << 30), cuts[p], spans[p]);
+  for (i64 k = std::min(S, nones); k < nones; ++k) one_row(k);
+  // the chain roles
+  Vec<i64> roles(grid, -1);
+  for (i64 h = 0; h < H; ++h)
+    for (i64 js = 0; js < ns; ++js) roles[NB + h * (P - 1) + js] = (h << 8) | js;
+  // the correction tiles in assignment order and their CTAs (each CTA's list in that order)
+  Vec<int32_t> tw, tc;
+  auto put = [&](i64 c, int32_t w) {
+    tw.push_back(w);
+    tc.push_back(static_cast<int32_t>(c));
+  };
+  auto tile_word = [&](i64 u, i64 p, i64 b) {
+    const i64 nb = std::min<i64>(2, spans[p] - b);
+    return static_cast<int32_t>((u << 21) | ((nb - 1) << 20) | (p << 12) | b);
+  };
+  if (sched == kZxSchedRR) {
+    // round robin in (segment, unit) order over the CTAs without a chain role (``_zx_tiles``)
+    Vec<i64> ctas;
+    for (i64 c = 0; c < grid; ++c)
+      if (roles[c] < 0) ctas.push_back(c);
+    if (ctas.empty())
+      for (i64 c = 0; c < grid; ++c) ctas.push_back(c);
+    i64 i = 0;
+    for (i64 p = 1; p < P; ++p)
+      for (i64 u = 0; u < H; ++u)
+        for (i64 b = 0; b < spans[p]; b += 2, ++i)
+          put(ctas[(i / run) % static_cast<i64>(ctas.size())], tile_word(u, p, b));
+  } else {
+    // the correction tile groups (runs of ``run`` tiles of one (segment, unit)) in readiness order
+    struct Group {
+      double rd;
+      i64 p, u, b0, nb;  // tiles of blocks b0, b0 + 2, ... (nb tiles)
+    };
+    Vec<Group> groups;
+    Vec<double> free(grid, 0.0), rv(P, 0.0);
+    if (sched == kZxSchedSG) {
+      // the model (``_zx_sg_model``)
+      const i64 m = P - 1;
+      Vec<double> f{C0 + ab * B0};
+      for (i64 p = 1; p < P; ++p) f.push_back(C1 + spans[p] * B1);
+      Vec<double> av(m + 2, 0.0);
+      av[1] = std::max(f[0], f[1]) + ml;
+      for (i64 p = 1; p <= m; ++p) av[p + 1] = std::max(av[p], p + 1 <= m ? f[p + 1] : 0.0) + sig;
+      for (i64 p = 1; p <= m; ++p) rv[p] = std::max(av[p], p < m ? f[p + 1] : 0.0) + pub;
+      for (i64 c = 0; c < grid; ++c) free[c] = 5.0;
+      for (i64 h = 0; h < H; ++h) {
+        free[h] = f[0];
+        for (i64 p = 1; p < P; ++p) free[NB + h * (P - 1) + p - 1] = f[p];
+      }
+      for (i64 c = 0; c < grid; ++c)
+        if (roles[c] >= 0) free[c] = av[P] + 1.0;
+    } else {
+      TVM_FFI_ICHECK(sched == kZxSchedLS) << "cake_gdp_v6_plan: zx schedule " << sched;
+      for (i64 p = 1; p < P; ++p) rv[p] = static_cast<double>(p) * sig;
+      for (i64 c = 0; c < grid; ++c)
+        free[c] = roles[c] >= 0 ? static_cast<double>(P - 1) * sig : 0.0;
+    }
+    // the segments in readiness order (the model's for sg, p sigma for ls: already in order), the
+    // groups of a segment by unit
+    Vec<i64> order;
+    for (i64 p = 1; p < P; ++p) order.push_back(p);
+    if (sched == kZxSchedSG)
+      std::stable_sort(order.begin(), order.end(), [&](i64 x, i64 y) { return rv[x] < rv[y]; });
+    for (i64 p : order) {
+      const i64 ntile = (spans[p] + 1) / 2;
+      for (i64 u = 0; u < H; ++u)
+        for (i64 t = 0; t < ntile; t += run)
+          groups.push_back({rv[p], p, u, 2 * t, std::min(run, ntile - t)});
+    }
+    // each group to the CTA that can start it first: the lowest-index CTA free by its readiness (a
+    // bit set), else the earliest free one (then the lowest index; a heap); readiness never
+    // decreases along the groups
+    using FreeCta = std::pair<double, i64>;
+    std::vector<FreeCta> heap_store;
+    heap_store.reserve(grid);
+    std::priority_queue<FreeCta, std::vector<FreeCta>, std::greater<FreeCta>> waiting(
+        std::greater<FreeCta>(), std::move(heap_store));
+    Vec<uint64_t> ready((grid + 63) / 64, 0);
+    i64 nready = 0;
+    for (i64 c = 0; c < grid; ++c) waiting.push({free[c], c});
+    for (const Group& g : groups) {
+      while (!waiting.empty() && waiting.top().first <= g.rd) {
+        const i64 c = waiting.top().second;
+        ready[c >> 6] |= uint64_t{1} << (c & 63);
+        ++nready;
+        waiting.pop();
+      }
+      double best;
+      i64 c;
+      if (nready > 0) {
+        size_t wi = 0;
+        while (ready[wi] == 0) ++wi;
+        c = static_cast<i64>(wi * 64 + __builtin_ctzll(ready[wi]));
+        ready[wi] &= ready[wi] - 1;
+        --nready;
+        best = g.rd;
+      } else {
+        c = waiting.top().second;
+        best = waiting.top().first;
+        waiting.pop();
+      }
+      waiting.push({best + tau * g.nb, c});
+      for (i64 t = 0; t < g.nb; ++t) put(c, tile_word(g.u, g.p, g.b0 + 2 * t));
+    }
+  }
+  const i64 tcap = 3 * *std::max_element(spans.begin() + 1, spans.end());
+  // each CTA's tiles, in assignment order (a counting sort by CTA)
+  const i64 ntiles = static_cast<i64>(tw.size());
+  Vec<i64> toff(grid + 1, 0);
+  for (int32_t c : tc) ++toff[c + 1];
+  for (i64 c = 0; c < grid; ++c) toff[c + 1] += toff[c];
+  Vec<int32_t> sorted(ntiles);
+  {
+    Vec<i64> at(toff.begin(), toff.end() - 1);
+    for (i64 k = 0; k < ntiles; ++k) sorted[at[tc[k]]++] = tw[k];
+  }
+  // the item words: rows, the planned offsets, the tail table (tiles of four words)
+  Vec<int32_t> out;
+  out.reserve(5 + rows.size() + 1 + cu.size() + 4 + 3 * H + 4 * ntiles + 2 * grid + 1);
+  for (i64 v : {grid, n_items, tcap, P, i64{0}}) out.push_back(static_cast<int32_t>(v));
+  out.insert(out.end(), rows.begin(), rows.end());
+  out.push_back(static_cast<int32_t>(N));
+  for (i64 c : cu) out.push_back(static_cast<int32_t>(c));
+  out.push_back(static_cast<int32_t>(H));
+  out.push_back(static_cast<int32_t>(ns));
+  out.push_back(static_cast<int32_t>(ntiles));
+  out.push_back(static_cast<int32_t>(P));
+  for (i64 h = 0; h < H; ++h) {
+    out.push_back(static_cast<int32_t>(h));
+    out.push_back(static_cast<int32_t>(NB + h * (P - 1)));
+    out.push_back(static_cast<int32_t>(P));
+  }
+  for (int32_t w : sorted) {
+    const i64 u = w >> 21, nb = ((w >> 20) & 1) + 1, p = (w >> 12) & 255, b = w & 4095;
+    const i64 it = NB + u * (P - 1) + p - 1;
+    const i64 tok = (cuts[p] + b) * 64;
+    const i64 nval = std::max<i64>(0, std::min<i64>(nb * 64, length - tok));
+    out.push_back(w);
+    out.push_back(static_cast<int32_t>(it * tcap + b));
+    out.push_back(static_cast<int32_t>(s0 + tok));
+    out.push_back(static_cast<int32_t>((nval << 8) | u));
+  }
+  for (i64 c = 0; c <= grid; ++c) out.push_back(static_cast<int32_t>(toff[c]));
+  for (i64 c = 0; c < grid; ++c) out.push_back(static_cast<int32_t>(roles[c]));
+  out[4] = static_cast<int32_t>(out.size() - 5);
+  return Words(out);
+}
+
 // The address of ``ReleaseWord`` (a ``cudaHostFn_t``).
 int64_t V6ReleaseHook() { return static_cast<int64_t>(reinterpret_cast<intptr_t>(&ReleaseWord)); }
 
@@ -2846,3 +3118,4 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_launch, V6Launch);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_hybrid_launch, V6HybridLaunch);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_hybrid_pair, V6HybridPair);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_release_hook, V6ReleaseHook);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(zx_table, ZxTable);
