@@ -2630,6 +2630,49 @@ def _hopper_paged_auto_cudnn(
 _CUDNN_OWNED_BLOCK_TABLE_BYTES = 256 << 20
 
 
+def _blackwell_ragged_auto_trtllm_gen(
+    device,
+    layout,
+    head_dim_qk,
+    head_dim_vo,
+    q_dtype,
+    kv_dtype,
+    o_dtype,
+    pos_encoding_mode,
+    *,
+    has_custom_mask,
+    window_left,
+    logits_soft_cap,
+    has_multi_item_scoring,
+    has_sinks,
+    cuda_graph_enabled,
+):
+    """Ragged DeepSeek MLA prefill (192 / 128) on B200 / B300: trtllm-gen, the kernel
+    ``trtllm_ragged_attention_deepseek`` runs, ahead of cuDNN and CUTLASS.
+
+    Measured with the wrapper's cuDNN route (cudnn-frontend 1.33.0, cuDNN 9.28.1.4)
+    on DeepSeek-V3 shapes (16 and 128 heads, 2K-64K tokens, causal, LSE): cuDNN is
+    1.13x trtllm-gen's time (geomean; 0.97-1.32x), CUTLASS slower still. Causal and
+    dense BF16 without a window, sinks, masks or soft-capping. The
+    FLASHINFER_RAGGED_AUTO_BACKEND_ORDER override keeps its explicit order.
+    """
+    return (
+        device.type == "cuda"
+        and get_compute_capability(device) in ((10, 0), (10, 3))
+        and not os.environ.get(_RAGGED_AUTO_ORDER_ENV)
+        and layout == "NHD"
+        and (head_dim_qk, head_dim_vo) == (192, 128)
+        and q_dtype == kv_dtype == o_dtype == torch.bfloat16
+        and pos_encoding_mode == PosEncodingMode.NONE.value
+        and not has_custom_mask
+        and window_left < 0
+        and logits_soft_cap == 0
+        and not has_multi_item_scoring
+        and not has_sinks
+        and not cuda_graph_enabled
+    )
+
+
 def _blackwell_paged_auto_trtllm_gen(
     device,
     q_dtype,
@@ -7221,6 +7264,27 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 # take the first backend whose kernel serves this problem
                 # exactly; none eligible -> stay on FA2. Explicit backends are
                 # never rewritten.
+                elif self._backend == "fa2" and _blackwell_ragged_auto_trtllm_gen(
+                    self.device,
+                    self._kv_layout,
+                    head_dim_qk,
+                    head_dim_vo,
+                    q_data_type,
+                    kv_data_type,
+                    o_data_type,
+                    PosEncodingMode[pos_encoding_mode].value,
+                    has_custom_mask=self._custom_mask_buf is not None,
+                    window_left=window_left,
+                    logits_soft_cap=logits_soft_cap,
+                    has_multi_item_scoring=(
+                        prefix_len_ptr is not None
+                        or token_pos_in_items_ptr is not None
+                        or max_item_len_ptr is not None
+                    ),
+                    has_sinks=getattr(self, "_sinks", None) is not None,
+                    cuda_graph_enabled=self.is_cuda_graph_enabled,
+                ):
+                    self._backend = "trtllm-gen"
                 elif self._backend == "fa2":
                     upgraded = _blackwell_ragged_auto_upgrade(
                         self.device,
@@ -7299,6 +7363,20 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 self._fmha_v2_max_kv_len = max_seq_in_batch
                 self._fmha_v2_qo_indptr = self._qo_indptr_buf.to(torch.int32)
                 self._fmha_v2_kv_indptr = self._kv_indptr_buf.to(torch.int32)
+            elif self._backend == "trtllm-gen":
+                # Reached only through backend="auto"; no JIT module.
+                self._cached_module = None
+                self._trtllm_ragged_plan = {
+                    "qo_indptr": self._qo_indptr_buf.to(torch.int32),
+                    "kv_indptr": self._kv_indptr_buf.to(torch.int32),
+                    "seq_lens": kv_len_arr.to(torch.int32).to(
+                        self.device, non_blocking=non_blocking
+                    ),
+                    "batch_size": batch_size,
+                    "max_q_len": int(max_qo_len),
+                    "max_kv_len": int(max_seq_in_batch),
+                    "causal": causal,
+                }
             elif self._backend == "cutlass":
                 # Insert the wrapper's device at position 9 (self.device, not qo_indptr.device:
                 # the caller may pass a host indptr). get_fmha_module takes (..., device,
@@ -7878,6 +7956,36 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 q.device,
                 "out",
             )
+        if self._backend == "trtllm-gen":
+            p = self._trtllm_ragged_plan
+            res = trtllm_ragged_attention_deepseek(
+                query=q,
+                key=k,
+                value=v,
+                workspace_buffer=self._float_workspace_buffer,
+                seq_lens=p["seq_lens"],
+                max_q_len=p["max_q_len"],
+                max_kv_len=p["max_kv_len"],
+                bmm1_scale=sm_scale
+                * (q_scale if q_scale is not None else 1.0)
+                * (k_scale if k_scale is not None else 1.0),
+                bmm2_scale=(v_scale if v_scale is not None else 1.0)
+                / (o_scale if o_scale is not None else 1.0),
+                o_sf_scale=1.0,
+                batch_size=p["batch_size"],
+                window_left=-1,
+                cum_seq_lens_q=p["qo_indptr"],
+                cum_seq_lens_kv=p["kv_indptr"],
+                enable_pdl=enable_pdl,
+                is_causal=p["causal"],
+                return_lse=return_lse,
+                out=out,
+                lse=lse,
+                backend="trtllm-gen",
+            )
+            if isinstance(res, tuple):
+                return res[0], _finish_lse(res[1], lse_base, lse_layout, lse_out)
+            return res
         if self._backend == "cute-dsl-rubin":
             assert self._plan_info is not None
             cast("RubinPrefillPlan", self._plan_info).run_ragged(

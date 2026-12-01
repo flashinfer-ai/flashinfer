@@ -324,3 +324,75 @@ def test_prefill_sinks_on_cudnn_and_on_an_auto_cudnn_plan():
     if w._backend != "cudnn":
         pytest.skip("this cuDNN install does not serve the paged auto rule")
     assert torch.equal(out, ref)
+
+
+@pytest.mark.parametrize("causal", [True, False])
+def test_ragged_mla_prefill_auto_runs_trtllm_gen(causal):
+    """DeepSeek MLA prefill (192 / 128): auto equals the direct trtllm-gen call, O and
+    LSE (base 2, like every wrapper backend)."""
+    hq, q_lens, kv_lens = 16, [700, 1300], [700, 2600] if causal else [900, 2600]
+    g = torch.Generator(device="cuda").manual_seed(0)
+    q = torch.randn(
+        sum(q_lens), hq, 192, device="cuda", generator=g, dtype=torch.bfloat16
+    )
+    k = torch.randn(
+        sum(kv_lens), hq, 192, device="cuda", generator=g, dtype=torch.bfloat16
+    )
+    v = torch.randn(
+        sum(kv_lens), hq, 128, device="cuda", generator=g, dtype=torch.bfloat16
+    )
+    qo = torch.tensor([0, *torch.tensor(q_lens).cumsum(0).tolist()], dtype=torch.int32)
+    kvo = torch.tensor(
+        [0, *torch.tensor(kv_lens).cumsum(0).tolist()], dtype=torch.int32
+    )
+    scale = 192**-0.5
+    w = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(_ws(), "NHD", backend="auto")
+    w.plan(
+        qo,
+        kvo,
+        hq,
+        hq,
+        192,
+        head_dim_vo=128,
+        causal=causal,
+        sm_scale=scale,
+        q_data_type=torch.bfloat16,
+    )
+    assert w._backend == "trtllm-gen"
+    out, lse = w.run(q, k, v, return_lse=True)
+    ref, ref_lse = flashinfer.prefill.trtllm_ragged_attention_deepseek(
+        query=q,
+        key=k,
+        value=v,
+        workspace_buffer=_ws(),
+        seq_lens=torch.tensor(kv_lens, dtype=torch.int32, device="cuda"),
+        max_q_len=max(q_lens),
+        max_kv_len=max(kv_lens),
+        bmm1_scale=scale,
+        bmm2_scale=1.0,
+        o_sf_scale=1.0,
+        batch_size=len(q_lens),
+        window_left=-1,
+        cum_seq_lens_q=qo.cuda(),
+        cum_seq_lens_kv=kvo.cuda(),
+        enable_pdl=False,
+        is_causal=causal,
+        return_lse=True,
+    )
+    assert torch.equal(out, ref)
+    assert torch.equal(lse, ref_lse)
+    fa2 = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(_ws(), "NHD", backend="fa2")
+    fa2.plan(
+        qo,
+        kvo,
+        hq,
+        hq,
+        192,
+        head_dim_vo=128,
+        causal=causal,
+        sm_scale=scale,
+        q_data_type=torch.bfloat16,
+    )
+    out2, lse2 = fa2.run(q, k, v, return_lse=True)
+    torch.testing.assert_close(out, out2, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(lse, lse2, rtol=1e-3, atol=1e-2)
