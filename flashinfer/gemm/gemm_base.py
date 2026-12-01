@@ -64,6 +64,7 @@ from ..trace.templates.page import tgv_gemm_sm100_trace
 from ..autotuner import (
     AutoTuner,
     ConstraintSpec,
+    DynamicDim,
     DynamicTensorSpec,
     OptimizationProfile,
     TunableRunner,
@@ -3436,6 +3437,68 @@ class _CuteDSLBf16Runner(TunableRunner):
             )
         # The autotuner's preparation call still runs the default tactic.
         return False
+
+    def schedule_precompile(
+        self,
+        inputs: List[torch.Tensor],
+        profiles: List[OptimizationProfile],
+    ) -> None:
+        """Queue the kernels every runner of the backend will compile for
+        ``profiles``, profile by profile, so the workers compile while earlier
+        profiles are profiled. The runners share the workers; the first one
+        called queues for all of them."""
+        global _cute_dsl_bf16_scheduled
+        signature = (
+            tuple(
+                (tuple(t.shape), t.stride(), t.dtype) if torch.is_tensor(t) else t
+                for t in inputs[:5]
+            ),
+            tuple(p.get_opt_shapes() for p in profiles),
+        )
+        if signature == _cute_dsl_bf16_scheduled:
+            return
+        _cute_dsl_bf16_scheduled = signature
+        try:
+            runners = _cute_dsl_bf16_runners(inputs)
+            requests = []
+            for profile in profiles:
+                tensors = _profile_shaped_inputs(inputs, profile)
+                for runner in runners:
+                    tactics = runner.get_valid_tactics(tensors, profile)
+                    if tactics:
+                        requests += runner._compile_requests(
+                            tensors, [tactic for tactic in tactics if tactic != -1]
+                        )
+            if requests:
+                precompile_bf16_cute_dsl_tactics(requests, inputs[0].device, wait=False)
+        except Exception as exc:
+            logger.warning(
+                "BF16 CuTe-DSL precompile scheduling failed; compiling on demand: %s",
+                exc,
+            )
+
+
+#: Inputs and profiles last passed to ``_CuteDSLBf16Runner.schedule_precompile``.
+_cute_dsl_bf16_scheduled = None
+
+
+def _profile_shaped_inputs(
+    inputs: List[torch.Tensor], profile: OptimizationProfile
+) -> List[torch.Tensor]:
+    """Uninitialized stand-ins for the tensors the autotuner synthesizes for
+    ``profile`` (contiguous, at the profile's shapes); other inputs as given."""
+    tensors = []
+    for tensor, dims, shape in zip(
+        inputs, profile.shapes, profile.get_opt_shapes(), strict=True
+    ):
+        if (
+            torch.is_tensor(tensor)
+            and any(isinstance(dim, DynamicDim) for dim in dims)
+            and (tuple(tensor.shape) != shape or not tensor.is_contiguous())
+        ):
+            tensor = torch.empty(shape, dtype=tensor.dtype, device=tensor.device)
+        tensors.append(tensor)
+    return tensors
 
 
 @functools.cache

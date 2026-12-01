@@ -952,6 +952,21 @@ class TunableRunner(ABC):
         """
         return False
 
+    def schedule_precompile(
+        self,
+        inputs: List[torch.Tensor],
+        profiles: List[OptimizationProfile],
+    ) -> None:
+        """Optionally start compile-only work for ``profiles`` in the background.
+
+        Called once per tuning call, before the first profile that misses the
+        cache is profiled, with that profile and the ones after it. ``inputs``
+        are the caller's inputs, not synthesized ones. It must not block on
+        the compilation, launch GPU work or change what ``get_valid_tactics``
+        returns; ``precompile_tactics`` still runs for every profiled profile.
+        """
+        return None
+
     def __call__(self, inputs, **kwargs):
         return self.forward(inputs, **kwargs)
 
@@ -3578,6 +3593,17 @@ class AutoTuner:
                                 profile_inputs=tensors,
                             )
                         if pbar is None:
+                            # First profile to profile: let runners compile
+                            # ahead for it and the remaining profiles.
+                            for r in runners:
+                                try:
+                                    r.schedule_precompile(inputs, profiles[_step:])
+                                except Exception as exc:  # noqa: BLE001 -- a hint only
+                                    logger.debug(
+                                        "[Autotuner]: schedule_precompile failed for %s: %s",
+                                        type(r).__name__,
+                                        exc,
+                                    )
                             pbar = tqdm.tqdm(
                                 total=len(profiles),
                                 initial=_step,

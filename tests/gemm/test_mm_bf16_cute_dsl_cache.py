@@ -15,6 +15,7 @@ import subprocess
 import sys
 import textwrap
 import time
+from concurrent.futures import Future
 
 import pytest
 import torch
@@ -104,9 +105,14 @@ _TUNE = textwrap.dedent(
         out = mm_bf16(a, w.t(), pdl=True, backend="cute-dsl")
         torch.testing.assert_close(out.float(), a.float() @ w.float().t(),
                                    rtol=2e-2, atol=2e-2)
-    children = [p for p in os.listdir("/proc") if p.isdigit()
-                and open(f"/proc/{{p}}/stat").read().rsplit(")", 1)[1].split()[1]
-                == str(os.getpid())]
+    def parent(pid):
+        try:
+            with open(f"/proc/{{pid}}/stat") as f:
+                return int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):  # exited meanwhile
+            return None
+    children = [p for p in os.listdir("/proc")
+                if p.isdigit() and parent(p) == os.getpid()]
     print("RESULT " + json.dumps({{"builds": builds, "children": len(children)}}))
     """
 ).format(n=N, k=K)
@@ -195,9 +201,10 @@ def test_concurrent_processes_share_one_cache(tmp_path, monkeypatch):
         )
         for _ in range(3)
     ]
+    tuners = {proc.pid for proc in procs}
     peak = 0
     while any(proc.poll() is None for proc in procs):
-        peak = max(peak, len(_live_workers()))
+        peak = max(peak, len(_live_workers(tuners)))
         time.sleep(0.05)
     for proc in procs:
         out, err = proc.communicate()
@@ -253,9 +260,12 @@ def test_precompile_deduplicates_by_compile_key(tmp_path, monkeypatch):
         def __len__(self):
             return 2
 
-        def map(self, payloads):
+        def submit(self, payloads, urgent=False):
             mapped.append([p["kernel_name"] for p in payloads])
-            return [(p["kernel_name"], None) for p in payloads]
+            futures = [Future() for _ in payloads]
+            for future, payload in zip(futures, payloads):
+                future.set_result((payload["kernel_name"], None))
+            return futures
 
     monkeypatch.setattr(
         "flashinfer.autotuner._resources.get_tuning_resource",
@@ -341,16 +351,20 @@ def test_disk_names_cover_compile_parameters(family, base, changes):
     assert name() == names[0]
 
 
-def _live_workers():
-    """PIDs of running BF16 CuTe-DSL compile workers."""
+def _live_workers(parents):
+    """PIDs of running BF16 CuTe-DSL compile workers started by ``parents``."""
     pids = []
     for pid in filter(str.isdigit, os.listdir("/proc")):
         try:
             with open(f"/proc/{pid}/cmdline", "rb") as f:
-                if b"gemm_bf16_cute_dsl_precompile import _worker_main" in f.read():
-                    pids.append(pid)
-        except OSError:
-            pass
+                if b"gemm_bf16_cute_dsl_precompile import _worker_main" not in f.read():
+                    continue
+            with open(f"/proc/{pid}/stat") as f:
+                parent = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):  # exited meanwhile
+            continue
+        if parent in parents:
+            pids.append(pid)
     return pids
 
 
@@ -433,3 +447,74 @@ def test_busy_worker_slot_compiles_in_process(tmp_path):
         proc.communicate("")
     assert len(result["builds"]) == len(_artifacts(tmp_path)) > 4
     assert result["children"] == 0
+
+
+def test_schedule_queues_what_profiling_requests(tmp_path, monkeypatch):
+    """Before profiling, the kernels of every bucket and runner are queued
+    once, bucket by bucket; per-bucket preparation asks for nothing else."""
+    from flashinfer.autotuner import AutoTuner, autotune
+    from flashinfer.gemm import gemm_base
+    from flashinfer.gemm import gemm_bf16_cute_dsl_precompile as pre
+    from flashinfer.jit import cute_dsl_core
+
+    monkeypatch.setattr(cute_dsl_core.jit_env, "FLASHINFER_JIT_DIR", tmp_path)
+    monkeypatch.setattr(cute_dsl_core, "get_tmpdir", lambda: tmp_path)
+    monkeypatch.setattr(pre, "_get_bf16_cute_dsl_compile_workers", lambda: 2)
+    monkeypatch.delenv("FLASHINFER_CUTE_DSL_DISABLE_CACHE", raising=False)
+    monkeypatch.setattr(gemm_base, "_cute_dsl_bf16_scheduled", None)
+    submits = []
+
+    class FakeWorkers:
+        def __len__(self):
+            return 2
+
+        def submit(self, payloads, urgent=False):
+            submits.append((urgent, [p["kernel_name"] for p in payloads]))
+            futures = [Future() for _ in payloads]
+            for future, payload in zip(futures, payloads):
+                future.set_result((payload["kernel_name"], None))
+            return futures
+
+    monkeypatch.setattr(
+        "flashinfer.autotuner._resources.get_tuning_resource",
+        lambda key, factory: FakeWorkers(),
+    )
+    a = torch.randn(2, K, device="cuda", dtype=torch.bfloat16)
+    b = (torch.randn(N, K, device="cuda", dtype=torch.bfloat16) * 0.05).t()
+    out = torch.empty(2, N, device="cuda", dtype=torch.bfloat16)
+    workspace = torch.empty(1, device="cuda", dtype=torch.uint8)
+    inputs = [a, b, None, True, out, workspace]
+    runners = gemm_base._cute_dsl_bf16_runners(inputs)
+    tuner = AutoTuner.get()
+    with autotune(tuning_buckets=(1, 4, 16, 32), round_up=True):
+        config = tuner._apply_tuning_overrides(gemm_base._BF16_GEMM_SM100_TUNING_CONFIG)
+        profiles = tuner._generate_optimization_profiles(config, inputs)
+        runners[0].schedule_precompile(inputs, profiles)
+        for runner in runners[1:]:  # the other runners add nothing
+            runner.schedule_precompile(inputs, profiles)
+        assert len(submits) == 1 and submits[0][0] is False
+        scheduled = submits[0][1]
+        assert len(scheduled) == len(set(scheduled))
+        # What preparation asks for on the tensors the autotuner synthesizes.
+        expected = []
+        for profile in profiles:
+            tensors = tuner._prepare_input_tensors(profile, inputs)
+            for runner in runners:
+                tactics = runner.get_valid_tactics(tensors, profile)
+                if tactics:
+                    expected += _disk_names(
+                        runner._compile_requests(
+                            tensors, [t for t in tactics if t != -1]
+                        )
+                    )
+    assert scheduled == list(dict.fromkeys(expected))
+
+
+def _disk_names(requests):
+    from flashinfer.gemm import gemm_bf16_cute_dsl_precompile as pre
+
+    names = []
+    for family, params in requests:
+        module, args = pre._module_args(family, params)
+        names.append(module._disk_kernel_name(**args))
+    return names
