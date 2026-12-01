@@ -4226,13 +4226,17 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     page_size,
                 )
             )
-            cudnn_admission = (
-                functools.partial(
-                    _blackwell_paged_auto_cudnn, versus_trtllm_gen=trtllm_gen_serves
+            cudnn_admission: Callable[..., bool]
+            if planned_backend != "fa2":
+                cudnn_admission = functools.partial(
+                    _hopper_paged_auto_cudnn, causal=causal
                 )
-                if planned_backend == "fa2"
-                else functools.partial(_hopper_paged_auto_cudnn, causal=causal)
-            )
+            elif trtllm_gen_serves:
+                cudnn_admission = functools.partial(
+                    _blackwell_paged_auto_cudnn, versus_trtllm_gen=True
+                )
+            else:
+                cudnn_admission = _blackwell_paged_auto_cudnn
             if (
                 planned_backend in ("fa2", "fa3")
                 # A retained native capture also needs its generated schedule
