@@ -382,8 +382,10 @@ class Rules:
     ``schedule_sm107.Rules`` overrides them on sm_107a. The decisions sm_107a alone makes (weight pairs, K-128 MMAs,
     by die, ...) are off here; their parameters only exist on sm_107a's side."""
 
-    # the grouped GEMMs' tile counters (Int32): the gate/up's and the down's
-    claim_words = 2
+    @staticmethod
+    def claim_words(sms):
+        """The grouped GEMMs' tile counters (Int32): the gate/up's and the down's."""
+        return 2
 
     def direct_ok(self, split):
         """``select_schedule(direct_ok=)``: no limit beyond ``direct_unit_stages``."""

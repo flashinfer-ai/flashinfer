@@ -20,6 +20,7 @@ and nothing here is used. The die only orders the GEMMs' tiles: the output bits 
 
 import contextlib
 import threading
+import warnings
 import weakref
 from typing import NamedTuple, Optional
 
@@ -100,33 +101,72 @@ def pointer_domain(ptr: int) -> int:
         return -1
 
 
-_DEFERRED: list = []  # mappings freed during a CUDA graph capture: released at the next allocation or release
+class _Pending:
+    """A mapping to release, in steps: a device synchronize and the unmap (``mapped``), its physical allocations
+    (``handles``, each removed once released), then its address range (``reserved``). A step that raises leaves the
+    remaining ones for a later attempt."""
+
+    __slots__ = ("device_index", "va", "size", "handles", "mapped", "reserved")
+
+    def __init__(self, device_index, va, size, handles):
+        self.device_index, self.va, self.size = device_index, va, size
+        self.handles = list(handles)
+        self.mapped = self.reserved = True
+
+    def release(self):
+        cu = _cu()
+        if self.mapped:
+            torch.cuda.synchronize(self.device_index)
+            _ok(cu.cuMemUnmap(self.va, self.size))
+            self.mapped = False
+        while self.handles:
+            _ok(cu.cuMemRelease(self.handles[0]))
+            self.handles.pop(0)
+        if self.reserved:
+            _ok(cu.cuMemAddressFree(self.va, self.size))
+            self.reserved = False
+
+
+_DEFERRED: list = []  # _Pending mappings, released when their device is not capturing (next allocation or release)
 _LOCK = threading.Lock()
 
 
-def _release(device_index, va, size, handles):
-    cu = _cu()
-    torch.cuda.synchronize(device_index)
-    _ok(cu.cuMemUnmap(va, size))
-    for h in handles:
-        _ok(cu.cuMemRelease(h))
-    _ok(cu.cuMemAddressFree(va, size))
+def _capturing(device_index) -> bool:
+    """Whether the current stream of device ``device_index`` is capturing a CUDA graph (a device synchronize, which
+    the release starts with, would break the capture)."""
+    with torch.cuda.device(device_index):
+        return torch.cuda.is_current_stream_capturing()
 
 
 def _release_deferred():
-    if torch.cuda.is_current_stream_capturing():
-        return
+    """Release the queued mappings, each unless its device is capturing. A mapping whose release fails goes back to
+    the queue with its remaining steps (and a warning), and the others are still released; never raises."""
     with _LOCK:
         todo = list(_DEFERRED)
         _DEFERRED.clear()
-    for args in todo:
-        _release(*args)
+    keep = []
+    for p in todo:
+        try:
+            if _capturing(p.device_index):
+                keep.append(p)
+                continue
+            p.release()
+        except Exception as exc:  # noqa: BLE001 - kept for a retry; the other mappings are released
+            keep.append(p)
+            warnings.warn(
+                f"firefly: releasing locality-domain memory failed, kept for a retry: {exc}",
+                stacklevel=2,
+            )
+    if keep:
+        with _LOCK:
+            _DEFERRED[:0] = keep
 
 
 def _free(device_index, va, size, handles):
-    """Finalizer of a mapping (its tensors are gone): unmapped after a device synchronize, deferred under a capture."""
+    """Finalizer of a mapping (its tensors are gone): queued and released (``_release_deferred``), deferred while its
+    device is capturing."""
     with _LOCK:
-        _DEFERRED.append((device_index, va, size, handles))
+        _DEFERRED.append(_Pending(device_index, va, size, handles))
     with contextlib.suppress(Exception):  # never raise from a finalizer
         _release_deferred()
 

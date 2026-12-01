@@ -244,7 +244,8 @@ def check_weights(
             raise ValueError(
                 f"weights.{wn}: the split copy of an ordinary {wn[:2]} (4-D), got {tuple(t.shape)}"
             )
-        if t.dim() == 4 or sf.dim() == 4:
+        # the weight's layout decides: an ordinary weight's block scales may be any view of the right size (below)
+        if t.dim() == 4:
             if not (
                 n % 512 == 0
                 and tuple(t.shape) == (2, E, n // 2, k // 2)

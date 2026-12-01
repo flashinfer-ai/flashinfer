@@ -201,11 +201,12 @@ def die_cta_smem(h, cta_smem, down, fused):
 
 
 def die_long_down(h, two):
-    """Long batches by die (``die_schedule``): whether the down GEMM keeps the CTA pairs that ``down_pairs`` /
-    ``schedule.down_pairs`` give it. At H of at least DIE_LONG_H after a 1-CTA gate/up (``two`` False: fewer than
-    GU_PAIR_DIE_RPE routes per expert) it runs 1-CTA instead (``die_long_down_smem``): 1.6-4.4% faster with the fused
-    finalize, 3.6-5% unfused (DSV3 and Muse-Spark at M=4096, DSV4.1 Flash at M=8192); at H = 1024 (Nemotron 3 Super)
-    2.5% (fused) and 11% (unfused) slower."""
+    """Long batches by die (``die_schedule``): whether the down GEMM keeps the token-major CTA pairs that ``down_pairs``
+    / ``schedule.down_pairs`` give it. At H of at least DIE_LONG_H after a 1-CTA gate/up (``two`` False: fewer than
+    GU_PAIR_DIE_RPE routes per expert) it gives them up: with the fused finalize for the 1-CTA token-major down
+    (``die_long_down_smem``), 1.6-4.4% faster; unfused for the weight-major down, as CTA pairs where ``two_cta_down``
+    holds (DSV3 and Muse-Spark at M=4096, DSV4.1 Flash at M=8192: 3.6-5% faster), else 1-CTA (``die_long_down_smem``).
+    At H = 1024 (Nemotron 3 Super) giving them up was 2.5% (fused) and 11% (unfused) slower."""
     return two or h < DIE_LONG_H
 
 
@@ -369,6 +370,13 @@ def direct_unit(m, n, topk, k, sms, sm_smem):
     )
 
 
+def pair_claim_words(sms):
+    """The claims of a CTA-pair GEMM by die (``GroupedGemm(die)`` with ``two_cta``): 8 words (its rank counters; claims[7]
+    takes the peers' unused writes), then one rank slot per pair (claims[8 + pair]). ``CuteMoE`` launches at most two
+    CTAs per SM, so at most ``sms`` pairs."""
+    return 8 + sms
+
+
 def _late(name):
     """A ``Rules`` method calling this module's function ``name`` as it is at the call (also a patched one)."""
     return staticmethod(lambda *a, **kw: globals()[name](*a, **kw))
@@ -377,9 +385,12 @@ def _late(name):
 class Rules(schedule.Rules):
     """sm_107a's rules by decision (``schedule.Rules``): the functions above on top of SM100's."""
 
-    # the tile counters by die (GroupedGemm(die)): the 1-CTA GEMMs' blocks of 6 at 8 (gate/up) and 16 (down), the CTA
-    # pairs' blocks at 32 (gate/up) and 160 (down; 128 each: 6 counters, then from 8 the pairs' die slots)
-    claim_words = 288
+    @staticmethod
+    def claim_words(sms):
+        """The tile counters, also by die (GroupedGemm(die)): the 1-CTA GEMMs' blocks of 6 at 8 (gate/up) and 16
+        (down), the CTA pairs' blocks of ``pair_claim_words`` from 32 (gate/up, then down)."""
+        return 32 + 2 * pair_claim_words(sms)
+
     # the shared memory a CTA can use (the wide down pairs fill it)
     max_cta_smem = SM107_CTA_SMEM
 

@@ -695,8 +695,9 @@ class CuteMoE:
             and rules.two_cta_gate_up(m, T, H, N1, self.E_total, die_w1)
             and (self.gated or self.I % 256 == 0)
         )
-        # long batches: the down GEMM as token-major CTA pairs (Rules.down_pairs); by die after a 1-CTA gate/up,
-        # 1-CTA where schedule_sm107.die_long_down
+        # long batches: the down GEMM as token-major CTA pairs (Rules.down_pairs); by die after a 1-CTA gate/up not
+        # where schedule_sm107.die_long_down says so (then fused: 1-CTA token-major; unfused: weight-major, as CTA pairs
+        # where two_cta_down)
         dpair = (
             long
             and rules.down_pairs(m, T, H, self.I, self.E_total, self.fused_finalize)
@@ -759,7 +760,7 @@ class CuteMoE:
             inverse=routes * 4,
             tmaps=2 * self.sms * 512,
             # the tile counters (Rules.claim_words; _claims)
-            claims=4 * self.rules.claim_words,
+            claims=4 * self.rules.claim_words(self.sms),
             partial=(g["chunks"] + 1) * E * 4 if long else 0,
             eroute=E * g["mb"] * 4 if not long and bm <= 32 else 0,
             ecount=0 if long else E * 4,
@@ -1145,7 +1146,7 @@ class CuteMoE:
             limits=ws.view("limits", (tiles,), i32),
             inverse=ws.view("inverse", (g["routes"],), i32),
             # the tile counters (gate/up, down), each left at zero by its launch
-            claims=ws.view("claims", (self.rules.claim_words,), i32)
+            claims=ws.view("claims", (self.rules.claim_words(self.sms),), i32)
             if c.gu_claim or c.dn_claim or b.local.w1_die or b.local.w2_die
             else dummy,
             partial=ws.view("partial", ((g["chunks"] + 1) * E,), i32)
@@ -1318,15 +1319,17 @@ class CuteMoE:
             <= cap
         )
 
-    @staticmethod
-    def _claims(v, gemm, die, pairs):
+    def _claims(self, v, gemm, die, pairs):
         """A grouped GEMM's tile counters (``claims``, Rules.claim_words Int32): ``gemm`` "gu" / "dn" at 0 / 1; by die
-        (GroupedGemm(die), sm_107a) the 1-CTA GEMMs' blocks of 6 at 8 / 16 and the CTA pairs' (``pairs``) at
-        32 / 160."""
+        (GroupedGemm(die), sm_107a) the 1-CTA GEMMs' blocks of 6 at 8 / 16 and the CTA pairs' (``pairs``) blocks of
+        ``rubin.pair_claim_words`` (a rank slot per pair) from 32."""
         if not die:
             return v.claims[0:1] if gemm == "gu" else v.claims[1:2]
         if pairs:
-            return v.claims[32:160] if gemm == "gu" else v.claims[160:288]
+            n = rubin.pair_claim_words(self.sms)
+            return (
+                v.claims[32 : 32 + n] if gemm == "gu" else v.claims[32 + n : 32 + 2 * n]
+            )
         return v.claims[8:14] if gemm == "gu" else v.claims[16:22]
 
     def _gate_up_spec(self, b, c):
@@ -1555,7 +1558,9 @@ class CuteMoE:
             fkw = dict(fkw, die=self._die_table(b, 1), wsplit=E)
         elif b.local.w2_split:
             fkw = dict(fkw, wsplit=E)
-            if not wm2:
+            # claiming from the first wave; not as CTA pairs, nor after the gate/up pairs (skip_empty: the static
+            # order skips the padding's empty row blocks)
+            if not wm2 and not two:
                 claim = 1
         wpair = not long and rules.weight_pair_down(m, k2, die)
         # the stages' shared memory: short batches short_down_smem, by die die_cta_smem; long batches by die 1-CTA
@@ -1764,6 +1769,10 @@ class CuteMoE:
         per_sm = max(1, self.sm_bytes // op.storage.size_in_bytes())
         grid = min(blocks, self.sms * min(per_sm, 2))
         assert not op.two_cta or grid % 2 == 0, "two_cta: whole CTA pairs"
+        # CTA pairs by die: each pair's rank slot within its claims block (claims[8 + pair])
+        assert not (op.two_cta and getattr(op, "die", False)) or (
+            8 + grid // 2 <= rubin.pair_claim_words(self.sms)
+        ), "the CTA pairs' rank slots"
         pl.launches[-1][1][-1] = I32(grid)
         return grid
 
