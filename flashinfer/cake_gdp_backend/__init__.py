@@ -2160,11 +2160,11 @@ _SPLIT_WS_CAPTURED: dict[tuple[int, int, int], tuple[torch.Tensor, int]] = {}
 _SPLIT_WS_IN_GRAPHS: list[tuple[torch.Tensor, Optional[ctypes.c_int32]]] = []
 # the bytes of captured buffers kept for the life of the process with no release word, and their budget. The budget
 # (64 MiB per process, over all devices) bounds the device memory that dropped graphs can leave behind: a kept buffer is
-# never freed, even after its graph is gone. It holds thousands of split workspaces (a few KiB each) or the ZX route
-# buffers of short calls; the ZX route buffers of the longest calls (hundreds of MiB) never fit. The budget is taken in
-# capture order, first come first served, and never given back: after it is used up, every later capture (also one of a
-# small buffer) retains a user object and pays its replay cost. So whether a given graph replays without the user object
-# depends on the captures made before it in the process, not on that graph alone.
+# never freed, even after its graph is gone. It holds thousands of split workspaces (a few KiB each); no ZX route buffer
+# takes any of it (a capture takes those from the graph's own memory pool). The budget is taken in capture order, first
+# come first served, and never given back: after it is used up, every later capture (also one of a small buffer) retains
+# a user object and pays its replay cost. So whether a given graph replays without the user object depends on the
+# captures made before it in the process, not on that graph alone.
 _GRAPH_KEEP_BYTES = 64 << 20
 _graph_kept_bytes = 0
 
