@@ -925,3 +925,45 @@ def test_public_shared_and_dedup_graph_pooled_weights(
     finally:
         for layer in layers:
             layer.destroy()
+
+
+@pytest.mark.parametrize("missing_module", ["triton", "triton.language"])
+def test_shared_bf16_stager_only_suppresses_missing_optional_triton(
+    monkeypatch, missing_module
+):
+    """No GPU required: distinguish absent Triton from a broken installation."""
+    import builtins
+
+    from flashinfer.moe_ep.backends.mega.kernel.sm107 import shared_expert
+
+    staging_module = (
+        "flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.shared_staging"
+    )
+    original_import = builtins.__import__
+    import_attempts = []
+    missing_dependency = ModuleNotFoundError(
+        f"No module named '{missing_module}'", name=missing_module
+    )
+
+    def import_with_missing_dependency(name, *args, **kwargs):
+        if name == staging_module:
+            import_attempts.append(name)
+            raise missing_dependency
+        return original_import(name, *args, **kwargs)
+
+    stager = shared_expert._shared_bf16_stager
+    stager.cache_clear()
+    try:
+        monkeypatch.setattr(torch, "__version__", "2.12.0")
+        monkeypatch.setattr(torch.version, "cuda", "13.0")
+        monkeypatch.setattr(builtins, "__import__", import_with_missing_dependency)
+        if missing_module == "triton":
+            assert stager() is None
+        else:
+            with pytest.raises(ModuleNotFoundError) as raised:
+                stager()
+            assert raised.value is missing_dependency
+        assert import_attempts == [staging_module]
+    finally:
+        stager.cache_clear()
+
