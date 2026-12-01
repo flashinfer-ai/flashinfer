@@ -15,6 +15,7 @@ import cutlass.cute as cute
 from ....batch_invariant import jit
 from ..plan import GROUP_FIELDS, MASK_SUFFIX
 from ..spec import MASK_CAUSAL
+from ..blocks.operands import run_pages, split_pages
 from .kernel import SwapsKernel
 from .operands import check_swaps_mask_mode
 
@@ -33,10 +34,14 @@ def kernel_name(
     mask_mode: str = MASK_CAUSAL,
     sinks: bool = False,
     fixed: bool = False,
+    gather: bool = False,
 ) -> str:
     return jit.sanitize_symbol_name(
         f"attn_swaps_d{D}_g{g}_p{page}_n{n_pad}"
         + ("_rg" if ragged else "")
+        + ("_ga" if gather else "")
+        + ("_sp" if split_pages(page, ragged) and not gather else "")
+        + ("r" if run_pages(page, ragged) and not gather else "")
         + (f"_c{cap >> 10}" if cap else "")
         + ("_pdl" if pdl else "")
         + MASK_SUFFIX[check_swaps_mask_mode(mask_mode)]
@@ -58,8 +63,10 @@ def get_compiled_swaps(
     mask_mode: str = MASK_CAUSAL,
     sinks: bool = False,
     fixed: bool = False,
+    gather: bool = False,
 ):
-    """``fixed``: the kernel of a fixed launch (``engine.FixedLaunch``: the unit count and the walking CTAs read from the counts
+    """``gather``: the gather body (gather warps copy V and part of K through the page table beside the K boxes), part of
+    its name. ``fixed``: the kernel of a fixed launch (``engine.FixedLaunch``: the unit count and the walking CTAs read from the counts
     table), part of its name. ``sinks``: the kernel of the class's sink member, part of its name. ``cap``: the shared-memory capacity the ring is sized for (the execution device's; the current device's when 0): part of
     the kernel's identity in this process's cache and on disk; ``pdl``: launched as a programmatic dependent (its load warp waits
     for the preceding grid before the first TMA). ``mask_mode`` (keyword-only): what a row sees, a compile-time constant -- one of the two
@@ -79,6 +86,7 @@ def get_compiled_swaps(
         mask_mode=mask_mode,
         sinks=sinks,
         fixed=fixed,
+        gather=gather,
     )
 
     def compile_fn():
@@ -157,6 +165,7 @@ def get_compiled_swaps(
             mask_mode=mask_mode,
             sinks=sinks,
             fixed=fixed,
+            gather=gather,
         )
         return cute.compile(
             k,

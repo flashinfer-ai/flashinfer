@@ -154,6 +154,10 @@ class MegaMoEHopperMxfp4Config(MegaMoEHopperFp8Config):
     # Only these two bounded performance strategies are optional.
     fc2_tail_n8: bool = field(default=False, kw_only=True)
     fc1_ready_mode: Literal["tile", "k256"] = field(default="tile", kw_only=True)
+    # FC2 token-back as 128-byte chunks of one combine row (same bytes). A
+    # tactic field, on when omitted; the kernel builds it only on the layouts
+    # its fc2_row_store_blocker admits and is unchanged elsewhere.
+    fc2_row_store: bool = field(default=True, kw_only=True)
     routing_profile: str = field(
         default=SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
         kw_only=True,
@@ -218,6 +222,7 @@ class MegaMoEHopperMxfp4Config(MegaMoEHopperFp8Config):
             "fc1_early_done_publish",
             "fold_producer_warps",
             "tail_split_pairs",
+            "fc2_row_store",
         ):
             if not isinstance(getattr(self, field_name), bool):
                 raise ValueError(f"{field_name} must be a bool.")
@@ -344,6 +349,8 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
     _config_type: type[MegaMoEHopperMxfp4Config] = MegaMoEHopperMxfp4Config
     _inputs_type: type[MegaMoEHopperMxfp4Inputs] = MegaMoEHopperMxfp4Inputs
     _folded_scale_rows = 16
+    _folded_scale_cols = 16
+    _folded_scale_dtype = torch.uint8
     _validate_tactic = staticmethod(_validate_complete_mxfp4_tactic)
 
     def _conversion_tactic(self, kernel) -> Dict[str, Any]:
@@ -423,6 +430,10 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
                 "tail_split_pairs": bool(kernel.tail_split_pairs),
                 "fc2_tail_n8": kernel.mxfp4_optimizations.fc2_tail_n8,
                 "fc1_ready_mode": kernel.mxfp4_optimizations.fc1_ready_mode,
+                # The request, not what the kernel built: a layout outside
+                # the allow-list must not turn into an opt-out when this
+                # tactic is applied again, tuned again or cached.
+                "fc2_row_store": bool(c.fc2_row_store),
                 **self._dispatch_tactic(kernel),
                 **self._conversion_tactic(kernel),
             },
@@ -454,6 +465,7 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
             ("fc2_logical_storage_k", c.intermediate, c.intermediate // 2),
             ("compact_pull_buffer", c.compact_pull_buffer),
             ("dispatch_pull", c.dispatch_pull_batch, c.dispatch_pull_rotate),
+            ("fc2_row_store", c.fc2_row_store),
             *super()._mega_compile_key(),
         )
 
@@ -614,6 +626,7 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
             generate_c=False,
             mxfp4_fc2_tail_n8=c.fc2_tail_n8,
             mxfp4_fc1_ready_mode=c.fc1_ready_mode,
+            mxfp4_fc2_row_store=c.fc2_row_store,
             tail_split_pairs=c.tail_split_pairs,
             **self._kernel_extra_kwargs(),
         )
@@ -772,7 +785,7 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
             require_cuda(name, tensor)
             if tensor.dtype != torch.uint8 or tuple(tensor.shape) != weight_shape:
                 raise ValueError(
-                    f"{name} must be packed E2M1 uint8 with shape "
+                    f"{name} must be packed {self._weight_format} uint8 with shape "
                     f"{weight_shape}; "
                     f"got {tensor.dtype} {tuple(tensor.shape)}."
                 )
@@ -788,19 +801,35 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
             (
                 "fc1_weight_sf",
                 inputs.fc1_weight_sf,
-                (e, c.fc1_out // 64, c.hidden // 128, self._folded_scale_rows, 16),
+                (
+                    e,
+                    c.fc1_out // 64,
+                    c.hidden // 128,
+                    self._folded_scale_rows,
+                    self._folded_scale_cols,
+                ),
             ),
             (
                 "fc2_weight_sf",
                 inputs.fc2_weight_sf,
-                (e, c.hidden // 64, c.intermediate // 128, self._folded_scale_rows, 16),
+                (
+                    e,
+                    c.hidden // 64,
+                    c.intermediate // 128,
+                    self._folded_scale_rows,
+                    self._folded_scale_cols,
+                ),
             ),
         )
         for name, tensor, offset_shape in offset_contracts:
             require_cuda(name, tensor)
-            if tensor.dtype != torch.uint8 or tuple(tensor.shape) != offset_shape:
+            if (
+                tensor.dtype != self._folded_scale_dtype
+                or tuple(tensor.shape) != offset_shape
+            ):
                 raise ValueError(
-                    f"{name} must be folded Humming uint8 offsets with shape "
+                    f"{name} must be folded {self._weight_format} scales "
+                    f"with dtype {self._folded_scale_dtype} and shape "
                     f"{offset_shape}; got {tensor.dtype} {tuple(tensor.shape)}."
                 )
             if not tensor.is_contiguous():

@@ -35,7 +35,9 @@ import itertools
 import math
 import os
 import statistics
+import sys
 import threading
+import types
 from dataclasses import replace
 
 import pytest
@@ -300,6 +302,18 @@ def _clear_cake_mla_memos():
     _clear_all_cake_mla_memos()
     yield
     _clear_all_cake_mla_memos()
+
+
+# The second stage's cool-down, kept for the tests of the wait itself.
+_COOL_DOWN = core._mla_cake_cool_down
+
+
+@pytest.fixture(autouse=True)
+def _no_cool_down(monkeypatch):
+    """Tuning in these tests does not wait for the GPU before the second
+    stage (``_mla_cake_cool_down``); the tests of the wait call
+    ``_COOL_DOWN``."""
+    monkeypatch.setattr(core, "_mla_cake_cool_down", lambda device: None)
 
 
 @pytest.fixture
@@ -1033,6 +1047,9 @@ class _StubIncumbent:
     def times_profile(self, profile):
         return True
 
+    def cool_down_once(self, inputs):
+        pass
+
 
 def _staged(runner, winner=WINNER):
     """``runner`` with a first-stage winner, as the second stage sets it."""
@@ -1528,7 +1545,13 @@ class _Stages:
         def profile(tuner, runner, inputs, tactic, tuning_config, **kwargs):
             timed = type(runner).__name__
             if isinstance(runner, core._MlaStageOneWinnerRunner):
-                timed = tactic[0]
+                # The default tactic -1 (raced inside autotune_v2 contexts)
+                # runs the first first-stage runner.
+                timed = (
+                    tactic[0]
+                    if isinstance(tactic, tuple)
+                    else type(runner._runners[0]).__name__
+                )
             batch = inputs[0].size(0)
             self.profiled.append((type(runner).__name__, timed, batch))
             self.tolerances.append((type(runner).__name__, batch, tuner._tie_tolerance))
@@ -2043,6 +2066,154 @@ def test_second_stage_times_a_single_cold_replay(monkeypatch, stages, round_up):
         (core._MLA_CAKE_MARGIN_OP, "cold"),
     }
     assert _margin_policies(stages.tuner) == {"cold"}
+
+
+@pytest.mark.parametrize("v2", [False, True])
+@pytest.mark.parametrize("groups", ["one", "several"])
+def test_second_stage_cools_down_once_before_it_times(monkeypatch, stages, v2, groups):
+    """A tuned call waits for the GPU once, after the first stage's profiling
+    and before the second stage's first measurement, also when the second
+    stage times its buckets in several ``choose_one`` calls (one per tie
+    tolerance) and inside an ``autotune_v2`` context (where the first-stage
+    winner is enumerated first and its default tactic is raced first, also
+    after the wait). A call whose second-stage buckets are all cached, and a
+    lookup, do not wait. No GPU needed."""
+    events = []
+    monkeypatch.setattr(
+        core, "_mla_cake_cool_down", lambda device: events.append(len(stages.profiled))
+    )
+    margin_calls = []
+    choose_one = AutoTuner.choose_one
+
+    def count(tuner, custom_op, *args, **kwargs):
+        if custom_op == core._MLA_CAKE_MARGIN_OP:
+            margin_calls.append(custom_op)
+        return choose_one(tuner, custom_op, *args, **kwargs)
+
+    monkeypatch.setattr(AutoTuner, "choose_one", count)
+    if groups == "several":
+        # A first-stage time per bucket gives each bucket its own tolerance.
+        stages.times["_FakeCuteDsl"] = lambda batch: 0.004 * batch
+
+    def context():
+        # A context manager object is entered once: a new one per use.
+        if v2:
+            return autotune_v2(mode="tune", persistent_cache=False)
+        return contextlib.nullcontext()
+
+    with context():
+        stages.select(4, tune=True)
+    stage_two = {core._CAKE_MLA_RUNNER, "_MlaStageOneWinnerRunner"}
+    (at,) = events
+    assert all(entry[0] not in stage_two for entry in stages.profiled[:at])
+    assert {entry[0] for entry in stages.profiled[at:]} == stage_two
+    if v2:
+        # The incumbent's default tactic, raced first, runs after the wait.
+        assert stages.profiled[at] == ("_MlaStageOneWinnerRunner", "_FakeTrtllmGen", 1)
+    elif groups == "several":
+        assert len(margin_calls) > 1
+    with context():
+        stages.select(4, tune=True)
+        stages.select(1, tune=True)
+    stages.select(4)
+    assert len(events) == 1
+
+
+class _FakeNvml(types.ModuleType):
+    """A ``pynvml`` whose clock event reasons follow ``reasons`` (the last
+    value repeats); ``fail`` names a call that raises."""
+
+    def __init__(self, reasons, fail=None):
+        super().__init__("pynvml")
+        self.reasons, self.fail = list(reasons), fail
+        self.reads, self.handles, self.shutdowns = 0, [], 0
+
+    def nvmlInit(self):
+        if self.fail == "init":
+            raise RuntimeError("NVML is not available")
+
+    def nvmlShutdown(self):
+        self.shutdowns += 1
+
+    def nvmlDeviceGetHandleByUUID(self, uuid):
+        self.handles.append(uuid)
+        return uuid
+
+    def nvmlDeviceGetCurrentClocksEventReasons(self, handle):
+        if self.fail == "read":
+            raise RuntimeError("not supported")
+        value = self.reasons[min(self.reads, len(self.reasons) - 1)]
+        self.reads += 1
+        return value
+
+
+@pytest.mark.parametrize(
+    "reasons,fail,polls,fixed",
+    [
+        # Capped twice, then two polls without the cap (0x1, GPU idle, is
+        # not the cap): three poll periods.
+        ([0x4, 0x4, 0x1, 0x0], None, 3, False),
+        # Not capped: one poll period.
+        ([0x0], None, 1, False),
+        # Capped throughout: the longest wait, with a warning once.
+        ([0x4 | 0x1], None, None, False),
+        # NVML cannot read the reasons: the fixed wait.
+        ([0x0], "init", 0, True),
+        ([0x0], "read", 0, True),
+    ],
+)
+def test_cool_down_waits_for_the_power_cap(monkeypatch, reasons, fail, polls, fixed):
+    """The second stage's cool-down: after the device's queued work, the NVML
+    wait polls until two polls show no software power cap or the longest
+    wait passes (warning once per process when it passes), the fixed wait
+    replaces it where NVML cannot read the reasons, and a CPU device never
+    waits. No GPU needed."""
+    clock = types.SimpleNamespace(now=0.0, sleeps=[])
+
+    def sleep(seconds):
+        clock.sleeps.append(seconds)
+        clock.now += seconds
+
+    monkeypatch.setattr(
+        core, "time", types.SimpleNamespace(sleep=sleep, monotonic=lambda: clock.now)
+    )
+    syncs, logs = [], []
+    monkeypatch.setattr(torch.cuda, "synchronize", syncs.append)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda index: types.SimpleNamespace(uuid="0f00"),
+    )
+    monkeypatch.setattr(
+        core,
+        "logger",
+        types.SimpleNamespace(
+            warning=lambda *args: logs.append("warning"),
+            debug=lambda *args: logs.append("debug"),
+        ),
+    )
+    monkeypatch.setattr(core, "_MLA_CAKE_COOL_DOWN_WARNED", [False])
+    nvml = _FakeNvml(reasons, fail)
+    monkeypatch.setitem(sys.modules, "pynvml", nvml)
+
+    _COOL_DOWN(torch.device("cpu"))
+    assert clock.sleeps == [] and syncs == []
+    device = torch.device("cuda", 0)
+    _COOL_DOWN(device)
+    assert syncs == [device]
+    poll = core._MLA_CAKE_COOL_DOWN_POLL_S
+    polled = [seconds for seconds in clock.sleeps if seconds == poll]
+    if polls is None:
+        longest = core._MLA_CAKE_COOL_DOWN_MAX_S
+        assert longest <= clock.now < longest + 1.5 * poll
+        assert logs == ["warning"]
+        _COOL_DOWN(device)
+        assert logs == ["warning", "debug"]
+    else:
+        assert len(polled) == polls and logs == []
+    assert clock.sleeps.count(core._MLA_CAKE_COOL_DOWN_S) == (1 if fixed else 0)
+    if fail != "init":
+        assert nvml.handles[0] == "GPU-0f00" and nvml.shutdowns == len(nvml.handles)
 
 
 def test_untuned_call_never_selects_cake(stages):
@@ -4567,6 +4738,77 @@ def test_tuned_auto_selects_once_then_reuses_the_decision(
         assert _name(runner) != "cake"
     for output in outputs:
         _assert_matches_reference(output, case, f"memoized {_name(runner)}")
+
+
+def _nvml_reads_clock_event_reasons(device) -> bool:
+    """Whether NVML reads the clock event reasons of CUDA ``device`` here (not,
+    e.g., without NVML in the container or on a MIG instance)."""
+    try:
+        import pynvml
+
+        from flashinfer.cake_locality import _nvml_uuid
+
+        pynvml.nvmlInit()
+        try:
+            handle = pynvml.nvmlDeviceGetHandleByUUID(_nvml_uuid(device.index))
+            read_reasons = getattr(
+                pynvml, "nvmlDeviceGetCurrentClocksEventReasons", None
+            )
+            if read_reasons is None:
+                read_reasons = pynvml.nvmlDeviceGetCurrentClocksThrottleReasons
+            read_reasons(handle)
+        finally:
+            pynvml.nvmlShutdown()
+        return True
+    except Exception:
+        return False
+
+
+def test_tuned_auto_cools_down_once_before_the_second_stage(monkeypatch, fresh_tuner):
+    """On the GPU, a tuned call of a listed batch waits once, between the
+    first stage's last measurement and the second stage's first, through the
+    NVML wait where NVML reads the device's clock event reasons (else the
+    fixed wait); a second tuned call and a lookup do not wait."""
+    _require_cake_arch()
+    case = _make_case(batch_size=4, page_size=64)
+    _offer_case(monkeypatch, case)
+    events = []
+    profile = AutoTuner._profile_single_kernel
+
+    def record(tuner, runner, *args, **kwargs):
+        events.append(type(runner).__name__)
+        return profile(tuner, runner, *args, **kwargs)
+
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", record)
+    waits = []
+    wait = core._mla_cake_wait_for_power_cap
+
+    def wait_for_power_cap(device):
+        waits.append(wait(device))
+        return waits[-1]
+
+    monkeypatch.setattr(core, "_mla_cake_wait_for_power_cap", wait_for_power_cap)
+
+    def spy(device):
+        assert device == case["query"].device
+        events.append("cool_down")
+        _COOL_DOWN(device)
+
+    monkeypatch.setattr(core, "_mla_cake_cool_down", spy)
+    with autotune(True, tuning_buckets=TUNING_BUCKETS):
+        _decode(case)
+    assert events.count("cool_down") == 1
+    at = events.index("cool_down")
+    stage_two = {core._CAKE_MLA_RUNNER, "_MlaStageOneWinnerRunner"}
+    assert not stage_two.intersection(events[:at])
+    assert set(events[at + 1 :]) == stage_two
+    assert waits == [_nvml_reads_clock_event_reasons(case["query"].device)]
+    with autotune(True, tuning_buckets=TUNING_BUCKETS):
+        _decode(case)
+    with autotune(False):
+        _decode(case)
+    torch.cuda.synchronize()
+    assert events.count("cool_down") == 1
 
 
 def test_auto_without_a_cake_result_memoizes_the_first_stage(monkeypatch, fresh_tuner):

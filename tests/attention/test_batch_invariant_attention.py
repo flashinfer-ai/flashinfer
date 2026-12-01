@@ -36,7 +36,9 @@ class Problem:
     the same keys packed along the token dimension (ragged). Every token's key at a given KV position is the same tensor in
     both layouts, so the paged and the ragged wrappers must give the same bits for the same token."""
 
-    def __init__(self, q_lens, kv_lens, Hq, Hkv, D, page, seed=0, device="cuda"):
+    def __init__(
+        self, q_lens, kv_lens, Hq, Hkv, D, page, seed=0, device="cuda", run_len=0
+    ):
         g = torch.Generator(device="cpu").manual_seed(seed)
         self.q_lens, self.kv_lens, self.Hq, self.Hkv, self.D, self.page = (
             list(q_lens),
@@ -77,6 +79,21 @@ class Problem:
         n_pages = [(L + page - 1) // page for L in kv_lens]
         pool_pages = sum(n_pages) + 7
         perm = torch.randperm(pool_pages, generator=g).tolist()
+        if run_len >= pool_pages:
+            perm = list(range(pool_pages))  # one run: the pool in order
+        elif run_len:
+            # a pool filled in runs: consecutive pages in chunks of 1 .. run_len pages, the chunks in a random order
+            cuts = [0]
+            while cuts[-1] < pool_pages:
+                cuts.append(
+                    min(
+                        pool_pages,
+                        cuts[-1]
+                        + int(torch.randint(1, run_len + 1, (1,), generator=g)),
+                    )
+                )
+            order = torch.randperm(len(cuts) - 1, generator=g).tolist()
+            perm = [pg for c in order for pg in range(cuts[c], cuts[c + 1])]
         self.kv_indices = torch.tensor(
             perm[: sum(n_pages)], dtype=torch.int32, device=device
         )
@@ -985,8 +1002,10 @@ def test_decode_batch_invariance_and_page_table_junk(D):
         assert torch.equal(bits(out1), bits(out8[i : i + 1])), i
 
 
-def _repack(p: Problem) -> Problem:
-    """Rebuild the paged pool of ``p`` from its ragged keys (after the ragged keys were replaced)."""
+def _repack(p: Problem, run_len=0, seed=None) -> Problem:
+    """Rebuild the paged pool of ``p`` from its ragged keys (after the ragged keys were replaced), with a page table in
+    chunks of 1 .. ``run_len`` consecutive pool pages in a random order (0: scattered; the pool's size or more: one run).
+    ``seed``: of the new page table (default: drawn from the global generator)."""
     fresh = Problem(
         p.q_lens,
         p.kv_lens,
@@ -994,7 +1013,8 @@ def _repack(p: Problem) -> Problem:
         p.Hkv,
         p.D,
         p.page,
-        seed=int(torch.randint(0, 1 << 30, (1,)).item()),
+        seed=int(torch.randint(0, 1 << 30, (1,)).item()) if seed is None else seed,
+        run_len=run_len,
     )
     fresh.q, fresh.k_rag, fresh.v_rag = p.q, p.k_rag, p.v_rag
     # rewrite the pool's live pages from the new ragged keys
@@ -5762,12 +5782,18 @@ GRAPH_STEPS = (
         (64, 8, 8, 2, 16),
         (128, 32, 8, 4, 16),
         (256, 32, 8, 3, 1),
+        (128, 16, 8, 1, 1),
+        (64, 16, 8, 1, 2),
+        (256, 16, 8, 1, 4),
+        (128, 32, 8, 4, 1),
     ],
 )
 def test_cuda_graph_decode_replan_equals_eager(D, Hq, Hkv, q_len, page):
     """``use_cuda_graph=True`` on the decode wrapper: one capture of ``run()``, then replans with changing KV lengths (through
     ``plan``, ``fast_decode_plan`` and the ``begin_forward`` partial) each followed by a replay, give the bits of an eager
-    wrapper on the same batch -- the Swaps body (at most 8 live rows per unit) and the row body, pages of 1 and 16."""
+    wrapper on the same batch -- the Swaps body (at most 8 live rows per unit) and the row body, pages of 1 to 16 (the pool's
+    page table is a random permutation with junk pages in between: token-pool indices; pages of at most 4 keys take the split
+    placement of the K / V boxes in both bodies)."""
     pr = Problem([1, 1, 1], [5120, 5120, 5120], Hq, Hkv, D, page, seed=11)
     gd = _GraphDecode(pr, q_len)
     fixed = None
@@ -6343,13 +6369,17 @@ PREFILL_GRAPH_STEPS = (
         (128, 8, 8, 1),
         (64, 8, 8, 16),
         (128, 64, 8, 16),
+        (128, 16, 8, 1),
+        (64, 16, 8, 2),
+        (256, 16, 8, 4),
     ],
 )
 def test_cuda_graph_prefill_replan_equals_eager(D, Hq, Hkv, page):
     """``use_cuda_graph=True`` on the paged prefill wrapper: one capture of ``run()`` over capacity-shaped ``q`` / ``out``,
     then plans that change every slot's query and KV lengths (zero-length slots, prefixes growing across chunks, Q tiles
     of 128 rows and more, a full and a nearly empty bucket) each followed by a replay, give the bits of an eager wrapper
-    on the same batch in the planned rows and leave the rows beyond untouched."""
+    on the same batch in the planned rows and leave the rows beyond untouched. The page table is a random permutation of the
+    pool (token-pool indices at page size 1); pages of at most 4 keys take the split placement of the K / V boxes."""
     pr = Problem([1] * 4, [3000] * 4, Hq, Hkv, D, page, seed=21)
     gp = _GraphPrefill(pr, 700)
     for q_lens, kv_lens in PREFILL_GRAPH_STEPS:
@@ -7357,6 +7387,300 @@ def test_cuda_graph_buffers_over_the_fixed_tables_are_refused(kind):
         g.check([300, 40, 129])
     else:
         g.check([10, 7, 30], [300, 40, 129])
+
+
+# ------------------------------------------------------------------------------------------------------ small pages
+def test_split_placement_rule_and_kernel_names():
+    """The split placement of the K / V boxes is a function of the page size alone (pages of at most 4 keys of a paged pool,
+    never the ragged pool) and part of a kernel's name, so a kernel built for one placement is never loaded for the other."""
+    from flashinfer.attention.batch_invariant.blocks import compile as row
+    from flashinfer.attention.batch_invariant.blocks.operands import split_pages
+    from flashinfer.attention.batch_invariant.swaps import compile as swaps
+
+    assert [p for p in (1, 2, 4, 8, 16, 32, 64, 128) if split_pages(p)] == [1, 2, 4]
+    assert not any(split_pages(p, True) for p in (1, 2, 4, 8, 16, 32, 64, 128))
+    assert row.kernel_name(128, 2, 1, 4) == "attn_d128_g2_p1_s4_w1_spr"
+    assert row.kernel_name(128, 2, 4, 4, fixed=True) == "attn_d128_g2_p4_s4_w1_sp_cg"
+    assert row.kernel_name(128, 2, 8, 4) == "attn_d128_g2_p8_s4_w1"
+    assert row.kernel_name(128, 2, 128, 4, ragged=True) == "attn_d128_g2_p128_s4_w1_rg"
+    assert swaps.kernel_name(128, 2, 1, 8) == "attn_swaps_d128_g2_p1_n8_spr"
+    assert (
+        swaps.kernel_name(128, 2, 2, 8, fixed=True) == "attn_swaps_d128_g2_p2_n8_spr_cg"
+    )
+    assert swaps.kernel_name(128, 2, 8, 8) == "attn_swaps_d128_g2_p8_n8"
+    assert (
+        row.kernel_name(128, 2, 1, 4, mask_mode="non_causal")
+        == "attn_d128_g2_p1_s4_w1_spr_nc"
+    )
+    assert (
+        row.kernel_name(128, 2, 4, 4, mask_mode="non_causal", sinks=True, fixed=True)
+        == "attn_d128_g2_p4_s4_w1_sp_nc_sink_cg"
+    )
+    assert (
+        swaps.kernel_name(128, 2, 2, 8, mask_mode="non_causal", fixed=True)
+        == "attn_swaps_d128_g2_p2_n8_spr_nc_cg"
+    )
+    # one name per (placement, fixed launch, sinks, mask mode) combination, in both bodies
+    flags = (False, True)
+    combos = [
+        (p, dict(fixed=f, sinks=s, mask_mode=m))
+        for p in (1, 4, 8)
+        for f in flags
+        for s in flags
+        for m in ("causal", "non_causal")
+    ]
+    assert len({row.kernel_name(128, 2, p, 4, **kw) for p, kw in combos}) == 24
+    assert len({swaps.kernel_name(128, 2, p, 8, **kw) for p, kw in combos}) == 24
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+@pytest.mark.parametrize("page", [1, 2, 4])
+def test_small_pages_scattered_prefill_decode_chunked(D, page):
+    """Pages of 1, 2 and 4 keys with scattered page indices (a token pool: the page table is a random permutation of a pool with
+    junk pages in between), two query heads per KV head: the paged prefill gives the bits of the ragged prefill (whose K / V
+    load is one box per half: the split placement delivers the same bytes), in both pool layouts; the decode step of a
+    request's last token and a chunked prefill of its last tokens give that prefill's rows; and a request alone, in another
+    pool and page order, gives the bits it has in the batch."""
+    q_lens = kv_lens = [700, 1300, 257, 129, 31]
+    pr = Problem(q_lens, kv_lens, 16, 8, D, page, seed=41)
+    full = bits(run_paged_prefill(pr))
+    assert torch.equal(full, bits(run_ragged_prefill(pr)))
+    assert torch.equal(full, bits(run_paged_prefill(pr, "HND")))
+    rows = [
+        slice(int(pr.qo_indptr[i]), int(pr.qo_indptr[i + 1]))
+        for i in range(len(q_lens))
+    ]
+    kv_rows = [
+        slice(int(pr.kv_indptr_rag[i]), int(pr.kv_indptr_rag[i + 1]))
+        for i in range(len(q_lens))
+    ]
+    # decode: every request's last token over all its keys (the Swaps body: two live rows per unit)
+    for layout in ("NHD", "HND"):
+        dec, last = run_decode(pr, layout)
+        assert torch.equal(bits(dec), full[last]), layout
+    # chunked prefill: the last tokens of every request over all its keys
+    tail = [200, 513, 129, 1, 31]
+    ch = Problem(tail, kv_lens, 16, 8, D, page, seed=42)
+    ch.q = torch.cat(
+        [pr.q[rows[i]][q_lens[i] - tail[i] :] for i in range(len(tail))]
+    ).contiguous()
+    ch.k_rag, ch.v_rag = pr.k_rag.clone(), pr.v_rag.clone()
+    ch = _repack(ch)
+    out_ch = bits(run_paged_prefill(ch))
+    off = 0
+    for i, n in enumerate(tail):
+        assert torch.equal(out_ch[off : off + n], full[rows[i]][q_lens[i] - n :]), i
+        off += n
+    # a request alone, in a fresh pool and page order, and the batch in another order
+    for i in (1, 3):
+        one = Problem([q_lens[i]], [kv_lens[i]], 16, 8, D, page, seed=43 + i)
+        one.q = pr.q[rows[i]].clone()
+        one.k_rag, one.v_rag = (
+            pr.k_rag[kv_rows[i]].clone(),
+            pr.v_rag[kv_rows[i]].clone(),
+        )
+        one = _repack(one)
+        assert torch.equal(bits(run_paged_prefill(one)), full[rows[i]]), i
+        dec1, _ = run_decode(one)
+        assert torch.equal(bits(dec1), full[rows[i]][-1:]), i
+    perm = [4, 2, 0, 3, 1]
+    pp = Problem(
+        [q_lens[i] for i in perm], [kv_lens[i] for i in perm], 16, 8, D, page, seed=47
+    )
+    pp.q = torch.cat([pr.q[rows[i]] for i in perm]).contiguous()
+    pp.k_rag = torch.cat([pr.k_rag[kv_rows[i]] for i in perm]).contiguous()
+    pp.v_rag = torch.cat([pr.v_rag[kv_rows[i]] for i in perm]).contiguous()
+    pp = _repack(pp)
+    permuted = bits(run_paged_prefill(pp))
+    off = 0
+    for i in perm:
+        assert torch.equal(permuted[off : off + q_lens[i]], full[rows[i]]), i
+        off += q_lens[i]
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+@pytest.mark.parametrize("page", [1, 2, 4])
+@pytest.mark.parametrize("run_len", [3, 40, 100000])
+def test_small_pages_runs_of_consecutive_pages(D, page, run_len):
+    """Small pages whose indices come in runs of consecutive pool pages (a pool filled in order: short runs, long runs, one run
+    per pool): groups of 8 keys on consecutive pages load as one box, the others page by page, and the bits are those of the
+    same keys in a scattered pool and of the ragged layout -- prefill in both pool layouts, decode, and the fixed launch under
+    ``use_cuda_graph=True``."""
+    q_lens = kv_lens = [700, 1300, 257, 129, 31]
+    pr = Problem(q_lens, kv_lens, 16, 8, D, page, seed=51, run_len=run_len)
+    ref = bits(run_ragged_prefill(pr))
+    assert torch.equal(bits(run_paged_prefill(pr)), ref)
+    assert torch.equal(bits(run_paged_prefill(pr, "HND")), ref)
+    scattered = _repack(pr)  # the same keys behind a random page table
+    assert torch.equal(bits(run_paged_prefill(scattered)), ref)
+    dec, last = run_decode(pr)
+    assert torch.equal(bits(dec), ref[last])
+    dec_s, _ = run_decode(scattered)
+    assert torch.equal(bits(dec_s), ref[last])
+    # the fixed-launch kernels on the same tables
+    ws = workspace(pr.device)
+    n = len(kv_lens)
+    w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        ws,
+        "NHD",
+        batch_invariant=True,
+        use_cuda_graph=True,
+        paged_kv_indptr_buffer=torch.zeros(n + 1, dtype=torch.int32, device=pr.device),
+        paged_kv_indices_buffer=torch.zeros(
+            pr.kv_indices.numel(), dtype=torch.int32, device=pr.device
+        ),
+        paged_kv_last_page_len_buffer=torch.zeros(
+            n, dtype=torch.int32, device=pr.device
+        ),
+    )
+    w.plan(
+        pr.kv_indptr,
+        pr.kv_indices,
+        pr.kv_last,
+        pr.Hq,
+        pr.Hkv,
+        pr.D,
+        pr.page,
+        q_data_type=torch.bfloat16,
+        kv_data_type=torch.bfloat16,
+    )
+    assert torch.equal(bits(w.run(pr.q[last].contiguous(), pr.cache("NHD"))), ref[last])
+
+
+def _small_page_kernels(names, fixed=False):
+    """The attention kernels among ``names`` that load a paged pool (the ragged pool and the fixup have no page boxes), of the
+    fixed launch or of the eager one."""
+    return [
+        n
+        for n in names
+        if not n.startswith("attn_fixup_")
+        and "_rg" not in n
+        and n.endswith("_cg") is fixed
+    ]
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+@pytest.mark.parametrize("page", [1, 2, 4])
+@pytest.mark.parametrize("run_len", [0, 40, 100000])
+def test_small_pages_noncausal_prefill_decode_invariance(D, page, run_len, monkeypatch):
+    """The non-causal class over pages of 1, 2 and 4 keys, two query heads per KV head, with scattered page indices and with
+    indices in runs of consecutive pool pages: the paged prefill gives the bits of the ragged prefill in both pool layouts
+    and the values of fp32 non-causal attention; the multi-token decode step (``is_causal=False``) of a request's last
+    tokens gives that prefill's rows; a request alone and the batch in another order, each in a fresh scattered pool, give
+    the bits they have in the batch. The paged kernels are the non-causal ones of the split placement, by name."""
+    names = _record_kernel_names(monkeypatch)
+    q_lens, kv_lens = [300, 1000, 64, 8, 40], [700, 1300, 257, 129, 17]
+    pr = Problem(q_lens, kv_lens, 16, 8, D, page, seed=61, run_len=run_len)
+    out = run_paged_prefill(pr, causal=False)
+    ref = reference_noncausal(pr)
+    assert (out.float() - ref).abs().max().item() < 2e-2 + 1e-2 * ref.abs().max().item()
+    full = bits(out)
+    assert torch.equal(full, bits(run_ragged_prefill(pr, causal=False)))
+    assert torch.equal(full, bits(run_paged_prefill(pr, "HND", causal=False)))
+    rows = [
+        slice(int(pr.qo_indptr[i]), int(pr.qo_indptr[i + 1]))
+        for i in range(len(q_lens))
+    ]
+    kv_rows = [
+        slice(int(pr.kv_indptr_rag[i]), int(pr.kv_indptr_rag[i + 1]))
+        for i in range(len(q_lens))
+    ]
+    # multi-token decode: the Swaps body (8 and 16 live rows per unit) and the row body (64 live rows per unit)
+    for q_len, layout in ((4, "NHD"), (8, "HND"), (32, "NHD")):
+        sel = [i for i, n in enumerate(q_lens) if n >= q_len]
+        sub = Problem(
+            [q_lens[i] for i in sel], [kv_lens[i] for i in sel], 16, 8, D, page, seed=62
+        )
+        sub.q = torch.cat([pr.q[rows[i]] for i in sel]).contiguous()
+        sub.k_rag = torch.cat([pr.k_rag[kv_rows[i]] for i in sel]).contiguous()
+        sub.v_rag = torch.cat([pr.v_rag[kv_rows[i]] for i in sel]).contiguous()
+        sub = _repack(sub, run_len)
+        dec, _ = run_decode_noncausal(sub, q_len, layout)
+        want = torch.cat([full[rows[i]][q_lens[i] - q_len :] for i in sel])
+        assert torch.equal(bits(dec), want), (q_len, layout)
+    # a request alone, in a fresh pool and page order, and the batch in another order
+    for i in (1, 4):
+        one = Problem([q_lens[i]], [kv_lens[i]], 16, 8, D, page, seed=63 + i)
+        one.q = pr.q[rows[i]].clone()
+        one.k_rag, one.v_rag = (
+            pr.k_rag[kv_rows[i]].clone(),
+            pr.v_rag[kv_rows[i]].clone(),
+        )
+        one = _repack(one)
+        assert torch.equal(bits(run_paged_prefill(one, causal=False)), full[rows[i]]), i
+        dec1, _ = run_decode_noncausal(one, 8)
+        assert torch.equal(bits(dec1), full[rows[i]][-8:]), i
+    perm = [4, 2, 0, 3, 1]
+    pp = Problem(
+        [q_lens[i] for i in perm], [kv_lens[i] for i in perm], 16, 8, D, page, seed=67
+    )
+    pp.q = torch.cat([pr.q[rows[i]] for i in perm]).contiguous()
+    pp.k_rag = torch.cat([pr.k_rag[kv_rows[i]] for i in perm]).contiguous()
+    pp.v_rag = torch.cat([pr.v_rag[kv_rows[i]] for i in perm]).contiguous()
+    pp = _repack(pp)
+    permuted = bits(run_paged_prefill(pp, causal=False))
+    off = 0
+    for i in perm:
+        assert torch.equal(permuted[off : off + q_lens[i]], full[rows[i]]), i
+        off += q_lens[i]
+    paged = _small_page_kernels(names)
+    # the row body's split placement, or the gather body where the units are the Swaps path's
+    placement = "_spr_" if page <= 2 else "_sp_"
+    assert all(f"_p{page}_" in n and (placement in n or "_ga_" in n) for n in paged), (
+        names
+    )
+    assert {n.split("_")[1] for n in paged} == {"swaps", f"d{D}"}, names
+    assert all("_nc" in n for n in names), names
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+@pytest.mark.parametrize("page", [1, 2, 4])
+@pytest.mark.parametrize("run_len", [0, 40])
+def test_small_pages_noncausal_cuda_graph_replan_equals_eager(
+    D, page, run_len, monkeypatch
+):
+    """The non-causal class under ``use_cuda_graph=True`` over pages of 1, 2 and 4 keys (scattered indices, and runs of
+    consecutive pool pages), two query heads per KV head: a multi-token decode wrapper (the Swaps body) and a paged prefill
+    wrapper (the row body), each captured once, give the bits of an eager non-causal wrapper after every replan -- through
+    ``plan``, ``fast_decode_plan`` and the ``begin_forward`` partial, with requests without keys and slots without rows.
+    The fixed launches run the non-causal kernels of the split placement, by name."""
+    names = _record_kernel_names(monkeypatch)
+    pr = Problem([1] * 4, [3000] * 4, 16, 8, D, page, seed=81, run_len=run_len)
+    gd = _GraphDecode(pr, 4)
+    gd.is_causal = False
+    for kv_lens, how in (
+        ([300, 40, 129, 2100], "plan"),
+        ([3000, 1500, 700, 5], "fast"),
+        ([513, 0, 64, 2049], "partial"),
+        ([2, 1, 3000, 0], "fast"),
+        ([1024, 512, 2600, 77], "plan"),
+    ):
+        gd.check(kv_lens, how)
+        assert gd.w._batch_invariant._planned.causal is False, (kv_lens, how)
+    assert gd.w._batch_invariant._fixed.n_pad
+    gp = _GraphPrefill(pr, 700)
+    gp.causal = False
+    for q_lens, kv_lens in (
+        ([300, 200, 150, 50], [300, 1200, 150, 2600]),
+        ([5, 0, 130, 0], [3000, 0, 7, 0]),
+        ([129, 1, 0, 33], [1, 3000, 77, 545]),
+        ([0, 700, 0, 0], [0, 2049, 0, 0]),
+        ([257, 64, 250, 129], [1025, 512, 3000, 513]),
+    ):
+        gp.check(q_lens, kv_lens)
+        assert gp.w._batch_invariant._planned.causal is False, (q_lens, kv_lens)
+    assert gp.w._batch_invariant._fixed.n_pad == 0
+    placement = "_spr_" if page <= 2 else "_sp_"
+    launched = _small_page_kernels(names, fixed=True)
+    assert {n.split("_")[1] for n in launched} == {"swaps", f"d{D}"}, names
+    assert all(
+        (placement in n or "_ga_" in n) and n.endswith("_nc_cg") for n in launched
+    ), names
+    assert all("_nc" in n for n in names), names
 
 
 @needs_device
