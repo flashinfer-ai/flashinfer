@@ -2647,10 +2647,10 @@ def _blackwell_paged_auto_cudnn(
 ):
     """Causal paged prefill on B200 / B300: cuDNN once the attended work amortizes its launch.
 
-    Short-query batches (every request <= 128 tokens) stay on FA2 for NHD caches,
-    for group sizes that are not a power of two, and for D64 / D256 over caches
-    longer than 32K: cuDNN's short-row plans do not pack or split those and lose
-    to FA2 there.
+    Short-query batches (every request <= 128 tokens) reach cuDNN only with an
+    HND cache, a power-of-two group, at most 64 requests and a 2K-32K cache
+    (D128: 2K or more). Elsewhere cuDNN's short-row plans do not pack or split
+    and lose to FA2.
     """
     if not (
         layout in ("HND", "NHD")
@@ -2696,6 +2696,8 @@ def _blackwell_paged_auto_cudnn(
     if short and not (
         layout == "HND"
         and group & (group - 1) == 0
+        and batch <= 64
+        and longest >= 2048
         and (head_dim_qk == 128 or longest <= 32768)
     ):
         return False

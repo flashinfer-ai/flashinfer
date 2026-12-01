@@ -10,9 +10,13 @@ import flashinfer
 # name, dim, paired Q/KV lengths, Hq/Hkv, layout, page, metadata location, causal admission.
 # Both sides of each guard of the Blackwell paged-auto rule: the 4 Mi causal-work
 # floor; short-query batches (every request <= 128 tokens) on NHD, with a group
-# that is not a power of two, or at D64 / D256 over caches longer than 32K; and
-# device-only lengths (declared bound).
+# that is not a power of two, with more than 64 requests, over caches shorter
+# than 2K, or at D64 / D256 over caches longer than 32K; and device-only lengths
+# (declared bound).
 _CASES = [
+    ("d128_short_batch64", 128, [32] * 64, [4128] * 64, 32, 8, "HND", 16, "cpu", True),
+    ("d128_short_batch65", 128, [32] * 65, [4128] * 65, 32, 8, "HND", 16, "cpu", False),
+    ("d128_short_fresh", 128, [128] * 32, [128] * 32, 32, 8, "HND", 16, "cpu", False),
     ("d128_work_floor", 128, [256], [2176], 8, 1, "HND", 16, "cpu", True),
     ("d128_work_below", 128, [256], [2172], 8, 1, "HND", 16, "cpu", False),
     ("d128_short_hnd", 128, [64] * 4, [8192] * 4, 32, 8, "HND", 16, "cpu", True),

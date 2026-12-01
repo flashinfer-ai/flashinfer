@@ -94,6 +94,15 @@ def test_short_queries_need_hnd_and_power_of_two_groups(monkeypatch, change):
     assert route(monkeypatch, [64, 64, 129], [32768] * 3, **change)
 
 
+def test_short_queries_need_a_cache_and_a_bounded_batch(monkeypatch):
+    assert route(monkeypatch, [128] * 64, [4224] * 64)
+    assert not route(monkeypatch, [128] * 65, [4224] * 65)
+    assert not route(monkeypatch, [128] * 32, [2047] * 32)
+    assert route(monkeypatch, [128] * 32, [2048] * 32)
+    # Longer requests are not bounded by either.
+    assert route(monkeypatch, [129] * 128, [129] * 128)
+
+
 @pytest.mark.parametrize("dim", [64, 256])
 def test_short_queries_over_long_caches_need_d128(monkeypatch, dim):
     dims = dict(head_dim_qk=dim, head_dim_vo=dim)
