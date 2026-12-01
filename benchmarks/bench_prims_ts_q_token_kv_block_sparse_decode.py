@@ -86,7 +86,7 @@ def make_problem(
     q = (torch.randn(batch, heads_q, head_dim, device=device, generator=g) * 0.5).to(
         torch.bfloat16
     )
-    pages_per_request = context // page
+    pages_per_request = -(-context // page)  # the final page may be partial
     page_of = torch.randperm(
         batch * pages_per_request, device=device, generator=g
     ).view(batch, pages_per_request)
@@ -105,18 +105,33 @@ def make_problem(
 
 
 def paged(logical, page_of, page, dtype):
+    """Scatter ``[batch, context, heads, dim]`` K or V into the paged HND cache."""
     batch, context, heads_kv, head_dim = logical.shape
-    pages_per_request = context // page
-    total = batch * pages_per_request
+    pages_per_request = page_of.shape[1]
+    full_pages = context // page
     cache = torch.empty(
-        (total, heads_kv, page, head_dim), dtype=dtype, device=logical.device
+        (batch * pages_per_request, heads_kv, page, head_dim),
+        dtype=dtype,
+        device=logical.device,
     )
-    cache[page_of.reshape(-1)] = (
-        logical.view(batch, pages_per_request, page, heads_kv, head_dim)
+    cache[page_of[:, :full_pages].reshape(-1)] = (
+        logical[:, : full_pages * page]
+        .reshape(batch, full_pages, page, heads_kv, head_dim)
         .permute(0, 1, 3, 2, 4)
-        .reshape(total, heads_kv, page, head_dim)
+        .reshape(batch * full_pages, heads_kv, page, head_dim)
         .to(dtype)
     )
+    tail = context - full_pages * page
+    if tail:
+        # A partial final page: its storage past the context is zero. It is
+        # assembled in BF16, which holds every E4M3 value exactly.
+        last = torch.zeros(
+            (batch, page, heads_kv, head_dim),
+            dtype=torch.bfloat16,
+            device=logical.device,
+        )
+        last[:, :tail] = logical[:, full_pages * page :].to(torch.bfloat16)
+        cache[page_of[:, full_pages]] = last.permute(0, 2, 1, 3).to(dtype)
     return cache
 
 
