@@ -19,7 +19,7 @@ import torch
 
 import flashinfer
 from flashinfer import batch_invariant as bi
-from flashinfer.attention.batch_invariant import neutral, spec
+from flashinfer.attention.batch_invariant import engine, neutral, spec
 from tests.attention.test_batch_invariant_attention import (
     _prefix_tables,
     _record_kernel_names,
@@ -516,6 +516,60 @@ def test_lowbit_graph_owned_scales_are_frozen_at_the_first_run(kind):
         with pytest.raises(bi.BatchInvariantUnsupportedError, match="capture"):
             cold.w.run(cold.q, cache(case), **dict(cold.run_kw(), v_scale=fresh))
         cold.w.run(cold.q, cache(case), **cold.run_kw())
+
+
+@needs_device
+@pytest.mark.parametrize("kind", PER_TENSOR)
+def test_lowbit_graph_failed_first_launch_does_not_freeze_the_scales(kind, monkeypatch):
+    """The per-tensor scales are frozen by the first launch that is issued: a first ``run()`` whose launch raises leaves the
+    wrapper free to run, and to be captured, with other scales, which are then the wrapper's."""
+    case = make_case(kind, 128, seed=37)
+    host = dict(scale_kw(case))
+    gd = GraphDecode(case)
+    gd.plan([300, 40, 129])
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("launch failed")
+
+    with monkeypatch.context() as m:
+        m.setattr(engine, "_run_attention_validated", fail)
+        with pytest.raises(RuntimeError, match="launch failed"):
+            gd.w.run(gd.q, cache(case), **gd.run_kw())
+    assert gd.w._batch_invariant._frozen_scales is None
+    gd.scales = dict(host, k_scale=host["k_scale"] * 2.0, v_scale=host["v_scale"] * 0.5)
+    gd.check([300, 40, 129])
+    assert gd.w._batch_invariant._frozen_scales is not None
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="first run"):
+        gd.w.run(gd.q, cache(case), **dict(gd.run_kw(), k_scale=host["k_scale"]))
+    gd.check([3000, 1500, 700], "fast")
+
+
+@needs_device
+def test_block_scale_placeholder_of_a_capture_is_not_kept(monkeypatch):
+    """The placeholder the kernels without block scales receive in the block-scale slots is one tensor per device, kept for
+    the process -- unless the first launch on the device happens inside a CUDA-graph capture: that tensor comes from the
+    graph's private pool and is not cached."""
+    dev = torch.device("cuda")
+    monkeypatch.setattr(engine, "_DUMMY", {})
+    scratch = torch.zeros(4, device=dev)
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, stream=s):
+            a = engine._dummy(dev)
+            b = engine._dummy(dev)
+            scratch.add_(1.0)
+        assert a is not b and not engine._DUMMY
+        assert a.dtype == torch.uint8 and a.numel() == 1 and a.device.type == "cuda"
+    kept = engine._dummy(dev)
+    assert engine._dummy(dev) is kept and engine._DUMMY[dev] is kept
+    with torch.cuda.stream(s):
+        g2 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g2, stream=s):
+            assert engine._dummy(dev) is kept
+            scratch.add_(1.0)
+    torch.cuda.synchronize()
 
 
 @needs_device

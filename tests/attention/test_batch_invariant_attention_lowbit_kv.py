@@ -1416,6 +1416,303 @@ def test_nvfp4_refusals():
         )
 
 
+@needs_device
+def test_nvfp4_functional_api_checks_storage_dtypes_before_the_byte_views():
+    """``engine.run_attention`` on an NVFP4 plan refuses a V cache or a block-scale tensor of another dtype whose bytes have
+    the packed cache's width (the wrappers refuse them by the planned dtype): the kernels would read those bytes as nibbles
+    and e4m3 scales."""
+    D = 64
+    fp = fp4_problem([64], [700], 32, 8, D, 16, 21)
+    pr = fp.pr
+    planned = engine.plan_attention(
+        pr.qo_indptr,
+        pr.kv_indptr,
+        pr.kv_last,
+        32,
+        8,
+        D,
+        16,
+        -1,
+        None,
+        None,
+        pr.device,
+        kv_fmt="nvfp4",
+    )
+
+    def run(k, v, sf):
+        return engine.run_attention(
+            planned,
+            pr.q,
+            k,
+            v,
+            pr.kv_indptr,
+            pr.kv_indices,
+            1.0 / math.sqrt(D),
+            kv_cache_sf=sf,
+        )
+
+    k_sf, v_sf = fp.k_sf.view(torch.uint8), fp.v_sf.view(torch.uint8)
+    ref = bits(run(fp.k_nhd, fp.v_nhd, (k_sf, v_sf))).clone()
+    v_bf16 = fp.v_nhd.view(
+        torch.bfloat16
+    )  # D / 4 bf16 elements: the packed row's D / 2 bytes
+    assert v_bf16.shape[-1] * 2 == D // 2
+    with pytest.raises(ValueError, match="different formats"):
+        run(fp.k_nhd, v_bf16, (k_sf, v_sf))
+    for other in (torch.bfloat16, torch.int8, E5):
+        bad = k_sf.view(other)  # D / 16 bytes per row in another dtype
+        assert bad.shape[-1] * bad.element_size() == D // 16
+        with pytest.raises(ValueError, match="k_sf of dtype"):
+            run(fp.k_nhd, fp.v_nhd, (bad, v_sf))
+        with pytest.raises(ValueError, match="v_sf of dtype"):
+            run(fp.k_nhd, fp.v_nhd, (k_sf, v_sf.view(other)))
+    with pytest.raises(ValueError, match="kv_cache_sf"):
+        run(fp.k_nhd, fp.v_nhd, k_sf)
+    with pytest.raises(ValueError, match="k_sf on"):
+        run(fp.k_nhd, fp.v_nhd, (k_sf.cpu(), v_sf))
+    # e4m3 storage is the same bytes
+    assert torch.equal(
+        bits(run(fp.k_nhd, fp.v_nhd, (k_sf.view(E4), v_sf.view(E4)))), ref
+    )
+
+
+@needs_device
+def test_nvfp4_block_scales_disjoint_from_the_output_and_the_workspace():
+    """A launch stores output rows and split-KV partials while other CTAs still read block scales: an output or a float
+    workspace buffer that shares bytes with ``kv_cache_sf`` raises, in the wrappers and in the functional API; a disjoint
+    slice of the same allocation is fine."""
+    D = 64
+    fp = fp4_problem([64], [700], 32, 8, D, 16, 22)
+    pr = fp.pr
+    k, v = fp.cache("NHD")
+    k_sf, v_sf = fp.k_sf.view(torch.uint8), fp.v_sf.view(torch.uint8)
+    ws = workspace(pr.device)
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(ws, "NHD", batch_invariant=True)
+    w.plan(
+        pr.qo_indptr,
+        pr.kv_indptr,
+        pr.kv_indices,
+        pr.kv_last,
+        32,
+        8,
+        D,
+        16,
+        causal=True,
+        q_data_type=torch.bfloat16,
+        kv_data_type=torch.uint8,
+    )
+
+    def run(sf, **kw):
+        return w.run(
+            pr.q, (k, v), kv_cache_sf=sf, k_scale=fp.k_scale, v_scale=fp.v_scale, **kw
+        )
+
+    ref = bits(run((k_sf, v_sf))).clone()
+    out_bytes = pr.q.numel() * 2
+    assert k_sf.numel() + 64 < out_bytes
+    arena = torch.zeros(
+        out_bytes + k_sf.numel() + 64, dtype=torch.uint8, device=pr.device
+    )
+    out = arena[:out_bytes].view(torch.bfloat16).view(pr.q.shape)
+    inside = arena[16 : 16 + k_sf.numel()].view(k_sf.shape)
+    after = arena[out_bytes + 16 : out_bytes + 16 + k_sf.numel()].view(k_sf.shape)
+    for alias, good in ((inside, k_sf), (inside, v_sf)):
+        alias.copy_(good)
+        sf = (alias, v_sf) if good is k_sf else (k_sf, alias)
+        with pytest.raises(bi.BatchInvariantUnsupportedError, match="block scales"):
+            run(sf, out=out)
+    after.copy_(k_sf)
+    assert torch.equal(bits(run((after, v_sf), out=out)), ref)
+    # scales inside the float workspace buffer
+    in_ws = ws[4096 : 4096 + k_sf.numel()].view(k_sf.shape)
+    in_ws.copy_(k_sf)
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="workspace"):
+        run((in_ws, v_sf))
+    in_ws.copy_(v_sf)
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="workspace"):
+        run((k_sf, in_ws))
+    assert torch.equal(bits(run((k_sf, v_sf))), ref)
+    # the functional API
+    ws2 = workspace(pr.device)
+    planned = engine.plan_attention(
+        pr.qo_indptr,
+        pr.kv_indptr,
+        pr.kv_last,
+        32,
+        8,
+        D,
+        16,
+        -1,
+        None,
+        ws2,
+        pr.device,
+        kv_fmt="nvfp4",
+    )
+
+    def run_engine(sf, **kw):
+        return engine.run_attention(
+            planned,
+            pr.q,
+            k,
+            v,
+            pr.kv_indptr,
+            pr.kv_indices,
+            1.0 / math.sqrt(D),
+            kv_cache_sf=sf,
+            k_scale=fp.k_scale,
+            v_scale=fp.v_scale,
+            **kw,
+        )
+
+    inside.copy_(v_sf)
+    with pytest.raises(ValueError, match="block scales"):
+        run_engine((k_sf, inside), out=out)
+    in_ws2 = ws2[4096 : 4096 + k_sf.numel()].view(k_sf.shape)
+    in_ws2.copy_(k_sf)
+    with pytest.raises(ValueError, match="workspace"):
+        run_engine((in_ws2, v_sf))
+    assert torch.equal(bits(run_engine((after, v_sf), out=out)), ref)
+
+
+@needs_device
+@pytest.mark.parametrize("D,page", [(64, 16), (128, 16), (128, 1), (256, 16)])
+def test_nvfp4_side_words_follow_their_stage(D, page):
+    """The block scale a conversion thread applies belongs to the stage it converts, whether the load warp staged the
+    stage's scales (D <= 128) or recorded the page of every TMA box (D = 256): over rows long enough to reuse every staging
+    stage many times, with scales that change from block to block and a shuffled page table, repeated launches give the
+    bits of the bf16 class over the exact products -- a side word left from an earlier use of a stage would be another
+    scale or another page -- and so do the launches after other scales are written into the same tensors."""
+    codes = list(range(0x20, 0x60))  # 64 positive normal e4m3 scales
+    fp = signed_fp4_problem(
+        [200, 1, 64], [4000, 2600, 1300], 8, 2, D, page, 300 + D + page, codes, 1.0 / 16
+    )
+    pr = fp.pr
+    g = torch.Generator().manual_seed(7)
+    lut = torch.tensor(codes, dtype=torch.uint8)
+    for _ in range(2):
+        k_dq, v_dq = nvfp4_dequant(fp.k_nhd, fp.k_sf), nvfp4_dequant(fp.v_nhd, fp.v_sf)
+        want = bits(
+            bf16_paged_prefill(
+                widened_problem(pr, k_dq, v_dq),
+                sm_scale=(1.0 / math.sqrt(D)) * fp.k_scale,
+            )
+        ).clone()
+        for _ in range(3):
+            assert torch.equal(bits(fp4_run_paged_prefill(fp)), want)
+        dec, last = fp4_run_decode(fp)
+        assert torch.equal(bits(dec), want[last])
+        assert torch.equal(bits(fp4_run_ragged_prefill(fp)), want)
+        for sf in (fp.k_sf, fp.v_sf):
+            idx = torch.randint(0, len(codes), tuple(sf.shape), generator=g)
+            sf.copy_(lut[idx].to(sf.device))
+        fp.k_sf_rag, fp.v_sf_rag = fp._gather(fp.k_sf), fp._gather(fp.v_sf)
+
+
+def test_workspace_query_takes_the_cache_format():
+    """The workspace query plans with the default configuration of the cache format: a decode batch the bf16 class runs on
+    the Swaps body (no split-KV partials) needs partial rows under a low-bit class, whose small units take the row body."""
+    pytest.importorskip("cutlass")
+    B, L, page = 8, 1100, 16
+    pages = (L + page - 1) // page
+    qo = torch.arange(0, B + 1, dtype=torch.int32)
+    kv = torch.arange(0, B + 1, dtype=torch.int32) * pages
+    last = torch.full((B,), L - (pages - 1) * page, dtype=torch.int32)
+    cpu = torch.device("cpu")
+    for D in spec.HEAD_DIMS:
+
+        def query(config=None, **kw):
+            return engine.workspace_bytes(
+                qo, kv, last, 32, 8, D, page, -1, config, cpu, null_requests=True, **kw
+            )
+
+        assert query() == query(kv_fmt="bf16") == 0
+        low = query(kv_fmt="e4m3")
+        assert low == query(engine.default_config(D, "e4m3")) > 0
+        for fmt in spec.KV_FMTS:
+            if fmt != "bf16":
+                assert query(kv_fmt=fmt) == low
+
+
+@needs_device
+def test_workspace_size_of_a_lowbit_decode_batch():
+    """``workspace_size(kv_data_type=...)`` covers the partial rows the plan of that cache format uses."""
+    from flashinfer.attention.batch_invariant.plan import ws_row
+
+    lp = problem([1] * 8, [1100] * 8, 32, 8, 128, 16, 13, E4)
+    pr = lp.pr
+    w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        workspace(pr.device), "NHD", batch_invariant=True
+    )
+    args = (pr.kv_indptr, pr.kv_indices, pr.kv_last, pr.Hq, pr.Hkv, pr.D, pr.page)
+    bf16_bytes, _ = w.workspace_size(*args)
+    low_bytes, _ = w.workspace_size(*args, kv_data_type=E4)
+    assert low_bytes > bf16_bytes
+    w.plan(*args, **plan_kw(lp))
+    rows = w._batch_invariant._planned.plan.ws_rows
+    assert low_bytes >= rows * ws_row(pr.D) * 4 > 0
+
+
+@needs_device
+def test_plan_takes_an_sm_scale_whose_constant_needs_the_key_scale():
+    """A per-tensor class forms ``c = fp32(sm_scale k_scale log2 e)`` at ``run()``: ``plan()`` takes an ``sm_scale`` whose own
+    constant is subnormal, the run with the key scale that makes ``c`` normal is the run of any other pair with that ``c``,
+    and a key scale that leaves ``c`` subnormal raises at ``run()``. The bf16 and the token-head-scale classes, which have no
+    per-tensor key scale, check the constant at ``plan()``."""
+    lp = problem([64, 1], [700, 300], 32, 8, 128, 16, 12, E4)
+    pr = lp.pr
+    base = 1.0 / math.sqrt(pr.D)
+    tiny = base * 2.0**-127
+    with pytest.raises(ValueError):
+        engine.check_sm_scale(tiny)
+    assert engine.check_sm_scale(tiny, 2.0**127) == spec.scale_log2(base)
+
+    def planned(sm_scale, **kw):
+        w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            workspace(pr.device), "NHD", batch_invariant=True
+        )
+        w.plan(
+            pr.qo_indptr,
+            pr.kv_indptr,
+            pr.kv_indices,
+            pr.kv_last,
+            pr.Hq,
+            pr.Hkv,
+            pr.D,
+            pr.page,
+            causal=True,
+            sm_scale=sm_scale,
+            **(kw or plan_kw(lp)),
+        )
+        return w
+
+    cache = lp.cache("NHD")
+    ref = bits(planned(base).run(pr.q, cache, k_scale=1.0, v_scale=lp.v_scale)).clone()
+    w = planned(tiny)
+    assert torch.equal(
+        bits(w.run(pr.q, cache, k_scale=2.0**127, v_scale=lp.v_scale)), ref
+    )
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="k_scale"):
+        w.run(pr.q, cache, k_scale=1.0, v_scale=lp.v_scale)
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="sm_scale"):
+        w.forward(
+            pr.q,
+            cache,
+            causal=True,
+            sm_scale=base,
+            k_scale=2.0**127,
+            v_scale=lp.v_scale,
+        )
+    for kw in (
+        dict(q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16),
+        dict(plan_kw(lp), use_token_head_sf=True),
+    ):
+        with pytest.raises(bi.BatchInvariantUnsupportedError, match="sm_scale"):
+            planned(tiny, **kw)
+    for bad in (0.0, -base, float("inf"), float("nan")):
+        with pytest.raises(bi.BatchInvariantUnsupportedError, match="sm_scale"):
+            planned(bad)
+
+
 # ------------------------------------------------------------------------------------------------------ scale edge cases
 def test_scale_constants_outside_binary32_are_refused():
     """``engine.check_sm_scale`` / ``engine.check_v_scale`` are the one place the scales of the chain are checked: the constant
@@ -1431,6 +1728,18 @@ def test_scale_constants_outside_binary32_are_refused():
     assert spec.scale_log2(1e-10, 1e39) < spec.FLT_MAX
     with pytest.raises(ValueError, match="k_scale"):
         engine.check_sm_scale(1e-10, 1e39)
+    # and so is one that rounds to zero in binary32; a binary32 subnormal is a binary32 number
+    assert spec.FLT_MIN <= spec.scale_log2(2.0**100, 2.0**-160) <= spec.FLT_MAX
+    with pytest.raises(ValueError, match="k_scale"):
+        engine.check_sm_scale(2.0**100, 2.0**-160)
+    assert engine.check_sm_scale(2.0**20, 2.0**-140) == spec.scale_log2(
+        2.0**20, 2.0**-140
+    )
+    # sm_scale alone, as a per-tensor class checks it at plan time
+    assert engine.check_sm_scale_operand(2.0**-127) == 2.0**-127
+    for s in (0.0, -sm, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="sm_scale"):
+            engine.check_sm_scale_operand(s)
     for s, ks in (
         (sm, 1e-60),  # c rounds to zero
         (sm, 1e-44),  # c subnormal
