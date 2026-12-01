@@ -33,7 +33,8 @@ WEIGHT_BYTES = (4 if SLOW else 1.5) * 2**30
 ORACLE_MACS = 1.5e11 if SLOW else 2.5e10  # T*H*K*D*I
 
 pytestmark = pytest.mark.skipif(
-    ARCH is None, reason="needs an SM90 or SM120 / SM121 GPU with nvidia-cutlass-dsl"
+    ARCH is None,
+    reason="needs an SM90, SM100 or SM120 / SM121 GPU with nvidia-cutlass-dsl",
 )
 
 

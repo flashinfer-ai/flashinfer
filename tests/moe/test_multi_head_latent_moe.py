@@ -1,6 +1,6 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""Correctness of the public multi-head latent MoE op on the CuTe DSL backend of this GPU (SM90, SM120 / SM121).
+"""Correctness of the public multi-head latent MoE op on the CuTe DSL backend of this GPU (SM90, SM100, SM120 / SM121).
 
 Everything is checked against the independent PyTorch reference (``multi_head_latent_moe_reference``, run on the GPU), never
 against another kernel. Acceptance criteria of every op-level case (:func:`_check`):
@@ -48,7 +48,8 @@ def _arch_backend():
 
 ARCH = _arch_backend()
 pytestmark = pytest.mark.skipif(
-    ARCH is None, reason="needs an SM90 or SM120 / SM121 GPU with nvidia-cutlass-dsl"
+    ARCH is None,
+    reason="needs an SM90, SM100 or SM120 / SM121 GPU with nvidia-cutlass-dsl",
 )
 
 SCALE = 4.9
@@ -639,7 +640,7 @@ def test_backend_selection():
     with pytest.raises(ValueError):
         api.prepare_weights(w_gate, w_up, w_down, gate, backend="cuda")
     for other in ("sm90", "sm100", "sm120"):
-        if other != ARCH:  # another arch's backend is never usable here
+        if other != ARCH:  # another arch's backend is never usable on this GPU
             with pytest.raises(ValueError):
                 api.prepare_weights(w_gate, w_up, w_down, gate, backend=other)
 

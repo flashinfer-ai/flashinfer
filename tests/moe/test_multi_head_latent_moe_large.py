@@ -88,13 +88,22 @@ def test_route_x_beyond_2g_elements(heads, tokens):
     ],
     ids=["H3T680000", "H12T700000"],
 )
-def test_op_beyond_2g_elements(heads, tokens):
-    """The SM120 op at long-video token counts: finite, bitwise deterministic, sampled rows match the reference with the op's
-    own routing (error vs the fp64 oracle within 1.5x that of the ``accurate`` reference numerics) and the fp64 router."""
-    _need_gpu(lambda m: m in api._ARCH_BACKENDS, "needs an SM120 / SM121 GPU")
-    sm120 = api._load("sm120")
+@pytest.mark.parametrize("fused", [True, False], ids=["fused", "two_gemm"])
+def test_op_beyond_2g_elements(heads, tokens, fused, monkeypatch):
+    """The op at long-video token counts: finite, bitwise deterministic, sampled rows match the reference with
+    the op's own routing (error vs the fp64 oracle within 1.5x that of the ``accurate`` reference numerics) and the fp64
+    router. ``fused`` picks the SM100 expert path (fused flash-MLP or up + down GEMMs)."""
+    _need_gpu(
+        lambda m: m in api._ARCH_BACKENDS, "needs an SM90, SM100 or SM120 / SM121 GPU"
+    )
+    backend = api._device_backend(torch.device("cuda"))
+    if backend != "sm100" and not fused:
+        pytest.skip("only the SM100 backend has a two-GEMM expert path")
+    mod = api._load(backend)
+    if backend == "sm100":
+        monkeypatch.setattr(mod, "USE_FUSED", fused)
     rows, slots = tokens * heads, tokens * heads * TOP_K
-    m_max = _plan_cute.max_sorted_rows(slots, heads * EXPERTS, sm120.BLOCK_M)
+    m_max = _plan_cute.max_sorted_rows(slots, heads * EXPERTS, mod.BLOCK_M)
     assert m_max * DIM > 2**31
     # x fp32 staging (make_problem_on), x + 2 outputs, y, the plan and routing buffers
     _need_memory(rows * DIM * 10 + m_max * DIM * 2 + slots * 24 + (2 << 30))

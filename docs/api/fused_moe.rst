@@ -264,8 +264,8 @@ steady-state allocation.
     allocate_alphamoe_route_plan
     alphamoe_fused_router
 
-Multi-Head Latent MoE (SM90, SM120)
------------------------------------
+Multi-Head Latent MoE (SM90, SM100, SM120)
+------------------------------------------
 
 Routed experts of a multi-head latent MoE layer (MAGI-2): every token's latent
 is split into ``H`` heads of dimension ``D`` and every head has its own fp32
@@ -274,9 +274,11 @@ times ``route_scale``) and its own pool of clamped-SwiGLU experts. One head is a
 plain latent MoE. :func:`prepare_multi_head_latent_moe_weights` converts the
 checkpoint layout once at load time; :func:`multi_head_latent_moe` runs route,
 plan, the fused expert MLP and a fixed-order fp32 combine. The output is
-bitwise deterministic and batch invariant. Supported: SM120 / SM121 with
-``D = 256``; SM90 with ``D`` a multiple of 64 up to 512 and ``I`` a multiple of
-128 (fused expert MLP for ``D`` in {128, 256}); ``E <= 256``.
+bitwise deterministic and batch invariant. Supported: SM90 with ``D`` a
+multiple of 64 up to 512 and ``I`` a multiple of 128 (fused expert MLP for
+``D`` in {128, 256}); SM100 (B200 / B300) with ``D % 128 == 0``,
+``I % 128 == 0`` (fused expert MLP at ``D = 256``, two grouped GEMMs
+otherwise); SM120 / SM121 with ``D = 256``; ``E <= 256``.
 
 .. autosummary::
     :toctree: ../generated

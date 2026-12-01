@@ -12,10 +12,12 @@ import torch
 from ...api_logging import flashinfer_api
 from . import _combine_cute, _route_cute
 
-BACKENDS = ("auto", "sm90", "sm120")
-# compute capability major -> CuTe DSL backend; the SM100 backend lands in a follow-up PR
-_ARCH_BACKENDS = {9: "sm90", 12: "sm120"}
-_PENDING_ARCHS = {10: "SM100"}
+BACKENDS = ("auto", "sm90", "sm100", "sm120")
+_ARCH_BACKENDS = {
+    9: "sm90",
+    10: "sm100",
+    12: "sm120",
+}  # compute capability major -> CuTe DSL backend
 
 
 @dataclass(frozen=True)
@@ -29,7 +31,7 @@ class MultiHeadLatentMoEWeights:
 
 
 def _load(backend: str):
-    """The CuTe DSL backend modules (``_sm90``, ``_sm120``) are imported only when used."""
+    """The CuTe DSL backend modules (``_sm90``, ``_sm100``, ``_sm120``) are imported only when used."""
     return importlib.import_module(f"._{backend}", __package__)
 
 
@@ -50,13 +52,9 @@ def _device_backend(device) -> str:
     major, minor = torch.cuda.get_device_capability(device)
     arch = _ARCH_BACKENDS.get(major)
     if arch is None:
-        hint = (
-            " (the SM100 backend lands in a follow-up PR)"
-            if major in _PENDING_ARCHS
-            else ""
-        )
         raise NotImplementedError(
-            f"multi_head_latent_moe supports SM90 and SM120 / SM121 GPUs only, got compute capability {major}.{minor}{hint}"
+            f"multi_head_latent_moe supports SM90, SM100 (B200 / B300) and SM120 / SM121 GPUs, got compute capability "
+            f"{major}.{minor}"
         )
     return arch
 
@@ -86,9 +84,9 @@ def prepare_weights(
     """Checkpoint layout -> kernel layout, once at load time.
 
     ``w_gate`` / ``w_up`` [H*E, D, I] and ``w_down`` [H*E, I, D] bf16 (``y = x @ W``), ``router_weight`` fp32 [H, E, D].
-    ``backend``: ``"auto"`` (the CuTe DSL backend of this GPU) or its name (``"sm90"``, ``"sm120"``). An unsupported GPU
-    raises ``NotImplementedError``; an unsupported shape (SM120: D = 256; SM90: see ``_sm90.supports_sm90``) raises
-    ``ValueError``.
+    ``backend``: ``"auto"`` (the CuTe DSL backend of this GPU) or its name (``"sm90"``, ``"sm100"``, ``"sm120"``); another
+    architecture's backend or an unsupported shape (SM120: D = 256; SM100: D % 128 == 0, I % 128 == 0; SM90: see
+    ``_sm90.supports_sm90``) raises ``ValueError``, an unsupported GPU ``NotImplementedError``.
     """
     _, experts, dim = router_weight.shape
     inter = w_gate.shape[-1]
@@ -171,8 +169,9 @@ def multi_head_latent_moe(
         raise ValueError(
             f"weights were prepared for backend {weights.backend!r}, but {x.device} runs {arch!r}"
         )
-    shapes = {  # see prepare_sm90_weights / prepare_sm120_weights
+    shapes = {  # see prepare_sm90_weights / prepare_sm100_weights / prepare_sm120_weights
         "sm90": ((groups, 2 * inter, dim), (groups, dim, inter)),
+        "sm100": ((groups, 2 * inter, dim), (groups, dim, inter)),
         "sm120": ((groups, inter // 16, 12288),),
     }[weights.backend]
     got = tuple(tuple(w.shape) for w in weights.experts)
