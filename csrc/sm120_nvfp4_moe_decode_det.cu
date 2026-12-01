@@ -153,24 +153,27 @@ __device__ __forceinline__ void quant_bf16_block16(const __nv_bfloat16* __restri
 // GEMM1 + SwiGLU + Re-quantize to NVFP4
 // One CTA per (slot_pos in 0..T*K-1, 16-row intermediate tile jt in 0..I/16-1).
 // Duplicate experts exit immediately; first owner reads weights ONCE for all tokens routed to it.
-// Supports both [up; gate] (GATE_FIRST=false, b12x/CUTLASS default) and [gate; up] (GATE_FIRST=true).
+// Supports both [up; gate] (GATE_FIRST=false, b12x/CUTLASS default) and [gate; up]
+// (GATE_FIRST=true).
 // =================================================================================================
 constexpr int G1_THREADS = 128;
 
 template <int H_STATIC, int I_STATIC, int TOPK_STATIC, bool GATE_FIRST, bool PIPELINE_WEIGHTS>
-__global__ void __launch_bounds__(G1_THREADS) sm120_det_moe_gemm1_kernel(
-    const __nv_bfloat16* __restrict__ x, int T, int H_rt, int I_rt, int TOPK_rt,
-    const int* __restrict__ ids, const uint8_t* __restrict__ w13,
-    const uint8_t* __restrict__ w13_sf, const float* __restrict__ g1_alpha,
-    const float* __restrict__ a1_gs_p, bool a1_gs_per_expert, const float* __restrict__ a2_gs_p,
-    bool a2_gs_per_expert, bool input_scales_are_reciprocal, int n_experts,
-    uint32_t* __restrict__ hq, float* __restrict__ hsf) {
+__global__ void __launch_bounds__(G1_THREADS)
+    sm120_det_moe_gemm1_kernel(const __nv_bfloat16* __restrict__ x, int T, int H_rt, int I_rt,
+                               int TOPK_rt, const int* __restrict__ ids,
+                               const uint8_t* __restrict__ w13, const uint8_t* __restrict__ w13_sf,
+                               const float* __restrict__ g1_alpha,
+                               const float* __restrict__ a1_gs_p, bool a1_gs_per_expert,
+                               const float* __restrict__ a2_gs_p, bool a2_gs_per_expert,
+                               bool input_scales_are_reciprocal, int n_experts,
+                               uint32_t* __restrict__ hq, float* __restrict__ hsf) {
   const int H = (H_STATIC > 0) ? H_STATIC : H_rt;
   const int I = (I_STATIC > 0) ? I_STATIC : I_rt;
   const int TOPK = (TOPK_STATIC > 0) ? TOPK_STATIC : TOPK_rt;
-  const int HB = H >> 4;        // H / 16 scale blocks
+  const int HB = H >> 4;         // H / 16 scale blocks
   const int HQ = (HB + 3) >> 2;  // ceil(H / 64) scale quads
-  const int IB = I >> 4;        // I / 16 scale blocks
+  const int IB = I >> 4;         // I / 16 scale blocks
   const int W13_ROWS = 2 * I;
   const int W1_SF_ROWS = (W13_ROWS + 127) & ~127;
   const int W1_SF_COLS = (HB + 3) & ~3;
@@ -406,12 +409,14 @@ __global__ void __launch_bounds__(G1_THREADS) sm120_det_moe_gemm1_kernel(
 // or 128 with 256 threads -> 20 tiles).
 // =================================================================================================
 template <int H_STATIC, int I_STATIC, int TOPK_STATIC, int G2_ROWS>
-__global__ void __launch_bounds__(G2_ROWS * 2) sm120_det_moe_gemm2_kernel(
-    int T, int H_rt, int I_rt, int TOPK_rt, const int* __restrict__ ids,
-    const float* __restrict__ tw, const uint32_t* __restrict__ hq, const float* __restrict__ hsf,
-    const uint8_t* __restrict__ w2, const uint8_t* __restrict__ w2_sf,
-    const float* __restrict__ g2_alpha, float* __restrict__ part_out, unsigned* __restrict__ done,
-    __nv_bfloat16* __restrict__ out, int n_experts) {
+__global__ void __launch_bounds__(G2_ROWS * 2)
+    sm120_det_moe_gemm2_kernel(int T, int H_rt, int I_rt, int TOPK_rt, const int* __restrict__ ids,
+                               const float* __restrict__ tw, const uint32_t* __restrict__ hq,
+                               const float* __restrict__ hsf, const uint8_t* __restrict__ w2,
+                               const uint8_t* __restrict__ w2_sf,
+                               const float* __restrict__ g2_alpha, float* __restrict__ part_out,
+                               unsigned* __restrict__ done, __nv_bfloat16* __restrict__ out,
+                               int n_experts) {
   constexpr int G2_THREADS = G2_ROWS * 2;
   const int H = (H_STATIC > 0) ? H_STATIC : H_rt;
   const int I = (I_STATIC > 0) ? I_STATIC : I_rt;
@@ -592,8 +597,7 @@ __global__ void __launch_bounds__(G2_ROWS * 2) sm120_det_moe_gemm2_kernel(
       if (q >= IQ) break;
       const uint4* ptr = reinterpret_cast<const uint4*>(wrow + q * 32);
       uint4 wbuf[2] = {__ldcs(ptr), __ldcs(ptr + 1)};
-      uint32_t sv =
-          __ldg(reinterpret_cast<const unsigned int*>(sfe + sf_quad_offset(grow, q, IQ)));
+      uint32_t sv = __ldg(reinterpret_cast<const unsigned int*>(sfe + sf_quad_offset(grow, q, IQ)));
       int2 wi[8];
       const uint32_t* ww = reinterpret_cast<const uint32_t*>(wbuf);
 #pragma unroll
@@ -712,9 +716,9 @@ void launch_impl(TensorView x, TensorView topk_ids, TensorView topk_w, TensorVie
   static int max_g2_smem_set[kMaxCachedDevices] = {};
   if (g2_smem > 48 * 1024 &&
       (dev_id < 0 || dev_id >= kMaxCachedDevices || g2_smem > max_g2_smem_set[dev_id])) {
-    cudaError_t err = cudaFuncSetAttribute(
-        sm120_det_moe_gemm2_kernel<H_STATIC, I_STATIC, TOPK_STATIC, G2_ROWS>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, g2_smem);
+    cudaError_t err =
+        cudaFuncSetAttribute(sm120_det_moe_gemm2_kernel<H_STATIC, I_STATIC, TOPK_STATIC, G2_ROWS>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, g2_smem);
     TVM_FFI_ICHECK_EQ(err, cudaSuccess)
         << "cudaFuncSetAttribute(gemm2) failed: " << cudaGetErrorString(err);
     if (dev_id >= 0 && dev_id < kMaxCachedDevices) max_g2_smem_set[dev_id] = g2_smem;
@@ -813,8 +817,7 @@ void sm120_det_nvfp4_moe_decode(TensorView x, TensorView topk_ids, TensorView to
   TVM_FFI_ICHECK(out.dtype() == dl_bfloat16 && out.is_contiguous() && out.size(0) == T &&
                  out.size(1) == H)
       << "out must be contiguous bf16 [T, H]";
-  TVM_FFI_ICHECK(topk_ids.dtype() == dl_int32 && topk_ids.is_contiguous() &&
-                 topk_ids.size(0) == T)
+  TVM_FFI_ICHECK(topk_ids.dtype() == dl_int32 && topk_ids.is_contiguous() && topk_ids.size(0) == T)
       << "topk_ids must be contiguous int32 [T, TOPK]";
   TVM_FFI_ICHECK(topk_w.dtype() == dl_float32 && topk_w.is_contiguous() && topk_w.size(0) == T &&
                  topk_w.size(1) == TOPK)
@@ -860,39 +863,39 @@ void sm120_det_nvfp4_moe_decode(TensorView x, TensorView topk_ids, TensorView to
   // Compile-time fast paths for Qwen3.8-Flash-Next TP1 (H=2560, I=640, K=10), TP2 (H=2560, I=320,
   // K=10), Qwen3.5 (H=2048, I=512, K=8), plus runtime-generic fallback for ANY (H%128==0, I%64==0,
   // K<=16).
-#define DISPATCH_VARIANT(HS, IS, KS)                                                            \
-  do {                                                                                          \
-    if (!gate_first) {                                                                          \
-      if (g2_rows == 64) {                                                                      \
-        if (pipeline_w1)                                                                        \
-          launch_impl<HS, IS, KS, false, true, 64>(                                             \
-              x, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs,    \
-              hq, hsf, part_out, done, out, pdl, input_scales_are_reciprocal);                  \
-        else                                                                                    \
-          launch_impl<HS, IS, KS, false, false, 64>(                                            \
-              x, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs,    \
-              hq, hsf, part_out, done, out, pdl, input_scales_are_reciprocal);                  \
-      } else {                                                                                  \
-        if (pipeline_w1)                                                                        \
-          launch_impl<HS, IS, KS, false, true, 128>(                                            \
-              x, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs,    \
-              hq, hsf, part_out, done, out, pdl, input_scales_are_reciprocal);                  \
-        else                                                                                    \
-          launch_impl<HS, IS, KS, false, false, 128>(                                           \
-              x, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs,    \
-              hq, hsf, part_out, done, out, pdl, input_scales_are_reciprocal);                  \
-      }                                                                                         \
-    } else {                                                                                    \
-      if (g2_rows == 64)                                                                        \
-        launch_impl<HS, IS, KS, true, true, 64>(                                                \
-            x, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, hq,  \
-            hsf, part_out, done, out, pdl, input_scales_are_reciprocal);                        \
-      else                                                                                      \
-        launch_impl<HS, IS, KS, true, true, 128>(                                               \
-            x, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, hq,  \
-            hsf, part_out, done, out, pdl, input_scales_are_reciprocal);                        \
-    }                                                                                           \
-    return;                                                                                     \
+#define DISPATCH_VARIANT(HS, IS, KS)                                                               \
+  do {                                                                                             \
+    if (!gate_first) {                                                                             \
+      if (g2_rows == 64) {                                                                         \
+        if (pipeline_w1)                                                                           \
+          launch_impl<HS, IS, KS, false, true, 64>(                                                \
+              x, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, hq,   \
+              hsf, part_out, done, out, pdl, input_scales_are_reciprocal);                         \
+        else                                                                                       \
+          launch_impl<HS, IS, KS, false, false, 64>(                                               \
+              x, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, hq,   \
+              hsf, part_out, done, out, pdl, input_scales_are_reciprocal);                         \
+      } else {                                                                                     \
+        if (pipeline_w1)                                                                           \
+          launch_impl<HS, IS, KS, false, true, 128>(                                               \
+              x, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, hq,   \
+              hsf, part_out, done, out, pdl, input_scales_are_reciprocal);                         \
+        else                                                                                       \
+          launch_impl<HS, IS, KS, false, false, 128>(                                              \
+              x, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, hq,   \
+              hsf, part_out, done, out, pdl, input_scales_are_reciprocal);                         \
+      }                                                                                            \
+    } else {                                                                                       \
+      if (g2_rows == 64)                                                                           \
+        launch_impl<HS, IS, KS, true, true, 64>(x, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, \
+                                                w2, w2_sf, g2_alpha, a2_gs, hq, hsf, part_out,     \
+                                                done, out, pdl, input_scales_are_reciprocal);      \
+      else                                                                                         \
+        launch_impl<HS, IS, KS, true, true, 128>(                                                  \
+            x, topk_ids, topk_w, w13, w13_sf, g1_alpha, a1_gs, w2, w2_sf, g2_alpha, a2_gs, hq,     \
+            hsf, part_out, done, out, pdl, input_scales_are_reciprocal);                           \
+    }                                                                                              \
+    return;                                                                                        \
   } while (0)
 
   if (H == 2560 && I == 640 && TOPK == 10) {
