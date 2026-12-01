@@ -191,6 +191,21 @@ _MAX_PAGE = 128
 FAMILY = "attention"
 
 
+def _per_tensor(kv_fmt: str) -> bool:
+    """Whether the format's class takes the per-tensor ``k_scale`` / ``v_scale`` as operands (a low-bit class without
+    per-(token, head) scales)."""
+    return kv_fmt != "bf16" and kv_fmt not in TH_KV_FMTS
+
+
+def _plan_scale_log2(sm_scale: float) -> float:
+    """``scale_log2(sm_scale)``, or ``inf`` beyond the binary32 range: a per-tensor low-bit class may plan such a scale,
+    since it forms its constant with ``k_scale`` at ``run()``."""
+    try:
+        return scale_log2(sm_scale)
+    except OverflowError:
+        return math.inf
+
+
 def _dtype(x, name: str, cls: str) -> torch.dtype:
     """A ``plan()`` dtype argument (a ``torch.dtype``, a torch dtype name, or None for bf16); anything that does not name a torch
     dtype raises the typed error of ``cls``."""
@@ -769,7 +784,11 @@ class BatchInvariantAttention:
         causal, window_left = self._check_mask_mode(causal, window_left)
         if sm_scale is not None:
             try:
-                engine.check_sm_scale(sm_scale)
+                if _per_tensor(kv_fmt):
+                    # the class's constant is formed with k_scale: run() checks it, when the scale is known
+                    engine.check_sm_scale_operand(sm_scale)
+                else:
+                    engine.check_sm_scale(sm_scale)
             except (ValueError, TypeError):
                 raise unsupported(
                     CLASS,
@@ -1133,7 +1152,7 @@ class BatchInvariantAttention:
         self._max_page = max_page
         self._total_kv = int(kv_indptr_host[-1]) if kv_indptr_host.numel() else 0
         self._sm_scale = float(sm_scale) if sm_scale is not None else 1.0 / math.sqrt(D)
-        self._scale_log2 = scale_log2(self._sm_scale)
+        self._scale_log2 = _plan_scale_log2(self._sm_scale)
         self._window_left = int(window_left)
         self._causal = causal
         self._total_q = int(qo_host[-1].item()) if qo_host.numel() else 0
@@ -1179,7 +1198,7 @@ class BatchInvariantAttention:
         class's name ``cls``) and ``v_sf_swizzled`` select the captured kernels like the mask mode and are frozen with it."""
         assert self._kv_buffers is not None
         indptr_buf, indices_buf, last_buf = self._kv_buffers
-        c = scale_log2(sm_scale)
+        c = _plan_scale_log2(sm_scale)
         # the mask mode is frozen with the rest: it selects the captured kernels (the body and the fixup of that class), as do
         # the KV cache format and the layout of an NVFP4 cache's V block scales
         frozen = (
@@ -1330,7 +1349,10 @@ class BatchInvariantAttention:
             sm_scale if sm_scale is not None else 1.0 / math.sqrt(self._heads[2])
         )
         try:
-            c = engine.check_sm_scale(effective_scale)
+            if _per_tensor(self._kv_fmt):
+                c = _plan_scale_log2(engine.check_sm_scale_operand(effective_scale))
+            else:
+                c = engine.check_sm_scale(effective_scale)
         except ValueError:
             raise unsupported(
                 CLASS,

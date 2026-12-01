@@ -202,21 +202,28 @@ def check_supported(D: int, Hq: int, Hkv: int, page: int) -> None:
         raise ValueError(f"page_size {page}: supported page sizes are {PAGE_SIZES}")
 
 
-def check_sm_scale(sm_scale: float, k_scale: float = 1.0) -> float:
-    """``scale_log2(sm_scale, k_scale)`` for a positive, finite ``sm_scale`` (and ``k_scale``: the low-bit-KV classes' per-tensor
-    key scale, 1.0 for the bf16 class) whose log2 scale ``c = fp32(sm_scale * k_scale * log2 e)`` is a normal binary32 number;
-    ``ValueError`` otherwise (the kernel forms every exp2 argument with this constant). The key scale itself must be a binary32
-    number (the scale of a serving engine's fp32 scale tensor): one beyond the binary32 range is refused even when a small
-    ``sm_scale`` brings the product back into range."""
+def check_sm_scale_operand(sm_scale: float) -> float:
+    """``sm_scale`` as a positive finite number; ``ValueError`` otherwise. What a per-tensor low-bit-KV class can check of it
+    before its key scale is known (``check_sm_scale`` checks the constant the two form)."""
     s = float(sm_scale)
     if not (math.isfinite(s) and s > 0.0):
         raise ValueError(
             f"sm_scale {sm_scale}: the class takes a positive finite scale"
         )
+    return s
+
+
+def check_sm_scale(sm_scale: float, k_scale: float = 1.0) -> float:
+    """``scale_log2(sm_scale, k_scale)`` for a positive, finite ``sm_scale`` (and ``k_scale``: the low-bit-KV classes' per-tensor
+    key scale, 1.0 for the bf16 class) whose log2 scale ``c = fp32(sm_scale * k_scale * log2 e)`` is a normal binary32 number;
+    ``ValueError`` otherwise (the kernel forms every exp2 argument with this constant). The key scale itself must be a binary32
+    number (the scale of a serving engine's fp32 scale tensor): one beyond the binary32 range, or one that rounds to zero
+    in binary32, is refused even when ``sm_scale`` brings the product back into range."""
+    s = check_sm_scale_operand(sm_scale)
     ks = float(k_scale)
-    if not (math.isfinite(ks) and 0.0 < ks <= FLT_MAX):
+    if not (math.isfinite(ks) and 0.0 < ks <= FLT_MAX) or to_f32(ks) == 0.0:
         raise ValueError(
-            f"k_scale {k_scale}: the class takes a positive finite key scale within the binary32 range"
+            f"k_scale {k_scale}: the class takes a positive finite key scale within the binary32 range (nonzero in binary32)"
         )
     try:
         c = scale_log2(s, ks)
