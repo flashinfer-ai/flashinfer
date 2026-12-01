@@ -24,7 +24,7 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
-from ._sm100_gemm import BK, BM, SMEM_CAPACITY, _c_bytes, _swiglu2
+from ._sm100_gemm import BK, BM, SMEM_CAPACITY, _c_bytes, _swiglu2, w13_group2_view
 
 _RESERVED = 2048
 
@@ -166,7 +166,7 @@ class GroupedGemm2CtaSm100:
             )
         b_tma_atom, b_tma_tensor = cpasync.make_tiled_tma_atom(
             cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.TWO),
-            mB,
+            w13_group2_view(mB) if self.swiglu else mB,
             slab_b,
             (self.bn // 2, BK),
         )
@@ -599,13 +599,15 @@ class GroupedGemm2CtaSm100:
                         cute.arch.fence_view_async_tmem_load()  # tcgen05.wait::ld before the registers are read
                         if cutlass.const_expr(self.swiglu):
                             for j in cutlass.range_constexpr(self.epi_n // 2):
-                                h0, h1 = _swiglu2(
-                                    tTR_rAcc[4 * j],
-                                    tTR_rAcc[4 * j + 1],
-                                    tTR_rAcc[4 * j + 2],
-                                    tTR_rAcc[4 * j + 3],
-                                    half_alpha,
-                                    limit,
+                                h0, h1 = (
+                                    _swiglu2(  # columns 4j..4j+3: gate 2j, 2j+1, up 2j, 2j+1 (w13_group2_view)
+                                        tTR_rAcc[4 * j],
+                                        tTR_rAcc[4 * j + 2],
+                                        tTR_rAcc[4 * j + 1],
+                                        tTR_rAcc[4 * j + 3],
+                                        half_alpha,
+                                        limit,
+                                    )
                                 )
                                 tTR_rOut[2 * j] = h0
                                 tTR_rOut[2 * j + 1] = h1

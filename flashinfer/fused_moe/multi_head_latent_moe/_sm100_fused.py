@@ -40,7 +40,7 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
-from ._sm100_gemm import BK, BM, SMEM_CAPACITY, _swiglu2
+from ._sm100_gemm import BK, BM, SMEM_CAPACITY, _swiglu2, w13_group2_view
 
 _RESERVED = 2048
 CHUNK = 128  # intermediate units per chunk (256 accumulator columns of G1)
@@ -202,7 +202,7 @@ class FusedMlp2CtaSm100:
         )
         b13_tma_atom, b13_tma_tensor = cpasync.make_tiled_tma_atom(
             cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.TWO),
-            mW13,
+            w13_group2_view(mW13),
             slab_b,
             (self.bn // 2, BK),
         )
@@ -690,19 +690,21 @@ class FusedMlp2CtaSm100:
                         with cute.arch.elect_one():
                             acc_full.release()
                         for j in cutlass.range_constexpr(self.h_sub // 4):
-                            h0, h1 = _swiglu2(
-                                rAcc[4 * j],
-                                rAcc[4 * j + 1],
-                                rAcc[4 * j + 2],
-                                rAcc[4 * j + 3],
-                                half_alpha,
-                                limit,
+                            h0, h1 = (
+                                _swiglu2(  # columns 4j..4j+3: gate 2j, 2j+1, up 2j, 2j+1
+                                    rAcc[4 * j],
+                                    rAcc[4 * j + 2],
+                                    rAcc[4 * j + 1],
+                                    rAcc[4 * j + 3],
+                                    half_alpha,
+                                    limit,
+                                )
                             )
                             hw[j] = _pack_bf16x2(h0, h1)
                             h0, h1 = _swiglu2(
                                 rAcc[self.h_sub + 4 * j],
-                                rAcc[self.h_sub + 4 * j + 1],
                                 rAcc[self.h_sub + 4 * j + 2],
+                                rAcc[self.h_sub + 4 * j + 1],
                                 rAcc[self.h_sub + 4 * j + 3],
                                 half_alpha,
                                 limit,

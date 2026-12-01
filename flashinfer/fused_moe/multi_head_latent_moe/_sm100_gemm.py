@@ -45,6 +45,26 @@ SMEM_CAPACITY = 232448  # sm_100 max dynamic shared memory per block (227 KB)
 _RESERVED = 2048  # barriers, TMEM handle, alignment slack
 
 
+def w13_group2_view(mW13: cute.Tensor) -> cute.Tensor:
+    """Present each [gate0, up0, gate1, up1] group to the TMA load as [gate0, gate1, up0, up1].
+
+    Swap the two low row bits in the source strides. This pairs gates and ups in TMEM
+    for the packed SwiGLU instructions while keeping the original [2I, D, G] bank.
+    """
+    row_stride = mW13.stride[0]
+    return cute.make_tensor(
+        mW13.iterator,
+        cute.make_layout(
+            ((2, 2, mW13.shape[0] // 4), mW13.shape[1], mW13.shape[2]),
+            stride=(
+                (2 * row_stride, row_stride, 4 * row_stride),
+                mW13.stride[1],
+                mW13.stride[2],
+            ),
+        ),
+    )
+
+
 @dsl_user_op
 def _swiglu2(g0, u0, g1, u1, half_alpha, limit, *, loc=None, ip=None):
     """Clamped SwiGLU of two (gate, up) pairs with packed f32x2 math (sm_100): ``g = min(g, L)``, ``u = clamp(u, -L, L)``,
@@ -238,7 +258,7 @@ class GroupedGemmSm100:
             )
         b_tma_atom, b_tma_tensor = cute.nvgpu.make_tiled_tma_atom_B(
             tma_op,
-            mB,
+            w13_group2_view(mB) if self.swiglu else mB,
             cute.slice_(b_smem_layout, (None, None, None, 0)),
             self.mma_tiler,
             tiled_mma,
@@ -670,13 +690,15 @@ class GroupedGemmSm100:
                     cute.arch.fence_view_async_tmem_load()  # tcgen05.wait::ld before the registers are read
                     if cutlass.const_expr(self.swiglu):
                         for j in cutlass.range_constexpr(self.epi_n // 2):
-                            h0, h1 = _swiglu2(
-                                tTR_rAcc[4 * j],
-                                tTR_rAcc[4 * j + 1],
-                                tTR_rAcc[4 * j + 2],
-                                tTR_rAcc[4 * j + 3],
-                                half_alpha,
-                                limit,
+                            h0, h1 = (
+                                _swiglu2(  # columns 4j..4j+3: gate 2j, 2j+1, up 2j, 2j+1 (w13_group2_view)
+                                    tTR_rAcc[4 * j],
+                                    tTR_rAcc[4 * j + 2],
+                                    tTR_rAcc[4 * j + 1],
+                                    tTR_rAcc[4 * j + 3],
+                                    half_alpha,
+                                    limit,
+                                )
                             )
                             tTR_rOut[2 * j] = h0
                             tTR_rOut[2 * j + 1] = h1

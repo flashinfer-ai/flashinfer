@@ -94,6 +94,17 @@ def test_supported(shape):
     assert _sm100.supports_sm100(shape["dim"], shape["inter"], shape["experts"], "cuda")
 
 
+def test_sm100_prepared_w13_matches_owned_interleaved_bank():
+    # External callers can pass their own contiguous [G, 2I, D] buffer directly to the op.
+    gate = torch.randn(2, 128, 256, device="cuda", dtype=torch.bfloat16)
+    up = torch.randn_like(gate)
+    down = torch.randn_like(gate.transpose(1, 2))
+    bank, _ = _sm100.prepare_sm100_weights(gate, up, down)
+    assert bank.is_contiguous()
+    assert torch.equal(bank[:, 0::2], gate.transpose(1, 2))
+    assert torch.equal(bank[:, 1::2], up.transpose(1, 2))
+
+
 def test_unsupported_shapes():
     assert not _sm100.supports_sm100(64, 128, 8, "cuda")  # D not a multiple of 128
     assert not _sm100.supports_sm100(128, 192, 8, "cuda")  # 2I not a multiple of 256
