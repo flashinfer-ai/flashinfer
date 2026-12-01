@@ -1,0 +1,106 @@
+name: Nightly Release Tests
+
+# Keep runner job definitions on the allowlisted main ref.
+on:
+  workflow_call:
+    inputs:
+      runtime_cuda_matrix:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  authorize:
+    uses: flashinfer-ai/flashinfer/.github/workflows/release-authorize.yml@main
+    with:
+      kind: nightly
+
+  test-nightly-build:
+    needs: authorize
+    strategy:
+      fail-fast: false
+      matrix:
+        cuda: ${{ fromJSON(inputs.runtime_cuda_matrix) }}
+        test-shard: [1, 2, 3, 4, 5]
+    runs-on: [self-hosted, linux, x64, gpu, sm86, on-demand]
+
+    steps:
+      - name: Cleanup
+        run: |
+          docker stop $(docker ps -q) 2>/dev/null || true
+          docker rm $(docker ps -aq) 2>/dev/null || true
+          sudo rm -rf ${{ github.workspace }}/* || true
+          sudo rm -rf ${{ github.workspace }}/.[!.]* || true
+          docker system prune -f || true
+
+      - name: Display Machine Information
+        run: |
+          echo "CPU: $(nproc) cores, $(lscpu | grep 'Model name' | cut -d':' -f2 | xargs)"
+          echo "RAM: $(free -h | awk '/^Mem:/ {print $7 " available out of " $2}')"
+          echo "Disk: $(df -h / | awk 'NR==2 {print $4 " available out of " $2}')"
+          echo "Architecture: $(uname -m)"
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.authorize.outputs.ref }}
+          repository: ${{ needs.authorize.outputs.repository }}
+          submodules: true
+
+      - name: Download flashinfer-python artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: flashinfer-python-dist
+          path: dist-python/
+
+      - name: Download flashinfer-cubin artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: flashinfer-cubin-wheel
+          path: dist-cubin/
+
+      - name: Download flashinfer-jit-cache provider artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: jit-cache-provider-${{ matrix.cuda.label }}-x86_64-*
+          path: dist-jit-cache/
+          merge-multiple: true
+
+      - name: Download flashinfer-jit-cache shim artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: jit-cache-shim-${{ matrix.cuda.label }}-x86_64
+          path: dist-jit-cache/
+
+      - name: Get Docker image tag
+        id: docker-tag
+        env:
+          CUDA_LABEL: ${{ matrix.cuda.label }}
+        run: |
+          DOCKER_TAG=$(grep "flashinfer/flashinfer-ci-${CUDA_LABEL}" ci/docker-tags.yml | cut -d':' -f2 | tr -d ' ')
+          echo "cuda_version=${CUDA_LABEL}" >> "$GITHUB_OUTPUT"
+          echo "tag=${DOCKER_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Run nightly build tests in Docker (shard ${{ matrix.test-shard }})
+        env:
+          CUDA_VERSION: ${{ matrix.cuda.version }}
+          CUDA_VISIBLE_DEVICES: 0
+          DOCKER_IMAGE: flashinfer/flashinfer-ci-${{ steps.docker-tag.outputs.cuda_version }}:${{ steps.docker-tag.outputs.tag }}
+          TEST_SHARD: ${{ matrix.test-shard }}
+        run: |
+          REPORT_FILE="/workspace/jit_cache_report_shard${TEST_SHARD}_cuda${CUDA_VERSION}.json"
+          bash ci/bash.sh "${DOCKER_IMAGE}" \
+            -e TEST_SHARD "${TEST_SHARD}" \
+            -e FLASHINFER_JIT_CACHE_REPORT_FILE "${REPORT_FILE}" \
+            ./scripts/infra/task_test_nightly_build.sh
+
+      - name: Upload JIT cache report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jit-cache-report-shard${{ matrix.test-shard }}-cuda${{ matrix.cuda.version }}
+          path: jit_cache_report_shard${{ matrix.test-shard }}_cuda${{ matrix.cuda.version }}.json
+          if-no-files-found: ignore
+          retention-days: 7
