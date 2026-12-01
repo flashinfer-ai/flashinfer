@@ -133,6 +133,7 @@ from .jit.monomoe import gen_monomoe_module
 from .jit.cute_sm12x_gemm import gen_gemm_sm120_module_cute
 from .jit.gemm import (
     gen_fp8_blockscale_gemm_sm90_module,
+    gen_fp8bs_gemm_decodem_sm90_module,
     gen_gemm_module,
     gen_gemm_sm90_module,
     gen_gemm_sm100_module,
@@ -984,6 +985,9 @@ def gen_all_modules(
             jit_specs.append(gen_gemm_sm90_module())
             # fp8 blockscale GEMM (SM90)
             jit_specs.append(gen_fp8_blockscale_gemm_sm90_module())
+            # Match the toolkit gate for the enabled stock block-scale op.
+            if get_cuda_version() >= Version("12.8"):
+                jit_specs.append(gen_fp8bs_gemm_decodem_sm90_module())
             jit_specs.append(gen_fp4_quantization_sm90_module())
             # The generic module only: the device-specific prebuilt-D variants are
             # selected at JIT time and must not follow the build host's GPU.
@@ -1186,6 +1190,13 @@ def gen_all_modules(
         # absent: Ulysses is JIT-only, and the PCIe module additionally links
         # -libverbs -lmlx5 -lcuda, which an AOT wheel builder cannot be assumed
         # to have.
+        # RDMA MoE AlltoAll also remains JIT-only. Its GIN module compiles
+        # against external NCCL device headers and links a matching libnccl;
+        # the verified SDK/library identity is part of its cache key. Generic
+        # AOT builders cannot assume that installation or reuse its binary
+        # safely with a different NCCL already loaded by the application.
+        # Both loaders in jit.rdma_moe_alltoall are intentionally unregistered;
+        # their sources ship through the standard csrc/include package data.
 
     if add_misc:
         jit_specs += [

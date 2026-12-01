@@ -40,15 +40,21 @@ def qk_tile(
     tSrK: cute.Tensor,
     q_stage: Int32,
     kv_cons,
+    kg_cons,
     s_prod,
 ):
-    """``S^T = K Q^T`` of one tile into the next S^T stage: ``slots_per_tile`` K slots x ``d_steps_slot`` K-steps, one ascending fold."""
+    """``S^T = K Q^T`` of one tile into the next S^T stage: ``slots_per_tile`` K slots x ``d_steps_slot`` K-steps, one ascending fold.
+    Under the gather body a K slot has two barrier pairs, the boxes' (``kv_cons``) and the gather threads' (``kg_cons``)."""
     sh = (
         s_prod.acquire_and_advance()
     )  # the softmax has copied this stage's previous S^T out
     tS = cute.make_tensor(tStS.iterator + sh.index * st.tmem_s_stride, tStS.layout)
     for sl in cutlass.range_constexpr(st.slots_per_tile):
         kh = kv_cons.wait_and_advance()
+        if cutlass.const_expr(st.gather):
+            gh = kg_cons.wait_and_advance()
+            # the gather threads' copies are generic-proxy writes
+            cute.arch.fence_proxy("async.shared", space="cta")
         for j in cutlass.range_constexpr(st.d_steps_slot):
             jg = sl * st.d_steps_slot + j
             qk_mma.set(tcgen05.Field.ACCUMULATE, low.accumulate(0, jg))
@@ -60,8 +66,10 @@ def qk_tile(
                 tS,
             )
         kh.release()  # the slot's MMAs are issued: its release is their completion
+        if cutlass.const_expr(st.gather):
+            gh.release()
     sh.commit()
-    return kv_cons, s_prod, qk_mma
+    return kv_cons, kg_cons, s_prod, qk_mma
 
 
 @cute.jit
@@ -88,13 +96,16 @@ def pv_tile(
     )  # O^T rescaled (or merged away) by the correction warpgroup
     for sl in cutlass.range_constexpr(st.slots_per_tile):
         vh = kv_cons.wait_and_advance()
-        zero_v_outside(st, sKV_flat, zeros8, t * st.T, vh.index, key_lo, kv_len)
+        vs = vh.index + st.v_slot0
+        if cutlass.const_expr(st.gather):
+            cute.arch.fence_proxy("async.shared", space="cta")
+        zero_v_outside(st, sKV_flat, zeros8, t * st.T, vs, key_lo, kv_len)
         for j in cutlass.range_constexpr(st.k_steps):
             pv_mma.set(tcgen05.Field.ACCUMULATE, low.accumulate(blk, j))
             cute.gemm(
                 pv_mma,
                 tOtO_slots[sl],
-                tOrV[(None, None, j, vh.index)],
+                tOrV[(None, None, j, vs)],
                 tOrP[(None, None, j, ph.index)],
                 tOtO_slots[sl],
             )
@@ -120,6 +131,8 @@ def mma_loop(
     sKV_flat: cute.Tensor,
     q_cons,
     kv_cons,
+    kg_cons,
+    v_cons,
     s_prod,
     p_cons,
     o_prod,
@@ -128,48 +141,69 @@ def mma_loop(
     key_lo: Int32,
     kv_len: Int32,
 ):
+    """``kg_cons`` / ``v_cons``: under the gather body, the consumers of the gather threads' share of the K slots and of the V
+    ring; otherwise unused (K and V share ``kv_cons``'s ring)."""
     TPC = st.tpc
     zeros8 = cute.make_rmem_tensor(cute.make_layout((8,)), IN_DTYPE)
     zeros8.fill(0.0)
     qh = q_cons.wait_and_advance()
     qs = qh.index
     N = tile_hi - tile_lo
-    kv_cons, s_prod, qk_mma = qk_tile(
-        st, qk_mma, qk_low, tStS, tSrQ, tSrK, qs, kv_cons, s_prod
+    kv_cons, kg_cons, s_prod, qk_mma = qk_tile(
+        st, qk_mma, qk_low, tStS, tSrQ, tSrK, qs, kv_cons, kg_cons, s_prod
     )  # QK(0)
     if N == 1:
         qh.release()  # the Q stage is free once the unit's last QK completes (a tcgen05.commit)
     if N > 1:
-        kv_cons, s_prod, qk_mma = qk_tile(
-            st, qk_mma, qk_low, tStS, tSrQ, tSrK, qs, kv_cons, s_prod
+        kv_cons, kg_cons, s_prod, qk_mma = qk_tile(
+            st, qk_mma, qk_low, tStS, tSrQ, tSrK, qs, kv_cons, kg_cons, s_prod
         )  # QK(1)
         if N == 2:
             qh.release()
     for n in range(N):
         t = tile_lo + n
         if n + 2 < N:
-            kv_cons, s_prod, qk_mma = qk_tile(
-                st, qk_mma, qk_low, tStS, tSrQ, tSrK, qs, kv_cons, s_prod
+            kv_cons, kg_cons, s_prod, qk_mma = qk_tile(
+                st, qk_mma, qk_low, tStS, tSrQ, tSrK, qs, kv_cons, kg_cons, s_prod
             )
             if n + 3 == N:
                 qh.release()
-        kv_cons, p_cons, o_prod, pv_mma = pv_tile(
-            st,
-            pv_mma,
-            pv_low,
-            tOtO_slots,
-            tOrV,
-            tOrP,
-            sKV_flat,
-            zeros8,
-            t,
-            chunk_blk(t, TPC, tile_lo),
-            key_lo,
-            kv_len,
-            kv_cons,
-            p_cons,
-            o_prod,
-        )
+        if cutlass.const_expr(st.gather):
+            v_cons, p_cons, o_prod, pv_mma = pv_tile(
+                st,
+                pv_mma,
+                pv_low,
+                tOtO_slots,
+                tOrV,
+                tOrP,
+                sKV_flat,
+                zeros8,
+                t,
+                chunk_blk(t, TPC, tile_lo),
+                key_lo,
+                kv_len,
+                v_cons,
+                p_cons,
+                o_prod,
+            )
+        else:
+            kv_cons, p_cons, o_prod, pv_mma = pv_tile(
+                st,
+                pv_mma,
+                pv_low,
+                tOtO_slots,
+                tOrV,
+                tOrP,
+                sKV_flat,
+                zeros8,
+                t,
+                chunk_blk(t, TPC, tile_lo),
+                key_lo,
+                kv_len,
+                kv_cons,
+                p_cons,
+                o_prod,
+            )
     if N % 2 == 1:
         # an odd unit: warpgroup 1's phantom tile. Its S^T stage is committed (no MMA: the commit arrives once the issued MMAs complete) and its
         # P^T stage waited for and released (warpgroup 1 commits it empty), so every barrier's phase stays matched with real arrivals -- a
@@ -178,4 +212,4 @@ def mma_loop(
         sh.commit()
         ph = p_cons.wait_and_advance()
         ph.release()
-    return q_cons, kv_cons, s_prod, p_cons, o_prod, qk_mma, pv_mma
+    return q_cons, kv_cons, kg_cons, v_cons, s_prod, p_cons, o_prod, qk_mma, pv_mma
