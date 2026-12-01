@@ -40,6 +40,22 @@ def test_override_cache_shape(b, s_q, s_kv, expected):
     assert _override_cache_shape(b, s_q, s_kv) == expected
 
 
+@pytest.mark.parametrize(
+    "s_kv,max_kv,bounded",
+    [
+        (65536, 32768, None),  # past the default bound: the broad class
+        (65536, 131072, (1, 512, 65536)),  # a larger FE split bound: the bounded shape
+        (100000, 131072, (1, 512, 131072)),
+        (140000, 131072, None),  # past that bound: the broad class again
+    ],
+)
+def test_bounded_ragged_kv_bound(s_kv, max_kv, bounded):
+    shape = _override_cache_shape(
+        1, 512, s_kv, bounded_ragged=True, bounded_max_kv=max_kv
+    )
+    assert shape == (bounded or _override_cache_shape(1, 512, s_kv))
+
+
 def test_workspace_memo_is_keyed_by_graph_key_not_object_identity():
     # A graph object can be evicted from the FE cache and its id() reused by a
     # later graph with a different declared shape; the memo therefore keys on
