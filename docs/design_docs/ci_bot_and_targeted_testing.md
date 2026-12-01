@@ -101,23 +101,30 @@ Release and Nightly Release call
 `flashinfer-ai/flashinfer/.github/workflows/release-build.yml@main`.
 Release CI Docker calls
 `flashinfer-ai/flashinfer/.github/workflows/release-ci-docker-build.yml@main`.
-The runner group needs these additional selected-workflow entries:
+Nightly GPU tests call `nightly-release-test.yml@main`, and AOT cache seeds call
+`aot-cache-seed-build.yml@main`. The runner group needs these selected-workflow
+entries:
 
 ```text
 flashinfer-ai/flashinfer/.github/workflows/release-build.yml@refs/heads/main
 flashinfer-ai/flashinfer/.github/workflows/release-ci-docker-build.yml@refs/heads/main
+flashinfer-ai/flashinfer/.github/workflows/nightly-release-test.yml@refs/heads/main
+flashinfer-ai/flashinfer/.github/workflows/aot-cache-seed-build.yml@refs/heads/main
 ```
 
 Only jobs directly defined in a selected workflow gain runner access. Adding
 `release.yml` does not authorize the jobs in `release-build.yml`, and selecting
 `release-ci-docker.yml@main` does not admit jobs defined at a PR merge ref.
-Both build workflows first call `release-authorize.yml@main` on a GitHub-hosted
+Each reusable runner workflow first calls `release-authorize.yml@main` on a GitHub-hosted
 runner, without checking out caller code. PR builds require the GitHub-supplied
 `run-ci`/`run-ci-focused` label event targeting this repository's `main` (directly
 or through a stack). Release PR triggers listen only for label events; opening
 or updating a PR does not start runner jobs. Main-branch wheel builds accept
 scheduled/manual runs; image builds accept push/manual runs. Other events,
 repositories and branch dispatches are rejected inside the trusted interface.
+Nightly GPU tests accept only scheduled/manual events on `main`; AOT cache seeds
+accept only push/manual events on `main`. Neither policy accepts PR events,
+even when they carry an approval label.
 
 The callers pass source refs and repositories independently: release builds use
 the PR head or release tag, nightly builds use the triggering commit, and Docker
@@ -128,19 +135,15 @@ Docker builds also receive the source's CUDA matrix and generated image tag.
 PR image builds still smoke-test without logging in to Docker Hub or publishing
 images.
 
-The authorization and Docker reusable workflows must exist on `main` before
+The authorization and reusable runner workflows must exist on `main` before
 their pinned callers can validate. Deploy these interfaces and the admission
 changes in `release-build.yml` first, then enable the callers and selected
 workflow entries. The new files cannot be resolved remotely from this topic
 branch; do not enable a runner entry for an older, ungated build interface.
 
-The workflow audit also found direct runner jobs in `nightly-release.yml`
-(the GPU tests), `aot-cache-seed.yml`, `megamoe-batch-invariant.yml`, and
-`moe-ep-sm107.yml`. Each needs its own workflow entry pinned to `refs/heads/main`
-when using this runner group. Scheduled/push runs on `main` retain that identity;
-manual dispatches on other branches do not. Those workflows still need to be
-launched from `main` under a main-only allowlist. Supporting branch dispatches
-would require extracting those jobs into pinned reusable workflows too.
+The remaining direct runner jobs are the manual `megamoe-batch-invariant.yml`
+and `moe-ep-sm107.yml` qualification workflows. They still need their own
+`@main` entries and dispatches from `main` when using this runner group.
 
 ## The command vocabulary
 

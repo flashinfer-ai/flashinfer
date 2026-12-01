@@ -126,6 +126,12 @@ def test_pr_must_target_this_repository_main_or_a_stack_on_main(tmp_path):
         ("image", "schedule", "refs/heads/main", False),
         ("wheel", "workflow_dispatch", "refs/heads/topic", False),
         ("image", "workflow_dispatch", "refs/heads/topic", False),
+        ("nightly", "schedule", "refs/heads/main", True),
+        ("nightly", "workflow_dispatch", "refs/heads/main", True),
+        ("seed", "push", "refs/heads/main", True),
+        ("seed", "workflow_dispatch", "refs/heads/main", True),
+        ("nightly", "push", "refs/heads/main", False),
+        ("seed", "schedule", "refs/heads/main", False),
     ],
 )
 def test_main_event_policy(tmp_path, kind, event_name, ref, allowed):
@@ -178,10 +184,19 @@ def test_release_tag_cannot_differ_from_dispatch(tmp_path):
     assert not outputs
 
 
+@pytest.mark.parametrize("kind", ["nightly", "seed"])
+def test_main_only_policies_reject_even_approved_pr_events(tmp_path, kind):
+    result, outputs = admit(tmp_path, kind)
+    assert result.returncode != 0
+    assert not outputs
+
+
 def test_every_release_runner_depends_on_trusted_admission():
     for filename, kind in [
         ("release-build.yml", "wheel"),
         ("release-ci-docker-build.yml", "image"),
+        ("nightly-release-test.yml", "nightly"),
+        ("aot-cache-seed-build.yml", "seed"),
     ]:
         jobs = workflow(filename)["jobs"]
         authorize = jobs["authorize"]
@@ -194,7 +209,7 @@ def test_every_release_runner_depends_on_trusted_admission():
                 continue
             needs = job.get("needs", [])
             needs = [needs] if isinstance(needs, str) else needs
-            if name == "setup" or kind == "image":
+            if name == "setup" or "setup" not in jobs:
                 assert "authorize" in needs
                 source = "authorize"
             else:
@@ -210,3 +225,12 @@ def test_every_release_runner_depends_on_trusted_admission():
                 checkout["with"]["repository"]
                 == f"${{{{ needs.{source}.outputs.repository }}}}"
             )
+
+
+def test_main_only_callers_pin_their_runner_workflows():
+    for filename in ["nightly-release.yml", "aot-cache-seed.yml"]:
+        for job in workflow(filename)["jobs"].values():
+            assert "self-hosted" not in str(job.get("runs-on", ""))
+            if "uses" in job:
+                assert job["uses"].startswith(f"{REPO}/.github/workflows/")
+                assert job["uses"].endswith("@main")

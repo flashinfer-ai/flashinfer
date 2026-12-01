@@ -5,7 +5,7 @@ on:
   workflow_call:
     inputs:
       kind:
-        description: 'Build policy: wheel or image'
+        description: 'Runner policy: wheel, image, nightly, or seed'
         type: string
         required: true
       ref:
@@ -53,6 +53,8 @@ jobs:
           allowed_events = {
               "wheel": {"schedule", "workflow_dispatch"},
               "image": {"push", "workflow_dispatch"},
+              "nightly": {"schedule", "workflow_dispatch"},
+              "seed": {"push", "workflow_dispatch"},
           }
           if kind not in allowed_events or os.environ["GITHUB_REPOSITORY"] != trusted_repo:
               raise SystemExit(
@@ -61,6 +63,8 @@ jobs:
 
           tag = ""
           if event_name == "pull_request":
+              if kind not in {"wheel", "image"}:
+                  raise SystemExit("This runner policy does not accept PR events")
               pr = event.get("pull_request", {})
               base = pr.get("base", {})
               stack = pr.get("stack") or {}
