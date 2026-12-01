@@ -350,10 +350,18 @@ class Bf16Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBacken
                     "MegaMoE normalization is not warmed for CUDA graph capture; "
                     "call layer.warmup(...) with fc1_norm_const first"
                 )
-        epilogue_destinations = (
-            workspace.fc1_alpha,
-            workspace.fc2_alpha,
-            workspace.fc1_norm_const,
+        mutable_workspace_buffers = tuple(
+            buf
+            for buf in (
+                workspace.fc1_alpha,
+                workspace.fc2_alpha,
+                workspace.fc1_norm_const,
+                workspace.x,
+                workspace.topk_idx,
+                workspace.topk_weights,
+                workspace.combine_output,
+            )
+            if buf is not None
         )
         destinations = []
         epilogue_sources = []
@@ -404,13 +412,14 @@ class Bf16Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBacken
                     and source.shape == destination.shape
                     and not any(
                         torch._C._overlaps(source, ws_buf)
-                        for ws_buf in epilogue_destinations
+                        for ws_buf in mutable_workspace_buffers
                     )
                 ):
                     # Bind contiguous workspace-device FP32 scales directly so
                     # eager forwards and captured graphs observe live values
-                    # without a copy kernel. Sources overlapping workspace
-                    # epilogue buffers stay on the ordered fallback-copy path.
+                    # without a copy kernel. Sources overlapping mutable
+                    # workspace buffers (epilogue or token staging/output) stay
+                    # on the ordered fallback-copy path.
                     setattr(workspace, f"_live_{name}", source)
                 else:
                     destinations.append(destination)

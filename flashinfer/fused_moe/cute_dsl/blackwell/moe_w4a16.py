@@ -73,8 +73,10 @@ class _CaptureCounterPool:
         "active_chunk",
         "next_idx",
         "ready_chunks",
+        "pending_chunks",
         "retired_chunks",
         "remaining",
+        "pending_slots",
         "init_stream",
         "_raw_stream",
         "refill_lock",
@@ -84,10 +86,12 @@ class _CaptureCounterPool:
         self.active_chunk: Optional[torch.Tensor] = None
         self.next_idx: int = 0
         self.ready_chunks: List[torch.Tensor] = []
+        self.pending_chunks: List[Tuple[torch.Tensor, torch.cuda.Event]] = []
         # Keep exhausted backing chunks alive for live captured graphs without
         # ever scanning them on future eager or capture acquisitions.
         self.retired_chunks: List[torch.Tensor] = []
         self.remaining: int = 0
+        self.pending_slots: int = 0
         self.init_stream: Optional[torch.cuda.ExternalStream] = None
         self._raw_stream: Optional[cuda.CUstream] = None
         self.refill_lock = threading.Lock()
@@ -154,19 +158,40 @@ def _get_or_create_capture_pool(dev_idx: int) -> _CaptureCounterPool:
         return pool
 
 
+def _promote_pending_chunks_locked(pool: _CaptureCounterPool) -> None:
+    """Publish asynchronously zeroed chunks once their refill event completes."""
+    if not pool.pending_chunks:
+        return
+    still_pending: List[Tuple[torch.Tensor, torch.cuda.Event]] = []
+    for chunk, event in pool.pending_chunks:
+        try:
+            done = event.query()
+        except RuntimeError:
+            done = False
+        if done:
+            pool.ready_chunks.append(chunk)
+            pool.remaining += chunk.size(0)
+            pool.pending_slots -= chunk.size(0)
+        else:
+            still_pending.append((chunk, event))
+    pool.pending_chunks = still_pending
+
+
 def _ensure_capture_pool(device: torch.device, dev_idx: int) -> None:
     """Keep pre-zeroed exclusive counter slots ready outside graph capture."""
     pool = _get_or_create_capture_pool(dev_idx)
     with _sched_counter_lock:
-        if pool.remaining >= _SCHED_CAPTURE_POOL_REFILL:
+        _promote_pending_chunks_locked(pool)
+        if pool.remaining + pool.pending_slots >= _SCHED_CAPTURE_POOL_REFILL:
             return
     with pool.refill_lock:
         with _sched_counter_lock:
-            if pool.remaining >= _SCHED_CAPTURE_POOL_REFILL:
+            _promote_pending_chunks_locked(pool)
+            if pool.remaining + pool.pending_slots >= _SCHED_CAPTURE_POOL_REFILL:
                 return
-        # Zero on a private non-blocking CUstream outside PyTorch's shared
-        # stream pool so synchronizing never blocks on unrelated caller work
-        # while guaranteeing device-visible zeros before any capture claims it.
+        # Zero asynchronously on a private non-blocking CUstream outside
+        # PyTorch's shared stream pool and gate publication on a completion
+        # event so eager callers never stall waiting for refill.
         with torch.cuda.device(device):
             if pool.init_stream is None:
                 torch.cuda.current_stream(device)
@@ -185,10 +210,12 @@ def _ensure_capture_pool(device: torch.device, dev_idx: int) -> None:
                 chunk = torch.zeros(
                     (_SCHED_CAPTURE_POOL_CHUNK, 2), dtype=torch.int32, device=device
                 )
-            pool.init_stream.synchronize()
+                ready_event = torch.cuda.Event()
+                ready_event.record(pool.init_stream)
         with _sched_counter_lock:
-            pool.ready_chunks.append(chunk)
-            pool.remaining += chunk.size(0)
+            pool.pending_chunks.append((chunk, ready_event))
+            pool.pending_slots += chunk.size(0)
+            _promote_pending_chunks_locked(pool)
 
 
 def _pop_capture_counter(device: torch.device, dev_idx: int) -> torch.Tensor:
@@ -205,7 +232,7 @@ def _pop_capture_counter(device: torch.device, dev_idx: int) -> torch.Tensor:
             pool.next_idx += 1
             pool.remaining -= 1
             return slot
-    # Fallback when capture occurs before any eager warmup populated the pool.
+    # Fallback when capture occurs before any pre-zeroed refill has completed.
     return torch.zeros((2,), dtype=torch.int32, device=device)
 
 
@@ -682,6 +709,8 @@ def launch_w4a16_moe(
     route_tile = gemm1_tactic[0][1]
     if gemm2_tactic[0][1] != route_tile:
         raise ValueError("W4A16 GEMM tactics must use the same routed-row tile")
+    if gemm1_tactic[1][1] != 1 or gemm2_tactic[1][1] != 1:
+        raise ValueError("W4A16 grouped GEMM tactics require cluster N == 1")
     workspace = _get_workspace(
         x,
         top_k,

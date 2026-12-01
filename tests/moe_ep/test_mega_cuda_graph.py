@@ -557,8 +557,9 @@ def test_w4a16_peer_device_config_epilogue_scales(monkeypatch, request):
 
 @pytest.mark.arch_blackwell
 def test_w4a16_aliased_workspace_epilogue_scales(monkeypatch, request):
-    """Passing a workspace epilogue buffer as one scale while another uses the
-    fallback-copy path must preserve the original aliased scale value."""
+    """Passing a workspace epilogue or token-staging buffer as a scale must
+    preserve the supplied scale value without breaking direct binding for
+    independent tensors."""
     import torch
 
     from flashinfer.moe_ep import MoEEpTensors
@@ -604,6 +605,35 @@ def test_w4a16_aliased_workspace_epilogue_scales(monkeypatch, request):
         y_ref = ref_layer.forward(t_ref).clone()
         torch.cuda.synchronize()
         assert torch.equal(y_aliased, y_ref)
+
+        # Aliasing a token-staging buffer (ws.topk_weights[0]) must copy the
+        # scale before fused staging overwrites ws.topk_weights.
+        assert ws.topk_weights[0].shape == (num_experts,)
+        ws.topk_weights[0].fill_(2.0)
+        t_staging_aliased = MoEEpTensors(
+            hidden_states=batch.hidden_states,
+            topk_ids=batch.topk_ids,
+            topk_weights=batch.topk_weights,
+            fc2_alpha=ws.topk_weights[0],
+        )
+        y_staging_aliased = layer.forward(t_staging_aliased).clone()
+
+        indep_scale = torch.full(
+            (num_experts,), 2.0, dtype=torch.float32, device="cuda"
+        )
+        t_indep = MoEEpTensors(
+            hidden_states=batch.hidden_states,
+            topk_ids=batch.topk_ids,
+            topk_weights=batch.topk_weights,
+            fc2_alpha=indep_scale,
+        )
+        layer._kernel.stage_inputs(t_indep, ws, quantize_input=False)
+        assert ws._live_fc2_alpha is indep_scale
+        y_layer_indep = layer.forward(t_indep).clone()
+        y_indep = ref_layer.forward(t_indep).clone()
+        torch.cuda.synchronize()
+        assert torch.equal(y_staging_aliased, y_indep)
+        assert torch.equal(y_layer_indep, y_indep)
     finally:
         layer.destroy()
         ref_layer.destroy()

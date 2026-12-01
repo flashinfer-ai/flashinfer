@@ -291,6 +291,10 @@ class Sm100W4A16GroupedGemmKernel:
         self.gather_top_k = gather_top_k
         self.acc_dtype = acc_dtype
         self.use_2cta_instrs = use_2cta_instrs
+        if cluster_shape_mn[1] != 1:
+            raise ValueError(
+                f"W4A16 grouped GEMM requires cluster_shape_mn[1] == 1, got {cluster_shape_mn}"
+            )
         self.cluster_shape_mn = cluster_shape_mn
         self.mma_tiler = mma_tiler_mnk
         self.problem_mk: Optional[tuple[int, int]] = None
@@ -1911,15 +1915,7 @@ class Sm100W4A16GroupedGemmKernel:
                     num_m_clusters_const = (
                         tile_sched_params.problem_layout_ncluster_mnl.shape[0]
                     )
-                    cluster_n = self.cluster_shape_mn[1]
-                    num_n_clusters = (
-                        num_non_exiting_tiles_value
-                        if cutlass.const_expr(cluster_n == 1)
-                        else (
-                            num_non_exiting_tiles_value + cutlass.Int32(cluster_n - 1)
-                        )
-                        // cutlass.Int32(cluster_n)
-                    )
+                    num_n_clusters = num_non_exiting_tiles_value
                     total_units = cutlass.Int32(num_m_clusters_const) * num_n_clusters
                     is_multi_wave = total_units > num_active_clusters
                     cluster_size = cute.size(self.cluster_shape_mn)
@@ -1956,42 +1952,18 @@ class Sm100W4A16GroupedGemmKernel:
                                 * cute.size(tiled_mma.thr_id.shape)
                                 + block_in_cluster_coord_vmnk[0]
                             )
-                            route_tile_idx = (
-                                cluster_tile_n * cluster_n
-                                + block_in_cluster_coord_vmnk[2]
-                            )
-                        is_routed = (
-                            is_valid
-                            if cutlass.const_expr(cluster_n == 1)
-                            else (
-                                is_valid
-                                and (route_tile_idx < num_non_exiting_tiles_value)
-                            )
+                            route_tile_idx = cluster_tile_n
+                        tile_info_producer_state = self._publish_tile_info(
+                            tile_info_pipeline,
+                            tile_info_producer_state,
+                            sTile_info,
+                            tile_idx_to_expert_idx,
+                            tile_idx_to_mn_limit,
+                            cta_tile_coord_m,
+                            route_tile_idx,
+                            is_valid,
+                            group_count,
                         )
-                        if cutlass.const_expr(cluster_n == 1):
-                            tile_info_producer_state = self._publish_tile_info(
-                                tile_info_pipeline,
-                                tile_info_producer_state,
-                                sTile_info,
-                                tile_idx_to_expert_idx,
-                                tile_idx_to_mn_limit,
-                                cta_tile_coord_m,
-                                route_tile_idx,
-                                is_valid,
-                                group_count,
-                            )
-                        elif is_routed or not is_valid:
-                            tile_info_producer_state = self._publish_tile_info(
-                                tile_info_pipeline,
-                                tile_info_producer_state,
-                                sTile_info,
-                                tile_idx_to_expert_idx,
-                                tile_idx_to_mn_limit,
-                                cta_tile_coord_m,
-                                route_tile_idx,
-                                is_routed,
-                                group_count,
-                            )
                         if is_valid:
                             if is_multi_wave:
                                 if cutlass.const_expr(cluster_size == 1):
@@ -3579,6 +3551,8 @@ class Sm100W4A16GroupedGemmKernel:
         """Return whether the requested layout and tile shape are supported."""
         m, n, k, _ = mnkl
 
+        if cluster_shape_mn[1] != 1:
+            return False
         if not mixed_input_utils.is_valid_mma_tiler_and_cluster_shape(
             mma_tiler, cluster_shape_mn, use_2cta_instrs
         ):
