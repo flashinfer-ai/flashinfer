@@ -3277,6 +3277,122 @@ def _umma_unavailable_reason(
     return None
 
 
+# TVM-FFI launch of the HMMA kernel, as the UMMA backend does: one compile per
+# specialisation, with the batch and pool sizes symbolic and the state/ring pools
+# described by a dynamic leading stride (contiguous or block-strided paged pools,
+# e.g. vLLM's), called with torch tensors directly. Without it, each call converts
+# every tensor through from_dlpack, and paged pools need fully static descriptors
+# that compile a new kernel for every batch size.
+_TVM_FFI = hasattr(cute, "EnableTVMFFI")
+_HMMA_KERNELS: dict = {}
+
+
+def _fake_lead_dyn(dtype, shape, divisibility):
+    """Fake tensor whose inner dims are dense with static strides and whose
+    leading (pool) stride is dynamic."""
+    inner, strides = 1, []
+    for d in reversed(shape[1:]):
+        strides.append(inner)
+        inner *= d
+    return cute.runtime.make_fake_tensor(
+        dtype,
+        shape,
+        stride=(cute.sym_int64(divisibility=divisibility), *reversed(strides)),
+        assumed_align=max(divisibility * dtype.width // 8, 1),
+    )
+
+
+def _fake(dtype, shape, stride):
+    return cute.runtime.make_fake_tensor(dtype, shape, stride=stride, assumed_align=16)
+
+
+def _get_hmma_kernel(
+    device,
+    mbp: int,
+    t_disc: int,
+    n_valid: int,
+    qkv_rs: int,
+    ab_native: bool,
+    ab_ts: int,
+    pdl_trigger: bool,
+    H: int,
+    HK: int,
+    HV: int,
+    V_dim: int,
+):
+    """The HMMA kernel compiled for this specialisation; batch and pool sizes and
+    the pool strides are dynamic."""
+    key = (
+        gdn_device_target(device).compile_key,
+        str(IO_TORCH),
+        str(ST_TORCH),
+        str(RING_TORCH),
+        mbp,
+        t_disc,
+        n_valid,
+        qkv_rs,
+        ab_native,
+        ab_ts,
+        pdl_trigger,
+        H,
+        HK,
+        HV,
+        V_dim,
+    )
+    fn = _HMMA_KERNELS.get(key)
+    if fn is None:
+        batch, pool = cute.sym_int(), cute.sym_int()
+        # Per-token strides: the shared conv-output row stride in strided-qkv mode,
+        # else compact; a/b are native [B, n_valid, HV] or staged [B, 16, HV].
+        q_t = qkv_rs or H * K_DIM
+        k_t = qkv_rs or HK * K_DIM
+        v_t = qkv_rs or HV * V_dim
+        ab_rows = n_valid if ab_native else 16
+        ab_t = ab_ts or HV
+        args = [
+            _fake(io, (batch, n_valid, H, K_DIM), (n_valid * q_t, q_t, K_DIM, 1)),
+            _fake(io, (batch, n_valid, HK, K_DIM), (n_valid * k_t, k_t, K_DIM, 1)),
+            _fake(io, (batch, n_valid, HV, V_dim), (n_valid * v_t, v_t, V_dim, 1)),
+            _fake(io, (batch, ab_rows, HV), (ab_rows * ab_t, ab_t, 1)),
+            _fake(io, (batch, ab_rows, HV), (ab_rows * ab_t, ab_t, 1)),
+            _fake(io, (HV,), (1,)),
+            _fake(io, (HV,), (1,)),
+            _fake_lead_dyn(state_ty, (pool, HV, V_dim, K_DIM), 8),
+            _fake(cutlass.Int32, (batch,), (1,)),
+            _fake_lead_dyn(ring_ty, (pool, HK, RING_SLOTS, K_DIM), 8),
+            _fake_lead_dyn(ring_ty, (pool, HV, RING_SLOTS, V_dim), 8),
+            _fake_lead_dyn(cutlass.Float32, (pool, HV, RING_SLOTS), 4),
+            _fake(cutlass.Int32, (batch,), (1,)),
+            _fake(cutlass.Int32, (batch,), (1,)),
+            _fake(
+                io,
+                (batch, n_valid, HV, V_dim),
+                (n_valid * HV * V_dim, HV * V_dim, V_dim, 1),
+            ),
+        ]
+        fn = cute.compile[gdn_compile_options(device, cute.EnableTVMFFI(True))](
+            GdnDecodeUCacheFlushKernel(
+                disable_state_update=True,
+                min_blocks_per_mp=mbp,
+                t_input=t_disc,
+                n_valid=n_valid,
+                qkv_row_stride=qkv_rs,
+                ab_native=ab_native,
+                ab_t_stride=ab_ts,
+                pdl_trigger=pdl_trigger,
+            ),
+            *args,
+            cutlass.Float32(1.0),
+            cutlass.Int32(HV),
+            cutlass.Int32(V_dim),
+            cutlass.Int32(H),
+            cutlass.Int32(1),
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+        )
+        _HMMA_KERNELS[key] = fn
+    return fn
+
+
 def gated_delta_rule_mtp_ucache_flush(
     A_log: torch.Tensor,
     a: torch.Tensor,
@@ -3542,7 +3658,13 @@ def gated_delta_rule_mtp_ucache_flush(
         """Pools may be block-strided views (paged serving layouts, e.g. vLLM:
         dim-0 stride spans the whole multi-component page). Inner dims must be
         dense; returns whether the tensor is fully contiguous."""
-        dense_inner = torch.empty(t.shape[1:], device="meta").stride()
+        # Contiguous strides of shape[1:] (what torch would give a dense tensor),
+        # computed in Python: this check runs on every call.
+        inner_strides, acc = [], 1
+        for d in reversed(t.shape[1:]):
+            inner_strides.append(acc)
+            acc *= d
+        dense_inner = tuple(reversed(inner_strides))
         assert tuple(t.stride()[1:]) == tuple(dense_inner) and t.stride(0) >= (
             t.shape[1] * dense_inner[0] if t.dim() > 1 else 1
         ), (
@@ -3825,36 +3947,6 @@ def gated_delta_rule_mtp_ucache_flush(
         H,
         V_dim,
     )
-    if not _pools_contig and _qkv_rs == 0:
-        raise NotImplementedError(
-            "block-strided state pools require the static-descriptor mode: set "
-            "SGLANG_GDN_WY_STRIDED_QKV=1 and pass q/k/v slices sharing a token "
-            "stride (the compact-dynamic descriptors assume contiguous pools)."
-        )
-    if _qkv_rs > 0:
-        # Static descriptors bake tensor strides into the cubin: key on the
-        # pool layout too (paged vs dense pools must compile separately).
-        cache_key = cache_key + (
-            B,
-            h0.shape[0],
-            h0.stride(0),
-            k_cache.stride(0),
-            u_cache.stride(0),
-            g_cache.stride(0),
-        )
-    mk = from_dlpack
-
-    def mk_dyn(t):
-        # Batch/pool-dynamic compact marking: mode-0 (leading) dim dynamic, inner
-        # dims static so the kernel keeps constexpr tile geometry. Requires a
-        # compact (contiguous) tensor — every tensor below is either staged into
-        # a contiguous buffer or .contiguous()'d by this wrapper.
-        if _qkv_rs > 0:
-            return mk(t, 16)  # strided fallback: fully static descriptor
-        return mk(t, 16).mark_compact_shape_dynamic(
-            mode=0, stride_order=tuple(range(t.dim())), divisibility=1
-        )
-
     # The kernel always writes a full T=16 output tile. If the caller did not
     # provide `output`, write into a fresh [B,16,HV,V] buffer and return a
     # [:, :T] VIEW (zero-copy). If the caller provided `output`, honor it:
@@ -3884,46 +3976,113 @@ def gated_delta_rule_mtp_ucache_flush(
     else:
         out16 = torch.empty(B, T_KERNEL, HV, V_dim, dtype=_io_dtype, device=device)
 
-    stream = cuda.CUstream(torch.cuda.current_stream(device=device).cuda_stream)
-    args = [
-        mk_dyn(q),
-        mk_dyn(k),
-        mk_dyn(v),
-        mk_dyn(a),
-        mk_dyn(b),
-        mk(A_log, 16),
-        mk(dt_bias, 16),
-        mk_dyn(h0),
-        mk_dyn(initial_state_indices),
-        mk_dyn(k_cache),
-        mk_dyn(u_cache),
-        mk_dyn(g_cache),
-        mk_dyn(hist_len),
-        mk_dyn(cache_base),
-        mk_dyn(out16),
-        scale,
-        HV,
-        V_dim,
-        H,
-        int(flush_min),
-        stream,
-    ]
-
-    if cache_key not in _CACHE:
-        _CACHE[cache_key] = cute.compile[gdn_compile_options(device)](
-            GdnDecodeUCacheFlushKernel(
-                disable_state_update=True,
-                min_blocks_per_mp=mbp,
-                t_input=t_disc,
-                n_valid=n_valid,
-                qkv_row_stride=_qkv_rs,
-                ab_native=_ab_native_flag,
-                ab_t_stride=_ab_ts,
-                pdl_trigger=pdl_trigger,
-            ),
-            *args,
+    if _TVM_FFI:
+        _get_hmma_kernel(
+            device,
+            mbp,
+            t_disc,
+            n_valid,
+            _qkv_rs,
+            _ab_native_flag,
+            _ab_ts,
+            bool(pdl_trigger),
+            H,
+            HK,
+            HV,
+            V_dim,
+        )(
+            q,
+            k,
+            v,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            h0,
+            initial_state_indices,
+            k_cache,
+            u_cache,
+            g_cache,
+            hist_len,
+            cache_base,
+            out16,
+            float(scale),
+            HV,
+            V_dim,
+            H,
+            int(flush_min),
         )
-    _CACHE[cache_key](*args)
+    else:
+        if not _pools_contig and _qkv_rs == 0:
+            raise NotImplementedError(
+                "block-strided state pools require the static-descriptor mode: set "
+                "SGLANG_GDN_WY_STRIDED_QKV=1 and pass q/k/v slices sharing a token "
+                "stride (the compact-dynamic descriptors assume contiguous pools)."
+            )
+        if _qkv_rs > 0:
+            # Static descriptors bake tensor strides into the cubin: key on the
+            # pool layout too (paged vs dense pools must compile separately).
+            cache_key = cache_key + (
+                B,
+                h0.shape[0],
+                h0.stride(0),
+                k_cache.stride(0),
+                u_cache.stride(0),
+                g_cache.stride(0),
+            )
+        mk = from_dlpack
+
+        def mk_dyn(t):
+            # Batch/pool-dynamic compact marking: mode-0 (leading) dim dynamic, inner
+            # dims static so the kernel keeps constexpr tile geometry. Requires a
+            # compact (contiguous) tensor — every tensor below is either staged into
+            # a contiguous buffer or .contiguous()'d by this wrapper.
+            if _qkv_rs > 0:
+                return mk(t, 16)  # strided fallback: fully static descriptor
+            return mk(t, 16).mark_compact_shape_dynamic(
+                mode=0, stride_order=tuple(range(t.dim())), divisibility=1
+            )
+
+        stream = cuda.CUstream(torch.cuda.current_stream(device=device).cuda_stream)
+        args = [
+            mk_dyn(q),
+            mk_dyn(k),
+            mk_dyn(v),
+            mk_dyn(a),
+            mk_dyn(b),
+            mk(A_log, 16),
+            mk(dt_bias, 16),
+            mk_dyn(h0),
+            mk_dyn(initial_state_indices),
+            mk_dyn(k_cache),
+            mk_dyn(u_cache),
+            mk_dyn(g_cache),
+            mk_dyn(hist_len),
+            mk_dyn(cache_base),
+            mk_dyn(out16),
+            scale,
+            HV,
+            V_dim,
+            H,
+            int(flush_min),
+            stream,
+        ]
+
+        if cache_key not in _CACHE:
+            _CACHE[cache_key] = cute.compile[gdn_compile_options(device)](
+                GdnDecodeUCacheFlushKernel(
+                    disable_state_update=True,
+                    min_blocks_per_mp=mbp,
+                    t_input=t_disc,
+                    n_valid=n_valid,
+                    qkv_row_stride=_qkv_rs,
+                    ab_native=_ab_native_flag,
+                    ab_t_stride=_ab_ts,
+                    pdl_trigger=pdl_trigger,
+                ),
+                *args,
+            )
+        _CACHE[cache_key](*args)
 
     # (flush) ring cursor commit for STANDALONE use: flush rows slide the
     # base past the folded window and reset the length (Triton
