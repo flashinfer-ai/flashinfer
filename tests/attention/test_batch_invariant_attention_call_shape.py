@@ -156,6 +156,59 @@ def test_device_scale_tensors_are_read_once_per_version(monkeypatch):
     assert len(reads) == before
 
 
+def test_scale_version_of_an_inference_tensor():
+    """A tensor created under ``torch.inference_mode()`` has no version counter (reading ``_version`` raises): the key of
+    a remembered scale is ``None`` for it, and the counter for every other tensor."""
+    with torch.inference_mode():
+        frozen = torch.ones(1)
+    assert frozen.is_inference()
+    with pytest.raises(RuntimeError):
+        _ = frozen._version
+    assert neutral._scale_version(frozen) is None
+    plain = torch.ones(1)
+    before = neutral._scale_version(plain)
+    assert isinstance(before, int)
+    plain.mul_(2.0)
+    assert neutral._scale_version(plain) == before + 1
+
+
+@needs_device
+def test_device_scale_tensors_created_under_inference_mode(monkeypatch):
+    """Serving engines run under ``torch.inference_mode()`` and pass scales as device tensors: such a tensor is accepted,
+    read back once for the tensor object and served from memory afterwards, inside and outside inference mode and
+    inside a CUDA-graph capture; a non-unit one is refused; the entry goes with the tensor."""
+    reads = []
+    read = neutral._read_device_scale
+    monkeypatch.setattr(
+        neutral, "_read_device_scale", lambda t: reads.append(1) or read(t)
+    )
+    dev = torch.device("cuda")
+    with torch.inference_mode():
+        one = torch.ones((), device=dev)
+        half = torch.full((1,), 0.5, device=dev)
+        for _ in range(3):
+            neutral.check_unit_scales(CLASS, (one, one, None, one))
+        assert len(reads) == 1
+        with pytest.raises(Unsupported, match="q_scale=0.5"):
+            neutral.check_unit_scales(CLASS, (half,))
+        assert neutral.resolve_scale(CLASS, "k_scale", half) == 0.5
+        assert len(reads) == 2
+    assert one.is_inference()
+    # the same object outside inference mode: still served from memory
+    neutral.check_unit_scales(CLASS, (one,))
+    assert neutral.resolve_scale(CLASS, "v_scale", one) == 1.0
+    assert len(reads) == 2
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        neutral.check_unit_scales(CLASS, (one,))
+        torch.zeros(1, device=dev).add_(1)
+    assert len(reads) == 2
+    key = id(half)
+    assert key in neutral._DEVICE_SCALES
+    del half
+    assert key not in neutral._DEVICE_SCALES
+
+
 @needs_device
 @pytest.mark.parametrize("kind", ["decode", "paged", "ragged"])
 def test_wrappers_accept_device_unit_scales(kind, monkeypatch):
