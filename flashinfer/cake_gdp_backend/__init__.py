@@ -2146,15 +2146,21 @@ def _copy_stream(index: int, device: torch.device) -> torch.cuda.Stream:
 # the old block only behind that stream's work).  A CUDA graph capture takes the warmed buffer of the capturing stream
 # (the usual warm-up runs the batch on that stream first), else one zeroed in the graph, and owns it as long as the
 # graph lives (keyed by the capture and its stream), so replays never share a workspace with eager calls, another
-# graph or another stream of the same capture.  Replays of one graph must not overlap each other.  The graph
-# retains a CUDA user object whose destructor (the native planner's ``v6_release_hook``, no CUDA call) sets a word
-# once the graph and every executable graph of it are destroyed and their launches done; the next capture or
+# graph or another stream of the same capture.  Replays of one graph must not overlap each other.  A captured
+# buffer is kept for the life of the process while all such kept buffers stay within ``_GRAPH_KEEP_BYTES`` (a split
+# workspace is a few KiB): a graph that retains a CUDA user object pays about 2 us at every replay, as the driver
+# tracks each launch's completion for the object.  Past that budget (large ZX route buffers, or very many captures)
+# the graph retains a user object whose destructor (the native planner's ``v6_release_hook``, no CUDA call) sets a
+# word once the graph and every executable graph of it are destroyed and their launches done; the next capture or
 # workspace growth then drops the buffers of released graphs (``_release_split_workspaces``).  Without the hook a
 # captured buffer is kept for the life of the process.
 _SPLIT_WS_EAGER: dict[tuple[int, int], tuple[torch.Tensor, int]] = {}
 _SPLIT_WS_CAPTURED: dict[tuple[int, int, int], tuple[torch.Tensor, int]] = {}
 # every buffer a capture took (a graph may read it at any replay) and the word its graph's release sets (None: kept)
 _SPLIT_WS_IN_GRAPHS: list[tuple[torch.Tensor, Optional[ctypes.c_int32]]] = []
+# the bytes of captured buffers kept for the life of the process with no release word, and their budget
+_GRAPH_KEEP_BYTES = 64 << 20
+_graph_kept_bytes = 0
 
 
 def _capture_info(stream: int) -> tuple[int, Any]:
@@ -2197,6 +2203,18 @@ def _graph_release_word(graph) -> Optional[ctypes.c_int32]:
         cudart.cudaUserObjectRelease(obj, 1)
         return None
     return word
+
+
+def _graph_buffer_word(graph, nbytes: int) -> Optional[ctypes.c_int32]:
+    """The release word of ``nbytes`` of buffers a capture into ``graph`` takes: None (kept for the life of the
+    process, the graph retains nothing) while the kept bytes stay within ``_GRAPH_KEEP_BYTES``, else
+    ``_graph_release_word(graph)``."""
+
+    global _graph_kept_bytes
+    if _graph_kept_bytes + nbytes <= _GRAPH_KEEP_BYTES:
+        _graph_kept_bytes += nbytes
+        return None
+    return _graph_release_word(graph)
 
 
 def _release_split_workspaces() -> None:
@@ -2254,7 +2272,8 @@ def _split_workspace(
             else:
                 entry = fresh(entry)
             _SPLIT_WS_CAPTURED[key] = entry
-            _SPLIT_WS_IN_GRAPHS.append((entry[0], _graph_release_word(graph)))
+            word = _graph_buffer_word(graph, entry[0].numel())
+            _SPLIT_WS_IN_GRAPHS.append((entry[0], word))
     else:
         entry = _SPLIT_WS_EAGER.get((index, raw))
         if not fits(entry):
@@ -2268,7 +2287,7 @@ def _split_workspace(
 # and the probe's copy of the C program's item table) and the ZX program's tile workspace and workspace. As the split
 # workspace: eager calls take the resident buffers of their (device, stream), replaced by larger ones on demand; a CUDA
 # graph capture takes the warmed buffers of the capturing stream (else buffers of its own), shared by the capture's
-# routed calls on that stream (stream-ordered) and kept until the graph is released. No buffer needs zeros at the
+# routed calls on that stream (stream-ordered) and kept as a captured split workspace is. No buffer needs zeros at the
 # launch: the probe writes the route words and, on a slow call, zeroes the workspace's flag words; every other word is
 # scratch the launch writes before it reads.
 _ZX_SLOT_WORDS = (
@@ -2378,7 +2397,13 @@ def _zx_buffers(
             else:
                 bufs = fresh(bufs)
             _ZX_BUFS_CAPTURED[key] = bufs
-            word = _graph_release_word(graph)
+            word = _graph_buffer_word(
+                graph,
+                sum(
+                    b.numel() * b.element_size()
+                    for b in (bufs.route, bufs.tws, bufs.cws)
+                ),
+            )
             for buf in (bufs.route, bufs.tws, bufs.cws):
                 _SPLIT_WS_IN_GRAPHS.append((buf, word))
         return bufs
