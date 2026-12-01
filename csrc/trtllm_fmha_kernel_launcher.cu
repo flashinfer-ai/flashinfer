@@ -195,6 +195,12 @@ struct SparseKvPoolRows {
   int64_t sliding_window = 0;
 };
 
+struct PagedValueStrides {
+  int64_t tokens;
+  int64_t heads;
+  int64_t pages;
+};
+
 void trtllm_paged_attention_launcher(
     void* out, void* out_scale_factor, void* query, void* key_cache, void* value_cache,
     void* workspace_buffer, void* multi_ctas_kv_counter_buffer, int64_t multi_ctas_kv_counter_size,
@@ -205,7 +211,7 @@ void trtllm_paged_attention_launcher(
     int64_t num_pages_in_mem_pool, int64_t num_qo_heads, int64_t num_kv_heads, int64_t head_dim_qk,
     int64_t head_dim_vo, int64_t page_size, int64_t q_stride_tokens, int64_t q_stride_heads,
     int64_t kv_stride_keys_values, int64_t kv_stride_heads, int64_t kv_stride_batch,
-    int64_t max_num_blocks_per_seq, double bmm1_scale, double bmm2_scale,
+    PagedValueStrides v_strides, int64_t max_num_blocks_per_seq, double bmm1_scale, double bmm2_scale,
     const float* bmm1_scale_log2_ptr, const float* bmm2_scale_ptr, double o_sf_scale,
     int64_t o_sf_vec_size, int64_t o_sf_start_index, int64_t window_left, int64_t window_right,
     int64_t sum_seq_q, int* variable_window_token_starts, int* variable_window_token_ends,
@@ -278,9 +284,9 @@ void trtllm_paged_attention_launcher(
   runner_params.kStrideKeysValues = kv_stride_keys_values;
   runner_params.kStrideHeads = kv_stride_heads;
   runner_params.kStrideBatch = kv_stride_batch;
-  runner_params.vStrideKeysValues = kv_stride_keys_values;
-  runner_params.vStrideHeads = kv_stride_heads;
-  runner_params.vStrideBatch = kv_stride_batch;
+  runner_params.vStrideKeysValues = v_strides.tokens;
+  runner_params.vStrideHeads = v_strides.heads;
+  runner_params.vStrideBatch = v_strides.pages;
   runner_params.kSfStrideHeads = k_sf_stride_heads;
   runner_params.kSfStrideBatch = k_sf_stride_batch;
   runner_params.vSfStrideHeads = v_sf_stride_heads;
@@ -394,7 +400,9 @@ void trtllm_paged_attention_launcher(
         max_kv_len <= 32 && num_qo_heads == 16 && num_kv_heads == 1 && head_dim_qk == 128 &&
         head_dim_vo == 128 && page_size == 128 && q_stride_tokens == 16 * 128 &&
         q_stride_heads == 128 && kv_stride_keys_values == 128 && kv_stride_heads == 128 * 128 &&
-        kv_stride_batch == 2 * 128 * 128 && max_num_blocks_per_seq == 1 &&
+        kv_stride_batch == 2 * 128 * 128 && v_strides.tokens == kv_stride_keys_values &&
+        v_strides.heads == kv_stride_heads && v_strides.pages == kv_stride_batch &&
+        max_num_blocks_per_seq == 1 &&
         uses_shared_paged_kv_idx && is_causal && window_left == -1 &&
         (window_right == -1 || window_right == 0) && variable_window_token_starts == nullptr &&
         attention_sinks == nullptr && lse == nullptr && k_block_scales_ptr == nullptr &&
@@ -793,7 +801,8 @@ void trtllm_paged_attention_decode(
       o_data_type, TllmPagedAttentionMode::ForGen, batch_size, max_q_len, max_kv_len,
       num_pages_in_mem_pool, num_qo_heads, num_kv_heads, head_dim_q, head_dim_o, page_size,
       q_stride_tokens, q_stride_heads, kv_stride_keys_values, kv_stride_heads, kv_stride_batch,
-      max_num_blocks_per_seq, bmm1_scale_value, bmm2_scale_value, bmm1_scale_log2_ptr,
+      {kv_stride_keys_values, kv_stride_heads, kv_stride_batch}, max_num_blocks_per_seq,
+      bmm1_scale_value, bmm2_scale_value, bmm1_scale_log2_ptr,
       bmm2_scale_ptr, o_sf_scale, o_sf_vec_size, o_sf_start_index, window_left,
       /*window_right=*/window_left >= 0 ? 0 : -1, sum_seq_q,
       /*variable_window_token_starts=*/nullptr, /*variable_window_token_ends=*/nullptr,
@@ -973,7 +982,11 @@ void trtllm_paged_attention_context(
       max_q_len, max_kv_len, independent_pools ? key_cache.size(0) : num_pages_in_mem_pool,
       num_qo_heads, num_kv_heads, head_dim_q,
       head_dim_o, page_size, q_stride_tokens, q_stride_heads, kv_stride_keys_values,
-      kv_stride_heads, kv_stride_batch, max_num_blocks_per_seq, bmm1_scale_value, bmm2_scale_value,
+      kv_stride_heads, kv_stride_batch,
+      {page_size == 1 ? kv_stride_keys_values : value_cache.stride(-2) * stride_idx_factor,
+       num_kv_heads == 1 ? kv_stride_heads : value_cache.stride(-3) * stride_idx_factor,
+       value_cache.size(0) == 1 ? kv_stride_batch : value_cache.stride(0) * stride_idx_factor},
+      max_num_blocks_per_seq, bmm1_scale_value, bmm2_scale_value,
       bmm1_scale_log2_ptr, bmm2_scale_ptr, o_sf_scale, o_sf_vec_size, o_sf_start_index, window_left,
       window_right, sum_seq_q, variable_window_token_starts_ptr, variable_window_token_ends_ptr,
       /*sparse_mla_top_k=*/0, /*sliding_window_kv_pool=*/nullptr,
@@ -1475,6 +1488,7 @@ void trtllm_paged_attention_decode_sparse_mla_dsv4(
       /*max_kv_len=*/sparse_mla_top_k, sparse_num_pages_in_mem_pool, num_qo_heads, num_kv_heads,
       head_dim_q, head_dim_o, sparse_page_size, q_stride_tokens, q_stride_heads,
       kv_stride_keys_values, kv_stride_heads, sparse_kv_stride_batch,
+      {kv_stride_keys_values, kv_stride_heads, sparse_kv_stride_batch},
       /*max_num_blocks_per_seq=*/sparse_mla_top_k, bmm1_scale_value, bmm2_scale_value,
       bmm1_scale_log2_ptr, bmm2_scale_ptr,
       /*o_sf_scale=*/-1.0, /*o_sf_vec_size=*/-1, /*o_sf_start_index=*/0,
