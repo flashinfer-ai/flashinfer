@@ -308,6 +308,10 @@ kernel_cake_gdp_87b1bea659d4ad7966bc(const __grid_constant__ CUtensorMap Q, cons
 
     // Kernel setup ops
     int num_hh = 3;
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    if (items[num_items * 4 + (int)num_bids] == 0) {
+        return;
+    }
     if (tid == 0) {
         smem_scan[0] = 0;
     }
@@ -422,7 +426,6 @@ kernel_cake_gdp_87b1bea659d4ad7966bc(const __grid_constant__ CUtensorMap Q, cons
 
     __syncthreads();
     asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
-    asm volatile("griddepcontrol.wait;" ::: "memory");
 
     const unsigned int taddr = tmem_addr_storage[0];
     const unsigned int tmem_state = taddr;
