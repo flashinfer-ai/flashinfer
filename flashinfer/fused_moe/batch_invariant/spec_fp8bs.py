@@ -65,6 +65,8 @@ CLASS_OF = {128: "moe.e4m3bs", 32: "moe.e4m3bs32"}
 GEMM_CLASS_OF = {128: "gemm.e4m3.kblock128", 32: "gemm.e4m3.kblock32"}
 #: One fp8 smem stage of the bodies: the 128-wide block, or four 32-wide blocks.
 STAGE_K = 128
+#: The gated weight's gate / up interleave granularity in rows (the bodies' ``blocks.epilogue.GROUP``).
+GROUP = 8
 #: The largest finite e4m3 magnitude: the scale maps the block amax onto it.
 E4M3_MAX = 448.0
 #: The floor of a block's scale (a zero block quantizes to zeros under a finite scale).
@@ -400,6 +402,7 @@ __all__ = [
     "CLASS",
     "CLASS_OF",
     "GEMM_CLASS_OF",
+    "GROUP",
     "IN_FMT_OF",
     "STAGE_K",
     "E4M3_MAX",

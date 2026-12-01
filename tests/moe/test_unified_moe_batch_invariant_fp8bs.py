@@ -2929,7 +2929,7 @@ def test_a_missing_cute_dsl_is_refused_as_no_eligible_backend():
     imports no kernel module, so with the DSL's import blocked in a fresh interpreter the layer on a CUDA device raises
     ``NoEligibleBackend`` naming the missing package (on a device of another architecture, the architecture or the
     package), and without a device the runner's own support check raises the mode's error (the device rule, ahead of the
-    package rule)."""
+    package rule). The class's specification and CPU reference import and run there too."""
     import subprocess
     import sys
 
@@ -2946,6 +2946,11 @@ from flashinfer.fused_moe import (
 )
 from flashinfer.fused_moe.batch_invariant.runner_fp8_block import BatchInvariantFp8BlockRunner
 from flashinfer.fused_moe.layer import NoEligibleBackend
+from flashinfer.fused_moe.batch_invariant import reference_fp8bs, spec_fp8bs
+x = torch.zeros(2, 256, dtype=torch.bfloat16)
+x[0, 3] = 1.5
+codes, scales = reference_fp8bs.quantize_rows_bytes(x, "MN")
+assert codes.shape == (2, 256) and scales.shape == (2, 2) and reference_fp8bs.orig_rows(16).numel() == 16
 cfg = MoEConfig(
     routing=RoutingConfig(num_experts=8, top_k=2),
     quant=QuantConfig(weight=QuantFormat.DeepSeekFp8, activation=QuantFormat.DeepSeekFp8),
@@ -2976,6 +2981,11 @@ print("accepted"); sys.exit(2)
     else:  # a device of another architecture: the layer may refuse the architecture before the package
         want = ("NoEligibleBackend: package", "NoEligibleBackend: other")
     assert r.stdout.strip() in want, r.stdout
+    # the reference's DSL-free copy of the bodies' interleave granularity
+    from flashinfer.fused_moe.batch_invariant.blocks.epilogue import GROUP
+    from flashinfer.fused_moe.batch_invariant.spec_fp8bs import GROUP as SPEC_GROUP
+
+    assert SPEC_GROUP == GROUP
 
 
 def test_pack_contract_flags_and_shards_are_refused_at_support():

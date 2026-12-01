@@ -17,11 +17,11 @@ import torch
 
 from ...batch_invariant.fp_interface import exact as fp32
 from ...batch_invariant.quantization.nvfp4_reference import e4m3_bytes
-from .blocks.epilogue import GROUP
 from .reference import ExactF32, TorchF32
 from .spec_fp8bs import (
     BLOCK,
     BLOCKS,
+    GROUP,
     block_chain,
     block_reduction,
     check_block,
