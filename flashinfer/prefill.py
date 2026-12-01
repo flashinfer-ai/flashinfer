@@ -3264,7 +3264,7 @@ def _gqa_ctx_fp8q_sm90_prepare(
         except Exception as exc:
             # a recoverable per-device init fault (e.g. cudaFuncSetAttribute)
             # declines the specialized route for this plan instead of
-            # aborting a plan the already-complete FA2 fallback can serve;
+            # aborting a plan its already-prepared stock backend can serve;
             # the key stays unrecorded so a later plan retries, and an
             # explicit backend="specialized" plan still raises through the
             # fail-closed gate with this reason
@@ -3706,8 +3706,9 @@ def _gqa_ctx_fp8q_sm90_dispatch(
     extra_args: tuple,
 ) -> Optional[torch.Tensor]:
     """Run-time half: launch the specialized kernel and return its output, or
-    return None (nothing launched) so the caller dequantises Q and runs the
-    stock fa2 kernel. Capture-safe: no sync, no compilation; the only
+    return None (nothing launched) so the caller uses its prepared fallback.
+    Native auto retains FP8 FA3; the composable fallback dequantises Q for FA2.
+    Capture-safe: no sync, no compilation; the only
     allocation is the output tensor when the caller did not pass one (the
     stock path allocates it in the same place)."""
     global _gqa_ctx_fp8q_sm90_announced
