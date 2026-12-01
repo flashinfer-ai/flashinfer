@@ -121,6 +121,19 @@ def _check_quant_input(x: torch.Tensor, block: int) -> Tuple[int, int]:
     return M, K
 
 
+def _shares_storage(t: torch.Tensor) -> bool:
+    """Whether two elements of ``t`` share storage (an expanded view, or strides that fold one axis onto another)."""
+    if t.is_contiguous():
+        return False
+    reach = 1
+    for stride, n in sorted(zip(t.stride(), t.shape, strict=True)):
+        if n > 1:
+            if stride < reach:
+                return True
+            reach += stride * (n - 1)
+    return False
+
+
 def fp8_block_quantize_plan(
     x: torch.Tensor,
     experts: torch.Tensor,
@@ -182,8 +195,8 @@ def fp8_block_quantize(
     ``block``-element blocks; ``block`` 128, or 32 for the ``moe.e4m3bs32`` classes): per block ``s = fmaxc(div(amax |x|, 448),
     1e-12)``, ``q = cvt.rn.satfinite.e4m3(mul(x, div(1, s)))``. ``s`` is ``[K / block, M]`` (``"MN"``, FlashInfer's DeepSeek
     activation layout) or ``[M, K / block]`` (``"K"``). ``out = (q, s)`` writes into the caller's tensors (``s`` in the requested
-    layout, any strides). Bitwise identical for every ``wpr`` (:func:`quant_warps_per_row`), every batch composition and across
-    runs."""
+    layout, any strides whose elements do not share storage; ``q`` row-major with 16-byte-aligned rows). Bitwise identical for
+    every ``wpr`` (:func:`quant_warps_per_row`), every batch composition and across runs."""
     from .blocks.fp8bs_small import get_compiled_fp8bs_quant
 
     M, K = _check_quant_input(x, block)
@@ -203,13 +216,17 @@ def fp8_block_quantize(
             or q.dtype != torch.float8_e4m3fn
             or q.stride(1) != 1
             or q.stride(0) % 16
+            or q.data_ptr() % 16
+            or _shares_storage(q)
         ):
             raise ValueError(
-                "fp8_block_quantize: out[0] must be a 16-byte-aligned row-major e4m3 [M, K]"
+                "fp8_block_quantize: out[0] must be a row-major e4m3 [M, K] with 16-byte-aligned rows (the base pointer and "
+                "the row stride: the kernel's vector stores) that do not share storage"
             )
-        if s.dtype != torch.float32 or tuple(s.shape) != want:
+        if s.dtype != torch.float32 or tuple(s.shape) != want or _shares_storage(s):
             raise ValueError(
-                f"fp8_block_quantize: out[1] must be an fp32 {want} for scale_layout={scale_layout!r}"
+                f"fp8_block_quantize: out[1] must be an fp32 {want} for scale_layout={scale_layout!r} whose elements do not "
+                "share storage (an expanded view holds one scale for several blocks)"
             )
     if M == 0:
         return q, s

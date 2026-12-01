@@ -2745,6 +2745,41 @@ def test_block_size_is_an_integer_and_never_truncated():
         assert type(check_block(good)) is int
 
 
+def test_quantizer_outputs_are_aligned_and_do_not_share_storage():
+    """The quantizer's caller-supplied outputs are checked on the host before any kernel: the codes are row-major with
+    16-byte-aligned rows -- the base pointer as well as the row stride (the kernel's vector stores) -- and neither output's
+    elements share storage (an expanded scale tensor would hold one scale for several blocks, expanded code rows one row
+    for several); a strided view whose elements are distinct (the op's own ``sa[:, :Tk]``) is not one."""
+    from flashinfer.fused_moe.batch_invariant.api_fp8bs import (
+        _shares_storage,
+        fp8_block_quantize,
+    )
+
+    M, K = 2, 128
+    x = torch.zeros(M, K, dtype=torch.bfloat16)
+    q = torch.empty(M, K, dtype=torch.float8_e4m3fn)
+    buf = torch.empty(M * K + 16, dtype=torch.float8_e4m3fn)
+    off = buf[1 : 1 + M * K].view(M, K)
+    assert off.data_ptr() % 16 == 1 and off.stride() == (K, 1)
+    for layout, shape in (("MN", (1, M)), ("K", (M, 1))):
+        s = torch.empty(shape)
+        for bad in (off, q[:1].expand(M, K)):
+            with pytest.raises(ValueError, match=r"out\[0\]"):
+                fp8_block_quantize(x, layout, out=(bad, s))
+        with pytest.raises(ValueError, match=r"out\[1\].*share storage"):
+            fp8_block_quantize(x, layout, out=(q, torch.zeros(1, 1).expand(shape)))
+    big = torch.empty(4, 8)
+    for distinct in (big, big[:, :3], big.t(), big[::2, ::2], torch.empty(0, 4)):
+        assert not _shares_storage(distinct)
+    for shared in (
+        big[:1].expand(4, 8),
+        big[:, :1].expand(4, 8),
+        torch.empty(16).as_strided((4, 4), (2, 1)),
+    ):
+        assert _shares_storage(shared)
+    assert not _shares_storage(torch.zeros(1, 1).expand(1, 1))
+
+
 def test_pack_layout_and_tactic_fields_are_pinned():
     """The packed inputs are ``[xq, sx, ids, wts, w1, w1_sf, w2, w2_sf, out]`` followed by the plan: the head counts the base
     runner slices by, the weight tensors in the order the view reader rebuilds them (the block read off the scales); the
