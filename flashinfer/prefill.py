@@ -48,7 +48,7 @@ from .cudnn.prefill import (
     _cudnn_supports_direct_seqlens,
     _cudnn_supports_paged_token_offsets,
     _cudnn_supports_paged_auto,
-    _cudnn_supports_paged_gqa_auto,
+    _cudnn_supports_paged_auto_head_dim,
     CudnnPrefillGraph,
     _PrefillMetadata,
     _CudnnPrefillPlan,
@@ -114,6 +114,7 @@ from .utils import (
     ceil_div,
     check_lse_base,
     check_lse_layout,
+    check_has_sinks_undeclared,
     check_shape_dtype_device,
     determine_attention_backend,
     device_support_pdl,
@@ -2574,7 +2575,9 @@ def _hopper_paged_auto_cudnn(
 ):
     """H100 D256 admission after the native planner has selected FA3."""
     if not (
-        layout == "HND"
+        layout in ("HND", "NHD")
+        # The extra storage layouts were qualified only for causal attention.
+        and (causal or (layout == "HND" and page_size == 16))
         and q_dtype == kv_dtype == o_dtype
         and q_dtype in (torch.float16, torch.bfloat16)
         and head_dim_qk == head_dim_vo == 256
@@ -2583,7 +2586,7 @@ def _hopper_paged_auto_cudnn(
         and hk > 0
         and hq % hk == 0
         and hq // hk in (1, 2, 4, 8, 16)
-        and page_size == 16
+        and page_size in (16, 32, 64, 128)
         and 65 <= max_q <= 16384
         and max_q <= max_kv <= 32768
         and qo_indptr_host.device.type == "cpu"
@@ -2623,73 +2626,8 @@ def _hopper_paged_auto_cudnn(
     )
 
 
-def _blackwell_paged_gqa_auto_cudnn(
-    device,
-    layout,
-    q_dtype,
-    kv_dtype,
-    o_dtype,
-    head_dim_qk,
-    head_dim_vo,
-    batch,
-    hq,
-    hk,
-    max_q,
-    max_kv,
-    page_size,
-    total_q,
-    qo_indptr_host,
-    kv_lens,
-    seq_lens_q=None,
-):
-    """Measured D256 prefix domain using already available CPU lengths."""
-    if not (
-        layout == "HND"
-        and q_dtype == kv_dtype == o_dtype == torch.bfloat16
-        and head_dim_qk == head_dim_vo
-        and head_dim_qk == 256
-        and 1 <= batch <= 4
-        and 8 <= hq <= 64
-        and hk > 0
-        and hq % hk == 0
-        and hq // hk in (2, 4, 8, 16)
-        and page_size == 16
-        and 64 <= max_q <= 1024
-        and 2048 <= max_kv <= 32768
-        and qo_indptr_host.device.type == "cpu"
-        and kv_lens is not None
-        and kv_lens.device.type == "cpu"
-        and (seq_lens_q is None or seq_lens_q.device.type == "cpu")
-    ):
-        return False
-    bounds = qo_indptr_host.tolist()
-    capacities = [end - start for start, end in zip(bounds, bounds[1:], strict=False)]
-    queries = capacities if seq_lens_q is None else seq_lens_q.flatten().tolist()
-    lengths = kv_lens.flatten().tolist()
-    if not (
-        len(capacities) == len(queries) == len(lengths) == batch
-        and bounds[0] == 0
-        and bounds[-1] == total_q
-        and all(
-            64 <= q <= min(capacity, max_q)
-            for q, capacity in zip(queries, capacities, strict=True)
-        )
-        and all(
-            q <= 1024 and 2048 <= kv <= max_kv and kv >= 4 * q
-            for q, kv in zip(queries, lengths, strict=True)
-        )
-        # Do not let a long declaration hide short requests. The graph's
-        # short-row and long-row plans change at Q128 (see shape overrides).
-        and all((q <= 128) == (max_q <= 128) for q in queries)
-    ):
-        return False
-    # The measured floor includes completed eager time, not just GPU replay.
-    work_floor = 16 * 1024 * 1024
-    return (
-        hq * sum(q * kv for q, kv in zip(queries, lengths, strict=True)) >= work_floor
-        and get_compute_capability(device) == (10, 0)
-        and _cudnn_supports_paged_gqa_auto(head_dim_qk)
-    )
+# Upper bound on the block table `auto` lets a captured cuDNN paged plan own.
+_CUDNN_OWNED_BLOCK_TABLE_BYTES = 256 << 20
 
 
 def _blackwell_paged_auto_cudnn(
@@ -2711,104 +2649,71 @@ def _blackwell_paged_auto_cudnn(
     kv_lens,
     seq_lens_q=None,
 ):
-    """Measured paged domains; use actual paired work when already on CPU."""
-    if head_dim_qk == 256:
-        return _blackwell_paged_gqa_auto_cudnn(
-            device,
-            layout,
-            q_dtype,
-            kv_dtype,
-            o_dtype,
-            head_dim_qk,
-            head_dim_vo,
-            batch,
-            hq,
-            hk,
-            max_q,
-            max_kv,
-            page_size,
-            total_q,
-            qo_indptr_host,
-            kv_lens,
-            seq_lens_q,
-        )
-    prefix = 64 <= max_q <= 1024 and 2048 <= max_kv <= 32768 and max_kv >= 4 * max_q
-    full = 1024 <= max_q <= 8192 and max_q == max_kv and seq_lens_q is None
-    bounded = 1 <= batch <= 4 and (prefix or full)
-    can_extend = (
-        seq_lens_q is None
-        and kv_lens is not None
-        and kv_lens.device.type == "cpu"
-        and qo_indptr_host.device.type == "cpu"
-    )
-    if not (bounded or can_extend):
-        return False
+    """Causal paged prefill on B200 / B300: cuDNN once the attended work amortizes its launch.
+
+    Short-query batches (every request <= 128 tokens) reach cuDNN only with an
+    HND cache, a power-of-two group, at most 64 requests and a 2K-32K cache
+    (D128: 2K or more). Elsewhere cuDNN's short-row plans do not pack or split
+    and lose to FA2.
+    """
     if not (
-        layout == "HND"
-        and q_dtype == kv_dtype == o_dtype == torch.bfloat16
-        and head_dim_qk == head_dim_vo == 128
+        layout in ("HND", "NHD")
+        and q_dtype == kv_dtype == o_dtype
+        and q_dtype in (torch.bfloat16, torch.float16)
+        and head_dim_qk == head_dim_vo
+        and head_dim_qk in (64, 128, 256)
+        and page_size in (16, 32, 64)
         and batch > 0
         and 8 <= hq <= 64
         and hk > 0
         and hq % hk == 0
-        and hq // hk in (1, 2, 4, 8, 16)
-        and page_size == 16
-        # Cheap upper-bound rejection before querying optional runtime support.
-        and total_q * hq * max_kv >= 8 * 1024 * 1024
-        and get_compute_capability(device) == (10, 0)
-        and _cudnn_supports_paged_auto()
+        and qo_indptr_host.device.type == "cpu"
     ):
         return False
-    # Pair Q with its own KV length when host metadata is already available.
-    # For device-only lengths, preserve the existing upper-bound policy:
-    # declining to FA2 would itself stage KV metadata back to the host.
-    if kv_lens is None or kv_lens.device.type != "cpu":
-        return prefix
-    q_bounds = qo_indptr_host.tolist()
-    lengths = kv_lens.flatten().tolist()
-    q_lengths = [
-        end - start for start, end in zip(q_bounds, q_bounds[1:], strict=False)
-    ]
-    work = hq * sum(
-        q_len * kv_len for q_len, kv_len in zip(q_lengths, lengths, strict=False)
+    bounds = qo_indptr_host.tolist()
+    capacities = [end - start for start, end in zip(bounds, bounds[1:], strict=False)]
+    # Device query lengths are bounded by the host capacities; never read them back.
+    queries = (
+        seq_lens_q.flatten().tolist()
+        if seq_lens_q is not None and seq_lens_q.device.type == "cpu"
+        else capacities
     )
-    if bounded:
-        # Keep every previously admitted shape, including short-Q prefixes and
-        # the original 8 Mi work floor. Wider domains must only add admission.
-        bounded_full = full and (
-            len(q_lengths) == len(lengths) == batch
-            and max(q_lengths) >= 1024
-            and all(
-                q_len == kv_len and q_len > 0
-                for q_len, kv_len in zip(q_lengths, lengths, strict=True)
-            )
-        )
-        if (prefix or bounded_full) and work >= 8 * 1024 * 1024:
-            return True
-    if not can_extend:
-        return False
     if not (
-        len(q_lengths) == len(lengths) == batch
-        and q_bounds[0] == 0
-        and q_bounds[-1] == total_q
-        and max(q_lengths) <= max_q
-        and max(lengths) <= max_kv
-        and all(
-            0 < q_len <= kv_len
-            for q_len, kv_len in zip(q_lengths, lengths, strict=True)
-        )
-        and work >= 16 * 1024 * 1024
+        len(capacities) == len(queries) == batch
+        and bounds[0] == 0
+        and bounds[-1] == total_q
+        and all(0 < q <= c for q, c in zip(queries, capacities, strict=True))
     ):
         return False
-    actual_max_q, actual_max_kv = max(q_lengths), max(lengths)
-    if all(q_len == kv_len for q_len, kv_len in zip(q_lengths, lengths, strict=True)):
-        return 1024 <= actual_max_q <= 16384
-    # Mixed batches with short requests need separate qualification even when
-    # a longer request inflates the graph declaration and aggregate work.
+    if kv_lens is not None and kv_lens.device.type == "cpu":
+        lengths = kv_lens.flatten().tolist()
+        if len(lengths) != batch or any(
+            q > kv for q, kv in zip(queries, lengths, strict=True)
+        ):
+            return False
+        # Attended pairs under the bottom-right causal mask.
+        work = hq * sum(
+            q * kv - q * (q - 1) // 2 for q, kv in zip(queries, lengths, strict=True)
+        )
+        longest = max(lengths)
+    else:
+        # Never read device lengths back to the host; bound the work instead.
+        work = hq * total_q * max_kv
+        longest = max_kv
+    short = max(queries) <= 128
+    group = hq // hk
+    if short and not (
+        layout == "HND"
+        and group & (group - 1) == 0
+        and batch <= 64
+        and longest >= 2048
+        and (head_dim_qk == 128 or longest <= 32768)
+    ):
+        return False
     return (
-        all(q_len > 128 for q_len in q_lengths)
-        and actual_max_q <= 8192
-        and 2048 <= actual_max_kv <= 32768
+        work >= 4 * 1024 * 1024
+        and get_compute_capability(device) in ((10, 0), (10, 3))
+        and _cudnn_supports_paged_auto_head_dim(head_dim_qk)
     )
 
 
@@ -3247,12 +3152,38 @@ class BatchPrefillWithPagedKVCacheWrapper:
         batch_invariant : bool
             Keyword-only. ``True`` runs the batch-invariant attention class (``flashinfer.batch_invariant``: same bits for a token
             whatever the batch, its neighbours, the configuration, the SM count, and whether it runs as prefill or decode) and
-            requires ``backend="auto"``. Inputs outside the class (dtypes other than bf16, head dims other than 64 / 128 / 256,
-            non-causal prefill, logits soft cap, custom masks, RoPE, scales, LSE output) raise
-            :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`; nothing falls back. CUDA graphs: capture
-            ``run()`` after ``plan()``; a replay reproduces the planned batch, and a new ``plan()`` needs a new capture
-            (``use_cuda_graph=True`` raises). ``plan()`` runs a host-side planner whose cost grows with the number of requests
-            (of the order of 10 us per request).
+            requires ``backend="auto"``. The mask mode is a class dimension: ``causal=True`` runs the causal class (bottom-right
+            aligned, optional ``window_left``), ``causal=False`` the non-causal class (every token sees its request's whole key
+            range; no window). ``plan()`` defaults to ``causal=False``: a plan that omits ``causal`` runs the non-causal
+            class, and ``causal=True`` must be passed to select the causal class (``flashinfer.batch_invariant.fingerprint``
+            takes the same ``causal`` for these wrappers and has no default). Inputs outside the classes (dtypes other than bf16, head dims other than 64 / 128 / 256, a window
+            with ``causal=False``, logits soft cap, custom masks, RoPE, non-unit scales) raise
+            :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`; nothing falls back. ``return_lse=True`` returns
+            the class's LSE member (fp32; the output bits are the same with and without it). ``run(..., sinks=)`` with an
+            fp32 ``[num_qo_heads]`` tensor runs the class's sink member (one virtual key per head in the softmax
+            denominator, merged once after the row's last chunk; the LSE includes it). Both members exist in both mask
+            modes, with their own receipts per mode. CUDA graphs: capture
+            ``run()`` after ``plan()``; a replay reproduces the planned batch, and a new ``plan()`` needs a new capture --
+            unless the wrapper is built with ``use_cuda_graph=True``, which has the contract of the other backends: the
+            ``qo_indptr_buf`` and ``paged_kv_*_buf`` tensors are given (int32, on the device), the number of requests is
+            fixed for the wrapper's lifetime and the total query rows stay within ``max_total_num_rows`` (the first
+            plan's rows when omitted; a violation raises ``ValueError``), the mask mode, head counts, head dim, page size, window,
+            ``sm_scale`` and -- from the first ``run()`` -- the LSE mode and the presence of sinks are frozen (a change
+            raises :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`), and ``plan()`` before every
+            replay may change every request's query length (zero included: a slot without rows) and KV length. The
+            captured ``run()`` then computes the planned rows -- the first ``qo_indptr[-1]`` rows of the ``q`` / ``out``
+            / ``lse`` tensors of the capture, which stay the tensors of every replay; rows beyond are not written
+            (an ``lse`` buffer in the ``"HN"`` layout is rewritten whole, with zeros beyond the plan) --
+            with the bits of an eager call on the same batch. The page indices are range-checked at the first plan
+            only. ``plan()`` runs a host-side planner whose cost grows with the number of requests (of the order of
+            10 us per request; an array planner under ``use_cuda_graph=True``).
+
+            Serving call shapes: the arguments the class does not consume are accepted at the values that ask for
+            nothing and raise at every other value -- ``q_scale`` / ``k_scale`` / ``v_scale`` of ``None`` or exactly
+            ``1.0``, ``seq_lens`` / ``seq_lens_q`` / ``block_tables`` that restate the CSR metadata,
+            ``fixed_split_size`` (``None`` / ``-1`` or any positive size: not used, the chunk length is a class constant)
+            and ``disable_split_kv`` (either value: the plan is the default plan). None of them
+            changes an output bit.
 
         jit_args : Optional[List[Any]]
             If provided, the wrapper will use the provided arguments to create the JIT module,
@@ -3410,6 +3341,14 @@ class BatchPrefillWithPagedKVCacheWrapper:
         self._custom_mask_buf = custom_mask_buf
         self._mask_indptr_buf = mask_indptr_buf
         self._max_total_num_rows: Optional[int] = max_total_num_rows
+        if self._batch_invariant is not None and use_cuda_graph:
+            self._batch_invariant.bind_graph_buffers(
+                paged_kv_indptr_buf,
+                paged_kv_indices_buf,
+                paged_kv_last_page_len_buf,
+                qo_indptr_buf,
+                max_total_num_rows,
+            )
         # `auto` is re-resolved on every plan() (its answer depends on plan
         # arguments such as window_left); _backend holds the resolved value.
         self._requested_backend = backend
@@ -3581,6 +3520,14 @@ class BatchPrefillWithPagedKVCacheWrapper:
         as the device/stream selector for the underlying module query.  This
         method does not allocate buffers and does not mutate cached plan state.
 
+        Under ``batch_invariant=True`` the size is that of the split-KV plan of
+        the mask mode :meth:`plan` will run, so pass the same ``causal`` and
+        ``window_left`` as to :meth:`plan`: ``causal`` defaults to ``False``
+        here as it does there (the non-causal class, which takes no window), a
+        causal plan is sized with ``causal=True``, and an input :meth:`plan`
+        refuses raises the same
+        :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError` here.
+
         Parameters
         ----------
         qo_indptr : torch.Tensor
@@ -3685,6 +3632,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 head_dim_qk,
                 page_size,
                 window_left,
+                causal=causal,
             ), 0
         if self._backend == "cute-dsl-prims":
             qo_indptr_host = qo_indptr.to("cpu")
@@ -3902,6 +3850,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
         disable_split_kv: bool = False,
         uniform_q_len: Optional[int] = None,
         use_token_head_sf: bool = False,
+        *,
+        has_sinks: Optional[bool] = None,
     ) -> None:
         r"""Plan batch prefill/append attention on Paged KV-Cache for given problem specification.
 
@@ -4037,6 +3987,16 @@ class BatchPrefillWithPagedKVCacheWrapper:
             minus head_dim) is passed via ``kv_cache_sf`` at :meth:`run` time. When
             enabled, the query must be fp16/bf16 and the backend is forced to ``fa2``.
             Defaults to ``False``.
+        has_sinks : Optional[bool]
+            Keyword-only, for ``batch_invariant=True``, where a run with attention sinks and
+            a run without are different members of the class (different bits and receipts).
+            Declares whether every :meth:`run` of this plan is given sinks
+            (``run(..., sinks=)``): ``True`` makes a run without
+            sinks raise :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`,
+            ``False`` a run with sinks. Defaults to ``None``: each run decides by whether
+            sinks are given. The check is made in Python at :meth:`run`, so a captured CUDA
+            graph is unaffected, and a new :meth:`plan` replaces the declaration. Without
+            ``batch_invariant=True`` a value other than ``None`` raises ``ValueError``.
         Note
         ----
         The :meth:`plan` method should be called before any :meth:`run` or
@@ -4068,15 +4028,15 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 token_pos_in_items_ptr=token_pos_in_items_ptr,
                 token_pos_in_items_len=token_pos_in_items_len,
                 max_item_len_ptr=max_item_len_ptr,
-                seq_lens=seq_lens,
-                seq_lens_q=seq_lens_q,
-                block_tables=block_tables,
             )
             self._batch_invariant.plan(
                 qo_indptr=qo_indptr,
                 kv_indptr=paged_kv_indptr,
                 kv_indices=paged_kv_indices,
                 kv_last_page_len=paged_kv_last_page_len,
+                seq_lens=seq_lens,
+                seq_lens_q=seq_lens_q,
+                block_tables=block_tables,
                 num_qo_heads=num_qo_heads,
                 num_kv_heads=num_kv_heads,
                 head_dim_qk=head_dim_qk,
@@ -4099,6 +4059,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 use_token_head_sf=use_token_head_sf,
                 rope_scale=rope_scale,
                 rope_theta=rope_theta,
+                has_sinks=has_sinks,
             )
             self._qo_indptr_last = self._batch_invariant._total_q
             self._causal = causal
@@ -4106,13 +4067,15 @@ class BatchPrefillWithPagedKVCacheWrapper:
             self._window_left = window_left
             self._sm_scale = sm_scale
             self._pos_encoding_mode = pos_encoding_mode
-            self._logits_soft_cap = logits_soft_cap
+            # the state the regular plans leave: callers compare it with their own settings
+            self._logits_soft_cap = 0.0 if logits_soft_cap is None else logits_soft_cap
             self._rope_scale = rope_scale
             self._rope_theta = rope_theta
             self._cached_q_data_type = q_data_type
             self._cached_kv_data_type = kv_data_type
             self._cached_o_data_type = o_data_type
             return
+        check_has_sinks_undeclared(has_sinks)
 
         # Reject this during planning so an unsupported request cannot reach the
         # lower-level trtllm-gen launcher if wrapper setup changes later.
@@ -4207,6 +4170,21 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 and (
                     not self.is_cuda_graph_enabled
                     or self._qo_indptr_buf.dtype == torch.int32
+                )
+                # A captured wrapper without caller block tables owns one row per
+                # request, as wide as the padded reserved-index capacity or the
+                # declared KV bucket, whichever is larger.
+                and (
+                    not self.is_cuda_graph_enabled
+                    or block_tables is not None
+                    or batch_size
+                    * max(
+                        1
+                        << max(self._paged_kv_indices_buf.numel() - 1, 0).bit_length(),
+                        (1 << max(int(max_kv_len) - 1, 0).bit_length()) // page_size,
+                    )
+                    * 4
+                    <= _CUDNN_OWNED_BLOCK_TABLE_BYTES
                 )
                 and cudnn_admission(
                     self.device,
@@ -4811,7 +4789,11 @@ class BatchPrefillWithPagedKVCacheWrapper:
             self._seq_lens_q = self._cudnn_q_lens_buffer[:batch_size].view(
                 batch_size, 1, 1, 1
             )
-            if block_tables is None:
+            # Retained-metadata maintenance refreshes an owned table that an
+            # earlier capture may hold, but only a cuDNN plan creates one.
+            if block_tables is None and (
+                self._backend == "cudnn" or self._cudnn_block_tables is not None
+            ):
                 page_indptr_host = paged_kv_indptr.to("cpu")
                 offsets = page_indptr_host.tolist()[: batch_size + 1]
                 max_pages = max(
@@ -4826,11 +4808,12 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     index_capacity = self._paged_kv_indices_buf.numel()
                     max_pages = max(max_pages, index_capacity)
                     if self._cudnn_paged_bounds is not None:
-                        # Blackwell buckets can additionally require padding.
-                        admitted_pages = min(index_capacity, 32768 // page_size)
+                        # Blackwell buckets round the KV bound up to a power of
+                        # two; size for the largest bucket the reserved indices
+                        # can reach so a later replan never needs a wider table.
                         max_pages = max(
                             max_pages,
-                            1 << (admitted_pages - 1).bit_length(),
+                            1 << (index_capacity - 1).bit_length(),
                         )
                 old_table = self._cudnn_block_tables
                 if (
@@ -5209,6 +5192,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 enable_pdl=enable_pdl,
                 use_fp16_softmax=use_fp16_softmax,
                 uses_spcompress=uses_spcompress,
+                lse_base=lse_base,
+                lse_layout=lse_layout,
             )
         _check_cached_qkv_data_type(
             q, k_cache, self._cached_q_data_type, self._cached_kv_data_type
@@ -5804,6 +5789,16 @@ class BatchPrefillWithPagedKVCacheWrapper:
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         r"""Warning: This function is deprecated, please use :meth:`run_return_lse` instead."""
         if self._batch_invariant is not None:
+            self._batch_invariant.validate_forward_options(
+                sm_scale=sm_scale,
+                pos_encoding_mode=pos_encoding_mode,
+                logits_soft_cap=logits_soft_cap,
+                rope_scale=rope_scale,
+                rope_theta=rope_theta,
+                window_left=window_left,
+                causal=causal,
+                use_fp16_qk_reduction=use_fp16_qk_reduction,
+            )
             return self.run_return_lse(
                 q, paged_kv_cache, k_scale=k_scale, v_scale=v_scale
             )
@@ -6006,12 +6001,27 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         batch_invariant : bool
             Keyword-only. ``True`` runs the batch-invariant attention class (``flashinfer.batch_invariant``: same bits for a token
             whatever the batch, its neighbours, the configuration, the SM count, and whether it runs as prefill or decode) and
-            requires ``backend="auto"``. Inputs outside the class (dtypes other than bf16, head dims other than 64 / 128 / 256,
-            non-causal prefill, logits soft cap, custom masks, RoPE, scales, LSE output) raise
-            :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`; nothing falls back. CUDA graphs: capture
+            requires ``backend="auto"``. The mask mode is a class dimension: ``causal=True`` runs the causal class (bottom-right
+            aligned, optional ``window_left``), ``causal=False`` the non-causal class (every token sees its request's whole key
+            range; no window). ``plan()`` defaults to ``causal=False``: a plan that omits ``causal`` runs the non-causal
+            class, and ``causal=True`` must be passed to select the causal class (``flashinfer.batch_invariant.fingerprint``
+            takes the same ``causal`` for these wrappers and has no default). Inputs outside the classes (dtypes other than bf16, head dims other than 64 / 128 / 256, a window
+            with ``causal=False``, logits soft cap, custom masks, RoPE, non-unit scales) raise
+            :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`; nothing falls back. ``return_lse=True`` returns
+            the class's LSE member (fp32; the output bits are the same with and without it). Attention sinks set on the
+            wrapper (``_sinks``, an fp32 ``[num_qo_heads]`` tensor) run the class's sink member (one virtual key per head
+            in the softmax denominator, merged once after the row's last chunk; the LSE includes it). Both members exist
+            in both mask modes, with their own receipts per mode. CUDA graphs: capture
             ``run()`` after ``plan()``; a replay reproduces the planned batch, and a new ``plan()`` needs a new capture
             (``use_cuda_graph=True`` raises). ``plan()`` runs a host-side planner whose cost grows with the number of requests
             (of the order of 10 us per request).
+
+            Serving call shapes: the arguments the class does not consume are accepted at the values that ask for
+            nothing and raise at every other value -- ``q_scale`` / ``k_scale`` / ``v_scale`` / ``o_scale`` of ``None`` or exactly
+            ``1.0``, ``seq_lens`` / ``seq_lens_q`` that restate ``kv_indptr`` / ``qo_indptr``,
+            ``fixed_split_size`` (``None`` / ``-1`` or any positive size: not used, the chunk length is a class constant)
+            and ``disable_split_kv`` (either value: the plan is the default plan). None of them
+            changes an output bit.
 
         jit_args : Optional[List[Any]]
             If provided, the wrapper will use the provided arguments to create the JIT module,
@@ -6252,6 +6262,8 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         kv_indptr_cpu: Optional[torch.Tensor] = None,
         uniform_q_len: Optional[int] = None,
         use_token_head_sf: bool = False,
+        *,
+        has_sinks: Optional[bool] = None,
     ) -> None:
         r"""Plan batch prefill/append attention on Ragged KV-Cache for given problem specification.
 
@@ -6393,6 +6405,16 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             minus head_dim) is passed via ``kv_cache_sf`` at :meth:`run` time. When
             enabled, the query must be fp16/bf16 and the backend is forced to ``fa2``.
             Defaults to ``False``.
+        has_sinks : Optional[bool]
+            Keyword-only, for ``batch_invariant=True``, where a run with attention sinks and
+            a run without are different members of the class (different bits and receipts).
+            Declares whether every :meth:`run` of this plan is given sinks
+            (the ``_sinks`` attribute): ``True`` makes a run without
+            sinks raise :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`,
+            ``False`` a run with sinks. Defaults to ``None``: each run decides by whether
+            sinks are given. The check is made in Python at :meth:`run`, so a captured CUDA
+            graph is unaffected, and a new :meth:`plan` replaces the declaration. Without
+            ``batch_invariant=True`` a value other than ``None`` raises ``ValueError``.
         Note
         ----
         The :meth:`plan` method should be called before any :meth:`run` or
@@ -6448,8 +6470,6 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 token_pos_in_items_ptr=token_pos_in_items_ptr,
                 token_pos_in_items_len=token_pos_in_items_len,
                 max_item_len_ptr=max_item_len_ptr,
-                seq_lens=seq_lens,
-                seq_lens_q=seq_lens_q,
                 v_indptr=v_indptr,
                 o_indptr=o_indptr,
             )
@@ -6458,6 +6478,8 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 kv_indptr=kv_indptr,
                 kv_indices=None,
                 kv_last_page_len=None,
+                seq_lens=seq_lens,
+                seq_lens_q=seq_lens_q,
                 num_qo_heads=num_qo_heads,
                 num_kv_heads=num_kv_heads,
                 head_dim_qk=head_dim_qk,
@@ -6480,6 +6502,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 use_token_head_sf=use_token_head_sf,
                 rope_scale=rope_scale,
                 rope_theta=rope_theta,
+                has_sinks=has_sinks,
             )
             self._qo_indptr_last = self._batch_invariant._total_q
             self._causal = causal
@@ -6487,13 +6510,15 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             self._window_left = window_left
             self._sm_scale = sm_scale
             self._pos_encoding_mode = pos_encoding_mode
-            self._logits_soft_cap = logits_soft_cap
+            # the state the regular plans leave: callers compare it with their own settings
+            self._logits_soft_cap = 0.0 if logits_soft_cap is None else logits_soft_cap
             self._rope_scale = rope_scale
             self._rope_theta = rope_theta
             self._cached_q_data_type = q_data_type
             self._cached_kv_data_type = kv_data_type
             self._cached_o_data_type = o_data_type
             return
+        check_has_sinks_undeclared(has_sinks)
         if head_dim_vo is None:
             head_dim_vo = head_dim_qk
         if fixed_split_size is None:
@@ -7535,6 +7560,8 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 kv_cache_sf=kv_cache_sf,
                 skip_softmax_threshold_scale_factor=None,
                 enable_pdl=enable_pdl,
+                lse_base=lse_base,
+                lse_layout=lse_layout,
             )
         _check_cached_qkv_data_type(
             q, k, self._cached_q_data_type, self._cached_kv_data_type
@@ -8184,6 +8211,16 @@ class BatchPrefillWithRaggedKVCacheWrapper:
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         r"""Warning: This function is deprecated, please use :meth:`run_return_lse` instead."""
         if self._batch_invariant is not None:
+            self._batch_invariant.validate_forward_options(
+                sm_scale=sm_scale,
+                pos_encoding_mode=pos_encoding_mode,
+                logits_soft_cap=logits_soft_cap,
+                rope_scale=rope_scale,
+                rope_theta=rope_theta,
+                window_left=window_left,
+                causal=causal,
+                use_fp16_qk_reduction=use_fp16_qk_reduction,
+            )
             return self.run_return_lse(q, k, v)
         if self._backend == "cute-dsl-rubin":
             cast("RubinPrefillPlan", self._plan_info).check_legacy_options(
@@ -9722,23 +9759,21 @@ def trtllm_batch_context_with_kv_cache(
             lse=lse,
             kv_layout=kv_layout,
             workspace_buffer=workspace_buffer,
+            use_fp16_softmax=bool(use_fp16_softmax),
+            uses_spcompress=bool(uses_spcompress),
         )
         if skip_softmax_threshold_scale_factor == 1e-30:
             # The pinned public matrix uses 1e-30 as a numerically inert
             # skip-softmax probe. Both exact routes and compat_v1 consume the
             # disabled form at the FFI boundary.
             skip_softmax_threshold_scale_factor = None
-        # A device-scale program reads both scales through device pointers and
-        # converts the raw bmm1 scale to log2 form itself. The other context
-        # adapters consume host scalar scales: device scalar values are
-        # resolved only after route selection. bmm1 keeps the value of the
-        # FP32 log2 product converted back (the value these adapters always
-        # received).
-        if (
-            cake_route is None
-            or cake_route.program is None
-            or not cake_route.device_scales
-        ):
+        # A route that ``reads_device_scales`` reads both scales through device
+        # pointers and converts the raw bmm1 scale to log2 form itself. The
+        # other context adapters consume host scalar scales: device scalar
+        # values are resolved only after route selection. bmm1 keeps the value
+        # of the FP32 log2 product converted back (the value these adapters
+        # always received).
+        if cake_route is None or not cake_route.reads_device_scales:
             if isinstance(bmm1_scale, torch.Tensor):
                 bmm1_scale = float((bmm1_scale * log2e).item()) / log2e
             if isinstance(bmm2_scale, torch.Tensor):

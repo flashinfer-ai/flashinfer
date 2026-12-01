@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from ....fused_moe.api import QuantFormat
 
     from ...config import BootstrapConfig, FleetParams
-    from ...tensors import MoEEpTensors
+    from ...tensors import EplbRouting, MoEEpTensors
     from ...weights import MoEWeightPack
 
 
@@ -38,6 +38,16 @@ class SplitKernelContext:
     # quantized before dispatch (see SplitKernelBackend.dispatch_format), one
     # row per received token; None when ``expert_tensors`` is unquantized.
     expert_tensors_scale: Optional["torch.Tensor"] = None
+    # [num_tokens, hidden] bfloat16 buffer the kernel may write its output
+    # into, such as the communication's combine input region
+    # (MoEEpCommunication.get_combine_input_buffer), which the combine then
+    # reads in place; None lets the kernel allocate. The kernel returns the
+    # tensor it wrote, which need not be this one.
+    output: Optional["torch.Tensor"] = None
+    # Whether the kernel must write zeros into the ``output`` rows of received
+    # tokens without an expert on this rank; False when the combine never
+    # reads them (MoEEpCommunication.combine_reads_only_local_expert_rows).
+    zero_rows_without_local_expert: bool = True
 
 
 class SplitKernelBackend(ABC):
@@ -424,6 +434,16 @@ class MegaKernelBackend(ABC):
     ) -> None:
         """Optional init-time validation for user-supplied kernel-ready weights."""
 
+    def prepare_transformed_weights(
+        self,
+        transformed_weights: Any,
+        bootstrap: "BootstrapConfig",
+        fleet_params: "FleetParams",
+    ) -> Any:
+        """Validate and return the kernel-ready weights the layer will retain."""
+        self.validate_transformed_weights(transformed_weights, bootstrap, fleet_params)
+        return transformed_weights
+
     def set_compile_tokens_per_rank(  # noqa: B027 - intentional no-op default
         self,
         workspace: Any,
@@ -449,6 +469,30 @@ class MegaKernelBackend(ABC):
         quantize_input: bool,
     ) -> None:
         """Copy or quantize activations into workspace buffers."""
+
+    def validate_eplb_routing(
+        self,
+        t: MoEEpTensors,
+        fleet_params: FleetParams,
+        eplb_routing: EplbRouting,
+        *,
+        quantize_input: bool,
+    ) -> None:
+        from ..validation.common import MoEEpConfigError
+
+        raise MoEEpConfigError(
+            "This MegaMoE backend does not support logical EPLB routes"
+        )
+
+    def stage_inputs_with_eplb(
+        self,
+        t: MoEEpTensors,
+        workspace: Any,
+        eplb_routing: EplbRouting,
+        *,
+        quantize_input: bool,
+    ) -> None:
+        raise NotImplementedError
 
     def workspace_output(self, workspace: Any) -> "torch.Tensor":
         """Return the stable output tensor owned by ``workspace``.

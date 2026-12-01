@@ -335,9 +335,8 @@ def _get_compiled_gather_kernel(
     if cache_key not in _gather_kernel_cache:
         if is_rubin:
             # The Rubin (SM107) kernel implements SwiGLU (plus its SiTU variant,
-            # selected by situ_beta) and Relu2. Plain SwiGLU accepts a clamp
-            # limit; custom swiglu_alpha/swiglu_beta and GeGLU-tanh are not
-            # implemented, nor is ClampedRelu2.
+            # selected by situ_beta) and Relu2. SwiGLU accepts alpha/beta/limit;
+            # GeGLU-tanh and ClampedRelu2 are not implemented.
             if normalized_activation_type not in (
                 ActivationType.Swiglu,
                 ActivationType.Relu2,
@@ -350,10 +349,14 @@ def _get_compiled_gather_kernel(
             if (swiglu_alpha, swiglu_beta) != (
                 DEFAULT_SWIGLU_ALPHA,
                 DEFAULT_SWIGLU_BETA,
+            ) and (
+                normalized_activation_type != ActivationType.Swiglu
+                or situ_beta is not None
             ):
                 raise NotImplementedError(
-                    "Custom swiglu_alpha/swiglu_beta are not supported by the "
-                    "Rubin (SM107) gather grouped GEMM kernel yet."
+                    "Custom swiglu_alpha/swiglu_beta are supported by the Rubin "
+                    "(SM107) gather grouped GEMM kernel for plain SwiGLU only, "
+                    "not for SiTU or Relu2."
                 )
             # The kernel spells "no clamp" as +inf and emits no clamp code for
             # it, so the default limit keeps the unclamped kernel unchanged.
@@ -392,6 +395,8 @@ def _get_compiled_gather_kernel(
                 situ_beta=situ_beta,
                 situ_linear_beta=situ_linear_beta,
                 swiglu_limit=sm107_swiglu_limit,
+                swiglu_alpha=swiglu_alpha,
+                swiglu_beta=swiglu_beta,
             )
         else:
             # Create kernel instance
@@ -603,7 +608,9 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
             square and the weighted value to BF16, then quantizes to NVFP4
             with ``global_scale`` of the row's expert. Requires non-gated
             ClampedRelu2 with NVFP4 output, ``mma_tiler_mn=(128, 128)`` and
-            ``cluster_shape_mn=(1, 1)``; SM100/SM103 only.
+            ``cluster_shape_mn=(1, 1)``; SM100/SM103 only. Padding rows of
+            ``out`` and ``out_scale`` (rows of a tile past its
+            ``tile_idx_to_mn_limit``) may be left unwritten.
 
     Returns:
         Tuple of:
