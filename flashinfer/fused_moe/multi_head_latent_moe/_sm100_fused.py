@@ -436,15 +436,25 @@ class FusedMlp2CtaSm100:
             while u < num_units:
                 b0 = mUnits[u]
                 my_blk = b0
+                # Rows nobody reads (padding rows, and the whole block of the idle CTA of a one-block unit) gather row
+                # index T*H, past the end of x: TMA fills them with zeros, so the MMAs on them toggle no operand bits.
+                # Under the power cap that energy goes to the clock (small T: most rows of a block are padding).
+                oob = cutlass.Int32(mA.shape[0])
+                pad = cutlass.select_(v == 1, oob, cutlass.Int32(-1))
                 if b0 + 1 < nvb:
                     if mBlkE[b0 + 1] == mBlkE[b0]:
                         my_blk = b0 + v
+                        pad = cutlass.Int32(-1)
                 # 4 rows per lane (coalesced), then every lane collects all 128 by shuffles
                 r0 = my_blk * BM + lane * 4
-                s0 = cutlass.max(mSrc[r0], cutlass.Int32(0))
-                s1 = cutlass.max(mSrc[r0 + 1], cutlass.Int32(0))
-                s2 = cutlass.max(mSrc[r0 + 2], cutlass.Int32(0))
-                s3 = cutlass.max(mSrc[r0 + 3], cutlass.Int32(0))
+                s0 = cutlass.max(mSrc[r0], pad)
+                s1 = cutlass.max(mSrc[r0 + 1], pad)
+                s2 = cutlass.max(mSrc[r0 + 2], pad)
+                s3 = cutlass.max(mSrc[r0 + 3], pad)
+                s0 = cutlass.select_(s0 < 0, oob, s0)
+                s1 = cutlass.select_(s1 < 0, oob, s1)
+                s2 = cutlass.select_(s2 < 0, oob, s2)
+                s3 = cutlass.select_(s3 < 0, oob, s3)
                 for j in cutlass.range_constexpr(BM):
                     idx[j] = cute.arch.shuffle_sync([s0, s1, s2, s3][j % 4], j // 4)
                 gIdx = cute.make_tensor(
