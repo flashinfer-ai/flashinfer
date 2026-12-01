@@ -6,7 +6,7 @@ import functools
 import importlib
 import math
 from dataclasses import dataclass
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 
@@ -29,6 +29,27 @@ class MultiHeadLatentMoEWeights:
     router3: torch.Tensor
     experts: Tuple[torch.Tensor, ...]
     inter: int
+
+
+@dataclass(frozen=True)
+class EPCombineTarget:
+    """EXPERIMENTAL (expert parallelism, one node): makes :func:`multi_head_latent_moe` store its result straight into
+    the token owners' buffers instead of returning ``out``.
+
+    ``x`` is then the rank-major EP-dispatched input [n * tokens_per_rank, local_heads, D] (tokens
+    [q * tokens_per_rank, (q + 1) * tokens_per_rank) belong to rank q). Output row (token t, local head h) is stored at
+    element ``((t % tokens_per_rank) * heads + head0 + h) * D`` of the bf16 buffer at device address ``bases[t //
+    tokens_per_rank]`` (rank q's [tokens_per_rank, heads, D] output, the layout of an EP undispatch; ``head0`` = this
+    rank's first head). ``bases`` int64 [n] on the op's device: peer-mapped addresses (e.g. symmetric memory), 16-byte
+    aligned. Every output row is stored exactly once with the same arithmetic as the default path (bitwise identical).
+    The op does NOT synchronise across ranks: the caller must make sure the owners' buffers are free before the call
+    and signal the owners after it on the same stream (e.g. cuStreamWriteValue32, whose default memory barrier orders
+    the combine kernel's NVLink stores before the flag), and the owners must wait for every writer's flag."""
+
+    bases: torch.Tensor
+    tokens_per_rank: int
+    heads: int
+    head0: int
 
 
 @functools.cache
@@ -170,6 +191,7 @@ def multi_head_latent_moe(
     swiglu_alpha: float = 1.702,
     swiglu_limit: float = 7.0,
     return_routing: bool = False,
+    ep_combine: Optional[EPCombineTarget] = None,
 ):
     """Routed experts of a multi-head latent MoE layer (MAGI-2; one head is a plain latent MoE).
 
@@ -180,6 +202,7 @@ def multi_head_latent_moe(
     bf16 rounding. Unweighted expert outputs (slot rows) are stored in bf16, the precision class of other BF16 MoE kernels;
     the SwiGLU sigmoid uses ``tanh.approx``. The output is bitwise deterministic and batch invariant.
     Returns ``out`` [T, H, D] bf16 (and ``idx`` int32, ``probs`` fp32 [T, H, K] if ``return_routing``).
+    EXPERIMENTAL ``ep_combine``: see :class:`EPCombineTarget`; ``out`` is then ``None`` (stored to the owners instead).
     """
     if x.dim() != 3 or x.dtype != torch.bfloat16 or not x.is_cuda:
         raise ValueError("x must be a bf16 CUDA tensor [T, H, D]")
@@ -235,9 +258,22 @@ def multi_head_latent_moe(
         swiglu_limit,
         **({"units": pair[0]} if units else {}),
     )
-    out = torch.empty((tokens * heads, dim), dtype=torch.bfloat16, device=device)
-    _combine_cute.combine(y, pos, probs, out)
-    out = out.view(tokens, heads, dim)
+    if ep_combine is not None:
+        _combine_cute.combine_to_owners(
+            y,
+            pos,
+            probs,
+            ep_combine.bases,
+            local_heads=heads,
+            heads=ep_combine.heads,
+            head0=ep_combine.head0,
+            tokens_per_rank=ep_combine.tokens_per_rank,
+        )
+        out = None
+    else:
+        out = torch.empty((tokens * heads, dim), dtype=torch.bfloat16, device=device)
+        _combine_cute.combine(y, pos, probs, out)
+        out = out.view(tokens, heads, dim)
     if return_routing:
         return out, idx.view(tokens, heads, top_k), probs.view(tokens, heads, top_k)
     return out
