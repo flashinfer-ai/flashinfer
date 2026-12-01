@@ -1378,6 +1378,13 @@ def _qk_rmsnorm_rope_append_init(
     }
 
 
+_qk_rmsnorm_rope_append_init._trace_init_const_axes = (  # type: ignore[attr-defined]
+    "num_q_heads",
+    "num_kv_heads",
+    "page_size",
+)
+
+
 qk_rmsnorm_rope_append_paged_kv_cache_trace = TraceTemplate(
     op_type="rope",
     name_prefix="qk_rmsnorm_rope_append_paged_kv_cache",

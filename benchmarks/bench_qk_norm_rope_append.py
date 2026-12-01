@@ -67,10 +67,14 @@ def main():
         def fused():
             flashinfer.qk_rmsnorm_rope_append_paged_kv_cache(**inputs, out_q=out)
 
+        initial_k = inputs["key_cache"].clone()
+        initial_v = inputs["value_cache"].clone()
         composed()
         expected_q = qn.clone()
         expected_k = inputs["key_cache"].clone()
         expected_v = inputs["value_cache"].clone()
+        inputs["key_cache"].copy_(initial_k)
+        inputs["value_cache"].copy_(initial_v)
         fused()
         torch.testing.assert_close(out, expected_q, rtol=0.008, atol=0.03125)
         torch.testing.assert_close(
