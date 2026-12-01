@@ -14,9 +14,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import contextlib
 import functools
 import math
 import os
+import time
 import weakref
 from dataclasses import dataclass, replace
 from typing import (
@@ -2901,9 +2903,19 @@ _CAKE_MLA_AUTO_OFFERS: Dict[
         ("mla_bf16_splitkv", 4096, 1, 1),
         ("mla_bf16_splitkv", 8192, 2, 7),
         ("mla_bf16_splitkv", 16384, 1, 3),
+        ("mla_bf16_splitkv", 32768, 2, 3),
         ("mla_bf16_vquarter", 128, 1, 15),
         ("mla_bf16_vquarter", 256, 1, 15),
         ("mla_bf16_vquarter", 512, 1, 15),
+    ),
+    ("sm_100a", 148, "bfloat16", 32, 1, True): (
+        ("mla_bf16_splitkv", 4096, 1, 1),
+        ("mla_bf16_splitkv", 8192, 2, 3),
+        ("mla_bf16_splitkv", 16384, 1, 3),
+        ("mla_bf16_splitkv", 32768, 1, 1),
+        ("mla_bf16_splitkv", 65536, 1, 3),
+        ("mla_bf16_splitkv", 131072, 1, 1),
+        ("mla_bf16_vquarter", 1024, 8, 15),
     ),
     ("sm_100a", 148, "bfloat16", 32, 2, False): (
         ("mla_bf16_clc", 512, 64, 127),
@@ -2913,9 +2925,14 @@ _CAKE_MLA_AUTO_OFFERS: Dict[
         ("mla_bf16_splitkv", 4096, 2, 3),
         ("mla_bf16_splitkv", 8192, 1, 3),
         ("mla_bf16_splitkv", 16384, 2, 3),
+        ("mla_bf16_splitkv", 32768, 2, 3),
         ("mla_bf16_vquarter", 128, 1, 7),
         ("mla_bf16_vquarter", 256, 1, 7),
         ("mla_bf16_vquarter", 512, 1, 7),
+    ),
+    ("sm_100a", 148, "bfloat16", 32, 2, True): (
+        ("mla_bf16_splitkv", 4096, 2, 3),
+        ("mla_bf16_splitkv", 8192, 1, 3),
     ),
     ("sm_100a", 148, "bfloat16", 64, 1, False): (
         ("mla_bf16_splitkv", 4096, 1, 1),
@@ -2925,13 +2942,27 @@ _CAKE_MLA_AUTO_OFFERS: Dict[
         ("mla_bf16_vquarter", 256, 1, 15),
         ("mla_bf16_vquarter", 512, 1, 15),
     ),
+    ("sm_100a", 148, "bfloat16", 64, 1, True): (
+        ("mla_bf16_splitkv", 4096, 1, 1),
+        ("mla_bf16_splitkv", 8192, 1, 3),
+        ("mla_bf16_splitkv", 16384, 1, 1),
+        ("mla_bf16_splitkv", 32768, 1, 1),
+        ("mla_bf16_splitkv", 65536, 1, 1),
+        ("mla_bf16_vquarter", 1024, 8, 15),
+    ),
     ("sm_100a", 148, "bfloat16", 64, 2, False): (
         ("mla_bf16_splitkv", 4096, 2, 3),
         ("mla_bf16_splitkv", 8192, 1, 3),
         ("mla_bf16_splitkv", 16384, 1, 3),
+        ("mla_bf16_splitkv", 32768, 2, 3),
         ("mla_bf16_vquarter", 128, 1, 7),
         ("mla_bf16_vquarter", 256, 1, 7),
         ("mla_bf16_vquarter", 512, 1, 7),
+    ),
+    ("sm_100a", 148, "bfloat16", 64, 2, True): (
+        ("mla_bf16_splitkv", 4096, 2, 3),
+        ("mla_bf16_splitkv", 8192, 1, 3),
+        ("mla_bf16_splitkv", 16384, 1, 1),
     ),
     ("sm_100a", 148, "float8_e4m3fn", 64, 1, False): (
         ("mla_fp8_page64_pdl", 128, 16, 63),
@@ -2962,6 +2993,13 @@ _CAKE_MLA_AUTO_OFFERS: Dict[
         ("mla_bf16_vquarter", 512, 1, 15),
         ("mla_bf16_vquarter", 1024, 8, 15),
     ),
+    ("sm_103a", 152, "bfloat16", 32, 1, True): (
+        ("mla_bf16_splitkv", 4096, 1, 1),
+        ("mla_bf16_splitkv", 8192, 2, 7),
+        ("mla_bf16_splitkv", 16384, 1, 1),
+        ("mla_bf16_splitkv", 32768, 1, 1),
+        ("mla_bf16_vquarter", 1024, 8, 15),
+    ),
     ("sm_103a", 152, "bfloat16", 32, 2, False): (
         ("mla_bf16_clc", 1024, 64, 127),
         ("mla_bf16_clc", 2048, 64, 255),
@@ -2975,14 +3013,27 @@ _CAKE_MLA_AUTO_OFFERS: Dict[
         ("mla_bf16_vquarter", 256, 1, 7),
         ("mla_bf16_vquarter", 512, 1, 7),
     ),
+    ("sm_103a", 152, "bfloat16", 32, 2, True): (
+        ("mla_bf16_splitkv", 4096, 2, 3),
+        ("mla_bf16_splitkv", 8192, 2, 3),
+        ("mla_bf16_splitkv", 524288, 1, 1),
+    ),
     ("sm_103a", 152, "bfloat16", 64, 1, False): (
         ("mla_bf16_splitkv", 4096, 1, 1),
+        ("mla_bf16_splitkv", 8192, 1, 1),
         ("mla_bf16_splitkv", 8192, 4, 7),
         ("mla_bf16_splitkv", 16384, 1, 1),
         ("mla_bf16_splitkv", 16384, 4, 7),
         ("mla_bf16_vquarter", 128, 1, 15),
         ("mla_bf16_vquarter", 256, 1, 15),
         ("mla_bf16_vquarter", 512, 1, 15),
+        ("mla_bf16_vquarter", 1024, 8, 15),
+    ),
+    ("sm_103a", 152, "bfloat16", 64, 1, True): (
+        ("mla_bf16_splitkv", 4096, 1, 1),
+        ("mla_bf16_splitkv", 8192, 1, 1),
+        ("mla_bf16_splitkv", 16384, 1, 1),
+        ("mla_bf16_splitkv", 32768, 1, 1),
         ("mla_bf16_vquarter", 1024, 8, 15),
     ),
     ("sm_103a", 152, "bfloat16", 64, 2, False): (
@@ -2996,6 +3047,11 @@ _CAKE_MLA_AUTO_OFFERS: Dict[
         ("mla_bf16_vquarter", 256, 1, 7),
         ("mla_bf16_vquarter", 512, 1, 7),
         ("mla_bf16_vquarter", 1024, 4, 7),
+    ),
+    ("sm_103a", 152, "bfloat16", 64, 2, True): (
+        ("mla_bf16_splitkv", 8192, 2, 3),
+        ("mla_bf16_splitkv", 16384, 1, 1),
+        ("mla_bf16_splitkv", 524288, 1, 1),
     ),
     ("sm_103a", 152, "float8_e4m3fn", 64, 1, False): (
         ("mla_fp8_page64_pdl", 128, 16, 63),
@@ -3970,11 +4026,12 @@ class _CakeTrtllmMlaBlackwellRunner(TunableRunner):
         ):
             return []
         winner = self._incumbent.profile_winner(profile)
-        if winner is None:
+        if winner is None or not self._serves_bucket(
+            inputs, inputs[0].size(0), profile
+        ):
             return []
-        return (
-            [winner] if self._serves_bucket(inputs, inputs[0].size(0), profile) else []
-        )
+        self._incumbent.cool_down_once(inputs)
+        return [winner]
 
     def validate_tactic(self, inputs, tactic) -> bool:
         """Whether a cached Cake choice launches for these inputs now and still
@@ -4146,6 +4203,9 @@ class _MlaStageOneWinnerRunner(TunableRunner):
     profile's bucket: a profile without Cake has nothing to compare, so it is
     not timed. Its cache key covers the first-stage runners and their
     cache-key extras.
+
+    While the second stage tunes, the first profile either candidate offers
+    starts with the second stage's cool-down (``cool_down_once``).
     """
 
     def __init__(
@@ -4162,6 +4222,21 @@ class _MlaStageOneWinnerRunner(TunableRunner):
         # The batches (profile opt values) the second stage times now; ``None``:
         # every batch. See ``_mla_cake_stage_two_tune``.
         self._timed_batches: Optional[FrozenSet[int]] = None
+
+    # Whether the second stage still waits for the GPU before it times its
+    # first bucket (``cool_down_once``). Set only by
+    # ``_mla_cake_stage_two_tune``; a class default, so a lookup assigns nothing.
+    _cool_down_pending = False
+
+    def cool_down_once(self, inputs) -> None:
+        """Before the first bucket the second stage times in this tuning,
+        waits for the GPU to leave the state the first stage's profiling left
+        it in (``_mla_cake_cool_down``). Both candidates call it when they
+        offer a bucket, before either is timed there, so whichever the tuner
+        times first is timed after the wait; later buckets do not wait."""
+        if self._cool_down_pending:
+            self._cool_down_pending = False
+            _mla_cake_cool_down(inputs[0].device)
 
     def _lookup(self, tuner: AutoTuner, config: TuningConfig, shapes, profile):
         """The first stage's lookup of ``shapes`` (under ``tuner._lock``)."""
@@ -4244,6 +4319,7 @@ class _MlaStageOneWinnerRunner(TunableRunner):
             and not self._cake._serves_bucket(inputs, inputs[0].size(0), profile)
         ):
             return []
+        self.cool_down_once(inputs)
         return [winner]
 
     def validate_tactic_for_profile(self, inputs, tactic, profile) -> bool:
@@ -4460,6 +4536,92 @@ def _mla_cake_stage_two_runners(
     return [cake, incumbent]
 
 
+# The second stage's cool-down (``_mla_cake_cool_down``). The first stage
+# profiles its largest buckets right before the second stage; on GB300 that
+# leaves the GPU under its software power cap (about 1.1 GHz instead of about
+# 2 GHz), and both second-stage candidates then measure about 1.6x slower,
+# which turns a sub-microsecond margin into noise. A served call never runs in
+# that state. The wait polls NVML every ``_MLA_CAKE_COOL_DOWN_POLL_S`` until
+# ``_MLA_CAKE_COOL_DOWN_CLEAR_POLLS`` consecutive polls show no software power
+# cap, for at most ``_MLA_CAKE_COOL_DOWN_MAX_S``; where NVML cannot read the
+# device's clock event reasons (no pynvml, or a MIG instance, where the query
+# is not supported) it sleeps ``_MLA_CAKE_COOL_DOWN_S`` instead.
+_MLA_CAKE_COOL_DOWN_S = 0.5
+_MLA_CAKE_COOL_DOWN_POLL_S = 0.01
+_MLA_CAKE_COOL_DOWN_CLEAR_POLLS = 2
+_MLA_CAKE_COOL_DOWN_MAX_S = 2.0
+# nvmlClocksEventReasonSwPowerCap (nvmlClocksThrottleReasonSwPowerCap).
+_NVML_SW_POWER_CAP = 0x4
+# Whether this process already warned that the GPU stayed power-capped for the
+# whole wait (logged once per process; later ones at debug level).
+_MLA_CAKE_COOL_DOWN_WARNED = [False]
+
+
+def _mla_cake_cool_down(device: torch.device) -> None:
+    """Waits for the GPU of ``device`` to leave the power-capped state the
+    first stage's profiling leaves it in (see the constants above): after the
+    work queued on the device finishes, it polls NVML on the host
+    (``_mla_cake_wait_for_power_cap``), or sleeps a fixed time where NVML
+    cannot read the device's clock event reasons. A CPU device does not wait.
+    Only the second stage's tuning calls it, once per
+    ``_mla_cake_stage_two_tune`` that times a bucket
+    (``_MlaStageOneWinnerRunner.cool_down_once``); a lookup never does, and no
+    call during stream capture does (the tuner times nothing then)."""
+    if device.type != "cuda":
+        return
+    torch.cuda.synchronize(device)
+    if not _mla_cake_wait_for_power_cap(device):
+        time.sleep(_MLA_CAKE_COOL_DOWN_S)
+
+
+def _mla_cake_wait_for_power_cap(device: torch.device) -> bool:
+    """The NVML wait of ``_mla_cake_cool_down``. ``False`` when NVML
+    cannot read the device's clock event reasons (no pynvml, or a MIG
+    instance, where the query is not supported); the caller then sleeps the
+    fixed time. The device is found by its UUID, so a ``CUDA_VISIBLE_DEVICES``
+    order does not matter. NVML is initialized for each wait, and the longest
+    wait (``_MLA_CAKE_COOL_DOWN_MAX_S``) counts from before that
+    initialization."""
+    start = time.monotonic()
+    try:
+        import pynvml
+
+        from ..cake_locality import _nvml_uuid
+
+        index = torch.cuda.current_device() if device.index is None else device.index
+        uuid = _nvml_uuid(index)
+        pynvml.nvmlInit()
+    except Exception:  # noqa: BLE001 - no NVML: the fixed wait
+        return False
+    try:
+        handle = pynvml.nvmlDeviceGetHandleByUUID(uuid)
+        read_reasons = getattr(pynvml, "nvmlDeviceGetCurrentClocksEventReasons", None)
+        if read_reasons is None:
+            # The older name of the same query (deprecated by newer NVML).
+            read_reasons = pynvml.nvmlDeviceGetCurrentClocksThrottleReasons
+        clear = 0
+        while True:
+            clear = 0 if read_reasons(handle) & _NVML_SW_POWER_CAP else clear + 1
+            if clear >= _MLA_CAKE_COOL_DOWN_CLEAR_POLLS:
+                return True
+            if time.monotonic() - start >= _MLA_CAKE_COOL_DOWN_MAX_S:
+                warned = _MLA_CAKE_COOL_DOWN_WARNED[0]
+                _MLA_CAKE_COOL_DOWN_WARNED[0] = True
+                (logger.debug if warned else logger.warning)(
+                    "[MLA] the GPU stayed power-capped for %.1f s; the Cake "
+                    "candidate is timed against the first stage's winner in "
+                    "that state",
+                    _MLA_CAKE_COOL_DOWN_MAX_S,
+                )
+                return True
+            time.sleep(_MLA_CAKE_COOL_DOWN_POLL_S)
+    except Exception:  # noqa: BLE001 - unreadable reasons: the fixed wait
+        return False
+    finally:
+        with contextlib.suppress(Exception):
+            pynvml.nvmlShutdown()
+
+
 def _mla_cake_stage_two_tune(
     tuner: AutoTuner,
     pair: List[TunableRunner],
@@ -4487,9 +4649,20 @@ def _mla_cake_stage_two_tune(
     every cache key are the ones a single ``choose_one`` uses; with one
     tolerance for every bucket it is that single ``choose_one``. Inside an
     ``autotune_v2`` context (where the first-stage winner is the first
-    candidate) the tuner's own tolerance decides, as for other ops."""
+    candidate) the tuner's own tolerance decides, as for other ops.
+
+    Before the first bucket it times (a cache miss Cake is offered in), it
+    waits once for the GPU to leave the power-capped state the first stage's
+    profiling leaves it in (``_mla_cake_cool_down``), so both candidates are
+    timed in the state a served call runs in. A call whose buckets are all
+    cached times nothing and does not wait. The wait (at most a few seconds,
+    tuning only) runs under the tuner's lock, as the timing does."""
     if tuner._in_v2_context:
-        return tuner.choose_one(_MLA_CAKE_MARGIN_OP, pair, config, inputs)
+        try:
+            incumbent._cool_down_pending = True
+            return tuner.choose_one(_MLA_CAKE_MARGIN_OP, pair, config, inputs)
+        finally:
+            incumbent._cool_down_pending = False
     # choose_one tunes under the tuner's lock (an RLock); holding it across
     # the passes keeps another thread from changing the winners between them.
     with tuner._lock:
@@ -4517,6 +4690,7 @@ def _mla_cake_stage_two_tune(
         top = stack[-1] if stack else (None, False, None, None)
         selection: Tuple[TunableRunner, Any] = (pair[0], -1)
         try:
+            incumbent._cool_down_pending = True
             for tolerance, batches in tolerances:
                 incumbent._timed_batches = batches
                 pushed = tolerance != default
@@ -4533,6 +4707,7 @@ def _mla_cake_stage_two_tune(
                         stack.pop()
         finally:
             incumbent._timed_batches = None
+            incumbent._cool_down_pending = False
         return selection
 
 
@@ -4556,8 +4731,8 @@ def _mla_cake_stage_two(
     on every Cake miss, and when tuning the second stage fails).
 
     While tuning outside stream capture it times the buckets within
-    ``batch_ranges`` (``_mla_cake_stage_two_tune``); otherwise, and during
-    capture, it only looks up. The
+    ``batch_ranges`` (``_mla_cake_stage_two_tune``, after one cool-down of the
+    GPU when it times any); otherwise, and during capture, it only looks up. The
     first stage's lookup records the call in ``autotune_v2`` replay
     diagnostics; the second stage's lookups are not recorded, and a miss
     under strict replay runs the first stage's winner instead of raising.
@@ -7622,3 +7797,50 @@ def xqa_batch_decode_with_kv_cache_mla(
         "xqa_batch_decode_mla", [backend], _XQA_MLA_TUNING_CONFIG, inputs
     )
     return runner(inputs, tactic=tactic)
+
+
+@flashinfer_experimental_api(
+    feature="Cake MLA decode over the TensorRT-LLM fp4_mla cache (SM100/SM103)"
+)
+def prepare_fp4_mla_decode(
+    *,
+    batch: int,
+    q_len: int,
+    num_heads: int,
+    page_table_width: int,
+    device: Optional[torch.device] = None,
+    max_splits: int = 16,
+    max_kv: Optional[int] = None,
+    backend: str = "cake",
+):
+    """Plan an MLA decode over TensorRT-LLM's ``fp4_mla`` KV cache.
+
+    Returns a runner for one bucket (``batch`` requests of ``q_len`` query
+    tokens and ``num_heads`` heads, at most 128, over a page table
+    ``page_table_width`` pages wide) on ``device``; calling it with the
+    layer's cache views (the KV pages, their K scales and the MLA V-scale
+    pool), the step's prequantized query and scales, the page table, the KV
+    lengths and the FP32 global scales writes the caller-owned
+    BF16 output ``[batch * q_len * num_heads, 512]`` with no CUDA allocation.
+    The decode reads its V scales from the V-scale pool (TensorRT-LLM's
+    ``v_pool``: 4,096-byte pages at a 4,096-byte stride, addressed by the page
+    ids of the KV pages); a pool in any other layout is refused.
+    ``max_kv``, when given, bounds every KV length of every call of the
+    runner (it selects the decode build, never the split count).
+    Requires compute capability 10.0 or 10.3.  See
+    ``flashinfer/experimental/cake_fp4_mla_decode/README.md``.
+    """
+    if backend != "cake":
+        raise ValueError("The fp4_mla cache decode currently supports backend='cake'")
+    from ..experimental.cake_fp4_mla_decode.cake_backend import plan_fp4_mla_decode
+
+    return plan_fp4_mla_decode(
+        batch=batch,
+        q_len=q_len,
+        num_heads=num_heads,
+        page_table_width=page_table_width,
+        device=device,
+        max_splits=max_splits,
+        max_kv=max_kv,
+        backend="cake",
+    )
