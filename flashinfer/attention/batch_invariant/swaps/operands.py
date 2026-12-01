@@ -61,7 +61,13 @@ REGS_CORRECTION_SWAPS = 128
 REGS_SOFTMAX_SWAPS = 152  # per softmax warpgroup (n_pad scores + the row chains); the launch allocation is 65536 / 512 = 128
 REGS_OTHER_SWAPS = 56  # the MMA / load / empty warpgroup: 2 x 152 + 128 + 56 = 488 <= 512 per lane-slot
 
-# named barriers (0 = the CTA barrier, 1 free; the row body's ids are not shared with this kernel)
+GRAN = 8  # bf16 per 16-byte granule: what one copy of a gather thread moves and the SW128 swizzle permutes inside a line
+IDX_TILES = 4  # tiles whose page offsets the gather body keeps staged in shared memory
+GATHER_WARPS = 8
+GATHER_K_BOX_KEYS = 96  # keys of a K slot the TMA boxes keep under the gather body; the gather warps copy the others and V
+
+# named barriers (0 = the CTA barrier; the row body's ids are not shared with this kernel)
+BAR_GATHER = 1  # the gather warps: a tile's page offsets are staged
 BAR_TMEM_ALLOC = 2
 BAR_CORRECTION = 3
 BAR_SOFTMAX = 4  # (+ warpgroup index: 4, 5) the softmax warpgroup's row-maximum exchange (the top two levels of the key tree)
