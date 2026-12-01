@@ -4168,12 +4168,17 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     or self._qo_indptr_buf.dtype == torch.int32
                 )
                 # A captured wrapper without caller block tables owns one row per
-                # request as wide as the padded reserved-index capacity.
+                # request, as wide as the padded reserved-index capacity or the
+                # declared KV bucket, whichever is larger.
                 and (
                     not self.is_cuda_graph_enabled
                     or block_tables is not None
                     or batch_size
-                    * (1 << max(self._paged_kv_indices_buf.numel() - 1, 0).bit_length())
+                    * max(
+                        1
+                        << max(self._paged_kv_indices_buf.numel() - 1, 0).bit_length(),
+                        (1 << max(int(max_kv_len) - 1, 0).bit_length()) // page_size,
+                    )
                     * 4
                     <= _CUDNN_OWNED_BLOCK_TABLE_BYTES
                 )

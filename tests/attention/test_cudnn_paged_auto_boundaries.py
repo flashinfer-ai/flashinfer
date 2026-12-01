@@ -250,7 +250,16 @@ def test_captured_replan_across_kv_bucket():
     capture = torch.cuda.CUDAGraph()
     with torch.cuda.graph(capture):
         wrapper.run(q, kv, out=out)
+    # The owned table already covers the next bucket, so this replan does not
+    # raise. A capture is valid only within its own declaration: check eagerly,
+    # then capture again.
     expected = plan(32784)
+    out.fill_(torch.nan)
+    wrapper.run(q, kv, out=out)
+    torch.testing.assert_close(out, expected, atol=0.02, rtol=0.02)
+    capture = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(capture):
+        wrapper.run(q, kv, out=out)
     out.fill_(torch.nan)
     capture.replay()
     torch.testing.assert_close(out, expected, atol=0.02, rtol=0.02)
@@ -289,6 +298,13 @@ def test_owned_block_table_budget():
     )
     wrapper = _graph_wrapper(batch, capacity)
     wrapper.plan(*args, **kwargs)
+    assert wrapper._backend == "fa2"
+    # A small reservation with a large declared KV bucket is charged the bucket.
+    wrapper = _graph_wrapper(batch, batch * pages)
+    wrapper.plan(*args, **kwargs, max_sequence_kv=nk)
+    assert wrapper._backend == "cudnn"
+    wrapper = _graph_wrapper(batch, batch * pages)
+    wrapper.plan(*args, **kwargs, max_sequence_kv=1 << 25)
     assert wrapper._backend == "fa2"
     table = torch.arange(batch * pages, device="cuda", dtype=torch.int32).view(
         batch, pages
