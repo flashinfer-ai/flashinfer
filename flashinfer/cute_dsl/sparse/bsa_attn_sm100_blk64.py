@@ -90,7 +90,7 @@ def bsa_attn_sm100_blk64_fwd(
             Shapes [Nk], [B,Nk] and [B,H,Nk] are accepted.
         q2k_block_nums: Per-(batch, head, q_block) number of KV blocks to attend to,
             (batch, num_heads, num_q_blocks) int32.  When None, uses fixed block_sparse_num.
-        softmax_scale: Softmax scale (default: 1/sqrt(head_dim)).
+        softmax_scale: Softmax scale (default: 1/sqrt(head_dim)). Zero is unsupported.
         return_lse: Whether to return log-sum-exp.
         out: Pre-allocated output tensor (batch, seqlen_q, num_heads, head_dim).
         lse: Pre-allocated LSE tensor (batch, num_heads, seqlen_q).
@@ -185,6 +185,9 @@ def bsa_attn_sm100_blk64_fwd(
         )
         if result is not None:
             return result
+    if softmax_scale == 0.0:
+        raise ValueError("softmax_scale must be nonzero for the CuTe blk64 backend")
+
     if is_sage_fp8:
         assert k_scale is not None and v_scale is not None, "FP8 requires Q/K/V scales"
         assert q.dtype == torch.float8_e4m3fn, "FP8 inputs must use float8_e4m3fn"
