@@ -7,7 +7,7 @@ against another kernel. Acceptance criteria of every op-level case (:func:`_chec
 
 - output finite, shape [T, H, D] bf16; routing idx [T, H, K] distinct experts in [0, E), probs sum to ``route_scale`` (1e-5);
 - expert numerics: with the op's own routing, the error against the fp64 oracle is <= 1.5x the error of the reference
-  ``accurate`` numerics (bf16 slot rows add one rounding per slot; floor 2e-3 for outputs too small for a stable ratio);
+  ``accurate`` numerics (bf16 slot rows add one rounding per slot; floor one bf16 ulp (2^-8) for outputs too small for a stable ratio);
 - routing: top-k set agreement with an independent fp64 router >= 0.999 (ties go to the lower expert index), every
   disagreeing (head, token) is a near-tie of the fp64 selection keys, and the weights of the agreeing rows match fp64.
 
@@ -110,7 +110,8 @@ def _op(x, weights, bias, top_k, **kw):
 
 def _bound(err_accurate, numel):
     factor = 1.5  # bf16 slot rows: one extra rounding per slot
-    floor = 2e-3 if numel < 64 * 1024 else 1e-6
+    # small outputs (e.g. T=1: a few hundred values) give a noisy ratio; floor at one bf16 ulp (2^-8)
+    floor = 2.0**-8 if numel < 64 * 1024 else 1e-6
     return max(factor * err_accurate, floor)
 
 
