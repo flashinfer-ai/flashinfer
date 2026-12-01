@@ -6269,7 +6269,8 @@ def _page_tables(pr: Problem, slots, device):
 @needs_device
 @pytest.mark.parametrize("where", ["host", "device"])
 @pytest.mark.parametrize("D,page", [(128, 1), (128, 2), (128, 4), (256, 1)])
-def test_cuda_graph_fast_replan_key_counts(D, page, where):
+@pytest.mark.parametrize("body", ["auto", "gather", "swaps"])
+def test_cuda_graph_fast_replan_key_counts(D, page, where, body):
     """The key counts of a ``fast_decode_plan`` replan of a ``use_cuda_graph=True`` decode wrapper, against an eager wrapper
     on the same batch, bit for bit (output and LSE). A request without pages is a null row (zeros, LSE ``-inf``) at every
     page size, with the last-page lengths on the host or on the device. Last-page lengths on the host are read at every
@@ -6277,13 +6278,26 @@ def test_cuda_graph_fast_replan_key_counts(D, page, where):
     length 0 are ``(n - 1) * page_size`` keys. On the device they are read from page size 2 up; at page size 1 they are
     not (that would be a readback), and a request's key count is its page count: one page is one key and ``n`` pages are
     ``n`` keys, whatever the last-page length says. The host replans run under
-    ``torch.cuda.set_sync_debug_mode("error")``."""
+    ``torch.cuda.set_sync_debug_mode("error")``. ``body``: the decode body setting the wrapper is first planned under (the
+    default selection and each body forced); the launch keeps the body of that plan whatever keys a replan names, a
+    wrapper replanned through ``plan()`` with the same key counts has the same body and replays the same bits, and the
+    eager reference runs the Swaps body."""
     import functools
 
+    from flashinfer.attention.batch_invariant import engine
+
     pr = Problem([1] * 4, [600] * 4, 32, 8, D, page, seed=23)
-    gd = _GraphDecode(pr, 1, lse=True)
-    # the first plan and the capture
-    gd.check([300, 40, 129, 600], run_kw=dict(return_lse=True))
+    with engine.decode_body(body):
+        gd = _GraphDecode(pr, 1, lse=True)
+        # the first plan and the capture
+        gd.check([300, 40, 129, 600], run_kw=dict(return_lse=True))
+        # the same wrapper, replanned through plan() only
+        by_plan = _GraphDecode(pr, 1, lse=True)
+        by_plan.check([300, 40, 129, 600], run_kw=dict(return_lse=True))
+    fixed = gd.w._batch_invariant._fixed
+    assert fixed.body == by_plan.w._batch_invariant._fixed.body
+    if body != "auto":
+        assert fixed.body == body
     counted = where == "device" and page == 1  # the key count is the page count
 
     def canonical(keys):
@@ -6336,7 +6350,13 @@ def test_cuda_graph_fast_replan_key_counts(D, page, where):
         finally:
             torch.cuda.set_sync_debug_mode("default")
         out, lse = gd.replay()
-        rows, ref = _eager_decode(pr, gd.q, want, 1, run_kw=dict(return_lse=True))
+        assert gd.w._batch_invariant._fixed is fixed
+        with engine.decode_body("swaps"):
+            rows, ref = _eager_decode(pr, gd.q, want, 1, run_kw=dict(return_lse=True))
+        by_plan.plan(want, "plan")
+        assert all(
+            torch.equal(a, b) for a, b in zip(by_plan.replay(), (out, lse), strict=True)
+        ), (slots, how, want)
         null = torch.ones(out.shape[0], dtype=torch.bool, device=out.device)
         null[rows] = False
         assert torch.equal(out[rows], bits(ref[0])), (slots, how, want)
@@ -6359,6 +6379,68 @@ def test_cuda_graph_fast_replan_key_counts(D, page, where):
     assert torch.equal(bits(out[rows]), bits(ref[0]))
     assert torch.equal(bits(lse[rows]), bits(ref[1]))
     assert not bits(out[1]).any() and bool((lse[1] == float("-inf")).all())
+
+
+@needs_device
+@pytest.mark.parametrize("where", ["host", "device"])
+@pytest.mark.parametrize("page", [1, 4])
+def test_cuda_graph_refused_fast_replan_keeps_the_last_plan(page, where):
+    """A ``fast_decode_plan`` replan that is refused -- page-table metadata that is not one-dimensional, no last-page
+    lengths, and, where the lengths are read (on the host, or from page size 2 up), a length outside ``0..page_size`` or
+    one entry too few -- raises the typed error before anything is written: the wrapper keeps its plan, its page-table
+    buffers are untouched and a replay gives the last plan's bits, output and LSE. A good replan then follows."""
+    import functools
+
+    E = bi.BatchInvariantUnsupportedError
+    pr = Problem([1] * 4, [600] * 4, 32, 8, 128, page, seed=29)
+    gd = _GraphDecode(pr, 1, lse=True)
+    gd.check([300, 40, 129, 600], run_kw=dict(return_lse=True))
+    good = gd.replay()
+    planned = gd.w._batch_invariant._planned
+    buffers = [b.clone() for b in (gd.indptr_buf, gd.indices_buf, gd.last_buf)]
+    dev = "cpu" if where == "host" else pr.device
+    indptr, idx, last = (t.to(dev) for t in _prefix_tables(pr, [64, 500, 7, 200]))
+    opts = dict(
+        q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16, q_len_per_req=1
+    )
+    bad = [
+        (indptr, idx, last.reshape(-1, 1)),
+        (indptr, idx, last.reshape(1, -1)),
+        (indptr, idx.reshape(1, -1), last),
+        (indptr.reshape(1, -1), idx, last),
+        (indptr, idx, None),
+    ]
+    if where == "host" or page > 1:  # the lengths are read
+        bad.append((indptr, idx, torch.full_like(last, page + 1)))
+        bad.append((indptr, idx, -torch.ones_like(last)))
+        bad.append((indptr, idx, last[:-1]))
+    gd.w.begin_forward = functools.partial(flashinfer.decode.fast_decode_plan, gd.w)
+    for i, tables in enumerate(bad):
+        for planner in (
+            functools.partial(flashinfer.decode.fast_decode_plan, gd.w),
+            gd.w.begin_forward,
+        ):
+            with pytest.raises(E):
+                planner(
+                    *tables,
+                    pr.Hq,
+                    pr.Hkv,
+                    pr.D,
+                    pr.page,
+                    global_override_indptr_cpu=indptr.cpu().reshape(-1),
+                    **opts,
+                )
+            assert gd.w._batch_invariant._planned is planned, i
+            assert all(
+                torch.equal(a, b)
+                for a, b in zip(
+                    (gd.indptr_buf, gd.indices_buf, gd.last_buf), buffers, strict=True
+                )
+            ), i
+            assert all(
+                torch.equal(a, b) for a, b in zip(gd.replay(), good, strict=True)
+            ), i
+    gd.check([64, 500, 7, 200], "fast", run_kw=dict(return_lse=True))
 
 
 def test_fixed_launch_prefill_capacity_rule():
@@ -10068,6 +10150,79 @@ def test_cuda_graph_masked_prefill_rows_and_slots_without_a_key(lse):
             custom_mask=_flat(masks, pr.device),
             q_data_type=torch.bfloat16,
             kv_data_type=torch.bfloat16,
+        )
+    gp.launch()
+    torch.cuda.synchronize()
+    assert torch.equal(bits(gp.out), good)
+
+
+@needs_device
+@pytest.mark.parametrize("where", ["host", "device"])
+@pytest.mark.parametrize("masked", [False, True])
+def test_cuda_graph_prefill_reads_last_page_lengths_at_one_key_pages(masked, where):
+    """The paged prefill wrappers under ``use_cuda_graph=True`` have no fast replan: every ``plan()`` reads the last-page
+    lengths, on the host or on the device, at page size 1 as at any other, with and without a custom mask. ``n`` pages
+    with last-page length 0 are ``n - 1`` keys (the bits of an eager wrapper over those keys; a mask is sized for them),
+    a slot without rows whose one page holds no key is planned, and a slot with rows whose one page holds no key raises
+    and leaves the last plan's replay in place."""
+    E = bi.BatchInvariantUnsupportedError
+    pr = Problem([1] * 4, [600] * 4, 16, 8, 128, 1, seed=83)
+    gp = _GraphPrefillMasked(pr, 256, 1 << 18) if masked else _GraphPrefill(pr, 256)
+    dev = "cpu" if where == "host" else pr.device
+
+    def masks_of(q_lens, kv_lens, seed):
+        g = torch.Generator(device="cpu").manual_seed(seed)
+        return [
+            torch.rand(ql, kl, generator=g) < 0.5
+            for ql, kl in zip(q_lens, kv_lens, strict=True)
+        ]
+
+    def plan(q_lens, slots, masks):
+        qo = torch.tensor(
+            [sum(q_lens[:b]) for b in range(len(q_lens) + 1)],
+            dtype=torch.int32,
+            device=dev,
+        )
+        opts = dict(q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16)
+        if masked:
+            opts.update(custom_mask=_flat(masks, pr.device))
+        else:
+            opts.update(causal=True)
+        gp.w.plan(
+            qo, *_page_tables(pr, slots, dev), pr.Hq, pr.Hkv, pr.D, pr.page, **opts
+        )
+
+    def check(q_lens, slots, kv_lens, seed):
+        masks = masks_of(q_lens, kv_lens, seed)
+        plan(q_lens, slots, masks)
+        gp.launch()
+        torch.cuda.synchronize()
+        total = sum(q_lens)
+        if masked:
+            ref = _eager_masked(pr, gp.q, q_lens, kv_lens, masks)
+        else:
+            ref = _eager_prefill(pr, gp.q, q_lens, kv_lens)
+        assert torch.equal(bits(gp.out[:total]), bits(ref)), (q_lens, slots)
+        assert bool((gp.out[total:] == gp.JUNK).all()), (q_lens, slots)
+
+    q_lens, kv_lens = [16, 16, 16, 16], [300, 40, 129, 64]
+    first = masks_of(q_lens, kv_lens, 1)
+    if masked:
+        gp.check(q_lens, kv_lens, first)
+    else:
+        gp.check(q_lens, kv_lens)
+    # n pages whose last holds no key: n - 1 keys
+    check(q_lens, [(300, 1), (40, 1), (130, 0), (64, 1)], kv_lens, 2)
+    check(q_lens, [(301, 0), (40, 1), (129, 1), (65, 0)], kv_lens, 3)
+    # a slot without rows whose one page holds no key
+    check([16, 0, 16, 16], [(300, 1), (1, 0), (129, 1), (64, 1)], [300, 0, 129, 64], 4)
+    good = bits(gp.out).clone()
+    # a slot with rows whose one page holds no key
+    with pytest.raises(E):
+        plan(
+            q_lens,
+            [(300, 1), (1, 0), (129, 1), (64, 1)],
+            masks_of(q_lens, [300, 0, 129, 64], 5),
         )
     gp.launch()
     torch.cuda.synchronize()
