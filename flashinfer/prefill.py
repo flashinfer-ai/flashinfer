@@ -6011,6 +6011,9 @@ class BatchPrefillWithPagedKVCacheWrapper:
 
         native_candidate = (
             self._requested_backend == "auto"
+            # Eager qualification does not qualify the specialized kernel's
+            # fixed capture schedule for native FA3's metadata replans.
+            and not self.is_cuda_graph_enabled
             and _gqa_fp8q_contract_ok
             and not _gqa_ctx_fp8q_sm90_armed
             and planned_backend == auto_backend == "fa3"

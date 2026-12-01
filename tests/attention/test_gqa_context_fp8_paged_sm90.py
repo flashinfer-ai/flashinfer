@@ -1762,3 +1762,61 @@ def test_independent_wrappers_keep_queued_outputs_on_separate_streams():
     for dst, ref in zip(outputs, expected, strict=True):
         assert all(_matched_ratio(y, ref) >= MATCHED for y in dst)
         assert all(torch.equal(dst[0], y) for y in dst[1:])
+
+
+def test_auto_graph_in_qualified_eager_region_retains_native_replans(monkeypatch):
+    _sm90_or_skip()
+    device = torch.device("cuda:0")
+    actual_properties = torch.cuda.get_device_properties(device)
+
+    class AdmissionProperties:
+        # Exercise H200 admission on other SM90 test hosts as well. All CUDA
+        # execution and other device properties still belong to the actual GPU.
+        name = "NVIDIA H200"
+        multi_processor_count = 132
+        total_memory = 141 * 1024**3
+
+        def __getattr__(self, name):
+            return getattr(actual_properties, name)
+
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda *args: AdmissionProperties()
+    )
+    batch = _make_batch([2048, 1], [2048, 196608], device)
+    wrapper = _plan_wrapper(batch, device, use_cuda_graph=True, backend="auto")
+    kv = (batch["k_cache"], batch["v_cache"])
+    out = torch.empty_like(wrapper.run(batch["q"], kv))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        wrapper.run(batch["q"], kv, out=out)
+
+    # One fewer live KV token leaves the eager qualification region without
+    # changing any graph buffer capacity. Native FA3 supports this replan.
+    tail = batch["last_page_len"].clone()
+    tail[1] -= 1
+    wrapper.plan(
+        batch["qo_indptr"],
+        batch["kv_indptr"],
+        batch["kv_indices"],
+        tail,
+        H_QO,
+        H_KV,
+        HEAD_DIM,
+        PAGE,
+        causal=True,
+        q_data_type=torch.float8_e4m3fn,
+        kv_data_type=torch.float8_e4m3fn,
+        o_data_type=torch.bfloat16,
+    )
+    reference_batch = dict(batch, last_page_len=tail)
+    reference_wrapper = _plan_wrapper(reference_batch, device, backend="fa3")
+    expected = reference_wrapper.run(batch["q"], kv)
+    eager = wrapper.run(batch["q"], kv)
+    assert _matched_ratio(eager, expected) >= MATCHED
+    for _ in range(3):
+        out.fill_(17)
+        graph.replay()
+        assert torch.equal(out, eager)
+    assert not wrapper._gqa_ctx_fp8q_sm90_auto
+    assert getattr(wrapper, "_gqa_ctx_fp8q_sm90_capture_rows", None) is None
+    assert _gqa_ctx_fp8q_sm90_stats()["runs_dispatched_capturing"] == 0
