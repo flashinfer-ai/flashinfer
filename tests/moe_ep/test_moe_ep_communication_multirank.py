@@ -153,6 +153,153 @@ def test_dispatch_combine_matches_local_reference(backend, top_k):
 
 
 @pytest.mark.gpu_2
+@pytest.mark.parametrize("dispatch_format", [None, "NVFP4"])
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_dispatch_carries_extra_payloads(backend, dispatch_format):
+    """Extra payloads arrive with their tokens, bytes unchanged, alongside the
+    hidden states and scale factors; steps without them run in between. NVLink
+    one-sided takes them only on the fence protocol."""
+    import torch
+    import torch.distributed as dist
+
+    from flashinfer.fused_moe.api import QuantFormat
+    from flashinfer.moe_ep import BootstrapConfig, MoEEpCommParams, create_communication
+
+    rank, world_size = _init_dist()
+    num_experts = 4 * world_size
+    top_k, hidden, max_tokens_per_rank = 4, 2048, 32
+    quantized = dispatch_format is not None
+    # Each token's identity as int32 [source rank, token, token count, 7] and
+    # 48 opaque bytes.
+    extra_bytes = 4 * 4 + 48
+    options = {}
+    if backend != "nvlink_two_sided":
+        options["extra_payload_bytes_per_token"] = extra_bytes
+    if backend == "nvlink_one_sided":
+        options["sync_protocol"] = "fence"
+    config = _backend_config(backend, **options)
+
+    def rank_inputs(src):
+        """Every rank's inputs, reproducible on every rank."""
+        generator = torch.Generator().manual_seed(2468 + src)
+        n = int(torch.randint(1, max_tokens_per_rank + 1, (1,), generator=generator))
+        if quantized:
+            x = torch.randint(
+                0, 256, (n, hidden // 2), generator=generator, dtype=torch.uint8
+            )
+            scale = torch.randint(
+                0, 256, (n, hidden // 16), generator=generator, dtype=torch.uint8
+            )
+        else:
+            x = torch.randn(n, hidden, generator=generator).to(torch.bfloat16)
+            scale = None
+        topk_ids, topk_weights = _random_routing(n, num_experts, top_k, generator)
+        token = torch.arange(n, dtype=torch.int32)
+        identity = torch.stack(
+            [
+                torch.full_like(token, src),
+                token,
+                torch.full_like(token, n),
+                token * 0 + 7,
+            ],
+            -1,
+        )
+        opaque = torch.randint(0, 256, (n, 48), generator=generator, dtype=torch.uint8)
+        opaque[::3] = 0xFF
+        return {
+            "x": x.cuda(),
+            "scale": None if scale is None else scale.cuda(),
+            "topk_ids": topk_ids,
+            "topk_weights": topk_weights,
+            "extra": (identity.cuda(), opaque.cuda()),
+        }
+
+    inputs = [rank_inputs(src) for src in range(world_size)]
+    mine = inputs[rank]
+    step_max = max(len(r["x"]) for r in inputs)
+
+    comm = create_communication(
+        BootstrapConfig(world_size=world_size, rank=rank),
+        MoEEpCommParams(
+            num_experts=num_experts,
+            top_k=top_k,
+            max_tokens_per_rank=max_tokens_per_rank,
+            hidden_size=hidden,
+            dispatch_format=QuantFormat[dispatch_format] if quantized else None,
+        ),
+        config,
+    )
+    first_local = rank * comm.num_local_experts
+    # The tokens routed to this rank: (source rank, token) in order.
+    expected = sorted(
+        (src, token)
+        for src, r in enumerate(inputs)
+        for token, ids in enumerate(r["topk_ids"].tolist())
+        if any(e // comm.num_local_experts == rank for e in ids)
+    )
+    sources = torch.tensor([src for src, _ in expected], device="cuda")
+    tokens = torch.tensor([token for _, token in expected], device="cuda")
+
+    def reference(name, index=None):
+        """Rows of every rank's ``name`` input for the expected tokens."""
+        rows = [r[name] if index is None else r[name][index] for r in inputs]
+        offsets = torch.tensor([0] + [len(x) for x in rows], device="cuda").cumsum(0)
+        return torch.cat(rows)[offsets[sources] + tokens]
+
+    def as_bytes(x):
+        return x.contiguous().view(torch.uint8)
+
+    try:
+        for with_extra in (False, True, False, True):
+            received = comm.dispatch(
+                mine["x"],
+                mine["topk_ids"],
+                mine["topk_weights"],
+                hidden_states_scale=mine["scale"],
+                runtime_max_tokens_per_rank=step_max,
+                extra_payloads=mine["extra"] if with_extra else (),
+            )
+            rows = comm.ep_size * received.tokens_per_rank
+            if with_extra:
+                identity, opaque = received.extra_payloads
+                assert identity.shape == (rows, 4) and identity.dtype == torch.int32
+                assert opaque.shape == (rows, 48) and opaque.dtype == torch.uint8
+                # Rows that hold a token have one of this rank's experts.
+                ids = received.topk_ids.long()
+                holds_token = (
+                    (
+                        (ids >= first_local)
+                        & (ids < first_local + comm.num_local_experts)
+                    )
+                    .any(-1)
+                    .tolist()
+                )
+                source_token = [tuple(row[:2]) for row in identity.tolist()]
+                held = sorted(
+                    (row for row in range(rows) if holds_token[row]),
+                    key=source_token.__getitem__,
+                )
+                assert [source_token[row] for row in held] == expected
+                held = torch.tensor(held, device="cuda")
+                assert torch.equal(identity[held], reference("extra", 0))
+                assert torch.equal(opaque[held], reference("extra", 1))
+                assert torch.equal(
+                    as_bytes(received.hidden_states[held]), as_bytes(reference("x"))
+                )
+                if quantized:
+                    assert torch.equal(
+                        received.hidden_states_scale[held], reference("scale")
+                    )
+            else:
+                assert received.extra_payloads == ()
+            comm.combine(torch.zeros(rows, hidden, dtype=torch.bfloat16, device="cuda"))
+    finally:
+        torch.cuda.synchronize()
+        dist.barrier()
+        comm.destroy()
+
+
+@pytest.mark.gpu_2
 def test_dispatch_views_outlive_communication():
     """Retained dispatch views keep their descriptor and allocation alive."""
     import gc

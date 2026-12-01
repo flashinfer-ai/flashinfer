@@ -10,7 +10,7 @@ symmetric workspace grows with ``ep_size * max_tokens_per_rank``.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any, ClassVar, Optional
+from typing import TYPE_CHECKING, Any, ClassVar, Optional, Sequence
 
 from .....core.comm.communication import (
     MoEEpCommParams,
@@ -49,9 +49,10 @@ def _align(nbytes: int) -> int:
 class CakeAlltoAll(MoEEpCommunication):
     """Rank-major dispatch/combine with the generated Cake kernels.
 
-    ``hidden_states``, its optional scale factors, ``topk_ids`` and
-    ``topk_weights`` travel as payloads of a single dispatch. Received rows
-    beyond each source rank's token count get ``invalid_expert_id`` routing.
+    ``hidden_states``, its optional scale factors, ``topk_ids``,
+    ``topk_weights`` and ``extra_payloads`` travel as payloads of a single
+    dispatch, up to six of them. Received rows beyond each source rank's token
+    count get ``invalid_expert_id`` routing.
     """
 
     # Workspaces shared by instances with the same geometry, keyed by
@@ -220,6 +221,7 @@ class CakeAlltoAll(MoEEpCommunication):
         hidden_states_scale: "torch.Tensor | None" = None,
         runtime_max_tokens_per_rank: Optional[int] = None,
         eplb_local_stats: "torch.Tensor | None" = None,
+        extra_payloads: "Sequence[torch.Tensor]" = (),
         active_rank_mask: "torch.Tensor | None" = None,
     ) -> MoEEpDispatchResult:
         """See :meth:`MoEEpCommunication.dispatch`.
@@ -257,6 +259,8 @@ class CakeAlltoAll(MoEEpCommunication):
         payloads.append(topk_ids)
         if topk_weights is not None:
             payloads.append(topk_weights)
+        extra_index = len(payloads)
+        payloads.extend(extra_payloads)
         dispatch_end = state["payload_offset"] + self.ep_size * tokens_per_rank * sum(
             p.shape[1] * p.element_size() for p in payloads
         )
@@ -308,6 +312,7 @@ class CakeAlltoAll(MoEEpCommunication):
             else None,
             tokens_per_rank=tokens_per_rank,
             eplb_gathered_stats=eplb_gathered_stats,
+            extra_payloads=tuple(recv[extra_index:]),
         )
 
     def get_combine_input_buffer(self, dtype: "torch.dtype") -> "torch.Tensor":
