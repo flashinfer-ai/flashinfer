@@ -40,17 +40,20 @@ def test_sm107_in_cache_key_files():
 
 @pytest.mark.skipif(not _is_sm107(), reason="Requires an SM107 GPU")
 @pytest.mark.parametrize(
-    "res_dtype,alpha_val",
+    "res_dtype,alpha_val,global_sf",
     [
-        (torch.float16, 2.0**-16),
-        (torch.float16, 2.0**-26),
-        (torch.float16, 2000.0),  # Fits in FP16 (< 65504)
-        (torch.bfloat16, 2.0**-16),
-        (torch.bfloat16, 2.0**-26),
-        (torch.bfloat16, 68000.0),  # Valid in BF16 (max ~3.4e38), would overflow FP16
+        # Subnormal in FP16 (< 6.1e-5); loses precision if alpha is rounded to FP16
+        (torch.float16, 2.0**-16, 256.0),
+        # Underflows to exact 0.0 in FP16 (< 2^-24) if alpha is rounded to FP16
+        (torch.float16, 2.0**-26, 512.0),
+        # Overflows to +inf in FP16 (> 65504) if alpha is rounded to FP16, while final output stays finite
+        (torch.float16, 68000.0, 0.06),
+        (torch.bfloat16, 2.0**-16, 256.0),
+        (torch.bfloat16, 2.0**-26, 512.0),
+        (torch.bfloat16, 68000.0, 0.06),
     ],
 )
-def test_mm_fp4_sm107_alpha_extreme_values(res_dtype, alpha_val):
+def test_mm_fp4_sm107_alpha_extreme_values(res_dtype, alpha_val, global_sf):
     """Verify that extreme alpha scaling factors do not underflow or overflow in SM107 epilogue."""
     m, n, k = 128, 256, 256
     torch.manual_seed(107)
@@ -60,23 +63,30 @@ def test_mm_fp4_sm107_alpha_extreme_values(res_dtype, alpha_val):
 
     from flashinfer import SfLayout, nvfp4_quantize
 
-    a_global_sf = torch.tensor(1.0, device="cuda", dtype=torch.float32)
-    b_global_sf = torch.tensor(1.0, device="cuda", dtype=torch.float32)
+    a_global_sf = torch.tensor(global_sf, device="cuda", dtype=torch.float32)
+    b_global_sf = torch.tensor(global_sf, device="cuda", dtype=torch.float32)
 
     a_fp4, a_sf = nvfp4_quantize(
-        a.to(torch.bfloat16), a_global_sf, sfLayout=SfLayout.layout_128x4, do_shuffle=False
+        a.to(torch.bfloat16),
+        a_global_sf,
+        sfLayout=SfLayout.layout_128x4,
+        do_shuffle=False,
     )
     b_fp4, b_sf = nvfp4_quantize(
-        b.to(torch.bfloat16), b_global_sf, sfLayout=SfLayout.layout_128x4, do_shuffle=False
+        b.to(torch.bfloat16),
+        b_global_sf,
+        sfLayout=SfLayout.layout_128x4,
+        do_shuffle=False,
     )
 
+    alpha = torch.tensor(alpha_val, device="cuda", dtype=torch.float32)
     res = torch.empty((m, n), device="cuda", dtype=res_dtype)
     mm_fp4(
         a_fp4,
         b_fp4.T,
         a_sf,
         b_sf.T,
-        alpha=alpha_val,
+        alpha=alpha,
         out_dtype=res_dtype,
         out=res,
         block_size=16,
@@ -85,11 +95,15 @@ def test_mm_fp4_sm107_alpha_extreme_values(res_dtype, alpha_val):
         use_nvfp4=True,
     )
 
-    assert torch.isfinite(res).all(), f"Found non-finite values in output with alpha={alpha_val}"
-    assert not (res == 0).all(), f"Output underflowed to all zeros with alpha={alpha_val}"
+    assert torch.isfinite(res).all(), (
+        f"Found non-finite values in output with alpha={alpha_val}"
+    )
+    assert not (res == 0).all(), (
+        f"Output underflowed to all zeros with alpha={alpha_val}"
+    )
 
     # Verify numerical alignment against scaled reference
-    ref = (torch.mm(a, b.T) * alpha_val).to(res_dtype)
+    ref = (torch.mm(a, b.T) * (global_sf * global_sf * alpha_val)).to(res_dtype)
     cos_sim = torch.nn.functional.cosine_similarity(
         res.float().reshape(-1), ref.float().reshape(-1), dim=0
     )
