@@ -14,6 +14,7 @@ from flashinfer.logits_processor import (
     TopK,
     TopP,
 )
+from flashinfer.logits_processor.operators import FusedProbsTopKTopPSampleOp
 
 
 def normal_distribution(std):
@@ -48,6 +49,18 @@ def get_generators():
 
 class TestLogitsPipeCompilation:
     """Test LogitsPipe with compile=True vs compile=False"""
+
+    @pytest.mark.parametrize("deterministic", [False, True])
+    def test_joint_topk_topp_sampling_deterministic(self, deterministic):
+        pipe = LogitsPipe(
+            [TopK(joint_topk_topp=True), TopP(), Sample(deterministic=deterministic)],
+            input_type=TensorType.PROBS,
+        )
+
+        assert pipe.compiled_ops is not None
+        (op,) = pipe.compiled_ops
+        assert isinstance(op, FusedProbsTopKTopPSampleOp)
+        assert op.default_params["deterministic"] is deterministic
 
     @pytest.mark.parametrize("batch_size", [1, 99, 989])
     @pytest.mark.parametrize("vocab_size", [111, 32000, 128256])

@@ -80,6 +80,14 @@ def build_topp_sampling(window: List[Op]) -> Op:
     return FusedProbsTopPSampleOp(deterministic=deterministic)
 
 
+def build_joint_topk_topp_sampling(window: List[Op]) -> Op:
+    sampling_op = window[2]
+    deterministic = getattr(sampling_op, "default_params", {}).get(
+        "deterministic", True
+    )
+    return FusedProbsTopKTopPSampleOp(deterministic=deterministic)
+
+
 def build_minp_sampling(window: List[Op]) -> Op:
     sampling_op = window[1]
     deterministic = getattr(sampling_op, "default_params", {}).get(
@@ -99,7 +107,7 @@ def get_default_fusion_rules() -> List[FusionRule]:
         FusionRule(
             pattern=(ProbsTopKOp, TopPOp, ProbsSampleOp),
             guard=joint_topk_topp_sampleprobs_guard,
-            build=lambda window: FusedProbsTopKTopPSampleOp(),
+            build=build_joint_topk_topp_sampling,
             prio=100,
         ),
         FusionRule(
