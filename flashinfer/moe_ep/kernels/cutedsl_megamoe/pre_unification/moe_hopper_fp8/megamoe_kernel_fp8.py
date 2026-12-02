@@ -696,11 +696,10 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
             + _round_up(pull_buffer_bytes, 128)
         )
         if self.token_comm.early_return:
-            # ret_mbar[Int64, stages] + ret_buffer of the early return's reduce
-            # (plus up to 128 B of padding before the 128-byte-aligned buffer).
+            # ret_mbar[Int64, stages] (ret_buffer aliases pull_buffer;
+            # pull_buffer_bytes() already covers max(pull, ret_buffer)).
             total += (
                 _round_up(self.token_comm.gin_reduce_stages * 8, 16)
-                + _round_up(self.token_comm.ret_buffer_bytes(), 128)
                 + 128
             )
         if self.token_back_standalone:

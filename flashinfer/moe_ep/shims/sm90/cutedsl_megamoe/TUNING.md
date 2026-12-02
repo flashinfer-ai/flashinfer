@@ -1059,6 +1059,20 @@ Same-node 2-round reversed A/B on 2 x 8 H100 80GB HBM3 (1980 MHz, 400G NDR IB,
   `546.0 -> 496.0 µs` (-9.2%), T2048 `913.6 -> 842.3` (-7.8%), T4096
   `1745.1 -> 1538.7` (-11.8%), T8192 `3362.0 -> 3015.2` (-10.3%), T16384
   `5915.7 -> 5808.7` (-1.8%), T32768 `12742.9 -> 12247.4` (-3.9%).
+* **Internode `dispatch_pull_gin` pass-direct indexing, per-pass release flush,
+  and 4-deep pipelined ring pull (2026-12-02, 2 x 8 H100 NDR IB).**
+  Pass-direct indexing eliminates 3x wasted `Pull.ChooseToken` scans across
+  the 3 pull passes and per-pass `flag_tracker.fire()` flushes pass0/pass1
+  tail tiles immediately; for narrow rows (`hidden_bytes <= 4096` from
+  `T >= 512`), a 4-deep TMA token+SF pull ring with lane-queued weight LDGs
+  shares SMEM with `ret_buffer` (zero SMEM increase).  Validated with 21/21
+  internode bitwise+oracle tests passing.  Qwen3.8 Flash Next EP16 vs the
+  post-heuristic baseline: T128 `268.5 -> 253.9 µs` (-5.5%, d1), T256
+  `317.2 -> 304.0` (-4.2%, d1), T512 `430.7 -> 408.5` (-5.2%, d4), T1024
+  `776.9 -> 723.6` (-6.9%), T2048 `1253.5 -> 1142.8` (-8.8%), T4096
+  `2174.7 -> 1974.2` (-9.2%), T8192 `4009.6 -> 3637.5` (-9.3%), T16384
+  `7694.9 -> 6990.0` (-9.2%), T32768 `14889.3 -> 13637.2` (-8.4%, now +9.1%
+  over EP8).
 
 ## Next levers
 

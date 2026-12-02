@@ -1344,7 +1344,35 @@ class TokenInPullTokenBackPush:
         if dispatch_pull_batch and (dispatch_pull_depth == 1 or flag_batch != 1):
             raise ValueError("Batched pull retirement requires depth > 1 and flag_batch == 1.")
         self.dispatch_pull_batch = bool(dispatch_pull_batch)
-        self.num_pull_barriers = max(self.num_dispatch_warps, dispatch_pull_depth)
+        # Pipelined multi-row ring in dispatch_pull_gin (internode rail-proxy):
+        # overlaps NVLink TMA token + SF loads and lane-queued weight LDGs across
+        # ``gin_pull_depth`` in-flight rows while sharing SMEM with early-return.
+        import os as _os
+        gin_pull_depth = 1
+        self.gin_pull_sf_tma = False
+        self.gin_pull_slot_bytes = self.hidden_bytes
+        if (
+            self.rail_proxy_gin
+            and active_dispatch_warps == 1
+            and not grouped_token_back
+            and not self.sf_atom_swizzled
+            and (self.sf_uint32_per_token == 0 or (self.sf_uint32_per_token * 4) % 16 == 0)
+        ):
+            _env_d = _os.environ.get("FLASHINFER_MOE_EP_GIN_PULL_DEPTH", "")
+            _d = (
+                int(_env_d)
+                if _env_d
+                else (4 if (self.hidden_bytes <= 4096 and self.max_tokens_per_rank >= 512) else 1)
+            )
+            if _d > 1:
+                if _d not in (2, 4, 8):
+                    raise ValueError(f"gin_pull_depth must be 1, 2, 4, or 8; got {_d}")
+                gin_pull_depth = _d
+                self.gin_pull_sf_tma = self.sf_uint32_per_token > 0
+                _sf_b = self.sf_uint32_per_token * 4 if self.gin_pull_sf_tma else 0
+                self.gin_pull_slot_bytes = ((self.hidden_bytes + _sf_b + 127) // 128) * 128
+        self.gin_pull_depth = gin_pull_depth
+        self.num_pull_barriers = max(self.num_dispatch_warps, dispatch_pull_depth, self.gin_pull_depth)
         if dispatch_pull_depth > 1 and (
             grouped_token_back or enable_nccl_gin
             or rail_proxy_gin or int(pull_batch) != 1 or pull_rotate
@@ -3069,7 +3097,7 @@ class TokenInPullTokenBackPush:
         stage_bytes: cutlass.Constexpr[int] = self.num_topk * seg_bytes
         stages: cutlass.Constexpr[int] = self.gin_reduce_stages
         reducers = Int32(args.sm_count - 1)
-        buf = token_comm_storage.ret_buffer.data_ptr()
+        buf = token_comm_storage.pull_buffer.data_ptr()
         mbar = token_comm_storage.ret_mbar.data_ptr()
         if cutlass.const_expr(phase == 0):
             if lane_idx == Int32(0):
@@ -3296,25 +3324,43 @@ class TokenInPullTokenBackPush:
         ``T + slot * T + token`` of the combine plane.
         """
         gin: cutlass.Constexpr[bool] = self.rail_proxy_gin
+        ring_depth: cutlass.Constexpr[int] = self.gin_pull_depth
+        sf_tma: cutlass.Constexpr[bool] = self.gin_pull_sf_tma
+        slot_bytes: cutlass.Constexpr[int] = self.gin_pull_slot_bytes
+        sf_bytes: cutlass.Constexpr[int] = self.sf_uint32_per_token * 4
+
         # MemRange does not support dynamic indexing here; use raw pointers.
         pull_mbar_ptr = token_comm_storage.pull_mbar.data_ptr()
         pull_buffer_ptr = token_comm_storage.pull_buffer.data_ptr()
-        if cutlass.const_expr(pull_phase is None):
-            if lane_idx == Int32(0):
-                cute.arch.mbarrier_init(pull_mbar_ptr + warp_idx, 1)
-            cute.arch.sync_warp()
-            phase_bit = Int32(0)
+        slot0_phase_xor = Int32(0)
+        if cutlass.const_expr(ring_depth == 1):
+            if cutlass.const_expr(pull_phase is None):
+                if lane_idx == Int32(0):
+                    cute.arch.mbarrier_init(pull_mbar_ptr + warp_idx, 1)
+                cute.arch.sync_warp()
+                phase_bit = Int32(0)
+            else:
+                phase_bit = pull_phase
         else:
-            # Initialized at the dispatch entry (node dedup's row compaction
-            # used it first).
-            phase_bit = pull_phase
+            if lane_idx == Int32(0):
+                if cutlass.const_expr(pull_phase is None):
+                    for _s in cutlass.range_constexpr(ring_depth):
+                        cute.arch.mbarrier_init(pull_mbar_ptr + _s, 1)
+                else:
+                    for _s in cutlass.range_constexpr(1, ring_depth):
+                        cute.arch.mbarrier_init(pull_mbar_ptr + _s, 1)
+                cute.arch.mbarrier_init_fence()
+            cute.arch.sync_warp()
+            if cutlass.const_expr(pull_phase is not None):
+                slot0_phase_xor = pull_phase
+            phase_bit = Int32(0)
+            issued = Int32(0)
+            consumed = Int32(0)
+            q_pool_idx = Int32(0)
+            q_sf_axis = Int32(0)
+            q_task_idx = Int32(0)
+            q_weight = Float32(0.0)
 
-        # ── Release-flag batching ────────────────────────────────────────
-        # Delay fc1-ready counter publication with the same rotating-lane
-        # tracker used by the epilogue.  Each token's TMA store to the FC1 pool
-        # is drained CTA-locally by ``cp_async_bulk_wait_group(0)`` before its
-        # release target is accumulated; the eventual red.release.gpu add
-        # publishes the corresponding pool data to GPU scope.
         flag_tracker = GpuReleaseFlagBatchTracker(
             flag_addr=Int64(0),
             cumulated_flags=Int32(0),
@@ -3347,7 +3393,6 @@ class TokenInPullTokenBackPush:
             and (lane_idx == Int32(0))
         )
 
-        # Source-lane classification (internode): lane = global source rank.
         lane_is_node_source = Boolean(True)
         lane_is_remote_source = Boolean(False)
         if cutlass.const_expr(gin):
@@ -3355,9 +3400,6 @@ class TokenInPullTokenBackPush:
             lane_is_node_source = lane_node == Int32(self.my_node)
             lane_is_remote_source = lane_node != Int32(self.my_node)
 
-        # Two return phases: the remote pass splits at the first cluster
-        # block boundary past the even tokens' rows, so the scheduler's
-        # first remote segment never waits for the second pass.
         phases: cutlass.Constexpr[int] = self.ret_phases
         max_slot: cutlass.Constexpr[int] = self.max_tokens_per_rank * self.num_topk
         num_passes: cutlass.Constexpr[int] = 1 + phases if gin else 1
@@ -3367,41 +3409,37 @@ class TokenInPullTokenBackPush:
                 self._gin_payload_gate(gin_args, sm_idx, warp_idx, lane_idx)
 
             current_expert_idx = Int32(-1)
-            expert_start_idx = Int32(0)
-            expert_end_idx = Int32(0)
+            prev_valid_count = Int32(0)
+            pass_start = Int32(0)
+            pass_end = Int32(0)
+            p_lo = Int32(0)
             expert_pool_block_offset = Int32(0)
             expert_task_tile_offset = Int32(0)
-            # SF rows use their own padding; token and SF pool offsets can diverge.
             expert_sf_pool_block_offset = Int32(0)
             stored_rank_count_lane = Int32(0)
             node_source_total = Int32(0)
             even_lane = Int32(0)
             even_total = Int32(0)
-            pass1_end = Int32(0)
-            token_idx = sm_idx * Int32(self.active_dispatch_warps) + warp_idx
+            pass_tok = sm_idx * Int32(self.active_dispatch_warps) + warp_idx
 
             while current_expert_idx < Int32(self.num_experts_per_rank):
                 if _iket_pull_emit:
                     _iket.range_push("Pull.ChooseToken")
-                old_expert_idx = current_expert_idx
-                while (token_idx >= expert_end_idx) and (
+                while (pass_tok >= pass_end) and (
                     current_expert_idx < Int32(self.num_experts_per_rank)
                 ):
-                    prev_valid_count = expert_end_idx - expert_start_idx
                     prev_block_count = (
                         prev_valid_count + Int32(self.token_padding_block) - Int32(1)
                     ) // Int32(self.token_padding_block)
                     expert_pool_block_offset = (
                         expert_pool_block_offset + prev_block_count
                     )
-                    # Mirror cumul for the release-counter granularity (self.cluster_tile_tokens).
                     prev_task_tile_count = (
                         prev_valid_count + Int32(self.cluster_tile_tokens) - Int32(1)
                     ) // Int32(self.cluster_tile_tokens)
                     expert_task_tile_offset = (
                         expert_task_tile_offset + prev_task_tile_count
                     )
-                    # Mirror cumul for the SF axis granularity (self.sf_padding_block).
                     prev_sf_block_count = (
                         prev_valid_count + Int32(self.sf_padding_block) - Int32(1)
                     ) // Int32(self.sf_padding_block)
@@ -3410,27 +3448,20 @@ class TokenInPullTokenBackPush:
                     )
                     current_expert_idx = current_expert_idx + Int32(1)
                     if current_expert_idx < Int32(self.num_experts_per_rank):
-                        expert_start_idx = expert_end_idx
                         valid_value = Int32(0)
-                        for i in cutlass.range_constexpr(
-                            0, NUM_EXPERTS_PER_LANE, 1
-                        ):
+                        for i in cutlass.range_constexpr(0, NUM_EXPERTS_PER_LANE, 1):
                             if current_expert_idx == Int32(i * self.warp_threads) + lane_idx:
                                 valid_value = stored_num_tokens_per_expert[i]
                         total_for_expert = cute.arch.shuffle_sync(
                             valid_value, current_expert_idx % Int32(self.warp_threads)
                         )
-                        expert_end_idx = expert_end_idx + total_for_expert
+                        prev_valid_count = total_for_expert
 
-                if current_expert_idx < Int32(self.num_experts_per_rank):
-                    if old_expert_idx != current_expert_idx:
                         packed_count_lane = Int64(0)
                         if lane_idx < Int32(self.world_size):
                             packed_count_lane = Int64(
                                 expert_recv_count[lane_idx, current_expert_idx]
                             )
-                        # Low word: the source's rows; high word (two return
-                        # phases, remote sources): its even tokens' rows.
                         stored_rank_count_lane = Int32(
                             packed_count_lane & Int64(0xFFFFFFFF)
                         )
@@ -3441,7 +3472,14 @@ class TokenInPullTokenBackPush:
                             node_source_total = Int32(
                                 cute.arch.warp_redux_sync(node_lane_count, "add")
                             )
-                            if cutlass.const_expr(phases == 2):
+                            p_hi = total_for_expert
+                            if cutlass.const_expr(pull_pass == 0):
+                                p_lo = Int32(0)
+                                p_hi = node_source_total
+                            elif cutlass.const_expr(phases == 1):
+                                p_lo = node_source_total
+                                p_hi = total_for_expert
+                            else:
                                 even_lane = Int32(packed_count_lane >> Int64(32))
                                 even_total = Int32(
                                     cute.arch.warp_redux_sync(even_lane, "add")
@@ -3451,40 +3489,32 @@ class TokenInPullTokenBackPush:
                                     (node_source_total + even_total + tile_rows - Int32(1))
                                     // tile_rows
                                 ) * tile_rows
-                                pass1_end = cutlass.min(
-                                    pass1_end, expert_end_idx - expert_start_idx
-                                )
+                                pass1_end = cutlass.min(pass1_end, total_for_expert)
+                                if cutlass.const_expr(pull_pass == 1):
+                                    p_lo = node_source_total
+                                    p_hi = pass1_end
+                                else:
+                                    p_lo = pass1_end
+                                    p_hi = total_for_expert
+                            pass_start = pass_end
+                            pass_end = pass_end + (p_hi - p_lo)
+                        else:
+                            p_lo = Int32(0)
+                            pass_start = pass_end
+                            pass_end = pass_end + total_for_expert
 
-                    token_idx_in_expert = token_idx - expert_start_idx
+                if current_expert_idx < Int32(self.num_experts_per_rank):
+                    token_idx_in_expert = p_lo + (pass_tok - pass_start)
                     slot_idx = token_idx_in_expert
                     offset = Int32(0)
                     remaining_lane = stored_rank_count_lane
-                    do_row = Boolean(True)
                     odd_row = Boolean(False)
                     if cutlass.const_expr(gin):
-                        # Node sources own rows [0, I_e) of the expert, remote
-                        # origins rows [I_e, total); each phase round-robins
-                        # over its own source lanes only.  Two return phases:
-                        # the remote rows of even tokens lead, odd ones trail.
-                        in_remote_rows = token_idx_in_expert >= node_source_total
-                        if cutlass.const_expr(pull_pass == 0):
-                            do_row = token_idx_in_expert < node_source_total
-                        elif cutlass.const_expr(phases == 1):
-                            do_row = token_idx_in_expert >= node_source_total
-                        elif cutlass.const_expr(pull_pass == 1):
-                            do_row = (
-                                token_idx_in_expert >= node_source_total
-                                and token_idx_in_expert < pass1_end
-                            )
-                        else:
-                            do_row = token_idx_in_expert >= pass1_end
-                        if in_remote_rows:
+                        if cutlass.const_expr(pull_pass > 0):
                             slot_idx = token_idx_in_expert - node_source_total
                             if lane_is_node_source:
                                 remaining_lane = Int32(0)
                             if cutlass.const_expr(phases == 2):
-                                # Node lanes carry no even count: both
-                                # selections below stay 0 for them.
                                 odd_row = slot_idx >= even_total
                                 if odd_row:
                                     slot_idx = slot_idx - even_total
@@ -3495,118 +3525,120 @@ class TokenInPullTokenBackPush:
                             if lane_is_remote_source:
                                 remaining_lane = Int32(0)
 
-                    if do_row:
-                        current_rank_in_expert_idx = Int32(0)
-                        token_idx_in_rank = Int32(0)
+                    current_rank_in_expert_idx = Int32(0)
+                    token_idx_in_rank = Int32(0)
 
-                        decided = Int32(0)
-                        for _round in cutlass.range_constexpr(0, self.world_size + 1, 1):
-                            if decided == Int32(0):
-                                active = remaining_lane > Int32(0)
-                                mask = cute.arch.vote_ballot_sync(active)
-                                num_active_ranks = Int32(cute.arch.popc(Int32(mask)))
-                                v_for_min = Int32(0x7FFFFFFF)
-                                if active:
-                                    v_for_min = remaining_lane
-                                length = Int32(
-                                    cute.arch.warp_redux_sync(v_for_min, "min")
-                                )
+                    decided = Int32(0)
+                    for _round in cutlass.range_constexpr(0, self.world_size + 1, 1):
+                        if decided == Int32(0):
+                            active = remaining_lane > Int32(0)
+                            mask = cute.arch.vote_ballot_sync(active)
+                            num_active_ranks = Int32(cute.arch.popc(Int32(mask)))
+                            v_for_min = Int32(0x7FFFFFFF)
+                            if active:
+                                v_for_min = remaining_lane
+                            length = Int32(
+                                cute.arch.warp_redux_sync(v_for_min, "min")
+                            )
 
-                                if num_active_ranks > Int32(0):
-                                    num_round_tokens = length * num_active_ranks
-                                    if slot_idx < num_round_tokens:
-                                        slot_idx_in_round = slot_idx % num_active_ranks
-                                        current_rank_in_expert_idx = fns_b32(
-                                            Int32(mask),
-                                            Int32(0),
-                                            slot_idx_in_round + Int32(1),
-                                        )
-                                        token_idx_in_rank = offset + (
-                                            slot_idx // num_active_ranks
-                                        )
-                                        decided = Int32(1)
-                                    else:
-                                        slot_idx = slot_idx - num_round_tokens
-                                        offset = offset + length
-                                        if remaining_lane > length:
-                                            remaining_lane = remaining_lane - length
-                                        else:
-                                            remaining_lane = Int32(0)
-                                else:
+                            if num_active_ranks > Int32(0):
+                                num_round_tokens = length * num_active_ranks
+                                if slot_idx < num_round_tokens:
+                                    slot_idx_in_round = slot_idx % num_active_ranks
+                                    current_rank_in_expert_idx = fns_b32(
+                                        Int32(mask),
+                                        Int32(0),
+                                        slot_idx_in_round + Int32(1),
+                                    )
+                                    token_idx_in_rank = offset + (
+                                        slot_idx // num_active_ranks
+                                    )
                                     decided = Int32(1)
+                                else:
+                                    slot_idx = slot_idx - num_round_tokens
+                                    offset = offset + length
+                                    if remaining_lane > length:
+                                        remaining_lane = remaining_lane - length
+                                    else:
+                                        remaining_lane = Int32(0)
+                            else:
+                                decided = Int32(1)
 
-                        if _iket_pull_emit:
-                            _iket.range_pop()  # Pull.ChooseToken
-                            _iket.range_push("Pull.TMA_NVLink_Roundtrip")
+                    if _iket_pull_emit:
+                        _iket.range_pop()  # Pull.ChooseToken
+                        _iket.range_push("Pull.TMA_NVLink_Roundtrip")
 
-                        if cutlass.const_expr(phases == 2):
-                            # Odd tokens fill the source's list from its end.
-                            if odd_row:
-                                token_idx_in_rank = (
-                                    Int32(max_slot - 1) - token_idx_in_rank
-                                )
-                        src_token_topk = Uint32(
-                            src_token_topk_idx[
-                                current_expert_idx,
-                                current_rank_in_expert_idx,
-                                token_idx_in_rank,
-                            ]
-                        )
-                        src_token = Int32(src_token_topk // Uint32(self.num_topk))
-                        src_topk = Int32(src_token_topk % Uint32(self.num_topk))
-
-
-                        inp_tok_local_base = input_token_buffer.iterator.toint()
-                        # SF-free callers pass input_sf_buffer=None (their SF loops are
-                        # compiled out by sf_uint32_per_token=0, so this base address
-                        # is never consumed).
-                        inp_sf_local_base = Int64(0)
-                        if cutlass.const_expr(input_sf_buffer is not None):
-                            inp_sf_local_base = input_sf_buffer.iterator.toint()
-                        inp_w_local_base = input_topk_weights_buffer.iterator.toint()
-                        # Peer index for the mapper and the token-back target.
-                        src_peer = current_rank_in_expert_idx
-                        md_src_token = src_token
-                        if cutlass.const_expr(gin):
-                            t_max: cutlass.Constexpr[int] = self.max_tokens_per_rank
-                            src_node = current_rank_in_expert_idx // Int32(
-                                self.rail_ranks_per_node
+                    if cutlass.const_expr(phases == 2):
+                        if odd_row:
+                            token_idx_in_rank = (
+                                Int32(max_slot - 1) - token_idx_in_rank
                             )
-                            src_peer = current_rank_in_expert_idx - src_node * Int32(
-                                self.rail_ranks_per_node
+                    src_token_topk = Uint32(
+                        src_token_topk_idx[
+                            current_expert_idx,
+                            current_rank_in_expert_idx,
+                            token_idx_in_rank,
+                        ]
+                    )
+                    src_token = Int32(src_token_topk // Uint32(self.num_topk))
+                    src_topk = Int32(src_token_topk % Uint32(self.num_topk))
+
+                    inp_tok_local_base = input_token_buffer.iterator.toint()
+                    inp_sf_local_base = Int64(0)
+                    if cutlass.const_expr(input_sf_buffer is not None):
+                        inp_sf_local_base = input_sf_buffer.iterator.toint()
+                    inp_w_local_base = input_topk_weights_buffer.iterator.toint()
+                    src_peer = current_rank_in_expert_idx
+                    md_src_token = src_token
+                    if cutlass.const_expr(gin):
+                        t_max: cutlass.Constexpr[int] = self.max_tokens_per_rank
+                        src_node = current_rank_in_expert_idx // Int32(
+                            self.rail_ranks_per_node
+                        )
+                        src_peer = current_rank_in_expert_idx - src_node * Int32(
+                            self.rail_ranks_per_node
+                        )
+                        if src_node != Int32(self.my_node):
+                            src_slot = src_node
+                            if src_node > Int32(self.my_node):
+                                src_slot = src_slot - Int32(1)
+                            slot64 = Int64(src_slot)
+                            inp_tok_local_base = (
+                                gin_args.gin_recv_token.iterator.toint()
+                                + slot64 * Int64(t_max * self.hidden_bytes)
                             )
-                            if src_node != Int32(self.my_node):
-                                # Remote origin: read its rail peer's Stage 1
-                                # landing buffers (same local index on this node).
-                                src_slot = src_node
-                                if src_node > Int32(self.my_node):
-                                    src_slot = src_slot - Int32(1)
-                                slot64 = Int64(src_slot)
-                                inp_tok_local_base = (
-                                    gin_args.gin_recv_token.iterator.toint()
-                                    + slot64 * Int64(t_max * self.hidden_bytes)
-                                )
-                                inp_sf_local_base = (
-                                    gin_args.gin_recv_sf.iterator.toint()
-                                    + slot64 * Int64(t_max * self.sf_uint32_per_token * 4)
-                                )
-                                inp_w_local_base = (
-                                    gin_args.gin_recv_topk_weights.iterator.toint()
-                                    + slot64 * Int64(t_max * self.num_topk * 4)
-                                )
-                                md_src_token = (
-                                    Int32(t_max) + src_slot * Int32(t_max) + src_token
-                                )
-                        cur_peer_offset = peer_rank_ptr_mapper.map(
-                            Int64(0), src_peer, Int64(0)
-                        )
+                            inp_sf_local_base = (
+                                gin_args.gin_recv_sf.iterator.toint()
+                                + slot64 * Int64(t_max * self.sf_uint32_per_token * 4)
+                            )
+                            inp_w_local_base = (
+                                gin_args.gin_recv_topk_weights.iterator.toint()
+                                + slot64 * Int64(t_max * self.num_topk * 4)
+                            )
+                            md_src_token = (
+                                Int32(t_max) + src_slot * Int32(t_max) + src_token
+                            )
+                    cur_peer_offset = peer_rank_ptr_mapper.map(
+                        Int64(0), src_peer, Int64(0)
+                    )
+                    tma_src_addr = (
+                        inp_tok_local_base
+                        + cur_peer_offset
+                        + Int64(src_token) * Int64(self.hidden_bytes)
+                    )
+                    sf_token_in_pool_axis = (
+                        expert_sf_pool_block_offset * Int32(self.sf_padding_block)
+                        + token_idx_in_expert
+                    )
+                    pool_token_idx = (
+                        expert_pool_block_offset * Int32(self.token_padding_block)
+                        + token_idx_in_expert
+                    )
+                    task_tile_idx = expert_task_tile_offset + (
+                        token_idx_in_expert // Int32(self.cluster_tile_tokens)
+                    )
 
-                        tma_src_addr = (
-                            inp_tok_local_base
-                            + cur_peer_offset
-                            + Int64(src_token) * Int64(self.hidden_bytes)
-                        )
-
+                    if cutlass.const_expr(ring_depth == 1):
                         with cute.arch.elect_one():
                             pull_buffer_warp_ptr = pull_buffer_ptr + (
                                 warp_idx * Int32(self.hidden_bytes)
@@ -3622,22 +3654,12 @@ class TokenInPullTokenBackPush:
                         if _iket_pull_emit:
                             _iket.range_push("Pull.SF_LDG_STG")
 
-                        sf_token_in_pool_axis = (
-                            expert_sf_pool_block_offset * Int32(self.sf_padding_block)
-                            + token_idx_in_expert
-                        )
-                        pool_token_idx = (
-                            expert_pool_block_offset * Int32(self.token_padding_block)
-                            + token_idx_in_expert
-                        )
                         sf_passes: cutlass.Constexpr[int] = (
                             self.sf_uint32_per_token + 31
                         ) // 32
-
                         sf_vals = []
                         for _ in cutlass.range_constexpr(0, sf_passes, 1):
                             sf_vals.append(Int32(0))
-
                         for i in cutlass.range_constexpr(0, sf_passes, 1):
                             j = Int32(i * self.warp_threads) + lane_idx
                             if j < Int32(self.sf_uint32_per_token):
@@ -3663,8 +3685,8 @@ class TokenInPullTokenBackPush:
                             weight = ldg_f32_raw(weight_addr)
 
                         if _iket_pull_emit:
-                            _iket.range_pop()  # Pull.SF_LDG_STG  (= LD phase)
-                            _iket.range_push("Pull.Weight_LDG")   # (= ST phase)
+                            _iket.range_pop()
+                            _iket.range_push("Pull.Weight_LDG")
 
                         for i in cutlass.range_constexpr(0, sf_passes, 1):
                             j = Int32(i * self.warp_threads) + lane_idx
@@ -3697,8 +3719,8 @@ class TokenInPullTokenBackPush:
                             )
 
                         if _iket_pull_emit:
-                            _iket.range_pop()  # Pull.Weight_LDG (ST phase)
-                            _iket.range_pop()  # Pull.TMA_NVLink_Roundtrip (outer)
+                            _iket.range_pop()
+                            _iket.range_pop()
                             _iket.range_push("Pull.TMA_Store")
 
                         with cute.arch.elect_one():
@@ -3707,8 +3729,6 @@ class TokenInPullTokenBackPush:
                             )
                             tma_store_1d(
                                 fc1_input_token_buffer.iterator
-                                # T=128k) × self.hidden_bytes overflows int32 (max 2.1 G).
-                                # 64-bit address math is required for large token pools.
                                 + (Int64(pool_token_idx) * Int64(self.hidden_bytes)),
                                 pull_buffer_warp_ptr,
                                 Int32(self.hidden_bytes),
@@ -3725,10 +3745,6 @@ class TokenInPullTokenBackPush:
                             )
 
                         if cutlass.const_expr(self.grouped_token_back):
-                            # Group table: append this pool row to its
-                            # (src_rank, src_token) group.  Plain stores; visibility
-                            # to the token-back readers is provided by the
-                            # dispatch_done release/acquire pair below.
                             grp_gid = (
                                 current_rank_in_expert_idx
                                 * Int32(self.max_tokens_per_rank)
@@ -3749,19 +3765,9 @@ class TokenInPullTokenBackPush:
                             cute.arch.cp_async_bulk_commit_group()
                             cute.arch.cp_async_bulk_wait_group(0)
 
-
                         if _iket_pull_emit:
-                            _iket.range_pop()  # Pull.TMA_Store
+                            _iket.range_pop()
                             _iket.range_push("Pull.Arrival_Atomic")
-
-                        # Accumulate this token's release target into the rotating-lane
-                        # batch tracker.  task_tile_idx is warp-uniform (token_idx /
-                        # expert offsets are warp-wide), so every lane runs the same
-                        # state-machine transition while only one lane records the
-                        # current address.
-                        task_tile_idx = expert_task_tile_offset + (
-                            token_idx_in_expert // Int32(self.cluster_tile_tokens)
-                        )
 
                         task_tile_addr = (fc1_ready_counter.iterator + task_tile_idx).toint()
                         flag_tracker = flag_tracker.accumulate(
@@ -3770,29 +3776,157 @@ class TokenInPullTokenBackPush:
                         cute.arch.sync_warp()
 
                         if _iket_pull_emit:
-                            _iket.range_pop()  # Pull.Arrival_Atomic
+                            _iket.range_pop()
 
                         phase_bit = phase_bit ^ Int32(1)
                     else:
+                        pull_slot = issued % Int32(ring_depth)
+                        slot_ptr = pull_buffer_ptr + pull_slot * Int32(slot_bytes)
+                        with cute.arch.elect_one():
+                            tma_load_1d_raw(
+                                slot_ptr,
+                                tma_src_addr,
+                                pull_mbar_ptr + pull_slot,
+                                Int32(self.hidden_bytes),
+                            )
+                            if cutlass.const_expr(sf_tma):
+                                sf_src_addr = (
+                                    inp_sf_local_base
+                                    + cur_peer_offset
+                                    + Int64(src_token) * Int64(sf_bytes)
+                                )
+                                tma_load_1d_raw(
+                                    slot_ptr + Int32(self.hidden_bytes),
+                                    sf_src_addr,
+                                    pull_mbar_ptr + pull_slot,
+                                    Int32(sf_bytes),
+                                )
+                            cute.arch.mbarrier_arrive_and_expect_tx(
+                                pull_mbar_ptr + pull_slot,
+                                Int32(self.hidden_bytes + (sf_bytes if sf_tma else 0)),
+                            )
+                            TokenSrcMetadata(
+                                src_rank=src_peer,
+                                src_token=md_src_token,
+                                src_topk=src_topk,
+                            ).store(
+                                token_src_metadata.iterator
+                                + Int64(pool_token_idx) * Int64(TokenSrcMetadata.nbytes)
+                            )
+                        if lane_idx == pull_slot:
+                            q_pool_idx = pool_token_idx
+                            q_sf_axis = sf_token_in_pool_axis
+                            q_task_idx = task_tile_idx
+                            weight_addr = (
+                                inp_w_local_base
+                                + cur_peer_offset
+                                + Int64(
+                                    (src_token * Int32(self.num_topk) + src_topk) * Int32(4)
+                                )
+                            )
+                            q_weight = ldg_f32_raw(weight_addr)
+                        cute.arch.sync_warp()
                         if _iket_pull_emit:
-                            _iket.range_pop()  # Pull.ChooseToken
+                            _iket.range_pop()
+                        issued = issued + Int32(1)
+                        if issued - consumed == Int32(ring_depth):
+                            r_slot = consumed % Int32(ring_depth)
+                            r_phase = (consumed // Int32(ring_depth)) & Int32(1)
+                            if r_slot == Int32(0):
+                                r_phase = r_phase ^ slot0_phase_xor
+                            r_pool_idx = cute.arch.shuffle_sync(q_pool_idx, r_slot)
+                            r_sf_axis = cute.arch.shuffle_sync(q_sf_axis, r_slot)
+                            r_task_idx = cute.arch.shuffle_sync(q_task_idx, r_slot)
+                            r_weight = cute.arch.shuffle_sync(q_weight, r_slot)
+                            r_ptr = pull_buffer_ptr + r_slot * Int32(slot_bytes)
+                            if _iket_pull_emit:
+                                _iket.range_push("Pull.TMA_Store")
+                            with cute.arch.elect_one():
+                                cute.arch.mbarrier_wait(pull_mbar_ptr + r_slot, r_phase)
+                                tma_store_1d(
+                                    fc1_input_token_buffer.iterator
+                                    + Int64(r_pool_idx) * Int64(self.hidden_bytes),
+                                    r_ptr,
+                                    Int32(self.hidden_bytes),
+                                )
+                                if cutlass.const_expr(sf_tma):
+                                    tma_store_1d(
+                                        fc1_input_sf_buffer.iterator
+                                        + Int64(r_sf_axis) * Int64(self.sf_uint32_per_token),
+                                        r_ptr + Int32(self.hidden_bytes),
+                                        Int32(sf_bytes),
+                                    )
+                                cute.arch.cp_async_bulk_commit_group()
+                                cute.arch.cp_async_bulk_wait_group(0)
+                            if lane_idx == Int32(0):
+                                fc1_input_topk_weights_buffer[r_pool_idx] = r_weight
+                            cute.arch.sync_warp()
+                            if _iket_pull_emit:
+                                _iket.range_pop()
+                                _iket.range_push("Pull.Arrival_Atomic")
+                            r_tile_addr = (fc1_ready_counter.iterator + r_task_idx).toint()
+                            flag_tracker = flag_tracker.accumulate(
+                                Int32(0), self._flag_batch, r_tile_addr,
+                            )
+                            cute.arch.sync_warp()
+                            if _iket_pull_emit:
+                                _iket.range_pop()
+                            consumed = consumed + Int32(1)
 
-                    token_idx = token_idx + Int32(num_global_warps)
+                    pass_tok = pass_tok + Int32(num_global_warps)
                 else:
                     if _iket_pull_emit:
                         _iket.range_pop()  # Pull.ChooseToken
 
-        # Tail flush: publish any leftover (< self._flag_batch) accumulated release.
-        flag_tracker.fire()
-        cute.arch.sync_warp()
+            if cutlass.const_expr(ring_depth > 1):
+                while consumed < issued:
+                    r_slot = consumed % Int32(ring_depth)
+                    r_phase = (consumed // Int32(ring_depth)) & Int32(1)
+                    if r_slot == Int32(0):
+                        r_phase = r_phase ^ slot0_phase_xor
+                    r_pool_idx = cute.arch.shuffle_sync(q_pool_idx, r_slot)
+                    r_sf_axis = cute.arch.shuffle_sync(q_sf_axis, r_slot)
+                    r_task_idx = cute.arch.shuffle_sync(q_task_idx, r_slot)
+                    r_weight = cute.arch.shuffle_sync(q_weight, r_slot)
+                    r_ptr = pull_buffer_ptr + r_slot * Int32(slot_bytes)
+                    with cute.arch.elect_one():
+                        cute.arch.mbarrier_wait(pull_mbar_ptr + r_slot, r_phase)
+                        tma_store_1d(
+                            fc1_input_token_buffer.iterator
+                            + Int64(r_pool_idx) * Int64(self.hidden_bytes),
+                            r_ptr,
+                            Int32(self.hidden_bytes),
+                        )
+                        if cutlass.const_expr(sf_tma):
+                            tma_store_1d(
+                                fc1_input_sf_buffer.iterator
+                                + Int64(r_sf_axis) * Int64(self.sf_uint32_per_token),
+                                r_ptr + Int32(self.hidden_bytes),
+                                Int32(sf_bytes),
+                            )
+                        cute.arch.cp_async_bulk_commit_group()
+                        cute.arch.cp_async_bulk_wait_group(0)
+                    if lane_idx == Int32(0):
+                        fc1_input_topk_weights_buffer[r_pool_idx] = r_weight
+                    cute.arch.sync_warp()
+                    r_tile_addr = (fc1_ready_counter.iterator + r_task_idx).toint()
+                    flag_tracker = flag_tracker.accumulate(
+                        Int32(0), self._flag_batch, r_tile_addr,
+                    )
+                    cute.arch.sync_warp()
+                    consumed = consumed + Int32(1)
+
+            flag_tracker.fire()
+            cute.arch.sync_warp()
+
+        if cutlass.const_expr(ring_depth > 1):
+            phase_bit = (
+                ((issued + Int32(ring_depth - 1)) // Int32(ring_depth)) & Int32(1)
+            ) ^ slot0_phase_xor
+
         self._dbg(sm_idx, 12, warp_idx, lane_idx)
 
         if cutlass.const_expr(self.grouped_token_back):
-            # Freeze the group table: token-back group reductions may only
-            # start once EVERY dispatch warp has appended all of its rows
-            # (a group can span experts whose rows belong to other warps).
-            # The release-add pairs with the acquire spin at the top of
-            # token_back_by_push.
             if lane_idx == Int32(0):
                 red_add_release_gpu_s32(
                     dispatch_done_counter.iterator, Int32(1)
@@ -3912,15 +4046,20 @@ class TokenInPullTokenBackPush:
 
     def pull_buffer_bytes(self) -> int:
         """Bytes of the dispatch pull buffer in ``extra_smem_storage_class``."""
+        if self.gin_pull_depth > 1:
+            base = max(self.gin_pull_slot_bytes * self.gin_pull_depth, self.tb_chunk_bytes)
+            return max(base, self.ret_buffer_bytes()) if self.early_return else base
         if self.dispatch_pull_depth > 1:
             return max((self.hidden_bytes + self.pull_aux_bytes) * self.dispatch_pull_depth, self.tb_chunk_bytes)
         if self.compact_pull_buffer:
             # Each active warp needs one token row for dispatch, its reuse
             # token-back slot, and one tb_chunk_bytes piece.
-            return self.active_dispatch_warps * max(
+            base = self.active_dispatch_warps * max(
                 self.tb_slot_bytes, self.tb_chunk_bytes
             )
-        return self.num_dispatch_warps * self.tb_slot_bytes
+            return max(base, self.ret_buffer_bytes()) if self.early_return else base
+        base = self.num_dispatch_warps * self.tb_slot_bytes
+        return max(base, self.ret_buffer_bytes()) if self.early_return else base
 
     def extra_smem_storage_class(self) -> type:
         pull_buffer_bytes = self.pull_buffer_bytes()
@@ -4025,18 +4164,17 @@ class TokenInPullTokenBackPush:
             return TokenCommStorage
 
         if self.early_return:
-            # Stages (mbarrier + buffer) of the early return's reduce.
-            ret_buffer_bytes = self.ret_buffer_bytes()
-
+            # Stages of the early return's reduce share ``pull_buffer``
+            # (strictly disjoint in time: dispatch_pull_gin drains before
+            # _gin_early_return starts).
             @cute.struct
             class TokenCommStorage:
-                pull_mbar: cute.struct.MemRange[Int64, self.num_dispatch_warps]
+                pull_mbar: cute.struct.MemRange[Int64, self.num_pull_barriers]
                 ret_mbar: cute.struct.MemRange[Int64, self.gin_reduce_stages]
                 smem_expert_count: cute.struct.MemRange[
                     Int32, smem_expert_count_slots
                 ]
-                pull_buffer: cute.struct.Align[cute.struct.MemRange[Uint8, pull_buffer_bytes], 16]
-                ret_buffer: cute.struct.Align[cute.struct.MemRange[Uint8, ret_buffer_bytes], 128]
+                pull_buffer: cute.struct.Align[cute.struct.MemRange[Uint8, pull_buffer_bytes], 128]
 
             return TokenCommStorage
 
