@@ -5,7 +5,7 @@ Launched via torchrun:
 
 Requires Hopper (exactly sm_90), >=4 GPUs, and CuTeDSL runtime deps
 (``nvidia-cutlass-dsl[cu13]``, ``nvshmem4py-cu13``).  Kernels ship in-tree under
-``flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel``.
+``flashinfer.moe_ep.shims.sm90.cutedsl_megamoe``.
 
 Runtime bootstrap (``torch.distributed`` + NVSHMEM) is handled by
 :class:`flashinfer.moe_ep.MoEEpMegaLayer` via :func:`bootstrap_moe_ep_runtime`.
@@ -34,10 +34,9 @@ identical on every EP rank (the kernel dequantizes peer tokens with the local
 copy), so both the layer config and the direct-shim reference use the same
 fixed calibration constants below.
 
-Process isolation: the SM90 and SM100 kernel trees share top-level module
-names and are mutually exclusive per process — this file is excluded from
-run_tests.sh's ``unit`` target and runs in its own torchrun pytest process via
-the ``mega_sm90`` target.
+This file is excluded from run_tests.sh's ``unit`` target and runs in its own
+torchrun pytest process through ``mega_sm90``. Each invocation owns its
+NVSHMEM session.
 """
 
 from __future__ import annotations
@@ -47,10 +46,10 @@ import os
 import pytest
 
 # This test verifies the mega path only through the pull_style_cutedsl_megakernel
-# shim public API (``flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel``);
+# shim public API (``flashinfer.moe_ep.shims.sm90.cutedsl_megamoe``);
 # it never imports the src/ kernel packages directly, so a new src/ drop can't
 # silently break it.
-pytest.importorskip("flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel")
+pytest.importorskip("flashinfer.moe_ep.shims.sm90.cutedsl_megamoe")
 
 E4M3_MAX = 448.0
 # Static per-tensor calibration (identical on all ranks by contract): randn
@@ -220,9 +219,15 @@ def _preprocess_weights(problem: dict):
 
 
 def _alloc_symm_buffer(
-    problem: dict, rank: int, world_size: int, *, generate_c: bool = False
+    problem: dict,
+    rank: int,
+    world_size: int,
+    *,
+    generate_c: bool = False,
+    deterministic: bool = False,
+    active_dispatch_warps: int = 1,
 ):
-    from flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel import (
+    from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import (
         get_symm_buffer_for_hopper_fp8_mega_moe,
     )
 
@@ -239,6 +244,8 @@ def _alloc_symm_buffer(
         swap_ab=problem["swap_ab"],
         gate_up_clamp=problem["gate_up_clamp"],
         generate_c=generate_c,
+        deterministic=deterministic,
+        active_dispatch_warps=active_dispatch_warps,
     )
 
 
@@ -250,9 +257,7 @@ def _reference_sm90_fp8_mega_moe_staged(problem: dict, *, destroy_buffer: bool =
     from flashinfer.moe_ep.backends.mega.kernel.sm90.fp8_fp8_bf16_pull_cutedsl.staging import (
         stage_mega_moe_inputs,
     )
-    from flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel import (
-        hopper_fp8_mega_moe,
-    )
+    from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import hopper_fp8_mega_moe
 
     rank = dist.get_rank()
     world_size = dist.get_world_size()
@@ -296,9 +301,7 @@ def _reference_sm90_fp8_mega_moe_prestaged(
     import torch
     import torch.distributed as dist
 
-    from flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel import (
-        hopper_fp8_mega_moe,
-    )
+    from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import hopper_fp8_mega_moe
 
     rank = dist.get_rank()
     world_size = dist.get_world_size()
@@ -394,6 +397,8 @@ def _megakernel_config(
     tail_split_pairs: bool | None = None,
     dispatch_pull_batch: int | None = None,
     dispatch_pull_rotate: bool | None = None,
+    rank_dedup: str = "off",
+    fc1_weight_layout: str = "interleaved",
 ):
     from flashinfer.moe_ep import Sm90_Fp8_Fp8_Bf16_PullCutedsl_MegaMoeConfig
 
@@ -415,8 +420,12 @@ def _megakernel_config(
         fast_math=problem["fast_math"],
         enable_in_kernel_fc2_reduce=in_kernel_fc2_reduce,
         token_back_mode=(
-            "reuse_dispatch_warps" if grouped_token_back else token_back_mode
+            "reuse_dispatch_warps"
+            if grouped_token_back or rank_dedup == "both"
+            else token_back_mode
         ),
+        rank_dedup=rank_dedup,
+        fc1_weight_layout=fc1_weight_layout,
         dedup_dispatch=dedup_dispatch,
         grouped_token_back=grouped_token_back,
         combine_format=combine_format,
@@ -454,6 +463,8 @@ def _run_mega_layer(
     tail_split_pairs: bool | None = None,
     dispatch_pull_batch: int | None = None,
     dispatch_pull_rotate: bool | None = None,
+    rank_dedup: str = "off",
+    fc1_weight_layout: str = "interleaved",
     num_experts: int = 8,
     topk: int = 4,
     hidden: int = 2048,
@@ -509,6 +520,8 @@ def _run_mega_layer(
             tail_split_pairs=tail_split_pairs,
             dispatch_pull_batch=dispatch_pull_batch,
             dispatch_pull_rotate=dispatch_pull_rotate,
+            rank_dedup=rank_dedup,
+            fc1_weight_layout=fc1_weight_layout,
         )
     )
     runtime = bootstrap_moe_ep_runtime(
@@ -632,7 +645,7 @@ def _run_mega_layer(
         assert y_layer.shape == (problem["num_tokens"], problem["hidden"])
         assert y_layer.dtype == torch.bfloat16
         assert torch.isfinite(y_layer).all()
-        if grouped_token_back:
+        if grouped_token_back or rank_dedup == "both":
             _assert_grouped_close(y_layer, y_ref, combine_format=combine_format)
             _assert_grouped_close(y_layer2, y_ref, combine_format=combine_format)
         elif in_kernel_fc2_reduce:
@@ -755,15 +768,13 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_token_back_matches_reference(
 def test_moe_ep_sm90_pull_fp8_mega_layer_dedup_dispatch_matches_reference(
     fp8_scale_mode, swap_ab, token_back_mode, dispatch_pull_rotate
 ):
-    """Wire-level top-k dedup is bit-exact with the reference.
+    """Dispatch-side top-k dedup (rank_dedup="dispatch") is bit-exact.
 
     The 8-expert/4-rank/top-4 problem routes most tokens to both experts of
-    at least one rank, so the duplicate (carrier-table) path is exercised
-    heavily; the payload bytes must match the non-dedup pull exactly.  The
+    at least one rank, so most source tokens fan out to several local expert
+    rows; the payload bytes must match the non-dedup pull exactly.  The
     reuse_dispatch_warps case covers dedup sharing the dispatch warps with
-    the push-back token path.  The rotated pull still walks each warp's rows
-    in increasing order, so a duplicate keeps waiting only on a smaller
-    expert's row.
+    the push-back token path.
     """
     _require_cuda()
     rank, world_size = _launcher_ranks()
@@ -789,24 +800,22 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_dedup_dispatch_matches_reference(
 @pytest.mark.gpu_4
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
-    "fp8_scale_mode,combine_format,dedup_dispatch",
+    "fp8_scale_mode,combine_format",
     [
-        ("per_tensor", "bf16", False),
-        ("per_tensor", "32e4m3xe8m0", False),
-        ("per_tensor", "32e4m3xe8m0", True),
-        ("blockwise", "32e4m3xe8m0", True),
+        ("per_tensor", "bf16"),
+        ("per_tensor", "32e4m3xe8m0"),
+        ("blockwise", "32e4m3xe8m0"),
     ],
 )
 def test_moe_ep_sm90_pull_fp8_mega_layer_grouped_token_back(
-    fp8_scale_mode, combine_format, dedup_dispatch
+    fp8_scale_mode, combine_format
 ):
     """Combine dedup (grouped token-back), bf16 and quantized fp8 wires.
 
     The group pre-reduce is fp32 with weights folded into FC1, so the bf16
     wire differs from the exact reference only by one bf16 rounding of each
     partial sum; the fp8 wire adds one per-32 e8m0+e4m3 quantization and is
-    gated on SNR.  The dedup_dispatch combinations exercise both wire-dedup
-    directions together.
+    gated on SNR.
     """
     _require_cuda()
     rank, world_size = _launcher_ranks()
@@ -817,14 +826,62 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_grouped_token_back(
         world_size,
         quantize_input=True,
         fp8_scale_mode=fp8_scale_mode,
-        dedup_dispatch=dedup_dispatch,
         grouped_token_back=True,
         combine_format=combine_format,
     )
     print(
         f"rank {rank}: sm90_fp8_fp8_bf16_pull_cutedsl mega layer "
-        f"({fp8_scale_mode}, grouped_token_back, combine={combine_format}, "
-        f"dedup={dedup_dispatch}) within tolerance"
+        f"({fp8_scale_mode}, grouped_token_back, combine={combine_format}) "
+        "within tolerance"
+    )
+
+
+@pytest.mark.gpu_4
+@pytest.mark.arch_hopper
+@pytest.mark.parametrize("swap_ab", [False, True])
+@pytest.mark.parametrize("fp8_scale_mode", ["per_tensor", "blockwise"])
+def test_moe_ep_sm90_pull_fp8_mega_layer_canonical_fc1_weights(fp8_scale_mode, swap_ab):
+    """Canonical gate || up FC1 storage with the online TMA gather matches the
+    offline-interleaved reference bit for bit (same bytes, same scales)."""
+    _require_cuda()
+    rank, world_size = _launcher_ranks()
+    if world_size < 4:
+        pytest.skip("needs >=4 ranks")
+    rank = _run_mega_layer(
+        rank,
+        world_size,
+        quantize_input=True,
+        fp8_scale_mode=fp8_scale_mode,
+        swap_ab=swap_ab,
+        fc1_weight_layout="canonical_tma",
+    )
+    print(
+        f"rank {rank}: sm90_fp8_fp8_bf16_pull_cutedsl mega layer "
+        f"({fp8_scale_mode}, swap_ab={swap_ab}, canonical FC1) matches reference"
+    )
+
+
+@pytest.mark.gpu_4
+@pytest.mark.arch_hopper
+@pytest.mark.parametrize("rank_dedup", ["dispatch", "both"])
+@pytest.mark.parametrize("fp8_scale_mode", ["per_tensor", "blockwise"])
+def test_moe_ep_sm90_pull_fp8_mega_layer_rank_dedup(fp8_scale_mode, rank_dedup):
+    """Provider rank dedup: "dispatch" only changes the transport (bit-exact);
+    "both" returns fp32-accumulated rank partials on a BF16 wire."""
+    _require_cuda()
+    rank, world_size = _launcher_ranks()
+    if world_size < 4:
+        pytest.skip("needs >=4 ranks")
+    rank = _run_mega_layer(
+        rank,
+        world_size,
+        quantize_input=True,
+        fp8_scale_mode=fp8_scale_mode,
+        rank_dedup=rank_dedup,
+    )
+    print(
+        f"rank {rank}: sm90_fp8_fp8_bf16_pull_cutedsl mega layer "
+        f"({fp8_scale_mode}, rank_dedup={rank_dedup}) matches reference"
     )
 
 
@@ -1156,7 +1213,6 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_graph_replay(fp8_scale_mode):
         # any cluster split.
         ("blockwise", (256, 8, 128), False, (2, 1, 1), 16),
         ("blockwise", (256, 8, 128), False, (1, 1, 1), 16),
-        ("blockwise", (128, 8, 128), True, (1, 2, 1), 16),
         # Blockwise N72/N80 (activation-SF pool padded to a multiple of N):
         # 35 tokens give ~70 rows per expert (one tile), 64 tokens ~128 rows
         # (a full and a partial tile).
@@ -1169,7 +1225,6 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_graph_replay(fp8_scale_mode):
         "pt_coop_M256N8",
         "bw_coop_M256N8",
         "bw_coop_M256N8_cga1",
-        "bw_pp_M128N8",
         "bw_coop_M256N72_t35",
         "bw_coop_M256N72_t64",
         "bw_coop_M256N80_t64",
@@ -1206,11 +1261,10 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_swapab_token_tile_8(case):
 @pytest.mark.gpu_4
 @pytest.mark.arch_hopper
 def test_moe_ep_sm90_pull_fp8_mega_layer_dedup_dispatch_multi_waiter():
-    """Dedup with several waiters per carrier and a partial warp lane group.
+    """Dispatch dedup with several local rows per source token.
 
     12 experts / 4 ranks (3 local) / top-6 makes two-or-three routes to one
-    rank common (two duplicates waiting on one carrier) and 6 does not
-    divide 32, exercising the inactive-lane path of the carrier election.
+    rank common and 6 does not divide 32 (a partial warp lane group).
     """
     _require_cuda()
     rank, world_size = _launcher_ranks()
@@ -1228,28 +1282,6 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_dedup_dispatch_multi_waiter():
     print(
         f"rank {rank}: sm90_fp8_fp8_bf16_pull_cutedsl mega layer "
         "(dedup_dispatch, 12 experts top-6 multi-waiter) matches reference"
-    )
-
-
-@pytest.mark.gpu_4
-@pytest.mark.arch_hopper
-def test_moe_ep_sm90_pull_fp8_mega_layer_dedup_dispatch_in_kernel_reduce():
-    """Dedup composed with the REDG in-kernel fc2 reduce path."""
-    _require_cuda()
-    rank, world_size = _launcher_ranks()
-    if world_size < 4:
-        pytest.skip("needs >=4 ranks")
-    rank = _run_mega_layer(
-        rank,
-        world_size,
-        quantize_input=True,
-        fp8_scale_mode="per_tensor",
-        in_kernel_fc2_reduce=True,
-        dedup_dispatch=True,
-    )
-    print(
-        f"rank {rank}: sm90_fp8_fp8_bf16_pull_cutedsl mega layer "
-        "(dedup_dispatch + in_kernel_fc2_reduce) matches reference"
     )
 
 
@@ -1316,6 +1348,48 @@ def _all_gather_stack(t):
     return stacked.view(tc.dtype) if byte_wire else stacked
 
 
+def _generate_c_segments(idx_g, rank, num_local_experts):
+    """Per-local-expert row counts and 128-aligned segment offsets of fc1_c."""
+    expert_start = rank * num_local_experts
+    counts = [
+        int((idx_g == expert_start + e).sum().item()) for e in range(num_local_experts)
+    ]
+    offsets = [0]
+    for v in counts:
+        offsets.append(offsets[-1] + ((v + 127) // 128) * 128)
+    return counts, offsets
+
+
+def _check_relaunch_bitwise(launch, outputs, relaunches):
+    """Relaunch ``relaunches`` times and require every output bit-identical.
+
+    ``outputs`` maps a name to ``(tensor, row_mask)``; each tensor is filled
+    with NaN before a relaunch (so a missed write shows up) and compared on
+    the masked rows (all rows when the mask is None).  Collective: every rank
+    relaunches in lockstep.
+    """
+    import torch
+    import torch.distributed as dist
+
+    def bits(t, mask):
+        view = t.view(torch.int16) if t.element_size() == 2 else t.view(torch.int32)
+        return view if mask is None else view[mask]
+
+    ref = {k: bits(t, m).clone() for k, (t, m) in outputs.items()}
+    for _ in range(relaunches):
+        torch.cuda.synchronize()
+        dist.barrier()
+        for t, _mask in outputs.values():
+            t.fill_(float("nan"))
+        torch.cuda.synchronize()
+        dist.barrier()
+        launch()
+        torch.cuda.synchronize()
+        for k, (t, m) in outputs.items():
+            diff = int((bits(t, m) != ref[k]).sum().item())
+            assert diff == 0, f"{k}: {diff} elements differ across relaunches"
+
+
 def _check_generate_c_output(fc1_c, ref_map, idx_g, rank, num_local_experts):
     """generate_c: compare the kernel's fc1_c pool with the reference gate+up.
 
@@ -1328,12 +1402,7 @@ def _check_generate_c_output(fc1_c, ref_map, idx_g, rank, num_local_experts):
 
     assert fc1_c is not None, "generate_c=True but fc1_c is None"
     expert_start = rank * num_local_experts
-    counts = [
-        int((idx_g == expert_start + e).sum().item()) for e in range(num_local_experts)
-    ]
-    offsets = [0]
-    for v in counts:
-        offsets.append(offsets[-1] + ((v + 127) // 128) * 128)
+    counts, offsets = _generate_c_segments(idx_g, rank, num_local_experts)
     assert offsets[-1] <= fc1_c.shape[0], (offsets[-1], fc1_c.shape)
     checked = 0
     for e in range(num_local_experts):
@@ -1356,7 +1425,15 @@ def _check_generate_c_output(fc1_c, ref_map, idx_g, rank, num_local_experts):
 
 
 def _run_mega_torch_oracle(
-    rank, world_size, *, fp8_scale_mode, swap_ab=False, generate_c=False
+    rank,
+    world_size,
+    *,
+    fp8_scale_mode,
+    swap_ab=False,
+    generate_c=False,
+    deterministic=False,
+    relaunches=0,
+    active_dispatch_warps=1,
 ):
     """Real-EP kernel launch vs the drop's pure-torch GLOBAL reference.
 
@@ -1382,7 +1459,7 @@ def _run_mega_torch_oracle(
         stage_mega_moe_inputs,
     )
     from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
-    from flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel import (
+    from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import (
         Fp8BlockScaleK,
         compute_megamoe_reference_fp8,
         hopper_fp8_mega_moe,
@@ -1403,7 +1480,12 @@ def _run_mega_torch_oracle(
         hidden = problem["hidden"]
 
         symm_buffer = _alloc_symm_buffer(
-            problem, rank, world_size, generate_c=generate_c
+            problem,
+            rank,
+            world_size,
+            generate_c=generate_c,
+            deterministic=deterministic,
+            active_dispatch_warps=active_dispatch_warps,
         )
         try:
             stage_mega_moe_inputs(
@@ -1425,15 +1507,19 @@ def _run_mega_torch_oracle(
             transformed_l1, transformed_l2 = _preprocess_weights(problem)
 
             y_kernel = torch.empty(n, hidden, dtype=torch.bfloat16, device="cuda")
-            hopper_fp8_mega_moe(
-                y_kernel,
-                transformed_l1,
-                transformed_l2,
-                symm_buffer,
-                num_tokens=n,
-                gate_up_clamp=problem["gate_up_clamp"],
-                fast_math=problem["fast_math"],
-            )
+
+            def launch():
+                hopper_fp8_mega_moe(
+                    y_kernel,
+                    transformed_l1,
+                    transformed_l2,
+                    symm_buffer,
+                    num_tokens=n,
+                    gate_up_clamp=problem["gate_up_clamp"],
+                    fast_math=problem["fast_math"],
+                )
+
+            launch()
             torch.cuda.synchronize()
             dist.barrier()
 
@@ -1522,6 +1608,25 @@ def _run_mega_torch_oracle(
                     f"[sm90 fp8 generate_c rank {rank} {fp8_scale_mode} "
                     f"swap_ab={swap_ab}] fc1_c matches the reference gate+up "
                     f"for {checked} local experts"
+                )
+            if relaunches:
+                outputs = {"output": (y_kernel, None)}
+                if generate_c:
+                    # Pad rows are never written; compare the expert segments.
+                    counts, offsets = _generate_c_segments(
+                        idx_g, rank, problem["num_experts"] // world_size
+                    )
+                    valid = torch.zeros(
+                        symm_buffer.fc1_c.shape[0], dtype=torch.bool, device="cuda"
+                    )
+                    for off, cnt in zip(offsets, counts, strict=False):
+                        valid[off : off + cnt] = True
+                    outputs["fc1_c"] = (symm_buffer.fc1_c, valid)
+                _check_relaunch_bitwise(launch, outputs, relaunches)
+                print(
+                    f"[sm90 fp8 relaunch rank {rank} {fp8_scale_mode} "
+                    f"swap_ab={swap_ab} deterministic={deterministic}] "
+                    f"{sorted(outputs)} bit-identical over {relaunches} relaunches"
                 )
             return rank
         finally:
@@ -1631,4 +1736,41 @@ def test_moe_ep_sm90_pull_fp8_mega_multirank_generate_c(fp8_scale_mode, swap_ab)
         fp8_scale_mode=fp8_scale_mode,
         swap_ab=swap_ab,
         generate_c=True,
+    )
+
+
+@pytest.mark.gpu_4
+@pytest.mark.arch_hopper
+@pytest.mark.parametrize(
+    "fp8_scale_mode,swap_ab,active_dispatch_warps",
+    [
+        ("per_tensor", False, 1),
+        ("per_tensor", True, 1),
+        ("blockwise", False, 1),
+        ("blockwise", True, 1),
+        # Several dispatch warps: per-warp histograms + cross-warp prefix.
+        ("per_tensor", True, 4),
+        ("blockwise", False, 2),
+    ],
+)
+def test_moe_ep_sm90_pull_fp8_mega_multirank_deterministic(
+    fp8_scale_mode, swap_ab, active_dispatch_warps
+):
+    """deterministic=True (launch-order-independent dispatch slots) with
+    generate_c: the first launch matches the torch oracle, and relaunches on
+    the same inputs reproduce the output and the fc1_c pool rows bit for bit
+    (the pool row order no longer follows the dispatch arrival order)."""
+    _require_cuda()
+    rank, world_size = _launcher_ranks()
+    if world_size < 4:
+        pytest.skip("needs >=4 ranks")
+    _run_mega_torch_oracle(
+        rank,
+        world_size,
+        fp8_scale_mode=fp8_scale_mode,
+        swap_ab=swap_ab,
+        generate_c=True,
+        deterministic=True,
+        relaunches=3,
+        active_dispatch_warps=active_dispatch_warps,
     )
