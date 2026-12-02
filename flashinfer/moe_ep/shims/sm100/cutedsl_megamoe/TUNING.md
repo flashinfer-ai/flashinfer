@@ -674,51 +674,32 @@ sequenceDiagram
     F->>F: enqueue kernel (sync=False), copy y[:num_tokens]
 ```
 
-### `knobs="auto"`: collective online sweep at the FIRST forward
+### Retained `knobs="auto"` selection
 
-The backend defers tuning to the first `compute()` (weights + staged inputs
-exist there); the symm buffer is built with the heuristic default in the
-meantime.  The default candidate list is session-aware
-(`nvfp4_candidates(combine_format, enable_in_kernel_fc2_reduce)`: 12 for the
-bf16 wire, 24 with the ikr axis when the config permits it; quantized wires
-prune to the valid subset).  Candidates are compiled **serially and destructively** — each
-`apply_knobs` frees the previous candidate's sym workspace and nulls the
-compiled slot, so nothing accumulates and the winner is recompiled once
-more after the sweep (unless it happened to be timed last).
+Retained NVFP4, BF16, BF16/MXFP8 and BF16/NVFP4 use `autotune_v2()` controls.
+Warm up on all EP ranks inside an enabled context before capture. A compatible
+managed record avoids searching; on a miss the adapter checks the MegaMoE file.
+Replay misses keep the existing defaults. `persistent_cache=False` disables both
+managed disk access and the compatibility file within that context.
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant B as Backend.compute()<br/>(first forward only)
-    participant A as autotune_knobs<br/>(flashinfer/moe_ep/shims/sm100/cutedsl_megamoe/pre_unification/autotune.py)
-    participant F as Frontend
-    participant C as cute.compile
-    participant D as torch.distributed
-    participant G as GPU
+The candidate grids, legality filters and native timing remain unchanged.
+Retained NVFP4 searches 12 choices for BF16 combine, or 24 when the configuration
+permits in-kernel reduction. BF16 and BF16/MXFP8 retain synchronized host timing;
+BF16/NVFP4 retains its private CUDA-graph sampler. Explicit measurement policies
+can request eager or graph timing. One-time compilation and candidate preparation
+remain outside measurement. Native scores use the slowest rank's median.
 
-    B->>A: autotune_nvfp4_mega_moe(y, weights, symm_buffer)
-    loop each candidate — same list + order on EVERY rank
-        A->>F: apply_knobs(candidate)
-        Note over F: frees sym workspace,<br/>nulls the compiled slot
-        A->>D: barrier()
-        A->>F: warmup launches (sync=True)
-        F->>C: recompile kernel for this candidate
-        F->>G: warmup x3
-        A->>D: barrier()
-        A->>G: timed launches x10 -> median
-        Note over A: ctor/compile failure -> score inf<br/>(deterministic, ranks stay aligned)
-        A->>D: barrier()
-    end
-    A->>D: all_reduce(scores, MAX) — slowest rank = collective latency
-    A->>A: winner = argmin(scores)
-    A->>F: apply_knobs(winner)
-    Note over F: slot nulled AGAIN — the winner's<br/>sweep compile is not reused
-    A-->>B: winner knob dict (rank 0 records it in the knob cache)
-    B->>F: nvfp4_mega_moe(...) — the real forward
-    F->>C: compile winner (second time, unless timed last)
-    F->>G: launch
-    Note over B,G: all later forwards: fast-path launch of this ONE<br/>kernel — no lookup, no retune, until the process exits
-```
+Managed records and the MegaMoE file share a result payload. Enabled tuning
+requires an exact capacity/live-token match, while replay preserves compatible
+bucket fallback. Both fresh winners and cache hits export the selected record
+when disk access is enabled; a hit does not overwrite a newer file profile.
+The offline CLI always searches afresh and saves both outputs by default.
+`--max-candidates` is diagnostic and disables persistence for that run.
+
+Automatic workspaces have independent selection state. Later tuning replaces a
+captured default workspace and retains its storage for the old graph. Explicit
+handles keep their buffers; allocate another handle before retuning a captured
+one. Callers own graph retirement and handle destruction.
 
 ## Launch-path work (why FI now matches the bare kernel)
 

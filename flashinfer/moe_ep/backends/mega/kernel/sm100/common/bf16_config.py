@@ -18,6 +18,5 @@ class Sm100_Bf16_Cutedsl_MegaMoeConfigBase:
     # Enables in_kernel_fc2_reduce, autotune may still disable this if it is faster
     enable_in_kernel_fc2_reduce: bool = False
     # None uses built-in defaults; "cache" uses offline tuning, then heuristics.
-    # "auto" runs the collective tuner over the current single supported
-    # geometry, preserving the autotune contract as more geometries arrive.
+    # "auto" replays compatible v2 results and searches inside autotune_v2().
     knobs: dict | str | None = None

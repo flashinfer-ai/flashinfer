@@ -87,8 +87,7 @@ class Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
     # None uses configured fields and built-in defaults without cache lookup.
     # "cache" uses compatible offline tuning, then the capacity heuristic;
     # a dictionary supplies explicit knobs.
-    # "auto" searches inside autotune_v2() for the sources-backed implementation
-    # and on the first forward for the legacy implementation.
+    # "auto" replays compatible v2 results and searches inside autotune_v2().
     knobs: dict | str | None = None
     # GenPhase is available through the unsuffixed selector.
     kernel_variant: Literal["inference", "genphase", "auto"] = field(

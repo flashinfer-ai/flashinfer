@@ -171,12 +171,6 @@ class BlackwellEpTuningMixin:
         launchers[name](*weights, workspace)
 
     def ep_force_tune(self, workspace, tensors, weights, output):
-        if hasattr(workspace, "_frontend"):
-            # Legacy's native tuner already uses staged, collective preparation.
-            self._autotune_pending = True
-            self.stage_inputs(tensors, workspace, quantize_input=True)
-            self.compute(workspace, weights, output=output)
-            return
         from flashinfer.autotuner import AutoTuner
         from .forward_tuning import ForwardExecution
         from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.autotune import (

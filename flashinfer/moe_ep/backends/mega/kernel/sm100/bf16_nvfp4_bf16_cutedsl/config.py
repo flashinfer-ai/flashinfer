@@ -45,7 +45,7 @@ class Sm100_Bf16_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
     fc1_alpha: torch.Tensor | None = None
     fc2_alpha: torch.Tensor | None = None
     # None uses built-in defaults; "cache" uses a recorded winner or heuristics.
-    # A dict supplies explicit knobs. "auto" tunes on the first forward.
+    # A dict supplies explicit knobs. "auto" searches inside autotune_v2().
     knobs: dict | Literal["cache", "auto"] | None = None
 
     apply_routing_weights_before_fc2: bool = False

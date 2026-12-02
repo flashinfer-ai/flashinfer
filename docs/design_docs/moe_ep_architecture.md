@@ -38,7 +38,7 @@ owns dispatch, expert compute, and combine; output is always BF16
 |---|---|---|---|---|---|
 | `sm100_bf16_nvfp4_bf16_cutedsl` | BF16 | NVFP4 (block-16) | BF16 | SM100/SM103 | same `knobs` surface as the NVFP4 backend |
 | `sm100_nvfp4_nvfp4_bf16_cutedsl` | NVFP4 (block-16) | NVFP4 (block-16) | BF16 | SM100 family | `sources/` standard or GenPhase; `knobs=None` uses the default, a dictionary pins controls, and `knobs="auto"` tunes inside `autotune_v2()` before capture |
-| `sm100_nvfp4_nvfp4_bf16_cutedsl_legacy` | NVFP4 (block-16) | NVFP4 (block-16) | BF16 | SM100 family | retained implementation; token-count heuristic, pinned knobs or first-forward collective tuning; `FLASHINFER_MOE_EP_KNOB_CACHE` |
+| `sm100_nvfp4_nvfp4_bf16_cutedsl_legacy` | NVFP4 (block-16) | NVFP4 (block-16) | BF16 | SM100 family | retained implementation; token-count heuristic, pinned knobs or collective tuning under `autotune_v2()`; managed results and MegaMoE file compatibility |
 | `sm100_mxfp8_mxfp8_bf16_cutedsl` | MXFP8 (block-32 UE8M0) | MXFP8 (block-32 UE8M0) | BF16 | SM100 family | same `knobs` surface as the NVFP4 backend |
 | `sm100_fp8_fp4_bf16_deepgemm` (`deep_gemm_mega`) | FP8 (E4M3, block-32 UE8M0) | FP4 (int8-packed, block-32) | BF16 | SM100 family | — (DeepGEMM selects its own JIT configs internally) |
 | `sm90_fp8_fp8_bf16_pull_cutedsl` (`sm90_pull_fp8`) | FP8 (E4M3/E5M2; per-tensor or DeepGEMM-style blockwise scales) | FP8 (same `fp8_scale_mode`) | BF16 | SM90 exactly | same `knobs` surface as the SM100 backends (heuristic table / knob cache / `knobs="auto"`) |
@@ -147,14 +147,15 @@ Two independent tuning systems, matching the two execution modes:
 
 ### Retained NVFP4 knob resolution
 
-This section describes `sm100_nvfp4_nvfp4_bf16_cutedsl_legacy`. The
-sources-backed standard and GenPhase adapters use managed autotune v2; see
+This section describes `sm100_nvfp4_nvfp4_bf16_cutedsl_legacy`. Retained BF16,
+BF16/MXFP8 and BF16/NVFP4 use the same v2 controls with their own native grids
+and measurement. For sources-backed standard and GenPhase, see
 [their tuning notes](../../flashinfer/moe_ep/shims/sm100/cutedsl_megamoe/TUNING.md)
 and [the managed tuner](autotuner_v2.md).
 
 The retained implementation's `knobs` accepts four values; resolution happens
-when the symmetric-memory session is created (and, for `"auto"`, at the first
-`compute()`):
+when the symmetric-memory session is created. Automatic selection runs during
+warmup or a Python forward under the active v2 context:
 
 ```mermaid
 flowchart TD
@@ -164,12 +165,14 @@ flowchart TD
     B -- "cache" --> D{"knob cache hit?<br/>FLASHINFER_MOE_EP_KNOB_CACHE<br/>key: device, dtype, world_size,<br/>geometry, combine_dtype + max_tokens bucket"}
     D -- "hit" --> E["use recorded winner<br/>(pure dict lookup — no compiles,<br/>no collectives)"]
     D -- "miss" --> F["tuner.default_knobs(max_tokens)<br/>measured token-count profiles<br/>(NVFP4: 4 profiles, MXFP8: 2)"]
-    B -- "auto" --> G["defer to first compute()"]
-    G --> H["COLLECTIVE candidate sweep<br/>(shim/autotune.py)"]
+    B -- "auto" --> G["collectively check compatible v2/file records"]
+    G -- "hit" --> K
+    G -- "miss, tuning enabled" --> H["COLLECTIVE candidate sweep<br/>(shim/autotune.py)"]
+    G -- "miss, replay" --> N
     H --> I["per candidate, on every rank in lockstep:<br/>cute.compile → barrier →<br/>timed launches → barrier"]
     I --> J["all-reduce per-candidate time with MAX<br/>(slowest rank = real collective latency)<br/>→ argmin winner identical on all ranks"]
     J --> K["apply winner to the session"]
-    K --> L["rank 0 records winner into the knob cache<br/>→ later sessions with knobs=cache hit E"]
+    K --> L["publish selected record through v2<br/>and export the MegaMoE compatibility file"]
     C --> M["cute.compile session<br/>(memoized per knobs+geometry)"]
     E --> M
     F --> M
@@ -225,21 +228,31 @@ Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
 )
 ```
 
-**4. Online (**`knobs="auto"`**).** At the first `compute()` every rank runs the
-same ~24-candidate sweep (`nvfp4_candidates()`: tile {256×128, 256×256} ×
-`flag_batch` {4, 8} × three `token_back_mode` values × ikr {off, on}, over a
-fixed base of `cluster (2,1,1)`, `group_hint 512`, `epi_flag_batch (2,4)`,
-`atomic_counter`). Each candidate costs one `cute.compile` (minutes), so the
-sweep is a multi-minute, collective, once-per-session event — **never run it
-inside a serving engine**. The winner is applied and rank 0 records it in the
-knob cache.
+**4. Automatic (`knobs="auto"`).** Warm up on every EP rank inside
+`autotune_v2()` to search. The retained NVFP4 grid has 12 deterministic choices,
+or 24 when in-kernel reduction is permitted. Compatible cached winners avoid a
+search. Replay misses use the existing capacity heuristic. Enabled tuning
+requires a matching capacity and live-token workload; replay retains compatible
+bucket fallback.
+
+Default timing is unchanged: retained NVFP4, BF16 and BF16/MXFP8 use three
+warmups and ten synchronized host-time samples; BF16/NVFP4 uses its existing
+private CUDA-graph event sampler. Each score is the maximum of rank-local
+medians. Explicit v2 measurement policies select the requested eager or graph
+timing instead. `graph_timing` overrides and v2 input bucketing are rejected.
+
+Selection belongs to the workspace. Later tuning replaces a captured default
+workspace while retaining its old storage for existing graphs. Explicit handles
+keep their storage; create another handle before changing a captured one.
+Steady prepared forwards do not repeat cache lookup or selector collectives.
 
 **5. Offline CLI (the intended production flow).** Run the same sweep outside
 the engine, with the production EP world size, GPU model, and geometry:
 
 ```shell
 torchrun --nproc_per_node=4 -m flashinfer.moe_ep.tune \
-    --dtype nvfp4 --hidden 7168 --intermediate 2048 \
+    --dtype nvfp4 --implementation legacy --kernel-variant inference \
+    --hidden 7168 --intermediate 2048 \
     --num-experts 256 --topk 8 --max-tokens 8 512 2048
 ```
 
@@ -1387,12 +1400,14 @@ benchmark workload (`live_tokens`) in each JSON entry. Different workloads at
 the same capacity coexist; retuning the same pair replaces its winner. No
 profile tag is required. This applies to SM90, SM100, and SM107 tuners.
 
-Lookup first matches capacity exactly, then selects the smallest recorded live
-bucket at least as large as the workload, or the largest bucket if none is
-large enough. Legacy entries without `live_tokens` count as full-capacity
-buckets. If the requested capacity has no buckets, lookup retains the
-capacity-based fallback. Default callers without a live count select for full
-capacity.
+Lookup first filters records for compatibility with the current configuration.
+At the requested capacity, it selects the smallest compatible live bucket at
+least as large as the workload, or the largest bucket if none is large enough.
+Legacy entries without `live_tokens` count as full-capacity buckets. With no
+usable record at the requested capacity, lookup retains capacity-based fallback.
+SM100 fixed-variant replay uses only compatible full-capacity records for this
+fallback, preferring the smallest upper capacity, then the largest lower one.
+Default callers without a live count select for full capacity.
 
 Before CUDA graph capture, enumerate `layer.live_token_buckets(capacity)`, create
 `layer.create_workspace(capacity, live_tokens=bucket)`, and warm each handle.

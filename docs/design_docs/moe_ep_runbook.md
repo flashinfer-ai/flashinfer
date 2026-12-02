@@ -608,8 +608,13 @@ The `sm100_nvfp4_nvfp4_bf16_cutedsl` and
 `autotune_v2()`. With `knobs="cache"`, standard inference uses a compatible
 saved profile, then falls back to heuristics. To pin
 a result, pass the dictionary returned by `get_tuned_knobs()` to
-`create_workspace(..., knobs=knobs)`. The retained NVFP4 `_legacy`
-selector has its own knobs and tuner.
+`create_workspace(..., knobs=knobs)`. Retained NVFP4, BF16, BF16/MXFP8 and
+BF16/NVFP4 use the same v2 controls with their native candidate grids and timing.
+Retained `knobs="auto"` no longer starts an unconditional first-forward search;
+call `warmup()` inside `autotune_v2()` to tune. Replay uses compatible managed
+records, then the MegaMoE file, then the existing defaults. The offline CLI
+searches afresh and writes managed results and the compatibility file by default.
+Candidate-limited CLI runs do not save results.
 
 Blackwell CuTeDSL configs now use `knobs=None` for configured fields and built-in
 defaults, without reading tuning caches or searching. This matches Rubin.
