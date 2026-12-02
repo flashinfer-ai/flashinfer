@@ -1148,8 +1148,18 @@ def _cos(a, b):
     ).item()
 
 
-def _check_w4a4(out, ref, label, *, max_rel_l2=_W4A4_MAX_REL_L2):
+def _unrouted(ids, offset, local):
+    """Tokens none of whose top-k experts is local (``[offset, offset + local)``):
+    an expert-parallel shard's output row is exactly zero there."""
+    return ~((ids >= offset) & (ids < offset + local)).any(dim=1)
+
+
+def _check_w4a4(out, ref, label, *, max_rel_l2=_W4A4_MAX_REL_L2, unrouted=None):
     assert torch.isfinite(out.float()).all(), f"{label}: non-finite output"
+    if unrouted is not None and unrouted.any():
+        assert not out[unrouted].any(), (
+            f"{label}: nonzero output for a token with no local expert"
+        )
     if not ref.any():
         # e.g. an expert-parallel token whose experts are all on other ranks
         assert not out.any(), f"{label}: nonzero output where no local expert runs"
@@ -1313,7 +1323,12 @@ def test_w4a4_layer_runs_every_token_count_on_the_kernel(geometry, w4a4_stats):
         assert layer.winner_backend == "specialized"
         assert out.shape == (num_tokens, hidden) and out.dtype == torch.bfloat16
         ref = _w4a4_reference(x, w1, w2, ids, w, local_expert_offset=offset)
-        _check_w4a4(out, ref, f"{name} T={num_tokens}")
+        _check_w4a4(
+            out,
+            ref,
+            f"{name} T={num_tokens}",
+            unrouted=_unrouted(ids, offset, local),
+        )
     stats = w4a4_stats.stats()
     assert stats["dispatch_count"] >= len(token_counts)
     assert stats["run_errors"] == [] and stats["precompile_errors"] == []
@@ -1474,7 +1489,12 @@ def test_w4a4_router_logits(ep, w4a4_stats):
         assert layer.winner_backend == "specialized"
         ids, w = _dsv3_reference_routing(logits, bias, _GLM_K, 1, 1, 2.5)
         ref = _w4a4_reference(x, w1, w2, ids, w, local_expert_offset=offset)
-        _check_w4a4(out, ref, f"router logits T={num_tokens}")
+        _check_w4a4(
+            out,
+            ref,
+            f"router logits T={num_tokens}",
+            unrouted=_unrouted(ids, offset, local),
+        )
 
 
 @w4a4_kernel
