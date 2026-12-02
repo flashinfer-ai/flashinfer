@@ -97,10 +97,12 @@ allocated in the dies' memory, or do not read back there
 (`locality.split_empty`), keeps its ordinary tensors. A 4-D `view["w1"]` /
 `view["w2"]` (`"split"`) or a `"w1d"` / `"w2d"` key (`"copy"`) shows what was
 placed. The split tensors are driver memory: once they are freed it stays
-mapped until the next localization or a call of
-`flashinfer.experimental.firefly.locality.release_deferred()` outside any
-CUDA graph capture (the release synchronizes the device, which would break a
-capture on any of its streams, so it does not happen at garbage collection).
+mapped until the next weight preparation or localization on that device
+(which releases it before quantizing), or a call of
+`flashinfer.experimental.firefly.locality.release_deferred(device)` (no
+argument: every device) outside any CUDA graph capture on the device (the
+release synchronizes the device, which would break a capture on any of its
+streams, so it does not happen at garbage collection).
 
 ## Usage
 

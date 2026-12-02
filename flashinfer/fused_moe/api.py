@@ -2856,6 +2856,11 @@ class FireflyNvfp4Config:
         kernels not run by die then read each weight tile from one die's
         memory), ``"copy"`` adds it next to the ordinary weights (twice the
         weight memory), ``False`` (default) neither.
+
+        On SM107 call it outside any CUDA graph capture on the target device:
+        it first releases the memory of localized weights dropped there
+        (``flashinfer.experimental.firefly.locality.release_deferred``), and
+        ``localize`` probes the SM-to-die table and allocates driver memory.
         """
         from ..experimental.firefly.weights import prepare_view
 

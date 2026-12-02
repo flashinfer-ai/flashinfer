@@ -10,8 +10,8 @@ every SM reads weights from its own die (``schedule_sm107.die_schedule``):
   the second halves of all experts; with their block scales), the first half in die 0's memory and the second in die
   1's, in one virtual address range (``split_empty``). Every path reads this layout (a 128-row weight tile's index is
   remapped, ``split_tile``), so a localized weight set is the only copy. Its memory is released by
-  ``release_deferred`` once its tensors are gone (by the next ``split_empty``, or an explicit call outside any CUDA
-  graph capture), not by their finalizers;
+  ``release_deferred`` once its tensors are gone (by the next ``split_empty`` or weight preparation on its device, or
+  an explicit call outside any CUDA graph capture), not by their finalizers;
 - ``sm_table``: the die of each SM, probed once per device by the latency of dependent loads from each die's memory
   after an L2 flush (one CTA per SM; its own die's memory answers in about 0.65x the time of the other's). The kernels take it as
   compile-time constants (``SmTable.mask``).
@@ -20,8 +20,8 @@ Without two locality domains (other GPUs, or an SM table that cannot be probed) 
 and nothing here is used. The die only orders the GEMMs' tiles: the output bits do not depend on it.
 """
 
+import collections
 import contextlib
-import threading
 import warnings
 import weakref
 from typing import NamedTuple, Optional
@@ -104,23 +104,28 @@ def pointer_domain(ptr: int) -> int:
 
 
 class _Pending:
-    """A mapping to release, in steps: a device synchronize and the unmap (``mapped``), its physical allocations
-    (``handles``, each removed once released), then its address range (``reserved``). A step that raises leaves the
-    remaining ones for a later attempt."""
+    """A mapping to release, in steps: a device synchronize (``sync``: kernels may still read it) and the unmaps
+    (``ranges``, by default the whole address range), its physical allocations (``handles``), then its address range
+    (``reserved``); each step is removed once done. A step that raises leaves the remaining ones for a later attempt.
+    ``split_empty`` undoes a failed allocation through one too (``ranges``: the parts it mapped; no synchronize)."""
 
-    __slots__ = ("device_index", "va", "size", "handles", "mapped", "reserved")
+    __slots__ = ("device_index", "va", "size", "sync", "ranges", "handles", "reserved")
 
-    def __init__(self, device_index, va, size, handles):
+    def __init__(
+        self, device_index, va, size, handles, ranges=None, reserved=True, sync=True
+    ):
         self.device_index, self.va, self.size = device_index, va, size
+        self.sync, self.reserved = sync, reserved
+        self.ranges = [(va, size)] if ranges is None else list(ranges)
         self.handles = list(handles)
-        self.mapped = self.reserved = True
 
     def release(self):
         cu = _cu()
-        if self.mapped:
+        if self.ranges and self.sync:
             torch.cuda.synchronize(self.device_index)
-            _ok(cu.cuMemUnmap(self.va, self.size))
-            self.mapped = False
+        while self.ranges:
+            _ok(cu.cuMemUnmap(*self.ranges[0]))
+            self.ranges.pop(0)
         while self.handles:
             _ok(cu.cuMemRelease(self.handles[0]))
             self.handles.pop(0)
@@ -129,8 +134,10 @@ class _Pending:
             self.reserved = False
 
 
-_DEFERRED: list = []  # _Pending mappings whose tensors are gone, released by release_deferred
-_LOCK = threading.Lock()
+# _Pending mappings whose tensors are gone, released by release_deferred. No lock: a finalizer can run on a thread in
+# the middle of the queue's own operations (a garbage collection at any bytecode), so _free only appends and
+# release_deferred only pops from the left, each atomic.
+_DEFERRED: collections.deque = collections.deque()
 
 
 def _capturing(device_index) -> bool:
@@ -139,23 +146,30 @@ def _capturing(device_index) -> bool:
         return torch.cuda.is_current_stream_capturing()
 
 
-def release_deferred():
-    """Release the locality-domain memory whose tensors are gone (queued by their finalizers, ``_free``): a device
-    synchronize, then the unmap and the frees. Call it where no CUDA graph capture is underway on the device, on any
-    stream or thread: a device synchronize while any of its streams captures breaks that capture, and only the current
-    stream's capture state can be queried (a mapping whose device's current stream captures stays queued). Every
-    ``split_empty`` (``localize_weights``, ``sm_table``) calls it first, as its own allocation already needs a point
-    without a capture; otherwise the memory of freed localized weights stays mapped until this is called. A mapping
-    whose release fails goes back to the queue with its remaining steps (then a warning), and the others are still
-    released; never raises."""
-    with _LOCK:
-        todo = list(_DEFERRED)
-        _DEFERRED.clear()
-    keep, errors, done = [], [], 0
+def release_deferred(device=None):
+    """Release the locality-domain memory whose tensors are gone (queued by their finalizers, ``_free``) on ``device``
+    (None: every device): a device synchronize, then the unmap and the frees. Call it where no CUDA graph capture is
+    underway on that device (every device with queued memory, for None), on any stream or thread: a device synchronize
+    while any of its streams captures breaks that capture, and only the current stream's capture state can be queried
+    (a mapping whose device's current stream captures stays queued). ``split_empty`` (``localize_weights``,
+    ``sm_table``) and ``weights.prepare_view`` call it for their device first, as they already need a point without a
+    capture there; otherwise the memory of freed localized weights stays mapped until this is called. A mapping whose
+    release fails goes back to the queue with its remaining steps (then a warning), and the others are still released;
+    never raises."""
+    idx = None if device is None else _index(device)
+    todo: list = []
+    keep: list = []
+    errors, done = [], 0
     try:
+        # what is queued now; a mapping queued meanwhile (on another thread, or by a finalizer on this one) waits
+        with contextlib.suppress(IndexError):  # (another thread took the rest)
+            for _ in range(len(_DEFERRED)):
+                todo.append(_DEFERRED.popleft())
         for p in todo:
             try:
-                if _capturing(p.device_index):
+                if (idx is not None and p.device_index != idx) or _capturing(
+                    p.device_index
+                ):
                     keep.append(p)
                 else:
                     p.release()
@@ -166,9 +180,7 @@ def release_deferred():
     finally:
         # the mappings not reached (an interrupt) stay queued too
         keep += [p for p in todo[done:] if p not in keep]
-        if keep:
-            with _LOCK:
-                _DEFERRED[:0] = keep
+        _DEFERRED.extend(keep)
     for err in errors:
         # after the requeue; a warning filter that raises (warnings as errors) does not escape
         with contextlib.suppress(Exception):
@@ -182,8 +194,7 @@ def _free(device_index, va, size, handles):
     """Finalizer of a mapping (its tensors are gone): queued for ``release_deferred``. Not released here: a finalizer
     runs wherever the last tensor dies, possibly while another stream or thread captures a CUDA graph, which the
     release's device synchronize would break."""
-    with _LOCK:
-        _DEFERRED.append(_Pending(device_index, va, size, handles))
+    _DEFERRED.append(_Pending(device_index, va, size, handles))
 
 
 class _Mapping:
@@ -228,7 +239,8 @@ def split_empty(first: int, second: int, device=None) -> Optional[torch.Tensor]:
     cannot be allocated or the placement reads back otherwise (``pointer_domain``). One virtual address range: the data
     starts ``(-first) mod granularity`` bytes into it, so that the cut falls on a page boundary and no byte is on the
     wrong die (at most two pages of padding). Driver memory, not PyTorch's caching allocator: once the last tensor over
-    it is freed, queued for ``release_deferred`` (called first here, or by the caller)."""
+    it is freed, queued for ``release_deferred`` (called first here for this device, or by the caller). A failed
+    allocation is undone; a step of that which fails is queued for ``release_deferred`` with the ones after it."""
     cu = _cu()
     idx = _index(device)
     handles: list = []
@@ -236,7 +248,7 @@ def split_empty(first: int, second: int, device=None) -> Optional[torch.Tensor]:
     va = 0
     size = 0
     try:
-        release_deferred()
+        release_deferred(idx)
         g = _granularity(idx)
         off = (-first) % g if first and second else 0
         size = -(-(off + first + second) // g) * g
@@ -261,13 +273,12 @@ def split_empty(first: int, second: int, device=None) -> Optional[torch.Tensor]:
         if any(pointer_domain(p) != d for p, d in checks):
             raise RuntimeError("placement")
     except Exception:  # noqa: BLE001 - no locality-domain memory: the caller keeps the ordinary layout
-        with contextlib.suppress(Exception):
-            for a, n in mapped:
-                cu.cuMemUnmap(a, n)
-            for h in handles:
-                cu.cuMemRelease(h)
-            if va:
-                cu.cuMemAddressFree(va, size)
+        # undone in steps (nothing has used the memory: no synchronize); what fails is left for release_deferred
+        undo = _Pending(idx, va, size, handles, mapped, reserved=bool(va), sync=False)
+        try:
+            undo.release()
+        except Exception:  # noqa: BLE001
+            _DEFERRED.append(undo)
         return None
     owner = _Mapping(ptr, first + second, idx, va, size, handles)
     return torch.as_tensor(owner, device=torch.device("cuda", idx))

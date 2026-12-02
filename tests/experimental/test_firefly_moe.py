@@ -27,6 +27,7 @@ boundary, enough to double the error), so the relative RMSE is about 0.0025
 
 from __future__ import annotations
 
+import collections
 import warnings
 
 import pytest
@@ -1498,7 +1499,7 @@ def test_firefly_locality_deferred_release(monkeypatch):
     monkeypatch.setattr(
         locality.torch.cuda, "synchronize", lambda device=None: syncs.append(device)
     )
-    monkeypatch.setattr(locality, "_DEFERRED", [])
+    monkeypatch.setattr(locality, "_DEFERRED", collections.deque())
     locality._free(0, 100, 64, [10, 11])
     locality._free(0, 200, 64, [20])
     assert not calls and not syncs and [p.va for p in locality._DEFERRED] == [100, 200]
@@ -1509,7 +1510,7 @@ def test_firefly_locality_deferred_release(monkeypatch):
     assert ("free", 200) in calls and ("free", 100) not in calls
     assert [p.va for p in locality._DEFERRED] == [100]
     pending = locality._DEFERRED[0]
-    assert not pending.mapped and pending.handles == [11] and pending.reserved
+    assert not pending.ranges and pending.handles == [11] and pending.reserved
     # warnings as errors: the warning does not escape, the mapping stays queued
     calls.clear()
     with warnings.catch_warnings():
@@ -1520,6 +1521,167 @@ def test_firefly_locality_deferred_release(monkeypatch):
     calls.clear()
     locality.release_deferred()
     assert calls == [("release", 11), ("free", 100)] and not locality._DEFERRED
+
+
+def test_firefly_locality_queue_takes_no_lock(monkeypatch):
+    """A finalizer can run on a thread in the middle of the queue's own
+    operations (a garbage collection at any bytecode): a ``_free`` nested in
+    ``_free`` or in ``release_deferred`` neither deadlocks nor is lost."""
+    import threading
+
+    from flashinfer.experimental.firefly import locality
+
+    monkeypatch.setattr(locality, "_DEFERRED", collections.deque())
+    init, nested = locality._Pending.__init__, []
+
+    def init_collecting(self, *args, **kwargs):  # a collection inside _free
+        init(self, *args, **kwargs)
+        if not nested:
+            nested.append(300)
+            locality._free(1, 300, 64, [30])
+
+    def capturing_collecting(device_index):  # one inside release_deferred
+        if len(nested) == 1:
+            nested.append(400)
+            locality._free(2, 400, 64, [40])
+        return True  # every mapping stays queued
+
+    monkeypatch.setattr(locality._Pending, "__init__", init_collecting)
+    monkeypatch.setattr(locality, "_capturing", capturing_collecting)
+
+    def run():
+        locality._free(0, 100, 64, [10])
+        locality.release_deferred()
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(timeout=30)
+    assert not t.is_alive(), "deadlocked"
+    assert sorted(p.va for p in locality._DEFERRED) == [100, 300, 400]
+
+
+def test_firefly_locality_release_per_device(monkeypatch):
+    """``release_deferred(device)`` releases only that device's mappings
+    (another device may be capturing); without a device, every device's."""
+    from flashinfer.experimental.firefly import locality
+
+    calls, syncs = [], []
+
+    class _Driver:
+        def cuMemUnmap(self, va, size):
+            calls.append(("unmap", va))
+            return (0,)
+
+        def cuMemRelease(self, h):
+            calls.append(("release", h))
+            return (0,)
+
+        def cuMemAddressFree(self, va, size):
+            calls.append(("free", va))
+            return (0,)
+
+    monkeypatch.setattr(locality, "_cu", _Driver)
+    monkeypatch.setattr(locality, "_capturing", lambda device_index: False)
+    monkeypatch.setattr(
+        locality.torch.cuda, "synchronize", lambda device=None: syncs.append(device)
+    )
+    monkeypatch.setattr(locality, "_DEFERRED", collections.deque())
+    locality._free(0, 100, 64, [10])
+    locality._free(1, 200, 64, [20])
+    locality.release_deferred(1)
+    assert syncs == [1] and calls == [("unmap", 200), ("release", 20), ("free", 200)]
+    assert [p.va for p in locality._DEFERRED] == [100]
+    locality.release_deferred()
+    assert syncs == [1, 0] and not locality._DEFERRED
+
+
+def test_firefly_split_empty_undo_failure_is_queued(monkeypatch):
+    """A failed ``split_empty`` is undone in steps (no synchronize: nothing
+    used the memory); a step whose driver call fails is queued with the ones
+    after it, and ``release_deferred`` finishes them without repeating the
+    done ones."""
+    from flashinfer.experimental.firefly import locality
+
+    g, va = 1 << 21, 1 << 40
+    calls, syncs, failing = [], [], {10}
+
+    class _Driver:
+        def cuMemAddressReserve(self, size, align, addr, flags):
+            calls.append(("reserve", size))
+            return (0, va)
+
+        def cuMemCreate(self, n, prop, flags):
+            h = 10 + sum(c[0] == "create" for c in calls)
+            calls.append(("create", h))
+            return (0, h)
+
+        def cuMemMap(self, a, n, offset, h, flags):
+            calls.append(("map", h))
+            return (1,) if h == 11 else (0,)  # the second part fails
+
+        def cuMemUnmap(self, a, n):
+            calls.append(("unmap", a, n))
+            return (0,)
+
+        def cuMemRelease(self, h):
+            calls.append(("release", h))
+            return (1,) if h in failing else (0,)
+
+        def cuMemAddressFree(self, a, n):
+            calls.append(("free", a, n))
+            return (0,)
+
+    monkeypatch.setattr(locality, "_cu", _Driver)
+    monkeypatch.setattr(locality, "_granularity", lambda device_index: g)
+    monkeypatch.setattr(locality, "_prop", lambda device_index, domain: None)
+    monkeypatch.setattr(locality, "_capturing", lambda device_index: False)
+    monkeypatch.setattr(
+        locality.torch.cuda, "synchronize", lambda device=None: syncs.append(device)
+    )
+    monkeypatch.setattr(locality, "_DEFERRED", collections.deque())
+    assert locality.split_empty(g, g, 0) is None
+    made = [("reserve", 2 * g), ("create", 10), ("map", 10), ("create", 11)]
+    assert calls == made + [("map", 11), ("unmap", va, g), ("release", 10)]
+    (pending,) = locality._DEFERRED
+    assert not pending.ranges and pending.handles == [10, 11] and pending.reserved
+    calls.clear()
+    failing.clear()
+    locality.release_deferred(0)
+    assert calls == [("release", 10), ("release", 11), ("free", va, 2 * g)]
+    assert not syncs and not locality._DEFERRED
+
+
+def test_firefly_prepare_view_releases_dropped_weights_first(monkeypatch):
+    """Weight preparation releases the memory of localized weights dropped on
+    its device before it quantizes the new ones (a reload under memory
+    pressure)."""
+    from flashinfer.experimental.firefly import locality, weights as fw
+
+    order = []
+
+    class _Stop(Exception):
+        pass
+
+    def quantize(*args, **kwargs):
+        order.append("quantize")
+        raise _Stop
+
+    monkeypatch.setattr(
+        locality, "release_deferred", lambda device=None: order.append(device)
+    )
+    monkeypatch.setattr(fw, "prepare_weights", quantize)
+    e, h, i, dev = 2, 256, 128, torch.device("cuda", 0)
+    with pytest.raises(_Stop):
+        fw.prepare_view(
+            torch.zeros(e, 2 * i, h, dtype=torch.bfloat16),
+            torch.zeros(e, h, i, dtype=torch.bfloat16),
+            num_local_experts=e,
+            hidden_size=h,
+            intermediate_size=i,
+            activation=SwiGLU(),
+            device=dev,
+        )
+    assert order == [dev, "quantize"]
 
 
 def test_firefly_sm_table_checks_capture_on_its_device(monkeypatch):
@@ -1607,7 +1769,8 @@ def test_firefly_failed_launch_zeroes_counters():
     """A call whose gate/up launch raises after the routing kernels were
     queued (a long batch with atomic offsets: SelectExperts adds up the
     experts' totals, which the gate/up zeroes) leaves the workspace's counters
-    at zero, so the next call on the object gives the bits of the first."""
+    at zero, so the next call on the object gives the bits of its first call
+    and of a fresh object."""
     from flashinfer.experimental.firefly import moe as fm, schedule as sched
 
     num_experts, top_k, hidden, inter, act, m = 32, 8, 1024, 1024, SwiGLU(), 2048
@@ -1645,6 +1808,8 @@ def test_firefly_failed_launch_zeroes_counters():
     for name in fm._Workspace.COUNTERS:
         assert name not in moe.ws.bufs or not moe.ws.bufs[name].any(), name
     assert torch.equal(moe(q, sf, gs, view, topk_ids=ids, topk_weights=wts), out)
+    fresh = fm.CuteMoE(num_experts, top_k, hidden, inter, max_tokens=m)
+    assert torch.equal(fresh(q, sf, gs, view, topk_ids=ids, topk_weights=wts), out)
 
 
 def test_firefly_scan_and_atomic_batches_share_workspace():

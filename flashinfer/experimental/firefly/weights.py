@@ -439,7 +439,12 @@ def prepare_view(
 
     ``localize`` (``localize_weights``, two-domain sm_107a GPUs): the weights in the split layout (each die's half in
     its own memory, for ``schedule_sm107.die_schedule``): "split" (or True) as the only copy, "copy" next to the
-    ordinary weights (twice the weight memory); False (default) neither."""
+    ordinary weights (twice the weight memory); False (default) neither.
+
+    First the memory of localized weights already dropped on ``device`` is released (``locality.release_deferred``:
+    nothing to do unless some were), so that a reload has it before quantizing: call this outside any CUDA graph
+    capture on ``device``, as ``localize`` needs anyway."""
+    from . import locality
     from .activation import as_activation, is_gated
 
     if quant is not None:
@@ -461,6 +466,7 @@ def prepare_view(
             if w1_bf16.is_cuda
             else torch.device("cuda", torch.cuda.current_device())
         )
+    locality.release_deferred(device)
     w = prepare_weights(
         w1_bf16, w2_bf16, w1_order="up_gate", gated=gated, device=device
     )
