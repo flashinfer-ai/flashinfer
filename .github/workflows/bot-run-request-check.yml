@@ -13,12 +13,14 @@ on:
         type: number
         required: true
 
-# The stable required Check is published on the PR head through the Checks API,
-# not on issue_comment's default-branch SHA. Never execute PR-head code here.
+# The required `Bot Run Request Check` is a commit status on the PR head, not on
+# issue_comment's default-branch SHA; the `Bot run request details` check run
+# holds the details. Never execute PR-head code here.
 permissions:
   contents: read
   pull-requests: read
   checks: write
+  statuses: write
 
 concurrency:
   group: bot-run-request-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
@@ -41,7 +43,7 @@ jobs:
           persist-credentials: false
       - name: Test request gate
         run: python3 -m unittest discover -s scripts/infra/tests -p test_check_bot_run_request.py -v
-      - name: Publish Bot Run Request Check
+      - name: Publish Bot Run Request Check status
         env:
           GH_TOKEN: ${{ github.token }}
           INFERENCE_API_KEY: ${{ secrets.INFERENCE_API_KEY }}
