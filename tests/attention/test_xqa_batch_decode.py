@@ -1,3 +1,4 @@
+import importlib
 from unittest.mock import Mock
 
 import pytest
@@ -1337,7 +1338,7 @@ def test_xqa_batch_decode_mask_mode_deterministic(
 
 def test_pdl_device_scales_fall_back_for_ordinary_decode(monkeypatch):
     """PDL cannot read producer-owned device scales before the kernel acquire."""
-    from flashinfer import xqa as xqa_api
+    xqa_api = importlib.import_module("flashinfer.xqa")
 
     for q_seq_len, device_scales, expected in (
         (1, False, True),
