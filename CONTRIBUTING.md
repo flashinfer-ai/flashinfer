@@ -1,10 +1,96 @@
-# Installation
+# Setting Up a Development Environment
+
+This section gets you to the point where you can build FlashInfer, run the CPU
+tests, and run tests that fit on a single consumer GPU (for example an RTX 30,
+40 or 50 series card). Most of the test suite needs datacenter or multi-GPU
+hardware and runs in [CI](#continuous-integration-ci); you do not need to
+reproduce it locally.
+
+## Requirements
+
+* **Linux, x86_64 or aarch64.** The instructions below assume Ubuntu 24.04.
+* **CUDA Toolkit 12.9 or 13.0**, including `nvcc`. A GPU driver alone is not
+  enough to build FlashInfer. These are the versions CI tests; see
+  [`ci/cuda-versions.json`](ci/cuda-versions.json).
+* **Python 3.10**, the version in [`.python-version`](.python-version). A
+  virtual environment (venv or conda) is recommended.
+* **Disk space:** about 25 GB for the toolkit, PyTorch, CUDA wheels and the
+  build. Builds use a lot of RAM; see [Build](#4-build) to limit
+  parallelism.
+
+## 1. Get the source
+
+```bash
+git clone --recursive git@github.com:flashinfer-ai/flashinfer.git
+cd flashinfer
+```
+
+If you cloned without `--recursive`, fetch the submodules (CUTLASS, CCCL,
+spdlog and NIXL) with `git submodule update --init --recursive`.
+
+## 2. System packages
+
+```bash
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends \
+    build-essential ca-certificates curl git git-lfs jq patchelf wget
+```
+
+`build-essential` provides the host C/C++ compiler used alongside `nvcc`, and
+`patchelf` is used by the build backend to fix up shared-library paths.
+
+## 3. Python packages
+
+Install PyTorch first, from the index that matches your CUDA Toolkit (`cu129`
+for CUDA 12.9, `cu130` for CUDA 13.0), so that later installs do not replace it
+with a build for a different CUDA version:
+
+```bash
+python -m pip install --upgrade "pip>=24" "setuptools>=77"
+python -m pip install torch --index-url https://download.pytorch.org/whl/cu130
+```
+
+Then install FlashInfer's runtime, build and test dependencies. Pin `torch` to
+the version you just installed so that pip keeps it, and pick the
+`cuda-python` version that matches your toolkit (`cuda-python==12.9` for
+CUDA 12.9):
+
+```bash
+python -c 'import torch; print("torch==" + torch.__version__.split("+")[0])' > /tmp/torch-pin.txt
+python -m pip install -c /tmp/torch-pin.txt \
+    -r requirements.txt \
+    -r requirements-test.txt \
+    "cuda-python==13.0" \
+    build wheel pytest pytest-xdist responses scipy
+```
+
+## 4. Build
 
 For development, the easiest way to install flashinfer is through editable installation:
 
-```
-git clone git@github.com:flashinfer-ai/flashinfer.git --recursive
+```bash
+export FLASHINFER_CUDA_ARCH_LIST="8.9"  # your GPU's compute capability; see below
+export BUILD_NVEP=0                     # skip the multi-GPU expert-parallel transports
+export MAX_JOBS=4                       # limit parallel compile jobs to save RAM
 pip install --no-build-isolation -e . -v
+```
+
+* `FLASHINFER_CUDA_ARCH_LIST` sets which GPU architectures kernels are compiled
+  for. Without it, FlashInfer compiles for the GPUs it can see, so it must be
+  set on a machine with no GPU. Use `8.6` for RTX 30 series, `8.9` for RTX 40
+  series and `12.0f` for RTX 50 series; list several separated by spaces.
+  `nvidia-smi --query-gpu=compute_cap --format=csv` prints the value for your
+  card.
+* `BUILD_NVEP=0` skips building the NIXL-EP and NCCL-EP expert-parallel
+  transports. These target multi-GPU datacenter systems, and leaving them on
+  adds build-time dependencies that consumer setups usually lack.
+* Raise `MAX_JOBS` if you have plenty of RAM; lower it if the build is killed
+  for running out of memory.
+
+Check the install with:
+
+```bash
+python -c "import flashinfer; print(flashinfer.__version__)"
 ```
 
 We recommend using the `--no-build-isolation` flag to ensure compatibility with your existing environment. Without it, `pip` may attempt to resolve dependencies (e.g., `torch`) from PyPI, which could pull in packages built with older CUDA versions and lead to incompatibility issues.
@@ -13,6 +99,49 @@ We recommend using the `--no-build-isolation` flag to ensure compatibility with 
 > ```bash
 > python -m pip install --upgrade pip setuptools
 > ```
+
+## 5. Run tests locally
+
+Before opening a PR, run the tests that do not need datacenter hardware:
+
+```bash
+# Tests that never use a GPU. Public CI runs these on every test run.
+pytest tests/cpu -q
+
+# Tests elsewhere in the tree that are marked as not using a GPU.
+pytest -m cpu_only tests -q
+```
+
+If you have a GPU, also run the tests for the code you changed, skipping the
+ones that need hardware you do not have:
+
+```bash
+pytest tests/<area-you-changed> -q \
+    -m "not (arch_hopper or arch_blackwell or arch_rubin or gpu_2 or gpu_4 or gpu_8)"
+```
+
+Tests marked `arch_sm120` run on RTX 50 series cards. Everything else is
+covered by CI: ask for a targeted run with `@flashinfer-bot run tests/<paths>`
+(see [Continuous Integration](#continuous-integration-ci)).
+
+## Optional: pre-commit hooks
+
+These hooks are optional: CI runs the same checks on every pull request. Running
+them locally lets you catch formatting and lint issues before you push.
+
+```bash
+python -m pip install pre-commit
+pre-commit install           # run the hooks on every commit
+pre-commit run --all-files   # or run them once by hand
+```
+
+The hooks run ruff (lint and format), mypy, clang-format and some file-hygiene
+checks, as configured in [`.pre-commit-config.yaml`](.pre-commit-config.yaml).
+Each hook installs its own pinned tool version, so you do not need ruff or
+clang-format on your system. The first run downloads these environments and
+can take several minutes. If your editor formats C++/CUDA on save, use
+clang-format 19 (`sudo apt-get install -y clang-format-19`) so its output
+matches the hook.
 
 # Code Structure
 
