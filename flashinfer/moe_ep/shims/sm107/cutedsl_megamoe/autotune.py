@@ -33,6 +33,7 @@ KNOB_KEYS = (
     "fc2_tma_stages",
     "epi_flag_batches",
     "token_in_flag_batch",
+    "genphase_pusher_ctas",
     "token_back_mode",
     "reduce_topk_in_kernel",
 )
