@@ -631,6 +631,7 @@ routine_cc_to_supported_backends = {
         # NOTE: trtllm-native calls trtllm_batch_decode_with_kv_cache(backend="auto"),
         #       which resolves to trtllm-gen on SM10x and to xqa elsewhere
         # NOTE: xqa calls trtllm_batch_decode_with_kv_cache(backend="xqa")
+        # NOTE: cake calls trtllm_batch_decode_with_kv_cache(backend="cake")
         # NOTE: cudnn-native calls cudnn_batch_decode_with_kv_cache
         "7.5": ["fa2", "auto"],
         "8.0": ["fa2", "fa2_tc", "auto", "cudnn", "cudnn-native"],
@@ -654,6 +655,7 @@ routine_cc_to_supported_backends = {
             "trtllm-gen",
             "trtllm-native",
             "prims-ts",
+            "cake",
             "cute-dsl",
             "xqa",
         ],
@@ -729,6 +731,7 @@ routine_cc_to_supported_backends = {
             "prims-ts",
             "cute-dsl",
             "batch-attention",
+            "cake",
         ],
         "10.3": [
             "fa2",

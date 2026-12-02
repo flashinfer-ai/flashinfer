@@ -563,6 +563,7 @@ def parse_attention_args(line, parser):
             "prims-ts",
             "prims_ts",  # Accepted alias for the Python module spelling.
             "cute-dsl-prims",
+            "cake",
             "xqa",
             "cutile",
             "cuda",
@@ -1698,7 +1699,6 @@ def testBatchDecodeWithPagedKVCacheWrapper(args):
             "cudnn",
             "cute-dsl",
         ]:
-            wrapper_kv = kv_cache_nvfp4 if is_nvfp4_kv else kv_cache
             return backend_wrappers[backend].run(
                 q,
                 kv_cache,
@@ -1731,10 +1731,9 @@ def testBatchDecodeWithPagedKVCacheWrapper(args):
                 out=out,
                 **native_mode_kwargs,
             )
-        elif backend in ("trtllm-native", "xqa"):
+        elif backend in ("trtllm-native", "xqa", "cake"):
             # trtllm-native keeps backend="auto" (trtllm-gen on SM10x, else xqa);
-            # xqa forces that implementation.
-            native_kv = kv_cache_nvfp4 if is_nvfp4_kv else kv_cache
+            # xqa and cake force that implementation.
             native_mode_kwargs = dict(run_mode_kwargs)
             if args.window_left >= 0:
                 native_mode_kwargs["window_left"] = args.window_left
@@ -1806,6 +1805,7 @@ def testBatchDecodeWithPagedKVCacheWrapper(args):
                 cur_backend,
                 q,
                 runtime_kv_cache,
+                runtime_kv_cache_sf,
                 runtime_k_cache,
                 runtime_v_cache,
                 runtime_workspace,
@@ -2874,6 +2874,7 @@ def testBatchPrefillWithPagedKVCacheWrapper(args):
                 enable_pdl=args.enable_pdl,
                 out=out,
                 out_dtype=o_data_type,
+                backend="trtllm-gen" if backend == "trtllm-native" else backend,
                 **native_mode_kwargs,
             )
         elif backend == "cudnn-native":
@@ -2969,6 +2970,7 @@ def testBatchPrefillWithPagedKVCacheWrapper(args):
                 cur_backend,
                 q,
                 runtime_kv_cache,
+                kv_cache_sf,
                 runtime_k_cache,
                 runtime_v_cache,
                 runtime_workspace,
