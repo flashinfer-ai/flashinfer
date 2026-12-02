@@ -25,10 +25,6 @@ import time
 import pytest
 import torch
 
-# The MXFP8 output checks live in a helper module; rewrite its asserts so a
-# failure reports the compared values instead of a bare AssertionError.
-pytest.register_assert_rewrite("tests.attention.test_helpers.quant_output")
-
 logger = logging.getLogger(__name__)
 
 # Set when a prebuild ran; pytest_sessionfinish uses it to flag collector
