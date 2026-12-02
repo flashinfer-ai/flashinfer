@@ -82,8 +82,10 @@ exclude = [
 "flashinfer.data.cccl" = "3rdparty/cccl"
 
 [tool.setuptools.package-data]
+"flashinfer.fused_moe.specialized" = ["*.json"]
 "flashinfer.cute_dsl.attention.fmha.rubin_gqa" = ["LICENSE"]
 "flashinfer.experimental.hc_sum_sm100" = ["csrc/**", "README.md", "SOURCES.md"]
+"flashinfer.gemm" = ["specialized_fp8_blockwise_sm120_allowlist.json"]
 "flashinfer.experimental.b12x.comm.roce" = ["*.c"]
 "flashinfer.experimental.b12x.loader" = ["*.c", "*.h"]
 # Cake-exported packages (flashinfer-ai/flashinfer#6553): the generated csrc tree plus the
@@ -101,6 +103,7 @@ exclude = [
 "flashinfer.experimental.cake_mok_bf16" = ["csrc/*.cu", "csrc/*/*.cu", "csrc/*.h", "sources.json", "build.json", "README.md"]
 "flashinfer.experimental.nvfp4_attention" = ["csrc/**", "build.json"]
 "flashinfer.experimental.cake_nvfp4_ptilemax_attention" = ["csrc/**", "build.json"]
+"flashinfer.experimental.cake_fp4_mla_decode" = ["csrc/**", "build.json"]
 "flashinfer.experimental.deepgemm_fp8_gemm" = ["csrc/**", "build.json", "DEEPGEMM_NOTICE.txt"]
 "flashinfer.experimental.cake_mla_varq_dcp_decode" = ["csrc/**"]
 "flashinfer.experimental.cake_mla_nvfp4_paged_decode" = ["csrc/**"]
@@ -126,17 +129,29 @@ exclude = [
 "flashinfer.experimental.cake_nvfp4_per_token" = ["csrc/**"]
 # CUDA sources of the experimental SM120 DSA indexer, JIT-compiled on first use.
 "flashinfer.experimental.sm120_dsa_indexer" = ["csrc/**"]
+# JIT source closure for the experimental SM107 QSA token indexer.
+"flashinfer.experimental.qsa_topk_indexer" = ["csrc/**", "README.md"]
 # Route catalog of the experimental SM120 paged MQA-logits export, read at runtime next to its module.
 "flashinfer.experimental.deepgemm_sm120_paged_mqa_logits" = ["*.json"]
 # Route catalog of the experimental SM100/SM103 dense and paged MQA-logits export, read at runtime
 # next to its module.
 "flashinfer.experimental.deepgemm_dense_mqa" = ["*.json"]
 "flashinfer" = [
+  "fp8bs_gemm_decodem_sm90_dispatch.json",
   "_build_meta.py",
+  "ptgq_fp8_g128_sm90_dispatch.json",
+  # Dispatch allowlist of the SM103 specialized sparse-MLA decode kernel,
+  # read at runtime next to its module.
+  "sparse_mla_decode_dsv4_sm103_allowlist.json",
+  "w4a16_mxfp4_latent_moe_sm90_dispatch.json",
   "mla_kv_pack_fp8_workloads.json",
+  "gqa_fp8q_sm90_dispatch.json",
   "top_p_renorm_probs_specialized_workloads.json",
   "mm_mxfp8_specialized_sm107_workloads.json",
 ]
+# Token-count/contract allowlist of the specialized SM120 NVFP4-W4A16 MoE
+# backend, read at import time next to its module.
+"flashinfer.fused_moe" = ["specialized_moe_nvfp4_w4a16_sm120_allowlist.json"]
 # Provider export records and retained patch files accompany their sources.
 "flashinfer.moe_ep.kernels.cutedsl_megamoe" = ["*.md", "*.json", "patches/*.patch"]
 "flashinfer.moe_ep.shims.sm90.cutedsl_megamoe" = ["*.md"]
@@ -233,7 +248,10 @@ exclude = [
   "flashinfer-cubin/",
   "flashinfer-jit-cache/",
   # CUTLASS DSL kernel bodies are compiler-lowered rather than ordinary Python.
-  "flashinfer/attention/prims_ts/kernels/",
+  "flashinfer/attention/prims_ts/device/",
+  "flashinfer/attention/prims_ts/variants/[a-z_]+/kernel/",
+  # The batch-invariant sparse MLA classes keep a frozen copy of the prims_ts kernel bodies.
+  "flashinfer/batch_invariant/mla/kernel/",
   # Imported CuTe DSL kernels are kept byte-faithful to their source.
   "flashinfer/experimental/attn_scores/kernels/selective_topk/",
   "3rdparty/",
@@ -246,6 +264,7 @@ exclude = [
   "flashinfer/prims_ts/",
   "flashinfer/moe_ep/kernels/cutedsl_megamoe/pre_unification/",
   "flashinfer/moe_ep/kernels/cutedsl_megamoe/sources/",
+  "flashinfer/moe_ep/kernels/cutedsl_internal/",
   # Generated Kimi sources.
   "flashinfer/moe_ep/kernels/kimi_k3/",
   "flashinfer/moe_ep/kernels/flashinfer/sm120_swapab/",
@@ -294,6 +313,7 @@ extend-exclude = [
   "flashinfer/cute_dsl/attention/fmha/rubin_gqa",
   "flashinfer/moe_ep/kernels/cutedsl_megamoe/pre_unification",
   "flashinfer/moe_ep/kernels/cutedsl_megamoe/sources",
+  "flashinfer/moe_ep/kernels/cutedsl_internal",
   "flashinfer/moe_ep/kernels/kimi_k3",
   "flashinfer/experimental/cake_mxfp8_megamoe_ep16/csrc/cake_mxfp8_megamoe_ep16/cute",
   "flashinfer/topk_varlen/kernels/gvr_topk_decode.py",

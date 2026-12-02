@@ -37,12 +37,12 @@ limitations under the License.
 # generic CLC launch of ``num_sms // 2 < rows <= 1024`` rows is preceded by a small
 # program that writes its longest-first work order.  The split-KV program cuts each
 # row's KV tiles into ``num_split`` equal ranges (``plan_kv_split``, from host-known
-# sizes and the device only: up to 32 splits, 64 for one query row of long KV) and a
-# reducer program merges the partials in a fixed order; so does the FP8 page-64
-# reducer, whose two builds (``plan_fp8_reduce_ctas``) write the same bits.  The
-# split-KV reducer of more than 32 splits also reads ``seq_lens`` after its
-# dependency wait and merges only the splits that hold KV tiles, with the bits of
-# merging every split; it must see the lengths the mainloop read, so it runs as the
+# sizes and the device only: up to 32 splits, more for one or two query rows of
+# long KV) and a reducer program merges the partials in a fixed order; so does the
+# FP8 page-64 reducer, whose two builds (``plan_fp8_reduce_ctas``) write the same
+# bits.  The split-KV reducer of more than 32 splits also reads ``seq_lens`` after
+# its dependency wait and merges only the splits that hold KV tiles, with the bits
+# of merging every split; it must see the lengths the mainloop read, so it runs as the
 # mainloop's dependent on one stream or in one CUDA graph, and no other writer of
 # ``seq_lens`` may run in between.
 # Ragged value-split calls, the exact-geometry and native split-KV programs and
@@ -729,22 +729,25 @@ _SPLITKV_RANGE: dict[tuple[str, int], tuple[int, int]] = {
 }
 # Most KV splits the split-KV reducers merge (the binding's CAKE_SPLITKV_MAX_SPLIT).
 _SPLITKV_MAX_SPLIT = 64
-# Most KV splits below the device's _SPLITKV_WIDE_MIN_SEQ_LEN or above
-# _SPLITKV_WIDE_MAX_ROWS query rows (the binding's CAKE_SPLITKV_NARROW_MAX_SPLIT).  At
-# 32 splits, one query row uses 32 of the 74 (B200) or 76 (GB300) resident clusters;
-# from the listed max_seq_len on, one query row measured faster at up to 64 splits.
-# Below it, and at two query rows (37 or 38 splits), rows much shorter than
-# max_seq_len measured slower than at 32 splits: each split of such a row holds one or
-# two KV tiles, or none.  On GB300 that held up to max_seq_len 65536 (rows of 8192 to
-# 16384 tokens), on B200 up to 32768.  A device that is not listed keeps 32 splits.
-# ``plan_kv_split`` compares the KV tiles of max_seq_len (a multiple of _KV_TILE
-# tokens) with the device's start.
+# Most KV splits of a launch the wide rule below does not cover (the binding's
+# CAKE_SPLITKV_NARROW_MAX_SPLIT).  At 32 splits, one query row uses 32 of the 74 (B200)
+# or 76 (GB300) resident clusters and two query rows use 64.  The wide rule lets one
+# wave of clusters take more: up to 64 splits for one query row, 37 (B200) or 38
+# (GB300) for two.  _SPLITKV_WIDE_MIN_SEQ_LEN lists, per device (arch, SM count) and
+# query-row count, the max_seq_len from which that many rows measured faster with the
+# wide count.  Below the one-row starts, rows shorter than max_seq_len measured slower
+# than at 32 splits (up to max_seq_len 65408 on B200 and 130944 on GB300), and so did
+# two such rows at max_seq_len 131072 on GB300; many splits of such a row hold no KV
+# tiles.  Two rows were measured from max_seq_len 130944 to 262144: on B200 none
+# measured slower, and its two-row start is the smallest one tried.  From three query
+# rows on, one wave holds at most 25 splits per row, so no start is listed; a device
+# or row count that is not listed keeps 32 splits.  ``plan_kv_split`` compares the KV
+# tiles of max_seq_len (a multiple of _KV_TILE tokens) with the start.
 _SPLITKV_NARROW_MAX_SPLIT = 32
-_SPLITKV_WIDE_MIN_SEQ_LEN: dict[tuple[str, int], int] = {
-    ("sm_100a", 148): 65536,
-    ("sm_103a", 152): 131072,
+_SPLITKV_WIDE_MIN_SEQ_LEN: dict[tuple[str, int], dict[int, int]] = {
+    ("sm_100a", 148): {1: 65536, 2: 131072},
+    ("sm_103a", 152): {1: 131072, 2: 262144},
 }
-_SPLITKV_WIDE_MAX_ROWS = 1
 
 DOMAIN_BF16_NATIVE_SPLIT8 = "mla_bf16_native_split8_pdl"
 DOMAIN_BF16_VQUARTER = "mla_bf16_vquarter"
@@ -1180,10 +1183,10 @@ def plan_kv_split(
     """KV split count of the split-KV program from host-known sizes.
 
     At most one wave of clusters (``total_q * split <= num_sms // 2``) and at
-    most ``_SPLITKV_NARROW_MAX_SPLIT`` splits, or ``_SPLITKV_MAX_SPLIT`` for at
-    most ``_SPLITKV_WIDE_MAX_ROWS`` query rows whose ``max_seq_len`` KV tiles
-    hold at least the ``_SPLITKV_WIDE_MIN_SEQ_LEN`` tokens of the device
-    (``arch``, ``num_sms``; an unlisted device or ``arch=None`` keeps
+    most ``_SPLITKV_NARROW_MAX_SPLIT`` splits, or ``_SPLITKV_MAX_SPLIT`` when
+    the ``max_seq_len`` KV tiles hold at least the ``_SPLITKV_WIDE_MIN_SEQ_LEN``
+    tokens of the device (``arch``, ``num_sms``) for ``total_q`` query rows (an
+    unlisted device or row count, or ``arch=None``, keeps
     ``_SPLITKV_NARROW_MAX_SPLIT``); then the smallest count with the same tiles
     per split, so every split of a ``max_seq_len`` row holds equal work.  The
     program cuts each row's own KV tiles into at most that many equal ranges on
@@ -1194,12 +1197,8 @@ def plan_kv_split(
     """
     resident = max(1, num_sms // _CLUSTER_SIZE)
     tiles = max(1, (max_seq_len + _KV_TILE - 1) // _KV_TILE)
-    wide_min = _SPLITKV_WIDE_MIN_SEQ_LEN.get((arch, num_sms))
-    wide = (
-        wide_min is not None
-        and total_q <= _SPLITKV_WIDE_MAX_ROWS
-        and tiles * _KV_TILE >= wide_min
-    )
+    wide_min = _SPLITKV_WIDE_MIN_SEQ_LEN.get((arch, num_sms), {}).get(max(1, total_q))
+    wide = wide_min is not None and tiles * _KV_TILE >= wide_min
     cap = _SPLITKV_MAX_SPLIT if wide else _SPLITKV_NARROW_MAX_SPLIT
     split = min(cap, max(1, resident // max(1, total_q)), tiles)
     return -(-tiles // -(-tiles // split))

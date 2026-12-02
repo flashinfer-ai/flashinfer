@@ -8,8 +8,12 @@ once per row; when asked, the LSE member, stored once per row by the thread of o
 (one thread per (row, 4 output columns), a second graph node) or in-kernel by the correction warpgroup of
 the unit that completes a group (the "last arriver": ``blocks/correction.py``, a placement chosen by the
 planner per group, ``plan.py``). The present chunks of a row are recomputed from its position (a function
-of fixed dims and the row only), so absent chunks (sliding window) are never merged. All math through
-``CuteF32``; one kernel per D.
+of fixed dims and the row only), so absent chunks (sliding window) are never merged. Under a mask mode whose keys are
+data (``plan.keys_are_data``; ``by_partial`` below) a row's present chunks are not an interval of its position: the candidates
+are the group's chunks and a chunk is present for a row when its partial is not the init state (``m != -inf``: the row had a
+visible key in it), again a function of the row alone and the rule the fused units' in-kernel merge follows for every mode
+(``blocks/correction.merge_coeffs``); a row without a present chunk stores ``+0``. ONE rule and one code path for every such mode.
+All math through ``CuteF32``; one kernel per D and mask mode.
 
 Placement: the partials of ``PF`` consecutive chunks are loaded before their merges (the loads of
 chunk ``j + 1`` do not depend on the merge of chunk ``j``, so ``PF`` L2 round trips overlap instead of
@@ -39,9 +43,12 @@ from .plan import (
     G_ROWS,
     G_SLOT,
     GROUP_FIELDS,
+    MASK_SUFFIX,
+    keys_are_data,
+    N_FIXUP_GROUPS,
     ws_row,
 )
-from .spec import chunk_len
+from .spec import MASK_CAUSAL, MASK_NON_CAUSAL, check_mask_mode, chunk_len
 
 VEC = 4
 THREADS = 128
@@ -78,6 +85,7 @@ def fold_row_state(
     lane_rows: cutlass.Constexpr = 0,
     cells: cutlass.Constexpr = None,
     grid: cutlass.Constexpr = None,
+    by_partial: cutlass.Constexpr = False,
 ):
     """The ``chunk`` fold digit for row ``r`` (query position ``pos``) of a split group over output columns ``[d0, d0 + VEC)``: the
     row's present chunks folded in chunk order with ``spec.merge`` from the init state ``(-inf, +0, +0)`` into ``o`` (``VEC`` fp32,
@@ -94,6 +102,11 @@ def fold_row_state(
     arithmetic below, bit for bit): a device function ``cells(grid, lo, L) -> (j_lo, j_hi)`` giving the first and one-past-last
     chunk (cell) of the row's visible range on the class's absolute chunk grid ``grid``;
     the regions stay one per chunk index, so the fold below is unchanged.
+
+    ``by_partial`` (the mask modes whose keys are data; always passed by keyword): the candidates are the group's chunks
+    ``[chunk_lo, chunk_lo + n_chunks)`` (``pos`` and ``window_left`` are not read) and a chunk whose partial is the init state
+    (``m == -inf``: no visible key of the row in it) is absent and never merged, in the same chunk order -- the causal mode's
+    present chunks all hold a key.
     """
     L = pos + 1
     lo = Int32(0)
@@ -109,6 +122,9 @@ def fold_row_state(
     if j_lo < chunk_lo:
         j_lo = chunk_lo
     if j_hi > chunk_lo + n_chunks:
+        j_hi = chunk_lo + n_chunks
+    if cutlass.const_expr(by_partial):
+        j_lo = chunk_lo
         j_hi = chunk_lo + n_chunks
     m = Float32(_NEG_INF)
     l = Float32(0.0)
@@ -156,7 +172,10 @@ def fold_row_state(
                     cute.make_tensor(po.iterator + i * VEC, cute.make_layout((VEC,))),
                 )  # po is (PF, VEC) with VEC contiguous
         for i in cutlass.range_constexpr(PF):
-            if r0 + i < r_hi:
+            present = r0 + i < r_hi
+            if cutlass.const_expr(by_partial):
+                present = present & (pm[i] != Float32(_NEG_INF))
+            if present:
                 m2 = pm[i]
                 l2 = pl[i]
                 mm = CuteF32.fmaxc(m, m2)
@@ -198,19 +217,23 @@ def fold_row(
     mSink: cute.Tensor,
     lse_mode: Int32,
     *,
-    causal: cutlass.Constexpr = True,
+    mask_mode: cutlass.Constexpr = MASK_CAUSAL,
     sinks: cutlass.Constexpr = False,
 ):
     """Row ``r`` of a split group, output columns ``[d0, d0 + VEC)``: the chunk-order fold of the row's present chunks from the
     init state (``fold_row_state``, the single implementation), then the epilogue to the output row and, from the thread of
     column 0, the LSE member (``lse_mode``). ``WS`` is the workspace row
-    pitch of the head dim (``plan.ws_row(D)``: 68 / 132 / 260 at D = 64 / 128 / 256). ``causal``: the mask mode; a non-causal row's
-    present chunks are those of the whole key range ``[0, kv_len)`` (the fold of a row at the last position with no window)."""
+    pitch of the head dim (``plan.ws_row(D)``: 68 / 132 / 260 at D = 64 / 128 / 256). ``mask_mode`` (keyword-only) selects the
+    present-chunk rule: a causal row's follow from its position and the window, a non-causal row's are those of the whole key
+    range ``[0, kv_len)`` (the fold of a row at the last position with no window), and under the modes whose keys are data
+    (``plan.keys_are_data``) the partials decide (``fold_row_state``'s ``by_partial``); a row without a present chunk stores ``+0``
+    (``spec.output_elem_or_zero``) and the LSE ``-inf``."""
     token = q_tok0 + r // g
     pos = kv_len - q_len + token
-    if cutlass.const_expr(not causal):
+    if cutlass.const_expr(mask_mode == MASK_NON_CAUSAL):
         pos = kv_len - 1
         window_left = Int32(-1)
+    by_partial = keys_are_data(mask_mode)
     o = cute.make_rmem_tensor(cute.make_layout((VEC,)), Float32)
     m, l = fold_row_state(
         mWs,
@@ -229,8 +252,11 @@ def fold_row(
         C,
         PF,
         WS,
+        by_partial=by_partial,
     )
-    inv, m, l = row_normaliser(mSink, kv_head * g + r % g, m, l, c, sinks)
+    inv, m, l = row_normaliser(
+        mSink, kv_head * g + r % g, m, l, c, sinks, zero_empty=by_partial
+    )
     out_row = (q_base + token) * Hq + kv_head * g + r % g
     for e in cutlass.range_constexpr(VEC):
         mO[(out_row.to(Int64), d0 + e)] = CuteF32.add(
@@ -362,6 +388,7 @@ def fold_row_coop(
     C: cutlass.Constexpr,
     WS: cutlass.Constexpr,
     V: cutlass.Constexpr,
+    by_partial: cutlass.Constexpr = False,
 ):
     """The fixup kernel's cooperative fold of row ``r`` (every thread of the row's thread group calls it; ``is_scan_warp`` marks the
     row's first warp). Per batch of up to ``COOP_NCB`` present chunks: every thread loads its ``V`` columns of every chunk's partial
@@ -370,7 +397,11 @@ def fold_row_coop(
     ``a2 = ex2(add(mul(m2, c), mul(mm, nc)))`` in parallel into shared memory; then every thread runs the chunk-order ``l`` and ``O``
     chains ``fma(x2, a2, mul(x, a1))``. The operations and their order per output are exactly ``fold_row_state``'s; only who computes
     the scalars, and when, differs. Returns ``(m, l)``; the running maximum ``m`` is held by the scan warp alone (``-inf`` on the
-    row's other threads)."""
+    row's other threads). ``by_partial`` (the mask modes whose keys are data; always
+    passed by keyword): ``fold_row_state``'s rule -- the candidates are the group's chunks and a chunk whose partial is the init
+    state (``m == -inf``) is absent; its step takes the coefficients ``(1, 0)``, which leave ``l`` and ``O`` as they are (up to
+    the sign of an exact zero, erased by the epilogue): the fused units' ``merge_coeffs``, and the placement of "never merged"
+    that keeps the chains uniform across the row's threads."""
     L = pos + 1
     lo = Int32(0)
     if window_left >= 0:
@@ -382,6 +413,9 @@ def fold_row_coop(
     if j_lo < chunk_lo:
         j_lo = chunk_lo
     if j_hi > chunk_lo + n_chunks:
+        j_hi = chunk_lo + n_chunks
+    if cutlass.const_expr(by_partial):
+        j_lo = chunk_lo
         j_hi = chunk_lo + n_chunks
     r_lo = j_lo - chunk_lo
     r_hi = j_hi - chunk_lo
@@ -426,8 +460,21 @@ def fold_row_coop(
                     exc = m_run
                 m_run = cute.arch.shuffle_sync(inc, 31)
                 na = CuteF32.mul(inc, nc)
-                sA1[sb * 32 + lane] = CuteF32.ex2(CuteF32.add(CuteF32.mul(exc, c), na))
-                sA2[sb * 32 + lane] = CuteF32.ex2(CuteF32.add(CuteF32.mul(ma, c), na))
+                if cutlass.const_expr(by_partial):
+                    a1v = CuteF32.ex2(CuteF32.add(CuteF32.mul(exc, c), na))
+                    a2v = CuteF32.ex2(CuteF32.add(CuteF32.mul(ma, c), na))
+                    if ma == Float32(_NEG_INF):
+                        a1v = Float32(1.0)
+                        a2v = Float32(0.0)
+                    sA1[sb * 32 + lane] = a1v
+                    sA2[sb * 32 + lane] = a2v
+                else:
+                    sA1[sb * 32 + lane] = CuteF32.ex2(
+                        CuteF32.add(CuteF32.mul(exc, c), na)
+                    )
+                    sA2[sb * 32 + lane] = CuteF32.ex2(
+                        CuteF32.add(CuteF32.mul(ma, c), na)
+                    )
                 sL[sb * 32 + lane] = la
         cute.arch.sync_threads()
         for i in cutlass.range_constexpr(COOP_NCB):
@@ -448,12 +495,19 @@ class SplitKVFixup:
         g: int,
         pdl: bool = PDL,
         *,
-        causal: bool = True,
+        mask_mode: str = MASK_CAUSAL,
         sinks: bool = False,
+        fixed: bool = False,
     ):
         self.D, self.g, self.pdl = D, g, pdl
-        self.causal = causal  # the mask mode (a class dimension; compile-time)
+        # the present-chunk rule (compile-time): by the partials under the mask modes whose keys are data, of the whole key range
+        # under the non-causal mode, of the row's position and window under the causal mode
+        self.by_partial = keys_are_data(mask_mode)
+        self.non_causal = mask_mode == MASK_NON_CAUSAL
         self.sinks = sinks  # the sink step after the fold: a kernel of its own
+        self.fixed = (
+            fixed  # a fixed launch: the group count is read from the counts table
+        )
         self.C = chunk_len(D)
         self.WS = ws_row(D)
 
@@ -470,12 +524,13 @@ class SplitKVFixup:
         window_left: Int32,
         Hq: Int32,
         num_groups: Int32,
+        mCounts: cute.Tensor,
         grid_y: Int32,
         max_rows: Int32,
         lse_mode: Int32,
         stream,
     ):
-        # grid: (row blocks of a group, min(groups, MAX_GRID_Y)); a block handles 128 / (D / V) rows (2 / 2 / 1 at D = 64 / 128 / 256),
+        # grid: (row blocks of a group, min(groups, MAX_GRID_Y)), or a fixed capacity of both; a block handles 128 / (D / V) rows (2 / 2 / 1 at D = 64 / 128 / 256),
         # V = wide_vec(D) output columns per thread, and strides over the groups beyond grid.y
         rows_per_block = THREADS // (self.D // wide_vec(self.D))
         self.kernel(
@@ -489,6 +544,7 @@ class SplitKVFixup:
             window_left,
             Hq,
             num_groups,
+            mCounts,
             lse_mode,
         ).launch(
             grid=[cute.ceil_div(max_rows, rows_per_block), grid_y, 1],
@@ -510,6 +566,7 @@ class SplitKVFixup:
         window_left: Int32,
         Hq: Int32,
         num_groups: Int32,
+        mCounts: cute.Tensor,
         lse_mode: Int32,
     ):
         D, g, C = self.D, self.g, self.C
@@ -536,8 +593,12 @@ class SplitKVFixup:
         sA2 = sbuf[1, ri, None]
         sL = sbuf[2, ri, None]
         wl = window_left
-        if cutlass.const_expr(not self.causal):
+        if cutlass.const_expr(self.non_causal):
             wl = Int32(-1)  # no window in the non-causal class
+        if cutlass.const_expr(self.fixed):
+            # a fixed launch: the plan's count of groups to fold, from its counts table (a plan constant, like the group
+            # table); a block beyond it folds nothing
+            num_groups = mCounts[N_FIXUP_GROUPS]
         for grp in cutlass.range(grp0, num_groups, grid_y):
             rows = mGroups[(grp, G_ROWS)]
             # every thread of the block reaches the fold's barriers: a row past the group's rows folds a clamped (valid) row and stores nothing
@@ -558,7 +619,7 @@ class SplitKVFixup:
             )
             token = q_tok0 + rr // g
             pos = kv_len - q_len + token
-            if cutlass.const_expr(not self.causal):
+            if cutlass.const_expr(self.non_causal):
                 # the non-causal class: every row's present chunks are the whole key range's (the last position, no window)
                 pos = kv_len - 1
             if cutlass.const_expr(self.pdl):
@@ -588,6 +649,7 @@ class SplitKVFixup:
                 C,
                 self.WS,
                 V,
+                by_partial=self.by_partial,
             )
             if cutlass.const_expr(self.sinks):
                 # the sink step reads the row's maximum, which the scan warp alone holds
@@ -598,7 +660,9 @@ class SplitKVFixup:
                 m = sM[0]
             if live:
                 head = mGroups[(grp, G_KVHEAD)] * g + rr % g
-                inv, m, l = row_normaliser(mSink, head, m, l, c, self.sinks)
+                inv, m, l = row_normaliser(
+                    mSink, head, m, l, c, self.sinks, zero_empty=self.by_partial
+                )
                 for e in cutlass.range_constexpr(V):
                     mO[(out_row.to(Int64), d0 + e)] = CuteF32.add(
                         CuteF32.mul(o[e], inv), Float32(0.0)
@@ -613,18 +677,36 @@ MAX_GRID_Y = (
 )
 
 
-def kernel_name(D: int, g: int, *, causal: bool = True, sinks: bool = False) -> str:
+def kernel_name(
+    D: int,
+    g: int,
+    *,
+    mask_mode: str = MASK_CAUSAL,
+    sinks: bool = False,
+    fixed: bool = False,
+) -> str:
     return jit.sanitize_symbol_name(
         f"attn_fixup_d{D}_g{g}_pdl{int(PDL)}"
-        + ("" if causal else "_nc")
+        + MASK_SUFFIX[check_mask_mode(mask_mode)]
         + ("_sink" if sinks else "")
+        + ("_cg" if fixed else "")
     )
 
 
 @functools.cache
-def get_fixup(D: int, g: int, *, causal: bool = True, sinks: bool = False):
-    """``sinks``: the kernel that takes the sink step after the fold (its own name, in either mask mode)."""
-    name = kernel_name(D, g, causal=causal, sinks=sinks)
+def get_fixup(
+    D: int,
+    g: int,
+    *,
+    mask_mode: str = MASK_CAUSAL,
+    sinks: bool = False,
+    fixed: bool = False,
+):
+    """The fixup kernel of head dim ``D`` and group size ``g``; ``mask_mode`` (keyword-only) selects the present-chunk rule: one
+    object per mode (``plan.MASK_SUFFIX``), the causal mode's object and name unchanged. ``sinks``: the kernel that takes the sink step after the fold (its own name, in either mask mode). ``fixed``: the
+    kernel of a fixed launch (``engine.FixedLaunch``), which reads its group count from the counts table (``_cg``, the
+    last suffix of the name)."""
+    name = kernel_name(D, g, mask_mode=mask_mode, sinks=sinks, fixed=fixed)
 
     def compile_fn():
         f32, i32, bf16 = cutlass.Float32, cutlass.Int32, cutlass.BFloat16
@@ -646,9 +728,12 @@ def get_fixup(D: int, g: int, *, causal: bool = True, sinks: bool = False):
         groups_fake = cute.runtime.make_fake_tensor(
             i32, (cute.sym_int(32), GROUP_FIELDS), (GROUP_FIELDS, 1), assumed_align=4
         )
+        counts_fake = cute.runtime.make_fake_tensor(
+            i32, (cute.sym_int(32),), (1,), assumed_align=4
+        )
         stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         return cute.compile(
-            SplitKVFixup(D, g, causal=causal, sinks=sinks),
+            SplitKVFixup(D, g, mask_mode=mask_mode, sinks=sinks, fixed=fixed),
             ws_fake,
             o_fake,
             lse_fake,
@@ -659,6 +744,7 @@ def get_fixup(D: int, g: int, *, causal: bool = True, sinks: bool = False):
             Int32(-1),
             Int32(1),
             Int32(1),
+            counts_fake,
             Int32(1),
             Int32(1),
             Int32(0),

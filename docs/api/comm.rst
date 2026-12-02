@@ -1146,6 +1146,8 @@ MNNVL CuTe DSL Fused Collectives
     supports_all_gather_gated_residual_next_rmsnorm
     all_gather_gated_residual_next_rmsnorm
     MNNVLCuteDSLAllGatherNormQuantWorkspace
+    PushPlane
+    supports_push_plane
     supports_all_gather_rmsnorm_fp4_quantize
     all_gather_rmsnorm_fp4_quantize
 
@@ -1161,3 +1163,32 @@ Mixed Communication
     MixedCommMode
     MixedCommHandler
     run_mixed_comm
+
+RDMA MoE AlltoAll
+----------------
+
+Expert-major dispatch and weighted combine on SM120 with RDMA-capable NICs.
+Supports independent BF16, FP8 and NVFP4 dispatch/combine codecs, optional
+BF16 receive conversion, and opaque byte-preserving dispatch.
+The implementation uses JIT compilation against the validated NCCL/GDAKI SDK.
+See the :doc:`usage and numerical contracts <rdma_moe_alltoall>` and
+:doc:`dependency requirements <../development/rdma_moe_alltoall_dependencies>`.
+
+.. currentmodule:: flashinfer.comm
+
+.. autoclass:: RdmaDispatchLayout
+    :members:
+
+.. autoclass:: RdmaMoeAlltoAllConfig
+    :members:
+
+.. autoclass:: RdmaMoeAlltoAll
+    :members: dispatch, combine, backend_info, close
+
+.. currentmodule:: flashinfer.comm.rdma_moe_alltoall
+
+.. autoclass:: DispatchResult
+    :members:
+
+.. autoclass:: CombineResult
+    :members:
