@@ -315,6 +315,7 @@ class FmhaTs:
         enable_skip_correction: bool = True,
         uses_ldtm_stat: bool = False,
         fp8_psmem_early_token: bool = False,
+        d192_p_in_smem: bool = False,
         kv_ring_stages: int = 0,
         umma_fp8_k64: bool = False,
         two_cta_umma: bool = False,
@@ -454,6 +455,7 @@ class FmhaTs:
             cfg.corr_skip_threshold_log2 = CORR_SKIP_THRESHOLD_LOG2
         cfg.uses_ldtm_stat = uses_ldtm_stat
         cfg.fp8_psmem_early_token = fp8_psmem_early_token
+        cfg.d192_p_in_smem = d192_p_in_smem
         cfg.kv_ring_stages = kv_ring_stages
         cfg.umma_fp8_k64 = umma_fp8_k64
         cfg.qk_acc_dtype = qk_acc_dtype or cutlass.Float32
@@ -2775,8 +2777,9 @@ def configure_head_dim_staging(
     cfg.num_o_head_dim_stages = 1
     cfg.stage_kv_by_head_dim = False
     cfg.stage_o_by_head_dim = False
-    if cfg.p_in_smem:
+    if cfg.p_in_smem and cfg.logical_head_dim_qk != 192:
         # Stage O in 64-wide halves to free 32 KB of SMEM for the two P tiles.
+        # The 192/128 path keeps its K/V slices and 128-wide O below.
         cfg.head_dim_per_stage_o = 64
         cfg.num_o_head_dim_stages = cfg.epi_tile[1] // cfg.head_dim_per_stage_o
         cfg.stage_o_by_head_dim = True
@@ -3274,12 +3277,16 @@ def should_use_tmem_p_pipeline(cfg: FmhaConfig) -> bool:
 def uses_smem_p(cfg: FmhaConfig, *, has_variable_window: bool) -> bool:
     """Stage fp8 P in SMEM for the dense query-paired D128 schedule with a 16-bit
     output. It needs a 128-byte P row, one SW128 atom, and an O tile stored in
-    64-wide halves. The 192/128 path keeps 128-wide K/V staging instead, and an
+    64-wide halves. The 192/128 path joins only with ``d192_p_in_smem``, keeping
+    its 128-wide K/V staging and a 128-wide O tile beside the two P tiles. An
     8-bit output has no 64-wide TMA store granule. Under two-CTA UMMA the
     P-ready barrier is cluster-level like the P-prefix one."""
     return (
         not cfg.single_qkv_instance
-        and cfg.logical_head_dim_qk == 128
+        and (
+            cfg.logical_head_dim_qk == 128
+            or (cfg.logical_head_dim_qk == 192 and cfg.d192_p_in_smem)
+        )
         and cfg.v_dtype.width == 8
         and cfg.o_dtype.width == 16
         and cfg.qk_mma_tiler[1] * cfg.v_dtype.width // 8 == 128

@@ -80,6 +80,8 @@ class FmhaConfig:
     # K=64 per fp8 PV UMMA instruction through bit 29 of the instruction
     # descriptor, halving the PV issue count.
     umma_fp8_k64: bool = False
+    # The same K=64 form for the dense E4M3 QK UMMA instructions.
+    umma_fp8_k64_qk: bool = False
     # One TMA pipeline has one expected-transaction byte count per stage, so K
     # and V share a ring of kv_stage stages only while their dtype widths
     # match. Mixed widths set split_kv_pipelines and size one ring per side.
@@ -89,6 +91,14 @@ class FmhaConfig:
     mma_softmax_stage: int = 1
     # Stage fp8 P in SMEM so softmax releases the S stage right after loading it.
     p_in_smem: bool = False
+    # Admit the paired 192/128 MLA context to the SMEM P schedule. It keeps
+    # 128-wide K/V and O staging, which fits only the larger SM107 SMEM.
+    d192_p_in_smem: bool = False
+    # Keep LDTM.STAT scores as scalars until their packed FMA instead of
+    # packing each loaded chunk into register pairs at the load.
+    ldtm_stat_scalar_chunks: bool = False
+    # Retire SMEM-P fp8 softmax through the interleaved D256 cadence.
+    p_smem_fp8_cadence: bool = False
     # Use the two-stage loop-carried S/P schedule and an independent P-ready
     # handoff, allowing QK(i+1) and PV(i) to operate on opposite S/P stages.
     has_tmem_p_pipeline: bool = False

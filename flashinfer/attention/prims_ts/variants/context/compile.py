@@ -29,11 +29,15 @@ from .geometry import (
     ContextPlanGeometry,
     ContextScheduler,
     PagedContextPlanGeometry,
+    default_d192_p_in_smem,
     default_exp2_fma_pairs,
     default_exp2_packed_f16x2,
     default_fp8_psmem_early_token,
     default_kv_ring_stages,
+    default_ldtm_stat_scalar_chunks,
+    default_p_smem_fp8_cadence,
     default_umma_fp8_k64,
+    default_umma_fp8_k64_qk,
     default_uses_ldtm_stat,
     make_context_kernel,
     make_context_value_fake,
@@ -293,11 +297,22 @@ def get_compiled_context(
         uses_ldtm_stat=default_uses_ldtm_stat(
             device_index, input_qk_dtype.width, input_pv_dtype.width
         ),
-        fp8_psmem_early_token=default_fp8_psmem_early_token(device_index),
-        kv_ring_stages=default_kv_ring_stages(
-            device_index, input_qk_dtype.width, input_pv_dtype.width
+        fp8_psmem_early_token=default_fp8_psmem_early_token(
+            device_index, input_qk_dtype.width, head_dim
         ),
-        umma_fp8_k64=default_umma_fp8_k64(device_index, input_qk_dtype.width),
+        d192_p_in_smem=default_d192_p_in_smem(
+            device_index, input_qk_dtype.width, head_dim
+        ),
+        kv_ring_stages=default_kv_ring_stages(
+            device_index,
+            input_qk_dtype.width,
+            input_pv_dtype.width,
+            head_dim=head_dim,
+            causal=mask_type == "causal",
+        ),
+        umma_fp8_k64=default_umma_fp8_k64(
+            device_index, input_qk_dtype.width, head_dim=head_dim
+        ),
         vc_attention=("means" if compile_spec.vc.demean else "outliers")
         if vc_attention
         else None,
@@ -325,6 +340,15 @@ def get_compiled_context(
     fmha.cfg.has_q_offset = has_q_offset
     fmha.cfg.exp2_fma_pairs = default_exp2_fma_pairs(device_index, fmha.cfg)
     fmha.cfg.exp2_packed_f16x2 = default_exp2_packed_f16x2(device_index, fmha.cfg)
+    fmha.cfg.umma_fp8_k64_qk = default_umma_fp8_k64_qk(
+        device_index, input_qk_dtype.width, head_dim
+    )
+    fmha.cfg.ldtm_stat_scalar_chunks = default_ldtm_stat_scalar_chunks(
+        device_index, input_qk_dtype.width, head_dim
+    )
+    fmha.cfg.p_smem_fp8_cadence = default_p_smem_fp8_cadence(
+        device_index, input_qk_dtype.width, head_dim
+    )
     if fmha.cfg.kv_tile_n != CONTEXT_KV_TILE_N:
         raise RuntimeError(
             "context packed-K specialization assumes kv_tile_n="
