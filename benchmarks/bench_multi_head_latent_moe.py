@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 import statistics
 import threading
 import time
@@ -192,8 +193,8 @@ def main():
                 row.update(
                     sustained_ms=round(s_ms, 4),
                     sustained_tflops=round(flop / s_ms / 1e9, 1),
-                    sm_mhz=round(mhz),
-                    power_w=round(watts),
+                    sm_mhz=round(mhz) if math.isfinite(mhz) else None,
+                    power_w=round(watts) if math.isfinite(watts) else None,
                 )
             print(", ".join(f"{k}={v}" for k, v in row.items()), flush=True)
             rows.append(row)

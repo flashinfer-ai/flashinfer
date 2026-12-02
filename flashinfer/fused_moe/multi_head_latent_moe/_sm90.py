@@ -170,7 +170,7 @@ def _compiled(
         *dims,
         num_ctas=num_ctas,
         stream=cuda.CUstream(stream),
-        options="--enable-tvm-ffi",
+        options="--enable-tvm-ffi --gpu-arch=sm_90a",
     )
     _COMPILED[key] = fn
     return fn
@@ -220,6 +220,8 @@ def run_up_sm90(
     groups, n2, dim = w13.shape
     inter = n2 // 2
     h_vec = default_h_vec(dim, inter) if h_vec is None else h_vec
+    if a_rows.data_ptr() % 16:
+        raise ValueError("a_rows must be 16-byte aligned")
     _check_rows(a_rows.shape[0], m_max)
     h = (
         torch.empty((m_max, inter), dtype=torch.bfloat16, device=a_rows.device)
@@ -301,6 +303,8 @@ def run_fused_sm90(
     inter = n2 // 2
     if not supports_fused(dim, inter):
         raise ValueError(f"fused kernel does not support D={dim} I={inter}")
+    if x_rows.data_ptr() % 16:
+        raise ValueError("x_rows must be 16-byte aligned")
     _check_rows(x_rows.shape[0], m_max)
     y = _slot_rows(m_max, dim, x_rows.device, out)
     num_ctas = num_ctas or _max_ctas(1, _device_index(x_rows))
