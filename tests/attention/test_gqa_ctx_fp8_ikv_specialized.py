@@ -197,6 +197,16 @@ def test_specialized_correct_and_routed(q_lens, kv_lens):
         ([128] * 7, [128] * 7),  # B>1 uniform q128, wide table: attn_fast U128
         ([128] * 10, [128] * 10),  # B>1 uniform q128, wide table: generic U128
         ([128] * 15, [128] * 15),  # census-row B15 q128 in the serving form
+        ([100] * 13, [100] * 13),  # generic 4-warp launch, non-uniform-q128
+        ([37, 128, 5, 64] * 5, [80, 128, 5, 100] * 5),  # generic 4-warp, ragged
+        ([2] * 700, [50] * 700),  # generic 2-warp launch
+        ([1] * 1300, [40] * 1300),  # generic 1-warp launch
+        ([5] * 4, [5] * 4),  # generic tiny launch (max_q >= 3, kv <= 8)
+        ([3, 7], [8, 7]),  # generic tiny launch, ragged
+        ([1], [1]),  # attn_tiny, single token
+        ([2, 1], [2, 1]),  # attn_tiny, ragged q2/kv2 (not the uniform-q2 route)
+        ([1] * 4, [8, 5, 6, 7]),  # attn_tiny, q1 with ragged kv
+        ([3, 1, 2], [3, 3, 2]),  # ragged requests under max_q == max_kv == 3
     ],
 )
 def test_specialized_wide_block_table(q_lens, kv_lens):
