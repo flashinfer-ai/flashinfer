@@ -2448,8 +2448,9 @@ class SpecializedFp8BlockSmallTConfig:
     serves ONLY the kernel's own domain: out-of-band calls are declined at
     eligibility time and served by whichever other configured backend wins
     them (the stock dsfp8 backend, by default never this one).
-    ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` (read per call) makes the
-    runner decline every call.
+    ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` rejects the candidate at
+    support-check time and, read per call, makes the runner decline every
+    call.
     """
 
     @classmethod

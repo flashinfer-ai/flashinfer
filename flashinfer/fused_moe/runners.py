@@ -2850,9 +2850,15 @@ class SpecializedFp8BlockSmallTRunner(CutlassFp8BlockRunner):
     rather than silently serving the call with another kernel (a backend
     carries only its own behavior).
 
-    ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` (read per call) makes
+    ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` rejects the runner at
+    support-check time (layer construction) and, read per call, makes
     ``_accepts_shape`` decline every call, so auto selects among the
-    remaining backends.
+    remaining backends. The support check also rejects the runner when JIT
+    compilation is disabled and the module is not in the prebuilt cache.
+    Nothing is compiled by the support check; the module is compiled in
+    ``build()``, where a failure propagates and fails layer construction,
+    as for every other backend. The cross-backend shootout times this runner
+    under a CUDA graph like every other candidate.
 
     The specialized kernel has no tactic space, so ``get_valid_tactics``
     returns the single sentinel tactic and tactic preparation is a no-op.
@@ -2879,7 +2885,18 @@ class SpecializedFp8BlockSmallTRunner(CutlassFp8BlockRunner):
     )
 
     def _check_support(self) -> None:
+        # Fused shared experts are rejected first, so the shared-experts
+        # reason is reported before this kernel's own contract reasons.
+        self._assert_shared_experts_supported()
         super()._check_support()
+        from .smallt_sm90 import _disabled
+
+        if _disabled():
+            raise NotImplementedError(
+                "the specialized small-T dsfp8 backend is disabled by "
+                "FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1 (or its deprecated "
+                "alias)."
+            )
         # The config-static slice of the kernel's allowlist; the per-call
         # slice (token bands and each band's geometry, contiguity, kill
         # switch) is gated by _accepts_shape and re-validated by the
@@ -2895,28 +2912,32 @@ class SpecializedFp8BlockSmallTRunner(CutlassFp8BlockRunner):
                 f"{type(self).__name__} implements only the canonical "
                 f"SwiGLU() epilogue; got {self.config.activation!r}."
             )
+        # With JIT compilation disabled, a module absent from the prebuilt
+        # cache cannot exist in this deployment: that is "unsupported here",
+        # reported like the other rejections. Nothing is compiled by this
+        # probe; with JIT enabled the module is compiled in build(), where a
+        # failure propagates.
+        if os.environ.get("FLASHINFER_DISABLE_JIT"):
+            from ..jit.core import MissingJITCacheError
+            from .smallt_sm90 import _load_module
+
+            try:
+                _load_module()
+            except MissingJITCacheError as exc:
+                raise NotImplementedError(
+                    f"{type(self).__name__}: FLASHINFER_DISABLE_JIT is set and "
+                    "the specialized module is not in the prebuilt JIT cache."
+                ) from exc
 
     def _build(self) -> None:
         # No CUTLASS inner runner: this backend launches only its own
-        # module. Build it at layer init, never inside a CUDA graph capture
-        # (the dispatch refuses to compile under capture); a failed JIT
-        # build rejects the backend here, so MoELayer reports the reason
-        # and selects among the remaining candidates.
-        from .smallt_sm90 import _disabled, _get_module
+        # module. Build it at layer init, so no call compiles it later (the
+        # dispatch refuses to compile under a CUDA graph capture). A failed
+        # JIT build propagates and fails layer construction, as for every
+        # other backend: it is never converted into a candidate rejection.
+        from .smallt_sm90 import _load_module
 
-        # Keep the runner registered; check deferred availability before
-        # selection if the switch is subsequently cleared.
-        self._jit_deferred = _disabled()
-        if self._jit_deferred:
-            return
-
-        if _get_module() is None:
-            from .smallt_sm90 import _module_error
-
-            raise RuntimeError(
-                f"{type(self).__name__}: specialized module build failed "
-                f"({_module_error})."
-            )
+        _load_module()
 
     def _ensure_workspace(self, num_tokens: int, hidden_size: int) -> None:
         # The specialized kernel manages its own plan-sized scratch inside
@@ -3004,53 +3025,15 @@ class SpecializedFp8BlockSmallTRunner(CutlassFp8BlockRunner):
                 ):
                     return False
                 break
-        if not self._jit_deferred:
-            return True
-
-        from . import smallt_sm90 as smallt
-
-        if smallt._module is None:
-            if smallt._module_error is not None:
-                return False
-            device = act.hidden_states_q.device
-            if device.type != "cuda":
-                return False
-            with torch.cuda.device(device):
-                if (
-                    hasattr(torch.cuda, "is_current_stream_capturing")
-                    and torch.cuda.is_current_stream_capturing()
-                ):
-                    return False
-                # A deferred build used to follow dispatch's structural guard.
-                # Keep that ordering even for packs that pass the runner checks.
-                inputs = self.pack_inputs(act, weights)
-                try:
-                    reason = smallt._eligibility(
-                        inputs[1],
-                        inputs[2],
-                        inputs[3],
-                        inputs[4],
-                        inputs[5],
-                        torch.bfloat16,
-                        self._quant_scales(inputs),
-                        inputs[0],
-                        flags={},
-                    )
-                except Exception:
-                    # Match dispatch's guard-failure decline. Build and launch
-                    # failures retain their own handling.
-                    return False
-                if reason is not None:
-                    return False
-                if smallt._get_module() is None:
-                    return False
-        self._jit_deferred = False
         return True
 
     def pack_inputs(
         self, act: MoEActivationPack, weights: MoEWeightPack
     ) -> List[torch.Tensor]:
         self._require_built()
+        # The shared pack contract is checked first, before the alias view is
+        # registered on the caller's weight pack.
+        self._validate_pack_contract(act)
         # Accept a pack prepared for the stock dsfp8 backend: the view is the
         # same tensors, registered under this key on first use so the base
         # class's exact-key lookup finds it.

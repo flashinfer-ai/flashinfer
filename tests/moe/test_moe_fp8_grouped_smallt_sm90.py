@@ -1074,15 +1074,39 @@ def test_unified_autotune_reaches_both_backends():
     assert ts < TOKEN_SUM_REL and l2 < TOKEN_L2_REL, (ts, l2)
 
 
-def test_unified_kill_switch_declines_and_stock_serves(monkeypatch):
-    """With the kill switch set, the specialized runner declines every call
-    (it never serves through another kernel); a layer that also configures
-    the stock dsfp8 backend keeps working through it."""
+def test_unified_kill_switch_rejects_at_construction_and_stock_serves(monkeypatch):
+    """With the kill switch set at layer construction, the specialized
+    candidate is rejected by its support check with the reason; a layer that
+    also configures the stock dsfp8 backend keeps working through it, and a
+    specialized-only layer raises instead of serving a different kernel."""
     _sm90_or_skip()
+    from flashinfer.fused_moe.layer import NoEligibleBackend
+
     monkeypatch.setenv(DISABLE_ENV, "1")
     layer, act, weights, b = _unified_layer(
         4, (SpecializedFp8BlockSmallTConfig(), CutlassFp8BlockConfig())
     )
+    assert [r.backend_key for r in layer.runners] == ["cutlass_fp8_block"]
+    out = layer(act, weights)
+    stats = _moe_smallt_sm90_stats()
+    assert stats["runs_dispatched"] == 0
+    assert layer.winner_backend == "cutlass_fp8_block"
+    ts, l2 = _gate(out, _reference(b))
+    assert ts < TOKEN_SUM_REL and l2 < TOKEN_L2_REL, (ts, l2)
+    with pytest.raises(NoEligibleBackend, match=DISABLE_ENV):
+        _unified_layer(4, None)
+
+
+def test_unified_kill_switch_after_construction_declines_each_call(monkeypatch):
+    """The switch is also read per call: a runner built while it was clear
+    declines every call while it is set (it never serves through another
+    kernel), and serves again once it is cleared."""
+    _sm90_or_skip()
+    layer, act, weights, b = _unified_layer(
+        4, (SpecializedFp8BlockSmallTConfig(), CutlassFp8BlockConfig())
+    )
+    layer_only, act2, weights2, _ = _unified_layer(4, None)
+    monkeypatch.setenv(DISABLE_ENV, "1")
     out = layer(act, weights)
     stats = _moe_smallt_sm90_stats()
     assert stats["runs_dispatched"] == 0
@@ -1091,9 +1115,12 @@ def test_unified_kill_switch_declines_and_stock_serves(monkeypatch):
     assert ts < TOKEN_SUM_REL and l2 < TOKEN_L2_REL, (ts, l2)
     # A specialized-ONLY layer has no eligible backend while disabled: it
     # raises instead of silently serving the call with a different kernel.
-    layer_only, act2, weights2, _ = _unified_layer(4, None)
     with pytest.raises(NotImplementedError, match="routing_input_mode"):
         layer_only(act2, weights2)
+    monkeypatch.delenv(DISABLE_ENV)
+    out2 = layer_only(act2, weights2)
+    assert _moe_smallt_sm90_stats()["runs_dispatched"] > 0
+    assert torch.isfinite(out2.float()).all()
 
 
 def test_unified_out_of_band_tokens_route_to_stock():
@@ -1146,10 +1173,11 @@ def test_unified_override_views_route_to_stock():
     assert ts < TOKEN_SUM_REL and l2 < TOKEN_L2_REL, (ts, l2)
 
 
-def test_disabled_constructor_defers_real_jit_until_eager(monkeypatch):
+def test_disabled_constructor_rejects_without_compiling(monkeypatch):
     _sm90_or_skip()
     import flashinfer.fused_moe.smallt_sm90 as smallt
     import flashinfer.jit.moe_fp8_grouped_smallt_sm90 as recipe
+    from flashinfer.fused_moe.layer import NoEligibleBackend
 
     generate = recipe.gen_moe_fp8_grouped_smallt_sm90_module
     calls = []
@@ -1162,12 +1190,17 @@ def test_disabled_constructor_defers_real_jit_until_eager(monkeypatch):
     monkeypatch.setattr(smallt, "_module", None)
     monkeypatch.setattr(smallt, "_module_error", None)
     monkeypatch.setenv(DISABLE_ENV, "1")
-    layer, act, weights, _ = _unified_layer(4)
+    with pytest.raises(NoEligibleBackend, match=DISABLE_ENV):
+        _unified_layer(4)
     assert not calls and smallt._module is None
+    # A layer constructed with the switch clear builds the module once at
+    # construction and serves.
     monkeypatch.delenv(DISABLE_ENV)
+    layer, act, weights, _ = _unified_layer(4)
+    assert len(calls) == 1 and smallt._module is not None
     out = layer(act, weights)
     torch.cuda.synchronize()
-    assert len(calls) == 1 and smallt._module is not None
+    assert len(calls) == 1
     assert torch.isfinite(out).all()
 
 
@@ -1206,10 +1239,16 @@ def test_cold_capture_on_input_device_with_other_device_current(monkeypatch):
         torch.cuda.set_device(previous)
 
 
-def test_deferred_jit_failure_excluded_before_selection(monkeypatch):
+@pytest.mark.parametrize("default_list", [False, True])
+def test_build_failure_fails_layer_construction(monkeypatch, default_list):
+    """A failed build of the specialized module is not turned into a quiet
+    switch to the stock backend: layer construction raises the build error,
+    with an explicit candidate pair and with the default candidate list."""
     _sm90_or_skip()
     import flashinfer.fused_moe.smallt_sm90 as smallt
     import flashinfer.jit.moe_fp8_grouped_smallt_sm90 as recipe
+    from flashinfer.fused_moe.api import _DEFAULT_BACKEND
+    from flashinfer.fused_moe.layer import NoEligibleBackend
 
     calls = []
 
@@ -1220,40 +1259,90 @@ def test_deferred_jit_failure_excluded_before_selection(monkeypatch):
     monkeypatch.setattr(recipe, "gen_moe_fp8_grouped_smallt_sm90_module", failed_build)
     monkeypatch.setattr(smallt, "_module", None)
     monkeypatch.setattr(smallt, "_module_error", None)
-    monkeypatch.setenv(DISABLE_ENV, "1")
-    layer, act, weights, b = _unified_layer(
-        4, (SpecializedFp8BlockSmallTConfig(), CutlassFp8BlockConfig())
+    backends = (
+        _DEFAULT_BACKEND.candidates
+        if default_list
+        else (SpecializedFp8BlockSmallTConfig(), CutlassFp8BlockConfig())
     )
-    assert [r.backend_key for r in layer.runners] == [
-        "specialized_fp8_block_smallt",
-        "cutlass_fp8_block",
-    ]
-    assert layer._eligible_runners(act, weights) == (1,)
-    assert not calls
-    monkeypatch.delenv(DISABLE_ENV)
-    ref = _reference(b)
-    for _ in range(2):
-        out = layer(act, weights)
-        assert layer.winner_backend == "cutlass_fp8_block"
-        assert layer._eligible_runners(act, weights) == (1,)
-        ts, l2 = _gate(out, ref)
-        assert ts <= TOKEN_SUM_REL and l2 <= TOKEN_L2_REL
+    with pytest.raises(RuntimeError, match="injected compiler failure") as excinfo:
+        _unified_layer(4, backends)
+    assert not isinstance(excinfo.value, NoEligibleBackend)
     assert len(calls) == 1
-    assert "injected compiler failure" in smallt._module_error
+    # Not remembered as a decline.
+    assert smallt._module is None and smallt._module_error is None
     assert _moe_smallt_sm90_stats()["calls_seen"] == 0
 
 
-def test_deferred_jit_checks_structure_first(monkeypatch):
+def test_stock_build_failure_fails_layer_construction(monkeypatch):
+    """Shared behavior, checked on the stock runner: with this backend in
+    the candidate list, another backend's failed build still fails layer
+    construction."""
+    _sm90_or_skip()
+    from flashinfer.fused_moe import CutlassFp8BlockRunner
+    from flashinfer.fused_moe.api import _DEFAULT_BACKEND
+
+    def broken_build(self):
+        raise RuntimeError("stock compiler failed")
+
+    monkeypatch.setattr(CutlassFp8BlockRunner, "_build", broken_build)
+    for backends in (
+        (SpecializedFp8BlockSmallTConfig(), CutlassFp8BlockConfig()),
+        _DEFAULT_BACKEND.candidates,
+    ):
+        with pytest.raises(RuntimeError, match="stock compiler failed"):
+            _unified_layer(4, backends)
+
+
+def test_shootout_times_every_candidate_under_a_cuda_graph(monkeypatch):
+    """The real cross-backend shootout on silicon: both candidates are
+    timed with use_cuda_graph=True, and the specialized kernel is launched
+    inside the capture that timing performs."""
+    _sm90_or_skip()
+    import flashinfer.testing.utils as testing_utils
+
+    layer, act, weights, b = _unified_layer(
+        4, (CutlassFp8BlockConfig(), SpecializedFp8BlockSmallTConfig())
+    )
+    real_bench = testing_utils.bench_gpu_time
+    timed = []
+
+    def observed_bench(fn, **kwargs):
+        before = _moe_smallt_sm90_stats()
+        times = real_bench(fn, **kwargs)
+        after = _moe_smallt_sm90_stats()
+        timed.append(
+            (
+                kwargs["use_cuda_graph"],
+                after["runs_dispatched"] - before["runs_dispatched"],
+                after["runs_dispatched_capturing"]
+                - before["runs_dispatched_capturing"],
+            )
+        )
+        return times
+
+    monkeypatch.setattr(testing_utils, "bench_gpu_time", observed_bench)
+    out = layer(act, weights)
+    assert [use_graph for use_graph, _, _ in timed] == [True, True]
+    # First timed candidate is the stock runner: no specialized launch.
+    assert timed[0][1] == 0
+    # Second is the specialized runner: launched eagerly and under capture.
+    assert timed[1][1] > 0 and timed[1][2] > 0
+    assert _moe_smallt_sm90_stats()["runs_capture_unready"] == 0
+    assert layer.winner_backend in ("cutlass_fp8_block", "specialized_fp8_block_smallt")
+    ts, l2 = _gate(out, _reference(b))
+    assert ts < TOKEN_SUM_REL and l2 < TOKEN_L2_REL, (ts, l2)
+    assert not hasattr(SpecializedFp8BlockSmallTRunner, "supports_graph_capture_timing")
+
+
+def test_eligibility_checks_structure_without_compiling(monkeypatch):
     _sm90_or_skip()
     import flashinfer.fused_moe.smallt_sm90 as smallt
 
-    monkeypatch.setattr(smallt, "_module", None)
-    monkeypatch.setattr(smallt, "_module_error", None)
-    monkeypatch.setattr(smallt, "_get_module", lambda: pytest.fail("unexpected JIT"))
-    monkeypatch.setenv(DISABLE_ENV, "1")
     layer, act, weights, b = _unified_layer(4)
     gap, gap_act, gap_weights, _ = _unified_layer(64)
-    monkeypatch.delenv(DISABLE_ENV)
+    monkeypatch.setattr(smallt, "_get_module", lambda: pytest.fail("unexpected JIT"))
+    monkeypatch.setattr(smallt, "_load_module", lambda: pytest.fail("unexpected JIT"))
+    assert layer.runners[0].accepts(act, weights)
     assert not gap.runners[0].accepts(gap_act, gap_weights)
     view = dict(weights.get_view("cutlass_fp8_block"), gemm1_beta=b["tw"][0])
     overrides = MoEWeightPack()
@@ -1265,7 +1354,7 @@ def test_deferred_jit_checks_structure_first(monkeypatch):
     assert smallt._module_error is None
 
 
-def test_deferred_selection_capture_device_and_warm_switch(monkeypatch):
+def test_selection_from_other_current_device_and_per_call_switch(monkeypatch):
     if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
         pytest.skip("requires two CUDA devices")
     target = next(
@@ -1280,32 +1369,27 @@ def test_deferred_selection_capture_device_and_warm_switch(monkeypatch):
         pytest.skip("requires an SM90 input device")
     import flashinfer.fused_moe.smallt_sm90 as smallt
 
-    monkeypatch.setattr(smallt, "_module", None)
-    monkeypatch.setattr(smallt, "_module_error", None)
-    monkeypatch.setenv(DISABLE_ENV, "1")
     with torch.cuda.device(target):
         layer, act, weights, _ = _unified_layer(4)
-    monkeypatch.delenv(DISABLE_ENV)
     probes = []
 
     def capturing():
         probes.append(torch.cuda.current_device())
-        return probes[-1] == target
+        return False
 
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", capturing)
     monkeypatch.setattr(smallt, "_get_module", lambda: pytest.fail("unexpected JIT"))
+    monkeypatch.setattr(smallt, "_load_module", lambda: pytest.fail("unexpected JIT"))
     other = 1 if target == 0 else 0
     with torch.cuda.device(other):
-        assert not layer.runners[0].accepts(act, weights)
-        assert probes == [target] and torch.cuda.current_device() == other
-        assert smallt._module_error is None
-        monkeypatch.setattr(smallt, "_module", object())
         assert layer._eligible_runners(act, weights) == (0,)
         monkeypatch.setenv(DISABLE_ENV, "1")
         assert not layer.runners[0].accepts(act, weights)
         monkeypatch.delenv(DISABLE_ENV)
         assert layer._eligible_runners(act, weights) == (0,)
-        assert probes == [target]
+        # Eligibility neither probes capture state nor changes the device.
+        assert probes == [] and torch.cuda.current_device() == other
+        assert smallt._module_error is None
 
 
 def test_warm_invocation_failure_propagates(monkeypatch):
@@ -1330,19 +1414,17 @@ def test_warm_invocation_failure_propagates(monkeypatch):
     assert smallt._module_error is None
 
 
-def test_deferred_alignment_remains_ineligible_after_warmup(monkeypatch):
+def test_misaligned_packs_are_ineligible(monkeypatch):
     _sm90_or_skip()
     from unittest.mock import Mock
 
     import flashinfer.fused_moe.smallt_sm90 as smallt
 
-    monkeypatch.setattr(smallt, "_module", None)
-    monkeypatch.setattr(smallt, "_module_error", None)
-    monkeypatch.setenv(DISABLE_ENV, "1")
     layer, act, weights, b = _unified_layer(
         4, (SpecializedFp8BlockSmallTConfig(), CutlassFp8BlockConfig())
     )
     runner = layer.runners[0]
+    assert smallt._module is not None
 
     def offset(t, elements):
         buf = t.new_empty(t.numel() + elements)
@@ -1359,16 +1441,13 @@ def test_deferred_alignment_remains_ineligible_after_warmup(monkeypatch):
         bad_weights = MoEWeightPack()
         bad_weights.prepare_for("cutlass_fp8_block", view)
         cases.append((act, bad_weights))
-    monkeypatch.delenv(DISABLE_ENV)
     with monkeypatch.context() as ctx:
         ctx.setattr(
             runner, "pack_inputs", Mock(side_effect=AssertionError("unexpected pack"))
         )
         for bad_act, bad_weights in cases:
             assert layer._eligible_runners(bad_act, bad_weights) == (1,)
-    assert smallt._module is None and runner._jit_deferred
     assert layer._eligible_runners(act, weights) == (0, 1)
-    assert smallt._module is not None and not runner._jit_deferred
     before = _moe_smallt_sm90_stats()["runs_dispatched"]
     out = runner.forward(runner.pack_inputs(act, weights))
     torch.cuda.synchronize(act.hidden_states_q.device)

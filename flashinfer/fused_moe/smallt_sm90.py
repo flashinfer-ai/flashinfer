@@ -45,9 +45,10 @@ omission (``MoELayer`` routes them to the stock dsfp8 backend when it is
 configured, as it is by default). The kernel consumes the stock dsfp8 fc1
 stacking as-is (rows [0:I] = up, rows [I:2I] = gate).
 
-``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` (read per call; the kill switch
-shared by FlashInfer's specialized kernels) makes the runner decline every
-call, so ``MoELayer`` selects among the remaining backends;
+``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` (the kill switch shared by
+FlashInfer's specialized kernels) rejects the runner at layer construction
+and, read per call, makes it decline every call, so ``MoELayer`` selects
+among the remaining backends;
 ``FLASHINFER_DISABLE_MOE_FP8_GROUPED_SMALLT_SM90=1`` is a deprecated alias
 kept for one release.
 
@@ -152,7 +153,27 @@ def _reset_moe_smallt_sm90_stats() -> None:
     _announced = False
 
 
+def _load_module() -> Any:
+    """Build (or load from the JIT cache) the specialized module.
+
+    Used by the runner at layer construction. A failure is raised to the
+    caller unchanged and is not cached, so a failed build fails layer
+    construction instead of turning into a declined candidate.
+    """
+    global _module, _module_error
+    if _module is None:
+        from ..jit.moe_fp8_grouped_smallt_sm90 import (
+            gen_moe_fp8_grouped_smallt_sm90_module,
+        )
+
+        _module = gen_moe_fp8_grouped_smallt_sm90_module().build_and_load()
+        _module_error = None
+    return _module
+
+
 def _get_module() -> Any:
+    """Dispatch-time lookup for direct callers of the flat dispatch. A
+    ``MoELayer`` runner has already built the module in ``build()``."""
     global _module, _module_error
     if _module is not None:
         return _module
