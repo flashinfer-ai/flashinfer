@@ -299,9 +299,9 @@
     "sources/communication/internode/token_comm_internode.py": "0275157ce7eb62cba659978cd52196921421534ed73831301374216e2a954b2f",
     "sources/communication/nvlink_domain/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "sources/communication/nvlink_domain/symmetric_buffer.py": "315da23c5bf66deb796b5837f7b8c4beb8d20cdd1a7ec158b2e75d64100719aa",
-    "sources/communication/nvlink_domain/token_comm.py": "3e62acad6b7cae2e9188126e01c64cf7828e59dbaa254c04bbbb7a19b5ede0b8",
+    "sources/communication/nvlink_domain/token_comm.py": "6069678612d7cb6298e6717b3308ea44fcfc573011432dbc71f23f8de351cb82",
     "sources/communication/nvlink_domain/token_comm_cta_mainloop.py": "2c2180f6131f8bde97964234e27855b1686423419dfb5fb9c0a53f97dfa371e1",
-    "sources/communication/nvlink_domain/token_comm_dedup.py": "e9a69d550c4ca083f2318434c91a0e90f39101feb6a3de75a7c0ddb5bb28811d",
+    "sources/communication/nvlink_domain/token_comm_dedup.py": "eba8fd86e397b878a06c7fa99b43b32185ef8edbf471ed2dbac0b7cf1ded9c17",
     "sources/communication/token_protocol.py": "f67e609c3f38ef3458df5031bb412905afd1486cc1d3aa388074e244767fc0bc",
     "sources/helpers/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "sources/helpers/constants.py": "4af7ec124e769b0db2839ac42f90cbfc41fbfe693723f79c471f4b4fff8d0cb8",
@@ -352,9 +352,9 @@
     "sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_epilogue_dedup.py": "dda1ca4cb1816404ec51d332546e3c73a84e45bb31b4095cf3d6669f407dfd53",
     "sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_extension.py": "04f7914538ff7c34e32b8842e4b727d1910bf18636b2ecfc4622f85c0128eb36",
     "sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_mainloop.py": "7816353ffcae4b91ba44e8e8f566c01eee79bdfa79ed99662106f180acac952b",
-    "sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_mainloop_gen_specialized.py": "c040add254281addf1b40c73da6140991e7ba29d9c87ead9063e041d1629f2a6",
+    "sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_mainloop_gen_specialized.py": "7b9bb9e5a0da986a74bd1c9a06a1f69c6c4e4700cfee9190c14912df906cbb30",
     "sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel.py": "0f3192430fd99451cbd7e3b84b29412b1800c35a87fc25dac2610e1aaa2ceba5",
-    "sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py": "f9031fdf9fe928120344e64e073b18b6e57a38e2d6a3396988bf3b5879568160",
+    "sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py": "cd8cc73241132f8a4b0590b3b0ed500f3d9be7cab764cad8855409c04c9614f8",
     "sources/kernel_src/rubin/inference/mega/dynamic_mainloop.py": "d85b41f1f605c8ce4ae97696e4c8aad5f02eb95412eb42e20d0cfca2dcc4e54a",
     "sources/kernel_src/rubin/inference/mega/genphase_tail.py": "30335b076f38e6f457fdaf52f69fbb70d1c4deb4a7900f9f4489a887e46fbe94",
     "sources/kernel_src/rubin/inference/mega/shared_expert_helper.py": "c4e29ddf71734089b73f9095f28583ef67b661723708722463da1a8598d55ce5",
@@ -381,5 +381,11 @@
       "pre_unification/common/",
       "pre_unification/comm/"
     ]
+  },
+  "selective_base_file_hashes": {
+    "sources/communication/nvlink_domain/token_comm.py": "3e62acad6b7cae2e9188126e01c64cf7828e59dbaa254c04bbbb7a19b5ede0b8",
+    "sources/communication/nvlink_domain/token_comm_dedup.py": "e9a69d550c4ca083f2318434c91a0e90f39101feb6a3de75a7c0ddb5bb28811d",
+    "sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_mainloop_gen_specialized.py": "c040add254281addf1b40c73da6140991e7ba29d9c87ead9063e041d1629f2a6",
+    "sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py": "342f6259ed06d9e37c8446facaa7d469d375d0f35333765db3734a54cf0cd19e"
   }
 }
