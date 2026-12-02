@@ -3820,7 +3820,9 @@ class BatchInvariantFp8PerTensorConfig:
         rounded again; the intermediate's requantization multiplier is ``div(1, w2_input_scale)``. Pack the activations
         with ``prepare_activations(x, hidden_states_scale_global=1 / w1_input_scale)``, or pass e4m3 rows quantized the
         same way. A supplied ``num_local_experts`` / ``hidden_size`` / ``intermediate_size`` must agree with the
-        weights' geometry (``ValueError`` otherwise).
+        weights' geometry (``ValueError`` otherwise). A CUDA tensor the view uses in place (``w2``, an ungated ``w1``,
+        ``w1`` under ``inplace=True``) must start at a 16-byte-aligned address, the kernels' TMA alignment
+        (``ValueError`` otherwise; a fresh allocation always does, a view at an offset into a larger buffer may not).
 
         ``inplace=True`` is for a caller that keeps no other use of ``w1`` in the checkpoint's row order (a serving
         engine's expert parameter): the view then holds no second copy of the experts. ``w1`` must be contiguous and on
@@ -4120,7 +4122,10 @@ class BatchInvariantFp4Config:
         are used in place when contiguous on ``device``): nothing is quantized again. ``intermediate`` /
         ``intermediate_scales`` are ``prepare_weights``'s (the static scales stay its multipliers). A supplied
         ``num_local_experts`` / ``hidden_size`` / ``intermediate_size`` must agree with the weights' geometry, and every
-        refusal is the mode's error before any view is built.
+        refusal is the mode's error before any view is built. A CUDA tensor the view uses in place (``w2``, an ungated
+        ``w1``, ``w1`` under ``inplace=True``) must start at a 16-byte-aligned address, the kernels' TMA alignment, and
+        at a 32-byte-aligned one for the MXFP4 x MXFP8 pair on SM100 / SM103, whose TMA unpacks the e2m1 weight
+        (``ValueError`` otherwise; a fresh allocation always does, a view at an offset into a larger buffer may not).
 
         Global scales: ``w = e2m1 * block_scale * global_scale``. ``prepare_weights`` and ``nvfp4_quantize``'s
         ``a_global_sf`` use the reciprocal, the multiplier ``448 * 6 / amax``; a checkpoint that stores the multiplier

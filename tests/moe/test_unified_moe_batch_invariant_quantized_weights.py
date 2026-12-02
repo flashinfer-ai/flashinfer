@@ -429,6 +429,17 @@ def _fp4_pack(view) -> MoEWeightPack:
     return pack
 
 
+def _at_offset(t: torch.Tensor, off: int) -> torch.Tensor:
+    """``t``'s bytes in a fresh buffer on its device, starting ``off`` bytes past the buffer's base: a contiguous view
+    whose address is ``off`` modulo 64 (CPU and CUDA allocations are at least 64-byte aligned)."""
+    n = t.numel() * t.element_size()
+    buf = torch.zeros(n + 128, dtype=torch.uint8, device=t.device)
+    assert buf.data_ptr() % 64 == 0
+    v = buf[off : off + n].view(t.dtype).view(t.shape)
+    v.copy_(t)
+    return v
+
+
 @needs_device
 @pytest.mark.parametrize(
     "act",
@@ -716,6 +727,113 @@ def test_fp4_scales_on_the_current_device_under_every_device_spelling():
         mp.setattr(torch.cuda, "current_device", lambda: idx + 1)
         with pytest.raises(U, match="w1_global_scale on cuda"):
             quantized("cuda")
+
+
+@needs_device
+def test_misaligned_in_place_w1_is_refused_before_any_write():
+    """The base-alignment refusal on its other paths, for the fp8 backend and every fp4 pair: an ungated ``w1`` (kept in
+    place without ``inplace``) and an ``inplace=True`` ``w1``, refused before it is written, both at offset 8 (below every
+    entry's alignment). Host tensors are not checked: no TMA reads them, and their move to the device is a fresh
+    allocation."""
+    E, H, I = 4, 512, 256
+    match = "w1 must start at a"
+    prep8 = BatchInvariantFp8PerTensorConfig.prepare_quantized_weights
+    w1, s1, w2, s2, sx, si = (t.cuda() for t in _fp8_checkpoint(E, H, I, seed=22))
+    kw8 = dict(w1_input_scale=sx, w2_input_scale=si)
+    w1u, s1u, w2u, s2u, _, _ = (
+        t.cuda() for t in _fp8_checkpoint(E, H, I, seed=23, gated=False)
+    )
+    with pytest.raises(ValueError, match=match):
+        prep8(_at_offset(w1u, 8), s1u, w2u, s2u, activation=ReLU2(), **kw8)
+    mine = _at_offset(w1, 8)
+    with pytest.raises(ValueError, match=match):
+        prep8(mine, s1, w2, s2, inplace=True, **kw8)
+    assert torch.equal(bits(mine), bits(w1))  # refused before any write
+    w2h = _at_offset(w2.cpu(), 8)
+    host = dict(w1_input_scale=sx.cpu(), w2_input_scale=si.cpu())
+    view = prep8(w1.cpu(), s1.cpu(), w2h, s2.cpu(), **host)
+    assert view["w2q"].data_ptr() == w2h.data_ptr()  # a host view keeps it as given
+    assert prep8(w1.cpu(), s1.cpu(), w2h, s2.cpu(), device="cuda", **host)[
+        "w2q"
+    ].is_cuda
+    prep4 = BatchInvariantFp4Config.prepare_quantized_weights
+    for pair in (NVFP4, MXFP4, MXFP4W8A):
+        for gated in (True, False):
+            c1, b1, c2, b2, g1, g2 = (
+                None if t is None else t.cuda()
+                for t in _fp4_checkpoint(pair, E, H, I, seed=24, gated=gated)
+            )
+            kw = dict(quant=T4._QUANT[pair], activation=SwiGLU() if gated else ReLU2())
+            if pair.scaled:
+                kw.update(w1_global_scale=g1, w2_global_scale=g2)
+            mine4 = _at_offset(c1, 8)
+            with pytest.raises(ValueError, match=match):
+                prep4(mine4, b1, c2, b2, inplace=gated, **kw)
+            assert torch.equal(mine4, c1), (pair.name, gated)
+
+
+@needs_device
+@pytest.mark.parametrize(
+    "entry", ("fp8", NVFP4, MXFP4, MXFP4W8A), ids=("fp8", "nvfp4", "mxfp4", "mxfp4w8a")
+)
+def test_in_place_weights_at_the_kernels_base_alignment(entry):
+    """On the device, ``w2`` and an ``inplace=True`` ``w1`` at the entry's base alignment past an allocation are used in
+    place and give the aligned call's bits; at half of it they are refused at preparation. The alignment is 16 bytes,
+    and 32 for the MXFP4 x MXFP8 pair on SM100 / SM103, whose TMA unpacks the e2m1 weight (a 16-byte offset passes the
+    kernel binding there and faults: misaligned address)."""
+    from flashinfer.fused_moe.batch_invariant.api_mxfp4w8a import mx_class_of
+
+    T, k, H, I, E = 64, 4, 512, 256, 16
+    g = torch.Generator().manual_seed(42)
+    x = (torch.randn(T, H, generator=g) * 0.5).to(torch.bfloat16).cuda()
+    logits = (torch.randn(T, E, generator=g) * 2).float().cuda()
+    if entry == "fp8":
+        c1, s1, c2, s2, sx, si = (t.cuda() for t in _fp8_checkpoint(E, H, I, seed=43))
+        align = 16
+
+        def run(w1, w2, inplace=False):
+            view = BatchInvariantFp8PerTensorConfig.prepare_quantized_weights(
+                w1, s1, w2, s2, w1_input_scale=sx, w2_input_scale=si, inplace=inplace
+            )
+            xq = T8._xq(x, view["m_x"])
+            return view, T8._layer(k, E, I)(
+                T8._logits_pack(xq, logits), _fp8_pack(view)
+            )
+
+    else:
+        pair = entry
+        c1, s1, c2, s2, g1, g2 = (
+            None if t is None else t.cuda()
+            for t in _fp4_checkpoint(pair, E, H, I, seed=43)
+        )
+        kw = dict(w1_global_scale=g1, w2_global_scale=g2) if pair.scaled else {}
+        mixed_sm100 = pair is MXFP4W8A and mx_class_of(c1.device) == "mxfp4w8a"
+        align = 32 if mixed_sm100 else 16
+
+        def run(w1, w2, inplace=False):
+            view = BatchInvariantFp4Config.prepare_quantized_weights(
+                w1, s1, w2, s2, quant=T4._QUANT[pair], inplace=inplace, **kw
+            )
+            layer = T4._layer(k, E, I, quant=T4._QUANT[pair])
+            return view, layer(T4._lp(pair, x, logits), _fp4_pack(view))
+
+    w1_key, w2_key = (
+        ("w1q", "w2q") if entry == "fp8" else ("gemm1_weights", "gemm2_weights")
+    )
+    _, ref = run(c1, c2)
+    w2a = _at_offset(c2, align)
+    view, out = run(c1, w2a)
+    assert view[w2_key].data_ptr() == w2a.data_ptr()
+    assert torch.equal(bits(out), bits(ref))
+    w1a = _at_offset(c1, align)
+    view, out = run(w1a, c2, inplace=True)
+    assert view[w1_key].data_ptr() == w1a.data_ptr()
+    assert torch.equal(bits(out), bits(ref))
+    match = f"must start at a {align}-byte-aligned"
+    with pytest.raises(ValueError, match="w2 " + match):
+        run(c1, _at_offset(c2, align // 2))
+    with pytest.raises(ValueError, match="w1 " + match):
+        run(_at_offset(c1, align // 2), c2, inplace=True)
 
 
 @needs_device

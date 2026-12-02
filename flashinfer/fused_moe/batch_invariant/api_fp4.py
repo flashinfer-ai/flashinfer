@@ -34,7 +34,15 @@ from ...gemm.batch_invariant.generator import Knobs
 from ...gemm.batch_invariant.schedule import chunks_for, fp4_class_for
 from ...gemm.batch_invariant.spec import MX_MIXED_FMTS
 from . import spec as S
-from .api import interleave_fc1, padded_rows_bound, permute_plan, route
+from .api import (
+    UNPACKED_E2M1_BASE_ALIGN,
+    WEIGHT_BASE_ALIGN,
+    check_weight_base,
+    interleave_fc1,
+    padded_rows_bound,
+    permute_plan,
+    route,
+)
 from .blocks.epilogue import (
     MXFP4_GEMM2_CHAIN,
     GroupedEpilogueBlock,
@@ -592,6 +600,10 @@ class MoEWeightsFp4:
                     gs_inter
                 ).contiguous()  # div.rn, as prepare
         permute = gated and not interleaved
+        w2p = w2.to(dev).contiguous()
+        # w2 (and w1 used in place) keep the caller's storage: their base alignment is checked before w1 is written
+        align = UNPACKED_E2M1_BASE_ALIGN if in_fmt == "mxfp4w8a" else WEIGHT_BASE_ALIGN
+        check_weight_base(pair.cls, "w2", w2p, align)
         if inplace:
             w1p = w1.to(dev)
             if w1p.data_ptr() != w1.data_ptr() or not w1.is_contiguous():
@@ -599,13 +611,14 @@ class MoEWeightsFp4:
                     f"{pair.cls}: inplace=True permutes w1 in its own storage: w1 must be contiguous on {dev}, got "
                     f"{w1.device}, contiguous={w1.is_contiguous()}"
                 )
+            check_weight_base(pair.cls, "w1", w1p, align)
             # one expert's temporary at a time, written back into w1's own rows
             if permute:
                 for e in range(E):
                     w1p[e].copy_(interleave_fc1(w1p[e : e + 1])[0])
         else:
             w1p = interleave_fc1(w1.to(dev)) if permute else w1.to(dev).contiguous()
-        w2p = w2.to(dev).contiguous()
+            check_weight_base(pair.cls, "w1", w1p, align)
         # the scale rows take the codes' row permutation, then every expert's bytes go to the offsets swizzle_sf
         # writes, in one scatter per GEMM (padding zero)
         s1 = w1_block_scale.to(dev).view(torch.uint8)
