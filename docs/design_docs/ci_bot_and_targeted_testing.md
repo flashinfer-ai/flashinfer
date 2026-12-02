@@ -333,8 +333,9 @@ remaining alive within the ten-minute job limit.
 
 `Bot Run Request Check` is a separate merge gate for internal `/bot run`
 requests. It does **not** aggregate pipeline results or establish test coverage.
-All prompts and diagnostics appear in Check Details and the Actions summary;
-the check never posts conversation comments or reactions.
+The gate is a commit status. Its Details link opens the `Bot run request
+details` check run, which holds all prompts and diagnostics alongside the
+Actions summary; the gate never posts conversation comments or reactions.
 
 The gate first scans the PR's paginated comment history for a response from the
 trusted `flashinfer-bot` account to an internal `/bot run` request. Pipeline
@@ -424,9 +425,15 @@ The ref read and Check write are separate GitHub API calls, so a base advance
 between them can still occur.
 
 The trusted default-branch workflow handles PR open/synchronize/reopen/ready and
-base-edit events, plus PR comment creation/edit/deletion. It publishes a stable
-Check on the PR head through the Checks API (not on `issue_comment`'s default
-branch SHA). A per-head/base/analysis-version result can reuse its impact
+base-edit events, plus PR comment creation/edit/deletion. It publishes the
+`Bot Run Request Check` commit status and the `Bot run request details` check
+run on the PR head (not on `issue_comment`'s default branch SHA). The gate is a
+status because these events run the workflow on the default-branch SHA, so
+GitHub cannot attach a check run created on the PR head to this workflow's check
+suite; it files it under an arbitrary other workflow instead. A status is listed
+by its context alone. Check runs published under the status name by the
+original implementation are kept at the status's conclusion when their PR is
+re-evaluated. A per-head/base/analysis-version result can reuse its impact
 assessment, but comments are read again on every event so deleted responses do
 not persist as cached exemptions. Stale head/base completions are discarded.
 A manual dispatch with `pr_number` can re-evaluate an existing PR.
@@ -437,9 +444,9 @@ of this implementation before its default-branch handler is deployed.
 ### Enabling the merge blocker
 
 After the implementation is merged to the default branch and has emitted its
-first check, a repository administrator must add the exact **Bot Run Request
+first result, a repository administrator must add the exact **Bot Run Request
 Check** context from GitHub Actions as a required status check in the `main`
-branch protection/ruleset. Preserve other required checks and review/bypass
+branch protection. Preserve other required checks and review/bypass
 settings. Verify that a missing/failing result blocks merging and that a
 qualifying response or CPU/docs exemption satisfies this requirement. The
 workflow alone does not configure branch protection. If merge queue is enabled,
