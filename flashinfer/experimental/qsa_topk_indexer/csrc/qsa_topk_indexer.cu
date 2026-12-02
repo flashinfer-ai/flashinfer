@@ -48,25 +48,11 @@ __device__ __forceinline__ float qsa_checked_dot(float d, float abs_sum, const u
   return (valid && abs_sum > 64.0f) ? qsa_dot_rn(q, k) : d;
 }
 
-//
-// Reuse all shipped kernels and dispatch branches unchanged.  The included
-// root is symbol-renamed so this translation unit can replace only the generic
-// qsa_topk_slow launch used above the bounded shared-score regimes.  The
-// legacy composite entry point is not exported (QSA_LEGACY_NO_EXPORT): its
-// generic launch reaches qsa_topk_slow, whose per-token selection-flag
-// scratch (256 histogram words) only covers rows with at most 8192 visible
-// blocks, a bound the scope-safe replacement below enforces and the legacy
-// T > 131071 branch does not.
-#define QSA_LEGACY_NO_EXPORT
-#define LaunchGeneric LaunchGenericLegacy
-#define Run RunLegacy
-#include "kernel_regime_a3_scope_legacy.cuh"
-#undef Run
-#undef LaunchGeneric
-#undef QSA_LEGACY_NO_EXPORT
-
+// Kernel families, one namespace per dispatch regime.  Run below is the only
+// dispatcher and the module's single exported entry point.
 #include "pack_fill.cuh"
 #include "pack_mid.cuh"
+#include "regime_kernels.cuh"
 #include "w7_fast.cuh"
 
 namespace split_impl {
@@ -308,23 +294,20 @@ void Run(ffi::TensorView qi, ffi::TensorView ck_cache, ffi::TensorView cu_seqlen
 
   // Preserve the verified single-kernel regime when every request is short.
   if (batch <= 4 && (total_tokens + batch - 1) / batch <= 2051) {
-    mid_impl::RunLegacy(qi, ck_cache, cu_seqlens, cpage_base, packed);
+    mid_impl::Run(qi, ck_cache, cu_seqlens, cpage_base, packed);
     return;
   }
 
   if (total_tokens > 10000) {
-    // w7n keeps 2048 score slots per token, i.e. vis <= 16384 (pos <= 65535).
-    if (total_tokens <= 65536) {
-      w7n::Run(static_cast<const uint8_t*>(qi.data_ptr()),
-               static_cast<const uint8_t*>(ck_cache.data_ptr()), cu,
-               static_cast<const int*>(cpage_base.data_ptr()), batch, total_tokens, out, stream);
-    } else {
-      a3_impl::RunLegacy(qi, ck_cache, cu_seqlens, cpage_base, packed);
-    }
+    // total_tokens <= 65535 here (larger totals returned above), which is the
+    // w7n bound: 2048 score slots per token, i.e. vis <= 16384 (pos <= 65535).
+    w7n::Run(static_cast<const uint8_t*>(qi.data_ptr()),
+             static_cast<const uint8_t*>(ck_cache.data_ptr()), cu,
+             static_cast<const int*>(cpage_base.data_ptr()), batch, total_tokens, out, stream);
     return;
   }
 
-  cross_best_impl::RunLegacy(qi, ck_cache, cu_seqlens, cpage_base, packed);
+  cross_best_impl::Run(qi, ck_cache, cu_seqlens, cpage_base, packed);
 }
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(run, Run);

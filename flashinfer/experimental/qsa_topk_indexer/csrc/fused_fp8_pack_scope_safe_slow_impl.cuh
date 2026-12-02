@@ -1,12 +1,12 @@
 // Copyright (c) 2026 by FlashInfer team.
 // SPDX-License-Identifier: Apache-2.0
-// Scope-safe recomputation fallback for qsa_topk_slow.
+// Scope-safe recomputation scorer for rows beyond the shared-score budget.
 //
-// The shared histogram remains exactly 256 radix bins per token.  Unlike the
-// legacy fallback, this kernel never reuses that histogram as an unbounded
-// ceil(vis / 32)-word selection bitmap.  Once the exact radix threshold is
-// known, it recomputes scores one final time and compacts each warp ballot
-// directly to the destination row in ascending block-index order.
+// The shared histogram is exactly 256 radix bins per token and is never
+// reused as a ceil(vis / 32)-word selection bitmap, so no row length can
+// overrun it.  Once the exact radix threshold is known, the kernel recomputes
+// scores one final time and compacts each warp ballot directly to the
+// destination row in ascending block-index order.
 
 extern "C" __global__ void __launch_bounds__(NTK, 2)
     qsa_topk_slow_scope_safe(const u8* __restrict__ qi, const u8* __restrict__ ck,

@@ -501,34 +501,29 @@ __global__ __launch_bounds__(W7_NTHR, 2) void w7_score(const uint8_t* __restrict
         __syncthreads();
       }
 
-#ifdef W7_DBLMMA
-      for (int rep = 0; rep < 2; ++rep) {
-#endif
-        // lane -> (row, chunk) as (lane & 7, lane >> 3): the eight lanes of a
-        // half-wavefront then carry eight distinct swizzled chunks, covering all
-        // 32 banks exactly once.  The (lane >> 2, lane & 3) map put four rows on
-        // the same 16 banks, costing a 2x shared-store conflict on every stage.
-        const int bb_issue = warp * 8 + (lane & 7);
-        const int sw_issue = bb_issue & 7;
-        const int jj_issue = lane >> 3;
-        const uint32_t so00 = (uint32_t)((bb_issue * W7_KROW + (jj_issue ^ sw_issue) * 4) * 4);
-        const uint32_t so01 =
-            (uint32_t)((bb_issue * W7_KROW + ((jj_issue + 4) ^ sw_issue) * 4) * 4);
-        const uint32_t so10 =
-            (uint32_t)(((bb_issue + 64) * W7_KROW + (jj_issue ^ sw_issue) * 4) * 4);
-        const uint32_t so11 =
-            (uint32_t)(((bb_issue + 64) * W7_KROW + ((jj_issue + 4) ^ sw_issue) * 4) * 4);
-        const uint8_t* cur0 = ckc + (ckb + bb_issue) * 128 + jj_issue * 16;
-        const uint8_t* cur2 = cur0 + 64 * 128;
-        const int tok_lane = lane >> 2;
-        const bool tok_live = ((bmask >> tok_lane) & 1) != 0;
-        uint32_t* const score_row = sc + (tok_live ? (tok_lane - bst) * Vst : 0);
-        uint32_t* const shist_row = shist + (tok_live ? (tok_lane - bst) * W7_HROW : 0);
-        const int colb = warp * 8 + (lane >> 2);
-        const int sw = colb & 7;
-        const uint32_t rw_base = ckaddr + colb * W7_KROW * 4;
-        int vcur = bb_issue;
-        uint32_t issue_dst = ckaddr;
+      // lane -> (row, chunk) as (lane & 7, lane >> 3): the eight lanes of a
+      // half-wavefront then carry eight distinct swizzled chunks, covering all
+      // 32 banks exactly once.  The (lane >> 2, lane & 3) map put four rows on
+      // the same 16 banks, costing a 2x shared-store conflict on every stage.
+      const int bb_issue = warp * 8 + (lane & 7);
+      const int sw_issue = bb_issue & 7;
+      const int jj_issue = lane >> 3;
+      const uint32_t so00 = (uint32_t)((bb_issue * W7_KROW + (jj_issue ^ sw_issue) * 4) * 4);
+      const uint32_t so01 = (uint32_t)((bb_issue * W7_KROW + ((jj_issue + 4) ^ sw_issue) * 4) * 4);
+      const uint32_t so10 = (uint32_t)(((bb_issue + 64) * W7_KROW + (jj_issue ^ sw_issue) * 4) * 4);
+      const uint32_t so11 =
+          (uint32_t)(((bb_issue + 64) * W7_KROW + ((jj_issue + 4) ^ sw_issue) * 4) * 4);
+      const uint8_t* cur0 = ckc + (ckb + bb_issue) * 128 + jj_issue * 16;
+      const uint8_t* cur2 = cur0 + 64 * 128;
+      const int tok_lane = lane >> 2;
+      const bool tok_live = ((bmask >> tok_lane) & 1) != 0;
+      uint32_t* const score_row = sc + (tok_live ? (tok_lane - bst) * Vst : 0);
+      uint32_t* const shist_row = shist + (tok_live ? (tok_lane - bst) * W7_HROW : 0);
+      const int colb = warp * 8 + (lane >> 2);
+      const int sw = colb & 7;
+      const uint32_t rw_base = ckaddr + colb * W7_KROW * 4;
+      int vcur = bb_issue;
+      uint32_t issue_dst = ckaddr;
 
 #define W7_ISSUE_STAGE()             \
   do {                               \
@@ -547,170 +542,163 @@ __global__ __launch_bounds__(W7_NTHR, 2) void w7_score(const uint8_t* __restrict
     issue_dst ^= 1u << 14;           \
     w7commit();                      \
   } while (0)
-        static_assert(W7_NTILE * W7_KROW * 4 == (1 << 14), "stage stride changed");
+      static_assert(W7_NTILE * W7_KROW * 4 == (1 << 14), "stage stride changed");
 
 #pragma unroll 1
-        for (int s = 0; s < W7_NST - 1; ++s) {
-          W7_ISSUE_STAGE();
-        }
-        // Clear the disjoint fused histogram while the first async key stage is
-        // in flight. The barrier completes the clear; cp.async is waited below.
-        for (int z = tid; z < W7_SHISTW; z += W7_NTHR) shist[z] = 0u;
-        __syncthreads();
-
-        uint32_t rwA = rw_base;
-        int cA = warp * 8 + 2 * (lane & 3);
-        for (int i = 0; i < ntiles; ++i) {
-          // W7_ISSUE_STAGE predicates every copy by vcur<V; once the source
-          // cursor reaches the tail it naturally commits an empty drain group.
-          W7_ISSUE_STAGE();
-          w7wait<W7_NST - 1>();
-          __syncwarp();
-
-          const uint32_t rwB = rwA + 64 * W7_KROW * 4;
-          float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;  // half 0, heads 0/1
-          float b0 = 0.f, b1 = 0.f, b2 = 0.f, b3 = 0.f;  // half 1, heads 0/1
-          float c0 = 0.f, c1 = 0.f, c2 = 0.f, c3 = 0.f;  // half 0, heads 2/3
-          float e0 = 0.f, e1 = 0.f, e2 = 0.f, e3 = 0.f;  // half 1, heads 2/3
-          float za0 = 0.f, za1 = 0.f, za2 = 0.f, za3 = 0.f;
-          float zb0 = 0.f, zb1 = 0.f, zb2 = 0.f, zb3 = 0.f;
-          float zc0 = 0.f, zc1 = 0.f, zc2 = 0.f, zc3 = 0.f;
-          float ze0 = 0.f, ze1 = 0.f, ze2 = 0.f, ze3 = 0.f;
-#pragma unroll
-          for (int kc = 0; kc < 2; ++kc) {
-            const int kch = (((lane & 3) << 1) | kc) ^ sw;
-            const uint4 va = w7ld4(rwA + (kch << 4));
-            const uint4 vb = w7ld4(rwB + (kch << 4));
-            const uint32_t wav[4] = {va.x, va.y, va.z, va.w};
-            const uint32_t wbv[4] = {vb.x, vb.y, vb.z, vb.w};
-            uint32_t ba0 = w7cvt((uint16_t)(wav[0] & 0xffffu));
-            uint32_t ba1 = w7cvt((uint16_t)(wav[0] >> 16));
-            uint32_t bb0 = w7cvt((uint16_t)(wbv[0] & 0xffffu));
-            uint32_t bb1 = w7cvt((uint16_t)(wbv[0] >> 16));
-#pragma unroll
-            for (int kq = 0; kq < 4; ++kq) {
-              const int kk = kc * 4 + kq;
-              // Interleave the next B-fragment conversions with the current
-              // HMMA chain so F2FP latency overlaps tensor-pipe execution.
-              W7MMA(a0, a1, a2, a3, af[0][kk][0], af[0][kk][1], af[0][kk][2], af[0][kk][3], ba0,
-                    ba1);
-              W7MMA(za0, za1, za2, za3, af[0][kk][0] & 0x7fff7fffu, af[0][kk][1] & 0x7fff7fffu,
-                    af[0][kk][2] & 0x7fff7fffu, af[0][kk][3] & 0x7fff7fffu, ba0 & 0x7fff7fffu,
-                    ba1 & 0x7fff7fffu);
-              uint32_t nba0 = 0, nba1 = 0, nbb0 = 0, nbb1 = 0;
-              if (kq + 1 < 4) {
-                const uint32_t wa = wav[kq + 1];
-                nba0 = w7cvt((uint16_t)(wa & 0xffffu));
-                nba1 = w7cvt((uint16_t)(wa >> 16));
-              }
-              W7MMA(b0, b1, b2, b3, af[0][kk][0], af[0][kk][1], af[0][kk][2], af[0][kk][3], bb0,
-                    bb1);
-              W7MMA(zb0, zb1, zb2, zb3, af[0][kk][0] & 0x7fff7fffu, af[0][kk][1] & 0x7fff7fffu,
-                    af[0][kk][2] & 0x7fff7fffu, af[0][kk][3] & 0x7fff7fffu, bb0 & 0x7fff7fffu,
-                    bb1 & 0x7fff7fffu);
-              if (kq + 1 < 4) {
-                const uint32_t wb = wbv[kq + 1];
-                nbb0 = w7cvt((uint16_t)(wb & 0xffffu));
-                nbb1 = w7cvt((uint16_t)(wb >> 16));
-              }
-              W7MMA(c0, c1, c2, c3, af[1][kk][0], af[1][kk][1], af[1][kk][2], af[1][kk][3], ba0,
-                    ba1);
-              W7MMA(zc0, zc1, zc2, zc3, af[1][kk][0] & 0x7fff7fffu, af[1][kk][1] & 0x7fff7fffu,
-                    af[1][kk][2] & 0x7fff7fffu, af[1][kk][3] & 0x7fff7fffu, ba0 & 0x7fff7fffu,
-                    ba1 & 0x7fff7fffu);
-              W7MMA(e0, e1, e2, e3, af[1][kk][0], af[1][kk][1], af[1][kk][2], af[1][kk][3], bb0,
-                    bb1);
-              W7MMA(ze0, ze1, ze2, ze3, af[1][kk][0] & 0x7fff7fffu, af[1][kk][1] & 0x7fff7fffu,
-                    af[1][kk][2] & 0x7fff7fffu, af[1][kk][3] & 0x7fff7fffu, bb0 & 0x7fff7fffu,
-                    bb1 & 0x7fff7fffu);
-              ba0 = nba0;
-              ba1 = nba1;
-              bb0 = nbb0;
-              bb1 = nbb1;
-            }
-          }
-          const uint8_t* rq = qi + (size_t)(t0 + tok_lane) * 512;
-          const uint8_t* rk = ckc + (ckb + cA) * 128;
-          a0 = qsa_checked_dot(a0, za0, rq + 0, rk + 0, tok_live && cA + 0 < V);
-          a1 = qsa_checked_dot(a1, za1, rq + 0, rk + 128, tok_live && cA + 1 < V);
-          a2 = qsa_checked_dot(a2, za2, rq + 128, rk + 0, tok_live && cA + 0 < V);
-          a3 = qsa_checked_dot(a3, za3, rq + 128, rk + 128, tok_live && cA + 1 < V);
-          b0 = qsa_checked_dot(b0, zb0, rq + 0, rk + 8192, tok_live && cA + 64 < V);
-          b1 = qsa_checked_dot(b1, zb1, rq + 0, rk + 8320, tok_live && cA + 65 < V);
-          b2 = qsa_checked_dot(b2, zb2, rq + 128, rk + 8192, tok_live && cA + 64 < V);
-          b3 = qsa_checked_dot(b3, zb3, rq + 128, rk + 8320, tok_live && cA + 65 < V);
-          c0 = qsa_checked_dot(c0, zc0, rq + 256, rk + 0, tok_live && cA + 0 < V);
-          c1 = qsa_checked_dot(c1, zc1, rq + 256, rk + 128, tok_live && cA + 1 < V);
-          c2 = qsa_checked_dot(c2, zc2, rq + 384, rk + 0, tok_live && cA + 0 < V);
-          c3 = qsa_checked_dot(c3, zc3, rq + 384, rk + 128, tok_live && cA + 1 < V);
-          e0 = qsa_checked_dot(e0, ze0, rq + 256, rk + 8192, tok_live && cA + 64 < V);
-          e1 = qsa_checked_dot(e1, ze1, rq + 256, rk + 8320, tok_live && cA + 65 < V);
-          e2 = qsa_checked_dot(e2, ze2, rq + 384, rk + 8192, tok_live && cA + 64 < V);
-          e3 = qsa_checked_dot(e3, ze3, rq + 384, rk + 8320, tok_live && cA + 65 < V);
-          if (i + W7_NST < ntiles) __syncwarp();
-          {
-            // Every tile except the final partial tile has all 128 columns in
-            // range.  Split that overwhelmingly common case so ptxas can remove
-            // four per-result range predicates and collapse the max reduction.
-            // `full` is warp-uniform (unlike cA, which includes lane columns).
-            // Tokens in one eight-row tile differ by at most two visible
-            // blocks. Treat the last shared tile as partial for every token so
-            // each lane can write its own padding directly.
-            const bool full = ((i + 1) * W7_NTILE) <= V - 2;
-            if (tok_live && full) {
-              float sA0, sA1, sB0, sB1;
-              w7add4x2(w7relu(a0), w7relu(a1), w7relu(a2), w7relu(a3), w7relu(c0), w7relu(c1),
-                       w7relu(c2), w7relu(c3), sA0, sA1);
-              w7add4x2(w7relu(b0), w7relu(b1), w7relu(b2), w7relu(b3), w7relu(e0), w7relu(e1),
-                       w7relu(e2), w7relu(e3), sB0, sB1);
-              uint32_t kA0, kA1, kB0, kB1;
-              w7key2(sA0, sA1, kA0, kA1);
-              w7key2(sB0, sB1, kB0, kB1);
-              *reinterpret_cast<uint2*>(score_row + cA) = make_uint2(kA0, kA1);
-              *reinterpret_cast<uint2*>(score_row + cA + 64) = make_uint2(kB0, kB1);
-              atomicAdd(shist_row + w7firstbin(kA0), 1u);
-              atomicAdd(shist_row + w7firstbin(kA1), 1u);
-              atomicAdd(shist_row + w7firstbin(kB0), 1u);
-              atomicAdd(shist_row + w7firstbin(kB1), 1u);
-            } else if (tok_live) {
-              // row m and row m+8 of the A operand are the same token under the
-              // two heads of a pair, so all four heads land in this thread.
-              int tok_pos;
-              if constexpr (B2)
-                tok_pos = t0 + tok_lane - tile_base;
-              else
-                tok_pos = meta[W7_GM + tok_lane];
-              const int tok_vis = (tok_pos + 1) >> 2;
-              if (cA < Vs) {
-                const uint32_t k0 =
-                    (cA < tok_vis) ? w7key(w7relu(a0) + w7relu(a2) + w7relu(c0) + w7relu(c2)) : 0u;
-                const uint32_t k1 = (cA + 1 < tok_vis)
-                                        ? w7key(w7relu(a1) + w7relu(a3) + w7relu(c1) + w7relu(c3))
-                                        : 0u;
-                *reinterpret_cast<uint2*>(score_row + cA) = make_uint2(k0, k1);
-                atomicAdd(shist_row + w7firstbin(k0), 1u);
-                atomicAdd(shist_row + w7firstbin(k1), 1u);
-              }
-              const int cB = cA + 64;
-              if (cB < Vs) {
-                const uint32_t k0 =
-                    (cB < tok_vis) ? w7key(w7relu(b0) + w7relu(b2) + w7relu(e0) + w7relu(e2)) : 0u;
-                const uint32_t k1 = (cB + 1 < tok_vis)
-                                        ? w7key(w7relu(b1) + w7relu(b3) + w7relu(e1) + w7relu(e3))
-                                        : 0u;
-                *reinterpret_cast<uint2*>(score_row + cB) = make_uint2(k0, k1);
-                atomicAdd(shist_row + w7firstbin(k0), 1u);
-                atomicAdd(shist_row + w7firstbin(k1), 1u);
-              }
-            }
-          }
-          cA += W7_NTILE;
-          rwA ^= stw * 4;
-        }
-#undef W7_ISSUE_STAGE
-#ifdef W7_DBLMMA
+      for (int s = 0; s < W7_NST - 1; ++s) {
+        W7_ISSUE_STAGE();
       }
-#endif
+      // Clear the disjoint fused histogram while the first async key stage is
+      // in flight. The barrier completes the clear; cp.async is waited below.
+      for (int z = tid; z < W7_SHISTW; z += W7_NTHR) shist[z] = 0u;
+      __syncthreads();
+
+      uint32_t rwA = rw_base;
+      int cA = warp * 8 + 2 * (lane & 3);
+      for (int i = 0; i < ntiles; ++i) {
+        // W7_ISSUE_STAGE predicates every copy by vcur<V; once the source
+        // cursor reaches the tail it naturally commits an empty drain group.
+        W7_ISSUE_STAGE();
+        w7wait<W7_NST - 1>();
+        __syncwarp();
+
+        const uint32_t rwB = rwA + 64 * W7_KROW * 4;
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;  // half 0, heads 0/1
+        float b0 = 0.f, b1 = 0.f, b2 = 0.f, b3 = 0.f;  // half 1, heads 0/1
+        float c0 = 0.f, c1 = 0.f, c2 = 0.f, c3 = 0.f;  // half 0, heads 2/3
+        float e0 = 0.f, e1 = 0.f, e2 = 0.f, e3 = 0.f;  // half 1, heads 2/3
+        float za0 = 0.f, za1 = 0.f, za2 = 0.f, za3 = 0.f;
+        float zb0 = 0.f, zb1 = 0.f, zb2 = 0.f, zb3 = 0.f;
+        float zc0 = 0.f, zc1 = 0.f, zc2 = 0.f, zc3 = 0.f;
+        float ze0 = 0.f, ze1 = 0.f, ze2 = 0.f, ze3 = 0.f;
+#pragma unroll
+        for (int kc = 0; kc < 2; ++kc) {
+          const int kch = (((lane & 3) << 1) | kc) ^ sw;
+          const uint4 va = w7ld4(rwA + (kch << 4));
+          const uint4 vb = w7ld4(rwB + (kch << 4));
+          const uint32_t wav[4] = {va.x, va.y, va.z, va.w};
+          const uint32_t wbv[4] = {vb.x, vb.y, vb.z, vb.w};
+          uint32_t ba0 = w7cvt((uint16_t)(wav[0] & 0xffffu));
+          uint32_t ba1 = w7cvt((uint16_t)(wav[0] >> 16));
+          uint32_t bb0 = w7cvt((uint16_t)(wbv[0] & 0xffffu));
+          uint32_t bb1 = w7cvt((uint16_t)(wbv[0] >> 16));
+#pragma unroll
+          for (int kq = 0; kq < 4; ++kq) {
+            const int kk = kc * 4 + kq;
+            // Interleave the next B-fragment conversions with the current
+            // HMMA chain so F2FP latency overlaps tensor-pipe execution.
+            W7MMA(a0, a1, a2, a3, af[0][kk][0], af[0][kk][1], af[0][kk][2], af[0][kk][3], ba0, ba1);
+            W7MMA(za0, za1, za2, za3, af[0][kk][0] & 0x7fff7fffu, af[0][kk][1] & 0x7fff7fffu,
+                  af[0][kk][2] & 0x7fff7fffu, af[0][kk][3] & 0x7fff7fffu, ba0 & 0x7fff7fffu,
+                  ba1 & 0x7fff7fffu);
+            uint32_t nba0 = 0, nba1 = 0, nbb0 = 0, nbb1 = 0;
+            if (kq + 1 < 4) {
+              const uint32_t wa = wav[kq + 1];
+              nba0 = w7cvt((uint16_t)(wa & 0xffffu));
+              nba1 = w7cvt((uint16_t)(wa >> 16));
+            }
+            W7MMA(b0, b1, b2, b3, af[0][kk][0], af[0][kk][1], af[0][kk][2], af[0][kk][3], bb0, bb1);
+            W7MMA(zb0, zb1, zb2, zb3, af[0][kk][0] & 0x7fff7fffu, af[0][kk][1] & 0x7fff7fffu,
+                  af[0][kk][2] & 0x7fff7fffu, af[0][kk][3] & 0x7fff7fffu, bb0 & 0x7fff7fffu,
+                  bb1 & 0x7fff7fffu);
+            if (kq + 1 < 4) {
+              const uint32_t wb = wbv[kq + 1];
+              nbb0 = w7cvt((uint16_t)(wb & 0xffffu));
+              nbb1 = w7cvt((uint16_t)(wb >> 16));
+            }
+            W7MMA(c0, c1, c2, c3, af[1][kk][0], af[1][kk][1], af[1][kk][2], af[1][kk][3], ba0, ba1);
+            W7MMA(zc0, zc1, zc2, zc3, af[1][kk][0] & 0x7fff7fffu, af[1][kk][1] & 0x7fff7fffu,
+                  af[1][kk][2] & 0x7fff7fffu, af[1][kk][3] & 0x7fff7fffu, ba0 & 0x7fff7fffu,
+                  ba1 & 0x7fff7fffu);
+            W7MMA(e0, e1, e2, e3, af[1][kk][0], af[1][kk][1], af[1][kk][2], af[1][kk][3], bb0, bb1);
+            W7MMA(ze0, ze1, ze2, ze3, af[1][kk][0] & 0x7fff7fffu, af[1][kk][1] & 0x7fff7fffu,
+                  af[1][kk][2] & 0x7fff7fffu, af[1][kk][3] & 0x7fff7fffu, bb0 & 0x7fff7fffu,
+                  bb1 & 0x7fff7fffu);
+            ba0 = nba0;
+            ba1 = nba1;
+            bb0 = nbb0;
+            bb1 = nbb1;
+          }
+        }
+        const uint8_t* rq = qi + (size_t)(t0 + tok_lane) * 512;
+        const uint8_t* rk = ckc + (ckb + cA) * 128;
+        a0 = qsa_checked_dot(a0, za0, rq + 0, rk + 0, tok_live && cA + 0 < V);
+        a1 = qsa_checked_dot(a1, za1, rq + 0, rk + 128, tok_live && cA + 1 < V);
+        a2 = qsa_checked_dot(a2, za2, rq + 128, rk + 0, tok_live && cA + 0 < V);
+        a3 = qsa_checked_dot(a3, za3, rq + 128, rk + 128, tok_live && cA + 1 < V);
+        b0 = qsa_checked_dot(b0, zb0, rq + 0, rk + 8192, tok_live && cA + 64 < V);
+        b1 = qsa_checked_dot(b1, zb1, rq + 0, rk + 8320, tok_live && cA + 65 < V);
+        b2 = qsa_checked_dot(b2, zb2, rq + 128, rk + 8192, tok_live && cA + 64 < V);
+        b3 = qsa_checked_dot(b3, zb3, rq + 128, rk + 8320, tok_live && cA + 65 < V);
+        c0 = qsa_checked_dot(c0, zc0, rq + 256, rk + 0, tok_live && cA + 0 < V);
+        c1 = qsa_checked_dot(c1, zc1, rq + 256, rk + 128, tok_live && cA + 1 < V);
+        c2 = qsa_checked_dot(c2, zc2, rq + 384, rk + 0, tok_live && cA + 0 < V);
+        c3 = qsa_checked_dot(c3, zc3, rq + 384, rk + 128, tok_live && cA + 1 < V);
+        e0 = qsa_checked_dot(e0, ze0, rq + 256, rk + 8192, tok_live && cA + 64 < V);
+        e1 = qsa_checked_dot(e1, ze1, rq + 256, rk + 8320, tok_live && cA + 65 < V);
+        e2 = qsa_checked_dot(e2, ze2, rq + 384, rk + 8192, tok_live && cA + 64 < V);
+        e3 = qsa_checked_dot(e3, ze3, rq + 384, rk + 8320, tok_live && cA + 65 < V);
+        if (i + W7_NST < ntiles) __syncwarp();
+        {
+          // Every tile except the final partial tile has all 128 columns in
+          // range.  Split that overwhelmingly common case so ptxas can remove
+          // four per-result range predicates and collapse the max reduction.
+          // `full` is warp-uniform (unlike cA, which includes lane columns).
+          // Tokens in one eight-row tile differ by at most two visible
+          // blocks. Treat the last shared tile as partial for every token so
+          // each lane can write its own padding directly.
+          const bool full = ((i + 1) * W7_NTILE) <= V - 2;
+          if (tok_live && full) {
+            float sA0, sA1, sB0, sB1;
+            w7add4x2(w7relu(a0), w7relu(a1), w7relu(a2), w7relu(a3), w7relu(c0), w7relu(c1),
+                     w7relu(c2), w7relu(c3), sA0, sA1);
+            w7add4x2(w7relu(b0), w7relu(b1), w7relu(b2), w7relu(b3), w7relu(e0), w7relu(e1),
+                     w7relu(e2), w7relu(e3), sB0, sB1);
+            uint32_t kA0, kA1, kB0, kB1;
+            w7key2(sA0, sA1, kA0, kA1);
+            w7key2(sB0, sB1, kB0, kB1);
+            *reinterpret_cast<uint2*>(score_row + cA) = make_uint2(kA0, kA1);
+            *reinterpret_cast<uint2*>(score_row + cA + 64) = make_uint2(kB0, kB1);
+            atomicAdd(shist_row + w7firstbin(kA0), 1u);
+            atomicAdd(shist_row + w7firstbin(kA1), 1u);
+            atomicAdd(shist_row + w7firstbin(kB0), 1u);
+            atomicAdd(shist_row + w7firstbin(kB1), 1u);
+          } else if (tok_live) {
+            // row m and row m+8 of the A operand are the same token under the
+            // two heads of a pair, so all four heads land in this thread.
+            int tok_pos;
+            if constexpr (B2)
+              tok_pos = t0 + tok_lane - tile_base;
+            else
+              tok_pos = meta[W7_GM + tok_lane];
+            const int tok_vis = (tok_pos + 1) >> 2;
+            if (cA < Vs) {
+              const uint32_t k0 =
+                  (cA < tok_vis) ? w7key(w7relu(a0) + w7relu(a2) + w7relu(c0) + w7relu(c2)) : 0u;
+              const uint32_t k1 = (cA + 1 < tok_vis)
+                                      ? w7key(w7relu(a1) + w7relu(a3) + w7relu(c1) + w7relu(c3))
+                                      : 0u;
+              *reinterpret_cast<uint2*>(score_row + cA) = make_uint2(k0, k1);
+              atomicAdd(shist_row + w7firstbin(k0), 1u);
+              atomicAdd(shist_row + w7firstbin(k1), 1u);
+            }
+            const int cB = cA + 64;
+            if (cB < Vs) {
+              const uint32_t k0 =
+                  (cB < tok_vis) ? w7key(w7relu(b0) + w7relu(b2) + w7relu(e0) + w7relu(e2)) : 0u;
+              const uint32_t k1 = (cB + 1 < tok_vis)
+                                      ? w7key(w7relu(b1) + w7relu(b3) + w7relu(e1) + w7relu(e3))
+                                      : 0u;
+              *reinterpret_cast<uint2*>(score_row + cB) = make_uint2(k0, k1);
+              atomicAdd(shist_row + w7firstbin(k0), 1u);
+              atomicAdd(shist_row + w7firstbin(k1), 1u);
+            }
+          }
+        }
+        cA += W7_NTILE;
+        rwA ^= stw * 4;
+      }
+#undef W7_ISSUE_STAGE
       // Every score and its fused histogram update must land before selection.
       __syncthreads();
 
@@ -735,215 +723,201 @@ __global__ __launch_bounds__(W7_NTHR, 2) void w7_score(const uint8_t* __restrict
           uint32_t prefix = 0u, pmask = 0u;
           int k = W7_KTOP;
           bool exact = false;
-#ifndef W7_NORADIX
-#ifdef W7_DBLRADIX
-          for (int rep = 0; rep < 2; ++rep) {
-            prefix = 0u;
-            pmask = 0u;
-            k = W7_KTOP;
-            exact = false;
-#endif
-            // The scorer already filed every key into its offset float-bit bin.
-            bool allow_pre = true;
-            // digits are anchored on the live key width, so every pass spends
-            // all 256 buckets instead of the 2^(hib%8) a byte grid would leave.
-            for (int sh = 17;;) {
-              const bool first_digit = (pmask == 0u);
-              const bool pre = first_digit && allow_pre;
-              int* const hc = pre ? reinterpret_cast<int*>(shist + (size_t)jrel * W7_HROW) : h;
-              if (!pre) {
-                __syncwarp();
-                {
-                  const uint4 z = make_uint4(0u, 0u, 0u, 0u);
-                  reinterpret_cast<uint4*>(h)[lane] = z;
-                  reinterpret_cast<uint4*>(h)[lane + 32] = z;
-                }
-                __syncwarp();
-                if (pmask == 0u) {
-#pragma unroll 2
-                  for (int i = lane; i < nvec; i += 32) {
-                    const uint4 f = *reinterpret_cast<const uint4*>(ks + 4 * i);
-                    atomicAdd(&h[w7bfe(f.x, sh)], 1);
-                    atomicAdd(&h[w7bfe(f.y, sh)], 1);
-                    atomicAdd(&h[w7bfe(f.z, sh)], 1);
-                    atomicAdd(&h[w7bfe(f.w, sh)], 1);
-                  }
-                } else {
-#pragma unroll 2
-                  for (int i = lane; i < nvec; i += 32) {
-                    const uint4 f = *reinterpret_cast<const uint4*>(ks + 4 * i);
-                    const uint32_t kv[4] = {f.x, f.y, f.z, f.w};
-#pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                      if ((kv[e] & pmask) == prefix) atomicAdd(&h[w7bfe(kv[e], sh)], 1);
-                    }
-                  }
-                }
-                __syncwarp();
-              }
-              int hv[8];
+          // The scorer already filed every key into its offset float-bit bin.
+          bool allow_pre = true;
+          // digits are anchored on the live key width, so every pass spends
+          // all 256 buckets instead of the 2^(hib%8) a byte grid would leave.
+          for (int sh = 17;;) {
+            const bool first_digit = (pmask == 0u);
+            const bool pre = first_digit && allow_pre;
+            int* const hc = pre ? reinterpret_cast<int*>(shist + (size_t)jrel * W7_HROW) : h;
+            if (!pre) {
+              __syncwarp();
               {
-                const uint4 a = reinterpret_cast<const uint4*>(hc)[2 * lane];
-                const uint4 b = reinterpret_cast<const uint4*>(hc)[2 * lane + 1];
-                hv[0] = (int)a.x;
-                hv[1] = (int)a.y;
-                hv[2] = (int)a.z;
-                hv[3] = (int)a.w;
-                hv[4] = (int)b.x;
-                hv[5] = (int)b.y;
-                hv[6] = (int)b.z;
-                hv[7] = (int)b.w;
+                const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+                reinterpret_cast<uint4*>(h)[lane] = z;
+                reinterpret_cast<uint4*>(h)[lane + 32] = z;
               }
-              int s = 0;
-#pragma unroll
-              for (int i = 0; i < 8; ++i) s += hv[i];
-              int x = s;
-#pragma unroll
-              for (int off = 1; off < 32; off <<= 1) {
-                const int y = __shfl_down_sync(0xffffffffu, x, off);
-                if (lane + off < 32) x += y;
-              }
-              // highest bin whose suffix count still reaches k; resolved entirely
-              // in registers so no lane serialises on dependent shared loads.
-              int d = -1, above = 0, cntd = 0, acc = x - s;
-#pragma unroll
-              for (int i = 7; i >= 0; --i) {
-                // acc < k makes the threshold bin unique across the warp: a
-                // bin whose preceding count already exhausts the budget must
-                // not record a candidate (its `above` can exceed the 9-bit
-                // field and forge a higher-bin record under redux.max,
-                // selecting a wrong threshold).
-                if (d < 0 && acc < k && acc + hv[i] >= k) {
-                  d = (lane << 3) | i;
-                  above = acc;
-                  cntd = hv[i];
-                }
-                acc += hv[i];
-              }
-              uint32_t rec =
-                  (d < 0) ? 0u : ((uint32_t)d << 24) | ((uint32_t)above << 15) | (uint32_t)cntd;
-              asm("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(rec) : "r"(rec));
-              d = (int)(rec >> 24);
-              above = (int)((rec >> 15) & 0x1ffu);
-              cntd = (int)(rec & 0x7fffu);
-              if (pre && (d == 0 || (d == 255 && cntd != k))) {
-                // Either saturated edge bin needs the ordinary full-width
-                // radix when it owns the threshold.
-                uint32_t kmax = 0u;
+              __syncwarp();
+              if (pmask == 0u) {
 #pragma unroll 2
                 for (int i = lane; i < nvec; i += 32) {
                   const uint4 f = *reinterpret_cast<const uint4*>(ks + 4 * i);
-                  kmax = max(kmax, max(max(f.x, f.y), max(f.z, f.w)));
+                  atomicAdd(&h[w7bfe(f.x, sh)], 1);
+                  atomicAdd(&h[w7bfe(f.y, sh)], 1);
+                  atomicAdd(&h[w7bfe(f.z, sh)], 1);
+                  atomicAdd(&h[w7bfe(f.w, sh)], 1);
                 }
-                asm("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(kmax) : "r"(kmax));
-                const int hib = (kmax == 0u) ? 0 : (31 - __clz(kmax));
-                prefix = 0u;
-                pmask = 0u;
-                k = W7_KTOP;
-                allow_pre = false;
-                sh = (hib > 7) ? (hib - 7) : 0;
-                continue;
-              }
-              if (pre) {
-                prefix = 0x40000000u + ((uint32_t)d << 17);
-                pmask = 0xFFFE0000u;
               } else {
-                prefix |= ((uint32_t)d) << sh;
-                pmask |= 0xFFu << sh;
-              }
-              k -= above;
-              if (cntd == k) {
-                exact = true;
-                break;
-              }
-              if (first_digit && sh > 0 && cntd <= 32 && k == 1) {
-                uint32_t local_max = 0u;
-                uint32_t local_count = 0u;
 #pragma unroll 2
                 for (int i = lane; i < nvec; i += 32) {
                   const uint4 f = *reinterpret_cast<const uint4*>(ks + 4 * i);
                   const uint32_t kv[4] = {f.x, f.y, f.z, f.w};
 #pragma unroll
                   for (int e = 0; e < 4; ++e) {
-                    if ((kv[e] & pmask) == prefix) {
-                      if (kv[e] > local_max) {
-                        local_max = kv[e];
-                        local_count = 1u;
-                      } else if (kv[e] == local_max) {
-                        ++local_count;
-                      }
+                    if ((kv[e] & pmask) == prefix) atomicAdd(&h[w7bfe(kv[e], sh)], 1);
+                  }
+                }
+              }
+              __syncwarp();
+            }
+            int hv[8];
+            {
+              const uint4 a = reinterpret_cast<const uint4*>(hc)[2 * lane];
+              const uint4 b = reinterpret_cast<const uint4*>(hc)[2 * lane + 1];
+              hv[0] = (int)a.x;
+              hv[1] = (int)a.y;
+              hv[2] = (int)a.z;
+              hv[3] = (int)a.w;
+              hv[4] = (int)b.x;
+              hv[5] = (int)b.y;
+              hv[6] = (int)b.z;
+              hv[7] = (int)b.w;
+            }
+            int s = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) s += hv[i];
+            int x = s;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+              const int y = __shfl_down_sync(0xffffffffu, x, off);
+              if (lane + off < 32) x += y;
+            }
+            // highest bin whose suffix count still reaches k; resolved entirely
+            // in registers so no lane serialises on dependent shared loads.
+            int d = -1, above = 0, cntd = 0, acc = x - s;
+#pragma unroll
+            for (int i = 7; i >= 0; --i) {
+              // acc < k makes the threshold bin unique across the warp: a
+              // bin whose preceding count already exhausts the budget must
+              // not record a candidate (its `above` can exceed the 9-bit
+              // field and forge a higher-bin record under redux.max,
+              // selecting a wrong threshold).
+              if (d < 0 && acc < k && acc + hv[i] >= k) {
+                d = (lane << 3) | i;
+                above = acc;
+                cntd = hv[i];
+              }
+              acc += hv[i];
+            }
+            uint32_t rec =
+                (d < 0) ? 0u : ((uint32_t)d << 24) | ((uint32_t)above << 15) | (uint32_t)cntd;
+            asm("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(rec) : "r"(rec));
+            d = (int)(rec >> 24);
+            above = (int)((rec >> 15) & 0x1ffu);
+            cntd = (int)(rec & 0x7fffu);
+            if (pre && (d == 0 || (d == 255 && cntd != k))) {
+              // Either saturated edge bin needs the ordinary full-width
+              // radix when it owns the threshold.
+              uint32_t kmax = 0u;
+#pragma unroll 2
+              for (int i = lane; i < nvec; i += 32) {
+                const uint4 f = *reinterpret_cast<const uint4*>(ks + 4 * i);
+                kmax = max(kmax, max(max(f.x, f.y), max(f.z, f.w)));
+              }
+              asm("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(kmax) : "r"(kmax));
+              const int hib = (kmax == 0u) ? 0 : (31 - __clz(kmax));
+              prefix = 0u;
+              pmask = 0u;
+              k = W7_KTOP;
+              allow_pre = false;
+              sh = (hib > 7) ? (hib - 7) : 0;
+              continue;
+            }
+            if (pre) {
+              prefix = 0x40000000u + ((uint32_t)d << 17);
+              pmask = 0xFFFE0000u;
+            } else {
+              prefix |= ((uint32_t)d) << sh;
+              pmask |= 0xFFu << sh;
+            }
+            k -= above;
+            if (cntd == k) {
+              exact = true;
+              break;
+            }
+            if (first_digit && sh > 0 && cntd <= 32 && k == 1) {
+              uint32_t local_max = 0u;
+              uint32_t local_count = 0u;
+#pragma unroll 2
+              for (int i = lane; i < nvec; i += 32) {
+                const uint4 f = *reinterpret_cast<const uint4*>(ks + 4 * i);
+                const uint32_t kv[4] = {f.x, f.y, f.z, f.w};
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                  if ((kv[e] & pmask) == prefix) {
+                    if (kv[e] > local_max) {
+                      local_max = kv[e];
+                      local_count = 1u;
+                    } else if (kv[e] == local_max) {
+                      ++local_count;
                     }
                   }
                 }
-                const uint32_t lane_max = local_max;
-                asm("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(local_max) : "r"(local_max));
-                local_count = (lane_max == local_max) ? local_count : 0u;
-                asm("redux.sync.add.u32 %0, %1, 0xffffffff;"
-                    : "=r"(local_count)
-                    : "r"(local_count));
-                prefix = local_max;
-                pmask = ~0u;
-                // tau is now a full key, but the maximum may occur more than
-                // once while only one threshold key is still needed.  Route
-                // that rare case through the greater/equal-budget emitter.
-                exact = (local_count == 1u);
-                break;
               }
-              if (first_digit && sh > 0 && cntd <= 64) {
-                // The first selected byte normally contains only a handful of
-                // keys.  Compact that bucket exactly and choose its residual
-                // threshold in registers instead of clearing and atomically
-                // rebuilding another 256-bin histogram.
-                const uint32_t lower = (1u << lane) - 1u;
-                int nsel = 0;
-#pragma unroll 2
-                for (int i0 = 0; i0 < nvec; i0 += 32) {
-                  const int i = i0 + lane;
-                  const bool valid = i < nvec;
-                  const uint4 f = valid ? *reinterpret_cast<const uint4*>(ks + 4 * i)
-                                        : make_uint4(0u, 0u, 0u, 0u);
-                  const uint32_t kv[4] = {f.x, f.y, f.z, f.w};
-#pragma unroll
-                  for (int e = 0; e < 4; ++e) {
-                    const bool take = valid && (kv[e] & pmask) == prefix;
-                    const uint32_t bm = __ballot_sync(0xffffffffu, take);
-                    if (take) compact[nsel + __popc(bm & lower)] = (int)kv[e];
-                    nsel += __popc(bm);
-                  }
-                }
-                __syncwarp();
-                uint32_t sv = (lane < cntd) ? (uint32_t)compact[lane] : 0u;
-                uint32_t sv2 = (lane + 32 < cntd) ? (uint32_t)compact[lane + 32] : 0u;
-                uint32_t tau2;
-                if (cntd <= 32) {
-                  sv = w7sort_width<2>(sv, lane);
-                  sv = w7sort_width<4>(sv, lane);
-                  sv = w7sort_width<8>(sv, lane);
-                  if (cntd > 8) sv = w7sort_width<16>(sv, lane);
-                  if (cntd > 16) sv = w7sort_width<32>(sv, lane);
-                  tau2 = __shfl_sync(0xffffffffu, sv, k - 1);
-                } else {
-                  w7sort64(sv, sv2, lane);
-                  tau2 = (k <= 32) ? __shfl_sync(0xffffffffu, sv, k - 1)
-                                   : __shfl_sync(0xffffffffu, sv2, k - 33);
-                }
-                const uint32_t gtm = __ballot_sync(0xffffffffu, lane < cntd && sv > tau2);
-                const uint32_t eqm = __ballot_sync(0xffffffffu, lane < cntd && sv == tau2);
-                const uint32_t gtm2 = __ballot_sync(0xffffffffu, lane + 32 < cntd && sv2 > tau2);
-                const uint32_t eqm2 = __ballot_sync(0xffffffffu, lane + 32 < cntd && sv2 == tau2);
-                k -= __popc(gtm) + __popc(gtm2);
-                prefix = tau2;
-                pmask = ~0u;
-                exact = (__popc(eqm) + __popc(eqm2) == k);
-                break;
-              }
-              if (sh == 0) break;
-              sh = (sh > 8) ? (sh - 8) : 0;
+              const uint32_t lane_max = local_max;
+              asm("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(local_max) : "r"(local_max));
+              local_count = (lane_max == local_max) ? local_count : 0u;
+              asm("redux.sync.add.u32 %0, %1, 0xffffffff;" : "=r"(local_count) : "r"(local_count));
+              prefix = local_max;
+              pmask = ~0u;
+              // tau is now a full key, but the maximum may occur more than
+              // once while only one threshold key is still needed.  Route
+              // that rare case through the greater/equal-budget emitter.
+              exact = (local_count == 1u);
+              break;
             }
-#ifdef W7_DBLRADIX
+            if (first_digit && sh > 0 && cntd <= 64) {
+              // The first selected byte normally contains only a handful of
+              // keys.  Compact that bucket exactly and choose its residual
+              // threshold in registers instead of clearing and atomically
+              // rebuilding another 256-bin histogram.
+              const uint32_t lower = (1u << lane) - 1u;
+              int nsel = 0;
+#pragma unroll 2
+              for (int i0 = 0; i0 < nvec; i0 += 32) {
+                const int i = i0 + lane;
+                const bool valid = i < nvec;
+                const uint4 f = valid ? *reinterpret_cast<const uint4*>(ks + 4 * i)
+                                      : make_uint4(0u, 0u, 0u, 0u);
+                const uint32_t kv[4] = {f.x, f.y, f.z, f.w};
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                  const bool take = valid && (kv[e] & pmask) == prefix;
+                  const uint32_t bm = __ballot_sync(0xffffffffu, take);
+                  if (take) compact[nsel + __popc(bm & lower)] = (int)kv[e];
+                  nsel += __popc(bm);
+                }
+              }
+              __syncwarp();
+              uint32_t sv = (lane < cntd) ? (uint32_t)compact[lane] : 0u;
+              uint32_t sv2 = (lane + 32 < cntd) ? (uint32_t)compact[lane + 32] : 0u;
+              uint32_t tau2;
+              if (cntd <= 32) {
+                sv = w7sort_width<2>(sv, lane);
+                sv = w7sort_width<4>(sv, lane);
+                sv = w7sort_width<8>(sv, lane);
+                if (cntd > 8) sv = w7sort_width<16>(sv, lane);
+                if (cntd > 16) sv = w7sort_width<32>(sv, lane);
+                tau2 = __shfl_sync(0xffffffffu, sv, k - 1);
+              } else {
+                w7sort64(sv, sv2, lane);
+                tau2 = (k <= 32) ? __shfl_sync(0xffffffffu, sv, k - 1)
+                                 : __shfl_sync(0xffffffffu, sv2, k - 33);
+              }
+              const uint32_t gtm = __ballot_sync(0xffffffffu, lane < cntd && sv > tau2);
+              const uint32_t eqm = __ballot_sync(0xffffffffu, lane < cntd && sv == tau2);
+              const uint32_t gtm2 = __ballot_sync(0xffffffffu, lane + 32 < cntd && sv2 > tau2);
+              const uint32_t eqm2 = __ballot_sync(0xffffffffu, lane + 32 < cntd && sv2 == tau2);
+              k -= __popc(gtm) + __popc(gtm2);
+              prefix = tau2;
+              pmask = ~0u;
+              exact = (__popc(eqm) + __popc(eqm2) == k);
+              break;
+            }
+            if (sh == 0) break;
+            sh = (sh > 8) ? (sh - 8) : 0;
           }
-#endif
-#endif
 
           // Exact prefixes contain precisely the remaining budget.  A full
           // threshold key can instead have excess equals; preserve `exact`
@@ -1103,15 +1077,6 @@ static inline void Run(const uint8_t* qi, const uint8_t* ck, const int* cu, cons
   config.stream = stream;
   config.attrs = attr;
   config.numAttrs = 2;
-#ifdef W7_PROFILE_LAUNCH
-  if (B == 2) {
-    cudaFuncSetAttribute(w7_score<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-    w7_score<true><<<grid, W7_NTHR, smem, stream>>>(qi, ck, cu, B, T, cpb, out, ntile, fused_gx);
-  } else {
-    cudaFuncSetAttribute(w7_score<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-    w7_score<false><<<grid, W7_NTHR, smem, stream>>>(qi, ck, cu, B, T, cpb, out, ntile, fused_gx);
-  }
-#else
   // A rejected scored launch must surface as an error: an already-pending
   // identity fill would otherwise let Python return a partially written
   // buffer as a successful dispatch.
@@ -1123,7 +1088,6 @@ static inline void Run(const uint8_t* qi, const uint8_t* ck, const int* cu, cons
     w7_check_launch(
         cudaLaunchKernelEx(&config, w7_score<false>, qi, ck, cu, B, T, cpb, out, ntile, fused_gx),
         "w7_score<false>");
-#endif
 }
 
 }  // namespace w7n

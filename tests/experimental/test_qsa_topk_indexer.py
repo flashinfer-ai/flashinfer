@@ -132,6 +132,7 @@ def make_inputs(lengths, seed=0, device="cuda", identical_keys=False):
         (2600,),  # crosses the 2051 trivial-prefix bound: real selection
         (3000, 1057),  # batch > 1 with one long and one mid request
         (7, 2129, 33),  # uneven mix, one empty-ish short request
+        (5997, 1, 1, 1),  # short-request regime at its longest row (vis 1499)
     ],
 )
 def test_correctness(lengths):
