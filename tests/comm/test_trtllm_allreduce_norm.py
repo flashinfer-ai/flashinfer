@@ -31,6 +31,10 @@ void run_prenorm(torch::Tensor input, torch::Tensor bias, torch::Tensor residual
                  torch::Tensor weight_pre, torch::Tensor weight, torch::Tensor shared,
                  torch::Tensor barrier_ready, torch::Tensor barrier_wait,
                  torch::Tensor intermediate, torch::Tensor output, int64_t hidden);
+void run_oneshot(torch::Tensor input, torch::Tensor bias, torch::Tensor residual,
+                 torch::Tensor weight, torch::Tensor shared, torch::Tensor barrier_ready,
+                 torch::Tensor barrier_wait, torch::Tensor intermediate, torch::Tensor output,
+                 int64_t hidden);
 """
 
 _CUDA_SOURCE = r"""
@@ -124,6 +128,41 @@ void run_prenorm_typed(torch::Tensor input, torch::Tensor bias, torch::Tensor re
   TORCH_CHECK(err == cudaSuccess, "prenorm launcher failed: ", cudaGetErrorString(err));
 }
 
+template <typename T>
+void run_oneshot_typed(torch::Tensor input, torch::Tensor bias, torch::Tensor residual,
+                       torch::Tensor weight, torch::Tensor shared,
+                       torch::Tensor barrier_ready, torch::Tensor barrier_wait,
+                       torch::Tensor intermediate, torch::Tensor output, int64_t hidden) {
+  AllReduceParams<T> params{};
+  params.elts_total = static_cast<size_t>(input.numel());
+  params.elts_per_rank = params.elts_total;
+  params.ranks_per_node = kRanksPerNode;
+  params.local_rank = 0;
+  params.barrier_flag = 1;
+  params.local_input_buffer_ptr = input.data_ptr();
+  params.local_output_buffer_ptr = output.data_ptr();
+  params.peer_comm_buffer_ptrs[0] = shared.data_ptr();
+  params.peer_comm_buffer_ptrs[1] = shared.data_ptr();
+  params.peer_barrier_ptrs_in[0] =
+      reinterpret_cast<uint32_t*>(barrier_ready.data_ptr<int32_t>());
+  params.peer_barrier_ptrs_in[1] =
+      reinterpret_cast<uint32_t*>(barrier_wait.data_ptr<int32_t>());
+  params.peer_barrier_ptrs_out[0] = params.peer_barrier_ptrs_in[0];
+  params.peer_barrier_ptrs_out[1] = params.peer_barrier_ptrs_in[1];
+  params.fusion_params.hidden_size = static_cast<int>(hidden);
+  params.fusion_params.eps = kEps;
+  params.fusion_params.bias_buffer = bias.data_ptr();
+  params.fusion_params.residual_buffer = residual.data_ptr();
+  params.fusion_params.weight_buffer = weight.data_ptr();
+  params.fusion_params.intermediate_buffer = intermediate.data_ptr();
+
+  auto err = reduce_fusion::one_shot_all_reduce_norm_kernel_launcher<T, kRanksPerNode, true,
+                                                                    true>(
+      params, AllReduceFusionOp::RESIDUAL_RMS_NORM, false,
+      at::cuda::getCurrentCUDAStream());
+  TORCH_CHECK(err == cudaSuccess, "oneshot launcher failed: ", cudaGetErrorString(err));
+}
+
 }  // namespace
 
 void run_prepost(torch::Tensor input, torch::Tensor bias, torch::Tensor residual,
@@ -163,6 +202,26 @@ void run_prenorm(torch::Tensor input, torch::Tensor bias, torch::Tensor residual
       TORCH_CHECK(false, "unsupported dtype for run_prenorm");
   }
 }
+
+void run_oneshot(torch::Tensor input, torch::Tensor bias, torch::Tensor residual,
+                 torch::Tensor weight, torch::Tensor shared, torch::Tensor barrier_ready,
+                 torch::Tensor barrier_wait, torch::Tensor intermediate, torch::Tensor output,
+                 int64_t hidden) {
+  switch (input.scalar_type()) {
+    case at::ScalarType::Float:
+      return run_oneshot_typed<float>(input, bias, residual, weight, shared, barrier_ready,
+                                      barrier_wait, intermediate, output, hidden);
+    case at::ScalarType::Half:
+      return run_oneshot_typed<__half>(input, bias, residual, weight, shared, barrier_ready,
+                                       barrier_wait, intermediate, output, hidden);
+    case at::ScalarType::BFloat16:
+      return run_oneshot_typed<__nv_bfloat16>(input, bias, residual, weight, shared,
+                                              barrier_ready, barrier_wait, intermediate, output,
+                                              hidden);
+    default:
+      TORCH_CHECK(false, "unsupported dtype for run_oneshot");
+  }
+}
 """
 
 
@@ -178,7 +237,7 @@ def norm_module():
         cuda_sources=[_CUDA_SOURCE],
         extra_include_paths=[_FLASHINFER_INCLUDE, _SPDLOG_INCLUDE],
         extra_cuda_cflags=[*_CUDA_FLAGS, gencode],
-        functions=["run_prepost", "run_prenorm"],
+        functions=["run_prepost", "run_prenorm", "run_oneshot"],
         verbose=False,
     )
 
@@ -220,6 +279,19 @@ def _reference_prenorm(x, bias, residual, weight_pre, weight, dtype):
     return out, y
 
 
+def _reference_oneshot(x, bias, residual, weight, dtype):
+    """Mirror one_shot_all_reduce_norm_kernel: peer sum, bias, residual, post-norm."""
+    hidden = x.shape[-1]
+    xf = _q(x, dtype)
+    xf = _q(xf + xf, dtype)
+    xf = _q(xf + _q(bias, dtype)[None, :], dtype)
+    y = _q(xf + _q(residual, dtype), dtype)
+    acc = (y.double() ** 2).sum(dim=-1)
+    denom = torch.rsqrt(acc / hidden + 1e-6)
+    out = _q(y * denom[:, None] * _q(weight, dtype)[None, :], dtype)
+    return out, y
+
+
 def _tolerance(dtype):
     if dtype == torch.float32:
         return dict(rtol=1e-4, atol=1e-5)
@@ -252,7 +324,7 @@ def _run_case(norm_module, mode, dtype, hidden, tokens, has_residual):
         want_out, want_y = _reference_prepost(
             input, bias, residual, weight_pre, weight, dtype, has_residual
         )
-    else:
+    elif mode == "prenorm":
         norm_module.run_prenorm(
             input, bias, residual, weight_pre, weight, shared, barrier_ready, barrier_wait,
             intermediate, output, hidden,
@@ -260,13 +332,19 @@ def _run_case(norm_module, mode, dtype, hidden, tokens, has_residual):
         want_out, want_y = _reference_prenorm(
             input, bias, residual, weight_pre, weight, dtype
         )
+    else:
+        norm_module.run_oneshot(
+            input, bias, residual, weight, shared, barrier_ready, barrier_wait, intermediate,
+            output, hidden,
+        )
+        want_out, want_y = _reference_oneshot(input, bias, residual, weight, dtype)
     torch.cuda.synchronize()
 
     tol = _tolerance(dtype)
     torch.testing.assert_close(output.float(), want_out, **tol)
     # The kernels write the new residual to the intermediate buffer, except the pre/post
     # kernel when the residual add is compiled out, which leaves the buffer untouched.
-    if mode == "prenorm" or has_residual:
+    if mode != "prepost" or has_residual:
         torch.testing.assert_close(intermediate.float(), want_y, **tol)
 
 
@@ -294,5 +372,12 @@ def test_fused_norm(norm_module, mode, dtype, hidden, has_residual):
 
 def test_fused_prenorm_multiple_rows_per_block(norm_module):
     # 25 rows over at most MAX_ALL_REDUCE_BLOCKS blocks leaves a block with two norms, which
-    # exercises the per-norm loop and the staging-buffer reuse.
+    # exercises the prenorm kernel's per-norm loop and its intermediate-buffer reuse.
     _run_case(norm_module, "prenorm", torch.bfloat16, 2048, 25, True)
+
+
+def test_fused_oneshot_staging_buffer_reuse(norm_module):
+    # 25 rows over at most MAX_ALL_REDUCE_BLOCKS blocks leaves a block with two norms, and for
+    # fp32 5120 cta_size * VEC_SIZE (4096) is smaller than the row, so this kernel stages each
+    # row in dynamic shared memory and reuses that buffer for the next norm.
+    _run_case(norm_module, "oneshot", torch.float32, 5120, 25, True)
