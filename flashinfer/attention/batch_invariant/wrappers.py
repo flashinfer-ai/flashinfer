@@ -39,27 +39,134 @@ mode (``fingerprint(<wrapper>, head_dim=..., causal=False, lse_base=... | sinks=
 requires ``kv_len >= q_len`` under the causal class and a key for every request with query tokens under the non-causal one),
 so no stored LSE is that of an empty row.
 
+Custom masks (``custom_mask`` / ``packed_custom_mask`` on the two prefill wrappers' ``plan()``) run the explicit-key-set class
+(``attention.bf16.mask``): a token's output bits depend on its own mask row (ANDed with the window), its head and its request's
+keys alone. The semantics are the regular wrappers': the mask replaces the position-derived keys (``causal`` is not read with
+one: ``causal=False`` without a mask is the non-causal class, with a mask the explicit-key-set class), ``window_left`` is ANDed
+in, a row without a visible key outputs zeros. The masks are snapshotted at ``plan()``.
+
+What the two classes whose rows' keys are data (custom masks, ranges) compose with: the LSE member is returned as for the other
+classes -- a row's final ``(m, l)`` over its own visible set, with the receipts ``attn-bf16-d<D>-mask-lse-<base>-...`` and
+``attn-bf16-d<D>-br-lse-<base>-...``; a row of a custom mask without a visible key stores ``+0`` and the LSE ``-inf``
+(``spec.output_elem_or_zero``, ``spec.lse_term_or_empty``), and a ranged row always has its causal keys. Sinks are refused with
+either (``has_sinks=True`` at ``plan()``, ``sinks`` at ``run()``): the two classes have no sink member. The neutral arguments
+of the serving call shapes are accepted as everywhere else. ``use_cuda_graph=True`` is refused on the ranges wrapper.
+
+Custom masks under ``use_cuda_graph=True`` (the paged prefill wrapper built with ``custom_mask_buf`` / ``mask_indptr_buf``; the
+tree-verify step of speculative decoding): the mask buffer selects the explicit-key-set class for the wrapper's lifetime, so
+every ``plan()`` brings a ``custom_mask`` (a plan without one raises, as does a mask on a wrapper built without the buffer: the
+captured kernels are those of one mask mode) and ``causal`` is not read, at ``plan()`` or at ``forward()``. A plan packs the
+flat mask's key bits on the mask's device into the caller's buffer, in the layout of the eager plan's key sets
+(``engine.prepare_key_words``; ``window_left`` ANDed in), and the captured row body reads them there: queued work and no readback,
+so a replan with host ``qo_indptr`` / ``paged_kv_indptr`` / ``paged_kv_last_page_len`` reads nothing back from the device,
+whether the mask is on the device or on the host. (Like every plan of a fixed launch it stages its tables in two page-locked
+blocks used in turn and waits for a block's last copy before rewriting it: three replans queued with no replay between them
+can wait on the host for the first one's copy -- a wait, never a stale read.) A replan is one transaction on what the captured
+launch reads: the plan and the key bits are prepared off to the side first, and a plan that fails leaves the last plan's replay
+as it was. The mask buffer may not share bytes with the wrapper's page-table buffers or workspace, nor with ``out`` / ``lse``.
+For the same reason the planner takes no summary of the mask: every row block spans its request's whole key range and a tile
+without a visible key of a row is that row's null step -- the eager plan's bits, with more null steps where an eager plan
+would have trimmed leading or trailing tiles (a mask with a window folded into it; not the verify mask, whose rows all see
+the prefix). The capacity is the buffer's size in that layout -- per request ``q_len`` rows of ``16 * ceil(kv_len / 128)``
+bytes, rounded up to 64 bytes, from a 64-byte boundary of the buffer; beyond it ``plan()`` raises ``ValueError`` --, the
+buffer's content after a plan is that layout (not ``segment_packbits`` output) and ``mask_indptr_buf`` is accepted and not
+written. Wrappers may share one mask buffer as they may share a workspace: a replay must follow its own wrapper's plan.
+``packed_custom_mask`` is refused under ``use_cuda_graph=True``. A replay has the bits of an eager masked call on the same
+batch; ``flashinfer.batch_invariant.ATTENTION_CUDA_GRAPH_CUSTOM_MASK_WRAPPERS`` names the wrapper for engines to test.
+
+``BatchPrefillWithCausalBidirectionalRangesWrapper`` takes the delegate of kind ``"ranges"``: the ranged class, whose rows also see
+a key range of their request (``run_ranges``). The ranges arrive at ``run()``, so ``plan()`` checks and keeps the batch metadata
+and the unit table is built at the first ``run()`` that brings a given range tensor and window pair (one host readback of the
+ranges per call; the tables are kept, so the layers of one forward pass plan once). That wrapper plans with ``causal=False`` by
+contract (it owns its mask): the kind, not the flag, selects the ranged class, never the non-causal one.
+That readback makes its ``run()`` an eager call: capturing it in a CUDA graph raises.
+
 CUDA graphs: capture ``run()`` after ``plan()``; a replay reproduces the planned batch (the descriptor table and the launch grid are
-the plan's), and a new ``plan()`` needs a new capture. The wrappers' ``use_cuda_graph=True`` contract (``plan()`` refreshes the
-metadata a captured graph reads) is not offered: there is no device-side planner, so it raises.
+the plan's), and a new ``plan()`` needs a new capture -- unless the wrapper is the decode wrapper built with
+``use_cuda_graph=True``, whose contract is the regular wrappers': the batch size and ``q_len_per_req`` are fixed for the wrapper's
+lifetime, as are the mask mode, the head counts, the head dim, the page size, the window, ``sm_scale`` and, from the first ``run()``, whether
+the LSE and sinks are asked for; ``plan()`` (or ``flashinfer.decode.fast_decode_plan``) before every replay refreshes the KV
+lengths and the page table, which a captured ``run()`` then follows. The launch of such a wrapper is fixed at its first plan
+(``engine.FixedLaunch``: the kernel, the grid, the tables' addresses and capacities); every plan is written into the same
+tables and held to their capacity by fusing units, a placement like every other planner choice, so a replay's bits are those of
+an eager call on the same batch.
+
+Both mask modes run under ``use_cuda_graph=True``: the mode of the first plan selects the captured kernels (the non-causal
+body and fixup of a fixed launch) and a later plan with the other mode raises. ``flashinfer.decode.fast_decode_plan`` has no
+mask-mode argument: a multi-token replan through it keeps the mode of the wrapper's last plan, with or without CUDA graphs.
+
+A decode request without pages (a padded slot) is a null request under either mask mode, in eager and graph mode alike: it has no unit, and its rows
+hold what the class's steps give on the init state (``engine.null_row_values``): zeros and an LSE of ``-inf``, or with sinks
+zeros and the LSE of the sink alone. An eager ``run()`` fills those rows only, and a plan without such a request pays nothing;
+a captured launch fills every row ahead of its kernels, since it is the same launch for every plan. A request with fewer keys
+than query tokens is refused.
+
+A plan's table copies are stream-ordered work of the stream ``plan()`` is called on (non-blocking unless ``non_blocking=False``):
+a replay on that stream follows them by itself; a replay on another stream must wait for it (``wait_stream``), and the next
+plan for the replay, as with the other backends' metadata copies. Wrappers may share one float workspace: it holds only the
+split-KV partials of the launch that is running.
+
+The paged prefill wrapper takes ``use_cuda_graph=True`` the same way, with the regular wrapper's contract: the number of request
+slots is fixed and the total query rows stay within a capacity (``max_total_num_rows``, or the first plan's rows); every plan
+may give every slot another query length (zero: a slot without rows, the padding of a captured batch) and another KV length. Its
+fixed launch is sized for any split of the row capacity over the slots; its kernel is the row body for every plan -- with the
+paired placement's kernel where that is the wrapper's default, a batch too small to pair running every unit alone in its pair
+-- since the batch can no longer choose the body. ``run()`` is captured on the caller's ``q`` / ``out`` (/ ``lse``) of the
+capture, which are the tensors of every replay: a plan's rows are their first ``qo_indptr[-1]`` rows, and no row beyond is
+written (with ``lse_layout="HN"`` the transposed copy covers the whole buffer: its columns beyond the plan are zeros). A request with fewer keys than query tokens is
+refused as in eager mode, with no key at all too (the error names the slot). A full ``plan()`` range-checks the page indices
+and compares ``block_tables``; this wrapper's plans after the first, and ``fast_decode_plan`` on the decode wrapper, do not
+(a check is a device readback, and those plans run before every replay): the caller's page table is trusted there, as on the
+regular wrappers' fast path. The ragged prefill wrapper refuses ``use_cuda_graph=True``.
+
+Memory of a ``use_cuda_graph=True`` wrapper, kept for its lifetime besides the caller's buffers (``engine.FixedLaunch``): one
+int32 table of ``8 + 16 U (32 U under the paired placement) + 10 G + 10 F`` entries on the device and two page-locked host
+copies of it (the staging blocks of the non-blocking replans), ``G`` int32 arrival counters, and at head dim 256 a per-CTA
+scratch of ``128 x 256`` fp32 for every CTA of the launch grid (one CTA per SM). ``U`` is the unit capacity, the larger of the
+fused plan's units and ``engine.GRAPH_UNIT_WAVES`` units per SM; the fused units are ``batch x Hkv x ceil(q_len_per_req / tpt)``
+for decode and ``Hkv x (ceil(max_rows / tpt) + slots - 1)`` for prefill (``tpt = 128 // (Hq / Hkv)`` tokens per Q tile);
+``G`` is the fused units and ``F`` at most ``G`` (prefill: at most ``U / 2``). The tables therefore grow with the row
+capacity and the slot count, the scratch with neither. The public wrappers allocate their own integer workspace on top
+(device and page-locked host, for the other backends' planners), which this class does not use.
+
+Inference mode: the fixed launch's tables and the page-table buffers are written in place at every plan, under
+``torch.inference_mode()`` whatever the caller's mode, so a wrapper may be built, planned, captured and replanned on either
+side of it (and under ``torch.no_grad()``).
 
 A plan's execution state (the split-KV partials in the workspace, the arrival counters) is single-use per launch: two ``run()``
 calls of one plan must be stream-ordered, as with every FlashInfer wrapper's workspace; the counters reset themselves at every
 launch, so sequential reuse on one stream needs nothing more.
+
+Call shapes of serving engines: an engine passes one argument list on every ``plan()`` / ``run()``, with neutral values where
+a feature is off. The arguments the class does not consume are accepted at the values that ask for nothing (``neutral.py``
+states the rule of each: unit ``q_scale`` / ``k_scale`` / ``v_scale`` / ``o_scale``, ``seq_lens`` / ``seq_lens_q`` /
+``block_tables`` that restate the CSR metadata, ``fixed_split_size``, ``disable_split_kv``) and refused at every other value;
+none of them changes an output bit.
 """
 
 from __future__ import annotations
 
 import math
-from typing import Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import torch
 
 from ...batch_invariant.support import check_device, unsupported
-from . import engine
-from .spec import HEAD_DIMS, LSE_BASES, scale_log2
+from . import engine, neutral
+from .spec import (
+    HEAD_DIMS,
+    LSE_BASES,
+    MASK_CAUSAL,
+    MASK_KEY_RANGES,
+    MASK_KEY_SET,
+    MASK_NON_CAUSAL,
+    mask_mode_of_causal,
+    scale_log2,
+)
 
 CLASS = "attention.bf16"
+#: unit tables a ranged delegate keeps per plan() (one per distinct range tensor and window pair; the oldest is dropped first)
+RANGE_PLANS_KEPT = 8
 #: The compute capabilities the class is stated and tested for: SM100 (B200), SM103 (B300), SM107 (Rubin).
 ATTENTION_ARCHS = ((10, 0), (10, 3), (10, 7))
 _MAX_PAGE = 128
@@ -73,9 +180,24 @@ def _dtype(x) -> torch.dtype:
 
 class BatchInvariantAttention:
     """One instance per wrapper: ``kind`` is ``"decode"`` (paged KV, one or more query tokens per request), ``"prefill"`` (paged
-    KV) or ``"ragged"`` (the K / V of every request packed along the token dimension)."""
+    KV), ``"ragged"`` (the K / V of every request packed along the token dimension) or ``"ranges"`` (paged KV prefill of the
+    ranged class: causal plus one bidirectional key range per query token)."""
 
     CLASS = CLASS
+
+    # an instance outside use_cuda_graph=True, whatever built it: the graph-mode state of __init__ at its defaults
+    graph: bool = False
+    _causal: bool = True
+    _kv_buffers: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
+    _fixed: Optional[engine.FixedLaunch] = None
+    _frozen_plan: Optional[tuple] = None
+    _frozen_run: Optional[tuple] = None
+    _has_sinks: Optional[bool] = None
+    _qo_buffer: Optional[torch.Tensor] = None
+    _max_rows: Optional[int] = None
+    _mask_buffer: Optional[torch.Tensor] = None
+    _mask_indptr_buffer: Optional[torch.Tensor] = None
+    _masked: bool = False
 
     def __init__(
         self,
@@ -86,12 +208,19 @@ class BatchInvariantAttention:
         jit_args,
         use_cuda_graph: bool = False,
     ) -> None:
-        assert kind in ("decode", "prefill", "ragged"), kind
-        if use_cuda_graph:
+        assert kind in ("decode", "prefill", "ragged", "ranges"), kind
+        if use_cuda_graph and kind == "ranges":
             raise unsupported(
                 CLASS,
-                "use_cuda_graph=True with batch_invariant=True",
-                "capturing run() after plan(): a replay reproduces the planned batch, a new plan() needs a new capture",
+                "use_cuda_graph=True with batch_invariant=True on the bidirectional-ranges wrapper",
+                "an eager run() (it reads the range tensor back to the host to build the work units)",
+            )
+        if use_cuda_graph and kind == "ragged":
+            raise unsupported(
+                CLASS,
+                "use_cuda_graph=True with batch_invariant=True on the ragged prefill wrapper",
+                "capturing run() after plan(): a replay reproduces the planned batch, a new plan() needs a new capture "
+                "(the paged decode and prefill wrappers take use_cuda_graph=True)",
             )
         if backend != "auto":
             raise unsupported(
@@ -120,12 +249,121 @@ class BatchInvariantAttention:
         self._sm_scale: Optional[float] = None
         self._scale_log2 = 0.0
         self._window_left = -1
-        self._causal = True  # the planned class's mask mode
+        self._causal = True  # the planned class is not the non-causal one (the ``causal`` of a plan without a mask)
         self._total_q = 0
         self._heads: Tuple[int, int, int] = (0, 0, 0)
         self._page = 1
         self._max_page = -1  # the largest page index the plan references (paged kinds)
         self._total_kv = 0  # the planned packed token count (ragged)
+        self._masked = False  # the current plan runs the explicit-key-set class
+        # kind "ranges": the planned batch's host metadata and the unit tables built from it per (ranges, windows)
+        self._range_meta: Optional[dict] = None
+        self._range_plans: Dict[tuple, engine._Planned] = {}
+        # use_cuda_graph=True (decode): the caller's persistent page-table buffers, the fixed launch of the first plan and
+        # what the first run() asked for
+        self.graph = bool(use_cuda_graph)
+        self._kv_buffers = None
+        self._fixed = None
+        self._frozen_plan = None
+        self._frozen_run = None
+        self._has_sinks = (
+            None  # the sinks declaration of a use_cuda_graph=True wrapper's plans
+        )
+        self._qo_buffer = None
+        self._max_rows = None  # the packed query rows a plan may hold (prefill)
+
+    def bind_graph_buffers(
+        self,
+        paged_kv_indptr_buffer: torch.Tensor,
+        paged_kv_indices_buffer: torch.Tensor,
+        paged_kv_last_page_len_buffer: torch.Tensor,
+        qo_indptr_buffer: Optional[torch.Tensor] = None,
+        max_total_num_rows: Optional[int] = None,
+        custom_mask_buffer: Optional[torch.Tensor] = None,
+        mask_indptr_buffer: Optional[torch.Tensor] = None,
+    ) -> None:
+        """The wrappers' page-table buffers under ``use_cuda_graph=True`` (``paged_kv_*_buffer`` on the decode wrapper,
+        ``*_buf`` on the prefill wrapper, with its ``qo_indptr_buf`` and ``max_total_num_rows``): ``plan()`` refreshes them
+        and the captured kernels read the KV offsets and page indices in place, so they are int32 tensors on the wrapper's
+        device. ``custom_mask_buffer`` / ``mask_indptr_buffer`` (the prefill wrapper's ``custom_mask_buf`` /
+        ``mask_indptr_buf``): a wrapper built with the mask buffer runs custom masks for its lifetime -- every ``plan()``
+        brings one, and the captured kernels read the wrapper's work-unit rows and the masks' key bits from that buffer
+        (a contiguous uint8 tensor on the device, whose size is the capacity); the indptr buffer is accepted and not
+        written (a request's bits are found through its units)."""
+        assert self.graph
+        if custom_mask_buffer is not None:
+            if self.kind != "prefill":
+                raise unsupported(
+                    CLASS,
+                    f"custom_mask_buf on the {self.kind} wrapper",
+                    "custom masks on the paged prefill wrapper",
+                )
+            t = custom_mask_buffer
+            if (
+                not isinstance(t, torch.Tensor)
+                or t.dtype != torch.uint8
+                or t.device != self.device
+                or t.dim() != 1
+                or not t.is_contiguous()
+            ):
+                raise unsupported(
+                    CLASS,
+                    "custom_mask_buf of "
+                    + (
+                        f"dtype {t.dtype}, shape {tuple(t.shape)} on {t.device}"
+                        if isinstance(t, torch.Tensor)
+                        else f"type {type(t).__name__}"
+                    ),
+                    f"a contiguous one-dimensional uint8 buffer on {self.device}",
+                )
+            # every plan writes the key bits there and the page table into the other buffers, and the captured kernels read
+            # both: a mask buffer that shares bytes with one of them, or with the workspace the launch stores its partials
+            # in, would be overwritten between the plan and the replay (disjoint slices of one allocation are fine, as is
+            # one mask buffer shared by several wrappers)
+            for name, other in (
+                ("paged_kv_indptr_buf", paged_kv_indptr_buffer),
+                ("paged_kv_indices_buf", paged_kv_indices_buffer),
+                ("paged_kv_last_page_len_buf", paged_kv_last_page_len_buffer),
+                ("qo_indptr_buf", qo_indptr_buffer),
+                ("mask_indptr_buf", mask_indptr_buffer),
+                ("the float workspace buffer", self.workspace),
+            ):
+                if isinstance(other, torch.Tensor) and engine._overlaps_any(
+                    t, (other,)
+                ):
+                    raise unsupported(
+                        CLASS,
+                        f"custom_mask_buf that shares bytes with {name}",
+                        "a mask buffer whose byte span is disjoint from the wrapper's other buffers",
+                    )
+        self._mask_buffer = custom_mask_buffer
+        self._mask_indptr_buffer = mask_indptr_buffer
+        self._qo_buffer = qo_indptr_buffer
+        self._max_rows = max_total_num_rows
+        for name, t in (
+            ("the KV indptr buffer", paged_kv_indptr_buffer),
+            ("the KV page-index buffer", paged_kv_indices_buffer),
+            ("the KV last-page-length buffer", paged_kv_last_page_len_buffer),
+            ("the query indptr buffer", qo_indptr_buffer),
+        ):
+            if t is None:
+                continue
+            if (
+                t.dtype != torch.int32
+                or t.device != self.device
+                or t.dim() != 1
+                or not t.is_contiguous()
+            ):
+                raise unsupported(
+                    CLASS,
+                    f"{name} of dtype {t.dtype}, shape {tuple(t.shape)} on {t.device}",
+                    f"a contiguous one-dimensional int32 buffer on {self.device}",
+                )
+        self._kv_buffers = (
+            paged_kv_indptr_buffer,
+            paged_kv_indices_buffer,
+            paged_kv_last_page_len_buffer,
+        )
 
     def reset_workspace(self, float_workspace_buffer: torch.Tensor) -> None:
         """The wrappers' ``reset_workspace_buffer``: the next ``plan()`` sizes its split-KV partials in this buffer (the current plan
@@ -136,15 +374,34 @@ class BatchInvariantAttention:
                 f"a float workspace buffer on {float_workspace_buffer.device}",
                 f"a workspace on the wrapper's device {self.device}",
             )
+        if getattr(self, "_fixed", None) is not None:
+            raise unsupported(
+                CLASS,
+                "a new float workspace buffer after the first plan() of a use_cuda_graph=True wrapper",
+                "the workspace the fixed launch was built in (a captured graph holds its address)",
+            )
         if float_workspace_buffer.data_ptr() % 16:
             raise unsupported(
                 CLASS,
                 "a float workspace buffer that is not 16-byte aligned",
                 "a 16-byte-aligned workspace",
             )
+        if self._mask_buffer is not None and engine._overlaps_any(
+            self._mask_buffer, (float_workspace_buffer,)
+        ):
+            # the rule of bind_graph_buffers, for a workspace given later: a launch stores its partials there
+            raise unsupported(
+                CLASS,
+                "a float workspace buffer that shares bytes with custom_mask_buf",
+                "a workspace whose byte span is disjoint from the mask buffer",
+            )
         self.workspace = float_workspace_buffer
+        # the ranged unit tables are built lazily: the ones built in the old buffer are not reused
+        self._range_plans = {}
 
-    #: The wrappers' ``plan()`` arguments the class does not take, with what the class takes instead: any of them set is refused.
+    #: The wrappers' ``plan()`` arguments the class does not take, with what the class takes instead: any of them set is refused
+    #: by ``refuse()``. ``seq_lens`` / ``seq_lens_q`` / ``block_tables`` go to ``plan()`` instead, which accepts them when they
+    #: restate what the CSR metadata already says (``neutral.py``).
     _PLAN_ARGS_OUTSIDE_THE_CLASS = {
         "window_right": "window_right 0 (the causal mask)",
         "seq_lens": "the KV lengths of the page table (indptr / last_page_len) or of kv_indptr",
@@ -186,13 +443,28 @@ class BatchInvariantAttention:
         q_len_per_req: int = 1,
         *,
         causal: bool = True,
+        masked: bool = False,
+        packed: bool = False,
     ) -> int:
         """The wrappers' ``workspace_size``: the float workspace bytes the split-KV plan of this batch needs (0 when every unit is
-        fused; a smaller buffer makes ``plan()`` fall back to fused units, which cost parallelism, never bits)."""
+        fused; a smaller buffer makes ``plan()`` fall back to fused units, which cost parallelism, never bits). ``causal`` and
+        ``masked`` (keyword-only) say what a row of the plan will see, as ``plan()`` decides it (``_check_mask_mode``):
+        ``masked`` for a plan with a custom mask (the explicit-key-set class spans every request's whole key range; ``causal``
+        is not read), else ``causal`` selects the causal or the non-causal class. Kind ``"ranges"`` (always the ``key_ranges``
+        mode): the ranges arrive at ``run()``, so the size is that of the batch whose every token's range is its request's whole
+        key range -- an upper bound for any ranges (the unit count does not depend on them and every split group's chunks are at
+        most these)."""
         D = self._check_head_dim(head_dim)
         self._check_heads(num_qo_heads, num_kv_heads)
         page_size = self._check_page_size(page_size)
-        causal, window_left = self._check_mask_mode(causal, window_left)
+        if packed and self.graph:
+            # the size of a plan that plan() refuses is refused as well
+            raise unsupported(
+                CLASS,
+                "packed_custom_mask on a use_cuda_graph=True wrapper",
+                "the unpacked custom_mask (its bits are packed on the device at every plan)",
+            )
+        mask_mode, window_left = self._check_mask_mode(causal, window_left, masked)
         qo_host, kv_host = self._host_offsets(qo_indptr, kv_indptr, q_len_per_req)
         last_host = None
         if self.kind != "ragged":
@@ -205,7 +477,21 @@ class BatchInvariantAttention:
             last_host = self._host_last_page_len(
                 kv_last_page_len, kv_host.numel() - 1, page_size
             )
-        self._check_requests(qo_host, kv_host, last_host, page_size, causal)
+        q_lens, kv_lens = self._check_requests(
+            qo_host,
+            kv_host,
+            last_host,
+            page_size,
+            mask_mode,
+            self.kind == "decode",
+        )
+        ranges = None
+        if mask_mode == MASK_KEY_RANGES:
+            hi = torch.repeat_interleave(
+                torch.tensor(kv_lens, dtype=torch.int64, device="cpu"),
+                torch.tensor(q_lens, dtype=torch.int64, device="cpu"),
+            )
+            ranges = torch.stack((torch.zeros_like(hi), hi), dim=1)
         return engine.workspace_bytes(
             qo_host,
             kv_host,
@@ -218,7 +504,9 @@ class BatchInvariantAttention:
             engine.default_config(D=D),
             self.device,
             ragged=self.kind == "ragged",
-            causal=causal,
+            mask_mode=mask_mode,
+            ranges=ranges,
+            null_requests=self.kind == "decode",
         )
 
     # ------------------------------------------------------------------ the checks plan() and workspace_bytes() share
@@ -257,10 +545,14 @@ class BatchInvariantAttention:
             )
         return page_size
 
-    @staticmethod
-    def _check_mask_mode(causal: bool, window_left: Optional[int]) -> Tuple[bool, int]:
-        """The mask mode and the window as the planner takes them: a window belongs to the causal class alone."""
-        causal = bool(causal)
+    def _check_mask_mode(
+        self, causal: bool, window_left: Optional[int], masked: bool = False
+    ) -> Tuple[str, int]:
+        """The plan's mask mode (``spec.MASK_MODES``) and the window as the planner takes them -- THE mapping of the wrappers'
+        arguments onto the mode: the ranges wrapper always runs the ``key_ranges`` mode (it passes ``causal=False`` by contract
+        and that flag is not read), a custom mask selects the ``key_set`` mode whatever ``causal`` says (the mask replaces the
+        position-derived keys), and without either ``causal`` selects the causal or the non-causal mode. A window belongs to
+        every mode but the non-causal one."""
         if window_left is None:
             window_left = -1
         window_left = int(window_left)
@@ -270,6 +562,10 @@ class BatchInvariantAttention:
                 f"window_left {window_left}",
                 "window_left >= 0, or -1 for no window",
             )
+        if self.kind == "ranges":
+            return MASK_KEY_RANGES, window_left
+        if masked:
+            return MASK_KEY_SET, window_left
         if not causal and window_left >= 0:
             # a symmetric window over a non-causal row would be a further class; the non-causal class sees every key
             raise unsupported(
@@ -277,7 +573,7 @@ class BatchInvariantAttention:
                 f"window_left {window_left} with causal=False",
                 "the whole key range under the non-causal class (a window belongs to the causal class)",
             )
-        return causal, window_left
+        return mask_mode_of_causal(bool(causal)), window_left
 
     def _host_offsets(
         self,
@@ -356,11 +652,14 @@ class BatchInvariantAttention:
         kv_host: torch.Tensor,
         last_host: Optional[torch.Tensor],
         page_size: int,
-        causal: bool,
-    ) -> None:
+        mask_mode: str,
+        null_requests: bool = False,
+    ) -> Tuple[list, list]:
         """Every request's query and key counts against the planned class (``last_host`` is ``None`` for the ragged layout,
-        whose ``kv_host`` holds token offsets): the causal class needs ``kv_len >= q_len``, the non-causal class a key for
-        every request with query tokens."""
+        whose ``kv_host`` holds token offsets): the causal and the ranged class need ``kv_len >= q_len`` (bottom-right
+        positions), the non-causal and the explicit-key-set class a key for every request with query tokens. Returns the
+        requests' ``(q_lens, kv_lens)``."""
+        positional = mask_mode in (MASK_CAUSAL, MASK_KEY_RANGES)
         kv_spans = kv_host[1:] - kv_host[:-1]  # tokens (ragged) or pages
         if last_host is None:
             kv_lens = kv_spans.tolist()
@@ -377,18 +676,26 @@ class BatchInvariantAttention:
                     f"request {i} with a decreasing qo_indptr / kv_indptr",
                     "non-decreasing offsets",
                 )
-            if causal and ql > kl:
+            if null_requests and kl == 0:
+                continue  # a decode request without keys: a null request in either mask mode (it gets no unit)
+            if positional and ql > kl:
                 raise unsupported(
                     CLASS,
                     f"request {i} with {ql} query tokens over {kl} keys",
                     "kv_len >= q_len per request (the causal class)",
                 )
-            if not causal and ql > 0 and kl == 0:
+            if not positional and ql > 0 and kl == 0:
                 raise unsupported(
                     CLASS,
                     f"request {i} with {ql} query tokens over no key",
-                    "at least one key per request with query tokens (a non-causal row sees its request's keys)",
+                    "at least one key per request with query tokens "
+                    + (
+                        "(a custom mask selects among the request's keys)"
+                        if mask_mode == MASK_KEY_SET
+                        else "(a non-causal row sees its request's keys)"
+                    ),
                 )
+        return q_lens, kv_lens
 
     # ------------------------------------------------------------------ plan
     def plan(
@@ -421,11 +728,27 @@ class BatchInvariantAttention:
         use_token_head_sf: bool = False,
         rope_scale: Optional[float] = None,
         rope_theta: Optional[float] = None,
+        seq_lens: Optional[torch.Tensor] = None,
+        seq_lens_q: Optional[torch.Tensor] = None,
+        block_tables: Optional[torch.Tensor] = None,
+        kv_indptr_host: Optional[torch.Tensor] = None,
+        fast: bool = False,
         has_sinks: Optional[bool] = None,
     ) -> None:
         """The wrappers' ``plan`` arguments; every input outside the class raises before any work. ``has_sinks`` declares
         whether every ``run()`` of this plan is given sinks (``True`` / ``False``: a run that departs from it raises);
-        ``None`` leaves the choice to each run."""
+        ``None`` leaves the choice to each run.
+
+        Arguments the class does not consume, at the values serving engines pass on every call (``neutral.py``):
+        ``fixed_split_size`` of ``None`` / ``-1`` or any positive size is accepted and not used (the chunk length is a class
+        constant, which is what a fixed split asks for); ``disable_split_kv`` selects nothing (split and fused units compute
+        the same bits, so the plan is the default plan); ``seq_lens`` / ``seq_lens_q`` must equal the KV / query lengths of the CSR metadata and
+        ``block_tables`` must list the pages of the CSR triple -- host tensors are compared on the host, and the block-table
+        comparison shares the one readback of the page-index bounds.
+
+        ``fast`` (``flashinfer.decode.fast_decode_plan``): the replan of a ``use_cuda_graph=True`` wrapper without device
+        readbacks -- ``kv_indptr_host`` is the host copy of ``kv_indptr`` when given, every last-page length is 1 at page
+        size 1 (as that function assumes), and the page indices are not range-checked."""
         D = self._check_head_dim(head_dim_qk)
         if head_dim_vo is not None and int(head_dim_vo) != D:
             raise unsupported(
@@ -447,6 +770,21 @@ class BatchInvariantAttention:
                     "bf16 queries, keys, values and output",
                 )
         page_size = self._check_page_size(page_size)
+        masked = custom_mask is not None or packed_custom_mask is not None
+        if masked and self.kind in ("decode", "ranges"):
+            raise unsupported(
+                CLASS,
+                f"a custom mask on the {self.kind} wrapper",
+                "the causal mask with an optional sliding window, or the non-causal class"
+                if self.kind == "decode"
+                else "the causal keys and the bidirectional ranges of run()",
+            )
+        if self.kind == "ranges" and window_left not in (None, -1):
+            raise unsupported(
+                CLASS,
+                f"window_left {window_left} at plan()",
+                "the windows of run(causal_window_left=..., range_window_left=...)",
+            )
         if logits_soft_cap is not None and logits_soft_cap > 0:
             raise unsupported(
                 CLASS, f"logits_soft_cap {logits_soft_cap}", "no logits soft cap"
@@ -459,27 +797,28 @@ class BatchInvariantAttention:
             )
         if rope_scale is not None or rope_theta is not None:
             raise unsupported(CLASS, "rope_scale / rope_theta", "no fused RoPE")
-        if custom_mask is not None or packed_custom_mask is not None:
-            raise unsupported(
-                CLASS,
-                "a custom mask",
-                "the causal mask with an optional sliding window",
-            )
         if use_fp16_qk_reduction:
             raise unsupported(
                 CLASS,
                 "use_fp16_qk_reduction",
                 "the fp32 score accumulation of the class",
             )
-        if fixed_split_size is not None or disable_split_kv:
-            raise unsupported(
-                CLASS,
-                "fixed_split_size / disable_split_kv",
-                "the class's own split rule (a function of the SM count only)",
-            )
+        neutral.check_split_request(CLASS, fixed_split_size, disable_split_kv)
         if use_token_head_sf:
             raise unsupported(CLASS, "use_token_head_sf", "unscaled bf16 K / V")
-        causal, window_left = self._check_mask_mode(causal, window_left)
+        if causal is None:
+            # a replan that does not restate the mask mode (``fast_decode_plan`` has no such argument): the last plan's stays
+            causal = self._causal
+        mask_mode, window_left = self._check_mask_mode(causal, window_left, masked)
+        if has_sinks and mask_mode in (MASK_KEY_RANGES, MASK_KEY_SET):
+            raise unsupported(
+                CLASS,
+                "has_sinks=True with "
+                + (
+                    "bidirectional ranges" if self.kind == "ranges" else "a custom mask"
+                ),
+                "no sinks (the classes whose rows' keys are data have no sink member)",
+            )
         if sm_scale is not None:
             ok = math.isfinite(float(sm_scale)) and float(sm_scale) > 0.0
             if ok:
@@ -493,21 +832,164 @@ class BatchInvariantAttention:
                     f"sm_scale {sm_scale}",
                     "a positive finite sm_scale whose log2 scale is a nonzero binary32 number",
                 )
-        qo_host, kv_indptr_host = self._host_offsets(
-            qo_indptr, kv_indptr, q_len_per_req
+        if self.kind == "decode":
+            if q_len_per_req < 1:
+                raise unsupported(
+                    CLASS,
+                    f"q_len_per_req {q_len_per_req}",
+                    "at least one query token per request",
+                )
+            batch = int(kv_indptr.numel()) - 1
+            if self.graph:
+                # the regular wrappers' frozen shape, with their errors
+                if self._kv_buffers is None:
+                    raise RuntimeError(
+                        "use_cuda_graph=True needs the wrapper's paged_kv_*_buffer tensors"
+                    )
+                fixed_batch = self._kv_buffers[2].numel()
+                if batch != fixed_batch:
+                    raise ValueError(
+                        "The batch size should be fixed in cudagraph mode, the runtime batch size {} "
+                        " mismatches the batch size set during initialization {}".format(
+                            batch, fixed_batch
+                        )
+                    )
+                if kv_indices is not None and kv_indices.numel() > (
+                    self._kv_buffers[1].numel()
+                ):
+                    raise ValueError(
+                        "The size of indices should be less than or equal to the allocated buffer"
+                    )
+                if self._fixed is not None and (
+                    self._fixed.q_len_per_req != int(q_len_per_req)
+                ):
+                    raise ValueError(
+                        "q_len_per_req is part of the frozen cudagraph shape: "
+                        f"this wrapper was planned with {self._fixed.q_len_per_req}, got "
+                        f"{q_len_per_req}. Use a separate wrapper per q_len_per_req."
+                    )
+            qo_indptr = torch.arange(
+                0, batch + 1, dtype=torch.int32, device="cpu"
+            ) * int(q_len_per_req)
+        else:
+            if qo_indptr is None:
+                raise unsupported(
+                    CLASS, "a plan without qo_indptr", "the packed query offsets"
+                )
+            if self.graph:
+                # the regular wrapper's frozen shape, with its errors
+                if self._kv_buffers is None:
+                    raise RuntimeError(
+                        "use_cuda_graph=True needs the wrapper's page-table buffers"
+                    )
+                batch = int(qo_indptr.numel()) - 1
+                fixed_batch = self._kv_buffers[2].numel()
+                if batch != fixed_batch:
+                    raise ValueError(
+                        "The batch size should be fixed during the lifecycle of the wrapper in "
+                        "cuda graph mode, the runtime batch size {} mismatches the batch size {} "
+                        " set during initialization.".format(batch, fixed_batch)
+                    )
+                if kv_indices is not None and kv_indices.numel() > (
+                    self._kv_buffers[1].numel()
+                ):
+                    raise ValueError(
+                        "The length of paged_kv_indices exceeds the allocated buffer size."
+                    )
+        # the page-table metadata is one-dimensional, as on the regular wrappers: refused here, before anything is planned
+        # or written (a use_cuda_graph=True plan copies these into its buffers after its tables are published)
+        for name, t in (
+            ("qo_indptr", qo_indptr),
+            ("kv_indptr", kv_indptr),
+            ("kv_indices", kv_indices),
+            ("kv_last_page_len", kv_last_page_len),
+        ):
+            if t is not None and t.dim() != 1:
+                raise unsupported(
+                    CLASS,
+                    f"{name} of shape {tuple(t.shape)}",
+                    "one-dimensional page-table metadata",
+                )
+        kv_indptr_host = (
+            (kv_indptr if kv_indptr_host is None else kv_indptr_host)
+            .to("cpu", non_blocking=False)
+            .to(torch.int64)
         )
+        qo_host = qo_indptr.to("cpu", non_blocking=False).to(torch.int64)
+        if bool((kv_indptr_host < 0).any()):
+            raise unsupported(
+                CLASS,
+                f"a negative kv_indptr entry ({int(kv_indptr_host.min())})",
+                "non-negative KV offsets",
+            )
+        if qo_host.numel() != kv_indptr_host.numel():
+            raise unsupported(
+                CLASS,
+                f"{qo_host.numel() - 1} query requests over {kv_indptr_host.numel() - 1} KV requests",
+                "one KV range per request",
+            )
+        kv_spans = kv_indptr_host[1:] - kv_indptr_host[:-1]  # tokens (ragged) or pages
+        if (
+            self.graph
+            and self.kind == "prefill"
+            and self._max_rows is not None
+            and qo_host.numel()
+            and int(qo_host[-1]) > self._max_rows
+        ):
+            raise ValueError(
+                "The total number of rows in qo_indptr {} in cuda graph mode cannot "
+                "exceed the number of rows set during initialization {}.".format(
+                    int(qo_host[-1]), self._max_rows
+                )
+            )
+        if qo_host.numel() and int(qo_host[0]) != 0:
+            raise unsupported(
+                CLASS,
+                f"qo_indptr starting at {int(qo_host[0])}",
+                "qo_indptr[0] == 0 (the packed query rows start at row 0)",
+            )
+        if kv_indptr_host.numel() and int(kv_indptr_host[-1]) >= 2**31:
+            raise unsupported(
+                CLASS,
+                f"kv_indptr[-1] = {int(kv_indptr_host[-1])}",
+                "page-table offsets below 2^31 (the kernels read them as int32)",
+            )
         last_host = None
         max_page = -1
-        if self.kind != "ragged":
+        kv_lens_alt = None  # paged kinds: the lengths `flashinfer.page.get_seq_lens` states (they differ on pageless requests)
+        if self.kind == "ragged":
+            if block_tables is not None:
+                raise unsupported(
+                    CLASS,
+                    "block_tables on the ragged wrapper",
+                    self._PLAN_ARGS_OUTSIDE_THE_CLASS["block_tables"],
+                )
+            kv_lens = kv_spans.tolist()
+        else:
             if kv_last_page_len is None or kv_indices is None:
                 raise unsupported(
                     CLASS,
                     "a paged plan without kv_indices / kv_last_page_len",
                     "the paged KV CSR triple",
                 )
-            last_host = self._host_last_page_len(
-                kv_last_page_len, kv_indptr_host.numel() - 1, page_size
-            )
+            if fast and page_size == 1:
+                last_host = torch.ones(kv_spans.numel(), dtype=torch.int64)
+            else:
+                last_host = kv_last_page_len.to("cpu", non_blocking=False).to(
+                    torch.int64
+                )
+            if last_host.numel() != kv_spans.numel():
+                raise unsupported(
+                    CLASS,
+                    f"kv_last_page_len of {last_host.numel()} entries for {kv_spans.numel()} requests",
+                    "one last-page length per request",
+                )
+            if bool(((last_host < 0) | (last_host > page_size)).any()):
+                raise unsupported(
+                    CLASS,
+                    "a kv_last_page_len outside 0..page_size",
+                    f"last-page lengths in 0..{page_size}",
+                )
             n_pages = int(kv_indptr_host[-1]) if kv_indptr_host.numel() else 0
             if kv_indices.numel() < n_pages:
                 raise unsupported(
@@ -515,20 +997,125 @@ class BatchInvariantAttention:
                     f"kv_indices of {kv_indices.numel()} entries for kv_indptr[-1] = {n_pages}",
                     "one page index per referenced page",
                 )
-            if n_pages:
+            if block_tables is not None:
+                neutral.check_block_table_shape(CLASS, block_tables, kv_spans)
+            # a prefill wrapper under use_cuda_graph checks the page indices at its first plan only: later plans run before
+            # every replay and a range check is a device readback
+            unchecked = fast or (
+                self.graph and self.kind == "prefill" and self._fixed is not None
+            )
+            if n_pages and not unchecked:
                 used = kv_indices[:n_pages]
                 bounds = torch.aminmax(used)
-                # Only two scalars cross from CUDA; one readback waits for both bounds.
-                if used.is_cuda:
-                    lo, hi = torch.stack(bounds).to("cpu", non_blocking=False).tolist()
+                scalars = [bounds.min, bounds.max]
+                if block_tables is not None and not bool((kv_spans < 0).any()):
+                    scalars.append(
+                        neutral.block_table_mismatches(
+                            block_tables, kv_indices, kv_indptr_host, kv_spans
+                        )
+                    )
+                # Only these scalars cross from CUDA; one readback waits for all of them.
+                on = next((s.device for s in scalars if s.is_cuda), None)
+                if on is not None:
+                    values = (
+                        torch.stack([s.to(on, torch.int64) for s in scalars])
+                        .to("cpu", non_blocking=False)
+                        .tolist()
+                    )
                 else:
-                    lo, hi = int(bounds.min), int(bounds.max)
+                    values = [int(s) for s in scalars]
+                lo, hi = values[:2]
                 if lo < 0:
                     raise unsupported(
                         CLASS, "a negative page index", "page indices in 0..num_pages-1"
                     )
+                if len(values) > 2 and values[2]:
+                    raise neutral.block_table_mismatch_error(CLASS, values[2])
                 max_page = hi  # checked against the cache at run()
-        self._check_requests(qo_host, kv_indptr_host, last_host, page_size, causal)
+            # a request without pages has no keys, whatever its last-page entry (the planner's rule)
+            kv_lens = torch.where(
+                kv_spans > 0, (kv_spans - 1) * page_size + last_host, 0
+            ).tolist()
+            if seq_lens is not None:
+                kv_lens_alt = torch.where(
+                    kv_spans > 0, (kv_spans - 1) * page_size + last_host, last_host
+                ).tolist()
+        q_lens = (qo_host[1:] - qo_host[:-1]).tolist()
+        # the causal and the ranged class place rows bottom-right; the other two need a key per request with query tokens
+        positional = mask_mode in (MASK_CAUSAL, MASK_KEY_RANGES)
+        for i, (ql, kl) in enumerate(zip(q_lens, kv_lens, strict=True)):
+            if ql < 0 or kl < 0:
+                raise unsupported(
+                    CLASS,
+                    f"request {i} with a decreasing qo_indptr / kv_indptr",
+                    "non-decreasing offsets",
+                )
+            # a decode request without keys is a null request in either mask mode: no unit, its rows filled at run()
+            if self.kind == "decode" and kl == 0:
+                continue
+            if positional and ql > kl:
+                raise unsupported(
+                    CLASS,
+                    f"request {i} with {ql} query tokens over {kl} keys",
+                    "kv_len >= q_len per request (the causal class)",
+                )
+            if not positional and ql > 0 and kl == 0:
+                raise unsupported(
+                    CLASS,
+                    f"request {i} with {ql} query tokens over no key",
+                    "at least one key per request with query tokens "
+                    + (
+                        "(a custom mask selects among the request's keys)"
+                        if mask_mode == MASK_KEY_SET
+                        else "(a non-causal row sees its request's keys)"
+                    ),
+                )
+        if seq_lens is not None:
+            neutral.check_lengths(
+                CLASS,
+                "seq_lens",
+                seq_lens,
+                kv_lens,
+                "kv_indptr" if self.kind == "ragged" else "the page table",
+                kv_lens_alt,
+            )
+        if seq_lens_q is not None:
+            if self.kind == "decode":
+                raise unsupported(
+                    CLASS,
+                    "seq_lens_q on the decode wrapper",
+                    "q_len_per_req query tokens per request",
+                )
+            neutral.check_lengths(CLASS, "seq_lens_q", seq_lens_q, q_lens, "qo_indptr")
+        key_sets = None
+        if masked:
+            for name, t in (
+                ("custom_mask", custom_mask),
+                ("packed_custom_mask", packed_custom_mask),
+            ):
+                if t is not None and not isinstance(t, torch.Tensor):
+                    raise unsupported(
+                        CLASS, f"{name} of type {type(t).__name__}", "a torch.Tensor"
+                    )
+        if self.graph and self.kind == "prefill":
+            self._check_graph_mask(custom_mask, packed_custom_mask, q_lens, kv_lens)
+        elif masked:
+            # the rows' key sets in the kernels' layout, from a snapshot of the caller's mask (a later in-place change cannot reach
+            # the plan); the window is ANDed into the sets here
+            try:
+                key_sets = engine.pack_key_sets(
+                    q_lens,
+                    kv_lens,
+                    custom_mask if packed_custom_mask is None else None,
+                    packed_custom_mask,
+                    window_left,
+                )
+            except ValueError as e:
+                raise unsupported(
+                    CLASS,
+                    str(e),
+                    "a custom_mask of sum(q_len * kv_len) elements, or its segment_packbits(bitorder='little') bytes",
+                ) from None
         config = engine.default_config(D=D)
         if (
             D in engine.Q2_DEFAULT_DIMS
@@ -546,6 +1133,182 @@ class BatchInvariantAttention:
             slots = engine.Q2_RING[D][arch_smem_cap(self.device) >= (300 << 10)]
             if slots:
                 config = replace(config, softmax_wgs=2, q2=True, kv_slots=slots)
+        if self.graph:
+            # the fixed launch's tables and the page-table buffers are written in place. Under inference mode the writes are legal
+            # for tensors created inside it (a wrapper built or first planned under torch.inference_mode()) and outside it alike,
+            # so a wrapper may be built, planned and replanned on either side
+            with torch.inference_mode():
+                self._plan_fixed(
+                    config,
+                    qo_host,
+                    kv_indptr_host,
+                    last_host,
+                    kv_indptr,
+                    kv_indices,
+                    kv_last_page_len,
+                    num_qo_heads,
+                    num_kv_heads,
+                    D,
+                    page_size,
+                    int(window_left),
+                    float(sm_scale) if sm_scale is not None else 1.0 / math.sqrt(D),
+                    int(q_len_per_req),
+                    non_blocking,
+                    max_page,
+                    fast,
+                    qo_indptr,
+                    has_sinks,
+                    mask_mode=mask_mode,
+                    key_mask=custom_mask if masked else None,
+                )
+            self._masked = masked
+            return
+        range_meta = None
+        planned = None
+        if self.kind == "ranges":
+            # the unit table needs the ranges, which arrive at run(): keep what it is built from, as host snapshots -- the
+            # conversions above return the caller's own tensors for CPU int64 metadata, and a caller may reuse its arrays
+            # in place between plan() and run()
+            qo_host, kv_indptr_host = qo_host.clone(), kv_indptr_host.clone()
+            last_host = last_host.clone() if last_host is not None else None
+            q_len_t = qo_host[1:] - qo_host[:-1]
+            # host tensors whatever the process's default device
+            kv_len_t = torch.tensor(kv_lens, dtype=torch.int64, device="cpu")
+            first = kv_len_t - q_len_t  # the position of a request's first query token
+            tok = torch.arange(int(qo_host[-1]) if qo_host.numel() else 0, device="cpu")
+            range_meta = {
+                "qo": qo_host,
+                "kv": kv_indptr_host,
+                "last": last_host,
+                "pos": tok
+                - torch.repeat_interleave(qo_host[:-1], q_len_t)
+                + torch.repeat_interleave(first, q_len_t),
+                "kv_len": torch.repeat_interleave(kv_len_t, q_len_t),
+            }
+        else:
+            planned, config = self._plan_units(
+                qo_host,
+                kv_indptr_host,
+                last_host,
+                num_qo_heads,
+                num_kv_heads,
+                D,
+                page_size,
+                window_left,
+                config,
+                causal=mask_mode != MASK_NON_CAUSAL,
+                key_sets=key_sets,
+                has_sinks=has_sinks,
+            )
+        # the kernels read the page table on the device as int32 (CPU metadata, as the other wrappers accept, is staged here) from
+        # snapshots: kv_indptr's is the plan's own (engine.plan_attention: the descriptor table holds its offsets; kind "ranges"
+        # builds its plans at run()), kv_indices' is taken here; a later in-place change by the caller cannot reach a plan built
+        # from the old values, and the plan is published only once everything it runs with exists
+        kv_indices_dev = (
+            kv_indices.to(
+                device=self.device,
+                dtype=torch.int32,
+                non_blocking=non_blocking,
+                copy=True,
+            ).contiguous()
+            if kv_indices is not None
+            else torch.zeros(1, dtype=torch.int32, device=self.device)
+        )
+        self._planned = planned
+        self._range_meta = range_meta
+        self._range_plans = {}
+        self._config = config
+        self._kv_indptr = planned.kv_indptr if planned is not None else None
+        self._kv_indices = kv_indices_dev
+        self._max_page = max_page
+        self._total_kv = int(kv_indptr_host[-1]) if kv_indptr_host.numel() else 0
+        self._sm_scale = float(sm_scale) if sm_scale is not None else 1.0 / math.sqrt(D)
+        self._scale_log2 = scale_log2(self._sm_scale)
+        self._window_left = int(window_left)
+        self._causal = mask_mode != MASK_NON_CAUSAL
+        self._total_q = int(qo_host[-1].item()) if qo_host.numel() else 0
+        self._heads = (num_qo_heads, num_kv_heads, D)
+        self._page = page_size
+        self._masked = masked
+
+    def _check_graph_mask(
+        self,
+        custom_mask: Optional[torch.Tensor],
+        packed_custom_mask: Optional[torch.Tensor],
+        q_lens: list,
+        kv_lens: list,
+    ) -> None:
+        """A paged prefill plan under ``use_cuda_graph=True`` against the wrapper's mask buffer: the buffer decides, for the
+        wrapper's lifetime, whether its plans bring a custom mask (the captured kernels are those of one mask mode)."""
+        masked = custom_mask is not None or packed_custom_mask is not None
+        if not masked:
+            if self._mask_buffer is not None:
+                raise unsupported(
+                    CLASS,
+                    "a plan() without a custom mask on a use_cuda_graph=True wrapper built with custom_mask_buf",
+                    "a custom mask at every plan (the buffer selects the explicit-key-set class for the wrapper's lifetime), "
+                    "or a wrapper built without custom_mask_buf",
+                )
+            return
+        # the regular wrapper's two errors, by their text, as the class's typed error (a ``ValueError`` too)
+        for name, buf in (
+            ("custom_mask_buf", self._mask_buffer),
+            ("mask_indptr_buf", self._mask_indptr_buffer),
+        ):
+            if buf is None:
+                raise unsupported(
+                    CLASS,
+                    f"a custom mask on a use_cuda_graph=True wrapper built without {name} ({name} must be initialized "
+                    "with a torch.Tensor in cuda graph mode if we use custom mask in attention computation)",
+                    "a wrapper built with custom_mask_buf and mask_indptr_buf",
+                )
+        if packed_custom_mask is not None:
+            raise unsupported(
+                CLASS,
+                "packed_custom_mask on a use_cuda_graph=True wrapper",
+                "the unpacked custom_mask (its bits are packed on the device at every plan)",
+            )
+        assert custom_mask is not None
+        if custom_mask.device != self.device and custom_mask.device.type != "cpu":
+            raise unsupported(
+                CLASS,
+                f"a custom_mask on {custom_mask.device}",
+                f"a mask on the wrapper's device {self.device} or on the CPU",
+            )
+        want = sum(ql * kl for ql, kl in zip(q_lens, kv_lens, strict=True))
+        if custom_mask.numel() != want:
+            raise unsupported(
+                CLASS,
+                f"custom_mask: {custom_mask.numel()} elements; the batch's masks have sum(q_len * kv_len) = {want}",
+                "a custom_mask of sum(q_len * kv_len) elements",
+            )
+
+    def _plan_units(
+        self,
+        qo_host: torch.Tensor,
+        kv_indptr_host: torch.Tensor,
+        last_host: Optional[torch.Tensor],
+        num_qo_heads: int,
+        num_kv_heads: int,
+        D: int,
+        page_size: int,
+        window_left: int,
+        config: engine.AttnConfig,
+        *,
+        causal: bool = True,
+        key_sets: Optional[engine.KeySets] = None,
+        ranges: Optional[torch.Tensor] = None,
+        has_sinks: Optional[bool] = None,
+    ) -> Tuple[engine._Planned, engine.AttnConfig]:
+        """The engine's plan in the wrapper's workspace, and the configuration it was built with. ``key_sets`` (the ``key_set``
+        mode) or ``ranges`` (the ``key_ranges`` mode) select what a row sees; neither: the causal mode, or with
+        ``causal=False`` the non-causal mode (``engine.plan_attention``)."""
+        # the visibility data of the two modes whose keys are data; the other two plans state nothing here
+        visibility: Dict[str, Any] = {
+            name: data
+            for name, data in (("key_sets", key_sets), ("ranges", ranges))
+            if data is not None
+        }
         try:
             planned = engine.plan_attention(
                 qo_host,
@@ -562,6 +1325,8 @@ class BatchInvariantAttention:
                 ragged=self.kind == "ragged",
                 causal=causal,
                 has_sinks=has_sinks,
+                null_requests=self.kind == "decode",
+                **visibility,
             )
         except engine.WorkspaceTooSmall:
             # the planner's split units need more partials space than the caller's workspace holds: plan fused units instead (every unit
@@ -585,6 +1350,8 @@ class BatchInvariantAttention:
                     ragged=self.kind == "ragged",
                     causal=causal,
                     has_sinks=has_sinks,
+                    null_requests=self.kind == "decode",
+                    **visibility,
                 )
             except engine.WorkspaceTooSmall as e:
                 raise unsupported(
@@ -592,33 +1359,155 @@ class BatchInvariantAttention:
                     f"a float workspace buffer of {self.workspace.numel() * self.workspace.element_size()} bytes",
                     f"at least {e.needed} bytes for this batch's split-KV partials",
                 ) from None
-        # the kernels read the page table on the device as int32 (CPU metadata, as the other wrappers accept, is staged here) from
-        # snapshots: kv_indptr's is the plan's own (engine.plan_attention: the descriptor table holds its offsets), kv_indices' is
-        # taken here; a later in-place change by the caller cannot reach a plan built from the old values, and the plan is published
-        # only once everything it runs with exists
-        kv_indices_dev = (
-            kv_indices.to(
-                device=self.device,
-                dtype=torch.int32,
-                non_blocking=non_blocking,
-                copy=True,
-            ).contiguous()
-            if kv_indices is not None
-            else torch.zeros(1, dtype=torch.int32, device=self.device)
+        return planned, config
+
+    def _plan_fixed(
+        self,
+        config: engine.AttnConfig,
+        qo_host: torch.Tensor,
+        kv_indptr_host: torch.Tensor,
+        last_host: torch.Tensor,
+        kv_indptr: torch.Tensor,
+        kv_indices: torch.Tensor,
+        kv_last_page_len: torch.Tensor,
+        Hq: int,
+        Hkv: int,
+        D: int,
+        page: int,
+        window_left: int,
+        sm_scale: float,
+        q_len_per_req: int,
+        non_blocking: bool,
+        max_page: int,
+        fast: bool,
+        qo_indptr: Optional[torch.Tensor] = None,
+        has_sinks: Optional[bool] = None,
+        *,
+        mask_mode: str,
+        key_mask: Optional[torch.Tensor] = None,
+    ) -> None:
+        """The plan of a ``use_cuda_graph=True`` wrapper: the first builds the fixed launch, every one is written into its
+        tables and the wrapper's page-table buffers (``engine.FixedLaunch``), after the frozen options are checked. A prefill
+        wrapper's kernel knobs (the paired placement, the ring) are those of the first plan; its row capacity is
+        ``max_total_num_rows`` or, without it, the first plan's row count."""
+        assert self._kv_buffers is not None
+        indptr_buf, indices_buf, last_buf = self._kv_buffers
+        c = scale_log2(sm_scale)
+        # the mask mode is frozen with the rest: it selects the captured kernels (the body and the fixup of that class)
+        frozen = (Hq, Hkv, D, page, window_left, c, mask_mode)
+        if self._frozen_plan is not None and frozen != self._frozen_plan:
+            names = (
+                "num_qo_heads",
+                "num_kv_heads",
+                "head_dim",
+                "page_size",
+                "window_left",
+                "sm_scale (its binary32 log2 scale)",
+                "causal (the mask mode)",
+            )
+            changed = ", ".join(
+                f"{n} {new} after {old}"
+                for n, new, old in zip(names, frozen, self._frozen_plan, strict=True)
+                if new != old
+            )
+            raise unsupported(
+                CLASS,
+                f"a plan() of a use_cuda_graph=True wrapper with {changed}",
+                "the options of the wrapper's first plan (a captured graph holds them); only the KV lengths and the page "
+                "table may change",
+            )
+        # the sinks declaration selects the captured kernels: the first one given is the wrapper's, and a plan without one
+        # (a fast replan has no such argument) keeps it
+        if has_sinks is not None:
+            if self._has_sinks is not None and bool(has_sinks) != self._has_sinks:
+                raise unsupported(
+                    CLASS,
+                    f"a plan() of a use_cuda_graph=True wrapper with has_sinks={has_sinks} after has_sinks={self._has_sinks}",
+                    "the sinks declaration of the wrapper's first plan (a captured graph holds the kernels it selects)",
+                )
+            if self._frozen_run is not None and self._frozen_run[2] != bool(has_sinks):
+                raise unsupported(
+                    CLASS,
+                    f"has_sinks={has_sinks} on a use_cuda_graph=True wrapper whose first run() was "
+                    + ("with" if self._frozen_run[2] else "without")
+                    + " sinks",
+                    "the presence of sinks of the wrapper's first run()",
+                )
+        total_q = int(qo_host[-1].item()) if qo_host.numel() else 0
+        # the launch and the row capacity of a first plan become the wrapper's only once that plan has succeeded
+        fixed, max_rows = self._fixed, self._max_rows
+        if fixed is None:
+            decode = self.kind == "decode"
+            if not decode and max_rows is None:
+                max_rows = total_q
+            fixed = engine.FixedLaunch(
+                qo_host.numel() - 1,
+                q_len_per_req if decode else None,
+                Hq,
+                Hkv,
+                D,
+                page,
+                config,
+                self.workspace,
+                self.device,
+                max_rows=None if decode else max_rows,
+                kv_indptr=indptr_buf,
+                mask_mode=mask_mode,
+                key_buffer=self._mask_buffer if key_mask is not None else None,
+            )
+        else:
+            from dataclasses import replace
+
+            # the kernel is the first plan's; the unit kind is this plan's
+            config = replace(fixed.config, split_policy=config.split_policy)
+        planned = engine.plan_attention(
+            qo_host,
+            kv_indptr_host,
+            last_host,
+            Hq,
+            Hkv,
+            D,
+            page,
+            window_left,
+            config,
+            causal=mask_mode != MASK_NON_CAUSAL,
+            fixed=fixed,
+            non_blocking=non_blocking,
+            has_sinks=self._has_sinks if has_sinks is None else bool(has_sinks),
+            key_mask=key_mask,
         )
+        # the captured kernels read the page table from the wrapper's buffers: refreshed here unless the caller's tensors are
+        # those buffers
+        for buf, src in (
+            (indptr_buf, kv_indptr),
+            (indices_buf, kv_indices),
+            (last_buf, None if fast else kv_last_page_len),
+            (self._qo_buffer, qo_indptr),
+        ):
+            if buf is None:
+                continue
+            if src is None or (
+                src.device == buf.device and src.data_ptr() == buf.data_ptr()
+            ):
+                continue
+            buf[: src.numel()].copy_(src, non_blocking=non_blocking)
+        if has_sinks is not None:
+            self._has_sinks = bool(has_sinks)
+        self._fixed, self._max_rows = fixed, max_rows
         self._planned = planned
         self._config = config
-        self._kv_indptr = planned.kv_indptr
-        self._kv_indices = kv_indices_dev
+        self._kv_indptr = indptr_buf
+        self._kv_indices = indices_buf
         self._max_page = max_page
         self._total_kv = int(kv_indptr_host[-1]) if kv_indptr_host.numel() else 0
-        self._sm_scale = float(sm_scale) if sm_scale is not None else 1.0 / math.sqrt(D)
-        self._scale_log2 = scale_log2(self._sm_scale)
-        self._window_left = int(window_left)
-        self._causal = causal
-        self._total_q = int(qo_host[-1].item()) if qo_host.numel() else 0
-        self._heads = (num_qo_heads, num_kv_heads, D)
-        self._page = page_size
+        self._sm_scale = sm_scale
+        self._scale_log2 = c
+        self._window_left = window_left
+        self._causal = mask_mode != MASK_NON_CAUSAL
+        self._total_q = total_q
+        self._heads = (Hq, Hkv, D)
+        self._page = page
+        self._frozen_plan = frozen
 
     def validate_forward_options(
         self,
@@ -664,7 +1553,8 @@ class BatchInvariantAttention:
                 'pos_encoding_mode "NONE" (apply RoPE to q / k beforehand)',
             )
         self.refuse(rope_scale=rope_scale, rope_theta=rope_theta)
-        if causal is not None and bool(causal) != self._causal:
+        # a custom mask replaces the position-derived keys: ``causal`` is not read with one, at plan() or here
+        if causal is not None and not self._masked and bool(causal) != self._causal:
             raise unsupported(
                 CLASS,
                 f"causal={bool(causal)} at forward() after planning causal={self._causal}",
@@ -707,10 +1597,72 @@ class BatchInvariantAttention:
         """Validate changing run-time inputs once, then launch with the fixed plan. ``return_lse``: ``(out, lse)`` with the LSE
         member in ``lse_base`` (``"log2"`` | ``"ln"``) and ``lse_layout`` (``"NH"`` | ``"HN"``), written to ``lse`` when given (as
         on the other backends, an ``lse`` buffer without ``return_lse`` is not used). ``sinks``: the fp32 ``(num_qo_heads,)``
-        per-head sink logits of the sink member."""
+        per-head sink logits of the sink member. ``scales`` are the wrappers' ``q_scale`` / ``k_scale`` / ``v_scale``
+        (/ ``o_scale``), in that order: ``None`` or exactly ``1.0`` (the unscaled class); ``kv_cache_sf`` of ``None``
+        likewise asks for nothing."""
         if self._planned is None:
             raise RuntimeError("plan() must be called before run()")
-        mismatch = engine.sinks_declaration_mismatch(self._planned.has_sinks, sinks)
+        self._refuse_run_options(
+            has_sinks=self._planned.has_sinks,
+            return_lse=return_lse,
+            lse_base=lse_base,
+            lse_layout=lse_layout,
+            scales=scales,
+            sinks=sinks,
+            kv_cache_sf=kv_cache_sf,
+            skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor,
+            use_fp16_softmax=use_fp16_softmax,
+            uses_spcompress=uses_spcompress,
+        )
+        if window_left is not None and int(window_left) != self._window_left:
+            raise unsupported(
+                CLASS,
+                f"window_left {window_left} at run() after planning {self._window_left}",
+                "the planned window",
+            )
+        return self._launch(
+            self._planned,
+            q,
+            k,
+            v,
+            out=out,
+            return_lse=return_lse,
+            lse=lse,
+            lse_base=lse_base,
+            lse_layout=lse_layout,
+            sinks=sinks,
+            window_left=self._window_left,
+            kv_indptr=self._kv_indptr,
+            config=self._config,
+            enable_pdl=enable_pdl,
+        )
+
+    def _refuse_run_options(
+        self,
+        *,
+        has_sinks: Optional[bool],
+        return_lse: bool,
+        lse_base: str = "log2",
+        lse_layout: str = "NH",
+        scales: Tuple = (),
+        sinks=None,
+        kv_cache_sf=None,
+        skip_softmax_threshold_scale_factor=None,
+        use_fp16_softmax: Optional[bool] = None,
+        uses_spcompress: Optional[bool] = None,
+    ) -> None:
+        """The ``run()`` options outside the class: any of them set raises the typed error. ``has_sinks``: the plan's sinks
+        declaration."""
+        if sinks is not None and (self.kind == "ranges" or self._masked):
+            raise unsupported(
+                CLASS,
+                "sinks with "
+                + (
+                    "bidirectional ranges" if self.kind == "ranges" else "a custom mask"
+                ),
+                "no sinks (the classes whose rows' keys are data have no sink member)",
+            )
+        mismatch = engine.sinks_declaration_mismatch(has_sinks, sinks)
         if mismatch is not None:
             raise unsupported(
                 CLASS,
@@ -732,22 +1684,33 @@ class BatchInvariantAttention:
                 raise unsupported(
                     CLASS, f"lse_layout {lse_layout!r}", 'lse_layout "NH" or "HN"'
                 )
-        if any(s is not None for s in scales):
-            raise unsupported(
-                CLASS, "q_scale / k_scale / v_scale / o_scale", "unscaled bf16 operands"
-            )
+        neutral.check_unit_scales(CLASS, scales)
         if kv_cache_sf is not None:
             raise unsupported(CLASS, "a scaled (fp8 / fp4) KV cache", "a bf16 KV cache")
         if skip_softmax_threshold_scale_factor is not None:
             raise unsupported(
                 CLASS, "skip_softmax_threshold_scale_factor", "the full softmax"
             )
-        if window_left is not None and int(window_left) != self._window_left:
-            raise unsupported(
-                CLASS,
-                f"window_left {window_left} at run() after planning {self._window_left}",
-                "the planned window",
-            )
+
+    def _launch(
+        self,
+        planned: engine._Planned,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        out: Optional[torch.Tensor],
+        return_lse: bool,
+        lse: Optional[torch.Tensor],
+        lse_base: str,
+        lse_layout: str,
+        sinks,
+        window_left: int,
+        kv_indptr: torch.Tensor,
+        config: engine.AttnConfig,
+        enable_pdl: Optional[bool],
+    ):
+        """Check ``run()``'s tensors against ``planned`` and launch it: ``out``, or ``(out, lse)`` with ``return_lse``."""
         Hq, Hkv, D = self._heads
         # the caller's tensor: the kernels may run on a reshaped or packed copy of it
         q_source = q
@@ -757,7 +1720,15 @@ class BatchInvariantAttention:
             raise unsupported(
                 CLASS, f"q of shape {tuple(q.shape)}", f"(total_q, {Hq}, {D})"
             )
-        if q.shape[0] != self._total_q:
+        if self.graph and self.kind == "prefill":
+            # the captured launch is built over the caller's q / out of the capture: the plan's rows are its first rows
+            if q.shape[0] < self._total_q:
+                raise unsupported(
+                    CLASS,
+                    f"{q.shape[0]} query rows",
+                    f"at least the planned {self._total_q}",
+                )
+        elif q.shape[0] != self._total_q:
             raise unsupported(
                 CLASS, f"{q.shape[0]} query rows", f"the planned {self._total_q}"
             )
@@ -820,7 +1791,7 @@ class BatchInvariantAttention:
                 "a q whose base address is not 16-byte aligned",
                 "a 16-byte-aligned q (the TMA descriptor's requirement)",
             )
-        storage = engine.plan_storage(self._planned)
+        storage = engine.plan_storage(planned)
         if out is None:
             out = torch.empty_like(q)
         elif (
@@ -847,13 +1818,21 @@ class BatchInvariantAttention:
                 "an output that aliases the float workspace buffer",
                 "an output byte span disjoint from the workspace (the launch stores its split-KV partials there)",
             )
+        elif engine._overlaps_any(
+            out, (self._kv_indices, *engine.plan_tables(planned))
+        ):
+            raise unsupported(
+                CLASS,
+                "an output that aliases the plan's tables, the page-index table or the custom mask buffer",
+                "an output byte span disjoint from them (CTAs store rows while others still read the tables and the key bits)",
+            )
         lse_nh = None
         if return_lse:
             nh_shape = (q.shape[0], Hq)
             if lse is not None:
                 shape = nh_shape if lse_layout == "NH" else nh_shape[::-1]
                 # the page table a run reads is the plan's own copy (plan() snapshots kv_indptr and kv_indices)
-                tables = (self._kv_indices, *engine.plan_tables(self._planned))
+                tables = (self._kv_indices, *engine.plan_tables(planned))
                 bad = engine.check_lse_buffer(
                     lse,
                     q,
@@ -877,6 +1856,19 @@ class BatchInvariantAttention:
                 if lse is not None and lse_layout == "NH"
                 else torch.empty(nh_shape, dtype=torch.float32, device=self.device)
             )
+        if self.graph:
+            asked = (
+                bool(return_lse),
+                (lse_base, lse_layout) if return_lse else None,
+                sinks is not None,
+            )
+            if self._frozen_run is not None and asked != self._frozen_run:
+                raise unsupported(
+                    CLASS,
+                    f"run() of a use_cuda_graph=True wrapper with (return_lse, LSE base and layout, sinks given) = {asked} after "
+                    f"{self._frozen_run}",
+                    "the LSE mode and the presence of sinks of the wrapper's first run() (they select the captured kernels)",
+                )
         if sinks is not None:
             # the HN layout's copy writes the caller's buffer after the launch
             written = (out, lse_nh, lse if return_lse else None, *storage)
@@ -887,18 +1879,26 @@ class BatchInvariantAttention:
                     f"sinks {bad}",
                     f"a contiguous fp32 ({Hq},) tensor of per-head sink logits on {self.device} that aliases neither out, lse nor the float workspace buffer",
                 )
+        if self.graph and self._frozen_run is None:
+            # frozen once every check has passed: a refused first run() leaves the wrapper as it was
+            self._frozen_run = asked
+        if self.graph and return_lse and lse_layout == "HN":
+            # the captured copy below covers the caller's whole buffer, whatever the plan: the rows no kernel writes are
+            # zeroed here at every replay, so the columns beyond the plan are zeros instead of an earlier plan's rows
+            with torch.inference_mode():
+                lse_nh.zero_()
         engine._run_attention_validated(
-            self._planned,
+            planned,
             q,
             k,
             v,
-            self._kv_indptr,
+            kv_indptr,
             self._kv_indices,
             self._scale_log2,
-            self._window_left,
+            window_left,
             self.kv_layout,
             out,
-            self._config,
+            config,
             ragged=self.kind == "ragged",
             enable_pdl=enable_pdl,
             lse=lse_nh,
@@ -911,5 +1911,111 @@ class BatchInvariantAttention:
             return out, lse_nh
         if lse is None:
             lse = torch.empty(nh_shape[::-1], dtype=torch.float32, device=self.device)
-        lse.copy_(lse_nh.t())
+        with torch.inference_mode():  # the caller's buffer may be an inference tensor
+            lse.copy_(lse_nh.t())
         return out, lse
+
+    # ------------------------------------------------------------------ run (the ranged class)
+    def _class_ranges(self, host: torch.Tensor, range_window: int) -> torch.Tensor:
+        """The wrapper's range rows -- inclusive ``[start, end]`` per query token, ``(-1, -1)`` for none, the range part kept
+        while ``pos - key < range_window`` when ``range_window > 0`` -- as the class's ranges: the keys ``[a, b)`` of the request
+        (``0 <= a <= b <= kv_len``), ``(0, 0)`` for a token without one."""
+        assert self._range_meta is not None
+        pos, kv_len = self._range_meta["pos"], self._range_meta["kv_len"]
+        host = host.to(torch.int64)
+        a = host[:, 0].clamp(min=0)
+        b = torch.minimum(host[:, 1] + 1, kv_len)
+        if range_window > 0:
+            a = torch.maximum(a, pos - range_window + 1)
+        none = a >= b
+        return torch.stack((a.masked_fill(none, 0), b.masked_fill(none, 0)), dim=1)
+
+    def run_ranges(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        bidirectional_ranges: torch.Tensor,
+        *,
+        causal_window_left: int,
+        range_window_left: int,
+        out: Optional[torch.Tensor],
+        return_lse: bool,
+        lse: Optional[torch.Tensor],
+        scales: Tuple = (),
+        kv_cache_sf=None,
+        enable_pdl: Optional[bool] = None,
+        lse_base: str = "log2",
+        lse_layout: str = "NH",
+    ):
+        """``BatchPrefillWithCausalBidirectionalRangesWrapper.run``: token ``i`` sees its causal keys (bounded by
+        ``causal_window_left`` as FlashInfer's ``window_left``; negative: unbounded) and the keys of its range row. The unit
+        table of a range tensor and window pair is built at its first call and kept for later calls: the ``RANGE_PLANS_KEPT``
+        most recent pairs, until the next ``plan()`` or a new workspace buffer.
+        ``return_lse``: ``(out, lse)`` with the ranged class's LSE member, as ``run()`` returns it."""
+        if self.kind != "ranges" or self._range_meta is None:
+            raise RuntimeError("plan() must be called before run()")
+        if torch.cuda.is_current_stream_capturing():
+            raise unsupported(
+                CLASS,
+                "capturing run() of the ranges wrapper in a CUDA graph",
+                "an eager run() (it reads the range tensor back to the host to build the work units)",
+            )
+        self._refuse_run_options(
+            has_sinks=None,
+            return_lse=return_lse,
+            lse_base=lse_base,
+            lse_layout=lse_layout,
+            scales=scales,
+            kv_cache_sf=kv_cache_sf,
+        )
+        causal_window = -1 if int(causal_window_left) < 0 else int(causal_window_left)
+        range_window = max(int(range_window_left), 0)
+        if (
+            bidirectional_ranges.dim() != 2
+            or tuple(bidirectional_ranges.shape) != (self._total_q, 2)
+            or bidirectional_ranges.dtype != torch.int32
+        ):
+            raise unsupported(
+                CLASS,
+                f"bidirectional_ranges {tuple(bidirectional_ranges.shape)} {bidirectional_ranges.dtype}",
+                f"an int32 ({self._total_q}, 2) tensor: one [start, end] row per planned query token",
+            )
+        host = bidirectional_ranges.to("cpu", non_blocking=False)
+        key = (causal_window, range_window, host.numpy().tobytes())
+        planned = self._range_plans.get(key)
+        if planned is None:
+            Hq, Hkv, D = self._heads
+            meta = self._range_meta
+            assert self._config is not None
+            planned, _ = self._plan_units(
+                meta["qo"],
+                meta["kv"],
+                meta["last"],
+                Hq,
+                Hkv,
+                D,
+                self._page,
+                causal_window,
+                self._config,
+                ranges=self._class_ranges(host, range_window),
+            )
+            while len(self._range_plans) >= RANGE_PLANS_KEPT:
+                self._range_plans.pop(next(iter(self._range_plans)))
+            self._range_plans[key] = planned
+        return self._launch(
+            planned,
+            q,
+            k,
+            v,
+            out=out,
+            return_lse=return_lse,
+            lse=lse,
+            lse_base=lse_base,
+            lse_layout=lse_layout,
+            sinks=None,
+            window_left=causal_window,
+            kv_indptr=planned.kv_indptr,
+            config=planned.config,
+            enable_pdl=enable_pdl,
+        )
