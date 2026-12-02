@@ -1561,7 +1561,7 @@ class DenseGemmKernel:
         tidx: int,
     ):
         partitioned_sfa = sm120_utils.partition_fragment_SFA(sfa_tensor, thr_mma, tidx)
-        return self._collapse_to_vmk(partitioned_sfa)
+        return DenseGemmKernel._collapse_to_vmk(partitioned_sfa)
 
     def _partition_fragment_SFB(
         self,
@@ -1570,7 +1570,7 @@ class DenseGemmKernel:
         tidx: int,
     ):
         partitioned_sfb = sm120_utils.partition_fragment_SFB(sfb_tensor, thr_mma, tidx)
-        return self._collapse_to_vmk(partitioned_sfb)
+        return DenseGemmKernel._collapse_to_vmk(partitioned_sfb)
 
     def _thrfrg_SFA(self, sfa_tensor, tiled_mma: cute.TiledMma):
         return sm120_utils.thrfrg_SFA(sfa_tensor, tiled_mma)
