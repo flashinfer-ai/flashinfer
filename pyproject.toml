@@ -133,8 +133,10 @@ exclude = [
 # next to its module.
 "flashinfer.experimental.deepgemm_dense_mqa" = ["*.json"]
 "flashinfer" = [
+  "fp8bs_gemm_decodem_sm90_dispatch.json",
   "_build_meta.py",
   "mla_kv_pack_fp8_workloads.json",
+  "gqa_fp8q_sm90_dispatch.json",
   "top_p_renorm_probs_specialized_workloads.json",
   "mm_mxfp8_specialized_sm107_workloads.json",
 ]
@@ -234,7 +236,10 @@ exclude = [
   "flashinfer-cubin/",
   "flashinfer-jit-cache/",
   # CUTLASS DSL kernel bodies are compiler-lowered rather than ordinary Python.
-  "flashinfer/attention/prims_ts/kernels/",
+  "flashinfer/attention/prims_ts/device/",
+  "flashinfer/attention/prims_ts/variants/[a-z_]+/kernel/",
+  # The batch-invariant sparse MLA classes keep a frozen copy of the prims_ts kernel bodies.
+  "flashinfer/batch_invariant/mla/kernel/",
   # Imported CuTe DSL kernels are kept byte-faithful to their source.
   "flashinfer/experimental/attn_scores/kernels/selective_topk/",
   "3rdparty/",
@@ -247,6 +252,7 @@ exclude = [
   "flashinfer/prims_ts/",
   "flashinfer/moe_ep/kernels/cutedsl_megamoe/pre_unification/",
   "flashinfer/moe_ep/kernels/cutedsl_megamoe/sources/",
+  "flashinfer/moe_ep/kernels/cutedsl_internal/",
   # Generated Kimi sources.
   "flashinfer/moe_ep/kernels/kimi_k3/",
   "flashinfer/moe_ep/kernels/flashinfer/sm120_swapab/",
@@ -295,6 +301,7 @@ extend-exclude = [
   "flashinfer/cute_dsl/attention/fmha/rubin_gqa",
   "flashinfer/moe_ep/kernels/cutedsl_megamoe/pre_unification",
   "flashinfer/moe_ep/kernels/cutedsl_megamoe/sources",
+  "flashinfer/moe_ep/kernels/cutedsl_internal",
   "flashinfer/moe_ep/kernels/kimi_k3",
   "flashinfer/experimental/cake_mxfp8_megamoe_ep16/csrc/cake_mxfp8_megamoe_ep16/cute",
   "flashinfer/topk_varlen/kernels/gvr_topk_decode.py",

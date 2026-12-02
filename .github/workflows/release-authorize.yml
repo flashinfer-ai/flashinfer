@@ -1,0 +1,114 @@
+name: Authorize Runner Source
+
+# Called from the trusted runner workflows before any source code is executed.
+on:
+  workflow_call:
+    inputs:
+      kind:
+        description: 'Runner policy: wheel, image, nightly, seed, or qualification'
+        type: string
+        required: true
+      ref:
+        type: string
+        default: ''
+      repository:
+        type: string
+        default: ''
+    outputs:
+      ref:
+        value: ${{ jobs.authorize.outputs.ref }}
+      repository:
+        value: ${{ jobs.authorize.outputs.repository }}
+
+permissions:
+  contents: read
+
+jobs:
+  authorize:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ref: ${{ steps.check.outputs.ref }}
+      repository: ${{ steps.check.outputs.repository }}
+    steps:
+      - name: Check trusted event and source
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_KIND: ${{ inputs.kind }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_REPOSITORY: ${{ inputs.repository }}
+        shell: python
+        run: |
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          trusted_repo = "flashinfer-ai/flashinfer"
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+          event_name = os.environ["GITHUB_EVENT_NAME"]
+          kind = os.environ["INPUT_KIND"]
+          allowed_events = {
+              "wheel": {"schedule", "workflow_dispatch"},
+              "image": {"push", "workflow_dispatch"},
+              "nightly": {"schedule", "workflow_dispatch"},
+              "seed": {"push", "workflow_dispatch"},
+              "qualification": {"workflow_dispatch"},
+          }
+          if kind not in allowed_events or os.environ["GITHUB_REPOSITORY"] != trusted_repo:
+              raise SystemExit(
+                  "Runner jobs require the upstream repository and a known build policy"
+              )
+
+          tag = ""
+          if event_name == "pull_request":
+              if kind not in {"wheel", "image"}:
+                  raise SystemExit("This runner policy does not accept PR events")
+              pr = event.get("pull_request", {})
+              base = pr.get("base", {})
+              stack = pr.get("stack") or {}
+              if not (
+                  event.get("action") == "labeled"
+                  and event.get("label", {}).get("name") in {"run-ci", "run-ci-focused"}
+                  and base.get("repo", {}).get("full_name") == trusted_repo
+                  and (base.get("ref") == "main" or stack.get("base", {}).get("ref") == "main")
+              ):
+                  raise SystemExit(
+                      "PR runner jobs require an approved label event targeting main"
+                  )
+              source_ref = pr["head"]["sha"] if kind == "wheel" else os.environ["GITHUB_SHA"]
+              source_repo = pr["head"]["repo"]["full_name"] if kind == "wheel" else trusted_repo
+          elif (
+              event_name in allowed_events[kind] and os.environ["GITHUB_REF"] == "refs/heads/main"
+          ):
+              if kind == "wheel" and event_name == "workflow_dispatch":
+                  tag = event.get("inputs", {}).get("tag", "")
+              source_ref = tag or os.environ["GITHUB_SHA"]
+              source_repo = trusted_repo
+          else:
+              raise SystemExit(
+                  "Runner jobs require an approved PR label or an allowed main-branch event"
+              )
+
+          if (os.environ["INPUT_REF"] or source_ref) != source_ref or (
+              os.environ["INPUT_REPOSITORY"] or source_repo
+          ) != source_repo:
+              raise SystemExit("Caller source differs from the approved triggering source")
+          if tag:
+              if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(\.?[a-z][a-z0-9]*)?", tag):
+                  raise SystemExit("Invalid release tag")
+              # Resolve once so all build jobs check out the same immutable source.
+              commit = json.loads(
+                  subprocess.check_output(
+                      ["gh", "api", f"repos/{trusted_repo}/commits/{tag}"],
+                      text=True,
+                      timeout=60,
+                  )
+              )
+              source_ref = commit["sha"]
+          if not re.fullmatch(r"[0-9a-f]{40}", source_ref):
+              raise SystemExit("Invalid source commit")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"ref={source_ref}\nrepository={source_repo}\n")
