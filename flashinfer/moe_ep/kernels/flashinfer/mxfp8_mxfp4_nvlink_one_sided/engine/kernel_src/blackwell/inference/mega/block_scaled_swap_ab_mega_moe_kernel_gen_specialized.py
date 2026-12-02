@@ -662,7 +662,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         # In-kernel top-k reduce: every FC2 push adds its partial into the source
         # token's output row, which lives in the source rank's staging allocation,
         # so no combine slots exist and the end-of-round kernel only keeps house.
-        # The tail barrier is what publishes the adds, so it needs the counter
+        # The tail signal is what publishes the adds, so it needs the counter
         # combine; Sentinel slots announce their own arrival, which a sum cannot.
         if self.reduce_topk_in_kernel and self.combine_protocol != "counter":
             raise ValueError("The in-kernel top-k reduce requires the counter combine.")

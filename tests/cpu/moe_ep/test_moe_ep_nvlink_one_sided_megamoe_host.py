@@ -240,7 +240,7 @@ def test_engine_config_validation():
     for fields, message in (
         # Two dispatch protocols; "counter" names the Fence combine only.
         ({"dispatch_protocol": "counter"}, "'sentinel' or 'pull'"),
-        # The pull dispatch needs the Fence combine, whose tail barrier orders
+        # The pull dispatch needs the Fence combine, whose tail signals order
         # the peers' fetches before the next staging.
         ({"dispatch_protocol": "pull"}, "requires combine_protocol='counter'"),
         (IN_KERNEL, "only under combine_protocol='counter'"),

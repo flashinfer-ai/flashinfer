@@ -241,11 +241,11 @@ def dispatch_protocol(max_tokens_per_rank: int, num_topk: int, hidden: int) -> s
     their own source's id plane, so the plan's cost does not follow the EP size
     times the capacity, and the rule does not depend on the EP size.
 
-    In exchange the Sentinel dispatch saves the pull's all-rank tail barrier,
-    its walking CTAs' SMs and its fetch of a token once per local route rather
-    than once per target rank. It stays ahead while its first FC1 tile starts
-    no more than that saving after the pull's, which the routed-bytes bound
-    marks.
+    In exchange the Sentinel dispatch saves the pull's wait for every rank's
+    tail signal, its walking CTAs' SMs and its fetch of a token once per local
+    route rather than once per target rank. It stays ahead while its first FC1
+    tile starts no more than that saving after the pull's, which the
+    routed-bytes bound marks.
     """
     row_bytes = hidden + hidden // 32
     if max_tokens_per_rank * num_topk * row_bytes <= SENTINEL_MAX_ROUTED_BYTES:
@@ -343,9 +343,10 @@ def nvlink_one_sided_tiling(
 
     The combine follows the dispatch. The Sentinel dispatch runs with the
     Sentinel combine, which only resets the combine slots the reduce consumed.
-    The pull dispatch runs with the counter (Fence) combine, whose all-rank tail
-    barrier is what orders every peer's fetches of a rank's staged activations
-    before that rank stages again.
+    The pull dispatch runs with the counter (Fence) combine, whose tail
+    signals, which every rank's end-of-round kernel waits for, are what order
+    every peer's fetches of a rank's staged activations before that rank
+    stages again.
     """
     if sync_protocol not in SYNC_PROTOCOLS:
         raise ValueError(

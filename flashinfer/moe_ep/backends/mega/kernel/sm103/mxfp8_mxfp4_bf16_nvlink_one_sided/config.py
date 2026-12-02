@@ -36,8 +36,10 @@ class Sm103_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig:
       the same way, and the top-k reduce resets the slots it consumed.
     * ``"fence"``: the pull dispatch and the Fence combine. Each target rank
       fetches its rows from the source ranks' staged activations once the
-      plan exists, and the combine's bulk pushes are published by one all-rank
-      barrier at the tail of the fused kernel.
+      plan exists, and the combine's pushes are published by tail signals:
+      the last CTA of a rank's fused kernel to drain its pushes signals every
+      rank, and the top-k reduce reads its slots once every rank's signal has
+      arrived.
     * ``"auto"`` (default): the Sentinel protocols while the rows a rank
       receives (tokens per rank x ``top_k`` rows of ``token_hidden_size`` E4M3
       bytes and their scales), which land and are verified before their
@@ -46,17 +48,26 @@ class Sm103_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig:
       Sentinel planners poll the sources' count rows and one id plane.
 
     The all-to-all resolves ``"auto"`` per step, from that step's busiest
-    rank. Here the protocol is chosen once, when the layer is built, from
-    ``max_tokens_per_rank``, ``top_k`` and the hidden size,
-    because the plan, the landing layout and the compiled kernels depend on
-    it: every batch of the layer runs it, whatever its token count.
-    The schedule (group size, lazy claims) follows the protocol chosen.
-    It must be the same on every EP rank, as the whole engine configuration
-    must.
+    rank, and so does the layer, per call. The plan, the landing layout and
+    the compiled kernels depend on the protocol, so the workspace, which
+    ``max_tokens_per_rank`` sizes, holds tactics, engines of the same problem
+    at rising capacities: one per power of two below that capacity, one at
+    the capacity and, under ``"auto"``, one at the largest token count the
+    12 MiB bound admits. Each runs the protocols ``sync_protocol`` gives its
+    own capacity, with that capacity's schedule (group size, lazy claims), and
+    the tactics of one protocol share that protocol's region of the
+    workspace. A call runs the first tactic whose capacity reaches its largest
+    token count over the EP ranks, ``MoEEpTensors.runtime_max_tokens_per_rank``
+    (or ``compile_tokens_per_rank`` of ``MoEEpMegaLayer.stage_inputs``), so
+    under ``"auto"`` every call runs the protocols the bound gives that count;
+    a call without the count runs the capacity's own tactic and exchanges rows
+    for the whole capacity. The count must be the same on every EP rank, call
+    after call, as the whole engine configuration must.
     The Sentinel dispatch stages a rank's whole top-k plane in one CTA's shared
     memory, which holds about 29,000 routes (``max_tokens_per_rank * top_k``:
-    4838 tokens per rank at top-6, 1814 at top-16); a forced ``"sentinel"``
-    past that fails at layer construction, where the engine is built.
+    4834 tokens per rank at top-6 over 48 local experts, 1812 at top-16 over
+    56); a forced ``"sentinel"`` past that fails at layer construction, where
+    the engines are built.
 
     Landing rows move in runs of 32 x 16 bytes, so ``token_hidden_size`` must
     be a multiple of 512, and their reset checks one route per lane of a warp,
@@ -82,10 +93,10 @@ class Sm103_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig:
     tanh bounds both factors), so it rejects both fields.
 
     ``knobs`` overrides the engine geometry and schedule that
-    ``nvlink_one_sided_tiling`` derives from the capacity, EP size, routing
-    shape and ``sync_protocol``. Keys are the frontend's ``TUNING_FIELDS``;
-    the protocols are not among them (``sync_protocol`` selects them). The
-    backend has no autotuner.
+    ``nvlink_one_sided_tiling`` derives for each tactic from its capacity, the
+    EP size, the routing shape and ``sync_protocol``. Keys are the frontend's
+    ``TUNING_FIELDS``; the protocols are not among them (``sync_protocol``
+    selects them). The backend has no autotuner.
 
     ``die_local_weights`` homes the first and second half of every weight
     matrix's M tiles in the HBM of one die each (B300's two locality domains)
@@ -100,15 +111,16 @@ class Sm103_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig:
     the Fence combine every target rank's FC2 epilogue adds each route's BF16
     partial straight into the source token's output row on the source rank
     (system-scope BF16 reductions over NVLink), the fused kernel zeroes the
-    output at the start of every call, and the tail barrier publishes the sums,
-    so the combine slots and the separate top-k reduce go. The adds round to BF16
-    one at a time in arrival order instead of one FP32 sum per token, so the
-    output changes and is not reproducible from run to run; it is opt-in. It
-    takes effect where the layer runs the Fence protocols: under
-    ``sync_protocol="fence"``, and under ``"auto"`` at the capacities that
-    resolve to them. The Sentinel combine's slots announce their own arrival,
-    which a sum cannot, so under the Sentinel protocols the separate reduce stays
-    and the field has no effect.
+    output at the start of every call, and the tail signals publish the sums,
+    so the combine slots go and the separate top-k reduce only waits for every
+    rank's signal. The adds round to BF16 one at a time in arrival order
+    instead of one FP32 sum per token, so the output changes and is not
+    reproducible from run to run; it is opt-in. It takes effect where the
+    layer runs the Fence protocols: under ``sync_protocol="fence"``, and under
+    ``"auto"`` on the calls whose token count resolves to them. The Sentinel
+    combine's slots announce their own arrival, which a sum cannot, so under
+    the Sentinel protocols the separate reduce stays and the field has no
+    effect.
 
     ``fc1_token_pool_capacity`` bounds the token pool of the pull dispatch (from
     256 expected routes per local expert), which holds one row of

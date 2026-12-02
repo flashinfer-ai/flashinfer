@@ -1265,7 +1265,7 @@ class SwapABGatedActEpilogue(KernelComponent):
             self.reduce_topk_in_kernel and not self.token_back_push_data
         )
         # "sentinel": BF16 partials go out as data-as-flag stores into sentinel-armed
-        # slots; "counter": bulk copies whose completion a tail barrier publishes.
+        # slots; "counter": bulk copies whose completion the tail signal publishes.
         self.combine_protocol = impl_desc.get("combine_protocol", "sentinel")
         if self.combine_protocol not in ("sentinel", "counter"):
             raise ValueError(
@@ -1275,7 +1275,7 @@ class SwapABGatedActEpilogue(KernelComponent):
         # (the Sentinel combine's row layout) instead of one bulk copy per row. The
         # stores leave from the warp itself, off the TMA unit the mainloop loads
         # through, and every epilogue thread fences them at system scope before the
-        # tail barrier publishes them.
+        # tail signal publishes them.
         self.combine_warp_stores = impl_desc.get("combine_warp_stores", False)
         if self.combine_warp_stores and self.combine_protocol != "counter":
             raise ValueError("combine_warp_stores requires the counter combine.")
@@ -1825,7 +1825,7 @@ class SwapABGatedActEpilogue(KernelComponent):
         # Tail flush
         flag_tracker.fire()
         if cutlass.const_expr(self.combine_warp_stores and self.fc2_use_ublk):
-            # The tail barrier publishes this thread's combine stores to their peers.
+            # The tail signal publishes this thread's combine stores to their peers.
             sentinel_ptx.fence_acq_rel_sys()
 
 
@@ -3693,7 +3693,7 @@ def _push_bf16_rows(
     0x7FFF first, so no pushed word equals the sentinel, and each 32-bit element of
     a volatile vector store is single-copy atomic, which is the granularity the
     reducer tests. Without it (the counter combine) the words are stored as they
-    are, and the tail barrier publishes them. With ``reduce`` (the in-kernel top-k
+    are, and the tail signal publishes them. With ``reduce`` (the in-kernel top-k
     reduce under the counter combine) the destination is the source token's output
     row and each vector adds into it with a system-scope BF16 reduction instead.
     """

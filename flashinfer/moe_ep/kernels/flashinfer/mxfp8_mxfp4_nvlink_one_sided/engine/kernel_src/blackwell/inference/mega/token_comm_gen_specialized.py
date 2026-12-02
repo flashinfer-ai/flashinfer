@@ -254,8 +254,9 @@ the data rows, which read through the async proxy. The data rows land through th
 proxy as well, so the warp fences again between their completion and its
 release of the count; the scale-factor stores precede that release in program
 order and through the warp barrier. A source rank restages only after its
-counter combine's tail barrier, which every rank enters only once its own
-communication grid, and with it every fetch it issued, has completed.
+end-of-round kernel has received every rank's counter-combine tail signal,
+which a rank sends only once its own communication grid, and with it every
+fetch it issued, has completed.
 
 With ``pull_warps`` the main kernel fetches instead (``run_pull_warp``) and this
 grid ends with the plan: the exchange CTAs and the pusher CTAs copy the lists
@@ -281,8 +282,8 @@ again behind its acquire and Gather-B behind its rendezvous with TMA-B. A
 warp's claimed rows land with no wait in between, and the warp waits only for
 the plan, for the lists and for rows others claimed, so every claim is finished
 by the warp that took it, also while main-kernel clusters still wait for this
-grid's SMs. The main kernel's CTAs enter the tail barrier only after their pull
-warps' last claims, so the restaging argument holds unchanged.
+grid's SMs. The main kernel's CTAs count themselves into the tail signal only
+after their pull warps' last claims, so the restaging argument holds unchanged.
 """
 
 import dataclasses

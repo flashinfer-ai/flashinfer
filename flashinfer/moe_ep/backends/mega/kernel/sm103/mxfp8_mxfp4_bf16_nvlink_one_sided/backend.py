@@ -194,7 +194,7 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
                 situ_beta=k.situ_beta,
                 situ_linear_beta=k.situ_linear_beta,
                 die_local_weights=k.die_local_weights,
-                # The Fence combine's tail barrier publishes the in-kernel adds;
+                # The Fence combine's tail signals publish the in-kernel adds;
                 # the Sentinel combine keeps its slots and the separate reduce.
                 reduce_topk_in_kernel=(
                     k.reduce_topk_in_kernel and fields["combine_protocol"] == "counter"

@@ -270,8 +270,8 @@ class BlockScaledMoeConfig:
     # (evict-first only for an expert's last, partial token tile).
     weight_evict: Literal["normal", "first", "adaptive"] = "adaptive"
     # Combine completion: "sentinel" (data-as-flag slots the reduce resets) or
-    # "counter" (the Fence combine: bulk pushes published by one all-rank barrier
-    # at the tail).
+    # "counter" (the Fence combine: each rank's tail signal publishes its pushes
+    # to every rank).
     combine_protocol: Literal["sentinel", "counter"] = "sentinel"
     # Dispatch: "sentinel" (the source ranks push into landing rows that hold
     # the 0xFF init sentinel, which the target verifies byte by byte) or "pull"
@@ -406,8 +406,8 @@ class BlockScaledMoeConfig:
     # token's output row (BF16, in arrival order) instead of landing in a combine
     # slot that a separate reduce sums. The output then lives on the symmetric
     # heap and is zeroed at every launch (by GenPhase's main kernel itself).
-    # GenPhase supports it under the counter combine, whose tail barrier
-    # publishes the adds; there it drops the combine slots and the reduce, and
+    # GenPhase supports it under the counter combine, whose tail signals
+    # publish the adds; there it drops the combine slots and the reduce, and
     # changes the output's rounding (one BF16 rounding per add instead of one
     # FP32 sum per token), so it is never a default.
     reduce_topk_in_kernel: bool = False
@@ -573,7 +573,7 @@ class BlockScaledMoeConfig:
                 "discard_combine_slots requires combine_protocol='counter'."
             )
         if self.kernel_variant == "genphase" and self.reduce_topk_in_kernel:
-            # The counter combine's tail barrier publishes the adds.
+            # The counter combine's tail signals publish the adds.
             if self.combine_protocol != "counter":
                 raise ValueError(
                     "GenPhase reduces top-k in the kernel only under combine_protocol='counter'."
@@ -643,8 +643,9 @@ class BlockScaledMoeConfig:
                 f"combine_protocol='counter', got {self.combine_warp_stores!r}."
             )
         # Peers read a rank's staged activations until their communication grids
-        # complete, and only the counter combine's all-rank tail barrier orders
-        # that before the rank's next staging.
+        # complete, and only the counter combine's tail signals, which the rank's
+        # end-of-round kernel waits for from every peer, order that before the
+        # rank's next staging.
         if self.dispatch_protocol == "pull" and self.combine_protocol != "counter":
             raise ValueError(
                 "dispatch_protocol='pull' requires combine_protocol='counter'."
