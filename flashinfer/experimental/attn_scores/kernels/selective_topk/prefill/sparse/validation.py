@@ -1,5 +1,13 @@
 # Copyright (c) 2026 by FlashInfer team.
-# Licensed under the Apache License, Version 2.0.
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+# http://www.apache.org/licenses/LICENSE-2.0
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Warp-local candidate validation before sparse KV gathers."""
 
 import cutlass
@@ -36,7 +44,7 @@ def validate_candidate_row(blocks, row, end, keys):
     tail = cutlass.Int32(-1)
     if count == 2048:
         for base in cutlass.range(0, 2048, 128, unroll=4):
-            a, b, c, d = load_four(blocks.iterator, row * 2048 + base + lane * 4)
+            a, b, c, d = load_four(blocks.iterator, cutlass.Int64(row) * 2048 + base + lane * 4)
             previous = cute.arch.shuffle_sync_up(d, 1, mask=-1, mask_and_clamp=0)
             previous = tail if lane == 0 else previous
             tail = cute.arch.shuffle_sync(d, 31)
@@ -45,7 +53,7 @@ def validate_candidate_row(blocks, row, end, keys):
     elif end > 0:
         for base in cutlass.range(0, 2048, 128, unroll=4):
             col = base + lane * 4
-            a, b, c, d = load_four(blocks.iterator, row * 2048 + col)
+            a, b, c, d = load_four(blocks.iterator, cutlass.Int64(row) * 2048 + col)
             previous = cute.arch.shuffle_sync_up(d, 1, mask=-1, mask_and_clamp=0)
             previous = tail if lane == 0 else previous
             tail = cute.arch.shuffle_sync(d, 31)

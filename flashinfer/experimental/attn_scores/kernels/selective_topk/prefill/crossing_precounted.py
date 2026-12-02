@@ -102,13 +102,15 @@ class Crossing:
         narrow_cache=False,
         det_capacity=0,
         sort=True,
+        compact_h4=False,
     ):
         self.copy_full_cache = bool(copy_full_cache)
         self.row_readiness = bool(row_readiness)
         if self.row_readiness:
-            assert (
+            if not (
                 precounted and k == 512 and dtype == cutlass.BFloat16 and qblock <= 32
-            )
+            ):
+                raise ValueError("row readiness requires precounted BF16 K=512 and qblock <= 32")
         self.wide_indices = bool(wide_indices)
         self.sort = sort
         self.det_words = (det_capacity + 8191) // 8192
@@ -125,7 +127,11 @@ class Crossing:
             256
             if (qblock > 4 or compact)
             and (k == 512 or pro_short or glm_short)
-            and not wide_cache
+            and (
+                not wide_cache
+                or (compact_h4 and qblock == 32 and k == 512
+                    and dtype == cutlass.Float32 and not det_capacity)
+            )
             else 512
         )
         # One warp per candidate bank; keep 512 bins and the same per-bank cache.
@@ -177,7 +183,8 @@ class Crossing:
         )
 
         if narrow_cache:
-            assert wide_cache and k == 512 and dtype == cutlass.BFloat16
+            if not (wide_cache and k == 512 and dtype == cutlass.BFloat16):
+                raise ValueError("narrow cache requires the wide BF16 K=512 selector")
             self.threads = 256
             self.bank_threads = 64
             self.cache_items = 8
@@ -187,10 +194,12 @@ class Crossing:
             self.half_threads = False
 
         if self.copy_full_cache:
-            assert (
+            if not (
                 k == 512 and packed and self.half_threads and dtype == cutlass.BFloat16
-            )
-            assert (candidate_cols - 8) // 4 >= self.bank_cache
+            ):
+                raise ValueError("full cache copy requires the packed half-thread BF16 K=512 selector")
+            if not ((candidate_cols - 8) // 4 >= self.bank_cache):
+                raise ValueError("candidate storage is too small for a full bank cache")
 
         self.inline_rescue = False
         self.use_id_flags = False
@@ -264,8 +273,7 @@ class Crossing:
     def cached_bounds(
         self, cached, candidates, row, bank, local, bank_count, span, hist
     ):
-        # Exhaustive rows: candidate min/max over the entries this thread copied into the shared cache plus the
-        # uncached tail from global (same set as a strided global pass, so the bounds are identical).
+        # Compute row extrema over the shared-memory prefix and the uncached tail.
         lane = cute.arch.lane_idx()
         warp = cute.arch.thread_idx()[0] // 32
         minimum = cutlass.Uint32(0xFFFFFFFF)
@@ -1483,7 +1491,7 @@ class Crossing:
                 exchange_count(counts.iterator + row, self.read_count(counts, row))
 
 
-@functools.cache
+@functools.lru_cache(maxsize=128)
 def compile_selector(
     k,
     dtype,
@@ -1506,6 +1514,7 @@ def compile_selector(
     narrow_cache=False,
     det_capacity=0,
     sort=True,
+    compact_h4=False,
 ):
     tensors = []
     for i, (d, ndim) in enumerate(signature):
@@ -1543,6 +1552,7 @@ def compile_selector(
             row_readiness=row_readiness,
             copy_full_cache=copy_full_cache,
             narrow_cache=narrow_cache,
+            compact_h4=compact_h4,
             det_capacity=det_capacity,
             sort=sort,
         ),

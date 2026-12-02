@@ -1,16 +1,20 @@
 # Copyright (c) 2026 by FlashInfer team.
-# Licensed under the Apache License, Version 2.0.
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+# http://www.apache.org/licenses/LICENSE-2.0
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Prepare candidate-domain stages for ThrowawayTopK."""
 
 import torch
-import cutlass
 from cutlass import testing
-import cutlass.cute as cute
-from cutlass.cute.runtime import from_dlpack
 import cuda.bindings.driver as cuda
 from ...mqa_logits_util import KernelLaunch
-from .scoring import SparseScore
-from .compile import compile_call
+from .compile import compile_call, compile_score
 from .selection import compile_selector
 from .packed_recovery import GvrPackedClampWindowKernel
 
@@ -75,14 +79,13 @@ def prepare_stages(self, x, math_mode, logits_dtype):
         self.thresholds,
         self.queue,
     )
-    recovery = (
-        QueuedSelector(self.pdl)
-        if self.deterministic
-        else GvrPackedClampWindowKernel(pdl=self.pdl)
-    )
     sms = torch.cuda.get_device_properties(device).multi_processor_count
-    recovery.sms = sms
-    self.recovery = compile_call(recovery, self.recovery_args)
+    self.recovery = compile_call(
+        QueuedSelector if self.deterministic else GvrPackedClampWindowKernel,
+        self.recovery_args,
+        pdl=self.pdl,
+        sms=sms,
+    )
     self.score_args = (
         x["q"],
         x["q_scale"].view(torch.int32).reshape(-1, 32),
@@ -99,22 +102,11 @@ def prepare_stages(self, x, math_mode, logits_dtype):
         x["ends"],
         x["error"],
     )
-    fake = tuple(from_dlpack(t, assumed_align=16) for t in self.score_args)
     pointers = x["packed_kv_addresses"]
-    fake_pointers = from_dlpack(pointers) if pointers is not None else None
     request_kv = x["request_kv"]
-    fake_request_kv = (
-        None if request_kv is None else tuple(from_dlpack(t) for t in request_kv)
-    )
-    stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
     self.compiled = {
-        stage: cute.compile(
-            SparseScore(sms * (3 if stage == 1 else 1), pdl=self.pdl, stage=stage),
-            *fake,
-            stream,
-            kv_base_pointers=fake_pointers,
-            request_kv=fake_request_kv,
-            options="--enable-tvm-ffi",
+        stage: compile_score(
+            self.score_args, sms, stage, self.pdl, pointers, request_kv
         )
         for stage in (1, 2, 4)
     }
@@ -149,26 +141,12 @@ def prepare_live_bounds(self, row_ends, active, starts, ends, score_ends):
         return
     x = self._candidate_inputs
     bounds = (row_ends, active, starts, ends, score_ends, x["ends"])
-    fake = tuple(from_dlpack(t, assumed_align=16) for t in self.score_args)
     pointers = x["packed_kv_addresses"]
-    fake_pointers = from_dlpack(pointers) if pointers is not None else None
     request_kv = x["request_kv"]
-    fake_request_kv = (
-        None if request_kv is None else tuple(from_dlpack(t) for t in request_kv)
-    )
-    fake_bounds = tuple(from_dlpack(t, assumed_align=4) for t in bounds)
     device = x["q"].device
     sms = torch.cuda.get_device_properties(device).multi_processor_count
-    stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
-    fn = cute.compile(
-        SparseScore(3 * sms, pdl=self.pdl, stage=1),
-        *fake,
-        stream,
-        fake_bounds,
-        cutlass.Int32(1),
-        kv_base_pointers=fake_pointers,
-        request_kv=fake_request_kv,
-        options="--enable-tvm-ffi",
+    fn = compile_score(
+        self.score_args, sms, 1, self.pdl, pointers, request_kv, bounds=bounds
     )
 
     def launch(enabled):

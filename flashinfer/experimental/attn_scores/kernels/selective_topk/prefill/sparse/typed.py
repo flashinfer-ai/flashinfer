@@ -1,5 +1,13 @@
 # Copyright (c) 2026 by FlashInfer team.
-# Licensed under the Apache License, Version 2.0.
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+# http://www.apache.org/licenses/LICENSE-2.0
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Typed candidate scoring and selection using CuTe DSL."""
 
 import torch
@@ -7,12 +15,10 @@ import cutlass
 import cutlass.cute as cute
 import cuda.bindings.driver as cuda
 from cutlass import testing
-from cutlass.cute.runtime import from_dlpack
 from ..dtype_selection import SparseSelector
 from ...api import DTYPES
 from ...mqa_logits_util import KernelLaunch
-from .compile import compile_call
-from .scoring import SparseScore
+from .compile import compile_call, compile_score
 
 
 class SampleThreshold:
@@ -84,14 +90,19 @@ def prepare_typed_stages(self, x, math_mode, logits_dtype):
     )
     self.recovery_args = (self.scores, *self.select_args[1:])
     self.selector = compile_call(
-        SparseSelector(DTYPES[logits_dtype], deterministic=self.deterministic, sort=self.sort),
+        SparseSelector,
         self.select_args,
+        DTYPES[logits_dtype],
+        deterministic=self.deterministic,
+        sort=self.sort,
     )
     self.recovery = compile_call(
-        SparseSelector(
-            DTYPES[logits_dtype], recovery=True, deterministic=self.deterministic, sort=self.sort
-        ),
+        SparseSelector,
         self.recovery_args,
+        DTYPES[logits_dtype],
+        recovery=True,
+        deterministic=self.deterministic,
+        sort=self.sort,
     )
     threshold_args = (
         self.samples,
@@ -99,30 +110,20 @@ def prepare_typed_stages(self, x, math_mode, logits_dtype):
         self.thresholds,
         self.counts,
     )
-    threshold = compile_call(SampleThreshold(), threshold_args)
+    threshold = compile_call(SampleThreshold, threshold_args)
     sms = torch.cuda.get_device_properties(device).multi_processor_count
-    stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
-    tensors = tuple(from_dlpack(t, assumed_align=16) for t in self.args)
     pointers = x["packed_kv_addresses"]
-    fake_pointers = from_dlpack(pointers) if pointers is not None else None
     request_kv = x["request_kv"]
-    fake_request_kv = (
-        None if request_kv is None else tuple(from_dlpack(t) for t in request_kv)
-    )
     self.compiled = {
-        stage: cute.compile(
-            SparseScore(
-                sms * (3 if stage == 1 else 1),
-                pdl=self.pdl,
-                stage=stage,
-                math_mode=math_mode,
-                weight_bytes=x["weights"].element_size(),
-            ),
-            *tensors,
-            stream,
-            kv_base_pointers=fake_pointers,
-            request_kv=fake_request_kv,
-            options="--enable-tvm-ffi",
+        stage: compile_score(
+            self.args,
+            sms,
+            stage,
+            self.pdl,
+            pointers,
+            request_kv,
+            math_mode=math_mode,
+            weight_bytes=x["weights"].element_size(),
         )
         for stage in (1, 2, 4)
     }

@@ -230,10 +230,8 @@ def _render_results(results):
         f"Latency in ms: {median_scope}.",
         f"Same-route settling warmup immediately before each timed block: {settling_seconds:g} seconds; five-second pauses remain after each block.",
         "",
-        "Per-step setup runs once per forward pass and is shared across indexer layers: full builds row/group metadata and request IDs, gathers the page table and computes the scorer schedule; selective calls plan() for "
-        + "prefix copy"
-        + ", validation, metadata, schedules and sampling-metadata refresh.",
-        "Layer is one indexer TopK operation: FP8 full calls fp8_paged_mqa_logits + top_k_varlen(gvr_2); block-scaled full uses a PyTorch FP32 dense fallback; selective calls run().",
+        "Per-step setup runs once per forward pass and is shared across indexer layers: paged FP8 builds row/group metadata and request IDs, gathers the page table and computes the scorer schedule; the MXFP4/MXFP8 dense fallback has no setup work; selective calls plan() with pre-staged prefixes to validate and publish step metadata.",
+        "Layer is one indexer TopK operation: FP8 full calls fp8_paged_mqa_logits + top_k_varlen(gvr_2); block-scaled full uses a PyTorch FP32 dense fallback; selective calls run_scaled().",
         "For L indexer layers, model cost per forward pass is per-step setup + L * layer; a standalone single call costs per-step setup + layer.",
     ]
     rows.sort(
@@ -1243,22 +1241,15 @@ def run_row(kv_len: int, args) -> dict:
     full.step()
     full.layer()
     selective.plan(staged["qo_indptr"], staged["kv_indptr"])
-    run_options = dict(q_scale=staged["q_scale"]) if fp4 or mxfp8 else {}
-    selective.run(
-        staged["q"], staged["weights"], dense_keys, k_scale=dense_scales, **run_options
-    )
+    q_input = (staged["q"], staged["q_scale"]) if fp4 or mxfp8 else staged["q"]
+    kv_input = (dense_keys, dense_scales)
+    selective.run_scaled(q_input, kv_input, staged["weights"])
     torch.cuda.synchronize()
     full_graph, selective_graph = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
     with torch.cuda.graph(full_graph):
         full.layer()
     with torch.cuda.graph(selective_graph):
-        selective_output = selective.run(
-            staged["q"],
-            staged["weights"],
-            dense_keys,
-            k_scale=dense_scales,
-            **run_options,
-        )
+        selective_output = selective.run_scaled(q_input, kv_input, staged["weights"])
     full_step_graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(full_step_graph):
         full.step()
@@ -1450,11 +1441,15 @@ def run_row(kv_len: int, args) -> dict:
             "selective_inputs": "Q/weights/indptr staging outside timing; "
             "continuous K/scales bound directly"
             if args.batch_size == 1
-            else "packed input staging outside timing; request-local copies inside layer timing",
+            else "packed Q/weights/prefix staging outside timing; continuous K/scales bound directly for token selection",
             "layer_work": "full logits+GVR2; selective run including resets, "
             "publication, selection, repair and output",
-            "step_work": "per-step setup: full row/group metadata and request IDs, "
-            "table gather and scorer schedule; selective plan with prefix copies, "
+            "step_work": (
+                "dense fallback setup is a no-op"
+                if fp4 or mxfp8
+                else "paged FP8 builds row/group metadata and request IDs, gathers the page table and computes the scorer schedule"
+            )
+            + "; selective plan with staged prefixes, "
             "validation, metadata, schedules and sampling-metadata refresh",
             "step_order": "prepared once outside timing; no per-step setup measurements"
             if layer_only

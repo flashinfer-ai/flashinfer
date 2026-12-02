@@ -67,10 +67,7 @@ def _nan_to_negative_infinity(
 def _sign_quad(
     lower_pair: cutlass.Uint32, upper_pair: cutlass.Uint32, *, loc=None, ip=None
 ) -> cutlass.Uint32:
-    """Returns the sign bits of the four BF16 values in two packed pairs.
-
-    Value ``i`` is in bit 7 of byte ``i``; the other bits are 0.
-    """
+    """Place each BF16 sign bit in bit 7 of its corresponding output byte."""
     return cutlass.Uint32(
         llvm.inline_asm(
             dsl_types.i32(),
@@ -92,11 +89,7 @@ def _sign_quad(
 def _ordered_key_pair(
     packed_pair: cutlass.Uint32, *, loc=None, ip=None
 ) -> cutlass.Uint32:
-    """Returns the ordered 16-bit keys of both halves of a packed 16-bit float pair.
-
-    Negative halves flip all bits and the others flip the sign bit, so keys compare as unsigned in
-    value order. The all-ones padding word maps to key 0, below every non-NaN value.
-    """
+    """Encode both halves for unsigned comparison in value order. The padding word maps to zero."""
     return cutlass.Uint32(
         llvm.inline_asm(
             dsl_types.i32(),
@@ -123,10 +116,7 @@ def _half_code(
     loc=None,
     ip=None,
 ) -> cutlass.Int32:
-    """Returns the ``upper`` or lower 16-bit half of ``packed_pair``.
-
-    The half is zero-extended, or sign-extended with ``signed``.
-    """
+    """Extract the selected half and sign-extend it when requested."""
     if signed:
         selector = "0xbb32" if upper else "0x9910"
     else:
@@ -150,12 +140,8 @@ def _half_code(
 def _code_radix_cursor(
     key, crossing_high, threshold, high_address, low_address, tie_address
 ):
-    """Returns ``key``'s output slot in the two-pass 8-bit code radix.
-
-    The result is 0x40000000 when ``key`` is below ``threshold``. The slot is an atomic increment of
-    the cursor of the key's high byte, of its low byte when the high byte is ``crossing_high``, or
-    of the tie counter at ``tie_address`` when it equals ``threshold``.
-    """
+    """Reserve a slot from the high-byte, crossing low-byte, or tie cursor.
+    Keys below the threshold return 0x40000000."""
     high_byte = key >> cutlass.Uint32(8)
     cursor_address = high_address + cutlass.Int32(high_byte << cutlass.Uint32(2))
     if high_byte == crossing_high:
@@ -179,13 +165,7 @@ def _packed_clamp_bins(
     loc=None,
     ip=None,
 ) -> cutlass.Uint32:
-    """Returns the window bins of both halves of a packed BF16 pair, still packed.
-
-    Each code is clamped to this lane's edges ``[lower, upper]`` and offset by ``pivot``, all
-    replicated per half (see ``_window_controls``). The negative window first inverts the codes
-    (``flip`` is all ones); the ``positive`` window clamps as signed 16-bit, so negative values land
-    on the lower edge.
-    """
+    """Map both BF16 codes into packed window bins using the lane edges and pivot."""
     operands = (packed_pair, flip, lower, upper, pivot)
     instructions = (
         "xor.b32 code_pair, $1, $2;\n\t"
@@ -226,10 +206,7 @@ def _packed_clamp_cursor(
     loc=None,
     ip=None,
 ) -> cutlass.Int32:
-    """Returns window bin ``bin_index``'s next output slot, or 0x40000000 below ``crossing_bin``.
-
-    The slot is an atomic increment of the bin's cursor in the histogram at ``histogram_address``.
-    """
+    """Reserve a slot in the window bin or return 0x40000000 below the crossing bin."""
     return cutlass.Int32(
         llvm.inline_asm(
             dsl_types.i32(),
@@ -277,11 +254,7 @@ class GvrPackedClampWindowKernel:
 
     @cute.jit
     def _window_controls(self, window_base, thread_index, positive: cutlass.Constexpr):
-        """Return packed flip, lower, upper and pivot controls for code-space bins.
-
-        Clamp the base to keep the window in range. Lane-staggered edges
-        distribute out-of-window codes across 32 bins on each side.
-        """
+        """Pack the per-lane bin edges and pivot, with 32 overflow bins on either side."""
         code_base = window_base
         flip = cutlass.Uint32(0x80008000)
         maximum_base = cutlass.Int32(32768 - self.nbh)
@@ -314,11 +287,7 @@ class GvrPackedClampWindowKernel:
         positive: cutlass.Constexpr,
         full: cutlass.Constexpr = False,
     ):
-        """Replaces valid ``packed_fragments`` pairs by their window bins and counts every value.
-
-        Values count into their part's sub-histogram (``_histogram_offset``), the tail value into
-        the last part's. Returns the tail value's bin, or 0 for threads without one.
-        """
+        """Replace valid pairs with bin IDs and count them per part. The last part owns the tail."""
         flip, lower, upper, pivot = self._window_controls(
             window_base, thread_index, positive
         )
@@ -377,10 +346,7 @@ class GvrPackedClampWindowKernel:
         positive: cutlass.Constexpr,
         full: cutlass.Constexpr = False,
     ):
-        """Emit this CTA's value-slot group through the window cursors.
-
-        The last part owns the tail; only slots below top_k are written.
-        """
+        """Emit this CTA's slots below top_k, including the tail in the last part."""
         for group_index in cutlass.range_constexpr(self.parts):
             if part_index == cutlass.Int32(group_index):
                 for scalar_fragment in cutlass.range_constexpr(
@@ -429,12 +395,7 @@ class GvrPackedClampWindowKernel:
         body_vectors,
         full: cutlass.Constexpr,
     ):
-        """Select a row through a sampled window, with exact radix fallback.
-
-        Normalize NaNs and collect sample extrema. Emit directly for a
-        single-code crossing bin; otherwise part 0 runs two-pass radix.
-        full omits vector bounds checks.
-        """
+        """Select from the sampled window. Part 0 refines a multi-code crossing bin with two-pass radix."""
         tail_begin = body_vectors << cutlass.Int32(2)
         tail_count = row_length - tail_begin
         tail_index = tail_begin + thread_index
@@ -759,11 +720,7 @@ class GvrPackedClampWindowKernel:
         blocks: cute.Tensor,
         logical: cute.Tensor,
     ):
-        """Load and select one recovery row.
-
-        Short rows emit directly; longer rows use _row_body.
-        envelope bounds the row length.
-        """
+        """Select one recovery row within envelope, emitting short rows directly."""
         pdl_prologue(self.pdl)
         thread_index, _, _ = cute.arch.thread_idx()
         block_index, _, _ = cute.arch.block_idx()

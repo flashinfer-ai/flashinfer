@@ -15,7 +15,7 @@ import cutlass.cute as cute
 from ..api import DTYPES
 
 
-@functools.cache
+@functools.lru_cache(maxsize=128)
 def compile_sampler(
     qkv,
     k,
@@ -48,6 +48,7 @@ def compile_sampler(
     pair_native_queries=False,
     inline_extrema=False,
     async_gather=False,
+    prepare_filter_weights=False,
 ):
     block_fp8 = qkv == "mxfp8"
     if block_fp8:
@@ -105,7 +106,10 @@ def compile_sampler(
         sample_sigma=sigma,
     )
     if qkv == "fp8":
-        attrs.update(glm_short_quantile=glm_short_quantile)
+        attrs.update(
+            glm_short_quantile=glm_short_quantile,
+            prepare_filter_weights=prepare_filter_weights,
+        )
     if qkv == "fp8":
         attrs.update(
             umma_n=256,
@@ -250,7 +254,7 @@ def compile_sampler(
         GEMM = ShortDomainFP8 if qkv == "fp8" else ShortDomainFP4
         attrs = dict(
             heads=heads,
-            safe=safe,
+            safe=safe or prepare_filter_weights,
             fp4=qkv == "mxfp4",
             prepare_sf=(dsv4 or glm_prepare_sf) and qkv == "mxfp4",
             scales_after_weights=glm_prepare_sf and heads in (4, 32),

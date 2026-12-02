@@ -719,7 +719,7 @@ class Crossing:
                 )
 
 
-@functools.cache
+@functools.lru_cache(maxsize=128)
 def compile_selector(
     k,
     dtype,

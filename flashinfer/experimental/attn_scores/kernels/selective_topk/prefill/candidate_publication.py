@@ -606,11 +606,8 @@ SAMPLE_FACTOR = 64
 
 
 class BlockPublicationKernel:
-    def __init__(
-        self, columns, dtype=cutlass.BFloat16, parallel_rows=0, deterministic=False
-    ):
+    def __init__(self, columns, dtype=cutlass.BFloat16, deterministic=False):
         self.deterministic = deterministic
-        self.parallel_rows = parallel_rows
         self.dtype = dtype
         self.radix_key_shift = 32 if dtype == cutlass.Float16 else 48
         self.v16 = columns <= 65536
@@ -673,43 +670,19 @@ class BlockPublicationKernel:
         aim_base: cutlass.Int32,
         sfac: cutlass.Int32,
     ):
-        if cutlass.const_expr(self.parallel_rows):
-            cute.arch.griddepcontrol_wait()
-            # Token selection reads K2 outputs while this grid publishes block IDs.
-            cute.arch.fence_acq_rel_gpu()
-            cute.arch.griddepcontrol_launch_dependents()
-            first_row = cute.arch.block_idx()[1]
-            for row in cutlass.range(
-                first_row, logits.shape[0], cute.arch.grid_dim()[1]
-            ):
-                self._row(
-                    logits,
-                    ends,
-                    out,
-                    valid_lengths,
-                    n,
-                    npad,
-                    k,
-                    starts,
-                    aim_base,
-                    sfac,
-                    row,
-                )
-                cute.arch.barrier()
-        else:
-            self._row(
-                logits,
-                ends,
-                out,
-                valid_lengths,
-                n,
-                npad,
-                k,
-                starts,
-                aim_base,
-                sfac,
-                cute.arch.block_idx()[1],
-            )
+        self._row(
+            logits,
+            ends,
+            out,
+            valid_lengths,
+            n,
+            npad,
+            k,
+            starts,
+            aim_base,
+            sfac,
+            cute.arch.block_idx()[1],
+        )
 
     @cute.jit
     def _row(
@@ -786,7 +759,7 @@ class BlockPublicationKernel:
         NBS = 256
         NBD = 256
         SCPB = 8192
-        CMPB = 448 if self.parallel_rows else 1024
+        CMPB = 1024
         PFD = 0
         NATT = 3
         NW = BLK // 32
@@ -844,9 +817,7 @@ class BlockPublicationKernel:
         )
         blob = smem.allocate_tensor(
             cutlass.Int8,
-            cute.make_ordered_layout(
-                (36376 if self.parallel_rows else 40984,), order=(0,)
-            ),
+            cute.make_ordered_layout((40984,), order=(0,)),
             byte_alignment=16,
         )
         sbase = blob.iterator.toint()
@@ -1877,13 +1848,8 @@ def _bf16_emit_prefix_agg(packed, *, loc=None, ip=None):
 
 
 class Publication:
-    def __init__(
-        self, columns, dtype=cutlass.BFloat16, parallel_rows=0, deterministic=False
-    ):
-        self.parallel_rows = parallel_rows
-        self.selector = BlockPublicationKernel(
-            columns, dtype, parallel_rows, deterministic
-        )
+    def __init__(self, columns, dtype=cutlass.BFloat16, deterministic=False):
+        self.selector = BlockPublicationKernel(columns, dtype, deterministic)
 
     @cute.jit
     def __call__(self, scores, ends, blocks, workspace, starts, stream):
@@ -1899,22 +1865,25 @@ class Publication:
             cutlass.Int32(SAMPLE_TARGET),
             cutlass.Int32(SAMPLE_FACTOR),
         ).launch(
-            grid=(
-                1,
-                min(scores.shape[0], self.parallel_rows)
-                if self.parallel_rows
-                else scores.shape[0],
-                1,
-            ),
+            grid=(1, scores.shape[0], 1),
             block=(256, 1, 1),
             stream=stream,
-            min_blocks_per_mp=6 if self.parallel_rows else 4,
-            use_pdl=bool(self.parallel_rows),
+            min_blocks_per_mp=4,
         )
 
 
-@functools.cache
-def compile_block_selector(dtype, columns, parallel_rows=0, deterministic=False):
+def compile_block_selector(dtype, columns, *, deterministic=False):
+    if deterministic and (columns <= PUBLICATION_TOP_K or columns % (128 // dtype.width)):
+        capacity = PUBLICATION_TOP_K
+    elif columns <= 2 * PUBLICATION_TOP_K:
+        capacity = 2 * PUBLICATION_TOP_K
+    else:
+        capacity = ((columns + 8191) // 8192) * 8192
+    return _compile_block_selector(dtype, capacity, deterministic)
+
+
+@functools.lru_cache(maxsize=128)
+def _compile_block_selector(dtype, columns, deterministic):
     args = [
         cute.runtime.make_fake_compact_tensor(
             dtype,
@@ -1939,13 +1908,12 @@ def compile_block_selector(dtype, columns, parallel_rows=0, deterministic=False)
         deterministic
         and dtype == cutlass.BFloat16
         and columns <= 2 * PUBLICATION_TOP_K
-        and not parallel_rows
     ):
         from .deterministic import BlockSelector
 
         kernel = BlockSelector(columns)
     elif dtype in (cutlass.BFloat16, cutlass.Float16):
-        kernel = Publication(columns, dtype, parallel_rows, deterministic)
+        kernel = Publication(columns, dtype, deterministic)
     else:
         from .dtype_selection import Float32BlockSelector
 

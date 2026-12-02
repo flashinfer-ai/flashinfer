@@ -325,6 +325,9 @@ def test_fixed_context_capacity_keeps_live_oracle_bounds(
     )
     result = benchmark.run_row(4096, args)
     assert result["kv"] == 4096
+    step_work = result["protocol"]["step_work"]
+    assert ("no-op" in step_work) == (encoding != "fp8")
+    assert ("scorer schedule" in step_work) == (encoding == "fp8")
     assert result["physical_kv"] == 1024
     assert result["max_context_length"] == 65536
     assert result["physical_capacity"] == 16384
@@ -398,6 +401,7 @@ def test_summary_validates_identity_and_duplicates_without_cuda(benchmark, tmp_p
         text=True,
         capture_output=True,
     ).stdout
+    assert "MXFP4/MXFP8 dense fallback has no setup work" in rendered
     assert "Partial successful prefixes only" in rendered
     with pytest.raises(ValueError, match="duplicate comparison"):
         benchmark._render_results([("one", result), ("two", result)])
@@ -426,8 +430,8 @@ def test_summary_validates_identity_and_duplicates_without_cuda(benchmark, tmp_p
         benchmark._render_results([("one", result), ("two", other)])
 
 
-def test_continuous_public_dispatch_and_signatures(monkeypatch):
-    import inspect
+@pytest.fixture
+def continuous_dispatch(monkeypatch):
     import flashinfer
     from flashinfer.experimental import attn_scores
 
@@ -436,15 +440,38 @@ def test_continuous_public_dispatch_and_signatures(monkeypatch):
     class Plan:
         def __init__(self, **kw):
             seen.update(kw)
+            self.top_k = kw["top_k"]
 
         def plan(self, *args, **kw):
             return args, kw
+
+        plan_ranges = plan
+        prepare_pool = plan
 
         def run(self, *args, **kw):
             return args, kw
 
     monkeypatch.setattr(attn_scores, "_continuous_plan_factory", lambda backend: Plan)
     public = flashinfer.FP8MQATopKWrapper
+    op = public(
+        max_context_length=8192,
+        max_chunk_size=64,
+        max_batch_size=1,
+        device="cuda",
+        backend="cutedsl",
+        num_heads=64,
+        qkv_dtype="mxfp4",
+        logits_dtype=torch.bfloat16,
+    )
+    return op, seen
+
+
+def test_continuous_public_dispatch_and_signatures(continuous_dispatch):
+    import inspect
+    import flashinfer
+
+    op, seen = continuous_dispatch
+    public = type(op)
     assert public is flashinfer.attn_scores.FP8MQATopKWrapper
     assert (
         inspect.signature(public).parameters["num_heads"].default
@@ -471,6 +498,8 @@ def test_continuous_public_dispatch_and_signatures(monkeypatch):
     for name, default in (
         ("publish_candidate_blocks", False),
         ("candidate_capacity", 0),
+        ("deterministic", False),
+        ("sort", False),
     ):
         parameter = inspect.signature(public).parameters[name]
         assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
@@ -478,20 +507,32 @@ def test_continuous_public_dispatch_and_signatures(monkeypatch):
     parameter = inspect.signature(public.run).parameters["candidate_blocks"]
     assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
     assert parameter.default is None
-    op = public(
-        max_context_length=8192,
-        max_chunk_size=64,
-        max_batch_size=1,
-        device="cuda",
-        backend="cutedsl",
-        num_heads=64,
-        qkv_dtype="mxfp4",
-        logits_dtype=torch.bfloat16,
+    for method, names, kw_only in (
+        (
+            public.plan_ranges,
+            ("self", "starts", "ends", "qo_indptr", "physical_kv_indptr"),
+            ("qo_indptr", "physical_kv_indptr"),
+        ),
+        (
+            public.run_scaled,
+            ("self", "q", "kv", "weights", "out", "candidate_blocks"),
+            ("out", "candidate_blocks"),
+        ),
+        (public.prepare_pool, ("self", "k", "k_scale"), ("k_scale",)),
+    ):
+        params = inspect.signature(method).parameters
+        assert tuple(params) == names
+        assert all(params[n].kind is inspect.Parameter.KEYWORD_ONLY for n in kw_only)
+    assert op.plan_ranges(1, 2, qo_indptr=3, physical_kv_indptr=4) == (
+        (1, 2),
+        {"qo_indptr": 3, "physical_kv_indptr": 4},
     )
     assert seen["logits_dtype"] == torch.bfloat16
     assert seen["publish_candidate_blocks"] is False
     assert seen["candidate_capacity"] == 0
-    assert op.run(1, 2, 3, k_scale=4)[1]["candidate_blocks"] is None
+    assert seen["deterministic"] is op.deterministic is False
+    assert seen["sort"] is op.sort is False
+    assert op.top_k == seen["top_k"]
     assert op.plan(1, 2) == (
         (1, 2),
         {"num_query_rows": None, "next_n": None, "host_length_hints": None},
@@ -502,9 +543,43 @@ def test_continuous_public_dispatch_and_signatures(monkeypatch):
     assert forwarded["num_query_rows"] == 3
     assert forwarded["next_n"] == 1
     assert forwarded["host_length_hints"] is hints
-    assert op.run(1, 2, 3, k_scale=4, q_scale=5)[1]["k_scale"] == 4
     for name in ("page_size", "block_table", "kv_layout", "num_pages"):
         assert name not in inspect.signature(public).parameters
+
+
+def test_scaled_inputs_share_storage(continuous_dispatch):
+    op, _ = continuous_dispatch
+    q = torch.tensor([[-1]], dtype=torch.int8)
+    k = torch.tensor([[-128], [127]], dtype=torch.int8)
+    scale = torch.tensor([0x01020304, 0x05060708], dtype=torch.int32)
+    w = torch.ones(1)
+    qs = torch.ones(1, dtype=torch.int32)
+    pair = (k, scale)
+    out = torch.empty(1, dtype=torch.int32)
+    for args, kw in (
+        op.run(q, w, k, k_scale=scale, q_scale=qs, out=out),
+        op.run_scaled((q, qs), pair, w, out=out),
+    ):
+        assert args[0].dtype == args[2].dtype == torch.uint8
+        assert args[0].data_ptr() == q.data_ptr() and args[2].data_ptr() == k.data_ptr()
+        assert args[1] is w and kw["q_scale"] is qs and kw["out"] is out
+        assert kw["candidate_blocks"] is None
+        assert kw["k_scale"].data_ptr() == scale.data_ptr()
+        torch.testing.assert_close(kw["k_scale"], scale.view(torch.uint8).reshape(2, 4))
+    for args, kw in (op.prepare_pool(pair), op.prepare_pool(k, k_scale=scale)):
+        assert args[0].dtype == torch.uint8 and args[0].data_ptr() == k.data_ptr()
+        assert kw["k_scale"].data_ptr() == scale.data_ptr()
+    for invalid_q in ((q,), (q, None), (None, qs)):
+        with pytest.raises((ValueError, TypeError), match="Q"):
+            op.run_scaled(invalid_q, pair, w)
+    with pytest.raises(ValueError, match="pass"):
+        op.run_scaled((q, qs), (k,), w)
+    with pytest.raises(ValueError, match="pass"):
+        op.prepare_pool(pair, k_scale=scale)
+    with pytest.raises(TypeError, match="tensors"):
+        op.run_scaled(q, (None, scale), w)
+    with pytest.raises(ValueError, match="contiguous"):
+        op.prepare_pool((k, torch.zeros(4, dtype=torch.int32)[::2]))
 
 
 @pytest.mark.parametrize(
@@ -550,7 +625,13 @@ def test_candidate_public_dispatch(
     assert seen["publish_candidate_blocks"] is publish_candidate_blocks
     assert seen["candidate_capacity"] == candidate_capacity
     candidate_input = blocks if candidate_capacity else None
-    assert op.run(1, 2, 3, k_scale=4, candidate_blocks=candidate_input) is output
+    payload = torch.empty(1, dtype=torch.uint8)
+    assert (
+        op.run(
+            payload, payload, payload, k_scale=payload, candidate_blocks=candidate_input
+        )
+        is output
+    )
     assert seen["run"]["candidate_blocks"] is candidate_input
     if publish_candidate_blocks:
         assert op.candidate_blocks is blocks
@@ -659,3 +740,30 @@ def test_benchmark_cli_smoke(tmp_path):
     )
     assert summary.returncode == 0, summary.stdout + summary.stderr
     assert "comparisons" in summary.stdout
+
+
+@pytest.mark.parametrize(
+    "option,value,message",
+    [
+        ("device", "cpu", "CUDA"),
+        ("device", None, "CUDA"),
+        ("max_batch_size", "2", "max_batch_size"),
+        ("max_batch_size", None, "max_batch_size"),
+    ],
+)
+def test_candidate_rejects_invalid_dispatch_before_cuda(option, value, message):
+    from flashinfer.attn_scores import FP8MQATopKWrapper
+
+    if importlib.util.find_spec("cutlass") is None:
+        pytest.skip("requires CuTe DSL")
+    opts = dict(
+        max_context_length=8192,
+        max_chunk_size=1024,
+        max_batch_size=2,
+        device="cuda",
+        num_heads=32,
+        candidate_capacity=2048,
+    )
+    opts[option] = value
+    with pytest.raises(ValueError, match=message):
+        FP8MQATopKWrapper(**opts)

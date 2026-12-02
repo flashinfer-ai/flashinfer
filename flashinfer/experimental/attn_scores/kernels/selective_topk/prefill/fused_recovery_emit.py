@@ -154,6 +154,8 @@ def finish_recovery(
             )
         else:
             select_dense(row, tid, dense, starts[row], ends[row], required, hist, out)
+        for i in cutlass.range(required + tid, k, threads):
+            out[row, i] = -1
     else:
         lane = cute.arch.lane_idx()
         total = cutlass.Int32(0)

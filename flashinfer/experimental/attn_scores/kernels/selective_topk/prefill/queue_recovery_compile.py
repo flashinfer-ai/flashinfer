@@ -15,7 +15,7 @@ import cutlass.cute as cute
 from ..api import DTYPES
 
 
-@functools.cache
+@functools.lru_cache(maxsize=128)
 def _compile_gemm(
     qkv_dtype,
     mode,

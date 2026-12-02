@@ -16,13 +16,14 @@ from typing import Literal
 
 import torch
 
-from ..api_logging import flashinfer_experimental_api, flashinfer_api
+from ..api_logging import flashinfer_experimental_api
 
 
 class FP8MQATopKWrapper:
     """Experimental selective TopK for packed prefill with continuous K storage.
 
-    Plan once per step and run once per layer. Pack Q and K by request.
+    Pack Q and K by request. Plan once per step and reuse the wrapper across
+    layers with the same configuration and request layout.
     KV lengths count tokens before compression. By default, K storage holds
     ``max_batch_size * (max_context_length // compression_ratio)`` physical
     rows. Pad MXFP4 and MXFP8 storage to a multiple of 256 rows.
@@ -42,7 +43,52 @@ class FP8MQATopKWrapper:
     index. Both flags default to False. DS-V4.1-Flash can also publish or
     consume request-local candidate blocks.
 
-    Construct the wrapper and prepare its K/scale pools before graph capture.
+    Parameters
+    ----------
+    max_context_length : int
+        Maximum original KV tokens per request, including the current queries.
+    max_chunk_size : int
+        Maximum total query rows per step.
+    max_batch_size : int
+        Maximum number of requests in a step.
+    device : torch.device or str
+        CUDA device that owns the plan.
+    num_heads : int
+        Number of indexer heads (4, 32 or 64).
+    strategy : str
+        Scoring strategy, currently ``"selective"``.
+    backend : str
+        Kernel backend, currently ``"cutedsl"``.
+    head_dim : int
+        Width of each head (128).
+    top_k : int
+        Selected token count per row (512, 1024 or 2048).
+    math_mode : str, optional
+        Head reduction mode. The default depends on the Q/K encoding.
+    compression_ratio : int
+        Original tokens per physical key.
+    num_keys : int, optional
+        Total capacity of the packed physical K pool.
+    qkv_dtype : str
+        Q/K encoding: ``"fp8"``, ``"mxfp8"`` or ``"mxfp4"``.
+    logits_dtype : torch.dtype
+        Score ranking precision (FP32, FP16 or BF16).
+    weights_dtype : torch.dtype
+        Head-weight storage dtype (FP32 or BF16).
+    model_config : str, optional
+        Model policy matching the head geometry, TopK and compression ratio.
+    publish_candidate_blocks : bool
+        Publish up to 2048 block IDs per query.
+    candidate_capacity : int
+        Set to 2048 to consume a candidate block table, or zero to disable it.
+    deterministic : bool
+        Prefer smaller indices at the cutoff when scores tie.
+    sort : bool
+        Return the selected indices in ascending order.
+
+    Notes
+    -----
+    Prepare each layer's K/scale pool before graph capture.
     Serialize calls on each wrapper and retain its inputs and wrapper for the
     lifetime of the graph. Avoid ``plan``, ``prepare_pool`` and ``clear_pools``
     while another thread performs global capture.
@@ -60,24 +106,24 @@ class FP8MQATopKWrapper:
         max_context_length: int,
         max_chunk_size: int,
         max_batch_size: int,
-        device,
+        device: torch.device | str,
+        num_heads: int,
         strategy: Literal["selective"] = "selective",
         backend: Literal["cutedsl"] = "cutedsl",
-        num_heads: int,
-        head_dim=128,
-        top_k=512,
-        math_mode=None,
-        compression_ratio=1,
-        num_keys=None,
-        qkv_dtype="fp8",
-        logits_dtype=torch.float32,
-        weights_dtype=torch.float32,
-        model_config=None,
+        head_dim: int = 128,
+        top_k: int = 512,
+        math_mode: str | None = None,
+        compression_ratio: int = 1,
+        num_keys: int | None = None,
+        qkv_dtype: Literal["fp8", "mxfp8", "mxfp4"] = "fp8",
+        logits_dtype: torch.dtype = torch.float32,
+        weights_dtype: torch.dtype = torch.float32,
+        model_config: str | None = None,
         publish_candidate_blocks: bool = False,
         candidate_capacity: int = 0,
         deterministic: bool = False,
         sort: bool = False,
-    ):
+    ) -> None:
         if strategy != "selective":
             raise ValueError("continuous TopK supports selective only")
         if backend != "cutedsl":
@@ -108,10 +154,13 @@ class FP8MQATopKWrapper:
         )
         self._capacity_plan = _continuous_plan_factory("cutedsl")(**options)
         self._compression_ratio = compression_ratio
+        self._qkv_dtype = qkv_dtype
+        self._deterministic = deterministic
+        self._sort = sort
         self._backend = backend
         self._strategy = strategy
 
-    @flashinfer_api
+    @flashinfer_experimental_api(feature="FP8MQATopKWrapper")
     def plan(
         self,
         qo_indptr: torch.Tensor,
@@ -127,7 +176,8 @@ class FP8MQATopKWrapper:
         floor((KV - Q + i + 1) / compression_ratio).
         Invalid prefixes set error bits 1, 2 or 4. Read ``error`` and
         ``repair_error`` outside capture. Planning supports capture after
-        eager preparation.
+        eager preparation. Keep both prefix tensors alive at their captured
+        addresses and update their values in place before replay.
 
         Parameters
         ----------
@@ -163,7 +213,46 @@ class FP8MQATopKWrapper:
             host_length_hints=host_length_hints,
         )
 
-    @flashinfer_api
+    @flashinfer_experimental_api(feature="FP8MQATopKWrapper")
+    def plan_ranges(
+        self,
+        starts: torch.Tensor,
+        ends: torch.Tensor,
+        *,
+        qo_indptr: torch.Tensor | None = None,
+        physical_kv_indptr: torch.Tensor | None = None,
+    ) -> None:
+        """Plan from packed physical key intervals [start, end), after compression.
+
+        Call once per step before running the layers. Warm up this method before
+        capture and retain the range and prefix tensors at their captured addresses.
+        Invalid bounds set ``error`` and deactivate the step.
+
+        Parameters
+        ----------
+        starts : torch.Tensor
+            Contiguous CUDA int32 [Q]. Each live row starts at its request's
+            offset in the packed physical K pool.
+        ends : torch.Tensor
+            Contiguous CUDA int32 [Q]. Exclusive causal end for each live row.
+            Rows past the live query prefix are ignored.
+        qo_indptr : torch.Tensor, optional
+            Packed CUDA int32 query offsets [B+1]. Supply both prefixes for a batch.
+        physical_kv_indptr : torch.Tensor, optional
+            Packed CUDA int32 key offsets [B+1], counted after compression.
+            Omitting both prefixes describes a single request, even for empty
+            intervals. Two prefixes containing only zero describe zero requests.
+
+        Returns
+        -------
+        None
+            Updates step metadata for subsequent layer calls.
+        """
+        return self._capacity_plan.plan_ranges(
+            starts, ends, qo_indptr=qo_indptr, physical_kv_indptr=physical_kv_indptr
+        )
+
+    @flashinfer_experimental_api(feature="FP8MQATopKWrapper")
     def run(
         self,
         q: torch.Tensor,
@@ -177,7 +266,8 @@ class FP8MQATopKWrapper:
     ) -> torch.Tensor:
         """Select token TopK from continuous K storage.
 
-        The pair ``(k, k_scale)`` corresponds to the scaled KV input of dense MQA.
+        Positional order is ``(q, weights, k)``. For ``(q, kv, weights)``,
+        use ``run_scaled``. The pair ``(k, k_scale)`` corresponds to the scaled KV input of dense MQA.
         The batch owns a packed K pool. Full-domain scoring uses the current
         request's keys. Candidate consumption gathers keys from that request
         according to the supplied block table.
@@ -186,18 +276,19 @@ class FP8MQATopKWrapper:
         ----------
         q : torch.Tensor
             Contiguous CUDA queries. FP8 and MXFP8 use E4M3FN ``[Q, H, D]``;
-            MXFP4 uses packed uint8 ``[Q, H, D/2]``.
+            MXFP4 uses packed int8 or uint8 ``[Q, H, D/2]``.
         weights : torch.Tensor
             CUDA head weights ``[Q, H]`` with the configured FP32 or BF16 dtype.
             FP32 weights are contiguous; BF16 rows may be padded.
         k : torch.Tensor
             Contiguous CUDA keys: E4M3FN ``[N, D]`` for FP8 and MXFP8, or
-            packed uint8 ``[N, D/2]`` for MXFP4. Block-scaled storage has
+            packed int8 or uint8 ``[N, D/2]`` for MXFP4. Block-scaled storage has
             ``N`` divisible by 256; the plan specifies the live extent.
         k_scale : torch.Tensor
             Contiguous CUDA FP32 ``[N]`` scales for FP8, or UE8M0 uint8
             ``[N, 4]`` block scales for MXFP4 and MXFP8. K and its scales
-            must be 16-byte aligned and prepared before capture.
+            must be 16-byte aligned and prepared before capture. Block scales
+            can also be packed into contiguous int32 ``[N]``.
         out : torch.Tensor, optional
             Contiguous CUDA int32 output buffer ``[Q, top_k]``.
         q_scale : torch.Tensor, optional
@@ -213,7 +304,7 @@ class FP8MQATopKWrapper:
             block must address physical K rows within its own request. Use the candidate buffer
             from ``input_buffers()`` or a buffer disjoint from plan storage and
             bound inputs. The caller must satisfy these device-value preconditions.
-            K1 rejects invalid active rows with -1 output and sets repair_error
+            The consumer rejects invalid active rows with -1 output and sets repair_error
             bit 0x20, which remains set across layers until the next plan() call.
             A wrapper with ``publish_candidate_blocks=True`` produces this format.
 
@@ -223,8 +314,9 @@ class FP8MQATopKWrapper:
             CUDA int32 ``[Q, top_k]`` request-local indices, padded with -1.
             Storage is shared across calls unless ``out`` is supplied.
         """
+        k, k_scale = self._unpack_kv(k, k_scale)
         return self._capacity_plan.run(
-            q,
+            self._unpack_q_data(q),
             weights,
             k,
             k_scale=k_scale,
@@ -233,19 +325,117 @@ class FP8MQATopKWrapper:
             candidate_blocks=candidate_blocks,
         )
 
-    def prepare_pool(self, k, *, k_scale):
-        """Compile/capture a K/scale binding outside caller graph capture."""
-        return self._capacity_plan.prepare_pool(k, k_scale=k_scale)
+    def _unpack_q_data(self, q):
+        if not isinstance(q, torch.Tensor):
+            raise TypeError("Q must be a tensor")
+        if self._qkv_dtype == "mxfp4" and q.dtype == torch.int8:
+            return q.view(torch.uint8)
+        return q
 
-    def clear_pools(self):
+    def _unpack_kv(self, kv, k_scale=None):
+        if isinstance(kv, tuple):
+            if len(kv) != 2 or k_scale is not None:
+                raise ValueError("pass (k, k_scale) or k with keyword k_scale")
+            kv, k_scale = kv
+        if not isinstance(kv, torch.Tensor) or not isinstance(k_scale, torch.Tensor):
+            raise TypeError("K and k_scale must be tensors")
+        if self._qkv_dtype == "mxfp4" and kv.dtype == torch.int8:
+            kv = kv.view(torch.uint8)
+        if self._qkv_dtype != "fp8" and k_scale.dtype == torch.int32:
+            if k_scale.shape != kv.shape[:1] or not k_scale.is_contiguous():
+                raise ValueError("packed K scales must be contiguous int32 [N]")
+            k_scale = k_scale.unsqueeze(-1).view(torch.uint8)
+        return kv, k_scale
+
+    @flashinfer_experimental_api(feature="FP8MQATopKWrapper")
+    def run_scaled(
+        self,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv: tuple[torch.Tensor, torch.Tensor],
+        weights: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+        candidate_blocks: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Run in DeepGEMM order ``(q, kv, weights)`` after planning the step.
+
+        Parameters
+        ----------
+        q : torch.Tensor or tuple of torch.Tensor
+            FP8 query tensor with its scale folded into the weights, or an MX
+            (query, block scale) pair with the layouts described in ``run``.
+        kv : tuple of torch.Tensor
+            Continuous (key, key scale) pair, as accepted by ``prepare_pool``.
+        weights : torch.Tensor
+            Head weights [Q, H] in the configured dtype.
+        out : torch.Tensor, optional
+            Contiguous CUDA int32 [Q, top_k] destination.
+        candidate_blocks : torch.Tensor, optional
+            Request-local block table [Q, 2048] for a candidate consumer.
+
+        Returns
+        -------
+        torch.Tensor
+            Request-local int32 token indices with -1 padding. Supply ``out``
+            to retain the result across layer calls.
+        """
+        k, k_scale = self._unpack_kv(kv)
+        q_scale = None
+        if isinstance(q, tuple):
+            if len(q) != 2 or not isinstance(q[1], torch.Tensor):
+                raise ValueError("scaled Q must be a (q, q_scale) tensor pair")
+            q, q_scale = q
+        return self._capacity_plan.run(
+            self._unpack_q_data(q),
+            weights,
+            k,
+            k_scale=k_scale,
+            q_scale=q_scale,
+            out=out,
+            candidate_blocks=candidate_blocks,
+        )
+
+    @flashinfer_experimental_api(feature="FP8MQATopKWrapper")
+    def prepare_pool(
+        self,
+        k: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        *,
+        k_scale: torch.Tensor | None = None,
+    ) -> None:
+        """Warm a K/scale binding once per address pair before graph capture.
+
+        Parameters
+        ----------
+        k : torch.Tensor or tuple of torch.Tensor
+            Continuous keys or a (key, key scale) pair in the format of ``run``.
+        k_scale : torch.Tensor, optional
+            Required when passing the keys alone. MX scales accept uint8 [N, 4]
+            or contiguous packed int32 [N].
+
+        Returns
+        -------
+        None
+            Retains the binding until the pools are cleared.
+        """
+        k, scale = self._unpack_kv(k, k_scale)
+        return self._capacity_plan.prepare_pool(k, k_scale=scale)
+
+    @flashinfer_experimental_api(feature="FP8MQATopKWrapper")
+    def clear_pools(self) -> None:
+        """Synchronize and release pool bindings after discarding their graphs."""
         return self._capacity_plan.clear_pools()
 
-    def input_buffers(self):
-        """Stable Q/weight/prefix buffers, plus scales and candidate IDs when enabled."""
+    def input_buffers(self) -> dict[str, torch.Tensor]:
+        """Return stable Q, weight and prefix buffers plus optional scales and IDs.
+
+        After the first eager ``plan_ranges`` call, fetch this dictionary again
+        for the ``starts`` and ``ends`` staging buffers. Write directly to their
+        active slices for subsequent range plans.
+        """
         return self._capacity_plan.input_buffers()
 
     @property
-    def candidate_blocks(self):
+    def candidate_blocks(self) -> torch.Tensor:
         """Published int32[Q,2048] block IDs, sorted with INT32_MAX padding.
 
         Available after preparing a publisher pool. Blocks contain eight keys;
@@ -255,32 +445,44 @@ class FP8MQATopKWrapper:
         return self._capacity_plan.candidate_blocks
 
     @property
-    def candidate_valid_lens(self):
+    def candidate_valid_lens(self) -> torch.Tensor:
         """Live token counts in the published candidate domain, per query."""
         return self._capacity_plan.candidate_valid_lens
 
     @property
-    def strategy(self):
+    def top_k(self) -> int:
+        return self._capacity_plan.top_k
+
+    @property
+    def deterministic(self) -> bool:
+        return self._deterministic
+
+    @property
+    def sort(self) -> bool:
+        return self._sort
+
+    @property
+    def strategy(self) -> str:
         return self._strategy
 
     @property
-    def math_mode(self):
+    def math_mode(self) -> str:
         return self._capacity_plan.math_mode
 
     @property
-    def compression_ratio(self):
+    def compression_ratio(self) -> int:
         return self._compression_ratio
 
     @property
-    def error(self):
+    def error(self) -> torch.Tensor:
         return self._capacity_plan.error
 
     @property
-    def repair_error(self):
+    def repair_error(self) -> torch.Tensor:
         return self._capacity_plan.repair_error
 
     @property
-    def active_shape(self):
+    def active_shape(self) -> torch.Tensor:
         return self._capacity_plan.active_shape
 
 

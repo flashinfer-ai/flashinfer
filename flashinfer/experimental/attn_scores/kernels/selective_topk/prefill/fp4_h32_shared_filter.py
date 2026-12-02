@@ -9,17 +9,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""H32 native MXFP4 filtering with eight queries sharing each KV tile.
+"""H32 block-scaled K2 with eight queries sharing each KV tile.
+Both MMA groups must finish before releasing KV or overwriting shared Q scales."""
 
-Four math warpgroups consume independent accumulators. Both MMA groups must
-finish before releasing shared KV; Q scales require WAR and visibility barriers.
-K2 emits four thresholded candidate banks without materializing dense logits.
-"""
+from .native_heads import native_weight_pair
+
+from .qsa_publish import publish_pair
+
+from .native_lowp_math import native_bf16_pair_sum_fp32
+
+from cutlass.cutlass_dsl import dsl_user_op
+from cutlass._mlir.dialects import llvm
+from cutlass._mlir import ir
+
 
 from .candidate_readiness import BANK_ARRIVAL, OVERFLOW_UNIT
 from .fp4_safe_filter import FP4PrefillMQALogitsKernel as _BaseKernel
 from .fp4_safe_filter import (
-    Float4E2M1FN,
     Float8E8M0FNU,
     IndexerPipelineTmaAsync,
     _subview,
@@ -69,12 +75,15 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
             self.math_registers = 104
             self.store_registers = 24
         self.native_broadcast_sum = bool(native_broadcast_sum)
-        assert not self.native_broadcast_sum or self.early_bf16
-        assert native_loop_unroll in (8, 16)
+        if not (not self.native_broadcast_sum or self.early_bf16):
+            raise ValueError("native broadcast requires early BF16 reduction")
+        if not (native_loop_unroll in (8, 16)):
+            raise ValueError("native_loop_unroll must be 8 or 16")
         self.native_loop_unroll = native_loop_unroll
         self.row_readiness = bool(row_readiness)
         if self.row_readiness:
-            assert self.output_dtype == cutlass.BFloat16 and self.top_k == 512
+            if not (self.output_dtype == cutlass.BFloat16 and self.top_k == 512):
+                raise ValueError("the native epilogue requires BF16 output and K=512")
         if not (
             self.native_lowp
             and self.num_heads == 32
@@ -83,7 +92,7 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
             and self.remove_online_sf_transpose
         ):
             raise ValueError(
-                "shared KV requires H32 native MXFP4 and prepared KV scales"
+                "shared KV requires H32 native reduction and prepared block scales"
             )
         # Two N128 MMA groups own four queries each and share the K tile.
         self.block_q = 8
@@ -98,15 +107,16 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
             + self.num_sfa_tmem_cols * self.num_groups
             + self.num_sfb_tmem_cols * 2
         )
-        assert required <= self.num_tmem_alloc_cols_total
+        if not (required <= self.num_tmem_alloc_cols_total):
+            raise ValueError("shared filter exceeds available tensor memory columns")
         return tiled_mma
 
     @cute.jit
     def __call__(
         self,
-        kv: cute.Tensor,  # KV: [num_kv_tokens, head_dim/2] uint8 (FP4 packed)
+        kv: cute.Tensor,
         kv_scales: cute.Tensor,  # [num_kv_tokens] int32 (4 UE8M0 packed per token)
-        b: cute.Tensor,  # Q: [N, head_dim/2, num_q_blocks] uint8 (FP4 packed)
+        b: cute.Tensor,
         sf_q: cute.Tensor,  # Q SF: [N_padded, num_q_blocks] int32 (4 UE8M0 per token)
         weights: cute.Tensor,  # [N, num_q_blocks] epi_dtype (cast by host wrapper)
         logits: cute.Tensor,  # [num_q_tokens, logits_stride]
@@ -120,15 +130,9 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
         num_kv_tokens: cutlass.Int32,
         stream: cuda.CUstream,
     ):
-        half_head_dim = self.head_dim // 2  # FP4 packed bytes per row
-
-        # Recast KV to FP4. Each uint8 byte becomes 2 FP4 elements,
-        # so layout positions and the iterator scale accordingly.
-        kv_fp4 = cute.recast_tensor(kv, Float4E2M1FN)
-
-        # Q (b) was passed as uint8 (FP4-packed bytes); recast to FP4 so MMA
-        # type inference and TMA descriptors are correct.
-        b = cute.recast_tensor(b, Float4E2M1FN)
+        row_bytes = self.head_dim * self.input_dtype.width // 8
+        keys = cute.recast_tensor(kv, self.input_dtype)
+        b = cute.recast_tensor(b, self.input_dtype)
         if cutlass.const_expr(self.interleaved_queries):
             # TMA interleaves query pairs directly; no Q copy or extra kernel.
             b = cute.make_tensor(
@@ -143,13 +147,12 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
                 ),
             )
 
-        # Contiguous FP4 view: [block_kv, head_dim, num_kv_blocks], two elements per byte.
         num_kv_blocks = num_kv_tokens // self.block_kv
         kv_layout = cute.make_layout(
             (self.block_kv, self.head_dim, num_kv_blocks),
             stride=(self.head_dim, 1, self.block_kv * self.head_dim),
         )
-        a = cute.make_tensor(kv_fp4.iterator, kv_layout)
+        a = cute.make_tensor(keys.iterator, kv_layout)
 
         # SF KV view: int32 (4 UE8M0 packed), contiguous per token.
         # [block_kv, num_kv_blocks] stride (1, block_kv)
@@ -251,9 +254,7 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
 
         b_copy_size = cute.size_in_bytes(b_dtype, b_smem_layout)
         w_copy_size = self.N * self.weight_bytes
-        # Per KV block (FP4):
-        #   block_kv * (head_dim/2) bytes data + block_kv * 4 bytes SF
-        self.num_kv_sf_tma_bytes = self.block_kv * half_head_dim + self.block_kv * 4
+        self.num_kv_sf_tma_bytes = self.block_kv * row_bytes + self.block_kv * 4
         # Q, Q scales, and weights share a barrier; Q scales contribute N * 4 bytes.
         sf_q_tma_bytes = self.N * 4
         self.num_q_tma_bytes = 2 * (
@@ -445,9 +446,7 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
         # === Pipelines ===
         prod_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
 
-        # Q pipeline: TMA producer → Math consumer (8 math warps)
-        # PipelineTmaAsync: consumer_release uses is_signalling_thread
-        # (lane 0 per warp). 8 math warps × 1 lane-0 = 8 arrives.
+        # Lane 0 of each math warp signals Q consumption.
         q_cons_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, self.num_math_warps
         )
@@ -464,7 +463,7 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
         q_prod_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Producer, self.num_q_stages
         )
-        # Both Math WGs share the same pipeline state (advance in lockstep)
+        # All math warpgroups advance the shared Q pipeline in lockstep.
         q_cons_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Consumer, self.num_q_stages
         )
@@ -496,8 +495,7 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
         _kv_prod_state_1 = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Producer, self.num_kv_stages
         )
-        # UMMA consumer states (wait + release, owns the pipeline).
-        # Math reads block-scaled accumulators and does not consume the KV+SF pipeline.
+        # The UMMA warps own the KV and scale consumer states.
         kv_cons_state_umma_0 = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Consumer, self.num_kv_stages
         )
@@ -576,8 +574,7 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
             barrier_for_retrieve=tmem_alloc_barrier,
             allocator_warp_id=0,  # math warp 0 does alloc+free (last TMEM consumer)
             is_two_cta=False,
-            # Arch-aware: sm_107 exposes 576 cols and needs exclusive alloc for
-            # >512 (next_n=4 -> 544). Defaults to sm_100 (512) otherwise.
+            # Use the architecture-specific TMEM allocation limit.
             arch=self.arch_str,
         )
 
@@ -923,8 +920,7 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
                 tmem_ptr + cols_per_group, tCtAcc_fake_staged.layout
             )
 
-            # Each MMA group owns an SFA region. Two SFB regions follow both
-            # SFA regions, one for each query pair; warp 0 publishes both.
+            # Each MMA group owns its SFA and SFB regions. Warp 0 publishes both sets of Q scales.
             sf_base_offset = (
                 self.num_tmem_alloc_cols * self.num_groups * self.num_umma_stages
             )
@@ -1105,7 +1101,6 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
                     has_work = next_q_block_idx < num_q_blocks
 
         elif is_umma_warp_1 and cutlass.const_expr(self.num_groups == 2):
-            # UMMA group 1 consumes the second query pair and the shared KV.
             # Its Q wait is independent of KV readiness: the TMA pipelines
             # do not order each other's SMEM writes.
             cute.arch.warpgroup_reg_dealloc(self.store_registers)
@@ -1121,7 +1116,6 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
                 tmem_ptr + cols_per_group, tCtAcc_fake_staged.layout
             )
 
-            # Group 1 has its own SFA and the second query-pair SFB region.
             # Warp 0 publishes both SFB regions, so warp 1 only reads SFB.
             sf_base_offset = (
                 self.num_tmem_alloc_cols * self.num_groups * self.num_umma_stages
@@ -1167,7 +1161,6 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
                         )
                         tmem_thread_fence(before=False)
 
-                    # Process the same KV block for the second query pair.
                     # Unconditional UMMA
                     # Wait KV first, then TMEM empty
                     kv_pipeline_1.consumer_wait(kv_cons_state_umma_1)
@@ -1692,17 +1685,6 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
                 cute.arch.warpgroup_reg_alloc(self.store_registers)
             else:
                 cute.arch.warpgroup_reg_dealloc(self.store_registers)
-
-
-from .native_heads import native_weight_pair
-
-from .qsa_publish import publish_pair
-
-from .native_lowp_math import native_bf16_pair_sum_fp32
-
-from cutlass.cutlass_dsl import dsl_user_op
-from cutlass._mlir.dialects import llvm
-from cutlass._mlir import ir
 
 
 @dsl_user_op

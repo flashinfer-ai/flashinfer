@@ -1,11 +1,19 @@
 # Copyright (c) 2026 by FlashInfer team.
-# Licensed under the Apache License, Version 2.0.
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+# http://www.apache.org/licenses/LICENSE-2.0
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Single-stream prefill plans for packed request windows and candidate blocks."""
 
 import torch
 from cutlass.cute.runtime import from_dlpack
 
-from ._topk_capacity import _bind_metadata_module_lifetime
+from ._topk_capacity import _BoundPlanTensors, _bind_metadata_module_lifetime
 from ._topk_runtime import _compile_for_device, _current_stream
 from .kernels.packed_request import (
     AlignBlockKeys,
@@ -21,9 +29,8 @@ class _PackedPlan(_CapacitySelectiveTopKPlan):
 
     def __init__(self, **options):
         super().__init__(**options)
-        self._align_blocks = self._publish_candidate_blocks or bool(
-            self._candidate_capacity
-        )
+        self._rows_bindable = False
+        self._align_blocks = self._publish_candidate_blocks or self._sparse_candidates
         self._aligned_keys = self._aligned_scales = self._align_kernel = None
         self._align_args = {}
         self._layout_kernel = None
@@ -36,6 +43,8 @@ class _PackedPlan(_CapacitySelectiveTopKPlan):
     def _discard_pool_metadata(self, key):
         super()._discard_pool_metadata(key)
         self._align_args.pop(key, None)
+        if not self._engines:
+            self._aligned_keys = self._aligned_scales = None
 
     def clear_pools(self):
         super().clear_pools()
@@ -71,7 +80,12 @@ class _PackedPlan(_CapacitySelectiveTopKPlan):
         )
         layout_args = None
         if self._candidate_capacity:
-            layout_args = (*args[:3], from_dlpack(self._key_offsets), args[-1])
+            layout_args = (
+                *args[:3],
+                from_dlpack(self._key_offsets),
+                args[-1],
+                from_dlpack(state.active_shape),
+            )
             if self._layout_kernel is None:
                 self._layout_kernel = _bind_metadata_module_lifetime(
                     _compile_for_device(
@@ -148,7 +162,9 @@ class _PackedWindowPlan(_PackedPlan):
         state = self._state
         stream = _current_stream(state.device)
         self._prepare_alignment(keys)
-        if self._window_kernel is None:
+        if self._complete_candidates:
+            super()._prepare_metadata(keys)
+        elif self._window_kernel is None:
             self._window_args = tuple(
                 from_dlpack(t)
                 for t in (
@@ -173,6 +189,8 @@ class _PackedWindowPlan(_PackedPlan):
                     stream,
                 )
             )
+            self._window_args = _BoundPlanTensors(self._window_args)
+        if not hasattr(self, "_local_indices"):
             self._local_args = tuple(
                 from_dlpack(t) for t in (self._selected, self._starts, self._ends)
             )
@@ -223,6 +241,8 @@ class _PackedWindowPlan(_PackedPlan):
 
     def _prepare_layer_inputs(self, keys, key=None, *, warmup=False):
         key = self._pool_key(keys) if key is None else key
+        if self._complete_candidates:
+            return super()._prepare_layer_inputs(keys, key, warmup=warmup)
         self._engine = self._engines[key]
         stream = _current_stream(self._state.device)
         if self._check_ctas:

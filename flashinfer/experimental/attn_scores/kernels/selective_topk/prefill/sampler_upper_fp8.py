@@ -92,6 +92,7 @@ class FP8PrefillMQALogitsKernel:
         pdl: bool = False,
         native_bf16: bool = False,
         native_fp16: bool = False,
+        prepare_filter_weights: bool = False,
     ):
         self.pdl = bool(pdl)
         # Match native K2/K4 head math without changing the sampled positions.
@@ -165,6 +166,7 @@ class FP8PrefillMQALogitsKernel:
         # The optional ReLU identity (x+abs(x))/2 can overflow for x >= 2**127.
         # Enable it only when input scales and weights keep the intermediate finite.
         self.use_relu_trick = use_relu_trick
+        self.prepare_filter_weights = use_relu_trick or prepare_filter_weights
         self.epi_bytes = 2 if epi_dtype == cutlass.Float16 else 4
         w_stage_bytes = self.N * self.weight_bytes
         self.w_stage_stride = ((w_stage_bytes + 127) // 128 * 128) // self.weight_bytes
@@ -1890,7 +1892,7 @@ class FP8PrefillMQALogitsKernel:
                     if outrow < num_q_tokens:
                         if local_tidx == 0:
                             counts[outrow] = 0
-                        if cutlass.const_expr(self.use_relu_trick):
+                        if cutlass.const_expr(self.prepare_filter_weights):
                             if local_tidx < 64:
                                 offset = (
                                     (num_q_tokens + 31) // 32 * 32
@@ -1898,7 +1900,7 @@ class FP8PrefillMQALogitsKernel:
                                     + local_tidx
                                 )
                                 thresholds[offset] = (
-                                    mW_raw[outrow * 64 + local_tidx] * 0.5
+                                    cutlass.Float32(mW_raw[outrow * 64 + local_tidx]) * 0.5
                                 )
                         for col in cutlass.range(local_tidx, 512, 128):
                             mLogits[outrow, col] = self.output_dtype(float("-inf"))
@@ -2215,7 +2217,7 @@ class FP8PrefillMQALogitsKernel:
                             if local_tidx == 0:
                                 counts[outrow] = 0
 
-                            if cutlass.const_expr(self.use_relu_trick):
+                            if cutlass.const_expr(self.prepare_filter_weights):
                                 if local_tidx < self.num_heads:
                                     offset = (
                                         (num_q_tokens + 31) // 32 * 32
@@ -2223,7 +2225,7 @@ class FP8PrefillMQALogitsKernel:
                                         + local_tidx
                                     )
                                     thresholds[offset] = (
-                                        mW_raw[outrow * self.num_heads + local_tidx]
+                                        cutlass.Float32(mW_raw[outrow * self.num_heads + local_tidx])
                                         * 0.5
                                     )
                     kv_idx = _kv_lo_for_block(q_block_idx)

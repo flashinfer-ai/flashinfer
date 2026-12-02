@@ -9,16 +9,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""H64 native MXFP4 filtering with two query pairs sharing each KV TMA tile.
-
-Four math warpgroups consume independent accumulators. Both MMA groups must
-finish before releasing shared KV; Q scales require WAR and visibility barriers.
-K2 emits four thresholded candidate banks without materializing dense logits.
-"""
+"""H64 block-scaled K2 with two query pairs sharing each KV tile.
+Both MMA groups must finish before releasing KV or overwriting shared Q scales."""
 
 from .fp4_safe_filter import FP4PrefillMQALogitsKernel as _BaseKernel
 from .fp4_safe_filter import (
-    Float4E2M1FN,
     Float8E8M0FNU,
     IndexerPipelineTmaAsync,
     _RND_RN,
@@ -58,14 +53,13 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         if not (
-            self.native_lowp
-            and self.num_heads == 64
+            self.num_heads == 64
             and self.N == 128
             and self.mode == "filter"
             and self.remove_online_sf_transpose
         ):
             raise ValueError(
-                "shared KV requires H64 native MXFP4 and prepared KV scales"
+                "shared KV requires H64 filtering and prepared block scales"
             )
         # Two independent N128 MMA groups own disjoint query pairs. Their
         # accumulator lifetime remains independent; KV is released jointly.
@@ -87,9 +81,9 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
     @cute.jit
     def __call__(
         self,
-        kv: cute.Tensor,  # KV: [num_kv_tokens, head_dim/2] uint8 (FP4 packed)
+        kv: cute.Tensor,
         kv_scales: cute.Tensor,  # [num_kv_tokens] int32 (4 UE8M0 packed per token)
-        b: cute.Tensor,  # Q: [N, head_dim/2, num_q_blocks] uint8 (FP4 packed)
+        b: cute.Tensor,
         sf_q: cute.Tensor,  # Q SF: [N_padded, num_q_blocks] int32 (4 UE8M0 per token)
         weights: cute.Tensor,  # [N, num_q_blocks] epi_dtype (cast by host wrapper)
         logits: cute.Tensor,  # [num_q_tokens, logits_stride]
@@ -103,15 +97,9 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
         num_kv_tokens: cutlass.Int32,
         stream: cuda.CUstream,
     ):
-        half_head_dim = self.head_dim // 2  # FP4 packed bytes per row
-
-        # Recast KV to FP4. Each uint8 byte becomes 2 FP4 elements,
-        # so layout positions and the iterator scale accordingly.
-        kv_fp4 = cute.recast_tensor(kv, Float4E2M1FN)
-
-        # Q (b) was passed as uint8 (FP4-packed bytes); recast to FP4 so MMA
-        # type inference and TMA descriptors are correct.
-        b = cute.recast_tensor(b, Float4E2M1FN)
+        row_bytes = self.head_dim * self.input_dtype.width // 8
+        keys = cute.recast_tensor(kv, self.input_dtype)
+        b = cute.recast_tensor(b, self.input_dtype)
         if cutlass.const_expr(self.interleaved_queries):
             # TMA interleaves query pairs directly; no Q copy or extra kernel.
             b = cute.make_tensor(
@@ -132,7 +120,7 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
             (self.block_kv, self.head_dim, num_kv_blocks),
             stride=(self.head_dim, 1, self.block_kv * self.head_dim),
         )
-        a = cute.make_tensor(kv_fp4.iterator, kv_layout)
+        a = cute.make_tensor(keys.iterator, kv_layout)
 
         # SF KV view: int32 (4 UE8M0 packed), contiguous per token.
         # [block_kv, num_kv_blocks] stride (1, block_kv)
@@ -234,9 +222,7 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
 
         b_copy_size = cute.size_in_bytes(b_dtype, b_smem_layout)
         w_copy_size = self.N * self.weight_bytes
-        # Per KV block (FP4):
-        #   block_kv * (head_dim/2) bytes data + block_kv * 4 bytes SF
-        self.num_kv_sf_tma_bytes = self.block_kv * half_head_dim + self.block_kv * 4
+        self.num_kv_sf_tma_bytes = self.block_kv * row_bytes + self.block_kv * 4
         # The Q pipeline barrier counts Q, weights and N packed int32 scale words.
         sf_q_tma_bytes = self.N * 4
         self.num_q_tma_bytes = 2 * (

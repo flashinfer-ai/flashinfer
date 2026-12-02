@@ -209,7 +209,7 @@ class ThrowawayTopK:
         ):
             raise ValueError("missing quantization scales")
         if self.qkv_dtype == "fp8" and (
-            k_scale.shape != (n,) or k_scale.dtype != torch.float32
+            k_scale.shape != (k.shape[0],) or k_scale.dtype != torch.float32
         ):
             raise ValueError("FP8 key scales must be FP32 [N]")
         tensors = (
@@ -296,8 +296,8 @@ class ThrowawayTopK:
             prepare_stages(
                 self,
                 dict(
-                    q=q,
-                    k=k,
+                    q=q.view(torch.uint8) if q.dtype == torch.int8 else q,
+                    k=k.view(torch.uint8) if k.dtype == torch.int8 else k,
                     weights=weights,
                     starts=starts,
                     ends=ends,
@@ -352,6 +352,29 @@ class ThrowawayTopK:
         dsv4 = policy.get("dsv4", False)
         if dsv4 and (heads != 64 or top_k not in (512, 1024)):
             raise ValueError("DS-V4 policy requires H64/K512 or K1024")
+        sms = torch.cuda.get_device_properties(q.device).multi_processor_count
+        from flashinfer.utils import get_compute_capability
+
+        sm100 = get_compute_capability(q.device) == (10, 0)
+        shared_block_fp8 = (
+            self.qkv_dtype == "mxfp8"
+            and not deterministic
+            and not sort
+            and n % 128 == 0
+            and m >= 4 * sms
+            and not policy.get("publish_blocks")
+            and sm100
+        )
+        shared_native_h32 = (
+            shared_block_fp8
+            and heads == 32
+            and top_k == 512
+            and m % 8 == 0
+            and (native_bf16 or native_fp16)
+            and policy.get("shared_kv_queries", True)
+            and policy.get("kv_pairing", True)
+            and policy.get("prepare_kv_scales", True)
+        )
         # K1 refreshes UTCCP scales per run; K2 reuses them to avoid
         # repeated shared-memory transposes within these shape ranges.
         glm_prepare_sf = (
@@ -362,7 +385,9 @@ class ThrowawayTopK:
                 or (top_k == 2048 and 32 * top_k <= n <= 128 * top_k)
             )
         )
-        glm_prepare_sf = policy.get("prepare_kv_scales", glm_prepare_sf)
+        glm_prepare_sf = policy.get(
+            "prepare_kv_scales", glm_prepare_sf or shared_native_h32
+        )
         dsv32_prepare_sf = (
             heads == 64
             and top_k == 2048
@@ -634,8 +659,15 @@ class ThrowawayTopK:
         )
         kb, qb = k.view(torch.uint8), q.view(torch.uint8)
         safe = math_mode == "relu_fast" and self.qkv_dtype != "mxfp8"
-        # MXFP8 QK values include per-32-element scales. FP4 integer-ReLU
-        # proofs do not apply; use the general FP32 ReLU path.
+        # Block-scaled MXFP8 uses strict ReLU. Unscaled D128 E4M3 dots can double safely,
+        # and BF16 weights, including subnormals, halve exactly in FP32.
+        prepare_filter_weights = (
+            sm100
+            and self.qkv_dtype == "fp8"
+            and math_mode == "relu_strict"
+            and weights.dtype == torch.bfloat16
+            and heads in (32, 64)
+        )
         if self.qkv_dtype == "fp8":
             gemm_inputs = (kb, k_scale, qb.reshape(-1, 128), weights.reshape(-1))
             filter_q = gemm_inputs[2]
@@ -656,7 +688,9 @@ class ThrowawayTopK:
                 kb,
                 k_scale,
                 filter_q,
-                prepared_weights if safe else weights.reshape(-1),
+                prepared_weights
+                if safe or prepare_filter_weights
+                else weights.reshape(-1),
             )
             # K1 publishes retained samples directly through the unused candidate argument.
             sample_candidates = self.upper_samples
@@ -736,7 +770,6 @@ class ThrowawayTopK:
                 )
 
         dtype = DTYPES[logits_dtype]
-        sms = torch.cuda.get_device_properties(q.device).multi_processor_count
         tail = (starts, ends, self._threshold_storage, self.counts)
         scoring_tail = (
             starts,
@@ -890,6 +923,7 @@ class ThrowawayTopK:
             dsv4=dsv4,
             pdl=self.pdl,
             exhaustive=exhaustive,
+            prepare_filter_weights=prepare_filter_weights,
             native_bf16=native_bf16,
             native_fp16=native_fp16,
             cache_native_weights=short_publisher,
@@ -920,22 +954,29 @@ class ThrowawayTopK:
         glm_dual_kv = (
             heads == 32 and top_k == 512 and n >= 64 * top_k
         ) or q8192_glm_dual_kv
-        glm_dual_kv = policy.get("kv_pairing", glm_dual_kv)
+        glm_dual_kv = policy.get("kv_pairing", glm_dual_kv or shared_native_h32)
         glm_kv_parts = (
             2 if heads == 32 and self.qkv_dtype == "fp8" and n >= 32 * top_k else 1
         )
         self.glm_kv_parts = glm_kv_parts
-        # Sharing a KV tile across two query pairs amortizes TMA work for
-        # at least 512 KV tiles. Require a full persistent query wave and prepared
-        # block scales; the small-query and default FP32 paths keep their layout.
-        shared_kv_queries = (
-            (native_bf16 or native_fp16)
+        native_shared = (
+            (native_bf16 or native_fp16) and self.qkv_dtype == "mxfp4" and n >= 65536
+        )
+        strict_shared = (
+            shared_block_fp8 and dsv4 and math_mode == "relu_strict" and m % 4 == 0
+        )
+        native_block_fp8 = (
+            shared_block_fp8
+            and (native_bf16 or native_fp16)
+            and weights.dtype == torch.float32
+            and m % 4 == 0
+        )
+        shared_kv_queries = shared_native_h32 or (
+            (native_shared or strict_shared or native_block_fp8)
             and heads == 64
-            and self.qkv_dtype == "mxfp4"
             and (dsv4 or prepare_kv_sf)
             and m >= 4 * sms
-            and n >= 512 * 128
-            and torch.cuda.get_device_capability(q.device) == (10, 0)
+            and sm100
         )
         shared_kv_queries = policy.get("shared_kv_queries", shared_kv_queries)
         self.shared_kv_queries = shared_kv_queries
@@ -962,7 +1003,7 @@ class ThrowawayTopK:
             and m % 4 == 0
             and n >= 128 * 128
             and n % 128 == 0
-            and torch.cuda.get_device_capability(q.device) == (10, 0)
+            and sm100
         )
         self.shared_fp8_queries = shared_fp8_queries
         # Validated ends fit N; aligned N contains every complete 128-key tile.
@@ -1000,7 +1041,7 @@ class ThrowawayTopK:
                 if heads in (4, 32)
                 else (len(filter_args) - 9, len(filter_args) - 4),
             ),
-            safe,
+            safe or prepare_filter_weights,
             8,
             q8192_glm_dual_kv=q8192_glm_dual_kv,
             q8192_pair_queries=glm_pair,
@@ -1032,7 +1073,10 @@ class ThrowawayTopK:
                 == 0
             ),
             heads=heads,
+            monotone_starts=sm100 and bool(policy.get("monotone_starts")),
+            split_block_epilogue=sm100,
             narrow_h4_tile=heads == 4
+            and not (sm100 and strict_fp8_fp32 and m >= 32 * sms and m % 32 == 0)
             and (
                 n >= 128 * top_k
                 or (strict_fp8_fp32 and m <= 8 * sms)
@@ -1160,9 +1204,9 @@ class ThrowawayTopK:
             and m >= 8192
             and 65536 <= n <= 524288
         )
-        parallel_blocks = publisher_narrow and n <= 262144 and self.pdl
+        blocks_first = publisher_narrow and n <= 262144 and self.pdl
         capacity_policy = (
-            dict(candidate_cols=self.candidates.shape[1])
+            dict(candidate_cols=self.candidates.shape[1], compact_h4=sm100 and heads == 4)
             if compile_selection is compile_precounted_selector
             else {}
         )
@@ -1198,7 +1242,6 @@ class ThrowawayTopK:
             capacity_policy["native_bf16"] = native_bf16
             capacity_policy["bank_local"] = short_publisher
             capacity_policy["narrow_cache"] = publisher_narrow
-            capacity_policy["producer_complete"] = parallel_blocks
         # Use the smaller K3 CTA for K512 because live rows may be much shorter than capacity.
         det_cross = (
             deterministic
@@ -1213,19 +1256,18 @@ class ThrowawayTopK:
 
             banks = 4 if compile_selection is compile_precounted_selector else 8
             selector = compile_call(
-                CandidateSelector(
-                    top_k,
-                    window_rows,
-                    qtile,
-                    banks,
-                    dtype,
-                    short_publisher,
-                    self.pdl,
-                    row_readiness,
-                    sort=sort,
-                    local_bitmap=bool(policy.get("packed_windows")),
-                ),
+                CandidateSelector,
                 select_args,
+                top_k,
+                ((window_rows + 8191) // 8192) * 8192,
+                qtile,
+                banks,
+                dtype,
+                short_publisher,
+                self.pdl,
+                row_readiness,
+                sort=sort,
+                local_bitmap=bool(policy.get("packed_windows")),
             )
         else:
             selector = compile_selection(
@@ -1236,7 +1278,7 @@ class ThrowawayTopK:
                 qtile,
                 True,
                 **capacity_policy,
-                **({"det_capacity": n, "sort": sort} if det_cross else {}),
+                **({"det_capacity": ((n + 8191) // 8192) * 8192, "sort": sort} if det_cross else {}),
                 exhaustive=exhaustive,
                 pro_short=(dsv4 and top_k == 1024 and window_rows < 32 * top_k),
                 compact=(heads == 32 or dsv4),
@@ -1364,14 +1406,14 @@ class ThrowawayTopK:
                 torch.zeros_like(starts) if policy.get("packed_windows") else starts,
             )
             fn = compile_block_selector(
-                dtype, block_columns, 6 * sms if parallel_blocks else 0, deterministic
+                dtype, block_columns, deterministic=deterministic
             )
             block_stages = []
             for begin in range(0, m, 65528):
                 chunk = tuple(arg[begin : begin + 65528] for arg in block_args)
                 launch = KernelLaunch(fn, testing.JitArguments(*chunk), chunk[2])
                 block_stages.append(("K3.blocks", launch))
-            if parallel_blocks:
+            if blocks_first:
                 self.stages[2:2] = block_stages
             else:
                 self.stages.extend(block_stages)

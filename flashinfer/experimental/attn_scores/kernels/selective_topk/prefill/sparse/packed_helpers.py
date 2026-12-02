@@ -382,12 +382,8 @@ def find_cross256_cursors(
     pad_count,
     cancel_pad: cutlass.Constexpr,
 ):
-    """Scan a 256-bin histogram with warp 0, without a barrier.
-
-    Lane l owns bins 8l..8l+7. Bins become bias plus the count above them;
-    the crossing lane publishes RES_B, RES_M, RES_ABOVE and tie_cnt[1].
-    cancel_pad subtracts padding from next_hist[0] when the crossing bin is 0.
-    """
+    """Warp 0 converts counts into biased descending cursors and publishes the crossing bin.
+    When bin zero crosses, cancel_pad removes padding from its next-pass count."""
     if tidx < cutlass.Int32(32):
         lane = tidx
         row_addr = saddr + lane * cutlass.Int32(32)
@@ -441,11 +437,7 @@ STATIC_WORDS = 128  # Shared-memory control region.
 
 @dsl_user_op
 def _smem_addr_reg__reg(addr, *, loc=None, ip=None):
-    """Keep a CTA-shared byte address in one register.
-
-    The non-duplicable asm result prevents repeated shared-window address
-    materialization in divergent blocks.
-    """
+    """Keep the CTA-shared byte address in a register across divergent blocks."""
     return cutlass.Int32(
         llvm.inline_asm(
             T.i32(),
@@ -463,10 +455,7 @@ def _smem_addr_reg__reg(addr, *, loc=None, ip=None):
 
 @dsl_user_op
 def _red_shared_add1__reg(addr, *, loc=None, ip=None):
-    """Increment a shared histogram bin without returning the previous count.
-
-    Uses red.shared with relaxed CTA ordering and an Int32 byte address.
-    """
+    """Increment a shared histogram bin with relaxed CTA ordering."""
     llvm.inline_asm(
         res=None,
         operands_=[addr.ir_value(loc=loc, ip=ip)],

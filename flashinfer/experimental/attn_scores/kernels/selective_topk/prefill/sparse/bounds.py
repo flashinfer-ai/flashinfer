@@ -1,5 +1,13 @@
 # Copyright (c) 2026 by FlashInfer team.
-# Licensed under the Apache License, Version 2.0.
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+# http://www.apache.org/licenses/LICENSE-2.0
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Publish causal and candidate-domain bounds in one launch."""
 
 import cutlass
@@ -7,6 +15,7 @@ import cutlass.cute as cute
 import cuda.bindings.driver as cuda
 
 from ....selective_prefill_metadata import SelectivePrefillMetadata
+from .validation import load_four
 
 
 class SparseSelectivePrefillMetadata(SelectivePrefillMetadata):
@@ -97,3 +106,92 @@ class SparseSelectivePrefillMetadata(SelectivePrefillMetadata):
 
         if block == 0 and lane == 0 and bad != 0:
             cute.arch.atomic_or(error.iterator.llvm_ptr, cutlass.Int32(16), sem="relaxed", scope="gpu")
+
+
+class CompleteCandidateBounds:
+    def __init__(self, top_k):
+        self.top_k = top_k
+
+    @cute.jit
+    def __call__(
+        self,
+        active,
+        owners,
+        prefix,
+        row_ends,
+        starts,
+        ends,
+        score_ends,
+        blocks,
+        error,
+        enabled: cutlass.Int32,
+        stream: cuda.CUstream,
+    ):
+        self.publish(
+            active,
+            owners,
+            prefix,
+            row_ends,
+            starts,
+            ends,
+            score_ends,
+            blocks,
+            error,
+            enabled,
+        ).launch(
+            grid=(cute.ceil_div(ends.shape[0], 4), 1, 1),
+            block=(128, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def publish(
+        self,
+        active,
+        owners,
+        prefix,
+        row_ends,
+        starts,
+        ends,
+        score_ends,
+        blocks,
+        error,
+        enabled,
+    ):
+        row = 4 * cute.arch.block_idx()[0] + cute.arch.warp_idx()
+        lane = cute.arch.lane_idx()
+        if row < ends.shape[0]:
+            owner = owners[row]
+            start = prefix[active[1]]
+            length = cutlass.Int32(0)
+            bad = cutlass.Int32(0)
+            if owner >= 0:
+                start = prefix[owner]
+                raw = row_ends[row]
+                length = min(prefix[owner + 1] - start, max(0, raw))
+                bad = cutlass.Int32(raw != length)
+            end = start + length
+            if length > 0 and enabled != 0:
+                count = cute.ceil_div(length, 8)
+                for base in cutlass.range(0, 2048, 128, unroll=4):
+                    col = base + lane * 4
+                    values = load_four(blocks.iterator, cutlass.Int64(row) * 2048 + col)
+                    for j in cutlass.range_constexpr(4):
+                        want = col + j if col + j < count else cutlass.Int32(2147483647)
+                        bad = bad | cutlass.Int32(values[j] != want)
+                bad = cute.arch.warp_redux_sync(bad, "max")
+            if lane == 0:
+                starts[row] = start
+                ends[row] = end if enabled != 0 and bad == 0 else start
+                # K2 bounds a query tile by its last row. Keep the scoring
+                # bounds monotone even when K3 must suppress an invalid row.
+                score_ends[row] = (
+                    end if enabled != 0 and end - start > self.top_k else start
+                )
+                if bad != 0 and enabled != 0:
+                    cute.arch.atomic_or(
+                        error.iterator.llvm_ptr,
+                        cutlass.Int32(32),
+                        sem="relaxed",
+                        scope="gpu",
+                    )

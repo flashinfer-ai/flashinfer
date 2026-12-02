@@ -172,7 +172,9 @@ def test_selective_aligned_extent_invalid_prefix_fails_closed_on_replay():
         num_keys=keys,
         device="cuda",
     )
+    op.repair_error.fill_(32)
     op.plan(qo, kv, num_query_rows=rows)
+    assert op.repair_error.item() == 0
     op.prepare_pool(k, k_scale=scales)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -200,9 +202,11 @@ def test_selective_aligned_extent_invalid_prefix_fails_closed_on_replay():
             scores[row, selected].sort().values, scores[row, :end].sort().values
         )
     kv[-1] = 256
+    op.repair_error.fill_(32)
     graph.replay()
     torch.cuda.synchronize()
     assert op.error.item() & 4
+    assert op.repair_error.item() == 0
     assert torch.all(result == -1)
 
 
@@ -1190,11 +1194,20 @@ def test_cutedsl_precision_modes_against_oracle(
 
 
 def _check_cutedsl_precision_case(
-    encoding, math_mode, logits_dtype, weights_dtype, heads, top_k, ratio, deterministic
+    encoding,
+    math_mode,
+    logits_dtype,
+    weights_dtype,
+    heads,
+    top_k,
+    ratio,
+    deterministic,
+    *,
+    rows=64,
 ):
     """Exactly representable operands expose block scaling and lowp accumulation."""
     _blackwell()
-    rows, keys = 64, 4096
+    keys = 4096
     torch.manual_seed(613)
     q = torch.zeros((rows, heads, 128), device="cuda", dtype=torch.float32)
     q[:, :, 0] = 1
@@ -1289,6 +1302,83 @@ def _check_cutedsl_precision_case(
     graph.replay()
     torch.cuda.synchronize()
     check(replay)
+    return op
+
+
+@pytest.mark.parametrize(
+    "heads,mode,weights_dtype",
+    [
+        (32, "native_bf16", torch.bfloat16),
+        (32, "native_fp16", torch.bfloat16),
+        (64, "relu_strict", torch.bfloat16),
+        (64, "native_bf16", torch.float32),
+        (64, "native_fp16", torch.float32),
+    ],
+)
+def test_mxfp8_shared_query_filter(heads, mode, weights_dtype):
+    _blackwell()
+    if torch.cuda.get_device_capability() != (10, 0):
+        pytest.skip("shared block-scaled filtering requires SM100")
+    rows = 8 * (
+        (
+            torch.cuda.get_device_properties(
+                torch.cuda.current_device()
+            ).multi_processor_count
+            + 1
+        )
+        // 2
+    )
+    op = _check_cutedsl_precision_case(
+        "mxfp8", mode, torch.float32, weights_dtype, heads, 512, 4, False, rows=rows
+    )
+    assert op._capacity_plan._engine.shared_kv_queries
+
+
+@pytest.mark.parametrize("keys", [2048, 8192])
+def test_strict_fp8_bf16_subnormal_weight_order(keys):
+    _blackwell()
+    rows, heads, k = 64, 32, 512
+    q = torch.zeros((rows, heads, 128), device="cuda")
+    q[:, 0, 0] = q[:, 1, 1] = 128
+    q = q.to(torch.float8_e4m3fn)
+    key = torch.zeros((keys, 128), device="cuda")
+    key[::2, 0], key[1::2, 1] = 3, 1
+    key = key.to(q.dtype)
+    bits = torch.zeros((rows, heads), device="cuda", dtype=torch.int16)
+    bits[:, 0], bits[:, 1] = 1, 2
+    weights = bits.view(torch.bfloat16)
+    scales = torch.ones(keys, device="cuda")
+    op = FP8MQATopKWrapper(
+        backend="cutedsl",
+        device="cuda",
+        max_chunk_size=rows,
+        max_batch_size=1,
+        max_context_length=keys * 4,
+        num_keys=keys,
+        num_heads=heads,
+        top_k=k,
+        compression_ratio=4,
+        weights_dtype=weights.dtype,
+        math_mode="relu_strict",
+    )
+    op.plan(
+        torch.tensor([0, rows], device="cuda", dtype=torch.int32),
+        torch.tensor([0, keys * 4], device="cuda", dtype=torch.int32),
+    )
+    op.run(q, weights, key, k_scale=scales)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        indices = op.run(q, weights, key, k_scale=scales)
+    for first_weight, parity in ((1, 0), (0, 1)):
+        bits[:, 0] = first_weight
+        graph.replay()
+        ends = (keys * 4 - rows + torch.arange(1, rows + 1, device="cuda")) // 4
+        assert (
+            (indices >= 0) & (indices < ends[:, None]) & (indices % 2 == parity)
+        ).all()
+        ordered = indices.sort(dim=1).values
+        assert (ordered[:, 1:] != ordered[:, :-1]).all()
+        assert op.error.item() == op.repair_error.item() == 0
 
 
 @pytest.mark.parametrize("logits_dtype", [torch.float16, torch.bfloat16, torch.float32])
@@ -1297,7 +1387,12 @@ def test_shared_fp8_filter_against_oracle(logits_dtype):
     _blackwell()
     if torch.cuda.get_device_capability() != (10, 0):
         pytest.skip("shared-KV query tiles require SM100")
-    rows = 4 * torch.cuda.get_device_properties(0).multi_processor_count
+    rows = (
+        4
+        * torch.cuda.get_device_properties(
+            torch.cuda.current_device()
+        ).multi_processor_count
+    )
     keys, heads, top_k = 65536, 64, 512
     torch.manual_seed(622)
     q = torch.zeros((rows, heads, 128), device="cuda")
@@ -1663,7 +1758,12 @@ def test_shared_mxfp4_filter_graph_matches_oracle():
     _blackwell()
     if torch.cuda.get_device_capability() != (10, 0):
         pytest.skip("shared-KV query tiles require SM100")
-    rows = 4 * torch.cuda.get_device_properties(0).multi_processor_count
+    rows = (
+        4
+        * torch.cuda.get_device_properties(
+            torch.cuda.current_device()
+        ).multi_processor_count
+    )
     heads, keys, top_k = 64, 65536, 512
     torch.manual_seed(623)
     q = torch.zeros((rows, heads, 64), device="cuda", dtype=torch.uint8)
@@ -2648,9 +2748,14 @@ def test_candidate_configuration_rejected(invalid):
 
 
 def _short_candidate_input(
-    math_mode, weights_dtype, *, publish=False, keys=4096, logits_dtype=torch.float32
+    math_mode,
+    weights_dtype,
+    *,
+    publish=False,
+    keys=4096,
+    logits_dtype=torch.float32,
+    rows=16,
 ):
-    rows = 16
     torch.manual_seed(7325)
     q = torch.randint(0, 256, (rows, 32, 64), dtype=torch.uint8, device="cuda")
     k = torch.randint(0, 256, (keys, 64), dtype=torch.uint8, device="cuda")
@@ -2720,6 +2825,156 @@ def _check_short_candidate(
 
 
 @pytest.mark.parametrize(
+    "mode,weight,logit",
+    [
+        ("native_bf16", torch.bfloat16, torch.bfloat16),
+        ("native_bf16", torch.float32, torch.float16),
+        ("native_fp16", torch.bfloat16, torch.float32),
+        ("native_fp16", torch.float32, torch.float16),
+        ("relu_strict", torch.float32, torch.float32),
+        ("relu_strict", torch.bfloat16, torch.bfloat16),
+    ],
+)
+def test_complete_candidate_prefix_graph_replay(mode, weight, logit):
+    _blackwell()
+    if torch.cuda.get_device_capability() != (10, 0):
+        pytest.skip("complete candidate scoring requires SM100")
+    rows = 8 * (
+        (
+            torch.cuda.get_device_properties(
+                torch.cuda.current_device()
+            ).multi_processor_count
+            + 1
+        )
+        // 2
+    )
+    op, q, k, w, qs, ks, blocks, ends = _short_candidate_input(
+        mode, weight, logits_dtype=logit, rows=rows
+    )
+    assert op._capacity_plan._complete_candidates
+    args = dict(q_scale=qs, k_scale=ks, candidate_blocks=blocks)
+    op.run(q, w, k, **args)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = op.run(q, w, k, **args)
+    sample = torch.tensor([0, 1, 7, rows - 1], device="cuda")
+
+    def check():
+        _check_short_candidate(
+            output[sample],
+            q[sample],
+            k,
+            w[sample],
+            mode,
+            ends[sample],
+            logits_dtype=logit,
+        )
+
+    graph.replay()
+    check()
+    blocks[3, 1] = 0
+    blocks[8, -1] = 0
+    output.fill_(-2)
+    graph.replay()
+    assert (output[[3, 8]] == -1).all() and op.repair_error.item() & 32
+    check()
+    blocks[3, 1] = 1
+    blocks[8, -1] = 2147483647
+    op.repair_error.zero_()
+    graph.replay()
+    assert (output[[3, 8]] >= 0).all() and op.repair_error.item() == 0
+    q.zero_()
+    ks[:1024].fill_(255)
+    graph.replay()
+    assert ((output >= 1024) & (output < ends[:, None])).all()
+
+
+def test_complete_candidate_packed_ragged_graph():
+    _blackwell()
+    if torch.cuda.get_device_capability() != (10, 0):
+        pytest.skip("complete candidate scoring requires SM100")
+    rows = 8 * (
+        (
+            torch.cuda.get_device_properties(
+                torch.cuda.current_device()
+            ).multi_processor_count
+            + 1
+        )
+        // 2
+    )
+    mode = "native_bf16"
+    _, q, key, weights, qs, _, blocks, _ = _short_candidate_input(
+        mode, torch.bfloat16, logits_dtype=torch.bfloat16, rows=rows
+    )
+    k = torch.cat((key, key.flip(0)))
+    ks = torch.full((len(k), 4), 124, device="cuda", dtype=torch.uint8)
+    op = FP8MQATopKWrapper(
+        device="cuda",
+        model_config="DS-V4.1-Flash",
+        num_heads=32,
+        top_k=512,
+        compression_ratio=1,
+        max_context_length=len(key),
+        max_chunk_size=rows,
+        max_batch_size=2,
+        num_keys=len(k),
+        qkv_dtype="mxfp4",
+        logits_dtype=torch.bfloat16,
+        weights_dtype=torch.bfloat16,
+        math_mode=mode,
+        candidate_capacity=2048,
+    )
+    columns = torch.arange(2048, dtype=torch.int32, device="cuda")[None, :]
+
+    def plan(split, n0, n1):
+        ends = torch.cat(
+            (
+                torch.arange(n0 - split + 1, n0 + 1, device="cuda"),
+                torch.arange(n1 - rows + split + 1, n1 + 1, device="cuda"),
+            )
+        )
+        blocks.copy_(torch.where(columns * 8 < ends[:, None], columns, 2147483647))
+        op.plan(
+            torch.tensor([0, split, rows], device="cuda", dtype=torch.int32),
+            torch.tensor([0, n0, n0 + n1], device="cuda", dtype=torch.int32),
+        )
+        return ends
+
+    split, n0, n1 = rows // 3, len(key) - 5, len(key) - 11
+    ends = plan(split, n0, n1)
+    args = dict(k_scale=ks, q_scale=qs, candidate_blocks=blocks)
+    op.run(q, weights, k, **args)
+    assert op._capacity_plan._complete_candidates
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = op.run(q, weights, k, **args)
+
+    def check():
+        for indices, pool in (
+            ([0, split - 1], k[:n0]),
+            ([split, rows - 1], k[n0 : n0 + n1]),
+        ):
+            _check_short_candidate(
+                out[indices],
+                q[indices],
+                pool,
+                weights[indices],
+                mode,
+                ends[indices],
+                logits_dtype=torch.bfloat16,
+            )
+
+    graph.replay()
+    check()
+    split, n0, n1 = rows // 2 + 1, len(key) - 3, len(key) - 19
+    ends = plan(split, n0, n1)
+    blocks[split + 2, 1] = 0
+    graph.replay()
+    assert op.repair_error.item() & 32 and (out[split + 2] == -1).all()
+    check()
+
+
+@pytest.mark.parametrize(
     "mode,weight",
     [
         ("native_bf16", torch.bfloat16),
@@ -2752,6 +3007,17 @@ def test_candidate_pools_share_scratch_and_replay(mode, weight):
     graph.replay()
     _check_short_candidate(a, q, pools[0], w, mode, ends)
     _check_short_candidate(b, q, pools[1], w, mode, ends)
+    from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.sparse.compile import (
+        _compile_score,
+    )
+
+    del graph
+    op.clear_pools()
+    prior = _compile_score.cache_info()
+    op.prepare_pool(pools[1], k_scale=ks)
+    assert _compile_score.cache_info().hits >= prior.hits + 3
+    assert _compile_score.cache_info().misses == prior.misses
+    _check_short_candidate(run(pools[1]), q, pools[1], w, mode, ends)
 
 
 @pytest.mark.parametrize(
@@ -2899,8 +3165,8 @@ def test_candidate_k1_validation_full_table(mode, weight, pdl):
     blocks[:, -1] = keys // 8 - 1
     valid = blocks.clone()
     op = ThrowawayTopK(
-        q,
-        k,
+        q.view(torch.int8) if pdl else q,
+        k.view(torch.int8) if pdl else k,
         w,
         torch.zeros_like(ends),
         ends,
@@ -2927,7 +3193,7 @@ def test_candidate_k1_validation_full_table(mode, weight, pdl):
     ):
         blocks.copy_(valid)
         blocks[0, column] = value
-        output[0].fill_(37)
+        output.fill_(-2)
         op.candidate_error.zero_()
         graph.replay()
         assert (output[0] == -1).all()
@@ -3154,7 +3420,8 @@ def test_strict_fp8_compact_domain_rank_dtype(model, deterministic, keys):
         expected = torch.arange(k, device="cuda", dtype=torch.int32).expand(rows, k)
         assert torch.equal(indices.sort(dim=-1).values, expected)
     elif wide:
-        assert (indices >= keys // 2).all()
+        ends = keys - rows + torch.arange(1, rows + 1, device="cuda")
+        assert ((indices >= keys // 2) & (indices < ends[:, None])).all()
     else:
         assert ((indices >= 0) & (indices < keys)).all()
     assert op.error.item() == op.repair_error.item() == 0
@@ -4095,7 +4362,42 @@ def test_selective_production_supplied_rows(model, n, precision, live_q):
     check_rows_past()
 
 
-@pytest.mark.parametrize("rows,keys", [(16, 32768), (2048, 2048)])
+def test_raw_h4_replay_with_nonmonotone_starts():
+    _blackwell()
+    from flashinfer.experimental.attn_scores.kernels.selective_topk.api import (
+        ThrowawayTopK,
+    )
+
+    rows, keys, top_k = 64, 8192, 512
+    q = torch.ones(rows, 4, 128, device="cuda").to(torch.float8_e4m3fn)
+    k = torch.ones(keys, 128, device="cuda").to(q.dtype)
+    scale = torch.ones(keys, device="cuda")
+    scale[:top_k] = 2
+    starts = torch.zeros(rows, device="cuda", dtype=torch.int32)
+    op = ThrowawayTopK(
+        q,
+        k,
+        torch.ones(rows, 4, device="cuda"),
+        starts,
+        torch.full_like(starts, keys),
+        k_scale=scale,
+        top_k=top_k,
+        math_mode="native_fp16",
+    )
+    op.run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = op.run()
+    expected = torch.arange(top_k, device="cuda", dtype=torch.int32)
+    for offset in (256, 0):
+        starts[0] = offset
+        output.fill_(-2)
+        graph.replay()
+        assert torch.equal(output[1:].sort(dim=1).values, expected.expand(rows - 1, -1))
+        assert ((output[0] >= offset) & (output[0] < keys)).all()
+
+
+@pytest.mark.parametrize("rows,keys", [(16, 32768), (2048, 2048), (8192, 65536)])
 def test_raw_publisher_visible_scores_and_scale_replay(rows, keys):
     _blackwell()
     from flashinfer.experimental.attn_scores.kernels.selective_topk.api import (
@@ -4107,7 +4409,9 @@ def test_raw_publisher_visible_scores_and_scale_replay(rows, keys):
     qs = torch.full((rows, 32, 4), 124, dtype=torch.uint8, device="cuda")
     ks = torch.full((keys, 4), 124, dtype=torch.uint8, device="cuda")
     ends = torch.full((rows,), keys, dtype=torch.int32, device="cuda")
-    w = torch.ones(rows, 32, device="cuda")
+    native = keys == 65536
+    dtype = torch.bfloat16 if native else torch.float32
+    w = torch.ones(rows, 32, device="cuda", dtype=dtype)
     op = ThrowawayTopK(
         q,
         k,
@@ -4117,11 +4421,16 @@ def test_raw_publisher_visible_scores_and_scale_replay(rows, keys):
         q_scale=qs,
         k_scale=ks,
         top_k=512,
+        logits_dtype=dtype,
+        math_mode="native_bf16" if native else "relu_strict",
         compression_ratio=1,
         model_config="DS-V4.1-Flash",
         _filter_config={"publish_blocks": True},
         _score_ends=torch.full_like(ends, 512),
     )
+    if native:
+        order = [name for name, _ in op.stages]
+        assert order.index("K3.blocks") < order.index("K3")
     op.run()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -4133,6 +4442,7 @@ def test_raw_publisher_visible_scores_and_scale_replay(rows, keys):
         assert ((out >= start) & (out < start + keys // 2)).all()
         if keys > 16384:
             # The last visible block is mandatory, even if it has a low score.
+            assert (op.candidate_blocks[:, -1] == keys // 8 - 1).all()
             ids = op.candidate_blocks[:, :-1]
             assert ((ids >= start // 8) & (ids < (start + keys // 2) // 8)).all()
         else:
@@ -4204,7 +4514,8 @@ def test_candidate_reuses_previous_q_scale_storage():
     _check_short_candidate(out, q, k, w, "relu_strict", ends)
 
 
-def test_selective_native_fp16_nan_candidates_force_recovery():
+@pytest.mark.parametrize("sort", [False, True])
+def test_selective_native_fp16_nan_candidates_force_recovery(sort):
     _blackwell()
     from flashinfer.experimental.attn_scores.kernels.selective_topk.api import (
         ThrowawayTopK,
@@ -4227,6 +4538,7 @@ def test_selective_native_fp16_nan_candidates_force_recovery():
         model_config="DS-V4-Flash",
         math_mode="native_fp16",
         logits_dtype=torch.float16,
+        sort=sort,
     )
     op.stages[0][1].run()
     op.thresholds.fill_(65504)
@@ -4234,8 +4546,48 @@ def test_selective_native_fp16_nan_candidates_force_recovery():
         stage.run()
     assert (op.output >= 0).all() and (op.output < keys).all()
     assert (op.output % 32 != 0).all()
-    ordered = op.output.sort(1).values
+    assert op.recovery_queue[0].item() > 0
+    ordered = op.output if sort else op.output.sort(1).values
     assert (ordered[:, 1:] != ordered[:, :-1]).all()
+
+
+def test_deterministic_recovery_pads_short_row():
+    _blackwell()
+    from flashinfer.experimental.attn_scores.kernels.selective_topk.api import (
+        ThrowawayTopK,
+    )
+
+    rows, keys, top_k = 16, 16384, 512
+    q = torch.ones(rows, 64, 128, device="cuda").to(torch.float8_e4m3fn)
+    k = torch.ones(keys, 128, device="cuda").to(q.dtype)
+    scales = torch.ones(keys, device="cuda")
+    scales[35] = torch.nan
+    ends = torch.full((rows,), keys, device="cuda", dtype=torch.int32)
+    starts = torch.zeros_like(ends)
+    starts[0], ends[0] = 32, 32 + top_k - 1
+    op = ThrowawayTopK(
+        q,
+        k,
+        torch.ones(rows, 64, device="cuda"),
+        starts,
+        ends,
+        k_scale=scales,
+        top_k=top_k,
+        model_config="DS-V4-Flash",
+        math_mode="native_fp16",
+        logits_dtype=torch.float16,
+        deterministic=True,
+    )
+    op.run()
+    op.recovery_queue.zero_()
+    op.recovery_queue[0] = 1
+    op.recovery_counters.zero_()
+    op.counts[0] = 0
+    op.output[0].fill_(-2)
+    dict(op.stages)["K4"].run()
+    expected = torch.arange(32, 32 + top_k, device="cuda", dtype=torch.int32)
+    expected[-1] = -1
+    assert torch.equal(op.output[0], expected)
 
 
 @pytest.mark.parametrize(
@@ -4573,9 +4925,8 @@ def test_deterministic_sparse_recovery_partial_vectors():
     queue = ends.new_tensor([len(sizes), *range(len(sizes))])
     hints = torch.zeros_like(ends, dtype=torch.float32)
     args = scores, ends, torch.empty_like(ends), block_ids, output, output, hints, queue
-    selector = QueuedSelector(pdl=False)
-    selector.sms = torch.cuda.get_device_properties(scores.device).multi_processor_count
-    run = compile_call(selector, args)
+    sms = torch.cuda.get_device_properties(scores.device).multi_processor_count
+    run = compile_call(QueuedSelector, args, pdl=False, sms=sms)
     run(*args)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -4952,7 +5303,7 @@ def test_packed_prefill_pool_rebinding():
     with torch.cuda.graph(graph):
         op.plan(qo, kv, num_query_rows=rows)
         for k, scale, out in zip(keys, scales, outputs, strict=True):
-            op.run(q, weights, k, k_scale=scale, out=out)
+            op.run_scaled(q, (k, scale), weights, out=out)
     for ql, kl in (
         ([4, 4, 4, 4], [7000, 10000, 9000, 8000]),
         ([0, 8, 3, 5], [0, 12000, 8000, 11000]),
@@ -4961,8 +5312,16 @@ def test_packed_prefill_pool_rebinding():
         kv[1:].copy_(torch.tensor(kl, device="cuda").cumsum(0))
         graph.replay()
         for k, scale, out in zip(keys, scales, outputs, strict=True):
-            _check_selection(out, _rows(q, weights, k, scale, ql, kl, 4), 512)
+            reference = _rows(q, weights, k, scale, ql, kl, 4)
+            _check_selection(out, reference, 512)
+            op.prepare_pool(k, k_scale=scale)
+            _check_selection(op.run(q, weights, k, k_scale=scale), reference, 512)
         assert op.error.item() == op.repair_error.item() == 0
+    op.repair_error.fill_(32)
+    op.prepare_pool(keys[0], k_scale=scales[0])
+    assert op.repair_error.item() == 32
+    graph.replay()
+    assert op.repair_error.item() == 0
 
 
 @pytest.mark.parametrize("pool_capacity", [2304, 65536])
@@ -5010,6 +5369,14 @@ def test_packed_candidate_pipeline_replay(pool_capacity):
             q_scale=qs,
             candidate_blocks=publisher.candidate_blocks,
         )
+    single = FP8MQATopKWrapper(
+        **(options | dict(max_batch_size=1)), candidate_capacity=2048
+    )
+    local_k = torch.empty_like(keys[:pool_capacity])
+    local_s = torch.empty_like(ks[:pool_capacity])
+    single.prepare_pool(local_k, k_scale=local_s)
+    prefix = torch.arange(2, device="cuda", dtype=torch.int32)
+    block_ids = torch.arange(2048, device="cuda", dtype=torch.int32)
     for split, first_kv in ((0, n - 5), (5, n), (16, n - 5)):
         qo[1] = split
         kv[1] = first_kv
@@ -5020,28 +5387,27 @@ def test_packed_candidate_pipeline_replay(pool_capacity):
         assert (sparse >= 0).all()
         for op in (publisher, consumer):
             assert op.error.item() == op.repair_error.item() == 0
-    single = FP8MQATopKWrapper(
-        **(options | dict(max_batch_size=1, max_chunk_size=16)), candidate_capacity=2048
-    )
-    for i, length in enumerate((n - 5, n - 3)):
-        start = 0 if i == 0 else n - 5
-        rows_i = slice(16 * i, 16 * (i + 1))
-        # Pad the pool extent while keeping the request-local live prefix.
-        local_k = torch.zeros_like(keys[:pool_capacity])
-        local_s = torch.full_like(ks[:pool_capacity], 124)
-        local_k[:length].copy_(keys[start : start + length])
-        local_s[:length].copy_(ks[start : start + length])
-        prefix = torch.arange(2, device="cuda", dtype=torch.int32)
-        single.plan(prefix * 16, prefix * length)
-        ref = single.run(
-            q[rows_i],
-            w[rows_i],
-            local_k,
-            k_scale=local_s,
-            q_scale=qs[rows_i],
-            candidate_blocks=publisher.candidate_blocks[rows_i],
-        )
-        assert torch.equal(ref, sparse[rows_i])
+        for qb, qe, kb, ke in (
+            (0, split, 0, first_kv),
+            (split, rows, first_kv, 2 * n - 8),
+        ):
+            count, length = qe - qb, ke - kb
+            if count == 0:
+                continue
+            local_k[:length].copy_(keys[kb:ke])
+            local_s[:length].copy_(ks[kb:ke])
+            ends = length - count + torch.arange(1, count + 1, device="cuda")
+            blocks = torch.where(block_ids * 8 < ends[:, None], block_ids, 2147483647)
+            single.plan(prefix * count, prefix * length, num_query_rows=count)
+            ref = single.run(
+                q[qb:qe],
+                w[qb:qe],
+                local_k,
+                k_scale=local_s,
+                q_scale=qs[qb:qe],
+                candidate_blocks=blocks,
+            )
+            assert torch.equal(ref, sparse[qb:qe])
     for affected in ([0], [17], [0, 17]):
         bad = publisher.candidate_blocks.clone()
         bad[affected, 0] = -1
@@ -5058,8 +5424,19 @@ def test_packed_candidate_pipeline_replay(pool_capacity):
             candidate_blocks=publisher.candidate_blocks,
         )
         assert consumer.repair_error.item() & 0x20
+        sparse.fill_(-2)
         graph.replay()
         assert consumer.repair_error.item() == 0 and torch.equal(dense, sparse)
+    consumer.plan(qo[:2], kv[:2], num_query_rows=16)
+    consumer.run(
+        q[:16],
+        w[:16],
+        keys,
+        k_scale=ks,
+        q_scale=qs[:16],
+        candidate_blocks=publisher.candidate_blocks[:16],
+    )
+    assert int(consumer._capacity_plan._packed_kv_addresses[0]) == keys.data_ptr()
 
 
 def test_packed_mxfp8_scale_offsets_and_pool_rebinding():
@@ -5251,7 +5628,7 @@ def test_pool_rebinding_preserves_stage_subviews():
     stage = make_dataclass("Stage", ["arguments"])(testing.JitArguments(view))
     op = SimpleNamespace(
         _capacity=SimpleNamespace(max_chunk_size=4),
-        _candidate_capacity=0,
+        _sparse_candidates=False,
         _template_keys=src,
         _template_scales=scale,
         _template_engine=SimpleNamespace(output=view, stages=[("K2", stage)]),
@@ -5580,6 +5957,7 @@ def test_ds41_native_ordinary_selector_cache(monkeypatch, batch, pool, expected)
 @pytest.mark.parametrize(
     "model,keys_per_request,mode,encoding",
     [
+        ("GLM-5.3-Flash", 8192, "relu_strict", "mxfp4"),
         ("GLM-5.3-Flash", 16384, "relu_strict", "fp8"),
         ("DS-V4-Pro", 16384, "relu_strict", "fp8"),
         ("Kimi-K3.1-Pro", 65536, "native_bf16", "fp8"),
@@ -5660,3 +6038,333 @@ def test_row_sampling_query_threshold(query_rows):
         assert (policy["count_override"], policy["rank_sigma"]) == (
             (count, sigma) if query_rows >= 8192 else (0, 0.0)
         )
+
+
+@pytest.mark.parametrize(
+    "encoding,heads", [("fp8", 4), ("fp8", 32), ("mxfp8", 32), ("mxfp4", 32)]
+)
+def test_deepgemm_scaled_causal_ranges(encoding, heads):
+    _blackwell()
+    rows, keys, ratio = (64 if heads == 4 else 16), 768, 4
+    op = FP8MQATopKWrapper(
+        device="cuda",
+        max_chunk_size=rows,
+        max_batch_size=3,
+        max_context_length=3072,
+        num_keys=keys,
+        num_heads=heads,
+        top_k=512,
+        compression_ratio=ratio,
+        qkv_dtype=encoding,
+        math_mode="relu_strict",
+        deterministic=True,
+        sort=True,
+    )
+
+    def ints(data):
+        return torch.tensor(data, device="cuda", dtype=torch.int32)
+
+    q, w = (op.input_buffers()[name] for name in ("q", "weights"))
+    w.fill_(1)
+    if encoding == "mxfp4":
+        q.random_(256)
+        k = torch.randint(256, (keys, 64), device="cuda", dtype=torch.uint8)
+    else:
+        q.copy_(torch.randn(q.shape, device="cuda"))
+        k = torch.randn(keys, 128, device="cuda").to(q.dtype)
+    qs = None
+    if encoding == "fp8":
+        scale = torch.linspace(0.75, 1.25, keys, device="cuda")
+        scaled_q, kv = q, (k, scale)
+    else:
+        scale = torch.randint(125, 129, (keys, 4), device="cuda", dtype=torch.uint8)
+        qs = op.input_buffers()["q_scale"]
+        qs.view(torch.uint8).random_(125, 129)
+        scaled_q = (q.view(torch.int8) if encoding == "mxfp4" else q, qs)
+        kv = (
+            k.view(torch.int8) if encoding == "mxfp4" else k,
+            scale.view(torch.int32).flatten(),
+        )
+    bound_k, bound_scale = op._unpack_kv(kv)
+    assert bound_k.data_ptr() == k.data_ptr()
+    assert bound_scale.data_ptr() == scale.data_ptr()
+    assert torch.equal(bound_scale, scale)
+    assert "starts" not in op.input_buffers() and "ends" not in op.input_buffers()
+    op.prepare_pool(kv)
+    starts = ints([0] * rows)
+    ends = starts.clone()
+    qo, raw, phys = (ints([0] * 4) for _ in range(3))
+
+    def step(qlens, klens):
+        from itertools import accumulate
+
+        qo.copy_(ints(list(accumulate(qlens, initial=0))))
+        raw.copy_(ints(list(accumulate(klens, initial=0))))
+        offsets = list(accumulate((v // ratio for v in klens), initial=0))
+        phys.copy_(ints(offsets))
+        s, e = [], []
+        for base, qn, kn in zip(offsets[:-1], qlens, klens, strict=True):
+            for i in range(qn):
+                s.append(base)
+                e.append(base + (kn - qn + i + 1) // ratio)
+        starts[: len(s)].copy_(ints(s))
+        ends[: len(e)].copy_(ints(e))
+        op.plan(qo, raw)
+        return op.run(q, w, k, k_scale=scale, q_scale=qs).clone()
+
+    first = step([3, 0, 8], [3, 29, 2503])
+    actual = torch.empty_like(first)
+    op.plan_ranges(starts, ends, qo_indptr=qo, physical_kv_indptr=phys)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        op.plan_ranges(starts, ends, qo_indptr=qo, physical_kv_indptr=phys)
+        op.run_scaled(scaled_q, kv, w, out=actual)
+    actual.fill_(-2)
+    graph.replay()
+    assert torch.equal(actual, first)
+    assert (actual[:3] == -1).all()
+    expected = step([2, 6, 3], [7, 2051, 37])
+    actual.fill_(-2)
+    graph.replay()
+    assert op.error.item() == 0
+    assert torch.equal(actual, expected)
+    assert (actual[8:11] < 37 // ratio).all()
+    saved_ends = ends.clone()
+    ends[8:11] -= 1
+    phys[-1] -= 1
+    actual.fill_(-2)
+    graph.replay()
+    assert op.error.item() == 0
+    cols = torch.arange(op.top_k, device="cuda", dtype=torch.int32)
+    short_ends = (37 - ratio - 3 + ints([1, 2, 3])) // ratio
+    assert torch.equal(actual[8:11], torch.where(cols < short_ends[:, None], cols, -1))
+    after_replay = actual.clone()
+    op.prepare_pool(k, k_scale=scale)
+    assert torch.equal(op.run_scaled(scaled_q, kv, w), after_replay)
+    ends.copy_(saved_ends)
+    phys[-1] += 1
+    starts[8] += 1
+    graph.replay()
+    assert op.error.item() & 2
+    assert (actual == -1).all()
+    starts[8] -= 1
+    actual.fill_(-2)
+    graph.replay()
+    assert op.error.item() == 0 and torch.equal(actual, expected)
+    ends[4] += 1
+    graph.replay()
+    assert op.error.item() & 2
+    assert (actual == -1).all()
+    if encoding == "fp8":
+        op.plan_ranges(ints([0, 0]), ints([2, 2]))
+        short = op.run_scaled(q[:2], kv, w[:2])
+        assert torch.equal(short[:, :2], ints([0, 1]).expand(2, -1))
+        assert (short[:, 2:] == -1).all()
+        previous = short.clone()
+        for bad in (None, [0, 2], ints([0, 0, 0, 0, 2])):
+            with pytest.raises(ValueError, match="tensor|indptr"):
+                op.plan(bad, bad, host_length_hints=(torch.zeros(5), torch.zeros(4)))
+        assert torch.equal(op.run_scaled(q[:2], kv, w[:2]), previous)
+
+        for count in (1, 2):
+            op.plan_ranges(ints([0, 0]), ints([count, count]))
+            output = op.run_scaled(q[:2], kv, w[:2])
+            assert op.error.item() == 0
+            assert torch.equal(output[:, :count], ints(range(count)).expand(2, -1))
+            assert (output[:, count:] == -1).all()
+
+        buffers = op.input_buffers()
+        s, e = buffers["starts"][:2], buffers["ends"][:2]
+        s.zero_()
+        e.fill_(2)
+        with pytest.raises(ValueError, match="cross-alias"):
+            op.plan_ranges(e, e)
+        implicit = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(implicit):
+            op.plan_ranges(s, e)
+            live = op.run_scaled(q[:2], kv, w[:2])
+        for count in (1, 2):
+            e.fill_(count)
+            op.repair_error.fill_(32)
+            implicit.replay()
+            assert op.repair_error.item() == op.error.item() == 0
+            assert torch.equal(live[:, :count], ints(range(count)).expand(2, -1))
+            assert (live[:, count:] == -1).all()
+        for prefixes in ({}, {"qo_indptr": ints([0]), "physical_kv_indptr": ints([0])}):
+            op.plan_ranges(s[:0], e[:0], **prefixes)
+            assert op.error.item() == 0
+            assert op.active_shape.tolist() == [0, int(not prefixes)]
+
+
+def test_plan_ranges_validates_every_query_tile():
+    _blackwell()
+    rows = 8192
+    op = FP8MQATopKWrapper(
+        device="cuda",
+        max_chunk_size=rows,
+        max_batch_size=2,
+        max_context_length=65536,
+        num_heads=32,
+        top_k=512,
+        compression_ratio=4,
+        qkv_dtype="mxfp4",
+        math_mode="relu_strict",
+    )
+    qo = torch.tensor([0, 5, rows], device="cuda", dtype=torch.int32)
+    physical = torch.tensor([0, 16384, 32768], device="cuda", dtype=torch.int32)
+    starts = torch.zeros(rows, device="cuda", dtype=torch.int32)
+    starts[5:] = physical[1]
+    index = torch.arange(rows, device="cuda", dtype=torch.int32)
+    ends = torch.where(
+        index < 5, (65536 - 5 + index + 1) // 4, 16384 + (65536 - rows + index + 1) // 4
+    )
+
+    def plan():
+        op.plan_ranges(starts, ends, qo_indptr=qo, physical_kv_indptr=physical)
+
+    for row in (0, 517, 1029, 1541, rows - 1):
+        starts[row] += 1
+        plan()
+        assert op.error.item() & 2 and op.active_shape[0].item() == 0
+        starts[row] -= 1
+        plan()
+        assert op.error.item() == 0 and op.active_shape[0].item() == rows
+
+
+def test_failed_candidate_pool_releases_alignment(monkeypatch):
+    _blackwell()
+    wrapper = FP8MQATopKWrapper(
+        device="cuda",
+        model_config="DS-V4.1-Flash",
+        num_heads=32,
+        top_k=512,
+        max_context_length=256,
+        max_chunk_size=16,
+        max_batch_size=2,
+        compression_ratio=1,
+        candidate_capacity=2048,
+        qkv_dtype="mxfp4",
+        deterministic=True,
+    )
+    plan = wrapper._capacity_plan
+    keys = torch.zeros((512, 64), device="cuda", dtype=torch.uint8)
+    scale = torch.full((512, 4), 127, device="cuda", dtype=torch.uint8)
+
+    def fail_after_alignment(keys):
+        plan._prepare_alignment(keys)
+        raise RuntimeError("pool preparation failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(plan, "_prepare_metadata", fail_after_alignment)
+        with pytest.raises(RuntimeError, match="pool preparation failed"):
+            wrapper.prepare_pool((keys, scale))
+    assert plan._aligned_keys is None and plan._aligned_scales is None
+    assert not plan._align_args
+    wrapper.prepare_pool((keys, scale))
+    assert plan._aligned_keys is not None and plan._aligned_scales is not None
+
+
+def test_prefix_snapshot_replay_across_warps():
+    _blackwell()
+    batch = 35
+    op = FP8MQATopKWrapper(
+        device="cuda",
+        num_heads=32,
+        top_k=512,
+        compression_ratio=4,
+        max_context_length=64,
+        max_chunk_size=64,
+        max_batch_size=batch,
+        math_mode="relu_strict",
+    )
+    buf = op.input_buffers()
+    device = buf["qo_indptr"].device
+    k = torch.zeros(batch * 16, 128, device=device, dtype=torch.float8_e4m3fn)
+    op.prepare_pool((k, torch.ones(len(k), device=device)))
+    qo = torch.arange(batch + 1, device=device, dtype=torch.int32)
+    kv = buf["kv_indptr"]
+    kv.copy_(qo * 7)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        op.plan(qo, kv, num_query_rows=batch)
+    for stride in (7, 9):
+        kv.copy_(qo * stride)
+        graph.replay()
+        assert op.error.item() == 0
+        torch.testing.assert_close(buf["qo_indptr"], qo)
+        torch.testing.assert_close(
+            op._capacity_plan._state.physical_kv_indptr, qo * (stride // 4)
+        )
+    qo[-1] = batch + 1
+    graph.replay()
+    assert op.error.item() & 4
+    assert op.active_shape.tolist() == [0, 0]
+
+
+def test_single_request_score_windows_follow_replan():
+    _blackwell()
+    rows = 8
+    op = FP8MQATopKWrapper(
+        device="cuda",
+        num_heads=64,
+        top_k=512,
+        compression_ratio=4,
+        max_context_length=4096,
+        max_chunk_size=rows,
+        max_batch_size=1,
+        math_mode="relu_strict",
+    )
+    k = torch.zeros(1024, 128, device="cuda", dtype=torch.float8_e4m3fn)
+    op.prepare_pool((k, torch.ones(len(k), device="cuda")))
+    plan = op._capacity_plan
+    qo = torch.tensor([0, 4], device="cuda", dtype=torch.int32)
+    kv = torch.tensor([0, 2053], device="cuda", dtype=torch.int32)
+    op.plan(qo, kv, num_query_rows=rows)
+    bounds = (plan._starts, plan._ends, plan._score_ends)
+
+    def check(starts, ends):
+        selected = [
+            end if end - start > 512 else start
+            for start, end in zip(starts, ends, strict=True)
+        ]
+        assert [value.tolist() for value in bounds] == [starts, ends, selected]
+
+    live = [512, 512, 513, 513]
+    check([0] * 4 + [513] * 4, live + [513] * 4)
+    starts = torch.zeros(4, device="cuda", dtype=torch.int32)
+    ends = torch.tensor(live, device="cuda", dtype=torch.int32)
+    op.plan_ranges(starts, ends)
+    check([0] * 4 + [513] * 4, live + [513] * 4)
+    op.plan(
+        qo, kv, num_query_rows=rows, host_length_hints=(qo.cpu(), torch.tensor([2000]))
+    )
+    assert op.error.item() & 2
+    check([0] * rows, [0] * rows)
+    qo.zero_()
+    op.plan(qo, kv, num_query_rows=rows)
+    assert op.error.item() == 0
+    check([0] * rows, [0] * rows)
+
+
+@pytest.mark.parametrize(
+    "mode,weight,next_rows",
+    [("relu_strict", torch.float32, 32), ("native_bf16", torch.bfloat16, 16)],
+)
+def test_candidate_score_cache_across_capacities(mode, weight, next_rows):
+    _blackwell()
+    from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.sparse.compile import (
+        _compile_score,
+    )
+
+    for rows, keys in ((16, 32768), (next_rows, 65536)):
+        op, q, k, w, qs, ks, blocks, ends = _short_candidate_input(
+            mode, weight, rows=rows, keys=keys
+        )
+        blocks[:, -1] = (ends - 1) // 8
+        prior = _compile_score.cache_info()
+        out = op.run(q, w, k, q_scale=qs, k_scale=ks, candidate_blocks=blocks)
+        assert op.error.item() == op.repair_error.item() == 0
+        if keys == 65536:
+            current = _compile_score.cache_info()
+            assert current.misses == prior.misses and current.hits >= prior.hits + 3
+        _check_short_candidate(out, q, k, w, mode, ends, blocks)

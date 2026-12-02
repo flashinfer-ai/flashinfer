@@ -15,7 +15,7 @@ import cutlass.cute as cute
 from ..api import DTYPES
 
 
-@functools.cache
+@functools.lru_cache(maxsize=128)
 def compile_filter(
     qkv,
     k,
@@ -59,6 +59,8 @@ def compile_filter(
     native_broadcast_sum=False,
     enable_strict_interleave=False,
     pair_unaligned=False,
+    monotone_starts=False,
+    split_block_epilogue=False,
 ):
     block_fp8 = qkv == "mxfp8"
     if block_fp8:
@@ -78,9 +80,13 @@ def compile_filter(
             "native_bf16 requires H4/H32/H64 FP8 or MXFP4 inputs and FP16/BF16/FP32 logits with strict sampler"
         )
     if shared_kv_queries and not (
-        qkv == "mxfp4" and heads in (32, 64) and (native_bf16 or native_fp16)
+        qkv == "mxfp4"
+        and (
+            (heads in (32, 64) and (native_bf16 or native_fp16))
+            or (block_fp8 and heads == 64 and dsv4 and not safe)
+        )
     ):
-        raise ValueError("shared KV query pairs require H32/H64 native MXFP4")
+        raise ValueError("unsupported block-scaled shared KV configuration")
     if shared_fp8_queries:
         if not (
             qkv == "fp8"
@@ -166,7 +172,7 @@ def compile_filter(
         **tune,
     )
     if native_broadcast_sum:
-        assert (
+        if not (
             shared_kv_queries
             and qkv == "mxfp4"
             and heads == 32
@@ -174,27 +180,30 @@ def compile_filter(
             and k == 512
             and dtype == cutlass.BFloat16
             and not publish_blocks
-        )
+        ):
+            raise ValueError("native broadcast requires shared H32 native BF16 MXFP4 with K=512")
         attrs.update(native_broadcast_sum=True)
     if native_loop_unroll != 8:
-        assert (
+        if not (
             shared_kv_queries
             and qkv == "mxfp4"
             and heads == 32
             and native_bf16
             and k == 512
             and not publish_blocks
-        )
+        ):
+            raise ValueError("custom native unrolling requires shared H32 native BF16 MXFP4 with K=512")
         attrs.update(native_loop_unroll=native_loop_unroll)
     if row_readiness:
-        assert (
+        if not (
             shared_kv_queries
             and qkv == "mxfp4"
             and heads == 32
             and native_bf16
             and k == 512
             and not publish_blocks
-        )
+        ):
+            raise ValueError("row readiness requires shared H32 native BF16 MXFP4 with K=512")
         attrs.update(row_readiness=True)
     if heads in (4, 32):
         if qkv == "mxfp4":
@@ -323,6 +332,12 @@ def compile_filter(
         attrs.update(native_bf16=True, dsv4_unordered=True)
     if native_fp16:
         attrs.update(native_fp16=True, dsv4_unordered=True)
+    if block_fp8 and shared_kv_queries and heads == 64:
+        attrs["num_kv_stages"] = 3
+        if native_bf16 or native_fp16:
+            attrs["num_q_stages"] = 1
+        else:
+            attrs["num_epi_subtiles"] = 2
     if block_fp8:
         attrs.update(
             input_dtype=cutlass.Float8E4M3FN,
@@ -331,6 +346,15 @@ def compile_filter(
             dsv4_finite_integer=False,
         )
     weight_dtype = DTYPES[signature[4 if qkv == "mxfp4" else 3][0]]
+    if (
+        split_block_epilogue
+        and qkv == "mxfp4"
+        and not block_fp8
+        and heads == 64
+        and weight_dtype == cutlass.Float32
+        and not (safe or native_bf16 or native_fp16)
+    ):
+        attrs["num_epi_subtiles"] = 2
     # Select the H4 epilogue before applying BF16 weight-storage overrides.
     h4_fast = (
         qkv == "fp8"
@@ -339,13 +363,13 @@ def compile_filter(
         and GEMM.__module__.endswith(".fp8_safe_filter")
     )
     if h4_fast:
-        attrs.update(h4_fast=True)
+        attrs.update(h4_fast=True, monotone_starts=monotone_starts)
     if weight_dtype == cutlass.BFloat16:
         if qkv == "fp8":
             from .fp8_safe_filter import FP8PrefillMQALogitsKernel as GEMM
 
             attrs.pop("glm_full_tiles", None)
-        elif not shared_kv_queries or block_fp8:
+        elif not shared_kv_queries:
             from .fp4_safe_filter import FP4PrefillMQALogitsKernel as GEMM
         attrs["weight_dtype"] = weight_dtype
     if publish_blocks:
@@ -355,22 +379,24 @@ def compile_filter(
     if bank_local_candidates and not glm_dual_kv:
         raise ValueError("bank-local publication requires dual KV groups")
     if bank_local_candidates:
-        assert (
+        if not (
             publish_blocks
             and native_bf16
             and heads == 32
             and k == 512
             and not shared_kv_queries
-        )
+        ):
+            raise ValueError("bank-local candidates require H32 native BF16 block publication with K=512")
         attrs["bank_local_candidates"] = True
     if persistent_grid_multiplier:
-        assert (
+        if not (
             shared_kv_queries
             and heads == 32
             and k == 512
             and native_bf16
             and not publish_blocks
-        )
+        ):
+            raise ValueError("persistent grid scaling requires shared H32 native BF16 with K=512")
         attrs["num_sms"] = sms * persistent_grid_multiplier
     # Unrolled groups require aligned K tiles for unclamped scale loads.
     if GEMM.__module__.endswith(".fp8_safe_filter") and (

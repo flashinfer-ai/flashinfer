@@ -92,11 +92,9 @@ class Crossing:
         wide_indices=False,
         bank_local=False,
         narrow_cache=False,
-        producer_complete=False,
         det_capacity=0,
         sort=True,
     ):
-        self.producer_complete = bool(producer_complete)
         self.bank_local = bool(bank_local)
         assert not bank_local or (packed and dtype == cutlass.BFloat16 and k == 512)
         self.sort = sort
@@ -196,11 +194,7 @@ class Crossing:
     def kernel(
         self, candidates, counts, starts, ends, out, thresholds, samples, recovery_queue
     ):
-        if cutlass.const_expr(self.producer_complete):
-            if cutlass.const_expr(self.pdl):
-                cute.arch.griddepcontrol_launch_dependents()
-        else:
-            pdl_prologue(self.pdl)
+        pdl_prologue(self.pdl)
         row = cute.arch.block_idx()[0]
         tid = cute.arch.thread_idx()[0]
         lane = cute.arch.lane_idx()
@@ -902,12 +896,8 @@ class Crossing:
                         bank_local=self.bank_local,
                     )
 
-        if cutlass.const_expr(self.producer_complete and self.pdl):
-            if row == 0:
-                cute.arch.griddepcontrol_wait()
 
-
-@functools.cache
+@functools.lru_cache(maxsize=128)
 def compile_selector(
     k,
     dtype,
@@ -930,7 +920,6 @@ def compile_selector(
     wide_indices=False,
     bank_local=False,
     narrow_cache=False,
-    producer_complete=False,
     det_capacity=0,
     sort=True,
 ):
@@ -975,7 +964,6 @@ def compile_selector(
             wide_indices=wide_indices,
             bank_local=bank_local,
             narrow_cache=narrow_cache,
-            producer_complete=producer_complete,
             det_capacity=det_capacity,
             sort=sort,
         ),

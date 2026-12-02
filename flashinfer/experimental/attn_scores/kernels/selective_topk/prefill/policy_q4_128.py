@@ -50,8 +50,7 @@ def individual_sample_key(
     request_width = upper - starts[min(nq - 1, first + bq - 1)]
     samples = runtime_samples(request_width, k)
     shift = 31 - cutlass.Int32(cute.arch.clz(cutlass.Uint32(samples)))
-    # One reproducible pseudorandom offset per stratum and query tile avoids
-    # systematic midpoint aliasing. The seed is fixed, never fitted to inputs.
+    # A fixed hash offsets each stratum to avoid aliasing at its midpoint.
     sample_qb = qb
     if cutlass.const_expr(k == 2048):
         if request_width <= 8 * k:
@@ -77,8 +76,7 @@ def qwen_cached_sample_key(pos, qb, lower, upper, k: cutlass.Constexpr = 512):
     width = max(1, upper - lower)
     samples = runtime_samples(upper, k)
     shift = 31 - cutlass.Int32(cute.arch.clz(cutlass.Uint32(samples)))
-    # One reproducible pseudorandom offset per stratum and query tile avoids
-    # systematic midpoint aliasing. The seed is fixed, never fitted to inputs.
+    # A fixed hash offsets each stratum to avoid aliasing at its midpoint.
     sample_qb = qb
     if cutlass.const_expr(k == 2048):
         if upper <= 8 * k:

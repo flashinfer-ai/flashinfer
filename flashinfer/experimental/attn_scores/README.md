@@ -58,12 +58,50 @@ Other inputs with the same shape retain the general numerical contract.
 > handles FP16/BF16 logits using FP32 scores with at most `4 * top_k`
 > candidate entries per row.
 
-Construct the wrapper outside CUDA graph capture, plan each step and prepare
-every layer pool before capture. Calls sharing a wrapper must be serialized;
+Construct the wrapper outside CUDA graph capture. For the planned interface,
+plan each step and prepare every layer pool before capture. Calls sharing a wrapper must be serialized;
 the caller owns its graphs and keeps their inputs alive. Selective trace export is unsupported.
 
 The selective tests cover independent selection oracles, supported encodings,
 padded capacity, planning, graph replay and lifetime behavior.
+
+## Using DeepGEMM inputs
+
+Pass the same Q, KV and weight tensors to `run_scaled` that you use for
+continuous MQA scoring. For FP8, `q_input` is Q and `kv` is `(k, k_scale)`
+with FP32 per-key scales. For MXFP8 and MXFP4, use `(q, q_scale)` and
+`(k, k_scale)`. Both scales can store four UE8M0 bytes per int32. MXFP4
+accepts signed or unsigned packed bytes. The wrapper interprets these layouts
+through tensor views and retains the original K/scale binding.
+
+```python
+for kv in layer_kv_pools:
+    wrapper.prepare_pool(kv)
+
+# Once per step, using the original token lengths.
+wrapper.plan(qo_indptr, kv_indptr, num_query_rows=num_q)
+for q_input, kv, weights in layer_inputs:
+    indices = wrapper.run_scaled(q_input, kv, weights)
+    consume(indices)
+```
+
+Layers with the same configuration and request layout share one wrapper.
+Consume the shared result before the next layer or provide a separate `out`.
+When the framework already has per-row physical K bounds, use `plan_ranges`
+once in place of `plan`.
+
+`plan` takes KV prefixes in original tokens. `plan_ranges` takes contiguous
+CUDA int32 intervals `[start, end)` in packed **physical K rows**. Each live
+query starts at its request's first key and ends at the causal boundary.
+A request starting at packed row 1000 returns index 20 for row 1020.
+For a single unpadded request, omit both prefix arrays. Warm up
+`plan_ranges` before capturing it. Keep the captured range and prefix tensors
+alive and update their values in place. The two int32 row buffers hold
+`8 * max_chunk_size` bytes in total. The first eager `plan_ranges` call allocates these buffers. After that call,
+fetch `input_buffers()` again and write to `starts[:Q]` and `ends[:Q]`
+to skip the two range copies on later steps.
+For candidate consumers, also pass
+`candidate_blocks` to `run_scaled`.
 
 ## DS-V4.1 candidate workflow
 
@@ -98,10 +136,10 @@ block. Each row's live prefix contains `min(ceil(visible_keys / 8), 2048)`
 sorted, unique block IDs, including the latest visible block; the remaining
 entries are INT32_MAX. IDs address the owning request’s physical K rows. Consumers require
 these device-value conditions from the caller; publishers produce this format.
-K1 checks range, order, uniqueness, the latest block and padding before
-reading candidate KV on every run, including graph replay. Invalid active rows
-return -1 and set the `0x20` flag in `repair_error`, without host synchronization
-or a separate validation launch.
+On every replay, the sparse K1 checks the block range, order, latest block
+and padding before reading KV. The full-prefix path checks the table in its
+bounds kernel before K1. Both report invalid rows with -1 output and set
+`repair_error` bit `0x20` on the device.
 `candidate_valid_lens` contains live **token counts**, not block counts.
 
 Candidate contents and causal bounds may change between graph replays within
@@ -130,6 +168,16 @@ and `repair_error` outside capture; fast-mode or Qwen numerical violations
 set bit 16 in `repair_error`. Retired modules drain at `plan`, `prepare_pool`
 and `clear_pools`, except while the caller's stream is capturing. Do not call
 these methods while any other thread is in global capture.
+
+### Compiled modules
+
+Sparse scoring shares up to 64 compiled modules across leading row counts
+with the same device, column shapes, strides, dtypes and tuning parameters.
+The packed native BF16 consumer also specializes on the query row count. Sparse selection and recovery share up to 128
+entries keyed by device, configuration, dtypes and ranks. These caches hold
+code. Layer tensors and scratch belong to the wrapper and its prepared pools.
+Each sampler, filter, selector, output sort and recovery GEMM compile cache
+retains at most 128 specializations. Prepared plans retain their own stages.
 
 ### Workspace and capture
 

@@ -184,6 +184,7 @@ class FP8PrefillMQALogitsKernel:
         native_fp16: bool = False,
         h4_fast: bool = False,
         static_main_loop: bool = False,
+        monotone_starts: bool = False,
     ):
         self.pdl = bool(pdl)
         # Opt-in BF16 head math; the default FP32 epilogue is retained.
@@ -194,6 +195,7 @@ class FP8PrefillMQALogitsKernel:
         self.lean_tma = mode != "sample"
         # static_main_loop: unrolled main loop with compile-time TMEM stages
         # (same arithmetic and candidate order as the per-tile loop).
+        self.monotone_starts = monotone_starts
         self.static_loop64 = bool(static_main_loop) and num_heads == 64
         self.static_loop32 = bool(static_main_loop) and num_heads == 32
         # The unrolled static loops take only groups of full 128-key tiles, so the K-scale index needs no clamp there even
@@ -868,14 +870,16 @@ class FP8PrefillMQALogitsKernel:
             _split=block_kv_val * NUM_MATH_WG,
             _nwg=NUM_MATH_WG,
             _part=bidz % self.splits,
+            _monotone=self.monotone_starts,
             _sample=self.mode == "sample",
         ):
             if cutlass.const_expr(_sample):
                 return cutlass.Int32(0)
             qb = max(cutlass.Int32(0), qb)
             ks_min = _ks[min(qb * _bq, _nqt - 1)]
-            for t_i in cutlass.range_constexpr(1, _bq):
-                ks_min = min(ks_min, _ks[min(qb * _bq + t_i, _nqt - 1)])
+            if cutlass.const_expr(not _monotone):
+                for t_i in cutlass.range_constexpr(1, _bq):
+                    ks_min = min(ks_min, _ks[min(qb * _bq + t_i, _nqt - 1)])
             return (ks_min // _split) * _nwg + _part * _nwg
 
         # Early load of num_kv for the first assigned Q block (hide L2 latency)
@@ -2910,8 +2914,8 @@ class FP8PrefillMQALogitsKernel:
                         umma_cons_state_0.advance()
                     if cutlass.const_expr(self.num_heads == 32):
                         if cutlass.const_expr(self.static_loop32):
-                            # Four tiles per iteration return the two-stage ring to the same stage and phase, so the real state is untouched;
-                            # one runtime branch on the entry stage makes the TMEM stage and barrier slot compile-time constants in each arm.
+                            # Four tiles restore both pipeline rings to their entry stages. Branch on the entry stage
+                            # once so each TMEM and barrier index is a compile-time constant.
                             while (
                                 (
                                     (kv_idx + self.splits * 3 < num_kv)
