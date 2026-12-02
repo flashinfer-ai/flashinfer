@@ -88,6 +88,7 @@ from .api import (
     TrtllmFp8BlockConfig,
     TrtllmFp8PerTensorConfig,
     TrtllmMxInt4Config,
+    W4A16MxFp4LatentConfig,
 )
 from .runners import (
     B12xNvfp4Runner,
@@ -132,6 +133,7 @@ from .runners import (
     TrtllmFp8BlockRunner,
     TrtllmFp8PerTensorRunner,
     TrtllmMxInt4RoutedRunner,
+    W4A16MxFp4LatentRunner,
 )
 from .backends.cudnn_frost.bf16.moe import CudnnFrostBf16MoeRunner
 from .backends.cudnn_frost.mxfp8.moe import CudnnFrostMxfp8MoeRunner
@@ -147,6 +149,7 @@ from .utils import map_to_hybrid_bucket
 # Concrete host runners for configured candidates; device kernel loading stays deferred.
 _RunnerT = Union[
     SpecializedW4A16Runner,
+    W4A16MxFp4LatentRunner,
     BatchInvariantMoeRunner,
     BatchInvariantFp8PerTensorRunner,
     FrostLowLatencyRunner,
@@ -202,6 +205,7 @@ _RunnerT = Union[
 # Map backend-config class -> runner class
 _BACKEND_RUNNERS: Dict[type, Type[_RunnerT]] = {
     SpecializedW4A16Config: SpecializedW4A16Runner,
+    W4A16MxFp4LatentConfig: W4A16MxFp4LatentRunner,
     BatchInvariantBf16Config: BatchInvariantMoeRunner,
     FrostLowLatencyConfig: FrostLowLatencyRunner,
     CakeStepFunConfig: CakeStepFunRunner,
