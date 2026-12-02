@@ -11874,7 +11874,8 @@ def mm_fp4(
         backend can run the call, logs once per process that the flag had
         no effect. With the flag, an ``"auto"``
         call that CUTLASS can run and that finds no valid tuned tactic uses
-        CUTLASS's default tactic. On SM12x,
+        CUTLASS's default tactic; under ``autotune_v2`` strict replay such a
+        miss raises instead. On SM12x,
         ``"cutlass"`` requires N to be a multiple of 8, K a multiple of 32,
         uint8-packed operands, a contiguous ``a``, and a ``b`` whose
         transpose is contiguous. On other
