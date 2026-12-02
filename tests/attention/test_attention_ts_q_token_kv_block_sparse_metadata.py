@@ -6370,12 +6370,14 @@ _BF16_Q_FP8_KV_LENGTHS = [
 def test_q_token_kv_block_sparse_bf16_q_fp8_kv_matches_upcast_reference(
     heads_q, heads_kv, rows, split_kv, k_scale, v_scale, block_size
 ):
-    """BF16 Q over E4M3 K/V equals the BF16 route over the upcast cache.
+    """BF16 Q over E4M3 K/V matches the BF16 route over the upcast cache.
 
     The kernel expands each raw E4M3 band exactly into BF16 (KeepsMmaAb band
     transform), so against the FP32 reference it carries the BF16 route's
-    error, and against the BF16 route planned on ``k_cache.to(bfloat16)`` it
-    differs by at most one BF16 ulp from a different split order. The head
+    error. Against the BF16 route planned on ``k_cache.to(bfloat16)`` it is
+    bit-identical where that route also takes Keeps (more than 16 Q rows per
+    KV head) and otherwise, where that route takes Swaps, differs by BF16
+    rounding of intermediate values, with or without split-KV. The head
     ratios run from 3 to 64 Q rows per KV head (the full Q64 tile) and the
     K/V fragments are 4 or 64 tokens (the latter leaves loader warps idle).
     Rows cover tail-only requests, exact block multiples, fewer blocks than

@@ -92,9 +92,14 @@ output. E4M3 is the second transform-KV storage dtype: every E4M3 value is a
 BF16 value, so the task expands each 128-channel E4M3 band of a KV128 tile
 (the loader's SW128 band layout, 16 KB) into one BF16 D128-band SMEM stage of
 the Keeps recipe, and QK and PV run the BF16 route's MMAs with FP32
-accumulation; the result equals the BF16 route over the upcast cache. The
-sparse policy takes the one-instance Keeps recipe for it, as for BF16 Q over
-NVFP4. The caller composes per-tensor FP8 dequantization scales as for FP8
+accumulation. The sparse policy takes the one-instance Keeps recipe for it,
+as for BF16 Q over NVFP4. Against the BF16 route over the upcast cache the
+result is bit-identical where that route takes the same recipe (more than
+`SWAPS_MAX_ROWS_D256` = 16 Q rows per KV head). With fewer rows that route
+takes a Swaps recipe, which rounds intermediate values differently: about
+half the output elements then differ, by at most two BF16 ulps of the largest
+output in the measured geometries, and both results are about equally close
+to the FP32 reference. The caller composes per-tensor FP8 dequantization scales as for FP8
 Q/K/V: the K scale multiplies `sm_scale`, the V scale is `v_scale`. The
 combination is qualified for fixed queries of at most 64 Q rows per KV head
 (one Q64 Keeps tile); FP16 Q, other head dimensions, packed queries and wider

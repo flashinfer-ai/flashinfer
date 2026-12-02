@@ -342,9 +342,14 @@ class QTokenKvBlockSparsePagedTSWrapper:
 
         FP8 E4M3 K/V (``torch.float8_e4m3fn``, ``[pages, Hkv, page_size, D]``,
         no ``kv_scale_factors``) with BF16 Q and BF16 output at ``head_dim=256``
-        is expanded exactly into BF16 inside the kernel, so QK and PV run the
-        BF16 route's MMAs with FP32 accumulation and the result equals the BF16
-        route over the upcast cache. Its dequantization scales go to
+        is expanded exactly into BF16 inside the kernel, so QK and PV run BF16
+        MMAs with FP32 accumulation on the operands of the BF16 route over the
+        upcast cache (``k_cache.to(torch.bfloat16)``). The output matches that
+        route's to BF16 rounding: bit for bit where both launches take the
+        same kernel recipe, and otherwise, where the two recipes round
+        intermediate values differently, within two BF16 ulps of the largest
+        output value in the tested geometries; the two are about equally
+        close to the FP32 result. Its dequantization scales go to
         ``sm_scale`` and ``v_scale`` as described there.
 
         The kernel transforms NVFP4 K/V once per KV tile of every route that
