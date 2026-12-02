@@ -931,6 +931,7 @@ def test_attention_ts_context_contiguous_wrapper_exposes_compile_oriented_contra
         "lse_mode",
         "use_attention_sinks",
         "sage",
+        "has_q_offset",
     )
     assert all(
         parameter.kind is inspect.Parameter.KEYWORD_ONLY
@@ -963,6 +964,7 @@ def test_attention_ts_context_contiguous_wrapper_exposes_compile_oriented_contra
     )
     assert plan_parameters["head_dim_vo"].default is None
     assert plan_parameters["sage"].default is None
+    assert plan_parameters["has_q_offset"].default is True
     assert run_parameters["sage"].default is None
     assert run_parameters["qo_indptr"].default is None
     assert run_parameters["kv_indptr"].default is None
@@ -2024,6 +2026,106 @@ def test_attention_ts_context_sm107_fp8_mla_defaults(head_dim: int):
         )
         == dense_stages
     )
+
+
+def _plan_packed_causal(
+    case: _ContextCase, *, head_dim_vo: int, has_q_offset: bool
+) -> BatchPrefillTSWrapper:
+    wrapper = BatchPrefillTSWrapper()
+    wrapper.plan(
+        device=case.q.device,
+        batch_size=len(case.q_lengths),
+        max_q_len=max(case.q_lengths),
+        max_kv_len=max(case.k_lengths),
+        num_qo_heads=int(case.q.shape[-2]),
+        num_kv_heads=int(case.k.shape[-2]),
+        head_dim=int(case.q.shape[-1]),
+        head_dim_vo=head_dim_vo,
+        q_dtype=case.q.dtype,
+        k_dtype=case.k.dtype,
+        v_dtype=case.v.dtype,
+        out_dtype=case.out_dtype,
+        packed_query=True,
+        mask_type="causal",
+        softmax_scale=case.softmax_scale,
+        output_scale=case.output_scale,
+        has_q_offset=has_q_offset,
+    )
+    return wrapper
+
+
+@pytest.mark.parametrize(
+    ("head_dim", "qkv_dtype"),
+    ((128, torch.bfloat16), (192, _FP8)),
+    ids=("d128", "d192"),
+)
+@_REQUIRES_CONTEXT_STATS_GPU
+def test_attention_ts_context_packed_causal_without_q_offset(head_dim, qkv_dtype):
+    """has_q_offset=False runs packed Sq == Sk requests on the zero-offset schedule."""
+    head_dim_vo = 128
+    case = _make_context_case(
+        q_lengths=(384, 129, 256),
+        k_lengths=(384, 129, 256),
+        num_qo_heads=4,
+        num_kv_heads=4,
+        qkv_dtype=qkv_dtype,
+        packed_query=True,
+        mask_type="causal",
+        head_dim=head_dim,
+        out_dtype=torch.bfloat16,
+        seed=20261202,
+    )
+    case = replace(case, v=case.v[..., :head_dim_vo].contiguous())
+    outputs = {}
+    for has_q_offset in (True, False):
+        wrapper = _plan_packed_causal(
+            case, head_dim_vo=head_dim_vo, has_q_offset=has_q_offset
+        )
+        assert wrapper.plan_state.geometry.has_q_offset is has_q_offset
+        outputs[has_q_offset] = _run_wrapper(wrapper, case).float()
+    expected = _context_reference(case)
+    atol, rtol = (1.3e-1, 5e-2) if qkv_dtype == _FP8 else (2e-2, 2e-2)
+    torch.testing.assert_close(outputs[False], expected, atol=atol, rtol=rtol)
+    # The two schedules differ only in a fully masked tile and in where the
+    # diagonal mask is applied, neither of which changes any probability.
+    torch.testing.assert_close(outputs[False], outputs[True], atol=2e-3, rtol=1e-2)
+
+
+@_REQUIRES_CONTEXT_STATS_GPU
+def test_attention_ts_context_packed_without_q_offset_rejects_offset_requests():
+    case = _make_context_case(
+        q_lengths=(128, 64),
+        k_lengths=(128, 96),
+        num_qo_heads=2,
+        num_kv_heads=2,
+        qkv_dtype=torch.bfloat16,
+        packed_query=True,
+        mask_type="causal",
+        head_dim=_HEAD_DIM,
+        out_dtype=torch.bfloat16,
+        seed=7,
+    )
+    wrapper = _plan_packed_causal(case, head_dim_vo=_HEAD_DIM, has_q_offset=False)
+    with pytest.raises(ValueError, match="has_q_offset=False requires Sq == Sk"):
+        _run_wrapper(wrapper, case)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_attention_ts_context_fixed_causal_without_q_offset_requires_equal_lengths():
+    with pytest.raises(ValueError, match="max_q_len == max_kv_len"):
+        BatchPrefillTSWrapper().plan(
+            device="cuda",
+            batch_size=1,
+            max_q_len=64,
+            max_kv_len=128,
+            num_qo_heads=2,
+            num_kv_heads=2,
+            head_dim=_HEAD_DIM,
+            q_dtype=torch.bfloat16,
+            k_dtype=torch.bfloat16,
+            mask_type="causal",
+            has_q_offset=False,
+        )
 
 
 @pytest.mark.parametrize("is_causal", (False, True), ids=("dense", "causal"))

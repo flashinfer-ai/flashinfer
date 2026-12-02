@@ -601,6 +601,7 @@ def resolve_context_plan_geometry(
     window_left: int,
     out_dtype: torch.dtype,
     sage: SageAttentionConfig | None = None,
+    has_q_offset: bool = True,
 ) -> ContextPlanGeometry:
     """Validate explicit static bounds for a reusable contiguous plan."""
 
@@ -609,9 +610,21 @@ def resolve_context_plan_geometry(
     window_left = validate_context_window_left(window_left, mask_type)
     if not isinstance(packed_query, bool):
         raise TypeError("packed_query must be a bool")
+    if not isinstance(has_q_offset, bool):
+        raise TypeError("has_q_offset must be a bool")
     if packed_query and mask_type == "variable_window":
         raise NotImplementedError(
             "mask_type='variable_window' requires fixed [B, S, H, D] tensors"
+        )
+    if (
+        not has_q_offset
+        and mask_type == "causal"
+        and not packed_query
+        and max_q_len != max_kv_len
+    ):
+        raise ValueError(
+            "has_q_offset=False requires max_q_len == max_kv_len for fixed "
+            f"causal tensors; got {max_q_len} and {max_kv_len}"
         )
     if qk_dtype == torch.float8_e8m0fnu and (packed_query or window_left > 0):
         raise NotImplementedError(
@@ -651,9 +664,14 @@ def resolve_context_plan_geometry(
             f"even Hq/Hkv ratio greater than one; got {head_ratio}"
         )
 
-    # Packed request lengths are run inputs, so select conservative compile
-    # facts that remain valid for every request within the plan capacities.
-    has_q_offset = mask_type == "causal" and (packed_query or max_q_len != max_kv_len)
+    # Packed request lengths are run inputs, so the compile facts must hold for
+    # every request within the plan capacities. Without the caller's promise
+    # that each causal request has Sq == Sk, assume a bottom-right Q offset.
+    has_q_offset = (
+        has_q_offset
+        and mask_type == "causal"
+        and (packed_query or max_q_len != max_kv_len)
+    )
     geometry = ContextPlanGeometry(
         device=device,
         device_index=device_index,
