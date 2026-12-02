@@ -850,8 +850,9 @@ class GmemOResource(HighThroughputMlaResource):
         The quantizer is then the only consumer of the slice registers, so it
         takes raw TMEM values and folds the normalization into its multiplier.
         The planner enables it (``fold_output_norm``, FP8 split schedule only)
-        where the epilogue is issue bound: register stores on SM107 with 128
-        heads. Staged-tile plans keep the separate normalization.
+        where the epilogue is issue bound: register stores on SM107 with
+        128-value quantization blocks. Staged-tile plans keep the separate
+        normalization.
         """
         return (
             self.output_quant is not None

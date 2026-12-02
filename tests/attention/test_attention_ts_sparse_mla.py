@@ -31,6 +31,9 @@ from flashinfer.attention.prims_ts import (
     batch_sparse_mla_decode_with_paged_kv_cache,
     get_prims_ts_sparse_mla_decode_workspace_size,
 )
+from flashinfer.attention.prims_ts.variants.mla_decode.kernel.device.nvfp4_kv import (
+    is_sm107_target,
+)
 from flashinfer.cute_dsl.utils import is_cute_dsl_arch_supported
 from flashinfer.utils import get_compute_capability
 
@@ -293,10 +296,14 @@ def _dequant_output(output, scales, block_size):
         (16, 1, 128, 513, 128, "ue8m0", False),
         (5, 1, 128, 513, 32, "fp32", False),
         (5, 1, 16, 513, 128, "ue8m0", False),
-        # Short lists on the H128 2CTA schedule (capacity 256), fused output.
+        # Short lists (capacity 256), fused output: 80-row plans keep their
+        # schedule; 1025-row plans store from registers on SM103/SM107
+        # (token-flattened ones on SM107 only).
         (80, 1, 128, 64, 128, "fp32", False),
         (80, 1, 128, 64, 32, "ue8m0", False),
-        (1, 161, 128, 64, 128, "fp32", False),
+        (1, 1025, 128, 64, 128, "fp32", False),
+        (1, 1025, 128, 64, 32, "ue8m0", False),
+        (1025, 1, 128, 64, 128, "fp32", False),
         (1, 161, 64, 513, 32, "ue8m0", False),
         # Packed multiwave queries reuse the quantized output's shared stages.
         (2, 81, 128, 513, 32, "fp32", True),
@@ -484,16 +491,18 @@ def test_rope_quant_graph(
 @pytest.mark.parametrize(
     "batch,queries,topk,block,fmt,output_scale",
     [
-        # Prefill with capacity 256 (register stores on SM103/SM107, the
-        # staged tile on SM100) and a staged-tile decode list.
-        (1, 161, 64, 128, "fp32", 1.0),
+        # Prefill of 1025 rows with capacity 256 (register stores on
+        # SM103/SM107, the staged tile on SM100) and a staged-tile decode list.
+        (1, 1025, 64, 128, "fp32", 1.0),
         (64, 1, 513, 32, "ue8m0", 1.0),
         # A huge output scale on an all-zero row overflows the folded
         # multiplier; the quantizer must fall back to the unfolded order.
-        (1, 161, 64, 128, "fp32", 1e37),
+        (1, 1025, 64, 128, "fp32", 1e37),
         (64, 1, 513, 32, "ue8m0", 1e37),
-        # Row scales near the 2**100 guard bound.
-        (1, 161, 64, 128, "fp32", 1e33),
+        # Row scales near the 2**100 guard bound: the all-zero row falls back
+        # at 1e33 and folds at 4e32.
+        (1, 1025, 64, 128, "fp32", 1e33),
+        (1, 1025, 64, 128, "fp32", 4e32),
     ],
 )
 def test_rope_quant_fold_matches_unfolded(
@@ -580,8 +589,13 @@ def test_rope_quant_fold_matches_unfolded(
             output_scale=output_scale,
         )[:2]
         # The kernel gate (FP8 split schedule) must keep the forced setting.
-        cfg = wrapper.state["compile_spec"].kernel.make_config()
-        assert cfg.fold_output_norm is fold
+        kernel = wrapper.state["compile_spec"].kernel
+        assert kernel.make_config().fold_output_norm is fold
+        # The planner picks register stores for >= 1024 unpacked rows on
+        # SM103 and on SM107 built for the sm_107 target.
+        cc = torch.cuda.get_device_capability()
+        if rows >= 1024 and (cc == (10, 3) or (cc == (10, 7) and is_sm107_target())):
+            assert kernel.sparse_quantized_output_from_registers
         return output.clone(), scales.clone()
 
     ref_output, ref_scales = run(False)

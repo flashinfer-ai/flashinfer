@@ -456,6 +456,7 @@ def resolve_sparse_mla_plan(
         rope_dim=qk_rope_head_dim,
         max_q_len=max_q_len,
         capacity=capacity,
+        rows=max_rows,
         packed_query=packed_query,
         output_block_size=0 if output_quant is None else output_quant.block_size,
     )
