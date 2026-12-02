@@ -33,8 +33,14 @@ def hopper_int4_candidates(
     num_experts: int,
     world_size: int,
     routing_profile: str = "block_permutation_v1",
+    fc2_act_scale_k: int = 64,
 ) -> list[dict[str, Any]]:
-    """Reuse legal packed-weight schedules, measuring INT4 independently."""
+    """Reuse legal packed-weight schedules, measuring INT4 independently.
+
+    1x128 FC2-activation scales keep only the M=256 cooperative schedules.
+    """
+    from .mxfp4_tuner import is_hopper_mxfp4_tactic_h_block_compatible
+
     candidates = hopper_mxfp4_candidates(
         max_tokens,
         hidden=hidden,
@@ -47,7 +53,11 @@ def hopper_int4_candidates(
     return [
         normalize_hopper_int4_tactic(tactic)
         for tactic in candidates
-        if tactic["fc1_ready_mode"] == "tile" and not tactic["fc2_tail_n8"]
+        if tactic["fc1_ready_mode"] == "tile"
+        and not tactic["fc2_tail_n8"]
+        and is_hopper_mxfp4_tactic_h_block_compatible(
+            tactic, fc2_act_scale_k=fc2_act_scale_k
+        )
     ]
 
 
@@ -71,8 +81,9 @@ def hopper_int4_cache_provenance_sha256(
     num_experts: int,
     world_size: int,
     routing_profile: str = "block_permutation_v1",
+    fc2_act_scale_k: int = 64,
 ) -> str:
-    return int4_candidate_sha256(
+    digest = int4_candidate_sha256(
         hopper_int4_candidates(
             max_tokens,
             hidden=hidden,
@@ -80,5 +91,11 @@ def hopper_int4_cache_provenance_sha256(
             num_experts=num_experts,
             world_size=world_size,
             routing_profile=routing_profile,
+            fc2_act_scale_k=fc2_act_scale_k,
         )
     )
+    if fc2_act_scale_k == 64:
+        # 1x64 entries keep their original identity.
+        return digest
+    identity = {"candidates": digest, "fc2_act_scale_k": fc2_act_scale_k}
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()

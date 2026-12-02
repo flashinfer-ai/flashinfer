@@ -3,6 +3,9 @@
 """Fused fc1 + fc2 MegaMoE scheduler."""
 
 from enum import IntEnum
+from ..common.grouping_policy import (
+    WHOLE_GROUP_HINT, BALANCED_GROUP_MAX_MEAN,
+)
 from typing import List, Literal, Optional, Tuple
 
 import cutlass
@@ -11,6 +14,7 @@ import cutlass.pipeline as pipeline
 from cutlass.cutlass_dsl import (
     Boolean,
     Int32,
+    Int64,
     Integer,
     extract_mlir_values,
     new_from_mlir_values,
@@ -56,6 +60,13 @@ class BlockPhase(IntEnum):
 # WorkTileInfo.phase_and_peek bit 17: tail-split pair task (both CTAs share the
 # token tile, weights are not multicast).  Bit 16 = PeekReadyBit, low 16 = phase.
 TailSplitBit = 1 << 17
+# Bits 18-19 (``defer_local_fc2``): the early-return signal level of a tile,
+# ``max(segment - 1, 0)`` -- 0 for the node-local FC1 and the first remote
+# segment, then +1 per later segment, the deferred node-local segment last.
+# Every tile a CTA receives before its first tile of level L belongs to a
+# segment of a lower level.
+SegmentLevelShift = 18
+SegmentLevelMask = 3
 
 
 @cute.jit
@@ -129,6 +140,13 @@ class _FusedFc12SchedState:
         current_token_offset: Int32,
         current_this_expert_token_cnt: Int32,
         current_work_linear_tile_idx: Int32,
+        # Segment-major order (internode): segment 0 walks every expert's
+        # node-local full token blocks, segment 1 the remaining blocks (with
+        # two return phases, segments 1 and 2 split them; see
+        # ``last_segment``); ``current_segment_block_begin`` is the current
+        # expert's first cluster token block of the current segment.
+        current_segment_block_begin: Int32,
+        resolved_group_hint: Optional[Int32] = None,
     ):
         self.current_group_idx = current_group_idx
         self.current_group_first_expert = current_group_first_expert
@@ -154,6 +172,8 @@ class _FusedFc12SchedState:
         self.current_token_offset = current_token_offset
         self.current_this_expert_token_cnt = current_this_expert_token_cnt
         self.current_work_linear_tile_idx = current_work_linear_tile_idx
+        self.current_segment_block_begin = current_segment_block_begin
+        self.resolved_group_hint = resolved_group_hint
 
     def __extract_mlir_values__(self) -> List[ir.Value]:
         values = []
@@ -181,6 +201,9 @@ class _FusedFc12SchedState:
         values.extend(extract_mlir_values(self.current_token_offset))
         values.extend(extract_mlir_values(self.current_this_expert_token_cnt))
         values.extend(extract_mlir_values(self.current_work_linear_tile_idx))
+        values.extend(extract_mlir_values(self.current_segment_block_begin))
+        if self.resolved_group_hint is not None:
+            values.extend(extract_mlir_values(self.resolved_group_hint))
         return values
 
     def __new_from_mlir_values__(self, values: List[ir.Value]) -> "_FusedFc12SchedState":
@@ -218,6 +241,9 @@ class _FusedFc12SchedState:
             current_token_offset=_take(self.current_token_offset),
             current_this_expert_token_cnt=_take(self.current_this_expert_token_cnt),
             current_work_linear_tile_idx=_take(self.current_work_linear_tile_idx),
+            current_segment_block_begin=_take(self.current_segment_block_begin),
+            resolved_group_hint=(_take(self.resolved_group_hint)
+                                 if self.resolved_group_hint is not None else None),
         )
 
 
@@ -322,12 +348,38 @@ class MoEFusedFc12SchedulerParams(MoESchedulerParamsBase):
         segment_major: bool = False,
         segment_fc1_first: bool = False,
         tail_split_pairs: bool = False,
+        # Segment-major order (internode pull): per-source receive counts
+        # ``[source_rank, expert]`` (int64, count in the low word) and the
+        # source-rank range whose rows open every expert's pool segment.
+        # Node-local full token blocks of all experts are scheduled before
+        # any block that needs remote rows, which land much later.
+        expert_source_counts: Optional[cute.Tensor] = None,
+        local_source_begin: int = 0,
+        local_source_count: int = 0,
+        # Segment-major only: defer the node-local blocks' FC2 to a third
+        # segment (local FC1, then remote FC1 + FC2, then local FC2), so the
+        # FC2 rows of remote origins are final while local FC2 still runs.
+        defer_local_fc2: bool = False,
+        # With defer_local_fc2: only the first this-many experts run their
+        # local FC1 in segment 0 (enough to cover the remote rows' arrival);
+        # the rest runs in the deferred segment.  None keeps all of it in
+        # segment 0.
+        seg0_fc1_experts: Optional[int] = None,
+        # With defer_local_fc2: 2 splits the remote blocks into two segments,
+        # the remote origins' even tokens first (their rows lead every remote
+        # source's pool rows; the count's high word, summed over the
+        # ``num_sources`` sources, gives their extent), then the odd ones.
+        ret_phases: int = 1,
+        num_sources: int = 0,
         # Within one expert, iterate the token blocks fastest (default: the
         # weight blocks fastest).  Token-fast keeps all token blocks of an
         # expert on the same weight tile at the same time, so a weight tile is
         # read from DRAM once even when the expert's weights exceed L2.
         fc1_token_fast: bool = False,
         fc2_token_fast: bool = False,
+        # Load-aware grouping (grouping_policy): balanced, moderately loaded
+        # ranks take every expert in one group; others keep group_hint.
+        adaptive_grouping: bool = False,
     ):
         """Create fused fc12 scheduler params.
 
@@ -376,6 +428,7 @@ class MoEFusedFc12SchedulerParams(MoESchedulerParamsBase):
             is_swap_ab=is_swap_ab,
         )
         self.group_hint = group_hint
+        self.adaptive_grouping = bool(adaptive_grouping)
         self.token_padding_block = token_padding_block
         self.sf_padding_block = sf_padding_block
         self.load_balance_mode = load_balance_mode
@@ -445,6 +498,36 @@ class MoEFusedFc12SchedulerParams(MoESchedulerParamsBase):
         if segment_fc1_first and not segment_major:
             raise ValueError("segment_fc1_first requires segment_major")
         self.segment_fc1_first = segment_fc1_first
+        if expert_source_counts is not None and local_source_count <= 0:
+            raise ValueError("expert_source_counts needs local_source_count > 0")
+        if expert_source_counts is not None and (fc1_token_fast or fc2_token_fast):
+            raise ValueError("token-fast tile order is not combined with the segment-major order")
+        self.expert_source_counts = expert_source_counts
+        self.local_source_begin = int(local_source_begin)
+        self.local_source_count = int(local_source_count)
+        if defer_local_fc2 and expert_source_counts is None:
+            raise ValueError("defer_local_fc2 needs the segment-major order")
+        self.defer_local_fc2 = bool(defer_local_fc2)
+        if seg0_fc1_experts is not None and not defer_local_fc2:
+            raise ValueError("seg0_fc1_experts needs defer_local_fc2")
+        self.seg0_fc1_experts = seg0_fc1_experts
+        if ret_phases not in (1, 2):
+            raise ValueError(f"ret_phases must be 1 or 2, got {ret_phases}")
+        if ret_phases == 2 and (not defer_local_fc2 or num_sources <= 0):
+            raise ValueError("ret_phases=2 needs defer_local_fc2 and num_sources")
+        self.ret_phases = int(ret_phases)
+        self.num_sources = int(num_sources)
+
+    @property
+    def segmented(self) -> bool:
+        return self.expert_source_counts is not None
+
+    @property
+    def last_segment(self) -> int:
+        """Index of the final segment of the segment-major walk: the node-local
+        FC1 (0), ``ret_phases`` remote segments, then the deferred node-local
+        segment with ``defer_local_fc2``."""
+        return 1 + self.ret_phases if self.defer_local_fc2 else 1
 
     def get_scheduler_type(self) -> type:
         return MoEFusedFc12PersistentTileScheduler
@@ -498,6 +581,8 @@ class MoEFusedFc12SchedulerParams(MoESchedulerParamsBase):
             values.extend(extract_mlir_values(self.intra_token_sizes))
             values.extend(extract_mlir_values(self.relay_pool_base))
             values.extend(extract_mlir_values(self.relay_sf_pool_base))
+        if self.expert_source_counts is not None:
+            values.extend(extract_mlir_values(self.expert_source_counts))
         return values
 
     def __new_from_mlir_values__(
@@ -513,12 +598,19 @@ class MoEFusedFc12SchedulerParams(MoESchedulerParamsBase):
         result.cluster_shape_mn = self.cluster_shape_mn
         result.num_sched_stages = self.num_sched_stages
         result.group_hint = self.group_hint
+        result.adaptive_grouping = self.adaptive_grouping
         result.token_padding_block = self.token_padding_block
         result.sf_padding_block = self.sf_padding_block
         result.load_balance_mode = self.load_balance_mode
         result.segment_major = self.segment_major
         result.segment_fc1_first = self.segment_fc1_first
         result.tail_split_pairs = self.tail_split_pairs
+        result.local_source_begin = self.local_source_begin
+        result.local_source_count = self.local_source_count
+        result.defer_local_fc2 = self.defer_local_fc2
+        result.seg0_fc1_experts = self.seg0_fc1_experts
+        result.ret_phases = self.ret_phases
+        result.num_sources = self.num_sources
         result.fc1_token_fast = self.fc1_token_fast
         result.fc2_token_fast = self.fc2_token_fast
 
@@ -602,6 +694,14 @@ class MoEFusedFc12SchedulerParams(MoESchedulerParamsBase):
             result.intra_token_sizes = None
             result.relay_pool_base = None
             result.relay_sf_pool_base = None
+        if self.expert_source_counts is not None:
+            t_len = len(extract_mlir_values(self.expert_source_counts))
+            result.expert_source_counts = new_from_mlir_values(
+                self.expert_source_counts, values[idx : idx + t_len]
+            )
+            idx += t_len
+        else:
+            result.expert_source_counts = None
         assert idx == len(values), (
             f"Fused fc12 sched params type-discrim mismatch: idx={idx} "
             f"len(values)={len(values)}"
@@ -802,6 +902,9 @@ class MoEFusedFc12PersistentTileScheduler(MoESchedulerBase):
             current_token_offset=Int32(0),
             current_this_expert_token_cnt=Int32(0),
             current_work_linear_tile_idx=Int32(bidz),
+            current_segment_block_begin=Int32(0),
+            resolved_group_hint=(Int32(params.group_hint)
+                                 if const_expr(params.adaptive_grouping) else None),
         )
 
         # Cached derived constants (scheduler-wide, computed once).
@@ -1146,6 +1249,110 @@ class MoEFusedFc12PersistentTileScheduler(MoESchedulerBase):
 
     @dsl_user_op
     @cute.jit
+    def _segment_blocks(
+        self,
+        expert_idx,
+        *,
+        loc: Optional[ir.Location] = None,
+        ip: Optional[ir.InsertionPoint] = None,
+    ):
+        """Segment boundaries of ``expert_idx`` in cluster token blocks.
+
+        The pull fills an expert's pool rows source by source, node-local
+        sources first, so its first ``local_blocks = floor(local_rows /
+        cluster_tile_m)`` blocks never wait for remote rows.  With two return
+        phases the remote origins' even tokens' rows follow, and the first
+        remote segment ends at ``even_end_blocks``, the first block boundary
+        past them (0 with one phase).
+        """
+        params = self.params
+        local_rows = Int32(0)
+        for j in cutlass.range_constexpr(params.local_source_count):
+            local_rows = local_rows + Int32(
+                Int64(params.expert_source_counts[params.local_source_begin + j, expert_idx])
+                & Int64(0xFFFFFFFF)
+            )
+        local_blocks = local_rows // Int32(params.cluster_tile_m)
+        even_end_blocks = Int32(0)
+        if cutlass.const_expr(params.ret_phases == 2):
+            local_end: cutlass.Constexpr[int] = (
+                params.local_source_begin + params.local_source_count
+            )
+            even_rows = Int32(0)
+            for j in cutlass.range_constexpr(params.num_sources):
+                if cutlass.const_expr(j < params.local_source_begin or j >= local_end):
+                    even_rows = even_rows + Int32(
+                        Int64(params.expert_source_counts[j, expert_idx]) >> Int64(32)
+                    )
+            even_end_blocks = (
+                local_rows + even_rows + Int32(params.cluster_tile_m - 1)
+            ) // Int32(params.cluster_tile_m)
+        return local_blocks, even_end_blocks
+
+    @dsl_user_op
+    @cute.jit
+    def _segment_phase_tiles(
+        self,
+        token_count,
+        local_blocks,
+        even_end_blocks,
+        num_weight_blocks,
+        is_fc1: cutlass.Constexpr[bool],
+        expert_idx,
+        *,
+        loc: Optional[ir.Location] = None,
+        ip: Optional[ir.InsertionPoint] = None,
+    ) -> Int32:
+        """Tasks one expert contributes to one phase of the current segment.
+
+        Segment 0 holds the node-local full blocks, segment 1 the rest; with
+        ``defer_local_fc2`` segment 0 is FC1-only (the first
+        ``seg0_fc1_experts`` experts) and the last segment carries the rest of
+        the node-local blocks' FC1 and all their FC2.  With two return phases
+        segment 1 stops at ``even_end_blocks`` and segment 2 takes the
+        remaining blocks (the expert's tail block is segment 1's only when the
+        even tokens reach it).
+        """
+        params = self.params
+        tiles = fc12_expert_phase_tiles(
+            token_count,
+            num_weight_blocks,
+            params.cluster_tile_m,
+            params.cta_tile_shape_mnk[0],
+            params.tail_split_pairs,
+        )
+        if cutlass.const_expr(params.segmented):
+            local_tiles = local_blocks * num_weight_blocks
+            segment = self._fused_state.current_segment
+            remote_tiles = tiles - local_tiles
+            first_remote_tiles = remote_tiles
+            if cutlass.const_expr(params.ret_phases == 2):
+                total_blocks = (
+                    token_count + Int32(params.cluster_tile_m - 1)
+                ) // Int32(params.cluster_tile_m)
+                if even_end_blocks < total_blocks:
+                    first_remote_tiles = (even_end_blocks - local_blocks) * num_weight_blocks
+            tiles = local_tiles
+            if cutlass.const_expr(params.defer_local_fc2):
+                # Local FC2 runs in the last segment; local FC1 in segment 0,
+                # or in the last segment past the first seg0_fc1_experts experts.
+                in_phase_segment = Int32(params.last_segment)
+                if cutlass.const_expr(is_fc1):
+                    in_phase_segment = Int32(0)
+                    if cutlass.const_expr(params.seg0_fc1_experts is not None):
+                        if expert_idx >= Int32(params.seg0_fc1_experts):
+                            in_phase_segment = Int32(params.last_segment)
+                if segment != in_phase_segment:
+                    tiles = Int32(0)
+            if segment == Int32(1):
+                tiles = first_remote_tiles
+            if cutlass.const_expr(params.ret_phases == 2):
+                if segment == Int32(2):
+                    tiles = remote_tiles - first_remote_tiles
+        return tiles
+
+    @dsl_user_op
+    @cute.jit
     def _advance_expert_within_phase(
         self,
         *,
@@ -1231,6 +1438,25 @@ class MoEFusedFc12PersistentTileScheduler(MoESchedulerBase):
                 // Int32(cluster_tile_m)
             )
 
+        local_blocks = Int32(0)
+        even_end_blocks = Int32(0)
+        if cutlass.const_expr(params.segmented):
+            local_blocks, even_end_blocks = self._segment_blocks(
+                state.current_expert_idx
+            )
+            # Segment 1 starts past the local blocks, segment 2 (two return
+            # phases) past the even tokens' blocks; the node-local segments
+            # start at block 0.  The state field is set outside the dynamic
+            # ifs (state fields are not carried out of them).
+            segment = state.current_segment
+            block_begin = Int32(0)
+            if segment == Int32(1):
+                block_begin = local_blocks
+            if cutlass.const_expr(params.ret_phases == 2):
+                if segment == Int32(2):
+                    block_begin = even_end_blocks
+            state.current_segment_block_begin = block_begin
+
         # --- Step 3: slide expert_tile_start / expert_tile_end.
         state.current_expert_tile_start = state.current_expert_tile_end
         # Prebind due to DSL AST.
@@ -1259,33 +1485,58 @@ class MoEFusedFc12PersistentTileScheduler(MoESchedulerBase):
             segment_block_count = sm_intra_blocks
             if state.current_segment != Int32(0):
                 segment_block_count = sm_relay_blocks
+        # The internode segments count their own tiles (tail-split pairs
+        # included, see _segment_phase_tiles); the tail-split override below
+        # applies to the unsegmented layouts only, as in the group sums of
+        # _advance_group.
         if state.current_phase == Int32(BlockPhase.Linear1):
-            tiles_in_expert = (
-                segment_block_count * self._num_fc1_intermediate_blocks
-            )
-            if cutlass.const_expr(params.tail_split_pairs):
-                # Tail-split pair tasks: the last cluster block of an expert
-                # with an odd CTA-tile count is covered by ceil(W/2) pair
-                # tasks instead of W (single-segment experts only).
-                tiles_in_expert = fc12_expert_phase_tiles(
+            if cutlass.const_expr(params.segmented):
+                tiles_in_expert = self._segment_phase_tiles(
                     this_expert_token_cnt,
+                    local_blocks,
+                    even_end_blocks,
                     self._num_fc1_intermediate_blocks,
-                    cluster_tile_m,
-                    params.cta_tile_shape_mnk[0],
-                    params.tail_split_pairs,
+                    True,
+                    state.current_expert_idx,
                 )
+            else:
+                tiles_in_expert = (
+                    segment_block_count * self._num_fc1_intermediate_blocks
+                )
+                if cutlass.const_expr(params.tail_split_pairs):
+                    # Tail-split pair tasks: the last cluster block of an
+                    # expert with an odd CTA-tile count is covered by
+                    # ceil(W/2) pair tasks instead of W (single-segment
+                    # experts only).
+                    tiles_in_expert = fc12_expert_phase_tiles(
+                        this_expert_token_cnt,
+                        self._num_fc1_intermediate_blocks,
+                        cluster_tile_m,
+                        params.cta_tile_shape_mnk[0],
+                        params.tail_split_pairs,
+                    )
         else:
-            tiles_in_expert = (
-                segment_block_count * self._num_fc2_hidden_blocks
-            )
-            if cutlass.const_expr(params.tail_split_pairs):
-                tiles_in_expert = fc12_expert_phase_tiles(
+            if cutlass.const_expr(params.segmented):
+                tiles_in_expert = self._segment_phase_tiles(
                     this_expert_token_cnt,
+                    local_blocks,
+                    even_end_blocks,
                     self._num_fc2_hidden_blocks,
-                    cluster_tile_m,
-                    params.cta_tile_shape_mnk[0],
-                    params.tail_split_pairs,
+                    False,
+                    state.current_expert_idx,
                 )
+            else:
+                tiles_in_expert = (
+                    segment_block_count * self._num_fc2_hidden_blocks
+                )
+                if cutlass.const_expr(params.tail_split_pairs):
+                    tiles_in_expert = fc12_expert_phase_tiles(
+                        this_expert_token_cnt,
+                        self._num_fc2_hidden_blocks,
+                        cluster_tile_m,
+                        params.cta_tile_shape_mnk[0],
+                        params.tail_split_pairs,
+                    )
         state.current_expert_tile_end = (
             state.current_expert_tile_start + tiles_in_expert
         )
@@ -1379,6 +1630,32 @@ class MoEFusedFc12PersistentTileScheduler(MoESchedulerBase):
         params = self.params
         cluster_tile_m = params.cluster_tile_m
 
+        # Resolve once per scheduler from the already available receive counts.
+        # The scan and selection are inside the timed kernel, not host preparation.
+        if const_expr(params.adaptive_grouping):
+            chosen_hint = state.resolved_group_hint
+            if state.current_group_idx == Int32(-1):
+                total_count = Int32(0)
+                maximum_count = Int32(0)
+                count_cursor = Int32(0)
+                while count_cursor < self.expert_cnt:
+                    if const_expr(params.expert_token_sizes is not None):
+                        observed_count = compute_expert_token_count_from_sizes(
+                            params.expert_token_sizes, count_cursor, loc=loc, ip=ip,
+                        )
+                    else:
+                        _, observed_count = compute_expert_token_range(
+                            params.expert_token_prefix_sum, count_cursor, loc=loc, ip=ip,
+                        )
+                    total_count = total_count + observed_count
+                    if observed_count > maximum_count:
+                        maximum_count = observed_count
+                    count_cursor = count_cursor + Int32(1)
+                if ((maximum_count * self.expert_cnt <= total_count * Int32(2))
+                        and total_count <= self.expert_cnt * Int32(BALANCED_GROUP_MAX_MEAN)):
+                    chosen_hint = Int32(WHOLE_GROUP_HINT)
+            state.resolved_group_hint = chosen_hint
+
         # Push residual experts from the just-finished group into cumul state.
         residual_expert_idx = state.current_expert_idx
         residual_group_last_expert_exclusive = state.current_group_last_expert_exclusive
@@ -1405,6 +1682,30 @@ class MoEFusedFc12PersistentTileScheduler(MoESchedulerBase):
         state.current_token_block_cumul = (
             state.current_token_block_cumul + state.current_token_block_count
         )
+        if cutlass.const_expr(params.segmented):
+            # A segment covered every expert: walk them again for the next
+            # segment (the blocks that need remote rows, then with
+            # defer_local_fc2 the local blocks' FC2).  Branch-free (state
+            # fields are not carried out of a dynamic if): keep = 0 rewinds
+            # the walk.
+            switch = Int32(0)
+            if (state.current_segment < Int32(params.last_segment)) and (
+                state.current_group_last_expert_exclusive >= self.expert_cnt
+            ):
+                switch = Int32(1)
+            keep = Int32(1) - switch
+            state.current_segment = state.current_segment + switch
+            state.current_group_last_expert_exclusive = (
+                state.current_group_last_expert_exclusive * keep
+            )
+            state.current_data_cumul = state.current_data_cumul * keep
+            state.current_sf_cumul = state.current_sf_cumul * keep
+            state.current_token_block_cumul = state.current_token_block_cumul * keep
+            state.current_token_offset = state.current_token_offset * keep
+            state.current_this_expert_token_cnt = (
+                state.current_this_expert_token_cnt * keep
+            )
+            state.current_token_block_count = state.current_token_block_count * keep
 
         # --- Step 3: snapshot new group_start cumul checkpoint.
         state.group_start_data_cumul = state.current_data_cumul
@@ -1420,7 +1721,8 @@ class MoEFusedFc12PersistentTileScheduler(MoESchedulerBase):
 
         # Greedy walk: accumulate per-expert fc1+fc2 tile counts until fc1
         # cumulative crosses (base + group_hint), or experts exhausted.
-        threshold = base_fc1 + Int32(params.group_hint)
+        threshold = base_fc1 + (state.resolved_group_hint
+                               if const_expr(params.adaptive_grouping) else Int32(params.group_hint))
         cumulative_fc1 = base_fc1
         cumulative_fc2 = base_fc2
         expert_cursor = state.current_group_first_expert
@@ -1446,50 +1748,72 @@ class MoEFusedFc12PersistentTileScheduler(MoESchedulerBase):
                     loc=loc,
                     ip=ip,
                 )
-            token_block_count_e = (
-                token_count_e + Int32(cluster_tile_m) - 1
-            ) // Int32(cluster_tile_m)
-            if cutlass.const_expr(self.params.intra_token_sizes is not None):
-                intra_count_e = Int32(
-                    self.params.intra_token_sizes[expert_cursor]
-                )
-                relay_count_e = cutlass.max(
-                    token_count_e - intra_count_e, Int32(0)
-                )
-                intra_count_e, relay_count_e = scheduled_token_segments(
-                    intra_count_e, relay_count_e, cluster_tile_m,
-                )
-                token_block_count_e = (
-                    (intra_count_e + Int32(cluster_tile_m) - 1)
-                    // Int32(cluster_tile_m)
-                    + (relay_count_e + Int32(cluster_tile_m) - 1)
-                    // Int32(cluster_tile_m)
-                )
-                group_intra_blocks = group_intra_blocks + (
-                    intra_count_e + Int32(cluster_tile_m) - 1
-                ) // Int32(cluster_tile_m)
-                group_relay_blocks = group_relay_blocks + (
-                    relay_count_e + Int32(cluster_tile_m) - 1
-                ) // Int32(cluster_tile_m)
-            fc1_tiles_e = token_block_count_e * self._num_fc1_intermediate_blocks
-            fc2_tiles_e = token_block_count_e * self._num_fc2_hidden_blocks
-            if cutlass.const_expr(params.tail_split_pairs):
-                fc1_tiles_e = fc12_expert_phase_tiles(
+            if cutlass.const_expr(params.segmented):
+                local_blocks_e = Int32(0)
+                even_end_blocks_e = Int32(0)
+                if cutlass.const_expr(params.segmented):
+                    local_blocks_e, even_end_blocks_e = self._segment_blocks(expert_cursor)
+                cumulative_fc1 = cumulative_fc1 + self._segment_phase_tiles(
                     token_count_e,
+                    local_blocks_e,
+                    even_end_blocks_e,
                     self._num_fc1_intermediate_blocks,
-                    cluster_tile_m,
-                    params.cta_tile_shape_mnk[0],
-                    params.tail_split_pairs,
+                    True,
+                    expert_cursor,
                 )
-                fc2_tiles_e = fc12_expert_phase_tiles(
+                cumulative_fc2 = cumulative_fc2 + self._segment_phase_tiles(
                     token_count_e,
+                    local_blocks_e,
+                    even_end_blocks_e,
                     self._num_fc2_hidden_blocks,
-                    cluster_tile_m,
-                    params.cta_tile_shape_mnk[0],
-                    params.tail_split_pairs,
+                    False,
+                    expert_cursor,
                 )
-            cumulative_fc1 = cumulative_fc1 + fc1_tiles_e
-            cumulative_fc2 = cumulative_fc2 + fc2_tiles_e
+            else:
+                token_block_count_e = (
+                    token_count_e + Int32(cluster_tile_m) - 1
+                ) // Int32(cluster_tile_m)
+                if cutlass.const_expr(self.params.intra_token_sizes is not None):
+                    intra_count_e = Int32(
+                        self.params.intra_token_sizes[expert_cursor]
+                    )
+                    relay_count_e = cutlass.max(
+                        token_count_e - intra_count_e, Int32(0)
+                    )
+                    intra_count_e, relay_count_e = scheduled_token_segments(
+                        intra_count_e, relay_count_e, cluster_tile_m,
+                    )
+                    token_block_count_e = (
+                        (intra_count_e + Int32(cluster_tile_m) - 1)
+                        // Int32(cluster_tile_m)
+                        + (relay_count_e + Int32(cluster_tile_m) - 1)
+                        // Int32(cluster_tile_m)
+                    )
+                    group_intra_blocks = group_intra_blocks + (
+                        intra_count_e + Int32(cluster_tile_m) - 1
+                    ) // Int32(cluster_tile_m)
+                    group_relay_blocks = group_relay_blocks + (
+                        relay_count_e + Int32(cluster_tile_m) - 1
+                    ) // Int32(cluster_tile_m)
+                fc1_tiles_e = token_block_count_e * self._num_fc1_intermediate_blocks
+                fc2_tiles_e = token_block_count_e * self._num_fc2_hidden_blocks
+                if cutlass.const_expr(params.tail_split_pairs):
+                    fc1_tiles_e = fc12_expert_phase_tiles(
+                        token_count_e,
+                        self._num_fc1_intermediate_blocks,
+                        cluster_tile_m,
+                        params.cta_tile_shape_mnk[0],
+                        params.tail_split_pairs,
+                    )
+                    fc2_tiles_e = fc12_expert_phase_tiles(
+                        token_count_e,
+                        self._num_fc2_hidden_blocks,
+                        cluster_tile_m,
+                        params.cta_tile_shape_mnk[0],
+                        params.tail_split_pairs,
+                    )
+                cumulative_fc1 = cumulative_fc1 + fc1_tiles_e
+                cumulative_fc2 = cumulative_fc2 + fc2_tiles_e
             expert_cursor = expert_cursor + Int32(1)
 
         state.current_group_last_expert_exclusive = expert_cursor
@@ -1577,6 +1901,16 @@ class MoEFusedFc12PersistentTileScheduler(MoESchedulerBase):
 
         is_fc1 = state.current_phase == Int32(BlockPhase.Linear1)
         num_token_blocks = state.current_token_block_count
+        if cutlass.const_expr(params.segmented):
+            # Tile ids count from the segment's first block.
+            if is_fc1:
+                local_id = local_id + state.current_segment_block_begin * Int32(
+                    self._num_fc1_intermediate_blocks
+                )
+            else:
+                local_id = local_id + state.current_segment_block_begin * Int32(
+                    self._num_fc2_hidden_blocks
+                )
         if is_fc1:
             num_fc1_intermediate_blocks = self._num_fc1_intermediate_blocks
             if const_expr(params.fc1_token_fast):
@@ -1731,6 +2065,10 @@ class MoEFusedFc12PersistentTileScheduler(MoESchedulerBase):
             if force_zero_valid:
                 valid_tokens_in_cta_tile = Int32(0)
         phase_and_split = state.current_phase | split_bit
+        if const_expr(params.segmented and params.defer_local_fc2):
+            # Early-return signal level max(segment - 1, 0) in bits 18-19.
+            level = cutlass.max(state.current_segment - Int32(1), Int32(0))
+            phase_and_split = phase_and_split | (level << Int32(SegmentLevelShift))
 
         # Swap scheduler-internal M/N back to GEMM-domain M/N on output.
         if const_expr(params.is_swap_ab):
@@ -1818,19 +2156,34 @@ class MoEFusedFc12PersistentTileScheduler(MoESchedulerBase):
         # DSL carry for mutated self and while-condition fields.
         outer_group_end = state.current_group_end
         outer_group_last_expert_exclusive = state.current_group_last_expert_exclusive
-        while (
-            cluster_linear_tile_idx >= outer_group_end
-            and outer_group_last_expert_exclusive < self.expert_cnt
-        ):
-            self._advance_group(loc=loc, ip=ip)
-            self._fused_state = self._fused_state  # DSL carry
-            state = (
-                self._fused_state
-            )  # re-bind alias inside body so refresh below sees new SSA
-            outer_group_end = state.current_group_end
-            outer_group_last_expert_exclusive = (
-                state.current_group_last_expert_exclusive
-            )
+        if cutlass.const_expr(self.params.segmented):
+            outer_segment = state.current_segment
+            while cluster_linear_tile_idx >= outer_group_end and (
+                outer_group_last_expert_exclusive < self.expert_cnt
+                or outer_segment < Int32(self.params.last_segment)
+            ):
+                self._advance_group(loc=loc, ip=ip)
+                self._fused_state = self._fused_state  # DSL carry
+                state = self._fused_state
+                outer_group_end = state.current_group_end
+                outer_group_last_expert_exclusive = (
+                    state.current_group_last_expert_exclusive
+                )
+                outer_segment = state.current_segment
+        else:
+            while (
+                cluster_linear_tile_idx >= outer_group_end
+                and outer_group_last_expert_exclusive < self.expert_cnt
+            ):
+                self._advance_group(loc=loc, ip=ip)
+                self._fused_state = self._fused_state  # DSL carry
+                state = (
+                    self._fused_state
+                )  # re-bind alias inside body so refresh below sees new SSA
+                outer_group_end = state.current_group_end
+                outer_group_last_expert_exclusive = (
+                    state.current_group_last_expert_exclusive
+                )
         state = self._fused_state  # re-bind alias to the post-while yielded SSA
 
         is_valid = cluster_linear_tile_idx < state.current_group_end
