@@ -225,7 +225,7 @@ __global__ void chunk_state_kernel(
 }
 
 template <bool kFuseCumsum>
-__global__ void chunk_state_tc_kernel(
+__global__ void __launch_bounds__(128, 4) chunk_state_tc_kernel(
     const __nv_bfloat16* __restrict__ x,  // [batch, seq_len, nheads, dDim]
     const __nv_bfloat16* __restrict__ B,  // [batch, seq_len, ngroups, nDim]
     const float* __restrict__ dt,         // [batch, seq_len, nheads] (used iff kFuseCumsum)
@@ -375,7 +375,7 @@ __global__ void chunk_state_tc_kernel(
 
     const __nv_bfloat16* sB_half = (warp_n == 0) ? sB0 : sB1;
 
-#pragma unroll
+#pragma unroll 1
     for (int k0 = 0; k0 < 64; k0 += 16) {
       const int comp = lane / 8;
       const int row_frag_a = k0 + (comp / 2) * 8 + (lane % 8);
@@ -612,11 +612,14 @@ __global__ void pass_state_vec4_kernel(
   const int64_t chunk_stride = static_cast<int64_t>(nheads) * vec_elems;
   int64_t s_idx = (static_cast<int64_t>(b) * nchunks * nheads + h) * vec_elems + local_elem_idx;
 
-  // Software-pipeline 1 chunk ahead (peeling the last chunk removes the inner branch).
+  // Software-pipeline 1 chunk ahead so LDG(ch+1) overlaps with STG(ch) even when S_in == S_local.
   float4 cur_local = reinterpret_cast<const float4*>(S_local)[s_idx];
 
-  for (int ch = 0; ch < nchunks - 1; ++ch) {
-    const float4 next_local = reinterpret_cast<const float4*>(S_local)[s_idx + chunk_stride];
+  for (int ch = 0; ch < nchunks; ++ch) {
+    float4 next_local;
+    if (ch + 1 < nchunks) {
+      next_local = reinterpret_cast<const float4*>(S_local)[s_idx + chunk_stride];
+    }
     reinterpret_cast<float4*>(S_in)[s_idx] = running;
 
     const float decay =
@@ -630,18 +633,6 @@ __global__ void pass_state_vec4_kernel(
 
     cur_local = next_local;
     s_idx += chunk_stride;
-  }
-  {
-    const int last_ch = nchunks - 1;
-    reinterpret_cast<float4*>(S_in)[s_idx] = running;
-    const float decay =
-        (last_ch < kMaxCachedChunks)
-            ? s_decay[last_ch]
-            : expf(fminf(dA_cs[(da_head_base + last_ch) * kChunkSize + (kChunkSize - 1)], 0.0f));
-    running.x = decay * running.x + cur_local.x;
-    running.y = decay * running.y + cur_local.y;
-    running.z = decay * running.z + cur_local.z;
-    running.w = decay * running.w + cur_local.w;
   }
 
   reinterpret_cast<float4*>(final_state)[elem_idx] = running;
@@ -1008,7 +999,7 @@ __global__ void chunk_scan_kernel(
   }
 }
 
-__global__ void chunk_scan_tc_kernel(
+__global__ void __launch_bounds__(128, 4) chunk_scan_tc_kernel(
     const __nv_bfloat16* __restrict__ x,  // [batch, seq_len, nheads, dDim]
     const __nv_bfloat16* __restrict__ C,  // [batch, seq_len, ngroups, nDim]
     const float* __restrict__ CB,         // [batch, nchunks, ngroups, 128, 128]
@@ -1102,7 +1093,7 @@ __global__ void chunk_scan_tc_kernel(
     cp_async_wait_group<0>();
     __syncthreads();
 
-#pragma unroll
+#pragma unroll 1
     for (int k0 = 0; k0 < 64; k0 += 16) {
       const int comp = lane / 8;
       uint32_t frag_a[kAtomM][4];
@@ -1192,8 +1183,20 @@ __global__ void chunk_scan_tc_kernel(
   const float* CB_base =
       CB + ((static_cast<int64_t>(b) * nchunks + ch) * ngroups + g) * kChunkSize * kChunkSize;
 
-  auto pack_m_pair = [&](int r, float da_r, int c, float da_c0, float da_c1, float dt_c0,
-                         float dt_c1, uint32_t& hi_out, uint32_t& lo_out) {
+  auto pack_m_pair_full = [&](int r, float da_r, int c, float da_c0, float da_c1, float dt_c0,
+                              float dt_c1, uint32_t& hi_out, uint32_t& lo_out) {
+    const float2 cb2 = *reinterpret_cast<const float2*>(&CB_base[r * kChunkSize + c]);
+    const float m0 = expf(fminf(da_r - da_c0, 0.0f)) * dt_c0 * cb2.x;
+    const float m1 = expf(fminf(da_r - da_c1, 0.0f)) * dt_c1 * cb2.y;
+    const __nv_bfloat162 hi = __floats2bfloat162_rn(m0, m1);
+    const float2 hi_f = __bfloat1622float2(hi);
+    const __nv_bfloat162 lo = __floats2bfloat162_rn(m0 - hi_f.x, m1 - hi_f.y);
+    hi_out = *reinterpret_cast<const uint32_t*>(&hi);
+    lo_out = *reinterpret_cast<const uint32_t*>(&lo);
+  };
+
+  auto pack_m_pair_diag = [&](int r, float da_r, int c, float da_c0, float da_c1, float dt_c0,
+                              float dt_c1, uint32_t& hi_out, uint32_t& lo_out) {
     float m0 = 0.0f, m1 = 0.0f;
     if (r >= c) {
       const float2 cb2 = *reinterpret_cast<const float2*>(&CB_base[r * kChunkSize + c]);
@@ -1227,10 +1230,25 @@ __global__ void chunk_scan_tc_kernel(
       const float dt_c1_0 = sdt[c1], dt_c1_1 = sdt[c1 + 1];
 
       uint32_t frag_a_hi[4], frag_a_lo[4];
-      pack_m_pair(r0, da_r0, c0, da_c0_0, da_c0_1, dt_c0_0, dt_c0_1, frag_a_hi[0], frag_a_lo[0]);
-      pack_m_pair(r1, da_r1, c0, da_c0_0, da_c0_1, dt_c0_0, dt_c0_1, frag_a_hi[1], frag_a_lo[1]);
-      pack_m_pair(r0, da_r0, c1, da_c1_0, da_c1_1, dt_c1_0, dt_c1_1, frag_a_hi[2], frag_a_lo[2]);
-      pack_m_pair(r1, da_r1, c1, da_c1_0, da_c1_1, dt_c1_0, dt_c1_1, frag_a_hi[3], frag_a_lo[3]);
+      if (k0 < r_base) {
+        pack_m_pair_full(r0, da_r0, c0, da_c0_0, da_c0_1, dt_c0_0, dt_c0_1, frag_a_hi[0],
+                         frag_a_lo[0]);
+        pack_m_pair_full(r1, da_r1, c0, da_c0_0, da_c0_1, dt_c0_0, dt_c0_1, frag_a_hi[1],
+                         frag_a_lo[1]);
+        pack_m_pair_full(r0, da_r0, c1, da_c1_0, da_c1_1, dt_c1_0, dt_c1_1, frag_a_hi[2],
+                         frag_a_lo[2]);
+        pack_m_pair_full(r1, da_r1, c1, da_c1_0, da_c1_1, dt_c1_0, dt_c1_1, frag_a_hi[3],
+                         frag_a_lo[3]);
+      } else {
+        pack_m_pair_diag(r0, da_r0, c0, da_c0_0, da_c0_1, dt_c0_0, dt_c0_1, frag_a_hi[0],
+                         frag_a_lo[0]);
+        pack_m_pair_diag(r1, da_r1, c0, da_c0_0, da_c0_1, dt_c0_0, dt_c0_1, frag_a_hi[1],
+                         frag_a_lo[1]);
+        pack_m_pair_diag(r0, da_r0, c1, da_c1_0, da_c1_1, dt_c1_0, dt_c1_1, frag_a_hi[2],
+                         frag_a_lo[2]);
+        pack_m_pair_diag(r1, da_r1, c1, da_c1_0, da_c1_1, dt_c1_0, dt_c1_1, frag_a_hi[3],
+                         frag_a_lo[3]);
+      }
 
       const int comp = lane / 8;
       const int row = k0 + comp % 2 * 8 + lane % 8;
