@@ -92,14 +92,19 @@ def test_provenance_identifies_clean_and_dirty_source(monkeypatch, tmp_path):
 
 
 def test_accelerator_mode_records_actual_query_and_unavailability(monkeypatch):
+    commands = []
+
+    def query(command, **kwargs):
+        commands.append(command)
+        return SimpleNamespace(stdout="Disabled, Default, 1400, 1500, 1600\n")
+
     monkeypatch.setattr(
         bench.subprocess,
         "run",
-        lambda *a, **kw: SimpleNamespace(
-            stdout="Disabled, Default, 1400, 1500, 1600\n"
-        ),
+        query,
     )
     mode = bench.accelerator_mode(SimpleNamespace(uuid="test-device"))
+    assert commands[0][1] == "--id=GPU-test-device"
     assert mode["mig.mode.current"] == "Disabled" and mode["compute_mode"] == "Default"
     assert mode["power.limit"] == "1400"
 

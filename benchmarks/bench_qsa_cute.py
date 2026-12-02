@@ -35,7 +35,7 @@ def accelerator_mode(props):
         result = subprocess.run(
             [
                 "nvidia-smi",
-                "--id=" + str(props.uuid),
+                "--id=GPU-" + str(props.uuid).removeprefix("GPU-"),
                 "--query-gpu=" + ",".join(fields),
                 "--format=csv,noheader,nounits",
             ],
