@@ -32,6 +32,7 @@ Pipeline (one @cute.jit host function, six launches):
 """
 
 import functools
+import threading
 
 import torch
 
@@ -68,6 +69,9 @@ USE_PDL = True
 # scales before the routing wait (overlapping routing); below it the earlier GEMM1 release wins
 QS_PRE_WRITE_MIN_ASSIGN = 20480
 QS_PRE_WRITE = False  # set per compiled instance by setup
+# Held by _build from setting QS_PRE_WRITE until the trace that reads it is
+# done: groups of other geometries may be prepared on other threads.
+_BUILD_LOCK = threading.Lock()
 G2_EARLY_B = (
     True  # GEMM2: first tile's W2/SFB TMA loads issued before the dependency wait
 )
@@ -4625,10 +4629,13 @@ def plan(T, E, K, H, I, EL, num_sms):
 
 
 def _build(qs_pre_write, *args, **options):
-    # The quantise/scan prologue reads this switch when it is traced.
+    # The quantise/scan prologue reads this switch when it is traced (and
+    # _compile keys its cache on it), so one build sets it and traces under the
+    # lock: a concurrent build of another plan cannot change it in between.
     global QS_PRE_WRITE
-    QS_PRE_WRITE = qs_pre_write
-    return _compile(*args, **options)
+    with _BUILD_LOCK:
+        QS_PRE_WRITE = qs_pre_write
+        return _compile(*args, **options)
 
 
 def launch(

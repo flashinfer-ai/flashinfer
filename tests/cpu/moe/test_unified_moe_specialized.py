@@ -1406,6 +1406,47 @@ def test_mxfp4_w4a4_capture_is_checked_on_the_layer_device(monkeypatch):
         kernel._reset_for_tests()
 
 
+@pytest.mark.cpu_only
+def test_mxfp4_w4a4_concurrent_builds_keep_their_quantise_switch(monkeypatch):
+    """Builds of two prefill_nmajor_medium plans on two threads (groups of two
+    geometries prepared concurrently) each trace with their own QS_PRE_WRITE:
+    the second build cannot change the switch while the first is tracing."""
+    import importlib
+    import threading
+
+    pytest.importorskip("cutlass")
+    _, dispatch = _mxfp4_kernel_modules()
+    module = importlib.import_module(
+        f"{dispatch.__package__}.programs.prefill_nmajor_medium"
+    )
+    monkeypatch.setattr(module, "QS_PRE_WRITE", module.QS_PRE_WRITE)
+    first_tracing, second_started = threading.Event(), threading.Event()
+    seen = {}
+
+    def trace(*args, tag, **options):
+        if tag == "first":
+            first_tracing.set()
+            # without the lock the second build runs now and flips the switch
+            second_started.wait(timeout=0.5)
+        else:
+            second_started.set()
+        seen[tag] = module.QS_PRE_WRITE
+
+    monkeypatch.setattr(module, "_compile", trace)
+    first = threading.Thread(
+        target=module._build, args=(True,), kwargs={"tag": "first"}
+    )
+    second = threading.Thread(
+        target=module._build, args=(False,), kwargs={"tag": "second"}
+    )
+    first.start()
+    assert first_tracing.wait(timeout=30)
+    second.start()
+    first.join(timeout=30)
+    second.join(timeout=30)
+    assert seen == {"first": True, "second": False}
+
+
 def _launch_pdl_flags(source: str):
     """The ``use_pdl`` value of every ``.launch(...)`` call in a pipeline module,
     with a module-level boolean constant resolved."""
