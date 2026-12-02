@@ -15,9 +15,10 @@ MMAs in order, so QK(n + 2) overwrites P(n) only after PV(n) has read it, and th
 Either way tile n's PV consumes tile n's P after the correction applied tile n's alpha, and the accumulator is reset at
 every chunk start.
 
-Before the PV of a tile that reaches past the request's live length, the V rows beyond it are zeroed
-in smem (through the SW128 swizzle: 16-byte granule ``^= row % 8``), so the fold's identity step holds
-whatever the pool holds there.
+Before the PV of a tile that reaches past the request's live length, or that starts before the first key any row of the
+unit sees (the window's start: the unit's first tile under a sliding window), the V rows outside the unit's key range are
+zeroed in smem (whole 128-byte rows: the SW128 swizzle stays inside a row), so the fold's identity step holds
+whatever the pool holds there (a masked key's weight is ``+0``, and ``+0 * NaN`` would be NaN).
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ import cutlass.cute as cute
 from cutlass import Int32
 from cutlass.cute.nvgpu import tcgen05
 
+from ..spec import MASK_CAUSAL
 from .operands import HALF, IN_DTYPE
 
 
@@ -68,36 +70,71 @@ def qk_tile(
 
 
 @cute.jit
-def zero_v_tail(
+def first_key(st, kv_len: Int32, q_len: Int32, q_tok0: Int32, window_left: Int32):
+    """The first key any row of a unit sees: the window's start for the unit's first token under the causal class with a window
+    (``max(0, p - window_left)`` at ``p = kv_len - q_len + q_tok0``, as the softmax masks it), else ``0``. Only the causal mode's
+    rows are bounded by their position's window: the non-causal class has no window, and under the modes whose keys are data (key
+    ranges, key sets) a row may see keys before it, so no V row inside the unit's tiles is known to be unseen."""
+    lo = Int32(0)
+    if cutlass.const_expr(st.mask_mode == MASK_CAUSAL):
+        if window_left >= 0:
+            lo = kv_len - q_len + q_tok0 - window_left
+            if lo < 0:
+                lo = Int32(0)
+    return lo
+
+
+@cute.jit
+def zero_v_rows(
+    st, sKV_flat: cute.Tensor, zeros8: cute.Tensor, row0: Int32, n_rows: Int32
+):
+    """+0 the rows ``[row0, row0 + n_rows)`` of a V slot, ``row0`` given as the element offset of the first row in the slot's first
+    half. The SW128 swizzle permutes the 16-byte granules inside a 128-byte row, so whole rows are a contiguous range in each
+    half: lane ``l`` stores the granules ``l, l + 32, ...`` of the range (one warp pass = four rows)."""
+    for gran in range(cute.arch.lane_idx(), n_rows * 8, 32):
+        for half in cutlass.range_constexpr(st.halves):
+            cute.autovec_copy(
+                zeros8,
+                cute.make_tensor(
+                    sKV_flat.iterator + row0 + gran * 8 + half * (st.slot_keys * HALF),
+                    cute.make_layout((8,)),
+                ),
+            )
+
+
+@cute.jit
+def zero_v_outside(
     st,
     sKV_flat: cute.Tensor,
     zeros8: cute.Tensor,
     key0: Int32,
     slot: Int32,
+    key_lo: Int32,
     kv_len: Int32,
 ):
-    """Rows ``[kv_len - key0, slot_keys)`` of the V slot ``slot`` (first key ``key0``) are past the live length: +0 them."""
+    """Rows of the V slot ``slot`` (first key ``key0``) outside the unit's key range ``[key_lo, kv_len)``: +0 them. Rows
+    ``[0, key_lo - key0)`` precede the first key any row of the unit sees (``first_key``: only the unit's first tile under a sliding
+    window holds them), rows ``[kv_len - key0, slot_keys)`` are past the live length. Every row's weight there is ``+0``; a NaN or inf
+    left in the pool (a page the caller freed before the window) would make it ``+0 * NaN = NaN``. One warp-uniform branch per slot,
+    as before: a slot with every row inside the range (an interior tile) takes that one test and stores nothing."""
     SK = st.slot_keys
-    lane = cute.arch.lane_idx()
-    first = kv_len - key0
-    if first < 0:
-        first = Int32(0)
-    if first < SK:
+    # a row outside the range: at least one row to zero
+    if (key0 < key_lo) | (key0 + SK > kv_len):
+        lead = key_lo - key0  # rows [0, lead) are before the window
+        if lead < 0:
+            lead = Int32(0)
+        if lead > SK:
+            lead = Int32(SK)
+        first = (
+            kv_len - key0
+        )  # rows [first, SK) are past the live length (first >= lead: key_lo < kv_len)
+        if first < lead:
+            first = lead
+        if first > SK:
+            first = Int32(SK)
         base = slot * st.kv_slot_elems
-        n_gran = (SK - first) * 8
-        for idx in range((n_gran + 31) // 32):
-            e = lane + idx * 32
-            if e < n_gran:
-                r = first + e // 8
-                gran = e % 8
-                for half in cutlass.range_constexpr(st.halves):
-                    phys = base + half * (SK * HALF) + r * HALF + ((gran ^ (r % 8)) * 8)
-                    cute.autovec_copy(
-                        zeros8,
-                        cute.make_tensor(
-                            sKV_flat.iterator + phys, cute.make_layout((8,))
-                        ),
-                    )
+        zero_v_rows(st, sKV_flat, zeros8, base, lead)
+        zero_v_rows(st, sKV_flat, zeros8, base + first * HALF, SK - first)
         cute.arch.fence_proxy("async.shared", space="cta")
     cute.arch.sync_warp()
 
@@ -115,6 +152,7 @@ def pv_tile(
     zeros8: cute.Tensor,
     t: Int32,
     blk: Int32,
+    key_lo: Int32,
     kv_len: Int32,
     kv_cons,
     p_cons,
@@ -127,8 +165,14 @@ def pv_tile(
     KS = st.k_steps_per_slot
     for sl in cutlass.range_constexpr(st.slots_per_tile):
         vh = kv_cons.wait_and_advance()
-        zero_v_tail(
-            st, sKV_flat, zeros8, t * st.T + sl * st.slot_keys, vh.index, kv_len
+        zero_v_outside(
+            st,
+            sKV_flat,
+            zeros8,
+            t * st.T + sl * st.slot_keys,
+            vh.index,
+            key_lo,
+            kv_len,
         )
         if cutlass.const_expr(sl == 0):
             ph = p_cons.wait_and_advance()  # P(t) stored by the softmax warpgroups
@@ -196,9 +240,11 @@ def mma_loop(
     o_prod,
     tile_lo: Int32,
     tile_hi: Int32,
+    key_lo: Int32,
     kv_len: Int32,
 ):
-    """``tStS`` is the tuple of the S accumulator's per-slot views of stage 0 (one view = the whole S at D <= 128)."""
+    """``tStS`` is the tuple of the S accumulator's per-slot views of stage 0 (one view = the whole S at D <= 128); ``key_lo`` is the
+    unit's ``first_key`` (V rows below it are zeroed, ``zero_v_outside``)."""
     TPC = st.tpc
     zeros8 = cute.make_rmem_tensor(cute.make_layout((8,)), IN_DTYPE)
     zeros8.fill(0.0)
@@ -234,6 +280,7 @@ def mma_loop(
                 zeros8,
                 t,
                 chunk_blk(t, TPC, tile_lo),
+                key_lo,
                 kv_len,
                 kv_cons,
                 p_cons,
@@ -266,6 +313,7 @@ def mma_loop(
                 zeros8,
                 t,
                 chunk_blk(t, TPC, tile_lo),
+                key_lo,
                 kv_len,
                 kv_cons,
                 p_cons,
@@ -361,6 +409,7 @@ def mma_loop_q2(
     hi_a: Int32,
     lo_b: Int32,
     hi_b: Int32,
+    key_lo: Int32,
     kv_len: Int32,
 ):
     """The paired placement's MMA warp: one K / V stream over the union of the two tile ranges, each K and V tile consumed by both Q
@@ -406,7 +455,7 @@ def mma_loop_q2(
         if cutlass.const_expr(st.p_over_s):
             for t in range(lo, hi):
                 vh = kv_cons.wait_and_advance()
-                zero_v_tail(st, sKV_flat, zeros8, t * st.T, vh.index, kv_len)
+                zero_v_outside(st, sKV_flat, zeros8, t * st.T, vh.index, key_lo, kv_len)
                 if (t >= lo_a) & (t < hi_a):
                     p_cons_a, o_prod_a, pv_mma = pv_q2(
                         st,
@@ -513,7 +562,7 @@ def mma_loop_q2(
                     if t + 2 == hi:
                         qh.release()
                 vh = kv_cons.wait_and_advance()
-                zero_v_tail(st, sKV_flat, zeros8, t * st.T, vh.index, kv_len)
+                zero_v_outside(st, sKV_flat, zeros8, t * st.T, vh.index, key_lo, kv_len)
                 if (t >= lo_a) & (t < hi_a):
                     p_cons_a, o_prod_a, pv_mma = pv_q2(
                         st,
