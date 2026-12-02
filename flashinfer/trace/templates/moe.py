@@ -3103,6 +3103,7 @@ cast(
 )._trace_reference_dependencies = (
     _trtllm_unshuffle_weight,
     _trtllm_fp8_per_tensor_step_run_experts,
+    _step_decode_precomputed_routing,
 )
 
 
@@ -3664,6 +3665,7 @@ trtllm_bf16_routed_moe_trace = TraceTemplate(
             dtype="int32",
             param="topk_ids",
             tuple_idx=0,
+            tensor_ok=True,
             description=(
                 "Precomputed top-k expert ids per token. Callers pass either "
                 "this packed tensor or an (ids, weights) tuple; the tuple is "
@@ -3755,6 +3757,7 @@ trtllm_fp8_per_tensor_scale_routed_moe_trace = TraceTemplate(
             dtype="int32",
             param="topk_ids",
             tuple_idx=0,
+            tensor_ok=True,
             description=(
                 "Packed BF16 routing weight and global expert id. Callers pass "
                 "either this tensor or an (ids, weights) tuple; the tuple is "
@@ -3833,6 +3836,7 @@ trtllm_fp8_block_scale_routed_moe_trace = TraceTemplate(
             dtype="int32",
             param="topk_ids",
             tuple_idx=0,
+            tensor_ok=True,
             description=(
                 "Precomputed top-k. Callers pass either this packed int32 tensor "
                 "((expert_id << 16) | weight bits) or an (ids, weights) tuple; "
@@ -3939,6 +3943,7 @@ trtllm_fp4_block_scale_routed_moe_trace = TraceTemplate(
             dtype="int32",
             param="topk_ids",
             tuple_idx=0,
+            tensor_ok=True,
             description=(
                 "Precomputed top-k. Callers pass either this packed int32 tensor "
                 "((expert_id << 16) | weight bits) or an (ids, weights) tuple; "

@@ -190,7 +190,7 @@ def test_bf16_routed_declares_the_pair_too():
 
 def test_a_plain_tensor_binds_a_tuple_index_zero_declaration():
     packed = torch.zeros((SEQ_LEN, TOP_K), dtype=torch.int32)
-    bound = _get_tensor({"topk_ids": packed}, "topk_ids", 0, 2)
+    bound = _get_tensor({"topk_ids": packed}, "topk_ids", 0, True)
     assert bound is packed
 
 
@@ -198,28 +198,115 @@ def test_a_plain_tensor_never_binds_a_higher_tuple_index():
     """The packed tensor carries the weight inside itself; it is not also the
     weights half."""
     packed = torch.zeros((SEQ_LEN, TOP_K), dtype=torch.int32)
-    assert _get_tensor({"topk_ids": packed}, "topk_ids", 1, 2) is None
+    assert _get_tensor({"topk_ids": packed}, "topk_ids", 1, True) is None
 
 
-def test_a_plain_tensor_of_the_wrong_rank_stays_absent():
-    """A combined `[pages, 2, ...]` KV cache must not bind the 4-D `k_cache`
-    its template declares, which is what the rank check is for."""
-    combined = torch.zeros((8, 2, 16, 4, 128))
-    assert _get_tensor({"kv_cache": combined}, "kv_cache", 0, 4) is None
-    assert _get_tensor({"kv_cache": combined}, "kv_cache", 1, 4) is None
+def test_a_plain_tensor_stays_absent_where_the_api_takes_no_tensor_form():
+    """A paged KV parameter's combined form is a distinct layout, not the
+    single-tensor spelling of the declaration, so it must not bind k_cache.
+    The 4-D form is the one a rank check would wrongly accept: it has the same
+    rank as the declared half."""
+    combined_4d = torch.zeros((8, 2, 32, 128))
+    combined_5d = torch.zeros((8, 2, 1, 32, 128))
+    assert _get_tensor({"kv_cache": combined_4d}, "kv_cache", 0, False) is None
+    assert _get_tensor({"kv_cache": combined_4d}, "kv_cache", 1, False) is None
+    assert _get_tensor({"kv_cache": combined_5d}, "kv_cache", 0, False) is None
 
 
 def test_the_pair_still_binds_by_index():
     k_cache = torch.zeros((8, 16, 4, 128))
     v_cache = torch.zeros((8, 16, 4, 128))
     pair = (k_cache, v_cache)
-    assert _get_tensor({"kv_cache": pair}, "kv_cache", 0, 4) is k_cache
-    assert _get_tensor({"kv_cache": pair}, "kv_cache", 1, 4) is v_cache
+    assert _get_tensor({"kv_cache": pair}, "kv_cache", 0, False) is k_cache
+    assert _get_tensor({"kv_cache": pair}, "kv_cache", 1, False) is v_cache
+
+
+def test_the_tensor_form_is_the_descriptor_that_opts_in():
+    """The routed topk_ids declarations opt in; the paged KV ones do not. This
+    is what keeps a combined cache out of a declaration it does not describe."""
+    from flashinfer.trace.templates.moe import trtllm_fp4_block_scale_routed_moe_trace
+    from flashinfer.trace.templates.page import (
+        nvfp4_quantize_append_paged_kv_cache_trace,
+    )
+
+    routed = trtllm_fp4_block_scale_routed_moe_trace.inputs["topk_ids"]
+    assert routed.tensor_ok is True
+    assert routed.tuple_idx == 0
+
+    paged = nvfp4_quantize_append_paged_kv_cache_trace.inputs["paged_k_cache"]
+    assert paged.tensor_ok is False
+    assert paged.tuple_idx == 0
 
 
 # ---------------------------------------------------------------------------
 # The references take the weights the call actually passed
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Replay reads the same declarations the trace wrote
+# ---------------------------------------------------------------------------
+
+
+def test_replay_hands_a_packed_call_its_topk_ids():
+    """A solution is called with the Definition's input names. When the caller
+    passed the packed form, topk_ids is one tensor; replay must still hand it
+    over instead of dropping it because the declaration names a tuple index."""
+    from flashinfer.trace_apply.adapt import build_candidate_kwargs
+
+    template = trtllm_fp4_block_scale_routed_moe_trace
+    packed = torch.zeros((SEQ_LEN, TOP_K), dtype=torch.int32)
+    kwargs = build_candidate_kwargs(template, {"topk_ids": packed})
+
+    assert kwargs["topk_ids"] is packed
+    # Carried inside the packed tensor, so the separate half stays absent.
+    assert "topk_weights" not in kwargs
+
+
+def test_replay_hands_a_tuple_call_both_halves():
+    from flashinfer.trace_apply.adapt import build_candidate_kwargs
+
+    template = trtllm_fp4_block_scale_routed_moe_trace
+    ids = torch.zeros((SEQ_LEN, TOP_K), dtype=torch.int32)
+    weights = torch.zeros((SEQ_LEN, TOP_K), dtype=torch.bfloat16)
+    kwargs = build_candidate_kwargs(template, {"topk_ids": (ids, weights)})
+
+    assert kwargs["topk_ids"] is ids
+    assert kwargs["topk_weights"] is weights
+
+
+def test_replay_leaves_a_paged_kv_cache_alone():
+    """The same resolver serves the paged-KV declarations, which take a pair
+    and must not start binding a combined tensor as one half."""
+    from flashinfer.trace_apply.adapt import build_candidate_kwargs
+    from flashinfer.trace.templates.page import (
+        nvfp4_quantize_append_paged_kv_cache_trace,
+    )
+
+    template = nvfp4_quantize_append_paged_kv_cache_trace
+    combined = torch.zeros((8, 2, 32, 128))
+    kwargs = build_candidate_kwargs(template, {"paged_kv_cache": combined})
+    assert "paged_k_cache" not in kwargs
+    assert "paged_v_cache" not in kwargs
+
+    k_cache = torch.zeros((8, 16, 4, 128))
+    v_cache = torch.zeros((8, 16, 4, 128))
+    kwargs = build_candidate_kwargs(template, {"paged_kv_cache": (k_cache, v_cache)})
+    assert kwargs["paged_k_cache"] is k_cache
+    assert kwargs["paged_v_cache"] is v_cache
+
+
+def test_positional_replay_keeps_the_packed_tensor_in_place():
+    """C++/CUDA solutions are called positionally, so the slot must hold the
+    tensor rather than None."""
+    from flashinfer.trace_apply.adapt import ordered_input_values
+
+    template = trtllm_fp4_block_scale_routed_moe_trace
+    packed = torch.zeros((SEQ_LEN, TOP_K), dtype=torch.int32)
+    values = ordered_input_values(template, {"topk_ids": packed})
+    keys = list(template.inputs)
+    assert values[keys.index("topk_ids")] is packed
+    assert values[keys.index("topk_weights")] is None
 
 
 def test_references_accept_the_split_weights():
