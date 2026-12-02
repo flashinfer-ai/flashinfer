@@ -37,16 +37,16 @@ like Q/K/V. Misaligned contiguous views are rejected before kernel loading.
 
 ```bash
 python examples/qsa_cute.py
-pytest -q tests/experimental/test_qsa_cute.py
+pytest -q tests/experimental/test_qsa_cute.py tests/experimental/test_qsa_cute_review.py
 python benchmarks/bench_qsa_cute.py --output results.json
 ```
 
-Five eager warmups precede three dry-run graph replays. Both sides reuse the same fixed tensors under cold-L2 flushing; timing order alternates.
+Five eager warmups precede three dry-run graph replays per sample. Seven paired sample rounds alternate baseline/candidate order within every case, and the executed order is saved with the raw timings. Both sides reuse the same fixed tensors under cold-L2 flushing.
 Use public CUPTI Python >=13; CUDA-event fallback is not a qualified timing.
 All conversion, selection and output/state work is inside the measured call.
 Numerical references, inputs, compilation and startup are outside timing.
 
-Integrated measurement: **3.783x geometric mean** across all 26
+Integrated measurement: **3.654x geometric mean** across all 26
 official configurations, 26 faster and 0 at parity or slower.
 See `benchmarks/results/qsa_cute.json` for raw samples and numerical errors and
 `benchmarks/results/qsa_cute.md` for every absolute before/after latency.

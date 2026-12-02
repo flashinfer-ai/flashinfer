@@ -2,7 +2,43 @@
   "backend": "qsa_cute",
   "source": "tests/attention/test_qsa.py",
   "source_sha256": "7eff9de39ec6d8832becfe57812345427ed61698a368bf697f26f2cded60218a",
-  "flashinfer_commit": "c15d50bcb39317db9d71ad658131693b67b24183",
+  "baseline_commit": "c15d50bcb39317db9d71ad658131693b67b24183",
+  "candidate_provenance": {
+    "candidate_commit": "36dde4a4146e408fdae9f1c945eb4f3763c2324f",
+    "candidate_dirty": false,
+    "candidate_source_sha256": "c1c43bd29a268b51f52b06c5c8c6a83bdf1ad98be8e2db11d39eb1028143a6eb",
+    "candidate_files_sha256": {
+      "flashinfer/experimental/qsa_cute/__init__.py": "8cbac3b059a08ad0a703d4910c9d40141bc229e57a877ab7f7faba2224f1b965",
+      "flashinfer/experimental/qsa_cute/qsa_kernel.py": "9729537e8c0fb56da67d1a806f5f7bc8df74f6556b523f8a8293ee1f77b1d861",
+      "flashinfer/experimental/qsa_cute/qsa_tc.py": "270a412ff13f36ffc51079d78cfc67a73e59e3fa7c94526be2f2374eaa0f1527",
+      "flashinfer/experimental/qsa_cute/sparse_backend.py": "fbc2228b4df431e23b5fadd690acac1f4a4163f88f9ffddef2ae29e33d9e3938",
+      "flashinfer/qsa.py": "3fb16b297730746227d09dc8ed2726ecb9ef13c5e8f687a68dc57b2c46c04997",
+      "benchmarks/bench_qsa_cute.py": "60997987bcd31f8dca7071287c9955dc1001fc7b295fe46dc8675df729dd8e91"
+    },
+    "import_location": "flashinfer/__init__.py",
+    "command": [
+      "python",
+      "-u",
+      "benchmarks/bench_qsa_cute.py",
+      "--output",
+      "benchmarks/results/qsa_cute.json"
+    ],
+    "working_directory": ".",
+    "python": "3.12.3 (main, Aug 31 2026, 10:18:26) [GCC 13.3.0]",
+    "compute_capability": [
+      10,
+      3
+    ],
+    "sm_count": 148,
+    "accelerator_mode": {
+      "mig.mode.current": "Disabled",
+      "compute_mode": "Default",
+      "power.limit": "1100.00",
+      "clocks.current.sm": "120",
+      "clocks.current.memory": "3996"
+    },
+    "clock_snapshot": "benchmark start; clocks are not locked by this runner"
+  },
   "fixture": "unmodified _inputs, _indices and _reference from the pinned official test module",
   "baseline": "flashinfer.qsa_forward / qsa_indexed_forward, backend=cudnn",
   "cudnn_frontend": "1.33.0",
@@ -11,7 +47,7 @@
   "tvm_ffi": "0.1.16",
   "cupti": "13.0.1",
   "gpu": "NVIDIA B300 SXM6 AC",
-  "protocol": "Complete bitmap/indexed API, including selection processing and BF16/FP32 outputs plus natural-log LSE; CUPTI full GPU span, CUDA graphs, cold L2, median of 7 samples; compilation/input generation/reference excluded",
+  "protocol": "Complete bitmap/indexed API, including selection processing and BF16/FP32 outputs plus natural-log LSE; CUPTI full GPU span, CUDA graphs, cold L2, median of 7 paired samples with alternating order per round; compilation/input generation/reference excluded",
   "cases": [
     {
       "name": "bitmap_3+5+9_h12_s0.0625",
@@ -57,28 +93,58 @@
           "max_absolute": 4.76837158203125e-07
         }
       ],
+      "measurement_order": [
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ]
+      ],
       "baseline_samples_us": [
-        8.384,
-        8.481,
-        8.481,
-        8.543999999999999,
-        8.8,
-        8.576,
-        8.64
+        8.767999999999999,
+        9.056,
+        9.184,
+        9.249,
+        9.728,
+        9.248,
+        9.247
       ],
-      "baseline_us": 8.543999999999999,
+      "baseline_us": 9.247,
       "candidate_samples_us": [
-        3.552,
-        3.4880000000000004,
-        3.552,
-        3.424,
-        3.648,
-        3.392,
-        3.424
+        3.649,
+        3.8409999999999997,
+        3.6159999999999997,
+        3.584,
+        3.584,
+        3.617,
+        3.68
       ],
-      "candidate_us": 3.4880000000000004,
+      "candidate_us": 3.617,
       "status": "passed",
-      "speedup": 2.449541284403669
+      "speedup": 2.5565385678739285
     },
     {
       "name": "bitmap_3+5+9_h24_s0.0625",
@@ -124,28 +190,58 @@
           "max_absolute": 7.152557373046875e-07
         }
       ],
-      "candidate_samples_us": [
-        3.872,
-        3.456,
-        3.4880000000000004,
-        3.456,
-        3.52,
-        3.552,
-        3.6159999999999997
+      "measurement_order": [
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ]
       ],
-      "candidate_us": 3.52,
       "baseline_samples_us": [
+        8.609,
+        8.992,
+        9.184,
+        8.895999999999999,
+        9.056,
         8.959999999999999,
-        8.767999999999999,
-        8.767999999999999,
-        8.736,
-        8.864,
-        8.831999999999999,
-        9.152000000000001
+        9.248
       ],
-      "baseline_us": 8.831999999999999,
+      "baseline_us": 8.992,
+      "candidate_samples_us": [
+        3.904,
+        3.8400000000000003,
+        3.712,
+        3.68,
+        3.872,
+        3.712,
+        3.904
+      ],
+      "candidate_us": 3.8400000000000003,
       "status": "passed",
-      "speedup": 2.509090909090909
+      "speedup": 2.341666666666667
     },
     {
       "name": "bitmap_3+5+9_h12_s0",
@@ -191,28 +287,58 @@
           "max_absolute": 1.1920928955078125e-07
         }
       ],
-      "baseline_samples_us": [
-        9.248,
-        8.48,
-        8.704,
-        8.767999999999999,
-        8.704,
-        8.736,
-        8.704
+      "measurement_order": [
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ]
       ],
-      "baseline_us": 8.704,
+      "baseline_samples_us": [
+        9.088000000000001,
+        8.831999999999999,
+        9.184,
+        8.992,
+        8.959999999999999,
+        8.959999999999999,
+        9.152000000000001
+      ],
+      "baseline_us": 8.992,
       "candidate_samples_us": [
-        3.777,
-        3.52,
-        3.391,
-        3.4880000000000004,
-        3.3600000000000003,
-        3.392,
+        3.776,
+        3.6159999999999997,
+        3.807,
+        3.712,
+        3.584,
+        3.6159999999999997,
         3.648
       ],
-      "candidate_us": 3.4880000000000004,
+      "candidate_us": 3.648,
       "status": "passed",
-      "speedup": 2.495412844036697
+      "speedup": 2.4649122807017547
     },
     {
       "name": "bitmap_3+5+9_h24_s0",
@@ -258,28 +384,58 @@
           "max_absolute": 1.1920928955078125e-07
         }
       ],
-      "candidate_samples_us": [
-        3.776,
-        3.713,
-        3.648,
-        3.649,
-        3.68,
-        3.489,
-        3.52
+      "measurement_order": [
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ]
       ],
-      "candidate_us": 3.649,
       "baseline_samples_us": [
-        9.248,
         8.928,
-        8.959999999999999,
-        8.895999999999999,
-        8.928,
-        8.929,
-        8.928
+        9.088000000000001,
+        8.736,
+        8.607,
+        8.735,
+        9.152000000000001,
+        9.024000000000001
       ],
       "baseline_us": 8.928,
+      "candidate_samples_us": [
+        3.904,
+        3.8080000000000003,
+        3.8400000000000003,
+        3.8400000000000003,
+        3.777,
+        3.9360000000000004,
+        3.872
+      ],
+      "candidate_us": 3.8400000000000003,
       "status": "passed",
-      "speedup": 2.4466977254042206
+      "speedup": 2.325
     },
     {
       "name": "bitmap_3+5+9_h12_s-0.1",
@@ -325,28 +481,58 @@
           "max_absolute": 9.5367431640625e-07
         }
       ],
-      "baseline_samples_us": [
-        8.64,
-        8.512,
-        8.895999999999999,
-        8.831999999999999,
-        8.609,
-        8.704,
-        8.64
+      "measurement_order": [
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ]
       ],
-      "baseline_us": 8.64,
+      "baseline_samples_us": [
+        9.216000000000001,
+        9.248,
+        8.736,
+        8.8,
+        9.056,
+        8.8,
+        9.088000000000001
+      ],
+      "baseline_us": 9.056,
       "candidate_samples_us": [
-        3.7439999999999998,
-        3.3600000000000003,
-        3.424,
-        3.392,
-        3.392,
-        3.552,
+        3.584,
+        3.584,
+        3.8400000000000003,
+        3.8400000000000003,
+        3.6159999999999997,
+        3.648,
         3.6159999999999997
       ],
-      "candidate_us": 3.424,
+      "candidate_us": 3.6159999999999997,
       "status": "passed",
-      "speedup": 2.5233644859813085
+      "speedup": 2.504424778761062
     },
     {
       "name": "bitmap_3+5+9_h24_s-0.1",
@@ -392,28 +578,58 @@
           "max_absolute": 1.1920928955078125e-06
         }
       ],
-      "candidate_samples_us": [
-        3.68,
-        3.584,
-        3.6809999999999996,
-        3.487,
-        3.4880000000000004,
-        3.648,
-        3.456
+      "measurement_order": [
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ]
       ],
-      "candidate_us": 3.584,
       "baseline_samples_us": [
-        8.8,
-        8.736,
-        8.705,
-        8.736,
-        8.831999999999999,
-        9.056,
-        8.8
+        9.376000000000001,
+        8.895999999999999,
+        9.184,
+        8.991000000000001,
+        8.607999999999999,
+        8.607999999999999,
+        8.992
       ],
-      "baseline_us": 8.8,
+      "baseline_us": 8.991000000000001,
+      "candidate_samples_us": [
+        3.776,
+        3.872,
+        4.032,
+        3.7439999999999998,
+        3.872,
+        3.7439999999999998,
+        3.776
+      ],
+      "candidate_us": 3.776,
       "status": "passed",
-      "speedup": 2.455357142857143
+      "speedup": 2.3810911016949157
     },
     {
       "name": "bitmap_65+129_h12_s0.0625",
@@ -458,28 +674,58 @@
           "max_absolute": 9.5367431640625e-07
         }
       ],
+      "measurement_order": [
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ]
+      ],
       "baseline_samples_us": [
-        17.184,
-        17.087999999999997,
-        17.248,
-        17.184,
-        17.215999999999998,
-        17.184,
-        17.535999999999998
+        18.305,
+        17.919999999999998,
+        17.631999999999998,
+        17.503,
+        17.215,
+        17.152,
+        17.663999999999998
       ],
-      "baseline_us": 17.184,
+      "baseline_us": 17.631999999999998,
       "candidate_samples_us": [
-        6.720000000000001,
-        6.688000000000001,
-        6.656,
+        6.944,
+        7.008,
+        7.04,
+        7.168,
         6.976000000000001,
-        6.688000000000001,
-        6.976999999999999,
-        6.688000000000001
+        7.04,
+        6.912
       ],
-      "candidate_us": 6.688000000000001,
+      "candidate_us": 7.008,
       "status": "passed",
-      "speedup": 2.5693779904306218
+      "speedup": 2.515981735159817
     },
     {
       "name": "bitmap_65+129_h24_s0.0625",
@@ -524,28 +770,58 @@
           "max_absolute": 1.430511474609375e-06
         }
       ],
-      "candidate_samples_us": [
-        7.36,
-        7.104,
-        7.423,
-        7.136,
-        7.296,
-        7.391,
-        7.2
+      "measurement_order": [
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ]
       ],
-      "candidate_us": 7.296,
       "baseline_samples_us": [
-        21.152,
-        21.281000000000002,
-        20.992,
-        20.992,
-        21.024,
-        21.024,
-        21.569000000000003
+        21.503999999999998,
+        21.536,
+        21.408,
+        21.153000000000002,
+        21.119,
+        21.856,
+        21.631999999999998
       ],
-      "baseline_us": 21.024,
+      "baseline_us": 21.503999999999998,
+      "candidate_samples_us": [
+        7.872000000000001,
+        7.841000000000001,
+        7.808,
+        7.776,
+        7.744,
+        7.808,
+        7.84
+      ],
+      "candidate_us": 7.808,
       "status": "passed",
-      "speedup": 2.8815789473684212
+      "speedup": 2.7540983606557377
     },
     {
       "name": "bitmap_65+129_h12_s0",
@@ -590,28 +866,58 @@
           "max_absolute": 4.76837158203125e-07
         }
       ],
+      "measurement_order": [
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ]
+      ],
       "baseline_samples_us": [
-        17.983,
-        17.535999999999998,
-        17.535999999999998,
-        17.791999999999998,
-        17.663999999999998,
-        17.472,
-        17.823999999999998
+        17.76,
+        17.152,
+        17.728,
+        17.28,
+        17.409000000000002,
+        17.153000000000002,
+        17.375
       ],
-      "baseline_us": 17.663999999999998,
+      "baseline_us": 17.375,
       "candidate_samples_us": [
-        6.496,
-        6.432,
-        6.592,
-        6.496,
-        6.497,
-        6.624,
-        7.008
+        7.2,
+        7.04,
+        7.231999999999999,
+        7.04,
+        7.168,
+        7.231999999999999,
+        7.296
       ],
-      "candidate_us": 6.497,
+      "candidate_us": 7.2,
       "status": "passed",
-      "speedup": 2.7187932892104048
+      "speedup": 2.413194444444444
     },
     {
       "name": "bitmap_65+129_h24_s0",
@@ -656,28 +962,58 @@
           "max_absolute": 4.76837158203125e-07
         }
       ],
-      "candidate_samples_us": [
-        7.552,
-        7.231999999999999,
-        7.136,
-        7.584,
-        7.52,
-        7.424,
-        7.36
+      "measurement_order": [
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ]
       ],
-      "candidate_us": 7.424,
       "baseline_samples_us": [
-        21.536,
         21.12,
-        21.12,
-        21.215999999999998,
-        21.408,
-        21.152,
-        21.28
+        21.343999999999998,
+        20.864,
+        20.896,
+        21.151,
+        21.312,
+        21.055999999999997
       ],
-      "baseline_us": 21.215999999999998,
+      "baseline_us": 21.12,
+      "candidate_samples_us": [
+        7.808,
+        7.84,
+        8.256,
+        7.808,
+        8.096,
+        7.776,
+        8.193000000000001
+      ],
+      "candidate_us": 7.84,
       "status": "passed",
-      "speedup": 2.857758620689655
+      "speedup": 2.6938775510204085
     },
     {
       "name": "bitmap_65+129_h12_s-0.1",
@@ -722,28 +1058,58 @@
           "max_absolute": 1.9073486328125e-06
         }
       ],
+      "measurement_order": [
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ]
+      ],
       "baseline_samples_us": [
-        17.791999999999998,
-        17.6,
-        17.248,
-        17.12,
-        17.12,
-        17.215999999999998,
-        17.215
+        16.864,
+        17.823999999999998,
+        17.025,
+        16.992,
+        17.44,
+        17.375999999999998,
+        16.927999999999997
       ],
-      "baseline_us": 17.215999999999998,
+      "baseline_us": 17.025,
       "candidate_samples_us": [
-        6.816,
-        6.656,
-        6.592,
-        7.008,
-        6.624,
-        6.88,
-        7.231999999999999
+        7.04,
+        7.263999999999999,
+        6.976000000000001,
+        7.328,
+        7.231,
+        7.392,
+        6.976000000000001
       ],
-      "candidate_us": 6.816,
+      "candidate_us": 7.231,
       "status": "passed",
-      "speedup": 2.525821596244131
+      "speedup": 2.3544461346978287
     },
     {
       "name": "bitmap_65+129_h24_s-0.1",
@@ -788,28 +1154,58 @@
           "max_absolute": 2.86102294921875e-06
         }
       ],
-      "candidate_samples_us": [
-        7.584,
-        7.168,
-        7.231999999999999,
-        7.6160000000000005,
-        7.201,
-        7.2,
-        7.201
+      "measurement_order": [
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ]
       ],
-      "candidate_us": 7.201,
       "baseline_samples_us": [
-        21.473,
-        20.8,
+        21.375,
+        20.672,
+        20.96,
+        21.024,
         20.801,
-        20.832,
-        20.864,
-        20.927999999999997,
-        21.055999999999997
+        20.992,
+        21.152
       ],
-      "baseline_us": 20.864,
+      "baseline_us": 20.992,
+      "candidate_samples_us": [
+        7.84,
+        7.745,
+        8.192,
+        7.808,
+        8.031,
+        7.936999999999999,
+        8.128
+      ],
+      "candidate_us": 7.936999999999999,
       "status": "passed",
-      "speedup": 2.897375364532704
+      "speedup": 2.644828020662719
     },
     {
       "name": "bitmap_255+257_h12_s0.0625",
@@ -854,28 +1250,58 @@
           "max_absolute": 1.430511474609375e-06
         }
       ],
+      "measurement_order": [
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ]
+      ],
       "baseline_samples_us": [
+        29.215999999999998,
+        29.889,
+        29.408,
+        29.471,
+        29.217,
         29.823999999999998,
-        29.631999999999998,
-        30.016000000000002,
-        29.951999999999998,
-        30.048,
-        29.951999999999998,
-        29.28
+        29.343
       ],
-      "baseline_us": 29.951999999999998,
+      "baseline_us": 29.408,
       "candidate_samples_us": [
-        9.6,
-        9.76,
-        9.824,
-        9.792,
         9.888,
-        10.112,
-        9.92
+        9.824,
+        10.24,
+        10.144,
+        9.952,
+        9.824,
+        9.888
       ],
-      "candidate_us": 9.824,
+      "candidate_us": 9.888,
       "status": "passed",
-      "speedup": 3.04885993485342
+      "speedup": 2.97411003236246
     },
     {
       "name": "bitmap_255+257_h24_s0.0625",
@@ -920,28 +1346,58 @@
           "max_absolute": 1.9073486328125e-06
         }
       ],
-      "candidate_samples_us": [
-        11.648,
-        11.136,
-        11.265,
-        11.136,
-        11.584000000000001,
-        11.775,
-        11.072000000000001
+      "measurement_order": [
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ]
       ],
-      "candidate_us": 11.265,
       "baseline_samples_us": [
-        47.168,
+        46.816,
+        47.04,
+        46.753,
+        46.752,
         46.657,
-        46.785000000000004,
-        46.879999999999995,
-        46.879999999999995,
-        46.881,
-        46.848
+        46.848,
+        46.688
       ],
-      "baseline_us": 46.879999999999995,
+      "baseline_us": 46.753,
+      "candidate_samples_us": [
+        11.488,
+        11.296000000000001,
+        11.264,
+        11.136,
+        11.328,
+        11.36,
+        11.328
+      ],
+      "candidate_us": 11.328,
       "status": "passed",
-      "speedup": 4.161562361296049
+      "speedup": 4.127206920903955
     },
     {
       "name": "bitmap_255+257_h12_s0",
@@ -986,28 +1442,58 @@
           "max_absolute": 4.76837158203125e-07
         }
       ],
+      "measurement_order": [
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ]
+      ],
       "baseline_samples_us": [
         29.76,
-        29.184,
-        29.537,
-        29.375999999999998,
-        29.728,
-        29.44,
-        29.312
+        29.568,
+        29.697000000000003,
+        29.6,
+        29.055999999999997,
+        29.343999999999998,
+        29.728
       ],
-      "baseline_us": 29.44,
+      "baseline_us": 29.6,
       "candidate_samples_us": [
+        9.790999999999999,
+        9.857,
+        9.790999999999999,
+        9.985000000000001,
         9.792,
-        9.76,
-        9.92,
-        9.728,
-        9.952,
-        9.728,
-        9.92
+        9.889,
+        9.856
       ],
-      "candidate_us": 9.792,
+      "candidate_us": 9.856,
       "status": "passed",
-      "speedup": 3.0065359477124183
+      "speedup": 3.0032467532467533
     },
     {
       "name": "bitmap_255+257_h24_s0",
@@ -1052,28 +1538,58 @@
           "max_absolute": 4.76837158203125e-07
         }
       ],
-      "candidate_samples_us": [
-        11.295,
-        11.136,
-        11.2,
-        11.520000000000001,
-        11.136999999999999,
-        11.2,
-        11.104
+      "measurement_order": [
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ]
       ],
-      "candidate_us": 11.2,
       "baseline_samples_us": [
-        46.559999999999995,
-        46.016,
-        45.727999999999994,
-        46.144,
-        45.983999999999995,
-        45.856,
-        46.111
+        46.368,
+        46.208,
+        46.4,
+        46.112,
+        46.241,
+        46.432,
+        46.4
       ],
-      "baseline_us": 46.016,
+      "baseline_us": 46.368,
+      "candidate_samples_us": [
+        11.328,
+        11.072000000000001,
+        11.616,
+        11.2,
+        11.648,
+        11.136,
+        11.552
+      ],
+      "candidate_us": 11.328,
       "status": "passed",
-      "speedup": 4.1085714285714285
+      "speedup": 4.093220338983051
     },
     {
       "name": "bitmap_255+257_h12_s-0.1",
@@ -1118,28 +1634,58 @@
           "max_absolute": 3.337860107421875e-06
         }
       ],
+      "measurement_order": [
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ]
+      ],
       "baseline_samples_us": [
-        30.305,
-        30.369,
-        30.432000000000002,
-        29.76,
-        29.919999999999998,
-        30.112,
-        30.273
+        29.152,
+        29.791999999999998,
+        29.44,
+        29.601,
+        29.888,
+        29.823999999999998,
+        29.919999999999998
       ],
-      "baseline_us": 30.273,
+      "baseline_us": 29.791999999999998,
       "candidate_samples_us": [
-        9.888,
-        9.857,
-        9.76,
-        10.017,
         9.856,
-        9.92,
-        9.792
+        10.24,
+        9.856,
+        10.336,
+        10.08,
+        10.336,
+        9.824
       ],
-      "candidate_us": 9.857,
+      "candidate_us": 10.08,
       "status": "passed",
-      "speedup": 3.0712184234554125
+      "speedup": 2.9555555555555553
     },
     {
       "name": "bitmap_255+257_h24_s-0.1",
@@ -1184,28 +1730,58 @@
           "max_absolute": 3.814697265625e-06
         }
       ],
-      "candidate_samples_us": [
-        11.552,
-        11.68,
-        11.264,
-        11.328,
-        11.68,
-        11.104,
-        11.135000000000002
+      "measurement_order": [
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ]
       ],
-      "candidate_us": 11.328,
       "baseline_samples_us": [
-        47.552,
-        46.752,
-        46.752,
-        46.848,
-        46.656000000000006,
-        46.912,
-        46.944
+        46.528,
+        46.432,
+        46.464,
+        46.496,
+        46.464999999999996,
+        46.784,
+        46.303999999999995
       ],
-      "baseline_us": 46.848,
+      "baseline_us": 46.464999999999996,
+      "candidate_samples_us": [
+        11.2,
+        11.647,
+        11.84,
+        11.232000000000001,
+        11.424,
+        11.584000000000001,
+        11.392
+      ],
+      "candidate_us": 11.424,
       "status": "passed",
-      "speedup": 4.135593220338984
+      "speedup": 4.0673144257703076
     },
     {
       "name": "bitmap_255+258_h12_s0.0625",
@@ -1250,28 +1826,58 @@
           "max_absolute": 1.430511474609375e-06
         }
       ],
+      "measurement_order": [
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ]
+      ],
       "baseline_samples_us": [
-        100.481,
-        99.584,
-        100.096,
-        100.8,
-        100.449,
-        100.48,
-        100.70400000000001
+        98.912,
+        98.975,
+        98.65599999999999,
+        99.425,
+        99.80799999999999,
+        99.2,
+        99.968
       ],
-      "baseline_us": 100.48,
+      "baseline_us": 99.2,
       "candidate_samples_us": [
-        9.856,
+        9.824,
         9.76,
-        9.761000000000001,
-        10.016,
-        9.856,
-        10.048,
-        9.728
+        9.984,
+        9.984,
+        10.014999999999999,
+        9.854999999999999,
+        9.792
       ],
-      "candidate_us": 9.856,
+      "candidate_us": 9.854999999999999,
       "status": "passed",
-      "speedup": 10.194805194805195
+      "speedup": 10.065956367326232
     },
     {
       "name": "bitmap_255+258_h24_s0.0625",
@@ -1316,28 +1922,58 @@
           "max_absolute": 1.9073486328125e-06
         }
       ],
-      "candidate_samples_us": [
-        11.712,
-        11.521,
-        11.424,
-        11.584000000000001,
-        11.488,
-        11.520000000000001,
-        11.456
+      "measurement_order": [
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ]
       ],
-      "candidate_us": 11.520000000000001,
       "baseline_samples_us": [
-        103.84,
-        103.80799999999999,
-        103.744,
-        103.84,
-        104.449,
-        103.488,
-        104.06400000000001
+        102.68900000000001,
+        102.784,
+        103.424,
+        102.945,
+        102.81700000000001,
+        102.88,
+        103.13600000000001
       ],
-      "baseline_us": 103.84,
+      "baseline_us": 102.88,
+      "candidate_samples_us": [
+        11.648,
+        11.552,
+        11.328,
+        11.712,
+        11.392,
+        11.552,
+        11.552
+      ],
+      "candidate_us": 11.552,
       "status": "passed",
-      "speedup": 9.013888888888888
+      "speedup": 8.905817174515235
     },
     {
       "name": "bitmap_255+258_h12_s0",
@@ -1382,28 +2018,58 @@
           "max_absolute": 4.76837158203125e-07
         }
       ],
+      "measurement_order": [
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ]
+      ],
       "baseline_samples_us": [
-        99.04,
-        99.26400000000001,
-        99.04,
-        99.009,
-        98.944,
+        99.29599999999999,
+        99.231,
+        98.848,
+        99.328,
+        98.65599999999999,
         99.42399999999999,
-        99.07199999999999
+        98.304
       ],
-      "baseline_us": 99.04,
+      "baseline_us": 99.231,
       "candidate_samples_us": [
+        10.112,
+        10.208,
         9.984,
-        9.984,
-        9.952,
-        10.049000000000001,
         10.432,
-        9.76,
-        10.112
+        9.984,
+        10.175,
+        10.016
       ],
-      "candidate_us": 9.984,
+      "candidate_us": 10.112,
       "status": "passed",
-      "speedup": 9.919871794871796
+      "speedup": 9.813192246835442
     },
     {
       "name": "bitmap_255+258_h24_s0",
@@ -1448,28 +2114,58 @@
           "max_absolute": 4.76837158203125e-07
         }
       ],
+      "measurement_order": [
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ]
+      ],
+      "baseline_samples_us": [
+        102.721,
+        103.04,
+        102.84899999999999,
+        103.104,
+        102.721,
+        102.785,
+        102.848
+      ],
+      "baseline_us": 102.848,
       "candidate_samples_us": [
-        11.520000000000001,
-        11.041,
-        11.104,
-        11.296000000000001,
-        11.04,
+        11.36,
+        11.136,
+        11.265,
+        11.36,
         11.2,
+        11.232000000000001,
         11.392
       ],
-      "candidate_us": 11.2,
-      "baseline_samples_us": [
-        104.033,
-        103.617,
-        103.457,
-        102.721,
-        102.945,
-        103.489,
-        104.226
-      ],
-      "baseline_us": 103.489,
+      "candidate_us": 11.265,
       "status": "passed",
-      "speedup": 9.240089285714287
+      "speedup": 9.12987128273413
     },
     {
       "name": "bitmap_255+258_h12_s-0.1",
@@ -1514,28 +2210,58 @@
           "max_absolute": 3.337860107421875e-06
         }
       ],
+      "measurement_order": [
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ]
+      ],
       "baseline_samples_us": [
-        101.952,
-        101.824,
-        100.19200000000001,
-        101.536,
-        101.56700000000001,
-        102.463,
-        100.608
+        98.72,
+        99.137,
+        99.32900000000001,
+        98.145,
+        99.009,
+        99.327,
+        99.48899999999999
       ],
-      "baseline_us": 101.56700000000001,
+      "baseline_us": 99.137,
       "candidate_samples_us": [
-        10.144,
         9.856,
-        9.824,
-        9.888,
-        9.985000000000001,
-        10.144,
-        9.952
+        10.496,
+        10.049000000000001,
+        10.624,
+        9.92,
+        10.399000000000001,
+        10.016
       ],
-      "candidate_us": 9.952,
+      "candidate_us": 10.049000000000001,
       "status": "passed",
-      "speedup": 10.20568729903537
+      "speedup": 9.86535973728729
     },
     {
       "name": "bitmap_255+258_h24_s-0.1",
@@ -1580,28 +2306,58 @@
           "max_absolute": 3.814697265625e-06
         }
       ],
-      "candidate_samples_us": [
-        11.552,
-        11.2,
-        11.264,
-        11.264,
-        11.424,
-        11.296000000000001,
-        11.136
+      "measurement_order": [
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ]
       ],
-      "candidate_us": 11.264,
       "baseline_samples_us": [
-        104.449,
-        104.737,
-        104.51299999999999,
-        104.57600000000001,
-        105.057,
-        104.769,
-        103.937
+        103.169,
+        103.008,
+        102.848,
+        103.23100000000001,
+        103.2,
+        102.881,
+        102.68900000000001
       ],
-      "baseline_us": 104.57600000000001,
+      "baseline_us": 103.008,
+      "candidate_samples_us": [
+        11.424,
+        11.903,
+        11.744,
+        11.457,
+        11.872,
+        11.904,
+        12.0
+      ],
+      "candidate_us": 11.872,
       "status": "passed",
-      "speedup": 9.28409090909091
+      "speedup": 8.676549865229111
     },
     {
       "name": "indexed_3+5+9",
@@ -1647,28 +2403,58 @@
           "max_absolute": 4.76837158203125e-07
         }
       ],
-      "baseline_samples_us": [
-        9.953,
-        9.536,
-        9.6,
-        9.887,
-        9.6,
-        9.504,
-        9.632
+      "measurement_order": [
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ]
       ],
-      "baseline_us": 9.6,
+      "baseline_samples_us": [
+        9.408,
+        9.408,
+        9.312000000000001,
+        9.12,
+        9.184,
+        9.375,
+        9.568
+      ],
+      "baseline_us": 9.375,
       "candidate_samples_us": [
-        3.8409999999999997,
-        3.456,
+        3.872,
+        3.711,
+        3.8400000000000003,
+        3.776,
         3.648,
-        3.585,
-        3.7439999999999998,
-        3.552,
+        3.648,
         3.776
       ],
-      "candidate_us": 3.648,
+      "candidate_us": 3.776,
       "status": "passed",
-      "speedup": 2.631578947368421
+      "speedup": 2.4827860169491527
     },
     {
       "name": "indexed_65+129",
@@ -1713,32 +2499,62 @@
           "max_absolute": 9.5367431640625e-07
         }
       ],
-      "candidate_samples_us": [
-        6.688000000000001,
-        6.656,
-        6.88,
-        6.752,
-        6.688000000000001,
-        6.625,
-        6.784
+      "measurement_order": [
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ],
+        [
+          "baseline",
+          "candidate"
+        ],
+        [
+          "candidate",
+          "baseline"
+        ]
       ],
-      "candidate_us": 6.688000000000001,
       "baseline_samples_us": [
-        17.76,
-        17.408,
+        17.056,
         17.152,
+        17.056,
         17.248,
-        17.28,
-        17.184,
-        17.12
+        17.024,
+        17.312,
+        17.312
       ],
-      "baseline_us": 17.248,
+      "baseline_us": 17.152,
+      "candidate_samples_us": [
+        7.263999999999999,
+        7.136,
+        7.168,
+        7.136,
+        7.071,
+        7.168,
+        7.104
+      ],
+      "candidate_us": 7.136,
       "status": "passed",
-      "speedup": 2.5789473684210527
+      "speedup": 2.4035874439461886
     }
   ],
   "passed": 26,
   "failed": 0,
-  "geomean_speedup": 3.782884378938367,
+  "geomean_speedup": 3.6535231423567107,
   "measurement_boundary": "Integrated public FlashInfer API including candidate conversions and output materialization"
 }
