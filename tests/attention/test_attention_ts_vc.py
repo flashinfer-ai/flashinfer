@@ -273,6 +273,8 @@ class _VCCase:
     qk_dtype: torch.dtype = torch.bfloat16
     # V repair budget as a fraction of tokens. 0 means tile means.
     repair_budget: float = 0.0
+    # Spread of the K magnitude across the K/V tiles. 0 leaves K as drawn.
+    k_tile_gain: float = 0.0
 
 
 _CASES = (
@@ -297,6 +299,11 @@ _CASES = (
     # Q and K/V lengths differ, so the Q and K scale tables have different block counts.
     _VCCase("cross-length", 2, 2000, 2, seq_len_q=1000),
     _VCCase("qk8-cross-length", 2, 2000, 2, seq_len_q=1000, qk_dtype=_FP8),
+    # More K/V tiles than the K-scale table holds. The loop refills the table at
+    # tile 2048. The tile gains make a stale table scale the keys wrongly.
+    _VCCase(
+        "qk8-long-kv", 1, 393216, 1, seq_len_q=256, qk_dtype=_FP8, k_tile_gain=0.25
+    ),
     # INT8 Q/K, the paper's B200 recipe: INT32 scores on the float bias.
     pytest.param(
         _VCCase("qk8-int8-partial-tile", 1, 2000, 2, qk_dtype=_INT8),
@@ -421,6 +428,10 @@ def _run_case(case: _VCCase):
     q, k, v = _random_inputs(
         case.batch_size, case.seq_len, case.num_heads, seq_len_q=case.seq_len_q
     )
+    if case.k_tile_gain:
+        tile = torch.arange(case.seq_len, device=k.device) // vca.VC_K_BLOCK_SIZE
+        gain = 1 + case.k_tile_gain * (tile % 5 - 2) / 2
+        k = (k.float() * gain[None, :, None, None]).to(k.dtype)
     ops = _quantize(case, q, k, v)
     q_run = q if ops.q is None else ops.q
     sm_scale = 1.0 / math.sqrt(_HEAD_DIM)
