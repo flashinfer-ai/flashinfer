@@ -146,6 +146,101 @@ class TestEightRankOverrides:
             max_tokens, fp8_scale_mode=scale_mode, world_size=world_size
         )
 
+    def test_ep8_and_internode_blockwise_workload_rules(self, monkeypatch):
+        pkg = _pkg()
+        pkg.bootstrap_paths()
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.heuristic_config import (
+            TAIL_SPLIT_ENV,
+            select_heuristic_config,
+        )
+
+        monkeypatch.delenv(TAIL_SPLIT_ENV, raising=False)
+        # Wide EP8 blockwise (DSV4-Pro): mu >= 32 (T >= 256) uses native N256
+        # with 2-CTA token cluster, tail-split pairs, and one-wave grouping.
+        for tokens in (256, 512, 1024, 2048, 4096, 8192):
+            cfg = select_heuristic_config(
+                "blockwise",
+                tokens,
+                hidden=7168,
+                intermediate=6144,
+                world_size=8,
+                num_total_experts=384,
+                num_topk=6,
+                ranks_per_node=8,
+            ).config
+            assert not cfg.swap_ab
+            assert tuple(cfg.mma_tiler_mnk) == (64, 256, 128)
+            assert tuple(cfg.cluster_shape_mnk) == (2, 1, 1)
+            assert cfg.tail_split_pairs is True
+            assert cfg.group_hint is None
+            assert cfg.token_back_mode == "epi_warps"
+
+        # Narrow EP8 blockwise (Qwen3.8 Flash Next): mu >= 128 (T >= 1024) uses
+        # native N256 without cluster and with one-wave grouping.
+        for tokens in (1024, 2048, 4096, 8192, 16384, 32768):
+            cfg = select_heuristic_config(
+                "blockwise",
+                tokens,
+                hidden=2560,
+                intermediate=1280,
+                world_size=8,
+                num_total_experts=512,
+                num_topk=10,
+                ranks_per_node=8,
+            ).config
+            assert not cfg.swap_ab
+            assert tuple(cfg.mma_tiler_mnk) == (64, 256, 128)
+            assert tuple(cfg.cluster_shape_mnk) == (1, 1, 1)
+            assert cfg.tail_split_pairs is False
+            assert cfg.group_hint is None
+            assert cfg.token_back_mode == "epi_warps"
+
+        # Internode non-DSV4 blockwise (Qwen3.8 Flash Next EP16): stays on
+        # epi_warps for GIN early return and scales tile/cluster by mu.
+        for tokens, exp_cga in ((8, (2, 1, 1)), (16, (1, 1, 1)), (32, (1, 1, 1))):
+            cfg = select_heuristic_config(
+                "blockwise",
+                tokens,
+                hidden=2560,
+                intermediate=1280,
+                world_size=16,
+                num_total_experts=512,
+                num_topk=10,
+                ranks_per_node=8,
+            ).config
+            assert cfg.swap_ab
+            assert tuple(cfg.mma_tiler_mnk) == (256, 16, 128)
+            assert tuple(cfg.cluster_shape_mnk) == exp_cga
+            assert cfg.token_back_mode == "epi_warps"
+        cfg64 = select_heuristic_config(
+            "blockwise",
+            64,
+            hidden=2560,
+            intermediate=1280,
+            world_size=16,
+            num_total_experts=512,
+            num_topk=10,
+            ranks_per_node=8,
+        ).config
+        assert cfg64.swap_ab and tuple(cfg64.mma_tiler_mnk) == (256, 32, 128)
+        for tokens in (128, 256, 512, 1024, 4096, 16384, 32768):
+            cfg = select_heuristic_config(
+                "blockwise",
+                tokens,
+                hidden=2560,
+                intermediate=1280,
+                world_size=16,
+                num_total_experts=512,
+                num_topk=10,
+                ranks_per_node=8,
+            ).config
+            assert not cfg.swap_ab
+            assert tuple(cfg.mma_tiler_mnk) == (64, 256, 128)
+            assert tuple(cfg.cluster_shape_mnk) == (2, 1, 1)
+            assert cfg.tail_split_pairs is True
+            assert cfg.group_hint is None
+            assert cfg.token_back_mode == "epi_warps"
+
 
 class TestIsValid:
     def test_geometry_rules(self):

@@ -760,6 +760,33 @@ def select_heuristic_config(
         ranks_per_node is not None and world_size is not None
         and ranks_per_node < world_size
     )
+    if (
+        internode
+        and normalized_scale_mode == "blockwise"
+        and fc2_activation_scale_k == 128
+        and (num_total_experts, num_topk)
+        != (_TUNED_NUM_EXPERTS, _TUNED_NUM_TOPK)
+    ):
+        internode_workload = workload_from_forward_context(
+            tokens_per_rank, num_topk=num_topk, world_size=world_size,
+            num_total_experts=num_total_experts, hidden=hidden,
+            intermediate_gateup=intermediate,
+        )
+        if internode_workload is not None:
+            mu = internode_workload.mean_tokens_per_expert
+            if mu >= 32:
+                config = _EP16_BW_LARGE
+            elif mu > 12:
+                config = HEURISTIC_CONFIGS["blockwise"][64]
+            elif mu > 4:
+                config = HEURISTIC_CONFIGS["blockwise"][16]
+            else:
+                config = HEURISTIC_CONFIGS["blockwise"][8]
+            return HopperFp8ConfigSelection(
+                config=_apply_tail_split_env_override(config),
+                source="heuristic",
+                token_bucket=token_bucket(tokens_per_rank),
+            )
     workload = None
     if not internode and fc2_activation_scale_k == 128:
         workload = workload_from_forward_context(

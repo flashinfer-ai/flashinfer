@@ -1021,6 +1021,38 @@ drop-parity bench (compute max-rank µs) plus the kernel repo's
   (no spills); FP4 on H200 0.5-2% faster than inline stores and within
   +-1% of the pre-port kernel.
 
+### EP8 & internode EP16 FP8 blockwise heuristic alignment (2026-12-01)
+
+Same-node 2-round reversed A/B on 2 x 8 H100 80GB HBM3 (1980 MHz, 400G NDR IB,
+`bench_moe_ep_sm90_mega_internode.py --scale-mode blockwise`, warmup=3, iters=20,
+4 EP8 runs and 2 EP16 runs per arm, max-rank median µs):
+
+* **Wide EP8 blockwise (`h >= 4096, mu >= 32` in `workload.py`).**  Native
+  `M64N256` with `cga=(2,1,1)`, `tail_split_pairs=True`, and `group_hint=None`
+  (one-wave grouping): DeepSeek-V4 Pro EP8 T256 `1800.0 -> 1256.8 µs` (-30.2%,
+  eliminating swap-AB weight re-reads), T512 `1359.8 -> 1318.4` (-3.0%),
+  T1024 `1922.1 -> 1756.6` (-8.6%), T2048 `2974.2 -> 2471.4` (-16.9%),
+  T4096 `4786.9 -> 4429.6` (-7.5%), T8192 `8485.7 -> 8157.8` (-3.9%);
+  T8-128 and T16384-32768 unchanged (within ±0.9%).
+* **Narrow EP8 blockwise (`h < 4096, mu >= 128` in `workload.py`).**  Native
+  `M64N256` with `cga=(1,1,1)` and `group_hint=None`: Qwen3.8 Flash Next EP8
+  T1024 `501.3 -> 455.5 µs` (-9.1%), T2048 `870.0 -> 803.7` (-7.6%),
+  T4096 `1713.1 -> 1509.0` (-11.9%), T8192 `3303.3 -> 3015.3` (-8.7%),
+  T16384 `5934.7 -> 5855.2` (-1.3%), T32768 `12914.2 -> 12494.8` (-3.2%).
+* **Internode non-DSV4 blockwise (`select_heuristic_config` in `heuristic_config.py`).**
+  Previously fell back to the 4-rank DSV4 table (small swap-AB tiles at
+  T32/128/256 and `reuse_dispatch_warps` at T16384/32768 disabling GIN early
+  return). Now scales by `mu` on `epi_warps`: `mu >= 32` uses `_EP16_BW_LARGE`,
+  `12 < mu < 32` uses swap `256x32 cga=(2,1,1)`, `4 < mu <= 12` uses swap
+  `256x16 cga=(1,1,1)` (matching DSV4 EP16 T16/32 and avoiding a +3.4% T16
+  cluster overhead), `mu <= 4` uses swap `256x16 cga=(2,1,1)`.  Qwen3.8 Flash
+  Next EP16: T32 `223.4 -> 213.0 µs` (-4.6%), T128 `307.6 -> 262.8` (-14.6%),
+  T256 `349.4 -> 305.5` (-12.6%), T512 `432.4 -> 421.8` (-2.4%),
+  T1024 `828.3 -> 757.6` (-8.5%), T2048 `1307.8 -> 1235.8` (-5.5%),
+  T4096 `2217.8 -> 2156.4` (-2.8%), T8192 `4115.1 -> 3977.1` (-3.4%),
+  T16384 `10462.9 -> 7704.4` (-26.4%), T32768 `21109.2 -> 14867.7` (-29.6%).
+  DeepSeek-V4 Pro EP16 is untouched (no-op gate across T8-16384 within ±0.8%).
+
 ## Next levers
 
 1. **Fused staging kernel** — port the SM100 tree's single-launch
