@@ -11,6 +11,9 @@ import torch.distributed as dist
 
 from flashinfer import autotune_v2, moe_ep
 from flashinfer.autotune_cache import MeasurementPolicy, autotune_v2_reload
+from flashinfer.moe_ep.core.validation.common import (
+    is_bf16_mxfp8_cutedsl_supported,
+)
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
     autotune as native,
 )
@@ -33,6 +36,8 @@ def _problem(
     topk=3,
     finalize_mode=moe_ep.FinalizeMode.DEFAULT,
 ):
+    if kind.startswith("bf16_mxfp8") and not is_bf16_mxfp8_cutedsl_supported():
+        pytest.skip("BF16/MXFP8 MegaMoE requires CUDA 13+")
     intermediate, experts = 256, 8
     generator = torch.Generator(device="cuda").manual_seed(1729)
     w13 = (
