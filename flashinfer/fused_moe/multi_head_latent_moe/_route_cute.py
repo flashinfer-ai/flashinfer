@@ -206,8 +206,8 @@ class _RouterCute:
             norm_eps,
         ).launch(
             grid=(
-                heads,
-                (tokens + BLOCK_T - 1) // BLOCK_T,
+                heads * ((tokens + BLOCK_T - 1) // BLOCK_T),
+                1,
                 1,
             ),  # heads fastest: concurrent CTAs share x lines, spread the atomics
             block=(THREADS, 1, 1),
@@ -235,7 +235,9 @@ class _RouterCute:
         S, SUBS, UD = self.stages, self.subs, self.unit_d
         bf16, f32 = cutlass.BFloat16, cutlass.Float32
         tidx, _, _ = cute.arch.thread_idx()
-        h, bx, _ = cute.arch.block_idx()
+        tile, _, _ = cute.arch.block_idx()
+        bx = tile // heads
+        h = tile % heads
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         lane = cute.arch.lane_idx()
         t0 = bx * BLOCK_T
@@ -391,16 +393,9 @@ class _RouterCute:
                         )
         cute.arch.cp_async_wait_group(0)
         cute.arch.sync_threads()
-        # ---- epilogue: key(sigmoid(logit) + bias), kept in the accumulator registers ----
         tCcC = thr_mma.partition_C(cute.make_identity_tensor((BLOCK_T, EP)))
         for i in cutlass.range_constexpr(cute.size(acc)):
-            r, col = tCcC[i]
-            key = cutlass.Int32(_I32_MIN)
-            if col < E:
-                sig = _div_full(1.0, 1.0 + _ex2(acc[i] * -1.4426950408889634))
-                bits = _f32_bits(sig + sBias[col])
-                key = bits ^ ((bits >> 31) & 0x7FFFFFFF)
-            acc[i] = _bits_f32(key)
+            acc[i] = _div_full(1.0, 1.0 + _ex2(acc[i] * -1.4426950408889634))
 
         # ---- top-k: one warp per 8 rows (all in flight); per pass the keys of an expert slice go through shared memory ----
         NJ = self.EPH // 32
@@ -416,11 +411,12 @@ class _RouterCute:
                 cute.arch.sync_threads()  # every warp has read the previous slice
             for i in cutlass.range_constexpr(cute.size(acc)):
                 r, col = tCcC[i]
-                if cutlass.const_expr(self.passes == 1):
-                    sK[r, col] = _f32_bits(acc[i])
-                else:
-                    if col >= lo and col < lo + self.EPH:
-                        sK[r, col - lo] = _f32_bits(acc[i])
+                if col >= lo and col < lo + self.EPH:
+                    key = cutlass.Int32(_I32_MIN)
+                    if col < E:
+                        bits = _f32_bits(acc[i] + sBias[col])
+                        key = bits ^ ((bits >> 31) & 0x7FFFFFFF)
+                    sK[r, col - lo] = key
             cute.arch.sync_threads()
             car_k = [cutlass.Int32(0)] * RI
             car_e = [cutlass.Int32(0)] * RI
@@ -464,6 +460,23 @@ class _RouterCute:
                         )
                     my_key[i] = cutlass.select_(lane == k, m, my_key[i])
                     my_e[i] = cutlass.select_(lane == k, e, my_e[i])
+        # Reuse the key tile to gather the original sigmoid scores of the
+        # selected experts. Bias affects selection only.
+        my_score = cute.make_rmem_tensor((RI,), f32)
+        for i in cutlass.range_constexpr(RI):
+            my_score[i] = f32(0.0)
+        for p in cutlass.range_constexpr(self.passes):
+            lo = p * self.EPH
+            cute.arch.sync_threads()
+            for i in cutlass.range_constexpr(cute.size(acc)):
+                r, col = tCcC[i]
+                if col >= lo and col < lo + self.EPH:
+                    sK[r, col - lo] = _f32_bits(acc[i])
+            cute.arch.sync_threads()
+            for i in cutlass.range_constexpr(RI):
+                e = my_e[i]
+                if lane < K and e >= lo and e < lo + self.EPH:
+                    my_score[i] = _bits_f32(sK[r0 + i, e - lo])
         if cutlass.const_expr(self.rank):
             if cutlass.const_expr(self.agg_rank):
                 # ranks in two levels: the CTA's own count per expert (shared-memory atomics), then one global atomic per
@@ -500,13 +513,9 @@ class _RouterCute:
                             scope="gpu",
                         )
         for i in cutlass.range_constexpr(RI):
-            # lane k < K holds pick k: score = key - bias; fixed-order L1 sum of the K picks via shuffles
+            # Lane k < K holds pick k. Sum the scores in rank order.
             t = t0 + r0 + i
-            kb_ = my_key[i]
-            sc = (
-                _bits_f32(kb_ ^ ((kb_ >> 31) & 0x7FFFFFFF))
-                - sBias[cutlass.select_(lane < K, my_e[i], 0)]
-            )
+            sc = my_score[i]
             ab = cute.arch.fmax(sc, -sc)
             total = cute.arch.shuffle_sync(ab, 0)
             for k in cutlass.range_constexpr(1, K):

@@ -41,8 +41,8 @@ SMEM_CAPACITY = 232448
 _RESERVED = 2048
 
 
-def _insert(bk, be, c, v, e, K, lex):
-    """Insert key ``v`` of expert ``e`` into the sorted list ``c`` of (bk, be) (key descending, expert ascending). With
+def _insert(bk, be, bs, c, v, e, score, K, lex):
+    """Insert key ``v`` of expert ``e`` into the sorted list ``c`` of (bk, be, bs) (key descending, expert ascending). With
     ``lex=False`` the experts arrive in ascending order, so a strict key compare keeps the lowest index first on ties."""
     gt = []
     for q in range(K):
@@ -58,6 +58,10 @@ def _insert(bk, be, c, v, e, K, lex):
         be[c, q] = cutlass.select_(
             gt[q - 1], be[c, q - 1], cutlass.select_(gt[q], ev, be[c, q])
         )
+        bs[c, q] = cutlass.select_(
+            gt[q - 1], bs[c, q - 1], cutlass.select_(gt[q], score, bs[c, q])
+        )
+    bs[c, 0] = cutlass.select_(gt[0], score, bs[c, 0])
     bk[c, 0] = cutlass.select_(gt[0], v, bk[c, 0])
     be[c, 0] = cutlass.select_(gt[0], ev, be[c, 0])
 
@@ -71,24 +75,24 @@ def _ex2_ftz(a, *, loc=None, ip=None):
     )
 
 
-def _key(acc, bias, ftz=False):
-    """Selection key of one score: int32 whose signed order is the fp32 order of sigmoid(acc) + bias.
-    ``ftz``: ex2.approx.ftz instead of ex2.approx; both are the same MUFU.EX2 for inputs >= -126, below that the
-    non-ftz result is a denormal (at most 2^-126) and 1 + either rounds to exactly 1, so the key is bitwise the same."""
+def _score(acc, ftz=False):
     e = _ex2_ftz(acc * -1.4426950408889634) if ftz else _ex2(acc * -1.4426950408889634)
-    sig = _div_full(1.0, 1.0 + e)
-    bits = _f32_bits(sig + bias)
+    return _div_full(1.0, 1.0 + e)
+
+
+def _key(score, bias):
+    bits = _f32_bits(score + bias)
     return bits ^ ((bits >> 31) & 0x7FFFFFFF)
 
 
-def _key_insert_all(bk, be, acc, bias, col0, E, EP, K, chains, ftz=False):
-    """Keys of the EPI_N columns col0.. of a subtile, inserted in ascending column order."""
+def _key_insert_all(bk, be, bs, acc, bias, col0, E, EP, K, chains, ftz=False):
     for j in range(EPI_N):
         col = col0 + j
-        v = _key(acc[j], bias[j], ftz)
+        score = _score(acc[j], ftz)
+        v = _key(score, bias[j])
         if EP != E:
             v = cutlass.select_(col < E, v, cutlass.Int32(_I32_MIN))
-        _insert(bk, be, j % chains, v, col, K, False)
+        _insert(bk, be, bs, j % chains, v, col, score, K, False)
 
 
 class _RouterSm100:
@@ -118,8 +122,8 @@ class _RouterSm100:
         self.nlist = max(1, self.epi_wgs - 1)
         self.a_stages = min(self.chunks, 4)
         b_bytes = self.EP * BK * 2
-        lists_bytes = self.nlist * BM * (2 * top_k + 1) * 4 + 16
-        if queue:  # per-thread key stash of a subtile
+        lists_bytes = self.nlist * BM * (3 * top_k + 1) * 4 + 16
+        if queue:  # per-thread score stash of a subtile
             lists_bytes += EPI_N * 128 * self.epi_wgs * 4 + 16
         self.b_stages = min(
             8,
@@ -264,7 +268,7 @@ class _RouterSm100:
             acc_mbar: cute.struct.MemRange[cutlass.Int64, self.acc_stages * 2]
             tmem_holding_buffer: cutlass.Int32
             lists: cute.struct.Align[
-                cute.struct.MemRange[cutlass.Int32, self.nlist * BM * (2 * self.K + 1)],
+                cute.struct.MemRange[cutlass.Int32, self.nlist * BM * (3 * self.K + 1)],
                 16,
             ]
             qbuf: cute.struct.Align[
@@ -277,7 +281,7 @@ class _RouterSm100:
         smem = utils.SmemAllocator()
         storage = smem.allocate(SharedStorage)
         sList = storage.lists.get_tensor(
-            cute.make_layout(self.nlist * BM * (2 * K + 1))
+            cute.make_layout(self.nlist * BM * (3 * K + 1))
         )
         sQ = storage.qbuf.get_tensor(
             cute.make_layout(
@@ -452,11 +456,12 @@ class _RouterSm100:
             # CH independent running top-k lists per thread (columns j % CH), merged at the end: more ILP than one chain
             bk = cute.make_rmem_tensor((self.chains, K), cutlass.Int32)
             be = cute.make_rmem_tensor((self.chains, K), cutlass.Int32)
+            bs = cute.make_rmem_tensor((self.chains, K), cutlass.Float32)
             sL = cute.make_tensor(
                 sList.iterator,
                 cute.make_layout(
-                    (BM, 2 * K, self.nlist),
-                    stride=(2 * K + 1, 1, BM * (2 * K + 1)),
+                    (BM, 3 * K, self.nlist),
+                    stride=(3 * K + 1, 1, BM * (3 * K + 1)),
                 ),
             )
             pend_rk = cute.make_rmem_tensor((K,), cutlass.Int32)
@@ -475,6 +480,7 @@ class _RouterSm100:
                     for k in cutlass.range_constexpr(K):
                         bk[c, k] = cutlass.Int32(_I32_MIN)
                         be[c, k] = cutlass.Int32(1 << 30)
+                        bs[c, k] = 0.0
                 # a rolled loop over this warpgroup's subtiles (ascending columns): the fully unrolled one is ~4x the code
                 # and the epilogue warps stalled on instruction fetch
                 for si in cutlass.range(n_sub, unroll=self.sub_unroll):
@@ -500,6 +506,7 @@ class _RouterSm100:
                         _key_insert_all(
                             bk,
                             be,
+                            bs,
                             tTR_rAcc,
                             rB,
                             col0,
@@ -511,22 +518,23 @@ class _RouterSm100:
                         )
                     elif si == 0:
                         _key_insert_all(
-                            bk, be, tTR_rAcc, rB, col0, E, self.EP, K, 1, self.ftz
+                            bk, be, bs, tTR_rAcc, rB, col0, E, self.EP, K, 1, self.ftz
                         )
                     else:
                         # threshold early-out: a key <= the current K-th key cannot enter the list (thresholds only
                         # rise, and with the experts in ascending order it loses every tie), so inserting it is a
-                        # no-op. Keys go to shared memory, the candidates to a bit mask; the warp then inserts each
+                        # no-op. Scores go to shared memory, candidates to a bit mask; the warp then inserts each
                         # thread's candidates in ascending column order, as many rounds as its busiest thread needs.
                         thr = bk[0, K - 1]
                         mask = cutlass.Int32(0)
                         for j in cutlass.range_constexpr(EPI_N):
-                            v = _key(tTR_rAcc[j], rB[j], self.ftz)
+                            score = _score(tTR_rAcc[j], self.ftz)
+                            v = _key(score, rB[j])
                             if cutlass.const_expr(self.EP != E):
                                 v = cutlass.select_(
                                     col0 + j < E, v, cutlass.Int32(_I32_MIN)
                                 )
-                            sQ[j, tidx] = v
+                            sQ[j, tidx] = _f32_bits(score)
                             mask = mask | cutlass.select_(
                                 v > thr,
                                 cutlass.Int32(1 << j if j < 31 else _I32_MIN),
@@ -536,18 +544,23 @@ class _RouterSm100:
                             low = mask & (cutlass.Int32(0) - mask)
                             mask = mask ^ low
                             jj = cute.arch.popc(low - 1) & (EPI_N - 1)
+                            score = _bits_f32(sQ[jj, tidx])
+                            bias = cutlass.Float32(0.0)
+                            if low != 0:
+                                bias = mBias[hE + col0 + jj]
                             vq = cutlass.select_(
-                                low != 0, sQ[jj, tidx], cutlass.Int32(_I32_MIN)
+                                low != 0, _key(score, bias), cutlass.Int32(_I32_MIN)
                             )
-                            _insert(bk, be, 0, vq, col0 + jj, K, False)
+                            _insert(bk, be, bs, 0, vq, col0 + jj, score, K, False)
                 for c in cutlass.range_constexpr(1, self.chains):
                     for k in cutlass.range_constexpr(K):
-                        _insert(bk, be, 0, bk[c, k], be[c, k], K, True)
+                        _insert(bk, be, bs, 0, bk[c, k], be[c, k], bs[c, k], K, True)
                 if cutlass.const_expr(self.epi_wgs > 1):
                     if wg > 0:
                         for k in cutlass.range_constexpr(K):
                             sL[etidx, k, wg - 1] = bk[0, k]
                             sL[etidx, K + k, wg - 1] = be[0, k]
+                            sL[etidx, 2 * K + k, wg - 1] = _f32_bits(bs[0, k])
                         list_full.arrive()
                         list_empty.arrive_and_wait()
                     else:
@@ -557,9 +570,11 @@ class _RouterSm100:
                                 _insert(
                                     bk,
                                     be,
+                                    bs,
                                     0,
                                     sL[etidx, k, w],
                                     sL[etidx, K + k, w],
+                                    _bits_f32(sL[etidx, 2 * K + k, w]),
                                     K,
                                     True,
                                 )
@@ -572,21 +587,15 @@ class _RouterSm100:
                             mRank[pend_row[0] * K + k] = pend_rk[k]
                     pend_row[0] = cutlass.Int64(-1)
                 if wg == 0 and t < tokens:
-                    sc = cute.make_rmem_tensor((K,), cutlass.Float32)
-                    for k in cutlass.range_constexpr(K):
-                        kb_ = bk[0, k]
-                        sc[k] = (
-                            _bits_f32(kb_ ^ ((kb_ >> 31) & 0x7FFFFFFF))
-                            - mBias[hE + be[0, k]]
-                        )
-                    total = cute.arch.fmax(sc[0], -sc[0])
+                    total = bs[0, 0]
                     for k in cutlass.range_constexpr(1, K):
-                        total = total + cute.arch.fmax(sc[k], -sc[k])
+                        total = total + bs[0, k]
                     row = cutlass.Int64(t) * heads + h
                     for k in cutlass.range_constexpr(K):
-                        p = sc[k]
+                        score = bs[0, k]
+                        p = score
                         if cutlass.const_expr(self.normalize):
-                            p = _div_full(sc[k], cute.arch.fmax(total, norm_eps))
+                            p = _div_full(score, cute.arch.fmax(total, norm_eps))
                         mIdx[row * K + k] = be[0, k]
                         mProb[row * K + k] = p * route_scale
                     if cutlass.const_expr(self.rank):

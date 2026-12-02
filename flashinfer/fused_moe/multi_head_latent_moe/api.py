@@ -213,6 +213,10 @@ def multi_head_latent_moe(
     backend = _load(weights.backend)
     units = getattr(backend, "needs_units", None)
     units = units is not None and units(dim, weights.inter)
+    # Both routing and expert gathers use 16-byte vector copies.
+    x = x.contiguous()
+    if x.data_ptr() % 16:
+        x = x.clone()
     idx, probs, pos, blk_e, m_max, nvb, src, *pair = _route_cute.route_plan(
         x,
         weights.router3,
@@ -223,7 +227,7 @@ def multi_head_latent_moe(
         norm_eps,
         units,
     )
-    x_rows = x.reshape(tokens * heads, dim).contiguous()
+    x_rows = x.view(tokens * heads, dim)
     run_experts = getattr(backend, f"run_experts_{weights.backend}")
     y = run_experts(
         x_rows,
