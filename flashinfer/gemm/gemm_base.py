@@ -9859,6 +9859,11 @@ def _cudnn_gemm_fp4_runner(tuning_config):
     return CudnnFp4GemmRunner()
 
 
+_FP4_PACKED_DTYPES = frozenset({torch.uint8, get_native_fp4_dtype()})
+_FP4_SCALE_DTYPES = frozenset({torch.float8_e4m3fn, torch.uint8})
+_MM_FP4_OUT_DTYPES = (torch.bfloat16, torch.float16)
+
+
 def _check_mm_fp4_problem_size(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -9880,33 +9885,30 @@ def _check_mm_fp4_problem_size(
     ## pre-check the input tensor, block scale tensor and alpha tensor
     if a.ndim != 2 or b.ndim != 2:
         raise ValueError(f"mm_fp4 accepts 2d tensors, got {a.shape} and {b.shape}")
-    if a.shape[1] != b.shape[0]:
+    if a.size(1) != b.size(0):
         raise ValueError(
             f"K dimension mismatch in mm_fp4. got a.shape[1] = {a.shape[1]}, b.shape[0] = {b.shape[0]}"
         )
-    if a.dtype not in {torch.uint8, get_native_fp4_dtype()} or b.dtype not in {
-        torch.uint8,
-        get_native_fp4_dtype(),
-    }:
+    if a.dtype not in _FP4_PACKED_DTYPES or b.dtype not in _FP4_PACKED_DTYPES:
         raise ValueError(
             f"a and b must have float4_e2m1fn_x2 packed into uint8. "
             f"Got {a.dtype} and {b.dtype}."
         )
-    if a_descale.dtype not in {
-        torch.float8_e4m3fn,
-        torch.uint8,
-    } or b_descale.dtype not in {torch.float8_e4m3fn, torch.uint8}:
+    if (
+        a_descale.dtype not in _FP4_SCALE_DTYPES
+        or b_descale.dtype not in _FP4_SCALE_DTYPES
+    ):
         raise ValueError(
             f"a_descale and b_descale must have float8_e4m3fnx2 packed into uint8. "
             f"Got {a_descale.dtype} and {b_descale.dtype}."
         )
     if alpha is not None and alpha.dtype != torch.float:
         raise ValueError(f"alpha must be a float tensor, got {alpha.dtype}")
-    if alpha is not None and alpha.numel() != 1:
-        if alpha.numel() != a.shape[0]:
+    if alpha is not None and (alpha_numel := alpha.numel()) != 1:
+        if alpha_numel != a.size(0):
             raise ValueError(
                 "alpha must be a scalar, or one scale per row of a for the "
-                f"per-token path. Got {alpha.numel()} for m={a.shape[0]}."
+                f"per-token path. Got {alpha_numel} for m={a.shape[0]}."
             )
         if backend not in ("auto", "cute-dsl", "cake"):
             raise ValueError(
@@ -9914,7 +9916,7 @@ def _check_mm_fp4_problem_size(
                 f"backends (SM100/SM103), got backend={backend!r}."
             )
 
-    if out_dtype not in (torch.bfloat16, torch.float16):
+    if out_dtype not in _MM_FP4_OUT_DTYPES:
         raise ValueError(
             f"Unsupported output dtype: {out_dtype}. "
             f"Only torch.bfloat16 and torch.float16 are supported for FP4 GEMM operations."
@@ -10044,7 +10046,8 @@ def _cute_dsl_gemm_fp4_requirement(
     enable_pdl: bool = True,  # unused
     batch_invariant: bool = False,  # unused
 ):
-    if _match_sm_version(a.device, ["120", "121"]):
+    major, minor = get_compute_capability(a.device)
+    if major * 10 + minor in (120, 121):
         if backend == "auto":
             return False
         from .kernels.sm12x_cute.runner import check_requirement
@@ -10075,7 +10078,6 @@ def _cute_dsl_gemm_fp4_requirement(
             return False
         raise ValueError(f"CuTe-DSL FP4 GEMM requires N % 8 == 0, got n={b.shape[1]}")
     if _is_per_token_alpha(alpha):
-        major, minor = get_compute_capability(a.device)
         if major * 10 + minor not in _CUTE_DSL_PER_TOKEN_ALPHA_CCS:
             if backend != "cute-dsl":
                 return False
@@ -10083,9 +10085,11 @@ def _cute_dsl_gemm_fp4_requirement(
                 "CuTe-DSL FP4 GEMM per-token alpha is implemented on SM100/SM103 "
                 f"only, got SM{major}{minor}."
             )
-    _check_cute_dsl_availability()
-    if get_compute_capability(a.device)[0] != 8:  # SM8x generates no CuTe-DSL code
+    if major != 8:
+        _check_cute_dsl_availability()
         _check_cute_dsl_arch(a.device)
+    elif not CUTE_DSL_AVAILABLE:  # SM8x generates no CuTe-DSL code
+        raise ValueError("CuTe DSL is not available.")
     return True
 
 
