@@ -12,6 +12,11 @@ WATCHDOG = (
     Path(__file__).parents[3] / "scripts" / "infra" / "run_with_output_watchdog.py"
 )
 
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="runs the POSIX-only CI helper run_with_output_watchdog.py",
+)
+
 
 def assert_process_stopped(pid: int, message: str) -> None:
     deadline = time.monotonic() + 5
