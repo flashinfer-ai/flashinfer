@@ -99,17 +99,21 @@ issue. If a legacy scheduled run is rerun, verify the tracking issue afterward.
 
 Release and Nightly Release call
 `flashinfer-ai/flashinfer/.github/workflows/release-build.yml@main`.
-Release CI Docker calls
-`flashinfer-ai/flashinfer/.github/workflows/release-ci-docker-build.yml@main`.
-Nightly GPU tests call `nightly-release-test.yml@main`, and AOT cache seeds call
+Release CI Docker dispatches through `release-ci-docker-dispatch.yml` and calls
+`flashinfer-ai/flashinfer/.github/workflows/release-ci-docker.yml@main`.
+The self-hosted image jobs retain this existing allowlist path; the dispatcher
+owns triggers, manifest publication, and image-tag update PRs.
+Nightly Release dispatches through `nightly-release-dispatch.yml`, which calls
+`nightly-release.yml@main` for GPU tests, retaining the existing nightly allowlist
+entry. Its wheel builds still call `release-build.yml@main`. AOT cache seeds call
 `aot-cache-seed-build.yml@main`. The two manual qualification callers use
 `megamoe-batch-invariant-test.yml@main` and `moe-ep-sm107-test.yml@main`.
 The runner group needs these selected-workflow entries:
 
 ```text
 flashinfer-ai/flashinfer/.github/workflows/release-build.yml@refs/heads/main
-flashinfer-ai/flashinfer/.github/workflows/release-ci-docker-build.yml@refs/heads/main
-flashinfer-ai/flashinfer/.github/workflows/nightly-release-test.yml@refs/heads/main
+flashinfer-ai/flashinfer/.github/workflows/release-ci-docker.yml@refs/heads/main
+flashinfer-ai/flashinfer/.github/workflows/nightly-release.yml@refs/heads/main
 flashinfer-ai/flashinfer/.github/workflows/aot-cache-seed-build.yml@refs/heads/main
 flashinfer-ai/flashinfer/.github/workflows/megamoe-batch-invariant-test.yml@refs/heads/main
 flashinfer-ai/flashinfer/.github/workflows/moe-ep-sm107-test.yml@refs/heads/main
