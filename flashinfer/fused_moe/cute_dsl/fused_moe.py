@@ -2260,7 +2260,7 @@ def cute_dsl_fused_moe(
     localized_memset_stream: Optional[torch.cuda.Stream] = None,
     localized_allow_nonlocalized: bool = False,
     localized_options: Optional[dict] = None,
-    autotune_use_cuda_graph: Optional[bool] = None,
+    autotune_use_cuda_graph: bool = False,
     nvfp4_4over6: Optional[NVFP44Over6Config] = _UNSET,
     clamped_relu2_limit: Optional[torch.Tensor] = None,
     swap_ab: bool = False,
@@ -2456,10 +2456,9 @@ def cute_dsl_fused_moe(
         up64/gate64 rows when False (default). W4A16 always uses weights
         on A and activations on B; False handles the original 64-row
         layout with an in-kernel transpose.
-    autotune_use_cuda_graph : Optional[bool]
-        Profile tactics through CUDA Graph replay. When ``None`` (default),
-        enables CUDA Graph replay for ``swap_ab=True`` and keeps eager
-        profiling otherwise.
+    autotune_use_cuda_graph : bool
+        Profile tactics through CUDA Graph replay. Always enabled when
+        ``swap_ab=True``.
 
     routing_weights_before_fc2 : bool
         Apply routing weights after ClampedRelu2 and before NVFP4
@@ -2560,7 +2559,7 @@ def cute_dsl_fused_moe(
             routing_weights_before_fc2=routing_weights_before_fc2,
             use_per_token_activation=use_per_token_activation,
             quant_mode=quant_mode,
-            use_cuda_graph=autotune_use_cuda_graph,
+            use_cuda_graph=autotune_use_cuda_graph or swap_ab,
             swap_ab=swap_ab,
         )
         if localized_weights is None:
@@ -2712,7 +2711,7 @@ def cute_dsl_fused_moe_nvfp4(
     localized_sm_count: Optional[int] = None,
     localized_memset_stream: Optional[torch.cuda.Stream] = None,
     localized_allow_nonlocalized: bool = False,
-    autotune_use_cuda_graph: Optional[bool] = None,
+    autotune_use_cuda_graph: bool = False,
     nvfp4_4over6: Optional[NVFP44Over6Config] = _UNSET,
     clamped_relu2_limit: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
