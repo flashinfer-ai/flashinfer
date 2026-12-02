@@ -354,13 +354,13 @@
     "sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_mainloop.py": "7816353ffcae4b91ba44e8e8f566c01eee79bdfa79ed99662106f180acac952b",
     "sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_mainloop_gen_specialized.py": "7b9bb9e5a0da986a74bd1c9a06a1f69c6c4e4700cfee9190c14912df906cbb30",
     "sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel.py": "0f3192430fd99451cbd7e3b84b29412b1800c35a87fc25dac2610e1aaa2ceba5",
-    "sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py": "cd8cc73241132f8a4b0590b3b0ed500f3d9be7cab764cad8855409c04c9614f8",
+    "sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py": "80c030bab3d87aa128e6a68ff5ead18e347c4267d6e98fb3cb26a7eb996523db",
     "sources/kernel_src/rubin/inference/mega/dynamic_mainloop.py": "d85b41f1f605c8ce4ae97696e4c8aad5f02eb95412eb42e20d0cfca2dcc4e54a",
     "sources/kernel_src/rubin/inference/mega/genphase_tail.py": "30335b076f38e6f457fdaf52f69fbb70d1c4deb4a7900f9f4489a887e46fbe94",
     "sources/kernel_src/rubin/inference/mega/shared_expert_helper.py": "c4e29ddf71734089b73f9095f28583ef67b661723708722463da1a8598d55ce5",
     "sources/kernel_src/rubin/inference/mega/shared_expert_mainloop.py": "a0701d4fc05f1507ef39a4bc07f1dda3bdab28dde6673a0db9cc733df8f55bc7",
     "sources/kernel_src/rubin/inference/mega/tma_gather.py": "0fbc10e05282241250de08ccfaebd533076f29abdd3bb949c063cf80daf54496",
-    "sources/kernel_src/rubin/inference/mega/token_comm_gen_specialized.py": "e2cceecbbd8c822abc384e1063f47d8bce70b348dcbb938bfd71360be3a8015f",
+    "sources/kernel_src/rubin/inference/mega/token_comm_gen_specialized.py": "8a306fc3d40ce4cf2b1a1c7c7dedae70e5396c1175a8fb1ad557560fc0cc0265",
     "sources/kernel_src/rubin/inference/mega/weight_prefetch.py": "44ba70254c86ad0faae3bcacdbf6a6d966d2658681aaf0e1a63fc3a1541611e5",
     "sources/kernel_src/schedulers/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "sources/kernel_src/schedulers/base.py": "22a68aede7b609cd7f770954d428098207bcb504c12cb71b0bb2198ca339cc04",
@@ -386,6 +386,7 @@
     "sources/communication/nvlink_domain/token_comm.py": "3e62acad6b7cae2e9188126e01c64cf7828e59dbaa254c04bbbb7a19b5ede0b8",
     "sources/communication/nvlink_domain/token_comm_dedup.py": "e9a69d550c4ca083f2318434c91a0e90f39101feb6a3de75a7c0ddb5bb28811d",
     "sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_fc12_mainloop_gen_specialized.py": "c040add254281addf1b40c73da6140991e7ba29d9c87ead9063e041d1629f2a6",
-    "sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py": "342f6259ed06d9e37c8446facaa7d469d375d0f35333765db3734a54cf0cd19e"
+    "sources/kernel_src/rubin/inference/mega/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py": "342f6259ed06d9e37c8446facaa7d469d375d0f35333765db3734a54cf0cd19e",
+    "sources/kernel_src/rubin/inference/mega/token_comm_gen_specialized.py": "a28f2dd05bb5e32c5d7b7124e1892bf8c0027ac1833ec5d8902fcf7bfce9d00b"
   }
 }

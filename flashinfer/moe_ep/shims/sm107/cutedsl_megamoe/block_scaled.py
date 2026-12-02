@@ -186,6 +186,9 @@ class Sm107BlockScaledMoeConfig:
     epilogue_warpgroups: int = 1
     shared_expert: Sm107SharedExpertConfig | None = None
     combine_dedup: bool = False
+    genphase_pusher_ctas: tuple[int, int] | None = dataclasses.field(
+        default=None, kw_only=True
+    )
 
     def __post_init__(self) -> None:
         validate_feature_config(self)
@@ -217,6 +220,19 @@ class Sm107BlockScaledMoeConfig:
             raise ValueError(f"unsupported kernel_variant {self.kernel_variant!r}.")
         if self.combine_dtype not in ("bf16", "nvfp4", "mxfp8"):
             raise ValueError(f"unsupported combine_dtype {self.combine_dtype!r}.")
+        if self.genphase_pusher_ctas is not None:
+            counts = self.genphase_pusher_ctas
+            if (
+                self.kernel_variant != "genphase"
+                or type(counts) is not tuple
+                or len(counts) != 2
+                or any(type(count) is not int for count in counts)
+                or not 0 < counts[1] < counts[0]
+            ):
+                raise ValueError(
+                    "genphase_pusher_ctas requires GenPhase and a (total, scale) pair "
+                    "with 0 < scale < total."
+                )
         if self.kernel_variant == "genphase" and self.combine_dtype != "bf16":
             raise ValueError("GenPhase requires BF16 combine.")
         if self.combine_dtype != "bf16" and self.reduce_topk_in_kernel:
@@ -1049,6 +1065,10 @@ class Sm107BlockScaledSymmBuffer:
         if cfg.kernel_variant == "inference":
             impl_fields["epilogue_warpgroups"] = cfg.epilogue_warpgroups
             impl_fields["combine_dedup"] = cfg.combine_dedup
+        elif cfg.genphase_pusher_ctas is not None:
+            (impl_fields["pusher_cta_count"], impl_fields["sf_pusher_cta_count"]) = (
+                cfg.genphase_pusher_ctas
+            )
         if cfg.shared_expert is not None:
             for name, value in (
                 ("shared_l2_position", cfg.shared_expert.l2_position),

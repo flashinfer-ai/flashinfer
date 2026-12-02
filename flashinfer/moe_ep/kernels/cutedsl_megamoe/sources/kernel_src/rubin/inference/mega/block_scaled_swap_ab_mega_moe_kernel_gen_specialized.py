@@ -153,6 +153,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
     largest_die_sm_count: ClassVar[int] = 112  # upper bound on the SM count of one die
 
     # Reserve capacity for communication alongside the compute grid.
+    # The launch can choose the total pusher count and its scale-factor share.
     pusher_cta_count: ClassVar[int] = 27
     refine_participant_groups: ClassVar[int] = 2
     refine_output_stages: ClassVar[int] = 4
@@ -203,6 +204,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             "reduce_topk_in_kernel": bool,
             "claim_gate_on_tma_a": OptionalRequirement(bool),
             "sf_plain_transport": OptionalRequirement(bool),
+            "pusher_cta_count": OptionalRequirement(int),
+            "sf_pusher_cta_count": OptionalRequirement(int),
             "helper_expert_count": OptionalRequirement(int),
             "total_helper_slots": OptionalRequirement(int),
             # None = off; cluster_shape_mn is not declared here: it is checked by value below.
@@ -297,6 +300,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         self.reduce_topk_in_kernel = impl_desc["reduce_topk_in_kernel"]
         # By default, scheduler claims wait for TMA-A to take the previous unit.
         self.claim_gate_on_tma_a = impl_desc.get("claim_gate_on_tma_a", True)
+        self.pusher_cta_count = impl_desc.get("pusher_cta_count", type(self).pusher_cta_count)
         self.helper_expert_count = impl_desc.get("helper_expert_count", 0)
         if type(self.helper_expert_count) is not int or self.helper_expert_count < 0:
             raise ValueError("helper_expert_count must be a non-negative exact int")
@@ -771,7 +775,12 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             f"{'apply_topk_fc1' if self.apply_topk_at_fc1 else 'apply_topk_fc2'}_"
             f"{'inkernel_reduce' if self.reduce_topk_in_kernel else 'separate_reduce'}_"
             f"claimgate{int(self.claim_gate_on_tma_a)}_sfplain{int(self.token_comm.sf_plain_transport)}_"
-            f"abstages{self._mainloop.num_weight_ab_stages}x{self._mainloop.num_token_ab_stages}"
+            + (
+                f"sfpusher{self.token_comm.sf_pusher_cta_count}_"
+                if self.token_comm.sf_pusher_cta_count != type(self.token_comm).sf_pusher_cta_count
+                else ""
+            )
+            + f"abstages{self._mainloop.num_weight_ab_stages}x{self._mainloop.num_token_ab_stages}"
             + ("_dlb_v1" if self.helper_expert_count > 0 else "")
             + "_llparity"
             + bi_suffix
