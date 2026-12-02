@@ -2787,14 +2787,15 @@ def test_sliding_window_shorter_than_a_tile(D, dtype):
     last = torch.tensor(
         [int(pr.qo_indptr[i + 1]) - 1 for i in range(len(_WIN_Q))], device=pr.device
     )
+    lowbit = dict(kv_data_type=lp.dtype)
     bf16 = dict(kv_data_type=torch.bfloat16, sm_scale=(1.0 / math.sqrt(D)) * lp.k_scale)
     for win in _WINDOWS:
         lo, lo_dec = _window_starts(win)
         unit = dict(k_scale=lp.k_scale, v_scale=1.0)
         want = _window_run(pr, False, wd.cache("NHD"), win, bf16, {})
-        pre = _window_run(pr, False, lp.cache("NHD"), win, plan_kw(lp), unit)
+        pre = _window_run(pr, False, lp.cache("NHD"), win, lowbit, unit)
         assert torch.equal(bits(pre), bits(want))
-        dec = _window_run(pr, True, lp.cache("NHD"), win, plan_kw(lp), unit)
+        dec = _window_run(pr, True, lp.cache("NHD"), win, lowbit, unit)
         assert torch.equal(bits(dec), bits(want[last]))
         scaled = dict(k_scale=lp.k_scale, v_scale=lp.v_scale)
         for decode, starts in ((False, lo), (True, lo_dec)):
@@ -2802,10 +2803,8 @@ def test_sliding_window_shorter_than_a_tile(D, dtype):
             bad = (_poisoned(lp.k_nhd, pages), _poisoned(lp.v_nhd, pages))
             assert torch.isnan(bad[1].float()).any()
             for run_kw in (unit, scaled):
-                clean = _window_run(
-                    pr, decode, lp.cache("NHD"), win, plan_kw(lp), run_kw
-                )
-                got = _window_run(pr, decode, bad, win, plan_kw(lp), run_kw)
+                clean = _window_run(pr, decode, lp.cache("NHD"), win, lowbit, run_kw)
+                got = _window_run(pr, decode, bad, win, lowbit, run_kw)
                 assert torch.isfinite(got.float()).all()
                 assert torch.equal(bits(got), bits(clean))
 
