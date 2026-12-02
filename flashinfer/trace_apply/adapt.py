@@ -72,9 +72,7 @@ def _declared_tensor(desc: Any, namespace: dict[str, Any], param: str) -> Any:
     if tuple_idx is None:
         # Not a tuple declaration: the argument is the value, scalar or tensor.
         return namespace.get(param)
-    return _get_tensor(
-        namespace, param, tuple_idx, getattr(desc, "tensor_ok", False)
-    )
+    return _get_tensor(namespace, param, tuple_idx, getattr(desc, "tensor_ok", False))
 
 
 def _resolve_input(desc: Any, namespace: dict[str, Any]) -> Any:
