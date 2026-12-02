@@ -584,6 +584,96 @@ class TestLogitsPipeCompilation:
         assert similarity_compiled > 0.99, f"Compiled similarity: {similarity_compiled}"
 
 
+class TestLogitsPipeDefaults:
+    @pytest.mark.parametrize("tensor_threshold", [False, True])
+    @pytest.mark.parametrize("override", [False, True])
+    def test_temperature_softmax(self, tensor_threshold, override):
+        set_random_seed(42)
+        logits = torch.randn(2, 32, device="cuda:0")
+        default = 0.5
+        replacement = 0.75
+        if tensor_threshold:
+            default = torch.tensor([0.5, 1.0], device="cuda:0")
+            replacement = torch.tensor([0.75, 1.5], device="cuda:0")
+        pipe = LogitsPipe([Temperature(temperature=default), Softmax(enable_pdl=False)])
+        kwargs = {"temperature": replacement} if override else {}
+        temperature = replacement if override else default
+        if tensor_threshold:
+            temperature = temperature[:, None]
+
+        expected = torch.softmax(logits / temperature, dim=-1)
+        torch.testing.assert_close(pipe(logits, **kwargs), expected)
+
+    @pytest.mark.parametrize("kind", ["top_k", "top_p", "min_p", "joint"])
+    @pytest.mark.parametrize("tensor_threshold", [False, True])
+    @pytest.mark.parametrize("override", [False, True])
+    @pytest.mark.parametrize("deterministic", [False, True])
+    def test_sampling(self, kind, tensor_threshold, override, deterministic):
+        # Exact binary probabilities avoid scan-rounding differences between calls.
+        row = torch.tensor([1, 2, 3, 4, 6, 8, 12, 28], device="cuda:0") / 64
+        probs = torch.stack([row, row.flip(0)])
+        defaults = {"top_k": 2, "top_p": 0.75, "min_p": 0.25}
+        replacements = {"top_k": 3, "top_p": 0.875, "min_p": 0.5}
+        if tensor_threshold:
+            for values in (defaults, replacements):
+                for key, value in values.items():
+                    values[key] = torch.full(
+                        (2,),
+                        value,
+                        device="cuda:0",
+                        dtype=torch.int32 if key == "top_k" else torch.float32,
+                    )
+        filters = {
+            "top_k": [TopK(top_k=defaults["top_k"])],
+            "top_p": [TopP(top_p=defaults["top_p"])],
+            "min_p": [MinP(min_p=defaults["min_p"])],
+            "joint": [
+                TopK(joint_topk_topp=True, top_k=defaults["top_k"]),
+                TopP(top_p=defaults["top_p"]),
+            ],
+        }
+        generator = torch.Generator("cuda:0").manual_seed(17)
+        indices = torch.tensor([1, 0, 1, 0], dtype=torch.int32, device="cuda:0")
+        pipe = LogitsPipe(
+            filters[kind]
+            + [
+                Sample(
+                    deterministic=deterministic, generator=generator, indices=indices
+                )
+            ],
+            input_type=TensorType.PROBS,
+        )
+        keys = ("top_k", "top_p") if kind == "joint" else (kind,)
+        thresholds = {key: defaults[key] for key in keys}
+        kwargs = {}
+        if override:
+            generator = torch.Generator("cuda:0").manual_seed(23)
+            indices = torch.tensor([0, 1, 0], dtype=torch.int32, device="cuda:0")
+            thresholds = {key: replacements[key] for key in keys}
+            kwargs = {**thresholds, "generator": generator, "indices": indices}
+        reference_generator = generator.clone_state()
+        reference = getattr(
+            flashinfer.sampling,
+            f"{'top_k_top_p' if kind == 'joint' else kind}_sampling_from_probs",
+        )
+        reference_options = {"filter_apply_order": "joint"} if kind == "joint" else {}
+
+        actual = pipe(probs, **kwargs)
+        expected = reference(
+            probs,
+            **thresholds,
+            **reference_options,
+            deterministic=deterministic,
+            generator=reference_generator,
+            indices=indices,
+        )
+
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(
+            generator.get_state(), reference_generator.get_state()
+        )
+
+
 class TestLogitsPipeVsSamplingOps:
     """Test LogitsPipe implementations against direct sampling operations"""
 
