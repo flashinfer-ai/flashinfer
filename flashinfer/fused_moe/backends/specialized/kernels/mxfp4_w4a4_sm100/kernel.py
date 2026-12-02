@@ -442,7 +442,16 @@ def _contract_rejection(
             return "routing_layout"
     else:
         return "routing_input_mode"
+    # Every tensor the call's mode consumes is on the layer's device
+    # (MoEActivationPack checks this when it is built; a pack changed later, or
+    # a direct call of the kernel, is checked here).
     tensors = [hidden, *(view[k] for k in _WEIGHT_KEYS)]
+    if mode == RoutingInputMode.FromLogits:
+        tensors.append(act.routing_logits)
+        if act.routing_bias is not None:
+            tensors.append(act.routing_bias)
+    else:
+        tensors += [act.topk_ids, act.topk_weights]
     if device.type != "cuda" or any(t.device != device for t in tensors):
         return "device"
     return None

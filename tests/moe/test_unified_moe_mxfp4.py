@@ -1478,6 +1478,35 @@ def test_w4a4_router_logits(ep, w4a4_stats):
 
 
 @w4a4_kernel
+def test_w4a4_routing_inputs_on_another_device_are_refused(w4a4_stats):
+    """Every routing tensor the call's mode reads must be on the layer's device:
+    a pack changed after it was built to hold a CPU bias, CPU top-k ids or CPU
+    weights is refused by the kernel's guard (the layer then has no backend for
+    the call) instead of reaching a launch."""
+    w1, w2 = _w4a4_experts(_GLM_E, _GLM_H, 512)
+    config = _w4a4_config(inter=512, tune_max_num_tokens=16, dsv3=True)
+    weights, key = _w4a4_weights(w1, w2, config, build=False)
+    assert key == "specialized"
+    layer = MoELayer(config)
+    x, ids, w = _w4a4_tokens(4, _GLM_H, _GLM_E, _GLM_K)
+    logits = torch.randn(4, _GLM_E, device="cuda")
+    bias = torch.zeros(_GLM_E, device="cuda", dtype=torch.bfloat16)
+    packs = [
+        (_w4a4_act(x, logits=logits, bias=bias), "routing_bias"),
+        (_w4a4_act(x, logits=logits, bias=bias), "routing_logits"),
+        (_w4a4_act(x, ids=ids, w=w), "topk_ids"),
+        (_w4a4_act(x, ids=ids, w=w), "topk_weights"),
+    ]
+    for act, name in packs:
+        setattr(act, name, getattr(act, name).cpu())
+        with pytest.raises(NotImplementedError):
+            layer(act, weights)
+    stats = w4a4_stats.stats()
+    assert stats["rejects"].get("device", 0) >= len(packs), stats["rejects"]
+    assert stats["dispatch_count"] == 0
+
+
+@w4a4_kernel
 @pytest.mark.parametrize(
     "num_tokens,logits",
     [(32768, False), (65536, False), (40000, True)],
