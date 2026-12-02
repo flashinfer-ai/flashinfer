@@ -4,6 +4,7 @@
 acceptance criterion), the device-free checks of the fingerprint and the cache key, and the "unsupported raises, nothing falls
 back" rule."""
 
+import copy
 import math
 
 import pytest
@@ -36,7 +37,9 @@ class Problem:
     the same keys packed along the token dimension (ragged). Every token's key at a given KV position is the same tensor in
     both layouts, so the paged and the ragged wrappers must give the same bits for the same token."""
 
-    def __init__(self, q_lens, kv_lens, Hq, Hkv, D, page, seed=0, device="cuda"):
+    def __init__(
+        self, q_lens, kv_lens, Hq, Hkv, D, page, seed=0, device="cuda", run_len=0
+    ):
         g = torch.Generator(device="cpu").manual_seed(seed)
         self.q_lens, self.kv_lens, self.Hq, self.Hkv, self.D, self.page = (
             list(q_lens),
@@ -77,6 +80,21 @@ class Problem:
         n_pages = [(L + page - 1) // page for L in kv_lens]
         pool_pages = sum(n_pages) + 7
         perm = torch.randperm(pool_pages, generator=g).tolist()
+        if run_len >= pool_pages:
+            perm = list(range(pool_pages))  # one run: the pool in order
+        elif run_len:
+            # a pool filled in runs: consecutive pages in chunks of 1 .. run_len pages, the chunks in a random order
+            cuts = [0]
+            while cuts[-1] < pool_pages:
+                cuts.append(
+                    min(
+                        pool_pages,
+                        cuts[-1]
+                        + int(torch.randint(1, run_len + 1, (1,), generator=g)),
+                    )
+                )
+            order = torch.randperm(len(cuts) - 1, generator=g).tolist()
+            perm = [pg for c in order for pg in range(cuts[c], cuts[c + 1])]
         self.kv_indices = torch.tensor(
             perm[: sum(n_pages)], dtype=torch.int32, device=device
         )
@@ -985,8 +1003,10 @@ def test_decode_batch_invariance_and_page_table_junk(D):
         assert torch.equal(bits(out1), bits(out8[i : i + 1])), i
 
 
-def _repack(p: Problem) -> Problem:
-    """Rebuild the paged pool of ``p`` from its ragged keys (after the ragged keys were replaced)."""
+def _repack(p: Problem, run_len=0, seed=None) -> Problem:
+    """Rebuild the paged pool of ``p`` from its ragged keys (after the ragged keys were replaced), with a page table in
+    chunks of 1 .. ``run_len`` consecutive pool pages in a random order (0: scattered; the pool's size or more: one run).
+    ``seed``: of the new page table (default: drawn from the global generator)."""
     fresh = Problem(
         p.q_lens,
         p.kv_lens,
@@ -994,7 +1014,8 @@ def _repack(p: Problem) -> Problem:
         p.Hkv,
         p.D,
         p.page,
-        seed=int(torch.randint(0, 1 << 30, (1,)).item()),
+        seed=int(torch.randint(0, 1 << 30, (1,)).item()) if seed is None else seed,
+        run_len=run_len,
     )
     fresh.q, fresh.k_rag, fresh.v_rag = p.q, p.k_rag, p.v_rag
     # rewrite the pool's live pages from the new ragged keys
@@ -1342,6 +1363,97 @@ def test_sliding_window_prefill_equals_decode():
     dec, last = run_decode(pr, window_left=600)
     assert torch.equal(bits(pre[last]), bits(dec))
     assert torch.equal(bits(pre), bits(run_ragged_prefill(pr, window_left=600)))
+
+
+def _nan_before(pr: Problem, lo: list) -> Problem:
+    """``pr`` with NaN K and V in every page of request ``r`` that lies wholly before key ``lo[r]`` (what a serving engine's null
+    block may hold once it replaces the pages before the window)."""
+    k, v = pr.k_nhd.clone(), pr.v_nhd.clone()
+    idx, ptr = pr.kv_indices.tolist(), pr.kv_indptr.tolist()
+    for r, lo_r in enumerate(lo):
+        pages = idx[ptr[r] : ptr[r] + lo_r // pr.page]
+        k[pages] = float("nan")
+        v[pages] = float("nan")
+    out = copy.copy(pr)
+    out.k_nhd, out.v_nhd = k, v
+    return out
+
+
+# requests whose window-start tile (128 keys) holds pages wholly before the window, for the first query token and the last
+_WIN_Q, _WIN_KV = [8, 1, 300], [1000, 1201, 2000]
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+@pytest.mark.parametrize("Hq,Hkv", [(8, 1), (32, 8), (32, 2)])
+def test_sliding_window_ignores_nan_pages_before_the_window(D, Hq, Hkv):
+    """A unit's first tile starts at the 128-key tile holding its window's first key, so it reads keys before the window; their
+    weight is +0 and their V rows are zeroed, so a NaN page there (flashinfer#10195) leaves the bits of the clean cache. Paged prefill
+    (one-warpgroup body) and decode (the Swaps body at g <= 8, the row body at g = 16), windows of 127 and 600 keys."""
+    pr = Problem(_WIN_Q, _WIN_KV, Hq, Hkv, D, 16, seed=31)
+    for win in (127, 600):
+        lo = [kv - q - win for q, kv in zip(_WIN_Q, _WIN_KV, strict=True)]
+        lo_dec = [kv - 1 - win for kv in _WIN_KV]
+        if win == 127:  # a whole page between the tile start and the window start
+            assert all(x // 16 * 16 > x // 128 * 128 for x in lo + lo_dec)
+        pre = run_paged_prefill(_nan_before(pr, lo), window_left=win)
+        assert torch.equal(bits(pre), bits(run_paged_prefill(pr, window_left=win)))
+        dec, _ = run_decode(_nan_before(pr, lo_dec), window_left=win)
+        assert torch.equal(bits(dec), bits(run_decode(pr, window_left=win)[0]))
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128])
+def test_paired_sliding_window_ignores_nan_pages_before_the_window(D):
+    """The paired placement streams one K / V tile range for two Q tiles of a request: the V rows before the earlier tile's window
+    are zeroed (flashinfer#10195), and the bits are the one-warpgroup body's on the clean cache."""
+    from dataclasses import replace
+
+    from flashinfer.attention.batch_invariant import engine
+    from flashinfer.attention.batch_invariant.swaps.operands import arch_smem_cap
+
+    big = arch_smem_cap(torch.device("cuda")) >= (300 << 10)
+    if not engine.Q2_RING[D][big]:
+        pytest.skip(f"the paired placement at D = {D} needs a 328 KB part")
+    cfg = replace(
+        engine.default_config(D=D),
+        softmax_wgs=2,
+        q2=True,
+        kv_slots=engine.Q2_RING[D][big],
+    )
+    pr = Problem(_WIN_Q, _WIN_KV, 32, 8, D, 16, seed=32)
+    for win in (127, 600):
+        lo = [kv - q - win for q, kv in zip(_WIN_Q, _WIN_KV, strict=True)]
+        bad = _nan_before(pr, lo)
+        planned = engine.plan_attention(
+            pr.qo_indptr,
+            pr.kv_indptr,
+            pr.kv_last,
+            32,
+            8,
+            D,
+            16,
+            win,
+            cfg,
+            None,
+            pr.device,
+            sm_count=1,
+        )
+        assert planned.plan.num_launch is not None  # paired
+        out = engine.run_attention(
+            planned,
+            bad.q,
+            bad.k_nhd,
+            bad.v_nhd,
+            bad.kv_indptr,
+            bad.kv_indices,
+            1.0 / math.sqrt(D),
+            win,
+            "NHD",
+            None,
+            cfg,
+        )
+        assert torch.equal(bits(out), bits(run_paged_prefill(pr, window_left=win)))
 
 
 def _paired_d128(engine):
@@ -4561,17 +4673,26 @@ def test_noncausal_member_kernels_have_their_own_names():
     from flashinfer.attention.batch_invariant.swaps import compile as swaps
 
     base = row.kernel_name(128, 4, 16, 4)
-    assert row.kernel_name(128, 4, 16, 4, causal=False) == base + "_nc"
+    assert row.kernel_name(128, 4, 16, 4, mask_mode="non_causal") == base + "_nc"
     assert row.kernel_name(128, 4, 16, 4, sinks=True) == base + "_sink"
-    assert row.kernel_name(128, 4, 16, 4, causal=False, sinks=True) == base + "_nc_sink"
+    assert (
+        row.kernel_name(128, 4, 16, 4, mask_mode="non_causal", sinks=True)
+        == base + "_nc_sink"
+    )
     args = (128, 8, 16, 8, False, 228 << 10, True)
     base = swaps.kernel_name(*args)
-    assert swaps.kernel_name(*args, causal=False) == base + "_nc"
-    assert swaps.kernel_name(*args, causal=False, sinks=True) == base + "_nc_sink"
+    assert swaps.kernel_name(*args, mask_mode="non_causal") == base + "_nc"
+    assert (
+        swaps.kernel_name(*args, mask_mode="non_causal", sinks=True)
+        == base + "_nc_sink"
+    )
     base = fixup.kernel_name(128, 4)
-    assert fixup.kernel_name(128, 4, causal=False) == base + "_nc"
+    assert fixup.kernel_name(128, 4, mask_mode="non_causal") == base + "_nc"
     assert fixup.kernel_name(128, 4, sinks=True) == base + "_sink"
-    assert fixup.kernel_name(128, 4, causal=False, sinks=True) == base + "_nc_sink"
+    assert (
+        fixup.kernel_name(128, 4, mask_mode="non_causal", sinks=True)
+        == base + "_nc_sink"
+    )
 
 
 @pytest.mark.cpu_only
@@ -5259,17 +5380,17 @@ def test_fixed_launch_kernels_have_their_own_names():
     # the mask mode, then the member, then the fixed launch: the order of the suffixes for the three kernel families
     from flashinfer.attention.batch_invariant import fixup
 
-    assert row.kernel_name(128, 4, 16, 4, causal=False, sinks=True, fixed=True) == (
-        "attn_d128_g4_p16_s4_w1_nc_sink_cg"
-    )
+    assert row.kernel_name(
+        128, 4, 16, 4, mask_mode="non_causal", sinks=True, fixed=True
+    ) == ("attn_d128_g4_p16_s4_w1_nc_sink_cg")
     assert swaps.kernel_name(
-        128, 8, 16, 8, False, 228 << 10, True, causal=False, fixed=True
+        128, 8, 16, 8, False, 228 << 10, True, mask_mode="non_causal", fixed=True
     ) == (plain + "_nc_cg")
     base = fixup.kernel_name(128, 4)
     assert fixup.kernel_name(128, 4, fixed=True) == base + "_cg"
-    assert fixup.kernel_name(128, 4, causal=False, sinks=True, fixed=True) == (
-        base + "_nc_sink_cg"
-    )
+    assert fixup.kernel_name(
+        128, 4, mask_mode="non_causal", sinks=True, fixed=True
+    ) == (base + "_nc_sink_cg")
 
 
 def test_planner_fixed_capacity_budget():
@@ -5399,7 +5520,7 @@ def test_planner_decode_arrays_equal_the_reference():
             grid_search=rng.random() < 0.5,
             unit_budget=rng.choice([0, 1, 64, 4 * sm, 10**9]),
             row_budget=rng.choice([-1, 0, 100, 5000]),
-            causal=causal,
+            mask_mode="causal" if causal else "non_causal",
         )
         page = 16
         pages = [-(-L // page) for L in kv_lens]
@@ -5483,7 +5604,7 @@ def test_planner_decode_arrays_equal_the_reference():
                 D,
                 null_requests=null,
                 kv_indptr=np.array(indptr),
-                **dict(opts, causal=not causal),
+                **dict(opts, mask_mode="non_causal" if causal else "causal"),
             )
             tpt = 128 // (Hq // Hkv)
             tile_ends = [
@@ -5753,12 +5874,18 @@ GRAPH_STEPS = (
         (64, 8, 8, 2, 16),
         (128, 32, 8, 4, 16),
         (256, 32, 8, 3, 1),
+        (128, 16, 8, 1, 1),
+        (64, 16, 8, 1, 2),
+        (256, 16, 8, 1, 4),
+        (128, 32, 8, 4, 1),
     ],
 )
 def test_cuda_graph_decode_replan_equals_eager(D, Hq, Hkv, q_len, page):
     """``use_cuda_graph=True`` on the decode wrapper: one capture of ``run()``, then replans with changing KV lengths (through
     ``plan``, ``fast_decode_plan`` and the ``begin_forward`` partial) each followed by a replay, give the bits of an eager
-    wrapper on the same batch -- the Swaps body (at most 8 live rows per unit) and the row body, pages of 1 and 16."""
+    wrapper on the same batch -- the Swaps body (at most 8 live rows per unit) and the row body, pages of 1 to 16 (the pool's
+    page table is a random permutation with junk pages in between: token-pool indices; pages of at most 4 keys take the split
+    placement of the K / V boxes in both bodies)."""
     pr = Problem([1, 1, 1], [5120, 5120, 5120], Hq, Hkv, D, page, seed=11)
     gd = _GraphDecode(pr, q_len)
     fixed = None
@@ -5813,7 +5940,7 @@ def test_cuda_graph_fixed_launch_unit_kinds_and_budget(D, q_len):
             workspace(dev),
             dev,
             unit_cap=unit_cap,
-            causal=True,
+            mask_mode="causal",
         )
         if walkers and not fixed.n_pad:
             continue  # the row body walks its units on the launch grid
@@ -6076,9 +6203,10 @@ def test_cuda_graph_frozen_shape_violations():
 @needs_device
 @pytest.mark.parametrize("D,q_len", [(128, 1), (256, 4)])
 def test_cuda_graph_replans_without_synchronization(D, q_len):
-    """A decode loop as serving engines run it: replan and replay step after step with no synchronisation in between (the
-    plan's table copies are asynchronous and stream-ordered with the replays). Every step's output, cloned on the stream,
-    equals the eager wrapper's."""
+    """A decode loop as serving engines run it: ``fast_decode_plan`` on host page tables and a replay, step after step
+    with no synchronisation in between (the plan's table copies are stream-ordered with the replays). The loop runs
+    under ``torch.cuda.set_sync_debug_mode("error")``, so a device readback in the replan would raise. Every step's
+    output, cloned on the stream, equals the eager wrapper's."""
     pr = Problem([1] * 4, [4200] * 4, 32, 8, D, 16, seed=18)
     gd = _GraphDecode(pr, q_len)
     gd.check([300, 40, 129, 2000])
@@ -6088,12 +6216,33 @@ def test_cuda_graph_replans_without_synchronization(D, q_len):
         for _ in range(24)
     ]
     steps[5][2] = steps[11][0] = steps[11][3] = 0  # padded slots come and go
+    # every step's page table on the host, built before anything is queued
+    tables = [tuple(t.cpu() for t in _prefix_tables(pr, kv_lens)) for kv_lens in steps]
+    opts = dict(
+        q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16, q_len_per_req=q_len
+    )
     outs = []
-    for i, kv_lens in enumerate(steps):
-        gd.plan(kv_lens, ("fast", "partial", "plan")[i % 3])
-        gd.out.fill_(3.0)
-        gd.graph.replay()
-        outs.append(gd.out.clone())
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        for indptr, idx, last in tables:
+            flashinfer.decode.fast_decode_plan(
+                gd.w,
+                indptr,
+                idx,
+                last,
+                pr.Hq,
+                pr.Hkv,
+                pr.D,
+                pr.page,
+                global_override_indptr_cpu=indptr,
+                **opts,
+            )
+            gd.out.fill_(3.0)
+            gd.graph.replay()
+            outs.append(gd.out.clone())
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
     torch.cuda.synchronize()
     for kv_lens, out in zip(steps, outs, strict=True):
         rows, ref = _eager_decode(pr, gd.q, kv_lens, q_len)
@@ -6280,7 +6429,10 @@ class _GraphPrefill:
             live = self.lse[:, :total] if self.hn else self.lse[:total]
             if ref is not None:
                 assert torch.equal(bits(live), bits(ref_lse)), (q_lens, kv_lens)
-            if not self.hn:
+            if self.hn:
+                # one transposed copy rewrites the whole buffer: zeros beyond the plan, whatever earlier plans held
+                assert not bits(self.lse[:, total:]).any(), (q_lens, kv_lens)
+            else:
                 assert bool((self.lse[total:] == self.JUNK).all()), (q_lens, kv_lens)
         return self.w._batch_invariant._planned.plan
 
@@ -6309,13 +6461,17 @@ PREFILL_GRAPH_STEPS = (
         (128, 8, 8, 1),
         (64, 8, 8, 16),
         (128, 64, 8, 16),
+        (128, 16, 8, 1),
+        (64, 16, 8, 2),
+        (256, 16, 8, 4),
     ],
 )
 def test_cuda_graph_prefill_replan_equals_eager(D, Hq, Hkv, page):
     """``use_cuda_graph=True`` on the paged prefill wrapper: one capture of ``run()`` over capacity-shaped ``q`` / ``out``,
     then plans that change every slot's query and KV lengths (zero-length slots, prefixes growing across chunks, Q tiles
     of 128 rows and more, a full and a nearly empty bucket) each followed by a replay, give the bits of an eager wrapper
-    on the same batch in the planned rows and leave the rows beyond untouched."""
+    on the same batch in the planned rows and leave the rows beyond untouched. The page table is a random permutation of the
+    pool (token-pool indices at page size 1); pages of at most 4 keys take the split placement of the K / V boxes."""
     pr = Problem([1] * 4, [3000] * 4, Hq, Hkv, D, page, seed=21)
     gp = _GraphPrefill(pr, 700)
     for q_lens, kv_lens in PREFILL_GRAPH_STEPS:
@@ -6396,7 +6552,7 @@ def test_cuda_graph_prefill_fixed_launch_unit_kinds_and_budget(D):
             dev,
             unit_cap=unit_cap,
             max_rows=max_rows,
-            causal=True,
+            mask_mode="causal",
         )
         indptr_buf = torch.zeros(4, dtype=torch.int32, device=dev)
         indices_buf = torch.zeros(pr.kv_indices.numel(), dtype=torch.int32, device=dev)
@@ -6457,14 +6613,16 @@ def test_cuda_graph_prefill_fixed_launch_unit_kinds_and_budget(D):
 @needs_device
 @pytest.mark.parametrize("D", [64, 128, 256])
 @pytest.mark.parametrize("layout", ["NH", "HN"])
-def test_cuda_graph_prefill_lse_and_sinks_replay(D, layout):
-    """The LSE member (base e, both layouts) and the sink member of a prefill wrapper under replan and replay: the caller's
-    LSE buffer and sinks tensor are captured by address, the sinks are read in place, and the planned rows equal the eager
-    wrapper's ``(out, lse)``."""
+@pytest.mark.parametrize("base", ["log2", "ln"])
+def test_cuda_graph_prefill_lse_and_sinks_replay(D, layout, base):
+    """The LSE member (both bases, both layouts) and the sink member of a prefill wrapper under replan and replay: the
+    caller's LSE buffer and sinks tensor are captured by address, the sinks are read in place, and the planned rows equal
+    the eager wrapper's ``(out, lse)``. Beyond a plan's rows the ``"NH"`` buffer is untouched and the ``"HN"`` buffer,
+    which one transposed copy rewrites whole, holds zeros -- also after a longer plan had written those rows."""
     pr = Problem([1] * 3, [3000] * 3, 32, 8, D, 16, seed=24)
     first, second = sink_logits(pr, seed=5), sink_logits(pr, seed=6)
     sinks = first.clone()
-    lse = dict(lse_base="ln", lse_layout=layout)
+    lse = dict(lse_base=base, lse_layout=layout)
     gp = _GraphPrefill(pr, 500, lse=lse, sinks=sinks)
     for q_lens, kv_lens, values in (
         ([200, 250, 50], [300, 1200, 150], first),
@@ -6499,8 +6657,9 @@ def test_cuda_graph_prefill_uniform_window_and_chunked(D):
 
 @needs_device
 def test_cuda_graph_prefill_replans_without_synchronization():
-    """A sequence of prefill plans and replays with no synchronisation in between: every step's planned rows, cloned on the
-    stream, equal the eager wrapper's."""
+    """A sequence of prefill plans on host metadata and replays with no synchronisation in between, under
+    ``torch.cuda.set_sync_debug_mode("error")`` (a device readback in a plan after the first would raise): every step's
+    planned rows, cloned on the stream, equal the eager wrapper's."""
     pr = Problem([1] * 4, [3000] * 4, 32, 8, 128, 16, seed=27)
     gp = _GraphPrefill(pr, 600)
     gp.check([300, 100, 150, 50], [300, 1200, 150, 2600])
@@ -6515,11 +6674,25 @@ def test_cuda_graph_prefill_replans_without_synchronization():
             )
         ]
         steps.append((ql, kv))
-    outs = []
+    # every step's metadata on the host, built before anything is queued
+    tables = []
     for q_lens, kv_lens in steps:
-        gp.plan(q_lens, kv_lens)
-        gp.launch()
-        outs.append(gp.out.clone())
+        qo = torch.tensor(
+            [sum(q_lens[:b]) for b in range(len(q_lens) + 1)], dtype=torch.int32
+        )
+        tables.append((qo, *(t.cpu() for t in _prefix_tables(pr, kv_lens))))
+    opts = dict(causal=True, q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16)
+    outs = []
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        for step in tables:
+            gp.w.plan(*step, pr.Hq, pr.Hkv, pr.D, pr.page, **opts)
+            gp.out.fill_(gp.JUNK)
+            gp.graph.replay()
+            outs.append(gp.out.clone())
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
     torch.cuda.synchronize()
     for (q_lens, kv_lens), out in zip(steps, outs, strict=True):
         total = sum(q_lens)
@@ -7306,3 +7479,2949 @@ def test_cuda_graph_buffers_over_the_fixed_tables_are_refused(kind):
         g.check([300, 40, 129])
     else:
         g.check([10, 7, 30], [300, 40, 129])
+
+
+# ------------------------------------------------------------------------------------------------------ small pages
+def test_split_placement_rule_and_kernel_names():
+    """The split placement of the K / V boxes is a function of the page size alone (pages of at most 4 keys of a paged pool,
+    never the ragged pool) and part of a kernel's name, so a kernel built for one placement is never loaded for the other."""
+    from flashinfer.attention.batch_invariant.blocks import compile as row
+    from flashinfer.attention.batch_invariant.blocks.operands import split_pages
+    from flashinfer.attention.batch_invariant.swaps import compile as swaps
+
+    assert [p for p in (1, 2, 4, 8, 16, 32, 64, 128) if split_pages(p)] == [1, 2, 4]
+    assert not any(split_pages(p, True) for p in (1, 2, 4, 8, 16, 32, 64, 128))
+    assert row.kernel_name(128, 2, 1, 4) == "attn_d128_g2_p1_s4_w1_spr"
+    assert row.kernel_name(128, 2, 4, 4, fixed=True) == "attn_d128_g2_p4_s4_w1_sp_cg"
+    assert row.kernel_name(128, 2, 8, 4) == "attn_d128_g2_p8_s4_w1"
+    assert row.kernel_name(128, 2, 128, 4, ragged=True) == "attn_d128_g2_p128_s4_w1_rg"
+    assert swaps.kernel_name(128, 2, 1, 8) == "attn_swaps_d128_g2_p1_n8_spr"
+    assert (
+        swaps.kernel_name(128, 2, 2, 8, fixed=True) == "attn_swaps_d128_g2_p2_n8_spr_cg"
+    )
+    assert swaps.kernel_name(128, 2, 8, 8) == "attn_swaps_d128_g2_p8_n8"
+    assert (
+        row.kernel_name(128, 2, 1, 4, mask_mode="non_causal")
+        == "attn_d128_g2_p1_s4_w1_spr_nc"
+    )
+    assert (
+        row.kernel_name(128, 2, 4, 4, mask_mode="non_causal", sinks=True, fixed=True)
+        == "attn_d128_g2_p4_s4_w1_sp_nc_sink_cg"
+    )
+    assert (
+        swaps.kernel_name(128, 2, 2, 8, mask_mode="non_causal", fixed=True)
+        == "attn_swaps_d128_g2_p2_n8_spr_nc_cg"
+    )
+    # one name per (placement, fixed launch, sinks, mask mode) combination, in both bodies
+    flags = (False, True)
+    combos = [
+        (p, dict(fixed=f, sinks=s, mask_mode=m))
+        for p in (1, 4, 8)
+        for f in flags
+        for s in flags
+        for m in ("causal", "non_causal")
+    ]
+    assert len({row.kernel_name(128, 2, p, 4, **kw) for p, kw in combos}) == 24
+    assert len({swaps.kernel_name(128, 2, p, 8, **kw) for p, kw in combos}) == 24
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+@pytest.mark.parametrize("page", [1, 2, 4])
+def test_small_pages_scattered_prefill_decode_chunked(D, page):
+    """Pages of 1, 2 and 4 keys with scattered page indices (a token pool: the page table is a random permutation of a pool with
+    junk pages in between), two query heads per KV head: the paged prefill gives the bits of the ragged prefill (whose K / V
+    load is one box per half: the split placement delivers the same bytes), in both pool layouts; the decode step of a
+    request's last token and a chunked prefill of its last tokens give that prefill's rows; and a request alone, in another
+    pool and page order, gives the bits it has in the batch."""
+    q_lens = kv_lens = [700, 1300, 257, 129, 31]
+    pr = Problem(q_lens, kv_lens, 16, 8, D, page, seed=41)
+    full = bits(run_paged_prefill(pr))
+    assert torch.equal(full, bits(run_ragged_prefill(pr)))
+    assert torch.equal(full, bits(run_paged_prefill(pr, "HND")))
+    rows = [
+        slice(int(pr.qo_indptr[i]), int(pr.qo_indptr[i + 1]))
+        for i in range(len(q_lens))
+    ]
+    kv_rows = [
+        slice(int(pr.kv_indptr_rag[i]), int(pr.kv_indptr_rag[i + 1]))
+        for i in range(len(q_lens))
+    ]
+    # decode: every request's last token over all its keys (the Swaps body: two live rows per unit)
+    for layout in ("NHD", "HND"):
+        dec, last = run_decode(pr, layout)
+        assert torch.equal(bits(dec), full[last]), layout
+    # chunked prefill: the last tokens of every request over all its keys
+    tail = [200, 513, 129, 1, 31]
+    ch = Problem(tail, kv_lens, 16, 8, D, page, seed=42)
+    ch.q = torch.cat(
+        [pr.q[rows[i]][q_lens[i] - tail[i] :] for i in range(len(tail))]
+    ).contiguous()
+    ch.k_rag, ch.v_rag = pr.k_rag.clone(), pr.v_rag.clone()
+    ch = _repack(ch)
+    out_ch = bits(run_paged_prefill(ch))
+    off = 0
+    for i, n in enumerate(tail):
+        assert torch.equal(out_ch[off : off + n], full[rows[i]][q_lens[i] - n :]), i
+        off += n
+    # a request alone, in a fresh pool and page order, and the batch in another order
+    for i in (1, 3):
+        one = Problem([q_lens[i]], [kv_lens[i]], 16, 8, D, page, seed=43 + i)
+        one.q = pr.q[rows[i]].clone()
+        one.k_rag, one.v_rag = (
+            pr.k_rag[kv_rows[i]].clone(),
+            pr.v_rag[kv_rows[i]].clone(),
+        )
+        one = _repack(one)
+        assert torch.equal(bits(run_paged_prefill(one)), full[rows[i]]), i
+        dec1, _ = run_decode(one)
+        assert torch.equal(bits(dec1), full[rows[i]][-1:]), i
+    perm = [4, 2, 0, 3, 1]
+    pp = Problem(
+        [q_lens[i] for i in perm], [kv_lens[i] for i in perm], 16, 8, D, page, seed=47
+    )
+    pp.q = torch.cat([pr.q[rows[i]] for i in perm]).contiguous()
+    pp.k_rag = torch.cat([pr.k_rag[kv_rows[i]] for i in perm]).contiguous()
+    pp.v_rag = torch.cat([pr.v_rag[kv_rows[i]] for i in perm]).contiguous()
+    pp = _repack(pp)
+    permuted = bits(run_paged_prefill(pp))
+    off = 0
+    for i in perm:
+        assert torch.equal(permuted[off : off + q_lens[i]], full[rows[i]]), i
+        off += q_lens[i]
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+@pytest.mark.parametrize("page", [1, 2, 4])
+@pytest.mark.parametrize("run_len", [3, 40, 100000])
+def test_small_pages_runs_of_consecutive_pages(D, page, run_len):
+    """Small pages whose indices come in runs of consecutive pool pages (a pool filled in order: short runs, long runs, one run
+    per pool): groups of 8 keys on consecutive pages load as one box, the others page by page, and the bits are those of the
+    same keys in a scattered pool and of the ragged layout -- prefill in both pool layouts, decode, and the fixed launch under
+    ``use_cuda_graph=True``."""
+    q_lens = kv_lens = [700, 1300, 257, 129, 31]
+    pr = Problem(q_lens, kv_lens, 16, 8, D, page, seed=51, run_len=run_len)
+    ref = bits(run_ragged_prefill(pr))
+    assert torch.equal(bits(run_paged_prefill(pr)), ref)
+    assert torch.equal(bits(run_paged_prefill(pr, "HND")), ref)
+    scattered = _repack(pr)  # the same keys behind a random page table
+    assert torch.equal(bits(run_paged_prefill(scattered)), ref)
+    dec, last = run_decode(pr)
+    assert torch.equal(bits(dec), ref[last])
+    dec_s, _ = run_decode(scattered)
+    assert torch.equal(bits(dec_s), ref[last])
+    # the fixed-launch kernels on the same tables
+    ws = workspace(pr.device)
+    n = len(kv_lens)
+    w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        ws,
+        "NHD",
+        batch_invariant=True,
+        use_cuda_graph=True,
+        paged_kv_indptr_buffer=torch.zeros(n + 1, dtype=torch.int32, device=pr.device),
+        paged_kv_indices_buffer=torch.zeros(
+            pr.kv_indices.numel(), dtype=torch.int32, device=pr.device
+        ),
+        paged_kv_last_page_len_buffer=torch.zeros(
+            n, dtype=torch.int32, device=pr.device
+        ),
+    )
+    w.plan(
+        pr.kv_indptr,
+        pr.kv_indices,
+        pr.kv_last,
+        pr.Hq,
+        pr.Hkv,
+        pr.D,
+        pr.page,
+        q_data_type=torch.bfloat16,
+        kv_data_type=torch.bfloat16,
+    )
+    assert torch.equal(bits(w.run(pr.q[last].contiguous(), pr.cache("NHD"))), ref[last])
+
+
+def _small_page_kernels(names, fixed=False):
+    """The attention kernels among ``names`` that load a paged pool (the ragged pool and the fixup have no page boxes), of the
+    fixed launch or of the eager one."""
+    return [
+        n
+        for n in names
+        if not n.startswith("attn_fixup_")
+        and "_rg" not in n
+        and n.endswith("_cg") is fixed
+    ]
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+@pytest.mark.parametrize("page", [1, 2, 4])
+@pytest.mark.parametrize("run_len", [0, 40, 100000])
+def test_small_pages_noncausal_prefill_decode_invariance(D, page, run_len, monkeypatch):
+    """The non-causal class over pages of 1, 2 and 4 keys, two query heads per KV head, with scattered page indices and with
+    indices in runs of consecutive pool pages: the paged prefill gives the bits of the ragged prefill in both pool layouts
+    and the values of fp32 non-causal attention; the multi-token decode step (``is_causal=False``) of a request's last
+    tokens gives that prefill's rows; a request alone and the batch in another order, each in a fresh scattered pool, give
+    the bits they have in the batch. The paged kernels are the non-causal ones of the split placement, by name."""
+    names = _record_kernel_names(monkeypatch)
+    q_lens, kv_lens = [300, 1000, 64, 8, 40], [700, 1300, 257, 129, 17]
+    pr = Problem(q_lens, kv_lens, 16, 8, D, page, seed=61, run_len=run_len)
+    out = run_paged_prefill(pr, causal=False)
+    ref = reference_noncausal(pr)
+    assert (out.float() - ref).abs().max().item() < 2e-2 + 1e-2 * ref.abs().max().item()
+    full = bits(out)
+    assert torch.equal(full, bits(run_ragged_prefill(pr, causal=False)))
+    assert torch.equal(full, bits(run_paged_prefill(pr, "HND", causal=False)))
+    rows = [
+        slice(int(pr.qo_indptr[i]), int(pr.qo_indptr[i + 1]))
+        for i in range(len(q_lens))
+    ]
+    kv_rows = [
+        slice(int(pr.kv_indptr_rag[i]), int(pr.kv_indptr_rag[i + 1]))
+        for i in range(len(q_lens))
+    ]
+    # multi-token decode: the Swaps body (8 and 16 live rows per unit) and the row body (64 live rows per unit)
+    for q_len, layout in ((4, "NHD"), (8, "HND"), (32, "NHD")):
+        sel = [i for i, n in enumerate(q_lens) if n >= q_len]
+        sub = Problem(
+            [q_lens[i] for i in sel], [kv_lens[i] for i in sel], 16, 8, D, page, seed=62
+        )
+        sub.q = torch.cat([pr.q[rows[i]] for i in sel]).contiguous()
+        sub.k_rag = torch.cat([pr.k_rag[kv_rows[i]] for i in sel]).contiguous()
+        sub.v_rag = torch.cat([pr.v_rag[kv_rows[i]] for i in sel]).contiguous()
+        sub = _repack(sub, run_len)
+        dec, _ = run_decode_noncausal(sub, q_len, layout)
+        want = torch.cat([full[rows[i]][q_lens[i] - q_len :] for i in sel])
+        assert torch.equal(bits(dec), want), (q_len, layout)
+    # a request alone, in a fresh pool and page order, and the batch in another order
+    for i in (1, 4):
+        one = Problem([q_lens[i]], [kv_lens[i]], 16, 8, D, page, seed=63 + i)
+        one.q = pr.q[rows[i]].clone()
+        one.k_rag, one.v_rag = (
+            pr.k_rag[kv_rows[i]].clone(),
+            pr.v_rag[kv_rows[i]].clone(),
+        )
+        one = _repack(one)
+        assert torch.equal(bits(run_paged_prefill(one, causal=False)), full[rows[i]]), i
+        dec1, _ = run_decode_noncausal(one, 8)
+        assert torch.equal(bits(dec1), full[rows[i]][-8:]), i
+    perm = [4, 2, 0, 3, 1]
+    pp = Problem(
+        [q_lens[i] for i in perm], [kv_lens[i] for i in perm], 16, 8, D, page, seed=67
+    )
+    pp.q = torch.cat([pr.q[rows[i]] for i in perm]).contiguous()
+    pp.k_rag = torch.cat([pr.k_rag[kv_rows[i]] for i in perm]).contiguous()
+    pp.v_rag = torch.cat([pr.v_rag[kv_rows[i]] for i in perm]).contiguous()
+    pp = _repack(pp)
+    permuted = bits(run_paged_prefill(pp, causal=False))
+    off = 0
+    for i in perm:
+        assert torch.equal(permuted[off : off + q_lens[i]], full[rows[i]]), i
+        off += q_lens[i]
+    paged = _small_page_kernels(names)
+    # the row body's split placement, or the gather body where the units are the Swaps path's
+    placement = "_spr_" if page <= 2 else "_sp_"
+    assert all(f"_p{page}_" in n and (placement in n or "_ga_" in n) for n in paged), (
+        names
+    )
+    assert {n.split("_")[1] for n in paged} == {"swaps", f"d{D}"}, names
+    assert all("_nc" in n for n in names), names
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+@pytest.mark.parametrize("page", [1, 2, 4])
+@pytest.mark.parametrize("run_len", [0, 40])
+def test_small_pages_noncausal_cuda_graph_replan_equals_eager(
+    D, page, run_len, monkeypatch
+):
+    """The non-causal class under ``use_cuda_graph=True`` over pages of 1, 2 and 4 keys (scattered indices, and runs of
+    consecutive pool pages), two query heads per KV head: a multi-token decode wrapper (the Swaps body) and a paged prefill
+    wrapper (the row body), each captured once, give the bits of an eager non-causal wrapper after every replan -- through
+    ``plan``, ``fast_decode_plan`` and the ``begin_forward`` partial, with requests without keys and slots without rows.
+    The fixed launches run the non-causal kernels of the split placement, by name."""
+    names = _record_kernel_names(monkeypatch)
+    pr = Problem([1] * 4, [3000] * 4, 16, 8, D, page, seed=81, run_len=run_len)
+    gd = _GraphDecode(pr, 4)
+    gd.is_causal = False
+    for kv_lens, how in (
+        ([300, 40, 129, 2100], "plan"),
+        ([3000, 1500, 700, 5], "fast"),
+        ([513, 0, 64, 2049], "partial"),
+        ([2, 1, 3000, 0], "fast"),
+        ([1024, 512, 2600, 77], "plan"),
+    ):
+        gd.check(kv_lens, how)
+        assert gd.w._batch_invariant._planned.causal is False, (kv_lens, how)
+    assert gd.w._batch_invariant._fixed.n_pad
+    gp = _GraphPrefill(pr, 700)
+    gp.causal = False
+    for q_lens, kv_lens in (
+        ([300, 200, 150, 50], [300, 1200, 150, 2600]),
+        ([5, 0, 130, 0], [3000, 0, 7, 0]),
+        ([129, 1, 0, 33], [1, 3000, 77, 545]),
+        ([0, 700, 0, 0], [0, 2049, 0, 0]),
+        ([257, 64, 250, 129], [1025, 512, 3000, 513]),
+    ):
+        gp.check(q_lens, kv_lens)
+        assert gp.w._batch_invariant._planned.causal is False, (q_lens, kv_lens)
+    assert gp.w._batch_invariant._fixed.n_pad == 0
+    placement = "_spr_" if page <= 2 else "_sp_"
+    launched = _small_page_kernels(names, fixed=True)
+    assert {n.split("_")[1] for n in launched} == {"swaps", f"d{D}"}, names
+    assert all(
+        (placement in n or "_ga_" in n) and n.endswith("_nc_cg") for n in launched
+    ), names
+    assert all("_nc" in n for n in names), names
+
+
+@needs_device
+@pytest.mark.parametrize("D", [128, 256])
+def test_cuda_graph_fixup_capacity_with_slots_without_keys(D):
+    """The fixup capacity of a decode launch bounds the groups of any plan that fits the unit capacity, not only of plans
+    with every slot live: with two of three slots without keys, the one live request's units all split into fixup groups
+    within a unit capacity that the full batch's fused units alone would exhaust."""
+    from dataclasses import replace
+
+    from flashinfer.attention.batch_invariant import engine
+
+    pr = Problem([1, 1, 1], [3000, 3000, 3000], 32, 8, D, 16, seed=51)
+    dev = pr.device
+    k, v = pr.cache("NHD")
+    q = pr.q[:3].contiguous()
+    cfg = replace(engine.default_config(D=D), split_policy="split", merge="fixup")
+    fixed = engine.FixedLaunch(
+        3, 1, 32, 8, D, 16, cfg, workspace(dev), dev, unit_cap=24, mask_mode="causal"
+    )
+    assert fixed.unit_cap == 24 and fixed.fixup_cap >= 8
+    qo = torch.arange(4, dtype=torch.int32)
+    indptr, idx, last = _prefix_tables(pr, [1025, 0, 0])
+    planned = engine.plan_attention(
+        qo, indptr, last, 32, 8, D, 16, config=cfg, fixed=fixed
+    )
+    plan = planned.plan
+    assert plan.num_units == 24 and plan.num_fixup_groups == 8
+    out = torch.full_like(q, 3.0)
+    engine.run_attention(planned, q, k, v, indptr, idx, 1.0 / math.sqrt(D), out=out)
+    torch.cuda.synchronize()
+    ref = engine.attention_paged(
+        q[:1], k, v, qo[:2].to(dev), indptr[:2], idx, last[:1], config=cfg
+    )
+    assert torch.equal(bits(out[:1]), bits(ref)) and not bits(out[1:]).any()
+
+
+@needs_device
+def test_cuda_graph_prefill_first_plan_without_rows():
+    """A prefill wrapper without ``max_total_num_rows`` takes its row capacity from its first plan: a first plan without
+    any query row gives a launch of no capacity (no fixup either), and a later plan with rows is refused as beyond it."""
+    pr = Problem([1] * 3, [3000] * 3, 32, 8, 128, 16, seed=52)
+    gp = _GraphPrefill(pr, 400, declare=False)
+    gp.plan([0, 0, 0], [0, 0, 0])
+    fixed = gp.w._batch_invariant._fixed
+    assert (fixed.max_rows, fixed.rows_max, fixed.fixup_cap, fixed.fixup_grid_y) == (
+        0,
+        0,
+        0,
+        0,
+    )
+    gp.plan([0, 0, 0], [300, 0, 40])
+    with pytest.raises(ValueError):
+        gp.plan([1, 0, 0], [300, 0, 40])
+
+
+@needs_device
+@pytest.mark.parametrize("with_sinks", [False, True])
+def test_decode_request_whose_pages_hold_no_key(with_sinks):
+    """A decode request with a page and a last-page length of zero has no key, like one without pages: it is a null
+    request in an eager run (its rows are filled, not left as they were) and under ``use_cuda_graph=True``, with the
+    same rows either way."""
+    pr = Problem([1] * 4, [3000] * 4, 32, 8, 128, 16, seed=53)
+    cache = pr.cache("NHD")
+    sinks = sink_logits(pr, seed=4) if with_sinks else None
+    run_kw = dict(return_lse=True, **(dict(sinks=sinks) if with_sinks else {}))
+    indptr, idx, last = _prefix_tables(pr, [300, 16, 129, 64])
+    last[1] = 0  # one page, none of its keys
+    kv_lens = [300, 0, 129, 64]
+    g = torch.Generator(device="cpu").manual_seed(8)
+    q = (torch.randn(4, pr.Hq, pr.D, generator=g) * 1.5).to(torch.bfloat16)
+    q = q.to(pr.device)
+    opts = dict(q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16)
+    w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        workspace(pr.device), "NHD", batch_invariant=True
+    )
+    w.plan(indptr, idx, last, pr.Hq, pr.Hkv, pr.D, pr.page, **opts)
+    assert w._batch_invariant._planned.null_rows.tolist() == [1]
+    out = torch.full_like(q, 3.0)
+    lse = torch.full((4, pr.Hq), 3.0, device=pr.device)
+    w.run(q, cache, out=out, lse=lse, **run_kw)
+    rows, ref = _eager_decode(pr, q, kv_lens, 1, run_kw=run_kw)
+    assert torch.equal(bits(out[rows]), bits(ref[0]))
+    assert torch.equal(bits(lse[rows]), bits(ref[1]))
+    assert not bits(out[1]).any()
+    if with_sinks:
+        assert torch.equal(bits(lse[1]), bits(_sink_only_lse(sinks)))
+    else:
+        assert bool((lse[1] == float("-inf")).all())
+    gd = _GraphDecode(pr, 1, lse=True, sinks=sinks)
+    gd.q = q
+    gd.w.plan(indptr, idx, last, pr.Hq, pr.Hkv, pr.D, pr.page, **opts)
+    g_out, g_lse = gd.replay()
+    assert torch.equal(g_out, bits(out)) and torch.equal(g_lse, bits(lse))
+
+
+def test_array_planner_keeps_its_own_query_lengths():
+    """The array planner's shortcut for a batch of the previous plan's shape compares query lengths too: a caller that
+    reuses its length array for the next batch gets that batch's tables, not the previous plan's with new KV lengths."""
+    import numpy as np
+
+    from flashinfer.attention.batch_invariant import plan as P
+
+    q_lens = np.array([1, 2], dtype=np.int64)
+    kv_lens = np.array([128, 128], dtype=np.int64)
+    first = P.build_array_plan(q_lens, kv_lens, 8, 8, 128, mask_mode="non_causal")
+    q_lens[:] = [2, 1]
+    again = P.build_array_plan(
+        q_lens, kv_lens, 8, 8, 128, mask_mode="non_causal", previous=first
+    )
+    fresh = P.build_array_plan(
+        np.array([2, 1]), kv_lens, 8, 8, 128, mask_mode="non_causal"
+    )
+    assert again.desc == fresh.desc and again.desc != first.desc
+    assert [d[P.F_QBASE] for d in again.desc[-8:]] == [2] * 8
+
+
+@needs_device
+@pytest.mark.parametrize("kind", ["decode", "prefill"])
+def test_cuda_graph_failed_first_plan_leaves_the_wrapper_unplanned(kind, monkeypatch):
+    """A first plan of a ``use_cuda_graph=True`` wrapper that fails inside the planner leaves nothing behind: no fixed
+    launch and no row capacity, so the next plan is the wrapper's first, with its own options and rows."""
+    from flashinfer.attention.batch_invariant import engine
+
+    pr = Problem([1] * 3, [3000] * 3, 32, 8, 128, 16, seed=54)
+    g = (
+        _GraphDecode(pr, 1)
+        if kind == "decode"
+        else _GraphPrefill(pr, 400, declare=False)
+    )
+    real = engine.plan_attention
+
+    def failing(*args, **kw):
+        raise RuntimeError("planner failure")
+
+    monkeypatch.setattr(engine, "plan_attention", failing)
+    with pytest.raises(RuntimeError, match="planner failure"):
+        if kind == "decode":
+            g.plan([300, 40, 129])
+        else:
+            g.plan([10, 7, 30], [300, 40, 129])
+    d = g.w._batch_invariant
+    assert d._fixed is None and d._frozen_plan is None and d._planned is None
+    assert kind == "decode" or d._max_rows is None
+    monkeypatch.setattr(engine, "plan_attention", real)
+    if kind == "decode":
+        g.check([3000, 1500, 700])
+    else:
+        g.check([100, 200, 90], [300, 3000, 129])  # more rows than the failed plan had
+
+
+# ------------------------------------------------------------------------------------------------------ custom masks
+# The explicit-key-set class behind ``custom_mask`` / ``packed_custom_mask`` on the two prefill wrappers.
+def _random_masks(pr: Problem, seed=0, density=0.5):
+    """One boolean ``(q_len, kv_len)`` mask per request (CPU), with the structures the class must get right: rows without a
+    visible key, a tile and a chunk without one inside the range, and rows whose only key sits on a tile or chunk boundary
+    (written after the bulk edits, so that each keeps exactly its one key)."""
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    masks = []
+    for ql, kl in zip(pr.q_lens, pr.kv_lens, strict=True):
+        m = torch.rand(ql, kl, generator=g) < density
+        if kl > 300:
+            m[: ql // 2, 128:256] = (
+                False  # tile 1 absent for the first half of the rows
+            )
+        if kl > 1100:
+            m[ql // 3 :, 512:1024] = False  # chunk 1 absent for the later rows
+        if ql > 140:
+            m[130:140] = True  # rows of the second Q tile that see every key
+        if ql >= 8:
+            m[1] = False  # no visible key
+            m[2] = False
+            m[2, kl - 1] = True  # the last key alone
+            m[3] = False
+            m[3, 0] = True  # the first key alone
+            for i, k in ((4, 127), (5, 128), (6, 511), (7, 512)):
+                m[i] = False
+                m[i, min(k, kl - 1)] = True
+            assert m[1].sum() == 0 and all(m[i].sum() == 1 for i in range(2, 8))
+        masks.append(m)
+    return masks
+
+
+def _flat(masks, device):
+    return torch.cat([m.reshape(-1) for m in masks]).to(device)
+
+
+def _packed(masks, device):
+    """Every request's bits from a byte boundary, little-endian: the layout of ``segment_packbits(..., bitorder="little")``."""
+    import numpy as np
+
+    return torch.cat(
+        [
+            torch.from_numpy(np.packbits(m.reshape(-1).numpy(), bitorder="little"))
+            for m in masks
+        ]
+    ).to(device)
+
+
+def run_masked(
+    pr: Problem,
+    masks,
+    kind="paged",
+    layout="NHD",
+    window_left=-1,
+    packed=False,
+    causal=False,
+    ws=None,
+    run_kw=None,
+    plan_kw=None,
+):
+    run_kw = run_kw or {}
+    kw = dict(
+        causal=causal,
+        window_left=window_left,
+        q_data_type=torch.bfloat16,
+        kv_data_type=torch.bfloat16,
+        **(plan_kw or {}),
+    )
+    if packed:
+        kw["packed_custom_mask"] = _packed(masks, pr.device)
+    else:
+        kw["custom_mask"] = _flat(masks, pr.device)
+    ws = ws if ws is not None else workspace(pr.device)
+    if kind == "paged":
+        w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            ws, layout, batch_invariant=True
+        )
+        w.plan(
+            pr.qo_indptr,
+            pr.kv_indptr,
+            pr.kv_indices,
+            pr.kv_last,
+            pr.Hq,
+            pr.Hkv,
+            pr.D,
+            pr.page,
+            **kw,
+        )
+        return w.run(pr.q, pr.cache(layout), **run_kw)
+    w = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+        ws, layout, batch_invariant=True
+    )
+    w.plan(pr.qo_indptr, pr.kv_indptr_rag, pr.Hq, pr.Hkv, pr.D, **kw)
+    k, v = pr.ragged(layout)
+    return w.run(pr.q, k, v, **run_kw)
+
+
+def _apply_window(masks, pr: Problem, window_left):
+    """The regular kernels' AND of the window: token ``i`` keeps key ``k`` when ``k >= kv_len - q_len + i - window_left``."""
+    out = []
+    for m, ql, kl in zip(masks, pr.q_lens, pr.kv_lens, strict=True):
+        pos = (kl - ql) + torch.arange(ql)[:, None]
+        out.append(m & (torch.arange(kl)[None, :] >= pos - window_left))
+    return out
+
+
+def masked_reference(pr: Problem, masks):
+    """fp32 attention over each row's visible keys (zeros for a row without one): the accuracy yardstick."""
+    outs = []
+    tok_q = tok_kv = 0
+    g = pr.Hq // pr.Hkv
+    for (ql, kl), m in zip(zip(pr.q_lens, pr.kv_lens, strict=True), masks, strict=True):
+        q = pr.q[tok_q : tok_q + ql].float()
+        k = pr.k_rag[tok_kv : tok_kv + kl].float().repeat_interleave(g, dim=1)
+        v = pr.v_rag[tok_kv : tok_kv + kl].float().repeat_interleave(g, dim=1)
+        s = torch.einsum("qhd,khd->hqk", q, k) / math.sqrt(pr.D)
+        m = m.to(pr.device)
+        s = s.masked_fill(~m[None], float("-inf"))
+        p = torch.softmax(s, dim=-1)
+        p = torch.where(m.any(-1)[None, :, None], p, torch.zeros_like(p))
+        outs.append(torch.einsum("hqk,khd->qhd", p, v))
+        tok_q += ql
+        tok_kv += kl
+    return torch.cat(outs)
+
+
+def _causal_masks(pr: Problem):
+    out = []
+    for ql, kl in zip(pr.q_lens, pr.kv_lens, strict=True):
+        pos = (kl - ql) + torch.arange(ql)[:, None]
+        out.append(torch.arange(kl)[None, :] <= pos)
+    return out
+
+
+def test_mask_fingerprint_names_one_class_for_every_mask():
+    """The explicit-key-set class has its own receipt per head dim (the mask is data: no mask value enters it), on the two
+    prefill wrappers only; the causal receipts are unchanged. The mask replaces the position-derived keys, so the receipt
+    neither requires nor reads ``causal`` with ``custom_mask=True`` (as ``plan()`` does not read it with a mask); without a
+    mask the mode stays a required dimension."""
+    from flashinfer.attention.batch_invariant import spec
+
+    for D, pinned in spec.FINGERPRINTS.items():
+        assert bi.fingerprint(WRAPPERS[1], head_dim=D, causal=True) == pinned
+        fp = bi.fingerprint(WRAPPERS[1], head_dim=D, custom_mask=True)
+        assert fp.startswith(f"attn-bf16-d{D}-mask-") and fp != pinned
+        assert fp == spec.MASK_FINGERPRINTS[D] == spec.mask_fingerprint(D)
+        for op in WRAPPERS[1:]:
+            for causal in (None, True, False):
+                assert (
+                    bi.fingerprint(op, head_dim=D, causal=causal, custom_mask=True)
+                    == fp
+                )
+            assert (
+                bi.fingerprint(op, head_dim=D, causal=True, custom_mask=False) == pinned
+            )
+            assert bi.fingerprint(
+                op, head_dim=D, causal=False, custom_mask=False
+            ) == bi.fingerprint(op, head_dim=D, causal=False)
+            with pytest.raises(TypeError, match="causal"):
+                bi.fingerprint(op, head_dim=D, custom_mask=False)
+    assert len({spec.mask_fingerprint(D) for D in spec.HEAD_DIMS}) == 3
+    with pytest.raises(TypeError):
+        bi.fingerprint(WRAPPERS[0], head_dim=128, custom_mask=True)  # decode: no mask
+
+
+def test_mask_term_is_a_function_of_the_row_key_set():
+    """The term of a row of the explicit-key-set class: a key outside the set is an absent leaf, a tile or chunk without a
+    visible key is dropped, a row without one is ``cvt(+0)``; a key set equal to a causal range gives the causal row's term
+    (the same object), with and without a window, whatever the request's key count beyond the range."""
+    from flashinfer.attention.batch_invariant.spec import AttentionSpec, RowSpec
+    from flashinfer.batch_invariant.fp_interface.term import sexpr
+
+    S = AttentionSpec(64, T=16, C=32)
+    for p, win in ((40, -1), (40, 20), (7, -1), (100, 0), (33, 5)):
+        causal = RowSpec(p=p, window_left=win, row=2)
+        keys = frozenset(k for k in range(p + 1) if causal.visible(k))
+        for kv_len in (p + 1, p + 50):
+            assert S.output(RowSpec(p=0, row=2, kv_len=kv_len, keys=keys), 1) is (
+                S.output(causal, 1)
+            ), (p, win, kv_len)
+    empty = S.output(RowSpec(p=0, kv_len=70, keys=frozenset()), 0)
+    assert sexpr(empty) == "(cvt bf16 (const 0.0))"
+    # the term reads the row's own key set: other rows are other RowSpecs and never enter it; a different set, a different term
+    a = S.output(RowSpec(p=0, kv_len=70, keys=frozenset({3, 17, 40, 69})), 0)
+    b = S.output(RowSpec(p=0, kv_len=70, keys=frozenset({3, 17, 41, 69})), 0)
+    assert a is not b and a is S.output(
+        RowSpec(p=5, window_left=9, kv_len=70, keys=frozenset({3, 17, 40, 69})), 0
+    )
+    # a key set confined to chunk 1 drops chunk 0: the term's key leaves are exactly the two visible keys, and it is the
+    # term of the same set over a shorter request and of the same keys seen through a longer one -- no absent key, tile or
+    # chunk enters it
+    import re
+
+    only1 = S.output(RowSpec(p=0, kv_len=70, keys=frozenset({33, 47})), 0)
+    assert {int(k) for k in re.findall(r"\(b \d+ (\d+)\)", sexpr(only1))} == {33, 47}
+    assert only1 is S.output(RowSpec(p=0, kv_len=48, keys=frozenset({33, 47})), 0)
+    assert only1 is S.output(RowSpec(p=0, kv_len=700, keys=frozenset({33, 47})), 0)
+    with_chunk0 = S.output(RowSpec(p=0, kv_len=70, keys=frozenset({1, 33, 47})), 0)
+    assert {int(k) for k in re.findall(r"\(b \d+ (\d+)\)", sexpr(with_chunk0))} == {
+        1,
+        33,
+        47,
+    }
+    assert sexpr(with_chunk0) != sexpr(only1)
+
+
+def test_mask_key_set_words():
+    """``pack_key_sets``: bit ``k % 32`` of word ``k // 32`` of a row is the row's mask bit of key ``k`` (zero past ``kv_len``), the
+    packed input gives the same words, the window is ANDed in, and a row's words depend on that row's mask bits alone."""
+    from flashinfer.attention.batch_invariant import engine
+
+    g = torch.Generator().manual_seed(0)
+    q_lens, kv_lens = [3, 0, 5, 2], [200, 7, 130, 1]
+    masks = [
+        torch.rand(ql, kl, generator=g) < 0.5
+        for ql, kl in zip(q_lens, kv_lens, strict=True)
+    ]
+
+    def rows(ks):
+        out = []
+        for b, (ql, kl) in enumerate(zip(q_lens, kv_lens, strict=True)):
+            W = -(-kl // 128) * 4
+            w = ks.words[ks.row_start[b] * 16 :][: ql * W].view(ql, W)
+            bits_ = (w[:, :, None] >> torch.arange(32)) & 1
+            out.append(bits_.reshape(ql, W * 32).bool())
+        return out
+
+    ks = engine.pack_key_sets(q_lens, kv_lens, _flat(masks, "cpu"))
+    assert ks.words.dtype == torch.int32 and ks.words.numel() == 16 * ks.rows
+    for m, r, kl in zip(masks, rows(ks), kv_lens, strict=True):
+        assert torch.equal(r[:, :kl], m) and not r[:, kl:].any()
+    kp = engine.pack_key_sets(q_lens, kv_lens, None, _packed(masks, "cpu"))
+    assert torch.equal(kp.words, ks.words) and kp.row_start == ks.row_start
+    # both given: the packed mask wins, as in the regular wrappers
+    other = _flat([~m for m in masks], "cpu")
+    assert torch.equal(
+        engine.pack_key_sets(q_lens, kv_lens, other, _packed(masks, "cpu")).words,
+        ks.words,
+    )
+
+    class _P:  # the lengths ``_apply_window`` reads
+        pass
+
+    pr = _P()
+    pr.q_lens, pr.kv_lens = q_lens, kv_lens
+    kw = engine.pack_key_sets(q_lens, kv_lens, _flat(masks, "cpu"), window_left=40)
+    for m, r, kl in zip(_apply_window(masks, pr, 40), rows(kw), kv_lens, strict=True):
+        assert torch.equal(r[:, :kl], m)
+    # row locality: flipping every bit of one row leaves every other row's words unchanged
+    flipped = [m.clone() for m in masks]
+    flipped[2][3] = ~flipped[2][3]
+    kf = engine.pack_key_sets(q_lens, kv_lens, _flat(flipped, "cpu"))
+    for b, (ra, rb) in enumerate(zip(rows(ks), rows(kf), strict=True)):
+        diff = (ra != rb).any(-1)
+        assert diff.tolist() == [b == 2 and i == 3 for i in range(q_lens[b])]
+    with pytest.raises(ValueError):
+        engine.pack_key_sets(q_lens, kv_lens, _flat(masks, "cpu")[:-1])
+    with pytest.raises(ValueError):
+        engine.pack_key_sets(q_lens, kv_lens, None, _packed(masks, "cpu")[:-1])
+
+
+def test_mask_planner_geometry():
+    """The explicit-key-set plan: a row block walks the tiles between its rows' first and last visible key (the request's whole
+    key range without the summary), one tile when none of its rows has a key; more query tokens than keys are allowed; the
+    window is not read (it is folded into the sets)."""
+    from flashinfer.attention.batch_invariant import engine
+    from flashinfer.attention.batch_invariant import plan as P
+
+    def ranges(p):
+        return sorted(
+            {
+                (
+                    d[P.F_QTOK0],
+                    d[P.F_TILE_LO],
+                    d[P.F_TILE_HI],
+                    d[P.F_CHUNK_LO],
+                    d[P.F_CHUNK_HI],
+                )
+                for d in p.desc
+            }
+        )
+
+    kw = dict(split_policy="fused", mask_mode="key_set")
+    p = P.build_plan([0, 300], [0, 1500], [1], 32, 8, 128, 1, **kw)
+    assert ranges(p) == [
+        (t, 0, 12, 0, 3) for t in (0, 32, 64, 96, 128, 160, 192, 224, 256, 288)
+    ]
+    p = P.build_plan([0, 300], [0, 100], [1], 32, 8, 128, 1, **kw)
+    assert {r[1:] for r in ranges(p)} == {(0, 1, 0, 1)}
+    p = P.build_plan([0, 8], [0, 1500], [1], 32, 8, 128, 1, 200, **kw)
+    assert ranges(p) == [(0, 0, 12, 0, 3)]  # the window is not read
+    with pytest.raises(AssertionError):
+        P.build_plan([0, 4], [0, 0], [0], 32, 8, 128, 1, mask_mode="key_set")
+    # the summary of the key sets: 70 tokens over 1500 keys (12 tiles), three row blocks of 32 tokens
+    m = torch.zeros(70, 1500, dtype=torch.bool)
+    m[0, 700] = True  # block 0: tiles 5 .. 9
+    m[31, 1200] = True
+    m[40, 3] = True  # block 1: tile 0 alone (the other rows have no key)
+    ks = engine.pack_key_sets([70], [1500], m.reshape(-1))
+    assert ks.tile_first[0] == 5 and ks.tile_last[0] == 5
+    assert ks.tile_first[31] == ks.tile_last[31] == 9
+    assert ks.tile_first[1] > ks.tile_last[1]  # no visible key
+    p = P.build_plan(
+        [0, 70],
+        [0, 1500],
+        [1],
+        32,
+        8,
+        128,
+        1,
+        key_tiles=(ks.tile_first, ks.tile_last),
+        **kw,
+    )
+    assert ranges(p) == [(0, 5, 10, 1, 3), (32, 0, 1, 0, 1), (64, 0, 1, 0, 1)]
+    # a window folded into the sets trims the leading tiles through the summary
+    ones = torch.ones(8 * 1500, dtype=torch.bool)
+    kw_ = engine.pack_key_sets([8], [1500], ones, window_left=200)
+    p = P.build_plan(
+        [0, 8],
+        [0, 1500],
+        [1],
+        32,
+        8,
+        128,
+        1,
+        key_tiles=(kw_.tile_first, kw_.tile_last),
+        **kw,
+    )
+    assert ranges(p) == [
+        (0, 10, 12, 2, 3)
+    ]  # the first token sits at 1492: key 1292 on, tile 10
+    # a plan takes the lengths its key sets were packed for
+    qo, kv, last = (
+        torch.tensor(x, dtype=torch.int32) for x in ([0, 8], [0, 1500], [1])
+    )
+    with pytest.raises(ValueError):
+        engine.plan_attention(
+            qo, kv + kv, last, 32, 8, 128, 1, -1, ragged=True, key_sets=kw_
+        )
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+def test_mask_matches_reference_and_paged_equals_ragged(D):
+    """Random masks with rows, tiles and chunks without a visible key, over requests with fewer and with more query tokens
+    than keys: the fp32 reference within tolerance, zeros for the rows without a key, the paged and the ragged wrappers and
+    both KV layouts the same bits, the packed input the same bits as the unpacked one."""
+    pr = Problem([300, 5, 130, 40], [1500, 700, 100, 2500], 32, 8, D, 16, seed=21)
+    masks = _random_masks(pr, seed=1)
+    out = run_masked(pr, masks)
+    ref = masked_reference(pr, masks)
+    err = (out.float() - ref).abs().max().item()
+    assert err < 2e-2 + 1e-2 * ref.abs().max().item(), err
+    off = 0
+    for m, ql in zip(masks, pr.q_lens, strict=True):
+        empty = ~m.any(-1)
+        if empty.any():
+            rows = out[off : off + ql][empty.to(pr.device)]
+            assert (bits(rows) == 0).all()  # +0, never NaN
+        off += ql
+    assert not torch.isnan(out.float()).any()
+    ref_bits = bits(out)
+    assert torch.equal(bits(run_masked(pr, masks, "ragged")), ref_bits)
+    assert torch.equal(bits(run_masked(pr, masks, "paged", "HND")), ref_bits)
+    assert torch.equal(bits(run_masked(pr, masks, "ragged", "HND")), ref_bits)
+    assert torch.equal(bits(run_masked(pr, masks, packed=True)), ref_bits)
+    assert torch.equal(bits(run_masked(pr, masks, "ragged", packed=True)), ref_bits)
+    # the mask replaces the causal mask: ``causal`` is not read with one
+    assert torch.equal(bits(run_masked(pr, masks, causal=True)), ref_bits)
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 256])
+def test_mask_blocks_and_requests_without_a_visible_key(D):
+    """Whole Q tiles and a whole request without a visible key (the planner walks one tile for such a block), next to row blocks
+    whose keys start late or end early (trimmed tile ranges): ``+0`` rows, the reference elsewhere, paged == ragged, and the
+    split kind with both fold placements the same bits."""
+    from dataclasses import replace
+
+    from flashinfer.attention.batch_invariant import engine
+
+    pr = Problem([200, 40, 100], [1500, 900, 2600], 32, 8, D, 16, seed=32)
+    masks = _random_masks(pr, seed=11)
+    masks[0][:64] = False  # two Q tiles (32 tokens each) of request 0
+    masks[0][64:96, :1100] = False  # a block whose keys start in chunk 2
+    masks[0][96:128, 300:] = False  # a block whose keys end in chunk 0
+    masks[1][:] = False  # request 1
+    masks[2][:, 600:2000] = (
+        False  # chunks 2 and 3 hold no key; chunks 1 and 3 hold a few
+    )
+    out = run_masked(pr, masks)
+    ref = masked_reference(pr, masks)
+    err = (out.float() - ref).abs().max().item()
+    assert err < 2e-2 + 1e-2 * ref.abs().max().item(), err
+    assert (bits(out[:64]) == 0).all() and (bits(out[200:240]) == 0).all()
+    assert torch.equal(bits(run_masked(pr, masks, "ragged")), bits(out))
+    base = engine.default_config(D=D)
+    for cfg in (
+        replace(base, split_policy="split", merge="fixup"),
+        replace(base, split_policy="split", merge="inkernel"),
+        replace(base, split_policy="fused"),
+    ):
+        got, _ = _run_masked_engine(pr, masks, cfg)
+        assert torch.equal(bits(got), bits(out)), cfg
+    got, _ = _run_masked_engine(pr, masks, base, summary=False)
+    assert torch.equal(bits(got), bits(out))
+
+
+@needs_device
+@pytest.mark.parametrize("Hq,Hkv", [(24, 4), (8, 8), (64, 1)])
+def test_mask_gqa_groups(Hq, Hkv):
+    """GQA groups that do not divide the 128-row Q tile (g = 6: 126 live rows and two padding rows per tile), g = 1 and g = 64:
+    the reference within tolerance and paged == ragged; every head of a token takes the token's mask row."""
+    pr = Problem([300, 5, 40], [1500, 700, 2500], Hq, Hkv, 128, 16, seed=31)
+    masks = _random_masks(pr, seed=10)
+    out = run_masked(pr, masks)
+    ref = masked_reference(pr, masks)
+    err = (out.float() - ref).abs().max().item()
+    assert err < 2e-2 + 1e-2 * ref.abs().max().item(), err
+    assert torch.equal(bits(run_masked(pr, masks, "ragged")), bits(out))
+    # a mask given on the host, in another dtype (nonzero = visible)
+    kw = dict(q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16)
+    w = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+        workspace(pr.device), "NHD", batch_invariant=True
+    )
+    w.plan(
+        pr.qo_indptr.cpu(),
+        pr.kv_indptr_rag.cpu(),
+        Hq,
+        Hkv,
+        128,
+        custom_mask=_flat(masks, "cpu").to(torch.uint8) * 3,
+        **kw,
+    )
+    assert torch.equal(bits(w.run(pr.q, *pr.ragged("NHD"))), bits(out))
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+def test_mask_causal_range_equals_the_causal_class(D):
+    """A mask whose rows are causal ranges gives the causal class's bits (the terms coincide: ``test_mask_term_is_a_function_of_
+    the_row_key_set``), with the window ANDed in by ``window_left`` or written into the mask; hence also the decode step's."""
+    pr = Problem([256, 1, 1000, 33], [1500, 2500, 1000, 4096], 32, 8, D, 16, seed=22)
+    tri = _causal_masks(pr)
+    causal = bits(run_paged_prefill(pr))
+    assert torch.equal(bits(run_masked(pr, tri)), causal)
+    assert torch.equal(bits(run_masked(pr, tri, "ragged")), causal)
+    dec, last = run_decode(pr)
+    assert torch.equal(bits(run_masked(pr, tri))[last], bits(dec))
+    win = bits(run_paged_prefill(pr, window_left=600))
+    assert torch.equal(bits(run_masked(pr, tri, window_left=600)), win)
+    assert torch.equal(bits(run_masked(pr, _apply_window(tri, pr, 600))), win)
+
+
+@needs_device
+def test_mask_window_is_anded():
+    """``window_left`` with a custom mask: the bits of the mask ANDed with the window and no ``window_left``."""
+    pr = Problem([300, 64, 200], [1500, 3000, 150], 32, 8, 128, 16, seed=23)
+    masks = _random_masks(pr, seed=2, density=0.7)
+    for w in (0, 100, 700):
+        a = bits(run_masked(pr, masks, window_left=w))
+        b = bits(run_masked(pr, _apply_window(masks, pr, w)))
+        assert torch.equal(a, b), w
+        assert torch.equal(bits(run_masked(pr, masks, "ragged", window_left=w)), a), w
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+def test_mask_batch_permutation_and_subbatch_invariance(D):
+    """R2 with per-request masks: a request's bits do not depend on its neighbours (or their masks), its position in the batch
+    or the batch size."""
+    q_lens, kv_lens = [300, 1000, 64, 700, 1], [700, 2500, 3000, 600, 5000]
+    pr = Problem(q_lens, kv_lens, 32, 8, D, 16, seed=24)
+    masks = _random_masks(pr, seed=3)
+    full = bits(run_masked(pr, masks, "ragged"))
+    assert torch.equal(bits(run_masked(pr, masks)), full)
+    rows = [
+        slice(int(pr.qo_indptr[i]), int(pr.qo_indptr[i + 1]))
+        for i in range(len(q_lens))
+    ]
+
+    def sub(idx):
+        p = Problem(
+            [q_lens[i] for i in idx], [kv_lens[i] for i in idx], 32, 8, D, 16, seed=5
+        )
+        p.q = torch.cat([pr.q[rows[i]] for i in idx]).contiguous()
+        for name in ("k_rag", "v_rag"):
+            src = getattr(pr, name)
+            setattr(
+                p,
+                name,
+                torch.cat(
+                    [
+                        src[int(pr.kv_indptr_rag[i]) : int(pr.kv_indptr_rag[i + 1])]
+                        for i in idx
+                    ]
+                ).contiguous(),
+            )
+        return p, [masks[i] for i in idx]
+
+    for idx in ([0], [2], [4], [3, 0, 4, 1, 2], [1, 3]):
+        p, ms = sub(idx)
+        got = bits(run_masked(p, ms, "ragged"))
+        off = 0
+        for i in idx:
+            assert torch.equal(got[off : off + q_lens[i]], full[rows[i]]), (idx, i)
+            off += q_lens[i]
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128])
+def test_mask_row_bits_depend_on_the_row_mask_alone(D):
+    """A row's bits are unchanged when other requests' masks change and when other rows' masks of its own request (of its own Q
+    tile, and so of its own warp) change: all-visible, all-masked and random neighbours."""
+    pr = Problem([300, 200, 16], [1500, 900, 700], 32, 8, D, 16, seed=25)
+    masks = _random_masks(pr, seed=4)
+    base = bits(run_masked(pr, masks))
+    g = torch.Generator().manual_seed(9)
+    keep = [torch.rand(ql, generator=g) < 0.3 for ql in pr.q_lens]
+    keep[2][:] = (
+        True  # request 2 keeps every row; the other requests' masks change around it
+    )
+    for variant in ("ones", "zeros", "random"):
+        changed = []
+        for m, kp in zip(masks, keep, strict=True):
+            n = m.clone()
+            if variant == "ones":
+                n[~kp] = True
+            elif variant == "zeros":
+                n[~kp] = False
+            else:
+                n[~kp] = torch.rand(int((~kp).sum()), m.shape[1], generator=g) < 0.5
+            changed.append(n)
+        got = bits(run_masked(pr, changed))
+        off = 0
+        for kp, ql in zip(keep, pr.q_lens, strict=True):
+            sel = kp.to(pr.device)
+            assert torch.equal(got[off : off + ql][sel], base[off : off + ql][sel]), (
+                variant
+            )
+            off += ql
+
+
+@needs_device
+def test_mask_snapshot_at_plan():
+    """The masks are snapshotted at ``plan()``: a later in-place change by the caller does not reach the plan."""
+    pr = Problem([200], [900], 32, 8, 128, 16, seed=26)
+    masks = _random_masks(pr, seed=5)
+    flat = _flat(masks, pr.device)
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        workspace(pr.device), "NHD", batch_invariant=True
+    )
+    w.plan(
+        pr.qo_indptr,
+        pr.kv_indptr,
+        pr.kv_indices,
+        pr.kv_last,
+        pr.Hq,
+        pr.Hkv,
+        pr.D,
+        pr.page,
+        custom_mask=flat,
+        q_data_type=torch.bfloat16,
+        kv_data_type=torch.bfloat16,
+    )
+    a = bits(w.run(pr.q, pr.cache("NHD"))).clone()
+    flat.zero_()
+    assert torch.equal(bits(w.run(pr.q, pr.cache("NHD"))), a)
+    assert torch.equal(a, bits(run_masked(pr, masks)))
+
+
+def _run_masked_engine(
+    pr: Problem,
+    masks,
+    cfg,
+    sm_count=None,
+    window_left=-1,
+    summary=True,
+    return_lse=False,
+):
+    from dataclasses import replace
+
+    from flashinfer.attention.batch_invariant import engine
+
+    ks = engine.pack_key_sets(
+        pr.q_lens, pr.kv_lens, _flat(masks, pr.device), window_left=window_left
+    )
+    if not summary:
+        ks = replace(ks, tile_first=None, tile_last=None)
+    planned = engine.plan_attention(
+        pr.qo_indptr,
+        pr.kv_indptr,
+        pr.kv_last,
+        pr.Hq,
+        pr.Hkv,
+        pr.D,
+        pr.page,
+        window_left,
+        cfg,
+        None,
+        pr.device,
+        sm_count=sm_count,
+        key_sets=ks,
+    )
+    out = engine.run_attention(
+        planned,
+        pr.q,
+        pr.k_nhd,
+        pr.v_nhd,
+        pr.kv_indptr,
+        pr.kv_indices,
+        1.0 / math.sqrt(pr.D),
+        window_left,
+        "NHD",
+        None,
+        cfg,
+        return_lse=return_lse,
+    )
+    return out if return_lse else (out, planned)
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+def test_mask_config_agreement(D):
+    """R3 for the explicit-key-set class: the unit kinds (fused, split with the fixup kernel's and the in-kernel fold), the
+    softmax warpgroups, ring depths, the SM count and the launch grid give the wrapper's bits; at D = 64 the paired placement
+    too, and at D = 128 on the parts it fits. The problem mixes full Q tiles with units of at most 32 live rows (the
+    replicated-row placement: the small-unit body of this class under either ``small`` setting) and multi-chunk requests with
+    rows, tiles and chunks without a visible key."""
+    from dataclasses import replace
+
+    from flashinfer.attention.batch_invariant import engine
+    from flashinfer.attention.batch_invariant.swaps.operands import arch_smem_cap
+
+    pr = Problem(
+        [300, 1, 1000, 2, 600], [3000, 2500, 1000, 5000, 700], 32, 8, D, 16, seed=27
+    )
+    masks = _random_masks(pr, seed=6)
+    ref = bits(run_masked(pr, masks))
+    base = engine.default_config(D=D)
+    cfgs = [
+        replace(base, split_policy=p, merge=m, softmax_wgs=w, small=s)
+        for p, m in (
+            ("fused", "auto"),
+            ("split", "fixup"),
+            ("split", "inkernel"),
+            ("auto", "auto"),
+        )
+        for w in (1, 2)
+        for s in ("swap", "rep")
+        if not (w == 2 and s == "rep" and p != "split")
+    ]
+    cfgs += [replace(base, kv_slots=s) for s in engine.valid_kv_slots(D)[:1]]
+    for cfg in cfgs:
+        out, planned = _run_masked_engine(pr, masks, cfg)
+        assert planned.mask_mode == "key_set"
+        assert torch.equal(bits(out), ref), cfg
+    for sm in (1, 8, 1000):
+        out, _ = _run_masked_engine(pr, masks, base, sm_count=sm)
+        assert torch.equal(bits(out), ref), sm
+    # without the planner's summary of the key sets every block walks its request's whole key range: the same bits
+    out, planned = _run_masked_engine(pr, masks, base, summary=False)
+    assert torch.equal(bits(out), ref)
+    for grid in (1, 3):
+        out, _ = _run_masked_engine(pr, masks, replace(base, grid=grid))
+        assert torch.equal(bits(out), ref), grid
+    big = arch_smem_cap(pr.device) >= (300 << 10)
+    if D == 64 or (D == 128 and big):
+        two = replace(base, softmax_wgs=2, q2=True)
+        rings = (2, 3) + ((4,) if big else ()) if D == 64 else (2, 3)
+        for s in rings:
+            for p, m in (("auto", "auto"), ("split", "auto"), ("split", "inkernel")):
+                cfg = replace(two, kv_slots=s, split_policy=p, merge=m)
+                out, planned = _run_masked_engine(pr, masks, cfg, sm_count=1)
+                assert planned.plan.num_launch is not None, cfg
+                assert torch.equal(bits(out), ref), cfg
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128])
+def test_mask_hardware_row_max_equals_the_register_tree(D, monkeypatch):
+    """A tile every live row of a warp sees whole takes the hardware row maximum where the part has it; the register-tree kernel
+    gives the same bits on fully visible, partly masked and empty tiles."""
+    from flashinfer.attention.batch_invariant import engine
+
+    dev = torch.device("cuda")
+    if not engine.hw_row_max_enabled(dev):
+        pytest.skip("this part has no hardware row maximum")
+    pr = Problem([300, 64], [1500, 3000], 32, 8, D, 16, seed=28)
+    masks = _random_masks(pr, seed=7)
+    masks[1][:] = True
+    masks[1][:, 1024:1536] = False
+    hw = bits(run_masked(pr, masks))
+    monkeypatch.setattr(engine, "hw_row_max_enabled", lambda device=None, D=128: False)
+    assert torch.equal(bits(run_masked(pr, masks)), hw)
+
+
+@needs_device
+def test_mask_refusals():
+    pr = Problem([63, 3], [701, 41], 32, 8, 128, 16, seed=29)
+    masks = _random_masks(pr, seed=8)
+    flat = _flat(masks, pr.device)
+    kw = dict(q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16)
+    paged = (pr.qo_indptr, pr.kv_indptr, pr.kv_indices, pr.kv_last, 32, 8, 128, 16)
+
+    def wrapper():
+        return flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            workspace(pr.device, mb=8), "NHD", batch_invariant=True
+        )
+
+    with pytest.raises(bi.BatchInvariantUnsupportedError):
+        wrapper().plan(*paged, custom_mask=flat[:-1], **kw)  # not sum(q_len * kv_len)
+    with pytest.raises(bi.BatchInvariantUnsupportedError):
+        wrapper().plan(*paged, packed_custom_mask=_packed(masks, pr.device)[:-1], **kw)
+    with pytest.raises(bi.BatchInvariantUnsupportedError):
+        # the flat ``packbits`` of the whole batch is another layout: the second request's bits do not start at a byte
+        import numpy as np
+
+        whole = torch.from_numpy(np.packbits(flat.cpu().numpy(), bitorder="little")).to(
+            pr.device
+        )
+        assert whole.numel() != _packed(masks, pr.device).numel()
+        wrapper().plan(*paged, packed_custom_mask=whole, **kw)
+    with pytest.raises(bi.BatchInvariantUnsupportedError):
+        # without a mask ``causal=False`` is the non-causal class, which takes no window; with one the window is ANDed in
+        wrapper().plan(*paged, causal=False, window_left=4, **kw)
+    wrapper().plan(*paged, causal=False, window_left=4, custom_mask=flat, **kw)
+    with pytest.raises(bi.BatchInvariantUnsupportedError):
+        wrapper().plan(*paged, custom_mask=flat, logits_soft_cap=30.0, **kw)
+    # a request with query tokens and no key
+    w = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+        workspace(pr.device, mb=8), "NHD", batch_invariant=True
+    )
+    with pytest.raises(bi.BatchInvariantUnsupportedError):
+        w.plan(
+            torch.tensor([0, 4, 8], dtype=torch.int32),
+            torch.tensor([0, 0, 10], dtype=torch.int32),
+            32,
+            8,
+            128,
+            custom_mask=torch.ones(40, dtype=torch.bool),
+            **kw,
+        )
+    # a refused plan leaves the previous plan in place
+    good = wrapper()
+    good.plan(*paged, custom_mask=flat, **kw)
+    a = bits(good.run(pr.q, pr.cache("NHD"))).clone()
+    with pytest.raises(bi.BatchInvariantUnsupportedError):
+        good.plan(*paged, custom_mask=flat[:-1], **kw)
+    assert torch.equal(bits(good.run(pr.q, pr.cache("NHD"))), a)
+    # the delegate of the decode wrapper refuses a mask (its plan() has no mask argument)
+    from flashinfer.attention.batch_invariant.wrappers import BatchInvariantAttention
+
+    dec = BatchInvariantAttention(
+        workspace(pr.device, mb=8), "NHD", "decode", "auto", None
+    )
+    with pytest.raises(bi.BatchInvariantUnsupportedError):
+        dec.plan(
+            qo_indptr=None,
+            kv_indptr=pr.kv_indptr,
+            kv_indices=pr.kv_indices,
+            kv_last_page_len=pr.kv_last,
+            num_qo_heads=32,
+            num_kv_heads=8,
+            head_dim_qk=128,
+            head_dim_vo=None,
+            page_size=16,
+            causal=True,
+            window_left=-1,
+            logits_soft_cap=None,
+            pos_encoding_mode="NONE",
+            q_data_type=torch.bfloat16,
+            kv_data_type=torch.bfloat16,
+            o_data_type=torch.bfloat16,
+            sm_scale=None,
+            custom_mask=torch.ones(2, dtype=torch.bool),
+        )
+
+
+@needs_device
+def test_mask_workspace_size_and_small_workspace():
+    """``workspace_size`` with a mask sizes the explicit-key-set plan; a workspace too small for the split partials plans
+    fused units (the same bits)."""
+    pr = Problem([4, 2], [6000, 9000], 32, 8, 128, 16, seed=30)
+    masks = _random_masks(pr, seed=9)
+    flat = _flat(masks, pr.device)
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        workspace(pr.device), "NHD", batch_invariant=True
+    )
+    paged = (pr.qo_indptr, pr.kv_indptr, pr.kv_indices, pr.kv_last, 32, 8, 128, 16)
+    need, _ = w.workspace_size(*paged, custom_mask=flat)
+    assert need > 0
+    ref = bits(run_masked(pr, masks))
+    small = torch.empty(4096, dtype=torch.uint8, device=pr.device)
+    assert small.numel() < need
+    assert torch.equal(bits(run_masked(pr, masks, ws=small)), ref)
+
+
+# ------------------------------------------------------------------------------------------------------ masks x LSE, sinks, CUDA graphs, call shapes
+def masked_lse_reference(pr: Problem, masks):
+    """The natural-log LSE of each row's visible scaled scores, ``(total_q, Hq)`` fp32 (``-inf`` for a row without a key)."""
+    lses = []
+    tok_q = tok_kv = 0
+    g = pr.Hq // pr.Hkv
+    for (ql, kl), m in zip(zip(pr.q_lens, pr.kv_lens, strict=True), masks, strict=True):
+        q = pr.q[tok_q : tok_q + ql].float()
+        k = pr.k_rag[tok_kv : tok_kv + kl].float().repeat_interleave(g, dim=1)
+        s = torch.einsum("qhd,khd->hqk", q, k) / math.sqrt(pr.D)
+        s = s.masked_fill(~m.to(pr.device)[None], float("-inf"))
+        lses.append(torch.logsumexp(s, dim=-1).t())
+        tok_q += ql
+        tok_kv += kl
+    return torch.cat(lses)
+
+
+@pytest.mark.cpu_only
+def test_mask_and_range_lse_receipts():
+    """The LSE member of the explicit-key-set class and of the ranged class: a receipt per (head dim, base), pinned, apart
+    from every receipt on main; neither class has a sink member; the LSE term of a row without a visible key is ``-inf``."""
+    from flashinfer.attention.batch_invariant import spec
+    from flashinfer.batch_invariant.fp_interface.term import sexpr
+
+    ranges_op = "BatchPrefillWithCausalBidirectionalRangesWrapper"
+    seen = set()
+    for D in spec.HEAD_DIMS:
+        for base in spec.LSE_BASES:
+            mk = spec.lse_fingerprint(D, base, mask_mode="key_set")
+            br = spec.lse_fingerprint(D, base, mask_mode="key_ranges")
+            assert mk == spec.MASK_LSE_FINGERPRINTS[(D, base)]
+            assert br == spec.RANGE_LSE_FINGERPRINTS[(D, base)]
+            assert mk.startswith(f"attn-bf16-d{D}-mask-lse-{base}-")
+            assert br.startswith(f"attn-bf16-d{D}-br-lse-{base}-")
+            for op in WRAPPERS[1:]:
+                dims = dict(head_dim=D, custom_mask=True, lse_base=base)
+                assert bi.fingerprint(op, **dims) == mk
+                assert bi.fingerprint(op, causal=True, **dims) == mk
+            assert bi.fingerprint(ranges_op, head_dim=D, lse_base=base) == br
+            # main's receipts through the same function: the mode stated as ``causal`` or as ``mask_mode``
+            assert spec.lse_fingerprint(D, base) == spec.LSE_FINGERPRINTS[(D, base)]
+            assert (
+                spec.lse_fingerprint(D, base, mask_mode="non_causal")
+                == spec.NC_LSE_FINGERPRINTS[(D, base)]
+            )
+            assert (
+                spec.lse_fingerprint(D, base, True, causal=False)
+                == spec.NC_SINK_LSE_FINGERPRINTS[(D, base)]
+            )
+            seen |= {mk, br}
+            for mode in ("key_set", "key_ranges"):
+                with pytest.raises(ValueError, match="sink"):
+                    spec.lse_fingerprint(D, base, True, mask_mode=mode)
+            with pytest.raises(ValueError, match="once"):
+                spec.lse_fingerprint(D, base, causal=False, mask_mode="key_set")
+        with pytest.raises(ValueError, match="sink"):
+            bi.fingerprint(WRAPPERS[1], head_dim=D, custom_mask=True, sinks=True)
+        with pytest.raises(TypeError):
+            bi.fingerprint(ranges_op, head_dim=D, sinks=True)
+    assert len(seen) == 12
+    S = spec.AttentionSpec(64, T=16, C=32)
+    empty = spec.RowSpec(p=0, kv_len=70, keys=frozenset())
+    for base in spec.LSE_BASES:
+        assert sexpr(S.lse(empty, base)) == "(const -inf)"
+    with pytest.raises(AssertionError):
+        S.lse(empty, "log2", sinks=True)
+    with pytest.raises(AssertionError):
+        S.output(empty, 0, sinks=True)
+    # a row with keys: the LSE member of its visible set, whatever mode states the set
+    causal = spec.RowSpec(p=40, window_left=20, row=2)
+    assert S.lse(causal.as_key_set(60), "ln") is S.lse(causal, "ln")
+    nc = spec.RowSpec(p=3, row=2, causal=False, kv_len=45)
+    assert S.lse(nc.as_key_set(), "log2") is S.lse(nc, "log2")
+    ranged = spec.RowSpec(p=40, row=2, brange=(50, 60))
+    assert S.lse(ranged.as_key_set(64), "ln") is S.lse(ranged, "ln")
+
+
+@pytest.mark.cpu_only
+def test_mask_mode_is_keyword_only_at_every_kernel_facing_signature():
+    """The mode never travels as a positional argument: a positional value where the mode, the sink member or the fixed launch
+    is selected raises, and the array planner and the fixed launch have no default mode."""
+    import inspect
+
+    import numpy as np
+
+    from flashinfer.attention.batch_invariant import engine, fixup
+    from flashinfer.attention.batch_invariant import plan as P
+    from flashinfer.attention.batch_invariant.blocks import compile as row
+    from flashinfer.attention.batch_invariant.blocks import kernel as row_kernel
+    from flashinfer.attention.batch_invariant.blocks import operands as row_operands
+    from flashinfer.attention.batch_invariant.swaps import compile as swaps
+    from flashinfer.attention.batch_invariant.swaps import kernel as swaps_kernel
+
+    kw_only = inspect.Parameter.KEYWORD_ONLY
+    for fn, names in (
+        (row.kernel_name, ("mask_mode", "sinks", "fixed")),
+        (row.get_compiled_attention.__wrapped__, ("mask_mode", "sinks", "fixed")),
+        (row_kernel.AttentionKernel.__init__, ("mask_mode", "sinks", "fixed")),
+        (row_operands.StaticPlan.__init__, ("mask_mode",)),
+        (swaps.kernel_name, ("mask_mode", "sinks", "fixed")),
+        (swaps.get_compiled_swaps.__wrapped__, ("mask_mode", "sinks", "fixed")),
+        (swaps_kernel.SwapsKernel.__init__, ("mask_mode", "sinks", "fixed")),
+        (fixup.kernel_name, ("mask_mode", "sinks", "fixed")),
+        (fixup.get_fixup.__wrapped__, ("mask_mode", "sinks", "fixed")),
+        (fixup.SplitKVFixup.__init__, ("mask_mode", "sinks", "fixed")),
+        (P.build_plan, ("mask_mode", "key_tiles", "ranges")),
+        (P.build_array_plan, ("mask_mode",)),
+        (engine.FixedLaunch.__init__, ("mask_mode",)),
+        (engine.workspace_bytes, ("mask_mode", "ranges")),
+        (engine.plan_attention, ("causal", "key_sets", "ranges", "fixed")),
+    ):
+        params = inspect.signature(fn).parameters
+        assert "causal" not in params or fn is engine.plan_attention, fn
+        for name in names:
+            assert params[name].kind is kw_only, (fn, name)
+    for fn in (P.build_array_plan, engine.FixedLaunch.__init__):
+        assert inspect.signature(fn).parameters["mask_mode"].default is (
+            inspect.Parameter.empty
+        ), fn
+    with pytest.raises(TypeError):
+        row.kernel_name(128, 4, 16, 4, 1, False, False, False, 0, "key_set")
+    with pytest.raises(TypeError):
+        fixup.kernel_name(128, 4, "key_set")
+    with pytest.raises(TypeError):
+        swaps.kernel_name(128, 8, 16, 8, False, 228 << 10, True, "non_causal")
+    with pytest.raises(TypeError):
+        P.build_array_plan(np.array([3]), np.array([300]), 8, 8, 128)
+    for bad in ("masked", True, None):
+        with pytest.raises(ValueError):
+            row.kernel_name(128, 4, 16, 4, mask_mode=bad)
+        with pytest.raises(ValueError):
+            fixup.kernel_name(128, 4, mask_mode=bad)
+    # the name of every (mode, member, launch) the row body and the fixup can be asked for is its own
+    names = {
+        fn(*args, mask_mode=mode, sinks=sinks, fixed=fixed)
+        for fn, args in (
+            (row.kernel_name, (128, 4, 16, 4)),
+            (fixup.kernel_name, (128, 4)),
+        )
+        for mode in ("causal", "non_causal", "key_ranges", "key_set")
+        for sinks in (False, True)
+        for fixed in (False, True)
+    }
+    assert len(names) == 32
+    assert row.kernel_name(128, 4, 16, 4, mask_mode="key_set", fixed=True).endswith(
+        "_mk_cg"
+    )
+    assert fixup.kernel_name(128, 4, mask_mode="key_ranges").endswith("_br")
+    # the array planner does not plan the ranged class, and the key_set mode needs the requests' row-visibility rows
+    for mode in ("key_set", "key_ranges"):
+        with pytest.raises(AssertionError):
+            P.build_array_plan(
+                np.array([3]), np.array([300]), 8, 8, 128, mask_mode=mode
+            )
+    with pytest.raises(AssertionError):
+        P.build_array_plan(
+            np.array([3]),
+            np.array([300]),
+            8,
+            8,
+            128,
+            mask_mode="causal",
+            vis_rows=np.array([0]),
+        )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("page", [1, 2, 4])
+def test_small_page_masked_plans_take_the_row_body_never_a_decode_body(
+    monkeypatch, page
+):
+    """Device-free: over pages of 1, 2 and 4 keys a decode-shaped batch without a mask takes the Swaps path and, where it is
+    selected, its gather body; the same batch with a custom mask or with key ranges takes the row body under every setting
+    of the decode body and on both sides of the selection rule's unit threshold -- with a request without keys and a row
+    without a visible key in it. The unit count the rule reads is the planner's: the fused plan's of either mode and the
+    array planner's (the non-causal walk a masked fixed launch plans with) agree with it."""
+    from dataclasses import replace
+
+    import numpy as np
+
+    from flashinfer.attention.batch_invariant import engine
+    from flashinfer.attention.batch_invariant import plan as P
+
+    D, Hq, Hkv, sm = 128, 16, 8, 148
+    q_lens, kv_lens = [1, 1, 1, 1], [300, 0, 40, 129]
+    n_pages = [-(-n // page) for n in kv_lens]
+    qo, kv = _i32([0, 1, 2, 3, 4]), _i32([0] + list(np.cumsum(n_pages)))
+    last = _i32(
+        [n - (p - 1) * page if p else 0 for n, p in zip(kv_lens, n_pages, strict=True)]
+    )
+    mask = torch.ones(sum(kv_lens), dtype=torch.bool)
+    mask[: kv_lens[0]] = False
+    ranges = torch.tensor([[0, 0], [0, 0], [3, 40], [0, 129]], dtype=torch.int32)
+    cfg = replace(engine.default_config(D=D), split_policy="fused")
+    fused = Hkv * sum(1 for n in kv_lens if n)
+
+    def plan(**kw):
+        return engine.plan_attention(
+            qo,
+            kv,
+            last,
+            Hq,
+            Hkv,
+            D,
+            page,
+            -1,
+            cfg,
+            None,
+            torch.device("cpu"),
+            sm_count=sm,
+            null_requests=True,
+            **kw,
+        )
+
+    monkeypatch.delenv(engine.DECODE_BODY_ENV, raising=False)
+    for threshold in (0, 1, 2):
+        monkeypatch.setattr(engine, "GATHER_MIN_UNITS_PER_SM", threshold)
+        for body in engine.DECODE_BODIES:
+            with engine.decode_body(body):
+                plain = plan(causal=False)
+                want = (
+                    "gather"
+                    if body == "gather" or body == "auto" and fused >= threshold * sm
+                    else "swaps"
+                )
+                assert plain.body == want, (threshold, body)
+                masked = plan(
+                    causal=False, key_sets=engine.pack_key_sets(q_lens, kv_lens, mask)
+                )
+                ranged = plan(causal=False, ranges=ranges)
+                for p, mode in ((masked, "key_set"), (ranged, "key_ranges")):
+                    assert (p.body, p.mask_mode) == ("row", mode), (threshold, body)
+                    assert not any(d[P.F_REQ] == 1 for d in p.plan.desc)
+                assert len(plain.plan.desc) == len(masked.plan.desc) == fused
+    walk = P.build_array_plan(
+        np.array(q_lens),
+        np.array(kv_lens),
+        Hq,
+        Hkv,
+        D,
+        split_policy="fused",
+        sm_count=sm,
+        null_requests=True,
+        mask_mode="key_set",
+        vis_rows=np.arange(4),
+    )
+    assert len(walk.desc) == fused
+    assert [d[P.F_VIS] for d in walk.desc] == [d[P.F_REQ] for d in walk.desc]
+
+
+@pytest.mark.cpu_only
+def test_small_page_row_body_reads_the_page_table_offset_from_its_operand():
+    """Device-free: descriptor field 14 is the page-table offset for the Swaps path's bodies and the row of the request's
+    row-visibility block under a mode whose keys are data. The row body -- the only body of those modes -- takes a request's
+    page range from the page-table operand at every page size, the split placement included, and names neither page-table
+    field of the descriptor; the Swaps path, which reads them, refuses those modes."""
+    import inspect
+
+    from flashinfer.attention.batch_invariant import plan as P
+    from flashinfer.attention.batch_invariant.blocks import kernel as row_kernel
+    from flashinfer.attention.batch_invariant.blocks import producer as row_producer
+    from flashinfer.attention.batch_invariant.blocks import softmax as row_softmax
+    from flashinfer.attention.batch_invariant.swaps import compile as swaps
+    from flashinfer.attention.batch_invariant.swaps import kernel as swaps_kernel
+    from flashinfer.attention.batch_invariant.swaps.operands import SwapsPlan
+
+    assert P.F_VIS == P.F_KVPTR0 == 14 and P.F_NPAGES == 15
+    for module in (row_kernel, row_producer, row_softmax):
+        src = inspect.getsource(module)
+        assert "F_KVPTR0" not in src and "F_NPAGES" not in src, module.__name__
+    src = inspect.getsource(row_producer)
+    assert src.count("kv_ptr0 = mKvIndptr[req]") == 2
+    assert src.count("n_pages = mKvIndptr[req + 1] - kv_ptr0") == 2
+    assert "F_KVPTR0" in inspect.getsource(swaps_kernel)
+    for mode in ("key_set", "key_ranges"):
+        for gather in (False, True):
+            with pytest.raises(ValueError, match="Swaps body"):
+                swaps.kernel_name(128, 1, 1, 8, mask_mode=mode, gather=gather)
+            with pytest.raises(ValueError, match="Swaps body"):
+                SwapsPlan(128, 1, 1, 8, mask_mode=mode, gather=gather)
+
+
+@pytest.mark.cpu_only
+def test_kernel_names_are_distinct_across_placements_modes_members_and_launches():
+    """Device-free: every kernel the engine can ask for has its own name -- the row body over (page placement, ragged pool,
+    mask mode, sink member, fixed launch), the Swaps path over (page placement or the gather body, the two modes it
+    implements, sink member, fixed launch) and the fixup -- with the suffixes in one order: placement, mode, ``_sink``,
+    ``_cg``. The combinations no kernel exists for raise."""
+    from flashinfer.attention.batch_invariant import engine, fixup
+    from flashinfer.attention.batch_invariant.blocks import compile as row
+    from flashinfer.attention.batch_invariant.swaps import compile as swaps
+
+    flags = (False, True)
+    modes = ("causal", "non_causal", "key_ranges", "key_set")
+    suffix = {"causal": "", "non_causal": "_nc", "key_ranges": "_br", "key_set": "_mk"}
+    place = {1: "_spr", 2: "_spr", 4: "_sp", 8: "", 16: "", 64: ""}
+    names, count = set(), 0
+    for D in (64, 128, 256):
+        cfg = engine.default_config(D=D)
+        for page, ragged in [(p, False) for p in place] + [(1, True)]:
+            sp = "_rg" if ragged else place[page]
+            for sinks in flags:
+                for fixed in flags:
+                    tail = ("_sink" if sinks else "") + ("_cg" if fixed else "")
+                    for mode in modes:
+                        # the modes whose keys are data have no sink member, and a fixed launch does not run key ranges
+                        if (sinks and mode in ("key_ranges", "key_set")) or (
+                            fixed and mode == "key_ranges"
+                        ):
+                            continue
+                        name = row.kernel_name(
+                            D,
+                            2,
+                            page,
+                            4,
+                            ragged=ragged,
+                            mask_mode=mode,
+                            sinks=sinks,
+                            fixed=fixed,
+                        )
+                        assert (
+                            name
+                            == f"attn_d{D}_g2_p{page}_s4_w1{sp}{suffix[mode]}{tail}"
+                        )
+                        names.add(name)
+                        count += 1
+                    for mode in modes[:2]:
+                        bodies = [False]
+                        if engine.gather_body_implemented(D, page, ragged, 8, cfg):
+                            bodies.append(True)
+                        for gather in bodies:
+                            name = swaps.kernel_name(
+                                D,
+                                2,
+                                page,
+                                8,
+                                ragged,
+                                mask_mode=mode,
+                                sinks=sinks,
+                                fixed=fixed,
+                                gather=gather,
+                            )
+                            body = "_ga" if gather else sp
+                            assert (
+                                name
+                                == f"attn_swaps_d{D}_g2_p{page}_n8{body}{suffix[mode]}{tail}"
+                            )
+                            names.add(name)
+                            count += 1
+        for mode in modes:
+            for fixed in flags:
+                if fixed and mode == "key_ranges":
+                    continue
+                names.add(fixup.kernel_name(D, 4, mask_mode=mode, fixed=fixed))
+                count += 1
+    assert len(names) == count
+    # the gather body exists for paged pools of small pages alone, and no Swaps-path kernel for a mode whose keys are data
+    assert not engine.gather_body_implemented(
+        128, 8, False, 8, engine.default_config(D=128)
+    )
+    assert not engine.gather_body_implemented(
+        128, 1, True, 8, engine.default_config(D=128)
+    )
+    for mode in modes[2:]:
+        for gather in flags:
+            with pytest.raises(ValueError):
+                swaps.kernel_name(128, 2, 1, 8, mask_mode=mode, gather=gather)
+    with pytest.raises(ValueError):
+        row.kernel_name(128, 2, 1, 4, mask_mode="masked")
+    # the engine refuses the members no kernel is named for
+    i32 = dict(dtype=torch.int32)
+    tables = (
+        torch.tensor([0, 1], **i32),
+        torch.tensor([0, 9], **i32),
+        torch.tensor([1], **i32),
+    )
+    host = dict(sm_count=148)
+    with pytest.raises(ValueError, match="has_sinks"):
+        engine.plan_attention(
+            *tables,
+            8,
+            8,
+            128,
+            1,
+            -1,
+            None,
+            None,
+            torch.device("cpu"),
+            has_sinks=True,
+            key_sets=engine.pack_key_sets([1], [9], torch.ones(9)),
+            **host,
+        )
+    with pytest.raises(ValueError, match="has_sinks"):
+        engine.plan_attention(
+            *tables,
+            8,
+            8,
+            128,
+            1,
+            -1,
+            None,
+            None,
+            torch.device("cpu"),
+            has_sinks=True,
+            ranges=torch.tensor([[0, 9]], **i32),
+            **host,
+        )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("kind", ["prefill", "ragged"])
+def test_masked_plan_reaches_the_key_set_kernels_with_and_without_the_lse(
+    monkeypatch, kind
+):
+    """Device-free: a plan with a custom mask through the wrappers' delegate records the ``key_set`` mode whatever ``causal``
+    says, and a run -- with and without the LSE -- asks for the row body and the fixup of that mode (``_mk``), never the
+    Swaps body and never a sink kernel; sinks raise the typed error. The kernels are stubbed."""
+    from flashinfer import utils
+    from flashinfer.attention.batch_invariant import engine, fixup
+    from flashinfer.attention.batch_invariant.blocks import compile as row
+    from flashinfer.attention.batch_invariant.blocks import operands as row_operands
+    from flashinfer.attention.batch_invariant.swaps import compile as swaps
+    from flashinfer.attention.batch_invariant.wrappers import BatchInvariantAttention
+
+    names = []
+
+    def stub(module):
+        def get(*args, **kw):
+            names.append(module.kernel_name(*args, **kw))
+            return lambda *operands: None
+
+        return get
+
+    def no_swaps(*args, **kw):
+        raise AssertionError("a plan whose keys are data never takes the Swaps body")
+
+    monkeypatch.setattr(row, "get_compiled_attention", stub(row))
+    monkeypatch.setattr(swaps, "get_compiled_swaps", no_swaps)
+    monkeypatch.setattr(fixup, "get_fixup", stub(fixup))
+    monkeypatch.setattr(engine, "device_sm_count", lambda device: 204)
+    monkeypatch.setattr(engine, "hw_row_max_enabled", lambda device=None, D=128: False)
+    monkeypatch.setattr(row_operands, "arch_smem_cap", lambda device=None: 228 << 10)
+    monkeypatch.setattr(utils, "device_support_pdl", lambda device: False)
+
+    D, Hq, Hkv, page = 256, 4, 2, 16
+    q_lens, kv_lens = [3, 700, 2], [5000, 40, 2100]
+    paged = kind != "ragged"
+    n_pages = [-(-L // page) for L in kv_lens]
+    mask = torch.ones(
+        sum(a * b for a, b in zip(q_lens, kv_lens, strict=True)), dtype=torch.bool
+    )
+    for causal in (True, False):
+        d = object.__new__(BatchInvariantAttention)
+        d.kind, d.kv_layout, d.device = kind, "NHD", torch.device("cpu")
+        d.workspace = torch.empty(64 << 20, dtype=torch.uint8)
+        d._planned = None
+        d._masked = False
+        d._range_meta, d._range_plans = None, {}
+        args = dict(
+            qo_indptr=_i32([0] + list(torch.cumsum(torch.tensor(q_lens), 0))),
+            kv_indptr=_i32(
+                [0] + list(torch.cumsum(torch.tensor(n_pages if paged else kv_lens), 0))
+            ),
+            kv_indices=torch.arange(sum(n_pages), dtype=torch.int32) if paged else None,
+            kv_last_page_len=_i32(
+                [L - (n - 1) * page for L, n in zip(kv_lens, n_pages, strict=True)]
+            )
+            if paged
+            else None,
+            num_qo_heads=Hq,
+            num_kv_heads=Hkv,
+            head_dim_qk=D,
+            head_dim_vo=D,
+            page_size=page,
+            causal=causal,
+            window_left=-1,
+            logits_soft_cap=None,
+            pos_encoding_mode="NONE",
+            q_data_type=torch.bfloat16,
+            kv_data_type=torch.bfloat16,
+            o_data_type=torch.bfloat16,
+            sm_scale=None,
+            custom_mask=mask,
+        )
+        with pytest.raises(bi.BatchInvariantUnsupportedError, match="sink"):
+            d.plan(**args, has_sinks=True)
+        assert d._planned is None
+        # the neutral serving arguments do not change the plan of a masked batch either
+        d.plan(**args, fixed_split_size=4096, disable_split_kv=True, has_sinks=False)
+        assert d._masked and d._planned.mask_mode == "key_set"
+        plan = d._planned.plan
+        assert plan.groups and engine.swaps_n_pad(plan) == 0
+        q = torch.zeros(sum(q_lens), Hq, D, dtype=torch.bfloat16)
+        if paged:
+            k = torch.zeros(sum(n_pages), page, Hkv, D, dtype=torch.bfloat16)
+        else:
+            k = torch.zeros(sum(kv_lens), Hkv, D, dtype=torch.bfloat16)
+        run = dict(out=None, lse=None, window_left=None)
+        for return_lse in (False, True):
+            names.clear()
+            d.run(
+                q, k, k.clone(), return_lse=return_lse, scales=(1.0, None, 1.0), **run
+            )
+            assert names and all(n.endswith("_mk") for n in names), names
+            assert any(n.startswith("attn_fixup_") for n in names) is bool(
+                plan.fixup_groups
+            )
+        names.clear()
+        with pytest.raises(bi.BatchInvariantUnsupportedError, match="sinks"):
+            d.run(q, k, k.clone(), return_lse=False, sinks=torch.zeros(Hq), **run)
+        with pytest.raises(bi.BatchInvariantUnsupportedError):
+            d.run(q, k, k.clone(), return_lse=False, scales=(0.5,), **run)
+        assert not names
+    # the engine's own entry points refuse the sink member under a mode whose keys are data
+    ks = engine.pack_key_sets([3], [300], torch.ones(900, dtype=torch.bool))
+    one = (_i32([0, 3]), _i32([0, 300]), None, Hq, Hkv, D, 1, -1, None, None, "cpu")
+    with pytest.raises(ValueError, match="sink"):
+        engine.plan_attention(*one, ragged=True, key_sets=ks, has_sinks=True)
+    planned = engine.plan_attention(*one, ragged=True, key_sets=ks)
+    assert planned.mask_mode == "key_set" and planned.causal is True
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 128, 256])
+def test_mask_lse_member(D):
+    """``return_lse`` with a custom mask: the output bits are those of the run without it, the LSE is the reference's over
+    each row's visible keys and ``-inf`` for a row without one (whose output stays ``+0``), paged == ragged, both bases and
+    layouts agree, and the LSE of a row is that of the class whose visible set it has: an all-ones mask gives the non-causal
+    class's LSE bits and a causal-range mask the causal class's."""
+    pr = Problem([300, 5, 130, 40], [1500, 700, 100, 2500], 32, 8, D, 16, seed=21)
+    masks = _random_masks(pr, seed=1)
+    plain = bits(run_masked(pr, masks))
+    out, lse = run_masked(pr, masks, run_kw=LSE)
+    assert torch.equal(bits(out), plain)
+    assert lse.shape == (sum(pr.q_lens), pr.Hq) and lse.dtype == torch.float32
+    ref = masked_lse_reference(pr, masks) / math.log(2.0)
+    empty = torch.cat([~m.any(-1) for m in masks]).to(pr.device)
+    assert empty.any() and (lse[empty] == float("-inf")).all()
+    assert (bits(out[empty]) == 0).all()
+    assert torch.isfinite(lse[~empty]).all()
+    assert (lse[~empty] - ref[~empty]).abs().max().item() < 2e-2
+    lse_bits = lse.view(torch.int32)
+    out_r, lse_r = run_masked(pr, masks, "ragged", run_kw=LSE)
+    assert torch.equal(bits(out_r), plain)
+    assert torch.equal(lse_r.view(torch.int32), lse_bits)
+    out_e, lse_e = run_masked(pr, masks, run_kw=dict(LSE, lse_base="ln"))
+    assert torch.equal(bits(out_e), plain)
+    want = (lse * torch.tensor(math.log(2.0), dtype=torch.float32)).view(torch.int32)
+    assert torch.equal(lse_e.view(torch.int32)[~empty], want[~empty])
+    assert (lse_e[empty] == float("-inf")).all()
+    _, lse_hn = run_masked(pr, masks, run_kw=dict(LSE, lse_layout="HN"))
+    assert torch.equal(lse_hn.t().contiguous().view(torch.int32), lse_bits)
+    # the classes the key-set class contains: the same LSE bits for the same visible set
+    small = Problem([256, 1, 100, 33], [1500, 2500, 100, 1100], 32, 8, D, 16, seed=22)
+    o_c, l_c = run_paged_prefill(small, run_kw=LSE)
+    o_m, l_m = run_masked(small, _causal_masks(small), run_kw=LSE)
+    assert torch.equal(bits(o_m), bits(o_c))
+    assert torch.equal(l_m.view(torch.int32), l_c.view(torch.int32))
+    ones = [
+        torch.ones(ql, kl, dtype=torch.bool)
+        for ql, kl in zip(small.q_lens, small.kv_lens, strict=True)
+    ]
+    o_n, l_n = run_paged_prefill(small, causal=False, run_kw=LSE)
+    o_a, l_a = run_masked(small, ones, run_kw=LSE)
+    assert torch.equal(bits(o_a), bits(o_n))
+    assert torch.equal(l_a.view(torch.int32), l_n.view(torch.int32))
+
+
+@needs_device
+@pytest.mark.parametrize("D", [64, 256])
+def test_mask_lse_of_blocks_without_a_key_under_every_unit_kind(D):
+    """Whole Q tiles and a whole request without a visible key, chunks without one: the LSE (``-inf`` for the rows without a
+    key) is the same bits under fused units and under split units folded in-kernel and by the fixup kernel."""
+    from dataclasses import replace
+
+    from flashinfer.attention.batch_invariant import engine
+
+    pr = Problem([200, 40, 100], [1500, 900, 2600], 32, 8, D, 16, seed=32)
+    masks = _random_masks(pr, seed=11)
+    masks[0][:64] = False
+    masks[0][64:96, :1100] = False
+    masks[0][96:128, 300:] = False
+    masks[1][:] = False
+    masks[2][:, 600:2000] = False
+    out, lse = run_masked(pr, masks, run_kw=LSE)
+    assert (lse[:64] == float("-inf")).all() and (lse[200:240] == float("-inf")).all()
+    assert (bits(out[:64]) == 0).all() and (bits(out[200:240]) == 0).all()
+    ref = masked_lse_reference(pr, masks) / math.log(2.0)
+    live = torch.isfinite(ref)
+    assert torch.equal(live, torch.isfinite(lse))
+    assert (lse[live] - ref[live]).abs().max().item() < 2e-2
+    base = engine.default_config(D=D)
+    for cfg in (
+        replace(base, split_policy="split", merge="fixup"),
+        replace(base, split_policy="split", merge="inkernel"),
+        replace(base, split_policy="fused"),
+    ):
+        got, got_lse = _run_masked_engine(pr, masks, cfg, return_lse=True)
+        assert torch.equal(bits(got), bits(out)), cfg
+        assert torch.equal(got_lse.view(torch.int32), lse.view(torch.int32)), cfg
+
+
+@needs_device
+def test_mask_sinks_cuda_graph_and_neutral_arguments():
+    """What a plan with a custom mask composes with: sinks are refused (``has_sinks=True`` at ``plan()``, ``sinks`` at
+    ``run()``), a ``use_cuda_graph=True`` wrapper takes a mask only when built with ``custom_mask_buf``, and the neutral
+    arguments of the serving call shapes are accepted without changing a bit; every refusal leaves the plan in place."""
+    E = bi.BatchInvariantUnsupportedError
+    pr = Problem([63, 3], [701, 41], 32, 8, 128, 16, seed=29)
+    masks = _random_masks(pr, seed=8)
+    flat = _flat(masks, pr.device)
+    kw = dict(q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16)
+    paged = (pr.qo_indptr, pr.kv_indptr, pr.kv_indices, pr.kv_last, 32, 8, 128, 16)
+    cache = pr.cache("NHD")
+    ref = bits(run_masked(pr, masks)).clone()
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        workspace(pr.device, mb=8), "NHD", batch_invariant=True
+    )
+    with pytest.raises(E, match="sink"):
+        w.plan(*paged, custom_mask=flat, has_sinks=True, **kw)
+    kv_lens = torch.tensor(pr.kv_lens, dtype=torch.int32)
+    q_lens = torch.tensor(pr.q_lens, dtype=torch.int32)
+    w.plan(
+        *paged,
+        custom_mask=flat,
+        has_sinks=False,
+        fixed_split_size=4096,
+        disable_split_kv=True,
+        seq_lens=kv_lens,
+        seq_lens_q=q_lens,
+        **kw,
+    )
+    sinks = torch.zeros(32, dtype=torch.float32, device=pr.device)
+    with pytest.raises(E, match="sink"):
+        w.run(pr.q, cache, sinks=sinks)
+    with pytest.raises(E):
+        w.run(pr.q, cache, q_scale=0.5)
+    got = w.run(pr.q, cache, q_scale=1.0, k_scale=1.0, v_scale=None)
+    assert torch.equal(bits(got), ref)
+    with pytest.raises(E):
+        w.plan(*paged, custom_mask=flat, seq_lens=kv_lens + 1, **kw)
+    assert torch.equal(bits(w.run(pr.q, cache)), ref)
+    # use_cuda_graph=True on a wrapper built without custom_mask_buf: a mask raises as on the regular wrapper, and the
+    # refusal leaves the wrapper unplanned
+    g = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        workspace(pr.device, mb=8),
+        "NHD",
+        use_cuda_graph=True,
+        qo_indptr_buf=torch.zeros(3, dtype=torch.int32, device=pr.device),
+        paged_kv_indptr_buf=torch.zeros(3, dtype=torch.int32, device=pr.device),
+        paged_kv_indices_buf=torch.zeros(
+            pr.kv_indices.numel(), dtype=torch.int32, device=pr.device
+        ),
+        paged_kv_last_page_len_buf=torch.zeros(2, dtype=torch.int32, device=pr.device),
+        batch_invariant=True,
+    )
+    with pytest.raises(ValueError, match="custom_mask_buf must be initialized"):
+        g.plan(*paged, custom_mask=flat, **kw)
+    assert g._batch_invariant._planned is None and g._batch_invariant._fixed is None
+
+
+# ------------------------------------------------------------------------------------------------------ custom masks under CUDA graphs
+@pytest.mark.cpu_only
+def test_mask_key_words_packed_without_a_summary_equal_the_key_sets():
+    """``engine.pack_key_words`` (the pack of a ``use_cuda_graph=True`` plan: queued work, nothing read back) writes the words
+    of ``engine.pack_key_sets`` in the layout ``engine.key_set_layout`` states from the lengths alone -- requests without query
+    tokens, with more query tokens than keys, key counts on and around tile boundaries, bool and integer masks, the window,
+    a reused scratch -- and the eight-keys-per-byte pack is ``numpy.packbits(bitorder="little")``."""
+    import numpy as np
+
+    from flashinfer.attention.batch_invariant import engine
+
+    rng = np.random.default_rng(3)
+    key_bytes = rng.integers(0, 2, size=(4096, 8), dtype=np.uint8)
+    v = torch.from_numpy(key_bytes.copy()).reshape(-1).view(torch.int64)
+    v.mul_(engine._KEY_BYTE_PACK)
+    v.bitwise_right_shift_(56)
+    v.bitwise_and_(255)
+    want = np.packbits(key_bytes, axis=1, bitorder="little").reshape(-1)
+    assert np.array_equal(v.numpy().astype(np.uint8), want)
+
+    g = torch.Generator().manual_seed(5)
+    scratch = None
+    for q_lens, kv_lens in (
+        ([3, 0, 5, 2], [200, 7, 130, 1]),
+        ([4, 4, 4], [128, 127, 129]),
+        ([300, 1], [40, 1500]),
+        ([0, 0], [10, 0]),
+        ([16] * 5, [1040, 2064, 16, 512, 513]),
+    ):
+        flat = torch.cat(
+            [
+                (torch.rand(ql, kl, generator=g) < 0.5).reshape(-1)
+                for ql, kl in zip(q_lens, kv_lens, strict=True)
+            ]
+            + [torch.zeros(0, dtype=torch.bool)]
+        )
+        words, rows, row_start, need = engine.key_set_layout(q_lens, kv_lens)
+        for mask, window in ((flat, -1), (flat.to(torch.uint8) * 3, -1), (flat, 40)):
+            ks = engine.pack_key_sets(q_lens, kv_lens, flat, window_left=window)
+            assert ks.rows == need and ks.row_start == row_start.tolist()
+            out = torch.full((64 * need + 17,), 0xAB, dtype=torch.uint8)
+            scratch = engine.pack_key_words(mask, q_lens, kv_lens, out, window, scratch)
+            assert torch.equal(out[: 64 * need], ks.words.view(torch.uint8))
+            assert bool((out[64 * need :] == 0xAB).all())
+        for b, (ql, kl) in enumerate(zip(q_lens, kv_lens, strict=True)):
+            assert words[b] == 4 * -(-kl // 128) and rows[b] == -(-ql * words[b] // 16)
+    # the capacity arithmetic of the verify shape: D draft rows over prefix + D keys, per request
+    for B, D, P in ((1, 4, 1024), (16, 8, 8192), (64, 16, 32768)):
+        _, _, _, need = engine.key_set_layout([D] * B, [P + D] * B)
+        assert need == B * -(-D * 4 * -(-(P + D) // 128) // 16)
+
+
+@pytest.mark.cpu_only
+def test_array_planner_key_set_mode_and_its_visibility_rows():
+    """The array planner under the ``key_set`` mode: the tables of ``build_plan(mask_mode="key_set")`` without a summary,
+    entry for entry, except field 14, which holds the request's row-visibility row (``F_VIS``) where the other modes hold its
+    page-table offset -- after a fresh plan, after the same-shape shortcut of the next plan, and in the paired placement's
+    tables; a slot without rows gets no unit."""
+    import random
+
+    import numpy as np
+
+    from flashinfer.attention.batch_invariant import plan as P
+
+    assert P.F_VIS == P.F_KVPTR0 == 14
+    rng = random.Random(11)
+    for case in range(40):
+        Hq, Hkv = rng.choice([(8, 8), (32, 8), (4, 1)])
+        D = rng.choice([64, 128, 256])
+        n = rng.randint(1, 6)
+        q_lens = [rng.choice([0, 1, 4, 16, 130, 300]) for _ in range(n)]
+        kv_lens = [rng.choice([1, 100, 513, 1040, 3000]) for _ in range(n)]
+        sm = rng.choice([1, 8, 148])
+        opts = dict(
+            split_policy=rng.choice(["auto", "split", "fused"]),
+            sm_count=sm,
+            merge=rng.choice(["auto", "fixup", "inkernel"]),
+            unit_budget=rng.choice([0, 64, 10**9]),
+            row_budget=rng.choice([-1, 0, 5000]),
+            mask_mode="key_set",
+        )
+        qo = [0]
+        for q in q_lens:
+            qo.append(qo[-1] + q)
+        indptr = [0]
+        for L in kv_lens:
+            indptr.append(indptr[-1] + L)
+        ref = P.build_plan(
+            qo, indptr, [1] * n, Hq, Hkv, D, 1, rng.choice([-1, 50]), **opts
+        )
+        vis_rows = np.arange(n, dtype=np.int64) * 7 + 1000
+        args = (np.array(q_lens), np.array(kv_lens), Hq, Hkv, D, rng.choice([-1, 50]))
+        got = P.build_array_plan(
+            *args, kv_indptr=np.array(indptr), vis_rows=vis_rows, **opts
+        )
+
+        def strip(desc):
+            return [d[: P.F_VIS] + d[P.F_VIS + 1 :] for d in desc]
+
+        assert strip(got.desc) == strip(ref.desc), (case, q_lens, kv_lens, opts)
+        assert got.groups == ref.groups and got.ws_rows == ref.ws_rows
+        assert {d[P.F_REQ] for d in got.desc} == {b for b in range(n) if q_lens[b] > 0}
+        for plan, rows in ((got, vis_rows),):
+            assert all(d[P.F_VIS] == rows[d[P.F_REQ]] for d in plan.desc)
+        # the next plan of the same shape: the shortcut rewrites the lengths and keeps the mode's field 14
+        grown = [L + 1 if L % 128 else L for L in kv_lens]
+        grown_indptr = [0]
+        for L in grown:
+            grown_indptr.append(grown_indptr[-1] + L)
+        moved = vis_rows + 13
+        nxt = P.build_array_plan(
+            np.array(q_lens),
+            np.array(grown),
+            *args[2:],
+            kv_indptr=np.array(grown_indptr),
+            vis_rows=moved,
+            previous=got,
+            **opts,
+        )
+        fresh = P.build_array_plan(
+            np.array(q_lens),
+            np.array(grown),
+            *args[2:],
+            kv_indptr=np.array(grown_indptr),
+            vis_rows=moved,
+            **opts,
+        )
+        assert nxt.desc == fresh.desc and nxt.groups == fresh.groups
+        assert all(d[P.F_VIS] == moved[d[P.F_REQ]] for d in nxt.desc)
+        for table in (
+            P.lone_units_array(nxt.desc_array),
+            P.pair_units_array(nxt.desc_array, sm),
+        ):
+            assert all(row[P.F_VIS] == moved[row[P.F_REQ]] for row in table.tolist()), (
+                case
+            )
+
+
+def _eager_masked(pr: Problem, q, q_lens, kv_lens, masks, window_left=-1, run_kw=None):
+    """An eager batch-invariant paged prefill with ``masks`` (one ``(q_len, kv_len)`` bool tensor per slot) of the first
+    ``sum(q_lens)`` rows of ``q`` over the first ``kv_lens[b]`` keys of every request; ``None`` without a query token."""
+    total = sum(q_lens)
+    if not total:
+        return None
+    indptr, idx, last = _prefix_tables(pr, kv_lens)
+    qo = torch.tensor(
+        [sum(q_lens[:b]) for b in range(len(q_lens) + 1)], dtype=torch.int32
+    )
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        workspace(pr.device), "NHD", batch_invariant=True
+    )
+    w.plan(
+        qo,
+        indptr,
+        idx,
+        last,
+        pr.Hq,
+        pr.Hkv,
+        pr.D,
+        pr.page,
+        custom_mask=_flat(masks, pr.device),
+        window_left=window_left,
+        q_data_type=torch.bfloat16,
+        kv_data_type=torch.bfloat16,
+    )
+    return w.run(q[:total].contiguous(), pr.cache("NHD"), **(run_kw or {}))
+
+
+def _slot_masks(q_lens, kv_lens, seed, density=0.5):
+    """Random masks per slot with rows without a visible key, absent tiles and absent leading / trailing chunks, and a row
+    whose only key is the request's last (written after the bulk edits, so that it keeps that key)."""
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    masks = []
+    for ql, kl in zip(q_lens, kv_lens, strict=True):
+        m = torch.rand(ql, kl, generator=g) < density
+        if kl > 300:
+            m[: ql // 2, 128:256] = False  # tile 1 absent for half the rows
+        if kl > 1100:
+            m[ql // 3 :, :512] = False  # the first chunk absent for the later rows
+            m[: ql // 3, 1024:] = (
+                False  # the chunks past the second absent for the others
+            )
+        if ql >= 4:
+            m[1] = False  # no visible key
+            m[2] = False
+            m[2, kl - 1] = True  # the last key alone
+        masks.append(m)
+    return masks
+
+
+class _GraphPrefillMasked(_GraphPrefill):
+    """``_GraphPrefill`` built with ``custom_mask_buf`` / ``mask_indptr_buf``: every plan brings the batch's flat mask."""
+
+    def __init__(self, pr, max_rows, mask_bytes, window_left=-1, lse=None):
+        super().__init__(pr, max_rows, window_left=window_left, lse=lse)
+        dev = pr.device
+        self.mask_buf = torch.zeros(mask_bytes, dtype=torch.uint8, device=dev)
+        self.mask_indptr_buf = torch.zeros(
+            len(pr.kv_lens) + 1, dtype=torch.int32, device=dev
+        )
+        self.w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            workspace(dev),
+            "NHD",
+            use_cuda_graph=True,
+            qo_indptr_buf=self.qo_buf,
+            paged_kv_indptr_buf=self.indptr_buf,
+            paged_kv_indices_buf=self.indices_buf,
+            paged_kv_last_page_len_buf=self.last_buf,
+            custom_mask_buf=self.mask_buf,
+            mask_indptr_buf=self.mask_indptr_buf,
+            max_total_num_rows=max_rows,
+            batch_invariant=True,
+        )
+
+    def plan(self, q_lens, kv_lens, masks, **kw):
+        pr = self.pr
+        indptr, idx, last = _prefix_tables(pr, kv_lens)
+        qo = torch.tensor(
+            [sum(q_lens[:b]) for b in range(len(q_lens) + 1)], dtype=torch.int32
+        )
+        opts = dict(
+            custom_mask=_flat(masks, pr.device),
+            window_left=self.window_left,
+            q_data_type=torch.bfloat16,
+            kv_data_type=torch.bfloat16,
+        )
+        opts.update(kw)
+        self.w.plan(qo, indptr, idx, last, pr.Hq, pr.Hkv, pr.D, pr.page, **opts)
+
+    def check(self, q_lens, kv_lens, masks, run_kw=None, **kw):
+        """Replan, replay, and compare with an eager masked wrapper: the planned rows bit for bit, the rows beyond untouched."""
+        self.plan(q_lens, kv_lens, masks, **kw)
+        self.launch()
+        torch.cuda.synchronize()
+        total = sum(q_lens)
+        ref = _eager_masked(
+            self.pr, self.q, q_lens, kv_lens, masks, self.window_left, run_kw
+        )
+        ref_out, ref_lse = ref if isinstance(ref, tuple) else (ref, None)
+        if ref is not None:
+            assert torch.equal(bits(self.out[:total]), bits(ref_out)), (q_lens, kv_lens)
+        assert bool((self.out[total:] == self.JUNK).all()), (q_lens, kv_lens)
+        if self.lse is not None:
+            if ref is not None:
+                assert torch.equal(bits(self.lse[:total]), bits(ref_lse))
+            assert bool((self.lse[total:] == self.JUNK).all()), (q_lens, kv_lens)
+        return self.w._batch_invariant._planned.plan
+
+
+MASKED_GRAPH_STEPS = (
+    # (query lengths, KV lengths) per request slot: more query tokens than keys, Q tiles of 128 rows and more, slots
+    # without rows, prefixes across 512-key chunks, a nearly empty batch, an empty one, the first batch again
+    ([300, 200, 150, 50], [300, 1200, 150, 2600]),
+    ([5, 0, 130, 0], [600, 0, 2900, 0]),
+    ([64, 64, 64, 64], [513, 2049, 1, 3000]),
+    ([0, 0, 1, 0], [0, 0, 77, 0]),
+    ([0, 0, 0, 0], [0, 0, 0, 0]),
+    ([300, 200, 150, 50], [300, 1200, 150, 2600]),
+)
+
+
+@needs_device
+@pytest.mark.parametrize("page", [1, 16])
+@pytest.mark.parametrize("D,Hq,Hkv", [(64, 32, 8), (128, 32, 8), (256, 8, 8)])
+def test_cuda_graph_masked_prefill_replans_equal_eager(D, Hq, Hkv, page):
+    """Custom masks under ``use_cuda_graph=True``: one capture, then a ``plan(custom_mask=...)`` with other lengths and another
+    mask before every replay. Every plan's rows have the bits of an eager masked wrapper on the same batch -- rows, tiles
+    and leading chunks without a visible key included --, the rows beyond the plan are untouched, the kernel is the row
+    body of the ``key_set`` mode for every plan and the LSE member follows (``-inf`` for a row without a key)."""
+    pr = Problem([1] * 4, [3000] * 4, Hq, Hkv, D, page, seed=61)
+    for lse in (None, {}):
+        gp = _GraphPrefillMasked(pr, 700, 1 << 20, lse=lse)
+        run_kw = None if lse is None else LSE
+        for i, (q_lens, kv_lens) in enumerate(MASKED_GRAPH_STEPS):
+            masks = _slot_masks(q_lens, kv_lens, seed=i)
+            gp.check(q_lens, kv_lens, masks, run_kw=run_kw)
+        d = gp.w._batch_invariant
+        assert d._planned.mask_mode == "key_set" and d._masked
+        assert d._fixed.n_pad == 0 and d._fixed.key_table is not None
+        if lse is not None:
+            masks = _slot_masks(*MASKED_GRAPH_STEPS[0], seed=9)
+            gp.check(*MASKED_GRAPH_STEPS[0], masks, run_kw=run_kw)
+            assert bool((gp.lse[1] == float("-inf")).all())
+    # the classes the key-set class contains, on the captured graph: an all-ones mask is the non-causal class and a
+    # causal-range mask the causal class
+    q_lens, kv_lens = [100, 7, 300, 0], [300, 40, 300, 0]
+    ones = [
+        torch.ones(ql, kl, dtype=torch.bool)
+        for ql, kl in zip(q_lens, kv_lens, strict=True)
+    ]
+    gp.check(q_lens, kv_lens, ones, run_kw=run_kw)
+    total = sum(q_lens)
+    nc = _eager_prefill(pr, gp.q, q_lens, kv_lens, causal=False)
+    assert torch.equal(bits(gp.out[:total]), bits(nc))
+    tri = [
+        torch.arange(kl)[None, :] <= (kl - ql) + torch.arange(ql)[:, None]
+        for ql, kl in zip(q_lens, kv_lens, strict=True)
+    ]
+    gp.check(q_lens, kv_lens, tri, run_kw=run_kw)
+    assert torch.equal(
+        bits(gp.out[:total]), bits(_eager_prefill(pr, gp.q, q_lens, kv_lens))
+    )
+
+
+@needs_device
+def test_cuda_graph_masked_prefill_window_and_unit_kinds():
+    """A window with a mask under ``use_cuda_graph=True`` is ANDed into the key bits (and frozen with the wrapper); and the
+    fixed launch of the ``key_set`` mode under every unit kind and fold placement, plan after plan on one captured graph:
+    fused, split with in-kernel folds and with the fixup kernel, with chunks that hold no visible key."""
+    from dataclasses import replace
+
+    from flashinfer.attention.batch_invariant import engine
+
+    pr = Problem([1] * 3, [3000] * 3, 32, 8, 128, 16, seed=62)
+    gp = _GraphPrefillMasked(pr, 400, 1 << 20, window_left=700)
+    for i, (q_lens, kv_lens) in enumerate(
+        (([200, 100, 100], [3000, 1500, 700]), ([40, 0, 9], [300, 0, 129]))
+    ):
+        gp.check(
+            q_lens, kv_lens, _slot_masks(q_lens, kv_lens, seed=20 + i, density=0.8)
+        )
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="window_left"):
+        gp.plan(
+            [1, 1, 1], [8, 4, 77], _slot_masks([1, 1, 1], [8, 4, 77], 1), window_left=-1
+        )
+    # the engine's fixed launch, the unit kind and the fold placement chosen per plan
+    dev = pr.device
+    k, v = pr.cache("NHD")
+    max_rows = 400
+    g = torch.Generator(device="cpu").manual_seed(5)
+    q = (torch.randn(max_rows, 32, 128, generator=g) * 1.5).to(torch.bfloat16).to(dev)
+    cfg = engine.default_config(D=128)
+    key_buffer = torch.zeros(1 << 20, dtype=torch.uint8, device=dev)
+    fixed = engine.FixedLaunch(
+        3,
+        None,
+        32,
+        8,
+        128,
+        16,
+        cfg,
+        workspace(dev),
+        dev,
+        max_rows=max_rows,
+        mask_mode="key_set",
+        key_buffer=key_buffer,
+    )
+    indices_buf = torch.zeros(pr.kv_indices.numel(), dtype=torch.int32, device=dev)
+    out = torch.empty_like(q)
+    graph = None
+    kinds = set()
+    for n, (q_lens, kv_lens, policy, merge) in enumerate(
+        (
+            ([200, 100, 100], [3000, 1500, 700], "split", "auto"),
+            ([40, 0, 9], [300, 0, 129], "split", "fixup"),
+            ([100, 200, 100], [3000, 3000, 3000], "fused", "auto"),
+            ([3, 300, 1], [513, 2049, 64], "split", "inkernel"),
+            ([200, 100, 100], [3000, 1500, 700], "split", "fixup"),
+        )
+    ):
+        masks = _slot_masks(q_lens, kv_lens, seed=30 + n)
+        indptr, idx, last = _prefix_tables(pr, kv_lens)
+        qo = torch.tensor([sum(q_lens[:b]) for b in range(4)], dtype=torch.int32)
+        planned = engine.plan_attention(
+            qo,
+            indptr,
+            last,
+            32,
+            8,
+            128,
+            16,
+            -1,
+            replace(cfg, split_policy=policy, merge=merge),
+            fixed=fixed,
+            key_mask=_flat(masks, dev),
+        )
+        indices_buf[: idx.numel()].copy_(idx)
+        plan = planned.plan
+        kinds.add((bool(plan.num_groups), bool(plan.num_fixup_groups)))
+        args = (planned, q, k, v, fixed.kv_indptr, indices_buf, 1.0 / math.sqrt(128))
+        if graph is None:
+            s = torch.cuda.Stream()
+            s.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(s):
+                engine.run_attention(*args, out=out)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=s):
+                    engine.run_attention(*args, out=out)
+            torch.cuda.synchronize()
+        out.fill_(3.0)
+        graph.replay()
+        torch.cuda.synchronize()
+        total = sum(q_lens)
+        ref = _eager_masked(pr, q, q_lens, kv_lens, masks)
+        assert torch.equal(bits(out[:total]), bits(ref)), (q_lens, policy, merge)
+        assert bool((out[total:] == 3.0).all())
+    assert kinds == {(False, False), (True, False), (True, True)}
+
+
+@needs_device
+def test_cuda_graph_masked_prefill_contract():
+    """The contract of custom masks under ``use_cuda_graph=True``: the mask buffer decides for the wrapper's lifetime
+    (a plan without a mask raises, a wrapper without the buffer refuses a mask as the regular wrapper does), the capacity
+    is the buffer's size in the class's layout, a packed mask, sinks and a mask of another size raise, the buffers the
+    kernels read may not be an output, and a refused plan leaves the last plan's replay in place."""
+    E = bi.BatchInvariantUnsupportedError
+    assert tuple(bi.ATTENTION_CUDA_GRAPH_CUSTOM_MASK_WRAPPERS) == WRAPPERS[1:2]
+    assert "ATTENTION_CUDA_GRAPH_CUSTOM_MASK_WRAPPERS" in bi.__all__
+    assert set(bi.ATTENTION_CUDA_GRAPH_CUSTOM_MASK_WRAPPERS) <= set(
+        bi.ATTENTION_CUDA_GRAPH_WRAPPERS
+    )
+    from flashinfer.attention.batch_invariant import engine
+
+    pr = Problem([1] * 3, [3000] * 3, 32, 8, 128, 16, seed=63)
+    q_lens, kv_lens = [10, 7, 30], [300, 40, 129]
+    masks = _slot_masks(q_lens, kv_lens, seed=3)
+    _, _, _, need = engine.key_set_layout(q_lens, kv_lens)
+    gp = _GraphPrefillMasked(pr, 64, 64 * need)
+    gp.check(q_lens, kv_lens, masks)  # exactly the capacity
+    good = bits(gp.out).clone()
+    big_q, big_kv = [10, 7, 30], [300, 40, 257]
+    with pytest.raises(ValueError, match="custom_mask_buf"):
+        gp.plan(big_q, big_kv, _slot_masks(big_q, big_kv, seed=4))
+    with pytest.raises(E, match="without a custom mask"):
+        _GraphPrefill.plan(gp, q_lens, kv_lens)
+    with pytest.raises(E, match="packed_custom_mask"):
+        gp.plan(q_lens, kv_lens, masks, packed_custom_mask=_packed(masks, pr.device))
+    with pytest.raises(E, match="sink"):
+        gp.plan(q_lens, kv_lens, masks, has_sinks=True)
+    with pytest.raises(E, match="custom_mask"):
+        gp.plan(q_lens, kv_lens, [m[:, :-1] for m in masks])
+    cache = pr.cache("NHD")
+    with pytest.raises(E, match="sink"):
+        gp.w.run(gp.q, cache, sinks=torch.zeros(32, device=pr.device))
+    gp.launch()
+    torch.cuda.synchronize()
+    assert torch.equal(bits(gp.out), good)
+    # a first plan without a mask on a wrapper built with the buffer, and a mask on a wrapper built without it
+    fresh = _GraphPrefillMasked(pr, 64, 1 << 16)
+    with pytest.raises(E, match="without a custom mask"):
+        _GraphPrefill.plan(fresh, q_lens, kv_lens)
+    assert fresh.w._batch_invariant._fixed is None
+    fresh.check(q_lens, kv_lens, masks)
+    lse = fresh.mask_buf.view(torch.float32)[: 64 * 32].view(64, 32)
+    with pytest.raises(E, match="lse buffer"):
+        fresh.w.run(fresh.q, cache, return_lse=True, lse=lse)
+    plain = _GraphPrefill(pr, 64)
+    with pytest.raises(ValueError, match="custom_mask_buf must be initialized"):
+        _GraphPrefillMasked.plan(plain, q_lens, kv_lens, masks)
+    assert plain.w._batch_invariant._fixed is None
+    plain.check(q_lens, kv_lens)
+    # the buffer's dtype and device are the constructor's to refuse; the decode wrapper has no mask buffer
+    with pytest.raises(E, match="custom_mask_buf"):
+        flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            workspace(pr.device),
+            "NHD",
+            use_cuda_graph=True,
+            qo_indptr_buf=gp.qo_buf,
+            paged_kv_indptr_buf=gp.indptr_buf,
+            paged_kv_indices_buf=gp.indices_buf,
+            paged_kv_last_page_len_buf=gp.last_buf,
+            custom_mask_buf=torch.zeros(1024, dtype=torch.int32, device=pr.device),
+            mask_indptr_buf=gp.mask_indptr_buf,
+            batch_invariant=True,
+        )
+
+
+# ------------------------------------------------------------------------------------------------------ the graph follow-ups on the masked path
+@pytest.mark.cpu_only
+def test_array_planner_key_set_mode_keeps_its_own_query_lengths():
+    """The same-shape shortcut under the ``key_set`` mode compares against the planner's own copy of the query lengths: a
+    caller that reuses its array for the next batch gets that batch's tables, with that batch's visibility rows."""
+    import numpy as np
+
+    from flashinfer.attention.batch_invariant import engine
+    from flashinfer.attention.batch_invariant import plan as P
+
+    kv_lens = np.array([700, 700, 300])
+    q_lens = np.array([8, 8, 0])
+
+    def rows(q):
+        return engine.key_set_layout(q, kv_lens)[2]
+
+    kw = dict(mask_mode="key_set")
+    first = P.build_array_plan(q_lens, kv_lens, 8, 8, 128, vis_rows=rows(q_lens), **kw)
+    assert first.shape[1] is not q_lens
+    q_lens[:] = [8, 4, 8]  # the caller's array, reused in place
+    again = P.build_array_plan(
+        q_lens, kv_lens, 8, 8, 128, vis_rows=rows(q_lens), previous=first, **kw
+    )
+    fresh = P.build_array_plan(
+        np.array([8, 4, 8]), kv_lens, 8, 8, 128, vis_rows=rows(q_lens), **kw
+    )
+    assert again.desc == fresh.desc and again.groups == fresh.groups
+    assert {d[P.F_REQ] for d in again.desc} == {0, 1, 2}
+    assert not first.same_shape(again.shape)
+    # the layout's rows are a function of what the key holds: a same-shape plan has the same visibility rows
+    grown = kv_lens + 1
+    hit = P.build_array_plan(
+        q_lens, grown, 8, 8, 128, vis_rows=rows(q_lens), previous=again, **kw
+    )
+    assert hit.shape is again.shape
+    assert (engine.key_set_layout(q_lens, grown)[2] == rows(q_lens)).all()
+    assert all(d[P.F_VIS] == rows(q_lens)[d[P.F_REQ]] for d in hit.desc)
+
+
+@needs_device
+@pytest.mark.parametrize("lse", [False, True])
+def test_cuda_graph_masked_prefill_rows_and_slots_without_a_key(lse):
+    """Every way a row of a masked graph plan can be without a key, plan after plan on one capture: a slot without rows
+    (with and without keys named), a request whose mask is all False, single rows without a visible key next to live
+    ones. Rows without a visible key are zeros with an LSE of ``-inf``, the others have the eager bits, nothing beyond the
+    plan is written; a slot with rows and no key (no pages, or pages whose last-page length is zero) raises and leaves the
+    last plan's replay in place."""
+    E = bi.BatchInvariantUnsupportedError
+    pr = Problem([1] * 4, [3000] * 4, 32, 8, 128, 16, seed=71)
+    gp = _GraphPrefillMasked(pr, 256, 1 << 18, lse={} if lse else None)
+    run_kw = LSE if lse else None
+    steps = (
+        ([16, 16, 16, 16], [700, 40, 1300, 513]),
+        (
+            [16, 0, 16, 0],
+            [700, 40, 1300, 0],
+        ),  # slots without rows, with keys and without
+        ([0, 0, 16, 0], [0, 0, 77, 0]),
+        ([16, 16, 16, 16], [700, 40, 1300, 513]),
+    )
+    for i, (q_lens, kv_lens) in enumerate(steps):
+        g = torch.Generator(device="cpu").manual_seed(100 + i)
+        masks = [
+            torch.rand(ql, kl, generator=g) < 0.5
+            for ql, kl in zip(q_lens, kv_lens, strict=True)
+        ]
+        if q_lens[0]:
+            masks[0][:] = (
+                False  # a request with rows and keys and no visible key at all
+            )
+        if q_lens[2]:
+            masks[2][3] = False  # one row without a visible key among live ones
+            masks[2][5] = False
+            masks[2][5, -1] = True  # the last key alone
+        gp.check(q_lens, kv_lens, masks, run_kw=run_kw)
+        off = 0
+        for ql, m in zip(q_lens, masks, strict=True):
+            empty = (~m.any(-1)).to(pr.device)
+            assert bool((bits(gp.out[off : off + ql][empty]) == 0).all())
+            if lse:
+                assert bool((gp.lse[off : off + ql][empty] == float("-inf")).all())
+                assert bool(torch.isfinite(gp.lse[off : off + ql][~empty]).all())
+            off += ql
+    good = bits(gp.out).clone()
+    q_lens, kv_lens = [16, 16, 16, 16], [700, 0, 1300, 513]
+    masks = [
+        torch.ones(ql, kl, dtype=torch.bool)
+        for ql, kl in zip(q_lens, kv_lens, strict=True)
+    ]
+    with pytest.raises(E, match="no key"):
+        gp.plan(q_lens, kv_lens, masks)
+    # pages whose last-page length is zero hold no key either: the planner's own key count decides
+    indptr, idx, last = _prefix_tables(pr, [700, 16, 1300, 513])
+    last = last.clone()
+    last[1] = 0
+    qo = torch.tensor([0, 16, 32, 48, 64], dtype=torch.int32)
+    with pytest.raises(E, match="no key"):
+        gp.w.plan(
+            qo,
+            indptr,
+            idx,
+            last,
+            pr.Hq,
+            pr.Hkv,
+            pr.D,
+            pr.page,
+            custom_mask=_flat(masks, pr.device),
+            q_data_type=torch.bfloat16,
+            kv_data_type=torch.bfloat16,
+        )
+    gp.launch()
+    torch.cuda.synchronize()
+    assert torch.equal(bits(gp.out), good)
+
+
+@needs_device
+@pytest.mark.parametrize("failure", ["capacity", "size", "no_mask", "engine"])
+def test_cuda_graph_masked_failed_first_plan_leaves_the_wrapper_unplanned(
+    failure, monkeypatch
+):
+    """A first plan of a masked graph wrapper that fails -- a mask beyond the buffer's capacity, a mask of another size, no
+    mask at all, or an error inside the planner -- leaves the wrapper as it was built: no launch, no row capacity, no
+    frozen option; the next correct plan (with other lengths and more rows than the failed one) is the first plan, and it
+    captures and replays with the eager bits. The same failure on a later plan leaves that plan's replay in place."""
+    from flashinfer.attention.batch_invariant import engine
+
+    pr = Problem([1] * 3, [3000] * 3, 32, 8, 128, 16, seed=72)
+    q_lens, kv_lens = [10, 7, 30], [300, 40, 129]
+    masks = _slot_masks(q_lens, kv_lens, seed=3)
+    _, _, _, need = engine.key_set_layout(q_lens, kv_lens)
+    big_q, big_kv = [10, 7, 30], [300, 40, 2000]
+    big = _slot_masks(big_q, big_kv, seed=4)
+
+    def fail(gp):
+        if failure == "capacity":
+            with pytest.raises(ValueError, match="custom_mask_buf"):
+                gp.plan(big_q, big_kv, big)
+        elif failure == "size":
+            with pytest.raises(bi.BatchInvariantUnsupportedError, match="custom_mask"):
+                gp.plan(q_lens, kv_lens, [m[:-1] for m in masks])
+        elif failure == "no_mask":
+            with pytest.raises(
+                bi.BatchInvariantUnsupportedError, match="without a custom mask"
+            ):
+                _GraphPrefill.plan(gp, q_lens, kv_lens)
+        else:
+            real = engine.plan_attention
+
+            def failing(*args, **kw):
+                real(
+                    *args, **kw
+                )  # the launch's tables and the key bits are written, then the plan fails
+                raise RuntimeError("planner failure")
+
+            monkeypatch.setattr(engine, "plan_attention", failing)
+            with pytest.raises(RuntimeError, match="planner failure"):
+                gp.plan(
+                    [3, 3, 3], [300, 40, 129], _slot_masks([3, 3, 3], [300, 40, 129], 5)
+                )
+            monkeypatch.setattr(engine, "plan_attention", real)
+
+    gp = _GraphPrefillMasked(pr, 64, 64 * need)
+    gp.w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        workspace(pr.device),
+        "NHD",
+        use_cuda_graph=True,
+        qo_indptr_buf=gp.qo_buf,
+        paged_kv_indptr_buf=gp.indptr_buf,
+        paged_kv_indices_buf=gp.indices_buf,
+        paged_kv_last_page_len_buf=gp.last_buf,
+        custom_mask_buf=gp.mask_buf,
+        mask_indptr_buf=gp.mask_indptr_buf,
+        batch_invariant=True,  # no declared row capacity: the first successful plan's rows
+    )
+    d = gp.w._batch_invariant
+    fail(gp)
+    assert d._fixed is None and d._frozen_plan is None and d._planned is None
+    assert d._max_rows is None and not d._masked
+    gp.check(q_lens, kv_lens, masks)  # more rows than the failed engine plan had
+    assert d._max_rows == sum(q_lens) and d._masked
+    good = bits(gp.out).clone()
+    if (
+        failure != "engine"
+    ):  # refused before anything is written: the last plan's replay is in place
+        fail(gp)
+        gp.launch()
+        torch.cuda.synchronize()
+        assert torch.equal(bits(gp.out), good)
+    gp.check([10, 0, 30], [300, 0, 129], [masks[0], masks[1][:0, :0], masks[2]])
+
+
+@needs_device
+def test_cuda_graph_masked_fixed_launch_capacities_at_the_verify_shape():
+    """The fixed launch of the ``key_set`` mode holds any plan of the verify shape within its capacities: 64 requests of 16
+    draft rows over a 32K-key prefix, where splitting every unit into its 65 chunks would need far more units and fixup
+    groups than the launch has -- the planner keeps units fused to fit, under every unit kind and fold placement asked
+    for; a fixup group costs at least two units, so the groups stay within half the unit capacity and within the Q tiles.
+    Then a many-chunk batch under the fixup kernel on a captured graph has the eager bits."""
+    from dataclasses import replace
+
+    from flashinfer.attention.batch_invariant import engine
+    from flashinfer.attention.batch_invariant import plan as P
+
+    dev = torch.device("cuda")
+    B, draft, prefix, Hq, Hkv, D = 64, 16, 32768, 32, 8, 128
+    L = prefix + draft
+    cfg = engine.default_config(D=D)
+    _, _, _, need = engine.key_set_layout([draft] * B, [L] * B)
+    key_buffer = torch.zeros(64 * need, dtype=torch.uint8, device=dev)
+    fixed = engine.FixedLaunch(
+        B,
+        None,
+        Hq,
+        Hkv,
+        D,
+        1,
+        cfg,
+        workspace(dev),
+        dev,
+        max_rows=B * draft,
+        mask_mode="key_set",
+        key_buffer=key_buffer,
+    )
+    tiles = B * Hkv
+    assert fixed.n_pad == 0 and fixed.key_rows_cap == need
+    assert fixed.fixup_cap == min(fixed.group_cap, fixed.unit_cap // 2)
+    assert fixed.group_cap >= tiles and fixed.unit_cap >= tiles
+    qo = torch.arange(0, B + 1, dtype=torch.int32) * draft
+    mask = torch.ones(B * draft * L, dtype=torch.bool, device=dev)
+    seen = set()
+    for kv_len in (L, 4096 + draft, 513, 16):
+        indptr = torch.arange(0, B + 1, dtype=torch.int32) * kv_len
+        last = torch.ones(B, dtype=torch.int32)
+        for policy, merge in (
+            ("auto", "auto"),
+            ("split", "fixup"),
+            ("split", "inkernel"),
+            ("fused", "auto"),
+        ):
+            planned = engine.plan_attention(
+                qo,
+                indptr,
+                last,
+                Hq,
+                Hkv,
+                D,
+                1,
+                -1,
+                replace(cfg, split_policy=policy, merge=merge),
+                fixed=fixed,
+                key_mask=mask[: B * draft * kv_len],
+            )
+            plan = planned.plan
+            assert plan.num_units <= fixed.unit_cap, (kv_len, policy, merge)
+            assert plan.num_groups <= fixed.group_cap
+            assert plan.num_fixup_groups <= fixed.fixup_cap
+            assert plan.ws_rows <= fixed.row_budget
+            assert {d[P.F_REQ] for d in plan.desc} == set(range(B))
+            assert all(d[P.F_ROWS] == draft * (Hq // Hkv) for d in plan.desc)
+            seen.add((kv_len, bool(plan.num_groups), bool(plan.num_fixup_groups)))
+    torch.cuda.synchronize()
+    # splitting every unit of the longest prefix into its 65 chunks is far beyond the capacity: those plans stay fused;
+    # the two-chunk prefix splits, into fixup groups too, within it
+    assert not any(kv == L and groups for kv, groups, _ in seen)
+    assert (16, False, False) in seen
+    if (
+        fixed.unit_cap >= 2 * tiles
+    ):  # room for every tile of the two-chunk prefix as two units
+        assert (513, True, True) in seen
+    del fixed, key_buffer, mask
+    # many-chunk prefixes under the fixup kernel on a captured graph: the eager bits
+    pr = Problem([1] * 8, [9000] * 8, 32, 8, 64, 1, seed=73)
+    gp = _GraphPrefillMasked(pr, 8 * 16, 1 << 20)
+    folded = 0
+    for i, (q_lens, kv_lens) in enumerate(
+        (
+            ([16] * 8, [8208] * 8),
+            ([16] * 8, [8208, 600, 4100, 16, 9000, 513, 2049, 1300]),
+            # one live slot: few Q tiles, so the planner splits them and the fixup kernel folds 17 chunks per group
+            ([16] + [0] * 7, [8208] + [0] * 7),
+            ([0, 16, 0, 16, 0, 0, 0, 0], [0, 9000, 0, 4100, 0, 0, 0, 0]),
+        )
+    ):
+        plan = gp.check(
+            q_lens, kv_lens, _slot_masks(q_lens, kv_lens, seed=40 + i, density=0.9)
+        )
+        folded += plan.num_fixup_groups
+    assert folded > 0  # the fixup kernel of the fixed launch folded masked groups
+
+
+@needs_device
+@pytest.mark.parametrize("stage", ["size", "capacity", "prepare", "fill"])
+def test_cuda_graph_masked_replan_is_a_transaction(stage, monkeypatch):
+    """A replan of a masked graph wrapper either takes effect whole or not at all: a failure while the mask is checked
+    (its size, the buffer's capacity), while its key bits are prepared (the scratch allocation) or while the unit tables
+    are staged leaves what the captured launch reads -- the unit tables, the key bits, the page table -- as the last plan
+    left them, so the next replay has that plan's bits, and a correct replan then works. Without the order (prepare
+    first, publish last) a failure after the unit tables were written replayed the new units over the old key bits."""
+    from flashinfer.attention.batch_invariant import engine
+
+    pr = Problem([1] * 3, [3000] * 3, 32, 8, 128, 16, seed=74)
+    q_lens, kv_lens = [10, 7, 30], [300, 40, 129]
+    masks = _slot_masks(q_lens, kv_lens, seed=3)
+    _, _, _, need = engine.key_set_layout(q_lens, kv_lens)
+    # another batch on other key tiles, other units and other key bits; it fits the buffer except in the capacity case
+    new_q, new_kv = [30, 10, 7], [129, 700, 513]
+    new = _slot_masks(new_q, new_kv, seed=5)
+    _, _, _, new_need = engine.key_set_layout(new_q, new_kv)
+    assert new_need > need
+    gp = _GraphPrefillMasked(pr, 64, 64 * (need if stage == "capacity" else new_need))
+    gp.check(q_lens, kv_lens, masks)
+    good = bits(gp.out).clone()
+    d = gp.w._batch_invariant
+    fixed, planned = d._fixed, d._planned
+    torch.cuda.synchronize()
+    snapshot = [
+        t.clone()
+        for t in (
+            fixed.table,
+            fixed.key_words,
+            gp.indptr_buf,
+            gp.indices_buf,
+            gp.last_buf,
+        )
+    ]
+    boom = RuntimeError("CUDA out of memory (injected)")
+
+    def raising(*args, **kw):
+        raise boom
+
+    if stage == "size":
+        with pytest.raises(bi.BatchInvariantUnsupportedError, match="custom_mask"):
+            gp.plan(new_q, new_kv, [m[:-1] for m in new])
+    elif stage == "capacity":
+        with pytest.raises(ValueError, match="custom_mask_buf"):
+            gp.plan(new_q, new_kv, new)
+    else:
+        if stage == "prepare":
+            monkeypatch.setattr(engine, "prepare_key_words", raising)
+        elif stage == "fill":
+            monkeypatch.setattr(engine.FixedLaunch, "fill", raising)
+        with pytest.raises(RuntimeError, match="injected"):
+            gp.plan(new_q, new_kv, new)
+        monkeypatch.undo()
+    torch.cuda.synchronize()
+    assert d._planned is planned and d._fixed is fixed
+    # nothing the captured launch reads moved
+    now = (fixed.table, fixed.key_words, gp.indptr_buf, gp.indices_buf, gp.last_buf)
+    for before, after in zip(snapshot, now, strict=True):
+        assert torch.equal(before, after)
+    gp.launch()
+    torch.cuda.synchronize()
+    assert torch.equal(bits(gp.out), good)
+    # a correct replan afterwards is whole again
+    if stage == "capacity":
+        gp.check(q_lens, kv_lens, _slot_masks(q_lens, kv_lens, seed=6))
+    else:
+        gp.check(new_q, new_kv, new)
+    gp.check(q_lens, kv_lens, masks)
+    assert torch.equal(bits(gp.out), good)
+
+
+@needs_device
+def test_cuda_graph_mask_buffer_may_not_share_bytes_with_other_buffers():
+    """The mask buffer of a graph wrapper is written at every plan and read by the captured kernels: one that shares bytes
+    with the wrapper's page-table buffers, its query or mask indptr buffer or its float workspace is refused when the
+    wrapper is built (disjoint slices of one allocation are accepted, as is one mask buffer under several wrappers), and
+    an ``out`` or ``lse`` that shares bytes with it is refused at ``run()``."""
+    E = bi.BatchInvariantUnsupportedError
+    pr = Problem([1] * 3, [3000] * 3, 32, 8, 128, 16, seed=75)
+    dev = pr.device
+    arena = torch.zeros(1 << 16, dtype=torch.int32, device=dev)
+    ws = workspace(dev)
+
+    def build(mask_buf):
+        return flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            ws,
+            "NHD",
+            use_cuda_graph=True,
+            qo_indptr_buf=arena[0:4],
+            paged_kv_indptr_buf=arena[16:20],
+            paged_kv_indices_buf=arena[64:1024],
+            paged_kv_last_page_len_buf=arena[32:35],
+            custom_mask_buf=mask_buf,
+            mask_indptr_buf=arena[48:52],
+            batch_invariant=True,
+        )
+
+    u8 = arena.view(torch.uint8)
+    for name, lo in (
+        ("qo_indptr_buf", 0),
+        ("paged_kv_indptr_buf", 16 * 4),
+        ("paged_kv_last_page_len_buf", 32 * 4),
+        ("mask_indptr_buf", 48 * 4),
+        ("paged_kv_indices_buf", 64 * 4),
+        ("paged_kv_indices_buf", 1023 * 4),  # the last element alone
+    ):
+        with pytest.raises(E, match=name):
+            build(u8[lo : lo + 8])
+    with pytest.raises(E, match="workspace"):
+        build(ws.view(torch.uint8)[1024 : 1024 + 4096])
+    # disjoint slices of the same allocation, and the same mask buffer under a second wrapper
+    shared = u8[4096 * 4 : 4096 * 4 + (1 << 15)]
+    a, b = build(shared), build(shared)
+    assert a._batch_invariant._mask_buffer is b._batch_invariant._mask_buffer
+    # a workspace given after construction is held to the same rule, and a refused one leaves the workspace in place
+    inside = shared[1024 : 1024 + (1 << 12)]
+    with pytest.raises(E, match="custom_mask_buf"):
+        a.reset_workspace_buffer(
+            inside, torch.empty(8 << 20, dtype=torch.uint8, device=dev)
+        )
+    assert a._batch_invariant.workspace is ws
+    # an output or an LSE buffer inside the mask buffer
+    gp = _GraphPrefillMasked(pr, 64, 1 << 20)
+    q_lens, kv_lens = [10, 7, 30], [300, 40, 129]
+    gp.check(q_lens, kv_lens, _slot_masks(q_lens, kv_lens, seed=3))
+    good = bits(gp.out).clone()
+    cache = pr.cache("NHD")
+    for start in (
+        0,
+        1 << 19,
+    ):  # over the words the plan wrote, and over the rest of the buffer
+        out = gp.mask_buf[start : start + gp.q.numel() * 2].view(torch.bfloat16)
+        with pytest.raises(E, match="custom mask buffer"):
+            gp.w.run(gp.q, cache, out=out.view_as(gp.q))
+        lse = gp.mask_buf[start : start + 64 * 32 * 4].view(torch.float32)
+        with pytest.raises(E, match="lse buffer"):
+            gp.w.run(gp.q, cache, return_lse=True, lse=lse.view(64, 32))
+    gp.launch()
+    torch.cuda.synchronize()
+    assert torch.equal(bits(gp.out), good)
+
+
+@pytest.mark.cpu_only
+def test_engine_entry_points_refuse_what_they_would_otherwise_ignore():
+    """The engine's own entry points, for callers below the wrappers: a ``key_mask`` without a fixed launch (it would be
+    ignored: an eager plan takes ``key_sets``), ranges that are not integers, sinks in the terms of a class whose keys
+    are data (whatever the row's keys), an ``out`` inside the plan's tables; and the key sets' summary holds an entry for
+    every packed query token, also for a request without keys that the planner skips."""
+    from flashinfer.attention.batch_invariant import engine, spec
+    from flashinfer.attention.batch_invariant import plan as P
+
+    one = (_i32([0, 3]), _i32([0, 300]), None, 4, 2, 128, 1, -1, None, None, "cpu")
+    mask = torch.ones(900, dtype=torch.bool)
+    with pytest.raises(ValueError, match="key_mask"):
+        engine.plan_attention(*one, ragged=True, key_mask=mask)
+    for bad in (
+        torch.tensor([[-0.5, 1.5]] * 3),
+        torch.ones(3, 2, dtype=torch.bool),
+    ):
+        with pytest.raises(ValueError, match="integer"):
+            engine.plan_attention(*one, ragged=True, ranges=bad)
+    S = spec.AttentionSpec(64, T=16, C=32)
+    for row in (
+        spec.RowSpec(p=0, kv_len=70, keys=frozenset({1})),
+        spec.RowSpec(p=40, brange=(50, 60)),
+    ):
+        with pytest.raises(AssertionError, match="sink"):
+            S.output(row, 0, sinks=True)
+        with pytest.raises(AssertionError, match="sink"):
+            S.lse(row, "log2", sinks=True)
+    S.output(spec.RowSpec(p=40), 0, sinks=True)
+    S.lse(spec.RowSpec(p=3, causal=False, kv_len=45), "ln", sinks=True)
+    # an output inside the descriptor table of the plan
+    planned = engine.plan_attention(*one, ragged=True)
+    q = torch.zeros(3, 4, 128, dtype=torch.bfloat16)
+    k = torch.zeros(300, 2, 128, dtype=torch.bfloat16)
+    inside = torch.zeros(3 * 4 * 128 // 2 + 64, dtype=torch.int32)
+    planned.desc = inside.view(-1, 16)
+    out = inside.view(torch.bfloat16)[: q.numel()].view_as(q)
+    with pytest.raises(ValueError, match="tables"):
+        engine.run_attention(
+            planned,
+            q,
+            k,
+            k.clone(),
+            _i32([0, 300]),
+            _i32([0]),
+            0.1,
+            ragged=True,
+            out=out,
+        )
+    # one summary entry per packed query token: the first request has a token and no key
+    ks = engine.pack_key_sets([1, 1], [0, 1], torch.ones(1, dtype=torch.bool))
+    assert ks.tile_first == [0, 0] and ks.tile_last == [-1, 0]
+    packed = torch.tensor([1], dtype=torch.uint8)
+    kp = engine.pack_key_sets([1, 1], [0, 1], None, packed)
+    assert (kp.tile_first, kp.tile_last) == (ks.tile_first, ks.tile_last)
+    plan = P.build_plan(
+        [0, 1, 2],
+        [0, 0, 1],
+        [0, 1],
+        8,
+        8,
+        128,
+        1,
+        null_requests=True,
+        mask_mode="key_set",
+        key_tiles=(ks.tile_first, ks.tile_last),
+    )
+    assert [d[P.F_REQ] for d in plan.desc] == [1] * len(plan.desc) and plan.desc
+
+
+@needs_device
+def test_page_table_metadata_is_one_dimensional_before_anything_is_planned():
+    """Page-table metadata that is not one-dimensional (the regular wrappers' contract) is refused before a plan touches
+    anything: on a captured graph wrapper the unit tables, the key bits and the page-table buffers are those of the last
+    plan and its replay is bit for bit what it was -- without the check, a two-dimensional ``paged_kv_indices`` of the
+    right element count failed in the page-table refresh, after the new tables were published. The eager wrappers refuse
+    it the same way, and the sizing call of a graph wrapper refuses the packed mask its ``plan()`` refuses."""
+    E = bi.BatchInvariantUnsupportedError
+    pr = Problem([1] * 3, [3000] * 3, 32, 8, 128, 16, seed=76)
+    q_lens, kv_lens = [10, 7, 30], [300, 40, 129]
+    masks = _slot_masks(q_lens, kv_lens, seed=3)
+    gp = _GraphPrefillMasked(pr, 64, 1 << 16)
+    gp.check(q_lens, kv_lens, masks)
+    good = bits(gp.out).clone()
+    d = gp.w._batch_invariant
+    fixed, planned = d._fixed, d._planned
+    torch.cuda.synchronize()
+    watched = (fixed.table, fixed.key_words, gp.indptr_buf, gp.indices_buf, gp.last_buf)
+    snapshot = [t.clone() for t in watched]
+    new_q, new_kv = [30, 10, 7], [129, 700, 513]
+    new = _slot_masks(new_q, new_kv, seed=5)
+    indptr, idx, last = _prefix_tables(pr, new_kv)
+    qo = torch.tensor([0, 30, 40, 47], dtype=torch.int32)
+    kw = dict(
+        custom_mask=_flat(new, pr.device),
+        q_data_type=torch.bfloat16,
+        kv_data_type=torch.bfloat16,
+    )
+    for bad in (
+        (qo, indptr, idx.view(1, -1), last),
+        (qo, indptr, idx.view(-1, 1), last),
+        (qo, indptr, idx, last.view(1, -1)),
+        (qo, indptr.view(-1, 1), idx, last),
+        (qo.view(1, -1), indptr, idx, last),
+    ):
+        with pytest.raises(E, match="one-dimensional"):
+            gp.w.plan(*bad, pr.Hq, pr.Hkv, pr.D, pr.page, **kw)
+        torch.cuda.synchronize()
+        assert d._planned is planned and d._fixed is fixed
+        for before, after in zip(snapshot, watched, strict=True):
+            assert torch.equal(before, after)
+        gp.launch()
+        torch.cuda.synchronize()
+        assert torch.equal(bits(gp.out), good)
+    gp.check(new_q, new_kv, new)  # the same batch with one-dimensional metadata
+    sizing = (qo, indptr, idx, last, pr.Hq, pr.Hkv, pr.D, pr.page)
+    with pytest.raises(E, match="packed_custom_mask"):
+        gp.w.workspace_size(*sizing, packed_custom_mask=_packed(new, pr.device))
+    assert gp.w.workspace_size(*sizing, custom_mask=kw["custom_mask"])[0] >= 0
+    # eager: refused at plan(), and the previous plan runs on
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        workspace(pr.device, mb=8), "NHD", batch_invariant=True
+    )
+    eager_kw = dict(
+        causal=True, q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16
+    )
+    paged = (pr.qo_indptr, pr.kv_indptr, pr.kv_indices, pr.kv_last)
+    w.plan(*paged, pr.Hq, pr.Hkv, pr.D, pr.page, **eager_kw)
+    ref = bits(w.run(pr.q, pr.cache("NHD"))).clone()
+    with pytest.raises(E, match="one-dimensional"):
+        w.plan(
+            pr.qo_indptr,
+            pr.kv_indptr,
+            pr.kv_indices.view(1, -1),
+            pr.kv_last,
+            pr.Hq,
+            pr.Hkv,
+            pr.D,
+            pr.page,
+            **eager_kw,
+        )
+    assert torch.equal(bits(w.run(pr.q, pr.cache("NHD"))), ref)
