@@ -426,6 +426,60 @@ class GmemOResource(HighThroughputMlaResource):
         iter_n: cutlass.Constexpr[int],
     ) -> None:
         """Store one output-N slice after its O pipeline token is ready."""
+        self.epilogue_store_slice_impl(stage_info, row_sum, row_max, iter_n, None)
+
+    @producer_work
+    @cute.jit
+    def epilogue_store_rope_slice(
+        self,
+        stage_info: StageInfo,
+        *,
+        row_sum,
+        row_max,
+        rope_position,
+        iter_n: cutlass.Constexpr[int],
+    ) -> None:
+        """Fused-output slice store with the row's RoPE position already loaded."""
+        self.epilogue_store_slice_impl(
+            stage_info, row_sum, row_max, iter_n, rope_position
+        )
+
+    @cute.jit
+    def output_rope_position(self, stage_info: StageInfo):
+        """RoPE position of this thread's fused-output row (row 0 if invalid)."""
+        cfg = self.cfg
+        blk_coord = stage_info.work_tile.tile_idx
+        local_tidx = cute.arch.thread_idx()[0] % (
+            cfg.num_compute_warps * cfg.threads_per_warp
+        )
+        tile_h = cfg.mma_pv_tiler[0] // cfg.num_mma_ctas
+        row_in_tile = blk_coord[0] * tile_h + (
+            local_tidx & EPILOGUE_THREAD_TILE_MASK & EPILOGUE_ROW_MASK
+        )
+        flat_row, _, _, _, query_is_valid = self.query_row_state(
+            row_in_tile, blk_coord[1], blk_coord[2]
+        )
+        row = Int64(flat_row)
+        if cutlass.const_expr(self.cu_seqlens_q is None):
+            row += (
+                Int64(blk_coord[2]) * self.logical_num_heads_q * self.logical_seq_len_q
+            )
+        # Invalid rows never rotate; read a row that always exists.
+        valid = row_in_tile < Int32(cfg.mma_qk_tiler[0]) and query_is_valid
+        return self.output_quant.rope_position(
+            self.output_quant_args, row if valid else Int64(0)
+        )
+
+    @cute.jit
+    def epilogue_store_slice_impl(
+        self,
+        stage_info: StageInfo,
+        row_sum,
+        row_max,
+        iter_n: cutlass.Constexpr[int],
+        rope_position,
+    ) -> None:
+        """Store one output-N slice; ``rope_position`` is None or preloaded."""
         cfg = self.cfg
         tidx = cute.arch.thread_idx()[0]
         blk_coord = stage_info.work_tile.tile_idx
@@ -475,6 +529,7 @@ class GmemOResource(HighThroughputMlaResource):
             self.output_quant is not None
             and self.partial_output is None
             and iter_n == 0
+            and rope_position is None
         ):
             self.prefetch_output_rope(
                 storage_flat_query_row,
@@ -496,6 +551,7 @@ class GmemOResource(HighThroughputMlaResource):
                 batch_idx,
                 iter_n * tile_d + g_j,
                 row_in_tile < physical_tile_rows and query_is_valid,
+                rope_position,
             )
         else:
             for load_idx in cutlass.range_constexpr(num_tmem_loads):
@@ -713,12 +769,32 @@ class GmemOResource(HighThroughputMlaResource):
                             )
                         lse_base_ptr.store(final_lse(lse, cfg.lse_base_on_e))
 
+        if cutlass.const_expr(
+            rope_position is not None
+            and iter_n + 2 == cfg.iterations_pv_n
+            and cfg.use_tma_output
+        ):
+            # The rotary slice loads its coefficients after its first TMEM
+            # loads; warm L1 with them now that the preloaded position is in.
+            # Staged output only: after register stores the prefetch queues
+            # behind this slice's STGs and delays the O release that follows.
+            rotary_column = (cfg.iterations_pv_n - 1) * tile_d + g_j + 64
+            if rotary_column >= 448:
+                _, _, cos_sin, _ = self.output_quant_args
+                line = (
+                    cos_sin.iterator.raw_ptr()
+                    + Int64(rope_position) * 64
+                    + (rotary_column - 448) // 2
+                )
+                prims.prefetch_l1(line)
+                prims.prefetch_l1(line + 32)
+
         prims.tcgen05_wait(kind=prims.Tcgen05Wait.LOAD)
         cute.arch.fence_view_async_tmem_load()
 
     @cute.jit
     def load_rotary_slice(
-        self, tmem_addr, norm_scale, flat_row, batch_idx, column, valid
+        self, tmem_addr, norm_scale, flat_row, batch_idx, column, valid, position=None
     ):
         """Rotate the upper half before the other 64 accumulators become live.
 
@@ -730,6 +806,22 @@ class GmemOResource(HighThroughputMlaResource):
         if cutlass.const_expr(self.cu_seqlens_q is None):
             row += Int64(batch_idx) * self.logical_num_heads_q * self.logical_seq_len_q
         result = cutlass.Array(Float32, 128, space=cutlass.AddressSpace.rmem)
+        rotary_column = column + 64
+        cos = cutlass.Array(Float32, 32, space=cutlass.AddressSpace.rmem)
+        sin = cutlass.Array(Float32, 32, space=cutlass.AddressSpace.rmem)
+        if cutlass.const_expr(position is not None):
+            # The position was loaded at the start of the epilogue, so these
+            # loads no longer wait for a dependent position load between the
+            # two TMEM loads. Every lane loads (column clamped in bounds) so
+            # the coefficients need no merge across branches; only valid rows
+            # at channels 448..511 apply them.
+            self.output_quant.load_rotation(
+                self.output_quant_args,
+                position,
+                cute.math.max(rotary_column, Int32(448)),
+                cos,
+                sin,
+            )
         # The correction warp's register budget cannot keep 128 accumulators
         # and a batch of RoPE coefficients live together without serial loads.
         for half in cutlass.range_constexpr(2):
@@ -748,9 +840,12 @@ class GmemOResource(HighThroughputMlaResource):
                     values[i], values[i + 1] = scaled[0], scaled[1]
             if cutlass.const_expr(half == 0):
                 if valid:
-                    self.output_quant.rotate(
-                        self.output_quant_args, values, row, column + offset
-                    )
+                    if cutlass.const_expr(position is None):
+                        self.output_quant.rotate(
+                            self.output_quant_args, values, row, column + offset
+                        )
+                    elif rotary_column >= 448:
+                        self.output_quant.apply_rotation(values, cos, sin)
             result.store(values.load(0, 64), offset)
         return result
 

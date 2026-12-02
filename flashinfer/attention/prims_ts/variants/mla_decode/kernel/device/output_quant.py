@@ -94,6 +94,39 @@ class MlaOutputQuant:
                         fragment[i + 2 * j + 1] = rotated[1]
 
     @cute.jit
+    def rope_position(self, args, row):
+        """Position of the token owning flat output ``row`` (as in ``rotate``)."""
+        _, positions, _, _ = args
+        return positions[Int64(row) // self.num_heads]
+
+    @cute.jit
+    def load_rotation(self, args, position, column, cos, sin):
+        """Load ``rotate``'s coefficients of the 64 channels at ``column >= 448``.
+
+        Split from ``apply_rotation`` so callers can issue these loads before
+        the fragment itself is available.
+        """
+        _, _, cos_sin, _ = args
+        base = cos_sin.iterator.raw_ptr() + Int64(position) * 64 + (column - 448) // 2
+        cos.store(base.load(count=32, alignment=16), 0)
+        sin.store((base + 32).load(count=32, alignment=16), 0)
+
+    @cute.jit
+    def apply_rotation(self, fragment, cos, sin):
+        """Rotate 64 channels with ``load_rotation``'s coefficients.
+
+        Same arithmetic as ``rotate``, so results are bitwise identical.
+        """
+        for j in cutlass.range_constexpr(32):
+            x, y = fragment[2 * j], fragment[2 * j + 1]
+            sine = mul_packed_f32x2((y, x), (sin[j], sin[j]), ftz=True)
+            rotated = fma_packed_f32x2(
+                (x, y), (cos[j], cos[j]), (sine[0], -sine[1]), ftz=True
+            )
+            fragment[2 * j] = rotated[0]
+            fragment[2 * j + 1] = rotated[1]
+
+    @cute.jit
     def store(
         self,
         args,
