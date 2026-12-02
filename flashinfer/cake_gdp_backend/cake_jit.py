@@ -25959,8 +25959,8 @@ def _zx_joint_launch(out: bytes, arch, cls, q, key, data, width, H, sm, builds):
     zgrid, n_items, tcap, P, nzx = _ZX_NATIVE_HEADER.unpack_from(
         out, _ZX_ROUTE_HEAD.size
     )
-    # the item table (one copy out of the result; the ZX table's words a view of it)
-    joint = out[_ZX_JOINT_AT:end]
+    # the item table: a view of the result (no copy; the ZX table's words and the C program's words views of it)
+    joint = memoryview(out)[_ZX_JOINT_AT:end]
     at = (len(joint) - 4 * ncw) // 4
     words = joint[4 * at :]
     tw0 = n_items * tcap * ZX_C_TILE_BYTES + n_items * ZX_STATE_BYTES
@@ -25971,7 +25971,7 @@ def _zx_joint_launch(out: bytes, arch, cls, q, key, data, width, H, sm, builds):
         _ZX_PROGRAMS[arch][cls[5]],
         zgrid,
         n_items,
-        memoryview(joint)[: 4 * nzx],
+        joint[: 4 * nzx],
         tcap,
         max(16, n_items * tcap * ZX_T_TILE_BYTES),
         xs + H * P * ZX_XSLOT_BYTES,
