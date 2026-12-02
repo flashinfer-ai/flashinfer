@@ -4,6 +4,7 @@ Select `backend="qla_cute"` on the existing chunk_gated_delta_rule API.
 This is explicit opt-in, warns once, and is qualified only on B300 SM103 with
 148 SMs. It is forward only and JIT only. Stable default dispatch is retained.
 
+
 Packed rank-three FP16/BF16 Q/K/V with head dimension 128 and Q/K sharing a shape; value heads are a multiple of query heads. Gates and beta are FP32, states are FP32 V-first, and offsets are int32/int64. Default scale and use_cp='auto' are the qualified path. The official matrix uses FP16, unnormalized Q, normalized K, linear gates and int64 offsets. The separate 171-case regression uses BF16 and log gates. The qualified bounds are T<=262144, Hq<=32, Hv<=64 and 1..32 sequences; storage must be 16-byte aligned and input/output buffers must be disjoint. All required representation conversions stay inside the call. States are read and written in the public V-first layout.
 
 ## Numerical scope and limitations
@@ -12,7 +13,7 @@ The numerical qualification assumes normalized K, activated beta in [0,1], and f
 
 ## Dependencies and loading
 
-Public CuTe DSL 4.8.0 and public TVM-FFI 0.1.16 are used; the QSA native baseline additionally uses public cuDNN Frontend 1.33.0.
+Public CuTe DSL 4.8.0 and public TVM-FFI 0.1.16 are used.
 Compiled artifacts use FlashInfer's JIT cache directories; package sources may
 be read-only. Compiled launchers are cached per process. This evaluation covers
 single-stream inference and CUDA graph replay, not concurrent serving or model
