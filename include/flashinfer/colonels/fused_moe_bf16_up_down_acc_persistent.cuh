@@ -664,8 +664,8 @@ bool launch_fused_moe_kernel_up_down_acc(
   constexpr int BK = 64;
   constexpr int PRODUCER_THREADS = 128;
   if (K <= 0 || K % (2 * BK) || N <= 0 || N % 256 || N % (BN * WN)) return false;
-  // Persistent iterations prefetch a full stage ring before the consumer releases it.
-  if (STAGES > K / BK) return false;
+  // A DOWN stage must be consumed before the next tile overwrites the routing weights.
+  if (STAGES >= K / (2 * BK)) return false;
   int device, num_sms;
   gpuErrchk(cudaGetDevice(&device));
   gpuErrchk(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, device));

@@ -1036,6 +1036,8 @@ bool launch_fused_moe_kernel_up_down_acc(const fp8* x, const float* x_scale, fp8
                                          float scaling_factor, cudaStream_t stream,
                                          int* experts_done = nullptr) {
   if (K <= 0 || K % 256 || N <= 0 || N % 256 || N % (BN * WN)) return false;
+  // Each DOWN stage covers 256 columns. One must be consumed before routing weights are reused.
+  if (STAGES >= K / 256) return false;
   const smem_layout<STAGES, BM, 128, BN, WN, true> layout(K);
   auto launch = [&]<bool DB_STORE>() {
     return launch_fused_moe_kernel_up_down_acc_impl<BM, BN, WN, STAGES, DB_STORE, RED_STORE>(
