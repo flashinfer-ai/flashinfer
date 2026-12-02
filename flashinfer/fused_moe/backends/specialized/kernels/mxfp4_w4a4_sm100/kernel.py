@@ -389,6 +389,20 @@ def _dense(t: Any, shape: tuple, *dtypes: torch.dtype) -> bool:
     return isinstance(t, torch.Tensor) and t.dtype in dtypes and tuple(t.shape) == shape
 
 
+# The pipelines read their inputs with 16-byte vector loads and TMA.
+_INPUT_ALIGNMENT = 16
+
+
+def _aligned(t: torch.Tensor) -> torch.Tensor:
+    """``t`` contiguous and starting on a 16-byte boundary: a copy only for a
+    tensor that is not (e.g. a view at an odd element offset); an aligned dense
+    tensor is passed as is."""
+    t = t.contiguous()
+    if t.data_ptr() % _INPUT_ALIGNMENT:
+        t = t.clone(memory_format=torch.contiguous_format)
+    return t
+
+
 def _contract_rejection(
     act: Any, view: Mapping[str, Any], config: Any, device: torch.device
 ) -> Optional[str]:
@@ -623,17 +637,18 @@ class Mxfp4W4a4Sm100Kernel(SpecializedMoEKernel):
                 f"MoELayer specialized/{NAME}: call outside the served tensor "
                 f"contract ({reason})"
             )
-        # The pipelines read dense BF16 hidden states, FP32 logits / bias / weights
-        # and int32 ids; anything else in the contract is converted here.
-        hidden = act.hidden_states_q.contiguous()
+        # The pipelines read dense, 16-byte aligned BF16 hidden states, FP32 logits
+        # / bias / weights and int32 ids; anything else in the contract is
+        # converted (or copied to an aligned buffer) here.
+        hidden = _aligned(act.hidden_states_q)
         logits = bias = ids = weights = None
         if act.routing_input_mode == RoutingInputMode.FromLogits:
-            logits = act.routing_logits.float().contiguous()
+            logits = _aligned(act.routing_logits.float())
             if act.routing_bias is not None:
-                bias = act.routing_bias.float().contiguous()
+                bias = _aligned(act.routing_bias.float())
         else:
-            ids = act.topk_ids.contiguous()
-            weights = act.topk_weights.float().contiguous()
+            ids = _aligned(act.topk_ids)
+            weights = _aligned(act.topk_weights.float())
         output = torch.empty(
             (hidden.shape[0], hidden.shape[1]),
             dtype=torch.bfloat16,

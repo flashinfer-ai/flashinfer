@@ -1506,6 +1506,51 @@ def test_w4a4_routing_inputs_on_another_device_are_refused(w4a4_stats):
     assert stats["dispatch_count"] == 0
 
 
+def _off_16_bytes(t):
+    """A contiguous copy of ``t`` that starts one element past a 16-byte
+    boundary (a view into a larger buffer)."""
+    buf = torch.empty(t.numel() + 1, dtype=t.dtype, device=t.device)
+    view = buf[1:].view(t.shape)
+    view.copy_(t)
+    assert view.is_contiguous() and view.data_ptr() % 16 != 0
+    return view
+
+
+@w4a4_kernel
+def test_w4a4_inputs_off_a_16_byte_boundary(w4a4_stats):
+    """Hidden states and routing tensors that start off a 16-byte boundary
+    (views at an odd element offset) are copied to aligned buffers and match
+    the reference, pre-routed and from router logits, on the compact decode,
+    decode multibox and blocked prefill pipelines."""
+    w1, w2 = _w4a4_experts(_GLM_E, _GLM_H, 512)
+    pre_routed = _w4a4_config(inter=512, tune_max_num_tokens=64)
+    from_logits = _w4a4_config(inter=512, tune_max_num_tokens=64, dsv3=True)
+    weights, key = _w4a4_weights(w1, w2, pre_routed, build=False)
+    assert key == "specialized"
+    g = torch.Generator(device="cuda").manual_seed(11)
+    bias = 0.1 * torch.randn(_GLM_E, generator=g, device="cuda")
+    for num_tokens in (1, 40, 64):
+        x, ids, w = _w4a4_tokens(num_tokens, _GLM_H, _GLM_E, _GLM_K, seed=num_tokens)
+        act = _w4a4_act(_off_16_bytes(x), ids=_off_16_bytes(ids), w=_off_16_bytes(w))
+        out = MoELayer(pre_routed)(act, weights)
+        _check_w4a4(out, _w4a4_reference(x, w1, w2, ids, w), f"T={num_tokens}")
+        logits = torch.randn(num_tokens, _GLM_E, generator=g, device="cuda")
+        act = _w4a4_act(
+            _off_16_bytes(x), logits=_off_16_bytes(logits), bias=_off_16_bytes(bias)
+        )
+        out = MoELayer(from_logits)(act, weights)
+        ids, w = _dsv3_reference_routing(logits, bias, _GLM_K, 1, 1, 2.5)
+        ref = _w4a4_reference(x, w1, w2, ids, w)
+        _check_w4a4(out, ref, f"router logits T={num_tokens}")
+    stats = w4a4_stats.stats()
+    assert stats["dispatch_count"] == 6 and stats["run_errors"] == []
+    assert set(stats["dispatch_by_pipeline"]) == {
+        "compact_decode",
+        "decode_multibox",
+        "prefill_blocked",
+    }
+
+
 @w4a4_kernel
 @pytest.mark.parametrize(
     "num_tokens,logits",
