@@ -1009,7 +1009,11 @@ def test_cudnn_wrapper_cuda_graph_with_user_block_tables():
 
 @requires_cudnn_graph
 @pytest.mark.parametrize("indices_device", ["cpu", "cuda:0"])
-def test_cudnn_wrapper_replays_implicit_block_table_after_replan(indices_device):
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("layout", ["HND", "NHD"])
+def test_cudnn_wrapper_replays_implicit_block_table_after_replan(
+    indices_device, dtype, layout
+):
     device = "cuda:0"
     batch, page_size, heads, kv_heads, dim = 2, 16, 8, 2, 128
     # Fill the initial table so the replan has old page IDs in every row tail.
@@ -1020,7 +1024,7 @@ def test_cudnn_wrapper_replays_implicit_block_table_after_replan(indices_device)
     workspace = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=device)
     wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
         workspace,
-        "HND",
+        layout,
         use_cuda_graph=True,
         backend="cudnn",
         paged_kv_indptr_buffer=torch.empty(batch + 1, dtype=torch.int32, device=device),
@@ -1037,17 +1041,16 @@ def test_cudnn_wrapper_replays_implicit_block_table_after_replan(indices_device)
             kv_heads,
             dim,
             page_size,
-            q_data_type=torch.float16,
+            q_data_type=dtype,
         )
 
     plan([0, pages_per_request, num_pages], indices, last)
     assert torch.equal(wrapper._block_tables, indices.view(batch, pages_per_request))
     captured_table = wrapper._block_tables
-    kv = torch.zeros(
-        num_pages, 2, kv_heads, page_size, dim, device=device, dtype=torch.float16
-    )
+    page_shape = (kv_heads, page_size) if layout == "HND" else (page_size, kv_heads)
+    kv = torch.zeros(num_pages, 2, *page_shape, dim, device=device, dtype=dtype)
     kv[:, 1] = (indices % 8).view(num_pages, 1, 1, 1)
-    q = torch.zeros(batch, heads, dim, device=device, dtype=torch.float16)
+    q = torch.zeros(batch, heads, dim, device=device, dtype=dtype)
     out = torch.empty_like(q)
     wrapper.run(q, kv, out=out)
     graph = torch.cuda.CUDAGraph()
