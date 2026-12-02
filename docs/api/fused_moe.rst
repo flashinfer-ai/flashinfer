@@ -276,20 +276,22 @@ router logits, and every token count up to the layer's ``tune_max_num_tokens``
 (``MoELayer`` rejects a larger call, as for every backend). The pipelines are
 built for at most 16384 tokens per launch, so with a ceiling above that a call of
 more than 16384 tokens runs as full 16384-token slices followed by the remainder,
-on the same workspaces. A MXFP4 x MXFP4 layer outside that envelope
-(for example intermediate size 128, top-k other than 8 or grouped DeepSeek-V3
-routing) is prepared for ``BatchInvariantFp4Config`` instead, and one
-``MoELayer`` built with
+on the same workspaces. A MXFP4 x MXFP4 layer outside that envelope that
+``BatchInvariantFp4Config`` serves (the full expert set with
+``do_finalize=True``, which both backends require, and a routing bias with
+DeepSeek-V3 routing from router logits), for example intermediate size 128,
+top-k other than 8 or grouped DeepSeek-V3 routing, is prepared for it instead,
+and one ``MoELayer`` built with
 ``BackendOptions((SpecializedMoEConfig(), BatchInvariantFp4Config()))`` serves
 both kinds of layer, each holding one weight view. The batch-invariant backend
-is the correctness and rollback path there, not an accelerated one: those layers
-(GLM-5.3 at MoE TP16 among them) run correctly on it, and the kill switch moves
-every layer whose weights are prepared while it is set onto it, at about 1.1x to
-2.2x the kernel's time per call. The switch is read when the weights are
-prepared, so it does not move a layer that already holds the kernel's view: to
-roll a loaded model back, set it, prepare the weights again, rebuild the
-``MoELayer`` and capture its CUDA Graphs again. Give it
-pre-routed top-k ids where the caller has them (its router-logits path adds 7 to
+is the correctness and rollback path of the layers it serves, not an accelerated
+one: those layers (GLM-5.3 at MoE TP16 among them) run correctly on it, and the
+kill switch moves every layer whose weights are prepared while it is set onto
+it, at about 1.1x to 2.2x the kernel's time per call. The switch is read when the
+weights are prepared, so it does not move a layer that already holds the
+kernel's view: to roll a loaded model back, set it, prepare the weights again,
+rebuild the ``MoELayer`` and capture its CUDA Graphs again. Give it pre-routed
+top-k ids where the caller has them (its router-logits path adds 7 to
 23 us at one token). It serves no expert-parallel shard, so a shard the kernel
 declines (outside its envelope, or any shard while the kill switch is set) has
 no MXFP4 x MXFP4 backend: ``prepare_weights`` given the layer's ``MoEConfig``

@@ -1118,8 +1118,10 @@ backend.
   slices followed by the remainder (16385 tokens: 16384 and 1) on the same
   workspaces (views of the call's tensors, so nothing is allocated and the
   slices record into a CUDA graph like one call). The batch-invariant backend
-  is the correctness and rollback path of the layers outside the envelope
-  (functional, not accelerated: about 1.1x to 2.2x the kernel's time per call,
+  is the correctness and rollback path of the layers outside the envelope that
+  it serves (the full expert set with `do_finalize=True`, which both backends
+  require, and a routing bias with DeepSeek-V3 routing from router logits;
+  functional, not accelerated: about 1.1x to 2.2x the kernel's time per call,
   which is also the cost of the kill switch; its router-logits path adds 7 to
   23 us at one token, so pre-routed packs are preferred). It refuses
   expert-parallel shards, so a shard the kernel declines (outside the envelope,

@@ -4404,7 +4404,9 @@ class SpecializedMoEConfig:
     ``hidden_states_scale=None``; it quantizes them to MXFP4 in-kernel), and
     pre-routed top-k ids with FP32 weights or, with single-group
     ``RoutingMethodType.DeepSeekV3`` routing, router logits. A MXFP4 x MXFP4
-    layer outside that envelope is prepared for :class:`BatchInvariantFp4Config`
+    layer outside that envelope that :class:`BatchInvariantFp4Config` serves (the
+    full expert set with ``do_finalize=True``, which both backends require, and a
+    routing bias with DeepSeek-V3 routing from router logits) is prepared for it
     instead, so each layer holds exactly one weight view and one ``MoELayer``
     configuration serves both kinds of layer::
 
@@ -4423,8 +4425,8 @@ class SpecializedMoEConfig:
         layer = MoELayer(replace(config, backend=BackendOptions(
             (SpecializedMoEConfig(), BatchInvariantFp4Config()))))
 
-    The batch-invariant backend is the correctness and rollback path of these
-    layers, not an accelerated one: the layers outside the envelope (intermediate
+    The batch-invariant backend is the correctness and rollback path of the
+    layers it serves, not an accelerated one: the layers outside the envelope (intermediate
     size 128, i.e. GLM-5.3 at MoE TP16; top-k other than 8; grouped DeepSeek-V3
     routing; more than 384 experts) run correctly on it, and the kill switch moves
     every layer whose weights are prepared while it is set onto it, at about 1.1x
