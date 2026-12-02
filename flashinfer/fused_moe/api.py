@@ -4016,9 +4016,7 @@ class BatchInvariantFp8BlockConfig:
         )
         from .batch_invariant.spec import activation_of
 
-        if quant.pair not in (PAIR_MXFP8, PAIR_DEEPSEEK_FP8):
-            raise unsupported_pair(quant)
-        chain = activation_of(activation if activation is not None else SwiGLU())
+        # one branch per served pair, here and at the return: a pair without a branch is refused, never read as another's
         if quant.pair == PAIR_MXFP8:
             from .batch_invariant.api_mxfp8 import CLASS as cls_name
 
@@ -4026,11 +4024,14 @@ class BatchInvariantFp8BlockConfig:
                 raise ValueError(
                     "deepseek_fp8_block_size is a dimension of the DeepSeekFp8 pair only"
                 )
-        else:
+        elif quant.pair == PAIR_DEEPSEEK_FP8:
             from .batch_invariant.api_fp8bs import CLASS_OF, check_block_size
 
             block = check_block_size(deepseek_fp8_block_size)
             cls_name = CLASS_OF[block]
+        else:
+            raise unsupported_pair(quant)
+        chain = activation_of(activation if activation is not None else SwiGLU())
         if w1.dim() != 3 or w2.dim() != 3:
             raise TypeError(
                 f"the {cls_name} classes take expert weights w1 [E, N1, H], w2 [E, H, I]"
@@ -4059,17 +4060,19 @@ class BatchInvariantFp8BlockConfig:
                 params=chain.params,
                 device=device,
             ).view()
-        from .batch_invariant.api_fp8bs import MoEWeightsE4M3BS
+        if quant.pair == PAIR_DEEPSEEK_FP8:
+            from .batch_invariant.api_fp8bs import MoEWeightsE4M3BS
 
-        return MoEWeightsE4M3BS.prepare(
-            w1,
-            w2,
-            gated=chain.gated,
-            act=chain.act,
-            params=chain.params,
-            block=block,
-            device=device,
-        ).view()
+            return MoEWeightsE4M3BS.prepare(
+                w1,
+                w2,
+                gated=chain.gated,
+                act=chain.act,
+                params=chain.params,
+                block=block,
+                device=device,
+            ).view()
+        raise unsupported_pair(quant)
 
     @staticmethod
     def from_trtllm_view(
