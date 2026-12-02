@@ -276,11 +276,11 @@ overrides are described in the field entries below.
   4), hence blockwise needs N=256 non-swap / M=256 swap-AB tiles and has
   no ping-pong geometry; the config, `tuner.is_valid` and the kernels
   reject the rest.  The Hopper MXFP4 / NVFP4 x FP8 backends
-  (`mxfp4_hybrid`) share these code paths. Since 2026-10-28 their
-  `fc2_act_scale_k` defaults to 128 (the 1x128 block, same tile rules);
-  `fc2_act_scale_k=64` restores the 1x64 block, which also admits M=128 and
-  ping-pong tactics (see "1x128 hybrid h scales" in the Humming MXFP4
-  section).
+  (`mxfp4_hybrid`) and the INT4 x FP8 backend share these code paths.
+  Their `fc2_act_scale_k` (unset) defaults per shape: 128 (the 1x128 block,
+  same tile rules) for 384 experts / top-6, 64 otherwise; the 1x64 block
+  also admits M=128 and ping-pong tactics (see "1x128 hybrid h scales" in
+  the Humming MXFP4 section).
 - `swap_ab` + `pingpong` + `mma_tiler_mnk` + `cluster_shape_mnk` — layout,
   scheduling, tile, and CGA shape.  Leave ALL four `None` to use the drop's
   token-bucket heuristic table (`moe_hopper_fp8/heuristic_config.py`, keyed
@@ -1602,10 +1602,12 @@ complete requested tactic.
 ### 1x128 hybrid h scales (`fc2_act_scale_k=128`, 2026-10-27)
 
 The MXFP4 / NVFP4 x FP8 path quantizes the FC1 output (h, FC2's A operand)
-with one FP32 scale per routed row and block of channels. Since 2026-10-28
-the backend and shim configs default to `fc2_act_scale_k=128`: one scale per
-128 channels, as FP8 blockwise does (`fc2_act_scale_k=64` keeps the original
-64-channel block). With 128, the two FC1
+with one FP32 scale per routed row and block of channels. With
+`fc2_act_scale_k` unset, the backend and shim configs pick it per shape
+(`default_fp4_fc2_act_scale_k`): 128, one scale per 128 channels as FP8
+blockwise does, for 384 experts / top-6 (tuned there, 2026-11-28), and the
+original 64-channel block elsewhere (Qwen3.8 Flash Next measured 1-4% slower
+with 128). INT4 follows the same rule since 2026-12-01. With 128, the two FC1
 epilogue warpgroups fold each other's amax, and FC2 sums both K64 halves of
 each K128 in one WGMMA accumulator and promotes once instead of twice. Where
 registers allow (folded producer warps, or N16 tiles), the second half's FP4
