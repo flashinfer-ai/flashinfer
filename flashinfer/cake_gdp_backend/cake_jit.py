@@ -25940,6 +25940,19 @@ def _zx_native_route(native):
 # the item table's first byte in v6_zx_launch's result, and the size of its last words (the C program's launch header)
 _ZX_JOINT_AT = _ZX_ROUTE_HEAD.size + _ZX_NATIVE_HEADER.size
 _V6_NATIVE_TAIL = _V6_NATIVE_HEADER.size
+# the first byte of a routed launch's joint table (``ZxLaunch.joint``, a view) in the bytes it views (its ``obj``)
+ZX_JOINT_BYTE = _ZX_JOINT_AT
+
+# the native upload of an item table (``v6_upload``: one host call for the copy and its wait), resolved once
+_V6_UPLOAD: list = []
+
+
+def v6_upload():
+    """The native chooser's ``v6_upload(dst, src, offset, nbytes, device, stream)``, or None without it."""
+    native = _v6_native_module()
+    if not _V6_UPLOAD or _V6_UPLOAD[0] is not native:
+        _V6_UPLOAD[:] = [native, getattr(native, "v6_upload", None) if native is not None else None]
+    return _V6_UPLOAD[1]
 
 
 def _zx_joint_launch(out: bytes, arch, cls, q, key, data, width, H, sm, builds):

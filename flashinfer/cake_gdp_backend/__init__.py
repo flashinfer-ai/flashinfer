@@ -2451,6 +2451,7 @@ def _item_table(
     ident: Optional[tuple] = None,
     stream: Optional[torch.cuda.Stream] = None,
     capturing: Optional[bool] = None,
+    src: Optional[tuple[bytes, int]] = None,
 ) -> torch.Tensor:
     """The int32 ``items`` buffer ``words`` (the flat split items on SM90) on ``device`` (read only): a cached
     complete buffer, else an upload on the copy stream (under CUDA Graph capture, which refuses a pageable copy on
@@ -2459,7 +2460,9 @@ def _item_table(
     ``prefill_v6_launch`` on SM100 / SM103).  ``stream`` / ``capturing``: the current stream of ``device`` and
     whether it captures, when the caller has looked already.  ``ident``: the cache identity of ``key`` when the
     caller has a smaller one (a routed call's table: the call's offsets and plan arguments), else ``key``; ``key``
-    may be a view of the bytes (a routed launch's table)."""
+    may be a view of the bytes (a routed launch's table), then ``src`` is the bytes it views and its first byte in
+    them.  An upload of ``key``'s bytes is one native host call (``v6_upload``: the copy on the copy stream and its
+    wait) where the native chooser is loaded."""
 
     host = None
     if key is None:
@@ -2508,9 +2511,30 @@ def _item_table(
         _ITEM_TABLES_EAGER.move_to_end(cache_key)
         table.record_stream(stream)
         return table
+    copy = _copy_stream(index, device)
+    upload = _loader.v6_upload() if host is None else None
+    if (
+        upload is not None
+        and stream.device_index == index
+        and torch.cuda.current_device() == index
+    ):
+        # the bytes straight from ``key`` (or the bytes it views) in one native call: the copy on the copy stream
+        # and its wait (as the copy below and ``copy.synchronize()``)
+        if src is None:
+            src = (key, 0)
+        torch.cuda.set_stream(copy)
+        try:
+            table = torch.empty((len(key) // 4,), dtype=torch.int32, device=device)
+        finally:
+            torch.cuda.set_stream(stream)
+        upload(table.data_ptr(), src[0], src[1], len(key), index, copy.cuda_stream)
+        table.record_stream(stream)
+        _ITEM_TABLES_EAGER[cache_key] = table
+        if len(_ITEM_TABLES_EAGER) > _ITEM_TABLES_EAGER_MAX:
+            _ITEM_TABLES_EAGER.popitem(last=False)
+        return table
     if host is None:
         host = torch.frombuffer(bytearray(key), dtype=torch.int32)
-    copy = _copy_stream(index, device)
     if stream.device_index == index and torch.cuda.current_device() == index:
         # the copy stream current while the table is allocated and written, then the caller's stream again (the
         # current stream of the current device: what ``torch.cuda.stream(copy)`` restores, without its lookups)
@@ -2636,6 +2660,9 @@ def _run_blackwell_v6(
             ident=zx.ident,
             stream=stream,
             capturing=capturing,
+            src=(zx.joint.obj, _loader.ZX_JOINT_BYTE)
+            if isinstance(zx.joint, memoryview)
+            else None,
         )
     else:
         items = _item_table(
