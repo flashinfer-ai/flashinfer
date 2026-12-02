@@ -1101,6 +1101,7 @@ class GroupedGemm:
             (4, 4 * r),
             (4, 4),
             (4, 4 * self.place_words),
+            (4, 8 if self.die else 0),
         ]
         off = 0
         for align, size in members:
@@ -2561,7 +2562,9 @@ class GroupedGemm:
     def _put_tile_die(self, st, claims, claim, tile, idx, grid, num_tiles, claiming):
         """die with claim_tiles, load warp: the tile after this CTA's idx-th: its die's static second (j = rank + G),
         then j = 2 G + claim from its die's counter; its die's list done: one claim from the other die's (j = 2 G' +
-        c); both done: the CTA is done (claims[5] counts them; the last zeroes claims[3..5])."""
+        c); both done: the CTA is done (claims[5] counts them; the last zeroes claims[3..5]). Only the CTAs with a
+        static second tile claim and count: min(G, L - G) of a die's G (L: each die's list), all but where the dies'
+        G differ and the larger is above L / 2 (e.g. 104 / 108 of 212 CTAs with 425-431 tiles)."""
         sd = st.sDie.get_tensor(cute.make_layout(2))
         d = sd[0]
         nxt = self._die_step(st, tile, grid, num_tiles)
@@ -2604,7 +2607,11 @@ class GroupedGemm:
                                 sem="acq_rel",
                                 scope="gpu",
                             )
-                            if fin == grid - 1:
+                            # the CTAs that count (those with a static second tile, j = rank + G < half)
+                            counting = cutlass.select_(
+                                g < half - g, g, half - g
+                            ) + cutlass.select_(go < half - go, go, half - go)
+                            if fin == counting - 1:
                                 for i in cutlass.range_constexpr(3):
                                     cute.arch.atomic_exch(
                                         cute.make_ptr(

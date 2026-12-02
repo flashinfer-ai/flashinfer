@@ -357,15 +357,17 @@ def localize_weights(w: KernelWeights, localize="split") -> KernelWeights:
 
     - "split" (or True): the split layout only (4-D w1 / w1_sf, w2 / w2_sf; the caller drops ``w``): one copy, read
       by every path through remapped tiles. The kernels outside the die schedule then read each tile from one die's
-      memory rather than from both; so the short batches run by die and the direct path keeps one wave
-      (``schedule_sm107.die_schedule(split)``, ``split_direct``), and experts smaller than
+      memory rather than from both; so the short batches run by die and the unit direct path keeps one wave
+      (``schedule_sm107.die_schedule(split)``, ``split_direct``; not the per-token direct path), and experts smaller than
       ``schedule_sm107.DIE_LARGE_EXPERT`` keep the ordinary layout (``split_layout``);
     - "copy": the split layout as a copy (w1d / w1d_sf, w2d / w2d_sf) next to the ordinary weights: twice the weight
       memory; the die schedule reads the copy, every other kernel the ordinary weights;
     - False: ``w`` itself.
 
-    A tensor pair whose N is not a multiple of 512, or that cannot be allocated so, keeps only the ordinary layout; so
-    does everything on other GPUs."""
+    A tensor pair whose N is not a multiple of 512, or that cannot be allocated so (``locality.split_empty``: no
+    locality-domain memory, or its placement reads back otherwise), keeps only the ordinary layout; so does everything
+    on other GPUs, or where the SM table cannot be probed (``locality.sm_table`` None). The split tensors' memory is
+    released by ``locality.release_deferred`` once they are gone."""
     from . import locality, schedule_sm107
 
     if localize is False or localize is None:

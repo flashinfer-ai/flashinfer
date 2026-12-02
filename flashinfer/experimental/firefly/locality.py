@@ -9,7 +9,9 @@ every SM reads weights from its own die (``schedule_sm107.die_schedule``):
 - ``localize_weights``: the weights in the split layout ``[2, E, N / 2, ...]`` (each expert's first N / 2 rows, then
   the second halves of all experts; with their block scales), the first half in die 0's memory and the second in die
   1's, in one virtual address range (``split_empty``). Every path reads this layout (a 128-row weight tile's index is
-  remapped, ``split_tile``), so a localized weight set is the only copy;
+  remapped, ``split_tile``), so a localized weight set is the only copy. Its memory is released by
+  ``release_deferred`` once its tensors are gone (by the next ``split_empty``, or an explicit call outside any CUDA
+  graph capture), not by their finalizers;
 - ``sm_table``: the die of each SM, probed once per device by the latency of dependent loads from each die's memory
   after an L2 flush (one CTA per SM; its own die's memory answers in about 0.65x the time of the other's). The kernels take it as
   compile-time constants (``SmTable.mask``).
@@ -127,52 +129,66 @@ class _Pending:
             self.reserved = False
 
 
-_DEFERRED: list = []  # _Pending mappings, released when their device is not capturing (next allocation or release)
+_DEFERRED: list = []  # _Pending mappings whose tensors are gone, released by release_deferred
 _LOCK = threading.Lock()
 
 
 def _capturing(device_index) -> bool:
-    """Whether the current stream of device ``device_index`` is capturing a CUDA graph (a device synchronize, which
-    the release starts with, would break the capture)."""
+    """Whether the current stream of device ``device_index`` is capturing a CUDA graph."""
     with torch.cuda.device(device_index):
         return torch.cuda.is_current_stream_capturing()
 
 
-def _release_deferred():
-    """Release the queued mappings, each unless its device is capturing. A mapping whose release fails goes back to
-    the queue with its remaining steps (and a warning), and the others are still released; never raises."""
+def release_deferred():
+    """Release the locality-domain memory whose tensors are gone (queued by their finalizers, ``_free``): a device
+    synchronize, then the unmap and the frees. Call it where no CUDA graph capture is underway on the device, on any
+    stream or thread: a device synchronize while any of its streams captures breaks that capture, and only the current
+    stream's capture state can be queried (a mapping whose device's current stream captures stays queued). Every
+    ``split_empty`` (``localize_weights``, ``sm_table``) calls it first, as its own allocation already needs a point
+    without a capture; otherwise the memory of freed localized weights stays mapped until this is called. A mapping
+    whose release fails goes back to the queue with its remaining steps (then a warning), and the others are still
+    released; never raises."""
     with _LOCK:
         todo = list(_DEFERRED)
         _DEFERRED.clear()
-    keep = []
-    for p in todo:
-        try:
-            if _capturing(p.device_index):
+    keep, errors, done = [], [], 0
+    try:
+        for p in todo:
+            try:
+                if _capturing(p.device_index):
+                    keep.append(p)
+                else:
+                    p.release()
+            except Exception as exc:  # noqa: BLE001 - kept for a retry; the other mappings are released
                 keep.append(p)
-                continue
-            p.release()
-        except Exception as exc:  # noqa: BLE001 - kept for a retry; the other mappings are released
-            keep.append(p)
+                errors.append(exc)
+            done += 1
+    finally:
+        # the mappings not reached (an interrupt) stay queued too
+        keep += [p for p in todo[done:] if p not in keep]
+        if keep:
+            with _LOCK:
+                _DEFERRED[:0] = keep
+    for err in errors:
+        # after the requeue; a warning filter that raises (warnings as errors) does not escape
+        with contextlib.suppress(Exception):
             warnings.warn(
-                f"firefly: releasing locality-domain memory failed, kept for a retry: {exc}",
+                f"firefly: releasing locality-domain memory failed, kept for a retry: {err}",
                 stacklevel=2,
             )
-    if keep:
-        with _LOCK:
-            _DEFERRED[:0] = keep
 
 
 def _free(device_index, va, size, handles):
-    """Finalizer of a mapping (its tensors are gone): queued and released (``_release_deferred``), deferred while its
-    device is capturing."""
+    """Finalizer of a mapping (its tensors are gone): queued for ``release_deferred``. Not released here: a finalizer
+    runs wherever the last tensor dies, possibly while another stream or thread captures a CUDA graph, which the
+    release's device synchronize would break."""
     with _LOCK:
         _DEFERRED.append(_Pending(device_index, va, size, handles))
-    with contextlib.suppress(Exception):  # never raise from a finalizer
-        _release_deferred()
 
 
 class _Mapping:
-    """The owner of a mapping: ``torch.as_tensor`` keeps it while any tensor over the memory lives; then it is freed."""
+    """The owner of a mapping: ``torch.as_tensor`` keeps it while any tensor over the memory lives; then its finalizer
+    queues the mapping for ``release_deferred`` (``_free``)."""
 
     def __init__(self, ptr, nbytes, device_index, va, size, handles):
         self.__cuda_array_interface__ = {
@@ -211,8 +227,8 @@ def split_empty(first: int, second: int, device=None) -> Optional[torch.Tensor]:
     [first, first + second) in die 1's (``second`` 0: all in die 0; ``first`` 0: all in die 1), or None where that
     cannot be allocated or the placement reads back otherwise (``pointer_domain``). One virtual address range: the data
     starts ``(-first) mod granularity`` bytes into it, so that the cut falls on a page boundary and no byte is on the
-    wrong die (at most two pages of padding). Driver memory, not PyTorch's caching allocator: released (after a device
-    synchronize) when the last tensor over it is freed."""
+    wrong die (at most two pages of padding). Driver memory, not PyTorch's caching allocator: once the last tensor over
+    it is freed, queued for ``release_deferred`` (called first here, or by the caller)."""
     cu = _cu()
     idx = _index(device)
     handles: list = []
@@ -220,7 +236,7 @@ def split_empty(first: int, second: int, device=None) -> Optional[torch.Tensor]:
     va = 0
     size = 0
     try:
-        _release_deferred()
+        release_deferred()
         g = _granularity(idx)
         off = (-first) % g if first and second else 0
         size = -(-(off + first + second) // g) * g
@@ -290,15 +306,15 @@ _TABLES: dict = {}
 
 def sm_table(device=None) -> Optional[SmTable]:
     """The ``SmTable`` of ``device``, probed once per process and device; None where it is not a two-domain sm_107a GPU,
-    under a CUDA graph capture (nothing is cached then), or where the probe does not classify every SM
-    (``PROBE_ATTEMPTS``, ``PROBE_MIN_RATIO``)."""
+    while the device's current stream captures a CUDA graph (nothing is cached then), or where the probe does not
+    classify every SM (``PROBE_ATTEMPTS``, ``PROBE_MIN_RATIO``)."""
     idx = _index(device)
     if idx in _TABLES:
         return _TABLES[idx]
     if not supported(idx):
         _TABLES[idx] = None
         return None
-    if torch.cuda.is_current_stream_capturing():
+    if _capturing(idx):  # (the probe synchronizes device idx)
         return None
     table = None
     try:

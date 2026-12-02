@@ -179,9 +179,13 @@ def split_layout(w1_expert_bytes, w2_expert_bytes):
 
 
 def split_direct(m, n, topk, k, sms, sm_smem):
-    """With the split layout as the only copy (``split_layout``): whether the direct path keeps a batch (on top of
+    """With the split layout as the only copy (``split_layout``): whether the unit direct path keeps a batch (on top of
     ``direct_unit``): at most SPLIT_DIRECT_CTAS gate/up CTAs per SM (m x topk x n / 128), else the grouped path, whose
-    short batches run by die (``die_schedule(split)``). The direct GEMMs read each 128-row tile from one die's memory:
+    short batches run by die (``die_schedule(split)``). Not a limit of the per-token direct path (512 <= I <= 768,
+    ``select_schedule`` takes it at M <= 4 before ``direct_ok``): with split weights (experts of at least
+    DIE_LARGE_EXPERT: H >= 3840 at I = 768, H >= 5632 at I = 512) it stays direct through M = 4 whatever its CTA count;
+    not measured, as no test shape splits there, and its grouped replacement would change the intermediate's
+    quantization (block scales only instead of per token). The direct GEMMs read each 128-row tile from one die's memory:
     in about one wave (216-256 CTAs: DeepSeek-V3 / V4.1-Flash / GLM-5.3-Flash at M = 1) 0.98-1.00x the time of ordinary
     weights, in two (432: DeepSeek-V4.1-Flash at M = 2) 1.08-1.11x, where the grouped path by die was 0.95-1.00x (and
     1.02-1.14x at M = 1)."""
@@ -416,7 +420,7 @@ class Rules(schedule.Rules):
     max_cta_smem = SM107_CTA_SMEM
 
     def direct_ok(self, split):
-        """The direct path's limits (``direct_unit``; with the split layout as the only copy also ``split_direct``)."""
+        """The unit direct path's limits (``direct_unit``; with the split layout as the only copy also ``split_direct``)."""
         if not split:
             return direct_unit
         return lambda m, n, topk, k, sms, sm_smem: direct_unit(

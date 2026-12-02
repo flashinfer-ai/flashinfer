@@ -5380,7 +5380,9 @@ class CuteDslRunner(MoERunner):
         if self.swap_ab and hasattr(self, "device"):
             from .prepare import _cute_dsl_gated_weight_group_size
 
-            _cute_dsl_gated_weight_group_size(self.device, self.swap_ab)
+            _cute_dsl_gated_weight_group_size(
+                self.device, self.swap_ab, self.config.quant.pair
+            )
         if self.config.quant.swizzled_scale_factors is True:
             raise NotImplementedError(
                 f"{type(self).__name__} consumes only the linear activation "

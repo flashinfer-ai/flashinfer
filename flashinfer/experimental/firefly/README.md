@@ -80,13 +80,27 @@ With `"copy"` every other kernel reads the ordinary weights, so no batch size
 is slower; the cost is twice the weight memory. With `"split"` (one copy) the
 other kernels read the split layout, each tile from one die's memory, half the
 CTAs from the other die's: so the short batches always run by die
-(`die_schedule(split)`), the direct path keeps only about one wave of CTAs
-(`schedule_sm107.split_direct`, else the grouped path), and experts under 4 MiB
-keep the ordinary layout (`split_layout`; theirs would be 2-19% slower at
-M = 4-32). On the test set's six shapes with experts of at least 4 MiB, `"split"`
+(`die_schedule(split)`), the unit direct path keeps only about one wave of CTAs
+(`schedule_sm107.split_direct`, else the grouped path; the per-token direct
+path of 512 <= I <= 768 has no such limit: with split weights, H >= 3840 at
+I = 768, it stays direct through M = 4 whatever its CTA count), and experts
+under 4 MiB keep the ordinary layout (`split_layout`; theirs would be 2-19%
+slower at M = 4-32). On the test set's six shapes with experts of at least 4 MiB, `"split"`
 is 0.894-0.896x the time of the ordinary weights (geometric mean over M = 1-16384;
 per-token and per-tensor, both finalize settings), at most 1.021x. Elsewhere
 `localize` is ignored; the default is `False`.
+
+A requested layout is not guaranteed on SM107 either: where the SM-to-die
+probe fails (`locality.sm_table` returns None) the view keeps the ordinary
+layout, and a projection (gate/up or down) whose split tensors cannot be
+allocated in the dies' memory, or do not read back there
+(`locality.split_empty`), keeps its ordinary tensors. A 4-D `view["w1"]` /
+`view["w2"]` (`"split"`) or a `"w1d"` / `"w2d"` key (`"copy"`) shows what was
+placed. The split tensors are driver memory: once they are freed it stays
+mapped until the next localization or a call of
+`flashinfer.experimental.firefly.locality.release_deferred()` outside any
+CUDA graph capture (the release synchronizes the device, which would break a
+capture on any of its streams, so it does not happen at garbage collection).
 
 ## Usage
 

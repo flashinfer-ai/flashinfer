@@ -76,6 +76,7 @@ the padding's empty row blocks); the direct path reads the ordinary weights. The
 present. The output bits do not depend on any of this.
 """
 
+import contextlib
 import dataclasses
 import enum
 import functools
@@ -412,11 +413,22 @@ class _Workspace:
             if v
         }
 
+    # the buffers whose counts a call's kernels leave at zero for the next call: SelectExperts' per-expert ranks
+    # (ecount) and atomic totals (partial), the grouped GEMMs' tile and rank claims (claims)
+    COUNTERS = ("ecount", "partial", "claims")
+
     def view(self, name, shape, dtype=torch.uint8):
         n = math.prod(shape) * dtype.itemsize
         b = self.bufs[name]
         assert n <= b.numel(), f"workspace {name}: {n} > {b.numel()} bytes ({shape})"
         return b[:n].view(dtype).view(shape)
+
+    def zero_counters(self):
+        """Zero the counters (``COUNTERS``) on the current stream: after a call whose kernels were queued only in part
+        (a launch raised), the kernels that would have zeroed them never run."""
+        for name in self.COUNTERS:
+            if name in self.bufs:
+                self.bufs[name].zero_()
 
 
 class Plan:
@@ -602,7 +614,10 @@ class CuteMoE:
             if dev.index is None
             else dev
         )
-        if torch.cuda.is_current_stream_capturing():
+        # (the object's device: its current stream fills the buffers below)
+        with torch.cuda.device(self.dev):
+            capturing = torch.cuda.is_current_stream_capturing()
+        if capturing:
             # the workspace and the constants below are filled by kernels, which a capture only records: they would hold
             # nothing until a replay (a plan built inside a capture writes nothing to the device, _tokens_arg)
             raise RuntimeError(
@@ -1919,6 +1934,14 @@ class CuteMoE:
                 key, lambda: _Call(q, sf, gs, win, ids, pl.wts, out, *weights)
             )
             stream = cuda.CUstream(torch.cuda.current_stream(self.dev).cuda_stream)
-            for (compiled, _), a in zip(pl.launches, args, strict=False):
-                compiled(*a, stream)
+            try:
+                for (compiled, _), a in zip(pl.launches, args, strict=False):
+                    compiled(*a, stream)
+            except BaseException:
+                # a launch raised after earlier ones were queued: the counts those leave for later kernels of the
+                # call (e.g. SelectExperts' atomic totals, which the gate/up zeroes) are zeroed after them, so that
+                # the next call starts from zero
+                with contextlib.suppress(Exception):
+                    self.ws.zero_counters()
+                raise
         return out
