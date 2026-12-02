@@ -282,8 +282,19 @@ class Group:
             except Exception as exc:
                 self.state = "failed"
                 self.error = f"{type(exc).__name__}: {exc}"[:2000]
+                self._release()
                 raise
             self.state = "ready"
+
+    def _release(self) -> None:
+        """Drop the workspaces of a failed preparation (the group stays cached
+        with its ``error`` and never launches). Their memory returns to the
+        caching allocator in stream order, after any warm-up launch already
+        queued on them."""
+        self.arenas = {}
+        self.derived = {}
+        self.dummies = {}
+        self._plans.clear()
 
     def _prepare(self, weights: Dict[str, torch.Tensor]) -> None:
         g = self.geometry

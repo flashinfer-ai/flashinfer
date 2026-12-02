@@ -11,6 +11,7 @@ from its spec in ``tests/moe/specialized_kernels/``.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import pkgutil
 import sys
@@ -1299,6 +1300,36 @@ def test_mxfp4_w4a4_shard_outside_the_envelope_is_named(monkeypatch):
     assert (
         got is not None and f"1/{split}" in got and f"local_num_experts={local}" in got
     )
+
+
+@pytest.mark.cpu_only
+def test_mxfp4_w4a4_failed_build_releases_its_workspaces(monkeypatch):
+    """A group whose preparation fails keeps its error but none of the
+    workspaces allocated before the failure, and a later prepare raises that
+    error without preparing again."""
+    _, dispatch = _mxfp4_kernel_modules()
+    monkeypatch.setattr(torch.cuda, "device", lambda device: contextlib.nullcontext())
+    group = dispatch.Group(
+        torch.device("cuda", 0), dispatch.Geometry(256, 8, 6144, 512, 256), 64, 148
+    )
+    attempts = []
+
+    def fail_after_allocating(weights):
+        attempts.append(weights)
+        group.arenas["compact_decode"] = {"counts": torch.zeros(256, dtype=torch.int32)}
+        group.derived["compact_decode"] = {"g_tmap": torch.zeros(16)}
+        group.dummies = {"ids": torch.zeros(64, 8, dtype=torch.int32)}
+        group._plans[1] = ("compact_decode",)
+        raise RuntimeError("CUDA out of memory")
+
+    monkeypatch.setattr(group, "_prepare", fail_after_allocating)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="CUDA out of memory"):
+            group.prepare({})
+        assert group.state == "failed" and "CUDA out of memory" in group.error
+        assert group.arenas == {} and group.derived == {} and group.dummies == {}
+        assert not group._plans and group.workspace_bytes() == 0
+    assert len(attempts) == 1
 
 
 def _launch_pdl_flags(source: str):
