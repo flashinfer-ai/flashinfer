@@ -2632,6 +2632,59 @@ def test_one_layer_serves_both_block_sizes_in_any_order_and_from_two_threads():
     assert not failures, failures[:3]
 
 
+@needs_device
+def test_graphs_of_both_block_sizes_on_one_layer_replay_interleaved_in_every_routing_mode():
+    """One layer serves the 128-wide and the 32-wide pack in every routing input mode (from logits, unpacked and packed
+    pre-routed), and CUDA graphs captured on it for each block size and mode replay interleaved -- each replay between
+    an eager call of the other block size and the other block size's graph -- with the pack's own bits: the class of a
+    call is its pack's, in a graph as in an eager call. The same routing from logits and unpacked gives the same bits at
+    each block size; the two block sizes are different classes."""
+    T, k, H, I, E = 40, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=83, adversarial=True)
+    ids, wts = _reference_route(logits, k, RoutingMethodType.Renormalize)
+    ids, wts = ids.cuda(), wts.cuda()
+    layer = _layer(k, E, I)
+    packs = {
+        BLOCK: (_xq(x), _weights(w1, w2)),
+        BLOCK32: (_xq32(x), _weights32(w1, w2)),
+    }
+    cases = {}
+    for mode in ("logits", "unpacked", "packed"):
+        for block, ((xq, sx), W) in packs.items():  # the two block sizes alternate
+            pack = (
+                _logits_pack(xq, sx, logits)
+                if mode == "logits"
+                else _routed_pack(xq, sx, ids, wts, packed=mode == "packed")
+            )
+            cases[(block, mode)] = (pack, W)
+    ref = {key: bits(layer(*case)) for key, case in cases.items()}
+    for block in packs:
+        assert torch.equal(ref[(block, "logits")], ref[(block, "unpacked")])
+    for mode in ("logits", "packed"):
+        assert not torch.equal(ref[(BLOCK, mode)], ref[(BLOCK32, mode)])
+    graphs = {key: _capture(layer, *case) for key, case in cases.items()}
+    order = list(cases)
+    nan = float("nan")
+    for _ in range(2):
+        for key in order:
+            other = (BLOCK32 if key[0] == BLOCK else BLOCK, key[1])
+            assert torch.equal(bits(layer(*cases[other])), ref[other]), (key, other)
+            g, out = graphs[key]
+            out.fill_(nan)
+            g.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(bits(out), ref[key]), key
+        for key in reversed(order):
+            assert torch.equal(bits(layer(*cases[key])), ref[key]), key
+    for key in order:  # every graph queued back to back
+        g, out = graphs[key]
+        out.fill_(nan)
+        g.replay()
+    torch.cuda.synchronize()
+    for key in order:
+        assert torch.equal(bits(graphs[key][1]), ref[key]), key
+
+
 # ----------------------------------------------------------------------------- the contract's rules (device-free where possible)
 
 
