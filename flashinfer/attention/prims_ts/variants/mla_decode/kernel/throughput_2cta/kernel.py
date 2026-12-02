@@ -85,6 +85,7 @@ from .work_queue import MlaWorkQueue
 from ..device.math import qkv_dtype, canonicalize_softmax_rescale_threshold_log2
 from .nvfp4_kv_load import nvfp4_kv_scratch_bytes
 from ..device.gather import make_sparse_rope_map
+from ..device.sparse_indices import SparseKVIndices
 from ..device.nvfp4_kv import nvfp4_row_bytes, Nvfp4KVConfig, make_whole_record_map
 from ..reduction_topology import (
     ParallelReductionTopology,
@@ -2280,6 +2281,9 @@ def build_mla_decode_task_manager(
         name="smem_q",
     )
 
+    # SparseKVIndices tags every ring entry of a KV tile with the tile's source
+    # (see SmemKResource.tma_load_shared); plain index tensors do not.
+    tile_uniform_source = isinstance(page_offsets, SparseKVIndices)
     if cfg.use_fp8_split_mma_schedule:
         smem_k = SmemKResource(
             # NVFP4 loaders cache graph-live source lengths; dense page IDs
@@ -2294,6 +2298,7 @@ def build_mla_decode_task_manager(
             smem_raw=smem_raw_arr,
             raw_mbar=raw_mbar_arr,
             logical_seq_len_q=logical_seq_len_q,
+            tile_uniform_source=tile_uniform_source,
             cfg=cfg,
             pipeline_config=smem_k_pipeline_cfg,
             name="smem_k",
@@ -2308,6 +2313,7 @@ def build_mla_decode_task_manager(
             smem_raw=smem_raw_arr,
             raw_mbar=raw_mbar_arr,
             logical_seq_len_q=logical_seq_len_q,
+            tile_uniform_source=tile_uniform_source,
             cfg=cfg,
             pipeline_config=smem_v_pipeline_cfg,
             name="smem_v",
