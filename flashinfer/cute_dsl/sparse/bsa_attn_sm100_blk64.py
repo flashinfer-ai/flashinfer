@@ -386,6 +386,8 @@ def bsa_attn_sm100_blk64_fwd(
     output_is_requested = False
     can_write_requested_out = (
         requested_out is not None
+        and (is_sage_fp8 or kv_splits_i > 1)
+        and not is_fake_mode()
         and requested_out.is_contiguous()
         and requested_out.data_ptr() % 16 == 0
     )
