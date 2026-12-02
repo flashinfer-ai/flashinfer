@@ -3087,28 +3087,29 @@ CAKE_ZX_NO_CONTRACT bool ZxTableInto(Vec<int32_t>& out, size_t prefix, const Vec
     }
     // each group to the CTA that can start it first: the lowest-index CTA free by its readiness (a
     // bit set), else the earliest free one (then the lowest index); readiness never decreases along
-    // the groups. The CTAs wait in (time, index) order: a heap of the CTAs not yet given a group, and
-    // per tile count nb a FIFO (a ring of more than grid places: a CTA waits in one place at a time)
-    // of the CTAs that took a group of nb tiles (free at the group's start plus tau nb). The groups'
-    // starts never decrease, so each FIFO is pushed in (time, index) order (a push that rounds onto an
-    // equal time with a lower index is sorted in place), and the earliest waiting CTA is the least of
-    // the heap's top and the FIFOs' heads: the heap's order, in O(run) per group. Every place holds a
-    // CTA index; its time is T (unchanged while it waits).
+    // the groups. The CTAs wait in (time, index) order: the CTAs not yet given a group sorted once
+    // (taken from the front only), and per tile count nb a FIFO (a ring of more than grid places: a
+    // CTA waits in one place at a time) of the CTAs that took a group of nb tiles (free at the
+    // group's start plus tau nb). The groups' starts never decrease, so each FIFO is pushed in (time,
+    // index) order (a push that rounds onto an equal time with a lower index is sorted in place), and
+    // the earliest waiting CTA is the least of the sorted CTAs' front and the FIFOs' heads, in O(run)
+    // per group. Every place holds a CTA index; its time is T (unchanged while it waits).
     auto before = [&T](uint16_t a, uint16_t b) { return T[a] < T[b] || (T[a] == T[b] && a < b); };
-    auto after = [&before](uint16_t a, uint16_t b) { return before(b, a); };
-    Vec<uint16_t> heap(grid);
-    for (i64 c = 0; c < grid; ++c) heap[c] = static_cast<uint16_t>(c);
-    std::make_heap(heap.begin(), heap.end(), after);
+    Vec<uint16_t> init(grid);
+    for (i64 c = 0; c < grid; ++c) init[c] = static_cast<uint16_t>(c);
+    std::sort(init.begin(), init.end(), before);
+    size_t ih = 0;  // init[ih ..] wait
+    const size_t ninit = init.size();
     const i64 nq = run;
     i64 ring = 64;  // a power of two above grid (no division per place)
     while (ring <= grid) ring *= 2;
     const i64 rmask = ring - 1;
     Vec<uint16_t> fifo(static_cast<size_t>(nq * ring));
     Vec<i64> fhead(nq, 0), ftail(nq, 0);  // FIFO k holds places fhead[k] .. ftail[k] - 1 (mod ring)
-    // the queue of the earliest waiting CTA (nq: the heap), or -1 when none waits
+    // the queue of the earliest waiting CTA (nq: the sorted CTAs), or -1 when none waits
     auto least = [&]() -> i64 {
-      i64 at = heap.empty() ? -1 : nq;
-      int best = heap.empty() ? -1 : heap.front();
+      i64 at = ih == ninit ? -1 : nq;
+      int best = ih == ninit ? -1 : init[ih];
       for (i64 k = 0; k < nq; ++k) {
         if (fhead[k] == ftail[k]) continue;
         const uint16_t h = fifo[k * ring + (fhead[k] & rmask)];
@@ -3120,15 +3121,13 @@ CAKE_ZX_NO_CONTRACT bool ZxTableInto(Vec<int32_t>& out, size_t prefix, const Vec
       return at;
     };
     auto top = [&](i64 at) -> uint16_t {
-      return at == nq ? heap.front() : fifo[at * ring + (fhead[at] & rmask)];
+      return at == nq ? init[ih] : fifo[at * ring + (fhead[at] & rmask)];
     };
     auto pop = [&](i64 at) {
-      if (at == nq) {
-        std::pop_heap(heap.begin(), heap.end(), after);
-        heap.pop_back();
-      } else {
+      if (at == nq)
+        ++ih;
+      else
         ++fhead[at];
-      }
     };
     // a push of CTA c (its time set) to FIFO nb: whether c is its head now (the earliest waiting CTA
     // may change)
@@ -3145,7 +3144,7 @@ CAKE_ZX_NO_CONTRACT bool ZxTableInto(Vec<int32_t>& out, size_t prefix, const Vec
     Vec<uint64_t> ready((grid + 63) / 64, 0);
     i64 nready = 0;
     // the queue of the earliest waiting CTA, kept across groups: a pop or a push that becomes a
-    // FIFO's head may change it, nothing else does
+    // FIFO's head may change it, nothing else does (after a group's pop and push, one look)
     i64 lat = least();
     for (i64 p : porder) {
       const double rd = rv[p];
@@ -3160,7 +3159,6 @@ CAKE_ZX_NO_CONTRACT bool ZxTableInto(Vec<int32_t>& out, size_t prefix, const Vec
             pop(lat);
             lat = least();
           }
-          double best;
           uint16_t c;
           if (nready > 0) {
             size_t wi = 0;
@@ -3168,15 +3166,15 @@ CAKE_ZX_NO_CONTRACT bool ZxTableInto(Vec<int32_t>& out, size_t prefix, const Vec
             c = static_cast<uint16_t>(wi * 64 + __builtin_ctzll(ready[wi]));
             ready[wi] &= ready[wi] - 1;
             --nready;
-            best = rd;
+            T[c] = rd + tau * nb;
+            if (push(nb, c)) lat = least();
           } else {
             c = top(lat);
-            best = T[c];
             pop(lat);
+            T[c] = T[c] + tau * nb;
+            push(nb, c);
             lat = least();
           }
-          T[c] = best + tau * nb;
-          if (push(nb, c)) lat = least();
           gcta.push_back(c);
           cnt[c] += static_cast<int32_t>(nb);
         }
