@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import functools
 from typing import Any
 
 import torch
@@ -19,7 +18,6 @@ from .weights import (
     NVFP4_GROUP_SIZE,
     NVFP4_GATE_UP_INTERLEAVE,
     TransformedMegaWeights,
-    copy_nvfp4_kperm_hidden,
     preprocess_mega_weights,
     validate_transformed_mega_weights,
 )
@@ -56,6 +54,7 @@ class Sm90PullNvfp4MegaKernelBackend(Sm90PullMxfp4MegaKernelBackend):
         return {
             "nvfp4_kperm": k.nvfp4_kperm,
             "nvfp4_fc1_k256_overlap": k.nvfp4_fc1_k256_overlap,
+            "fc2_act_scale_k": k.fc2_act_scale_k,
         }
 
     def _format_config_kwargs(self) -> dict[str, Any]:
@@ -65,12 +64,7 @@ class Sm90PullNvfp4MegaKernelBackend(Sm90PullMxfp4MegaKernelBackend):
         return {"nvfp4_kperm": self._kernel_config.nvfp4_kperm}
 
     def _staging_kwargs(self) -> dict[str, Any]:
-        kperm = self._kernel_config.nvfp4_kperm
-        return {
-            "write_payload": functools.partial(copy_nvfp4_kperm_hidden, kperm=kperm)
-            if kperm
-            else None
-        }
+        return {"payload_kperm": self._kernel_config.nvfp4_kperm}
 
     def preprocess_weights(
         self,
