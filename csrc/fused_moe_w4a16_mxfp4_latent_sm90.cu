@@ -8,22 +8,8 @@
 #include <algorithm>
 #include <atomic>
 #include <flashinfer/fused_moe/fused_moe_w4a16_mxfp4_latent_sm90/kernels.cuh>
-#include <mutex>
 
 #include "tvm_ffi_utils.h"
-
-struct WorkspaceSlot {
-  bool used = false;
-  int device = -1;
-  cudaStream_t stream = nullptr;
-  void* ptr = nullptr;
-  size_t size = 0;
-  bool pinned = false;  // Protected by enqueue_mu; graphs outlive the capture call.
-  std::mutex enqueue_mu;
-};
-static WorkspaceSlot g_ws_slots[64];
-static std::mutex g_ws_registry_mu;
-static bool g_attr[64] = {};
 
 namespace {
 
@@ -140,97 +126,56 @@ class ScopedSetDevice {
 
 }  // namespace
 
+// Byte offsets of the per-call scratch regions for T tokens: routing tables,
+// the activated intermediate and the FP32 combine accumulator.
+struct WorkspaceLayout {
+  size_t off_x, off_p, off_w, off_h, off_acc, bytes;
+  explicit WorkspaceLayout(int64_t T) {
+    const size_t cap = static_cast<size_t>(T) * KTOP;
+    off_x = 512;
+    off_p = off_x + (cap + EL) * sizeof(int);
+    off_w = off_p + cap * sizeof(int);
+    off_h = off_w + cap * sizeof(float);
+    off_acc = off_h + cap * IH * sizeof(__half);
+    bytes = off_acc + static_cast<size_t>(T) * LH * sizeof(float);
+  }
+};
+
+int64_t w4a16_mxfp4_latent_routed_moe_workspace_size_run(int64_t num_tokens) {
+  TVM_FFI_ICHECK(num_tokens > 0) << "w4a16_mxfp4_latent_routed_moe: token count must be positive";
+  return static_cast<int64_t>(WorkspaceLayout(num_tokens).bytes);
+}
+
+// `workspace` is caller-owned scratch of at least
+// w4a16_mxfp4_latent_routed_moe_workspace_size(T) bytes on x's device. The
+// launcher holds no state between calls: nothing is allocated, cached or
+// freed here, so eager calls and CUDA-graph capture take the same path and
+// the buffer's lifetime and stream ordering belong to the caller's allocator.
 void w4a16_mxfp4_latent_routed_moe_run(TensorView x, TensorView w13p, TensorView w13s,
                                        TensorView w2p, TensorView w2s, TensorView ids,
-                                       TensorView tw, TensorView out) {
+                                       TensorView tw, TensorView workspace, TensorView out) {
   int T = (int)x.shape()[0];
   const int device = x.device().device_id;
   ScopedSetDevice device_guard(device);
   cudaStream_t st = static_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, device));
   int MT = (T <= 64) ? 1 : MMM;
-  size_t cap = (size_t)T * KTOP;
 
-  size_t off_e = 0, off_m = 256, off_x = 512;
-  size_t off_p = off_x + (cap + EL) * sizeof(int);
-  size_t off_w = off_p + cap * sizeof(int);
-  size_t off_h = off_w + cap * sizeof(float);
-  size_t off_acc = off_h + cap * IH * sizeof(__half);
+  const WorkspaceLayout layout(T);
+  const size_t off_e = 0, off_m = 256, off_x = layout.off_x, off_p = layout.off_p;
+  const size_t off_w = layout.off_w, off_h = layout.off_h, off_acc = layout.off_acc;
   int nout = T * LH;
-  size_t need = off_acc + (size_t)nout * sizeof(float);
-  cudaStreamCaptureStatus capture_status;
-  check_cuda(cudaStreamIsCapturing(st, &capture_status), "cudaStreamIsCapturing");
-  TVM_FFI_ICHECK(capture_status != cudaStreamCaptureStatusInvalidated) << "invalidated capture";
-  const bool capturing = capture_status == cudaStreamCaptureStatusActive;
+  TVM_FFI_ICHECK(workspace.device().device_type == kDLCUDA &&
+                 workspace.device().device_id == device)
+      << "w4a16_mxfp4_latent_routed_moe: workspace must be on x's device";
+  TVM_FFI_ICHECK(workspace.ndim() == 1 && workspace.dtype().bits == 8)
+      << "w4a16_mxfp4_latent_routed_moe: workspace must be a 1-D uint8 buffer";
+  TVM_FFI_ICHECK(static_cast<size_t>(workspace.shape()[0]) >= layout.bytes)
+      << "w4a16_mxfp4_latent_routed_moe: workspace holds " << workspace.shape()[0]
+      << " bytes, need " << layout.bytes;
   const int coop = MT == 1 ? decode_grid(device, st) : 0;
-  WorkspaceSlot* slot = nullptr;
-  {
-    std::lock_guard<std::mutex> registry(g_ws_registry_mu);
-    for (auto& s : g_ws_slots) {
-      if (s.used && s.device == device && s.stream == st) {
-        slot = &s;
-        break;
-      }
-    }
-    if (!slot && !capturing) {
-      for (auto& s : g_ws_slots) {
-        if (!s.used) {
-          s.used = true;
-          s.device = device;
-          s.stream = st;
-          slot = &s;
-          break;
-        }
-      }
-    }
-  }
-  void* fallback = nullptr;
-  void* ws_ptr = nullptr;
-  std::unique_lock<std::mutex> enqueue_guard;
-  if (slot) {
-    // Keep host threads from interleaving launches onto the same stream; GPU
-    // stream order protects reuse after this complete enqueue sequence.
-    enqueue_guard = std::unique_lock<std::mutex>(slot->enqueue_mu);
-    if (capturing) {
-      TVM_FFI_ICHECK(need <= slot->size)
-          << "capture requires eager warm-up at the maximum token count on this stream";
-      // Pin before the first enqueue: even a partially recorded graph may refer to ptr.
-      slot->pinned = true;
-    }
-    if (need > slot->size) {
-      TVM_FFI_ICHECK(!slot->pinned) << "cannot grow a graph-pinned workspace; use another stream";
-      // Reset the cached state BEFORE (re)allocating so a failed allocation
-      // can never leave the slot claiming a workspace it does not hold.
-      if (slot->ptr) {
-        cudaError_t free_status = cudaFree(slot->ptr);
-        slot->ptr = nullptr;
-        slot->size = 0;
-        check_cuda(free_status, "cudaFree(workspace)");
-      } else {
-        slot->size = 0;
-      }
-      void* grown = nullptr;
-      check_cuda(cudaMalloc(&grown, need), "cudaMalloc(workspace)");
-      slot->ptr = grown;
-      slot->size = need;
-    }
-    ws_ptr = slot->ptr;
-  } else {
-    TVM_FFI_ICHECK(!capturing)
-        << "capture requires a cached workspace slot; warm up on the capture stream "
-           "(at most 64 device/stream slots)";
-    // Eager calls beyond the cache limit get a unique stream-ordered allocation.
-    check_cuda(cudaMallocAsync(&fallback, need, st), "cudaMallocAsync(workspace)");
-    ws_ptr = fallback;
-  }
-  // On an enqueue exception, queue the release after any work already
-  // submitted. Cleanup must not replace the original exception.
-  struct FallbackRelease {
-    void* ptr;
-    cudaStream_t stream;
-    ~FallbackRelease() {
-      if (ptr) static_cast<void>(cudaFreeAsync(ptr, stream));
-    }
-  } release{fallback, st};
+  void* ws_ptr = workspace.data_ptr();
+  TVM_FFI_ICHECK(reinterpret_cast<uintptr_t>(ws_ptr) % 16 == 0)
+      << "w4a16_mxfp4_latent_routed_moe: workspace must be 16-byte aligned";
   char* b = static_cast<char*>(ws_ptr);
   int* eoff = reinterpret_cast<int*>(b + off_e);
   int* moff = reinterpret_cast<int*>(b + off_m);
@@ -278,10 +223,6 @@ void w4a16_mxfp4_latent_routed_moe_run(TensorView x, TensorView w13p, TensorView
   finalize_k<<<(nout + 255) / 256, 256, 0, st>>>(acc, static_cast<__nv_bfloat16*>(out.data_ptr()),
                                                  nout);
   check_cuda(cudaGetLastError(), "finalize_k");
-  if (fallback) {
-    release.ptr = nullptr;  // Do not attempt a second free on an ambiguous CUDA error.
-    check_cuda(cudaFreeAsync(fallback, st), "cudaFreeAsync(workspace)");
-  }
 }
 
 // Exported by csrc/flashinfer_fused_moe_w4a16_mxfp4_latent_sm90_binding.cu

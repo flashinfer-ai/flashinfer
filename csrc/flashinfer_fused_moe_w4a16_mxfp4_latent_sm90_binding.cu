@@ -15,8 +15,12 @@
  */
 #include "tvm_ffi_utils.h"
 
+int64_t w4a16_mxfp4_latent_routed_moe_workspace_size_run(int64_t num_tokens);
+
 void w4a16_mxfp4_latent_routed_moe_run(TensorView x, TensorView w13p, TensorView w13s,
                                        TensorView w2p, TensorView w2s, TensorView ids,
-                                       TensorView tw, TensorView out);
+                                       TensorView tw, TensorView workspace, TensorView out);
 
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(w4a16_mxfp4_latent_routed_moe_workspace_size,
+                              w4a16_mxfp4_latent_routed_moe_workspace_size_run);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(w4a16_mxfp4_latent_routed_moe, w4a16_mxfp4_latent_routed_moe_run);

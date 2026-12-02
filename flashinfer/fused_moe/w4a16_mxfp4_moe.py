@@ -72,18 +72,18 @@ CUDA-graph rules
 - The launch path is picked per call from the token count (``T <= 64`` runs
   the decode cooperative kernel, ``T > 64`` the tensor-core prefill path),
   so a capture at a fixed shape pins exactly one path into the graph.
-- The internal workspace is cached per (device, stream) and grows only on an
-  eager call before first capture. Warm up at the largest token count the
-  stream will need, including later eager calls. Capture pins the slot's
-  capacity for the process lifetime: growth is rejected before freeing any
-  storage, even after the graph is destroyed. The native cache holds 64
-  (device, stream) pairs; uncached streams support eager calls only.
-- Graphs capture the workspace POINTER of their capture stream's slot:
-  graphs captured on the same (device, stream) — and replays of one graph —
-  share that workspace, so their replays must be ordered with respect to
-  each other and to eager calls using that slot, even if replay is issued
-  on another stream.  Graphs that must replay concurrently must be captured on
-  distinct streams, whose slots hold distinct workspaces.
+- Scratch memory is a per-call ``torch.uint8`` buffer taken from PyTorch's
+  CUDA allocator on the caller's current stream (``T * 112832 + 736``
+  bytes), so it is visible in ``torch.cuda`` memory statistics and the
+  native launcher keeps no state between calls. Eager calls return it to
+  the allocator on exit, where PyTorch's per-stream reuse rule orders any
+  later user behind the kernel.
+- Capture through ``torch.cuda.graph`` needs no warm-up on the capture
+  stream and no fixed token count: the buffer comes from the graph's
+  private memory pool and lives as long as the graph. Graphs captured with
+  their own pools hold distinct scratch and may replay concurrently; calls
+  inside one graph, and graphs that were explicitly given a shared pool,
+  follow PyTorch's usual rule and must not replay concurrently.
 - Autotune tuning mode raises on ``backend="auto"`` only: the flat auto form
   has a single fixed tactic and must not be enumerated into flat-path tactic
   tables. An explicitly selected backend runs regardless — the unified
@@ -221,6 +221,23 @@ def _composable_reference(
 
 
 _module = None
+
+# Native scratch layout (csrc/fused_moe_w4a16_mxfp4_latent_sm90.cu): two
+# 256-byte tables, int32 [T*K + E] + int32 [T*K] + float32 [T*K] routing
+# lists, the 16-bit [T*K, I] activated intermediate and the float32 [T, L]
+# combine accumulator. The launcher rejects a buffer smaller than its own
+# layout, so a drift here fails loudly instead of corrupting memory.
+_WORKSPACE_FIXED_BYTES = 512 + 4 * _E_LOCAL
+_WORKSPACE_BYTES_PER_TOKEN = _TOP_K * (4 + 4 + 4 + 2 * _I) + 4 * _L
+
+
+def _workspace_bytes(tokens: int) -> int:
+    return _WORKSPACE_FIXED_BYTES + tokens * _WORKSPACE_BYTES_PER_TOKEN
+
+
+def _alloc_workspace(tokens: int, device: torch.device) -> torch.Tensor:
+    """Per-call scratch from PyTorch's allocator (private pool under capture)."""
+    return torch.empty(_workspace_bytes(tokens), dtype=torch.uint8, device=device)
 
 
 def _killed() -> bool:
@@ -549,9 +566,18 @@ def w4a16_mxfp4_latent_routed_moe(
                 "built; never built under CUDA-graph capture — run one "
                 "eager call first"
             )
-        # The native slot, not a Python warm-up record, owns capacity and pin state.
+        # Allocated with x's device current so it is ordered on the stream the
+        # kernel launches on; under torch.cuda.graph it belongs to the graph.
         _get_module().w4a16_mxfp4_latent_routed_moe(
-            x, w13_packed, w13_scale, w2_packed, w2_scale, topk_ids, topk_weights, out
+            x,
+            w13_packed,
+            w13_scale,
+            w2_packed,
+            w2_scale,
+            topk_ids,
+            topk_weights,
+            _alloc_workspace(tokens, x.device),
+            out,
         )
     _stats["backend_dispatches"]["specialized"] += 1
     return out
