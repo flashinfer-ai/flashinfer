@@ -94,14 +94,13 @@ stores, preferred cluster fallback, weight eviction, producer/epilogue warps,
 and GEMV z-splits. Geometry and launch-resource checks filter candidates before
 timing; GEMV is searched automatically for at most 16 tokens. Explicitly supplied
 GEMV tactics can still run at larger token counts.
-
-Warm each token count and tactic before graph capture. Workspace buffers are
-retained by the runner, keyed by shape and stream, with stream-specific GMEM
-scratch shared across token counts. New capture streams allocate through the
-PyTorch graph memory pool; replay can change the
-activation and routing tensor contents. Callers must keep tensors alive and
-order use of shared tensor storage across streams. Output is cleared on every
-unified-API call because the kernels accumulate atomically.
+Warm each token count and tactic before graph capture. The runner retains routing
+buffers by token capacity and hidden size, and shares one GMEM scratch buffer
+across shapes. Capture and replay reuse these allocations on any stream. Order
+calls and graph replays that share a layer across streams, or use separate layers
+for concurrent execution. Keep the layer and its captured tensors alive through
+replay. Activation and routing values can change between replays. Each unified-API
+call clears the output because the kernels accumulate atomically.
 
 For caller-controlled scheduling, import `Workspace` and `launch` from
 `flashinfer.fused_moe.backends.colonels.runtime`. `Workspace.sort` returns the

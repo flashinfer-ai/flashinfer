@@ -59,7 +59,7 @@ class ColonelsRunner(MoERunner):
         self.automatic_tactics = not backend.tactics
         self.tactics = backend.tactics or self._get_tactics()
         self._workspaces = {}
-        self._scratch = {}
+        self._scratch = None
         self._valid = {}
         self._default_tactics = {}
 
@@ -147,21 +147,17 @@ class ColonelsRunner(MoERunner):
     def _workspace(self, num_tokens, hidden_size):
         # The sorter uses the current batch size, independently of buffer capacity.
         capacity = self.config.execution.tune_max_num_tokens
-        key = (
-            capacity,
-            hidden_size,
-            torch.cuda.current_stream(self.device).cuda_stream,
-        )
+        key = (capacity, hidden_size)
         if key not in self._workspaces:
-            # GMEM scratch is independent of the token count. Reuse it across
-            # shapes on one stream rather than retaining a copy for every batch.
+            # Profiling captures on a different stream from the warmup. Keeping a
+            # graph-pool allocation here would outlive the profiling graph.
+            with torch.cuda.device(self.device):
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError(
+                        "Warm the Colonels workspace before CUDA graph capture"
+                    )
             needs_scratch = any("gmem" in t.variant for t in self.tactics)
-            stream = key[2]
-            if needs_scratch and stream not in self._scratch:
-                self._scratch[stream] = self.runtime.allocate_scratch(
-                    self.config.experts.intermediate_size, self.device
-                )
-            self._workspaces[key] = self.runtime.Workspace(
+            workspace = self.runtime.Workspace(
                 capacity,
                 hidden_size,
                 self.config.experts.intermediate_size,
@@ -170,8 +166,10 @@ class ColonelsRunner(MoERunner):
                 {t.block_m for t in self.tactics if t.variant != "bf16_gemv"},
                 self.device,
                 needs_scratch,
-                scratch=self._scratch.get(stream),
+                scratch=self._scratch,
             )
+            self._workspaces[key] = workspace
+            self._scratch = workspace.scratch
         return self._workspaces[key]
 
     def _prepare_tuning_inputs(self, inputs, *, expert_map):
