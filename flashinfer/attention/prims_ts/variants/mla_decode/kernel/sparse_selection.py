@@ -546,7 +546,6 @@ def tune_dsv4_pro_2cta_schedule(
     rope_dim: int,
     max_q_len: int,
     capacity: int,
-    batch_size: int,
     packed_query: bool,
 ) -> SparseMlaProfile:
     """SM103/SM107 stage and output-store choices for native FP8 D512 2CTA sparse MLA.
@@ -572,9 +571,13 @@ def tune_dsv4_pro_2cta_schedule(
         # 3720 -> 3413, 7425 -> 6824 us; VR200 1595 -> 1461, 3187 -> 2914,
         # 6372 -> 5826 us). Longer lists and decode keep the staged tile (GB300
         # CSA prefill B4: 1.9%, HCA decode B64 x Sq6 8K: 2.9% slower with
-        # register stores). A row-capacity plan (one packed batch whose
-        # max_q_len bounds the rows) may serve decode.
-        if max_q_len > 8 and not (packed_query and batch_size == 1) and capacity <= 256:
+        # register stores). Unpacked [B, Sq > 8] plans gain as well (VR200 HCA
+        # 8K, B64 x Sq9 / Sq16 / Sq32: 29.6 -> 28.8, 50.4 -> 47.7,
+        # 101.4 -> 94.2 us; not measured on GB300 below 8K tokens per
+        # request). Packed plans keep the staged tile: max_q_len only
+        # bounds their longest request, so a packed batch of short requests
+        # (e.g. speculative decode) is decode-like and was not measured.
+        if max_q_len > 8 and not packed_query and capacity <= 256:
             return replace(
                 profile, kv_pipeline_stages=5, quantized_output_from_registers=True
             )
