@@ -451,9 +451,9 @@ def test_group_blocks_live_ctas_and_mixed_width_pieces():
                         cfg.describe(),
                         G,
                     )
-                    assert (G != 0) == (cfg.stage == "reread" and kpw >= 2), (
-                        cfg.describe()
-                    )
+                    assert (G != 0) == (
+                        cfg.stage == "reread" and kpw >= C.GROUP_MIN_BLOCKS
+                    ), cfg.describe()
                 if cfg.cluster > 1:
                     live = cfg.live_ctas(N)
                     assert cfg.cluster // 2 < live <= cfg.cluster, (
@@ -506,6 +506,133 @@ def test_group_blocks_live_ctas_and_mixed_width_pieces():
                 n == C.MIX_MAX or (a + o) % (2 * n) or o + 2 * n > C.V
             )  # no larger aligned piece fits there
     assert [len(C.mix_pieces(a)) for a in range(4)] == [2, 4, 3, 4]
+
+
+def _every_valid_config(N, eb):
+    """Every configuration ``validate`` admits -- what ``config=`` can reach. The enumerated space is a subset of it: it
+    leaves out, e.g., the re-reading members of fewer than REREAD_MIN_ELEMS elements per thread."""
+    out = []
+    for T in C.THREADS:
+        for rows in (1, 2, 4):
+            for vec in (1, 2, 4, 8):
+                for stage in ("regs", "reread", "smem"):
+                    for cl in (1,) + C.CLUSTERS:
+                        cfg = C.LSEConfig(T, rows, vec, stage, cl)
+                        if (
+                            vec <= C.max_vec_elems(N, eb)
+                            and cfg.is_valid(N)
+                            and (stage != "smem" or cfg.smem_stage_ok(N, eb))
+                        ):
+                            out.append(cfg)
+    return out
+
+
+def test_group_form_of_configs_outside_the_enumerated_space():
+    """The group table over every VALID configuration, not only the enumerated ones: a re-reading config whose thread share
+    is two blocks -- valid, outside the enumerated space, reached by ``config=`` -- must keep the plain form (a group of
+    one block is a radix-one factor the placement drops; its kernel failed to trace). The table never returns 1, and every
+    group form it returns is a placement that verifies against the canonical trees."""
+    pytest.importorskip("cutlass")
+    cfg = C.LSEConfig(32, 1, 4, "reread")  # fp32, N = 512: a share of two blocks
+    assert cfg.is_valid(512) and cfg not in C.lse_valid_configs(512, 4)
+    assert cfg.blocks_per_warp(512) == 2
+    assert (
+        C.group_blocks(cfg, 512, 4, True) == 0
+        and C.group_blocks(cfg, 512, 4, False) == 0
+    )
+    with pytest.raises(ValueError):
+        C.grouped_placement(cfg, 512, 1)
+    seen, small = set(), 0
+    for N in (512, 600, 1000, 1024, 1300, 2048, 4097):
+        sp = S.LSESpec(N, temperature=True)
+        rm, rs = sp.max_reduction(0), sp.sum_reduction(0)
+        refs = {id(rm): rm.canonical(sp.alg), id(rs): rs.canonical(sp.alg)}
+        for eb in (2, 4):
+            every = _every_valid_config(N, eb)
+            assert set(C.lse_valid_configs(N, eb)) <= set(every)
+            for cfg in every:
+                kpw = cfg.blocks_per_warp(N)
+                for row_output in (True, False):
+                    G = C.group_blocks(cfg, N, eb, row_output)
+                    assert (G != 0) == (
+                        cfg.stage == "reread" and kpw >= C.GROUP_MIN_BLOCKS
+                    ), (
+                        cfg.describe(),
+                        N,
+                        G,
+                    )
+                    if not G:
+                        small += cfg.stage == "reread"
+                        continue
+                    assert (
+                        G >= 2 and G & (G - 1) == 0 and kpw % G == 0 and kpw // G >= 2
+                    )
+                    key = (N, cfg.threads_per_row, cfg.rows_per_cta, cfg.cluster, G)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    plg = C.grouped_placement(cfg, N, G)
+                    for red in (rm, rs):
+                        p = canon.plan(red, plg)
+                        assert canon.verify(p, sp.alg) is refs[id(red)], (
+                            cfg.describe(),
+                            N,
+                            G,
+                        )
+                        assert [st.level for st in p.steps[:3]] == ["reg"] * 3
+                        assert p.steps[1].radix == G
+    assert seen and small
+
+
+def test_max_threads_bounds_every_member_of_the_lse_space():
+    """``lse_valid_configs(max_threads=)`` bounds every member it returns -- the re-reading cluster members too."""
+    for N in (4097, 32000, 151936):
+        for eb in (2, 4):
+            full = C.lse_valid_configs(N, eb)
+            for cap in (64, 128, 256, 512, 1024):
+                got = C.lse_valid_configs(N, eb, max_threads=cap)
+                assert got == [c for c in full if c.num_threads <= cap], (N, eb, cap)
+    assert any(
+        c.num_threads == 512 and c.stage == "reread" and c.cluster > 1
+        for c in C.lse_valid_configs(151936, 4)
+    )
+    assert not any(
+        c.num_threads > 256 for c in C.lse_valid_configs(151936, 4, max_threads=256)
+    )
+
+
+def test_b200_odd_rows_under_the_long_row_rule():
+    """The B200 class's odd rows of 64 and 128 blocks (8193 .. 32768 elements) take the single re-reading CTA at 128
+    elements per thread (measured on the entries: 1.04-2.4x over the general pick in 125 of 126 cells); shorter odd
+    vocabularies, where it loses (1025 .. 8191), keep the general rule -- the Rubin class's pick. Constant in the row
+    count."""
+    assert C.B200_V1_KP_MIN == 64
+    picks = {
+        8193: "T128_R1_V1_RR",
+        10001: "T128_R1_V1_RR",
+        12289: "T128_R1_V1_RR",
+        16383: "T128_R1_V1_RR",
+        16385: "T256_R1_V1_RR",
+        19011: "T256_R1_V1_RR",
+        30523: "T256_R1_V1_RR",
+        32001: "T256_R1_V1_RR",
+        32767: "T256_R1_V1_RR",
+    }
+    for sm in (148, 152):
+        for eb in (2, 4):
+            for N, want in picks.items():
+                assert C.padded_blocks(N) in (64, 128)
+                for M in (sm, 256, 1024, 4096, 16384):
+                    for ro in (True, False):
+                        if sm <= M:
+                            assert C.default_config(N, M, eb, sm, ro).describe() == want
+            for N in (1001, 1025, 2049, 4097, 8191):
+                assert C.padded_blocks(N) < C.B200_V1_KP_MIN
+                for M in (256, 4096):
+                    for ro in (True, False):
+                        assert C.default_config(N, M, eb, sm, ro) == C.default_config(
+                            N, M, eb, 204, ro
+                        ), (N, M, eb, sm, ro)
 
 
 def test_unsupported_inputs_raise_before_any_kernel():
@@ -564,25 +691,17 @@ def test_symbolic_oracle(dtype, N):
 
 
 def _config_sample(N, dtype):
-    """Single-CTA (register and re-read), cluster (register and re-read) and staged members: the whole space for bf16 at
-    one vocabulary, one member of each kind elsewhere."""
+    """The whole space for bf16 at one vocabulary; elsewhere one member of each kind the vocabulary's space has -- (register,
+    re-read, staged) x (single CTA, cluster) -- so a kind is never skipped because a particular cluster size is missing
+    (N = 4097 has re-reading clusters of 2 CTAs only)."""
     cfgs = C.lse_valid_configs(N, dtype.itemsize)
     if dtype == torch.bfloat16 and N == 1000:
         return cfgs
-    out = []
-    for stage, cluster in (
-        ("regs", 1),
-        ("reread", 1),
-        ("regs", 4),
-        ("reread", 4),
-        ("smem", 1),
-        ("smem", 4),
-    ):
-        for c in cfgs:
-            if c.stage == stage and c.cluster == cluster and c not in out:
-                out.append(c)
-                break
-    return out
+    out = {}
+    for c in cfgs:
+        out.setdefault((c.stage, c.cluster > 1), c)
+    assert set(out) == {(c.stage, c.cluster > 1) for c in cfgs}
+    return list(out.values())
 
 
 @needs_device
@@ -668,6 +787,76 @@ def test_group_and_mixed_width_forms(dtype, N):
             assert all(same(a, b) for a, b in zip(got, want, strict=True)), (
                 f"{c.describe()} differs on a view at column offset {off} (N={N}, {dtype})"
             )
+
+
+#: Vocabularies whose valid re-reading configs include thread shares of 2 and 4 blocks -- OUTSIDE the enumerated space (a
+#: member needs REREAD_MIN_ELEMS = 64 elements = 8 blocks per thread), reached by ``config=`` only.
+SMALL_SHARE_NS = [512, 600, 1024, 1300, 4097]
+
+
+def _small_share_reread(N, dtype):
+    """Every valid re-reading config at one row per CTA whose thread share is 2 or 4 blocks and that the enumerated space
+    leaves out: single-CTA and cluster, at the row's widest vector and at vector width 1."""
+    eb = dtype.itemsize
+    space = set(C.lse_valid_configs(N, eb))
+    out = []
+    for T in C.THREADS:
+        for cl in (1,) + C.CLUSTERS:
+            for vec in sorted({C.max_vec_elems(N, eb), 1}):
+                c = C.LSEConfig(T, 1, vec, "reread", cl)
+                if c.is_valid(N) and c not in space and c.blocks_per_warp(N) in (2, 4):
+                    out.append(c)
+    return out
+
+
+@needs_device
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["f32", "bf16"])
+def test_reread_configs_outside_the_enumerated_space(dtype):
+    """Valid re-reading configs the enumerated space leaves out -- thread shares of 2 and 4 blocks, reached by ``config=``
+    only -- against the dispatcher's pick and the exact model, bit for bit. A two-block share runs the plain form (it had
+    been given a one-block group and failed to compile; the whole-space tests never ran it), a four-block share the group
+    form with two groups of two; the clusters among them include ones whose last CTAs are not launched."""
+    plain = grouped = dead = 0
+    for N in SMALL_SHARE_NS:
+        cfgs = _small_share_reread(N, dtype)
+        assert cfgs, N
+        M = 13
+        x = logits(M, N, dtype, seed=5)
+        ids = ids_for(x)
+        temps = torch.rand(M, device="cuda") * 1.5 + 0.25
+
+        def outs(c, x=x, ids=ids, temps=temps):
+            o = [
+                softmax_batch_invariant(x, temps, config=c),
+                log_softmax_batch_invariant(x, temps, config=c),
+            ]
+            o += list(
+                log_probs_batch_invariant(x, ids, temps, return_lse=True, config=c)
+            )
+            if dtype != torch.float32:
+                o.append(
+                    log_softmax_batch_invariant(x, temps, out_dtype=dtype, config=c)
+                )
+            return o
+
+        want = outs(None)
+        model = R.lse_reference(x, temps, ids)
+        assert (
+            same(want[0], model["probs"])
+            and same(want[1], model["logprobs"])
+            and same(want[2], model["logp"])
+        )
+        for c in cfgs:
+            G = C.group_blocks(c, N, dtype.itemsize, True)
+            assert G in (0, 2), (c.describe(), N, G)
+            plain += G == 0
+            grouped += G == 2
+            dead += c.cluster > 1 and c.live_ctas(N) < c.cluster
+            got = outs(c)
+            assert all(same(a, b) for a, b in zip(got, want, strict=True)), (
+                f"{c.describe()} differs from the dispatcher's pick (N={N}, {dtype})"
+            )
+    assert plain and grouped and dead
 
 
 @needs_device
