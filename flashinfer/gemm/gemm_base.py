@@ -10085,11 +10085,9 @@ def _cute_dsl_gemm_fp4_requirement(
                 "CuTe-DSL FP4 GEMM per-token alpha is implemented on SM100/SM103 "
                 f"only, got SM{major}{minor}."
             )
-    if major != 8:
-        _check_cute_dsl_availability()
+    _check_cute_dsl_availability()
+    if major != 8:  # SM8x generates no CuTe-DSL code
         _check_cute_dsl_arch(a.device)
-    elif not CUTE_DSL_AVAILABLE:  # SM8x generates no CuTe-DSL code
-        raise ValueError("CuTe DSL is not available.")
     return True
 
 
@@ -11687,6 +11685,19 @@ _BMM_MXFP8_CUTE_DSL_TUNING_CONFIG = TuningConfig(
 _sm8x_mm_fp4_runner: Optional[Callable[..., Any]] = None
 
 
+def _is_capturing_on(device: torch.device) -> bool:
+    """Whether ``device``'s current stream is capturing a CUDA graph.
+
+    ``torch.cuda.is_current_stream_capturing`` looks at the current device, but the
+    stream cache and the GEMM launch use ``device``'s current stream, which is not
+    the current device's when a tensor lives on another one.
+    """
+    if device.index == torch.cuda.current_device():
+        return torch.cuda.is_current_stream_capturing()
+    with torch.cuda.device(device):
+        return torch.cuda.is_current_stream_capturing()
+
+
 @backend_requirement(
     {
         "cudnn": _cudnn_gemm_fp4_requirement,
@@ -11868,8 +11879,13 @@ def mm_fp4(
             dtype=out_dtype,
         )
 
-    workspace_buffer = _get_stream_cache_buf(
-        "mm_fp4_workspace", DEFAULT_WORKSPACE_SIZE, a.device
+    major, minor = get_compute_capability(a.device)
+    # A capturing SM8x stream gets no stream-cache workspace: the GEMM takes its scratch from the
+    # tensor allocator then, and the cache must not publish a buffer that graphs would share.
+    workspace_buffer = (
+        None
+        if major == 8 and _is_capturing_on(a.device)
+        else _get_stream_cache_buf("mm_fp4_workspace", DEFAULT_WORKSPACE_SIZE, a.device)
     )
 
     # Auto-select the best backend
@@ -11880,7 +11896,6 @@ def mm_fp4(
 
     # At this point, backends contains a supported backend if specified, or all supported backends if backend='auto'.
     # Lazy initialization of runners to avoid overhead of creating a new runner that will not be used
-    major, minor = get_compute_capability(a.device)
 
     # For a per-token alpha the requirement functions and _heuristic_func_mm_fp4
     # have already narrowed the candidates to the CuTe-DSL backend, followed by

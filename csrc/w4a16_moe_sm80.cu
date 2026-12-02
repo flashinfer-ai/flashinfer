@@ -2959,17 +2959,6 @@ int ctas_per_sm() {  // as above on the current device
   cudaGetDevice(&dev);
   return ctas_per_sm<K, SMEM>(dev);
 }
-// Kernel K's dynamic shared memory limit set to SMEM, once per device: SMEM is fixed by K's
-// template arguments, so a call that finds it set has nothing to do. Marked only after a success.
-template <auto K, int SMEM>
-void set_smem_once(int dev) {
-  static std::atomic<bool> done[64] = {};
-  const bool cached = dev >= 0 && dev < 64;
-  if (cached && done[dev].load(std::memory_order_acquire)) return;
-  if (cudaFuncSetAttribute(K, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess &&
-      cached)
-    done[dev].store(true, std::memory_order_release);
-}
 
 template <int R, int WC, int NW, int ACT, int STAGES, bool KT, int NC = 1, bool G1E = false,
           bool Q12F = false, bool VS = false, bool FQ = false>
@@ -3055,13 +3044,15 @@ void launch_gemm_ow(GemmParamsT<false, true, MX, F8> const& p, int grid, cudaStr
       << "W4A16 MoE GEMM: tile exceeds device shared memory";
   if constexpr (!KT && !MX && !SH && F8 == 0 && !GW) {
     if (spl > 1) {
-      set_smem_once<gemm_ow_sk<R, WC, NW, STAGES>, smem>(dev);
+      cudaFuncSetAttribute(gemm_ow_sk<R, WC, NW, STAGES>,
+                           cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
       gemm_ow_sk<R, WC, NW, STAGES><<<dim3(grid, spl), NW * 32, smem, st>>>(p);
       return;
     }
   }
   TVM_FFI_ICHECK(spl == 1) << "split-K: NVFP4, whole k-steps";
-  set_smem_once<gemm_ow<R, WC, NW, STAGES, KT, MX, SH, F8, GW>, smem>(dev);
+  cudaFuncSetAttribute(gemm_ow<R, WC, NW, STAGES, KT, MX, SH, F8, GW>,
+                       cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
   gemm_ow<R, WC, NW, STAGES, KT, MX, SH, F8, GW><<<grid, NW * 32, smem, st>>>(p);
 }
 
@@ -3910,13 +3901,21 @@ bool transposed(const TensorView& t) {
 
 // mm_fp4's scratch of `bytes`: the caller's workspace when it is a contiguous byte buffer of `dev`,
 // 256 B aligned and at least `bytes` long, else a tensor-allocator buffer that `own` keeps alive.
-// The workspace is the current stream's, so successive calls reuse it in stream order.
+// The workspace is the current stream's, so successive eager calls reuse it in stream order. A
+// capturing stream takes the allocator's buffer instead: graphs captured on one stream would bake
+// in the same workspace, and replays of two of them on different streams would overwrite each
+// other's scratch.
 char* mm_fp4_scratch(const tvm::ffi::Optional<TensorView>& workspace, DLDevice dev, int64_t bytes,
-                     ffi::Tensor& own) {
+                     ffi::Tensor& own, cudaStream_t st) {
   if (workspace.has_value()) {
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    const cudaError_t query = cudaStreamIsCapturing(st, &capture);
+    TVM_FFI_ICHECK(query == cudaSuccess)
+        << "mm_fp4: cudaStreamIsCapturing failed: " << cudaGetErrorString(query);
     const TensorView ws = workspace.value();
-    if (ws.device().device_type == dev.device_type && ws.device().device_id == dev.device_id &&
-        byte_elems(ws) && ws.IsContiguous() && aligned(ws, 256) && ws.numel() >= bytes)
+    if (capture == cudaStreamCaptureStatusNone && ws.device().device_type == dev.device_type &&
+        ws.device().device_id == dev.device_id && byte_elems(ws) && ws.IsContiguous() &&
+        aligned(ws, 256) && ws.numel() >= bytes)
       return static_cast<char*>(ws.data_ptr());
   }
   own = alloc_tensor({bytes}, dl_uint8, dev);
@@ -3931,10 +3930,11 @@ char* mm_fp4_scratch(const tvm::ffi::Optional<TensorView>& workspace, DLDevice d
 // under 8x4 swizzled a_sf), then gemm_fp4 (split > 1: gemm_fp4_sk) writes out; their scratch is
 // one buffer, split > 1's arrival counts in it zeroed by prep: `scratch` when it is given, a
 // byte buffer of a's device, 256 B aligned and large enough (it must not overlap the operands and,
-// like the call, belongs to the current stream), else a tensor-allocator buffer. prep is the dense
-// one (prep_dense): the M rows in order to one expert, no expert ids. False, nothing launched: an
-// operand's layout or alignment that the caller normalizes first (out: Nout % 8 == 0, contiguous,
-// 16 B aligned).
+// like the call, belongs to the current stream), else a tensor-allocator buffer, which a capturing
+// stream always takes (a graph must not bake in a buffer that other graphs share). prep is the
+// dense one (prep_dense): the M rows in order to one expert, no expert ids. False, nothing
+// launched: an operand's layout or alignment that the caller normalizes first (out: Nout % 8 == 0,
+// contiguous, 16 B aligned).
 bool w4a16_moe_sm80_mm_fp4(TensorView a, TensorView b, TensorView a_sf, TensorView b_sf,
                            TensorView alpha, TensorView out, int64_t row_tile, int64_t x_fmt,
                            bool shuffled, int64_t split, tvm::ffi::Optional<TensorView> scratch) {
@@ -4003,7 +4003,7 @@ bool w4a16_moe_sm80_mm_fp4(TensorView a, TensorView b, TensorView a_sf, TensorVi
     if (split > 1) {
       const int64_t sum_at = up(4 * tiles);
       ffi::Tensor own;
-      char* base = mm_fp4_scratch(scratch, dev, sum_at + 4 * nsum, own);
+      char* base = mm_fp4_scratch(scratch, dev, sum_at + 4 * nsum, own, st);
       p.cnt = reinterpret_cast<int*>(base);
       p.ws = reinterpret_cast<float*>(base + sum_at);
       cudaMemsetAsync(p.cnt, 0, 4 * tiles, st);
@@ -4016,7 +4016,7 @@ bool w4a16_moe_sm80_mm_fp4(TensorView a, TensorView b, TensorView a_sf, TensorVi
   const int64_t act_at = up(4 * (nmeta + nrow + tiles)),
                 sum_at = act_at + up(M * K * kXdl.bits / 8);
   ffi::Tensor own;
-  char* base = mm_fp4_scratch(scratch, dev, sum_at + 4 * nsum, own);
+  char* base = mm_fp4_scratch(scratch, dev, sum_at + 4 * nsum, own, st);
   int* ip = reinterpret_cast<int*>(base);
   // ids gives prep_dense M, its data unread; no workspace
   DenseView ids(nullptr, dl_int32, dev, M, 1), cnt(ip + nmeta + nrow, dl_int32, dev, tiles),
