@@ -97,9 +97,17 @@ def test_ragged_public_wrapper(causal, out_dtype):
     torch.testing.assert_close(actual_lse, torch.cat(lses), atol=0.2, rtol=0.2)
 
 
-@pytest.mark.parametrize("layout", ["ragged", "paged", "paged_split"])
-def test_per_head_v_scale(layout):
-    hq, hkv, d, page_size = 24, 4, 256, 16
+@pytest.mark.parametrize(
+    ("layout", "d", "page_size"),
+    [
+        ("ragged", 256, 16),
+        ("paged", 256, 16),
+        ("paged_split", 256, 16),
+        ("paged", 128, 128),
+    ],
+)
+def test_per_head_v_scale(layout, d, page_size):
+    hq, hkv = 24, 4
     q_len, kv_len = 3, 257
     q = _fp8((q_len, hq, d))
     qo = torch.tensor([0, q_len], dtype=torch.int32, device="cuda")
@@ -119,7 +127,8 @@ def test_per_head_v_scale(layout):
         num_pages = ceil_div(kv_len, page_size)
         pages = torch.tensor([0, num_pages], dtype=torch.int32, device="cuda")
         indices = torch.arange(num_pages, dtype=torch.int32, device="cuda")
-        last_page = torch.tensor([1], dtype=torch.int32, device="cuda")
+        last_page_len = kv_len - (num_pages - 1) * page_size
+        last_page = torch.tensor([last_page_len], dtype=torch.int32, device="cuda")
         wrapper.plan(
             qo,
             pages,
