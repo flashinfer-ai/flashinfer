@@ -115,7 +115,8 @@ def flag_buffer(dev, count):
             return None
         if buf is not None:
             RETIRED.append(buf)
-        buf = torch.zeros(max(count, 1 << 16), device=dev, dtype=torch.uint32)
+        capacity = max(count, 1 << 16, 2 * buf.numel() if buf is not None else 0)
+        buf = torch.zeros(capacity, device=dev, dtype=torch.uint32)
         FLAGS[dev] = buf
     return buf
 

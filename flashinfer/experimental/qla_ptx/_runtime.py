@@ -40,6 +40,26 @@ def records():
     return manifest["bindings"]
 
 
+@cache
+def require_geometry(module, hq, hv):
+    """Reject head pairs absent from the selected module's exported kernels."""
+    for key in records():
+        owner, factory, arguments = json.loads(key.rsplit(":", 1)[0])
+        if owner == module and factory == "modules":
+            if arguments["hq"] == hq and arguments["hv"] == hv:
+                return
+    raise NotImplementedError(f"No exported {module} kernel for Hq={hq}, Hv={hv}")
+
+
+@cache
+def require_specialization(module, factory, **arguments):
+    signature = json.dumps([module, factory, arguments], sort_keys=True) + ":"
+    if not any(key.startswith(signature) for key in records()):
+        raise NotImplementedError(
+            f"No exported {module}.{factory} kernel for this configuration"
+        )
+
+
 class KernelRef:
     def retrace_with_globals(self, _globals):
         return self
@@ -50,6 +70,10 @@ class Module:
         from flashinfer.jit.inline_cubin import load_inline_with_cubin
         from flashinfer.jit import env as jit_env
 
+        if CUDA_HOME is None:
+            raise RuntimeError(
+                "qla_ptx requires CUDA toolkit headers; install the CUDA toolkit and set CUDA_HOME"
+            )
         payload = ROOT / record["ptx"]
         launcher = ROOT / record["shim"]
         variant = record["launcher_variant"]
@@ -90,8 +114,11 @@ def load_module(_schedule, *, _ordinal, **_options):
     key = binding_key(inspect.currentframe().f_back, _ordinal)
     try:
         record = records()[key]
-    except KeyError as error:
-        raise ValueError(f"Specialization was not exported: {key}") from error
+    except KeyError:
+        module, factory, _arguments = json.loads(key.rsplit(":", 1)[0])
+        raise NotImplementedError(
+            f"No exported {module}.{factory} kernel for this configuration"
+        ) from None
     options = {name: value for name, value in _options.items() if name.isupper()}
     if (
         options != record["specializations"]

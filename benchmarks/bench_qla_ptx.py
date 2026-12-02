@@ -27,7 +27,7 @@ Correctness (both sides, informational for native): output and final state relat
 <= 0.005 against the independent FP32 torch reference blockwise_delta_rule from the frozen
 test tree (baseline/flashinfer/tests/gdn/reference_delta_rule.py) on the same FP16 inputs.
 
-Usage: python dev/official_bench.py --output results/<name>.json [--heads 0,3] [--seqs 5,10]
+Usage: python benchmarks/bench_qla_ptx.py --output results.json [--heads 0,3] [--seqs 5,10]
        [--only-candidate] (default: every case)
 """
 

@@ -26,6 +26,34 @@ def _unsupported(name):
     raise NotImplementedError(f"chunk_gated_delta_rule (cuda): {name} is not supported")
 
 
+def _byte_span(tensor):
+    if tensor is None or tensor.numel() == 0:
+        return None
+    elements = 1 + sum(
+        (size - 1) * stride
+        for size, stride in zip(tensor.shape, tensor.stride(), strict=True)
+    )
+    start = tensor.data_ptr()
+    return start, start + elements * tensor.element_size()
+
+
+def _reject_overlap(inputs, outputs):
+    for index, target in enumerate(outputs):
+        destination = _byte_span(target)
+        if destination is None:
+            continue
+        for source in (*inputs, *outputs[:index]):
+            if source is None or source.device != target.device:
+                continue
+            span = _byte_span(source)
+            if (
+                span is not None
+                and destination[0] < span[1]
+                and span[0] < destination[1]
+            ):
+                raise ValueError("Output buffers must not overlap inputs or each other")
+
+
 def chunk_gated_delta_rule(
     q,
     k,
@@ -105,6 +133,9 @@ def chunk_gated_delta_rule(
     n = cu_seqlens.numel() - 1
     if n < 1:
         raise ValueError("cu_seqlens must contain at least two entries")
+    _reject_overlap(
+        (q, k, v, g, beta, initial_state, cu_seqlens), (output, output_state)
+    )
     dev = q.device
     q, k, v = (x if x.is_contiguous() else x.contiguous() for x in (q, k, v))
     # Representation conversions (inside the measured call). The FP16 kernel
@@ -125,7 +156,9 @@ def chunk_gated_delta_rule(
             raise ValueError(f"g must have shape {(t, hv)}, got {tuple(g.shape)}")
         gf = g if g.dtype == torch.float32 else g.float()
         if fp16:
-            gl = gf if gate_domain == "linear" else torch.exp(gf)
+            gl = (gf if gate_domain == "linear" else torch.exp(gf)).clamp_min(
+                torch.finfo(torch.float32).tiny
+            )
         else:
             gl = torch.log(gf) if gate_domain == "linear" else gf
         if not gl.is_contiguous():
@@ -150,7 +183,7 @@ def chunk_gated_delta_rule(
             if initial_state.is_contiguous()
             else initial_state.contiguous()
         )
-    if scale is None:
+    if scale is None or scale == 0.0:
         scale = D**-0.5
     if output is not None and (
         output.shape != (t, hv, D)

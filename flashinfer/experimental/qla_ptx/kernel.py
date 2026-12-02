@@ -5,6 +5,7 @@ from .gdn import run as chunked
 from .gdn_cp import run as chunked_cp
 from .gdn_cp import run_plain as chunked_plain
 from .gdn_cp import sm_count
+from ._runtime import require_geometry, require_specialization
 
 PATHS = {
     torch.bfloat16: (chunked, chunked_cp, chunked_plain),
@@ -17,6 +18,21 @@ SHORT_CONTEXTS = {
     8192: {8: 10, 16: 6, 24: 5},
     16384: {8: 12},
 }
+
+
+def checked_run(function, *args, **kwargs):
+    q, _k, v = args[:3]
+    hq, hv = q.shape[2], v.shape[2]
+    module = function.__module__.rsplit(".", 1)[-1]
+    require_geometry(module, hq, hv)
+    if module in ("gdn", "gdn16"):
+        require_specialization(module, "modules", hq=hq, hv=hv, flag=0)
+    if function.__name__ == "run_plain":
+        # The PDL recurrence and the capture fallback both use the base module.
+        base = "gdn16" if q.dtype == torch.float16 else "gdn"
+        require_geometry(base, hq, hv)
+        require_specialization(base, "modules", hq=hq, hv=hv, flag=2)
+    return function(*args, **kwargs)
 
 
 def context_budget(t, n, hv):
@@ -98,12 +114,14 @@ def dispatch(
         n = cu_seqlens.numel() - 1
         hq = q.shape[2]
         if n == 4 and t >= 32768 and (hq == hv == 16 or (hv == 24 and hq == 8)):
-            return chunked_plain(*args, output=output, final=final)
+            return checked_run(chunked_plain, *args, output=output, final=final)
         if n == 1 and 2048 < t <= 4096 and (hv >= 64) and (hv >= 3 * hq):
-            return chunked_plain(*args, output=output, final=final)
+            return checked_run(chunked_plain, *args, output=output, final=final)
         jmax = sm_count(q.device) // hv
         if t > 32768 and 2 * n <= jmax and (jmax >= 3):
-            return chunked_cp(*args, jmax=jmax, overlap=0, output=output, final=final)
+            return checked_run(
+                chunked_cp, *args, jmax=jmax, overlap=0, output=output, final=final
+            )
         budget = context_budget(t, n, hv)
         if t <= 2048 and hv == 32 and (q.shape[2] < hv):
             budget = 0
@@ -115,8 +133,8 @@ def dispatch(
             and degenerate_plan(t, budget, (max_seqlen, t - max_seqlen))
         ):
             if n * hv <= sm_count(q.device):
-                return chunked_plain(*args, output=output, final=final)
-            return chunked(*args, output=output, final=final)
+                return checked_run(chunked_plain, *args, output=output, final=final)
+            return checked_run(chunked, *args, output=output, final=final)
         if budget:
             overlap = 0
             spin = hv * (2 * budget - 2 * n - 1)
@@ -134,14 +152,19 @@ def dispatch(
                 or (t >= 8192 and hv >= 24)
             ):
                 overlap = 1
-            return chunked_cp(
-                *args, jmax=budget, overlap=overlap, output=output, final=final
+            return checked_run(
+                chunked_cp,
+                *args,
+                jmax=budget,
+                overlap=overlap,
+                output=output,
+                final=final,
             )
         wide = n * hv > 16 or (hv >= 16 and t // n <= 4096)
         if wide and (not (hv <= 16 and n <= 2 and (t // n >= 8192))):
             if n * hv <= 64 and hq == hv and ((t // 64 + n) * hq >= 1024):
-                return chunked_plain(*args, output=output, final=final)
+                return checked_run(chunked_plain, *args, output=output, final=final)
             if n * hv <= 64 and hv >= 3 * hq:
-                return chunked_plain(*args, output=output, final=final)
-            return chunked(*args, output=output, final=final)
-    return chunked(*args, output=output, final=final)
+                return checked_run(chunked_plain, *args, output=output, final=final)
+            return checked_run(chunked, *args, output=output, final=final)
+    return checked_run(chunked, *args, output=output, final=final)

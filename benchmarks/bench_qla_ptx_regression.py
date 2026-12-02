@@ -201,6 +201,7 @@ def main():
     )
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
+    sys.path.insert(0, str(ROOT))
     import flashinfer
     from cuda.bindings import driver
 
