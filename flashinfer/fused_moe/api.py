@@ -3963,8 +3963,9 @@ class BatchInvariantFp8BlockConfig:
     DeepSeek pair (an e4m3 ``[num_tokens, H]`` and fp32 scales ``[H / 128, num_tokens]``: the one layout the layer takes,
     as given and never transposed -- a token-major tensor is refused by its shape, so at ``num_tokens = H / 128``, where the
     two shapes are one, the tensor is read as this layout; rows and scales 16-byte aligned; ``num_tokens = 0`` gives the
-    empty output; the raw bf16 rows with no scale are taken too and quantized by the class in one launch with its
-    permutation plan;
+    empty output; the raw bf16 rows with no scale are taken too and quantized by the class, in one launch with its
+    permutation plan where the plan is the call's own and small (a pre-routed pack below the plan's multi-CTA threshold),
+    else by the standalone quantizer launch;
     ``QuantConfig(swizzled_scale_factors=True)`` is refused at construction). ``deepseek_fp8_block_size`` (128 by default,
     or 32: prims-TS's vocabulary for the re-blocked TP shards)
     selects the block of both quantizations and with it the class: ``prepare_weights(..., deepseek_fp8_block_size=32)``

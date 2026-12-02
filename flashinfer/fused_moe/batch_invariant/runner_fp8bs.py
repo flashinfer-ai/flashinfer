@@ -7,8 +7,8 @@ blocks) and ``moe.e4m3bs32.<act>`` (32-wide) on SM100 / SM103 / SM107.
 
 The surface is TRTLLM-Gen's block-fp8 one under the DeepSeek pair: e4m3 activations with their fp32 block scales
 (``hidden_states_scale [H / block, T]``, the one layout ``TrtllmFp8BlockConfig.prepare_activations`` hands them in, taken as
-given and never transposed; rows and scales 16-byte aligned) or the raw bf16 rows with no scale (the class quantizes them in
-one launch with its permutation plan), the weights prepared from the experts per block (or FlashInfer's DeepSeek weight
+given and never transposed; rows and scales 16-byte aligned) or the raw bf16 rows with no scale (the class quantizes them: in
+one launch with its permutation plan for a small pre-routed pack, else by the standalone quantizer launch), the weights prepared from the experts per block (or FlashInfer's DeepSeek weight
 view taken as given), every routing input mode and every typed activation of the layer through the shared flow of
 :class:`.runner.BatchInvariantMoeRunnerBase` (the pack, the fused route + plan launch, the launch). The class is the prepared
 weights' block size, read off the view at the pack and off the packed weights at the launch (a property of the call,
@@ -133,8 +133,9 @@ class BatchInvariantDeepSeekFp8Runner(BatchInvariantFp8BlockRunner):
         ``[H / block, T]`` layout (the DeepSeek layout, taken as given: a ``[T, H / block]`` or any other shape is refused,
         never transposed; a strided tensor of the layout is copied once, a placement; the empty pack takes any empty scale
         tensor), both 16-byte aligned, and the class's shape rule on the configuration at this hidden size; or the raw bf16
-        rows with no scale (the class quantizes them in one launch with its permutation plan: the pack contract's raw-bf16
-        encoding of a DeepSeek fp8 backend that quantizes internally), packed with an empty scale."""
+        rows with no scale (the class quantizes them, with its permutation plan in one launch where the plan is the op's own
+        and small: the pack contract's raw-bf16 encoding of a DeepSeek fp8 backend that quantizes internally), packed with
+        an empty scale."""
         from .api_fp8bs import check_aligned, check_shape_fp8bs, scale_mn_view
 
         x = act.hidden_states_q
