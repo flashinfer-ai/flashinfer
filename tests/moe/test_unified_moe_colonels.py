@@ -75,6 +75,7 @@ def _case(
     activation=None,
     *,
     m=9,
+    h=1024,
     local=5,
     offset=0,
     shared=0,
@@ -84,7 +85,7 @@ def _case(
     _arch()
     activation = SwiGLU() if activation is None else activation
     torch.manual_seed(731)
-    h, k = 1024, 2
+    k = 2
     global_e = local + offset + (3 if offset else 0)
     x = torch.randn(m, h, device="cuda", dtype=torch.bfloat16) * 0.08
     w1 = (
@@ -203,6 +204,19 @@ def test_bf16_families(variant, activation):
     actual = layer(act, pack)
     torch.testing.assert_close(actual, reference, rtol=0.05, atol=0.002)
     actual.fill_(float("nan"))
+    torch.testing.assert_close(layer(act, pack), reference, rtol=0.05, atol=0.002)
+
+
+@pytest.mark.parametrize("activation", [ReLU2(), SwiGLU()])
+def test_sm103_default_hidden_tail(activation):
+    if _arch() != 103:
+        pytest.skip("SM103 required")
+    layer, act, pack, reference, _ = _case(ColonelsTactic(), activation, h=384)
+    layer = MoELayer(
+        replace(
+            layer.config, backend=BackendOptions(candidates=(ColonelsBf16Config(),))
+        )
+    )
     torch.testing.assert_close(layer(act, pack), reference, rtol=0.05, atol=0.002)
 
 

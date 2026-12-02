@@ -147,7 +147,8 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1000
   const int N2 = K;
   const int n_stages_up = K / C::BK;
-  const int n_stages_down = N2 / C::BN2;
+  // TMA zero-fills the missing DOWN weights when only 128 columns remain.
+  const int n_stages_down = (N2 - 1) / C::BN2 + 1;
   const int32_t warpM = blockIdx.y;
   if (warpM * C::BM >= num_tokens_post_padded[0]) return;
   const int exp_idx = expert_ids[warpM];
@@ -493,7 +494,7 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
                                        output_col) = values;
           } else {
             const int store_col = compute_stage * C::BN2 + tn * 16 + (lane_id / 16) * 8;
-            if (token < M) {
+            if (token < M && (C::BN2 == 128 || store_col < N2)) {
               red_add_bf16x8(out + size_t(token) * N2 + store_col, values);
             }
           }
@@ -504,12 +505,14 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
         if constexpr (!C::RED_STORE) {
           __syncwarp();
           asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-          if (lane_id < 16 && token < M) {
+          const int store_col = compute_stage * C::BN2 + col_base;
+          // C::BN2 == 128 because for other ones the condition is always true 
+          // and the compiler can skip the check
+          if (lane_id < 16 && token < M && (C::BN2 == 128 || store_col < N2)) {
             const int output_row = (epilogue_tid / 32) * 16 + lane_id;
             asm volatile(
                 "cp.reduce.async.bulk.global.shared::cta.bulk_group."
-                "add.noftz.bf16 [%0], [%1], %2;" ::"l"(out + size_t(token) * N2 +
-                                                       compute_stage * C::BN2 + col_base),
+                "add.noftz.bf16 [%0], [%1], %2;" ::"l"(out + size_t(token) * N2 + store_col),
                 "r"(static_cast<uint32_t>(__cvta_generic_to_shared(s_d.x + C::LAST_UP_X +
                                                                    output_row * C::OUTPUT_STRIDE))),
                 "r"(uint32_t(C::OUTPUT_COLS * sizeof(bf16)))
