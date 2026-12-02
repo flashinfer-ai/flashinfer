@@ -83,8 +83,6 @@ exclude = [
 "flashinfer.data.cccl" = "3rdparty/cccl"
 
 [tool.setuptools.package-data]
-# JIT source closure for the experimental SM107 QSA token indexer.
-"flashinfer.experimental.qsa_topk_indexer" = ["csrc/**", "README.md"]
 "flashinfer.cute_dsl.attention.fmha.rubin_gqa" = ["LICENSE"]
 "flashinfer.experimental.hc_sum_sm100" = ["csrc/**", "README.md", "SOURCES.md"]
 "flashinfer.experimental.b12x.comm.roce" = ["*.c"]
@@ -157,6 +155,8 @@ exclude = [
 "flashinfer.experimental.cake_nvfp4_per_token" = ["csrc/**"]
 # CUDA sources of the experimental SM120 DSA indexer, JIT-compiled on first use.
 "flashinfer.experimental.sm120_dsa_indexer" = ["csrc/**"]
+# JIT source closure for the experimental SM107 QSA token indexer.
+"flashinfer.experimental.qsa_topk_indexer" = ["csrc/**", "README.md"]
 # Route catalog of the experimental SM120 paged MQA-logits export, read at runtime next to its module.
 "flashinfer.experimental.deepgemm_sm120_paged_mqa_logits" = ["*.json"]
 # Route catalog of the experimental SM100/SM103 dense and paged MQA-logits export, read at runtime
