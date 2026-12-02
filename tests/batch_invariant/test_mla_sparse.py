@@ -1409,34 +1409,29 @@ def test_list_validation_checks_capture_on_plan_device(
         lengths = torch.ones((1,), dtype=torch.int32, device=device)
         out = torch.empty_like(query)
         plan.run(query, kv, indices, lengths, out=out)
-        expected = out.clone()
-        out.zero_()
 
-    def fail_host_read(_):
-        raise AssertionError("validation tried to read a CUDA tensor during capture")
+    def fail_list_validation(*_):
+        raise AssertionError("list validation started during CUDA graph capture")
 
+    # Initialize the caller's CUDA context before switching to it during capture.
+    torch.cuda.synchronize(0)
     with torch.cuda.device(device if capture_plan_device else 0):
         marker = torch.zeros((), device="cuda")
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         graph = torch.cuda.CUDAGraph()
-        # Allow unrelated eager work on cuda:1 while cuda:0 is capturing.
-        with torch.cuda.graph(graph, stream=stream, capture_error_mode="relaxed"):
+        with torch.cuda.graph(graph, stream=stream):
             marker.add_(1)
-            with torch.cuda.device(0):
-                if capture_plan_device:
-                    # Report an attempted host read without invalidating the graph.
-                    with monkeypatch.context() as patch:
-                        patch.setattr(torch.Tensor, "item", fail_host_read)
-                        with pytest.raises(
-                            RuntimeError, match="list validation reads the list"
-                        ):
-                            plan.run(query, kv, indices, lengths, out=out)
-                else:
+            with torch.cuda.device(0), monkeypatch.context() as patch:
+                # Catch entry to list validation before it can issue CUDA work.
+                patch.setattr(torch.Tensor, "__lt__", fail_list_validation)
+                with pytest.raises(
+                    RuntimeError, match="list validation reads the list"
+                ):
                     plan.run(query, kv, indices, lengths, out=out)
 
-    if not capture_plan_device:
-        assert same_bits(out, expected)
+        graph.replay()
+        assert marker.item() == 1
 
 
 @needs_device
