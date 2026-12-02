@@ -11866,7 +11866,8 @@ def mm_fp4(
 
     backend: Literal["cudnn", "trtllm", "cutlass", "cute-dsl", "cutedsl_low_latency", "b12x", "cake", "auto"]
         Backend to use, defaults to ``"auto"``. On SM120, ``"auto"`` prefers
-        ``"b12x"`` (NVFP4 only), then ``"cutlass"``, then ``"cudnn"``. With
+        ``"b12x"`` (NVFP4 from CUDA 12.9, MXFP4 from CUDA 13), then
+        ``"cutlass"``, then ``"cudnn"``. With
         ``FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1`` on SM12x (SM120, SM121),
         ``"auto"`` offers only ``"cutlass"`` when CUTLASS can run the call.
         Otherwise it chooses as it does without the flag and, when another
