@@ -39,10 +39,11 @@ Served envelope (``envelope.json``): SM100 / SM103 with the CuTe DSL; top-k 8;
 ``1 / expert_parallel_max_split`` of them; hidden size 4096 to 7168 and
 intermediate size 256 to 2048, both multiples of 256; the default ``SwiGLU()``;
 BF16 output with ``do_finalize=True``; router logits only with single-group
-DeepSeek-V3 routing. Any token count: the pipelines are built for up to
-``max_tokens`` (16384) tokens per launch, and a larger call runs as
-consecutive slices of at most that many tokens on the same workspaces
-(:func:`token_slices`).
+DeepSeek-V3 routing. Every token count up to the layer's
+``tune_max_num_tokens`` (``MoELayer`` rejects a larger call): the pipelines are
+built for at most ``max_tokens`` (16384) tokens per launch, and a larger call
+(a ceiling above ``max_tokens``) runs as full ``max_tokens`` slices followed by
+the remainder, on the same workspaces (:func:`token_slices`).
 
 Every call picks one of several CuTe DSL pipelines from its token count
 (``dispatch.pipeline_for``). Every token count up to the layer's ceiling

@@ -4395,9 +4395,11 @@ class SpecializedMoEConfig:
     MXFP4 x MXFP4 (``QuantConfig(weight=MXFP4, activation=MXFP4)``) on
     SM100 / SM103, top-k 8, 128 to 384 experts (all local or an equal slice of
     at least 1/64 of them), hidden size 4096 to 7168 and intermediate size 256 to
-    2048 in multiples of 256, the default ``SwiGLU()``, BF16 output, any token
-    count (it builds up to 16384 tokens per launch and runs a larger call in
-    slices). It takes BF16 activations
+    2048 in multiples of 256, the default ``SwiGLU()``, BF16 output, every token
+    count up to ``ExecutionConfig.tune_max_num_tokens`` (``MoELayer`` rejects a
+    larger call; it builds at most 16384 tokens per launch, so with a higher
+    ceiling a larger call runs as full 16384-token slices followed by the
+    remainder). It takes BF16 activations
     (``MoEActivationPack.hidden_states_q`` ``bfloat16 [M, H]`` with
     ``hidden_states_scale=None``; it quantizes them to MXFP4 in-kernel), and
     pre-routed top-k ids with FP32 weights or, with single-group

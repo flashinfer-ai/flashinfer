@@ -272,8 +272,11 @@ this way: MXFP4 x MXFP4 on SM100 and SM103 for top-k 8, 128 to 384 experts (all
 local or an equal slice of at least 1/64 of them), hidden size 4096 to 7168 and
 intermediate size 256 to 2048 in multiples of 256, with BF16 activations
 (quantized in-kernel), pre-routed or with single-group DeepSeek-V3 routing from
-router logits, any token count (a call above 16384 tokens runs in slices of at
-most 16384 on the same workspaces). A MXFP4 x MXFP4 layer outside that envelope
+router logits, and every token count up to the layer's ``tune_max_num_tokens``
+(``MoELayer`` rejects a larger call, as for every backend). The pipelines are
+built for at most 16384 tokens per launch, so with a ceiling above that a call of
+more than 16384 tokens runs as full 16384-token slices followed by the remainder,
+on the same workspaces. A MXFP4 x MXFP4 layer outside that envelope
 (for example intermediate size 128, top-k other than 8 or grouped DeepSeek-V3
 routing) is prepared for ``BatchInvariantFp4Config`` instead, and one
 ``MoELayer`` built with

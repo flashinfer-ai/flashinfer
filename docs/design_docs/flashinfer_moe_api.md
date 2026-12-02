@@ -1109,10 +1109,13 @@ backend.
   Its envelope (`envelope.json`): top-k 8; 128 to 384 experts, all local or an
   equal slice of at least 1/64 of them; hidden size 4096 to 7168 and intermediate
   size 256 to 2048, both multiples of 256; the default `SwiGLU()`; pre-routed
-  calls, and router-logits calls with single-group DeepSeek-V3 routing; any
-  token count: the pipelines are built for up to 16384 tokens per launch
-  (`max_tokens`, or the layer's smaller `tune_max_num_tokens`), and a larger
-  call runs as consecutive row slices of near-equal size on the same
+  calls, and router-logits calls with single-group DeepSeek-V3 routing; every
+  token count up to the layer's `tune_max_num_tokens` (as for every backend,
+  `MoELayer` rejects a larger call: raise the ceiling or split the call). The
+  pipelines are built for at most 16384 tokens per launch (`max_tokens`; a
+  smaller `tune_max_num_tokens` builds only up to it), so a call above 16384
+  tokens, which a ceiling above 16384 admits, runs as full 16384-token row
+  slices followed by the remainder (16385 tokens: 16384 and 1) on the same
   workspaces (views of the call's tensors, so nothing is allocated and the
   slices record into a CUDA graph like one call). The batch-invariant backend
   is the correctness and rollback path of the layers outside the envelope
