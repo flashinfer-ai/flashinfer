@@ -23,10 +23,13 @@
 // batches). Every constant comes from the caller (the Python constants of the split rules and of
 // the chooser), so the rules keep one text.  No device code, no CUDA call: a pure host function of
 // its arguments.  ``v6_hybrid_pair`` binds the two launches of a HYBRID ROWS call into one host
-// call (the programs' own ffi entries, called in order with the call's arguments).
+// call (the programs' own ffi entries, called in order with the call's arguments), and
+// ``v6_upload`` copies an item table to the device (the one CUDA call of this file).
 
+#include <cuda_runtime.h>
 #include <tvm/ffi/container/tensor.h>
 #include <tvm/ffi/error.h>
+#include <tvm/ffi/extra/cuda/device_guard.h>
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/string.h>
 
@@ -3317,6 +3320,25 @@ tvm::ffi::Bytes V6ZxLaunch(tvm::ffi::Bytes offsets, int64_t width, int64_t num_h
   return Words(out);
 }
 
+// The upload of an item table (``_item_table`` in __init__.py): ``nbytes`` bytes of ``src`` from
+// byte ``offset`` to the device address ``dst`` of device ``device``, on the raw stream ``stream``
+// (the table cache's copy stream), complete when this returns (the stream is synchronized: any
+// stream may read the table). One host call for the copy of pageable memory and its wait.
+void V6Upload(int64_t dst, tvm::ffi::Bytes src, int64_t offset, int64_t nbytes, int64_t device,
+              int64_t stream) {
+  TVM_FFI_ICHECK(dst != 0 && offset >= 0 && nbytes >= 0 &&
+                 static_cast<uint64_t>(offset + nbytes) <= src.size())
+      << "cake_gdp_v6_plan: an upload of " << nbytes << " bytes from byte " << offset << " of "
+      << src.size();
+  tvm::ffi::CUDADeviceGuard guard(static_cast<int>(device));
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  cudaError_t status = cudaMemcpyAsync(reinterpret_cast<void*>(dst), src.data() + offset,
+                                       static_cast<size_t>(nbytes), cudaMemcpyHostToDevice, s);
+  if (status == cudaSuccess) status = cudaStreamSynchronize(s);
+  TVM_FFI_ICHECK(status == cudaSuccess)
+      << "cake_gdp_v6_plan: item table upload failed: " << cudaGetErrorString(status);
+}
+
 // The address of ``ReleaseWord`` (a ``cudaHostFn_t``).
 int64_t V6ReleaseHook() { return static_cast<int64_t>(reinterpret_cast<intptr_t>(&ReleaseWord)); }
 
@@ -3330,3 +3352,4 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_release_hook, V6ReleaseHook);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(zx_table, ZxTable);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(zx_route, ZxRoute);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_zx_launch, V6ZxLaunch);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_upload, V6Upload);
