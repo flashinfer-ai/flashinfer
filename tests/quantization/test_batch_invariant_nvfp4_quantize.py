@@ -485,8 +485,9 @@ def test_float_scale_cache_keys_and_bound():
     """The cached float scale is keyed by the value's bits: ``+0.0`` and ``-0.0`` are different tensors (each the bits of
     the tensor-scale path with the same signed zero; ``0.0 == -0.0`` as a dict key would make the result depend on which
     was filled first), a NaN is one entry (a NaN never equals itself as a key), and the bound is per user of the cache:
-    exhausting the quantizer's own bound leaves another user's entries cacheable. A 2-D buffer of another width (the same
-    element count) is viewed to the kernel's rows, not passed through."""
+    exhausting the quantizer's own bound leaves another user's entries cacheable. Every other value is its own key and
+    the forms of a device name one entry. A 2-D buffer of another width (the same element count) is viewed to the
+    kernel's rows, not passed through."""
     from flashinfer.batch_invariant import const_tensor as CT
     from flashinfer.batch_invariant.quantization.mx_api import _rows
 
@@ -501,6 +502,21 @@ def test_float_scale_cache_keys_and_bound():
     nan1 = CT.const_fill((1,), float("nan"), torch.float32, "cuda", kind="test_keys")
     nan2 = CT.const_fill((1,), float("nan"), torch.float32, "cuda", kind="test_keys")
     assert nan1 is nan2 and torch.isnan(nan1).item()
+    # the hit path uses an indexed device and a nonzero number as they stand: the device forms are one entry, equal
+    # values one tensor, and a zero of another type never answers for a signed float zero
+    dev = p.device
+    f32, i32 = torch.float32, torch.int32
+    for value, dtype in ((0.9, f32), (float("inf"), f32), (40, i32), (-3, i32)):
+        first = CT.const_fill((2,), value, dtype, "cuda", kind="test_keys")
+        for device in (dev, torch.device("cuda"), f"cuda:{dev.index}"):
+            assert CT.const_fill((2,), value, dtype, device, kind="test_keys") is first
+        assert first.dtype == dtype and bool((first == value).all())
+    zero_i = CT.const_fill((1,), 0, f32, dev, kind="test_keys")
+    assert not torch.signbit(zero_i).item()
+    assert CT.const_fill((1,), -0.0, f32, dev, kind="test_keys") is n
+    assert CT.const_fill((1,), 0.0, f32, dev, kind="test_keys") is p
+    assert CT.const_fill((1,), True, i32, dev, kind="test_keys").item() == 1
+    assert CT.const_fill((1,), False, i32, dev, kind="test_keys").item() == 0
     for i in range(CT._CACHE_MAX + 8):
         CT.const_fill(
             (1,), 1.0 + i * 2.0**-20, torch.float32, "cuda", kind="test_bound"

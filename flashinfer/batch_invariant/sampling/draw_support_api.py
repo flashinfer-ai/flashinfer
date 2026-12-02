@@ -30,8 +30,6 @@ import functools
 
 import torch
 
-from ..const_tensor import _CACHE as _CONST_CACHE
-from ..const_tensor import _CACHE_MAX as _CONST_CACHE_MAX
 from ..const_tensor import const_fill
 from ..support import check_no_overlap, out_buffer, scratch, unsupported
 from .api import (
@@ -59,18 +57,6 @@ SUPPORT_ARCHS = ((10, 0), (10, 3), (10, 7))
 
 def _check_input(x: torch.Tensor, name: str) -> int:
     return check_input(x, name, CLASS, SUPPORT_ARCHS)
-
-
-#: (device, dtype, value, rows) -> [the tensor, the event of its fill (None once that fill is known complete)]
-_CONST_ROWS = _CONST_CACHE  # the shared cache (const_tensor): kept under the names the first version used
-_CONST_ROWS_MAX = _CONST_CACHE_MAX
-
-
-def _const_rows(device, dtype: torch.dtype, v, M: int) -> torch.Tensor:
-    """The per-row tensor of a Python-scalar filter value, cached per (device, dtype, value, rows): the kernel only reads
-    it, so one fill serves every call with that scalar (:mod:`flashinfer.batch_invariant.const_tensor`: the fill's event
-    orders a reader on another stream, a CUDA-graph capture bypasses the cache, the cache is bounded)."""
-    return const_fill((M,), v, dtype, device, kind="sampler_rows")
 
 
 @functools.lru_cache(maxsize=None)
@@ -137,7 +123,10 @@ def _row_param(
         v = float(value)
         if not (v >= lo) or v != v or v == float("inf"):
             raise ValueError(f"{name}={value!r} must be a finite number >= {lo}")
-    return _const_rows(device, dtype, v, M), True
+    # The per-row tensor of a Python-scalar filter value is a cached device constant (``const_tensor.const_fill``: one
+    # fill per (device, dtype, value, rows) serves every call with that scalar -- the kernel only reads it; the fill's
+    # event orders a reader on another stream, a CUDA-graph capture bypasses the cache, the cache is bounded).
+    return const_fill((M,), v, dtype, device, "sampler_rows"), True
 
 
 def _source_row_param(value, indices, idx, Msrc: int, name: str):

@@ -51,7 +51,7 @@ _SHUFFLE_ROWS = 32  # the row blocks FlashInfer's shuffle permutes for that tile
 _get_compiled_kernel: Optional[Callable[..., Any]] = None
 
 
-def _compiled_kernel(*key):
+def _compiled_kernel(*key, **kwargs):
     """``nvfp4_kernel.get_compiled_kernel`` imported on first use (the kernel module pulls in the CuTe DSL) and kept: an
     import statement inside a function costs about half a microsecond per call."""
     global _get_compiled_kernel
@@ -59,7 +59,7 @@ def _compiled_kernel(*key):
         from .nvfp4_kernel import get_compiled_kernel
 
         _get_compiled_kernel = get_compiled_kernel
-    return _get_compiled_kernel(*key)
+    return _get_compiled_kernel(*key, **kwargs)
 
 
 def _scale_tensor(scale, ref: torch.Tensor) -> torch.Tensor:

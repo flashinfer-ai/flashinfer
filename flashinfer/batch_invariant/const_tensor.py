@@ -30,21 +30,15 @@ _COUNTS: Dict[str, int] = {}
 
 
 def _value_key(value):
-    """A Python float by its IEEE-754 bits -- ``+0.0`` and ``-0.0`` are different tensors (``0.0 == -0.0`` would share a
-    dict key and the result would depend on which was filled first), and a NaN is one entry instead of a new one per call
-    (``nan != nan`` never finds its own key); an int (or bool) by its value."""
+    """The key of a value that is not its own key (:func:`const_fill` uses a plain int and a nonzero, non-NaN float as
+    they stand). A Python float by its IEEE-754 bits -- ``+0.0`` and ``-0.0`` are different tensors (``0.0 == -0.0`` would
+    share a dict key and the result would depend on which was filled first), and a NaN is one entry instead of a new one
+    per call (``nan != nan`` never finds its own key); an int (or bool) by its value."""
     if isinstance(value, float):
         return ("f", struct.pack("<d", value))
     if isinstance(value, (bool, int)):
         return ("i", int(value))
     return ("o", value)
-
-
-def _capturing(dev: torch.device) -> bool:
-    if dev.index != torch.cuda.current_device():
-        with torch.cuda.device(dev):
-            return torch.cuda.is_current_stream_capturing()
-    return torch.cuda.is_current_stream_capturing()
 
 
 def const_fill(
@@ -54,12 +48,31 @@ def const_fill(
     and ordered across streams (module docstring); ``kind`` names the user, each with its own bound. The caller must only
     read it. Entries are never evicted: a tensor handed out may still be read by a kernel in flight on another stream,
     and the bound-and-fallback keeps every such tensor alive."""
-    dev = torch.device(device)
-    if dev.index is None:
-        dev = torch.device(dev.type, torch.cuda.current_device())
-    if _capturing(dev):
+    # The hit path is a few attribute reads, the capture check and one dict lookup (the samplers call it once per scalar
+    # filter per call): an indexed ``torch.device`` -- a tensor's ``.device`` -- is used as it stands, and a value is
+    # packed to its bits only where it is not a sound key itself.
+    dev = device
+    if type(dev) is not torch.device:
+        dev = torch.device(device)
+    index = dev.index
+    current = torch.cuda.current_device()
+    if index is None:
+        index = current
+        dev = torch.device(dev.type, index)
+    if index != current:
+        with torch.cuda.device(dev):
+            capturing = torch.cuda.is_current_stream_capturing()
+    else:
+        capturing = torch.cuda.is_current_stream_capturing()
+    if capturing:
         return torch.full(shape, value, dtype=dtype, device=dev)
-    key = (kind, dev, dtype, _value_key(value), shape)
+    tv = type(value)
+    if (tv is float and value and value == value) or tv is int:
+        # equal floats have equal bits except the two zeros, a NaN equals nothing, and equal ints are one value
+        vkey = value
+    else:
+        vkey = _value_key(value)
+    key = (kind, dev, dtype, vkey, shape)
     entry = _CACHE.get(key)
     if entry is None:
         t = torch.full(shape, value, dtype=dtype, device=dev)
