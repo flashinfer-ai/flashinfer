@@ -3,6 +3,7 @@ import math
 import pytest
 import torch
 
+from flashinfer.quantization import fp4_quantization as fp4_mod
 from flashinfer.quantization.fp4_quantization import (
     _e2m1_and_ufp8sf_scale_to_float_cpu,
     e2m1_and_ufp8sf_scale_to_float,
@@ -59,6 +60,42 @@ def test_nvfp4_dequantize_fallback_finite_pairs(global_scale):
         is_sf_swizzled_layout=False,
     )
     # Integer views distinguish +0 from -0; all finite products here are exact.
+    torch.testing.assert_close(
+        actual.view(torch.int32), expected.view(torch.int32), rtol=0, atol=0
+    )
+
+
+@pytest.mark.parametrize("ufp8_type,sf_vec_size", [(0, 32), (1, 16)])
+def test_fp4_dequantize_cpu_flattened_scales(ufp8_type, sf_vec_size):
+    m, k = 4, 64
+    packed = torch.arange(m * k // 2, dtype=torch.uint8).reshape(m, k // 2)
+    scales = torch.arange(104, 104 + m * (k // sf_vec_size), dtype=torch.uint8).reshape(
+        m, k // sf_vec_size
+    )
+
+    expected = _e2m1_and_ufp8sf_scale_to_float_cpu(
+        packed, scales, None, sf_vec_size, ufp8_type, False
+    )
+    actual = _e2m1_and_ufp8sf_scale_to_float_cpu(
+        packed, scales.flatten(), None, sf_vec_size, ufp8_type, False
+    )
+    torch.testing.assert_close(
+        actual.view(torch.int32), expected.view(torch.int32), rtol=0, atol=0
+    )
+
+
+def test_mxfp4_dequantize_pre_sm90_linear_scales(monkeypatch):
+    monkeypatch.setattr(fp4_mod, "get_compute_capability", lambda *_: (8, 9))
+    packed = torch.arange(128, dtype=torch.uint8).reshape(4, 32)
+    scales = torch.arange(124, 132, dtype=torch.uint8).reshape(4, 2)
+
+    expected = _e2m1_and_ufp8sf_scale_to_float_cpu(packed, scales, None, 32, 0, False)
+    actual = fp4_mod.mxfp4_dequantize(
+        packed, scales, sfLayout=fp4_mod.SfLayout.layout_linear
+    )
+
+    assert actual.shape == (4, 64)
+    assert actual.dtype == torch.float32
     torch.testing.assert_close(
         actual.view(torch.int32), expected.view(torch.int32), rtol=0, atol=0
     )
