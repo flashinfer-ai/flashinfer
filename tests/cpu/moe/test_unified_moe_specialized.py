@@ -1448,8 +1448,8 @@ def test_mxfp4_w4a4_concurrent_builds_keep_their_quantise_switch(monkeypatch):
 
 
 def _launch_pdl_flags(source: str):
-    """The ``use_pdl`` value of every ``.launch(...)`` call in a pipeline module,
-    with a module-level boolean constant resolved."""
+    """``{class name: use_pdl}`` of every ``.launch(...)`` call in a pipeline
+    module's classes, with a module-level boolean constant resolved."""
     import ast
 
     tree = ast.parse(source)
@@ -1460,28 +1460,36 @@ def _launch_pdl_flags(source: str):
         for t in node.targets
         if isinstance(t, ast.Name)
     }
-    flags = []
-    for call in ast.walk(tree):
-        if not (
-            isinstance(call, ast.Call) and getattr(call.func, "attr", None) == "launch"
-        ):
+    flags = {}
+    for cls in tree.body:
+        if not isinstance(cls, ast.ClassDef):
             continue
-        for kw in call.keywords:
-            if kw.arg == "use_pdl":
-                v = kw.value
-                flags.append(
-                    v.value if isinstance(v, ast.Constant) else consts.get(v.id, v.id)
-                )
+        for call in ast.walk(cls):
+            if not (
+                isinstance(call, ast.Call)
+                and getattr(call.func, "attr", None) == "launch"
+            ):
+                continue
+            for kw in call.keywords:
+                if kw.arg == "use_pdl":
+                    v = kw.value
+                    flags[cls.name] = (
+                        v.value
+                        if isinstance(v, ast.Constant)
+                        else consts.get(getattr(v, "id", None), ast.unparse(v))
+                    )
     return flags
 
 
 @pytest.mark.cpu_only
-def test_mxfp4_w4a4_decode_multibox_launches_without_programmatic_dependent_launch():
-    """decode_multibox (the full-local pipeline of 17 to 48 tokens at TP4) is
-    launched without programmatic dependent launch: with it, MTP speculative
-    decoding under vLLM (GLM-5.3-MXFP4, GB300, TP4) intermittently got corrupted
-    MoE rows; with only this pipeline's launches made without it, every run was
-    clean. Each of its four kernels is checked."""
+def test_mxfp4_w4a4_decode_multibox_finalize_launches_without_programmatic_dependent_launch():
+    """decode_multibox (the full-local pipeline of 17 to 48 tokens at TP4)
+    launches its Finalize without programmatic dependent launch, and its routing,
+    scatter and two grouped GEMMs with it: with every launch using it, MTP
+    speculative decoding under vLLM (GLM-5.3-MXFP4, GB300, TP4) intermittently got
+    corrupted MoE rows; with only Finalize launched without it, every run was
+    clean, at the speed of the all-PDL pipeline. Each of its four launches is
+    checked."""
     import os
 
     _, dispatch = _mxfp4_kernel_modules()
@@ -1490,4 +1498,9 @@ def test_mxfp4_w4a4_decode_multibox_launches_without_programmatic_dependent_laun
     )
     with open(path) as f:
         flags = _launch_pdl_flags(f.read())
-    assert len(flags) == 4 and flags == [False] * 4, flags
+    assert flags == {
+        "RouteQuant": True,
+        "Scatter": True,
+        "Finalize": False,
+        "MoEGemm": True,
+    }, flags

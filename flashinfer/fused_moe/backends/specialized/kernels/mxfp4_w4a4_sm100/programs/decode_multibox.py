@@ -209,12 +209,14 @@ def fkey(f):
 
 KEY_MIN = -2147483647
 
-# The kernels of this pipeline are launched without programmatic dependent launch: with it, a
-# serving engine running MTP speculative decoding (verify / draft batches of 17 to 48 tokens on
-# this pipeline) intermittently got corrupted output rows from it, which no isolated test
-# reproduced; without it, every such run was clean. The griddepcontrol instructions stay (a wait
-# without a launch dependency returns at once).
-USE_PDL = False
+# Programmatic dependent launch (PDL): every kernel of this pipeline is launched with it except
+# Finalize, which then starts only once GEMM2 has completed. With Finalize launched with it too, a
+# serving engine running MTP speculative decoding (GLM-5.3 at TP4: draft and verify batches of 17
+# to 48 tokens on this pipeline) intermittently got corrupted output rows, which no isolated test
+# reproduced; with only Finalize launched without it, every such run was clean, at the speed of
+# the all-PDL pipeline. Finalize keeps its griddepcontrol instructions (a wait without a launch
+# dependency returns at once).
+FINALIZE_PDL = False
 
 G2_EARLY_B = (
     True  # GEMM2: first tile's W2/SFB TMA loads issued before the dependency wait
@@ -316,7 +318,7 @@ class RouteQuant:
             grid=[(T + self.tpb - 1) // self.tpb, 1, 1],
             block=[self.threads, 1, 1],
             stream=stream,
-            use_pdl=USE_PDL,
+            use_pdl=True,
         )
 
     @cute.jit
@@ -645,7 +647,7 @@ class Scatter:
             grid=[(n + wpb - 1) // wpb, 1, 1],
             block=[self.threads, 1, 1],
             stream=stream,
-            use_pdl=USE_PDL,
+            use_pdl=True,
         )
 
     @cute.kernel
@@ -831,7 +833,7 @@ class Finalize:
             grid=[(n8 + self.threads - 1) // self.threads, 1, 1],
             block=[self.threads, 1, 1],
             stream=stream,
-            use_pdl=USE_PDL,
+            use_pdl=FINALIZE_PDL,
         )
 
     @cute.kernel
@@ -1243,7 +1245,7 @@ class MoEGemm:
             cluster=(1, 1, 1),
             stream=stream,
             min_blocks_per_mp=1,
-            use_pdl=USE_PDL,
+            use_pdl=True,
         )
 
     @cute.kernel
