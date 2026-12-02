@@ -11888,7 +11888,7 @@ def mm_fp4(
     # per-row epilogue would silently apply alpha[0] to every row, so keep a
     # backstop for skip_check=True rather than trust the list.
     per_token_alpha = _is_per_token_alpha(alpha)
-    if per_token_alpha and list(backends) not in (
+    if per_token_alpha and backends not in (
         ["cute-dsl"],
         ["cake"],
         ["cute-dsl", "cake"],
@@ -11897,7 +11897,7 @@ def mm_fp4(
             "per-token alpha is only implemented by the 'cute-dsl' and 'cake' "
             f"backends (SM100/SM103), got backends {list(backends)}."
         )
-    if list(backends) == ["cake"]:
+    if backends == ["cake"]:
         # Experimental generated-program backend: its own host dispatch, no
         # autotuner. Explicit backend="cake" only: "auto" lists cake after
         # cute-dsl, never alone, and tunes it through cake_gemm_fp4_runner.
@@ -11927,7 +11927,7 @@ def mm_fp4(
         runners = [
             _sm8x_mm_fp4_runner(
                 a, b, a_descale, b_descale, alpha, out_dtype, out, use_8x4_sf_layout,
-                list(backends) == ["trtllm"],
+                backends == ["trtllm"],
             )
         ]  # fmt: skip
     else:
