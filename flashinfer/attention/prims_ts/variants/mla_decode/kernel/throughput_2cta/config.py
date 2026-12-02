@@ -96,6 +96,8 @@ class MlaDecodeConfig(Nvfp4KVConfig):
 
     # Final quantized output can use a staged TMA store on padding warp 10.
     use_tma_output: bool = False
+    # Fused quantized output: fold the row normalization into the quantizer.
+    fold_output_norm: bool = False
     # Final BF16 sparse output: each correction warp stages its 32-row boxes
     # in swizzled SMEM and issues its own TMA stores.
     stage_bf16_output: bool = False

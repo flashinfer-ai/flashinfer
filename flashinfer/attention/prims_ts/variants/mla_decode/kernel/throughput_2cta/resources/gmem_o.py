@@ -505,13 +505,14 @@ class GmemOResource(HighThroughputMlaResource):
                     t2r_shape, tmem_ptr, num=TCGEN05_32B_REGS_PER_LOAD
                 )
                 qk_acc_regs.store(loaded, load_idx * TCGEN05_32B_REGS_PER_LOAD)
-            for i in cutlass.range_constexpr(0, 128, 2):
-                scaled = mul_packed_f32x2(
-                    (qk_acc_regs[i], qk_acc_regs[i + 1]),
-                    (norm_scale, norm_scale),
-                )
-                qk_acc_regs[i] = scaled[0]
-                qk_acc_regs[i + 1] = scaled[1]
+            if cutlass.const_expr(not self.folds_output_norm()):
+                for i in cutlass.range_constexpr(0, 128, 2):
+                    scaled = mul_packed_f32x2(
+                        (qk_acc_regs[i], qk_acc_regs[i + 1]),
+                        (norm_scale, norm_scale),
+                    )
+                    qk_acc_regs[i] = scaled[0]
+                    qk_acc_regs[i + 1] = scaled[1]
 
         if cutlass.const_expr(cfg.stage_bf16_output):
             if cutlass.const_expr(self.cu_seqlens_q is not None):
@@ -577,6 +578,9 @@ class GmemOResource(HighThroughputMlaResource):
                     stage_idx=stage_info.stage_idx
                     if cutlass.const_expr(cfg.use_tma_output)
                     else 0,
+                    fold_scales=self.output_fold_scales(
+                        norm_scale, iter_n + 1 == cfg.iterations_pv_n
+                    ),
                 )
             else:
                 if cutlass.const_expr(self.cu_seqlens_q is not None):
@@ -716,7 +720,12 @@ class GmemOResource(HighThroughputMlaResource):
     def load_rotary_slice(
         self, tmem_addr, norm_scale, flat_row, batch_idx, column, valid
     ):
-        """Rotate the upper half before the other 64 accumulators become live."""
+        """Rotate the upper half before the other 64 accumulators become live.
+
+        With a folded quantizer the lower half stays unnormalized (see
+        ``output_fold_scales``); the upper half is normalized before rotation,
+        so rotated values and every block scale match the unfolded epilogue.
+        """
         row = Int64(flat_row)
         if cutlass.const_expr(self.cu_seqlens_q is None):
             row += Int64(batch_idx) * self.logical_num_heads_q * self.logical_seq_len_q
@@ -731,11 +740,12 @@ class GmemOResource(HighThroughputMlaResource):
                 values.store(
                     prims.tcgen05_ld(TCGEN05_32B_SHAPE, ptr, num=32), chunk * 32
                 )
-            for i in cutlass.range_constexpr(0, 64, 2):
-                scaled = mul_packed_f32x2(
-                    (values[i], values[i + 1]), (norm_scale, norm_scale)
-                )
-                values[i], values[i + 1] = scaled[0], scaled[1]
+            if cutlass.const_expr(half == 0 or not self.folds_output_norm()):
+                for i in cutlass.range_constexpr(0, 64, 2):
+                    scaled = mul_packed_f32x2(
+                        (values[i], values[i + 1]), (norm_scale, norm_scale)
+                    )
+                    values[i], values[i + 1] = scaled[0], scaled[1]
             if cutlass.const_expr(half == 0):
                 if valid:
                     self.output_quant.rotate(
@@ -834,6 +844,31 @@ class GmemOResource(HighThroughputMlaResource):
             batch_idx,
         )
 
+    def folds_output_norm(self) -> bool:
+        """Whether the fused-output quantizer applies the row normalization.
+
+        The quantizer is then the only consumer of the slice registers, so it
+        takes raw TMEM values and folds the normalization into its multiplier.
+        The planner enables it (``fold_output_norm``, FP8 split schedule only)
+        where the epilogue is issue bound: register stores on SM107 with 128
+        heads. Staged-tile plans keep the separate normalization.
+        """
+        return (
+            self.output_quant is not None
+            and self.partial_output is None
+            and not self.cfg.stage_bf16_output
+            and self.cfg.fold_output_norm
+        )
+
+    def output_fold_scales(self, norm_scale, rotary_slice: bool):
+        """Per-half row scales left to the quantizer (None: already applied).
+
+        ``load_rotary_slice`` normalizes only the upper, rotated half.
+        """
+        if not self.folds_output_norm():
+            return None
+        return (norm_scale, None) if rotary_slice else (norm_scale,)
+
     @cute.jit
     def store_quantized_slice(
         self,
@@ -842,6 +877,7 @@ class GmemOResource(HighThroughputMlaResource):
         batch_idx,
         column,
         stage_idx=0,
+        fold_scales=None,
     ):
         row = Int64(flat_row)
         if cutlass.const_expr(self.cu_seqlens_q is None):
@@ -858,6 +894,7 @@ class GmemOResource(HighThroughputMlaResource):
             column,
             rotary=False,
             shared_output=shared_output,
+            fold_scales=fold_scales,
         )
         if cutlass.const_expr(self.cfg.use_tma_output):
             cute.arch.fence_view_async_shared()

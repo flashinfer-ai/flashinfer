@@ -55,6 +55,9 @@ class SparseMlaProfile:
     # Native FP8 2CTA fused quantized output: store rows from registers
     # instead of the staged output tile, whose SMEM then holds a V stage.
     quantized_output_from_registers: bool = False
+    # Native FP8 2CTA fused quantized output: fold the row normalization into
+    # the quantization multiplier (one multiply per value instead of two).
+    fold_output_norm: bool = False
     kv_tile_size: int = 128
     page_pipeline_stages: int = 0
     whole_kv_tile: bool = False
@@ -547,8 +550,9 @@ def tune_dsv4_pro_2cta_schedule(
     max_q_len: int,
     capacity: int,
     packed_query: bool,
+    output_block_size: int,
 ) -> SparseMlaProfile:
-    """SM103/SM107 stage and output-store choices for native FP8 D512 2CTA sparse MLA.
+    """SM103/SM107 stage, output-store and quantizer choices for native FP8 D512 2CTA sparse MLA.
 
     Measured with DSv4 Pro shapes (H128, D512, native FP8 Q/KV, skip-correction
     threshold 8) on GB300 (SM103) and VR200 (SM107); other devices keep
@@ -578,8 +582,22 @@ def tune_dsv4_pro_2cta_schedule(
         # bounds their longest request, so a packed batch of short requests
         # (e.g. speculative decode) is decode-like and was not measured.
         if max_q_len > 8 and not packed_query and capacity <= 256:
+            # The register-store epilogue is issue bound on VR200: folding the
+            # row normalization into the quantizer multiplier saves 2 of 8
+            # instructions per 4 values (VR200 H128 HCA prefill B4 / B16: 1462
+            # -> 1393, 5822 -> 5530 us). Measured with 128-value quantization
+            # blocks only (smaller blocks run the overflow guard per block);
+            # not measured on GB300.
+            # The staged tile keeps the separate normalization: there the
+            # finite-multiplier guard costs more than the fold saves (VR200 HCA
+            # decode B64 x Sq6 8K: 3% slower), and prefill rows gain nothing
+            # (CSA prefill B1/B4 2.1% / 1.3% slower).
             return replace(
-                profile, kv_pipeline_stages=5, quantized_output_from_registers=True
+                profile,
+                kv_pipeline_stages=5,
+                quantized_output_from_registers=True,
+                fold_output_norm=compute_capability == (10, 7)
+                and output_block_size == 128,
             )
         return profile
     if (
