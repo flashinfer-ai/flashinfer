@@ -255,7 +255,7 @@ DEVFN void mbar_wait(uint64_t* b, int phase) {
 // tcgen05.fence::after_thread_sync only orders the asynchronous MMA after
 // THIS thread's synchronization -- it supplies no visibility of its own, so
 // a relaxed wait would let the MMA read the peer's previous-iteration
-// bytes.  Paired with the release arrive in mbar_arrive_rank0 (and the
+// bytes.  Paired with the release pattern in mbar_arrive_rank0 (and the
 // producer-side release fences on the generic-proxy P stores).
 DEVFN void mbar_wait_cluster(uint64_t* b, int phase) {
   uint32_t a = smaddr(b);
@@ -374,17 +374,23 @@ DEVFN void umma2_ts(uint32_t td, uint32_t ta, uint64_t db, uint32_t idesc, uint3
       "r"(ta), "l"(db), "r"(idesc), "r"(scaleD), "r"(z0), "r"(z1), "r"(z2), "r"(z3), "r"(z4),
       "r"(z5), "r"(z6), "r"(z7));
 }
-// Cluster-scope producer arrive on rank 0's barrier.  RELEASE so the
-// visibility this thread holds (its own generic P stores, or the TMA data
-// it just observed through its CTA-local tbar wait) transfers to the rank-0
-// consumer's acquire wait above.
+// Cluster-scope producer arrive on rank 0's barrier, as a release pattern:
+// a release fence followed by a strong (relaxed) write to the barrier.  The
+// fence releases at cluster scope what this thread wrote or observed in its
+// own CTA's shared memory (its generic P stores, or the TMA-filled K/V stage
+// it observed through its CTA-local acquire wait), and the rank-0 consumer's
+// acquire wait above synchronizes with it.  The fence is restricted to this
+// CTA's shared memory, the only memory handed to the peer here.
+// mbarrier.arrive.release.cluster orders the same handoff through an
+// unrestricted release and measured about 60% slower on every two-CTA route.
 DEVFN void mbar_arrive_rank0(uint64_t* b) {
   uint32_t a = smaddr(b);
   asm volatile(
       "{\n"
       ".reg .b32 ra;\n"
       "mapa.shared::cluster.u32 ra, %0, 0;\n"
-      "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [ra];\n"
+      "fence.release.sync_restrict::shared::cta.cluster;\n"
+      "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [ra];\n"
       "}\n" ::"r"(a)
       : "memory");
 }
