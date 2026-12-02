@@ -7625,66 +7625,37 @@ def _cake_rubin_mla_fp8_decode(
     """``backend="cake"`` on SM107: the experimental Cake FP8 MLA paged decode
     (``flashinfer.experimental.cake_rubin_mla_fp8_decode``) over an E4M3 query
     and cache, FP16 softmax, BF16 or E4M3 ``out``; base-2 LSE unless
-    ``return_lse_base="basee"``."""
-    unsupported = []
-    if sparse_mla_top_k > 0 or sparse_mla_top_k_lens is not None:
-        unsupported.append("sparse_mla_top_k")
-    if sinks is not None:
-        unsupported.append("sinks")
-    if skip_softmax_threshold_scale_factor is not None:
-        unsupported.append("skip_softmax_threshold_scale_factor")
-    if enable_pdl:
-        unsupported.append("enable_pdl")
-    if cum_seq_lens_q is not None or max_q_len is not None:
-        unsupported.append("cum_seq_lens_q (packed variable-length queries)")
-    if multi_ctas_kv_counter_buffer is not None:
-        unsupported.append("multi_ctas_kv_counter_buffer")
-    if enable_dcp:
-        unsupported.append("enable_dcp")
-    if not uses_shared_paged_kv_idx:
-        unsupported.append("uses_shared_paged_kv_idx=False")
-    if unsupported:
-        raise ValueError(
-            "backend='cake' on SM107 does not support " + ", ".join(unsupported)
-        )
-    if kv_cache.dtype == torch.uint8:
-        raise ValueError(
-            "backend='cake' on SM107 takes an E4M3 cache here; the NVFP4 cache "
-            "takes flashinfer.mla.cake_mla_nvfp4_paged_decode"
-        )
-    if query.dtype != torch.float8_e4m3fn or kv_cache.dtype != torch.float8_e4m3fn:
-        raise ValueError(
-            "backend='cake' on SM107 requires float8_e4m3fn query and kv_cache, got "
-            f"{query.dtype} and {kv_cache.dtype}"
-        )
-    if use_fp16_softmax is not True:
-        raise ValueError(
-            "backend='cake' on SM107 computes the softmax in FP16: pass "
-            "use_fp16_softmax=True"
-        )
-    if seq_lens is None:
-        raise ValueError("backend='cake' requires seq_lens")
-    if qk_rope_head_dim != 64 or kv_lora_rank + qk_rope_head_dim != query.shape[-1]:
-        raise ValueError(
-            "backend='cake' on SM107 takes qk_rope_head_dim=64 and query rows of "
-            f"kv_lora_rank + 64, got {qk_rope_head_dim}, {kv_lora_rank} and "
-            f"{query.shape[-1]}"
-        )
-    if isinstance(bmm1_scale, torch.Tensor) or isinstance(bmm2_scale, torch.Tensor):
-        raise ValueError("backend='cake' takes host float bmm1_scale / bmm2_scale")
-    if out is None:
-        out = torch.empty(
-            (*query.shape[:-1], kv_lora_rank),
-            dtype=torch.bfloat16,
-            device=query.device,
-        )
-    if return_lse and lse is None:
-        lse = torch.empty(query.shape[:-1], dtype=torch.float32, device=query.device)
-    warn_experimental_backend_once("trtllm_batch_decode_with_kv_cache_mla", "cake")
+    ``return_lse_base="basee"``.  The package checks the arguments and makes
+    the default ``out`` and ``lse`` (``cake_backend.route_buffers``)."""
     from ..experimental.cake_rubin_mla_fp8_decode.cake_backend import (
+        route_buffers,
         rubin_mla_fp8_paged_decode,
     )
 
+    out, lse = route_buffers(
+        query=query,
+        kv_cache=kv_cache,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        seq_lens=seq_lens,
+        sparse_mla_top_k=sparse_mla_top_k,
+        out=out,
+        bmm1_scale=bmm1_scale,
+        bmm2_scale=bmm2_scale,
+        sinks=sinks,
+        skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor,
+        enable_pdl=enable_pdl,
+        uses_shared_paged_kv_idx=uses_shared_paged_kv_idx,
+        lse=lse,
+        return_lse=return_lse,
+        cum_seq_lens_q=cum_seq_lens_q,
+        max_q_len=max_q_len,
+        multi_ctas_kv_counter_buffer=multi_ctas_kv_counter_buffer,
+        sparse_mla_top_k_lens=sparse_mla_top_k_lens,
+        enable_dcp=enable_dcp,
+        use_fp16_softmax=use_fp16_softmax,
+    )
+    warn_experimental_backend_once("trtllm_batch_decode_with_kv_cache_mla", "cake")
     rubin_mla_fp8_paged_decode(
         query,
         kv_cache,

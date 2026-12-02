@@ -48,12 +48,15 @@ Two host paths:
   plans every request at ``max_seq_len`` keys, a host-known bound, so the
   plan reads no device value.  The kernel reads each request's length from
   ``seq_lens`` and stops every part at the request's last 128-key tile: a
-  part planned past the length loads nothing and writes an empty partial.  The plan's two int32 tensors are uploaded once per bucket
-  (device, batch, q_len, heads, latent, tiles, clusters, dealt) and kept: a call of
-  a bucket already seen allocates nothing and synchronizes nothing, and a
-  CUDA graph can capture it.  The first call of a bucket must run outside
+  part planned past the length loads nothing and writes an empty partial.
+  The plan's two int32 tensors are uploaded once per bucket (device, batch,
+  q_len, heads, latent, clusters, dealt, each token group's tiles) and kept:
+  a call of a bucket already seen allocates nothing and synchronizes nothing,
+  and a CUDA graph can capture it.  The first call of a bucket must run outside
   graph capture.  It serves the ``grouped`` programs; the page-128 program
   takes no part past a request's last key, so it plans actual lengths only.
+  :func:`route_buffers` holds the route's SM107 checks of the public call's
+  arguments and its default ``out`` and ``lse``.
 - :class:`CakeRubinMlaFp8Decode` (:func:`prepare_rubin_mla_fp8_paged_decode`)
   plans once at construction, optionally from the caller's host copy of the
   KV lengths (``seq_lens_host``, required for the page-128 program), and
@@ -191,7 +194,8 @@ def _plan(
         work = items(kv_lens, seq_q, heads)
         dealt = _segments([[(w, 0, work[w][2]) for w in range(len(work))]], work)
         return Plan(dealt.index, dealt.segments, clusters, 0)
-    if mode == "auto" and len(items(kv_lens, seq_q, heads)) > len(kv_lens):
+    n_work = len(items(kv_lens, seq_q, heads))
+    if mode == "auto" and len(kv_lens) < n_work <= len(kv_lens) * clusters:
         return _lockstep(
             kv_lens, clusters, seq_q=seq_q, heads=heads, merge_cost=merge_cost
         )
@@ -634,16 +638,21 @@ def _check_lse(lse: Optional[torch.Tensor], p: Problem, device: torch.device) ->
     if (
         lse.dtype != torch.float32
         or lse.device != device
-        or tuple(lse.shape) != (p.batch, p.q_len, p.heads)
+        or tuple(lse.shape)
+        not in ((p.batch, p.q_len, p.heads), (p.batch * p.q_len, p.heads))
         or not lse.is_contiguous()
     ):
         raise ValueError(
-            "lse must be a contiguous float32 [batch, q_len, num_heads] tensor on "
+            "lse must be a contiguous float32 [batch, q_len, num_heads] or "
+            "[batch * q_len, num_heads] tensor on "
             f"the query's device, got {lse.dtype} {tuple(lse.shape)}"
         )
 
 
 # The plan tensors of the uniform plans of the route, per device and bucket.
+# Unbounded on purpose: a captured CUDA graph keeps reading its plan tensors.
+# A process holds one entry per (shape, the tiles max_seq_len gives each token
+# group), a few hundred bytes each.
 _UNIFORM_PLANS: dict[tuple[int, ...], tuple[Plan, torch.Tensor, torch.Tensor]] = {}
 
 
@@ -657,8 +666,11 @@ def _uniform_plan(
     deal: bool,
 ) -> tuple[Plan, torch.Tensor, torch.Tensor]:
     clusters = device_clusters(device_index)
-    tiles = -(-max_seq_len // TILE)
-    key = (device_index, batch, q_len, heads, latent, tiles, clusters, int(deal))
+    # A plan made at max_seq_len gives each token group the tiles of its last
+    # token; the key holds them all (last: q_len and heads fix their count), so
+    # a cached plan covers every call it serves.
+    tiles = tuple(w[2] for w in items((max_seq_len,), q_len, heads))
+    key = (device_index, batch, q_len, heads, latent, clusters, int(deal), *tiles)
     kept = _UNIFORM_PLANS.get(key)
     if kept is not None:
         return kept
@@ -908,6 +920,92 @@ def prepare_rubin_mla_fp8_paged_decode(
     )
 
 
+def route_buffers(
+    *,
+    query: torch.Tensor,
+    kv_cache: torch.Tensor,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    seq_lens: Optional[torch.Tensor],
+    sparse_mla_top_k: int,
+    out: Optional[torch.Tensor],
+    bmm1_scale: Any,
+    bmm2_scale: Any,
+    sinks: Optional[Sequence[torch.Tensor]],
+    skip_softmax_threshold_scale_factor: Optional[float],
+    enable_pdl: Optional[bool],
+    uses_shared_paged_kv_idx: bool,
+    lse: Optional[torch.Tensor],
+    return_lse: bool,
+    cum_seq_lens_q: Optional[torch.Tensor],
+    max_q_len: Optional[int],
+    multi_ctas_kv_counter_buffer: Optional[torch.Tensor],
+    sparse_mla_top_k_lens: Optional[torch.Tensor],
+    enable_dcp: bool,
+    use_fp16_softmax: Optional[bool],
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """The checks of ``backend="cake"`` of
+    ``flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla`` on SM107: a
+    ``ValueError`` naming the arguments this decode does not take, else the
+    call's ``out`` and ``lse`` (a new BF16 ``out`` when ``None``; a new
+    float32 ``lse`` when ``return_lse`` and ``None``)."""
+    unsupported = []
+    if sparse_mla_top_k > 0 or sparse_mla_top_k_lens is not None:
+        unsupported.append("sparse_mla_top_k")
+    if sinks is not None:
+        unsupported.append("sinks")
+    if skip_softmax_threshold_scale_factor is not None:
+        unsupported.append("skip_softmax_threshold_scale_factor")
+    if enable_pdl:
+        unsupported.append("enable_pdl")
+    if cum_seq_lens_q is not None or max_q_len is not None:
+        unsupported.append("cum_seq_lens_q (packed variable-length queries)")
+    if multi_ctas_kv_counter_buffer is not None:
+        unsupported.append("multi_ctas_kv_counter_buffer")
+    if enable_dcp:
+        unsupported.append("enable_dcp")
+    if not uses_shared_paged_kv_idx:
+        unsupported.append("uses_shared_paged_kv_idx=False")
+    if unsupported:
+        raise ValueError(
+            "backend='cake' on SM107 does not support " + ", ".join(unsupported)
+        )
+    if kv_cache.dtype == torch.uint8:
+        raise ValueError(
+            "backend='cake' on SM107 takes an E4M3 cache here; the NVFP4 cache "
+            "takes flashinfer.mla.cake_mla_nvfp4_paged_decode"
+        )
+    if query.dtype != torch.float8_e4m3fn or kv_cache.dtype != torch.float8_e4m3fn:
+        raise ValueError(
+            "backend='cake' on SM107 requires float8_e4m3fn query and kv_cache, got "
+            f"{query.dtype} and {kv_cache.dtype}"
+        )
+    if use_fp16_softmax is not True:
+        raise ValueError(
+            "backend='cake' on SM107 computes the softmax in FP16: pass "
+            "use_fp16_softmax=True"
+        )
+    if seq_lens is None:
+        raise ValueError("backend='cake' requires seq_lens")
+    if qk_rope_head_dim != 64 or kv_lora_rank + qk_rope_head_dim != query.shape[-1]:
+        raise ValueError(
+            "backend='cake' on SM107 takes qk_rope_head_dim=64 and query rows of "
+            f"kv_lora_rank + 64, got {qk_rope_head_dim}, {kv_lora_rank} and "
+            f"{query.shape[-1]}"
+        )
+    if isinstance(bmm1_scale, torch.Tensor) or isinstance(bmm2_scale, torch.Tensor):
+        raise ValueError("backend='cake' takes host float bmm1_scale / bmm2_scale")
+    if out is None:
+        out = torch.empty(
+            (*query.shape[:-1], kv_lora_rank),
+            dtype=torch.bfloat16,
+            device=query.device,
+        )
+    if return_lse and lse is None:
+        lse = torch.empty(query.shape[:-1], dtype=torch.float32, device=query.device)
+    return out, lse
+
+
 def unsupported_reason(
     query: torch.Tensor, kv_cache: torch.Tensor, out_dtype: torch.dtype
 ) -> Optional[str]:
@@ -956,6 +1054,7 @@ __all__ = [
     "plan_cost",
     "prepare_rubin_mla_fp8_paged_decode",
     "program_for",
+    "route_buffers",
     "rubin_mla_fp8_paged_decode",
     "unsupported_reason",
     "workspace_bytes",

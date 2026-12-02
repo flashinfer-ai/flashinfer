@@ -1162,6 +1162,11 @@ kernel_cake_rubin_mla_fp8_decode_ca75c9bbb5a42f96a52d(const __grid_constant__ CU
                         asm volatile("lg2.approx.ftz.f32 %0, %1;" : "=f"(_log2_6) : "f"(row_sum_c));
                         float lse_c = __fmaf_rn(softmax_scale_log2, row_max_c, _log2_6);
                         int part_base_c = (0 * 2 + cta_rank) * 16384 + warp % 4 * 256 + lane * 8;
+                        if (cta_rank == 0) {
+                            if (head_c < live) {
+                                *(reinterpret_cast<float*>(lse_out + (row0 + head_c)) + (0)) = lse_c;
+                            }
+                        }
                         #pragma unroll
                         for (int a_1 = 0; a_1 < 2; a_1++) {
                             mbarrier_wait(o_full_addr + (co_stage) * 8, _phase_o_full);
@@ -1218,9 +1223,6 @@ kernel_cake_rubin_mla_fp8_decode_ca75c9bbb5a42f96a52d(const __grid_constant__ CU
                                 asm volatile("st.global.L1::no_allocate.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};" :: "l"(o_out + (o_base_d + 192)), "r"(o_pkd[(48) + 0]), "r"(o_pkd[(48) + 1]), "r"(o_pkd[(48) + 2]), "r"(o_pkd[(48) + 3]), "r"(o_pkd[(48) + 4]), "r"(o_pkd[(48) + 5]), "r"(o_pkd[(48) + 6]), "r"(o_pkd[(48) + 7]) : "memory");
                                 asm volatile("st.global.L1::no_allocate.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};" :: "l"(o_out + (o_base_d + 224)), "r"(o_pkd[(56) + 0]), "r"(o_pkd[(56) + 1]), "r"(o_pkd[(56) + 2]), "r"(o_pkd[(56) + 3]), "r"(o_pkd[(56) + 4]), "r"(o_pkd[(56) + 5]), "r"(o_pkd[(56) + 6]), "r"(o_pkd[(56) + 7]) : "memory");
                             }
-                        }
-                        if (head_c < live) {
-                            *(reinterpret_cast<float*>(lse_out + (row0 + head_c)) + (0)) = lse_c;
                         }
                     }
                 }

@@ -1953,7 +1953,9 @@ kernel_cake_rubin_mla_fp8_decode_bf31a61cdb2e6ad06485(const __grid_constant__ CU
                             if (co_stage == 2) { co_stage = 0; _phase_o_full ^= 1; }
                         }
                         if (nparts_2 == 1) {
-                            *(reinterpret_cast<float*>(lse_out + (head_c + s_idx_2 * 128 + b_idx_2 * (seq_q * 128))) + (0)) = lse_c;
+                            if (cta_rank == 0) {
+                                *(reinterpret_cast<float*>(lse_out + (head_c + s_idx_2 * 128 + b_idx_2 * (seq_q * 128))) + (0)) = lse_c;
+                            }
                         }
                         if (nparts_2 > 1) {
                             *(reinterpret_cast<float*>(part_lse + ((pslot_2 * 2 + cta_rank) * 128 + head_c)) + (0)) = lse_c;
@@ -2092,7 +2094,9 @@ kernel_cake_rubin_mla_fp8_decode_bf31a61cdb2e6ad06485(const __grid_constant__ CU
                     float lse_m_1 = lse_max_1 + _log2_33;
                     float rcp_sum_1 = approx_rcp(lse_sum_1);
                     if (part_3 == 0) {
-                        *(reinterpret_cast<float*>(lse_out + (head_c + s_idx_3 * 128 + b_idx_3 * (seq_q * 128))) + (0)) = lse_m_1;
+                        if (cta_rank == 0) {
+                            *(reinterpret_cast<float*>(lse_out + (head_c + s_idx_3 * 128 + b_idx_3 * (seq_q * 128))) + (0)) = lse_m_1;
+                        }
                     }
                     int g0_1 = part_3 * 16 / nparts_3;
                     int n_groups_1 = (part_3 + 1) * 16 / nparts_3 - g0_1;

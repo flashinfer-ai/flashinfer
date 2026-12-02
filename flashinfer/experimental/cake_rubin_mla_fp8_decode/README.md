@@ -19,12 +19,22 @@ oversized shared-memory mode).
 ## Use
 
 ```python
+import math
+
 import torch
 import flashinfer
 
-batch, q_len, heads, page = 32, 2, 128, 64
+batch, q_len, heads, page, max_seq_len = 32, 2, 128, 64, 4096
+pages_per_request = max_seq_len // page
+num_pages = batch * pages_per_request
+sm_scale = 1.0 / math.sqrt(128 + 64)  # qk_nope_head_dim + qk_rope_head_dim
 query = torch.randn(batch, q_len, heads, 576, device="cuda").to(torch.float8_e4m3fn)
 kv_cache = torch.randn(num_pages, page, 576, device="cuda").to(torch.float8_e4m3fn)
+block_tables = (
+    torch.randperm(num_pages, device="cuda", dtype=torch.int32)
+    .view(batch, pages_per_request)
+)
+seq_lens = torch.randint(q_len, max_seq_len + 1, (batch,), device="cuda", dtype=torch.int32)
 workspace = torch.zeros(128 << 20, dtype=torch.uint8, device="cuda")  # zero on first use
 out = flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
     query, kv_cache, workspace,

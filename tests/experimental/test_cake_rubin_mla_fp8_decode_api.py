@@ -195,6 +195,70 @@ def test_lse_bases():
     torch.testing.assert_close(base_e, base2 * math.log(2.0), rtol=1e-6, atol=1e-6)
 
 
+def test_a_longer_max_seq_len_gets_its_own_plan():
+    # q_len 2 at 129 keys plans token 0 one 128-key tile and token 1 two; at
+    # 200 keys token 0 needs two.  A plan cached at 129 must not serve 200.
+    device = _device_or_skip()
+    sm_scale = 1.0 / math.sqrt(128 + 64)
+    for n in (129, 200):
+        lens = [n] * 3
+        query, kv, table, seq = _case(128, 512, 2, lens, 64, device, codes=False)
+        out, lse = _decode(
+            query,
+            kv,
+            table,
+            seq,
+            n,
+            bmm1_scale=sm_scale,
+            bmm2_scale=1.0,
+            return_lse=True,
+        )
+        _check(out, lse, *_reference(query, kv, table, lens, sm_scale))
+
+
+def test_more_token_groups_than_clusters():
+    # 128 query tokens at 128 heads are 128 work items of one request, more
+    # than the device's clusters: each item is planned on its own.
+    device = _device_or_skip()
+    lens = [256]
+    query, kv, table, seq = _case(128, 512, 128, lens, 64, device)
+    sm_scale = 1.0 / math.sqrt(128 + 64)
+    out, lse = _decode(
+        query,
+        kv,
+        table,
+        seq,
+        256,
+        bmm1_scale=sm_scale,
+        bmm2_scale=1.0,
+        return_lse=True,
+    )
+    _check(out, lse, *_reference(query, kv, table, lens, sm_scale))
+
+
+def test_flat_lse_buffer():
+    # A preallocated LSE of [batch * q_len, num_heads] is filled in place.
+    device = _device_or_skip()
+    lens = [700, 2000]
+    query, kv, table, seq = _case(64, 512, 2, lens, 32, device)
+    sm_scale = 1.0 / math.sqrt(128 + 64)
+    flat = torch.full((2 * 2, 64), float("nan"), device=device)
+    out, lse = _decode(
+        query,
+        kv,
+        table,
+        seq,
+        2000,
+        bmm1_scale=sm_scale,
+        bmm2_scale=1.0,
+        lse=flat,
+        return_lse=True,
+    )
+    assert lse is flat
+    ref_out, ref_lse = _reference(query, kv, table, lens, sm_scale)
+    _check(out, lse.view(2, 2, 64), ref_out, ref_lse)
+
+
 @pytest.mark.parametrize(
     "heads,latent,page,kwargs,match",
     [

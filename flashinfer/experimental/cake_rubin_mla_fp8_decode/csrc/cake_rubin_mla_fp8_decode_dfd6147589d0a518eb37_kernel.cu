@@ -1444,8 +1444,10 @@ kernel_cake_rubin_mla_fp8_decode_dfd6147589d0a518eb37(const __grid_constant__ CU
                             _phase_o_full ^= 1;
                         }
                         if (nparts_2 == 1) {
-                            if (head_c < live_1) {
-                                *(reinterpret_cast<float*>(lse_out + (row0_1 + head_c)) + (0)) = lse_c;
+                            if (cta_rank == 0) {
+                                if (head_c < live_1) {
+                                    *(reinterpret_cast<float*>(lse_out + (row0_1 + head_c)) + (0)) = lse_c;
+                                }
                             }
                         }
                         if (nparts_2 > 1) {
@@ -1625,8 +1627,10 @@ kernel_cake_rubin_mla_fp8_decode_dfd6147589d0a518eb37(const __grid_constant__ CU
                     int toks_2 = seq_q - s_idx_3;
                     int live_2 = ((toks_2 < 128 >> heads_log2) ? toks_2 : 128 >> heads_log2) << heads_log2;
                     if (part_3 == 0) {
-                        if (head_c < live_2) {
-                            *(reinterpret_cast<float*>(lse_out + (row0_2 + head_c)) + (0)) = lse_m_1;
+                        if (cta_rank == 0) {
+                            if (head_c < live_2) {
+                                *(reinterpret_cast<float*>(lse_out + (row0_2 + head_c)) + (0)) = lse_m_1;
+                            }
                         }
                     }
                     int g0_1 = part_3 * 8 / nparts_3;
