@@ -1,7 +1,7 @@
-# SM90 softcap sampling with row statistics (experimental)
+# Softcap sampling with row statistics
 
-The experimental CuTe-DSL backend of `flashinfer.sampling.softcap_sample_with_stats`. It fuses
-the post-`lm_head` tail of a diffusion LM decode step (DiffusionGemma) into one pass over the
+The implementation of `flashinfer.sampling.softcap_sampling_from_logits`. It fuses the
+post-`lm_head` tail of a diffusion LM decode step (DiffusionGemma) into one pass over the
 logits. That step samples every canvas position of every request and feeds the probabilities into
 a self-conditioning matmul:
 
@@ -14,10 +14,19 @@ a self-conditioning matmul:
 
 ## Contract
 
-- SM90 (H100 / H200) only. `logits` is contiguous BF16 `[R, 262144]` with `1 <= R <= 65535`.
+The API serves exactly what the kernels serve and raises on anything else; there is no
+fallback, and no top-k / top-p filtering. Callers keep their own sampler for other cases.
+
+- `logits` is BF16 `[R, 262144]`, contiguous and 16-byte aligned, on an SM90 / SM100 / SM103
+  device (H100 / H200, B200, B300; tested on H200, B200 and B300), with `R <= 65535`.
 - `temperature` is FP32 `[N]` with `N | R`. Rows `[i R/N, (i+1) R/N)` use `temperature[i]`.
 - `softcap` is in `[2^-16, 64]`.
-- `seed` is an `int` in `[0, 2^32)` or an int64 CUDA tensor; for a tensor, element 0's low 32 bits are read on the device.
+- `seed` is an `int` in `[0, 2^32)` or an int64 CUDA tensor; for a tensor, element 0's low 32
+  bits are read on the device.
+- `nvidia-cutlass-dsl` is installed.
+
+`checks.py` is the API's `@backend_requirement` common check, `launch.py` compiles and launches
+the kernels of `kernels.py`, and `constants.py` holds the constants they share.
 
 ### RNG stream
 
@@ -25,14 +34,15 @@ Philox4x32-10 with key `(seed, 0)`. Column `c` of row `r` takes word `(r V + c) 
 call at counter `((r V + c) >> 2, 0, 0, 0)`, so one call serves four columns. A word becomes a
 uniform `u` as in `tl.uint_to_uniform_float`, and `g = -log(-log(max(u, 1e-20)))`.
 
-`tl.philox(seed, (r * V + c) >> 2, 0, 0, 0)` reproduces the stream, so a Triton fallback can
-match it. The test does exactly that.
+`tl.philox(seed, (r * V + c) >> 2, 0, 0, 0)` reproduces the stream, so a Triton kernel draws
+the same samples. The FP32 PyTorch reference of
+`tests/utils/test_sampling_softcap.py` generates it with int64 tensor arithmetic.
 
 ## Numerics
 
-The kernel uses `tanh.approx`, `ex2.approx` and `lg2.approx`. Gumbel keys compare the ratio
+The kernels use `tanh.approx`, `ex2.approx` and `lg2.approx`. Gumbel keys compare the ratio
 `exp(y - ref) / -log2(u)` with the low 5 mantissa bits replaced by the column slot. Validated
-bounds against a direct FP32 evaluation:
+bounds against a direct FP32 PyTorch evaluation (the unit test's reference):
 - every probability within 2 BF16 ulps;
 - every row's L1 distance at most 1e-2;
 - mean row L1 at most 1e-4, and |mean row-sum bias| at most 5e-5;
@@ -53,7 +63,7 @@ Reductions have a fixed order, so results are bitwise reproducible.
    - The 8 CTAs of a group exchange per-row partials through tagged 64-bit records in a global
      workspace.
    - It then writes the BF16 probabilities once.
-2. **Helper kernel** (PDL; only when at least 4 SMs are left over, e.g. 132-SM parts). Four
+2. **Helper kernel** (PDL; only when at least 4 SMs are left over, e.g. H200's 132 or B200's 148). Four
    two-pass CTAs take a suffix of the rows on the idle SMs.
 3. **Cold-entropy kernel** (PDL). One warp per temperature group; it exits at once unless
    `t < 0.25`.
@@ -75,13 +85,15 @@ each replay fresh noise.
 
 ## Performance (H200)
 
-Median of `flashinfer.testing.bench_gpu_time`, `softcap = 30`. Effective bandwidth counts the
-BF16 logits read and the BF16 probabilities written.
+Rows are requests x 256 canvas positions, `softcap = 30`, median of
+`flashinfer.testing.bench_gpu_time` with `out=` preallocated, mean of two runs (CUDA 13.4,
+PyTorch 2.15, nvidia-cutlass-dsl 4.9.0). Effective bandwidth counts the BF16 logits read and
+the BF16 probabilities written.
 
 | rows | time (ms) | effective bandwidth (GB/s) |
 |---:|---:|---:|
-| 256 | 0.125 | 2147 |
-| 512 | 0.238 | 2256 |
-| 1024 | 0.461 | 2329 |
-| 1536 | 0.693 | 2324 |
-| 4096 | 1.849 | 2323 |
+| 256 | 0.124 | 2165 |
+| 512 | 0.236 | 2275 |
+| 1024 | 0.458 | 2344 |
+| 1536 | 0.696 | 2314 |
+| 4096 | 1.855 | 2315 |

@@ -13,10 +13,13 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-Experimental SM90 CuTe-DSL backend of ``flashinfer.sampling.softcap_sample_with_stats``.
-See README.md for the contract and numerics.
+Softcap + softmax statistics + Gumbel-max sampling of every row, the implementation of
+``flashinfer.sampling.softcap_sampling_from_logits`` (its only caller; not public API):
+
+- ``checks``: the API's argument and support checks (its ``@backend_requirement`` common check);
+- ``launch``: compile cache, workspaces and launches;
+- ``kernels``: the CuTe-DSL kernels for SM90 / SM100 / SM103 (V = 262144);
+- ``constants``: every constant they share.
+
+See README.md for the design and numerics.
 """
-
-from .backend import MAX_ROWS, VOCAB_SIZE, check_inputs, run
-
-__all__ = ["MAX_ROWS", "VOCAB_SIZE", "check_inputs", "run"]

@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 Fused softcap + softmax statistics + Gumbel-max sampling over a 262144-column vocabulary, as
-one persistent CuTe-DSL kernel for SM90 (H100 / H200).
+one persistent CuTe-DSL kernel for SM90 / SM100 / SM103 (tuned on H200).
 
 Layout: a cooperative launch of G row groups x CN=8 CTAs (one 1024-thread CTA per SM,
 G = min(R, #SMs // 8): 128 of an H200's 132 SMs). A group owns one row at a time (each CTA a
@@ -56,22 +56,167 @@ import cuda.bindings.driver as _cuda
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32, const_expr
-from cutlass._mlir.dialects import llvm
+from cutlass._mlir import ir
+from cutlass._mlir.dialects import arith, llvm, vector
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-V = 262144
-CN = 8  # CTAs per row group
+from .constants import CTAS_PER_ROW as CN
+from .constants import (
+    LOG2E,
+    PHILOX_KEY_A,
+    PHILOX_KEY_B,
+    PHILOX_ROUND_A,
+    PHILOX_ROUND_B,
+)
+from .constants import VOCAB_SIZE as V
+
+# Cooperative row kernel: CN CTAs per row, each owning SLICE columns.
 SLICE = V // CN  # 32768 columns per CTA
 NT = 1024  # threads per CTA
 NW = NT // 32  # warps per CTA
 CH = 8  # columns per 16-byte chunk
 NCH = SLICE // (NT * CH)  # chunks per thread (4)
-LOG2E = 1.4426950408889634
+# exp chunk slots in shared memory (ring over rows: row it, chunk k -> (4 it + k) % 5)
+NSE = 5
+# chunks of a row whose exp is held in registers until the previous row is written
+HOLD = (1, 2)
+FIN = 2  # the previous row is finished (stats + probs) after this chunk of the next row
+# Warp roles (measured on H200: the warp scheduler favours low warp ids, so the serial per-row
+# work goes to high-id warps that reach the row end last anyway; the two roles use different
+# warps).
+REDUCER = 31  # reduces the CTA's warp partials and publishes the CTA record of a row
+POLLER = 30  # polls the group's global records and copies them to shared memory
 
-PHILOX_A = 0xD2511F53
-PHILOX_B = 0xCD9E8D57
-PHILOX_KA = 0x9E3779B9
-PHILOX_KB = 0xBB67AE85
+# Helper kernel: one CTA per row, two passes.
+NHELP_CH = V // (NT * CH)  # chunks per thread of a whole row
+NHELP_STAGE = 4  # cp.async stages
+
+
+# ----------------------------------------------------------------------------------------------
+# Single-instruction helpers as CuTe-DSL ops (each comment names the PTX it lowers to)
+# ----------------------------------------------------------------------------------------------
+def ex2(a):  # ex2.approx.ftz.f32
+    return cute.math.exp2(a, fastmath=True)
+
+
+def lg2(a):  # lg2.approx.ftz.f32
+    return cute.math.log2(a, fastmath=True)
+
+
+rcp = cute.arch.rcp_approx  # rcp.approx.ftz.f32
+
+
+@dsl_user_op
+def f2u(a: Float32, *, loc=None, ip=None):
+    """The bits of an f32 (a register move-free bitcast)."""
+    return Uint32(
+        arith.bitcast(T.i32(), Float32(a).ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
+    )
+
+
+@dsl_user_op
+def u2f(a: Uint32, *, loc=None, ip=None):
+    """The f32 with these bits."""
+    return Float32(
+        arith.bitcast(T.f32(), Uint32(a).ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
+    )
+
+
+# Memory accesses by byte address: Int64 for global memory, Int32 for shared memory.
+@dsl_user_op
+def _gptr(addr: Int64, *, loc=None, ip=None):
+    return llvm.inttoptr(
+        llvm.PointerType.get(1), Int64(addr).ir_value(loc=loc, ip=ip), loc=loc, ip=ip
+    )
+
+
+@dsl_user_op
+def _sptr(addr: Int32, *, loc=None, ip=None):
+    return llvm.inttoptr(
+        llvm.PointerType.get(3), Int32(addr).ir_value(loc=loc, ip=ip), loc=loc, ip=ip
+    )
+
+
+@dsl_user_op
+def _load_u32x(ptr, n: int, *, loc=None, ip=None):
+    """n consecutive u32 words, one vector load (ld.v2 / ld.v4)."""
+    v = cute.arch.load(ptr, ir.VectorType.get([n], Uint32.mlir_type), loc=loc, ip=ip)
+    return [Uint32(vector.extract(v, [], [i], loc=loc, ip=ip)) for i in range(n)]
+
+
+@dsl_user_op
+def _store_u32x(ptr, words, *, loc=None, ip=None):
+    """Consecutive u32 words, one vector store (st.v2 / st.v4)."""
+    vals = [Uint32(w).ir_value(loc=loc, ip=ip) for w in words]
+    vec_t = ir.VectorType.get([len(vals)], Uint32.mlir_type)
+    cute.arch.store(
+        ptr, vector.from_elements(vec_t, vals, loc=loc, ip=ip), loc=loc, ip=ip
+    )
+
+
+def ld_global_v4(addr):
+    return _load_u32x(_gptr(addr), 4)
+
+
+def st_v4(addr, a, b, c, d):
+    _store_u32x(_gptr(addr), (a, b, c, d))
+
+
+def ld_global_f32(addr):
+    return cute.arch.load(_gptr(addr), Float32)
+
+
+def ld_global_u32(addr):
+    return cute.arch.load(_gptr(addr), Uint32)
+
+
+def st_global_f32(addr, v):
+    cute.arch.store(_gptr(addr), Float32(v))
+
+
+def st_global_i64(addr, v):
+    cute.arch.store(_gptr(addr), Int64(v))
+
+
+def st_global_u32(addr, v):
+    cute.arch.store(_gptr(addr), Uint32(v))
+
+
+def atom_add_acq_rel_u32(addr, v):
+    """GPU-scope acq_rel atomic add; returns the previous value."""
+    return cute.arch.atomic_add(_gptr(addr), Uint32(v), sem="acq_rel", scope="gpu")
+
+
+def ld_shared_v4(addr):
+    return _load_u32x(_sptr(addr), 4)
+
+
+def ld_shared_v2(addr):
+    return _load_u32x(_sptr(addr), 2)
+
+
+def st_shared_v4(addr, a, b, c, d):
+    _store_u32x(_sptr(addr), (a, b, c, d))
+
+
+def st_shared_v2(addr, a, b):
+    _store_u32x(_sptr(addr), (a, b))
+
+
+def ld_shared_f32(addr):
+    return cute.arch.load(_sptr(addr), Float32)
+
+
+def ld_shared_u32(addr):
+    return cute.arch.load(_sptr(addr), Uint32)
+
+
+def st_shared_f32(addr, v):
+    cute.arch.store(_sptr(addr), Float32(v))
+
+
+def st_shared_u32(addr, v):
+    cute.arch.store(_sptr(addr), Uint32(v))
 
 
 def _f32hex(v):
@@ -123,23 +268,9 @@ def _asm(ret_types, args, text, cons, side=False, loc=None, ip=None):
 
 
 # ----------------------------------------------------------------------------------------------
-# PTX helpers
+# PTX helpers without a CuTe-DSL equivalent of the same instruction (or whose exact instruction
+# sequence matters: `.rn` multiplies that ptxas must not contract into FMAs, volatile accesses)
 # ----------------------------------------------------------------------------------------------
-@dsl_user_op
-def st_v4(
-    addr: Int64, a: Uint32, b: Uint32, c: Uint32, d: Uint32, *, loc=None, ip=None
-):
-    _asm(
-        None,
-        [Int64(addr).ir_value(loc=loc, ip=ip)]
-        + [Uint32(x).ir_value(loc=loc, ip=ip) for x in (a, b, c, d)],
-        "st.global.v4.b32 [$0], {$1, $2, $3, $4};",
-        "l,r,r,r,r",
-        loc=loc,
-        ip=ip,
-    )
-
-
 @dsl_user_op
 def softcap8(
     w0: Uint32,
@@ -218,7 +349,7 @@ def _philox_ptx(cin, keys0, keys1, outs):
     # Exact round-zero specialization: the input counter is (cin,0,0,0) and seed < 2^31 makes
     # key1[0] = seed >> 32 = 0, so the second multiply and both xor chains collapse to moves.
     L = [
-        f"mul.wide.u32 w0, {cin}, {PHILOX_A};",
+        f"mul.wide.u32 w0, {cin}, {PHILOX_ROUND_A};",
         "mov.b64 {l0, h0}, w0;",
         f"mov.b32 c0, {keys0[0]};",
         "mov.b32 c1, 0;",
@@ -226,8 +357,8 @@ def _philox_ptx(cin, keys0, keys1, outs):
         "mov.b32 c3, l0;",
     ]
     for rnd in range(1, 10):
-        L.append(f"mul.wide.u32 w0, c0, {PHILOX_A};")
-        L.append(f"mul.wide.u32 w1, c2, {PHILOX_B};")
+        L.append(f"mul.wide.u32 w0, c0, {PHILOX_ROUND_A};")
+        L.append(f"mul.wide.u32 w1, c2, {PHILOX_ROUND_B};")
         L.append("mov.b64 {l0, h0}, w0;")
         L.append("mov.b64 {l1, h1}, w1;")
         L.append("xor.b32 c0, h1, c1;")
@@ -260,34 +391,6 @@ _LOG2U_TAIL = [
 
 
 @dsl_user_op
-def ex2(a: Float32, *, loc=None, ip=None):
-    return Float32(
-        _asm(
-            [T.f32()],
-            [Float32(a).ir_value(loc=loc, ip=ip)],
-            "ex2.approx.ftz.f32 $0, $1;",
-            "=f,f",
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def lg2(a: Float32, *, loc=None, ip=None):
-    return Float32(
-        _asm(
-            [T.f32()],
-            [Float32(a).ir_value(loc=loc, ip=ip)],
-            "lg2.approx.ftz.f32 $0, $1;",
-            "=f,f",
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
 def pack_bf16x2(lo: Float32, hi: Float32, *, loc=None, ip=None):
     return Uint32(
         _asm(
@@ -305,262 +408,12 @@ def pack_bf16x2(lo: Float32, hi: Float32, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def f2u(a: Float32, *, loc=None, ip=None):
-    return Uint32(
-        _asm(
-            [T.i32()],
-            [Float32(a).ir_value(loc=loc, ip=ip)],
-            "mov.b32 $0, $1;",
-            "=r,f",
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def u2f(a: Uint32, *, loc=None, ip=None):
-    return Float32(
-        _asm(
-            [T.f32()],
-            [Uint32(a).ir_value(loc=loc, ip=ip)],
-            "mov.b32 $0, $1;",
-            "=f,r",
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def ld_shared_v4(laddr: Int32, *, loc=None, ip=None):
-    r = _asm(
-        [T.i32()] * 4,
-        [Int32(laddr).ir_value(loc=loc, ip=ip)],
-        "ld.shared.v4.b32 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,r",
-        side=True,
-        loc=loc,
-        ip=ip,
-    )
-    return [Uint32(v) for v in r]
-
-
-@dsl_user_op
-def ld_shared_v2(laddr: Int32, *, loc=None, ip=None):
-    r = _asm(
-        [T.i32()] * 2,
-        [Int32(laddr).ir_value(loc=loc, ip=ip)],
-        "ld.shared.v2.b32 {$0, $1}, [$2];",
-        "=r,=r,r",
-        side=True,
-        loc=loc,
-        ip=ip,
-    )
-    return [Uint32(v) for v in r]
-
-
-@dsl_user_op
-def st_shared_v4(
-    laddr: Int32, a: Uint32, b: Uint32, c: Uint32, d: Uint32, *, loc=None, ip=None
-):
-    _asm(
-        None,
-        [Int32(laddr).ir_value(loc=loc, ip=ip)]
-        + [Uint32(x).ir_value(loc=loc, ip=ip) for x in (a, b, c, d)],
-        "st.shared.v4.b32 [$0], {$1, $2, $3, $4};",
-        "r,r,r,r,r",
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def st_shared_v2(laddr: Int32, a: Uint32, b: Uint32, *, loc=None, ip=None):
-    _asm(
-        None,
-        [
-            Int32(laddr).ir_value(loc=loc, ip=ip),
-            Uint32(a).ir_value(loc=loc, ip=ip),
-            Uint32(b).ir_value(loc=loc, ip=ip),
-        ],
-        "st.shared.v2.b32 [$0], {$1, $2};",
-        "r,r,r",
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def st_global_i64(addr: Int64, v: Int64, *, loc=None, ip=None):
-    _asm(
-        None,
-        [Int64(addr).ir_value(loc=loc, ip=ip), Int64(v).ir_value(loc=loc, ip=ip)],
-        "st.global.b64 [$0], $1;",
-        "l,l",
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def st_global_f32(addr: Int64, v: Float32, *, loc=None, ip=None):
-    _asm(
-        None,
-        [Int64(addr).ir_value(loc=loc, ip=ip), Float32(v).ir_value(loc=loc, ip=ip)],
-        "st.global.f32 [$0], $1;",
-        "l,f",
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def ld_global_f32(addr: Int64, *, loc=None, ip=None):
-    return Float32(
-        _asm(
-            [T.f32()],
-            [Int64(addr).ir_value(loc=loc, ip=ip)],
-            "ld.global.nc.f32 $0, [$1];",
-            "=f,l",
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def ld_global_v4(addr: Int64, *, loc=None, ip=None):
-    r = _asm(
-        [T.i32()] * 4,
-        [Int64(addr).ir_value(loc=loc, ip=ip)],
-        "ld.global.v4.b32 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,l",
-        loc=loc,
-        ip=ip,
-    )
-    return [Uint32(v) for v in r]
-
-
-@dsl_user_op
-def ld_shared_f32(addr: Int32, *, loc=None, ip=None):
-    return Float32(
-        _asm(
-            [T.f32()],
-            [Int32(addr).ir_value(loc=loc, ip=ip)],
-            "ld.shared.f32 $0, [$1];",
-            "=f,r",
-            side=True,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def st_shared_f32(addr: Int32, v: Float32, *, loc=None, ip=None):
-    _asm(
-        None,
-        [Int32(addr).ir_value(loc=loc, ip=ip), Float32(v).ir_value(loc=loc, ip=ip)],
-        "st.shared.f32 [$0], $1;",
-        "r,f",
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
 def cp_async16(saddr: Int32, gaddr: Int64, *, loc=None, ip=None):
     _asm(
         None,
         [Int32(saddr).ir_value(loc=loc, ip=ip), Int64(gaddr).ir_value(loc=loc, ip=ip)],
         "cp.async.cg.shared.global.L2::256B [$0], [$1], 16;",
         "r,l",
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def cp_async_wait_all(*, loc=None, ip=None):
-    _asm(None, [], "cp.async.wait_group 0;", "", loc=loc, ip=ip)
-
-
-@dsl_user_op
-def cp_async_commit(*, loc=None, ip=None):
-    _asm(None, [], "cp.async.commit_group;", "", loc=loc, ip=ip)
-
-
-@dsl_user_op
-def cp_async_wait(n: int, *, loc=None, ip=None):
-    _asm(None, [], f"cp.async.wait_group {n};", "", loc=loc, ip=ip)
-
-
-@dsl_user_op
-def ld_global_u32(addr: Int64, *, loc=None, ip=None):
-    return Uint32(
-        _asm(
-            [T.i32()],
-            [Int64(addr).ir_value(loc=loc, ip=ip)],
-            "ld.global.u32 $0, [$1];",
-            "=r,l",
-            side=True,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def st_global_u32(addr: Int64, v: Uint32, *, loc=None, ip=None):
-    _asm(
-        None,
-        [Int64(addr).ir_value(loc=loc, ip=ip), Uint32(v).ir_value(loc=loc, ip=ip)],
-        "st.global.u32 [$0], $1;",
-        "l,r",
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def atom_add_acq_rel_u32(addr: Int64, v: Uint32, *, loc=None, ip=None):
-    """GPU-scope acq_rel atomic add; returns the previous value."""
-    return Uint32(
-        _asm(
-            [T.i32()],
-            [Int64(addr).ir_value(loc=loc, ip=ip), Uint32(v).ir_value(loc=loc, ip=ip)],
-            "atom.acq_rel.gpu.global.add.u32 $0, [$1], $2;",
-            "=r,l,r",
-            side=True,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def ld_shared_u32(addr: Int32, *, loc=None, ip=None):
-    return Uint32(
-        _asm(
-            [T.i32()],
-            [Int32(addr).ir_value(loc=loc, ip=ip)],
-            "ld.shared.u32 $0, [$1];",
-            "=r,r",
-            side=True,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def st_shared_u32(addr: Int32, v: Uint32, *, loc=None, ip=None):
-    _asm(
-        None,
-        [Int32(addr).ir_value(loc=loc, ip=ip), Uint32(v).ir_value(loc=loc, ip=ip)],
-        "st.shared.u32 [$0], $1;",
-        "r,r",
         loc=loc,
         ip=ip,
     )
@@ -576,9 +429,9 @@ def _round_keys(rk, pSeed, seed_from_tensor):
     if const_expr(seed_from_tensor):
         k0 = ld_global_u32(pSeed)
         return (
-            [k0 + Uint32((r * PHILOX_KA) & 0xFFFFFFFF) for r in range(10)]
+            [k0 + Uint32((r * PHILOX_KEY_A) & 0xFFFFFFFF) for r in range(10)]
             + [Uint32(0)]
-            + [Uint32((r * PHILOX_KB) & 0xFFFFFFFF) for r in range(1, 10)]
+            + [Uint32((r * PHILOX_KEY_B) & 0xFFFFFFFF) for r in range(1, 10)]
         )
     return [Uint32(rk[i]) for i in range(20)]
 
@@ -811,34 +664,6 @@ def skey(e: Float32, L: Float32, idx: int, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def umax2(a: Uint32, b: Uint32, *, loc=None, ip=None):
-    return Uint32(
-        _asm(
-            [T.i32()],
-            [Uint32(x).ir_value(loc=loc, ip=ip) for x in (a, b)],
-            "max.u32 $0, $1, $2;",
-            "=r,r,r",
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def umax3(a: Uint32, b: Uint32, c: Uint32, *, loc=None, ip=None):
-    return Uint32(
-        _asm(
-            [T.i32()],
-            [Uint32(x).ir_value(loc=loc, ip=ip) for x in (a, b, c)],
-            "{\n.reg .b32 t;\nmax.u32 t, $1, $2;\nmax.u32 $0, t, $3;\n}",
-            "=r,r,r,r",
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
 def st_tagged3(
     addr: Int64, a: Uint32, b: Uint32, c: Uint32, tag: Uint32, *, loc=None, ip=None
 ):
@@ -885,20 +710,6 @@ def ld_tagged6(addr: Int64, tag: Uint32, *, loc=None, ip=None):
         ip=ip,
     )
     return [Uint32(v) for v in r]
-
-
-@dsl_user_op
-def rcp(a: Float32, *, loc=None, ip=None):
-    return Float32(
-        _asm(
-            [T.f32()],
-            [Float32(a).ir_value(loc=loc, ip=ip)],
-            "rcp.approx.ftz.f32 $0, $1;",
-            "=f,f",
-            loc=loc,
-            ip=ip,
-        )
-    )
 
 
 @dsl_user_op
@@ -1001,20 +812,6 @@ def warp_max_f32(v: Float32, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def warp_max_u32(v: Uint32, *, loc=None, ip=None):
-    return Uint32(
-        _asm(
-            [T.i32()],
-            [Uint32(v).ir_value(loc=loc, ip=ip)],
-            "redux.sync.max.u32 $0, $1, 0xffffffff;",
-            "=r,r",
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
 def warp_max_nonneg_f32(v: Float32, *, loc=None, ip=None):
     """Warp max for finite nonnegative fp32 values, whose unsigned bit order is numeric order."""
     return Float32(
@@ -1032,7 +829,7 @@ def warp_max_nonneg_f32(v: Float32, *, loc=None, ip=None):
 
 @dsl_user_op
 def warp_sum_fx(z: Float32, s: Float32, *, loc=None, ip=None):
-    """Warp sums in 2^-21 fixed point using Hopper redux.sync.add."""
+    """Warp sums in 2^-21 fixed point using redux.sync.add."""
     r = _asm(
         [T.f32(), T.f32()],
         [Float32(z).ir_value(loc=loc, ip=ip), Float32(s).ir_value(loc=loc, ip=ip)],
@@ -1185,7 +982,7 @@ def upd_gt_idx(v: Float32, best: Float32, bi: Int32, ni: Int32, *, loc=None, ip=
 
 @dsl_user_op
 def warp_min_s32(v: Int32, *, loc=None, ip=None):
-    """Warp-wide signed-int minimum via Hopper's redux.sync collective."""
+    """Warp-wide signed-int minimum via the redux.sync collective."""
     return Int32(
         _asm(
             [T.i32()],
@@ -1205,12 +1002,6 @@ def _shfl_f(v, off):
 # ----------------------------------------------------------------------------------------------
 # Kernel
 # ----------------------------------------------------------------------------------------------
-NSE = 5  # exp chunk slots in shared memory (ring over rows: row it, chunk k -> (4 it + k) % 5)
-HOLD = (
-    1,
-    2,
-)  # chunks of a row whose exp is held in registers until the previous row is written
-FIN = 2  # the previous row is finished (stats + probs) after this chunk of the next row
 
 
 @cute.kernel
@@ -1243,7 +1034,7 @@ def _rowstats_kernel(
     lane = cute.arch.lane_idx()
     warp = cute.arch.warp_idx()
 
-    smem = cutlass.utils.SmemAllocator()
+    smem = cutlass.memory.SmemAllocator()
     # raw bf16 logits of the next row: slot (k, tidx) holds this thread's chunk k (16 B)
     sR = smem.allocate_tensor(
         Uint32, cute.make_layout((NCH * NT * 4,)), byte_alignment=128
@@ -1306,7 +1097,7 @@ def _rowstats_kernel(
             aR + k * (NT * 16),
             pL + (Int64(row0) * V + Int64(col_base + k * NT * CH)) * 2,
         )
-    cp_async_commit()
+    cute.arch.cp_async_commit_group()
     temp_n = ld_global_f32(pT + Int64(udiv_magic(row0, clm, clb)) * 4)
 
     it = Int32(0)
@@ -1336,7 +1127,7 @@ def _rowstats_kernel(
         cnt_base = Uint32(row) * Uint32(V // 4) + Uint32(col_base // 4)
         nrowL = pL + (Int64(nrow_c) * V + Int64(col_base)) * 2
 
-        cp_async_wait_all()
+        cute.arch.cp_async_wait_group(0)
 
         # Thread reference: the largest y among this thread's 32 columns, from the bf16 maximum of
         # its staged logits (y is computed with the same operations as for the columns, so the
@@ -1385,10 +1176,10 @@ def _rowstats_kernel(
             cnt = cnt_base + Uint32((k * NT * CH) // 4)
             Ls = gumbel_L4(cnt, rkv) + gumbel_L4(cnt + Uint32(1), rkv)
             kq = [skey(ev[j], Ls[j], k * CH + j) for j in range(CH)]
-            kc = umax3(
-                umax3(kq[0], kq[1], kq[2]),
-                umax3(kq[3], kq[4], kq[5]),
-                umax2(kq[6], kq[7]),
+            kc = cutlass.max(
+                cutlass.max(kq[0], kq[1], kq[2]),
+                cutlass.max(kq[3], kq[4], kq[5]),
+                cutlass.max(kq[6], kq[7]),
             )
             if const_expr(k == 0):
                 z_t = zc
@@ -1397,7 +1188,7 @@ def _rowstats_kernel(
             else:
                 z_t = z_t + zc
                 s_t = s_t + sc_
-                smk = umax2(smk, kc)
+                smk = cutlass.max(smk, kc)
             if const_expr(k in HOLD):
                 e_hold[k] = ev
             else:
@@ -1431,14 +1222,14 @@ def _rowstats_kernel(
                     _write_probs_ks(pP, row_prev, col_base, aE, (o1, o2), sc_p, (0, 1))
                 for hk in HOLD:
                     _st_chunk_offset(aE, (o0, o1, o2, o3)[hk], e_hold[hk])
-        cp_async_commit()
+        cute.arch.cp_async_commit_group()
 
         # argmax: lowest column holding the warp maximum (d == 0); sample: largest key
         acol = amcol(amk, col_base)
         wa = warp_min_s32(acol)
         z_t, s_t = fix_owned_max_precomputed(z_t, s_t, ref_delta, efix, acol, wa, temp)
         store_owned_exp(aE, sb0, amk, acol, wa, efix, temp)
-        wk = warp_max_u32(smk)
+        wk = cute.arch.warp_redux_sync(smk, "umax")
         sm_li = Int32(31) - Int32(smk & Uint32(31))
         sm_col = col_base + (sm_li >> 3) * (NT * CH) + (sm_li & 7)
         wi = warp_min_s32(sm_col if smk == wk else Int32(2147483647))
@@ -1614,14 +1405,6 @@ def _write_probs(
         )
 
 
-# Warp roles (measured on H200: the warp scheduler favours low warp ids, so the serial per-row work
-# goes to high-id warps that reach the row end last anyway; the two roles use different warps)
-REDUCER = 31  # warp that reduces the CTA's warp partials and publishes the CTA record of a row
-POLLER = (
-    30  # warp that polls the group's global records and copies them to shared memory
-)
-
-
 @cute.jit
 def _finish_stats(
     itp: Int32,
@@ -1709,10 +1492,6 @@ def _finish_stats(
     return M, rZ
 
 
-NHELP_CH = V // (NT * CH)
-NHELP_STAGE = 4
-
-
 def _helper_chunk(w, c, rcap: Float32, kk: Float32, cnt_base: Uint32, rkv):
     yy = softcap8(w[0], w[1], w[2], w[3], rcap, kk)
     t01, i01 = max_idx(yy[0], 0, yy[1], 1)
@@ -1768,7 +1547,7 @@ def _helper_kernel(
     hid, _, _ = cute.arch.block_idx()
     lane = cute.arch.lane_idx()
     warp = cute.arch.warp_idx()
-    smem = cutlass.utils.SmemAllocator()
+    smem = cutlass.memory.SmemAllocator()
     sR = smem.allocate_tensor(
         Uint32, cute.make_layout((NHELP_STAGE * NT * 4,)), byte_alignment=128
     )
@@ -1792,7 +1571,7 @@ def _helper_kernel(
         rowL0 = pL + Int64(row0) * (V * 2) + Int64(tcol * 2)
         for st in cutlass.range_constexpr(NHELP_STAGE):
             cp_async16(aR + st * (NT * 16), rowL0 + Int64(st * NT * CH * 2))
-            cp_async_commit()
+            cute.arch.cp_async_commit_group()
     for row in cutlass.range(row0, R, NH):
         temp = ld_global_f32(pT + Int64(udiv_magic(row, clm, clb)) * 4)
         inv = rcp(cute.arch.fmax(temp, Float32(1e-10)))
@@ -1804,11 +1583,11 @@ def _helper_kernel(
         nrowL = pL + Int64(nrow) * (V * 2) + Int64(tcol * 2)
         cnt_base = Uint32(row) * Uint32(V // 4) + Uint32(tcol // 4)
 
-        cp_async_wait(NHELP_STAGE - 1)
+        cute.arch.cp_async_wait_group(NHELP_STAGE - 1)
         w = ld_shared_v4(aR)
         mk, fj, zc, sc, qe, qE, qi = _helper_chunk(w, Int32(0), rcap, kk, cnt_base, rkv)
         cp_async16(aR, rowL + Int64(NHELP_STAGE * NT * CH * 2))
-        cp_async_commit()
+        cute.arch.cp_async_commit_group()
         m_t = mk
         z_t = zc
         s_t = sc
@@ -1817,7 +1596,7 @@ def _helper_kernel(
         bE = qE
         sm_li = qi
         for c in cutlass.range(1, NHELP_CH, unroll=1):
-            cp_async_wait(NHELP_STAGE - 1)
+            cute.arch.cp_async_wait_group(NHELP_STAGE - 1)
             slot = aR + (c & (NHELP_STAGE - 1)) * (NT * 16)
             w = ld_shared_v4(slot)
             mk, fj, zc, sc, qe, qE, qi = _helper_chunk(w, c, rcap, kk, cnt_base, rkv)
@@ -1825,7 +1604,7 @@ def _helper_kernel(
             if cn >= NHELP_CH:
                 cn = cn - NHELP_CH
             cp_async16(slot, rowL + Int64(cn * (NT * CH * 2)))
-            cp_async_commit()
+            cute.arch.cp_async_commit_group()
             am_li = upd_gt_idx(mk, m_t, am_li, fj + c * CH)
             m_t, z_t, s_t, fa, fb = softmax_combine(m_t, z_t, s_t, mk, zc, sc)
             be, bE, sm_li = ratio_pick(be * fa, bE, sm_li, qe * fb, qE, qi + c * CH)
@@ -1885,7 +1664,7 @@ def _helper_kernel(
 
         rowP = pP + Int64(row) * (V * 2) + Int64(tcol * 2)
         for c in cutlass.range(NHELP_CH, unroll=1):
-            cp_async_wait(NHELP_STAGE - 1)
+            cute.arch.cp_async_wait_group(NHELP_STAGE - 1)
             slot = aR + (c & (NHELP_STAGE - 1)) * (NT * 16)
             w = ld_shared_v4(slot)
             cn = c + NHELP_STAGE
@@ -1894,7 +1673,7 @@ def _helper_kernel(
                 cn = cn - NHELP_CH
                 nb = nrowL
             cp_async16(slot, nb + Int64(cn * (NT * CH * 2)))
-            cp_async_commit()
+            cute.arch.cp_async_commit_group()
             yy = softcap8(w[0], w[1], w[2], w[3], rcap, kk)
             pv = [ex2(yy[j] - M) * rZ for j in range(CH)]
             st_v4(
@@ -1904,7 +1683,7 @@ def _helper_kernel(
                 pack_bf16x2(pv[4], pv[5]),
                 pack_bf16x2(pv[6], pv[7]),
             )
-    cp_async_wait(0)
+    cute.arch.cp_async_wait_group(0)
     cute.arch.griddepcontrol_wait()
     cute.arch.griddepcontrol_launch_dependents()
 
