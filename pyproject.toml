@@ -133,11 +133,11 @@ exclude = [
 # next to its module.
 "flashinfer.experimental.deepgemm_dense_mqa" = ["*.json"]
 "flashinfer" = [
+  "_build_meta.py",
+  "mla_kv_pack_fp8_workloads.json",
   # Dispatch allowlist of the SM103 specialized sparse-MLA decode kernel,
   # read at runtime next to its module.
   "sparse_mla_decode_dsv4_sm103_allowlist.json",
-  "_build_meta.py",
-  "mla_kv_pack_fp8_workloads.json",
   "top_p_renorm_probs_specialized_workloads.json",
 ]
 # The private loader imports this hyphenated source tree from package data.
