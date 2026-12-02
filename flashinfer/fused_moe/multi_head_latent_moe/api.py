@@ -11,6 +11,7 @@ from typing import Tuple
 import torch
 
 from ...api_logging import flashinfer_api
+from ...trace.templates.multi_head_latent_moe import multi_head_latent_moe_trace
 from . import _combine_cute, _route_cute
 
 BACKENDS = ("auto", "sm90", "sm100", "sm120")
@@ -158,7 +159,7 @@ def _check_weights(
     object.__setattr__(weights, "_checked", key)
 
 
-@flashinfer_api
+@flashinfer_api(trace=multi_head_latent_moe_trace)
 def multi_head_latent_moe(
     x: torch.Tensor,
     weights: MultiHeadLatentMoEWeights,
