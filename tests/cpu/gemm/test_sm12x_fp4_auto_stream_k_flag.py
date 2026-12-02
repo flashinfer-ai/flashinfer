@@ -271,6 +271,27 @@ def test_cutlass_requirement_rejects_misaligned_operands_on_sm12x(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("cc", [(12, 0), (12, 1)])
+@pytest.mark.parametrize("offset", [1, 4])
+def test_cutlass_requirement_rejects_misaligned_out_on_sm12x(monkeypatch, cc, offset):
+    # On the RTX 5090 the SM12x CUTLASS kernel raised an illegal-instruction
+    # CUDA error for a contiguous bfloat16 out offset by 2, 4 or 8 bytes (b12x
+    # raised a Python error, cuDNN ran it). So _cutlass_gemm_fp4_requirement
+    # must reject it, and auto under the flag must not offer CUTLASS alone.
+    monkeypatch.setattr(gemm_base, "get_compute_capability", lambda device: cc)
+    a = torch.empty(16, 64, dtype=torch.uint8)
+    b = torch.empty(128, 64, dtype=torch.uint8).T
+    out = torch.empty(16 * 128 + 8, dtype=torch.bfloat16)
+    assert gemm_base._cutlass_gemm_fp4_requirement(
+        a, b, *SCALES, out=out[8:].view(16, 128)
+    )
+    with pytest.raises(ValueError):
+        gemm_base._cutlass_gemm_fp4_requirement(
+            a, b, *SCALES, out=out[offset : offset + 16 * 128].view(16, 128)
+        )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("cc", [(12, 0), (12, 1)])
 @pytest.mark.parametrize("case", ["batch_invariant", "per_token_alpha"])
 def test_flag_set_keeps_earlier_rules(monkeypatch, cc, case):
     # batch_invariant=True and a per-token alpha are decided before the flag rule,
