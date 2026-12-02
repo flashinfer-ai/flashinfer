@@ -20,7 +20,15 @@ and output column `d` the dataflow is
   bf16 `P` slices with `V` from `mul(O, alpha)` (one opaque `mma16` per 16 keys);
 * a **chunk**: the tile steps of its present tiles, ascending, from the init `(-inf, +0, +0)`;
 * the **row**: the present chunks merged in index order from the init state (`merge`);
-* the epilogue `cvt_bf16(add(mul(O, div(1, l)), +0))`.
+* the epilogue `cvt_bf16(add(mul(O, div(1, l)), +0))`;
+* the LSE member, a second output of the row's final `(m, l)`: `add(mul(m, c), lg2(l))` in base 2, its `mul` by
+  `fp32(ln 2)` in base e (`lg2` opaque, like `ex2`);
+* attention sinks, the member of a call with sinks: one more merge of the row's final `(m, l)` with a virtual key of the
+  head's sink logit and zero value (`sinkMerge`), after the last chunk merge and before the epilogue, whose normaliser
+  becomes `mul(a, div(1, l'))`; the LSE member is then `add(m', lg2(l'))`.
+
+Both members are functions of the row's final state, so they exist in both mask modes: under the non-causal class a row's LSE
+and its sink step read the fold over `[0, kvLen)` and depend on the request's key count, the head and the row's own query alone.
 
 Tile and chunk boundaries are absolute multiples of `T` and `C`, functions of `D` only: the term of
 a token depends on its position `p` and the window (causal) or its request's key count (non-causal), and on the head, never
@@ -119,6 +127,9 @@ theorem loMode_false (p : Nat) (win : Int) : loMode false p win = 0 := rfl
 
 def visibleR (lo L k : Nat) : Bool := decide (lo ≤ k ∧ k < L)
 
+/-- The causal keys of position `p` under the window `win`: `[loOf p win, p + 1)`. -/
+def visibleG (p : Nat) (win : Int) : Nat → Bool := visibleR (loOf p win) (p + 1)
+
 def tilePresentR (tbits lo L t : Nat) : Bool :=
   (List.range (2 ^ tbits)).any (fun i => visibleR lo L (t * 2 ^ tbits + i))
 
@@ -174,20 +185,27 @@ def pvFold (o0 : ATerm) (pbf : List ATerm) (vt0 d : Nat) : ATerm :=
     let slice := (pbf.drop (16 * j)).take 16
     .mma acc (String.join (slice.map (fun q => " " ++ q.sexpr))) (vt0 + j) d) o0
 
-/-- `spec.tile_step` on a present tile `t`. -/
-def tileStep (P : Core) (st : State) (t : Nat) : State :=
+/-- `spec.tile_step` on a present tile `t` of a row whose visible keys are `vis`: the one tile step of every attention
+class, written once over the visible set (the causal and the non-causal rows give `visibleR lo L`, the explicit-key-set rows
+their own key bits, the ranged rows of `AttentionRanges.lean` the causal keys united with their range). -/
+def tileStepV (steps tbits row d : Nat) (vis : Nat → Bool) (st : State) (t : Nat) : State :=
+  let T := 2 ^ tbits
   let scores : List (Option ATerm) :=
-    (List.range P.T).map (fun i => if P.visible (t * P.T + i) then some (.score P.row (t * P.T + i) P.steps) else none)
-  let mT := (ptree ATerm.fmax P.tbits scores).getD (.const "-inf")
+    (List.range T).map (fun i => if vis (t * T + i) then some (.score row (t * T + i) steps) else none)
+  let mT := (ptree ATerm.fmax tbits scores).getD (.const "-inf")
   let mNew := ATerm.fmax st.m mT
   let alpha := alphaTerm st.m mNew
   let nms := ATerm.mul mNew nc
   let probs : List (Option ATerm) := scores.map (fun s => s.map (fun s => .ex2 (.fma s c nms)))
-  let rT := (ptree ATerm.add P.tbits probs).getD (.const "0.0")
+  let rT := (ptree ATerm.add tbits probs).getD (.const "0.0")
   let lNew := ATerm.fma st.l alpha rT
   let pbf := probs.map (fun q => ATerm.cvt "bf16" (q.getD (.const "0.0")))
-  let oNew := pvFold (.mul st.o alpha) pbf (t * (P.T / 16)) P.d
+  let oNew := pvFold (.mul st.o alpha) pbf (t * (T / 16)) d
   ⟨mNew, lNew, oNew⟩
+
+/-- `spec.tile_step` on a present tile `t` of a row whose visible keys are a range `[lo, L)` (the causal and the non-causal
+class). -/
+def tileStep (P : Core) (st : State) (t : Nat) : State := tileStepV P.steps P.tbits P.row P.d P.visible st t
 
 /-- `spec.merge`: the running state `a` with the finished chunk `b`. -/
 def merge (a b : State) : State :=
@@ -221,6 +239,222 @@ theorem noncausal_output_ignores_position (P : Params) (h : P.causal = false) (p
     output { P with p := p, win := win } = output P := by
   simp [output, Params.core, Params.L, Params.lo, LMode, loMode, h]
 
+/-! ## The LSE member (`spec.lse_term`) -/
+
+/-- `lse2 = add(mul(m, c), lg2(l))` as `term.sexpr` prints it (`lg2` is the opaque primitive `(op:lg2 l)`; the commutative
+`add` sorts its operands). -/
+def lse2Sexpr (st : State) : String :=
+  let (p, q) := sortPair (ATerm.mul st.m c).sexpr s!"(op:lg2 {st.l.sexpr})"
+  s!"(add {p} {q})"
+
+/-- `fp32(ln 2)` as the Python printer spells the constant. -/
+def ln2Const : String := "(const 0.6931471824645996)"
+
+/-- `lse_e = mul(lse2, LN2)`. -/
+def lseESexpr (st : State) : String :=
+  let (p, q) := sortPair (lse2Sexpr st) ln2Const
+  s!"(mul {p} {q})"
+
+def lse2 (P : Params) : String := lse2Sexpr (fused P.core)
+def lseE (P : Params) : String := lseESexpr (fused P.core)
+
+/-! ## One `(m, l)` for every output column and the LSE
+
+The statistics of the fold never read the output column: `tileStep` forms `m'` and `l'` from the scores (functions of
+`steps`, `T`, the visible range, `row`) and the previous `(m, l)`, and `merge` forms them from the two states' `(m, l)`. So the
+output columns of a row and its LSE are normalised by one pair whatever the column, the LSE is the same string for every
+column's parameters, and `output` -- which has no LSE parameter -- is the same term whether or not the LSE is requested. -/
+
+/-- A row's dataflow data, and its parameters, with another output column. -/
+def Core.withD (G : Core) (d : Nat) : Core := { G with d := d }
+def Params.withD (P : Params) (d : Nat) : Params := { P with d := d }
+
+theorem Params.withD_core (P : Params) (d : Nat) : (P.withD d).core = P.core.withD d := rfl
+
+theorem tileStep_ml (G : Core) (d : Nat) (st st' : State) (hm : st.m = st'.m) (hl : st.l = st'.l) (t : Nat) :
+    (tileStep (G.withD d) st t).m = (tileStep G st' t).m ∧ (tileStep (G.withD d) st t).l = (tileStep G st' t).l := by
+  simp only [tileStep, tileStepV, Core.withD, Core.visible, hm, hl, and_self]
+
+theorem tiles_ml (G : Core) (d : Nat) (ts : List Nat) (st st' : State) (hm : st.m = st'.m) (hl : st.l = st'.l) :
+    (ts.foldl (tileStep (G.withD d)) st).m = (ts.foldl (tileStep G) st').m ∧
+    (ts.foldl (tileStep (G.withD d)) st).l = (ts.foldl (tileStep G) st').l := by
+  induction ts generalizing st st' with
+  | nil => exact ⟨hm, hl⟩
+  | cons t ts ih =>
+    simp only [List.foldl]
+    have h := tileStep_ml G d st st' hm hl t
+    exact ih _ _ h.1 h.2
+
+theorem chunkState_ml (G : Core) (d j : Nat) :
+    (chunkState (G.withD d) j).m = (chunkState G j).m ∧ (chunkState (G.withD d) j).l = (chunkState G j).l := by
+  unfold chunkState
+  have ht : (G.withD d).tilesOfChunk j = G.tilesOfChunk j := rfl
+  rw [ht]
+  exact tiles_ml G d _ initState initState rfl rfl
+
+theorem merge_ml (a a' b b' : State) (ham : a.m = a'.m) (hal : a.l = a'.l) (hbm : b.m = b'.m) (hbl : b.l = b'.l) :
+    (merge a b).m = (merge a' b').m ∧ (merge a b).l = (merge a' b').l := by
+  simp only [merge, ham, hal, hbm, hbl, and_self]
+
+theorem chunks_ml (G : Core) (d : Nat) (js : List Nat) (acc acc' : State) (hm : acc.m = acc'.m) (hl : acc.l = acc'.l) :
+    (js.foldl (fun a j => merge a (chunkState (G.withD d) j)) acc).m = (js.foldl (fun a j => merge a (chunkState G j)) acc').m ∧
+    (js.foldl (fun a j => merge a (chunkState (G.withD d) j)) acc).l = (js.foldl (fun a j => merge a (chunkState G j)) acc').l := by
+  induction js generalizing acc acc' with
+  | nil => exact ⟨hm, hl⟩
+  | cons j js ih =>
+    simp only [List.foldl]
+    have hc := chunkState_ml G d j
+    have h := merge_ml acc acc' (chunkState (G.withD d) j) (chunkState G j) hm hl hc.1 hc.2
+    exact ih _ _ h.1 h.2
+
+theorem coreStats_independent_of_column (G : Core) (d : Nat) :
+    (fused (G.withD d)).m = (fused G).m ∧ (fused (G.withD d)).l = (fused G).l := by
+  unfold fused
+  have hc : (G.withD d).presentChunks = G.presentChunks := rfl
+  rw [hc]
+  exact chunks_ml G d _ initState initState rfl rfl
+
+/-- **One pair `(m, l)` for the whole row**, in both mask modes: the final statistics do not depend on the output column. -/
+theorem stats_independent_of_column (P : Params) (d : Nat) :
+    (fused (P.withD d).core).m = (fused P.core).m ∧ (fused (P.withD d).core).l = (fused P.core).l := by
+  rw [Params.withD_core]
+  exact coreStats_independent_of_column P.core d
+
+/-- The LSE member of every column's parameters is the same string: it reads the row's one `(m, l)`. -/
+theorem lse_independent_of_column (P : Params) (d : Nat) : lse2 (P.withD d) = lse2 P := by
+  unfold lse2 lse2Sexpr
+  rw [(stats_independent_of_column P d).1, (stats_independent_of_column P d).2]
+
+theorem lseE_independent_of_column (P : Params) (d : Nat) : lseE (P.withD d) = lseE P := by
+  unfold lseE lseESexpr lse2Sexpr
+  rw [(stats_independent_of_column P d).1, (stats_independent_of_column P d).2]
+
+/-- Under the causal class the request's key count does not reach the LSE (only the position and the window do). -/
+theorem causal_lse_ignores_kvLen (P : Params) (h : P.causal = true) (k : Nat) :
+    lse2 { P with kvLen := k } = lse2 P ∧ lseE { P with kvLen := k } = lseE P := by
+  simp [lse2, lseE, Params.core, Params.L, Params.lo, LMode, loMode, h]
+
+/-- Under the non-causal class the position and the window do not reach the LSE: every query row of a request reads the
+same visible keys, so its LSE depends on the request's key count, its head and its own query (the row identity) alone. -/
+theorem noncausal_lse_ignores_position (P : Params) (h : P.causal = false) (p : Nat) (win : Int) :
+    lse2 { P with p := p, win := win } = lse2 P ∧ lseE { P with p := p, win := win } = lseE P := by
+  simp [lse2, lseE, Params.core, Params.L, Params.lo, LMode, loMode, h]
+
+/-- The LSE of the init state: `mul(-inf, c)` and `lg2(+0)`, both `-inf` on the device for the class's `c > 0`. No row of
+either class is empty (the planner requires `kv_len >= q_len` under the causal class and a key for every request with
+query tokens under the non-causal one), so this is the term's value at the fold's start only. -/
+theorem lse_init : lse2Sexpr initState = "(add (mul (const -inf) (sym c)) (op:lg2 (const 0.0)))" := by decide
+
+/-! ## Attention sinks (`spec.sink_merge`)
+
+A call with sinks appends, per head, one virtual key to the softmax denominator: logit `sink` (natural-log units of the
+scaled score, so `mul(sink, fp32(log2 e))` in the fold's base-2 units; the scale `c` is not applied to it), value zero. It
+is one step on the row's FINAL state, after the chunk fold: `ms = mul(m, c)`, `s2 = mul(sink, LOG2E)`,
+`m' = fmax(ms, s2)`, `nm = mul(m', -1)`, `a = ex2(add(ms, nm))`, `b = ex2(add(s2, nm))`, `l' = fma(l, a, b)`. The tile
+steps, the chunk states and the chunk merges are those of the class without sinks: `sinkMerge` is applied to the row's
+final state (`fused P.core`) and to nothing else, whatever the mask mode: under the non-causal class the sink joins the
+request's keys `[0, kvLen)`. -/
+
+def sink : ATerm := .sym "sink"
+/-- `fp32(log2 e)` as the Python printer spells the constant. -/
+def log2e : ATerm := .const "1.4426950216293335"
+
+/-- The row's statistics after the sink step: the maximum over the keys and the sink in scaled base-2 units, the sum
+relative to it, and the rescale `a` of the keys' accumulator. -/
+structure SinkState where
+  m : ATerm
+  l : ATerm
+  a : ATerm
+  deriving DecidableEq, Repr, Inhabited
+
+/-- `spec.sink_merge`. -/
+def sinkMerge (st : State) : SinkState :=
+  let ms := ATerm.mul st.m c
+  let s2 := ATerm.mul sink log2e
+  let m := ATerm.fmax ms s2
+  let nm := ATerm.mul m (.const "-1.0")
+  let a := ATerm.ex2 (.add ms nm)
+  let b := ATerm.ex2 (.add s2 nm)
+  ⟨m, .fma st.l a b, a⟩
+
+/-- `spec.output_elem_sink`: the epilogue with the normaliser `mul(a, div(1, l'))` in the place of `div(1, l)`. -/
+def epilogueSink (st : State) : ATerm :=
+  let sk := sinkMerge st
+  .cvt "bf16" (.add (.mul st.o (.mul sk.a (.div (.const "1.0") sk.l))) (.const "0.0"))
+
+def outputSink (P : Params) : ATerm := epilogueSink (fused P.core)
+
+/-- `spec.lse_term_sink`: `add(m', lg2(l'))`; `m'` is in scaled units already. -/
+def lse2SinkSexpr (st : State) : String :=
+  let sk := sinkMerge st
+  let (p, q) := sortPair sk.m.sexpr s!"(op:lg2 {sk.l.sexpr})"
+  s!"(add {p} {q})"
+
+def lseESinkSexpr (st : State) : String :=
+  let (p, q) := sortPair (lse2SinkSexpr st) ln2Const
+  s!"(mul {p} {q})"
+
+def lse2Sink (P : Params) : String := lse2SinkSexpr (fused P.core)
+def lseESink (P : Params) : String := lseESinkSexpr (fused P.core)
+
+/-- The sink step reads the row's `(m, l)` alone. -/
+theorem sinkMerge_ml (st st' : State) (hm : st.m = st'.m) (hl : st.l = st'.l) : sinkMerge st = sinkMerge st' := by
+  simp only [sinkMerge, hm, hl]
+
+/-- **One sink step per row**: every output column of a row is normalised by the same merged statistics. -/
+theorem sinkStats_independent_of_column (P : Params) (d : Nat) :
+    sinkMerge (fused (P.withD d).core) = sinkMerge (fused P.core) :=
+  sinkMerge_ml _ _ (stats_independent_of_column P d).1 (stats_independent_of_column P d).2
+
+theorem lseSink_independent_of_column (P : Params) (d : Nat) :
+    lse2Sink (P.withD d) = lse2Sink P ∧ lseESink (P.withD d) = lseESink P := by
+  unfold lse2Sink lseESink lseESinkSexpr lse2SinkSexpr
+  rw [sinkStats_independent_of_column P d]
+  exact ⟨rfl, rfl⟩
+
+/-- The member without sinks is the term it was: its epilogue reads the fold's state and no sink. -/
+theorem output_without_sinks (P : Params) : output P = epilogue (fused P.core) := rfl
+
+/-- The sink step is taken on the fold's final state, the one the class without sinks normalises. -/
+theorem outputSink_of_final_state (P : Params) : outputSink P = epilogueSink (fused P.core) := rfl
+
+/-- **The sink member is another class**: the same row with and without the step is a different term (a toy row, decided). -/
+theorem output_depends_on_sink :
+    outputSink ⟨1, 2, 8, 9, -1, 0, 0, true, 10⟩ ≠ output ⟨1, 2, 8, 9, -1, 0, 0, true, 10⟩ := by native_decide
+
+/-- The same under the non-causal class (the row of `output_depends_on_mode`). -/
+theorem output_depends_on_sink_noncausal :
+    outputSink ⟨1, 2, 8, 9, -1, 0, 0, false, 12⟩ ≠ output ⟨1, 2, 8, 9, -1, 0, 0, false, 12⟩ := by native_decide
+
+/-- Under the causal class the request's key count does not reach the sink member. -/
+theorem causal_sink_ignores_kvLen (P : Params) (h : P.causal = true) (k : Nat) :
+    outputSink { P with kvLen := k } = outputSink P ∧ lse2Sink { P with kvLen := k } = lse2Sink P ∧
+    lseESink { P with kvLen := k } = lseESink P := by
+  simp [outputSink, lse2Sink, lseESink, Params.core, Params.L, Params.lo, LMode, loMode, h]
+
+/-- Under the non-causal class the position and the window do not reach the sink member: the sink joins the request's key
+set, the same for every query row of the request. -/
+theorem noncausal_sink_ignores_position (P : Params) (h : P.causal = false) (p : Nat) (win : Int) :
+    outputSink { P with p := p, win := win } = outputSink P ∧ lse2Sink { P with p := p, win := win } = lse2Sink P ∧
+    lseESink { P with p := p, win := win } = lseESink P := by
+  simp [outputSink, lse2Sink, lseESink, Params.core, Params.L, Params.lo, LMode, loMode, h]
+
+/-- **The members of the two classes are different terms**: the LSE and the sink member of the token at position 9 of a
+request with 12 keys under the causal and the non-causal class (toy rows, decided), hence their own receipts per mode. -/
+theorem lse_depends_on_mode :
+    lse2 ⟨1, 2, 8, 9, -1, 0, 0, true, 12⟩ ≠ lse2 ⟨1, 2, 8, 9, -1, 0, 0, false, 12⟩ := by native_decide
+
+theorem sink_depends_on_mode :
+    outputSink ⟨1, 2, 8, 9, -1, 0, 0, true, 12⟩ ≠ outputSink ⟨1, 2, 8, 9, -1, 0, 0, false, 12⟩ ∧
+    lse2Sink ⟨1, 2, 8, 9, -1, 0, 0, true, 12⟩ ≠ lse2Sink ⟨1, 2, 8, 9, -1, 0, 0, false, 12⟩ := by native_decide
+
+/-- The sink step at the fold's init state: a row without keys would hold the sink alone (`mul(-inf, c) = -inf` for the
+class's `c > 0`, so `m' = s2`, `a = ex2(-inf) = +0`, `b = ex2(+0) = 1`, `l' = 1` on the device). -/
+theorem sinkMerge_init :
+    (sinkMerge initState).m = ATerm.fmax (.mul (.const "-inf") c) (.mul sink log2e) ∧
+    (sinkMerge initState).l = ATerm.fma (.const "0.0") (sinkMerge initState).a
+      (.ex2 (.add (.mul sink log2e) (.mul (sinkMerge initState).m (.const "-1.0")))) := ⟨rfl, rfl⟩
+
 /-! ## The split kernel: one chunk per CTA, an index-addressed workspace, the fixup fold -/
 
 /-- Slot `j` of the workspace holds chunk `j`'s state, whatever CTA `σ` computed it on. -/
@@ -237,6 +471,33 @@ for every unit kind, ring depth and grid the planner may choose). -/
 theorem splitKernel_eq_fused (P : Params) (σ : Nat → Nat) : splitKernel P σ = output P := rfl
 
 theorem splitKernel_assignment_irrelevant (P : Params) (σ τ : Nat → Nat) : splitKernel P σ = splitKernel P τ := rfl
+
+/-- The split kernel's LSE: the member of the state the fixup folds (the fixup kernel and the in-kernel fold alike). -/
+def splitLse2 (P : Params) (σ : Nat → Nat) : String := lse2Sexpr (fixup (workspace P σ) P.presentChunks)
+def splitLseE (P : Params) (σ : Nat → Nat) : String := lseESexpr (fixup (workspace P σ) P.presentChunks)
+
+/-- **The split kernel's LSE is the fused one**, for every assignment of chunks to CTAs. -/
+theorem splitLse_eq_fused (P : Params) (σ : Nat → Nat) : splitLse2 P σ = lse2 P ∧ splitLseE P σ = lseE P := ⟨rfl, rfl⟩
+
+/-- The split kernel under sinks: the partial rows carry no sink (`workspace` holds the chunk states of the class without
+sinks); the fold that completes the row takes the step once. -/
+def splitKernelSink (P : Params) (σ : Nat → Nat) : ATerm := epilogueSink (fixup (workspace P σ) P.presentChunks)
+def splitLse2Sink (P : Params) (σ : Nat → Nat) : String := lse2SinkSexpr (fixup (workspace P σ) P.presentChunks)
+def splitLseESink (P : Params) (σ : Nat → Nat) : String := lseESinkSexpr (fixup (workspace P σ) P.presentChunks)
+
+/-- **The sink step does not depend on where the row is completed**: the split kernel (the fixup kernel or the in-kernel
+fold) computes the fused unit's sink member, output and LSE, for every assignment of chunks to CTAs. -/
+theorem splitKernelSink_eq_fused (P : Params) (σ : Nat → Nat) : splitKernelSink P σ = outputSink P := rfl
+
+theorem splitLseSink_eq_fused (P : Params) (σ : Nat → Nat) :
+    splitLse2Sink P σ = lse2Sink P ∧ splitLseESink P σ = lseESink P := ⟨rfl, rfl⟩
+
+/-- A sink merged into a chunk's partial instead would be another term: the step is not a chunk merge that could be
+taken early (stated on symbolic states, decided). -/
+theorem sink_not_in_partials :
+    let a : State := ⟨.sym "ma", .sym "la", .sym "oa"⟩
+    let b : State := ⟨.sym "mb", .sym "lb", .sym "ob"⟩
+    (sinkMerge (merge a b)).l ≠ (merge ⟨(sinkMerge a).m, (sinkMerge a).l, a.o⟩ b).l := by decide
 
 /-- The merge is not associative as a dataflow: a CTA may hold exactly one chunk or all of them. A
 unit covering a proper prefix merged with a later state would compute a different term. -/
@@ -286,6 +547,68 @@ theorem prefill_decode_agree_noncausal (steps tbits C : Nat) (win : Int) (d : Na
       = rowOutput false steps tbits C win d (prefillRow kv_len q_len' j h row) := by
   unfold rowOutput prefillRow
   simp [output, Params.core, Params.L, Params.lo, LMode, loMode]
+
+/-- The LSE member of a launch row under the class of mask mode `causal` (base 2; the base-e member is its `mul` by the
+constant). -/
+def rowLse (causal : Bool) (steps tbits C : Nat) (win : Int) (r : Row) : String :=
+  lse2 ⟨steps, tbits, C, r.p, win, r.row, 0, causal, r.kvLen⟩
+
+/-- **Prefill == decode for the LSE (R4), causal class**, as for the output. -/
+theorem lse_prefill_decode_agree (steps tbits C : Nat) (win : Int) (kv_len q_len i h row : Nat)
+    (_hi : i < q_len) (_hq : q_len ≤ kv_len) :
+    rowLse true steps tbits C win (prefillRow kv_len q_len i h row)
+      = rowLse true steps tbits C win (decodeRow (kv_len - q_len + i + 1) h row) := by
+  unfold rowLse prefillRow decodeRow
+  simp [lse2, Params.core, Params.L, Params.lo, LMode, loMode]
+
+/-- **Prefill == multi-token decode for the LSE (R4), non-causal class**: every token of a request with `kv_len` keys has
+the LSE of its own query over the same key set, whichever token of whichever query length it is. -/
+theorem lse_prefill_decode_agree_noncausal (steps tbits C : Nat) (win : Int) (kv_len q_len q_len' i j h row : Nat) :
+    rowLse false steps tbits C win (prefillRow kv_len q_len i h row)
+      = rowLse false steps tbits C win (prefillRow kv_len q_len' j h row) := by
+  unfold rowLse prefillRow
+  simp [lse2, Params.core, Params.L, Params.lo, LMode, loMode]
+
+/-- **Batch invariance of the LSE (R2)**: equal rows give equal LSE terms whatever the batch (both classes). -/
+theorem lse_batch_invariance (causal : Bool) (steps tbits C : Nat) (win : Int) {M₁ M₂ : Nat}
+    (rows₁ : Fin M₁ → Row) (rows₂ : Fin M₂ → Row) (r₁ : Fin M₁) (r₂ : Fin M₂) (h : rows₁ r₁ = rows₂ r₂) :
+    rowLse causal steps tbits C win (rows₁ r₁) = rowLse causal steps tbits C win (rows₂ r₂) := by
+  rw [h]
+
+/-- The sink member of a launch row under the class of mask mode `causal`: its output and its base-2 LSE. The row's head
+selects the sink value; in the term it is the leaf `sink`, like the row's own Q / K / V leaves. -/
+def rowOutputSink (causal : Bool) (steps tbits C : Nat) (win : Int) (d : Nat) (r : Row) : ATerm :=
+  outputSink ⟨steps, tbits, C, r.p, win, r.row, d, causal, r.kvLen⟩
+def rowLseSink (causal : Bool) (steps tbits C : Nat) (win : Int) (r : Row) : String :=
+  lse2Sink ⟨steps, tbits, C, r.p, win, r.row, 0, causal, r.kvLen⟩
+
+/-- **Prefill == decode with sinks (R4), causal class**, output and LSE. -/
+theorem sink_prefill_decode_agree (steps tbits C : Nat) (win : Int) (d : Nat) (kv_len q_len i h row : Nat)
+    (_hi : i < q_len) (_hq : q_len ≤ kv_len) :
+    rowOutputSink true steps tbits C win d (prefillRow kv_len q_len i h row)
+      = rowOutputSink true steps tbits C win d (decodeRow (kv_len - q_len + i + 1) h row) ∧
+    rowLseSink true steps tbits C win (prefillRow kv_len q_len i h row)
+      = rowLseSink true steps tbits C win (decodeRow (kv_len - q_len + i + 1) h row) := by
+  unfold rowOutputSink rowLseSink prefillRow decodeRow
+  simp [outputSink, lse2Sink, Params.core, Params.L, Params.lo, LMode, loMode]
+
+/-- **Prefill == multi-token decode with sinks (R4), non-causal class**, output and LSE. -/
+theorem sink_prefill_decode_agree_noncausal (steps tbits C : Nat) (win : Int) (d : Nat)
+    (kv_len q_len q_len' i j h row : Nat) :
+    rowOutputSink false steps tbits C win d (prefillRow kv_len q_len i h row)
+      = rowOutputSink false steps tbits C win d (prefillRow kv_len q_len' j h row) ∧
+    rowLseSink false steps tbits C win (prefillRow kv_len q_len i h row)
+      = rowLseSink false steps tbits C win (prefillRow kv_len q_len' j h row) := by
+  unfold rowOutputSink rowLseSink prefillRow
+  simp [outputSink, lse2Sink, Params.core, Params.L, Params.lo, LMode, loMode]
+
+/-- **Batch invariance with sinks (R2)**: equal rows give equal outputs and LSEs whatever the batch (both classes). -/
+theorem sink_batch_invariance (causal : Bool) (steps tbits C : Nat) (win : Int) (d : Nat) {M₁ M₂ : Nat}
+    (rows₁ : Fin M₁ → Row) (rows₂ : Fin M₂ → Row) (r₁ : Fin M₁) (r₂ : Fin M₂) (h : rows₁ r₁ = rows₂ r₂) :
+    rowOutputSink causal steps tbits C win d (rows₁ r₁) = rowOutputSink causal steps tbits C win d (rows₂ r₂) ∧
+    rowLseSink causal steps tbits C win (rows₁ r₁) = rowLseSink causal steps tbits C win (rows₂ r₂) := by
+  rw [h]
+  exact ⟨rfl, rfl⟩
 
 /-- The launch applies the per-row term to every row; there is no batch parameter inside. -/
 def launch (causal : Bool) (M : Nat) (rows : Fin M → Row) (steps tbits C : Nat) (win : Int) (d : Nat) (r : Fin M) : ATerm :=
@@ -385,8 +708,309 @@ theorem config_invariance (b₁ b₂ : Config) (f₁ f₂ : Bool) (P : Params) (
     kernel b₁ f₁ P σ = kernel b₂ f₂ P τ := by
   rw [kernel_eq_output, kernel_eq_output]
 
+/-- A row's output under a configuration in a call with sinks: the fused fold or the split kernel, then the one sink step. -/
+def kernelSink (b : Config) (fusedAuto : Bool) (P : Params) (σ : Nat → Nat) : ATerm :=
+  if b.policy == 2 || (b.policy == 0 && fusedAuto) then outputSink P else splitKernelSink P σ
+
+/-- **Configuration invariance with sinks (R3)**. -/
+theorem sink_config_invariance (b₁ b₂ : Config) (f₁ f₂ : Bool) (P : Params) (σ τ : Nat → Nat) :
+    kernelSink b₁ f₁ P σ = kernelSink b₂ f₂ P τ := by
+  have h : ∀ (b : Config) (f : Bool) (ρ : Nat → Nat), kernelSink b f P ρ = outputSink P := by
+    intro b f ρ
+    unfold kernelSink
+    split <;> rfl
+  rw [h, h]
+
 theorem space_invariant (space : List Config) :
     ∀ b₁ ∈ space, ∀ b₂ ∈ space, ∀ (f₁ f₂ : Bool) (P : Params) (σ τ : Nat → Nat), kernel b₁ f₁ P σ = kernel b₂ f₂ P τ :=
   fun b₁ _ b₂ _ f₁ f₂ P σ τ => config_invariance b₁ b₂ f₁ f₂ P σ τ
+
+/-! ## Rows stated by their visible set: the one formulation behind every mask mode
+
+What a row sees is the only thing in which the attention classes differ (`spec.MASK_MODES`): the causal keys of its position,
+every key of its request (non-causal), the causal keys united with a key range, or an explicit key set. The dataflow reads the row's visible set alone -- the tile step `tileStepV`,
+the per-chunk fold, the merge and the epilogue below take `vis` and one bound `L` past the last key the row may see -- so it is
+stated ONCE here, and every class is an instance of it: `Params.toV` (causal: `vis k = lo ≤ k ∧ k < p + 1`; non-causal:
+`vis k = k < kvLen`, `noncausal_toV`), `MParams.toV` (explicit key set),
+`AttnR.Params.toV` (`AttentionRanges.lean`: causal keys united with a range). A key outside the set is an absent leaf; a tile
+or a chunk without a visible key is dropped; a row without one outputs `cvt_bf16(+0)` (`spec.output_elem_or_zero`: a declared
+rule; the kernels take it from the row's own `l`). The theorems that hold for every way of stating the set -- split kernel ==
+fused, configuration invariance, the launch model's batch / permutation / sub-batch invariance and row locality -- are proved
+here once; the instances only say which set a row has. Two rows with the same visible set have the same term whatever mode
+stated it (`vOutput` is a function of the `VParams`), which is how a causal-range key set is the causal row, an all-ones key
+set and a whole-request key range are the non-causal row, and a `causal ∪ [a, b)` key set is the ranged row. -/
+
+/-- One logical row by its visible set: head dim as `steps = D/16`, tile `T = 2^tbits`, chunk `C`, the predicate `vis` over
+the absolute key index and `L`, one past the last key the row may see (the chunks `[0, ⌈L / C⌉)` are the candidates), the row
+id of the Q leaves, the output column `d`. -/
+structure VParams where
+  steps : Nat
+  tbits : Nat
+  C : Nat
+  L : Nat
+  vis : Nat → Bool
+  row : Nat
+  d : Nat
+
+def tilePresentV (tbits : Nat) (vis : Nat → Bool) (t : Nat) : Bool :=
+  (List.range (2 ^ tbits)).any (fun i => vis (t * 2 ^ tbits + i))
+
+def tilesOfChunkV (tbits C : Nat) (vis : Nat → Bool) (j : Nat) : List Nat :=
+  ((List.range (C / 2 ^ tbits)).map (fun i => j * (C / 2 ^ tbits) + i)).filter (tilePresentV tbits vis)
+
+def presentChunksV (tbits C L : Nat) (vis : Nat → Bool) : List Nat :=
+  (List.range ((L + C - 1) / C)).filter (fun j => !(tilesOfChunkV tbits C vis j).isEmpty)
+
+def VParams.tilesOfChunk (P : VParams) (j : Nat) : List Nat := tilesOfChunkV P.tbits P.C P.vis j
+def VParams.presentChunks (P : VParams) : List Nat := presentChunksV P.tbits P.C P.L P.vis
+
+/-- The per-chunk fold: the present tiles of chunk `j`, ascending, from the init state. -/
+def vChunkState (P : VParams) (j : Nat) : State :=
+  (P.tilesOfChunk j).foldl (tileStepV P.steps P.tbits P.row P.d P.vis) initState
+
+/-- The fused path: present chunks merged in index order from the init state. -/
+def vFused (P : VParams) : State := P.presentChunks.foldl (fun acc j => merge acc (vChunkState P j)) initState
+
+/-- The term of a row with a visible key. -/
+def vTerm (P : VParams) : ATerm := epilogue (vFused P)
+
+/-- The output of a row without a visible key. -/
+def zeroOut : ATerm := .cvt "bf16" (.const "0.0")
+
+/-- `AttentionSpec.output` of a row stated by its visible set. -/
+def vOutput (P : VParams) : ATerm := if P.presentChunks.isEmpty then zeroOut else vTerm P
+
+/-- The split kernel: every chunk's state in its workspace slot whatever CTA `σ` computed it on, the present slots folded in
+index order. ONE rule for which slots are present, for every mask mode whose keys are data: a slot is present when its state
+is not the init state (the row had a visible key in the chunk) -- the list `presentChunks`, and the rule the fused path's
+merge follows. -/
+def vSplitKernel (P : VParams) (_σ : Nat → Nat) : ATerm :=
+  if P.presentChunks.isEmpty then zeroOut else epilogue (fixup (fun j => vChunkState P j) P.presentChunks)
+
+theorem vSplitKernel_eq_fused (P : VParams) (σ : Nat → Nat) : vSplitKernel P σ = vOutput P := rfl
+
+/-- A row without a present chunk outputs `+0`. -/
+theorem v_empty_row (P : VParams) (h : P.presentChunks = []) : vOutput P = zeroOut := by
+  simp [vOutput, h]
+
+/-- A row with a present chunk has the plain term: the `+0` rule is inert for it. -/
+theorem vOutput_eq_term (P : VParams) (h : P.presentChunks ≠ []) : vOutput P = vTerm P := by
+  simp [vOutput, h]
+
+/-- A row's output under a configuration, as `kernel` for the causal class. -/
+def vKernel (b : Config) (fusedAuto : Bool) (P : VParams) (σ : Nat → Nat) : ATerm :=
+  if b.policy == 2 || (b.policy == 0 && fusedAuto) then vOutput P else vSplitKernel P σ
+
+/-- **Configuration invariance (R3)**, for every way of stating the visible set. -/
+theorem v_config_invariance (b₁ b₂ : Config) (f₁ f₂ : Bool) (P : VParams) (σ τ : Nat → Nat) :
+    vKernel b₁ f₁ P σ = vKernel b₂ f₂ P τ := by
+  unfold vKernel
+  split <;> split <;> rfl
+
+/-- A row whose visible keys are a range `[lo, L)` as a visible-set row. -/
+def Core.toV (G : Core) : VParams := ⟨G.steps, G.tbits, G.C, G.L, visibleR G.lo G.L, G.row, G.d⟩
+
+/-- The causal or non-causal row as a visible-set row. -/
+def Params.toV (P : Params) : VParams := P.core.toV
+
+/-- **The causal and the non-causal class are the visible-set formulation at their key ranges**: the same term, by
+definition. -/
+theorem range_row_is_visible_set_row (P : Params) : output P = vTerm P.toV := rfl
+
+/-- The causal row's visible set: the causal keys of its position, up to `p + 1`. -/
+theorem causal_toV (P : Params) (h : P.causal = true) :
+    P.toV = ⟨P.steps, P.tbits, P.C, P.p + 1, visibleG P.p P.win, P.row, P.d⟩ := by
+  simp [Params.toV, Core.toV, Params.core, Params.L, Params.lo, LMode, loMode, h, visibleG]
+
+/-- **The non-causal row is the visible-set row with `vis k = k < kvLen`**: every key of its request, whatever its position. -/
+theorem noncausal_toV (P : Params) (h : P.causal = false) :
+    P.toV = ⟨P.steps, P.tbits, P.C, P.kvLen, fun k => decide (k < P.kvLen), P.row, P.d⟩ := by
+  have hv : visibleR 0 P.kvLen = fun k => decide (k < P.kvLen) := by
+    funext k
+    simp [visibleR]
+  simp [Params.toV, Core.toV, Params.core, Params.L, Params.lo, LMode, loMode, h, hv]
+
+theorem noncausal_row_is_visible_set_row (P : Params) (h : P.causal = false) :
+    output P = vTerm ⟨P.steps, P.tbits, P.C, P.kvLen, fun k => decide (k < P.kvLen), P.row, P.d⟩ := by
+  rw [← noncausal_toV P h]
+  rfl
+
+/-! ### The launch model, once for every per-row term
+
+A launch applies a per-row term `out` to every row; a row's data (`α`: its position, its key set, its range, its head, its
+identity) is all that enters. The causal and the non-causal class's `launch` above is this at `rowOutput`; the two classes whose keys are data
+instantiate it below and in `AttentionRanges.lean`. -/
+
+def launchOf {α : Type} (out : α → ATerm) (M : Nat) (rows : Fin M → α) (r : Fin M) : ATerm := out (rows r)
+
+/-- **Batch invariance (R2)**: equal rows give equal outputs whatever the batch size, the row's place or its neighbours. -/
+theorem launchOf_batch_invariance {α : Type} (out : α → ATerm) {M₁ M₂ : Nat}
+    (rows₁ : Fin M₁ → α) (rows₂ : Fin M₂ → α) (r₁ : Fin M₁) (r₂ : Fin M₂) (h : rows₁ r₁ = rows₂ r₂) :
+    launchOf out M₁ rows₁ r₁ = launchOf out M₂ rows₂ r₂ := by
+  simp only [launchOf, h]
+
+/-- **Row locality**: two launches that agree on row `r` agree on its output, whatever the data of every other row. -/
+theorem launchOf_row_locality {α : Type} (out : α → ATerm) {M : Nat} (rows rows' : Fin M → α) (r : Fin M)
+    (h : rows r = rows' r) : launchOf out M rows r = launchOf out M rows' r :=
+  launchOf_batch_invariance out rows rows' r r h
+
+theorem launchOf_permutation_invariance {α : Type} (out : α → ATerm) {M : Nat} (rows : Fin M → α) (σ : Fin M → Fin M)
+    (r : Fin M) : launchOf out M (rows ∘ σ) r = launchOf out M rows (σ r) := rfl
+
+theorem launchOf_subbatch_invariance {α : Type} (out : α → ATerm) {M k : Nat} (rows : Fin M → α) (sel : Fin k → Fin M)
+    (i : Fin k) : launchOf out k (rows ∘ sel) i = launchOf out M rows (sel i) := rfl
+
+/-- The causal and the non-causal launch are the launch model at their per-row term. -/
+theorem launch_is_launchOf (causal : Bool) (M : Nat) (rows : Fin M → Row) (steps tbits C : Nat) (win : Int) (d : Nat)
+    (r : Fin M) : launch causal M rows steps tbits C win d r = launchOf (rowOutput causal steps tbits C win d) M rows r := rfl
+
+/-! ## The explicit-key-set class (custom masks): `attention.bf16.mask`
+
+A row's visible keys are DATA: a list of key bits over its request's keys `[0, keys.length)` (FlashInfer's `custom_mask` row,
+ANDed with the window by the wrapper). The class is the visible-set formulation at that list (`MParams.toV`): the term is a
+function of the row's own key set; no other row's set, and nothing of the batch, appears in `maskOutput`. -/
+
+/-- The fixed data of one row of the explicit-key-set class: head dim as `steps = D/16`, tile `T = 2^tbits`, chunk `C`, the
+row's key bits over `[0, keys.length)`, the row id of the Q leaves, the output column `d`. -/
+structure MParams where
+  steps : Nat
+  tbits : Nat
+  C : Nat
+  keys : List Bool
+  row : Nat
+  d : Nat
+
+def MParams.T (P : MParams) : Nat := 2 ^ P.tbits
+def MParams.visible (P : MParams) (k : Nat) : Bool := P.keys.getD k false
+/-- The key-set row as a visible-set row. -/
+def MParams.toV (P : MParams) : VParams := ⟨P.steps, P.tbits, P.C, P.keys.length, P.visible, P.row, P.d⟩
+def MParams.presentChunks (P : MParams) : List Nat := P.toV.presentChunks
+
+/-- `AttentionSpec.output` of a row with an explicit key set. -/
+def maskOutput (P : MParams) : ATerm := vOutput P.toV
+
+/-- The split kernel of the class (`vSplitKernel`). -/
+def mSplitKernel (P : MParams) (σ : Nat → Nat) : ATerm := vSplitKernel P.toV σ
+
+theorem mSplitKernel_eq_fused (P : MParams) (σ : Nat → Nat) : mSplitKernel P σ = maskOutput P := rfl
+
+/-- A row without a present chunk outputs `+0`. -/
+theorem mask_empty_row (P : MParams) (h : P.presentChunks = []) : maskOutput P = zeroOut := v_empty_row P.toV h
+
+/-- A row of a launch of the class: its own key bits, its head, its row id. -/
+structure MRow where
+  keys : List Bool
+  h : Nat
+  row : Nat
+  deriving DecidableEq, Repr
+
+def mRowOutput (steps tbits C d : Nat) (r : MRow) : ATerm := maskOutput ⟨steps, tbits, C, r.keys, r.row, d⟩
+
+/-- The launch applies the per-row term to every row: each row brings its own key set, there is no batch parameter inside. -/
+def mLaunch (M : Nat) (rows : Fin M → MRow) (steps tbits C d : Nat) (r : Fin M) : ATerm :=
+  launchOf (mRowOutput steps tbits C d) M rows r
+
+/-- **Batch invariance (R2)** with per-row key sets (`launchOf_batch_invariance`). -/
+theorem mask_batch_invariance (steps tbits C d : Nat) {M₁ M₂ : Nat}
+    (rows₁ : Fin M₁ → MRow) (rows₂ : Fin M₂ → MRow) (r₁ : Fin M₁) (r₂ : Fin M₂) (h : rows₁ r₁ = rows₂ r₂) :
+    mLaunch M₁ rows₁ steps tbits C d r₁ = mLaunch M₂ rows₂ steps tbits C d r₂ :=
+  launchOf_batch_invariance _ rows₁ rows₂ r₁ r₂ h
+
+/-- **A row's output depends on its own key set alone** (`launchOf_row_locality`). -/
+theorem mask_row_locality (steps tbits C d : Nat) {M : Nat} (rows rows' : Fin M → MRow) (r : Fin M) (h : rows r = rows' r) :
+    mLaunch M rows steps tbits C d r = mLaunch M rows' steps tbits C d r :=
+  launchOf_row_locality _ rows rows' r h
+
+theorem mask_permutation_invariance (steps tbits C d : Nat) {M : Nat} (rows : Fin M → MRow) (σ : Fin M → Fin M) (r : Fin M) :
+    mLaunch M (rows ∘ σ) steps tbits C d r = mLaunch M rows steps tbits C d (σ r) := rfl
+
+theorem mask_subbatch_invariance (steps tbits C d : Nat) {M k : Nat} (rows : Fin M → MRow) (sel : Fin k → Fin M) (i : Fin k) :
+    mLaunch k (rows ∘ sel) steps tbits C d i = mLaunch M rows steps tbits C d (sel i) := rfl
+
+/-- The key bits of a causal range over a request of `kvLen` keys: the mask row that reproduces the causal row at position
+`p` with window `win`. The generated cases decide `maskOutput` of it equal to the causal `output` on the toy rows. -/
+def causalKeys (kvLen p : Nat) (win : Int) : List Bool := (List.range kvLen).map (visibleG p win)
+
+/-- The wrapper's AND of the window into a mask row: token `i` of `qLen` keeps key `k` when `kvLen - qLen + i - win ≤ k`
+(the regular kernels' rule, also for more query tokens than keys); a negative `win` is no window. -/
+def windowKeys (keys : List Bool) (qLen i : Nat) (win : Int) : List Bool :=
+  if win < 0 then keys
+  else (List.range keys.length).map
+    (fun k => keys.getD k false && decide ((keys.length : Int) - (qLen : Int) + (i : Int) - win ≤ (k : Int)))
+
+/-- A row's output under a configuration (`vKernel`). -/
+def mKernel (b : Config) (fusedAuto : Bool) (P : MParams) (σ : Nat → Nat) : ATerm := vKernel b fusedAuto P.toV σ
+
+/-- **Configuration invariance (R3)** of the explicit-key-set class (`v_config_invariance`). -/
+theorem mask_config_invariance (b₁ b₂ : Config) (f₁ f₂ : Bool) (P : MParams) (σ τ : Nat → Nat) :
+    mKernel b₁ f₁ P σ = mKernel b₂ f₂ P τ := v_config_invariance b₁ b₂ f₁ f₂ P.toV σ τ
+
+/-! ### A key set equal to a row's visible set is that row
+
+The explicit-key-set class contains the other classes as functions: the key-set row whose bits are a row's visible set over
+`[0, L)` IS that row as a visible-set row, so it has its term. Stated once for any visible set that is empty from `L` on; the
+causal row and the non-causal row (here) and the ranged row (`AttnR.key_set_row_of_range_row`) are its uses. The generated cases decide the same
+equalities over longer requests (key bits past the row's last visible key). -/
+
+/-- The key-set row with the visible set of `V` over `[0, V.L)`. -/
+def MParams.ofV (V : VParams) : MParams := ⟨V.steps, V.tbits, V.C, (List.range V.L).map V.vis, V.row, V.d⟩
+
+theorem getD_map_range (f : Nat → Bool) (L k : Nat) (hout : ∀ k, L ≤ k → f k = false) :
+    ((List.range L).map f).getD k false = f k := by
+  by_cases hk : k < L
+  · simp [List.getD_eq_getElem?_getD, hk]
+  · have h := hout k (by omega)
+    have hn : (List.range L)[k]? = none := List.getElem?_eq_none (by simp; omega)
+    simp [List.getD_eq_getElem?_getD, hn, h]
+
+theorem ofV_toV (V : VParams) (hout : ∀ k, V.L ≤ k → V.vis k = false) : (MParams.ofV V).toV = V := by
+  have hv : (MParams.ofV V).visible = V.vis := by
+    funext k
+    exact getD_map_range V.vis V.L k hout
+  cases V
+  simp_all [MParams.ofV, MParams.toV]
+
+/-- **A key set equal to a row's visible set gives that row's term.** -/
+theorem key_set_row_of_visible_set (V : VParams) (hout : ∀ k, V.L ≤ k → V.vis k = false) (hne : V.presentChunks ≠ []) :
+    maskOutput (MParams.ofV V) = vTerm V := by
+  unfold maskOutput
+  rw [ofV_toV V hout]
+  exact vOutput_eq_term V hne
+
+/-- **A key set equal to a row's key range is that row**, under both position-derived modes: the mask row
+`causalKeys (p + 1) p win` gives the causal class's term (and hence its bits and the decode step's), the mask row of every
+key of the request the non-causal class's. -/
+theorem key_set_row_of_causal_row (P : Params) (hne : P.presentChunks ≠ []) :
+    maskOutput (MParams.ofV P.toV) = output P := by
+  apply key_set_row_of_visible_set P.toV _ hne
+  intro k hk
+  have hk' : P.L ≤ k := hk
+  have : ¬ (P.lo ≤ k ∧ k < P.L) := by omega
+  simp [Params.toV, Core.toV, Params.core, visibleR, this]
+
+/-- The all-ones mask row over a request of `kvLen` keys. -/
+def allKeys (kvLen : Nat) : List Bool := List.replicate kvLen true
+
+theorem map_range_all_visible (n : Nat) : (List.range n).map (visibleR 0 n) = allKeys n := by
+  apply List.ext_getElem
+  · simp [allKeys]
+  · intro i h₁ h₂
+    have hi : i < n := by simpa using h₁
+    simp [allKeys, visibleR, hi]
+
+/-- **An all-ones key set is the non-causal row**: the mask row that shows a token every key of its request gives the
+non-causal class's term, whatever the token's position (the same visible set, so the same term and the same bits). -/
+theorem all_keys_row_is_noncausal_row (P : Params) (h : P.causal = false) (hne : P.presentChunks ≠ []) :
+    maskOutput ⟨P.steps, P.tbits, P.C, allKeys P.kvLen, P.row, P.d⟩ = output P := by
+  have e : (⟨P.steps, P.tbits, P.C, allKeys P.kvLen, P.row, P.d⟩ : MParams) = MParams.ofV P.toV := by
+    simp [MParams.ofV, Params.toV, Core.toV, Params.core, Params.L, Params.lo, LMode, loMode, h, map_range_all_visible]
+  rw [e]
+  exact key_set_row_of_causal_row P hne
+
+/-- **The key set reaches the term**: two key sets differing in one key are different terms (a toy row, decided), so the
+class is a function of the mask and one receipt covers it only because the mask is an input, as the position is. -/
+theorem mask_output_depends_on_keys :
+    maskOutput ⟨4, 4, 32, [true, false, true, true], 0, 0⟩ ≠ maskOutput ⟨4, 4, 32, [true, true, true, true], 0, 0⟩ := by
+  native_decide
 
 end BIK.Attn

@@ -1486,7 +1486,7 @@ class Sm90MegaMoESwapABMxfp4Fp8Kernel(
 
     def __init__(
         self, *args, mxfp4_fc2_tail_n8=False,
-        mxfp4_fc1_ready_mode="tile", **kwargs,
+        mxfp4_fc1_ready_mode="tile", mxfp4_fc2_row_store=False, **kwargs,
     ):
         from .mxfp4_policy import validate_mxfp4_optional_optimizations
 
@@ -1502,6 +1502,11 @@ class Sm90MegaMoESwapABMxfp4Fp8Kernel(
             raise ValueError("MXFP4 currently requires generate_c=False")
         self._mxfp4_fc2_tail_n8 = mxfp4_fc2_tail_n8
         self._mxfp4_fc1_ready_mode = mxfp4_fc1_ready_mode
+        # Requested FC2 row store; built only on the layouts that
+        # fc2_row_store_blocker admits, elsewhere the kernel is unchanged.
+        if type(mxfp4_fc2_row_store) is not bool:
+            raise ValueError("mxfp4_fc2_row_store must be a bool")
+        self._mxfp4_fc2_row_store = mxfp4_fc2_row_store
         # The workspace layout is built by the Mega constructor. No device
         # storage is allocated here; final effective-policy validation below
         # still precedes allocation, including for raw-kernel callers.

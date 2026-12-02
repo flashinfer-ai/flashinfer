@@ -4,7 +4,7 @@
 
 from dataclasses import replace
 
-from typing import Type
+from typing import Optional, Type
 
 import cutlass
 import cutlass.cute as cute
@@ -36,6 +36,14 @@ from .mxfp4_cutedsl import (
 )
 from ..moe_nvfp4_swapab.fc1_fc2_fuse_sched import BlockPhase
 from .mxfp4_policy import resolve_mxfp4_optimizations
+
+# Tiles of the FC2 row store beside (256, 64, MXFP4_K_TILE): the K256 N80
+# tile without the FC1 store server and the K128 N32 tile, whose FC1 store
+# stage holds 2048 bytes per warpgroup (fc2_row_store_blocker).
+FC2_ROW_K256_TILE = (256, 80, 256)
+FC2_ROW_N32_TILE = (256, 32, 128)
+# (dispatch warps, dedup_dispatch) of the FC2 row store on tile 256x64x128.
+FC2_ROW_N64_DISPATCH = ((2, False), (4, True))
 
 
 @dsl_user_op
@@ -238,6 +246,7 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
                 f"got {self.b_dtype}."
             )
         super()._setup_attributes()
+        self._fc2_row_store_apply()
         self.mxfp4_optimizations = replace(
             self._resolve_mxfp4_optimizations(),
             peer32=self.fused_comm_optimizations.paired_bf16_stores,
@@ -1034,6 +1043,10 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
                             tiled_copy, smem_partition, copy_view,
                         )
                 warpgroup.wait_group(0)
+                if k_tile + cutlass.Int32(1) == k_tile_cnt:
+                    # The scales loaded above are read after the loop.
+                    cute.arch.fence_proxy("async.shared", space="cta")
+                    cute.arch.sync_warp()
                 weight_sf_pipeline.consumer_release(ab_consumer_state)
                 ab_pipeline.consumer_release(ab_consumer_state)
                 ab_consumer_state.advance()
@@ -1047,6 +1060,72 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
             )
 
         return ab_consumer_state
+
+    # FC2 row store (mega kernel constructor field ``mxfp4_fc2_row_store``)
+
+    def fc2_row_store_blocker(self) -> Optional[str]:
+        """Why this mega kernel keeps its FC2 token-back stores, or ``None``.
+
+        An allow-list. The row store borrows the math warpgroup's FC1 store
+        stage, so a layout is admitted only where that stage is known to be
+        idle and large enough during FC2 tasks, and only with the option
+        values it was verified with. On the K128 tiles the FC1 store server
+        drains the stage and the epilogue waits for it. On the K256 N80 tile
+        the producer warps are folded, so there is no server: the stage is
+        read only by the TMA store that ends an FC1 task, and the issuing
+        lane waits for that read before the task boundary barrier.
+        """
+        if self.fp8_scale_mode != "mxfp4_hybrid":
+            return "fp8_scale_mode other than mxfp4_hybrid"
+        if (
+            self.token_back_by_dispatch
+            or self.fc2_in_kernel_topk_reduce
+            or self.tail_split_pairs
+        ):
+            return "unsupported FC2 token-back form"
+        tile = tuple(int(v) for v in self.mma_tiler_mnk)
+        cluster = tuple(int(v) for v in self.cluster_shape_mn)
+        warps = int(self.token_comm.active_dispatch_warps)
+        dedup = bool(self.dedup_dispatch)
+        if tile == (256, 64, MXFP4_K_TILE):
+            admitted = (
+                self.fc1_store_offload
+                and cluster == (1, 1)
+                and (warps, dedup) in FC2_ROW_N64_DISPATCH
+            )
+        elif tile == FC2_ROW_N32_TILE:
+            admitted = (
+                self.fc1_store_offload
+                and cluster == (1, 1)
+                and warps in (2, 4)
+                and not dedup
+            )
+        elif tile == FC2_ROW_K256_TILE:
+            admitted = self.fold_producer_warps and cluster == (2, 1) and not dedup
+        else:
+            return f"unsupported tile {tile}"
+        if not admitted:
+            return f"unsupported cluster shape or dispatch layout on tile {tile}"
+        hidden = int(self.static_expert_shape[2])
+        if hidden <= 0 or hidden % (tile[0] * cluster[0]):
+            return "hidden is not a whole number of 256-column CTA clusters"
+        # One pass (8 tokens on N32, else 16, x 128 columns x BF16) must fit the
+        # borrowed stage.
+        pass_bytes = (8 if tile == FC2_ROW_N32_TILE else 16) * 128 * 2
+        if self.epilogue.bytes_per_stage < pass_bytes:
+            return "FC1 store stage smaller than one row pass"
+        return None
+
+    def _fc2_row_store_apply(self) -> None:
+        """Hand a requested FC2 row store to the epilogue on an admitted layout."""
+        if not getattr(self, "_mxfp4_fc2_row_store", False):
+            return
+        if self.fc2_row_store_blocker() is not None:
+            return
+        self.epilogue._fc2_row_stores = True
+        self.epilogue._fc2_row_group8 = (
+            tuple(int(v) for v in self.mma_tiler_mnk) == FC2_ROW_N32_TILE
+        )
 
     @cute.jit
     def _mma_mxfp4_hybrid_fc1_k256(
@@ -1084,7 +1163,7 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
                 fp8_fragment_a,
                 tidx % cutlass.Int32(128),
             )
-            expanded_offsets = make_expanded_offset_view_k256(
+            expanded_offsets = self._make_expanded_scale_view_k256(
                 smem_weight_sf,
                 self.mma_tiler[0],
             )
@@ -1117,7 +1196,7 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
             for k_block in cutlass.range_constexpr(4):
                 if local_warp_idx == cutlass.Int32(0):
                     iket.range_push("mx_f1_cvt0")
-                convert_packed_a_kblock(
+                self._convert_packed_a_kblock(
                     packed_registers,
                     fp8_fragment_a,
                     partitioned_offsets,
@@ -1151,7 +1230,7 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
             for k_block in cutlass.range_constexpr(4, 8):
                 if local_warp_idx == cutlass.Int32(0):
                     iket.range_push("mx_f1_cvt1")
-                convert_packed_a_kblock(
+                self._convert_packed_a_kblock(
                     packed_registers,
                     fp8_fragment_a,
                     partitioned_offsets,
@@ -1191,7 +1270,7 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
                     copy_view,
                 )
                 for k_block in cutlass.range_constexpr(4):
-                    convert_packed_a_kblock(
+                    self._convert_packed_a_kblock(
                         packed_registers,
                         fp8_fragment_a,
                         partitioned_offsets,
@@ -1209,7 +1288,7 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
                 warpgroup.commit_group()
                 warpgroup.wait_group(0)
                 for k_block in cutlass.range_constexpr(4, 8):
-                    convert_packed_a_kblock(
+                    self._convert_packed_a_kblock(
                         packed_registers,
                         fp8_fragment_a,
                         partitioned_offsets,
@@ -1247,6 +1326,9 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
                 scale_plane=cutlass.Int32(0),
                 tidx=tidx,
             )
+            # Order the scale loads above before the async-proxy refill.
+            cute.arch.fence_proxy("async.shared", space="cta")
+            cute.arch.sync_warp()
             weight_sf_pipeline.consumer_release(release_state)
             ab_pipeline.consumer_release(release_state)
 
@@ -1491,6 +1573,9 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
                             tidx=tidx,
                         )
 
+                # Order the scale loads above before the async-proxy refill.
+                cute.arch.fence_proxy("async.shared", space="cta")
+                cute.arch.sync_warp()
                 if cutlass.const_expr(not self._weight_sf_decoupled()):
                     weight_sf_pipeline.consumer_release(ab_consumer_state)
                 ab_pipeline.consumer_release(ab_consumer_state)
@@ -1650,6 +1735,9 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
                     ),
                     tidx=tidx,
                 )
+                # Order the scale loads above before the async-proxy refill.
+                cute.arch.fence_proxy("async.shared", space="cta")
+                cute.arch.sync_warp()
                 weight_sf_pipeline.consumer_release(ab_consumer_state)
                 ab_pipeline.consumer_release(ab_consumer_state)
                 ab_consumer_state.advance()
