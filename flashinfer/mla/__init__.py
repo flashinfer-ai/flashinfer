@@ -87,6 +87,7 @@ _CAKE_SPARSE_MLA_SM120_DSV41_MIXED_LAZY_EXPORTS = frozenset(
 
 _CAKE_DSV4_LAZY_EXPORTS = frozenset(
     {
+        "cake_dsv4_nvfp4_pack_query",
         "cake_dsv4_workspace_layout",
         "cake_dsv4_workspace_requirement",
         "cake_dsv4_workspace_reset",
@@ -120,7 +121,7 @@ def __getattr__(name: str):
         globals()[name] = value
         return value
     if name in _PRIMS_TS_LAZY_EXPORTS:
-        from ..attention.prims_ts import mla_decode as prims_ts_mla_decode
+        from ..attention.prims_ts.variants import mla_decode as prims_ts_mla_decode
 
         value = getattr(prims_ts_mla_decode, name)
         globals()[name] = value

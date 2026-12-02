@@ -77,6 +77,11 @@ captured buffers remain valid. Read the
 [backend lifetime notes](docs/development/backend_notes.md) before changing
 attention planning or provider selection.
 
+When combining independently qualified dispatch extensions, test the union of
+their qualified domains and reject unqualified cross-products. For example,
+causal NHD/page32 support plus noncausal HND/page16 support does not qualify
+noncausal NHD/page32. Include a mask/layout/page routing matrix in the merge.
+
 Performance results need a reproducible benchmark, named GPU, problem sizes,
 and absolute before/after times. State cache conditions and timing boundaries;
 keep compilation/startup, host time, and GPU kernel time distinct. Use
@@ -136,7 +141,7 @@ workspace for cold-cache comparisons.
 | Working on | Read |
 | --- | --- |
 | JIT, cache keys, bindings, tracing, or wheel builds | [JIT and build reference](docs/development/jit_and_build.md) |
-| Backend dispatch, graph lifetimes, or dtype contracts | [Backend implementation notes](docs/development/backend_notes.md) |
+| Backend dispatch, graph lifetimes, dtype contracts, or the autotuner cache file | [Backend implementation notes](docs/development/backend_notes.md) |
 | Test scheduling, resource telemetry, or architecture guards | [Testing reference](docs/development/testing.md) |
 | Build, cache, logging, or backend environment settings | [Environment variables](docs/development/environment_variables.md) |
 | Persistent CI caches and artifact publication | [CI cache contract](ci/COMPILE_CACHE.md) |
