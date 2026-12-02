@@ -310,18 +310,6 @@ class Sm100W4A16MegaMoEKernel:
             (1 if self.hidden_bytes >= 12288 else 2) if by_dispatch else 4
         )
         compact_pull_buffer = active_dispatch_warps < 4
-        # Wire-level NVLink dispatch deduplication avoids re-pulling duplicate
-        # large BF16 rows onto the same rank during epi_warps decode while
-        # keeping single-warp prefill and high-top_k small-hidden paths free of
-        # carrier-wait and shuffle overhead.
-        self.dedup_dispatch = (
-            not by_dispatch
-            and world_size > 1
-            and self.hidden_bytes >= 12288
-            and num_topk <= 8
-            and max_tokens_per_rank > 0
-            and max_tokens_per_rank * num_topk < (1 << 30)
-        )
         pull_topk_weights = (
             apply_routing_weights_before_fc2 or self.in_kernel_fc2_reduce
         )
@@ -349,8 +337,6 @@ class Sm100W4A16MegaMoEKernel:
             token_back_schedule_mode=self.token_back_schedule_mode,
             active_dispatch_warps=active_dispatch_warps,
             compact_pull_buffer=compact_pull_buffer,
-            dedup_dispatch=self.dedup_dispatch,
-            max_tokens_per_rank=max_tokens_per_rank,
             pull_topk_weights=pull_topk_weights,
         )
         self._local_region_specs = self._build_local_region_specs()
@@ -686,10 +672,6 @@ class Sm100W4A16MegaMoEKernel:
             16,
         )
 
-        carrier_row_table = None
-        if cutlass.const_expr(self.dedup_dispatch):
-            carrier_row_table = self._view_local(local_workspace, "carrier_row_table")
-
         token_comm_args = ExtractedTokenCommArgs(
             input_token_buffer=activation,
             # BF16 tokens carry no scale-factor sideband: the SF slots ride the
@@ -703,9 +685,7 @@ class Sm100W4A16MegaMoEKernel:
             expert_recv_count_sum=expert_recv_count_sum,
             src_token_topk_idx=src_token_topk_idx,
             fc1_input_token_buffer=l1_token_buffer_u8,
-            fc1_input_sf_buffer=(
-                l1_token_buffer_u8 if cutlass.const_expr(self.dedup_dispatch) else None
-            ),
+            fc1_input_sf_buffer=None,
             fc1_input_topk_weights_buffer=l1_topk_weights_buffer,
             fc1_ready_counter=l1_arrival_count,
             token_src_metadata=token_src_metadata,
@@ -729,7 +709,6 @@ class Sm100W4A16MegaMoEKernel:
             token_padding_block=self.token_padding_block,
             sf_padding_block=1,
             sm_count=sm_count,
-            carrier_row_table=carrier_row_table,
         )
 
         if cutlass.const_expr(staging_inputs is not None):
@@ -1924,15 +1903,6 @@ class Sm100W4A16MegaMoEKernel:
                     "load_balance_counter",
                     cutlass.Int32,
                     (1,),
-                    16,
-                )
-            )
-        if self.dedup_dispatch:
-            specs.append(
-                _RegionSpec(
-                    "carrier_row_table",
-                    cutlass.Int64,
-                    (self.world_size * self.max_tokens_per_rank,),
                     16,
                 )
             )

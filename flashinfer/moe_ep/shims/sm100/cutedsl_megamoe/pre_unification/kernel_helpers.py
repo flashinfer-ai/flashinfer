@@ -132,10 +132,6 @@ _LAZY = {
         "flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_nvfp4_swapab.moe_utils",
         "mbarrier_arrive_expect_tx_on_peer",
     ),
-    "red_add_release_gpu_u64_raw": (
-        "flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.comm.ptx_helpers",
-        "red_add_release_gpu_u64_raw",
-    ),
     "rewrite_tensor_shape": (
         "flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_nvfp4_swapab.moe_utils",
         "rewrite_tensor_shape",

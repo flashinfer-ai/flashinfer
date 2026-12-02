@@ -4,47 +4,19 @@
 """W4A16 tail phases for overlapping deterministic reduction with cleanup."""
 
 import os
-from typing import Optional
 
 import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, Int64, Uint32
-from cutlass._mlir import ir
-from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import dsl_user_op
 
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
     GpuReleaseFlagBatchTracker,
     TokenInPullTokenBackPush,
     TokenSrcMetadata,
     fns_b32,
-    red_add_release_gpu_u64_raw,
     tma_load_1d_raw,
     tma_store_1d,
 )
-
-
-@dsl_user_op
-def _nanosleep(
-    sleep_time: int,
-    *,
-    loc: Optional[ir.Location] = None,
-    ip: Optional[ir.InsertionPoint] = None,
-) -> None:
-    if cutlass.const_expr(hasattr(cute.arch, "nanosleep")):
-        cute.arch.nanosleep(sleep_time=sleep_time, loc=loc, ip=ip)
-    else:
-        llvm.inline_asm(
-            res=None,
-            operands_=[Int32(sleep_time).ir_value(loc=loc, ip=ip)],
-            asm_string="nanosleep.u32 $0;",
-            constraints="r",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
 
 
 class W4A16TokenComm(TokenInPullTokenBackPush):
@@ -82,7 +54,6 @@ class W4A16TokenComm(TokenInPullTokenBackPush):
         lane_idx,
         *,
         num_sms,
-        carrier_row_table=None,
         group_count=None,
         group_rows=None,
         dispatch_done_counter=None,
@@ -119,7 +90,6 @@ class W4A16TokenComm(TokenInPullTokenBackPush):
                 warp_idx=warp_idx,
                 lane_idx=lane_idx,
                 num_sms=num_sms,
-                carrier_row_table=carrier_row_table,
                 group_count=group_count,
                 group_rows=group_rows,
                 dispatch_done_counter=dispatch_done_counter,
@@ -254,32 +224,8 @@ class W4A16TokenComm(TokenInPullTokenBackPush):
                         token_idx_in_rank,
                     ]
                 )
-                is_dup_route = Int32(0)
-                publish_carrier = Int32(0)
-                carrier_entry = Int64(0)
-                tbl_addr_i64 = Int64(0)
-                if cutlass.const_expr(self.dedup_dispatch):
-                    is_dup_route = Int32((src_token_topk >> Uint32(31)) & Uint32(1))
-                    publish_carrier = Int32((src_token_topk >> Uint32(30)) & Uint32(1))
-                    src_token_topk = src_token_topk & Uint32(0x3FFFFFFF)
                 src_token = Int32(src_token_topk // Uint32(self.num_topk))
                 src_topk = Int32(src_token_topk % Uint32(self.num_topk))
-
-                if cutlass.const_expr(self.dedup_dispatch):
-                    tbl_ptr = carrier_row_table.iterator + (
-                        current_rank_in_expert_idx * Int32(self.max_tokens_per_rank)
-                        + src_token
-                    )
-                    tbl_addr_i64 = tbl_ptr.toint()
-                    carrier_entry = Int64(-1)
-                    if is_dup_route == Int32(1):
-                        carrier_entry = Int64(0)
-                    while carrier_entry >= Int64(0):
-                        carrier_entry = Int64(
-                            cute.arch.load(tbl_ptr, Int64, sem="acquire", scope="gpu")
-                        )
-                        if carrier_entry >= Int64(0):
-                            _nanosleep(200)
 
                 cur_peer_offset = peer_rank_ptr_mapper.map(
                     Int64(0), current_rank_in_expert_idx, Int64(0)
@@ -294,14 +240,6 @@ class W4A16TokenComm(TokenInPullTokenBackPush):
                     + cur_peer_offset
                     + Int64(src_token * Int32(self.hidden_bytes))
                 )
-                if cutlass.const_expr(self.dedup_dispatch):
-                    carrier_pool_row = Int32(carrier_entry & Int64(0x7FFFFFFF))
-                    dedup_src_addr = fc1_input_token_buffer.iterator.toint() + Int64(
-                        carrier_pool_row
-                    ) * Int64(self.hidden_bytes)
-                    data_src_addr = data_src_addr + (
-                        dedup_src_addr - data_src_addr
-                    ) * Int64(is_dup_route)
 
                 # BF16 transport has no scale factors and combine-weighted mode
                 # never reads per-pool routing weights, so skip scalar weight
@@ -336,10 +274,6 @@ class W4A16TokenComm(TokenInPullTokenBackPush):
                     cute.arch.cp_async_bulk_wait_group(0)
 
                 cute.arch.sync_warp()
-                if cutlass.const_expr(self.dedup_dispatch):
-                    packed_entry = (Int64(1) << Int64(63)) | Int64(pool_token_idx)
-                    if (publish_carrier == Int32(1)) and (lane_idx == Int32(0)):
-                        red_add_release_gpu_u64_raw(tbl_addr_i64, packed_entry)
 
                 task_tile_idx = expert_task_tile_offset + (
                     token_idx_in_expert // Int32(self.cluster_tile_tokens)
