@@ -3760,7 +3760,8 @@ _DEFAULT_BACKEND = BackendOptions(
         # Specialized agent-generated kernels: first-class auto/autotune
         # candidates on the layers they were optimized for (supported() and
         # the runner gate arch + contract; out-of-domain calls are declined
-        # and served by the other candidates).
+        # and served by another configured candidate, or refused when none
+        # exists).
         SpecializedFp8BlockConfig(),
         CuteDslConfig(),
         CuTileMxfp4Bf16Config(),

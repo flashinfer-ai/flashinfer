@@ -199,6 +199,7 @@ void RunOurs(ffi::TensorView hidden_states, ffi::TensorView w13, ffi::TensorView
       const cudaError_t st =
           cudaLaunchCooperativeKernel(reinterpret_cast<void*>(prepare_hist_quant_m48_fused_kernel),
                                       dim3(96), dim3(1024), hist_fused_args, 0, stream);
+      if (st != cudaSuccess) (void)cudaGetLastError();
       TVM_FFI_ICHECK(st == cudaSuccess)
           << "prefill preparation launch failed: " << cudaGetErrorString(st);
     } else {
@@ -208,6 +209,7 @@ void RunOurs(ffi::TensorView hidden_states, ffi::TensorView w13, ffi::TensorView
                                       dim3(1024), hist_args, 0, stream);
       // A failed preparation must never continue into consumers that read the
       // routing metadata it was meant to produce.
+      if (st != cudaSuccess) (void)cudaGetLastError();
       TVM_FFI_ICHECK(st == cudaSuccess)
           << "prefill preparation launch failed: " << cudaGetErrorString(st);
     }
@@ -230,6 +232,7 @@ void RunOurs(ffi::TensorView hidden_states, ffi::TensorView w13, ffi::TensorView
       const cudaError_t st = cudaLaunchCooperativeKernel(
           reinterpret_cast<void*>(prepare_prefix_scatter_kernel<PREFILL_M96>), dim3(94), dim3(256),
           route96_args, 0, stream);
+      if (st != cudaSuccess) (void)cudaGetLastError();
       TVM_FFI_ICHECK(st == cudaSuccess)
           << "prefill route-scatter launch failed: " << cudaGetErrorString(st);
       prepare_prefix_kernel<<<1, 256, 0, stream>>>(counts, starts, cursors, tile_expert, tile_base,
@@ -242,6 +245,7 @@ void RunOurs(ffi::TensorView hidden_states, ffi::TensorView w13, ffi::TensorView
         const cudaError_t st = cudaLaunchCooperativeKernel(
             reinterpret_cast<void*>(prepare_prefix_scatter_kernel<PREFILL_M48>), dim3(route_blocks),
             dim3(256), route_args, 0, stream);
+        if (st != cudaSuccess) (void)cudaGetLastError();
         TVM_FFI_ICHECK(st == cudaSuccess)
             << "prefill route-scatter launch failed: " << cudaGetErrorString(st);
       }
@@ -249,6 +253,7 @@ void RunOurs(ffi::TensorView hidden_states, ffi::TensorView w13, ffi::TensorView
       const cudaError_t st = cudaLaunchCooperativeKernel(
           reinterpret_cast<void*>(prepare_prefix_scatter_kernel<PREFILL_M>), dim3(94), dim3(256),
           route_args, 0, stream);
+      if (st != cudaSuccess) (void)cudaGetLastError();
       TVM_FFI_ICHECK(st == cudaSuccess)
           << "prefill route-scatter launch failed: " << cudaGetErrorString(st);
     }
@@ -260,6 +265,7 @@ void RunOurs(ffi::TensorView hidden_states, ffi::TensorView w13, ffi::TensorView
     const cudaError_t st =
         cudaLaunchCooperativeKernel(reinterpret_cast<void*>(prepare_prefill_kernel), dim3(188),
                                     dim3(1024), prep_args, 0, stream);
+    if (st != cudaSuccess) (void)cudaGetLastError();
     TVM_FFI_ICHECK(st == cudaSuccess)
         << "prefill preparation launch failed: " << cudaGetErrorString(st);
   }
@@ -284,6 +290,7 @@ void RunOurs(ffi::TensorView hidden_states, ffi::TensorView w13, ffi::TensorView
     const cudaError_t st = cudaLaunchCooperativeKernel(
         reinterpret_cast<void*>(grouped_fc2_bf16_kernel<PREFILL_M, BF16_FC2_THREADS>),
         dim3(PREFILL_BLOCKS), dim3(BF16_FC2_THREADS), fc2_args, BF16_FC2_SMEM, stream);
+    if (st != cudaSuccess) (void)cudaGetLastError();
     TVM_FFI_ICHECK(st == cudaSuccess) << "prefill FC2 launch failed: " << cudaGetErrorString(st);
   } else if (use_m48) {
     static bool m48_attrs_set[kMaxDevices] = {};
@@ -304,6 +311,7 @@ void RunOurs(ffi::TensorView hidden_states, ffi::TensorView w13, ffi::TensorView
     const cudaError_t st = cudaLaunchCooperativeKernel(
         reinterpret_cast<void*>(grouped_fc2_bf16_kernel<PREFILL_M48, BF16_FC2_M48_THREADS>),
         dim3(m48_blocks), dim3(BF16_FC2_M48_THREADS), fc2_args, BF16_FC2_M48_SMEM, stream);
+    if (st != cudaSuccess) (void)cudaGetLastError();
     TVM_FFI_ICHECK(st == cudaSuccess) << "prefill FC2 launch failed: " << cudaGetErrorString(st);
   } else {
     static bool m64_attrs_set[kMaxDevices] = {};
@@ -323,6 +331,7 @@ void RunOurs(ffi::TensorView hidden_states, ffi::TensorView w13, ffi::TensorView
     const cudaError_t st = cudaLaunchCooperativeKernel(
         reinterpret_cast<void*>(grouped_fc2_bf16_kernel<PREFILL_M, BF16_FC2_THREADS>),
         dim3(PREFILL_BLOCKS), dim3(BF16_FC2_THREADS), fc2_args, BF16_FC2_SMEM, stream);
+    if (st != cudaSuccess) (void)cudaGetLastError();
     TVM_FFI_ICHECK(st == cudaSuccess) << "prefill FC2 launch failed: " << cudaGetErrorString(st);
   }
   const cudaError_t tail_status = cudaGetLastError();

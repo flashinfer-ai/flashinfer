@@ -167,6 +167,7 @@ void RunGemv(ffi::TensorView hidden_states, ffi::TensorView w13, ffi::TensorView
       const cudaError_t st =
           cudaLaunchCooperativeKernel(reinterpret_cast<void*>(t1_v3_kernel<T1NR, T1PF>),
                                       dim3(2048 / T1NR), dim3(256), args, 0, stream);
+      if (st != cudaSuccess) (void)cudaGetLastError();
       TVM_FFI_ICHECK(st == cudaSuccess)
           << "T=1 cooperative launch failed: " << cudaGetErrorString(st);
       return;
@@ -176,6 +177,7 @@ void RunGemv(ffi::TensorView hidden_states, ffi::TensorView w13, ffi::TensorView
                                                        dim3(512), dim3(256), args, 0, stream);
     // Never return silently with the output uncomputed: on the validated
     // device profile this grid fits; anywhere else the failure must surface.
+    if (st != cudaSuccess) (void)cudaGetLastError();
     TVM_FFI_ICHECK(st == cudaSuccess)
         << "T=1 fused cooperative launch failed: " << cudaGetErrorString(st);
     return;

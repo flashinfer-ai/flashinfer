@@ -126,6 +126,7 @@ void RunOurs(ffi::TensorView hidden_states, ffi::TensorView w13, ffi::TensorView
                     &xq, &xs,   &zfloat, &zq,  &zs,   &barriers, &token_arg};
     const cudaError_t st = cudaLaunchCooperativeKernel(
         reinterpret_cast<void*>(fused_decode_kernel), dim3(blocks), dim3(threads), args, 0, stream);
+    if (st != cudaSuccess) (void)cudaGetLastError();
     TVM_FFI_ICHECK(st == cudaSuccess)
         << "fused decode cooperative launch failed: " << cudaGetErrorString(st);
     return;
@@ -200,6 +201,7 @@ void RunOurs(ffi::TensorView hidden_states, ffi::TensorView w13, ffi::TensorView
                                     dim3(1024), prep_args, 0, stream);
     // A failed preparation must never continue into consumers that read the
     // routing metadata it was meant to produce.
+    if (st != cudaSuccess) (void)cudaGetLastError();
     TVM_FFI_ICHECK(st == cudaSuccess)
         << "prefill preparation launch failed: " << cudaGetErrorString(st);
   }
