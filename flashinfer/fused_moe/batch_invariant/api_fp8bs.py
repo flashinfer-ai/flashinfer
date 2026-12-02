@@ -146,7 +146,6 @@ def fp8_block_quantize_plan(
     :func:`~.api.permute_plan` of ``experts [T, k]`` in one launch (the plan's CTAs, then the quantizer's: a placement, the
     same bits and integers as the two launches); above the plan's multi-CTA threshold the two launches run."""
     from .api import PLAN_MULTI_MIN_N
-    from .blocks.fp8bs_small import get_compiled_plan_quant
 
     M, K = _check_quant_input(x, block)
     if experts.dim() != 2 or experts.shape[0] != M:
@@ -172,6 +171,10 @@ def fp8_block_quantize_plan(
         )
     dev = x.device
     check_device(dev, "fp8bs.quant", MOE_FP8BS_ARCHS)
+    from .blocks.fp8bs_small import (
+        get_compiled_plan_quant,
+    )  # fetched on the launch path alone
+
     KB = K // block
     q = torch.empty(M, K, dtype=torch.float8_e4m3fn, device=dev)
     s = torch.empty(KB, M, dtype=torch.float32, device=dev)
@@ -199,8 +202,6 @@ def fp8_block_quantize(
     activation layout) or ``[M, K / block]`` (``"K"``). ``out = (q, s)`` writes into the caller's tensors (``s`` in the requested
     layout, any strides whose elements do not share storage; ``q`` row-major with 16-byte-aligned rows). Bitwise identical for
     every ``wpr`` (:func:`quant_warps_per_row`), every batch composition and across runs."""
-    from .blocks.fp8bs_small import get_compiled_fp8bs_quant
-
     M, K = _check_quant_input(x, block)
     if scale_layout not in SCALE_LAYOUTS:
         raise unsupported(
@@ -234,6 +235,10 @@ def fp8_block_quantize(
         return q, s
     # rows off a CUDA device of the class's parts: the mode's error, before the launch
     check_device(x.device, "fp8bs.quant", MOE_FP8BS_ARCHS)
+    from .blocks.fp8bs_small import (
+        get_compiled_fp8bs_quant,
+    )  # fetched on the launch path alone
+
     s_view = (
         s.t() if scale_layout == "MN" else s
     )  # the kernel addresses (M, KB) through the tensor's strides
