@@ -4054,10 +4054,10 @@ def _log_fp4_flag_no_effect_once(candidates: List[str]) -> None:
     """Log once per process that FLASHINFER_FP4_GEMM_DISABLE_STREAM_K had no effect.
 
     Called with the backends auto falls back to on SM12x when it does not offer
-    CUTLASS alone (CUTLASS cannot run the call, or the scales are not laid out
-    as documented). Nothing is logged for an empty list (no backend can run the
-    call), and the once-per-process log stays for a later call that does fall
-    back.
+    CUTLASS alone. That happens when CUTLASS cannot run the call, or when the
+    scales are not laid out as documented. Nothing is logged for an empty list,
+    where no backend can run the call. The once-per-process log then stays for
+    a later call that does fall back.
     """
     global _FP4_FLAG_NO_EFFECT_LOGGED
     if not candidates:
@@ -4226,6 +4226,8 @@ def get_gemm_sm120_module_cutlass_fp4():
         # A module built by an older FlashInfer lacks fp4_gemm_tactic_is_stream_k but
         # still runs every tactic. The runner calls _missing_stream_k_export only when
         # FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1, and that call raises a RuntimeError.
+        # When it is raised while revalidating a cached tactic, the autotuner
+        # treats it as a cache miss.
         def _missing_stream_k_export(tactic: int) -> bool:
             raise RuntimeError(
                 "FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1 needs "
