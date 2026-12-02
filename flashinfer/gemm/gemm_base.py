@@ -4053,8 +4053,9 @@ def _fp4_unit_alpha(device: torch.device) -> torch.Tensor:
 def _log_fp4_flag_no_effect_once(candidates: List[str]) -> None:
     """Log once per process that FLASHINFER_FP4_GEMM_DISABLE_STREAM_K had no effect.
 
-    Called with the backends auto falls back to on SM12x when CUTLASS cannot run
-    the call. Nothing is logged for an empty list (no backend can run the
+    Called with the backends auto falls back to on SM12x when it does not offer
+    CUTLASS alone (CUTLASS cannot run the call, or the scales are not laid out
+    as documented). Nothing is logged for an empty list (no backend can run the
     call), and the once-per-process log stays for a later call that does fall
     back.
     """
@@ -4067,8 +4068,9 @@ def _log_fp4_flag_no_effect_once(candidates: List[str]) -> None:
     if first:
         logger.warning(
             "FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1 has no effect on an mm_fp4 "
-            "call that CUTLASS cannot run on SM12x; backend='auto' then chooses "
-            "as it does without the flag. Logged once per process."
+            "call on SM12x that CUTLASS cannot run, or whose scales are not laid "
+            "out as documented; backend='auto' then chooses as it does without "
+            "the flag. Logged once per process."
         )
 
 
@@ -10045,10 +10047,16 @@ def _fp4_scales_in_documented_order(
     """Whether a_descale is contiguous and b_descale is the transpose of a contiguous tensor.
 
     This is how mm_fp4 documents the scales. A strided slice, or the same values
-    stored in another dimension order, does not pass.
+    stored in another dimension order, does not pass. Both must also start at
+    16-byte aligned addresses.
     """
     b_t = b_descale.T if b_descale.dim() == 2 else b_descale
-    return a_descale.is_contiguous() and b_t.is_contiguous()
+    return (
+        a_descale.is_contiguous()
+        and b_t.is_contiguous()
+        and a_descale.data_ptr() % 16 == 0
+        and b_descale.data_ptr() % 16 == 0
+    )
 
 
 @supported_compute_capability([100, 103, 107, 110, 120, 121])
@@ -11568,8 +11576,10 @@ def _heuristic_func_mm_fp4(
     # logs once that the flag had no effect. The same holds for scale tensors
     # not laid out as mm_fp4 documents them. The SM12x CUTLASS kernel reads
     # their bytes in that order and returns wrong values for a strided slice
-    # or another storage order, while cuDNN raises for these (RTX 5090). So
-    # the flag must not send them to CUTLASS alone.
+    # or another storage order, while cuDNN raises for these (RTX 5090). A
+    # scale tensor offset by 1, 4 or 8 bytes raised an illegal-instruction
+    # CUDA error in CUTLASS (RTX 5090). So the flag must not send them to
+    # CUTLASS alone.
     flag_without_cutlass = False
     if major == 12 and _fp4_gemm_stream_k_flag_set():
         if "cutlass" in suitable_backends and _fp4_scales_in_documented_order(
@@ -11903,7 +11913,8 @@ def mm_fp4(
         ``FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1`` on SM12x (SM120, SM121),
         ``"auto"`` offers only ``"cutlass"`` when CUTLASS can run the call
         and the scales are laid out as documented. That is, ``a_descale`` is
-        contiguous and ``b_descale`` is the transpose of a contiguous tensor.
+        contiguous and ``b_descale`` is the transpose of a contiguous tensor,
+        both starting at 16-byte aligned addresses.
         Otherwise it chooses as it does without the flag and, when another
         backend can run the call, logs once per process that the flag had
         no effect. With the flag, an ``"auto"``

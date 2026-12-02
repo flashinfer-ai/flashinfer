@@ -111,6 +111,30 @@ def test_flag_set_with_undocumented_scale_layout_keeps_auto_unchanged(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("cc", [(12, 0), (12, 1)])
+@pytest.mark.parametrize("which", ["a", "b"])
+@pytest.mark.parametrize("offset", [1, 8])
+def test_flag_set_with_misaligned_scales_keeps_auto_unchanged(
+    monkeypatch, cc, which, offset
+):
+    # On the RTX 5090 the SM12x CUTLASS kernel raised an illegal-instruction
+    # CUDA error for a contiguous a_descale or b_descale offset by 1, 4 or 8
+    # bytes. With the flag, auto must then keep the candidates it has without
+    # the flag, not CUTLASS alone.
+    buf = torch.empty(128 * 8 + 16, dtype=torch.uint8)
+    aligned = buf[16:].view(128, 8)
+    scale = buf[offset : offset + 128 * 8].view(128, 8)
+    if which == "a":
+        good, bad = (aligned, SCALES[1]), (scale, SCALES[1])
+    else:
+        good, bad = (SCALES[0], aligned.T), (SCALES[0], scale.T)
+    assert _auto(monkeypatch, cc, flag="1", scales=good) == ["cutlass"]
+    got = _auto(monkeypatch, cc, flag="1", scales=bad)
+    assert got != ["cutlass"]
+    assert got == _auto(monkeypatch, cc, flag=None, scales=bad)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("cc", [(12, 0), (12, 1)])
 def test_flag_set_without_any_candidate_does_not_log(monkeypatch, cc):
     # A call no backend can run gets an empty list and then raises. It must not
     # log that auto chose as it does without the flag, nor spend the
