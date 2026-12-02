@@ -1387,6 +1387,7 @@ class CuteMoE:
             k128=rules.k128(long),
             # sm_107a: the 1-CTA token-major gate/up's weights with the 128 B L2 promotion (not by die, below)
             w_l2_256=rules.gate_up_w_l2_256(H, long, two),
+            worker_regs=rules.gate_up_worker_regs(long, self.gated),
         )
         # the split copy on its dies' memory: by die (short batches claiming per die; long batches in static per-die
         # lists)
@@ -1411,7 +1412,7 @@ class CuteMoE:
                 else self.cta_smem
             )
             gu = gu._replace(stages=self._most_stages(N1, H, bm, gu, True, cap, **gkw))
-        elif not long and rules.gate_up_k256(bm):
+        elif not long and rules.gate_up_k256(bm, die, self.gated):
             gu = gu._replace(block_k=256, stages=8)
         if not long and die and "wpair" not in gkw and rules.die_gate_up_stages(m, H):
             # by die without weight pairs: the most stages that fit die_cta_smem

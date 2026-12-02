@@ -421,9 +421,13 @@ class Rules:
         """Short batches: the gate/up as weight pairs (``GroupedGemm(wpair)``): never."""
         return False
 
-    def gate_up_k256(self, bm):
+    def gate_up_k256(self, bm, die=False, gated=True):
         """Short batches: the gate/up without weight pairs at K 256 x 8 stages: never."""
         return False
+
+    def gate_up_worker_regs(self, long, gated):
+        """The gate/up's worker-warp registers (``GroupedGemm(worker_regs)``): 32."""
+        return 32
 
     def weight_pair_down(self, m, i, die):
         """Short batches: the down GEMM as weight pairs: never."""

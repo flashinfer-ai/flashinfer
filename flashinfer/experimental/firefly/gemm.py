@@ -655,6 +655,7 @@ class GroupedGemm:
         wsplit=0,
         die=None,
         w_l2_256=True,
+        worker_regs=32,
     ):
         # wsplit = E (sm_107a, with die; locality.localize_weights): the weights and their block scales are a copy in
         # the split layout [2, E, N / 2, ...] (each expert's first N / 2 rows on die 0's memory, the second half on die
@@ -976,14 +977,16 @@ class GroupedGemm:
         self.role_warp = {r: self.D + i for i, r in enumerate(order) if r != "pad"}
         self.threads = 32 * (self.D + 4 + self.G)
         self.epi_threads = 32 * self.D
+        # the worker warps' registers (schedule_sm107.gate_up_worker_regs), the epilogue warps' the rest
+        assert worker_regs in (32, 48)
+        self.regs_worker = worker_regs
         self.regs_epi = min(
             256,
-            (self.MAXNREG * (self.D + 4 + self.G) - 32 * (4 + self.G))
+            (self.MAXNREG * (self.D + 4 + self.G) - worker_regs * (4 + self.G))
             // self.D
             // 8
             * 8,
         )
-        self.regs_worker = 32
         # Bytes per stage
         self.w_bytes = self.cta_bn * bk // 2 * self.wslots
         self.a_bytes = self.cta_bm * bk // 2

@@ -7,12 +7,14 @@ finalize's order of adds varies):
   activation load: ``weight_pair_gate_up``, ``weight_pair_down``; the unfused down's K tiles ``weight_pair_down_k``;
   at block_m <= 32 the gate/up's K tiles of 256, ``weight_pair_gate_up_k``), the down's stages at sm_107a's whole
   shared memory at block_m <= 32 and before its weight pairs from M = 2 (``short_down_smem``), the gate/up
-  at block_m 16 without weight pairs 8 stages of K 256 (``gate_up_k256``), and with split copies of the weights on the
+  at block_m 16 without weight pairs 8 stages of K 256 (``gate_up_k256``; gated shapes by die keep K 512), and with
+  split copies of the weights on the
   dies' memory the weight-major GEMMs by die (``die_schedule``, ``locality``), at large H with the stages of sm_107a's
   whole shared memory (``die_cta_smem``);
 - long batches: MMAs of K 128 (``k128_mmas``), their own CTA-pair limits (``two_cta_gate_up``, ``down_pairs``), the
   token-major down pairs over two N tiles (``wide_down_pairs``), the 1-CTA gate/up's weights without the 256 B L2
-  promotion (``gate_up_weight_l2_256``), and
+  promotion (``gate_up_weight_l2_256``), the non-gated gate/up's worker-warp registers (``gate_up_worker_regs``),
+  and
   with split copies the token-major and CTA-pair GEMMs by die (``die_schedule``), the down 1-CTA after a 1-CTA
   gate/up at large H (``die_long_down``) and its 1-CTA stages at sm_107a's whole shared memory (``die_long_down_smem``);
 - the unit direct GEMMs keep only the batches whose CTAs fit them well (``direct_unit``).
@@ -266,13 +268,31 @@ def weight_pair_gate_up(m, n1, sf_gather, experts, total_experts, topk, sms, die
     return live * cdiv(n1 // 128, 2) >= WPAIR_GU_SM_TILES * sms
 
 
-def gate_up_k256(bm):
+def gate_up_k256(bm, die=False, gated=True):
     """Short batches on sm_107a: whether the weight-major gate/up at block_m 16 (without weight pairs,
     ``weight_pair_gate_up``, which take precedence) takes 8 stages of
     K 256 instead of 4 of K 512 (the same shared memory; the same output bits): the MMAs start on smaller stages
     while the weights stream. 1-3.8% faster on the test set's gated shapes at M = 2-128 (Qwen3.8-2.4T at M = 2
-    0.6-1.8%), level on Nemotron 3 Super and Ultra."""
-    return bm == 16
+    0.6-1.8%), level on Nemotron 3 Super and Ultra. Not by die (``die``, ``die_schedule``) for gated shapes: there the
+    gate/up keeps K 512 (7 stages of ``die_cta_smem``, ``die_gate_up_stages``, instead of 14 of K 256), as FlashInfer's
+    TRT-LLM localized MoE picks at M = 8 (``128x8x512u2_s5``): 0.988-0.999x the time on the test set's five gated
+    shapes above 4 MiB per expert at M = 2-512 (split and copy layouts; per-token and per-tensor input, both finalize
+    settings; the same output bits), level at M = 2-4 on DeepSeek-V4.1-Flash and Muse-Spark; Nemotron 3 Ultra (ReLU2)
+    1.002-1.004x at M = 8-128, hence gated only."""
+    return bm == 16 and not (die and gated)
+
+
+def gate_up_worker_regs(long, gated):
+    """The registers of the gate/up's worker warps (load, MMA, scale and gather warps; the epilogue warps get the rest
+    of the register file, ``GroupedGemm(worker_regs)``): 48 for the long batches' token-major gate/up of non-gated
+    shapes (ReLU2), else 32. At 32 the gather warps' tokens of a tile spill; at 48 they do not and the gate/up runs
+    faster, but its CTAs drift further apart over the static tile order, so the experts' weights are shared less in
+    L2 (2-12% more L2 misses: Muse-Spark, Qwen3.8-2.4T, Nemotron 3 Super at M = 16384). Non-gated: Nemotron 3 Super
+    0.970-0.991x the time (at the power limit 0.976-0.981x) at M = 1024-16384, Nemotron 3 Ultra 0.976-0.995x (0.986-0.994x)
+    at M = 2048-16384, their gate/up bound by its row gathers (Super: tensor pipes 23% busy). Gated shapes: mostly
+    within 1% but slower where the DRAM bound (Muse-Spark at M = 16384 4.2%) or at the power limit (Qwen3.8-2.4T at
+    M = 16384, GLM-5.3-Flash at M = 8192: 1.3-1.4%)."""
+    return 48 if long and not gated else 32
 
 
 def gate_up_claim(m, h):
@@ -288,7 +308,8 @@ def gate_up_claim(m, h):
 
 def die_gate_up_stages(m, h):
     """Short batches by die (``die_schedule``): whether the weight-major gate/up without weight pairs fits its stages to
-    ``die_cta_smem`` (K 256 at block_m 16: 8 -> 14 stages at 327 KB) rather than keeping the stage count of
+    ``die_cta_smem`` (K 256 at block_m 16: 8 -> 14 stages at 327 KB; K 512 for gated shapes, ``gate_up_k256``: 4 -> 7)
+    rather than keeping the stage count of
     ``gate_up_k256`` / ``pick_tiles``. From DIE_GU_STAGES_M tokens 1-5.8% faster on the gated shapes with H of 4096 and
     more (level at H 2048); at M = 2-4 2-5% faster at H 7168 / 8192 (DeepSeek V3, Qwen3.8-2.4T) but up to 2% slower at
     H 4096 / 5120 (GLM-5.3-Flash, Muse-Spark, DeepSeek V4.1 Flash), hence DIE_GU_STAGES_H."""
@@ -417,6 +438,7 @@ class Rules(schedule.Rules):
     gate_up_claim = _late("gate_up_claim")
     weight_pair_gate_up = _late("weight_pair_gate_up")
     gate_up_k256 = _late("gate_up_k256")
+    gate_up_worker_regs = _late("gate_up_worker_regs")
     weight_pair_down = _late("weight_pair_down")
     short_down_smem = _late("short_down_smem")
     wide_down_pairs = _late("wide_down_pairs")
