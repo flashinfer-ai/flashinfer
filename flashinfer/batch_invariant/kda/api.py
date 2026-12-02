@@ -42,6 +42,7 @@ Every unsupported argument raises :class:`flashinfer.batch_invariant.BatchInvari
 
 from __future__ import annotations
 
+import functools
 import math
 from typing import Dict, List, Optional, Tuple
 
@@ -598,8 +599,9 @@ def recurrent_kda_batch_invariant(
             ) from e
         return out, (initial_state if output_final_state else None)
 
+    cu_dev = None
     if cu_seqlens is not None:
-        cu = [int(x) for x in cu_seqlens.tolist()]
+        cu = cu_seqlens.tolist()
         lens = [cu[i + 1] - cu[i] for i in range(N)]
         if cu[0] != 0 or cu[-1] != T or any(n <= 0 for n in lens):
             raise unsupported(
@@ -607,8 +609,13 @@ def recurrent_kda_batch_invariant(
                 "cu_seqlens that are not increasing from 0 to the token count",
                 "nonempty sequences tiling the tokens",
             )
+        # the validated offsets as the caller holds them on the device, when the kernel can take them as they are
+        if cu_seqlens.dtype == torch.int64 and cu_seqlens.is_contiguous():
+            cu_dev = cu_seqlens
     else:
         lens = [T] * N
+    # the default slots are an arange inside the pool: nothing to read back
+    slot_list = list(range(N)) if ssm_state_indices is None else None
     packed = _pack(q, k, v, g, beta, H, HV)
     rows = _append(
         ep,
@@ -621,6 +628,8 @@ def recurrent_kda_batch_invariant(
         dt_bias,
         lower_bound,
         scale,
+        slot_list=slot_list,
+        cu_dev=cu_dev,
     )
     if output is not None:
         output.view(-1, HV, HEAD_DIM).copy_(rows)
@@ -628,6 +637,13 @@ def recurrent_kda_batch_invariant(
     else:
         out = rows.view(v.shape)
     return out, (initial_state if output_final_state else None)
+
+
+@functools.cache
+def _prefill_modules():
+    from ... import kda, kda_prefill, kda_prefill_cute
+
+    return kda, kda_prefill, kda_prefill_cute
 
 
 def _pinned(
@@ -642,31 +658,66 @@ def _pinned(
 ):
     """The class's term: the chunked prefill on its pinned route, from the fp32 states ``init`` (updated in place; with
     ``indices`` they are the pool slots of the sequences)."""
-    from ... import kda_prefill_cute
-    from ...kda import recurrent_kda
-
-    q, k, v, g, beta = packed
+    kda, kda_prefill, kda_prefill_cute = _prefill_modules()
+    q, k, v, g, beta = (t.unsqueeze(0) for t in packed)
     dt_bias = dt_bias.reshape(-1, HEAD_DIM)
+    args = dict(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        initial_state=init,
+        lower_bound=lower_bound,
+        cu_seqlens=cu,
+    )
     with kda_prefill_cute.force_route(ROUTE):
-        out, final = recurrent_kda(
-            q[None],
-            k[None],
-            v[None],
-            g[None],
-            beta[None],
-            A_log=A_log,
-            dt_bias=dt_bias,
-            scale=scale,
-            initial_state=init,
-            output_final_state=True,
+        # what recurrent_kda(backend="cute-dsl") runs for a plain prefill it takes; any other call goes through it
+        if kda_prefill._is_plain_multi_token_prefill(
+            q, cu, None
+        ) and kda_prefill_cute._is_cute_dsl_kda_prefill_eligible(
+            **args,
             use_qk_l2norm_in_kernel=True,
             use_gate_in_kernel=True,
-            lower_bound=lower_bound,
-            cu_seqlens=cu,
+            seq_order=None,
             ssm_state_indices=indices,
+            num_spec_tokens=None,
+            num_accepted_tokens=None,
+            output=None,
+            initial_state_source=None,
+            initial_state_indices=None,
             beta_is_logit=True,
-            backend="cute-dsl",
-        )[:2]
+            state_checkpoints=None,
+            checkpoint_cu_starts=None,
+            checkpoint_state_indices=None,
+            checkpoint_every_n_tokens=0,
+        ):
+            out, final = kda_prefill_cute._run_cute_dsl_kda_prefill(
+                **args,
+                scale=scale,
+                output_final_state=True,
+                seq_order=None,
+                output=None,
+                prefill_workspace=None,
+                state_indices=indices,
+                state_checkpoints=None,
+                checkpoint_cu_starts=None,
+                checkpoint_state_indices=None,
+                checkpoint_every_n_tokens=0,
+            )[:2]
+        else:
+            out, final = kda.recurrent_kda(
+                **args,
+                scale=scale,
+                output_final_state=True,
+                use_qk_l2norm_in_kernel=True,
+                use_gate_in_kernel=True,
+                ssm_state_indices=indices,
+                beta_is_logit=True,
+                backend="cute-dsl",
+            )[:2]
     if final is None or final.dtype != torch.float32:
         raise RuntimeError("the pinned KDA prefill did not return an fp32 final state")
     return out[0], final
@@ -683,6 +734,9 @@ def _append(
     dt_bias,
     lower_bound,
     scale,
+    *,
+    slot_list: Optional[List[int]] = None,
+    cu_dev: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """``lens[i]`` packed tokens appended to slot ``slot_ids[i]``, which holds ``counts[i]`` open rows (``None``: a
     prefill, every slot's state is taken as a chunk boundary and its open rows are dropped): the rows up to
@@ -690,7 +744,8 @@ def _append(
     boundary state, the tail in one more launch of the step kernel (:func:`.spec.append_split`). Both kernels give
     the full call's rows by the prefill kernel's causality, the hypothesis the class rests on."""
     dev = pool.device
-    slot_list = _host_slots(slot_ids, int(pool.shape[0]))
+    if slot_list is None:
+        slot_list = _host_slots(slot_ids, int(pool.shape[0]))
     offs = [0]
     for n in lens:
         offs.append(offs[-1] + n)
@@ -702,7 +757,8 @@ def _append(
     if fresh:
         # a sequence shorter than a chunk starts with the step kernel: its slot becomes a boundary here
         short = [slot_list[i] for i, (_, w, _) in enumerate(splits) if not w]
-        ep.begin(pool, torch.tensor(short, dtype=torch.int32, device=dev))
+        if short:
+            ep.begin(pool, torch.tensor(short, dtype=torch.int32, device=dev))
     scale_f = HEAD_DIM**-0.5 if scale is None else float(scale)
     rows = None
     if any(head or tail for head, _, tail in splits):
@@ -732,9 +788,11 @@ def _append(
     whole = [i for i, (_, w, _) in enumerate(splits) if w]
     if whole and all(head == 0 and tail == 0 for head, _, tail in splits):
         # whole chunks from boundaries only: the caller's rows and the pool's slots as they are
+        if cu_dev is None:
+            cu_dev = torch.tensor(offs, dtype=torch.int64, device=dev)
         rows, _ = _pinned(
             packed,
-            torch.tensor(offs, dtype=torch.int64, device=dev),
+            cu_dev,
             pool,
             A_log,
             dt_bias,
@@ -902,5 +960,6 @@ def recurrent_kda_batch_invariant_extend(
         dt_bias,
         lower_bound,
         scale,
+        slot_list=slot_list,
     )
     return rows.view(v.shape)
