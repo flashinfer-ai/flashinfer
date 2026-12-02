@@ -25,6 +25,7 @@ from .hopper_mxfp4 import (
     MegaMoEHopperMxfp4SymmBuffer,
     _allocate_fp4_symm_buffer,
     _build_fp4_inputs,
+    default_fp4_fc2_act_scale_k,
 )
 
 TransformedInt4Weights = Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
@@ -50,7 +51,8 @@ class MegaMoEHopperInt4Config(MegaMoEHopperMxfp4Config):
     _weight_format: ClassVar[str] = "INT4"
     mma_tiler_mnk: Tuple[int, int, int] = (256, 64, 128)
     compact_pull_buffer: bool = True
-    # The 1x128 FC2-activation scale is validated for MXFP4 / NVFP4 only.
+    # Direct construction keeps 1x64 FC2-activation scales; the factory and
+    # the backend select the per-shape default (default_fp4_fc2_act_scale_k).
     fc2_act_scale_k: int = dataclasses.field(default=64, kw_only=True)
 
     def _validate_conversion_layout(self) -> None:
@@ -58,8 +60,6 @@ class MegaMoEHopperInt4Config(MegaMoEHopperMxfp4Config):
             raise ValueError(
                 "INT4 currently requires fc1_ready_mode='tile', fc2_tail_n8=False"
             )
-        if self.fc2_act_scale_k != 64:
-            raise ValueError("INT4 currently requires fc2_act_scale_k=64")
 
 
 @dataclasses.dataclass
@@ -87,6 +87,7 @@ class MegaMoEHopperInt4Frontend(MegaMoEHopperMxfp4Frontend):
             ("compact_pull_buffer", c.compact_pull_buffer),
             ("dispatch_pull", c.dispatch_pull_batch, c.dispatch_pull_rotate),
             ("fc2_row_store", c.fc2_row_store),
+            ("fc2_act_scale_k", c.fc2_act_scale_k),
             *MegaMoEHopperFp8Frontend._mega_compile_key(self),
         )
 
@@ -117,8 +118,16 @@ def resolve_hopper_int4_knobs(
     gate_up_clamp: Optional[float] = 10.0,
     routing_profile: str = "block_permutation_v1",
     num_tokens: Optional[int] = None,
+    fc2_act_scale_k: Optional[int] = None,
 ) -> dict:
-    """Read the INT4 cache, falling back to the first legal search tactic."""
+    """Read the INT4 cache, then the shared FP4 default, then the first legal
+    search tactic.
+
+    Cache entries are keyed by the h block, and every choice must be able to
+    form it (M=256 cooperative for 1x128).
+    """
+    if fc2_act_scale_k is None:
+        fc2_act_scale_k = default_fp4_fc2_act_scale_k(num_total_experts, num_topk)
     if isinstance(knobs, dict):
         return _validate_complete_int4_tactic(knobs, source="explicit INT4 knobs")
     if knobs is not None:
@@ -132,6 +141,7 @@ def resolve_hopper_int4_knobs(
     )
     from .knob_cache import lookup_knobs
     from .mxfp4_tuner import (
+        is_hopper_mxfp4_tactic_h_block_compatible,
         is_hopper_mxfp4_tactic_shape_compatible,
         require_hopper_mxfp4_fused_tuning_device,
     )
@@ -144,6 +154,7 @@ def resolve_hopper_int4_knobs(
         num_experts=num_total_experts,
         world_size=world_size,
         routing_profile=routing_profile,
+        fc2_act_scale_k=fc2_act_scale_k,
     )
     cached = lookup_knobs(
         dtype=_INT4_TUNING_DTYPE_ID,
@@ -165,11 +176,19 @@ def resolve_hopper_int4_knobs(
         )
         if not is_hopper_mxfp4_tactic_shape_compatible(
             tactic, hidden=hidden, intermediate=intermediate
+        ) or not is_hopper_mxfp4_tactic_h_block_compatible(
+            tactic, fc2_act_scale_k=fc2_act_scale_k
         ):
             raise ValueError(
-                "INT4 tuning-cache tactic is incompatible with the model shape"
+                "INT4 tuning-cache tactic is incompatible with the model shape "
+                f"or fc2_act_scale_k={fc2_act_scale_k}"
             )
         return tactic
+    from .mxfp4_optimization import hopper_fp4_shared_default_tactic
+
+    shared = hopper_fp4_shared_default_tactic(num_topk=num_topk, **domain)
+    if shared is not None:
+        return _validate_complete_int4_tactic(shared, source="INT4 shared default")
     return hopper_int4_candidates(**domain)[0]
 
 
@@ -209,6 +228,14 @@ def _resolve_hopper_int4_mega_moe_config(
         raise ValueError(
             "pass either explicit INT4 geometry/execution axes or knobs=, not both"
         )
+    if "fc2_act_scale_k" not in config_kwargs:
+        fc2_act_scale_k = default_fp4_fc2_act_scale_k(num_total_experts, num_topk)
+        # The per-shape 1x128 default needs an M256 cooperative tile; an
+        # explicit manual tile that cannot form it keeps 1x64.
+        tile = config_kwargs.get("mma_tiler_mnk", MegaMoEHopperInt4Config.mma_tiler_mnk)
+        if manual and (int(tile[0]) != 256 or config_kwargs.get("pingpong", False)):
+            fc2_act_scale_k = 64
+        config_kwargs["fc2_act_scale_k"] = fc2_act_scale_k
     if gate_up_clamp is _UNSET:
         gate_up_clamp = 10.0 if activation_clamp is None else None
     clamp = resolve_gate_up_clamp(
@@ -239,6 +266,7 @@ def _resolve_hopper_int4_mega_moe_config(
         num_max_tokens=num_max_tokens,
         gate_up_clamp=clamp,
         routing_profile=config.routing_profile,
+        fc2_act_scale_k=config_kwargs["fc2_act_scale_k"],
     )
     return dataclasses.replace(
         config, **{**MXFP4_PULL_DEFAULTS, **tactic, **config_kwargs}

@@ -1685,6 +1685,59 @@ T32 and T128. The one gain, MXFP4 T256 folded N32 (-2.3%, K128), comes from
 the 1x128 FC2 conversion overlap that only the folded layout keeps; the
 heuristic table is unchanged.
 
+### Shared FP4 / INT4 defaults for two more shapes (2026-12-01)
+
+Shapes without a measured MXFP4 table (and outside the NVFP4 reference
+profile) fall back to the legacy 8-bucket heuristic, whose tile for an
+H2560 or H7168 EP8 shape was never measured there. A sweep of the
+h-block-legal base union at those shapes, followed by paired replication,
+found three bucket overrides that win on all three formats. They live in
+`mxfp4_optimization._SHARED_FP4_DEFAULTS` and are consulted after the
+format's own measured default (MXFP4 table, NVFP4 profile) and before the
+legacy heuristic (INT4: before the first search candidate). Each tactic is
+already in every format's candidate domain, so tuning-cache identities are
+unchanged and a cached winner still takes precedence.
+
+H200 GPUs (EP8 on one 8-GPU node, EP4 on four GPUs of another),
+block-permutation routing, clamp 10, top-k reduction included; 10 warmups,
+50 iterations, maximum of the rank medians, three rounds in alternating
+order. Latency is the median over rounds; the change is the median of the
+per-round new/legacy ratios (all rounds within 2.5% of it). EP8 used the
+shape's default `fc2_act_scale_k=128`, EP4 64. Legacy tactics:
+EP8 T128 256,16,256 / cluster 2x1x1 / static; EP4 256,32,128 unfolded, two
+dispatch warps.
+
+| Shape | Tokens/rank | New tactic | NVFP4 (µs) | MXFP4 (µs) | INT4 (µs) |
+|:---|---:|:---|:---|:---|:---|
+| H7168/I3072/E384/top-6 EP8 | 32 | 256,32,128 (not used) | 518.9 → 538.7 (+3.8%) | 486.8 → 517.9 (+6.3%) | 522.0 → 568.3 (+8.9%) |
+| | 64 | 256,32,128 (not used) | 525.9 → 545.5 (+3.7%) | 500.8 → 527.8 (+5.4%) | 534.1 → 574.6 (+7.5%) |
+| | **128** | **256,32,128** | 684.5 → 556.2 (-18.7%) | 640.9 → 535.6 (-16.7%) | 709.8 → 584.9 (-17.6%) |
+| | 256 | 256,32,128 (= legacy) | 795.0 → 795.6 (+0.1%) | 774.3 → 772.6 (-0.2%) | 867.9 → 867.5 (-0.1%) |
+| H2560/I640/E512/top-10 EP4 | **8** | **256,16,128** | 109.6 → 105.7 (-3.5%) | 107.2 → 104.4 (-3.4%) | 110.7 → 106.9 (-3.5%) |
+| | **16** | **256,16,128** | 142.1 → 134.8 (-5.1%) | 137.6 → 129.2 (-6.5%) | 146.9 → 139.5 (-5.1%) |
+| | **32** | **256,16,128** | 155.5 → 148.4 (-4.5%) | 154.2 → 144.8 (-6.1%) | 161.8 → 151.9 (-6.0%) |
+| | **64** | **256,16,128** | 165.7 → 158.1 (-4.7%) | 160.7 → 153.3 (-4.6%) | 171.0 → 164.3 (-4.0%) |
+| | **128** | **256,16,128** | 171.4 → 164.6 (-4.0%) | 165.3 → 155.8 (-5.6%) | 175.7 → 167.9 (-4.5%) |
+| | 256 | 256,16,128 (not used) | 177.4 → 245.2 (+38.2%) | 176.2 → 240.6 (+36.2%) | 184.2 → 263.8 (+43.2%) |
+| | 256 | folded 256,64,128 (not used) | 180.7 → 228.8 (+26.7%) | 174.9 → 214.6 (+22.7%) | 185.2 → 226.2 (+22.1%) |
+| | **512** | **folded 256,64,128** | 287.0 → 261.3 (-9.0%) | 280.4 → 252.1 (-10.1%) | 298.2 → 258.0 (-13.4%) |
+| | 1024 | folded 256,64,128 (not used) | 418.4 → 425.0 (+1.8%) | 407.6 → 418.6 (+2.7%) | 438.3 → 425.4 (-3.0%) |
+
+Bold rows are the overrides. The unfolded tactics use cluster 1x1x1, group
+hint 330, one scheduler stage, two dispatch warps, FC1 store offload and
+atomic-counter load balance; the folded one is the K128 folded N64 tactic of
+the H2560 EP2 table at group hint 264. At EP8 T128 the legacy K256 N16 tile
+with a 2x1x1 cluster is the outlier: its neighbours T32/T64 keep it and are
+faster with it. At EP4 the N16 tile pays while routed rows per expert stay
+below the N32 tile (about 10 at T128); at T256 it doubles the tile count.
+The h block was A/B'd at these shapes with identical tactics. For
+H7168/E384/top-6, 1x128 was neutral (within 1.2%) up to T128 and 0.3-4.2%
+faster from T512 up at both EP4 and EP8 on all three formats, so INT4 now
+takes the same E384/top-6 default of 128 as NVFP4 and MXFP4 (its K128
+reference reproduces the kernel bitwise on M256 tiles). For
+H2560/E512/top-10, 128 was 0.6-3.6% slower at EP8 T2048/T8192 and within 2%
+either way at EP4, so 64 stays. No h128-legal tile beat these defaults.
+
 ### Reproducing tuning and direct benchmark runs
 
 From an installed checkout, select a fresh cache path and populate it with

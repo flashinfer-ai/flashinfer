@@ -709,11 +709,27 @@ def resolve_hopper_nvfp4_knobs(
             if cached is not None and compatible(cached):
                 return cached
 
+    from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_optimization import (
+        hopper_fp4_shared_default_tactic,
+    )
     from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_tuner import (
         _ordered_base_candidates,
     )
 
-    choices = ([] if profile is None else [profile["requested_tactic"]]) + list(
+    shared = hopper_fp4_shared_default_tactic(
+        num_max_tokens,
+        hidden=hidden,
+        intermediate=intermediate,
+        num_experts=num_total_experts,
+        world_size=world_size,
+        num_topk=num_topk,
+        routing_profile=routing_profile,
+        fc2_act_scale_k=fc2_act_scale_k,
+    )
+    choices = (
+        ([] if profile is None else [profile["requested_tactic"]])
+        + ([] if shared is None else [shared])
+    ) + list(
         _ordered_base_candidates(
             num_max_tokens,
             hidden=hidden,

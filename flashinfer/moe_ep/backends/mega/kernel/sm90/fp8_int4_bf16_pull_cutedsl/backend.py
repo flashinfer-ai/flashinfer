@@ -37,10 +37,6 @@ class Sm90PullInt4MegaKernelBackend(Sm90PullMxfp4MegaKernelBackend):
     def kernel_name(cls) -> str:
         return "sm90_fp8_int4_bf16_pull_cutedsl"
 
-    def _knob_resolver_kwargs(self) -> dict[str, Any]:
-        # INT4 tactics carry no FC2-activation scale block (fixed at 64).
-        return {}
-
     def preprocess_weights(
         self, weights: MoEWeightPack, fleet_params: FleetParams
     ) -> TransformedMegaWeights:

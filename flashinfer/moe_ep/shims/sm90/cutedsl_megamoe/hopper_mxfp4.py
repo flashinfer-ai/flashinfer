@@ -1081,11 +1081,11 @@ def resolve_hopper_mxfp4_knobs(
         return tactic
 
     from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_optimization import (
+        hopper_fp4_shared_default_tactic,
         hopper_mxfp4_fused_default_tactic,
     )
 
-    default = hopper_mxfp4_fused_default_tactic(
-        num_max_tokens,
+    shape = dict(
         hidden=hidden,
         intermediate=intermediate,
         num_experts=num_total_experts,
@@ -1093,6 +1093,11 @@ def resolve_hopper_mxfp4_knobs(
         routing_profile=routing_profile,
         num_topk=num_topk,
     )
+    default = hopper_mxfp4_fused_default_tactic(num_max_tokens, **shape)
+    if default is None:
+        default = hopper_fp4_shared_default_tactic(
+            num_max_tokens, fc2_act_scale_k=fc2_act_scale_k, **shape
+        )
     if default is not None:
         return _validate_complete_mxfp4_tactic(
             default, source="MXFP4 per-bucket default"
