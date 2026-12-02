@@ -25,10 +25,12 @@ the max_seq_len 2049 where the listed ranges of B200 and GB300 start):
   capture or in the stateless mode;
 - the ``max_seq_len`` field of the ``backend="auto"`` decision memo keeps the side
   of the split-KV range start, also a start inside a bucket (no GPU needed);
-- the split-count rule: up to 32 splits, up to 64 for one query row whose
-  max_seq_len KV tiles hold at least the device's start (65536 tokens on B200,
-  131072 on GB300; an unlisted device keeps 32), every other launch unchanged,
-  and the binding's caps equal the host's (no GPU needed);
+- the split-count rule: up to 32 splits, more (up to 64, one wave of clusters)
+  for the query-row counts a device lists whose max_seq_len KV tiles hold at
+  least the listed start (one row from 65536 tokens on B200 and 131072 on GB300,
+  two rows from 131072 on B200 and 262144 on GB300; an unlisted device or row
+  count keeps 32), every other launch unchanged, and the binding's caps equal
+  the host's (no GPU needed);
 - more than 32 splits (the wide reducer build), forced at 33, 37, 38, 48 and 64
   splits and at the counts the rule picks: on live rows accuracy against FP64 at
   the level of TRTLLM-GEN (as above, three draws), padded rows hold +0,
@@ -678,7 +680,7 @@ def _narrow_plan(total_q, max_seq_len, num_sms):
 
 
 def _wide_plan(total_q, max_seq_len, num_sms):
-    """The split count of one query row of long KV: at most 64 splits."""
+    """The split count of a launch the wide rule covers: at most 64 splits."""
     resident = max(1, num_sms // 2)
     tiles = max(1, -(-max_seq_len // 128))
     split = min(64, max(1, resident // max(1, total_q)), tiles)
@@ -686,19 +688,24 @@ def _wide_plan(total_q, max_seq_len, num_sms):
 
 
 def test_splitkv_plan_wide_rule():
-    """``plan_kv_split`` allows up to 64 splits only for one query row whose
-    max_seq_len KV tiles hold at least the device's start (65536 tokens on B200,
-    131072 on GB300); every other launch, an unlisted device and a call without
-    ``arch`` keep the 32-split count they had. One wave of clusters at most, and
-    the count depends on max_seq_len only through its KV tile count. No GPU
+    """``plan_kv_split`` allows more than 32 splits (up to 64) only for the
+    query-row counts a device lists, at a max_seq_len whose KV tiles hold at
+    least the listed start: one row from 65536 tokens on B200 and 131072 on
+    GB300, two rows from 131072 on B200 and 262144 on GB300. Three or more
+    rows, every other launch, an unlisted device and a call without ``arch``
+    keep the 32-split count they had. One wave of clusters at most, and the
+    count depends on max_seq_len only through its KV tile count. No GPU
     needed."""
     assert cake_module._SPLITKV_MAX_SPLIT == 64
     assert cake_module._SPLITKV_NARROW_MAX_SPLIT == 32
-    starts = {("sm_100a", 148): 65536, ("sm_103a", 152): 131072}
+    starts = {
+        ("sm_100a", 148): {1: 65536, 2: 131072},
+        ("sm_103a", 152): {1: 131072, 2: 262144},
+    }
     assert starts == cake_module._SPLITKV_WIDE_MIN_SEQ_LEN
-    assert cake_module._SPLITKV_WIDE_MAX_ROWS == 1
-    for start in starts.values():
-        assert start % cake_module._KV_TILE == 0
+    for device_starts in starts.values():
+        for start in device_starts.values():
+            assert start % cake_module._KV_TILE == 0
     plan = cake_module.plan_kv_split
     devices = (("sm_100a", 148), ("sm_103a", 152))
     # (rows, max_seq_len) -> splits on B200 (sm_100a, 148 SMs) and GB300
@@ -717,8 +724,15 @@ def test_splitkv_plan_wide_rule():
         (1, 262144): (64, 64),
         (2, 32768): (32, 32),
         (2, 65536): (32, 32),
-        (2, 131072): (32, 32),
+        (2, 130944): (32, 32),
+        (2, 130945): (37, 32),
+        (2, 131072): (37, 32),
+        (2, 262016): (37, 32),
+        (2, 262017): (37, 38),
+        (2, 262144): (37, 38),
+        (2, 524288): (37, 38),
         (3, 65536): (24, 25),
+        (3, 131072): (24, 25),
         (3, 262144): (24, 25),
     }
     for (rows, max_seq_len), splits in expected.items():
@@ -751,17 +765,21 @@ def test_splitkv_plan_wide_rule():
         130945,
         131072,
         131200,
+        262016,
+        262017,
         262144,
+        524288,
     )
     # The listed devices, the other arch at the same SM count, and no arch.
     for arch, num_sms in devices + (("sm_103a", 148), ("sm_100a", 152), (None, 148)):
-        start = starts.get((arch, num_sms))
+        device_starts = starts.get((arch, num_sms), {})
         for rows in range(1, 39):
+            start = device_starts.get(rows)
             for max_seq_len in lengths:
                 split = plan(rows, max_seq_len, num_sms, arch)
                 case = (arch, num_sms, rows, max_seq_len)
                 tiles = -(-max_seq_len // 128)
-                if start is None or rows > 1 or tiles * 128 < start:
+                if start is None or tiles * 128 < start:
                     assert split == _narrow_plan(rows, max_seq_len, num_sms), case
                 else:
                     assert split == _wide_plan(rows, max_seq_len, num_sms), case
@@ -948,6 +966,9 @@ _WIDE_PLAN_CASES = {
     "rows1_kv131072": (1, 1, 32, False, 1.0, "varied", 131072),
     "rows1_kv131200": (1, 1, 32, False, 1.0, "varied", 131200),
     "rows1_q_len1_page64_sink_bmm2_kv196736": (1, 1, 64, True, 0.5, "varied", 196736),
+    "rows2_page32_padded_kv131072": (2, 1, 32, False, 1.0, "padded", 131072),
+    "rows2_page32_padded_kv262144": (2, 1, 32, False, 1.0, "padded", 262144),
+    "rows2_q_len2_page64_sink_bmm2_kv262144": (1, 2, 64, True, 0.5, "varied", 262144),
 }
 
 
@@ -956,8 +977,9 @@ def test_splitkv_wide_plan_cases_match_trtllm_gen_and_fp64(
     splitkv_device, splitkv_domains, forced_split, case
 ):
     """The split counts the rule picks above 32 on B200 and GB300 (64 at one row
-    of KV 131072, 61 at KV 131200, 62 at KV 196736): accuracy against FP64 at
-    the level of TRTLLM-GEN."""
+    of KV 131072, 61 at KV 131200, 62 at KV 196736; 37 on B200 at two rows of KV
+    131072, 37 on B200 and 38 on GB300 at two rows of KV 262144): accuracy
+    against FP64 at the level of TRTLLM-GEN."""
     batch, q_len, max_seq_len = (
         _WIDE_PLAN_CASES[case][0],
         _WIDE_PLAN_CASES[case][1],
@@ -1003,17 +1025,18 @@ def _check_deterministic(decode, query):
 @pytest.mark.parametrize(
     "case,num_split",
     [("rows2_q_len2_page64_sink_kv32768", split) for split in _WIDE_SPLITS]
-    + [("rows1_kv131072", None)],
+    + [("rows1_kv131072", None), ("rows2_q_len2_page64_sink_kv262144", None)],
 )
 def test_splitkv_wide_split_counts_are_deterministic(
     splitkv_device, splitkv_domains, forced_split, case, num_split
 ):
-    """More than 32 splits (forced, or the rule's 64 at one row of KV 131072):
-    200 eager calls and 1000 graph replays give identical bits, and the
-    stateless mode agrees."""
+    """More than 32 splits (forced, or the rule's 64 at one row of KV 131072 and
+    37 or 38 at two rows of KV 262144): 200 eager calls and 1000 graph replays
+    give identical bits, and the stateless mode agrees."""
     batch, q_len, page_size, max_seq_len, has_sink = {
         "rows2_q_len2_page64_sink_kv32768": (1, 2, 64, 32768, True),
         "rows1_kv131072": (1, 1, 32, 131072, False),
+        "rows2_q_len2_page64_sink_kv262144": (1, 2, 64, 262144, True),
     }[case]
     if num_split is None:
         arch, num_sms = splitkv_device
