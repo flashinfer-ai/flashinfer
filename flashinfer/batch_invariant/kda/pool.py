@@ -123,6 +123,7 @@ def _new_pool(pool: torch.Tensor, key: _Key) -> "ExactPool":
             "a pool whose first element is 16-byte aligned (the kernels load 16 bytes at a time)",
         )
     first, last = key[1], key[1] + pool.numel()
+    taken = []
     for other in list(_POOLS):
         storage, offset, shape = other
         if storage != key[0] or offset >= last or first >= offset + math.prod(shape):
@@ -140,6 +141,9 @@ def _new_pool(pool: torch.Tensor, key: _Key) -> "ExactPool":
                 "a state pool that overlaps a pool of another shape or offset on the same buffer while that pool has open chunks or a verify to settle",
                 "the same pool extent on every call (its open rows and its verify record are kept per extent; settle or reset the slots before another extent takes over)",
             )
+        taken.append(other)
+    # a refused switch retires nothing
+    for other in taken:
         gone = _POOLS.pop(other, None)
         if gone is not None:
             _RETIRED[other] = gone[0]

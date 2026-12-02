@@ -413,6 +413,69 @@ def test_explicit_accept_then_other_calls():
 
 
 @needs_device
+def test_prefill_drops_a_live_verify():
+    """A verify inside a chunk leaves the fp32 boundary as it was; a prefill of the slot right after it, with no
+    other write between, drops the verify: a late settlement changes nothing."""
+    h, T = 16, 6
+    p = params(h)
+    req = Requests(h, 1, 80, SEED + 5800, [3])
+    pool, twin = start_pools(req, [0], p)
+    call_api(p)(req.stacked(req.drafts(T, [2])), pool, [0], None)
+    assert same_bits(pool, twin)
+    piece = [sub(req.true[0], 0, 40)]
+    rows = bi_prefill(piece, pool, [0], p)
+    assert same_bits(rows, bi_prefill(piece, twin, [0], p))
+    recurrent_kda_batch_invariant_accept(pool, ints([0]), ssm_state_indices=ints([0]))
+    assert_same_state(pool, twin, [0])
+
+
+@needs_device
+def test_false_is_a_neutral_num_spec_tokens():
+    h = 16
+    p = params(h)
+    req = Requests(h, 2, 80, SEED + 5900, [5, 9])
+    pool, twin = start_pools(req, [0, 1], p)
+    tok = {
+        key: torch.stack(
+            [s[key][q0 : q0 + 1] for s, q0 in zip(req.true, req.pos, strict=True)], 0
+        )
+        for key in KEYS
+    }
+    out = recurrent_kda(
+        *(tok[key] for key in KEYS),
+        initial_state=pool,
+        ssm_state_indices=ints([0, 1]),
+        num_spec_tokens=False,
+        batch_invariant=True,
+        **_fused(p),
+    )[0]
+    rows = twin_steps(req, twin, [0, 1], p, [1, 1])
+    assert_same_state(pool, twin, [0, 1])
+    for i in range(2):
+        assert same_bits(out[i, 0], rows[i][0])
+
+
+@needs_device
+def test_output_of_a_verify_bumps_its_version():
+    h = 16
+    p = params(h)
+    req = Requests(h, 2, 80, SEED + 6000, [5, 9])
+    pool, _ = start_pools(req, [0, 1], p)
+    tok = req.stacked(req.drafts(4, [4, 4]))
+    out = torch.empty_like(tok["v"])
+    before = out._version
+    recurrent_kda_batch_invariant_verify(
+        *(tok[key] for key in KEYS),
+        initial_state=pool,
+        output=out,
+        A_log=p["A_log"],
+        dt_bias=p["dt_bias"],
+        lower_bound=LB,
+    )
+    assert out._version > before
+
+
+@needs_device
 @pytest.mark.parametrize("T", [3, 6, 16])
 def test_graph_replay(T):
     """Settlement and verify captured once as a CUDA graph (nothing is read back) and replayed across chunk
@@ -724,10 +787,12 @@ def test_other_extent_with_a_verify_to_settle_is_refused():
     req = Requests(h, 1, 80, SEED + 5700, [0])
     pool, _ = start_pools(req, [0], p)
     call_api(p)(req.stacked(req.drafts(16, [16])), pool, [0], None)
+    ep = bi_pool.get_pool(pool)
     with pytest.raises(BatchInvariantUnsupportedError, match="verify to settle"):
         recurrent_kda_batch_invariant_accept(
             pool[1:], ints([3]), ssm_state_indices=ints([0])
         )
+    assert bi_pool.get_pool(pool) is ep
     recurrent_kda_batch_invariant_accept(pool, ints([3]), ssm_state_indices=ints([0]))
     assert int(bi_pool.get_pool(pool).cnt[0, 0]) & (spec.CHUNK - 1) == 3
 
@@ -824,8 +889,8 @@ def test_kept_counts_outside_the_verify_are_clamped():
 
 @needs_device
 def test_replaced_state_and_reset_drop_the_verify():
-    """A slot whose state the caller replaced after a verify (a new request), and a slot that was reset: the late
-    settlement leaves both alone and the new request decodes from its own state."""
+    """A slot whose state the caller replaced after a verify (a new request), and a slot that was reset with the
+    state the verify left: the late settlement leaves both alone and each decodes from the state it holds."""
     h, T = 16, 6
     p = params(h)
     req = Requests(h, 2, 80, SEED + 4600, [13, 13])
@@ -833,10 +898,10 @@ def test_replaced_state_and_reset_drop_the_verify():
     pool, _ = start_pools(req, slots, p)
     call_api(p)(req.stacked(req.drafts(T, [2, 2])), pool, slots, None)
     fresh = [make_seq(40, h, SEED + 4700 + i, GATES["steep"]) for i in range(2)]
-    refs = [one_shot(s, p)[0] for s in fresh]
     pool[0].copy_(fresh[0]["s0"])
-    pool[1].copy_(fresh[1]["s0"])
     recurrent_kda_batch_invariant_reset(pool, ints([1]))
+    fresh[1]["s0"] = pool[1].clone()
+    refs = [one_shot(s, p)[0] for s in fresh]
     recurrent_kda_batch_invariant_accept(
         pool,
         ints([2, 2]),
@@ -892,8 +957,7 @@ def test_slot_outside_the_pool(bad):
         ssm_state_indices=ints([0, bad, 2]),
     )
     twin_steps(req, twin, [0, 1, 2], p, [2, 0, 4])
-    assert_same_state(pool, twin, [0, 2])
-    assert same_bits(pool[1], twin[1])
+    assert_same_state(pool, twin, [0, 1, 2])
 
 
 @needs_device
@@ -924,10 +988,20 @@ def test_unsupported_verify_inputs_raise_and_nothing_runs():
             output=torch.empty(2, 4, h, D, dtype=torch.float32, device="cuda"),
         ),
         dict(num_spec_tokens=3, output=pool.view(torch.bfloat16)[:1, :8]),
+        dict(num_spec_tokens=3, scale=float("nan")),
+        dict(num_spec_tokens=0.0),
     ]
     for kw in bad:
         with pytest.raises(BatchInvariantUnsupportedError):
             recurrent_kda(*args, **{**base, **kw})
+    inside = pool.view(torch.bfloat16).flatten()[: tok["v"].numel()].view_as(tok["v"])
+    with pytest.raises(BatchInvariantUnsupportedError, match="shares memory"):
+        recurrent_kda(*args, **{**base, "num_spec_tokens": 3, "output": inside})
+    with pytest.raises(BatchInvariantUnsupportedError, match="finite scale"):
+        call_scaled = dict(A_log=p["A_log"], dt_bias=p["dt_bias"], lower_bound=LB)
+        recurrent_kda_batch_invariant_verify(
+            *args, initial_state=pool, scale=float("inf"), **call_scaled
+        )
     long = req.stacked(req.drafts(17, [17, 17]))
     with pytest.raises(BatchInvariantUnsupportedError, match="at most 16"):
         call_api(p)(long, pool, [0, 1], None)

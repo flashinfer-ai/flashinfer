@@ -494,7 +494,9 @@ def recurrent_kda_batch_invariant(
         if value is None or value is False or (isinstance(value, int) and value == 0):
             continue
         raise unsupported(CLASS, f"{name}={value!r}", "the class's own inputs")
-    if num_spec_tokens == 0 and not isinstance(num_spec_tokens, bool):
+    if num_spec_tokens is False or (
+        type(num_spec_tokens) is int and num_spec_tokens == 0
+    ):
         num_spec_tokens = None
     if num_spec_tokens is None and num_accepted_tokens is not None:
         raise unsupported(
@@ -1017,6 +1019,9 @@ def _verify(
     else:
         H, HV = checked
     dev = q.device
+    scale_f = HEAD_DIM**-0.5 if scale is None else float(scale)
+    if not math.isfinite(scale_f):
+        raise unsupported(CLASS, f"scale={scale!r}", "a finite scale")
     _check_pool(initial_state, HV, dev)
     N, T = q.shape[:2]
     if N == 0 or T == 0:
@@ -1059,7 +1064,6 @@ def _verify(
                 "an output buffer of its own",
             )
     ep = get_pool(initial_state)
-    scale_f = HEAD_DIM**-0.5 if scale is None else float(scale)
     packed = _pack(q, k, v, g, beta, H, HV)
     rows = (
         torch.empty_like(packed[2])
@@ -1079,6 +1083,9 @@ def _verify(
         T,
         caller_output=output is not None,
     )
+    # the kernel wrote the caller's buffer behind autograd's back
+    if output is not None and not output.is_inference():
+        torch.autograd.graph.increment_version(output)
     return rows
 
 
@@ -1102,12 +1109,13 @@ def recurrent_kda_batch_invariant_verify(
     at most 16 tokens per sequence, appended to each slot's open chunk in one launch of the step kernel. Returns
     the bf16 ``[N, T, HV, 128]`` rows: row ``t`` of a sequence at position ``p`` is row ``p + t`` of its prefill and
     the row of the ``t + 1``-th of ``T`` single decode steps. The same call as
-    ``recurrent_kda(..., num_spec_tokens=T - 1, batch_invariant=True)``.
+    ``recurrent_kda(..., num_spec_tokens=T - 1, batch_invariant=True)`` for ``T >= 2`` (``num_spec_tokens=0`` there is
+    a decode step, which leaves no record and takes no ``num_accepted_tokens``; a verify of one token is this function).
 
     The slot is left ``T`` tokens ahead with a record of what the launch overwrote and of the decay prefix after
     each row. Settling the verify with ``a`` of its rows kept (:func:`recurrent_kda_batch_invariant_accept`, or
     ``num_accepted_tokens`` on the slot's next verify, which settles before it runs) leaves the slot at position
-    ``p + a`` in the state ``a`` single decode steps leave: its count and prefix become those of the kept position,
+    ``p + a`` in the state ``a`` single decode steps leave: its open-row count and prefix become those of the kept position,
     and the boundary state and cached rows come back from the record when the kept rows stop before a boundary the
     launch crossed. No row is run again. A verify that is not settled counts as kept in full. On a slot whose state
     the caller had replaced (or that was never begun) keeping no row leaves the slot begun at that state: the same
