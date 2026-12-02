@@ -60,7 +60,6 @@ class ColonelsRunner(MoERunner):
         self.tactics = backend.tactics or self._get_tactics()
         self._accepted_shapes = {}
         self._workspaces = {}
-        self._scratch = None
         self._valid = {}
         self._default_tactics = {}
 
@@ -156,8 +155,7 @@ class ColonelsRunner(MoERunner):
                     raise RuntimeError(
                         "Warm the Colonels workspace before CUDA graph capture"
                     )
-            needs_scratch = any("gmem" in t.variant for t in self.tactics)
-            workspace = self.runtime.Workspace(
+            self._workspaces[key] = self.runtime.Workspace(
                 capacity,
                 hidden_size,
                 self.config.experts.intermediate_size,
@@ -165,11 +163,8 @@ class ColonelsRunner(MoERunner):
                 self.top_k,
                 {t.block_m for t in self.tactics if t.variant != "bf16_gemv"},
                 self.device,
-                needs_scratch,
-                scratch=self._scratch,
+                needs_scratch=False,
             )
-            self._workspaces[key] = workspace
-            self._scratch = workspace.scratch
         return self._workspaces[key]
 
     def _prepare_tuning_inputs(self, inputs, *, expert_map):
@@ -340,6 +335,13 @@ class ColonelsRunner(MoERunner):
             else workspace.sort(ids, weights, self.total_experts, tactic.block_m)
         )
         xs, s1, s2 = self._launch_scales(xs, s1, s2)
+        scratch = None
+        if "gmem" in tactic.variant:
+            # Keep scratch launch-local so the allocator can reuse it across
+            # layers on this stream, including within a captured graph.
+            scratch = self.runtime.allocate_scratch(
+                self.config.experts.intermediate_size, self.device, tactic.block_m
+            )
         return self.runtime.launch(
             tactic,
             self.kind,
@@ -349,7 +351,7 @@ class ColonelsRunner(MoERunner):
             routing,
             weights,
             out,
-            scratch=workspace.scratch if "gmem" in tactic.variant else None,
+            scratch=scratch,
             x_scale=xs,
             w1_scale=s1,
             w2_scale=s2,

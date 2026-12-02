@@ -26,10 +26,12 @@ def get_num_sm_ids(device_index):
         return count.item()
 
 
-def allocate_scratch(intermediate_size, device):
+def allocate_scratch(intermediate_size, device, block_m=128):
     with torch.cuda.device(device):
         return torch.empty(
-            get_num_sm_ids(torch.cuda.current_device()) * 128 * intermediate_size,
+            get_num_sm_ids(torch.cuda.current_device())
+            * min(block_m, 128)
+            * intermediate_size,
             dtype=torch.bfloat16,
             device=device,
         )

@@ -95,8 +95,9 @@ and GEMV z-splits. Geometry and launch-resource checks filter candidates before
 timing; GEMV is searched automatically for at most 16 tokens. Explicitly supplied
 GEMV tactics can still run at larger token counts.
 Warm each token count and tactic before graph capture. The runner retains routing
-buffers by token capacity and hidden size, and shares one GMEM scratch buffer
-across shapes. Capture and replay reuse these allocations on any stream. Order
+buffers by token capacity and hidden size. Only GMEM launches request scratch.
+Its lifetime is one launch, so PyTorch can reuse the storage across sequential
+layers on a stream. During capture, the graph pool manages that storage. Order
 calls and graph replays that share a layer across streams, or use separate layers
 for concurrent execution. Keep the layer and its captured tensors alive through
 replay. Activation and routing values can change between replays. Each unified-API
@@ -111,7 +112,8 @@ caller-owned output, GMEM scratch, and `experts_done`.
 `zero_output=False` leaves initialization/accumulation to the caller. A false
 return means the tactic cannot launch for that geometry or available resources.
 
-GMEM scratch requires `SM_count * min(block_m, 128) * I` BF16 elements.
+GMEM scratch requires `num_sm_ids * min(block_m, 128) * I` BF16 elements, where
+`num_sm_ids` covers the device's SM identifier range.
 Hopper persistent kernels support int32 completion storage of at least
 `M*K*max(1, w1_rows/(block_n*warp_n)) + 1` elements. The caller initializes these
 flags and coordinates the overlapping consumer. Other kernels reject them.
