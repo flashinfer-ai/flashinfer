@@ -289,7 +289,12 @@ class TestFacadeNegativeControls:
 # ---------------------------------------------------------------------------
 
 
+DEFAULT_LIST = "default"
+
+
 def _moe_config(t, backends=None, top_k=TOPK):
+    """``backends=DEFAULT_LIST`` leaves ``MoEConfig.backend`` unset, so the
+    layer uses the library's default candidate list."""
     from flashinfer.fused_moe import B12xW4A16Config
     from flashinfer.fused_moe.api import (
         BackendOptions,
@@ -304,13 +309,14 @@ def _moe_config(t, backends=None, top_k=TOPK):
 
     if backends is None:
         backends = (B12xW4A16Config(),)
+    kwargs = {} if backends == DEFAULT_LIST else {"backend": BackendOptions(backends)}
     return MoEConfig(
         routing=RoutingConfig(num_experts=E, top_k=top_k),
         quant=QuantConfig(weight=QuantFormat.NVFP4, activation=QuantFormat.BF16),
         experts=ExpertConfig(intermediate_size=I, local_num_experts=E),
         activation=ReLU2(),
-        backend=BackendOptions(backends),
         execution=ExecutionConfig(tune_max_num_tokens=t),
+        **kwargs,
     )
 
 
@@ -323,7 +329,8 @@ def _make_layer_and_packs(weights, t, backends=None, winner_key=None):
 
     layer = MoELayer(_moe_config(t, backends), device=torch.device("cpu"))
     if winner_key is None:
-        layer._select_winner = lambda *_, **__: (layer.runners[0], -1)
+        # First eligible candidate, without the GPU timing shootout.
+        layer._select_winner = lambda act, packs, runners: (runners[0], -1)
     else:
         winner = next(r for r in layer.runners if r.backend_key == winner_key)
         layer._select_winner = lambda *_, **__: (winner, -1)
@@ -367,6 +374,65 @@ class TestUnifiedSurface:
                 isinstance(c, SpecializedW4A16Config)
                 for c in _DEFAULT_BACKEND.valid_for(arch)
             )
+
+    def test_default_list_carries_the_stock_candidate(self):
+        """The stock candidate is what can serve token counts off the
+        specialized allowlist, so it must be in the default list on SM120."""
+        from flashinfer.fused_moe.api import _DEFAULT_BACKEND
+
+        B12xW4A16Config, _ = _specialized_configs()
+        for arch in (120, 121):
+            assert any(
+                isinstance(c, B12xW4A16Config) for c in _DEFAULT_BACKEND.valid_for(arch)
+            )
+
+    def test_default_list_layer_builds_both_candidates(self, sm120_env, weights):
+        layer, _, _ = _make_layer_and_packs(weights, 16, backends=DEFAULT_LIST)
+        keys = [r.backend_key for r in layer.runners]
+        assert "specialized_w4a16" in keys and "b12x_w4a16" in keys
+
+    @pytest.mark.parametrize("t", [8, 128, 512, 2048])
+    def test_default_list_off_allowlist_served_by_stock_view(
+        self, sm120_env, weights, t
+    ):
+        """Default list, pack carrying BOTH prepared views: an off-allowlist
+        token count is served by the stock backend, never the specialized
+        kernels."""
+        layer, act_pack, weight_pack = _make_layer_and_packs(
+            weights, t, backends=DEFAULT_LIST
+        )
+        eligible = layer._eligible_runners(act_pack, weight_pack)
+        assert [layer.runners[i].backend_key for i in eligible] == ["b12x_w4a16"]
+        layer(act_pack, weight_pack)
+        assert layer.winner_backend == "b12x_w4a16"
+        assert sm120_env["spec_calls"] == 0
+        assert sm120_env["stock_calls"] == 1
+
+    @pytest.mark.parametrize("t", [8, 128, 512, 2048])
+    def test_default_list_off_allowlist_refuses_without_stock_view(
+        self, sm120_env, weights, t
+    ):
+        """Default list, pack carrying ONLY the specialized view: adding the
+        stock candidate to the list is not enough, its own view must be
+        prepared too. The call raises; no kernel of any backend runs."""
+        layer, act_pack, weight_pack = _make_layer_and_packs(
+            weights, t, backends=DEFAULT_LIST
+        )
+        del weight_pack.native_views["b12x_w4a16"]
+        with pytest.raises(NotImplementedError, match="routing_input_mode"):
+            layer(act_pack, weight_pack)
+        assert sm120_env["spec_calls"] == 0
+        assert sm120_env["stock_calls"] == 0
+
+    def test_default_list_on_allowlist_specialized_view_only(self, sm120_env, weights):
+        layer, act_pack, weight_pack = _make_layer_and_packs(
+            weights, 16, backends=DEFAULT_LIST
+        )
+        del weight_pack.native_views["b12x_w4a16"]
+        layer(act_pack, weight_pack)
+        assert layer.winner_backend == "specialized_w4a16"
+        assert sm120_env["spec_calls"] == 1
+        assert sm120_env["stock_calls"] == 0
 
     def test_both_candidates_constructed(self, sm120_env, weights):
         B12xW4A16Config, SpecializedW4A16Config = _specialized_configs()
@@ -510,6 +576,126 @@ class TestUnifiedSurface:
                 _moe_config(16, (SpecializedW4A16Config(),), top_k=4),
                 device=torch.device("cpu"),
             )
+
+
+class TestBuildFailureSurfaces:
+    """A backend whose build fails must fail layer construction. Only a
+    support-check rejection lets selection continue over the remaining
+    candidates; a broken build is never turned into a quiet switch to a
+    different backend."""
+
+    def test_specialized_build_failure_propagates(
+        self, sm120_env, weights, monkeypatch
+    ):
+        B12xW4A16Config, SpecializedW4A16Config = _specialized_configs()
+
+        def broken_build():
+            raise RuntimeError("ninja exited with status 1")
+
+        monkeypatch.setattr(spec, "_module", broken_build)
+        with pytest.raises(RuntimeError, match="ninja exited with status 1"):
+            _make_layer_and_packs(
+                weights, 16, backends=(B12xW4A16Config(), SpecializedW4A16Config())
+            )
+
+    @pytest.mark.parametrize("error", [RuntimeError, ValueError, OSError])
+    def test_any_backend_build_failure_propagates(
+        self, sm120_env, weights, monkeypatch, error
+    ):
+        """Shared behavior, checked on the stock runner: the exception types
+        that reject a candidate during the support check do not reject it
+        when they come from the build."""
+        from flashinfer.fused_moe import B12xW4A16Runner
+        from flashinfer.fused_moe.layer import NoEligibleBackend
+
+        B12xW4A16Config, SpecializedW4A16Config = _specialized_configs()
+
+        def broken_build(self):
+            raise error("compiler failed")
+
+        monkeypatch.setattr(B12xW4A16Runner, "_build", broken_build)
+        with pytest.raises(error, match="compiler failed") as excinfo:
+            _make_layer_and_packs(
+                weights, 16, backends=(SpecializedW4A16Config(), B12xW4A16Config())
+            )
+        assert not isinstance(excinfo.value, NoEligibleBackend)
+
+    def test_support_check_rejection_still_continues(
+        self, sm120_env, weights, monkeypatch
+    ):
+        from flashinfer.fused_moe import B12xW4A16Runner
+
+        B12xW4A16Config, SpecializedW4A16Config = _specialized_configs()
+
+        def unsupported(self):
+            raise NotImplementedError("not supported here")
+
+        monkeypatch.setattr(B12xW4A16Runner, "_check_support", unsupported)
+        layer, _, _ = _make_layer_and_packs(
+            weights, 16, backends=(B12xW4A16Config(), SpecializedW4A16Config())
+        )
+        assert [r.backend_key for r in layer.runners] == ["specialized_w4a16"]
+
+    def test_jit_disabled_without_prebuilt_module_is_a_rejection(
+        self, sm120_env, weights, monkeypatch
+    ):
+        """With JIT compilation disabled and no prebuilt module, the backend
+        cannot exist in the deployment: the support check says so, and the
+        reason is reported. Nothing is compiled, so no build failure is
+        being hidden."""
+        from flashinfer.fused_moe.layer import NoEligibleBackend
+        from flashinfer.jit.core import MissingJITCacheError
+
+        B12xW4A16Config, SpecializedW4A16Config = _specialized_configs()
+
+        def missing():
+            raise MissingJITCacheError("module not in the JIT cache")
+
+        monkeypatch.setenv("FLASHINFER_DISABLE_JIT", "1")
+        monkeypatch.setattr(spec, "_module", missing)
+        layer, _, _ = _make_layer_and_packs(
+            weights, 16, backends=(B12xW4A16Config(), SpecializedW4A16Config())
+        )
+        assert [r.backend_key for r in layer.runners] == ["b12x_w4a16"]
+        with pytest.raises(NoEligibleBackend, match="FLASHINFER_DISABLE_JIT"):
+            _make_layer_and_packs(weights, 16, backends=(SpecializedW4A16Config(),))
+
+
+class TestShootoutTiming:
+    def test_every_candidate_is_timed_under_a_cuda_graph(
+        self, sm120_env, weights, monkeypatch
+    ):
+        """No candidate changes how the others are measured: with the
+        specialized runner in the shootout, every candidate is still timed
+        under a CUDA graph, and the faster one wins."""
+        import flashinfer.testing.utils as testing_utils
+
+        B12xW4A16Config, SpecializedW4A16Config = _specialized_configs()
+        layer, act_pack, weight_pack = _make_layer_and_packs(
+            weights, 16, backends=(B12xW4A16Config(), SpecializedW4A16Config())
+        )
+        del layer._select_winner  # restore the real shootout
+        monkeypatch.setattr(
+            layer.tuner, "choose_one", lambda *, runners, **_: (runners[0], -1)
+        )
+        timed = []
+
+        def fake_bench(fn, **kwargs):
+            fn()
+            ran = "specialized_w4a16" if sm120_env["spec_calls"] else "b12x_w4a16"
+            sm120_env["spec_calls"] = sm120_env["stock_calls"] = 0
+            timed.append((ran, kwargs["use_cuda_graph"]))
+            return [0.5 if ran == "specialized_w4a16" else 1.0]
+
+        monkeypatch.setattr(testing_utils, "bench_gpu_time", fake_bench)
+        layer(act_pack, weight_pack)
+        assert timed == [("b12x_w4a16", True), ("specialized_w4a16", True)]
+        assert layer.winner_backend == "specialized_w4a16"
+
+    def test_specialized_runner_has_no_timing_opt_out(self):
+        from flashinfer.fused_moe import SpecializedW4A16Runner
+
+        assert not hasattr(SpecializedW4A16Runner, "supports_graph_capture_timing")
 
 
 class TestWeightViewEligibility:

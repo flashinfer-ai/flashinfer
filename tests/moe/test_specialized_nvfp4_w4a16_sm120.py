@@ -240,13 +240,20 @@ def _stock_swizzled_scales(sf):
     return s.reshape(e, rows_p, cb_p).view(torch.float8_e4m3fn)
 
 
+DEFAULT_LIST = "default"
+
+
 def _unified_layer_and_weight_pack(weights, t, backends=None, stock_view=None):
     """MoELayer over the b12x/specialized W4A16 backend candidates.
 
     Each candidate gets its OWN prepared view through its public
     ``prepare_weights`` (the specialized view is row-major unpadded; the
     stock b12x view takes the swizzled 128-row-padded scales): the views
-    carry different layouts and neither aliases the other."""
+    carry different layouts and neither aliases the other.
+
+    ``backends=DEFAULT_LIST`` leaves ``MoEConfig.backend`` unset, so the
+    layer uses the library's default candidate list; the specialized view is
+    always prepared and ``stock_view`` says whether the stock one is too."""
     from flashinfer.fused_moe import (
         B12xW4A16Config,
         MoELayer,
@@ -267,6 +274,10 @@ def _unified_layer_and_weight_pack(weights, t, backends=None, stock_view=None):
     w1, w1_sf, w1_alpha, w2, w2_sf, w2_alpha = weights
     if backends is None:
         backends = (B12xW4A16Config(),)
+    default_list = backends == DEFAULT_LIST
+    if default_list:
+        backends = (SpecializedW4A16Config(),)
+        stock_view = bool(stock_view)
     weight_pack = MoEWeightPack()
     if any(isinstance(b, SpecializedW4A16Config) for b in backends):
         weight_pack.prepare_for(
@@ -306,11 +317,15 @@ def _unified_layer_and_weight_pack(weights, t, backends=None, stock_view=None):
         quant=QuantConfig(weight=QuantFormat.NVFP4, activation=QuantFormat.BF16),
         experts=ExpertConfig(intermediate_size=I, local_num_experts=E),
         activation=ReLU2(),
-        backend=BackendOptions(backends),
         execution=ExecutionConfig(tune_max_num_tokens=t),
+        **({} if default_list else {"backend": BackendOptions(backends)}),
     )
     layer = MoELayer(config)
-    assert len(layer.runners) == len(backends)
+    if default_list:
+        keys = [r.backend_key for r in layer.runners]
+        assert "specialized_w4a16" in keys and "b12x_w4a16" in keys
+    else:
+        assert len(layer.runners) == len(backends)
     return layer, weight_pack
 
 
@@ -388,6 +403,85 @@ def test_off_allowlist_declined_and_stock_serves(weights):
     _assert_close_to_reference(out, ref)
 
 
+@pytest.mark.parametrize("t", [8, 128, 512, 2048])
+def test_default_list_off_allowlist_served_by_stock_with_both_views(weights, t):
+    """DEFAULT candidate list, pack carrying both prepared views: a token
+    count off the allowlist is served end to end by the stock backend and
+    matches the reference; the specialized kernels are never launched."""
+    from flashinfer.fused_moe import specialized_moe_nvfp4_w4a16_sm120 as spec
+
+    x, ids, tw = _routing(t, seed=410 + t)
+    ref = _reference(x, ids, tw, weights)
+    layer, weight_pack = _unified_layer_and_weight_pack(
+        weights, t, backends=DEFAULT_LIST, stock_view=True
+    )
+    act = _act_pack(x, ids, tw)
+    eligible = layer._eligible_runners(act, weight_pack)
+    assert [layer.runners[i].backend_key for i in eligible] == ["b12x_w4a16"]
+    before = spec.dispatch_stats.get("specialized", 0)
+    out = layer(act, weight_pack)
+    torch.cuda.synchronize()
+    assert layer.winner_backend == "b12x_w4a16"
+    assert spec.dispatch_stats.get("specialized", 0) == before
+    _assert_close_to_reference(out, ref)
+
+
+@pytest.mark.parametrize("t", [8, 128, 512, 2048])
+def test_default_list_off_allowlist_refuses_without_stock_view(weights, t):
+    """DEFAULT candidate list, pack carrying only the specialized view: the
+    stock candidate is in the list but has no prepared view, so no backend is
+    eligible for a token count off the allowlist. The call raises instead of
+    being served by a different kernel."""
+    from flashinfer.fused_moe import specialized_moe_nvfp4_w4a16_sm120 as spec
+
+    x, ids, tw = _routing(t, seed=420 + t)
+    layer, weight_pack = _unified_layer_and_weight_pack(
+        weights, t, backends=DEFAULT_LIST, stock_view=False
+    )
+    assert set(weight_pack.native_views) == {"specialized_w4a16"}
+    before = spec.dispatch_stats.get("specialized", 0)
+    with pytest.raises(NotImplementedError, match="routing_input_mode"):
+        layer(_act_pack(x, ids, tw), weight_pack)
+    assert spec.dispatch_stats.get("specialized", 0) == before
+    assert layer.winner_backend is None
+
+
+@pytest.mark.parametrize("t", [1, 16, 1024])
+def test_default_list_shootout_times_every_candidate_under_graph(
+    weights, t, monkeypatch
+):
+    """DEFAULT candidate list with both views on an allowlisted token count:
+    the cross-backend shootout measures the specialized and the stock
+    candidate the same way, under a CUDA graph, and the selected backend's
+    output matches the reference."""
+    import flashinfer.testing.utils as testing_utils
+
+    x, ids, tw = _routing(t, seed=430 + t)
+    ref = _reference(x, ids, tw, weights)
+    layer, weight_pack = _unified_layer_and_weight_pack(
+        weights, t, backends=DEFAULT_LIST, stock_view=True
+    )
+    act = _act_pack(x, ids, tw)
+    eligible = layer._eligible_runners(act, weight_pack)
+    assert {layer.runners[i].backend_key for i in eligible} == {
+        "specialized_w4a16",
+        "b12x_w4a16",
+    }
+    real_bench = testing_utils.bench_gpu_time
+    graph_flags = []
+
+    def recording_bench(fn, **kwargs):
+        graph_flags.append(kwargs.get("use_cuda_graph"))
+        return real_bench(fn, **kwargs)
+
+    monkeypatch.setattr(testing_utils, "bench_gpu_time", recording_bench)
+    out = layer(act, weight_pack)
+    torch.cuda.synchronize()
+    assert graph_flags == [True, True]
+    assert layer.winner_backend in ("specialized_w4a16", "b12x_w4a16")
+    _assert_close_to_reference(out, ref)
+
+
 def test_default_backend_layer_constructs_specialized_candidate(weights):
     """On SM120 with the matching quant/contract, the DEFAULT candidate
     list (backend=auto, no opt-in) includes the specialized runner."""
@@ -410,7 +504,10 @@ def test_default_backend_layer_constructs_specialized_candidate(weights):
         execution=ExecutionConfig(tune_max_num_tokens=16),
     )
     layer = MoELayer(config)
-    assert "specialized_w4a16" in [r.backend_key for r in layer.runners]
+    keys = [r.backend_key for r in layer.runners]
+    assert "specialized_w4a16" in keys
+    # The stock candidate that serves off-allowlist token counts.
+    assert "b12x_w4a16" in keys
 
 
 @pytest.mark.parametrize("t", [1, 16, 64, 1024, 4096])

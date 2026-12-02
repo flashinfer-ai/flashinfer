@@ -1563,6 +1563,17 @@ __global__ void combine_route_output_kernel(const __nv_bfloat16* __restrict__ ro
   }
 }
 
+// Launch status. `status` is either a launch API's return value or
+// cudaGetLastError() read after a run of `<<<>>>` launches (the most recent
+// rejected launch since the previous read, if any). The error is
+// consumed before raising, so a refused launch surfaces here as an exception
+// instead of a zero-filled output, and is not left for a later caller.
+void CheckLaunch(cudaError_t status, const char* what) {
+  if (status != cudaSuccess) (void)cudaGetLastError();
+  TVM_FFI_ICHECK(status == cudaSuccess)
+      << "specialized MoE " << what << " launch failed: " << cudaGetErrorString(status);
+}
+
 }  // namespace
 
 void Run(ffi::TensorView hidden_states, ffi::TensorView w1_packed, ffi::TensorView w1_gs,
@@ -1666,17 +1677,21 @@ void Run(ffi::TensorView hidden_states, ffi::TensorView w1_packed, ffi::TensorVi
       cfg.attrs = &attr;
       cfg.numAttrs = 1;
       cfg.gridDim = dim3(routes, I / DECODE_NT);
-      cudaLaunchKernelEx(&cfg,
-                         decode_group16_half_kernel<H, I, H / 16, I / DECODE_NT, DECODE_NT, true,
-                                                    false, false, true, true, true, false, true>,
-                         x, p1, s1, p2, s2, a1, ids, nullptr, tw, routes, inter,
-                         reinterpret_cast<float*>(y));
+      CheckLaunch(
+          cudaLaunchKernelEx(
+              &cfg,
+              decode_group16_half_kernel<H, I, H / 16, I / DECODE_NT, DECODE_NT, true, false, false,
+                                         true, true, true, false, true>,
+              x, p1, s1, p2, s2, a1, ids, nullptr, tw, routes, inter, reinterpret_cast<float*>(y)),
+          "decode fc1");
       cfg.gridDim = dim3(routes, H / DECODE_NT);
-      cudaLaunchKernelEx(&cfg,
-                         decode_group16_half_kernel<I, H, I / 16, H / DECODE_NT, DECODE_NT, false,
-                                                    false, false, true, true, true, true, false>,
-                         inter, p2, s2, nullptr, nullptr, a2, ids, nullptr, tw, routes, route_out,
-                         reinterpret_cast<float*>(y));
+      CheckLaunch(cudaLaunchKernelEx(
+                      &cfg,
+                      decode_group16_half_kernel<I, H, I / 16, H / DECODE_NT, DECODE_NT, false,
+                                                 false, false, true, true, true, true, false>,
+                      inter, p2, s2, nullptr, nullptr, a2, ids, nullptr, tw, routes, route_out,
+                      reinterpret_cast<float*>(y)),
+                  "decode fc2");
     } else if (T == 64) {
       decode_group16_half_kernel<H, I, H / 16, I / DECODE_NT_LARGE, DECODE_NT_LARGE, true, false,
                                  false, true>
@@ -1732,6 +1747,7 @@ void Run(ffi::TensorView hidden_states, ffi::TensorView w1_packed, ffi::TensorVi
       PREFILL_LAUNCH(128, GMMA_N1_LARGE, GMMA_N2_LARGE, true);
     }
   }
+  CheckLaunch(cudaGetLastError(), "kernel");
 }
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(run, Run);

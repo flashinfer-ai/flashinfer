@@ -9817,7 +9817,9 @@ class SpecializedW4A16Runner(B12xW4A16Runner):
     out-of-allowlist call here. A refusal after acceptance raises (with the
     CUDA-graph warmup instruction for capture-state refusals) rather than
     silently serving the call with another kernel: a backend carries only
-    its own behavior.
+    its own behavior. The shootout times this runner under a CUDA graph like
+    every other candidate: the timing helper runs each candidate eagerly
+    before capturing it, which records the launch receipt capture requires.
 
     The ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` kill switch rejects the
     runner at support-check time and makes ``_accepts_shape`` decline every
@@ -9898,13 +9900,31 @@ class SpecializedW4A16Runner(B12xW4A16Runner):
             raise NotImplementedError(
                 f"{type(self).__name__} requires do_finalize=True."
             )
+        # With JIT compilation disabled, a module absent from the prebuilt
+        # cache cannot exist in this deployment: that is "unsupported here",
+        # reported like the other rejections. Nothing is compiled by this
+        # probe; with JIT enabled the module is compiled in build(), where a
+        # failure propagates.
+        import os
+
+        if os.environ.get("FLASHINFER_DISABLE_JIT"):
+            from ..jit.core import MissingJITCacheError
+            from .specialized_moe_nvfp4_w4a16_sm120 import _module
+
+            try:
+                _module()
+            except MissingJITCacheError as exc:
+                raise NotImplementedError(
+                    f"{type(self).__name__}: FLASHINFER_DISABLE_JIT is set and "
+                    "the specialized module is not in the prebuilt JIT cache."
+                ) from exc
         self.activation = "relu2"
 
     def _build(self) -> None:
         """No b12x wrapper: forward drives the specialized module directly.
-        Build it at layer init, never inside a CUDA-graph capture; a failed
-        JIT build rejects the backend here, so MoELayer reports the reason
-        and selects among the remaining candidates."""
+        Build it at layer init, never inside a CUDA-graph capture. A failed
+        JIT build propagates and fails layer construction, as for every
+        other backend: it is never converted into a candidate rejection."""
         self._wrapper_cls = None
         from . import specialized_moe_nvfp4_w4a16_sm120 as _spec
 
@@ -9912,13 +9932,7 @@ class SpecializedW4A16Runner(B12xW4A16Runner):
             raise RuntimeError(
                 "construct SpecializedW4A16Runner before CUDA-graph capture"
             )
-        try:
-            _spec._module()
-        except Exception as exc:  # noqa: BLE001
-            raise RuntimeError(
-                f"{type(self).__name__}: specialized module build failed "
-                f"({type(exc).__name__}: {exc})."
-            ) from exc
+        _spec._module()
 
     @staticmethod
     def _view_matches_contract(view: Any) -> bool:
@@ -9979,10 +9993,6 @@ class SpecializedW4A16Runner(B12xW4A16Runner):
             return False
         t = act.num_tokens
         return t in _spec._T_EXACT or t >= _spec._T_MIN_LARGE
-
-    def supports_graph_capture_timing(self) -> bool:
-        """Keep the existing eager cross-backend shootout policy."""
-        return False
 
     def _pack_validated(self, hidden_states, act, v):
         return [

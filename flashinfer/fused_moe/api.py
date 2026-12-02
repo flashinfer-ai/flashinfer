@@ -3008,8 +3008,18 @@ class SpecializedW4A16Config:
     ``MoELayer`` per-token-bucket shootout times the specialized kernels
     directly on matching layers — including under autotune tuning mode —
     and routes to them where they win. The runner serves ONLY the kernels'
-    own domain: out-of-allowlist calls are declined at eligibility time and
-    served by whichever other configured backend wins them.
+    own domain: out-of-allowlist calls are declined at eligibility time.
+
+    Off-allowlist token counts (for example T=8, 128, 512, 2048) therefore
+    need another candidate that is both configured AND has its own prepared
+    view in the weight pack. The default list carries the stock
+    :class:`B12xW4A16Config` for this purpose; it serves such a call only
+    when the pack also holds the ``b12x_w4a16`` view, which is prepared
+    separately from swizzled 128-row-padded scales
+    (:meth:`B12xW4A16Config.prepare_weights`) and requires the CuTe DSL
+    package. A pack that holds only the ``specialized_w4a16`` view has no
+    eligible backend for an off-allowlist token count, and the call raises
+    ``NotImplementedError``; nothing is served by a different kernel.
     ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` rejects the candidate at
     support-check time and makes the runner decline every call.
     """
@@ -3821,9 +3831,12 @@ _DEFAULT_BACKEND = BackendOptions(
         CutlassW4A16Config(),
         # Specialized agent-generated kernels: first-class auto/autotune
         # candidates on the layers they were optimized for (supported() and
-        # the runner gate arch + contract; out-of-domain calls are declined
-        # and served by the other candidates).
+        # the runner gate arch + contract; out-of-domain calls are declined).
         SpecializedW4A16Config(),
+        # Stock SM120/SM121 NVFP4xBF16 candidate. It is eligible only for
+        # packs that carry its own ``b12x_w4a16`` view, and is what serves
+        # token counts off the specialized allowlist for such packs.
+        B12xW4A16Config(),
         CuteDslConfig(),
         CuTileMxfp4Bf16Config(),
         CuTileFp8PerTensorBf16Config(),

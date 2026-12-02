@@ -27,7 +27,11 @@ cross-backend shootout times them as their own named candidate
 (``"specialized_w4a16"``) next to the stock ``"b12x_w4a16"`` backend and
 routes to them where they win. An explicitly selected other backend is
 never served by them, and the runner never serves a call with a different
-kernel. ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` rejects the backend at
+kernel. Token counts off the allowlist are served by another candidate only
+when the weight pack also carries that candidate's own prepared view (for
+the stock backend, the ``b12x_w4a16`` view with swizzled scales); a pack
+holding only the ``specialized_w4a16`` view makes such a call raise.
+``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` rejects the backend at
 layer construction and makes the runner decline every call
 (:func:`warmup` refuses without loading or launching the module).
 
@@ -282,9 +286,10 @@ def specialized_support_reasons(
             return False, ["graph_capture_before_warmup"]
         return True, []
     if not reasons:
-        # The module must be buildable/loadable (e.g. FLASHINFER_DISABLE_JIT
-        # with a cold JIT cache raises); record a refusal so ``auto`` falls
-        # back to the stock path instead of propagating a build error.
+        # The module is built at layer construction, so this lookup is a
+        # cache hit there. For a direct caller it may build; a failure is
+        # reported as a refusal, which the runner turns into an exception
+        # (it never serves the call with another kernel).
         try:
             _module()
         except Exception as e:  # noqa: BLE001

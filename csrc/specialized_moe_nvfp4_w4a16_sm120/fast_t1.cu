@@ -698,6 +698,17 @@ __global__ __launch_bounds__(NWARP * 32, MINB) void moe_gemv_group16(
 
 // ---------------------------------------------------------------- host
 
+// Launch status. `status` is either a launch API's return value or
+// cudaGetLastError() read after a run of `<<<>>>` launches (the most recent
+// rejected launch since the previous read, if any). The error is
+// consumed before raising, so a refused launch surfaces here as an exception
+// instead of a zero-filled output, and is not left for a later caller.
+static void CheckLaunch(cudaError_t status, const char* what) {
+  if (status != cudaSuccess) (void)cudaGetLastError();
+  TVM_FFI_ICHECK(status == cudaSuccess)
+      << "specialized MoE " << what << " launch failed: " << cudaGetErrorString(status);
+}
+
 template <int NWARP, int RR, int MINB>
 static void launch_direct(int T, const __nv_bfloat16* hs, const uint8_t* w1p, const uint8_t* w1g,
                           const float* w1a, const uint8_t* w2p, const uint8_t* w2g,
@@ -777,4 +788,5 @@ void RunFastDirect(ffi::TensorView hidden_states, ffi::TensorView w1_packed, ffi
   } else {
     launch_direct<4, 4, 6>(T, hs, w1p, w1g, w1a, w2p, w2g, w2a, ids, tw, o, ws, st);
   }
+  CheckLaunch(cudaGetLastError(), "fast-direct");
 }

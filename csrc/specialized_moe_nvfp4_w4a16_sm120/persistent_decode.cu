@@ -2156,13 +2156,25 @@ __global__ __launch_bounds__(DEC_THREADS, MINB) void dec_gemv_kernel(
   }
 }
 
+// Launch status. `status` is either a launch API's return value or
+// cudaGetLastError() read after a run of `<<<>>>` launches (the most recent
+// rejected launch since the previous read, if any). The error is
+// consumed before raising, so a refused launch surfaces here as an exception
+// instead of a zero-filled output, and is not left for a later caller.
+void CheckLaunch(cudaError_t status, const char* what) {
+  if (status != cudaSuccess) (void)cudaGetLastError();
+  TVM_FFI_ICHECK(status == cudaSuccess)
+      << "specialized MoE " << what << " launch failed: " << cudaGetErrorString(status);
+}
+
 }  // namespace
 
-void RunPersistentDirect(ffi::TensorView hidden_states, ffi::TensorView w1_packed,
-                         ffi::TensorView w1_gs, ffi::TensorView w1_alpha, ffi::TensorView w2_packed,
-                         ffi::TensorView w2_gs, ffi::TensorView w2_alpha, ffi::TensorView topk_ids,
-                         ffi::TensorView topk_weights, ffi::TensorView out, ffi::TensorView scratch,
-                         int device, cudaStream_t stream) {
+static void RunPersistentDirectLaunches(ffi::TensorView hidden_states, ffi::TensorView w1_packed,
+                                        ffi::TensorView w1_gs, ffi::TensorView w1_alpha,
+                                        ffi::TensorView w2_packed, ffi::TensorView w2_gs,
+                                        ffi::TensorView w2_alpha, ffi::TensorView topk_ids,
+                                        ffi::TensorView topk_weights, ffi::TensorView out,
+                                        ffi::TensorView scratch, int device, cudaStream_t stream) {
   const int T = int(hidden_states.size(0));
   const int routes = T * TOPK;
   size_t bytes = 0;
@@ -2263,8 +2275,7 @@ void RunPersistentDirect(ffi::TensorView hidden_states, ffi::TensorView w1_packe
             (const void*)
                 dec_fused_direct_kernel<FRPW, 3, true, false, true, true, true, false, true>,
             dim3(grid_t1), dim3(DEC_THREADS), args, 0, stream);
-        TVM_FFI_ICHECK(lerr == cudaSuccess) << "specialized MoE T=1 cooperative launch (grid "
-                                            << grid_t1 << ") failed: " << cudaGetErrorString(lerr);
+        CheckLaunch(lerr, "T=1 cooperative");
       } else {
         static thread_local int occupancy_t4_by_device[kMaxCachedDevices] = {};
         int occupancy_t4 =
@@ -2293,8 +2304,7 @@ void RunPersistentDirect(ffi::TensorView hidden_states, ffi::TensorView w1_packe
         cudaError_t lerr = cudaLaunchCooperativeKernel(
             (const void*)dec_fused_direct_kernel<FRPW, 3, true, true, false, true, true, true>,
             dim3(grid_t4), dim3(DEC_THREADS), args, 0, stream);
-        TVM_FFI_ICHECK(lerr == cudaSuccess) << "specialized MoE T=4 cooperative launch (grid "
-                                            << grid_t4 << ") failed: " << cudaGetErrorString(lerr);
+        CheckLaunch(lerr, "T=4 cooperative");
       }
     } else {
 #define FUSED_GRP(MTV)                                                                           \
@@ -2348,4 +2358,14 @@ void RunPersistentDirect(ffi::TensorView hidden_states, ffi::TensorView w1_packe
         ((out_elems + THREADS - 1) / THREADS < 4096) ? (out_elems + THREADS - 1) / THREADS : 4096;
     combine_route_output_kernel<<<out_blocks, THREADS, 0, stream>>>(route_out, ids, tw, y, T);
   }
+}
+
+void RunPersistentDirect(ffi::TensorView hidden_states, ffi::TensorView w1_packed,
+                         ffi::TensorView w1_gs, ffi::TensorView w1_alpha, ffi::TensorView w2_packed,
+                         ffi::TensorView w2_gs, ffi::TensorView w2_alpha, ffi::TensorView topk_ids,
+                         ffi::TensorView topk_weights, ffi::TensorView out, ffi::TensorView scratch,
+                         int device, cudaStream_t stream) {
+  RunPersistentDirectLaunches(hidden_states, w1_packed, w1_gs, w1_alpha, w2_packed, w2_gs, w2_alpha,
+                              topk_ids, topk_weights, out, scratch, device, stream);
+  CheckLaunch(cudaGetLastError(), "persistent-decode");
 }
