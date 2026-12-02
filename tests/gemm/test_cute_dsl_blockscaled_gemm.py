@@ -419,6 +419,10 @@ def test_grouped_gemm_nt_masked_cluster_shapes(cluster_shape_mn, is_swap_ab):
     dev = torch.device("cuda:0")
     if not (is_sm100a_supported(dev) or is_sm100f_supported(dev)):
         pytest.skip("NVFP4 grouped GEMM requires SM100")
+    if is_swap_ab and torch.cuda.get_device_capability(dev) == (10, 7):
+        pytest.skip(
+            "The Rubin (SM107) masked grouped GEMM does not support is_swap_ab"
+        )
 
     sf_vec = 16
     m, n, k, num_experts = 384, 256, 256, 3
