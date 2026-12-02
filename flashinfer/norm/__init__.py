@@ -27,7 +27,7 @@ This package provides high-performance normalization kernels:
 import functools
 import os
 import warnings
-from typing import TYPE_CHECKING, Literal, Optional, Tuple, Union
+from typing import Literal, Optional, Tuple, Union
 
 import torch
 
@@ -84,46 +84,53 @@ if not _USE_CUDA_NORM:
         _USE_CUDA_NORM = True
 
 # SM90 serve-shape RMSNorm fast path, behind the "specialized" backend of
-# rmsnorm() (guard + kernels); None disables it.
+# rmsnorm() (guard + kernel); None disables it.
 try:
     from .kernels.rmsnorm_serve_sm90 import (
         RMSNORM_BACKENDS,
         record_incumbent_dispatch as _record_rmsnorm_incumbent,
         rmsnorm_serve_auto_eligible as _rmsnorm_serve_auto_eligible,
+        rmsnorm_serve_sm90_device_present as _rmsnorm_serve_sm90_device_present,
         try_rmsnorm_serve_sm90 as _try_rmsnorm_serve_sm90,
     )
 except (ImportError, AttributeError):
     _try_rmsnorm_serve_sm90 = None
     _rmsnorm_serve_auto_eligible = None
+    _rmsnorm_serve_sm90_device_present = None
     _record_rmsnorm_incumbent = None
-    RMSNORM_BACKENDS = ("auto", "specialized", "cuda", "cutedsl")
+    RMSNORM_BACKENDS = ("auto", "specialized", "cuda", "cute-dsl")
+
+# Whether backend="auto" can ever route to the "specialized" kernel in this
+# process: None until the first CUDA rmsnorm call resolves it (it needs CUDA
+# initialized), then False for good when no visible device is SM90, so such a
+# process tests one flag before reading any tensor attribute.
+_RMSNORM_SERVE_AUTO: Optional[bool] = (
+    None if _try_rmsnorm_serve_sm90 is not None else False
+)
+
+
+def _resolve_rmsnorm_serve_auto(input: torch.Tensor) -> bool:
+    global _RMSNORM_SERVE_AUTO
+    if input.device.type != "cuda":
+        return False  # undecided until a CUDA call
+    _RMSNORM_SERVE_AUTO = _rmsnorm_serve_sm90_device_present()
+    return _RMSNORM_SERVE_AUTO
+
 
 try:
-    if TYPE_CHECKING:
-        from .kernels.gated_residual_rmsnorm import (
-            gated_residual_rmsnorm as _gated_residual_rmsnorm_cute,
-        )
-        from .kernels.gated_residual_next_rmsnorm import (
-            gated_residual_next_rmsnorm as _gated_residual_next_rmsnorm_cute,
-        )
-        from .kernels.rmsnorm_sigmoid_gate import (
-            rmsnorm_sigmoid_gate as _rmsnorm_sigmoid_gate_cute,
-            supports_rmsnorm_sigmoid_gate as _cute_supports_rmsnorm_sigmoid_gate,
-        )
-    else:
-        # Resolve runtime imports through the package's lazy callable exports.
-        from .kernels import (
-            gated_residual_rmsnorm as _gated_residual_rmsnorm_cute,
-        )
-        from .kernels import (
-            gated_residual_next_rmsnorm as _gated_residual_next_rmsnorm_cute,
-        )
-        from .kernels import (
-            rmsnorm_sigmoid_gate as _rmsnorm_sigmoid_gate_cute,
-        )
-        from .kernels import (
-            supports_rmsnorm_sigmoid_gate as _cute_supports_rmsnorm_sigmoid_gate,
-        )
+    from .kernels.gated_residual_rmsnorm import (
+        gated_residual_rmsnorm as _gated_residual_rmsnorm_cute,
+    )
+    from .kernels.gated_residual_next_rmsnorm import (
+        gated_residual_next_rmsnorm as _gated_residual_next_rmsnorm_cute,
+    )
+    from .kernels.rmsnorm_sigmoid_gate import (
+        rmsnorm_sigmoid_gate as _rmsnorm_sigmoid_gate_cute,
+    )
+    from .kernels.rmsnorm_sigmoid_gate import (
+        supports_rmsnorm_sigmoid_gate as _cute_supports_rmsnorm_sigmoid_gate,
+    )
+
     _HAS_CUTE_DSL_FUSED_NORM = True
 except (ImportError, AttributeError):
     _HAS_CUTE_DSL_FUSED_NORM = False
@@ -294,8 +301,8 @@ def _use_cuda_norm(device: torch.device) -> bool:
     return False
 
 
-def _cutedsl_norm_unavailable(device: torch.device) -> Optional[str]:
-    """Why explicit ``backend="cutedsl"`` cannot serve ``device`` (None = it can).
+def _cute_dsl_norm_unavailable(device: torch.device) -> Optional[str]:
+    """Why explicit ``backend="cute-dsl"`` cannot serve ``device`` (None = it can).
 
     Mirrors the conditions under which :func:`_use_cuda_norm` would route
     away from the CuTe DSL kernels, including the import-time opt-out
@@ -306,10 +313,10 @@ def _cutedsl_norm_unavailable(device: torch.device) -> Optional[str]:
             "the CuTe DSL norm kernels are unavailable in this process "
             "(FLASHINFER_USE_CUDA_NORM=1, or nvidia-cutlass-dsl missing/incompatible)"
         )
-    return _cutedsl_norm_arch_unavailable(torch.cuda.get_device_capability(device))
+    return _cute_dsl_norm_arch_unavailable(torch.cuda.get_device_capability(device))
 
 
-def _cutedsl_norm_arch_unavailable(device_cap: tuple[int, int]) -> Optional[str]:
+def _cute_dsl_norm_arch_unavailable(device_cap: tuple[int, int]) -> Optional[str]:
     """Architecture refusal shared by the incumbent and specialized CuTe kernels."""
     if not _cute_dsl_supports_arch(*device_cap):
         return (
@@ -1324,36 +1331,33 @@ def rmsnorm(
         on the incumbent path, so toggling PDL preserves its numerical behavior.
         The specialized backend currently supports only non-PDL launches.
     backend: str
-        One of ``("auto", "specialized", "cuda", "cutedsl")``.
-        ``"specialized"`` selects the specialized SM90 serve-shape kernels
-        explicitly (a call they cannot serve raises ``NotImplementedError``
-        with the refusal reason, also recorded in the dispatch stats — an
-        explicitly selected backend never falls back). The
-        incumbent implementations are named by nature: ``"cuda"`` pins the
-        legacy CUDA JIT norm kernel, ``"cutedsl"`` pins the CuTe DSL
-        kernels (raising ``NotImplementedError`` when the installed DSL
-        cannot serve the device). ``"auto"`` (default) is purely a router
-        over the named backends: it routes to ``"specialized"`` only on its
-        dispatch allowlist
+        One of ``("auto", "specialized", "cuda", "cute-dsl")``.
+        ``"specialized"`` selects the specialized SM90 serve-shape kernel,
+        ``"cuda"`` the legacy CUDA JIT norm kernel and ``"cute-dsl"`` the
+        CuTe DSL kernels. An explicitly selected backend never falls back:
+        a call it cannot serve raises ``ValueError`` with the reason
+        (``"specialized"`` outside its guard, also recorded in the dispatch
+        stats; ``"cute-dsl"`` when the installed DSL cannot serve the
+        device), and unknown names raise ``ValueError``. ``"auto"``
+        (default) is purely a router over the named backends: it routes to
+        ``"specialized"`` only on its dispatch allowlist
         (``flashinfer/rmsnorm_serve_sm90_dispatch.json``) and inside the
-        token cap (T <= 512), excluding H=512 where auto keeps the incumbent, and otherwise
-        between ``"cuda"`` and ``"cutedsl"`` by device/runtime support — an
-        explicitly selected backend is never silently swapped, and unknown
-        names raise. A pre-gate with a cached per-device capability check
-        skips the full specialized guard for ineligible devices and shapes.
+        token cap (T <= 512), excluding H=512 where auto keeps the
+        incumbent, and otherwise between ``"cuda"`` and ``"cute-dsl"`` by
+        device/runtime support. A process with no SM90 device skips the
+        specialized dispatch after its first call, and a cached per-device
+        check skips the full guard for ineligible devices and shapes.
         ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` (read per call) disables
-        the specialized kernels (``"auto"`` keeps the incumbent path,
-        explicit ``"specialized"`` raises); ``FLASHINFER_SM90_SERVE_RMSNORM=0`` is a
-        deprecated kill alias kept for one release (its ``=cuda`` value
-        still selects the CUDA kernel variant behind ``"specialized"``,
-        a namespace distinct from the ``backend="cuda"`` incumbent).
+        the specialized kernel (``"auto"`` keeps the incumbent path,
+        explicit ``"specialized"`` raises); ``FLASHINFER_SM90_SERVE_RMSNORM=0``
+        is a deprecated kill alias kept for one release.
 
     Returns
     -------
     output: torch.Tensor
         Normalized tensor, 2D shape (batch_size, hidden_size) or 3D shape (batch_size, num_heads, hidden_size).
     """
-    if backend not in RMSNORM_BACKENDS:
+    if backend != "auto" and backend not in RMSNORM_BACKENDS:
         raise ValueError(
             f"rmsnorm supports backend in {RMSNORM_BACKENDS}, got "
             f"{backend!r}; an explicitly selected backend is never silently "
@@ -1377,61 +1381,59 @@ def _rmsnorm_impl(
     # SM90 serve-shape "specialized" backend: 2D bf16 at the measured
     # decode-serve envelope (see kernels/rmsnorm_serve_sm90.py for the guard
     # and the #5667 semantics).  Under backend="auto" a False return falls
-    # through to the incumbent dispatch unchanged; under explicit
-    # backend="specialized" a call the kernels cannot serve RAISES with the
-    # refusal reason (an explicitly selected backend never falls back). The
-    # incumbent implementations are the nature-named backends "cuda" (legacy
-    # CUDA JIT norm kernel) and "cutedsl" (CuTe DSL kernels), and "auto" is
-    # purely a router over the named backends.
+    # through to the incumbent dispatch unchanged; an explicitly selected
+    # backend never falls back and is never silently swapped.
     # FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1 is the kill switch
     # (FLASHINFER_SM90_SERVE_RMSNORM=0 a deprecated alias).
     # FLASHINFER_USE_CUDA_NORM=1 keeps its pre-existing meaning: under the
     # default backend="auto" it pins the legacy CUDA JIT norm kernels, so the
-    # specialized path is not consulted.  An explicitly selected backend is
-    # never silently swapped: "cuda"/"cutedsl" pin their implementation and
-    # never consult the specialized kernels.
-    consulted = False
-    if backend == "specialized":
+    # specialized path is not consulted.
+    if backend == "auto":
+        attribute = False
+        serve = _RMSNORM_SERVE_AUTO
+        if serve is None:
+            serve = _resolve_rmsnorm_serve_auto(input)
+        if serve:
+            # Only a process with an SM90 device gets here. The cached
+            # pre-gate keeps the specialized dispatch off the hot path for
+            # calls it can never serve (other devices, off-envelope
+            # dtype/shape/token counts): pre-gate misses are not counted.
+            if (
+                enable_pdl is None
+                and not _USE_CUDA_NORM
+                and _rmsnorm_serve_auto_eligible(input)
+            ):
+                if _try_rmsnorm_serve_sm90(out, input, weight, eps):
+                    return
+                attribute = True  # consulted and declined
+        use_cuda = _use_cuda_norm(input.device)
+    elif backend == "specialized":
         if _try_rmsnorm_serve_sm90 is None:
-            raise NotImplementedError(
+            raise ValueError(
                 "rmsnorm backend='specialized' is unavailable (the serve "
                 "kernel module failed to import); an explicitly selected "
                 "backend never falls back — use backend='auto', 'cuda' or "
-                "'cutedsl'"
+                "'cute-dsl'"
             )
         # Serves the call or raises with the refusal reason (the dim guard
         # included): explicit selection never falls back.
         _try_rmsnorm_serve_sm90(out, input, weight, eps, backend, enable_pdl=enable_pdl)
         return
-    if backend == "auto":
-        # The cached pre-gate keeps the specialized dispatch off the hot path
-        # for calls it can never serve (non-SM90 devices, off-envelope
-        # dtype/shape/token counts): pre-gate misses are not counted.
-        if (
-            _try_rmsnorm_serve_sm90 is not None
-            and enable_pdl is None
-            and input.dim() == 2
-            and not _USE_CUDA_NORM
-            and _rmsnorm_serve_auto_eligible(input)
-        ):
-            consulted = True
-            if _try_rmsnorm_serve_sm90(out, input, weight, eps, backend):
-                return
+    else:
+        # "cuda" / "cute-dsl" pin their implementation and never consult the
+        # specialized kernel.
+        use_cuda = backend == "cuda"
+        if not use_cuda:
+            reason = _cute_dsl_norm_unavailable(input.device)
+            if reason is not None:
+                raise ValueError(
+                    f"rmsnorm backend='cute-dsl' cannot serve this call ({reason}); "
+                    "an explicitly selected backend is never silently swapped — "
+                    "use backend='cuda' or 'auto'"
+                )
+        attribute = _record_rmsnorm_incumbent is not None
     if enable_pdl is None or enable_pdl:
         enable_pdl = device_support_pdl(input.device)
-    if backend == "cuda":
-        use_cuda = True
-    elif backend == "cutedsl":
-        reason = _cutedsl_norm_unavailable(input.device)
-        if reason is not None:
-            raise NotImplementedError(
-                f"rmsnorm backend='cutedsl' cannot serve this call ({reason}); "
-                "an explicitly selected backend is never silently swapped — "
-                "use backend='cuda' or 'auto'"
-            )
-        use_cuda = False
-    else:
-        use_cuda = _use_cuda_norm(input.device)
     if use_cuda:
         get_norm_module().rmsnorm(out, input, weight, eps, enable_pdl)
     else:
@@ -1443,10 +1445,10 @@ def _rmsnorm_impl(
             rmsnorm_cute(
                 input, weight, out, eps, weight_bias=0.0, enable_pdl=enable_pdl
             )
-    if _record_rmsnorm_incumbent is not None and (
-        consulted or backend in ("cuda", "cutedsl")
-    ):
-        _record_rmsnorm_incumbent("cuda" if use_cuda else "cutedsl")
+    if attribute:
+        # Post-launch attribution of a pinned incumbent or a consulted auto
+        # decline to the implementation that ran.
+        _record_rmsnorm_incumbent("cuda" if use_cuda else "cute-dsl")
 
 
 @register_fake_op("flashinfer::rmsnorm")
@@ -1959,14 +1961,8 @@ def _layernorm_quant_fake(
 # CuTe-DSL fused RMSNorm + FP4 Quantization kernels
 # These require SM100+ (Blackwell) GPUs and nvidia-cutlass-dsl
 try:
-    if TYPE_CHECKING:
-        from ..cute_dsl.rmsnorm_fp4quant import rmsnorm_fp4quant as rmsnorm_fp4quant
-        from ..cute_dsl.add_rmsnorm_fp4quant import (
-            add_rmsnorm_fp4quant as add_rmsnorm_fp4quant,
-        )
-    else:
-        from ..cute_dsl import rmsnorm_fp4quant as rmsnorm_fp4quant
-        from ..cute_dsl import add_rmsnorm_fp4quant as add_rmsnorm_fp4quant
+    from ..cute_dsl import rmsnorm_fp4quant as rmsnorm_fp4quant
+    from ..cute_dsl import add_rmsnorm_fp4quant as add_rmsnorm_fp4quant
 except ImportError:
     # nvidia-cutlass-dsl not installed, these functions will not be available
     pass
