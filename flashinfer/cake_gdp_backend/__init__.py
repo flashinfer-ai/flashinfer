@@ -2731,6 +2731,57 @@ def _run_blackwell_v6(
         # before it ahead of its first read of the route words
         ncw = len(launch.words) // 4
         raw = stream.cuda_stream
+        launcher = _loader.v6_zx_launcher(
+            name, zx.name, arch, _zx_probe.zx_probe_entry(arch)
+        )
+        if launcher is not None:
+            # the three launches in one host call (the probe's arguments as ``zx_probe`` takes them, in its order)
+            values["@c_items"] = bufs.ctab  # the probe's copy
+            values["@c_tmap"] = tmap_ws
+            values["@c_num_items"] = launch.num_items
+            values["@c_flags"] = flags
+            values["@c_split"] = split_ws
+            values["@c_grid"] = min(sm_count, launch.grid)
+            values["@zx_items"] = items  # the joint table from its start
+            values["@zx_tmap"] = bufs.tmap(zx.grid)
+            values["@zx_num_items"] = zx.num_items
+            values["@zx_flags"] = flags & ~launch.flags
+            values["@zx_split"] = _split_placeholder(device)
+            values["@zx_grid"] = min(sm_count, zx.grid)
+            values["@one"] = 1
+            values["zx_tile_workspace"] = bufs.tws
+            values["zx_workspace"] = bufs.cws
+            values["zx_tile_capacity"] = zx.tcap
+            with torch.cuda.device(device):
+                _loader.run_zx_launcher(
+                    launcher[0],
+                    launcher[1],
+                    (
+                        gate.data_ptr(),
+                        items.data_ptr() + 4 * zx.at,
+                        ncw,
+                        bufs.ctab_ptr,
+                        bufs.ctab_words,
+                        bufs.cws_ptr + zx.flag_at,
+                        zx.flag_bytes // 4,
+                        zx.q_start,
+                        zx.q_end,
+                        H,
+                        T,
+                        (_loader.ZX_PROBE_CHUNKS * 64 + n - 1) // n,
+                        _loader.ZX_PROBE_WINDOWS,
+                        _loader.ZX_PROBE_BOUND,
+                        bufs.mode,
+                        4 * launch.num_items,
+                        launch.grid + 1,
+                        device_index,
+                        raw,
+                    ),
+                    values,
+                    device_index=device_index,
+                    stream=raw,
+                )
+            return
         with torch.cuda.device(device):
             _zx_probe.zx_probe(
                 gate.data_ptr(),

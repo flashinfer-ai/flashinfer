@@ -2832,6 +2832,30 @@ tvm::ffi::Function V6HybridPair(tvm::ffi::Function first, tvm::ffi::Bytes first_
   });
 }
 
+// The launcher of a ZX ROUTE call (``_v6_zx_launcher`` in cake_jit.py): a function of the call's
+// arguments that calls ``probe`` (the probe's entry), ``first`` (the C program's entry) and
+// ``second`` (the ZX program's entry) in that order, each with the arguments its codes name
+// (``LaunchOne``; no code names a row table), on the stream each entry reads (the probe's from its
+// arguments, the programs' the caller's). One host call for the three launches of a routed call.
+tvm::ffi::Function V6ZxLauncher(tvm::ffi::Function probe, tvm::ffi::Bytes probe_map,
+                                tvm::ffi::Function first, tvm::ffi::Bytes first_map,
+                                tvm::ffi::Function second, tvm::ffi::Bytes second_map) {
+  std::vector<int32_t> m0 = Codes(probe_map), m1 = Codes(first_map), m2 = Codes(second_map);
+  for (const std::vector<int32_t>* m : {&m0, &m1, &m2}) {
+    TVM_FFI_ICHECK(!m->empty()) << "cake_gdp zx launcher: a launch without codes";
+    for (size_t i = 1; i < m->size(); ++i)
+      TVM_FFI_ICHECK((*m)[i] >= 0) << "cake_gdp zx launcher: argument code " << (*m)[i];
+  }
+  return tvm::ffi::Function::FromPacked(
+      [probe, m0, first, m1, second, m2](tvm::ffi::PackedArgs args, tvm::ffi::Any* rv) {
+        (void)rv;
+        int64_t rows = 1;  // no row table: LaunchOne reads neither
+        LaunchOne(probe, m0, args, 0, &rows);
+        LaunchOne(first, m1, args, 0, &rows);
+        LaunchOne(second, m2, args, 0, &rows);
+      });
+}
+
 // The destructor of the CUDA user object with which a CUDA graph releases the split workspace
 // it took (``_split_workspace`` in __init__.py): it sets the 32-bit word ``word`` to 1 and makes no
 // CUDA call (CUDA may run it on an internal thread once the graph and every executable graph of it
@@ -3280,6 +3304,7 @@ int64_t V6ReleaseHook() { return static_cast<int64_t>(reinterpret_cast<intptr_t>
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_launch, V6Launch);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_hybrid_launch, V6HybridLaunch);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_hybrid_pair, V6HybridPair);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_zx_launcher, V6ZxLauncher);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(v6_release_hook, V6ReleaseHook);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(zx_table, ZxTable);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(zx_route, ZxRoute);
