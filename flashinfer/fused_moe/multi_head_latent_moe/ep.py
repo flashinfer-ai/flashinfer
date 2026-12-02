@@ -14,7 +14,7 @@ def _check_cuda(result):
 
 
 class MultiHeadLatentMoEEP:
-    """Copy-engine dispatch and fused peer combine for sharded tokens and expert heads.
+    """Copy-engine dispatch and selectable output transport for sharded tokens and expert heads.
 
     Construct and close collectively on a single-node NCCL group, with each process's
     current CUDA device set to its GPU. For group size P, rank r owns heads
@@ -22,6 +22,12 @@ class MultiHeadLatentMoEEP:
     divisible by P. Each member supplies its own token count, fixed for the workspace
     lifetime. Shards may be empty if at least one rank has tokens. All ranks use the
     same chunk count, between one and the largest local token count.
+    With return_mode="direct", combine writes into the token owners' buffers.
+    With return_mode="copy_engine", combine produces a local chunk and copy
+    engines return it while the compute stream works on subsequent chunks.
+    All ranks must select the same return mode. Local combine outputs in
+    copy_engine mode use up to max(tokens_per_rank) * heads * head_dim BF16
+    elements per rank until the return streams join the caller's stream.
     Each rank supplies BF16 input [tokens_per_rank, heads, head_dim] and weights
     for its contiguous group-rank slice of heads. CUDA peer access and PyTorch symmetric
     memory are required. Initialization and close synchronize; run enqueues on the caller's
@@ -38,6 +44,7 @@ class MultiHeadLatentMoEEP:
         heads: int,
         head_dim: int,
         chunks: int = 1,
+        return_mode: str = "direct",
     ):
         from cuda.bindings import driver, runtime
         import torch.distributed._symmetric_memory as symm_mem
@@ -46,12 +53,17 @@ class MultiHeadLatentMoEEP:
         self.device = torch.device("cuda", torch.cuda.current_device())
         self.rank = dist.get_rank(group)
         self.size = dist.get_world_size(group)
-        geometry = (tokens_per_rank, heads, head_dim, chunks)
+        geometry = (tokens_per_rank, heads, head_dim, chunks, return_mode)
         configs = [geometry] * self.size
         dist.all_gather_object(configs, geometry, group=group)
         if any(config[1:] != geometry[1:] for config in configs):
-            raise ValueError("all EP ranks must agree on heads, head_dim and chunks")
+            raise ValueError(
+                "all EP ranks must agree on heads, head_dim, chunks and return_mode"
+            )
         token_counts = [config[0] for config in configs]
+        if return_mode not in ("direct", "copy_engine"):
+            raise ValueError("return_mode must be 'direct' or 'copy_engine'")
+        self.token_counts = token_counts
         capacity = max(token_counts)
         if min(token_counts) < 0:
             raise ValueError("local token counts must be nonnegative")
@@ -81,6 +93,7 @@ class MultiHeadLatentMoEEP:
         ):
             raise RuntimeError("symmetric memory did not map the complete EP workspace")
         self.addresses = [int(ptr) for ptr in self.handle.buffer_ptrs]
+        self.output_bases = [ptr + output_bytes for ptr in self.addresses]
         self.output = (
             self.storage[output_bytes : self.flags]
             .view(torch.bfloat16)
@@ -92,6 +105,13 @@ class MultiHeadLatentMoEEP:
         self.storage[self.flags :].zero_()
         self.peers = [p for p in range(self.size) if p != self.rank]
         self.streams = {p: torch.cuda.Stream(device=self.device) for p in self.peers}
+        self.return_streams = {}
+        self.combined = []
+        if return_mode == "copy_engine":
+            self.return_streams = {
+                p: torch.cuda.Stream(device=self.device) for p in self.peers
+            }
+            self.combined = [torch.cuda.Event() for _ in range(chunks)]
         self.ready = torch.cuda.Event()
         self.sent = {p: torch.cuda.Event() for p in self.peers}
         self.driver, self.runtime = driver, runtime
@@ -104,16 +124,18 @@ class MultiHeadLatentMoEEP:
             buf = self.storage[offset : offset + count * self.pitch].view(
                 torch.bfloat16
             )
-            target = api.EPCombineTarget(
-                torch.tensor(
-                    [p + output_bytes + offset for p in self.addresses],
-                    dtype=torch.int64,
-                    device=self.device,
-                ),
-                count,
-                heads,
-                self.rank * self.local_heads,
-            )
+            target = None
+            if return_mode == "direct":
+                target = api.EPCombineTarget(
+                    torch.tensor(
+                        [ptr + offset for ptr in self.output_bases],
+                        dtype=torch.int64,
+                        device=self.device,
+                    ),
+                    count,
+                    heads,
+                    self.rank * self.local_heads,
+                )
             self.parts.append(
                 (
                     start,
@@ -138,6 +160,40 @@ class MultiHeadLatentMoEEP:
         # Reset before publishing this rank's next ready signal. Binary handshakes also
         # work on replay, where captured host-side epoch counters would stay constant.
         _check_cuda(self.driver.cuStreamWriteValue32(stream.cuda_stream, word, 0, 0))
+
+    def _copy_rows(self, stream, dst, dst_pitch, src, src_pitch, rows):
+        _check_cuda(
+            self.runtime.cudaMemcpy2DAsync(
+                dst,
+                dst_pitch,
+                src,
+                src_pitch,
+                self.width,
+                rows,
+                self.runtime.cudaMemcpyKind.cudaMemcpyDefault,
+                stream.cuda_stream,
+            )
+        )
+
+    def _return_chunk(self, y, chunk, start, count, valid, compute):
+        ready = self.combined[chunk]
+        ready.record(compute)
+        for peer, stream in self.return_streams.items():
+            stream.wait_event(ready)
+            rows = min(count, self.token_counts[peer] - start)
+            if rows > 0:
+                dst = (
+                    self.output_bases[peer]
+                    + start * self.pitch
+                    + self.rank * self.width
+                )
+                src = y.data_ptr() + peer * count * self.width
+                self._copy_rows(stream, dst, self.pitch, src, self.width, rows)
+        if valid:
+            head = self.rank * self.local_heads
+            self.output[start : start + valid, head : head + self.local_heads].copy_(
+                y.narrow(0, self.rank * count, valid)
+            )
 
     def run(
         self,
@@ -191,20 +247,11 @@ class MultiHeadLatentMoEEP:
                 )
                 if valid:
                     src = x.data_ptr() + start * self.pitch + peer * self.width
-                    _check_cuda(
-                        self.runtime.cudaMemcpy2DAsync(
-                            dst,
-                            self.width,
-                            src,
-                            self.pitch,
-                            self.width,
-                            valid,
-                            self.runtime.cudaMemcpyKind.cudaMemcpyDefault,
-                            stream.cuda_stream,
-                        )
-                    )
+                    self._copy_rows(stream, dst, self.width, src, self.pitch, valid)
                 self._signal(stream, peer, c + 1)
             self.sent[peer].record(stream)
+        # Keep local combine outputs live until all return reads join compute.
+        pending = []
         first = self.rank * self.local_heads
         for c, (start, count, valid, dispatched, target) in enumerate(self.parts):
             if valid:
@@ -213,7 +260,7 @@ class MultiHeadLatentMoEEP:
                 )
             for peer in self.peers:
                 self._consume(compute, peer, c + 1)
-            api.multi_head_latent_moe(
+            y = api.multi_head_latent_moe(
                 dispatched,
                 weights,
                 expert_bias,
@@ -224,10 +271,16 @@ class MultiHeadLatentMoEEP:
                 swiglu_limit=swiglu_limit,
                 ep_combine=target,
             )
+            if target is None:
+                pending.append(y)
+                self._return_chunk(y, c, start, count, valid, compute)
         done_slot = len(self.parts) + 1
         for peer in self.peers:
-            self._signal(compute, peer, done_slot)
+            stream = self.return_streams.get(peer, compute)
+            self._signal(stream, peer, done_slot)
         for peer in self.peers:
+            if peer in self.return_streams:
+                compute.wait_stream(self.return_streams[peer])
             compute.wait_event(self.sent[peer])
             self._consume(compute, peer, done_slot)
         x.record_stream(compute)
@@ -240,6 +293,8 @@ class MultiHeadLatentMoEEP:
             dist.barrier(group=self.group)
             self.parts.clear()
             self.output = self.storage = self.handle = None
+            self.return_streams.clear()
+            self.combined.clear()
             self.streams.clear()
             self.sent.clear()
 

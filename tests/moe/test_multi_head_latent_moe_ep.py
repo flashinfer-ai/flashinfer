@@ -3,6 +3,7 @@
 """Compare the public EP path to two NCCL all-to-alls."""
 
 from datetime import timedelta
+from itertools import product
 
 import pytest
 import torch
@@ -86,13 +87,14 @@ def _rank_worker(rank, init_method, num_devices, subgroups):
             dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
             assert ok.item() == 1, "EP output differs from NCCL exchange"
 
-        for chunks in (1, 4):
+        for chunks, mode in product((1, 4), ("direct", "copy_engine")):
             with MultiHeadLatentMoEEP(
                 group,
                 tokens_per_rank=tokens,
                 heads=heads,
                 head_dim=dim,
                 chunks=chunks,
+                return_mode=mode,
             ) as ep:
 
                 def run():

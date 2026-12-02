@@ -9,7 +9,8 @@ To run the same workload on six GPUs, set EP_SIZE=6 and pass
 --heads 12 --shapes 115600:1 340000:1 680000:4. Global tokens are split as
 evenly as possible, with any remainder assigned to the first ranks. Time
 includes dispatch, local MoE and the return of combined rows. The reference
-uses NCCL all-to-all in both directions.
+uses NCCL all-to-all in both directions. Add --compare-overlap to time
+chunked NCCL and copy-engine returns alongside serial NCCL and direct writes.
 """
 
 import argparse
@@ -18,6 +19,7 @@ import math
 import os
 import statistics
 import time
+from contextlib import ExitStack
 
 import torch
 import torch.distributed as dist
@@ -69,15 +71,12 @@ def measure(call):
 
 
 @torch.no_grad()
-def bench(tokens, chunks, weights, bias):
+def bench(tokens, chunks, weights, bias, compare_overlap):
     world = dist.get_world_size()
     rank = dist.get_rank()
     base, extra = divmod(tokens, world)
     counts = [base + (p < extra) for p in range(world)]
     local = counts[rank]
-    # With equal shards, keep NCCL's equal-size all-to-all implementation.
-    owner_splits = counts if extra else None
-    head_splits = [local] * world if extra else None
     hl, dim = bias.shape[0], 256
     heads = world * hl
     gen = torch.Generator(device="cuda").manual_seed(1234 + rank)
@@ -85,36 +84,107 @@ def bench(tokens, chunks, weights, bias):
         local, heads, dim, generator=gen, device="cuda", dtype=torch.bfloat16
     )
 
+    def dispatch(part, sizes):
+        n = part.shape[0]
+        send = part.view(n, world, hl, dim).transpose(0, 1).contiguous()
+        recv = x.new_empty((sum(sizes), hl, dim))
+        equal = min(sizes) == max(sizes)
+        dist.all_to_all_single(
+            recv,
+            send.view(world * n, hl, dim),
+            None if equal else sizes,
+            None if equal else [n] * world,
+        )
+        return recv
+
+    def combine(part):
+        return multi_head_latent_moe(part, weights, bias, top_k=6, route_scale=4.9)
+
+    def undispatch(values, sizes):
+        n = sizes[rank]
+        recv = x.new_empty((world * n, hl, dim))
+        equal = min(sizes) == max(sizes)
+        dist.all_to_all_single(
+            recv,
+            values,
+            None if equal else [n] * world,
+            None if equal else sizes,
+        )
+        return recv.view(world, n, hl, dim).transpose(0, 1).reshape(n, heads, dim)
+
     def nccl():
-        send = x.view(local, world, hl, dim).transpose(0, 1).contiguous()
-        send = send.view(world * local, hl, dim)
-        recv = x.new_empty((tokens, hl, dim))
-        dist.all_to_all_single(recv, send, owner_splits, head_splits)
-        y = multi_head_latent_moe(recv, weights, bias, top_k=6, route_scale=4.9)
-        result = torch.empty_like(send)
-        dist.all_to_all_single(result, y, head_splits, owner_splits)
-        return result.view(world, local, hl, dim).transpose(0, 1).reshape_as(x)
+        return undispatch(combine(dispatch(x, counts)), counts)
 
-    with MultiHeadLatentMoEEP(
-        dist.group.WORLD,
-        tokens_per_rank=local,
-        heads=heads,
-        head_dim=dim,
-        chunks=chunks,
-    ) as workspace:
+    if compare_overlap and chunks > 1:
+        comm = torch.cuda.Stream()
+        available = [torch.cuda.Event() for _ in range(chunks)]
+        computed = [torch.cuda.Event() for _ in range(chunks)]
+        pieces = []
+        offset = 0
+        for i in range(chunks):
+            size = max(counts) // chunks + (i < max(counts) % chunks)
+            sizes = [max(0, min(size, n - offset)) for n in counts]
+            pieces.append((x[offset : offset + size], sizes))
+            offset += size
 
-        def peer():
-            return workspace.run(x, weights, bias, top_k=6, route_scale=4.9)
+        def chunked_nccl():
+            compute = torch.cuda.current_stream()
+            comm.wait_stream(compute)
+            incoming = []
+            outgoing = []
 
+            def issue_dispatch(i):
+                part, sizes = pieces[i]
+                with torch.cuda.stream(comm):
+                    incoming.append(dispatch(part, sizes))
+                    available[i].record(comm)
+
+            issue_dispatch(0)
+            for i, (_, sizes) in enumerate(pieces):
+                if i + 1 < chunks:
+                    issue_dispatch(i + 1)
+                compute.wait_event(available[i])
+                values = combine(incoming[i])
+                incoming[i].record_stream(compute)
+                computed[i].record(compute)
+                with torch.cuda.stream(comm):
+                    comm.wait_event(computed[i])
+                    outgoing.append(undispatch(values, sizes))
+                    values.record_stream(comm)
+            compute.wait_stream(comm)
+            for out in outgoing:
+                out.record_stream(compute)
+            return torch.cat(outgoing, dim=0)
+
+    def make_peer(stack, mode):
+        workspace = stack.enter_context(
+            MultiHeadLatentMoEEP(
+                dist.group.WORLD,
+                tokens_per_rank=local,
+                heads=heads,
+                head_dim=dim,
+                chunks=chunks,
+                return_mode=mode,
+            )
+        )
+        return lambda: workspace.run(x, weights, bias, top_k=6, route_scale=4.9)
+
+    with ExitStack() as stack:
+        calls = {"nccl": nccl, "peer": make_peer(stack, "direct")}
+        if compare_overlap:
+            calls["copy_engine"] = make_peer(stack, "copy_engine")
+            if chunks > 1:
+                calls["chunked_nccl"] = chunked_nccl
         reference = nccl()
-        ok = torch.tensor(int(torch.equal(reference, peer())), device=x.device)
-        dist.all_reduce(ok, op=dist.ReduceOp.MIN)
-        if not ok.item():
-            raise AssertionError("peer output differs from NCCL")
+        for label, call in list(calls.items())[1:]:
+            ok = torch.tensor(int(torch.equal(reference, call())), device=x.device)
+            dist.all_reduce(ok, op=dist.ReduceOp.MIN)
+            if not ok.item():
+                raise AssertionError(f"{label} output differs from NCCL")
         del reference
-        times = {"nccl": [], "peer": []}
-        for label in ("nccl", "peer", "peer", "nccl"):
-            times[label].append(measure(nccl if label == "nccl" else peer))
+        times = {label: [] for label in calls}
+        for label in (*calls, *reversed(calls)):
+            times[label].append(measure(calls[label]))
         if rank == 0:
             print(
                 "EP_PR "
@@ -128,8 +198,10 @@ def bench(tokens, chunks, weights, bias):
                         chunks=chunks,
                         bitwise=True,
                         periods_ms=times,
-                        nccl_ms=statistics.mean(times["nccl"]),
-                        peer_ms=statistics.mean(times["peer"]),
+                        **{
+                            f"{label}_ms": statistics.mean(ms)
+                            for label, ms in times.items()
+                        },
                     )
                 ),
                 flush=True,
@@ -146,6 +218,11 @@ def main():
         nargs="+",
         help="Global tokens and chunks for each case",
         metavar="T:CHUNKS",
+    )
+    parser.add_argument(
+        "--compare-overlap",
+        action="store_true",
+        help="Also measure copy-engine returns and pipelined NCCL (serial NCCL for one chunk)",
     )
     args = parser.parse_args()
     rank = int(os.environ["LOCAL_RANK"])
@@ -185,7 +262,7 @@ def main():
         )
         bias = weight((local_heads, 256), 0.01, torch.float32)
         for tokens, chunks in cases:
-            bench(tokens, chunks, weights, bias)
+            bench(tokens, chunks, weights, bias, args.compare_overlap)
     finally:
         dist.destroy_process_group()
 
