@@ -25336,6 +25336,91 @@ def run_hybrid(
         pair(launch.rows_at, launch.num_rows, *[values[name] for name in names])
 
 
+# ZX ROUTE: per (C program, ZX program, arch) the native launcher of a routed call's three launches (the probe, the C
+# program, the ZX program) in one host call and the logical names of the arguments it takes after the probe's, or None
+# without the native chooser or the probe.  Like the loaded libraries, kept for the process (a few programs).
+_V6_ZX_LAUNCHERS: dict[tuple[str, str, str], tuple[Any, tuple[str, ...]] | None] = {}
+ZX_PROBE_ARGS = 19  # the probe entry's arguments (``_zx_probe.zx_probe``), the launcher's first ones
+# per program of a routed call (the C program, the ZX program): the names of the values of its own launch
+_ZX_LAUNCH_OWN = tuple(
+    {
+        **{
+            k: f"@{p}_{v}"
+            for k, v in (
+                ("items", "items"),
+                ("tensormap_workspace", "tmap"),
+                ("num_items", "num_items"),
+                ("flags", "flags"),
+                ("split_workspace", "split"),
+            )
+        },
+        "@grid": f"@{p}_grid",
+    }
+    for p in ("c", "zx")
+)
+
+
+def v6_zx_launcher(c_name: str, zx_name: str, arch: str, probe: Any):
+    """``(launcher, names)``: the native launcher of a routed call of the C program ``c_name`` and the ZX program
+    ``zx_name`` on ``arch`` (``probe``: the probe's entry), a function of the probe's ``ZX_PROBE_ARGS`` arguments
+    then the values of ``names``: the logical names of both programs' arguments, each program's own launch values
+    ``@c_*`` / ``@zx_*`` (items, tmap, num_items, flags, split, grid) and ``@one`` (a grid size 1).  None without
+    the native chooser or the probe (the caller launches the three itself)."""
+    key = (c_name, zx_name, arch)
+    found = _V6_ZX_LAUNCHERS.get(key, _V6_ZX_LAUNCHERS)
+    if found is not _V6_ZX_LAUNCHERS:
+        return found
+    native = _v6_native_module()
+    make = getattr(native, "v6_zx_launcher", None) if native is not None else None
+    if make is None or probe is None:
+        _V6_ZX_LAUNCHERS[key] = None
+        return None
+    names: list[str] = []
+    maps: list[bytes] = []
+    for name, own in zip((c_name, zx_name), _ZX_LAUNCH_OWN, strict=True):
+        record = MODULES[name]
+        if record["grid_rule"]["kind"] != "tiles":
+            raise ValueError(
+                f"a routed program runs persistent tiles, not {record['grid_rule']!r}"
+            )
+        codes = [0]  # no row table
+        for kind, param in record["arg_plan"]:
+            if kind == "grid":
+                logical = own["@grid"] if param == "grid_x" else "@one"
+            else:
+                logical = record["logical"][param]
+                logical = own.get(logical, logical)
+            if logical not in names:
+                names.append(logical)
+            codes.append(ZX_PROBE_ARGS + names.index(logical))
+        maps.append(array.array("i", codes).tobytes())
+    launcher = make(
+        probe,
+        array.array("i", [0, *range(ZX_PROBE_ARGS)]).tobytes(),
+        _entry(c_name, arch),
+        maps[0],
+        _entry(zx_name, arch),
+        maps[1],
+    )
+    found = _V6_ZX_LAUNCHERS[key] = (launcher, tuple(names))
+    return found
+
+
+def run_zx_launcher(
+    launcher: Any,
+    names: tuple[str, ...],
+    probe_args: Sequence[Any],
+    values: dict[str, Any],
+    *,
+    device_index: int,
+    stream: int,
+) -> None:
+    """The three launches of a routed call (``v6_zx_launcher``) on the raw CUDA stream ``stream`` of device
+    ``device_index``: the probe with ``probe_args``, then the C program and the ZX program with ``values``."""
+    with tvm_ffi.use_raw_stream(ffi_cuda_device(device_index), stream):
+        launcher(*probe_args, *[values[name] for name in names])
+
+
 # ---- END NATIVE PLAN CHOOSER ----
 
 

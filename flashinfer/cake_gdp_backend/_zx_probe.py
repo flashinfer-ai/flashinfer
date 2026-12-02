@@ -52,6 +52,14 @@ def _module(arch: str) -> Any:
     return spec.build_and_load()
 
 
+def zx_probe_entry(arch: str) -> Any:
+    """The probe library's entry (``run``, the arguments of ``zx_probe`` in its order), or None without FlashInfer's
+    JIT."""
+
+    module = _module(arch)
+    return None if module is None else module.run
+
+
 def zx_probe_available(arch: str) -> bool:
     """Whether the probe library builds here (FlashInfer's JIT)."""
 
