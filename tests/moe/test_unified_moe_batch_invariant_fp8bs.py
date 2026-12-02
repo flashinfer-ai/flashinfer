@@ -430,9 +430,19 @@ def test_quantizer_vectorised_model_equals_exact_model_and_weight_reference():
     """The class's vectorised CPU reference (``reference_fp8bs``) is the exact scalar model block for block on adversarial rows
     (both dtypes, both scale layouts); the weight reference is the row chain per 128x128 block; FlashInfer's DeepSeek recipe
     gives the same scales and codes within an e4m3 rounding (it divides, the class multiplies by the reciprocal)."""
+    import math
+
     from flashinfer.batch_invariant.fp_interface import exact as fp32
     from flashinfer.fused_moe.batch_invariant import reference_fp8bs as RB
     from flashinfer.fused_moe.prepare import _deepseek_fp8_quantize_activations
+
+    def same_codes(exact, got) -> bool:
+        """The same e4m3 values lane by lane: a NaN where the other has one, else equal with the sign of a zero."""
+        return len(exact) == len(got) and all(
+            (e != e and g != g)
+            or (e == g and math.copysign(1.0, e) == math.copysign(1.0, g))
+            for e, g in zip(exact, got, strict=True)
+        )
 
     for dtype in (torch.bfloat16, torch.float16):
         x = _adversarial_rows(6, 512, 3).to(dtype)
@@ -451,11 +461,9 @@ def test_quantizer_vectorised_model_equals_exact_model_and_weight_reference():
                     x[r, b * BLOCK : (b + 1) * BLOCK].float().tolist()
                 )
                 assert s_e == s_k[r, b].item(), (dtype, r, b)
-                assert codes_e == codes_k[r, b * BLOCK : (b + 1) * BLOCK].tolist(), (
-                    dtype,
-                    r,
-                    b,
-                )
+                assert same_codes(
+                    codes_e, codes_k[r, b * BLOCK : (b + 1) * BLOCK].tolist()
+                ), (dtype, r, b)
         assert (
             s_k[1, 0].item() == fp32.to_f32(1e-12) and (codes_k[1, :BLOCK] == 0).all()
         )  # the zero block
@@ -469,9 +477,7 @@ def test_quantizer_vectorised_model_equals_exact_model_and_weight_reference():
             )
             got = codes_n[r, b * BLOCK : (b + 1) * BLOCK].tolist()
             assert s_e == s_n[r, b].item(), (dtype, r, b)
-            assert all(
-                (e != e and g != g) or e == g for e, g in zip(codes_e, got, strict=True)
-            ), (dtype, r, b)
+            assert same_codes(codes_e, got), (dtype, r, b)
         assert s_n[2, 1].item() == fp32.to_f32(1e-12)
         assert torch.isnan(codes_n[2, BLOCK : 2 * BLOCK]).all()
         assert codes_k.abs().max().item() <= 448.0
@@ -3061,7 +3067,10 @@ print("accepted"); sys.exit(2)
     else:  # a device of another architecture: the layer may refuse the architecture before the package
         want = ("NoEligibleBackend: package", "NoEligibleBackend: other")
     assert r.stdout.strip() in want, r.stdout
-    # the reference's DSL-free copy of the bodies' interleave granularity
+
+
+def test_reference_interleave_granularity_is_the_bodies():
+    """The CPU reference's DSL-free copy of the gate / up interleave granularity is the bodies' constant."""
     from flashinfer.fused_moe.batch_invariant.blocks.epilogue import GROUP
     from flashinfer.fused_moe.batch_invariant.spec_fp8bs import GROUP as SPEC_GROUP
 
@@ -3781,6 +3790,9 @@ def test_empty_pack_fetches_no_kernel(monkeypatch):
     W = MoEWeightsE4M3BS.from_view(W_pack.get_view(KEY))
     ids, wts = _reference_route(logits, k, RoutingMethodType.Renormalize)
     ids, wts = ids.cuda(), wts.cuda()
+    live = _logits_pack(
+        *_xq(x), logits
+    )  # a pack with tokens, quantized before the getters are replaced
 
     def fetched(*args, **kwargs):
         raise AssertionError("a kernel was fetched for an empty pack")
@@ -3803,10 +3815,9 @@ def test_empty_pack_fetches_no_kernel(monkeypatch):
             layer(_logits_pack(xq, sx, logits[:0]), W_pack),
         ):
             assert out.shape == (0, H) and out.dtype == torch.bfloat16
-    with pytest.raises(
-        AssertionError, match="fetched"
-    ):  # the getters are the ones a live call uses
-        layer(_logits_pack(*_xq(x), logits), W_pack)
+    # the getters are the ones a call with tokens fetches through the layer
+    with pytest.raises(AssertionError, match="fetched"):
+        layer(live, W_pack)
 
 
 @needs_device
@@ -4122,12 +4133,16 @@ def test_layer_forward_captured_in_every_dispatcher_form():
 
 
 @needs_device
-def test_tuned_tactic_captured_in_a_graph_replays_while_another_pack_form_runs_eagerly():
+def test_tuned_tactic_captured_in_a_graph_replays_while_another_pack_form_runs_eagerly(
+    monkeypatch,
+):
     """A layer autotuned at a decode token count (``reset_winner`` first), its forward captured in a CUDA graph with the
     tuned tactic: the same layer then serves the raw bf16 rows at that count (the other pack form, the tuned tactic reused)
     and a prefill count whose first picks run the other body eagerly (autotuned there too: the layer's first call at that
     count is the tuned one, the reference coming from an untuned twin layer), and the graph replays unchanged (the tuned
-    records, the eager bits) before, between and after those calls."""
+    records, the eager bits) before, between and after those calls. The tuning is observed, not inferred from the winner
+    (a measured default is also a winner): the tuner's cache starts empty and each tuned call must run several of the
+    runner's tactics and cache one of them or the default."""
     from flashinfer.autotuner import autotune
 
     k, H, I, E = 4, 256, 128, 16
@@ -4136,9 +4151,35 @@ def test_tuned_tactic_captured_in_a_graph_replays_while_another_pack_form_runs_e
     W = _weights(w1, w2)
     xq, sx = _xq(x)
     act = _logits_pack(xq, sx, logits)
+    runner = layer.runners[0]
+    layer.tuner.clear_cache()  # no measured result from an earlier test: the tuned calls measure
+    measured = []
+    forward = runner.forward
+
+    def recording(inputs, tactic=-1, **kwargs):
+        measured.append(tactic)
+        return forward(inputs, tactic=tactic, **kwargs)
+
+    monkeypatch.setattr(runner, "forward", recording)
+
+    def tune(pack):
+        """One call under tuning: the bits, with the tuning's own evidence checked."""
+        valid = {
+            tuple(t)
+            for t in runner.get_valid_tactics(runner.pack_inputs(pack, W), None)
+        }
+        winners = dict(layer._winners)
+        measured.clear()
+        with autotune(True):
+            out = bits(layer(pack, W))
+        ran = {tuple(t) for t in measured if isinstance(t, (tuple, list))}
+        assert len(ran) > 1 and ran <= valid, (len(ran), len(valid))
+        (tactic,) = [w[1] for key, w in layer._winners.items() if key not in winners]
+        assert tactic == -1 or tuple(tactic) in ran, tactic
+        return out
+
     layer.reset_winner()
-    with autotune(True):
-        layer(act, W)
+    tune(act)
     ref = bits(layer(act, W))
     g, out = _capture(layer, act, W)
     out.fill_(float("nan"))
@@ -4154,10 +4195,7 @@ def test_tuned_tactic_captured_in_a_graph_replays_while_another_pack_form_runs_e
         assert _form_of(layer.runners[0], 4, H) != _form_of(layer.runners[0], 512, H)
     # the reference from a twin layer: this layer's first call at the prefill count selects its winner under tuning
     ref_other = bits(_layer(k, E, I, tune_max=1024)(other, W))
-    winners = len(layer._winners)
-    with autotune(True):
-        assert torch.equal(bits(layer(other, W)), ref_other)
-    assert len(layer._winners) == winners + 1
+    assert torch.equal(tune(other), ref_other)
     for _ in range(2):
         out.fill_(float("nan"))
         g.replay()
