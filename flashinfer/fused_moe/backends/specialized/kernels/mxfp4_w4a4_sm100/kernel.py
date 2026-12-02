@@ -743,15 +743,20 @@ class Mxfp4W4a4Sm100Kernel(SpecializedMoEKernel):
         if group.state != "ready":
             key = f"cuda:{self.device.index}"
             start = time.perf_counter()
+            # A group that already failed re-raises its recorded error without
+            # building: that build is in precompile_errors once, and the calls
+            # it declines are counted under rejects["precompile_failed"].
+            failed_before = group.state == "failed"
             try:
                 group.prepare(weights)
             except Exception as exc:
-                STATS["precompile_errors"].append(
-                    {
-                        "device": self.device.index,
-                        "error": f"{type(exc).__name__}: {exc}"[:2000],
-                    }
-                )
+                if not failed_before:
+                    STATS["precompile_errors"].append(
+                        {
+                            "device": self.device.index,
+                            "error": f"{type(exc).__name__}: {exc}"[:2000],
+                        }
+                    )
                 raise RuntimeError(
                     f"MoELayer specialized/{NAME}: the pipelines failed to build on "
                     f"{self.device} ({type(exc).__name__}: {str(exc)[:1000]})"

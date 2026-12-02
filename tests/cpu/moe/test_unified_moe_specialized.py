@@ -1332,6 +1332,35 @@ def test_mxfp4_w4a4_failed_build_releases_its_workspaces(monkeypatch):
     assert len(attempts) == 1
 
 
+@pytest.mark.cpu_only
+def test_mxfp4_w4a4_failed_build_is_recorded_once(monkeypatch):
+    """A build that fails is one entry of ``precompile_errors``: every later
+    call of the layer re-raises the group's recorded error without a new
+    entry."""
+    kernel, dispatch = _mxfp4_kernel_modules()
+    monkeypatch.setattr(torch.cuda, "device", lambda device: contextlib.nullcontext())
+    group = dispatch.Group(
+        torch.device("cuda", 0), dispatch.Geometry(256, 8, 6144, 512, 256), 64, 148
+    )
+
+    def fail(weights):
+        raise RuntimeError("CUDA out of memory")
+
+    monkeypatch.setattr(group, "_prepare", fail)
+    monkeypatch.setattr(kernel, "_group", lambda device, config, view: group)
+    kernel._reset_for_tests()
+    try:
+        bound = kernel.Mxfp4W4a4Sm100Kernel(_glm_config(), torch.device("cuda", 0))
+        w2 = torch.empty(256, 6144, 256, dtype=torch.uint8)
+        for _ in range(3):
+            with pytest.raises(RuntimeError, match="failed to build"):
+                bound._build(None, None, w2, None)
+        errors = kernel.stats()["precompile_errors"]
+        assert len(errors) == 1 and "CUDA out of memory" in errors[0]["error"]
+    finally:
+        kernel._reset_for_tests()
+
+
 def _launch_pdl_flags(source: str):
     """The ``use_pdl`` value of every ``.launch(...)`` call in a pipeline module,
     with a module-level boolean constant resolved."""
