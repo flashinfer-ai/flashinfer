@@ -177,10 +177,11 @@ def test_prep_respects_partial_slot_group():
         assert (tensor[2:5] != -123).any()
 
 
-def test_cp_graph_replay_updates_transition_flags():
+@pytest.mark.parametrize("hv", [8, 32, 64])
+def test_cp_graph_replay_updates_transition_flags(hv):
     from flashinfer.gdn_prefill import chunk_gated_delta_rule
 
-    tokens, hv = 8192, 8
+    tokens = 8192
     q = torch.zeros(tokens, 2, 128, device="cuda", dtype=torch.bfloat16)
     q[:, :, 0] = 1
     k = q.clone()
@@ -212,7 +213,7 @@ def test_cp_graph_replay_updates_transition_flags():
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
         output, state = run()
-    for alpha in (0.5, 1.0, 0.5, 1.0):
+    for alpha in (0.5, 1.0, 0.5, 1.0) * 3:
         gate.fill_(alpha)
         graph.replay()
         expected = torch.zeros_like(output)

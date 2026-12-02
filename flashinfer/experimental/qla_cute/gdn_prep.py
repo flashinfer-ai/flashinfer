@@ -534,10 +534,11 @@ def prep_kernel(
                 if hh == 0:
                     for j in cutlass.range_constexpr(4):
                         idx = j * 128 + tid
-                        blk = idx // 256
-                        sX[blk * 32 + (idx % 256) // 16, blk * 32 + 16 + idx % 16] = (
-                            cutlass.Float32(0.0)
-                        )
+                        tile_block = idx // 256
+                        sX[
+                            tile_block * 32 + (idx % 256) // 16,
+                            tile_block * 32 + 16 + idx % 16,
+                        ] = cutlass.Float32(0.0)
                 cute.copy(ld, tG_src, rG)
                 out_base = (slot * HV + h) * (C * C)
                 if cutlass.const_expr(CMP):
