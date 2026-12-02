@@ -100,7 +100,7 @@ def _headline(
         )
     if nightly.mib >= t.limit_mib:
         return (
-            f":rotating_light: *Nightly flashinfer-python is over the "
+            ":rotating_light: *Nightly flashinfer-python is over the "
             f"{t.limit_mib:g} MiB PyPI file limit*: `{nightly.name}` is "
             f"{nightly.mib:.1f} MiB."
         )
@@ -112,7 +112,7 @@ def _headline(
             "PyPI file limit. Please prioritize reducing the package size."
         )
     return (
-        f":white_check_mark: Nightly flashinfer-python is within budget: largest "
+        ":white_check_mark: Nightly flashinfer-python is within budget: largest "
         f"file `{nightly.name}` is {nightly.mib:.1f} MiB (warning at "
         f"{t.warn_mib:g} MiB, PyPI limit {t.limit_mib:g} MiB)."
     )
