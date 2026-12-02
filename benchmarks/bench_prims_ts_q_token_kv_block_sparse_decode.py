@@ -34,9 +34,9 @@ overlap in the measurement.
 """
 
 import argparse
-import importlib.util
 import math
 import sys
+from importlib.metadata import version
 
 import numpy as np
 import torch
@@ -48,10 +48,13 @@ from flashinfer.attention.prims_ts import (
 from flashinfer.testing.utils import bench_gpu_time
 
 FP8 = torch.float8_e4m3fn
-# --refcheck tolerances against the FP32 reference (max absolute error). BF16
-# operands carry BF16 output rounding; the FP8-query arm also quantizes the
-# query and the probabilities.
-REFERENCE_TOLERANCE = {"bf16": 2e-2, "fp8kv": 2e-2, "fp8q": 5e-2}
+# --refcheck tolerances against the FP32 reference: the largest absolute error
+# as a fraction of the reference's largest magnitude. The output shrinks as
+# more tokens are selected, so an absolute bound would be loose for long
+# contexts and tight for short ones. BF16 operands carry BF16 output
+# rounding; the FP8-query arm also quantizes the query and the probabilities.
+# Measured on random problems: up to 0.7 % for bf16 and fp8kv, 3.7 % for fp8q.
+REFERENCE_TOLERANCE = {"bf16": 2e-2, "fp8kv": 2e-2, "fp8q": 1e-1}
 # The fp8kv arm computes the bf16 arm's function on identical BF16 operands.
 # From 17 Q rows per KV head both arms take the Keeps recipe and the outputs
 # are bit-identical. Below that the bf16 arm takes a Swaps recipe, which
@@ -75,6 +78,16 @@ def bf16_ulp(magnitude: float) -> float:
     return 2.0 ** (math.floor(math.log2(magnitude)) - 7)
 
 
+def cupti_usable() -> bool:
+    """Whether ``bench_gpu_time`` times with CUPTI: its own fallback condition."""
+    try:
+        from cupti import cupti  # noqa: F401
+
+        return int(version("cupti-python").split(".")[0]) >= 13
+    except Exception:
+        return False
+
+
 def make_problem(
     batch, heads_q, heads_kv, head_dim, context, block, topk, page, device, seed
 ):
@@ -94,9 +107,9 @@ def make_problem(
     page_of = torch.randperm(
         batch * pages_per_request, device=device, generator=g
     ).view(batch, pages_per_request)
-    seq_len = (
-        context - 1
-    )  # the last token is the query; the open block has three tokens
+    # The last token is the query: it sees context - 1 K/V tokens, of which
+    # seq_len % block are in the open block.
+    seq_len = context - 1
     visible = seq_len // block
     ids = torch.full((batch, topk), -1, dtype=torch.int32, device=device)
     for row in range(batch):
@@ -272,13 +285,7 @@ def main():
     device = torch.device("cuda")
     arms = args.arms.split(",")
     props = torch.cuda.get_device_properties(device)
-    timer = "cuda-events"
-    if not args.no_cupti:
-        try:
-            importlib.import_module("cupti")
-            timer = "cupti"
-        except ImportError:
-            pass
+    timer = "cupti" if not args.no_cupti and cupti_usable() else "cuda-events"
     print(
         f"{props.name}, {props.multi_processor_count} SMs; context {args.context}, block {args.kv_block_size}, "
         f"top-k {args.block_topk}, page {args.page_size}, D{args.head_dim}; median us per decode step (one layer); "
@@ -366,19 +373,20 @@ def main():
                 ref = reference(
                     p, k8, v8, heads_kv, args.kv_block_size, args.head_dim**-0.5
                 )
+                ref_max = ref.abs().max().item()
                 # ``not err <= tol`` also catches a NaN error or tolerance.
                 for arm, out in outs.items():
                     err = (out - ref).abs().max().item()
-                    tol = REFERENCE_TOLERANCE[arm]
+                    tol = REFERENCE_TOLERANCE[arm] * ref_max
                     status = "ok" if err <= tol else "MISMATCH"
                     print(
                         f"    refcheck {arm}: max abs error {err:.2e} "
-                        f"({status}, tolerance {tol:.0e})"
+                        f"({status}, tolerance {tol:.2e})"
                     )
                     if not err <= tol:
                         failures.append(
                             f"{heads} batch {batch}: {arm} vs FP32 reference, "
-                            f"{err:.2e} > {tol:.0e}"
+                            f"{err:.2e} > {tol:.2e}"
                         )
                 if "bf16" in outs and "fp8kv" in outs:
                     err = (outs["fp8kv"] - outs["bf16"]).abs().max().item()
