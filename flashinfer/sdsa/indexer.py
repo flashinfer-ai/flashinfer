@@ -70,10 +70,10 @@ def indexer_scores(
         and the block table must cover it.
     query_scales : torch.Tensor, optional
         E4M3 ``[rows, 8]`` for NVFP4 queries, a scale per 16 values. None for
-        BF16.
+        BF16 and FP8.
     key_scales : torch.Tensor, optional
         E4M3 ``[pages, 64, 8]`` for NVFP4 keys, paged like the keys. Pages can
-        be any multiple of 8 bytes apart. None for BF16.
+        be any multiple of 8 bytes apart. None for BF16 and FP8.
     """
     from .shapes import DIM, MAX_ROWS, PAGE
 
@@ -91,7 +91,11 @@ def indexer_scores(
     if get_compute_capability(query.device)[0] != 10:
         # The CuTe scorer needs SM10x (tcgen05); elsewhere, a Triton kernel scores
         # BF16 keys: one program per request group and 64-key page.
-        if key_scales is not None or {query.dtype, key_cache.dtype} != {torch.bfloat16}:
+        if (
+            query_scales is not None
+            or key_scales is not None
+            or {query.dtype, key_cache.dtype} != {torch.bfloat16}
+        ):
             raise ValueError(
                 "Off SM10x, queries and keys must be BF16 (FP8 and NVFP4 need SM10x)"
             )
@@ -611,11 +615,6 @@ def gather_key_sample(
         or samples_per_run < 1
     ):
         raise ValueError("Mismatched sample rows, keys, sample ends, offsets or table")
-    if key_cache.dtype == torch.float8_e4m3fn:  # copied as bytes
-        key_cache, sample_keys = (
-            key_cache.view(torch.uint8),
-            sample_keys.view(torch.uint8),
-        )
     args = (key_cache, key_scales, block_table, offsets, sample_ends, sample_keys)
     if requests and capacity:
         launch(

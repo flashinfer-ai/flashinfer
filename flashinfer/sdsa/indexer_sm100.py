@@ -42,9 +42,10 @@ THREADS = 32 * (LOAD_WARP + 1)
 ALIGN = 128  # bytes, of the shared-memory operands TMA writes
 SMEM_RESERVED_PER_CTA = 1024  # bytes the driver keeps per CTA
 # The most key tiles a CTA runs over, since it stages their page indices (8 bytes
-# a tile): 256 in decode, so a run covers 32K keys, and 128 in select.
+# a tile): 256 in decode, so a run covers 32K keys, and 96 in select (so two FP8
+# select CTAs per SM still fit two key stages).
 TILES_PER_CTA = 256
-SELECT_TILES_PER_CTA = 128
+SELECT_TILES_PER_CTA = 96
 # Select's CTAs per query tile, when the keys allow: at least SELECT_CTAS_PER_TILE,
 # each running over at least SELECT_MIN_TILES key tiles.
 SELECT_CTAS_PER_TILE = 16
