@@ -20,7 +20,7 @@ ROOT = Path(__file__).absolute().parents[1]
 SOURCE = ROOT / "tests/attention/test_qsa.py"
 
 
-BASELINE_COMMIT = "c15d50bcb39317db9d71ad658131693b67b24183"
+REFERENCE_COMMIT = "c15d50bcb39317db9d71ad658131693b67b24183"
 
 
 def accelerator_mode(props):
@@ -181,12 +181,21 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = False
     official = fixtures()
     props = torch.cuda.get_device_properties(0)
+    checkout = provenance(flashinfer, props)
     report = {
         "backend": args.backend,
         "source": "tests/attention/test_qsa.py",
         "source_sha256": hashlib.sha256(SOURCE.read_bytes()).hexdigest(),
-        "baseline_commit": BASELINE_COMMIT,
-        "candidate_provenance": provenance(flashinfer, props),
+        "reference_commit": REFERENCE_COMMIT,
+        "candidate_provenance": checkout,
+        "baseline_provenance": {
+            "checkout_commit": checkout["candidate_commit"],
+            "checkout_dirty": checkout["candidate_dirty"],
+            "import_location": checkout["import_location"],
+            "qsa_source_sha256": checkout["candidate_files_sha256"][
+                "flashinfer/qsa.py"
+            ],
+        },
         "fixture": "unmodified _inputs, _indices and _reference from the pinned official test module",
         "baseline": "flashinfer.qsa_forward / qsa_indexed_forward, backend=cudnn",
         "cudnn_frontend": version("nvidia-cudnn-frontend"),

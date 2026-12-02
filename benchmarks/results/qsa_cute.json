@@ -2,7 +2,6 @@
   "backend": "qsa_cute",
   "source": "tests/attention/test_qsa.py",
   "source_sha256": "7eff9de39ec6d8832becfe57812345427ed61698a368bf697f26f2cded60218a",
-  "baseline_commit": "c15d50bcb39317db9d71ad658131693b67b24183",
   "candidate_provenance": {
     "candidate_commit": "36dde4a4146e408fdae9f1c945eb4f3763c2324f",
     "candidate_dirty": false,
@@ -2556,5 +2555,12 @@
   "passed": 26,
   "failed": 0,
   "geomean_speedup": 3.6535231423567107,
-  "measurement_boundary": "Integrated public FlashInfer API including candidate conversions and output materialization"
+  "measurement_boundary": "Integrated public FlashInfer API including candidate conversions and output materialization",
+  "reference_commit": "c15d50bcb39317db9d71ad658131693b67b24183",
+  "baseline_provenance": {
+    "checkout_commit": "36dde4a4146e408fdae9f1c945eb4f3763c2324f",
+    "checkout_dirty": false,
+    "import_location": "flashinfer/__init__.py",
+    "qsa_source_sha256": "3fb16b297730746227d09dc8ed2726ecb9ef13c5e8f687a68dc57b2c46c04997"
+  }
 }

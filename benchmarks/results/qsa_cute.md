@@ -1,6 +1,6 @@
 # qsa_cute integrated performance
 
-GPU: NVIDIA B300 SXM6 AC. Baseline: FlashInfer `c15d50bcb39317db9d71ad658131693b67b24183`. Cold L2, CUPTI full GPU activity span, CUDA graphs, median of seven samples; three dry-run iterations. Compilation and input/reference generation are excluded. All GPU work launched by the API is included; CPU dispatch is excluded.
+GPU: NVIDIA B300 SXM6 AC. Baseline: FlashInfer cuDNN backend from clean checkout `36dde4a4146e408fdae9f1c945eb4f3763c2324f`, shared with the candidate. Reference commit for the official fixtures: `c15d50bcb39317db9d71ad658131693b67b24183`; this revision was not separately timed. Cold L2, CUPTI full GPU activity span, CUDA graphs, median of seven samples; three dry-run iterations. Compilation and input/reference generation are excluded. All GPU work launched by the API is included; CPU dispatch is excluded.
 
 Five eager warmups precede three dry-run graph replays per sample. Seven paired sample rounds alternate baseline/candidate order within every case, and the executed order is saved with the raw timings. Both sides reuse the same fixed tensors under cold-L2 flushing.
 
