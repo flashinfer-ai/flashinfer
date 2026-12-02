@@ -2,10 +2,13 @@
 """Measure the exact official BF16 QSA fixtures through the complete public APIs."""
 
 import argparse
+import csv
 import hashlib
 import importlib.util
 import json
 import statistics
+import subprocess
+import sys
 import traceback
 from importlib.metadata import version
 from itertools import product
@@ -15,6 +18,73 @@ import torch
 
 ROOT = Path(__file__).absolute().parents[1]
 SOURCE = ROOT / "tests/attention/test_qsa.py"
+
+
+BASELINE_COMMIT = "c15d50bcb39317db9d71ad658131693b67b24183"
+
+
+def accelerator_mode(props):
+    fields = (
+        "mig.mode.current",
+        "compute_mode",
+        "power.limit",
+        "clocks.current.sm",
+        "clocks.current.memory",
+    )
+    try:
+        result = subprocess.run(
+            [
+                "nvidia-smi",
+                "--id=" + str(props.uuid),
+                "--query-gpu=" + ",".join(fields),
+                "--format=csv,noheader,nounits",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        values = next(csv.reader(result.stdout.splitlines()))
+        return dict(zip(fields, (value.strip() for value in values), strict=True))
+    except (OSError, subprocess.SubprocessError, StopIteration, ValueError):
+        return {"status": "unavailable"}
+
+
+def provenance(package, props):
+    location = Path(package.__file__).absolute()
+    if not location.is_relative_to(ROOT):
+        raise RuntimeError("Benchmark requires FlashInfer imported from this checkout")
+    revision = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
+    ).strip()
+    dirty = bool(
+        subprocess.check_output(
+            ["git", "status", "--porcelain", "--untracked-files=all"],
+            cwd=ROOT,
+            text=True,
+        ).strip()
+    )
+    files = sorted((ROOT / "flashinfer/experimental/qsa_cute").glob("*.py"))
+    files += [ROOT / "flashinfer/qsa.py", Path(__file__).absolute()]
+    hashes = {
+        str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in files
+    }
+    digest = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
+    return {
+        "candidate_commit": revision,
+        "candidate_dirty": dirty,
+        "candidate_source_sha256": digest,
+        "candidate_files_sha256": hashes,
+        "import_location": str(location.relative_to(ROOT)),
+        "command": list(sys.orig_argv),
+        "working_directory": ".",
+        "python": sys.version,
+        "compute_capability": [props.major, props.minor],
+        "sm_count": props.multi_processor_count,
+        "accelerator_mode": accelerator_mode(props),
+        "clock_snapshot": "benchmark start; clocks are not locked by this runner",
+    }
 
 
 def fixtures():
@@ -74,7 +144,7 @@ def errors(actual, expected):
     return result
 
 
-def measure(function):
+def measure(function, *, repeat_iters=7):
     from cupti import cupti  # noqa: F401
     from flashinfer.testing import bench_gpu_time
 
@@ -86,15 +156,16 @@ def measure(function):
         enable_cupti=True,
         use_cuda_graph=True,
         dry_run_iters=3,
-        repeat_iters=7,
+        repeat_iters=repeat_iters,
         cold_l2_cache=True,
     )
-    assert len(samples) == 7 and all(x > 0 for x in samples)
+    assert len(samples) == repeat_iters and all(x > 0 for x in samples)
     return [float(value) * 1000 for value in samples]
 
 
 @torch.inference_mode()
 def main():
+    sys.path.insert(0, str(ROOT))
     import flashinfer
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -114,7 +185,8 @@ def main():
         "backend": args.backend,
         "source": "tests/attention/test_qsa.py",
         "source_sha256": hashlib.sha256(SOURCE.read_bytes()).hexdigest(),
-        "flashinfer_commit": "c15d50bcb39317db9d71ad658131693b67b24183",
+        "baseline_commit": BASELINE_COMMIT,
+        "candidate_provenance": provenance(flashinfer, props),
         "fixture": "unmodified _inputs, _indices and _reference from the pinned official test module",
         "baseline": "flashinfer.qsa_forward / qsa_indexed_forward, backend=cudnn",
         "cudnn_frontend": version("nvidia-cudnn-frontend"),
@@ -124,7 +196,7 @@ def main():
         "cupti": version("cupti-python"),
         "gpu": props.name,
         "uuid": str(props.uuid),
-        "protocol": "Complete bitmap/indexed API, including selection processing and BF16/FP32 outputs plus natural-log LSE; CUPTI full GPU span, CUDA graphs, cold L2, median of 7 samples; compilation/input generation/reference excluded",
+        "protocol": "Complete bitmap/indexed API, including selection processing and BF16/FP32 outputs plus natural-log LSE; CUPTI full GPU span, CUDA graphs, cold L2, median of 7 paired samples with alternating order per round; compilation/input generation/reference excluded",
         "cases": [],
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -160,14 +232,17 @@ def main():
             expected = official._reference(data, config["scale"])
             row["baseline_errors"] = errors(baseline(), expected)
             row["candidate_errors"] = errors(candidate(), expected)
-            order = (
-                (("baseline", baseline), ("candidate", candidate))
-                if index % 2 == 0
-                else (("candidate", candidate), ("baseline", baseline))
-            )
-            for label, function in order:
-                row[label + "_samples_us"] = measure(function)
-                row[label + "_us"] = statistics.median(row[label + "_samples_us"])
+            sides = [("baseline", baseline), ("candidate", candidate)]
+            samples_by_side = {label: [] for label, _ in sides}
+            row["measurement_order"] = []
+            for sample in range(7):
+                order = sides if (index + sample) % 2 == 0 else sides[::-1]
+                row["measurement_order"].append([label for label, _ in order])
+                for label, function in order:
+                    samples_by_side[label].extend(measure(function, repeat_iters=1))
+            for label, samples in samples_by_side.items():
+                row[label + "_samples_us"] = samples
+                row[label + "_us"] = statistics.median(samples)
             row.update(
                 status="passed", speedup=row["baseline_us"] / row["candidate_us"]
             )

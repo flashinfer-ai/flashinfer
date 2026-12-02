@@ -18,6 +18,21 @@ be read-only. Compiled launchers are cached per process. This evaluation covers
 single-stream inference and CUDA graph replay, not concurrent serving or model
 startup/memory headroom.
 
+## Compilation and CUDA graphs
+
+Both `qsa_kernel.run` and `qsa_tc.run_tc` compile static specializations keyed by
+complete tensor shapes, strides, dtypes, device and launch configuration. A new
+T, bitmap width NB or indexed width W can trigger another compile that takes
+seconds. Warm every exact geometry and selection format eagerly on the intended
+device before CUDA graph capture; first-use compilation and per-device dummy
+allocation are not supported inside capture. Each process retains its compiled
+specializations and per-device dummy buffers for its lifetime, without eviction.
+Applications must budget for the set of shapes they warm; these measurements do
+not qualify unlimited-shape cache growth, first-use latency or model memory fit.
+
+All selection and metadata tensor base addresses must be 16-byte aligned, just
+like Q/K/V. Misaligned contiguous views are rejected before kernel loading.
+
 ## Validation and reproduction
 
 ```bash

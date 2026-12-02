@@ -41,8 +41,11 @@ def metadata(tensor, shape, dtype, device):
         or tensor.dtype != dtype
         or tensor.device != device
         or not tensor.is_contiguous()
+        or tensor.data_ptr() % 16 != 0
     ):
-        raise ValueError("Unsupported QSA metadata shape, dtype, device or stride")
+        raise ValueError(
+            "Unsupported QSA metadata shape, dtype, device, stride or alignment"
+        )
 
 
 def bitmap(
