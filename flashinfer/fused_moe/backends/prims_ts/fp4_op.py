@@ -945,6 +945,9 @@ def _fake_prims_ts_fp4_block_scale_moe(
     topk_weights: Optional[torch.Tensor] = None,
     num_fused_shared_experts: Optional[int] = None,
     use_fused_finalize: bool = True,
+    routing_metadata: Optional[
+        Union["TrtllmMoERoutingMetadataSlot", "TrtllmMoERoutingMetadata"]
+    ] = None,
 ) -> List[torch.Tensor]:
     del (
         routing_logits,
@@ -983,6 +986,7 @@ def _fake_prims_ts_fp4_block_scale_moe(
         topk_weights,
         num_fused_shared_experts,
         use_fused_finalize,
+        routing_metadata,
     )
     hidden_size = (
         hidden_states.shape[-1] * 2
