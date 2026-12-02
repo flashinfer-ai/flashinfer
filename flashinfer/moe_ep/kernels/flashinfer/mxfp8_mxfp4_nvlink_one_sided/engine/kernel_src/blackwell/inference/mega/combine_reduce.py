@@ -3,7 +3,9 @@
 """End-of-round kernel: top-k reduce, landing reset and round advance.
 
 Peers push each route's BF16 FC2 partial into this rank's combine slot
-``(token, topk, hidden)`` of the round's ping-pong buffer. One thread owns 16
+``(token, topk, hidden)`` of the round's ping-pong buffer; a token's slots are
+consecutive and padded to an odd number of 128-byte lines
+(``combine_slot_token_stride``). One thread owns 16
 bytes of one token's row and sums every valid route's slot in FP32 in ascending
 top-k order with one BF16 rounding. Only the launch's tokens are summed
 (``num_tokens``, a runtime argument): staging gives the rows past them no valid
@@ -87,6 +89,34 @@ from .....helpers.ptx_helpers import (
     red_async_add_release_gpu_s32,
 )
 from ......comm import ptx as sentinel_ptx
+
+# The line the combine slots' token stride is counted in.
+COMBINE_SLOT_LINE_BYTES = 128
+
+
+def combine_slot_token_stride(
+    slots_per_token: int, hidden: int, element_bytes: int
+) -> int:
+    """Elements from one token's combine slots to the next token's.
+
+    A token's ``slots_per_token`` rows of ``hidden`` elements, padded to an odd
+    number of 128-byte lines. Peers fill the slots of a token tile's tokens
+    together, and under routing that repeats with the token index an expert's
+    tokens sit a fixed distance apart, often a power of two. With a stride of
+    an even number of lines, slots that distance apart would share more low
+    address bits than their distance alone gives them, so a tile's stores would
+    pile onto a few L2 sets and memory channels of the receiving rank. With an
+    odd number of lines, slots ``d`` tokens apart share only the low bits that
+    ``d`` lines apart would.
+    """
+    line = COMBINE_SLOT_LINE_BYTES
+    if line % element_bytes != 0:
+        raise ValueError(
+            f"A combine slot element of {element_bytes} bytes does not divide a {line}-byte line."
+        )
+    lines = -(-slots_per_token * hidden * element_bytes // line)
+    lines += 1 - lines % 2
+    return lines * line // element_bytes
 
 
 class TailSignal:
@@ -269,6 +299,10 @@ class CombineTopkReduce:
         self.num_topk = int(num_topk)
         # Combine slots per token: the routes', then the shared expert's.
         self.slots_per_token = self.num_topk + (1 if self.shared_slot else 0)
+        # BF16 elements from one token's slots to the next token's.
+        self.token_stride = combine_slot_token_stride(
+            self.slots_per_token, int(hidden), 2
+        )
         self.num_experts = int(num_experts)
         self.world_size = int(world_size)
         self.capacity = int(capacity)
@@ -635,15 +669,19 @@ class CombineTopkReduce:
                     expert = topk_indices[token, k]
                     addresses[k] = Int64(0)
                     if (expert >= Int32(0)) & (expert < Int32(self.num_experts)):
-                        element = (Int64(token) * Int64(topk) + Int64(k)) * Int64(
-                            self.hidden
-                        ) + Int64(tile) * Int64(self.hidden_per_thread)
+                        element = (
+                            Int64(token) * Int64(self.token_stride)
+                            + Int64(k * self.hidden)
+                            + Int64(tile) * Int64(self.hidden_per_thread)
+                        )
                         addresses[k] = combine_base + element * Int64(2)
                 else:
                     # The shared expert's slot: every token of the capacity has one.
-                    element = (Int64(token) * Int64(topk) + Int64(k)) * Int64(
-                        self.hidden
-                    ) + Int64(tile) * Int64(self.hidden_per_thread)
+                    element = (
+                        Int64(token) * Int64(self.token_stride)
+                        + Int64(k * self.hidden)
+                        + Int64(tile) * Int64(self.hidden_per_thread)
+                    )
                     addresses[k] = combine_base + element * Int64(2)
             if cutlass.const_expr(topk_scores is not None):
                 # Each route's routing weight, loaded with the slots it scales.
@@ -752,7 +790,7 @@ class CombineTopkReduce:
                 cute.arch.sync_warp()
                 if tile % Int32(128 // 16) == Int32(0):
                     line = combine_base + (
-                        Int64(token) * Int64(topk * self.hidden)
+                        Int64(token) * Int64(self.token_stride)
                         + Int64(tile) * Int64(self.hidden_per_thread)
                     ) * Int64(2)
                     for k in cutlass.range_constexpr(topk):

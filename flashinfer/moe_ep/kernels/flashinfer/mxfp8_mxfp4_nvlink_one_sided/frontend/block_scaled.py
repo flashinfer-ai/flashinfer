@@ -1691,12 +1691,22 @@ class BlockScaledSymmBuffer:
             start = workspace.offset(region)
             end = start + workspace.nbytes(region)
             # Byte views also cover packed FP4/FP8 payloads, which do not
-            # support Torch masked_fill directly.
-            self._pre_reduced_activation = self.shared_workspace[start:end].view(
-                cfg.padded_tokens_per_rank,
-                getattr(kernel, "combine_slots_per_token", cfg.num_topk),
-                -1,
-            )
+            # support Torch masked_fill directly. A kernel that pads a token's
+            # slots (``combine_slot_token_stride``) gets a view of the slots alone.
+            slots = getattr(kernel, "combine_slots_per_token", cfg.num_topk)
+            plane = self.shared_workspace[start:end]
+            token_stride = getattr(kernel, "combine_slot_token_stride", None)
+            if token_stride is None:
+                self._pre_reduced_activation = plane.view(
+                    cfg.padded_tokens_per_rank, slots, -1
+                )
+            else:
+                element_bytes = int(kernel.combine_format.act_dtype.width) // 8
+                slot_bytes = kernel.hidden_size * element_bytes
+                self._pre_reduced_activation = plane.as_strided(
+                    (cfg.padded_tokens_per_rank, slots, slot_bytes),
+                    (token_stride * element_bytes, slot_bytes, 1),
+                )
             if cfg.combine_dtype != "bf16":
                 region = kernel.token_comm.pre_reduced_activation_sf_region
                 start = workspace.offset(region)

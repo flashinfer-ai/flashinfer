@@ -209,7 +209,7 @@ from .token_comm_gen_specialized import (
     GenphaseTokenCommArgs,
     _warp_inclusive_sum,
 )
-from .combine_reduce import CombineTopkReduce, TailSignal
+from .combine_reduce import CombineTopkReduce, TailSignal, combine_slot_token_stride
 
 
 _aot_symbol_prefix = "blackwell_genphase_mega_moe_aot"
@@ -735,6 +735,12 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         )
         # Combine slots per token: the routes', then the shared expert's.
         self.combine_slots_per_token = self.topk + (1 if self.shared_expert else 0)
+        # Elements from one token's combine slots to the next token's.
+        self.combine_slot_token_stride = combine_slot_token_stride(
+            self.combine_slots_per_token,
+            self.hidden_size,
+            int(self.combine_format.act_dtype.width) // 8,
+        )
         # A token pool with a capacity keeps the landing slots and the Gather-B
         # warps for the token tiles past it; a pool of every data row needs neither.
         self.token_pool_capacity = self.token_comm.fc1_token_pool_capacity
@@ -1403,7 +1409,9 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             # Peers write their contributions straight into this plane, one row per
             # (token, top-k slot), so it has to be symmetric. The standalone
             # TopkReduce launch folds it into the caller's output afterwards. A
-            # shared expert adds slot ``topk``, which only this rank writes.
+            # shared expert adds slot ``topk``, which only this rank writes. A
+            # token's rows are consecutive, padded to an odd number of lines
+            # (``combine_slot_token_stride``).
             device_workspace.register(
                 self.pre_reduced_activation_region,
                 self.combine_format.act_dtype,
@@ -1413,7 +1421,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                     self.hidden_size,
                 ),
                 buffer_space="shared",
-                mem_order=(2, 1, 0),
+                stride=(self.combine_slot_token_stride, self.hidden_size, 1),
                 byte_alignment=128,
             )
         if self.reduce_topk_in_kernel:
