@@ -518,6 +518,7 @@ def _run_fp4(
     shuffled: bool,
     sf_8x4: bool,
     split: int,
+    workspace: Optional[torch.Tensor] = None,
 ) -> None:
     """``out = (a @ b) * alpha`` for ``mm_fp4``'s NVFP4 (MXFP4: ``mx``) operands: the prep
     restores ``a`` to BF16 exactly (MXFP4: without its scales; ``sf_8x4``: its scales 8x4
@@ -525,7 +526,8 @@ def _run_fp4(
     given (MXFP4: and ``a``'s; ``shuffled``: both in the trtllm row shuffle). ``split`` > 1
     (NVFP4, unshuffled, K % 128 == 0): each output tile's K is split over ``split`` CTAs, whose
     FP32 partial sums the tile's last CTA adds in split order (``gemm_fp4_sk``). One host call
-    (``mm_fp4``) takes the operands as given and runs both."""
+    (``mm_fp4``) takes the operands as given and runs both. ``workspace``: the current stream's
+    byte buffer that holds their scratch, when it is large enough (else the allocator's)."""
     m = int(a.shape[0])
     if m == 0:
         return
@@ -533,7 +535,7 @@ def _run_fp4(
         alpha = _ones(a.device)
     module = _mm_module(out.dtype)
     # the dense prep (split > 1's arrival counts are in the call's scratch, zeroed by the prep)
-    args = (r, 5 if mx else 6 if sf_8x4 else 0, shuffled, split)
+    args = (r, 5 if mx else 6 if sf_8x4 else 0, shuffled, split, workspace)
     if module.mm_fp4(a, b, a_descale, b_descale, alpha, out, *args):
         return
     # an operand's layout or alignment the one call does not take: normalized first
@@ -615,6 +617,7 @@ class Sm8xMmFp4Runner(TunableRunner):
             self.shuffled,
             self.sf_8x4,
             split,
+            inputs[9] if len(inputs) > 9 else None,
         )
         return out
 

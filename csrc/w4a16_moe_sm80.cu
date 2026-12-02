@@ -3907,6 +3907,21 @@ bool transposed(const TensorView& t) {
   return t.ndim() == 2 && (t.size(0) == 1 || t.stride(0) == 1) &&
          (t.size(1) == 1 || t.stride(1) == t.size(0));
 }
+
+// mm_fp4's scratch of `bytes`: the caller's workspace when it is a contiguous byte buffer of `dev`,
+// 256 B aligned and at least `bytes` long, else a tensor-allocator buffer that `own` keeps alive.
+// The workspace is the current stream's, so successive calls reuse it in stream order.
+char* mm_fp4_scratch(const tvm::ffi::Optional<TensorView>& workspace, DLDevice dev, int64_t bytes,
+                     ffi::Tensor& own) {
+  if (workspace.has_value()) {
+    const TensorView ws = workspace.value();
+    if (ws.device().device_type == dev.device_type && ws.device().device_id == dev.device_id &&
+        byte_elems(ws) && ws.IsContiguous() && aligned(ws, 256) && ws.numel() >= bytes)
+      return static_cast<char*>(ws.data_ptr());
+  }
+  own = alloc_tensor({bytes}, dl_uint8, dev);
+  return static_cast<char*>(own.data_ptr());
+}
 }  // namespace
 
 // mm_fp4's NVFP4 (MXFP4) GEMM in one host call, its operands as mm_fp4 takes them: out [M, Nout] =
@@ -3914,13 +3929,15 @@ bool transposed(const TensorView& t) {
 // transpose of the [N, K / 2] weights, a_sf and b_sf their swizzled scales (contiguous, or 2-D
 // with their transpose contiguous). prep restores a to BF16 (x_fmt 0: NVFP4, 5: MXFP4, 6: NVFP4
 // under 8x4 swizzled a_sf), then gemm_fp4 (split > 1: gemm_fp4_sk) writes out; their scratch is
-// one tensor-allocator buffer, split > 1's arrival counts in it zeroed by prep. prep is the dense
+// one buffer, split > 1's arrival counts in it zeroed by prep: `scratch` when it is given, a
+// byte buffer of a's device, 256 B aligned and large enough (it must not overlap the operands and,
+// like the call, belongs to the current stream), else a tensor-allocator buffer. prep is the dense
 // one (prep_dense): the M rows in order to one expert, no expert ids. False, nothing launched: an
 // operand's layout or alignment that the caller normalizes first (out: Nout % 8 == 0, contiguous,
 // 16 B aligned).
 bool w4a16_moe_sm80_mm_fp4(TensorView a, TensorView b, TensorView a_sf, TensorView b_sf,
                            TensorView alpha, TensorView out, int64_t row_tile, int64_t x_fmt,
-                           bool shuffled, int64_t split) {
+                           bool shuffled, int64_t split, tvm::ffi::Optional<TensorView> scratch) {
   TVM_FFI_ICHECK(a.ndim() == 2 && b.ndim() == 2 && out.ndim() == 2 && a.size(1) == b.size(0))
       << "mm_fp4: a [M, K / 2], b [K / 2, N], out [M, Nout]";
   const int64_t M = a.size(0), kh = a.size(1), N = b.size(1), K = 2 * kh, Nout = out.size(1);
@@ -3985,8 +4002,8 @@ bool w4a16_moe_sm80_mm_fp4(TensorView a, TensorView b, TensorView a_sf, TensorVi
     const int grid = static_cast<int>(nb * (n_pad / kTileN));
     if (split > 1) {
       const int64_t sum_at = up(4 * tiles);
-      ffi::Tensor scratch = alloc_tensor({sum_at + 4 * nsum}, dl_uint8, dev);
-      char* base = static_cast<char*>(scratch.data_ptr());
+      ffi::Tensor own;
+      char* base = mm_fp4_scratch(scratch, dev, sum_at + 4 * nsum, own);
       p.cnt = reinterpret_cast<int*>(base);
       p.ws = reinterpret_cast<float*>(base + sum_at);
       cudaMemsetAsync(p.cnt, 0, 4 * tiles, st);
@@ -3998,8 +4015,8 @@ bool w4a16_moe_sm80_mm_fp4(TensorView a, TensorView b, TensorView a_sf, TensorVi
   }
   const int64_t act_at = up(4 * (nmeta + nrow + tiles)),
                 sum_at = act_at + up(M * K * kXdl.bits / 8);
-  ffi::Tensor scratch = alloc_tensor({sum_at + 4 * nsum}, dl_uint8, dev);
-  char* base = static_cast<char*>(scratch.data_ptr());
+  ffi::Tensor own;
+  char* base = mm_fp4_scratch(scratch, dev, sum_at + 4 * nsum, own);
   int* ip = reinterpret_cast<int*>(base);
   // ids gives prep_dense M, its data unread; no workspace
   DenseView ids(nullptr, dl_int32, dev, M, 1), cnt(ip + nmeta + nrow, dl_int32, dev, tiles),
