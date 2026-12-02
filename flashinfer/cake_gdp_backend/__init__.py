@@ -2451,7 +2451,7 @@ def _item_table(
     ident: Optional[tuple] = None,
     stream: Optional[torch.cuda.Stream] = None,
     capturing: Optional[bool] = None,
-    src: Optional[tuple[bytes, int]] = None,
+    src: Optional[tuple[Any, int]] = None,
 ) -> torch.Tensor:
     """The int32 ``items`` buffer ``words`` (the flat split items on SM90) on ``device`` (read only): a cached
     complete buffer, else an upload on the copy stream (under CUDA Graph capture, which refuses a pageable copy on

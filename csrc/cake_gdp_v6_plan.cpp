@@ -3023,13 +3023,14 @@ CAKE_ZX_NO_CONTRACT bool ZxTableInto(Vec<int32_t>& out, size_t prefix, const Vec
   for (i64 h = 0; h < H; ++h)
     for (i64 js = 0; js < ns; ++js)
       roles[NB + h * (P - 1) + js] = static_cast<int32_t>((h << 8) | js);
-  // the schedule: the correction tiles of each segment p (in the schedule's segment order) as groups
-  // of one unit u's tiles t .. t + nb - 1 (blocks 2 t ..; round robin: one tile per group, in segment
-  // order), each group's CTA in ``gcta`` in assignment order and each CTA's tile count in ``cnt``;
-  // the tiles are written in a second pass over the same groups.
+  // the schedule: the correction tiles of each segment p (in the schedule's segment order) as
+  // groups of one unit u's tiles t .. t + nb - 1 (blocks 2 t ..; round robin: one tile per group,
+  // in segment order), each group's CTA in ``gcta`` in assignment order and each CTA's tile count
+  // in ``cnt``; the tiles are written in a second pass over the same groups.
   Vec<i64> porder;
   for (i64 p = 1; p < P; ++p) porder.push_back(p);
-  const i64 gstep = sched == kZxSchedRR ? 1 : run;  // tiles per group (the last of a unit may have fewer)
+  const i64 gstep =
+      sched == kZxSchedRR ? 1 : run;  // tiles per group (the last of a unit may have fewer)
   i64 ngroups = 0;
   for (i64 p = 1; p < P; ++p) ngroups += H * (((spans[p] + 1) / 2 + gstep - 1) / gstep);
   Vec<uint16_t> gcta;
@@ -3082,18 +3083,18 @@ CAKE_ZX_NO_CONTRACT bool ZxTableInto(Vec<int32_t>& out, size_t prefix, const Vec
     } else {
       TVM_FFI_ICHECK(sched == kZxSchedLS) << "cake_gdp_v6_plan: zx schedule " << sched;
       for (i64 p = 1; p < P; ++p) rv[p] = static_cast<double>(p) * sig;
-      for (i64 c = 0; c < grid; ++c)
-        T[c] = roles[c] >= 0 ? static_cast<double>(P - 1) * sig : 0.0;
+      for (i64 c = 0; c < grid; ++c) T[c] = roles[c] >= 0 ? static_cast<double>(P - 1) * sig : 0.0;
     }
     // each group to the CTA that can start it first: the lowest-index CTA free by its readiness (a
     // bit set), else the earliest free one (then the lowest index); readiness never decreases along
     // the groups. The CTAs wait in (time, index) order: the CTAs not yet given a group sorted once
     // (taken from the front only), and per tile count nb a FIFO (a ring of more than grid places: a
     // CTA waits in one place at a time) of the CTAs that took a group of nb tiles (free at the
-    // group's start plus tau nb). The groups' starts never decrease, so each FIFO is pushed in (time,
-    // index) order (a push that rounds onto an equal time with a lower index is sorted in place), and
-    // the earliest waiting CTA is the least of the sorted CTAs' front and the FIFOs' heads, in O(run)
-    // per group. Every place holds a CTA index; its time is T (unchanged while it waits).
+    // group's start plus tau nb). The groups' starts never decrease, so each FIFO is pushed in
+    // (time, index) order (a push that rounds onto an equal time with a lower index is sorted in
+    // place), and the earliest waiting CTA is the least of the sorted CTAs' front and the FIFOs'
+    // heads, in O(run) per group. Every place holds a CTA index; its time is T (unchanged while it
+    // waits).
     auto before = [&T](uint16_t a, uint16_t b) { return T[a] < T[b] || (T[a] == T[b] && a < b); };
     Vec<uint16_t> init(grid);
     for (i64 c = 0; c < grid; ++c) init[c] = static_cast<uint16_t>(c);
@@ -3129,8 +3130,8 @@ CAKE_ZX_NO_CONTRACT bool ZxTableInto(Vec<int32_t>& out, size_t prefix, const Vec
       else
         ++fhead[at];
     };
-    // a push of CTA c (its time set) to FIFO nb: whether c is its head now (the earliest waiting CTA
-    // may change)
+    // a push of CTA c (its time set) to FIFO nb: whether c is its head now (the earliest waiting
+    // CTA may change)
     auto push = [&](i64 nb, uint16_t c) -> bool {
       uint16_t* f = fifo.data() + (nb - 1) * ring;
       const i64 h = fhead[nb - 1];
@@ -3180,8 +3181,8 @@ CAKE_ZX_NO_CONTRACT bool ZxTableInto(Vec<int32_t>& out, size_t prefix, const Vec
         }
     }
   }
-  // each CTA's tiles in assignment order: the CTAs' tile offsets, then the tiles at them (the groups
-  // again, in the order above)
+  // each CTA's tiles in assignment order: the CTAs' tile offsets, then the tiles at them (the
+  // groups again, in the order above)
   TVM_FFI_ICHECK(static_cast<i64>(gcta.size()) == ngroups) << "cake_gdp_v6_plan: zx group count";
   toff[0] = 0;
   for (i64 c = 0; c < grid; ++c) toff[c + 1] = toff[c] + cnt[c];
