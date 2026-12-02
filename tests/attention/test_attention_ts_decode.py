@@ -324,7 +324,7 @@ def test_q_token_kv_block_sparse_recommendation_rejects_invalid_recipe(kwargs):
         (2, 8, 8, 1),
     ),
 )
-def test_q_token_sparse_recommendation_for_fp8_kv_is_accepted_by_planning(
+def test_q_token_kv_block_sparse_recommendation_for_fp8_kv_is_accepted_by_planning(
     monkeypatch, batch: int, seq_len_q: int, num_qo_heads: int, num_kv_heads: int
 ) -> None:
     """The group suggested for BF16 Q over E4M3 K/V is one planning accepts."""
@@ -356,7 +356,7 @@ def test_q_token_sparse_recommendation_for_fp8_kv_is_accepted_by_planning(
     assert spec.config.tile_size_q == 64
 
 
-def test_q_token_sparse_recommendation_for_fp8_kv_stays_within_64_q_rows(
+def test_q_token_kv_block_sparse_recommendation_for_fp8_kv_stays_within_64_q_rows(
     monkeypatch,
 ) -> None:
     """Without ``kv_dtype`` the BF16 rule suggests a group E4M3 K/V refuses."""
@@ -398,9 +398,9 @@ def test_q_token_sparse_recommendation_for_fp8_kv_stays_within_64_q_rows(
             id="fp8-kv-packed",
         ),
         pytest.param(
-            {"kv_dtype": torch.float8_e4m3fn, "num_qo_heads": 96},
-            "96 Q heads per KV head",
-            id="fp8-kv-96-heads",
+            {"kv_dtype": torch.float8_e4m3fn, "num_qo_heads": 65},
+            "65 Q heads per KV head",
+            id="fp8-kv-65-heads",
         ),
         pytest.param(
             {"kv_dtype": torch.float8_e4m3fn, "q_dtype": torch.float16},
@@ -439,7 +439,7 @@ def test_q_token_sparse_recommendation_for_fp8_kv_stays_within_64_q_rows(
         ),
     ),
 )
-def test_q_token_sparse_recommendation_rejects_unplannable_kv_dtype(
+def test_q_token_kv_block_sparse_recommendation_rejects_unplannable_kv_dtype(
     kwargs: dict[str, object], message: str
 ) -> None:
     arguments: dict[str, object] = {"num_qo_heads": 12, **kwargs}
@@ -448,6 +448,47 @@ def test_q_token_sparse_recommendation_rejects_unplannable_kv_dtype(
         suggest_prims_ts_q_token_kv_block_sparse_group_size(
             8, 4, 2048, num_qo_heads, 1, 152, **arguments
         )
+
+
+@pytest.mark.parametrize("head_dim", (128, 256))
+@pytest.mark.parametrize(
+    "q_dtype", (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
+)
+def test_q_token_kv_block_sparse_recommendation_takes_kv_dtype_equal_to_q_dtype_as_default(
+    q_dtype: torch.dtype, head_dim: int
+) -> None:
+    """``kv_dtype=q_dtype`` gives the ``kv_dtype=None`` suggestion for every Q dtype."""
+    arguments = (152, 8, 2048, 16, 1, 152)
+    assert suggest_prims_ts_q_token_kv_block_sparse_group_size(
+        *arguments, head_dim=head_dim, q_dtype=q_dtype, kv_dtype=q_dtype
+    ) == suggest_prims_ts_q_token_kv_block_sparse_group_size(
+        *arguments, head_dim=head_dim, q_dtype=q_dtype
+    )
+
+
+def test_q_token_kv_block_sparse_latency_rule_honours_max_tile_size_q() -> None:
+    """The NVFP4 latency rule keeps every candidate within ``max_tile_size_q``."""
+    from flashinfer.attention.prims_ts.variants.q_token_kv_block_sparse_metadata.selection import (
+        suggest_sparse_group,
+    )
+
+    arguments = dict(
+        batch_size=1,
+        seq_len_q=4096,
+        selected_kv_tokens=2051,
+        heads_q_per_kv=16,
+        num_kv_heads=1,
+        multi_processor_count=152,
+        head_dim=256,
+        q_dtype_key="bfloat16",
+        split_kv=True,
+        nvfp4_kv=True,
+        kv_tokens=4096,
+        packed_query=True,
+    )
+    # 16 Q rows per KV head leave room for one query token only.
+    assert suggest_sparse_group(**arguments) > 1
+    assert suggest_sparse_group(**arguments, max_tile_size_q=16) == 1
 
 
 @pytest.mark.parametrize(
@@ -7130,12 +7171,12 @@ def test_attention_ts_decode_q_token_kv_block_sparse_policy_is_structural(
             {
                 "qkv_dtype": "bfloat16",
                 "kv_dtype": "float8_e4m3fn",
-                "num_qo_heads": 96,
+                "num_qo_heads": 65,
                 "num_kv_heads": 1,
                 "group_size": 1,
             },
             "at most 64 Q rows per KV head",
-            id="fp8-kv-96-rows",
+            id="fp8-kv-65-rows",
         ),
     ),
 )
