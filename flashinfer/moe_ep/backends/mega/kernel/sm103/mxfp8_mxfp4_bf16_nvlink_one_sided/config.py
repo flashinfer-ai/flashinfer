@@ -38,16 +38,16 @@ class Sm103_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig:
       fetches its rows from the source ranks' staged activations once the
       plan exists, and the combine's bulk pushes are published by one all-rank
       barrier at the tail of the fused kernel.
-    * ``"auto"`` (default): the Sentinel protocols while the top-k id plane
-      their planners poll (EP size x tokens per rank x ``top_k`` ids) takes at
-      most four polling passes and the rows a rank receives (tokens per rank x
-      ``top_k`` rows of ``token_hidden_size`` E4M3 bytes and their scales) take
-      at most 12 MiB; the Fence protocols above (the frontend's
-      ``dispatch_protocol``).
+    * ``"auto"`` (default): the Sentinel protocols while the rows a rank
+      receives (tokens per rank x ``top_k`` rows of ``token_hidden_size`` E4M3
+      bytes and their scales), which land and are verified before their
+      expert's FC1 opens, take at most 12 MiB; the Fence protocols above (the
+      frontend's ``dispatch_protocol``). The EP size does not enter: the
+      Sentinel planners poll the sources' count rows and one id plane.
 
     The all-to-all resolves ``"auto"`` per step, from that step's busiest
     rank. Here the protocol is chosen once, when the layer is built, from
-    ``max_tokens_per_rank``, the EP size, ``top_k`` and the hidden size,
+    ``max_tokens_per_rank``, ``top_k`` and the hidden size,
     because the plan, the landing layout and the compiled kernels depend on
     it: every batch of the layer runs it, whatever its token count.
     The schedule (group size, lazy claims) follows the protocol chosen.

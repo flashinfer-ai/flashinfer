@@ -216,20 +216,19 @@ PULL_EXPERT_GATE_KNOBS = {"pull_tile_ready": False, "comm_pull_lead_rows": 8}
 # Per-call tactics: a workspace whose capacity spans both protocols at every EP
 # size, a call's largest token count over the ranks under the Sentinel
 # protocols and one under the Fence protocols at every EP size (the Sentinel
-# dispatch runs up to 496 tokens per rank up to EP8, where a rank's routed rows
-# reach 12 MiB, and to 341 at EP16, where the top-k id plane reaches four polling
-# passes), and the largest counts a long sequence draws from: the lazy-claim
+# dispatch runs up to 496 tokens per rank, where a rank's routed rows reach
+# 12 MiB), and the largest counts a long sequence draws from: the lazy-claim
 # Sentinel tactic (up to 16), the eager ones, both sides of the protocol
 # boundary at every EP size, and Fence tactics on N64, N128 and wider token
 # tiles.
 TACTIC_CAPACITY = 1024
 TACTIC_SENTINEL = 8
 TACTIC_FENCE = 512
-TACTIC_MAXIMA = (1, 4, 16, 17, 100, 256, 341, 342, 496, 497, 700, 1024)
+TACTIC_MAXIMA = (1, 4, 16, 17, 100, 256, 496, 497, 700, 1024)
 TACTIC_SEQUENCE_CALLS = 24
 # One CUDA graph per largest count, each tactic and both sides of every protocol
 # boundary at every EP size, replayed in a shuffled order.
-TACTIC_GRAPH_MAXIMA = (1, 16, 17, 128, 256, 341, 342, 496, 497, 700, 1024)
+TACTIC_GRAPH_MAXIMA = (1, 16, 17, 128, 256, 496, 497, 700, 1024)
 TACTIC_GRAPH_ROUNDS = 2
 # A fused shared expert across tactics of one region: every larger call routes
 # all of its tokens to rank 0's first experts, which fills that rank's pool past

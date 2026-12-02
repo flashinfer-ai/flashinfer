@@ -105,14 +105,10 @@ class Sm107GenphaseMoeConfig(Sm100GenphaseMoeConfig):
             )
 
 
-# The dispatch rule's bounds on a tactic of C tokens per rank (``dispatch_protocol``),
-# the two Sentinel costs that delay its first FC1 tile as C grows: the top-k id
-# plane its planners poll before the plan exists, ``world_size * C * num_topk``
-# ids, at most four polling passes of 8192 ids (256 threads holding eight 16-byte
-# vectors of four ids); and the rows a rank receives, ``C * num_topk`` routes of
-# ``hidden`` E4M3 bytes and ``hidden / 32`` UE8M0 scales, which land and are
-# verified before their expert's FC1 opens.
-SENTINEL_MAX_PLANE_IDS = 4 * 8192
+# The dispatch rule's bound on a tactic of C tokens per rank (``dispatch_protocol``):
+# the rows a rank receives, ``C * num_topk`` routes of ``hidden`` E4M3 bytes and
+# ``hidden / 32`` UE8M0 scales, which land and are verified before their expert's
+# FC1 opens, the Sentinel cost that delays its first FC1 tile as C grows.
 SENTINEL_MAX_ROUTED_BYTES = 12 * 1024 * 1024
 # The synchronization protocols a layer can run (``nvlink_one_sided_tiling``'s
 # ``sync_protocol``) and the dispatch each one selects: "sentinel" the Sentinel
@@ -224,61 +220,46 @@ def shared_head_token_tiles(
     return min(token_tiles, max(1, int(tiles) // blocks))
 
 
-def dispatch_protocol(
-    max_tokens_per_rank: int, world_size: int, num_topk: int, hidden: int
-) -> str:
+def dispatch_protocol(max_tokens_per_rank: int, num_topk: int, hidden: int) -> str:
     """Dispatch protocol the rule picks for a capacity: ``sentinel`` or ``pull``; the combine follows it.
 
     The rule of ``sync_protocol="auto"`` (``nvlink_one_sided_tiling``): the
-    Sentinel dispatch while the tactic's top-k id plane, ``world_size *
-    max_tokens_per_rank * num_topk`` ids, is at most ``SENTINEL_MAX_PLANE_IDS``
-    and the rows a rank receives, ``max_tokens_per_rank * num_topk`` routes of
-    ``hidden`` E4M3 bytes and ``hidden / 32`` scales, take at most
-    ``SENTINEL_MAX_ROUTED_BYTES``; the pull dispatch above either. The Sentinel
+    Sentinel dispatch while the rows a rank receives, ``max_tokens_per_rank *
+    num_topk`` routes of ``hidden`` E4M3 bytes and ``hidden / 32`` scales, take
+    at most ``SENTINEL_MAX_ROUTED_BYTES``; the pull dispatch above. The Sentinel
     dispatch runs under the Sentinel combine and the pull dispatch under the
     counter (Fence) combine (``nvlink_one_sided_tiling``).
 
     The two dispatches differ in when the first FC1 tile can start. The pull
     dispatch's plan needs only each source's count rows, and its walk fetches
     in processing order and releases FC1 as the rows land, so its first FC1
-    tile starts at about the same time at any capacity. The Sentinel dispatch pushes the payload at
-    kernel entry, but an expert's FC1 opens only once the plan exists and every
-    row of the expert has landed and been verified byte by byte. Two of its
-    costs grow with the capacity and delay that start:
-
-    - the plan: every planner polls all ``world_size`` id planes of the
-      tactic's capacity, in passes of 8192 ids, before the plan's sizes exist;
-    - the rows: a rank's routed rows land and are verified before their
-      expert's FC1, while the pull overlaps its fetches with the GEMMs.
+    tile starts at about the same time at any capacity. The Sentinel dispatch
+    pushes the payload at kernel entry, but an expert's FC1 opens only once
+    every row of the expert has landed and been verified byte by byte, so its
+    first FC1 tile starts later as a rank's routed rows grow with the capacity.
+    Its plan does not bound it: the planners poll the sources' count rows and
+    their own source's id plane, so the plan's cost does not follow the EP size
+    times the capacity, and the rule does not depend on the EP size.
 
     In exchange the Sentinel dispatch saves the pull's all-rank tail barrier,
     its walking CTAs' SMs and its fetch of a token once per local route rather
     than once per target rank. It stays ahead while its first FC1 tile starts
-    no more than that saving after the pull's, which the two bounds mark: four
-    polling passes, the bound a wide EP group with many routes per token
-    reaches first; and the routed bytes, which wide rows reach first.
+    no more than that saving after the pull's, which the routed-bytes bound
+    marks.
     """
     row_bytes = hidden + hidden // 32
-    if (
-        world_size * max_tokens_per_rank * num_topk <= SENTINEL_MAX_PLANE_IDS
-        and max_tokens_per_rank * num_topk * row_bytes <= SENTINEL_MAX_ROUTED_BYTES
-    ):
+    if max_tokens_per_rank * num_topk * row_bytes <= SENTINEL_MAX_ROUTED_BYTES:
         return "sentinel"
     return "pull"
 
 
-def sentinel_max_tokens(world_size: int, num_topk: int, hidden: int) -> int:
+def sentinel_max_tokens(num_topk: int, hidden: int) -> int:
     """The largest tokens per rank at which ``dispatch_protocol`` picks the Sentinel dispatch (0: none)."""
-    row_bytes = hidden + hidden // 32
-    return min(
-        SENTINEL_MAX_PLANE_IDS // (world_size * num_topk),
-        SENTINEL_MAX_ROUTED_BYTES // (num_topk * row_bytes),
-    )
+    return SENTINEL_MAX_ROUTED_BYTES // (num_topk * (hidden + hidden // 32))
 
 
 def tactic_capacities(
     max_tokens_per_rank: int,
-    world_size: int,
     num_topk: int,
     hidden: int,
     sync_protocol: str = "auto",
@@ -306,7 +287,7 @@ def tactic_capacities(
     while capacity < max_tokens_per_rank:
         capacities.add(capacity)
         capacity *= 2
-    bound = sentinel_max_tokens(world_size, num_topk, hidden)
+    bound = sentinel_max_tokens(num_topk, hidden)
     if sync_protocol == "auto" and bound >= 1:
         capacities.add(min(bound, max_tokens_per_rank))
     return tuple(sorted(capacities))
@@ -373,7 +354,7 @@ def nvlink_one_sided_tiling(
     expected_load = max_tokens_per_rank * world_size * num_topk / num_experts
     tile_n = token_tile_n(expected_load)
     dispatch = SYNC_PROTOCOL_DISPATCH.get(sync_protocol) or dispatch_protocol(
-        max_tokens_per_rank, world_size, num_topk, hidden
+        max_tokens_per_rank, num_topk, hidden
     )
     single_group = max_tokens_per_rank <= SINGLE_GROUP_MAX_TOKENS
     return dict(

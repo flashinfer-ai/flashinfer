@@ -254,9 +254,9 @@ def test_engine_config_validation():
 @pytest.mark.parametrize(
     "tokens, world, experts, topk, hidden, dispatch",
     [
-        # Top-6 of 384 experts at hidden 5120: the routed rows bind first, at 397
-        # tokens per rank (12 MiB of 2382 rows of 5280 bytes) at every EP size up
-        # to eight.
+        # Top-6 of 384 experts at hidden 5120: the routed rows bound the Sentinel
+        # dispatch at 397 tokens per rank (12 MiB of 2382 rows of 5280 bytes) at
+        # every EP size.
         (397, 8, 384, 6, 5120, "sentinel"),
         (398, 8, 384, 6, 5120, "pull"),
         (4096, 8, 384, 6, 5120, "pull"),
@@ -264,17 +264,16 @@ def test_engine_config_validation():
         (398, 4, 384, 6, 5120, "pull"),
         (397, 1, 48, 6, 5120, "sentinel"),
         (398, 1, 48, 6, 5120, "pull"),
-        # Top-16 of 896 experts at hidden 3584: at EP16 the id plane binds first,
-        # at four polling passes (16 x 128 x 16 = 32768 ids); at EP8 the routed
-        # rows, at 212 tokens per rank.
-        (128, 16, 896, 16, 3584, "sentinel"),
-        (129, 16, 896, 16, 3584, "pull"),
+        # Top-16 of 896 experts at hidden 3584: at 212 tokens per rank, at EP8 and
+        # EP16 alike.
+        (212, 16, 896, 16, 3584, "sentinel"),
+        (213, 16, 896, 16, 3584, "pull"),
         (212, 8, 896, 16, 3584, "sentinel"),
         (213, 8, 896, 16, 3584, "pull"),
     ],
 )
 def test_dispatch_rule(tokens, world, experts, topk, hidden, dispatch):
-    """The Sentinel dispatch while the id plane takes at most four polling passes and the routed rows 12 MiB.
+    """The Sentinel dispatch while a rank's routed rows take at most 12 MiB, at any EP size.
 
     The combine follows the dispatch.
     """
@@ -284,10 +283,8 @@ def test_dispatch_rule(tokens, world, experts, topk, hidden, dispatch):
         sentinel_max_tokens,
     )
 
-    assert dispatch_protocol(tokens, world, topk, hidden) == dispatch
-    assert (tokens <= sentinel_max_tokens(world, topk, hidden)) == (
-        dispatch == "sentinel"
-    )
+    assert dispatch_protocol(tokens, topk, hidden) == dispatch
+    assert (tokens <= sentinel_max_tokens(topk, hidden)) == (dispatch == "sentinel")
     tiling = nvlink_one_sided_tiling(tokens, world, experts, topk, hidden)
     assert tiling["dispatch_protocol"] == dispatch
     combine = "sentinel" if dispatch == "sentinel" else "counter"
@@ -301,8 +298,7 @@ def test_dispatch_rule(tokens, world, experts, topk, hidden, dispatch):
 
 
 @pytest.mark.parametrize("topk", [1, 6, 8, 16, 32])
-@pytest.mark.parametrize("world", [1, 2, 8, 16])
-def test_dispatch_rule_stays_within_the_sentinel_plane(topk, world):
+def test_dispatch_rule_stays_within_the_sentinel_plane(topk):
     """The rule's Sentinel bound stays within what one CTA stages of a rank's top-k plane.
 
     The Sentinel exchange stages a rank's ids and scores, 8 bytes per route, in
@@ -314,7 +310,7 @@ def test_dispatch_rule_stays_within_the_sentinel_plane(topk, world):
     )
 
     for hidden in (512, 1024, 3584, 7168):
-        assert sentinel_max_tokens(world, topk, hidden) * topk <= 29_000
+        assert sentinel_max_tokens(topk, hidden) * topk <= 29_000
 
 
 @pytest.mark.parametrize("capacity", [1, 16, 128, 256, 288, 512, 1024, 2048, 4096])
@@ -350,7 +346,7 @@ def test_sync_protocol(dist_not_initialized, capacity, world):
         "sentinel",
     )
     assert (fence.dispatch_protocol, fence.combine_protocol) == ("pull", "counter")
-    rule = dispatch_protocol(capacity, world, TOPK, HIDDEN)
+    rule = dispatch_protocol(capacity, TOPK, HIDDEN)
     assert configs["auto"] == (sentinel if rule == "sentinel" else fence)
     # The token tile and cluster follow the load alone.
     for name in ("mma_tiler_mnk", "cluster_shape_mn", "fc2_tma_stages"):
@@ -596,12 +592,11 @@ def test_capture_requires_compiled_workspace():
 
 
 @pytest.mark.parametrize(
-    "capacity, world, topk, hidden, protocol, capacities",
+    "capacity, topk, hidden, protocol, capacities",
     [
-        # Top-6 at hidden 5120, EP8: the Sentinel bound at 397, between powers of two.
+        # Top-6 at hidden 5120: the Sentinel bound at 397, between powers of two.
         (
             8192,
-            8,
             6,
             5120,
             "auto",
@@ -609,24 +604,29 @@ def test_capture_requires_compiled_workspace():
         ),
         (
             2048,
-            8,
             6,
             5120,
             "auto",
             (1, 2, 4, 8, 16, 32, 64, 128, 256, 397, 512, 1024, 2048),
         ),
-        # Top-16 at hidden 3584: at EP16 the bound is 128, a power of two; at EP8 212.
-        (2048, 16, 16, 3584, "auto", tuple(1 << n for n in range(12))),
-        (300, 8, 16, 3584, "auto", (1, 2, 4, 8, 16, 32, 64, 128, 212, 256, 300)),
+        # Top-16 at hidden 3584: the bound at 212.
+        (
+            2048,
+            16,
+            3584,
+            "auto",
+            (1, 2, 4, 8, 16, 32, 64, 128, 212, 256, 512, 1024, 2048),
+        ),
+        (300, 16, 3584, "auto", (1, 2, 4, 8, 16, 32, 64, 128, 212, 256, 300)),
         # Below the Sentinel bound the capacity is the last tactic.
-        (100, 8, 16, 3584, "auto", (1, 2, 4, 8, 16, 32, 64, 100)),
-        (1, 8, 6, 5120, "auto", (1,)),
+        (100, 16, 3584, "auto", (1, 2, 4, 8, 16, 32, 64, 100)),
+        (1, 6, 5120, "auto", (1,)),
         # A forced protocol has no protocol boundary.
-        (2048, 16, 16, 3584, "fence", tuple(1 << n for n in range(12))),
-        (300, 8, 16, 3584, "sentinel", (1, 2, 4, 8, 16, 32, 64, 128, 256, 300)),
+        (2048, 16, 3584, "fence", tuple(1 << n for n in range(12))),
+        (300, 16, 3584, "sentinel", (1, 2, 4, 8, 16, 32, 64, 128, 256, 300)),
     ],
 )
-def test_tactic_capacities(capacity, world, topk, hidden, protocol, capacities):
+def test_tactic_capacities(capacity, topk, hidden, protocol, capacities):
     """A tactic per power of two below the capacity, at the capacity, and under "auto" at the Sentinel bound."""
     from flashinfer.moe_ep.kernels.flashinfer.mxfp8_mxfp4_nvlink_one_sided.frontend import (
         dispatch_protocol,
@@ -634,18 +634,18 @@ def test_tactic_capacities(capacity, world, topk, hidden, protocol, capacities):
         tactic_capacities,
     )
 
-    tactics = tactic_capacities(capacity, world, topk, hidden, sync_protocol=protocol)
+    tactics = tactic_capacities(capacity, topk, hidden, sync_protocol=protocol)
     assert tactics == capacities
     # Every count runs the first tactic that reaches it, whose protocol is the
     # one the rule picks for the count itself.
-    bound = sentinel_max_tokens(world, topk, hidden)
-    assert dispatch_protocol(bound, world, topk, hidden) == "sentinel"
-    assert dispatch_protocol(bound + 1, world, topk, hidden) == "pull"
+    bound = sentinel_max_tokens(topk, hidden)
+    assert dispatch_protocol(bound, topk, hidden) == "sentinel"
+    assert dispatch_protocol(bound + 1, topk, hidden) == "pull"
     if protocol == "auto":
         for count in range(1, capacity + 1):
             tactic = next(t for t in tactics if count <= t)
-            assert dispatch_protocol(tactic, world, topk, hidden) == dispatch_protocol(
-                count, world, topk, hidden
+            assert dispatch_protocol(tactic, topk, hidden) == dispatch_protocol(
+                count, topk, hidden
             )
 
 
