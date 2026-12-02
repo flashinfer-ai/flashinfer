@@ -274,12 +274,21 @@ allowed files up to 300 MiB. Projects that have not been granted an increase,
 including forks published under another name, keep the 100 MiB default.
 
 A release that crosses the limit fails only at the `twine upload` step of
-`release.yml`. `.github/workflows/pypi-package-size.yml` builds the sdist and
-wheel that `release.yml` uploads from `main` every night, and
-`scripts/infra/check_pypi_package_size.py` posts to #swdl-flashinfer-ci each
-night the largest file is 250 MiB or more, leaving room to shrink the package
-before the limit is reached. Excluding experimental sources and slimming
-vendored trees (above) are the existing size reductions.
+`release.yml`. `.github/workflows/pypi-package-size.yml` runs after each Nightly
+Release run on `main` and measures that run's `flashinfer-python` sdist and
+wheel with `scripts/infra/check_pypi_package_size.py`, without a build of its
+own. The nightly is a conservative stand-in: its sdist matches the release
+sdist, and its wheel is larger because only release builds set
+`FLASHINFER_WHEEL_EXCLUDE_EXPERIMENTAL_SOURCES=1` (about 20 MiB in late 2026).
+
+| Largest nightly file | Action |
+|---|---|
+| below 250 MiB | Sizes in the job summary only |
+| 250 MiB or more | Warning in #swdl-flashinfer-ci, noting the release wheel is somewhat smaller |
+| 275 MiB or more | Also builds the sdist and wheel exactly as `release.yml` does, from the nightly's commit, and adds that measurement to the warning |
+
+Excluding experimental sources and slimming vendored trees (above) are the
+existing size reductions.
 
 ## Bindings and dependencies
 
