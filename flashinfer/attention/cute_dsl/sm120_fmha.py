@@ -383,7 +383,9 @@ def sm120_fmha_fp8_ragged_prefill(
         balanced_scheduler=_use_balanced_scheduler(is_causal),
         enable_skip_softmax=threshold is not None,
         **(
-            {"per_head_v_scale": True} if isinstance(output_scale, torch.Tensor) else {}
+            {"with_per_head_v_scale": True}
+            if isinstance(output_scale, torch.Tensor)
+            else {}
         ),
     )
 
@@ -607,7 +609,9 @@ def sm120_fmha_fp8_paged_prefill(
         **({"with_kv_tile_ranges": True} if kv_tile_ranges is not None else {}),
         **({"gqa_pack_size": gqa_pack_size} if gqa_pack_size > 1 else {}),
         **(
-            {"per_head_v_scale": True} if isinstance(output_scale, torch.Tensor) else {}
+            {"with_per_head_v_scale": True}
+            if isinstance(output_scale, torch.Tensor)
+            else {}
         ),
     )
 

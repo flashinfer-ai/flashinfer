@@ -159,6 +159,38 @@ def test_per_head_v_scale(layout):
     torch.testing.assert_close(lse, base_lse, atol=0, rtol=0)
 
 
+def test_per_head_v_scale_capture_requires_warmup():
+    from flashinfer.cute_dsl.attention.fmha.sm120 import (
+        compile_sm120_fmha_fp8_ragged_kernel,
+    )
+
+    compile_sm120_fmha_fp8_ragged_kernel.cache_clear()
+    hq, hkv, d = 4, 2, 32
+    q, k, v = _fp8((1, hq, d)), _fp8((1, hkv, d)), _fp8((1, hkv, d))
+    indptr = torch.tensor([0, 1], dtype=torch.int32, device=q.device)
+    workspace = torch.empty(16 << 20, dtype=torch.uint8, device=q.device)
+    wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+        workspace, "NHD", backend="cute-dsl-prims"
+    )
+    wrapper.plan(
+        indptr, indptr, hq, hkv, d, q_data_type=q.dtype, o_data_type=torch.bfloat16
+    )
+    out, lse = wrapper.run_return_lse(q, k, v, v_scale=1.0, enable_pdl=False)
+    scales = torch.ones(hkv, dtype=torch.float32, device=q.device)
+    graph = torch.cuda.CUDAGraph()
+    with (
+        pytest.raises(
+            RuntimeError,
+            match="per-head v_scale specialization was not compiled before CUDA Graph capture",
+        ),
+        torch.cuda.graph(graph),
+    ):
+        out.zero_()
+        wrapper.run_return_lse(
+            q, k, v, v_scale=scales, out=out, lse=lse, enable_pdl=False
+        )
+
+
 @pytest.mark.parametrize("page_size", [16, 32, 64, 128])
 def test_paged_public_wrapper(page_size):
     hq, hkv, d = 4, 2, 32
