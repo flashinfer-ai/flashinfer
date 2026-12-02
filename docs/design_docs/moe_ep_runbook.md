@@ -60,21 +60,17 @@ pip install -U "nvidia-cutlass-dsl[cu13]"   # or pin, e.g. ==4.6.1
 ```
 
 The pt2605 container ships nvidia-cutlass-dsl **4.5.0**; the cutedsl mega
-kernels need ≥ 4.6.x. **4.6.1** is the perf-validated reference (the TUNING.md
-and benchmark tables were measured on it); **4.7.0** is correctness-validated
-(2026-08-10, jobs 2384640/2384641/2384650: drop harness, fused-quant unit
-tests, and the full deep_gemm/nvfp4/mxfp8 mega multirank + oracle suites all
-green) but its perf has not been measured — pin 4.6.1 when producing numbers
-meant to compare against the reference tables.
+kernels need ≥ 4.6.x. **4.6.1** is the performance reference. The July 22
+microbenchmarks used **4.5.2** with the mainloop workaround.
+**4.7.0** passed the drop harness, fused-quant unit tests, and the DeepGEMM,
+NVFP4 and MXFP8 MegaMoE multi-rank and oracle suites on 2026-08-10.
 
-History: this section used to be a hard `==4.6.1` pin because 4.7.0 crashed
-every 4-rank `deep_gemm.fp8_fp4_mega_moe` launch with
-`CUDA_ERROR_MISALIGNED_ADDRESS` (bisected 2026-08-05 on B200). The
-root cause was not deep_gemm or the dsl's bundled CUDA libs but the fused
-activation-quant staging (`DataPreprocess` in
-`kernels/cutedsl_megamoe/pre_unification/src/inputs_process.py`), shared by every mega
-staging path — fixed by the upstream `50117315d` sync recorded in that drop's
-VENDOR.md, after which the pin was lifted. The vLLM e2e sections below keep
+History: 4.7.0 used to crash every four-rank
+`deep_gemm.fp8_fp4_mega_moe` launch with `CUDA_ERROR_MISALIGNED_ADDRESS`
+(bisected on B200 on 2026-08-05). The problem was in `DataPreprocess` in
+[`inputs_process.py`](../../flashinfer/moe_ep/kernels/cutedsl_megamoe/pre_unification/comm/inputs_process.py),
+which handles fused activation-quant staging. The `50117315d` source drop
+fixed it, so the 4.6.1 pin was lifted. The vLLM e2e sections below keep
 their own separate **4.5.2** pin (vLLM 0.25.1's requirement) — that pin is for
 the vLLM engine env, not for running the moe_ep test suite.
 
@@ -109,7 +105,7 @@ band, that is a real signal, not marginality.
   `test_workspace_pool.py::test_two_nvfp4_layers_share_one_symm_buffer`
   (`Fatal Python error: Aborted` in the nvfp4 warmup's module imports) — or
   (b) in CPython teardown after the pytest summary
-  (`malloc(): unaligned tcache chunk detected`, job 2388315). Not a kernel
+  (`malloc(): unaligned tcache chunk detected`). Not a kernel
   or test bug: everything passes standalone, per-file, and in every subset
   tried (observed since 2026-07-22; B200, dsl 4.6.1). `run_tests.sh unit`
   therefore (1) runs that test in its own pytest process and (2) exits both
@@ -245,6 +241,12 @@ twin (`sm90_bf16_bf16_bf16_pull_cutedsl`) shares both targets, and its token
 sweep has its own bench script,
 `benchmarks/moe_ep/backends/mega/kernel/sm90/bench_moe_ep_sm90_bf16_pull_mega.py`
 (same CLI minus the FP8-only axes; see that tree's `TUNING.md`).
+
+The [SM90 WINT4 x AFP8 backend](../../flashinfer/moe_ep/shims/sm90/cutedsl_megamoe/INT4.md)
+uses `bash tests/moe_ep/run_tests.sh oracle_sm90_int4` for single-GPU conversion
+and correctness, and `bash tests/moe_ep/run_tests.sh mega_sm90_int4` for public
+API multi-rank correctness and Graph replay. The latter defaults to 4 Hopper
+GPUs; set `NPROC_MULTIRANK=2` or `8` for the other supported EP sizes.
 
 The SM120 MXFP4 x MXFP8 MegaMoE backend (`sm120_mxfp4_mxfp8_bf16_cake`: one
 Cake-generated parametric persistent kernel per deployment, JIT-compiled from
@@ -413,65 +415,30 @@ reference first). See the module docstring for the columns.
 
 ## Benchmarking
 
-Two harnesses live in the companion **`moe_ep_benchmark`** repo (kept next to
-the flashinfer checkout — not part of this tree): a single-node
-**microbenchmark** (`fi_mega` / `model_shapes`) and a **vLLM 0.25.1
-end-to-end** suite (`vllm_e2e/`). Clone it beside your flashinfer checkout:
-
-```bash
-export ROOT=/path/to            # parent dir; hold both checkouts here
-cd "$ROOT"
-git clone https://github.com/mhoqueanik/moe_ep_benchmark.git
-# pin the revision the published numbers were run with (vllm-pr branch,
-# "Add 2026-07-22 cutlass-dsl 4.5.2 validation results" — scripts + result CSVs)
-git -C moe_ep_benchmark checkout c8aefda
-# $ROOT now has both flashinfer-2/flashinfer-moe_ep and moe_ep_benchmark/
-```
-
-All numbers below were measured on **4× GB200 (SM100)** at the tip of this
-tree's `4_5_2-perf-fix` flashinfer branch, on **nvidia-cutlass-dsl 4.5.2**
-(vLLM 0.25.1's own pin) — the measured and supported baseline. 4.6.1 appears
-below only as a parity *reference*: the mainloop workaround brings 4.5.2 to
-4.6.1 parity, so 4.5.2 is the runtime floor and versions below it are
-unsupported (4.5.0 fails at `cute.compile`) — see
+The July 22 microbenchmarks used **4× GB200 (SM100)** with the FlashInfer
+mainloop workaround and **nvidia-cutlass-dsl 4.5.2**, the version pinned by
+vLLM 0.25.1. With the workaround, 4.5.2 matches the 4.6.1 reference
+and is the runtime floor for this setup. Version 4.5.0 fails at
+`cute.compile`. See
 [`../../flashinfer/moe_ep/shims/sm100/cutedsl_megamoe/TUNING.md`](../../flashinfer/moe_ep/shims/sm100/cutedsl_megamoe/TUNING.md).
 
 ### 1. Microbenchmark
 
-Every table below comes from one sweep — `model_shapes/run_model_shapes.sh` —
-which runs five variants (the table columns) across the MoE geometries of real
-models (`model_shapes/shapes.tsv`). The `deepseek_v3` geometry
-(7168 / 2048 / 256 / top-8) **is** the default-geometry table.
+The sweep compared five variants across the MoE geometries of real models.
+The default geometry is DeepSeek-V3 (7168 / 2048 / 256 / top-8).
+The July NVFP4 results use the implementation now selected with
+`sm100_nvfp4_nvfp4_bf16_cutedsl_legacy`.
 
-| column          | variant          | backend          | env |
+| column          | variant          | backend          | combine |
 |-----------------|------------------|------------------|-----|
 | `dg`            | `fi_dg`          | `sm100_fp8_fp4_bf16_deepgemm` | — |
-| `nvfp4 bf16`    | `fi_fp4`         | `sm100_nvfp4_nvfp4_bf16_cutedsl`  | — |
-| `+ikr`          | `fi_ikr`         | `sm100_nvfp4_nvfp4_bf16_cutedsl`  | `MEGA_IKR=1` (in-kernel fc2 reduce) |
-| `+combine_nvfp4`| `fi_combine_fp4` | `sm100_nvfp4_nvfp4_bf16_cutedsl`  | `MEGA_COMBINE_DTYPE=nvfp4` (16·e2m1 + bf16/16 wire) |
-| `+combine_mxfp8`| `fi_combine_fp8` | `sm100_nvfp4_nvfp4_bf16_cutedsl`  | `MEGA_COMBINE_DTYPE=mxfp8` (32·e4m3 + e8m0/32 wire) |
+| `nvfp4 bf16`    | `fi_fp4`         | `sm100_nvfp4_nvfp4_bf16_cutedsl_legacy` | — |
+| `+ikr`          | `fi_ikr`         | `sm100_nvfp4_nvfp4_bf16_cutedsl_legacy` | In-kernel FC2 reduction |
+| `+combine_nvfp4`| `fi_combine_fp4` | `sm100_nvfp4_nvfp4_bf16_cutedsl_legacy` | E2M1 with one BF16 scale per 16 values |
+| `+combine_mxfp8`| `fi_combine_fp8` | `sm100_nvfp4_nvfp4_bf16_cutedsl_legacy` | E4M3 with one E8M0 scale per 32 values |
 
-Inside the flashinfer-EP container (editable install per "Build & test
-environment" above), pin the DSL and run the sweep:
-
-```bash
-# pin the DSL the numbers were measured on ($ROOT set at clone time above)
-python -m pip install "nvidia-cutlass-dsl[cu13]==4.5.2"
-python -c "import cutlass; assert cutlass.__version__=='4.5.2', cutlass.__version__"
-
-cd "$ROOT/moe_ep_benchmark"
-# all six shapes × five variants; e2e_pipelined timing is the sweep default
-SEQ_LENS="8 64 512 1024 2048 4096 8192" GPUS=4 \
-  bash model_shapes/run_model_shapes.sh
-# just the default-geometry table:
-SHAPES=deepseek_v3 SEQ_LENS="8 64 512 1024 2048 4096 8192" \
-  bash model_shapes/run_model_shapes.sh
-# render markdown (speedup-vs-dg columns) from the CSV(s):
-python model_shapes/make_tables.py model_shapes/results/model_shapes_*.csv
-```
-
-- `MEGA_TIMING=e2e_pipelined` (steady-state, iters back-to-back enqueued) is the
-  default and the methodology of these tables — don't override it.
+- `e2e_pipelined` measures steady-state forward calls enqueued back to back,
+  with activations prepared before timing.
 - First-time `cute.compile` scales with experts/rank (~12 min per kernel config
   at 64 experts/rank; `qwen3_5_397b` at 128/rank is the worst case). Compiles
   cache under `~/.cache/flashinfer`, so resubmits are cheap.
@@ -565,37 +532,12 @@ the cutedsl %64 relaxation (fp4 variants only):
 
 ### 2. End-to-end vLLM benchmark
 
-The backend integrated into vLLM 0.25.1 (integration lands as a separate PR),
-driven from `vllm_e2e/` — see `vllm_e2e/RUNBOOK.md` for the full recipe and
-`vllm_e2e/FINDINGS.md` for the measured numbers. Backend is selected per-run by
-env (all runs pass `--moe-backend deep_gemm_mega_moe`; the fi path is env-gated):
+The vLLM 0.25.1 comparison measures native DeepGEMM, DeepGEMM through
+FlashInfer (`fi_dg`), and NVFP4 through FlashInfer (`fi_nvfp4`).
 
-| config   | env |
-|----------|-----|
-| native   | `FI_MOE_EP=0` |
-| fi_dg    | `FI_MOE_EP=1 FI_MOE_EP_MEGAKERNEL=sm100_fp8_fp4_bf16_deepgemm` |
-| fi_nvfp4 | `FI_MOE_EP=1 FI_MOE_EP_MEGAKERNEL=sm100_nvfp4_nvfp4_bf16_cutedsl` |
-
-```bash
-W=$ROOT/moe_ep_benchmark/vllm_e2e
-# 1) hold a 4-GPU node; run every command through the container helper:
-JOBID=$(sbatch --parsable -A "$SLURM_ACCOUNT" -p batch -N1 \
-    --ntasks-per-node=1 --time=04:00:00 -J fi.vllm_e2e.hold \
-    --output=$W/logs/hold_%j.log --wrap "sleep 14400")
-# 2) one-time venv: vllm==0.25.1 + editable fi branch + patch_0251 (keeps
-#    vllm's own cutlass-dsl 4.5.2 pin):
-JOBID=$JOBID bash $W/in_container.sh 'bash setup_container.sh'
-# 3) throughput A/B (backend env-only):
-JOBID=$JOBID bash $W/in_container.sh 'bash bench_throughput.sh'
-# 4) GSM8K fairness gate (both checkpoints must land in the same band):
-JOBID=$JOBID bash $W/in_container.sh \
-  'source venv0251/bin/activate && FI_MOE_EP=0 python eval_gsm8k.py --tag native --out results/gsm8k_native.json'
-JOBID=$JOBID bash $W/in_container.sh \
-  'source venv0251/bin/activate && FI_MOE_EP=1 FI_MOE_EP_MEGAKERNEL=sm100_nvfp4_nvfp4_bf16_cutedsl python eval_gsm8k.py --tag fi_nvfp4 --out results/gsm8k_fi_nvfp4.json'
-```
-
-Reproducing the **headline cells** (not `bench_throughput.sh`'s defaults):
-- **Prefill, 8k-token chunks**: `WORKLOADS="prefill:8192:1" MAX_BATCHED_TOKENS=8192 bash bench_throughput.sh`.
+Settings for the **headline cells**:
+- **Prefill, 8k-token chunks**: 8192 input tokens, one output token per request,
+  and an 8192-token batch limit.
 - **Decode @ 1024-seq concurrency**: run the decode workload with CUDA-graph
   capture covering the prefill chunk shapes (vLLM
   `max_cudagraph_capture_size` >= the chunk size). With the default small
@@ -655,7 +597,7 @@ route-staging kernel to convert IDs and scores and zero masked scores.
 Unsupported layouts or `FLASHINFER_MEGA_FUSED_STAGE=0` use Torch staging.
 As on the other Blackwell paths, callers supply valid routing values.
 This configuration supports default/fixed knobs and `knobs="auto"` below;
-offline tuning uses `--arch sm100 --implementation next --dtype mxfp4_mxfp8`.
+offline tuning uses `--arch sm100 --dtype mxfp4_mxfp8`.
 For GenPhase, use `Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig`
 with `kind="mxfp4_mxfp8"` and `kernel_variant="genphase"`.
 
@@ -677,11 +619,13 @@ attributes, input scalars and per-token scales retain their configured values.
 The measured boundary is the native collective kernel; a separate terminal
 reducer, staging and weight preparation are outside it.
 
-Select this implementation explicitly in the offline CLI:
+If your offline tuner defaults to the legacy NVFP4 kernel, pass
+`--implementation next` with the following options to select Standard.
+With a tuner that defaults to Standard, run:
 
 ```bash
 torchrun --standalone --nproc_per_node=2 -m flashinfer.moe_ep.tune \
-  --arch sm100 --implementation next --dtype nvfp4 \
+  --arch sm100 --dtype nvfp4 \
   --hidden 4096 --intermediate 1024 --num-experts 256 --topk 8 \
   --max-tokens 128 --live-tokens 65
 ```
@@ -852,6 +796,36 @@ Distributed route changes and graph replay are covered by
 `test_mega_cuda_graph_multirank.py::test_blackwell_genphase_dtype_graph`,
 runnable with `torchrun --nproc_per_node=<2|4> -m pytest`.
 
+## SM120 NVFP4 Split MegaMoE
+
+`Sm120_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig` selects the same-NUMA
+`p2p_direct` SM120/SM121 backend. `intermediate_size` is the post-SwiGLU
+width; the kernel receives twice that width for gate/up. BF16 inputs can be
+quantized during staging, or callers can supply packed E2M1 activations with
+block-16 E4M3 scales.
+
+The default `numerical_contract="owner_bf16"` permits rank-local combine and
+the p2p_split owner combine, which round each owner partial to BF16 before
+final FP32 accumulation (deterministic, not bit-identical to direct top-k
+reduction). Set `numerical_contract="ordinary_topk"` to keep direct top-k
+reduction. An explicit `knobs={"rank_local_combine": True}` requires
+`owner_bf16`.
+The numerical contract is part of the workspace sharing key.
+
+Warm up each compile bucket collectively before outer CUDA Graph capture.
+Layers of matching geometry can share workspace storage and Green Context
+resources while retaining per-layer weight/output graph bindings. Independent
+capacity handles use the public `create_workspace()` API; cold allocation
+must happen outside capture. The finalizer and K3 run on the caller stream
+after the K1/K2 Green Context graph. See the backend's `VENDOR.md` for source
+provenance and lifecycle details.
+
+Host contracts: `tests/moe_ep/test_sm120_nvfp4_cutedsl_host.py`.
+GPU replay, bucket and resource-lifetime tests:
+`tests/moe_ep/test_moe_ep_sm120_nvfp4_cutedsl_mega.py` (run `-m "not gpu_4"`
+on one GPU, and `torchrun --standalone --nproc_per_node=4 -m pytest ... -m gpu_4`
+on four same-NUMA GPUs).
+
 ## Adding a new mega-kernel backend
 
 A mega kernel owns communication and local MoE execution. Add its backend under
@@ -1013,6 +987,23 @@ layer.destroy()
 The raw megakernel config must be wrapped in `MegaConfig` — `MoEEpLayer` routes
 `MegaConfig` → `MoEEpMegaLayer` → `create_mega_kernel(cfg)`, which looks up
 `cfg.kernel_name` in `_MEGA_KERNEL_REGISTRY`.
+
+## Logical routes for block-scaled MegaMoE
+
+On SM100, SM103, and SM107, pass `EplbRouting` as `eplb_routing` to
+`warmup()` and `forward()`. For BF16 inputs, staging maps logical top-k
+IDs during quantization when the fused quantizer is used. For prequantized
+inputs, the route-staging kernel maps the IDs as it writes them.
+
+This is available for native NVFP4, MXFP4 weights with MXFP8 activations,
+and MXFP8 E4M3/E5M2. SM107 also supports MXFP4 activations with MXFP4
+weights. Use fixed knobs with fused staging enabled and batch invariance
+disabled. On SM107, disable route-value checks. Set the recording flag to
+false during warmup to leave expert loads alone.
+
+The caller owns the replica tables and load counters. Keep their allocations
+alive across graph replay. Copy weights into their prepared physical slots
+before publishing updated logical maps on the execution stream.
 
 ## CUDA graphs (split layer)
 

@@ -36,6 +36,9 @@ def fp8_kind_to_cutlass_dtype(kind: str):
     }[kind]
 
 
+_FP8_INPUT_CHUNK_ELEMENTS = 1 << 22
+
+
 def make_fp8_per_tensor_dequant_scale(
     source: Union[torch.Tensor, torch.dtype],
     shape: Optional[Tuple[int, ...]] = None,
@@ -54,11 +57,32 @@ def make_fp8_per_tensor_dequant_scale(
         if tensor.numel() == 0:
             return torch.ones((1,), dtype=torch.float32, device=tensor.device)
 
-        abs_values = tensor.to(torch.float32).abs()
-        if reduce_dims is None:
-            absmax = abs_values.amax().reshape(1)
+        if tensor.numel() > _FP8_INPUT_CHUNK_ELEMENTS and (
+            reduce_dims is None or (tensor.ndim == 4 and reduce_dims == (2, 3))
+        ):
+            # Large stacked expert weights must not create two full FP32
+            # copies just to obtain one scale per expert.
+            def chunk_absmax(value):
+                flat = value.reshape(-1)
+                maximum = torch.zeros((), dtype=torch.float32, device=value.device)
+                for start in range(0, flat.numel(), _FP8_INPUT_CHUNK_ELEMENTS):
+                    part = flat[start:start + _FP8_INPUT_CHUNK_ELEMENTS]
+                    maximum = torch.maximum(maximum, part.float().abs().amax())
+                return maximum
+
+            if reduce_dims is None:
+                absmax = chunk_absmax(tensor).reshape(1)
+            else:
+                absmax = torch.stack([
+                    torch.stack([chunk_absmax(tensor[r, e]) for e in range(tensor.shape[1])])
+                    for r in range(tensor.shape[0])
+                ])
         else:
-            absmax = abs_values.amax(dim=reduce_dims)
+            abs_values = tensor.to(torch.float32).abs()
+            if reduce_dims is None:
+                absmax = abs_values.amax().reshape(1)
+            else:
+                absmax = abs_values.amax(dim=reduce_dims)
 
         scale = float(target_amax) / torch.clamp(
             absmax, min=Fp8PerTensorScaleEpsilon
@@ -145,6 +169,7 @@ def create_fp8_tensor(
     device: Union[str, torch.device] = "cuda",
     generator: Optional[torch.Generator] = None,
     perf_positive_only: bool = False,
+    chunk_elements: Optional[int] = None,
 ) -> torch.Tensor:
     """Create sparse source data and optionally return it as FP8 payload.
 
@@ -169,6 +194,26 @@ def create_fp8_tensor(
             f"positive_prob and negative_prob must be non-negative, got "
             f"{pos_prob} and {neg_prob}."
         )
+    n = 1
+    for extent in shape:
+        n *= extent
+    if chunk_elements is not None and chunk_elements <= 0:
+        raise ValueError("chunk_elements must be positive")
+    if not (perf_run and return_fp8) and chunk_elements is not None and n > chunk_elements:
+        # Input generation is outside the measured kernel interval. Bound
+        # temporary memory while preserving the signed sparse distribution
+        # and deterministic generation shared by every rank and tactic.
+        result = torch.empty(shape, dtype=fp8_dtype if return_fp8 else torch.float32, device=device)
+        flat = result.reshape(-1)
+        for start in range(0, n, chunk_elements):
+            count = min(chunk_elements, n - start)
+            flat[start:start + count].copy_(create_fp8_tensor(
+                (count,), fp8_dtype, perf_run=perf_run, nonzero_prob=nonzero_prob,
+                nonzero_value=nonzero_value, positive_prob=positive_prob,
+                negative_prob=negative_prob, return_fp8=return_fp8, device=device,
+                generator=generator, perf_positive_only=perf_positive_only,
+            ))
+        return result
     if perf_run and return_fp8:
         n = 1
         for s in shape:
