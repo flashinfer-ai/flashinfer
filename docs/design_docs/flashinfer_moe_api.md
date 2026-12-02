@@ -993,7 +993,10 @@ instruction's fold per block (`fma.rn(mul.rn(s_a, s_b), P_kb, acc)` in block ord
 declared sequence and the intermediate's requantization is the `fp8bs.quant` chain (the block amax, `fmax(amax / 448, 1e-12)`,
 one correctly rounded reciprocal, the saturating conversion), so no SFU table enters the bits; the fp8 instruction folds the
 same 32 elements on every part, so these classes have no architecture dimension (`fingerprint("fused_moe_fp8bs", ...)` takes
-none).
+none). The pair's activation scales are the fp32 `[H / block, num_tokens]` tensor `prepare_activations` returns; the backend
+tells that layout from a token-major `[num_tokens, H / block]` tensor by its shape and refuses the latter, so at
+`num_tokens = H / block`, where the two shapes are one, a transposed tensor cannot be detected and is read as the pair's
+layout: pass the scales as `prepare_activations` produced them.
 
 For the explicit SM100/SM103/SM107 low-token `frost_low_latency` backend, see the
 [usage, qualification and extension guide](../frost_low_latency_moe.md).
