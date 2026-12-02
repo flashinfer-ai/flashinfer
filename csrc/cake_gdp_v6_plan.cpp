@@ -41,6 +41,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <queue>
 #include <string>
@@ -3327,10 +3328,24 @@ tvm::ffi::Bytes V6ZxLaunch(tvm::ffi::Bytes offsets, int64_t width, int64_t num_h
   return Words(out);
 }
 
+// The pinned host staging of item table uploads (``V6Upload``): one buffer of the process, grown on
+// demand and kept (never freed at exit), used under its lock by one upload at a time.
+struct UploadStaging {
+  std::mutex mu;
+  void* buf = nullptr;
+  size_t cap = 0;
+};
+
+UploadStaging& Staging() {
+  static UploadStaging* staging = new UploadStaging();
+  return *staging;
+}
+
 // The upload of an item table (``_item_table`` in __init__.py): ``nbytes`` bytes of ``src`` from
 // byte ``offset`` to the device address ``dst`` of device ``device``, on the raw stream ``stream``
 // (the table cache's copy stream), complete when this returns (the stream is synchronized: any
-// stream may read the table). One host call for the copy of pageable memory and its wait.
+// stream may read the table). One host call: the bytes into the pinned staging, its copy, the wait
+// (a copy of the pageable bytes when no staging can be pinned).
 void V6Upload(int64_t dst, tvm::ffi::Bytes src, int64_t offset, int64_t nbytes, int64_t device,
               int64_t stream) {
   TVM_FFI_ICHECK(dst != 0 && offset >= 0 && nbytes >= 0 &&
@@ -3339,8 +3354,28 @@ void V6Upload(int64_t dst, tvm::ffi::Bytes src, int64_t offset, int64_t nbytes, 
       << src.size();
   tvm::ffi::CUDADeviceGuard guard(static_cast<int>(device));
   cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
-  cudaError_t status = cudaMemcpyAsync(reinterpret_cast<void*>(dst), src.data() + offset,
-                                       static_cast<size_t>(nbytes), cudaMemcpyHostToDevice, s);
+  const size_t n = static_cast<size_t>(nbytes);
+  UploadStaging& st = Staging();
+  std::lock_guard<std::mutex> lock(st.mu);
+  if (st.cap < n) {
+    // a larger buffer (the last upload through the old one has completed: each upload waits)
+    const size_t cap = std::max(n, std::max<size_t>(2 * st.cap, size_t{64} << 10));
+    void* buf = nullptr;
+    if (cudaHostAlloc(&buf, cap, cudaHostAllocPortable) == cudaSuccess) {
+      if (st.buf != nullptr) cudaFreeHost(st.buf);
+      st.buf = buf;
+      st.cap = cap;
+    } else {
+      (void)cudaGetLastError();
+    }
+  }
+  const void* from = src.data() + offset;
+  if (st.cap >= n && n > 0) {
+    std::memcpy(st.buf, from, n);
+    from = st.buf;
+  }
+  cudaError_t status =
+      cudaMemcpyAsync(reinterpret_cast<void*>(dst), from, n, cudaMemcpyHostToDevice, s);
   if (status == cudaSuccess) status = cudaStreamSynchronize(s);
   TVM_FFI_ICHECK(status == cudaSuccess)
       << "cake_gdp_v6_plan: item table upload failed: " << cudaGetErrorString(status);
