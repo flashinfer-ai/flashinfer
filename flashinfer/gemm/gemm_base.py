@@ -10039,19 +10039,16 @@ def _is_column_major(t: torch.Tensor) -> bool:
     return (rows <= 1 or t.stride(0) == 1) and (cols <= 1 or t.stride(1) == rows)
 
 
-def _is_dense(t: torch.Tensor) -> bool:
-    """Whether t covers its storage span with no gaps, in any dimension order.
+def _fp4_scales_in_documented_order(
+    a_descale: torch.Tensor, b_descale: torch.Tensor
+) -> bool:
+    """Whether a_descale is contiguous and b_descale is the transpose of a contiguous tensor.
 
-    Transposed or reshaped views of a contiguous tensor are dense; a strided slice is not.
+    This is how mm_fp4 documents the scales. A strided slice, or the same values
+    stored in another dimension order, does not pass.
     """
-    expected = 1
-    for stride, size in sorted(
-        (t.stride(i), t.size(i)) for i in range(t.dim()) if t.size(i) != 1
-    ):
-        if stride != expected:
-            return False
-        expected *= size
-    return True
+    b_t = b_descale.T if b_descale.dim() == 2 else b_descale
+    return a_descale.is_contiguous() and b_t.is_contiguous()
 
 
 @supported_compute_capability([100, 103, 107, 110, 120, 121])
@@ -11555,15 +11552,14 @@ def _heuristic_func_mm_fp4(
     # backends (for example a call _cutlass_gemm_fp4_requirement rejects), auto
     # chooses as it does without the flag. If that leaves a backend to run, it
     # logs once that the flag had no effect. The same holds for scale tensors
-    # that are not dense. The SM12x CUTLASS kernel reads them as packed and
-    # returns wrong values, while cuDNN raises for some of these layouts
-    # (RTX 5090). So the flag must not send them to CUTLASS alone.
+    # not laid out as mm_fp4 documents them. The SM12x CUTLASS kernel reads
+    # their bytes in that order and returns wrong values for a strided slice
+    # or another storage order, while cuDNN raises for these (RTX 5090). So
+    # the flag must not send them to CUTLASS alone.
     flag_without_cutlass = False
     if major == 12 and _fp4_gemm_stream_k_flag_set():
-        if (
-            "cutlass" in suitable_backends
-            and _is_dense(a_descale)
-            and _is_dense(b_descale)
+        if "cutlass" in suitable_backends and _fp4_scales_in_documented_order(
+            a_descale, b_descale
         ):
             return ["cutlass"]
         flag_without_cutlass = True
@@ -11892,7 +11888,8 @@ def mm_fp4(
         ``"cutlass"``, then ``"cudnn"``. With
         ``FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1`` on SM12x (SM120, SM121),
         ``"auto"`` offers only ``"cutlass"`` when CUTLASS can run the call
-        and both scale tensors are dense.
+        and the scales are laid out as documented. That is, ``a_descale`` is
+        contiguous and ``b_descale`` is the transpose of a contiguous tensor.
         Otherwise it chooses as it does without the flag and, when another
         backend can run the call, logs once per process that the flag had
         no effect. With the flag, an ``"auto"``

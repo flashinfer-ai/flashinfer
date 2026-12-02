@@ -85,23 +85,28 @@ def test_flag_set_without_cutlass_keeps_auto_unchanged(monkeypatch, cc):
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("cc", [(12, 0), (12, 1)])
 @pytest.mark.parametrize("which", ["a", "b"])
-@pytest.mark.parametrize("view", ["row slice", "column step 2"])
-def test_flag_set_with_non_dense_scales_keeps_auto_unchanged(
+@pytest.mark.parametrize("view", ["row slice", "column step 2", "column-major copy"])
+def test_flag_set_with_undocumented_scale_layout_keeps_auto_unchanged(
     monkeypatch, cc, which, view
 ):
-    # The SM12x CUTLASS kernel reads the scales as packed, so a non-dense scale
-    # tensor gives wrong values there, while cuDNN raises for some of these
-    # layouts (RTX 5090). With the flag, auto must then keep the candidates it
-    # has without the flag instead of offering CUTLASS alone.
+    # The SM12x CUTLASS kernel reads the scale bytes in the documented order.
+    # A strided slice, or the same values stored column-major, gives wrong
+    # values there, while cuDNN raises for them (RTX 5090). With the flag, auto
+    # must then keep the candidates it has without the flag, not CUTLASS alone.
     wide = torch.empty(256, 16, dtype=torch.uint8)
-    sparse = wide[::2, :8] if view == "row slice" else wide[:128, ::2]
-    scales = (sparse, SCALES[1]) if which == "a" else (SCALES[0], sparse.T)
+    if view == "row slice":
+        scale = wide[::2, :8]
+    elif view == "column step 2":
+        scale = wide[:128, ::2]
+    else:
+        scale = torch.empty(128, 8, dtype=torch.uint8).T.contiguous().T
+    scales = (scale, SCALES[1]) if which == "a" else (SCALES[0], scale.T)
     got = _auto(monkeypatch, cc, flag="1", scales=scales)
     assert got != ["cutlass"]
     assert got == _auto(monkeypatch, cc, flag=None, scales=scales)
-    # Dense views (a transpose, a reshape) keep CUTLASS alone.
-    dense = (SCALES[0].reshape(-1), SCALES[1])
-    assert _auto(monkeypatch, cc, flag="1", scales=dense) == ["cutlass"]
+    # A 1-D view of the documented a_descale keeps CUTLASS alone.
+    flat = (SCALES[0].reshape(-1), SCALES[1])
+    assert _auto(monkeypatch, cc, flag="1", scales=flat) == ["cutlass"]
 
 
 @pytest.mark.cpu_only
