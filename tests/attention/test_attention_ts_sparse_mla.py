@@ -726,6 +726,10 @@ def test_rope_quant_plan_options():
         pytest.param(1, 0, 64, 513, True, False, True, id="multiwave-prefill"),
         pytest.param(0, 4, 128, 2049, True, False, True, id="multiwave-decode"),
         pytest.param(0, 1, 128, 1025, True, False, True, id="two-cta-wave"),
+        # Long decode lists with holes: softmax also reads the offset ring.
+        pytest.param(
+            0, 1, 128, 1025, True, False, False, id="two-cta-wave-holes-decode"
+        ),
         # Mid-grid H64 rows on one padded 2CTA cluster per row.
         pytest.param(32, 1, 64, 513, True, False, True, id="h64-two-cta-mid"),
         pytest.param(16, 4, 64, 1025, True, False, False, id="h64-two-cta-mid-holes"),
