@@ -81,6 +81,54 @@ def test_aot_registers_cutlass_fused_moe_for_supported_targets(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
+    "capabilities",
+    [
+        pytest.param({"sm100": True}, id="sm100"),
+        pytest.param({"sm103": True, "sm103a_exact": True}, id="sm103"),
+    ],
+)
+@pytest.mark.parametrize("add_moe", [False, True])
+def test_aot_registers_the_specialized_moe_kernels(monkeypatch, capabilities, add_moe):
+    """The specialized MoE backend's kernels add their own specs, built for the
+    requested capabilities, exactly when MoE modules are requested."""
+    from flashinfer import aot
+
+    for name in dir(aot):
+        if name.startswith("gen_") and name != "gen_all_modules":
+            spec = SimpleNamespace(name=name)
+            result = [spec] if name.endswith("_modules") else spec
+            monkeypatch.setattr(aot, name, Mock(return_value=result))
+    monkeypatch.setattr(aot, "gen_attention", lambda *args: ())
+    specialized = aot.gen_specialized_moe_aot_modules
+    specialized.return_value = [SimpleNamespace(name="specialized_moe_kernel")]
+
+    specs = aot.gen_all_modules(
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        capabilities,
+        add_comm=False,
+        add_gemma=False,
+        add_oai_oss=False,
+        add_moe=add_moe,
+        add_act=False,
+        add_misc=False,
+        add_xqa=False,
+    )
+
+    if add_moe:
+        specialized.assert_called_once_with(capabilities)
+    else:
+        specialized.assert_not_called()
+    names = [spec.name for spec in specs]
+    assert names.count("specialized_moe_kernel") == int(add_moe)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
     ("generator", "module_name", "option"),
     [
         ("gen_gemm_sm100_module_cutlass_fp8", "fp8_gemm_cutlass", "add_moe"),
