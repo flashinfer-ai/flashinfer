@@ -2025,6 +2025,13 @@ __global__ void __launch_bounds__(kBlockScoresKernelBlockDim)
       }
     }
 
+    // Rows at or beyond the device token count hold no token: this block has nothing to route.
+    // Block 0's reset of the expert counts above does not depend on its token, and the exit
+    // counts as this block's trigger for the dependent kernels.
+    if (tokenIdx >= routingActiveTokenCount(params)) {
+      return;
+    }
+
     // Phase 1: block-parallel preprocess.  Dispatches on PreProc so the kernel
     // works for all registered preprocess policies (single-pass NoOp / Sigmoid /
     // SigmoidBias, two-pass Softmax).

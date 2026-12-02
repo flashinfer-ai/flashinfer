@@ -1869,21 +1869,20 @@ __global__ void finalizeDeepSeekKernel(KernelParams params) {
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-// SM count of the current device, for the persistent grids used with a device token count.
+// SM count of the current device, for the persistent grids used with a device token count. Cached
+// per host thread for its last device, so concurrent callers share no state.
 int finalizeNumSms() {
-  static int cache[64] = {};
+  static thread_local int cachedDevice = -1;
+  static thread_local int cachedNumSms = 0;
   int device = 0;
   CHECK_CUDA_ERROR(cudaGetDevice(&device));
-  if (device < 0 || device >= 64) {
-    int sms = 0;
-    CHECK_CUDA_ERROR(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
-    return sms;
+  if (device != cachedDevice) {
+    int numSms = 0;
+    CHECK_CUDA_ERROR(cudaDeviceGetAttribute(&numSms, cudaDevAttrMultiProcessorCount, device));
+    cachedNumSms = numSms;
+    cachedDevice = device;
   }
-  if (cache[device] == 0) {
-    CHECK_CUDA_ERROR(
-        cudaDeviceGetAttribute(&cache[device], cudaDevAttrMultiProcessorCount, device));
-  }
-  return cache[device];
+  return cachedNumSms;
 }
 
 // Grid of the warp-per-token kernels: one warp per token, and row slices over blockIdx.y. Each row
