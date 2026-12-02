@@ -605,7 +605,7 @@ def grouped_gemm_fp8bs(
     interleaved: Optional[bool] = None,
     src: Optional[torch.Tensor] = None,
     k_div: int = 1,
-    rows_out: Optional[int] = None,
+    n_live: Optional[int] = None,
 ):
     """``out[p] = chain( fold_kb fma(mul(sfa[p, kb], w_sf[e(p), blk(n), kb]), P_kb, acc) )`` on the dense expert segments
     ``counts``: ``a [Tk, K]`` e4m3, ``sfa [K / block, Tk]`` fp32 (the DeepSeek layout, as given), ``w [E, N, K]`` e4m3, ``w_sf
@@ -614,8 +614,9 @@ def grouped_gemm_fp8bs(
     float8_e4m3fn, scales [Nout / 128, Tk] fp32)``). ``interleaved``: the weight's rows are gate / up interleaved (default: the
     chain's pairing; the f32 oracle output of GEMM1 reads the interleaved weight with the plain chain). ``src``: the gather form
     of a swapped record (the bf16 / f32 chains): ``a [T, K]`` and ``sfa`` are then the unpermuted token rows and their scales, dense
-    row ``p`` reads token ``src[p] // k_div`` (the plan's slot map, ``k_div`` the slots per token), ``rows_out`` the dense rows of
-    ``out`` (``Tk`` plus the tail). The persistent grid is a launch argument, the device's capacity clipped to the launch's tile
+    row ``p`` reads token ``src[p] // k_div`` (the plan's slot map, ``k_div`` the slots per token), ``n_live`` the live rows at
+    most (the routing's slots): ``src`` names at least that many rows, since the gather reads it up to the last live row, and
+    ``out`` carries ``n_live + TAIL_ROWS`` rows (the tail the token boxes span). The persistent grid is a launch argument, the device's capacity clipped to the launch's tile
     bound (`schedule.launch_tile_bound`: which CTA computes a tile, never the bits)."""
     from .blocks.compile import get_compiled_grouped, get_compiled_swapped
     from .schedule_fp8bs import (
@@ -627,14 +628,14 @@ def grouped_gemm_fp8bs(
     if gather and (
         not config.swap_ab
         or chain.out_fmt == OUT_FMT_QUANT
-        or rows_out is None
+        or n_live is None
         or src.dtype != torch.int32
         or not src.is_contiguous()
         or k_div < 1
     ):
         raise ValueError(
             "grouped_gemm_fp8bs: the gather form takes a swapped record, a bf16 / f32 chain, an int32 contiguous src, "
-            "k_div >= 1 and rows_out"
+            "k_div >= 1 and n_live"
         )
     # the shared operand rules at the class's alignment: K in whole smem stages of scale blocks, every row 16 bytes
     _, K, E, N, Tk = _check_grouped_operands(
@@ -651,10 +652,14 @@ def grouped_gemm_fp8bs(
         n_align=ALIGN_E4M3,
     )
     if gather:
-        # the gather form's dense rows are the output's (``a`` holds the tokens, fewer than the expanded rows)
-        if rows_out < 0 or src.shape[0] < rows_out - TAIL_ROWS:
-            raise ValueError("grouped_gemm_fp8bs: rows_out and src disagree")
-        Tk = int(rows_out)
+        # the gather form's dense rows are the output's (``a`` holds the tokens, fewer than the expanded rows): the live
+        # rows, each named by ``src``, and the tail
+        if n_live < 0 or src.shape[0] < n_live:
+            raise ValueError(
+                f"grouped_gemm_fp8bs: src names {src.shape[0]} rows for n_live = {n_live} (the gather reads src up to "
+                "the last live row)"
+            )
+        Tk = int(n_live) + TAIL_ROWS
     block = MoEWeightsE4M3BS.block_of(w, w_sf)
     KB, NB = K // block, N // block
     if (
@@ -930,7 +935,7 @@ def fused_moe_fp8bs(
                     out=a,
                     src=src.reshape(-1),
                     k_div=k,
-                    rows_out=Tk_a,
+                    n_live=Tk,
                 )  # [Tk_a, I] bf16: the unpermuted rows through the plan's map
         else:
             a = grouped_gemm_fp8bs(

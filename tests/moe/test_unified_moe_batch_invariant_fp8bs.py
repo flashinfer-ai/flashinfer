@@ -3355,15 +3355,24 @@ def test_grouped_gemm_capacity_checks_are_host_errors():
     out1 = torch.empty(rows, N // 2, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="src"):
         grouped_gemm_fp8bs(
-            x, sx, w, w_sf, cnt, box, g1, out=out1, src=src[:-1], k_div=4, rows_out=rows
+            x, sx, w, w_sf, cnt, box, g1, out=out1, src=src[:-1], k_div=4, n_live=Tk
+        )
+    # the output carries the tail past the live rows: an output of the live rows alone is refused
+    with pytest.raises(ValueError, match="out must be"):
+        grouped_gemm_fp8bs(
+            x, sx, w, w_sf, cnt, box, g1,
+            out=torch.empty(Tk, N // 2, dtype=torch.bfloat16),
+            src=src, k_div=4, n_live=Tk,
+        )  # fmt: skip
+    with pytest.raises(ValueError, match="n_live"):
+        grouped_gemm_fp8bs(x, sx, w, w_sf, cnt, box, g1, out=out1, src=src, k_div=4)
+    with pytest.raises(ValueError, match="gather form"):
+        grouped_gemm_fp8bs(
+            x, sx, w, w_sf, cnt, cfg, g1, out=out1, src=src, k_div=4, n_live=Tk
         )
     with pytest.raises(ValueError, match="gather form"):
         grouped_gemm_fp8bs(
-            x, sx, w, w_sf, cnt, cfg, g1, out=out1, src=src, k_div=4, rows_out=rows
-        )
-    with pytest.raises(ValueError, match="gather form"):
-        grouped_gemm_fp8bs(
-            x, sx, w, w_sf, cnt, box, gq, out=out1, src=src, k_div=4, rows_out=rows
+            x, sx, w, w_sf, cnt, box, gq, out=out1, src=src, k_div=4, n_live=Tk
         )
     W = MoEWeightsE4M3BS(
         w, w_sf,
