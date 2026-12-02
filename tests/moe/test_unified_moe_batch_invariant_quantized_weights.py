@@ -651,6 +651,74 @@ def test_fp4_quantized_load_keeps_the_static_intermediate_class():
 
 
 @needs_device
+def test_fp4_scales_on_the_current_device_under_every_device_spelling():
+    """``device="cuda"`` and ``torch.device("cuda")`` name the current CUDA device, as ``"cuda:N"`` and ``None`` (the
+    weights' device) do: NVFP4 scales on that device are taken under every spelling -- the global and static intermediate
+    scales of ``prepare_quantized_weights``, the intermediate scales of ``prepare_weights`` -- and give one view. A scale
+    on another device than ``device`` is still refused."""
+    from flashinfer.batch_invariant import BatchInvariantUnsupportedError as U
+
+    C = BatchInvariantFp4Config
+    E, H, I = 4, 256, 128
+    idx = torch.cuda.current_device()
+    spellings = ("cuda", torch.device("cuda"), f"cuda:{idx}", torch.device("cuda", idx))
+    w1, s1, w2, s2, g1, g2 = (
+        t.cuda() for t in _fp4_checkpoint(NVFP4, E, H, I, seed=40)
+    )
+    scales = torch.exp2(torch.arange(E, dtype=torch.float32) % 3 - 1).cuda()
+
+    def quantized(device):
+        return C.prepare_quantized_weights(
+            w1,
+            s1,
+            w2,
+            s2,
+            w1_global_scale=g1,
+            w2_global_scale=g2,
+            intermediate="static",
+            intermediate_scales=scales,
+            device=device,
+        )
+
+    g = torch.Generator().manual_seed(41)
+    b1 = torch.randn(E, 2 * I, H, generator=g).to(torch.bfloat16).cuda()
+    b2 = torch.randn(E, H, I, generator=g).to(torch.bfloat16).cuda()
+
+    def from_bf16(device):
+        return C.prepare_weights(
+            b1, b2, intermediate="static", intermediate_scales=scales, device=device
+        )
+
+    for prep in (quantized, from_bf16):
+        ref = prep(None)
+        for device in spellings:
+            view = prep(device)
+            assert all(_same(ref.get(k), view.get(k)) for k in FP4_KEYS), (
+                prep.__name__,
+                device,
+            )
+    with pytest.raises(U, match="w1_global_scale on cuda"):
+        C.prepare_quantized_weights(
+            w1.cpu(),
+            s1.cpu(),
+            w2.cpu(),
+            s2.cpu(),
+            w1_global_scale=g1,
+            w2_global_scale=g2.cpu(),
+            device="cpu",
+        )
+    if torch.cuda.device_count() > 1:
+        other = (idx + 1) % torch.cuda.device_count()
+        with pytest.raises(U, match="w1_global_scale on cuda"):
+            quantized(f"cuda:{other}")
+    # "cuda" naming another index than the scales' (the current device moved): refused, on a single GPU too
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(torch.cuda, "current_device", lambda: idx + 1)
+        with pytest.raises(U, match="w1_global_scale on cuda"):
+            quantized("cuda")
+
+
+@needs_device
 @each_pair
 def test_fp4_checkpoint_codes_and_scales_are_read_as_given(pair):
     """An arbitrary fp4 checkpoint (random codes and block scales, NVFP4 with random dequantization global scales) gives the

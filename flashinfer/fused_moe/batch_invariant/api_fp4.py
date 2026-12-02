@@ -172,6 +172,15 @@ def _require_cuda_pack(pair: Fp4Pair, dev: torch.device) -> None:
         )
 
 
+def _indexed_device(device) -> torch.device:
+    """``device`` with its index: ``"cuda"`` is the current CUDA device, so it compares equal to that device's ``"cuda:N"``
+    (a ``torch.device("cuda")`` does not)."""
+    d = torch.device(device)
+    if d.type == "cuda" and d.index is None:
+        d = torch.device("cuda", torch.cuda.current_device())
+    return d
+
+
 def _scale_vector(t, name: str, E: int, device: torch.device) -> torch.Tensor:
     """A per-expert vector of ``E`` multipliers as a contiguous fp32 ``[E]`` on ``device``, a copy of the caller's values
     (the view's tensors never alias the caller's: its reciprocal is formed once beside it). The rule, checked before the
@@ -185,7 +194,7 @@ def _scale_vector(t, name: str, E: int, device: torch.device) -> torch.Tensor:
     if isinstance(t, torch.Tensor):
         if not t.is_floating_point():
             raise unsupported(NV_CLASS, f"{name} of dtype {t.dtype}", limit)
-        if t.device.type != "cpu" and t.device != torch.device(device):
+        if t.device.type != "cpu" and t.device != _indexed_device(device):
             raise unsupported(
                 NV_CLASS, f"{name} on {t.device} with weights on {device}", limit
             )
@@ -1157,10 +1166,7 @@ _UNIT: Dict[str, torch.Tensor] = {}
 def _device_key(device) -> str:
     """The constant caches' key for a device: its indexed form, so ``"cuda"`` and the current device's ``"cuda:N"`` share one
     entry."""
-    d = torch.device(device)
-    if d.type == "cuda" and d.index is None:
-        d = torch.device("cuda", torch.cuda.current_device())
-    return str(d)
+    return str(_indexed_device(device))
 
 
 def _const(cache: Dict, key, fill, device: torch.device) -> torch.Tensor:
