@@ -1238,3 +1238,49 @@ def test_mm_mxfp8_cudnn_runner_declined_graph_has_no_tactics(
     out = torch.empty(128, 128, dtype=torch.bfloat16)
     inputs = [a, b, None, None, torch.bfloat16, out, None]
     assert runner.get_valid_tactics(inputs, None) == []
+
+
+def test_mm_mxfp8_cute_dsl_clc_scheduler_only_past_one_wave():
+    """CLC scheduling is chosen only when the CTA tiles exceed the SM count."""
+    from flashinfer.gemm.gemm_mm_fp4_cute_dsl import _mm_mxfp8_use_clc_scheduler
+
+    sms = 148
+    assert not _mm_mxfp8_use_clc_scheduler((128, 128), 128, 3072, 1, sms)
+    assert _mm_mxfp8_use_clc_scheduler((128, 128), 4096, 3072, 1, sms)
+    assert not _mm_mxfp8_use_clc_scheduler((128, 128), 4096, 3072, 2, sms)
+    # A 256-row 2-CTA MMA tile covers two 128-row CTA tiles.
+    assert not _mm_mxfp8_use_clc_scheduler((256, 128), 256, 128 * 74, 1, sms)
+    assert _mm_mxfp8_use_clc_scheduler((256, 128), 256, 128 * 75, 1, sms)
+
+
+@pytest.mark.parametrize(
+    "m,n,k", [(1024, 3072, 3072), (4096, 3072, 3072), (8192, 6144, 4096)]
+)
+def test_mm_mxfp8_cute_dsl_clc_scheduler_matches_static(monkeypatch, m, n, k):
+    """The CLC and static tile schedulers produce bitwise-identical outputs."""
+    _skip_if_unsupported("cute-dsl")
+    input_mxfp8, mat2_mxfp8, input_descale, mat2_descale = _prepare_mxfp8_tensors(
+        torch.randn([m, k], device="cuda", dtype=torch.bfloat16),
+        torch.randn([n, k], device="cuda", dtype=torch.bfloat16),
+        SfLayout.layout_128x4,
+        SfLayout.layout_128x4,
+        "cute-dsl",
+    )
+    outs = {}
+    for use_clc in (False, True):
+        monkeypatch.setattr(
+            gemm_base,
+            "_mm_mxfp8_use_clc_scheduler",
+            lambda *args, use_clc=use_clc: use_clc,
+        )
+        with autotune(False):
+            outs[use_clc] = mm_mxfp8(
+                input_mxfp8,
+                mat2_mxfp8.T,
+                input_descale,
+                mat2_descale,
+                out_dtype=torch.bfloat16,
+                backend="cute-dsl",
+            )
+    assert any(key[-1] for _, key in gemm_base._CUTE_DSL_MM_MXFP8_KERNEL_CACHE)
+    torch.testing.assert_close(outs[True], outs[False], rtol=0, atol=0)
