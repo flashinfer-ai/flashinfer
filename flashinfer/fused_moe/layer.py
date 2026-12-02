@@ -323,7 +323,11 @@ class MoELayer:
     list, so interleaved ``pack_inputs -> forward`` pairs cannot exchange
     weights or routing configuration. Other backend adapters may still retain
     per-call workspace or prepared-weight state; use one ``MoELayer`` per
-    thread/stream until those adapters adopt the same convention.
+    thread/stream until those adapters adopt the same convention. Separate
+    instances do not isolate the ``specialized`` backend's ``mxfp4_w4a4_sm100``
+    kernel: its workspaces are shared by every layer of one expert geometry on a
+    device, so run those layers in stream order on one stream, as a model's
+    layers run.
 
     Example
     -------
