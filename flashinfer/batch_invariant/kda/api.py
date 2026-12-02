@@ -68,6 +68,17 @@ from .spec import (
 )
 
 _IO = torch.bfloat16
+# the first double that rounds to an infinite float32: the bindings hand the kernels a float
+_F32_OVERFLOW = float.fromhex("0x1.ffffffp+127")
+
+
+def _scale(scale) -> float:
+    f = HEAD_DIM**-0.5 if scale is None else float(scale)
+    if not abs(f) < _F32_OVERFLOW:
+        raise unsupported(CLASS, f"scale={scale!r}", "a finite scale (as a float32)")
+    return f
+
+
 #: The step binding's message for a pointer the kernel cannot load from (``csrc/kda_batch_invariant.cu``).
 _MISALIGNED = "does not start at such a boundary"
 
@@ -494,10 +505,15 @@ def recurrent_kda_batch_invariant(
         if value is None or value is False or (isinstance(value, int) and value == 0):
             continue
         raise unsupported(CLASS, f"{name}={value!r}", "the class's own inputs")
-    if num_spec_tokens is False or (
-        type(num_spec_tokens) is int and num_spec_tokens == 0
-    ):
+    # False and an integer 0 ask for nothing, as for the arguments the class refuses
+    if isinstance(num_spec_tokens, int) and num_spec_tokens == 0:
         num_spec_tokens = None
+    if (
+        num_spec_tokens is None
+        and isinstance(num_accepted_tokens, int)
+        and num_accepted_tokens == 0
+    ):
+        num_accepted_tokens = None
     if num_spec_tokens is None and num_accepted_tokens is not None:
         raise unsupported(
             CLASS,
@@ -517,9 +533,7 @@ def recurrent_kda_batch_invariant(
     for t in (k, v, g, beta, A_log, dt_bias):
         if t.device != dev:
             raise unsupported(CLASS, "inputs on several devices", "one device")
-    scale_f = HEAD_DIM**-0.5 if scale is None else float(scale)
-    if not math.isfinite(scale_f):
-        raise unsupported(CLASS, f"scale={scale!r}", "a finite scale")
+    scale_f = _scale(scale)
 
     B, T = q.shape[:2]
     if B == 0 or T == 0:
@@ -931,6 +945,7 @@ def recurrent_kda_batch_invariant_extend(
         if t.device != q.device:
             raise unsupported(CLASS, "inputs on several devices", "one device")
     _check_pool(initial_state, HV, q.device)
+    scale_f = _scale(scale)
     N, T = q.shape[:2]
     if N == 0 or T == 0:
         raise unsupported(CLASS, "an empty call", "at least one token per sequence")
@@ -953,7 +968,7 @@ def recurrent_kda_batch_invariant_extend(
             A_log,
             dt_bias,
             lower_bound,
-            HEAD_DIM**-0.5 if scale is None else float(scale),
+            scale_f,
             stride=T,
         )
         return rows.view(v.shape)
@@ -967,7 +982,7 @@ def recurrent_kda_batch_invariant_extend(
         A_log,
         dt_bias,
         lower_bound,
-        scale,
+        scale_f,
     )
     return rows.view(v.shape)
 
@@ -1019,9 +1034,7 @@ def _verify(
     else:
         H, HV = checked
     dev = q.device
-    scale_f = HEAD_DIM**-0.5 if scale is None else float(scale)
-    if not math.isfinite(scale_f):
-        raise unsupported(CLASS, f"scale={scale!r}", "a finite scale")
+    scale_f = _scale(scale)
     _check_pool(initial_state, HV, dev)
     N, T = q.shape[:2]
     if N == 0 or T == 0:

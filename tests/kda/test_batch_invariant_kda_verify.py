@@ -454,6 +454,35 @@ def test_false_is_a_neutral_num_spec_tokens():
     for i in range(2):
         assert same_bits(out[i, 0], rows[i][0])
 
+    class Zero(int):
+        pass
+
+    for kw in (
+        dict(num_spec_tokens=Zero(0)),
+        dict(num_accepted_tokens=False),
+        dict(num_spec_tokens=0, num_accepted_tokens=0),
+    ):
+        req.pos = [q0 + 1 for q0 in req.pos]
+        tok = {
+            key: torch.stack(
+                [s[key][q0 : q0 + 1] for s, q0 in zip(req.true, req.pos, strict=True)],
+                0,
+            )
+            for key in KEYS
+        }
+        out = recurrent_kda(
+            *(tok[key] for key in KEYS),
+            initial_state=pool,
+            ssm_state_indices=ints([0, 1]),
+            batch_invariant=True,
+            **_fused(p),
+            **kw,
+        )[0]
+        rows = twin_steps(req, twin, [0, 1], p, [1, 1])
+        assert_same_state(pool, twin, [0, 1])
+        for i in range(2):
+            assert same_bits(out[i, 0], rows[i][0])
+
 
 @needs_device
 def test_output_of_a_verify_bumps_its_version():
@@ -798,6 +827,65 @@ def test_other_extent_with_a_verify_to_settle_is_refused():
 
 
 @needs_device
+def test_refused_extent_switch_retires_no_extent():
+    """Two extents of one buffer, the first clean and the second with open rows: an extent over both is refused and
+    neither registration is touched."""
+    h = 16
+    p = params(h)
+    req = Requests(h, 4, 80, SEED + 6100, [0, 0, 0, 0])
+    big = new_pool(req.true, [0, 1, 2, 3])
+    recurrent_kda_batch_invariant_reset(big[:2])
+    tok = {key: torch.cat([s[key][:1] for s in req.true[2:]], 0) for key in KEYS}
+    bi_decode(tok, big[2:], [0, 1], p)
+    tables = (set(bi_pool._POOLS), set(bi_pool._RETIRED))
+    with pytest.raises(BatchInvariantUnsupportedError, match="open chunks"):
+        recurrent_kda_batch_invariant_reset(big[1:3])
+    assert (set(bi_pool._POOLS), set(bi_pool._RETIRED)) == tables
+
+
+@needs_device
+def test_reset_lets_another_extent_take_over_after_a_verify():
+    h = 16
+    p = params(h)
+    req = Requests(h, 2, 80, SEED + 6200, [0, 0])
+    pool, _ = start_pools(req, [0, 1], p)
+    call_api(p)(req.stacked(req.drafts(16, [16, 16])), pool, [0, 1], None)
+    with pytest.raises(BatchInvariantUnsupportedError, match="verify to settle"):
+        recurrent_kda_batch_invariant_reset(pool[1:])
+    recurrent_kda_batch_invariant_reset(pool)
+    recurrent_kda_batch_invariant_reset(pool[1:])
+
+
+@needs_device
+@pytest.mark.parametrize("T", [4, 40])
+def test_extend_refuses_a_scale_not_finite_in_float32(T):
+    from flashinfer.batch_invariant.kda.api import recurrent_kda_batch_invariant_extend
+
+    h = 16
+    p = params(h)
+    req = Requests(h, 2, 80, SEED + 6300, [3, 9])
+    pool, twin = start_pools(req, [0, 1], p)
+    tok = {
+        key: torch.stack(
+            [s[key][q0 : q0 + T] for s, q0 in zip(req.true, req.pos, strict=True)], 0
+        )
+        for key in KEYS
+    }
+    for scale in (float("nan"), float("inf"), 3.5e38):
+        with pytest.raises(BatchInvariantUnsupportedError, match="finite scale"):
+            recurrent_kda_batch_invariant_extend(
+                *(tok[key] for key in KEYS),
+                A_log=p["A_log"],
+                dt_bias=p["dt_bias"],
+                initial_state=pool,
+                lower_bound=LB,
+                scale=scale,
+                ssm_state_indices=ints([0, 1]),
+            )
+    assert_same_state(pool, twin, [0, 1])
+
+
+@needs_device
 def test_record_made_in_inference_mode_is_usable_outside():
     h, T = 16, 4
     p = params(h)
@@ -989,6 +1077,7 @@ def test_unsupported_verify_inputs_raise_and_nothing_runs():
         ),
         dict(num_spec_tokens=3, output=pool.view(torch.bfloat16)[:1, :8]),
         dict(num_spec_tokens=3, scale=float("nan")),
+        dict(num_spec_tokens=3, scale=3.5e38),
         dict(num_spec_tokens=0.0),
     ]
     for kw in bad:
