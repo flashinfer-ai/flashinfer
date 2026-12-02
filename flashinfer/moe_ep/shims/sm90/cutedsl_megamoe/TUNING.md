@@ -1073,6 +1073,22 @@ Same-node 2-round reversed A/B on 2 x 8 H100 80GB HBM3 (1980 MHz, 400G NDR IB,
   `2174.7 -> 1974.2` (-9.2%), T8192 `4009.6 -> 3637.5` (-9.3%), T16384
   `7694.9 -> 6990.0` (-9.2%), T32768 `14889.3 -> 13637.2` (-8.4%, now +9.1%
   over EP8).
+* **Payload-gated early return, shape-aware return phases / `seg0` prefix, and
+  parallel-prefetch `InternodeTopkReduce` (2026-12-02, 2 x 8 H100 NDR IB,
+  2-round reversed same-node A/B, 27/27 internode bitwise+oracle tests).**
+  Gate `early_return` on >= 8 MiB of BF16 return payload (disabling it at
+  narrow H=2560 T=1024 where the 5.2 MiB return is faster in tail), use
+  1-phase early return with `seg0 = E/2` for wide H>4096 at T=2048..4096 and
+  `seg0 = 0` for narrow H<=4096 at T>=2048, and issue all hitting local +
+  remote 16-byte loads upfront in parallel (`ldg_b128_pred`) inside
+  `InternodeTopkReduce` while preserving bit-exact I11 accumulation order.
+  Qwen3.8 Flash Next EP16 vs `6d1a255d0`: T1024 `702.0 -> 626.1 µs` (-10.8%),
+  T2048 `1114.2 -> 1076.6` (-3.4%), T4096 `1938.4 -> 1856.7` (-4.2%), T8192
+  `3596.0 -> 3435.2` (-4.5%), T16384 `6929.5 -> 6587.2` (-4.9%), T32768
+  `13580.4 -> 12988.3` (-4.4%, now **+4.7%** over EP8; **-38.5%** cumulative
+  vs `38ef288ec`).  DeepSeek-V4 Pro EP16: T2048 `2874.9 -> 2814.5 µs` (-2.1%),
+  T4096 `4682.8 -> 4659.0` (-0.5%), T8192 `8549.8 -> 8525.3` (-0.3%), all
+  other buckets within ±0.4%.
 
 ## Next levers
 
