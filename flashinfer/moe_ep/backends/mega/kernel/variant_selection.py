@@ -12,6 +12,7 @@ import torch
 from flashinfer.autotuner import AutoTuner, TuningContext
 
 from ....core.kernel.base import MegaKernelBackend
+from ....core.selection import Collective
 from ....core.tuning_measurement import measurement_settings
 from ....core.tuning_state import AutoTuningState, prepared_for_serving, record_prepared
 from ....core.validation.common import MoEEpConfigError
@@ -98,7 +99,9 @@ class VariantBackend(MegaKernelBackend):
         return self._fallback.ep_tuning_fallback()
 
     def ep_force_tune(self, workspace, tensors, weights, output):
-        self.stage_inputs(tensors, workspace, quantize_input=True)
+        Collective(self._ep_bootstrap).prepare(
+            lambda: self.stage_inputs(tensors, workspace, quantize_input=True)
+        )
         AutoTuner.get().choose_with_protocol(
             self.variant_namespace,
             self._protocol(workspace, weights, output),

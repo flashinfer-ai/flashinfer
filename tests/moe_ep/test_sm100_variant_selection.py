@@ -9,8 +9,70 @@ import pytest
 from flashinfer.moe_ep import BootstrapConfig
 from flashinfer.moe_ep.backends.mega.kernel import variant_selection as shared
 from flashinfer.moe_ep.backends.mega.kernel.sm100 import variant_selection as selection
+from flashinfer.moe_ep.core import bootstrap_utils
 from flashinfer.moe_ep.core.tuning_state import AutoTuningState
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import knob_cache
+
+
+@pytest.mark.parametrize(
+    "world,failure",
+    [(1, None), (1, "local"), (2, None), (2, "local"), (2, "peer")],
+)
+def test_forced_selection_coordinates_staging(world, failure, monkeypatch):
+    group, workspace, tensors, weights, output, protocol = (object() for _ in range(6))
+    backend = SimpleNamespace(
+        _ep_bootstrap=BootstrapConfig(
+            rank=0, world_size=world, process_group=group, auto_bootstrap=False
+        ),
+        stage_inputs=Mock(
+            side_effect=ValueError("local staging failed")
+            if failure == "local"
+            else None
+        ),
+        _protocol=Mock(return_value=protocol),
+        variant_namespace="test-variant",
+    )
+    monkeypatch.setattr(
+        bootstrap_utils, "bootstrap_ep_rank_world", lambda b: (b.rank, b.world_size)
+    )
+    monkeypatch.setattr(
+        bootstrap_utils, "bootstrap_comm_group", lambda b: b.process_group
+    )
+
+    def gather(values, local, *, group):
+        assert group is backend._ep_bootstrap.process_group
+        values[:] = [
+            local,
+            ("ValueError: peer staging failed", True)
+            if failure == "peer"
+            else (None, False),
+        ]
+
+    gathered = Mock(side_effect=gather)
+    monkeypatch.setattr(shared.torch.distributed, "all_gather_object", gathered)
+    choose = Mock()
+    monkeypatch.setattr(
+        shared.AutoTuner, "get", lambda: SimpleNamespace(choose_with_protocol=choose)
+    )
+
+    def invoke():
+        shared.VariantBackend.ep_force_tune(
+            backend, workspace, tensors, weights, output
+        )
+
+    if failure is not None:
+        with pytest.raises(RuntimeError, match=f"{failure} staging failed"):
+            invoke()
+        backend._protocol.assert_not_called()
+        choose.assert_not_called()
+    else:
+        invoke()
+        backend._protocol.assert_called_once_with(workspace, weights, output)
+        choose.assert_called_once_with("test-variant", protocol, force_tune=True)
+    backend.stage_inputs.assert_called_once_with(
+        tensors, workspace, quantize_input=True
+    )
+    assert gathered.call_count == int(world > 1)
 
 
 @pytest.fixture
