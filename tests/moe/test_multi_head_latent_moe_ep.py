@@ -19,7 +19,7 @@ def _rank_worker(rank, init_method, num_devices, subgroups):
         prepare_multi_head_latent_moe_weights,
     )
 
-    tokens, local_heads, dim, inter, experts = 19, 2, 256, 256, 8
+    local_heads, dim, inter, experts = 2, 256, 256, 8
     device = torch.device("cuda", rank)
     torch.cuda.set_device(device)
     dist.init_process_group(
@@ -40,6 +40,13 @@ def _rank_worker(rank, init_method, num_devices, subgroups):
                 if rank in members:
                     group = subgroup
         world = dist.get_world_size(group)
+        counts = [19] * world
+        if world == 6:
+            counts = [20, 20, 20, 20, 19, 19]
+        elif world == 3:
+            # An empty owner and a short owner that skips the final dispatch chunk.
+            counts = [19, 0, 12]
+        tokens = counts[dist.get_rank(group)]
         gen = torch.Generator(device=device).manual_seed(928 + rank)
 
         def rand(*shape):
@@ -58,18 +65,21 @@ def _rank_worker(rank, init_method, num_devices, subgroups):
 
         def reference():
             send = x.view(tokens, world, local_heads, dim).transpose(0, 1).contiguous()
-            dispatched = torch.empty_like(send)
-            dist.all_to_all_single(dispatched, send, group=group)
+            send = send.view(world * tokens, local_heads, dim)
+            dispatched = x.new_empty((sum(counts), local_heads, dim))
+            dist.all_to_all_single(dispatched, send, counts, [tokens] * world, group)
             values = multi_head_latent_moe(
-                dispatched.view(-1, local_heads, dim),
+                dispatched,
                 weights,
                 bias,
                 top_k=3,
                 route_scale=4.9,
             )
             recv = torch.empty_like(send)
-            dist.all_to_all_single(recv, values.view_as(send), group=group)
-            return recv.transpose(0, 1).reshape_as(x)
+            dist.all_to_all_single(recv, values, [tokens] * world, counts, group)
+            return (
+                recv.view(world, tokens, local_heads, dim).transpose(0, 1).reshape_as(x)
+            )
 
         def check(actual, expected):
             ok = torch.tensor(int(torch.equal(actual, expected)), device=device)
@@ -111,8 +121,8 @@ def _rank_worker(rank, init_method, num_devices, subgroups):
 
 @pytest.mark.parametrize(
     ("num_devices", "subgroups"),
-    [(2, False), (3, False), (4, False), (4, True)],
-    ids=["ep2", "ep3", "ep4", "ep2-subgroups"],
+    [(2, False), (3, False), (4, False), (4, True), (6, False)],
+    ids=["ep2", "ep3", "ep4", "ep2-subgroups", "ep6-uneven"],
 )
 def test_multi_head_latent_moe_ep(tmp_path, num_devices, subgroups):
     if not dist.is_nccl_available() or torch.cuda.device_count() < num_devices:

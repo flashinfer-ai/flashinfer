@@ -5,9 +5,11 @@
 torchrun --standalone --nproc-per-node="$EP_SIZE" benchmarks/bench_multi_head_latent_moe_ep.py
 By default each rank owns three expert heads and starts with 28,900, 85,000
 or 170,000 local tokens. With four ranks this reproduces the MAGI-2 shapes.
-Use --heads and --shapes to supply a total head count and global token counts. Time includes input
-dispatch, local MoE and the return of combined rows. The reference uses NCCL
-all-to-all in both directions. T is the global token count.
+To run the same workload on six GPUs, set EP_SIZE=6 and pass
+--heads 12 --shapes 115600:1 340000:1 680000:4. Global tokens are split as
+evenly as possible, with any remainder assigned to the first ranks. Time
+includes dispatch, local MoE and the return of combined rows. The reference
+uses NCCL all-to-all in both directions.
 """
 
 import argparse
@@ -70,7 +72,12 @@ def measure(call):
 def bench(tokens, chunks, weights, bias):
     world = dist.get_world_size()
     rank = dist.get_rank()
-    local = tokens // world
+    base, extra = divmod(tokens, world)
+    counts = [base + (p < extra) for p in range(world)]
+    local = counts[rank]
+    # With equal shards, keep NCCL's equal-size all-to-all implementation.
+    owner_splits = counts if extra else None
+    head_splits = [local] * world if extra else None
     hl, dim = bias.shape[0], 256
     heads = world * hl
     gen = torch.Generator(device="cuda").manual_seed(1234 + rank)
@@ -80,14 +87,13 @@ def bench(tokens, chunks, weights, bias):
 
     def nccl():
         send = x.view(local, world, hl, dim).transpose(0, 1).contiguous()
-        recv = torch.empty_like(send)
-        dist.all_to_all_single(recv, send)
-        y = multi_head_latent_moe(
-            recv.view(tokens, hl, dim), weights, bias, top_k=6, route_scale=4.9
-        )
+        send = send.view(world * local, hl, dim)
+        recv = x.new_empty((tokens, hl, dim))
+        dist.all_to_all_single(recv, send, owner_splits, head_splits)
+        y = multi_head_latent_moe(recv, weights, bias, top_k=6, route_scale=4.9)
         result = torch.empty_like(send)
-        dist.all_to_all_single(result, y.view_as(send))
-        return result.transpose(0, 1).reshape_as(x)
+        dist.all_to_all_single(result, y, head_splits, owner_splits)
+        return result.view(world, local, hl, dim).transpose(0, 1).reshape_as(x)
 
     with MultiHeadLatentMoEEP(
         dist.group.WORLD,
@@ -118,6 +124,7 @@ def bench(tokens, chunks, weights, bias):
                         ranks=world,
                         heads=heads,
                         T=tokens,
+                        tokens_per_rank=counts,
                         chunks=chunks,
                         bitwise=True,
                         periods_ms=times,
@@ -160,12 +167,10 @@ def main():
             try:
                 cases = [tuple(map(int, item.split(":"))) for item in args.shapes]
                 for tokens, chunks in cases:
-                    if tokens % world or not 1 <= chunks <= tokens // world:
+                    if not 1 <= chunks <= (tokens + world - 1) // world:
                         raise ValueError
             except ValueError:
-                parser.error(
-                    "each T:CHUNKS needs equal token shards and 1 <= CHUNKS <= T/group_size"
-                )
+                parser.error("each T:CHUNKS needs 1 <= CHUNKS <= ceil(T/group_size)")
         gen = torch.Generator(device="cuda").manual_seed(7 + rank)
 
         def weight(shape, scale, dtype):

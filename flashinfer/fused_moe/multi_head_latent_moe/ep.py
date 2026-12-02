@@ -14,12 +14,14 @@ def _check_cuda(result):
 
 
 class MultiHeadLatentMoEEP:
-    """Copy-engine dispatch and fused peer combine for equal token and head shards.
+    """Copy-engine dispatch and fused peer combine for sharded tokens and expert heads.
 
     Construct and close collectively on a single-node NCCL group, with each process's
     current CUDA device set to its GPU. For group size P, rank r owns heads
     [r * (heads // P), (r + 1) * (heads // P)). The total head count must be
-    divisible by P. All members use the same token count and chunk count.
+    divisible by P. Each member supplies its own token count, fixed for the workspace
+    lifetime. Shards may be empty if at least one rank has tokens. All ranks use the
+    same chunk count, between one and the largest local token count.
     Each rank supplies BF16 input [tokens_per_rank, heads, head_dim] and weights
     for its contiguous group-rank slice of heads. CUDA peer access and PyTorch symmetric
     memory are required. Initialization and close synchronize; run enqueues on the caller's
@@ -45,21 +47,27 @@ class MultiHeadLatentMoEEP:
         self.rank = dist.get_rank(group)
         self.size = dist.get_world_size(group)
         geometry = (tokens_per_rank, heads, head_dim, chunks)
-        configs = [None] * self.size
+        configs = [geometry] * self.size
         dist.all_gather_object(configs, geometry, group=group)
-        if any(config != geometry for config in configs):
-            raise ValueError("all EP ranks must agree on the workspace geometry")
+        if any(config[1:] != geometry[1:] for config in configs):
+            raise ValueError("all EP ranks must agree on heads, head_dim and chunks")
+        token_counts = [config[0] for config in configs]
+        capacity = max(token_counts)
+        if min(token_counts) < 0:
+            raise ValueError("local token counts must be nonnegative")
         if heads <= 0 or heads % self.size or head_dim <= 0 or head_dim % 8:
             raise ValueError(
                 "heads must divide evenly across ranks and head_dim must be a positive multiple of 8"
             )
-        if not 1 <= chunks <= tokens_per_rank:
-            raise ValueError("chunks must be between 1 and tokens_per_rank")
+        if not 1 <= chunks <= capacity:
+            raise ValueError(
+                "chunks must be between 1 and the largest local token count"
+            )
         self.shape = (tokens_per_rank, heads, head_dim)
         self.local_heads = heads // self.size
         self.width = self.local_heads * head_dim * 2
         self.pitch = heads * head_dim * 2
-        output_bytes = tokens_per_rank * self.pitch
+        output_bytes = capacity * self.pitch
         # Input, output, then one aligned 32-bit word per writer for ready, inputs, done.
         self.flags = 2 * output_bytes
         storage_bytes = self.flags + 4 * self.size * (chunks + 2)
@@ -76,8 +84,11 @@ class MultiHeadLatentMoEEP:
         self.output = (
             self.storage[output_bytes : self.flags]
             .view(torch.bfloat16)
-            .view(self.shape)
+            .view(capacity, heads, head_dim)[:tokens_per_rank]
         )
+        # Dispatch only overwrites valid source rows. Zero the input padding once.
+        if min(token_counts) != capacity:
+            self.storage[:output_bytes].zero_()
         self.storage[self.flags :].zero_()
         self.peers = [p for p in range(self.size) if p != self.rank]
         self.streams = {p: torch.cuda.Stream(device=self.device) for p in self.peers}
@@ -87,7 +98,8 @@ class MultiHeadLatentMoEEP:
         self.parts = []
         start = 0
         for c in range(chunks):
-            count = tokens_per_rank // chunks + int(c < tokens_per_rank % chunks)
+            count = capacity // chunks + int(c < capacity % chunks)
+            valid = max(0, min(count, tokens_per_rank - start))
             offset = start * self.pitch
             buf = self.storage[offset : offset + count * self.pitch].view(
                 torch.bfloat16
@@ -106,6 +118,7 @@ class MultiHeadLatentMoEEP:
                 (
                     start,
                     count,
+                    valid,
                     buf.view(self.size * count, self.local_heads, head_dim),
                     target,
                 )
@@ -170,32 +183,34 @@ class MultiHeadLatentMoEEP:
         self.ready.record(compute)
         for peer, stream in self.streams.items():
             stream.wait_event(self.ready)
-            for c, (start, count, _, _) in enumerate(self.parts):
+            for c, (start, count, valid, _, _) in enumerate(self.parts):
                 dst = (
                     self.addresses[peer]
                     + start * self.pitch
                     + self.rank * count * self.width
                 )
-                src = x.data_ptr() + start * self.pitch + peer * self.width
-                _check_cuda(
-                    self.runtime.cudaMemcpy2DAsync(
-                        dst,
-                        self.width,
-                        src,
-                        self.pitch,
-                        self.width,
-                        count,
-                        self.runtime.cudaMemcpyKind.cudaMemcpyDefault,
-                        stream.cuda_stream,
+                if valid:
+                    src = x.data_ptr() + start * self.pitch + peer * self.width
+                    _check_cuda(
+                        self.runtime.cudaMemcpy2DAsync(
+                            dst,
+                            self.width,
+                            src,
+                            self.pitch,
+                            self.width,
+                            valid,
+                            self.runtime.cudaMemcpyKind.cudaMemcpyDefault,
+                            stream.cuda_stream,
+                        )
                     )
-                )
                 self._signal(stream, peer, c + 1)
             self.sent[peer].record(stream)
         first = self.rank * self.local_heads
-        for c, (start, count, dispatched, target) in enumerate(self.parts):
-            dispatched.narrow(0, self.rank * count, count).copy_(
-                x[start : start + count, first : first + self.local_heads]
-            )
+        for c, (start, count, valid, dispatched, target) in enumerate(self.parts):
+            if valid:
+                dispatched.narrow(0, self.rank * count, valid).copy_(
+                    x[start : start + valid, first : first + self.local_heads]
+                )
             for peer in self.peers:
                 self._consume(compute, peer, c + 1)
             api.multi_head_latent_moe(
