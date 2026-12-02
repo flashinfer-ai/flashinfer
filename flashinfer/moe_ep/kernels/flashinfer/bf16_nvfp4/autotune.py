@@ -301,6 +301,9 @@ def autotune_bf16_nvfp4_mega_moe(
         num_tokens=num_tokens,
         force_tune=force_tune,
         valid_knobs=tuner.is_valid_bf16_nvfp4_for_config,
+        execution_contract={
+            "output": "unfinalized" if cfg.use_custom_finalize else "copy"
+        },
     )
 
 

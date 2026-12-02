@@ -635,6 +635,8 @@ def autotune_nvfp4_mega_moe(
     timed_iters: int = 10,
     process_group: Any = None,
     force_tune: bool = True,
+    prepare_candidate: Optional[Callable] = None,
+    execution_contract: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Autotune the NVFP4 mega session on the caller's staged inputs.
 
@@ -645,6 +647,7 @@ def autotune_nvfp4_mega_moe(
     Every EP rank participates through ``process_group``. Explicit calls search
     afresh by default. ``force_tune=False`` follows the current v2 context and
     returns None on a replay miss. See :func:`autotune_knobs` for native timing.
+    ``prepare_candidate`` can include a caller-owned finalizer in each trial.
     """
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.comm import (
         resolve_gate_up_clamp,
@@ -696,6 +699,20 @@ def autotune_nvfp4_mega_moe(
 
         def prepare_launch(*, sync: bool = True) -> Callable[[], None]:
             thunk = nvfp4_mega_launch_thunk(transformed_l1, transformed_l2, symm_buffer)
+            if not sync:
+                stream = torch.cuda.current_stream().cuda_stream
+
+                def launch_unreduced_async() -> None:
+                    nonlocal stream, thunk
+                    current = torch.cuda.current_stream().cuda_stream
+                    if current != stream:
+                        thunk = nvfp4_mega_launch_thunk(
+                            transformed_l1, transformed_l2, symm_buffer
+                        )
+                        stream = current
+                    thunk()
+
+                return launch_unreduced_async
 
             def launch_unreduced() -> None:
                 thunk()
@@ -737,6 +754,9 @@ def autotune_nvfp4_mega_moe(
             **batch_invariant_variant_kwargs(cfg) if cfg.batch_invariant else {},
         )
 
+    if prepare_candidate is not None:
+        prepare_launch = prepare_candidate
+
     from .tuning_protocol import choose_knobs
 
     return choose_knobs(
@@ -762,6 +782,11 @@ def autotune_nvfp4_mega_moe(
         force_tune=force_tune,
         prepare_async=lambda: prepare_launch(sync=False),
         valid_knobs=is_valid_nvfp4_for_config,
+        execution_contract=execution_contract
+        or {
+            "finalizer": "unfinalized" if cfg.use_custom_finalize else "native",
+            "output": "view" if y is None else "copy",
+        },
     )
 
 
@@ -868,6 +893,7 @@ def autotune_bf16_mega_moe(
         force_tune=force_tune,
         prepare_async=lambda: prepare_launch(sync=False),
         valid_knobs=is_valid_bf16_for_config,
+        execution_contract={"output": "view" if y is None else "copy"},
     )
 
 
@@ -959,6 +985,7 @@ def autotune_bf16_mxfp8_mega_moe(
         force_tune=force_tune,
         prepare_async=lambda: prepare_launch(sync=False),
         valid_knobs=is_valid_bf16_mxfp8_for_config,
+        execution_contract={"output": "view" if y is None else "copy"},
     )
 
 

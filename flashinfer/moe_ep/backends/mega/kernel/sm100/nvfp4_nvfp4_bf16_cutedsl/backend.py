@@ -518,6 +518,36 @@ class Nvfp4CutedslMegaKernelBackend(RetainedBlackwellTuningMixin, MegaKernelBack
             self._thunk_states[key] = state
         return state
 
+    def _prepare_finalized_tuning_launch(
+        self, workspace, weights, output, num_tokens, *, sync=True
+    ):
+        from flashinfer.jit.cake_megamoe_topk_reduce import (
+            get_cake_megamoe_topk_reduce_module,
+        )
+
+        key, thunk, out_buf = self._prepared_thunk_state(workspace, weights)
+        partials, owner, _region = workspace._frontend.custom_finalize_workspace()
+        reducer_state = (
+            get_cake_megamoe_topk_reduce_module(partials.device),
+            partials,
+            owner,
+        )
+
+        def launch():
+            nonlocal key, thunk
+            # Graph timing can capture on a different stream from preparation.
+            if torch.cuda.current_stream().cuda_stream != key[3]:
+                key, thunk, _ = self._prepared_thunk_state(workspace, weights)
+            reducer, partials, _owner = reducer_state
+            thunk()
+            reducer.run(partials, out_buf, num_tokens, key[3])
+            if output is not None:
+                output.copy_(out_buf[:num_tokens])
+            if sync:
+                torch.cuda.synchronize()
+
+        return launch
+
     def compute(
         self,
         workspace: Any,

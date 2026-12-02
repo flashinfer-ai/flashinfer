@@ -164,7 +164,9 @@ class VariantBackend(MegaKernelBackend):
         workspace = self._fallback.prepare_workspace(self._ep_bootstrap, fleet_params)
         return VariantWorkspace(fleet_params, self._fixed_backend(workspace), workspace)
 
-    def coordinate_workspace_replacement(self, workspace):
+    def coordinate_workspace_replacement(
+        self, workspace, *, num_tokens=None, output_mode=None
+    ):
         context = self._context()
         state = workspace._tuning_state
         if torch.cuda.is_current_stream_capturing():

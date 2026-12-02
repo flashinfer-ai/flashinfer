@@ -79,6 +79,7 @@ class RetainedTuningProtocol:
         measure_launch=None,
         prepare_async=None,
         valid_knobs=None,
+        execution_contract=None,
     ):
         self.frontend, self.workspace = frontend, workspace
         self.launch, self.prepare_launch = launch, prepare_launch
@@ -89,6 +90,7 @@ class RetainedTuningProtocol:
         self.overrides, self.candidate_filter = config_overrides, candidate_filter
         self.group, self.native_measure = process_group, measure_launch
         self.valid_knobs = valid_knobs
+        self.launch_contract = execution_contract
         self.cfg = frontend.config
         if not hasattr(workspace, "_tuning_state"):
             workspace._tuning_state = AutoTuningState()
@@ -124,10 +126,11 @@ class RetainedTuningProtocol:
     def _execution_contract(self):
         # W4A16's native wrapper can include fused staging and normalization.
         if self.native_measure is None:
-            return None
+            return self.launch_contract
         sources = getattr(self.workspace, "_staging_inputs", None)
         return plain(
             {
+                "launch": self.launch_contract,
                 "staging": None
                 if sources is None
                 else {
@@ -190,13 +193,25 @@ class RetainedTuningProtocol:
         )
         return knob_cache.lookup_record(entries=candidates, **query)
 
+    def _invalidate_selection(self):
+        self.state.winner = None
+        self.state.tuned_identity = None
+        self.state.lookup_scope = None
+        self.state.selection_failed = True
+
     def run(self, context: TuningContext) -> TuningResult:
         import torch
         import torch.distributed as dist
         from .autotune import autotune_knobs, prepare_tuning_knobs, _preparation_phase
 
         validate_context(context)
+        cache_identity = context.cache_identity
         cfg, state = self.cfg, self.state
+        if state.selection_failed:
+            raise RuntimeError(
+                "A failed retained Blackwell selection invalidated this workspace; "
+                "create another workspace. Restart the EP job after a collective launch failure."
+            )
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             raise RuntimeError(
                 "Warm up retained Blackwell selection before CUDA graph capture"
@@ -225,6 +240,7 @@ class RetainedTuningProtocol:
         policy = settings["policy"]
         profiling = {
             "measurement": settings,
+            "warmup_iters": self.warmup_iters,
             "timed_iters": self.timed_iters,
             "candidate_grid": hashlib.sha256(
                 _json(self.candidates).encode()
@@ -259,6 +275,7 @@ class RetainedTuningProtocol:
             )
         if context.skipped:
             if state.winner is not None:
+                self._invalidate_selection()
                 prepare_tuning_knobs(
                     self.frontend,
                     state.initial_knobs,
@@ -268,8 +285,9 @@ class RetainedTuningProtocol:
                     config_overrides=self.overrides,
                     process_group=self.group,
                 )
-            state.record_selection(None, context.cache_identity, None)
-            state.lookup_scope = (context.scope, context.cache_identity)
+            state.record_selection(None, cache_identity, None)
+            state.selection_failed = False
+            state.lookup_scope = (context.scope, cache_identity)
             return TuningResult(None)
         execution = self.gather(self._execution_contract())
         self.execution_contract = (
@@ -316,6 +334,7 @@ class RetainedTuningProtocol:
         cache_hit = record is not None
         if record is None and not context.tuning_enabled:
             if state.winner is not None:
+                self._invalidate_selection()
                 prepare_tuning_knobs(
                     self.frontend,
                     state.initial_knobs,
@@ -325,10 +344,12 @@ class RetainedTuningProtocol:
                     config_overrides=self.overrides,
                     process_group=self.group,
                 )
-            state.record_selection(None, context.cache_identity, None)
-            state.lookup_scope = (context.scope, context.cache_identity)
+            state.record_selection(None, cache_identity, None)
+            state.selection_failed = False
+            state.lookup_scope = (context.scope, cache_identity)
             return TuningResult(None)
         scores: list[float] = []
+        self._invalidate_selection()
         if record is None:
             measured = []
 
@@ -413,14 +434,22 @@ class RetainedTuningProtocol:
         # Keep installed state even if publication fails; retrying must not start another sweep.
         state.record_selection(
             dict(winner),
-            context.cache_identity,
-            (context.cache_identity, settings) if context.tuning_enabled else None,
+            cache_identity,
+            (
+                cache_identity,
+                settings,
+                cfg.num_tokens_per_rank if self.num_tokens is None else self.num_tokens,
+                (self.launch_contract or {}).get("output"),
+            )
+            if context.tuning_enabled
+            else None,
         )
-        state.lookup_scope = (context.scope, context.cache_identity)
+        state.selection_failed = False
+        state.lookup_scope = (context.scope, cache_identity)
         self.selected_record = record
 
         def publish():
-            if cfg.rank == 0:
+            if cfg.rank == 0 and context.cache_identity == cache_identity:
                 key = {
                     k: v
                     for k, v in record.items()

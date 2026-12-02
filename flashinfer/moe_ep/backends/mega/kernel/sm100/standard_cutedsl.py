@@ -91,7 +91,9 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         ):
             raise MoEEpConfigError("Use knobs for standard inference geometry.")
 
-    def coordinate_workspace_replacement(self, workspace):
+    def coordinate_workspace_replacement(
+        self, workspace, *, num_tokens=None, output_mode=None
+    ):
         from .automatic import coordinate_workspace_replacement
 
         return coordinate_workspace_replacement(self, workspace)

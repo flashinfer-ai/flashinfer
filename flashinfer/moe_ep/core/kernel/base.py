@@ -349,11 +349,18 @@ class MegaKernelBackend(ABC):
     def _tuning_key(self, fleet_params: "FleetParams") -> dict[str, Any]:
         raise NotImplementedError
 
-    def coordinate_workspace_replacement(self, workspace: Any) -> bool:
+    def coordinate_workspace_replacement(
+        self,
+        workspace: Any,
+        *,
+        num_tokens: int | None = None,
+        output_mode: str | None = None,
+    ) -> bool:
         """Agree whether later selection needs new storage for captured graphs.
 
         Called on every EP rank before input staging. Backends may perform a
         collective here; no rank may allocate replacement storage until it returns.
+        The workload describes the upcoming call when it is already known.
         """
         return False
 

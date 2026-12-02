@@ -793,6 +793,9 @@ def _same_record(left, right):
         and left.get("apply_routing_weights_before_fc2")
         == right["apply_routing_weights_before_fc2"]
         and left.get("use_custom_finalize", False) == right["use_custom_finalize"]
+        and left.get("allow_nondeterministic", False)
+        == right.get("allow_nondeterministic", False)
+        and left.get("execution_contract") == right.get("execution_contract")
         and left.get("batch_invariant", False) == right.get("batch_invariant", False)
         and (
             not right.get("batch_invariant", False)

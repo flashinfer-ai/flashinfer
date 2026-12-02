@@ -516,7 +516,7 @@ workaround; 4.5.3 / 4.6.0 / 4.6.1 verified natively fast); < 4.5.2 unsupported
   `None` uses built-in defaults and `"cache"` loads offline results with
   heuristic fallback. Callers that used `None` for offline lookup must switch
   to `"cache"`.
-  `"auto"` runs the online autotuner at the first forward.
+  `"auto"` replays compatible results and searches inside `autotune_v2()`.
 - `autotune.py` — collective online tuner: every EP rank compiles+times the
   same candidate list in lockstep, per-candidate medians are all-reduced
   MAX (slowest rank = collective latency), argmin winner applied
@@ -540,39 +540,26 @@ workaround; 4.5.3 / 4.6.0 / 4.6.1 verified natively fast); < 4.5.2 unsupported
 
 ## How a forward gets its knobs (runtime flow)
 
-Knobs are **compile-time** kernel parameters, resolved **once per session**
-at workspace allocation and keyed on the buffer capacity `num_max_tokens` —
-never on the runtime token count. `knobs=None` uses built-in defaults without
-reading the cache. Set `knobs="cache"` to resolve through the
-persistent knob cache (`flashinfer/moe_ep/shims/sm100/cutedsl_megamoe/pre_unification/knob_cache.py`, offline-tuned winners keyed on
-device/dtype/world-size/geometry/wire/token-bucket; path via
-`FLASHINFER_MOE_EP_KNOB_CACHE`) before falling back to the built-in
-`default_knobs` heuristic — a pure dict lookup, no compiles or collectives.
-Populate it with the offline CLI (`python -m flashinfer.moe_ep.tune`) or a
-one-off `knobs="auto"` run outside the engine.  There is no per-shape
-tuning and no shape→kernel dispatch.  Explicitly, what does NOT happen when
-a shape comes in:
+Knobs are compile-time parameters, and `num_max_tokens` sets the compiled
+workspace capacity. Tuning and replay also consider the live-token workload.
+Enabled tuning requires exact capacity/live-token coverage; replay can use
+compatible buckets. Changing the workload inside a tuning context can select
+another configuration. Ordinary prepared forwards keep the installed plan and
+do not repeat selection as the live batch changes.
 
-- **No kernel lookup by shape.**  The frontend holds exactly ONE compiled
-  kernel (single-slot cache: `_mega` + `_mega_key` in `flashinfer/moe_ep/shims/sm100/cutedsl_megamoe/pre_unification/nvfp4.py`),
-  compiled for `num_max_tokens`.  Every incoming token count launches that
-  same kernel and slices the padded buffer `[:num_tokens]`.  The per-launch
-  "cache" (`_launch_cache_key`: raw data_ptrs + token count + stream) only
-  decides whether validation + cute-view rebuild can be skipped — it never
-  selects among kernels.  Consequence: a session sized for 2048 max tokens
-  runs the throughput profile even for an 8-token decode step; size the
-  buffer to the workload (or pin `knobs=`) if that matters.
-- **No in-engine tuning.**  Persistence is write-once/offline: rank 0
-  records `"auto"` winners into the knob cache, and later `knobs="cache"`
-  sessions look them up — but nothing tunes inside a serving process
-  (the ~24 `cute.compile`s + collective barriers of a live sweep are why
-  `"auto"` is unusable in-engine).  `flashinfer/autotuner.py` /
-  `FLASHINFER_AUTOTUNER_LOAD_FROM_FILE` are NOT wired into this path.
-- The single slot is deliberate: each `_CompiledMega` pins symmetric-heap
-  (NVSHMEM) workspaces, so keeping N candidates alive would multiply
-  symmetric memory. Each `layer.create_workspace(capacity)` profile owns
-  one compiled slot, so callers can select a decode or prefill workspace
-  whose capacity has an offline winner in the same knob cache.
+`knobs=None` uses configured fields and built-in defaults without reading a
+cache. `knobs="cache"` reads compatible offline results from the file selected
+by `FLASHINFER_MOE_EP_KNOB_CACHE`, then falls back to heuristics without tuning.
+`knobs="auto"` checks managed v2 results and the compatibility file, and searches
+only when the v2 context enables it. The offline CLI searches afresh and saves
+both outputs. Tune before capture normally; later selection on a captured
+default uses new storage while existing graphs retain the old buffers.
+
+Each prepared workspace owns one compiled kernel and symmetric storage.
+Candidate preparation replaces that kernel during tuning. After selection,
+forwards launch it at the prepared capacity and use the live output rows.
+Callers can prepare separate decode and prefill workspaces, then choose the
+appropriate handle without adding serving-time tuning.
 
 ### Caller finalization for BF16, MXFP8, BF16xMXFP8 and W4A16
 
@@ -615,7 +602,8 @@ placement with `--apply-routing-weights-before-fc2` (default) or
 
 ```bash
 torchrun --nproc_per_node=4 -m flashinfer.moe_ep.tune \
-    --arch sm100 --dtype nvfp4 --hidden 7168 --intermediate 2048 \
+    --arch sm100 --dtype nvfp4 --implementation legacy \
+    --hidden 7168 --intermediate 2048 \
     --num-experts 256 --topk 8 --max-tokens 64 2048 \
     --no-do-finalize --no-apply-routing-weights-before-fc2
 ```
@@ -641,7 +629,7 @@ recorded without the correct routing-weight placement.
 sequenceDiagram
     autonumber
     participant L as MoEEpMegaLayer<br/>(modes/mega_layer)
-    participant B as Backend<br/>(sm100_nvfp4_nvfp4_bf16_cutedsl)
+    participant B as Backend<br/>(sm100_nvfp4_nvfp4_bf16_cutedsl_legacy)
     participant S as get_symm_buffer_for_mega_moe<br/>(shim)
     participant T as tuner.py
     participant F as Frontend<br/>(shim nvfp4/mxfp8)
@@ -652,8 +640,8 @@ sequenceDiagram
     Note over B: None resolves built-in defaults;<br/>cache resolves offline results or defaults before allocation
     B->>S: get_symm_buffer_for_mega_moe(..., enable_ikr, combine_dtype, knobs)
     alt knobs is an explicit dict
-        S->>T: with_knobs(cfg, knobs) — overrides heuristic ENTIRELY
-    else knobs is None (how the backend's auto mode arrives too)
+        S->>T: with_knobs(cfg, knobs) — explicit knob overrides
+    else direct shim caller passes knobs=None
         S->>T: knob-cache lookup (knob_cache.lookup_knobs),<br/>else with_knobs(cfg, default_knobs(num_max_tokens, dtype))
         Note over S,T: a quantized combine_dtype auto-adjusts the default<br/>token_back_mode to reuse_dispatch_warps
     end
@@ -682,12 +670,15 @@ managed record avoids searching; on a miss the adapter checks the MegaMoE file.
 Replay misses keep the existing defaults. `persistent_cache=False` disables both
 managed disk access and the compatibility file within that context.
 
-The candidate grids, legality filters and native timing remain unchanged.
+The candidate grids, legality filters and default timing methods remain unchanged.
 Retained NVFP4 searches 12 choices for BF16 combine, or 24 when the configuration
 permits in-kernel reduction. BF16 and BF16/MXFP8 retain synchronized host timing;
 BF16/NVFP4 retains its private CUDA-graph sampler. Explicit measurement policies
 can request eager or graph timing. One-time compilation and candidate preparation
 remain outside measurement. Native scores use the slowest rank's median.
+View-mode trials omit the caller output copy. Finalized retained NVFP4 layer trials
+include the selected CAKE reducer; unfinalized low-level trials omit caller
+finalization. These execution modes keep separate profiling records.
 
 Managed records and the MegaMoE file share a result payload. Enabled tuning
 requires an exact capacity/live-token match, while replay preserves compatible
@@ -700,6 +691,9 @@ Automatic workspaces have independent selection state. Later tuning replaces a
 captured default workspace and retains its storage for the old graph. Explicit
 handles keep their buffers; allocate another handle before retuning a captured
 one. Callers own graph retirement and handle destruction.
+If a sweep fails after modifying a candidate, that workspace is invalid for
+further selection. Create another workspace; restart the EP job after a
+collective launch failure.
 
 ## Launch-path work (why FI now matches the bare kernel)
 
