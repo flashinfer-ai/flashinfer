@@ -75,6 +75,7 @@ def test_mm_fp4_auto_sm12x_disable_stream_k_matches_cutlass(monkeypatch, tmp_pat
         out = torch.empty([m, n], device="cuda", dtype=torch.bfloat16)
         mm_fp4(a_fp4, b_fp4.T, a_s, b_s.T, alpha, torch.bfloat16, out, backend=backend)
         torch.cuda.synchronize()
+        assert len(offered) == 1  # one autotuner choice per mm_fp4 call
         return out, offered.pop()
 
     monkeypatch.delenv("FLASHINFER_FP4_GEMM_DISABLE_STREAM_K", raising=False)
