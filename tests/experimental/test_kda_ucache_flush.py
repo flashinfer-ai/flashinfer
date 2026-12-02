@@ -1471,6 +1471,134 @@ def test_output_on_another_device_rejected_before_mutation(dtype):
         assert torch.equal(a, b0)
 
 
+def _call_case(mod, case, **kw):
+    q, k, v, g, b, A_log, dt_bias, pool, kc, uc, gc, hl, cb, idx = case
+    args = dict(
+        lower_bound=LOWER_BOUND, q=q, k=k, v=v, b=b, initial_state_source=pool,
+        initial_state_indices=idx, k_cache=kc, u_cache=uc, g_cache=gc, hist_len=hl,
+        cache_base=cb, scale=SCALE, flush_min=FLUSH_MIN, restart_hist_on_flush=True,
+    )  # fmt: skip
+    args.update(kw)
+    return mod.kda_delta_rule_mtp_ucache_flush(A_log, g, dt_bias, **args)
+
+
+def _assert_untouched(case, before):
+    torch.cuda.synchronize()
+    for a, b0 in zip(case, before, strict=True):
+        assert torch.equal(a, b0)
+
+
+@pytest.mark.parametrize("bad", [12.5, True, "13"])
+def test_flush_min_must_be_integral(bad):
+    """A fractional flush_min would be truncated by the launch but not by the cursor
+    commit; it (and bools / strings) is rejected before any launch."""
+    mod = _load_flush()
+    case = list(_make_case(4, [13, 5, 12, 0], seed=94))
+    before = [c.clone() for c in case]
+    with pytest.raises(ValueError, match="flush_min must be an integer"):
+        _call_case(mod, case, flush_min=bad)
+    _assert_untouched(case, before)
+
+
+def test_flush_min_integral_float_accepted():
+    """An integral float (13.0) means the same threshold as 13."""
+    mod = _load_flush()
+    a = list(_make_case(4, [13, 5, 12, 0], seed=95))
+    b = [c.clone() for c in a]
+    ya = _call_case(mod, a, flush_min=13).clone()
+    yb = _call_case(mod, b, flush_min=13.0).clone()
+    torch.cuda.synchronize()
+    assert torch.equal(ya, yb)
+    for x, y in zip(a, b, strict=True):
+        assert torch.equal(x, y)
+
+
+def test_gate_params_updated_in_place_are_seen():
+    """A_log / dt_bias given in bf16 are converted on every call, so an in-place update
+    after a first call changes the result (no stale cached conversion)."""
+    mod = _load_flush()
+    case = list(_make_case(4, [3, 5, 2, 0], seed=96))
+    A_log = case[5].to(torch.bfloat16)
+    dt_bias = case[6].to(torch.bfloat16)
+    c1 = [c.clone() for c in case]
+    c1[5], c1[6] = A_log, dt_bias
+    y1 = _call_case(mod, c1, restart_hist_on_flush=False).clone()
+    dt_bias.add_(1.0)  # in place: same tensor object
+    c2 = [c.clone() for c in case]
+    c2[5], c2[6] = A_log, dt_bias
+    y2 = _call_case(mod, c2, restart_hist_on_flush=False).clone()
+    c3 = [c.clone() for c in case]
+    c3[5], c3[6] = A_log.clone(), dt_bias.clone()  # fresh objects, same values
+    y3 = _call_case(mod, c3, restart_hist_on_flush=False).clone()
+    torch.cuda.synchronize()
+    assert not torch.equal(y1, y2)
+    assert torch.equal(y2, y3)
+
+
+def _misaligned(t):
+    """A contiguous copy of ``t`` whose data starts 2 bytes past a 16-byte boundary."""
+    n = t.numel()
+    buf = torch.empty(n + 8, dtype=t.dtype, device=t.device)
+    view = buf[1 : 1 + n].view(t.shape)
+    view.copy_(t)
+    assert view.is_contiguous() and view.data_ptr() % 16 != 0
+    return view
+
+
+@pytest.mark.parametrize("which", [0, 1, 2, 3, 4])  # q, k, v, g, b
+def test_misaligned_read_only_inputs_are_copied(which):
+    """A contiguous q / k / v / g / b view that starts mid-allocation (not 16-byte
+    aligned) is copied to aligned storage: same result as the aligned input."""
+    mod = _load_flush()
+    a = list(_make_case(4, [13, 5, 12, 0], seed=97))
+    b = [c.clone() for c in a]
+    b[which] = _misaligned(b[which])
+    ya = _call_case(mod, a).clone()
+    yb = _call_case(mod, b).clone()
+    torch.cuda.synchronize()
+    assert torch.equal(ya, yb)
+    for i in (7, 8, 9, 10, 11, 12):
+        assert torch.equal(a[i], b[i])
+
+
+@pytest.mark.parametrize("which", [7, 8, 9, 10])  # pool, k / u / g rings
+def test_misaligned_in_place_buffers_rejected(which):
+    """The pool and the rings are written in place with 16-byte vector / TMA stores, so a
+    misaligned base raises before any launch (no write is redirected to a copy)."""
+    mod = _load_flush()
+    case = list(_make_case(4, [13, 5, 12, 0], seed=98))
+    case[which] = _misaligned(case[which])
+    before = [c.clone() for c in case]
+    with pytest.raises(ValueError, match="16-byte-aligned"):
+        _call_case(mod, case)
+    _assert_untouched(case, before)
+
+
+def test_misaligned_output_gets_live_rows():
+    """A bf16 contiguous ``output`` that is not 16-byte aligned is not written in place:
+    it receives the rows by copy, equal to an aligned run."""
+    mod = _load_flush()
+    a = list(_make_case(4, [13, 5, 12, 0], seed=99))
+    b = [c.clone() for c in a]
+    ya = _call_case(mod, a).clone()
+    out = _misaligned(torch.zeros(4, T, H, V, dtype=torch.bfloat16, device=DEV))
+    _call_case(mod, b, output=out)
+    torch.cuda.synchronize()
+    assert torch.equal(out, ya)
+
+
+def test_overlapping_output_rejected_before_mutation():
+    """An ``output`` that overlaps itself (stride-0 expand) cannot receive the rows; it
+    is rejected before any launch, leaving the pool, rings and cursors untouched."""
+    mod = _load_flush()
+    case = list(_make_case(4, [13, 5, 12, 0], seed=100))
+    before = [c.clone() for c in case]
+    out = torch.zeros(4, 1, H, V, dtype=torch.bfloat16, device=DEV).expand(4, T, H, V)
+    with pytest.raises(ValueError, match="must not overlap itself"):
+        _call_case(mod, case, output=out)
+    _assert_untouched(case, before)
+
+
 def test_restart_commit_skips_padded_rows():
     """restart_hist_on_flush=True commits cursors of processed flush rows only: padded
     rows (index -1) keep their hist_len / cache_base."""

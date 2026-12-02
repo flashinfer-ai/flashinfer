@@ -101,7 +101,7 @@ High-level flow (per CTA = one (request, head))
 
 import torch
 import math
-import weakref
+import numbers
 from typing import Optional
 
 import cuda.bindings.driver as cuda
@@ -2481,7 +2481,6 @@ class KdaDecodeUCacheFlushKernel:
 # ============================================================================
 
 _CACHE: dict = {}
-_F32_CACHE: dict = {}
 
 # Largest allowed per-step log-decay span T * |lower_bound|. The kernel folds
 # the per-channel decay into the MMA operands, and ktil = k_hat * exp(-cum)
@@ -2492,20 +2491,14 @@ _F32_CACHE: dict = {}
 MAX_LOG_DECAY_SPAN = 80.0
 
 
-def _cached_f32(t):
-    """Cast-cache the per-layer constant A_log / dt_bias to contiguous fp32,
-    keyed by source-tensor identity (weakref-evicted; see the GDN kernel's
-    _cached_bf16 for the data_ptr-staleness rationale). Must be called on the
-    caller's persistent tensor, never on a per-call view or temporary."""
+def _as_f32(t):
+    """A_log / dt_bias as contiguous fp32: the caller's tensor when it already is one
+    (no copy), else a conversion made on every call -- never cached, so an in-place
+    update of the source is always seen, and under CUDA-graph capture the conversion
+    is recorded and re-runs on every replay."""
     if t.dtype == torch.float32 and t.is_contiguous():
         return t
-    key = id(t)
-    c = _F32_CACHE.get(key)
-    if c is None:
-        c = t.to(torch.float32).contiguous()
-        _F32_CACHE[key] = c
-        weakref.finalize(t, _F32_CACHE.pop, key, None)
-    return c
+    return t.to(torch.float32).contiguous()
 
 
 def _check(cond: bool, msg: str) -> None:
@@ -2528,8 +2521,9 @@ def _validate_device_ranges(
     the graph-replay contract is that the caller only replays with inputs
     that passed these checks eagerly.
     """
-    if torch.cuda.is_current_stream_capturing():
-        return
+    with torch.cuda.device(initial_state_indices.device):
+        if torch.cuda.is_current_stream_capturing():
+            return
     # Rows sharing a slot would run unsynchronized CTAs against the same
     # pool state and ring rows (concurrent appends, double folds), so
     # non-negative slots must be unique; -1 padding may repeat.
@@ -2666,7 +2660,11 @@ def kda_delta_rule_mtp_ucache_flush(
       routes T outside {4, 8} to UMMA and raises ``NotImplementedError`` when
       UMMA is unavailable.
     - ``output`` (optional): [B, T, H, V] on the inputs' device; any dtype and
-      strides (a non-bf16 or strided ``output`` receives the live rows by copy).
+      non-overlapping strides (a non-bf16, strided or unaligned ``output`` receives the
+      live rows by copy).
+    - ``initial_state_source`` and the rings start at 16-byte-aligned addresses
+      (written in place); misaligned read-only inputs are copied.
+    - ``flush_min``: an integer.
     - ``initial_state_indices``: [B] int32, each -1 (padded row: the CTA
       retires, its output row is left untouched) or a slot in [0, pool);
       non-negative slots must be unique.
@@ -2693,10 +2691,9 @@ def kda_delta_rule_mtp_ucache_flush(
       outputs stay bf16 (fp32 g ring); only the pool and the readout operand are
       fp16. The pool saturates to +-Inf where a folded value exceeds 65504 (round to
       nearest and stochastic rounding alike; no satfinite), so keep |S| well below it.
-      The fp16 readout operand [k; q] e^{G_P} goes subnormal once every channel has
-      decayed (max_c G_P[c] < ~-10); with a large state that adds up to
-      ~3.4e-7 max|S| absolute error to the verify outputs (negligible for |S| <= ~100,
-      6e-4 at |S| ~ 3000).
+      The fp16 readout operand [k; q] e^{G_P} is stored scaled by an exact power of two
+      (2^14 at the default scale), so strongly decayed states keep their readout term;
+      only entries below 2^-38 still flush to zero (at most ~3e-5 absolute per output).
     - ``stochastic_rounding`` (fp16 pool, UMMA only): ``None`` / ``"none"`` (round
       to nearest, ``rand_seed`` not read), ``"philox"`` (Philox4x32 with
       ``philox_rounds`` rounds, key = ``rand_seed``, counter = flat pool offset of
@@ -2820,15 +2817,13 @@ def kda_delta_rule_mtp_ucache_flush(
             "rand_seed must be a single-element int64 CUDA tensor on the inputs' device.",
         )
 
-    # A_log [H] fp32; dt_bias [H*K] fp32 (accept [H, K] and flatten). Cast
-    # the caller's persistent tensor BEFORE reshaping so the cache key is
-    # stable (a reshape is a fresh object every call).
+    # A_log [H] fp32; dt_bias [H*K] fp32 (accept [H, K] and flatten).
     _check(A_log.numel() == HV, f"A_log must have H={HV} elements.")
     _check(
         dt_bias.numel() == HV * K_dim, f"dt_bias must have H*K={HV * K_dim} elements."
     )
-    A_log = _cached_f32(A_log)
-    dt_bias = _cached_f32(dt_bias).reshape(-1)
+    A_log = _as_f32(A_log)
+    dt_bias = _as_f32(dt_bias).reshape(-1)
 
     def _inner_dense(t: torch.Tensor, name: str) -> bool:
         dense_inner = torch.empty(t.shape[1:], device="meta").stride()
@@ -2937,6 +2932,17 @@ def kda_delta_rule_mtp_ucache_flush(
     _fm_cap = min(w_ring - T_in + 1, RING_SLOTS - 2 * T_in + 1)
     if flush_min is None:
         flush_min = _fm_cap  # lazy: flush exactly when the window overflows
+    # One integer threshold for the kernel's fold decision and the cursor commit below
+    # (a fractional value would be truncated by the launch but not by the commit).
+    _check(
+        not isinstance(flush_min, bool)
+        and (
+            isinstance(flush_min, numbers.Integral)
+            or (isinstance(flush_min, float) and flush_min.is_integer())
+        ),
+        f"flush_min must be an integer; got {flush_min!r}.",
+    )
+    flush_min = int(flush_min)
     _check(
         1 <= flush_min <= _fm_cap,
         f"flush_min={flush_min} out of range [1, {_fm_cap}] for T={T_in}, "
@@ -2964,6 +2970,36 @@ def kda_delta_rule_mtp_ucache_flush(
     g = g.contiguous()
     b = b.contiguous()
 
+    # Both kernels load q / k / v / g and the pool / rings / output with 16-byte vector,
+    # bulk and TMA accesses from the tensors' base addresses (rows are 16-byte multiples),
+    # so every base must be 16-byte aligned. Read-only inputs that are not (a contiguous
+    # view starting mid-allocation) are copied to aligned storage; buffers the kernel
+    # writes in place are rejected instead of redirecting their writes to a copy.
+    def _aligned(t: torch.Tensor) -> bool:
+        return t.data_ptr() % 16 == 0
+
+    def _aligned_copy(t: torch.Tensor) -> torch.Tensor:
+        return t if _aligned(t) else t.clone()
+
+    q, k, v, g, b = (_aligned_copy(t) for t in (q, k, v, g, b))
+    A_log, dt_bias = _aligned_copy(A_log), _aligned_copy(dt_bias)
+    initial_state_indices = _aligned_copy(initial_state_indices)
+    for name, t in (
+        ("initial_state_source", h0),
+        ("k_cache", k_cache),
+        ("u_cache", u_cache),
+        ("g_cache", g_cache),
+    ):
+        _check(
+            _aligned(t),
+            f"{name} must start at a 16-byte-aligned address (the kernels write it in "
+            f"place with 16-byte vector / TMA stores); got data_ptr % 16 == "
+            f"{t.data_ptr() % 16}.",
+        )
+
+    # the kernels read the cursors; the commit below updates the caller's tensors
+    hist_len_k = hist_len if _aligned(hist_len) else hist_len.clone()
+    cache_base_k = cache_base if _aligned(cache_base) else cache_base.clone()
     if output is not None:
         # Checked before any launch: the final masked copy into a non-aliasable
         # ``output`` runs after the rings and cursors are updated.
@@ -2971,12 +3007,18 @@ def kda_delta_rule_mtp_ucache_flush(
             output.device == dev,
             f"output must be on the inputs' device {dev}; got {output.device}.",
         )
+        _check(
+            torch._debug_has_internal_overlap(output) != 1,
+            "output must not overlap itself (e.g. an expanded / stride-0 view): the "
+            "kernel's rows are copied into it.",
+        )
     _out_aliased = False
     if (
         output is not None
         and output.shape == (B, T_in, HV, V_dim)
         and output.dtype == IO_TORCH
         and output.is_contiguous()
+        and _aligned(output)
     ):
         out_t = output
         _out_aliased = True
@@ -3053,12 +3095,12 @@ def kda_delta_rule_mtp_ucache_flush(
             k_cache,
             u_cache,
             g_cache,
-            hist_len,
-            cache_base,
+            hist_len_k,
+            cache_base_k,
             out_t,
             float(scale),
             float(lower_bound),
-            int(flush_min),
+            flush_min,
             int(w_ring),
             _state_f16,
             {
@@ -3136,15 +3178,15 @@ def kda_delta_rule_mtp_ucache_flush(
             mk_dyn(k_cache),
             mk_dyn(u_cache),
             mk_dyn(g_cache),
-            mk_dyn(hist_len),
-            mk_dyn(cache_base),
+            mk_dyn(hist_len_k),
+            mk_dyn(cache_base_k),
             mk_dyn(out_t),
             scale,
             float(lower_bound),
             HV,
             V_dim,
             H,
-            int(flush_min),
+            flush_min,
             stream,
         ]
 

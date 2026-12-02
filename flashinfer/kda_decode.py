@@ -1130,7 +1130,8 @@ def kda_delta_rule_mtp_ucache_flush(
         ``[B]`` int32 ring fill level in ``[0, min(w_ring, 32 - T)]`` and
         window origin in ``[0, 32)``.
     flush_min : int, optional
-        Fold threshold; defaults to ``min(w_ring - T + 1, 33 - 2T)``.
+        Fold threshold, an integer (a fractional value raises ``ValueError``);
+        defaults to ``min(w_ring - T + 1, 33 - 2T)``.
     restart_hist_on_flush : bool
         ``True`` commits the ring cursors in place after the launch;
         ``False`` leaves the commit to the caller (serving, where several
