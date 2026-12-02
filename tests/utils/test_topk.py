@@ -4315,3 +4315,120 @@ if __name__ == "__main__":
     test_compare_with_sglang_style_prefill_mode(8, 4096, 256)
 
     print("\nAll tests passed!")
+
+
+# ===================== SM90 sampled top-512 (top_k_ragged_transform) =====================
+# On SM90, k == 512 calls without deterministic / tie_break run the sampled-threshold
+# kernel of flashinfer.topk_varlen.kernels.sampled_topk_sm90 (forced here with
+# FLASHINFER_TOPK_ALGO="sampled"). The selected set must hold exactly the top-512 values
+# (as a multiset); the order and the choice among exact ties at the cutoff are free.
+
+
+def _require_sampled_topk_sm90():
+    if get_compute_capability(torch.device("cuda"))[0] != 9:
+        pytest.skip("the sampled top-512 kernel runs on SM90")
+    from flashinfer.cute_dsl.availability import is_cute_dsl_available
+
+    if not is_cute_dsl_available():
+        pytest.skip("the sampled top-512 kernel needs the CuTe DSL")
+
+
+def _sampled_case(kind, gen):
+    rows, width = (32, 200000) if kind == "long_rows" else (64, 40000)
+    x = torch.randn(rows, width, generator=gen, device="cuda")
+    if kind == "all_negative":
+        x = -x.abs() - 1.0
+    elif kind == "relu_sums":
+        x = x.relu() * 3
+    elif kind == "heavy_ties":
+        x = torch.randint(-3, 4, (rows, width), generator=gen, device="cuda").float()
+    elif kind == "all_equal":
+        x = torch.zeros(rows, width, device="cuda")
+    elif kind == "neg_inf":
+        x[:, ::3] = -float("inf")
+    elif kind == "signed_zeros":
+        x[:, ::2] = -0.0
+    elif kind == "clustered":
+        x[:, 100:700] += 50
+    elif kind == "monotone":
+        x = torch.arange(width, device="cuda").float().repeat(rows, 1)
+    elif kind == "monotone_desc":
+        x = -torch.arange(width, device="cuda").float().repeat(rows, 1)
+    lengths = torch.randint(
+        1000 if kind == "clustered" else 1,
+        width,
+        (rows,),
+        generator=gen,
+        device="cuda",
+        dtype=torch.int32,
+    )
+    if kind == "long_rows":
+        lengths.fill_(width)
+    elif kind != "clustered":
+        lengths[:6] = torch.tensor([0, 1, 511, 512, 513, width], dtype=torch.int32)
+    return x, lengths
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "randn",
+        "all_negative",
+        "relu_sums",
+        "heavy_ties",
+        "all_equal",
+        "neg_inf",
+        "signed_zeros",
+        "clustered",
+        "monotone",
+        "monotone_desc",
+        "long_rows",
+    ],
+)
+@pytest.mark.parametrize("with_row_starts", [False, True])
+def test_sampled_topk_sm90_ragged_transform(kind, with_row_starts, set_topk_algo):
+    _require_sampled_topk_sm90()
+    k = 512
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    x, lengths = _sampled_case(kind, gen)
+    rows, width = x.shape
+    starts = None
+    if with_row_starts:
+        starts = torch.randint(
+            0, 1000, (rows,), generator=gen, device="cuda", dtype=torch.int32
+        )
+        lengths = torch.minimum(lengths, width - starts)
+    offsets = torch.arange(rows, device="cuda", dtype=torch.int32) * 7 - 50
+    set_topk_algo("sampled")
+    assert flashinfer.topk.can_use_sampled_topk_sm90("sampled", x, k, False, 0)
+    out = flashinfer.top_k_ragged_transform(x, offsets, lengths, k, row_starts=starts)
+    st = torch.zeros_like(lengths) if starts is None else starts
+    for r in range(rows):
+        n, s0, o = int(lengths[r]), int(st[r]), int(offsets[r])
+        m = min(max(n, 0), k)
+        assert (out[r, m:] == -1).all(), f"row {r}: padding"
+        sel = (out[r, :m] - o).long()
+        assert ((sel >= 0) & (sel < max(n, 1))).all() and sel.unique().numel() == m
+        if n <= k:
+            assert torch.equal(sel.sort().values, torch.arange(m, device="cuda"))
+            continue
+        row = x[r, s0 : s0 + n]
+        want = torch.topk(row, k).values.sort().values
+        assert torch.equal(row[sel].sort().values, want), f"row {r}: values"
+
+
+def test_sampled_topk_sm90_dispatch():
+    _require_sampled_topk_sm90()
+    use = flashinfer.topk.can_use_sampled_topk_sm90
+    x = torch.zeros(64, 4096, device="cuda")
+    assert use(None, x, 512, False, flashinfer.TopKTieBreak.NONE)
+    assert not use(None, x, 256, False, flashinfer.TopKTieBreak.NONE)
+    assert not use(None, x, 512, True, flashinfer.TopKTieBreak.NONE)
+    assert not use(None, x, 512, False, flashinfer.TopKTieBreak.SMALL)
+    assert not use("cub", x, 512, False, flashinfer.TopKTieBreak.NONE)
+    assert not use(None, x[:4], 512, False, flashinfer.TopKTieBreak.NONE)  # few rows
+    assert use("sampled", x[:4], 512, False, flashinfer.TopKTieBreak.NONE)
+    assert not use(None, x.half(), 512, False, flashinfer.TopKTieBreak.NONE)
+    assert not use(
+        None, x[:, 1:], 512, False, flashinfer.TopKTieBreak.NONE
+    )  # unaligned
