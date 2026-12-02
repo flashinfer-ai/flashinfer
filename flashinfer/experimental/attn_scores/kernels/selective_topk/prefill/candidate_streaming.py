@@ -12,7 +12,7 @@
 """Exact radix fallback traversing physical candidate banks directly."""
 import cutlass
 import cutlass.cute as cute
-from .selection import score_key, candidate_score, candidate_index
+from .selection import score_key, candidate_score, candidate_logit, candidate_index
 
 @cute.jit
 def stream_key(entry,dtype:cutlass.Constexpr,packed:cutlass.Constexpr):
@@ -23,7 +23,9 @@ def stream_key(entry,dtype:cutlass.Constexpr,packed:cutlass.Constexpr):
     return key
 
 @cute.jit
-def select_stream(row,tid,source,n,required,hist,out,k:cutlass.Constexpr,dtype:cutlass.Constexpr,threads:cutlass.Constexpr=512,barrier_id:cutlass.Constexpr=13,banks:cutlass.Constexpr=8):
+def select_stream(row,tid,source,n,required,hist,out,k:cutlass.Constexpr,dtype:cutlass.Constexpr,threads:cutlass.Constexpr=512,barrier_id:cutlass.Constexpr=13,banks:cutlass.Constexpr=8,vals=None,values:cutlass.Constexpr=False):
+    # With ``values``, ``vals`` is the [rows, k] score tensor in ``dtype``; every
+    # emitted index gets its candidate score at the same slot, padding gets -inf.
     bank_threads=threads//banks
     # The radix width must match log2(threads); 128-thread callers use four banks.
     radix_bits=7 if cutlass.const_expr(threads==128) else 8 if cutlass.const_expr(threads==256) else 9
@@ -96,7 +98,9 @@ def select_stream(row,tid,source,n,required,hist,out,k:cutlass.Constexpr,dtype:c
         cute.arch.barrier(barrier_id=barrier_id,number_of_threads=threads)
     if tid==0:
         hist[0]=0;hist[1]=above
-    for i in cutlass.range(required+tid,k,threads):out[row,i]=-1
+    for i in cutlass.range(required+tid,k,threads):
+        out[row,i]=-1
+        if cutlass.const_expr(values):vals[row,i]=dtype(float('-inf'))
     cute.arch.barrier(barrier_id=barrier_id,number_of_threads=threads)
     for base in cutlass.range(0,count,bank_threads):
         offset=base+local;entry=source.element_type(0);key=cutlass.Uint32(0xFFFFFFFF)
@@ -113,7 +117,10 @@ def select_stream(row,tid,source,n,required,hist,out,k:cutlass.Constexpr,dtype:c
         if strict:
             pos=strict_base+cutlass.Int32(cute.arch.popc(ms&lower))
             out[row,pos]=candidate_index(entry,source.element_type==cutlass.Int32)
+            if cutlass.const_expr(values):vals[row,pos]=candidate_logit(entry,dtype,source.element_type==cutlass.Int32)
         if tie:
             pos=tie_base+cutlass.Int32(cute.arch.popc(mt&lower))
-            if pos<required:out[row,pos]=candidate_index(entry,source.element_type==cutlass.Int32)
+            if pos<required:
+                out[row,pos]=candidate_index(entry,source.element_type==cutlass.Int32)
+                if cutlass.const_expr(values):vals[row,pos]=candidate_logit(entry,dtype,source.element_type==cutlass.Int32)
     cute.arch.barrier(barrier_id=barrier_id,number_of_threads=threads)

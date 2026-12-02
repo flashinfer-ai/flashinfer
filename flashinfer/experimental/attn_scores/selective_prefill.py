@@ -60,6 +60,9 @@ class _CapacitySelectiveTopKPlan:
         logits_dtype=torch.float32,
         weights_dtype=torch.float32,
         model_config=None,
+        return_logits=False,
+        ordered=False,
+        paired_head_sum=False,
     ):
         if num_heads not in (4, 32, 64) or head_dim != 128:
             raise ValueError("backend='cutedsl' supports H4/H32/H64 and head_dim=128")
@@ -75,8 +78,10 @@ class _CapacitySelectiveTopKPlan:
             )
         if weights_dtype not in (torch.float32, torch.bfloat16):
             raise ValueError("cutedsl weights_dtype must be float32 or bfloat16")
-        if top_k not in (512, 1024, 2048):
-            raise ValueError("backend='cutedsl' supports top_k=512/1024/2048")
+        if top_k not in (512, 1024, 2048, 4096, 8192, 16384):
+            raise ValueError(
+                "backend='cutedsl' supports top_k=512/1024/2048/4096/8192/16384"
+            )
         from .indexer_config import resolve_model_config
 
         model_config = resolve_model_config(
@@ -159,9 +164,57 @@ class _CapacitySelectiveTopKPlan:
         )
         self._state.q_scale = self._q_scale
         self._state.q_scale_input = self._q_scale
-        self._selected = torch.full(
-            (max_chunk_size, top_k), -1, device=device, dtype=torch.int32
-        )
+        self._return_logits = bool(return_logits)
+        if self._return_logits:
+            if qkv_dtype != "mxfp8" or num_heads != 64 or model_config in (
+                "DS-V4-Flash",
+                "DS-V4-Pro",
+            ):
+                raise ValueError(
+                    "return_logits supports H64 MXFP8 without a DS-V4 policy"
+                )
+            # The selector and the recovery stage address scores and lengths
+            # relative to the index block, so all three share one allocation.
+            words = max_chunk_size * top_k
+            self._selected_block = torch.empty(
+                2 * words + max_chunk_size, device=device, dtype=torch.int32
+            )
+            self._selected = self._selected_block[:words].view(max_chunk_size, top_k)
+            self._selected.fill_(-1)
+            self._logits = (
+                self._selected_block[words : 2 * words]
+                .view(logits_dtype)[:words]
+                .view(max_chunk_size, top_k)
+            )
+            self._logits.fill_(float("-inf"))
+            self._lengths = self._selected_block[2 * words :]
+            self._lengths.zero_()
+        else:
+            self._logits = self._lengths = None
+            self._selected = torch.full(
+                (max_chunk_size, top_k), -1, device=device, dtype=torch.int32
+            )
+        self._paired_head_sum = bool(paired_head_sum)
+        if self._paired_head_sum and (
+            qkv_dtype not in ("mxfp4", "mxfp8")
+            or self._math_mode != "relu_strict"
+            or num_heads != 64
+        ):
+            raise ValueError(
+                "paired_head_sum requires H64 MXFP4 or MXFP8 inputs with relu_strict"
+            )
+        # Ascending indices: the engine orders its staging rows into the
+        # tensors above and reports each row's valid length.
+        self._ordered = bool(ordered)
+        if self._ordered:
+            from .kernels.selective_topk.prefill.order_topk import MAX_KEYS
+
+            if num_keys > MAX_KEYS:
+                raise ValueError(f"ordered supports at most {MAX_KEYS} keys")
+            if self._lengths is None:
+                self._lengths = torch.zeros(
+                    max_chunk_size, device=device, dtype=torch.int32
+                )
         self._repair_error = torch.zeros(1, device=device, dtype=torch.int32)
         self._starts = torch.zeros(max_chunk_size, device=device, dtype=torch.int32)
         self._ends = torch.zeros_like(self._starts)
@@ -296,6 +349,18 @@ class _CapacitySelectiveTopKPlan:
                         _score_ends=self._score_ends,
                         # Validate live rows/scales on replay; capacity padding is inactive.
                         _validate_numerics=False,
+                        # The metadata kernel publishes start = 0 for live rows
+                        # and start = end for inactive ones.
+                        _prefix_rows=True,
+                        values=self._return_logits,
+                        out_values=self._logits,
+                        out_lengths=self._lengths,
+                        ordered=self._ordered,
+                        _filter_config=(
+                            {"flex_reduction": True}
+                            if self._paired_head_sum
+                            else None
+                        ),
                     )
                     self._template_engine = engine
                     self._template_keys, self._template_scales = keys, self._k_scale
@@ -467,6 +532,42 @@ class _CapacitySelectiveTopKPlan:
             q, weights, kv_fused, copies, key, k_scale=k_scale, out=out
         )
 
+    @staticmethod
+    def _limit_order_stage(engine, rows):
+        """Order only the supplied rows; capacity rows beyond them are never read back."""
+        # A zero-row step still needs a launchable grid; row 0 is never read back.
+        rows = max(rows, 1)
+        if getattr(engine, "_order_rows", None) == rows:
+            return
+        from dataclasses import replace
+        from cutlass import testing
+
+        name, stage = engine.stages[-1]
+        if name != "K5":
+            raise RuntimeError("the ordering stage must be the last stage")
+        if getattr(engine, "_order_full", None) is None:
+            engine._order_full = tuple(stage.arguments.args)
+        args = tuple(tensor[:rows] for tensor in engine._order_full)
+        engine.stages[-1] = (name, replace(stage, arguments=testing.JitArguments(*args)))
+        engine._order_rows = rows
+
+    def _output_rows(self):
+        return getattr(self, "_supplied_rows", self._capacity.max_chunk_size)
+
+    @property
+    def logits(self) -> torch.Tensor:
+        if not self._return_logits:
+            raise RuntimeError("construct the wrapper with return_logits=True")
+        return self._logits[: self._output_rows()]
+
+    @property
+    def valid_lengths(self) -> torch.Tensor:
+        if self._lengths is None:
+            raise RuntimeError(
+                "construct the wrapper with return_logits=True or ordered=True"
+            )
+        return self._lengths[: self._output_rows()]
+
     @property
     def top_k(self) -> int:
         return self._top_k
@@ -603,6 +704,8 @@ class _CapacitySelectiveTopKPlan:
             self._state.stage_payload(q, weights, copies)
             self._check_caller_capture(capturing, "layer payload copies")
             self._prepare_layer_inputs(kv_fused, key)
+            if self._ordered:
+                self._limit_order_stage(self._engine, q.shape[0])
             self._engine.run()
             self._check_caller_capture(capturing, "layer execution")
             if out is not None and out.data_ptr() != selected.data_ptr():

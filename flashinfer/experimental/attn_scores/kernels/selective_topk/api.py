@@ -28,10 +28,10 @@ class ThrowawayTopK:
     Raw callers must maintain these bounds on every run; they are not checked
     on the host. The public wrapper validates and constructs them in its plan."""
     def __init__(self,q,k,weights,starts,ends,*,k_scale=None,q_scale=None,
-                 top_k=2048,logits_dtype=torch.float32,phase='prefill',capacity=None,_filter_config=None,model_config=None, pdl=True, math_mode='relu_strict', out=None, _score_ends=None, compression_ratio=None, _validate_numerics=True):
+                 top_k=2048,logits_dtype=torch.float32,phase='prefill',capacity=None,_filter_config=None,model_config=None, pdl=True, math_mode='relu_strict', out=None, _score_ends=None, compression_ratio=None, _validate_numerics=True, _prefix_rows=False, values=False, out_values=None, out_lengths=None, ordered=False):
         self.pdl = bool(pdl)
         if phase != 'prefill':raise ValueError('only prefill is supported')
-        if top_k not in (512,1024,2048):raise ValueError('top_k must be 512/1024/2048')
+        if top_k not in (512,1024,2048,4096,8192,16384):raise ValueError('top_k must be 512/1024/2048/4096/8192/16384')
         if logits_dtype not in (torch.float16,torch.bfloat16,torch.float32):raise ValueError('unsupported logits dtype')
         if q.dtype not in (torch.float8_e4m3fn,torch.int8,torch.uint8):raise ValueError('Q must be E4M3 or packed MXFP4 bytes')
         self.qkv_dtype=('mxfp8' if q_scale is not None else 'fp8') if q.dtype==torch.float8_e4m3fn else 'mxfp4'
@@ -86,7 +86,7 @@ class ThrowawayTopK:
             compression_ratio = MODEL_CONFIGS[model_config][3] if model_config is not None else 1
         from .prefill.api import ThrowawayTopK as PrefillTopK
         backend=PrefillTopK(q,k,weights,starts,ends,k_scale=k_scale,q_scale=q_scale,
-            top_k=top_k,logits_dtype=logits_dtype,phase=phase,capacity=capacity,_filter_config=_filter_config, pdl=self.pdl, math_mode=math_mode, out=out,_score_ends=_score_ends,_validate_numerics=_validate_numerics,compression_ratio=compression_ratio)
+            top_k=top_k,logits_dtype=logits_dtype,phase=phase,capacity=capacity,_filter_config=_filter_config, pdl=self.pdl, math_mode=math_mode, out=out,_score_ends=_score_ends,_validate_numerics=_validate_numerics,compression_ratio=compression_ratio,_prefix_rows=_prefix_rows,values=values,out_values=out_values,out_lengths=out_lengths,ordered=ordered)
         self.__dict__.update(backend.__dict__)
         self._backend=backend
 

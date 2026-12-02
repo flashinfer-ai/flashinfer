@@ -1117,26 +1117,49 @@ def _check_selective_capacity_padding(
 
 
 @pytest.mark.parametrize(
-    "encoding,math_mode,logits_dtype,weights_dtype,heads,top_k",
+    "encoding,math_mode,logits_dtype,weights_dtype,heads,top_k,keys",
     [
-        ("mxfp8", "relu_strict", torch.float32, torch.float32, 64, 512),
-        ("mxfp8", "relu_strict", torch.bfloat16, torch.bfloat16, 64, 512),
-        ("fp8", "relu_strict", torch.float16, torch.bfloat16, 64, 512),
-        ("fp8", "native_bf16", torch.bfloat16, torch.bfloat16, 64, 512),
-        ("fp8", "native_fp16", torch.float16, torch.bfloat16, 64, 512),
-        ("mxfp8", "native_fp16", torch.float16, torch.bfloat16, 4, 1024),
-        ("mxfp8", "native_bf16", torch.bfloat16, torch.bfloat16, 32, 2048),
-        ("mxfp4", "native_fp16", torch.float16, torch.bfloat16, 4, 1024),
-        ("mxfp4", "native_bf16", torch.bfloat16, torch.bfloat16, 32, 2048),
-        ("fp8", "relu_strict", torch.float32, torch.bfloat16, 4, 1024),
+        ("mxfp8", "relu_strict", torch.float32, torch.float32, 64, 512, 4096),
+        ("mxfp8", "relu_strict", torch.bfloat16, torch.bfloat16, 64, 512, 4096),
+        ("fp8", "relu_strict", torch.float16, torch.bfloat16, 64, 512, 4096),
+        ("fp8", "native_bf16", torch.bfloat16, torch.bfloat16, 64, 512, 4096),
+        ("fp8", "native_fp16", torch.float16, torch.bfloat16, 64, 512, 4096),
+        ("mxfp8", "native_fp16", torch.float16, torch.bfloat16, 4, 1024, 4096),
+        ("mxfp8", "native_bf16", torch.bfloat16, torch.bfloat16, 32, 2048, 4096),
+        ("mxfp4", "native_fp16", torch.float16, torch.bfloat16, 4, 1024, 4096),
+        ("mxfp4", "native_bf16", torch.bfloat16, torch.bfloat16, 32, 2048, 4096),
+        ("fp8", "relu_strict", torch.float32, torch.bfloat16, 4, 1024, 4096),
+        # top_k above 2048. H64 FP8 with FP32 logits takes the dense route up to
+        # 2 K + 4096 keys and the sampled route beyond; every other combination runs
+        # the generic chain. The sixteen (six for MXFP4) distinct key values tie
+        # heavily at the k-th score, which also drives the K4 recovery.
+        ("fp8", "relu_strict", torch.float32, torch.float32, 64, 4096, 8192),
+        ("fp8", "relu_fast", torch.float32, torch.float32, 64, 4096, 16384),
+        ("fp8", "relu_fast", torch.float32, torch.float32, 64, 8192, 16384),
+        ("fp8", "relu_strict", torch.bfloat16, torch.bfloat16, 64, 4096, 16384),
+        ("fp8", "relu_strict", torch.float16, torch.float32, 64, 8192, 16384),
+        ("fp8", "native_bf16", torch.bfloat16, torch.bfloat16, 64, 4096, 16384),
+        ("fp8", "native_fp16", torch.float16, torch.bfloat16, 64, 4096, 16384),
+        ("mxfp8", "relu_strict", torch.float32, torch.float32, 64, 4096, 16384),
+        ("mxfp4", "relu_fast", torch.float32, torch.float32, 64, 4096, 16384),
+        ("fp8", "relu_strict", torch.float32, torch.float32, 32, 4096, 16384),
+        ("fp8", "relu_strict", torch.float32, torch.bfloat16, 4, 4096, 16384),
+        ("mxfp4", "native_bf16", torch.bfloat16, torch.bfloat16, 32, 4096, 16384),
+        ("mxfp8", "native_fp16", torch.float16, torch.bfloat16, 4, 4096, 16384),
+        # the sampled H64 chain at the largest top_k, and generic chains above 4096
+        ("fp8", "relu_fast", torch.float32, torch.float32, 64, 16384, 65536),
+        ("fp8", "relu_strict", torch.float32, torch.float32, 32, 8192, 32768),
+        ("fp8", "relu_strict", torch.float32, torch.float32, 32, 16384, 65536),
+        ("mxfp4", "relu_fast", torch.float32, torch.float32, 64, 8192, 32768),
+        ("fp8", "relu_strict", torch.float32, torch.bfloat16, 4, 8192, 32768),
     ],
 )
 def test_cutedsl_precision_modes_against_oracle(
-    encoding, math_mode, logits_dtype, weights_dtype, heads, top_k
+    encoding, math_mode, logits_dtype, weights_dtype, heads, top_k, keys
 ):
     """Exactly representable operands expose block scaling and lowp accumulation."""
     _blackwell()
-    rows, keys = 64, 4096
+    rows = 64
     torch.manual_seed(613)
     q = torch.zeros((rows, heads, 128), device="cuda", dtype=torch.float32)
     q[:, :, 0] = 1

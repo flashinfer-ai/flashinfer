@@ -20,8 +20,13 @@ from .selection import (bits32, candidate_index, candidate_score, emit_selected,
 def select(row, tid, source, start, end, rank, hist, scalars, out, thresholds,
            k: cutlass.Constexpr, kind: cutlass.Constexpr, dtype: cutlass.Constexpr,
            packed: cutlass.Constexpr, threshold_only: cutlass.Constexpr = False,
-           cache_size: cutlass.Constexpr = 0, threads:cutlass.Constexpr=256):
-    """Exact four-byte radix threshold and tie-aware unsorted selection, threads threads."""
+           cache_size: cutlass.Constexpr = 0, threads:cutlass.Constexpr=256,
+           vals=None, values: cutlass.Constexpr = False):
+    """Exact four-byte radix threshold and tie-aware unsorted selection, threads threads.
+
+    With ``values``, ``vals`` [rows, k] receives the score of every emitted
+    index (dense sources only) and -inf padding.
+    """
     i = cutlass.Int32(0)
     key = cutlass.Uint32(0xFFFFFFFF)
     if cutlass.const_expr(cache_size > 0):
@@ -81,6 +86,8 @@ def select(row, tid, source, start, end, rank, hist, scalars, out, thresholds,
     else:
         for i in cutlass.range(tid, k, threads):
             out[row, i] = -1
+            if cutlass.const_expr(values):
+                vals[row, i] = dtype(float('-inf'))
         if tid == 0:
             scalars[0] = 0
         subset_barrier(barrier_id=13, number_of_threads=threads)
@@ -88,14 +95,14 @@ def select(row, tid, source, start, end, rank, hist, scalars, out, thresholds,
             if cutlass.const_expr(cache_size > 0):
                 for j in cutlass.range_constexpr(cache_size):
                     i = start + tid + j * threads
-                    emit_selected(cached_keys[j], i < end, pivot, tie, i, row, source, kind, packed, k, scalars, out)
+                    emit_selected(cached_keys[j], i < end, pivot, tie, i, row, source, kind, packed, k, scalars, out, vals, values)
             else:
                 for base in cutlass.range(start, end, threads):
                     i = base + tid
                     key = cutlass.Uint32(0xFFFFFFFF)
                     if i < end:
                         key = read_key(source, row, i, kind, dtype, packed)
-                    emit_selected(key, i < end, pivot, tie, i, row, source, kind, packed, k, scalars, out)
+                    emit_selected(key, i < end, pivot, tie, i, row, source, kind, packed, k, scalars, out, vals, values)
             subset_barrier(barrier_id=13, number_of_threads=threads)
 
 @cute.jit
@@ -361,7 +368,8 @@ def select_or_prepare_retry(row,tid,candidates,counts,starts,ends,hist,scalars,o
 
 @cute.jit
 def finish_recovery(row,tid,candidates,counts,starts,ends,dense,hist,scalars,out,thresholds,
-                    k:cutlass.Constexpr,cap:cutlass.Constexpr,dtype:cutlass.Constexpr,packed:cutlass.Constexpr,sample_storage,threads:cutlass.Constexpr=256):
+                    k:cutlass.Constexpr,cap:cutlass.Constexpr,dtype:cutlass.Constexpr,packed:cutlass.Constexpr,sample_storage,threads:cutlass.Constexpr=256,
+                    vals=None,values:cutlass.Constexpr=False):
     # Reference recovery_sample16: sample -> compact -> reduced exact selection.
     # Wide global banks replace its bounded shared packed16 array.
     length=ends[row]-starts[row];required=min(k,length)
@@ -395,6 +403,6 @@ def finish_recovery(row,tid,candidates,counts,starts,ends,dense,hist,scalars,out
         total+=cute.arch.shuffle_sync_bfly(total,1<<step)
         maximum=max(maximum,cute.arch.shuffle_sync_bfly(maximum,1<<step))
     if (total>=required)&(maximum<=span):
-        select_stream(row,tid,candidates,total,required,hist,out,k,dtype)
+        select_stream(row,tid,candidates,total,required,hist,out,k,dtype,vals,values)
     else:
-        select(row,tid,dense,starts[row],ends[row],required,hist,scalars,out,thresholds,k,'dense',dtype,packed,threads=threads)
+        select(row,tid,dense,starts[row],ends[row],required,hist,scalars,out,thresholds,k,'dense',dtype,packed,threads=threads,vals=vals,values=values)

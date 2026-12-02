@@ -27,7 +27,9 @@ plan(): prefix copy, validation,
 row metadata, scorer schedules, and sampling-metadata refresh.
 
 Layer is one indexer TopK operation for one layer. Full calls
-fp8_paged_mqa_logits followed by top_k_varlen(backend="gvr_2"); selective calls
+fp8_paged_mqa_logits followed by top_k_varlen(backend="gvr_2"), or
+top_k_varlen(backend="auto") for --top-k above 2048, where the fastest exact
+backend depends on the shape (the result key stays full_gvr2); selective calls
 run(), including sampling, candidate publication, selection, and exact repair.
 For L indexer layers, model cost per forward pass is per-step setup + L * layer;
 a standalone single call costs per-step setup + layer.
@@ -770,7 +772,7 @@ class _FullGVR:
                 top_k,
                 next_n=1,
                 compress_ratio=1,
-                backend="gvr_2",
+                backend="gvr_2" if top_k <= 2048 else "auto",
                 return_values=False,
                 out_indices=output,
                 workspace=workspace,
@@ -819,7 +821,7 @@ class _DenseGVR:
                 top_k,
                 next_n=1,
                 compress_ratio=1,
-                backend="gvr_2",
+                backend="gvr_2" if top_k <= 2048 else "auto",
                 return_values=False,
                 out_indices=self.output,
                 workspace=workspace,
@@ -1525,7 +1527,12 @@ def main() -> None:
         help="Measure selective before the Full anchor for a drift-control rerun.",
     )
     parser.add_argument("--batch-size", type=int, default=1)
-    parser.add_argument("--top-k", type=int, choices=(512, 1024, 2048), default=512)
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        choices=(512, 1024, 2048, 4096, 8192, 16384),
+        default=512,
+    )
     parser.add_argument("--compression-ratio", type=int, choices=(1, 4), default=1)
     parser.add_argument("--full-query-tile", type=int)
     parser.add_argument("--kv", type=int, nargs="*", default=ROWS)

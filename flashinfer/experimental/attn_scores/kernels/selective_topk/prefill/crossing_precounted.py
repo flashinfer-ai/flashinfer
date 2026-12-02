@@ -48,9 +48,13 @@ def numeric_bucket(score,lower,inverse_span,bins:cutlass.Constexpr=1024):
 
 
 class Crossing:
-    def __init__(self,k,dtype,shift=15,qblock=2,precounted=False,wide_cache=False,compact=False,packed=False,pro_short=False,exact_ties=False,glm_short=False,glm_mid_bins=False, pdl=False, exhaustive=False, candidate_cols=0):
+    def __init__(self,k,dtype,shift=15,qblock=2,precounted=False,wide_cache=False,compact=False,packed=False,pro_short=False,exact_ties=False,glm_short=False,glm_mid_bins=False, pdl=False, exhaustive=False, candidate_cols=0, open_low=False):
         self.pdl = bool(pdl)
         self.exhaustive = exhaustive
+        # K1 may publish -inf for rows barely wider than K (large top_k). Their
+        # histogram then spans the finite sample minimum it leaves in the
+        # sample row instead of collapsing every candidate into one bucket.
+        self.open_low = bool(open_low)
         self.k,self.dtype,self.shift=k,dtype,shift
         self.packed=packed
         self.exact_ties=exact_ties
@@ -206,6 +210,9 @@ class Crossing:
                     other=cute.arch.shuffle_sync_bfly(upper,1<<step)
                     upper=max(upper,other)
                 cute.arch.barrier(barrier_id=self.barrier_id,number_of_threads=self.threads)
+            if cutlass.const_expr(self.open_low):
+                if threshold_value==float('-inf'):
+                    threshold_value=cutlass.Float32(samples[row,samples.shape[1]-32+1])
             if cutlass.const_expr(self.exhaustive):
                 threshold_value, upper = candidate_bounds(
                     candidates, row, bank, local, bank_count, span, hist,
@@ -472,7 +479,7 @@ class Crossing:
 
 
 @functools.cache
-def compile_selector(k,dtype,shift,signature,qblock=2,precounted=False,wide_cache=False,compact=False,pro_short=False,exact_ties=False,glm_short=False,glm_mid_bins=False, pdl=False, exhaustive=False, candidate_cols=0):
+def compile_selector(k,dtype,shift,signature,qblock=2,precounted=False,wide_cache=False,compact=False,pro_short=False,exact_ties=False,glm_short=False,glm_mid_bins=False, pdl=False, exhaustive=False, candidate_cols=0, open_low=False):
     tensors=[]
     for i,(d,ndim) in enumerate(signature):
         dims=tuple(cute.sym_int() for _ in range(ndim))
@@ -481,5 +488,5 @@ def compile_selector(k,dtype,shift,signature,qblock=2,precounted=False,wide_cach
         else:
             t=cute.runtime.make_fake_compact_tensor(DTYPES[d],dims,stride_order=tuple(reversed(range(ndim))),assumed_align=16)
         tensors.append(t)
-    return cute.compile(Crossing(k,dtype,shift,qblock,precounted,wide_cache,compact,DTYPES[signature[0][0]]==cutlass.Int32,pro_short,exact_ties,glm_short,glm_mid_bins, pdl=pdl, exhaustive=exhaustive, candidate_cols=candidate_cols),*tensors,
+    return cute.compile(Crossing(k,dtype,shift,qblock,precounted,wide_cache,compact,DTYPES[signature[0][0]]==cutlass.Int32,pro_short,exact_ties,glm_short,glm_mid_bins, pdl=pdl, exhaustive=exhaustive, candidate_cols=candidate_cols, open_low=open_low),*tensors,
                         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),options='--enable-tvm-ffi')

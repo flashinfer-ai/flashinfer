@@ -12,7 +12,7 @@
 import functools,torch,cutlass,cutlass.cute as cute
 from ..api import DTYPES
 @functools.cache
-def compile_filter(qkv,k,cap,dtype,sms,signature,safe,epi=8,full_q_blocks=False,heads=64,small_head_large_kv=False,dense_candidates=False,qsa_weights=0,qsa_unit_scale=False,offsets32=False,glm_kv_parts=1,glm_mid_kv=False,dsv4=False,aligned_k=False,glm_integer_period=0,dsv32_short=False,glm_short_tile=False,glm_dual_kv=False,glm_prepare_sf=False,packed_store_enabled=False,glm_mx_tiny=False,q8192_flash_epi=False,q8192_glm_dual_kv=False,q8192_pair_queries=False, pdl=False, native_bf16=False, native_fp16=False, shared_kv_queries=False, shared_fp8_queries=False):
+def compile_filter(qkv,k,cap,dtype,sms,signature,safe,epi=8,full_q_blocks=False,heads=64,small_head_large_kv=False,dense_candidates=False,qsa_weights=0,qsa_unit_scale=False,offsets32=False,glm_kv_parts=1,glm_mid_kv=False,dsv4=False,aligned_k=False,glm_integer_period=0,dsv32_short=False,glm_short_tile=False,glm_dual_kv=False,glm_prepare_sf=False,packed_store_enabled=False,glm_mx_tiny=False,q8192_flash_epi=False,q8192_glm_dual_kv=False,q8192_pair_queries=False, pdl=False, native_bf16=False, native_fp16=False, shared_kv_queries=False, shared_fp8_queries=False, dense_scores=False, flex_reduction=False):
  block_fp8 = qkv == 'mxfp8'
  if block_fp8:qkv = 'mxfp4'
  if native_bf16 and native_fp16:raise ValueError('native modes are mutually exclusive')
@@ -79,6 +79,14 @@ def compile_filter(qkv,k,cap,dtype,sms,signature,safe,epi=8,full_q_blocks=False,
  if native_bf16:attrs.update(native_bf16=True,dsv4_unordered=True)
  if native_fp16:attrs.update(native_fp16=True,dsv4_unordered=True)
  if block_fp8:attrs.update(input_dtype=cutlass.Float8E4M3FN,dsv4_integer_period=0,dsv4_integer_offset=0,dsv4_finite_integer=False)
+ # Dense short-context route for large top_k (H64 FP8, FP32 scores).
+ if dense_scores:
+  if qkv!='fp8' or heads!=64 or dtype!=cutlass.Float32 or GEMM.__module__.rsplit('.',1)[-1]!='fp8_safe_filter':raise ValueError('dense_scores requires the H64 FP8 FP32-logit filter')
+  attrs.update(dense_scores=True)
+ # Flex-mask callers rescore the selection; rank with the reference add tree.
+ if flex_reduction:
+  if GEMM.__module__.rsplit('.',1)[-1]!='fp4_safe_filter':raise ValueError('flex_reduction requires the block-scaled filter')
+  attrs.update(flex_reduction=True)
  weight_dtype = DTYPES[signature[4 if qkv=="mxfp4" else 3][0]]
  if weight_dtype == cutlass.BFloat16:
   if qkv=="fp8":

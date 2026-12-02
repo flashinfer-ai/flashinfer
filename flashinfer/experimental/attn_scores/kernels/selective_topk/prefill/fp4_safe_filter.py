@@ -166,9 +166,11 @@ class FP4PrefillMQALogitsKernel:
         native_bf16: bool = False,
         native_fp16: bool = False,
         input_dtype=cutlass.Float4E2M1FN,
+        flex_reduction: bool = False,
     ):
         # Static FP4 invariants imposed by the TMEM and SMEM layouts below.
         self.pdl = bool(pdl)
+        self.flex_reduction = bool(flex_reduction)
         assert input_dtype in (cutlass.Float4E2M1FN, cutlass.Float8E4M3FN)
         self.input_dtype = input_dtype
         self.native_lowp = bool(native_bf16 or native_fp16)
@@ -1805,7 +1807,7 @@ class FP4PrefillMQALogitsKernel:
                                 reduced=native_add(self.output_dtype,s_acc[0],s_acc[1])
                                 score = native_sum_fp32(self.output_dtype,reduced)
                             else:
-                                score = s_acc[0]+s_acc[1]+s_acc[2]+s_acc[3]
+                                score = head_sum(s_acc, None, self.flex_reduction)
                             if outrow < num_q_tokens:
                                 valid=(kv_pos>=kv_start)&(kv_pos<kv_end)
                                 cursor=publish_bank(score,valid,tau,0,kv_pos,cursor,bank_rows,self.output_dtype,raw_half=self.dsv4_cast,unordered=self.dsv4_unordered,raw_packed=(self.dsv4_packed_store and bank_rows.element_type==cutlass.Int32))
@@ -1861,7 +1863,7 @@ class FP4PrefillMQALogitsKernel:
                                 reduced=native_add(self.output_dtype,s_acc[0],s_acc[1])
                                 score = native_sum_fp32(self.output_dtype,reduced)
                             else:
-                                score = s_acc[0]+s_acc[1]+s_acc[2]+s_acc[3]
+                                score = head_sum(s_acc, None, self.flex_reduction)
                             if outrow < num_q_tokens:
                                 valid=True if cutlass.const_expr(self.dsv4_full_tiles) else (kv_pos>=kv_start)&(kv_pos<kv_end)
                                 cursor=publish_bank(score,valid,tau,0,kv_pos,cursor,bank_rows,self.output_dtype,raw_half=self.dsv4_cast,unordered=self.dsv4_unordered,raw_packed=(self.dsv4_packed_store and bank_rows.element_type==cutlass.Int32))
@@ -1916,7 +1918,7 @@ class FP4PrefillMQALogitsKernel:
                             reduced=native_add(self.output_dtype,s_acc[0],s_acc[1])
                             score = native_sum_fp32(self.output_dtype,reduced)
                         else:
-                            score = s_acc[0]+s_acc[1]+s_acc[2]+s_acc[3]
+                            score = head_sum(s_acc, None, self.flex_reduction)
                         if outrow < num_q_tokens:
                             valid=(kv_pos>=kv_start)&(kv_pos<kv_end)
                             cursor=publish_bank(score,valid,tau,0,kv_pos,cursor,bank_rows,self.output_dtype,raw_half=self.dsv4_cast,unordered=self.dsv4_unordered,raw_packed=(self.dsv4_packed_store and bank_rows.element_type==cutlass.Int32))
@@ -2033,8 +2035,8 @@ class FP4PrefillMQALogitsKernel:
                                                     acc0,acc1=weighted_pair_partial_cached(tTR_rAcc,pair_fragment,glm_weights,
                                                         local0,epi_i*(32//num_epi_subtiles),32//num_epi_subtiles,acc0,acc1,
                                                         self.use_relu_trick,self.weights_prepared,integer_period=(32 if self.top_k==2048 or self.num_groups==2 else 16),integer_width=(4 if self.top_k==2048 or self.num_groups==2 else 2),native_dtype=self.output_dtype if self.native_lowp else None,fp8=False)
-                                                scores[local0]=head_sum(acc0,self.output_dtype if self.native_lowp else None)
-                                                scores[local0+1]=head_sum(acc1,self.output_dtype if self.native_lowp else None)
+                                                scores[local0]=head_sum(acc0,self.output_dtype if self.native_lowp else None,self.flex_reduction)
+                                                scores[local0+1]=head_sum(acc1,self.output_dtype if self.native_lowp else None,self.flex_reduction)
                                     else:
                                         for local_q in cutlass.range_constexpr(self.block_q // (self.num_math_threads//128//self.num_groups)):
                                             slot = query_slot * queries_per_wg + local_q
@@ -2150,8 +2152,8 @@ class FP4PrefillMQALogitsKernel:
                                             acc0,acc1=weighted_pair_partial_cached(tTR_rAcc,pair_fragment,glm_weights,
                                                 local0,epi_i*(32//num_epi_subtiles),32//num_epi_subtiles,acc0,acc1,
                                                 self.use_relu_trick,self.weights_prepared,integer_period=(32 if self.top_k==2048 or self.num_groups==2 else 16),integer_width=(4 if self.top_k==2048 or self.num_groups==2 else 2),native_dtype=self.output_dtype if self.native_lowp else None,fp8=False)
-                                        scores[local0]=head_sum(acc0,self.output_dtype if self.native_lowp else None)
-                                        scores[local0+1]=head_sum(acc1,self.output_dtype if self.native_lowp else None)
+                                        scores[local0]=head_sum(acc0,self.output_dtype if self.native_lowp else None,self.flex_reduction)
+                                        scores[local0+1]=head_sum(acc1,self.output_dtype if self.native_lowp else None,self.flex_reduction)
                             else:
                                 for local_q in cutlass.range_constexpr(self.block_q // (self.num_math_threads//128//self.num_groups)):
                                     slot = query_slot * queries_per_wg + local_q

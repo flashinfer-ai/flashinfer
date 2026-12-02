@@ -34,6 +34,11 @@ class FP8MQATopKWrapper:
     before compression. It defaults to floor(max_context_length / ratio).
     MXFP4 and MXFP8 storage must be padded to a multiple of 256 rows.
 
+    ``top_k`` is 512, 1024, 2048, 4096, 8192 or 16384. Values above 2048 have
+    no named model policy; on the H64 FP8 path with FP32 logits and at most
+    ``2 * top_k + 4096`` physical keys they score densely and select with
+    ``top_k_varlen`` instead of sampling a threshold.
+
     Selective scoring infers its model policy from ``num_heads``, ``head_dim``,
     ``top_k`` and ``compression_ratio``. An optional ``model_config`` name
     must agree with those fields. Explicit Qwen configuration requires weights ``1/sqrt(128)``
@@ -72,6 +77,31 @@ class FP8MQATopKWrapper:
     capture inputs alive until the caller discards its graphs. Calls on a
     wrapper must be serialized. Output is shared int32[Q, top_k] storage with
     request-local indices and -1 padding; ties need not have stable indices.
+
+    ``return_logits=True`` (H64 MXFP8 only) also makes every ``run`` publish
+    the score of each returned index and the number of valid indices per
+    query. Read ``logits`` and ``valid_lengths`` after ``run``; the return
+    value remains the index tensor. Scores are the values the ranking used,
+    in ``logits_dtype``, aligned slot for slot with the indices and padded
+    with -inf; a selected key whose score is NaN ranks, and is published, as
+    -inf. Both tensors
+    are shared storage, overwritten by the next ``run`` like the indices.
+    Queries that see at most ``top_k`` keys take the recovery stage in this
+    mode, because no other stage scores their keys.
+
+    ``ordered=True`` returns each query's indices in ascending order with the
+    -1 padding at the end, and publishes ``valid_lengths``; with
+    ``return_logits`` the scores move with their indices, giving the
+    (ascending indices, lengths, logits) form. Only the order is canonical:
+    which of several keys tied at the cutoff score is selected remains
+    arbitrary and may differ between runs. An extra stage ranks the selected
+    indices with a bitmap over the keys, so it applies to every configuration
+    with at most 524288 stored keys.
+
+    ``paired_head_sum=True`` (H64 MXFP4/MXFP8 with ``relu_strict``) reduces the
+    four FP32 head chains as ``(c0+c2)+(c1+c3)`` instead of left to right. This
+    is the order of cuDNN DSA's dense MXFP8 indexer scores, so the scores this
+    engine ranks by and publishes equal those bit for bit.
     """
 
     is_experimental = True
@@ -96,6 +126,9 @@ class FP8MQATopKWrapper:
         logits_dtype=torch.float32,
         weights_dtype=torch.float32,
         model_config=None,
+        return_logits: bool = False,
+        ordered: bool = False,
+        paired_head_sum: bool = False,
     ):
         if strategy != "selective":
             raise ValueError("continuous TopK supports selective only")
@@ -120,6 +153,9 @@ class FP8MQATopKWrapper:
             logits_dtype=logits_dtype,
             weights_dtype=weights_dtype,
             model_config=model_config,
+            return_logits=return_logits,
+            ordered=ordered,
+            paired_head_sum=paired_head_sum,
         )
         self._capacity_plan = _continuous_plan_type("cutedsl")(**options)
         self._compression_ratio = compression_ratio
@@ -234,6 +270,23 @@ class FP8MQATopKWrapper:
     def input_buffers(self):
         """Stable Q/weight/prefix buffers (plus q_scale for MXFP4/MXFP8)."""
         return self._capacity_plan.input_buffers()
+
+    @property
+    def logits(self):
+        """Scores [Q, top_k] of the indices of the last ``run``, -inf padded.
+
+        Requires ``return_logits=True``. Q is the row count of the last plan.
+        Storage is shared across layers and graph replays.
+        """
+        return self._capacity_plan.logits
+
+    @property
+    def valid_lengths(self):
+        """int32 [Q]: valid indices per query of the last ``run``.
+
+        Requires ``return_logits=True`` or ``ordered=True``.
+        """
+        return self._capacity_plan.valid_lengths
 
     @property
     def strategy(self):

@@ -14,7 +14,7 @@ from cutlass import testing
 from ..api import DTYPES
 from ..mqa_logits_util import KernelLaunch
 @functools.cache
-def _compile_gemm(qkv_dtype,mode,k,cap,packed,dtype,ctas,splits,sample_size,signature,safe_relu,tuning,heads=64,glm_short_recovery=False,glm_mid_idle=False, pdl=False, native_bf16=False, native_fp16=False):
+def _compile_gemm(qkv_dtype,mode,k,cap,packed,dtype,ctas,splits,sample_size,signature,safe_relu,tuning,heads=64,glm_short_recovery=False,glm_mid_idle=False, pdl=False, native_bf16=False, native_fp16=False, emit_values=False, flex_reduction=False):
     block_fp8 = qkv_dtype == 'mxfp8'
     if block_fp8:qkv_dtype = 'mxfp4'
     if native_bf16 and native_fp16:raise ValueError('native modes are mutually exclusive')
@@ -37,6 +37,12 @@ def _compile_gemm(qkv_dtype,mode,k,cap,packed,dtype,ctas,splits,sample_size,sign
     if native_bf16:attrs.update(native_bf16=True)
     if native_fp16:attrs.update(native_fp16=True)
     if block_fp8:attrs.update(input_dtype=cutlass.Float8E4M3FN,num_kv_stages=4)
+    if emit_values:
+        if not block_fp8 or heads != 64:raise ValueError('score output supports H64 MXFP8 recovery only')
+        attrs.update(emit_values=True)
+    if flex_reduction:
+        if GEMM.__module__.rsplit('.',1)[-1]!='fp4_queue_recovery':raise ValueError('flex_reduction requires the block-scaled recovery')
+        attrs.update(flex_reduction=True)
     weight_dtype = DTYPES[signature[4 if qkv_dtype=="mxfp4" else 3][0]]
     if weight_dtype == cutlass.BFloat16:
         if qkv_dtype=="mxfp4":from .fp4_queue_recovery import FP4PrefillMQALogitsKernel as GEMM

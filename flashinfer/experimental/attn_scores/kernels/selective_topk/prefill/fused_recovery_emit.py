@@ -30,7 +30,7 @@ def emit(score,row,col,sample_col,valid,nq,dense,thresholds,counts,candidates,mo
                 span=(candidates.shape[1]-8)//8
                 if hit&(pos<span):candidates[row,8+partition*span+pos]=cutlass.Int64(encode(value,col,dtype,False))
 @cute.jit
-def finish_recovery(row,tid,candidates,counts,starts,ends,dense,hist,scalars,out,thresholds,k:cutlass.Constexpr,cap:cutlass.Constexpr,dtype:cutlass.Constexpr,packed:cutlass.Constexpr,sample_storage,threads:cutlass.Constexpr=256):
+def finish_recovery(row,tid,candidates,counts,starts,ends,dense,hist,scalars,out,thresholds,k:cutlass.Constexpr,cap:cutlass.Constexpr,dtype:cutlass.Constexpr,packed:cutlass.Constexpr,sample_storage,threads:cutlass.Constexpr=256,vals=None,values:cutlass.Constexpr=False):
     lane=cute.arch.lane_idx();total=cutlass.Int32(0)
     if lane<8:total=cutlass.Int32(candidates[row,lane])
     maximum=total
@@ -39,9 +39,9 @@ def finish_recovery(row,tid,candidates,counts,starts,ends,dense,hist,scalars,out
         maximum=max(maximum,cute.arch.shuffle_sync_bfly(maximum,1<<step))
     span=(candidates.shape[1]-8)//8;required=min(k,ends[row]-starts[row])
     if (total>=required)&(maximum<=span):
-        select_stream(row,tid,candidates,total,required,hist,out,k,dtype)
+        select_stream(row,tid,candidates,total,required,hist,out,k,dtype,vals,values)
     else:
-        sampled_fallback(row,tid,candidates,counts,starts,ends,dense,hist,scalars,out,thresholds,k,cap,dtype,packed,sample_storage,threads)
+        sampled_fallback(row,tid,candidates,counts,starts,ends,dense,hist,scalars,out,thresholds,k,cap,dtype,packed,sample_storage,threads,vals,values)
 
 @cute.jit
 def prepare_threshold(row,info,counts,k:cutlass.Constexpr):
