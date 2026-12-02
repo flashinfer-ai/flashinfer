@@ -317,6 +317,8 @@ class BatchInvariantDeepSeekFp8Runner(BatchInvariantFp8BlockRunner):
                 c2 if implemented(c2, H, I, GEMM2_CHAIN) else None,
                 fused,
             )
+            # no lock: an entry is a function of its key, so a clear racing another thread's read or insert only costs
+            # that thread the recomputation
             if len(self._fits) >= 256:
                 self._fits.clear()
             self._fits[key] = fit
@@ -378,6 +380,7 @@ class BatchInvariantDeepSeekFp8Runner(BatchInvariantFp8BlockRunner):
             config2=c2,
             fuse_quant=fused,
             plan=tuple(inputs[_OUT + 1 :]) or None,
+            # `pack_inputs` returns the base's list subclass, which carries the packed mode's flag (a plain list: False)
             w_round=getattr(inputs, "w_round", False),
         )
         return out
