@@ -224,36 +224,92 @@ __global__ void chunk_state_kernel(
   }
 }
 
+template <bool kFuseCumsum>
 __global__ void chunk_state_tc_kernel(
     const __nv_bfloat16* __restrict__ x,  // [batch, seq_len, nheads, dDim]
     const __nv_bfloat16* __restrict__ B,  // [batch, seq_len, ngroups, nDim]
-    const float* __restrict__ dt_proc,    // [batch, nheads, nchunks, 128]
-    const float* __restrict__ dA_cs,      // [batch, nheads, nchunks, 128]
+    const float* __restrict__ dt,         // [batch, seq_len, nheads] (used iff kFuseCumsum)
+    const float* __restrict__ A,          // [nheads] (used iff kFuseCumsum)
+    const float* __restrict__ dt_bias,    // [nheads] or nullptr (used iff kFuseCumsum)
+    bool dt_softplus, float dt_min, float dt_max,
+    float* __restrict__ dt_proc,  // [batch, nheads, nchunks, 128] (out if kFuseCumsum else in)
+    float* __restrict__ dA_cs,    // [batch, nheads, nchunks, 128] (out if kFuseCumsum else in)
     int seq_len, int ngroups, int dDim, int ndTiles, int nDim, int nnTiles,
     float* __restrict__ S_local  // [batch, nchunks, nheads, dDim, nDim]
 ) {
-  constexpr int kAtomM = 2, kAtomN = 4;
+  // CTA computes a [64, 128] tile of S_local with 2x2 warps (each warp owns [32, 64]).
+  constexpr int kAtomM = 2, kAtomN = 8;
 
-  __shared__ __align__(16) float sw[128];
+  __shared__ __align__(16) float sw[kChunkSize];
+  __shared__ float s_warp_cs[kChunkSize / kWarpSize];
+  __shared__ float s_dA_end;
   __shared__ __align__(16) __nv_bfloat16 sx_hi[64 * 64];
   __shared__ __align__(16) __nv_bfloat16 sx_lo[64 * 64];
-  __shared__ __align__(16) __nv_bfloat16 sB[64 * 64];
+  __shared__ __align__(16) __nv_bfloat16 sB0[64 * 64];
+  __shared__ __align__(16) __nv_bfloat16 sB1[64 * 64];
 
-  const int nheads = gridDim.y / (ndTiles * nnTiles), nchunks = gridDim.x;
-  const int b = blockIdx.z, h = blockIdx.y / (ndTiles * nnTiles),
-            tile_idx = blockIdx.y % (ndTiles * nnTiles), ch = blockIdx.x;
+  const int tiles_per_head = ndTiles * nnTiles;
+  const int nheads = gridDim.y / tiles_per_head, nchunks = gridDim.x;
+  const int b = blockIdx.z, h = blockIdx.y / tiles_per_head, tile_idx = blockIdx.y % tiles_per_head,
+            ch = blockIdx.x;
   const int d_tile = tile_idx / nnTiles, n_tile = tile_idx % nnTiles;
-  const int d_base = d_tile * 64, n_base = n_tile * 64;
+  const int d_base = d_tile * 64, n_base = n_tile * 128;
   const int g = h / (nheads / ngroups);
 
   const int tid = threadIdx.x;
-  const int warp = tid / 32, lane = tid % 32;
+  const int warp = tid / kWarpSize, lane = tid % kWarpSize;
   const int warp_m = warp / 2, warp_n = warp % 2;
 
   const int64_t delta_idx = ((static_cast<int64_t>(b) * nheads + h) * nchunks + ch) * kChunkSize;
-  const float dA_end = dA_cs[delta_idx + kChunkSize - 1];
 
-  sw[tid] = expf(fminf(dA_end - dA_cs[delta_idx + tid], 0.0f)) * dt_proc[delta_idx + tid];
+  if constexpr (kFuseCumsum) {
+    const int t = ch * kChunkSize + tid;
+    const float* dt_base = dt + static_cast<int64_t>(b) * seq_len * nheads;
+    float dt_val = 0.0f;
+    float dA = 0.0f;
+    if (t < seq_len) {
+      dt_val = dt_base[static_cast<int64_t>(t) * nheads + h];
+      if (dt_bias != nullptr) {
+        dt_val += dt_bias[h];
+      }
+      if (dt_softplus) {
+        dt_val = fmaxf(dt_val, 0.0f) + log1pf(expf(-fabsf(dt_val)));
+      }
+      dt_val = fminf(fmaxf(dt_val, dt_min), dt_max);
+      dA = fmaxf(dt_val * A[h], -110.0f);
+    }
+
+    dA = warp_prefix_sum(dA);
+    if (lane == kWarpSize - 1) {
+      s_warp_cs[warp] = dA;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+      float prefix_sum = (lane < (kChunkSize / kWarpSize)) ? s_warp_cs[lane] : 0.0f;
+      prefix_sum = warp_prefix_sum(prefix_sum);
+      if (lane < (kChunkSize / kWarpSize)) {
+        s_warp_cs[lane] = prefix_sum;
+      }
+    }
+    __syncthreads();
+
+    if (warp > 0) {
+      dA += s_warp_cs[warp - 1];
+    }
+    if (d_tile == 0 && n_tile == 0) {
+      dt_proc[delta_idx + tid] = dt_val;
+      dA_cs[delta_idx + tid] = dA;
+    }
+    if (tid == kChunkSize - 1) {
+      s_dA_end = dA;
+    }
+    __syncthreads();
+    sw[tid] = expf(fminf(s_dA_end - dA, 0.0f)) * dt_val;
+  } else {
+    const float dA_end = dA_cs[delta_idx + kChunkSize - 1];
+    sw[tid] = expf(fminf(dA_end - dA_cs[delta_idx + tid], 0.0f)) * dt_proc[delta_idx + tid];
+  }
   __syncthreads();
 
   const __nv_bfloat16* B_base = B + static_cast<int64_t>(b) * seq_len * ngroups * nDim;
@@ -262,22 +318,26 @@ __global__ void chunk_state_tc_kernel(
   float acc[kAtomM][kAtomN][4] = {};
 
   for (int k_base = 0; k_base < kChunkSize; k_base += 64) {
-    // each thread load 16B once, 8 threads load 1 row, 128 threads load 16 rows
+    // 8 threads load 1 row (16B each), 128 threads load 16 rows per iter
     const int row_inside = tid / 8;
-    const int col = tid % 8 * 8;
+    const int col = (tid % 8) * 8;
 
 #pragma unroll
     for (int r0 = 0; r0 < 64; r0 += 16) {
       const int row = r0 + row_inside;
       const int swiz = swizzle_64_offset(row, col);
-
       const int t = ch * kChunkSize + k_base + row;
-      const int n_col = n_base + col;
-      bool valid_b = (t < seq_len) && (n_col < nDim);
-      const __nv_bfloat16* g_b =
-          valid_b ? B_base + (static_cast<int64_t>(t) * ngroups + g) * nDim + n_col : B_base;
+      const int64_t b_row_off = (static_cast<int64_t>(t) * ngroups + g) * nDim;
 
-      cp_async_cg_16B(sB + swiz, g_b, valid_b ? 16 : 0);
+      const int n_col0 = n_base + col;
+      const bool valid_b0 = (t < seq_len) && (n_col0 < nDim);
+      cp_async_cg_16B(sB0 + swiz, valid_b0 ? (B_base + b_row_off + n_col0) : B_base,
+                      valid_b0 ? 16 : 0);
+
+      const int n_col1 = n_base + 64 + col;
+      const bool valid_b1 = (t < seq_len) && (n_col1 < nDim);
+      cp_async_cg_16B(sB1 + swiz, valid_b1 ? (B_base + b_row_off + n_col1) : B_base,
+                      valid_b1 ? 16 : 0);
     }
     cp_async_commit();
 
@@ -289,7 +349,7 @@ __global__ void chunk_state_tc_kernel(
       const int t = ch * kChunkSize + k_base + row;
       const int d_col = d_base + col;
 
-      bool valid_x = (t < seq_len) && (d_col < dDim);
+      const bool valid_x = (t < seq_len) && (d_col < dDim);
       const __nv_bfloat16* g_x =
           valid_x ? x_base + (static_cast<int64_t>(t) * nheads + h) * dDim + d_col : x_base;
 
@@ -313,48 +373,50 @@ __global__ void chunk_state_tc_kernel(
     cp_async_wait_group<0>();
     __syncthreads();
 
-#pragma unroll
-    for (int k0 = 0; k0 < 64; k0 += 16) {
-      uint32_t frag_b[kAtomN / 2][4];
-      const int comp = lane / 8;
-      const int row_frag_a = k0 + comp / 2 * 8 + lane % 8;
-      const int row_frag_b = k0 + comp % 2 * 8 + lane % 8;
+    const __nv_bfloat16* sB_half = (warp_n == 0) ? sB0 : sB1;
 
 #pragma unroll
-      for (int nb = 0; nb < kAtomN / 2; ++nb) {
-        const int col_frag_b = warp_n * 32 + nb * 16 + comp / 2 * 8;
-        const int swiz_frag_b = swizzle_64_offset(row_frag_b, col_frag_b);
-        ldmatrix_x4_trans(frag_b[nb][0], frag_b[nb][1], frag_b[nb][2], frag_b[nb][3],
-                          sB + swiz_frag_b);
-      }
+    for (int k0 = 0; k0 < 64; k0 += 16) {
+      const int comp = lane / 8;
+      const int row_frag_a = k0 + (comp / 2) * 8 + (lane % 8);
+      const int row_frag_b = k0 + (comp % 2) * 8 + (lane % 8);
+
+      uint32_t frag_a_hi[kAtomM][4];
+      uint32_t frag_a_lo[kAtomM][4];
 
 #pragma unroll
       for (int atom_m = 0; atom_m < kAtomM; ++atom_m) {
-        uint32_t frag_a[4];
-
-        const int col_frag_a = warp_m * 32 + atom_m * 16 + comp % 2 * 8;
+        const int col_frag_a = warp_m * 32 + atom_m * 16 + (comp % 2) * 8;
         const int swiz_frag_a = swizzle_64_offset(row_frag_a, col_frag_a);
+        ldmatrix_x4_trans(frag_a_hi[atom_m][0], frag_a_hi[atom_m][1], frag_a_hi[atom_m][2],
+                          frag_a_hi[atom_m][3], sx_hi + swiz_frag_a);
+        ldmatrix_x4_trans(frag_a_lo[atom_m][0], frag_a_lo[atom_m][1], frag_a_lo[atom_m][2],
+                          frag_a_lo[atom_m][3], sx_lo + swiz_frag_a);
+      }
 
-        ldmatrix_x4_trans(frag_a[0], frag_a[1], frag_a[2], frag_a[3], sx_hi + swiz_frag_a);
 #pragma unroll
-        for (int nb = 0; nb < kAtomN / 2; ++nb) {
-          mma_m16n8k16_bf16(acc[atom_m][2 * nb][0], acc[atom_m][2 * nb][1], acc[atom_m][2 * nb][2],
-                            acc[atom_m][2 * nb][3], frag_a[0], frag_a[1], frag_a[2], frag_a[3],
-                            frag_b[nb][0], frag_b[nb][1]);
-          mma_m16n8k16_bf16(acc[atom_m][2 * nb + 1][0], acc[atom_m][2 * nb + 1][1],
-                            acc[atom_m][2 * nb + 1][2], acc[atom_m][2 * nb + 1][3], frag_a[0],
-                            frag_a[1], frag_a[2], frag_a[3], frag_b[nb][2], frag_b[nb][3]);
-        }
+      for (int nb = 0; nb < kAtomN / 2; ++nb) {
+        uint32_t frag_b[4];
+        const int col_frag_b = nb * 16 + (comp / 2) * 8;
+        const int swiz_frag_b = swizzle_64_offset(row_frag_b, col_frag_b);
+        ldmatrix_x4_trans(frag_b[0], frag_b[1], frag_b[2], frag_b[3], sB_half + swiz_frag_b);
 
-        ldmatrix_x4_trans(frag_a[0], frag_a[1], frag_a[2], frag_a[3], sx_lo + swiz_frag_a);
 #pragma unroll
-        for (int nb = 0; nb < kAtomN / 2; ++nb) {
+        for (int atom_m = 0; atom_m < kAtomM; ++atom_m) {
           mma_m16n8k16_bf16(acc[atom_m][2 * nb][0], acc[atom_m][2 * nb][1], acc[atom_m][2 * nb][2],
-                            acc[atom_m][2 * nb][3], frag_a[0], frag_a[1], frag_a[2], frag_a[3],
-                            frag_b[nb][0], frag_b[nb][1]);
+                            acc[atom_m][2 * nb][3], frag_a_hi[atom_m][0], frag_a_hi[atom_m][1],
+                            frag_a_hi[atom_m][2], frag_a_hi[atom_m][3], frag_b[0], frag_b[1]);
           mma_m16n8k16_bf16(acc[atom_m][2 * nb + 1][0], acc[atom_m][2 * nb + 1][1],
-                            acc[atom_m][2 * nb + 1][2], acc[atom_m][2 * nb + 1][3], frag_a[0],
-                            frag_a[1], frag_a[2], frag_a[3], frag_b[nb][2], frag_b[nb][3]);
+                            acc[atom_m][2 * nb + 1][2], acc[atom_m][2 * nb + 1][3],
+                            frag_a_hi[atom_m][0], frag_a_hi[atom_m][1], frag_a_hi[atom_m][2],
+                            frag_a_hi[atom_m][3], frag_b[2], frag_b[3]);
+          mma_m16n8k16_bf16(acc[atom_m][2 * nb][0], acc[atom_m][2 * nb][1], acc[atom_m][2 * nb][2],
+                            acc[atom_m][2 * nb][3], frag_a_lo[atom_m][0], frag_a_lo[atom_m][1],
+                            frag_a_lo[atom_m][2], frag_a_lo[atom_m][3], frag_b[0], frag_b[1]);
+          mma_m16n8k16_bf16(acc[atom_m][2 * nb + 1][0], acc[atom_m][2 * nb + 1][1],
+                            acc[atom_m][2 * nb + 1][2], acc[atom_m][2 * nb + 1][3],
+                            frag_a_lo[atom_m][0], frag_a_lo[atom_m][1], frag_a_lo[atom_m][2],
+                            frag_a_lo[atom_m][3], frag_b[2], frag_b[3]);
         }
       }
     }
@@ -370,7 +432,7 @@ __global__ void chunk_state_tc_kernel(
     const int r1 = r0 + 8;
 #pragma unroll
     for (int atom_n = 0; atom_n < kAtomN; ++atom_n) {
-      const int c0 = n_base + warp_n * 32 + atom_n * 8 + (lane & 3) * 2;
+      const int c0 = n_base + warp_n * 64 + atom_n * 8 + (lane & 3) * 2;
       if (c0 >= nDim) continue;
       if (r0 < dDim) {
         *reinterpret_cast<float2*>(&out_base[static_cast<int64_t>(r0) * nDim + c0]) =
@@ -408,13 +470,47 @@ inline cudaError_t launch_chunk_state(const __nv_bfloat16* x,  // [batch, seq_le
                                                             dDim, nDim, S_local);
   } else {
     const int ndTiles = (dDim + 63) / 64;
-    const int nnTiles = (nDim + 63) / 64;
+    const int nnTiles = (nDim + 127) / 128;
     dim3 grid(nchunks, nheads * ndTiles * nnTiles, batch);
     dim3 block(128);
 
-    chunk_state_tc_kernel<<<grid, block, 0, stream>>>(x, B, dt_proc, dA_cs, seq_len, ngroups, dDim,
-                                                      ndTiles, nDim, nnTiles, S_local);
+    chunk_state_tc_kernel<false><<<grid, block, 0, stream>>>(
+        x, B, nullptr, nullptr, nullptr, false, 0.0f, 0.0f, const_cast<float*>(dt_proc),
+        const_cast<float*>(dA_cs), seq_len, ngroups, dDim, ndTiles, nDim, nnTiles, S_local);
   }
+  return cudaGetLastError();
+}
+
+inline cudaError_t launch_chunk_cumsum_state(
+    const __nv_bfloat16* x,  // [batch, seq_len, nheads, dDim]
+    const __nv_bfloat16* B,  // [batch, seq_len, ngroups, nDim]
+    const float* dt,         // [batch, seq_len, nheads]
+    const float* A,          // [nheads]
+    const float* dt_bias,    // [nheads] or nullptr
+    bool dt_softplus, float dt_min, float dt_max, int batch, int seq_len, int nchunks, int nheads,
+    int ngroups, int dDim, int nDim,
+    float* dt_proc,  // [batch, nheads, nchunks, 128]
+    float* dA_cs,    // [batch, nheads, nchunks, 128]
+    float* S_local,  // [batch, nchunks, nheads, dDim, nDim]
+    cudaStream_t stream) {
+  const bool use_tc =
+      (dDim % 8 == 0) && (nDim % 8 == 0) && (reinterpret_cast<uintptr_t>(x) % 16 == 0) &&
+      (reinterpret_cast<uintptr_t>(B) % 16 == 0) && (reinterpret_cast<uintptr_t>(S_local) % 8 == 0);
+  if (!use_tc) {
+    cudaError_t err = launch_chunk_cumsum(dt, A, dt_bias, dt_softplus, dt_min, dt_max, batch,
+                                          seq_len, nchunks, nheads, dt_proc, dA_cs, stream);
+    if (err != cudaSuccess) return err;
+    return launch_chunk_state(x, B, dt_proc, dA_cs, batch, seq_len, nchunks, nheads, ngroups, dDim,
+                              nDim, S_local, stream);
+  }
+  const int ndTiles = (dDim + 63) / 64;
+  const int nnTiles = (nDim + 127) / 128;
+  dim3 grid(nchunks, nheads * ndTiles * nnTiles, batch);
+  dim3 block(128);
+
+  chunk_state_tc_kernel<true><<<grid, block, 0, stream>>>(x, B, dt, A, dt_bias, dt_softplus, dt_min,
+                                                          dt_max, dt_proc, dA_cs, seq_len, ngroups,
+                                                          dDim, ndTiles, nDim, nnTiles, S_local);
   return cudaGetLastError();
 }
 

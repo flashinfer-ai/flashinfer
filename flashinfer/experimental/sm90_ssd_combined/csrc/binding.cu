@@ -265,17 +265,12 @@ void ssd_combined_fwd(TensorView x,                     // [batch, seq_len, nhea
   cudaStream_t stream = get_stream(x.device());
   cudaError_t status;
 
-  status = flashinfer::sm90_ssd_combined::launch_chunk_cumsum(
-      dt_ptr, A_ptr, dt_bias_ptr, dt_softplus, static_cast<float>(dt_min),
-      static_cast<float>(dt_max), batch, seq_len, nchunks, nheads, dt_proc_ptr, dA_cs_ptr, stream);
+  status = flashinfer::sm90_ssd_combined::launch_chunk_cumsum_state(
+      x_ptr, B_ptr, dt_ptr, A_ptr, dt_bias_ptr, dt_softplus, static_cast<float>(dt_min),
+      static_cast<float>(dt_max), batch, seq_len, nchunks, nheads, ngroups, dDim, nDim, dt_proc_ptr,
+      dA_cs_ptr, states_ptr, stream);
   TVM_FFI_ICHECK_EQ(status, cudaSuccess)
-      << "ssd_combined_fwd/chunk_cumsum failed: " << cudaGetErrorString(status);
-
-  status = flashinfer::sm90_ssd_combined::launch_chunk_state(
-      x_ptr, B_ptr, dt_proc_ptr, dA_cs_ptr, batch, seq_len, nchunks, nheads, ngroups, dDim, nDim,
-      states_ptr, stream);
-  TVM_FFI_ICHECK_EQ(status, cudaSuccess)
-      << "ssd_combined_fwd/chunk_state failed: " << cudaGetErrorString(status);
+      << "ssd_combined_fwd/chunk_cumsum_state failed: " << cudaGetErrorString(status);
 
   status = flashinfer::sm90_ssd_combined::launch_pass_state(states_ptr, dA_cs_ptr, init_state_ptr,
                                                             batch, nchunks, nheads, dDim, nDim,
