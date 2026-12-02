@@ -253,7 +253,16 @@ OTHER_MODULES = {
             "batch_invariant/fp_interface/cute.py",
             "batch_invariant/jit.py",
         },
-        ("batch_invariant/gdn/", "batch_invariant/kda/", "attention/"),
+        (
+            "batch_invariant/gdn/",
+            "batch_invariant/kda/",
+            "attention/",
+            # the block-scale fp8 classes' host modules choose and launch the objects: outside the key
+            "fused_moe/batch_invariant/api_fp8bs.py",
+            "fused_moe/batch_invariant/schedule_fp8bs.py",
+            "fused_moe/batch_invariant/runner_fp8bs.py",
+            "fused_moe/batch_invariant/reference_fp8bs.py",
+        ),
     ),
     # the NVFP4 MoE classes' row-mapped quantizer: the quantization kernel sources and nothing of the GEMM or MoE bodies
     "batch_invariant_moe_nvfp4_quant": (
