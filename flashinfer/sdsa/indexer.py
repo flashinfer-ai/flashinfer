@@ -607,6 +607,10 @@ def gather_key_sample(
         key_scales is not None and sample_scales.dtype != key_scales.dtype
     ):
         raise ValueError("Samples must have the dtypes of the keys and their scales")
+    if key_cache.dtype not in FORMATS:
+        raise ValueError("Keys must be BF16, FP8 (float8_e4m3fn) or NVFP4 (uint8)")
+    if (key_cache.dtype == torch.uint8) != (key_scales is not None):
+        raise ValueError("NVFP4 keys need scales, BF16 and FP8 ones none")
     if (
         key_cache.shape[1:] != (PAGE, width)
         or sample_ends.shape[0] != requests
