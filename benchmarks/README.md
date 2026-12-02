@@ -304,7 +304,8 @@ The defaults are unchanged, so existing rows keep their inputs. The flags (imple
   in-kernel router and `--routing_input precomputed`.
 - `--input_distribution normal:<std> | zipf:<s> | rows:<file>`: softmax of wider normal logits
   (`normal:8` puts about 95% of the mass on roughly ten tokens of a 50k vocabulary), a power-law row, or captured rows of
-  leading probabilities (the rest of the vocabulary shares the remaining mass). Logit-input
+  leading probabilities, sorted high to low (the rest of the vocabulary continues each row's
+  decay; an even tail would make those tokens tie, which top-p kernels handle slowly). Logit-input
   samplers take the log of the same rows.
 - `--seq_lens_kv 492,1069,424,55495,424`: explicit per-request lengths.
 

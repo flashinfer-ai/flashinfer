@@ -199,8 +199,8 @@ PROB_DIST_HELP = (
     "Probability inputs: uniform (default; normalized uniform noise, almost "
     "flat), normal[:<std>] (softmax of normal logits; a larger std is more "
     "peaked), zipf:<s> (row sorted mass ~ rank^-s), or rows:<file> (captured "
-    "rows of leading probabilities; the rest of the vocabulary shares the "
-    "remaining mass). Serving rows are peaked; flat rows make top-k/top-p "
+    "rows of leading probabilities, sorted high to low; the rest of the "
+    "vocabulary continues each row's decay). Serving rows are peaked; flat rows make top-k/top-p "
     "kernels do far more work."
 )
 
@@ -233,6 +233,47 @@ def _scatter_rows(sorted_probs: torch.Tensor, vocab_size: int, device) -> torch.
     out = torch.empty((batch_size, vocab_size), device=device, dtype=torch.float32)
     out.scatter_(1, positions, sorted_probs.to(device=device, dtype=torch.float32))
     return out
+
+
+def _fitted_tail(
+    head: torch.Tensor, head_mass: torch.Tensor, vocab_size: int
+) -> torch.Tensor:
+    """Probabilities for the ranks a captured row does not store.
+
+    Softmax of roughly normal logits makes log-probability linear in the
+    normal quantile of the rank. The slope is fitted on the lower three
+    quarters of the stored row and continued from its last value, so the tail
+    keeps decaying the way the row does. Giving every unstored token the same
+    value instead makes them all tie, and the radix-select kernels then take
+    several times longer than on served rows. The tail never holds more than
+    the mass the stored row leaves over. A row whose stored part ends in zeros
+    (cut to top-k upstream) keeps a zero tail. Rows too short to fit (fewer
+    than 16 values) share the remaining mass evenly.
+    """
+    n = head.shape[1]
+    tail_len = vocab_size - n
+    if n < 16:
+        return ((1.0 - head_mass).clamp_min(0.0) / tail_len).expand(-1, tail_len)
+    ranks = torch.arange(1, vocab_size + 1, dtype=torch.float64)
+    quantile = torch.special.ndtri(1.0 - (ranks - 0.5) / vocab_size)
+    xs = quantile[n // 4 : n]
+    ys = head[:, n // 4 :]
+    ok = ys > 0
+    log_y = torch.where(ok, ys, torch.ones_like(ys)).log()
+    count = ok.sum(dim=1, keepdim=True).clamp_min(1)
+    x_mean = (xs * ok).sum(dim=1, keepdim=True) / count
+    y_mean = (log_y * ok).sum(dim=1, keepdim=True) / count
+    var = (((xs - x_mean) ** 2) * ok).sum(dim=1, keepdim=True)
+    cov = (((xs - x_mean) * (log_y - y_mean)) * ok).sum(dim=1, keepdim=True)
+    slope = (cov / var.clamp_min(1e-30)).clamp_min(0.0)
+    last = head[:, -1:]
+    tail = last * torch.exp(slope * (quantile[n:] - quantile[n - 1]))
+    tail = torch.where(last > 0, tail, torch.zeros_like(tail))
+    # Never more mass than the stored row leaves over (with a float32 floor),
+    # so a flat stored row cannot push its own values out of the top.
+    allowed = (1.0 - head_mass).clamp_min(1e-6)
+    scale = allowed / tail.sum(dim=1, keepdim=True).clamp_min(1e-300)
+    return tail * scale.clamp_max(1.0)
 
 
 def make_probs(
@@ -272,7 +313,7 @@ def make_probs(
         full = torch.zeros((batch_size, vocab_size), dtype=torch.float64)
         full[:, : head.shape[1]] = head
         if tail_len > 0:
-            full[:, head.shape[1] :] = (1.0 - head_mass).clamp_min(0.0) / tail_len
+            full[:, head.shape[1] :] = _fitted_tail(head, head_mass, vocab_size)
         full = full / full.sum(dim=-1, keepdim=True)
         probs = _scatter_rows(full.float(), vocab_size, device)
     else:
