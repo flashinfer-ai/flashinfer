@@ -355,10 +355,12 @@ def test_mm_fp4_cutlass_without_alpha_on_two_streams(monkeypatch, tmp_path):
     torch.cuda.synchronize()
     monkeypatch.setattr(gemm_base, "_FP4_UNIT_ALPHA", {})
     real_ones = torch.ones
+    delayed = []
 
     def slow_ones(*args, **kwargs):
         # Delay the fill of the 1.0 on the stream that creates it, by 200M GPU
         # cycles (about 0.1 s at 2 GHz) with the private torch.cuda._sleep.
+        delayed.append(args)
         torch.cuda._sleep(200_000_000)
         return real_ones(*args, **kwargs)
 
@@ -368,6 +370,8 @@ def test_mm_fp4_cutlass_without_alpha_on_two_streams(monkeypatch, tmp_path):
             a_fp4, b_fp4.T, a_s, b_s.T, None, torch.bfloat16, out_a, backend="cutlass"
         )
     monkeypatch.setattr(torch, "ones", real_ones)
+    # Without the delay the race is not exercised and the test would pass anyway.
+    assert delayed, "_fp4_unit_alpha did not call torch.ones; the fill was not delayed"
     with torch.cuda.stream(stream_b):
         mm_fp4(
             a_fp4, b_fp4.T, a_s, b_s.T, None, torch.bfloat16, out_b, backend="cutlass"
