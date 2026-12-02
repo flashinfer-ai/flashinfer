@@ -2,6 +2,7 @@
 
 Run: python -m benchmarks.bench_qk_norm_rope_append --tokens 1 8 32
 GPU time only; compilation, allocation and metadata construction are untimed.
+Paired samples alternate execution order; JSON includes raw times in microseconds.
 """
 
 import argparse
@@ -90,17 +91,31 @@ def main():
             "timing": "bench_gpu_time CUPTI preferred; CUDA graph fallback",
             "us": {},
         }
-        for name, fn in (("composed", composed), ("fused", fused)):
-            times = bench_gpu_time(
-                fn,
-                enable_cupti=True,
-                use_cuda_graph=True,
-                cold_l2_cache=False,
-                dry_run_iters=20,
-                repeat_iters=100,
-                num_iters_within_graph=50,
-            )
-            row["us"][name] = statistics.median(times) * 1000
+        functions = {"composed": composed, "fused": fused}
+        raw_us = {"composed": [], "fused": []}
+        samples = []
+        # Counterbalance measurement position within each workload, retaining
+        # every raw timing and the actual order for downstream analysis.
+        for sample_idx in range(100):
+            order = ["composed", "fused"]
+            if sample_idx % 2:
+                order.reverse()
+            sample_us = {}
+            for name in order:
+                times = bench_gpu_time(
+                    functions[name],
+                    enable_cupti=True,
+                    use_cuda_graph=True,
+                    cold_l2_cache=False,
+                    dry_run_iters=20,
+                    repeat_iters=1,
+                    num_iters_within_graph=50,
+                )
+                sample_us[name] = [t * 1000 for t in times]
+                raw_us[name].extend(sample_us[name])
+            samples.append({"order": order, "us": sample_us})
+        row["samples"] = samples
+        row["us"] = {name: statistics.median(times) for name, times in raw_us.items()}
         row["speedup"] = row["us"]["composed"] / row["us"]["fused"]
         print(json.dumps(row), flush=True)
 
