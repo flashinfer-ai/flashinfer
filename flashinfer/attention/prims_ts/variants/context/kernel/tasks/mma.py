@@ -625,7 +625,7 @@ def create_mma_task(
                     sp0.acquire()
                     seed_scores(sp0)
                     if smem_q.cfg.use_mxfp8_qk:
-                        sp1.acquire()
+                        sp1.wait_scale_tail()
                 qk_mma_slice(
                     sp0, desc_q0_base, desc_k, WorkStage.Head, head_dim_stage_idx
                 )
@@ -640,7 +640,7 @@ def create_mma_task(
                         vd1.acquire()
                     sp1.acquire()
                     if smem_q.cfg.use_mxfp8_qk:
-                        sp0.acquire()
+                        sp0.wait_scale_tail()
                     seed_scores(sp1)
                 qk_mma_slice(
                     sp1, desc_q1_base, desc_k, WorkStage.Head, head_dim_stage_idx
@@ -714,7 +714,7 @@ def create_mma_task(
                     sp0.acquire()
                     seed_scores(sp0)
                     if smem_q.cfg.use_mxfp8_qk:
-                        sp1.acquire()
+                        sp1.wait_scale_tail()
                     k_descriptors = qk_mma_stages(sk, sp0, desc_q0_base, WorkStage.Loop)
                     sp0.commit()
                     # Wait for the mean operand here, off the QK issue path.
@@ -731,7 +731,7 @@ def create_mma_task(
                     to.commit()
                     sp1.acquire()
                     if smem_q.cfg.use_mxfp8_qk:
-                        sp0.acquire()
+                        sp0.wait_scale_tail()
                     seed_scores(sp1)
                     qk_mma_stages(
                         sk, sp1, desc_q1_base, WorkStage.Loop, descriptors=k_descriptors
