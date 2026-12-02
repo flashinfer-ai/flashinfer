@@ -279,10 +279,8 @@ def main():
                             for i in (0, 1)
                         ]
                     errs = row["candidate_relative_l2"]
-                    ok = all(
-                        row[f"{label}_finite"]
-                        and max(row[f"{label}_relative_l2"]) <= TOLERANCE
-                        for label, _fn in sides
+                    ok = row["candidate_finite"] and all(
+                        err <= TOLERANCE for err in errs
                     )
                     del outputs, ref_out, ref_final
                     order = sides if (len(report["cases"]) % 2 == 0) else sides[::-1]
@@ -300,7 +298,8 @@ def main():
                     else:
                         row.update(
                             status="failed",
-                            error=f"candidate relative L2 {errs} > {TOLERANCE} or non-finite",
+                            error=f"candidate finite={row['candidate_finite']}, relative L2={errs}; "
+                            f"require finite output/state and relative L2 <= {TOLERANCE}",
                         )
                 del q, k, v, g, beta, h0, cu
             except Exception:  # noqa: BLE001

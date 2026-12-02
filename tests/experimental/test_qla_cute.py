@@ -2,6 +2,8 @@
 """Validate the integrated prefill backend against the independent reference."""
 
 import importlib.util
+import json
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -151,3 +153,95 @@ def test_graph_replay_and_output_buffers(dtype, tokens):
     for observed in (state, expected_state):
         assert bench.rel_l2(observed, ref_state.transpose(-1, -2)) <= 0.005
     torch.testing.assert_close(initial, saved, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("baseline_value", [2.0, float("nan")])
+@pytest.mark.parametrize("candidate_value", [1.0, 2.0, float("nan")])
+def test_benchmark_candidate_qualification(
+    monkeypatch, tmp_path, baseline_value, candidate_value
+):
+    from flashinfer import gdn_prefill
+
+    monkeypatch.syspath_prepend(str(ROOT))
+    monkeypatch.setattr(
+        torch.backends.cuda, "matmul", SimpleNamespace(allow_tf32=False)
+    )
+    official = SimpleNamespace(
+        HEAD_CONFIGS=[(1, 1, 2, "test")],
+        SEQ_CONFIGS=[((2,), "first"), ((3,), "second")],
+    )
+    reference = SimpleNamespace(
+        blockwise_delta_rule=lambda q, k, v, lengths, **kwargs: (
+            torch.ones_like(v),
+            torch.ones_like(kwargs["initial_state"]),
+        )
+    )
+    monkeypatch.setattr(
+        bench,
+        "load",
+        lambda path, name: official if path == bench.SOURCE else reference,
+    )
+
+    def inputs(endpoints, hq, hv, d):
+        tokens = endpoints[-1]
+        q = torch.ones(tokens, hq, d, dtype=torch.float16)
+        v = torch.ones(tokens, hv, d, dtype=torch.float16)
+        gate = torch.ones(tokens, hv)
+        state = torch.ones(1, hv, d, d)
+        return (
+            q,
+            q.clone(),
+            v,
+            gate,
+            gate.clone(),
+            state,
+            torch.tensor([0, tokens]),
+            tokens,
+        )
+
+    def kernel(q, k, v, g, beta, scale, state, *args, backend, **kwargs):
+        value = (
+            baseline_value
+            if backend == "flashinfer"
+            else (1.0 if q.shape[0] == 2 else candidate_value)
+        )
+        return torch.full_like(v, value), torch.full_like(state, value)
+
+    monkeypatch.setattr(bench, "make_inputs", inputs)
+    monkeypatch.setattr(gdn_prefill, "chunk_gated_delta_rule", kernel)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "CPU benchmark test")
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    timings = iter([10.0, 5.0, 5.0, 20.0])
+
+    def timing(*args):
+        us = next(timings)
+        return us, [us] * 7, 1
+
+    monkeypatch.setattr(bench, "bench", timing)
+    output = tmp_path / "results.json"
+    monkeypatch.setattr(
+        bench.sys, "argv", ["bench_qla_cute.py", "--output", str(output)]
+    )
+    passed = candidate_value == 1.0
+    assert bench.main() == (0 if passed else 1)
+    report = json.loads(output.read_text())
+    first, second = report["cases"]
+    assert first["status"] == "passed" and first["speedup"] == 2.0
+    assert all(
+        "baseline_relative_l2" in row and "baseline_finite" in row
+        for row in (first, second)
+    )
+    assert first["baseline_finite"] == (baseline_value == 2.0)
+    if first["baseline_finite"]:
+        assert first["baseline_relative_l2"] == [1.0, 1.0]
+    else:
+        assert torch.isnan(torch.tensor(first["baseline_relative_l2"])).all()
+    assert report["passed"] == (2 if passed else 1)
+    assert report["failed"] == (0 if passed else 1)
+    assert report["geomean_speedup"] == pytest.approx(8**0.5 if passed else 2.0)
+    assert second["status"] == ("passed" if passed else "failed")
+    if not passed:
+        assert "candidate" in second["error"] and "baseline" not in second["error"]
+        assert f"candidate finite={second['candidate_finite']}" in second["error"]
+        assert str(second["candidate_relative_l2"]) in second["error"]
