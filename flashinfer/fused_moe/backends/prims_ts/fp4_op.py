@@ -1216,6 +1216,39 @@ def prims_ts_fp4_block_scale_moe_routing_tile_n(
     Same contract as :func:`~flashinfer.fused_moe.trtllm_fp4_block_scale_moe_routing_tile_n`:
     it only looks the cache up (inside a tuning context it returns the default tile), and the
     activation tensors and ``output`` may be ``meta`` tensors.
+
+    Parameters
+    ----------
+    topk_ids : Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]
+        The call's routing: packed ids ``[num_tokens, top_k]``, or an
+        ``(ids, weights)`` pair for unpacked precomputed routing.
+    hidden_states : torch.Tensor
+        The call's NVFP4 activations (shape and dtype only; may be ``meta``).
+    hidden_states_scale : Optional[torch.Tensor]
+        The activations' block scales (shape and dtype only; may be ``meta``).
+    gemm1_weights, gemm1_weights_scale : Union[torch.Tensor, Sequence[torch.Tensor]]
+        The call's FC1 weights and block scales; one shard per partition with
+        ``partition_strategy``.
+    num_experts, top_k, intermediate_size, local_num_experts : int
+        As in :func:`prims_ts_fp4_block_scale_routed_moe`.
+    do_finalize, activation_type, per_token_scale, tune_max_num_tokens, weight_layout, enable_pdl
+        As in :func:`prims_ts_fp4_block_scale_routed_moe`; they key the tactic cache.
+    output : Optional[torch.Tensor]
+        The call's output when narrower than the default (its width keys the
+        cache). Default ``None``.
+    gemm1_alpha, gemm1_beta, gemm1_clamp_limit : Optional[torch.Tensor]
+        As in :func:`prims_ts_fp4_block_scale_routed_moe`. Default ``None``.
+    gemm2_weights : Optional[Sequence[torch.Tensor]]
+        FC2 weight shards; required with ``partition_strategy``. Default ``None``.
+    partition_resources : Optional[MoePartitionResources]
+        As in :func:`prims_ts_fp4_block_scale_moe_partitioned`. Default ``None``.
+    partition_strategy : Optional[PartitionStrategy]
+        Query the partitioned call instead of the routed one. Default ``None``.
+
+    Returns
+    -------
+    Optional[int]
+        The tile_N the call runs with, or ``None`` when it cannot take routing metadata.
     """
     topk_ids, topk_weights = (
         topk_ids if isinstance(topk_ids, tuple) else (topk_ids, None)
