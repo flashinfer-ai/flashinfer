@@ -423,15 +423,26 @@ inline cudaError_t launch_chunk_state(const __nv_bfloat16* x,  // [batch, seq_le
 // ---------------------------------------------------------------------------
 
 __global__ void pass_state_kernel(
-    const float* __restrict__ S_local,     // [batch, nchunks, nheads, dDim, nDim]
+    const float* S_local,                  // [batch, nchunks, nheads, dDim, nDim]
     const float* __restrict__ dA_cs,       // [batch, nheads, nchunks, 128]
     const float* __restrict__ init_state,  // [batch, nheads, dDim, nDim] or nullptr
     int nchunks, int dDim, int nDim,
-    float* __restrict__ S_in,        // [batch, nchunks, nheads, dDim, nDim]
+    float* S_in,                     // [batch, nchunks, nheads, dDim, nDim] (may alias S_local)
     float* __restrict__ final_state  // [batch, nheads, dDim, nDim]
 ) {
+  constexpr int kMaxCachedChunks = 256;
+  __shared__ float s_decay[kMaxCachedChunks];
+
   const int nheads = gridDim.y;
   const int b = blockIdx.z, h = blockIdx.y;
+
+  const int64_t da_head_base = (static_cast<int64_t>(b) * nheads + h) * nchunks;
+  const int cached_chunks = (nchunks < kMaxCachedChunks) ? nchunks : kMaxCachedChunks;
+  for (int c = threadIdx.x; c < cached_chunks; c += blockDim.x) {
+    const int64_t da_idx = (da_head_base + c) * kChunkSize + (kChunkSize - 1);
+    s_decay[c] = expf(fminf(dA_cs[da_idx], 0.0f));
+  }
+  __syncthreads();
 
   const int state_elems = dDim * nDim;
   const int local_e_idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -440,19 +451,104 @@ __global__ void pass_state_kernel(
   const int64_t e_idx = (static_cast<int64_t>(b) * nheads + h) * state_elems + local_e_idx;
   float running = (init_state != nullptr) ? init_state[e_idx] : 0.0f;
 
-  for (int ch = 0; ch < nchunks; ++ch) {
-    const int64_t s_idx =
-        ((static_cast<int64_t>(b) * nchunks + ch) * nheads + h) * state_elems + local_e_idx;
+  const int64_t chunk_stride = static_cast<int64_t>(nheads) * state_elems;
+  int64_t s_idx = (static_cast<int64_t>(b) * nchunks * nheads + h) * state_elems + local_e_idx;
+
+  // Software-pipeline 1 chunk ahead (peeling the last chunk removes the inner branch).
+  float cur_local = S_local[s_idx];
+
+  for (int ch = 0; ch < nchunks - 1; ++ch) {
+    const float next_local = S_local[s_idx + chunk_stride];
     S_in[s_idx] = running;
 
-    const int64_t da_idx =
-        ((static_cast<int64_t>(b) * nheads + h) * nchunks + ch) * kChunkSize + (kChunkSize - 1);
-    const float dA_chunk_end = dA_cs[da_idx];
+    const float decay =
+        (ch < kMaxCachedChunks)
+            ? s_decay[ch]
+            : expf(fminf(dA_cs[(da_head_base + ch) * kChunkSize + (kChunkSize - 1)], 0.0f));
+    running = decay * running + cur_local;
 
-    running = expf(fminf(dA_chunk_end, 0.0f)) * running + S_local[s_idx];
+    cur_local = next_local;
+    s_idx += chunk_stride;
+  }
+  {
+    const int last_ch = nchunks - 1;
+    S_in[s_idx] = running;
+    const float decay =
+        (last_ch < kMaxCachedChunks)
+            ? s_decay[last_ch]
+            : expf(fminf(dA_cs[(da_head_base + last_ch) * kChunkSize + (kChunkSize - 1)], 0.0f));
+    running = decay * running + cur_local;
   }
 
   final_state[e_idx] = running;
+}
+
+__global__ void pass_state_vec4_kernel(
+    const float* S_local,                  // [batch, nchunks, nheads, dDim, nDim]
+    const float* __restrict__ dA_cs,       // [batch, nheads, nchunks, 128]
+    const float* __restrict__ init_state,  // [batch, nheads, dDim, nDim] or nullptr
+    int nchunks, int dDim, int nDim,
+    float* S_in,                     // [batch, nchunks, nheads, dDim, nDim] (may alias S_local)
+    float* __restrict__ final_state  // [batch, nheads, dDim, nDim]
+) {
+  constexpr int kMaxCachedChunks = 256;
+  __shared__ float s_decay[kMaxCachedChunks];
+
+  const int nheads = gridDim.y;
+  const int b = blockIdx.z, h = blockIdx.y;
+
+  const int64_t da_head_base = (static_cast<int64_t>(b) * nheads + h) * nchunks;
+  const int cached_chunks = (nchunks < kMaxCachedChunks) ? nchunks : kMaxCachedChunks;
+  for (int c = threadIdx.x; c < cached_chunks; c += blockDim.x) {
+    const int64_t da_idx = (da_head_base + c) * kChunkSize + (kChunkSize - 1);
+    s_decay[c] = expf(fminf(dA_cs[da_idx], 0.0f));
+  }
+  __syncthreads();
+
+  const int vec_elems = (dDim * nDim) / 4;
+  const int local_elem_idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (local_elem_idx >= vec_elems) return;
+
+  const int64_t elem_idx = (static_cast<int64_t>(b) * nheads + h) * vec_elems + local_elem_idx;
+  float4 running =
+      (init_state != nullptr) ? reinterpret_cast<const float4*>(init_state)[elem_idx] : float4{};
+
+  const int64_t chunk_stride = static_cast<int64_t>(nheads) * vec_elems;
+  int64_t s_idx = (static_cast<int64_t>(b) * nchunks * nheads + h) * vec_elems + local_elem_idx;
+
+  // Software-pipeline 1 chunk ahead (peeling the last chunk removes the inner branch).
+  float4 cur_local = reinterpret_cast<const float4*>(S_local)[s_idx];
+
+  for (int ch = 0; ch < nchunks - 1; ++ch) {
+    const float4 next_local = reinterpret_cast<const float4*>(S_local)[s_idx + chunk_stride];
+    reinterpret_cast<float4*>(S_in)[s_idx] = running;
+
+    const float decay =
+        (ch < kMaxCachedChunks)
+            ? s_decay[ch]
+            : expf(fminf(dA_cs[(da_head_base + ch) * kChunkSize + (kChunkSize - 1)], 0.0f));
+    running.x = decay * running.x + cur_local.x;
+    running.y = decay * running.y + cur_local.y;
+    running.z = decay * running.z + cur_local.z;
+    running.w = decay * running.w + cur_local.w;
+
+    cur_local = next_local;
+    s_idx += chunk_stride;
+  }
+  {
+    const int last_ch = nchunks - 1;
+    reinterpret_cast<float4*>(S_in)[s_idx] = running;
+    const float decay =
+        (last_ch < kMaxCachedChunks)
+            ? s_decay[last_ch]
+            : expf(fminf(dA_cs[(da_head_base + last_ch) * kChunkSize + (kChunkSize - 1)], 0.0f));
+    running.x = decay * running.x + cur_local.x;
+    running.y = decay * running.y + cur_local.y;
+    running.z = decay * running.z + cur_local.z;
+    running.w = decay * running.w + cur_local.w;
+  }
+
+  reinterpret_cast<float4*>(final_state)[elem_idx] = running;
 }
 
 inline cudaError_t launch_pass_state(
@@ -463,11 +559,30 @@ inline cudaError_t launch_pass_state(
     float* S_in,         // [batch, nchunks, nheads, dDim, nDim]
     float* final_state,  // [batch, nheads, dDim, nDim]
     cudaStream_t stream) {
-  dim3 grid((dDim * nDim + 255) / 256, nheads, batch);
-  dim3 block(256);
+  // Use float4 vectorization only when total vec4 warps >= 1024 (~2 warps per H100 warp
+  // scheduler across 132 SMs, i.e. total_vec4 >= 32768). Below this threshold, scalar
+  // 1-float/thread (still 128B-coalesced) maintains 4x higher warp occupancy to hide L2 latency.
+  const int64_t total_vec4 = static_cast<int64_t>(batch) * nheads * ((dDim * nDim) / 4);
+  const bool use_vec4 =
+      (total_vec4 >= 32768) && ((dDim * nDim) % 4 == 0) &&
+      (reinterpret_cast<uintptr_t>(S_local) % 16 == 0) &&
+      (reinterpret_cast<uintptr_t>(S_in) % 16 == 0) &&
+      (reinterpret_cast<uintptr_t>(final_state) % 16 == 0) &&
+      (init_state == nullptr || reinterpret_cast<uintptr_t>(init_state) % 16 == 0);
+  if (!use_vec4) {
+    dim3 grid((dDim * nDim + 255) / 256, nheads, batch);
+    dim3 block(256);
 
-  pass_state_kernel<<<grid, block, 0, stream>>>(S_local, dA_cs, init_state, nchunks, dDim, nDim,
-                                                S_in, final_state);
+    pass_state_kernel<<<grid, block, 0, stream>>>(S_local, dA_cs, init_state, nchunks, dDim, nDim,
+                                                  S_in, final_state);
+  } else {
+    const int vec_elems = (dDim * nDim) / 4;
+    dim3 grid((vec_elems + 63) / 64, nheads, batch);
+    dim3 block(64);
+
+    pass_state_vec4_kernel<<<grid, block, 0, stream>>>(S_local, dA_cs, init_state, nchunks, dDim,
+                                                       nDim, S_in, final_state);
+  }
   return cudaGetLastError();
 }
 

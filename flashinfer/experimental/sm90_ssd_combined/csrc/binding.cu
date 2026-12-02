@@ -219,8 +219,7 @@ void ssd_combined_fwd(TensorView x,                     // [batch, seq_len, nhea
                       bool d_has_dDim, bool dt_softplus, double dt_min, double dt_max,
                       TensorView dt_proc,     // [batch, nheads, nchunks, 128]
                       TensorView dA_cs,       // [batch, nheads, nchunks, 128]
-                      TensorView S_local,     // [batch, nchunks, nheads, dDim, nDim]
-                      TensorView S_in,        // [batch, nchunks, nheads, dDim, nDim]
+                      TensorView states,      // [batch, nchunks, nheads, dDim, nDim] (in-place)
                       TensorView CB,          // [batch, nchunks, ngroups, 128, 128]
                       TensorView out,         // [batch, seq_len, nheads, dDim]
                       TensorView final_state  // [batch, nheads, dDim, nDim]
@@ -232,8 +231,7 @@ void ssd_combined_fwd(TensorView x,                     // [batch, seq_len, nhea
   CHECK_INPUT(C);
   CHECK_INPUT(dt_proc);
   CHECK_INPUT(dA_cs);
-  CHECK_INPUT(S_local);
-  CHECK_INPUT(S_in);
+  CHECK_INPUT(states);
   CHECK_INPUT(CB);
   CHECK_INPUT(out);
   CHECK_INPUT(final_state);
@@ -259,8 +257,7 @@ void ssd_combined_fwd(TensorView x,                     // [batch, seq_len, nhea
 
   auto* dt_proc_ptr = static_cast<float*>(dt_proc.data_ptr());
   auto* dA_cs_ptr = static_cast<float*>(dA_cs.data_ptr());
-  auto* S_local_ptr = static_cast<float*>(S_local.data_ptr());
-  auto* S_in_ptr = static_cast<float*>(S_in.data_ptr());
+  auto* states_ptr = static_cast<float*>(states.data_ptr());
   auto* CB_ptr = static_cast<float*>(CB.data_ptr());
   auto* out_ptr = static_cast<__nv_bfloat16*>(out.data_ptr());
   auto* final_state_ptr = static_cast<float*>(final_state.data_ptr());
@@ -276,13 +273,13 @@ void ssd_combined_fwd(TensorView x,                     // [batch, seq_len, nhea
 
   status = flashinfer::sm90_ssd_combined::launch_chunk_state(
       x_ptr, B_ptr, dt_proc_ptr, dA_cs_ptr, batch, seq_len, nchunks, nheads, ngroups, dDim, nDim,
-      S_local_ptr, stream);
+      states_ptr, stream);
   TVM_FFI_ICHECK_EQ(status, cudaSuccess)
       << "ssd_combined_fwd/chunk_state failed: " << cudaGetErrorString(status);
 
-  status = flashinfer::sm90_ssd_combined::launch_pass_state(S_local_ptr, dA_cs_ptr, init_state_ptr,
+  status = flashinfer::sm90_ssd_combined::launch_pass_state(states_ptr, dA_cs_ptr, init_state_ptr,
                                                             batch, nchunks, nheads, dDim, nDim,
-                                                            S_in_ptr, final_state_ptr, stream);
+                                                            states_ptr, final_state_ptr, stream);
   TVM_FFI_ICHECK_EQ(status, cudaSuccess)
       << "ssd_combined_fwd/pass_state failed: " << cudaGetErrorString(status);
 
@@ -292,7 +289,7 @@ void ssd_combined_fwd(TensorView x,                     // [batch, seq_len, nhea
       << "ssd_combined_fwd/bmm_cb failed: " << cudaGetErrorString(status);
 
   status = flashinfer::sm90_ssd_combined::launch_chunk_scan(
-      x_ptr, C_ptr, CB_ptr, dt_proc_ptr, dA_cs_ptr, S_in_ptr, D_ptr, d_has_dDim, z_ptr, batch,
+      x_ptr, C_ptr, CB_ptr, dt_proc_ptr, dA_cs_ptr, states_ptr, D_ptr, d_has_dDim, z_ptr, batch,
       seq_len, nchunks, nheads, ngroups, dDim, nDim, out_ptr, stream);
   TVM_FFI_ICHECK_EQ(status, cudaSuccess)
       << "ssd_combined_fwd/chunk_scan failed: " << cudaGetErrorString(status);

@@ -601,10 +601,7 @@ def sm90_ssd_combined_fwd(
     dA_cs = torch.empty(
         (batch, nheads, nchunks, chunk_size), dtype=torch.float32, device=dev
     )
-    S_local = torch.empty(
-        (batch, nchunks, nheads, dDim, nDim), dtype=torch.float32, device=dev
-    )
-    S_in = torch.empty(
+    states = torch.empty(
         (batch, nchunks, nheads, dDim, nDim), dtype=torch.float32, device=dev
     )
     CB = torch.empty(
@@ -631,8 +628,7 @@ def sm90_ssd_combined_fwd(
         dt_max,
         dt_proc,
         dA_cs,
-        S_local,
-        S_in,
+        states,
         CB,
         out,
         final_states_buf,
