@@ -338,6 +338,8 @@ def mma(
         cute.arch.mbarrier_wait(sf_full + read_stage, ab_phase)
         copy_scale_s2r(read_stage, tCsSFA, tCsSFU, tCrSFA_u, tCrSFU, tscale_mn)
         copy_scale_s2r(read_stage, tCsSFA, tCsSFG, tCrSFA_g, tCrSFG, tscale_mn)
+        # Generic-proxy reads of the stage before its TMA (async-proxy) refill.
+        cute.arch.fence_proxy("async.shared", space="cta")
         cute.arch.mbarrier_arrive(sf_empty + read_stage)
         cute.arch.mbarrier_wait(ab_full + read_stage, ab_phase)
         tAsA_s = tXsA[None, None, None, read_stage]
@@ -361,6 +363,8 @@ def mma(
                 tCrG[None, None, k_block],
                 tmp_g,
             )
+        # Generic-proxy reads of the stage before its TMA (async-proxy) refill.
+        cute.arch.fence_proxy("async.shared", space="cta")
         cute.arch.mbarrier_arrive(ab_empty + read_stage)
         rescale(acc_u, tmp_u, tCrSFA_u, tCrSFU, tscale_mn)
         rescale(acc_g, tmp_g, tCrSFA_g, tCrSFG, tscale_mn)
@@ -615,6 +619,8 @@ def mma_swap(
         cute.arch.mbarrier_wait(sf_full + read_stage, ab_phase)
         copy_scale_s2r(read_stage, tCsSFA_u, tCsSFB, tCrSFA_u, tCrSFB_u, tscale_mn)
         copy_scale_s2r(read_stage, tCsSFA_g, tCsSFB, tCrSFA_g, tCrSFB_g, tscale_mn)
+        # Generic-proxy reads of the stage before its TMA (async-proxy) refill.
+        cute.arch.fence_proxy("async.shared", space="cta")
         cute.arch.mbarrier_arrive(sf_empty + read_stage)
         cute.arch.mbarrier_wait(ab_full + read_stage, ab_phase)
         tUsU_s = tXsU[None, None, None, read_stage]
@@ -638,6 +644,8 @@ def mma_swap(
                 tCrB[None, None, k_block],
                 tmp_g,
             )
+        # Generic-proxy reads of the stage before its TMA (async-proxy) refill.
+        cute.arch.fence_proxy("async.shared", space="cta")
         cute.arch.mbarrier_arrive(ab_empty + read_stage)
         rescale(acc_u, tmp_u, tCrSFA_u, tCrSFB_u, tscale_mn)
         rescale(acc_g, tmp_g, tCrSFA_g, tCrSFB_g, tscale_mn)
