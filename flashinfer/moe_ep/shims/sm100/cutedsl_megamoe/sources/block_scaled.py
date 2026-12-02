@@ -883,6 +883,13 @@ class BlockScaledSymmBuffer:
             impl_fields["topk_reduce_persistent"] = getattr(
                 cfg, "use_persistent_finalize_kernel", False
             )
+        if getattr(cfg, "internode", False):
+            impl_fields.update(
+                internode=True,
+                token_comm_kind="internode_gin",
+                ranks_per_node=getattr(cfg, "ranks_per_node", None),
+                enable_nccl_gin=True,
+            )
         kernel_cls = (
             BlackwellInferenceGenphaseMegaMoE
             if cfg.kernel_variant == "genphase"

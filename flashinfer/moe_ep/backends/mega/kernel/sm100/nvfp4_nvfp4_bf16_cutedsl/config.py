@@ -45,6 +45,9 @@ class Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
     top_k: int
     kernel_name: str = "sm100_nvfp4_nvfp4_bf16_cutedsl"
     batch_invariant: bool = field(default=False, kw_only=True)
+    # Opt-in standard SM100 NCCL GIN path. All default-PG ranks must participate.
+    internode: bool = field(default=False, kw_only=True)
+    ranks_per_node: int | None = field(default=None, kw_only=True)
     gate_up_clamp: float | None = None
     activation_clamp: float | None = None
     activation: Literal["swiglu", "situ"] = "swiglu"
@@ -114,6 +117,10 @@ class Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
                     "batch_invariant requires a specified NVFP4 CuTeDSL backend"
                 )
             validate_nvfp4_batch_invariant(self, arch="sm_100")
+        if self.internode and self.kernel_name != "sm100_nvfp4_nvfp4_bf16_cutedsl":
+            raise ValueError(
+                "internode GIN requires the standard sm100_nvfp4_nvfp4_bf16_cutedsl selector."
+            )
         validate_finalize_mode(
             self.finalize_mode, tuple(FinalizeMode), self.num_valid_tokens_tensor
         )
