@@ -24,7 +24,7 @@ Backends
 ``"cuda"``
     :class:`flashinfer.mla.SparseMLASm120Wrapper` (SM120/SM121) pinned to
     its hand-written CUDA kernels, run as a single call on a front-cached
-    runner. Same math contract for every storage family the wrapper serves
+    runner. Same math contract for the selection-only storage families
     (DSv3.2 / GLM-NSA at d_qk 576, GLM-5.3-NoPE / DSV4 / DSV4.1 at d_qk
     512): selection is purely caller-provided (``indices`` bounded by
     per-token ``backend_args['topk_length']``), there is no ``seq_lens``
@@ -57,6 +57,10 @@ Deliberately NOT backends (different op, or different lifecycle)
     have — so routing it under this front would umbrella two different math
     contracts under one name. It remains directly reachable under its own
     name.
+DOTS3_SWA
+    The wrapper's 1088-wide DOTS3_SWA route caps the index list at its
+    sliding-window size. Use :class:`flashinfer.mla.SparseMLASm120Wrapper`
+    directly for that operation.
 ``flashinfer.attention.prims_ts`` ``batch_sparse_mla_decode_with_paged_kv_cache``
     Same op family, but an experimental namespace with a plan/run wrapper
     lifecycle; it remains directly reachable under its own name.
@@ -222,6 +226,7 @@ _SM120_RUN_KEYS = (
     "return_lse",
     "lse_scale",
 )
+_DOTS3_SWA_QK_DIM = 1088
 
 # Front-cached SM120 runners keyed on (device, stream, frozen constructor
 # knobs). The wrapper owns writable split-K scratch and LSE storage, so a
@@ -232,14 +237,10 @@ _SM120_RUN_KEYS = (
 # CUDA-graph discipline for the wrapper backends: warm up eagerly on the
 # SAME stream you will capture on (the key includes the capture stream, so
 # a cold capture stream would construct and plan a runner under capture),
-# and graphs captured from one stream record that runner's pinned scratch
-# addresses — replay such graphs only in an order the caller serializes.
-# Captures that must replay concurrently take per-capture caller-owned
-# scratch via backend_args['mid_out'] / 'mid_lse' (and 'out_lse'). Cached
-# runners are retained for the process lifetime: a live graph may replay
-# against a runner's buffers at any time, so the front never evicts;
-# callers bound the footprint by pinning max_num_tokens at the largest
-# capacity they will use instead of growing it per batch.
+# and CUDA graphs that share a runner's scratch must replay serially.
+# CAKE allocates omitted scratch and LSE in the graph's private pool.
+# The front retains cached runners because CUDA graphs may still reference
+# their buffers. Pin max_num_tokens at the largest capacity you will use.
 _sm120_runners: Dict[Tuple[Any, ...], Any] = {}
 
 
@@ -315,6 +316,12 @@ def _run_sm120_wrapper(
         )
     if sm_scale is None:
         raise ValueError(f"sparse_mla_decode backend={backend!r} requires sm_scale")
+    if query.ndim and query.shape[-1] == _DOTS3_SWA_QK_DIM:
+        raise ValueError(
+            "sparse_mla_decode does not support DOTS3_SWA because its kernel "
+            "caps the index list at the sliding-window size. "
+            "Use flashinfer.mla.SparseMLASm120Wrapper directly."
+        )
     ctor = {k: backend_args[k] for k in _SM120_CTOR_KEYS if k in backend_args}
     # The front's backend name pins the wrapper's implementation: "cuda" is
     # the wrapper's hand-written SM120 kernels (its "sparse" route), "cake"
@@ -439,10 +446,11 @@ def sparse_mla_decode(
     torch.Tensor or tuple
         The selected backend's documented return value (``(out, lse)`` for
         the wrapper backends with ``backend_args['return_lse']=True``).
-        Without a caller-provided ``backend_args['out_lse']``, the cached
-        wrapper owns the returned LSE. A same-shaped call on the same stream
-        can overwrite it. To retain results across calls, supply a distinct
-        ``out_lse`` for each result or clone the LSE before the next call.
+        Without a caller-provided ``backend_args['out_lse']``, eager calls
+        and ``"cuda"`` captures can borrow LSE from the cached wrapper.
+        A same-shaped call on the same stream can overwrite it. To retain
+        results across calls, supply a distinct ``out_lse`` for each result
+        or clone the LSE before the next call.
 
     Notes
     -----
@@ -452,20 +460,22 @@ def sparse_mla_decode(
     table into a fixed 128-entry SWA prefix plus compressed entries over two
     mandatory pools, and uses the DSV4 512-wide QK geometry with fused
     ``bmm1_scale``/``bmm2_scale`` quantization semantics — a different math
-    contract, not a different ABI for this one. The experimental
+    contract, not a different ABI for this one. For DOTS3_SWA, whose kernel
+    caps the index list at its sliding-window size, use
+    :class:`SparseMLASm120Wrapper` directly. The experimental
     ``flashinfer.attention.prims_ts`` sparse-MLA decode entry is same-op but
     not wired (experimental namespace, plan/run lifecycle); use it directly.
 
     **CUDA graphs (wrapper backends).** The front caches one wrapper runner
     per (device, current stream, constructor knobs). Warm up eagerly on the
     stream you will capture on: a cold capture stream would construct and
-    plan a runner under capture. Graphs captured from the same stream share
-    that runner's split-K scratch, so replay them only in a caller-serialized
-    order; give each independently replayed capture its own scratch via
-    ``backend_args['mid_out']`` / ``'mid_lse'`` (and ``'out_lse'``). Cached
-    runners are never evicted while the process lives (a live graph may
-    replay against their buffers); pin ``max_num_tokens`` at the largest
-    capacity you will use rather than growing it per batch.
+    plan a runner under capture. For ``"cuda"``, replay graphs that share
+    runner scratch serially. Give each independently replayed capture its own
+    ``backend_args['mid_out']`` / ``'mid_lse'`` and ``'out_lse'``. For
+    ``"cake"``, omitted buffers are allocated in the graph's private memory
+    pool, so later eager calls can grow their cached scratch safely. Keep
+    any caller-supplied buffers alive for the lifetime of the graph. Pin
+    ``max_num_tokens`` at the largest capacity you will use.
 
     Per-backend dispatch counts are visible through
     ``flashinfer.mla._sparse_decode._sparse_mla_decode_stats()``;

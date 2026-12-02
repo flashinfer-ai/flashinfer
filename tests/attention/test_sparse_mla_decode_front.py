@@ -82,6 +82,31 @@ def test_dsv4_is_not_a_backend():
     assert "trtllm_dsv4" not in SPARSE_MLA_DECODE_BACKENDS
 
 
+@pytest.mark.parametrize("backend", ["auto", "cuda"])
+def test_dots3_swa_is_refused_before_wrapper_dispatch(monkeypatch, backend):
+    query = torch.zeros(1, 8, 1088, dtype=torch.bfloat16)
+    indices = torch.full((1, 576), -1, dtype=torch.int32)
+    indices[0, 513] = 0
+    monkeypatch.setattr(front, "_capability", lambda device: (12, 0))
+
+    def unexpected_launch_device():
+        pytest.fail("DOTS3_SWA reached SM120 runner setup")
+
+    monkeypatch.setattr(torch.cuda, "current_device", unexpected_launch_device)
+    with pytest.raises(ValueError, match="DOTS3_SWA.*SparseMLASm120Wrapper"):
+        sparse_mla_decode(
+            query,
+            torch.empty(1, dtype=torch.uint8),
+            indices,
+            sm_scale=1.0,
+            backend=backend,
+            backend_args={
+                "d_v": 1024,
+                "topk_length": torch.tensor([576], dtype=torch.int32),
+            },
+        )
+
+
 def test_supported_false_without_cuda():
     if torch.cuda.is_available():
         pytest.skip("CPU-only check")
