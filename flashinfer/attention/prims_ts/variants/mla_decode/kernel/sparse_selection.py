@@ -549,6 +549,7 @@ def tune_dsv4_pro_2cta_schedule(
     rope_dim: int,
     max_q_len: int,
     capacity: int,
+    rows: int,
     packed_query: bool,
     output_block_size: int,
 ) -> SparseMlaProfile:
@@ -568,20 +569,28 @@ def tune_dsv4_pro_2cta_schedule(
     ):
         return profile
     if fused_output_quant:
-        # Prefill rows with at most two KV tiles are bound by the per-row
+        # Plans of many rows with at most two KV tiles are bound by the per-row
         # epilogue. Storing the quantized rows from registers instead of the
         # staged output tile, and giving its SMEM to a third V stage, is faster
         # (DSv4 HCA prefill, 8K tokens, B4/B8/B16: GB300 1858 -> 1710,
         # 3720 -> 3413, 7425 -> 6824 us; VR200 1595 -> 1461, 3187 -> 2914,
-        # 6372 -> 5826 us). Longer lists and decode keep the staged tile (GB300
-        # CSA prefill B4: 1.9%, HCA decode B64 x Sq6 8K: 2.9% slower with
-        # register stores). Unpacked [B, Sq > 8] plans gain as well (VR200 HCA
-        # 8K, B64 x Sq9 / Sq16 / Sq32: 29.6 -> 28.8, 50.4 -> 47.7,
-        # 101.4 -> 94.2 us; not measured on GB300 below 8K tokens per
-        # request). Packed plans keep the staged tile: max_q_len only
-        # bounds their longest request, so a packed batch of short requests
-        # (e.g. speculative decode) is decode-like and was not measured.
-        if max_q_len > 8 and not packed_query and capacity <= 256:
+        # 6372 -> 5826 us). The gain follows the row count, not the query
+        # layout: VR200 HCA 8K, token-flattened plans (max_q_len = 1) of 1024 /
+        # 2048 / 8192 rows run 1.07 / 1.13 / 1.16x faster (with the fold
+        # below), while 384 rows (B64 x Sq6 decode) run 1.4% slower (GB300:
+        # 2.9%). The threshold is the smallest token-flattened size measured
+        # (1024 rows: 1.07x); 576 unpacked rows (VR200 1.026) are left out.
+        # GB300 was measured on unpacked 8K-token prefill only (>= 32K rows),
+        # so SM103 also needs max_q_len > 8. Longer lists keep the staged tile
+        # (GB300 CSA prefill B4: 1.9% slower). Packed plans keep it too: their
+        # rows only bound the live tokens, so a packed batch of short requests
+        # can be decode-sized.
+        if (
+            rows >= 1024
+            and not packed_query
+            and capacity <= 256
+            and (compute_capability == (10, 7) or max_q_len > 8)
+        ):
             # The register-store epilogue is issue bound on VR200: folding the
             # row normalization into the quantizer multiplier saves 2 of 8
             # instructions per 4 values (VR200 H128 HCA prefill B4 / B16: 1462

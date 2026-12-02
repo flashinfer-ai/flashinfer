@@ -1187,7 +1187,7 @@ class MlaDecodeTs(Nvfp4KVConfig):
         # padding in the sparse FP8 schedule; using it for stores preserves
         # gather/MMA/softmax resources and overlaps output traffic with work.
         # Split reductions, other geometries and plans that store quantized
-        # rows from registers (short-list prefill, see
+        # rows from registers (short lists, >= 1024 rows, see
         # sparse_selection.tune_dsv4_pro_2cta_schedule) retain
         # direct vector stores.
         cfg.use_tma_output = bool(
