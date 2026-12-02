@@ -6,7 +6,7 @@ import functools
 import importlib
 import math
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Tuple
 
 import torch
 
@@ -29,27 +29,6 @@ class MultiHeadLatentMoEWeights:
     router3: torch.Tensor
     experts: Tuple[torch.Tensor, ...]
     inter: int
-
-
-@dataclass(frozen=True)
-class EPCombineTarget:
-    """For expert parallelism within one node. Makes :func:`multi_head_latent_moe` store its result straight into
-    the token owners' buffers instead of returning ``out``.
-
-    ``x`` is then the rank-major EP-dispatched input [n * tokens_per_rank, local_heads, D] (tokens
-    [q * tokens_per_rank, (q + 1) * tokens_per_rank) belong to rank q). Output row (token t, local head h) is stored at
-    element ``((t % tokens_per_rank) * heads + head0 + h) * D`` of the bf16 buffer at device address ``bases[t //
-    tokens_per_rank]`` (rank q's [tokens_per_rank, heads, D] output, the layout of an EP undispatch; ``head0`` = this
-    rank's first head). ``bases`` int64 [n] on the op's device: peer-mapped addresses (e.g. symmetric memory), 16-byte
-    aligned. Every output row is stored exactly once with the same arithmetic as the default path (bitwise identical).
-    The op does NOT synchronise across ranks: the caller must make sure the owners' buffers are free before the call
-    and signal the owners after it on the same stream (e.g. cuStreamWriteValue32, whose default memory barrier orders
-    the combine kernel's NVLink stores before the flag), and the owners must wait for every writer's flag."""
-
-    bases: torch.Tensor
-    tokens_per_rank: int
-    heads: int
-    head0: int
 
 
 @functools.cache
@@ -179,18 +158,33 @@ def _check_weights(
     object.__setattr__(weights, "_checked", key)
 
 
-def _validate_moe_args(
-    weights,
-    expert_bias,
-    heads,
-    dim,
-    device,
-    top_k,
-    route_scale,
-    norm_eps,
-    swiglu_alpha,
-    swiglu_limit,
+@flashinfer_api
+def multi_head_latent_moe(
+    x: torch.Tensor,
+    weights: MultiHeadLatentMoEWeights,
+    expert_bias: torch.Tensor,
+    *,
+    top_k: int,
+    route_scale: float = 1.0,
+    norm_eps: float = 1e-12,
+    swiglu_alpha: float = 1.702,
+    swiglu_limit: float = 7.0,
+    return_routing: bool = False,
 ):
+    """Routed experts of a multi-head latent MoE layer (MAGI-2; one head is a plain latent MoE).
+
+    ``x`` [T, H, D] bf16; ``weights`` from :func:`prepare_weights`; ``expert_bias`` fp32 [H, E] (steers the selection only).
+    Per head: fp32 sigmoid router, top-k (ties to the lower expert index), weights
+    ``score / max(sum(score), norm_eps) * route_scale``, clamped SwiGLU experts
+    ``min(g, limit) * sigmoid(alpha * min(g, limit)) * (clamp(u, -limit, limit) + 1)``, fixed-order fp32 weighted sum, one
+    bf16 rounding. Unweighted expert outputs (slot rows) are stored in bf16, the precision class of other BF16 MoE kernels;
+    the SwiGLU sigmoid uses ``tanh.approx``. The output is bitwise deterministic and batch invariant.
+    Returns ``out`` [T, H, D] bf16 (and ``idx`` int32, ``probs`` fp32 [T, H, K] if ``return_routing``).
+    """
+    if x.dim() != 3 or x.dtype != torch.bfloat16 or not x.is_cuda:
+        raise ValueError("x must be a bf16 CUDA tensor [T, H, D]")
+    tokens, heads, dim = x.shape
+    device = x.device
     _check_weights(weights, heads, dim, device)
     experts = weights.router3.shape[2]
     if (
@@ -215,50 +209,6 @@ def _validate_moe_args(
         raise ValueError(f"route_scale must be finite, got {route_scale}")
     if not (math.isfinite(norm_eps) and norm_eps > 0):
         raise ValueError(f"norm_eps must be finite and > 0, got {norm_eps}")
-
-
-@flashinfer_api
-def multi_head_latent_moe(
-    x: torch.Tensor,
-    weights: MultiHeadLatentMoEWeights,
-    expert_bias: torch.Tensor,
-    *,
-    top_k: int,
-    route_scale: float = 1.0,
-    norm_eps: float = 1e-12,
-    swiglu_alpha: float = 1.702,
-    swiglu_limit: float = 7.0,
-    return_routing: bool = False,
-    ep_combine: Optional[EPCombineTarget] = None,
-):
-    """Routed experts of a multi-head latent MoE layer (MAGI-2; one head is a plain latent MoE).
-
-    ``x`` [T, H, D] bf16; ``weights`` from :func:`prepare_weights`; ``expert_bias`` fp32 [H, E] (steers the selection only).
-    Per head: fp32 sigmoid router, top-k (ties to the lower expert index), weights
-    ``score / max(sum(score), norm_eps) * route_scale``, clamped SwiGLU experts
-    ``min(g, limit) * sigmoid(alpha * min(g, limit)) * (clamp(u, -limit, limit) + 1)``, fixed-order fp32 weighted sum, one
-    bf16 rounding. Unweighted expert outputs (slot rows) are stored in bf16, the precision class of other BF16 MoE kernels;
-    the SwiGLU sigmoid uses ``tanh.approx``. The output is bitwise deterministic and batch invariant.
-    Returns ``out`` [T, H, D] bf16 (and ``idx`` int32, ``probs`` fp32 [T, H, K] if ``return_routing``).
-    Pass an ``ep_combine`` target to store output in mapped owner buffers and return ``None`` for ``out``.
-    :class:`MultiHeadLatentMoEEP` manages dispatch, mapped buffers and synchronization.
-    """
-    if x.dim() != 3 or x.dtype != torch.bfloat16 or not x.is_cuda:
-        raise ValueError("x must be a bf16 CUDA tensor [T, H, D]")
-    tokens, heads, dim = x.shape
-    device = x.device
-    _validate_moe_args(
-        weights,
-        expert_bias,
-        heads,
-        dim,
-        device,
-        top_k,
-        route_scale,
-        norm_eps,
-        swiglu_alpha,
-        swiglu_limit,
-    )
     backend = _load(weights.backend)
     units = getattr(backend, "needs_units", None)
     units = units is not None and units(dim, weights.inter)
@@ -285,22 +235,9 @@ def multi_head_latent_moe(
         swiglu_limit,
         **({"units": pair[0]} if units else {}),
     )
-    if ep_combine is not None:
-        _combine_cute.combine_to_owners(
-            y,
-            pos,
-            probs,
-            ep_combine.bases,
-            local_heads=heads,
-            heads=ep_combine.heads,
-            head0=ep_combine.head0,
-            tokens_per_rank=ep_combine.tokens_per_rank,
-        )
-        out = None
-    else:
-        out = torch.empty((tokens * heads, dim), dtype=torch.bfloat16, device=device)
-        _combine_cute.combine(y, pos, probs, out)
-        out = out.view(tokens, heads, dim)
+    out = torch.empty((tokens * heads, dim), dtype=torch.bfloat16, device=device)
+    _combine_cute.combine(y, pos, probs, out)
+    out = out.view(tokens, heads, dim)
     if return_routing:
         return out, idx.view(tokens, heads, top_k), probs.view(tokens, heads, top_k)
     return out

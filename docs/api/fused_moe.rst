@@ -281,27 +281,12 @@ and 512, and ``I`` is a positive multiple of 128. The expert MLP is fused for
 SM120 / SM121 uses ``D = 256`` and a positive multiple of 16 for ``I``.
 The router supports up to 256 experts per head and ``top_k <= min(E, 32)``.
 
-:class:`MultiHeadLatentMoEEP` distributes the expert heads over a single-node,
-peer-connected NCCL group. Each rank supplies a contiguous BF16 input
-``[local_tokens, heads, head_dim]`` and weights for its contiguous slice of
-``heads / group_size`` heads. The total head count must divide evenly across
-the group. Local token counts can differ and stay fixed for the workspace
-lifetime. Set each process's current CUDA device before constructing the
-workspace, and construct and close it collectively.
-
-By default (``return_mode="direct"``, ``chunks=1``), the combine kernel writes
-to each token owner's output. With ``return_mode="copy_engine"``, combine
-finishes each chunk locally so peer copies can return it while a later chunk
-computes. All ranks choose the same mode and chunk count. The returned tensor
-aliases the workspace and must be consumed or cloned before reuse or close.
-
 .. autosummary::
     :toctree: ../generated
 
     MultiHeadLatentMoEWeights
     prepare_multi_head_latent_moe_weights
     multi_head_latent_moe
-    MultiHeadLatentMoEEP
 
 Multi-LoRA MoE (BGMV)
 ---------------------

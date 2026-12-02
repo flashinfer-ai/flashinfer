@@ -310,7 +310,6 @@ try:
         cute_dsl_sm12x_fc2_finalize_mxfp8_mxfp4,
     )
     from .multi_head_latent_moe import (
-        MultiHeadLatentMoEEP,
         MultiHeadLatentMoEWeights,
         multi_head_latent_moe,
         prepare_multi_head_latent_moe_weights,
@@ -581,7 +580,6 @@ if _cute_dsl_available:
         "cute_dsl_sm12x_fc1_act_q1_mxfp8_mxfp4",
         "cute_dsl_sm12x_fc2_finalize_fp8",
         "cute_dsl_sm12x_fc2_finalize_mxfp8_mxfp4",
-        "MultiHeadLatentMoEEP",
         "MultiHeadLatentMoEWeights",
         "multi_head_latent_moe",
         "prepare_multi_head_latent_moe_weights",
