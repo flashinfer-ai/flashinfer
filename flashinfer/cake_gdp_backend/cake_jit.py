@@ -25951,7 +25951,10 @@ def v6_upload():
     """The native chooser's ``v6_upload(dst, src, offset, nbytes, device, stream)``, or None without it."""
     native = _v6_native_module()
     if not _V6_UPLOAD or _V6_UPLOAD[0] is not native:
-        _V6_UPLOAD[:] = [native, getattr(native, "v6_upload", None) if native is not None else None]
+        _V6_UPLOAD[:] = [
+            native,
+            getattr(native, "v6_upload", None) if native is not None else None,
+        ]
     return _V6_UPLOAD[1]
 
 
