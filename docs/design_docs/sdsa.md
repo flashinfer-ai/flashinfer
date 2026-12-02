@@ -138,8 +138,10 @@ at once. The groups share two CTAs for each SM. A group gets more CTAs when it
 needs them, so that the pages of each CTA run fit in its shared memory.
 
 FP8 keys and queries have no scales: a score is the dot product of the stored
-values. A caller that quantized them with per-tensor or per-row scales
-multiplies the scores by those scales.
+values. A caller that quantized them with a shared key scale and per-query-row
+scales multiplies the scores by those scales. Selection ranks the keys of each
+query row by their raw scores, so all keys scored for a query row must share
+one key scale.
 
 On other GPUs, such as Hopper, a Triton kernel scores BF16 keys. FP8 and NVFP4
 keys need SM10x.
