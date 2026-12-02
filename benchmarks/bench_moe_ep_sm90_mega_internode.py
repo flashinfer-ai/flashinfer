@@ -675,7 +675,9 @@ class _Fc12Experts:
             Fp8Fc2ActivationScaleK,
             SfPaddingBlock,
         )
-        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.heuristic_config import select_heuristic_config
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.heuristic_config import (
+            select_heuristic_config,
+        )
 
         args, e = self.args, self.experts
         h, k, inter = args.hidden, args.top_k, args.intermediate

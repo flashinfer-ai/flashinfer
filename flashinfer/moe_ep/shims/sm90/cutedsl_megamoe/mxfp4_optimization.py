@@ -643,7 +643,7 @@ def hopper_fp4_shared_default_tactic(
         num_topk=num_topk,
     )
     profile = normalize_hopper_mxfp4_routing_profile(routing_profile)
-    table = next(
+    table: dict[int, dict[str, Any]] = next(
         (
             table
             for reference, table in _SHARED_FP4_DEFAULTS.get(profile, ())

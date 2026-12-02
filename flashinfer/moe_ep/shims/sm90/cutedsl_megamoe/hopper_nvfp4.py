@@ -37,7 +37,17 @@ from __future__ import annotations
 import dataclasses
 import warnings
 from dataclasses import dataclass, field
-from typing import Any, Callable, ClassVar, Dict, Literal, Optional, Protocol, Tuple
+from typing import (
+    Any,
+    Callable,
+    ClassVar,
+    Dict,
+    Literal,
+    Optional,
+    Protocol,
+    Tuple,
+    cast,
+)
 
 import torch
 
@@ -936,7 +946,7 @@ def _resolve_hopper_nvfp4_mega_moe_config(
         # validation without pretending it is a complete external tactic.
         # The h scale block is validated against the final geometry.
         config = dataclasses.replace(
-            config, **resolved, fc2_act_scale_k=fc2_act_scale_k
+            config, **resolved, fc2_act_scale_k=cast(Literal[64, 128], fc2_act_scale_k)
         )
         if not isinstance(config, MegaMoEHopperNvfp4Config):
             raise RuntimeError("NVFP4 knob application changed config type.")

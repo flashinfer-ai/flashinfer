@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import warnings
-from typing import Any, Callable, ClassVar, Optional, Tuple
+from typing import Any, Callable, ClassVar, Literal, Optional, Tuple
 
 import torch
 
@@ -53,7 +53,7 @@ class MegaMoEHopperInt4Config(MegaMoEHopperMxfp4Config):
     compact_pull_buffer: bool = True
     # Direct construction keeps 1x64 FC2-activation scales; the factory and
     # the backend select the per-shape default (default_fp4_fc2_act_scale_k).
-    fc2_act_scale_k: int = dataclasses.field(default=64, kw_only=True)
+    fc2_act_scale_k: Literal[64, 128] = dataclasses.field(default=64, kw_only=True)
 
     def _validate_conversion_layout(self) -> None:
         if self.fc1_ready_mode != "tile" or self.fc2_tail_n8:

@@ -1085,7 +1085,8 @@ def resolve_hopper_mxfp4_knobs(
         hopper_mxfp4_fused_default_tactic,
     )
 
-    shape = dict(
+    default = hopper_mxfp4_fused_default_tactic(
+        num_max_tokens,
         hidden=hidden,
         intermediate=intermediate,
         num_experts=num_total_experts,
@@ -1093,10 +1094,16 @@ def resolve_hopper_mxfp4_knobs(
         routing_profile=routing_profile,
         num_topk=num_topk,
     )
-    default = hopper_mxfp4_fused_default_tactic(num_max_tokens, **shape)
     if default is None:
         default = hopper_fp4_shared_default_tactic(
-            num_max_tokens, fc2_act_scale_k=fc2_act_scale_k, **shape
+            num_max_tokens,
+            hidden=hidden,
+            intermediate=intermediate,
+            num_experts=num_total_experts,
+            world_size=world_size,
+            routing_profile=routing_profile,
+            num_topk=num_topk,
+            fc2_act_scale_k=fc2_act_scale_k,
         )
     if default is not None:
         return _validate_complete_mxfp4_tactic(

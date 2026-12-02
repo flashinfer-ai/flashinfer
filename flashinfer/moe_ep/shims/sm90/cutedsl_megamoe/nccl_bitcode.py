@@ -50,7 +50,9 @@ _INTRINSIC = re.compile(r"^@llvm\.")
 
 def _split_top_level(s: str) -> List[str]:
     """Split ``s`` on commas that are not nested in (), [], {} or <>."""
-    out, depth, cur = [], 0, []
+    out: List[str] = []
+    depth = 0
+    cur: List[str] = []
     for ch in s:
         if ch == "," and depth == 0:
             out.append("".join(cur).strip())
