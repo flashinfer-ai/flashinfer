@@ -19,7 +19,9 @@ SCALES = (
 # 13.0 turns on b12x for NVFP4 and MXFP4. The MXFP4 minimum is written inline
 # in gemm_base (no constant to read or patch). The tests compare with the flag
 # unset, so they still hold if a higher minimum sends MXFP4 to the other branch.
-def _auto(monkeypatch, cc, cuda="13.0", suitable=ALL, flag=None, use_nvfp4=True):
+def _auto(
+    monkeypatch, cc, cuda="13.0", suitable=ALL, flag=None, use_nvfp4=True, scales=SCALES
+):
     if flag is None:
         monkeypatch.delenv(FLAG, raising=False)
     else:
@@ -32,7 +34,7 @@ def _auto(monkeypatch, cc, cuda="13.0", suitable=ALL, flag=None, use_nvfp4=True)
     a = torch.empty(16, 64, dtype=torch.uint8)
     b = torch.empty(128, 64, dtype=torch.uint8).T
     return gemm_base._heuristic_func_mm_fp4(
-        list(suitable), a, b, None, None, backend="auto", use_nvfp4=use_nvfp4
+        list(suitable), a, b, *scales, backend="auto", use_nvfp4=use_nvfp4
     )
 
 
@@ -78,6 +80,28 @@ def test_flag_set_without_cutlass_keeps_auto_unchanged(monkeypatch, cc):
     _auto(monkeypatch, cc, flag="1", **kw)
     assert got and got == _auto(monkeypatch, cc, flag=None, **kw)
     assert len(logged) == 1  # logged once, though the flag missed two calls
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("cc", [(12, 0), (12, 1)])
+@pytest.mark.parametrize("which", ["a", "b"])
+@pytest.mark.parametrize("view", ["row slice", "column step 2"])
+def test_flag_set_with_non_dense_scales_keeps_auto_unchanged(
+    monkeypatch, cc, which, view
+):
+    # The SM12x CUTLASS kernel reads the scales as packed, so a non-dense scale
+    # tensor gives wrong values there, while cuDNN raises for some of these
+    # layouts (RTX 5090). With the flag, auto must then keep the candidates it
+    # has without the flag instead of offering CUTLASS alone.
+    wide = torch.empty(256, 16, dtype=torch.uint8)
+    sparse = wide[::2, :8] if view == "row slice" else wide[:128, ::2]
+    scales = (sparse, SCALES[1]) if which == "a" else (SCALES[0], sparse.T)
+    got = _auto(monkeypatch, cc, flag="1", scales=scales)
+    assert got != ["cutlass"]
+    assert got == _auto(monkeypatch, cc, flag=None, scales=scales)
+    # Dense views (a transpose, a reshape) keep CUTLASS alone.
+    dense = (SCALES[0].reshape(-1), SCALES[1])
+    assert _auto(monkeypatch, cc, flag="1", scales=dense) == ["cutlass"]
 
 
 @pytest.mark.cpu_only

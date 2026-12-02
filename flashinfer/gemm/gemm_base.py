@@ -10039,6 +10039,21 @@ def _is_column_major(t: torch.Tensor) -> bool:
     return (rows <= 1 or t.stride(0) == 1) and (cols <= 1 or t.stride(1) == rows)
 
 
+def _is_dense(t: torch.Tensor) -> bool:
+    """Whether t covers its storage span with no gaps, in any dimension order.
+
+    Transposed or reshaped views of a contiguous tensor are dense; a strided slice is not.
+    """
+    expected = 1
+    for stride, size in sorted(
+        (t.stride(i), t.size(i)) for i in range(t.dim()) if t.size(i) != 1
+    ):
+        if stride != expected:
+            return False
+        expected *= size
+    return True
+
+
 @supported_compute_capability([100, 103, 107, 110, 120, 121])
 def _cutlass_gemm_fp4_requirement(
     a: torch.Tensor,
@@ -11539,10 +11554,17 @@ def _heuristic_func_mm_fp4(
     # CUTLASS alone. When "cutlass" is not among the suitable
     # backends (for example a call _cutlass_gemm_fp4_requirement rejects), auto
     # chooses as it does without the flag. If that leaves a backend to run, it
-    # logs once that the flag had no effect.
+    # logs once that the flag had no effect. The same holds for scale tensors
+    # that are not dense. The SM12x CUTLASS kernel reads them as packed and
+    # returns wrong values, while cuDNN raises for some of these layouts
+    # (RTX 5090). So the flag must not send them to CUTLASS alone.
     flag_without_cutlass = False
     if major == 12 and _fp4_gemm_stream_k_flag_set():
-        if "cutlass" in suitable_backends:
+        if (
+            "cutlass" in suitable_backends
+            and _is_dense(a_descale)
+            and _is_dense(b_descale)
+        ):
             return ["cutlass"]
         flag_without_cutlass = True
     if is_sm120 and b12x_cuda_supported:
@@ -11869,7 +11891,8 @@ def mm_fp4(
         ``"b12x"`` (NVFP4 from CUDA 12.9, MXFP4 from CUDA 13), then
         ``"cutlass"``, then ``"cudnn"``. With
         ``FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1`` on SM12x (SM120, SM121),
-        ``"auto"`` offers only ``"cutlass"`` when CUTLASS can run the call.
+        ``"auto"`` offers only ``"cutlass"`` when CUTLASS can run the call
+        and both scale tensors are dense.
         Otherwise it chooses as it does without the flag and, when another
         backend can run the call, logs once per process that the flag had
         no effect. With the flag, an ``"auto"``
