@@ -66,14 +66,18 @@ from .api import (
     CuTileNvfp4Bf16Config,
     CuTileNvfp4Config,
     CuteDslConfig,
+    FireflyNvfp4Config,
     BatchInvariantBf16Config,
+    BatchInvariantFp8BlockConfig,
     BatchInvariantFp8PerTensorConfig,
+    BatchInvariantFp4Config,
     FrostLowLatencyConfig,
     MoEActivationPack,
     MoEConfig,
     MoEWeightPack,
     PrimsTsConfig,
     SM12xFp8Config,
+    SpecializedFp8BlockConfig,
     SM12xMxfp8Mxfp4Config,
     SM12xNvfp4Bf16Config,
     SM12xNvfp4Config,
@@ -112,8 +116,10 @@ from .runners import (
     CuTileNvfp4Bf16Runner,
     CuTileNvfp4Runner,
     CuteDslRunner,
+    FireflyNvfp4Runner,
     PrimsTsRunner,
     SM12xFp8Runner,
+    SpecializedFp8BlockRunner,
     SM12xMxfp8Mxfp4Runner,
     SM12xNvfp4Bf16Runner,
     SM12xNvfp4Runner,
@@ -130,6 +136,8 @@ from .backends.cudnn_frost.mxfp8_mxfp4.moe import CudnnFrostMxfp8Mxfp4MoeRunner
 from .backends.frost_low_latency.runner import FrostLowLatencyRunner
 from .batch_invariant.runner import BatchInvariantMoeRunner
 from .batch_invariant.runner_fp8 import BatchInvariantFp8PerTensorRunner
+from .batch_invariant.runner_fp8_block import BatchInvariantFp8BlockRunner
+from .batch_invariant.runner_fp4 import BatchInvariantFp4Runner
 from .utils import map_to_hybrid_bucket
 
 # Concrete host runners for configured candidates; device kernel loading stays deferred.
@@ -167,8 +175,10 @@ _RunnerT = Union[
     CuTileNvfp4Bf16Runner,
     CuTileNvfp4Runner,
     CuteDslRunner,
+    FireflyNvfp4Runner,
     PrimsTsRunner,
     SM12xFp8Runner,
+    SpecializedFp8BlockRunner,
     SM12xMxfp8Mxfp4Runner,
     SM12xNvfp4Bf16Runner,
     SM12xNvfp4Runner,
@@ -179,6 +189,8 @@ _RunnerT = Union[
     TrtllmMxInt4RoutedRunner,
     B12xNvfp4Runner,
     B12xW4A16Runner,
+    BatchInvariantFp8BlockRunner,
+    BatchInvariantFp4Runner,
 ]
 
 # Map backend-config class -> runner class
@@ -215,8 +227,10 @@ _BACKEND_RUNNERS: Dict[type, Type[_RunnerT]] = {
     CuTileNvfp4Bf16Config: CuTileNvfp4Bf16Runner,
     CuTileNvfp4Config: CuTileNvfp4Runner,
     CuteDslConfig: CuteDslRunner,
+    FireflyNvfp4Config: FireflyNvfp4Runner,
     PrimsTsConfig: PrimsTsRunner,
     SM12xFp8Config: SM12xFp8Runner,
+    SpecializedFp8BlockConfig: SpecializedFp8BlockRunner,
     SM12xMxfp8Mxfp4Config: SM12xMxfp8Mxfp4Runner,
     SM12xNvfp4Bf16Config: SM12xNvfp4Bf16Runner,
     SM12xNvfp4Config: SM12xNvfp4Runner,
@@ -228,6 +242,8 @@ _BACKEND_RUNNERS: Dict[type, Type[_RunnerT]] = {
     B12xNvfp4Config: B12xNvfp4Runner,
     B12xW4A16Config: B12xW4A16Runner,
     BatchInvariantFp8PerTensorConfig: BatchInvariantFp8PerTensorRunner,
+    BatchInvariantFp8BlockConfig: BatchInvariantFp8BlockRunner,
+    BatchInvariantFp4Config: BatchInvariantFp4Runner,
 }
 
 
@@ -381,8 +397,9 @@ class MoELayer:
                 f"runners: [{mvp}].{hint}{reasons}"
             )
 
-        # Cross-backend winner cache, keyed by (num_tokens tuning bucket,
-        # routing input mode).  See the MoELayer reuse contract (CR4): the
+        # Cross-backend winner cache, keyed by token-count bucket, routing
+        # mode, eligible runners, and Prims-TS layout, bias, and finalization.
+        # See the MoELayer reuse contract (CR4): the
         # fastest backend can differ across token-count buckets, so each bucket
         # caches its own winner; the mode qualifier keeps a winner tuned for
         # one routing input style (e.g. pre-routed → CuteDSL) from being
@@ -403,7 +420,8 @@ class MoELayer:
 
         Only runners that support this pack's ``routing_input_mode`` compete —
         not every backend has an in-kernel router — and the winner is cached
-        per ``(token-count bucket, mode)`` so repeated calls skip reselection.
+        per token-count bucket, routing mode, eligible runners, and effective
+        Prims-TS layout, bias, and finalization mode. Repeated calls reuse the winner.
         Candidate pools containing Frost low-latency use exact token counts
         because their bounded tactics need not cover every row in a bucket.
 
@@ -434,6 +452,7 @@ class MoELayer:
             If no usable backend supports this pack's ``routing_input_mode``.
         """
         eligible = self._eligible_runners(act_pack, weight_pack)
+        runners = [self.runners[index] for index in eligible]
         ceiling = self.config.execution.tune_max_num_tokens
         mode = act_pack.routing_input_mode
 
@@ -442,16 +461,32 @@ class MoELayer:
         # Sharing their winner with T=3 or T=5..7 is not a valid specialization.
         # Other candidate pools retain hybrid bucketing; Frost admits at most
         # eight token counts, so exact keys remain bounded.
-        if any(
-            isinstance(self.runners[index], FrostLowLatencyRunner) for index in eligible
-        ):
+        if any(isinstance(runner, FrostLowLatencyRunner) for runner in runners):
             bucket = act_pack.num_tokens
         # Candidate positions distinguish different options for the same backend
         # and prevent changing weight views or shape eligibility from reusing a winner.
-        winner_key = (bucket, mode, eligible)
+        # Prims-TS derives the layout from the current weight pack. Rubin's
+        # fused-only tactics also depend on the effective finalization mode.
+        prims_modes = tuple(
+            (
+                runner._weight_layout(view := weight_pack.get_view(runner.backend_key)),
+                runner._expert_bias_key(view),
+                runner._effective_fused_finalize(
+                    zero_rows_without_local_expert=act_pack.zero_rows_without_local_expert
+                ),
+            )
+            for runner in runners
+            if isinstance(runner, PrimsTsRunner)
+        )
+        winner_key = (bucket, mode, eligible, prims_modes)
         winner = self._winners.get(winner_key)
+        inputs = None
+        if winner is not None and isinstance(cached_runner := winner[0], PrimsTsRunner):
+            inputs = cached_runner.pack_inputs(act_pack, weight_pack)
+            if not cached_runner.validate_tactic(inputs, winner[1]):
+                winner = None
+                inputs = None
         if winner is None:
-            runners = [self.runners[index] for index in eligible]
             winner = self._select_winner(act_pack, weight_pack, runners)
             self._winners[winner_key] = winner
             if len(self._winners) > 128:
@@ -460,7 +495,8 @@ class MoELayer:
             self._winners.move_to_end(winner_key)
         runner, tactic = winner
         self._last_winner_backend = runner.backend_key
-        inputs = runner.pack_inputs(act_pack, weight_pack)
+        if inputs is None:
+            inputs = runner.pack_inputs(act_pack, weight_pack)
         return runner.forward(
             inputs,
             tactic=tactic,

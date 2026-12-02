@@ -138,6 +138,7 @@ class Sm90PullFp8MegaKernelBackend(MegaKernelBackend):
             fp8_scale_mode=k.fp8_scale_mode,
             fc1_activation_dequant_scale=k.fc1_activation_dequant_scale,
             fc2_activation_dequant_scale=k.fc2_activation_dequant_scale,
+            fc1_weight_layout=k.fc1_weight_layout,
         )
 
     def validate_transformed_weights(
@@ -158,7 +159,7 @@ class Sm90PullFp8MegaKernelBackend(MegaKernelBackend):
         )
 
     supports_live_token_tuning = True
-    _knob_cache_module = "flashinfer.moe_ep.kernel_src.sm90.pull_style_cutedsl_megakernel.shim.knob_cache"
+    _knob_cache_module = "flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.knob_cache"
 
     def _tuning_key(self, fleet_params: FleetParams) -> dict[str, Any]:
         k = self._kernel_config
@@ -219,6 +220,13 @@ class Sm90PullFp8MegaKernelBackend(MegaKernelBackend):
             "dedup_dispatch": k.dedup_dispatch,
             "grouped_token_back": k.grouped_token_back,
             "combine_format": k.combine_format,
+            "rank_dedup": k.rank_dedup,
+            "rank_return_dtype": k.rank_return_dtype,
+            "rank_combine_min_copies": k.rank_combine_min_copies,
+            "rank_ragged_stripe_rows": k.rank_ragged_stripe_rows,
+            "whole_token_inference": k.whole_token_inference,
+            "balanced_rank_routes": k.balanced_rank_routes,
+            "fc1_weight_layout": k.fc1_weight_layout,
             "active_dispatch_warps": k.active_dispatch_warps,
             "compact_pull_buffer": k.compact_pull_buffer,
             "dispatch_pull_batch": k.dispatch_pull_batch,
@@ -228,12 +236,13 @@ class Sm90PullFp8MegaKernelBackend(MegaKernelBackend):
             "fold_producer_warps": k.fold_producer_warps,
             "generate_c": k.generate_c,
             "tail_split_pairs": k.tail_split_pairs,
+            "deterministic": k.deterministic,
         }
 
     def _allocate_workspace(self, fleet_params: FleetParams) -> Any:
         # Backend talks only to the pull_style_cutedsl_megakernel shim (never
         # src/ directly).
-        from ......kernel_src.sm90.pull_style_cutedsl_megakernel import (
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import (
             get_symm_buffer_for_hopper_fp8_mega_moe,
         )
 
@@ -286,9 +295,7 @@ class Sm90PullFp8MegaKernelBackend(MegaKernelBackend):
             # Pre-staged fp8 + scales: byte-copy into the symmetric buffers.
             # Backend talks only to the pull_style_cutedsl_megakernel shim.
             if k.fp8_scale_mode == "blockwise":
-                from ......kernel_src.sm90.pull_style_cutedsl_megakernel import (
-                    Fp8BlockScaleK,
-                )
+                from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import Fp8BlockScaleK
 
                 sf_cols = workspace.hidden // Fp8BlockScaleK
                 assert t.scales is not None
@@ -297,7 +304,7 @@ class Sm90PullFp8MegaKernelBackend(MegaKernelBackend):
                     t.scales[:num_tokens, :sf_cols].to(torch.float32)
                 )
             else:
-                from ......kernel_src.sm90.pull_style_cutedsl_megakernel import (
+                from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import (
                     Fp8E8M0SfVecSize,
                     ceil_div,
                 )
@@ -331,9 +338,7 @@ class Sm90PullFp8MegaKernelBackend(MegaKernelBackend):
         output: torch.Tensor | None,
     ) -> torch.Tensor:
         # Backend talks only to the pull_style_cutedsl_megakernel shim.
-        from ......kernel_src.sm90.pull_style_cutedsl_megakernel import (
-            hopper_fp8_mega_moe,
-        )
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import hopper_fp8_mega_moe
 
         if output is not None:
             num_tokens = output.shape[0]
@@ -355,7 +360,7 @@ class Sm90PullFp8MegaKernelBackend(MegaKernelBackend):
         if self._autotune_pending:
             # COLLECTIVE: every EP rank reaches this first compute() together,
             # so the candidate sweep stays in lockstep (see shim/autotune.py).
-            from ......kernel_src.sm90.pull_style_cutedsl_megakernel import (
+            from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import (
                 autotune_hopper_fp8_mega_moe,
             )
 
@@ -410,7 +415,7 @@ class Sm90PullFp8MegaKernelBackend(MegaKernelBackend):
         if self._kernel_config.knobs == "auto":
             # Autotuning mutates the frontend; keep these sessions unpooled.
             return None
-        from ......kernel_src.sm90.pull_style_cutedsl_megakernel import (
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import (
             _get_symm_buffer_for_hopper_fp8_mega_moe_from_resolved_config,
             resolve_hopper_fp8_mega_moe_config,
         )
