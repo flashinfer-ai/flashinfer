@@ -1,6 +1,16 @@
 ---
 name: debug-cuda-crash
-description: Tutorial for debugging CUDA crashes using API logging
+description: Debugs CUDA crashes and numerical errors in FlashInfer with @flashinfer_api logging (FLASHINFER_LOGLEVEL, FLASHINFER_LOGDEST), which records API inputs before a kernel runs, combined with compute-sanitizer, cuda-gdb and in-kernel printf. Use when a FlashInfer call fails with an illegal memory access, NaN or Inf output, out-of-memory, or a dtype or shape mismatch, including multi-GPU runs.
+license: Apache-2.0
+metadata:
+  author: "FlashInfer Team"
+  tags:
+    - flashinfer
+    - cuda
+    - debugging
+    - logging
+    - compute-sanitizer
+    - gpu
 ---
 
 # Tutorial: Debugging CUDA Crashes with API Logging
@@ -333,7 +343,7 @@ my_kernel(input, output)
 torch.cuda.synchronize()  # ← Flushes printf output
 ```
 
-### ⚠️ Warp-Specialized Kernels: Choosing the Right Print Thread
+### ⚠ Warp-Specialized Kernels: Choosing the Right Print Thread
 
 **Problem**: `threadIdx.x == 0` doesn't work for all warps (warp starting at thread 32 won't have thread 0).
 
@@ -457,13 +467,13 @@ Logging has zero overhead when disabled (decorator returns original function).
 export FLASHINFER_LOGLEVEL=3   # Skip tensor statistics
 ```
 
-### Statistics Skipped in CUDA Graph
+### Statistics During CUDA Graph Capture
 
-**Warning**: `[statistics skipped: CUDA graph capture in progress]`
+**Log line**: `[stats deferred to GPU kernel: id=<N>; look for '[flashinfer stats] id=<N> ...' in graph replay output]`
 
-**What it means**: Level 5 statistics are automatically skipped during CUDA graph capture (to avoid synchronization)
+**What it means**: Level 5 cannot compute statistics on the host during capture without synchronizing. For supported, contiguous CUDA tensors it captures a small statistics kernel instead, which prints the statistics from the GPU each time the graph replays. Match the replay output to the logged call by its id.
 
-**This is normal**: The framework protects you from graph capture issues.
+**Fallback**: `[statistics skipped: CUDA graph capture in progress]` means the tensor's dtype is unsupported, it is not contiguous, or the statistics kernel could not be loaded. To see that call's statistics, reproduce it outside the graph (eager mode).
 
 ## Quick Examples
 

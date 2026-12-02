@@ -1,6 +1,16 @@
 ---
 name: add-cuda-kernel
-description: Step-by-step tutorial for adding new CUDA kernels to FlashInfer
+description: Step-by-step workflow for adding a new CUDA kernel to FlashInfer, covering the kernel in include/, the launcher and TVM-FFI binding in csrc/, the JIT generator, the Python API with @flashinfer_api and @backend_requirement, a TraceTemplate, tests, AOT registration, the export and a benchmark. Use when adding, creating or implementing a new CUDA kernel or operator in the FlashInfer repository, or when asking which files a new FlashInfer kernel must touch.
+license: Apache-2.0
+metadata:
+  author: "FlashInfer Team"
+  tags:
+    - flashinfer
+    - cuda
+    - kernel
+    - jit
+    - tvm-ffi
+    - gpu
 ---
 
 # Tutorial: Adding a New Kernel to FlashInfer
@@ -915,6 +925,7 @@ pytest tests/test_scale.py::test_scale_correctness[float16-128] -v
 Create a benchmark file in `benchmarks/` (e.g., `benchmarks/bench_scale.py`):
 
 ```python
+import numpy as np
 import torch
 from flashinfer.testing import bench_gpu_time
 
@@ -935,15 +946,18 @@ def bench_scale():
             x = torch.randn(size, dtype=dtype, device="cuda")
 
             # Benchmark with CUPTI (auto-fallback to CUDA events)
-            median_time, std_time = bench_gpu_time(
+            times = bench_gpu_time(
                 flashinfer.scale,
-                args=(x, 2.0),
+                input_args=(x, 2.0),
                 enable_cupti=True,
                 dry_run_iters=10,
                 repeat_iters=100,
             )
+            # Per-iteration times in milliseconds
+            median_us = float(np.median(times)) * 1e3
+            std_us = float(np.std(times)) * 1e3
 
-            print(f"{size:>10} {str(dtype):>10} {median_time*1e6:>12.2f} {std_time*1e6:>10.2f}")
+            print(f"{size:>10} {str(dtype):>10} {median_us:>12.2f} {std_us:>10.2f}")
 
 if __name__ == "__main__":
     bench_scale()
@@ -955,7 +969,7 @@ if __name__ == "__main__":
 - Using the unified benchmarking framework in `benchmarks/flashinfer_benchmark.py` if applicable
 - Testing across different problem sizes and configurations
 
-→ **For complete benchmarking guide, see [`.claude/skills/benchmark-kernel/SKILL.md`](../benchmark-kernel/SKILL.md)**
+→ **For the complete benchmarking guide, use the `benchmark-kernel` skill.**
 
 ## Summary of Files Created/Modified
 
