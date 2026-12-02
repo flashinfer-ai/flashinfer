@@ -10468,6 +10468,10 @@ class SpecializedW4A16Runner(B12xW4A16Runner):
         # EP rejection): deliberately skip _B12xRunner's stock-path
         # requirements — the specialized kernels need neither the CuTe DSL
         # package nor SM121 support.
+        # Fused shared experts are rejected first, as the Cake runner does:
+        # these kernels serve ReLU2 only, and the base order would report
+        # the activation before the shared-experts rejection.
+        self._assert_shared_experts_supported()
         super(_B12xRunner, self)._check_support()
 
         from ..utils import get_compute_capability
