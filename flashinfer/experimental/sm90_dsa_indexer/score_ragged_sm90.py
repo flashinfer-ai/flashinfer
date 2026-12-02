@@ -1,4 +1,6 @@
-"""QSA indexer prefill scoring for SM90 (Hopper), request-relative layout.
+"""Ragged (prefill) indexer scoring for SM90: the BF16, 4-head scorer of the
+``backend="sm90"`` ragged form of :func:`flashinfer.dsa_indexer.dsa_indexer_det_topk`
+(the QSA indexer geometry).
 
 For every query row ``r`` and every key ``j`` of its window ``[starts[r], ends[r])``::
 
@@ -905,7 +907,7 @@ def run(
             ).mark_layout_dynamic(leading_dim=0),
         )
         fn = build_and_load_cute_dsl_kernel(
-            "qsa_indexer_score_prefill_sm90",
+            "sm90_dsa_indexer_score_ragged",
             f"bf16_d{HEAD_DIM}_h{HEADS}_ns{nstage}_st{int(store)}_al{int(aligned)}_hm{int(head_major)}_ts{int(tma_store)}_ob{obuf}",
             lambda: cute.compile(
                 kern,

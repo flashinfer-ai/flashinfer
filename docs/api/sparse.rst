@@ -245,58 +245,28 @@ on every layout in this version, so the fused path runs only on request.
     msa_icp_comm_layout
 
 
-flashinfer.qsa_ops
-==================
+flashinfer.dsa_indexer
+======================
 
-The QSA (Qwen Sparse Attention) **indexer** of Qwen3.8-Flash-Next on SM90
-(Hopper): it selects, for every query token, the 512 compressed key blocks
-(4 tokens each) that the sparse attention reads. With ``q`` the 4-head index
-query and ``k`` one 128-d compressed key per 4 tokens::
+Experimental DSA-style indexers: per query row, the exact top-k keys by
+``s[t, j] = sum_h w[t, h] * relu(q[t, h] . k[j])``.
+:func:`dsa_indexer_det_topk` scores and selects with the deterministic DSA
+ranking (score descending, then the larger key id).
+:func:`dsa_indexer_logits` returns only the scores, for a faster
+non-deterministic selection with :func:`flashinfer.top_k_ragged_transform`.
 
-    score[r, j] = (1 / sqrt(128)) * sum_h relu(q[r, h, :] . k[j, :])
+``backend="sm90"`` serves the indexer of Qwen3.8's QSA (Qwen Sparse Attention)
+on Hopper: BF16 queries with 4 heads of 128, one 128-d compressed key per 4
+tokens (``ratio=4``), no head weights (``w=None``), top 512. Its ragged
+(prefill) form takes per-request key segments, and its paged (decode /
+target-verify) form takes a cache of 16-key pages. The scores are
+bit-identical to SGLang's TileLang QSA scorers at unit scale. These APIs
+complement :ref:`apiqsa`, which runs attention over the selected blocks.
 
-and the selection is the top 512 scores of the blocks a row can see (every
-block when it sees at most 512). These APIs complement :ref:`apiqsa`, which
-runs attention over caller-selected blocks.
-
-.. list-table::
-   :header-rows: 1
-
-   * - API
-     - Purpose
-     - Kernel
-   * - ``qsa_indexer_score_prefill``
-     - prefill block scores over packed keys
-     - warp-specialized WGMMA (CuTe DSL), TMA loads and stores
-   * - ``qsa_indexer_topk``
-     - exact top-512 per row of a score matrix
-     - CuTe DSL, sampled threshold + one-pass candidate collection
-   * - ``qsa_indexer_select_prefill``
-     - prefill scores + top-512 with a bounded workspace
-     - the two above
-   * - ``qsa_indexer_score_decode``
-     - decode / target-verify scores over the paged compressed-key cache
-     - paged WGMMA scorer (bit-identical to SGLang's TileLang scorer) for page size 64
-       and at most 4 rows per sequence; other shapes use the paged scorer of
-       ``flashinfer.experimental.qwen_3_5_block``
-   * - ``qsa_indexer_select_decode``
-     - decode / target-verify scores + top-512
-     - the two above
-
-Inputs are bfloat16; scores are float32. Selected block ids are relative to
-each row's window (request-relative compressed block ids), in arbitrary order,
-padded with ``-1``; exact ties at the cutoff are broken arbitrarily. Every
-operator is CUDA-graph capturable (no host synchronization; outputs and
-workspaces can be preallocated).
-
-.. currentmodule:: flashinfer.qsa_ops
+.. currentmodule:: flashinfer.dsa_indexer
 
 .. autosummary::
     :toctree: ../generated
 
-    qsa_indexer_score_prefill
-    qsa_indexer_topk
-    qsa_indexer_select_prefill
-    qsa_indexer_score_decode
-    qsa_indexer_select_decode
-    prefill_scores_width
+    dsa_indexer_det_topk
+    dsa_indexer_logits

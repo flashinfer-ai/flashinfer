@@ -1,10 +1,12 @@
-"""QSA indexer decode / target-verify scoring for SM90 over the paged key cache.
+"""Paged (decode / target-verify) indexer scoring for SM90: the BF16, 4-head
+scorer of the ``backend="sm90"`` paged form of
+:func:`flashinfer.dsa_indexer.dsa_indexer_det_topk` (the QSA indexer geometry).
 
-For sequence ``b`` with ``Q`` query rows (``Q = 1`` decode, ``Q = draft tokens``
-for target verify), row ``s`` sits at position ``pos = seq_lens[b] - Q + s`` and
-sees the ``n_vis = (pos + 1) // 4`` complete compressed blocks; its scores are::
+For request ``b`` with ``Q`` query rows (``Q = 1`` decode, ``Q = draft tokens + 1``
+for target verify), row ``s`` sees the first ``n = lens[b * Q + s]`` keys of the
+request; its scores are::
 
-    out[b * Q + s, j] = scale * sum_h relu(q[b * Q + s, h, :] . kbar[b, j])   for j < n_vis
+    out[b * Q + s, j] = scale * sum_h relu(q[b * Q + s, h, :] . kbar[b, j])   for j < n
     kbar[b, j] = k_cache[page_table[b, j // 16], j % 16]
 
 One CTA streams a range of 64-key tiles of one sequence (four 16-block pages per
@@ -55,9 +57,8 @@ class QsaIndexerScoreDecode:
         mQ: cute.Tensor,  # (rows * H, 128) bf16 (heads 0..3 of each row are read)
         mK: cute.Tensor,  # (pages * 16, 128) bf16
         mTab: cute.Tensor,  # (B, max_pages) int32
-        mSeq: cute.Tensor,  # (B,) int32
+        mLens: cute.Tensor,  # (B * Q,) int32 visible keys of each row
         mO: cute.Tensor,  # (rows, width) fp32
-        mCnt: cute.Tensor,  # (rows,) int32
         nseq: cutlass.Int32,
         qheads: cutlass.Int32,
         max_pages: cutlass.Int32,
@@ -85,9 +86,8 @@ class QsaIndexerScoreDecode:
             mQ,
             mK,
             mTab,
-            mSeq,
+            mLens,
             mO,
-            mCnt,
             qheads,
             max_pages,
             width,
@@ -104,9 +104,8 @@ class QsaIndexerScoreDecode:
         mQ: cute.Tensor,
         mK: cute.Tensor,
         mTab: cute.Tensor,
-        mSeq: cute.Tensor,
+        mLens: cute.Tensor,
         mO: cute.Tensor,
-        mCnt: cute.Tensor,
         qheads: cutlass.Int32,
         max_pages: cutlass.Int32,
         width: cutlass.Int32,
@@ -122,14 +121,15 @@ class QsaIndexerScoreDecode:
         b, sp, _ = cute.arch.block_idx()
         lane = cute.arch.lane_idx()
 
-        seq = mSeq[b]
         max_vis = max_pages * PAGE_ROWS
-        # the last row sees the most blocks
-        n_vis_max = seq // 4
+        # the request's longest row bounds the tiles
+        n_vis_max = cutlass.Int32(0)
+        for s in cutlass.range_constexpr(Q):
+            v = mLens[b * Q + s]
+            if v > n_vis_max:
+                n_vis_max = v
         if n_vis_max > max_vis:
             n_vis_max = max_vis
-        if n_vis_max < 0:
-            n_vis_max = cutlass.Int32(0)
         n_tiles_b = (n_vis_max + BLOCK_N - 1) // BLOCK_N
         per = (n_tiles_b + splits - 1) // splits
         t0 = sp * per
@@ -147,19 +147,9 @@ class QsaIndexerScoreDecode:
         c4 = lane % 4
         my_vis = cutlass.Int32(0)
         if c4 < Q:
-            my_vis = (seq - Q + c4 + 1) // 4
+            my_vis = mLens[b * Q + c4]
             if my_vis > max_vis:
                 my_vis = max_vis
-            if my_vis < 0:
-                my_vis = cutlass.Int32(0)
-        if sp == 0:
-            if tidx < Q:
-                cv = (seq - Q + tidx + 1) // 4
-                if cv > max_vis:
-                    cv = max_vis
-                if cv < 0:
-                    cv = cutlass.Int32(0)
-                mCnt[b * Q + tidx] = cv
 
         @cute.struct
         class SharedStorage:
@@ -328,21 +318,21 @@ def run(
     q: torch.Tensor,
     k_cache: torch.Tensor,
     page_table: torch.Tensor,
-    seq_lens: torch.Tensor,
+    lens: torch.Tensor,
     out: torch.Tensor,
-    counts: torch.Tensor,
     rows_per_seq: int,
     splits: int,
     scale: float,
     nstage: int = 3,
 ) -> None:
-    """``q [B * Q, H >= 4, 128]`` bf16 (head stride 128, row stride H * 128),
-    ``k_cache [pages, 16, 1, 128]`` bf16, ``page_table [B, max_pages]`` int32,
-    ``seq_lens [B]`` int32, ``out [B * Q, width]`` fp32 (unit column stride),
-    ``counts [B * Q]`` int32."""
-    nseq = seq_lens.shape[0]
-    qheads = q.shape[1]
-    q2 = q.reshape(q.shape[0] * qheads, HEAD_DIM)
+    """``q [B * Q, 4, 128]`` bf16 (unit dim stride, head stride 128, row stride a
+    multiple of 128: a head slice of a wider tensor is read in place),
+    ``k_cache [pages, 16, 128]`` bf16 (rows contiguous), ``page_table
+    [B, max_pages]`` int32, ``lens [B * Q]`` int32 visible keys per row,
+    ``out [B * Q, width]`` fp32 (unit column stride)."""
+    nseq = page_table.shape[0]
+    qheads = q.stride(0) // HEAD_DIM  # head slots per row in memory
+    q2 = q.as_strided((q.shape[0] * qheads, HEAD_DIM), (HEAD_DIM, 1))
     k2 = k_cache.reshape(-1, HEAD_DIM)
     key = (rows_per_seq, nstage)
     fn = _COMPILED.get(key)
@@ -358,18 +348,15 @@ def run(
             from_dlpack(
                 page_table, assumed_align=4, enable_tvm_ffi=True
             ).mark_layout_dynamic(leading_dim=1),
-            from_dlpack(
-                seq_lens, assumed_align=4, enable_tvm_ffi=True
-            ).mark_layout_dynamic(leading_dim=0),
+            from_dlpack(lens, assumed_align=4, enable_tvm_ffi=True).mark_layout_dynamic(
+                leading_dim=0
+            ),
             from_dlpack(out, assumed_align=4, enable_tvm_ffi=True).mark_layout_dynamic(
                 leading_dim=1
             ),
-            from_dlpack(
-                counts, assumed_align=4, enable_tvm_ffi=True
-            ).mark_layout_dynamic(leading_dim=0),
         )
         fn = build_and_load_cute_dsl_kernel(
-            "qsa_indexer_score_decode_sm90",
+            "sm90_dsa_indexer_score_paged",
             f"bf16_d{HEAD_DIM}_h{HEADS}_q{rows_per_seq}_ns{nstage}",
             lambda: cute.compile(
                 kern,
@@ -390,9 +377,8 @@ def run(
         q2,
         k2,
         page_table,
-        seq_lens,
+        lens,
         out,
-        counts,
         nseq,
         qheads,
         page_table.shape[1],
