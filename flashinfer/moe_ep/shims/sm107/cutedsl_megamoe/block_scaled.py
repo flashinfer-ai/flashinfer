@@ -417,8 +417,16 @@ class Sm107BlockScaledMoeConfig:
         mode, hint = self.schedule_policy
         if mode not in ("grouped", "phase_interleave", "decode"):
             raise ValueError(f"unknown schedule mode {mode!r}.")
-        if hint is not None and (type(hint) is not int or hint <= 0):
-            raise ValueError("schedule hint must be a positive Python integer or None.")
+        if hint is not None:
+            if mode == "decode":
+                if type(hint) is not int or not 0 <= hint < 65536:
+                    raise ValueError(
+                        "Decode FC1 lead must be an int in [0, 65535] or None."
+                    )
+            elif type(hint) is not int or hint <= 0:
+                raise ValueError(
+                    "schedule hint must be a positive Python integer or None."
+                )
         if self.work_id_mode not in ("grid_stride", "atomic_counter"):
             raise ValueError(f"unknown work_id_mode {self.work_id_mode!r}.")
         if self.token_back_mode not in (
@@ -491,11 +499,17 @@ class Sm107BlockScaledMoeConfig:
                     )
                 )
             )
-            if (
-                self.cluster_shape_mn != (4, 1) and not n64_decode
-            ) or self.fallback_cluster_shape_mn is not None:
+            wide_decode = (
+                mode == "decode"
+                and self.cluster_shape_mn == (2, 1)
+                and tiler[1] in (128, 256)
+            )
+            if self.fallback_cluster_shape_mn is not None or (
+                self.cluster_shape_mn != (4, 1) and not (n64_decode or wide_decode)
+            ):
                 raise ValueError(
-                    "GenPhase requires uniform cluster (4, 1), or an admitted N64 decode geometry at (2, 1) or (4, 1)."
+                    "GenPhase requires a uniform cluster. Cluster (2, 1) is supported "
+                    "for Decode at N128/N256 and MXFP8 E4M3 at N64."
                 )
             if not self.fc2_use_bulk:
                 raise ValueError("GenPhase requires fc2_use_bulk=True.")
