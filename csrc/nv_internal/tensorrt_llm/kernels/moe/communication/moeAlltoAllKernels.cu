@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 #include "tensorrt_llm/common/assert.h"
-#include "tensorrt_llm/common/config.h"
+#include "flashinfer/trtllm/common/config.h"
 #include "tensorrt_llm/common/dataType.h"
 #include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/common/tllmDataType.h"

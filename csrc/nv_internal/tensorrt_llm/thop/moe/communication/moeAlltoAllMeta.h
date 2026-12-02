@@ -16,7 +16,7 @@
 
 #pragma once
 
-#include "tensorrt_llm/common/config.h"
+#include "flashinfer/trtllm/common/config.h"
 #include "tensorrt_llm/kernels/moe/communication/moeAlltoAllKernels.h"
 
 #include <array>
