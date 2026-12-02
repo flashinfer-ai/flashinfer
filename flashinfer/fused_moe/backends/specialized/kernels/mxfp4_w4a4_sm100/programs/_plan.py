@@ -23,9 +23,14 @@ arithmetic: no allocation, no compilation, no CUDA call) and
 * ``workspace``: every workspace tensor of the call as
   ``name -> (shape, dtype, fill)``, where ``fill`` is the value the tensor holds
   before its first use (``None``: derived from the other workspace tensors once,
-  by the module's ``derive_workspace``). The pipelines leave every counter they
-  use reset at the end of a call, so a workspace can be shared by every call
-  (token count and layer) of one module on one stream;
+  by the module's ``derive_workspace``). Every counter holds its ``fill`` value
+  when a call first reads it, though not necessarily when a call returns: some
+  are reset by the last kernel of the call that used them (the routing
+  counters), others by the scan kernel of the module's next call, before any
+  later kernel of that call reads them (the prefill pipelines' GEMM and
+  finalize dependency counters stay set between calls). Either way a workspace
+  can be shared by every call (token count and layer) of one module, in stream
+  order on one stream;
 * ``params``: the launch parameters derived from the token count.
 
 Sizes grow monotonically with the token count, so the workspace of the largest
