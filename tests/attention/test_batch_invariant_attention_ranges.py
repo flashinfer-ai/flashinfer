@@ -257,7 +257,8 @@ def test_planner_gives_each_unit_the_first_key_its_rows_see():
     first key any row of the unit's row block sees, below which the row body zeroes the V rows of the unit's first tile (a NaN
     the caller left there would reach P V as +0 * NaN). Key ranges: the first row's window start or a smaller range start of the
     block; key sets: the smallest first visible key of the block's rows (``KeySets.key_first``, ``build_plan``'s ``key_first``);
-    0 when no bound is known: no window, no summary, a block without a visible key, and the array planner of the fixed launches,
+    ``kv_len`` for a block without a visible key (every V row of its tiles is zeroed, and a tile it shares with a block that has
+    one takes that block's bound); 0 when no bound is known: no window, no summary, and the array planner of the fixed launches,
     which reads nothing of the sets back."""
     import numpy as np
 
@@ -323,7 +324,8 @@ def test_planner_gives_each_unit_the_first_key_its_rows_see():
         [0, 70], [0, 1500], [1], key_tiles=tiles, key_first=ks.key_first, **kws
     )
     got = {d[P.F_QTOK0]: d[P.F_KEY_LO] for d in full.desc}
-    assert got == {0: 700, 32: 3, 64: 0}  # block 2 has no visible key
+    # block 2 has no visible key: kv_len, so a tile it shares with a block that has one takes that block's bound
+    assert got == {0: 700, 32: 3, 64: 1500}
     for plan in (
         P.build_plan([0, 70], [0, 1500], [1], key_tiles=tiles, **kws),
         P.build_plan([0, 70], [0, 1500], [1], **kws),

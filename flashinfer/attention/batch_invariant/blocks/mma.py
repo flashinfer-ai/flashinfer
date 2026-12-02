@@ -91,7 +91,7 @@ def first_key(st, kv_len: Int32, q_len: Int32, q_tok0: Int32, window_left: Int32
 def unit_first_key(st, mDesc: cute.Tensor, u: Int32, window_left: Int32):
     """The first key any row of the unit at descriptor row ``u`` sees. Under the modes whose keys are data (key ranges, key sets)
     a row may see keys before its position, which the planner knows from the rows' data and the kernel does not: the planner's
-    bound ``plan.F_KEY_LO`` (the row block's first visible key; 0 when it has none). Under the others ``first_key``."""
+    bound ``plan.F_KEY_LO`` (the row block's first visible key; ``kv_len`` when it has none, 0 when the planner knows no bound). Under the others ``first_key``."""
     lo = Int32(0)
     if cutlass.const_expr(st.keys_are_data):
         lo = mDesc[(u, F_KEY_LO)]
@@ -149,7 +149,7 @@ def zero_v_outside(
             lead = Int32(SK)
         first = (
             kv_len - key0
-        )  # rows [first, SK) are past the live length (first >= lead: key_lo < kv_len)
+        )  # rows [first, SK) are past the live length (first >= lead: key_lo <= kv_len)
         if first < lead:
             first = lead
         if first > SK:

@@ -584,7 +584,8 @@ def build_plan(
     key of the token, ``first > last`` for a token without one) the tiles from the block's smallest ``first`` to its largest
     ``last``; a block without a visible key walks one tile (its rows end with ``l = +0`` and store ``+0``). ``key_first`` (read
     with ``key_tiles``, in the same order): per token its first visible key (``kv_len`` for a token without one), which gives the
-    block's units their ``F_KEY_LO`` (its smallest over the block's tokens; 0 without it). ``window_left`` is not
+    block's units their ``F_KEY_LO`` (its smallest over the block's tokens, so ``kv_len`` for a block without a visible key; 0
+    without ``key_first``). ``window_left`` is not
     read (the caller folds the window into the key sets); a request may have more query tokens than keys, and needs at least one
     key."""
     assert merge in ("auto", "fixup", "inkernel"), merge
@@ -654,7 +655,7 @@ def build_plan(
                     first = min(key_tiles[0][a : a + ntok])
                     last = max(key_tiles[1][a : a + ntok])
                     tile_lo, tile_hi = (first, last + 1) if last >= first else (0, 1)
-                    if last >= first and key_first is not None:
+                    if key_first is not None:
                         key_lo = min(key_first[a : a + ntok])
                 chunk_lo, chunk_hi = tile_lo // (C // T), -(-tile_hi // (C // T))
             for h in range(Hkv):
