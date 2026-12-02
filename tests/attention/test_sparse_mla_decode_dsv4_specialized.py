@@ -213,7 +213,18 @@ def _assert_close(out, gold):
 
 
 @requires_sm103
-@pytest.mark.parametrize("B,Q,SEQ", [(1, 6, 32768), (2, 6, 65536)])
+@pytest.mark.parametrize(
+    "B,Q,SEQ",
+    [
+        (1, 6, 32768),
+        (2, 6, 65536),
+        (7, 6, 65536),
+        (8, 6, 65536),
+        (9, 6, 65536),
+        (11, 6, 65536),
+        (12, 6, 65536),
+    ],
+)
 def test_specialized_correct_and_routed(B, Q, SEQ):
     inp = _make_inputs(B, Q, SEQ, seed=17)
     gold = _reference(inp).float()
