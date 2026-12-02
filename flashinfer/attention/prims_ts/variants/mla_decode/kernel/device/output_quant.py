@@ -99,6 +99,7 @@ class MlaOutputQuant:
         lane_stride: cutlass.Constexpr[int] = 1,
         rotary: cutlass.Constexpr[bool] = True,
         shared_output=None,
+        fold_scales=None,
     ):
         """Finalize contiguous FP32 fragments after all attention reductions.
 
@@ -107,6 +108,13 @@ class MlaOutputQuant:
         remove the rotation at compile time, limiting epilogue code size.
         ``shared_output`` is the optional 2CTA FP8 output stage: two swizzled
         64-row by 128-byte boxes, consumed by its asynchronous TMA-store task.
+
+        ``fold_scales`` (2CTA fused output only) splits the fragment into equal
+        segments, each still to be multiplied by its row scale, or ``None``
+        when already scaled. Each scale enters the block amax once and is
+        folded into the quantization multiplier, saving one multiply per value.
+        Scales are unchanged: for every rounding-monotone multiply,
+        max|fl(x * n)| == |fl(max|x| * n)|.
         """
         if cutlass.const_expr(rotary):
             # Some epilogues pass an immutable register vector. Two-CTA
@@ -150,13 +158,44 @@ class MlaOutputQuant:
             sum(1 << (i * lane_stride) for i in range(lanes))
         )
         group_mask = Uint32(group_bits) << Uint32(group_base)
+        folds = (None,) if fold_scales is None else tuple(fold_scales)
+        segments = cutlass.const_expr(len(folds))
+        segment_size = cutlass.const_expr(count // segments)
+        if cutlass.const_expr(fold_scales is not None):
+            # The caller rotates before folding (load_rotary_slice keeps the
+            # raw lower half first); segments must split 4-value packs evenly.
+            assert not rotary, "fold_scales requires already-rotated fragments"
+            assert segments in (1, 2) and count % (4 * segments) == 0, (
+                f"fold_scales needs 1 or 2 equal segments of a {count}-value fragment"
+            )
         for start in cutlass.range_constexpr(0, count, per_block):
-            # Two independent max3 chains avoid a long scalar amax dependency.
-            m0, m1 = Float32(1e-4), Float32(1e-4)
-            for i in cutlass.range_constexpr(0, per_block, 4):
-                m0 = max_abs3(m0, fragment[start + i], fragment[start + i + 1])
-                m1 = max_abs3(m1, fragment[start + i + 2], fragment[start + i + 3])
-            amax = max_abs3(m0, m1, Float32(1e-4))
+            if cutlass.const_expr(fold_scales is None):
+                # Two independent max3 chains avoid a long scalar amax dependency.
+                m0, m1 = Float32(1e-4), Float32(1e-4)
+                for i in cutlass.range_constexpr(0, per_block, 4):
+                    m0 = max_abs3(m0, fragment[start + i], fragment[start + i + 1])
+                    m1 = max_abs3(m1, fragment[start + i + 2], fragment[start + i + 3])
+                amax = max_abs3(m0, m1, Float32(1e-4))
+            else:
+                # The 1e-4 floor applies to scaled values, after the fold.
+                amax = Float32(1e-4)
+                for s in cutlass.range_constexpr(segments):
+                    first = cutlass.const_expr(max(start, s * segment_size))
+                    end = cutlass.const_expr(
+                        min(start + per_block, (s + 1) * segment_size)
+                    )
+                    if cutlass.const_expr(first < end):
+                        m0, m1 = Float32(0), Float32(0)
+                        for i in cutlass.range_constexpr(first, end, 4):
+                            m0 = max_abs3(m0, fragment[i], fragment[i + 1])
+                            m1 = max_abs3(m1, fragment[i + 2], fragment[i + 3])
+                        part = max_abs3(m0, m1, Float32(0))
+                        if cutlass.const_expr(folds[s] is not None):
+                            # Same multiply as the unfolded normalization.
+                            part = mul_packed_f32x2((part, part), (folds[s], folds[s]))[
+                                0
+                            ]
+                        amax = max_abs3(amax, part, Float32(1e-4))
             for step in cutlass.range_constexpr(lanes.bit_length() - 1):
                 peer = prims.shfl_sync(
                     thread_mask=group_mask,
@@ -198,19 +237,20 @@ class MlaOutputQuant:
                     )
                     (scales.iterator.raw_ptr() + offset).store(scale)
 
+            # Per-segment multiplier: the row scale times the block inverse.
+            multipliers = [inv_scale if k is None else k * inv_scale for k in folds]
             words = cutlass.const_expr(min(8, per_block // 4))
             for i in cutlass.range_constexpr(0, per_block, 4 * words):
                 v = start + i
                 packed = cutlass.Array(Int32, words, space=cutlass.AddressSpace.rmem)
                 for w in cutlass.range_constexpr(words):
                     j = v + 4 * w
+                    q = multipliers[j // segment_size]
                     lo = mul_packed_f32x2(
-                        (fragment[j], fragment[j + 1]), (inv_scale, inv_scale), ftz=True
+                        (fragment[j], fragment[j + 1]), (q, q), ftz=True
                     )
                     hi = mul_packed_f32x2(
-                        (fragment[j + 2], fragment[j + 3]),
-                        (inv_scale, inv_scale),
-                        ftz=True,
+                        (fragment[j + 2], fragment[j + 3]), (q, q), ftz=True
                     )
                     packed[w] = pack_float4_to_fp8_e4m3(lo[0], lo[1], hi[0], hi[1])
                 if cutlass.const_expr(shared_output is not None):

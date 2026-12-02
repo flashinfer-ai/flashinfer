@@ -96,6 +96,7 @@ def plan_rules(**kwargs):
         capacity=256,
         batch_size=64,
         packed_query=False,
+        heads=128,
     )
     return tune_dsv4_pro_2cta_schedule(profile, **{**base, **kwargs})
 
@@ -134,3 +135,59 @@ def test_dsv4_pro_schedule_rules(kwargs, registers, stages):
     profile = plan_rules(**kwargs)
     assert profile.quantized_output_from_registers is registers
     assert (profile.k_pipeline_stages, profile.kv_pipeline_stages) == stages
+
+
+# HCA decode 8K: SWA 128 + 64 compressed rows -> capacity 256.
+FUSED_DECODE = dict(fused_output_quant=True, capacity=256, max_q_len=1, batch_size=384)
+
+
+@pytest.mark.parametrize(
+    "kwargs,fold",
+    [
+        # SM107 folds the row normalization into the fused quantizer on the
+        # register-store path and for short decode lists on the staged tile.
+        ({**HCA_PREFILL, "compute_capability": (10, 7)}, True),
+        ({**FUSED_DECODE, "compute_capability": (10, 7)}, True),
+        ({**FUSED_DECODE, "compute_capability": (10, 7), "capacity": 1152}, False),
+        # Boundaries: decode lists below 1024 entries and up to 8 query rows.
+        ({**FUSED_DECODE, "compute_capability": (10, 7), "capacity": 1023}, True),
+        ({**FUSED_DECODE, "compute_capability": (10, 7), "capacity": 1024}, False),
+        ({**FUSED_DECODE, "compute_capability": (10, 7), "max_q_len": 8}, True),
+        (
+            {
+                **FUSED_DECODE,
+                "compute_capability": (10, 7),
+                "max_q_len": 9,
+                "capacity": 384,
+            },
+            False,
+        ),
+        (
+            {
+                **FUSED_DECODE,
+                "compute_capability": (10, 7),
+                "max_q_len": 64,
+                "capacity": 384,
+            },
+            False,
+        ),
+        # Measured with H128 only.
+        ({**HCA_PREFILL, "compute_capability": (10, 7), "heads": 64}, False),
+        ({**FUSED_DECODE, "compute_capability": (10, 7), "heads": 64}, False),
+        # Staged-tile prefill rows keep the separate normalization.
+        ({**HCA_PREFILL, "compute_capability": (10, 7), "capacity": 384}, False),
+        # Measured on SM107 only; BF16 outputs have no quantizer.
+        (HCA_PREFILL, False),
+        (FUSED_DECODE, False),
+        (
+            {
+                **FUSED_DECODE,
+                "compute_capability": (10, 7),
+                "fused_output_quant": False,
+            },
+            False,
+        ),
+    ],
+)
+def test_dsv4_pro_fold_output_norm(kwargs, fold):
+    assert plan_rules(**kwargs).fold_output_norm is fold

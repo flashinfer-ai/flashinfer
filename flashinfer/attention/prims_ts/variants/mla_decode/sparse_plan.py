@@ -449,6 +449,7 @@ def resolve_sparse_mla_plan(
         capacity=capacity,
         batch_size=batch_size,
         packed_query=packed_query,
+        heads=num_qo_heads,
     )
     # Reloading V from L2 shortens native FP8 decode's producer lifetime.
     # Sustained grids amortize the retained-KV/CLC pipeline instead; packed
@@ -521,6 +522,7 @@ def resolve_sparse_mla_plan(
         kernel.sparse_quantized_output_from_registers = (
             profile.quantized_output_from_registers
         )
+        kernel.sparse_fold_output_norm = profile.fold_output_norm
         kernel.sparse_uniform_pages = profile.uniform_offset_cache
         kernel.sparse_balanced_registers = profile.balanced_registers
         core_bytes = workspace_2cta(
