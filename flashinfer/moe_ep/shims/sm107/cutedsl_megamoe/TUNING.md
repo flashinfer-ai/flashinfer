@@ -515,13 +515,13 @@ rebuilding execution state. GenPhase keeps its existing workspace interface.
 GenPhase accepts `schedule_policy=('decode', None)` with
 `work_id_mode='atomic_counter'`. The second value is an optional positive FC1
 lead; `None` schedules all FC1 tiles of a stream before its FC2 tiles. Shared
-experts and batch-invariant execution are not supported with this schedule.
-Multirank N64 retains grouped scheduling.
+experts can use this schedule with separate BF16 reduction. Batch-invariant
+GenPhase and multirank N64 use grouped scheduling.
 
 Select this schedule explicitly when comparing a provider integration that used
 it. Match `epi_flag_batches` too: `(1, 4)` and the default `(4, 2)` have different
-completion schedules. Defaults and the automatic tuning menu are unchanged;
-validate the chosen settings on the application's routing and full decode graph.
+completion schedules. The automatic search tries `("decode", None)` on N128 and
+N256 in addition to grouped and phase-interleave.
 
 ## Quantized combine selection
 

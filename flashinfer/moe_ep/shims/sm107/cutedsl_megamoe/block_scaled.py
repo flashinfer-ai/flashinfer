@@ -419,13 +419,10 @@ class Sm107BlockScaledMoeConfig:
                 f"schedule_policy {mode!r} requires work_id_mode='atomic_counter'."
             )
         if mode == "decode" and (
-            self.kernel_variant != "genphase"
-            or self.shared_expert is not None
-            or self.batch_invariant
+            self.kernel_variant != "genphase" or self.batch_invariant
         ):
             raise ValueError(
-                "schedule_policy 'decode' requires GenPhase, no shared expert, "
-                "and batch_invariant=False."
+                "schedule_policy 'decode' requires GenPhase and batch_invariant=False."
             )
         if len(self.epi_flag_batches) != 2:
             raise ValueError("epi_flag_batches requires (FC1, FC2) values.")
