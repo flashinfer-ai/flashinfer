@@ -103,6 +103,10 @@ graduation checklist), see
   tool-generated description format. The PR title and description normally become the commit
   title and message on (squash) merge, and are relied on when bisecting changes to identify
   owners and possible bugs — keep both accurate.
+* **Declare what your tests need.** In the template's *Test Coverage Requirements* subsection,
+  state the GPU architecture, CUDA Toolkit, environment variables and optional packages the
+  changed code path needs. Tests skip when a requirement is missing, so a passing run on the
+  wrong lane does not show the change was covered.
 * **Report performance results for optimizations.** If your PR is a performance optimization,
   report the observed performance improvement in the PR description: before/after numbers from
   a reproducible benchmark (e.g. `benchmarks/flashinfer_benchmark.py`), along with the GPU and
@@ -209,6 +213,16 @@ FlashInfer has two CI systems: a public CI running on GitHub Actions and an NVID
 > naming the test files or directories your change touches. Bare `run` asks AI for a recommendation;
 > focused and inconclusive results only post advice for review. `run all` requests the
 > **full** suite, which is expensive and appropriate for a cross-cutting change or final check — tick the full-scope box in the PR template and say why.
+
+## API compatibility check
+
+The API check classifies public changes as `BREAKING` (error), `LIKELY_BREAKING`
+(warning), or `NON_BREAKING`. When configured as required, **API compatibility**
+blocks merging on errors or an incomplete scan. A non-author maintainer with
+`maintain`/`admin` permission can accept all API breaks for the current head by
+commenting `@flashinfer-bot API BREAK expected`. The bot reacts 👀 while processing
+and 👍 after successful unblock; a new push requires a new approval. See the
+[API policy, reports, exceptions and rollout guide](docs/design_docs/pr_api_compatibility.md).
 
 ## Public CI (GitHub Actions)
 
