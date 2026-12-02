@@ -290,7 +290,7 @@ class Sm103_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig:
                 f"{self.kernel_name} knobs cannot set {protocol_knobs}; select the "
                 "protocols with sync_protocol ('sentinel': the Sentinel dispatch "
                 "and combine, 'fence': the pull dispatch and the Fence combine, "
-                "'auto': chosen from the capacity)"
+                "'auto': chosen per call from the rows a rank receives)"
             )
 
     @property
