@@ -1,0 +1,136 @@
+# Copyright (c) 2026 by FlashInfer team.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""K/V stage split and quantized-output staging of the native FP8 2CTA MLA config."""
+
+import pytest
+
+
+def make_config(**kwargs):
+    from flashinfer.attention.prims_ts.variants.mla_decode.kernel.throughput_2cta.config import (
+        make_mla_decode_config,
+    )
+
+    base = dict(rope_dim=0, page_size=1, qkv_dtype="e4m3")
+    return make_mla_decode_config(**{**base, **kwargs})
+
+
+@pytest.mark.parametrize(
+    "kwargs,stages",
+    [
+        (dict(), (2, 2)),
+        (dict(sparse_kv_stages=5), (2, 3)),
+        (dict(sparse_kv_stages=5, sparse_k_stages=3), (3, 2)),
+        (
+            dict(
+                sparse_kv_stages=5,
+                fuse_output_quant=True,
+                quantized_output_from_registers=True,
+            ),
+            (2, 3),
+        ),
+    ],
+)
+def test_split_kv_stages(kwargs, stages):
+    cfg = make_config(**kwargs)
+    assert (cfg.load_k_stage, cfg.load_v_stage) == stages
+
+
+@pytest.mark.parametrize(
+    "kwargs,match",
+    [
+        # The staged quantized-output tile has no SMEM for extra K/V stages.
+        (dict(sparse_kv_stages=5, fuse_output_quant=True), "from_registers"),
+        (dict(quantized_output_from_registers=True), "fused output quant"),
+        (
+            dict(
+                qkv_dtype="bf16",
+                fuse_output_quant=True,
+                quantized_output_from_registers=True,
+            ),
+            "native FP8 split",
+        ),
+        (dict(sparse_k_stages=3), "sparse_k_stages"),
+        (dict(sparse_kv_stages=5, sparse_k_stages=3, rope_dim=64), "sparse_k_stages"),
+        (dict(sparse_kv_stages=4, sparse_k_stages=3), "at least two V stages"),
+    ],
+)
+def test_split_kv_stages_rejected(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        make_config(**kwargs)
+
+
+def plan_rules(**kwargs):
+    from flashinfer.attention.prims_ts.variants.mla_decode.kernel.sparse_selection import (
+        SparseMlaProfile,
+        tune_dsv4_pro_2cta_schedule,
+    )
+
+    # The planner hands the 2CTA profile over with K2V3 for decode and K2V2
+    # (staged output tile) for prefill or a fused quantized output.
+    decode = kwargs.get("max_q_len", 1) <= 8
+    profile = SparseMlaProfile(
+        family="2cta",
+        scheduler="static",
+        gather_issue_warps=1,
+        kv_pipeline_stages=5 if decode and not kwargs.get("fused_output_quant") else 0,
+    )
+    base = dict(
+        compute_capability=(10, 3),
+        fused_output_quant=False,
+        q_is_fp8=True,
+        native_kv=True,
+        rope_dim=0,
+        max_q_len=1,
+        capacity=256,
+        batch_size=64,
+        packed_query=False,
+    )
+    return tune_dsv4_pro_2cta_schedule(profile, **{**base, **kwargs})
+
+
+# DSv4 Pro planner inputs: HCA prefill 8K (capacity 256) with the fused FP8
+# output and CSA decode (SWA 128 + top-k 1024 = capacity 1152) with BF16 output.
+HCA_PREFILL = dict(fused_output_quant=True, max_q_len=8192, batch_size=4)
+CSA_DECODE = dict(capacity=1152, max_q_len=1, batch_size=384)
+
+
+@pytest.mark.parametrize(
+    "kwargs,registers,stages",
+    [
+        (HCA_PREFILL, True, (0, 5)),
+        (CSA_DECODE, False, (3, 5)),
+        # Register stores are measured on SM103 and SM107, K3V2 on SM103 only.
+        ({**HCA_PREFILL, "compute_capability": (10, 7)}, True, (0, 5)),
+        ({**CSA_DECODE, "compute_capability": (10, 7)}, False, (0, 5)),
+        ({**HCA_PREFILL, "compute_capability": (10, 0)}, False, (0, 0)),
+        ({**CSA_DECODE, "compute_capability": (10, 0)}, False, (0, 5)),
+        # A batch-1 packed row-capacity plan may serve decode.
+        ({**HCA_PREFILL, "batch_size": 1, "packed_query": True}, False, (0, 0)),
+        ({**HCA_PREFILL, "batch_size": 1}, True, (0, 5)),
+        # More than two KV tiles keep the staged output tile.
+        ({**HCA_PREFILL, "capacity": 384}, False, (0, 0)),
+        # Decode keeps the staged output tile; short decode lists keep K2V3.
+        ({**HCA_PREFILL, "max_q_len": 1}, False, (0, 0)),
+        ({**CSA_DECODE, "capacity": 896}, False, (0, 5)),
+        # D576, packed KV formats and BF16 Q keep their schedules.
+        ({**CSA_DECODE, "rope_dim": 64}, False, (0, 5)),
+        ({**CSA_DECODE, "native_kv": False}, False, (0, 5)),
+        ({**HCA_PREFILL, "q_is_fp8": False}, False, (0, 0)),
+    ],
+)
+def test_dsv4_pro_schedule_rules(kwargs, registers, stages):
+    profile = plan_rules(**kwargs)
+    assert profile.quantized_output_from_registers is registers
+    assert (profile.k_pipeline_stages, profile.kv_pipeline_stages) == stages

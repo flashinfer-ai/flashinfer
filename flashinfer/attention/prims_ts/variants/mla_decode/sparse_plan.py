@@ -25,6 +25,7 @@ from .kernel.device.kv_formats import validate_nvfp4_kv_formats
 from .kernel.sparse_selection import (
     prefer_sparse_d576_reload,
     select_sparse_mla_profile,
+    tune_dsv4_pro_2cta_schedule,
 )
 from .launch import (
     MLADecodeCompileSpec,
@@ -446,6 +447,18 @@ def resolve_sparse_mla_plan(
     ):
         # The staged quantized-output tile takes the SMEM of a third V stage.
         profile = replace(profile, kv_pipeline_stages=0)
+    profile = tune_dsv4_pro_2cta_schedule(
+        profile,
+        compute_capability=compute_capability,
+        fused_output_quant=output_quant is not None,
+        q_is_fp8=q_dtype == torch.float8_e4m3fn,
+        native_kv=kv_cache_format == "native",
+        rope_dim=qk_rope_head_dim,
+        max_q_len=max_q_len,
+        capacity=capacity,
+        batch_size=batch_size,
+        packed_query=packed_query,
+    )
     # Reloading V from L2 shortens native FP8 decode's producer lifetime.
     # Sustained grids amortize the retained-KV/CLC pipeline instead; packed
     # caches and two-source/sink plans retain their format-specific schedules.
@@ -513,6 +526,10 @@ def resolve_sparse_mla_plan(
         kernel.extra_kv_cache_format = extra_kv_cache_format
         kernel.sparse_gather_warps = profile.gather_issue_warps
         kernel.sparse_kv_stages = profile.kv_pipeline_stages
+        kernel.sparse_k_stages = profile.k_pipeline_stages
+        kernel.sparse_quantized_output_from_registers = (
+            profile.quantized_output_from_registers
+        )
         kernel.sparse_uniform_pages = profile.uniform_offset_cache
         kernel.sparse_balanced_registers = profile.balanced_registers
         core_bytes = workspace_2cta(

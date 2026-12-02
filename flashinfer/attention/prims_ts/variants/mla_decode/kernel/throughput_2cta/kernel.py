@@ -287,6 +287,8 @@ class MlaDecodeTs(Nvfp4KVConfig):
         self.direct_sparse = False
         self.sparse_gather_warps = 1
         self.sparse_kv_stages = 0
+        self.sparse_k_stages = 0
+        self.sparse_quantized_output_from_registers = False
         self.sparse_uniform_pages = False
         self.sparse_balanced_registers = False
         self.kv_cache_format = "native"
@@ -1032,6 +1034,8 @@ class MlaDecodeTs(Nvfp4KVConfig):
             tuple(int(x > 0) for x in self.direct_sparse_capacities),
             self.sparse_gather_warps,
             self.sparse_kv_stages,
+            self.sparse_k_stages,
+            self.sparse_quantized_output_from_registers,
             self.sparse_uniform_pages,
             self.sparse_balanced_registers,
             self.kv_cache_format,
@@ -1165,6 +1169,8 @@ class MlaDecodeTs(Nvfp4KVConfig):
             lse_base_on_e=self.lse_base_on_e,
             sparse_gather_warps=self.sparse_gather_warps,
             sparse_kv_stages=self.sparse_kv_stages,
+            sparse_k_stages=self.sparse_k_stages,
+            quantized_output_from_registers=self.sparse_quantized_output_from_registers,
             cache_uniform_sparse_pages=self.sparse_uniform_pages,
             balance_sparse_registers=self.sparse_balanced_registers,
             fuse_output_quant=self.output_quant is not None
@@ -1178,7 +1184,9 @@ class MlaDecodeTs(Nvfp4KVConfig):
         # CTAs each stage 64 heads without row predicates. Warp 10 is otherwise
         # padding in the sparse FP8 schedule; using it for stores preserves
         # gather/MMA/softmax resources and overlaps output traffic with work.
-        # Split reductions and other geometries retain direct vector stores.
+        # Split reductions, other geometries and plans that store quantized
+        # rows from registers (short-list prefill, see sparse_plan) retain
+        # direct vector stores.
         cfg.use_tma_output = bool(
             self.output_quant is not None
             and self.fuse_sparse_epilogue
@@ -1187,11 +1195,12 @@ class MlaDecodeTs(Nvfp4KVConfig):
             and self.num_heads == 128
             and self.seq_len_q == 1
             and cfg.mma_pv_tiler_mn == (128, 256)
+            and not self.sparse_quantized_output_from_registers
         )
         # The same whole-tile geometry stores BF16 rows from the correction
         # warps through 32 KiB of swizzled SMEM instead of 32-row strided
         # vector stores, which throttle the LSU that softmax also uses. A
-        # third V stage leaves no SMEM for the staging boxes (GB300 H128
+        # third V or K stage leaves no SMEM for the staging boxes (GB300 H128
         # top-k 512 prefill, 1024 rows: 77.8 -> 76.2 us).
         cfg.stage_bf16_output = bool(
             self.output_quant is None
@@ -1204,6 +1213,7 @@ class MlaDecodeTs(Nvfp4KVConfig):
             and self.num_heads == 128
             and self.seq_len_q == 1
             and cfg.mma_pv_tiler_mn == (128, 256)
+            and cfg.load_k_stage == 2
             and cfg.load_v_stage == 2
         )
         return cfg
