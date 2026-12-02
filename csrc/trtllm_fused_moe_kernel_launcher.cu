@@ -978,6 +978,32 @@ static void validate_routing_replay_out(TensorView const& replay, TensorView con
       << "routing_replay_out must be contiguous (packed row-major)";
 }
 
+// Validate the optional device count of leading live tokens and return its address, or null when
+// it is absent. The kernels load the count on device, so only its type, size and placement are
+// checked here: its value is never read on the host.
+static int32_t const* validate_num_active_tokens(Optional<TensorView> const& num_active_tokens,
+                                                 TensorView const& hidden_states) {
+  if (!num_active_tokens.has_value()) {
+    return nullptr;
+  }
+  TensorView const& count = num_active_tokens.value();
+  TVM_FFI_ICHECK_EQ(count.dtype(), dl_int32) << "num_active_tokens must be int32.";
+  TVM_FFI_ICHECK_EQ(count.numel(), 1) << "num_active_tokens must hold a single count.";
+  TVM_FFI_ICHECK(count.device().device_type == kDLCUDA)
+      << "num_active_tokens must be a CUDA tensor.";
+  TVM_FFI_ICHECK_EQ(count.device().device_id, hidden_states.device().device_id)
+      << "num_active_tokens must live on the hidden_states device.";
+  return static_cast<int32_t const*>(count.data_ptr());
+}
+
+// Finalize output type for the caller's output tensor. A float32 output is produced by the
+// finalize converting on store; GEMM2 still runs bf16, which Void keeps as the output type.
+static btg::Dtype finalize_out_dtype_for(TensorView const& output) {
+  TVM_FFI_ICHECK(output.dtype() == dl_bfloat16 || output.dtype() == dl_float32)
+      << "output must be bfloat16 or float32.";
+  return output.dtype() == dl_float32 ? btg::Dtype::Fp32 : btg::Dtype::Void;
+}
+
 // Validate fc2_input_out = [codes, block_scales, token_scales] (see MoERunnerArgs). As for
 // routing_replay_out, dim0 is only bounded from below so that a buffer allocated for the
 // maximum batch can be reused under CUDA graphs.
@@ -6045,7 +6071,8 @@ Array<Optional<Tensor>> trtllm_bf16_moe(
     Array<int64_t> moe_tactic, int64_t activation_type, bool norm_topk_prob,
     Optional<TensorView> routing_replay_out, Array<Tensor> da_routing_metadata,
     Array<Tensor> da_body_workspace, bool is_da_body_preparation,
-    Optional<TensorView> workspace_buffer, bool query_workspace_size) {
+    Optional<TensorView> workspace_buffer, bool query_workspace_size,
+    Optional<TensorView> num_active_tokens) {
   // Just some basic type validation first and leave more checks to the launcher
   if (routing_logits.has_value()) {
     TVM_FFI_ICHECK(routing_logits.value().dtype() == dl_float32 ||
@@ -6066,6 +6093,9 @@ Array<Optional<Tensor>> trtllm_bf16_moe(
   auto const num_tokens = hidden_states.size(0);
   auto const hidden_size = hidden_states.size(1);
   auto const activation = validateAndCastActivationType(activation_type);
+  int32_t const* const num_active_tokens_ptr =
+      validate_num_active_tokens(num_active_tokens, hidden_states);
+  btg::Dtype const finalize_out_dtype = finalize_out_dtype_for(output);
 
   auto const gemm1_bias_type_enum = gemm1_lora_delta.has_value()
                                         ? batchedGemm::gemm::BiasType::Mn
@@ -6100,6 +6130,8 @@ Array<Optional<Tensor>> trtllm_bf16_moe(
     args->do_finalize = do_finalize;
     args->output = output.data_ptr();
     args->output_scale = nullptr;
+    args->num_active_tokens_ptr = num_active_tokens_ptr;
+    args->mDtypeFinalizeOut = finalize_out_dtype;
 
     // Create and initialize launcher for this tile size
     auto launcher = std::make_unique<Bf16MoeLauncher>(
@@ -6550,24 +6582,9 @@ Array<Optional<Tensor>> trtllm_fp8_block_scale_moe(
 
   auto const num_tokens = hidden_states.size(0);
   auto const hidden_size = hidden_states.size(1);
-  int32_t const* num_active_tokens_ptr = nullptr;
-  if (num_active_tokens.has_value()) {
-    TVM_FFI_ICHECK_EQ(num_active_tokens.value().dtype(), dl_int32)
-        << "num_active_tokens must be int32.";
-    TVM_FFI_ICHECK_EQ(num_active_tokens.value().numel(), 1)
-        << "num_active_tokens must hold a single count.";
-    TVM_FFI_ICHECK(num_active_tokens.value().device().device_type == kDLCUDA)
-        << "num_active_tokens must be a CUDA tensor.";
-    TVM_FFI_ICHECK_EQ(num_active_tokens.value().device().device_id,
-                      hidden_states.device().device_id)
-        << "num_active_tokens must live on the hidden_states device.";
-    num_active_tokens_ptr = static_cast<int32_t const*>(num_active_tokens.value().data_ptr());
-  }
-  // A float32 output is produced by the finalize converting on store; GEMM2 still runs bf16.
-  TVM_FFI_ICHECK(output.dtype() == dl_bfloat16 || output.dtype() == dl_float32)
-      << "output must be bfloat16 or float32.";
-  btg::Dtype const finalize_out_dtype =
-      output.dtype() == dl_float32 ? btg::Dtype::Fp32 : btg::Dtype::Void;
+  int32_t const* const num_active_tokens_ptr =
+      validate_num_active_tokens(num_active_tokens, hidden_states);
+  btg::Dtype const finalize_out_dtype = finalize_out_dtype_for(output);
   TVM_FFI_ICHECK(!(gemm1_lora_delta.has_value() && gemm1_bias.has_value()))
       << "gemm1_lora_delta and per-expert gemm1_bias cannot both be provided.";
   auto const gemm1_bias_type_enum = gemm1_lora_delta.has_value()

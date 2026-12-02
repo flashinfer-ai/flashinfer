@@ -29,6 +29,7 @@ from flashinfer import autotune, mxfp8_dequantize_host, mxfp8_quantize
 from flashinfer.utils import get_compute_capability, is_sm100a_supported
 from flashinfer.quantization.nvfp4_quantization_utils import NVFP44Over6Config
 from flashinfer.fused_moe import (
+    convert_to_block_layout,
     prims_ts_fp4_block_scale_moe,
     prims_ts_fp4_block_scale_routed_moe,
     fill_w_ptr,
@@ -4584,9 +4585,10 @@ def test_moe_situ_lora_large_token_bucket(cache_permute_indices, activation_type
 
 
 # ---------------------------------------------------------------------------
-# Device-side token count (num_active_tokens) on the routed MXFP8 MoE
+# Device-side token count (num_active_tokens) on the routed MXFP8 and BF16 MoE
 # ---------------------------------------------------------------------------
 _NAT_FILL = 7.0
+_NAT_QUANTS = ["mxfp8", "bf16"]
 
 
 def _skip_unless_sm100_family():
@@ -4595,12 +4597,12 @@ def _skip_unless_sm100_family():
         pytest.skip("These tests are only guaranteed to work on SM100 and SM103 GPUs.")
 
 
-def _routed_num_active_tokens_case(num_tokens, num_active, *, seed=0):
-    """A routed MXFP8 case for the device token count: 64 experts with 16 local on this rank,
-    top-k 8, ReLU². Rows at or beyond ``num_active`` carry stale routing ids that name a local
-    expert, so a kernel that reads them does extra work and writes their rows. The last live row
-    routes only to remote experts, so the finalize has to produce the zero row of a live token
-    without a local expert."""
+def _routed_num_active_tokens_case(quant, num_tokens, num_active, *, seed=0):
+    """A routed case for the device token count on the MXFP8 op (ReLU²) or the BF16 op (SwiGLU):
+    64 experts with 16 local on this rank, top-k 8. Rows at or beyond ``num_active`` carry stale
+    routing ids that name a local expert, so a kernel that reads them does extra work and writes
+    their rows. The last live row routes only to remote experts, so the finalize has to produce
+    the zero row of a live token without a local expert."""
     torch.manual_seed(seed)
     device = torch.device("cuda:0")
     hidden_size, intermediate_size, num_experts, top_k = 512, 512, 64, 8
@@ -4612,21 +4614,73 @@ def _routed_num_active_tokens_case(num_tokens, num_active, *, seed=0):
     hidden_states = torch.randn((num_tokens, hidden_size), device=device).to(
         torch.bfloat16
     )
-    gemm1_weights = torch.randn(
-        (num_experts, intermediate_size, hidden_size),
-        device=device,
-        dtype=torch.bfloat16,
+    common = dict(
+        num_experts=num_experts,
+        top_k=top_k,
+        n_group=None,
+        topk_group=None,
+        intermediate_size=intermediate_size,
+        local_expert_offset=local_expert_offset,
+        local_num_experts=local_num_experts,
+        routed_scaling_factor=None,
+        routing_method_type=RoutingMethodType.Renormalize.value,
+        use_shuffled_weight=True,
+        enable_pdl=True,
     )
-    gemm2_weights = torch.randn(
-        (num_experts, hidden_size, intermediate_size),
-        device=device,
-        dtype=torch.bfloat16,
-    )
-    quant_impl = FP8BlockScaleMoe(fp8_quantization_type=QuantMode.FP8_BLOCK_SCALE_MXFP8)
-    quant_weights = quant_impl.quantize_weights(
-        gemm1_weights, gemm2_weights, hidden_states
-    )
-    quant_inputs = quant_impl.quantize_inputs(hidden_states)
+    if quant == "mxfp8":
+        gemm1_weights = torch.randn(
+            (num_experts, intermediate_size, hidden_size),
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        gemm2_weights = torch.randn(
+            (num_experts, hidden_size, intermediate_size),
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        quant_impl = FP8BlockScaleMoe(
+            fp8_quantization_type=QuantMode.FP8_BLOCK_SCALE_MXFP8
+        )
+        quant_weights = quant_impl.quantize_weights(
+            gemm1_weights, gemm2_weights, hidden_states
+        )
+        quant_inputs = quant_impl.quantize_inputs(hidden_states)
+        local_slice = slice(
+            local_expert_offset, local_expert_offset + local_num_experts
+        )
+        op = trtllm_fp8_block_scale_routed_moe
+        rows = dict(
+            hidden_states=quant_inputs["hidden_states"],
+            hidden_states_scale=quant_inputs["hidden_states_scale"],
+        )
+        common.update(
+            routing_bias=None,
+            gemm1_weights=quant_weights["gemm1_weights"][local_slice].contiguous(),
+            gemm1_weights_scale=quant_weights["gemm1_scales"][local_slice].contiguous(),
+            gemm2_weights=quant_weights["gemm2_weights"][local_slice].contiguous(),
+            gemm2_weights_scale=quant_weights["gemm2_scales"][local_slice].contiguous(),
+            weight_layout=WeightLayout.MajorK.value,
+            fp8_quantization_type=Fp8QuantizationType.MxFp8,
+            activation_type=ActivationType.Relu2.value,
+        )
+    else:
+        # The BF16 kernels take the block layout (128-byte blocks along K). The weight values are
+        # arbitrary: every check below compares the op with itself.
+        def block_layout_weights(rows_per_expert, cols):
+            weights = torch.randn(
+                (local_num_experts, rows_per_expert, cols), device=device
+            ).to(torch.bfloat16)
+            return torch.stack(
+                [convert_to_block_layout(w.view(torch.uint8), 128) for w in weights]
+            ).view(torch.bfloat16)
+
+        op = trtllm_bf16_routed_moe
+        rows = dict(hidden_states=hidden_states)
+        common.update(
+            gemm1_weights=block_layout_weights(2 * intermediate_size, hidden_size),
+            gemm2_weights=block_layout_weights(hidden_size, intermediate_size),
+        )
+
     permute_info, expert_weights_full = routing_reference_renormalize(
         routing_logits, top_k, num_experts, 8
     )
@@ -4638,34 +4692,11 @@ def _routed_num_active_tokens_case(num_tokens, num_active, *, seed=0):
     topk_ids[num_active - 1] = torch.arange(top_k, device=device, dtype=torch.int32)
     # Stale rows beyond the live prefix route to a local expert; they must not be read.
     topk_ids[num_active:] = local_expert_offset
-    packed_topk_ids = pack_topk_for_routed_moe(topk_ids, expert_weights)
+    rows["topk_ids"] = pack_topk_for_routed_moe(topk_ids, expert_weights)
 
-    local_slice = slice(local_expert_offset, local_expert_offset + local_num_experts)
-    common = dict(
-        routing_bias=None,
-        gemm1_weights=quant_weights["gemm1_weights"][local_slice].contiguous(),
-        gemm1_weights_scale=quant_weights["gemm1_scales"][local_slice].contiguous(),
-        gemm2_weights=quant_weights["gemm2_weights"][local_slice].contiguous(),
-        gemm2_weights_scale=quant_weights["gemm2_scales"][local_slice].contiguous(),
-        num_experts=num_experts,
-        top_k=top_k,
-        n_group=None,
-        topk_group=None,
-        intermediate_size=intermediate_size,
-        local_expert_offset=local_expert_offset,
-        local_num_experts=local_num_experts,
-        routed_scaling_factor=None,
-        routing_method_type=RoutingMethodType.Renormalize.value,
-        use_shuffled_weight=True,
-        weight_layout=WeightLayout.MajorK.value,
-        enable_pdl=True,
-        fp8_quantization_type=Fp8QuantizationType.MxFp8,
-        activation_type=ActivationType.Relu2.value,
-    )
     return dict(
-        hidden=quant_inputs["hidden_states"],
-        scale=quant_inputs["hidden_states_scale"],
-        packed=packed_topk_ids,
+        op=op,
+        rows=rows,
         num_tokens=num_tokens,
         num_active=num_active,
         hidden_size=hidden_size,
@@ -4682,10 +4713,8 @@ def _routed_call(case, output_dtype, rows=None, **overrides):
     out = torch.full(
         (n, case["hidden_size"]), _NAT_FILL, dtype=output_dtype, device=case["device"]
     )
-    result = trtllm_fp8_block_scale_routed_moe(
-        topk_ids=case["packed"][:n].contiguous(),
-        hidden_states=case["hidden"][:n].contiguous(),
-        hidden_states_scale=case["scale"][:n].contiguous(),
+    result = case["op"](
+        **{name: tensor[:n].contiguous() for name, tensor in case["rows"].items()},
         output=out,
         **dict(case["common"], **overrides),
     )
@@ -4711,6 +4740,7 @@ def _routed_check(case, out, ref):
     )
 
 
+@pytest.mark.parametrize("quant", _NAT_QUANTS)
 @pytest.mark.parametrize(
     "num_tokens,num_active,use_autotune",
     [
@@ -4721,16 +4751,16 @@ def _routed_check(case, out, ref):
         (64, -5, False),
     ],
 )
-def test_fp8_block_scale_routed_num_active_tokens(num_tokens, num_active, use_autotune):
-    """Routed MXFP8 MoE with a device token count: rows at or beyond it carry stale local ids
-    and are ignored and left untouched, the live rows match the unbounded call, and the fp32
-    output is the bf16 output's accumulation before its final rounding. (64, 40) runs the block
-    finalize, (1024, 700) the warp-per-token finalize on its persistent grid, once plain and
-    once under autotuning, which runs the tuner's runner with the count; a zero count (a rank
-    without live tokens inside a replayed graph) and a negative one, clamped to zero, leave
-    every row untouched."""
+def test_routed_moe_num_active_tokens(quant, num_tokens, num_active, use_autotune):
+    """Routed MXFP8 and BF16 MoE with a device token count: rows at or beyond it carry stale
+    local ids and are ignored and left untouched, the live rows match the unbounded call, and
+    the fp32 output is the bf16 output's accumulation before its final rounding. (64, 40) runs
+    the small-batch finalize, (1024, 700) the warp-per-token finalize on its persistent grid,
+    once plain and once under autotuning, which runs the tuner's runner with the count; a zero
+    count (a rank without live tokens inside a replayed graph) and a negative one, clamped to
+    zero, leave every row untouched."""
     _skip_unless_sm100_family()
-    case = _routed_num_active_tokens_case(num_tokens, num_active)
+    case = _routed_num_active_tokens_case(quant, num_tokens, num_active)
     n = max(num_active, 0)
     ref = _routed_call(case, torch.bfloat16, rows=n) if n > 0 else None
     with autotune(True) if use_autotune else nullcontext():
@@ -4742,23 +4772,22 @@ def test_fp8_block_scale_routed_num_active_tokens(num_tokens, num_active, use_au
     assert torch.equal(out_fp32[:n].to(torch.bfloat16), out_bf16[:n])
 
 
-def test_fp8_block_scale_routed_num_active_tokens_cuda_graph_replay():
+@pytest.mark.parametrize("quant", _NAT_QUANTS)
+def test_routed_moe_num_active_tokens_cuda_graph_replay(quant):
     """One captured graph replayed at two counts over rewritten inputs: each replay equals the
     eager bounded call, rows between the second and the first count keep the first replay's
     values, rows past the first count keep the fill. The count is the fixed-address int32 scalar
     the API is for."""
     _skip_unless_sm100_family()
     num_tokens, first, second = 1024, 700, 300
-    case = _routed_num_active_tokens_case(num_tokens, first)
+    case = _routed_num_active_tokens_case(quant, num_tokens, first)
     out = torch.full(
         (num_tokens, case["hidden_size"]), _NAT_FILL, dtype=torch.float32, device="cuda"
     )
 
     def captured_call():
-        result = trtllm_fp8_block_scale_routed_moe(
-            topk_ids=case["packed"],
-            hidden_states=case["hidden"],
-            hidden_states_scale=case["scale"],
+        result = case["op"](
+            **case["rows"],
             output=out,
             num_active_tokens=case["count"],
             **case["common"],
@@ -4775,9 +4804,9 @@ def test_fp8_block_scale_routed_num_active_tokens_cuda_graph_replay():
     torch.cuda.synchronize()
 
     def rewrite_inputs(seed, num_active):
-        fresh = _routed_num_active_tokens_case(num_tokens, num_active, seed=seed)
-        for name in ("hidden", "scale", "packed"):
-            case[name].copy_(fresh[name])
+        fresh = _routed_num_active_tokens_case(quant, num_tokens, num_active, seed=seed)
+        for name, tensor in case["rows"].items():
+            tensor.copy_(fresh["rows"][name])
         case["count"].fill_(num_active)
         case["num_active"] = num_active
 
@@ -4797,6 +4826,7 @@ def test_fp8_block_scale_routed_num_active_tokens_cuda_graph_replay():
     assert torch.equal(out[second:], after_first[second:])
 
 
+@pytest.mark.parametrize("quant", _NAT_QUANTS)
 @pytest.mark.parametrize(
     "bad_count,message",
     [
@@ -4806,9 +4836,9 @@ def test_fp8_block_scale_routed_num_active_tokens_cuda_graph_replay():
     ],
     ids=["cpu", "int64", "two_elements"],
 )
-def test_fp8_block_scale_routed_num_active_tokens_rejections(bad_count, message):
+def test_routed_moe_num_active_tokens_rejections(quant, bad_count, message):
     """The count is validated before any kernel work."""
     _skip_unless_sm100_family()
-    case = _routed_num_active_tokens_case(64, 40)
+    case = _routed_num_active_tokens_case(quant, 64, 40)
     with pytest.raises(ValueError, match=message):
         _routed_call(case, torch.bfloat16, num_active_tokens=bad_count(case["count"]))

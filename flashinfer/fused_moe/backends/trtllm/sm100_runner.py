@@ -446,6 +446,7 @@ class MoERunner(TunableRunner):
                 prepare_da_body,
                 workspace_buffer,
                 False,  # query_workspace_size
+                kwargs.get("num_active_tokens"),
             )
             if prepare_da_body or da_routing_metadata:
                 return list(result)
