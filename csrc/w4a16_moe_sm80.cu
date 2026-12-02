@@ -2909,10 +2909,9 @@ __global__ void finalize(const XT* __restrict__ y, const WT* __restrict__ w,
 }
 
 template <cudaDeviceAttr A>
-int dev_attr() {  // attribute A of the current device, cached for the first 64 devices
+int dev_attr(int dev) {  // attribute A of device dev, cached for the first 64 devices
   static std::atomic<int> cache[64] = {};
-  int dev = 0, v = 0;
-  cudaGetDevice(&dev);
+  int v = 0;
   if (dev < 64) v = cache[dev].load(std::memory_order_relaxed);
   if (v == 0) {
     cudaDeviceGetAttribute(&v, A, dev);
@@ -2920,7 +2919,15 @@ int dev_attr() {  // attribute A of the current device, cached for the first 64 
   }
   return v;
 }
+template <cudaDeviceAttr A>
+int dev_attr() {  // attribute A of the current device
+  int dev = 0;
+  cudaGetDevice(&dev);
+  return dev_attr<A>(dev);
+}
+int max_smem_optin(int dev) { return dev_attr<cudaDevAttrMaxSharedMemoryPerBlockOptin>(dev); }
 int max_smem_optin() { return dev_attr<cudaDevAttrMaxSharedMemoryPerBlockOptin>(); }
+int max_smem_per_sm(int dev) { return dev_attr<cudaDevAttrMaxSharedMemoryPerMultiprocessor>(dev); }
 int max_smem_per_sm() { return dev_attr<cudaDevAttrMaxSharedMemoryPerMultiprocessor>(); }
 // Raise kern's dynamic shared memory limit to all the device allows: the limit is per kernel,
 // so a concurrent launch that needs less must not lower it under another's (as sampling.cuh).
@@ -2935,10 +2942,9 @@ void raise_smem_limit(F kern, int max_smem) {
 }
 
 template <auto K, int SMEM>
-int ctas_per_sm() {  // resident 256-thread CTAs per SM of kernel K at SMEM bytes, cached as above
+int ctas_per_sm(int dev) {  // resident 256-thread CTAs per SM of K at SMEM bytes on device dev
   static std::atomic<int> cache[64] = {};
-  int dev = 0, v = 0;
-  cudaGetDevice(&dev);
+  int v = 0;
   if (dev < 64) v = cache[dev].load(std::memory_order_relaxed);
   if (v == 0) {
     cudaFuncSetAttribute(K, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
@@ -2946,6 +2952,23 @@ int ctas_per_sm() {  // resident 256-thread CTAs per SM of kernel K at SMEM byte
     if (dev < 64) cache[dev].store(v, std::memory_order_relaxed);
   }
   return v;
+}
+template <auto K, int SMEM>
+int ctas_per_sm() {  // as above on the current device
+  int dev = 0;
+  cudaGetDevice(&dev);
+  return ctas_per_sm<K, SMEM>(dev);
+}
+// Kernel K's dynamic shared memory limit set to SMEM, once per device: SMEM is fixed by K's
+// template arguments, so a call that finds it set has nothing to do. Marked only after a success.
+template <auto K, int SMEM>
+void set_smem_once(int dev) {
+  static std::atomic<bool> done[64] = {};
+  const bool cached = dev >= 0 && dev < 64;
+  if (cached && done[dev].load(std::memory_order_acquire)) return;
+  if (cudaFuncSetAttribute(K, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess &&
+      cached)
+    done[dev].store(true, std::memory_order_release);
 }
 
 template <int R, int WC, int NW, int ACT, int STAGES, bool KT, int NC = 1, bool G1E = false,
@@ -3025,21 +3048,20 @@ constexpr int ow_stage_bytes() {  // gemm_body's kStage
             : Cfg<R, 1>::kStageBytes;
 }
 template <int R, int WC, int NW, int STAGES, bool KT, bool MX, bool SH, int F8, bool GW>
-void launch_gemm_ow(GemmParamsT<false, true, MX, F8> const& p, int grid, cudaStream_t st,
+void launch_gemm_ow(GemmParamsT<false, true, MX, F8> const& p, int grid, cudaStream_t st, int dev,
                     int spl = 1) {
-  const int smem = STAGES * ow_stage_bytes<R, F8, MX, GW>();
-  TVM_FFI_ICHECK(smem <= max_smem_optin()) << "W4A16 MoE GEMM: tile exceeds device shared memory";
+  constexpr int smem = STAGES * ow_stage_bytes<R, F8, MX, GW>();
+  TVM_FFI_ICHECK(smem <= max_smem_optin(dev))
+      << "W4A16 MoE GEMM: tile exceeds device shared memory";
   if constexpr (!KT && !MX && !SH && F8 == 0 && !GW) {
     if (spl > 1) {
-      cudaFuncSetAttribute(gemm_ow_sk<R, WC, NW, STAGES>,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+      set_smem_once<gemm_ow_sk<R, WC, NW, STAGES>, smem>(dev);
       gemm_ow_sk<R, WC, NW, STAGES><<<dim3(grid, spl), NW * 32, smem, st>>>(p);
       return;
     }
   }
   TVM_FFI_ICHECK(spl == 1) << "split-K: NVFP4, whole k-steps";
-  cudaFuncSetAttribute(gemm_ow<R, WC, NW, STAGES, KT, MX, SH, F8, GW>,
-                       cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+  set_smem_once<gemm_ow<R, WC, NW, STAGES, KT, MX, SH, F8, GW>, smem>(dev);
   gemm_ow<R, WC, NW, STAGES, KT, MX, SH, F8, GW><<<grid, NW * 32, smem, st>>>(p);
 }
 
@@ -3047,22 +3069,24 @@ void launch_gemm_ow(GemmParamsT<false, true, MX, F8> const& p, int grid, cudaStr
 template <bool KT, bool MX, bool SH, int F8 = 0, bool GW = false>
 void launch_tile_ow(int R, GemmParamsT<false, true, MX, F8> const& p, int grid, cudaStream_t st,
                     int spl = 1) {
+  int dev = 0;  // one device query a call
+  cudaGetDevice(&dev);
   if (R == 8) {  // as launch_tile_pt
     constexpr int s = ow_stage_bytes<8, F8, MX, GW>();
-    if (ctas_per_sm<gemm_ow<8, 8, 8, 3, KT, MX, SH, F8, GW>, 3 * s>() >
-        ctas_per_sm<gemm_ow<8, 8, 8, 4, KT, MX, SH, F8, GW>, 4 * s>())
-      launch_gemm_ow<8, 8, 8, 3, KT, MX, SH, F8, GW>(p, grid, st, spl);
+    if (ctas_per_sm<gemm_ow<8, 8, 8, 3, KT, MX, SH, F8, GW>, 3 * s>(dev) >
+        ctas_per_sm<gemm_ow<8, 8, 8, 4, KT, MX, SH, F8, GW>, 4 * s>(dev))
+      launch_gemm_ow<8, 8, 8, 3, KT, MX, SH, F8, GW>(p, grid, st, dev, spl);
     else
-      launch_gemm_ow<8, 8, 8, 4, KT, MX, SH, F8, GW>(p, grid, st, spl);
+      launch_gemm_ow<8, 8, 8, 4, KT, MX, SH, F8, GW>(p, grid, st, dev, spl);
   } else if (R == 16)
-    launch_gemm_ow<16, 8, 8, 2, KT, MX, SH, F8, GW>(p, grid, st, spl);
+    launch_gemm_ow<16, 8, 8, 2, KT, MX, SH, F8, GW>(p, grid, st, dev, spl);
   else if (R == 32) {
-    if (max_smem_per_sm() <= 100 * 1024)
-      launch_gemm_ow<32, 8, 8, 2, KT, MX, SH, F8, GW>(p, grid, st, spl);
+    if (max_smem_per_sm(dev) <= 100 * 1024)
+      launch_gemm_ow<32, 8, 8, 2, KT, MX, SH, F8, GW>(p, grid, st, dev, spl);
     else
-      launch_gemm_ow<32, 8, 8, 4, KT, MX, SH, F8, GW>(p, grid, st, spl);
+      launch_gemm_ow<32, 8, 8, 4, KT, MX, SH, F8, GW>(p, grid, st, dev, spl);
   } else
-    launch_gemm_ow<64, 4, 4, 3, KT, MX, SH, F8, GW>(p, grid, st, spl);
+    launch_gemm_ow<64, 4, 4, 3, KT, MX, SH, F8, GW>(p, grid, st, dev, spl);
 }
 #endif
 
@@ -3204,7 +3228,6 @@ static void prep_host(TensorView topk_ids, TensorView meta, TensorView rowmap, T
       << "meta or rowmap is too small";
   ffi::CUDADeviceGuard device_guard(topk_ids.device().device_id);
   const cudaStream_t st = get_stream(topk_ids.device());
-  const int max_smem = max_smem_optin();
   const int* ids = static_cast<const int*>(topk_ids.data_ptr());
   int* m = static_cast<int*>(meta.data_ptr());
   int* rm = static_cast<int*>(rowmap.data_ptr());
@@ -3341,6 +3364,7 @@ static void prep_host(TensorView topk_ids, TensorView meta, TensorView rowmap, T
   TVM_FFI_ICHECK(!dense) << "dense prep takes a RECORDS_OW module";
 #endif
   TVM_FFI_ICHECK(!cnt) << "cnt goes with the dense prep";
+  const int max_smem = max_smem_optin();
   if (R < 64) {
     if (workspace.numel() >= kFinCnt) d.cnt = static_cast<int*>(workspace.data_ptr());
     const int stat = R == 8    ? prep_static_smem<8>()
@@ -3745,14 +3769,14 @@ void w4a16_moe_sm80_gemm(
 // gemm_fp4_sk: gemm_fp4 split over K into split CTAs per tile (NVFP4, K % 128 == 0), sk_ws
 // float32 >= tiles x split x row_tile x 128 their partial sums, sk_cnt int32 >= tiles zeroed once
 // (each launch leaves it zero).
-void w4a16_moe_sm80_gemm_fp4_sk(TensorView w, TensorView sf, TensorView alpha, TensorView act,
-                                TensorView meta, TensorView rowmap, TensorView out,
-                                int64_t row_tile, int64_t N, int64_t K, int64_t max_blocks,
-                                bool alpha_rows, tvm::ffi::Optional<TensorView> act_sf,
-                                bool shuffled, tvm::ffi::Optional<TensorView> act_sf_off,
-                                int64_t act_shift, int64_t split,
-                                tvm::ffi::Optional<TensorView> sk_ws,
-                                tvm::ffi::Optional<TensorView> sk_cnt) {
+// The caller holds act's device guard and passes its stream st.
+static void gemm_fp4_sk_on(cudaStream_t st, TensorView w, TensorView sf, TensorView alpha,
+                           TensorView act, TensorView meta, TensorView rowmap, TensorView out,
+                           int64_t row_tile, int64_t N, int64_t K, int64_t max_blocks,
+                           bool alpha_rows, tvm::ffi::Optional<TensorView> act_sf, bool shuffled,
+                           tvm::ffi::Optional<TensorView> act_sf_off, int64_t act_shift,
+                           int64_t split, tvm::ffi::Optional<TensorView> sk_ws,
+                           tvm::ffi::Optional<TensorView> sk_cnt) {
   // act_sf: MXFP4 (E8M0 scales of both operands, the activation's 128x4 [pad(M, 128)][4 nka]).
   // act_sf_off (int32 [groups]): w, sf (NVFP4 too, group e's at e [pad(N, 128)][4 nka]) and
   // act_sf as GemmParamsMx's groups, act block-ordered, alpha [groups]. act_shift: MXFP4's sh.
@@ -3791,8 +3815,6 @@ void w4a16_moe_sm80_gemm_fp4_sk(TensorView w, TensorView sf, TensorView alpha, T
       << "w, sf and act must be 16 B aligned";
   TVM_FFI_ICHECK(row_tile == 8 || row_tile == 16 || row_tile == 32 || row_tile == 64)
       << "row_tile must be 8, 16, 32 or 64";
-  ffi::CUDADeviceGuard device_guard(act.device().device_id);
-  const cudaStream_t st = get_stream(act.device());
   const int* m = static_cast<const int*>(meta.data_ptr());
   GemmParamsMx p{};  // the NVFP4 launches take its GemmParamsOw
   p.w = static_cast<const uint8_t*>(w.data_ptr());
@@ -3835,6 +3857,20 @@ void w4a16_moe_sm80_gemm_fp4_sk(TensorView w, TensorView sf, TensorView alpha, T
                : launch_tile_ow<T, false, false>(rt, p, grid, st, spl);
   };
   K % kTileK != 0 ? tile(std::true_type{}) : tile(std::false_type{});
+}
+
+void w4a16_moe_sm80_gemm_fp4_sk(TensorView w, TensorView sf, TensorView alpha, TensorView act,
+                                TensorView meta, TensorView rowmap, TensorView out,
+                                int64_t row_tile, int64_t N, int64_t K, int64_t max_blocks,
+                                bool alpha_rows, tvm::ffi::Optional<TensorView> act_sf,
+                                bool shuffled, tvm::ffi::Optional<TensorView> act_sf_off,
+                                int64_t act_shift, int64_t split,
+                                tvm::ffi::Optional<TensorView> sk_ws,
+                                tvm::ffi::Optional<TensorView> sk_cnt) {
+  ffi::CUDADeviceGuard device_guard(act.device().device_id);
+  gemm_fp4_sk_on(get_stream(act.device()), w, sf, alpha, act, meta, rowmap, out, row_tile, N, K,
+                 max_blocks, alpha_rows, act_sf, shuffled, act_sf_off, act_shift, split, sk_ws,
+                 sk_cnt);
 }
 
 void w4a16_moe_sm80_gemm_fp4(TensorView w, TensorView sf, TensorView alpha, TensorView act,
@@ -3917,6 +3953,7 @@ bool w4a16_moe_sm80_mm_fp4(TensorView a, TensorView b, TensorView a_sf, TensorVi
   }();
   const int64_t n_pad = (N + kTileN - 1) / kTileN * kTileN, nka = K / 64, S = K / kTileK,
                 band = x_fmt == 6 ? 8 : 128;
+  const cudaStream_t st = get_stream(dev);
   PaPlan pa_pl{0, 0};  // stages 0: the call takes the dense prep + GEMM path below
   if (pa_on && R == 8 && (x_fmt == 0 || x_fmt == 6) && !shuffled && K % kTileK == 0 &&
       reinterpret_cast<uintptr_t>(a.data_ptr()) % 4 == 0 &&
@@ -3931,7 +3968,6 @@ bool w4a16_moe_sm80_mm_fp4(TensorView a, TensorView b, TensorView a_sf, TensorVi
     pa_pl = split > 1 ? pa_plan<true>(extra) : pa_plan<false>(extra);
   }
   if (pa_pl.stages != 0) {
-    const cudaStream_t st = get_stream(dev);
     GemmParamsMx p{};
     p.w = static_cast<const uint8_t*>(b.data_ptr());
     p.sf = static_cast<const uint8_t*>(b_sf.data_ptr());
@@ -3979,8 +4015,8 @@ bool w4a16_moe_sm80_mm_fp4(TensorView a, TensorView b, TensorView a_sf, TensorVi
   prep_host(ids, meta, rowmap, workspace, 1, R, nb, TensorView(x), TensorView(x_sf),
             TensorView(act), true, none, none, x_fmt, none, none, none, none, none,
             tiles ? ip + nmeta + nrow : nullptr, tiles, true);
-  w4a16_moe_sm80_gemm_fp4_sk(w, sf, alpha, act, meta, rowmap, out, R, N, K, nb, alpha.numel() > 1,
-                             asf_o, shuffled, none, 0, split, sums_o, cnt_o);
+  gemm_fp4_sk_on(st, w, sf, alpha, act, meta, rowmap, out, R, N, K, nb, alpha.numel() > 1, asf_o,
+                 shuffled, none, 0, split, sums_o, cnt_o);
   return true;
 }
 

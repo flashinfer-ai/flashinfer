@@ -11679,6 +11679,10 @@ _BMM_MXFP8_CUTE_DSL_TUNING_CONFIG = TuningConfig(
 )
 
 
+# SM8x only: ``mm_fp4`` imports the runner factory here on its first call.
+_sm8x_mm_fp4_runner: Optional[Callable[..., Any]] = None
+
+
 @backend_requirement(
     {
         "cudnn": _cudnn_gemm_fp4_requirement,
@@ -11910,10 +11914,14 @@ def mm_fp4(
         tuning_config = _MM_FP4_TUNING_CONFIG_128x4
 
     if major == 8:  # every backend runs the SM8x dense GEMM
-        from .fp4_dense_sm8x import sm8x_mm_fp4_runner
+        global _sm8x_mm_fp4_runner
+        if _sm8x_mm_fp4_runner is None:
+            from .fp4_dense_sm8x import sm8x_mm_fp4_runner
+
+            _sm8x_mm_fp4_runner = sm8x_mm_fp4_runner
 
         runners = [
-            sm8x_mm_fp4_runner(
+            _sm8x_mm_fp4_runner(
                 a, b, a_descale, b_descale, alpha, out_dtype, out, use_8x4_sf_layout,
                 list(backends) == ["trtllm"],
             )

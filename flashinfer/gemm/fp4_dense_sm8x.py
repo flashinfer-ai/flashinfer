@@ -498,6 +498,14 @@ def sm8x_mm_bf16_fp4(
 # ---------------------------------------------------------------------------------------------
 
 
+@functools.cache
+def _mm_module(dtype: torch.dtype):
+    """The BF16 module, or an FP16 or FP32 output's (its prep and GEMM both)."""
+    if dtype == torch.bfloat16:
+        return _w4a16_moe_sm80_module(None, False, None, False)
+    return _out_module(dtype)
+
+
 def _run_fp4(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -506,10 +514,10 @@ def _run_fp4(
     alpha: Optional[torch.Tensor],
     out: torch.Tensor,
     r: int,
-    mx: bool = False,
-    shuffled: bool = False,
-    sf_8x4: bool = False,
-    split: int = 1,
+    mx: bool,
+    shuffled: bool,
+    sf_8x4: bool,
+    split: int,
 ) -> None:
     """``out = (a @ b) * alpha`` for ``mm_fp4``'s NVFP4 (MXFP4: ``mx``) operands: the prep
     restores ``a`` to BF16 exactly (MXFP4: without its scales; ``sf_8x4``: its scales 8x4
@@ -518,17 +526,12 @@ def _run_fp4(
     (NVFP4, unshuffled, K % 128 == 0): each output tile's K is split over ``split`` CTAs, whose
     FP32 partial sums the tile's last CTA adds in split order (``gemm_fp4_sk``). One host call
     (``mm_fp4``) takes the operands as given and runs both."""
-    m, n = int(a.shape[0]), int(b.shape[1])
+    m = int(a.shape[0])
     if m == 0:
         return
     if alpha is None:
         alpha = _ones(a.device)
-    # the BF16 module, or an FP16 or FP32 output's (its prep and GEMM both)
-    module = (
-        _w4a16_moe_sm80_module(None, False, None, False)
-        if out.dtype == torch.bfloat16
-        else _out_module(out.dtype)
-    )
+    module = _mm_module(out.dtype)
     # the dense prep (split > 1's arrival counts are in the call's scratch, zeroed by the prep)
     args = (r, 5 if mx else 6 if sf_8x4 else 0, shuffled, split)
     if module.mm_fp4(a, b, a_descale, b_descale, alpha, out, *args):
@@ -548,6 +551,7 @@ def _run_fp4(
         asf = asf.clone()
     # the GEMM writes an output of N % 8 == 0 columns, contiguous and 16 B aligned; else a
     # padded copy
+    n = int(b.shape[1])
     direct = n % 8 == 0 and out.is_contiguous() and out.data_ptr() % 16 == 0
     target = (
         out
@@ -571,6 +575,10 @@ class Sm8xMmFp4Runner(TunableRunner):
     def __init__(self, shuffled: bool, sf_8x4: bool):
         self.shuffled = shuffled
         self.sf_8x4 = sf_8x4
+
+    def __hash__(self) -> int:
+        # the value ``TunableRunner.__hash__`` computes over ``__dict__``, without the walk
+        return hash((self.shuffled, self.sf_8x4))
 
     def get_cache_key_extras(self, inputs) -> tuple:
         alpha_rows = inputs[4] is not None and inputs[4].numel() > 1
@@ -610,6 +618,14 @@ class Sm8xMmFp4Runner(TunableRunner):
         )
         return out
 
+    __call__ = forward  # the base's ``__call__`` only forwards
+
+
+@functools.cache
+def _runner(shuffled: bool, sf_8x4: bool) -> Sm8xMmFp4Runner:
+    """One runner per layout: its two attributes are read-only, so calls share it."""
+    return Sm8xMmFp4Runner(shuffled, sf_8x4)
+
 
 def sm8x_mm_fp4_runner(
     a: torch.Tensor,
@@ -639,7 +655,7 @@ def sm8x_mm_fp4_runner(
             )
     if alpha is None:
         _ones(device)  # outside a tuner's graph capture
-    return Sm8xMmFp4Runner(shuffled, use_8x4_sf_layout)
+    return _runner(shuffled, use_8x4_sf_layout)
 
 
 @functools.cache
