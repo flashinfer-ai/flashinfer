@@ -264,10 +264,13 @@ The choice is made once per layer, when the weights are prepared: for a layer no
 such kernel serves, or while ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` is set,
 ``prepare_weights`` raises ``NotImplementedError`` and the caller prepares another
 backend's view instead. A layer holding the view runs every call on the kernel
-(it holds no other copy of its experts), also when the kill switch is set later.
-Its first eager call, or ``prepare_weights`` given the layer's ``MoEConfig``,
-builds every token count up to ``tune_max_num_tokens``, so a capture never
-compiles; capture only after one eager call. The kernel ``mxfp4_w4a4_sm100`` works
+(it holds no other copy of its experts), also when the kill switch is set later
+and under CUDA Graph capture: the capture rule above is for kernels that read
+another backend's view, while a layer holding the kernel's own view has no other
+candidate, so its captured calls run on the kernel. Its first eager call, or
+``prepare_weights`` given the layer's ``MoEConfig``, builds every token count up
+to ``tune_max_num_tokens``, so a capture never compiles; a call captured before
+either raises. The kernel ``mxfp4_w4a4_sm100`` works
 this way: MXFP4 x MXFP4 on SM100 and SM103 for top-k 8, 128 to 384 experts (all
 local or an equal slice of at least 1/64 of them), hidden size 4096 to 7168 and
 intermediate size 256 to 2048 in multiples of 256, with BF16 activations

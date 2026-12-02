@@ -1058,7 +1058,9 @@ backend.
   `autotune(True)` it is timed against them like any candidate.
 - **Build and CUDA graphs.** A kernel is built for a device by the first eager
   call it admits, never at import or construction. Under CUDA-graph capture a
-  call is admitted only when the kernel is built and the layer already admitted
+  call of a kernel that reads another backend's view (a kernel that owns its
+  view: see "Kernels that own their weight view" below) is admitted only when
+  the kernel is built and the layer already admitted
   that token count eagerly, so its winner was selected outside capture; otherwise,
   including the first call of a token count under capture, the call is captured
   on another candidate, untimed. That needs another configured backend that
@@ -1093,12 +1095,16 @@ backend.
   only; a layer is built with both backends as candidates and holds exactly
   one of the two views). A layer holding the view admits every call
   that keeps the kernel's tensor contract, also after the switch is set and
-  under capture. The kernel builds every token count up to
+  under capture. Holding no other backend's view, such a layer has the
+  specialized runner as its only eligible candidate, so a winner-cache miss
+  under capture selects it anyway (`capture_requires_eager_selection` leaves a
+  runner out of a capture-time selection only while another eligible runner
+  remains) and the call runs on the kernel if it is built. The kernel builds every token count up to
   `tune_max_num_tokens` on the layer's first eager call (or in
   `prepare_weights` when given the `MoEConfig`): it compiles one program set
   per token bucket (a maximal token range served by one pipeline with one
   compile key) and launches each once on a dummy problem, so no capture
-  compiles; a call captured before any eager call raises. The workspaces are
+  compiles; a call captured before either raises. The workspaces are
   shared by the layers of one geometry on a device, sized for the largest token
   count each pipeline serves, so the calls of those layers must run in stream
   order on one stream, as a model's layers do.
