@@ -10776,6 +10776,10 @@ class W4A16MxFp4LatentRunner(MoERunner):
             )
 
     def _check_support(self) -> None:
+        # Fused shared experts are rejected before the base checks, as the
+        # Cake runner does: this kernel serves SiTU only, and the base order
+        # would report the activation before the shared-experts rejection.
+        self._assert_shared_experts_supported()
         super()._check_support()
 
         from . import w4a16_mxfp4_moe as _flat
