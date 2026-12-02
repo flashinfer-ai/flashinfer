@@ -281,3 +281,26 @@ def test_single_prefill_masked_key_never_dominates(dtype):
     o = flashinfer.single_prefill_with_kv_cache(q, k, v, causal=True, backend="fa2")
     o_ref, _ = ref_single_prefill(q, k, v, causal=True)
     torch.testing.assert_close(o, o_ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("causal", [False, True])
+def test_single_prefill_split_kv_head_dim_192(causal):
+    # A short query over a long KV makes single prefill split the KV and merge the
+    # chunks; 192 is not one of the runtime merge dispatch's head dims.
+    q = torch.randn(16, 4, 192, device="cuda:0", dtype=torch.half)
+    k = torch.randn(8192, 2, 192, device="cuda:0", dtype=torch.half)
+    v = torch.randn_like(k)
+    o, lse = flashinfer.single_prefill_with_kv_cache(
+        q, k, v, causal=causal, backend="fa2", return_lse=True
+    )
+    o_ref, _ = ref_single_prefill(q, k, v, causal=causal)
+    torch.testing.assert_close(o, o_ref, rtol=1e-2, atol=1e-2)
+    # base-2 logsumexp of the scaled scores, in fp64
+    scores = torch.einsum(
+        "qhd,khd->qhk", q.double(), k.double().repeat_interleave(2, 1)
+    ) / math.sqrt(192)
+    if causal:
+        mask = torch.ones(16, 8192, dtype=torch.bool, device="cuda:0").tril(8192 - 16)
+        scores = scores.masked_fill(~mask[:, None, :], float("-inf"))
+    lse_ref = torch.logsumexp(scores, dim=-1) / math.log(2)
+    torch.testing.assert_close(lse.double(), lse_ref, rtol=1e-2, atol=1e-2)
