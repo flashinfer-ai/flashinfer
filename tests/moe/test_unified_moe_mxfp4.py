@@ -1415,7 +1415,7 @@ def test_w4a4_never_builds_inside_a_capture(monkeypatch, w4a4_stats):
     view = weights.get_view("specialized")
     x, ids, w = _w4a4_tokens(8, hidden, num_experts, _GLM_K)
     act = _w4a4_act(x, ids=ids, w=w)
-    monkeypatch.setattr(w4a4_stats, "is_capturing", lambda: True)
+    monkeypatch.setattr(w4a4_stats, "is_capturing", lambda device=None: True)
     assert kernel.accepts(act, view)  # admitted, not built
     with pytest.raises(RuntimeError, match="eager call"):
         kernel.forward(kernel.pack_inputs(act, view))

@@ -592,7 +592,9 @@ class Mxfp4W4a4Sm100Kernel(SpecializedMoEKernel):
             reason = _contract_rejection(act, view, self.config, self.device)
             if reason is not None:
                 return _reject(reason)
-            if not is_capturing() and not self._ready(int(view["hidden_size"])):
+            if not is_capturing(self.device) and not self._ready(
+                int(view["hidden_size"])
+            ):
                 try:
                     self._build(*(view[k] for k in _WEIGHT_KEYS))
                 except Exception as exc:
@@ -654,7 +656,7 @@ class Mxfp4W4a4Sm100Kernel(SpecializedMoEKernel):
         num_tokens = int(hidden.shape[0])
         if num_tokens == 0:
             return output
-        capturing = is_capturing()
+        capturing = is_capturing(self.device)
         group = self._groups.get(int(hidden.shape[1]))
         if group is None or group.state != "ready":
             if capturing:

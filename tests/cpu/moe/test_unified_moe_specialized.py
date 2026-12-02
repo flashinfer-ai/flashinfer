@@ -1361,6 +1361,51 @@ def test_mxfp4_w4a4_failed_build_is_recorded_once(monkeypatch):
         kernel._reset_for_tests()
 
 
+@pytest.mark.cpu_only
+def test_mxfp4_w4a4_capture_is_checked_on_the_layer_device(monkeypatch):
+    """A capture on the layer's device is seen while another device is current:
+    the kernel admits the call without building, and an unbuilt layer's call
+    raises instead of building inside the capture."""
+    kernel, _ = _mxfp4_kernel_modules()
+    current = [0]  # device 0 is current; device 1 is capturing
+
+    class _device:
+        def __init__(self, index):
+            self.index = index
+
+        def __enter__(self):
+            self.previous, current[0] = current[0], self.index
+
+        def __exit__(self, *exc):
+            current[0] = self.previous
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
+    monkeypatch.setattr(torch.cuda, "device", _device)
+    monkeypatch.setattr(
+        torch.cuda, "is_current_stream_capturing", lambda: current[0] == 1
+    )
+    assert specialized.kernel.is_capturing(torch.device("cuda", 1))
+    assert not specialized.kernel.is_capturing(torch.device("cuda", 0))
+    assert not specialized.kernel.is_capturing() and current[0] == 0
+
+    monkeypatch.setattr(kernel, "_contract_rejection", lambda *args: None)
+    bound = kernel.Mxfp4W4a4Sm100Kernel(_glm_config(), torch.device("cuda", 1))
+    builds = []
+    monkeypatch.setattr(bound, "_build", lambda *w: builds.append(w))
+    view = {"hidden_size": 6144, "w1_weight": None, "w1_weight_sf": None}
+    view.update(w2_weight=None, w2_weight_sf=None)
+    kernel._reset_for_tests()
+    try:
+        assert bound.accepts(SimpleNamespace(), view) and builds == []
+        hidden = torch.empty(4, 6144, dtype=torch.bfloat16)
+        inputs = [hidden, None, None, None, None, None, None, None, None, hidden]
+        with pytest.raises(RuntimeError, match="not built"):
+            bound.forward(inputs)
+        assert builds == []
+    finally:
+        kernel._reset_for_tests()
+
+
 def _launch_pdl_flags(source: str):
     """The ``use_pdl`` value of every ``.launch(...)`` call in a pipeline module,
     with a module-level boolean constant resolved."""

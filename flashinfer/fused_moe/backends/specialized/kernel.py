@@ -79,10 +79,19 @@ def kill_switch_engaged() -> bool:
     return os.environ.get(KILL_SWITCH_ENV, "") == "1"
 
 
-def is_capturing() -> bool:
-    """Whether the current CUDA stream is capturing a graph."""
+def is_capturing(device: Optional[torch.device] = None) -> bool:
+    """Whether the current CUDA stream of ``device`` is capturing a graph.
+
+    ``torch.cuda.is_current_stream_capturing()`` reads the current device's
+    stream, so a capture on ``device`` while another device is current is read
+    under ``torch.cuda.device(device)`` (as ``MoELayer`` checks it). ``None`` (or
+    a device without an index) means the current device."""
+    index = getattr(device, "index", None)
     try:
-        return bool(torch.cuda.is_current_stream_capturing())
+        if index is None or index == torch.cuda.current_device():
+            return bool(torch.cuda.is_current_stream_capturing())
+        with torch.cuda.device(index):
+            return bool(torch.cuda.is_current_stream_capturing())
     except Exception:
         return False
 
