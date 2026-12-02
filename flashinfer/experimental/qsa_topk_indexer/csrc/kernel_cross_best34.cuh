@@ -491,7 +491,3 @@ void Run(ffi::TensorView qi, ffi::TensorView ck_cache, ffi::TensorView cu_seqlen
     qsa_check_launch(st, "qsa_slow");
   }
 }
-
-#ifndef DEVICE_ONLY
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(run, Run);
-#endif

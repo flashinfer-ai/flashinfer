@@ -15,9 +15,7 @@
 namespace ffi = tvm::ffi;
 
 namespace cross_best_impl {
-#define DEVICE_ONLY
 #include "kernel_cross_best34.cuh"
-#undef DEVICE_ONLY
 }  // namespace cross_best_impl
 
 #undef CR
@@ -40,10 +38,8 @@ namespace mid_impl {
 }  // namespace mid_impl
 
 namespace split_impl {
-#define DEVICE_ONLY
 #include "fused_fp8_pack_split_impl.cuh"
 #include "fused_fp8_pack_w7fast_impl.cuh"
-#undef DEVICE_ONLY
 }  // namespace split_impl
 
 #undef CR
@@ -57,8 +53,6 @@ namespace split_impl {
 #undef NTS
 #undef NTK
 #undef TM
-#undef TN
-#undef QPAD
 #undef SCSTR
 #undef VCAP
 
