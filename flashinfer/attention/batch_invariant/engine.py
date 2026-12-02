@@ -21,9 +21,11 @@ run time). ``run`` launches the kernel and, for split units, the fixup.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import math
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
 import numpy as np
@@ -33,21 +35,37 @@ from .plan import (
     ArrayPlan,
     COUNT_FIELDS,
     DESC_FIELDS,
+    F_REQ,
+    F_VIS,
     GRID_SEARCH_ARCHES,
     GROUP_FIELDS,
+    RANGE_ROW_TOKENS,
     N_FIXUP_GROUPS,
     N_GROUPS,
     N_UNITS,
     N_WALK,
     build_array_plan,
     build_plan,
+    keys_are_data,
     kv_lengths,
     lone_units_array,
     pair_units_array,
     snake_order,
     ws_row,
 )
-from .spec import HEAD_DIMS, LN2, LOG2E, LSE_BASES, scale_log2
+from .spec import (
+    HEAD_DIMS,
+    LN2,
+    LOG2E,
+    LSE_BASES,
+    MASK_CAUSAL,
+    MASK_KEY_RANGES,
+    MASK_KEY_SET,
+    MASK_NON_CAUSAL,
+    TILE_KEYS,
+    mask_mode_of_causal,
+    scale_log2,
+)
 
 LSE_MODES = {"log2": 1, "ln": 2}  # the kernels' ``lse_mode`` (0: no LSE store)
 
@@ -242,6 +260,82 @@ SWAPS_MAX_ROWS = 8  # units of at most this many live rows take the Swaps-AB ker
 SWAPS_DIMS = (64, 128, 256)  # head dims the Swaps-AB kernel implements
 
 
+GATHER_PAGE_MAX = {
+    64: 2,
+    128: 4,
+    256: 4,
+}  # per head dim: paged pools of at most this many keys per page take the gather body (measured faster than the Swaps
+# body's boxes there; at D = 64 the boxes of 4-key pages are as fast)
+GATHER_MIN_UNITS_PER_SM = 0  # under "auto": the fused unit count per SM from which the gather body is selected (0: every batch)
+DECODE_BODY_ENV = "FLASHINFER_BI_DECODE_BODY"
+DECODE_BODIES = ("auto", "gather", "swaps")
+_decode_body: Optional[str] = None
+
+
+def set_decode_body(mode: Optional[str]) -> Optional[str]:
+    """Force the body of the Swaps-path batches planned from here on: ``"gather"`` (the gather body wherever it is implemented),
+    ``"swaps"`` (never), ``"auto"`` (the selection rule) or ``None`` (the ``FLASHINFER_BI_DECODE_BODY`` environment variable,
+    ``"auto"`` when unset). Read at plan time; a fixed launch keeps the body of its first plan. Returns the previous override.
+    A placement: every body computes the class."""
+    global _decode_body
+    if mode is not None and mode not in DECODE_BODIES:
+        raise ValueError(f"decode body {mode!r}: one of {DECODE_BODIES} or None")
+    previous, _decode_body = _decode_body, mode
+    return previous
+
+
+@contextlib.contextmanager
+def decode_body(mode: Optional[str]):
+    """``set_decode_body(mode)`` for the plans made inside the ``with`` block. The override is the process-wide one: blocks
+    that overlap in several threads are not isolated from each other."""
+    previous = set_decode_body(mode)
+    try:
+        yield
+    finally:
+        set_decode_body(previous)
+
+
+def decode_body_mode() -> str:
+    mode = _decode_body or os.environ.get(DECODE_BODY_ENV, "") or "auto"
+    if mode not in DECODE_BODIES:
+        raise ValueError(f"{DECODE_BODY_ENV}={mode!r}: one of {DECODE_BODIES}")
+    return mode
+
+
+def gather_body_implemented(
+    D: int, page: int, ragged: bool, rows_max: int, config: "AttnConfig"
+) -> bool:
+    """Whether the gather body exists for a batch: a paged pool of small pages (where the TMA boxes of a tile, not the softmax,
+    pace a unit) at a head dim it is selected at (``GATHER_PAGE_MAX``), and units the Swaps path takes (at most
+    ``SWAPS_MAX_ROWS`` live rows)."""
+    return (
+        not ragged
+        and page <= GATHER_PAGE_MAX.get(D, 0)
+        and config.small == "swap"
+        and 1 <= rows_max <= SWAPS_MAX_ROWS
+    )
+
+
+def gather_body_selected(
+    D: int,
+    page: int,
+    ragged: bool,
+    rows_max: int,
+    fused_units: int,
+    sm_count: int,
+    config: "AttnConfig",
+) -> bool:
+    """The body of a Swaps-path batch, decided at plan time from its geometry alone (``fused_units``: its unit count with every
+    unit fused): the gather body where it is implemented and, under ``"auto"``, the batch has ``GATHER_MIN_UNITS_PER_SM`` units
+    per SM (measured faster than the Swaps body's boxes from one unit up, so the threshold is zero)."""
+    mode = decode_body_mode()
+    if mode == "swaps" or not gather_body_implemented(
+        D, page, ragged, rows_max, config
+    ):
+        return False
+    return mode == "gather" or fused_units >= GATHER_MIN_UNITS_PER_SM * sm_count
+
+
 Q2_MIN_UNITS_PER_SM = {
     64: 4,
     128: 4,
@@ -361,6 +455,323 @@ def _kv_view_ragged(kv: torch.Tensor, kv_layout: str, Hkv: int, D: int) -> torch
     )
 
 
+KEY_WORD_BITS = 32  # keys per int32 of a row's key-set words
+KEY_TABLE_ROW = (
+    DESC_FIELDS  # int32 per table row: a request's words start at a table row
+)
+
+
+def plan_kv_lens(
+    kv_indptr: torch.Tensor, kv_last_page_len: torch.Tensor, page: int
+) -> List[int]:
+    """The planner's KV length per request (``plan.kv_lengths``) from host or device metadata."""
+    from .plan import kv_lengths
+
+    return kv_lengths(kv_indptr.cpu().tolist(), kv_last_page_len.cpu().tolist(), page)
+
+
+@dataclass
+class RowVisibility:
+    """The row-visibility blocks of a batch, the data behind the unit rows of the descriptor table under a mask mode whose keys
+    are data (``plan.F_VIS``): ``words`` (int32, flat) holds one block per request, every block starting at a multiple of
+    ``KEY_TABLE_ROW`` words -- ``row_start[b]`` table rows from the start of ``words`` for request ``b`` -- and ``rows`` is the
+    total in table rows. What a block holds is the mode's layout (``plan.F_VIS``); a row's data sits at an offset that depends on
+    its request's lengths and its token index alone."""
+
+    words: torch.Tensor
+    row_start: List[int]
+    rows: int
+
+
+def append_row_visibility(
+    desc: torch.Tensor, vis: RowVisibility, has_units: bool = True
+) -> torch.Tensor:
+    """The kernels' descriptor argument under a mask mode whose keys are data: the unit rows ``desc`` followed by the requests'
+    row-visibility blocks (one int32 tensor of plan constants; ``DESC_FIELDS`` int32 per table row), with every unit's ``F_VIS`` set
+    to the table row at which its request's block starts. One layout rule for every such mode."""
+    n_rows = desc.shape[0]
+    if n_rows + vis.rows >= 2**31:
+        raise ValueError(
+            "the row-visibility data of this batch exceeds the descriptor table's int32 row index"
+        )
+    if has_units:
+        starts = torch.tensor(vis.row_start, dtype=torch.int64, device=desc.device)
+        desc[:, F_VIS] = (n_rows + starts[desc[:, F_REQ].long()]).to(torch.int32)
+    return torch.cat(
+        [desc.reshape(-1), vis.words.to(device=desc.device, dtype=torch.int32)]
+    ).reshape(-1, DESC_FIELDS)
+
+
+def _host_ranges(ranges: Optional[torch.Tensor], total_q: int):
+    """The ranged class's per-token ranges as a host int32 array of pairs ``(a, b)`` (the keys ``[a, b)``; ``a == b``: none), one
+    per packed query token; ``None`` for the other mask modes."""
+    if ranges is None:
+        return None
+    if ranges.dim() != 2 or ranges.shape[1] != 2 or ranges.shape[0] != total_q:
+        raise ValueError(
+            f"ranges of shape {tuple(ranges.shape)}: one (a, b) pair per packed query token is ({total_q}, 2)"
+        )
+    if ranges.is_floating_point() or ranges.is_complex() or ranges.dtype == torch.bool:
+        raise ValueError(
+            f"ranges of dtype {ranges.dtype}: the (a, b) pairs are integer key indices"
+        )
+    host = ranges.to("cpu").to(torch.int64)
+    if bool(
+        ((host[:, 0] < 0) | (host[:, 0] > host[:, 1]) | (host[:, 1] >= 2**31)).any()
+    ):
+        raise ValueError("ranges must satisfy 0 <= a <= b < 2^31 per token")
+    return host.to(torch.int32).contiguous().numpy()
+
+
+def pack_key_ranges(ranges, qo_indptr: List[int]) -> RowVisibility:
+    """The ``key_ranges`` mode's row-visibility blocks from the host ranges of ``_host_ranges`` (one ``(a, b)`` pair per packed
+    query token): per request its tokens' pairs in token order, ``RANGE_ROW_TOKENS`` pairs per table row, every request from a
+    table row (zero-padded). A token's pair sits at an offset given by its request's block and its token index alone."""
+    import numpy as np
+
+    qo = np.asarray(qo_indptr, dtype=np.int64)
+    q_lens = np.maximum(qo[1:] - qo[:-1], 0)
+    blk_rows = -(-q_lens // RANGE_ROW_TOKENS)
+    row_start = np.concatenate(([0], np.cumsum(blk_rows)))
+    rows = int(row_start[-1])
+    words = np.zeros((rows * RANGE_ROW_TOKENS, 2), dtype=np.int32)
+    total_q = int(q_lens.sum())
+    if total_q:
+        slot = np.repeat(
+            row_start[:-1] * RANGE_ROW_TOKENS - qo[:-1], q_lens
+        ) + np.arange(qo[0], qo[0] + total_q)
+        words[slot] = ranges[qo[0] : qo[0] + total_q]
+    return RowVisibility(
+        torch.from_numpy(words.reshape(-1)), row_start[:-1].tolist(), rows
+    )
+
+
+@dataclass
+class KeySets(RowVisibility):
+    """The key sets of a batch in the kernels' layout (the ``key_set`` mode's row-visibility blocks): ``words`` holds, per request
+    with query tokens, its rows in token order, each row ``ceil(kv_len / 128) * 4`` int32 -- bit ``k % 32`` of word ``k // 32`` is
+    key ``k`` of the row, bits past ``kv_len`` zero. ``q_lens`` / ``kv_lens`` are what the words were packed for (``check``). ``tile_first`` / ``tile_last``: per query
+    token of the batch (packed order), the first and the last 128-key tile holding a visible key of the token (``first > last``
+    for a token without one) -- the summary the planner trims a row block's tile range with (``None``: every block walks its
+    request's whole key range; the same bits either way)."""
+
+    q_lens: List[int] = field(default_factory=list)
+    kv_lens: List[int] = field(default_factory=list)
+    tile_first: Optional[List[int]] = None
+    tile_last: Optional[List[int]] = None
+
+    def check(self, qo_indptr: List[int], kv_lens: List[int]) -> None:
+        q_lens = [qo_indptr[i + 1] - qo_indptr[i] for i in range(len(qo_indptr) - 1)]
+        if q_lens != self.q_lens or [
+            kl for ql, kl in zip(q_lens, kv_lens, strict=True) if ql
+        ] != [kl for ql, kl in zip(self.q_lens, self.kv_lens, strict=True) if ql]:
+            raise ValueError(
+                "the key sets were packed for other query / KV lengths than the plan's"
+            )
+
+
+def pack_key_sets(
+    q_lens: List[int],
+    kv_lens: List[int],
+    custom_mask: Optional[torch.Tensor] = None,
+    packed_custom_mask: Optional[torch.Tensor] = None,
+    window_left: int = -1,
+) -> KeySets:
+    """The rows' key sets from FlashInfer's custom-mask inputs, with the regular wrappers' semantics: ``custom_mask`` is the flat
+    concatenation of every request's ``(q_len, kv_len)`` mask, row-major, nonzero = visible, key index absolute in the request, one
+    mask for all heads; ``packed_custom_mask`` (which wins when both are given) is the same bits packed little-endian with every
+    request's bits starting at a byte (``flashinfer.quantization.segment_packbits(..., bitorder="little")``; for one request,
+    ``packbits(..., bitorder="little")``). The mask replaces the causal mask; ``window_left >= 0`` is ANDed in as the regular
+    kernels do: token ``i`` keeps key ``k`` only when ``k >= kv_len - q_len + i - window_left``. Integer work on the masks'
+    device, one request at a time: a row's words are a function of that row's mask bits, its request's lengths and the window."""
+    assert len(q_lens) == len(kv_lens)
+    src = packed_custom_mask if packed_custom_mask is not None else custom_mask
+    assert src is not None
+    src = src.reshape(-1)
+    bits_per_req = [ql * kl for ql, kl in zip(q_lens, kv_lens, strict=True)]
+    if packed_custom_mask is not None:
+        want = sum((n + 7) // 8 for n in bits_per_req)
+        if src.dtype != torch.uint8 or src.numel() != want:
+            raise ValueError(
+                f"packed_custom_mask: {src.numel()} {src.dtype} elements; the batch's masks pack into {want} uint8 "
+                "(every request's q_len * kv_len bits from a byte boundary, little-endian)"
+            )
+    elif src.numel() != sum(bits_per_req):
+        raise ValueError(
+            f"custom_mask: {src.numel()} elements; the batch's masks have sum(q_len * kv_len) = {sum(bits_per_req)}"
+        )
+    dev = src.device
+    weights = torch.tensor([1, 2, 4, 8, 16, 32, 64, 128], dtype=torch.uint8, device=dev)
+    shifts = torch.arange(8, dtype=torch.uint8, device=dev)
+    parts: List[torch.Tensor] = []
+    spans: List[torch.Tensor] = []
+
+    def no_key_spans(ql: int) -> torch.Tensor:
+        # the summary has one entry per packed query token: a request without keys has no words, and its tokens the
+        # span of a token without a visible key (first > last)
+        return torch.tensor([[0] * ql, [-1] * ql], dtype=torch.int64, device=dev)
+
+    row_start: List[int] = []
+    rows = 0
+    off = 0
+    for ql, kl, nbits in zip(q_lens, kv_lens, bits_per_req, strict=True):
+        row_start.append(rows)
+        if packed_custom_mask is not None:
+            nbytes = (nbits + 7) // 8
+            seg = src[off : off + nbytes]
+            off += nbytes
+            if nbits == 0:
+                spans.append(no_key_spans(ql))
+                continue
+            bits = ((seg[:, None] >> shifts) & 1).reshape(-1)[:nbits].to(torch.bool)
+        else:
+            seg = src[off : off + nbits]
+            off += nbits
+            if nbits == 0:
+                spans.append(no_key_spans(ql))
+                continue
+            bits = seg.to(torch.bool)
+        bits = bits.reshape(ql, kl)
+        if window_left >= 0:
+            pos = (kl - ql) + torch.arange(ql, device=dev)[:, None]
+            bits = bits & (torch.arange(kl, device=dev)[None, :] >= pos - window_left)
+        row_bits = (
+            -(-kl // TILE_KEYS) * TILE_KEYS
+        )  # whole tiles: the kernel reads a row's bits tile by tile
+        padded = torch.zeros(ql, row_bits, dtype=torch.uint8, device=dev)
+        padded[:, :kl] = bits
+        packed = (padded.view(ql, row_bits // 8, 8) * weights).sum(
+            -1, dtype=torch.uint8
+        )
+        # the planner's summary: the first and the last tile with a visible key per token (first > last without one)
+        n_tiles = row_bits // TILE_KEYS
+        tile_any = padded.view(ql, n_tiles, TILE_KEYS).amax(-1) > 0
+        idx = torch.arange(n_tiles, device=dev)
+        spans.append(
+            torch.stack(
+                [
+                    torch.where(tile_any, idx, n_tiles).amin(-1),
+                    torch.where(tile_any, idx, -1).amax(-1),
+                ]
+            )
+        )
+        n_words = ql * (row_bits // KEY_WORD_BITS)
+        seg_rows = -(-n_words // KEY_TABLE_ROW)
+        words = torch.zeros(seg_rows * KEY_TABLE_ROW, dtype=torch.int32, device=dev)
+        words.view(torch.uint8)[: n_words * 4] = packed.reshape(-1)
+        parts.append(words)
+        rows += seg_rows
+    if not parts:
+        parts.append(torch.zeros(0, dtype=torch.int32, device=dev))
+    # one readback for the whole batch
+    first, last = torch.cat(spans, dim=1).cpu().tolist() if spans else ([], [])
+    return KeySets(
+        torch.cat(parts), row_start, rows, list(q_lens), list(kv_lens), first, last
+    )
+
+
+KEY_ROW_BYTES = 4 * KEY_TABLE_ROW  # bytes per table row of the key-set words
+# eight key bytes (0 / 1, one per key, as a little-endian int64) times this constant hold their eight bits, key 0 lowest, in
+# the top byte: byte i sits at bit 8 i, the constant's bit 56 - 7 j moves it to bit 8 i + 56 - 7 j, which is bit 56 + i for
+# j == i and, for every other pair, a distinct bit below 56 or past 63 -- so no two terms meet and nothing carries
+_KEY_BYTE_PACK = 0x0102040810204080
+
+
+def key_set_layout(q_lens, kv_lens) -> tuple:
+    """Where the key-set words of a batch sit (``KeySets``' layout, a function of the lengths alone): per request the int32
+    words of one row (``4 * ceil(kv_len / 128)``), its table rows (``ceil(q_len * words / 16)``; none without query tokens
+    or keys), the table row its block starts at, and the batch's total in table rows."""
+    q = np.asarray(q_lens, dtype=np.int64)
+    k = np.asarray(kv_lens, dtype=np.int64)
+    words = (TILE_KEYS // KEY_WORD_BITS) * -(-k // TILE_KEYS)
+    rows = -(-(q * words) // KEY_TABLE_ROW)
+    return words, rows, np.cumsum(rows) - rows, int(rows.sum())
+
+
+def prepare_key_words(
+    custom_mask: torch.Tensor,
+    q_lens,
+    kv_lens,
+    device: torch.device,
+    window_left: int = -1,
+    scratch: Optional[torch.Tensor] = None,
+    non_blocking: bool = True,
+) -> tuple:
+    """``pack_key_sets``' words of a flat ``custom_mask`` in the layout of ``key_set_layout``, packed on ``device`` into a
+    scratch that no launch reads, with work that is queued and never read back: one strided copy per request into a zeroed
+    byte-per-key block (the padding and the masked keys stay zero; the window is ANDed in as ``pack_key_sets`` does), then
+    the eight key bytes of every output byte packed in place. Returns ``(scratch, packed)``: the scratch used (``scratch``
+    when it is on ``device`` and holds ``512 * rows`` bytes, else a new one) and the words as an int64 tensor of one byte
+    value per element (``None`` for a batch without words), ready for one copy into the table a launch reads
+    (``pack_key_words``). Everything that can fail -- the scratch allocation, the mask's transfer -- happens here, before
+    that table is touched. The caller has checked the mask's element count against the lengths; a host mask is moved with
+    ``non_blocking`` (a page-locked host mask is then read when the copy runs, as with every non-blocking plan input)."""
+    words, _, row_start, need_rows = key_set_layout(q_lens, kv_lens)
+    n_bytes = KEY_ROW_BYTES * need_rows
+    dev = torch.device(device)
+    if scratch is None or scratch.numel() < 8 * n_bytes or scratch.device != dev:
+        scratch = torch.empty(max(8 * n_bytes, 8), dtype=torch.uint8, device=dev)
+    if n_bytes == 0:
+        return scratch, None
+    bits = scratch[: 8 * n_bytes]
+    bits.zero_()
+    mask = custom_mask.reshape(-1)
+    if mask.device != dev:
+        mask = mask.to(dev, non_blocking=non_blocking)
+    if mask.dtype != torch.bool:
+        mask = mask != 0
+    off = 0
+    for b, (ql, kl) in enumerate(zip(q_lens, kv_lens, strict=True)):
+        ql, kl = int(ql), int(kl)
+        n = ql * kl
+        if n == 0:
+            continue
+        row_bits = KEY_WORD_BITS * int(words[b])
+        start = 8 * KEY_ROW_BYTES * int(row_start[b])
+        dst = bits[start : start + ql * row_bits].view(ql, row_bits)[:, :kl]
+        dst.copy_(mask[off : off + n].view(ql, kl))
+        off += n
+        if window_left >= 0:
+            pos = (kl - ql) + torch.arange(ql, device=dev)[:, None]
+            dst.mul_(torch.arange(kl, device=dev)[None, :] >= pos - window_left)
+    packed = bits.view(torch.int64)
+    packed.mul_(_KEY_BYTE_PACK)
+    packed.bitwise_right_shift_(56)
+    packed.bitwise_and_(255)
+    return scratch, packed
+
+
+def pack_key_words(
+    custom_mask: torch.Tensor,
+    q_lens,
+    kv_lens,
+    out: torch.Tensor,
+    window_left: int = -1,
+    scratch: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """``prepare_key_words`` and the copy of its words into ``out`` (uint8, at least ``64 * rows`` bytes, on the device the
+    words are packed on); returns the scratch used."""
+    scratch, packed = prepare_key_words(
+        custom_mask, q_lens, kv_lens, out.device, window_left, scratch
+    )
+    if packed is not None:
+        out[: packed.numel()].copy_(packed)
+    return scratch
+
+
+class KeyTableTooSmall(ValueError):
+    """The caller's mask buffer cannot hold this batch's key bits behind the wrapper's unit rows; ``needed`` is the byte
+    count of the batch-invariant layout."""
+
+    def __init__(self, needed: int, given: int):
+        super().__init__(
+            f"The custom mask of this batch needs {needed} bytes of custom_mask_buf in the batch-invariant layout (each "
+            f"row's key bits padded to 128 keys, each request to 64 bytes, from a 64-byte boundary); the buffer holds "
+            f"{given}."
+        )
+        self.needed = needed
+
+
 class WorkspaceTooSmall(RuntimeError):
     """The caller's workspace cannot hold the split-KV partials of this batch; ``needed`` is the byte count."""
 
@@ -415,7 +826,8 @@ class FixedLaunch:
         max_rows: Optional[int] = None,
         kv_indptr: Optional[torch.Tensor] = None,
         *,
-        causal: bool,
+        mask_mode: str,
+        key_buffer: Optional[torch.Tensor] = None,
     ):
         from .blocks.operands import om_scratch_blocks
         from .fixup import MAX_GRID_Y, THREADS, wide_vec
@@ -435,7 +847,16 @@ class FixedLaunch:
         self.max_rows = self.batch * self.q_len_per_req if decode else int(max_rows)
         self.null_requests = decode
         # the mask mode of the launch's kernels (the body, the fixup): one for the wrapper's lifetime, with no default here
-        self.causal = bool(causal)
+        assert mask_mode in (MASK_CAUSAL, MASK_NON_CAUSAL, MASK_KEY_SET), (
+            f"a fixed launch runs the causal, the non-causal and the key_set mode, not {mask_mode!r}"
+        )
+        assert (mask_mode == MASK_KEY_SET) == (key_buffer is not None), (
+            "the key_set mode's launch is built over the caller's mask buffer, the other modes' without one"
+        )
+        assert mask_mode != MASK_KEY_SET or not decode, (
+            "the decode wrapper has no mask argument"
+        )
+        self.mask_mode = mask_mode
         self.heads, self.D, self.page, self.config = (
             (int(Hq), int(Hkv)),
             D,
@@ -464,6 +885,16 @@ class FixedLaunch:
             if swaps and 1 <= self.rows_max <= SWAPS_MAX_ROWS
             else 0
         )
+        # the body of the Swaps path: one for the wrapper's lifetime, like the kernel
+        self.body = "row"
+        if self.n_pad:
+            self.body = (
+                "gather"
+                if gather_body_selected(
+                    D, page, False, self.rows_max, fused_units, sm, config
+                )
+                else "swaps"
+            )
         self.grid = max(1, min(config.grid or sm, self.unit_cap))
         rows_per_block = THREADS // (D // wide_vec(D))
         # a fixup group is one tile split into at least two units, and the tiles a plan holds vary (a decode slot without
@@ -502,6 +933,21 @@ class FixedLaunch:
         self.table = torch.zeros(sum(self._sections), dtype=torch.int32, device=device)
         self.counts, desc, groups, fixup_groups = self._views(self.table)
         self.desc = desc.view(-1, DESC_FIELDS)
+        # the key_set mode: the masks' key bits live in the caller's mask buffer, whose size is the capacity -- a table of
+        # ``key_rows_cap`` rows of 16 int32 that the kernels read in the sink operand's place (``blocks/compile.py``), a
+        # request's block ``F_VIS`` rows from its start, in the eager plan's layout (``KeySets``)
+        self.key_table: Optional[torch.Tensor] = None
+        self.key_words: Optional[torch.Tensor] = None
+        self.key_rows_cap = 0
+        self._key_scratch: Optional[torch.Tensor] = None
+        if key_buffer is not None:
+            skip = -key_buffer.data_ptr() % KEY_ROW_BYTES
+            rows = max(0, key_buffer.numel() - skip) // KEY_ROW_BYTES
+            if rows == 0:
+                raise KeyTableTooSmall(KEY_ROW_BYTES, key_buffer.numel())
+            self.key_words = key_buffer[skip : skip + rows * KEY_ROW_BYTES]
+            self.key_table = self.key_words.view(torch.int32).view(rows, DESC_FIELDS)
+            self.key_rows_cap = rows
         self.groups = groups.view(self.group_cap, GROUP_FIELDS)
         self.fixup_groups = fixup_groups.view(-1, GROUP_FIELDS)
         self.fold_counters = torch.zeros(
@@ -537,6 +983,11 @@ class FixedLaunch:
         self.last_plan: Optional[ArrayPlan] = None
         self._copied: List[Optional[torch.cuda.Event]] = [None, None]
         self._turn = 0
+
+    @property
+    def causal(self) -> bool:
+        """The callers' spelling of the launch's mode: ``False`` exactly for the non-causal class."""
+        return self.mask_mode != MASK_NON_CAUSAL
 
     def _views(self, block: torch.Tensor) -> tuple:
         return torch.split(block, self._sections)
@@ -657,6 +1108,8 @@ class _Planned:
         # the packed rows of the requests without keys of a decode plan (None: no such request)
         self.null_rows: Optional[torch.Tensor] = None
         self.ragged = False  # the packed-token KV layout (set by plan_attention)
+        # the unit body the plan was made for: "gather", "swaps" or "row" (set by plan_attention; a fixed launch's is its own)
+        self.body: str = fixed.body if fixed is not None else "row"
         # what the descriptor table was built for; run_attention refuses anything else (the table holds one unit per KV head
         # and per Q tile, the configuration decides pairing and the unit body)
         self.heads: Optional[tuple] = None  # (Hq, Hkv)
@@ -664,9 +1117,11 @@ class _Planned:
         self.window_left: Optional[int] = None
         self.config: Optional[AttnConfig] = None
         self.page: Optional[int] = None
-        self.causal: bool = True  # the mask mode the table was built for (a class dimension; the kernels are compiled per mode)
         # the plan's kv_indptr (int32 on the device): the page-table offsets the descriptor table holds; the kernels run with it
         self.kv_indptr: Optional[torch.Tensor] = None
+        # what a row sees (spec.MASK_MODES): the mode the table was built for, a class dimension (the kernels are compiled per
+        # mode); under a mode whose keys are data the table continues with the requests' row-visibility blocks
+        self.mask_mode = MASK_CAUSAL
         self.fixup_groups = (
             fixup_groups if fixup_groups is not None else groups
         )  # the groups the fixup kernel folds (the FMHA body folds the others in-kernel)
@@ -679,6 +1134,11 @@ class _Planned:
         )
         # the plan's sinks declaration (set by plan_attention)
         self.has_sinks: Optional[bool] = None
+
+    @property
+    def causal(self) -> bool:
+        """The callers' spelling of the mode: ``False`` exactly for a plan of the non-causal class."""
+        return self.mask_mode != MASK_NON_CAUSAL
 
 
 def plan_attention(
@@ -697,23 +1157,37 @@ def plan_attention(
     ragged: bool = False,
     *,
     causal: bool = True,
+    key_sets: Optional[KeySets] = None,
+    ranges: Optional[torch.Tensor] = None,
     fixed: Optional[FixedLaunch] = None,
     non_blocking: bool = True,
     has_sinks: Optional[bool] = None,
     null_requests: bool = False,
+    key_mask: Optional[torch.Tensor] = None,
 ) -> _Planned:
-    """``sm_count`` (default: the device's) only steers the ``auto`` unit-kind choice (I10: a launch
+    """What a row sees (the plan's ``mask_mode``) follows from the visibility data given: ``ranges`` selects the ``key_ranges``
+    mode (the ranged class), ``key_sets`` the ``key_set`` mode (the explicit-key-set class), neither the causal mode or, with
+    ``causal=False``, the non-causal mode; the plan is
+    built for that data (a snapshot: the kernels read the plan's copy, appended to the descriptor table as the requests'
+    row-visibility blocks) and its batches take the row body.
+    ``ranges``: an integer ``(total_q, 2)`` tensor with one key range ``(a, b)`` per packed query token (the keys ``[a, b)`` of
+    the token's request, ``0 <= a <= b <= kv_len``; ``a == b``: none, the causal row).
+    ``sm_count`` (default: the device's) only steers the ``auto`` unit-kind choice (I10: a launch
     parameter, never a quantity that reaches the bits). ``ragged``: the K / V are packed along the token dimension (``kv_indptr``
-    holds token offsets, ``kv_last_page_len`` is ignored): planned as page size 1, run through the ragged producer. ``causal``: the
-    mask mode, a class dimension (``False``: every token sees its request's whole key range; no window).
+    holds token offsets, ``kv_last_page_len`` is ignored): planned as page size 1, run through the ragged producer.
+    ``causal`` (read without visibility data alone): ``False`` selects the ``non_causal`` mode, a class dimension (every token
+    sees its request's whole key range; no window). A plan with ``ranges`` or ``key_sets`` states its rows' keys itself and does
+    not read it.
+    ``key_sets``: the explicit-key-set class (``pack_key_sets``) -- every row's visible keys as data; a row block walks the
+    tiles between its rows' first and last visible key (``KeySets.tile_first`` / ``tile_last``) and ``window_left`` is not read
+    (``pack_key_sets`` folds the window into the sets).
     ``has_sinks``: declares whether every ``run_attention`` of this plan is given ``sinks`` (``True`` / ``False``: a run that
     departs from it raises); ``None`` leaves the choice to each run. The declaration is the same in both mask modes.
     ``fixed``: the plan is held to that launch's capacities and written into its tables (``FixedLaunch``; a request without keys
-    gets no unit); ``workspace`` and ``sm_count`` are the launch's, and the plan runs with the launch's ``kv_indptr`` buffer."""
-    if not causal and window_left >= 0:
-        raise ValueError(
-            "window_left is not a parameter of the non-causal class (the whole key range is visible)"
-        )
+    gets no unit); ``workspace`` and ``sm_count`` are the launch's, and the plan runs with the launch's ``kv_indptr`` buffer.
+    ``key_mask`` (with a ``fixed`` launch of the ``key_set`` mode): the batch's flat custom mask (``pack_key_sets``' input).
+    Its key bits are packed on its device into the launch's key table (``pack_key_words``) and every row block spans its
+    request's whole key range, so nothing of the mask is read back to the host; ``window_left`` is folded into the bits."""
     if fixed is not None:
         batch = qo_indptr.numel() - 1
         q_lens = np.diff(qo_indptr.cpu().numpy().astype(np.int64, copy=False))
@@ -726,8 +1200,22 @@ def plan_attention(
                 or bool((q_lens == fixed.q_len_per_req).all())
             )
         ), "the fixed launch was built for another query geometry"
-        assert fixed.causal == bool(causal), (
-            "the fixed launch's kernels were chosen for the other mask mode"
+        assert key_sets is None and ranges is None, (
+            "a fixed launch takes the custom mask itself (key_mask), and no key ranges"
+        )
+        mask_mode = (
+            MASK_KEY_SET if key_mask is not None else mask_mode_of_causal(bool(causal))
+        )
+        if mask_mode == MASK_NON_CAUSAL and window_left >= 0:
+            raise ValueError(
+                "window_left is not a parameter of the non-causal class (the whole key range is visible)"
+            )
+        if has_sinks and mask_mode == MASK_KEY_SET:
+            raise ValueError(
+                "has_sinks with the key_set mode: the classes whose keys are data have no sink member"
+            )
+        assert fixed.mask_mode == mask_mode, (
+            "the fixed launch's kernels were chosen for another mask mode"
         )
         from dataclasses import replace
 
@@ -744,10 +1232,26 @@ def plan_attention(
         kv_host = kv_indptr.cpu().numpy().astype(np.int64, copy=False)
         spans = np.diff(kv_host)
         last = kv_last_page_len.cpu().numpy().astype(np.int64, copy=False)
+        # a request without pages has no keys, whatever its last-page entry
+        kv_lens = np.where(spans > 0, (spans - 1) * page + last, 0)
+        vis_rows = None
+        if key_mask is not None:
+            # the words' layout and the capacity are functions of the lengths: checked before anything is written
+            assert fixed.key_table is not None and fixed.key_words is not None
+            want = int((q_lens * kv_lens).sum())
+            if key_mask.numel() != want:
+                raise ValueError(
+                    f"custom_mask: {key_mask.numel()} elements; the batch's masks have sum(q_len * kv_len) = {want}"
+                )
+            _, _, row_start, need_rows = key_set_layout(q_lens, kv_lens)
+            if need_rows > fixed.key_rows_cap:
+                raise KeyTableTooSmall(
+                    KEY_ROW_BYTES * need_rows, KEY_ROW_BYTES * fixed.key_rows_cap
+                )
+            vis_rows = row_start
         fixed_plan = build_array_plan(
             q_lens,
-            # a request without pages has no keys, whatever its last-page entry
-            np.where(spans > 0, (spans - 1) * page + last, 0),
+            kv_lens,
             Hq,
             Hkv,
             D,
@@ -764,10 +1268,27 @@ def plan_attention(
             null_requests=fixed.null_requests,
             previous=fixed.last_plan,
             kv_indptr=kv_host,
-            causal=causal,
+            mask_mode=mask_mode,
+            vis_rows=vis_rows,
         )
-        fixed.last_plan = fixed_plan
+        # a replan is one transaction on what the captured launch reads: everything that can fail is done first, off to the
+        # side -- the plan on the host, the key bits in a scratch --, and only then are the unit tables and the key bits
+        # written, by plain copies; a plan that fails before that leaves the last plan's replay as it was
+        packed = None
+        if key_mask is not None:
+            fixed._key_scratch, packed = prepare_key_words(
+                key_mask,
+                q_lens.tolist(),
+                kv_lens.tolist(),
+                fixed.table.device,
+                window_left,
+                fixed._key_scratch,
+                non_blocking,
+            )
         fixed.fill(fixed_plan, non_blocking)
+        if packed is not None:
+            fixed.key_words[: packed.numel()].copy_(packed)
+        fixed.last_plan = fixed_plan
         if fixed.owns_kv_indptr:
             fixed.kv_indptr.copy_(kv_indptr.to(torch.int32), non_blocking=non_blocking)
         planned = _Planned(
@@ -787,10 +1308,14 @@ def plan_attention(
         planned.config = config
         planned.page = int(page)
         planned.has_sinks = None if has_sinks is None else bool(has_sinks)
-        planned.causal = bool(causal)
+        planned.mask_mode = mask_mode
         planned.kv_indptr = fixed.kv_indptr
         planned.workspace = workspace
         return planned
+    if key_mask is not None:
+        raise ValueError(
+            "key_mask is the custom mask of a fixed launch; a plan without one takes key_sets=pack_key_sets(...)"
+        )
     if ragged:
         page = 1
         kv_last_page_len = torch.ones(max(0, kv_indptr.numel() - 1), dtype=torch.int32)
@@ -803,10 +1328,64 @@ def plan_attention(
         if sm_count is not None
         else (device_sm_count(device) if device.type == "cuda" else 204)
     )
+    if key_sets is not None and ranges is not None:
+        raise ValueError(
+            "a plan takes key sets or key ranges, not both (one mask mode per plan)"
+        )
+    qo_host = qo_indptr.cpu().tolist()
+    kv_host = kv_indptr.cpu().tolist()
+    kv_last_host = kv_last_page_len.cpu().tolist()
+    kv_lens = kv_lengths(kv_host, kv_last_host, page)
+    host_ranges = _host_ranges(ranges, qo_host[-1] if qo_host else 0)
+    mask_mode = mask_mode_of_causal(bool(causal))
+    vis: Optional[RowVisibility] = None
+    if host_ranges is not None:
+        mask_mode = MASK_KEY_RANGES
+        vis = pack_key_ranges(host_ranges, qo_host)
+    elif key_sets is not None:
+        mask_mode = MASK_KEY_SET
+        vis = key_sets
+        key_sets.check(qo_host, kv_lens)
+    if mask_mode == MASK_NON_CAUSAL and window_left >= 0:
+        raise ValueError(
+            "window_left is not a parameter of the non-causal class (the whole key range is visible)"
+        )
+    if has_sinks and keys_are_data(mask_mode):
+        raise ValueError(
+            f"has_sinks with the {mask_mode} mode: the classes whose keys are data have no sink member"
+        )
+    # a batch whose keys are data takes the row body (the Swaps-AB kernel implements the causal and the non-causal mode alone)
+    small_swap = (
+        config.small == "swap" and D in SWAPS_DIMS and not keys_are_data(mask_mode)
+    )
+    # the Swaps path's body, from the batch's geometry: its widest unit and its unit count with every unit fused (the
+    # planner's units: a request whose pages hold no key has none). A batch whose keys are data never takes the Swaps path,
+    # so neither of its bodies
+    g = Hq // Hkv
+    tpt = 128 // g
+    q_lens = [
+        qo_host[b + 1] - qo_host[b]
+        for b in range(len(qo_host) - 1)
+        if kv_host[b + 1] > kv_host[b] or not null_requests
+    ]
+    gather = small_swap and gather_body_selected(
+        D,
+        page,
+        ragged,
+        g * min(tpt, max(q_lens, default=0)),
+        Hkv
+        * sum(
+            -(-(qo_host[b + 1] - qo_host[b]) // tpt)
+            for b in range(len(qo_host) - 1)
+            if kv_lens[b] > 0 or not null_requests
+        ),
+        sm,
+        config,
+    )
     plan = build_plan(
-        qo_indptr.cpu().tolist(),
-        kv_indptr.cpu().tolist(),
-        kv_last_page_len.cpu().tolist(),
+        qo_host,
+        kv_host,
+        kv_last_host,
         Hq,
         Hkv,
         D,
@@ -815,12 +1394,16 @@ def plan_attention(
         config.split_policy,
         sm,
         merge=config.merge,
-        small_swap=config.small == "swap" and D in SWAPS_DIMS,
+        small_swap=small_swap,
         swap_max_rows=SWAPS_MAX_ROWS,
         grid=config.grid,
         grid_search=planner_grid_search(device),
+        mask_mode=mask_mode,
+        key_tiles=(key_sets.tile_first, key_sets.tile_last)
+        if key_sets is not None and key_sets.tile_first is not None
+        else None,
+        ranges=host_ranges,
         null_requests=null_requests,
-        causal=causal,
     )  # Swaps batches at D = 256 take the
     # D = 128 rules (TMEM merges)
     desc = torch.tensor(
@@ -831,11 +1414,13 @@ def plan_attention(
     if (
         config.q2
         and len(plan.desc) >= Q2_MIN_UNITS_PER_SM[D] * sm
-        and not (config.small == "swap" and D in SWAPS_DIMS and swaps_n_pad(plan))
+        and not (small_swap and swaps_n_pad(plan))
     ):
         paired = pair_units(plan.desc, sm)
         plan.num_launch = len(paired) // 2
         desc = torch.tensor(paired, dtype=torch.int32, device=device)
+    if vis is not None:
+        desc = append_row_visibility(desc, vis, bool(plan.desc))
     groups = torch.tensor(
         plan.groups if plan.groups else [[0] * GROUP_FIELDS],
         dtype=torch.int32,
@@ -876,17 +1461,19 @@ def plan_attention(
         torch.zeros(max(1, len(plan.groups)), dtype=torch.int32, device=device),
     )
     planned.ragged = ragged
+    if small_swap and swaps_n_pad(plan):
+        planned.body = "gather" if gather else "swaps"
     planned.workspace = workspace
     planned.heads = (int(Hq), int(Hkv))
     planned.total_q = int(qo_indptr[-1]) if qo_indptr.numel() else 0
     planned.window_left = int(window_left)
     planned.config = config
     planned.page = int(page)
-    planned.causal = bool(causal)
     planned.has_sinks = None if has_sinks is None else bool(has_sinks)
     planned.kv_indptr = kv_indptr.to(
         device=device, dtype=torch.int32, copy=True
     ).contiguous()
+    planned.mask_mode = mask_mode
     if null_requests:
         # the packed rows of the requests without keys: they have no unit, and run_attention fills them (null_row_values)
         # by the planner's own key counts: a request whose pages hold no key (a last-page length of zero) is one too
@@ -942,11 +1529,14 @@ def workspace_bytes(
     device=None,
     ragged: bool = False,
     *,
-    causal: bool = True,
+    mask_mode: str = MASK_CAUSAL,
+    ranges: Optional[torch.Tensor] = None,
     null_requests: bool = False,
 ) -> int:
     """The float workspace bytes ``plan_attention`` needs for this batch's split-KV partials (0 when the plan has no split
-    group); the planner runs on the host, nothing is allocated."""
+    group); the planner runs on the host, nothing is allocated. ``mask_mode`` (keyword-only): what a row sees -- ``"key_set"``
+    plans the explicit-key-set class's geometry (every request's whole key range), ``"key_ranges"`` the ranged class's for the
+    per-token ``ranges``, as ``plan_attention`` takes them."""
     if ragged:
         page = 1
         kv_last_page_len = torch.ones(max(0, kv_indptr.numel() - 1), dtype=torch.int32)
@@ -955,8 +1545,14 @@ def workspace_bytes(
     config = config or default_config(D=D)
     device = torch.device(device or qo_indptr.device)
     sm = device_sm_count(device) if device.type == "cuda" else 204
+    qo_list = qo_indptr.cpu().tolist()
+    host_ranges = _host_ranges(ranges, qo_list[-1] if qo_list else 0)
+    if (host_ranges is not None) != (mask_mode == MASK_KEY_RANGES):
+        raise ValueError(
+            "the key_ranges mode is sized with the tokens' ranges, the other modes without"
+        )
     plan = build_plan(
-        qo_indptr.cpu().tolist(),
+        qo_list,
         kv_indptr.cpu().tolist(),
         kv_last_page_len.cpu().tolist(),
         Hq,
@@ -967,10 +1563,13 @@ def workspace_bytes(
         config.split_policy,
         sm,
         merge=config.merge,
-        small_swap=config.small == "swap" and D in SWAPS_DIMS,
+        small_swap=config.small == "swap"
+        and D in SWAPS_DIMS
+        and not keys_are_data(mask_mode),
         swap_max_rows=SWAPS_MAX_ROWS,
         grid_search=planner_grid_search(device),
-        causal=causal,
+        mask_mode=mask_mode,
+        ranges=host_ranges,
         null_requests=null_requests,
     )
     return plan.ws_rows * ws_row(D) * 4
@@ -997,6 +1596,8 @@ def plan_tables(planned: _Planned) -> tuple:
             planned.fold_counters,
             planned.kv_indptr,
             planned.counts,
+            # the key_set mode under a fixed launch: the key bits in the caller's mask buffer
+            getattr(getattr(planned, "fixed", None), "key_table", None),
         )
         if t is not None
     )
@@ -1181,6 +1782,10 @@ def run_attention(
         raise ValueError(
             "window_left is not a parameter of the non-causal class (the whole key range is visible)"
         )
+    if sinks is not None and keys_are_data(planned.mask_mode):
+        raise ValueError(
+            f"sinks over a plan of the {planned.mask_mode} mode: the classes whose keys are data have no sink member"
+        )
     mismatch = sinks_declaration_mismatch(planned.has_sinks, sinks)
     if mismatch is not None:
         raise ValueError(
@@ -1255,6 +1860,11 @@ def run_attention(
     if supplied_out and _overlaps_any(out, storage):
         raise ValueError(
             "out must not alias the plan's workspace: output rows and split-KV partials are stored by the same launch"
+        )
+    if supplied_out and _overlaps_any(out, (kv_indices, *plan_tables(planned))):
+        raise ValueError(
+            "out must not alias the plan's tables, the page indices or a fixed launch's key table: CTAs store output rows "
+            "while others still read them"
         )
     c = check_sm_scale(sm_scale)
     lse_mode = 0
@@ -1386,6 +1996,13 @@ def _run_attention_validated(
     lse_view = lse.view(-1) if lse_mode else planned.lse_unused
     with_sinks = sinks is not None
     sink_view = sinks if with_sinks else planned.lse_unused
+    if keys_are_data(planned.mask_mode):
+        # these classes have no sink member: their kernels take the row-visibility table in the sinks' place -- the
+        # descriptor table of an eager plan (the blocks follow the unit rows), a fixed launch's key table
+        assert not with_sinks
+        row_body_sink = fixed.key_table if fixed is not None else planned.desc
+    else:
+        row_body_sink = sink_view
     # the TVM-FFI object takes torch tensors (views with their strides) and Python scalars
     sm = device_sm_count(q.device)
     grid = (
@@ -1397,9 +2014,9 @@ def _run_attention_validated(
     assert planned.fold_counters is not None and planned.scratch is not None, (
         "plan_attention must be called with the same (FMHA) config"
     )
-    causal = bool(
-        planned.causal
-    )  # the mask mode: a compile-time constant of every kernel (the causal bodies are untouched)
+    mask_mode = (
+        planned.mask_mode
+    )  # a compile-time constant of every kernel (the causal bodies are untouched)
     # a fixed launch's kernels read their counts from the plan's table; the others take them as arguments and are handed
     # an int32 tensor they never read
     counts = planned.counts if fixed is not None else planned.fold_counters
@@ -1409,7 +2026,16 @@ def _run_attention_validated(
     ):  # the kernel and the grid of the fixed launch, whatever the plan
         grid, n_pad = fixed.grid, fixed.n_pad
     else:
-        n_pad = swaps_n_pad(plan) if (config.small == "swap" and D in SWAPS_DIMS) else 0
+        # a mode whose keys are data: the row body alone implements it (small units take its replicated rows)
+        n_pad = (
+            swaps_n_pad(plan)
+            if (
+                config.small == "swap"
+                and D in SWAPS_DIMS
+                and not keys_are_data(mask_mode)
+            )
+            else 0
+        )
     if n_pad:  # every unit has <= 32 live rows: the Swaps-AB kernel (same descriptors, same bits)
         from .swaps.compile import get_compiled_swaps
 
@@ -1427,9 +2053,10 @@ def _run_attention_validated(
             ragged,
             arch_smem_cap(q.device),
             pdl,
-            causal=causal,
+            mask_mode=mask_mode,
             sinks=with_sinks,
             fixed=is_fixed,
+            gather=planned.body == "gather",
         )
         kernel(
             q_view,
@@ -1473,7 +2100,7 @@ def _run_attention_validated(
                 ragged,
                 hwm,
                 cap,
-                causal=causal,
+                mask_mode=mask_mode,
                 sinks=with_sinks,
                 fixed=is_fixed,
             )
@@ -1488,7 +2115,7 @@ def _run_attention_validated(
                 ragged,
                 hwm,
                 cap,
-                causal=causal,
+                mask_mode=mask_mode,
                 sinks=with_sinks,
                 fixed=is_fixed,
             )
@@ -1513,7 +2140,7 @@ def _run_attention_validated(
             kv_v,
             o_view,
             lse_view,
-            sink_view,
+            row_body_sink,
             planned.ws,
             planned.scratch,
             planned.groups,
@@ -1534,7 +2161,7 @@ def _run_attention_validated(
         # always launched when a plan of this geometry can hold a fixup group, over the capacity's grid: the blocks beyond
         # the plan's groups fold nothing
         if fixed.fixup_cap:
-            get_fixup(D, g, causal=causal, sinks=with_sinks, fixed=True)(
+            get_fixup(D, g, mask_mode=mask_mode, sinks=with_sinks, fixed=True)(
                 planned.ws,
                 o_view,
                 lse_view,
@@ -1552,7 +2179,7 @@ def _run_attention_validated(
             )
     elif fx:
         max_rows = max(gr[1] for gr in fx)
-        get_fixup(D, g, causal=causal, sinks=with_sinks)(
+        get_fixup(D, g, mask_mode=mask_mode, sinks=with_sinks)(
             planned.ws,
             o_view,
             lse_view,
