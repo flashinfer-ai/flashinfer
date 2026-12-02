@@ -207,9 +207,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     cuda_major = expected_cuda.split(".")[0]
     cudnn_package = f"nvidia-cudnn-cu{cuda_major}"
 
+    # Load PyTorch's libgomp before other libraries consume static TLS on ARM64.
+    torch = importlib.import_module("torch")
     cudnn = importlib.import_module("cudnn")
     importlib.import_module("cutlass")
-    torch = importlib.import_module("torch")
     importlib.import_module("tvm_ffi")
     importlib.import_module("cuda.bindings.runtime")
 
