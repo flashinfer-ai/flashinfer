@@ -2458,12 +2458,16 @@ def _item_table(
     when the caller has them already; ``words`` None reads the words from ``key`` (the item words of
     ``prefill_v6_launch`` on SM100 / SM103).  ``stream`` / ``capturing``: the current stream of ``device`` and
     whether it captures, when the caller has looked already.  ``ident``: the cache identity of ``key`` when the
-    caller has a smaller one (a routed call's table: the call's offsets and plan arguments), else ``key``."""
+    caller has a smaller one (a routed call's table: the call's offsets and plan arguments), else ``key``; ``key``
+    may be a view of the bytes (a routed launch's table)."""
 
     host = None
     if key is None:
         host = torch.tensor(words, dtype=torch.int32)
         key = host.numpy().tobytes()
+    elif ident is None and isinstance(key, memoryview):
+        # a view keys no cache (a routed launch's words outside its route)
+        key = key.tobytes()
 
     def pinned_words() -> torch.Tensor:
         if host is not None:
@@ -2471,7 +2475,11 @@ def _item_table(
         if words is None:
             # the bytes straight into pinned memory
             pinned = torch.empty((len(key) // 4,), dtype=torch.int32, pin_memory=True)
-            ctypes.memmove(pinned.data_ptr(), key, len(key))
+            ctypes.memmove(
+                pinned.data_ptr(),
+                key if isinstance(key, bytes) else key.tobytes(),
+                len(key),
+            )
             return pinned
         return torch.tensor(words, dtype=torch.int32).pin_memory()
 
