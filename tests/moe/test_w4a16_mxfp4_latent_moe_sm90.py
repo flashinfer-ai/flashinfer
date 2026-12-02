@@ -654,8 +654,8 @@ def test_green_stream_decode_capacity_and_replay():
     ctx = green_contexts.GreenContext.create(num_sms=8)
     reduced = ctx.Stream()
     full = torch.cuda.default_stream()
-    # One weight pack, one reduced workspace. Warm to the maximum before
-    # pinning that workspace in the decode graph.
+    # One weight pack on both streams; the decode graph below is captured on
+    # the reduced stream and owns its scratch.
     args, expected = _combine_case(65)
     args[-2][:, 3:] += EL
     out = torch.empty_like(expected)
@@ -688,70 +688,261 @@ def test_green_stream_decode_capacity_and_replay():
     reduced.synchronize()
 
 
-def _workspace_limits_in_fresh_process():
-    # The slot registry is process-lifetime; neither inherit nor exhaust the
-    # test worker's cache. Hopper has 32 pooled streams per priority.
+def _fresh_stream():
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    return s
+
+
+def _build_module_eagerly():
+    # The JIT module is never built under capture. One eager call on the
+    # default stream builds it; it leaves nothing behind for other streams.
+    args, expected = _combine_case(3)
+    y = w4a16_mxfp4_latent_routed_moe(*args, backend="specialized")
+    torch.testing.assert_close(y, expected, rtol=0, atol=0)
+
+
+def _record_workspaces(monkeypatch):
+    from flashinfer.fused_moe import w4a16_mxfp4_moe as flat
+
+    seen = []
+    alloc = flat._alloc_workspace
+
+    def spy(tokens, device):
+        ws = alloc(tokens, device)
+        seen.append((ws.data_ptr(), ws.numel()))
+        return ws
+
+    monkeypatch.setattr(flat, "_alloc_workspace", spy)
+    return seen
+
+
+def test_workspace_size_matches_native_layout():
+    _sm90_or_skip()
+    from flashinfer.fused_moe import w4a16_mxfp4_moe as flat
+
+    _build_module_eagerly()
+    module = flat._get_module()
+    for tokens in (1, 8, 64, 65, 512, 8192):
+        assert module.w4a16_mxfp4_latent_routed_moe_workspace_size(
+            tokens
+        ) == flat._workspace_bytes(tokens)
     args, expected = _combine_case(4)
-    small = (args[0][:3], *args[1:5], args[5][:3], args[6][:3])
-    cases = [small, (*small[:-1], -small[-1])]
-    outputs = [torch.empty_like(expected[:3]) for _ in cases]
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    graphs = [torch.cuda.CUDAGraph() for _ in cases]
-    with torch.cuda.stream(stream):
-        w4a16_mxfp4_latent_routed_moe(*small, out=outputs[0], backend="specialized")
-        for graph, inputs, out in zip(graphs, cases, outputs, strict=True):
-            with torch.cuda.graph(graph, stream=stream):
-                w4a16_mxfp4_latent_routed_moe(*inputs, out=out, backend="specialized")
-        with pytest.raises(RuntimeError, match="cannot grow a graph-pinned workspace"):
-            w4a16_mxfp4_latent_routed_moe(*args, backend="specialized")
-        for index in (0, 1, 0):
-            outputs[index].fill_(float("nan"))
-            graphs[index].replay()
-            oracle = expected[:3] if index == 0 else -expected[:3]
-            torch.testing.assert_close(outputs[index], oracle, atol=0, rtol=0)
+    small = torch.empty(flat._workspace_bytes(4) - 1, dtype=torch.uint8, device="cuda")
+    out = torch.empty_like(expected)
+    with pytest.raises(RuntimeError, match="workspace holds"):
+        module.w4a16_mxfp4_latent_routed_moe(*args, small, out)
 
-    # Fill the other 63 entries, reserving a non-default stream for overflow.
-    lanes = {stream.cuda_stream: stream}
-    for priority in (0, -1):
-        for _ in range(32):
-            s = torch.cuda.Stream(priority=priority)
-            lanes[s.cuda_stream] = s
-    assert len(lanes) == 64
-    lanes.pop(stream.cuda_stream)
-    overflow = lanes.popitem()[1]
-    out = torch.empty_like(expected[:3])
-    for s in [torch.cuda.default_stream(), *lanes.values(), overflow]:
-        s.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(s):
-            w4a16_mxfp4_latent_routed_moe(*small, out=out, backend="specialized")
-        s.synchronize()  # one destination, no overlapping writers
-    torch.testing.assert_close(out, expected[:3], atol=0, rtol=0)
+
+@pytest.mark.parametrize("T", [64, 65])
+def test_capture_on_fresh_stream_without_eager_warmup(T, monkeypatch):
+    """Capture needs no eager call on the capture stream, and capturing does
+    not pin a capacity: a larger eager call on that stream still runs and
+    the graph still replays."""
+    _sm90_or_skip()
+    _build_module_eagerly()
+    seen = _record_workspaces(monkeypatch)
+    args, expected = _combine_case(T)
+    out = torch.full_like(expected, float("nan"))
+    stream = _fresh_stream()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=overflow):
-        out.zero_()
-        with pytest.raises(
-            RuntimeError, match="capture requires a cached workspace slot"
-        ):
-            w4a16_mxfp4_latent_routed_moe(*small, out=out, backend="specialized")
+    with torch.cuda.graph(graph, stream=stream):
+        w4a16_mxfp4_latent_routed_moe(*args, out=out, backend="specialized")
+    assert len(seen) == 1
+    with torch.cuda.stream(stream):
+        graph.replay()
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        big, big_expected = _combine_case(2 * T)
+        y = w4a16_mxfp4_latent_routed_moe(*big, backend="specialized")
+        torch.testing.assert_close(y, big_expected, rtol=0, atol=0)
+        args[-1].neg_()
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.testing.assert_close(out, -expected, rtol=0, atol=0)
+    stream.synchronize()
 
 
-def test_graph_workspace_growth_and_slot_limit():
-    import multiprocessing
+@pytest.mark.parametrize("T", [64, 65])
+def test_concurrent_graph_replay_uses_distinct_workspaces(T, monkeypatch):
+    """Two graphs never share scratch, including when their capture streams
+    are distinct ``torch.cuda.Stream`` objects backed by one pooled handle,
+    so they can replay concurrently."""
+    _sm90_or_skip()
+    _build_module_eagerly()
+    seen = _record_workspaces(monkeypatch)
+    args, expected = _combine_case(T)
+    cases = [args, (*args[:-1], -args[-1])]
+    oracles = [expected, -expected]
+    outputs = [torch.full_like(expected, float("nan")) for _ in cases]
+
+    first = torch.cuda.Stream()
+    # PyTorch hands out pooled stream handles round-robin, so a later Stream
+    # object can wrap the handle of an earlier one.
+    second = next(
+        (
+            s
+            for s in (torch.cuda.Stream() for _ in range(256))
+            if s.cuda_stream == first.cuda_stream
+        ),
+        None,
+    )
+    assert second is not None and second is not first
+    graphs = [torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()]
+    for s, graph, inputs, out in zip(
+        (first, second), graphs, cases, outputs, strict=True
+    ):
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.graph(graph, stream=s):
+            w4a16_mxfp4_latent_routed_moe(*inputs, out=out, backend="specialized")
+    assert len(seen) == 2
+    (lo_a, n_a), (lo_b, n_b) = seen
+    assert max(lo_a, lo_b) >= min(lo_a + n_a, lo_b + n_b), "graphs share scratch"
+
+    # Replay on two different streams with no ordering between them.
+    lanes = [s for s in (torch.cuda.Stream(), torch.cuda.Stream())]
+    assert lanes[0].cuda_stream != lanes[1].cuda_stream
+    for lane in lanes:
+        lane.wait_stream(torch.cuda.current_stream())
+    for _ in range(20):
+        for lane, graph in zip(lanes, graphs, strict=True):
+            with torch.cuda.stream(lane):
+                graph.replay()
+    for lane in lanes:
+        lane.synchronize()
+    for y, oracle in zip(outputs, oracles, strict=True):
+        torch.testing.assert_close(y, oracle, rtol=0, atol=0)
+
+
+def test_workspace_is_accounted_by_torch_allocator():
+    """Scratch comes from PyTorch's CUDA allocator: an eager call shows it in
+    the peak statistics and returns it, and a captured graph holds it in
+    its pool until the graph is released."""
+    import gc
 
     _sm90_or_skip()
-    child = multiprocessing.get_context("spawn").Process(
-        target=_workspace_limits_in_fresh_process
+    from flashinfer.fused_moe import w4a16_mxfp4_moe as flat
+
+    _build_module_eagerly()
+    T = 65
+    need = flat._workspace_bytes(T)
+    args, expected = _combine_case(T)
+    out = torch.empty_like(expected)
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    allocated = torch.cuda.memory_allocated()
+    w4a16_mxfp4_latent_routed_moe(*args, out=out, backend="specialized")
+    torch.cuda.synchronize()
+    assert torch.cuda.max_memory_allocated() - allocated >= need
+    assert torch.cuda.memory_allocated() == allocated
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+    gc.collect()
+    torch.cuda.empty_cache()
+    reserved = torch.cuda.memory_reserved()
+    stream = _fresh_stream()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        w4a16_mxfp4_latent_routed_moe(*args, out=out, backend="specialized")
+    torch.cuda.synchronize()
+    assert torch.cuda.memory_reserved() - reserved >= need
+    del graph
+    gc.collect()
+    torch.cuda.empty_cache()
+    assert torch.cuda.memory_reserved() <= reserved
+
+
+def test_default_candidates_shootout_under_cuda_graph_timing(monkeypatch):
+    """Default ``BackendOptions`` on SM90 with both MXFP4 x BF16 weight views
+    prepared: ``CutlassW4A16Runner`` and this runner are both eligible, so
+    the first forward runs the cross-backend shootout, which times every
+    candidate under CUDA-graph capture on a stream that candidate has never
+    run on. The shootout must complete and the winner must serve."""
+    _sm90_or_skip()
+    from flashinfer.fused_moe import CutlassW4A16Config
+    from flashinfer.fused_moe.w4a16_mxfp4_moe import _dequant_mxfp4
+    from flashinfer.testing import utils as testing_utils
+
+    T = 8
+    args, expected = _combine_case(T)
+    x, w13p, w13s, w2p, w2s, ids, w = args
+    # The same weights for both backends: the analytic codes are exact in
+    # BF16, and CUTLASS re-quantizes them to MXFP4 without loss.
+    w1 = torch.stack(
+        [_dequant_mxfp4(w13p[e], w13s[e]).to(torch.bfloat16) for e in range(EL)]
     )
-    child.start()
-    try:
-        child.join(timeout=600)
-        assert not child.is_alive(), "workspace regression child timed out"
-        assert child.exitcode == 0
-    finally:
-        if child.is_alive():
-            child.terminate()
-        child.join(timeout=10)
+    w2 = torch.stack(
+        [_dequant_mxfp4(w2p[e], w2s[e]).to(torch.bfloat16) for e in range(EL)]
+    )
+    weights = _weight_pack(w13p, w13s, w2p, w2s)
+    weights.prepare_for(
+        "cutlass_w4a16",
+        CutlassW4A16Config.prepare_weights(
+            w1,
+            w2,
+            num_local_experts=EL,
+            hidden_size=L,
+            intermediate_size=I,
+            activation=SiTU(),
+        ),
+    )
+    del w1, w2
+    # Default routing mode (PackedPrecomputed) and default candidate list.
+    act = MoEActivationPack(x, None, ids, w)
+    config = MoEConfig(
+        routing=RoutingConfig(num_experts=EL, top_k=K),
+        quant=QuantConfig(weight=QuantFormat.MXFP4),
+        experts=ExpertConfig(intermediate_size=I),
+        activation=SiTU(),
+    )
+    assert config.backend is moe_api._DEFAULT_BACKEND
+    layer = MoELayer(config)
+    eligible = [
+        layer.runners[index].backend_key
+        for index in layer._eligible_runners(act, weights)
+    ]
+    assert {"cutlass_w4a16", "w4a16_mxfp4_latent"} <= set(eligible), eligible
+
+    timed = []
+    bench = testing_utils.bench_gpu_time
+
+    def recording_bench(fn, *a, **kw):
+        timed.append(kw.get("use_cuda_graph", False))
+        return bench(fn, *a, **kw)
+
+    monkeypatch.setattr(testing_utils, "bench_gpu_time", recording_bench)
+    _reset_w4a16_mxfp4_latent_moe_stats()
+    y = layer(act, weights)
+    assert timed == [True] * len(eligible), timed
+    stats = _w4a16_mxfp4_latent_moe_stats()
+    # Timed as a real candidate: warm-up, capture and the serving call.
+    assert stats["backend_dispatches"]["specialized"] >= 1, stats
+    assert stats["backend_dispatches"]["reference"] == 0, stats
+    assert layer.winner_backend in eligible
+
+    def check(out):
+        if layer.winner_backend == "w4a16_mxfp4_latent":
+            torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        else:
+            torch.testing.assert_close(out, expected, rtol=2e-2, atol=0)
+
+    check(y)
+    winner = layer.winner_backend
+    check(layer(act, weights))  # cached winner, no reselection
+    assert layer.winner_backend == winner
+    assert len(timed) == len(eligible)
+
+    # Whatever the timing picked, this runner must serve the same layer.
+    monkeypatch.setattr(
+        layer,
+        "_select_winner",
+        lambda a, w_, runners: (
+            next(r for r in runners if r.backend_key == "w4a16_mxfp4_latent"),
+            -1,
+        ),
+    )
+    layer._winners.clear()
+    torch.testing.assert_close(layer(act, weights), expected, rtol=0, atol=0)
+    assert layer.winner_backend == "w4a16_mxfp4_latent"
 
 
 def test_unified_layer_ep_rejected_sm90():
