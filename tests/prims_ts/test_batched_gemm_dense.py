@@ -164,6 +164,48 @@ def test_dense_pair_schedule_printer_preserves_member_commits(tile_m, monkeypatc
     assert manager.tasks is tasks
 
 
+def test_display_expand_task_normalizes_only_owner_thread():
+    import threading
+
+    from cutlass.experimental.task_scheduling import exhaustive_checker
+    from cutlass.experimental.task_scheduling.enums import ScheduleStage
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_config import make_config
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_kernel import (
+        _HAS_SCHEDULE_TREE,
+        _build_schedule_validate,
+        _display_expand_task,
+    )
+    from tests.prims_ts.routing_matrix_utils import matrix_options
+
+    if not _HAS_SCHEDULE_TREE:
+        pytest.skip("CUTLASS DSL 4.7/4.8 uses flat schedule lists")
+
+    cfg = make_config(**matrix_options(256, (4, 4), routed=False))
+    tasks, _, _, _ = _build_schedule_validate(cfg, num_k_tiles=9)
+    producer = next(task for task in tasks if task.name == "DenseActivationLoad")
+    raw_ops = list(exhaustive_checker.expand_task(producer))
+
+    def fake_expand(task, **kwargs):
+        assert task is producer
+        return list(raw_ops)
+
+    wrapped = _display_expand_task(fake_expand, threading.get_ident())
+    owner_ops = wrapped(producer)
+    other_thread_ops = []
+    thread = threading.Thread(target=lambda: other_thread_ops.extend(wrapped(producer)))
+    thread.start()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+
+    raw_stages = [op.schedule_stage for op in raw_ops]
+    owner_stages = [op.schedule_stage for op in owner_ops]
+    assert owner_stages != raw_stages
+    assert owner_stages.count(ScheduleStage.ProducerAuxWork) > raw_stages.count(
+        ScheduleStage.ProducerAuxWork
+    )
+    assert [op.schedule_stage for op in other_thread_ops] == raw_stages
+
+
 @pytest.mark.parametrize("cluster_y", [1, 4])
 def test_dense_shared_pipeline_schedule_and_storage(cluster_y, monkeypatch):
     from cutlass.experimental.task_scheduling.pipeline_group import PipelineGroup

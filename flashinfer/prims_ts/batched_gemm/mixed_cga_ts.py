@@ -367,6 +367,9 @@ class DenseTmaLoadTask(InputTmaTask):
                 # shared stage only while neither splits acquire from commit.
                 assert not resource.pipeline_config.advance_on_acquire
                 assert not owner.pipeline_config.advance_on_acquire
+                # The replacement has a new identity; the base lookup keyed by
+                # id(step) would silently miss a routed stage selector.
+                assert id(step) not in getattr(self, "_step_state_indices", {})
                 binding = step.state_binding
                 step = replace(
                     step,

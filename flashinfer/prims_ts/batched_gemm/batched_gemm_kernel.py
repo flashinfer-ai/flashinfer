@@ -21,6 +21,7 @@ Entry points:
 """
 
 import os
+import threading
 from copy import copy
 from dataclasses import replace
 from typing import Any
@@ -72,6 +73,7 @@ from .batched_gemm_config import (
     RouteImpl,
     SfLayout,
     SfSmemToTmemCopy,
+    TileScheduler,
     _ldgsts_sfb_producer_commit_prefetch_depth,
     compute_num_k_tiles,
     compute_warp_layout,
@@ -216,7 +218,7 @@ def _group_dense_tma(cfg, *members):
 def _uses_clc_exit_cluster_barrier(cfg: BatchedGemmConfig) -> bool:
     cluster_x, cluster_y, cluster_z = cfg.preferred_cluster_shape
     return bool(
-        cfg.is_persistent
+        cfg.tile_scheduler == int(TileScheduler.PERSISTENT)
         and cluster_x * cluster_y * cluster_z > 1
         and clc_exit_cluster_barrier_required()
     )
@@ -361,6 +363,7 @@ def _verify_rank_gated_register_donation(tasks) -> None:
 # CUTLASS DSL 4.7/4.8 Tasks lower their schedule tree to flat head/loop/tail
 # lists and drop it; 4.9+ Tasks keep only the tree.
 _HAS_SCHEDULE_TREE = hasattr(Task, "_all_steps")
+_EXPAND_TASK_SWAP_LOCK = threading.RLock()
 
 
 def _schedule_sections(task):
@@ -441,6 +444,28 @@ def _fused_member_commit_demotions(task, events) -> list[int]:
     return demotions
 
 
+def _display_expand_task(expand_task, owner_thread):
+    """Wrap ``expand_task`` with printer-only fused-commit normalization."""
+
+    def expand_for_display(task, **kwargs):
+        if threading.get_ident() != owner_thread:
+            return expand_task(task, **kwargs)
+        ops = list(expand_task(task, **kwargs))
+        events = [
+            (
+                op.resource,
+                op.schedule_stage,
+                (op.phase, op.domain_entry, op.domain_iteration),
+            )
+            for op in ops
+        ]
+        for i in _fused_member_commit_demotions(task, events):
+            ops[i] = replace(ops[i], schedule_stage=ScheduleStage.ProducerAuxWork)
+        return ops
+
+    return expand_for_display
+
+
 class _BatchedGemmTaskManager(TaskManager):
     def _print_task_schedules(self) -> None:
         # The wheel's linear printer counts committing tasks, whereas its
@@ -451,31 +476,20 @@ class _BatchedGemmTaskManager(TaskManager):
         if not _HAS_SCHEDULE_TREE:
             self._print_flat_task_schedules()
             return
-        # The 4.9+ printer imports expand_task when called, so swapping the
-        # module attribute scopes the normalization to this call.
+        # The 4.9+ printer imports expand_task when called. Serialize swaps and
+        # make the wrapper a no-op off this thread so concurrent verification
+        # continues to inspect the original schedule.
         from cutlass.experimental.task_scheduling import exhaustive_checker
 
-        expand_task = exhaustive_checker.expand_task
-
-        def expand_for_display(task, **kwargs):
-            ops = list(expand_task(task, **kwargs))
-            events = [
-                (
-                    op.resource,
-                    op.schedule_stage,
-                    (op.phase, op.domain_entry, op.domain_iteration),
-                )
-                for op in ops
-            ]
-            for i in _fused_member_commit_demotions(task, events):
-                ops[i] = replace(ops[i], schedule_stage=ScheduleStage.ProducerAuxWork)
-            return ops
-
-        exhaustive_checker.expand_task = expand_for_display
-        try:
-            super()._print_task_schedules()
-        finally:
-            exhaustive_checker.expand_task = expand_task
+        with _EXPAND_TASK_SWAP_LOCK:
+            expand_task = exhaustive_checker.expand_task
+            exhaustive_checker.expand_task = _display_expand_task(
+                expand_task, threading.get_ident()
+            )
+            try:
+                super()._print_task_schedules()
+            finally:
+                exhaustive_checker.expand_task = expand_task
 
     def _print_flat_task_schedules(self) -> None:
         tasks = self.tasks

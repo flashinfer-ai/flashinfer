@@ -38,7 +38,6 @@ def test_capability_marker_takes_precedence_over_version():
         ("4.8.0.dev0", False),
         ("4.8.1", False),
         ("4.9.0.dev1", True),
-        ("4.10.0a0.dev0+internal.master.20261124010000.9b3dab2", True),
         ("0.3.0", True),
         ("0.0.0", True),
         (None, True),

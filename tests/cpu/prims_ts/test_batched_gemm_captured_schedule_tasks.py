@@ -70,6 +70,7 @@ from flashinfer.prims_ts.batched_gemm.batched_gemm_config import (
 )
 from flashinfer.prims_ts.batched_gemm.batched_gemm_kernel import (
     _make_pipeline_configs,
+    _uses_clc_exit_cluster_barrier,
 )
 from flashinfer.prims_ts.batched_gemm.batched_gemm_run import (
     _runtime_config,
@@ -705,6 +706,19 @@ def _advance_on_acquire_pipeline_cfg() -> PipelineConfig:
         consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, size=1),
         cta_layout_vmnk=(2, 1, 1, 1),
         advance_on_acquire=True,
+    )
+
+
+@pytest.mark.cpu_only
+def test_clc_exit_barrier_excludes_static_persistent_scheduler(monkeypatch):
+    monkeypatch.setenv("FLASHINFER_PRIMS_TS_CLC_EXIT_BARRIER", "1")
+    common = dict(cluster_dim_x=2, cluster_dim_y=1)
+
+    assert _uses_clc_exit_cluster_barrier(
+        make_config(tile_scheduler=int(TileScheduler.PERSISTENT), **common)
+    )
+    assert not _uses_clc_exit_cluster_barrier(
+        make_config(tile_scheduler=int(TileScheduler.STATIC_PERSISTENT), **common)
     )
 
 
