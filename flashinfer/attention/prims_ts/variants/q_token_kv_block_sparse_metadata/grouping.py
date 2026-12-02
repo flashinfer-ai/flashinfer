@@ -437,12 +437,15 @@ def suggest_group_size(
     if not isinstance(nvfp4_interleaved_kv, bool):
         raise TypeError("nvfp4_interleaved_kv must be a bool")
     use_fp8_transform_kv = kv_dtype == torch.float8_e4m3fn and q_dtype == torch.bfloat16
-    if kv_dtype is not None and (
-        nvfp4_kv or not (kv_dtype == q_dtype or use_fp8_transform_kv)
-    ):
+    if kv_dtype is not None and nvfp4_kv:
+        raise ValueError(
+            "kv_dtype must be None with nvfp4_kv=True, which alone selects "
+            f"NVFP4 K/V; got kv_dtype={kv_dtype!r}"
+        )
+    if kv_dtype is not None and not (kv_dtype == q_dtype or use_fp8_transform_kv):
         raise ValueError(
             "kv_dtype must be None, q_dtype, or float8_e4m3fn with bfloat16 "
-            "q_dtype; NVFP4 K/V is selected by nvfp4_kv=True with kv_dtype=None"
+            f"q_dtype; got kv_dtype={kv_dtype!r} with q_dtype={q_dtype}"
         )
     max_tile_size_q = sparse_selection.MAX_TILE_SIZE_Q
     if use_fp8_transform_kv:

@@ -566,16 +566,19 @@ def suggest_q_token_kv_block_sparse_group_size(
         separate scale tensors; the two layouts have separate latency
         constants. Default False. Used with ``nvfp4_kv=True`` only.
     kv_dtype : torch.dtype, optional
-        K/V storage dtype, as passed to ``plan``. ``None`` (default) or
-        ``q_dtype`` means K/V stored in Q's dtype. Pass
+        K/V storage dtype of a cache that is not NVFP4, as passed to ``plan``.
+        ``None`` (default) or ``q_dtype`` means K/V stored in Q's dtype. Pass
         ``torch.float8_e4m3fn`` with ``q_dtype=torch.bfloat16`` for BF16 Q
-        over an FP8 E4M3 cache: the suggestion follows the BF16 coverage rule
-        restricted to the groups ``plan`` accepts for that cache, those with
-        ``G * num_qo_heads / num_kv_heads <= 64``. That cache requires
-        ``head_dim=256``, ``packed_query=False`` and
+        over an FP8 E4M3 cache: the suggestion is then the BF16 coverage rule
+        applied to the groups ``plan`` accepts for that cache, those with
+        ``G * num_qo_heads / num_kv_heads <= 64``, and it can differ from the
+        ``kv_dtype=None`` suggestion even when that one is within the bound.
+        That cache requires ``head_dim=256``, ``packed_query=False`` and
         ``num_qo_heads / num_kv_heads <= 64``; other values raise
         ``ValueError``, as does any other ``kv_dtype`` that differs from
-        ``q_dtype``. Leave ``None`` with ``nvfp4_kv=True``.
+        ``q_dtype``. With ``nvfp4_kv=True`` it must be ``None``: any dtype,
+        including ``q_dtype`` and the ``torch.uint8`` that ``plan`` takes for
+        NVFP4 K/V, raises ``ValueError``.
 
     Returns
     -------

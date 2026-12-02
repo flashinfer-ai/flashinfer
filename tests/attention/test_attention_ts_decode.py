@@ -414,8 +414,23 @@ def test_q_token_sparse_recommendation_for_fp8_kv_stays_within_64_q_rows(
         ),
         pytest.param(
             {"kv_dtype": torch.float8_e4m3fn, "nvfp4_kv": True},
-            "NVFP4 K/V is selected by nvfp4_kv=True with kv_dtype=None",
+            "kv_dtype must be None with nvfp4_kv=True",
             id="fp8-kv-with-nvfp4",
+        ),
+        pytest.param(
+            {"kv_dtype": torch.bfloat16, "nvfp4_kv": True},
+            "kv_dtype must be None with nvfp4_kv=True",
+            id="bf16-kv-with-nvfp4",
+        ),
+        pytest.param(
+            {"kv_dtype": torch.uint8, "nvfp4_kv": True},
+            "kv_dtype must be None with nvfp4_kv=True",
+            id="uint8-kv-with-nvfp4",
+        ),
+        pytest.param(
+            {"kv_dtype": torch.uint8},
+            "kv_dtype must be None, q_dtype, or float8_e4m3fn with bfloat16",
+            id="uint8-kv",
         ),
         pytest.param(
             {"kv_dtype": "float8_e4m3fn"},
