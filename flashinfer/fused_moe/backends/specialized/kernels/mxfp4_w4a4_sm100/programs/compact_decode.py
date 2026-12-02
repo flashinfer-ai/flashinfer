@@ -556,6 +556,18 @@ class RouteQuant:
             if lane < K:
                 my_id = Int32(ids_in[t, lane])
                 my_w = Float32(w_in[t, lane])
+            # One assignment per (token, expert): this pipeline holds at most one row per
+            # token and expert, so a token that names an expert more than once keeps the
+            # first of those slots with their summed weight and the others go unrouted.
+            w_sum = Float32(0.0)
+            first = Int32(1)
+            for j in range_constexpr(K):
+                same = cute.arch.shuffle_sync(my_id, j) == my_id
+                w_j = cute.arch.shuffle_sync(my_w, j)
+                w_sum = w_sum + Float32(cutlass.select_(same, w_j, Float32(0.0)))
+                first = Int32(cutlass.select_(same & (lane > j), Int32(0), first))
+            my_id = Int32(cutlass.select_(first != 0, my_id, Int32(-1)))
+            my_w = Float32(cutlass.select_(first != 0, w_sum, Float32(0.0)))
         if lane < K:
             loc = my_id - offset
             if loc >= 0 and loc < EL:

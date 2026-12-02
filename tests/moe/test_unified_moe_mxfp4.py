@@ -1336,6 +1336,57 @@ def test_w4a4_layer_runs_every_token_count_on_the_kernel(geometry, w4a4_stats):
     assert group["state"] == "ready" and group["max_tokens"] == max(token_counts)
 
 
+# (id, intermediate, local experts, offset, token counts): together every pipeline
+# of the kernel, the decode ones (one row per token and expert) at several sizes.
+_W4A4_REPEATED_ID_CASES = [
+    ("glm53_tp4", 512, None, 0, (1, 8, 16, 17, 24, 32, 40, 48, 64, 300, 1024)),
+    ("glm53_tp2", 1024, None, 0, (8, 24, 32, 128, 300)),
+    ("glm53_tp8", 256, None, 0, (12, 100)),
+    ("glm53_tp4_ep8", 512, 32, 224, (8, 64, 600)),
+    ("glm53_ep8", 2048, 32, 64, (8, 64, 600)),
+]
+
+
+@w4a4_kernel
+@pytest.mark.parametrize(
+    "case", _W4A4_REPEATED_ID_CASES, ids=[c[0] for c in _W4A4_REPEATED_ID_CASES]
+)
+def test_w4a4_repeated_expert_ids_within_a_token(case, w4a4_stats):
+    """Pre-routed top-k ids need not be distinct within a token: every slot
+    counts with its own weight (as in the reference), on every pipeline. One
+    call repeats experts in some tokens (three slots of one local expert, a
+    pair, a token with every slot on one expert); another puts every slot of
+    every token on one local expert."""
+    name, inter, local, offset, token_counts = case
+    num_local = local or _GLM_E
+    w1, w2 = _w4a4_experts(num_local, _GLM_H, inter, seed=4)
+    config = _w4a4_config(
+        inter=inter,
+        local_num_experts=local,
+        local_expert_offset=offset,
+        tune_max_num_tokens=max(token_counts),
+    )
+    weights, key = _w4a4_weights(w1, w2, config, build=False)
+    assert key == "specialized"
+    layer = MoELayer(config)
+    for i, num_tokens in enumerate(token_counts):
+        x, ids, w = _w4a4_tokens(num_tokens, _GLM_H, _GLM_E, _GLM_K, seed=20 + i)
+        rows = torch.arange(num_tokens, device="cuda")
+        mixed = ids.clone()
+        three = (offset + rows % num_local).to(torch.int32)
+        mixed[0::2, 0:3] = three[0::2, None]
+        mixed[1::3, 5] = mixed[1::3, 4]
+        mixed[0, :] = mixed[0, 0]
+        one_expert = torch.full_like(ids, offset)
+        for label, routed in (("mixed", mixed), ("one expert", one_expert)):
+            out = layer(_w4a4_act(x, ids=routed, w=w), weights)
+            assert layer.winner_backend == "specialized"
+            ref = _w4a4_reference(x, w1, w2, routed, w, local_expert_offset=offset)
+            _check_w4a4(out, ref, f"{name} T={num_tokens} {label}")
+    stats = w4a4_stats.stats()
+    assert stats["run_errors"] == [] and stats["precompile_errors"] == []
+
+
 @w4a4_kernel
 def test_w4a4_serving_pattern(w4a4_stats):
     """Serving's call pattern on GLM-5.3 TP4: two layers (different weights)
