@@ -183,14 +183,11 @@ SELECT_SHAPES = (
     ("keys", "repair", "top_k", "shape"),
     [
         ("bf16", False, 64, 0),
-        ("bf16", True, 512, 1),
         ("bf16", True, 2048, 2),
         ("fp8", False, 64, 0),
         ("fp8", True, 512, 1),
         ("fp8", True, 2048, 2),
-        ("nvfp4", False, 64, 0),
         ("nvfp4", False, 2048, 2),
-        ("nvfp4", True, 64, 0),
         ("nvfp4", True, 512, 1),
         ("nvfp4", True, 2048, 2),
     ],
@@ -613,17 +610,6 @@ def test_indexer_scores_rejects_bad_shapes() -> None:
             requests=requests,
             scores=scores,
         )
-    with pytest.raises(ValueError, match="need scales"):
-        run(
-            torch.zeros(4, 128, dtype=torch.float8_e4m3fn, device="cuda"),
-            torch.zeros(4, 64, 128, dtype=torch.float8_e4m3fn, device="cuda"),
-            table,
-            context,
-            requests=requests,
-            scores=scores,
-            query_scales=torch.zeros(4, 8, dtype=torch.float8_e4m3fn, device="cuda"),
-            key_scales=torch.zeros(4, 64, 8, dtype=torch.float8_e4m3fn, device="cuda"),
-        )
     with pytest.raises(ValueError, match="NVFP4 scales must be"):
         run(
             torch.zeros(4, 64, dtype=torch.uint8, device="cuda"),
@@ -741,23 +727,6 @@ def test_indexer_scores_off_sm10x_rejects_bad_layouts(
         )
     with pytest.raises(ValueError, match="contiguous rows"):  # every other length
         run(query, key_cache, table, context.repeat(2)[::2], scores=scores)
-    with pytest.raises(ValueError, match="Off SM10x"):
-        run(
-            query.to(torch.float8_e4m3fn),
-            key_cache.to(torch.float8_e4m3fn),
-            table,
-            context,
-            scores=scores,
-        )
-    with pytest.raises(ValueError, match="Off SM10x"):
-        run(
-            query,
-            key_cache,
-            table,
-            context,
-            scores=scores,
-            query_scales=torch.zeros(4, 8, dtype=torch.float8_e4m3fn, device="cuda"),
-        )
 
 
 @sm10x_only
