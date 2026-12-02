@@ -230,6 +230,11 @@ def gates_warp(
         g0 = cute.math.log2(g0, fastmath=True)
         g1 = cute.math.log2(g1, fastmath=True)
         kmul = 1.0
+    # Decays below exp2(-256) already round to zero in FP32. Bound each
+    # log2 gate before scanning so a huge prefix cannot erase local decay.
+    g0 = cute.arch.fmax(g0 * kmul, -256.0)
+    g1 = cute.arch.fmax(g1 * kmul, -256.0)
+    kmul = 1.0
     pair = g0 + g1
     incl = pair
     for off in cutlass.range_constexpr(5):
@@ -279,6 +284,7 @@ def prep_kernel(
     dense_t: cutlass.Int32,
     scale: cutlass.Float32,
     slot_lo: cutlass.Int32,
+    slot_cnt: cutlass.Int32,
     pstride: cutlass.Int32,
     gram: cute.TiledMma,
     mma16: cute.TiledMma,
@@ -367,7 +373,7 @@ def prep_kernel(
     tptr = tmem.retrieve_ptr(cutlass.Float32)
     ph = cutlass.Int32(0)
     # SPB consecutive slots per CTA (fewer, longer-lived CTAs).
-    for sb in range(SPB):
+    for sb in range(min(SPB, slot_cnt - bx * SPB)):
         vslot = bx * SPB + sb
         slot = slot_lo + vslot
         if cutlass.const_expr(PERM):
@@ -890,6 +896,7 @@ def prep_launch(
         dense_t,
         scale,
         slot_lo,
+        slot_cnt,
         pstride,
         gram,
         mma16,

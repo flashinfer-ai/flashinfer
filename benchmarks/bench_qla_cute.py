@@ -16,11 +16,12 @@ native: flashinfer.gdn_prefill.chunk_gated_delta_rule(..., backend="flashinfer")
 default "auto"); candidate: solution.api.chunk_gated_delta_rule (same positional contract,
 every conversion inside the call). No preallocated output / final-state buffers.
 
-Timing replicates bench_fi exactly for both sides: rotating Q/K/V clones
+Timing uses the native helper for both sides: rotating Q/K/V clones
 (get_num_rotating_buffers(iters, q, k, v)), bench_gpu_time(fn, enable_cupti=True,
-dry_run_iters=WARMUP, repeat_iters=ITERS, use_cuda_graph=True) with explicit
-cold_l2_cache=True; median of the samples. WARMUP=3, ITERS=7 (as the sibling exact run).
-The measurement order alternates per case. Compilation happens in the correctness call
+dry_run_iters=WARMUP, repeat_iters=1, use_cuda_graph=True) with explicit
+cold_l2_cache=True; median of ITERS=7 paired samples, with WARMUP=3 per round.
+Seven paired sample rounds alternate execution order within each case and record it.
+Compilation happens in the correctness call
 before timing.
 
 Correctness (both sides, informational for native): output and final state relative L2
@@ -88,7 +89,7 @@ def rel_l2(observed, target):
     ).item()
 
 
-def bench(official, call, q, k, v):
+def bench(official, call, q, k, v, *, repeat_iters=ITERS):
     """bench_fi's rotating-buffer timing around `call(q, k, v)`."""
     from cupti import cupti  # noqa: F401
     from importlib.metadata import version
@@ -112,7 +113,7 @@ def bench(official, call, q, k, v):
         fn,
         enable_cupti=True,
         dry_run_iters=WARMUP,
-        repeat_iters=ITERS,
+        repeat_iters=repeat_iters,
         use_cuda_graph=True,
         cold_l2_cache=True,
     )
@@ -157,7 +158,7 @@ def main():
         "baseline": "flashinfer.gdn_prefill.chunk_gated_delta_rule(backend='flashinfer', use_cp='auto')",
         "candidate": "chunk_gated_delta_rule(backend='qla_cute')",
         "contract": "FP16 Q/K/V (unnormalized Q, normalized K), linear FP32 gates, activated FP32 beta, int64 offsets, scale=None, FP32 V-first initial state, output_final_state=True, no output buffers; identical positional call on both sides",
-        "protocol": f"bench_fi replica: rotating QKV clones (get_num_rotating_buffers), bench_gpu_time(enable_cupti=True, use_cuda_graph=True, dry_run_iters={WARMUP}, repeat_iters={ITERS}, cold_l2_cache=True), median; alternating order; compile in the untimed correctness call",
+        "protocol": f"bench_fi replica: rotating QKV clones (get_num_rotating_buffers), bench_gpu_time(enable_cupti=True, use_cuda_graph=True, dry_run_iters={WARMUP}, repeat_iters=1, cold_l2_cache=True), median of {ITERS} paired rounds; alternating order within each case; compile in the untimed correctness call",
         "correctness": f"relative L2 <= {TOLERANCE} of output and final state vs blockwise_delta_rule (FP32 torch reference, frozen test tree) on the same FP16 inputs",
         "cases": [],
     }
@@ -283,12 +284,25 @@ def main():
                         err <= TOLERANCE for err in errs
                     )
                     del outputs, ref_out, ref_final
-                    order = sides if (len(report["cases"]) % 2 == 0) else sides[::-1]
-                    for label, fn in order:
-                        us, samples, nbuf = bench(official, fn, q, k, v)
-                        row[f"{label}_us"] = us
+                    samples_by_side = {label: [] for label, _ in sides}
+                    row["measurement_order"] = []
+                    for sample in range(ITERS):
+                        order = (
+                            sides
+                            if (len(report["cases"]) + sample) % 2 == 0
+                            else sides[::-1]
+                        )
+                        row["measurement_order"].append([label for label, _ in order])
+                        for label, fn in order:
+                            _us, samples, nbuf = bench(
+                                official, fn, q, k, v, repeat_iters=1
+                            )
+                            assert len(samples) == 1
+                            samples_by_side[label].extend(samples)
+                            row["rotating_buffers"] = nbuf
+                    for label, samples in samples_by_side.items():
+                        row[f"{label}_us"] = statistics.median(samples)
                         row[f"{label}_samples_us"] = samples
-                        row["rotating_buffers"] = nbuf
                     if "baseline_us" in row:
                         row["speedup"] = row["baseline_us"] / row["candidate_us"]
                     if ok:

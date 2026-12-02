@@ -8,7 +8,7 @@ Packed rank-three FP16/BF16 Q/K/V with head dimension 128 and Q/K sharing a shap
 
 ## Numerical scope and limitations
 
-The numerical qualification assumes normalized K, activated beta in [0,1], and finite decay gates in (0,1] (or finite nonpositive log gates). Tensor Core operand staging, TF32-assisted inversion and input-dependent transition truncation are approximate. Output and final-state relative L2 error must each be <=0.005 against the independent FP32 reference on the recorded workloads; this is not an arbitrary-input or exact-arithmetic guarantee. In-kernel QK normalization, training, state pools, checkpoints, affine split and forced CP/non-CP modes are outside this contribution. This backend requires explicit g and beta tensors.
+The numerical qualification assumes normalized K, activated beta in [0,1], and finite decay gates in (0,1] (or finite nonpositive log gates). Tensor Core operand staging, TF32-assisted inversion and input-dependent transition truncation are approximate. Output and final-state relative L2 error must each be <=0.005 against the independent FP32 reference on the recorded workloads; this is not an arbitrary-input or exact-arithmetic guarantee. In-kernel QK normalization, training, state pools, checkpoints, affine split and forced CP/non-CP modes are outside this contribution. This backend requires explicit g and beta tensors. Log2 gates are bounded below by -256 before the FP32 prefix scan; those individual decays already round to zero in FP32, while later local decay differences are retained. FP16 updates remain in physical state units to avoid inverse-decay amplification.
 
 ## Dependencies and loading
 
@@ -26,12 +26,12 @@ pytest -q tests/experimental/test_qla_cute.py
 python benchmarks/bench_qla_cute.py --output results.json
 ```
 
-Rotating Q/K/V buffers follow the upstream get_num_rotating_buffers policy with seven measured replays on both sides. Timing order alternates per case.
+Rotating Q/K/V buffers follow the upstream get_num_rotating_buffers policy. Seven paired sample rounds alternate baseline/candidate order within each case, with three dry runs per sample; the executed order is saved alongside the raw timings. Qualification uses only candidate finite and relative-L2 results; native accuracy remains diagnostic.
 Use public CUPTI Python >=13; CUDA-event fallback is not a qualified timing.
 All conversion, selection and output/state work is inside the measured call.
 Numerical references, inputs, compilation and startup are outside timing.
 
-Integrated measurement: **1.239x geometric mean** across all 120
+Integrated measurement: **1.236x geometric mean** across all 120
 official configurations, 91 faster and 29 at parity or slower.
 See `benchmarks/results/qla_cute.json` for raw samples and numerical errors and
 `benchmarks/results/qla_cute.md` for every absolute before/after latency.

@@ -60,8 +60,9 @@ update and resets lam = 1), folded into the per-token tables.  A chunk with
 e_C < 2^-40 drops the decayed state instead: no rescale, and warp 8's state
 update overwrites S_tmem (S^T = (f V'^T) K).
 
-16-bit operands ("bf16" below) follow Q/K/V: BF16 or FP16 (FP16 bounds the lazy-decay
-growth to 64x instead of 1e12 to stay inside its range).  States are V-first.
+16-bit operands ("bf16" below) follow Q/K/V: BF16 or FP16. FP16 updates stay
+in physical state units instead of being amplified by inverse lazy decay.
+States are V-first.
 
 MODE 0: whole sequences (grid (Hv, N)); optional device-side two-sequence pick.
 MODE 1: context pass 1, z = 2 * context slot + kind: kind 0 = context 0 with
@@ -456,6 +457,16 @@ def tc_kernel(
     if run == 0:
         active = 0
 
+    if cutlass.const_expr(MODE == 1):
+        # Pass 1 owns empty final-state rows; no context/chunk work runs.
+        if run == 1 and nch_all == 0 and jctx == 0 and kind == 0:
+            base = (seq * HV + h) * D * D
+            for i in range(gtid, D * D, NT):
+                value = cutlass.Float32(0.0)
+                if cutlass.const_expr(HAS_H):
+                    value = H0[base + i]
+                FIN[base + i] = value
+
     smem = cutlass.utils.SmemAllocator()
     bars = smem.allocate(Bars)
     sRed = smem.allocate_tensor(cutlass.Float32, cute.make_layout(2 * NR + 1), 16)
@@ -675,6 +686,7 @@ def tc_kernel(
         if warp < 4:
             keep = cutlass.Int32(0)
             if cutlass.const_expr(MODE == 2):
+                cute.arch.griddepcontrol_wait()
                 if jctx >= 2:
                     keep = XF[(cslot - 1) * HV + h]
             if cutlass.const_expr(MODE == 1):
@@ -682,8 +694,6 @@ def tc_kernel(
                     for st0 in cutlass.range_constexpr(STAGES):
                         for e in range(tid, C * D, 128):
                             sV[e // D, e % D, st0] = io(0.0)
-            if cutlass.const_expr(MODE == 2):
-                cute.arch.griddepcontrol_wait()
             for hf in cutlass.range_constexpr(2):
                 for i in cutlass.range_constexpr(C):
                     rU[i] = 0.0
@@ -721,10 +731,11 @@ def tc_kernel(
             cute.arch.barrier_arrive(barrier_id=BAR_S, number_of_threads=160)
 
             lam = cutlass.Float32(1.0)
-            # BF16 operands tolerate 1e12 growth; FP16 (max 65504) is held within 64x.
+            # FP16 updates stay in physical units: inverse lazy decay can
+            # overflow a representable update before its state MMA.
             lam_min = 1.0e-12
             if cutlass.const_expr(io is not cutlass.BFloat16):
-                lam_min = 1.0 / 64
+                lam_min = 1.0
             for cl in range(nloc):
                 st = cl % STAGES
                 ob = cl % 2

@@ -212,11 +212,21 @@ def test_benchmark_candidate_qualification(
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "CPU benchmark test")
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
-    timings = iter([10.0, 5.0, 5.0, 20.0])
+    timings = iter(
+        value
+        for baseline_us in (10.0, 20.0)
+        for sample in range(7)
+        for value in (
+            (baseline_us, 5.0)
+            if (int(baseline_us / 10) - 1 + sample) % 2 == 0
+            else (5.0, baseline_us)
+        )
+    )
 
-    def timing(*args):
+    def timing(*args, **kwargs):
+        assert kwargs["repeat_iters"] == 1
         us = next(timings)
-        return us, [us] * 7, 1
+        return us, [us], 1
 
     monkeypatch.setattr(bench, "bench", timing)
     output = tmp_path / "results.json"
@@ -227,6 +237,14 @@ def test_benchmark_candidate_qualification(
     assert bench.main() == (0 if passed else 1)
     report = json.loads(output.read_text())
     first, second = report["cases"]
+    for index, row in enumerate(report["cases"]):
+        assert row["measurement_order"] == [
+            ["baseline", "candidate"]
+            if (index + sample) % 2 == 0
+            else ["candidate", "baseline"]
+            for sample in range(7)
+        ]
+        assert len(row["candidate_samples_us"]) == len(row["baseline_samples_us"]) == 7
     assert first["status"] == "passed" and first["speedup"] == 2.0
     assert all(
         "baseline_relative_l2" in row and "baseline_finite" in row
@@ -245,3 +263,48 @@ def test_benchmark_candidate_qualification(
         assert "candidate" in second["error"] and "baseline" not in second["error"]
         assert f"candidate finite={second['candidate_finite']}" in second["error"]
         assert str(second["candidate_relative_l2"]) in second["error"]
+
+
+def test_regression_benchmark_pairs_samples(monkeypatch, tmp_path):
+    from cuda.bindings import driver
+
+    spec = importlib.util.spec_from_file_location(
+        "paired_regression_benchmark", ROOT / "benchmarks/bench_qla_cute_regression.py"
+    )
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    monkeypatch.setattr(runner, "WORKLOADS", [{"name": "sample"}])
+    monkeypatch.setattr(runner, "inputs", lambda spec: ())
+    baseline, candidate = (lambda: None), (lambda: None)
+    monkeypatch.setattr(runner, "calls", lambda data, spec: (baseline, candidate))
+    monkeypatch.setattr(runner, "reference", lambda data, spec: ())
+    monkeypatch.setattr(runner, "errors", lambda actual, expected: [0.0])
+    monkeypatch.setattr(runner, "version", lambda name: "13.0.0")
+    monkeypatch.setattr(driver, "cuDriverGetVersion", lambda: (0, 13000))
+    monkeypatch.setattr(
+        torch.backends.cuda, "matmul", SimpleNamespace(allow_tf32=False)
+    )
+    props = SimpleNamespace(name="CPU test", uuid="test", multi_processor_count=148)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
+    executed = []
+
+    def measure(fn, *, repeat_iters):
+        assert repeat_iters == 1
+        label = "baseline" if fn is baseline else "candidate"
+        executed.append(label)
+        return [float(10 if fn is baseline else 5)]
+
+    monkeypatch.setattr(runner, "measure", measure)
+    output = tmp_path / "regression.json"
+    monkeypatch.setattr(runner.sys, "argv", ["benchmark", "--output", str(output)])
+    assert runner.main() == 0
+    row = json.loads(output.read_text())["cases"][0]
+    order = [
+        ["baseline", "candidate"] if sample % 2 == 0 else ["candidate", "baseline"]
+        for sample in range(7)
+    ]
+    assert row["measurement_order"] == order
+    assert executed == [label for pair in order for label in pair]
+    assert row["baseline_samples_us"] == [10.0] * 7
+    assert row["candidate_samples_us"] == [5.0] * 7
+    assert row["speedup"] == 2.0

@@ -91,7 +91,7 @@ def chunk_gated_delta_rule(
             v.unsqueeze(0),
             g.unsqueeze(0),
             beta.unsqueeze(0),
-            128**-0.5 if scale is None else float(scale),
+            128**-0.5 if scale is None or scale == 0.0 else float(scale),
             initial_state,
             cu_seqlens,
             output=None if output is None else output.unsqueeze(0),

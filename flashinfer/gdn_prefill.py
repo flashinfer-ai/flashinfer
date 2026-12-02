@@ -2039,7 +2039,8 @@ def chunk_gated_delta_rule(
     - ``backend="qla_cute"`` explicitly selects an experimental B300-only
       packed prefill backend with FP16/BF16 inputs, dimension 128, FP32
       linear/log gates, int32/int64 offsets and V-first FP32 states. Host
-      offsets are optional. Only use_cp="auto" is qualified; see
+      offsets are optional. Explicit ``g`` and ``beta`` tensors are required;
+      their unit defaults do not apply. Only use_cp="auto" is qualified; see
       ``flashinfer/experimental/qla_cute/README.md`` for its numerical domain.
     - The final state layout is ``[N, H, V, K]``.
     - Requires SM8x (Ampere), SM90 (Hopper), SM100/SM103 (Blackwell), SM107, SM110 or SM120.

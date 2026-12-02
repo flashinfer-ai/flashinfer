@@ -170,7 +170,7 @@ def errors(actual, expected):
     return result
 
 
-def measure(fn):
+def measure(fn, *, repeat_iters=7):
     # Require CUPTI; never silently publish CUDA-event measurements as CUPTI.
     from cupti import cupti  # noqa: F401
     from flashinfer.testing import bench_gpu_time
@@ -183,10 +183,10 @@ def measure(fn):
         enable_cupti=True,
         use_cuda_graph=True,
         dry_run_iters=3,
-        repeat_iters=7,
+        repeat_iters=repeat_iters,
         cold_l2_cache=True,
     )
-    assert len(samples) == 7 and all(x > 0 for x in samples)
+    assert len(samples) == repeat_iters and all(x > 0 for x in samples)
     return [float(x) * 1000 for x in samples]
 
 
@@ -221,7 +221,7 @@ def main():
         "cutlass_dsl": version("nvidia-cutlass-dsl"),
         "tvm_ffi": version("apache-tvm-ffi"),
         "cupti_python": version("cupti-python"),
-        "protocol": "CUPTI full GPU activity span, CUDA graph, cold L2, median of 7 samples; 5 explicit eager warmups, helper warmup and 3 dry-run replays; API layout copies included; planning/compilation/reference excluded",
+        "protocol": "CUPTI full GPU activity span, CUDA graph, cold L2, median of 7 paired samples with alternating order per round; 5 explicit eager warmups, helper warmup and 3 dry-run replays; API layout copies included; planning/compilation/reference excluded",
         "cases": [],
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -240,14 +240,19 @@ def main():
             expected = reference(data, spec)
             row["baseline_relative_l2"] = errors(baseline(), expected)
             row["candidate_relative_l2"] = errors(candidate(), expected)
-            # Alternate the measurement order to reduce systematic thermal bias.
-            for label, function in (
-                (("baseline", baseline), ("candidate", candidate))
-                if len(report["cases"]) % 2 == 0
-                else (("candidate", candidate), ("baseline", baseline))
-            ):
-                row[label + "_samples_us"] = measure(function)
-                row[label + "_us"] = statistics.median(row[label + "_samples_us"])
+            sides = [("baseline", baseline), ("candidate", candidate)]
+            samples_by_side = {label: [] for label, _ in sides}
+            row["measurement_order"] = []
+            for sample in range(7):
+                order = (
+                    sides if (len(report["cases"]) + sample) % 2 == 0 else sides[::-1]
+                )
+                row["measurement_order"].append([label for label, _ in order])
+                for label, function in order:
+                    samples_by_side[label].extend(measure(function, repeat_iters=1))
+            for label, samples in samples_by_side.items():
+                row[label + "_samples_us"] = samples
+                row[label + "_us"] = statistics.median(samples)
             row["speedup"] = row["baseline_us"] / row["candidate_us"]
             row["status"] = "passed"
             del data, baseline, candidate, expected
