@@ -89,4 +89,6 @@ and replayed with new `seq_lens` values.
 
 ## Origin
 
-Ported from the author's kv4-hopper project (Apache-2.0), paged NVFP4 path only.
+Ported from the author's kv4-hopper project (Apache-2.0, https://github.com/thomaszhang2661/kv4-hopper), paged NVFP4
+path only. Design, instruction-count analysis and measurements: J. Zhang, "Fast 4-bit KV-Cache Decoding on Hopper
+GPUs Without FP4 Hardware", https://arxiv.org/abs/2611.30027.

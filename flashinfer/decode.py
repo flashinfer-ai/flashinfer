@@ -402,6 +402,8 @@ def sm90_nvfp4_batch_decode_with_kv_cache(
     streams pages with TMA, rebuilds FP16 K and V^T in registers by bit placement and runs both matrix
     products on ``wgmma``; split-KV partials are merged by a second kernel.
 
+    For the design and measurements, please refer to the paper: https://arxiv.org/abs/2611.30027.
+
     Parameters
     ----------
     query : torch.Tensor
