@@ -1032,31 +1032,14 @@ static inline void Run(const uint8_t* qi, const uint8_t* ck, const int* cu, cons
     grid = (B == 2) ? (ntile + 4) : (score_grid + nf);
   } else {
     const int ntot = T * W7_RW;
-    int pt = ntot / (W7_FKTHR * 424);
-    pt = (pt >= 8) ? 8 : ((pt >= 4) ? 4 : ((pt >= 2) ? 2 : 1));
+    // The dispatcher sends T > 10000 here, so the stores-per-thread choice
+    // ntot / (W7_FKTHR * 424) is at least 47 and always clamps to 8.
+    constexpr int pt = 8;
+    TVM_FFI_ICHECK(ntot / (W7_FKTHR * 424) >= pt)
+        << "qsa_topk_indexer: W7 regime launched with T=" << T;
     const int fill_grid = (ntot + W7_FKTHR * pt - 1) / (W7_FKTHR * pt);
-#define W7LF(P)                                                                          \
-  do {                                                                                   \
-    if (B == 1)                                                                          \
-      w7_fill<P, true><<<fill_grid, W7_FKTHR, 0, stream>>>(cu, B, T, ntot, (int4*)out);  \
-    else                                                                                 \
-      w7_fill<P, false><<<fill_grid, W7_FKTHR, 0, stream>>>(cu, B, T, ntot, (int4*)out); \
-  } while (0)
-    switch (pt) {
-      case 8:
-        W7LF(8);
-        break;
-      case 4:
-        W7LF(4);
-        break;
-      case 2:
-        W7LF(2);
-        break;
-      default:
-        W7LF(1);
-        break;
-    }
-#undef W7LF
+    // B > 4 on this branch, so only the multi-request fill is ever needed.
+    w7_fill<pt, false><<<fill_grid, W7_FKTHR, 0, stream>>>(cu, B, T, ntot, (int4*)out);
   }
 
   constexpr size_t smem = (size_t)(32 + W7_SCAP + W7_REGW + W7_SHISTW) * 4;

@@ -433,30 +433,16 @@ void Run(ffi::TensorView qi, ffi::TensorView ck_cache, ffi::TensorView cu_seqlen
 
   {
     const int ntot = T * RW;
-    int pt = ntot / (FK_THR * 424);
-    pt = (pt >= 8) ? 8 : ((pt >= 4) ? 4 : ((pt >= 2) ? 2 : 1));
+    // The dispatcher sends T >= 2052 here, so the stores-per-thread choice
+    // ntot / (FK_THR * 424) is at least 9 and always clamps to 8.
+    constexpr int pt = 8;
+    TVM_FFI_ICHECK(ntot / (FK_THR * 424) >= pt)
+        << "qsa_topk_indexer: cross regime launched with T=" << T;
     const int grid = (ntot + FK_THR * pt - 1) / (FK_THR * pt);
-#define LF(P)                                                                      \
-  do {                                                                             \
-    if (B == 1)                                                                    \
-      qsa_fast<P, true><<<grid, FK_THR, 0, stream>>>(cu, B, T, ntot, (int4*)out);  \
-    else                                                                           \
-      qsa_fast<P, false><<<grid, FK_THR, 0, stream>>>(cu, B, T, ntot, (int4*)out); \
-  } while (0)
-    switch (pt) {
-      case 8:
-        LF(8);
-        break;
-      case 4:
-        LF(4);
-        break;
-      case 2:
-        LF(2);
-        break;
-      default:
-        LF(1);
-    }
-#undef LF
+    if (B == 1)
+      qsa_fast<pt, true><<<grid, FK_THR, 0, stream>>>(cu, B, T, ntot, (int4*)out);
+    else
+      qsa_fast<pt, false><<<grid, FK_THR, 0, stream>>>(cu, B, T, ntot, (int4*)out);
   }
 
   // Conservative even for valid partitions containing empty requests.
