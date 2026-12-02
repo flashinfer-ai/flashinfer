@@ -266,7 +266,7 @@ def _workflow(name: str) -> dict:
     )
 
 
-@pytest.mark.parametrize("caller", ["release.yml", "nightly-release.yml"])
+@pytest.mark.parametrize("caller", ["release.yml", "nightly-release-dispatch.yml"])
 def test_release_workflows_share_build_pipeline(caller):
     """The wheel build lives once in release-build.yml; callers only publish."""
     jobs = _workflow(caller)["jobs"]

@@ -197,8 +197,8 @@ def test_main_only_policies_reject_even_approved_pr_events(tmp_path, kind):
 def test_every_release_runner_depends_on_trusted_admission():
     for filename, kind in [
         ("release-build.yml", "wheel"),
-        ("release-ci-docker-build.yml", "image"),
-        ("nightly-release-test.yml", "nightly"),
+        ("release-ci-docker.yml", "image"),
+        ("nightly-release.yml", "nightly"),
         ("aot-cache-seed-build.yml", "seed"),
         ("megamoe-batch-invariant-test.yml", "qualification"),
         ("moe-ep-sm107-test.yml", "qualification"),
@@ -232,9 +232,10 @@ def test_every_release_runner_depends_on_trusted_admission():
             )
 
 
-def test_main_only_callers_pin_their_runner_workflows():
+def test_callers_pin_their_runner_workflows():
     for filename in [
-        "nightly-release.yml",
+        "release-ci-docker-dispatch.yml",
+        "nightly-release-dispatch.yml",
         "aot-cache-seed.yml",
         "megamoe-batch-invariant.yml",
         "moe-ep-sm107.yml",
@@ -244,3 +245,12 @@ def test_main_only_callers_pin_their_runner_workflows():
             if "uses" in job:
                 assert job["uses"].startswith(f"{REPO}/.github/workflows/")
                 assert job["uses"].endswith("@main")
+
+    # The image builder must retain the original runner-group workflow identity.
+    assert workflow("release-ci-docker-dispatch.yml")["jobs"]["build"]["uses"] == (
+        f"{REPO}/.github/workflows/release-ci-docker.yml@main"
+    )
+
+    assert workflow("nightly-release-dispatch.yml")["jobs"]["test-nightly-build"][
+        "uses"
+    ] == (f"{REPO}/.github/workflows/nightly-release.yml@main")
