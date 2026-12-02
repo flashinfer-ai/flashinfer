@@ -58,6 +58,16 @@ Thank you for contributing to FlashInfer! Before we review your pull request, pl
 # experimental PR pays for every other feature's tests, in every matrix cell.
 ```
 
+## Testing Coverage Requirement Self-Report
+
+What tests need to be run?
+
+Any environment variables required?
+
+CUDA Toolkit requirement?
+
+Any optional dependency to cover the code path?
+
 ## Reviewer Notes
 
 <!-- Optional: anything you'd like reviewers to focus on, concerns, etc. -->
