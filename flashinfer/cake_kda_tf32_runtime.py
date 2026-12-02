@@ -1128,6 +1128,29 @@ def _ffi_raw_pointer_carrier(tensor):
     return carrier
 
 
+def _typed_state_pointer_args(
+    state_indices, state_checkpoints, checkpoint_cu_starts
+) -> dict:
+    """The state-index and checkpoint tensors of the generated fused M128 programs.
+
+    Those programs take the state indices (int32 in ``state_indices``, int64 in
+    ``state_indices64``), the checkpoint rows and the checkpoint row table as
+    tensors; the shipped modules take the integer ``*_addr`` arguments beside
+    them.  A tensor the call does not pass binds a null pointer.
+    """
+    import torch
+
+    def of_dtype(tensor, dtype):
+        return tensor if tensor is not None and tensor.dtype == dtype else None
+
+    return {
+        "state_indices": of_dtype(state_indices, torch.int32),
+        "state_indices64": of_dtype(state_indices, torch.int64),
+        "state_checkpoints": state_checkpoints,
+        "checkpoint_cu_starts": checkpoint_cu_starts,
+    }
+
+
 def _ffi_arguments(arguments) -> tuple:
     """Positional FFI arguments with every torch tensor exported to tvm-ffi once.
 
@@ -5123,6 +5146,11 @@ class FlashKDABlackwellBF16FusedLaunch:
                 use_state_indices=int(state_indices is not None),
                 checkpoint_every_n_tokens=checkpoint_every_n_tokens,
             )
+            self.args.update(
+                _typed_state_pointer_args(
+                    state_indices, state_checkpoints, checkpoint_cu_starts
+                )
+            )
         if uses_default_fused_m128:
             op_export = (
                 _allocate_operator_export(offsets, num_heads, q.device)
@@ -6600,6 +6628,8 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
             )
         self._main.args.update(
             state_indices_addr=self._part_state_indices.data_ptr(),
+            state_indices=self._part_state_indices,
+            state_indices64=None,
             state_slot_stride=initial_state.stride(0),
             use_state_indices=1,
         )
@@ -6618,6 +6648,12 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
             published = torch.empty((num_parts,), dtype=torch.int64, device=q.device)
             self._main.args.update(
                 state_indices_addr=state_indices.data_ptr(),
+                state_indices=state_indices
+                if state_indices.dtype == torch.int32
+                else None,
+                state_indices64=state_indices
+                if state_indices.dtype == torch.int64
+                else None,
                 state_indices_i64=int(state_indices.dtype == torch.int64),
                 window_table=uploaded_i64["window_table"],
                 gathered_row_starts=self._part_row_starts
@@ -6632,6 +6668,7 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
                 self._main.args["checkpoint_cu_starts_addr"] = (
                     self._checkpoint_start.data_ptr()
                 )
+                self._main.args["checkpoint_cu_starts"] = self._checkpoint_start
             self._main.__dict__.pop("_launch_records", None)
             self.schedule += "_gathered_indices"
         self._main.args["initial_state_f32"] = self._initial_pool_pointer
@@ -6699,6 +6736,8 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
                 # ``norm_inv_out`` and stores into the pool (``final_state_f32``).
                 self._correction.args.update(
                     state_indices_addr=self._merge_final_offsets.data_ptr(),
+                    state_indices=None,
+                    state_indices64=self._merge_final_offsets,
                     use_state_indices=0,
                     norm_inv_out=self._main_final,
                     final_state_f32=_ffi_raw_pointer_carrier(self._final_pool),
