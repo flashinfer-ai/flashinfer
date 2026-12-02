@@ -285,6 +285,7 @@ class MlaDecodeTs(Nvfp4KVConfig):
         self.sparse_kv_stages = 0
         self.sparse_k_stages = 0
         self.sparse_quantized_output_from_registers = False
+        self.sparse_fold_output_norm = False
         self.sparse_uniform_pages = False
         self.sparse_balanced_registers = False
         self.kv_cache_format = "native"
@@ -1036,6 +1037,7 @@ class MlaDecodeTs(Nvfp4KVConfig):
             self.sparse_kv_stages,
             self.sparse_k_stages,
             self.sparse_quantized_output_from_registers,
+            self.sparse_fold_output_norm,
             self.sparse_uniform_pages,
             self.sparse_balanced_registers,
             self.kv_cache_format,
@@ -1197,6 +1199,13 @@ class MlaDecodeTs(Nvfp4KVConfig):
             and self.seq_len_q == 1
             and cfg.mma_pv_tiler_mn == (128, 256)
             and not self.sparse_quantized_output_from_registers
+        )
+        # Only the FP8 split schedule's slice epilogue applies the folded
+        # scales; the BF16-Q epilogue shares load_rotary_slice and must not fold.
+        cfg.fold_output_norm = bool(
+            self.output_quant is not None
+            and self.sparse_fold_output_norm
+            and cfg.use_fp8_split_mma_schedule
         )
         # The same whole-tile geometry stores BF16 rows from the correction
         # warps through 32 KiB of swizzled SMEM instead of 32-row strided

@@ -7,6 +7,7 @@ The test-only preparer adapts vLLM's page-stride mapping and stable compaction
 (0aee727ff6131a1b647941186ceef8f4777bdac2); native Q/KV are never repacked.
 """
 
+import dataclasses
 import functools
 
 import pytest
@@ -476,6 +477,132 @@ def test_rope_quant_graph(
     assert torch.count_nonzero(actual[:, 0]) == 0
     if rows > 1:
         assert torch.count_nonzero(actual[0]) == 0
+
+
+@pytest.mark.parametrize(
+    "batch,queries,topk,block,fmt,output_scale",
+    [
+        # Prefill with capacity 256 (register stores on SM103/SM107, the
+        # staged tile on SM100) and a staged-tile decode list.
+        (1, 161, 64, 128, "fp32", 1.0),
+        (64, 1, 513, 32, "ue8m0", 1.0),
+        # A huge output scale on an all-zero row overflows the folded
+        # multiplier; the quantizer must fall back to the unfolded order.
+        (1, 161, 64, 128, "fp32", 1e37),
+        (64, 1, 513, 32, "ue8m0", 1e37),
+        # Row scales near the 2**100 guard bound.
+        (1, 161, 64, 128, "fp32", 1e33),
+    ],
+)
+def test_rope_quant_fold_matches_unfolded(
+    batch, queries, topk, block, fmt, output_scale, monkeypatch
+):
+    """Folding the row normalization into the quantizer keeps every block scale.
+
+    The planner folds only on SM107; forcing both settings covers the folded
+    epilogue on every SM10x device. UE8M0 scales are powers of two, so the
+    folded data is bitwise equal; FP32 scales may move a byte by one code.
+    """
+    tune = mla_sparse.tune_dsv4_pro_2cta_schedule
+    torch.manual_seed(511)
+    heads, extra_topk = 128, 128
+    rows = batch * queries
+    q = (torch.randn(batch, queries, heads, 512, device="cuda") * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    kv = (torch.randn(1024, 1, 512, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    extra = (torch.randn(256, 1, 512, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    indices = torch.randint(1024, (rows, topk), device="cuda", dtype=torch.int32)
+    extra_indices = torch.randint(
+        256, (rows, extra_topk), device="cuda", dtype=torch.int32
+    )
+    lengths = torch.full((rows,), topk, device="cuda", dtype=torch.int32)
+    extra_lengths = torch.full((rows,), extra_topk, device="cuda", dtype=torch.int32)
+    lengths[0], extra_lengths[0] = 0, 0
+    # Row 1 attends to one all-zero KV row only: its output is exactly zero.
+    kv[0].zero_()
+    indices[1, 0], lengths[1], extra_lengths[1] = 0, 1, 0
+    positions = (torch.arange(rows, device="cuda", dtype=torch.int32) * 3 + 19).view(
+        batch, queries
+    )
+    theta = torch.randn(rows * 3 + 64, 32, device="cuda")
+    cos_sin = torch.cat((theta.cos(), theta.sin()), -1).contiguous()
+
+    forced_plans = []
+
+    def run(fold):
+        def forced(profile, **kwargs):
+            tuned = tune(profile, **kwargs)
+            if (
+                tuned.family == "2cta"
+                and tuned.split_kv == 1
+                and kwargs["fused_output_quant"]
+                and kwargs["q_is_fp8"]
+            ):
+                tuned = dataclasses.replace(tuned, fold_output_norm=fold)
+                forced_plans.append(fold)
+            return tuned
+
+        monkeypatch.setattr(mla_sparse, "tune_dsv4_pro_2cta_schedule", forced)
+        wrapper = BatchSparseMLADecodePagedTSWrapper()
+        wrapper.plan(
+            "cuda",
+            batch,
+            heads,
+            max_topk=topk,
+            max_extra_topk=extra_topk,
+            max_q_len=queries,
+            q_dtype=torch.float8_e4m3fn,
+            output_quant_block_size=block,
+            out_scale_format=fmt,
+            num_output_groups=heads // 8,
+        )
+        metadata = prepare_sparse_mla_indices(
+            wrapper,
+            q,
+            kv,
+            indices,
+            lengths,
+            extra_kv_cache=extra,
+            extra_indices=extra_indices,
+            extra_lengths=extra_lengths,
+        )
+        output, scales = wrapper.run(
+            q,
+            kv,
+            **metadata,
+            extra_kv_cache=extra,
+            token_positions=positions,
+            cos_sin_cache=cos_sin,
+            softmax_scale=512**-0.5,
+            output_scale=output_scale,
+        )[:2]
+        # The kernel gate (FP8 split schedule) must keep the forced setting.
+        cfg = wrapper.state["compile_spec"].kernel.make_config()
+        assert cfg.fold_output_norm is fold
+        return output.clone(), scales.clone()
+
+    ref_output, ref_scales = run(False)
+    output, scales = run(True)
+    # The empty row and the all-zero row stay exactly zero (no NaN from
+    # 0 * inf).
+    for result in (ref_output, output):
+        assert not torch.any(result[:2].view(torch.uint8) & 0x7F)
+    # Both runs planned the H128 2CTA fused-output kernel, so the flag applied.
+    assert False in forced_plans and True in forced_plans
+    # The public scale view is strided; compare the stored values bitwise.
+    assert torch.equal(
+        scales.contiguous().view(torch.uint8), ref_scales.contiguous().view(torch.uint8)
+    )
+    codes = output.view(torch.uint8).to(torch.int16)
+    ref_codes = ref_output.view(torch.uint8).to(torch.int16)
+    if fmt == "ue8m0":
+        assert torch.equal(codes, ref_codes)
+    else:
+        # Same sign; at most one E4M3 code apart (sign-magnitude encoding).
+        assert torch.equal(codes >> 7, ref_codes >> 7)
+        assert int(((codes & 127) - (ref_codes & 127)).abs().max()) <= 1
+        assert float((codes != ref_codes).float().mean()) < 1e-4
 
 
 def _plan_with_deferred_compilation(wrapper, *args, **kwargs):

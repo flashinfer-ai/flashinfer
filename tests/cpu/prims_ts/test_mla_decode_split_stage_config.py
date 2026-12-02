@@ -95,6 +95,7 @@ def plan_rules(**kwargs):
         max_q_len=1,
         capacity=256,
         packed_query=False,
+        output_block_size=128,
     )
     return tune_dsv4_pro_2cta_schedule(profile, **{**base, **kwargs})
 
@@ -137,3 +138,42 @@ def test_dsv4_pro_schedule_rules(kwargs, registers, stages):
     profile = plan_rules(**kwargs)
     assert profile.quantized_output_from_registers is registers
     assert (profile.k_pipeline_stages, profile.kv_pipeline_stages) == stages
+
+
+# HCA decode 8K: SWA 128 + 64 compressed rows -> capacity 256.
+FUSED_DECODE = dict(fused_output_quant=True, capacity=256, max_q_len=1)
+
+
+@pytest.mark.parametrize(
+    "kwargs,fold",
+    [
+        # SM107 folds the row normalization into the fused quantizer on the
+        # register-store path only.
+        ({**HCA_PREFILL, "compute_capability": (10, 7)}, True),
+        ({**HCA_PREFILL, "compute_capability": (10, 7), "max_q_len": 9}, True),
+        # The staged tile keeps the separate normalization.
+        ({**FUSED_DECODE, "compute_capability": (10, 7)}, False),
+        ({**HCA_PREFILL, "compute_capability": (10, 7), "capacity": 384}, False),
+        (
+            {**HCA_PREFILL, "compute_capability": (10, 7), "packed_query": True},
+            False,
+        ),
+        # Measured with 128-value quantization blocks only.
+        (
+            {**HCA_PREFILL, "compute_capability": (10, 7), "output_block_size": 32},
+            False,
+        ),
+        # Measured on SM107 only; BF16 outputs have no quantizer.
+        (HCA_PREFILL, False),
+        (
+            {
+                **HCA_PREFILL,
+                "compute_capability": (10, 7),
+                "fused_output_quant": False,
+            },
+            False,
+        ),
+    ],
+)
+def test_dsv4_pro_fold_output_norm(kwargs, fold):
+    assert plan_rules(**kwargs).fold_output_norm is fold
