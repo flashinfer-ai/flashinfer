@@ -14,7 +14,6 @@ import argparse
 import functools
 from importlib.metadata import version
 import json
-import os
 from pathlib import Path
 import random
 import subprocess
@@ -61,11 +60,10 @@ def _make_calls(m, n, k, backends):
     stage1 = torch.empty((m, n), dtype=torch.bfloat16, device=device)
     stage2 = torch.empty((m, k), dtype=torch.bfloat16, device=device)
     workspace = torch.empty(SINGLE_KERNEL_TMP_SIZE, dtype=torch.uint8, device=device)
-    runner = get_gemm_sm120_module_cutlass_fp4().cutlass_fp4_gemm_runner()
+    cutlass = get_gemm_sm120_module_cutlass_fp4()
+    runner = cutlass.cutlass_fp4_gemm_runner()
     fixed_args = [*inputs, stage1.dtype, stage1, 16, True, workspace]
-    # The unswapped, non-Stream-K CtaShape128x128x64B config. The table
-    # omits four narrow tiles on Windows, each with four tactics.
-    fixed_tactic = 1 if os.name == "nt" else 17
+    fixed_tactic = cutlass.fp4_gemm_128x128x128_dp_tactic()
 
     def quantize_gelu(gemm):
         return flashinfer.nvfp4_quantize(

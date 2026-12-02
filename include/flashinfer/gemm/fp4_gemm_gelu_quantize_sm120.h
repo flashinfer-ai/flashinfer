@@ -31,6 +31,7 @@
 namespace flashinfer::gemm {
 
 static __global__ void clear_fp4_scale_tail(uint32_t* tail, int valid_rows) {
+  // Mirrors the row-major CUTLASS Sm1xxBlockScaledOutputConfig<16> layout.
   // Each 128x4 atom stores four 32-row planes interleaved in 4-byte words.
   const int row = threadIdx.x / 4 + (threadIdx.x % 4) * 32;
   if (row >= valid_rows) {

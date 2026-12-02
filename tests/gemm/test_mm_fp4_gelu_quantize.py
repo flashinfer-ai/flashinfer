@@ -51,6 +51,36 @@ def sm12x():
         pytest.skip("Requires an SM120 or SM121 GPU")
 
 
+@pytest.mark.parametrize(
+    "n,a_scale_rows,bias_dtype,a_byte_offset,error",
+    [
+        pytest.param(
+            65, 128, torch.bfloat16, 0, "N and K must be multiples of 64", id="n"
+        ),
+        pytest.param(
+            128, 127, torch.bfloat16, 0, "padded 128x4 storage shapes", id="scale-shape"
+        ),
+        pytest.param(
+            128, 128, torch.float16, 0, "bias must be a bfloat16", id="bias-dtype"
+        ),
+        pytest.param(128, 128, torch.bfloat16, 1, "16-byte aligned", id="alignment"),
+    ],
+)
+def test_mm_fp4_gelu_quantize_rejects_invalid_inputs(
+    sm12x, n, a_scale_rows, bias_dtype, a_byte_offset, error
+):
+    a_storage = torch.empty(64 + a_byte_offset, dtype=torch.uint8, device="cuda")
+    a = a_storage[a_byte_offset:].view(1, 64)
+    b = torch.empty((n, 64), dtype=torch.uint8, device="cuda").T
+    sa = torch.empty((a_scale_rows, 8), dtype=torch.uint8, device="cuda")
+    sb = torch.empty((128, 8), dtype=torch.uint8, device="cuda").T
+    bias = torch.empty(n, dtype=bias_dtype, device="cuda")
+    scalar = torch.ones(1, dtype=torch.float32, device="cuda")
+
+    with pytest.raises(ValueError, match=error):
+        flashinfer.mm_fp4_gelu_quantize(a, b, sa, sb, scalar, bias, scalar)
+
+
 def _quantize(x):
     scale = (2688.0 / x.float().abs().amax()).reshape(1)
     codes, scales = flashinfer.nvfp4_quantize(x, scale, nvfp4_4over6=None)

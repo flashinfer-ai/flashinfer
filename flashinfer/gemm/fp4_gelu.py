@@ -127,8 +127,10 @@ def mm_fp4_gelu_quantize(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Multiply dense NVFP4 operands, add bias, apply tanh-GELU, and emit NVFP4.
 
-    Requires an SM120 or SM121 GPU with NVFP4 support. M is positive and N
-    and K are positive multiples of 64. All tensors are on the same device.
+    Requires an SM120 or SM121 GPU with NVFP4 support. Runtime validation was
+    performed on SM120. SM121 was validated by cross-compilation only.
+    M is positive and N and K are positive multiples of 64.
+    All tensors are on the same device.
     The packed operands, block scales, and bias must be 16-byte aligned.
 
     Parameters
@@ -145,11 +147,14 @@ def mm_fp4_gelu_quantize(
         of shape ``(K // 16, round_up(N, 128))``.
     alpha : torch.Tensor
         Float32 tensor of shape (1,) multiplying the accumulator before bias and GELU.
+        For per-tensor NVFP4 quantization, use the reciprocal of the product of
+        the input and weight global scales.
     bias : torch.Tensor
         Contiguous bfloat16 vector of shape ``(N,)``.
     output_global_scale : torch.Tensor
         Positive, finite float32 tensor of shape (1,) with the same meaning as
-        ``a_global_sf`` in :func:`flashinfer.nvfp4_quantize`.
+        ``a_global_sf`` in :func:`flashinfer.nvfp4_quantize` with
+        ``per_token_activation=False``.
 
     Returns
     -------
@@ -160,8 +165,15 @@ def mm_fp4_gelu_quantize(
 
     Notes
     -----
-    GELU and quantization consume the FP32 accumulator with bias, so the
-    packed result can differ from a composition with BF16 staging. A partial
+    When feeding the output to a second per-tensor NVFP4 GEMM (FC2), pass
+    ``alpha=(output_global_scale * fc2_weight_global_scale).reciprocal()`` to
+    :func:`flashinfer.mm_fp4`, where ``fc2_weight_global_scale`` is the global
+    scale used when quantizing the FC2 weights.
+
+    The fused epilogue keeps the biased accumulator and GELU output in FP32,
+    so the packed result can differ from a composition with BF16 staging.
+    CUTLASS uses the hardware fast tanh approximation, which can also differ
+    at the bit level from PyTorch's ``gelu(approximate="tanh")``. A partial
     128-row tile uses a follow-up kernel to zero the scale padding.
     """
     return _mm_fp4_gelu_quantize(
