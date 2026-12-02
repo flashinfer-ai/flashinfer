@@ -89,7 +89,7 @@ RANGE_ROW_TOKENS = (
 # first key any row of the unit's row block sees, a lower bound of every row's visible keys (0: none known). The row body zeroes the
 # V rows below it (``blocks.mma.zero_v_outside``), as it zeroes those before the window start under the causal mode, which it
 # computes from the position (``blocks.mma.first_key``). key_ranges: the smallest of the first row's window start and the block's
-# range starts; key_set: the smallest first visible key of the block's tokens (``key_tiles``' third entry; 0 without it)
+# range starts; key_set: the smallest first visible key of the block's tokens (``build_plan``'s ``key_first``; 0 without it)
 MASK_SUFFIX = {
     MASK_CAUSAL: "",
     MASK_NON_CAUSAL: "_nc",
@@ -551,6 +551,7 @@ def build_plan(
     *,
     mask_mode: str = MASK_CAUSAL,
     key_tiles: Optional[tuple] = None,
+    key_first: Optional[Sequence[int]] = None,
     ranges: Optional[Sequence[Sequence[int]]] = None,
 ) -> Plan:
     """``ranges`` (the ranged class, ``mask_mode="key_ranges"``): per packed query token its key range ``(a, b)`` -- the keys ``[a, b)`` of its request, within
@@ -581,9 +582,9 @@ def build_plan(
     ``"key_set"`` (the explicit-key-set class) -- a row block spans its request's tiles ``[0, ceil(kv_len / T))``, or with
     ``key_tiles = (first, last)`` (per query token of the batch, in packed order: the first and the last tile holding a visible
     key of the token, ``first > last`` for a token without one) the tiles from the block's smallest ``first`` to its largest
-    ``last``; a block without a visible key walks one tile (its rows end with ``l = +0`` and store ``+0``). An optional third
-    entry, per token its first visible key (``kv_len`` for a token without one), gives the block's units their ``F_KEY_LO`` (its
-    smallest over the block's tokens; 0 without it). ``window_left`` is not
+    ``last``; a block without a visible key walks one tile (its rows end with ``l = +0`` and store ``+0``). ``key_first`` (read
+    with ``key_tiles``, in the same order): per token its first visible key (``kv_len`` for a token without one), which gives the
+    block's units their ``F_KEY_LO`` (its smallest over the block's tokens; 0 without it). ``window_left`` is not
     read (the caller folds the window into the key sets); a request may have more query tokens than keys, and needs at least one
     key."""
     assert merge in ("auto", "fixup", "inkernel"), merge
@@ -591,6 +592,9 @@ def build_plan(
     non_causal = mask_mode == MASK_NON_CAUSAL
     assert (ranges is not None) == (mask_mode == MASK_KEY_RANGES), (
         "the key_ranges mode plans with the tokens' ranges, the other modes without"
+    )
+    assert key_first is None or key_tiles is not None, (
+        "key_first is read with key_tiles, the summary it belongs to"
     )
     assert not (small_swap and keys_are_data(mask_mode)), (
         "the Swaps body runs the causal and the non-causal mode alone"
@@ -650,8 +654,8 @@ def build_plan(
                     first = min(key_tiles[0][a : a + ntok])
                     last = max(key_tiles[1][a : a + ntok])
                     tile_lo, tile_hi = (first, last + 1) if last >= first else (0, 1)
-                    if last >= first and len(key_tiles) > 2:
-                        key_lo = min(key_tiles[2][a : a + ntok])
+                    if last >= first and key_first is not None:
+                        key_lo = min(key_first[a : a + ntok])
                 chunk_lo, chunk_hi = tile_lo // (C // T), -(-tile_hi // (C // T))
             for h in range(Hkv):
                 tiles.append(

@@ -1421,10 +1421,10 @@ def plan_attention(
         grid=config.grid,
         grid_search=planner_grid_search(device),
         mask_mode=mask_mode,
-        key_tiles=(
-            (key_sets.tile_first, key_sets.tile_last)
-            + ((key_sets.key_first,) if key_sets.key_first is not None else ())
-        )
+        key_tiles=(key_sets.tile_first, key_sets.tile_last)
+        if key_sets is not None and key_sets.tile_first is not None
+        else None,
+        key_first=key_sets.key_first
         if key_sets is not None and key_sets.tile_first is not None
         else None,
         ranges=host_ranges,

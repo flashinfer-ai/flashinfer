@@ -8827,7 +8827,7 @@ def test_mask_mode_is_keyword_only_at_every_kernel_facing_signature():
         (fixup.kernel_name, ("mask_mode", "sinks", "fixed")),
         (fixup.get_fixup.__wrapped__, ("mask_mode", "sinks", "fixed")),
         (fixup.SplitKVFixup.__init__, ("mask_mode", "sinks", "fixed")),
-        (P.build_plan, ("mask_mode", "key_tiles", "ranges")),
+        (P.build_plan, ("mask_mode", "key_tiles", "key_first", "ranges")),
         (P.build_array_plan, ("mask_mode",)),
         (engine.FixedLaunch.__init__, ("mask_mode",)),
         (engine.workspace_bytes, ("mask_mode", "ranges")),

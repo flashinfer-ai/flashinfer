@@ -256,9 +256,9 @@ def test_planner_gives_each_unit_the_first_key_its_rows_see():
     """Field 15 under the two modes whose keys are data (``F_KEY_LO``; ``F_NPAGES`` under the others, the Swaps body's): the
     first key any row of the unit's row block sees, below which the row body zeroes the V rows of the unit's first tile (a NaN
     the caller left there would reach P V as +0 * NaN). Key ranges: the first row's window start or a smaller range start of the
-    block; key sets: the smallest first visible key of the block's rows (``pack_key_sets``' third summary entry); 0 when no
-    bound is known: no window, no summary, a block without a visible key, and the array planner of the fixed launches, which
-    reads nothing of the sets back."""
+    block; key sets: the smallest first visible key of the block's rows (``KeySets.key_first``, ``build_plan``'s ``key_first``);
+    0 when no bound is known: no window, no summary, a block without a visible key, and the array planner of the fixed launches,
+    which reads nothing of the sets back."""
     import numpy as np
 
     from flashinfer.attention.batch_invariant import engine
@@ -320,7 +320,7 @@ def test_planner_gives_each_unit_the_first_key_its_rows_see():
     kws = dict(Hq=32, Hkv=8, D=128, page=1, split_policy="fused", mask_mode="key_set")
     tiles = (ks.tile_first, ks.tile_last)
     full = P.build_plan(
-        [0, 70], [0, 1500], [1], key_tiles=tiles + (ks.key_first,), **kws
+        [0, 70], [0, 1500], [1], key_tiles=tiles, key_first=ks.key_first, **kws
     )
     got = {d[P.F_QTOK0]: d[P.F_KEY_LO] for d in full.desc}
     assert got == {0: 700, 32: 3, 64: 0}  # block 2 has no visible key
@@ -329,6 +329,8 @@ def test_planner_gives_each_unit_the_first_key_its_rows_see():
         P.build_plan([0, 70], [0, 1500], [1], **kws),
     ):
         assert all(d[P.F_KEY_LO] == 0 for d in plan.desc)
+    with pytest.raises(AssertionError, match="key_first is read with key_tiles"):
+        P.build_plan([0, 70], [0, 1500], [1], key_first=ks.key_first, **kws)
     # the array planner (fixed launches): no summary, and the same-shape shortcut keeps the 0
     arr = dict(mask_mode="key_set", vis_rows=np.array([3]))
     first = P.build_array_plan(np.array([70]), np.array([1500]), 32, 8, 128, **arr)
