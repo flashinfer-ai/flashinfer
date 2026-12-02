@@ -111,8 +111,11 @@ def _new_pool(pool: torch.Tensor, key: _Key) -> "ExactPool":
         )
     from torch.multiprocessing.reductions import StorageWeakRef
 
-    for dead in {k[0] for k, (_, ref) in list(_POOLS.items()) if ref.expired()}:
-        _release(dead)
+    # keys only: building item tuples could start the collector, whose finalizers change the table
+    for k in list(_POOLS):
+        found = _POOLS.get(k)
+        if found is not None and found[1].expired():
+            _release(k[0])
     if pool.data_ptr() % 16:
         raise unsupported(
             CLASS,
@@ -152,11 +155,14 @@ def _new_pool(pool: torch.Tensor, key: _Key) -> "ExactPool":
     storage = pool.untyped_storage()
     if not any(k[0] == key[0] for k in (*list(_POOLS), *list(_RETIRED))):
         weakref.finalize(storage, _release, key[0])
-    _POOLS[key] = (ep, StorageWeakRef(storage))
-    return ep
+    # the first registration stays: a finalizer run during this creation may have made one
+    return _POOLS.setdefault(key, (ep, StorageWeakRef(storage)))[0]
 
 
 class ExactPool:
+    #: The verify record, allocated by the first verify on the pool.
+    record: Optional["VerifyRecord"] = None
+
     def __init__(self, pool: torch.Tensor) -> None:
         S, HV = int(pool.shape[0]), int(pool.shape[1])
         dev = pool.device
@@ -177,8 +183,6 @@ class ExactPool:
             self.update_rows = zeros(S, HV, CHUNK, HEAD_DIM)
             self.l_rows = zeros(S, HV, CHUNK, CHUNK)
         _filled(dev)
-        #: The verify record, allocated by the first verify on the pool.
-        self.record: Optional[VerifyRecord] = None
 
     def mutable(self) -> Tuple[torch.Tensor, ...]:
         """The tensors a step may change besides the pool and the cached rows of the row it writes."""
@@ -324,7 +328,9 @@ class ExactPool:
                     "a verify or a settlement first run on a pool inside a CUDA graph capture",
                     "one eager verify on the pool before the capture",
                 )
-            self.record = VerifyRecord(self.slots, self.H, CHUNK, self.device)
+            rec = VerifyRecord(self.slots, self.H, CHUNK, self.device)
+            # the first record stays: a finalizer run during the allocation may have made and used one
+            self.__dict__.setdefault("record", rec)
         return self.record
 
     def settle(
