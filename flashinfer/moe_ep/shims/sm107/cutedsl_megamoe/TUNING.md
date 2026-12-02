@@ -512,16 +512,21 @@ rebuilding execution state. GenPhase keeps its existing workspace interface.
 
 ### Explicit decode scheduling
 
-GenPhase accepts `schedule_policy=('decode', None)` with
-`work_id_mode='atomic_counter'`. The second value is an optional positive FC1
-lead; `None` schedules all FC1 tiles of a stream before its FC2 tiles. Shared
-experts can use this schedule with separate BF16 reduction. Batch-invariant
-GenPhase and multirank N64 use grouped scheduling.
+GenPhase Decode uses the atomic work allocator. It supports uniform `(4, 1)`
+and `(2, 1)` clusters at N128 and N256. In `schedule_policy=("decode", lead)`,
+set the FC1 lead to an integer from 0 to 65535 or use `None` to issue all
+FC1 tiles in a stream before its FC2 tiles. Shared experts can use Decode
+with separate BF16 reduction. Batch-invariant GenPhase and multirank N64
+use grouped scheduling.
 
 Select this schedule explicitly when comparing a provider integration that used
 it. Match `epi_flag_batches` too: `(1, 4)` and the default `(4, 2)` have different
 completion schedules. The automatic search tries `("decode", None)` on N128 and
 N256 in addition to grouped and phase-interleave.
+
+Set `knobs={"genphase_pusher_ctas": (43, 24)}` to use 43 communication
+pushers, including 24 for scales. The default is 27 pushers, including 8
+for scales. The default search does not vary these counts.
 
 ## Quantized combine selection
 

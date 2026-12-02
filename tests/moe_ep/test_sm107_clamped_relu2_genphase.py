@@ -143,6 +143,27 @@ def test_genphase_decode_schedule_validation():
     assert cfg_cls(**decode).schedule_policy == ("decode", None)
     shared = Sm107SharedExpertConfig(128)
     assert cfg_cls(**decode, shared_expert=shared).shared_expert == shared
+    for tile_n in (128, 256):
+        cga2 = {
+            **decode,
+            "cluster_shape_mn": (2, 1),
+            "mma_tiler_mnk": (256, tile_n, 128),
+            "schedule_policy": ("decode", 0),
+        }
+        assert cfg_cls(**cga2, shared_expert=shared).schedule_policy == ("decode", 0)
+    for lead in (-1, 65536, True):
+        with pytest.raises(ValueError, match="FC1 lead"):
+            cfg_cls(**{**decode, "schedule_policy": ("decode", lead)})
+    with pytest.raises(ValueError, match="positive"):
+        cfg_cls(**{**decode, "schedule_policy": ("phase_interleave", 0)})
+    with pytest.raises(ValueError, match="uniform cluster"):
+        cfg_cls(
+            **{
+                **decode,
+                "schedule_policy": ("phase_interleave", None),
+                "cluster_shape_mn": (2, 1),
+            }
+        )
     distributed = cfg_cls(**{**decode, "world_size": 2}, shared_expert=shared)
     candidates = [
         knobs
