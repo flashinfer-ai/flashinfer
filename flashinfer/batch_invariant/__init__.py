@@ -5,7 +5,7 @@
 The package holds the engine of the batch-invariant kernels (the canonical reduction plan, the floating-point interface
 ``fp_interface`` in its symbolic and device backends, the term language and its fingerprints) and the Lean project that
 proves the engine's reduction orders; each kernel class lives next to its FlashInfer operator (``flashinfer/gemm/batch_invariant``) or, for the
-operators without a package of their own, in a subpackage here (``quantization``, ``sampling``, ``gdn``, ``kda``). ``README.md``
+operators without a package of their own, in a subpackage here (``quantization``, ``sampling``, ``gdn``, ``kda``, ``mla``). ``README.md``
 next to this file is the contract: the guarantee (R1-R4), the flag semantics, the tests and how to check the proofs.
 """
 
@@ -25,14 +25,17 @@ from .support import (
 class ClassInfo(NamedTuple):
     """A consistency class behind a FlashInfer API: its name, the fixed dimensions its fingerprint takes, the
     function computing the fingerprint from them, the optional dimensions (flags of the specification with a
-    default, such as a bias) the function also accepts, and a note the missing-dimension error carries (what the
-    fixed dimensions select, where a caller could expect a default)."""
+    default, such as a bias) the function also accepts, a note the missing-dimension error carries (what the
+    fixed dimensions select, where a caller could expect a default), and the waivers: pairs ``(flag, dim)`` of an optional
+    flag that, when set, names a class in which the fixed dimension ``dim`` is not a dimension (it is then not required,
+    and the function does not read it)."""
 
     name: str
     dims: tuple
     fingerprint: Callable[..., str]
     optional: tuple = ()
     note: str = ""
+    waived: tuple = ()
 
 
 def _mm_bf16_fingerprint(N: int, K: int, bias: bool = False) -> str:
@@ -95,14 +98,19 @@ def _gemm_fp8_nt_groupwise_fingerprint(
 def _attention_fingerprint(
     head_dim: int,
     causal: Optional[bool] = None,
+    custom_mask: bool = False,
     lse_base: Optional[str] = None,
     sinks: bool = False,
 ) -> str:
-    """The attention class at ``head_dim`` under a mask mode; ``None`` is the causal class (the decode wrapper's
-    ``is_causal=None``), never a truth value. ``lse_base`` / ``sinks`` name the class's LSE and sink members, which
-    exist in both modes with a receipt each."""
+    """The attention class at ``head_dim`` under a mask mode; ``causal=None`` is the causal class (the decode wrapper's
+    ``is_causal=None``), never a truth value. ``custom_mask=True`` names the explicit-key-set class a ``plan()`` with a custom
+    mask runs (the mask is data of that class: its values never enter the identifier); the mask replaces the position-derived
+    keys, so ``causal`` is not read with it, as ``plan()`` does not read it. ``lse_base`` / ``sinks`` name the class's LSE and
+    sink members: the causal and the non-causal class have both, the explicit-key-set class the LSE member alone."""
     from ..attention.batch_invariant.spec import (
+        MASK_KEY_SET,
         lse_fingerprint,
+        mask_fingerprint,
         sink_fingerprint,
         spec_fingerprint,
     )
@@ -111,6 +119,14 @@ def _attention_fingerprint(
         raise ValueError(
             f"sinks names the sink member of the class: True or False, got {sinks!r}"
         )
+    if custom_mask:
+        if sinks:
+            raise ValueError(
+                "the explicit-key-set class (custom_mask=True) has no sink member"
+            )
+        if lse_base is not None:
+            return lse_fingerprint(head_dim, lse_base, mask_mode=MASK_KEY_SET)
+        return mask_fingerprint(head_dim)
     causal = True if causal is None else bool(causal)
     if lse_base is not None:
         return lse_fingerprint(head_dim, lse_base, sinks, causal=causal)
@@ -123,8 +139,23 @@ def _attention_fingerprint(
 #: default mode.
 _PREFILL_CAUSAL_NOTE = (
     "`causal` selects one of the two attention classes -- causal=True the causal class, causal=False the non-causal "
-    "class -- and the wrapper's plan() defaults to causal=False"
+    "class -- and the wrapper's plan() defaults to causal=False (a plan with a custom mask runs a third class, named by "
+    "custom_mask=True, which does not read `causal`)"
 )
+
+
+def _attention_ranges_fingerprint(head_dim: int, lse_base: Optional[str] = None) -> str:
+    """The ranged attention class at ``head_dim`` (the causal keys united with one bidirectional key range per query token);
+    ``lse_base`` names its LSE member. The class has no sink member."""
+    from ..attention.batch_invariant.spec import (
+        MASK_KEY_RANGES,
+        lse_fingerprint,
+        spec_fingerprint,
+    )
+
+    if lse_base is not None:
+        return lse_fingerprint(head_dim, lse_base, mask_mode=MASK_KEY_RANGES)
+    return spec_fingerprint(head_dim, mask_mode=MASK_KEY_RANGES)
 
 
 def _mx_family(arch, op: str = "mm_mxfp8") -> str:
@@ -481,6 +512,59 @@ def _moe_mxfp4_fingerprint(
     )
 
 
+def _moe_mxfp4w8a_fingerprint(
+    H: int,
+    I: int,
+    top_k: int,
+    num_experts: int,
+    method: object = "Renormalize",
+    act: object = "swiglu",
+    params: Sequence[Optional[float]] = (),
+    gated: Optional[bool] = None,
+    arch=None,
+    n_group: Optional[int] = None,
+    topk_group: Optional[int] = None,
+) -> str:
+    """The mixed MXFP4-weight x MXFP8-activation MoE classes behind ``MoELayer`` with ``BatchInvariantFp4Config`` (the
+    MXFP4 x MXFP8 pair): the dimensions of :func:`_moe_class_terms` under the same bounds plus the architecture (the
+    instruction class of the dense mixed GEMM: the SM107 step folds 64 elements, the SM100 / SM103 one 32 and reads the
+    e2m1 weight in 128-element runs, so H and I are multiples of 128 there; ``arch`` as for ``mm_mxfp8_mxfp4``, the current
+    device by default)."""
+    from flashinfer.fused_moe.batch_invariant.api_fp4 import MXFP4W8A, check_shape_fp4
+    from flashinfer.fused_moe.batch_invariant.spec_mxfp4w8a import (
+        BLOCK,
+        granule_of,
+        spec_fingerprint_mxfp4w8a,
+    )
+
+    from ..gemm.batch_invariant.schedule import mx_class_for
+
+    fmt = mx_class_for("mxfp4w8a", _mx_family(arch, "fused_moe_mxfp4w8a"))
+    gran = granule_of(fmt)
+    for dim, value in (("H", H), ("I", I)):
+        if value <= 0 or value % gran:
+            raise ValueError(
+                f"fingerprint('fused_moe_mxfp4w8a'): {dim} {value} must be a positive multiple of {gran} on the {fmt} "
+                f"class (whole UE8M0 scale blocks of {BLOCK}; whole 128-element runs of the e2m1 weight on SM100 / SM103)"
+            )
+    rm, name, params, gated = _moe_class_terms(
+        "fused_moe_mxfp4w8a",
+        top_k,
+        num_experts,
+        method,
+        act,
+        params,
+        gated,
+        n_group,
+        topk_group,
+    )
+    # the class's complete shape rule at the part's class (the layer's): a shape the runner refuses has no fingerprint
+    check_shape_fp4(MXFP4W8A, H, I, num_experts, top_k, bool(gated), fmt)
+    return spec_fingerprint_mxfp4w8a(
+        H, I, top_k, num_experts, rm, name, params, gated, fmt
+    )
+
+
 def _megamoe_bf16_fingerprint(
     hidden: int,
     intermediate: int,
@@ -502,6 +586,56 @@ def _megamoe_bf16_fingerprint(
         gate_up_clamp=gate_up_clamp,
         arch=_mx_family(arch, "megamoe_bf16"),
         **numerical_kwargs,
+    )
+
+
+def _moe_mxfp8_fingerprint(
+    H: int,
+    I: int,
+    top_k: int,
+    num_experts: int,
+    method: object = "Renormalize",
+    act: object = "swiglu",
+    params: Sequence[Optional[float]] = (),
+    gated: Optional[bool] = None,
+    n_group: Optional[int] = None,
+    topk_group: Optional[int] = None,
+    arch=None,
+) -> str:
+    """The MXFP8 x MXFP8 MoE classes behind ``MoELayer`` with ``BatchInvariantFp8BlockConfig`` under
+    ``QuantConfig(MXFP8, MXFP8)``: the dimensions of :func:`_moe_class_terms` (the routing method with ``DeepSeekV3``'s
+    groups, the activation with its scalars and gating) under the class's complete shape rule (the layer's: a shape the
+    runner refuses has no receipt) plus the architecture (the instruction class of the dense MXFP8 GEMM: the SM107 step
+    folds 64 elements, the SM100 / SM103 one 32; ``arch`` as for ``mm_mxfp8``, the current device by default)."""
+    from flashinfer.fused_moe.batch_invariant.api_mxfp8 import check_shape_mxfp8
+    from flashinfer.fused_moe.batch_invariant.spec_mxfp8 import (
+        BLOCK,
+        spec_fingerprint_mxfp8,
+    )
+
+    from ..gemm.batch_invariant.schedule import mx_class_for
+
+    for dim, value in (("H", H), ("I", I)):
+        if value <= 0 or value % BLOCK:
+            raise ValueError(
+                f"fingerprint('fused_moe_mxfp8'): {dim} {value} must be a positive multiple of {BLOCK} "
+                "(whole UE8M0 scale blocks: the class's e4m3 row alignment)"
+            )
+    rm, name, params, gated = _moe_class_terms(
+        "fused_moe_mxfp8",
+        top_k,
+        num_experts,
+        method,
+        act,
+        params,
+        gated,
+        n_group,
+        topk_group,
+    )
+    check_shape_mxfp8(H, I, num_experts, top_k, gated=gated)
+    fmt = mx_class_for("mxfp8", _mx_family(arch, "fused_moe_mxfp8"))
+    return spec_fingerprint_mxfp8(
+        H, I, top_k, num_experts, rm, name, params, gated, fmt
     )
 
 
@@ -775,19 +909,30 @@ CLASSES: Dict[str, ClassInfo] = {
         _attention_fingerprint,
         ("causal", "lse_base", "sinks"),
     ),
+    # a prefill plan with a custom mask runs the explicit-key-set class (`custom_mask=True`): a token's output depends on its own
+    # mask row (ANDed with the window), its head and its request's keys alone; `causal` is not a dimension of that class (the
+    # plan does not read it with a mask), so the receipt does not require it then. The decode wrapper takes no mask
     "BatchPrefillWithPagedKVCacheWrapper": ClassInfo(
         "attention.bf16",
         ("head_dim", "causal"),
         _attention_fingerprint,
-        ("lse_base", "sinks"),
+        ("custom_mask", "lse_base", "sinks"),
         note=_PREFILL_CAUSAL_NOTE,
+        waived=(("custom_mask", "causal"),),
     ),
     "BatchPrefillWithRaggedKVCacheWrapper": ClassInfo(
         "attention.bf16",
         ("head_dim", "causal"),
         _attention_fingerprint,
-        ("lse_base", "sinks"),
+        ("custom_mask", "lse_base", "sinks"),
         note=_PREFILL_CAUSAL_NOTE,
+        waived=(("custom_mask", "causal"),),
+    ),
+    # the ranged class: the same dataflow over the causal keys united with one bidirectional key range per query token (its
+    # own receipt: what a row may see is part of the class; a row without a range has the causal class's term and bits). The
+    # wrapper has one mask mode, so its receipt takes no `causal`
+    "BatchPrefillWithCausalBidirectionalRangesWrapper": ClassInfo(
+        "attention.bf16", ("head_dim",), _attention_ranges_fingerprint, ("lse_base",)
     ),
     # the unified MoE layer with `BatchInvariantFp8PerTensorConfig`: the same dimensions as `fused_moe`; the static per-tensor
     # scales are inputs of the class (their values never enter the identifier)
@@ -815,12 +960,29 @@ CLASSES: Dict[str, ClassInfo] = {
             "topk_group",
         ),
     ),
+    # the unified MoE layer with `BatchInvariantFp8BlockConfig` under `QuantConfig(MXFP8, MXFP8)` (the fp8-block backend
+    # groups the fp8 formats with block scales under one key, the pair selecting the classes): the bf16 classes' dimensions
+    # plus the architecture (the instruction class of the dense MXFP8 GEMM, as for mm_mxfp8)
+    "fused_moe_mxfp8": ClassInfo(
+        "moe.mxfp8",
+        ("H", "I", "top_k", "num_experts"),
+        _moe_mxfp8_fingerprint,
+        ("method", "act", "params", "gated", "arch", "n_group", "topk_group"),
+    ),
     # the MXFP4 x MXFP4 pair of the same backend (UE8M0 block scales on both operands: no global or per-token scale, no
     # static-intermediate class)
     "fused_moe_mxfp4": ClassInfo(
         "moe.mxfp4",
         ("H", "I", "top_k", "num_experts"),
         _moe_mxfp4_fingerprint,
+        ("method", "act", "params", "gated", "arch", "n_group", "topk_group"),
+    ),
+    # the unified MoE layer with `BatchInvariantFp4Config` (the MXFP4 x MXFP8 pair): the bf16 classes' dimensions plus the
+    # architecture (the instruction class of the dense mixed MXFP4 x MXFP8 GEMM, as for mm_mxfp8_mxfp4)
+    "fused_moe_mxfp4w8a": ClassInfo(
+        "moe.mxfp4w8a",
+        ("H", "I", "top_k", "num_experts"),
+        _moe_mxfp4w8a_fingerprint,
         ("method", "act", "params", "gated", "arch", "n_group", "topk_group"),
     ),
 }
@@ -924,15 +1086,40 @@ def fingerprint(op: str, **dims) -> str:
     optional: omitted or ``None`` is the causal class, as ``is_causal=None`` is in its ``plan()``, and a single-token decode
     step is the causal class whatever ``is_causal`` says. The sliding window (``window_left``) is a per-call input of the
     causal class, like the KV position: the receipt is the digest of the class's no-window sample row and covers windowed
-    calls too. The optional ``lse_base`` (``"log2"`` or ``"ln"``) names the LSE member the wrappers return with
+    calls too. The two prefill wrappers also take ``custom_mask=True``: a ``plan()`` with ``custom_mask`` /
+    ``packed_custom_mask`` runs the explicit-key-set class (``attn-bf16-d<D>-mask-*``), in which a token's visible keys are
+    its own mask row (ANDed with the window) instead of a range of its position or request. The mask replaces the
+    position-derived keys, so ``causal`` is neither required nor read with ``custom_mask=True`` (as ``plan()`` does not read it
+    with a mask). The mask is data of that class, like the KV position of the causal one: one receipt covers every mask; a mask
+    row whose visible keys (after the window) are a causal range gives the causal class's bits, and a row that sees every
+    key of its request (an all-ones mask row with no window cutting it) the non-causal class's.
+    ``BatchPrefillWithCausalBidirectionalRangesWrapper`` takes ``head_dim`` alone (it has one mask mode) and names the ranged
+    class (``attn-bf16-d<D>-br-*``): the same tiles, chunks, softmax step and merge over the causal keys united with the token's
+    bidirectional key range. The ranges and the two windows are per-call inputs like the KV position; a token without a
+    range has the causal class's term, so its bits are those of the three wrappers above, and a token whose range is its
+    request's whole key range has the non-causal class's.
+
+    >>> fingerprint("BatchPrefillWithPagedKVCacheWrapper", head_dim=128, custom_mask=True)  # doctest: +SKIP
+    'attn-bf16-d128-mask-...'
+
+    The optional ``lse_base`` (``"log2"`` or ``"ln"``) names the LSE member the wrappers return with
     ``return_lse=True`` -- ``add.rn(mul.rn(m, c), lg2.approx.ftz(l))`` of the row's final maximum and sum, times
     ``fp32(ln 2)`` in base e -- with its own receipt per head dim, mode and base; the receipt without it is the attention
     output's and does not depend on whether the LSE is requested. The optional ``sinks=True`` names the sink member, the
     class of a call with attention sinks (one more merge per row, of its final state with a virtual key of the head's sink
     logit: ``attn-bf16-d<D>-sink-...``, and with ``lse_base`` the LSE that includes the sink); the sink values are per-call
-    inputs, and the receipts without ``sinks`` are those of calls without sinks. Both members exist in both mask modes;
-    the mode precedes the members in the name (``attn-bf16-d<D>-nc-lse-<base>-...``, ``attn-bf16-d<D>-nc-sink-...``,
+    inputs, and the receipts without ``sinks`` are those of calls without sinks. The LSE member exists under all four mask
+    modes (``custom_mask=True`` and the ranges wrapper take ``lse_base`` too); the sink member exists under the causal and the
+    non-causal mode only (``custom_mask=True`` with ``sinks=True`` raises, and the ranges wrapper takes no ``sinks``).
+    The mode precedes the members in the name (``attn-bf16-d<D>-nc-lse-<base>-...``, ``attn-bf16-d<D>-nc-sink-...``,
     ``attn-bf16-d<D>-nc-sink-lse-<base>-...``).
+
+    ``trtllm_batch_decode_with_kv_cache_mla`` and ``trtllm_prefill_with_kv_cache_mla`` (sparse MLA on SM100 / SM103 /
+    SM107) take the Q / KV ``dtype`` (``torch.float8_e4m3fn`` or ``torch.bfloat16``) and ``head_dim`` (576 for RoPE rows,
+    512 for NoPE rows): the classes ``mla.sparse.<dtype>.d<head_dim>`` are a two-CTA sparse MLA kernel on one pinned
+    schedule whose sources the classes own (``flashinfer/batch_invariant/mla/kernel``), and the receipt digests that
+    schedule, those sources and the installed ``nvidia-cutlass-dsl`` version. The head count, the list width, the batch
+    and the call shape (prefill, chunk, decode, multi-token) are not dimensions.
 
     >>> fingerprint("mm_bf16", N=4096, K=4096)  # doctest: +SKIP
     'gemm-bf16-kfold-...'
@@ -979,7 +1166,8 @@ def fingerprint(op: str, **dims) -> str:
             f"fingerprint({op!r}) takes the fixed dimensions {list(info.dims)} and the optional {list(info.optional)}, not {unknown}"
         )
     # a fixed dimension has no default: one passed as None is as missing as one left out
-    missing = [d for d in info.dims if dims.get(d) is None]
+    waived = {d for flag, d in info.waived if dims.get(flag)}
+    missing = [d for d in info.dims if dims.get(d) is None and d not in waived]
     if missing:
         raise TypeError(
             f"fingerprint({op!r}) needs the fixed dimensions {missing}"
@@ -1002,7 +1190,27 @@ def class_name(op: str) -> str:
     return info.name
 
 
+#: The attention wrappers that accept ``use_cuda_graph=True`` together with ``batch_invariant=True`` (class names of
+#: :mod:`flashinfer`): the wrapper is built over persistent ``paged_kv_*`` buffers, ``run()`` is captured once and a
+#: ``plan()`` (for the decode wrapper also :func:`flashinfer.decode.fast_decode_plan`) before every replay refreshes what the
+#: captured launch follows, within the shape fixed at construction and at the first plan (the batch size and
+#: ``q_len_per_req`` of the decode wrapper; the request slots and the row capacity of the prefill wrapper) -- the contract
+#: stated in each wrapper's docstring. A wrapper that is not listed refuses the flag. Engines test membership here; how a
+#: listed wrapper holds its buffers (``bind_graph_buffers`` and the like) is private and may change.
+ATTENTION_CUDA_GRAPH_WRAPPERS = (
+    "BatchDecodeWithPagedKVCacheWrapper",
+    "BatchPrefillWithPagedKVCacheWrapper",
+)
+
+#: The wrappers among ``ATTENTION_CUDA_GRAPH_WRAPPERS`` that also take custom masks under ``use_cuda_graph=True`` with
+#: ``batch_invariant=True``: built with ``custom_mask_buf`` / ``mask_indptr_buf``, every ``plan(custom_mask=...)`` before a
+#: replay brings the batch's mask (the tree-verify step of speculative decoding). A wrapper that is not listed refuses a
+#: mask buffer, or a mask, in that mode. Engines test membership here.
+ATTENTION_CUDA_GRAPH_CUSTOM_MASK_WRAPPERS = ("BatchPrefillWithPagedKVCacheWrapper",)
+
 __all__ = [
+    "ATTENTION_CUDA_GRAPH_CUSTOM_MASK_WRAPPERS",
+    "ATTENTION_CUDA_GRAPH_WRAPPERS",
     "CLASSES",
     "ClassInfo",
     "BatchInvariantUnsupportedError",
@@ -1018,7 +1226,10 @@ from .kda.classes import register as _register_kda  # noqa: E402
 from .quantization.classes import register as _register_quantization  # noqa: E402
 from .sampling.classes import register as _register_sampling  # noqa: E402
 
+from .mla.classes import register as _register_mla  # noqa: E402
+
 _register_quantization(CLASSES, ClassInfo)
 _register_sampling(CLASSES, ClassInfo)
 _register_gdn(CLASSES, ClassInfo)
 _register_kda(CLASSES, ClassInfo)
+_register_mla(CLASSES, ClassInfo)

@@ -1,9 +1,8 @@
 """Tests for the wheel index generator used by the release workflows.
 
-`scripts/infra/update_whl_index.py` is shared by `release.yml` (stable) and
-`nightly-release.yml` (nightly). The nightly workflow publishes artifacts even
-when the test suite fails and passes `--untested` in that case, so these tests
-cover upload times alongside the untested marker and the stable release path.
+`release.yml` and `nightly-release-dispatch.yml` both run
+`scripts/infra/update_whl_index.py`. If nightly tests fail, the workflow still
+publishes the wheels and passes `--untested` to the generator.
 """
 
 import hashlib
@@ -121,7 +120,7 @@ def test_default_row_has_no_marker(whl_index, tmp_path, monkeypatch):
 
 
 def test_untested_row_is_marked(whl_index, tmp_path, monkeypatch):
-    """Invoked through the CLI the way nightly-release.yml does on test failure."""
+    """Run the index generator as the nightly workflow does when tests fail."""
     dist = _make_dist(tmp_path)
     out = tmp_path / "whl"
     _run_cli(

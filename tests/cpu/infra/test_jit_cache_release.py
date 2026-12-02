@@ -369,11 +369,11 @@ def _workflow(name: str) -> dict:
     )
 
 
-@pytest.mark.parametrize("caller", ["release.yml", "nightly-release.yml"])
+@pytest.mark.parametrize("caller", ["release.yml", "nightly-release-dispatch.yml"])
 def test_release_workflows_share_build_pipeline(caller):
     """The wheel build lives once in release-build.yml; callers only publish."""
     jobs = _workflow(caller)["jobs"]
-    shared = "./.github/workflows/release-build.yml"
+    shared = "flashinfer-ai/flashinfer/.github/workflows/release-build.yml@main"
 
     assert jobs["build"]["uses"] == shared
     # Builds moved into the shared workflow must not be redefined in a caller.
@@ -389,6 +389,7 @@ def test_release_build_workflow_defines_expected_jobs():
 
     assert {"ref", "repository", "dev_suffix", "wheel_version"} <= set(inputs)
     assert set(workflow["jobs"]) == {
+        "authorize",
         "setup",
         "build-flashinfer-python",
         "build-flashinfer-cubin",
@@ -428,8 +429,8 @@ def test_release_pr_dry_run_watches_shared_workflow():
     ("workflow_name", "tests_passed"),
     [
         ("release.yml", True),
-        ("nightly-release.yml", True),
-        ("nightly-release.yml", False),
+        ("nightly-release-dispatch.yml", True),
+        ("nightly-release-dispatch.yml", False),
     ],
 )
 def test_release_workflows_index_paginated_assets(
@@ -524,7 +525,7 @@ def test_release_workflows_index_paginated_assets(
     )
 
     index_root = work_dir / "flashinfer-whl"
-    if workflow_name == "nightly-release.yml":
+    if workflow_name == "nightly-release-dispatch.yml":
         index_root = index_root / "nightly"
     python_index = (index_root / "flashinfer-python" / "index.html").read_text(
         encoding="utf-8"
