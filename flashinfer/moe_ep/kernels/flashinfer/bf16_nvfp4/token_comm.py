@@ -388,6 +388,7 @@ class W4A16TokenComm(TokenInPullTokenBackPush):
             and hidden.iterator.alignment >= 16
         )
         chunk_stride = token_comm_args.sm_count * self.num_dispatch_threads
+        chunks_per_token: cutlass.Constexpr[int] = self.hidden_bytes // 16
         if cutlass.const_expr(vector_source and self.hidden_bytes % 32 == 0):
             both_32b_aligned = (
                 (
@@ -435,7 +436,6 @@ class W4A16TokenComm(TokenInPullTokenBackPush):
                         chunk += chunk_stride
                     cute.arch.fence_proxy("async.global")
             else:
-                chunks_per_token: cutlass.Constexpr[int] = self.hidden_bytes // 16
                 live_chunks = hidden.shape[0] * chunks_per_token
                 chunk = cta_linear_id * self.num_dispatch_threads + dispatch_thread
                 if chunk < live_chunks:
@@ -461,7 +461,6 @@ class W4A16TokenComm(TokenInPullTokenBackPush):
                         chunk += chunk_stride
                     cute.arch.fence_proxy("async.global")
         else:
-            chunks_per_token: cutlass.Constexpr[int] = self.hidden_bytes // 16
             live_chunks = hidden.shape[0] * chunks_per_token
             chunk = cta_linear_id * self.num_dispatch_threads + dispatch_thread
             if chunk < live_chunks:
@@ -500,14 +499,14 @@ class W4A16TokenComm(TokenInPullTokenBackPush):
         # 4 warps finish staging hidden rows before active warps publish via
         # dispatch_barrier, and match dispatch_prep's active_dispatch_warps
         # ownership for topk_idx/topk_weights.
+        tokens_per_warp: cutlass.Constexpr[int] = 32 // self.num_topk
+        active_lanes: cutlass.Constexpr[int] = tokens_per_warp * self.num_topk
         if cutlass.const_expr(self.active_dispatch_warps < self.num_dispatch_warps):
             cute.arch.barrier(
                 barrier_id=3,
                 number_of_threads=self.num_dispatch_threads,
             )
             if local_warp_idx < Int32(self.active_dispatch_warps):
-                tokens_per_warp: cutlass.Constexpr[int] = 32 // self.num_topk
-                active_lanes: cutlass.Constexpr[int] = tokens_per_warp * self.num_topk
                 base_token_for_warp = (
                     cta_linear_id * self.active_dispatch_warps + local_warp_idx
                 ) * tokens_per_warp
@@ -536,8 +535,6 @@ class W4A16TokenComm(TokenInPullTokenBackPush):
         else:
             # Match dispatch_prep's ownership exactly: each lane later reads its
             # own staged IDs, so preparation needs no additional grid rendezvous.
-            tokens_per_warp: cutlass.Constexpr[int] = 32 // self.num_topk
-            active_lanes: cutlass.Constexpr[int] = tokens_per_warp * self.num_topk
             base_token_for_warp = (
                 cta_linear_id * self.num_dispatch_warps + local_warp_idx
             ) * tokens_per_warp
