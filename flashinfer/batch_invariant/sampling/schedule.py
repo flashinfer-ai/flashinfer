@@ -440,6 +440,16 @@ def default_config(
     return _rule(int(N), int(M), int(elem_bytes), int(sm_count), bool(row_output))
 
 
+def shared_default_config(
+    N: int, M: int, elem_bytes: int, sm_count: int, row_output: bool = True
+) -> LSEConfig:
+    """The class's general rule restricted to the shared space :func:`all_valid_configs`: :func:`default_config` without
+    the lse-only rules (the long rows' re-reading clusters, which are not members of the shared space, and the B200
+    class's throughput picks). This is the pick another kernel's dispatcher may borrow -- the draw's does -- so that a
+    change of the lse rules never moves that kernel's pick."""
+    return _rule(int(N), int(M), int(elem_bytes), int(sm_count), bool(row_output), True)
+
+
 # The B200-class parts in the throughput regime (the 2026-12-01 whole-space sweep on the B200 at 256 .. 16384 rows x {49155,
 # 128256, 131072, 151643, 151936} x bf16 / f32, every member timed, CUPTI kernel time with L2 flushed). The parts disagree
 # physically here, so the rule is keyed by the SM count: the B200's 126 MB L2 holds a wave of re-read rows up to ~256 KB, so its
@@ -611,7 +621,12 @@ def _rule_spaces(N: int, elem_bytes: int):
 
 @functools.lru_cache(maxsize=65536)
 def _rule(
-    N: int, M: int, elem_bytes: int, sm: int, row_output: bool = True
+    N: int,
+    M: int,
+    elem_bytes: int,
+    sm: int,
+    row_output: bool = True,
+    shared_only: bool = False,
 ) -> LSEConfig:
     vec = max_vec_elems(N, elem_bytes)
     Kp = padded_blocks(N)
@@ -660,13 +675,17 @@ def _rule(
                 return cand
             C //= 2
     else:
-        cand = _rule_tp_long(N, elem_bytes, row_output, vec, Kp, sm, full_space)
-        if cand is not None:
-            return cand
-        if sm < B200_FAMILY_SM_MAX:
-            cand = _rule_b200_tp(N, elem_bytes, row_output, vec, Kp, row_bytes, space)
+        if not shared_only:
+            # the lse-only rules (never part of the pick other kernels' dispatchers borrow)
+            cand = _rule_tp_long(N, elem_bytes, row_output, vec, Kp, sm, full_space)
             if cand is not None:
                 return cand
+            if sm < B200_FAMILY_SM_MAX:
+                cand = _rule_b200_tp(
+                    N, elem_bytes, row_output, vec, Kp, row_bytes, space
+                )
+                if cand is not None:
+                    return cand
         share = ROW_OUT_SHARE if row_output else ROW_SCALAR_SHARE
         C = min(TP_MAX_CLUSTER, max(1, pow2ceil(-(-row_bytes // share))))
         if (Kp - num_blocks(N)) > TP_PAD_MAX * Kp:

@@ -635,6 +635,57 @@ def test_b200_odd_rows_under_the_long_row_rule():
                         ), (N, M, eb, sm, ro)
 
 
+def test_shared_default_config_is_the_rule_without_the_lse_only_rules():
+    """``shared_default_config`` -- the pick another kernel's dispatcher may borrow (the draw's does) -- is
+    ``default_config`` without the lse-only rules: always a member of the shared space, equal to ``default_config`` in the
+    latency regime (which those rules do not touch), and pinned at the picks the rule returned before the lse-only rules
+    existed. Where the long-row rule picks a re-reading cluster, that pick is not a member of the shared space."""
+    for sm in (148, 204):
+        for N in (1000, 4097, 32000, 49155, 128256, 151643, 151936, 262144, 1000000):
+            for eb in (2, 4):
+                shared = set(C.all_valid_configs(N, eb))
+                for M in (1, 8, 64, sm - 1, sm, 1024, 4096):
+                    for ro in (True, False):
+                        c = C.shared_default_config(N, M, eb, sm, ro)
+                        assert c in shared, (N, M, eb, sm, ro, c.describe())
+                        if sm > M:
+                            assert c == C.default_config(N, M, eb, sm, ro), (
+                                N,
+                                M,
+                                eb,
+                                sm,
+                                ro,
+                            )
+    pins = {  # (N, elem_bytes, row output) -> the pick at rows >= SMs, the same on both part classes
+        (151936, 4, True): "T1024_R1_V4_RR",
+        (151936, 4, False): "T512_R1_V4_RR",
+        (151936, 2, True): "T1024_R1_V8_RR",
+        (128256, 4, True): "T256_R1_V4_C4",
+        (128256, 4, False): "T128_R1_V4_C8",
+        (128256, 2, False): "T128_R1_V8_C4",
+        (151643, 4, True): "T1024_R1_V1_RR",
+        (49155, 4, True): "T256_R1_V1_C2",
+        (262144, 4, True): "T256_R1_V4_C8",
+        (262144, 2, False): "T128_R1_V8_C8",
+        (65536, 2, True): "T256_R1_V8",
+    }
+    for sm in (148, 204):
+        for (N, eb, ro), want in pins.items():
+            for M in (sm, 1024, 4096):
+                assert C.shared_default_config(N, M, eb, sm, ro).describe() == want, (
+                    N,
+                    eb,
+                    ro,
+                    M,
+                    sm,
+                )
+    lse = C.default_config(151936, 4096, 4, 148, True)
+    assert lse.stage == "reread" and lse.cluster > 1
+    assert lse not in set(C.all_valid_configs(151936, 4)) and lse in set(
+        C.lse_valid_configs(151936, 4)
+    )
+
+
 def test_unsupported_inputs_raise_before_any_kernel():
     x = torch.zeros(4, 64, dtype=torch.bfloat16)
     with pytest.raises(bi.BatchInvariantUnsupportedError, match="lse.row"):
