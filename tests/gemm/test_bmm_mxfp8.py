@@ -332,6 +332,62 @@ def test_bmm_mxfp8_cute_dsl_tuning_buckets_cover_kernel_reads():
             assert a_scale.infer_shape(((b, mb, k),)) >= b * mb * ((k + 127) // 128 * 4)
 
 
+def test_bmm_mxfp8_cudnn_autotune_a_scale_covers_profiled_m(monkeypatch):
+    # Autotuning profiles M buckets above the caller's M; each profiling launch
+    # must get an A_scale as long as the cuDNN graph reads for the bucket's M.
+    if get_compute_capability(torch.device("cuda"))[0] != 10:
+        pytest.skip("bmm_mxfp8 cudnn backend requires SM10x.")
+    if not gemm_base.CUDNN_AVAILABLE:
+        pytest.skip("cuDNN is not available.")
+    launches = []
+    caller_calls = []
+    make_runner = gemm_base._cudnn_gemm_mxfp8_runner  # pyright: ignore[reportPrivateUsage]
+
+    def make_recording_runner():
+        runner = make_runner()
+        forward = runner.forward
+
+        def record(inputs, *args, **kwargs):
+            launches.append((tuple(inputs[0].shape), inputs[2].numel()))
+            # On the call made with the caller's tensors, input 2 is the caller's A_scale.
+            if inputs[0] is a:
+                assert inputs[2] is a_scale
+                caller_calls.append(inputs[0].shape)
+            return forward(inputs, *args, **kwargs)
+
+        runner.forward = record
+        return runner
+
+    monkeypatch.setattr(gemm_base, "_cudnn_gemm_mxfp8_runner", make_recording_runner)
+
+    b, m, n, k = 1, 1, 256, 256
+    a = torch.randn(b, m, k, device="cuda").to(torch.float8_e4m3fn)
+    weight = torch.randn(b, n, k, device="cuda").to(torch.float8_e4m3fn)
+    a_scale = torch.full((128 * k // 32,), 127, dtype=torch.uint8, device="cuda")
+    b_scale = torch.full((b * n * k // 32,), 127, dtype=torch.uint8, device="cuda")
+    gemm_base.AutoTuner.get().clear_cache()  # tune afresh, not from an earlier test's entry
+    with autotune(True, tuning_buckets=(1, 1000)):
+        bmm_mxfp8(
+            a,
+            weight.transpose(-2, -1),
+            a_scale,
+            b_scale,
+            torch.bfloat16,
+            backend="cudnn",
+        )
+    # With b == 1, mxfp8_quantize's swizzled scale for an A of the profiled shape
+    # is as long as the A_scale the cuDNN graph reads for that M.
+    needs = {
+        shape: mxfp8_quantize(
+            torch.zeros(shape, device="cuda", dtype=torch.bfloat16), True
+        )[1].numel()
+        for shape, _ in launches
+    }
+    assert caller_calls
+    assert any(shape[1] == 1000 for shape, _ in launches)
+    assert all(have >= needs[shape] for shape, have in launches), (launches, needs)
+
+
 @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_bmm_mxfp8_cute_dsl_autotune_modes(out_dtype):
     """autotune(True) and autotune_v2(mode="tune"), which also races tactic -1 at every M
