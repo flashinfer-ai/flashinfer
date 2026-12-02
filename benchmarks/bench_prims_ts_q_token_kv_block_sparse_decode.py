@@ -25,8 +25,9 @@ wrapper on identical block ids and page tables:
 
 ``--refcheck`` compares every arm with an FP32 reference over the selected
 tokens; the ``fp8kv`` arm must also match the ``bf16`` arm planned on the
-upcast E4M3 cache within ``UPCAST_MAX_ULPS`` BF16 ulps. The sweep always
-finishes; any comparison out of tolerance makes the script exit with status 1.
+upcast E4M3 cache within two BF16 ulps of the largest ``bf16`` output
+(``UPCAST_MAX_ULPS``). A mismatch does not stop the sweep; any comparison out
+of tolerance makes the script exit with status 1 once the sweep ends.
 Timing uses ``bench_gpu_time`` (CUPTI when available) with the L2 flushed
 before every iteration, so back-to-back launches of these PDL kernels do not
 overlap in the measurement.
@@ -51,11 +52,14 @@ FP8 = torch.float8_e4m3fn
 # operands carry BF16 output rounding; the FP8-query arm also quantizes the
 # query and the probabilities.
 REFERENCE_TOLERANCE = {"bf16": 2e-2, "fp8kv": 2e-2, "fp8q": 5e-2}
-# The fp8kv arm computes the bf16 arm's function on identical BF16 operands,
-# so the two outputs differ only by FP32 summation order before the final
-# rounding to BF16, which can move an element by one BF16 ulp. The tolerance
-# is this many ulps at the largest output magnitude; a wrong E4M3 expansion
-# is off by orders of magnitude more.
+# The fp8kv arm computes the bf16 arm's function on identical BF16 operands.
+# From 17 Q rows per KV head both arms take the Keeps recipe and the outputs
+# are bit-identical. Below that the bf16 arm takes a Swaps recipe, which
+# rounds intermediate values differently: about half the output elements
+# differ, by up to this many BF16 ulps at the largest output magnitude
+# (measured on random problems). A wrong exponent or mantissa bit in the E4M3
+# expansion moves the output several times further; an error confined to
+# E4M3 subnormals does not.
 UPCAST_MAX_ULPS = 2
 
 
