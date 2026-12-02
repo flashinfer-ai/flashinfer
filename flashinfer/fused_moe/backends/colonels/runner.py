@@ -58,6 +58,7 @@ class ColonelsRunner(MoERunner):
         backend = config.backend.candidates[0]
         self.automatic_tactics = not backend.tactics
         self.tactics = backend.tactics or self._get_tactics()
+        self._accepted_shapes = {}
         self._workspaces = {}
         self._scratch = None
         self._valid = {}
@@ -132,14 +133,13 @@ class ColonelsRunner(MoERunner):
         self._gemv_count = torch.zeros(1, device=self.device, dtype=torch.int32)
 
     def _accepts_shape(self, act):
-        return any(
-            t.supports_shape(
-                act.hidden_states_q.shape[1],
-                self.config.experts.intermediate_size,
-                self.config.activation.is_gated,
+        num_tokens, hidden_size = act.hidden_states_q.shape
+        key = (hidden_size, self._allows_gemv(num_tokens))
+        if key not in self._accepted_shapes:
+            self._accepted_shapes[key] = (
+                next(self._candidate_tactics(num_tokens, hidden_size), None) is not None
             )
-            for t in self.tactics
-        )
+        return self._accepted_shapes[key]
 
     def _cache_key_extras(self):
         return super()._cache_key_extras() + (self.arch, tuple(self.tactics))
@@ -358,19 +358,19 @@ class ColonelsRunner(MoERunner):
             else 0.5,
         )
 
+    def _allows_gemv(self, num_tokens):
+        return not self.automatic_tactics or num_tokens <= 16
+
     def _candidate_tactics(self, num_tokens, hidden_size):
+        allow_gemv = self._allows_gemv(num_tokens)
         return (
             t
             for t in self.tactics
-            if t.supports_shape(
+            if (allow_gemv or t.variant != "bf16_gemv")
+            and t.supports_shape(
                 hidden_size,
                 self.config.experts.intermediate_size,
                 self.config.activation.is_gated,
-            )
-            and (
-                t.variant != "bf16_gemv"
-                or not self.automatic_tactics
-                or num_tokens <= 16
             )
         )
 
