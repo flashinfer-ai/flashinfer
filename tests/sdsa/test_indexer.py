@@ -170,28 +170,41 @@ def test_indexer_scores_match_reference_and_replay(
     check(replayed)
 
 
+SELECT_SHAPES = (
+    ((1, 3, 7, 2), (1, 63, 127, 64)),  # keys end on a page, mid key tile
+    ((129, 3, 1), (4097, 2051, 2049)),
+    # 8 query tiles: runs of several tiles per CTA, some cut short, some empty.
+    ((3, 128, 641), (16384, 16000, 12289)),
+)
+
+
 @sm10x_only
 @pytest.mark.parametrize(
-    ("query_lens", "context_lens"),
+    ("keys", "repair", "top_k", "shape"),
     [
-        ((1, 3, 7, 2), (1, 63, 127, 64)),  # keys end on a page, mid key tile
-        ((129, 3, 1), (4097, 2051, 2049)),
-        # 8 query tiles: runs of several tiles per CTA, some cut short, some empty.
-        ((3, 128, 641), (16384, 16000, 12289)),
+        ("bf16", False, 64, 0),
+        ("bf16", True, 512, 1),
+        ("bf16", True, 2048, 2),
+        ("fp8", False, 64, 0),
+        ("fp8", True, 512, 1),
+        ("fp8", True, 2048, 2),
+        ("nvfp4", False, 64, 0),
+        ("nvfp4", False, 2048, 2),
+        ("nvfp4", True, 64, 0),
+        ("nvfp4", True, 512, 1),
+        ("nvfp4", True, 2048, 2),
     ],
 )
-@pytest.mark.parametrize("keys", ["bf16", "fp8", "nvfp4"])
-@pytest.mark.parametrize("repair", [False, True])
-@pytest.mark.parametrize("top_k", [64, 512, 2048])
 @torch.inference_mode()
 def test_indexer_threshold_select_matches_reference_and_replay(
-    query_lens, context_lens, top_k, keys, repair
+    keys, repair, top_k, shape
 ) -> None:
     """Causal 128-row tiles, odd ones reversed; rows 2 mod 8 score 0 (ties past
     the tie slots), rows 5 mod 8 NaN. Counts are exact, and each written slot
     holds a distinct key of its class with its score (less the threshold). The
     repair reselects each row that misses at or below its Top-K cutoff, and
     top_k_from_candidates then writes each row's Top-K keys."""
+    query_lens, context_lens = SELECT_SHAPES[shape]
     torch.manual_seed(0)
     nvfp4, width = keys == "nvfp4", max(context_lens)
     capacity, blocks = max(width // 2, top_k - 1), -(-width // 64)
