@@ -455,6 +455,55 @@ class TransportTests(unittest.TestCase):
             client.publish(self.pr, result, check_id=23, base_sha="b" * 40)
         client.request.assert_not_called()
 
+    def test_status_is_the_gate_and_links_the_details_check(self):
+        url = "https://github.com/upstream/flashinfer/runs/23"
+        self.publisher.request.return_value = {"id": 23, "html_url": url}
+        result = gate.run_pr(self.client, 42)
+        self.assertEqual("docs_only", result.reason)
+        first, last = self.client.set_status.call_args_list
+        self.assertEqual("pending", first.args[1])
+        self.assertEqual(
+            (self.pr["head"]["sha"], "success", "Bot run not required", url),
+            (last.args[0]["head"]["sha"], *last.args[1:]),
+        )
+        self.assertEqual(
+            gate.CHECK_NAME, self.publisher.request.call_args.args[2]["name"]
+        )
+
+    def test_legacy_check_run_mirrors_status_and_is_not_reused(self):
+        legacy = {
+            "id": 7,
+            "name": gate.LEGACY_CHECK_NAME,
+            "external_id": f"{gate.VERSION}:42",
+            "app": {"slug": "github-actions"},
+        }
+        self.client.checks.return_value = [legacy]
+        self.client.get_pr_files.return_value = [
+            {"filename": "csrc/kernel.cu", "status": "modified"}
+        ]
+        self.client.comments.return_value = [comment(ADVICE, True)]
+        result = gate.run_pr(self.client, 42)
+        self.client.begin.assert_called_once_with(self.pr, None)
+        self.client.mirror_legacy.assert_called_once_with(7, result)
+        self.assertEqual("success", self.client.set_status.call_args.args[1])
+
+    def test_status_write_targets_head_with_bounded_description(self):
+        client = gate.Client("upstream/flashinfer")
+        client.request = Mock()
+        client.set_status(self.pr, "failure", "x" * 200, "https://example/run")
+        endpoint, method, data = client.request.call_args.args
+        self.assertEqual(f"repos/upstream/flashinfer/statuses/{'a' * 40}", endpoint)
+        self.assertEqual("POST", method)
+        self.assertEqual(
+            (gate.STATUS_CONTEXT, "failure", 140, "https://example/run"),
+            (
+                data["context"],
+                data["state"],
+                len(data["description"]),
+                data["target_url"],
+            ),
+        )
+
     def test_read_failure_updates_check_as_failure_not_command_missing(self):
         self.client.comments.side_effect = gate.TargetSelectionError(
             "Comment API failed"

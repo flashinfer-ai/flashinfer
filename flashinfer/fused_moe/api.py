@@ -2423,6 +2423,48 @@ class CutlassFp8BlockConfig:
         return "CutlassFp8BlockConfig()"
 
 
+@dataclass(frozen=True)
+class SpecializedFp8BlockSmallTConfig:
+    """Specialized SM90 small/banded-batch MoE backend for the DeepSeek
+    128x128 FP8 block-scale contract (an agent-generated kernel; its own
+    module, :mod:`flashinfer.fused_moe.smallt_sm90` — not a CUTLASS kernel).
+
+    Same weight and routing contract as :class:`CutlassFp8BlockConfig`:
+    prepare weights once with either class and register the view under
+    either backend key — the runner accepts the ``"cutlass_fp8_block"``
+    view as its own, with no second weight copy. Externally prepared views
+    must supply finite, strictly positive FC1 and FC2 block scales.
+
+    Before CUDA graph capture, finish all eager calls that could donate a
+    workspace on the device, not just calls on the capture stream. Capture
+    can adopt a buffer from another stream without waiting for its last use.
+
+    A DEFAULT backend candidate: ``supported()`` gates the arch (SM90) and
+    the runner gates the kernel's contract (dsfp8 quant, canonical SwiGLU,
+    each band's geometry) and per-call token bands (T <= 16 and
+    256 <= T <= 4096, the measured won bands), so under ``backend=auto``
+    the ``MoELayer`` per-token-bucket shootout times the specialized kernel
+    directly on matching layers and routes to it where it wins. The runner
+    serves ONLY the kernel's own domain: out-of-band calls are declined at
+    eligibility time and served by whichever other configured backend wins
+    them (the stock dsfp8 backend, by default never this one).
+    ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` rejects the candidate at
+    support-check time and, read per call, makes the runner decline every
+    call.
+    """
+
+    @classmethod
+    def supported(cls, arch: int) -> bool:
+        return arch == 90
+
+    # The specialized kernel consumes the stock CUTLASS dsfp8 weight view
+    # unchanged (fc1 [up; gate] stacking, [128,128] f32 block-scale grids).
+    prepare_weights = staticmethod(CutlassFp8BlockConfig.prepare_weights)
+
+    def __repr__(self) -> str:
+        return "SpecializedFp8BlockSmallTConfig()"
+
+
 def _mxfp8_activation_quant(
     quant: Optional[QuantConfig],
     pair: tuple[QuantFormat, QuantFormat],
@@ -2846,6 +2888,99 @@ class SM12xFp8Config:
 
 
 @dataclass(frozen=True)
+class SpecializedFp8BlockConfig:
+    """Specialized (agent-generated) SM120 DeepSeek FP8 block-scale backend
+    (its own module,
+    ``flashinfer/fused_moe/specialized/fp8_blockscale_moe_sm120.py`` — not a
+    CUTLASS kernel, and not reachable through ``cutlass_fused_moe``):
+    fp8 e4m3 weights with fp32 ``[128, 128]`` block scales, BF16 activations
+    in/out, default SwiGLU, pre-routed (``PackedPrecomputed``) inputs only.
+    The kernels' shipped dispatch surface stays authoritative: the backend
+    serves only its generated contract (``num_experts=256, top_k=8,
+    hidden_size=2048, intermediate_size=512``), the validated SM120 device
+    profile, and the shipped ``num_tokens`` allowlist; the
+    ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` kill switch removes it from
+    the candidate set at layer construction and refuses it at call time.
+
+    A DEFAULT backend candidate: ``supported()`` gates the arch (SM120) and
+    the runner gates the contract and per-call token allowlist, so under
+    ``backend=auto`` the ``MoELayer`` cross-backend shootout times the
+    specialized kernels directly on matching layers with no opt-in. It is a
+    default candidate, not the only SM120 FP8 block-scale implementation:
+    the opt-in CuTe-DSL route (:class:`SM12xFp8Config`) also serves DeepSeek
+    FP8 on SM120.
+
+    This backend does not guarantee bitwise repeatability. Some variants
+    combine expert contributions with floating-point atomic adds; their
+    arrival order can change the rounded result even for identical inputs,
+    including on graph replay. If bitwise repeatability is required,
+    exclude this candidate before capture and use only an implementation
+    verified for that requirement on the deployment, or refuse the call.
+    Disabling the backend does not change graphs already captured with it.
+
+    The allowlist's largest variant (16,384 tokens) exceeds
+    ``ExecutionConfig``'s default ``tune_max_num_tokens=8192``, and
+    ``MoELayer`` rejects an over-limit call before backend eligibility is
+    checked; layers that must serve that variant need
+    ``ExecutionConfig(tune_max_num_tokens=16384)``.
+    """
+
+    @classmethod
+    def supported(cls, arch: int) -> bool:
+        # The shipped dispatch surface pins CC 12.0 exactly (its cooperative
+        # grids are sized for the validated device profile); SM121 is not
+        # guard-allowed.
+        return arch == 120
+
+    @staticmethod
+    def prepare_weights(w13_weight, w13_weight_sf, w2_weight, w2_weight_sf):
+        """Build the native weight view in the kernels' own layout.
+
+        ``w13_weight`` is the fp8 ``[E, 2I, H]`` fc1 stack in the canonical
+        ``MoEWeightPack`` ``[up, gate]`` row order; the kernels read the
+        first fc1 half as gate, so this helper swaps the halves of the
+        payload and of its block scales together (``MoEWeightPack`` rule:
+        backends that want ``[gate, up]`` swap inside their prepare helper).
+        ``w13_weight_sf`` is fp32 ``[E, 2I/128, H/128]``; ``w2_weight`` is
+        fp8 ``[E, H, I]`` with ``w2_weight_sf`` fp32 ``[E, H/128, I/128]``.
+        Register the result with
+        ``MoEWeightPack.prepare_for("specialized_fp8_block", ...)``.
+        """
+        if w13_weight.ndim != 3 or w13_weight.shape[1] % 2:
+            raise ValueError(
+                "w13_weight must be [E, 2I, H] with rows in canonical "
+                f"[up, gate] order; got shape {tuple(w13_weight.shape)}."
+            )
+        if w13_weight_sf.ndim != 3 or w13_weight_sf.shape[1] % 2:
+            raise ValueError(
+                "w13_weight_sf must be [E, 2I/128, H/128] block scales for "
+                "canonical [up, gate] rows; got shape "
+                f"{tuple(w13_weight_sf.shape)}."
+            )
+        half = w13_weight.shape[1] // 2
+        sf_half = w13_weight_sf.shape[1] // 2
+        w13_native = torch.cat(
+            (w13_weight[:, half:], w13_weight[:, :half]), dim=1
+        ).contiguous()
+        w13_sf_native = torch.cat(
+            (w13_weight_sf[:, sf_half:], w13_weight_sf[:, :sf_half]), dim=1
+        ).contiguous()
+        return {
+            "w13_weight": w13_native,
+            "w13_weight_sf": w13_sf_native,
+            # The launch guard refuses noncontiguous operands
+            # (fc2_weights_form), so normalize storage here: a checkpoint
+            # can produce the documented [E, H, I] fc2 shape by transposing
+            # [E, I, H]. Already-contiguous tensors pass through unchanged.
+            "w2_weight": w2_weight.contiguous(),
+            "w2_weight_sf": w2_weight_sf.contiguous(),
+        }
+
+    def __repr__(self) -> str:
+        return "SpecializedFp8BlockConfig()"
+
+
+@dataclass(frozen=True)
 class SM12xMxfp8Mxfp4Config:
     """SM120/SM121 CuTe-DSL MXFP8 x MXFP4 backend."""
 
@@ -3070,6 +3205,187 @@ class B12xW4A16Config:
 
     def __repr__(self) -> str:
         return "B12xW4A16Config()"
+
+
+@dataclass(frozen=True)
+class SpecializedW4A16Config:
+    """SM120 agent-generated shape-specialized W4A16 MoE backend (its own
+    module, :mod:`flashinfer.fused_moe.specialized_moe_nvfp4_w4a16_sm120`
+    — not a b12x kernel, and not reachable through ``b12x_fused_moe`` or
+    ``B12xMoEWrapper``).
+
+    Weights: its own ``specialized_w4a16`` view only, in the kernels'
+    documented ROW-MAJOR group-16 scale layout at the exact unpadded
+    geometry (``[E, I, H/16]`` / ``[E, H, I/16]``). This is NOT the stock
+    b12x view, whose scales are stored 128-row-padded and swizzled
+    (``[E, 1920, 168]`` for w1 at this geometry): the two views are not
+    interchangeable, neither runner aliases the other's, and a pack that
+    carries only the b12x view leaves this candidate ineligible instead of
+    raising mid-shootout.
+
+    CUDA graphs: before capture, eagerly launch each required kernel family
+    on the input CUDA device, or call ``specialized_moe_nvfp4_w4a16_sm120.warmup``.
+    Loading the module alone is insufficient. The runner allocates output and
+    scratch per call on the launch stream; capture uses the active graph pool.
+    Independent graphs with private pools and independent writable operands
+    can replay concurrently. Callers sharing a graph pool must follow PyTorch's
+    pool replay ordering and lifetime rules.
+
+    Determinism: expert partials combine with BF16 atomics, so repeated
+    identical calls can differ by a few BF16 ulp in accumulation order.
+    Consumers that require bitwise reproducibility should route to a
+    deterministic backend (e.g. the stock :class:`B12xW4A16Config`).
+
+    A DEFAULT backend candidate: ``supported()`` gates the arch (SM120) and
+    the runner gates the kernels' fixed contract (E=128, top_k=6,
+    hidden=2688, intermediate=1856, ReLU^2, CUDA >= 13.2 toolkit) and
+    per-call token-count allowlist, so under ``backend=auto`` the
+    ``MoELayer`` per-token-bucket shootout times the specialized kernels
+    directly on matching layers — including under autotune tuning mode —
+    and routes to them where they win. The runner serves ONLY the kernels'
+    own domain: out-of-allowlist calls are declined at eligibility time.
+
+    Off-allowlist token counts (for example T=8, 128, 512, 2048) therefore
+    need another candidate that is both configured AND has its own prepared
+    view in the weight pack. The default list carries the stock
+    :class:`B12xW4A16Config` for this purpose; it serves such a call only
+    when the pack also holds the ``b12x_w4a16`` view, which is prepared
+    separately from swizzled 128-row-padded scales
+    (:meth:`B12xW4A16Config.prepare_weights`) and requires the CuTe DSL
+    package. A pack that holds only the ``specialized_w4a16`` view has no
+    eligible backend for an off-allowlist token count, and the call raises
+    ``NotImplementedError``; nothing is served by a different kernel.
+    ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` rejects the candidate at
+    support-check time and makes the runner decline every call.
+    """
+
+    @classmethod
+    def supported(cls, arch: int) -> bool:
+        return arch == 120
+
+    @staticmethod
+    def prepare_weights(
+        w1_fp4,
+        w1_blockscale,
+        w1_global_scale,
+        w2_fp4,
+        w2_blockscale,
+        w2_global_scale,
+        *,
+        activation: Optional[ActivationConfig] = None,
+        source_format: str = "modelopt",
+    ):
+        """Build the ``specialized_w4a16`` weight view from row-major
+        group-16 checkpoint tensors (the kernels' documented layout; NOT
+        the stock b12x swizzled storage — the two views carry different
+        memory layouts and are not interchangeable).
+
+        Register the result with
+        ``MoEWeightPack.prepare_for("specialized_w4a16", ...)``.
+        See :func:`flashinfer.fused_moe.prepare.prepare_specialized_w4a16_weights`.
+        """
+        from .prepare import prepare_specialized_w4a16_weights
+        from .utils import resolve_b12x_activation_name
+
+        return prepare_specialized_w4a16_weights(
+            w1_fp4,
+            w1_blockscale,
+            w1_global_scale,
+            w2_fp4,
+            w2_blockscale,
+            w2_global_scale,
+            activation=resolve_b12x_activation_name(activation),
+            source_format=source_format,
+        )
+
+    def __repr__(self) -> str:
+        return "SpecializedW4A16Config()"
+
+
+@dataclass(frozen=True)
+class W4A16MxFp4LatentConfig:
+    """SM90-only specialized W4A16 MXFP4-weight latent-MoE backend.
+
+    Adapts :func:`flashinfer.fused_moe.w4a16_mxfp4_moe.w4a16_mxfp4_latent_routed_moe`
+    — one rank's routed-expert block of a latent MoE with mxfp4-g32 packed
+    weights (compressed-tensors convention: two e2m1 nibbles per uint8, LOW
+    nibble at the even K index, ue8m0 group-32 scales) and bf16 activations —
+    to :class:`MoELayer`. The kernel is a fixed-geometry specialist compiled
+    for exactly ``num_experts=56``, ``top_k=16``, hidden (latent) size 3584,
+    ``intermediate_size=3072``, and token counts in ``(0, 8192]``; any other
+    geometry is rejected by the runner, never served by a different kernel.
+
+    Routing is CONSUMED, not computed: only the pre-routed modes
+    (``PackedPrecomputed`` / ``UnpackedPrecomputed``) are supported, with
+    ``int32`` ``topk_ids`` and ``float32`` ``topk_weights`` consumed as-is
+    (``FromLogits`` is not supported — the kernel has no in-kernel router).
+    The only supported activation is the canonical ``SiTU()``
+    (``4*tanh(g/4)*sigmoid(g) * 25*tanh(u/25)`` with one bf16 rounding of the
+    activated intermediate); non-default SiTU scalars are rejected.
+    ``do_finalize=True`` is required.
+
+    Expert parallelism (EP) is NOT supported: ``local_expert_offset`` must be
+    0 and ``local_num_experts`` must equal ``num_experts``. The flat API's
+    global-expert-id / rank-partial-output semantics are reachable only
+    through the flat entry point, not through :class:`MoELayer`.
+
+    A DEFAULT backend candidate: ``supported()`` gates the arch (SM90) and
+    the runner gates the kernel's fixed contract, so a matching layer
+    reaches the kernel through ``backend=auto`` — timed by the cross-backend
+    autotune shootout as a first-class candidate — with no opt-in.
+
+    ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` (deprecated alias:
+    ``FLASHINFER_W4A16_MXFP4_LATENT_MOE=0``) excludes this runner before
+    winner lookup on each layer call. Another eligible runner can serve;
+    without one, the layer raises ``NotImplementedError``. For the eager
+    flat op, ``backend="auto"`` uses the reference implementation while
+    explicit ``backend="specialized"`` raises.
+    """
+
+    @classmethod
+    def supported(cls, arch: int) -> bool:
+        return arch in (90,)
+
+    @staticmethod
+    def prepare_weights(
+        w13_packed,
+        w13_scale,
+        w2_packed,
+        w2_scale,
+    ):
+        """Build the ``w4a16_mxfp4_latent`` weight view from checkpoint tensors.
+
+        The tensors are the flat op's own weight contract (already
+        mxfp4-pack-quantized in the compressed-tensors convention; fc1 rows
+        stack gate|up): ``w13_packed [E, 2I, L/2] uint8``,
+        ``w13_scale [E, 2I, L/32] uint8``, ``w2_packed [E, L, I/2] uint8``,
+        ``w2_scale [E, L, I/32] uint8``. No re-quantization or re-layout is
+        performed; the view stores contiguous references.
+
+        Register the result with
+        ``MoEWeightPack.prepare_for("w4a16_mxfp4_latent", ...)``.
+        """
+        tensors = {
+            "w13_packed": w13_packed,
+            "w13_scale": w13_scale,
+            "w2_packed": w2_packed,
+            "w2_scale": w2_scale,
+        }
+        for name, t in tensors.items():
+            if not isinstance(t, Tensor):
+                raise TypeError(f"{name} must be a torch.Tensor, got {type(t)!r}.")
+            if t.dtype is not torch.uint8:
+                raise TypeError(
+                    f"{name} must be uint8 (mxfp4-g32 packing), got {t.dtype}."
+                )
+            if t.dim() != 3:
+                raise ValueError(
+                    f"{name} must be 3D [E_local, N, K-packed], got {t.dim()}D."
+                )
+        return {name: t.contiguous() for name, t in tensors.items()}
+
+    def __repr__(self) -> str:
+        return "W4A16MxFp4LatentConfig()"
 
 
 @dataclass(frozen=True)
@@ -4037,6 +4353,8 @@ class BatchInvariantFp4Config:
 
 # Union type for backend config
 BackendConfigType = Union[
+    SpecializedW4A16Config,
+    W4A16MxFp4LatentConfig,
     BatchInvariantBf16Config,
     FrostLowLatencyConfig,
     CudnnFrostBf16Config,
@@ -4069,6 +4387,7 @@ BackendConfigType = Union[
     CutlassNvfp4Config,
     CutlassFp8PerTensorConfig,
     CutlassFp8BlockConfig,
+    SpecializedFp8BlockSmallTConfig,
     CutlassMxfp8Mxfp4Config,
     CutlassMxfp8Config,
     CutlassW4A8Config,
@@ -4076,6 +4395,7 @@ BackendConfigType = Union[
     CuteDslConfig,
     FireflyNvfp4Config,
     SM12xFp8Config,
+    SpecializedFp8BlockConfig,
     SM12xMxfp8Mxfp4Config,
     SM12xNvfp4Bf16Config,
     SM12xNvfp4Config,
@@ -4087,6 +4407,8 @@ BackendConfigType = Union[
 ]
 
 ALL_BACKEND_CONFIGS = (
+    SpecializedW4A16Config,
+    W4A16MxFp4LatentConfig,
     BatchInvariantBf16Config,
     FrostLowLatencyConfig,
     CudnnFrostBf16Config,
@@ -4119,6 +4441,7 @@ ALL_BACKEND_CONFIGS = (
     CutlassNvfp4Config,
     CutlassFp8PerTensorConfig,
     CutlassFp8BlockConfig,
+    SpecializedFp8BlockSmallTConfig,
     CutlassMxfp8Mxfp4Config,
     CutlassMxfp8Config,
     CutlassW4A8Config,
@@ -4126,6 +4449,7 @@ ALL_BACKEND_CONFIGS = (
     CuteDslConfig,
     FireflyNvfp4Config,
     SM12xFp8Config,
+    SpecializedFp8BlockConfig,
     SM12xMxfp8Mxfp4Config,
     SM12xNvfp4Bf16Config,
     SM12xNvfp4Config,
@@ -4187,6 +4511,31 @@ _DEFAULT_BACKEND = BackendOptions(
         TrtllmMxInt4Config(),
         CutlassBf16Config(),
         CutlassW4A16Config(),
+        # Specialized agent-generated kernels: first-class auto/autotune
+        # candidates on the layers they were optimized for (supported() and
+        # the runner gate arch + contract; out-of-domain calls are declined
+        # and served by another configured candidate, or refused when none
+        # exists).
+        SpecializedFp8BlockConfig(),
+        SpecializedW4A16Config(),
+        # Stock SM120/SM121 NVFP4xBF16 candidate. It is eligible only for
+        # packs that carry its own ``b12x_w4a16`` view, and is what serves
+        # token counts off the specialized allowlist for such packs.
+        B12xW4A16Config(),
+        # SM90 W4A16 MXFP4 latent kernel: out-of-domain configurations are
+        # rejected at layer construction and served by the other candidates.
+        W4A16MxFp4LatentConfig(),
+        # Stock DeepSeek-fp8 block-scale backend (SM90): the incumbent that
+        # serves every dsfp8 call the specialized small-T candidate below
+        # declines (the 17..255 token gap and off-contract geometry) — with
+        # neither of these in the default list, SM90 dsfp8 layers would have
+        # no default backend at all (TrtllmFp8BlockConfig is SM100+).
+        CutlassFp8BlockConfig(),
+        # Specialized agent-generated kernels: first-class auto/autotune
+        # candidates on the layers they were optimized for (supported() and
+        # the runners gate arch + contract; out-of-domain calls are declined
+        # and served by the other candidates).
+        SpecializedFp8BlockSmallTConfig(),
         CuteDslConfig(),
         CuTileMxfp4Bf16Config(),
         CuTileFp8PerTensorBf16Config(),

@@ -35,7 +35,17 @@ from gpu_impact import (
     is_experimental,
 )
 
-CHECK_NAME = "Bot Run Request Check"
+# The required merge gate is a commit status. GitHub Actions cannot attach an
+# API-created check run to this workflow's check suite: pull_request_target and
+# issue_comment runs belong to the default-branch SHA, so GitHub files a check
+# run on the PR head under an arbitrary other workflow. A status is listed by its
+# context alone, like `API compatibility`.
+STATUS_CONTEXT = "Bot Run Request Check"
+# The check run keeps the full details and the cached analysis.
+CHECK_NAME = "Bot run request details"
+# Check runs published under the status name before the move. Their conclusion
+# is mirrored so a stale result cannot disagree with the status of that name.
+LEGACY_CHECK_NAME = STATUS_CONTEXT
 BOT_ID = 236526959  # Stable GitHub account ID; never rely on copied display text.
 PUBLIC_NOTE = "<!-- flashinfer-bot:ci-bot-commands-note -->"
 VERSION = "bot-run-request-v1"
@@ -518,6 +528,29 @@ class Client(GitHub):
 
         return self.request(endpoint, method, data)
 
+    def set_status(self, pr, state, description, target_url=None):
+        data = {"state": state, "context": STATUS_CONTEXT}
+        data["description"] = description[:140]
+        if target_url:
+            data["target_url"] = target_url
+        return self.request(
+            f"repos/{self.repository}/statuses/{pr['head']['sha']}", "POST", data
+        )
+
+    def mirror_legacy(self, check_id, result):
+        data = {
+            "status": "completed",
+            "conclusion": result.conclusion,
+            "output": {
+                "title": result.title,
+                "summary": f"Moved to the `{STATUS_CONTEXT}` commit status, "
+                f"with details in the `{CHECK_NAME}` check.",
+            },
+        }
+        return self.request(
+            f"repos/{self.repository}/check-runs/{int(check_id)}", "PATCH", data
+        )
+
 
 def analysis_version():
     digest = hashlib.sha256()
@@ -663,8 +696,16 @@ def run_pr(client, number):
             and item.get("external_id") == f"{VERSION}:{number}"
             and item.get("name") == CHECK_NAME
         ]
+        legacy = [
+            item["id"]
+            for item in checks
+            if item.get("app", {}).get("slug") == "github-actions"
+            and item.get("external_id") == f"{VERSION}:{number}"
+            and item.get("name") == LEGACY_CHECK_NAME
+        ]
         existing_id = max((item["id"] for item in owned), default=None)
         existing_id = client.begin(pr, existing_id)
+        client.set_status(pr, "pending", "Checking bot run request")
         base_sha = None
         retry = False
         try:
@@ -722,17 +763,25 @@ def run_pr(client, number):
         client.deadline = time.monotonic() + 45
         try:
             try:
-                client.publish(pr, result, existing_id, base_sha)
+                published = client.publish(pr, result, existing_id, base_sha)
             except PublicationBaseError as error:
                 retry = error.changed
                 result = stale_result(attempt == 0) if retry else evidence_error(error)
                 # Verification can consume the whole deadline. The failure
                 # result needs its own bounded write and no second base read.
                 client.deadline = time.monotonic() + 45
-                client.publish(pr, result, existing_id, base_sha)
+                published = client.publish(pr, result, existing_id, base_sha)
+            client.set_status(
+                pr,
+                result.conclusion,
+                result.title,
+                published.get("html_url") if isinstance(published, dict) else None,
+            )
+            for check_id in legacy:
+                client.mirror_legacy(check_id, result)
         finally:
             client.deadline = deadline
-        summary = f"## {CHECK_NAME} — PR #{number}\n\n**{result.title}**\n\n{result.summary}\n"
+        summary = f"## {STATUS_CONTEXT} — PR #{number}\n\n**{result.title}**\n\n{result.summary}\n"
         if os.getenv("GITHUB_STEP_SUMMARY"):
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as stream:
                 stream.write(summary)

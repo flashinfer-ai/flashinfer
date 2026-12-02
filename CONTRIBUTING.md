@@ -103,6 +103,10 @@ graduation checklist), see
   tool-generated description format. The PR title and description normally become the commit
   title and message on (squash) merge, and are relied on when bisecting changes to identify
   owners and possible bugs — keep both accurate.
+* **Declare what your tests need.** In the template's *Test Coverage Requirements* subsection,
+  state the GPU architecture, CUDA Toolkit, environment variables and optional packages the
+  changed code path needs. Tests skip when a requirement is missing, so a passing run on the
+  wrong lane does not show the change was covered.
 * **Report performance results for optimizations.** If your PR is a performance optimization,
   report the observed performance improvement in the PR description: before/after numbers from
   a reproducible benchmark (e.g. `benchmarks/flashinfer_benchmark.py`), along with the GPU and
