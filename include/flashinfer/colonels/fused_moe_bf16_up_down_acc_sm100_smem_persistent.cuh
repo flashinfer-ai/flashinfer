@@ -537,7 +537,7 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
             __syncwarp();
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             const int store_col = compute_stage * C::BN2 + col_base;
-            // C::BN2 == 128 because for other ones the condition is always true 
+            // C::BN2 == 128 because for other ones the condition is always true
             // and the compiler can skip the check
             if (lane_id < 16 && token < M && (C::BN2 == 128 || store_col < N2)) {
               const int output_row = (epilogue_tid / 32) * 16 + lane_id;
