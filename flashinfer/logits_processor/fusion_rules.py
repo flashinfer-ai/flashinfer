@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
-from typing import Callable, List, NamedTuple, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Tuple
 
 from .op import Op
 from .operators import (
@@ -58,34 +58,45 @@ def joint_topk_topp_sampleprobs_guard(window: List[Op]) -> bool:
     return joint_topk_topp
 
 
+def _select_default_params(op: Op, *names: str) -> Dict[str, Any]:
+    params = getattr(op, "default_params", {})
+    return {name: params[name] for name in names if name in params}
+
+
 def build_temperature_softmax(window: List[Op]) -> Op:
-    softmax_op = window[1]
-    enable_pdl = getattr(softmax_op, "default_params", {}).get("enable_pdl", None)
-    return FusedTemperatureSoftmaxOp(enable_pdl=enable_pdl)
+    return FusedTemperatureSoftmaxOp(
+        **_select_default_params(window[0], "temperature"),
+        **_select_default_params(window[1], "enable_pdl"),
+    )
 
 
 def build_topk_sampling(window: List[Op]) -> Op:
-    sampling_op = window[1]
-    deterministic = getattr(sampling_op, "default_params", {}).get(
-        "deterministic", True
+    return FusedProbsTopKSampleOp(
+        **_select_default_params(window[0], "top_k"),
+        **_select_default_params(window[1], "deterministic", "indices", "generator"),
     )
-    return FusedProbsTopKSampleOp(deterministic=deterministic)
 
 
 def build_topp_sampling(window: List[Op]) -> Op:
-    sampling_op = window[1]
-    deterministic = getattr(sampling_op, "default_params", {}).get(
-        "deterministic", True
+    return FusedProbsTopPSampleOp(
+        **_select_default_params(window[0], "top_p"),
+        **_select_default_params(window[1], "deterministic", "indices", "generator"),
     )
-    return FusedProbsTopPSampleOp(deterministic=deterministic)
 
 
 def build_minp_sampling(window: List[Op]) -> Op:
-    sampling_op = window[1]
-    deterministic = getattr(sampling_op, "default_params", {}).get(
-        "deterministic", True
+    return FusedProbsMinPSampleOp(
+        **_select_default_params(window[0], "min_p"),
+        **_select_default_params(window[1], "deterministic", "indices", "generator"),
     )
-    return FusedProbsMinPSampleOp(deterministic=deterministic)
+
+
+def build_topk_topp_sampling(window: List[Op]) -> Op:
+    return FusedProbsTopKTopPSampleOp(
+        **_select_default_params(window[0], "top_k"),
+        **_select_default_params(window[1], "top_p"),
+        **_select_default_params(window[2], "deterministic", "indices", "generator"),
+    )
 
 
 def get_default_fusion_rules() -> List[FusionRule]:
@@ -99,7 +110,7 @@ def get_default_fusion_rules() -> List[FusionRule]:
         FusionRule(
             pattern=(ProbsTopKOp, TopPOp, ProbsSampleOp),
             guard=joint_topk_topp_sampleprobs_guard,
-            build=lambda window: FusedProbsTopKTopPSampleOp(),
+            build=build_topk_topp_sampling,
             prio=100,
         ),
         FusionRule(
