@@ -3,10 +3,12 @@ geometry: fp8 e4m3 q/k/v streams (12 q heads, qk head dim 192 = 128 nope +
 64 rope, v head dim 128), bf16 out, softmax scale 192**-0.5, ragged
 (unpaged) per-request segments.
 
-Scope: a strict shape allowlist of measured serving classes (non-causal
-context chunks AND the causal new-tokens class) on SM103 at the
-``return_lse=True`` call form; everything else stays on the stock
-``trtllm_ragged_attention_deepseek`` dispatch. Kill switch:
+Scope: a strict shape allowlist of measured non-causal serving classes
+(context chunks) on SM103 at the ``return_lse=True`` call form; everything
+else stays on the stock ``trtllm_ragged_attention_deepseek`` dispatch.
+Causal calls are never served here: the kernel has no causal route, so
+``is_causal=True`` keeps the stock path under "auto" and raises under the
+explicit backend (``causal_not_supported``). Kill switch:
 ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1``.
 
 CUDA graphs: the specialized route BAILS to the stock path whenever the
@@ -22,8 +24,8 @@ the caller's ``workspace_buffer`` (no allocation on the dispatch path).
 LSE: the kernel EMITS the log-sum-exp output (fp32 ``[TQ, 12]``, base-2
 with the bmm1 scale in the exponent — the FI ``return_lse=True``
 convention), and the specialized route serves exactly the measured serve
-call form: ``return_lse=True`` calls on the allowlist (now including the
-causal class). ``return_lse=False`` calls keep the stock path
+call form: ``return_lse=True`` calls on the allowlist.
+``return_lse=False`` calls keep the stock path
 (``lse_not_requested`` fallback reason) — routing is per measured row.
 Rows with runtime ``max_kv_len <= 256`` take an extra exact-LSE epilogue
 kernel (LSE accuracy is discontinuous at kv=256; see the PR disclosure).
@@ -49,28 +51,26 @@ KILL_SWITCH_ENV = "FLASHINFER_SPECIALIZED_KERNEL_DISABLE"
 DISPATCH_STATS = {"specialized": 0, "fallback": 0}
 LAST_FALLBACK_REASONS: list = []
 
-# Measured serving census classes (exact tuples): (batch_size, total_q_tokens,
-# total_kv_tokens, max_q_len, max_kv_len, is_causal). At the serve call form
-# (return_lse=True) the kernel was measured faster than the stock path on
-# every class INCLUDING the causal q16128/kv16128 one (which the LSE-free
-# predecessor lost); off-list shapes always keep the stock path, so routing
-# is per measured row, not on average.
+# Measured non-causal serving census classes (exact tuples): (batch_size,
+# total_q_tokens, total_kv_tokens, max_q_len, max_kv_len). At the serve call
+# form (return_lse=True) the kernel was measured faster than the stock path
+# on every class; off-list shapes and every causal call always keep the
+# stock path, so routing is per measured row, not on average.
 ALLOWLIST = frozenset(
     [
-        (1, 128, 66304, 128, 66304, 0),
-        (1, 128, 58112, 128, 58112, 0),
-        (1, 128, 20480, 128, 20480, 0),
-        (1, 128, 12416, 128, 12416, 0),
-        (2, 418, 66304, 256, 65920, 0),
-        (1, 256, 48384, 256, 48384, 0),
-        (1, 256, 30464, 256, 30464, 0),
-        (1, 256, 15872, 256, 15872, 0),
-        (1, 256, 66304, 256, 66304, 0),
-        (1, 384, 51584, 384, 51584, 0),
-        (1, 512, 66304, 512, 66304, 0),
-        (1, 2101, 66304, 2101, 66304, 0),
-        (1, 16128, 66304, 16128, 66304, 0),
-        (1, 16128, 16128, 16128, 16128, 1),
+        (1, 128, 66304, 128, 66304),
+        (1, 128, 58112, 128, 58112),
+        (1, 128, 20480, 128, 20480),
+        (1, 128, 12416, 128, 12416),
+        (2, 418, 66304, 256, 65920),
+        (1, 256, 48384, 256, 48384),
+        (1, 256, 30464, 256, 30464),
+        (1, 256, 15872, 256, 15872),
+        (1, 256, 66304, 256, 66304),
+        (1, 384, 51584, 384, 51584),
+        (1, 512, 66304, 512, 66304),
+        (1, 2101, 66304, 2101, 66304),
+        (1, 16128, 66304, 16128, 66304),
     ]
 )
 
@@ -141,6 +141,8 @@ def supported_with_reasons(
         return ["cuda_graph_capture_bail"]
     r = []
     for name, ok in (
+        # The kernel has no causal route; causal calls are served by stock.
+        ("causal_not_supported", not extras.get("is_causal")),
         ("lse_not_requested", bool(extras.get("return_lse"))),
         ("window_left_not_full", extras.get("window_left") == -1),
         ("attention_sinks", extras.get("attention_sinks") is None),
@@ -228,7 +230,6 @@ def supported_with_reasons(
         int(key.shape[0]),
         int(max_q_len),
         int(max_kv_len),
-        int(bool(extras.get("is_causal"))),
     )
     if sig not in ALLOWLIST:
         return ["shape_not_in_measured_allowlist"]
@@ -291,7 +292,6 @@ def supported_with_reasons(
                 int(key.shape[0]),
                 int(max_q_len),
                 int(max_kv_len),
-                int(bool(extras.get("is_causal"))),
             )
         )
     if workspace_buffer.shape[0] < need:
@@ -357,7 +357,6 @@ def maybe_dispatch_specialized(
             cum_seq_lens_kv,
             out,
             extras.get("lse"),
-            bool(extras.get("is_causal")),
             extras.get("enable_pdl"),
         )
     if backend == "specialized":
@@ -385,7 +384,6 @@ def _run_specialized(
     cum_seq_lens_kv,
     out,
     lse,
-    is_causal,
     enable_pdl=None,
 ):
     if out is None:
@@ -395,8 +393,7 @@ def _run_specialized(
     if lse is None:
         lse = torch.empty(query.shape[0], 12, device=query.device, dtype=torch.float32)
     # Per-request query lengths from the ragged structure (int32 diff; no
-    # host sync). seq_lens carry the KV lengths (non-causal) or the query
-    # lengths (causal new-tokens form, where kv == q per the serve ABI).
+    # host sync). seq_lens carry the KV lengths.
     q_lens = cum_seq_lens_q[1:] - cum_seq_lens_q[:-1]
     mod = get_mla_ragged_prefill_dsr1_module()
     mod.mla_ragged_prefill_dsr1_run(
@@ -409,7 +406,6 @@ def _run_specialized(
         cum_seq_lens_kv,
         int(max_q_len),
         int(max_kv_len),
-        int(is_causal),
         workspace_buffer,
         out,
         lse,

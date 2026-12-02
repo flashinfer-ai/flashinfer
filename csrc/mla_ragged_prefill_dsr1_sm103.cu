@@ -68,14 +68,13 @@ static int num_sms() {
 // Split-count model, shared by Run and the exported workspace-size query so
 // the two cannot drift. Mirrors the launch-side route pre-computation
 // (exact_q384 / usepair / base) exactly.
-static int choose_nsplit(int B, int TQ, int TKV, int64_t max_q_len, int64_t max_kv_len,
-                         int causal) {
+static int choose_nsplit(int B, int TQ, int TKV, int64_t max_q_len, int64_t max_kv_len) {
   const int nsm = num_sms();
   const int QT = (int)((max_q_len + BM - 1) / BM);
   if (TQ == 0 || QT == 0) return 1;
   const int PT = (QT + 1) >> 1;
-  const bool exact_q384 = !causal && B == 1 && QT == 3 && TQ == (int)max_q_len &&
-                          TKV == (int)max_kv_len && (TKV % BN) == 0;
+  const bool exact_q384 =
+      B == 1 && QT == 3 && TQ == (int)max_q_len && TKV == (int)max_kv_len && (TKV % BN) == 0;
   // The 2-CTA allocator is synchronized at cluster entry and before barrier
   // initialization, so this route retains its original paired dispatch.
   const bool force_m128_w7 = false;
@@ -87,9 +86,8 @@ static int choose_nsplit(int B, int TQ, int TKV, int64_t max_q_len, int64_t max_
   {
     const int target = usepair ? nsm : 2 * nsm;
     int eff_base = base;
-    if (!causal && B > 1 &&
-        8LL * ((long long)TQ - max_q_len) * ((long long)TKV - max_kv_len) <
-            max_q_len * max_kv_len) {
+    if (B > 1 && 8LL * ((long long)TQ - max_q_len) * ((long long)TKV - max_kv_len) <
+                     max_q_len * max_kv_len) {
       // The census layout puts the MAXQ/MAXKV request first; its work
       // dominates this ragged batch, so size the split from that request.
       eff_base = usepair ? (PT * HQ) : (QT * HQ);
@@ -104,12 +102,6 @@ static int choose_nsplit(int B, int TQ, int TKV, int64_t max_q_len, int64_t max_
     // underfilled grid still gains from it (q2101: 4 splits 399->396us).
     const int smax = max(1, 3 * target / max(1, eff_base));
     double best = 1e30;
-    // Causal units do ~half of ntmax tiles and the descending tile order
-    // already balances them, so only split when the machine is underfilled.
-    if (causal) {
-      NSPLIT = min(ntmax, max(1, target / max(1, eff_base)));
-      goto split_done;
-    }
     for (int sp = 1; sp <= smax && sp <= 64 && sp <= ntmax; sp++) {
       double waves = (double)((eff_base * sp + target - 1) / target);
       double chunk = (double)((ntmax + sp - 1) / sp);
@@ -119,10 +111,9 @@ static int choose_nsplit(int B, int TQ, int TKV, int64_t max_q_len, int64_t max_
         NSPLIT = sp;
       }
     }
-  split_done:
     // Exact q2101 has 18 query tiles / 9 cluster tiles.  Seven KV splits
     // nearly fill five cluster waves while keeping each split at 74 tiles.
-    if (!causal && B == 1 && TQ == 2101 && TKV == 66304 && max_q_len == 2101 && max_kv_len == 66304)
+    if (B == 1 && TQ == 2101 && TKV == 66304 && max_q_len == 2101 && max_kv_len == 66304)
       NSPLIT = 7;
     size_t per = (size_t)TQ * HQ * DV * sizeof(uint16_t);
     while (NSPLIT > 1 && (size_t)NSPLIT * per > (1024ull << 20)) NSPLIT--;
@@ -154,8 +145,8 @@ static double wave_eff2(int n, int t) { return wave_eff(n, t); }
 
 void Run(ffi::TensorView q, ffi::TensorView k, ffi::TensorView v, ffi::TensorView q_lens,
          ffi::TensorView kv_lens, ffi::TensorView cu_q, ffi::TensorView cu_kv, int64_t max_q_len,
-         int64_t max_kv_len, int64_t is_causal, ffi::TensorView workspace_buffer,
-         ffi::TensorView out, ffi::TensorView lse, int64_t enable_pdl) {
+         int64_t max_kv_len, ffi::TensorView workspace_buffer, ffi::TensorView out,
+         ffi::TensorView lse, int64_t enable_pdl) {
   // enable_pdl=0 keeps every reducer launch on ordinary stream ordering
   // (the attribute is simply not granted; the in-kernel dependency wait is
   // trivially satisfied).  The API's enable_pdl is inherited through the
@@ -170,7 +161,6 @@ void Run(ffi::TensorView q, ffi::TensorView k, ffi::TensorView v, ffi::TensorVie
   const int B = (int)q_lens.shape()[0];
   const int TQ = (int)q.shape()[0];
   const int TKV = (int)k.shape()[0];
-  const int causal = (int)is_causal;
   const int QT = TQ < BM && max_q_len > TQ ? (TQ > 0 ? 1 : 0) : (int)((max_q_len + BM - 1) / BM);
   if (TQ == 0 || QT == 0) return;
   if (TQ < BM && QT >= 2)
@@ -180,8 +170,8 @@ void Run(ffi::TensorView q, ffi::TensorView k, ffi::TensorView v, ffi::TensorVie
   const int PT = (QT + 1) >> 1;
   // A lone padded partner wastes half of each 2-CTA cluster at QT=3; the
   // three-half-stage M128 path is faster for this exact q384-class shape.
-  const bool exact_q384 = !causal && B == 1 && QT == 3 && TQ == (int)max_q_len &&
-                          TKV == (int)max_kv_len && (TKV % BN) == 0;
+  const bool exact_q384 =
+      B == 1 && QT == 3 && TQ == (int)max_q_len && TKV == (int)max_kv_len && (TKV % BN) == 0;
   // The fixed 2-CTA W7 route has a reproducible racecheck hazard in the
   // tcgen05 allocator control block.  Its fixed M128 interleave is clean.
   // The 2-CTA fixed route for this shape used to be forced onto the M128
@@ -190,10 +180,9 @@ void Run(ffi::TensorView q, ffi::TensorView k, ffi::TensorView v, ffi::TensorVie
   const bool force_m128_w7 = false;
   const bool usepair = (QT >= 2) && !exact_q384 && !force_m128_w7;
   const int base = usepair ? (B * PT * HQ) : (B * QT * HQ);
-  const int mstep = usepair ? (2 * BM) : BM;
   // Split count from the shared model (identical inputs to the exported
   // workspace-size query).
-  const int NSPLIT = choose_nsplit(B, TQ, TKV, max_q_len, max_kv_len, causal);
+  const int NSPLIT = choose_nsplit(B, TQ, TKV, max_q_len, max_kv_len);
 
   // Split-KV partials/stats are carved from the caller-provided workspace
   // (FlashInfer convention; the dispatch adapter sizes it via
@@ -234,7 +223,7 @@ void Run(ffi::TensorView q, ffi::TensorView k, ffi::TensorView v, ffi::TensorVie
                    CU_TENSOR_MAP_SWIZZLE_128B);
     tm_kr = mk_map(k.data_ptr(), DQK, HQ, TKV, DQK, (uint64_t)DQK * HQ, 64, BN,
                    CU_TENSOR_MAP_SWIZZLE_64B);
-    const bool use_v128 = !causal && B == 1 && QT == 1 && NSPLIT > 1 && (TQ % BM) == 0 &&
+    const bool use_v128 = B == 1 && QT == 1 && NSPLIT > 1 && (TQ % BM) == 0 &&
                           TQ == (int)max_q_len && TKV == (int)max_kv_len && (TKV % BN) == 0;
     if (use_v128)
       tm_v128 = mk_map(v.data_ptr(), DV, HQ, TKV, DV, (uint64_t)DV * HQ, 128, BN,
@@ -259,98 +248,83 @@ void Run(ffi::TensorView q, ffi::TensorView k, ffi::TensorView v, ffi::TensorVie
   if (!attr_needed) attr_lk.unlock();
   if (attr_needed) {
     (void)cudaGetLastError();  // clear stale state; checked after setup
-    cudaFuncSetAttribute(mla_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-    cudaFuncSetAttribute(mla_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         (int)(smem + PSZ));
-    cudaFuncSetAttribute(mla_kernel<false, true, false>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-    cudaFuncSetAttribute(mla_kernel<false, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+    cudaFuncSetAttribute(mla_kernel<>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+    cudaFuncSetAttribute(mla_kernel<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                          (int)smem);
-    cudaFuncSetAttribute(mla_kernel<false, true, true, true>,
+    cudaFuncSetAttribute(mla_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         (int)smem);
+    cudaFuncSetAttribute(mla_kernel<true, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         (int)smem);
+    cudaFuncSetAttribute(mla_kernel<true, true, true, true, false, 12, 124>,
                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-    cudaFuncSetAttribute(mla_kernel<false, true, true, true, true, false, 12, 124>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-    cudaFuncSetAttribute(mla_kernel<false, true, true, true, false>,
+    cudaFuncSetAttribute(mla_kernel<true, true, true, false>,
                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem1);
-    cudaFuncSetAttribute(mla_kernel<false, true, true, true, false, true, 25, 518>,
+    cudaFuncSetAttribute(mla_kernel<true, true, true, false, true, 25, 518>,
                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem1);
-    cudaFuncSetAttribute(mla_kernel<false, true, true, true, false, true, 24, 454>,
+    cudaFuncSetAttribute(mla_kernel<true, true, true, false, true, 24, 454>,
                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem1);
-    cudaFuncSetAttribute(mla_kernel<false, true, true, true, false, true, 23, 160>,
+    cudaFuncSetAttribute(mla_kernel<true, true, true, false, true, 23, 160>,
                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem1);
-    cudaFuncSetAttribute(mla_kernel<false, true, true, true, false, true, 25, 97>,
+    cudaFuncSetAttribute(mla_kernel<true, true, true, false, true, 25, 97>,
                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem1);
+    cudaFuncSetAttribute(mla_kernel2<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         (int)SMEM2_NC);
+    cudaFuncSetAttribute(mla_kernel2<true, false, false, true>,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
+    cudaFuncSetAttribute(mla_kernel2<true, false, false, true, false, 0, 0, true>,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC_K4);
+    cudaFuncSetAttribute(mla_kernel2<true, false, false, true, false, 0, 0, false, true>,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_C);
+    cudaFuncSetAttribute(mla_kernel2<true, false, false, true, true, 0, 0, false, true>,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_C);
+    cudaFuncSetAttribute(
+        mla_kernel2<true, false, false, true, false, 0, 0, false, false, false, true>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_BASE);
+    cudaFuncSetAttribute(mla_kernel2<true, false, false, true, false, 0, 0, true, true, true>,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_K4_P2_V1);
+    cudaFuncSetAttribute(mla_kernel2<true, false, true>,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
+    cudaFuncSetAttribute(mla_kernel2<true, false, true, false, true>,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
+    cudaFuncSetAttribute(
+        mla_kernel2<true, false, true, false, true, 0, 0, false, false, false, false, true>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
+    cudaFuncSetAttribute(
+        mla_kernel2<true, false, true, true, false, 0, 0, false, false, false, false, true>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
+    cudaFuncSetAttribute(
+        mla_kernel2<true, false, true, false, false, 0, 0, false, false, false, false, true>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
+    cudaFuncSetAttribute(
+        mla_kernel2<true, false, false, false, false, 0, 0, false, false, false, false, true>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
+    cudaFuncSetAttribute(mla_kernel2<true, false, true, true, false, 12, 518, false, false, false,
+                                     false, false, false, false, true>,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
+    cudaFuncSetAttribute(
+        mla_kernel2<true, false, true, true, false, 12, 238, false, false, false, false, true>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
+    cudaFuncSetAttribute(
+        mla_kernel2<true, false, true, true, false, 12, 378, false, false, false, false, true>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
+    cudaFuncSetAttribute(
+        mla_kernel2<true, false, true, true, false, 6, 518, false, false, false, false, true>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
+    cudaFuncSetAttribute(mla_kernel2<true, false, true, true, false, 12, 124>,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
+    cudaFuncSetAttribute(mla_kernel2<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         (int)SMEM2_NC);
     cudaFuncSetAttribute(mla_kernel2<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                          (int)SMEM2_NC);
-    cudaFuncSetAttribute(mla_kernel2<false, true, false, false, false, true>,
+    cudaFuncSetAttribute(mla_kernel2<false, true, false, true>,
                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
-    cudaFuncSetAttribute(mla_kernel2<false, true, false, false, false, true, false, 0, 0, true>,
+    cudaFuncSetAttribute(
+        mla_kernel2<false, true, false, true, false, 7, 518, false, false, false, false, true>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
+    cudaFuncSetAttribute(mla_kernel2<false, true, false, true, false, 0, 0, true>,
                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC_K4);
-    cudaFuncSetAttribute(
-        mla_kernel2<false, true, false, false, false, true, false, 0, 0, false, true>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_C);
-    cudaFuncSetAttribute(
-        mla_kernel2<false, true, false, false, false, true, true, 0, 0, false, true>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_C);
-    cudaFuncSetAttribute(
-        mla_kernel2<false, true, false, false, false, true, false, 0, 0, false, false, false, true>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_BASE);
-    cudaFuncSetAttribute(
-        mla_kernel2<false, true, false, false, false, true, false, 0, 0, true, true, true>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_K4_P2_V1);
-    cudaFuncSetAttribute(mla_kernel2<false, true, false, false, true>,
+    cudaFuncSetAttribute(mla_kernel2<false, false, false, false, true>,
                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
-    cudaFuncSetAttribute(mla_kernel2<false, true, false, false, true, false, true>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
-    cudaFuncSetAttribute(mla_kernel2<false, true, false, false, true, false, true, 0, 0, false,
-                                     false, false, false, true>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
-    cudaFuncSetAttribute(mla_kernel2<false, true, false, false, true, true, false, 0, 0, false,
-                                     false, false, false, true>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
-    cudaFuncSetAttribute(mla_kernel2<false, true, false, false, true, false, false, 0, 0, false,
-                                     false, false, false, true>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
-    cudaFuncSetAttribute(mla_kernel2<false, true, false, false, false, false, false, 0, 0, false,
-                                     false, false, false, true>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
-    cudaFuncSetAttribute(mla_kernel2<false, true, false, false, true, true, false, 12, 518, false,
-                                     false, false, false, false, false, false, true>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
-    cudaFuncSetAttribute(mla_kernel2<false, true, false, false, true, true, false, 12, 238, false,
-                                     false, false, false, true>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
-    cudaFuncSetAttribute(mla_kernel2<false, true, false, false, true, true, false, 12, 378, false,
-                                     false, false, false, true>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
-    cudaFuncSetAttribute(mla_kernel2<false, true, false, false, true, true, false, 6, 518, false,
-                                     false, false, false, true>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
-    cudaFuncSetAttribute(mla_kernel2<false, true, false, false, true, true, false, 12, 124>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
-    cudaFuncSetAttribute(mla_kernel2<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         (int)SMEM2_NC);
-    cudaFuncSetAttribute(mla_kernel2<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         (int)SMEM2_C);
-    cudaFuncSetAttribute(mla_kernel2<false, false, true>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
-    cudaFuncSetAttribute(mla_kernel2<false, false, true, false, false, true>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
-    cudaFuncSetAttribute(mla_kernel2<false, false, true, false, false, true, false, 7, 518, false,
-                                     false, false, false, true>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
-    cudaFuncSetAttribute(mla_kernel2<false, false, true, false, false, true, false, 0, 0, true>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC_K4);
-    cudaFuncSetAttribute(mla_kernel2<false, false, false, false, false, false, true>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC);
-    cudaFuncSetAttribute(mla_kernel2<true, false, false, true>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_PC);
-    cudaFuncSetAttribute(
-        mla_kernel2<true, false, false, true, false, false, false, 0, 0, false, true>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_C);
-    cudaFuncSetAttribute(mla_kernel2<true, false, false, true, false, false, false, 0, 0, false,
-                                     false, false, false, false, true, true>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_C_K2V3);
     // These >100 KB specializations are designed for two resident blocks.
     // Pin the unified L1/SMEM preference so the runtime keeps that mode.
 #define CARVE(f) cudaFuncSetAttribute(f, cudaFuncAttributePreferredSharedMemoryCarveout, 100)
@@ -361,69 +335,58 @@ void Run(ffi::TensorView q, ffi::TensorView k, ffi::TensorView v, ffi::TensorVie
   cudaFuncSetAttribute(f, cudaFuncAttributePreferredSharedMemoryCarveout, 100); \
   cudaFuncSetAttribute(f, cudaFuncAttributeClusterSchedulingPolicyPreference,   \
                        cudaClusterSchedulingPolicyLoadBalancing)
-    CARVE(mla_kernel<false>);
-    CARVE(mla_kernel<true>);
-    CARVE((mla_kernel<false, true, false>));
-    CARVE((mla_kernel<false, true, true>));
-    CARVE((mla_kernel<false, true, true, true>));
-    CARVE((mla_kernel<false, true, true, true, true, false, 12, 124>));
-    CARVE((mla_kernel<false, true, true, true, false>));
-    CARVE((mla_kernel<false, true, true, true, false, true, 25, 518>));
-    CARVE((mla_kernel<false, true, true, true, false, true, 24, 454>));
-    CARVE((mla_kernel<false, true, true, true, false, true, 23, 160>));
-    CARVE((mla_kernel<false, true, true, true, false, true, 25, 97>));
-    CARVE((mla_kernel2<false, true>));
-    cudaFuncSetAttribute((mla_kernel2<false, true, false, false, true, true, false, 12, 518, false,
-                                      false, false, false, false, false, false, true, true>),
+    CARVE(mla_kernel<>);
+    CARVE((mla_kernel<true, false>));
+    CARVE((mla_kernel<true, true>));
+    CARVE((mla_kernel<true, true, true>));
+    CARVE((mla_kernel<true, true, true, true, false, 12, 124>));
+    CARVE((mla_kernel<true, true, true, false>));
+    CARVE((mla_kernel<true, true, true, false, true, 25, 518>));
+    CARVE((mla_kernel<true, true, true, false, true, 24, 454>));
+    CARVE((mla_kernel<true, true, true, false, true, 23, 160>));
+    CARVE((mla_kernel<true, true, true, false, true, 25, 97>));
+    CARVE((mla_kernel2<true>));
+    cudaFuncSetAttribute((mla_kernel2<true, false, true, true, false, 12, 518, false, false, false,
+                                      false, false, false, false, true, true>),
                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_C);
-    CARVE_LB((mla_kernel2<false, true, false, false, true, true, false, 12, 518, false, false,
-                          false, false, false, false, false, true, true>));
-    CARVE((mla_kernel2<false, true, false, false, false, true>));
-    CARVE((mla_kernel2<false, true, false, false, false, true, false, 0, 0, true>));
-    CARVE((mla_kernel2<false, true, false, false, false, true, false, 0, 0, false, true>));
-    CARVE((mla_kernel2<false, true, false, false, false, true, true, 0, 0, false, true>));
-    CARVE((mla_kernel2<false, true, false, false, false, true, false, 0, 0, false, false, false,
-                       true>));
-    CARVE((mla_kernel2<false, true, false, false, false, true, false, 0, 0, true, true, true>));
-    CARVE_LB((mla_kernel2<false, true, false, false, true>));
+    CARVE_LB((mla_kernel2<true, false, true, true, false, 12, 518, false, false, false, false,
+                          false, false, false, true, true>));
+    CARVE((mla_kernel2<true, false, false, true>));
+    CARVE((mla_kernel2<true, false, false, true, false, 0, 0, true>));
+    CARVE((mla_kernel2<true, false, false, true, false, 0, 0, false, true>));
+    CARVE((mla_kernel2<true, false, false, true, true, 0, 0, false, true>));
+    CARVE((mla_kernel2<true, false, false, true, false, 0, 0, false, false, false, true>));
+    CARVE((mla_kernel2<true, false, false, true, false, 0, 0, true, true, true>));
+    CARVE_LB((mla_kernel2<true, false, true>));
 #define K2LB(f)                                                                             \
   cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_NC_K2V3); \
   CARVE_LB(f)
-    K2LB((mla_kernel2<false, true, false, false, true, true, false, 12, 238, false, false, false,
-                      false, true, true>));
-    K2LB((mla_kernel2<false, true, false, false, true, true, false, 12, 124, false, false, false,
-                      false, false, true>));
+    K2LB((mla_kernel2<true, false, true, true, false, 12, 238, false, false, false, false, true,
+                      true>));
+    K2LB((mla_kernel2<true, false, true, true, false, 12, 124, false, false, false, false, false,
+                      true>));
 #undef K2LB
-    CARVE_LB((mla_kernel2<false, true, false, false, true, false, true>));
-    CARVE_LB((mla_kernel2<false, true, false, false, true, false, true, 0, 0, false, false, false,
-                          false, true>));
-    CARVE_LB((mla_kernel2<false, true, false, false, true, true, false, 0, 0, false, false, false,
-                          false, true>));
-    CARVE_LB((mla_kernel2<false, true, false, false, true, false, false, 0, 0, false, false, false,
-                          false, true>));
-    CARVE((mla_kernel2<false, true, false, false, false, false, false, 0, 0, false, false, false,
-                       false, true>));
-    CARVE((mla_kernel2<false, true, false, false, true, true, false, 12, 518, false, false, false,
-                       false, false, false, false, true>));
-    CARVE_LB((mla_kernel2<false, true, false, false, true, true, false, 12, 238, false, false,
-                          false, false, true>));
-    CARVE_LB((mla_kernel2<false, true, false, false, true, true, false, 12, 378, false, false,
-                          false, false, true>));
-    CARVE_LB((mla_kernel2<false, true, false, false, true, true, false, 6, 518, false, false, false,
-                          false, true>));
-    CARVE_LB((mla_kernel2<false, true, false, false, true, true, false, 12, 124>));
-    CARVE((mla_kernel2<false, false>));
-    CARVE((mla_kernel2<true, false>));
-    CARVE((mla_kernel2<false, false, true>));
-    CARVE((mla_kernel2<false, false, true, false, false, true>));
-    CARVE((mla_kernel2<false, false, true, false, false, true, false, 7, 518, false, false, false,
-                       false, true>));
-    CARVE((mla_kernel2<false, false, true, false, false, true, false, 0, 0, true>));
-    CARVE((mla_kernel2<false, false, false, false, false, false, true>));
-    CARVE((mla_kernel2<true, false, false, true>));
-    CARVE((mla_kernel2<true, false, false, true, false, false, false, 0, 0, false, true>));
-    CARVE((mla_kernel2<true, false, false, true, false, false, false, 0, 0, false, false, false,
-                       false, false, true, true>));
+    CARVE_LB((mla_kernel2<true, false, true, false, true>));
+    CARVE_LB((mla_kernel2<true, false, true, false, true, 0, 0, false, false, false, false, true>));
+    CARVE_LB((mla_kernel2<true, false, true, true, false, 0, 0, false, false, false, false, true>));
+    CARVE_LB(
+        (mla_kernel2<true, false, true, false, false, 0, 0, false, false, false, false, true>));
+    CARVE((mla_kernel2<true, false, false, false, false, 0, 0, false, false, false, false, true>));
+    CARVE((mla_kernel2<true, false, true, true, false, 12, 518, false, false, false, false, false,
+                       false, false, true>));
+    CARVE_LB(
+        (mla_kernel2<true, false, true, true, false, 12, 238, false, false, false, false, true>));
+    CARVE_LB(
+        (mla_kernel2<true, false, true, true, false, 12, 378, false, false, false, false, true>));
+    CARVE_LB(
+        (mla_kernel2<true, false, true, true, false, 6, 518, false, false, false, false, true>));
+    CARVE_LB((mla_kernel2<true, false, true, true, false, 12, 124>));
+    CARVE((mla_kernel2<false>));
+    CARVE((mla_kernel2<false, true>));
+    CARVE((mla_kernel2<false, true, false, true>));
+    CARVE((mla_kernel2<false, true, false, true, false, 7, 518, false, false, false, false, true>));
+    CARVE((mla_kernel2<false, true, false, true, false, 0, 0, true>));
+    CARVE((mla_kernel2<false, false, false, false, true>));
 #undef CARVE
 #undef CARVE_LB
     cudaError_t attr_rc = cudaGetLastError();
@@ -437,13 +400,10 @@ void Run(ffi::TensorView q, ffi::TensorView k, ffi::TensorView v, ffi::TensorVie
 
   dim3 grid(usepair ? (2 * base * NSPLIT) : (B * QT * HQ * NSPLIT));
   dim3 grid_q128(HQ, NSPLIT);
-  const bool exact_b1 = !causal && B == 1 && TKV > 0 && TQ == (int)max_q_len &&
-                        TKV == (int)max_kv_len && (TKV % BN) == 0;
-  const bool exact_causal = causal && B == 1 && NSPLIT == 1 && TQ == (int)max_q_len &&
-                            TKV == (int)max_kv_len && TQ == TKV && (TQ % (2 * BM)) == 0;
+  const bool exact_b1 =
+      B == 1 && TKV > 0 && TQ == (int)max_q_len && TKV == (int)max_kv_len && (TKV % BN) == 0;
   const bool use2 = usepair && exact_b1 && (QT & 1) == 0 && (TQ & 255) == 0 && (TKV & 127) == 0;
-  const bool w12_late_p_wait =
-      !causal && B == 1 && use2 && NSPLIT == 1 && TQ == 16128 && TKV == 66304;
+  const bool w12_late_p_wait = B == 1 && use2 && NSPLIT == 1 && TQ == 16128 && TKV == 66304;
   const bool interleaved2 = use2 && NSPLIT > 1 && TQ == 256 && (TKV / BN >= KSTAGES2 * NSPLIT);
   const bool pf2 = false;
   const bool fixed_w7 = interleaved2 && NSPLIT == 12 && TKV == 15872;
@@ -471,153 +431,136 @@ void Run(ffi::TensorView q, ffi::TensorView k, ffi::TensorView v, ffi::TensorVie
   // charged to this call's launches.
   (void)cudaGetLastError();
   float* lsep = (float*)lse.data_ptr();
-#define LAUNCH_P(C, E)                                                                           \
-  mla_kernel2<C, E><<<grid, NTHREADS2, (C) ? SMEM2_C : SMEM2_NC, stream>>>(                      \
+#define LAUNCH_P(E)                                                                              \
+  mla_kernel2<E><<<grid, NTHREADS2, SMEM2_NC, stream>>>(                                         \
       tm_qn, tm_qr, tm_kn2, tm_kr2, tm_v2, (const int*)q_lens.data_ptr(),                        \
       (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(), \
       (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT, PT, NSPLIT, TQ, TKV)
 #define LAUNCH_ATTN(E, F)                                                                        \
-  mla_kernel<false, E, F><<<grid, NTHREADS, smem, stream>>>(                                     \
+  mla_kernel<E, F><<<grid, NTHREADS, smem, stream>>>(                                            \
       tm_qn, tm_qr, tm_kn, tm_kr, tm_v, (const uint8_t*)q.data_ptr(),                            \
       (const uint8_t*)k.data_ptr(), (const uint8_t*)v.data_ptr(), (const int*)q_lens.data_ptr(), \
       (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(), \
       (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT, NSPLIT, TQ, TKV)
   if (w11_late_p_wait)
-    mla_kernel2<false, false, true, false, false, true, false, 7, 518, false, false, false, false,
-                true><<<grid, NTHREADS2, SMEM2_NC, stream>>>(
-        tm_qn, tm_qr, tm_kn2, tm_kr2, tm_v2, (const int*)q_lens.data_ptr(),
-        (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(),
-        (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT, PT, NSPLIT, TQ, TKV);
-  else if (padded_fast)
-    mla_kernel2<false, false, true><<<grid, NTHREADS2, SMEM2_NC, stream>>>(
-        tm_qn, tm_qr, tm_kn2, tm_kr2, tm_v2, (const int*)q_lens.data_ptr(),
-        (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(),
-        (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT, PT, NSPLIT, TQ, TKV);
-  else if (fixed_w7)
-    mla_kernel2<false, true, false, false, true, true, false, 12, 124, false, false, false, false,
-                false, true><<<grid, NTHREADS2, SMEM2_NC_K2V3, stream>>>(
-        tm_qn, tm_qr, tm_kn2, tm_kr2, tm_v2, (const int*)q_lens.data_ptr(),
-        (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(),
-        (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT, PT, NSPLIT, TQ, TKV);
-  else if (fixed_w10)
-    mla_kernel2<false, true, false, false, true, true, false, 12, 518, false, false, false, false,
-                false, false, false, true, true><<<grid, NTHREADS2, SMEM2_C, stream>>>(
-        tm_qn, tm_qr, tm_kn2, tm_kr2, tm_v2, (const int*)q_lens.data_ptr(),
-        (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(),
-        (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT, PT, NSPLIT, TQ, TKV);
-  else if (fixed_w5)
-    mla_kernel2<false, true, false, false, true, true, false, 12, 378, false, false, false, false,
-                true><<<grid, NTHREADS2, SMEM2_NC, stream>>>(
-        tm_qn, tm_qr, tm_kn2, tm_kr2, tm_v2, (const int*)q_lens.data_ptr(),
-        (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(),
-        (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT, PT, NSPLIT, TQ, TKV);
-  else if (fixed_w6)
-    mla_kernel2<false, true, false, false, true, true, false, 12, 238, false, false, false, false,
-                true, true><<<grid, NTHREADS2, SMEM2_NC_K2V3, stream>>>(
-        tm_qn, tm_qr, tm_kn2, tm_kr2, tm_v2, (const int*)q_lens.data_ptr(),
-        (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(),
-        (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT, PT, NSPLIT, TQ, TKV);
-  else if (interleaved2 && pf2)
-    mla_kernel2<false, true, false, false, true, false, true, 0, 0, false, false, false, false,
-                true><<<grid, NTHREADS2, SMEM2_NC, stream>>>(
-        tm_qn, tm_qr, tm_kn2, tm_kr2, tm_v2, (const int*)q_lens.data_ptr(),
-        (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(),
-        (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT, PT, NSPLIT, TQ, TKV);
-  else if (interleaved2)
-    mla_kernel2<false, true, false, false, true, false, false, 0, 0, false, false, false, false,
-                true><<<grid, NTHREADS2, SMEM2_NC, stream>>>(
-        tm_qn, tm_qr, tm_kn2, tm_kr2, tm_v2, (const int*)q_lens.data_ptr(),
-        (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(),
-        (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT, PT, NSPLIT, TQ, TKV);
-  else if (w12_late_p_wait)
-    mla_kernel2<false, true, false, false, false, true><<<grid, NTHREADS2, SMEM2_NC, stream>>>(
-        tm_qn, tm_qr, tm_kn2, tm_kr2, tm_v2, (const int*)q_lens.data_ptr(),
-        (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(),
-        (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT, PT, NSPLIT, TQ, TKV);
-  else if (fixed_w9)
-    mla_kernel2<false, true, false, false, true, true, false, 6, 518, false, false, false, false,
-                true><<<grid, NTHREADS2, SMEM2_NC, stream>>>(
-        tm_qn, tm_qr, tm_kn2, tm_kr2, tm_v2, (const int*)q_lens.data_ptr(),
-        (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(),
-        (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT, PT, NSPLIT, TQ, TKV);
-  else if (q512_pdl)
-    mla_kernel2<false, true, false, false, true, true, false, 0, 0, false, false, false, false,
-                true><<<grid, NTHREADS2, SMEM2_NC, stream>>>(
-        tm_qn, tm_qr, tm_kn2, tm_kr2, tm_v2, (const int*)q_lens.data_ptr(),
-        (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(),
-        (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT, PT, NSPLIT, TQ, TKV);
-  else if (use2)
-    LAUNCH_P(false, true);
-  else if (usepair && exact_causal)
-    mla_kernel2<true, false, false, true, false, false, false, 0, 0, false, true>
-        <<<grid, NTHREADS2, SMEM2_C, stream>>>(
-            tm_qn, tm_qr, tm_kn2, tm_kr2, tm_v2, (const int*)q_lens.data_ptr(),
-            (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(),
-            (const int*)cu_kv.data_ptr(), (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT,
-            PT, NSPLIT, TQ, TKV);
-  else if (usepair && causal)
-    LAUNCH_P(true, false);
-  else if (usepair && pf2)
-    mla_kernel2<false, false, false, false, false, false, true>
+    mla_kernel2<false, true, false, true, false, 7, 518, false, false, false, false, true>
         <<<grid, NTHREADS2, SMEM2_NC, stream>>>(
             tm_qn, tm_qr, tm_kn2, tm_kr2, tm_v2, (const int*)q_lens.data_ptr(),
             (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(),
             (const int*)cu_kv.data_ptr(), (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT,
             PT, NSPLIT, TQ, TKV);
+  else if (padded_fast)
+    mla_kernel2<false, true><<<grid, NTHREADS2, SMEM2_NC, stream>>>(
+        tm_qn, tm_qr, tm_kn2, tm_kr2, tm_v2, (const int*)q_lens.data_ptr(),
+        (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(),
+        (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT, PT, NSPLIT, TQ, TKV);
+  else if (fixed_w7)
+    mla_kernel2<true, false, true, true, false, 12, 124, false, false, false, false, false, true>
+        <<<grid, NTHREADS2, SMEM2_NC_K2V3, stream>>>(
+            tm_qn, tm_qr, tm_kn2, tm_kr2, tm_v2, (const int*)q_lens.data_ptr(),
+            (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(),
+            (const int*)cu_kv.data_ptr(), (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT,
+            PT, NSPLIT, TQ, TKV);
+  else if (fixed_w10)
+    mla_kernel2<true, false, true, true, false, 12, 518, false, false, false, false, false, false,
+                false, true, true><<<grid, NTHREADS2, SMEM2_C, stream>>>(
+        tm_qn, tm_qr, tm_kn2, tm_kr2, tm_v2, (const int*)q_lens.data_ptr(),
+        (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(),
+        (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT, PT, NSPLIT, TQ, TKV);
+  else if (fixed_w5)
+    mla_kernel2<true, false, true, true, false, 12, 378, false, false, false, false, true>
+        <<<grid, NTHREADS2, SMEM2_NC, stream>>>(
+            tm_qn, tm_qr, tm_kn2, tm_kr2, tm_v2, (const int*)q_lens.data_ptr(),
+            (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(),
+            (const int*)cu_kv.data_ptr(), (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT,
+            PT, NSPLIT, TQ, TKV);
+  else if (fixed_w6)
+    mla_kernel2<true, false, true, true, false, 12, 238, false, false, false, false, true, true>
+        <<<grid, NTHREADS2, SMEM2_NC_K2V3, stream>>>(
+            tm_qn, tm_qr, tm_kn2, tm_kr2, tm_v2, (const int*)q_lens.data_ptr(),
+            (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(),
+            (const int*)cu_kv.data_ptr(), (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT,
+            PT, NSPLIT, TQ, TKV);
+  else if (interleaved2 && pf2)
+    mla_kernel2<true, false, true, false, true, 0, 0, false, false, false, false, true>
+        <<<grid, NTHREADS2, SMEM2_NC, stream>>>(
+            tm_qn, tm_qr, tm_kn2, tm_kr2, tm_v2, (const int*)q_lens.data_ptr(),
+            (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(),
+            (const int*)cu_kv.data_ptr(), (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT,
+            PT, NSPLIT, TQ, TKV);
+  else if (interleaved2)
+    mla_kernel2<true, false, true, false, false, 0, 0, false, false, false, false, true>
+        <<<grid, NTHREADS2, SMEM2_NC, stream>>>(
+            tm_qn, tm_qr, tm_kn2, tm_kr2, tm_v2, (const int*)q_lens.data_ptr(),
+            (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(),
+            (const int*)cu_kv.data_ptr(), (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT,
+            PT, NSPLIT, TQ, TKV);
+  else if (w12_late_p_wait)
+    mla_kernel2<true, false, false, true><<<grid, NTHREADS2, SMEM2_NC, stream>>>(
+        tm_qn, tm_qr, tm_kn2, tm_kr2, tm_v2, (const int*)q_lens.data_ptr(),
+        (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(),
+        (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT, PT, NSPLIT, TQ, TKV);
+  else if (fixed_w9)
+    mla_kernel2<true, false, true, true, false, 6, 518, false, false, false, false, true>
+        <<<grid, NTHREADS2, SMEM2_NC, stream>>>(
+            tm_qn, tm_qr, tm_kn2, tm_kr2, tm_v2, (const int*)q_lens.data_ptr(),
+            (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(),
+            (const int*)cu_kv.data_ptr(), (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT,
+            PT, NSPLIT, TQ, TKV);
+  else if (q512_pdl)
+    mla_kernel2<true, false, true, true, false, 0, 0, false, false, false, false, true>
+        <<<grid, NTHREADS2, SMEM2_NC, stream>>>(
+            tm_qn, tm_qr, tm_kn2, tm_kr2, tm_v2, (const int*)q_lens.data_ptr(),
+            (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(),
+            (const int*)cu_kv.data_ptr(), (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT,
+            PT, NSPLIT, TQ, TKV);
+  else if (use2)
+    LAUNCH_P(true);
+  else if (usepair && pf2)
+    mla_kernel2<false, false, false, false, true><<<grid, NTHREADS2, SMEM2_NC, stream>>>(
+        tm_qn, tm_qr, tm_kn2, tm_kr2, tm_v2, (const int*)q_lens.data_ptr(),
+        (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(),
+        (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT, PT, NSPLIT, TQ, TKV);
   else if (usepair)
-    LAUNCH_P(false, false);
-  else if (causal)
-    mla_kernel<true><<<grid, NTHREADS, smem + PSZ, stream>>>(
-        tm_qn, tm_qr, tm_kn, tm_kr, tm_v, (const uint8_t*)q.data_ptr(),
+    LAUNCH_P(false);
+  else if (fixed_w0)
+    mla_kernel<true, true, true, false, true, 25, 518><<<grid_q128, NTHREADS, smem1, stream>>>(
+        tm_qn, tm_qr, tm_kn, tm_kr, tm_v128, (const uint8_t*)q.data_ptr(),
         (const uint8_t*)k.data_ptr(), (const uint8_t*)v.data_ptr(), (const int*)q_lens.data_ptr(),
         (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(),
         (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT, NSPLIT, TQ, TKV);
-  else if (fixed_w0)
-    mla_kernel<false, true, true, true, false, true, 25, 518>
-        <<<grid_q128, NTHREADS, smem1, stream>>>(
-            tm_qn, tm_qr, tm_kn, tm_kr, tm_v128, (const uint8_t*)q.data_ptr(),
-            (const uint8_t*)k.data_ptr(), (const uint8_t*)v.data_ptr(),
-            (const int*)q_lens.data_ptr(), (const int*)kv_lens.data_ptr(),
-            (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(),
-            (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT, NSPLIT, TQ, TKV);
   else if (fixed_w1)
-    mla_kernel<false, true, true, true, false, true, 24, 454>
-        <<<grid_q128, NTHREADS, smem1, stream>>>(
-            tm_qn, tm_qr, tm_kn, tm_kr, tm_v128, (const uint8_t*)q.data_ptr(),
-            (const uint8_t*)k.data_ptr(), (const uint8_t*)v.data_ptr(),
-            (const int*)q_lens.data_ptr(), (const int*)kv_lens.data_ptr(),
-            (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(),
-            (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT, NSPLIT, TQ, TKV);
+    mla_kernel<true, true, true, false, true, 24, 454><<<grid_q128, NTHREADS, smem1, stream>>>(
+        tm_qn, tm_qr, tm_kn, tm_kr, tm_v128, (const uint8_t*)q.data_ptr(),
+        (const uint8_t*)k.data_ptr(), (const uint8_t*)v.data_ptr(), (const int*)q_lens.data_ptr(),
+        (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(),
+        (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT, NSPLIT, TQ, TKV);
   else if (fixed_w2)
-    mla_kernel<false, true, true, true, false, true, 23, 160>
-        <<<grid_q128, NTHREADS, smem1, stream>>>(
-            tm_qn, tm_qr, tm_kn, tm_kr, tm_v128, (const uint8_t*)q.data_ptr(),
-            (const uint8_t*)k.data_ptr(), (const uint8_t*)v.data_ptr(),
-            (const int*)q_lens.data_ptr(), (const int*)kv_lens.data_ptr(),
-            (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(),
-            (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT, NSPLIT, TQ, TKV);
+    mla_kernel<true, true, true, false, true, 23, 160><<<grid_q128, NTHREADS, smem1, stream>>>(
+        tm_qn, tm_qr, tm_kn, tm_kr, tm_v128, (const uint8_t*)q.data_ptr(),
+        (const uint8_t*)k.data_ptr(), (const uint8_t*)v.data_ptr(), (const int*)q_lens.data_ptr(),
+        (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(),
+        (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT, NSPLIT, TQ, TKV);
   else if (fixed_w3)
-    mla_kernel<false, true, true, true, false, true, 25, 97>
-        <<<grid_q128, NTHREADS, smem1, stream>>>(
-            tm_qn, tm_qr, tm_kn, tm_kr, tm_v128, (const uint8_t*)q.data_ptr(),
-            (const uint8_t*)k.data_ptr(), (const uint8_t*)v.data_ptr(),
-            (const int*)q_lens.data_ptr(), (const int*)kv_lens.data_ptr(),
-            (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(),
-            (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT, NSPLIT, TQ, TKV);
+    mla_kernel<true, true, true, false, true, 25, 97><<<grid_q128, NTHREADS, smem1, stream>>>(
+        tm_qn, tm_qr, tm_kn, tm_kr, tm_v128, (const uint8_t*)q.data_ptr(),
+        (const uint8_t*)k.data_ptr(), (const uint8_t*)v.data_ptr(), (const int*)q_lens.data_ptr(),
+        (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(),
+        (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT, NSPLIT, TQ, TKV);
   else if (interleaved)
-    mla_kernel<false, true, true, true, false><<<grid, NTHREADS, smem1, stream>>>(
+    mla_kernel<true, true, true, false><<<grid, NTHREADS, smem1, stream>>>(
         tm_qn, tm_qr, tm_kn, tm_kr, tm_v128, (const uint8_t*)q.data_ptr(),
         (const uint8_t*)k.data_ptr(), (const uint8_t*)v.data_ptr(), (const int*)q_lens.data_ptr(),
         (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(),
         (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT, NSPLIT, TQ, TKV);
   else if (interleaved384)
-    mla_kernel<false, true, true, true><<<grid, NTHREADS, smem, stream>>>(
+    mla_kernel<true, true, true><<<grid, NTHREADS, smem, stream>>>(
         tm_qn, tm_qr, tm_kn, tm_kr, tm_v, (const uint8_t*)q.data_ptr(),
         (const uint8_t*)k.data_ptr(), (const uint8_t*)v.data_ptr(), (const int*)q_lens.data_ptr(),
         (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(),
         (__nv_bfloat16*)out.data_ptr(), lsep, partial, stats, QT, NSPLIT, TQ, TKV);
   else if (fixed_w7_m128)
-    mla_kernel<false, true, true, true, true, false, 12, 124><<<grid, NTHREADS, smem, stream>>>(
+    mla_kernel<true, true, true, true, false, 12, 124><<<grid, NTHREADS, smem, stream>>>(
         tm_qn, tm_qr, tm_kn, tm_kr, tm_v, (const uint8_t*)q.data_ptr(),
         (const uint8_t*)k.data_ptr(), (const uint8_t*)v.data_ptr(), (const int*)q_lens.data_ptr(),
         (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(),
@@ -641,7 +584,7 @@ void Run(ffi::TensorView q, ffi::TensorView k, ffi::TensorView v, ffi::TensorVie
   combine_kernel<S><<<g2, 32 * CMB_WARPS, 0, stream>>>(                                          \
       partial, stats, (__nv_bfloat16*)out.data_ptr(), lsep, (const int*)q_lens.data_ptr(),       \
       (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(), \
-      B, TQ, NSPLIT, causal, mstep)
+      B, TQ, NSPLIT)
     if (fixed_w10 || (interleaved2 && NSPLIT == 12) || fixed_w7_m128) {
       dim3 gh((nj + 2 * CMB_WARPS - 1) / (2 * CMB_WARPS));
       cudaLaunchAttribute pdl_attr[1]{};
@@ -703,7 +646,7 @@ void Run(ffi::TensorView q, ffi::TensorView k, ffi::TensorView v, ffi::TensorVie
   cudaLaunchKernelEx(&pdl_cfg, combine_kernel<S, true>, partial, stats,                   \
                      (__nv_bfloat16*)out.data_ptr(), lsep, (const int*)q_lens.data_ptr(), \
                      (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(),         \
-                     (const int*)cu_kv.data_ptr(), B, TQ, NSPLIT, causal, mstep)
+                     (const int*)cu_kv.data_ptr(), B, TQ, NSPLIT)
       switch (NSPLIT) {
         case 25:
           LAUNCH_COMBINE_PDL(25);
@@ -760,7 +703,7 @@ void Run(ffi::TensorView q, ffi::TensorView k, ffi::TensorView v, ffi::TensorVie
       pdl_cfg.numAttrs = 1;
       cudaLaunchKernelEx(&pdl_cfg, combine_half_kernel<7, true>, partial, stats,
                          (__nv_bfloat16*)out.data_ptr(), lsep, nj);
-    } else if (B == 1 && !causal && TKV == (int)max_kv_len) {
+    } else if (B == 1 && TKV == (int)max_kv_len) {
       switch (NSPLIT) {
         case 25:
           LAUNCH_COMBINE(25);
@@ -815,7 +758,7 @@ void Run(ffi::TensorView q, ffi::TensorView k, ffi::TensorView v, ffi::TensorVie
     exact_small_lse_kernel<<<TQ * HQ, 128, 0, stream>>>(
         (const uint8_t*)q.data_ptr(), (const uint8_t*)k.data_ptr(), (const int*)q_lens.data_ptr(),
         (const int*)kv_lens.data_ptr(), (const int*)cu_q.data_ptr(), (const int*)cu_kv.data_ptr(),
-        B, TQ, causal, lsep);
+        B, TQ, lsep);
     throw_on_launch_error("exact-small-LSE kernel");
   }
 }
@@ -823,12 +766,10 @@ void Run(ffi::TensorView q, ffi::TensorView k, ffi::TensorView v, ffi::TensorVie
 // Host-only size query for the dispatch adapter: bytes of workspace the
 // split-KV path needs for this call shape (0 when the call runs without
 // GMEM partials).
-int64_t WorkspaceBytes(int64_t B, int64_t TQ, int64_t TKV, int64_t max_q_len, int64_t max_kv_len,
-                       int64_t is_causal) {
+int64_t WorkspaceBytes(int64_t B, int64_t TQ, int64_t TKV, int64_t max_q_len, int64_t max_kv_len) {
   const int QT = (int)((max_q_len + BM - 1) / BM);
   if (TQ == 0 || QT == 0) return 0;
-  const int NSPLIT =
-      choose_nsplit((int)B, (int)TQ, (int)TKV, max_q_len, max_kv_len, (int)is_causal);
+  const int NSPLIT = choose_nsplit((int)B, (int)TQ, (int)TKV, max_q_len, max_kv_len);
   return (int64_t)split_workspace_bytes(NSPLIT, (int)TQ);
 }
 

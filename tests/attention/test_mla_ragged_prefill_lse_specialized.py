@@ -15,10 +15,10 @@ limitations under the License.
 
 Tests for the SM103 "specialized" LSE-emitting ragged MLA prefill backend
 of trtllm_ragged_attention_deepseek: out + base-2 LSE correctness vs an
-fp32 reference at measured serving classes (incl. the causal class),
-backend-dispatch semantics (auto routes return_lse=True on-allowlist;
-return_lse=False keeps stock; explicit never swapped; kill switch), and the
-uniform CUDA-graph capture bail.
+fp32 reference at measured non-causal serving classes, backend-dispatch
+semantics (auto routes return_lse=True on-allowlist; return_lse=False keeps
+stock; causal calls keep stock; explicit never swapped; kill switch), and
+the uniform CUDA-graph capture bail.
 """
 
 import os
@@ -96,7 +96,7 @@ def _reference(inp):
     dev = inp["q"].device
     causal = inp["causal"]
     cuq = inp["cu_q"].to(torch.int64).tolist()
-    cuk = cuq if causal else inp["cu_kv"].to(torch.int64).tolist()
+    cuk = inp["cu_kv"].to(torch.int64).tolist()
     outs, lses = [], []
     for r in range(inp["B"]):
         q0, q1 = cuq[r], cuq[r + 1]
@@ -110,7 +110,8 @@ def _reference(inp):
             qf = inp["q"][q0 + i : q0 + j].to(torch.float32)
             sc = torch.einsum("qhd,lhd->qhl", qf, kf) * SCALE
             if causal:
-                pos = torch.arange(i, j, device=dev)
+                # the n queries are the LAST n positions of the L-key context
+                pos = torch.arange(i, j, device=dev) + (L - n)
                 l_idx = torch.arange(L, device=dev)
                 sc = sc.masked_fill(
                     l_idx.view(1, 1, -1) > pos.view(-1, 1, 1), float("-inf")
@@ -171,10 +172,6 @@ def _check(o, l, gold_o, gold_l, out_atol, out_cap, lse_atol, lse_cap):
 CASES = [
     (1, 128, 12416, 128, 12416, 0, 0.0016, 0.0048, 0.0019, 0.0057),
     (1, 256, 15872, 256, 15872, 0, 0.0014, 0.0042, 0.0018, 0.0054),
-    # causal lse cap: measured max |err| is 1.5e-3 on this class (per-row
-    # re-time + 4-fresh-seed battery on an internal GB300 node); 0.02 keeps
-    # >10x margin without admitting a broken LSE.
-    (1, 16128, 16128, 16128, 16128, 1, 0.002, 0.037, 0.0047, 0.02),
 ]
 
 
@@ -275,6 +272,50 @@ def test_runtime_kv_extent_shorter_than_buffer(TQ, TKV, frac):
         spec_mod.LAST_FALLBACK_REASONS
     )
     assert torch.equal(o_nan, o) and torch.equal(l_nan, l)
+
+
+@requires_sm103
+@pytest.mark.parametrize(
+    "q_live,kv_live",
+    [
+        (8064, 16128),  # live q shorter than live kv in 16128-row buffers
+        (16128, 16128),  # exact-equal, full buffers
+        (8000, 8000),  # equal, shorter than the buffers
+    ],
+)
+def test_causal_calls_keep_stock(q_live, kv_live):
+    # The specialized kernel has no causal route. Every causal call,
+    # whatever its live lengths, is served by the stock path under "auto"
+    # (checked against the fp32 reference, where the queries are the last
+    # q_live positions of the kv_live-key context) and refused by the
+    # explicit backend.
+    inp = _make_inputs(1, 16128, 16128, 16128, 16128, 1, seed=9)
+    dev = inp["q"].device
+    inp["cu_q"] = _cu([q_live], dev)
+    inp["cu_kv"] = _cu([kv_live], dev)
+    inp["kv_lens"] = torch.tensor([kv_live], dtype=torch.int32, device=dev)
+    gold_o, gold_l = _reference(inp)
+    before = dict(spec_mod.DISPATCH_STATS)
+    o, l = _api(inp)
+    assert spec_mod.DISPATCH_STATS["specialized"] == before["specialized"]
+    assert spec_mod.DISPATCH_STATS["fallback"] == before["fallback"] + 1
+    assert spec_mod.LAST_FALLBACK_REASONS == ["causal_not_supported"]
+    o, l = o[:q_live].clone(), l[:q_live].clone()
+    # Stock-path bounds. The out cap allows one bf16 output step (0.031) on
+    # the rows with a one- or two-key context, whose values exceed 2.
+    _check(o, l, gold_o, gold_l, 0.0048, 0.037, 0.01, 0.05)
+    so, sl = _api(inp, backend="trtllm")
+    assert torch.equal(o, so[:q_live]) and torch.equal(l, sl[:q_live])
+    with pytest.raises(ValueError, match="causal_not_supported"):
+        _api(inp, backend="specialized")
+    assert spec_mod.DISPATCH_STATS["specialized"] == before["specialized"]
+
+
+def test_allowlist_has_no_causal_class():
+    # GPU-free: the allowlist carries (batch, total_q, total_kv, max_q_len,
+    # max_kv_len) tuples for non-causal classes only.
+    assert len(spec_mod.ALLOWLIST) == 13
+    assert all(len(sig) == 5 for sig in spec_mod.ALLOWLIST)
 
 
 @requires_sm103

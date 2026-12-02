@@ -53,33 +53,28 @@ constexpr int KSTAGES2 = 3;
 constexpr int PFDISTK2 = 2;
 constexpr int PFDISTV2 = 3;
 constexpr int VSTAGES2 = 2;
-// Non-causal 2-CTA routes carry a third V stage: with the lead-time refill it
-// gives the value TMA two iterations of runway, which replaces the per-tile
-// cp.async.bulk.prefetch those routes used to issue.  The causal routes keep
-// two stages because their second P buffer already uses that shared memory.
+// The 2-CTA routes carry a third V stage (the four-K-stage ones excepted):
+// with the lead-time refill it gives the value TMA two iterations of runway,
+// which replaces the per-tile cp.async.bulk.prefetch those routes used to
+// issue.
 constexpr int SMEM2_BASE = QSZ + KSTAGES2 * (PKN2SZ + PKR2SZ) + 3 * PV2SZ + 192;
 constexpr int SMEM2_CBASE = QSZ + KSTAGES2 * (PKN2SZ + PKR2SZ) + VSTAGES2 * PV2SZ + 192;
 constexpr int SMEM2_NC = SMEM2_BASE + PSZ;
 constexpr int SMEM2_C = SMEM2_CBASE + 2 * PSZ;
-constexpr int SMEM2_PC = SMEM2_CBASE + PSZ;
 constexpr int SMEM2_NC_K4 = SMEM2_CBASE + PSZ + PKN2SZ + PKR2SZ;
 constexpr int SMEM2_K4_P2_V1 = QSZ + 4 * (PKN2SZ + PKR2SZ) + PV2SZ + 2 * PSZ + 192;
 constexpr int SMEM2_NC_K2V3 = QSZ + 2 * (PKN2SZ + PKR2SZ) + 3 * PV2SZ + PSZ + 192;
-constexpr int SMEM2_C_K2V3 = QSZ + 2 * (PKN2SZ + PKR2SZ) + 3 * PV2SZ + 2 * PSZ + 192;
-static_assert(SMEM2_NC == 102592, "unexpected 2-CTA non-causal shared-memory size");
-static_assert(SMEM2_C == 110784, "unexpected 2-CTA causal shared-memory size");
-static_assert(SMEM2_PC == 94400, "unexpected packed-causal shared-memory size");
-static_assert(SMEM2_NC_K4 == 106688, "unexpected four-stage non-causal shared-memory size");
+static_assert(SMEM2_NC == 102592, "unexpected 2-CTA shared-memory size");
+static_assert(SMEM2_C == 110784, "unexpected 2-CTA two-P-buffer shared-memory size");
+static_assert(SMEM2_NC_K4 == 106688, "unexpected four-stage shared-memory size");
 static_assert(SMEM2_K4_P2_V1 == 114880, "unexpected K4/P2/V1 shared-memory size");
-static_assert(SMEM2_NC_K2V3 == 90304, "unexpected K2/V3 non-causal shared-memory size");
-static_assert(SMEM2_C_K2V3 == 106688, "unexpected causal K2/V3 shared-memory size");
+static_assert(SMEM2_NC_K2V3 == 90304, "unexpected K2/V3 shared-memory size");
 
 constexpr float QSCALE = 0.07216878364870322f * 1.4426950408889634f;
 constexpr uint32_t QSCALE_BF2 = 0x3dd53dd5u;
 constexpr uint32_t QSCALE_H2 = 0x2eaa2eaau;
 constexpr float PSHIFT = 8.0f;
 constexpr float MINIT = -1e30f;
-constexpr float MMARGIN = 2.0f;
 
 #define DEVFN __device__ __forceinline__
 
@@ -129,11 +124,6 @@ DEVFN uint32_t ex2h2(uint32_t x) {
   asm("ex2.approx.f16x2 %0, %1;" : "=r"(r) : "r"(x));
   return r;
 }
-DEVFN uint32_t subh2(uint32_t a, uint32_t b) {
-  uint32_t r;
-  asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b));
-  return r;
-}
 DEVFN uint32_t fmah2(uint32_t a, uint32_t b, uint32_t c) {
   uint32_t r;
   asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
@@ -144,16 +134,6 @@ DEVFN uint32_t pack_h2_to_f8(uint32_t a, uint32_t b) {
   asm("{ .reg .b16 lo, hi;\n"
       "cvt.rn.satfinite.e4m3x2.f16x2 lo, %1;\n"
       "cvt.rn.satfinite.e4m3x2.f16x2 hi, %2;\n"
-      "mov.b32 %0, {lo, hi}; }"
-      : "=r"(d)
-      : "r"(a), "r"(b));
-  return d;
-}
-DEVFN uint32_t pack_h2_to_e5(uint32_t a, uint32_t b) {
-  uint32_t d;
-  asm("{ .reg .b16 lo, hi;\n"
-      "cvt.rn.satfinite.e5m2x2.f16x2 lo, %1;\n"
-      "cvt.rn.satfinite.e5m2x2.f16x2 hi, %2;\n"
       "mov.b32 %0, {lo, hi}; }"
       : "=r"(d)
       : "r"(a), "r"(b));
@@ -635,8 +615,8 @@ DEVFN void split_range(int nt, int nsplit, int s, int& S_eff, int& tb, int& te) 
   }
 }
 
-template <bool CAUSAL, bool EXACT_B1 = false, bool FULL_Q = false, bool INTERLEAVED = false,
-          bool V3 = true, bool DIRECT_Q128 = false, int FIXED_NS = 0, int FIXED_NT = 0>
+template <bool EXACT_B1 = false, bool FULL_Q = false, bool INTERLEAVED = false, bool V3 = true,
+          bool DIRECT_Q128 = false, int FIXED_NS = 0, int FIXED_NT = 0>
 __global__ __launch_bounds__(NTHREADS, 2) void mla_kernel(
     const __grid_constant__ CUtensorMap tm_qn, const __grid_constant__ CUtensorMap tm_qr,
     const __grid_constant__ CUtensorMap tm_kn, const __grid_constant__ CUtensorMap tm_kr,
@@ -653,7 +633,7 @@ __global__ __launch_bounds__(NTHREADS, 2) void mla_kernel(
   uint8_t* sV = sKr + STAGES * KRSZ;
   uint8_t* sP = sV + (V3 ? VSZ : VSZ1);
   // K is double-buffered; V and P are singletons recycled under PV completion.
-  uint64_t* bar = (uint64_t*)(sP + (CAUSAL ? 2 : 1) * PSZ);
+  uint64_t* bar = (uint64_t*)(sP + PSZ);
   uint64_t* b_qk = bar;         // 2
   uint64_t* b_pv = bar + 2;     // 2
   uint64_t* b_drain = bar + 4;  // score tile released by all 4 warps
@@ -670,18 +650,11 @@ __global__ __launch_bounds__(NTHREADS, 2) void mla_kernel(
   int bid = blockIdx.x;
   int qt, h, s, r = 0;
   if constexpr (DIRECT_Q128) {
-    static_assert(!CAUSAL && EXACT_B1 && FULL_Q && INTERLEAVED && !V3);
+    static_assert(EXACT_B1 && FULL_Q && INTERLEAVED && !V3);
     static_assert(FIXED_NS > 0 && FIXED_NT > FIXED_NS);
     qt = 0;
     h = blockIdx.x;
     s = blockIdx.y;
-  } else if constexpr (CAUSAL) {
-    h = bid % HQ;
-    bid /= HQ;
-    qt = QT - 1 - (bid % QT);
-    bid /= QT;
-    s = bid % NSPLIT;
-    r = bid / NSPLIT;
   } else {
     qt = QT - 1 - (bid % QT);
     bid /= QT;
@@ -708,10 +681,7 @@ __global__ __launch_bounds__(NTHREADS, 2) void mla_kernel(
   const int tok = qbase + m0 + myrow;
 
   int kbase, kvlen;
-  if constexpr (CAUSAL) {
-    kbase = qbase;
-    kvlen = qlen;
-  } else if constexpr (EXACT_B1) {
+  if constexpr (EXACT_B1) {
     // The exact B=1 routes keep their full-buffer tile geometry (nt stays
     // TKV/BN, so the compile-time split plans hold), but the ACTIVE key
     // extent is the runtime length: a capacity-sized K/V buffer whose
@@ -725,8 +695,8 @@ __global__ __launch_bounds__(NTHREADS, 2) void mla_kernel(
     kvlen = kv_lens[r];
   }
   // Two-key softmax uses a residual P fragment in the retired first K stage.
-  const bool short_weights = !CAUSAL && !EXACT_B1 && kvlen == 2;
-  const int kv_end = CAUSAL ? min(kvlen, m0 + rows) : kvlen;
+  const bool short_weights = !EXACT_B1 && kvlen == 2;
+  const int kv_end = kvlen;
   int nt;
   if constexpr (FIXED_NT > 0)
     nt = FIXED_NT;
@@ -867,10 +837,8 @@ __global__ __launch_bounds__(NTHREADS, 2) void mla_kernel(
 
   // lv: exact (pre-quantization) weight sum — feeds the LSE and the split
   // stats.  lq: the dequantized sum of the SAME e4m3 weights the PV
-  // numerator uses — the non-causal output normalizer, so the output is a
-  // ratio of identical quantized weights (removes the uniform-attention
-  // bias).  Causal keeps the exact normalizer: its PV numerator carries
-  // the e5m2 residual and already matches it.
+  // numerator uses — the output normalizer, so the output is a ratio of
+  // identical quantized weights (removes the uniform-attention bias).
   float mv = MINIT, lv = 0.0f, lq = 0.0f;
   uint32_t sr[128];
   int stage = 0, stage_phase = 0;
@@ -923,10 +891,9 @@ __global__ __launch_bounds__(NTHREADS, 2) void mla_kernel(
       // Runtime-extent masking on every route (EXACT_B1 included): at full
       // extent the predicate is false for every tile and this costs one
       // compare per tile.
-      bool masked = (kb0 + BN > kv_hi) || (CAUSAL && (kb0 + BN - 1 > m0 + myrow));
+      bool masked = kb0 + BN > kv_hi;
       if (masked) {
         int lim = kv_hi;
-        if constexpr (CAUSAL) lim = min(lim, m0 + myrow + 1);
         lim -= kb0;
         rmax = MINIT;
 #pragma unroll
@@ -937,12 +904,7 @@ __global__ __launch_bounds__(NTHREADS, 2) void mla_kernel(
         }
       }
     }
-    float mn;
-    if constexpr (CAUSAL) {
-      float cand = fmaf(rmax, QSCALE, MMARGIN);
-      mn = (cand > mv + 1.0f) ? cand : mv;
-    } else
-      mn = fmaxf(mv, __builtin_ceilf(rmax * QSCALE * 0.25f) * 4.0f);
+    float mn = fmaxf(mv, __builtin_ceilf(rmax * QSCALE * 0.25f) * 4.0f);
     float alpha = ex2(mv - mn);
     mv = mn;
     float bshift = PSHIFT - mn;
@@ -1013,55 +975,42 @@ __global__ __launch_bounds__(NTHREADS, 2) void mla_kernel(
     [[maybe_unused]] uint32_t qs0 = 0, qs1 = 0, qs2 = 0, qs3 = 0;
 #pragma unroll
     for (int c = 0; c < 8; c++) {
-      uint32_t pr[4], pres[CAUSAL ? 4 : 1];
+      uint32_t pr[4];
 #pragma unroll
       for (int k = 0; k < 4; k++) {
         const int j = 4 * c + k;
         uint32_t e01, e23, sum01, sum23;
-        if constexpr (CAUSAL) {
-          uint32_t p01 = ex2h2(packed_args[2 * j]);
-          uint32_t p23 = ex2h2(packed_args[2 * j + 1]);
-          sum01 = p01;
-          sum23 = p23;
-          pr[k] = pack_h2_to_f8(p01, p23);
+        e01 = ex2h2(packed_args[2 * j]);
+        e23 = ex2h2(packed_args[2 * j + 1]);
+        sum01 = e01;
+        sum23 = e23;
+        pr[k] = pack_h2_to_f8(e01, e23);
+        uint32_t q01, q23;
+        if (j == 0 && short_weights) {
+          float p0 = ex2(fmaf(__int_as_float(sr[0]), QSCALE, bshift));
+          float p1 = ex2(fmaf(__int_as_float(sr[1]), QSCALE, bshift));
+          pr[k] = pack4(p0, p1, 0.f, 0.f);
           e01 = cvt_h2_f8x2((uint16_t)pr[k]);
-          e23 = cvt_h2_f8x2((uint16_t)(pr[k] >> 16));
-          pres[k] = pack_h2_to_e5(subh2(p01, e01), subh2(p23, e23));
-          e01 = addh2(e01, cvth2e5((uint16_t)pres[k]));
-          e23 = addh2(e23, cvth2e5((uint16_t)(pres[k] >> 16)));
-        } else {
-          e01 = ex2h2(packed_args[2 * j]);
-          e23 = ex2h2(packed_args[2 * j + 1]);
+          short_residual =
+              pack4e5(p0 - unpack_h((uint16_t)e01), p1 - unpack_h((uint16_t)(e01 >> 16)), 0.f, 0.f);
+          e01 = addh2(e01, cvth2e5((uint16_t)short_residual));
+          e23 = 0;
           sum01 = e01;
-          sum23 = e23;
-          pr[k] = pack_h2_to_f8(e01, e23);
-          uint32_t q01, q23;
-          if (j == 0 && short_weights) {
-            float p0 = ex2(fmaf(__int_as_float(sr[0]), QSCALE, bshift));
-            float p1 = ex2(fmaf(__int_as_float(sr[1]), QSCALE, bshift));
-            pr[k] = pack4(p0, p1, 0.f, 0.f);
-            e01 = cvt_h2_f8x2((uint16_t)pr[k]);
-            short_residual = pack4e5(p0 - unpack_h((uint16_t)e01),
-                                     p1 - unpack_h((uint16_t)(e01 >> 16)), 0.f, 0.f);
-            e01 = addh2(e01, cvth2e5((uint16_t)short_residual));
-            e23 = 0;
-            sum01 = e01;
-            sum23 = 0;
-            // short path ships quantized+e5m2-residual weights: the
-            // numerator-matching sum IS sum01.
-            q01 = e01;
-            q23 = 0;
-          } else {
-            q01 = cvt_h2_f8x2((uint16_t)pr[k]);
-            q23 = cvt_h2_f8x2((uint16_t)(pr[k] >> 16));
-          }
-          if ((j & 1) == 0) {
-            qs0 = addh2(qs0, q01);
-            qs1 = addh2(qs1, q23);
-          } else {
-            qs2 = addh2(qs2, q01);
-            qs3 = addh2(qs3, q23);
-          }
+          sum23 = 0;
+          // short path ships quantized+e5m2-residual weights: the
+          // numerator-matching sum IS sum01.
+          q01 = e01;
+          q23 = 0;
+        } else {
+          q01 = cvt_h2_f8x2((uint16_t)pr[k]);
+          q23 = cvt_h2_f8x2((uint16_t)(pr[k] >> 16));
+        }
+        if ((j & 1) == 0) {
+          qs0 = addh2(qs0, q01);
+          qs1 = addh2(qs1, q23);
+        } else {
+          qs2 = addh2(qs2, q01);
+          qs3 = addh2(qs3, q23);
         }
         if ((j & 1) == 0) {
           ps0 = addh2(ps0, sum01);
@@ -1076,9 +1025,6 @@ __global__ __launch_bounds__(NTHREADS, 2) void mla_kernel(
           *(uint4*)(sKn + c * (BM * 16) + myrow * 16) =
               make_uint4(c == 0 ? short_residual : 0u, 0u, 0u, 0u);
         *(uint4*)(sP + c * (BM * 16) + myrow * 16) = make_uint4(pr[0], pr[1], pr[2], pr[3]);
-        if constexpr (CAUSAL)
-          *(uint4*)(sP + PSZ + c * (BM * 16) + myrow * 16) =
-              make_uint4(pres[0], pres[1], pres[2], pres[3]);
       }
     }
     float l0 = unpack_h((uint16_t)ps0) + unpack_h((uint16_t)(ps0 >> 16));
@@ -1086,13 +1032,11 @@ __global__ __launch_bounds__(NTHREADS, 2) void mla_kernel(
     float l2 = unpack_h((uint16_t)ps2) + unpack_h((uint16_t)(ps2 >> 16));
     float l3 = unpack_h((uint16_t)ps3) + unpack_h((uint16_t)(ps3 >> 16));
     lv = lv * alpha + ((l0 + l1) + (l2 + l3));
-    if constexpr (!CAUSAL) {
-      float q0 = unpack_h((uint16_t)qs0) + unpack_h((uint16_t)(qs0 >> 16));
-      float q1 = unpack_h((uint16_t)qs1) + unpack_h((uint16_t)(qs1 >> 16));
-      float q2 = unpack_h((uint16_t)qs2) + unpack_h((uint16_t)(qs2 >> 16));
-      float q3 = unpack_h((uint16_t)qs3) + unpack_h((uint16_t)(qs3 >> 16));
-      lq = lq * alpha + ((q0 + q1) + (q2 + q3));
-    }
+    float q0 = unpack_h((uint16_t)qs0) + unpack_h((uint16_t)(qs0 >> 16));
+    float q1 = unpack_h((uint16_t)qs1) + unpack_h((uint16_t)(qs1 >> 16));
+    float q2 = unpack_h((uint16_t)qs2) + unpack_h((uint16_t)(qs2 >> 16));
+    float q3 = unpack_h((uint16_t)qs3) + unpack_h((uint16_t)(qs3 >> 16));
+    lq = lq * alpha + ((q0 + q1) + (q2 + q3));
 
     if (__any_sync(0xffffffffu, alpha != 1.0f) && it > 0) {
       uint32_t orr[32];
@@ -1135,10 +1079,6 @@ __global__ __launch_bounds__(NTHREADS, 2) void mla_kernel(
             if (short_weights && kb == 0)
               umma(tO, mkdesc_sw(smaddr(sKn), BM, 8, 0),
                    mkdesc_sw(smaddr(sV + vb * VHALF), 8, 64, 2), IDESC_PV | (1u << 7), 1u);
-            if constexpr (CAUSAL)
-              umma(tO, mkdesc_sw(smaddr(sP + PSZ + kb * 4096), BM, 8, 0),
-                   mkdesc_sw(smaddr(sV + vb * VHALF + (kb & 1) * 4096), 8, 64, 2),
-                   IDESC_PV | (1u << 7), 1u);
           }
           tc_commit(&b_pv[it & 1]);
         }
@@ -1156,9 +1096,6 @@ __global__ __launch_bounds__(NTHREADS, 2) void mla_kernel(
             if (short_weights && kb == 0)
               umma(tO, mkdesc_sw(smaddr(sKn), BM, 8, 0), mkdesc_sw(smaddr(sV), 8, 64, 2),
                    IDESC_PV | (1u << 7), 1u);
-            if constexpr (CAUSAL)
-              umma(tO, mkdesc_sw(smaddr(sP + PSZ + kb * 4096), BM, 8, 0),
-                   mkdesc_sw(smaddr(sV + kb * 4096), 8, 64, 2), IDESC_PV | (1u << 7), 1u);
           }
           tc_commit(&b_pv[it & 1]);
         }
@@ -1172,11 +1109,11 @@ __global__ __launch_bounds__(NTHREADS, 2) void mla_kernel(
   tc_fence_after();
 
   // ---------------- epilogue ----------------
-  // Non-causal normalizes the output by the quantized-weight sum; the LSE
+  // The output is normalized by the quantized-weight sum; the LSE
   // and the split stats keep the exact sum (the split combine weights the
   // lq-normalized partials by the exact per-split sums — exact for uniform
   // rows, second-order otherwise).
-  const float nrm = CAUSAL ? lv : lq;
+  const float nrm = lq;
   // NaN statistics on a nonempty row must poison the output as well as the
   // LSE (reducer policy); 1/NaN keeps the row NaN.  inv == 0 stays reserved
   // for the empty-KV row.
@@ -1265,12 +1202,11 @@ __global__ __launch_bounds__(NTHREADS, 2) void mla_kernel(
 // pass over K/V serves 256 query rows instead of 128.  EXACT keeps the
 // branch-free instantiation for the packed B=1 full-tile unsplit shape; the
 // general instantiation adds split-KV, ragged batches, partial query/KV
-// tiles, odd query-tile counts and the causal form.
-template <bool CAUSAL, bool EXACT, bool PADDED = false, bool PACKED_CAUSAL = false,
-          bool INTERLEAVED2 = false, bool LATE_P_WAIT = false, bool PF2 = false, int FIXED_NS = 0,
-          int FIXED_NT = 0, bool K4 = false, bool P2 = false, bool V1 = false, bool TS_P = false,
-          bool PDL = false, bool K2 = false, bool V3 = false, bool PACKED_STATS = false,
-          bool V4 = false>
+// tiles and odd query-tile counts.
+template <bool EXACT, bool PADDED = false, bool INTERLEAVED2 = false, bool LATE_P_WAIT = false,
+          bool PF2 = false, int FIXED_NS = 0, int FIXED_NT = 0, bool K4 = false, bool P2 = false,
+          bool V1 = false, bool TS_P = false, bool PDL = false, bool K2 = false, bool V3 = false,
+          bool PACKED_STATS = false, bool V4 = false>
 __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS2, 2) void mla_kernel2(
     const __grid_constant__ CUtensorMap tm_qn, const __grid_constant__ CUtensorMap tm_qr,
     const __grid_constant__ CUtensorMap tm_kn, const __grid_constant__ CUtensorMap tm_kr,
@@ -1278,12 +1214,10 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS2, 2) void mla_ke
     const int* __restrict__ kv_lens, const int* __restrict__ cu_q, const int* __restrict__ cu_kv,
     __nv_bfloat16* __restrict__ Out, float* __restrict__ Lse, uint16_t* __restrict__ partial,
     float2* __restrict__ stats, int QT, int PT, int NSPLIT, int TQ, int TKV) {
-  // Packed causal reuses its two primary-P slots for one primary/residual
-  // pair, retaining the existing shared-memory footprint and occupancy.
-  constexpr int PSTAGES2 = (P2 && !PACKED_CAUSAL) ? 2 : 1;
-  constexpr int PBYTES2 = CAUSAL ? 2 * PSZ : PSZ;
+  constexpr int PSTAGES2 = P2 ? 2 : 1;
+  constexpr int PBYTES2 = PSZ;
   constexpr int KS = K4 ? 4 : (K2 ? 2 : KSTAGES2);
-  constexpr int VS = V4 ? 4 : (V1 ? 1 : ((V3 || (!CAUSAL && !K4)) ? 3 : VSTAGES2));
+  constexpr int VS = V4 ? 4 : (V1 ? 1 : ((V3 || !K4) ? 3 : VSTAGES2));
   extern __shared__ __align__(1024) char smem[];
   uint8_t* sQn = (uint8_t*)smem;
   uint8_t* sQr = sQn + QNSZ;
@@ -1313,35 +1247,24 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS2, 2) void mla_ke
   const int split_stride = FIXED_NS > 0 ? FIXED_NS : NSPLIT;
   int pair = blockIdx.x >> 1;
   int qt, h, s = 0, r = 0;
-  if constexpr (PACKED_CAUSAL) {
-    h = pair % HQ;
-    const int qp = pair / HQ;
-    qt = 2 * (PT - 1 - qp) + rank;
-  } else if constexpr (EXACT) {
+  if constexpr (EXACT) {
     const int qpair = pair % PT;
     h = (pair / PT) % HQ;
     s = (pair / (PT * HQ)) % split_stride;
     qt = QT - 1 - (2 * qpair + rank);
   } else {
     int p = pair, qp;
-    if constexpr (CAUSAL) {
-      h = p % HQ;
-      p /= HQ;
-      qp = p % PT;
-      p /= PT;
-    } else {
-      qp = p % PT;
-      p /= PT;
-      h = p % HQ;
-      p /= HQ;
-    }
+    qp = p % PT;
+    p /= PT;
+    h = p % HQ;
+    p /= HQ;
     s = p % NSPLIT;
     r = p / NSPLIT;
     qt = 2 * (PT - 1 - qp) + rank;
   }
 
   int qbase, qlen;
-  if constexpr (EXACT || PADDED || PACKED_CAUSAL) {
+  if constexpr (EXACT || PADDED) {
     qbase = 0;
     qlen = TQ;
   } else {
@@ -1350,23 +1273,20 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS2, 2) void mla_ke
   }
   const int m0 = qt * BM;
   const int m0p = m0 - rank * BM;  // rank-0 row base of this pair
-  if constexpr (!EXACT && !PACKED_CAUSAL) {
+  if constexpr (!EXACT) {
     if (m0p >= qlen) return;  // both ranks idle: safe to leave together
   }
-  const int rows = (EXACT || PACKED_CAUSAL) ? BM : max(0, min(BM, qlen - m0));
+  const int rows = EXACT ? BM : max(0, min(BM, qlen - m0));
   // The second rank of an odd final query pair has no output rows. It must
   // still feed its K/V half to the pair MMA, but its score and softmax warps
   // can retire once the pair-wide barrier counts exclude them.
-  const bool idle_rank = !(EXACT || PACKED_CAUSAL) && (rank == 1) && (m0 >= qlen);
-  const bool pair_short = !(EXACT || PACKED_CAUSAL) && (m0p + BM >= qlen);
+  const bool idle_rank = !EXACT && (rank == 1) && (m0 >= qlen);
+  const bool pair_short = !EXACT && (m0p + BM >= qlen);
   const int myrow = warp * 32 + lane;
   const int tok = qbase + m0 + myrow;
 
   int kbase, kvlen;
-  if constexpr (CAUSAL) {
-    kbase = qbase;
-    kvlen = qlen;
-  } else if constexpr (EXACT || PADDED) {
+  if constexpr (EXACT || PADDED) {
     // Full-buffer tile geometry with the runtime ACTIVE key extent (see
     // mla_kernel): keys past kvlen are masked to -inf, so a capacity-sized
     // buffer with shorter cumulative offsets stays correct; at full extent
@@ -1378,15 +1298,15 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS2, 2) void mla_ke
     kvlen = kv_lens[r];
   }
   // Two-key softmax uses a residual P fragment in the retired first K stage.
-  const bool short_weights = !CAUSAL && !EXACT && !PADDED && kvlen == 2;
+  const bool short_weights = !EXACT && !PADDED && kvlen == 2;
   // Pair-wide key extent: both CTAs must run the same tile count.
-  const int kv_end = CAUSAL ? min(kvlen, m0p + 2 * BM) : kvlen;
+  const int kv_end = kvlen;
   int nt;
   if constexpr (FIXED_NT > 0)
     nt = FIXED_NT;
   else
     nt = (EXACT || PADDED) ? (TKV / BN) : ((kv_end + BN - 1) / BN);
-  if constexpr (!EXACT && !PADDED && !PACKED_CAUSAL) {
+  if constexpr (!EXACT && !PADDED) {
     if (nt == 0) {
       if (NSPLIT == 1 && myrow < rows) {
         uint4 z = make_uint4(0u, 0u, 0u, 0u);
@@ -1421,11 +1341,9 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS2, 2) void mla_ke
     tile_step = S_eff;
     t_end = t_begin + ntiles * tile_step;
   } else {
-    if constexpr (!PACKED_CAUSAL) {
-      if (NSPLIT > 1) {
-        split_range(nt, NSPLIT, s, S_eff, t_begin, t_end);
-        if (s >= S_eff) return;
-      }
+    if (NSPLIT > 1) {
+      split_range(nt, NSPLIT, s, S_eff, t_begin, t_end);
+      if (s >= S_eff) return;
     }
     ntiles = t_end - t_begin;
   }
@@ -1439,7 +1357,7 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS2, 2) void mla_ke
     }
   }
   // Per-rank masking limit (the partner may own more keys than we do).
-  const int kv_hi = min(t_end * BN, CAUSAL ? min(kvlen, m0 + rows) : kvlen);
+  const int kv_hi = min(t_end * BN, kvlen);
 
   // The collective allocation requires both CTAs to have entered the cluster.
   cluster_sync();
@@ -1466,7 +1384,7 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS2, 2) void mla_ke
     for (int st = 0; st < VS; ++st) mbar_init(&tbar_v[st], 1);
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
   }
-  if constexpr (!EXACT && !PADDED && !PACKED_CAUSAL) {
+  if constexpr (!EXACT && !PADDED) {
     if ((kvlen & (BN - 1)) != 0) {
       // See mla_kernel: initialize every stage before the first partial TMA.
 #pragma unroll
@@ -1564,7 +1482,7 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS2, 2) void mla_ke
 
   if (producer) {
     uint64_t dN0 = 0, dR0 = 0;
-    if constexpr ((EXACT && LATE_P_WAIT) || PACKED_CAUSAL) {
+    if constexpr (EXACT && LATE_P_WAIT) {
       // Exact long paths keep scalar descriptor bases. Q/K share layout bits,
       // so K-stage and 32-byte slice descriptors are encoded-address adds
       // rather than twelve full cvta/mask/shift/OR reconstructions per tile.
@@ -1603,7 +1521,7 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS2, 2) void mla_ke
           mbar_wait_cluster(b_kready, (it + 1) & 1);
           if (elect_one()) {
             tc_fence_after();
-            if constexpr ((EXACT && LATE_P_WAIT) || PACKED_CAUSAL) {
+            if constexpr (EXACT && LATE_P_WAIT) {
               constexpr uint64_t KN_OFF = (QNSZ + QRSZ) >> 4;
               constexpr uint64_t KR_OFF = (QRSZ + KS * PKN2SZ) >> 4;
               const uint64_t dKn = dN0 + KN_OFF + ((uint64_t)next_stage << 9);
@@ -1635,7 +1553,7 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS2, 2) void mla_ke
   } else if (consumer) {
     if (!idle_rank) {
       // lv exact for LSE/stats; lq = dequantized e4m3 weight sum, the
-      // non-causal output normalizer (see mla_kernel).
+      // output normalizer (see mla_kernel).
       float mv = MINIT, lv = 0.0f, lq = 0.0f;
       uint32_t sr[128];
       for (int it = 0; it < ntiles; it++) {
@@ -1665,10 +1583,9 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS2, 2) void mla_ke
 
         {
           // Runtime-extent masking on every route (see mla_kernel).
-          bool masked = (kb0 + BN > kv_hi) || (CAUSAL && (kb0 + BN - 1 > m0 + myrow));
+          bool masked = kb0 + BN > kv_hi;
           if (masked) {
             int lim = kv_hi;
-            if constexpr (CAUSAL) lim = min(lim, m0 + myrow + 1);
             lim -= kb0;
             rmax = MINIT;
 #pragma unroll
@@ -1679,12 +1596,7 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS2, 2) void mla_ke
             }
           }
         }
-        float mn;
-        if constexpr (CAUSAL) {
-          float cand = fmaf(rmax, QSCALE, MMARGIN);
-          mn = (cand > mv + 1.0f) ? cand : mv;
-        } else
-          mn = fmaxf(mv, __builtin_ceilf(rmax * QSCALE * 0.25f) * 4.0f);
+        float mn = fmaxf(mv, __builtin_ceilf(rmax * QSCALE * 0.25f) * 4.0f);
         float alpha = ex2(mv - mn);
         mv = mn;
         // Use one FP32 scale and center for the maximum and every probability.
@@ -1711,61 +1623,45 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS2, 2) void mla_ke
         uint32_t short_residual = 0;
         uint32_t ps0 = 0, ps1 = 0, ps2 = 0, ps3 = 0;
         [[maybe_unused]] uint32_t qs0 = 0, qs1 = 0, qs2 = 0, qs3 = 0;
-        uint32_t held_p[4], held_pres[CAUSAL ? 4 : 1];
+        uint32_t held_p[4];
 #pragma unroll
         for (int c = 0; c < 8; c++) {
-          uint32_t pr[4], pres[CAUSAL ? 4 : 1];
+          uint32_t pr[4];
 #pragma unroll
           for (int k = 0; k < 4; k++) {
             const int j = 4 * c + k;
             uint32_t e01, e23, sum01, sum23;
-            if constexpr (CAUSAL) {
-              uint32_t p01, p23;
-              p01 = ex2h2(packed_args[2 * j]);
-              p23 = ex2h2(packed_args[2 * j + 1]);
-              sum01 = p01;
-              sum23 = p23;
-              pr[k] = pack_h2_to_f8(p01, p23);
-              {
-                e01 = cvt_h2_f8x2((uint16_t)pr[k]);
-                e23 = cvt_h2_f8x2((uint16_t)(pr[k] >> 16));
-                pres[k] = pack_h2_to_e5(subh2(p01, e01), subh2(p23, e23));
-                e01 = addh2(e01, cvth2e5((uint16_t)pres[k]));
-                e23 = addh2(e23, cvth2e5((uint16_t)(pres[k] >> 16)));
-              }
-            } else {
-              e01 = ex2h2(packed_args[2 * j]);
-              e23 = ex2h2(packed_args[2 * j + 1]);
+            e01 = ex2h2(packed_args[2 * j]);
+            e23 = ex2h2(packed_args[2 * j + 1]);
+            sum01 = e01;
+            sum23 = e23;
+            pr[k] = pack_h2_to_f8(e01, e23);
+            uint32_t q01, q23;
+            if (j == 0 && short_weights) {
+              float p0 = ex2(fmaf(__int_as_float(sr[0]), QSCALE, bshift));
+              float p1 = ex2(fmaf(__int_as_float(sr[1]), QSCALE, bshift));
+              pr[k] = pack4(p0, p1, 0.f, 0.f);
+              e01 = cvt_h2_f8x2((uint16_t)pr[k]);
+              short_residual = pack4e5(p0 - unpack_h((uint16_t)e01),
+                                       p1 - unpack_h((uint16_t)(e01 >> 16)), 0.f, 0.f);
+              e01 = addh2(e01, cvth2e5((uint16_t)short_residual));
+              e23 = 0;
               sum01 = e01;
-              sum23 = e23;
-              pr[k] = pack_h2_to_f8(e01, e23);
-              uint32_t q01, q23;
-              if (j == 0 && short_weights) {
-                float p0 = ex2(fmaf(__int_as_float(sr[0]), QSCALE, bshift));
-                float p1 = ex2(fmaf(__int_as_float(sr[1]), QSCALE, bshift));
-                pr[k] = pack4(p0, p1, 0.f, 0.f);
-                e01 = cvt_h2_f8x2((uint16_t)pr[k]);
-                short_residual = pack4e5(p0 - unpack_h((uint16_t)e01),
-                                         p1 - unpack_h((uint16_t)(e01 >> 16)), 0.f, 0.f);
-                e01 = addh2(e01, cvth2e5((uint16_t)short_residual));
-                e23 = 0;
-                sum01 = e01;
-                sum23 = 0;
-                // short path ships quantized+e5m2-residual weights: the
-                // numerator-matching sum IS sum01.
-                q01 = e01;
-                q23 = 0;
-              } else {
-                q01 = cvt_h2_f8x2((uint16_t)pr[k]);
-                q23 = cvt_h2_f8x2((uint16_t)(pr[k] >> 16));
-              }
-              if ((j & 1) == 0) {
-                qs0 = addh2(qs0, q01);
-                qs1 = addh2(qs1, q23);
-              } else {
-                qs2 = addh2(qs2, q01);
-                qs3 = addh2(qs3, q23);
-              }
+              sum23 = 0;
+              // short path ships quantized+e5m2-residual weights: the
+              // numerator-matching sum IS sum01.
+              q01 = e01;
+              q23 = 0;
+            } else {
+              q01 = cvt_h2_f8x2((uint16_t)pr[k]);
+              q23 = cvt_h2_f8x2((uint16_t)(pr[k] >> 16));
+            }
+            if ((j & 1) == 0) {
+              qs0 = addh2(qs0, q01);
+              qs1 = addh2(qs1, q23);
+            } else {
+              qs2 = addh2(qs2, q01);
+              qs3 = addh2(qs3, q23);
             }
             if ((j & 1) == 0) {
               ps0 = addh2(ps0, sum01);
@@ -1783,7 +1679,6 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS2, 2) void mla_ke
 #pragma unroll
               for (int k = 0; k < 4; ++k) {
                 held_p[k] = pr[k];
-                if constexpr (CAUSAL) held_pres[k] = pres[k];
               }
               continue;
             }
@@ -1794,9 +1689,6 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS2, 2) void mla_ke
               else
                 *(uint4*)(sPw + myrow * 16) =
                     make_uint4(held_p[0], held_p[1], held_p[2], held_p[3]);
-              if constexpr (CAUSAL)
-                *(uint4*)(sPw + PSZ + myrow * 16) =
-                    make_uint4(held_pres[0], held_pres[1], held_pres[2], held_pres[3]);
             }
           } else if constexpr (LATE_P_WAIT) {
             if (c == 0 && it >= PSTAGES2)
@@ -1806,22 +1698,17 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS2, 2) void mla_ke
             tmem_st4(tP + tlane + 4 * c, pr);
           else
             *(uint4*)(sPw + c * (BM * 16) + myrow * 16) = make_uint4(pr[0], pr[1], pr[2], pr[3]);
-          if constexpr (CAUSAL)
-            *(uint4*)(sPw + PSZ + c * (BM * 16) + myrow * 16) =
-                make_uint4(pres[0], pres[1], pres[2], pres[3]);
         }
         float l0 = unpack_h((uint16_t)ps0) + unpack_h((uint16_t)(ps0 >> 16));
         float l1 = unpack_h((uint16_t)ps1) + unpack_h((uint16_t)(ps1 >> 16));
         float l2 = unpack_h((uint16_t)ps2) + unpack_h((uint16_t)(ps2 >> 16));
         float l3 = unpack_h((uint16_t)ps3) + unpack_h((uint16_t)(ps3 >> 16));
         lv = lv * alpha + ((l0 + l1) + (l2 + l3));
-        if constexpr (!CAUSAL) {
-          float q0 = unpack_h((uint16_t)qs0) + unpack_h((uint16_t)(qs0 >> 16));
-          float q1 = unpack_h((uint16_t)qs1) + unpack_h((uint16_t)(qs1 >> 16));
-          float q2 = unpack_h((uint16_t)qs2) + unpack_h((uint16_t)(qs2 >> 16));
-          float q3 = unpack_h((uint16_t)qs3) + unpack_h((uint16_t)(qs3 >> 16));
-          lq = lq * alpha + ((q0 + q1) + (q2 + q3));
-        }
+        float q0 = unpack_h((uint16_t)qs0) + unpack_h((uint16_t)(qs0 >> 16));
+        float q1 = unpack_h((uint16_t)qs1) + unpack_h((uint16_t)(qs1 >> 16));
+        float q2 = unpack_h((uint16_t)qs2) + unpack_h((uint16_t)(qs2 >> 16));
+        float q3 = unpack_h((uint16_t)qs3) + unpack_h((uint16_t)(qs3 >> 16));
+        lq = lq * alpha + ((q0 + q1) + (q2 + q3));
 
         if (__any_sync(0xffffffffu, alpha != 1.0f) && it > 0) {
           // A single-stage late-wait route acquired this exact completion phase
@@ -1830,8 +1717,7 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS2, 2) void mla_ke
           if constexpr (!(LATE_P_WAIT && PSTAGES2 == 1))
             mbar_wait_tc(&b_pv[(it - 1) & 1], ((it - 1) >> 1) & 1);
           tc_fence_after();
-          if constexpr (PACKED_CAUSAL || (!CAUSAL && EXACT && LATE_P_WAIT && !INTERLEAVED2 &&
-                                          FIXED_NS == 0 && !PADDED)) {
+          if constexpr (EXACT && LATE_P_WAIT && !INTERLEAVED2 && FIXED_NS == 0 && !PADDED) {
             // These routes already own a 128-register score fragment; reuse it to
             // rescale the full output row with one TMEM transaction instead of
             // four serialized 32-column load/wait/store groups.
@@ -1876,18 +1762,18 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS2, 2) void mla_ke
       // published.  Start the reciprocal and direct LSE store while the final
       // asynchronous PV MMA is still in flight, then wait only before TMEM O is
       // consumed.
-      // Non-causal normalizes the output by the quantized-weight sum; the
+      // The output is normalized by the quantized-weight sum; the
       // LSE and the split stats keep the exact sum (see mla_kernel).
-      const float nrm = CAUSAL ? lv : lq;
+      const float nrm = lq;
       // NaN statistics on a nonempty row must poison the output as well as
       // the LSE (reducer policy); 1/NaN keeps the row NaN.  inv == 0 stays
       // reserved for the empty-KV row.
       float inv = (nrm > 0.0f || isnan(nrm)) ? 1.0f / nrm : 0.0f;
       uint16_t* ep = reinterpret_cast<uint16_t*>(sQn);
       constexpr bool WIDE_DIRECT_EPI =
-          !CAUSAL && EXACT && LATE_P_WAIT && !INTERLEAVED2 && FIXED_NS == 0 && !PADDED;
-      const bool split = (PACKED_CAUSAL || WIDE_DIRECT_EPI) ? false : (split_stride > 1);
-      if (!split && (EXACT || PACKED_CAUSAL || myrow < rows)) Lse[tok * HQ + h] = lse2(mv, lv);
+          EXACT && LATE_P_WAIT && !INTERLEAVED2 && FIXED_NS == 0 && !PADDED;
+      const bool split = WIDE_DIRECT_EPI ? false : (split_stride > 1);
+      if (!split && (EXACT || myrow < rows)) Lse[tok * HQ + h] = lse2(mv, lv);
       mbar_wait_tc(&b_pv[(ntiles - 1) & 1], ((ntiles - 1) >> 1) & 1);
       tc_fence_after();
       uint32_t orr[32];
@@ -1929,37 +1815,12 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS2, 2) void mla_ke
             }
           }
         }
-      } else if constexpr (PACKED_CAUSAL) {
-        // Keep two 32-column TMEM loads in flight before waiting, halving the
-        // serialized load-wait groups while reusing the dead score fragment.
-#pragma unroll
-        for (int cb = 0; cb < 4; cb += 2) {
-          tmem_ld32(sr, tO + tlane + cb * 32);
-          tmem_ld32(sr + 32, tO + tlane + (cb + 1) * 32);
-          tc_wait_ld();
-#pragma unroll
-          for (int cc = 0; cc < 2; ++cc) {
-            const int c = cb + cc;
-            uint32_t ov[16];
-#pragma unroll
-            for (int j = 0; j < 16; j++)
-              ov[j] = pack_bf2(__int_as_float(sr[cc * 32 + 2 * j]) * inv,
-                               __int_as_float(sr[cc * 32 + 2 * j + 1]) * inv);
-#pragma unroll
-            for (int j = 0; j < 4; j++) {
-              int logical = c * 32 + j * 8;
-              int physical = logical ^ ((myrow & 7) * 8);
-              *(uint4*)(ep + myrow * DV + physical) =
-                  make_uint4(ov[4 * j], ov[4 * j + 1], ov[4 * j + 2], ov[4 * j + 3]);
-            }
-          }
-        }
       } else {
 #pragma unroll
         for (int c = 0; c < 4; c++) {
           tmem_ld32(orr, tO + tlane + c * 32);
           tc_wait_ld();
-          if (EXACT || PACKED_CAUSAL || myrow < rows) {
+          if (EXACT || myrow < rows) {
             {
               uint32_t ov[16];
 #pragma unroll
@@ -1994,7 +1855,7 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS2, 2) void mla_ke
 #pragma unroll
         for (int rb = 0; rb < 32; rb += 2) {
           int row_out = warp * 32 + rb + (lane >> 4);
-          if (EXACT || PACKED_CAUSAL || row_out < rows) {
+          if (EXACT || row_out < rows) {
             int col = (lane & 15) * 8;
             int physical = col ^ ((row_out & 7) * 8);
             int tok_out = qbase + m0 + row_out;
@@ -2003,11 +1864,9 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS2, 2) void mla_ke
           }
         }
       }
-      if constexpr (!PACKED_CAUSAL) {
-        if (split && myrow < rows) {
-          const size_t si = (size_t)(tok * HQ + h) * split_stride + s;
-          stats[si] = make_float2(mv, lv);
-        }
+      if (split && myrow < rows) {
+        const size_t si = (size_t)(tok * HQ + h) * split_stride + s;
+        stats[si] = make_float2(mv, lv);
       }
     }  // !idle_rank
   } else {
@@ -2051,11 +1910,6 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS2, 2) void mla_ke
                     vd, IDESC_PV2, (it == 0 && kb == 0) ? 0u : 1u);
             if (short_weights && kb == 0)
               umma2(tO, mkdesc_sw(smaddr(sKn), BM, 8, 0), vd, IDESC_PV2 | (1u << 7), 1u);
-            if constexpr (CAUSAL)
-              umma2(tO,
-                    mkdesc_sw(smaddr(sP + (it & (PSTAGES2 - 1)) * PBYTES2 + PSZ + kb * 4096), BM, 8,
-                              0),
-                    vd, IDESC_PV2 | (1u << 7), 1u);
           }
           tc_commit2(&b_pv[it & 1]);
         }
@@ -2066,7 +1920,7 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS2, 2) void mla_ke
       if (ld >= VS && ld < ntiles) {
         const int lst = ld % VS;
         mbar_wait(&b_pv[(ld - VS) & 1], ((ld - VS) >> 1) & 1);
-        if constexpr (!EXACT && !PADDED && !PACKED_CAUSAL) {
+        if constexpr (!EXACT && !PADDED) {
           const int vt = t_begin + ld * tile_step;
           if ((kvlen & (BN - 1)) != 0 && vt * BN + BN > kvlen) {
             for (int i = lane * 16; i < PV2SZ; i += 32 * 16)
@@ -2095,7 +1949,7 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS2, 2) void mla_ke
   // The exact W10 specialization has a separate 12-way combine pass.  Let
   // that dependent grid begin once every attention CTA has published its
   // partial/stat row; TMEM teardown can overlap its prologue.
-  if constexpr (PDL || (!CAUSAL && EXACT && INTERLEAVED2 && FIXED_NS == 12 && FIXED_NT == 518))
+  if constexpr (PDL || (EXACT && INTERLEAVED2 && FIXED_NS == 12 && FIXED_NT == 518))
     if (tid == 0) grid_launch_dependents();
   if (warp == 0) tmem_dealloc2(tbase, 256);
 }
@@ -2111,7 +1965,7 @@ __global__ __launch_bounds__(32 * CMB_WARPS, 1) void combine_kernel(
     const uint16_t* __restrict__ partial, const float2* __restrict__ stats,
     __nv_bfloat16* __restrict__ Out, float* __restrict__ Lse, const int* __restrict__ q_lens,
     const int* __restrict__ kv_lens, const int* __restrict__ cu_q, const int* __restrict__ cu_kv,
-    int B, int TQ, int NSPLIT, int causal, int mstep) {
+    int B, int TQ, int NSPLIT) {
   if constexpr (PDL) grid_wait_prerequisite();
   __shared__ float sw[CMB_WARPS][64];
   const int warp = threadIdx.x >> 5;
@@ -2130,13 +1984,7 @@ __global__ __launch_bounds__(32 * CMB_WARPS, 1) void combine_kernel(
       hi = mid;
   }
   const int r = lo;
-  const int qbase = cu_q[r];
-  const int qlen = q_lens[r];
-  const int m0 = ((tok - qbase) / mstep) * mstep;
-  const int rws = min(mstep, qlen - m0);
-  const int kvlen = causal ? qlen : kv_lens[r];
-  const int kv_end = causal ? min(kvlen, m0 + rws) : kvlen;
-  const int nt = (kv_end + BN - 1) / BN;
+  const int nt = (kv_lens[r] + BN - 1) / BN;
   const int split_stride = FIXED_SPLIT ? FIXED_SPLIT : NSPLIT;
   const int S = FIXED_SPLIT ? FIXED_SPLIT : ((nt >= NSPLIT) ? NSPLIT : nt);
 
@@ -2344,7 +2192,7 @@ __global__ __launch_bounds__(32 * CMB_WARPS,
 __global__ __launch_bounds__(128) void exact_small_lse_kernel(
     const uint8_t* __restrict__ Q, const uint8_t* __restrict__ K, const int* __restrict__ q_lens,
     const int* __restrict__ kv_lens, const int* __restrict__ cu_q, const int* __restrict__ cu_kv,
-    int B, int TQ, int causal, float* __restrict__ Lse) {
+    int B, int TQ, float* __restrict__ Lse) {
   const int j = blockIdx.x;
   if (j >= TQ * HQ) return;
   const int tok = j / HQ;
@@ -2362,8 +2210,8 @@ __global__ __launch_bounds__(128) void exact_small_lse_kernel(
     }
     const int qbase = cu_q[lo];
     meta[0] = qbase;
-    meta[1] = causal ? qbase : cu_kv[lo];
-    meta[2] = causal ? (tok - qbase + 1) : kv_lens[lo];
+    meta[1] = cu_kv[lo];
+    meta[2] = kv_lens[lo];
   }
   __syncthreads();
   const int kbase = meta[1];
