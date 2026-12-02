@@ -1047,7 +1047,7 @@ $L__BB0_55:
 	shl.b32 	%r139, %r3, 5;
 	shl.b32 	%r605, %r1, 1;
 	and.b32  	%r140, %r605, 6;
-	mul.f32 	%f1, %f339, 0f3FB8AA3B;
+	mov.f32 %f1, %f339; // Keep logits in natural-log units.
 	max.s32 	%r606, %r129, 1;
 	neg.s32 	%r1157, %r606;
 	or.b32  	%r1156, %r21, 16;
@@ -1447,10 +1447,12 @@ $L__BB0_59:
 	// end inline asm
 	sub.f32 	%f515, %f903, %f1032;
 	// begin inline asm
+	mul.f32 %f515, %f515, 0f3FB8AA3B;
 	ex2.approx.ftz.f32 %f514, %f515;
 	// end inline asm
 	sub.f32 	%f517, %f902, %f1033;
 	// begin inline asm
+	mul.f32 %f517, %f517, 0f3FB8AA3B;
 	ex2.approx.ftz.f32 %f516, %f517;
 	// end inline asm
 	setp.eq.f32 	%p91, %f1032, 0fFF800000;
@@ -1460,41 +1462,49 @@ $L__BB0_59:
 	selp.f32 	%f566, 0f00000000, %f1032, %p91;
 	sub.f32 	%f519, %f474, %f566;
 	// begin inline asm
+	mul.f32 %f519, %f519, 0f3FB8AA3B;
 	ex2.approx.ftz.f32 %f518, %f519;
 	// end inline asm
 	selp.f32 	%f567, 0f00000000, %f1033, %p92;
 	sub.f32 	%f521, %f477, %f567;
 	// begin inline asm
+	mul.f32 %f521, %f521, 0f3FB8AA3B;
 	ex2.approx.ftz.f32 %f520, %f521;
 	// end inline asm
 	fma.rn.f32 	%f568, %f1034, %f73, %f518;
 	fma.rn.f32 	%f569, %f1035, %f74, %f520;
 	sub.f32 	%f523, %f480, %f566;
 	// begin inline asm
+	mul.f32 %f523, %f523, 0f3FB8AA3B;
 	ex2.approx.ftz.f32 %f522, %f523;
 	// end inline asm
 	sub.f32 	%f525, %f483, %f567;
 	// begin inline asm
+	mul.f32 %f525, %f525, 0f3FB8AA3B;
 	ex2.approx.ftz.f32 %f524, %f525;
 	// end inline asm
 	add.f32 	%f570, %f568, %f522;
 	add.f32 	%f571, %f569, %f524;
 	sub.f32 	%f527, %f486, %f566;
 	// begin inline asm
+	mul.f32 %f527, %f527, 0f3FB8AA3B;
 	ex2.approx.ftz.f32 %f526, %f527;
 	// end inline asm
 	sub.f32 	%f529, %f489, %f567;
 	// begin inline asm
+	mul.f32 %f529, %f529, 0f3FB8AA3B;
 	ex2.approx.ftz.f32 %f528, %f529;
 	// end inline asm
 	add.f32 	%f572, %f570, %f526;
 	add.f32 	%f573, %f571, %f528;
 	sub.f32 	%f531, %f492, %f566;
 	// begin inline asm
+	mul.f32 %f531, %f531, 0f3FB8AA3B;
 	ex2.approx.ftz.f32 %f530, %f531;
 	// end inline asm
 	sub.f32 	%f533, %f495, %f567;
 	// begin inline asm
+	mul.f32 %f533, %f533, 0f3FB8AA3B;
 	ex2.approx.ftz.f32 %f532, %f533;
 	// end inline asm
 	add.f32 	%f1034, %f572, %f530;
@@ -1981,8 +1991,8 @@ $L__BB0_64:
 	// begin inline asm
 	lg2.approx.ftz.f32 %f778, %f703;
 	// end inline asm
-	add.f32 	%f780, %f1032, %f778;
-	mul.f32 	%f781, %f780, 0f3F317218;
+	mul.f32 %f780, %f778, 0f3F317218;
+	add.f32 %f781, %f1032, %f780;
 	selp.f32 	%f782, %f781, 0fFF800000, %p108;
 	shr.u32 	%r1091, %r3, 2;
 	add.s32 	%r1092, %r17, %r1091;
@@ -1996,8 +2006,8 @@ $L__BB0_64:
 	// begin inline asm
 	lg2.approx.ftz.f32 %f783, %f705;
 	// end inline asm
-	add.f32 	%f785, %f1033, %f783;
-	mul.f32 	%f786, %f785, 0f3F317218;
+	mul.f32 %f785, %f783, 0f3F317218;
+	add.f32 %f786, %f1033, %f785;
 	selp.f32 	%f787, %f786, 0fFF800000, %p110;
 	shl.b32 	%r1093, %r159, 3;
 	add.s32 	%r1094, %r158, %r1093;

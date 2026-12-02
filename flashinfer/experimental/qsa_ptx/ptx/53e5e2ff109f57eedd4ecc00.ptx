@@ -416,7 +416,7 @@ $L__BB0_4:
 	add.f32 	%f125, %f113, %f114;
 	add.f32 	%f126, %f125, %f124;
 	add.f32 	%f127, %f126, %f123;
-	mul.f32 	%f128, %f280, 0f3FB8AA3B;
+	mov.f32 %f128, %f280; // Keep logits in natural-log units.
 	mul.f32 	%f281, %f128, %f127;
 	add.f32 	%f129, %f111, %f112;
 	add.f32 	%f130, %f109, %f110;
@@ -491,6 +491,7 @@ $L__BB0_6:
 	// end inline asm
 	sub.f32 	%f167, %f281, %f160;
 	// begin inline asm
+	mul.f32 %f167, %f167, 0f3FB8AA3B;
 	ex2.approx.ftz.f32 %f166, %f167;
 	// end inline asm
 	selp.f32 	%f168, 0f00000000, %f166, %p50;
@@ -516,6 +517,7 @@ $L__BB0_6:
 	st.shared.u16 	[%rd52], %rs3;
 	sub.f32 	%f170, %f282, %f163;
 	// begin inline asm
+	mul.f32 %f170, %f170, 0f3FB8AA3B;
 	ex2.approx.ftz.f32 %f169, %f170;
 	// end inline asm
 	selp.f32 	%f171, 0f00000000, %f169, %p50;
@@ -737,8 +739,8 @@ $L__BB0_20:
 	lg2.approx.ftz.f32 %f270, %f7;
 	// end inline asm
 	setp.gt.f32 	%p48, %f7, 0f00000000;
-	add.f32 	%f274, %f160, %f270;
-	mul.f32 	%f275, %f274, 0f3F317218;
+	mul.f32 %f274, %f270, 0f3F317218;
+	add.f32 %f275, %f160, %f274;
 	selp.f32 	%f276, %f275, 0fFF800000, %p48;
 	shl.b32 	%r405, %r39, 1;
 	add.s32 	%r406, %r6, %r405;
@@ -750,8 +752,8 @@ $L__BB0_20:
 	lg2.approx.ftz.f32 %f272, %f8;
 	// end inline asm
 	setp.gt.f32 	%p49, %f8, 0f00000000;
-	add.f32 	%f277, %f163, %f272;
-	mul.f32 	%f278, %f277, 0f3F317218;
+	mul.f32 %f277, %f272, 0f3F317218;
+	add.f32 %f278, %f163, %f277;
 	selp.f32 	%f279, %f278, 0fFF800000, %p49;
 	add.s32 	%r408, %r407, %r409;
 	mul.wide.u32 	%rd62, %r408, 4;

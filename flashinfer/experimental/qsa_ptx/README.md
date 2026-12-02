@@ -10,6 +10,8 @@ Complete bitmap/indexed QSA interface: original packed BF16 Q/K/V, head dimensio
 
 Qualified scope: B300, T=1..513, bitmap 12Q/1KV or 24Q/2KV, indexed 12Q/1KV, block size four. Metadata must describe a consistent packed partition; indexed four-slot blocks must not overlap, may be reordered, and use -1 padding. These device-value rules remain the upstream caller contract. Softmax/accumulation uses finite-precision Tensor Core operands and FP32 arithmetic. All three outputs meet the official atol=rtol=0.02 reference checks, including zero and negative scales; this is not bitwise-exact attention. Paged, FP8, FP4, backward and other architectures are outside scope.
 
+Indexed inputs with a non-16-byte-aligned base address are copied into aligned storage before launch; aligned inputs retain the direct path. The copy is part of the public API and its measured GPU work. All four exported schedules keep scaled logits and running maxima in natural-log units. Only centered score differences are converted to base 2 for exponentiation; LSE adds the natural-log maximum to the natural logarithm of the exponential sum. This avoids overflowing a finite scale during an early base conversion.
+
 ## Dependencies and loading
 
 Ships 4 SHA-256-checked PTX/host-adapter pairs covering 4 launch bindings, loaded through upstream load_inline_with_cubin and public TVM-FFI 0.1.16. Generation-toolchain modules are not runtime dependencies. Only the exported specializations are supported; missing bindings are rejected. CUDA must support the exported sm_103a PTX.

@@ -83,6 +83,8 @@ def indexed(q, k, v, indices, scale):
             "indices width must be a positive multiple of four, at most 2052"
         )
     metadata(indices, (q.shape[0], indices.shape[1]), torch.int32, q.device)
+    if indices.data_ptr() % 16:
+        indices = indices.clone()
     dummy = indices.view(-1)[: q.shape[0]]
     from .sparse_kernel import run
 
