@@ -450,7 +450,7 @@ def shared_default_config(
     return _rule(int(N), int(M), int(elem_bytes), int(sm_count), bool(row_output), True)
 
 
-# The B200-class parts in the throughput regime (the 2026-12-01 whole-space sweep on the B200 at 256 .. 16384 rows x {49155,
+# The B200-class parts (SM100 and SM103) in the throughput regime (the 2026-12-01 whole-space sweep on the B200 at 256 .. 16384 rows x {49155,
 # 128256, 131072, 151643, 151936} x bf16 / f32, every member timed, CUPTI kernel time with L2 flushed). The parts disagree
 # physically here, so the rule is keyed by the SM count: the B200's 126 MB L2 holds a wave of re-read rows up to ~256 KB, so its
 # single-CTA re-read forms lead where the Rubin-class picks are register clusters; its unpadded long fp32 rows want the 8-CTA
@@ -460,7 +460,11 @@ def shared_default_config(
 # were 1.6-1.7x off at 49155) -- the long odd rows now take the long-row rule below, this one the 64- and 128-block trees; its 1 MB fp32
 # rows the 512-thread re-read (the best member there, T128 x 8 CTAs with 1 KB kept per thread, is outside the enumerated space).
 # The picks do not depend on M within the regime, so a deployment compiles no more kernels.
-B200_FAMILY_SM_MAX = 180  # SM counts below this: the sm_100-class parts (B200 148, GB200 152); the Rubin-class parts keep the rule below
+# The family is keyed by the SM count, the dispatcher's only part dependence (a forced ``sm_count`` -- another SKU's pick, a
+# green-context partition -- takes the same rule), so every part below the bound takes these rules: the SM100 parts (B200
+# 148, GB200 152) and the SM103 parts (B300 / GB300), whose picks they are too (a B300 run in the review of #10261: the
+# picks 1.8-2.0x over the previous ones, geomean, no cell slower). The Rubin-class parts (SM107) keep the rule below.
+B200_FAMILY_SM_MAX = 180
 B200_RULE_ROW_BYTES_MIN = (
     128 * 1024
 )  # the sweeps' coverage starts here (shorter rows keep the general rule)

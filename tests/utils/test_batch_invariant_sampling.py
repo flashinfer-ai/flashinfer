@@ -840,6 +840,70 @@ def test_group_and_mixed_width_forms(dtype, N):
             )
 
 
+#: Trainer vocabularies whose fp32 throughput picks are re-reading clusters: an odd one (one-element vectors, 593 blocks:
+#: five live CTAs of eight), an aligned one (594 blocks: five of eight, ten of sixteen) and one a block past a power of
+#: two (1025 blocks: nine live CTAs of sixteen).
+TRAINER_NS = [151643, 151936, 262208]
+
+
+@needs_device
+@pytest.mark.parametrize("N", TRAINER_NS)
+def test_dispatched_trainer_shape_cluster_picks(N):
+    """The dispatcher's fp32 picks at trainer shapes -- thousands of rows, both output kinds, the SM counts of a B200 /
+    B300 (148) and of a Rubin part (204): re-reading clusters that launch only their live CTAs -- run on five rows (an
+    odd vocabulary's four alignment classes) against a register-kept member and the exact model, every output bit for
+    bit; then through the dispatcher's own path at 256 rows with each SM count (several waves of the launched grid)."""
+    dtype, eb = torch.float32, 4
+    picks = {
+        C.default_config(N, M, eb, sm, ro)
+        for sm in (148, 204)
+        for M in (1024, 4096)
+        for ro in (True, False)
+    }
+    assert all(c.stage == "reread" and c.cluster > 1 for c in picks), [
+        c.describe() for c in picks
+    ]
+    assert all(c.live_ctas(N) < c.cluster for c in picks)
+    if N == 262208:
+        assert {(c.cluster, c.live_ctas(N)) for c in picks} == {(16, 9)}
+    ref = next(c for c in C.lse_valid_configs(N, eb) if c.stage == "regs")
+    M = 5
+    x = logits(M, N, dtype, seed=5)
+    ids = ids_for(x)
+    temps = torch.rand(M, device="cuda") * 1.5 + 0.25
+
+    def outs(xx, ii, tt, **kw):
+        return [
+            softmax_batch_invariant(xx, tt, **kw),
+            *log_probs_batch_invariant(xx, ii, tt, return_lse=True, **kw),
+        ]
+
+    want = outs(x, ids, temps, config=ref)
+    model = R.lse_reference(x, temps, ids)
+    assert (
+        same(want[0], model["probs"])
+        and same(want[1], model["logp"])
+        and same(want[2], model["lse"])
+    )
+    for c in sorted(picks, key=lambda c: c.describe()):
+        got = outs(x, ids, temps, config=c)
+        assert all(same(a, b) for a, b in zip(got, want, strict=True)), (
+            f"{c.describe()} differs from {ref.describe()} (N={N})"
+        )
+    rows = 256
+    rep = -(-rows // M)
+    xb = x.repeat(rep, 1)[:rows].contiguous()
+    idb, tb = ids.repeat(rep)[:rows], temps.repeat(rep)[:rows]
+    wantb = [w.repeat(rep, *([1] * (w.dim() - 1)))[:rows] for w in want]
+    for sm in (148, 204):
+        assert C.default_config(N, rows, eb, sm, True) in picks
+        assert C.default_config(N, rows, eb, sm, False) in picks
+        got = outs(xb, idb, tb, sm_count=sm)
+        assert all(same(a, b) for a, b in zip(got, wantb, strict=True)), (
+            f"the dispatched path at {rows} rows differs (N={N}, sm_count={sm})"
+        )
+
+
 #: Vocabularies whose valid re-reading configs include thread shares of 2 and 4 blocks -- OUTSIDE the enumerated space (a
 #: member needs REREAD_MIN_ELEMS = 64 elements = 8 blocks per thread), reached by ``config=`` only.
 SMALL_SHARE_NS = [512, 600, 1024, 1300, 4097]
