@@ -3007,6 +3007,8 @@ def test_pack_layout_and_tactic_fields_are_pinned():
         RF._configs_from_tactic_bs(t[:-1])
     with pytest.raises(ValueError, match="tactic"):
         RF._configs_from_tactic_bs(t + (0,))
+    with pytest.raises(ValueError, match="spelling"):
+        RF._configs_from_tactic_bs(t[:-1] + (2,))
     assert r.TACTIC_TAG.startswith("moe.e4m3bs")
 
 
@@ -3071,6 +3073,7 @@ print("accepted"); sys.exit(2)
 
 def test_reference_interleave_granularity_is_the_bodies():
     """The CPU reference's DSL-free copy of the gate / up interleave granularity is the bodies' constant."""
+    pytest.importorskip("cutlass")  # the bodies' module is a kernel module
     from flashinfer.fused_moe.batch_invariant.blocks.epilogue import GROUP
     from flashinfer.fused_moe.batch_invariant.spec_fp8bs import GROUP as SPEC_GROUP
 

@@ -45,12 +45,16 @@ def _tactic_bs(c1, c2, fused: bool) -> tuple:
 
 def _configs_from_tactic_bs(t: tuple):
     """The two records and the requantization spelling of a tactic; a tuple of another length (another class's encoding in
-    the autotuner's cache) is refused."""
+    the autotuner's cache) or a spelling that is not 0 / 1 is refused."""
     n = 2 * _TACTIC_FIELDS
     if len(t) != n + 1:
         raise ValueError(
             f"{CLASS}: a tactic of {len(t)} scalars; the pair's tactics carry {n + 1} (two records and the requantization "
             "spelling)"
+        )
+    if t[n] not in (0, 1):
+        raise ValueError(
+            f"{CLASS}: a tactic whose requantization spelling is {t[n]!r}; the pair's tactics carry 0 or 1"
         )
     c1, c2 = _configs_from_tactic(tuple(t[:n]))
     return c1, c2, bool(t[n])
