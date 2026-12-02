@@ -94,7 +94,6 @@ def plan_rules(**kwargs):
         rope_dim=0,
         max_q_len=1,
         capacity=256,
-        batch_size=64,
         packed_query=False,
     )
     return tune_dsv4_pro_2cta_schedule(profile, **{**base, **kwargs})
@@ -102,8 +101,8 @@ def plan_rules(**kwargs):
 
 # DSv4 Pro planner inputs: HCA prefill 8K (capacity 256) with the fused FP8
 # output and CSA decode (SWA 128 + top-k 1024 = capacity 1152) with BF16 output.
-HCA_PREFILL = dict(fused_output_quant=True, max_q_len=8192, batch_size=4)
-CSA_DECODE = dict(capacity=1152, max_q_len=1, batch_size=384)
+HCA_PREFILL = dict(fused_output_quant=True, max_q_len=8192)
+CSA_DECODE = dict(capacity=1152, max_q_len=1)
 
 
 @pytest.mark.parametrize(
@@ -116,14 +115,18 @@ CSA_DECODE = dict(capacity=1152, max_q_len=1, batch_size=384)
         ({**CSA_DECODE, "compute_capability": (10, 7)}, False, (0, 5)),
         ({**HCA_PREFILL, "compute_capability": (10, 0)}, False, (0, 0)),
         ({**CSA_DECODE, "compute_capability": (10, 0)}, False, (0, 5)),
-        # A batch-1 packed row-capacity plan may serve decode.
-        ({**HCA_PREFILL, "batch_size": 1, "packed_query": True}, False, (0, 0)),
-        ({**HCA_PREFILL, "batch_size": 1}, True, (0, 5)),
+        # Packed plans may serve decode-like batches of short requests.
+        ({**HCA_PREFILL, "packed_query": True}, False, (0, 0)),
+        ({**HCA_PREFILL, "max_q_len": 9, "packed_query": True}, False, (0, 0)),
+        # Unpacked [B, Sq] plans with Sq > 8 take register stores.
+        ({**HCA_PREFILL, "max_q_len": 9}, True, (0, 5)),
         # More than two KV tiles keep the staged output tile.
         ({**HCA_PREFILL, "capacity": 384}, False, (0, 0)),
+        ({**HCA_PREFILL, "max_q_len": 8}, False, (0, 0)),
         # Decode keeps the staged output tile; short decode lists keep K2V3.
         ({**HCA_PREFILL, "max_q_len": 1}, False, (0, 0)),
         ({**CSA_DECODE, "capacity": 896}, False, (0, 5)),
+        ({**CSA_DECODE, "capacity": 1024}, False, (3, 5)),
         # D576, packed KV formats and BF16 Q keep their schedules.
         ({**CSA_DECODE, "rope_dim": 64}, False, (0, 5)),
         ({**CSA_DECODE, "native_kv": False}, False, (0, 5)),

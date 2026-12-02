@@ -447,7 +447,6 @@ def resolve_sparse_mla_plan(
         rope_dim=qk_rope_head_dim,
         max_q_len=max_q_len,
         capacity=capacity,
-        batch_size=batch_size,
         packed_query=packed_query,
     )
     # Reloading V from L2 shortens native FP8 decode's producer lifetime.
