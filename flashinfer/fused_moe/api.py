@@ -4427,16 +4427,23 @@ class SpecializedMoEConfig:
     layers, not an accelerated one: the layers outside the envelope (intermediate
     size 128, i.e. GLM-5.3 at MoE TP16; top-k other than 8; grouped DeepSeek-V3
     routing; more than 384 experts) run correctly on it, and the kill switch moves
-    every layer onto it at about 1.1x to 2.2x the kernel's time per call (the
-    widest gap at one token and at intermediate size 256). Give it pre-routed
+    every layer whose weights are prepared while it is set onto it, at about 1.1x
+    to 2.2x the kernel's time per call (the widest gap at one token and at
+    intermediate size 256). The switch is read when the weights are prepared, so
+    it does not move a layer that already holds the kernel's view: to roll a
+    loaded model back, set it, prepare the weights again (the batch-invariant
+    view), rebuild the ``MoELayer`` and capture its CUDA graphs again. Give it pre-routed
     top-k ids where the caller has them: its router-logits path adds 7 to 23 us
     per call at one token. It serves the full expert set only, so an
     expert-parallel shard the kernel declines (outside the envelope, or any shard
     while ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` is set) has no MXFP4 x MXFP4
     backend on SM100 / SM103: given the layer's ``MoEConfig``,
     :meth:`prepare_weights` raises ``NoEligibleBackend`` naming the reason while
-    the weights are loaded (and building its ``MoELayer`` raises it too), never at
-    the layer's first call.
+    the weights are loaded. That is the fail-fast check, so pass ``config``:
+    building the ``MoELayer`` raises it too only for a shard outside the
+    envelope; under the kill switch, which construction does not read, a shard
+    inside the envelope builds its ``MoELayer`` and would fail only at its first
+    call (``NotImplementedError``: no backend holds a weight view).
     """
 
     @classmethod

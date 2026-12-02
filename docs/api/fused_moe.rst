@@ -284,13 +284,20 @@ routing) is prepared for ``BatchInvariantFp4Config`` instead, and one
 both kinds of layer, each holding one weight view. The batch-invariant backend
 is the correctness and rollback path there, not an accelerated one: those layers
 (GLM-5.3 at MoE TP16 among them) run correctly on it, and the kill switch moves
-every layer onto it at about 1.1x to 2.2x the kernel's time per call; give it
+every layer whose weights are prepared while it is set onto it, at about 1.1x to
+2.2x the kernel's time per call. The switch is read when the weights are
+prepared, so it does not move a layer that already holds the kernel's view: to
+roll a loaded model back, set it, prepare the weights again, rebuild the
+``MoELayer`` and capture its CUDA Graphs again. Give it
 pre-routed top-k ids where the caller has them (its router-logits path adds 7 to
 23 us at one token). It serves no expert-parallel shard, so a shard the kernel
 declines (outside its envelope, or any shard while the kill switch is set) has
 no MXFP4 x MXFP4 backend: ``prepare_weights`` given the layer's ``MoEConfig``
-raises ``NoEligibleBackend`` with the reason while the weights are loaded, and
-building its ``MoELayer`` raises it too. The kernel's
+raises ``NoEligibleBackend`` with the reason while the weights are loaded. That
+is the fail-fast check: building the ``MoELayer`` raises it too only for a shard
+outside the envelope, while under the kill switch (which construction does not
+read) a shard inside the envelope builds its ``MoELayer`` and would fail only at
+its first call. The kernel's
 workspaces are shared by the layers of one geometry on a device (GLM-5.3 TP4:
 about 2.9 GB up to 8192 tokens, 3.9 GB for a ceiling of 16384 tokens or more;
 TP1 4.7 GB, EP8 2.4 GB), so run those layers in stream order on one stream, as a

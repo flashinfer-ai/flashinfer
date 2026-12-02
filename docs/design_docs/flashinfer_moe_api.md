@@ -1127,8 +1127,16 @@ backend.
   SM100/SM103: `SpecializedMoEConfig.prepare_weights` given the layer's
   `MoEConfig` raises `NoEligibleBackend` with the reason while the weights are
   loaded (`_expert_parallel_dead_end`: no other backend of the quantization on
-  the device declares `supports_expert_parallelism`), and its `MoELayer` raises
-  it with both backends' reasons; the layer never fails first at a call. Each call runs one of several CuTe DSL pipelines chosen
+  the device declares `supports_expert_parallelism`). That is the fail-fast
+  check, so pass the `MoEConfig`: `MoELayer` construction raises it too, with
+  both backends' reasons, only for a shard outside the envelope; the kill switch
+  is read when the weights are prepared, not at construction, so under it a
+  shard inside the envelope builds its `MoELayer` and would fail only at its
+  first call (`NotImplementedError`: no backend holds a weight view). For the
+  same reason the switch does not move a layer that already holds the kernel's
+  view: rolling a loaded model back means setting it, preparing the weights
+  again (the batch-invariant view), rebuilding the `MoELayer` and capturing its
+  CUDA graphs again. Each call runs one of several CuTe DSL pipelines chosen
   from its token count, `T * top_k` and the geometry (compact decode, small
   batch, blocked prefill, and N-block-major GEMM2 variants), all reading one
   weight layout. The choice is a pure function of the token count and the
