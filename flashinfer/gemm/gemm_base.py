@@ -10075,10 +10075,13 @@ def _cutlass_gemm_fp4_requirement(
         raise ValueError("Only cudnn and auto FP4 GEMM supports mxfp4 quantization.")
     # On SM12x, require N (b.shape[1]) to be a multiple of 8, K (2 * a.shape[1])
     # a multiple of 32, uint8-packed operands (not torch.float4_e2m1fn_x2), a
-    # contiguous a and a contiguous b.T. On the RTX 5090, calls outside these
-    # limits failed at kernel launch, and a strided a returned wrong values
-    # without an error. Rejecting these calls here removes CUTLASS from auto's
-    # candidates for the call and gives an explicit backend="cutlass" call a
+    # contiguous a and a contiguous b.T. Both must start at 16-byte aligned
+    # addresses. On the RTX 5090, calls outside these limits failed at kernel
+    # launch. A strided a returned wrong values without an error. An a or b
+    # offset by 1 or 8 bytes raised an illegal-instruction CUDA error, which
+    # leaves the CUDA context unusable. b12x and cuDNN raised a Python error
+    # instead. Rejecting these calls here removes CUTLASS from auto's
+    # candidates for the call. An explicit backend="cutlass" call gets a
     # ValueError instead.
     if get_compute_capability(a.device)[0] == 12:
         # Reject the native FP4 dtype, which the binding does not take.
@@ -10100,6 +10103,11 @@ def _cutlass_gemm_fp4_requirement(
             raise ValueError(
                 "The SM12x CUTLASS FP4 GEMM backend requires a contiguous a and a "
                 "b whose transpose is contiguous."
+            )
+        if a.data_ptr() % 16 or b.data_ptr() % 16:
+            raise ValueError(
+                "The SM12x CUTLASS FP4 GEMM backend requires a and b to start at "
+                "16-byte aligned addresses."
             )
     if out is not None and not out.is_contiguous():
         raise ValueError(
@@ -11898,7 +11906,8 @@ def mm_fp4(
         miss raises instead. On SM12x,
         ``"cutlass"`` requires N to be a multiple of 8, K a multiple of 32,
         uint8-packed operands, a contiguous ``a``, and a ``b`` whose
-        transpose is contiguous. On other
+        transpose is contiguous, both starting at 16-byte aligned addresses.
+        On other
         architectures, ``"auto"`` selects between ``"cudnn"`` and ``"cutlass"``
         based on the current CUDA and cuDNN versions. The ``"trtllm"`` and
         ``"cute-dsl"`` backends are never auto-selected because they require
