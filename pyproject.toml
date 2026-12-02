@@ -82,8 +82,10 @@ exclude = [
 "flashinfer.data.cccl" = "3rdparty/cccl"
 
 [tool.setuptools.package-data]
+"flashinfer.fused_moe.specialized" = ["*.json"]
 "flashinfer.cute_dsl.attention.fmha.rubin_gqa" = ["LICENSE"]
 "flashinfer.experimental.hc_sum_sm100" = ["csrc/**", "README.md", "SOURCES.md"]
+"flashinfer.gemm" = ["specialized_fp8_blockwise_sm120_allowlist.json"]
 "flashinfer.experimental.b12x.comm.roce" = ["*.c"]
 "flashinfer.experimental.b12x.loader" = ["*.c", "*.h"]
 # Cake-exported packages (flashinfer-ai/flashinfer#6553): the generated csrc tree plus the
@@ -135,6 +137,7 @@ exclude = [
 "flashinfer" = [
   "fp8bs_gemm_decodem_sm90_dispatch.json",
   "_build_meta.py",
+  "ptgq_fp8_g128_sm90_dispatch.json",
   "mla_kv_pack_fp8_workloads.json",
   "gqa_fp8q_sm90_dispatch.json",
   "top_p_renorm_probs_specialized_workloads.json",
