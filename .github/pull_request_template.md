@@ -60,13 +60,13 @@ Thank you for contributing to FlashInfer! Before we review your pull request, pl
 
 ## Testing Coverage Requirement Self-Report
 
-What tests need to be run?
+What tests need to be run? (If using experimental track, this is already reported above)
 
-Any environment variables required?
+Any environment variables required to achieve testing coverage?
 
 CUDA Toolkit requirement?
 
-Any optional dependency to cover the code path?
+Any optional dependency required to cover the code path?
 
 ## Reviewer Notes
 
