@@ -1003,6 +1003,81 @@ def test_paired_tiles_take_the_smaller_first_key(mode):
 
 
 @needs_device
+def test_a_tile_without_a_visible_key_leaves_its_partner_its_bound():
+    """A custom mask whose tile A (tokens 0-31) sees only keys in 100-127 and whose tile B (tokens 32-63) sees no key: both
+    walk the request's first 128-key tile, so the paired placement puts them in one CTA, bounded by the smaller of their
+    F_KEY_LO. Every key below 100 holds NaN in K and V. B's bound is its kv_len: the row body zeroes every V row of B's tile,
+    and the pair keeps A's bound (with 0 there, the NaN reaches B's rows and, paired, A's through the masked keys' +0
+    weights). The default config and three paired configs on one SM give the clean cache's bits."""
+    from dataclasses import replace
+
+    from flashinfer.attention.batch_invariant import engine
+    from flashinfer.attention.batch_invariant.plan import F_KEY_LO, F_QTOK0, F_REQ
+
+    D = 64  # the paired placement's head dim on every SM100 part (D = 128 needs 300 KB of shared memory)
+    pr = nan_problem(D, [64, 16], [1000, 700])
+    masks = visible_masks(pr, no_ranges(pr), NAN_WIN)
+    masks[0][:] = False
+    g = torch.Generator().manual_seed(7)
+    masks[0][:32, 100:128] = torch.rand(32, 28, generator=g) < 0.5
+    masks[0][:32, 100] = True
+    stale = set_keys(pr, [range(100), []], k=float("nan"), v=float("nan"))
+    key_sets = engine.pack_key_sets(
+        pr.q_lens, pr.kv_lens, _base._flat(masks, pr.device)
+    )
+    base = engine.default_config(D=D)
+    two = replace(base, softmax_wgs=2, q2=True, kv_slots=2)
+    want = None
+    for p in (pr, stale):
+        for cfg, sm in [(base, None)] + [
+            (replace(two, split_policy=s, merge=m), 1)
+            for s, m in (("auto", "auto"), ("split", "auto"), ("split", "inkernel"))
+        ]:
+            planned = engine.plan_attention(
+                pr.qo_indptr,
+                pr.kv_indptr,
+                pr.kv_last,
+                32,
+                8,
+                D,
+                16,
+                -1,
+                cfg,
+                None,
+                pr.device,
+                sm_count=sm,
+                key_sets=key_sets,
+            )
+            assert (planned.plan.num_launch is not None) == cfg.q2, cfg
+            out = engine.run_attention(
+                planned,
+                pr.q,
+                p.k_nhd,
+                p.v_nhd,
+                pr.kv_indptr,
+                pr.kv_indices,
+                1.0 / math.sqrt(D),
+                -1,
+                "NHD",
+                None,
+                cfg,
+            )
+            if want is None:
+                want = bits(out)
+                assert bool(torch.isfinite(out.float()).all())
+            assert torch.equal(bits(out), want), (cfg, sm, p is stale)
+            if cfg.q2 and p is stale:
+                # tiles A and B of request 0 share a CTA: A's bound 100, B's its kv_len
+                pairs = engine.pair_units(planned.plan.desc, 1)
+                ab = [
+                    (a[F_KEY_LO], b[F_KEY_LO])
+                    for a, b in zip(pairs[0::2], pairs[1::2], strict=True)
+                    if a[F_REQ] == b[F_REQ] == 0 and (a[F_QTOK0], b[F_QTOK0]) == (0, 32)
+                ]
+                assert ab and set(ab) == {(100, 1000)}, (cfg, ab)
+
+
+@needs_device
 @pytest.mark.parametrize("D", [64, 128, 256])
 def test_a_row_inside_a_span_sees_the_whole_span(D):
     """A token inside its span with no window sees the keys ``[0, end]``: the term of the causal row at the span's last key,
