@@ -1991,6 +1991,94 @@ def test_attention_ts_context_sm107_defaults_follow_the_path():
         assert context_geometry.default_uses_ldtm_stat(device_index, 16, 8) is False
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("head_dim", (128, 192))
+def test_attention_ts_context_sm107_fp8_mla_defaults(head_dim: int):
+    """SM107 E4M3 MLA context (QK 192) stages P in SMEM with K=64 UMMA, keeps
+    LDTM.STAT scores scalar, retires softmax through the interleaved cadence and
+    takes 8 K/V stages when causal. Other head dims and GPUs keep their defaults."""
+    device_index = torch.cuda.current_device()
+    capability = torch.cuda.get_device_capability()
+    mla = capability == (10, 7) and head_dim == 192
+    assert (
+        context_geometry.default_umma_fp8_k64(device_index, 8, head_dim=head_dim) is mla
+    )
+    for policy in (
+        context_geometry.default_umma_fp8_k64_qk,
+        context_geometry.default_d192_p_in_smem,
+        context_geometry.default_ldtm_stat_scalar_chunks,
+        context_geometry.default_p_smem_fp8_cadence,
+    ):
+        assert policy(device_index, 8, head_dim) is mla
+        assert policy(device_index, 16, head_dim) is False
+    assert context_geometry.default_fp8_psmem_early_token(
+        device_index, 8, head_dim
+    ) is (mla or capability == (10, 3))
+    dense_stages = 6 if capability == (10, 7) else 0
+    assert context_geometry.default_kv_ring_stages(
+        device_index, 8, 8, head_dim=head_dim, causal=True
+    ) == (8 if mla else dense_stages)
+    assert (
+        context_geometry.default_kv_ring_stages(
+            device_index, 8, 8, head_dim=head_dim, causal=False
+        )
+        == dense_stages
+    )
+
+
+@pytest.mark.parametrize("is_causal", (False, True), ids=("dense", "causal"))
+def test_attention_ts_context_d192_fp8_smem_p_schedule_builds(is_causal: bool):
+    """The paired 192/128 E4M3 schedule with P in SMEM keeps its 128-wide K/V
+    slices and O tile, and its task graph builds deadlock- and race-free. The
+    3-stage K/V ring (one K/K/V cadence) fits the capacity the checker assumes;
+    deeper SM107 rings only add buffering."""
+    kernel = FmhaTs(
+        in_qk_dtype=Float8E4M3FN,
+        in_pv_dtype=Float8E4M3FN,
+        qk_acc_dtype=Float32,
+        pv_acc_dtype=Float32,
+        d=192,
+        d_v=128,
+        is_persistent=True,
+        is_causal=is_causal,
+        is_clc_dynamic=False,
+        uses_ldtm_stat=True,
+        fp8_psmem_early_token=True,
+        d192_p_in_smem=True,
+        kv_ring_stages=3,
+        umma_fp8_k64=True,
+    )
+    cfg = kernel.cfg
+    cfg.umma_fp8_k64_qk = True
+    cfg.ldtm_stat_scalar_chunks = True
+    cfg.p_smem_fp8_cadence = True
+    assert cfg.p_in_smem
+    assert not cfg.uses_d128_fp8_softmax_cadence
+    assert cfg.stage_kv_by_head_dim and cfg.num_head_dim_stages_k == 2
+    assert cfg.head_dim_per_stage_o == 128 and not cfg.stage_o_by_head_dim
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        task_manager, *_ = build_fmha_task_manager(
+            cfg,
+            tile_sched_params=None,
+            tma_q_desc=None,
+            tma_k_desc=None,
+            tma_v_desc=None,
+            tma_o_desc=None,
+            cum_seqlen_q=None,
+            cum_seqlen_k=None,
+            num_kv_tiles=2,
+            q_offset=0,
+            g_block_tables=None,
+            g_seq_lens_kv=None,
+            max_seq_len_kv=256,
+            is_persistent=True,
+            is_clc_dynamic=False,
+            exhaustive_deadlock_race_check=True,
+        )
+    assert task_manager is not None
+
+
 @pytest.mark.parametrize("uses_ldtm_stat", (False, True))
 @pytest.mark.parametrize("head_dim", (128, 256))
 @pytest.mark.parametrize("input_dtype", (Float8E4M3FN, BFloat16), ids=("fp8", "bf16"))
