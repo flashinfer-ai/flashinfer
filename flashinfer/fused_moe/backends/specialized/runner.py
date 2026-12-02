@@ -319,7 +319,8 @@ def _expert_parallel_dead_end(config: MoEConfig, arch: int) -> Optional[str]:
             continue
         try:
             if not (
-                config_cls.supported(arch) and runner_cls.supports_quant(config.quant)
+                config_cls.supported(arch)  # type: ignore[attr-defined]
+                and runner_cls.supports_quant(config.quant)
             ):
                 continue
         except Exception:  # undecidable here: do not claim a dead end
