@@ -14,9 +14,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import contextlib
 import functools
 import math
 import os
+import time
 import weakref
 from dataclasses import dataclass, replace
 from typing import (
@@ -928,6 +930,57 @@ def _normalize_dsv4_topk_lens(
     return topk_lens
 
 
+_sparse_mla_batch_invariant = None
+
+
+def _mla_batch_invariant(
+    query,
+    kv_cache,
+    kv_lora_rank,
+    qk_rope_head_dim,
+    block_tables,
+    sparse_mla_top_k,
+    out,
+    bmm1_scale,
+    bmm2_scale,
+    backend,
+    lse,
+    return_lse,
+    return_lse_base,
+    cum_seq_lens_q,
+    sparse_mla_top_k_lens,
+    batch_invariant,
+    refused,
+):
+    """``batch_invariant=True`` on the MLA functions: the sparse MLA classes of ``flashinfer.batch_invariant.mla``."""
+    if batch_invariant is not True:
+        raise TypeError("batch_invariant must be bool")
+    global _sparse_mla_batch_invariant
+    if _sparse_mla_batch_invariant is None:
+        from ..batch_invariant.mla.api import sparse_mla_batch_invariant
+
+        _sparse_mla_batch_invariant = sparse_mla_batch_invariant
+    return _sparse_mla_batch_invariant(
+        query,
+        kv_cache,
+        kv_lora_rank,
+        qk_rope_head_dim,
+        block_tables,
+        sparse_mla_top_k,
+        out,
+        bmm1_scale,
+        bmm2_scale,
+        backend,
+        lse,
+        return_lse,
+        return_lse_base,
+        cum_seq_lens_q,
+        sparse_mla_top_k_lens,
+        _validate_dsv4_sync_checks(query.device),
+        refused,
+    )
+
+
 def _validate_dsv4_sync_checks(device: torch.device) -> bool:
     if os.environ.get("FLASHINFER_VALIDATE_INPUTS", "0") in ("0", ""):
         return False
@@ -936,6 +989,28 @@ def _validate_dsv4_sync_checks(device: torch.device) -> bool:
             if torch.cuda.is_current_stream_capturing():
                 return False
     return True
+
+
+def _check_dsv4_topk_range(lens: torch.Tensor, capacity: int) -> None:
+    if ((lens < 128) | (lens > capacity)).any().item():
+        minimum = int(lens.min().item())
+        if minimum < 128:
+            raise ValueError(
+                "sparse_topk_lens values must include the fixed 128 SWA entries, "
+                f"got minimum {minimum}"
+            )
+        raise ValueError(
+            "sparse_topk_lens values cannot exceed sparse_indices capacity, "
+            f"got max {int(lens.max().item())} and capacity {capacity}"
+        )
+
+
+def _check_dsv4_seq_lens(seq_lens: torch.Tensor, q_lens: torch.Tensor) -> None:
+    if torch.any(seq_lens < q_lens).item():
+        raise ValueError(
+            "seq_lens must be greater than or equal to the per-request query "
+            "lengths so TRTLLM-GEN can derive the SWA-128 valid window"
+        )
 
 
 def _check_dsv4_sparse_mla_inputs(
@@ -1143,23 +1218,7 @@ def _check_dsv4_sparse_mla_inputs(
         and _validate_dsv4_sync_checks(query.device)
         and normalized_sparse_lens.numel() > 0
     ):
-        sparse_topk_capacity = sparse_indices.size(-1)
-        invalid_sparse_lens = torch.logical_or(
-            normalized_sparse_lens < 128,
-            normalized_sparse_lens > sparse_topk_capacity,
-        )
-        if invalid_sparse_lens.any().item():
-            min_sparse_len = int(normalized_sparse_lens.min().item())
-            max_sparse_len = int(normalized_sparse_lens.max().item())
-            if min_sparse_len < 128:
-                raise ValueError(
-                    "sparse_topk_lens values must include the fixed 128 SWA entries, "
-                    f"got minimum {min_sparse_len}"
-                )
-            raise ValueError(
-                "sparse_topk_lens values cannot exceed sparse_indices capacity, "
-                f"got max {max_sparse_len} and capacity {sparse_topk_capacity}"
-            )
+        _check_dsv4_topk_range(normalized_sparse_lens, sparse_indices.size(-1))
 
     if out is not None:
         check_shape_dtype_device(out, out_shape, torch.bfloat16, query.device, "out")
@@ -1842,6 +1901,20 @@ def convert_compressed_page_aligned_sparse_indices_to_hca_metadata(
     )
 
 
+# Backends for trtllm_batch_decode_sparse_mla_dsv4. "auto" (the default)
+# behaves as the stock architecture-based dispatch except that allowlisted
+# calls route to the agent-generated "specialized" kernel; explicitly
+# selected backends are never swapped.
+DSV4_SPARSE_MLA_DECODE_BACKENDS = (
+    "auto",
+    "specialized",
+    "trtllm-gen",
+    "cute-dsl",
+    "sparse",
+    "cake",
+)
+
+
 @flashinfer_api(trace=trtllm_batch_decode_sparse_mla_dsv4_trace_dispatch)
 def trtllm_batch_decode_sparse_mla_dsv4(
     query: torch.Tensor,
@@ -1862,7 +1935,9 @@ def trtllm_batch_decode_sparse_mla_dsv4(
     swa_topk_lens: Optional[torch.Tensor] = None,
     extra_sparse_indices: Optional[torch.Tensor] = None,
     extra_sparse_topk_lens: Optional[torch.Tensor] = None,
-    backend: Literal["auto", "trtllm-gen", "cute-dsl", "sparse", "cake"] = "auto",
+    backend: Literal[
+        "auto", "specialized", "trtllm-gen", "cute-dsl", "sparse", "cake"
+    ] = "auto",
     hca_swa_indices: Optional[torch.Tensor] = None,
     hca_compressed_block_tables: Optional[torch.Tensor] = None,
     hca_seq_lens: Optional[torch.Tensor] = None,
@@ -2112,9 +2187,23 @@ def trtllm_batch_decode_sparse_mla_dsv4(
         INT32. With ``backend="cake"``, compressed-only lengths ``[T]`` that
         replace ``sparse_topk_lens`` (the host adds the 128 SWA slots through
         ``sparse_topk_lens_offset``).
-    backend : {"auto", "trtllm-gen", "cute-dsl", "sparse", "cake"}
+    backend : {"auto", "specialized", "trtllm-gen", "cute-dsl", "sparse", "cake"}
         Backend selection. ``"auto"`` preserves the architecture-based default:
-        the prebuilt cubins on SM100/SM103/SM107 and sparse on SM120/SM121. HCA is selected
+        the prebuilt cubins on SM100/SM103/SM107 and sparse on SM120/SM121,
+        except that calls matching the ``"specialized"`` allowlist -- the
+        bf16-dense-KV ABI (bf16 varlen query ``[T, 16, 512]``, bf16
+        ``[*, 256, 512]`` SWA and ``[*, 64, 512]`` compressed pools, one
+        combined ``[T, 640]`` int32 storage-offset table with
+        ``sparse_indices_are_storage_offsets=True``, fp32 ``sinks``,
+        ``bmm1_scale == 512**-0.5``, ``bmm2_scale == 1.0``,
+        ``max_q_len == 6`` with ``T == 6 * batch_size`` for batch sizes
+        1-13, on SM103) -- route to an agent-generated kernel
+        (:mod:`flashinfer.sparse_mla_decode_dsv4_cuda`). An explicitly
+        selected backend is never silently swapped: ``"specialized"``
+        raises with the exact ``fallback_reasons`` when it cannot serve
+        the call. Kill switch: ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1``
+        (``"auto"`` then keeps the stock dispatch). Warm the specialized
+        route once eagerly before CUDA-graph capture. HCA is selected
         only when ``"cute-dsl"`` is requested explicitly. Source-level CAKE
         kernels are selected only when ``"cake"`` is requested explicitly: on
         SM100/SM103 the FP8/BF16 DSv4 family, on SM120/SM121 the NVFP4 DSv4
@@ -2242,6 +2331,63 @@ def trtllm_batch_decode_sparse_mla_dsv4(
         ``(4096, sum_q * 4096, 1)``; ``out_scale`` uses the packed UE8M0
         layout described above.
     """
+    if backend not in DSV4_SPARSE_MLA_DECODE_BACKENDS:
+        raise ValueError(
+            f"backend must be one of {DSV4_SPARSE_MLA_DECODE_BACKENDS}, got {backend!r}"
+        )
+    # "specialized" backend: an agent-generated kernel for the SM103
+    # bf16-dense-KV DeepSeek-V4.1 sparse decode contract
+    # (flashinfer/sparse_mla_decode_dsv4_cuda.py). backend="auto" (the
+    # default; otherwise identical to the stock architecture-based
+    # dispatch) routes to it only on its strict allowlist; explicitly
+    # selected backends are never swapped; kill switch:
+    # FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1.
+    if backend in ("auto", "specialized"):
+        from ..sparse_mla_decode_dsv4_cuda import (
+            maybe_dispatch_specialized as _mds,
+        )
+
+        _specialized_out = _mds(
+            backend=backend,
+            query=query,
+            swa_kv_cache=swa_kv_cache,
+            compressed_kv_cache=compressed_kv_cache,
+            sparse_indices=sparse_indices,
+            sparse_topk_lens=sparse_topk_lens,
+            seq_lens=seq_lens,
+            cum_seq_lens_q=cum_seq_lens_q,
+            max_q_len=max_q_len,
+            sinks=sinks,
+            bmm1_scale=bmm1_scale,
+            bmm2_scale=bmm2_scale,
+            out=out,
+            extras=dict(
+                kv_layout=kv_layout,
+                kv_cache_format=kv_cache_format,
+                swa_topk_lens=swa_topk_lens,
+                extra_sparse_indices=extra_sparse_indices,
+                extra_sparse_topk_lens=extra_sparse_topk_lens,
+                sparse_indices_are_storage_offsets=(sparse_indices_are_storage_offsets),
+                multi_ctas_kv_counter_buffer=multi_ctas_kv_counter_buffer,
+                remapped_sparse_indices_buffer=remapped_sparse_indices_buffer,
+                dsv4_inv_rope_cos_sin_cache=dsv4_inv_rope_cos_sin_cache,
+                dsv4_output_scale=dsv4_output_scale,
+                hca_swa_indices=hca_swa_indices,
+                hca_compressed_block_tables=hca_compressed_block_tables,
+                hca_seq_lens=hca_seq_lens,
+                hca_is_causal=hca_is_causal,
+                hca_sparse_indices_format=hca_sparse_indices_format,
+                hca_use_persistent=hca_use_persistent,
+                sparse_topk_lens_offset=sparse_topk_lens_offset,
+            ),
+        )
+        if _specialized_out is not None:
+            return _specialized_out
+
+    # An explicitly requested "specialized" backend either served the call
+    # above or raised (never silently swapped), so only the stock backend
+    # names reach the resolver.
+    assert backend != "specialized"
     backend = _resolve_dsv4_sparse_mla_backend(query.device, backend)
     _check_dsv4_kv_cache_format_backend(
         kv_cache_format, backend, sm120_cake=_is_sm120_family(query.device)
@@ -2639,11 +2785,7 @@ def trtllm_batch_decode_sparse_mla_dsv4(
             q_lens = seq_lens.new_full((batch_size,), q_len_per_request)
         else:
             q_lens = cum_seq_lens_q[1:] - cum_seq_lens_q[:-1]
-        if torch.any(seq_lens < q_lens).item():
-            raise ValueError(
-                "seq_lens must be greater than or equal to the per-request query "
-                "lengths so TRTLLM-GEN can derive the SWA-128 valid window"
-            )
+        _check_dsv4_seq_lens(seq_lens, q_lens)
     if (
         validate_sync_inputs
         and dsv4_inv_rope_cos_sin_cache is not None
@@ -2852,14 +2994,16 @@ from ._batch_mla._wrapper import (
 _TRTLLM_GEN_MLA_MAX_BATCH = 8192
 
 # Query rows (batch * q_len) up to which the Cake candidate is profiled and
-# runs. It keeps every generic CLC launch within the device work-order window.
-# The FP8 page-64 route allocates its split-K partials on every call (about
-# rows * num_split * 129 KiB, num_split 2 from 37 rows on), also inside every
-# captured graph, so FP8 stops at 128 rows (about 33 MiB). The BF16 split-KV
-# route allocates its partials on every call too, at most one wave of clusters
-# (rows * num_split <= num_sms // 2) of 128.5 KiB each, about 10 MiB. The other
-# routes the candidate takes allocate nothing per call but an 8 KiB work order.
-_CAKE_MLA_MAX_ROWS = 512
+# runs: the device work-order window (``_MAX_ORDERED_ROWS``, 1024 rows), so
+# every generic CLC launch of more rows than one wave of clusters takes the
+# longest-first order. The FP8 page-64 route allocates its split-K partials on
+# every call (about rows * num_split * 129 KiB; one split from 38 rows on, 39
+# on 152 SMs), also inside every captured graph, so FP8 stops at 128 rows
+# (about 16 MiB). The BF16 split-KV route allocates its partials on every call
+# too, at most one wave of clusters (rows * num_split <= num_sms // 2) of
+# 128.5 KiB each, about 10 MiB. The other routes the candidate takes allocate
+# nothing per call but an 8 KiB work order.
+_CAKE_MLA_MAX_ROWS = 1024
 _CAKE_MLA_FP8_MAX_ROWS = 128
 
 
@@ -2884,7 +3028,9 @@ _CAKE_MLA_FP8_MAX_ROWS = 128
 # edge).
 #
 # Devices, dtypes, page sizes, q_len values, max_seq_len buckets and batches
-# that are not listed never offer Cake. Requests with sinks are not offered.
+# that are not listed never offer Cake. Requests with sinks are offered only
+# for the units listed under a key with has_sinks True, measured with sinks
+# (BF16 only: FP8 with sinks takes the generic tail program).
 _CAKE_MLA_AUTO_OFFERS: Dict[
     Tuple[str, int, str, int, int, bool], Tuple[Tuple[str, int, int, int], ...]
 ] = {
@@ -2893,34 +3039,82 @@ _CAKE_MLA_AUTO_OFFERS: Dict[
         ("mla_bf16_clc", 512, 128, 255),
         ("mla_bf16_clc", 1024, 128, 255),
         ("mla_bf16_clc", 2048, 128, 255),
+        ("mla_bf16_clc", 4096, 128, 255),
+        ("mla_bf16_splitkv", 4096, 1, 1),
+        ("mla_bf16_splitkv", 8192, 2, 7),
+        ("mla_bf16_splitkv", 16384, 1, 3),
+        ("mla_bf16_splitkv", 32768, 2, 3),
         ("mla_bf16_vquarter", 128, 1, 15),
         ("mla_bf16_vquarter", 256, 1, 15),
         ("mla_bf16_vquarter", 512, 1, 15),
+    ),
+    ("sm_100a", 148, "bfloat16", 32, 1, True): (
+        ("mla_bf16_splitkv", 4096, 1, 1),
+        ("mla_bf16_splitkv", 8192, 2, 3),
+        ("mla_bf16_splitkv", 16384, 1, 3),
+        ("mla_bf16_splitkv", 32768, 1, 1),
+        ("mla_bf16_splitkv", 65536, 1, 3),
+        ("mla_bf16_splitkv", 131072, 1, 1),
+        ("mla_bf16_vquarter", 1024, 8, 15),
     ),
     ("sm_100a", 148, "bfloat16", 32, 2, False): (
         ("mla_bf16_clc", 512, 64, 127),
         ("mla_bf16_clc", 1024, 64, 127),
         ("mla_bf16_clc", 2048, 64, 255),
+        ("mla_bf16_clc", 4096, 64, 127),
+        ("mla_bf16_splitkv", 4096, 2, 3),
+        ("mla_bf16_splitkv", 8192, 1, 3),
+        ("mla_bf16_splitkv", 16384, 2, 3),
+        ("mla_bf16_splitkv", 32768, 2, 3),
         ("mla_bf16_vquarter", 128, 1, 7),
         ("mla_bf16_vquarter", 256, 1, 7),
         ("mla_bf16_vquarter", 512, 1, 7),
     ),
+    ("sm_100a", 148, "bfloat16", 32, 2, True): (
+        ("mla_bf16_splitkv", 4096, 2, 3),
+        ("mla_bf16_splitkv", 8192, 1, 3),
+    ),
     ("sm_100a", 148, "bfloat16", 64, 1, False): (
+        ("mla_bf16_splitkv", 4096, 1, 1),
+        ("mla_bf16_splitkv", 8192, 1, 3),
+        ("mla_bf16_splitkv", 16384, 1, 1),
         ("mla_bf16_vquarter", 128, 1, 15),
         ("mla_bf16_vquarter", 256, 1, 15),
         ("mla_bf16_vquarter", 512, 1, 15),
     ),
+    ("sm_100a", 148, "bfloat16", 64, 1, True): (
+        ("mla_bf16_splitkv", 4096, 1, 1),
+        ("mla_bf16_splitkv", 8192, 1, 3),
+        ("mla_bf16_splitkv", 16384, 1, 1),
+        ("mla_bf16_splitkv", 32768, 1, 1),
+        ("mla_bf16_splitkv", 65536, 1, 1),
+        ("mla_bf16_vquarter", 1024, 8, 15),
+    ),
     ("sm_100a", 148, "bfloat16", 64, 2, False): (
+        ("mla_bf16_splitkv", 4096, 2, 3),
+        ("mla_bf16_splitkv", 8192, 1, 3),
+        ("mla_bf16_splitkv", 16384, 1, 3),
+        ("mla_bf16_splitkv", 32768, 2, 3),
         ("mla_bf16_vquarter", 128, 1, 7),
         ("mla_bf16_vquarter", 256, 1, 7),
         ("mla_bf16_vquarter", 512, 1, 7),
     ),
+    ("sm_100a", 148, "bfloat16", 64, 2, True): (
+        ("mla_bf16_splitkv", 4096, 2, 3),
+        ("mla_bf16_splitkv", 8192, 1, 3),
+        ("mla_bf16_splitkv", 16384, 1, 1),
+    ),
     ("sm_100a", 148, "float8_e4m3fn", 64, 1, False): (
+        ("mla_fp8_page64_pdl", 128, 16, 63),
+        ("mla_fp8_page64_pdl", 256, 16, 63),
+        ("mla_fp8_page64_pdl", 1024, 32, 63),
         ("mla_fp8_page64_pdl", 2048, 16, 31),
         ("mla_fp8_page64_pdl", 4096, 16, 31),
         ("mla_fp8_page64_pdl", 8192, 16, 31),
     ),
     ("sm_100a", 148, "float8_e4m3fn", 64, 2, False): (
+        ("mla_fp8_page64_pdl", 128, 8, 31),
+        ("mla_fp8_page64_pdl", 256, 16, 31),
         ("mla_fp8_page64_pdl", 2048, 8, 15),
         ("mla_fp8_page64_pdl", 4096, 8, 15),
         ("mla_fp8_page64_pdl", 8192, 8, 15),
@@ -2930,35 +3124,83 @@ _CAKE_MLA_AUTO_OFFERS: Dict[
         ("mla_bf16_clc", 1024, 128, 255),
         ("mla_bf16_clc", 2048, 128, 511),
         ("mla_bf16_clc", 4096, 128, 511),
+        ("mla_bf16_splitkv", 4096, 1, 1),
+        ("mla_bf16_splitkv", 8192, 2, 7),
+        ("mla_bf16_splitkv", 16384, 1, 1),
+        ("mla_bf16_splitkv", 16384, 4, 7),
         ("mla_bf16_vquarter", 128, 1, 15),
         ("mla_bf16_vquarter", 256, 1, 15),
         ("mla_bf16_vquarter", 512, 1, 15),
+        ("mla_bf16_vquarter", 1024, 8, 15),
+    ),
+    ("sm_103a", 152, "bfloat16", 32, 1, True): (
+        ("mla_bf16_splitkv", 4096, 1, 1),
+        ("mla_bf16_splitkv", 8192, 2, 7),
+        ("mla_bf16_splitkv", 16384, 1, 1),
+        ("mla_bf16_splitkv", 32768, 1, 1),
         ("mla_bf16_vquarter", 1024, 8, 15),
     ),
     ("sm_103a", 152, "bfloat16", 32, 2, False): (
         ("mla_bf16_clc", 1024, 64, 127),
         ("mla_bf16_clc", 2048, 64, 255),
         ("mla_bf16_clc", 4096, 128, 255),
+        ("mla_bf16_splitkv", 4096, 2, 3),
+        ("mla_bf16_splitkv", 8192, 2, 3),
+        ("mla_bf16_splitkv", 16384, 2, 3),
+        ("mla_bf16_splitkv", 32768, 2, 3),
+        ("mla_bf16_splitkv", 65536, 2, 3),
         ("mla_bf16_vquarter", 128, 1, 7),
         ("mla_bf16_vquarter", 256, 1, 7),
         ("mla_bf16_vquarter", 512, 1, 7),
     ),
+    ("sm_103a", 152, "bfloat16", 32, 2, True): (
+        ("mla_bf16_splitkv", 4096, 2, 3),
+        ("mla_bf16_splitkv", 8192, 2, 3),
+        ("mla_bf16_splitkv", 524288, 1, 1),
+    ),
     ("sm_103a", 152, "bfloat16", 64, 1, False): (
+        ("mla_bf16_splitkv", 4096, 1, 1),
+        ("mla_bf16_splitkv", 8192, 1, 1),
+        ("mla_bf16_splitkv", 8192, 4, 7),
+        ("mla_bf16_splitkv", 16384, 1, 1),
+        ("mla_bf16_splitkv", 16384, 4, 7),
         ("mla_bf16_vquarter", 128, 1, 15),
         ("mla_bf16_vquarter", 256, 1, 15),
         ("mla_bf16_vquarter", 512, 1, 15),
         ("mla_bf16_vquarter", 1024, 8, 15),
     ),
+    ("sm_103a", 152, "bfloat16", 64, 1, True): (
+        ("mla_bf16_splitkv", 4096, 1, 1),
+        ("mla_bf16_splitkv", 8192, 1, 1),
+        ("mla_bf16_splitkv", 16384, 1, 1),
+        ("mla_bf16_splitkv", 32768, 1, 1),
+        ("mla_bf16_vquarter", 1024, 8, 15),
+    ),
     ("sm_103a", 152, "bfloat16", 64, 2, False): (
+        ("mla_bf16_splitkv", 4096, 2, 3),
+        ("mla_bf16_splitkv", 8192, 2, 3),
+        ("mla_bf16_splitkv", 16384, 1, 3),
+        ("mla_bf16_splitkv", 32768, 2, 3),
+        ("mla_bf16_splitkv", 65536, 2, 3),
+        ("mla_bf16_splitkv", 131072, 2, 3),
         ("mla_bf16_vquarter", 128, 1, 7),
         ("mla_bf16_vquarter", 256, 1, 7),
         ("mla_bf16_vquarter", 512, 1, 7),
         ("mla_bf16_vquarter", 1024, 4, 7),
     ),
+    ("sm_103a", 152, "bfloat16", 64, 2, True): (
+        ("mla_bf16_splitkv", 8192, 2, 3),
+        ("mla_bf16_splitkv", 16384, 1, 1),
+        ("mla_bf16_splitkv", 524288, 1, 1),
+    ),
     ("sm_103a", 152, "float8_e4m3fn", 64, 1, False): (
+        ("mla_fp8_page64_pdl", 128, 16, 63),
+        ("mla_fp8_page64_pdl", 256, 16, 63),
         ("mla_fp8_page64_pdl", 2048, 16, 31),
     ),
     ("sm_103a", 152, "float8_e4m3fn", 64, 2, False): (
+        ("mla_fp8_page64_pdl", 128, 8, 31),
+        ("mla_fp8_page64_pdl", 256, 8, 31),
         ("mla_fp8_page64_pdl", 1024, 2, 3),
         ("mla_fp8_page64_pdl", 2048, 8, 15),
         ("mla_fp8_page64_pdl", 4096, 8, 15),
@@ -2981,8 +3223,6 @@ def _cake_mla_auto_offer_ranges(
 ) -> Tuple[Tuple[str, int, int], ...]:
     """The ``(domain, first batch, last batch)`` ranges ``_CAKE_MLA_AUTO_OFFERS``
     lists for this device, request configuration and max_seq_len bucket."""
-    if has_sinks:
-        return ()
     entries = _CAKE_MLA_AUTO_OFFERS.get(
         (arch, num_sms, _cake_mla_dtype_name(dtype), page_size, q_len, has_sinks),
         (),
@@ -3065,10 +3305,10 @@ def _cake_mla_table_memo() -> Dict[Any, Any]:
 
 
 # The results of ``_cake_mla_auto_batch_ranges`` per request configuration
-# ``(device index, dtype, page size, q_len, max_seq_len bucket)``: ``(offer
-# table, device facts function, {configuration: ranges})``, replaced as one tuple
-# when the table or the Cake module's ``_device_facts`` is another object
-# (tests patch both). A configuration seen before then pays one dict lookup
+# ``(device index, dtype, page size, q_len, has sinks, max_seq_len bucket)``:
+# ``(offer table, device facts function, {configuration: ranges})``, replaced
+# as one tuple when the table or the Cake module's ``_device_facts`` is another
+# object (tests patch both). A configuration seen before then pays one dict lookup
 # and two identity checks instead of the device facts and the table memo, also
 # when configurations alternate. Bounded like ``_CAKE_MLA_TABLE_MEMO``.
 _CAKE_MLA_RANGES_MEMO: List[Any] = [None]
@@ -3088,11 +3328,10 @@ def _cake_mla_auto_batch_ranges(
     SM100a/SM103a. A configuration's result is reused while the offer table
     and the Cake module's ``_device_facts`` are the same objects (the ranges
     read nothing else, and only the bucket of ``max_seq_len``, so every
-    ``max_seq_len`` of a bucket shares one entry)."""
-    if has_sinks:
-        return ()
+    ``max_seq_len`` of a bucket shares one entry). Requests with and without
+    sinks are separate configurations."""
     seq_bucket = _round_to_seq_len_bucket(max_seq_len)
-    configuration = (device_index, dtype, page_size, q_len, seq_bucket)
+    configuration = (device_index, dtype, page_size, q_len, has_sinks, seq_bucket)
     device_facts = _cake_mla_module()._device_facts
     table = _CAKE_MLA_AUTO_OFFERS
     memo = _CAKE_MLA_RANGES_MEMO[0]
@@ -3103,7 +3342,7 @@ def _cake_mla_auto_batch_ranges(
     else:
         memo = None
     ranges = _cake_mla_lookup_batch_ranges(
-        device_facts, device_index, dtype, page_size, q_len, seq_bucket
+        device_facts, device_index, dtype, page_size, q_len, seq_bucket, has_sinks
     )
     if _CAKE_MLA_AUTO_OFFERS is table:  # else replaced during the lookup
         if memo is None:
@@ -3122,9 +3361,10 @@ def _cake_mla_lookup_batch_ranges(
     page_size: int,
     q_len: int,
     seq_bucket: int,
+    has_sinks: bool = False,
 ) -> Tuple[Tuple[int, int], ...]:
-    """``_cake_mla_auto_batch_ranges`` without sinks for the ``max_seq_len``
-    bucket ``seq_bucket``, from the table memo."""
+    """``_cake_mla_auto_batch_ranges`` for the ``max_seq_len`` bucket
+    ``seq_bucket``, from the table memo."""
     if (device_facts, device_index) in _CAKE_MLA_NO_PROGRAM_DEVICES:
         return ()
     try:
@@ -3133,13 +3373,13 @@ def _cake_mla_lookup_batch_ranges(
         _CAKE_MLA_NO_PROGRAM_DEVICES.add((device_facts, device_index))
         return ()
     memo = _cake_mla_table_memo()
-    key = ("ranges", arch, num_sms, dtype, page_size, q_len, seq_bucket)
+    key = ("ranges", arch, num_sms, dtype, page_size, q_len, has_sinks, seq_bucket)
     ranges = memo.get(key)
     if ranges is None:
         ranges = tuple(
             (first, last)
             for _, first, last in _cake_mla_auto_offer_ranges(
-                arch, num_sms, dtype, page_size, q_len, False, seq_bucket
+                arch, num_sms, dtype, page_size, q_len, has_sinks, seq_bucket
             )
         )
         memo[key] = ranges
@@ -3417,18 +3657,8 @@ def _cake_mla_auto_candidate_reason(
     )
     if reason is not None:
         return reason
-    if sinks is not None:
-        sink = (
-            sinks[0] if isinstance(sinks, (list, tuple)) and len(sinks) == 1 else sinks
-        )
-        if not (
-            isinstance(sink, torch.Tensor)
-            and sink.device == query.device
-            and sink.dtype == torch.float32
-            and sink.is_contiguous()
-            and tuple(sink.shape) == (query.size(-2),)
-        ):
-            return _CAKE_MLA_SINK_REASON
+    if sinks is not None and not _cake_mla_sink_ok(sinks, query):
+        return _CAKE_MLA_SINK_REASON
     if not (
         query.is_contiguous()
         and kv_cache.is_contiguous()
@@ -3447,6 +3677,19 @@ _CAKE_MLA_SINK_REASON = "requires one contiguous FP32 sink value per head"
 _CAKE_MLA_CONTIGUITY_REASON = (
     "requires contiguous query, kv_cache, block_tables, seq_lens and out"
 )
+
+
+def _cake_mla_sink_ok(sinks: Any, query: torch.Tensor) -> bool:
+    """Whether ``sinks`` (not ``None``) is one contiguous FP32 tensor of one
+    value per head on the query's device, alone or in a list or tuple of one."""
+    sink = sinks[0] if isinstance(sinks, (list, tuple)) and len(sinks) == 1 else sinks
+    return (
+        isinstance(sink, torch.Tensor)
+        and sink.device == query.device
+        and sink.dtype == torch.float32
+        and sink.is_contiguous()
+        and tuple(sink.shape) == (query.size(-2),)
+    )
 
 
 def _cake_mla_auto_scalar_reason(
@@ -3821,11 +4064,10 @@ class _CakeTrtllmMlaBlackwellRunner(TunableRunner):
         inputs: the launch ``trtllm_mla_blackwell_decode(..., stateless=True)``
         makes, resolved once (``DeviceRowLaunch``), or ``None`` when the route
         takes a program whose rows the host plans, or the device has no FP8
-        decode table yet. Only for a request without sinks."""
+        decode table yet. With sinks the launch applies a sink; the plan holds
+        no sink tensor (``forward`` passes the call's)."""
         cake = _cake_mla_module()
         query, block_tables = inputs[0], inputs[1]
-        if self.sinks is not None:
-            return None
         device = query.device
         lut = cake._FP8_LUTS.get(device)
         if lut is None:
@@ -3843,7 +4085,7 @@ class _CakeTrtllmMlaBlackwellRunner(TunableRunner):
             arch=arch,
             num_sms=num_sms,
             num_heads=num_heads,
-            has_sink=False,
+            has_sink=self.sinks is not None,
             softmax_scale_log2=self._bmm1_scale * log2e,
             bmm2=self._bmm2_scale,
             total_q=total_q,
@@ -3924,11 +4166,12 @@ class _CakeTrtllmMlaBlackwellRunner(TunableRunner):
         ):
             return []
         winner = self._incumbent.profile_winner(profile)
-        if winner is None:
+        if winner is None or not self._serves_bucket(
+            inputs, inputs[0].size(0), profile
+        ):
             return []
-        return (
-            [winner] if self._serves_bucket(inputs, inputs[0].size(0), profile) else []
-        )
+        self._incumbent.cool_down_once(inputs)
+        return [winner]
 
     def validate_tactic(self, inputs, tactic) -> bool:
         """Whether a cached Cake choice launches for these inputs now and still
@@ -3996,8 +4239,10 @@ class _CakeTrtllmMlaBlackwellRunner(TunableRunner):
             # The launch the second stage resolved for exactly these inputs
             # (their sizes and contiguity were checked for this call): the
             # kernels and arguments of the dispatcher's stateless mode, without
-            # re-deriving them.
+            # re-deriving them. The sink is the call's: in-place updates of its
+            # values reach a captured graph.
             launch, _, placeholder, device = plan
+            sink = _normalize_optional_mla_sink(self.sinks, "backend='auto'")
             _cake_mla_module().launch_device_rows(
                 launch,
                 query=query,
@@ -4005,7 +4250,7 @@ class _CakeTrtllmMlaBlackwellRunner(TunableRunner):
                 out=out,
                 seq_lens=seq_lens,
                 block_tables=block_tables,
-                sink_arg=placeholder,
+                sink_arg=placeholder if sink is None else sink,
                 device=device,
                 stream=torch._C._cuda_getCurrentRawStream(device.index),
                 stateless=True,
@@ -4098,6 +4343,9 @@ class _MlaStageOneWinnerRunner(TunableRunner):
     profile's bucket: a profile without Cake has nothing to compare, so it is
     not timed. Its cache key covers the first-stage runners and their
     cache-key extras.
+
+    While the second stage tunes, the first profile either candidate offers
+    starts with the second stage's cool-down (``cool_down_once``).
     """
 
     def __init__(
@@ -4114,6 +4362,21 @@ class _MlaStageOneWinnerRunner(TunableRunner):
         # The batches (profile opt values) the second stage times now; ``None``:
         # every batch. See ``_mla_cake_stage_two_tune``.
         self._timed_batches: Optional[FrozenSet[int]] = None
+
+    # Whether the second stage still waits for the GPU before it times its
+    # first bucket (``cool_down_once``). Set only by
+    # ``_mla_cake_stage_two_tune``; a class default, so a lookup assigns nothing.
+    _cool_down_pending = False
+
+    def cool_down_once(self, inputs) -> None:
+        """Before the first bucket the second stage times in this tuning,
+        waits for the GPU to leave the state the first stage's profiling left
+        it in (``_mla_cake_cool_down``). Both candidates call it when they
+        offer a bucket, before either is timed there, so whichever the tuner
+        times first is timed after the wait; later buckets do not wait."""
+        if self._cool_down_pending:
+            self._cool_down_pending = False
+            _mla_cake_cool_down(inputs[0].device)
 
     def _lookup(self, tuner: AutoTuner, config: TuningConfig, shapes, profile):
         """The first stage's lookup of ``shapes`` (under ``tuner._lock``)."""
@@ -4196,6 +4459,7 @@ class _MlaStageOneWinnerRunner(TunableRunner):
             and not self._cake._serves_bucket(inputs, inputs[0].size(0), profile)
         ):
             return []
+        self.cool_down_once(inputs)
         return [winner]
 
     def validate_tactic_for_profile(self, inputs, tactic, profile) -> bool:
@@ -4412,6 +4676,92 @@ def _mla_cake_stage_two_runners(
     return [cake, incumbent]
 
 
+# The second stage's cool-down (``_mla_cake_cool_down``). The first stage
+# profiles its largest buckets right before the second stage; on GB300 that
+# leaves the GPU under its software power cap (about 1.1 GHz instead of about
+# 2 GHz), and both second-stage candidates then measure about 1.6x slower,
+# which turns a sub-microsecond margin into noise. A served call never runs in
+# that state. The wait polls NVML every ``_MLA_CAKE_COOL_DOWN_POLL_S`` until
+# ``_MLA_CAKE_COOL_DOWN_CLEAR_POLLS`` consecutive polls show no software power
+# cap, for at most ``_MLA_CAKE_COOL_DOWN_MAX_S``; where NVML cannot read the
+# device's clock event reasons (no pynvml, or a MIG instance, where the query
+# is not supported) it sleeps ``_MLA_CAKE_COOL_DOWN_S`` instead.
+_MLA_CAKE_COOL_DOWN_S = 0.5
+_MLA_CAKE_COOL_DOWN_POLL_S = 0.01
+_MLA_CAKE_COOL_DOWN_CLEAR_POLLS = 2
+_MLA_CAKE_COOL_DOWN_MAX_S = 2.0
+# nvmlClocksEventReasonSwPowerCap (nvmlClocksThrottleReasonSwPowerCap).
+_NVML_SW_POWER_CAP = 0x4
+# Whether this process already warned that the GPU stayed power-capped for the
+# whole wait (logged once per process; later ones at debug level).
+_MLA_CAKE_COOL_DOWN_WARNED = [False]
+
+
+def _mla_cake_cool_down(device: torch.device) -> None:
+    """Waits for the GPU of ``device`` to leave the power-capped state the
+    first stage's profiling leaves it in (see the constants above): after the
+    work queued on the device finishes, it polls NVML on the host
+    (``_mla_cake_wait_for_power_cap``), or sleeps a fixed time where NVML
+    cannot read the device's clock event reasons. A CPU device does not wait.
+    Only the second stage's tuning calls it, once per
+    ``_mla_cake_stage_two_tune`` that times a bucket
+    (``_MlaStageOneWinnerRunner.cool_down_once``); a lookup never does, and no
+    call during stream capture does (the tuner times nothing then)."""
+    if device.type != "cuda":
+        return
+    torch.cuda.synchronize(device)
+    if not _mla_cake_wait_for_power_cap(device):
+        time.sleep(_MLA_CAKE_COOL_DOWN_S)
+
+
+def _mla_cake_wait_for_power_cap(device: torch.device) -> bool:
+    """The NVML wait of ``_mla_cake_cool_down``. ``False`` when NVML
+    cannot read the device's clock event reasons (no pynvml, or a MIG
+    instance, where the query is not supported); the caller then sleeps the
+    fixed time. The device is found by its UUID, so a ``CUDA_VISIBLE_DEVICES``
+    order does not matter. NVML is initialized for each wait, and the longest
+    wait (``_MLA_CAKE_COOL_DOWN_MAX_S``) counts from before that
+    initialization."""
+    start = time.monotonic()
+    try:
+        import pynvml
+
+        from ..cake_locality import _nvml_uuid
+
+        index = torch.cuda.current_device() if device.index is None else device.index
+        uuid = _nvml_uuid(index)
+        pynvml.nvmlInit()
+    except Exception:  # noqa: BLE001 - no NVML: the fixed wait
+        return False
+    try:
+        handle = pynvml.nvmlDeviceGetHandleByUUID(uuid)
+        read_reasons = getattr(pynvml, "nvmlDeviceGetCurrentClocksEventReasons", None)
+        if read_reasons is None:
+            # The older name of the same query (deprecated by newer NVML).
+            read_reasons = pynvml.nvmlDeviceGetCurrentClocksThrottleReasons
+        clear = 0
+        while True:
+            clear = 0 if read_reasons(handle) & _NVML_SW_POWER_CAP else clear + 1
+            if clear >= _MLA_CAKE_COOL_DOWN_CLEAR_POLLS:
+                return True
+            if time.monotonic() - start >= _MLA_CAKE_COOL_DOWN_MAX_S:
+                warned = _MLA_CAKE_COOL_DOWN_WARNED[0]
+                _MLA_CAKE_COOL_DOWN_WARNED[0] = True
+                (logger.debug if warned else logger.warning)(
+                    "[MLA] the GPU stayed power-capped for %.1f s; the Cake "
+                    "candidate is timed against the first stage's winner in "
+                    "that state",
+                    _MLA_CAKE_COOL_DOWN_MAX_S,
+                )
+                return True
+            time.sleep(_MLA_CAKE_COOL_DOWN_POLL_S)
+    except Exception:  # noqa: BLE001 - unreadable reasons: the fixed wait
+        return False
+    finally:
+        with contextlib.suppress(Exception):
+            pynvml.nvmlShutdown()
+
+
 def _mla_cake_stage_two_tune(
     tuner: AutoTuner,
     pair: List[TunableRunner],
@@ -4439,9 +4789,20 @@ def _mla_cake_stage_two_tune(
     every cache key are the ones a single ``choose_one`` uses; with one
     tolerance for every bucket it is that single ``choose_one``. Inside an
     ``autotune_v2`` context (where the first-stage winner is the first
-    candidate) the tuner's own tolerance decides, as for other ops."""
+    candidate) the tuner's own tolerance decides, as for other ops.
+
+    Before the first bucket it times (a cache miss Cake is offered in), it
+    waits once for the GPU to leave the power-capped state the first stage's
+    profiling leaves it in (``_mla_cake_cool_down``), so both candidates are
+    timed in the state a served call runs in. A call whose buckets are all
+    cached times nothing and does not wait. The wait (at most a few seconds,
+    tuning only) runs under the tuner's lock, as the timing does."""
     if tuner._in_v2_context:
-        return tuner.choose_one(_MLA_CAKE_MARGIN_OP, pair, config, inputs)
+        try:
+            incumbent._cool_down_pending = True
+            return tuner.choose_one(_MLA_CAKE_MARGIN_OP, pair, config, inputs)
+        finally:
+            incumbent._cool_down_pending = False
     # choose_one tunes under the tuner's lock (an RLock); holding it across
     # the passes keeps another thread from changing the winners between them.
     with tuner._lock:
@@ -4469,6 +4830,7 @@ def _mla_cake_stage_two_tune(
         top = stack[-1] if stack else (None, False, None, None)
         selection: Tuple[TunableRunner, Any] = (pair[0], -1)
         try:
+            incumbent._cool_down_pending = True
             for tolerance, batches in tolerances:
                 incumbent._timed_batches = batches
                 pushed = tolerance != default
@@ -4485,6 +4847,7 @@ def _mla_cake_stage_two_tune(
                         stack.pop()
         finally:
             incumbent._timed_batches = None
+            incumbent._cool_down_pending = False
         return selection
 
 
@@ -4508,8 +4871,8 @@ def _mla_cake_stage_two(
     on every Cake miss, and when tuning the second stage fails).
 
     While tuning outside stream capture it times the buckets within
-    ``batch_ranges`` (``_mla_cake_stage_two_tune``); otherwise, and during
-    capture, it only looks up. The
+    ``batch_ranges`` (``_mla_cake_stage_two_tune``, after one cool-down of the
+    GPU when it times any); otherwise, and during capture, it only looks up. The
     first stage's lookup records the call in ``autotune_v2`` replay
     diagnostics; the second stage's lookups are not recorded, and a miss
     under strict replay runs the first stage's winner instead of raising.
@@ -4749,14 +5112,16 @@ def _mla_cake_auto_memo_get(
     block_tables: torch.Tensor,
     seq_lens: torch.Tensor,
     out: torch.Tensor,
+    sinks: Any = None,
 ) -> Optional[tuple]:
     """The memoized decision of this call, ``(first-stage runner index,
     first-stage tactic, cake)``, or ``None`` when the call selects: no entry,
     another tuner, offer table, split-KV device ranges or ``state`` (the call's
     ``_mla_cake_memo_state``, not ``None``), or a Cake decision whose families
-    are not ready. A Cake decision for tensors that are not all contiguous
-    runs the first stage's selection (``cake`` ``None``). Raises ``TypeError``
-    for an unhashable key."""
+    are not ready. A Cake decision for tensors that are not all contiguous, or
+    for sinks that are not one contiguous FP32 value per head on the query's
+    device, runs the first stage's selection (``cake`` ``None``), as the
+    eligibility check makes it. Raises ``TypeError`` for an unhashable key."""
     entry = _CAKE_MLA_AUTO_MEMO.get(memo_key)
     if (
         entry is None
@@ -4776,6 +5141,7 @@ def _mla_cake_auto_memo_get(
         and block_tables.is_contiguous()
         and seq_lens.is_contiguous()
         and out.is_contiguous()
+        and (sinks is None or _cake_mla_sink_ok(sinks, query))
     ):
         return decision[0], decision[1], None
     if not _cake_mla_families_ready(cake[1], query.device, cake[3]):
@@ -5397,12 +5763,14 @@ def _mla_with_kv_cache_impl(
     causal_seqlens_kv_global: Optional[torch.Tensor] = None,
     use_fp16_softmax: Optional[bool] = None,
     return_lse_base: Optional[Literal["basee", "base2"]] = None,
+    batch_invariant: bool = False,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     r"""Execute MLA decode or prefill through the selected backend:
-    TRTLLM-GEN, CuteDSL, XQA, Cake, or SM120/SM121 sparse kernels.
+    TRTLLM-GEN, cuDNN DSA, CuteDSL, XQA, Cake, or SM120/SM121 sparse kernels.
 
-    With ``backend="auto"``, SM100/SM103 devices use TRTLLM-GEN for sparse MLA
-    when ``sparse_mla_top_k > 0``. SM120/SM121 devices use the packed sparse
+    With ``backend="auto"``, SM100/SM103 devices prefer cuDNN DSA for eligible
+    BF16 H64 sparse MLA calls with at least 128 total query rows, falling back
+    to TRTLLM-GEN for other sparse calls. SM120/SM121 devices use the packed sparse
     backend for ``sparse_mla_top_k > 0`` and XQA for dense decode.
 
     Parameters
@@ -5411,12 +5779,12 @@ def _mla_with_kv_cache_impl(
         Query tensor with shape
         ``[batch_size, q_len_per_request, num_heads, head_dim_qk]`` where
         ``head_dim_qk = kv_lora_rank + qk_rope_head_dim``. When
-        ``cum_seq_lens_q`` is provided, TRTLLM-GEN and monolithic CuTeDSL
+        ``cum_seq_lens_q`` is provided, TRTLLM-GEN, cuDNN, and monolithic CuTeDSL
         instead accept compact ``[total_q, num_heads, head_dim_qk]`` input.
         For the SM120/SM121 sparse backend, this must be BF16 with
         ``head_dim_qk == 576`` for v32/GLM_NSA or ``512`` for GLM-5.3 NoPE.
     kv_cache : torch.Tensor
-        For TRTLLM-GEN, CuteDSL, and XQA, the paged KV cache is
+        For TRTLLM-GEN, cuDNN, CuteDSL, and XQA, the paged KV cache is
         ``[num_pages, page_size, kv_lora_rank + qk_rope_head_dim]`` or
         ``[num_pages, 1, page_size, kv_lora_rank + qk_rope_head_dim]`` and uses
         the query-compatible dense dtype. For the SM120/SM121 v32/GLM sparse
@@ -5427,6 +5795,9 @@ def _mla_with_kv_cache_impl(
     workspace_buffer : torch.Tensor
         Pre-allocated workspace buffer. Must be zero-initialized on first use
         by kernels that use semaphore state.
+        cuDNN requires at least ``total_q * num_heads * 8`` bytes for statistics
+        (half as much when LSE storage is supplied or requested). Use independent
+        workspaces for overlapping streams or CUDA graph replays.
     qk_nope_head_dim : int
         Non-RoPE query dimension before absorption. SM100/SM103 TRTLLM-GEN
         sparse MLA supports ``64`` with ``kv_lora_rank=512`` and
@@ -5440,10 +5811,15 @@ def _mla_with_kv_cache_impl(
         no-RoPE TRTLLM-GEN path (``kv_lora_rank=512``) uses ``0``.
     block_tables : torch.Tensor
         Page table for dense MLA backends when ``sparse_mla_top_k == 0``. For
-        SM100/SM103 TRTLLM-GEN sparse MLA it is the usual paged block table.
+        SM100/SM103 sparse MLA, it holds int32 physical token indices with
+        shape ``[batch_size, q_len_per_request, sparse_mla_top_k]``.
         When ``cum_seq_lens_q`` is provided with sparse MLA, pass compact
         sparse rows in flattened query-token order with shape
         ``[total_q, sparse_mla_top_k]``.
+        cuDNN consumes these same physical token indices. Causality and request
+        boundaries must already be encoded in the selected rows; ``-1`` entries
+        are masked. Contiguous, token-major BF16 page pools are viewed without
+        copying. cuDNN pads the selected-list width to a multiple of 64 internally.
         For SM120/SM121 sparse v32/GLM, it is the sparse index matrix and must
         have shape ``[batch_size, q_len_per_request, sparse_mla_top_k]`` with
         int32 physical token indices.
@@ -5452,17 +5828,21 @@ def _mla_with_kv_cache_impl(
     seq_lens : Optional[torch.Tensor]
         Per-request physical KV sequence lengths for dense and TRTLLM-GEN
         paths. With DCP these are rank-local lengths and continue to control
-        paging, memory bounds, and split-KV. For
+        paging, memory bounds, and split-KV. For QK576, cuDNN also bounds the
+        active selected-list prefix by each query's causal sequence length
+        unless explicit ``sparse_mla_top_k_lens`` are supplied. This limits
+        selected-list slots, not the numerical values of physical token IDs.
+        QK512 uses the explicit per-query top-k lengths instead. For
         SM120/SM121 sparse v32/GLM, pass ``[batch_size, q_len_per_request]`` or
         flattened ``[batch_size * q_len_per_request]`` active top-k lengths; if
         ``None``, every column in ``block_tables`` is active.
     max_seq_len : int
         Maximum physical KV sequence length used for dense/TRTLLM-GEN
         scheduling. With DCP this is the maximum rank-local length.
-        Ignored by the SM120/SM121 sparse v32/GLM backend.
+        Ignored by cuDNN and the SM120/SM121 sparse v32/GLM backend.
     sparse_mla_top_k : int
         Enables sparse MLA when greater than zero. On SM100/SM103 this selects
-        the TRTLLM-GEN sparse page-table path. On SM120/SM121 with
+        token-sparse MLA through TRTLLM-GEN or eligible cuDNN DSA. On SM120/SM121 with
         ``backend="auto"`` or ``backend="sparse"``, this is the width of the
         packed v32/GLM sparse index matrix. The TRTLLM-GEN backend supports
         dense query input or flattened query input plus ``cum_seq_lens_q``.
@@ -5470,11 +5850,11 @@ def _mla_with_kv_cache_impl(
         Output tensor. If not provided, it is allocated internally.
     bmm1_scale : Union[float, torch.Tensor]
         Fused scale for MLA BMM1. TRTLLM-GEN accepts a FP32 tensor or float.
-        Blackwell, CuteDSL, XQA, and SM120/SM121 sparse v32/GLM require a float.
+        Blackwell, cuDNN, CuteDSL, XQA, and SM120/SM121 sparse v32/GLM require a float.
     bmm2_scale : Union[float, torch.Tensor]
         Fused scale for MLA BMM2. TRTLLM-GEN accepts a FP32 tensor or float.
-        Blackwell, CuteDSL, and XQA require a float. SM120/SM121 sparse v32/GLM
-        requires ``1.0``.
+        Blackwell, CuteDSL, and XQA require a float. cuDNN and SM120/SM121 sparse
+        v32/GLM require ``1.0``.
     sinks : Optional[List[torch.Tensor]]
         Additional value per head in the denominator of the softmax.
         Supported by ``cake``, ``trtllm-gen``, ``cute-dsl``, and ``sparse``.
@@ -5490,21 +5870,37 @@ def _mla_with_kv_cache_impl(
     enable_pdl : Optional[bool]
         Programmatic Dependent Launch toggle.  When ``None`` (default), auto-detects
         support from the query device.  Honoured by the ``trtllm-gen`` and ``xqa``
-        backends; ignored by ``cute-dsl``.
+        backends; ignored by ``cute-dsl``. cuDNN accepts ``None`` or ``False``
+        and does not enable PDL. Explicit ``True`` excludes cuDNN from auto.
     backend : str = "auto"
         Implementation backend. Valid values are ``"auto"``, ``"xqa"``,
-        ``"cake"``, ``"trtllm-gen"``, ``"cute-dsl"``, and
+        ``"cake"``, ``"trtllm-gen"``, ``"cudnn"``, ``"cute-dsl"``, and
         ``"sparse"``.
         ``"cake"`` explicitly selects the source-level Blackwell semantic
         dispatcher. It covers its qualified BF16/FP8 dense, sparse, compact-Q,
-        sink, LSE, and caller-owned-output envelope. An untuned ``"auto"`` call
+        sink, LSE, and caller-owned-output envelope. Requests its tuned
+        Blackwell programs do not serve (BF16 LSE output, FP8 with page size
+        32 outside one exact geometry, FP8 with sinks, head counts other than
+        128, sparse top-k) run a scalar
+        generic tail program that takes milliseconds per call; the first such
+        call per reason logs a warning. FP8 page-64 LSE output runs the tuned
+        FP8 page-64 program, at any ``max_seq_len``. An untuned ``"auto"`` call
         never selects it; under ``flashinfer.autotune(True)`` its dense
         Blackwell route can win a uniform-Q ``"auto"`` request (see Autotune
-        below). ``"auto"``
-        chooses ``"trtllm-gen"`` for SM100/SM103 sparse MLA and chooses
+        below).
+        cuDNN sparse MLA requires SM100/SM103, H64, BF16 Q/KV, latent rank 512,
+        QK dimension 512 or 576, contiguous aligned packed Q/KV, scalar scales,
+        and ``bmm2_scale=1``. Sinks, PDL, skip-softmax, DCP, and TRTLLM counter
+        buffers are unsupported. Requires ``nvidia-cudnn-frontend>=1.32.0``
+        with CuTe DSL support. Warm up each configuration outside CUDA graph
+        capture. ``"auto"`` prefers cuDNN for eligible sparse calls with
+        ``batch_size * q_len_per_request >= 128`` (or ``total_q >= 128`` for
+        compact Q), and retains TRTLLM-GEN otherwise. Missing cuDNN support
+        does not prevent fallback. This rule counts query rows, so it applies
+        to both prefill and batched decode. ``"auto"`` chooses
         ``"sparse"`` for SM120/SM121 when ``sparse_mla_top_k > 0``; otherwise
         SM120/SM121 dense decode uses ``"xqa"``.
-        For compact variable Q on SM100/SM103, ``"auto"`` keeps TRTLLM-GEN
+        For other compact variable Q on SM100/SM103, ``"auto"`` keeps TRTLLM-GEN
         when it supports the call and uses monolithic CuTeDSL for TRT gaps or
         LSE output.
         The ``cute-dsl`` backend has monolithic and modular implementations
@@ -5529,31 +5925,33 @@ def _mla_with_kv_cache_impl(
         passing ``True`` to other backends raises ``ValueError``.
     lse : Optional[torch.Tensor] = None
         Optional pre-allocated buffer for Log-Sum-Exp values. Supported by
-        ``cake``, ``trtllm-gen``, ``cute-dsl``, and ``sparse`` backends. Must
-        have dtype ``torch.float32``. Accepted shapes:
+        ``cake``, ``trtllm-gen``, ``cudnn``, ``cute-dsl``, and ``sparse`` backends.
+        Must have dtype ``torch.float32``. Accepted shapes:
 
         * ``[batch_size * q_len_per_request, num_qo_heads]`` (TRTLLM-GEN
           native; accepted by sparse), or
         * ``[batch_size, q_len_per_request, num_qo_heads]`` (cute-dsl native;
           also accepted by cute-dsl), or
         * ``[total_q, num_qo_heads]`` for compact variable Q with monolithic
-          CuTeDSL.
+          CuTeDSL or cuDNN. cuDNN also accepts both fixed-Q shapes above.
 
         If ``return_lse`` is True and this is None, a buffer will be
         allocated by the backend.
     return_lse : bool = False
         Whether to return LSE values. Supported by ``cake``, ``trtllm-gen``,
-        ``cute-dsl``, and ``sparse`` backends. When True, the function
+        ``cudnn``, ``cute-dsl``, and ``sparse`` backends. When True, the function
         returns ``(out, lse)``. With compact variable Q, LSE is currently
-        supported by monolithic CuTeDSL and by the ``cake`` Kimi-K3 FP8 route.
+        supported by monolithic CuTeDSL, cuDNN, and the ``cake`` Kimi-K3 FP8 route.
     return_lse_base : Optional[Literal["basee", "base2"]] = None
         Logarithm base of LSE values, including values written to a supplied
-        ``lse`` buffer. Supported by ``trtllm-gen``, ``cute-dsl``, ``sparse`` and
-        the ``cake`` Kimi-K3 FP8 route. ``"basee"`` selects natural-log units and
-        ``"base2"`` selects base-2 units. ``None`` preserves each backend's
-        historical default: base-2 for ``trtllm-gen`` and ``sparse``, and
-        natural-log for monolithic ``cute-dsl`` and the ``cake`` Kimi-K3 route.
-        Select an explicit base for stable units under
+        ``lse`` buffer. Supported by ``trtllm-gen``, ``cudnn``, ``cute-dsl``,
+        ``sparse``, and both ``cake`` routes. ``"basee"`` selects natural-log units
+        and ``"base2"`` selects base-2 units. ``None`` preserves each backend's
+        historical default: base-2 for ``trtllm-gen``, ``cudnn``, ``sparse``,
+        and the ``cake`` Blackwell route, and natural-log for monolithic
+        ``cute-dsl`` and the ``cake`` Kimi-K3 route. Under ``"auto"``, cuDNN uses
+        natural-log units for compact queries requesting LSE. Select an
+        explicit base for stable units under
         ``backend="auto"``. This option does not enable LSE output; use
         ``return_lse=True`` to request it. Other values raise
         :class:`ValueError`.
@@ -5605,6 +6003,10 @@ def _mla_with_kv_cache_impl(
         final request.
     sparse_mla_top_k_lens : Optional[torch.Tensor] = None
         Flattened active sparse top-k lengths, one INT32 value per query token.
+        Optional for cuDNN at either QK dimension; when omitted at QK576,
+        ``seq_lens`` supplies causal per-query selected-list bounds. Otherwise
+        all nonnegative in-bounds indices are selected. cuDNN permits empty rows (zero output,
+        positive-infinity LSE).
         Required by the native ``kv_lora_rank=512, qk_rope_head_dim=0``
         TRTLLM-GEN kernel. Sparse indices must be packed before any ``-1``
         padding. Zero-length rows are unsupported; padded query rows should
@@ -5624,6 +6026,42 @@ def _mla_with_kv_cache_impl(
     causal_seqlens_kv_global : Optional[torch.Tensor] = None
         Contiguous CUDA int32 tensor ``[batch_size]`` containing the global
         exclusive causal bound for the newest query token. Required with DCP.
+    batch_invariant : bool = False
+        Make each query token's output independent of the other tokens and
+        requests in the call. On SM100/SM103/SM107 with
+        ``sparse_mla_top_k > 0`` and ``backend="auto"``, ``True`` runs the
+        batch-invariant sparse MLA classes ``mla.sparse.<dtype>.d<576|512>``
+        (``flashinfer.batch_invariant``) in place of TRTLLM-GEN: every query
+        token is one row of the classes' own kernel on one fixed schedule,
+        so its output bits depend on its query, its selected-key list, the
+        cache rows and the scales only, and a token gives the same bits from
+        a prefill-sized call, a chunk, a decode step or a multi-token row.
+        ``block_tables`` holds the selected storage rows
+        (``page * page_size + offset``) of each query token in list order,
+        live entries before any ``-1``; ``sparse_mla_top_k_lens`` is accepted
+        for both layouts and defaults to the full width; ``seq_lens``,
+        ``max_seq_len``, ``workspace_buffer``, ``qk_nope_head_dim``,
+        ``is_var_seq``, ``enable_pdl`` and ``max_q_len`` are not read, and
+        ``cum_seq_lens_q`` only marks a ``[total_q, heads, head_dim]`` query
+        (every query token is its own row). Contiguous
+        16-byte-aligned BF16 or E4M3 query and KV cache of width 576 or 512,
+        any list width, 1 to 128 heads; a BF16 call takes at most 65,535
+        query tokens (split a larger call, the rows do not depend on the
+        split). LSE output is natural-log and needs
+        ``return_lse_base="basee"``. Any other backend, architecture or input
+        (sinks, DCP, packed uint8 caches, skip-softmax, ``use_fp16_softmax``,
+        ``multi_ctas_kv_counter_buffer``) raises
+        :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`;
+        nothing falls back. CUDA graphs: run one call of the shape before
+        capture and pass ``out``; the graph reads the plan cached for that
+        shape. ``out`` and ``lse`` must not share memory with an input.
+        The list is the caller's contract (``0 <= live count <= top_k``,
+        live indices inside the cache); set
+        ``FLASHINFER_VALIDATE_INPUTS=1`` to check it on the
+        host (synchronizes; a ``-1`` tail passes, a live entry after a
+        ``-1`` is refused). Callers that plan once can use
+        ``flashinfer.batch_invariant.mla.plan`` directly. A flagged call is
+        not traced by ``fi_trace``.
 
     Note
     ----
@@ -5673,7 +6111,8 @@ def _mla_with_kv_cache_impl(
     (``_CAKE_MLA_AUTO_OFFERS``: device, dtype, page size, ``q_len``,
     ``max_seq_len`` bucket and batch range) lists, where Cake measured faster
     than the other candidates; elsewhere, and on devices the table does not
-    list, Cake is never offered. Requests with sinks are not offered. Outside
+    list, Cake is never offered. A request with sinks is offered only for the
+    units the table lists with sinks (BF16 only). Outside
     tuning the second stage runs only while the tuner holds a Cake result, and
     tuning under ``flashinfer.autotuner.set_autotune_process_group`` skips it.
     Cake is eligible only for dense requests its aligned programs serve with
@@ -5683,7 +6122,7 @@ def _mla_with_kv_cache_impl(
     tensors; never with sparse MLA, ``sparse_mla_top_k_lens``, skip-softmax,
     ``use_fp16_softmax``, DCP, a ``multi_ctas_kv_counter_buffer`` or LSE output.
     Its generic tail program and the Kimi-K3 FP8 Cake route never join. Cake
-    serves at most 512 query rows (``batch * q_len``; FP8 128) and is offered for
+    serves at most 1024 query rows (``batch * q_len``; FP8 128) and is offered for
     a tuning bucket only when every batch the bucket serves is listed and
     launches the programs of the profiled batch, so never for the largest
     bucket. An untuned call never selects Cake. Every Cake miss runs the first
@@ -5740,6 +6179,38 @@ def _mla_with_kv_cache_impl(
     the production page-sharing pattern of your workload (e.g., heavily shared
     prefix → smaller pool; independent contexts → larger pool).
     """
+    if batch_invariant is not False:
+        return _mla_batch_invariant(
+            query,
+            kv_cache,
+            kv_lora_rank,
+            qk_rope_head_dim,
+            block_tables,
+            sparse_mla_top_k,
+            out,
+            bmm1_scale,
+            bmm2_scale,
+            backend,
+            lse,
+            return_lse,
+            return_lse_base,
+            cum_seq_lens_q,
+            sparse_mla_top_k_lens,
+            batch_invariant,
+            (
+                sinks,
+                skip_softmax_threshold_scale_factor,
+                enable_dcp,
+                cp_world,
+                cp_rank,
+                causal_seqlens_kv_global,
+                use_fp16_softmax,
+                multi_ctas_kv_counter_buffer,
+                uses_shared_paged_kv_idx,
+                cute_dsl_impl,
+                kv_scale_format,
+            ),
+        )
     # Shared argument validation. Packed sparse inputs keep their own contract.
     if return_lse_base is not None and (
         not isinstance(return_lse_base, str)
@@ -5762,24 +6233,6 @@ def _mla_with_kv_cache_impl(
         kv_lora_rank == nope_mla_dimensions.kv_lora_rank
         and qk_rope_head_dim == nope_mla_dimensions.qk_rope_head_dim
     )
-    if sparse_mla_top_k_lens is not None:
-        if not is_nope_mla:
-            raise ValueError(
-                "sparse_mla_top_k_lens is currently only supported by the "
-                "native qk_rope_head_dim=0 TRTLLM-GEN MLA path"
-            )
-        expected_num_query_tokens = (
-            query.size(0) * query.size(1) if query.ndim == 4 else query.size(0)
-        )
-        check_shape_dtype_device(
-            sparse_mla_top_k_lens,
-            (expected_num_query_tokens,),
-            torch.int32,
-            query.device,
-            "sparse_mla_top_k_lens",
-        )
-        sparse_mla_top_k_lens = sparse_mla_top_k_lens.contiguous()
-
     if kv_cache.dtype == torch.uint8 and sparse_mla_top_k <= 0:
         raise NotImplementedError(
             "Dense MLA decode does not support packed uint8 KV caches yet: no "
@@ -5803,6 +6256,7 @@ def _mla_with_kv_cache_impl(
     if resolved_backend not in (
         "auto",
         "trtllm-gen",
+        "cudnn",
         "cute-dsl",
         "xqa",
         "sparse",
@@ -5813,6 +6267,58 @@ def _mla_with_kv_cache_impl(
     check_trtllm_gen_sm107_only_feature(
         use_fp16_softmax, "use_fp16_softmax", query.device
     )
+
+    if resolved_backend == "cudnn" or (
+        resolved_backend == "auto" and sparse_mla_top_k > 0
+    ):
+        from ._cudnn_sparse import try_cudnn_sparse_mla
+
+        result = try_cudnn_sparse_mla(
+            query=query,
+            kv_cache=kv_cache,
+            workspace_buffer=workspace_buffer,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+            block_tables=block_tables,
+            seq_lens=seq_lens,
+            sparse_mla_top_k=sparse_mla_top_k,
+            out=out,
+            bmm1_scale=bmm1_scale,
+            bmm2_scale=bmm2_scale,
+            sinks=sinks,
+            skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor,
+            enable_pdl=enable_pdl,
+            uses_shared_paged_kv_idx=uses_shared_paged_kv_idx,
+            lse=lse,
+            return_lse=return_lse,
+            return_lse_base=return_lse_base,
+            cum_seq_lens_q=cum_seq_lens_q,
+            max_q_len=max_q_len,
+            multi_ctas_kv_counter_buffer=multi_ctas_kv_counter_buffer,
+            sparse_mla_top_k_lens=sparse_mla_top_k_lens,
+            use_fp16_softmax=use_fp16_softmax,
+            required=resolved_backend == "cudnn",
+        )
+        if result is not None:
+            return result
+
+    if sparse_mla_top_k_lens is not None:
+        if not is_nope_mla:
+            raise ValueError(
+                "sparse_mla_top_k_lens requires the native qk_rope_head_dim=0 "
+                "TRTLLM-GEN path or backend='cudnn'"
+            )
+        expected_num_query_tokens = (
+            query.size(0) * query.size(1) if query.ndim == 4 else query.size(0)
+        )
+        check_shape_dtype_device(
+            sparse_mla_top_k_lens,
+            (expected_num_query_tokens,),
+            torch.int32,
+            query.device,
+            "sparse_mla_top_k_lens",
+        )
+        sparse_mla_top_k_lens = sparse_mla_top_k_lens.contiguous()
 
     # Resolve architecture policy before applying backend-specific contracts.
     if resolved_backend == "auto":
@@ -6059,9 +6565,11 @@ def _mla_with_kv_cache_impl(
                             # Every argument the first stage's tuning config,
                             # the two stages' lookups and the Cake checks
                             # read, except the contiguity of the tensors and
-                            # the sinks (none: ``offered`` is empty with
-                            # sinks), and except the arguments the scalar
-                            # check above fixed; see the audit at
+                            # the sink tensor (whether there is one is
+                            # keyed: it selects the offer table's key, the
+                            # domain and the launch plan; the tensor is
+                            # checked on reuse), and except the arguments the
+                            # scalar check above fixed; see the audit at
                             # ``_CAKE_MLA_AUTO_MEMO``. Of ``max_seq_len`` only
                             # what the decision reads, so a caller varying it
                             # selects once per bucket, KV tile count and side
@@ -6098,6 +6606,7 @@ def _mla_with_kv_cache_impl(
                                 return_lse_base,
                                 cp_world,
                                 cp_rank,
+                                sinks is not None,
                             )
                             cake_decision = _mla_cake_auto_memo_get(
                                 tuner,
@@ -6108,6 +6617,7 @@ def _mla_with_kv_cache_impl(
                                 block_tables,
                                 seq_lens,
                                 out,
+                                sinks,
                             )
                         except TypeError:  # an unhashable argument
                             cake_memo_key = None
@@ -6522,7 +7032,7 @@ def _mla_with_kv_cache_impl(
             # (below) for everything else in its contract.
             from .cake_trtllm_mla_blackwell import trtllm_mla_blackwell_decode
 
-            return trtllm_mla_blackwell_decode(
+            result = trtllm_mla_blackwell_decode(
                 query=query,
                 kv_cache=kv_cache,
                 block_tables=block_tables,
@@ -6548,6 +7058,14 @@ def _mla_with_kv_cache_impl(
                 enable_dcp=enable_dcp,
                 backend="cake",
             )
+            # The Blackwell programs write base-2 LSE (log2 of the softmax
+            # denominator of the bmm1-scaled logits), also into a supplied
+            # ``lse``; natural-log units are converted in place.
+            if return_lse_base == "basee":
+                written = result[1] if return_lse else lse
+                if written is not None:
+                    written.mul_(1.0 / log2e)
+            return result
 
         # Cake-generated Kimi-K3 MLA over the FP8 paged latent cache (SM100 / SM103): dense
         # decode, packed variable-Q / MTP and incremental prefill; BF16 output, caller-owned
@@ -6690,6 +7208,7 @@ def trtllm_batch_decode_with_kv_cache_mla(
     causal_seqlens_kv_global: Optional[torch.Tensor] = None,
     use_fp16_softmax: Optional[bool] = None,
     return_lse_base: Optional[Literal["basee", "base2"]] = None,
+    batch_invariant: bool = False,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     """See :func:`_mla_with_kv_cache_impl` for parameter documentation."""
     return _mla_with_kv_cache_impl(
@@ -6726,6 +7245,7 @@ def trtllm_batch_decode_with_kv_cache_mla(
         causal_seqlens_kv_global=causal_seqlens_kv_global,
         use_fp16_softmax=use_fp16_softmax,
         return_lse_base=return_lse_base,
+        batch_invariant=batch_invariant,
     )
 
 
@@ -7362,6 +7882,7 @@ def trtllm_prefill_with_kv_cache_mla(
     causal_seqlens_kv_global: Optional[torch.Tensor] = None,
     use_fp16_softmax: Optional[bool] = None,
     return_lse_base: Optional[Literal["basee", "base2"]] = None,
+    batch_invariant: bool = False,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     r"""Run MLA with decode-compatible semantics for prefill callers.
 
@@ -7415,6 +7936,7 @@ def trtllm_prefill_with_kv_cache_mla(
         causal_seqlens_kv_global=causal_seqlens_kv_global,
         use_fp16_softmax=use_fp16_softmax,
         return_lse_base=return_lse_base,
+        batch_invariant=batch_invariant,
     )
 
 
@@ -7551,3 +8073,50 @@ def xqa_batch_decode_with_kv_cache_mla(
         "xqa_batch_decode_mla", [backend], _XQA_MLA_TUNING_CONFIG, inputs
     )
     return runner(inputs, tactic=tactic)
+
+
+@flashinfer_experimental_api(
+    feature="Cake MLA decode over the TensorRT-LLM fp4_mla cache (SM100/SM103)"
+)
+def prepare_fp4_mla_decode(
+    *,
+    batch: int,
+    q_len: int,
+    num_heads: int,
+    page_table_width: int,
+    device: Optional[torch.device] = None,
+    max_splits: int = 16,
+    max_kv: Optional[int] = None,
+    backend: str = "cake",
+):
+    """Plan an MLA decode over TensorRT-LLM's ``fp4_mla`` KV cache.
+
+    Returns a runner for one bucket (``batch`` requests of ``q_len`` query
+    tokens and ``num_heads`` heads, at most 128, over a page table
+    ``page_table_width`` pages wide) on ``device``; calling it with the
+    layer's cache views (the KV pages, their K scales and the MLA V-scale
+    pool), the step's prequantized query and scales, the page table, the KV
+    lengths and the FP32 global scales writes the caller-owned
+    BF16 output ``[batch * q_len * num_heads, 512]`` with no CUDA allocation.
+    The decode reads its V scales from the V-scale pool (TensorRT-LLM's
+    ``v_pool``: 4,096-byte pages at a 4,096-byte stride, addressed by the page
+    ids of the KV pages); a pool in any other layout is refused.
+    ``max_kv``, when given, bounds every KV length of every call of the
+    runner (it selects the decode build, never the split count).
+    Requires compute capability 10.0 or 10.3.  See
+    ``flashinfer/experimental/cake_fp4_mla_decode/README.md``.
+    """
+    if backend != "cake":
+        raise ValueError("The fp4_mla cache decode currently supports backend='cake'")
+    from ..experimental.cake_fp4_mla_decode.cake_backend import plan_fp4_mla_decode
+
+    return plan_fp4_mla_decode(
+        batch=batch,
+        q_len=q_len,
+        num_heads=num_heads,
+        page_table_width=page_table_width,
+        device=device,
+        max_splits=max_splits,
+        max_kv=max_kv,
+        backend="cake",
+    )

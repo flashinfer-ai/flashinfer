@@ -1035,6 +1035,9 @@ inline std::string fp8QuantizationTypeToString(Fp8QuantizationType quantization_
 }
 
 inline ActivationType validateAndCastActivationType(int64_t act_type) {
+  if (act_type == static_cast<int64_t>(ActivationType::ClampedRelu2)) {
+    return ActivationType::ClampedRelu2;
+  }
   TVM_FFI_ICHECK(act_type >= 0 && act_type < static_cast<int64_t>(ActivationType::InvalidType))
       << "Invalid activation type: " << act_type;
   return static_cast<ActivationType>(act_type);
@@ -1063,6 +1066,14 @@ inline void validateFp8BlockScaleGemm1ActivationParams(
     Optional<TensorView> const& gemm1_alpha, Optional<TensorView> const& gemm1_beta,
     Optional<TensorView> const& gemm1_clamp_limit, Fp8QuantizationType quantization_type,
     ActivationType activation_type) {
+  if (activation_type == ActivationType::ClampedRelu2) {
+    TVM_FFI_ICHECK(quantization_type == Fp8QuantizationType::MxFp8)
+        << "TRTLLM ClampedRelu2 requires MXFP8.";
+    TVM_FFI_ICHECK(gemm1_clamp_limit.has_value()) << "ClampedRelu2 requires gemm1_clamp_limit.";
+    TVM_FFI_ICHECK(!gemm1_alpha.has_value() && !gemm1_beta.has_value())
+        << "ClampedRelu2 accepts gemm1_clamp_limit only.";
+    return;
+  }
   validateStepGemm1ActivationParams(gemm1_alpha, gemm1_beta, activation_type);
   TVM_FFI_ICHECK(activation_type != ActivationType::SwigluStep ||
                  quantization_type == Fp8QuantizationType::MxFp8)
@@ -1716,6 +1727,12 @@ class FusedMoeLauncher {
   }
 
   void check_moe_common(bool allow_bias_with_none_type = false) const {
+    TVM_FFI_ICHECK(
+        activation_type != ActivationType::ClampedRelu2 ||
+        (((mDtypeAct == btg::Dtype::MxE4m3 && mDtypeWeights == btg::Dtype::MxE4m3) ||
+          (mDtypeAct == btg::Dtype::Bfloat16 && mDtypeWeights == btg::Dtype::Bfloat16)) &&
+         !args->mUseDeepSeekFp8))
+        << "TRTLLM ClampedRelu2 requires BF16 or MXFP8.";
     // Hidden states [num_tokens, hidden_size]
     TVM_FFI_ICHECK_EQ(hidden_states.ndim(), 2) << "hidden_states must be 2D.";
     check_gemm1_bias_mn(gemm1_bias, gemm1_bias_type, args->num_tokens, args->top_k,
@@ -2126,7 +2143,11 @@ class Bf16MoeLauncher : public FusedMoeLauncher {
     check_optional_per_expert_float_tensor(gemm1_beta, "gemm1_beta");
     check_optional_per_expert_float_tensor(gemm1_clamp_limit, "gemm1_clamp_limit");
     validateStepGemm1ActivationParams(gemm1_alpha, gemm1_beta, activation_type);
-    if (gemm1_alpha.has_value() || gemm1_beta.has_value() || gemm1_clamp_limit.has_value()) {
+    if (activation_type == ActivationType::ClampedRelu2) {
+      TVM_FFI_ICHECK(gemm1_clamp_limit.has_value()) << "ClampedRelu2 requires gemm1_clamp_limit.";
+      TVM_FFI_ICHECK(!gemm1_alpha.has_value() && !gemm1_beta.has_value())
+          << "ClampedRelu2 accepts gemm1_clamp_limit only.";
+    } else if (gemm1_alpha.has_value() || gemm1_beta.has_value() || gemm1_clamp_limit.has_value()) {
       TVM_FFI_ICHECK(activation_type == ActivationType::Swiglu ||
                      activation_type == ActivationType::SwigluStep)
           << "gemm1_alpha, gemm1_beta, and gemm1_clamp_limit are only supported for "
@@ -2281,6 +2302,8 @@ class StagedMoeLauncher : public FusedMoeLauncher {
             int64_t tile_tokens_dim, int64_t routing_method_type, bool use_shuffled_weight,
             int64_t weight_layout, ActivationType activation_type, int64_t gemm1_bias_type,
             bool norm_topk_prob = true) {
+    TVM_FFI_ICHECK(activation_type != ActivationType::ClampedRelu2)
+        << "Staged MoE does not support ClampedRelu2: no gemm1_clamp_limit input.";
     FusedMoeLauncher::init_common(std::move(args), tile_tokens_dim, routing_method_type,
                                   use_shuffled_weight, weight_layout, activation_type,
                                   gemm1_bias_type, norm_topk_prob);
@@ -2465,11 +2488,20 @@ class Fp4Nvfp4StagedMoeLauncher : public StagedMoeLauncher {
 
   DLDataType gemm_buffer_dtype() const override { return gemm1_output_storage_dtype; }
 
-  std::vector<int32_t> supported_tile_nums() const override {
+  static std::vector<int32_t> getSupportedTileNums(btg::Dtype dtype_act) {
     if (dtype_act == btg::Dtype::Bfloat16) {
       return {8, 16, 32, 64, 128};
     }
+#ifdef TLLM_RUBIN_FEATURES
+    if (dtype_act == btg::Dtype::E2m1) {
+      return {8, 16, 32, 64, 128, 256, 512, 1024};
+    }
+#endif
     return {8, 16, 32, 64, 128, 256};
+  }
+
+  std::vector<int32_t> supported_tile_nums() const override {
+    return getSupportedTileNums(dtype_act);
   }
 
   void configure_routing_dtypes() override {
@@ -2533,7 +2565,19 @@ class Fp4Nvfp4StagedMoeLauncher : public StagedMoeLauncher {
         << "the second dimension of weights must be a multiple of 128.";
   }
 
-  void prepare_external_gemm_buffers() override {
+  void prepare_external_gemm_buffers() override { prepare_external_gemm_buffers(true); }
+
+  void prepare_fused_finalize_routing() {
+    // The router already knows the top-k slot while assigning each routed row.
+    // Retain it so FC2 can read the caller's coefficients without a permutation pass.
+    if (!permuted_idx_to_expanded_idx.has_value()) {
+      permuted_idx_to_expanded_idx =
+          alloc_tensor({workspace.total_max_padded_tokens}, dl_int32, hidden_states.device());
+    }
+    workspace.permuted_idx_to_expanded_idx = static_cast<int*>(permuted_idx_to_expanded_idx_ptr());
+  }
+
+  void prepare_external_gemm_buffers(bool allocate_gemm2_output) {
     auto const max_num_padded_tokens_gemm1 =
         tensorrt_llm::kernels::trtllmgen_moe::Routing::maybeGetMinTokenCount(
             workspace.total_max_padded_tokens, args->intermediate_size,
@@ -2552,8 +2596,11 @@ class Fp4Nvfp4StagedMoeLauncher : public StagedMoeLauncher {
           max_num_padded_tokens_gemm1, args->intermediate_size / output_sf_vec_size);
       gemm1_output_scale = alloc_tensor({gemm1_sf_size}, dl_uint8, hidden_states.device());
     }
-    gemm2_output = alloc_tensor({max_num_padded_tokens_gemm2, args->hidden_size}, dl_bfloat16,
-                                hidden_states.device());
+    // Fused FC2 writes the caller's token output directly. Keep an empty
+    // tensor in the staged return tuple without retaining expanded BF16 storage.
+    gemm2_output =
+        alloc_tensor({allocate_gemm2_output ? max_num_padded_tokens_gemm2 : 0, args->hidden_size},
+                     dl_bfloat16, hidden_states.device());
 
     workspace.hidden_states_scale_linear = nullptr;
     workspace.gemm1_output = gemm1_output.data_ptr();
@@ -2566,7 +2613,7 @@ class Fp4Nvfp4StagedMoeLauncher : public StagedMoeLauncher {
     workspace.gemm2_output_scale = nullptr;
   }
 
-  Array<Optional<Tensor>> collect_routing_outputs() const {
+  Array<Optional<Tensor>> collect_routing_outputs(bool fused_finalize = false) const {
     Array<Optional<Tensor>> result;
     result.push_back(expert_weights_tensor());
     result.push_back(expanded_idx_to_permuted_idx);
@@ -2580,6 +2627,9 @@ class Fp4Nvfp4StagedMoeLauncher : public StagedMoeLauncher {
       result.push_back(gemm1_output_scale.value());
     }
     result.push_back(gemm2_output);
+    if (fused_finalize) {
+      result.push_back(permuted_idx_to_expanded_idx);
+    }
     return result;
   }
 
@@ -3575,6 +3625,8 @@ void trtllm_moe_run_deepseek_fp8_activation(
     TensorView activation_output_scale, TensorView expanded_idx_to_permuted_idx,
     TensorView total_num_padded_tokens, int64_t num_tokens, int64_t top_k,
     int64_t intermediate_size, int64_t activation_type, bool enable_pdl, int64_t sf_block_size) {
+  TVM_FFI_ICHECK(activation_type != static_cast<int64_t>(ActivationType::ClampedRelu2))
+      << "Standalone DeepSeek FP8 activation does not support ClampedRelu2.";
   TVM_FFI_ICHECK(sf_block_size == 128 || sf_block_size == 32)
       << "DeepSeek FP8 activation: sf_block_size must be 128 or 32.";
   TVM_FFI_ICHECK_EQ(intermediate_size % sf_block_size, 0)
@@ -3628,6 +3680,7 @@ void trtllm_moe_run_deepseek_fp8_activation(
   sync_check_cuda_error(stream);
 }
 
+template <bool FusedFinalize>
 Array<Optional<Tensor>> trtllm_moe_run_routing_fp4_nvfp4(
     Optional<TensorView> const& routing_logits, Optional<TensorView> const& routing_bias,
     TensorView const& expert_indices, TensorView const& expert_weights,
@@ -3658,7 +3711,8 @@ Array<Optional<Tensor>> trtllm_moe_run_routing_fp4_nvfp4(
   }
 
   auto const num_tokens = hidden_states.size(0);
-  std::vector<int32_t> supported_tile_nums{8, 16, 32, 64, 128, 256};
+  auto const supported_tile_nums =
+      Fp4Nvfp4StagedMoeLauncher::getSupportedTileNums(btg::Dtype::E2m1);
   auto const [tile_N, config] = resolveMoeTileAndConfig(moe_tactic, supported_tile_nums, num_tokens,
                                                         top_k, local_num_experts);
   (void)config;
@@ -3673,11 +3727,14 @@ Array<Optional<Tensor>> trtllm_moe_run_routing_fp4_nvfp4(
 
   launcher->check_routing();
   launcher->prepare_routing();
+  if constexpr (FusedFinalize) {
+    launcher->prepare_fused_finalize_routing();
+  }
   launcher->run_routing_kernel(enable_pdl);
   launcher->check_moe();
-  launcher->prepare_external_gemm_buffers();
+  launcher->prepare_external_gemm_buffers(!FusedFinalize);
 
-  return launcher->collect_routing_outputs();
+  return launcher->collect_routing_outputs(FusedFinalize);
 }
 
 Array<Optional<Tensor>> trtllm_moe_run_routing_fp4_mxfp4_mxfp8(
@@ -3718,7 +3775,8 @@ Array<Optional<Tensor>> trtllm_moe_run_routing_fp4_mxfp4_mxfp8(
   }
 
   auto const num_tokens = hidden_states.size(0);
-  std::vector<int32_t> supported_tile_nums{8, 16, 32, 64, 128, 256};
+  auto const supported_tile_nums =
+      Fp4Nvfp4StagedMoeLauncher::getSupportedTileNums(btg::Dtype::MxE4m3);
   auto const [tile_N, config] = resolveMoeTileAndConfig(moe_tactic, supported_tile_nums, num_tokens,
                                                         top_k, local_num_experts);
   (void)config;
@@ -3776,7 +3834,8 @@ Array<Optional<Tensor>> trtllm_moe_run_routing_fp4_mxfp4_bf16(
   }
 
   auto const num_tokens = hidden_states.size(0);
-  std::vector<int32_t> supported_tile_nums{8, 16, 32, 64, 128};
+  auto const supported_tile_nums =
+      Fp4Nvfp4StagedMoeLauncher::getSupportedTileNums(btg::Dtype::Bfloat16);
   auto const [tile_N, config] = resolveMoeTileAndConfig(moe_tactic, supported_tile_nums, num_tokens,
                                                         top_k, local_num_experts);
   (void)config;
@@ -5636,8 +5695,15 @@ class FP4BlockScaleLauncher : public FusedMoeLauncher {
     prepared.bind(workspace, per_token_scales);
 
     cudaStream_t stream = get_stream(hidden_states.device());
-    moe_runner->run(*args, workspace, hidden_states.device().device_id, stream, moe_tactic,
-                    enable_pdl);
+    if (localized_sm_count_ > 0) {
+      // Both domains read the same routing metadata; the other domains' scratch matches these.
+      workspace_fc1 = prepared.workspace_fc1;
+      workspace_fc2 = prepared.workspace_fc2;
+      run_localized(stream, enable_pdl);
+    } else {
+      moe_runner->run(*args, workspace, hidden_states.device().device_id, stream, moe_tactic,
+                      enable_pdl);
+    }
   }
 
   /** Return the launcher-owned finalized output handle used by the existing DA result ABI. */
@@ -6692,9 +6758,6 @@ Array<Optional<Tensor>> trtllm_fp4_block_scale_moe(
         << "Localized MoE does not support padded (valid) dimensions.";
     TVM_FFI_ICHECK(!workspace_buffer.has_value() && !query_workspace_size)
         << "Localized MoE does not support workspace_buffer.";
-    TVM_FFI_ICHECK(da_routing_metadata.empty() && da_body_workspace.empty() &&
-                   !is_da_body_preparation)
-        << "Localized MoE does not support routing metadata.";
   }
 
   // Determine supported tile sizes
@@ -7594,7 +7657,10 @@ namespace trtllm_cubin_loader {
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(trtllm_bf16_moe, trtllm_bf16_moe);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(trtllm_moe_run_routing, trtllm_moe_run_routing);
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(trtllm_moe_run_routing_fp4_nvfp4, trtllm_moe_run_routing_fp4_nvfp4);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(trtllm_moe_run_routing_fp4_nvfp4,
+                              trtllm_moe_run_routing_fp4_nvfp4<false>);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(trtllm_moe_run_routing_fp4_nvfp4_fused_finalize,
+                              trtllm_moe_run_routing_fp4_nvfp4<true>);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(trtllm_moe_run_routing_fp4_mxfp4_mxfp8,
                               trtllm_moe_run_routing_fp4_mxfp4_mxfp8);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(trtllm_moe_run_routing_fp4_mxfp4_bf16,
