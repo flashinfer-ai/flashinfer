@@ -151,6 +151,68 @@ def test_native_rejects_unsafe_metadata(native, monkeypatch, invalid):
         run(*args)
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "valid",
+        "missing",
+        "shape",
+        "dtype",
+        "strided",
+        "alignment",
+        "out_dtype",
+        "table_column_stride",
+        "table_row_overlap",
+    ],
+)
+def test_native_dcp_metadata(native, monkeypatch, case):
+    calls = []
+    monkeypatch.setattr(
+        native, "compile_native", lambda **_: lambda *args: calls.append(args)
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (10, 7))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    args = _metadata_arguments(native)
+    args[4] = MetadataTensor((3, 3), torch.int32, strides=(5, 1))
+    args[5] = MetadataTensor((3, 4, 96, 512), torch.bfloat16)
+    causal_seqs = MetadataTensor((3,), torch.int32)
+    if case == "missing":
+        causal_seqs = None
+    elif case == "shape":
+        causal_seqs = MetadataTensor((4,), torch.int32)
+    elif case == "dtype":
+        causal_seqs = MetadataTensor((3,), torch.int64)
+    elif case == "strided":
+        causal_seqs = MetadataTensor((3,), torch.int32, strides=(2,))
+    elif case == "alignment":
+        causal_seqs.pointer += 2
+    elif case == "out_dtype":
+        args[5] = MetadataTensor((3, 4, 96, 512), torch.float8_e4m3fn)
+    elif case == "table_column_stride":
+        args[4] = MetadataTensor((3, 3), torch.int32, strides=(6, 2))
+    elif case == "table_row_overlap":
+        args[4] = MetadataTensor((3, 3), torch.int32, strides=(2, 1))
+    run = native.prepare_native_mla_decode(
+        heads=96, q_len=4, splits=13, cp_world=4, cp_rank=1, out_dtype="bf16"
+    )
+    if case == "valid":
+        run(*args, causal_seqs)
+        assert len(calls) == 1
+    else:
+        with pytest.raises(ValueError):
+            run(*args, causal_seqs)
+
+
+@pytest.mark.parametrize(
+    "option",
+    [{"cp_world": 0}, {"cp_world": 4, "cp_rank": 4}, {"out_dtype": "fp16"}],
+)
+def test_native_prepare_rejects_options(native, monkeypatch, option):
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    with pytest.raises(ValueError):
+        native.prepare_native_mla_decode(heads=96, q_len=4, **option)
+
+
 def test_native_prepare_refuses_graph_capture(native, monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     with pytest.raises(RuntimeError, match="before CUDA graph capture"):
@@ -298,8 +360,17 @@ def test_native_decode_live_graph(
     validate()
 
 
-@pytest.mark.parametrize("branch", ["auto", "preferred", "fallback"])
-def test_native_dcp_merge(native, branch):
+@pytest.mark.parametrize(
+    "branch,splits,reducer_kind",
+    [
+        ("auto", 1, "shared"),
+        ("preferred", 1, "shared"),
+        ("fallback", 1, "shared"),
+        ("auto", 4, "shared"),
+        ("auto", 4, "warp"),
+    ],
+)
+def test_native_dcp_merge(native, branch, splits, reducer_kind):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
         pytest.skip("full native MTP execution requires SM107")
     import tvm_ffi
@@ -337,6 +408,8 @@ def test_native_dcp_merge(native, branch):
             q_len=q_len,
             page_size=page_size,
             branch=branch,
+            splits=splits,
+            reducer_kind=reducer_kind,
             correction=8.0,
             clusters=clusters,
             cp_world=cp,
@@ -347,6 +420,8 @@ def test_native_dcp_merge(native, branch):
             (batch, q_len, heads, 512), math.nan, device="cuda", dtype=torch.bfloat16
         )
         lse = torch.full((batch, q_len, heads), math.nan, device="cuda")
+        size = native.native_geometry(heads, q_len, batch, splits)[2]
+        scratch = torch.zeros(size, dtype=torch.int8, device="cuda") if size else None
         with tvm_ffi.use_torch_stream():
             run(
                 q[..., :512],
@@ -356,8 +431,8 @@ def test_native_dcp_merge(native, branch):
                 table,
                 out,
                 lse,
-                None,
-                Int32(1),
+                scratch,
+                Int32(splits),
                 lengths,
                 Float32(scale),
                 Float32(1.0),

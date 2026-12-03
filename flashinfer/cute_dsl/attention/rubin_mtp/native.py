@@ -302,6 +302,8 @@ def prepare_native_mla_decode(**configuration):
     The caller supplies valid page IDs and live lengths in [0, table capacity].
     Input, output and scratch storage must not overlap. A prepared callable can
     be reused with fresh buffers, but concurrent launches need separate scratch.
+    With ``cp_world > 1``, ``lengths[b]`` must be this rank's exact cyclic shard of
+    ``causal_seqs[b]``: ``ceil(max(causal_seqs[b] - cp_rank, 0) / cp_world)``.
     """
     import torch
 
@@ -315,10 +317,10 @@ def prepare_native_mla_decode(**configuration):
     splits = configuration.get("splits", 1)
     page_size = configuration.get("page_size", 64)
     cp_world = configuration.get("cp_world", 1)
+    compiled = compile_native(**configuration)
     out_torch_dtype = getattr(
         torch, _OUT_DTYPES[configuration.get("out_dtype", "fp8")][1]
     )
-    compiled = compile_native(**configuration)
 
     def launch(
         q_latent,
@@ -356,7 +358,7 @@ def prepare_native_mla_decode(**configuration):
         ):
             if tuple(tensor.shape) != shape or tensor.dtype != dtype:
                 raise ValueError(
-                    "native query/output must match the prepared FP8 shape"
+                    "native query/output must match the prepared shape and dtype"
                 )
             if tensor.stride(-1) != 1 or tensor.stride(1) != heads * tensor.stride(2):
                 raise ValueError(
@@ -422,7 +424,9 @@ def prepare_native_mla_decode(**configuration):
                 for i in range(tensor.ndim - 1)
             ):
                 raise ValueError("native TMA rows and batches must not overlap")
-        if out.data_ptr() % 16 or any(t.data_ptr() % 4 for t in (lse, table, lengths)):
+        if out.data_ptr() % 16 or any(
+            t.data_ptr() % 4 for t in (lse, table, lengths, causal_seqs) if t is not None
+        ):
             raise ValueError("native output or metadata pointer is misaligned")
         for tensor in (q_latent, q_rope, table, out, lse, lengths):
             _check_tensor_indexing(tensor, "native tensor")

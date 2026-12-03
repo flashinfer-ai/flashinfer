@@ -1338,7 +1338,7 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
                 split_kv,
                 cache_seqs,
                 None,
-                block_split_kvs,
+                block_split_kvs if self.is_var_split_kv else None,
                 lse_scale,
                 stream,
             )
