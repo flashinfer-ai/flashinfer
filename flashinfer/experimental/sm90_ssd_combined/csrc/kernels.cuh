@@ -70,6 +70,14 @@ __device__ __forceinline__ float warp_prefix_sum(float val) {
   return val;
 }
 
+__device__ __host__ __forceinline__ void super_chunk_range(int sc, int nchunks, int num_sc,
+                                                           int& ch_start, int& ch_end) {
+  const int base = nchunks / num_sc;
+  const int rem = nchunks % num_sc;
+  ch_start = sc * base + (sc < rem ? sc : rem);
+  ch_end = ch_start + base + (sc < rem ? 1 : 0);
+}
+
 // ---------------------------------------------------------------------------
 // Stage 1a: chunk_cumsum
 // ---------------------------------------------------------------------------
@@ -416,6 +424,258 @@ __global__ void __launch_bounds__(128, 4) chunk_state_tc_kernel(
   }
 }
 
+__global__ void __launch_bounds__(128, 3) super_chunk_state_kernel(
+    const __nv_bfloat16* __restrict__ x,  // [batch, seq_len, nheads, dDim]
+    const __nv_bfloat16* __restrict__ B,  // [batch, seq_len, ngroups, nDim]
+    const float* __restrict__ dt,         // [batch, seq_len, nheads]
+    const float* __restrict__ A,          // [nheads]
+    const float* __restrict__ dt_bias,    // [nheads] or nullptr
+    bool dt_softplus, float dt_min, float dt_max,
+    float* __restrict__ dt_proc,  // [batch, nheads, nchunks, 128]
+    float* __restrict__ dA_cs,    // [batch, nheads, nchunks, 128]
+    int seq_len, int nchunks, int ngroups, int dDim, int ndTiles, int nDim, int nnTiles,
+    float* __restrict__ S_sc,      // [batch, num_sc, nheads, dDim, nDim]
+    float* __restrict__ dA_sc_end  // [batch, nheads, num_sc]
+) {
+  // Zero static SMEM so `smem_raw` starts at address 0x0 (guaranteed 1024B-aligned for
+  // SWIZZLE_128B WGMMA descriptors with base_offset == 0).
+  // Layout (66,560 B total; 3 CTAs/SM = 199,680 B <= 228 KB Hopper max SMEM):
+  //   [ 0 KB,  8 KB): sx_hi[64 * 64]          (SWIZZLE_128B)
+  //   [ 8 KB, 16 KB): sx_lo[64 * 64]          (SWIZZLE_128B)
+  //   [16 KB, 48 KB): sB[2][2][64 * 64]       (2-stage cp.async, SWIZZLE_128B, LBO = 8192 B)
+  //   [48 KB, 64 KB): sx_raw[2][64 * 64]      (2-stage cp.async, linear 16B-aligned)
+  //   [64 KB, 65 KB): sw[128], s_warp_cs[4], s_dA_end
+  extern __shared__ char smem_raw[];
+  __nv_bfloat16* sx_hi = reinterpret_cast<__nv_bfloat16*>(smem_raw + 0);
+  __nv_bfloat16* sx_lo = reinterpret_cast<__nv_bfloat16*>(smem_raw + 8192);
+  __nv_bfloat16* sB_base = reinterpret_cast<__nv_bfloat16*>(smem_raw + 16384);
+  __nv_bfloat16* sx_raw_base = reinterpret_cast<__nv_bfloat16*>(smem_raw + 49152);
+  float* sw = reinterpret_cast<float*>(smem_raw + 65536);
+  float* s_warp_cs = sw + kChunkSize;
+  float* s_dA_end = s_warp_cs + (kChunkSize / kWarpSize);
+
+  const int tiles_per_head = ndTiles * nnTiles;
+  const int num_sc = gridDim.x, nheads = gridDim.y / tiles_per_head;
+  const int sc = blockIdx.x, h = blockIdx.y / tiles_per_head, tile_id = blockIdx.y % tiles_per_head,
+            b = blockIdx.z;
+  const int d_tile = tile_id / nnTiles, n_tile = tile_id % nnTiles;
+  const int d_base = d_tile * 64, n_base = n_tile * 128;
+  const int g = h / (nheads / ngroups);
+
+  const int tid = threadIdx.x;
+  const int warp = tid / kWarpSize, lane = tid % kWarpSize;
+  const int row_inside = tid / 8;
+  const int col = (tid % 8) * 8;
+
+  const float* dt_base = dt + static_cast<int64_t>(b) * seq_len * nheads;
+  const float A_h = A[h];
+  const float dt_bias_h = (dt_bias != nullptr) ? dt_bias[h] : 0.0f;
+  const __nv_bfloat16* B_base = B + static_cast<int64_t>(b) * seq_len * ngroups * nDim;
+  const __nv_bfloat16* x_base = x + static_cast<int64_t>(b) * seq_len * nheads * dDim;
+
+  int ch_start, ch_end;
+  super_chunk_range(sc, nchunks, num_sc, ch_start, ch_end);
+  const int total_steps = (ch_end - ch_start) * 2;
+
+  auto issue_step_load = [&](int stage, int step_idx) {
+    const int ch = ch_start + (step_idx >> 1);
+    const int k_base = (step_idx & 1) * 64;
+    __nv_bfloat16* sB0 = sB_base + stage * (2 * 64 * 64);
+    __nv_bfloat16* sB1 = sB0 + 64 * 64;
+    __nv_bfloat16* sx_raw = sx_raw_base + stage * (64 * 64);
+
+    const int n_col0 = n_base + col;
+    const int n_col1 = n_base + 64 + col;
+    const int d_col = d_base + col;
+
+#pragma unroll
+    for (int r0 = 0; r0 < 64; r0 += 16) {
+      const int row = r0 + row_inside;
+      const int swiz = swizzle_64_offset(row, col);
+      const int t = ch * kChunkSize + k_base + row;
+      const int64_t b_row_off = (static_cast<int64_t>(t) * ngroups + g) * nDim;
+
+      const bool valid_b0 = (t < seq_len) && (n_col0 < nDim);
+      cp_async_cg_16B(sB0 + swiz, valid_b0 ? (B_base + b_row_off + n_col0) : B_base,
+                      valid_b0 ? 16 : 0);
+
+      const bool valid_b1 = (t < seq_len) && (n_col1 < nDim);
+      cp_async_cg_16B(sB1 + swiz, valid_b1 ? (B_base + b_row_off + n_col1) : B_base,
+                      valid_b1 ? 16 : 0);
+
+      const bool valid_x = (t < seq_len) && (d_col < dDim);
+      const __nv_bfloat16* g_x =
+          valid_x ? x_base + (static_cast<int64_t>(t) * nheads + h) * dDim + d_col : x_base;
+      cp_async_cg_16B(sx_raw + row * 64 + col, g_x, valid_x ? 16 : 0);
+    }
+    cp_async_commit();
+  };
+
+  // Prologue: prefetch first half-chunk (B + raw x) before dt/dA cumsum so its global
+  // latency overlaps with the first chunk's prefix sum.
+  issue_step_load(0, 0);
+
+  float acc[64] = {};
+  float dA_sc = 0.0f;
+
+  for (int step = 0; step < total_steps; ++step) {
+    const int cur = step & 1;
+    const int nxt = cur ^ 1;
+    const int ch = ch_start + (step >> 1);
+    const int k_base = (step & 1) * 64;
+
+    if (step + 1 < total_steps) {
+      issue_step_load(nxt, step + 1);
+    }
+
+    if (k_base == 0) {
+      const int64_t delta_idx =
+          ((static_cast<int64_t>(b) * nheads + h) * nchunks + ch) * kChunkSize;
+      const int t = ch * kChunkSize + tid;
+      float dt_val = 0.0f;
+      float dA = 0.0f;
+      if (t < seq_len) {
+        dt_val = dt_base[static_cast<int64_t>(t) * nheads + h];
+        if (dt_bias != nullptr) {
+          dt_val += dt_bias_h;
+        }
+        if (dt_softplus) {
+          dt_val = fmaxf(dt_val, 0.0f) + log1pf(expf(-fabsf(dt_val)));
+        }
+        dt_val = fminf(fmaxf(dt_val, dt_min), dt_max);
+        dA = fmaxf(dt_val * A_h, -110.0f);
+      }
+
+      dA = warp_prefix_sum(dA);
+      if (lane == kWarpSize - 1) {
+        s_warp_cs[warp] = dA;
+      }
+      __syncthreads();
+
+      if (warp == 0) {
+        float prefix_sum = (lane < (kChunkSize / kWarpSize)) ? s_warp_cs[lane] : 0.0f;
+        prefix_sum = warp_prefix_sum(prefix_sum);
+        if (lane < (kChunkSize / kWarpSize)) {
+          s_warp_cs[lane] = prefix_sum;
+        }
+      }
+      __syncthreads();
+
+      if (warp > 0) {
+        dA += s_warp_cs[warp - 1];
+      }
+      if (d_tile == 0 && n_tile == 0) {
+        dt_proc[delta_idx + tid] = dt_val;
+        dA_cs[delta_idx + tid] = dA;
+      }
+      if (tid == kChunkSize - 1) {
+        *s_dA_end = dA;
+      }
+      __syncthreads();
+
+      const float dA_end = *s_dA_end;
+      sw[tid] = expf(fminf(dA_end - dA, 0.0f)) * dt_val;
+
+      const float chunk_dA = fminf(dA_end, 0.0f);
+      if (ch > ch_start) {
+        const float decay = expf(chunk_dA);
+#pragma unroll
+        for (int i = 0; i < 64; ++i) {
+          acc[i] *= decay;
+        }
+      }
+      dA_sc += chunk_dA;
+      __syncthreads();
+    }
+
+    if (step + 1 < total_steps) {
+      cp_async_wait_group<1>();
+    } else {
+      cp_async_wait_group<0>();
+    }
+
+    // Each thread converts the exact 4 rows it cp_async'd into sx_raw[cur] (no extra barrier
+    // needed before reading sx_raw[cur]), packing split-BF16 outputs as 128-bit STS.128 stores.
+    const __nv_bfloat16* sx_raw_cur = sx_raw_base + cur * (64 * 64);
+#pragma unroll
+    for (int r0 = 0; r0 < 64; r0 += 16) {
+      const int row = r0 + row_inside;
+      const int swiz = swizzle_64_offset(row, col);
+
+      const uint4 loaded = *reinterpret_cast<const uint4*>(sx_raw_cur + row * 64 + col);
+      const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&loaded);
+      const float w = sw[k_base + row];
+
+      uint4 hi_vec, lo_vec;
+      __nv_bfloat162* hi2 = reinterpret_cast<__nv_bfloat162*>(&hi_vec);
+      __nv_bfloat162* lo2 = reinterpret_cast<__nv_bfloat162*>(&lo_vec);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float2 xf = __bfloat1622float2(x2[i]);
+        const float v0 = xf.x * w;
+        const float v1 = xf.y * w;
+
+        const __nv_bfloat162 hi = __floats2bfloat162_rn(v0, v1);
+        const float2 hi_f = __bfloat1622float2(hi);
+        const __nv_bfloat162 lo = __floats2bfloat162_rn(v0 - hi_f.x, v1 - hi_f.y);
+        hi2[i] = hi;
+        lo2[i] = lo;
+      }
+      *reinterpret_cast<uint4*>(sx_hi + swiz) = hi_vec;
+      *reinterpret_cast<uint4*>(sx_lo + swiz) = lo_vec;
+    }
+
+    fence_proxy_async_shared_cta();
+    __syncthreads();
+
+    const __nv_bfloat16* sB_cur = sB_base + cur * (2 * 64 * 64);
+    wgmma_fence_acc(acc);
+    wgmma_fence();
+
+#pragma unroll
+    for (int k0 = 0; k0 < 64; k0 += 16) {
+      const uint64_t desc_x_hi =
+          make_wgmma_desc(sx_hi + k0 * 64, /*lbo=*/128, /*sbo=*/1024, kWgmmaSwizzle128B);
+      const uint64_t desc_x_lo =
+          make_wgmma_desc(sx_lo + k0 * 64, /*lbo=*/128, /*sbo=*/1024, kWgmmaSwizzle128B);
+      const uint64_t desc_b =
+          make_wgmma_desc(sB_cur + k0 * 64, /*lbo=*/8192, /*sbo=*/1024, kWgmmaSwizzle128B);
+
+      wgmma_m64n128k16_ss_bf16<1, 1>(acc, desc_x_hi, desc_b);
+      wgmma_m64n128k16_ss_bf16<1, 1>(acc, desc_x_lo, desc_b);
+    }
+
+    wgmma_commit_group();
+    wgmma_wait_group<0>();
+    wgmma_fence_acc(acc);
+
+    if (step + 1 < total_steps) __syncthreads();
+  }
+
+  float* out_base = S_sc + ((static_cast<int64_t>(b) * num_sc + sc) * nheads + h) * dDim * nDim;
+
+  const int r0 = d_base + warp * 16 + (lane >> 2);
+  const int r1 = r0 + 8;
+
+#pragma unroll
+  for (int atom_n = 0; atom_n < 16; ++atom_n) {
+    const int c = n_base + atom_n * 8 + (lane & 3) * 2;
+    if (c >= nDim) continue;
+    if (r0 < dDim) {
+      *reinterpret_cast<float2*>(&out_base[static_cast<int64_t>(r0) * nDim + c]) =
+          make_float2(acc[atom_n * 4 + 0], acc[atom_n * 4 + 1]);
+    }
+    if (r1 < dDim) {
+      *reinterpret_cast<float2*>(&out_base[static_cast<int64_t>(r1) * nDim + c]) =
+          make_float2(acc[atom_n * 4 + 2], acc[atom_n * 4 + 3]);
+    }
+  }
+
+  if (d_tile == 0 && n_tile == 0 && tid == 0) {
+    dA_sc_end[(static_cast<int64_t>(b) * nheads + h) * num_sc + sc] = dA_sc;
+  }
+}
+
 inline cudaError_t launch_chunk_state(const __nv_bfloat16* x,  // [batch, seq_len, nheads, dDim]
                                       const __nv_bfloat16* B,  // [batch, seq_len, ngroups, nDim]
                                       const float* dt_proc,    // [batch, nheads, nchunks, 128]
@@ -484,15 +744,50 @@ inline cudaError_t launch_chunk_cumsum_state(
   return cudaGetLastError();
 }
 
+inline cudaError_t launch_super_chunk_state(
+    const __nv_bfloat16* x,  // [batch, seq_len, nheads, dDim]
+    const __nv_bfloat16* B,  // [batch, seq_len, ngroups, nDim]
+    const float* dt,         // [batch, seq_len, nheads]
+    const float* A,          // [nheads]
+    const float* dt_bias,    // [nheads] or nullptr
+    bool dt_softplus, float dt_min, float dt_max, int batch, int seq_len, int nchunks, int num_sc,
+    int nheads, int ngroups, int dDim, int nDim,
+    float* dt_proc,    // [batch, nheads, nchunks, 128]
+    float* dA_cs,      // [batch, nheads, nchunks, 128]
+    float* S_sc,       // [batch, num_sc, nheads, dDim, nDim]
+    float* dA_sc_end,  // [batch, nheads, num_sc]
+    cudaStream_t stream) {
+  const bool valid = (num_sc >= 1) && (num_sc <= nchunks) && (dDim % 8 == 0) && (nDim % 8 == 0) &&
+                     (reinterpret_cast<uintptr_t>(x) % 16 == 0) &&
+                     (reinterpret_cast<uintptr_t>(B) % 16 == 0) &&
+                     (reinterpret_cast<uintptr_t>(S_sc) % 8 == 0);
+  if (!valid) {
+    return cudaErrorInvalidValue;
+  }
+  const int ndTiles = (dDim + 63) / 64;
+  const int nnTiles = (nDim + 127) / 128;
+  dim3 grid(num_sc, nheads * ndTiles * nnTiles, batch);
+  dim3 block(128);
+
+  constexpr int kSmemBytes = 66560;  // 65 KB (sx_hi/lo + 2-stage sB/sx_raw + sw/s_warp_cs/s_dA_end)
+  cudaError_t attr_err = ensure_dynamic_smem<super_chunk_state_kernel>(kSmemBytes);
+  if (attr_err != cudaSuccess) return attr_err;
+
+  super_chunk_state_kernel<<<grid, block, kSmemBytes, stream>>>(
+      x, B, dt, A, dt_bias, dt_softplus, dt_min, dt_max, dt_proc, dA_cs, seq_len, nchunks, ngroups,
+      dDim, ndTiles, nDim, nnTiles, S_sc, dA_sc_end);
+  return cudaGetLastError();
+}
+
 // ---------------------------------------------------------------------------
 // Stage 2 (K2): pass_state
 // ---------------------------------------------------------------------------
 
 __global__ void pass_state_kernel(
     const float* S_local,                  // [batch, nchunks, nheads, dDim, nDim]
-    const float* __restrict__ dA_cs,       // [batch, nheads, nchunks, 128]
+    const float* __restrict__ dA_cs,       // [batch, nheads, nchunks, dA_stride]
     const float* __restrict__ init_state,  // [batch, nheads, dDim, nDim] or nullptr
-    int nchunks, int dDim, int nDim,
+    int nchunks, int dA_stride, int dDim, int nDim,
     float* S_in,                     // [batch, nchunks, nheads, dDim, nDim] (may alias S_local)
     float* __restrict__ final_state  // [batch, nheads, dDim, nDim]
 ) {
@@ -505,7 +800,7 @@ __global__ void pass_state_kernel(
   const int64_t da_head_base = (static_cast<int64_t>(b) * nheads + h) * nchunks;
   const int cached_chunks = (nchunks < kMaxCachedChunks) ? nchunks : kMaxCachedChunks;
   for (int c = threadIdx.x; c < cached_chunks; c += blockDim.x) {
-    const int64_t da_idx = (da_head_base + c) * kChunkSize + (kChunkSize - 1);
+    const int64_t da_idx = (da_head_base + c) * dA_stride + (dA_stride - 1);
     s_decay[c] = expf(fminf(dA_cs[da_idx], 0.0f));
   }
   __syncthreads();
@@ -530,7 +825,7 @@ __global__ void pass_state_kernel(
     const float decay =
         (ch < kMaxCachedChunks)
             ? s_decay[ch]
-            : expf(fminf(dA_cs[(da_head_base + ch) * kChunkSize + (kChunkSize - 1)], 0.0f));
+            : expf(fminf(dA_cs[(da_head_base + ch) * dA_stride + (dA_stride - 1)], 0.0f));
     running = decay * running + cur_local;
 
     cur_local = next_local;
@@ -542,7 +837,7 @@ __global__ void pass_state_kernel(
     const float decay =
         (last_ch < kMaxCachedChunks)
             ? s_decay[last_ch]
-            : expf(fminf(dA_cs[(da_head_base + last_ch) * kChunkSize + (kChunkSize - 1)], 0.0f));
+            : expf(fminf(dA_cs[(da_head_base + last_ch) * dA_stride + (dA_stride - 1)], 0.0f));
     running = decay * running + cur_local;
   }
 
@@ -551,9 +846,9 @@ __global__ void pass_state_kernel(
 
 __global__ void pass_state_vec4_kernel(
     const float* S_local,                  // [batch, nchunks, nheads, dDim, nDim]
-    const float* __restrict__ dA_cs,       // [batch, nheads, nchunks, 128]
+    const float* __restrict__ dA_cs,       // [batch, nheads, nchunks, dA_stride]
     const float* __restrict__ init_state,  // [batch, nheads, dDim, nDim] or nullptr
-    int nchunks, int dDim, int nDim,
+    int nchunks, int dA_stride, int dDim, int nDim,
     float* S_in,                     // [batch, nchunks, nheads, dDim, nDim] (may alias S_local)
     float* __restrict__ final_state  // [batch, nheads, dDim, nDim]
 ) {
@@ -566,7 +861,7 @@ __global__ void pass_state_vec4_kernel(
   const int64_t da_head_base = (static_cast<int64_t>(b) * nheads + h) * nchunks;
   const int cached_chunks = (nchunks < kMaxCachedChunks) ? nchunks : kMaxCachedChunks;
   for (int c = threadIdx.x; c < cached_chunks; c += blockDim.x) {
-    const int64_t da_idx = (da_head_base + c) * kChunkSize + (kChunkSize - 1);
+    const int64_t da_idx = (da_head_base + c) * dA_stride + (dA_stride - 1);
     s_decay[c] = expf(fminf(dA_cs[da_idx], 0.0f));
   }
   __syncthreads();
@@ -595,7 +890,7 @@ __global__ void pass_state_vec4_kernel(
     const float decay =
         (ch < kMaxCachedChunks)
             ? s_decay[ch]
-            : expf(fminf(dA_cs[(da_head_base + ch) * kChunkSize + (kChunkSize - 1)], 0.0f));
+            : expf(fminf(dA_cs[(da_head_base + ch) * dA_stride + (dA_stride - 1)], 0.0f));
     running.x = decay * running.x + cur_local.x;
     running.y = decay * running.y + cur_local.y;
     running.z = decay * running.z + cur_local.z;
@@ -610,12 +905,12 @@ __global__ void pass_state_vec4_kernel(
 
 inline cudaError_t launch_pass_state(
     const float* S_local,     // [batch, nchunks, nheads, dDim, nDim]
-    const float* dA_cs,       // [batch, nheads, nchunks, 128]
+    const float* dA_cs,       // [batch, nheads, nchunks, dA_stride]
     const float* init_state,  // [batch, nheads, dDim, nDim] or nullptr
     int batch, int nchunks, int nheads, int dDim, int nDim,
     float* S_in,         // [batch, nchunks, nheads, dDim, nDim]
     float* final_state,  // [batch, nheads, dDim, nDim]
-    cudaStream_t stream) {
+    cudaStream_t stream, int dA_stride = kChunkSize) {
   // Use float4 vectorization only when total vec4 warps >= 1024 (~2 warps per H100 warp
   // scheduler across 132 SMs, i.e. total_vec4 >= 32768). Below this threshold, scalar
   // 1-float/thread (still 128B-coalesced) maintains 4x higher warp occupancy to hide L2 latency.
@@ -630,15 +925,15 @@ inline cudaError_t launch_pass_state(
     dim3 grid((dDim * nDim + 255) / 256, nheads, batch);
     dim3 block(256);
 
-    pass_state_kernel<<<grid, block, 0, stream>>>(S_local, dA_cs, init_state, nchunks, dDim, nDim,
-                                                  S_in, final_state);
+    pass_state_kernel<<<grid, block, 0, stream>>>(S_local, dA_cs, init_state, nchunks, dA_stride,
+                                                  dDim, nDim, S_in, final_state);
   } else {
     const int vec_elems = (dDim * nDim) / 4;
     dim3 grid((vec_elems + 63) / 64, nheads, batch);
     dim3 block(64);
 
-    pass_state_vec4_kernel<<<grid, block, 0, stream>>>(S_local, dA_cs, init_state, nchunks, dDim,
-                                                       nDim, S_in, final_state);
+    pass_state_vec4_kernel<<<grid, block, 0, stream>>>(S_local, dA_cs, init_state, nchunks,
+                                                       dA_stride, dDim, nDim, S_in, final_state);
   }
   return cudaGetLastError();
 }
