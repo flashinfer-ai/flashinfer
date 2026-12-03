@@ -4937,6 +4937,9 @@ class MoEActivationPack:
     # CUDA-graph padding). frost_low_latency accepts IDs outside [0, num_experts)
     # as unrouted for its MXFP8 and NVFP4 activation paths; see
     # FrostLowLatencyConfig for exact format pairs and finalized/raw semantics.
+    # The SpecializedMoEConfig MXFP4 x MXFP4 kernel skips every id outside the
+    # local range too, and counts an expert a token names in several slots once,
+    # with those slots' weights summed (the same output as counting each slot).
     # Other backends define no behavior for negative IDs.
     topk_ids: Optional[Tensor] = None  # [M, top_k] int32 (expert indices)
     # [M, top_k] routing weights: float32 for PackedPrecomputed; bfloat16 or
