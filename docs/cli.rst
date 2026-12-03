@@ -147,7 +147,7 @@ not report a CUDA version.
 If the detected CUDA minor version is newer than the latest available
 ``flashinfer-jit-cache`` wheel in the same major version, the command uses the
 newest compatible wheel label. For example, CUDA 13.3 resolves to ``cu130``
-and CUDA 13.5 resolves to ``cu134``.
+and CUDA 13.6 resolves to ``cu135``.
 
 By default, the command installs the shim together with every
 architecture-specific provider it declares. ``--mode minimal`` installs the shim
