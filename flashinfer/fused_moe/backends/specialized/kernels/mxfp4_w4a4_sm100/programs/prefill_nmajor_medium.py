@@ -832,8 +832,11 @@ class GroupedMxf4Gemm:
         nblk, _, _ = cute.arch.grid_dim()
         # with G2_EARLY_B, GEMM1 releases GEMM2 only after its own dependency wait, so GEMM2's
         # pre-wait L2 prefetch usually reads this call's tile map (a hint only: GEMM2 reads
-        # the map for its loads after its own wait)
-        if cutlass.const_expr(self.dep_mode != 1 and not (self.swiglu and G2_EARLY_B)):
+        # the map for its loads after its own wait). GEMM2 with the overlapped N-major finalize
+        # (nm_sig) releases it only after its own wait, below.
+        if cutlass.const_expr(
+            self.dep_mode != 1 and not (self.swiglu and G2_EARLY_B) and not self.nm_sig
+        ):
             cute.arch.griddepcontrol_launch_dependents()
 
         if warp_idx == self.tma_warp:
@@ -1068,12 +1071,21 @@ class GroupedMxf4Gemm:
             if bidx >= gstride:
                 g0 = total_tiles
         if cutlass.const_expr(self.nm_sig):
-            # the prologue's outputs are complete: release the co-resident finalize
+            # The prologue's outputs, the scan's reset of the finalize counters (dep[]) among
+            # them, are complete: CTA 0 publishes this call's GEMM2-started flag, then this grid
+            # releases the co-resident finalize. The finalize is launched only once every CTA
+            # has passed this point, so it starts after this call's flag is set and never
+            # polls the flag and column counters a previous call left behind.
             if bidx == 0:
                 if tidx == 0:
                     cute.arch.atomic_add(
                         dep.iterator, I32(1), sem="release", scope="gpu"
                     )
+                    cute.arch.fence_acq_rel_gpu()
+                    # one thread of the CTA, after the flag (a CTA's first trigger counts)
+                    cute.arch.griddepcontrol_launch_dependents()
+            else:
+                cute.arch.griddepcontrol_launch_dependents()
         if cutlass.const_expr(self.discard_a):
             # GEMM1 is complete: its evict_last A rows (o1) are dead; drop them from L2 without a
             # write-back so they neither cost DRAM bandwidth nor crowd out the GEMM2 rows

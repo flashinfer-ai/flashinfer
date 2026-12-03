@@ -1557,3 +1557,55 @@ def test_mxfp4_w4a4_prefill_gemms_load_no_stage_before_their_dependency_wait(nam
     early = {c.func.attr for c in calls if c.lineno < wait}
     assert not early & {"copy", "producer_acquire"}, (name, sorted(early))
     assert "prefetch" in early, name
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("name", ("prefill_nmajor_medium", "prefill_nmajor_wide"))
+def test_mxfp4_w4a4_nmajor_finalize_is_released_after_this_calls_flag(name):
+    """In the N-major pipelines the finalize overlaps GEMM2 and polls GEMM2's
+    started flag and column counters (dep[], reset by the call's scan). GEMM2
+    releases the finalize (its dependent launch) only after its own
+    grid-dependency wait and, in CTA 0, after publishing this call's flag (a
+    release add, then a GPU-scope fence): the finalize cannot start while the
+    flag and counters of the previous call are still set."""
+    import ast
+
+    kernel, calls = _grouped_gemm_kernel(name)
+    wait = min(c.lineno for c in calls if c.func.attr == "griddepcontrol_wait")
+    (nm_sig,) = [
+        n
+        for n in ast.walk(kernel)
+        if isinstance(n, ast.If)
+        and ast.unparse(n.test) == "cutlass.const_expr(self.nm_sig)"
+        and n.lineno > wait
+        and any(
+            isinstance(c, ast.Call) and getattr(c.func, "attr", "") == "atomic_add"
+            for c in ast.walk(n)
+        )
+    ]
+    order = [
+        c.func.attr
+        for c in sorted(
+            (c for c in ast.walk(nm_sig) if isinstance(c, ast.Call)),
+            key=lambda c: c.lineno,
+        )
+        if isinstance(c.func, ast.Attribute)
+        and c.func.attr
+        in ("atomic_add", "fence_acq_rel_gpu", "griddepcontrol_launch_dependents")
+    ]
+    assert order == [
+        "atomic_add",
+        "fence_acq_rel_gpu",
+        "griddepcontrol_launch_dependents",
+        "griddepcontrol_launch_dependents",
+    ], (name, order)
+    # the entry-time release (before the wait) excludes the N-major GEMM2
+    for c in calls:
+        if c.func.attr == "griddepcontrol_launch_dependents" and c.lineno < wait:
+            guards = [
+                ast.unparse(n.test)
+                for n in ast.walk(kernel)
+                if isinstance(n, ast.If)
+                and n.lineno < c.lineno <= max(s.end_lineno for s in n.body)
+            ]
+            assert any("not self.nm_sig" in g for g in guards), (name, guards)
