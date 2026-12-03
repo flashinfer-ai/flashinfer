@@ -1573,6 +1573,9 @@ def prepare(
     )
     if repair:
         ker["select"](flat(energy), flat(index))
+        # The select pass emits the indices in arrival order. Token order
+        # gives the same repair rows on every run.
+        index = index.sort(dim=-1).values
         ker["rows"](
             flat(k) if q is None else None,
             flat(v),

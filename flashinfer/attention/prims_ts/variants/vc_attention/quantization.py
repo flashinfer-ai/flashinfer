@@ -561,7 +561,8 @@ def vc_token_permutation(
     as the paper does when the grouping is refreshed a few denoising steps later.
     A cold start uses one set of seed rows for every batch element and head.
     The rows come from ``generator`` or without one from the fixed rows of
-    ``VC_KMEANS_SEED``. No element's grouping depends on the others.
+    ``VC_KMEANS_SEED``. No element's grouping depends on the others. The same
+    input gives the same grouping on every run.
     ``grouped_tokens=(start, stop)`` groups only that token range. In a joint
     sequence the range holds the video tokens. The other tokens follow in input
     order. A text or audio key grouped with the video keys would precede the
@@ -638,8 +639,15 @@ def vc_token_permutation(
                 counts.scatter_add_(
                     1, labels, torch.ones_like(labels, dtype=torch.float32)
                 )
-                sums = torch.zeros_like(centroids)
-                sums.scatter_add_(1, labels.unsqueeze(-1).expand(-1, -1, d), x)
+                # A scatter-add sums the rows of a cluster in an order that
+                # varies between runs. The product with the one-hot assignment
+                # repeats bit for bit.
+                assign = torch.zeros(
+                    gsz, num_clusters, s, device=v.device, dtype=torch.float32
+                )
+                assign.scatter_(1, labels.unsqueeze(1), 1.0)
+                sums = torch.bmm(assign, x)
+                del assign
                 nonempty = counts > 0
                 centroids = torch.where(
                     nonempty.unsqueeze(-1),

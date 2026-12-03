@@ -790,6 +790,8 @@ def test_vc_quantize_repair_matches_torch_selection(batch, seq_len, heads):
             assert (match.sum(1) == 1).all()
             toks = match.float().argmax(1)
             assert toks.unique().numel() == selected
+            # The repair rows follow the token order, the same on every run.
+            assert (toks.diff() > 0).all()
             # Up to fp32 summation order, every selected token is at or above the k-th energy.
             assert (energy[b, h, toks] >= kth[b, h] * (1 - 1e-4)).all()
             # Stored code + residual reconstructs the value within the residual's E4M3 half-ulp.
@@ -833,6 +835,12 @@ def test_vc_preprocessor_step_schedule():
         torch.cat([k, k.flip(1)]), torch.cat([v, v.flip(1)]), denoise_step=(0, 40)
     )
     assert torch.equal(batched.perm[:1], perm0)
+    # A long sequence repeats the grouping too. One cluster label that flips
+    # between runs would move every tile behind it.
+    long_v = _random_inputs(1, 524288, 1)[2]
+    long_perm = vc_token_permutation(long_v)[0]
+    assert torch.equal(vc_token_permutation(long_v)[0], long_perm)
+    assert torch.equal(vc_token_permutation(long_v)[0], long_perm)
     out = wrapper.run(q, step0.k, step0.v, vc=step0.params)
     assert (
         _relative_error(out.float(), vca.vc_reference(q, step0, sm_scale=sm_scale))
