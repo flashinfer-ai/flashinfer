@@ -11912,6 +11912,8 @@ def mm_fp4(
         ``"auto"`` offers only ``"cutlass"`` when CUTLASS can run the call
         and the scales are laid out as documented. That is, ``a_descale`` is
         contiguous and ``b_descale`` is the transpose of a contiguous tensor.
+        ``batch_invariant=True`` and a per-token ``alpha`` still decide their
+        calls first.
         Otherwise it chooses as it does without the flag and, when another
         backend can run the call, logs once per process that the flag had
         no effect. With the flag, an ``"auto"``
