@@ -110,7 +110,8 @@ static_assert(sizeof(SStatic) <= 6144, "static smem");
 // next one's start (see wait_device_state).
 static_assert(SMEM_LIMIT > 228 * 1024 / 2, "one CTA per SM");
 
-__device__ float g_acc[2][MAX_PAIRS * M1];
+// 16-byte base: float4 zeroing of the other parity.
+__device__ alignas(16) float g_acc[2][MAX_PAIRS * M1];
 __device__ __forceinline__ unsigned long long gtime() {
   unsigned long long t;
   asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t));
@@ -1554,11 +1555,13 @@ using kA::gtime;
 constexpr int DSMEM = SMEM_LIMIT - 6144;
 static_assert(sizeof(SStatic) <= 6144, "static smem");
 
-__device__ float g_acc[2][MAX_PAIRS * M1];  // GEMM1 fp32 accumulators, by launch parity
-__device__ unsigned g_cnt[2][MAX_ACTIVE];   // per-expert "CTA done" counters, by parity
-__device__ float g_ack[152 * NCW];          // per-CTA/warp completion acknowledgements
-__device__ unsigned long long g_epoch;      // CTA exits so far (launches so far x grid size)
-__device__ int g_prev[2][2];                // {n_pairs, n_active} of the launch of a parity
+// GEMM1 fp32 accumulators, by launch parity. 16-byte base: cp.async.bulk,
+// cp.reduce.async.bulk, ld.global.cg.v4 and float4 accesses.
+__device__ alignas(16) float g_acc[2][MAX_PAIRS * M1];
+__device__ unsigned g_cnt[2][MAX_ACTIVE];  // per-expert "CTA done" counters, by parity
+__device__ float g_ack[152 * NCW];         // per-CTA/warp completion acknowledgements
+__device__ unsigned long long g_epoch;     // CTA exits so far (launches so far x grid size)
+__device__ int g_prev[2][2];               // {n_pairs, n_active} of the launch of a parity
 
 // Launches of kernel B serialize on its device state (g_acc, g_cnt, g_prev, g_epoch), as in kernel
 // A (kA::wait_device_state): each CTA counts its exit in g_epoch with a release once it is done
