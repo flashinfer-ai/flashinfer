@@ -6359,12 +6359,14 @@ def test_cuda_graph_fast_replan_key_counts(D, page, where, body):
             )
             planner = gd.w.begin_forward
         torch.cuda.synchronize()
+        previous = torch.cuda.get_sync_debug_mode()
         if where == "host":
             torch.cuda.set_sync_debug_mode("error")
         try:
             planner(*args, global_override_indptr_cpu=indptr.cpu(), **opts)
         finally:
-            torch.cuda.set_sync_debug_mode("default")
+            if where == "host":
+                torch.cuda.set_sync_debug_mode(previous)
         out, lse = gd.replay()
         assert gd.w._batch_invariant._fixed is fixed
         with engine.decode_body("swaps"):

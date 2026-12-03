@@ -746,10 +746,13 @@ class BatchInvariantAttention:
         ``block_tables`` must list the pages of the CSR triple -- host tensors are compared on the host, and the block-table
         comparison shares the one readback of the page-index bounds.
 
-        ``fast`` (``flashinfer.decode.fast_decode_plan``): the replan of a ``use_cuda_graph=True`` wrapper without device
-        readbacks -- ``kv_indptr_host`` is the host copy of ``kv_indptr`` when given, the page indices are not range-checked,
-        and at page size 1 last-page lengths given on the device are not read (a request's key count is its page count,
-        as that function assumes); last-page lengths given on the host are read."""
+        ``fast`` (``flashinfer.decode.fast_decode_plan``): the replan of a ``use_cuda_graph=True`` wrapper. The page indices
+        are not range-checked, and what the replan reads from the device depends on where the other metadata is.
+        ``kv_indptr`` on the device is copied to the host at every page size unless ``kv_indptr_host``, its host copy, is
+        given. ``kv_last_page_len`` on the device is copied to the host from page size 2 up, with or without
+        ``kv_indptr_host``, and is not read at page size 1 (a request's key count is its page count, as that function
+        assumes); ``kv_last_page_len`` on the host is read at every page size. The replan is free of device readbacks with
+        ``kv_indptr_host`` given and either page size 1 or ``kv_last_page_len`` on the host."""
         D = self._check_head_dim(head_dim_qk)
         if head_dim_vo is not None and int(head_dim_vo) != D:
             raise unsupported(
