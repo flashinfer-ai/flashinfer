@@ -28,6 +28,7 @@ from ..trace.templates.msa import msa_sparse_decode_attention_trace
 from ._blackwell_sm100 import (
     MSASparseAttentionWorkspace,
     blackwell_msa_sparse_decode_attention,
+    cake_blackwell_msa_sparse_decode_attention,
     is_blackwell_msa_device,
 )
 from ._common import _compile_cache, _cutlass_dtype, _fake, _resolve_packed_kv
@@ -173,14 +174,6 @@ def _decode_num_chunks(
     return max(1, min(pow2, topk))
 
 
-# Backends of msa_sparse_decode_attention, named for what each one IS:
-# "cake" = the Cake-generated CUDA programs (all Blackwell classes and the
-# Cake-served SM90 classes), "cutedsl" = the CuTe-DSL kernels (SM120/SM121
-# and the CuTe-served SM90 classes), "specialized" = the agent-generated
-# SM103 CUDA kernel. "auto" (the default) only SELECTS among the named
-# backends — specialized on its allowlist, otherwise the stock
-# per-architecture/per-class selection among cake and cutedsl — and
-# carries no behavior of its own. Explicit backends are never swapped.
 MSA_SPARSE_DECODE_BACKENDS = ("auto", "specialized", "cake", "cutedsl")
 
 
@@ -291,55 +284,50 @@ def msa_sparse_decode_attention(
         On compute capability 10.0/10.3/10.7 this argument is accepted for API
         compatibility; the production direct-M16 route does not split.
     workspace : MSASparseAttentionWorkspace, optional
-        Caller-owned storage required for CUDA graph capture on compute
-        capability 10.0/10.3/10.7. Warm the workspace eagerly with the exact
-        tensors, options, and capture stream before capture. It is not used by
-        the SM120/SM121 backend.
+        Caller-owned storage required by Cake on SM100/SM103 for CUDA graph
+        capture. Warm the workspace eagerly with the exact tensors, options,
+        and capture stream before capture. The SM120/SM121 backend does not
+        use it.
 
-        The packed NVFP4 paged-KV route on compute capability 10.0/10.3/10.7 is the
-        one exception: it captures without a workspace, because everything
-        before its single kernel launch is host-side arithmetic over shapes and
-        strides. Passing one is still honoured, including the warm-vs-capture
-        identity check. What that route does require before capture is one
-        eager launch on the device, from
-        :func:`flashinfer.msa_ops.msa_decode_nvfp4_specialized_warmup` or from
-        any real call; ``msa_decode_nvfp4_specialized_stats()["cuda_graph"]``
-        states both facts for a caller that wants to check rather than assume.
+        The packed NVFP4 paged-KV route on SM100/SM103/SM107 can capture
+        without a workspace. When supplied, the workspace still checks that
+        the capture matches the warmup. Warm this route on the device before
+        capture with an eager call or
+        :func:`flashinfer.msa_ops.msa_decode_nvfp4_specialized_warmup`.
+
+        Leave ``workspace`` unset to use the specialized SM103 BF16-query,
+        FP8-KV backend. Make an eligible eager call to load its module before
+        capture.
 
     out : torch.Tensor, optional
-        Destination for the attention output. When given, the kernel writes
-        straight into it and it is what this function returns -- no temporary
-        is allocated and nothing is copied. It must be contiguous, BF16, on
-        q's device, and exactly ``q.shape``; anything else raises rather than
-        being copied into, because a silent copy here is precisely the cost
-        this parameter exists to remove.
+        Destination for the attention output. The kernel writes into this
+        buffer and this function returns it as the output. It must be
+        contiguous, on the same device as ``q``, with shape ``q.shape`` and
+        the output dtype described below.
 
-        Supported by the SM103 specialized route (16-byte aligned, with no
-        overlap between the destination and any input), the packed-NVFP4
-        paged-KV route on compute capability 10.0/10.3/10.7, and the compute
-        capability 9.0 route. Off the specialized allowlist, ``"auto"`` uses
-        the stock route's ``out`` contract.
+        Cake on SM100/SM103 supports ``out``, including for BF16 queries
+        with FP8 KV. The packed NVFP4 paged-KV route on SM100/SM103/SM107
+        and the SM90 route also support it. The specialized SM103 backend
+        requires a 16-byte aligned BF16 buffer that does not overlap any input.
 
     backend : str
-        One of ``("auto", "specialized", "cake", "cutedsl")``, each named
-        for what it is. ``"cake"`` is the Cake-generated CUDA programs:
-        every Blackwell class, and (under ``"auto"``) the Cake-served SM90
-        classes. ``"cutedsl"`` is the CuTe-DSL kernels: SM120/SM121, and
-        (under ``"auto"``) the CuTe-served SM90 classes. ``"specialized"``
-        is an agent-generated SM103 kernel serving a strict allowlist --
-        bf16 Q, paged fp8 E4M3 KV, 16:1 head group, head_dim 128, page
-        128, topk 16, ``seqlen_q`` 1, causal, default scale -- and also
-        honours ``out=``. ``"auto"`` (the default) only selects among the
-        named backends: specialized on its allowlist, otherwise the stock
-        per-architecture (and, on SM90, per-class) selection between cake
-        and cutedsl. An explicitly selected backend is never silently
-        swapped: ``"specialized"`` raises when it cannot serve the call,
-        and explicit ``"cake"``/``"cutedsl"`` raise on devices where that
-        implementation does not serve this entry (SM90's per-class mix is
-        reachable through ``"auto"`` only). Kill switch:
-        ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1``. (The former
-        ``"native"`` name is REMOVED: it labeled an arch dispatch, not an
-        implementation.)
+        ``"auto"`` (the default) tries the specialized SM103 backend for eligible
+        calls, then uses the existing dispatch for the device and inputs.
+        This includes packed NVFP4 paged-KV on SM100/SM103/SM107 and the
+        existing per-class dispatch on SM90.
+
+        ``"cake"`` selects the Cake-generated CUDA programs on SM100/SM103.
+        To use packed NVFP4 paged-KV on these devices, choose ``"auto"``.
+        ``"cutedsl"`` selects the CuTe DSL programs on SM120/SM121.
+
+        ``"specialized"`` selects an SM103 kernel for BF16 Q, paged FP8 E4M3
+        KV, a 16:1 head group, head dimension 128, 128-token pages, top-k 16,
+        one causal query token per request, and the default scale. The module
+        requires JIT compilation or a matching prebuilt artifact. If the
+        module cannot load, ``"auto"`` uses the stock dispatch. Set
+        ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` to disable this backend.
+
+        Explicit choices raise when the selected backend cannot serve the call.
 
     Returns
     -------
@@ -390,25 +378,13 @@ def msa_sparse_decode_attention(
         )
         if _specialized_out is not None:
             return _specialized_out
-    if backend == "cake" and not is_blackwell_msa_device(q.device):
-        raise ValueError(
-            "backend='cake' serves this entry's Blackwell classes; the "
-            "Cake-served SM90 classes are selected through backend='auto' "
-            "only (the SM90 dispatch is per-class). An explicitly selected "
-            "backend is never silently swapped."
-        )
-    if backend == "cutedsl":
-        from ..utils import is_sm12x_supported as _is_sm12x
-
-        if not _is_sm12x(q.device):
-            raise ValueError(
-                "backend='cutedsl' serves this entry on SM120/SM121; the "
-                "CuTe-served SM90 classes are selected through "
-                "backend='auto' only. An explicitly selected backend is "
-                "never silently swapped."
-            )
     if backend != "cutedsl" and is_blackwell_msa_device(q.device):
-        return blackwell_msa_sparse_decode_attention(
+        decode = (
+            cake_blackwell_msa_sparse_decode_attention
+            if backend == "cake"
+            else blackwell_msa_sparse_decode_attention
+        )
+        return decode(
             q,
             k,
             v,
@@ -430,6 +406,21 @@ def msa_sparse_decode_attention(
             workspace=workspace,
             out=out,
         )
+    if backend == "cake":
+        raise ValueError(
+            "backend='cake' serves this entry on SM100/SM103; use backend='auto' "
+            "for the per-class SM90 dispatch"
+        )
+    if backend == "cutedsl":
+        from ..utils import is_sm12x_supported as _is_sm12x
+
+        if not _is_sm12x(q.device):
+            raise ValueError(
+                "backend='cutedsl' serves this entry on SM120/SM121; the "
+                "CuTe-served SM90 classes are selected through "
+                "backend='auto' only. An explicitly selected backend is "
+                "never silently swapped."
+            )
     if workspace is not None:
         raise ValueError(
             "MSASparseAttentionWorkspace is only used by the compute "
@@ -443,10 +434,9 @@ def msa_sparse_decode_attention(
     # out= on any device, host tensors included (the test reaches this on CPU).
     if out is not None and not sm90:
         raise NotImplementedError(
-            "out= is implemented by the compute capability 10.0/10.3/10.7 "
-            "packed-NVFP4 paged-KV decode route, the SM103 specialized route, "
-            "and on SM90; the SM120/SM121 "
-            "backend allocates its own output"
+            "out= is supported by Cake on SM100/SM103, packed NVFP4 paged-KV "
+            "on SM100/SM103/SM107, the SM103 specialized route, and SM90. "
+            "The SM120/SM121 backend allocates its own output."
         )
     if not (sm90 or is_sm12x_supported(q.device)):
         raise RuntimeError(
