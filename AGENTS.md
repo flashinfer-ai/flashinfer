@@ -68,6 +68,9 @@ JIT-only and tested under `tests/experimental/`. Follow the
 ## Validation and performance
 
 Run the tests affected by a change and the changed-file pre-commit hooks.
+Keep `.devcontainer/*/devcontainer.json` strict JSON, without comments or trailing
+commas, though Dev Containers accepts both: CI parses them with
+`ci/validate_cuda_versions.py`, outside pre-commit, so run it after editing them.
 Tests under `tests/cpu` must run without a GPU; public test runs have a separate
 CPU lane. Use the regular/full suites when the scope warrants them. Guard tests with
 `flashinfer.utils` architecture checks or the API's backend-support helpers;

@@ -433,14 +433,20 @@ def _unverified_scanner_note(root: Path) -> str:
     missing. That also leaves the scanner's clone and updates unverified, and
     the checks run the scanner's code.
     """
-    url = _scanner_url(root)
+    cache = _cache_dir()
+    checkout = (cache / ".git").exists()
+    # A checkout updates from its own origin; the variable only picks the clone.
+    url = (
+        _git(cache, "remote", "get-url", "origin", env=_clean_env(root))
+        if checkout
+        else _clone_address(os.environ.get("FLASHINFER_SCAN_REPO_URL", ""))
+    )
     if url and not url.lower().startswith("https://"):
         return ""
     if "GIT_SSL_NO_VERIFY" in os.environ:
         setting = "GIT_SSL_NO_VERIFY is set"
     else:
-        cache = _cache_dir()
-        where = cache if (cache / ".git").exists() else root
+        where = cache if checkout else root
         lookup = (
             ["--get-urlmatch", "http.sslVerify", url]
             if url

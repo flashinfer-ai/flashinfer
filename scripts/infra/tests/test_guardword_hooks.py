@@ -864,10 +864,10 @@ class GuardwordHooksTest(unittest.TestCase):
         early = self._hooks("status", GIT_SSL_NO_VERIFY="1")
         self.assertEqual(early.returncode, 1)
         self.assertIn(unchecked, early.stderr)
-        # An HTTPS location, which insteadOf maps to the stand-in scanner.
-        self._answer_link()
-        self.scan_url = LINK_TARGET
+        self.scan_url = str(self.scanner)
         self._set_up()
+        # The checkout updates over HTTPS, whatever the variable says.
+        self._git(self.cache, "remote", "set-url", "origin", LINK_TARGET)
         self.assertNotIn(unchecked, self._hooks("status").stderr)
         no_verify = self._hooks("status", GIT_SSL_NO_VERIFY="1")
         self.assertEqual(no_verify.returncode, 0, no_verify.stderr)
@@ -879,6 +879,15 @@ class GuardwordHooksTest(unittest.TestCase):
             self.work, "config", "--global", f"http.{LINK_TARGET}.sslVerify", "true"
         )
         self.assertNotIn(unchecked, self._hooks("status").stderr)
+
+    def test_an_ssh_checkout_gets_no_note_whatever_the_variable_says(self) -> None:
+        self._set_up()
+        ssh = "git@git.example.nvidia.com:team/scanner.git"
+        self._git(self.cache, "remote", "set-url", "origin", ssh)
+        status = self._hooks(
+            "status", GIT_SSL_NO_VERIFY="1", FLASHINFER_SCAN_REPO_URL=LINK_TARGET
+        )
+        self.assertNotIn("git skips certificate checks", status.stderr)
 
     def test_status_includes_the_runner_report(self) -> None:
         self._set_up()
