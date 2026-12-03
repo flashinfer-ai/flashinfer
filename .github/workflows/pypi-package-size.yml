@@ -87,7 +87,7 @@ jobs:
           RUN_ID="${EVENT_RUN_ID:-${INPUT_RUN_ID}}"
           if [ -z "${RUN_ID}" ]; then
             RUN_ID=$(gh run list --repo "${GITHUB_REPOSITORY}" \
-              --workflow nightly-release.yml --branch main --limit 1 \
+              --workflow nightly-release-dispatch.yml --branch main --limit 1 \
               --json databaseId --jq '.[0].databaseId')
           fi
           if [ -z "${RUN_ID}" ]; then
