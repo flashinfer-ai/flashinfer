@@ -361,16 +361,18 @@ def test_native_decode_live_graph(
 
 
 @pytest.mark.parametrize(
-    "branch,splits,reducer_kind",
+    "branch,splits,reducer_kind,fp16,out_dtype",
     [
-        ("auto", 1, "shared"),
-        ("preferred", 1, "shared"),
-        ("fallback", 1, "shared"),
-        ("auto", 4, "shared"),
-        ("auto", 4, "warp"),
+        ("auto", 1, "shared", False, "bf16"),
+        ("preferred", 1, "shared", False, "bf16"),
+        ("fallback", 1, "shared", False, "bf16"),
+        ("auto", 4, "shared", False, "bf16"),
+        ("auto", 4, "warp", False, "bf16"),
+        ("preferred", 1, "shared", True, "bf16"),
+        ("auto", 1, "shared", False, "fp8"),
     ],
 )
-def test_native_dcp_merge(native, branch, splits, reducer_kind):
+def test_native_dcp_merge(native, branch, splits, reducer_kind, fp16, out_dtype):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
         pytest.skip("full native MTP execution requires SM107")
     import tvm_ffi
@@ -410,18 +412,21 @@ def test_native_dcp_merge(native, branch, splits, reducer_kind):
             branch=branch,
             splits=splits,
             reducer_kind=reducer_kind,
+            fp16=fp16,
             correction=8.0,
             clusters=clusters,
             cp_world=cp,
             cp_rank=rank,
-            out_dtype="bf16",
+            out_dtype=out_dtype,
         )
-        out = torch.full(
-            (batch, q_len, heads, 512), math.nan, device="cuda", dtype=torch.bfloat16
+        out = torch.full((batch, q_len, heads, 512), math.nan, device="cuda").to(
+            torch.bfloat16 if out_dtype == "bf16" else fp8
         )
         lse = torch.full((batch, q_len, heads), math.nan, device="cuda")
         size = native.native_geometry(heads, q_len, batch, splits)[2]
-        scratch = torch.zeros(size, dtype=torch.int8, device="cuda") if size else None
+        scratch = (
+            torch.full((size,), 0x7F, dtype=torch.int8, device="cuda") if size else None
+        )
         with tvm_ffi.use_torch_stream():
             run(
                 q[..., :512],
@@ -439,6 +444,14 @@ def test_native_dcp_merge(native, branch, splits, reducer_kind):
                 Float32(math.log(2)),
                 global_lengths,
             )
+        tok = torch.arange(q_len, device="cuda")
+        visible = (
+            (global_lengths[:, None] - rank - q_len + 1 + tok).clamp(min=0) + cp - 1
+        )
+        empty = (visible // cp == 0)[:, :, None].expand(-1, -1, heads)
+        assert torch.equal(torch.isneginf(lse), empty)
+        assert torch.isfinite(lse[~empty]).all()
+        assert (out.float()[empty] == 0).all()
         outs.append(out.float())
         lses.append(lse)
     lse = torch.stack(lses)
@@ -449,7 +462,7 @@ def test_native_dcp_merge(native, branch, splits, reducer_kind):
     finite = torch.isfinite(ref_lse)
     torch.testing.assert_close(merged_lse[finite], ref_lse[finite], atol=0.03, rtol=0)
     relative_rmse = ((merged - ref).square().mean() / ref.square().mean()).sqrt()
-    assert relative_rmse.item() < 0.02
+    assert relative_rmse.item() < (0.02 if out_dtype == "bf16" else 0.04)
 
 
 def test_native_rejects_unknown_reducer(native):

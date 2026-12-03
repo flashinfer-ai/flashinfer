@@ -4706,7 +4706,11 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
             n_quads = n_packed // 2  # quads of fp8 (4 fp8 per Uint32)
 
             fma_b = cutlass.Float16(softmax_params.softmax_scale_log2)
-            fma_c = cutlass.Float16(0.0 - row_max_new) * fma_b
+            fma_c = (
+                cutlass.Float16(0.0 - row_max_new)
+                if row_max_new != -self.acc_dtype.inf
+                else cutlass.Float16(0.0)
+            ) * fma_b
             packed_b = pack_f16x2(fma_b, fma_b)
             packed_c = pack_f16x2(fma_c, fma_c)
 
