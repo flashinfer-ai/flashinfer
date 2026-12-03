@@ -33,7 +33,7 @@ def gen_mla_module() -> JitSpec:
 
 
 def gen_mla_swa_sm90_module() -> JitSpec:
-    """BF16 Page64 DOTS-style sliding-window MLA, six frozen SM90 tactics."""
+    """BF16 Page64 DOTS-style sliding-window MLA, seven qualified SM90 tactics."""
     return gen_jit_spec(
         "mla_swa_sm90",
         [jit_env.FLASHINFER_CSRC_DIR / "mla_swa_sm90.cu"],
@@ -41,6 +41,19 @@ def gen_mla_swa_sm90_module() -> JitSpec:
             supported_major_versions=[9]
         )
         + ["-O3", "--use_fast_math", "--expt-relaxed-constexpr"],
+    )
+
+
+def gen_sparse_mla_sm90_module() -> JitSpec:
+    """DSA sparse-MLA decode (fp8_ds_mla Page64 cache, precomputed top-k
+    indices), token-major m16n8k16 kernel for SM90."""
+    return gen_jit_spec(
+        "sparse_mla_sm90",
+        [jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm90.cu"],
+        extra_cuda_cflags=current_compilation_context.get_nvcc_flags_list(
+            supported_major_versions=[9]
+        )
+        + ["-O3"],
     )
 
 
@@ -89,6 +102,7 @@ def gen_sparse_mla_sm120_module() -> JitSpec:
             jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/prefill_binding.cu",
             jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/dsv32_decode_dispatch.cu",
             jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/decode_dispatch.cu",
+            jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/legacy_decode_dispatch.cu",
             jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/prefill_dispatch.cu",
             jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120/dsv41_fp4_cache_ops.cu",
             jit_env.FLASHINFER_CSRC_DIR

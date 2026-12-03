@@ -18,7 +18,7 @@ typedef signed char        int8_t;
 typedef unsigned char      uint8_t;
 typedef unsigned short     uint16_t;
 typedef unsigned int       uint32_t;
-#if defined(__CUDACC_RTC__)
+#if defined(__CUDACC_RTC__) || defined(_MSC_VER)
 typedef unsigned long long uint64_t;
 #else
 typedef unsigned long      uint64_t;
@@ -184,7 +184,7 @@ __device__ __forceinline__ void tmem_ld_x16(float* dst, int tmem_addr) {
 extern "C" {
 
 __global__ __launch_bounds__(256) void
-kernel_cake_tinygemm2_tcgen05_d29459b4440f306156e7(const __grid_constant__ CUtensorMap W, const __grid_constant__ CUtensorMap X, __nv_bfloat16* __restrict__ out, __nv_bfloat16* __restrict__ bias, int M, int N, int K)
+kernel_cake_tinygemm2_tcgen05_d29459b4440f306156e7(const __grid_constant__ CUtensorMap W, const __grid_constant__ CUtensorMap X, __nv_bfloat16* out, __nv_bfloat16* bias, int M, int N, int K)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -606,6 +606,7 @@ kernel_cake_tinygemm2_tcgen05_d29459b4440f306156e7(const __grid_constant__ CUten
             int col_half = 0;
             int bm0_1_0 = m0_e + epi_tid % 32;
             int _min_0_2 = ((bm0_1_0) < (M - 1) ? (bm0_1_0) : (M - 1));
+            asm volatile("griddepcontrol.wait;" ::: "memory");
             float bv0_1_0 = bias[_min_0_2];
             int bm0_1_1 = m0_e + (epi_tid + 128) % 32;
             int _min_1_2 = ((bm0_1_1) < (M - 1) ? (bm0_1_1) : (M - 1));

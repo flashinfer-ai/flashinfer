@@ -17,7 +17,7 @@ from ......core.validation.common import (
     validate_mega_fleet_params,
 )
 from ......weights import MoEWeightPack
-from ..ep_tuning import BlackwellEpTuningMixin
+from ..retained_automatic import RetainedBlackwellTuningMixin
 from ..common.bf16_staging import validate_bf16_forward_inputs
 from .config import Sm100_Bf16_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
 from .weights import (
@@ -39,7 +39,9 @@ def _resolve_gate_up_clamp(config):
 
 
 @register_mega_kernel("sm100_bf16_nvfp4_bf16_cutedsl")
-class Bf16Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
+class Bf16Nvfp4CutedslMegaKernelBackend(
+    RetainedBlackwellTuningMixin, MegaKernelBackend
+):
     @classmethod
     def kernel_name(cls) -> str:
         return "sm100_bf16_nvfp4_bf16_cutedsl"
@@ -48,7 +50,6 @@ class Bf16Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBacken
         super().__init__(config)
         self._kernel_config = config
         self.supports_unfinalized_output = config.finalize_mode is FinalizeMode.NONE
-        self._autotune_pending = config.knobs == "auto"
 
     def runtime_requirements(self, bootstrap: BootstrapConfig) -> frozenset[str]:
         return bf16_cutedsl_runtime_requirements(bootstrap)
@@ -114,7 +115,7 @@ class Bf16Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBacken
 
     supports_live_token_tuning = True
     _knob_cache_module = (
-        "flashinfer.moe_ep.kernel_src.sm100.cutedsl_megamoe.shim.knob_cache"
+        "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.knob_cache"
     )
 
     def _tuning_key(self, fleet_params: FleetParams) -> dict[str, Any]:
@@ -154,7 +155,7 @@ class Bf16Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBacken
         )
 
     def _allocate_workspace(self, fleet_params: FleetParams) -> Any:
-        from ......cute_dsl.megamoe.bf16_nvfp4 import (
+        from flashinfer.moe_ep.kernels.flashinfer.bf16_nvfp4 import (
             get_symm_buffer_for_bf16_nvfp4_mega_moe,
         )
 
@@ -377,32 +378,14 @@ class Bf16Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBacken
         *,
         output: torch.Tensor,
     ) -> torch.Tensor:
-        from ......cute_dsl.megamoe.bf16_nvfp4 import bf16_nvfp4_mega_moe
+        from flashinfer.moe_ep.kernels.flashinfer.bf16_nvfp4 import bf16_nvfp4_mega_moe
 
         if self.supports_unfinalized_output:
             raise ValueError("finalize_mode=NONE requires compute_unfinalized()")
         try:
-            if self._autotune_pending:
-                from ......cute_dsl.megamoe.bf16_nvfp4 import (
-                    autotune_bf16_nvfp4_mega_moe,
-                )
-
-                self._autotune_winner = dict(
-                    autotune_bf16_nvfp4_mega_moe(
-                        output,
-                        transformed_weights[0],
-                        transformed_weights[1],
-                        workspace,
-                        num_tokens=output.shape[0],
-                        gate_up_clamp=_resolve_gate_up_clamp(self._kernel_config),
-                        process_group=(
-                            self.ep_comm_group
-                            if torch.distributed.is_initialized()
-                            else None
-                        ),
-                    )
-                )
-                self._autotune_pending = False
+            self._select_retained_knobs(
+                workspace, transformed_weights, output, output.shape[0]
+            )
             bf16_nvfp4_mega_moe(
                 output,
                 transformed_weights[0],
@@ -423,7 +406,7 @@ class Bf16Nvfp4CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBacken
         workspace: Any,
         transformed_weights: TransformedMegaWeights,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        from ......cute_dsl.megamoe.bf16_nvfp4 import bf16_nvfp4_mega_moe
+        from flashinfer.moe_ep.kernels.flashinfer.bf16_nvfp4 import bf16_nvfp4_mega_moe
 
         if not self.supports_unfinalized_output:
             raise ValueError("compute_unfinalized() requires finalize_mode=NONE")

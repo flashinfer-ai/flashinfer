@@ -31,6 +31,15 @@ lean_exe mxfp4megamoeconformance where
 lean_exe mxfp8megamoeconformance where
   root := `MXFP8MegaMoEMain
 
+lean_exe gdnconformance where
+  root := `GdnMain
+
+lean_exe kdaconformance where
+  root := `KdaMain
+
+lean_exe mlasparseconformance where
+  root := `MlaSparseMain
+
 lean_exe axioms where
   root := `Axioms
   supportInterpreter := true
@@ -38,8 +47,23 @@ lean_exe axioms where
 lean_exe moeconformance where
   root := `MoEMain
 
+lean_exe fp8bsconformance where
+  root := `Fp8BsMain
+
+lean_exe moemxfp8conformance where
+  root := `MoEMxfp8Main
+
 lean_exe numericalmegamoeconformance where
   root := `NumericalMegaMoEMain
 
 lean_exe a16megamoeconformance where
   root := `A16MegaMoEMain
+
+lean_exe moenvfp4conformance where
+  root := `MoENvfp4Main
+
+lean_exe moemxfp4conformance where
+  root := `MoEMxfp4Main
+
+lean_exe moemxfp4w8aconformance where
+  root := `MoEMxfp4w8aMain

@@ -1,4 +1,7 @@
-"""EP2/EP4/EP8 SM107 block-scaled MegaMoE: MoEEpLayer vs Torch oracle.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""EP2/EP4/EP8/EP16/EP32 SM107 MegaMoE: MoEEpLayer vs Torch oracle.
 
 Runs ONLY under its own torchrun invocation (``run_tests.sh mega_sm107``)::
 
@@ -18,11 +21,12 @@ NVFP4, MXFP8 E4M3/E5M2, and MXFP4 weights with MXFP8 E4M3 activations.
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 
 import pytest
 import torch
 
-pytest.importorskip("flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe")
+pytest.importorskip("flashinfer.moe_ep.shims.sm107.cutedsl_megamoe")
 
 from flashinfer.moe_ep import (  # noqa: E402
     BootstrapConfig,
@@ -54,6 +58,13 @@ MAX_TOKENS = 128
 
 # Relative L2 limits for kernel vs Torch outputs, not per-element error bounds.
 _REL_L2_BAND = {"mxfp8_e4m3": 0.02, "mxfp8_e5m2": 0.02, "nvfp4": 0.06, "mxfp4": 0.06}
+
+
+@pytest.fixture(autouse=True)
+def ep_geometry(monkeypatch):
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    if world > NUM_EXPERTS:
+        monkeypatch.setitem(globals(), "NUM_EXPERTS", max(64, world))
 
 
 def _require_cuda() -> None:
@@ -380,7 +391,7 @@ def _torch_oracle(
     """Full-bank oracle for one rank's tokens over the layer's exact quant path."""
     if x_rank.shape[0] == 0:
         return torch.empty((0, HIDDEN), device=x_rank.device, dtype=torch.bfloat16)
-    import flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe as pkg
+    import flashinfer.moe_ep.shims.sm107.cutedsl_megamoe as pkg
 
     w13_interleaved = pkg.interleave_gate_up_16(
         w13.to(torch.float32), intermediate_size=INTERMEDIATE
@@ -788,5 +799,220 @@ def test_masked_nonfinite_scores_pooled_graph(kind, variant, combine, early, ikr
         if graph is not None:
             graph.reset()
         for layer in layers:
+            layer.destroy()
+        finalize_moe_ep_runtime(runtime)
+
+
+def _assert_collective_reference(actual, expected, kind):
+    import torch.distributed as dist
+
+    from tests.moe_ep.sm107_test_utils import assert_reference
+
+    failure = None
+    try:
+        assert_reference(actual, expected, kind)
+    except AssertionError as error:
+        failure = str(error)
+    failed = torch.tensor(int(failure is not None), device="cuda", dtype=torch.int32)
+    dist.all_reduce(failed, op=dist.ReduceOp.MAX)
+    assert not failed.item(), failure or "reference failed on another rank"
+
+
+@pytest.mark.gpu_2
+@pytest.mark.arch_rubin
+@pytest.mark.parametrize("family", ["inference", "genphase"])
+@pytest.mark.parametrize(
+    "kind,quantize_input,eplb",
+    [("mxfp4_mxfp8", True, False)]
+    + [
+        (kind, quantize_input, True)
+        for kind in ("nvfp4", "mxfp4_mxfp8", "mxfp4", "mxfp8_e4m3", "mxfp8_e5m2")
+        for quantize_input in (True, False)
+    ],
+)
+def test_transformed_expert_updates_in_captured_graph(
+    kind, family, quantize_input, eplb, monkeypatch
+):
+    """Replicate experts into physical slots and update their captured weights."""
+    import torch.distributed as dist
+
+    from flashinfer.moe_ep import EplbRouting, PrequantizedMoEWeights
+    from flashinfer.moe_ep.core.validation.common import MoEEpConfigError
+    from tests.moe_ep.sm107_test_utils import canonical_reference, quantize, weight_pack
+
+    rank, world = _launcher_ranks()
+    if world < 2:
+        pytest.skip("requires torchrun with at least two ranks")
+    if eplb:
+        monkeypatch.setenv("FLASHINFER_SM107_MEGA_CHECK_ROUTES", "0")
+        monkeypatch.setenv("FLASHINFER_MEGA_FUSED_STAGE", "1")
+    # Keep the same replicated expert bank at every EP width.
+    for name, value in dict(
+        HIDDEN=512,
+        INTERMEDIATE=256,
+        NUM_EXPERTS=64,
+        TOP_K=4,
+        NUM_TOKENS=16,
+        MAX_TOKENS=32,
+    ).items():
+        monkeypatch.setitem(globals(), name, value)
+    bootstrap = BootstrapConfig(rank=rank, world_size=world)
+    ensure_moe_ep_cuda_device(bootstrap)
+    cfg = _megakernel_config(
+        kind,
+        kernel_variant=family,
+        apply_routing_weights_before_fc2=False,
+        **(
+            dict(cluster_shape_mn=(4, 1), fc2_use_bulk=True)
+            if family == "genphase"
+            else {}
+        ),
+    )
+    kernel = create_mega_kernel(cfg)
+    runtime = bootstrap_moe_ep_runtime(
+        bootstrap, kernel.runtime_requirements(bootstrap)
+    )
+    layer = None
+    graph = None
+    try:
+        w13, w2, x, _, scores = _global_problem(world)
+        logical_experts = NUM_EXPERTS // 2
+        ids = (
+            torch.arange(world * NUM_TOKENS * TOP_K, device="cuda").reshape(
+                world, NUM_TOKENS, TOP_K
+            )
+            % logical_experts
+        )
+        count = NUM_EXPERTS // world
+        local = slice(rank * count, (rank + 1) * count)
+        fleet = FleetParams(
+            num_experts=NUM_EXPERTS,
+            max_tokens_per_rank=MAX_TOKENS,
+            token_hidden_size=HIDDEN,
+        )
+
+        def prepare(a, b):
+            pack, _, _ = weight_pack(a, b, kind)
+            local_pack = PrequantizedMoEWeights(
+                *(
+                    getattr(pack, name)[local]
+                    for name in ("w13", "w2", "w13_scale", "w2_scale")
+                )
+            )
+            return pack, kernel.preprocess_weights(local_pack, fleet)
+
+        original_pack, transformed = prepare(w13, w2)
+        replica_w13 = torch.cat((w13[:logical_experts], w13[:logical_experts]))
+        replica_w2 = torch.cat((w2[:logical_experts], w2[:logical_experts]))
+        replica_pack, replica_weights = prepare(replica_w13, replica_w2)
+        changed_w2 = replica_w2.clone()
+        changed_w2[logical_experts:] *= 0.5
+        changed_pack, changed_weights = prepare(replica_w13, changed_w2)
+        pointers = tuple(t.data_ptr() for pair in transformed for t in pair)
+        layer = MoEEpLayer(
+            bootstrap=BootstrapConfig(
+                rank=rank, world_size=world, auto_bootstrap=False
+            ),
+            fleet_params=fleet,
+            weights=None,
+            backend=MegaConfig(
+                megakernel=cfg,
+                transformed_weights=transformed,
+                quantize_input=quantize_input,
+            ),
+        )
+        transformed = layer.get_transformed_weights()
+        rows = 0 if eplb and family == "inference" and rank == 0 else NUM_TOKENS
+        activations = x[rank, :rows].clone()
+        xq, sf = quantize(activations, kind)
+        t = MoEEpTensors(
+            activations if quantize_input else xq,
+            ids[rank, :rows].clone(),
+            scores[rank, :rows].clone(),
+            scales=None if quantize_input else sf,
+        )
+        physical_ids = t.topk_ids.clone() if eplb else t.topk_ids
+        eplb_routing = None
+        if eplb:
+            physical = torch.arange(logical_experts, device="cuda", dtype=torch.int64)
+            eplb_routing = EplbRouting(
+                logical_to_physical_map=torch.stack((physical, physical), dim=1),
+                logical_replica_count=torch.ones_like(physical),
+                expert_load=torch.zeros(NUM_EXPERTS, dtype=torch.int32, device="cuda"),
+                should_record=torch.tensor(False, device="cuda"),
+                num_unpadded_tokens=torch.tensor(
+                    rows, dtype=torch.int32, device="cuda"
+                ),
+            )
+            for flag, value in (
+                ("FLASHINFER_MEGA_FUSED_STAGE", "0"),
+                ("FLASHINFER_SM107_MEGA_CHECK_ROUTES", "1"),
+            ):
+                with monkeypatch.context() as env:
+                    env.setenv(flag, value)
+                    with pytest.raises(
+                        MoEEpConfigError, match="requires fixed SM107 fused"
+                    ):
+                        layer.forward(t, eplb_routing=eplb_routing)
+        layer.warmup(t, eplb_routing=eplb_routing)
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=torch.cuda.Stream()):
+            output = layer.forward(t, eplb_routing=eplb_routing)
+
+        def replay(pack):
+            if eplb_routing is not None:
+                eplb_routing.expert_load.zero_()
+            dist.barrier()
+            graph.replay()
+            torch.cuda.synchronize()
+            reference = torch.empty_like(output)
+            if rows:
+                reference = canonical_reference(
+                    xq, sf, physical_ids, t.topk_weights, pack, kind, early=False
+                )
+            _assert_collective_reference(output, reference, kind)
+            if eplb_routing is not None:
+                load = torch.zeros_like(eplb_routing.expert_load)
+                if eplb_routing.should_record.item():
+                    live = eplb_routing.num_unpadded_tokens.item()
+                    load = torch.bincount(
+                        physical_ids[:live].flatten(), minlength=NUM_EXPERTS
+                    ).to(torch.int32)
+                bad_load = (load != eplb_routing.expert_load).any().to(torch.int32)
+                dist.all_reduce(bad_load, op=dist.ReduceOp.MAX)
+                assert not bad_load.item()
+                physical_output = layer.forward(replace(t, topk_ids=physical_ids))
+                _assert_collective_reference(output, physical_output, kind)
+
+        if eplb_routing is not None:
+            eplb_routing.should_record.fill_(True)
+        replay(original_pack)
+        baseline = output.clone()
+        physical_ids[::2].add_(logical_experts)
+        for pack, replacement in (
+            (replica_pack, replica_weights),
+            (changed_pack, changed_weights),
+        ):
+            for dst_pair, src_pair in zip(transformed, replacement, strict=True):
+                for dst, src in zip(dst_pair, src_pair, strict=True):
+                    dst.view(torch.uint8).copy_(src.view(torch.uint8))
+            assert tuple(v.data_ptr() for pair in transformed for v in pair) == pointers
+            if eplb_routing is not None:
+                # The multiplicative hash is odd, so even rows choose replica 0.
+                eplb_routing.logical_to_physical_map[:, 0].copy_(
+                    physical + logical_experts
+                )
+                eplb_routing.logical_replica_count.fill_(2)
+                eplb_routing.num_unpadded_tokens.fill_(max(0, rows - 3))
+                eplb_routing.should_record.fill_(pack is replica_pack)
+            replay(pack)
+            _assert_collective_reference(output[1::2], baseline[1::2], kind)
+            if pack is replica_pack:
+                _assert_collective_reference(output, baseline, kind)
+    finally:
+        if graph is not None:
+            graph.reset()
+        if layer is not None:
             layer.destroy()
         finalize_moe_ep_runtime(runtime)

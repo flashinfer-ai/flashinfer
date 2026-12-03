@@ -140,10 +140,81 @@ def build_group_tables(
     cute.arch.sync_warp()
 
 
+@cute.jit
+def build_group_tables_dual(
+    counts: cute.Tensor,
+    E: Int32,
+    cluster_rows: cutlass.Constexpr,
+    s_off: cute.Tensor,
+    s_pre: cute.Tensor,
+    s_off_pad: cute.Tensor,
+    pad_align: cutlass.Constexpr,
+    off_align: cutlass.Constexpr = 1,
+):
+    """``build_group_tables`` twice in one pass: ``s_off`` the exclusive prefix of ``counts`` rounded up to ``off_align``
+    rows, ``s_off_pad`` the same prefix rounded up to ``pad_align`` rows (the scale-factor positions), ``s_pre`` the
+    exclusive prefix of ``ceil(counts[e] / cluster_rows)``; entries ``e > E`` the totals. The same integers as the two
+    scans, one set of loads and one shuffle tree of three running sums."""
+    lane = cute.arch.lane_idx()
+    loc_o = cute.make_rmem_tensor((PER_LANE,), Int32)
+    loc_p = cute.make_rmem_tensor((PER_LANE,), Int32)
+    loc_b = cute.make_rmem_tensor((PER_LANE,), Int32)
+    for i in cutlass.range_constexpr(PER_LANE):
+        e = lane * PER_LANE + i
+        c = Int32(0)
+        if e < E:
+            c = counts[e]
+        loc_o[i] = c
+    sum_o = Int32(0)
+    sum_p = Int32(0)
+    sum_b = Int32(0)
+    for i in cutlass.range_constexpr(PER_LANE):
+        c = loc_o[i]
+        loc_o[i] = sum_o
+        loc_p[i] = sum_p
+        loc_b[i] = sum_b
+        if cutlass.const_expr(off_align > 1):
+            sum_o = sum_o + ((c + Int32(off_align - 1)) // Int32(off_align)) * Int32(
+                off_align
+            )
+        else:
+            sum_o = sum_o + c
+        sum_p = sum_p + ((c + Int32(pad_align - 1)) // Int32(pad_align)) * Int32(
+            pad_align
+        )
+        sum_b = sum_b + (c + Int32(cluster_rows - 1)) // Int32(cluster_rows)
+    inc_o = sum_o
+    inc_p = sum_p
+    inc_b = sum_b
+    for sh in cutlass.range_constexpr(5):
+        oo = cute.arch.shuffle_sync_up(inc_o, offset=1 << sh)
+        op = cute.arch.shuffle_sync_up(inc_p, offset=1 << sh)
+        ob = cute.arch.shuffle_sync_up(inc_b, offset=1 << sh)
+        if lane >= (1 << sh):
+            inc_o = inc_o + oo
+            inc_p = inc_p + op
+            inc_b = inc_b + ob
+    base_o = inc_o - sum_o
+    base_p = inc_p - sum_p
+    base_b = inc_b - sum_b
+    for i in cutlass.range_constexpr(PER_LANE):
+        e = lane * PER_LANE + i
+        s_off[e] = base_o + loc_o[i]
+        s_off_pad[e] = base_p + loc_p[i]
+        s_pre[e] = base_b + loc_b[i]
+    if lane == 31:
+        s_off[MAX_E] = inc_o
+        s_off_pad[MAX_E] = inc_p
+        s_pre[MAX_E] = inc_b
+    cute.arch.sync_warp()
+
+
 class GroupScheduler:
     """Persistent walk over the cluster tiles of all groups. ``cluster_rows`` = CTA tile rows x cluster M (the rows one
     cluster tile covers), ``cn`` = cluster N, ``raster_m``: m-blocks fastest inside a group (consecutive clusters share
-    the expert's B tile) or n-tiles fastest."""
+    the expert's B tile) or n-tiles fastest; ``branchless``: the tile decode runs unconditionally with its index and
+    block count clamped (the promoted bodies' placement, whose register-tight epilogues would spill around a branch), else
+    inside a branch on the tile count (the other bodies' code, unchanged)."""
 
     def __init__(
         self,
@@ -160,8 +231,10 @@ class GroupScheduler:
         cta_m_in_cluster,
         cta_n_in_cluster,
         raster_m,
+        branchless=False,
     ):
         self.s_off, self.s_pre, self.counts = s_off, s_pre, counts
+        self.branchless = branchless
         self.E, self.n_tiles, self.total, self.stride, self.linear = (
             Int32(E),
             Int32(n_tiles),
@@ -206,6 +279,7 @@ class GroupScheduler:
             self.cta_m_in_cluster,
             self.cta_n_in_cluster,
             self.raster_m,
+            self.branchless,
         )
 
     @staticmethod
@@ -222,10 +296,11 @@ class GroupScheduler:
         raster_m: cutlass.Constexpr,
         cta_m_in_cluster,
         cta_n_in_cluster,
+        branchless: cutlass.Constexpr = False,
     ):
         """After ``build_group_tables`` and a CTA barrier. The linear index starts at the cluster's index in the grid and
         advances by the number of clusters. ``counts`` (global) gives the group's real end for the store mask (``s_off``
-        may be padded)."""
+        may be padded). ``branchless``: the promoted bodies' decode placement (the same integers)."""
         n_tiles = (N + Int32(tn * cn - 1)) // Int32(tn * cn)
         total = s_pre[MAX_E] * n_tiles
         cid = cute.arch.cluster_idx()
@@ -246,21 +321,20 @@ class GroupScheduler:
             cta_m_in_cluster,
             cta_n_in_cluster,
             raster_m,
+            branchless,
         )
 
     @cute.jit
     def get_current_work(self) -> GroupWorkTile:
         valid = self.linear < self.total
-        e = Int32(0)
-        row0 = Int32(0)
-        row_end = Int32(0)
-        n_tile = Int32(0)
-        # no cluster tile at all (every count zero: every slot dropped, or an expert-parallel rank without a local hit):
-        # the tile is invalid before the decode, whose last group would have no row blocks to divide by
-        if self.total > Int32(0):
+        if cutlass.const_expr(self.branchless):
+            # the promoted bodies' placement: the decode runs unconditionally (a branch around it would hold its outputs
+            # live across the consumer's whole tile, a spill for the register-tight promotion epilogues); with no cluster
+            # tile at all the clamped index decodes the last group, whose block count is clamped to one so nothing divides
+            # by zero; the tile is invalid and nothing reads its fields
             L = cutlass.min(self.linear, self.total - Int32(1))
+            L = cutlass.max(L, Int32(0))
             blk = L // self.n_tiles
-            # largest e with s_pre[e] <= blk, e in [0, E)
             lo = Int32(0)
             hi = self.E - Int32(1)
             while lo < hi:
@@ -271,7 +345,7 @@ class GroupScheduler:
                     hi = mid - Int32(1)
             e = lo
             local = L - self.s_pre[e] * self.n_tiles
-            mb = self.s_pre[e + Int32(1)] - self.s_pre[e]
+            mb = cutlass.max(self.s_pre[e + Int32(1)] - self.s_pre[e], Int32(1))
             m_block = Int32(0)
             n_block = Int32(0)
             if cutlass.const_expr(self.raster_m):
@@ -281,10 +355,43 @@ class GroupScheduler:
                 n_block = local % self.n_tiles
                 m_block = local // self.n_tiles
             row0 = self.s_off[e] + m_block * Int32(self.cluster_rows)
-            row_end = (
-                self.s_off[e] + self.counts[e]
-            )  # the real end: rows past it belong to the padding or to other groups
+            row_end = self.s_off[e] + self.counts[e]
             n_tile = n_block * Int32(self.cn) + self.cta_n_in_cluster
+        else:
+            e = Int32(0)
+            row0 = Int32(0)
+            row_end = Int32(0)
+            n_tile = Int32(0)
+            # no cluster tile at all (every count zero: every slot dropped, or an expert-parallel rank without a local
+            # hit): the tile is invalid before the decode, whose last group would have no row blocks to divide by
+            if self.total > Int32(0):
+                L = cutlass.min(self.linear, self.total - Int32(1))
+                blk = L // self.n_tiles
+                # largest e with s_pre[e] <= blk, e in [0, E)
+                lo = Int32(0)
+                hi = self.E - Int32(1)
+                while lo < hi:
+                    mid = (lo + hi + Int32(1)) // Int32(2)
+                    if self.s_pre[mid] <= blk:
+                        lo = mid
+                    else:
+                        hi = mid - Int32(1)
+                e = lo
+                local = L - self.s_pre[e] * self.n_tiles
+                mb = self.s_pre[e + Int32(1)] - self.s_pre[e]
+                m_block = Int32(0)
+                n_block = Int32(0)
+                if cutlass.const_expr(self.raster_m):
+                    m_block = local % mb
+                    n_block = local // mb
+                else:
+                    n_block = local % self.n_tiles
+                    m_block = local // self.n_tiles
+                row0 = self.s_off[e] + m_block * Int32(self.cluster_rows)
+                row_end = (
+                    self.s_off[e] + self.counts[e]
+                )  # the real end: rows past it belong to the padding or to other groups
+                n_tile = n_block * Int32(self.cn) + self.cta_n_in_cluster
         return GroupWorkTile(valid, e, row0, row_end, n_tile)
 
     @cute.jit

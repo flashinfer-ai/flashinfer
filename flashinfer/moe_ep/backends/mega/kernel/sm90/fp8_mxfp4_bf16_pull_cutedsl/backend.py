@@ -74,15 +74,19 @@ class Sm90PullMxfp4MegaKernelBackend(MegaKernelBackend):
     _validate_forward_inputs = staticmethod(validate_sm90_mxfp4_forward_inputs)
 
     def _frontend_function(self, template: str):
-        from ......kernel_src.sm90 import pull_style_cutedsl_megakernel as pkg
+        from flashinfer.moe_ep.shims.sm90 import cutedsl_megamoe as pkg
 
         return getattr(pkg, template.format(self._frontend_format))
 
     def _format_config_kwargs(self) -> dict[str, Any]:
-        return {"compact_pull_buffer": self._kernel_config.compact_pull_buffer}
+        k = self._kernel_config
+        return {
+            "compact_pull_buffer": k.compact_pull_buffer,
+            "fc2_act_scale_k": k.fc2_act_scale_k,
+        }
 
     def _knob_resolver_kwargs(self) -> dict[str, Any]:
-        return {}
+        return {"fc2_act_scale_k": self._kernel_config.fc2_act_scale_k}
 
     def _staging_kwargs(self) -> dict[str, Any]:
         return {}

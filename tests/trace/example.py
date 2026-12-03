@@ -31,11 +31,13 @@ Results:
 - We would get these example json files under fi_trace_out directory:
 qsa_forward_h12_kv1_d256.json
 qsa_indexed_forward_h12_kv1_d256.json
+qsa_sparse_paged_attention_nvfp4_h12_kv1_d256_ps16.json
 alphamoe_fused_router_e512_k8_bm16_shared0.json
 alphamoe_nvfp4_aligned_moe_topk2_e4_h256_n256_bm8.json
 bmm_mxfp8_N128_K128.json
 cute_dsl_fused_moe_bf16_h2048_e128_topk8.json
 cute_dsl_fused_moe_topk2_e3_h768.json
+decode_cp_a2a_lse_reduce_tokens_d512.json
 dsv41_fp4_quantize_pack_sparse_mla_cache_3d_hnd_ps8.json
 dsv41_fp4_quantize_pack_sparse_mla_cache_3d_nhd_ps8.json
 dsv41_fp4_quantize_append_sparse_mla_cache_2d_hnd_ps8.json
@@ -66,12 +68,15 @@ gdn2_prefill_qk4_v8_d128.json
 gdp_prefill_n2_qk4_v8_d128.json
 sdsa_gather_key_sample_page_size64_dim128.json
 sdsa_group_union_masks_top_k2048.json
+sdsa_gather_nvfp4_kv_cache_by_position_heads1_ps64_pd128_sd16_k512_one1_cd512_sides2.json
+sdsa_compact_nvfp4_kv_cache_heads1_ps64_pd128_sd16_k512_one1_cd512_sides2.json
 recurrent_kda_q8_v16_d128.json
 packed_kda_decode_h12_d128.json
 fused_kda_decode_h12_d128.json
 packed_fused_kda_decode_t3_h12_d128.json
 gemm_bf16_N256_K7168.json
 gemm_bf16_N4096_K4096.json
+gemm_tf32_N256_K8192.json
 gemm_fp4_N2048_K7168_block_size16.json
 gemm_fp8_N1536_K7168.json
 mm_bf16_fp8_N4096_K4096.json
@@ -118,6 +123,7 @@ prims_ts_decode_wrapper_tuple_encoded_page4_multi_q_causal_sq4_maxq4_maxk2048_wl
 prims_ts_decode_wrapper_tuple_encoded_page4_multi_q_causal_plan_seq_lens_sq4_maxq4_maxk2048_wl-1_pf1_um1_h32_kv4_d128_sps4_ps32.json
 prims_ts_decode_mla_one_shot_h128_d_qk576_ckv512_kpe64_ps32_sq4.json
 prims_ts_decode_mla_one_shot_h128_d_qk576_ckv512_kpe64_ps32_sq4_scales_tf.json
+prims_ts_decode_mla_one_shot_cp8_i128_h128_d_qk576_ckv512_kpe64_ps32_sq4.json
 prims_ts_decode_mla_wrapper_causal_maxq4_maxk2048_h128_d_qk576_ckv512_kpe64_ps32_sq4.json
 mm_bf16_fp4_cudnn_N2048_K7168_block_size16.json
 mm_bf16_fp4_cute_dsl_N2048_K7168_block_size16.json
@@ -181,6 +187,7 @@ top_k_varlen_n4096_k512.json
 top_k_varlen_n8192_k1024.json
 top_p_sampling_v128256.json
 top_p_sampling_v151936.json
+trtllm_batch_decode_mla_sparse_h64_d_qk576_ckv512_kpe64_nope192_ps32_topk2048.json
 trtllm_bf16_moe_topk2_e8_h1024_i512.json
 trtllm_bf16_routed_moe_topk2_e8_h1024.json
 trtllm_fp4_block_scale_routed_moe_topk2_e8_h1024_act3.json
@@ -207,6 +214,7 @@ are only generated on SM120/SM121 GPUs.
 trtllm_batch_decode_block_sparse_h16_kv2_d128_ps16.json requires SM100/SM103 GPUs.
 trtllm_batch_decode_token_sparse_h16_kv1_d256_ps1_topk512.json requires SM100/SM103 GPUs.
 trtllm_gen_routing_e256_k8_t8.json requires SM100/SM103/SM120/SM121 GPUs.
+qsa_sparse_paged_attention_nvfp4_h12_kv1_d256_ps16.json requires SM80 through SM90 GPUs.
 top_k_varlen_n4096_k512.json (windowed prefill mode, gvr_2) requires SM100/SM103/SM107 GPUs.
 """
 
@@ -237,7 +245,7 @@ import flashinfer.gemm
 import flashinfer.kda_decode
 import flashinfer.norm
 import flashinfer.sampling
-from flashinfer.attention.prims_ts.block_sparse import (
+from flashinfer.attention.prims_ts.variants.block_sparse import (
     BlockSparsePagedTSWrapper,
     BlockSparseTSWrapper,
     block_sparse_attention,
@@ -251,6 +259,7 @@ from flashinfer.cake_minimax_h3 import (
 from flashinfer.comm import (
     PcieIpcAllGatherWorkspace,
     PcieIpcReduceScatterWorkspace,
+    decode_cp_a2a_lse_reduce,
 )
 from flashinfer.decode import BatchDecodeWithPagedKVCacheWrapper
 from flashinfer.fi_trace import fi_trace
@@ -292,6 +301,20 @@ batch_decode_with_kv_cache_mla_swa.fi_trace(
     sm_scale=0.0625,
 )
 WORKSPACE = 128 * 1024 * 1024  # 128 MB
+
+# DCP schema tracing needs tensor metadata, not a collective workspace.
+fi_trace(
+    decode_cp_a2a_lse_reduce,
+    partial_o=torch.empty((4, 8, 2, 512), dtype=torch.bfloat16, device="meta"),
+    partial_lse=torch.empty((4, 8, 2), dtype=torch.float32, device="meta"),
+    workspace=torch.empty(16, dtype=torch.uint8, device="meta"),
+    cp_rank=0,
+    cp_size=8,
+    lse_mode="base2",
+    mask=torch.empty(4, dtype=torch.bool, device="meta"),
+    save_dir=SAVE_DIR,
+)
+
 
 # PCIe traces need only world_size and tensor metadata, not an IPC allocation
 # or peer GPUs. Real collective execution must construct the workspace normally.
@@ -557,6 +580,52 @@ def example_qsa():
 example_qsa()
 
 
+def example_qsa_sparse_paged_attention():
+    if torch.cuda.get_device_capability(device)[0] not in (8, 9):
+        print("Skipping QSA sparse paged attention example: requires SM80 through SM90")
+        return
+    rows, num_blocks, page_size, width = 4, 8, 16, 64
+    q = torch.randn(rows, 12, 256, dtype=torch.bfloat16, device=device)
+    # NVFP4 cache: packed E2M1 bytes and one E4M3 block scale per 16 dims.
+    k_cache = torch.randint(
+        0, 256, (num_blocks, page_size, 1, 128), dtype=torch.uint8, device=device
+    )
+    v_cache = torch.randint_like(k_cache, 0, 256)
+    k_sf, v_sf = (
+        torch.rand(num_blocks, page_size, 1, 16, device=device).to(torch.float8_e4m3fn)
+        for _ in range(2)
+    )
+    tokens = torch.arange(width, dtype=torch.int32, device=device)
+    logical_indices = torch.cat(
+        [
+            tokens.expand(rows, width),
+            torch.full((rows, 1), width, dtype=torch.int32, device=device),
+        ],
+        dim=1,
+    ).contiguous()
+    block_table = torch.arange(num_blocks, dtype=torch.int32, device=device).unsqueeze(
+        0
+    )
+    token_to_req = torch.zeros(rows, dtype=torch.int32, device=device)
+    flashinfer.qsa_sparse_paged_attention(
+        q,
+        k_cache,
+        v_cache,
+        logical_indices,
+        block_table,
+        token_to_req,
+        False,
+        k_scale=1.0,
+        v_scale=1.0,
+        output_gate=torch.randn_like(q),
+        k_sf=k_sf,
+        v_sf=v_sf,
+    )
+
+
+example_qsa_sparse_paged_attention()
+
+
 def example_dsv41_fp4_cache():
     from flashinfer.mla import (
         dsv41_fp4_quantize_append_sparse_mla_cache,
@@ -750,6 +819,13 @@ for N, K in ((4096, 4096), (256, 7168)):
     ).T  # [K, N] column-major; b.T is contiguous
     with contextlib.suppress(Exception):
         flashinfer.mm_bf16(a, b, backend="auto")
+
+# ── GEMM tf32 ─────────────────────────────────────────────────────────────────
+# MoE router logits with fp32 weights (256 experts x 8192 hidden), M tokens.
+a = torch.randn(16, 8192, dtype=torch.float32, device=device)
+b = torch.randn(256, 8192, dtype=torch.float32, device=device).T  # [K, N] col-major
+with contextlib.suppress(Exception):
+    flashinfer.mm_tf32(a, b)
 
 # ── W8A16 FP8 GEMM (bf16 activation, e4m3 weight [N, K], per-tensor scale) ────
 # Trace is dumped before kernel launch; suppress Hopper/Blackwell-only failures.
@@ -2852,13 +2928,13 @@ with contextlib.suppress(Exception):
 # reusable-wrapper public surfaces (SM100/SM103 only).
 for _pts_semantic_PS in (32, 4):
     with contextlib.suppress(Exception):
-        from flashinfer.attention.prims_ts.decode import (
+        from flashinfer.attention.prims_ts.variants.decode import (
             BatchDecodePagedTSWrapper as _PrimTSDecodeWrapper,
         )
-        from flashinfer.attention.prims_ts.decode import (
+        from flashinfer.attention.prims_ts.variants.decode import (
             batch_decode_with_paged_kv_cache as _attention_ts_decode,
         )
-        from flashinfer.attention.prims_ts.decode import (
+        from flashinfer.attention.prims_ts.variants.decode import (
             get_prims_ts_batch_decode_workspace_size as _prims_ts_fmha_ws_size,
         )
 
@@ -2990,13 +3066,13 @@ for _pts_semantic_PS in (32, 4):
 # PrimTS MLA decode: the same causal SQ4 contract through all three public
 # surfaces (SM100/SM103 only).
 with contextlib.suppress(Exception):
-    from flashinfer.attention.prims_ts.mla_decode import (
+    from flashinfer.attention.prims_ts.variants.mla_decode import (
         BatchMLADecodePagedTSWrapper as _PrimTSMLADecodeWrapper,
     )
-    from flashinfer.attention.prims_ts.mla_decode import (
+    from flashinfer.attention.prims_ts.variants.mla_decode import (
         batch_mla_decode_with_paged_kv_cache as _attention_ts_mla_decode,
     )
-    from flashinfer.attention.prims_ts.mla_decode import (
+    from flashinfer.attention.prims_ts.variants.mla_decode import (
         get_prims_ts_batch_mla_decode_workspace_size as _prims_ts_mla_ws_size,
     )
 
@@ -3024,6 +3100,23 @@ with contextlib.suppress(Exception):
         _pmla_num_pages, dtype=torch.int32, device=device
     ).reshape(_pmla_B, _pmla_pages_per_request)
     _pmla_seq_lens = torch.full((_pmla_B,), _pmla_SK, dtype=torch.int32, device=device)
+
+    _attention_ts_mla_decode.fi_trace(
+        save_dir=SAVE_DIR,
+        query=_pmla_q,
+        kv_cache=_pmla_cache,
+        block_tables=_pmla_block_tables,
+        seq_lens_kv=_pmla_seq_lens,
+        max_q_len=_pmla_SQ,
+        max_kv_len=_pmla_SK,
+        kv_lora_rank=_pmla_CKV,
+        qk_rope_head_dim=_pmla_KPE,
+        mask_type="causal",
+        cp_world=8,
+        cp_interleave_size=128,
+        cp_rank=0,
+        zero_empty_rows=True,
+    )
 
     _attention_ts_mla_decode(
         _pmla_q,
@@ -3766,6 +3859,48 @@ group_union_masks.fi_trace(
     num_keys=16384,
 )
 
+# Selected NVFP4 KV tokens to FP8 for token-sparse attention, from key positions.
+from flashinfer.sdsa.token_sparse import (
+    compact_nvfp4_kv_cache,
+    gather_nvfp4_kv_cache_by_position,
+)
+
+_nvfp4_kv = dict(
+    paged_kv_cache=tuple(
+        torch.empty(4, 1, 64, 128, dtype=torch.uint8) for _ in range(2)
+    ),
+    kv_cache_sf=tuple(
+        torch.empty(4, 1, 64, 16, dtype=torch.float8_e4m3fn) for _ in range(2)
+    ),
+    positions=torch.empty(2, 512, dtype=torch.int32),
+    block_table=torch.empty(2, 4, dtype=torch.int32),
+    out=torch.empty(1025, 1, 1, 512, dtype=torch.float8_e4m3fn),
+    block_tables=torch.empty(2, 2, 512, dtype=torch.int32),
+    seq_lens=torch.empty(2, dtype=torch.int32),
+)
+
+gather_nvfp4_kv_cache_by_position.fi_trace(
+    save_dir=SAVE_DIR,
+    requests=torch.arange(2, dtype=torch.int32),
+    requests_per_row=1,
+    **_nvfp4_kv,
+)
+
+compact_nvfp4_kv_cache.fi_trace(
+    save_dir=SAVE_DIR,
+    row_groups=torch.zeros(2, dtype=torch.int32),
+    group_requests=torch.zeros(1, dtype=torch.int32),
+    group_offsets=torch.zeros(1, dtype=torch.int64),
+    scratch=torch.empty(1155, dtype=torch.int32),
+    bitmap=torch.zeros(129, dtype=torch.int32),
+    max_keys=4096,
+    max_capacity=1024,
+    zero_row=1024,
+    group_base=0,
+    requests_per_row=1,
+    **_nvfp4_kv,
+)
+
 # ── SDSA (Simplified DSA) indexer ─────────────────────────────────────────────
 from flashinfer.sdsa import (
     gather_key_sample,
@@ -3851,3 +3986,38 @@ top_k_from_candidates.fi_trace(
     ranges=torch.empty(2, 256, dtype=torch.int32),
     top_keys=torch.empty(256, 2048, dtype=torch.int32),
 )
+
+
+# cuDNN token-sparse MLA: GLM geometry, physical token IDs, auto at 128 rows.
+def example_cudnn_sparse_mla():
+    from flashinfer.mla import trtllm_batch_decode_with_kv_cache_mla
+    from flashinfer.mla._cudnn_sparse import _get_sparse_attention_forward
+    from flashinfer.trace.templates.attention import (
+        trtllm_batch_decode_mla_sparse_trace,
+    )
+
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        return
+    if _get_sparse_attention_forward() is None:
+        return
+    inputs = trtllm_batch_decode_mla_sparse_trace.init(
+        batch_size=128,
+        q_len_per_request=1,
+        num_query_rows=128,
+        num_heads=64,
+        qk_nope_head_dim=192,
+        num_pages=128,
+        page_size=32,
+        sparse_mla_top_k=2048,
+        workspace_size=32 << 20,
+    )
+    inputs["workspace_buffer"].zero_()
+    inputs["bmm1_scale"] = 1 / 16
+    topk_lengths = inputs.pop("sparse_mla_top_k_lens")
+    trtllm_batch_decode_with_kv_cache_mla(**inputs, backend="auto")
+    trtllm_batch_decode_with_kv_cache_mla.fi_trace(
+        save_dir=SAVE_DIR, **inputs, sparse_mla_top_k_lens=topk_lengths
+    )
+
+
+example_cudnn_sparse_mla()
