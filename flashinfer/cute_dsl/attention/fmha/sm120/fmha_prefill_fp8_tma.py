@@ -1197,7 +1197,8 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
         :param uses_softmax_init_path: Select the cheaper update that bypasses
             merging prior state. The generic path is also correct for a first
             full tile because row state and O start at their neutral values.
-        :return: Register-resident P fragments and updated distributed state.
+        :return: Register-resident P fragments, updated distributed state, and
+            per-row-half FP32 fold scales.
         """
         o_regs = mma_params.o_regs
         softmax_scale_log2 = softmax_params.softmax_scale_log2
@@ -1315,8 +1316,8 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
                             )
 
             # Compute tile-local unscaled probabilities u_k = exp2((s_k - cur_max) * scale),
-            # then dynamically scale each row by 128 / max(sum(u_k), 0.5) before FP8
-            # quantization so E4M3FN preserves sharp/outlier distributions while guaranteeing
+            # then dynamically scale each row by 128 / ceil_pow2(max(sum(u_k), 0.5)) before
+            # FP8 quantization so E4M3FN preserves sharp/outlier distributions while guaranteeing
             # |sum(P_fp8 * V_fp8)| <= 60984 < 65504 in FP16 PV accumulation.
             exp_max = cur_max
             if cutlass.const_expr(is_masked_frontier_tile):
