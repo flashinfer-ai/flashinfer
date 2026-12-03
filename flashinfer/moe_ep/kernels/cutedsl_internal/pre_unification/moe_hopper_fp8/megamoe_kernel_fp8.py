@@ -68,6 +68,10 @@ try:
     from cutlass.cute import iket  # type: ignore
 except ImportError:  # pragma: no cover -- fallback for wheels without cute.iket
     from ..comm.iket_compat import iket
+from ..comm.grid_sync import software_grid_sync
+from ..hopper.rank_fold import RankFoldMixin
+from ..hopper.whole_token_return import WholeTokenReturnMixin
+from .heuristic_config import rank_source_stripe_rows, use_direct_training_return
 
 from .kernel_fp8_glu_fc12 import Sm90SwigluFp8Fc12Kernel
 from .kernel_fp8_glu_fc12_swapab import Sm90SwapABSwigluFp8Fc12Kernel
@@ -98,7 +102,7 @@ _MaxDispatchCtas = 1024
 # =============================================================================
 
 
-class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
+class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc12Kernel):
     """MegaMoE-complete fused dispatch + fc1 + fc2 + combine kernel."""
 
     def __init__(
@@ -131,6 +135,18 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
         hidden: int,
         fc2_in_kernel_topk_reduce: bool = False,
         apply_topk_in_fc1: bool = True,
+        rank_dedup: str = "off",
+        rank_return_dtype: str = "bf16",
+        balanced_rank_routes: bool = False,
+        rank_combine_min_copies: int = 3,
+        repair_rank_partials: bool = False,
+        warp_route_masks: bool = False,
+        repair_with_residual: bool = False,
+        whole_token_inference: bool = False,
+        whole_token_training: bool = False,
+        direct_whole_rows: bool = False,
+        training_direct_min_copies: Optional[int] = None,
+        rank_ragged_stripe_rows: int = 0,
         token_back_mode: Literal[
             "epi_warps", "standalone_warps", "reuse_dispatch_warps"
         ] = "epi_warps",
@@ -141,6 +157,9 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
         fc1_early_done_publish: bool = False,
         active_dispatch_warps: int = 1,
         compact_pull_buffer: bool = True,
+        dispatch_pull_depth: int = 1,
+        dispatch_pull_aux_tma: bool = True,
+        dispatch_pull_batch: bool = False,
         fold_producer_warps: bool = True,
         generate_c: bool = False,
         # Tail-split pair tasks (see fc1_fc2_fuse_sched); needs a 2-CTA token cluster.
@@ -148,6 +167,8 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
         # Bitwise-reproducible launches: launch-order-independent dispatch
         # slots + the separate TopkReduce (see the module docstring).
         deterministic: bool = False,
+        # Load-aware grouping; group_hint is the fallback (grouping_policy).
+        adaptive_grouping: bool = False,
         # Extra keyword arguments forwarded verbatim to the fused-fc12 base
         # class (used by the backward dGLU wrapper, e.g. ``dfc2_recompute``).
         **base_kwargs,
@@ -195,6 +216,7 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
             cluster_shape_mnk=cluster_shape_mnk,
             use_2cta_instrs=use_2cta_instrs,
             group_hint=group_hint,
+            adaptive_grouping=adaptive_grouping,
             token_padding_block=token_padding_block,
             sf_padding_block=sf_padding_block,
             load_balance_mode=load_balance_mode,
@@ -221,6 +243,13 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
             **base_kwargs,
         )
 
+        if getattr(self, "is_swap_ab", False):
+            token_tile = self.mma_tiler_mnk[1]
+            if token_padding_block % token_tile:
+                raise ValueError("Swap-AB token padding must be a multiple of token tile N.")
+            if self.fp8_scale_mode == "blockwise" and sf_padding_block % token_tile:
+                raise ValueError("Swap-AB blockwise SF padding must be a multiple of token tile N.")
+
         self.enable_token_comm = True
         self.fold_producer_warps = _fold
         self.token_back_standalone = token_back_mode == "standalone_warps"
@@ -232,8 +261,7 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
         self.epi_reg_cnt = 200 if self.token_back_standalone else 216
         if (
             not getattr(self, "is_swap_ab", False)
-            and self.wgmma_n_splits == 1
-            and not self.pingpong
+            and self.epilogue_warpgroup_count == 1
         ):
             self.epi_reg_cnt = 256
         self.token_back_reg_cnt = 32
@@ -374,8 +402,93 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
             # Only the active dispatch warps get a pull-buffer slot; the idle
             # slots would otherwise cost 3 * hidden_bytes of AB-stage SMEM.
             compact_pull_buffer=compact_pull_buffer,
+            dispatch_pull_depth=dispatch_pull_depth,
+            dispatch_pull_aux_tma=dispatch_pull_aux_tma,
+            dispatch_pull_batch=dispatch_pull_batch,
             deterministic_slots=self.deterministic,
         )
+
+        if rank_dedup not in ("off", "dispatch", "bf16", "both", "local_partials"):
+            raise ValueError(f"unknown rank dedup mode: {rank_dedup}")
+        if direct_whole_rows and not (whole_token_training and deterministic and rank_dedup == "both"):
+            raise ValueError("Direct training rows require deterministic whole-token combine")
+        if whole_token_training:
+            if (rank_dedup not in ("both", "local_partials") or rank_return_dtype != "bf16"
+                    or self.fp8_scale_mode != "blockwise"):
+                raise ValueError("Whole-token training requires blockwise FP8 and full BF16 rank combine")
+            if direct_whole_rows:
+                rank_combine_min_copies = num_topk
+                if generate_c:
+                    if not (balanced_rank_routes and apply_topk_in_fc1 and not is_swap_ab):
+                        raise ValueError("Direct forward rows require balanced non-SwapAB training with FC1 weights")
+                    training_direct_min_copies = num_topk
+            else:
+                rank_dedup = "local_partials"
+        if generate_c and rank_dedup == "both":
+            direct_return = balanced_rank_routes and deterministic and apply_topk_in_fc1 and (
+                training_direct_min_copies is not None or use_direct_training_return(
+                    max_tokens_per_rank, num_topk, world_size, self.num_experts_per_rank, hidden,
+                )
+            )
+            if direct_return and training_direct_min_copies is not None:
+                rank_combine_min_copies = training_direct_min_copies
+            if not direct_return:
+                rank_dedup = "local_partials"
+        self.guard_blockwise_scale_reads = whole_token_training and generate_c and not is_swap_ab
+        self.direct_rank_rows = rank_dedup in ("both", "bf16")
+        self.rank_dedup = rank_dedup != "off"
+        self.dedup_combine = rank_dedup in ("both", "bf16", "local_partials")
+        if rank_return_dtype not in ("bf16", "fp32"):
+            raise ValueError(f"Unsupported rank return dtype: {rank_return_dtype}")
+        self.dedup_partial_dtype = (
+            cutlass.Float32 if rank_return_dtype == "fp32" and rank_dedup != "bf16" else cutlass.BFloat16
+        )
+        self.whole_token_return = whole_token_training or (
+            training_direct_min_copies == num_topk == 6 and self.direct_rank_rows
+            and self.dedup_combine and self.dedup_partial_dtype is cutlass.BFloat16
+            and apply_topk_in_fc1 and deterministic and generate_c and balanced_rank_routes
+        )
+        if whole_token_inference:
+            if not (rank_dedup == "both" and rank_return_dtype == "bf16"
+                    and not generate_c and apply_topk_in_fc1 and balanced_rank_routes
+                    and rank_combine_min_copies == num_topk):
+                raise ValueError("Whole-token inference requires BF16 return of complete routed groups")
+            self.whole_token_return = True
+        self.receiver_repairs = repair_rank_partials and not self.whole_token_return
+        self.warp_route_masks = self.receiver_repairs and warp_route_masks
+        self.repair_with_residual = self.receiver_repairs and repair_with_residual
+        if self.receiver_repairs and not (
+            self.dedup_combine and self.dedup_partial_dtype is cutlass.BFloat16
+            and self.fp8_scale_mode == "blockwise" and apply_topk_in_fc1
+        ):
+            raise ValueError("Rank partial repair requires blockwise FP8, BF16 combine and preweighted expert rows")
+        if self.rank_dedup:
+            if rank_ragged_stripe_rows not in (0, 1, 2, 4):
+                raise ValueError("rank_ragged_stripe_rows must be 0, 1, 2 or 4")
+            self.token_comm.ragged_stripe_rows = (
+                rank_ragged_stripe_rows if self.dedup_combine and not self.deterministic else 0
+            )
+            self.token_comm.peer_stripe_rows = (
+                rank_source_stripe_rows(
+                    self.max_tokens_per_rank, self.num_topk, self.world_size,
+                    self.num_total_experts, self.hidden, self.intermediate_downproj,
+                )
+                if self.dedup_combine and not self.deterministic else 0
+            )
+            # One FP32 partial fits in the same wire bytes as two BF16 expert rows.
+            if rank_combine_min_copies not in (3, 4, 5) and not self.whole_token_return:
+                raise ValueError("rank_combine_min_copies must be 3, 4 or 5")
+            self.token_comm.combine_min_copies = 1 if rank_dedup == "local_partials" else rank_combine_min_copies
+            self.token_comm.publish_repair_bound = self.receiver_repairs and self.dedup_combine
+            self.token_comm.publish_repair_residual = self.repair_with_residual
+            self.token_comm.dedup_combine = self.dedup_combine
+            self.token_comm.dedup_partial_dtype = self.dedup_partial_dtype
+            if ((token_back_mode != "reuse_dispatch_warps" and (self.dedup_combine or token_back_mode != "epi_warps"))
+                    or fc2_in_kernel_topk_reduce or hidden % 128
+                    or not 1 <= num_topk <= 32 or world_size > 32):
+                raise ValueError("rank dedup requires reused dispatch warps, "
+                                 "hidden aligned to 128, and topk/world size <= 32")
+            self.token_comm.dedup_score_in_fc1 = apply_topk_in_fc1 or (rank_dedup == "local_partials" and not generate_c)
 
         # Region layout (same call drives both get_workspace_sizes() and the
         # __call__ partition).
@@ -411,13 +524,13 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
         """SMEM for dispatch pull mbarriers, expert scratch, and token buffer.
 
         Must match ``TokenInPullTokenBackPush.extra_smem_storage_class``:
-        ``pull_mbar[Int64, 4] + smem_expert_count[Int32, token_comm.smem_expert_count_slots]
+        ``pull_mbar[Int64, token_comm.num_pull_barriers] + smem_expert_count[Int32, token_comm.smem_expert_count_slots]
         + pull_buffer[Uint8, token_comm.pull_buffer_bytes()]`` (one slot per
         *active* dispatch warp with ``compact_pull_buffer``).
         Standalone token-back adds ``tb_pull_mbar[Int64, 4]`` and
         ``tb_pull_buffer[Uint8, 4 * tb_chunk_bytes]``.
         """
-        pull_mbar_bytes = _DispatchWarpCount * 8
+        pull_mbar_bytes = self.token_comm.num_pull_barriers * 8
         expert_count_bytes = self.token_comm.smem_expert_count_slots * 4
         pull_buffer_bytes = self.token_comm.pull_buffer_bytes()
         total = (
@@ -461,6 +574,13 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
         pool_sf_capacity = (
             (pool_token_capacity // token_padding_block) * sf_padding_block
         )
+        # Data and SF expert segments may have different padding. Bound the
+        # SF plane independently when one data block spans several SF blocks.
+        sf_raw = (
+            self.max_tokens_per_rank * self.num_topk * self.world_size
+            + num_experts_per_rank * (sf_padding_block - 1)
+        )
+        pool_sf_capacity = max(pool_sf_capacity, _round_up(sf_raw, sf_padding_block))
         pool_task_tile_capacity = (
             (pool_token_capacity + cluster_tile_tokens - 1) // cluster_tile_tokens
             + num_experts_per_rank
@@ -611,6 +731,15 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
                 )
             )
 
+        if self.dedup_combine:
+            # Per-dispatch-CTA compact stream; no cross-CTA queue atomics.
+            specs.append(_RegionSpec("merge_list", cutlass.Int32,
+                                     (self.world_size*self.max_tokens_per_rank*self.num_topk + _MaxDispatchCtas * self.token_comm.active_dispatch_warps,), 16))
+        if self.rank_dedup:
+            specs.append(_RegionSpec("rank_routes", cutlass.Int32,
+                                     (2 * self.world_size * self.max_tokens_per_rank * self.num_topk, 3), 16))
+        if self.direct_rank_rows:
+            specs.append(_RegionSpec("rank_row_addresses", cutlass.Int64, (pool_token_capacity,), 16))
         specs.append(self._expert_token_sizes_snapshot_spec())
         if self.deterministic:
             specs.append(self._cta_expert_hist_spec())
@@ -710,6 +839,9 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
                     128,
                 )
             )
+        if self.dedup_combine and not self.whole_token_return:
+            specs.append(_RegionSpec("rank_output", self.dedup_partial_dtype,
+                                     (max_tokens_per_rank, world_size, self.hidden), 128))
         return specs
 
     # =========================================================================
@@ -867,6 +999,7 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
         # Codegen / runtime.
         max_active_clusters: cutlass.Constexpr,
         stream,
+        repair_fc2_ptrs: Optional[cute.Tensor] = None,
     ) -> None:
         """Launch the FP8 MegaMoE-complete fused kernel.
 
@@ -888,6 +1021,8 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
         """
         cluster_size = self.cluster_shape_mn[0] * self.cluster_shape_mn[1]
         sm_count = max_active_clusters * cluster_size
+        if cutlass.const_expr(self.dedup_combine and sm_count > _MaxDispatchCtas):
+            raise ValueError("persistent grid exceeds the dispatch queue capacity")
         peer_rank_ptr_mapper = peer_rank_ptr_mapper_host.make_device_obj()
 
         pool_token_capacity = self.pool_token_capacity
@@ -1035,7 +1170,22 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
             16,
         )
 
+        merge_list = None
+        rank_row_addresses = None
+        rank_routes = None
+        rank_output = None
+        if cutlass.const_expr(self.rank_dedup):
+            rank_routes = self._view_local(local_workspace, "rank_routes")
+        if cutlass.const_expr(self.dedup_combine):
+            merge_list = self._view_local(local_workspace, "merge_list")
+            if cutlass.const_expr(self.whole_token_return):
+                rank_output = combine_target
+            else:
+                rank_output = self._view_shared(shared_workspace, "rank_output")
+        if cutlass.const_expr(self.direct_rank_rows):
+            rank_row_addresses = self._view_local(local_workspace, "rank_row_addresses")
         token_comm_args = ExtractedTokenCommArgs(
+            merge_list=merge_list, rank_routes=rank_routes, rank_output=rank_output, rank_row_addresses=rank_row_addresses,
             input_token_buffer=activation,
             input_sf_buffer=activation_sf,
             topk_idx=topk_idx,
@@ -1100,27 +1250,47 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
         else:
             Sm90SwigluFp8Fc12Kernel.__call__(self, **_fc12_kwargs)
 
-        # Match the NVFP4/MXFP8 compute graphs: deepgemm folds routing weights
-        # into the SwiGLU output before FC1-output quantization, while the
-        # transformers graph leaves each term unweighted and applies scores in
-        # this standalone reducer.
-        if cutlass.const_expr(not self.fc2_in_kernel_topk_reduce):
-            score = (
-                topk_weights if cutlass.const_expr(not self.apply_topk_in_fc1)
-                else None
-            )
-            TopkReduce(
-                self.hidden,
-                self.num_topk,
-                self.combine_format,
-                sm_arch=get_cutedsl_target_arch(),
-            )(
-                combine_target,
-                None,
-                output_activation,
-                score,
-                stream,
-            )
+        if cutlass.const_expr(not getattr(self,"defer_reductions",False)):
+            # Match the NVFP4/MXFP8 compute graphs: deepgemm folds routing weights
+            # into the SwiGLU output before FC1-output quantization, while the
+            # transformers graph leaves each term unweighted and applies scores in
+            # this standalone reducer.
+            if cutlass.const_expr(self.whole_token_return):
+                self._fold_whole_token(combine_target, topk_idx, output_activation).launch(
+                    grid=(self.max_tokens_per_rank, (self.hidden + 1023) // 1024, 1),
+                    block=(128, 1, 1), stream=stream)
+            elif cutlass.const_expr(self.dedup_combine):
+                if cutlass.const_expr(self.receiver_repairs):
+                    if cutlass.const_expr(repair_fc2_ptrs is None):
+                        raise ValueError("Rank partial repair needs a device FC2 base for each expert rank")
+                    self._rank_fold_repaired(rank_output, combine_target, topk_idx, repair_fc2_ptrs, output_activation).launch(
+                        grid=(self.max_tokens_per_rank, (self.hidden + 1023) // 1024, 1),
+                        block=(128, 1, 1), stream=stream)
+                else:
+                    self._rank_fold(rank_output, combine_target, topk_idx, topk_weights, output_activation).launch(
+                        grid=(self.max_tokens_per_rank, (self.hidden + 1023) // 1024, 1),
+                        block=(128, 1, 1), stream=stream)
+            elif cutlass.const_expr(not self.fc2_in_kernel_topk_reduce):
+                score = (
+                    topk_weights if cutlass.const_expr(not self.apply_topk_in_fc1)
+                    else None
+                )
+                TopkReduce(
+                    self.hidden,
+                    self.num_topk,
+                    self.combine_format,
+                    sm_arch=get_cutedsl_target_arch(),
+                    sum_order=(
+                        "four_chain" if self.apply_topk_in_fc1 and self.num_topk <= 32
+                        else "sequential"
+                    ),
+                )(
+                    combine_target,
+                    None,
+                    output_activation,
+                    score,
+                    stream,
+                )
 
     # =========================================================================
     # TokenComm delegation surface consumed by the fc1/fc2 base kernel
@@ -1219,6 +1389,15 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
             num_threads=self.token_comm.kernel_tail_threads,
         ).arrive_and_wait()
         cta_linear_id = self.token_comm._cta_linear_id()
+        if cutlass.const_expr(self.dedup_combine):
+            # Every CTA is resident. Reuse all existing warps once producers
+            # and epilogue have retired; only local completion is required.
+            software_grid_sync(token_comm_args.grid_sync_counter, cta_linear_id,
+                               token_comm_args.sm_count, tidx)
+            if cutlass.const_expr(self.whole_token_return):
+                self._push_whole_tokens(token_comm_args, cta_linear_id, warp_idx, lane_idx)
+            else:
+                self.token_comm.rank_dedup_push(token_comm_args, cta_linear_id, warp_idx, lane_idx)
         if cta_linear_id == Int32(0):
             snapshot_ptr = cute.make_ptr(
                 cutlass.Int32,
