@@ -739,7 +739,7 @@ def _cfg(**overrides) -> SimpleNamespace:
         "num_load_b_warps": 1,
         "load_b_task_regs": 24,
         "load_b_regs": 24,
-        "sync_regs": 24,
+        "sync_task_regs": 24,
         "is_rubin": False,
         "has_routed_sfs": True,
         "uses_ldgsts_routed_sfs": True,

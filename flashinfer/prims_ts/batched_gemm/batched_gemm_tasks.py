@@ -1043,7 +1043,7 @@ def create_sync_task(
         warp_idx=sync_warp_idx,
         num_warps=1,
         schedule=captured_schedule,
-        num_registers=cfg.sync_regs,
+        num_registers=cfg.sync_task_regs,
         name="SyncTask",
     )
 

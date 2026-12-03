@@ -256,6 +256,7 @@ class WarpLayout:
     load_sfb_regs: int = 48
     copy_sfa_regs: int = 48
     copy_sfb_regs: int = 48
+    sync_regs: int = 48
 
 
 @dataclass(kw_only=True, frozen=True)
@@ -2701,6 +2702,11 @@ class BatchedGemmConfig:
         return self.warp_layout.copy_sfb_regs
 
     @property
+    def sync_task_regs(self) -> int:
+        """Resolved register budget for this task."""
+        return self.warp_layout.sync_regs
+
+    @property
     def is_swap_ab(self) -> bool:
         """True when A=weights and B=activations."""
         return self.batch_mode == int(BatchMode.BATCH_N)
@@ -3569,20 +3575,24 @@ def _resolve_warp_layout(cfg: BatchedGemmConfig) -> WarpLayout:
     }
     builder.num_load_sfab_warps = int(bool(cfg.use_deepseek_fp8))
     _compute_warp_layout(builder)
-    overlap_load_regs = (
-        cfg.mma_regs
-        if cfg.use_tile256_tmem_overlap and cfg.has_activation_side_effects
-        else cfg.load_regs
+    a_loaders_share_mma_group = (
+        cfg.use_tile256_tmem_overlap and cfg.has_activation_side_effects
     )
-    overlap_sf_regs = (
-        cfg.mma_regs
-        if cfg.use_tile256_tmem_overlap and cfg.has_activation_side_effects
-        else cfg.load_sf_regs
+    # setmaxnreg needs one budget per warp group; the overlap layout can pack
+    # the SF relay warp next to the MMA warp.
+    relay_shares_mma_group = (
+        a_loaders_share_mma_group
+        and not cfg.has_gather
+        and builder.num_sync_warps > 0
+        and builder.sync_warp_idx // 4 == builder.mma_warp_idx // 4
     )
+    overlap_load_regs = cfg.mma_regs if a_loaders_share_mma_group else cfg.load_regs
+    overlap_sf_regs = cfg.mma_regs if a_loaders_share_mma_group else cfg.load_sf_regs
     builder.load_a_regs = cfg.load_a_regs or overlap_load_regs
     builder.load_b_regs = cfg.load_b_regs or cfg.load_regs
     builder.load_sfa_regs = cfg.load_sfa_regs or overlap_sf_regs
     builder.load_sfb_regs = cfg.load_sfb_regs or cfg.load_sf_regs
+    builder.sync_regs = cfg.mma_regs if relay_shares_mma_group else cfg.sync_regs
     builder.copy_sfa_regs = cfg.copy_sf_regs
     builder.copy_sfb_regs = (
         72
