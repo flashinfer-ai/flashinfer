@@ -243,30 +243,3 @@ on every layout in this version, so the fused path runs only on request.
     msa_icp_decode_pool_bytes
     msa_icp_prefill_pool_bytes
     msa_icp_comm_layout
-
-
-flashinfer.dsa_indexer
-======================
-
-Experimental DSA-style indexers: per query row, the exact top-k keys by
-``s[t, j] = sum_h w[t, h] * relu(q[t, h] . k[j])``.
-:func:`dsa_indexer_det_topk` scores and selects with the deterministic DSA
-ranking (score descending, then the larger key id).
-:func:`dsa_indexer_logits` returns only the scores, for a faster
-non-deterministic selection with :func:`flashinfer.top_k_ragged_transform`.
-
-``backend="sm90"`` serves the indexer of Qwen3.8's QSA (Qwen Sparse Attention)
-on Hopper: BF16 queries with 4 heads of 128, one 128-d compressed key per 4
-tokens (``ratio=4``), no head weights (``w=None``), top 512. Its ragged
-(prefill) form takes per-request key segments, and its paged (decode /
-target-verify) form takes a cache of 16-key pages. The scores are
-bit-identical to SGLang's TileLang QSA scorers at unit scale. These APIs
-complement :ref:`apiqsa`, which runs attention over the selected blocks.
-
-.. currentmodule:: flashinfer.dsa_indexer
-
-.. autosummary::
-    :toctree: ../generated
-
-    dsa_indexer_det_topk
-    dsa_indexer_logits

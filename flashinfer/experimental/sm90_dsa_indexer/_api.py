@@ -108,6 +108,13 @@ def _check_q(q: torch.Tensor) -> None:
         )
 
 
+def _aligned(t: torch.Tensor) -> torch.Tensor:
+    """``t`` contiguous with a 16-byte aligned base (the scorers' TMA / vector
+    loads); a misaligned view is copied."""
+    t = t.contiguous()
+    return t.clone() if t.data_ptr() % 16 else t
+
+
 def _ragged_keys(k: torch.Tensor) -> torch.Tensor:
     if k.dim() == 3 and k.shape[1] == 1:
         k = k[:, 0]
@@ -115,7 +122,7 @@ def _ragged_keys(k: torch.Tensor) -> torch.Tensor:
         raise ValueError(
             f"backend='sm90' takes bfloat16 k [Tkv, {HEAD_DIM}], got {tuple(k.shape)} {k.dtype}"
         )
-    return k.contiguous()
+    return _aligned(k)
 
 
 def _paged_inputs(q, k, context_lens, block_table):
@@ -141,10 +148,11 @@ def _paged_inputs(q, k, context_lens, block_table):
         or k.stride(2) != 1
         or k.stride(1) != HEAD_DIM
         or k.stride(0) != PAGE_ROWS * HEAD_DIM
+        or k.data_ptr() % 16
     ):
         raise ValueError(
-            f"backend='sm90' paged form takes a contiguous bfloat16 cache "
-            f"[pages, {PAGE_ROWS}, {HEAD_DIM}], got {tuple(k.shape)} {k.dtype}"
+            f"backend='sm90' paged form takes a contiguous, 16-byte aligned bfloat16 "
+            f"cache [pages, {PAGE_ROWS}, {HEAD_DIM}], got {tuple(k.shape)} {k.dtype}"
         )
     b, next_n = q.shape[0], q.shape[1]
     if context_lens.shape != (b, next_n):
@@ -152,8 +160,13 @@ def _paged_inputs(q, k, context_lens, block_table):
     if block_table.dim() != 2 or block_table.shape[0] != b:
         raise ValueError(f"block_table must be [{b}, max_blocks]")
     q3 = q.reshape(b * next_n, HEADS, HEAD_DIM)
-    if q3.stride(2) != 1 or q3.stride(1) != HEAD_DIM or q3.stride(0) % HEAD_DIM:
-        q3 = q3.contiguous()
+    if (
+        q3.stride(2) != 1
+        or q3.stride(1) != HEAD_DIM
+        or q3.stride(0) % HEAD_DIM
+        or q3.data_ptr() % 16
+    ):
+        q3 = _aligned(q3)
     return q3, k, _i32(context_lens.reshape(b * next_n)), _i32(block_table)
 
 
@@ -181,7 +194,9 @@ def _row_windows(cu_q, cu_k, rows, q_causal_offsets, ratio):
     u = t - cq[seg]
     lk = ck[seg + 1] - ck[seg]
     if q_causal_offsets is not None:
-        off = q_causal_offsets.to(torch.int64)[seg]
+        # off + u + 1 must not overflow int64: offsets beyond +-2**62 give the
+        # same clamped count (u < 2**31 keys and ratio <= 2**30)
+        off = q_causal_offsets.to(torch.int64)[seg].clamp_(-(1 << 62), 1 << 62)
     elif ratio == 1:
         off = lk - (cq[seg + 1] - cq[seg])
     else:
@@ -216,9 +231,9 @@ def dsa_indexer_det_topk(
         raise NotImplementedError(f"backend='sm90' selects top_k={TOP_K}, got {top_k}")
     _check_q(q)
     k = _ragged_keys(k)
-    if ratio < 1:
-        raise ValueError(f"ratio must be >= 1, got {ratio}")
-    q = q.contiguous()
+    if not 1 <= ratio <= 1 << 30:
+        raise ValueError(f"ratio must be in [1, 2**30], got {ratio}")
+    q = _aligned(q)
     rows = q.shape[0]
     indices, scores = _outputs(rows, top_k, q.device, indices, scores, return_scores)
     if rows == 0:
@@ -229,6 +244,12 @@ def dsa_indexer_det_topk(
     bound = int(max_seqlen_k) if max_seqlen_k is not None else int(k.shape[0])
     # rows start at any key; the scorer writes from the 64-aligned key below
     width = logits_width(bound)
+    if workspace_buffer is not None and (
+        not workspace_buffer.is_contiguous() or workspace_buffer.data_ptr() % 16
+    ):
+        raise ValueError(
+            "workspace_buffer must be contiguous with a 16-byte aligned base"
+        )
     nfloat = (
         _WORKSPACE_BYTES // 4
         if workspace_buffer is None
@@ -245,7 +266,13 @@ def dsa_indexer_det_topk(
     if workspace_buffer is None:
         ws = torch.empty((chunk, width), dtype=torch.float32, device=q.device)
     else:
-        ws = workspace_buffer.view(torch.float32)[: chunk * width].view(chunk, width)
+        # the first chunk * width floats, whatever the buffer's dtype and shape
+        ws = (
+            workspace_buffer.reshape(-1)
+            .view(torch.uint8)[: chunk * width * 4]
+            .view(torch.float32)
+            .view(chunk, width)
+        )
     col0 = starts % _ALIGN
     zeros = torch.zeros_like(lens)
     splits = _key_splits(min(chunk, rows), width, _num_sms(q.device.index or 0))
@@ -337,7 +364,7 @@ def dsa_indexer_logits(
     _check_device(q)
     _check_q(q)
     k = _ragged_keys(k)
-    q = q.contiguous()
+    q = _aligned(q)
     rows = q.shape[0]
     width = logits_width(max_row_keys)
     if out is None:
@@ -348,12 +375,13 @@ def dsa_indexer_logits(
         or out.shape[1] < width
         or out.dtype != torch.float32
         or out.stride(1) != 1
+        or (rows > 1 and out.stride(0) < out.shape[1])
         or out.stride(0) % 4
         or out.data_ptr() % 16
     ):
         raise ValueError(
             f"out must be float32 [{rows}, >= {width}], unit column stride, a row "
-            "pitch that is a multiple of 4 and a 16-byte aligned base"
+            "pitch that is a multiple of 4 and holds a row, and a 16-byte aligned base"
         )
     starts = _i32(row_starts)
     if rows and k.shape[0]:
@@ -387,7 +415,7 @@ def dsa_indexer_logits_paged(
     b, next_n = q.shape[0], q.shape[1]
     q3, k, lens, table = _paged_inputs(q, k, context_lens, block_table)
     rows = b * next_n
-    width = max(8, table.shape[1] * PAGE_ROWS)
+    width = table.shape[1] * PAGE_ROWS
     if out is None:
         out = torch.empty((rows, width), dtype=torch.float32, device=q.device)
     elif (
@@ -396,11 +424,13 @@ def dsa_indexer_logits_paged(
         or out.shape[1] < width
         or out.dtype != torch.float32
         or out.stride(1) != 1
+        or (rows > 1 and out.stride(0) < out.shape[1])
     ):
         raise ValueError(
-            f"out must be float32 [{rows}, >= {width}] with a unit column stride"
+            f"out must be float32 [{rows}, >= {width}] with a unit column stride "
+            "and non-overlapping rows"
         )
-    if rows:
+    if rows and width:
         _score.run(
             q3,
             k,

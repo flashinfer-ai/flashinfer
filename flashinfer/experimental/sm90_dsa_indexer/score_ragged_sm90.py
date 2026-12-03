@@ -380,22 +380,34 @@ class QsaIndexerScorePrefill:
 
             # The TMA store writes the whole 32 x 64 tile at column key0 - base, so
             # every row of the warpgroup must share one column origin (rows of one
-            # request do).  With aligned columns that origin is a multiple of 64,
-            # which keeps every box column non-negative and 16-byte aligned (an
-            # unaligned box start faults).  Columns outside a row's window are
-            # undefined by the contract and may be written; rows/columns outside
-            # the tensor are clipped by the TMA unit.
-            r_last = r_base + ROWS_PER_WG - 1
-            if r_last > rows - 1:
-                r_last = rows - 1
+            # request do) and be scored (rows skipped by min_scored_len stay
+            # unwritten).  Each warp checks all 32 rows, one per lane.  With
+            # aligned columns the origin is a multiple of 64, which keeps every
+            # box column non-negative and 16-byte aligned (an unaligned box start
+            # faults).  Columns outside a row's window are undefined by the
+            # contract and may be written; rows/columns outside the tensor are
+            # clipped by the TMA unit.
+            # (DSL: and/or are only rewritten inside if-conditions, so the checks
+            # are nested)
             wg_base = cutlass.Int32(0)
-            uniform = False
+            ok = cutlass.Int32(0)
             if r_base < rows:
                 s_first = mStarts[r_base]
-                s_last = mStarts[r_last]
                 wg_base = s_first - s_first % BLOCK_N
-                uniform = wg_base == s_last - s_last % BLOCK_N
-            use_tma = cutlass.const_expr(self.tma_store) and uniform
+                ok = cutlass.Int32(1)
+            r_chk = r_base + lane
+            if r_chk < rows:
+                s_r = mStarts[r_chk]
+                e_r = mEnds[r_chk]
+                if e_r > keys:
+                    e_r = keys
+                if s_r - s_r % BLOCK_N != wg_base:
+                    ok = cutlass.Int32(0)
+                if e_r - s_r <= min_scored_len:
+                    ok = cutlass.Int32(0)
+            for sh in cutlass.range_constexpr(5):
+                ok = cutlass.min(ok, cute.arch.shuffle_sync_bfly(ok, offset=(1 << sh)))
+            use_tma = cutlass.const_expr(self.tma_store) and ok != 0
 
             # M (key) coordinates of this thread's two accumulator rows.
             m_lo = tCcS[0][0]
@@ -845,8 +857,8 @@ _COMPILED: dict = {}
 _STREAMS: dict = {}
 
 
-def _stream():
-    h = torch.cuda.current_stream().cuda_stream
+def _stream(device):
+    h = torch.cuda.current_stream(device).cuda_stream
     s = _STREAMS.get(h)
     if s is None:
         s = cuda.CUstream(h)
@@ -872,69 +884,74 @@ def run(
 ) -> None:
     """Launch the scorer. ``q [rows, 4, 128]``, ``k [keys, 128]`` (both bf16,
     contiguous), ``out [rows, width]`` fp32 with a unit column stride."""
-    rows = q.shape[0]
-    keys = k.shape[0]
-    width = out.shape[1]
-    q2 = q.view(rows * HEADS, HEAD_DIM)
-    if aligned and (out.stride(0) % 4 or out.data_ptr() % 16):
-        raise ValueError("aligned QSA prefill scores need a 16-byte aligned row pitch")
-    key = (nstage, store, aligned, head_major, tma_store, obuf)
-    fn = _COMPILED.get(key)
-    if fn is None:
-        kern = QsaIndexerScorePrefill(
-            nstage=nstage,
-            store=store,
-            aligned=aligned,
-            head_major=head_major,
-            tma_store=tma_store,
-            obuf=obuf,
+    with torch.cuda.device(q.device):
+        rows = q.shape[0]
+        keys = k.shape[0]
+        width = out.shape[1]
+        q2 = q.view(rows * HEADS, HEAD_DIM)
+        if aligned and (out.stride(0) % 4 or out.data_ptr() % 16):
+            raise ValueError(
+                "aligned QSA prefill scores need a 16-byte aligned row pitch"
+            )
+        if q.data_ptr() % 16 or k.data_ptr() % 16:
+            raise ValueError("the QSA prefill scorer needs 16-byte aligned q and k")
+        key = (nstage, store, aligned, head_major, tma_store, obuf)
+        fn = _COMPILED.get(key)
+        if fn is None:
+            kern = QsaIndexerScorePrefill(
+                nstage=nstage,
+                store=store,
+                aligned=aligned,
+                head_major=head_major,
+                tma_store=tma_store,
+                obuf=obuf,
+            )
+            args = (
+                from_dlpack(
+                    q2, assumed_align=16, enable_tvm_ffi=True
+                ).mark_layout_dynamic(leading_dim=1),
+                from_dlpack(
+                    k, assumed_align=16, enable_tvm_ffi=True
+                ).mark_layout_dynamic(leading_dim=1),
+                from_dlpack(
+                    out, assumed_align=16 if aligned else 4, enable_tvm_ffi=True
+                ).mark_layout_dynamic(leading_dim=1),
+                from_dlpack(
+                    row_starts, assumed_align=4, enable_tvm_ffi=True
+                ).mark_layout_dynamic(leading_dim=0),
+                from_dlpack(
+                    row_ends, assumed_align=4, enable_tvm_ffi=True
+                ).mark_layout_dynamic(leading_dim=0),
+            )
+            fn = build_and_load_cute_dsl_kernel(
+                "sm90_dsa_indexer_score_ragged",
+                f"bf16_d{HEAD_DIM}_h{HEADS}_ns{nstage}_st{int(store)}_al{int(aligned)}_hm{int(head_major)}_ts{int(tma_store)}_ob{obuf}",
+                lambda: cute.compile(
+                    kern,
+                    *args,
+                    cutlass.Int32(rows),
+                    cutlass.Int32(keys),
+                    cutlass.Int32(width),
+                    cutlass.Int32(key_splits),
+                    cutlass.Int32(min_scored_len),
+                    cutlass.Float32(scale),
+                    _stream(q.device),
+                    options="--enable-tvm-ffi",
+                ),
+                (__file__,),
+            )
+            _COMPILED[key] = fn
+        fn(
+            q2,
+            k,
+            out,
+            row_starts,
+            row_ends,
+            rows,
+            keys,
+            width,
+            key_splits,
+            min_scored_len,
+            scale,
+            _stream(q.device),
         )
-        args = (
-            from_dlpack(q2, assumed_align=16, enable_tvm_ffi=True).mark_layout_dynamic(
-                leading_dim=1
-            ),
-            from_dlpack(k, assumed_align=16, enable_tvm_ffi=True).mark_layout_dynamic(
-                leading_dim=1
-            ),
-            from_dlpack(
-                out, assumed_align=16 if aligned else 4, enable_tvm_ffi=True
-            ).mark_layout_dynamic(leading_dim=1),
-            from_dlpack(
-                row_starts, assumed_align=4, enable_tvm_ffi=True
-            ).mark_layout_dynamic(leading_dim=0),
-            from_dlpack(
-                row_ends, assumed_align=4, enable_tvm_ffi=True
-            ).mark_layout_dynamic(leading_dim=0),
-        )
-        fn = build_and_load_cute_dsl_kernel(
-            "sm90_dsa_indexer_score_ragged",
-            f"bf16_d{HEAD_DIM}_h{HEADS}_ns{nstage}_st{int(store)}_al{int(aligned)}_hm{int(head_major)}_ts{int(tma_store)}_ob{obuf}",
-            lambda: cute.compile(
-                kern,
-                *args,
-                cutlass.Int32(rows),
-                cutlass.Int32(keys),
-                cutlass.Int32(width),
-                cutlass.Int32(key_splits),
-                cutlass.Int32(min_scored_len),
-                cutlass.Float32(scale),
-                _stream(),
-                options="--enable-tvm-ffi",
-            ),
-            (__file__,),
-        )
-        _COMPILED[key] = fn
-    fn(
-        q2,
-        k,
-        out,
-        row_starts,
-        row_ends,
-        rows,
-        keys,
-        width,
-        key_splits,
-        min_scored_len,
-        scale,
-        _stream(),
-    )
