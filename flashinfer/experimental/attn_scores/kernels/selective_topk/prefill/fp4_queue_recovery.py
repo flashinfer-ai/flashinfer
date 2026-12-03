@@ -28,6 +28,7 @@ import math
 import cuda.bindings.driver as cuda
 import cutlass
 from .subset_barrier import subset_barrier
+from .tcgen05_fence import tcgen05_fence_after_thread_sync, tcgen05_fence_before_thread_sync
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
 import cutlass.torch as cutlass_torch
@@ -1395,10 +1396,11 @@ class FP4PrefillMQALogitsKernel:
                         )
                         tCtSFB_s2t = thr_copy_s2t_sfb.partition_D(tCtSFB_compact)
                         cute.copy(tiled_copy_s2t_sfb, tCsSFB_s2t, tCtSFB_s2t)
-                        # Make SFB TMEM write visible to umma_warp_1 before its
-                        # MMA reads the same SFB region. fence orders the async
-                        # s2t; barrier crosses the warp boundary.
-                        cute.arch.fence_view_async_tmem_store()
+                        # Order the SFB copy before umma_warp_1's MMAs that read the same
+                        # SFB region: pipelined handoff, before_thread_sync here + the
+                        # barrier + after_thread_sync in warp 1. tcgen05.wait::st
+                        # (fence_view_async_tmem_store) does not cover tcgen05.cp.
+                        tcgen05_fence_before_thread_sync()
                         subset_barrier(barrier_id=2,number_of_threads=64)
 
                     # Wait for KV, then TMEM capacity. Padded iterations compute unused results.
@@ -1540,6 +1542,7 @@ class FP4PrefillMQALogitsKernel:
                         # Warp 0 owns the Q-scale copy. Warp 1 waits for cross-warp TMEM visibility
                         # before reading SFB; the Q pipeline covers only TMA-to-SMEM ordering.
                         subset_barrier(barrier_id=2,number_of_threads=64)
+                        tcgen05_fence_after_thread_sync()
 
                     # Process KV block for group 1 (kv_idx + 1)
                     # Unconditional UMMA

@@ -52,6 +52,7 @@ from .fp4_safe_filter import (
     utccp_interleaved_qsf,
     utccp_required_smem_warp_transpose,
 )
+from .tcgen05_fence import tcgen05_fence_after_thread_sync, tcgen05_fence_before_thread_sync
 
 
 class FP4PrefillMQALogitsKernel(_BaseKernel):
@@ -1091,10 +1092,11 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
                             )
                             tCtSFB_s2t = thr_copy_s2t_sfb.partition_D(tCtSFB_compact)
                             cute.copy(tiled_copy_s2t_sfb, tCsSFB_s2t, tCtSFB_s2t)
-                        # Make both SFB writes visible before warp 1 reads the second
-                        # query pair. The fence orders async s2t; the barrier
-                        # establishes visibility across the UMMA warps.
-                        cute.arch.fence_view_async_tmem_store()
+                        # Order the SFB copies before umma_warp_1's MMAs that read the same
+                        # SFB region: pipelined handoff, before_thread_sync here + the
+                        # barrier + after_thread_sync in warp 1. tcgen05.wait::st
+                        # (fence_view_async_tmem_store) does not cover tcgen05.cp.
+                        tcgen05_fence_before_thread_sync()
                         subset_barrier(
                             barrier_id=2, number_of_threads=32 * self.num_groups
                         )
@@ -1263,6 +1265,7 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
                         subset_barrier(
                             barrier_id=2, number_of_threads=32 * self.num_groups
                         )
+                        tcgen05_fence_after_thread_sync()
 
                     # Process the same KV block for the second query pair.
                     # Unconditional UMMA
