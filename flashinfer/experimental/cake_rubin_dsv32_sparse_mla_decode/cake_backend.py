@@ -20,8 +20,10 @@ cache ``[num_pages, (1,) page_size, 576]`` in one dtype, E4M3 or BF16, and
 the int32 sparse indices ``[batch, q_len, top_k]``: rows of the flattened
 cache (``page * page_size + offset``).  Token ``q`` of request ``b`` attends
 the first ``min(seq_lens[b] - (q_len - 1 - q), top_k)`` entries of its list
-(the causal rule among the speculative tokens); the entries after them are
-never read.  With K a cache row and V its first 512 dims, it writes
+(the causal rule among the speculative tokens).  The entries after them are
+gathered with a zero weight: each must be -1 (out of range, read as zeros)
+or name a row of finite values.  With K a cache row and V its first 512
+dims, it writes
 
     out[b, q, h] = softmax(bmm1_scale * Q K^T) V        (BF16, 512 dims),
 
@@ -51,10 +53,12 @@ in-cluster merge programs and the workspace size.  It never reads a tensor.
 
 After a plan of 3 or 4 that splits, the split merge reduces the BF16 partial
 outputs and base-2 log-sum-exps into ``out`` (one CTA per split token and
-head).  The partials live in the caller's ``workspace_buffer``:
-``tokens * splits * 128`` rows of 1028 bytes (:func:`workspace_bytes`); a
-split plan that does not fit runs every token whole.  Nothing in the
-workspace persists between calls, and no state needs zeroing.
+head).  The partials live in the caller's ``workspace_buffer`` from its
+first 32-byte boundary (the decode stores them 32 bytes at a time):
+``tokens * splits * 128`` rows of 1028 bytes and that padding
+(:func:`workspace_bytes`); a split plan that does not fit runs every token
+whole.  Nothing in the workspace persists between calls, and no state needs
+zeroing.
 
 A call allocates no device memory and synchronizes nothing; the tensor maps
 are encoded per launch from the caller's tensors, so a CUDA graph replays the
@@ -92,6 +96,11 @@ PIECE_LSE_BYTES = 4
 # The LSE pointer of a plan without a split (never written).
 NO_SPLIT_BYTES = 16
 WORKSPACE_ALIGN = 16
+# The decodes store O and the partials 32 bytes at a time, and the merge 16;
+# the index ring copies 16 bytes at a time.
+OUT_ALIGN = 32
+PARTIAL_ALIGN = 32
+INDEX_ALIGN = 16
 
 
 # --------------------------------------------------------------------- the plan
@@ -138,11 +147,13 @@ class Route:
 
 def workspace_bytes(tokens: int, splits: int) -> int:
     """Workspace bytes of a plan: the split pieces' BF16 partial rows and
-    FP32 LSEs (indexed by ``token * splits + split``), or the never-written
-    LSE word of a plan without a split."""
+    FP32 LSEs (indexed by ``token * splits + split``) from the workspace's
+    first :data:`PARTIAL_ALIGN`-byte boundary, which the bytes before it
+    count, or the never-written LSE word of a plan without a split."""
     if splits <= 1:
         return NO_SPLIT_BYTES
-    return tokens * splits * HEADS * (PIECE_ROW_BYTES + PIECE_LSE_BYTES)
+    pad = PARTIAL_ALIGN - WORKSPACE_ALIGN
+    return pad + tokens * splits * HEADS * (PIECE_ROW_BYTES + PIECE_LSE_BYTES)
 
 
 def _record(variant: str, arch: str, **build: Any) -> str:
@@ -259,8 +270,18 @@ def _problem(
     _check_tensor(
         "block_tables", block_tables, (batch, q_len, top_k), torch.int32, device
     )
+    if block_tables.data_ptr() % INDEX_ALIGN:
+        raise ValueError(
+            f"block_tables must be {INDEX_ALIGN}-byte aligned: the decode copies "
+            f"its indices {INDEX_ALIGN} bytes at a time"
+        )
     _check_tensor("seq_lens", seq_lens, (batch,), torch.int32, device)
     _check_tensor("out", out, (batch, q_len, HEADS, LATENT), torch.bfloat16, device)
+    if out.data_ptr() % OUT_ALIGN:
+        raise ValueError(
+            f"out must be {OUT_ALIGN}-byte aligned: the decode stores it "
+            f"{OUT_ALIGN} bytes at a time"
+        )
     if workspace_buffer.device != device or not workspace_buffer.is_contiguous():
         raise ValueError(
             "workspace_buffer must be a contiguous buffer on the query's device"
@@ -302,19 +323,22 @@ def rubin_dsv32_sparse_mla_decode(
         top_k,
         int(max_seq_len),
     )
+    tokens = batch * q_len
+    if tokens == 0:
+        return out
     device_index = query.device.index
     if device_index is None:
         device_index = torch.cuda.current_device()
-    tokens = batch * q_len
     tiles = max(1, -(-min(top_k, int(max_seq_len)) // TILE))
     r = route(dtype, tokens, tiles, device_index, int(workspace_buffer.numel()))
-    ws = workspace_buffer.view(torch.uint8)
+    # Bytes from here on, whatever the workspace's shape.
+    ws = workspace_buffer.view(-1).view(torch.uint8)
     if r.merge:
         pieces = tokens * r.splits * HEADS
-        part_o = ws[: pieces * PIECE_ROW_BYTES].view(torch.bfloat16)
-        part_lse = ws[
-            pieces * PIECE_ROW_BYTES : pieces * (PIECE_ROW_BYTES + PIECE_LSE_BYTES)
-        ].view(torch.float32)
+        pad = -ws.data_ptr() % PARTIAL_ALIGN
+        lse_at = pad + pieces * PIECE_ROW_BYTES
+        part_o = ws[pad:lse_at].view(torch.bfloat16)
+        part_lse = ws[lse_at : lse_at + pieces * PIECE_LSE_BYTES].view(torch.float32)
         pieces_rows = part_o.view(-1, LATENT)
     else:
         part_o = out
@@ -394,11 +418,14 @@ def unsupported_reason(
 
 
 def is_supported(device: torch.device | str | int | None = None) -> bool:
-    """Whether ``device`` (default: the current CUDA device) is an exported
-    target (compute capability 10.7)."""
+    """Whether ``device`` (default: the current CUDA device) is a CUDA device
+    of an exported target (compute capability 10.7)."""
     if not torch.cuda.is_available():
         return False
-    index = torch.device(device if device is not None else "cuda").index
+    resolved = torch.device(device if device is not None else "cuda")
+    if resolved.type != "cuda":
+        return False
+    index = resolved.index
     if index is None:
         index = torch.cuda.current_device()
     capability = torch.cuda.get_device_capability(index)

@@ -50,6 +50,14 @@ void CheckCu(CUresult result, const char* what) {
 
 void* DataPtr(const TensorView& t) { return static_cast<char*>(t.data_ptr()) + t.byte_offset(); }
 
+// The checked `CK.ptr_param_abi(align=N)`: the address the kernel takes is a multiple of N bytes.
+void CheckAligned(const TensorView& t, const char* name, int64_t align) {
+  const uintptr_t address = reinterpret_cast<uintptr_t>(DataPtr(t));
+  TVM_FFI_CHECK(address % static_cast<uintptr_t>(align) == 0, ValueError)
+      << KERNEL_NAME << ": '" << name << "' must be aligned to " << align << " bytes, as the kernel states "
+      << "(CK.ptr_param_abi(align=" << align << ")), but its data is at " << reinterpret_cast<void*>(address);
+}
+
 void CheckUnitInnerStride(const TensorView& t, const char* name) {
   TVM_FFI_CHECK(t.stride(-1) == 1, ValueError)
       << KERNEL_NAME << ": '" << name << "' needs a unit innermost stride, got " << t.stride(-1);
@@ -225,12 +233,15 @@ void Run(TensorView a_tmap_q, TensorView a_tmap_kv, TensorView a_tmap_o, TensorV
   check_dtype(a_tmap_po, DLDataType{kDLBfloat, 16, 1}, "tmap_po");
   check_cuda_tensor(a_O, "O");
   check_dtype(a_O, DLDataType{kDLBfloat, 16, 1}, "O");
+  CheckAligned(a_O, "O", 32);
   check_cuda_tensor(a_partial_O, "partial_O");
   check_dtype(a_partial_O, DLDataType{kDLBfloat, 16, 1}, "partial_O");
+  CheckAligned(a_partial_O, "partial_O", 32);
   check_cuda_tensor(a_partial_lse, "partial_lse");
   check_dtype(a_partial_lse, DLDataType{kDLFloat, 32, 1}, "partial_lse");
   check_cuda_tensor(a_indices, "indices");
   check_dtype(a_indices, DLDataType{kDLInt, 32, 1}, "indices");
+  CheckAligned(a_indices, "indices", 16);
   check_cuda_tensor(a_seq_lens_kv, "seq_lens_kv");
   check_dtype(a_seq_lens_kv, DLDataType{kDLInt, 32, 1}, "seq_lens_kv");
   TVM_FFI_CHECK(a_topk >= -2147483648LL && a_topk <= 2147483647LL, ValueError)

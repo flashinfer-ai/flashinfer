@@ -816,60 +816,61 @@ kernel_cake_rubin_dsv32_sparse_mla_decode_8d4177bac6e7a73d84b5(const __grid_cons
             }
             if (warp == 0) {
                 if (elect_sync()) {
+                    asm volatile("fence.release.sync_restrict::shared::cta.cluster;" ::: "memory");
                     asm volatile(
                         "{\n\t"
                         ".reg .b32 remAddr32;\n\t"
                         "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                        "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                        "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
                         "}"
                         :: "r"(ring_free_addr), "r"(0 + cta_rank % 2) : "memory");
                     asm volatile(
                         "{\n\t"
                         ".reg .b32 remAddr32;\n\t"
                         "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                        "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                        "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
                         "}"
                         :: "r"(ring_free_addr), "r"(2 + cta_rank % 2) : "memory");
                     asm volatile(
                         "{\n\t"
                         ".reg .b32 remAddr32;\n\t"
                         "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                        "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                        "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
                         "}"
                         :: "r"(ring_free_addr), "r"(4 + cta_rank % 2) : "memory");
                     asm volatile(
                         "{\n\t"
                         ".reg .b32 remAddr32;\n\t"
                         "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                        "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                        "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
                         "}"
                         :: "r"(ring_free_addr), "r"(6 + cta_rank % 2) : "memory");
                     asm volatile(
                         "{\n\t"
                         ".reg .b32 remAddr32;\n\t"
                         "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                        "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                        "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
                         "}"
                         :: "r"(ring_free_addr), "r"(8 + cta_rank % 2) : "memory");
                     asm volatile(
                         "{\n\t"
                         ".reg .b32 remAddr32;\n\t"
                         "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                        "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                        "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
                         "}"
                         :: "r"(ring_free_addr), "r"(10 + cta_rank % 2) : "memory");
                     asm volatile(
                         "{\n\t"
                         ".reg .b32 remAddr32;\n\t"
                         "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                        "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                        "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
                         "}"
                         :: "r"(ring_free_addr), "r"(12 + cta_rank % 2) : "memory");
                     asm volatile(
                         "{\n\t"
                         ".reg .b32 remAddr32;\n\t"
                         "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                        "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                        "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
                         "}"
                         :: "r"(ring_free_addr), "r"(14 + cta_rank % 2) : "memory");
                 }
@@ -888,7 +889,7 @@ kernel_cake_rubin_dsv32_sparse_mla_decode_8d4177bac6e7a73d84b5(const __grid_cons
                     inv = _rcp_10;
                 }
                 int head = cta_rank % 2 * 64 + head_row;
-                mbarrier_wait(ring_free_addr, 0);
+                mbarrier_wait_cluster_hint(ring_free_addr, 0, 10000000);
                 int owner = head_row / 8 * 2 + cta_rank % 2;
                 alignas(8) float o_cols_0[32];
                 asm volatile(
@@ -1791,7 +1792,7 @@ kernel_cake_rubin_dsv32_sparse_mla_decode_8d4177bac6e7a73d84b5(const __grid_cons
             asm volatile("tcgen05.fence::before_thread_sync;");
             asm volatile("barrier.sync 2, 256;" ::: "memory");
             asm volatile("tcgen05.fence::after_thread_sync;");
-            mbarrier_wait(ring_free_addr, 0);
+            mbarrier_wait_cluster_hint(ring_free_addr, 0, 10000000);
             if (count_1 > 0) {
                 int owner_1 = head_row_1 / 8 * 2 + cta_rank % 2;
                 alignas(8) float o_cols_12[32];

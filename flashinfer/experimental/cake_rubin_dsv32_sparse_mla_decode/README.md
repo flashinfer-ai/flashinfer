@@ -41,15 +41,18 @@ out = flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
 | --- | --- | --- |
 | `query` | `[batch, q_len, 128, 576]`, contiguous | float8_e4m3fn or bfloat16 |
 | `kv_cache` | `[num_pages, page_size, 576]` or `[num_pages, 1, page_size, 576]`, contiguous | the query's |
-| `block_tables` | `[batch, q_len, sparse_mla_top_k]`, contiguous | int32 |
+| `block_tables` | `[batch, q_len, sparse_mla_top_k]`, contiguous, 16-byte aligned | int32 |
 | `seq_lens` | `[batch]`, contiguous | int32 |
-| `out` | `[batch, q_len, 128, 512]`, contiguous | bfloat16 |
-| `workspace_buffer` | any size, contiguous, 16-byte aligned | int8 or uint8 |
+| `out` | `[batch, q_len, 128, 512]`, contiguous, 32-byte aligned | bfloat16 |
+| `workspace_buffer` | any size and shape, contiguous, 16-byte aligned | int8 or uint8 |
 
 * Token `q` of request `b` attends the first
   `min(seq_lens[b] - (q_len - 1 - q), sparse_mla_top_k)` entries of its
-  index list, as trtllm-gen's sparse MLA does; the entries after them are
-  never read. A token that attends no entry gets zeros.
+  index list, as trtllm-gen's sparse MLA does. The entries after them are
+  gathered with a zero weight. Each must be -1, an out-of-range row that
+  reads as zeros, or name a row of finite values: a NaN or Inf there
+  reaches the output. A token that attends no entry gets zeros, and a call
+  with no token returns `out` untouched.
 * With `t = bmm1_scale * q . k` over the 576 dims, the output is
   `softmax(t) @ V` with V the first 512 dims of each row. The softmax runs
   in FP32; each probability is rounded to the operand dtype (E4M3 or BF16)
@@ -80,9 +83,10 @@ workspace size (`cake_backend.route`).
 | persistent (cluster launch control) | E4M3, BF16 | otherwise |
 | split merge | - | after a plan with split tokens |
 
-The split partials live in `workspace_buffer`
-(`cake_backend.workspace_bytes`); a split plan that does not fit runs every
-token whole. A call allocates no device memory and synchronizes nothing.
+The split partials live in `workspace_buffer` from its first 32-byte
+boundary (`cake_backend.workspace_bytes` counts the padding); a split plan
+that does not fit runs every token whole. A call allocates no device memory
+and synchronizes nothing.
 The tensor maps are encoded from the caller's tensors at each launch, so a
 captured CUDA graph replays the addresses it captured. Run the first call
 of each shape outside graph capture: it loads the programs and, where an

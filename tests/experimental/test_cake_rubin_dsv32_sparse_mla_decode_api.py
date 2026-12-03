@@ -48,8 +48,10 @@ from tests.experimental.test_cake_rubin_dsv32_sparse_mla_decode import (
 def test_sparse_decode(
     batch_size, dtype, q_len_per_request, topk, is_varlen, enable_pdl, qk_nope_head_dim
 ) -> None:
-    _device_or_skip()
-    with warnings.catch_warnings():
+    # The driver allocates on cuda:0 and reads the current device: guard cuda:0
+    # and make it current.
+    device = _device_or_skip(0)
+    with torch.cuda.device(device), warnings.catch_warnings():
         warnings.simplefilter("ignore", ExperimentalWarning)
         trtllm_batch_decode_mla_sparse(
             batch_size,
@@ -68,8 +70,8 @@ def test_sparse_decode(
 @pytest.mark.parametrize("batch_size", [2, 8, 32])
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.bfloat16])
 def test_sparse_decode_four_speculative_tokens(batch_size, dtype) -> None:
-    _device_or_skip()
-    with warnings.catch_warnings():
+    device = _device_or_skip(0)  # as test_sparse_decode
+    with torch.cuda.device(device), warnings.catch_warnings():
         warnings.simplefilter("ignore", ExperimentalWarning)
         trtllm_batch_decode_mla_sparse(
             batch_size, 1.0, dtype, 4, 2048, False, False, "cake", 128, 128

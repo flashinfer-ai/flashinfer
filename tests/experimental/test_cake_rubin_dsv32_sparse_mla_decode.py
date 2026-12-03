@@ -36,15 +36,19 @@ cake_jit = cake_package("cake_rubin_dsv32_sparse_mla_decode", "cake_jit")
 WORKSPACE_BYTES = 128 * 1024 * 1024
 
 
-def _device_or_skip() -> torch.device:
+def _device_or_skip(index: int | None = None) -> torch.device:
+    """The CUDA device ``index`` (default: the current one), or a skip where
+    there is none or it is not SM107.  On SM107 the package must carry its
+    build manifest: a missing ``build.json`` fails instead of skipping."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA device required")
-    index = torch.cuda.current_device()
+    if index is None:
+        index = torch.cuda.current_device()
     capability = tuple(torch.cuda.get_device_capability(index))
     if cake_jit.arch_for_capability(capability) is None:
         pytest.skip("the Cake DSv3.2 sparse MLA decode runs on SM107 only")
-    if not (Path(cake_jit.__file__).resolve().parent / "build.json").exists():
-        pytest.skip("the package has no build.json (not exported)")
+    manifest = Path(cake_jit.__file__).resolve().parent / "build.json"
+    assert manifest.exists(), f"SM107 device, but the package has no {manifest}"
     return torch.device("cuda", index)
 
 
@@ -80,7 +84,14 @@ def test_plan_fills_at_most_one_wave_when_every_token_splits() -> None:
 
 def test_workspace_bytes() -> None:
     assert cake_backend.workspace_bytes(5, 1) == cake_backend.NO_SPLIT_BYTES
-    assert cake_backend.workspace_bytes(2, 8) == 2 * 8 * 128 * (1024 + 4)
+    # The partials start at the workspace's first 32-byte boundary: up to 16
+    # bytes past a 16-byte aligned base.
+    assert cake_backend.workspace_bytes(2, 8) == 16 + 2 * 8 * 128 * (1024 + 4)
+
+
+def test_is_supported_names_cuda_devices_only() -> None:
+    assert not cake_backend.is_supported("cpu")
+    assert not cake_backend.is_supported(torch.device("cpu"))
 
 
 def test_unsupported_reason() -> None:
@@ -190,3 +201,134 @@ def test_every_program_is_reached() -> None:
     if sm // 2 < 64:
         pytest.skip(f"{sm} SMs: the shapes do not reach every program")
     assert taken == set(cake_jit.MODULES)
+
+
+# --------------------------------------------------------------------- the call's contract (SM107)
+
+
+def _problem(device, dtype, batch=16, seq_lens=None, top_k=2048, seq_len=4096):
+    """A call's inputs: request ``b`` holds rows ``b * seq_len ..`` of the
+    cache, page 64, and each token lists ``top_k`` of them in a random order.
+    16 tokens of 16 tiles split over a merge on a 212-SM device."""
+    page = 64
+    g = torch.Generator(device="cpu").manual_seed(batch + top_k)
+    query = torch.randn(batch, 1, 128, 576, generator=g).clamp(-1, 1)
+    kv = torch.randn(batch * seq_len // page, 1, page, 576, generator=g).clamp(-1, 1)
+    idx = torch.stack(
+        [
+            torch.randperm(seq_len, generator=g)[:top_k] + b * seq_len
+            for b in range(batch)
+        ]
+    )
+    lens = [seq_len] * batch if seq_lens is None else seq_lens
+    return dict(
+        query=query.to(dtype).to(device),
+        kv_cache=kv.to(dtype).to(device),
+        block_tables=idx.view(batch, 1, top_k).int().to(device),
+        seq_lens=torch.tensor(lens, dtype=torch.int32, device=device),
+        max_seq_len=seq_len,
+        sparse_mla_top_k=top_k,
+    )
+
+
+def _run(p, out=None, workspace=None):
+    """The decode of problem ``p`` into ``out`` (default: a new NaN-filled
+    one) with ``workspace`` (default: a new aligned one)."""
+    device = p["query"].device
+    batch = p["query"].shape[0]
+    if out is None:
+        out = torch.full(
+            (batch, 1, 128, 512), float("nan"), dtype=torch.bfloat16, device=device
+        )
+    if workspace is None:
+        workspace = torch.zeros(WORKSPACE_BYTES, dtype=torch.uint8, device=device)
+    return cake_backend.rubin_dsv32_sparse_mla_decode(
+        p["query"],
+        p["kv_cache"],
+        p["block_tables"],
+        p["seq_lens"],
+        out,
+        workspace,
+        max_seq_len=p["max_seq_len"],
+        sparse_mla_top_k=p["sparse_mla_top_k"],
+        bmm1_scale=576**-0.5,
+        enable_pdl=False,
+    )
+
+
+def _offset(t: torch.Tensor, nbytes: int) -> torch.Tensor:
+    """A contiguous copy of ``t`` whose data starts ``nbytes`` past an
+    allocation's start."""
+    elems = nbytes // t.element_size()
+    base = torch.empty(t.numel() + elems + 64, dtype=t.dtype, device=t.device)
+    view = base[elems : elems + t.numel()].view(t.shape)
+    view.copy_(t)
+    return view
+
+
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.bfloat16])
+def test_misaligned_out_and_indices_are_refused_before_any_launch(dtype) -> None:
+    """The decodes store ``out`` 32 bytes at a time and copy the indices 16 at
+    a time: an ``out`` 2 or 16 bytes past an alignment, or indices 4 bytes
+    past one, is refused before anything runs."""
+    device = _device_or_skip()
+    p = _problem(device, dtype)
+    for nbytes in (2, 16):
+        out = _offset(
+            torch.full(
+                (16, 1, 128, 512), float("nan"), dtype=torch.bfloat16, device=device
+            ),
+            nbytes,
+        )
+        with pytest.raises(ValueError, match="out must be 32-byte aligned"):
+            _run(p, out=out)
+        torch.cuda.synchronize(device)
+        assert out.isnan().all()
+    bad = dict(p, block_tables=_offset(p["block_tables"], 4))
+    out = torch.full(
+        (16, 1, 128, 512), float("nan"), dtype=torch.bfloat16, device=device
+    )
+    with pytest.raises(ValueError, match="block_tables must be 16-byte aligned"):
+        _run(bad, out=out)
+    torch.cuda.synchronize(device)
+    assert out.isnan().all()
+
+
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.bfloat16])
+def test_split_partials_honor_a_16_byte_aligned_workspace(dtype) -> None:
+    """A workspace 16 bytes past a 32-byte boundary, or of two dimensions,
+    gives the output of an aligned flat one on a plan whose split partials
+    live in the workspace."""
+    device = _device_or_skip()
+    index = device.index
+    name = "e4m3" if dtype == torch.float8_e4m3fn else "bf16"
+    r = cake_backend.route(name, 16, 16, index, WORKSPACE_BYTES)
+    if not r.merge:
+        pytest.skip(f"{cake_jit.sm_count(index)} SMs: 16 tokens run no split merge")
+    p = _problem(device, dtype)
+    expected = _run(p)
+    shifted = _offset(
+        torch.zeros(WORKSPACE_BYTES, dtype=torch.uint8, device=device), 16
+    )
+    assert shifted.data_ptr() % 32 == 16
+    assert torch.equal(_run(p, workspace=shifted), expected)
+    two_d = torch.zeros(WORKSPACE_BYTES // 4, 4, dtype=torch.uint8, device=device)
+    assert torch.equal(_run(p, workspace=two_d), expected)
+    one_col = torch.zeros(16, 1, dtype=torch.uint8, device=device)
+    small = dict(p, query=p["query"][:1], block_tables=p["block_tables"][:1].contiguous(),
+                 seq_lens=p["seq_lens"][:1], sparse_mla_top_k=128)  # fmt: skip
+    small["block_tables"] = small["block_tables"][..., :128].contiguous()
+    _run(small, workspace=one_col)  # a plan without a split takes 16 bytes
+
+
+def test_empty_batch_returns_out() -> None:
+    device = _device_or_skip()
+    p = _problem(device, torch.float8_e4m3fn, batch=1)
+    p = dict(
+        p,
+        query=p["query"][:0],
+        block_tables=p["block_tables"][:0],
+        seq_lens=p["seq_lens"][:0],
+    )
+    out = torch.empty(0, 1, 128, 512, dtype=torch.bfloat16, device=device)
+    assert _run(p, out=out) is out
