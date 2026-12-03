@@ -841,6 +841,17 @@ def test_vc_preprocessor_step_schedule():
     long_perm = vc_token_permutation(long_v)[0]
     assert torch.equal(vc_token_permutation(long_v)[0], long_perm)
     assert torch.equal(vc_token_permutation(long_v)[0], long_perm)
+    # The tiles of a cluster are spread over the sequence. The running sum of
+    # the tile means then stays near the largest tile mean. In cluster order it
+    # grows with the sequence and the kernel's truncating adds lose accuracy.
+    tile_means = (
+        long_v[0, long_perm[0, 0], 0]
+        .float()
+        .view(-1, vca.VC_K_BLOCK_SIZE, _HEAD_DIM)
+        .mean(1)
+    )
+    peak = tile_means.cumsum(0).abs().amax(0) / tile_means.abs().amax(0)
+    assert peak.median() < 32
     out = wrapper.run(q, step0.k, step0.v, vc=step0.params)
     assert (
         _relative_error(out.float(), vca.vc_reference(q, step0, sm_scale=sm_scale))

@@ -53,7 +53,13 @@ from typing import Any
 
 import torch
 
-from . import VC_HEAD_DIM, VCAttentionParams, vc_qk8_dtype, vc_repair_tiles
+from . import (
+    VC_HEAD_DIM,
+    VC_K_BLOCK_SIZE,
+    VCAttentionParams,
+    vc_qk8_dtype,
+    vc_repair_tiles,
+)
 
 # V-Smooth schedule. The paper groups and demeans on the first quarter of the
 # denoising steps and keeps the permutation afterwards. The refresh cadence
@@ -557,7 +563,8 @@ def vc_token_permutation(
     Returns the int64 permutation ``[B, H, S]`` and the ``[B*H, k, D]`` centroids.
     ``V[b, perm[b, h], h]`` lists the tokens cluster by cluster, so 128-token K/V
     tiles hold similar values and their tile means remove most of the value
-    energy. ``init_centroids`` from a previous call warm-starts the clustering,
+    energy. The whole tiles are then spread over the sequence with a fixed
+    stride. ``init_centroids`` from a previous call warm-starts the clustering,
     as the paper does when the grouping is refreshed a few denoising steps later.
     A cold start uses one set of seed rows for every batch element and head.
     The rows come from ``generator`` or without one from the fixed rows of
@@ -616,6 +623,18 @@ def vc_token_permutation(
             seed_rows = torch.randperm(s, device=v.device, generator=generator)[
                 :num_clusters
             ]
+    # In label order the tiles of one cluster follow each other. Their means
+    # then add up in the kernel to a running sum far above the output before
+    # the other clusters cancel it. Every tensor-core add truncates at the
+    # scale of that sum. A fixed stride spreads the tiles of each cluster over
+    # the sequence. A tile keeps its tokens.
+    tiles = s // VC_K_BLOCK_SIZE
+    spread = None
+    if tiles > 1:
+        stride = next(
+            g for g in range(round(0.618 * tiles), tiles) if math.gcd(g, tiles) == 1
+        )
+        spread = (torch.arange(tiles, device=v.device) * stride) % tiles
     for bi in range(b):
         for h0 in range(0, h, chunk_h):
             h1 = min(h, h0 + chunk_h)
@@ -655,7 +674,13 @@ def vc_token_permutation(
                     centroids,
                 )
             assert labels is not None
-            perm_out[bi, h0:h1] = torch.argsort(labels, dim=-1, stable=True)
+            order = torch.argsort(labels, dim=-1, stable=True)
+            if spread is not None:
+                whole = tiles * VC_K_BLOCK_SIZE
+                order[:, :whole] = (
+                    order[:, :whole].view(gsz, tiles, VC_K_BLOCK_SIZE)[:, spread]
+                ).flatten(1)
+            perm_out[bi, h0:h1] = order
             cent_out[g0 : g0 + gsz] = centroids
             del x, x_sq
     return perm_out, cent_out
