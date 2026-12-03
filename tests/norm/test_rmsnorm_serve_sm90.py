@@ -122,20 +122,24 @@ def test_dispatch_table_loads_and_matches_guard_constants():
     op = table["ops"]["rmsnorm_serve"]
     assert op["envelope"]["max_tokens"] == 8192
     assert table["backends"] == list(RMSNORM_BACKENDS)
-    assert op["envelope"]["auto_max_tokens"] == 256
-    wide = {"1024": 512, "2048": 512, "4096": 512, "6144": 512}
-    assert op["envelope"]["auto_max_tokens_by_hidden"] == wide
+    caps = op["envelope"]["auto_max_tokens_by_hidden"]
+    assert "auto_max_tokens" not in op["envelope"]  # no band-wide cap
     band = op["envelope"]["hidden_band"]
     assert band == {"min": 512, "max": 6144, "multiple_of": 8}
-    # {hidden: max tokens}: the whole band at 256, the measured widths at 512
+    # {hidden: max tokens}: measured widths only, each with its own cap; the
+    # package data and the compiled-in table agree
     policy = _dispatch_table()
-    assert set(policy) == set(range(512, 6145, 8))
-    assert {h: t for h, t in policy.items() if t != 256} == {
-        int(h): t for h, t in wide.items()
-    }
-    assert policy == {
-        h: serve._AUTO_MAX_TOKENS_BY_H.get(h, serve._AUTO_MAX_TOKENS) for h in policy
-    }
+    assert policy == {int(h): t for h, t in caps.items()}
+    assert policy == serve._AUTO_MAX_TOKENS_BY_H
+    assert all(h % 8 == 0 and 512 <= h <= 6144 for h in policy)
+    assert policy[512] == 64
+    assert {h for h, t in policy.items() if t == 128} == {520, 576, 640}
+    assert {h for h, t in policy.items() if t == 256} == {896, 1024, 1032, 1536}
+    assert {h for h, t in policy.items() if t == 512} == {
+        2048, 2056, 2560, 2816, 3072, 3080, 3584, 3840, 4096, 4608, 5120, 6136, 6144,
+    }  # fmt: skip
+    # measured and left out, and widths never measured
+    assert not {768, 1280, 1792, 528, 4104, 6128} & set(policy)
 
 
 def test_unknown_backend_raises():
@@ -313,21 +317,40 @@ def test_auto_routes_on_allowlist_only():
     [
         (1, 512, "auto", 1),
         (4, 512, "auto", 1),
-        (256, 512, "auto", 1),
-        (257, 512, "auto", 0),
-        (512, 512, "auto", 0),
-        (256, 3080, "auto", 1),
-        (257, 3080, "auto", 0),
-        (64, 6144, "auto", 1),
-        (65, 6144, "auto", 1),
-        (512, 1024, "auto", 1),
+        (64, 512, "auto", 1),
+        (65, 512, "auto", 0),
+        (128, 512, "auto", 0),
+        (256, 512, "auto", 0),
+        (128, 520, "auto", 1),
+        (256, 520, "auto", 0),
+        (128, 640, "auto", 1),
+        (129, 640, "auto", 0),
+        (256, 896, "auto", 1),
+        (257, 896, "auto", 0),
+        (256, 1024, "auto", 1),
+        (257, 1024, "auto", 0),
+        (512, 1024, "auto", 0),
+        (256, 1536, "auto", 1),
+        (257, 1536, "auto", 0),
         (512, 2048, "auto", 1),
         (513, 2048, "auto", 0),
+        (512, 3080, "auto", 1),
+        (513, 3080, "auto", 0),
         (512, 4096, "auto", 1),
+        (64, 6144, "auto", 1),
+        (65, 6144, "auto", 1),
         (512, 6144, "auto", 1),
         (513, 6144, "auto", 0),
+        # measured widths left out, and widths never measured
+        (1, 768, "auto", 0),
+        (4, 768, "auto", 0),
+        (4, 1280, "auto", 0),
+        (4, 1792, "auto", 0),
+        (4, 528, "auto", 0),
+        (4, 4104, "auto", 0),
         (8192, 512, "auto", 0),
         (2048, 4096, "auto", 0),
+        (4, 768, "specialized", 1),
         (8192, 512, "specialized", 1),
     ],
 )
@@ -452,7 +475,16 @@ def test_manifest_policy_loaded_once(tmp_path, monkeypatch):
         resources.files("flashinfer").joinpath(serve._DISPATCH_FILE).read_text()
     )
     env = table["ops"]["rmsnorm_serve"]["envelope"]
-    env.update(auto_max_tokens=2, auto_max_tokens_by_hidden={"4096": 1024, "6144": 7})
+    env.update(
+        auto_max_tokens_by_hidden={
+            "1024": 4,  # below the file's band
+            "2048": 2,
+            "2056": 4,  # off the file's step
+            "4096": 1024,  # above the compiled-in cap
+            "4104": 4,  # not a compiled-in width
+            "6144": 7,
+        }
+    )
     env["hidden_band"].update(min=2048, max=6144, multiple_of=2048)
     path = tmp_path / serve._DISPATCH_FILE
     path.write_text(json.dumps(table))
@@ -514,7 +546,7 @@ def test_auto_build_cooldown(monkeypatch):
         "auto: JIT build failed": 1,
         "auto: JIT build cooldown": 1,
     }
-    # the cooldown is per (H, dtype): another width still builds
+    # the cooldown is per (H, dtype, PDL mode): another width still builds
     other, weight = _case(tokens=2, hidden=4096)
     assert serve.try_rmsnorm_serve_sm90(torch.empty_like(other), other, weight, 1e-6)
     # an explicit pin retries at once and raises on a failed build
@@ -536,7 +568,11 @@ def test_failed_submission_not_attributed(monkeypatch, route):
     specialist = Mock(side_effect=failure)
     incumbent = Mock(side_effect=failure)
     x, w = _case(tokens=2)
-    monkeypatch.setattr(serve, "_COMPILED", {(2048, torch.bfloat16): specialist})
+    monkeypatch.setattr(
+        serve,
+        "_COMPILED",
+        {(2048, torch.bfloat16, pdl): specialist for pdl in (False, True)},
+    )
     monkeypatch.setattr(
         flashinfer.norm, "get_norm_module", lambda: Mock(rmsnorm=incumbent)
     )
@@ -566,24 +602,223 @@ def test_single_row_strides():
     torch.testing.assert_close(out, _ref(x, w), atol=0.01, rtol=0.02)
 
 
+# --------------------------------------------------------------------------
+# Programmatic dependent launch: enable_pdl is honoured like on the incumbent
+# --------------------------------------------------------------------------
+
+
+def _record_specialized_launches(monkeypatch, hidden):
+    """Compile both launch modes of ``hidden``, then wrap them so a test sees
+    which (H, dtype, PDL mode) kernel each call launched."""
+    x, w = _case(tokens=2, hidden=hidden)
+    for enable_pdl in (None, False):
+        flashinfer.norm.rmsnorm(x, w, backend="specialized", enable_pdl=enable_pdl)
+    launched = []
+
+    def recording(key, fn):
+        def launch(*args):
+            launched.append(key)
+            return fn(*args)
+
+        return launch
+
+    wrapped = {key: recording(key, fn) for key, fn in serve._COMPILED.items()}
+    monkeypatch.setattr(serve, "_COMPILED", wrapped)
+    _reset_rmsnorm_serve_sm90_stats()
+    return launched
+
+
+@pytest.mark.parametrize("backend", ["auto", "specialized"])
+@pytest.mark.parametrize(
+    "enable_pdl,launched_with_pdl", [(None, True), (True, True), (False, False)]
+)
+def test_enable_pdl_selects_the_launch_mode(
+    monkeypatch, backend, enable_pdl, launched_with_pdl
+):
+    """None and True launch the specialized kernel with PDL, False without,
+    under auto and under the explicit pin; the route does not depend on it."""
+    _sm90_or_skip(dsl=True)
+    launched = _record_specialized_launches(monkeypatch, 2048)
+    x, w = _case(tokens=4, hidden=2048)
+    y = flashinfer.norm.rmsnorm(x, w, backend=backend, enable_pdl=enable_pdl)
+    assert launched == [(2048, torch.bfloat16, launched_with_pdl)]
+    stats = _rmsnorm_serve_sm90_stats()
+    assert stats["backend_dispatches"]["specialized"] == 1, stats
+    assert not stats["fallback_reasons"], stats
+    torch.testing.assert_close(y, _ref(x, w), atol=0.01, rtol=0.02)
+
+
+@pytest.mark.parametrize(
+    "tokens,hidden",
+    [(64, 2048), (2, 2048), (16, 512), (8, 520), (64, 6144), (65, 6144), (256, 768)],
+)
+def test_pdl_on_and_off_match_reference_and_each_other(tokens, hidden):
+    """The two launch modes share their arithmetic: same bits, both within
+    tolerance of the reference."""
+    _sm90_or_skip(dsl=True)
+    x, w = _case(tokens=tokens, hidden=hidden)
+    outs = {
+        enable_pdl: flashinfer.norm.rmsnorm(
+            x, w, backend="specialized", enable_pdl=enable_pdl
+        )
+        for enable_pdl in (None, True, False)
+    }
+    assert _rmsnorm_serve_sm90_stats()["backend_dispatches"]["specialized"] == 3
+    ref = _ref(x, w)
+    for y in outs.values():
+        assert _matched(y, ref) >= 0.999
+    assert torch.equal(outs[None], outs[True])
+    assert torch.equal(outs[None], outs[False])
+
+
 @pytest.mark.parametrize("enable_pdl", [False, True])
-def test_explicit_pdl_preserved(monkeypatch, enable_pdl):
+def test_explicit_pdl_reaches_the_pinned_incumbent(monkeypatch, enable_pdl):
     _sm90_or_skip()
-    monkeypatch.setattr(flashinfer.norm, "_USE_CUDA_NORM", False)
-    monkeypatch.setattr(flashinfer.norm, "_use_cuda_norm", lambda device: True)
     monkeypatch.setattr(flashinfer.norm, "device_support_pdl", lambda device: True)
     module = Mock()
     monkeypatch.setattr(flashinfer.norm, "get_norm_module", lambda: module)
     x, w = _case(tokens=4)
-    flashinfer.norm.rmsnorm(x, w, enable_pdl=enable_pdl)
-    with pytest.raises(ValueError, match="PDL"):
-        flashinfer.norm.rmsnorm(x, w, backend="specialized", enable_pdl=True)
+    flashinfer.norm.rmsnorm(x, w, backend="cuda", enable_pdl=enable_pdl)
     module.rmsnorm.assert_called_once()
     assert module.rmsnorm.call_args.args[-1] is enable_pdl
     stats = _rmsnorm_serve_sm90_stats()
-    assert stats["calls"] == 1
-    assert stats["fallback_reasons"] == {"specialized: PDL not supported": 1}
-    assert not any(stats["backend_dispatches"].values())
+    assert stats["backend_dispatches"] == {"specialized": 0, "cuda": 1, "cute-dsl": 0}
+
+
+# --------------------------------------------------------------------------
+# CUDA graphs: launches queued back to back, with and without PDL neighbours
+# --------------------------------------------------------------------------
+
+_GRAPH_DEPTH = 8
+
+
+def _replay_matches_eager(body, x, replays=6):
+    """Capture ``body`` (which reads ``x`` and returns its result tensor),
+    then check every replay bitwise against the same calls run eagerly on
+    the same, freshly changed, input."""
+    body()  # warm: nothing compiles under capture
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = body()
+    for _ in range(replays):
+        x.copy_((torch.randn_like(x, dtype=torch.float32) * 2.0).to(x.dtype))
+        start = x.clone()
+        graph.replay()
+        torch.cuda.synchronize()
+        got = result.clone()
+        x.copy_(start)
+        expected = body().clone()
+        torch.cuda.synchronize()
+        assert torch.equal(got, expected)
+
+
+@pytest.mark.parametrize("enable_pdl", [None, False])
+@pytest.mark.parametrize("backend", ["auto", "specialized"])
+@pytest.mark.parametrize(
+    "tokens,hidden", [(128, 520), (4, 512), (512, 2048), (64, 6144)]
+)
+def test_graph_of_back_to_back_calls_matches_eager(tokens, hidden, backend, enable_pdl):
+    """A chain of calls in one graph, each reading the previous call's
+    output: with PDL every kernel must wait for its predecessor before its
+    first read. Replays are bitwise equal to eager execution."""
+    _sm90_or_skip(dsl=True)
+    x, w = _case(tokens=tokens, hidden=hidden)
+    bufs = [torch.empty_like(x) for _ in range(_GRAPH_DEPTH)]
+
+    def body():
+        src = x
+        for dst in bufs:
+            flashinfer.norm.rmsnorm(
+                src, w, out=dst, backend=backend, enable_pdl=enable_pdl
+            )
+            src = dst
+        return src
+
+    body()
+    _reset_rmsnorm_serve_sm90_stats()
+    _replay_matches_eager(body, x, replays=4)
+    stats = _rmsnorm_serve_sm90_stats()
+    # warm + capture + one eager run per replay, every call on the kernel
+    assert stats["backend_dispatches"]["specialized"] == _GRAPH_DEPTH * 6, stats
+    assert not stats["fallback_reasons"], stats
+
+
+def test_graph_capture_follows_the_auto_envelope():
+    """Capture changes nothing about routing: a cell auto admits is captured
+    on the specialized kernel, one it does not admit (H=520 at T=256, slower
+    than the incumbent when replayed back to back) on the incumbent."""
+    _sm90_or_skip(dsl=True)
+    for tokens, specialized in ((128, 4), (256, 0)):
+        x, w = _case(tokens=tokens, hidden=520)
+        out = torch.empty_like(x)
+        flashinfer.norm.rmsnorm(x, w, out=out)  # warm
+        torch.cuda.synchronize()
+        _reset_rmsnorm_serve_sm90_stats()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            for _ in range(4):
+                flashinfer.norm.rmsnorm(x, w, out=out)
+        stats = _rmsnorm_serve_sm90_stats()
+        assert stats["backend_dispatches"]["specialized"] == specialized, stats
+        assert stats["calls"] == specialized, stats
+        out.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out, _ref(x, w), atol=0.01, rtol=0.02)
+
+
+@pytest.mark.parametrize("enable_pdl", [None, False])
+def test_graph_of_in_place_back_to_back_calls_matches_eager(enable_pdl):
+    _sm90_or_skip(dsl=True)
+    x, w = _case(tokens=256, hidden=2048)
+    work = torch.empty_like(x)
+
+    def body():
+        work.copy_(x)
+        for _ in range(_GRAPH_DEPTH):
+            flashinfer.norm.rmsnorm(work, w, out=work, enable_pdl=enable_pdl)
+        return work
+
+    body()
+    _reset_rmsnorm_serve_sm90_stats()
+    _replay_matches_eager(body, x)
+    stats = _rmsnorm_serve_sm90_stats()
+    assert stats["backend_dispatches"]["specialized"] == _GRAPH_DEPTH * 8, stats
+
+
+@pytest.mark.parametrize("neighbour", ["pdl", "plain"])
+@pytest.mark.parametrize("enable_pdl", [None, False])
+def test_graph_with_predecessor_and_successor_matches_eager(neighbour, enable_pdl):
+    """The specialized kernel between two other kernels in one graph: a
+    PDL-launched incumbent rmsnorm on each side (it writes the specialized
+    call's input and reads its output), or plain non-PDL torch kernels."""
+    _sm90_or_skip(dsl=True)
+    x, w = _case(tokens=256, hidden=2048)
+    a, b, c = (torch.empty_like(x) for _ in range(3))
+
+    def other(src, dst):
+        if neighbour == "pdl":
+            flashinfer.norm.rmsnorm(
+                src, w, out=dst, backend="cute-dsl", enable_pdl=True
+            )
+        else:
+            torch.mul(src, 0.5, out=dst)
+
+    def body():
+        other(x, a)
+        flashinfer.norm.rmsnorm(a, w, out=b, enable_pdl=enable_pdl)
+        other(b, c)
+        return c
+
+    body()
+    _reset_rmsnorm_serve_sm90_stats()
+    _replay_matches_eager(body, x)
+    stats = _rmsnorm_serve_sm90_stats()
+    assert stats["backend_dispatches"]["specialized"] == 8, stats
+    torch.testing.assert_close(
+        b, _ref(a, w), atol=0.01, rtol=0.02
+    )  # the specialized link itself
 
 
 # --------------------------------------------------------------------------

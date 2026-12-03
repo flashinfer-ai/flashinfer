@@ -25,9 +25,12 @@ of :func:`flashinfer.norm.rmsnorm` (#5667 pattern):
   dispatch stats) — an explicitly selected backend never falls back; only
   ``"auto"`` routes around a refusal.
 - ``backend="auto"`` (the default) routes to ``"specialized"`` only on the
-  dispatch allowlist (``flashinfer/rmsnorm_serve_sm90_dispatch.json``): H a
-  multiple of 8 in [512, 6144] with T <= 256, and T <= 512 at
-  H = 1024, 2048, 4096 and 6144; otherwise among the named incumbents. Auto
+  dispatch allowlist (``flashinfer/rmsnorm_serve_sm90_dispatch.json``), a
+  per-width token cap for the hidden sizes that were measured: T <= 64 at
+  H = 512; T <= 128 at H = 520, 576 and 640; T <= 256 at H = 896, 1024,
+  1032 and 1536;
+  T <= 512 at H = 2048, 2056, 2560, 2816, 3072, 3080, 3584, 3840, 4096,
+  4608, 5120, 6136 and 6144; otherwise among the named incumbents. Auto
   is purely a router and carries no behavior of its own.  A process-level
   ``{hidden: max tokens}`` table (:func:`rmsnorm_serve_auto_caps`, empty
   without an SM90 device) lets other devices and off-envelope shapes bypass
@@ -39,8 +42,8 @@ of :func:`flashinfer.norm.rmsnorm` (#5667 pattern):
 
 The kernel is a CuTe DSL kernel whose per-H plan (``_plan``) picks vector
 width, thread count and values-per-thread from H itself.  It is generic over
-16-byte-vectorizable H; dispatch admits the measured band (H a multiple of 8
-in [512, 6144]).
+16-byte-vectorizable H; the explicit backend admits H a multiple of 8 in
+[512, 6144], and ``"auto"`` the measured widths listed above.
 
 Kill switch: ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` (checked per call;
 shared by FlashInfer's specialized kernels) disables this kernel:
@@ -57,12 +60,22 @@ compile target can run on SM90 (first call per process) and the dispatch
 allowlist (first call per process) — so a warm admitted call pays only the
 tensor checks and the kill switch's two ``os.environ`` reads.
 
+Programmatic dependent launch (PDL): the kernel honours ``rmsnorm``'s
+``enable_pdl`` argument exactly as the incumbent kernels do. ``None`` (the
+default) and ``True`` launch with PDL (every device this kernel serves is
+SM90, which supports it); ``False`` launches without. With PDL the kernel
+waits on the previous kernel before its first read and releases its
+dependents after its last store, so launches queued back to back (a CUDA
+graph, or eager calls behind other GPU work) overlap the way the incumbent's
+do. The two launch modes are separate compiled kernels with the same
+arithmetic: their outputs are bitwise identical.
+
 CUDA-graph rules: the compiled kernel takes its stream from the caller's
 current stream on every call (TVM-FFI env stream), so capture goes to the
 capture stream; nothing is JIT-compiled under capture (an uncompiled
-(H, dtype) during capture is declined — under ``"auto"`` the incumbent path,
-which has the same no-JIT-under-capture discipline once warmed, serves the
-call).
+(H, dtype, PDL mode) during capture is declined — under ``"auto"`` the
+incumbent path, which has the same no-JIT-under-capture discipline once
+warmed, serves the call).
 """
 
 import math
@@ -77,20 +90,43 @@ import cutlass.utils as cutlass_utils
 import torch
 from cutlass import Float32, Int32, const_expr
 
-# Envelope derived from the kernel's own guard relations and the measured
-# win envelope (12 timed serve rows + the H=4096 generality probe;
-# correctness additionally stressed at T=8192).
+# Envelope of the explicit backend: the kernel's own guard relations
+# (correctness stressed up to T=8192).
 _GENERIC_H_MIN = 512
 _GENERIC_H_MAX = 6144
 _MAX_TOKENS = 8192
 # backend="auto" admits a (H, T) cell only where the default caller measured
-# faster than the incumbent in eager wall time and not slower in device time
-# (H100 sweep over 17 widths of the band): every sampled width wins through
-# T=256; at T=512 two of them (H=512, H=3080) lose device time, so the band
-# stops at 256 and only the widths measured to win at 512 go further. Neither
-# restriction applies to an explicit specialist pin.
-_AUTO_MAX_TOKENS = 256
-_AUTO_MAX_TOKENS_BY_H = {1024: 512, 2048: 512, 4096: 512, 6144: 512}
+# not slower than the incumbent in every lens of an H100 sweep (T = 1..512 in
+# powers of two): eager wall time, eager device time, and CUDA-graph replay
+# with the calls back to back and with another kernel between them, with PDL
+# on and off. Only measured widths are listed, each with the largest T up to
+# which every sampled T passed with a margin (a T that only ties, such as
+# H=512 at T=128, is left out). Measured and left out: H = 768, 1280 and 1792
+# (slower at T = 1-2 when replayed back to back). The explicit specialist pin
+# is not restricted by this table.
+_AUTO_MAX_TOKENS_BY_H = {
+    512: 64,
+    520: 128,
+    576: 128,
+    640: 128,
+    896: 256,
+    1024: 256,
+    1032: 256,
+    1536: 256,
+    2048: 512,
+    2056: 512,
+    2560: 512,
+    2816: 512,
+    3072: 512,
+    3080: 512,
+    3584: 512,
+    3840: 512,
+    4096: 512,
+    4608: 512,
+    5120: 512,
+    6136: 512,
+    6144: 512,
+}
 
 # Deprecated kill alias ("0"), kept for one release.
 _ENV_VAR = "FLASHINFER_SM90_SERVE_RMSNORM"
@@ -186,7 +222,6 @@ def _parse_policy(table) -> dict:
         raise ValueError("incompatible SM90 auto policy")
     env = op["envelope"]
     max_tokens = positive(env["max_tokens"])
-    cap = positive(env["auto_max_tokens"])
     by_hidden = env["auto_max_tokens_by_hidden"]
     if not isinstance(by_hidden, dict):
         raise ValueError("expected per-width token caps")
@@ -197,14 +232,9 @@ def _parse_policy(table) -> dict:
     if lo > hi:
         raise ValueError("invalid hidden band")
     return {
-        h: min(
-            by_hidden.get(h, cap),
-            _AUTO_MAX_TOKENS_BY_H.get(h, _AUTO_MAX_TOKENS),
-            max_tokens,
-            _MAX_TOKENS,
-        )
-        for h in range(_GENERIC_H_MIN, _GENERIC_H_MAX + 1, 8)
-        if lo <= h <= hi and h % step == 0
+        h: min(t, _AUTO_MAX_TOKENS_BY_H[h], max_tokens, _MAX_TOKENS)
+        for h, t in sorted(by_hidden.items())
+        if h in _AUTO_MAX_TOKENS_BY_H and lo <= h <= hi and h % step == 0
     }
 
 
@@ -265,9 +295,15 @@ def _rmsnorm_kernel(
     NWARP: cutlass.Constexpr,
     INV_H: cutlass.Constexpr,
     EXACT: cutlass.Constexpr,
+    PDL: cutlass.Constexpr,
 ):
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
+
+    # PDL: wait for the previous kernel before the first global read, so
+    # everything it wrote (possibly this kernel's input or weight) is visible.
+    if const_expr(PDL):
+        cute.arch.griddepcontrol_wait()
 
     idxs = []
     frx = []
@@ -352,6 +388,13 @@ def _rmsnorm_kernel(
             if idxs[j][0] < NV:
                 cute.autovec_copy(fo, ov[(bidx, idxs[j][1], None)])
 
+    # PDL: release the dependent launch after this thread's last store, the
+    # incumbent rmsnorm kernels' placement. A dependent that honours PDL
+    # still waits for this whole grid before reading; releasing here only
+    # lets its launch overlap this kernel's exit.
+    if const_expr(PDL):
+        cute.arch.griddepcontrol_launch_dependents()
+
 
 @cute.jit
 def _rmsnorm_host(
@@ -366,6 +409,7 @@ def _rmsnorm_host(
     VPT: cutlass.Constexpr,
     NV: cutlass.Constexpr,
     EXACT: cutlass.Constexpr,
+    PDL: cutlass.Constexpr,
 ):
     t = mX.shape[0]
     xv = cute.make_tensor(
@@ -377,19 +421,21 @@ def _rmsnorm_host(
     wv = cute.make_tensor(mW.iterator, cute.make_layout((NV, VEC), stride=(VEC, 1)))
     nwarp = THREADS // 32
     _rmsnorm_kernel(
-        xv, wv, ov, eps, VEC, THREADS, VPT, NV, nwarp, 1.0 / H, EXACT
+        xv, wv, ov, eps, VEC, THREADS, VPT, NV, nwarp, 1.0 / H, EXACT, PDL
     ).launch(
         grid=[t, 1, 1],
         block=[THREADS, 1, 1],
         smem=128 if nwarp > 1 else 0,
         stream=stream,
+        use_pdl=PDL,
     )
 
 
+# (H, dtype, PDL mode) -> compiled callable.
 _COMPILED: dict = {}
 
 
-def _build(h, torch_dtype):
+def _build(h, torch_dtype, pdl):
     dt = _TORCH2CUTE[torch_dtype]
     vec, nv, threads, vpt, exact = _plan(h)
     batch = cute.sym_int()
@@ -414,13 +460,14 @@ def _build(h, torch_dtype):
         vpt,
         nv,
         exact,
+        pdl,
         options="--enable-tvm-ffi",
     )
 
 
 # A failed JIT build is not retried by backend="auto" until this many seconds
-# have passed (per (H, dtype) key); an explicit pin always retries.
-_RETRY_AT: dict[tuple[int, torch.dtype], float] = {}
+# have passed (per (H, dtype, PDL mode) key); an explicit pin always retries.
+_RETRY_AT: dict[tuple[int, torch.dtype, bool], float] = {}
 _BUILD_BACKOFF = 5.0
 
 
@@ -524,22 +571,21 @@ def try_rmsnorm_serve_sm90(
     envelope.  Returns ``True`` when the output has been produced; ``False``
     means the caller must run an incumbent backend (auto routing's composable
     path: guard miss, kill switch, off the auto allowlist, or an uncompiled
-    (H, dtype) under CUDA-graph capture).  ``requested`` is the public
+    (H, dtype, PDL mode) under CUDA-graph capture).  ``requested`` is the public
     backend kwarg: "specialized" is explicit (guards still apply, and a guard
     miss RAISES ``ValueError`` with the reason — an explicitly selected
     backend never falls back); "auto" additionally requires the dispatch
     allowlist to be loaded; the incumbent names never reach this kernel.
     Incumbent-backend attribution is the caller's
     (record_incumbent_dispatch), since only the caller knows which
-    implementation ran."""
+    implementation ran.  ``enable_pdl`` is the public argument: ``False``
+    launches without PDL, ``None`` and ``True`` with it (the guard admits
+    SM90 devices only, and SM90 supports PDL)."""
     auto = requested == "auto"
     if not auto and requested != "specialized":
         return False
     if _disabled():
         _fallback(f"{requested}: kill switch")
-        return False
-    if enable_pdl:
-        _fallback(f"{requested}: PDL not supported")
         return False
     if input.dim() != 2:
         _fallback(f"{requested}: input dim {input.dim()}")
@@ -613,11 +659,14 @@ def try_rmsnorm_serve_sm90(
         if reason is not None:
             _fallback(f"{requested}: {reason}")
             return False
-    key = (hidden, torch.bfloat16)
+    # Same resolution as the incumbent path (None and True mean "PDL where the
+    # device supports it"); the device is SM90 here, so no capability query.
+    pdl = enable_pdl is None or bool(enable_pdl)
+    key = (hidden, torch.bfloat16, pdl)
     fn = _COMPILED.get(key)
     if fn is None:
         if _capturing_on(device):
-            # Never JIT-compile a new (H, dtype) kernel under capture.
+            # Never JIT-compile a new (H, dtype, PDL mode) kernel under capture.
             _fallback(f"{requested}: kernel uncompiled under capture")
             return False
         if _cooling_down(key, requested):
@@ -629,7 +678,7 @@ def try_rmsnorm_serve_sm90(
             # current device may be a different architecture, and a callable
             # compiled there would not launch on this one.
             with torch.cuda.device(device):
-                fn = _build(hidden, torch.bfloat16)
+                fn = _build(hidden, torch.bfloat16, pdl)
         except Exception:
             return _build_failed(key, requested)
         _RETRY_AT.pop(key, None)

@@ -1327,9 +1327,10 @@ def rmsnorm(
     enable_pdl: bool
         Whether to enable `programmatic dependent launch
         <https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/programmatic-dependent-launch.html>`_
-        Passing either True or False explicitly keeps backend="auto"
-        on the incumbent path, so toggling PDL preserves its numerical behavior.
-        The specialized backend currently supports only non-PDL launches.
+        Every backend honours it the same way: ``None`` and ``True`` launch
+        with PDL where the device supports it, ``False`` without. It does not
+        change which backend ``"auto"`` selects, so toggling PDL preserves
+        the numerical behavior.
     backend: str
         One of ``("auto", "specialized", "cuda", "cute-dsl")``.
         ``"specialized"`` selects the specialized SM90 serve-shape kernel,
@@ -1341,9 +1342,10 @@ def rmsnorm(
         device), and unknown names raise ``ValueError``. ``"auto"``
         (default) is purely a router over the named backends: it routes to
         ``"specialized"`` only on its dispatch allowlist
-        (``flashinfer/rmsnorm_serve_sm90_dispatch.json``: H a multiple of
-        8 in [512, 6144] with T <= 256, and T <= 512 at H = 1024, 2048,
-        4096 and 6144), and otherwise between ``"cuda"`` and ``"cute-dsl"``
+        (``flashinfer/rmsnorm_serve_sm90_dispatch.json``: a token cap per
+        measured hidden size, e.g. T <= 64 at H = 512, T <= 256 at
+        H = 1024 and T <= 512 at H = 2048, 4096 and 6144), and otherwise
+        between ``"cuda"`` and ``"cute-dsl"``
         by device/runtime support. A process with no SM90 device skips the
         specialized dispatch after its first call, and one table lookup on
         the shape skips the guard for off-envelope calls.
@@ -1395,12 +1397,7 @@ def _rmsnorm_impl(
         if caps is None:
             caps = _resolve_rmsnorm_serve_auto(input)
         device = input.device
-        if (
-            caps
-            and enable_pdl is None
-            and not _USE_CUDA_NORM
-            and input.dtype is torch.bfloat16
-        ):
+        if caps and not _USE_CUDA_NORM and input.dtype is torch.bfloat16:
             # Only a process with an SM90 device gets here. One table lookup
             # on the shape keeps the specialized dispatch off the hot path
             # for calls it can never serve (off-envelope shape or token
@@ -1413,7 +1410,7 @@ def _rmsnorm_impl(
                 and 0 < shape[0] <= caps.get(shape[1], 0)
                 and _rmsnorm_serve_device_eligible(device)
             ):
-                if _try_rmsnorm_serve_sm90(out, input, weight, eps):
+                if _try_rmsnorm_serve_sm90(out, input, weight, eps, "auto", enable_pdl):
                     return
                 attribute = True  # consulted and declined
         use_cuda = _use_cuda_norm(device)
