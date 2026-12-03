@@ -83,7 +83,7 @@ __device__ __forceinline__ float mul_f32_rz_noftz(float a, float b) {
 extern "C" {
 
 __global__ __launch_bounds__(128) void
-kernel_cake_gdp_8f8062d89b8b871f1e2f(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k, __nv_bfloat16* __restrict__ v, __half* __restrict__ state, float* __restrict__ A_log, __nv_bfloat16* __restrict__ a, float* __restrict__ dt_bias, __nv_bfloat16* __restrict__ b, __nv_bfloat16* __restrict__ out, int* __restrict__ initial_state_indices, int* __restrict__ output_state_indices, int* __restrict__ ssm_state_indices, long long* __restrict__ rand_seed, CakeFastDivmod heads, int num_tokens, float scale, int disable_state_update, int use_ssm_state_indices, int philox_rounds, long long state_size_p0, long long state_stride_p0, long long state_stride_p1, long long k_stride_p0, long long k_stride_p1, long long k_stride_p2, long long v_stride_p0, long long v_stride_p1, long long v_stride_p2, long long b_stride_p0, long long b_stride_p1, long long b_stride_p2, long long q_stride_p0, long long q_stride_p1, long long q_stride_p2, long long a_stride_p0, long long a_stride_p1, long long a_stride_p2, long long state_stride_p2, long long out_stride_p0, long long out_stride_p1, long long out_stride_p2, long long ssm_state_indices_stride_p0, long long ssm_state_indices_stride_p1)
+kernel_cake_gdp_8f8062d89b8b871f1e2f(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k, __nv_bfloat16* __restrict__ v, __half* __restrict__ state, float* __restrict__ A_log, __nv_bfloat16* __restrict__ a, float* __restrict__ dt_bias, __nv_bfloat16* __restrict__ b, __nv_bfloat16* __restrict__ out, int* __restrict__ initial_state_indices, int* __restrict__ output_state_indices, int* __restrict__ ssm_state_indices, long long* __restrict__ rand_seed, CakeFastDivmod heads, int num_tokens, float scale, float lower_bound, int disable_state_update, int use_ssm_state_indices, int philox_rounds, long long state_size_p0, long long state_stride_p0, long long state_stride_p1, long long k_stride_p0, long long k_stride_p1, long long k_stride_p2, long long v_stride_p0, long long v_stride_p1, long long v_stride_p2, long long b_stride_p0, long long b_stride_p1, long long b_stride_p2, long long q_stride_p0, long long q_stride_p1, long long q_stride_p2, long long a_stride_p0, long long a_stride_p1, long long a_stride_p2, long long state_stride_p2, long long out_stride_p0, long long out_stride_p1, long long out_stride_p2, long long ssm_state_indices_stride_p0, long long ssm_state_indices_stride_p1)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -143,9 +143,9 @@ kernel_cake_gdp_8f8062d89b8b871f1e2f(__nv_bfloat16* __restrict__ q, __nv_bfloat1
     int pre_q_shift = warp_local + 1;
     int pre_q_first = ((pre_q_shift < 4) ? pre_q_shift : pre_q_shift - 4);
     int pre_t = ((pre_q_first) < (num_tokens - 1) ? (pre_q_first) : (num_tokens - 1));
-    float pre_k[4];
-    float pre_q[4];
-    float pre_s[5];
+    alignas(8) float pre_k[4];
+    alignas(8) float pre_q[4];
+    alignas(8) float pre_s[5];
     long long pre_k_index = (long long)n * k_stride_p0 + (long long)pre_m * k_stride_p1 + (long long)h * k_stride_p2;
     {
         uint2 _vld_0;
@@ -178,13 +178,13 @@ kernel_cake_gdp_8f8062d89b8b871f1e2f(__nv_bfloat16* __restrict__ q, __nv_bfloat1
     pre_s[3] = dt_bias[h];
     pre_s[4] = A_log[h];
     if (read_state_slot_valid != 0) {
-        float r_q[4];
-        float r_k[4];
-        float r_h[4];
-        unsigned int h_words[2];
-        unsigned int h_noise[8];
-        unsigned int p_words[4];
-        unsigned int raw_w[4];
+        alignas(8) float r_q[4];
+        alignas(8) float r_k[4];
+        alignas(8) float r_h[4];
+        alignas(8) unsigned int h_words[2];
+        alignas(8) unsigned int h_noise[8];
+        alignas(8) unsigned int p_words[4];
+        alignas(8) unsigned int raw_w[4];
         int pair_own = lane_local >> 4 & 1;
         long long raw_row = read_state_head_base + (long long)(split_v_base + warp_local + pair_own * 4) * state_stride_p2;
         long long raw_row_4 = read_state_head_base + (long long)(split_v_base + warp_local + 4 - pair_own * 4) * state_stride_p2;
@@ -363,8 +363,11 @@ kernel_cake_gdp_8f8062d89b8b871f1e2f(__nv_bfloat16* __restrict__ q, __nv_bfloat1
                 }
                 float _exp_13 = __expf(pre_s[4]);
                 float g_log = -_exp_13 * softplus_x;
-                float _exp_14 = __expf(g_log);
-                sAlpha[pre_t] = _exp_14;
+                float _max_14;
+                asm("max.NaN.f32 %0, %1, %2;" : "=f"(_max_14) : "f"(g_log), "f"(lower_bound));
+                g_log = _max_14;
+                float _exp_15 = __expf(g_log);
+                sAlpha[pre_t] = _exp_15;
             }
         }
         __syncthreads();
@@ -372,10 +375,10 @@ kernel_cake_gdp_8f8062d89b8b871f1e2f(__nv_bfloat16* __restrict__ q, __nv_bfloat1
         int row_a = warp_local + own * 4;
         int v_row_a = split_v_base + row_a;
         int v_row_b = split_v_base + warp_local + 4 - own * 4;
-        float ha0[2];
-        float ha1[2];
-        float hb0[2];
-        float hb1[2];
+        alignas(8) float ha0[2];
+        alignas(8) float ha1[2];
+        alignas(8) float hb0[2];
+        alignas(8) float hb1[2];
         #pragma unroll
         for (int _pair = 0; _pair < 1; _pair++) {
             asm volatile(
@@ -491,16 +494,16 @@ kernel_cake_gdp_8f8062d89b8b871f1e2f(__nv_bfloat16* __restrict__ q, __nv_bfloat1
             k_pair0_y_11 = fma_2_4;
             float sum_a = k_pair0_x_10 + k_pair0_y_10;
             float sum_b = k_pair0_x_11 + k_pair0_y_11;
-            float _shfl_xor_sync_15 = __shfl_xor_sync(0xFFFFFFFF, sum_b, 16);
-            sum_a = sum_a + _shfl_xor_sync_15;
-            float _shfl_xor_sync_16 = __shfl_xor_sync(0xFFFFFFFF, sum_a, 8);
+            float _shfl_xor_sync_16 = __shfl_xor_sync(0xFFFFFFFF, sum_b, 16);
             sum_a = sum_a + _shfl_xor_sync_16;
-            float _shfl_xor_sync_17 = __shfl_xor_sync(0xFFFFFFFF, sum_a, 4);
+            float _shfl_xor_sync_17 = __shfl_xor_sync(0xFFFFFFFF, sum_a, 8);
             sum_a = sum_a + _shfl_xor_sync_17;
-            float _shfl_xor_sync_18 = __shfl_xor_sync(0xFFFFFFFF, sum_a, 2);
+            float _shfl_xor_sync_18 = __shfl_xor_sync(0xFFFFFFFF, sum_a, 4);
             sum_a = sum_a + _shfl_xor_sync_18;
-            float _shfl_xor_sync_19 = __shfl_xor_sync(0xFFFFFFFF, sum_a, 1);
+            float _shfl_xor_sync_19 = __shfl_xor_sync(0xFFFFFFFF, sum_a, 2);
             sum_a = sum_a + _shfl_xor_sync_19;
+            float _shfl_xor_sync_20 = __shfl_xor_sync(0xFFFFFFFF, sum_a, 1);
+            sum_a = sum_a + _shfl_xor_sync_20;
             float v_a = sV[j * 8 + row_a];
             float beta_val = sBeta[j];
             float vn_a = (v_a - sum_a) * beta_val;
@@ -564,16 +567,16 @@ kernel_cake_gdp_8f8062d89b8b871f1e2f(__nv_bfloat16* __restrict__ q, __nv_bfloat1
         k_pair0_y_17 = fma_2_11;
         float sum_hq_a = k_pair0_x_16 + k_pair0_y_16;
         float sum_hq_b = k_pair0_x_17 + k_pair0_y_17;
-        float _shfl_xor_sync_20 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_b, 16);
-        sum_hq_a = sum_hq_a + _shfl_xor_sync_20;
-        float _shfl_xor_sync_21 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_a, 8);
+        float _shfl_xor_sync_21 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_b, 16);
         sum_hq_a = sum_hq_a + _shfl_xor_sync_21;
-        float _shfl_xor_sync_22 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_a, 4);
+        float _shfl_xor_sync_22 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_a, 8);
         sum_hq_a = sum_hq_a + _shfl_xor_sync_22;
-        float _shfl_xor_sync_23 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_a, 2);
+        float _shfl_xor_sync_23 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_a, 4);
         sum_hq_a = sum_hq_a + _shfl_xor_sync_23;
-        float _shfl_xor_sync_24 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_a, 1);
+        float _shfl_xor_sync_24 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_a, 2);
         sum_hq_a = sum_hq_a + _shfl_xor_sync_24;
+        float _shfl_xor_sync_25 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_a, 1);
+        sum_hq_a = sum_hq_a + _shfl_xor_sync_25;
         if ((lane_local & 15) == 0) {
             long long out_index = (long long)n * out_stride_p0 + (long long)h * out_stride_p2;
             out[out_index + (long long)v_row_a] = sum_hq_a;
@@ -593,17 +596,17 @@ kernel_cake_gdp_8f8062d89b8b871f1e2f(__nv_bfloat16* __restrict__ q, __nv_bfloat1
             if (slot0 >= 0 && state_pool_size > (long long)slot0) {
                 long long snap_head = (long long)slot0 * state_stride_p0 + (long long)h * state_stride_p1;
                 if (philox_rounds != 0) {
-                    float _abs_25;
-                    asm("abs.f32 %0, %1;" : "=f"(_abs_25) : "f"(ha0[0]));
-                    unsigned int s = __as_u32(mul_f32_rz_noftz(_abs_25, __uint_as_float(125829120)));
-                    unsigned int _min_26 = ((s) < (260046848) ? (s) : (260046848));
-                    unsigned int h_0 = _min_26 + (h_noise[4] & 8191) >> 13;
+                    float _abs_26;
+                    asm("abs.f32 %0, %1;" : "=f"(_abs_26) : "f"(ha0[0]));
+                    unsigned int s = __as_u32(mul_f32_rz_noftz(_abs_26, __uint_as_float(125829120)));
+                    unsigned int _min_27 = ((s) < (260046848) ? (s) : (260046848));
+                    unsigned int h_0 = _min_27 + (h_noise[4] & 8191) >> 13;
                     unsigned int mag = ((s <= 2139095040) ? h_0 : 32256);
-                    float _abs_27;
-                    asm("abs.f32 %0, %1;" : "=f"(_abs_27) : "f"(ha0[1]));
-                    unsigned int s_0 = __as_u32(mul_f32_rz_noftz(_abs_27, __uint_as_float(125829120)));
-                    unsigned int _min_28 = ((s_0) < (260046848) ? (s_0) : (260046848));
-                    unsigned int h_1 = _min_28 + ((h_noise[4] & 536805376) >> 16) >> 13;
+                    float _abs_28;
+                    asm("abs.f32 %0, %1;" : "=f"(_abs_28) : "f"(ha0[1]));
+                    unsigned int s_0 = __as_u32(mul_f32_rz_noftz(_abs_28, __uint_as_float(125829120)));
+                    unsigned int _min_29 = ((s_0) < (260046848) ? (s_0) : (260046848));
+                    unsigned int h_1 = _min_29 + ((h_noise[4] & 536805376) >> 16) >> 13;
                     unsigned int mag_0 = ((s_0 <= 2139095040) ? h_1 : 32256);
                     uint32_t mags;
                     asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(mags) : "r"(mag), "r"(mag_0));
@@ -611,17 +614,17 @@ kernel_cake_gdp_8f8062d89b8b871f1e2f(__nv_bfloat16* __restrict__ q, __nv_bfloat1
                     asm("prmt.b32 %0, %1, %2, 0x7531;" : "=r"(signs) : "r"(__as_u32(ha0[0])), "r"(__as_u32(ha0[1])));
                     unsigned int word = signs & 2147516416u | mags;
                     p_words[0] = word;
-                    float _abs_29;
-                    asm("abs.f32 %0, %1;" : "=f"(_abs_29) : "f"(ha1[0]));
-                    unsigned int s_1 = __as_u32(mul_f32_rz_noftz(_abs_29, __uint_as_float(125829120)));
-                    unsigned int _min_30 = ((s_1) < (260046848) ? (s_1) : (260046848));
-                    unsigned int h_2 = _min_30 + (h_noise[5] & 8191) >> 13;
+                    float _abs_30;
+                    asm("abs.f32 %0, %1;" : "=f"(_abs_30) : "f"(ha1[0]));
+                    unsigned int s_1 = __as_u32(mul_f32_rz_noftz(_abs_30, __uint_as_float(125829120)));
+                    unsigned int _min_31 = ((s_1) < (260046848) ? (s_1) : (260046848));
+                    unsigned int h_2 = _min_31 + (h_noise[5] & 8191) >> 13;
                     unsigned int mag_1 = ((s_1 <= 2139095040) ? h_2 : 32256);
-                    float _abs_31;
-                    asm("abs.f32 %0, %1;" : "=f"(_abs_31) : "f"(ha1[1]));
-                    unsigned int s_2 = __as_u32(mul_f32_rz_noftz(_abs_31, __uint_as_float(125829120)));
-                    unsigned int _min_32 = ((s_2) < (260046848) ? (s_2) : (260046848));
-                    unsigned int h_3 = _min_32 + ((h_noise[5] & 536805376) >> 16) >> 13;
+                    float _abs_32;
+                    asm("abs.f32 %0, %1;" : "=f"(_abs_32) : "f"(ha1[1]));
+                    unsigned int s_2 = __as_u32(mul_f32_rz_noftz(_abs_32, __uint_as_float(125829120)));
+                    unsigned int _min_33 = ((s_2) < (260046848) ? (s_2) : (260046848));
+                    unsigned int h_3 = _min_33 + ((h_noise[5] & 536805376) >> 16) >> 13;
                     unsigned int mag_2 = ((s_2 <= 2139095040) ? h_3 : 32256);
                     uint32_t mags_0;
                     asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(mags_0) : "r"(mag_1), "r"(mag_2));
@@ -629,17 +632,17 @@ kernel_cake_gdp_8f8062d89b8b871f1e2f(__nv_bfloat16* __restrict__ q, __nv_bfloat1
                     asm("prmt.b32 %0, %1, %2, 0x7531;" : "=r"(signs_0) : "r"(__as_u32(ha1[0])), "r"(__as_u32(ha1[1])));
                     unsigned int word_0 = signs_0 & 2147516416u | mags_0;
                     p_words[1] = word_0;
-                    float _abs_33;
-                    asm("abs.f32 %0, %1;" : "=f"(_abs_33) : "f"(hb0[0]));
-                    unsigned int s_3 = __as_u32(mul_f32_rz_noftz(_abs_33, __uint_as_float(125829120)));
-                    unsigned int _min_34 = ((s_3) < (260046848) ? (s_3) : (260046848));
-                    unsigned int h_4 = _min_34 + (h_noise[6] & 8191) >> 13;
+                    float _abs_34;
+                    asm("abs.f32 %0, %1;" : "=f"(_abs_34) : "f"(hb0[0]));
+                    unsigned int s_3 = __as_u32(mul_f32_rz_noftz(_abs_34, __uint_as_float(125829120)));
+                    unsigned int _min_35 = ((s_3) < (260046848) ? (s_3) : (260046848));
+                    unsigned int h_4 = _min_35 + (h_noise[6] & 8191) >> 13;
                     unsigned int mag_3 = ((s_3 <= 2139095040) ? h_4 : 32256);
-                    float _abs_35;
-                    asm("abs.f32 %0, %1;" : "=f"(_abs_35) : "f"(hb0[1]));
-                    unsigned int s_4 = __as_u32(mul_f32_rz_noftz(_abs_35, __uint_as_float(125829120)));
-                    unsigned int _min_36 = ((s_4) < (260046848) ? (s_4) : (260046848));
-                    unsigned int h_5 = _min_36 + ((h_noise[6] & 536805376) >> 16) >> 13;
+                    float _abs_36;
+                    asm("abs.f32 %0, %1;" : "=f"(_abs_36) : "f"(hb0[1]));
+                    unsigned int s_4 = __as_u32(mul_f32_rz_noftz(_abs_36, __uint_as_float(125829120)));
+                    unsigned int _min_37 = ((s_4) < (260046848) ? (s_4) : (260046848));
+                    unsigned int h_5 = _min_37 + ((h_noise[6] & 536805376) >> 16) >> 13;
                     unsigned int mag_4 = ((s_4 <= 2139095040) ? h_5 : 32256);
                     uint32_t mags_1;
                     asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(mags_1) : "r"(mag_3), "r"(mag_4));
@@ -647,17 +650,17 @@ kernel_cake_gdp_8f8062d89b8b871f1e2f(__nv_bfloat16* __restrict__ q, __nv_bfloat1
                     asm("prmt.b32 %0, %1, %2, 0x7531;" : "=r"(signs_1) : "r"(__as_u32(hb0[0])), "r"(__as_u32(hb0[1])));
                     unsigned int word_1 = signs_1 & 2147516416u | mags_1;
                     p_words[2] = word_1;
-                    float _abs_37;
-                    asm("abs.f32 %0, %1;" : "=f"(_abs_37) : "f"(hb1[0]));
-                    unsigned int s_5 = __as_u32(mul_f32_rz_noftz(_abs_37, __uint_as_float(125829120)));
-                    unsigned int _min_38 = ((s_5) < (260046848) ? (s_5) : (260046848));
-                    unsigned int h_6 = _min_38 + (h_noise[7] & 8191) >> 13;
+                    float _abs_38;
+                    asm("abs.f32 %0, %1;" : "=f"(_abs_38) : "f"(hb1[0]));
+                    unsigned int s_5 = __as_u32(mul_f32_rz_noftz(_abs_38, __uint_as_float(125829120)));
+                    unsigned int _min_39 = ((s_5) < (260046848) ? (s_5) : (260046848));
+                    unsigned int h_6 = _min_39 + (h_noise[7] & 8191) >> 13;
                     unsigned int mag_5 = ((s_5 <= 2139095040) ? h_6 : 32256);
-                    float _abs_39;
-                    asm("abs.f32 %0, %1;" : "=f"(_abs_39) : "f"(hb1[1]));
-                    unsigned int s_6 = __as_u32(mul_f32_rz_noftz(_abs_39, __uint_as_float(125829120)));
-                    unsigned int _min_40 = ((s_6) < (260046848) ? (s_6) : (260046848));
-                    unsigned int h_7 = _min_40 + ((h_noise[7] & 536805376) >> 16) >> 13;
+                    float _abs_40;
+                    asm("abs.f32 %0, %1;" : "=f"(_abs_40) : "f"(hb1[1]));
+                    unsigned int s_6 = __as_u32(mul_f32_rz_noftz(_abs_40, __uint_as_float(125829120)));
+                    unsigned int _min_41 = ((s_6) < (260046848) ? (s_6) : (260046848));
+                    unsigned int h_7 = _min_41 + ((h_noise[7] & 536805376) >> 16) >> 13;
                     unsigned int mag_6 = ((s_6 <= 2139095040) ? h_7 : 32256);
                     uint32_t mags_2;
                     asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(mags_2) : "r"(mag_5), "r"(mag_6));
@@ -667,18 +670,18 @@ kernel_cake_gdp_8f8062d89b8b871f1e2f(__nv_bfloat16* __restrict__ q, __nv_bfloat1
                     p_words[3] = word_2;
                 }
                 if (philox_rounds == 0) {
-                    uint32_t _cvt_rn_f16x2_f32_41;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_41) : "f"(ha0[1]), "f"(ha0[0]));
-                    p_words[0] = _cvt_rn_f16x2_f32_41;
                     uint32_t _cvt_rn_f16x2_f32_42;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_42) : "f"(ha1[1]), "f"(ha1[0]));
-                    p_words[1] = _cvt_rn_f16x2_f32_42;
+                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_42) : "f"(ha0[1]), "f"(ha0[0]));
+                    p_words[0] = _cvt_rn_f16x2_f32_42;
                     uint32_t _cvt_rn_f16x2_f32_43;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_43) : "f"(hb0[1]), "f"(hb0[0]));
-                    p_words[2] = _cvt_rn_f16x2_f32_43;
+                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_43) : "f"(ha1[1]), "f"(ha1[0]));
+                    p_words[1] = _cvt_rn_f16x2_f32_43;
                     uint32_t _cvt_rn_f16x2_f32_44;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_44) : "f"(hb1[1]), "f"(hb1[0]));
-                    p_words[3] = _cvt_rn_f16x2_f32_44;
+                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_44) : "f"(hb0[1]), "f"(hb0[0]));
+                    p_words[2] = _cvt_rn_f16x2_f32_44;
+                    uint32_t _cvt_rn_f16x2_f32_45;
+                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_45) : "f"(hb1[1]), "f"(hb1[0]));
+                    p_words[3] = _cvt_rn_f16x2_f32_45;
                 }
                 reinterpret_cast<int2*>(state + (snap_head + (long long)v_row_a * state_stride_p2 + (long long)k_col0))[0] = reinterpret_cast<int2*>(p_words)[0];
                 reinterpret_cast<int2*>(state + (snap_head + (long long)v_row_b * state_stride_p2 + (long long)k_col0))[0] = reinterpret_cast<int2*>(p_words + (2))[0];
@@ -688,17 +691,17 @@ kernel_cake_gdp_8f8062d89b8b871f1e2f(__nv_bfloat16* __restrict__ q, __nv_bfloat1
             if (disable_state_update == 0) {
                 if (use_ssm_state_indices == 0) {
                     if (philox_rounds != 0) {
-                        float _abs_45;
-                        asm("abs.f32 %0, %1;" : "=f"(_abs_45) : "f"(ha0[0]));
-                        unsigned int s_7 = __as_u32(mul_f32_rz_noftz(_abs_45, __uint_as_float(125829120)));
-                        unsigned int _min_46 = ((s_7) < (260046848) ? (s_7) : (260046848));
-                        unsigned int h_8 = _min_46 + (h_noise[4] & 8191) >> 13;
+                        float _abs_46;
+                        asm("abs.f32 %0, %1;" : "=f"(_abs_46) : "f"(ha0[0]));
+                        unsigned int s_7 = __as_u32(mul_f32_rz_noftz(_abs_46, __uint_as_float(125829120)));
+                        unsigned int _min_47 = ((s_7) < (260046848) ? (s_7) : (260046848));
+                        unsigned int h_8 = _min_47 + (h_noise[4] & 8191) >> 13;
                         unsigned int mag_7 = ((s_7 <= 2139095040) ? h_8 : 32256);
-                        float _abs_47;
-                        asm("abs.f32 %0, %1;" : "=f"(_abs_47) : "f"(ha0[1]));
-                        unsigned int s_7_1 = __as_u32(mul_f32_rz_noftz(_abs_47, __uint_as_float(125829120)));
-                        unsigned int _min_48 = ((s_7_1) < (260046848) ? (s_7_1) : (260046848));
-                        unsigned int h_9 = _min_48 + ((h_noise[4] & 536805376) >> 16) >> 13;
+                        float _abs_48;
+                        asm("abs.f32 %0, %1;" : "=f"(_abs_48) : "f"(ha0[1]));
+                        unsigned int s_7_1 = __as_u32(mul_f32_rz_noftz(_abs_48, __uint_as_float(125829120)));
+                        unsigned int _min_49 = ((s_7_1) < (260046848) ? (s_7_1) : (260046848));
+                        unsigned int h_9 = _min_49 + ((h_noise[4] & 536805376) >> 16) >> 13;
                         unsigned int mag_7_1 = ((s_7_1 <= 2139095040) ? h_9 : 32256);
                         uint32_t mags_3;
                         asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(mags_3) : "r"(mag_7), "r"(mag_7_1));
@@ -706,17 +709,17 @@ kernel_cake_gdp_8f8062d89b8b871f1e2f(__nv_bfloat16* __restrict__ q, __nv_bfloat1
                         asm("prmt.b32 %0, %1, %2, 0x7531;" : "=r"(signs_3) : "r"(__as_u32(ha0[0])), "r"(__as_u32(ha0[1])));
                         unsigned int word_3 = signs_3 & 2147516416u | mags_3;
                         p_words[0] = word_3;
-                        float _abs_49;
-                        asm("abs.f32 %0, %1;" : "=f"(_abs_49) : "f"(ha1[0]));
-                        unsigned int s_8 = __as_u32(mul_f32_rz_noftz(_abs_49, __uint_as_float(125829120)));
-                        unsigned int _min_50 = ((s_8) < (260046848) ? (s_8) : (260046848));
-                        unsigned int h_10 = _min_50 + (h_noise[5] & 8191) >> 13;
+                        float _abs_50;
+                        asm("abs.f32 %0, %1;" : "=f"(_abs_50) : "f"(ha1[0]));
+                        unsigned int s_8 = __as_u32(mul_f32_rz_noftz(_abs_50, __uint_as_float(125829120)));
+                        unsigned int _min_51 = ((s_8) < (260046848) ? (s_8) : (260046848));
+                        unsigned int h_10 = _min_51 + (h_noise[5] & 8191) >> 13;
                         unsigned int mag_8 = ((s_8 <= 2139095040) ? h_10 : 32256);
-                        float _abs_51;
-                        asm("abs.f32 %0, %1;" : "=f"(_abs_51) : "f"(ha1[1]));
-                        unsigned int s_9 = __as_u32(mul_f32_rz_noftz(_abs_51, __uint_as_float(125829120)));
-                        unsigned int _min_52 = ((s_9) < (260046848) ? (s_9) : (260046848));
-                        unsigned int h_11 = _min_52 + ((h_noise[5] & 536805376) >> 16) >> 13;
+                        float _abs_52;
+                        asm("abs.f32 %0, %1;" : "=f"(_abs_52) : "f"(ha1[1]));
+                        unsigned int s_9 = __as_u32(mul_f32_rz_noftz(_abs_52, __uint_as_float(125829120)));
+                        unsigned int _min_53 = ((s_9) < (260046848) ? (s_9) : (260046848));
+                        unsigned int h_11 = _min_53 + ((h_noise[5] & 536805376) >> 16) >> 13;
                         unsigned int mag_9 = ((s_9 <= 2139095040) ? h_11 : 32256);
                         uint32_t mags_3_1;
                         asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(mags_3_1) : "r"(mag_8), "r"(mag_9));
@@ -724,17 +727,17 @@ kernel_cake_gdp_8f8062d89b8b871f1e2f(__nv_bfloat16* __restrict__ q, __nv_bfloat1
                         asm("prmt.b32 %0, %1, %2, 0x7531;" : "=r"(signs_3_1) : "r"(__as_u32(ha1[0])), "r"(__as_u32(ha1[1])));
                         unsigned int word_3_1 = signs_3_1 & 2147516416u | mags_3_1;
                         p_words[1] = word_3_1;
-                        float _abs_53;
-                        asm("abs.f32 %0, %1;" : "=f"(_abs_53) : "f"(hb0[0]));
-                        unsigned int s_10 = __as_u32(mul_f32_rz_noftz(_abs_53, __uint_as_float(125829120)));
-                        unsigned int _min_54 = ((s_10) < (260046848) ? (s_10) : (260046848));
-                        unsigned int h_12 = _min_54 + (h_noise[6] & 8191) >> 13;
+                        float _abs_54;
+                        asm("abs.f32 %0, %1;" : "=f"(_abs_54) : "f"(hb0[0]));
+                        unsigned int s_10 = __as_u32(mul_f32_rz_noftz(_abs_54, __uint_as_float(125829120)));
+                        unsigned int _min_55 = ((s_10) < (260046848) ? (s_10) : (260046848));
+                        unsigned int h_12 = _min_55 + (h_noise[6] & 8191) >> 13;
                         unsigned int mag_10 = ((s_10 <= 2139095040) ? h_12 : 32256);
-                        float _abs_55;
-                        asm("abs.f32 %0, %1;" : "=f"(_abs_55) : "f"(hb0[1]));
-                        unsigned int s_11 = __as_u32(mul_f32_rz_noftz(_abs_55, __uint_as_float(125829120)));
-                        unsigned int _min_56 = ((s_11) < (260046848) ? (s_11) : (260046848));
-                        unsigned int h_13 = _min_56 + ((h_noise[6] & 536805376) >> 16) >> 13;
+                        float _abs_56;
+                        asm("abs.f32 %0, %1;" : "=f"(_abs_56) : "f"(hb0[1]));
+                        unsigned int s_11 = __as_u32(mul_f32_rz_noftz(_abs_56, __uint_as_float(125829120)));
+                        unsigned int _min_57 = ((s_11) < (260046848) ? (s_11) : (260046848));
+                        unsigned int h_13 = _min_57 + ((h_noise[6] & 536805376) >> 16) >> 13;
                         unsigned int mag_11 = ((s_11 <= 2139095040) ? h_13 : 32256);
                         uint32_t mags_4;
                         asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(mags_4) : "r"(mag_10), "r"(mag_11));
@@ -742,17 +745,17 @@ kernel_cake_gdp_8f8062d89b8b871f1e2f(__nv_bfloat16* __restrict__ q, __nv_bfloat1
                         asm("prmt.b32 %0, %1, %2, 0x7531;" : "=r"(signs_4) : "r"(__as_u32(hb0[0])), "r"(__as_u32(hb0[1])));
                         unsigned int word_4 = signs_4 & 2147516416u | mags_4;
                         p_words[2] = word_4;
-                        float _abs_57;
-                        asm("abs.f32 %0, %1;" : "=f"(_abs_57) : "f"(hb1[0]));
-                        unsigned int s_12 = __as_u32(mul_f32_rz_noftz(_abs_57, __uint_as_float(125829120)));
-                        unsigned int _min_58 = ((s_12) < (260046848) ? (s_12) : (260046848));
-                        unsigned int h_14 = _min_58 + (h_noise[7] & 8191) >> 13;
+                        float _abs_58;
+                        asm("abs.f32 %0, %1;" : "=f"(_abs_58) : "f"(hb1[0]));
+                        unsigned int s_12 = __as_u32(mul_f32_rz_noftz(_abs_58, __uint_as_float(125829120)));
+                        unsigned int _min_59 = ((s_12) < (260046848) ? (s_12) : (260046848));
+                        unsigned int h_14 = _min_59 + (h_noise[7] & 8191) >> 13;
                         unsigned int mag_12 = ((s_12 <= 2139095040) ? h_14 : 32256);
-                        float _abs_59;
-                        asm("abs.f32 %0, %1;" : "=f"(_abs_59) : "f"(hb1[1]));
-                        unsigned int s_13 = __as_u32(mul_f32_rz_noftz(_abs_59, __uint_as_float(125829120)));
-                        unsigned int _min_60 = ((s_13) < (260046848) ? (s_13) : (260046848));
-                        unsigned int h_15 = _min_60 + ((h_noise[7] & 536805376) >> 16) >> 13;
+                        float _abs_60;
+                        asm("abs.f32 %0, %1;" : "=f"(_abs_60) : "f"(hb1[1]));
+                        unsigned int s_13 = __as_u32(mul_f32_rz_noftz(_abs_60, __uint_as_float(125829120)));
+                        unsigned int _min_61 = ((s_13) < (260046848) ? (s_13) : (260046848));
+                        unsigned int h_15 = _min_61 + ((h_noise[7] & 536805376) >> 16) >> 13;
                         unsigned int mag_13 = ((s_13 <= 2139095040) ? h_15 : 32256);
                         uint32_t mags_5;
                         asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(mags_5) : "r"(mag_12), "r"(mag_13));
@@ -762,18 +765,18 @@ kernel_cake_gdp_8f8062d89b8b871f1e2f(__nv_bfloat16* __restrict__ q, __nv_bfloat1
                         p_words[3] = word_5;
                     }
                     if (philox_rounds == 0) {
-                        uint32_t _cvt_rn_f16x2_f32_61;
-                        asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_61) : "f"(ha0[1]), "f"(ha0[0]));
-                        p_words[0] = _cvt_rn_f16x2_f32_61;
                         uint32_t _cvt_rn_f16x2_f32_62;
-                        asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_62) : "f"(ha1[1]), "f"(ha1[0]));
-                        p_words[1] = _cvt_rn_f16x2_f32_62;
+                        asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_62) : "f"(ha0[1]), "f"(ha0[0]));
+                        p_words[0] = _cvt_rn_f16x2_f32_62;
                         uint32_t _cvt_rn_f16x2_f32_63;
-                        asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_63) : "f"(hb0[1]), "f"(hb0[0]));
-                        p_words[2] = _cvt_rn_f16x2_f32_63;
+                        asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_63) : "f"(ha1[1]), "f"(ha1[0]));
+                        p_words[1] = _cvt_rn_f16x2_f32_63;
                         uint32_t _cvt_rn_f16x2_f32_64;
-                        asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_64) : "f"(hb1[1]), "f"(hb1[0]));
-                        p_words[3] = _cvt_rn_f16x2_f32_64;
+                        asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_64) : "f"(hb0[1]), "f"(hb0[0]));
+                        p_words[2] = _cvt_rn_f16x2_f32_64;
+                        uint32_t _cvt_rn_f16x2_f32_65;
+                        asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_65) : "f"(hb1[1]), "f"(hb1[0]));
+                        p_words[3] = _cvt_rn_f16x2_f32_65;
                     }
                     reinterpret_cast<int2*>(state + (write_state_head_base + (long long)v_row_a * state_stride_p2 + (long long)k_col0))[0] = reinterpret_cast<int2*>(p_words)[0];
                     reinterpret_cast<int2*>(state + (write_state_head_base + (long long)v_row_b * state_stride_p2 + (long long)k_col0))[0] = reinterpret_cast<int2*>(p_words + (2))[0];

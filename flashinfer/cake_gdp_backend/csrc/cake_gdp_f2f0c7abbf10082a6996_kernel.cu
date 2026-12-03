@@ -83,7 +83,7 @@ __device__ __forceinline__ float2 fma_f32x2_rn_ftz(float2 a, float2 b, float2 c)
 extern "C" {
 
 __global__ __launch_bounds__(128) void
-kernel_cake_gdp_f2f0c7abbf10082a6996(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k, __nv_bfloat16* __restrict__ v, float* __restrict__ state, float* __restrict__ A_log, __nv_bfloat16* __restrict__ a, float* __restrict__ dt_bias, __nv_bfloat16* __restrict__ b, __nv_bfloat16* __restrict__ out, int* __restrict__ initial_state_indices, int* __restrict__ output_state_indices, int* __restrict__ ssm_state_indices, CakeFastDivmod heads, int num_tokens, float scale, int disable_state_update, int use_ssm_state_indices, long long state_size_p0, long long state_stride_p0, long long state_stride_p1, long long k_stride_p0, long long k_stride_p1, long long k_stride_p2, long long v_stride_p0, long long v_stride_p1, long long v_stride_p2, long long b_stride_p0, long long b_stride_p1, long long b_stride_p2, long long q_stride_p0, long long q_stride_p1, long long q_stride_p2, long long a_stride_p0, long long a_stride_p1, long long a_stride_p2, long long state_stride_p2, long long out_stride_p0, long long out_stride_p1, long long out_stride_p2, long long ssm_state_indices_stride_p0, long long ssm_state_indices_stride_p1)
+kernel_cake_gdp_f2f0c7abbf10082a6996(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k, __nv_bfloat16* __restrict__ v, float* __restrict__ state, float* __restrict__ A_log, __nv_bfloat16* __restrict__ a, float* __restrict__ dt_bias, __nv_bfloat16* __restrict__ b, __nv_bfloat16* __restrict__ out, int* __restrict__ initial_state_indices, int* __restrict__ output_state_indices, int* __restrict__ ssm_state_indices, CakeFastDivmod heads, int num_tokens, float scale, float lower_bound, int disable_state_update, int use_ssm_state_indices, long long state_size_p0, long long state_stride_p0, long long state_stride_p1, long long k_stride_p0, long long k_stride_p1, long long k_stride_p2, long long v_stride_p0, long long v_stride_p1, long long v_stride_p2, long long b_stride_p0, long long b_stride_p1, long long b_stride_p2, long long q_stride_p0, long long q_stride_p1, long long q_stride_p2, long long a_stride_p0, long long a_stride_p1, long long a_stride_p2, long long state_stride_p2, long long out_stride_p0, long long out_stride_p1, long long out_stride_p2, long long ssm_state_indices_stride_p0, long long ssm_state_indices_stride_p1)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -139,9 +139,9 @@ kernel_cake_gdp_f2f0c7abbf10082a6996(__nv_bfloat16* __restrict__ q, __nv_bfloat1
     int pre_q_shift = warp_local + 1;
     int pre_q_first = ((pre_q_shift < 4) ? pre_q_shift : pre_q_shift - 4);
     int pre_t = ((pre_q_first) < (num_tokens - 1) ? (pre_q_first) : (num_tokens - 1));
-    float pre_k[4];
-    float pre_q[4];
-    float pre_s[5];
+    alignas(8) float pre_k[4];
+    alignas(8) float pre_q[4];
+    alignas(8) float pre_s[5];
     long long pre_k_index = (long long)n * k_stride_p0 + (long long)pre_m * k_stride_p1 + (long long)h * k_stride_p2;
     {
         uint2 _vld_0;
@@ -174,16 +174,16 @@ kernel_cake_gdp_f2f0c7abbf10082a6996(__nv_bfloat16* __restrict__ q, __nv_bfloat1
     pre_s[3] = dt_bias[h];
     pre_s[4] = A_log[h];
     if (read_state_slot_valid != 0) {
-        float r_q[4];
-        float r_k[4];
-        float r_h[4];
+        alignas(8) float r_q[4];
+        alignas(8) float r_k[4];
+        alignas(8) float r_h[4];
         int row_own = lane_local >> 4 & 1;
         int row_a = warp_local + row_own * 4;
         int row_b = warp_local + 4 - row_own * 4;
         int v_row_a = split_v_base + row_a;
         int v_row_b = split_v_base + row_b;
-        float raw_a[4];
-        float raw_b[4];
+        alignas(8) float raw_a[4];
+        alignas(8) float raw_b[4];
         long long raw_row_a = read_state_head_base + (long long)v_row_a * state_stride_p2;
         long long raw_row_b = read_state_head_base + (long long)v_row_b * state_stride_p2;
         {
@@ -262,8 +262,11 @@ kernel_cake_gdp_f2f0c7abbf10082a6996(__nv_bfloat16* __restrict__ q, __nv_bfloat1
                 }
                 float _exp_11 = __expf(pre_s[4]);
                 float g_log = -_exp_11 * softplus_x;
-                float _exp_12 = __expf(g_log);
-                sAlpha[pre_t] = _exp_12;
+                float _max_12;
+                asm("max.NaN.f32 %0, %1, %2;" : "=f"(_max_12) : "f"(g_log), "f"(lower_bound));
+                g_log = _max_12;
+                float _exp_13 = __expf(g_log);
+                sAlpha[pre_t] = _exp_13;
             }
         }
         __syncthreads();
@@ -290,16 +293,16 @@ kernel_cake_gdp_f2f0c7abbf10082a6996(__nv_bfloat16* __restrict__ q, __nv_bfloat1
                 sum_k_pair_0 = fma_f32x2_rn_ftz(ha_pair0_2, k_pair0_3_1, sum_k_pair_0);
                 float sum_a = sum_k_pair_2.x + sum_k_pair_2.y;
                 float sum_b = sum_k_pair_0.x + sum_k_pair_0.y;
-                float _shfl_xor_sync_13 = __shfl_xor_sync(0xFFFFFFFF, sum_b, 16);
-                sum_a = sum_a + _shfl_xor_sync_13;
-                float _shfl_xor_sync_14 = __shfl_xor_sync(0xFFFFFFFF, sum_a, 8);
+                float _shfl_xor_sync_14 = __shfl_xor_sync(0xFFFFFFFF, sum_b, 16);
                 sum_a = sum_a + _shfl_xor_sync_14;
-                float _shfl_xor_sync_15 = __shfl_xor_sync(0xFFFFFFFF, sum_a, 4);
+                float _shfl_xor_sync_15 = __shfl_xor_sync(0xFFFFFFFF, sum_a, 8);
                 sum_a = sum_a + _shfl_xor_sync_15;
-                float _shfl_xor_sync_16 = __shfl_xor_sync(0xFFFFFFFF, sum_a, 2);
+                float _shfl_xor_sync_16 = __shfl_xor_sync(0xFFFFFFFF, sum_a, 4);
                 sum_a = sum_a + _shfl_xor_sync_16;
-                float _shfl_xor_sync_17 = __shfl_xor_sync(0xFFFFFFFF, sum_a, 1);
+                float _shfl_xor_sync_17 = __shfl_xor_sync(0xFFFFFFFF, sum_a, 2);
                 sum_a = sum_a + _shfl_xor_sync_17;
+                float _shfl_xor_sync_18 = __shfl_xor_sync(0xFFFFFFFF, sum_a, 1);
+                sum_a = sum_a + _shfl_xor_sync_18;
                 sum_a = sum_a;
                 float v_a = sV[m * 8 + row_a];
                 float beta_val = sBeta[m];
@@ -320,16 +323,16 @@ kernel_cake_gdp_f2f0c7abbf10082a6996(__nv_bfloat16* __restrict__ q, __nv_bfloat1
             sum_k_pair_1_1 = fma_f32x2_rn_ftz(ha_pair0_2, k_pair0_5_1, sum_k_pair_1_1);
             float sum_hq_a = sum_k_pair_3.x + sum_k_pair_3.y;
             float sum_hq_b = sum_k_pair_1_1.x + sum_k_pair_1_1.y;
-            float _shfl_xor_sync_18 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_b, 16);
-            sum_hq_a = sum_hq_a + _shfl_xor_sync_18;
-            float _shfl_xor_sync_19 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_a, 8);
+            float _shfl_xor_sync_19 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_b, 16);
             sum_hq_a = sum_hq_a + _shfl_xor_sync_19;
-            float _shfl_xor_sync_20 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_a, 4);
+            float _shfl_xor_sync_20 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_a, 8);
             sum_hq_a = sum_hq_a + _shfl_xor_sync_20;
-            float _shfl_xor_sync_21 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_a, 2);
+            float _shfl_xor_sync_21 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_a, 4);
             sum_hq_a = sum_hq_a + _shfl_xor_sync_21;
-            float _shfl_xor_sync_22 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_a, 1);
+            float _shfl_xor_sync_22 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_a, 2);
             sum_hq_a = sum_hq_a + _shfl_xor_sync_22;
+            float _shfl_xor_sync_23 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_a, 1);
+            sum_hq_a = sum_hq_a + _shfl_xor_sync_23;
             sum_hq_a = sum_hq_a;
             if ((lane_local & 15) == 0) {
                 long long out_index = (long long)n * out_stride_p0 + (long long)t * out_stride_p1 + (long long)h * out_stride_p2;
