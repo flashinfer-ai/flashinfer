@@ -922,6 +922,11 @@ class SSDCombined:
                 and checkpoint_token_indices is None
                 and checkpoint_state_slots is None
                 and checkpoint_states is None
+                and final_states is None
+                and initial_state_slots is None
+                and final_state_slots is None
+                and initial_state_flags is None
+                and null_slot_id == -1
             )
             served, fallback_reason = maybe_run_specialized(
                 x=x,

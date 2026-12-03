@@ -395,6 +395,46 @@ def test_unservable_call_form_raises():
 
 
 @pytest.mark.parametrize(
+    "extra",
+    [
+        "final_states",
+        "initial_state_slots",
+        "final_state_slots",
+        "initial_state_flags",
+        "null_slot_id",
+    ],
+)
+def test_state_slot_arguments_raise(monkeypatch, extra):
+    # Caller-owned final states and state slots are outside the dispatch
+    # surface: the call raises before the kernel instead of ignoring them.
+    from flashinfer.mamba.specialized import ssd_prefill_sm120 as backend
+
+    monkeypatch.setattr(backend, "_kernel_entry", lambda: pytest.fail("entered JIT"))
+    ssd = _make_ssd(64, backend="specialized")
+    p = _make_inputs(256, 64, seed=1)
+    value = (
+        0
+        if extra == "null_slot_id"
+        else torch.zeros(1, dtype=torch.int32, device="cuda")
+    )
+    with pytest.raises(
+        NotImplementedError, match=r"reason: unsupported_call_arguments\)"
+    ):
+        ssd.run(
+            x=p["x"].view(1, 256, 64, HD),
+            dt=p["dt"].view(1, 256, 64),
+            A=p["A"],
+            B=p["B"].view(1, 256, NG, DS),
+            C=p["C"].view(1, 256, NG, DS),
+            D=p["D"],
+            dt_bias=p["dt_bias"],
+            dt_softplus=True,
+            return_final_states=False,
+            **{extra: value},
+        )
+
+
+@pytest.mark.parametrize(
     "case",
     [
         "out_rank",
