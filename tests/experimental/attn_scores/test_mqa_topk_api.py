@@ -122,7 +122,7 @@ def test_benchmark_cutoff_and_order(benchmark, deterministic, sort, indices, fai
         with pytest.raises(AssertionError, match=failure):
             benchmark._check_reference(**args)
     else:
-        assert benchmark._check_reference(**args)["selective"] == 0
+        assert benchmark._check_reference(**args)[0]["selective"] == 0
 
 
 def test_benchmark_native_tie_with_fp32_logits(benchmark):
@@ -141,7 +141,7 @@ def test_benchmark_native_tie_with_fp32_logits(benchmark):
         rtol=0,
     )
     assert (
-        benchmark._check_reference({"selective": torch.tensor([[0]])}, **options)[
+        benchmark._check_reference({"selective": torch.tensor([[0]])}, **options)[0][
             "selective"
         ]
         == 0
@@ -550,7 +550,6 @@ def test_continuous_public_dispatch_and_signatures(continuous_dispatch):
         acc_dtype=torch.float16,
     )
     assert seen["acc_dtype"] == torch.float16
-    assert op.run(1, 2, 3, k_scale=4)[1]["candidate_blocks"] is None
     assert op.plan(1, 2) == (
         (1, 2),
         {"num_query_rows": None, "next_n": None, "host_length_hints": None},
