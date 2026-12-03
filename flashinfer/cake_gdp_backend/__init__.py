@@ -32,6 +32,7 @@ import array
 import collections
 import ctypes
 import functools
+import math
 import threading
 from typing import Any, NamedTuple, Optional, Union
 
@@ -332,6 +333,22 @@ def _rounding(
     return rand_seed.reshape(1), philox_rounds
 
 
+def _lower_bound(lower_bound: Optional[float]) -> float:
+    """The kernel's lower bound of the log decay: ``-inf`` (no bound) for ``None``, else the caller's real number,
+    which must be at most 0 (the log decay never exceeds 0, so a positive bound would grow the state)."""
+
+    if lower_bound is None:
+        return -math.inf
+    if isinstance(lower_bound, bool) or not isinstance(lower_bound, (int, float)):
+        raise TypeError(
+            f"lower_bound must be a float or None, got {type(lower_bound).__name__}"
+        )
+    lower_bound = float(lower_bound)
+    if math.isnan(lower_bound) or lower_bound > 0.0:
+        raise ValueError(f"lower_bound must be at most 0 (or -inf), got {lower_bound}")
+    return lower_bound
+
+
 def cake_gated_delta_product_mtp(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -350,6 +367,7 @@ def cake_gated_delta_product_mtp(
     output_state_indices: Optional[torch.Tensor] = None,
     rand_seed: Optional[torch.Tensor] = None,
     philox_rounds: int = 10,
+    lower_bound: Optional[float] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Gated DeltaProduct decode / MTP verification over an FP32 or FP16 state pool.
 
@@ -386,6 +404,7 @@ def cake_gated_delta_product_mtp(
     disable_state_update = bool(disable_state_update)
     use_qk_l2norm = bool(use_qk_l2norm)
     scale = float(K**-0.5) if scale is None else float(scale)
+    lower_bound = _lower_bound(lower_bound)
 
     q = _model_input(
         q,
@@ -532,6 +551,7 @@ def cake_gated_delta_product_mtp(
         "heads": HV,
         "num_tokens": T,
         "scale": scale,
+        "lower_bound": lower_bound,
         "disable_state_update": int(disable_state_update),
         "use_ssm_state_indices": use_scatter,
     }
