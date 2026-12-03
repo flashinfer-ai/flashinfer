@@ -260,6 +260,7 @@ class BlockScaledMoeConfig:
     # next group's FC1 tiles instead of right after its own, spreading the combine
     # pushes over the FC1 work.
     pipelined_groups: bool = False
+    token_bounded_groups: bool = False
     work_id_mode: BlockScaledWorkIdMode = "grid_stride"
     fc2_use_bulk: bool = False
     fc2_tma_stages: Optional[int] = None
@@ -285,6 +286,11 @@ class BlockScaledMoeConfig:
     comm_pull_depth: Optional[int] = None
     comm_pull_chunk_rows: Optional[int] = None
     comm_pull_lead_rows: Optional[int] = None
+    # Walking pull CTAs: override the ring-depth heuristic for claim overlap.
+    comm_pull_overlap_claims: Optional[bool] = None
+    # Walk one exchange chunk from each peer before advancing to its next chunk.
+    interleave_source_chunks: bool = False
+    source_stripes_per_chunk: int = 1
     # Pull dispatch only: communication CTAs that each sort one chunk of this
     # rank's routes into per-destination lists (None: the kernel default, at
     # least one per rank).
@@ -705,12 +711,29 @@ class BlockScaledMoeConfig:
             "pull_walk_dedup",
             "pull_tile_ready",
             "fc1_token_pool",
+            "comm_pull_overlap_claims",
         ):
             value = getattr(self, name)
             if value is not None and type(value) is not bool:
                 raise ValueError(
                     f"{name} must be None or a Python bool, got {value!r}."
                 )
+        if self.comm_pull_overlap_claims is not None and (
+            self.dispatch_protocol != "pull"
+            or self.pull_warps
+            or self.pull_walk_dedup
+        ):
+            raise ValueError("Claim overlap requires non-deduplicating walking pull CTAs.")
+        if type(self.interleave_source_chunks) is not bool:
+            raise ValueError("interleave_source_chunks must be a bool.")
+        if (type(self.source_stripes_per_chunk) is not int
+                or self.source_stripes_per_chunk not in (1, 2, 4)
+                or (self.source_stripes_per_chunk != 1 and not self.interleave_source_chunks)):
+            raise ValueError("Source sub-stripes need the striped pull order and 1, 2, or 4 spans.")
+        if self.interleave_source_chunks and (
+            self.dispatch_protocol != "pull" or self.pull_warps or self.pull_walk_dedup
+        ):
+            raise ValueError("Source striping requires non-deduplicating walking pull CTAs.")
         if self.fc1_token_pool_capacity is not None and (
             type(self.fc1_token_pool_capacity) is not int
             or self.fc1_token_pool_capacity < 0
@@ -847,6 +870,10 @@ class BlockScaledMoeConfig:
             raise ValueError("pipelined_groups must be a Python bool.")
         if self.pipelined_groups and mode != "grouped":
             raise ValueError("pipelined_groups requires grouped scheduling.")
+        if type(self.token_bounded_groups) is not bool:
+            raise ValueError("token_bounded_groups must be a Python bool.")
+        if self.token_bounded_groups and not self.pipelined_groups:
+            raise ValueError("token_bounded_groups requires pipelined_groups.")
         if self.work_id_mode not in ("grid_stride", "atomic_counter"):
             raise ValueError(f"unknown work_id_mode {self.work_id_mode!r}.")
         if self.token_back_mode not in (
@@ -1995,6 +2022,12 @@ class BlockScaledSymmBuffer:
             impl_fields["comm_pull_chunk_rows"] = cfg.comm_pull_chunk_rows
         if cfg.comm_pull_lead_rows is not None:
             impl_fields["comm_pull_lead_rows"] = cfg.comm_pull_lead_rows
+        if cfg.comm_pull_overlap_claims is not None:
+            impl_fields["comm_pull_overlap_claims"] = cfg.comm_pull_overlap_claims
+        if cfg.interleave_source_chunks:
+            impl_fields["interleave_source_chunks"] = True
+            if cfg.source_stripes_per_chunk != 1:
+                impl_fields["source_stripes_per_chunk"] = cfg.source_stripes_per_chunk
         if cfg.comm_exchange_ctas is not None:
             impl_fields["comm_exchange_ctas"] = cfg.comm_exchange_ctas
         if cfg.pull_warps is not None:
@@ -2037,6 +2070,8 @@ class BlockScaledSymmBuffer:
             impl_fields["fc2_tma_stages"] = cfg.fc2_tma_stages
         if cfg.pipelined_groups:
             impl_fields["pipelined_groups"] = True
+        if cfg.token_bounded_groups:
+            impl_fields["token_bounded_groups"] = True
         if cfg.resolved_shared_expert_entry:
             impl_fields["shared_expert_entry"] = True
         if cfg.shared_expert:
@@ -2257,6 +2292,8 @@ class BlockScaledSymmBuffer:
             Tuple[TransformedBlockScaledWeights, TransformedBlockScaledWeights]
         ] = None,
         num_tokens: Optional[int] = None,
+        *,
+        _fresh_local_output: Optional[torch.Tensor] = None,
     ) -> None:
         """Compile every tactic on first use, then launch the selected tactic's fused mega kernel.
 
@@ -2352,9 +2389,15 @@ class BlockScaledSymmBuffer:
                 self._pre_reduced_activation_sf.masked_fill_(
                     invalid.unsqueeze(-1), sf_byte
                 )
+        workspace_args = self._workspace_kwargs(tactic)
+        if _fresh_local_output is not None:
+            # Do not cache a per-call data pointer on the tactic.
+            workspace_args = dict(
+                workspace_args, output_activation=_to_cute(_fresh_local_output)
+            )
         tactic.compiled(
             **self._launch_kwargs,
-            **self._workspace_kwargs(tactic),
+            **workspace_args,
             num_tokens=num_tokens,
             max_num_tokens=max_num_tokens,
         )
@@ -2547,6 +2590,19 @@ def _validate_weight_leg(
         raise ValueError(f"{name} must be on {device} with 16-byte aligned storage.")
 
 
+def _can_write_fresh_output(cfg, y, num_tokens):
+    return (
+        cfg.kernel_variant == "genphase"
+        and not cfg.reduce_topk_in_kernel
+        and y is not None
+        and num_tokens > 0
+        and num_tokens == cfg.padded_tokens_per_rank
+        and y.shape[0] == num_tokens
+        and y.is_contiguous()
+        and y.data_ptr() % 16 == 0
+    )
+
+
 def block_scaled_mega_moe(
     y: Optional[torch.Tensor],
     transformed_l1: TransformedBlockScaledWeights,
@@ -2559,6 +2615,7 @@ def block_scaled_mega_moe(
     shared_weights: Optional[
         Tuple[TransformedBlockScaledWeights, TransformedBlockScaledWeights]
     ] = None,
+    _fresh_local_output: bool = False,
 ) -> Optional[torch.Tensor]:
     """Fused dispatch, FC1, SwiGLU/SiTU, FC2, and combine; writes ``y[:num_tokens]``.
 
@@ -2612,7 +2669,19 @@ def block_scaled_mega_moe(
     )
     _validate_shared_weight_legs(shared_weights, cfg, symm_buffer.device)
 
-    symm_buffer.launch(transformed_l1, transformed_l2, shared_weights, num_tokens)
+    # Experimental caller owns a newly allocated output that aliases no inputs.
+    direct = _fresh_local_output and _can_write_fresh_output(
+        symm_buffer._selected.config, y, num_tokens
+    )
+    symm_buffer.launch(
+        transformed_l1, transformed_l2, shared_weights, num_tokens,
+        _fresh_local_output=y if direct else None,
+    )
+    symm_buffer._last_direct_output = direct
+    if direct:
+        if sync:
+            torch.cuda.synchronize()
+        return None
     out = symm_buffer.output_activation[:num_tokens]
     if y is None:
         if sync:
