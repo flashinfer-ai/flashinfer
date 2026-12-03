@@ -116,7 +116,11 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
         return cls(config)
 
     def coordinate_workspace_replacement(
-        self, workspace: Sm107BlockScaledSymmBuffer
+        self,
+        workspace: Sm107BlockScaledSymmBuffer,
+        *,
+        num_tokens=None,
+        output_mode=None,
     ) -> bool:
         from ..automatic import coordinate_workspace_replacement
 
