@@ -35,11 +35,13 @@ MXFP4_STRATEGY_FIELDS = frozenset({"fc2_tail_n8", "fc1_ready_mode", "tail_split_
 # warp -> row assignment.  A normalized tactic carries them only when they
 # differ from these defaults, so tactics, candidate sets and cache entries that
 # do not use them keep their identity.  Applying a tactic resets omitted fields
-# to the defaults.
+# to the defaults.  ``fc2_row_store`` travels the same way and is on by default:
+# a tactic carries ``fc2_row_store: False`` to keep the per-token-group stores.
 MXFP4_PULL_DEFAULTS: dict[str, Any] = {
     "compact_pull_buffer": False,
     "dispatch_pull_batch": 1,
     "dispatch_pull_rotate": False,
+    "fc2_row_store": True,
 }
 
 
@@ -49,8 +51,11 @@ def _normalize_pull_fields(
     compact = tactic.get("compact_pull_buffer", False)
     batch = tactic.get("dispatch_pull_batch", 1)
     rotate = tactic.get("dispatch_pull_rotate", False)
+    row_store = tactic.get("fc2_row_store", True)
     if type(compact) is not bool:
         raise ValueError("compact_pull_buffer must be a bool")
+    if type(row_store) is not bool:
+        raise ValueError("fc2_row_store must be a bool")
     validate_dispatch_pull(
         compact_pull_buffer=compact,
         dispatch_pull_batch=batch,
@@ -64,6 +69,7 @@ def _normalize_pull_fields(
         "compact_pull_buffer": compact,
         "dispatch_pull_batch": batch,
         "dispatch_pull_rotate": rotate,
+        "fc2_row_store": row_store,
     }
     return {
         name: value
@@ -160,7 +166,6 @@ def resolve_mxfp4_tactic_optimizations(
         fc2_in_kernel_topk_reduce=selected["in_kernel_fc2_reduce"],
         fc1_early_done_publish=folded or selected["fc1_early_done_publish"],
         fc1_store_offload=False if folded else selected["fc1_store_offload"],
-        dedup_dispatch=selected["dedup_dispatch"],
         fc2_tail_n8=selected["fc2_tail_n8"],
         fc1_ready_mode=selected["fc1_ready_mode"],
         local_optimizations=local_optimizations,
@@ -303,16 +308,13 @@ def _k256_fused_defaults() -> dict[int, dict[str, Any]]:
     n16 = dict(load_balance="static", fc1_store_offload=True)
     t8 = _strategy(_tactic((256, 16, 256), group_hint=132, stages=1, **n16))
     t16 = _strategy(_tactic((256, 16, 256), group_hint=512, stages=2))
-    t32 = _strategy(
-        _tactic((256, 16, 256), group_hint=132, stages=1, dedup_dispatch=True, **n16)
-    )
+    t32 = _strategy(_tactic((256, 16, 256), group_hint=132, stages=1, **n16))
     t64 = _strategy(
         _tactic(
             (256, 16, 256),
             group_hint=330,
             stages=1,
             cluster=(1, 1, 1),
-            dedup_dispatch=True,
             fc1_store_offload=True,
         )
     )
@@ -552,6 +554,113 @@ def hopper_mxfp4_fused_default_tactic(
     except ValueError:
         return None
     return tactic
+
+
+def _shared_fp4_defaults() -> dict[str, tuple]:
+    # Sparse per-bucket defaults shared by NVFP4, MXFP4 and INT4: each tactic
+    # measured >=3% faster than the legacy choice on all three formats (H200,
+    # block-permutation routing; TUNING.md). The other buckets of these shapes
+    # measured neutral or slower and keep the format's own default. Every
+    # tactic is already in each format's candidate domain, so tuning-cache
+    # identities do not change.
+    def unfolded(tile_n):
+        return _strategy(
+            _tactic(
+                (256, tile_n, 128),
+                group_hint=330,
+                stages=1,
+                cluster=(1, 1, 1),
+                active_dispatch_warps=2,
+                fc1_store_offload=True,
+            )
+        )
+
+    n16 = unfolded(16)
+    return {
+        MXFP4_BLOCK_PERMUTATION_ROUTING_PROFILE: (
+            (
+                dict(
+                    hidden=7168,
+                    intermediate=3072,
+                    num_experts=384,
+                    world_size=8,
+                    num_topk=6,
+                ),
+                {128: unfolded(32)},
+            ),
+            (
+                dict(
+                    hidden=2560,
+                    intermediate=640,
+                    num_experts=512,
+                    world_size=4,
+                    num_topk=10,
+                ),
+                {
+                    8: n16,
+                    16: n16,
+                    32: n16,
+                    64: n16,
+                    128: n16,
+                    512: _strategy(_folded_n64(128, 264, 1)),
+                },
+            ),
+        ),
+    }
+
+
+_SHARED_FP4_DEFAULTS = _shared_fp4_defaults()
+
+
+def hopper_fp4_shared_default_tactic(
+    max_tokens: int,
+    *,
+    hidden: int,
+    intermediate: int,
+    num_experts: int,
+    world_size: int,
+    num_topk: int,
+    routing_profile: str = MXFP4_BLOCK_PERMUTATION_ROUTING_PROFILE,
+    fc2_act_scale_k: int = 64,
+) -> dict[str, Any] | None:
+    """The format-independent measured default of this shape and bucket.
+
+    Returns None when the shape or bucket has no entry, or when the tactic
+    cannot form the FC2-activation scale block; the caller then keeps its
+    format's default.
+    """
+    from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_tuner import (
+        is_hopper_mxfp4_tactic_h_block_compatible,
+    )
+
+    if type(max_tokens) is not int or max_tokens <= 0:
+        raise ValueError("max_tokens must be a positive integer")
+    shape = dict(
+        hidden=hidden,
+        intermediate=intermediate,
+        num_experts=num_experts,
+        world_size=world_size,
+        num_topk=num_topk,
+    )
+    profile = normalize_hopper_mxfp4_routing_profile(routing_profile)
+    table: dict[int, dict[str, Any]] = next(
+        (
+            table
+            for reference, table in _SHARED_FP4_DEFAULTS.get(profile, ())
+            if reference == shape
+        ),
+        {},
+    )
+    bucket = next(
+        (b for b in MXFP4_FUSED_DEFAULT_TOKEN_BUCKETS if max_tokens <= b),
+        MXFP4_FUSED_DEFAULT_TOKEN_BUCKETS[-1],
+    )
+    tactic = table.get(bucket)
+    if tactic is None or not is_hopper_mxfp4_tactic_h_block_compatible(
+        tactic, fc2_act_scale_k=fc2_act_scale_k
+    ):
+        return None
+    return dict(tactic)
 
 
 def mxfp4_fused_default_provenance(routing_profile: str) -> dict[str, Any] | None:
