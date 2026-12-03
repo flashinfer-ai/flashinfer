@@ -179,6 +179,11 @@ class CgaTask(Task):
         is_selected = self.is_selected()
         if cutlass.const_expr(_TS_HAS_SELECTED_BODY):
             self._seed_route_slots()
+            # ``Task.__init__`` seeds ``dummy`` with a trace-time constant.
+            # Rebinding it to a runtime value here makes the writes inside the
+            # branch below, and in the Task body, updates rather than PyIR
+            # meta-to-staged promotions.
+            self.dummy = is_selected
 
         if is_selected:
             if cutlass.const_expr(_TS_HAS_SELECTED_BODY):

@@ -469,6 +469,7 @@ def _compile(
                 __file__,
                 str(Path(__file__).with_name("config.py")),
                 str(Path(module.__file__)),
+                str(Path(__file__).parents[1] / "cutlass_dsl.py"),
             ),
         )
         _COMPILED[compile_key] = compiled
