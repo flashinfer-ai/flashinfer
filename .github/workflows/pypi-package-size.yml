@@ -119,8 +119,13 @@ jobs:
       # Only from RELEASE_BUILD_MIB: the same build as release-build.yml's
       # build-flashinfer-python job with release.yml's inputs (no dev suffix,
       # experimental sources excluded), from the commit the nightly built.
+      # A failure in this preparation or in the build must not suppress the
+      # alert: the check step then sends the nightly-only alert, and the last
+      # step fails the job.
       - name: Checkout the nightly commit
+        id: release-checkout
         if: steps.decide.outputs.release_build == 'true'
+        continue-on-error: true
         uses: actions/checkout@v4
         with:
           ref: ${{ steps.nightly.outputs.head_sha }}
@@ -128,15 +133,18 @@ jobs:
           submodules: true
 
       - name: Set up Python
-        if: steps.decide.outputs.release_build == 'true'
+        id: release-python
+        if: steps.release-checkout.outcome == 'success'
+        continue-on-error: true
         uses: actions/setup-python@v5
         with:
           python-version-file: src/.python-version
 
       - name: Build flashinfer-python wheel and sdist as released
         id: release-build
-        if: steps.decide.outputs.release_build == 'true'
-        # A failed build must not suppress the alert; the check step reports it.
+        if: >-
+          steps.release-checkout.outcome == 'success' &&
+          steps.release-python.outcome == 'success'
         continue-on-error: true
         working-directory: src
         env:
@@ -174,7 +182,14 @@ jobs:
           python3 scripts/infra/check_pypi_package_size.py "${ARGS[@]}"
 
       - name: Fail if the release-equivalent build failed
-        if: steps.release-build.outcome == 'failure'
+        if: >-
+          steps.release-checkout.outcome == 'failure' ||
+          steps.release-python.outcome == 'failure' ||
+          steps.release-build.outcome == 'failure'
+        env:
+          CHECKOUT: ${{ steps.release-checkout.outcome }}
+          PYTHON: ${{ steps.release-python.outcome }}
+          BUILD: ${{ steps.release-build.outcome }}
         run: |
-          echo "::error::Release-equivalent flashinfer-python build failed; the alert used nightly sizes only"
+          echo "::error::Release-equivalent flashinfer-python build failed (checkout: ${CHECKOUT}, Python setup: ${PYTHON}, build: ${BUILD}); the alert used nightly sizes only"
           exit 1
