@@ -2400,6 +2400,10 @@ class FP4PrefillMQALogitsKernel:
                             q_last_next=min(next_q_block_idx*self.block_q+self.block_q-1,num_q_tokens-1)
                             next_num_kv=(mCuSeqLenKEnd[q_last_next]+127)//128
                         has_work=next_q_block_idx<num_q_blocks
+            # Every math warp has finished its TMEM reads (and so consumed every MMA it
+            # waited for) before the allocator warp deallocates: TmemAllocator.free()
+            # does not synchronize the other TMEM users of a 1-CTA allocation.
+            subset_barrier(barrier_id=15,number_of_threads=self.num_math_threads)
             if cutlass.const_expr(self.num_heads!=32):tmem.relinquish_alloc_permit()
             tmem.free(tmem_ptr)
 
