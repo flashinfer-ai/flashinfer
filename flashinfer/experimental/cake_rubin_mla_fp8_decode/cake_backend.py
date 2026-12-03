@@ -45,15 +45,15 @@ Two host paths:
 
 - :func:`rubin_mla_fp8_paged_decode` (the ``backend="cake"`` route of
   :func:`flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla` on SM107)
-  plans every request at ``max_seq_len`` keys, a host-known bound, so the
-  plan reads no device value.  The kernel reads each request's length from
-  ``seq_lens`` and stops every part at the request's last 128-key tile: a
-  part planned past the length loads nothing and writes an empty partial.
-  The plan's two int32 tensors are uploaded once per bucket (device, batch,
-  q_len, heads, latent, clusters, dealt, each token group's tiles) and kept:
-  a call of a bucket already seen allocates nothing and synchronizes nothing,
-  and a CUDA graph can capture it.  The first call of a bucket must run outside
-  graph capture.  It serves the ``grouped`` programs; the page-128 program
+  plans every request at :func:`uniform_bound` of ``max_seq_len``, a
+  host-known bound, so the plan reads no device value.  The kernel reads each
+  request's length from ``seq_lens`` and stops every part at the request's
+  last 128-key tile: a part planned past the length loads nothing and writes
+  an empty partial.  The plan's two int32 tensors are uploaded once per key
+  (device, batch, q_len, heads, latent, clusters, dealt, each token group's
+  tiles at the bound) and kept: a call of a key already seen allocates
+  nothing and synchronizes nothing, and a CUDA graph can capture it.  The
+  first call of a key must run outside graph capture.  It serves the ``grouped`` programs; the page-128 program
   takes no part past a request's last key, so it plans actual lengths only.
   :func:`route_buffers` holds the route's SM107 checks of the public call's
   arguments and its default ``out`` and ``lse``.
@@ -336,6 +336,87 @@ def plan(
     if p.slots > MAX_SLOTS:
         raise ValueError(f"the plan takes {p.slots} part slots, more than {MAX_SLOTS}")
     return p
+
+
+def _serves(p: Plan, exact: Plan, tiles: Sequence[int], merge_cost: float) -> bool:
+    """Whether ``p``, made at a longer bound, serves requests whose token
+    groups hold ``tiles`` as fast as their own plan ``exact``: none of its
+    parts starts past those tiles (an empty part still runs and merges), it
+    takes no more part slots, and cut at those tiles it costs no more
+    (:func:`plan_cost`)."""
+    rows = [
+        p.segments[i : i + PLAN_FIELDS] for i in range(0, len(p.segments), PLAN_FIELDS)
+    ]
+    if p.slots > exact.slots or any(r[2] >= tiles[r[1]] for r in rows):
+        return False
+    worst = 0.0
+    for c in range(p.clusters):
+        segs = rows[p.index[c] : p.index[c + 1]]
+        split = max((r[4] for r in segs if r[4] > 1), default=0)
+        cost = sum(min(r[3], tiles[r[1]] - r[2]) + SEG_COST for r in segs) + (
+            merge_cost + MERGE_PART_COST * split if split else 0
+        )
+        worst = max(worst, cost)
+    return worst <= plan_cost(exact, merge_cost)
+
+
+@functools.lru_cache(maxsize=4096)
+def _bound(
+    n: int, batch: int, clusters: int, seq_q: int, heads: int, latent: int, deal: bool
+) -> int:
+    top = max(TILE, 1 << (n - 1).bit_length())
+    tiles = [w[2] for w in items((n,), seq_q, heads)]
+    if deal or batch * len(tiles) >= DEAL_ITEMS_PER_CLUSTER * clusters:
+        return top
+    exact = plan((n,) * batch, clusters, seq_q=seq_q, heads=heads, latent=latent)
+    step = top
+    while step >= TILE:
+        bound = -(-n // step) * step
+        p = plan((bound,) * batch, clusters, seq_q=seq_q, heads=heads, latent=latent)
+        if _serves(p, exact, tiles, MERGE_COST[latent]):
+            return bound
+        step //= 2
+    return n
+
+
+def uniform_bound(
+    max_seq_len: int,
+    batch: int,
+    clusters: int,
+    *,
+    seq_q: int,
+    heads: int,
+    latent: int,
+    deal: bool,
+) -> int:
+    """The KV length the route plans every request at for ``max_seq_len``:
+    its token groups' tiles cover those of ``max_seq_len``.
+
+    The kernel stops each part at its request's length, so a plan made at a
+    longer bound serves the call, and the route keeps one plan per bound.  A
+    dealt plan, or any plan of at least :data:`DEAL_ITEMS_PER_CLUSTER` items
+    per cluster, runs items whole, so its bound is the power of two of
+    ``max_seq_len``: one plan per power of two, where a plan is largest.  A
+    smaller plan cuts items over clusters, and a longer bound moves the cuts:
+    the real tiles fill only its first parts.  Its bound is the coarsest
+    ``ceil(max_seq_len / step) * step``, ``step`` from that power of two
+    halved down to a tile, whose plan :func:`_serves` the call; else a length
+    of the same tiles.  On SM107, at ``2**k + 1`` keys a request, the power
+    of two alone ran up to 1.36x slower than ``max_seq_len``'s own plan on a
+    smaller plan and the cost bound without the part checks 1.12x; this rule
+    and the power of two of a large call ran at most 1.5% slower.  A bound
+    that also keeps every cluster's cost kept about one plan per tile."""
+    # One bound per tile vector: the least length that has it.
+    per = ROWS // heads
+    tiles = [w[2] for w in items((max_seq_len,), seq_q, heads)]
+    n = max(
+        seq_q,
+        *(
+            TILE * (t - 1) + 1 + seq_q - min(seq_q, (g + 1) * per)
+            for g, t in enumerate(tiles)
+        ),
+    )
+    return _bound(n, batch, clusters, seq_q, heads, latent, deal)
 
 
 @functools.cache
@@ -649,10 +730,14 @@ def _check_lse(lse: Optional[torch.Tensor], p: Problem, device: torch.device) ->
         )
 
 
-# The plan tensors of the uniform plans of the route, per device and bucket.
-# Unbounded on purpose: a captured CUDA graph keeps reading its plan tensors.
-# A process holds one entry per (shape, the tiles max_seq_len gives each token
-# group), a few hundred bytes each.
+# The plan tensors of the route's uniform plans, one per key.  Never evicted:
+# a captured CUDA graph keeps reading its plan tensors.  uniform_bound bounds
+# the keys of a shape: a dealt shape, or one of DEAL_ITEMS_PER_CLUSTER items
+# per cluster, keeps one per power of two (11 from 128 to 131072 keys); a
+# smaller shape, of entries under 48 KiB, keeps one per bound it picks (about
+# 200 to 430 up to 131072 keys, at most about 12 MiB).  An entry is 4 bytes
+# a cluster plus 32 a segment: 512 KiB at the largest served shape (1024
+# requests of 16 tokens at 128 heads).
 _UNIFORM_PLANS: dict[tuple[int, ...], tuple[Plan, torch.Tensor, torch.Tensor]] = {}
 
 
@@ -666,10 +751,13 @@ def _uniform_plan(
     deal: bool,
 ) -> tuple[Plan, torch.Tensor, torch.Tensor]:
     clusters = device_clusters(device_index)
-    # A plan made at max_seq_len gives each token group the tiles of its last
-    # token; the key holds them all (last: q_len and heads fix their count), so
-    # a cached plan covers every call it serves.
-    tiles = tuple(w[2] for w in items((max_seq_len,), q_len, heads))
+    bound = uniform_bound(
+        max_seq_len, batch, clusters, seq_q=q_len, heads=heads, latent=latent, deal=deal
+    )
+    # A plan made at the bound gives each token group the tiles of its last
+    # token there; the key holds them all (last: q_len and heads fix their
+    # count), so a cached plan covers every call it serves.
+    tiles = tuple(w[2] for w in items((bound,), q_len, heads))
     key = (device_index, batch, q_len, heads, latent, clusters, int(deal), *tiles)
     kept = _UNIFORM_PLANS.get(key)
     if kept is not None:
@@ -680,7 +768,7 @@ def _uniform_plan(
             "call; run one call of this bucket before capturing a CUDA graph"
         )
     p = plan(
-        (max_seq_len,) * batch,
+        (bound,) * batch,
         clusters,
         seq_q=q_len,
         heads=heads,

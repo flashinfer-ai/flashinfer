@@ -216,6 +216,61 @@ def test_a_longer_max_seq_len_gets_its_own_plan():
         _check(out, lse, *_reference(query, kv, table, lens, sm_scale))
 
 
+@pytest.mark.parametrize(
+    ("batch", "q_len"),
+    [(2, 2), (80, 16)],
+    ids=["split_items", "items_whole"],
+)
+def test_many_max_seq_lens_keep_few_plans(batch, q_len):
+    # One process, many distinct max_seq_len: the route plans each at a bound
+    # (uniform_bound) and keeps one plan per bound, every call still exact.
+    # 80 requests of 16 tokens are 1280 items, at least 12 per cluster: a
+    # power-of-two bound.  Every request is max_seq_len long, the worst case.
+    from flashinfer.experimental.cake_rubin_mla_fp8_decode import cake_backend
+
+    device = _device_or_skip()
+    sm_scale = 1.0 / math.sqrt(128 + 64)
+    clusters = cake_backend.device_clusters(device.index)
+    items = batch * q_len
+    lengths = sorted(
+        {*range(q_len, 1300, 23), *(2**k + d for k in range(7, 11) for d in (-1, 0, 1))}
+    )
+    if items >= cake_backend.DEAL_ITEMS_PER_CLUSTER * clusters:
+        lengths = lengths[::4]
+    before = set(cake_backend._UNIFORM_PLANS)
+    bounds = set()
+    for n in lengths:
+        lens = [n] * batch
+        query, kv, table, seq = _case(128, 512, q_len, lens, 64, device, seed=n)
+        out, lse = _decode(
+            query,
+            kv,
+            table,
+            seq,
+            n,
+            bmm1_scale=sm_scale,
+            bmm2_scale=1.0,
+            return_lse=True,
+        )
+        _check(out, lse, *_reference(query, kv, table, lens, sm_scale))
+        bounds.add(
+            cake_backend.uniform_bound(
+                n,
+                batch,
+                clusters,
+                seq_q=q_len,
+                heads=128,
+                latent=512,
+                deal=items >= cake_backend.DEAL_ITEMS_PER_CLUSTER * clusters,
+            )
+        )
+    added = set(cake_backend._UNIFORM_PLANS) - before
+    tile_counts = {-(-n // 128) for n in lengths}
+    assert len(added) <= len(bounds) < len(tile_counts)
+    if items >= cake_backend.DEAL_ITEMS_PER_CLUSTER * clusters:
+        assert bounds <= {1 << k for k in range(7, 12)}
+
+
 def test_more_token_groups_than_clusters():
     # 128 query tokens at 128 heads are 128 work items of one request, more
     # than the device's clusters: each item is planned on its own.

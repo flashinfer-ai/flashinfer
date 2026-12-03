@@ -72,8 +72,8 @@ output is BF16.
   contiguous with 16-byte aligned rows, and the query's batch, token and
   head axes must flatten to one row axis.
 * `max_seq_len` must bound every `seq_lens` entry: the plan gives every
-  request `max_seq_len` keys, and the kernel stops each part of the plan at
-  its request's last key, read from `seq_lens` on the device. A token that
+  request at least `max_seq_len` keys, and the kernel stops each part of the
+  plan at its request's last key, read from `seq_lens` on the device. A token that
   sees no key gets an output of 0 and an LSE of -inf.
 * `bmm1_scale` and `bmm2_scale` are host floats. The route refuses sinks,
   skip-softmax, sparse top-k, packed variable-length queries
@@ -91,9 +91,13 @@ items, and a work item holds the heads of `128 / num_heads` consecutive
 query tokens of one request. An item cut over several clusters is merged
 inside the kernel, so a call is one launch. The plan depends only on host
 values (batch, `q_len`, heads, `kv_lora_rank`, `max_seq_len` and the
-device), so a call reads no device value and synchronizes nothing. Each
-plan is uploaded once per process and kept; capture a graph only after one
-call of its shape has run.
+device), so a call reads no device value and synchronizes nothing. The plan
+is made at a bound of `max_seq_len`: its power of two for a large call (at
+least 12 work items per cluster, below), else the coarsest bound found no
+slower than `max_seq_len` itself. Each plan is uploaded once per process
+and kept, one per bound: a large call keeps one per power of two, a smaller
+one a few hundred small plans at most. Capture a graph only after one call
+of its bound has run.
 
 A large call (at least 12 work items per cluster) with bfloat16 output, a
 32- or 64-key page and `kv_lora_rank` 512 runs a dealt program instead: every

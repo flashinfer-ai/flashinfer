@@ -509,8 +509,8 @@ kernel_cake_rubin_mla_fp8_decode_9c2b50dea3453dcb4e72(const __grid_constant__ CU
                     mbarrier_wait(s_full_addr, _phase_s_full);
                     asm volatile("tcgen05.fence::after_thread_sync;");
                     int s_addr = taddr + (unsigned int)(lane_row << 16);
-                    float sv[64];
-                    unsigned int packs[32];
+                    alignas(8) float sv[64];
+                    alignas(8) unsigned int packs[32];
                     float smax;
                     #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)
                     #error "TmemLoadRed requires tcgen05.ld.red support (sm_103/sm_101-sm_110 family), not sm_100"
@@ -567,7 +567,7 @@ kernel_cake_rubin_mla_fp8_decode_9c2b50dea3453dcb4e72(const __grid_constant__ CU
                             nc = 1;
                             rmax_new = row_max;
                         }
-                        float meta_out[4];
+                        alignas(8) float meta_out[4];
                         meta_out[0] = row_sum;
                         meta_out[1] = rmax_new;
                         meta_out[2] = cf;
@@ -577,20 +577,20 @@ kernel_cake_rubin_mla_fp8_decode_9c2b50dea3453dcb4e72(const __grid_constant__ CU
                         asm volatile("tcgen05.fence::before_thread_sync;");
                         mbarrier_arrive(pc_full_addr + (pcs) * 8);
                     }
-                    float sc2[2];
+                    alignas(8) float sc2[2];
                     sc2[0] = softmax_scale_log2;
                     sc2[1] = softmax_scale_log2;
-                    unsigned int pb[1];
+                    alignas(8) unsigned int pb[1];
                     #pragma unroll
                     for (int _lp = 0; _lp < 1; _lp++) {
                         __half2 _h2 = __float22half2_rn(make_float2(sc2[_lp*2 + 0], sc2[_lp*2+1 + 0]));
                         pb[_lp] = *(uint32_t*)&_h2;
                     }
                     float rmax_e = ((rmax_new > -500000.0f) ? rmax_new : 0.0f);
-                    float nm2[2];
+                    alignas(8) float nm2[2];
                     nm2[0] = -rmax_e;
                     nm2[1] = -rmax_e;
-                    unsigned int pnm[1];
+                    alignas(8) unsigned int pnm[1];
                     #pragma unroll
                     for (int _lp = 0; _lp < 1; _lp++) {
                         __half2 _h2 = __float22half2_rn(make_float2(nm2[_lp*2 + 0], nm2[_lp*2+1 + 0]));
@@ -599,7 +599,7 @@ kernel_cake_rubin_mla_fp8_decode_9c2b50dea3453dcb4e72(const __grid_constant__ CU
                     unsigned int zero_w = 0;
                     uint32_t _fma_f16x2_0;
                     asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(_fma_f16x2_0) : "r"(pnm[0]), "r"(pb[0]), "r"(zero_w));
-                    unsigned int e4[16];
+                    alignas(8) unsigned int e4[16];
                     uint32_t fma_f16x2;
                     asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(fma_f16x2) : "r"(packs[0]), "r"(pb[0]), "r"(_fma_f16x2_0));
                     uint32_t exp2_f16x2;
@@ -972,7 +972,7 @@ kernel_cake_rubin_mla_fp8_decode_9c2b50dea3453dcb4e72(const __grid_constant__ CU
                             nc = 1;
                             rmax_new = row_max;
                         }
-                        float meta_last[4];
+                        alignas(8) float meta_last[4];
                         meta_last[0] = row_sum;
                         meta_last[1] = rmax_new;
                         meta_last[2] = cf;
@@ -997,7 +997,7 @@ kernel_cake_rubin_mla_fp8_decode_9c2b50dea3453dcb4e72(const __grid_constant__ CU
                             :: "r"(_cluster_mapa_44), "f"(row_sum), "r"(_mbar_peer_45) : "memory");
                         mbarrier_wait_cluster_hint(rs_full_addr, _phase_rs_full, 10000000);
                         _phase_rs_full ^= 1;
-                        float meta_peer[1];
+                        alignas(8) float meta_peer[1];
                         meta_peer[0] = smem_exchange[256 + gtid];
                         asm volatile(
                             "tcgen05.st.sync.aligned.32x32b.x1.b32"
@@ -1081,7 +1081,7 @@ kernel_cake_rubin_mla_fp8_decode_9c2b50dea3453dcb4e72(const __grid_constant__ CU
                 for (int t_1 = 0; t_1 < cnt_t_1; t_1++) {
                     mbarrier_wait(pc_full_addr + (cc_stage) * 8, _phase_pc_full);
                     asm volatile("tcgen05.fence::after_thread_sync;");
-                    float _tmem_load_2[8];
+                    alignas(8) float _tmem_load_2[8];
                     tmem_ld_x8(&_tmem_load_2[0], taddr + 560 + cc_stage * 8 + (unsigned int)(lane_row_c << 16));
                     asm volatile("tcgen05.wait::ld.sync.aligned;");
                     asm volatile("tcgen05.fence::before_thread_sync;");
@@ -1102,25 +1102,25 @@ kernel_cake_rubin_mla_fp8_decode_9c2b50dea3453dcb4e72(const __grid_constant__ CU
                             asm volatile("tcgen05.fence::after_thread_sync;");
                             if (_vote_0 == 0) {
                                 int o_col0 = taddr + 128 + (unsigned int)(a * 128) + (unsigned int)(lane_row_c << 16);
-                                float _tmem_load_3[32];
+                                alignas(8) float _tmem_load_3[32];
                                 asm volatile(
                                     "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                                     " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
                                     : "=f"(_tmem_load_3[0]), "=f"(_tmem_load_3[1]), "=f"(_tmem_load_3[2]), "=f"(_tmem_load_3[3]), "=f"(_tmem_load_3[4]), "=f"(_tmem_load_3[5]), "=f"(_tmem_load_3[6]), "=f"(_tmem_load_3[7]), "=f"(_tmem_load_3[8]), "=f"(_tmem_load_3[9]), "=f"(_tmem_load_3[10]), "=f"(_tmem_load_3[11]), "=f"(_tmem_load_3[12]), "=f"(_tmem_load_3[13]), "=f"(_tmem_load_3[14]), "=f"(_tmem_load_3[15]), "=f"(_tmem_load_3[16]), "=f"(_tmem_load_3[17]), "=f"(_tmem_load_3[18]), "=f"(_tmem_load_3[19]), "=f"(_tmem_load_3[20]), "=f"(_tmem_load_3[21]), "=f"(_tmem_load_3[22]), "=f"(_tmem_load_3[23]), "=f"(_tmem_load_3[24]), "=f"(_tmem_load_3[25]), "=f"(_tmem_load_3[26]), "=f"(_tmem_load_3[27]), "=f"(_tmem_load_3[28]), "=f"(_tmem_load_3[29]), "=f"(_tmem_load_3[30]), "=f"(_tmem_load_3[31])
                                     : "r"(o_col0));
-                                float _tmem_load_4[32];
+                                alignas(8) float _tmem_load_4[32];
                                 asm volatile(
                                     "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                                     " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
                                     : "=f"(_tmem_load_4[0]), "=f"(_tmem_load_4[1]), "=f"(_tmem_load_4[2]), "=f"(_tmem_load_4[3]), "=f"(_tmem_load_4[4]), "=f"(_tmem_load_4[5]), "=f"(_tmem_load_4[6]), "=f"(_tmem_load_4[7]), "=f"(_tmem_load_4[8]), "=f"(_tmem_load_4[9]), "=f"(_tmem_load_4[10]), "=f"(_tmem_load_4[11]), "=f"(_tmem_load_4[12]), "=f"(_tmem_load_4[13]), "=f"(_tmem_load_4[14]), "=f"(_tmem_load_4[15]), "=f"(_tmem_load_4[16]), "=f"(_tmem_load_4[17]), "=f"(_tmem_load_4[18]), "=f"(_tmem_load_4[19]), "=f"(_tmem_load_4[20]), "=f"(_tmem_load_4[21]), "=f"(_tmem_load_4[22]), "=f"(_tmem_load_4[23]), "=f"(_tmem_load_4[24]), "=f"(_tmem_load_4[25]), "=f"(_tmem_load_4[26]), "=f"(_tmem_load_4[27]), "=f"(_tmem_load_4[28]), "=f"(_tmem_load_4[29]), "=f"(_tmem_load_4[30]), "=f"(_tmem_load_4[31])
                                     : "r"(o_col0 + 32));
-                                float _tmem_load_5[32];
+                                alignas(8) float _tmem_load_5[32];
                                 asm volatile(
                                     "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                                     " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
                                     : "=f"(_tmem_load_5[0]), "=f"(_tmem_load_5[1]), "=f"(_tmem_load_5[2]), "=f"(_tmem_load_5[3]), "=f"(_tmem_load_5[4]), "=f"(_tmem_load_5[5]), "=f"(_tmem_load_5[6]), "=f"(_tmem_load_5[7]), "=f"(_tmem_load_5[8]), "=f"(_tmem_load_5[9]), "=f"(_tmem_load_5[10]), "=f"(_tmem_load_5[11]), "=f"(_tmem_load_5[12]), "=f"(_tmem_load_5[13]), "=f"(_tmem_load_5[14]), "=f"(_tmem_load_5[15]), "=f"(_tmem_load_5[16]), "=f"(_tmem_load_5[17]), "=f"(_tmem_load_5[18]), "=f"(_tmem_load_5[19]), "=f"(_tmem_load_5[20]), "=f"(_tmem_load_5[21]), "=f"(_tmem_load_5[22]), "=f"(_tmem_load_5[23]), "=f"(_tmem_load_5[24]), "=f"(_tmem_load_5[25]), "=f"(_tmem_load_5[26]), "=f"(_tmem_load_5[27]), "=f"(_tmem_load_5[28]), "=f"(_tmem_load_5[29]), "=f"(_tmem_load_5[30]), "=f"(_tmem_load_5[31])
                                     : "r"(o_col0 + 64));
-                                float _tmem_load_6[32];
+                                alignas(8) float _tmem_load_6[32];
                                 asm volatile(
                                     "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                                     " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -1172,7 +1172,7 @@ kernel_cake_rubin_mla_fp8_decode_9c2b50dea3453dcb4e72(const __grid_constant__ CU
                             mbarrier_wait(o_full_addr + (co_stage) * 8, _phase_o_full);
                             asm volatile("tcgen05.fence::after_thread_sync;");
                             int o_col0d = taddr + 128 + (unsigned int)(a_1 * 128) + (unsigned int)(lane_row_c << 16);
-                            float o_d[128];
+                            alignas(8) float o_d[128];
                             asm volatile(
                                 "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                                 " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -1208,7 +1208,7 @@ kernel_cake_rubin_mla_fp8_decode_9c2b50dea3453dcb4e72(const __grid_constant__ CU
                                 mul_f32x2_noftz_inplace(&reinterpret_cast<float2*>(o_d)[_ls], _scale2_8);
                             if (head_c < live) {
                                 int o_base_d = ((row0 + head_c) * 512 + a_1 * 256 + cta_rank * 128) * 2;
-                                unsigned int o_pkd[64];
+                                alignas(8) unsigned int o_pkd[64];
                                 #pragma unroll
                                 for (int _lp = 0; _lp < 64; _lp++) {
                                     __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o_d[_lp*2 + 0], o_d[_lp*2+1 + 0]));
@@ -1968,7 +1968,7 @@ kernel_cake_rubin_mla_fp8_decode_9c2b50dea3453dcb4e72(const __grid_constant__ CU
                         }
                     }
                     mbarrier_wait_cluster_hint(pp_full_addr, _phase_pp_full, 10000000);
-                    unsigned int pr[16];
+                    alignas(8) unsigned int pr[16];
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&pr[0])), "=r"(*reinterpret_cast<uint32_t*>(&pr[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&pr[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&pr[(0) + 3]))
                         : "r"(smem_pr_addr + (unsigned int)(gtid_c_1 * 16)));
