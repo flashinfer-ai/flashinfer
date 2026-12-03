@@ -95,6 +95,13 @@ Then apply the FlashInfer EPLB staging patch from the source export records.
 The `pre_unification/comm/inputs_process.py` launcher and its NVFP4 and MXFP8
 kernels accept a replica-table tuple for the routing repacker.
 
+Apply the selective Rubin Decode update after the retained integration
+patches, including the [clamped squared ReLU changes](#clamped-squared-relu).
+The update changes Gather-B padding and GenPhase pusher counts and adds proxy
+fences to the shared NVLink transport. Check the five input files against
+`selective_base_file_hashes` before applying the update. The `files` entries
+record the final package hashes.
+
 Verify every Python file against the manifest and reject missing or extra
 files. The exporter, provider patches and release patch are maintained with
 the source export records and are not included in this package. Make kernel
