@@ -6,15 +6,18 @@ from ..template import Const, Scalar, Tensor, TraceTemplate, Var
 
 
 class _MultiHeadLatentMoETrace(TraceTemplate):
+    def canonical_inputs(self, namespace):
+        """Expose the prepared tensors in definition order for tracing and Apply."""
+        weights = namespace["weights"]
+        if isinstance(weights, tuple):
+            return namespace
+        return {**namespace, "weights": (weights.router3, *weights.experts)}
+
     def build_fi_trace_fn(self, fi_api):
         trace = super().build_fi_trace_fn(fi_api)
 
-        def generate(*, weights, **kwargs):
-            # Inspect the prepared tensors in place. Tracing must not unpack the
-            # weights, allocate GPU storage, or read tensor values.
-            if not isinstance(weights, tuple):
-                weights = (weights.router3, *weights.experts)
-            return trace(weights=weights, **kwargs)
+        def generate(**kwargs):
+            return trace(**self.canonical_inputs(kwargs))
 
         return generate
 
