@@ -69,10 +69,12 @@ class Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig(Sm100_Bf16_Cutedsl_MegaMoeConfi
                 )
             if (
                 self.knobs is not None
-                and self.knobs != "auto"
+                and self.knobs not in ("cache", "auto")
                 and not isinstance(self.knobs, dict)
             ):
-                raise ValueError("knobs must be a dictionary, 'auto', or None.")
+                raise ValueError(
+                    "knobs must be a dictionary, 'cache', 'auto', or None."
+                )
             validate_bf16_batch_invariant(
                 self, self.knobs if isinstance(self.knobs, dict) else None
             )
