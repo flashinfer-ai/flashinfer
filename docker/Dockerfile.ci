@@ -74,7 +74,7 @@ RUN pip3 install pre-commit
 # sccache for the JIT/AOT compiles; a devcontainer activates it by exporting
 # FLASHINFER_{CXX,NVCC}_LAUNCHER. Sourcing the CI helper keeps the pinned
 # version shared with the jit-cache wheel builds.
-COPY scripts/jit_cache_build_common.sh /install/jit_cache_build_common.sh
+COPY scripts/infra/jit_cache_build_common.sh /install/jit_cache_build_common.sh
 RUN bash -c 'source /install/jit_cache_build_common.sh \
     && install_sccache "${SCCACHE_VERSION}" "$(uname -m)"'
 
@@ -82,6 +82,12 @@ RUN bash -c 'source /install/jit_cache_build_common.sh \
 # ~/.cache/sccache would leave ~/.cache unwritable and break the JIT cache.
 RUN mkdir -p "/home/${USERNAME}/.cache/sccache" \
     && chown -R "${USER_UID}:${USER_GID}" "/home/${USERNAME}/.cache"
+
+# The devcontainers mount a volume for the guardword scanner checkout here. A
+# mount point Docker creates itself is owned by root, so the checkout could not
+# be cloned into it.
+RUN mkdir -p "/home/${USERNAME}/.flashinfer-guardwords-scan" \
+    && chown "${USER_UID}:${USER_GID}" "/home/${USERNAME}/.flashinfer-guardwords-scan"
 
 USER ${USERNAME}
 WORKDIR /home/${USERNAME}

@@ -78,6 +78,13 @@ class Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig:
         default=SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
         kw_only=True,
     )
+    # FC1-output channels per FC2-activation scale: 128 forms one scale per
+    # M256 task tile and promotes FC2 once per K128, so only M256 cooperative
+    # tactics apply (knobs="auto" tunes those, under their own cache
+    # identity); 64 admits every tactic.  None picks 128 for 384 experts /
+    # top-6 and 64 otherwise (default_fp4_fc2_act_scale_k).  Not a tactic
+    # field.
+    fc2_act_scale_k: int | None = field(default=None, kw_only=True)
 
     _weight_format: ClassVar[str] = "MXFP4"
     _kind_contract: ClassVar[str] = "MXFP4 x FP8 Humming"
@@ -204,6 +211,13 @@ class Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig:
             raise ValueError(
                 "knobs= is mutually exclusive with explicit fused geometry or "
                 "execution axes"
+            )
+        if self.fc2_act_scale_k is not None and (
+            type(self.fc2_act_scale_k) is not int
+            or self.fc2_act_scale_k not in (64, 128)
+        ):
+            raise ValueError(
+                f"fc2_act_scale_k must be 64 or 128; got {self.fc2_act_scale_k!r}"
             )
 
 

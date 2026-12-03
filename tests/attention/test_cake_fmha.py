@@ -3015,7 +3015,10 @@ def test_cake_fmha_context_route_is_optimized_only_on_exact_bf16_domain(
         is_causal=True,
         lse=None,
     ) == dataclasses.replace(
-        fp8_route, device_scales=True, program="B256_SCALE_PTR_KV4"
+        fp8_route,
+        device_scales=True,
+        program="B256_SCALE_PTR_KV4",
+        reads_device_scales=True,
     )
     assert cake_api.cake_fmha_route_is_optimized(fp8_route)
 

@@ -83,7 +83,7 @@ def _skip_sm107_unimplemented_moe_features(request):
     ``fused_moe/cute_dsl/rubin/`` holds a narrower specialisation of the
     Blackwell kernels rather than a port of them: the gather kernel implements
     SwiGLU (including its SiTU variant and a clamp limit) and Relu2 but not
-    GeGLU-tanh or custom SwiGLU alpha/beta constants, and its wrapper has no
+    GeGLU-tanh, and its wrapper has no
     ``a_per_token_scale_ptr``. The wrappers raise ``NotImplementedError`` for
     these cases, which is correct behaviour -- but on Rubin it reports as a
     test failure on every CI sweep, for features the kernels were never built
@@ -673,6 +673,52 @@ def test_tuner_checks_gemm2_output_dtype(monkeypatch, output_dtype, arch):
     assert checked_dtypes == [torch_to_cutlass_dtype(output_dtype)]
 
 
+@cute_dsl_available
+@pytest.mark.parametrize(
+    "output_dtype,use_fused_finalize,expected",
+    [
+        (torch.bfloat16, True, ["plain", "swizzle", "store_warps", "l2_hints"]),
+        (torch.bfloat16, False, ["plain", "swizzle", "store_warps"]),
+        (torch.float16, True, ["plain", "swizzle", "store_warps"]),
+        (torch.float32, True, ["plain", "swizzle"]),
+    ],
+)
+def test_tuner_filters_gemm2_epilogue_tactics(
+    monkeypatch, output_dtype, use_fused_finalize, expected
+):
+    """Store-warp tactics need two 16-bit C stages in shared memory, and the
+    L2 hints apply only to the fused BF16 reduce."""
+    from flashinfer.fused_moe.cute_dsl import tuner
+
+    gemm1 = ((256, 256), (2, 1), False)
+    tactics = {
+        "plain": (256, gemm1, ((256, 256), (2, 1), False)),
+        "swizzle": (256, gemm1, ((256, 256), (2, 1), True, (1, 0, 4))),
+        "store_warps": (256, gemm1, ((256, 256), (2, 1), True, (2, 2, 4))),
+        "l2_hints": (256, gemm1, ((256, 256), (2, 1), True, (2, 2, 4, True))),
+    }
+    for tactic in tactics.values():
+        assert tactic in tuner.ALL_BLACKWELL_MOE_TACTICS
+    monkeypatch.setattr(tuner, "_get_arch_tactics", lambda: list(tactics.values()))
+
+    inputs = [None] * 11
+    inputs[0] = torch.empty((128, 128), dtype=torch.uint8)
+    inputs[3] = torch.ones((128, 1), dtype=torch.float32)
+    inputs[4] = torch.empty((1, 512, 128), dtype=torch.uint8)
+    inputs[8] = torch.empty((1, 256, 128), dtype=torch.uint8)
+    runner = tuner.CuteDslFusedMoERunner(
+        forward_impl=lambda **kwargs: None,
+        num_experts=1,
+        top_k=1,
+        num_local_experts=1,
+        output_dtype=output_dtype,
+        use_fused_finalize=use_fused_finalize,
+    )
+    assert runner.get_valid_tactics(inputs, profile=None) == [
+        tactics[name] for name in expected
+    ]
+
+
 def test_localized_runner_uses_shard_shapes_and_separate_cache_key():
     from flashinfer.fused_moe.cute_dsl.tuner import (
         CuteDslFusedMoERunner,
@@ -1178,7 +1224,7 @@ class TestTacticEnumeration:
         tactics = get_blackwell_gemm2_valid_tactics(tile_size)
         assert len(tactics) > 0, f"no gemm2 tactics returned at tile_size={tile_size}"
         expected_cluster_m = tile_size // 128
-        for mma_tiler_mn, cluster_shape_mn, _ in tactics:
+        for mma_tiler_mn, cluster_shape_mn, *_ in tactics:
             assert mma_tiler_mn[0] == tile_size, (
                 f"gemm2 mma_tiler[0]={mma_tiler_mn[0]} does not match "
                 f"tile_size={tile_size}; tactic={(mma_tiler_mn, cluster_shape_mn)}"
@@ -2356,6 +2402,36 @@ class TestCuteDslFusedMoeFunctional:
         )
 
     @pytest.mark.parametrize(
+        "quant_mode,intermediate_size",
+        [
+            # intermediate_size % (128 * sf_vec_size) != 0: the act-fusion epilogue's last N
+            # subtile row is partial, so its scale-factor store must stop at the N boundary.
+            # (The mxfp8 scalar-byte path is covered by the mxfp8 cases below at
+            # intermediate_size 128, already short of its 128 * 32 tile.)
+            pytest.param("w4a4", 768, id="w4a4-interm768"),
+            pytest.param("w4a4", 1152, id="w4a4-interm1152"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "activation_type", [ActivationType.Swiglu, ActivationType.Relu2]
+    )
+    def test_numerical_accuracy_ragged_sf_n(
+        self, activation_type: ActivationType, quant_mode: str, intermediate_size: int
+    ):
+        """Accuracy with an intermediate size that is not a multiple of the scale-factor tile."""
+        self._run_numerical_accuracy(
+            activation_type,
+            128,
+            2,
+            256,
+            intermediate_size,
+            256,
+            quant_mode,
+            False,
+            use_fused_finalize=_use_fused_finalize_for_quant_mode(quant_mode),
+        )
+
+    @pytest.mark.parametrize(
         "quant_mode,activation_type,num_tokens,top_k,hidden_size,intermediate_size,num_experts,use_per_token_activation,swap_ab,tactic,situ_beta,situ_linear_beta",
         [
             pytest.param(
@@ -3084,11 +3160,6 @@ class TestCuteDslFusedMoeFunctional:
         """Test functional API with autotune context."""
         if swap_ab and is_sm107():
             pytest.skip("swap_ab requires Blackwell SM100 or SM103")
-        if is_sm107() and quant_mode == "w4a4":
-            pytest.skip(
-                "Rubin (SM107) cute-dsl MoE kernels do not implement custom "
-                "SwiGLU constants (swiglu_alpha/beta)"
-            )
         from flashinfer import autotune
         from flashinfer import cute_dsl_fused_moe
         from flashinfer.autotuner import AutoTuner
@@ -3146,13 +3217,18 @@ class TestCuteDslFusedMoeFunctional:
             assert_w4a16_bits(result, reference)
 
     @pytest.mark.parametrize("quant_mode", _MOE_QUANT_MODES)
-    def test_swiglu_oai_accuracy(self, quant_mode: str):
+    @pytest.mark.parametrize(
+        "swiglu_alpha,swiglu_beta,swiglu_limit",
+        [(1.702, 1.0, 7.0), (1.702, 0.0, 0.1), (1.0, 1.0, 0.1)],
+    )
+    def test_swiglu_oai_accuracy(
+        self,
+        quant_mode: str,
+        swiglu_alpha: float,
+        swiglu_beta: float,
+        swiglu_limit: float,
+    ):
         """Accuracy test for the OAI SwiGLU epilogue variant."""
-        if is_sm107() and quant_mode == "w4a4":
-            pytest.skip(
-                "Rubin (SM107) cute-dsl MoE kernels do not implement custom "
-                "SwiGLU constants (swiglu_alpha/beta)"
-            )
         from flashinfer import cute_dsl_fused_moe
 
         num_tokens, hidden_size, intermediate_size = 128, 256, 512
@@ -3182,9 +3258,9 @@ class TestCuteDslFusedMoeFunctional:
             num_experts=num_experts,
             top_k=top_k,
             activation_type=ActivationType.Swiglu,
-            swiglu_alpha=1.702,
-            swiglu_beta=1.0,
-            swiglu_limit=7.0,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_beta=swiglu_beta,
+            swiglu_limit=swiglu_limit,
             use_fused_finalize=_use_fused_finalize_for_quant_mode(quant_mode),
             quant_mode=quant_mode,
             **api_inputs,
@@ -3201,9 +3277,9 @@ class TestCuteDslFusedMoeFunctional:
             hidden_size=hidden_size,
             intermediate_size=intermediate_size,
             activation_type=ActivationType.Swiglu,
-            swiglu_alpha=1.702,
-            swiglu_beta=1.0,
-            swiglu_limit=7.0,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_beta=swiglu_beta,
+            swiglu_limit=swiglu_limit,
             **reference_inputs,
         )
 
@@ -3379,11 +3455,6 @@ class TestCuteDslMoEWrapper:
     @pytest.mark.parametrize("quant_mode", _MOE_QUANT_MODES)
     def test_wrapper_swiglu_oai_accuracy(self, quant_mode: str):
         """Accuracy test for wrapper API with OAI SwiGLU."""
-        if is_sm107() and quant_mode == "w4a4":
-            pytest.skip(
-                "Rubin (SM107) cute-dsl MoE kernels do not implement custom "
-                "SwiGLU constants (swiglu_alpha/beta)"
-            )
         from flashinfer import CuteDslMoEWrapper
 
         num_tokens, hidden_size, intermediate_size = 128, 256, 512
@@ -3462,11 +3533,6 @@ class TestCuteDslMoEWrapper:
         swap_ab: bool,
     ):
         """Test wrapper API with CUDA graph capture and replay."""
-        if is_sm107() and quant_mode == "w4a4":
-            pytest.skip(
-                "Rubin (SM107) cute-dsl MoE kernels do not implement custom "
-                "SwiGLU constants (swiglu_alpha/beta)"
-            )
         from flashinfer import CuteDslMoEWrapper
 
         hidden_size, intermediate_size = 256, 512
@@ -3760,11 +3826,6 @@ class TestCuteDslMoEWrapper:
     def test_cuda_graph_wrapper_lifetime_after_autotune(self):
         """Dropped CUDA graph wrappers should not wait for cyclic GC,
         even after autotune profiling has populated the autotuner cache."""
-        if is_sm107():
-            pytest.skip(
-                "Rubin (SM107) cute-dsl MoE kernels do not implement custom "
-                "SwiGLU constants (swiglu_alpha/beta)"
-            )
         from flashinfer import autotune
         from flashinfer import CuteDslMoEWrapper
         from flashinfer.autotuner import AutoTuner
@@ -5992,3 +6053,489 @@ def test_cute_dsl_pinned_recipe_matches_env(
         assert not torch.equal(env_on[leg], env_off[leg])
         assert torch.equal(pinned_under_env_off[leg], env_on[leg])
         assert torch.equal(none_under_env_on[leg], env_off[leg])
+
+
+def _make_swiglu_parameter_sensitivity_case(scale=1.0):
+    # Exact representable NVFP4 operands isolate parameter plumbing from weight
+    # quantization noise. x=6, gate weight=6, up weight=12; expert scale gives
+    # gate 0.5 or 1.0, where sigmoid alpha changes the result substantially.
+    from flashinfer.fp4_quantization import fp4_quantize
+    from flashinfer.cute_dsl.utils import convert_sf_to_mma_layout
+    from flashinfer.fused_moe.prepare import _cute_dsl_gated_weight_group_size
+    from tests.moe.utils import interleave_linear_and_gate, _fp4_quantize_per_expert
+
+    experts, hidden, intermediate, tokens = 256, 256, 512, 128
+    x = torch.zeros((tokens, hidden), device="cuda", dtype=torch.bfloat16)
+    x[:, 0] = 6.0
+    w1 = torch.zeros(
+        (experts, 2 * intermediate, hidden), device="cuda", dtype=torch.bfloat16
+    )
+    w1[:, :intermediate, 0] = 12.0
+    w1[:, intermediate:, 0] = 6.0
+    w2 = torch.zeros(
+        (experts, hidden, intermediate), device="cuda", dtype=torch.bfloat16
+    )
+    w2[:, 0, 0] = 6.0
+    one = torch.ones(1, device="cuda")
+    xq, xsf = fp4_quantize(
+        x, global_scale=one, sf_vec_size=16, is_sf_swizzled_layout=False
+    )
+    interleaved = interleave_linear_and_gate(
+        w1,
+        group_size=_cute_dsl_gated_weight_group_size(w1.device, swap_ab=False),
+        dim=1,
+    )
+    w1q, sf1 = _fp4_quantize_per_expert(interleaved, one, 16)
+    sf1 = convert_sf_to_mma_layout(
+        sf1, m=2 * intermediate, k=hidden, num_groups=experts, sf_vec_size=16
+    )
+    w2q, sf2 = fp4_quantize(
+        w2.view(experts * hidden, intermediate),
+        global_scale=one,
+        sf_vec_size=16,
+        is_sf_swizzled_layout=True,
+    )
+    sf2 = convert_sf_to_mma_layout(
+        sf2, m=hidden, k=intermediate, num_groups=experts, sf_vec_size=16
+    )
+    tensors = dict(
+        x=xq,
+        x_sf=xsf.unsqueeze(-1),
+        x_bf16=x,
+        x_ref=x.float(),
+        x_per_token_scale=None,
+        token_selected_experts=torch.tensor([0, 1], device="cuda", dtype=torch.int32)
+        .expand(tokens, 2)
+        .contiguous(),
+        token_final_scales=torch.full((tokens, 2), 0.5, device="cuda"),
+        w1_weight=w1q,
+        w1_weight_sf=sf1,
+        w1_weight_bf16=w1,
+        w1_alpha=torch.full((experts,), float(scale) / 72.0, device="cuda"),
+        w2_weight=w2q.view(experts, hidden, intermediate // 2),
+        w2_weight_sf=sf2,
+        w2_weight_bf16=w2,
+        w2_alpha=torch.ones(experts, device="cuda"),
+        fc2_input_scale=one,
+    )
+    api, ref = _prepare_moe_quant_mode_inputs(tensors, "w4a4")
+    common = dict(
+        token_selected_experts=tensors["token_selected_experts"],
+        token_final_scales=tensors["token_final_scales"],
+        num_experts=experts,
+        top_k=2,
+        activation_type=ActivationType.Swiglu,
+    )
+    inputs = dict(
+        common,
+        **api,
+        **{
+            k: tensors[k]
+            for k in [
+                "w1_weight",
+                "w1_weight_sf",
+                "w1_alpha",
+                "w2_weight",
+                "w2_weight_sf",
+                "w2_alpha",
+            ]
+        },
+        quant_mode="w4a4",
+        use_fused_finalize=True,
+    )
+    reference = dict(
+        common,
+        **ref,
+        num_tokens=tokens,
+        hidden_size=hidden,
+        intermediate_size=intermediate,
+    )
+    return tensors, inputs, reference
+
+
+@cute_dsl_available
+@sm10x_required
+@_requires_dsl_arch
+@pytest.mark.parametrize("scale", [1.0, 2.0])
+@pytest.mark.parametrize(
+    "alpha,beta,limit,omit",
+    [
+        (1.702, 0.0, 7.0, "alpha"),
+        (1.0, 1.0, 0.1, "beta"),
+        (1.702, 1.0, 7.0, "alpha"),
+        (1.702, 1.0, 7.0, "beta"),
+    ],
+)
+def test_swiglu_parameter_sensitivity(scale, alpha, beta, limit, omit):
+    from flashinfer import cute_dsl_fused_moe
+
+    tensors, inputs, ref_kwargs = _make_swiglu_parameter_sensitivity_case(scale)
+    correct = dict(swiglu_alpha=alpha, swiglu_beta=beta, swiglu_limit=limit)
+    wrong = dict(correct)
+    wrong["swiglu_" + omit] = 1.0 if omit == "alpha" else 0.0
+    expected = _compute_moe_quant_mode_reference(
+        tensors, "w4a4", **ref_kwargs, **correct
+    )
+    good = cute_dsl_fused_moe(**inputs, **correct).float()
+    bad = cute_dsl_fused_moe(**inputs, **wrong).float()
+    torch.cuda.synchronize()
+    assert expected.float().norm().item() > 0, (
+        "Negative-control reference must have nonzero signal"
+    )
+    denom = expected.float().norm()
+    good_error = ((good - expected.float()).norm() / denom).item()
+    bad_error = ((bad - expected.float()).norm() / denom).item()
+    assert good_error < 0.5 * bad_error, (
+        f"Correct NVFP4 error {good_error} must be less than half the "
+        f"error {bad_error} when {omit} is omitted"
+    )
+
+
+def _place_in_domain(domains, domain: int, tensor: torch.Tensor) -> torch.Tensor:
+    """Copy a (possibly strided) tensor into one locality domain's memory, same layout."""
+    numel = tensor.untyped_storage().nbytes() // tensor.element_size()
+    base = domains.empty(domain, (numel,), tensor.dtype)
+    placed = base.as_strided(tensor.shape, tensor.stride(), tensor.storage_offset())
+    placed.copy_(tensor)
+    return placed
+
+
+def _mxfp8_intermediate_split_problem(
+    domains, num_tokens, hidden_size, intermediate_size, num_experts, top_k
+):
+    """Full-width MXFP8 weights and the two intermediate-half shards, each in its domain."""
+    from flashinfer import mxfp8_quantize
+    from flashinfer.fused_moe import CuteDslConfig, QuantConfig, QuantFormat, ReLU2
+
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    w1 = (
+        torch.randn(
+            num_experts,
+            intermediate_size,
+            hidden_size,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        / 4
+    )
+    w2 = (
+        torch.randn(
+            num_experts,
+            hidden_size,
+            intermediate_size,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        / 4
+    )
+
+    def prepare(fc1, fc2, inter):
+        return CuteDslConfig.prepare_weights(
+            fc1,
+            fc2,
+            quant=QuantConfig(QuantFormat.MXFP8, QuantFormat.MXFP8),
+            activation=ReLU2(),
+            swap_ab=False,
+            num_local_experts=num_experts,
+            hidden_size=hidden_size,
+            intermediate_size=inter,
+        )
+
+    full = prepare(w1, w2, intermediate_size)
+    half = intermediate_size // 2
+    shards = []
+    for d in range(2):
+        # MXFP8 scales cover 32 elements along K, so FC1 rows and FC2 K columns split at a
+        # multiple of 128 quantize exactly as the matching part of the full-width weights.
+        shard = prepare(
+            w1[:, d * half : (d + 1) * half].contiguous(),
+            w2[:, :, d * half : (d + 1) * half].contiguous(),
+            half,
+        )
+        shards.append(
+            {
+                key: _place_in_domain(domains, d, shard[key])
+                for key in ("w1_weight", "w1_weight_sf", "w2_weight", "w2_weight_sf")
+            }
+        )
+
+    def routed_inputs(seed):
+        torch.manual_seed(seed)
+        x_bf16 = (
+            torch.randn(num_tokens, hidden_size, dtype=torch.bfloat16, device=device)
+            / 2
+        )
+        x, x_sf = mxfp8_quantize(
+            x_bf16, is_sf_swizzled_layout=False, alignment=128, backend="cuda"
+        )
+        experts = (
+            torch.rand(num_tokens, num_experts, device=device)
+            .topk(top_k, dim=1)
+            .indices.to(torch.int32)
+        )
+        scales = torch.softmax(torch.randn(num_tokens, top_k, device=device), dim=1)
+        return dict(
+            x=x,
+            x_sf=x_sf.view(torch.uint8).reshape(num_tokens, hidden_size // 32),
+            token_selected_experts=experts.contiguous(),
+            token_final_scales=scales.contiguous(),
+        )
+
+    return full, shards, routed_inputs, (w1, w2)
+
+
+def _private_fc1_buffers(domains, num_tokens, top_k, num_experts, width):
+    """Per-domain persistent FC1 output buffers sized for any routing tile size."""
+    from flashinfer.fused_moe.cute_dsl.moe_utils import get_max_num_permuted_tokens
+    from flashinfer.fused_moe.cute_dsl.tuner import VALID_TILE_SIZES
+
+    rows = max(
+        get_max_num_permuted_tokens(num_tokens, top_k, num_experts, tile)
+        for tile in VALID_TILE_SIZES
+    )
+    rows = -(-rows // 128) * 128
+    outs, scales = [], []
+    for d in range(2):
+        outs.append(domains.empty(d, (rows, width), torch.float8_e4m3fn))
+        scale = domains.empty(d, (32, 4, rows // 128, 4, width // 128, 1), torch.uint8)
+        scale.zero_()
+        scales.append(scale)
+    return {"gemm1_out": outs, "gemm1_out_scale": scales}
+
+
+def _mxfp8_round_trip(t: torch.Tensor) -> torch.Tensor:
+    """BF16 tensor rounded through MXFP8 (E4M3, one E8M0 scale per 32 along K)."""
+    from flashinfer import mxfp8_quantize
+
+    k = t.shape[-1]
+    q, sf = mxfp8_quantize(
+        t.reshape(-1, k).contiguous(), is_sf_swizzled_layout=False, backend="cuda"
+    )
+    scale = torch.exp2(sf.view(torch.uint8).reshape(-1, k // 32).float() - 127)
+    return (q.float().reshape(-1, k // 32, 32) * scale[..., None]).reshape(t.shape)
+
+
+def _mxfp8_relu2_moe_reference(inputs, w1, w2, alphas, activation):
+    """FP32 non-gated MoE on the dequantized MXFP8 operands.
+
+    ``activation`` maps the FC1 output; the kernel's MXFP8 requantization of the
+    intermediate is not modeled.
+    """
+    num_tokens, hidden_size = inputs["x"].shape
+    x_scale = torch.exp2(inputs["x_sf"].float() - 127)
+    x = (
+        inputs["x"].float().reshape(num_tokens, hidden_size // 32, 32)
+        * x_scale[..., None]
+    ).reshape(num_tokens, hidden_size)
+    experts = inputs["token_selected_experts"]
+    out = torch.zeros(num_tokens, hidden_size, dtype=torch.float32, device=x.device)
+    for e in experts.unique().tolist():
+        tokens, slots = (experts == e).nonzero(as_tuple=True)
+        h = (x[tokens] @ w1[e].T) * alphas[0][e]
+        y = (activation(h) @ w2[e].T) * alphas[1][e]
+        out.index_add_(0, tokens, y * inputs["token_final_scales"][tokens, slots, None])
+    return out
+
+
+def _assert_close_to_full_width(localized, full, fc2_accumulator, top_k):
+    """Both dies' K halves sum to the full-width FC2 up to rounding and atomic order."""
+    assert localized.shape == full.shape and localized.dtype == full.dtype
+    assert torch.isfinite(localized).all()
+    diff = (localized.float() - full.float()).abs()
+    scale = full.float().abs().amax().clamp_min(1e-6)
+    # The full-width reference adds top_k BF16-rounded contributions per output with
+    # atomics; "float32" rounds the localized sum once, "output" also rounds each
+    # die's partial sum.
+    if fc2_accumulator == "float32":
+        bound = 2**-7 if top_k == 1 else 2**-6
+    else:
+        bound = 2**-5
+    assert (diff.amax() / scale).item() <= bound, (diff.amax() / scale).item()
+    assert (diff.mean() / scale).item() <= bound / 16, (diff.mean() / scale).item()
+
+
+@cute_dsl_available
+@pytest.mark.skipif(not is_sm107(), reason="locality domains are Rubin (SM107) only")
+@pytest.mark.parametrize("activation", ["relu2", "clamped-relu2"])
+@pytest.mark.parametrize("fc2_accumulator", ["float32", "output"])
+@pytest.mark.parametrize("output_memset", ["overlap_fc1", "before_fork"])
+@pytest.mark.parametrize(
+    "num_tokens,hidden_size,intermediate_size,num_experts,top_k",
+    [(128, 256, 512, 8, 1), (515, 1024, 2048, 32, 8)],
+)
+def test_localized_mxfp8_intermediate_split_matches_full_width(
+    activation,
+    fc2_accumulator,
+    output_memset,
+    num_tokens,
+    hidden_size,
+    intermediate_size,
+    num_experts,
+    top_k,
+):
+    """MXFP8 intermediate split + add (fc2_split="k") against the full-width kernel.
+
+    Each locality domain holds half of every expert's FC1 rows and the matching FC2
+    reduction columns in its own memory, and both add their partial sums into the
+    output. The full-width weights handed to the localized call have released storage,
+    so the localized path may not read them. With caller-provided FC1 buffers the call
+    is captured in a CUDA graph and replayed on new inputs and routing.
+    """
+    from flashinfer import cute_dsl_fused_moe
+    from flashinfer.locality_domain import (
+        get_localized_domains,
+        locality_domain_unsupported_reason,
+    )
+
+    if not hasattr(torch.cuda, "execute_on_streams"):
+        pytest.skip("Localized execution requires torch.cuda.execute_on_streams")
+    reason = locality_domain_unsupported_reason("cuda:0")
+    if reason is not None:
+        pytest.skip(f"CUDA locality domains are unavailable: {reason}")
+    domains = get_localized_domains("cuda:0")
+    full, shards, routed_inputs, (w1, w2) = _mxfp8_intermediate_split_problem(
+        domains, num_tokens, hidden_size, intermediate_size, num_experts, top_k
+    )
+    if activation == "clamped-relu2":
+        activation_kwargs = dict(
+            activation_type=ActivationType.ClampedRelu2,
+            clamped_relu2_limit=torch.tensor(
+                [0.25], dtype=torch.float32, device="cuda"
+            ),
+        )
+    else:
+        activation_kwargs = dict(activation_type=ActivationType.Relu2)
+    common = dict(
+        w1_alpha=full["w1_alpha"],
+        w2_alpha=full["w2_alpha"],
+        fc2_input_scale=None,
+        num_experts=num_experts,
+        top_k=top_k,
+        num_local_experts=num_experts,
+        output_dtype=torch.bfloat16,
+        quant_mode="mxfp8",
+        **activation_kwargs,
+    )
+    full_weights = {
+        key: full[key]
+        for key in ("w1_weight", "w1_weight_sf", "w2_weight", "w2_weight_sf")
+    }
+    placeholders = {}
+    for key, tensor in full_weights.items():
+        placeholder = tensor.clone()
+        placeholder.untyped_storage().resize_(0)
+        placeholders[key] = placeholder
+    options = {
+        "fc2_split": "k",
+        "fc2_accumulator": fc2_accumulator,
+        "output_memset": output_memset,
+    }
+    localized_kwargs = dict(
+        localized_weights=shards,
+        localized_streams=list(domains.streams),
+        localized_sm_count=int(domains.sm_counts[0]),
+    )
+
+    inputs = routed_inputs(1)
+    reference = cute_dsl_fused_moe(**inputs, **full_weights, **common)
+    localized = cute_dsl_fused_moe(
+        **inputs,
+        **placeholders,
+        **common,
+        **localized_kwargs,
+        localized_options=options,
+    )
+    torch.cuda.synchronize()
+    _assert_close_to_full_width(localized, reference, fc2_accumulator, top_k)
+
+    # The full-width kernel shares the FC1 epilogue, so also check both outputs
+    # against an independent FP32 reference: relu(h)^2, or relu(L * tanh(h / L))^2
+    # for ClampedRelu2, which must be clearly closer than a hard clamp
+    # min(relu(h), L)^2.
+    limit = 0.25
+
+    def relu2(h):
+        return torch.relu(h).square()
+
+    def tanh_clamp(h):
+        return torch.relu(limit * torch.tanh(h / limit)).square()
+
+    def hard_clamp(h):
+        return torch.relu(h).clamp(max=limit).square()
+
+    expected_act, other_act = (
+        (tanh_clamp, hard_clamp)
+        if activation == "clamped-relu2"
+        else (relu2, tanh_clamp)
+    )
+    w1_ref, w2_ref = _mxfp8_round_trip(w1), _mxfp8_round_trip(w2)
+    alphas = (full["w1_alpha"].float().view(-1), full["w2_alpha"].float().view(-1))
+    expected = _mxfp8_relu2_moe_reference(inputs, w1_ref, w2_ref, alphas, expected_act)
+    other = _mxfp8_relu2_moe_reference(inputs, w1_ref, w2_ref, alphas, other_act)
+    norm = expected.abs().mean()
+    for out in (reference, localized):
+        error = ((out.float() - expected).abs().mean() / norm).item()
+        other_error = ((out.float() - other).abs().mean() / norm).item()
+        assert error <= 0.05, error
+        assert error < 0.25 * other_error, (error, other_error)
+
+    # A caller-provided output buffer must match the output shape and dtype.
+    for bad_output, exception in (
+        (
+            torch.empty(
+                num_tokens, 2 * hidden_size, dtype=torch.bfloat16, device="cuda"
+            ),
+            ValueError,
+        ),
+        (
+            torch.empty(num_tokens, hidden_size, dtype=torch.float16, device="cuda"),
+            TypeError,
+        ),
+    ):
+        with pytest.raises(exception, match="moe_output must"):
+            cute_dsl_fused_moe(
+                **inputs,
+                **placeholders,
+                **common,
+                **localized_kwargs,
+                localized_options=options,
+                moe_output=bad_output,
+            )
+
+    # Persistent per-domain FC1 buffers make the call capturable; replay on new data.
+    buffers = _private_fc1_buffers(
+        domains, num_tokens, top_k, num_experts, intermediate_size // 2
+    )
+    static = routed_inputs(1)
+    moe_output = torch.empty(
+        num_tokens, hidden_size, dtype=torch.bfloat16, device="cuda"
+    )
+    graph_kwargs = dict(
+        **static,
+        **placeholders,
+        **common,
+        **localized_kwargs,
+        localized_options={**options, **buffers},
+        moe_output=moe_output,
+    )
+    cute_dsl_fused_moe(**graph_kwargs)  # warm up compilation outside the capture
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        cute_dsl_fused_moe(**graph_kwargs)
+    for seed in (2, 3):
+        fresh = routed_inputs(seed)
+        for key, tensor in fresh.items():
+            static[key].copy_(tensor)
+        moe_output.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        _assert_close_to_full_width(
+            moe_output,
+            cute_dsl_fused_moe(**fresh, **full_weights, **common),
+            fc2_accumulator,
+            top_k,
+        )
+    for d, out in enumerate(buffers["gemm1_out"]):
+        assert domains.pointer_domain(out) == d
