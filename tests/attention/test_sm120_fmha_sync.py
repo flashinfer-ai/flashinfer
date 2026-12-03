@@ -208,7 +208,7 @@ def _block_start(lines: list[str], idx: int) -> int:
             if brace_depth == 0:
                 return pos + 1
             brace_depth -= 1
-        elif brace_depth == 0 and _LABEL_RE.match(lines[pos]):
+        elif _LABEL_RE.match(lines[pos]):
             return pos + 1
     return 0
 
@@ -407,6 +407,20 @@ def test_ptx_sync_checker_rejects_broken_patterns():
     """
     with pytest.raises(AssertionError, match="elect.sync"):
         _assert_per_lane_consumer_arrives(elect_branch_into_release)
+
+    skipped_fence_in_brace_scope = """
+    $L_entry:
+    {
+        @%p1 bra $L_skip;
+        fence.proxy.async.shared::cta;
+    $L_skip:
+    }
+        mbarrier.arrive.shared.b64 %rd1, [%r1];
+        fence.proxy.async.shared::cta;
+        mbarrier.arrive.shared.b64 %rd2, [%r2];
+    """
+    with pytest.raises(AssertionError, match="Missing async-proxy fence"):
+        _assert_fenced_consumer_arrives(skipped_fence_in_brace_scope)
 
     unconditional_control = """
     $L__BB0_1:
