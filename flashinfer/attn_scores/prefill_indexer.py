@@ -319,15 +319,45 @@ def _supported_with_reasons(
 def fp8_paged_mqa_topk_indexer_workspace_size(total_q: int, max_cpages: int) -> int:
     """Float32 elements of score workspace a batch uses, or 0.
 
-    A batch whose widest request spans more than 2052 compressed blocks
-    (``max_cpages * 64 > 2052``) scores into a buffer separate from the
-    packed output. Without ``workspace=`` the call allocates and frees that
-    buffer on the stream every time; pass a tensor of this many elements to
-    :func:`fp8_paged_mqa_topk_indexer` to reuse one instead. Loads the
-    kernel module (one-time build).
+    A batch whose widest request spans more than 2048 compressed blocks
+    (33 pages or more: ``max_cpages * 64 > 2052``) scores into a buffer
+    separate from the packed output. Without ``workspace=``
+    :func:`fp8_paged_mqa_topk_indexer` takes that buffer from torch's
+    allocator for the duration of the call; pass a tensor of this many
+    elements to own it instead. Loads the kernel module (one-time build).
     """
     mod = get_fp8_paged_mqa_topk_indexer_module()
     return int(mod.fp8_paged_mqa_topk_indexer_workspace_bytes(total_q, max_cpages)) // 4
+
+
+def _call_workspace(mod, qi, cpage_table):
+    """Score buffer for one call that was given none, or None.
+
+    A torch allocation on the current stream of ``qi``'s device, which is
+    the stream the kernels launch on, so it follows torch's usual rule for
+    temporaries: the block returns to the caching allocator when the call
+    returns and is reused only by later work on the same stream. That
+    replaces a stream-ordered allocation and release in the launch code on
+    every call. If torch cannot provide the block the launch code is left
+    to allocate, which also tolerates failure when no row needs the buffer.
+    """
+    # Narrow batches score in the packed output (see the size helper).
+    if qi.shape[0] == 0 or cpage_table.shape[1] * 64 <= PACKED_WIDTH:
+        return None
+    elems = (
+        int(
+            mod.fp8_paged_mqa_topk_indexer_workspace_bytes(
+                qi.shape[0], cpage_table.shape[1]
+            )
+        )
+        // 4
+    )
+    if not elems:
+        return None
+    try:
+        return torch.empty(elems, dtype=torch.float32, device=qi.device)
+    except torch.cuda.OutOfMemoryError:
+        return None
 
 
 def fp8_paged_mqa_topk_indexer(
@@ -378,9 +408,11 @@ def fp8_paged_mqa_topk_indexer(
         the block scores of batches too wide to score in the packed output.
         The caller keeps it alive, and unshared with any call or captured
         graph that can run at the same time, for as long as this call or a
-        graph that captured it can run. When omitted, such a batch
-        allocates and frees the buffer on the stream on every call (inside
-        a captured graph the allocation belongs to the graph).
+        graph that captured it can run. When omitted, such a batch takes
+        the buffer from torch's allocator for the call, like the ``out``
+        allocated when that is omitted: an eager call reuses the cached
+        block, and a call captured in a CUDA graph draws from that graph's
+        own pool, which lives as long as the graph.
     backend : str
         Only ``"specialized"`` exists for this fused contract. A call the
         allowlist cannot serve raises ``ValueError`` with the fallback
@@ -418,6 +450,8 @@ def fp8_paged_mqa_topk_indexer(
             out = torch.empty(
                 (qi.shape[0], PACKED_WIDTH), dtype=torch.int32, device=qi.device
             )
+        if workspace is None:
+            workspace = _call_workspace(mod, qi, cpage_table)
         if workspace is None:
             mod.fp8_paged_mqa_topk_indexer_run(
                 qi, ck_cache, cpage_table, cu_seqlens, pos, visible, out

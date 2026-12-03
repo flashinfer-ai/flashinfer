@@ -250,28 +250,41 @@ def test_native_launch_rejection_and_recovery(tmp_path, monkeypatch):
         scored["cpage_table"], (0, 33 - scored["cpage_table"].shape[1])
     )
     direct_gold, scored_gold = _reference(direct), _reference(scored)
-    for stage, inp, gold, trace, frees in (
-        (1, scored, scored_gold, 1, 1),
-        (2, scored, scored_gold, 12, 1),
-        (3, direct, direct_gold, 3, 0),
-    ):
-        buf = torch.full_like(gold, -7)
-        torch.cuda.current_stream().synchronize()
-        before = pi.DISPATCH_STATS.copy()
-        mod.arm_fault(stage)
-        with pytest.raises(RuntimeError, match=r"invalid (?:configuration )?argument"):
-            _api(inp, out=buf)
-        assert mod.pending_error() == 0
-        assert (mod.attempts(), mod.frees()) == (trace, frees)
-        assert before == pi.DISPATCH_STATS
-        torch.cuda.current_stream().synchronize()  # retire accepted work and async free
-        assert (buf == -7).all().item()
+    # The default call scores into a torch-owned buffer, so a rejected launch
+    # has nothing to release in the launch code. Without one (torch could not
+    # provide it) the launch code allocates on the stream and must release.
+    for native_ws in (False, True):
+        with monkeypatch.context() as patch:
+            if native_ws:
+                patch.setattr(pi, "_call_workspace", lambda *args: None)
+            for stage, inp, gold, trace, frees in (
+                (1, scored, scored_gold, 1, int(native_ws)),
+                (2, scored, scored_gold, 12, int(native_ws)),
+                (3, direct, direct_gold, 3, 0),
+            ):
+                buf = torch.full_like(gold, -7)
+                torch.cuda.current_stream().synchronize()
+                before = pi.DISPATCH_STATS.copy()
+                mod.arm_fault(stage)
+                with pytest.raises(
+                    RuntimeError, match=r"invalid (?:configuration )?argument"
+                ):
+                    _api(inp, out=buf)
+                assert mod.pending_error() == 0
+                assert (mod.attempts(), mod.frees()) == (trace, frees)
+                assert before == pi.DISPATCH_STATS
+                # retire accepted work and any async free
+                torch.cuda.current_stream().synchronize()
+                assert (buf == -7).all().item()
 
-        mod.arm_fault(0)
-        assert _api(inp, out=buf) is buf
-        assert torch.equal(buf, gold)
-        assert mod.attempts() == (3 if stage == 3 else 12)
-        assert {**before, "specialized": before["specialized"] + 1} == pi.DISPATCH_STATS
+                mod.arm_fault(0)
+                assert _api(inp, out=buf) is buf
+                assert torch.equal(buf, gold)
+                assert mod.attempts() == (3 if stage == 3 else 12)
+                assert {
+                    **before,
+                    "specialized": before["specialized"] + 1,
+                } == pi.DISPATCH_STATS
 
 
 def test_cuda_130_admitted_with_workaround():
@@ -545,8 +558,8 @@ def test_cuda_graph_replay_matches_eager(T, B):
 @requires_validated_toolkit
 def test_caller_workspace_matches_private_allocation():
     """A batch too wide to score in the packed row gives the same rows with
-    a caller-owned score workspace as with the per-call allocation, eagerly
-    and under graph replay; narrow batches need none."""
+    a caller-owned score workspace as with the default call's own buffer,
+    eagerly and under graph replay; narrow batches need none."""
     assert pi.fp8_paged_mqa_topk_indexer_workspace_size(949, 2) == 0
     assert pi.fp8_paged_mqa_topk_indexer_workspace_size(8192, 32) == 0
     T = 8448
@@ -574,3 +587,85 @@ def test_caller_workspace_matches_private_allocation():
         _api(inp, out=buf, workspace=ws.to(torch.float64))
     with pytest.raises(ValueError, match="workspace_overlaps_out"):
         _api(inp, out=buf, workspace=buf.view(-1).view(torch.float32))
+
+
+@requires_sm103
+@requires_validated_toolkit
+def test_default_call_takes_score_workspace_from_torch(monkeypatch):
+    """Without workspace= a wide batch scores into a torch allocation made
+    for the call: no allocation and release in the launch code per call, the
+    block is reused from torch's cache by the next eager call, and each
+    captured graph draws its own. If torch cannot provide the block the
+    launch code allocates, with the same rows."""
+    T = 8448
+    inputs = [_make_inputs(T, 1, seed=s) for s in (7, 8)]
+    size = pi.fp8_paged_mqa_topk_indexer_workspace_size(
+        T, inputs[0]["cpage_table"].shape[1]
+    )
+    assert size
+    mod = pi.get_fp8_paged_mqa_topk_indexer_module()
+    seen = []
+
+    class Recording:
+        def __getattr__(self, name):
+            return getattr(mod, name)
+
+        def fp8_paged_mqa_topk_indexer_run(self, *args):
+            seen.append(None)
+            return mod.fp8_paged_mqa_topk_indexer_run(*args)
+
+        def fp8_paged_mqa_topk_indexer_run_ws(self, *args):
+            seen.append((args[-1].numel(), args[-1].data_ptr()))
+            return mod.fp8_paged_mqa_topk_indexer_run_ws(*args)
+
+    monkeypatch.setattr(pi, "get_fp8_paged_mqa_topk_indexer_module", Recording)
+    bufs = [torch.empty(T, PW, dtype=torch.int32, device="cuda") for _ in inputs]
+    gold = [_reference(inp) for inp in inputs]
+    for _ in range(3):
+        for inp, buf, ref in zip(inputs, bufs, gold, strict=True):
+            _api(inp, out=buf)
+            assert torch.equal(buf, ref)
+    # every call was handed a buffer of the helper's size, and further eager
+    # calls are served from torch's cache without growing the allocator
+    assert len(seen) == 6 and all(call[0] == size for call in seen)
+    reserved = torch.cuda.memory_reserved()
+    for inp, buf in zip(inputs, bufs, strict=True):
+        _api(inp, out=buf)
+    assert torch.cuda.memory_reserved() == reserved
+    # a narrow batch asks for none
+    del seen[:]
+    _api(_make_inputs(949, 2, seed=3))
+    assert seen == [None]
+    # two graphs captured from default calls each own their buffer: replays
+    # in either order, back to back, reproduce the eager rows
+    graphs = []
+    for inp, buf in zip(inputs, bufs, strict=True):
+        del seen[:]
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            _api(inp, out=buf)
+        graphs.append((g, seen[0][1]))
+    assert graphs[0][1] != graphs[1][1]
+    for order in ((0, 1), (1, 0), (0, 0, 1, 1)):
+        for buf in bufs:
+            buf.zero_()
+        for i in order:
+            graphs[i][0].replay()
+        torch.cuda.synchronize()
+        for buf, ref in zip(bufs, gold, strict=True):
+            assert torch.equal(buf, ref)
+    del graphs
+    # torch cannot provide the block: the launch code allocates instead
+    real_empty = torch.empty
+
+    def no_memory(*args, **kwargs):
+        if kwargs.get("dtype") == torch.float32:
+            raise torch.cuda.OutOfMemoryError("injected")
+        return real_empty(*args, **kwargs)
+
+    del seen[:]
+    monkeypatch.setattr(torch, "empty", no_memory)
+    bufs[0].zero_()
+    _api(inputs[0], out=bufs[0])
+    monkeypatch.setattr(torch, "empty", real_empty)
+    assert seen == [None] and torch.equal(bufs[0], gold[0])
