@@ -1752,6 +1752,16 @@ class TmemSPResource(MemoryResource):
     def init_mma_work_tile_state(self, stage_info: StageInfo) -> None:
         self.init_work_tile_state(stage_info)
 
+    @producer_work(work_attrs=WorkAttr.AUXILIARY)
+    @cute.jit
+    def wait_scale_tail(self, stage_info: StageInfo) -> None:
+        """Wait until softmax has released this S slot, without acquiring it.
+
+        The peer's MXFP8 QK step then copies its scales into this slot's tail.
+        """
+        self.pipeline.producer_acquire(self.get_producer_acquire_state())
+        _ = stage_info
+
     @consumer_work(work_attrs=WorkAttr.AUXILIARY, returns=p_chunk)
     @cute.jit
     def init_softmax_state(self, stage_info: StageInfo) -> SoftmaxRowSumContribution:

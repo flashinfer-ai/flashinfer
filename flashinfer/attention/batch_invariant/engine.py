@@ -553,12 +553,15 @@ class KeySets(RowVisibility):
     key ``k`` of the row, bits past ``kv_len`` zero. ``q_lens`` / ``kv_lens`` are what the words were packed for (``check``). ``tile_first`` / ``tile_last``: per query
     token of the batch (packed order), the first and the last 128-key tile holding a visible key of the token (``first > last``
     for a token without one) -- the summary the planner trims a row block's tile range with (``None``: every block walks its
-    request's whole key range; the same bits either way)."""
+    request's whole key range; the same bits either way). ``key_first``: per query token its first visible key (``kv_len`` for a
+    token without one), the summary the planner gives a row block's units their ``plan.F_KEY_LO`` with: the V rows below it are
+    zeroed (``None``: 0, no row zeroed; the same bits either way when the pool holds finite values there)."""
 
     q_lens: List[int] = field(default_factory=list)
     kv_lens: List[int] = field(default_factory=list)
     tile_first: Optional[List[int]] = None
     tile_last: Optional[List[int]] = None
+    key_first: Optional[List[int]] = None
 
     def check(self, qo_indptr: List[int], kv_lens: List[int]) -> None:
         q_lens = [qo_indptr[i + 1] - qo_indptr[i] for i in range(len(qo_indptr) - 1)]
@@ -609,7 +612,9 @@ def pack_key_sets(
     def no_key_spans(ql: int) -> torch.Tensor:
         # the summary has one entry per packed query token: a request without keys has no words, and its tokens the
         # span of a token without a visible key (first > last)
-        return torch.tensor([[0] * ql, [-1] * ql], dtype=torch.int64, device=dev)
+        return torch.tensor(
+            [[0] * ql, [-1] * ql, [0] * ql], dtype=torch.int64, device=dev
+        )
 
     row_start: List[int] = []
     rows = 0
@@ -643,7 +648,8 @@ def pack_key_sets(
         packed = (padded.view(ql, row_bits // 8, 8) * weights).sum(
             -1, dtype=torch.uint8
         )
-        # the planner's summary: the first and the last tile with a visible key per token (first > last without one)
+        # the planner's summary: the first and the last tile with a visible key per token (first > last without one), and
+        # the first visible key (argmax gives the first maximal key; 0 for a token without one, set to kv_len below)
         n_tiles = row_bits // TILE_KEYS
         tile_any = padded.view(ql, n_tiles, TILE_KEYS).amax(-1) > 0
         idx = torch.arange(n_tiles, device=dev)
@@ -652,6 +658,7 @@ def pack_key_sets(
                 [
                     torch.where(tile_any, idx, n_tiles).amin(-1),
                     torch.where(tile_any, idx, -1).amax(-1),
+                    padded.argmax(-1),
                 ]
             )
         )
@@ -663,10 +670,25 @@ def pack_key_sets(
         rows += seg_rows
     if not parts:
         parts.append(torch.zeros(0, dtype=torch.int32, device=dev))
-    # one readback for the whole batch
-    first, last = torch.cat(spans, dim=1).cpu().tolist() if spans else ([], [])
+    # one readback for the whole batch; a token without a visible key (first > last) gets kv_len as its first key
+    summary = (
+        torch.cat(spans, dim=1).cpu().numpy() if spans else np.zeros((3, 0), np.int64)
+    )
+    summary[2] = np.where(
+        summary[0] > summary[1],
+        np.repeat(np.asarray(kv_lens, np.int64), q_lens),
+        summary[2],
+    )
+    first, last, key_first = summary.tolist()
     return KeySets(
-        torch.cat(parts), row_start, rows, list(q_lens), list(kv_lens), first, last
+        torch.cat(parts),
+        row_start,
+        rows,
+        list(q_lens),
+        list(kv_lens),
+        first,
+        last,
+        key_first,
     )
 
 
@@ -1402,6 +1424,9 @@ def plan_attention(
         key_tiles=(key_sets.tile_first, key_sets.tile_last)
         if key_sets is not None and key_sets.tile_first is not None
         else None,
+        key_first=key_sets.key_first
+        if key_sets is not None and key_sets.tile_first is not None
+        else None,
         ranges=host_ranges,
         null_requests=null_requests,
     )  # Swaps batches at D = 256 take the
@@ -1706,7 +1731,8 @@ def _output_overlaps_kv(out: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> 
 
 def plan_kv_indptr(planned: _Planned, kv_indptr: torch.Tensor) -> torch.Tensor:
     """The ``kv_indptr`` a plan runs with. The descriptor table holds every request's page-table offset and page count
-    (``plan.F_KVPTR0`` / ``F_NPAGES``) next to its query offset and KV length, so the kernels take the plan's own snapshot
+    (``plan.F_KVPTR0`` / ``F_NPAGES``; under key ranges / key sets fields 14 / 15 hold ``F_VIS`` / ``F_KEY_LO`` instead) next to
+    its query offset and KV length, so the kernels take the plan's own snapshot
     (``plan_attention`` records it); ``kv_indptr`` must be the array the plan was built from. The same storage is accepted as is;
     another tensor is compared on the device and rejected when it differs, except under CUDA graph capture (no device read), where
     the snapshot runs as planned. A moved page table needs a new plan; ``kv_indices`` is read at run time."""

@@ -27,6 +27,7 @@ from ..plan import (
     F_CHUNK_HI,
     F_CHUNK_LO,
     F_GROUP,
+    F_KEY_LO,
     F_KVHEAD,
     F_KVLEN,
     F_MODE,
@@ -43,7 +44,7 @@ from ..plan import (
 )
 from ..spec import MASK_CAUSAL
 from .correction import correction_loop, correction_loop_q2, fold_group
-from .mma import first_key, mma_loop, mma_loop_q2
+from .mma import mma_loop, mma_loop_q2, unit_first_key
 from .operands import (
     ACC_DTYPE,
     BAR_CORRECTION,
@@ -570,6 +571,12 @@ class AttentionKernel:
                 for u in range(first, num_units, walk):
                     ua = 2 * u
                     ub = ua + 1
+                    # Q tile A's first key: under the causal mode B is the same request's later tokens (pair_units), so its window
+                    # starts later; under the modes whose keys are data B's rows may see earlier keys, so the pair's is the smaller
+                    key_lo = unit_first_key(st, mDesc, ua, window_left)
+                    if cutlass.const_expr(st.keys_are_data):
+                        if mDesc[(ub, F_KEY_LO)] < key_lo:
+                            key_lo = mDesc[(ub, F_KEY_LO)]
                     (
                         q_cons,
                         kv_cons,
@@ -608,13 +615,7 @@ class AttentionKernel:
                         mDesc[(ua, F_TILE_HI)],
                         mDesc[(ub, F_TILE_LO)],
                         mDesc[(ub, F_TILE_HI)],
-                        first_key(  # Q tile A's: B is the same request's later tokens (pair_units), so its window starts later
-                            st,
-                            mDesc[(ua, F_KVLEN)],
-                            mDesc[(ua, F_QLEN)],
-                            mDesc[(ua, F_QTOK0)],
-                            window_left,
-                        ),
+                        key_lo,
                         mDesc[(ua, F_KVLEN)],
                     )
             if cutlass.const_expr(not st.q2):
@@ -648,13 +649,7 @@ class AttentionKernel:
                         o_prod,
                         mDesc[(u, F_TILE_LO)],
                         mDesc[(u, F_TILE_HI)],
-                        first_key(
-                            st,
-                            mDesc[(u, F_KVLEN)],
-                            mDesc[(u, F_QLEN)],
-                            mDesc[(u, F_QTOK0)],
-                            window_left,
-                        ),
+                        unit_first_key(st, mDesc, u, window_left),
                         mDesc[(u, F_KVLEN)],
                     )
             cute.arch.griddepcontrol_launch_dependents()

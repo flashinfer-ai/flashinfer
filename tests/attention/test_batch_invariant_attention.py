@@ -1403,6 +1403,22 @@ def test_sliding_window_ignores_nan_pages_before_the_window(D, Hq, Hkv):
 
 
 @needs_device
+@pytest.mark.parametrize("D,page", [(64, 1), (128, 2), (256, 4)])
+def test_small_pages_sliding_window_ignores_nan_pages_before_the_window(D, page):
+    """The same at pages of 1 to 4 keys (the split placement of the K / V boxes, and the gather decode body at g <= 8):
+    paged prefill and decode on the row body (g = 16) and the Swaps path (g = 2)."""
+    for Hq, Hkv in ((32, 2), (16, 8)):
+        pr = Problem(_WIN_Q, _WIN_KV, Hq, Hkv, D, page, seed=33)
+        for win in (127, 600):
+            lo = [kv - q - win for q, kv in zip(_WIN_Q, _WIN_KV, strict=True)]
+            lo_dec = [kv - 1 - win for kv in _WIN_KV]
+            pre = run_paged_prefill(_nan_before(pr, lo), window_left=win)
+            assert torch.equal(bits(pre), bits(run_paged_prefill(pr, window_left=win)))
+            dec, _ = run_decode(_nan_before(pr, lo_dec), window_left=win)
+            assert torch.equal(bits(dec), bits(run_decode(pr, window_left=win)[0]))
+
+
+@needs_device
 @pytest.mark.parametrize("D", [64, 128])
 def test_paired_sliding_window_ignores_nan_pages_before_the_window(D):
     """The paired placement streams one K / V tile range for two Q tiles of a request: the V rows before the earlier tile's window
@@ -8827,7 +8843,7 @@ def test_mask_mode_is_keyword_only_at_every_kernel_facing_signature():
         (fixup.kernel_name, ("mask_mode", "sinks", "fixed")),
         (fixup.get_fixup.__wrapped__, ("mask_mode", "sinks", "fixed")),
         (fixup.SplitKVFixup.__init__, ("mask_mode", "sinks", "fixed")),
-        (P.build_plan, ("mask_mode", "key_tiles", "ranges")),
+        (P.build_plan, ("mask_mode", "key_tiles", "key_first", "ranges")),
         (P.build_array_plan, ("mask_mode",)),
         (engine.FixedLaunch.__init__, ("mask_mode",)),
         (engine.workspace_bytes, ("mask_mode", "ranges")),
@@ -8974,22 +8990,27 @@ def test_small_page_masked_plans_take_the_row_body_never_a_decode_body(
 
 @pytest.mark.cpu_only
 def test_small_page_row_body_reads_the_page_table_offset_from_its_operand():
-    """Device-free: descriptor field 14 is the page-table offset for the Swaps path's bodies and the row of the request's
-    row-visibility block under a mode whose keys are data. The row body -- the only body of those modes -- takes a request's
-    page range from the page-table operand at every page size, the split placement included, and names neither page-table
-    field of the descriptor; the Swaps path, which reads them, refuses those modes."""
+    """Device-free: descriptor field 14 is the page-table offset and field 15 the page count for the Swaps path's bodies; under
+    a mode whose keys are data, field 14 is the row of the request's row-visibility block (``F_VIS``) and field 15 the first key
+    any row of the unit sees (``F_KEY_LO``), which the row body reads (``blocks.mma.unit_first_key`` and the paired loop). The
+    row body -- the only body of those modes -- takes a request's page range from the page-table operand at every page size,
+    the split placement included, and names neither page-table field of the descriptor (``F_KVPTR0`` / ``F_NPAGES``); the
+    Swaps path, which reads them, refuses those modes."""
     import inspect
 
     from flashinfer.attention.batch_invariant import plan as P
     from flashinfer.attention.batch_invariant.blocks import kernel as row_kernel
+    from flashinfer.attention.batch_invariant.blocks import mma as row_mma
     from flashinfer.attention.batch_invariant.blocks import producer as row_producer
     from flashinfer.attention.batch_invariant.blocks import softmax as row_softmax
     from flashinfer.attention.batch_invariant.swaps import compile as swaps
     from flashinfer.attention.batch_invariant.swaps import kernel as swaps_kernel
     from flashinfer.attention.batch_invariant.swaps.operands import SwapsPlan
 
-    assert P.F_VIS == P.F_KVPTR0 == 14 and P.F_NPAGES == 15
-    for module in (row_kernel, row_producer, row_softmax):
+    assert P.F_VIS == P.F_KVPTR0 == 14 and P.F_KEY_LO == P.F_NPAGES == 15
+    for module in (row_kernel, row_mma):
+        assert "F_KEY_LO" in inspect.getsource(module), module.__name__
+    for module in (row_kernel, row_mma, row_producer, row_softmax):
         src = inspect.getsource(module)
         assert "F_KVPTR0" not in src and "F_NPAGES" not in src, module.__name__
     src = inspect.getsource(row_producer)
