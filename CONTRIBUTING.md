@@ -52,7 +52,7 @@ as well.
 ## 3. Get the source
 
 ```bash
-git clone --recursive git@github.com:flashinfer-ai/flashinfer.git
+git clone --recursive https://github.com/flashinfer-ai/flashinfer.git
 cd flashinfer
 ```
 
