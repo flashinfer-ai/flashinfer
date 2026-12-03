@@ -1291,6 +1291,8 @@ class TokenInPullTokenBackPush:
         self.sf_padding_block = sf_padding_block
         self.sf_atom_swizzled = sf_atom_swizzled
         self.parallel_scale_store = False
+        # Rank dedup: split the route-table scatter over all dispatch warps.
+        self.parallel_route_scatter = False
         self.source_major_dispatch = False
         self.cluster_tile_tokens = cluster_tile_tokens
         self.cluster_shape_mn = cluster_shape_mn
@@ -11201,81 +11203,157 @@ class TokenInPullTokenBackPush:
                 index += workers * 32
             software_grid_sync(grid_sync_counter, cta, sm_count, group_threads,
                                num_threads=self.active_dispatch_threads)
-            pair = worker
-            while pair < self.num_experts_per_rank * self.world_size:
-                expert = pair // self.world_size
-                src = pair % self.world_size
+            if cutlass.const_expr(self.parallel_route_scatter and self.peer_stripe_rows == 0):
+                # Split scatter: every warp walks the experts with running
+                # bases and writes, of pair (expert, source), the 32-route
+                # chunks c with (pair + c) % workers == worker, so a long pair
+                # does not hold the other warps in the grid sync below. One
+                # writer per route; the table is the serial form's. Peer
+                # stripes keep the serial form.
                 row_base, sf_base, ready_base = Int32(0), Int32(0), Int32(0)
                 dense_base = Int32(0)
-                for e in cutlass.range(expert, unroll=1):
-                    n = Int32(expert_recv_count_sum[e])
-                    dense_base += n
-                    row_base += ((n + self.token_padding_block - 1) // self.token_padding_block) * self.token_padding_block
-                    sf_base += ((n + self.sf_padding_block - 1) // self.sf_padding_block) * self.sf_padding_block
-                    ready_base += (n + self.cluster_tile_tokens - 1) // self.cluster_tile_tokens
-                if cutlass.const_expr(ragged_width > 0):
-                    peer_count = Int32(0x7fffffff)
-                    if lane < self.world_size:
-                        peer_count = Int32(expert_recv_count[lane, expert])
-                    common_rows = Int32(cute.arch.warp_redux_sync(peer_count, "min"))
-                    counts = []
-                    for peer in cutlass.range_constexpr(self.world_size):
-                        counts.append(cute.arch.shuffle_sync(peer_count, peer))
-                    peer_slot = (src + self.world_size - peer_origin) % self.world_size
-                    prior = Int32(0)
-                elif cutlass.const_expr(self.peer_stripe_rows > 0):
-                    peer_count = Int32(0)
-                    if lane < self.world_size:
-                        peer_count = Int32(expert_recv_count[lane, expert])
-                    first_count = cute.arch.shuffle_sync(peer_count, 0)
-                    unequal = cute.arch.vote_ballot_sync(
-                        (lane < self.world_size) & (peer_count != first_count)
-                    )
-                    preceding = Int32(0)
-                    if lane < src:
-                        preceding = peer_count
-                    prior = Int32(cute.arch.warp_redux_sync(preceding, "add"))
-                    peer_slot = (src + self.world_size - peer_origin) % self.world_size
-                else:
-                    prior = Int32(0)
-                    for r in cutlass.range(src, unroll=1):
-                        prior += Int32(expert_recv_count[r, expert])
-                pos = lane
-                while pos < Int32(expert_recv_count[src, expert]):
-                    slot = src_token_topk_idx[expert, src, pos]
-                    key = src * tokens * self.num_topk + slot
-                    rel = prior + pos
+                chunk = worker
+                for expert in cutlass.range(self.num_experts_per_rank, unroll=1):
+                    # An expert without rows has no route and moves no base.
+                    n = Int32(expert_recv_count_sum[expert])
+                    if n > Int32(0):
+                        if chunk < ((n + Int32(31)) >> Int32(5)) + Int32(self.world_size - 1):
+                            peer_count = Int32(0)
+                            if lane < self.world_size:
+                                peer_count = Int32(expert_recv_count[lane, expert])
+                            # On source s this warp starts at chunk (chunk - s)
+                            # % workers. From max_chunks + world_size - 1 on,
+                            # that is past the last chunk of every source.
+                            max_chunks = (Int32(cute.arch.warp_redux_sync(peer_count, "max")) + Int32(31)) >> Int32(5)
+                            if chunk < max_chunks + Int32(self.world_size - 1):
+                                if cutlass.const_expr(ragged_width > 0):
+                                    ragged_count = Int32(0x7fffffff)
+                                    if lane < self.world_size:
+                                        ragged_count = peer_count
+                                    common_rows = Int32(cute.arch.warp_redux_sync(ragged_count, "min"))
+                                    counts = []
+                                    for peer in cutlass.range_constexpr(self.world_size):
+                                        counts.append(cute.arch.shuffle_sync(peer_count, peer))
+                                prior = Int32(0)
+                                turn = chunk
+                                for src in cutlass.range(self.world_size, unroll=1):
+                                    count = Int32(cute.arch.shuffle_sync(peer_count, src))
+                                    if cutlass.const_expr(ragged_width > 0):
+                                        peer_slot = (src + self.world_size - peer_origin) % self.world_size
+                                    pos = turn * Int32(32) + lane
+                                    while pos < count:
+                                        slot = src_token_topk_idx[expert, src, pos]
+                                        key = src * tokens * self.num_topk + slot
+                                        rel = prior + pos
+                                        if cutlass.const_expr(ragged_width > 0):
+                                            # The stripe order of the serial form.
+                                            stripe_start = (pos // ragged_width) * ragged_width
+                                            within = pos - stripe_start
+                                            rel = stripe_start * self.world_size + peer_slot * ragged_width + within
+                                            if stripe_start + ragged_width > common_rows:
+                                                rel = within
+                                                for peer in cutlass.range_constexpr(self.world_size):
+                                                    peer_rows = counts[peer]
+                                                    rel += cutlass.min(peer_rows, stripe_start)
+                                                    order = (Int32(peer) + self.world_size - peer_origin) % self.world_size
+                                                    if peer_rows > stripe_start and order < peer_slot:
+                                                        rel += cutlass.min(peer_rows - stripe_start, Int32(ragged_width))
+                                        if cutlass.const_expr(not self.source_major_dispatch):
+                                            rank_routes[groups * self.num_topk + dense_base + rel, 0] = key
+                                        rank_routes[key, 0] = row_base + rel
+                                        rank_routes[key, 1] = sf_base + rel
+                                        rank_routes[key, 2] = ready_base + rel // self.cluster_tile_tokens
+                                        pos += workers * 32
+                                    if cutlass.const_expr(ragged_width == 0):
+                                        prior += count
+                                    turn -= Int32(1)
+                                    if turn < 0:
+                                        turn += workers
+                        dense_base += n
+                        row_base += ((n + self.token_padding_block - 1) // self.token_padding_block) * self.token_padding_block
+                        sf_base += ((n + self.sf_padding_block - 1) // self.sf_padding_block) * self.sf_padding_block
+                        ready_base += (n + self.cluster_tile_tokens - 1) // self.cluster_tile_tokens
+                    # Every expert, also a skipped one, moves the chunk by
+                    # one per source.
+                    chunk -= Int32(self.world_size)
+                    while chunk < 0:
+                        chunk += workers
+            else:
+                pair = worker
+                while pair < self.num_experts_per_rank * self.world_size:
+                    expert = pair // self.world_size
+                    src = pair % self.world_size
+                    row_base, sf_base, ready_base = Int32(0), Int32(0), Int32(0)
+                    dense_base = Int32(0)
+                    for e in cutlass.range(expert, unroll=1):
+                        n = Int32(expert_recv_count_sum[e])
+                        dense_base += n
+                        row_base += ((n + self.token_padding_block - 1) // self.token_padding_block) * self.token_padding_block
+                        sf_base += ((n + self.sf_padding_block - 1) // self.sf_padding_block) * self.sf_padding_block
+                        ready_base += (n + self.cluster_tile_tokens - 1) // self.cluster_tile_tokens
                     if cutlass.const_expr(ragged_width > 0):
-                        stripe_start = (pos // ragged_width) * ragged_width
-                        within = pos - stripe_start
-                        rel = stripe_start * self.world_size + peer_slot * ragged_width + within
-                        if stripe_start + ragged_width > common_rows:
-                            # Completed stripes, then preceding live peers in the
-                            # current stripe. The last stripe may be short or empty.
-                            rel = within
-                            for peer in cutlass.range_constexpr(self.world_size):
-                                count = counts[peer]
-                                rel += cutlass.min(count, stripe_start)
-                                order = (Int32(peer) + self.world_size - peer_origin) % self.world_size
-                                if count > stripe_start and order < peer_slot:
-                                    rel += cutlass.min(count - stripe_start, Int32(ragged_width))
+                        peer_count = Int32(0x7fffffff)
+                        if lane < self.world_size:
+                            peer_count = Int32(expert_recv_count[lane, expert])
+                        common_rows = Int32(cute.arch.warp_redux_sync(peer_count, "min"))
+                        counts = []
+                        for peer in cutlass.range_constexpr(self.world_size):
+                            counts.append(cute.arch.shuffle_sync(peer_count, peer))
+                        peer_slot = (src + self.world_size - peer_origin) % self.world_size
+                        prior = Int32(0)
                     elif cutlass.const_expr(self.peer_stripe_rows > 0):
-                        if unequal == 0:
-                            # Stripe equal-length source segments across NVLink peers.
-                            # Rotate the first peer so receivers do not all pull from rank 0.
-                            if cutlass.const_expr(peer_width == 1):
-                                rel = pos * self.world_size + peer_slot
-                            else:
-                                peer_start = (pos // peer_width) * peer_width
-                                width = cutlass.min(first_count - peer_start, Int32(peer_width))
-                                rel = peer_start * self.world_size + peer_slot * width + pos - peer_start
-                    if cutlass.const_expr(not self.source_major_dispatch):
-                        rank_routes[groups * self.num_topk + dense_base + rel, 0] = key
-                    rank_routes[key, 0] = row_base + rel
-                    rank_routes[key, 1] = sf_base + rel
-                    rank_routes[key, 2] = ready_base + rel // self.cluster_tile_tokens
-                    pos += Int32(32)
-                pair += workers
+                        peer_count = Int32(0)
+                        if lane < self.world_size:
+                            peer_count = Int32(expert_recv_count[lane, expert])
+                        first_count = cute.arch.shuffle_sync(peer_count, 0)
+                        unequal = cute.arch.vote_ballot_sync(
+                            (lane < self.world_size) & (peer_count != first_count)
+                        )
+                        preceding = Int32(0)
+                        if lane < src:
+                            preceding = peer_count
+                        prior = Int32(cute.arch.warp_redux_sync(preceding, "add"))
+                        peer_slot = (src + self.world_size - peer_origin) % self.world_size
+                    else:
+                        prior = Int32(0)
+                        for r in cutlass.range(src, unroll=1):
+                            prior += Int32(expert_recv_count[r, expert])
+                    pos = lane
+                    while pos < Int32(expert_recv_count[src, expert]):
+                        slot = src_token_topk_idx[expert, src, pos]
+                        key = src * tokens * self.num_topk + slot
+                        rel = prior + pos
+                        if cutlass.const_expr(ragged_width > 0):
+                            stripe_start = (pos // ragged_width) * ragged_width
+                            within = pos - stripe_start
+                            rel = stripe_start * self.world_size + peer_slot * ragged_width + within
+                            if stripe_start + ragged_width > common_rows:
+                                # Completed stripes, then preceding live peers in the
+                                # current stripe. The last stripe may be short or empty.
+                                rel = within
+                                for peer in cutlass.range_constexpr(self.world_size):
+                                    count = counts[peer]
+                                    rel += cutlass.min(count, stripe_start)
+                                    order = (Int32(peer) + self.world_size - peer_origin) % self.world_size
+                                    if count > stripe_start and order < peer_slot:
+                                        rel += cutlass.min(count - stripe_start, Int32(ragged_width))
+                        elif cutlass.const_expr(self.peer_stripe_rows > 0):
+                            if unequal == 0:
+                                # Stripe equal-length source segments across NVLink peers.
+                                # Rotate the first peer so receivers do not all pull from rank 0.
+                                if cutlass.const_expr(peer_width == 1):
+                                    rel = pos * self.world_size + peer_slot
+                                else:
+                                    peer_start = (pos // peer_width) * peer_width
+                                    width = cutlass.min(first_count - peer_start, Int32(peer_width))
+                                    rel = peer_start * self.world_size + peer_slot * width + pos - peer_start
+                        if cutlass.const_expr(not self.source_major_dispatch):
+                            rank_routes[groups * self.num_topk + dense_base + rel, 0] = key
+                        rank_routes[key, 0] = row_base + rel
+                        rank_routes[key, 1] = sf_base + rel
+                        rank_routes[key, 2] = ready_base + rel // self.cluster_tile_tokens
+                        pos += Int32(32)
+                    pair += workers
             software_grid_sync(grid_sync_counter, cta, sm_count, group_threads,
                                num_threads=self.active_dispatch_threads)
         buf = storage.pull_buffer.data_ptr() + warp * self.hidden_bytes

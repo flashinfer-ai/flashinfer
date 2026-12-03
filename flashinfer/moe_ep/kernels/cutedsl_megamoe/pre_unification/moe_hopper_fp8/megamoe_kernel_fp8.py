@@ -2065,6 +2065,9 @@ class Sm90MegaMoESwapABMxfp4Fp8Kernel(
     _OVERLAP_SCHEDULES = (("static", (2, 1)), ("atomic_counter", (1, 1)))
     # Largest counter prefix (local + shared, Int32) one CTA clears alone.
     _MAX_SOLO_RESET_I32 = 8192
+    # Dispatch-only rank dedup takes the striped rows, the split scatter and
+    # the parallel scale store; the INT4 subclass keeps the serial form.
+    _SPLIT_RANK_DEDUP = True
 
     def __init__(
         self, *args, mxfp4_fc2_tail_n8=False,
@@ -2133,6 +2136,22 @@ class Sm90MegaMoESwapABMxfp4Fp8Kernel(
         # lane-parallel schedule reads, live count push.
         tc = self.token_comm
         tc.rank_dedup = bool(self.rank_dedup)
+        # Dispatch-only rank dedup: interleave an expert's rows across the
+        # source ranks (stripe width 1; the base class keeps width 0 without
+        # combine dedup), split the route-table scatter over the dispatch
+        # warps and store the scale words lane-parallel. Same output bytes.
+        if (
+            self._SPLIT_RANK_DEDUP
+            and self.rank_dedup
+            and not self.dedup_combine
+            and not self.deterministic
+        ):
+            tc.ragged_stripe_rows = 1
+            tc.parallel_route_scatter = True
+            # The parallel store takes four linear scale words per token.
+            tc.parallel_scale_store = (
+                tc.sf_uint32_per_token == 4 and not tc.sf_atom_swizzled
+            )
         tc.single_barrier_tail = True
         tc.pull_skip_empty_experts = True
         tc.push_live_counts = True

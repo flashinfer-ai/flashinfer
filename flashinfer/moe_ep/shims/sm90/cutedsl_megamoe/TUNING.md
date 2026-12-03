@@ -1543,6 +1543,12 @@ and at capacities 8, 32, 48, and 128 for DeepSeek-V4-Flash. Both models use
 two replicas at capacity 1024. At capacity 8192, DeepSeek-V4-Flash uses
 the compact pull buffer and four LUT replicas.
 
+With `dedup_dispatch` (the Qwen3.8 8192 entry, and any tactic that names it)
+the MXFP4 / NVFP4 kernels interleave an expert's pool rows across the source
+ranks (stripe width 1), build the route table on all dispatch warps and store
+the scale words lane-parallel (same output bytes); the INT4 kernels keep the
+serial form.
+
 Online `knobs="auto"` and offline `flashinfer.moe_ep.tune` use the same
 `hopper_mxfp4_candidates` list. The default public scorer takes
 three warmups and ten synchronized `perf_counter` samples, scores each rank
