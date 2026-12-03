@@ -195,6 +195,7 @@ class Sm107BlockScaledMoeConfig:
     token_back_ready_granularity: str = dataclasses.field(
         default="expert", kw_only=True
     )
+    dedup_copies_per_fill: int | None = dataclasses.field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         validate_feature_config(self)
@@ -211,13 +212,12 @@ class Sm107BlockScaledMoeConfig:
             or not self.apply_routing_weights_before_fc2
             or not self.fc2_use_bulk
             or self.token_back_mode not in ("reuse_dispatch_warps", "standalone_warps")
-            or self.epilogue_warpgroups != 1
             or self.reduce_topk_in_kernel
             or self.world_size > 32
         ):
             raise ValueError(
                 "combine_dedup requires standard inference, early weights, BF16 bulk "
-                "combine, separate reduction, one epilogue warpgroup, at most 32 ranks, "
+                "combine, separate reduction, at most 32 ranks, "
                 "and reuse_dispatch_warps or standalone_warps"
             )
         if self.quant_kind not in _KIND_TABLE:
@@ -251,20 +251,32 @@ class Sm107BlockScaledMoeConfig:
                 "fc2_scale_tma requires inference, NVFP4 combine, fc2_use_bulk, "
                 "and standalone_warps or reuse_dispatch_warps."
             )
+        if self.dedup_copies_per_fill is not None and (
+            not self.combine_dedup
+            or type(self.dedup_copies_per_fill) is not int
+            or not 1 <= self.dedup_copies_per_fill <= 4
+        ):
+            raise ValueError(
+                "dedup_copies_per_fill requires combine_dedup and an integer in [1, 4]."
+            )
         if (
             self.comm_stage_depths != (1, 1)
             or self.dispatch_sf_group != 1
             or self.token_back_ready_granularity != "expert"
         ) and not (
-            self.fc2_scale_tma
-            and self.token_back_mode == "standalone_warps"
+            (
+                self.fc2_scale_tma
+                and self.token_back_mode == "standalone_warps"
+                or self.combine_dedup
+                and self.quant_kind == "nvfp4"
+            )
             and self.work_id_mode == "atomic_counter"
             and self.token_back_ready_granularity in ("expert", "token_tile")
             and self.comm_stage_depths in ((1, 1), (2, 1), (4, 1))
             and self.dispatch_sf_group == (1 if self.comm_stage_depths == (1, 1) else 4)
         ):
             raise ValueError(
-                "The fused dispatch tactic requires local NVFP4 TMA scale stores and standalone warps."
+                "The fused dispatch tactic requires NVFP4 TMA scale stores with standalone warps or NVFP4 with BF16 combine dedup."
             )
         if self.kernel_variant == "genphase" and self.combine_dtype != "bf16":
             raise ValueError("GenPhase requires BF16 combine.")
@@ -297,10 +309,13 @@ class Sm107BlockScaledMoeConfig:
                 self.combine_dtype == "bf16"
                 and self.token_back_mode == "epi_warps"
                 or self.fc2_scale_tma
+                or self.combine_dedup
+                and self.quant_kind == "nvfp4"
             )
         ):
             raise ValueError(
-                "Two epilogue warpgroups require BF16 epilogue bulk combine or local NVFP4 TMA scale stores."
+                "Two epilogue warpgroups require BF16 epilogue bulk combine, "
+                "NVFP4 with BF16 combine dedup, or local NVFP4 TMA scale stores."
             )
         if self.activation not in ("swiglu", "situ", "clamped_relu2"):
             raise ValueError("activation must be 'swiglu', 'situ', or 'clamped_relu2'.")
@@ -1137,11 +1152,14 @@ class Sm107BlockScaledSymmBuffer:
             impl_fields["combine_dedup"] = cfg.combine_dedup
             if cfg.fc2_scale_tma:
                 impl_fields["fc2_scale_tma"] = True
+            if cfg.fc2_scale_tma or cfg.combine_dedup:
                 impl_fields["comm_stage_depths"] = cfg.comm_stage_depths
                 impl_fields["dispatch_sf_group"] = cfg.dispatch_sf_group
                 impl_fields["token_back_ready_granularity"] = (
                     cfg.token_back_ready_granularity
                 )
+            if cfg.dedup_copies_per_fill is not None:
+                impl_fields["dedup_copies_per_fill"] = cfg.dedup_copies_per_fill
         elif cfg.genphase_pusher_ctas is not None:
             (impl_fields["pusher_cta_count"], impl_fields["sf_pusher_cta_count"]) = (
                 cfg.genphase_pusher_ctas

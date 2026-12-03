@@ -35,6 +35,7 @@ KNOB_KEYS = (
     "comm_stage_depths",
     "dispatch_sf_group",
     "token_back_ready_granularity",
+    "dedup_copies_per_fill",
     "epi_flag_batches",
     "token_in_flag_batch",
     "genphase_pusher_ctas",

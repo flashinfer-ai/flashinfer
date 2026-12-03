@@ -254,12 +254,11 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         self.two_epilogue_warpgroups = self.epilogue_warpgroups == 2
         if self.two_epilogue_warpgroups and (
             self.token_back_mode not in ("epi_warps", "reuse_dispatch_warps", "standalone_warps")
-            or self.combine_dedup
             or self.comm_clusters > 0
         ):
             raise ValueError(
-                "epilogue_warpgroups=2 requires token_back_mode epi_warps, reuse_dispatch_warps or standalone_warps, "
-                "no combine dedup and no communication clusters."
+                "epilogue_warpgroups=2 requires token_back_mode epi_warps, reuse_dispatch_warps or standalone_warps "
+                "and no communication clusters."
             )
         n_warps = 16 if self.token_back_mode in ("standalone_warps", "hybrid_warps") else 12
         # Two epilogue warpgroups share every accumulator tile (see SwapABGatedActEpilogue), which takes the CTA to
@@ -532,10 +531,12 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             raise ValueError(
                 "Multistage token-in needs dispatch_sf_group=4 and a depth that divides four or is a multiple of it."
             )
-        if self.combine_dedup:
-            raise ValueError("combine_dedup requires comm_stage_depths[0]=1.")
-        # Other token-back warps stage in the token-in overlay, and the multistage loop has no lifetime barrier.
-        if self.token_comm.token_back_enabled and self.token_back_mode != "standalone_warps":
+        # Other token-back warps stage in the token-in overlay; only the dedup combine is validated on that path.
+        if (
+            self.token_comm.token_back_enabled
+            and self.token_back_mode != "standalone_warps"
+            and not self.combine_dedup
+        ):
             raise ValueError(
                 "Fused multistage token-in with a token-back push requires token_back_mode='standalone_warps'."
             )
@@ -575,7 +576,8 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         logical CTA coordinates. Using active-cluster dimensions here would
         permit token-back before the other fallback clusters finish their data.
         """
-        if not self.epilogue.fc2_use_tma:
+        if not (self.epilogue.fc2_use_tma or getattr(self, "combine_dedup", False)):
+            # The dedup epilogue drains its per-token bulk stores before it publishes a CTA tile.
             raise ValueError("token_tile return-ready requires FC2 TMA stores.")
         mapping_tile = self.scheduler.mapping_cta_tile_shape_mnk
         mapping_cluster = self.scheduler.mapping_cluster_shape_mn
@@ -655,9 +657,6 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
                 raise ValueError("combine_dedup stages FC2 subtiles in SMEM for per-token bulk stores; fc2_use_bulk must be on.")
             if self.comm_clusters > 0:
                 raise ValueError("combine_dedup does not support the communication CTA split (comm_clusters must be 0).")
-            if self.token_back_ready_granularity != "expert":
-                # The dedup combine warps poll one fc2_done counter per local expert (expert-prefix wait).
-                raise ValueError("combine_dedup signals FC2 completion per expert; token_back_ready_granularity must be 'expert'.")
         if self.intermediate_gateup_size % 2 != 0:
             raise ValueError("The SwiGLU intermediate dimension must be even.")
         intermediate_downproj = self.intermediate_gateup_size // 2
