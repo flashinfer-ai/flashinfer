@@ -45,6 +45,8 @@ on:
         required: false
       SCCACHE_AWS_SECRET_ACCESS_KEY:
         required: false
+      DOCKERHUB_TOKEN:
+        required: false
     outputs:
       runtime_cuda_matrix:
         description: 'Runtime CUDA matrix from ci/cuda-versions.json'
@@ -226,6 +228,10 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.setup.outputs.jit_cache_provider_matrix) }}
     runs-on: [self-hosted, linux, "${{ matrix.cpu_architecture == 'aarch64' && 'arm64' || 'x64' }}", cpu, on-demand]
+    env:
+      # Step conditions cannot read secrets directly; mirror it here so the
+      # login is skipped when the caller passes none (e.g. fork PRs).
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     steps:
       - name: Cleanup
         if: inputs.clean_self_hosted_runners
@@ -242,6 +248,18 @@ jobs:
           ref: ${{ needs.setup.outputs.ref }}
           repository: ${{ needs.setup.outputs.repository }}
           submodules: true
+
+      # Anonymous Docker Hub pulls are limited per public IP, and a runner whose
+      # IP is blocked fails every builder-image pull with 403 Forbidden.
+      # Authenticated pulls count against the account instead. A failed login
+      # falls back to the anonymous pull rather than failing the job.
+      - name: Login to Docker Hub
+        if: env.DOCKERHUB_TOKEN != ''
+        continue-on-error: true
+        uses: docker/login-action@v3
+        with:
+          username: flashinfer
+          password: ${{ env.DOCKERHUB_TOKEN }}
 
       - name: Build and validate provider wheel
         env:
