@@ -22,6 +22,23 @@ FAMILY = NAME.split("_")[0]
 WORKLOADS = json.loads((Path(__file__).with_suffix(".json")).read_text())
 
 
+def checkout_provenance():
+    result = {}
+    for field, args in (
+        ("checkout_commit", ("rev-parse", "HEAD")),
+        ("checkout_dirty", ("status", "--porcelain", "--untracked-files=no")),
+    ):
+        try:
+            value = subprocess.check_output(
+                ["git", *args], cwd=ROOT, text=True, stderr=subprocess.DEVNULL
+            ).strip()
+        except (OSError, subprocess.CalledProcessError):
+            result[field] = None
+        else:
+            result[field] = bool(value) if field == "checkout_dirty" else value
+    return result
+
+
 def inputs(spec):
     torch.manual_seed(42 if FAMILY == "qla" else 2026)
     if FAMILY == "qla":
@@ -210,16 +227,7 @@ def main():
     report = {
         "backend": NAME,
         "reference_commit": "c15d50bcb39317db9d71ad658131693b67b24183",
-        "checkout_commit": subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
-        ).strip(),
-        "checkout_dirty": bool(
-            subprocess.check_output(
-                ["git", "status", "--porcelain", "--untracked-files=no"],
-                cwd=ROOT,
-                text=True,
-            ).strip()
-        ),
+        **checkout_provenance(),
         "flashinfer_import": str(Path(flashinfer.__file__).relative_to(ROOT)),
         "baseline": "chunk_gated_delta_rule(backend='flashinfer', use_cp='auto')"
         if FAMILY == "qla"
