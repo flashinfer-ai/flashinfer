@@ -1488,8 +1488,11 @@ def test_mxfp4_w4a4_decode_multibox_finalize_launches_without_programmatic_depen
     scatter and two grouped GEMMs with it: with every launch using it, MTP
     speculative decoding under vLLM (GLM-5.3-MXFP4, GB300, TP4) intermittently got
     corrupted MoE rows; with only Finalize launched without it, every run was
-    clean, at the speed of the all-PDL pipeline. Each of its four launches is
-    checked."""
+    clean, at the speed of the all-PDL pipeline. The corruption needed, together,
+    a call of 33 to 48 tokens (several A boxes per expert tile), GEMM2's first-tile
+    W2 / SFB loads issued before its dependency wait, and both GEMM2 and Finalize
+    launched with it; GEMM1's and Scatter's launches did not matter. Each of the
+    four launches is checked, so that a change to any of them is deliberate."""
     import os
 
     _, dispatch = _mxfp4_kernel_modules()
