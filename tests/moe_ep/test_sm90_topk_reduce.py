@@ -11,9 +11,12 @@ import torch
 @pytest.mark.parametrize("topk", [2, 17])
 @pytest.mark.parametrize("weighted", [False, True])
 @pytest.mark.parametrize("masked", [False, True])
-def test_sm90_bf16_reduction_graph(hidden, topk, weighted, masked):
+@pytest.mark.parametrize("sum_order", ["sequential", "four_chain"])
+def test_sm90_bf16_reduction_graph(hidden, topk, weighted, masked, sum_order):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("requires Hopper")
+    if weighted and sum_order == "four_chain":
+        pytest.skip("four_chain sums unweighted terms only")
 
     import cutlass.cute as cute
     from cuda.bindings.driver import CUstream
@@ -40,7 +43,15 @@ def test_sm90_bf16_reduction_graph(hidden, topk, weighted, masked):
         stream=CUstream(torch.cuda.current_stream().cuda_stream),
         topk_idx=from_dlpack(ids, assumed_align=8) if masked else None,
     )
-    reducer = TopkReduce(hidden, topk, CombineFormat.parse("bf16"), sm_arch="sm_90a")
+    reducer = TopkReduce(
+        hidden, topk, CombineFormat.parse("bf16"), sm_arch="sm_90a", sum_order=sum_order
+    )
+    if sum_order == "four_chain" and hidden % 8 and not masked:
+        # Unaligned unmasked hidden takes the generic worker, which sums in
+        # top-k order: an explicit four_chain request must be refused.
+        with pytest.raises(ValueError, match="four_chain"):
+            cute.compile(reducer, **arguments)
+        return
     executable = cute.compile(reducer, **arguments)
 
     def prepare(step):

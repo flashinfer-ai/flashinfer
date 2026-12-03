@@ -851,7 +851,7 @@ def test_taken_over_extent_keeps_its_side_state_until_the_buffer_is_freed():
     ep = bi_pool._POOLS[key][0]
     recurrent_kda_batch_invariant_reset(pool[:1])
     assert bi_pool._RETIRED[key] is ep and key not in bi_pool._POOLS
-    assert int(bi_pool.get_pool(pool[:1]).cnt.abs().sum()) == 0
+    assert not bool(bi_pool._open(bi_pool.get_pool(pool[:1]).cnt).any())
     rows = decode_all(s, pool, 0, p, 16, 18)
     assert same_bits(rows, ref[16:18]) and bi_pool._POOLS[key][0] is ep
     del ep, pool
@@ -1122,7 +1122,7 @@ def test_unsupported_inputs_raise_and_nothing_runs():
         )
     assert same_bits(pool, before)
     assert bi_pool.pool_key(pool) not in bi_pool._POOLS or not bool(
-        (bi_pool._POOLS[bi_pool.pool_key(pool)][0].cnt > 0).any()
+        bi_pool._open(bi_pool._POOLS[bi_pool.pool_key(pool)][0].cnt).any()
     )
 
 
