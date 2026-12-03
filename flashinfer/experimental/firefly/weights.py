@@ -353,7 +353,8 @@ def localize_weights(w: KernelWeights, localize="split") -> KernelWeights:
     table (``locality.sm_table``, probed here: call it outside a CUDA graph capture). Where
     ``schedule_sm107.die_schedule`` holds, the grouped GEMMs then run each half's tiles on its die's SMs: on sm_107a
     0.76-0.90x the time of ordinary weights on the larger test shapes; on SM100 / SM103 the long batches only
-    (``schedule_sm107.DieRules``), 0.93-0.99x.
+    (``schedule_sm107.DieRules``: experts of at least ``DIE_LARGE_EXPERT``), 0.90-1.00x, most at the power limit,
+    while "split" costs M <= 4 up to 1.025x.
 
     ``localize``:
 

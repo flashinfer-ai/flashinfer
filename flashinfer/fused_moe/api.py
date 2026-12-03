@@ -2849,16 +2849,21 @@ class FireflyNvfp4Config:
         must resolve to ``None``). One global scale per expert from its amax.
         Register the result with ``MoEWeightPack.prepare_for("firefly_nvfp4", ...)``.
 
-        ``localize`` (SM107 with two locality domains; elsewhere ignored):
+        ``localize`` (SM107, and SM100 / SM103 whose driver reports two
+        locality domains; elsewhere ignored):
         store each expert's two halves of rows in the memory of the two dies
         (``firefly.weights.localize_weights``), so that each die's SMs read
         their own memory where the schedule runs the GEMMs by die.
         ``"split"`` (or ``True``) keeps only that layout (one copy; the
         kernels not run by die then read each weight tile from one die's
         memory), ``"copy"`` adds it next to the ordinary weights (twice the
-        weight memory), ``False`` (default) neither.
+        weight memory), ``False`` (default) neither. On SM107 it pays on the
+        larger shapes at most M. On SM100 / SM103 only the long batches of
+        experts of at least 4 MiB run by die: up to about 10% faster, most at
+        the power limit (sustained large batches); ``"split"`` costs
+        M <= 4 up to 2.5%, ``"copy"`` does not.
 
-        On SM107 call it outside any CUDA graph capture on the target device:
+        With ``localize``, call it outside any CUDA graph capture on the target device:
         it first releases the memory of localized weights dropped there
         (``flashinfer.experimental.firefly.locality.release_deferred``), and
         ``localize`` probes the SM-to-die table and allocates driver memory.

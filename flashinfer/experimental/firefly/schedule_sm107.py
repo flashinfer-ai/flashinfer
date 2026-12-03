@@ -466,17 +466,20 @@ DIE_GU_NONGATED_RPE = 128
 
 
 class DieRules(schedule.Rules):
-    """SM100 / SM103 with two locality domains (B300: 80 and 72 SMs per die; the driver reports them, cuda-bindings
-    13.4 reads them) and weights split on the dies' memory (``weights.localize_weights``): SM100's rules, with the long
+    """SM100 / SM103 with two locality domains (GB300: 80 and 72 SMs per die, GB200: 76 and 76; the driver reports
+    them, cuda-bindings 13.4 reads them) and weights split on the dies' memory (``weights.localize_weights``): SM100's rules, with the long
     batches' grouped GEMMs by die (``by_die``: experts of at least DIE_LARGE_EXPERT), each die's tiles in a static
     list (``GroupedGemm(die)``) with the tiles, stages and CTA pairs of the ordinary weights.
 
-    There a die's own memory answers in about 0.62x the time of the other's but streams no faster; by die the traffic
+    There a die's own memory answers in about 0.62-0.64x the time of the other's but streams no faster; by die the traffic
     between the dies' L2 caches nearly vanishes (gate/up 4.2 -> 0.3 GB on DeepSeek V3 at M = 8192), which saves
     energy: at the power limit the SM clock runs 8-27% higher at the same power. Measured on the test set's six
     shapes with experts of at least 4 MiB (``split_layout``; per-token and per-tensor input, both finalize settings),
-    the split layout against the ordinary weights at M = 2048-16384: 0.94-0.995x in short bursts, 0.93-0.999x at the
-    power limit; Qwen3.8-2.4T at M = 16384 unfused 1.01-1.025x in short bursts, level at the power limit.
+    the split layout against the ordinary weights at M = 2048-16384: GB300 0.94-0.995x in short bursts, 0.93-0.999x at
+    the power limit (Qwen3.8-2.4T at M = 16384 unfused 1.01-1.025x in short bursts, level at the power limit); GB200
+    0.90-1.00x in both. The gain is energy, so it is largest at the power limit (geometric mean over M = 1-16384 about
+    0.97x on GB300, 0.955x on GB200; in short bursts 0.993-0.997x). The split layout itself costs the short batches
+    and the direct path (read off-die, below): 0.99-1.01x at M = 8-1024, up to 1.025x at M <= 4.
 
     Not by die:
     - the short batches: at M = 2-8 1-5% slower (bound by the weights' DRAM traffic with many bytes in flight: the own

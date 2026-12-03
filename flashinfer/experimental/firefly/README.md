@@ -90,23 +90,39 @@ is 0.894-0.896x the time of the ordinary weights (geometric mean over M = 1-1638
 per-token and per-tensor, both finalize settings), at most 1.021x. Elsewhere
 `localize` is ignored; the default is `False`.
 
-On SM100 / SM103 GPUs whose driver reports two locality domains (B300;
-reading them needs cuda-bindings 13.4 or later) `localize` takes the same
-layouts. There a die's own memory answers sooner but streams no faster, so
+On SM100 / SM103 GPUs whose driver reports two locality domains (GB200 and
+GB300 do; reading them needs cuda-bindings 13.4 or later) `localize` takes the
+same layouts. There a die's own memory answers sooner but streams no faster, so
 only the long batches of experts of at least 4 MiB run by die
 (`schedule_sm107.DieRules`: the token-major GEMMs, the CTA pairs and the
 weight-major down, with the tiles of the ordinary weights; the gate/up of a
 non-gated activation from 128 routes per expert reads the split layout
 off-die). The traffic between the dies' L2 caches then
-nearly vanishes and at the power limit the SM clock runs higher: with
-`"split"`, on the test set's six shapes with experts of at least 4 MiB at
-M = 2048-16384, 0.94-0.995x the time of the ordinary weights in short
-bursts and 0.93-0.999x at the power limit (per-token and per-tensor, both
-finalize settings; Qwen3.8-2.4T at M = 16384 unfused 1.01-1.025x in short
-bursts, level at the power limit). The short batches and the direct path
-read the split layout off-die (the direct path's CTAs alternate between the
-two halves): 0.99-1.01x at M = 8-1024, at M <= 4 up to 1.022x (Nemotron 3
-Ultra at M = 1); `"copy"` leaves them on the ordinary weights.
+nearly vanishes and at the power limit the SM clock runs higher (8-27% at the
+same power). With `"split"`, on the test set's six shapes with experts of at
+least 4 MiB at M = 2048-16384, the time against the ordinary weights
+(per-token and per-tensor, both finalize settings):
+
+| GPU | short bursts | at the power limit |
+|---|---|---|
+| GB300 | 0.94-0.995x (Qwen3.8-2.4T at M = 16384 unfused 1.01-1.025x) | 0.93-0.999x |
+| GB200 | 0.90-1.00x | 0.90-1.00x |
+
+The short batches and the direct path read the split layout off-die (the
+direct path's CTAs alternate between the two halves): 0.99-1.01x at
+M = 8-1024, at M <= 4 up to 1.025x (Nemotron 3 Ultra at M = 1; Qwen3.8-2.4T
+at M = 4 1.01x); `"copy"` leaves them on the ordinary weights, for twice the
+weight memory.
+
+So on SM100 / SM103 `localize` pays where the long batches carry the time:
+experts of at least 4 MiB (`DIE_LARGE_EXPERT`; smaller ones keep the ordinary
+layout and gain nothing), batches long enough for the long-batch path
+(`schedule.select_schedule`: M x topk >= 8192 and enough routes per expert;
+M >= 2048 on the test shapes), and most where the GPU runs at its power
+limit (sustained large batches, as in prefill; over all M = 1-16384 the
+geometric mean is 0.955-0.97x at the power limit, 0.993-0.997x in short
+bursts). A workload that is mostly M <= 4 (decode) gains nothing and pays
+up to 2.5% with `"split"`; `"copy"` avoids that if the memory is there.
 
 A requested layout is not guaranteed on SM107 either: where the SM-to-die
 probe fails (`locality.sm_table` returns None) the view keeps the ordinary
