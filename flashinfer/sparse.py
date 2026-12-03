@@ -2637,16 +2637,13 @@ def _qsa_sparse_paged_attention_specialized(
     out: Optional[torch.Tensor],
     *,
     output_gate: torch.Tensor,
+    automatic: bool,
 ) -> torch.Tensor:
-    """Run the specialized SM107 FP8 kernel; the scope gate already passed.
+    """Run the specialized SM107 FP8 kernel after checking the call.
 
-    Host-side argument adapter: the kernel addresses the caches as one flat
-    slot range per request starting at its first block, so it consumes
-    ``block_table[:, 0]`` (the other columns are never read) and request
-    boundaries derived from ``token_to_req`` — both as device ops with no
-    synchronization, so calls are CUDA-graph capturable: run one same-shape
-    eager warmup call before capturing (it sizes the persistent scratch and
-    compiles the kernels; capture itself then performs no allocation).
+    Automatic selection checks the device metadata and reads the result back.
+    Explicit selection relies on the caller's layout guarantee and supports
+    graph capture after a same-shape eager warmup.
     """
     device = q.device
     num_rows = q.shape[0]
@@ -2698,20 +2695,40 @@ def _qsa_sparse_paged_attention_specialized(
     )
     if num_rows == 0:
         return out
-    num_requests = block_table.shape[0]
-    # Each request's pages are read as the contiguous range starting at its
-    # first block (a caller contract of this backend; see the API docstring).
-    page_base = block_table[:, 0].contiguous()
-    # cu_seqlens[r] = first row of request r; token_to_req must be
-    # nondecreasing (rows grouped by request), another documented contract.
-    bounds = torch.arange(num_requests + 1, device=device, dtype=token_to_req.dtype)
-    cu_seqlens = torch.searchsorted(token_to_req, bounds, out_int32=True)
     from .triton.kernels import qsa_sparse_attention as _specialized_impl
 
-    # Triton launches on the *current* device (and the TMA scratch allocator
-    # keys on it): enter q's device so a caller holding another current device
-    # cannot launch the kernels across devices.
+    # Triton launches on the current device, which may differ from q's device.
     with torch.cuda.device(device):
+        if automatic:
+            if torch.cuda.is_current_stream_capturing():
+                reason = (
+                    "specialized eligibility requires a device readback during "
+                    "CUDA Graph capture. Select backend='specialized' explicitly "
+                    "if the layout is guaranteed on every replay"
+                )
+            elif not _specialized_impl.can_run_automatically(
+                logical_indices, block_table, token_to_req, k_cache.shape[0]
+            ):
+                reason = (
+                    "specialized eligibility requires grouped request rows, strictly "
+                    "ascending in-range selections with -1 padding, and contiguous "
+                    "referenced cache pages"
+                )
+            else:
+                reason = None
+            if reason is not None:
+                qsa_sparse_paged_attention_fallback_reasons.append(reason)
+                raise NotImplementedError(
+                    f"qsa_sparse_paged_attention backend='auto' cannot serve this "
+                    f"SM107 FP8 call: {reason}."
+                )
+        # The contiguous-page kernel consumes the first page of each request
+        # and its starting row in the grouped token_to_req array.
+        page_base = block_table[:, 0].contiguous()
+        bounds = torch.arange(
+            block_table.shape[0] + 1, device=device, dtype=token_to_req.dtype
+        )
+        cu_seqlens = torch.searchsorted(token_to_req, bounds, out_int32=True)
         _specialized_impl.run(
             q,
             output_gate,
@@ -2801,14 +2818,13 @@ def qsa_sparse_paged_attention(
         ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` guarantees the specialized kernel is never
         dispatched, under ``"auto"`` included (the call then reaches ``"default"``, which
         reports the unsupported device on SM107, since no composable path implements this
-        form). ``"auto"`` (the default) selects ``"specialized"`` exactly when it can serve
-        the call — an FP8 cache on SM107 at the geometry above, the one form every other
-        backend refuses — by default, like every stable backend (the
-        ``FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS`` opt-in gates only
-        experimental-classed backends, such as ``"cake"`` here). Otherwise ``"auto"``
-        selects ``"default"``
-        for every cache on 8.x and 9.0 and for FP8 and BF16 caches anywhere. For an NVFP4 cache on a capability the Cake
-        package exports, ``"auto"`` selects ``"cake"`` only when
+        form). ``"auto"`` (the default) selects ``"specialized"`` for eager SM107 FP8
+        calls at the geometry above after checking the layout described in Notes.
+        The check synchronizes with the device and raises ``NotImplementedError`` if the
+        layout is ineligible. For CUDA graph capture, select ``"specialized"`` explicitly
+        and guarantee the layout on every replay. Outside the specialized geometry,
+        ``"auto"`` selects ``"default"`` for FP8 and BF16 caches. For an NVFP4 cache
+        on a capability the Cake package exports, ``"auto"`` selects ``"cake"`` only when
         ``FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1`` is set and raises ``RuntimeError``
         otherwise; anywhere else it selects ``"default"``, which reports the unsupported
         device. The Cake kernels' results agree with the default implementation within the
@@ -2817,14 +2833,15 @@ def qsa_sparse_paged_attention(
 
     Notes
     -----
-    The specialized SM107 backend narrows this API's device-value contract (checked nowhere,
-    like the default implementation's own device-value rules): selection entries of a row must
-    be request-local logical token indices sorted ascending with ``-1`` padding after the
-    count, and in range (out-of-range positive entries are not skipped the way the default
-    implementation skips them); rows must be grouped by request (``token_to_req``
-    nondecreasing, matching ``block_table``'s row order); and each request's pages must be the
-    contiguous block range starting at ``block_table[request, 0]`` (only that first column is
-    read). This is the layout vLLM's Qwen QSA serving path produces. The kernel is bitwise
+    The specialized SM107 backend narrows this API's device-value contract. Explicit
+    ``"specialized"`` selection relies on the caller to meet these conditions. Selection
+    entries of a row must be strictly ascending, in-range logical token indices
+    with ``-1`` padding after the valid entries. Rows must be grouped by request
+    (``token_to_req`` nondecreasing, matching ``block_table``'s row order). Each request's
+    referenced pages must match the contiguous block range starting at
+    ``block_table[request, 0]``. Automatic eligibility
+    checks the first page and the referenced pages of each request that has query rows.
+    The attention kernel reads only the first column of the table. The kernel is bitwise
     deterministic run to run. The specialized backend's persistent scratch (split-K
     partials and TMA-descriptor staging) is process-wide, so concurrent specialized calls
     on different CUDA streams are not supported: issue all specialized calls (captures and
@@ -2842,17 +2859,13 @@ def qsa_sparse_paged_attention(
     torch.Tensor
         ``out`` when given, otherwise a new tensor.
     """
-    if backend == "auto":
+    automatic = backend == "auto"
+    if automatic:
         reason = _qsa_specialized_unservable_reason(
             q, k_cache, v_cache, logical_indices, k_scale, v_scale, k_sf, v_sf
         )
         if reason is None:
-            # The one form every other backend refuses: an FP8 cache on
-            # SM107 at the specialized kernel's contract. The specialized
-            # backend is stable-classed (it lives outside
-            # flashinfer.experimental), so it is a DEFAULT auto candidate:
-            # the FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS opt-in gates
-            # only experimental-classed backends (cake below).
+            # Tensor metadata passes. The runner checks the layout values.
             backend = "specialized"
         else:
             if (
@@ -2895,6 +2908,7 @@ def qsa_sparse_paged_attention(
             token_to_req,
             out,
             output_gate=output_gate,
+            automatic=automatic,
         )
     if backend == "cake":
         from .experimental.cake_qsa_nvfp4.cake_backend import (

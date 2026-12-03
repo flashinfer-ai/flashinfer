@@ -446,6 +446,12 @@ def _mfwin128(S, w0):
     return _popc64(lo) + _popc64(hi), lo, hi
 
 
+@triton.jit
+def _kv_cache_offset(slot, channel, DC: tl.constexpr):
+    # A valid int32 slot can be more than 2 GiB from the start of an FP8 cache.
+    return slot.to(tl.int64) * DC + channel
+
+
 @triton.jit(noinline=True)
 def _qsa_tiny_redo(Q, G, KC, VC, PK, O, t, base, NSLOT,
                    HPAD: tl.constexpr, NHC: tl.constexpr,
@@ -467,14 +473,15 @@ def _qsa_tiny_redo(Q, G, KC, VC, PK, O, t, base, NSLOT,
         idu = tl.load(PK + row + u)
         slot = base + idu
         ok = (idu >= 0) & (slot < NSLOT)
-        kv = tl.load(KC + slot * DC + dd, mask=ok, other=0.0).to(tl.float32)
+        koff = _kv_cache_offset(slot, dd, DC)
+        kv = tl.load(KC + koff, mask=ok, other=0.0).to(tl.float32)
         s = tl.where(ok, tl.sum(q * kv[None, :], 1) * SC, -1.0e30)
         mn = tl.maximum(mi, s)
         al = tl.exp2(mi - mn)
         pw = tl.exp2(s - mn)
         li = li * al + pw
         mi = mn
-        vv = tl.load(VC + slot * DC + dd, mask=ok, other=0.0).to(tl.float32)
+        vv = tl.load(VC + koff, mask=ok, other=0.0).to(tl.float32)
         acc = acc * al[:, None] + pw[:, None] * vv[None, :]
     rl = tl.where(li > 0, 1.0 / tl.where(li > 0, li, 1.0), 0.0)
     gg = tl.load(G + qo, mask=hv[:, None], other=0.0).to(tl.float32)
@@ -546,7 +553,8 @@ def _qsa_tiny(Q, G, KC, VC, PK, CU, PB, O, T, B, NSLOT,
         # Gate traffic is independent of the paged-cache address chain; issue
         # it first so its latency overlaps the four K/V gathers.
         ggb = tl.load(G + qo, mask=hv[:, None], other=0.0)
-        v0 = tl.load(VC + sl0 * DC + dd, mask=o0, other=0.0,
+        koff0 = _kv_cache_offset(sl0, dd, DC)
+        v0 = tl.load(VC + koff0, mask=o0, other=0.0,
                      cache_modifier=".cg").to(tl.float32)
         if i1 < 0:
             # A single selected value has probability one; avoid issuing the
@@ -554,11 +562,12 @@ def _qsa_tiny(Q, G, KC, VC, PK, CU, PB, O, T, B, NSLOT,
             att = v0[None, :].to(tl.bfloat16)
             tl.store(O + qo, _gate_bf16(att, ggb), mask=hv[:, None])
             return
-        v1 = tl.load(VC + sl1 * DC + dd, mask=o1, other=0.0,
+        koff1 = _kv_cache_offset(sl1, dd, DC)
+        v1 = tl.load(VC + koff1, mask=o1, other=0.0,
                      cache_modifier=".cg").to(tl.float32)
-        k0 = tl.load(KC + sl0 * DC + dd, mask=o1, other=0.0,
+        k0 = tl.load(KC + koff0, mask=o1, other=0.0,
                      cache_modifier=".cg").to(tl.float32)
-        k1 = tl.load(KC + sl1 * DC + dd, mask=o1, other=0.0,
+        k1 = tl.load(KC + koff1, mask=o1, other=0.0,
                      cache_modifier=".cg").to(tl.float32)
         qb = tl.load(Q + qo, mask=(hv & o1)[:, None], other=0.0)
         # exact two-key softmax: only the score difference matters
@@ -677,16 +686,15 @@ def _qsa_short2_redo(Q, G, KC, VC, PK, PB, O, t0, T, NSLOT,
         idx = tl.load(PK + rts * PWC + u, mask=active, other=-1)
         slot = base + idx
         ok = active & (idx >= 0) & (slot < NSLOT)
-        kv = tl.load(KC + slot[:, None] * DC + dd[None, :],
-                     mask=ok[:, None], other=0.0).to(tl.float32)
+        koff = _kv_cache_offset(slot[:, None], dd[None, :], DC)
+        kv = tl.load(KC + koff, mask=ok[:, None], other=0.0).to(tl.float32)
         s = tl.where(ok, tl.sum(q * kv, 1) * SC, -3.0e38)
         mn = tl.maximum(mi, s)
         al = tl.exp2(mi - mn)
         pw = tl.exp2(s - mn)
         li = li * al + pw
         mi = mn
-        vv = tl.load(VC + slot[:, None] * DC + dd[None, :],
-                     mask=ok[:, None], other=0.0).to(tl.float32)
+        vv = tl.load(VC + koff, mask=ok[:, None], other=0.0).to(tl.float32)
         acc = acc * al[:, None] + pw[:, None] * vv
     den = tl.where(li > 0, li, 1.0)
     att = tl.where(li[:, None] > 0, acc / den[:, None], 0.0).to(
@@ -861,7 +869,7 @@ def _qsa_m8(Q, G, KC, VC, PK, PB, O, T, NSLOT,
             km = ((bits >> jb[None, :]) & 1) != 0
         slot = base + w0 + ii
         sv = slot < NSLOT
-        koff = slot[:, None] * DC + dd[None, :]
+        koff = _kv_cache_offset(slot[:, None], dd[None, :], DC)
         kt = tl.load(KC + koff, mask=sv[:, None], other=0.0).to(tl.bfloat16)
         vt = tl.load(VC + koff, mask=sv[:, None], other=0.0).to(tl.bfloat16)
         s = tl.dot(q, tl.trans(kt), out_dtype=tl.float32) * SC
@@ -977,7 +985,7 @@ def _qsa_dn(Q, G, KC, VC, PK, CU, PB, O, T, B, NSLOT,
         for kw in range(0, nw):
             w0 = kw * BN
             slot = tl.minimum(base + w0 + ii, NSLOT - 1)
-            koff = slot[:, None] * DC + dd[None, :]
+            koff = _kv_cache_offset(slot[:, None], dd[None, :], DC)
             kt = tl.trans(tl.load(KC + koff))
             s = tl.where(ii[None, :] < (rcnt - w0)[:, None],
                          tl.dot(q8, kt, out_dtype=tl.float32), -3.0e38)
@@ -987,7 +995,8 @@ def _qsa_dn(Q, G, KC, VC, PK, CU, PB, O, T, B, NSLOT,
         # the first window alone sets the reference exponent; the sweep below
         # verifies it, so the common case reads K once instead of twice
         slot = tl.minimum(base + ii, NSLOT - 1)
-        kt = tl.trans(tl.load(KC + slot[:, None] * DC + dd[None, :]))
+        koff = _kv_cache_offset(slot[:, None], dd[None, :], DC)
+        kt = tl.trans(tl.load(KC + koff))
         s = tl.where(ii[None, :] < rcnt[:, None],
                      tl.dot(q8, kt, out_dtype=tl.float32), -3.0e38)
         mr = tl.maximum(tl.max(s, 1), -1.0e30) * cc
@@ -998,7 +1007,7 @@ def _qsa_dn(Q, G, KC, VC, PK, CU, PB, O, T, B, NSLOT,
     for kw in range(0, nw):
         w0 = kw * BN
         slot = tl.minimum(base + w0 + ii, NSLOT - 1)
-        koff = slot[:, None] * DC + dd[None, :]
+        koff = _kv_cache_offset(slot[:, None], dd[None, :], DC)
         kt = tl.trans(tl.load(KC + koff))
         vt = tl.load(VC + koff)
         s = tl.where(ii[None, :] < (rcnt - w0)[:, None],
@@ -1034,7 +1043,7 @@ def _qsa_dn(Q, G, KC, VC, PK, CU, PB, O, T, B, NSLOT,
             for kw in range(0, nw):
                 w0 = kw * BN
                 slot = tl.minimum(base + w0 + ii, NSLOT - 1)
-                koff = slot[:, None] * DC + dd[None, :]
+                koff = _kv_cache_offset(slot[:, None], dd[None, :], DC)
                 kt = tl.trans(tl.load(KC + koff))
                 vt = tl.load(VC + koff)
                 s = tl.where(ii[None, :] < (rcnt - w0)[:, None],
@@ -1171,7 +1180,7 @@ def _tpd_step(q8, q8l, KC, VC, base, w0, ii, dd, NSLOT, rcnt, cc, mr,
             slot = base + w0 + ii
         else:
             slot = tl.minimum(base + w0 + ii, NSLOT - 1)
-        koff = slot[:, None] * DC + dd[None, :]
+        koff = _kv_cache_offset(slot[:, None], dd[None, :], DC)
         kt = tl.trans(tl.load(KC + koff))
         vt = tl.load(VC + koff)
     qk = _qk(q8, q8l, kt, QLO)
@@ -1215,7 +1224,7 @@ def _cache_tile(cache, row, nslot, BN: tl.constexpr, DC: tl.constexpr,
     else:
         # Match descriptor zero padding, including a partial final window.
         slots = row + tl.arange(0, BN)
-        offsets = slots[:, None] * DC + tl.arange(0, DC)[None, :]
+        offsets = _kv_cache_offset(slots[:, None], tl.arange(0, DC)[None, :], DC)
         return tl.load(cache + offsets, mask=slots[:, None] < nslot, other=0.0)
 
 
@@ -1738,13 +1747,15 @@ def _qsa(Q, G, KC, VC, KDS, VDS, PK, CU, PB, O, WS, WL, WM,
                 if SPV:
                     sla = tl.minimum(base + wr + tl.zeros([MK], tl.int32),
                                      NSLOT - 1)
-                    kta = tl.trans(tl.load(KC + sla[:, None] * DC + dd[None, :]))
+                    koff = _kv_cache_offset(sla[:, None], dd[None, :], DC)
+                    kta = tl.trans(tl.load(KC + koff))
                     sra = _qk(q8, q8l, kta, USEQL)
                     srf = tl.sum(tl.where(rm[:, None] == mt[None, :], sra, 0.0), 1)
                     mr = tl.where(rcnt > wr, srf * cc, 0.0)
                 else:
                     slr = tl.minimum(base + wr + ii, NSLOT - 1)
-                    ktr = tl.trans(tl.load(KC + slr[:, None] * DC + dd[None, :]))
+                    koff = _kv_cache_offset(slr[:, None], dd[None, :], DC)
+                    ktr = tl.trans(tl.load(KC + koff))
                     sr = _qk(q8, q8l, ktr, USEQL)
                     mr = tl.max(sr, 1) * cc
             mx = tl.full([RW], -1.0e30, tl.float32)
@@ -1824,7 +1835,7 @@ def _qsa(Q, G, KC, VC, KDS, VDS, PK, CU, PB, O, WS, WL, WM,
             for kw in range(sp, nw, NSP):
                 w0 = kw * BN
                 slot = base + w0 + ii
-                koff = slot[:, None] * DC + dd[None, :]
+                koff = _kv_cache_offset(slot[:, None], dd[None, :], DC)
                 acc, mi, li = _blk(q8, q8l, emat, mz, rcnt - w0, KC, VC, koff,
                                    slot < NSLOT, acc, mi, li, cc, DC, PVB,
                                    USEQL, True, BN, RSC)
@@ -1853,7 +1864,8 @@ def _qsa(Q, G, KC, VC, KDS, VDS, PK, CU, PB, O, WS, WL, WM,
                 mr = tl.zeros([RW], tl.float32)
             else:
                 sl0 = base + fid
-                kt0 = tl.trans(tl.load(KC + sl0[:, None] * DC + dd[None, :],
+                koff = _kv_cache_offset(sl0[:, None], dd[None, :], DC)
+                kt0 = tl.trans(tl.load(KC + koff,
                                        mask=hv[:, None], other=0.0))
                 sra = _qk(q8, q8l, kt0, USEQL)
                 srf = tl.sum(tl.where(rm[:, None] == mt[None, :], sra, 0.0), 1)
@@ -1879,7 +1891,7 @@ def _qsa(Q, G, KC, VC, KDS, VDS, PK, CU, PB, O, WS, WL, WM,
                     S = tl.load(PK + prow[:, None] + sidx,
                                 mask=sidx < cnt[:, None], other=-1)
                 slot = base + w0 + ii
-                koff = slot[:, None] * DC + dd[None, :]
+                koff = _kv_cache_offset(slot[:, None], dd[None, :], DC)
                 kt = tl.trans(tl.load(KC + koff,
                                       eviction_policy="evict_last"))
                 vt = tl.load(VC + koff, eviction_policy="evict_last")
@@ -1937,7 +1949,7 @@ def _qsa(Q, G, KC, VC, KDS, VDS, PK, CU, PB, O, WS, WL, WM,
                         S = tl.load(PK + prow[:, None] + sidx,
                                     mask=sidx < cnt[:, None], other=-1)
                     slot = base + w0 + ii
-                    koff = slot[:, None] * DC + dd[None, :]
+                    koff = _kv_cache_offset(slot[:, None], dd[None, :], DC)
                     kt = tl.trans(tl.load(KC + koff,
                                           eviction_policy="evict_last"))
                     vt = tl.load(VC + koff, eviction_policy="evict_last")
@@ -1985,7 +1997,7 @@ def _qsa(Q, G, KC, VC, KDS, VDS, PK, CU, PB, O, WS, WL, WM,
                 sidx = p[:, None] + ii[None, :]
                 S = tl.load(PK + prow[:, None] + sidx, mask=sidx < cnt[:, None], other=-1)
                 slot = base + w0 + ii
-                koff = slot[:, None] * DC + dd[None, :]
+                koff = _kv_cache_offset(slot[:, None], dd[None, :], DC)
                 acc, mi, li = _blk(q8, q8l, emat, mf, rcnt, KC, VC, koff,
                                    slot < NSLOT, acc, mi, li, cc, DC, PVB, USEQL,
                                    False, BN, RSC)
@@ -2028,14 +2040,15 @@ def _qsa_w6_redo(Q, G, KC, VC, O, t0, s0, s1, base, NSLOT,
         for u in range(0, cc2):
             sl = base + u
             ok = sl < NSLOT
-            kv = tl.load(KC + sl * DC + dd, mask=ok, other=0.0).to(tl.float32)
+            koff = _kv_cache_offset(sl, dd, DC)
+            kv = tl.load(KC + koff, mask=ok, other=0.0).to(tl.float32)
             s2 = tl.where(ok, tl.sum(q2 * kv[None, :], 1) * SC, -3.0e38)
             mn2 = tl.maximum(m2, s2)
             al2 = tl.exp2(m2 - mn2)
             pw2 = tl.exp2(s2 - mn2)
             l2 = l2 * al2 + pw2
             m2 = mn2
-            vv = tl.load(VC + sl * DC + dd, mask=ok, other=0.0).to(tl.float32)
+            vv = tl.load(VC + koff, mask=ok, other=0.0).to(tl.float32)
             a2 = a2 * al2[:, None] + pw2[:, None] * vv[None, :]
         r2 = tl.where(l2 > 0, 1.0 / tl.where(l2 > 0, l2, 1.0), 0.0)
         g2 = tl.load(G + qo, mask=hv[:, None], other=0.0).to(tl.float32)
@@ -2148,8 +2161,8 @@ def _qsa_w6(Q, G, KC, VC, KDS, VDS, PK, CU, PB, O, T, NSLOT,
                 idu = tl.load(PK + tt * PWC + u)
                 sl = base + idu
                 okk = (idu >= 0) & (sl < NSLOT)
-                kv = tl.load(KC + sl * DC + dd, mask=okk,
-                             other=0.0).to(tl.float32)
+                koff = _kv_cache_offset(sl, dd, DC)
+                kv = tl.load(KC + koff, mask=okk, other=0.0).to(tl.float32)
                 s2 = tl.where(okk, tl.sum(q2 * kv[None, :], 1) * SC,
                               -3.0e38)
                 mn2 = tl.maximum(m2, s2)
@@ -2157,8 +2170,7 @@ def _qsa_w6(Q, G, KC, VC, KDS, VDS, PK, CU, PB, O, T, NSLOT,
                 pw2 = tl.exp2(s2 - mn2)
                 l2 = l2 * al2 + pw2
                 m2 = mn2
-                vv = tl.load(VC + sl * DC + dd, mask=okk,
-                             other=0.0).to(tl.float32)
+                vv = tl.load(VC + koff, mask=okk, other=0.0).to(tl.float32)
                 a2 = a2 * al2[:, None] + pw2[:, None] * vv[None, :]
             r2 = tl.where(l2 > 0, 1.0 / tl.where(l2 > 0, l2, 1.0), 0.0)
             g2 = tl.load(G + qo2, mask=hv8[:, None], other=0.0).to(tl.float32)
@@ -2583,3 +2595,47 @@ def run(q, gate, k_cache, v_cache, packed, cu_seqlens, page_base, out):
                 ws, wlp, wmp, gate, out, nrow,
                 NSP=max_nsp, RB=rb, DC=D,
                 num_warps=8, num_stages=2)
+
+
+@triton.jit
+def _check_auto_layout(
+    packed, table, requests, eligible, num_requests, num_pages, table_stride,
+    table_width, width: tl.constexpr, block: tl.constexpr,
+):
+    row = tl.program_id(0)
+    req = tl.load(requests + row)
+    prev_req = tl.load(requests + row - 1, mask=row > 0, other=0)
+    req_ok = (req >= 0) & (req < num_requests) & (req >= prev_req)
+    table_row = table + req.to(tl.int64) * table_stride
+    base = tl.load(table_row, mask=req_ok, other=-1)
+    base_ok = (base >= 0) & (base < num_pages)
+
+    packed_row = packed + row.to(tl.int64) * width
+    count = tl.load(packed_row + width - 1)
+    col = tl.arange(0, block)
+    in_row = col < width - 1
+    token = tl.load(packed_row + col, mask=in_row, other=-1)
+    prev_token = tl.load(packed_row + col - 1, mask=in_row & (col > 0), other=-1)
+    page = token // 64
+    selected = in_row & (col < count)
+    in_table = selected & (token >= 0) & (page < table_width)
+    physical = tl.load(table_row + page, mask=req_ok & in_table, other=-1)
+    valid = (
+        in_table & (token > prev_token) & (physical >= 0) &
+        (physical < num_pages) & (physical == base.to(tl.int64) + page)
+    )
+    entry_ok = tl.where(selected, valid, token == -1)
+    row_ok = req_ok & base_ok & (count >= 0) & (count < width)
+    tl.store(eligible + row, row_ok & (tl.min(entry_ok.to(tl.int32), 0) != 0))
+
+
+def can_run_automatically(packed, block_table, token_to_req, num_pages):
+    """Check device metadata before choosing the contiguous-page route."""
+    rows, width = packed.shape
+    eligible = torch.empty(rows, device=packed.device, dtype=torch.bool)
+    _check_auto_layout[(rows,)](
+        packed, block_table, token_to_req, eligible, block_table.shape[0], num_pages,
+        block_table.stride(0), block_table.shape[1], width,
+        triton.next_power_of_2(width - 1),
+    )
+    return bool(eligible.all().item())

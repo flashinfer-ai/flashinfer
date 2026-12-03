@@ -617,7 +617,8 @@ def test_auto_reaches_specialized_by_default(monkeypatch):
     (the opt-in gates only experimental-classed backends, such as cake)."""
     from flashinfer import sparse as sparse_mod
 
-    inputs = make_inputs((64,), seed=21)
+    inputs = make_inputs((1, 65), seed=21, spare_pages=0)
+    inputs["block_table"][0, 1] = -1  # a padded page that no row selects
     monkeypatch.setenv("FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS", "0")
     before = sparse_mod.qsa_sparse_paged_attention_dispatch_stats["specialized"]
     auto = run_api(inputs, backend="auto")
@@ -627,6 +628,85 @@ def test_auto_reaches_specialized_by_default(monkeypatch):
     )
     spec = run_api(inputs, backend="specialized")
     assert torch.equal(auto, spec)
+
+
+@pytest.mark.parametrize(
+    ("selected", "count", "block_table"),
+    [
+        pytest.param((PAGE,), 1, (0, 2), id="fragmented-pages"),
+        pytest.param((0,), -1, (0, 1), id="negative-count"),
+        pytest.param((0,), WIDTH + 1, (0, 1), id="count-outside-row"),
+        pytest.param((1, 0), 2, (0, 1), id="unsorted-selection"),
+        pytest.param((0, 0), 2, (0, 1), id="duplicate-selection"),
+        pytest.param((-2,), 1, (0, 1), id="negative-selection"),
+        pytest.param((0, PAGE), 1, (0, 1), id="nonpadding-after-count"),
+        pytest.param((2 * PAGE,), 1, (0, 1), id="logical-page-outside-table"),
+        pytest.param((PAGE,), 1, (0, 3), id="physical-page-outside-cache"),
+    ],
+)
+def test_auto_rejects_ineligible_selections(selected, count, block_table):
+    from flashinfer import sparse as sparse_mod
+
+    inputs = make_inputs((1,), spare_pages=2)
+    inputs["block_table"] = torch.tensor(
+        [block_table], dtype=torch.int32, device="cuda"
+    )
+    packed = inputs["logical_indices"]
+    packed[0, : len(selected)] = torch.tensor(
+        selected, dtype=torch.int32, device="cuda"
+    )
+    packed[0, -1] = count
+    before = sparse_mod.qsa_sparse_paged_attention_dispatch_stats["specialized"]
+    with pytest.raises(NotImplementedError, match="specialized.*eligibility"):
+        run_api(inputs)
+    assert sparse_mod.qsa_sparse_paged_attention_dispatch_stats["specialized"] == before
+
+
+def test_auto_rejects_ungrouped_request_rows():
+    from flashinfer import sparse as sparse_mod
+
+    inputs = make_inputs((2, 1), spare_pages=0)
+    inputs["token_to_req"] = torch.tensor([0, 1, 0], dtype=torch.int32, device="cuda")
+    before = sparse_mod.qsa_sparse_paged_attention_dispatch_stats["specialized"]
+    with pytest.raises(NotImplementedError, match="specialized.*eligibility"):
+        run_api(inputs)
+    assert sparse_mod.qsa_sparse_paged_attention_dispatch_stats["specialized"] == before
+
+
+def test_high_page_offsets_cross_signed_int32_boundary():
+    high_page = torch.iinfo(torch.int32).max // (PAGE * KV * D) + 1
+    cache_shape = (high_page + 1, PAGE, KV, D)
+    pool_bytes = 2 * (high_page + 1) * PAGE * KV * D  # FP8 K and V
+    if torch.cuda.mem_get_info()[0] < pool_bytes + 2**29:
+        pytest.skip("requires two contiguous FP8 pools just over 2 GiB each")
+
+    inputs = make_inputs((1,))
+    inputs["block_table"] = torch.tensor(
+        [[high_page]], dtype=torch.int32, device="cuda"
+    )
+    try:
+        for name in ("k_cache", "v_cache"):
+            inputs[name] = torch.empty(
+                cache_shape, dtype=torch.float8_e4m3fn, device="cuda"
+            )
+    except torch.OutOfMemoryError:
+        pytest.skip("CUDA allocator could not reserve the high-page QSA pools")
+
+    inputs["q"].zero_()
+    inputs["q"][0, :, 0] = 16
+    inputs["output_gate"].zero_()
+    packed = inputs["logical_indices"]
+    packed[0, 1] = 1
+    packed[0, -1] = 2
+    # Touch only the two slots used by the tiny route. The different keys
+    # give logits 0 and 1, and the values 0 and 2 make both K and V observable.
+    for name, second_value in (("k_cache", 1), ("v_cache", 2)):
+        slots = torch.zeros((2, KV, D), device="cuda")
+        slots[1].fill_(second_value)
+        inputs[name][high_page, :2].copy_(slots.to(torch.float8_e4m3fn))
+    out = run_api(inputs, backend="specialized")
+    expected = torch.sigmoid(torch.ones_like(out, dtype=torch.float32)).to(out.dtype)
+    assert torch.equal(out, expected)
 
 
 def test_wider_query_magnitude_stays_at_gate():
@@ -677,10 +757,10 @@ def test_warmup_then_graph_capture(lengths):
     assert "before capturing" in doc
     inputs = make_inputs(lengths, seed=5)
     out = torch.empty_like(inputs["q"])
-    eager = run_api(inputs).clone()  # warmup pre-sizes scratch
+    eager = run_api(inputs, backend="specialized").clone()
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
-        run_api(inputs, out=out)
+        run_api(inputs, out=out, backend="specialized")
     out.zero_()
     g.replay()
     torch.cuda.synchronize()
@@ -695,15 +775,30 @@ def test_graph_replay_survives_larger_eager_call():
     small = make_inputs((512,), seed=11)
     big = make_inputs((1024,), seed=12)
     out = torch.empty_like(small["q"])
-    eager = run_api(small).clone()  # same-shape warmup pre-sizes scratch
+    eager = run_api(small, backend="specialized").clone()
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
-        run_api(small, out=out)
-    run_api(big)  # grows the split-K scratch after the capture
+        run_api(small, out=out, backend="specialized")
+    run_api(big, backend="specialized")  # grows the scratch after capture
     out.zero_()
     g.replay()
     torch.cuda.synchronize()
     assert torch.equal(out, eager)
+
+
+def test_auto_rejects_cuda_graph_capture_without_dispatch():
+    from flashinfer import sparse as sparse_mod
+
+    inputs = make_inputs((1,))
+    out = torch.empty_like(inputs["q"])
+    run_api(inputs, out=out)
+    before = sparse_mod.qsa_sparse_paged_attention_dispatch_stats["specialized"]
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        out.zero_()  # keep the graph nonempty if dispatch is rejected
+        with pytest.raises(NotImplementedError, match="CUDA Graph"):
+            run_api(inputs, out=out)
+    assert sparse_mod.qsa_sparse_paged_attention_dispatch_stats["specialized"] == before
 
 
 def test_backend_kwarg_explicit_matches_auto():
