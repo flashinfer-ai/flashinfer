@@ -4051,7 +4051,7 @@ def _fp4_unit_alpha(device: torch.device) -> torch.Tensor:
 
 
 def _log_fp4_flag_no_effect_once(candidates: List[str]) -> None:
-    """Log once per process that FLASHINFER_FP4_GEMM_DISABLE_STREAM_K had no effect.
+    """Log once per process that FLASHINFER_FP4_GEMM_DISABLE_STREAM_K did not narrow auto.
 
     Called with the backends auto falls back to on SM12x when it does not offer
     CUTLASS alone. That happens when CUTLASS cannot run the call, or when the
@@ -4067,10 +4067,10 @@ def _log_fp4_flag_no_effect_once(candidates: List[str]) -> None:
         _FP4_FLAG_NO_EFFECT_LOGGED = True
     if first:
         logger.warning(
-            "FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1 has no effect on an mm_fp4 "
-            "call on SM12x that CUTLASS cannot run, or whose scales are not laid "
-            "out as documented; backend='auto' then chooses as it does without "
-            "the flag. Logged once per process."
+            "FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1 does not narrow backend='auto' "
+            "to CUTLASS for an mm_fp4 call on SM12x that CUTLASS cannot run, or "
+            "whose scales are not laid out as documented; auto then chooses its "
+            "backends as it does without the flag. Logged once per process."
         )
 
 
@@ -11575,7 +11575,7 @@ def _heuristic_func_mm_fp4(
     # CUTLASS alone. When "cutlass" is not among the suitable
     # backends (for example a call _cutlass_gemm_fp4_requirement rejects), auto
     # chooses as it does without the flag. If that leaves a backend to run, it
-    # logs once that the flag had no effect. The same holds for scale tensors
+    # logs once that the flag did not narrow auto. The same holds for scale tensors
     # not laid out as mm_fp4 documents them. The SM12x CUTLASS kernel reads
     # their bytes in that order and returns wrong values for a strided slice
     # or another storage order, while cuDNN raises for these (RTX 5090). So
@@ -11917,8 +11917,8 @@ def mm_fp4(
         ``batch_invariant=True`` and a per-token ``alpha`` still decide their
         calls first.
         Otherwise it chooses as it does without the flag and, when another
-        backend can run the call, logs once per process that the flag had
-        no effect. With the flag, an ``"auto"``
+        backend can run the call, logs once per process that the flag did
+        not narrow it to CUTLASS. With the flag, an ``"auto"``
         call that CUTLASS can run and that finds no valid tuned tactic uses
         CUTLASS's default tactic; under ``autotune_v2`` strict replay such a
         miss raises instead. On SM12x,
