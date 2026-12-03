@@ -135,6 +135,8 @@ def test_benchmark_records_paired_execution_order(monkeypatch, tmp_path):
         lambda package, props: {
             "candidate_commit": "tested-source",
             "candidate_dirty": False,
+            "import_location": "flashinfer/__init__.py",
+            "candidate_files_sha256": {"flashinfer/qsa.py": "qsa-source-hash"},
         },
     )
     monkeypatch.setattr(bench, "version", lambda name: "13.0.0")
@@ -173,8 +175,15 @@ def test_benchmark_records_paired_execution_order(monkeypatch, tmp_path):
     monkeypatch.setattr(bench.sys, "argv", ["benchmark", "--output", str(output)])
     assert bench.main() == 0
     report = json.loads(output.read_text())
-    assert report["baseline_commit"] == bench.BASELINE_COMMIT
+    assert report["reference_commit"] == bench.REFERENCE_COMMIT
     assert report["candidate_provenance"]["candidate_commit"] == "tested-source"
+    assert report["baseline_provenance"] == {
+        "checkout_commit": "tested-source",
+        "checkout_dirty": False,
+        "import_location": "flashinfer/__init__.py",
+        "qsa_source_sha256": "qsa-source-hash",
+    }
+    assert "baseline_commit" not in report
     assert "flashinfer_commit" not in report
     orders = []
     for index, row in enumerate(report["cases"]):
