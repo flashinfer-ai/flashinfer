@@ -47,10 +47,10 @@ class MegaMoEBf16Mxfp8Config:
     group_hint: Optional[int] = None
     clc_bundle_size: Optional[int] = None
     num_sched_stages: Optional[int] = 2
-    num_activation_stages: Optional[int] = None
-    runtime_mma_split: bool = False
-    direct_bf16_cvt: bool = True
-    num_weight_stages: Optional[int] = None
+    num_activation_stages: Optional[int] = dataclasses.field(default=None, kw_only=True)
+    runtime_mma_split: bool = dataclasses.field(default=False, kw_only=True)
+    direct_bf16_cvt: bool = dataclasses.field(default=True, kw_only=True)
+    num_weight_stages: Optional[int] = dataclasses.field(default=None, kw_only=True)
     flag_batch: int = 1
     epi_flag_batch: Tuple[int, int] = (1, 1)
     enable_in_kernel_fc2_reduce: bool = False
