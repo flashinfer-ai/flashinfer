@@ -228,6 +228,7 @@ def _kernel_classes():
 class _Entry:
     key: tuple
     inputs: tuple
+    bindings: tuple
     arguments: tuple
     compiled: object
 
@@ -248,29 +249,30 @@ def stage_routes(
 ) -> None:
     """Stage live rows; the caller validates routes and clears the capacity tail."""
     if (
-        not ids.is_cuda
-        or os.environ.get("FLASHINFER_MEGA_FUSED_STAGE", "1") == "0"
-        or scores.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        ids.is_cuda
+        and os.environ.get("FLASHINFER_MEGA_FUSED_STAGE", "1") != "0"
+        and scores.dtype in (torch.float16, torch.bfloat16, torch.float32)
     ):
-        if eplb_routing is not None:
-            raise ValueError("Logical EPLB routes require fused route staging")
-        live = ids.shape[0]
-        ids_out[:live].copy_(ids.to(torch.int32))
-        staged_scores = (
-            scores.float().masked_fill(ids == -1, 0) if zero_masked_scores else scores
-        )
-        scores_out[:live].copy_(staged_scores)
-        return
-    if ids.numel() == 0:
-        return
+        if ids.numel() == 0:
+            return
+        tables = () if eplb_routing is None else eplb_routing._tensors()
+        if _launch_stager(
+            (ids, scores, ids_out, scores_out) + tables,
+            workspace,
+            use_tvm_ffi,
+            zero_masked_scores,
+            allow_copy_fallback=eplb_routing is None,
+        ):
+            return
 
-    tables = () if eplb_routing is None else eplb_routing._tensors()
-    _launch_stager(
-        (ids, scores, ids_out, scores_out) + tables,
-        workspace,
-        use_tvm_ffi,
-        zero_masked_scores,
+    if eplb_routing is not None:
+        raise ValueError("Logical EPLB routes require fused route staging")
+    live = ids.shape[0]
+    ids_out[:live].copy_(ids.to(torch.int32))
+    staged_scores = (
+        scores.float().masked_fill(ids == -1, 0) if zero_masked_scores else scores
     )
+    scores_out[:live].copy_(staged_scores)
 
 
 def stage_packed_inputs(
@@ -317,17 +319,19 @@ def stage_packed_inputs(
         return False
 
     tables = () if eplb_routing is None else eplb_routing._tensors()
-    _launch_stager(
+    return _launch_stager(
         (ids, scores, ids_out, scores_out, x, scales, x_out, scales_out) + tables,
         workspace,
         use_tvm_ffi,
         zero_masked_scores,
         scale_cols=scale_cols,
+        allow_copy_fallback=eplb_routing is None,
     )
-    return True
 
 
-def _launch_stager(tensors, workspace, ffi, zero_masked_scores, *, scale_cols=None):
+def _launch_stager(
+    tensors, workspace, ffi, zero_masked_scores, *, allow_copy_fallback, scale_cols=None
+) -> bool:
     import cuda.bindings.driver as cuda
     import cutlass.cute as cute
     import cutlass.torch as cutlass_torch
@@ -340,13 +344,20 @@ def _launch_stager(tensors, workspace, ffi, zero_masked_scores, *, scale_cols=No
         zero_masked_scores,
         scale_cols,
     )
+    # Cached byte views keep their original storage after Tensor.set_.
+    bindings = tuple((t.data_ptr(), tuple(t.shape)) for t in tensors)
     entry = getattr(workspace, state_attr, None)
     if (
         entry is None
         or entry.key != key
+        or entry.bindings != bindings
         or any(a is not b for a, b in zip(entry.inputs, tensors, strict=True))
     ):
         compiled = _COMPILED.get(key)
+        if compiled is None and torch.cuda.is_current_stream_capturing():
+            if allow_copy_fallback:
+                return False
+            raise RuntimeError("Warm input staging before CUDA graph capture")
         launch_tensors = tuple(t.reshape(1) if t.ndim == 0 else t for t in tensors)
         if scale_cols is not None:
             x, scales, x_out, scales_out = launch_tensors[4:8]
@@ -367,8 +378,6 @@ def _launch_stager(tensors, workspace, ffi, zero_masked_scores, *, scale_cols=No
                 for t in launch_tensors
             )
         if compiled is None:
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError("Warm input staging before CUDA graph capture")
             route_stager, packed_stager = _kernel_classes()
             stager = route_stager if scale_cols is None else packed_stager
             compiled = cute.compile(
@@ -379,10 +388,13 @@ def _launch_stager(tensors, workspace, ffi, zero_masked_scores, *, scale_cols=No
                 options="--enable-tvm-ffi" if ffi else "",
             )
             _COMPILED[key] = compiled
-        entry = _Entry(key, tensors, launch_tensors if ffi else arguments, compiled)
+        entry = _Entry(
+            key, tensors, bindings, launch_tensors if ffi else arguments, compiled
+        )
         setattr(workspace, state_attr, entry)
     entry.compiled(
         *entry.arguments[:4],
         cuda.CUstream(torch.cuda.current_stream().cuda_stream),
         *entry.arguments[4:],
     )
+    return True
