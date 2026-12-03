@@ -304,3 +304,25 @@ def test_single_prefill_split_kv_head_dim_192(causal):
         scores = scores.masked_fill(~mask[:, None, :], float("-inf"))
     lse_ref = torch.logsumexp(scores, dim=-1) / math.log(2)
     torch.testing.assert_close(lse.double(), lse_ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("causal", [False, True])
+def test_single_prefill_head_dim_768_no_split(causal):
+    # head_dim_vo 768 passes the FA2 head-dim check, but for 16-bit outputs the
+    # merge kernels would need a 384-bit copy. The module must still compile, and a
+    # call that does not split the KV must run.
+    skip_if_head_dim_unsupported(768)
+    q = torch.randn(16, 8, 768, device="cuda:0", dtype=torch.half)
+    k = torch.randn(64, 2, 768, device="cuda:0", dtype=torch.half)
+    v = torch.randn_like(k)
+    try:
+        o = flashinfer.single_prefill_with_kv_cache(
+            q, k, v, causal=causal, backend="fa2"
+        )
+    except RuntimeError as e:
+        # The module compiled; only the kernel's tile does not fit this GPU.
+        if "shared memory per block" not in str(e):
+            raise
+        pytest.skip("head_dim 768 single prefill exceeds this GPU's shared memory")
+    o_ref, _ = ref_single_prefill(q, k, v, causal=causal)
+    torch.testing.assert_close(o, o_ref, rtol=1e-2, atol=1e-2)

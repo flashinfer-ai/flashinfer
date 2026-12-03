@@ -629,6 +629,21 @@ cudaError_t MergeStateInPlace(DType* v, float* s, DType* v_other, float* s_other
 }
 
 /*!
+ * \brief Whether the merge launchers below have a copy width for HEAD_DIM.
+ * \details Each lane holds vec_size = max(16 / sizeof(DTypeIn), HEAD_DIM / 32) elements, and the
+ *   multi-stage kernels copy them with cp_async::pred_load, which takes 128 or 256 bits. For 16-bit
+ *   inputs this rules out e.g. HEAD_DIM 768 (384 bits) and 1024 (512 bits). The launchers report
+ *   such a head_dim at run time, as the runtime DISPATCH_HEAD_DIM does, so that a module whose
+ *   HEAD_DIM_VO the merge kernels cannot handle still compiles and runs when it does not split KV.
+ */
+template <size_t HEAD_DIM, typename DTypeIn>
+constexpr bool MergeCopyWidthSupported() {
+  constexpr uint32_t vec_size = std::max(16U / sizeof(DTypeIn), HEAD_DIM / 32U);
+  constexpr uint32_t vec_bits = vec_size * sizeof(DTypeIn) * 8;
+  return vec_bits == 128 || vec_bits == 256;
+}
+
+/*!
  * \brief Merge self-attention states of a list of index sets.
  * \tparam DTypeIn The data type of v.
  * \tparam DTypeO The data type of v_merged.
@@ -648,7 +663,11 @@ template <size_t HEAD_DIM, typename DTypeIn, typename DTypeO>
 cudaError_t MergeStatesDispatched(DTypeIn* v, float* s, DTypeO* v_merged, float* s_merged,
                                   uint32_t num_index_sets, uint32_t seq_len, uint32_t num_heads,
                                   cudaStream_t stream = nullptr) {
-  {
+  if constexpr (!MergeCopyWidthSupported<HEAD_DIM, DTypeIn>()) {
+    std::ostringstream err_msg;
+    err_msg << "Unsupported head_dim: " << HEAD_DIM;
+    FLASHINFER_ERROR(err_msg.str());
+  } else {
     uint32_t head_dim = HEAD_DIM;
     constexpr uint32_t vec_size = std::max(16U / sizeof(DTypeIn), HEAD_DIM / 32U);
     constexpr uint32_t bdx = HEAD_DIM / vec_size;
@@ -694,7 +713,11 @@ template <size_t HEAD_DIM, typename DTypeIn, typename DTypeO>
 cudaError_t AttentionSumDispatched(DTypeIn* v, DTypeO* v_sum, uint32_t num_index_sets,
                                    uint32_t seq_len, uint32_t num_heads,
                                    cudaStream_t stream = nullptr) {
-  {
+  if constexpr (!MergeCopyWidthSupported<HEAD_DIM, DTypeIn>()) {
+    std::ostringstream err_msg;
+    err_msg << "Unsupported head_dim: " << HEAD_DIM;
+    FLASHINFER_ERROR(err_msg.str());
+  } else {
     uint32_t head_dim = HEAD_DIM;
     constexpr uint32_t vec_size = std::max(16U / sizeof(DTypeIn), HEAD_DIM / 32U);
     constexpr uint32_t bdx = HEAD_DIM / vec_size;
@@ -730,7 +753,11 @@ cudaError_t VariableLengthMergeStatesDispatched(DTypeIn* v, float* s, IdType* in
   FLASHINFER_CUDA_CALL(cudaGetDevice(&dev_id));
   FLASHINFER_CUDA_CALL(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev_id));
 
-  {
+  if constexpr (!MergeCopyWidthSupported<HEAD_DIM, DTypeIn>()) {
+    std::ostringstream err_msg;
+    err_msg << "Unsupported head_dim: " << HEAD_DIM;
+    FLASHINFER_ERROR(err_msg.str());
+  } else {
     uint32_t head_dim = HEAD_DIM;
     constexpr uint32_t vec_size = std::max(16U / sizeof(DTypeIn), HEAD_DIM / 32U);
     constexpr uint32_t bdx = HEAD_DIM / vec_size;
@@ -796,7 +823,11 @@ cudaError_t VariableLengthAttentionSumDispatched(DTypeIn* v, IdType* indptr, DTy
   FLASHINFER_CUDA_CALL(cudaGetDevice(&dev_id));
   FLASHINFER_CUDA_CALL(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev_id));
 
-  {
+  if constexpr (!MergeCopyWidthSupported<HEAD_DIM, DTypeIn>()) {
+    std::ostringstream err_msg;
+    err_msg << "Unsupported head_dim: " << HEAD_DIM;
+    FLASHINFER_ERROR(err_msg.str());
+  } else {
     uint32_t head_dim = HEAD_DIM;
     constexpr uint32_t vec_size = std::max(16U / sizeof(DTypeIn), HEAD_DIM / 32U);
     constexpr uint32_t bdx = HEAD_DIM / vec_size;
