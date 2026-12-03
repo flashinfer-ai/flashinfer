@@ -37,6 +37,7 @@ from . import spec as S
 from .api import (
     UNPACKED_E2M1_BASE_ALIGN,
     WEIGHT_BASE_ALIGN,
+    _indexed_device,
     check_weight_base,
     interleave_fc1,
     padded_rows_bound,
@@ -178,15 +179,6 @@ def _require_cuda_pack(pair: Fp4Pair, dev: torch.device) -> None:
             f"expert weights quantized on {dev}",
             "a CUDA device for the pack (the weights' device, or device=...): the quantizer class runs there",
         )
-
-
-def _indexed_device(device) -> torch.device:
-    """``device`` with its index: ``"cuda"`` is the current CUDA device, so it compares equal to that device's ``"cuda:N"``
-    (a ``torch.device("cuda")`` does not)."""
-    d = torch.device(device)
-    if d.type == "cuda" and d.index is None:
-        d = torch.device("cuda", torch.cuda.current_device())
-    return d
 
 
 def _scale_vector(t, name: str, E: int, device: torch.device) -> torch.Tensor:
@@ -600,27 +592,19 @@ class MoEWeightsFp4:
                     gs_inter
                 ).contiguous()  # div.rn, as prepare
         permute = gated and not interleaved
+        # checked before any weight is moved: an off-device w1 is refused without a device copy of it
+        if inplace and (w1.device != _indexed_device(dev) or not w1.is_contiguous()):
+            raise ValueError(
+                f"{pair.cls}: inplace=True permutes w1 in its own storage: w1 must be contiguous on {dev}, got "
+                f"{w1.device}, contiguous={w1.is_contiguous()}"
+            )
         w2p = w2.to(dev).contiguous()
         # w2 (and w1 used in place) keep the caller's storage: their base alignment is checked before w1 is written
         align = UNPACKED_E2M1_BASE_ALIGN if in_fmt == "mxfp4w8a" else WEIGHT_BASE_ALIGN
         check_weight_base(pair.cls, "w2", w2p, align)
-        if inplace:
-            w1p = w1.to(dev)
-            if w1p.data_ptr() != w1.data_ptr() or not w1.is_contiguous():
-                raise ValueError(
-                    f"{pair.cls}: inplace=True permutes w1 in its own storage: w1 must be contiguous on {dev}, got "
-                    f"{w1.device}, contiguous={w1.is_contiguous()}"
-                )
-            check_weight_base(pair.cls, "w1", w1p, align)
-            # one expert's temporary at a time, written back into w1's own rows
-            if permute:
-                for e in range(E):
-                    w1p[e].copy_(interleave_fc1(w1p[e : e + 1])[0])
-        else:
-            w1p = interleave_fc1(w1.to(dev)) if permute else w1.to(dev).contiguous()
-            check_weight_base(pair.cls, "w1", w1p, align)
         # the scale rows take the codes' row permutation, then every expert's bytes go to the offsets swizzle_sf
-        # writes, in one scatter per GEMM (padding zero)
+        # writes, in one scatter per GEMM (padding zero); built before w1 is written, so a failed allocation here
+        # leaves an inplace=True w1 untouched
         s1 = w1_block_scale.to(dev).view(torch.uint8)
         if permute:
             s1 = interleave_fc1(s1)
@@ -631,6 +615,17 @@ class MoEWeightsFp4:
         w2_sf = torch.zeros(E, pair.sf_numel(H, I), dtype=torch.uint8, device=dev)
         w1_sf[:, idx1] = s1.reshape(E, -1)
         w2_sf[:, idx2] = s2.reshape(E, -1)
+        del s1, s2, idx1, idx2  # freed before the copying path below builds its w1
+        if inplace:
+            w1p = w1
+            check_weight_base(pair.cls, "w1", w1p, align)
+            # one expert's temporary at a time, written back into w1's own rows
+            if permute:
+                for e in range(E):
+                    w1p[e].copy_(interleave_fc1(w1p[e : e + 1])[0])
+        else:
+            w1p = interleave_fc1(w1.to(dev)) if permute else w1.to(dev).contiguous()
+            check_weight_base(pair.cls, "w1", w1p, align)
         return MoEWeightsFp4(
             pair,
             w1p,

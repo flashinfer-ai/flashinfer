@@ -111,6 +111,15 @@ def check_weight_base(
         )
 
 
+def _indexed_device(device) -> torch.device:
+    """``device`` with its index: ``"cuda"`` is the current CUDA device, so it compares equal to that device's ``"cuda:N"``
+    (a ``torch.device("cuda")`` does not)."""
+    d = torch.device(device)
+    if d.type == "cuda" and d.index is None:
+        d = torch.device("cuda", torch.cuda.current_device())
+    return d
+
+
 @dataclass
 class MoEWeights:
     """The expert weights as the kernels consume them: ``w1i [E, 2I, H]`` interleaved (gated: the (gate, up) pair in one

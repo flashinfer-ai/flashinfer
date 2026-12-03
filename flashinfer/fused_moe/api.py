@@ -4273,7 +4273,9 @@ class BatchInvariantFp8PerTensorConfig:
         row permutation into a new tensor, or into ``w1``'s own storage with ``inplace=True``; ``w2``, and ``w1`` for an
         ungated activation, are used in place when contiguous on ``device``): nothing is quantized again and no scale is
         rounded again; the intermediate's requantization multiplier is ``div(1, w2_input_scale)``. Pack the activations
-        with ``prepare_activations(x, hidden_states_scale_global=1 / w1_input_scale)``, or pass e4m3 rows quantized the
+        with ``prepare_activations(x, hidden_states_scale_global=view["m_x"])``, ``view`` being the returned dict
+        (``m_x`` is ``div(1, w1_input_scale)`` in fp32, the class's input multiplier; ``1 / w1_input_scale`` in a 16-bit
+        dtype rounds to that dtype, and overflows to ``inf`` in fp16 below about 1.53e-5), or pass e4m3 rows quantized the
         same way. A supplied ``num_local_experts`` / ``hidden_size`` / ``intermediate_size`` must agree with the
         weights' geometry (``ValueError`` otherwise). A CUDA tensor the view uses in place (``w2``, an ungated ``w1``,
         ``w1`` under ``inplace=True``) must start at a 16-byte-aligned address, the kernels' TMA alignment
@@ -4284,7 +4286,8 @@ class BatchInvariantFp8PerTensorConfig:
         ``device`` (else ``ValueError``, before ``w1`` is written). For a gated activation the rows are permuted in
         ``w1``'s own storage, which the view keeps: afterwards ``w1`` holds the backend's row order. Build the view once
         per tensor: a second ``inplace=True`` call on the same ``w1`` permutes it again, and both views are wrong with
-        no error."""
+        no error; a call that raises while permuting (out of memory for one expert's temporary) can leave ``w1`` partly
+        permuted."""
         from .batch_invariant.api_fp8 import MoEWeightsE4M3
         from .batch_invariant.spec import activation_of
 
@@ -4564,9 +4567,9 @@ class BatchInvariantFp4Config:
         inplace: bool = False,
     ) -> Dict[str, Any]:
         """The backend's weight view from experts that are already in the pair's format, a checkpoint's tensors as loaded
-        (``quant`` selects the pair as in ``prepare_weights``): ``w1 [E, 2I, H/2]`` (rows ``[up, gate]``) or
-        ``[E, I, H/2]`` for an ungated activation and ``w2 [E, H, I/2]``, packed e2m1 ``uint8`` (two codes per byte along
-        K); the block scales in the linear layout, ``w1_block_scale [E, 2I, H/16]`` / ``w2_block_scale [E, H, I/16]``
+        (``quant`` selects the pair as in ``prepare_weights``): ``w1 [E, N1, H/2]`` (``N1 = 2I`` rows ``[up, gate]``, or
+        ``N1 = I`` for an ungated activation) and ``w2 [E, H, I/2]``, packed e2m1 ``uint8`` (two codes per byte along
+        K); the block scales in the linear layout, ``w1_block_scale [E, N1, H/16]`` / ``w2_block_scale [E, H, I/16]``
         e4m3 for NVFP4 (``float8_e4m3fn`` or its ``uint8`` bytes) and ``[..., K/32]`` UE8M0 for the MXFP4 experts of the
         MXFP4 x MXFP4 and MXFP4 x MXFP8 pairs (``uint8`` or ``float8_e8m0fnu``). NVFP4 x NVFP4 also needs
         ``w1_global_scale`` / ``w2_global_scale`` ``[E]`` fp32, the per-expert dequantization global scales (ModelOpt's
@@ -4576,11 +4579,14 @@ class BatchInvariantFp4Config:
         scales are moved into the 128x4 swizzled layout the kernels read; ``w2``, and ``w1`` for an ungated activation,
         are used in place when contiguous on ``device``): nothing is quantized again. ``intermediate`` /
         ``intermediate_scales`` are ``prepare_weights``'s (the static scales stay its multipliers). A supplied
-        ``num_local_experts`` / ``hidden_size`` / ``intermediate_size`` must agree with the weights' geometry, and every
-        refusal is the mode's error before any view is built. A CUDA tensor the view uses in place (``w2``, an ungated
-        ``w1``, ``w1`` under ``inplace=True``) must start at a 16-byte-aligned address, the kernels' TMA alignment, and
-        at a 32-byte-aligned one for the MXFP4 x MXFP8 pair on SM100 / SM103, whose TMA unpacks the e2m1 weight
-        (``ValueError`` otherwise; a fresh allocation always does, a view at an offset into a larger buffer may not).
+        ``num_local_experts`` / ``hidden_size`` / ``intermediate_size`` must agree with the weights' geometry (the mode's
+        error otherwise). Every refusal comes before any view is built: the mode's error for an input the class does not
+        cover, ``ValueError`` for a malformed argument (an unknown ``intermediate``, a misaligned in-place tensor, an
+        off-device ``inplace=True`` ``w1``), ``TypeError`` for codes of a wrong dtype or rank. A CUDA tensor the view
+        uses in place (``w2``, an ungated ``w1``, ``w1`` under ``inplace=True``) must start at a 16-byte-aligned
+        address, the kernels' TMA alignment, and at a 32-byte-aligned one for the MXFP4 x MXFP8 pair on SM100 / SM103,
+        whose TMA unpacks the e2m1 weight (``ValueError`` otherwise; a fresh allocation always does, a view at an offset
+        into a larger buffer may not).
 
         Global scales: ``w = e2m1 * block_scale * global_scale``. ``prepare_weights`` and ``nvfp4_quantize``'s
         ``a_global_sf`` use the reciprocal, the multiplier ``448 * 6 / amax``; a checkpoint that stores the multiplier
@@ -4594,7 +4600,8 @@ class BatchInvariantFp4Config:
         ``inplace=True``: ``w1`` must be contiguous and on ``device`` (else ``ValueError``, before ``w1`` is written).
         For a gated activation the rows are permuted in ``w1``'s own storage, which the view keeps: afterwards ``w1``
         holds the backend's row order. Build the view once per tensor: a second ``inplace=True`` call on the same ``w1``
-        permutes it again, and both views are wrong with no error."""
+        permutes it again, and both views are wrong with no error; a call that raises while permuting (out of memory for
+        one expert's temporary) can leave ``w1`` partly permuted."""
         from ..batch_invariant.support import unsupported
         from .batch_invariant.api_fp4 import MoEWeightsFp4
         from .batch_invariant.runner_fp4 import PAIRS

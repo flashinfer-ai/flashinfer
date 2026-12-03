@@ -33,6 +33,7 @@ from .api import (
     _check_grouped_chain,
     _check_grouped_operands,
     _grouped_out,
+    _indexed_device,
     check_weight_base,
     combine_rows,
     gather_rows,
@@ -260,17 +261,18 @@ class MoEWeightsE4M3:
         # the multipliers: div.rn of the scales as given, normal too (a scale above 1 / FLT_MIN has none)
         m_x = _scale_tensor(dequant_scale(s_x), "1 / w1_input_scale", dev)
         m_inter = _scale_tensor(dequant_scale(s_inter), "1 / w2_input_scale", dev)
+        # checked before any weight is moved: an off-device w1 is refused without a device copy of it
+        if inplace and (w1q.device != _indexed_device(dev) or not w1q.is_contiguous()):
+            raise ValueError(
+                f"{CLASS}: inplace=True permutes w1 in its own storage: w1 must be contiguous on {dev}, got "
+                f"{w1q.device}, contiguous={w1q.is_contiguous()}"
+            )
         # the interleave on the bytes: a row permutation of the e4m3 codes, no conversion
-        w1b = w1q.to(dev).view(torch.uint8)
+        w1b = (w1q if inplace else w1q.to(dev)).view(torch.uint8)
         w2v = w2q.to(dev).contiguous()
         # w2 (and w1 used in place) keep the caller's storage: their base alignment is checked before w1 is written
         check_weight_base(CLASS, "w2", w2v)
         if inplace:
-            if w1b.data_ptr() != w1q.data_ptr() or not w1q.is_contiguous():
-                raise ValueError(
-                    f"{CLASS}: inplace=True permutes w1 in its own storage: w1 must be contiguous on {dev}, got "
-                    f"{w1q.device}, contiguous={w1q.is_contiguous()}"
-                )
             check_weight_base(CLASS, "w1", w1b)
             if gated and not interleaved:
                 for e in range(E):

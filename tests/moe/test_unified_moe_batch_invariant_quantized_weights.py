@@ -414,6 +414,32 @@ def test_inplace_preparation_permutes_w1_in_its_own_storage():
         assert all(_same(ref4.get(k), view4.get(k)) for k in FP4_KEYS), pair.name
 
 
+def test_fp4_scale_failure_leaves_an_inplace_w1_untouched(monkeypatch):
+    """The fp4 block scales are prepared before an ``inplace=True`` ``w1`` is written: a failure there (a simulated
+    allocation failure in the 128x4 offsets) leaves ``w1`` in the checkpoint's row order, so a retry builds the view of
+    the copying path, for every fp4 pair."""
+    import flashinfer.batch_invariant.quantization.layout as layout
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("simulated allocation failure")
+
+    E, H, I = 4, 256, 128
+    prep4 = BatchInvariantFp4Config.prepare_quantized_weights
+    for pair in (NVFP4, MXFP4, MXFP4W8A):
+        c1, b1, c2, b2, g1, g2 = _fp4_checkpoint(pair, E, H, I, seed=25)
+        kw = dict(w1_global_scale=g1, w2_global_scale=g2) if pair.scaled else {}
+        quant = T4._QUANT[pair]
+        ref = prep4(c1, b1, c2, b2, quant=quant, **kw)
+        mine = c1.clone()
+        with monkeypatch.context() as mp:
+            mp.setattr(layout, "_offsets", fail)
+            with pytest.raises(RuntimeError, match="simulated allocation failure"):
+                prep4(mine, b1, c2, b2, quant=quant, inplace=True, **kw)
+        assert torch.equal(mine, c1), pair.name
+        view = prep4(mine, b1, c2, b2, quant=quant, inplace=True, **kw)
+        assert all(_same(ref.get(k), view.get(k)) for k in FP4_KEYS), pair.name
+
+
 # ----------------------------------------------------------------------------- on the device
 
 
@@ -770,6 +796,35 @@ def test_misaligned_in_place_w1_is_refused_before_any_write():
             with pytest.raises(ValueError, match=match):
                 prep4(mine4, b1, c2, b2, inplace=gated, **kw)
             assert torch.equal(mine4, c1), (pair.name, gated)
+
+
+@needs_device
+def test_off_device_inplace_w1_is_refused_without_a_device_copy():
+    """``inplace=True`` with a host ``w1`` and ``device="cuda"`` is refused before any weight is moved: the call's peak
+    device allocation stays below ``w2``'s size, the smaller expert tensor (no device copy of ``w1`` or ``w2``), for the
+    fp8 backend and every fp4 pair."""
+
+    def peak_of(call) -> int:
+        torch.cuda.synchronize()
+        base = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        with pytest.raises(ValueError, match="contiguous on cuda"):
+            call()
+        torch.cuda.synchronize()
+        return torch.cuda.max_memory_allocated() - base
+
+    E, H, I = 4, 512, 256
+    prep8 = BatchInvariantFp8PerTensorConfig.prepare_quantized_weights
+    w1, s1, w2, s2, sx, si = _fp8_checkpoint(E, H, I, seed=26)
+    kw8 = dict(w1_input_scale=sx, w2_input_scale=si, device="cuda", inplace=True)
+    assert peak_of(lambda: prep8(w1, s1, w2, s2, **kw8)) < w2.numel()
+    prep4 = BatchInvariantFp4Config.prepare_quantized_weights
+    for pair in (NVFP4, MXFP4, MXFP4W8A):
+        c1, b1, c2, b2, g1, g2 = _fp4_checkpoint(pair, E, H, I, seed=27)
+        kw = dict(quant=T4._QUANT[pair], device="cuda", inplace=True)
+        if pair.scaled:
+            kw.update(w1_global_scale=g1, w2_global_scale=g2)
+        assert peak_of(lambda: prep4(c1, b1, c2, b2, **kw)) < c2.numel(), pair.name
 
 
 @needs_device
