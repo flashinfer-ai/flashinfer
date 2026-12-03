@@ -1522,6 +1522,9 @@ class TokenCommNonDeterministic(KernelComponent):
     grid_sync_barrier_id: ClassVar[int] = 10
     standalone_size_barrier_id: ClassVar[int] = 11
     token_in_size_barrier_id: ClassVar[int] = 12
+    supported_token_back_modes: ClassVar[tuple] = ("epi_warps", "standalone_warps", "reuse_dispatch_warps")
+    # Modes whose combine runs on the four warps above the dispatch warps.
+    standalone_combine_modes: ClassVar[tuple] = ("standalone_warps",)
 
     fc1_ready_region = "nvlink.token_comm.fc1_ready"
     fc1_activation_region = "nvlink.token_comm.fc1_activation"
@@ -1650,7 +1653,7 @@ class TokenCommNonDeterministic(KernelComponent):
         ll_route_exchange = bool(impl_desc.get("ll_route_exchange", False)) and not self.ll_route_exchange_blockers(
             problem_desc, impl_desc
         )
-        self._router = _MetadataPushRouter(
+        self._router = self._make_router(
             problem_desc, ImplDesc({**impl_desc, "ll_route_exchange": ll_route_exchange})
         )
         self._nvlink_barrier = NvlinkBarrier(world_size=self.world_size, barrier_id=self.grid_sync_barrier_id)
@@ -1664,6 +1667,10 @@ class TokenCommNonDeterministic(KernelComponent):
         self._combine_warp_idx = None
         self._dispatch_worker_idx = None
         self._combine_worker_idx = None
+
+    def _make_router(self, problem_desc: ProblemDesc, impl_desc: ImplDesc):
+        """The metadata router of this component; subclasses with their own record layout override it."""
+        return _MetadataPushRouter(problem_desc, impl_desc)
 
     @property
     def dispatch_stage_depth(self) -> int:
@@ -1734,7 +1741,7 @@ class TokenCommNonDeterministic(KernelComponent):
             raise NotImplementedError("TokenComm supports at most 16384 global experts.")
         if self.topk > self.expert_count:
             raise ValueError(f"topk must not exceed expert_count, got {self.topk} and {self.expert_count}.")
-        if self.token_back_mode not in ("epi_warps", "standalone_warps", "reuse_dispatch_warps"):
+        if self.token_back_mode not in self.supported_token_back_modes:
             raise ValueError(f"Unsupported token_back_mode {self.token_back_mode!r}.")
         if self.token_back_schedule_mode not in ("static", "atomic_counter"):
             raise ValueError(
@@ -2926,7 +2933,7 @@ class TokenCommNonDeterministic(KernelComponent):
         )
         token_in_size_barrier.arrive_and_wait()
         iket.range_pop()
-        if cutlass.const_expr(not self.cta_specialized and self.token_back_mode == "standalone_warps"):
+        if cutlass.const_expr(not self.cta_specialized and self.token_back_mode in self.standalone_combine_modes):
             sizes_ready_barrier = pipeline.NamedBarrier(
                 barrier_id=self.standalone_size_barrier_id,
                 num_threads=2 * self.transfer_thread_count,
@@ -2944,6 +2951,14 @@ class TokenCommNonDeterministic(KernelComponent):
                 global_warp_idx,
                 global_warp_count,
             )
+            if cutlass.const_expr(self.token_back_enabled and self.token_back_mode != "standalone_warps"):
+                # The staged loop drained every group, so its stages are free for the combine laid over them.
+                iket.range_push("token_in.transfer_barrier")
+                pipeline.NamedBarrier(
+                    barrier_id=self.transfer_lifetime_barrier_id,
+                    num_threads=dispatch_thread_count,
+                ).arrive_and_wait()
+                iket.range_pop()
             return
 
         token_in_mbarriers = smem_workspace.ptr(self.token_in_mbarrier_region, smem_base)
