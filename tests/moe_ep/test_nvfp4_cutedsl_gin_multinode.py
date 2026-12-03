@@ -620,6 +620,93 @@ def test_nvfp4_gin_public_prestaged_inputs():
                 layer.destroy()
 
 
+@pytest.mark.parametrize("execution", ["forward", "staged", "graph"])
+def test_nvfp4_gin_oversized_output_preserves_tail(execution):
+    bootstrap = _bootstrap()
+    layer = _layer(bootstrap)
+    failed = False
+    try:
+        inputs = _inputs(bootstrap.rank, 2, "balanced")
+        n = (7, 0, 32, 11)[bootstrap.rank]
+        inputs.hidden_states = inputs.hidden_states[:n].contiguous()
+        inputs.topk_ids = inputs.topk_ids[:n].contiguous()
+        inputs.topk_weights = inputs.topk_weights[:n].contiguous()
+        expected = layer.forward(inputs).clone()
+        output = torch.full((64, 7168), 17.0, dtype=torch.bfloat16, device="cuda")
+        if execution == "staged":
+            layer.stage_inputs(inputs)
+            actual = layer.compute_staged(output=output)
+        else:
+            inputs.output = output
+            if execution == "graph":
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    actual = layer.forward(inputs)
+                graph.replay()
+                graph.replay()
+            else:
+                actual = layer.forward(inputs)
+        torch.cuda.synchronize()
+        error = None
+        try:
+            assert actual is output
+            torch.testing.assert_close(output[:n], expected, rtol=0, atol=0)
+            assert torch.all(output[n:] == 17).item()
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+        errors = [None] * 4
+        dist.all_gather_object(errors, error)
+        assert not any(errors), errors
+        if execution == "graph":
+            del graph
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        if not failed:
+            layer.destroy()
+
+
+@pytest.mark.parametrize("capturing", [False, True], ids=["eager", "capture"])
+@pytest.mark.parametrize("failure", ["dtype", "rows", "device"])
+def test_nvfp4_gin_staged_output_error_recovery(capturing, failure):
+    bootstrap = _bootstrap()
+    layer = _layer(bootstrap)
+    failed = False
+    try:
+        inputs = _inputs(bootstrap.rank, 1, "balanced")
+        expected = layer.forward(inputs).clone()
+        layer.stage_inputs(inputs)
+        output = torch.empty((32, 7168), dtype=torch.bfloat16, device="cuda")
+        bad = output
+        if bootstrap.rank == 1:
+            if failure == "dtype":
+                bad = output.float()
+            elif failure == "rows":
+                bad = output[:7]
+            else:
+                bad = torch.empty((32, 7168), dtype=torch.bfloat16, device="cpu")
+        graph = torch.cuda.CUDAGraph() if capturing else None
+        with (
+            pytest.raises((RuntimeError, ValueError), match="GIN|gin"),
+            torch.cuda.graph(graph) if capturing else nullcontext(),
+        ):
+            layer.compute_staged(output=bad)
+        layer.compute_staged(output=output)
+        torch.cuda.synchronize()
+        errors = [None] * 4
+        error = None if torch.equal(output, expected) else "staged recovery mismatch"
+        dist.all_gather_object(errors, error)
+        assert not any(errors), errors
+        del graph
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        if not failed:
+            layer.destroy()
+
+
 @pytest.mark.parametrize("capturing", [False, True], ids=["eager", "capture"])
 @pytest.mark.parametrize("failure", ["overflow", "mismatch", "unsupported"])
 def test_nvfp4_gin_compile_bucket_collective_rejection(capturing, failure):

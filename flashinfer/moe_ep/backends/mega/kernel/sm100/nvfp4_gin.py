@@ -249,6 +249,49 @@ class Nvfp4GinBackendMixin:
             phase="sources-gin-capture-ready",
         )
 
+    def compute(self, workspace, transformed_weights, *, output):
+        if not self._config.internode:
+            return super().compute(workspace, transformed_weights, output=output)
+        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.block_scaled import (
+            _expected_weight_shapes,
+            _validate_weight_leg,
+        )
+
+        error = None
+        n = None
+        try:
+            if workspace._destroyed or workspace._gin_session._closed:
+                raise ValueError("GIN workspace is destroyed.")
+            cfg = workspace.config
+            n = workspace.staged_tokens()
+            if n is None or not 0 <= n <= cfg.max_tokens_per_rank:
+                raise ValueError("GIN compute requires a valid staged token count.")
+            if output is not None and (
+                output.dtype != torch.bfloat16
+                or output.device != workspace.device
+                or output.ndim != 2
+                or output.shape[0] < n
+                or output.shape[1] != cfg.hidden
+            ):
+                raise ValueError(
+                    "GIN compute output shape, dtype or device is invalid."
+                )
+            fc1_shape, fc2_shape, fc1_sf, fc2_sf = _expected_weight_shapes(cfg)
+            l1, l2 = transformed_weights
+            _validate_weight_leg("fc1", l1, fc1_shape, fc1_sf, cfg, workspace.device)
+            _validate_weight_leg("fc2", l2, fc2_shape, fc2_sf, cfg, workspace.device)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        workspace._gin_agree(error, "sources-gin-compute")
+        # The native wrapper infers live tokens from its output rows. Caller
+        # storage can be larger than the live input or even workspace capacity.
+        result = super().compute(
+            workspace,
+            transformed_weights,
+            output=None if output is None else output[:n],
+        )
+        return result if output is None else output
+
     def _validate_gin_inputs(
         self,
         t: "MoEEpTensors",

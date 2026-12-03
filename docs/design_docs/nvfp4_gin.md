@@ -98,7 +98,10 @@ allocate local buffers; agree; create the communicator and registered arena;
 agree on session construction; build arena views; agree again. While the CPU
 control communicator remains functional, a local failure is reported on every
 rank before peers advance to the next communication phase.
-Cleanup failures are also agreed and become fatal on every rank. Failed
+Draining CUDA work and releasing each resource are separate agreed phases.
+A local failure stops every rank before the next destructor, including NCCL's
+intra-node collective communicator destruction. Cleanup failures become fatal
+on every rank, with remaining resources retained until process exit. Failed
 communication/control collectives require terminating the distributed job;
 Python exception recovery cannot repair a damaged communicator.
 
@@ -122,6 +125,11 @@ ptxas retained register repartition. The checked GIN cubins contain six
 Eager forward validates metadata collectively before staging. GPU route-value
 checks run outside capture. A prepared launch retains its weight bindings and
 compiled callable, and updates the stream argument for each invocation.
+The GIN compute boundary also agrees on staged token count, destination metadata
+and transformed-weight validity, including `compute_staged()` calls. Caller
+output storage may exceed the live input or workspace capacity: only its live
+rows are passed to the native wrapper, its tail is preserved, and the returned
+tensor remains the caller's original output.
 
 ## CUDA Graph contract
 
@@ -158,11 +166,14 @@ The generated provider snapshot and its export manifest are unchanged.
 
 ## Validation and performance
 
-Thirty-three CPU host-contract tests pass, including control-plane errors and
-resource cleanup with fault injection. All 36 N2R2 GB200 GPU cases pass with
+Thirty-seven CPU host-contract tests pass, including control-plane errors and
+resource cleanup with fault injection. Cleanup tests model intra-node collective
+communicator destruction and verify that earlier local failures stop all peers.
+All 45 N2R2 GB200 GPU cases pass with
 the final bitcode refinement: Torch numerical reference, remote routing,
 changing inputs, partial/empty ranks, masked-route reuse, session isolation,
-rank-local errors, and CUDA Graph replay with poisoned buffers. The disabled
+rank-local errors, staged-output error recovery, oversized-output tail preservation,
+and CUDA Graph replay with poisoned buffers. The disabled
 path passes eager/Graph execution and GIN import-isolation checks. Both saved
 GIN cubins contain six `USETMAXREG` instructions and no Coop function definitions.
 SM103 remains unmeasured.
@@ -213,11 +224,16 @@ Simultaneously resident sessions are a condition of the paired experiment;
 the measurements alone do not identify the cause of all sequential variation.
 No tiling or router-packing change was selected from inconclusive screens.
 
-Public forward is reported separately because it includes validation,
-quantization and staging. In the first sequential qualification run its eager
-medians were 1578.98 µs (balanced) and 1482.05 µs (remote). Public graph replay
-records the GPU preparation and measured 338.11 µs (balanced) and 289.70 µs
-(remote). These are not compared to the donor's prepared launch.
+The prepared comparisons above predate the compute-admission fix. The provider
+kernels, fixed plan and benchmark's direct compiled-call boundary are unchanged;
+they exclude that CPU agreement. Public forward includes validation, the added
+compute agreement, quantization and staging. In the latest post-fix GB200 run,
+its eager medians are 1913.18 µs (balanced) and 1906.45 µs (remote), and public
+graph medians are 339.89 µs and 244.02 µs respectively. These use 30 samples
+and the same eviction/rank aggregation protocol, on another node pair. They
+are not paired comparisons to the donor and do not establish the size of the
+host-check overhead relative to the earlier run. Graph replay does not execute
+Python/control-plane agreement.
 
 Use `benchmarks/moe_ep/bench_nvfp4_gin.py --help` for FI reproduction options.
 It retains per-rank CUDA-event and completed-wall samples and supports fixture

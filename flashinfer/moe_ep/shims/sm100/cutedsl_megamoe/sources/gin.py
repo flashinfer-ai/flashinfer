@@ -393,6 +393,9 @@ class GinResourceOwner:
         self.comm = None
         self._closed = False
 
+    def _close_step(self, phase: str, action: Callable[[], None]) -> None:
+        action()
+
     def close(self) -> None:
         """Drain kernels, then release dependencies in reverse order.
 
@@ -402,15 +405,20 @@ class GinResourceOwner:
         """
         if self._closed:
             return
-        self._synchronize()
+        self._close_step("drain", self._synchronize)
         for name in ("window", "dev_comm", "comm"):
             resource = getattr(self, name)
-            if resource is not None:
+
+            def release():
+                if resource is None:
+                    return
                 close = getattr(resource, "close", None)
                 if close is None:
                     close = resource.destroy
                 close()
-                setattr(self, name, None)
+
+            self._close_step(name, release)
+            setattr(self, name, None)
         self.root = None
         self._closed = True
 
@@ -426,7 +434,7 @@ _failed_sessions: list[GinSession] = []
 
 
 class GinSession(GinResourceOwner):
-    """Own one GIN communicator, registered root and its local peer mappings."""
+    """Own one GIN session; any coordinated teardown failure is job-fatal."""
 
     def __init__(self, *, device: int, layout: GinArenaLayout):
         import torch
@@ -437,6 +445,29 @@ class GinSession(GinResourceOwner):
         self.peer_offsets = ()
         self.identity: str | None = None
         self.views: dict[str, Any] = {}
+
+    def _close_step(self, phase: str, action: Callable[[], None]) -> None:
+        """Stop every rank before a peer can enter the next NCCL destructor."""
+        import torch.distributed as dist
+
+        error = None
+        try:
+            action()
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        try:
+            collective_gin_preflight(
+                dist,
+                signature=self.identity,
+                local_error=error,
+                phase=f"session-close-{phase}",
+            )
+        except Exception as exc:
+            if self not in _failed_sessions:
+                _failed_sessions.append(self)
+            raise GinFatalError(
+                f"GIN cleanup {phase} failed; terminate all ranks: {exc}"
+            ) from exc
 
     def view(self, name: str, *, dtype, shape: tuple[int, ...]):
         """Return a typed arena region and retain it for the session lifetime."""

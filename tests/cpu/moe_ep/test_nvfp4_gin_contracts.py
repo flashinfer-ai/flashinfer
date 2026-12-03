@@ -484,8 +484,12 @@ class SessionInitializationTests(unittest.TestCase):
         )
         for trace, session in zip(calls, sessions, strict=True):
             self.assertEqual(
-                trace[-5:],
-                ["drain", "window", "device", "comm", "lsa-peer-mapping-cleanup"],
+                [
+                    entry
+                    for entry in trace
+                    if entry in ("drain", "window", "device", "comm")
+                ][-4:],
+                ["drain", "window", "device", "comm"],
             )
             self.assertTrue(session._closed)
             self.assertIsNone(session.root)
@@ -502,9 +506,7 @@ class SessionInitializationTests(unittest.TestCase):
                 self.assertEqual(trace[-1], "lsa-peer-mapping-cleanup")
             self.assertIsNotNone(sessions[2].root)
             self.assertIn(sessions[2], gin._failed_sessions)
-            self.assertTrue(
-                all(session._closed for i, session in enumerate(sessions) if i != 2)
-            )
+            self.assertTrue(all(not session._closed for session in sessions))
         finally:
             del gin._failed_sessions[count:]
 
@@ -644,7 +646,7 @@ class DisabledIntegrationTests(unittest.TestCase):
             "coordinate_workspace_replacement": (object(),),
             "validate_capture_ready": (object(), object()),
         }
-        for name in (*methods, "validate_forward"):
+        for name in (*methods, "validate_forward", "compute"):
 
             def existing(self, *args, _name=name, **kwargs):
                 return _name, args, kwargs
@@ -671,8 +673,205 @@ class DisabledIntegrationTests(unittest.TestCase):
             backend.validate_forward(inputs, fleet, quantize_input=True),
             ("validate_forward", (inputs, fleet), {"quantize_input": True}),
         )
+        self.assertEqual(
+            backend.compute(inputs, fleet, output=None),
+            ("compute", (inputs, fleet), {"output": None}),
+        )
         self.assertFalse(
             getattr(backend, "requires_collective_forward_validation", False)
+        )
+
+
+class ComputeAdmissionTests(unittest.TestCase):
+    """Actual GIN compute admission must cover public staged execution too."""
+
+    def run_world(self, failure=None):
+        world, local = _ControlWorld(4), threading.local()
+        calls = [[] for _ in range(4)]
+        dist = ModuleType("torch.distributed")
+        dist.group = SimpleNamespace(WORLD=world.world)
+        dist.is_available = dist.is_initialized = lambda: True
+        dist.get_rank = lambda group=None: local.rank
+        dist.get_world_size = lambda group=None: 4
+        dist.all_gather_object = lambda *a, **kw: world.rank(
+            local.rank
+        ).all_gather_object(*a, **kw)
+        torch = ModuleType("torch")
+        torch.distributed = dist
+        torch.bfloat16 = "bf16"
+        torch.cuda = SimpleNamespace(is_current_stream_capturing=lambda: False)
+        source = ast.parse(
+            (_MOE_EP / "backends/mega/kernel/sm100/nvfp4_gin.py").read_text()
+        )
+        mixin = next(node for node in source.body if isinstance(node, ast.ClassDef))
+
+        class ExistingBackend:
+            def __init__(self, config):
+                self._config = config
+
+            def compute(self, workspace, weights, *, output):
+                calls[local.rank].append(None if output is None else output.shape[0])
+                return output if output is not None else "workspace-view"
+
+        namespace = {"torch": torch}
+        exec(
+            compile(
+                "from __future__ import annotations\n" + ast.unparse(mixin),
+                "gin_compute_admission",
+                "exec",
+            ),
+            namespace,
+        )
+        backend_type = type(
+            "Backend", (namespace["Nvfp4GinBackendMixin"], ExistingBackend), {}
+        )
+        native = ModuleType(
+            "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.block_scaled"
+        )
+        native._expected_weight_shapes = lambda cfg: (None,) * 4
+        native._validate_weight_leg = lambda *args: None
+
+        class Output:
+            def __init__(self, rows=64, *, dtype="bf16", device="cuda:0"):
+                self.shape, self.dtype, self.device = (rows, 7168), dtype, device
+                self.ndim = 2
+
+            def __getitem__(self, index):
+                return Output(index.stop, dtype=self.dtype, device=self.device)
+
+        def run(rank):
+            local.rank = rank
+            workspace = SimpleNamespace(
+                _destroyed=False,
+                _gin_session=SimpleNamespace(_closed=False),
+                config=SimpleNamespace(hidden=7168, max_tokens_per_rank=32),
+                device="cuda:0",
+                staged_tokens=lambda: 7,
+            )
+            workspace._gin_agree = lambda error, phase: gin.collective_gin_preflight(
+                dist, signature="session", local_error=error, phase=phase
+            )
+            output, weights = Output(), ((), ())
+            if rank == 1:
+                if failure == "dtype":
+                    output.dtype = "fp32"
+                elif failure == "device":
+                    output.device = "cuda:1"
+                elif failure == "rows":
+                    output.shape = (6, 7168)
+                elif failure == "rank":
+                    output.ndim = 1
+                elif failure == "weights":
+                    weights = ((),)
+                elif failure == "unstaged":
+                    workspace.staged_tokens = lambda: None
+            backend = backend_type(SimpleNamespace(internode=True))
+            rejected = None
+            try:
+                result = backend.compute(workspace, weights, output=output)
+                self.assertIs(result, output)
+            except Exception as exc:
+                rejected = type(exc), str(exc)
+            before = list(calls[rank])
+            # A common rejection must leave the control plane usable.
+            workspace.staged_tokens = lambda: 7
+            backend.compute(workspace, ((), ()), output=None)
+            return rejected, before
+
+        with (
+            patch.dict(
+                sys.modules,
+                {"torch": torch, "torch.distributed": dist, native.__name__: native},
+            ),
+            ThreadPoolExecutor(max_workers=4) as executor,
+        ):
+            # Recovery needs valid local state on every rank, including unstaged.
+            return list(executor.map(run, range(4)))
+
+    def test_oversized_output_uses_live_rows_and_preserves_caller_identity(self):
+        self.assertEqual(self.run_world(), [(None, [7])] * 4)
+
+    def test_rank_local_compute_errors_are_collectively_rejected(self):
+        for failure in ("dtype", "device", "rows", "rank", "weights", "unstaged"):
+            with self.subTest(failure=failure):
+                results = self.run_world(failure)
+                self.assertEqual(
+                    {value[0][0] for value in results}, {gin.GinPreflightError}
+                )
+                self.assertEqual(len({value[0][1] for value in results}), 1)
+                self.assertTrue(all(not value[1] for value in results))
+
+
+class CollectiveCleanupTests(unittest.TestCase):
+    """Model NCCL comm destruction as an intra-node collective, not a no-op."""
+
+    def run_world(self, failure):
+        world, local = _ControlWorld(4), threading.local()
+        pairs = [threading.Barrier(2, timeout=1) for _ in range(2)]
+        calls, sessions = [[] for _ in range(4)], [None] * 4
+        dist = ModuleType("torch.distributed")
+        dist.group = SimpleNamespace(WORLD=world.world)
+        dist.is_available = dist.is_initialized = lambda: True
+        dist.get_rank = lambda group=None: local.rank
+        dist.get_world_size = lambda group=None: 4
+        dist.all_gather_object = lambda *a, **kw: world.rank(
+            local.rank
+        ).all_gather_object(*a, **kw)
+        torch = ModuleType("torch")
+        torch.distributed = dist
+
+        def run(rank):
+            local.rank = rank
+
+            def action(name):
+                calls[rank].append(name)
+                if name == "comm":
+                    pairs[rank // 2].wait()
+                if rank == 1 and failure == name:
+                    raise RuntimeError("injected " + name + " failure")
+
+            session = gin.GinSession.__new__(gin.GinSession)
+            gin.GinResourceOwner.__init__(session, synchronize=lambda: action("drain"))
+            session.identity, session.views, session.root = "session", {}, object()
+            session.window = SimpleNamespace(close=lambda: action("window"))
+            session.dev_comm = SimpleNamespace(destroy=lambda: action("device"))
+            session.comm = SimpleNamespace(destroy=lambda: action("comm"))
+            sessions[rank] = session
+            try:
+                session.close()
+            except Exception as exc:
+                return type(exc)
+            return None
+
+        before = len(gin._failed_sessions)
+        try:
+            with (
+                patch.dict(sys.modules, {"torch": torch, "torch.distributed": dist}),
+                ThreadPoolExecutor(max_workers=4) as executor,
+            ):
+                errors = list(executor.map(run, range(4)))
+            retained = [session in gin._failed_sessions for session in sessions]
+            return errors, calls, sessions, retained
+        finally:
+            del gin._failed_sessions[before:]
+
+    def test_local_failure_stops_all_ranks_before_collective_destroy(self):
+        for failure in ("drain", "window", "device"):
+            with self.subTest(failure=failure):
+                errors, calls, sessions, retained = self.run_world(failure)
+                self.assertEqual(set(errors), {gin.GinFatalError})
+                self.assertTrue(all("comm" not in events for events in calls))
+                self.assertTrue(all(retained))
+                self.assertTrue(all(session.root is not None for session in sessions))
+
+    def test_success_enters_both_intranode_collectives_and_closes(self):
+        errors, calls, sessions, _ = self.run_world(None)
+        self.assertEqual(errors, [None] * 4)
+        self.assertTrue(
+            all(events == ["drain", "window", "device", "comm"] for events in calls)
+        )
+        self.assertTrue(
+            all(session._closed and session.root is None for session in sessions)
         )
 
 
