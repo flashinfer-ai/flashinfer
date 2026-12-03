@@ -95,3 +95,33 @@ def test_short_list_full_wave_keeps_static_2cta(device):
 )
 def test_short_list_rule_scope(kwargs):
     assert not is_one_wave_2cta(select(32, 256, B200, **kwargs))
+
+
+@pytest.mark.parametrize(
+    "device,capacity,rows,family,head_dim_ctas",
+    [
+        # Nine native tiles (DSv4 CSA decode, top-k 1024 + SWA 128): one row
+        # takes the M64 grid with four V partitions, a few rows keep the M64
+        # split grid, a dozen rows take one 2CTA cluster per row.
+        (B200, 1152, 1, "keep", 4),
+        (B200, 1152, 4, "keep", 2),
+        (B200, 1152, 12, "2cta", 1),
+        (R100, 1152, 1, "keep", 4),
+        (R100, 1152, 12, "2cta", 1),
+        # Five tiles keep Swap-AB for one row; seventeen keep M64 at a dozen rows.
+        (B200, 640, 1, "swap", 4),
+        (B200, 2176, 12, "keep", 1),
+    ],
+)
+def test_mid_list_decode_pick(device, capacity, rows, family, head_dim_ctas):
+    profile = select(rows, capacity, device)
+    assert (profile.family, profile.head_dim_ctas) == (family, head_dim_ctas)
+    if family == "2cta":
+        assert is_one_wave_2cta(profile)
+
+
+@pytest.mark.parametrize(
+    "kwargs", [dict(rope_dim=64), dict(kv_cache_format="fp8"), dict(heads=64)]
+)
+def test_mid_list_rule_scope(kwargs):
+    assert not is_one_wave_2cta(select(12, 1152, B200, **kwargs))

@@ -468,17 +468,37 @@ def choose_fp8_profile(
             reuse_kv_stages=10,
             single_kv_stream=True,
         )
+    # Native FP8 D512 lists of 9-15 KV tiles (DSv4 CSA decode: SWA 128 + top-k
+    # 1024 = capacity 1152; DSv4 HCA from 64K tokens up to 128K).
+    mid_list = 1024 < capacity < 2048 and kv_cache_format == "native" and not rope_dim
+    if heads == 128 and query_length <= 8 and rows == 1 and mid_list:
+        # One row: one M64 tile per KV tile with four V partitions (resolved
+        # below) beats the M16 Swap-AB split grid picked when the M64 grid
+        # fills less than half the SMs. Capacity 1152, us: B200 10.88 ->
+        # 10.14, GB300 10.18 -> 9.15, R100 11.42 -> 10.00 (CUDA events). Five
+        # tiles keep Swap-AB (B200 capacity 640: 8.70 vs 9.06 us).
+        return SparseMlaProfile(family="keep", split_kv=0, head_dim_ctas=0)
     if (
         heads == 128
         and query_length <= 8
         and (capacity >= 512)
-        and ((8 if capacity <= 6 * 128 else 16) <= rows <= sm_count // 4)
+        and (
+            (8 if capacity <= 6 * 128 else 9 if mid_list else 16)
+            <= rows
+            <= sm_count // 4
+        )
     ):
         # Two CTAs cover H128 without repeating KV loads across M64 tiles.
         # Up to six KV tiles, avoiding the separate split-KV merge wins from
-        # eight query rows. Longer lists keep the measured sixteen-row
-        # crossover; these are GB300 latency crossovers, not kernel limits.
-        # Four splits help only the small, long-list grid measured here.
+        # eight query rows. Lists of 9-15 native tiles switch from nine rows,
+        # where the M64 grid can no longer give each KV tile its own split on
+        # SM100/SM103 (capacity 1152, M64 -> 2CTA us: B200 T=9 15.04 ->
+        # 14.69, T=12 15.71 -> 14.75; GB300 T=10 14.78 -> 13.34; R100 T=10
+        # 15.49 -> 14.85; T=8: B200 14.24 vs 14.75, GB300 13.25 vs 13.31).
+        # Longer lists keep the sixteen-row crossover (B200 capacity 2176:
+        # M64 faster through T=14). These are latency crossovers, not
+        # kernel limits. Four splits help only the small, long-list grid
+        # measured here.
         small_long_grid = capacity >= 2048 and rows <= sm_count // 8
         return SparseMlaProfile(
             family="2cta", split_kv=4 if small_long_grid else 1, gather_issue_warps=1
