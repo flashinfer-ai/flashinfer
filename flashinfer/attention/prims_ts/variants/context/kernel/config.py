@@ -631,6 +631,21 @@ class FmhaConfig:
         )
 
     @property
+    def uses_p_smem_fp8_cadence(self) -> bool:
+        """Paired E4M3 with P in SMEM retires softmax through the interleaved D256
+        cadence, which returns the early tile sum."""
+        return (
+            self.p_smem_fp8_cadence
+            and self.p_in_smem
+            and self.enable_early_tile_sum
+            and self.v_dtype == cutlass.Float8E4M3FN
+            and not self.vc_attention
+            and not self.use_sage_attention
+            and self.exp2_fma_pairs == 0
+            and not self.exp2_packed_f16x2
+        )
+
+    @property
     def uses_d256_fp8_softmax_cadence(self) -> bool:
         """Return whether staged D256 FP8 uses interleaved softmax retirement."""
         return (

@@ -1095,6 +1095,7 @@ def batch_prefill(
         lse_mode=validate_lse_mode(lse_mode)
         if return_lse or lse is not None
         else "none",
+        has_q_offset=geometry.has_q_offset,
     )
     return wrapper.run(
         q,

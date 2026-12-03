@@ -1996,45 +1996,68 @@ def test_attention_ts_context_sm107_defaults_follow_the_path():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
-    ("head_dim", "head_dim_vo"), ((128, 128), (192, 128), (192, 192)), ids=str
+    ("head_dim", "head_dim_vo", "out_bits", "mask_type", "causal_single_kv_tile"),
+    (
+        pytest.param(192, 128, 16, "dense", False, id="mla-dense"),
+        pytest.param(192, 128, 16, "causal", False, id="mla-causal"),
+        pytest.param(128, 128, 16, "causal", False, id="d128"),
+        pytest.param(192, 192, 16, "causal", False, id="d192-symmetric"),
+        pytest.param(192, 128, 8, "causal", False, id="fp8-out"),
+        pytest.param(192, 128, 16, "variable_window", False, id="variable-window"),
+        pytest.param(192, 128, 16, "causal", True, id="single-kv-tile"),
+    ),
 )
-def test_attention_ts_context_sm107_fp8_mla_defaults(head_dim: int, head_dim_vo: int):
-    """SM107 E4M3 MLA context (QK 192, V 128) stages P in SMEM with K=64 UMMA,
-    keeps LDTM.STAT scores scalar, retires softmax through the interleaved cadence
-    and takes 8 K/V stages when causal. Other head dims, symmetric 192/192 plans,
-    16-bit Q/K or V and other GPUs keep their defaults."""
+def test_attention_ts_context_sm107_fp8_mla_defaults(
+    head_dim: int,
+    head_dim_vo: int,
+    out_bits: int,
+    mask_type: str,
+    causal_single_kv_tile: bool,
+):
+    """The SM107 E4M3 MLA route admits only the plans that stage P in SMEM:
+    E4M3 Q/K/V at 192/128 with a 16-bit output, a dense or causal mask and more
+    than one causal K/V tile. It then takes K=64 UMMA for QK and PV, the early
+    S0/S1 token and 8 K/V stages when causal. Other plans and GPUs keep their
+    defaults."""
     device_index = torch.cuda.current_device()
     capability = torch.cuda.get_device_capability()
-    mla = capability == (10, 7) and (head_dim, head_dim_vo) == (192, 128)
-    fp8_v = {"head_dim_vo": head_dim_vo, "pv_bits": 8}
-    assert (
-        context_geometry.default_umma_fp8_k64(
-            device_index, 8, head_dim=head_dim, **fp8_v
-        )
-        is mla
+    route = (
+        capability == (10, 7)
+        and (head_dim, head_dim_vo, out_bits) == (192, 128, 16)
+        and mask_type in ("dense", "causal")
+        and not causal_single_kv_tile
     )
-    for policy in (
-        context_geometry.default_umma_fp8_k64_qk,
-        context_geometry.default_d192_p_in_smem,
-        context_geometry.default_ldtm_stat_scalar_chunks,
-        context_geometry.default_p_smem_fp8_cadence,
-    ):
-        assert policy(device_index, 8, head_dim, **fp8_v) is mla
-        assert policy(device_index, 16, head_dim, **fp8_v) is False
-        assert (
-            policy(device_index, 8, head_dim, head_dim_vo=head_dim_vo, pv_bits=16)
-            is False
-        )
+
+    def mla(**overrides) -> bool:
+        kwargs = {
+            "qk_e4m3": True,
+            "v_e4m3": True,
+            "out_bits": out_bits,
+            "head_dim": head_dim,
+            "head_dim_vo": head_dim_vo,
+            "mask_type": mask_type,
+            "causal_single_kv_tile": causal_single_kv_tile,
+        }
+        kwargs.update(overrides)
+        return context_geometry.is_sm107_fp8_mla_context(device_index, **kwargs)
+
+    assert mla() is route
+    # BF16, MXFP8 or INT8 Q/K, or a 16-bit V.
+    assert mla(qk_e4m3=False) is False
+    assert mla(v_e4m3=False) is False
+    assert (
+        context_geometry.default_umma_fp8_k64(device_index, 8, fp8_mla=route) is route
+    )
     assert context_geometry.default_fp8_psmem_early_token(
-        device_index, 8, head_dim, **fp8_v
-    ) is (mla or capability == (10, 3))
+        device_index, fp8_mla=route
+    ) is (route or capability == (10, 3))
     dense_stages = 6 if capability == (10, 7) else 0
     assert context_geometry.default_kv_ring_stages(
-        device_index, 8, 8, head_dim=head_dim, head_dim_vo=head_dim_vo, causal=True
-    ) == (8 if mla else dense_stages)
+        device_index, 8, 8, fp8_mla=route, causal=True
+    ) == (8 if route else dense_stages)
     assert (
         context_geometry.default_kv_ring_stages(
-            device_index, 8, 8, head_dim=head_dim, head_dim_vo=head_dim_vo, causal=False
+            device_index, 8, 8, fp8_mla=route, causal=False
         )
         == dense_stages
     )
@@ -2042,18 +2065,22 @@ def test_attention_ts_context_sm107_fp8_mla_defaults(head_dim: int, head_dim_vo:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("d192_p_in_smem", (False, True))
+@pytest.mark.parametrize("p_in_smem", (False, True))
 def test_attention_ts_context_sm107_scalar_exp2_is_scoped_to_the_mla_profile(
-    d192_p_in_smem: bool,
+    d192_p_in_smem: bool, p_in_smem: bool
 ):
-    """Only the E4M3 192/128 SMEM-P profile drops the SM107 packed f16x2 exp2. Other
-    8-bit-V plans, such as BF16 Q/K with E4M3 V at 192/128, keep it."""
+    """Only the E4M3 192/128 plans that stage P in SMEM drop the SM107 packed
+    f16x2 exp2. Other 8-bit-V plans keep it: BF16 Q/K with E4M3 V at 192/128, and
+    192/128 plans that keep P in TMEM."""
     cfg = SimpleNamespace(
-        v_dtype=SimpleNamespace(width=8), d192_p_in_smem=d192_p_in_smem
+        v_dtype=SimpleNamespace(width=8),
+        d192_p_in_smem=d192_p_in_smem,
+        p_in_smem=p_in_smem,
     )
     sm107 = torch.cuda.get_device_capability() == (10, 7)
     assert context_geometry.default_exp2_packed_f16x2(
         torch.cuda.current_device(), cfg
-    ) is (sm107 and not d192_p_in_smem)
+    ) is (sm107 and not (d192_p_in_smem and p_in_smem))
 
 
 def test_attention_ts_context_mxfp8_qk_requires_d128():
@@ -2136,7 +2163,15 @@ def test_attention_ts_context_sm107_fp8_mla_default_route(
     )
     assert dict(wrapper.plan_state.policy)["scheduler"] == "static_persistent"
     (kernel_kwargs,) = [kwargs for kwargs in built if "d192_p_in_smem" in kwargs]
-    assert kernel_kwargs["d192_p_in_smem"] is True
+    for flag in (
+        "d192_p_in_smem",
+        "umma_fp8_k64",
+        "umma_fp8_k64_qk",
+        "ldtm_stat_scalar_chunks",
+        "p_smem_fp8_cadence",
+        "fp8_psmem_early_token",
+    ):
+        assert kernel_kwargs[flag] is True, flag
     assert kernel_kwargs["kv_ring_stages"] == (8 if mask_type == "causal" else 6)
     output = _run_wrapper(wrapper, case).float()
     expected = _context_reference(case)
@@ -2148,6 +2183,84 @@ def test_attention_ts_context_sm107_fp8_mla_default_route(
         expected
     ).clamp_min(1e-6)
     assert rel_l2 <= 1e-1
+
+
+@pytest.mark.parametrize(
+    "large_masked_scores", (False, True), ids=("random", "large-masked-scores")
+)
+@_REQUIRES_SM107
+def test_attention_ts_context_sm107_fp8_mla_bottom_right_causal(
+    large_masked_scores: bool,
+):
+    """The SM107 E4M3 192/128 route masks bottom-right causal requests with
+    Sq < Sk at offsets that are not K/V-tile multiples. Large positive scores of
+    masked future keys must not reach the LDTM.STAT row maximum."""
+    torch.manual_seed(1234)
+    # Offsets 343, 135 and 1025 rows; 2125 K/V rows wrap the 8-stage ring.
+    q_lens, k_lens = (257, 65, 1100), (600, 200, 2125)
+    heads = 4
+    q = torch.randn(sum(q_lens), heads, 192, device="cuda")
+    k = torch.randn(sum(k_lens), heads, 192, device="cuda")
+    v = torch.randn(sum(k_lens), heads, 128, device="cuda")
+    if large_masked_scores:
+        # The first request's earliest keys score strongly negative and its
+        # later keys strongly positive, so a masked maximum would underflow
+        # every probability of its first query rows.
+        q.zero_()
+        k.zero_()
+        q[..., 128:] = 16
+        k[..., 128:] = 16
+        k[: k_lens[0] - q_lens[0] + 1, :, 128:] = -16
+    operand_scale = 16
+    q = (q * operand_scale).to(_FP8)
+    k = (k * operand_scale).to(_FP8)
+    v = (v * operand_scale).to(_FP8)
+    softmax_scale = 1 / (math.sqrt(192) * operand_scale**2)
+    output_scale = 0.75 / operand_scale
+    expected = []
+    q_offset = k_offset = 0
+    for nq, nk in zip(q_lens, k_lens, strict=True):
+        qr = q[q_offset : q_offset + nq].float().transpose(0, 1)
+        kr = k[k_offset : k_offset + nk].float().transpose(0, 1)
+        vr = v[k_offset : k_offset + nk].float().transpose(0, 1)
+        scores = (qr @ kr.transpose(-1, -2)) * softmax_scale
+        future = torch.arange(nk, device="cuda")[None, :] > (
+            nk - nq + torch.arange(nq, device="cuda")[:, None]
+        )
+        scores.masked_fill_(future, -torch.inf)
+        expected.append((scores.softmax(-1) @ vr).transpose(0, 1) * output_scale)
+        q_offset += nq
+        k_offset += nk
+    expected = torch.cat(expected)
+    wrapper = BatchPrefillTSWrapper()
+    wrapper.plan(
+        device=q.device,
+        batch_size=len(q_lens),
+        max_q_len=max(q_lens),
+        max_kv_len=max(k_lens),
+        num_qo_heads=heads,
+        num_kv_heads=heads,
+        head_dim=192,
+        head_dim_vo=128,
+        q_dtype=_FP8,
+        k_dtype=_FP8,
+        v_dtype=_FP8,
+        out_dtype=torch.bfloat16,
+        packed_query=True,
+        mask_type="causal",
+        softmax_scale=softmax_scale,
+        output_scale=output_scale,
+    )
+    assert wrapper.plan_state.geometry.has_q_offset
+    assert dict(wrapper.plan_state.policy)["scheduler"] == "static_persistent"
+    qo = torch.tensor(_cumulative(q_lens), device="cuda", dtype=torch.int32)
+    ko = torch.tensor(_cumulative(k_lens), device="cuda", dtype=torch.int32)
+    actual = wrapper.run(q, k, v, qo, ko).float()
+    torch.testing.assert_close(actual, expected, atol=0.13, rtol=0.05)
+    relative_l2 = torch.linalg.vector_norm(
+        actual - expected
+    ) / torch.linalg.vector_norm(expected)
+    assert relative_l2.item() < 0.05
 
 
 def _plan_packed_causal(
@@ -2186,8 +2299,9 @@ def test_attention_ts_context_packed_causal_without_q_offset(head_dim, qkv_dtype
     """has_q_offset=False runs packed Sq == Sk requests on the zero-offset schedule."""
     head_dim_vo = 128
     case = _make_context_case(
-        q_lengths=(384, 129, 256),
-        k_lengths=(384, 129, 256),
+        # The 65-row request has one K/V tile, the shortest packed causal domain.
+        q_lengths=(384, 129, 256, 65),
+        k_lengths=(384, 129, 256, 65),
         num_qo_heads=4,
         num_kv_heads=4,
         qkv_dtype=qkv_dtype,
