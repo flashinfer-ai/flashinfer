@@ -54,11 +54,11 @@ const auto remote_pack_tokens = [&](const uint32_t& first_token, const uint32_t&
                                 lane_idx);
             if constexpr (kSFBytes % sizeof(uint4) == 0) {
               comm::copy_16b_warp(
-                  out_block + sf_block_offset + static_cast<uint64_t>(slot) * kSFBytes,
+                  out_block + remote_sf_offset + static_cast<uint64_t>(slot) * kSFBytes,
                   input_sf_buffer.get_data_buffer(token_idx).get_base_ptr<uint8_t>(), kSFBytes,
                   lane_idx);
             } else {
-              auto* dst_sf = reinterpret_cast<uint32_t*>(out_block + sf_block_offset +
+              auto* dst_sf = reinterpret_cast<uint32_t*>(out_block + remote_sf_offset +
                                                          static_cast<uint64_t>(slot) * kSFBytes);
               const auto* src_sf =
                   input_sf_buffer.get_data_buffer(token_idx).get_base_ptr<uint32_t>();
@@ -66,11 +66,11 @@ const auto remote_pack_tokens = [&](const uint32_t& first_token, const uint32_t&
                 dst_sf[s] = src_sf[s];
             }
             if (lane_idx < kNumTopk) {
-              reinterpret_cast<int64_t*>(out_block + idx_block_offset)[slot * kNumTopk + lane_idx] =
+              reinterpret_cast<int64_t*>(out_block + remote_idx_offset)[slot * kNumTopk + lane_idx] =
                   __ldg(input_topk_idx_buffer.get_base_ptr<int64_t>() + token_idx * kNumTopk +
                         lane_idx);
               reinterpret_cast<float*>(out_block +
-                                       weights_block_offset)[slot * kNumTopk + lane_idx] =
+                                       remote_weights_offset)[slot * kNumTopk + lane_idx] =
                   __ldg(input_topk_weights_buffer.get_base_ptr<float>() + token_idx * kNumTopk +
                         lane_idx);
             }
@@ -89,6 +89,7 @@ const auto remote_pack_tokens = [&](const uint32_t& first_token, const uint32_t&
 const auto remote_list_entry = [&](const uint32_t& token_topk_idx, const uint32_t& expert_idx,
                                    const uint32_t& dst_slot_idx) {
   if constexpr (kNumRemoteNodes > 0) {
+    if (use_compact_remote_put) return;
     const uint32_t node = node_of_expert(expert_idx);
     const uint32_t j = remote_index_of_node(node);
     const uint32_t token_idx = token_topk_idx / kNumTopk;
@@ -98,9 +99,9 @@ const auto remote_list_entry = [&](const uint32_t& token_topk_idx, const uint32_
   }
 };
 
-// SM 0, warp 0, after the index-pass grid sync. Small batches can send the padded input
-// block and header in one put; other paths send rows before the signalled
-// scales, routing, weights, and header.
+// SM 0, warp 0, after the index-pass grid sync. Small batches can send the compact
+// payload in one put; other paths send rows before the signalled scales, routing,
+// weights, and header.
 const auto remote_send = [&]() {
   if constexpr (kNumRemoteNodes > 0) {
     if (sm_idx != 0 or warp_idx != 0) return;
@@ -109,17 +110,23 @@ const auto remote_send = [&]() {
     for (uint32_t j = 0; j < kNumRemoteNodes; ++j) {
       const uint32_t node = node_of_remote_index(j);
       const uint32_t at = remote_links.peers[j].node_at_mirror;
-      auto* header = remote.outbound_header(j);
-      auto* counts = remote.header_expert_counts(header);
       auto* dst_block = static_cast<uint8_t*>(remote.inbox_input_block(at));
       auto* src_block = static_cast<uint8_t*>(remote.outbound_input_block(j));
       const uint32_t num_packed = *remote.packed_token_count(j);
+      if (use_compact_remote_put) {
+        if (lane_idx == 0)
+          reinterpret_cast<uint32_t*>(src_block + remote_ctrl_offset)[0] = num_packed;
+        __syncwarp();
+        io.put_warp(j, dst_block, src_block, compact_remote_put_bytes, lane_idx, true,
+                    remote.inbox_flag(at));
+        continue;
+      }
+      auto* header = remote.outbound_header(j);
+      auto* counts = remote.header_expert_counts(header);
+      // Merge rows + scales/routing/weights + header into one signalled GIN put
+      // only when the outbound row block has no empty padding gap to waste RDMA bandwidth.
       const bool single_input_put =
-          kWeightTileBytes == 8448 && kNumRanks == 16 && kNumNodes == 2 && num_packed > 0 &&
-          num_packed <= kNumMaxTokensPerRank && !io.is_lsa(j) &&
-          ((kNumMaxTokensPerRank == 2 && num_tokens == 1 && num_packed == 1) ||
-           ((kNumMaxTokensPerRank == 4 || kNumMaxTokensPerRank == 8) &&
-            num_tokens == kNumMaxTokensPerRank));
+          num_packed > 0 && num_packed == kNumMaxTokensPerRank && !io.is_lsa(j);
       if (num_packed > 0 && !single_input_put)
         io.put_warp(j, dst_block, src_block, static_cast<uint64_t>(num_packed) * kHidden, lane_idx,
                     false, nullptr);
@@ -143,12 +150,8 @@ const auto remote_send = [&]() {
 };
 
 // Every SM, after the local pull pass: the mirror's publication for every
-// remote source into this node's owners, from the inbox header. The experts of
-// this node are spread over the SMs, and each SM waits for the inbox signal.
-// Per expert the list goes first, then, after a CTA barrier,
-// one thread stores the count and adds it to the owner's remote count sum with
-// a sys-scope release: the owner's task producer and its second pull pass
-// acquire that sum, which orders the list and the count behind it.
+// remote source into this node's owners, from the inbox header (or directly
+// from compact routing ids when `use_compact_remote_put` is active).
 const auto remote_publish_by_proxy = [&]() {
   if constexpr (kNumRemoteNodes > 0) {
     comm::RemoteIO<kNumRemoteNodes> io(remote_links);
@@ -157,6 +160,38 @@ const auto remote_publish_by_proxy = [&]() {
       const uint32_t source_rank = remote_links.peers[j].rank;
       if (thread_idx == 0) io.wait(j, remote.inbox_flag(j), launch_epoch + 1);
       ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+      if (use_compact_remote_put) {
+        const auto* inbox_block = static_cast<const uint8_t*>(remote.inbox_input_block(j));
+        const uint32_t num_packed =
+            reinterpret_cast<const uint32_t*>(inbox_block + remote_ctrl_offset)[0];
+        const auto* inbox_idx = reinterpret_cast<const int64_t*>(inbox_block + remote_idx_offset);
+        for (uint32_t e = sm_idx; e < kNumExpertsPerNode; e += kNumSMs) {
+          if (thread_idx == 0) {
+            const uint32_t expert_idx = my_node * kNumExpertsPerNode + e;
+            const uint32_t owner = expert_idx / kNumExpertsPerRank;
+            const uint32_t local_expert = expert_idx % kNumExpertsPerRank;
+            uint32_t count = 0u;
+            for (uint32_t p = 0; p < num_packed; ++p) {
+              for (uint32_t k = 0; k < kNumTopk; ++k) {
+                const int64_t raw_e = inbox_idx[p * kNumTopk + k];
+                if (raw_e >= 0 && static_cast<uint32_t>(raw_e) == expert_idx) {
+                  *sym_buffer.map(
+                      workspace.get_src_token_topk_idx_ptr(local_expert, source_rank, count),
+                      owner) = p * kNumTopk + k;
+                  ++count;
+                }
+              }
+            }
+            *sym_buffer.map(workspace.get_expert_recv_count_ptr(source_rank, local_expert), owner) =
+                static_cast<uint64_t>(count);
+            ptx::red_add_rel_sys(
+                sym_buffer.map(workspace.get_expert_recv_count_remote_sum_ptr(local_expert), owner),
+                (static_cast<uint64_t>(kNumSMs) << 32) | count);
+          }
+        }
+        ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+        continue;
+      }
       auto* header = remote.inbox_header(j);
       const auto* counts = remote.header_expert_counts(header);
       for (uint32_t e = sm_idx; e < kNumExpertsPerNode; e += kNumSMs) {
@@ -230,10 +265,14 @@ const auto remote_early_return = [&]() {
     constexpr uint32_t kUint4PerRow = kRowBytes / sizeof(uint4);
 #pragma unroll 1
     for (uint32_t j = 0; j < kNumRemoteNodes; ++j) {
+      auto* inbox_block = static_cast<uint8_t*>(remote.inbox_input_block(j));
       auto* header = remote.inbox_header(j);
-      const uint32_t num_packed = remote.header_control(header)[0];
-      const auto* inbox_idx = reinterpret_cast<const int64_t*>(
-          static_cast<uint8_t*>(remote.inbox_input_block(j)) + idx_block_offset);
+      const uint32_t num_packed =
+          use_compact_remote_put
+              ? reinterpret_cast<const uint32_t*>(inbox_block + remote_ctrl_offset)[0]
+              : remote.header_control(header)[0];
+      const auto* inbox_idx =
+          reinterpret_cast<const int64_t*>(inbox_block + remote_idx_offset);
       auto* outbox = static_cast<const uint8_t*>(remote.outbox(j));
       auto* out_rows = static_cast<uint8_t*>(remote.return_outbound(j));
       // One warp per packed token; lanes over 16-byte columns of the row.
@@ -302,7 +341,11 @@ const auto remote_early_return = [&]() {
       comm::RemoteIO<kNumRemoteNodes> io(remote_links);
 #pragma unroll 1
       for (uint32_t j = 0; j < kNumRemoteNodes; ++j) {
-        const uint32_t num_packed = remote.header_control(remote.inbox_header(j))[0];
+        const auto* inbox_block = static_cast<const uint8_t*>(remote.inbox_input_block(j));
+        const uint32_t num_packed =
+            use_compact_remote_put
+                ? reinterpret_cast<const uint32_t*>(inbox_block + remote_ctrl_offset)[0]
+                : remote.header_control(remote.inbox_header(j))[0];
         const uint32_t at = remote_links.peers[j].node_at_mirror;
         io.put_warp(j, remote.return_inbox(at), remote.return_outbound(j),
                     static_cast<uint64_t>(cute::max(num_packed, 1u)) * kRowBytes, lane_idx, true,

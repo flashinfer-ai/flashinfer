@@ -403,14 +403,14 @@ def get_megamoe_sm90_mxfp4_uri(
 ) -> str:
     """Module key of the MXFP4 fused kernel: every compile-time policy, the rank
     width, weight-record format, replica-copy mode and node count."""
-    if weight_tile_bytes not in (8704, 8448, 16384):
-        raise ValueError("unsupported MXFP4 weight-record size")
+    if weight_tile_bytes not in (8704, 8448, 16384, 16512):
+        raise ValueError("unsupported MXFP4/FP8 weight-record size")
     if weight_tile_bytes == 8448 and not plan.rs_swap_ab:
         raise ValueError("compact MXFP4 weights require register-source math")
-    if weight_tile_bytes == 16384 and plan.rs_swap_ab:
-        raise ValueError("predecoded FP8 weights require shared-source math")
-    if in_kernel_weight_copy and (num_nodes > 1 or weight_tile_bytes != 8704):
-        raise ValueError("expert slots require single-node canonical MXFP4 storage")
+    if weight_tile_bytes in (16384, 16512) and plan.rs_swap_ab:
+        raise ValueError("FP8 weights require shared-source math")
+    if in_kernel_weight_copy and weight_tile_bytes not in (8704, 16512):
+        raise ValueError("expert slots require canonical MXFP4 or FP8-block storage")
     uri = get_megamoe_sm90_nvfp4_uri(
         plan,
         num_sms,
@@ -486,27 +486,35 @@ def gen_megamoe_sm90_mxfp4_module(
     )
 
 
-def get_megamoe_sm90_eplb_uri(num_ranks, num_experts, num_redundant_slots) -> str:
+def get_megamoe_sm90_eplb_uri(
+    num_ranks, num_experts, num_redundant_slots, num_nodes: int = 1
+) -> str:
     """Module key of the replica-plan kernels, one per slot geometry."""
-    return f"megamoe_sm90_eplb_r{num_ranks}_e{num_experts}_s{num_redundant_slots}"
+    nodes_suffix = f"_nodes{num_nodes}" if num_nodes > 1 else ""
+    return f"megamoe_sm90_eplb_r{num_ranks}_e{num_experts}_s{num_redundant_slots}{nodes_suffix}"
 
 
 def gen_megamoe_sm90_eplb_module(
-    num_ranks, num_experts, num_redundant_slots
+    num_ranks, num_experts, num_redundant_slots, num_nodes: int = 1
 ) -> JitSpec:
     """Replica-plan kernels of the MXFP4 fused kernel: the logical-to-physical
     remap of the top-k ids and the separate weight copy of the changed redundant
     expert slots. One module per slot geometry."""
     return _gen_fp4_module(
-        get_megamoe_sm90_eplb_uri(num_ranks, num_experts, num_redundant_slots),
+        get_megamoe_sm90_eplb_uri(
+            num_ranks, num_experts, num_redundant_slots, num_nodes=num_nodes
+        ),
         "megamoe_sm90_eplb_config",
         ("megamoe_sm90_eplb.cu",),
         dict(
             num_ranks=num_ranks,
             num_experts=num_experts,
             num_redundant_slots=num_redundant_slots,
+            num_nodes=num_nodes,
         ),
         False,
+        extra_include_paths=[_nccl_paths()[0]] if num_nodes > 1 else (),
+        extra_cuda_cflags=_GIN_PROXY_CFLAGS if num_nodes > 1 else (),
     )
 
 

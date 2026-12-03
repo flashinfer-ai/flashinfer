@@ -59,7 +59,9 @@ from .heuristics import (
     select_mxfp4_fused_plan,
 )
 from .weights import (
+    FP8_BLOCK_TILE_BYTES,
     MXFP4_TILE_BYTES,
+    transform_fp8_block_weights_for_mega_moe,
     transform_mxfp4_weights_for_mega_moe,
     transform_nvfp4_weights_for_mega_moe,
 )
@@ -72,6 +74,8 @@ __all__ = [
     "mxfp4_mega_moe",
     "transform_nvfp4_weights_for_mega_moe",
     "transform_mxfp4_weights_for_mega_moe",
+    "transform_fp8_block_weights_for_mega_moe",
+    "FP8_BLOCK_TILE_BYTES",
     "select_fused_plan",
     "select_mxfp4_fused_plan",
     "FusedPlan",
@@ -609,15 +613,15 @@ def nvfp4_mega_moe(
 
 
 def _mxfp4_weight_tile_bytes(w1, w2):
-    """Identify matching canonical, compact or predecoded weight records."""
+    """Identify matching canonical MXFP4, compact MXFP4, predecoded FP8 or FP8-block weight records."""
     if (
         w1.ndim != 3
         or w2.ndim != 3
         or w1.shape[-1] != w2.shape[-1]
-        or w1.shape[-1] not in (MXFP4_TILE_BYTES, 8448, 16384)
+        or w1.shape[-1] not in (MXFP4_TILE_BYTES, 8448, 16384, FP8_BLOCK_TILE_BYTES)
     ):
         raise ValueError(
-            "MXFP4 weights must use matching 3-D records of 8704, 8448 or 16384 bytes"
+            "MXFP4/FP8 weights must use matching 3-D records of 8704, 8448, 16384 or 16512 bytes"
         )
     return w1.shape[-1]
 
@@ -687,6 +691,8 @@ def mxfp4_mega_moe(
     l1_global_scales: Optional[torch.Tensor] = None,
     l2_global_scales: Optional[torch.Tensor] = None,
     expert_slots: Optional[MegaMoEExpertSlots] = None,
+    force_push_dispatch: Optional[bool] = None,
+    force_no_clean_barrier: Optional[bool] = None,
 ) -> torch.Tensor:
     """Run fused MXFP4 MegaMoE with chunk-major weights and FP8 activations.
 
@@ -741,8 +747,10 @@ def mxfp4_mega_moe(
     m = int(num_tokens if num_tokens is not None else y.shape[0])
     weight_tile_bytes = _mxfp4_weight_tile_bytes(l1_weights, l2_weights)
     if expert_slots is not None:
-        if b.num_nodes > 1 or weight_tile_bytes != MXFP4_TILE_BYTES:
-            raise ValueError("expert slots require single-node canonical MXFP4 storage")
+        if weight_tile_bytes not in (MXFP4_TILE_BYTES, FP8_BLOCK_TILE_BYTES):
+            raise ValueError(
+                "expert slots require canonical MXFP4 or FP8-block storage"
+            )
         # The slots' arena carries the resident scales; an omitted argument
         # must not silently run the kernel without them.
         if l1_global_scales is None:
@@ -771,6 +779,9 @@ def mxfp4_mega_moe(
         m,
         num_logical_experts=None if expert_slots is None else expert_slots.num_experts,
         weight_tile_bytes=weight_tile_bytes,
+        num_nodes=b.num_nodes,
+        force_push_dispatch=force_push_dispatch,
+        force_no_clean_barrier=force_no_clean_barrier,
     )
     entry = "megamoe_sm90_mxfp4_fused"
     # Positional tail of gen_megamoe_sm90_mxfp4_module: in-kernel weight copy,

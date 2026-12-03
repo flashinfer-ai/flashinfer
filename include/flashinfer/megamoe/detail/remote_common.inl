@@ -26,3 +26,34 @@ const int64_t weights_block_offset =
 constexpr uint32_t kSFBytes = kHidden / 32;
 constexpr uint32_t kIdxBytes = kNumTopk * sizeof(int64_t);
 constexpr uint32_t kWeightBytes = kNumTopk * sizeof(float);
+
+// Compact single-put inter-node payload for tiny decode batches (M <= 2) running
+// inside a larger capacity buffer: eliminates both the second GIN put and the
+// sparse `num_experts_per_node * capacity` header_list transfer (measured -2.4 us
+// on V4.1 EP16 M=1; gated to <= 2 because per-expert proxy scan scales with M).
+constexpr uint32_t kCompactPutMaxTokens = 2u;
+const int64_t compact_sf_offset_raw =
+    static_cast<int64_t>(math::align<uint64_t>(static_cast<uint64_t>(num_tokens) * kHidden, 16u));
+const int64_t compact_idx_offset_raw = static_cast<int64_t>(math::align<uint64_t>(
+    static_cast<uint64_t>(compact_sf_offset_raw) + static_cast<uint64_t>(num_tokens) * kSFBytes,
+    16u));
+const int64_t compact_weights_offset_raw = static_cast<int64_t>(math::align<uint64_t>(
+    static_cast<uint64_t>(compact_idx_offset_raw) + static_cast<uint64_t>(num_tokens) * kIdxBytes,
+    16u));
+const int64_t compact_ctrl_offset_raw = static_cast<int64_t>(math::align<uint64_t>(
+    static_cast<uint64_t>(compact_weights_offset_raw) +
+        static_cast<uint64_t>(num_tokens) * kWeightBytes,
+    16u));
+const uint64_t compact_remote_put_bytes =
+    math::align<uint64_t>(static_cast<uint64_t>(compact_ctrl_offset_raw) + 16u, 16u);
+const bool use_compact_remote_put =
+    (kNumRemoteNodes > 0) && (num_tokens <= kCompactPutMaxTokens) &&
+    (kNumMaxTokensPerRank > kCompactPutMaxTokens) &&
+    (compact_remote_put_bytes <= static_cast<uint64_t>(sf_block_offset));
+const int64_t remote_sf_offset =
+    use_compact_remote_put ? compact_sf_offset_raw : sf_block_offset;
+const int64_t remote_idx_offset =
+    use_compact_remote_put ? compact_idx_offset_raw : idx_block_offset;
+const int64_t remote_weights_offset =
+    use_compact_remote_put ? compact_weights_offset_raw : weights_block_offset;
+const int64_t remote_ctrl_offset = compact_ctrl_offset_raw;

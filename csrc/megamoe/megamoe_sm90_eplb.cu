@@ -29,7 +29,9 @@ dim3 remap_grid(int64_t num_tokens, int64_t num_topk, int64_t num_sms) {
 void megamoe_sm90_eplb_plan_and_remap(tvm::ffi::TensorView workspace,
                                       tvm::ffi::Array<int64_t> workspace_ptrs, int64_t rank_idx,
                                       tvm::ffi::TensorView topk_idx, int64_t num_tokens,
-                                      int64_t block_m, int64_t open_gate_blocks, int64_t num_sms) {
+                                      int64_t block_m, int64_t open_gate_blocks, int64_t num_sms,
+                                      int64_t dev_comm_ptr, int64_t ws_window_handle,
+                                      int64_t ws_window_base, int64_t gin_context) {
   TVM_FFI_ICHECK_GE(block_m, 1);
   TVM_FFI_ICHECK_GE(open_gate_blocks, 0);
   (void)detail::eplb_workspace_ptr(workspace, kLayout);  // dtype, size and alignment
@@ -38,12 +40,20 @@ void megamoe_sm90_eplb_plan_and_remap(tvm::ffi::TensorView workspace,
   uint32_t tokens = static_cast<uint32_t>(num_tokens),
            topk = static_cast<uint32_t>(topk_idx.size(1));
   uint32_t bm = static_cast<uint32_t>(block_m), gate = static_cast<uint32_t>(open_gate_blocks);
-  void* args[] = {&sym_ws, &idx, &tokens, &topk, &bm, &gate};
+  const void* dev_comm = reinterpret_cast<const void*>(dev_comm_ptr);
+  void* ws_window = reinterpret_cast<void*>(ws_window_handle);
+  uint32_t gin_ctx = static_cast<uint32_t>(gin_context);
+  if constexpr (cfg::kNumNodes > 1) {
+    TVM_FFI_ICHECK(dev_comm_ptr != 0 and ws_window_handle != 0)
+        << "cross-node EPLB requires an NCCL GIN device communicator and workspace window";
+  }
+  void* args[] = {&sym_ws, &idx, &tokens, &topk, &bm, &gate,
+                  &dev_comm, &ws_window, &ws_window_base, &gin_ctx};
   constexpr uint32_t kSmemBytes = eplb::plan_smem_bytes(
       cfg::kNumRanks, cfg::kNumExperts, cfg::kNumRedundantSlots, cfg::kNumThreads / 32);
   auto* kernel = reinterpret_cast<void*>(
       &eplb::eplb_plan_remap_kernel<cfg::kNumRanks, cfg::kNumExperts, cfg::kNumRedundantSlots,
-                                    cfg::kNumThreads>);
+                                    cfg::kNumThreads, cfg::kNumNodes>);
   TVM_FFI_ICHECK_EQ(
       cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes),
       cudaSuccess)
@@ -73,6 +83,30 @@ void megamoe_sm90_eplb_remap(tvm::ffi::TensorView workspace, tvm::ffi::TensorVie
       cudaLaunchKernel(kernel, remap_grid(num_tokens, topk, num_sms), dim3(cfg::kNumThreads), args,
                        0, get_stream(topk_idx.device())),
       cudaSuccess);
+}
+
+// GPU-side slot placement update (zero host sync, CUDA-graph capturable):
+// diffs `new_slot_expert[R, S]` against stored `slot_expert` and prepares
+// `copy_list` / `remote_send_list` for overlapped in-kernel weight migration.
+void megamoe_sm90_eplb_update_slots(tvm::ffi::TensorView workspace, int64_t rank_idx,
+                                    tvm::ffi::TensorView new_slot_expert) {
+  auto* ws = detail::eplb_workspace_ptr(workspace, kLayout);
+  TVM_FFI_ICHECK_EQ(new_slot_expert.ndim(), 2) << "new_slot_expert must be [num_ranks, S]";
+  TVM_FFI_ICHECK_EQ(new_slot_expert.size(0), cfg::kNumRanks);
+  TVM_FFI_ICHECK_EQ(new_slot_expert.size(1), cfg::kNumRedundantSlots);
+  TVM_FFI_ICHECK(new_slot_expert.is_contiguous()) << "new_slot_expert must be contiguous";
+  TVM_FFI_ICHECK(new_slot_expert.dtype().code == kDLInt && new_slot_expert.dtype().bits == 32)
+      << "new_slot_expert must be int32";
+  TVM_FFI_ICHECK(rank_idx >= 0 && rank_idx < cfg::kNumRanks);
+  uint32_t rank = static_cast<uint32_t>(rank_idx);
+  const int32_t* new_slots = static_cast<const int32_t*>(new_slot_expert.data_ptr());
+  void* args[] = {&ws, &rank, &new_slots};
+  auto* kernel = reinterpret_cast<void*>(
+      &eplb::eplb_update_slots_kernel<cfg::kNumRanks, cfg::kNumExperts, cfg::kNumRedundantSlots,
+                                      cfg::kNumNodes>);
+  TVM_FFI_ICHECK_EQ(cudaLaunchKernel(kernel, dim3(1), dim3(32), args, 0,
+                                     get_stream(new_slot_expert.device())),
+                    cudaSuccess);
 }
 
 // `planes` lists (byte offset, bytes per slot) of every weight plane of the
@@ -108,5 +142,7 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(megamoe_sm90_eplb_plan_and_remap,
                               flashinfer::megamoe::megamoe_sm90_eplb_plan_and_remap);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(megamoe_sm90_eplb_remap,
                               flashinfer::megamoe::megamoe_sm90_eplb_remap);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(megamoe_sm90_eplb_update_slots,
+                              flashinfer::megamoe::megamoe_sm90_eplb_update_slots);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(megamoe_sm90_eplb_copy_weights,
                               flashinfer::megamoe::megamoe_sm90_eplb_copy_weights);

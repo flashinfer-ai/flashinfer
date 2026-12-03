@@ -28,7 +28,7 @@ from ..jit.megamoe import (
 )
 from ._jit import _get_jit_module
 from .heuristics import select_mxfp4_fused_plan
-from .weights import MXFP4_TILE_BYTES
+from .weights import FP8_BLOCK_TILE_BYTES, MXFP4_TILE_BYTES
 
 # Positions in the array `megamoe_sm90_eplb_workspace_layout` returns.
 _WORKSPACE_FIELDS = (
@@ -152,14 +152,28 @@ class MegaMoEExpertSlots:
     l1_global_scales: torch.Tensor
     l2_global_scales: torch.Tensor
 
-    def __init__(self, symm_buffer, num_experts: int, num_redundant_slots: int) -> None:
+    def __init__(
+        self,
+        symm_buffer,
+        num_experts: int,
+        num_redundant_slots: int,
+        *,
+        weight_tile_bytes: int = MXFP4_TILE_BYTES,
+    ) -> None:
         """Allocate the workspace and the weight arena of this rank's slots over the buffer's group."""
         import torch.distributed._symmetric_memory as symm_mem
 
-        b = symm_buffer
-        if b.num_nodes != 1:
+        if weight_tile_bytes not in (MXFP4_TILE_BYTES, FP8_BLOCK_TILE_BYTES):
             raise ValueError(
-                "dynamic expert load balancing currently requires a single node"
+                f"expert slots require weight_tile_bytes in {(MXFP4_TILE_BYTES, FP8_BLOCK_TILE_BYTES)}, "
+                f"got {weight_tile_bytes}"
+            )
+        self.weight_tile_bytes = weight_tile_bytes
+        b = symm_buffer
+        transport = getattr(b, "transport", None)
+        if b.num_nodes > 1 and transport is None:
+            raise ValueError(
+                "cross-node dynamic expert load balancing requires MegaMoENcclTransport"
             )
         group = b.group
         num_ranks = group.size()
@@ -167,6 +181,7 @@ class MegaMoEExpertSlots:
         self.symm_buffer = b
         self.group = group
         self.num_ranks = num_ranks
+        self.num_nodes = b.num_nodes
         self.rank = group.rank()
         self.num_experts = num_experts
         self.num_redundant_slots = num_redundant_slots
@@ -186,7 +201,8 @@ class MegaMoEExpertSlots:
                 f"the in-kernel planner needs {words['plan_smem_bytes']} bytes of shared "
                 f"memory for {num_ranks} ranks x {num_experts} experts, above the SM90 capacity"
             )
-        transport = getattr(b, "transport", None)
+        self._ws_window_handle = 0
+        self._ws_window_base = 0
         if transport is None:
             self.workspace = symm_mem.empty(
                 words["num_words"], dtype=torch.int32, device="cuda"
@@ -194,11 +210,13 @@ class MegaMoEExpertSlots:
             self._workspace_handle = symm_mem.rendezvous(self.workspace, group=group)
             self.workspace.zero_()
         else:
-            window = transport.alloc_window(words["num_words"] * 4)
-            self.workspace = transport.window_tensor(window, torch.int32)[
+            ws_win = transport.alloc_window(words["num_words"] * 4)
+            self.workspace = transport.window_tensor(ws_win, torch.int32)[
                 : words["num_words"]
             ]
-            self._workspace_handle = transport.peer_handle(window)
+            self._workspace_handle = transport.peer_handle(ws_win)
+            self._ws_window_handle = transport.window_handle(ws_win)
+            self._ws_window_base = int(self.workspace.data_ptr())
         E, R, S = num_experts, num_ranks, num_redundant_slots
         self.slot_expert = self._words(words["slot_expert"], (R, S))
         self.copies = self._words(words["copies"], (E, R, 2))
@@ -208,13 +226,15 @@ class MegaMoEExpertSlots:
         self.copy_count = self._words(words["copy_count"], (1,))
         self.copy_done = self._words(words["copy_done"], (S, 2))
         self.plan_generation = self._words(words["plan_generation"], (1,))
+        self._remote_tail_word_start = words["plan_generation"] + 1
 
         # The weight arena: one plane per kernel operand, every plane holding
-        # the H + S local slots contiguously, 256-byte aligned.
+        # the H + S local slots contiguously, 256-byte aligned, followed by
+        # [S][2] uint64_t GIN remote completion signals when multi-node.
         h, ih = b.hidden, b.intermediate_hidden
         planes: Dict[str, Tuple[Tuple[int, ...], torch.dtype]] = {
-            "l1_weights": ((ih * 2 // 128 * (h // 128), MXFP4_TILE_BYTES), torch.uint8),
-            "l2_weights": ((h // 128 * (ih // 128), MXFP4_TILE_BYTES), torch.uint8),
+            "l1_weights": ((ih * 2 // 128 * (h // 128), self.weight_tile_bytes), torch.uint8),
+            "l2_weights": ((h // 128 * (ih // 128), self.weight_tile_bytes), torch.uint8),
             "l1_global_scales": ((), torch.float32),
             "l2_global_scales": ((), torch.float32),
         }
@@ -225,14 +245,21 @@ class MegaMoEExpertSlots:
             offset = (offset + 255) // 256 * 256
             self._planes[name] = (offset, bytes_per_slot)
             offset += bytes_per_slot * self.num_slots_per_rank
+        offset = (offset + 255) // 256 * 256
+        self._arena_remote_done_offset = offset
+        offset += num_redundant_slots * 16
+        self._arena_window_handle = 0
+        self._arena_window_base = 0
         if transport is None:
             self.arena = symm_mem.empty(offset, dtype=torch.uint8, device="cuda")
             self._arena_handle = symm_mem.rendezvous(self.arena, group=group)
             self.arena.zero_()
         else:
-            window = transport.alloc_window(offset)
-            self.arena = transport.window_tensor(window, torch.uint8)[:offset]
-            self._arena_handle = transport.peer_handle(window)
+            arena_win = transport.alloc_window(offset)
+            self.arena = transport.window_tensor(arena_win, torch.uint8)[:offset]
+            self._arena_handle = transport.peer_handle(arena_win)
+            self._arena_window_handle = transport.window_handle(arena_win)
+            self._arena_window_base = int(self.arena.data_ptr())
         self.l1_weights = self._plane_view("l1_weights", *planes["l1_weights"])
         self.l2_weights = self._plane_view("l2_weights", *planes["l2_weights"])
         self.l1_global_scales = self._plane_view(
@@ -245,8 +272,16 @@ class MegaMoEExpertSlots:
         self.l2_global_scales.fill_(1.0)
         self._arena_ptrs = list(self._arena_handle.buffer_ptrs)
         self._workspace_ptrs = list(self._workspace_handle.buffer_ptrs)
+        self._dev_comm_ptr = (
+            transport.dev_comm_pointer if (transport is not None and b.num_nodes > 1) else 0
+        )
+        self._gin_context = 0
         self._module = _get_jit_module(
-            gen_megamoe_sm90_eplb_module, num_ranks, num_experts, num_redundant_slots
+            gen_megamoe_sm90_eplb_module,
+            num_ranks,
+            num_experts,
+            num_redundant_slots,
+            b.num_nodes,
         )
         self._reset_plan()
         group.barrier()
@@ -430,6 +465,50 @@ class MegaMoEExpertSlots:
         self.copy_count.fill_(len(changed))
         return len(changed)
 
+    def update_slot_placement(self, placement: torch.Tensor) -> None:
+        """Update redundant-slot placement directly on GPU (zero host sync, CUDA-graph safe).
+
+        Designed for external routing/placement engines (such as EvenMoE or
+        SGLang's EPLB) that produce both a placement table and already-remapped
+        physical ``topk_idx`` on the GPU, avoiding a second remap and avoiding
+        any host synchronization or extra staging copy.
+
+        Parameters
+        ----------
+        placement : torch.Tensor
+            CUDA int32/int64 tensor in one of three layouts (identical across all ranks):
+            - ``[num_ranks, num_redundant_slots]``: logical expert per redundant slot (-1 if empty).
+            - ``[num_ranks, num_resident_experts + num_redundant_slots]``: full ``physical_to_logical_map``
+              per rank; the trailing ``num_redundant_slots`` columns are extracted automatically.
+            - ``[num_ranks * (num_resident_experts + num_redundant_slots)]``: flat ``physical_to_logical_map``.
+
+        After calling ``update_slot_placement(placement)``, stage the external
+        engine's physical ``topk_idx`` into ``symm_buffer`` and invoke
+        ``mxfp4_mega_moe(..., expert_slots=slots)`` directly to overlap weight
+        migration with resident-expert GEMMs.
+        """
+        if not isinstance(placement, torch.Tensor) or not placement.is_cuda:
+            raise TypeError("placement must be a CUDA tensor")
+        R, S, H = self.num_ranks, self.num_redundant_slots, self.num_resident_experts
+        slots_per_rank = H + S
+        if placement.ndim == 2 and tuple(placement.shape) == (R, S):
+            redundant = placement
+        elif placement.ndim == 2 and tuple(placement.shape) == (R, slots_per_rank):
+            redundant = placement[:, H:]
+        elif placement.ndim == 1 and placement.numel() == R * slots_per_rank:
+            redundant = placement.view(R, slots_per_rank)[:, H:]
+        else:
+            raise ValueError(
+                f"placement shape {tuple(placement.shape)} must be "
+                f"({R}, {S}), ({R}, {slots_per_rank}), or ({R * slots_per_rank},)"
+            )
+        if redundant.dtype not in (torch.int32, torch.int64):
+            raise TypeError("placement must have dtype int32 or int64")
+        new_slots = redundant.to(dtype=torch.int32).contiguous()
+        self._module.megamoe_sm90_eplb_update_slots(
+            self.workspace, self.rank, new_slots
+        )
+
     def block_m(self, num_tokens: int) -> int:
         """Token block size the kernel uses for ``num_tokens``, the unit of the block split."""
         b = self.symm_buffer
@@ -499,6 +578,10 @@ class MegaMoEExpertSlots:
             self.block_m(num_tokens) if block_m is None else block_m,
             open_gate_blocks,
             b.num_sms,
+            self._dev_comm_ptr,
+            self._ws_window_handle,
+            self._ws_window_base,
+            self._gin_context,
         )
 
     def copy_weights(self) -> None:
@@ -539,6 +622,9 @@ class MegaMoEExpertSlots:
             self.num_resident_experts,
             self._plane_specs(("l1_weights", "l1_global_scales")),
             self._plane_specs(("l2_weights", "l2_global_scales")),
+            self._arena_window_handle,
+            self._arena_window_base,
+            self._arena_remote_done_offset,
         )
 
     def _check_kernel_operands(

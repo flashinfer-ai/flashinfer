@@ -191,6 +191,22 @@ struct Workspace {
   CUTLASS_DEVICE
   uint32_t* get_bootstrap_l1_count_ptr() const { return math::advance_ptr<uint32_t>(base, 40u); }
 
+  // [44..63] TailSignal / Cleanup CTA arrival & epoch counters (20 bytes free sector 0)
+  CUTLASS_DEVICE
+  uint32_t* get_tail_cta_arrival_ptr() const { return math::advance_ptr<uint32_t>(base, 44u); }
+
+  CUTLASS_DEVICE
+  uint32_t* get_tail_epoch_ptr() const { return math::advance_ptr<uint32_t>(base, 48u); }
+
+  CUTLASS_DEVICE
+  int* get_tail_signal_ptr() const { return math::advance_ptr<int>(base, 52u); }
+
+  CUTLASS_DEVICE
+  uint32_t* get_clean_cta_arrival_ptr() const { return math::advance_ptr<uint32_t>(base, 56u); }
+
+  CUTLASS_DEVICE
+  uint32_t* get_clean_epoch_ptr() const { return math::advance_ptr<uint32_t>(base, 60u); }
+
   // Counter-based words (second 64 B sector of the signal line, away from the
   // task counters updated by GPU-scope atomics throughout the kernel):
   // [64..67] int push DONE count (monotonic; remote red.release.sys, +1 per rank per launch)
@@ -218,6 +234,10 @@ struct Workspace {
   //          sys-scope release per rank per launch; reset in the cleanup)
   CUTLASS_DEVICE
   int* get_remote_rows_ready_ptr() const { return math::advance_ptr<int>(base, 92u); }
+
+  // [12..15] Cleanup TailSignal word (reuses unused grid_sync slot 3).
+  CUTLASS_DEVICE
+  int* get_clean_signal_ptr() const { return math::advance_ptr<int>(base, 12u); }
 
   CUTLASS_DEVICE
   uint64_t* get_expert_send_count_ptr(const uint32_t& expert_idx = 0) const {

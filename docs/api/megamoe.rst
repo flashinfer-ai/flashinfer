@@ -26,14 +26,17 @@ Buffer and execution
     nvfp4_mega_moe
     mxfp4_mega_moe
 
-Replica plan (MXFP4)
---------------------
+Replica plan (MXFP4 / FP8 block-scale)
+--------------------------------------
 
 Redundant expert slots per rank, the plan tables that route each logical
 expert's token blocks onto its copies, and the weight copy of the slots whose
-expert changed, either as a separate kernel or inside the MXFP4 fused kernel.
-Replica planning and fused weight copies currently require one node and the
-default MXFP4 weight storage.
+expert changed, either as a separate kernel or overlapped inside the fused
+kernel. Supports single-node NVLink and multi-node NCCL GIN with canonical
+MXFP4 (``8704`` B) and native FP8 ``128x128`` block-scale (``16512`` B)
+weights. External routing/placement engines can update slot assignments
+directly on the GPU without host synchronization via
+:meth:`MegaMoEExpertSlots.update_slot_placement`.
 
 .. autosummary::
     :toctree: ../generated
@@ -48,3 +51,4 @@ Weight preparation
 
     transform_nvfp4_weights_for_mega_moe
     transform_mxfp4_weights_for_mega_moe
+    transform_fp8_block_weights_for_mega_moe

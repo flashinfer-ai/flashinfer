@@ -11,10 +11,15 @@ auto combine_load_barriers = utils::PatternVisitor(
 
 uint32_t combine_phase = 0;
 uint32_t load_stage_idx = 0;
+#if defined(FI_MEGAMOE_COMBINE_CTA_PER_TOKEN)
+constexpr bool kCombineOneCtaPerToken = kCtaPerTokenCombine;
+#else
+constexpr bool kCombineOneCtaPerToken = kLocalCombineStripe8;
+#endif
 const uint32_t combine_first_token =
-    kLocalCombineStripe8 ? sm_idx : sm_idx * kNumEpilogueWarps + epilogue_warp_idx;
+    kCombineOneCtaPerToken ? sm_idx : sm_idx * kNumEpilogueWarps + epilogue_warp_idx;
 constexpr uint32_t combine_token_stride =
-    kLocalCombineStripe8 ? kNumSMs : kNumSMs * kNumEpilogueWarps;
+    kCombineOneCtaPerToken ? kNumSMs : kNumSMs * kNumEpilogueWarps;
 for (uint32_t token_idx = combine_first_token; token_idx < num_tokens;
      token_idx += combine_token_stride) {
   const int stored_topk_slot_idx =
@@ -33,21 +38,23 @@ for (uint32_t token_idx = combine_first_token; token_idx < num_tokens;
   const uint32_t total_mask = __ballot_sync(0xffffffff, stored_topk_slot_idx >= 0);
 #endif
 
-  for (uint32_t chunk = kLocalCombineStripe8 ? epilogue_warp_idx : 0u; chunk < kNumChunks;
-       chunk += kLocalCombineStripe8 ? kNumEpilogueWarps : 1u) {
+  for (uint32_t chunk = kCombineOneCtaPerToken ? epilogue_warp_idx : 0u; chunk < kNumChunks;
+       chunk += kCombineOneCtaPerToken ? kNumEpilogueWarps : 1u) {
     const uint32_t chunk_byte_offset = chunk * kNumChunkBytes;
 
     uint32_t mask = total_mask;
+    const uint8_t* stage_src_ptr[2] = {nullptr, nullptr};
     const auto move_mask_and_load = [&](const uint32_t& i) {
       if (mask) {
         const uint32_t slot_idx = __ffs(mask) - 1;
         mask ^= 1 << slot_idx;
+        const auto src_ptr =
+            math::advance_ptr<uint8_t>(combine_token_buffer.get_rank_buffer(slot_idx)
+                                           .get_data_buffer(token_idx)
+                                           .get_base_ptr(),
+                                       chunk_byte_offset);
+        stage_src_ptr[i] = src_ptr;
         if (cute::elect_one_sync()) {
-          const auto src_ptr =
-              math::advance_ptr<uint8_t>(combine_token_buffer.get_rank_buffer(slot_idx)
-                                             .get_data_buffer(token_idx)
-                                             .get_base_ptr(),
-                                         chunk_byte_offset);
           ptx::tma_load_1d(combine_load_buffer[i], src_ptr, combine_load_barriers[i],
                            kNumChunkBytes);
           ptx::mbarrier_arrive_and_set_tx(combine_load_barriers[i], kNumChunkBytes);
@@ -64,6 +71,10 @@ for (uint32_t token_idx = combine_first_token; token_idx < num_tokens;
     while (do_reduce) {
       do_reduce = move_mask_and_load(load_stage_idx ^ 1);
       combine_load_barriers[load_stage_idx]->wait(combine_phase);
+#pragma unroll
+      for (uint32_t off = lane_idx * 128u; off < kNumChunkBytes; off += 32u * 128u) {
+        ptx::discard_l2_128(stage_src_ptr[load_stage_idx] + off);
+      }
 #pragma unroll
       for (uint32_t j = 0; j < kNumUint4PerLane; ++j) {
         const auto uint4_values = combine_load_buffer[load_stage_idx][j * 32 + lane_idx];

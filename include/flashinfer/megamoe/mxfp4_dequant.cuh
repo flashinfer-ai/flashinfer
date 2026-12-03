@@ -148,9 +148,12 @@ FI_MEGAMOE_MXFP4_INLINE void init_scaled_lut(ScaledLut* __restrict__ smem_lut,
     smem_lut[code] = make_scaled_lut(code);
 }
 
-FI_MEGAMOE_MXFP4_INLINE ScaledLut load_scaled_lut(const ScaledLut* __restrict__ smem_lut,
+FI_MEGAMOE_MXFP4_INLINE ScaledLut load_scaled_lut(const ScaledLut* __restrict__ /*smem_lut*/,
                                                   const std::uint32_t scale_ue8m0) {
-  return smem_lut[scale_ue8m0 & 0xffu];
+  // Validated nonzero MXFP4 groups satisfy 122 <= scale_ue8m0 <= 133 (2^-5..2^6).
+  // Byte 0 of x stays 0x00 for every masked exponent so all-zero groups always decode to 0.
+  const std::uint32_t exp = (scale_ue8m0 - 122u) & 15u;
+  return {exp * 0x08080800u + 0x14100800u, exp * 0x08080808u + 0x24201c18u};
 }
 
 // Decode eight packed FP4 nibbles (one uint32) into eight FP8 bytes, using a

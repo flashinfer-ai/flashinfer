@@ -175,7 +175,8 @@ def test_mxfp4_explicit_storage_plans(ep, tile_bytes, tokens):
     assert plan.rs_swap_ab == (tile_bytes == 8448)
     assert plan.block_n == 256 and plan.num_experts_per_wave == 16
     assert plan.swap_ab and plan.use_interleaved_scheduler
-    assert not plan.push_dispatch and not plan.no_clean_barrier
+    assert plan.push_dispatch == (ep == 8 and tokens <= 32)
+    assert plan.no_clean_barrier == (ep == 8 and tokens <= 16)
 
 
 @pytest.mark.cpu_only
@@ -335,10 +336,10 @@ def test_mxfp4_public_api_rejects_mixed_or_malformed_weight_records():
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("nodes,tile_bytes", [(2, 8704), (1, 8448), (1, 16384)])
+@pytest.mark.parametrize("nodes,tile_bytes", [(1, 8448), (1, 16384), (2, 8448), (2, 16384)])
 def test_mxfp4_slots_fail_before_accessing_unsupported_slot_state(nodes, tile_bytes):
     y, w1, w2, buffer = _mxfp4_call_inputs(8, tile_bytes, nodes=nodes)
-    with pytest.raises(ValueError, match="single-node canonical"):
+    with pytest.raises(ValueError, match="canonical MXFP4"):
         megamoe.mxfp4_mega_moe(y, w1, w2, buffer, expert_slots=object())
 
 
@@ -440,14 +441,14 @@ def test_mxfp4_scale_domain_includes_both_endpoints(scale):
 
 
 @pytest.mark.cpu_only
-def test_expert_slots_reject_cross_node_buffer_before_workspace_creation(monkeypatch):
+def test_expert_slots_reject_cross_node_buffer_without_transport(monkeypatch):
     monkeypatch.setattr(
         megamoe.eplb,
         "_get_jit_module",
         lambda *args: pytest.fail("unsupported slots must not build a workspace"),
     )
-    with pytest.raises(ValueError, match="requires a single node"):
-        megamoe.MegaMoEExpertSlots(SimpleNamespace(num_nodes=2), 256, 4)
+    with pytest.raises(ValueError, match="MegaMoENcclTransport"):
+        megamoe.MegaMoEExpertSlots(SimpleNamespace(num_nodes=2, transport=None), 256, 4)
 
 
 def _cpu_replica_plan():
@@ -711,3 +712,18 @@ def test_mxfp4_prepared_rejects_unsafe_geometry(
             tokens,
             weight_tile_bytes=tile_bytes,
         )
+
+
+@pytest.mark.cpu_only
+def test_mxfp4_default_push_dispatch_and_fp8_block_plans():
+    # Single-node EP8 small decode without EPLB defaults to push_dispatch
+    p_push = select_mxfp4_fused_plan(78, 8, 384, 6, 5120, 2304, 16, 1)
+    assert p_push.push_dispatch and p_push.no_clean_barrier
+    # Multi-node EP16 or EPLB disables push_dispatch
+    p_ep16 = select_mxfp4_fused_plan(78, 16, 384, 6, 5120, 2304, 16, 1, num_nodes=2)
+    assert not p_ep16.push_dispatch
+    p_eplb = select_mxfp4_fused_plan(
+        78, 8, 288, 8, 6144, 2048, 64, 16, num_logical_experts=256, weight_tile_bytes=16512
+    )
+    assert not p_eplb.push_dispatch
+    assert p_eplb.block_n == 256

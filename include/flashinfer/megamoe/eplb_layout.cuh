@@ -102,8 +102,23 @@ struct Workspace {
   CUTLASS_HOST_DEVICE constexpr uint32_t plan_generation_offset() const {
     return plan_ready_offset() + 1;
   }
+  // Cross-node GIN histogram arrival flags (uint64_t), double-buffered: [2][kMaxRanks]
+  CUTLASS_HOST_DEVICE constexpr uint32_t remote_hist_flags_offset() const {
+    return math::constexpr_align(plan_generation_offset() + 1, 2u);
+  }
+  // Cross-node changed redundant slots owned by this rank: [R * S] int4 {dst_rank, dst_slot, expert, 0}
+  CUTLASS_HOST_DEVICE constexpr uint32_t remote_send_list_offset() const {
+    return math::constexpr_align(remote_hist_flags_offset() + 4 * kMaxRanks, 4u);
+  }
+  CUTLASS_HOST_DEVICE constexpr uint32_t remote_send_count_offset() const {
+    return remote_send_list_offset() + 4 * num_ranks * num_redundant_slots;
+  }
+  // Monotonic expected remote GIN arrivals per local redundant slot and group: [S][2] uint64_t
+  CUTLASS_HOST_DEVICE constexpr uint32_t remote_copy_expected_offset() const {
+    return math::constexpr_align(remote_send_count_offset() + 1, 2u);
+  }
   CUTLASS_HOST_DEVICE constexpr uint32_t num_words() const {
-    return math::constexpr_align(plan_generation_offset() + 1, 4u);
+    return math::constexpr_align(remote_copy_expected_offset() + 4 * num_redundant_slots, 4u);
   }
 };
 
@@ -162,6 +177,16 @@ struct InKernelCopy {
   uint32_t num_resident_experts;
   uint32_t num_redundant_slots;
   uint32_t num_l1_planes;
+  // Cross-node GIN weight migration (unused when num_nodes == 1).
+  const void* dev_comm;
+  void* arena_window;
+  int64_t arena_window_base;
+  uint32_t gin_context;
+  uint32_t num_local_ranks;
+  uint64_t arena_remote_done_offset;
+  const int4* remote_send_list;
+  int32_t* remote_send_count;
+  const uint64_t* remote_copy_expected;
 };
 
 }  // namespace flashinfer::megamoe::eplb

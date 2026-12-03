@@ -341,6 +341,15 @@ CUTLASS_DEVICE uint32_t atomic_add_acq_rel(const uint32_t* ptr, const uint32_t& 
   return ret;
 }
 
+/// Cache maintenance
+CUTLASS_DEVICE void discard_l2_128(const void* ptr) {
+  asm volatile("discard.global.L2 [%0], 128;" ::"l"(ptr) : "memory");
+}
+
+CUTLASS_DEVICE void prefetch_l2(const void* ptr) {
+  asm volatile("prefetch.global.L2 [%0];" ::"l"(ptr));
+}
+
 /// Prefetch
 
 // ---- from ptx_tma.cuh ----

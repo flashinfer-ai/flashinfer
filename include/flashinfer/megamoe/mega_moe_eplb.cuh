@@ -27,6 +27,13 @@
 #include <flashinfer/megamoe/detail/ptx.cuh>
 #include <flashinfer/megamoe/eplb_layout.cuh>
 
+#if defined(FI_MEGAMOE_WITH_NCCL_GIN)
+#ifndef _CCCL_ATOMIC_UNSAFE_AUTOMATIC_STORAGE
+#define _CCCL_ATOMIC_UNSAFE_AUTOMATIC_STORAGE 1
+#endif
+#include <nccl_device.h>
+#endif
+
 namespace flashinfer::megamoe::eplb {
 
 // Every wait on another CTA or on a peer rank traps after this many SM cycles
@@ -98,6 +105,10 @@ struct PlanGlobals {
   uint32_t* plan_ticket;
   uint32_t* plan_ready;
   uint32_t* plan_generation;
+  uint64_t* remote_hist_flags;
+  int4* remote_send_list;
+  int32_t* remote_send_count;
+  uint64_t* remote_copy_expected;
 
   CUTLASS_DEVICE PlanGlobals(uint32_t* ws_base, const Workspace& layout, const uint32_t& parity) {
     flags = ws_base + layout.flags_offset() + parity * Workspace::kMaxRanks;
@@ -114,6 +125,11 @@ struct PlanGlobals {
     plan_ticket = ws_base + layout.plan_ticket_offset();
     plan_ready = ws_base + layout.plan_ready_offset();
     plan_generation = ws_base + layout.plan_generation_offset();
+    remote_hist_flags = reinterpret_cast<uint64_t*>(ws_base + layout.remote_hist_flags_offset());
+    remote_send_list = reinterpret_cast<int4*>(ws_base + layout.remote_send_list_offset());
+    remote_send_count = reinterpret_cast<int32_t*>(ws_base + layout.remote_send_count_offset());
+    remote_copy_expected =
+        reinterpret_cast<uint64_t*>(ws_base + layout.remote_copy_expected_offset());
   }
 };
 
@@ -174,14 +190,16 @@ CUTLASS_DEVICE void eplb_count_tokens(int32_t* hist_row, int32_t* warp_hist,
 // rank below fresh ones), and the replica collection and the slot assignment
 // scan experts 32 at a time with ballots.
 template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumRedundantSlots,
-          uint32_t kNumThreads>
+          uint32_t kNumThreads, uint32_t kNumNodes = 1>
 CUTLASS_DEVICE void eplb_plan_from_histogram(
     const layout::SymBuffer<kNumRanks>& ws,
     const PlanSmem<kNumRanks, kNumExperts, kNumRedundantSlots, kNumThreads>& sm,
     const PlanGlobals& g, const uint32_t& block_m, const uint32_t& open_gate_blocks,
-    const uint32_t& generation) {
+    const uint32_t& generation, const void* dev_comm = nullptr, void* ws_window = nullptr,
+    const int64_t ws_window_base = 0, const uint32_t gin_context = 0) {
   constexpr uint32_t R = kNumRanks, E = kNumExperts, S = kNumRedundantSlots;
   constexpr uint32_t H = E / R, kNumWarps = kNumThreads / 32;
+  constexpr uint32_t kNumLocalRanks = R / kNumNodes;
   constexpr uint32_t kExpertsPerLane = math::constexpr_ceil_div(H, 32u);
   FI_MEGAMOE_STATIC_ASSERT(kExpertsPerLane <= 32,
                            "Too many resident experts per rank for the tried mask");
@@ -189,20 +207,83 @@ CUTLASS_DEVICE void eplb_plan_from_histogram(
                            "Redundant slots are tracked in a 32-bit mask");
   const uint32_t thread_idx = threadIdx.x, lane = thread_idx & 31, warp_idx = thread_idx >> 5;
   const uint32_t rank = ws.rank_idx;
+  const uint32_t my_node = rank / kNumLocalRanks;
+  const uint32_t local_rank = rank % kNumLocalRanks;
+  const uint32_t node_base = my_node * kNumLocalRanks;
   const uint32_t full = 0xffffffffu;
   auto q_at = [&](const uint32_t& e, const uint32_t& r) -> int32_t& { return sm.q[e * R + r]; };
 
-  // Push the histogram to every rank, then publish this generation.
-  for (uint32_t i = thread_idx; i < R * E; i += kNumThreads) {
-    const uint32_t dst_rank = i / E, e = i % E;
-    *ws.map(g.hist + rank * E + e, dst_rank) = sm.hist[rank * E + e];
-  }
-  __syncthreads();
-  // One lane per peer: a system fence then the flag, issued together (a
-  // serial loop of release stores over NVLink cost about 1 us each).
-  if (thread_idx < R) {
+  if constexpr (kNumNodes == 1) {
+    // Push the histogram to every rank, then publish this generation.
+    for (uint32_t i = thread_idx; i < R * E; i += kNumThreads) {
+      const uint32_t dst_rank = i / E, e = i % E;
+      *ws.map(g.hist + rank * E + e, dst_rank) = sm.hist[rank * E + e];
+    }
+    __syncthreads();
+    // One lane per peer: a system fence then the flag, issued together (a
+    // serial loop of release stores over NVLink cost about 1 us each).
+    if (thread_idx < R) {
+      __threadfence_system();
+      ptx::st_release_sys(ws.map(g.flags + rank, thread_idx), generation);
+    }
+  } else {
+    // Intra-node push of this rank's histogram row (including self).
+    for (uint32_t i = thread_idx; i < kNumLocalRanks * E; i += kNumThreads) {
+      const uint32_t dst_rank = node_base + (i / E), e = i % E;
+      *ws.map(g.hist + rank * E + e, dst_rank) = sm.hist[rank * E + e];
+    }
+    __syncthreads();
     __threadfence_system();
-    ptx::st_release_sys(ws.map(g.flags + rank, thread_idx), generation);
+    if (thread_idx < kNumLocalRanks) {
+      ptx::st_release_sys(ws.map(g.flags + rank, node_base + thread_idx), generation);
+    }
+#if defined(FI_MEGAMOE_WITH_NCCL_GIN)
+    // Mirror GIN put of this rank's histogram row to each remote node's mirror.
+    if (thread_idx == 0) {
+      const auto* dc = static_cast<const ncclDevComm*>(dev_comm);
+      ncclGin gin{*dc, static_cast<int>(gin_context)};
+      const auto win = reinterpret_cast<ncclWindow_t>(ws_window);
+      const size_t row_off =
+          static_cast<size_t>(reinterpret_cast<int64_t>(g.hist + rank * E) - ws_window_base);
+      const size_t flag_off = static_cast<size_t>(
+          reinterpret_cast<int64_t>(g.remote_hist_flags + rank) - ws_window_base);
+      for (uint32_t rn = 0; rn < kNumNodes; ++rn) {
+        if (rn == my_node) continue;
+        const uint32_t mirror = rn * kNumLocalRanks + local_rank;
+        gin.put(ncclTeamWorld(*dc), static_cast<int>(mirror), win, row_off, win, row_off,
+                static_cast<size_t>(E) * sizeof(int32_t),
+                ncclGin_StrongVASignalInc{win, flag_off});
+      }
+    }
+    // Wait for every remote mirror's histogram row, then broadcast it intra-node.
+    for (uint32_t rn = 0; rn < kNumNodes; ++rn) {
+      if (rn == my_node) continue;
+      const uint32_t mirror = rn * kNumLocalRanks + local_rank;
+      if (thread_idx == 0) {
+        const auto* dc = static_cast<const ncclDevComm*>(dev_comm);
+        ncclGin gin{*dc, static_cast<int>(gin_context)};
+        const auto win = reinterpret_cast<ncclWindow_t>(ws_window);
+        const size_t flag_off = static_cast<size_t>(
+            reinterpret_cast<int64_t>(g.remote_hist_flags + mirror) - ws_window_base);
+        gin.waitSignal(ncclCoopThread{}, win, flag_off, static_cast<uint64_t>(generation));
+      }
+      __syncthreads();
+      for (uint32_t i = thread_idx; i < kNumLocalRanks * E; i += kNumThreads) {
+        const uint32_t dst_rank = node_base + (i / E), e = i % E;
+        if (dst_rank != rank) {
+          *ws.map(g.hist + mirror * E + e, dst_rank) = static_cast<int32_t>(
+              ptx::ld_volatile(reinterpret_cast<const uint32_t*>(g.hist + mirror * E + e)));
+        }
+      }
+      __syncthreads();
+      __threadfence_system();
+      if (thread_idx < kNumLocalRanks) {
+        ptx::st_release_sys(ws.map(g.flags + mirror, node_base + thread_idx), generation);
+      }
+    }
+#else
+    FI_MEGAMOE_DEVICE_ASSERT(false and "Cross-node EPLB requires FI_MEGAMOE_WITH_NCCL_GIN");
+#endif
   }
   if (thread_idx < R) {
     const auto start_clock = clock64();
@@ -326,8 +407,16 @@ CUTLASS_DEVICE void eplb_plan_from_histogram(
             if (held) {
               if (v > 0 and (qe > 0 or my_nrep < static_cast<int32_t>(S)))
                 pick = make_key(static_cast<uint32_t>(my_load), lane);
-            } else if (my_load < tau and my_nrep < static_cast<int32_t>(S) and v >= gate) {
-              pick = make_key(0x80000000u | static_cast<uint32_t>(my_load), lane);
+            } else if (my_load < tau and my_nrep < static_cast<int32_t>(S)) {
+              const bool cross_node =
+                  kNumNodes > 1 and (lane / kNumLocalRanks) != (d / kNumLocalRanks);
+              // Cross-node RDMA migration (~19 MB) only pays off above multi-block overload;
+              // intra-node NVLink migration (~42 us) opens at the regular gate.
+              const int32_t eff_gate = cross_node ? (gate > 4 ? gate : 4) : gate;
+              if (v >= eff_gate) {
+                const uint32_t tier = cross_node ? 0x80000000u : 0x40000000u;
+                pick = make_key(tier | static_cast<uint32_t>(my_load), lane);
+              }
             }
           }
           const uint64_t chosen = warp_min_key(pick);
@@ -498,12 +587,38 @@ CUTLASS_DEVICE void eplb_plan_from_histogram(
       const auto e = sm.new_slot[rank * S + s];
       if (e >= 0 and (e != sm.prev_slot[rank * S + s] or ((pending_mask >> s) & 1u))) {
         g.copy_list[count++] = make_int2(static_cast<int32_t>(s), e);
-        // In-kernel weight copy: the MegaMoE kernel counts its CTAs into these.
-        g.copy_done[s * 2] = 0;
-        g.copy_done[s * 2 + 1] = 0;
+        if constexpr (kNumNodes > 1) {
+          const uint32_t resident_rank = static_cast<uint32_t>(e) / H;
+          if (resident_rank / kNumLocalRanks != my_node) {
+            g.remote_copy_expected[s * 2] += 1ull;
+            g.remote_copy_expected[s * 2 + 1] += 1ull;
+          } else {
+            g.copy_done[s * 2] = 0;
+            g.copy_done[s * 2 + 1] = 0;
+          }
+        } else {
+          // In-kernel weight copy: the MegaMoE kernel counts its CTAs into these.
+          g.copy_done[s * 2] = 0;
+          g.copy_done[s * 2 + 1] = 0;
+        }
       }
     }
     *g.copy_count = count;
+    if constexpr (kNumNodes > 1) {
+      int32_t send_count = 0;
+      for (uint32_t dst_r = 0; dst_r < R; ++dst_r) {
+        if (dst_r / kNumLocalRanks == my_node) continue;
+        for (uint32_t s = 0; s < S; ++s) {
+          const auto e = sm.new_slot[dst_r * S + s];
+          if (e >= 0 and static_cast<uint32_t>(e) / H == rank and
+              e != sm.prev_slot[dst_r * S + s]) {
+            g.remote_send_list[send_count++] =
+                make_int4(static_cast<int32_t>(dst_r), static_cast<int32_t>(s), e, 0);
+          }
+        }
+      }
+      *g.remote_send_count = send_count;
+    }
   }
   for (uint32_t i = thread_idx; i < R * S; i += kNumThreads) g.slot_expert[i] = sm.new_slot[i];
   __syncthreads();
@@ -611,11 +726,13 @@ CUTLASS_DEVICE void eplb_remap_share(uint32_t* ws_base, const Workspace& layout,
 // The grid is `min(num_sms, ceil(num_tokens * num_topk / kNumThreads))`.
 // ---------------------------------------------------------------------------
 template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumRedundantSlots,
-          uint32_t kNumThreads>
+          uint32_t kNumThreads, uint32_t kNumNodes = 1>
 CUTLASS_GLOBAL void __launch_bounds__(kNumThreads)
     eplb_plan_remap_kernel(const __grid_constant__ layout::SymBuffer<kNumRanks> ws,
                            int64_t* topk_idx, const uint32_t num_tokens, const uint32_t num_topk,
-                           const uint32_t block_m, const uint32_t open_gate_blocks) {
+                           const uint32_t block_m, const uint32_t open_gate_blocks,
+                           const void* dev_comm, void* ws_window, const int64_t ws_window_base,
+                           const uint32_t gin_context) {
   FI_MEGAMOE_STATIC_ASSERT(kNumRanks <= Workspace::kMaxRanks, "Too many ranks");
   FI_MEGAMOE_STATIC_ASSERT(kNumExperts % kNumRanks == 0, "Experts must divide across ranks");
   constexpr uint32_t R = kNumRanks, E = kNumExperts, S = kNumRedundantSlots;
@@ -655,8 +772,9 @@ CUTLASS_GLOBAL void __launch_bounds__(kNumThreads)
     }
     if (thread_idx == 0) *g.plan_ticket = 0;
     __syncthreads();
-    eplb_plan_from_histogram<R, E, S, kNumThreads>(ws, sm, g, block_m, open_gate_blocks,
-                                                   generation);
+    eplb_plan_from_histogram<R, E, S, kNumThreads, kNumNodes>(
+        ws, sm, g, block_m, open_gate_blocks, generation, dev_comm, ws_window, ws_window_base,
+        gin_context);
     __threadfence();
     __syncthreads();
     if (thread_idx == 0) {
@@ -746,6 +864,71 @@ CUTLASS_DEVICE void eplb_copy_slot_planes(const layout::SymBuffer<kNumRanks>& ar
   }
 }
 
+// External GPU-side placement sync (e.g., EvenMoE / UltraEP / SGLang):
+// Diffs `new_slot_expert[R, S]` against the stored `slot_expert` directly on
+// the GPU (zero host sync, CUDA-graph capturable) and populates `copy_list`,
+// `copy_count`, `copy_done`, and (when multi-node) `remote_send_list` /
+// `remote_copy_expected` so the next `mxfp4_mega_moe(..., expert_slots=slots)`
+// overlaps weight migration with resident GEMMs without a second remap.
+template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumRedundantSlots,
+          uint32_t kNumNodes = 1>
+CUTLASS_GLOBAL void __launch_bounds__(32)
+    eplb_update_slots_kernel(uint32_t* ws_base, const uint32_t rank,
+                             const int32_t* __restrict__ new_slot_expert) {
+  constexpr uint32_t R = kNumRanks, E = kNumExperts, S = kNumRedundantSlots;
+  constexpr uint32_t H = E / R;
+  constexpr uint32_t kNumLocalRanks = R / kNumNodes;
+  constexpr Workspace layout(R, E, S);
+  const PlanGlobals g(ws_base, layout, 0u);
+  const uint32_t my_node = kNumNodes > 1 ? (rank / kNumLocalRanks) : 0u;
+  if (threadIdx.x == 0) {
+    uint32_t pending_mask = 0;
+    const auto prev_count = min(static_cast<uint32_t>(*g.copy_count), S);
+    for (uint32_t i = 0; i < prev_count; ++i)
+      pending_mask |= 1u << static_cast<uint32_t>(g.copy_list[i].x);
+    int32_t count = 0;
+    for (uint32_t s = 0; s < S; ++s) {
+      const auto e = new_slot_expert[rank * S + s];
+      const auto prev_e = g.slot_expert[rank * S + s];
+      if (e >= 0 and (e != prev_e or ((pending_mask >> s) & 1u))) {
+        g.copy_list[count++] = make_int2(static_cast<int32_t>(s), e);
+        if constexpr (kNumNodes > 1) {
+          const uint32_t resident_rank = static_cast<uint32_t>(e) / H;
+          if (resident_rank / kNumLocalRanks != my_node) {
+            g.remote_copy_expected[s * 2] += 1ull;
+            g.remote_copy_expected[s * 2 + 1] += 1ull;
+          } else {
+            g.copy_done[s * 2] = 0;
+            g.copy_done[s * 2 + 1] = 0;
+          }
+        } else {
+          g.copy_done[s * 2] = 0;
+          g.copy_done[s * 2 + 1] = 0;
+        }
+      }
+    }
+    *g.copy_count = count;
+    if constexpr (kNumNodes > 1) {
+      int32_t send_count = 0;
+      for (uint32_t dst_r = 0; dst_r < R; ++dst_r) {
+        if (dst_r / kNumLocalRanks == my_node) continue;
+        for (uint32_t s = 0; s < S; ++s) {
+          const auto e = new_slot_expert[dst_r * S + s];
+          if (e >= 0 and static_cast<uint32_t>(e) / H == rank and
+              e != g.slot_expert[dst_r * S + s]) {
+            g.remote_send_list[send_count++] =
+                make_int4(static_cast<int32_t>(dst_r), static_cast<int32_t>(s), e, 0);
+          }
+        }
+      }
+      *g.remote_send_count = send_count;
+    }
+    *g.plan_generation += 1u;
+  }
+  __syncthreads();
+  for (uint32_t i = threadIdx.x; i < R * S; i += 32) g.slot_expert[i] = new_slot_expert[i];
+}
+
 // Separate weight copy: CTA (x, y) copies a `gridDim.y`-strided share of every
 // plane of listed slot `x` from the resident rank.
 template <uint32_t kNumRanks, uint32_t kNumThreads>
@@ -784,16 +967,79 @@ CUTLASS_DEVICE uint32_t in_kernel_copy_pending_mask(const InKernelCopy<kNumRanks
   return mask;
 }
 
+// Bit `s` set when redundant slot `s` is copied from a remote node over GIN.
+template <uint32_t kNumRanks>
+CUTLASS_DEVICE uint32_t in_kernel_copy_pending_remote_mask(const InKernelCopy<kNumRanks>& fc) {
+  uint32_t mask = 0;
+  const uint32_t my_node = fc.arena.rank_idx / fc.num_local_ranks;
+  const auto count = static_cast<uint32_t>(ptx::ld_volatile(fc.copy_count));
+  for (uint32_t i = 0; i < count and i < fc.num_redundant_slots; ++i) {
+    const auto entry = fc.copy_list[i];
+    const uint32_t resident_rank = static_cast<uint32_t>(entry.y) / fc.num_resident_experts;
+    if (resident_rank / fc.num_local_ranks != my_node) mask |= 1u << static_cast<uint32_t>(entry.x);
+  }
+  return mask;
+}
+
 // This CTA's share of every listed slot, L1 group then L2 group, each group
-// published with one release per slot. `sync` is a barrier over the
-// `kNumThreads` copier threads of this CTA; `thread_idx` indexes them.
-template <uint32_t kNumRanks, uint32_t kNumThreads, typename SyncFn>
+// published with one release per slot. When `kNumNodes > 1`, CTA 0 also issues
+// asynchronous GIN puts for this rank's resident experts needed by remote nodes.
+template <uint32_t kNumRanks, uint32_t kNumThreads, uint32_t kNumNodes = 1, typename SyncFn>
 CUTLASS_DEVICE void in_kernel_copy_share(const InKernelCopy<kNumRanks>& fc, const uint32_t& cta_idx,
                                          const uint32_t& num_ctas, const uint32_t& thread_idx,
                                          SyncFn&& sync) {
+  if constexpr (kNumNodes > 1) {
+#if defined(FI_MEGAMOE_WITH_NCCL_GIN)
+    if (cta_idx == 0 and thread_idx == 0) {
+      const uint32_t send_count =
+          static_cast<uint32_t>(ptx::ld_volatile(fc.remote_send_count));
+      if (send_count > 0u) {
+        const auto* dc = static_cast<const ncclDevComm*>(fc.dev_comm);
+        ncclGin gin{*dc, static_cast<int>(fc.gin_context)};
+        const auto win = reinterpret_cast<ncclWindow_t>(fc.arena_window);
+        const uint32_t my_rank = fc.arena.rank_idx;
+#pragma unroll 1
+        for (uint32_t group = 0; group < 2; ++group) {
+          const uint32_t plane_begin = group == 0 ? 0 : fc.num_l1_planes;
+          const uint32_t plane_end = group == 0 ? fc.num_l1_planes : fc.planes.num_planes;
+#pragma unroll 1
+          for (uint32_t i = 0; i < send_count; ++i) {
+            const int4 req = fc.remote_send_list[i];
+            const int dst_r = req.x;
+            const uint32_t dst_s = static_cast<uint32_t>(req.y);
+            const uint32_t expert = static_cast<uint32_t>(req.z);
+            const uint32_t src_slot = expert - my_rank * fc.num_resident_experts;
+            const uint32_t dst_slot = fc.num_resident_experts + dst_s;
+            const size_t done_off =
+                static_cast<size_t>(fc.arena_remote_done_offset +
+                                    static_cast<uint64_t>(dst_s * 2 + group) * sizeof(uint64_t));
+            for (uint32_t p = plane_begin; p < plane_end; ++p) {
+              const auto& plane = fc.planes.planes[p];
+              const size_t src_off = static_cast<size_t>(
+                  plane.offset + static_cast<uint64_t>(src_slot) * plane.bytes_per_slot);
+              const size_t dst_off = static_cast<size_t>(
+                  plane.offset + static_cast<uint64_t>(dst_slot) * plane.bytes_per_slot);
+              if (p + 1 == plane_end) {
+                gin.put(ncclTeamWorld(*dc), dst_r, win, dst_off, win, src_off, plane.bytes_per_slot,
+                        ncclGin_StrongVASignalInc{win, done_off});
+              } else {
+                gin.put(ncclTeamWorld(*dc), dst_r, win, dst_off, win, src_off,
+                        plane.bytes_per_slot);
+              }
+            }
+          }
+        }
+      }
+    }
+#else
+    FI_MEGAMOE_DEVICE_ASSERT(false and "Cross-node in-kernel copy requires FI_MEGAMOE_WITH_NCCL_GIN");
+#endif
+  }
+
   const auto count =
       min(static_cast<uint32_t>(ptx::ld_volatile(fc.copy_count)), fc.num_redundant_slots);
   if (count == 0) return;
+  const uint32_t my_node = kNumNodes > 1 ? (fc.arena.rank_idx / fc.num_local_ranks) : 0u;
 #pragma unroll 1
   for (uint32_t group = 0; group < 2; ++group) {
     const uint32_t plane_begin = group == 0 ? 0 : fc.num_l1_planes;
@@ -801,6 +1047,10 @@ CUTLASS_DEVICE void in_kernel_copy_share(const InKernelCopy<kNumRanks>& fc, cons
 #pragma unroll 1
     for (uint32_t i = 0; i < count; ++i) {
       const auto entry = fc.copy_list[i];
+      if constexpr (kNumNodes > 1) {
+        const uint32_t resident_rank = static_cast<uint32_t>(entry.y) / fc.num_resident_experts;
+        if (resident_rank / fc.num_local_ranks != my_node) continue;
+      }
       eplb_copy_slot_planes<kNumRanks, kNumThreads>(
           fc.arena, fc.planes, plane_begin, plane_end,
           fc.num_resident_experts + static_cast<uint32_t>(entry.x), static_cast<uint32_t>(entry.y),
@@ -811,8 +1061,14 @@ CUTLASS_DEVICE void in_kernel_copy_share(const InKernelCopy<kNumRanks>& fc, cons
     __threadfence();
     sync();
     if (thread_idx == 0) {
-      for (uint32_t i = 0; i < count; ++i)
-        ptx::red_add_rel(fc.copy_done + static_cast<uint32_t>(fc.copy_list[i].x) * 2 + group, 1u);
+      for (uint32_t i = 0; i < count; ++i) {
+        const auto entry = fc.copy_list[i];
+        if constexpr (kNumNodes > 1) {
+          const uint32_t resident_rank = static_cast<uint32_t>(entry.y) / fc.num_resident_experts;
+          if (resident_rank / fc.num_local_ranks != my_node) continue;
+        }
+        ptx::red_add_rel(fc.copy_done + static_cast<uint32_t>(entry.x) * 2 + group, 1u);
+      }
     }
   }
 }
@@ -826,6 +1082,26 @@ CUTLASS_DEVICE void in_kernel_copy_wait_slot(const uint32_t* counter, const uint
   while (ptx::ld_acq(counter) < num_ctas)
     FI_MEGAMOE_TRAP_ONLY_DEVICE_ASSERT(clock64() - start_clock < kSpinTimeoutCycles);
   asm volatile("fence.proxy.async.global;" ::: "memory");
+}
+
+// Wait until the remote resident rank's GIN put has signalled `arena_remote_done_offset`
+// up to `expected`, then order following async-proxy and global reads after it.
+template <uint32_t kNumRanks>
+CUTLASS_DEVICE void in_kernel_copy_wait_slot_remote(const InKernelCopy<kNumRanks>& fc,
+                                                    const uint32_t& slot, const uint32_t& group) {
+#if defined(FI_MEGAMOE_WITH_NCCL_GIN)
+  const auto* dc = static_cast<const ncclDevComm*>(fc.dev_comm);
+  ncclGin gin{*dc, static_cast<int>(fc.gin_context)};
+  const auto win = reinterpret_cast<ncclWindow_t>(fc.arena_window);
+  const size_t done_off = static_cast<size_t>(
+      fc.arena_remote_done_offset + static_cast<uint64_t>(slot * 2 + group) * sizeof(uint64_t));
+  const uint64_t expected = fc.remote_copy_expected[slot * 2 + group];
+  gin.waitSignal(ncclCoopThread{}, win, done_off, expected);
+  __threadfence_system();
+  asm volatile("fence.proxy.async.global;" ::: "memory");
+#else
+  FI_MEGAMOE_DEVICE_ASSERT(false and "Cross-node in-kernel copy requires FI_MEGAMOE_WITH_NCCL_GIN");
+#endif
 }
 
 }  // namespace flashinfer::megamoe::eplb

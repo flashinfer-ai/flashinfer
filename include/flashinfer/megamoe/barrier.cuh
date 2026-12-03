@@ -90,4 +90,87 @@ CUTLASS_DEVICE void nvlink_barrier(const layout::Workspace& workspace,
   if (sync_epilogue) grid_sync<kNumSMs, kGridSyncIndex>(workspace, sm_idx, thread_idx, sync_scope);
 }
 
+// Last-CTA TailSignal NVLink barrier (eliminates prologue/epilogue grid_syncs).
+// Every CTA reads `epoch_ptr` before taking an arrival ticket; the last CTA
+// resets `arrival_ptr`, advances `epoch_ptr`, and issues one warp-wide
+// sys-scope release to every rank on this node. When `kWaitAllCTAs` is true
+// (combine barrier), all CTAs wait directly on `signal_ptr` in parallel; when
+// false (cleanup barrier), only the last CTA waits so other CTAs retire early.
+// Returns true on warp 0 of the last CTA.
+template <uint32_t kNumRanks, uint32_t kNumSMs, uint32_t kNumThreads, uint32_t kTag,
+          uint32_t kNumLocalRanks = kNumRanks, bool kWaitAllCTAs = true, typename sync_scope_t>
+CUTLASS_DEVICE bool nvlink_tail_barrier(uint32_t* arrival_ptr, uint32_t* epoch_ptr, int* signal_ptr,
+                                        const layout::SymBuffer<kNumRanks>& sym_buffer,
+                                        const uint32_t& thread_idx,
+                                        const sync_scope_t& sync_scope) {
+  FI_MEGAMOE_STATIC_ASSERT(kNumLocalRanks <= 32, "Local ranks must fit in one signalling warp");
+  FI_MEGAMOE_STATIC_ASSERT(kNumLocalRanks <= kNumThreads, "Insufficient threads");
+  FI_MEGAMOE_STATIC_ASSERT(kNumRanks % kNumLocalRanks == 0, "Ranks must split evenly across nodes");
+  const uint32_t local_rank_base = sym_buffer.rank_idx / kNumLocalRanks * kNumLocalRanks;
+
+  const uint32_t epoch = ptx::ld_volatile(epoch_ptr);
+  sync_scope();
+
+  bool is_last = false;
+  if (thread_idx < 32u) {
+    uint32_t arrived = 0u;
+    if (thread_idx == 0u) arrived = ptx::atomic_add_acq_rel(arrival_ptr, 1u);
+    arrived = __shfl_sync(0xffffffff, arrived, 0);
+    is_last = (arrived == kNumSMs - 1u);
+    if (is_last) {
+      if (thread_idx == 0u) {
+        *arrival_ptr = 0u;
+        *epoch_ptr = epoch + 1u;
+      }
+      if (thread_idx < kNumLocalRanks) {
+        ptx::red_add_rel_sys(sym_buffer.map(signal_ptr, local_rank_base + thread_idx), 1);
+      }
+    }
+    __syncwarp();
+  }
+
+  const int target = static_cast<int>((epoch + 1u) * kNumLocalRanks);
+  constexpr int64_t kNumTimeoutCycles = 30ll * 2000000000ll;
+  if constexpr (kWaitAllCTAs) {
+    if (thread_idx == 0u) {
+      const auto start_clock = clock64();
+      while (ptx::ld_volatile(signal_ptr) - target < 0) {
+        if (clock64() - start_clock >= kNumTimeoutCycles) {
+#if defined(FI_MEGAMOE_NVLINK_BARRIER_TRAP_ONLY_TIMEOUT)
+          FI_MEGAMOE_TRAP_ONLY_DEVICE_ASSERT(false and "NVLink tail barrier timeout");
+#else
+          printf("NVLink tail barrier timeout (30s): rank=%d, signal=%d, target=%d, tag=%d\n",
+                 sym_buffer.rank_idx, ptx::ld_volatile(signal_ptr), target, kTag);
+          FI_MEGAMOE_DEVICE_ASSERT(false and "NVLink tail barrier timeout");
+#endif
+        }
+      }
+      while (ptx::ld_acq_sys(signal_ptr) - target < 0) {
+      }
+    }
+    sync_scope();
+  } else {
+    if (thread_idx < 32u && is_last) {
+      if (thread_idx == 0u) {
+        const auto start_clock = clock64();
+        while (ptx::ld_volatile(signal_ptr) - target < 0) {
+          if (clock64() - start_clock >= kNumTimeoutCycles) {
+#if defined(FI_MEGAMOE_NVLINK_BARRIER_TRAP_ONLY_TIMEOUT)
+            FI_MEGAMOE_TRAP_ONLY_DEVICE_ASSERT(false and "NVLink tail barrier timeout");
+#else
+            printf("NVLink tail barrier timeout (30s): rank=%d, signal=%d, target=%d, tag=%d\n",
+                   sym_buffer.rank_idx, ptx::ld_volatile(signal_ptr), target, kTag);
+            FI_MEGAMOE_DEVICE_ASSERT(false and "NVLink tail barrier timeout");
+#endif
+          }
+        }
+        while (ptx::ld_acq_sys(signal_ptr) - target < 0) {
+        }
+      }
+      __syncwarp();
+    }
+  }
+  return is_last;
+}
+
 }  // namespace flashinfer::megamoe::comm

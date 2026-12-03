@@ -17,6 +17,7 @@
 #include <flashinfer/megamoe/detail/common.cuh>
 #include <flashinfer/megamoe/detail/mma_sm90.cuh>
 #include <flashinfer/megamoe/detail/ptx.cuh>
+#include <flashinfer/megamoe/detail/push_dispatch.cuh>
 #include <flashinfer/megamoe/detail/tma_copy.cuh>
 #include <flashinfer/megamoe/layout.cuh>
 #include <flashinfer/megamoe/mega_moe_eplb.cuh>
@@ -178,7 +179,11 @@ template <uint32_t kNumSMs, uint32_t kNumRanks, uint32_t kHidden, uint32_t kInte
           // Nodes the ranks are spread over, node-major. Above one, ranks on other
           // nodes are reached through the inbox and outbox of their mirror rank on
           // this node (GIN puts), see layout::RemoteRegions.
-          uint32_t kNumNodes = 1, uint32_t kWeightTileBytes = 8704>
+          uint32_t kNumNodes = 1, uint32_t kWeightTileBytes = 8704,
+          // Counter-based push dispatch (single-node NVLink): direct push into a
+          // fixed-stride pool eliminates the dispatch routing/pull barriers, and
+          // parity-rotated pools eliminate the post-cleanup NVLink barrier.
+          bool kPushDispatchRequested = false, bool kNoCleanBarrierRequested = false>
 CUTLASS_GLOBAL __launch_bounds__(
     sm90_mxfp4_num_threads(kSwapABRequested, kUseRSOperand, BLOCK_M, kWeightTileBytes),
     1) void sm90_mxfp4_mega_moe_fused_impl(void* y, int* cumulative_local_expert_recv_stats,

@@ -7,8 +7,10 @@
 #include <nccl.h>
 #include <nccl_device.h>
 
+#include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -115,6 +117,15 @@ int64_t megamoe_sm90_transport_create(int64_t comm_pointer, int64_t rank, int64_
   s->world_size = static_cast<int>(world_size);
   s->device = static_cast<int>(device);
   if (gin_contexts > 0) {
+    // Multi-node kernels are compiled with NCCL_GIN_GDAKI_ENABLE=0 (proxy
+    // backend only); reject an explicit non-proxy NCCL_GIN_TYPE early.
+    if (const char* gin_type = std::getenv("NCCL_GIN_TYPE"); gin_type != nullptr && gin_type[0] != '\0') {
+      const std::string val(gin_type);
+      TVM_FFI_ICHECK(val == "2" || val == "proxy" || val == "PROXY")
+          << "MegaMoENcclTransport supports the NCCL GIN proxy backend only "
+             "(set NCCL_GIN_TYPE=2, got NCCL_GIN_TYPE="
+          << val << ")";
+    }
     ncclDevCommRequirements_t requirements = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
     requirements.ginContextCount = static_cast<int>(gin_contexts);
     requirements.ginSignalCount = static_cast<int>(gin_signals > 0 ? gin_signals : 1);

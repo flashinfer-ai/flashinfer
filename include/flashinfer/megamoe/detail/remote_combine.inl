@@ -1,4 +1,5 @@
-constexpr bool kReturnRowCTA = kWeightTileBytes != 8704;
+constexpr bool kReturnLocalJoin = kM4M8Stripe8ReturnLocalJoin || kCtaPerTokenCombine;
+constexpr bool kReturnRowCTA = kWeightTileBytes != 8704 || kReturnLocalJoin;
 
 // Inter-node part of the combine (MXFP4 fused kernel), included inside ROLE 3
 // after the node-local combine barrier. The mirror duty (reduce the outbox rows
@@ -15,7 +16,7 @@ constexpr bool kReturnRowCTA = kWeightTileBytes != 8704;
 
 const auto remote_wait_return = [&]() {
   if constexpr (kNumRemoteNodes > 0) {
-    if ((kM4M8Stripe8ReturnLocalJoin ? (sm_idx < num_tokens && sm_idx < kNumSMs) : sm_idx == 0) &&
+    if ((kReturnLocalJoin ? (sm_idx < num_tokens && sm_idx < kNumSMs) : sm_idx == 0) &&
         epilogue_thread_idx == 0) {
       comm::RemoteIO<kNumRemoteNodes> io(remote_links);
 #pragma unroll 1
@@ -28,7 +29,7 @@ const auto remote_wait_return = [&]() {
       if (cute::elect_one_sync()) ptx::tma_store_wait<0>();
       __syncwarp();
     }
-    if constexpr (kM4M8Stripe8ReturnLocalJoin) {
+    if constexpr (kReturnLocalJoin) {
       // Full TMA completion and this CTA join cover the cross-warp row ownership.
       if (sm_idx < num_tokens && sm_idx < kNumSMs)
         ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);

@@ -46,7 +46,7 @@ void launch(tvm::ffi::TensorView y, tvm::ffi::TensorView symm_buffer,
   TVM_FFI_ICHECK_EQ(l1_weights.size(1),
                     (cfg::kIntermediateHidden * 2 / 128) * (cfg::kHidden / 128));
   TVM_FFI_ICHECK_EQ(l2_weights.size(1), (cfg::kHidden / 128) * (cfg::kIntermediateHidden / 128));
-  if constexpr (cfg::kWeightTileBytes != 8704) {
+  if constexpr (cfg::kWeightTileBytes == 8448 || cfg::kWeightTileBytes == 16384) {
     TVM_FFI_ICHECK(num_tokens == 1 || num_tokens == 4 || num_tokens == 8 || num_tokens == 16 ||
                    num_tokens == 32 || num_tokens == 64 ||
                    (cfg::kNumRanks == 8 &&
@@ -161,9 +161,10 @@ void megamoe_sm90_mxfp4_fused_in_kernel_copy(
     tvm::ffi::Array<int64_t> link_lsa_offsets, int64_t dev_comm_ptr, int64_t window_handle,
     int64_t window_base, int64_t gin_context, tvm::ffi::TensorView eplb_workspace,
     tvm::ffi::TensorView arena, tvm::ffi::Array<int64_t> arena_ptrs, int64_t num_resident_experts,
-    tvm::ffi::Array<int64_t> l1_planes, tvm::ffi::Array<int64_t> l2_planes) {
-  TVM_FFI_ICHECK(cfg::kNumNodes == 1 && cfg::kWeightTileBytes == 8704)
-      << "in-kernel expert copies require canonical weights on one node";
+    tvm::ffi::Array<int64_t> l1_planes, tvm::ffi::Array<int64_t> l2_planes,
+    int64_t arena_window_handle, int64_t arena_window_base, int64_t arena_remote_done_offset) {
+  TVM_FFI_ICHECK(cfg::kWeightTileBytes == 8704 || cfg::kWeightTileBytes == 16512)
+      << "in-kernel expert copies require canonical MXFP4 or FP8-block weights";
   TVM_FFI_ICHECK(cfg::kInKernelWeightCopy)
       << "this module has no in-kernel weight copy; call megamoe_sm90_mxfp4_fused";
   constexpr int64_t kNumExpertsPerRank = cfg::kNumExperts / cfg::kNumRanks;
@@ -190,6 +191,25 @@ void megamoe_sm90_mxfp4_fused_in_kernel_copy(
   in_kernel_copy.copy_done = ws + layout.copy_done_offset();
   in_kernel_copy.num_resident_experts = static_cast<uint32_t>(num_resident_experts);
   in_kernel_copy.num_redundant_slots = static_cast<uint32_t>(num_redundant_slots);
+  if constexpr (cfg::kNumNodes > 1) {
+    TVM_FFI_ICHECK(dev_comm_ptr != 0 and arena_window_handle != 0)
+        << "cross-node in-kernel copy requires NCCL GIN device communicator and arena window";
+    TVM_FFI_ICHECK(arena_remote_done_offset >= 0 and
+                   arena_remote_done_offset + num_redundant_slots * 16 <= arena_bytes)
+        << "arena_remote_done_offset out of bounds";
+    in_kernel_copy.dev_comm = reinterpret_cast<const void*>(dev_comm_ptr);
+    in_kernel_copy.arena_window = reinterpret_cast<void*>(arena_window_handle);
+    in_kernel_copy.arena_window_base = arena_window_base;
+    in_kernel_copy.gin_context = static_cast<uint32_t>(gin_context);
+    in_kernel_copy.num_local_ranks = cfg::kNumRanks / cfg::kNumNodes;
+    in_kernel_copy.arena_remote_done_offset = static_cast<uint64_t>(arena_remote_done_offset);
+    in_kernel_copy.remote_send_list =
+        reinterpret_cast<const int4*>(ws + layout.remote_send_list_offset());
+    in_kernel_copy.remote_send_count =
+        reinterpret_cast<int32_t*>(ws + layout.remote_send_count_offset());
+    in_kernel_copy.remote_copy_expected =
+        reinterpret_cast<const uint64_t*>(ws + layout.remote_copy_expected_offset());
+  }
   launch(y, symm_buffer, symm_buffer_ptrs, rank_idx, l1_weights, l2_weights, offsets, num_tokens,
          cumulative_local_expert_recv_stats, l1_global_scales, l2_global_scales, input_block_ptrs,
          combine_block_ptrs, link_ranks, link_nodes_at_mirror, link_lsa_offsets, dev_comm_ptr,
