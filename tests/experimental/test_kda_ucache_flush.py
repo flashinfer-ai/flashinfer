@@ -1348,6 +1348,77 @@ def test_output_on_another_device_rejected_before_mutation(dtype):
         assert torch.equal(a, b0)
 
 
+def _special_output(kind, dtype, B):
+    """An ``output`` that requires grad (``"rg"``), is a view of a leaf that does
+    (``"rg_view"``) or is an inference tensor (``"inference"``)."""
+    shape = (B, T, H, V)
+    if kind == "rg":
+        return torch.zeros(shape, dtype=dtype, device=DEV, requires_grad=True)
+    if kind == "rg_view":
+        leaf = torch.zeros((B + 1,) + shape[1:], dtype=dtype, device=DEV)
+        return leaf.requires_grad_()[:B]
+    with torch.inference_mode():
+        return torch.zeros(shape, dtype=dtype, device=DEV)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("kind", ["rg", "rg_view", "inference"])
+def test_output_written_in_place_rejected_before_mutation(kind, dtype):
+    """``output`` is written in place, so one that autograd (grad mode on) or inference
+    mode (outside it) would refuse to update raises ``ValueError`` before any launch;
+    without the check the final copy failed after the pool, rings and cursors were
+    updated (a retry would fold twice). bf16 exercises the aliased path, fp32 the copy."""
+    mod = _load_flush()
+    case = list(_make_case(4, [13, 5, 13, 0], seed=97))
+    before = [c.clone() for c in case]
+    out = _special_output(kind, dtype, 4)
+    match = "inference tensor" if kind == "inference" else "requires grad"
+    with torch.enable_grad(), pytest.raises(ValueError, match=match):
+        _call_case(mod, case, output=out)
+    _assert_untouched(case, before)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("kind", ["rg", "rg_view", "inference"])
+def test_output_written_in_place_accepted_in_matching_mode(kind, dtype):
+    """The same outputs work under the mode that allows the in-place write
+    (``torch.no_grad()`` for grad-requiring outputs, ``torch.inference_mode()`` for
+    inference tensors) and give the same result as a plain ``output``."""
+    mod = _load_flush()
+    a = list(_make_case(4, [13, 5, 13, 0], seed=98))
+    b = [c.clone() for c in a]
+    ref_out = torch.zeros((4, T, H, V), dtype=dtype, device=DEV)
+    _call_case(mod, a, output=ref_out)
+    out = _special_output(kind, dtype, 4)
+    ctx = torch.inference_mode() if kind == "inference" else torch.no_grad()
+    with ctx:
+        ret = _call_case(mod, b, output=out)
+        assert ret is out
+        got = out.clone()
+    torch.cuda.synchronize()
+    assert torch.equal(got, ref_out)
+    for x, y in zip(a, b, strict=True):
+        assert torch.equal(x, y)
+
+
+def test_hmma_t4_batch_sized_from_sm_count():
+    """T = 4 with B * H > 5 * SMs: the tma-late schedule with the most CTAs per SM
+    (7 on SM100; capped at 6 with a pinned carveout on SM107, where 7 faulted at
+    launch). Sized from the SM count so every GPU reaches it; each row is checked
+    against the fp32 reference, fold rows included."""
+    _skip_if_not_sm90_or_later()
+    mod = _load_flush()
+    sms = torch.cuda.get_device_properties(DEV).multi_processor_count
+    B = 5 * sms // H + 1
+    assert 5 * sms < B * H and 4 * sms <= B * H  # max-occupancy tma-late build
+    gen = torch.Generator().manual_seed(4096)
+    hist = torch.randint(0, W + 1, (B,), generator=gen).tolist()
+    hist[0], hist[1] = W - 4 + 1, 0  # at least one fold row and one bare row
+    bases = torch.randint(0, RING, (B,), generator=gen).tolist()
+    case = _make_case(B, hist, seed=7000, bases=bases, t=4)
+    _check_case(mod, case, bases, 4, flush_min=W - 4 + 1)
+
+
 def _call_case(mod, case, **kw):
     q, k, v, g, b, A_log, dt_bias, pool, kc, uc, gc, hl, cb, idx = case
     args = dict(

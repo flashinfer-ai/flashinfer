@@ -2509,7 +2509,10 @@ def kda_delta_rule_mtp_ucache_flush(
       UMMA is unavailable.
     - ``output`` (optional): [B, T, H, V] on the inputs' device; any dtype and
       non-overlapping strides (a non-bf16, strided or unaligned ``output`` receives the
-      live rows by copy).
+      live rows by copy). It is written in place, so it must not require grad (nor be a
+      view of a tensor that does) while grad mode is enabled, and an inference tensor
+      is accepted only inside ``torch.inference_mode()``; both are rejected with
+      ``ValueError`` before any launch.
     - ``initial_state_source`` and the rings start at 16-byte-aligned addresses
       (written in place); misaligned read-only inputs are copied.
     - ``flush_min``: an integer.
@@ -2855,6 +2858,18 @@ def kda_delta_rule_mtp_ucache_flush(
             "output must not overlap itself (e.g. an expanded / stride-0 view): the "
             "kernel's rows are copied into it.",
         )
+        _check(
+            not (output.requires_grad and torch.is_grad_enabled()),
+            "output requires grad (or is a view of a tensor that does) and is written "
+            "in place, which autograd forbids while grad mode is enabled; pass a tensor "
+            "that does not require grad or call under torch.no_grad().",
+        )
+        _check(
+            not (output.is_inference() and not torch.is_inference_mode_enabled()),
+            "output is an inference tensor, which can only be written in place inside "
+            "torch.inference_mode(); allocate it outside inference mode or call under "
+            "torch.inference_mode().",
+        )
     _out_aliased = False
     if (
         output is not None
@@ -2863,7 +2878,9 @@ def kda_delta_rule_mtp_ucache_flush(
         and output.is_contiguous()
         and _aligned(output)
     ):
-        out_t = output
+        # same storage; detached because DLPack refuses tensors that require grad (only
+        # reachable under torch.no_grad(), see the check above)
+        out_t = output.detach()
         _out_aliased = True
     else:
         # Padded rows (index -1) are never written by the kernel; callers
@@ -3055,7 +3072,7 @@ def kda_delta_rule_mtp_ucache_flush(
         _live = (initial_state_indices >= 0).view(B, 1, 1, 1)
         output.copy_(torch.where(_live, out_t.to(output.dtype), output))
         return output
-    return out_t
+    return output if _out_aliased else out_t
 
 
 __all__ = [

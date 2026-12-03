@@ -102,6 +102,8 @@ from flashinfer.gdn_kernels.device_target import (
     gdn_device_target,
 )
 
+from . import kda_replay_mtp_umma_persistent as _pz
+
 RING_SLOTS = 32
 RING_MASK = RING_SLOTS - 1
 K_DIM = 128
@@ -1369,15 +1371,31 @@ def _use_persistent(B: int, T: int, H: int, dev: torch.device) -> bool:
         return False
     if _FORCE_PERSISTENT is not None:
         return bool(_FORCE_PERSISTENT)
-    from .kda_replay_mtp_umma_persistent import ctas_per_sm
-
-    slots = (
-        ctas_per_sm(dev) * torch.cuda.get_device_properties(dev).multi_processor_count
-    )
+    slots, rubin = _pz_slots(dev)
     items = B * H
-    if torch.cuda.get_device_capability(dev) == (10, 7):
+    if rubin:
         return T <= 4 and items >= 12 * slots
     return items >= (4 if T <= 6 else 16) * slots
+
+
+_PZ_SLOTS: dict = {}
+
+
+def _pz_slots(dev: torch.device):
+    """(resident persistent CTA slots, is SM107) for ``dev``, cached per device so the
+    eager dispatch does not query device properties on every call. Not cached while the
+    persistent module's _FORCE_CTAS_PER_SM test hook is set."""
+    key = dev.index if dev.index is not None else torch.cuda.current_device()
+    v = _PZ_SLOTS.get(key)
+    if v is None or _pz._FORCE_CTAS_PER_SM is not None:
+        p = torch.cuda.get_device_properties(key)
+        v = (
+            _pz.ctas_per_sm(dev) * p.multi_processor_count,
+            (p.major, p.minor) == (10, 7),
+        )
+        if _pz._FORCE_CTAS_PER_SM is None:
+            _PZ_SLOTS[key] = v
+    return v
 
 
 _SEEDS: dict = {}
@@ -1428,9 +1446,7 @@ def launch_umma(
     T = q.shape[1]
     H = q.shape[2]
     if _use_persistent(q.shape[0], T, H, q.device):
-        from .kda_replay_mtp_umma_persistent import launch_umma_persistent
-
-        launch_umma_persistent(
+        _pz.launch_umma_persistent(
             q,
             k,
             v,
