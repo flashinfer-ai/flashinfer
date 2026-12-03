@@ -384,7 +384,7 @@ def prepare_native_mla_decode(**configuration):
             or not 0 < table.shape[1] * page_size < (1 << 31)
             or table.dtype != torch.int32
             or table.stride(1) != 1
-            or table.stride(0) < table.shape[1]
+            or (b > 1 and table.stride(0) < table.shape[1])
         ):
             raise ValueError(
                 "native page table must be int32 [B,max_pages] with unit column stride"
@@ -425,7 +425,9 @@ def prepare_native_mla_decode(**configuration):
             ):
                 raise ValueError("native TMA rows and batches must not overlap")
         if out.data_ptr() % 16 or any(
-            t.data_ptr() % 4 for t in (lse, table, lengths, causal_seqs) if t is not None
+            t.data_ptr() % 4
+            for t in (lse, table, lengths, causal_seqs)
+            if t is not None
         ):
             raise ValueError("native output or metadata pointer is misaligned")
         for tensor in (q_latent, q_rope, table, out, lse, lengths):

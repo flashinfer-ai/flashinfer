@@ -402,7 +402,12 @@ def test_native_dcp_merge(native, branch, splits, reducer_kind, fp16, out_dtype,
 
     scale = 192**-0.5
     global_lengths = torch.tensor(global_lens, device="cuda", dtype=torch.int32)
-    ref, ref_lse = _reference(q, *paged(keys), scale, 1.0, math.log(2))
+    old_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        ref, ref_lse = _reference(q, *paged(keys), scale, 1.0, math.log(2))
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = old_tf32
     clusters = max(get_max_active_clusters(4), get_max_active_clusters(2) // 2)
     outs, lses = [], []
     for rank in range(cp):
