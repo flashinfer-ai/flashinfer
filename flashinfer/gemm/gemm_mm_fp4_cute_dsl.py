@@ -186,24 +186,28 @@ def _blockscaled_kernel_disk_name(cache_key, batch_size, max_active_clusters):
 
 
 def _mm_mxfp8_use_clc_scheduler(
-    mma_tiler_mn, kernel_m, kernel_n, split_k_slices, sm_count
+    mma_tiler_mn,
+    cluster_shape_mn,
+    kernel_m,
+    kernel_n,
+    split_k_slices,
+    max_active_clusters,
 ):
-    """Whether the SM100 persistent mm_mxfp8 kernel schedules tiles with cluster
-    launch control (CLC) instead of the static persistent scheduler.
-
-    The static scheduler fixes every CTA's tiles at launch, so with more tiles
-    than SMs a CTA that cannot start (its SM is held by a concurrent kernel,
-    e.g. a copy on another stream) delays its whole share. With CLC, running
-    CTAs take the tiles of CTAs that have not launched. At one wave or less
-    both assign one tile per CTA, and static skips the CLC round trips.
-    """
+    """CLC scheduling only when the static scheduler would give a cluster more
+    than one tile: otherwise both give each cluster one tile, and the static one
+    skips the CLC round trips. The CLC grid launches every tile, so its N extent
+    must fit CUDA's grid.y limit. Split-K tactics use their own kernel."""
     if split_k_slices > 1:
         return False
     cta_tile_m = mma_tiler_mn[0] // (2 if mma_tiler_mn[0] == 256 else 1)
-    num_cta_tiles = ((kernel_m + cta_tile_m - 1) // cta_tile_m) * (
-        (kernel_n + mma_tiler_mn[1] - 1) // mma_tiler_mn[1]
-    )
-    return num_cta_tiles > sm_count
+    cluster_m, cluster_n = cluster_shape_mn
+    ctas_m = (kernel_m + cta_tile_m - 1) // cta_tile_m
+    ctas_n = (kernel_n + mma_tiler_mn[1] - 1) // mma_tiler_mn[1]
+    clusters_m = (ctas_m + cluster_m - 1) // cluster_m
+    clusters_n = (ctas_n + cluster_n - 1) // cluster_n
+    if clusters_n * cluster_n > 65535:
+        return False
+    return clusters_m * clusters_n > max_active_clusters
 
 
 def _mm_mxfp8_cache_key(

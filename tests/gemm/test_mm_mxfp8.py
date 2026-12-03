@@ -688,7 +688,8 @@ def test_mm_mxfp8_cute_dsl_sm107(m, n, k, auto_tuning, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "m,n,k", [(4, 6144, 1024), (129, 256, 4096), (2048, 256, 4096)]
+    "m,n,k",
+    [(4, 6144, 1024), (129, 256, 4096), (2048, 256, 4096), (4096, 3072, 1024)],
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_mm_mxfp8_cute_dsl_quantize_pdl_cuda_graph(m, n, k, dtype):
@@ -1241,16 +1242,24 @@ def test_mm_mxfp8_cudnn_runner_declined_graph_has_no_tactics(
 
 
 def test_mm_mxfp8_cute_dsl_clc_scheduler_only_past_one_wave():
-    """CLC scheduling is chosen only when the CTA tiles exceed the SM count."""
+    """CPU-only: CLC scheduling is chosen only when the static scheduler would
+    give a cluster a second tile, and only for grids CUDA can launch."""
+    pytest.importorskip("cutlass")
     from flashinfer.gemm.gemm_mm_fp4_cute_dsl import _mm_mxfp8_use_clc_scheduler
 
-    sms = 148
-    assert not _mm_mxfp8_use_clc_scheduler((128, 128), 128, 3072, 1, sms)
-    assert _mm_mxfp8_use_clc_scheduler((128, 128), 4096, 3072, 1, sms)
-    assert not _mm_mxfp8_use_clc_scheduler((128, 128), 4096, 3072, 2, sms)
-    # A 256-row 2-CTA MMA tile covers two 128-row CTA tiles.
-    assert not _mm_mxfp8_use_clc_scheduler((256, 128), 256, 128 * 74, 1, sms)
-    assert _mm_mxfp8_use_clc_scheduler((256, 128), 256, 128 * 75, 1, sms)
+    def use_clc(tile, cluster, kernel_m, kernel_n, split_k=1):
+        max_active_clusters = 148 // (cluster[0] * cluster[1])
+        return _mm_mxfp8_use_clc_scheduler(
+            tile, cluster, kernel_m, kernel_n, split_k, max_active_clusters
+        )
+
+    assert not use_clc((128, 128), (1, 1), 128, 3072)
+    assert use_clc((128, 128), (1, 1), 4096, 3072)
+    assert not use_clc((128, 128), (1, 1), 4096, 3072, split_k=2)
+    assert not use_clc((256, 128), (2, 1), 128, 128 * 74)
+    assert use_clc((256, 128), (2, 1), 128, 128 * 75)
+    assert use_clc((128, 128), (1, 1), 128, 128 * 65535)
+    assert not use_clc((128, 128), (1, 1), 128, 128 * 65536)
 
 
 @pytest.mark.parametrize(
@@ -1259,9 +1268,14 @@ def test_mm_mxfp8_cute_dsl_clc_scheduler_only_past_one_wave():
 def test_mm_mxfp8_cute_dsl_clc_scheduler_matches_static(monkeypatch, m, n, k):
     """The CLC and static tile schedulers produce bitwise-identical outputs."""
     _skip_if_unsupported("cute-dsl")
+    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)):
+        pytest.skip("the CLC scheduler is part of the SM100/SM103 runner")
+    monkeypatch.setattr(gemm_base, "_CUTE_DSL_MM_MXFP8_KERNEL_CACHE", {})
+    input = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
+    mat2 = torch.randn([n, k], device="cuda", dtype=torch.bfloat16)
     input_mxfp8, mat2_mxfp8, input_descale, mat2_descale = _prepare_mxfp8_tensors(
-        torch.randn([m, k], device="cuda", dtype=torch.bfloat16),
-        torch.randn([n, k], device="cuda", dtype=torch.bfloat16),
+        input,
+        mat2,
         SfLayout.layout_128x4,
         SfLayout.layout_128x4,
         "cute-dsl",
@@ -1282,5 +1296,9 @@ def test_mm_mxfp8_cute_dsl_clc_scheduler_matches_static(monkeypatch, m, n, k):
                 out_dtype=torch.bfloat16,
                 backend="cute-dsl",
             )
-    assert any(key[-1] for _, key in gemm_base._CUTE_DSL_MM_MXFP8_KERNEL_CACHE)
+    assert {key[-1] for _, key in gemm_base._CUTE_DSL_MM_MXFP8_KERNEL_CACHE} == {
+        False,
+        True,
+    }
+    _assert_cosine_similarity(torch.mm(input, mat2.T), outs[True])
     torch.testing.assert_close(outs[True], outs[False], rtol=0, atol=0)

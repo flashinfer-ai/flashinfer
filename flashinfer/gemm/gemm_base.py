@@ -8259,12 +8259,15 @@ def _cute_dsl_gemm_mxfp8_runner(
             sf_n = (kernel_n + 127) // 128
             sf_k = (real_k // sf_vec_size + 3) // 4
 
+            from ..cute_dsl.utils import get_max_active_clusters
+
             use_clc_scheduler = _mm_mxfp8_use_clc_scheduler(
                 mma_tiler_mn,
+                cluster_shape_mn,
                 kernel_m,
                 kernel_n,
                 split_k_slices if is_split_k else 1,
-                get_device_sm_count(a.device),
+                get_max_active_clusters(cluster_shape_mn[0] * cluster_shape_mn[1]),
             )
             cache_key = _mm_mxfp8_cache_key(
                 sf_vec_size,

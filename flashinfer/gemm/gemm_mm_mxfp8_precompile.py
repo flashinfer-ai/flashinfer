@@ -170,13 +170,14 @@ def precompile_mm_mxfp8_tactics(
                 return
             max_clusters = {}
             payloads = {}
-            sm_count = torch.cuda.get_device_properties(
-                device_index
-            ).multi_processor_count
             for tile, cluster, swap, prefetch, slices in tactics:
+                cluster_size = cluster[0] * cluster[1] * slices
+                if cluster_size not in max_clusters:
+                    max_clusters[cluster_size] = get_max_active_clusters(cluster_size)
+                mac = max_clusters[cluster_size]
                 kernel_m, kernel_n = (n, m) if swap else (m, n)
                 clc = _mm_mxfp8_use_clc_scheduler(
-                    tile, kernel_m, kernel_n, slices, sm_count
+                    tile, cluster, kernel_m, kernel_n, slices, mac
                 )
                 key = _mm_mxfp8_cache_key(
                     32,
@@ -191,10 +192,6 @@ def precompile_mm_mxfp8_tactics(
                 )
                 if (device_index, key) in kernel_cache:
                     continue
-                cluster_size = cluster[0] * cluster[1] * slices
-                if cluster_size not in max_clusters:
-                    max_clusters[cluster_size] = get_max_active_clusters(cluster_size)
-                mac = max_clusters[cluster_size]
                 name = _mxfp8_blockscaled_kernel_disk_name(key, 1, mac)
                 spec = JitSpecCuteDsl("mm_mxfp8", name, None, source_hash)
                 if spec.is_compiled:

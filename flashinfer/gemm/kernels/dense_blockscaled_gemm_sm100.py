@@ -212,6 +212,11 @@ class Sm100BlockScaledPersistentDenseGemmKernel(_Sm100BlockScaledGemmCommon):
             b_l2_evict_first (bool): issue the B (and SFB) TMA loads with an L2
                 ``evict_first`` policy (B streamed once, e.g. weights without
                 swap_ab when M fits one tile). Exclusive with b_l2_evict_last.
+            use_clc_scheduler (bool): launch one CTA per tile and let a
+                scheduler warp fetch the next tile with cluster launch control,
+                so CTAs that start late (their SM held by another kernel) leave
+                their tiles to running CTAs. ``False`` keeps the static
+                persistent scheduler, which fixes each CTA's tiles at launch.
         """
 
         self.per_token_alpha = per_token_alpha
@@ -251,10 +256,6 @@ class Sm100BlockScaledPersistentDenseGemmKernel(_Sm100BlockScaledGemmCommon):
         )
         self.mma_warp_id = 4
         self.tma_warp_id = 5
-        # With the CLC scheduler, a scheduler warp takes each next tile from the
-        # hardware (cluster launch control) and publishes it to the other warps,
-        # so CTAs that start late, e.g. behind another kernel holding their SM,
-        # leave their tiles to CTAs that are already running.
         self.use_clc_scheduler = use_clc_scheduler
         self.sched_warp_id = 6
         self.num_tile_info_stage = 1
@@ -1880,8 +1881,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel(_Sm100BlockScaledGemmCommon):
         cta_tile_shape_mnk: Tuple[int, int, int],
         cluster_shape_mn: Tuple[int, int],
     ):
-        """One CTA per output tile; running CTAs take the tiles of CTAs that
-        have not launched yet through cluster launch control."""
+        """Grid of one CTA per output tile for the CLC scheduler."""
         c_shape = cute.slice_(cta_tile_shape_mnk, (None, None, 0))
         gc = cute.zipped_divide(c, tiler=c_shape)
         num_ctas_mnl = gc[(0, (None, None, None))].shape
