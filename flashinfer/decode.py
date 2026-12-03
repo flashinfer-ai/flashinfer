@@ -5932,12 +5932,21 @@ def fast_decode_plan(
     compatible prepared graphs are still reused. The copy-elision below is
     specific to the FA2/FA3 module, not cuDNN's metadata contract.
 
-    A ``batch_invariant=True`` wrapper replans through its own planner: under
-    ``use_cuda_graph=True`` without device readbacks (``global_override_indptr_cpu``
-    is the host copy of ``indptr``, every last-page length is 1 at page size 1,
-    the page indices are not range-checked). A wrapper planned for a low-bit KV
-    cache restates ``kv_data_type`` here and keeps the ``use_token_head_sf`` and
-    ``v_sf_swizzled`` of its last plan, which this function has no argument for.
+    A ``batch_invariant=True`` wrapper replans through its own planner. Under
+    ``use_cuda_graph=True`` the page indices are not range-checked, and what the
+    replan reads from the device depends on where the other metadata is.
+    ``indptr`` on the device is copied to the host at every page size unless
+    ``global_override_indptr_cpu``, its host copy, is given. ``last_page_len``
+    on the device is copied to the host from page size 2 up, with or without
+    ``global_override_indptr_cpu``, and is not read at page size 1 (a request's
+    key count is then its page count, so a request without keys has no page);
+    ``last_page_len`` on the host is read at every page size. The replan is free
+    of device readbacks with ``global_override_indptr_cpu`` given and either
+    page size 1 or ``last_page_len`` on the host.
+
+    A wrapper planned for a low-bit KV cache restates ``kv_data_type`` here and
+    keeps the ``use_token_head_sf`` and ``v_sf_swizzled`` of its last plan, which
+    this function has no argument for.
 
     Outside CUDA graphs, ``indptr``, ``indices`` and ``last_page_len`` become the
     wrapper's buffers without copying, so they must already be on the wrapper's
