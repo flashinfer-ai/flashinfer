@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""H100 paged auto must preserve native schedules and retained cuDNN graphs."""
+"""H100 / H200 paged auto must preserve native schedules and retained cuDNN graphs."""
 
 from itertools import accumulate
 
@@ -556,3 +556,58 @@ def test_hopper_work_boundary_preserves_captures(
             check(nk, scale)
         stream.synchronize()
     graph.reset()
+
+
+@pytest.mark.parametrize("nk", [32769, 131072])
+@pytest.mark.parametrize("layout,page", [("HND", 16), ("NHD", 64)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_hopper_long_keys_route_to_cudnn_and_match_fa3(dtype, layout, page, nk):
+    if not torch.cuda.is_available():
+        pytest.skip("requires H100 or H200")
+    p = torch.cuda.get_device_properties(0)
+    if (
+        p.name not in ("NVIDIA H100 80GB HBM3", "NVIDIA H200")
+        or p.multi_processor_count != 132
+    ):
+        pytest.skip("requires the qualified H100 80GB HBM3 or H200 target")
+    if not fp._cudnn_supports_paged_auto():
+        pytest.skip("requires the qualified cuDNN paged runtime")
+    torch.manual_seed(0)
+    qs, ks, hq, hk, d = [1024, 129], [nk, 4096], 16, 4, 256
+    pages = [(n + page - 1) // page for n in ks]
+    pageptr = torch.tensor([0, *accumulate(pages)], dtype=torch.int32)
+    indices = torch.randperm(sum(pages), dtype=torch.int32).cuda()
+    last = torch.tensor(
+        [n - (m - 1) * page for n, m in zip(ks, pages, strict=True)], dtype=torch.int32
+    )
+    qptr = torch.tensor([0, *accumulate(qs)], dtype=torch.int32)
+    q = torch.randn(sum(qs), hq, d, dtype=dtype, device="cuda")
+    kv = cache_layout(
+        torch.randn(sum(pages), 2, hk, page, d, dtype=dtype, device="cuda"), layout
+    )
+    outs = {}
+    for backend in ("auto", "fa3"):
+        w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            torch.empty(256 << 20, dtype=torch.uint8, device="cuda"),
+            layout,
+            backend=backend,
+        )
+        w.plan(
+            qptr,
+            pageptr,
+            indices,
+            last,
+            hq,
+            hk,
+            d,
+            page,
+            causal=True,
+            q_data_type=dtype,
+            seq_lens=torch.tensor(ks, dtype=torch.int32),
+            max_token_per_sequence=max(qs),
+            max_sequence_kv=nk,
+        )
+        assert w._backend == ("cudnn" if backend == "auto" else "fa3")
+        outs[backend] = w.run(q, (kv[:, 0], kv[:, 1]))
+    tol = 0.002 if dtype == torch.float16 else 0.01
+    torch.testing.assert_close(outs["auto"], outs["fa3"], atol=tol, rtol=tol)
