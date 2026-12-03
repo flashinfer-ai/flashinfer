@@ -612,9 +612,9 @@ class _AutoTopKPlan:
             self._cand_name = "cutedsl"
 
     def _make_cutedsl(self):
-        from ..experimental.attn_scores import _continuous_plan_type
+        from ..experimental.attn_scores import _continuous_plan_factory
 
-        return _continuous_plan_type("cutedsl")(**self._options)
+        return _continuous_plan_factory("cutedsl")(**self._options)
 
     @property
     def resolved_backend(self):
@@ -748,10 +748,43 @@ class _AutoTopKPlan:
             raise RuntimeError("auto: plan must run before this call")
         return self._active
 
-    def run(self, q, weights, k, *, k_scale, out=None, q_scale=None):
+    def plan_ranges(self, starts, ends, **kw):
+        if self.resolved_backend == "specialized":
+            # Range plans are outside the specialized packed full-prefill
+            # surface, so cutedsl serves them. Build and prepare the
+            # replacement before publishing it; a failure leaves the router
+            # unchanged. Cutedsl is terminal, as in plan().
+            replacement = self._make_cutedsl()
+            for k, k_scale in self._bindings:
+                replacement.prepare_pool(k, k_scale=k_scale)
+            out = replacement.plan_ranges(starts, ends, **kw)
+            if self._active is not None:
+                # captured graphs may hold addresses into its tensors
+                self._retired.append(self._active)
+            self._demote_reason = "plan_ranges is served by cutedsl"
+            self._cand, self._cand_name = replacement, "cutedsl"
+            self._active, self._active_name = replacement, "cutedsl"
+            self._bindings = []
+            self._last_plan = None
+            return out
+        out = self._cand.plan_ranges(starts, ends, **kw)
+        self._active, self._active_name = self._cand, "cutedsl"
+        return out
+
+    def run(
+        self, q, weights, k, *, k_scale, out=None, q_scale=None, candidate_blocks=None
+    ):
         plan_ = self._resolved()
         if self._active_name != "specialized":
-            return plan_.run(q, weights, k, k_scale=k_scale, out=out, q_scale=q_scale)
+            return plan_.run(
+                q,
+                weights,
+                k,
+                k_scale=k_scale,
+                out=out,
+                q_scale=q_scale,
+                candidate_blocks=candidate_blocks,
+            )
         if not self._declared and plan_._is_capturing():
             raise RuntimeError(
                 "auto: refusing to capture the specialized backend. Its "
@@ -766,14 +799,28 @@ class _AutoTopKPlan:
         from .mqa_topk_specialized import ContractViolation
 
         try:
-            return plan_.run(q, weights, k, k_scale=k_scale, out=out, q_scale=q_scale)
+            return plan_.run(
+                q,
+                weights,
+                k,
+                k_scale=k_scale,
+                out=out,
+                q_scale=q_scale,
+                candidate_blocks=candidate_blocks,
+            )
         except ContractViolation as e:
             # an eager call with values the common contract serves: fall
             # back to cutedsl and serve the call (ContractViolation is only
             # raised outside capture)
             self._demote_active(str(e))
             return self._active.run(
-                q, weights, k, k_scale=k_scale, out=out, q_scale=q_scale
+                q,
+                weights,
+                k,
+                k_scale=k_scale,
+                out=out,
+                q_scale=q_scale,
+                candidate_blocks=candidate_blocks,
             )
 
     def clear_pools(self):
@@ -792,6 +839,18 @@ class _AutoTopKPlan:
             # invalidate them, so expose them for staging the first plan
             return self._cand.input_buffers()
         return self._resolved().input_buffers()
+
+    @property
+    def candidate_blocks(self):
+        return (self._active or self._cand).candidate_blocks
+
+    @property
+    def candidate_valid_lens(self):
+        return (self._active or self._cand).candidate_valid_lens
+
+    @property
+    def top_k(self):
+        return (self._active or self._cand).top_k
 
     @property
     def math_mode(self):

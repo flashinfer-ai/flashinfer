@@ -149,6 +149,10 @@ class SpecializedTopKPlan:
         logits_dtype,
         weights_dtype,
         model_config,
+        publish_candidate_blocks=False,
+        candidate_capacity=0,
+        deterministic=False,
+        sort=False,
     ):
         # Environment gates mirror the functional entry's dispatch guards,
         # applied at construction so an unservable environment fails here --
@@ -188,6 +192,17 @@ class SpecializedTopKPlan:
             "backend='specialized' supports fp32 logits and weights",
         )
         _require(model_config is None, "backend='specialized' takes model_config=None")
+        # Wrapper options this kernel has not been validated for are refused
+        # (backend="auto" then serves the configuration with cutedsl).
+        _require(
+            not publish_candidate_blocks and candidate_capacity == 0,
+            "backend='specialized' neither publishes nor consumes candidate blocks",
+        )
+        _require(
+            not deterministic and not sort,
+            "backend='specialized' supports deterministic=False and sort=False",
+        )
+        self.top_k = _TOPK
         self._device = (
             _dev
             if _dev.index is not None
@@ -408,8 +423,28 @@ class SpecializedTopKPlan:
         )
         self._commit_plan(state)
 
-    def run(self, q, weights, k, *, k_scale, out=None, q_scale=None):
+    def plan_ranges(self, starts, ends, *, qo_indptr=None, physical_kv_indptr=None):
+        raise ValueError(
+            "backend='specialized' plans from packed prefixes; plan_ranges is "
+            "unsupported"
+        )
+
+    @property
+    def candidate_blocks(self):
+        raise ValueError("backend='specialized' publishes no candidate blocks")
+
+    @property
+    def candidate_valid_lens(self):
+        raise ValueError("backend='specialized' publishes no candidate blocks")
+
+    def run(
+        self, q, weights, k, *, k_scale, out=None, q_scale=None, candidate_blocks=None
+    ):
         _require(self._state is not None, "plan must run before run")
+        _require(
+            candidate_blocks is None,
+            "backend='specialized' does not consume candidate blocks",
+        )
         _require(q_scale is None, "q_scale must be None for FP8")
         st = self._state
         t = st["T"]
