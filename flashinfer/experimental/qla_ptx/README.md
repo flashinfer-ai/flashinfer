@@ -32,7 +32,7 @@ Use public CUPTI Python >=13; CUDA-event fallback is not a qualified timing.
 All conversion, selection and output/state work is inside the measured call.
 Numerical references, inputs, compilation and startup are outside timing.
 
-Integrated measurement: **1.209x geometric mean** across all 120
+Integrated measurement: **1.211x geometric mean** across all 120
 official configurations, 81 faster and 39 at parity or slower.
 See `benchmarks/results/qla_ptx.json` for raw samples and numerical errors and
 `benchmarks/results/qla_ptx.md` for every absolute before/after latency.
