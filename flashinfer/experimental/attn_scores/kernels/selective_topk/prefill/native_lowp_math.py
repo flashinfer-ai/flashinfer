@@ -14,6 +14,8 @@
 FP32 dot products are rounded at ReLU, each multiply-add, and the balanced
 four-chain reduction. FP8 FP16 helpers also apply the fixed QK/weight
 rebalance. These are separate numerical contracts from FP32 head math.
+With FP16 QK accumulation the dots arrive as FP16 and the filter multiplies
+its Q tiles by 2**-9 first (e4m3x4_shift9).
 """
 
 import cutlass
@@ -157,6 +159,22 @@ def native_sum_fp32(dtype, packed, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def native_sum_fp32_halves(packed, *, loc=None, ip=None):
+    # Same value as native_sum_fp32(Float16, packed): the two FP16 halves are added in FP16 (round to nearest) and
+    # the result is widened exactly to FP32. Written as a scalar half add, which needs no byte permute.
+    r = llvm.inline_asm(
+        cutlass.Float32.mlir_type,
+        [cutlass.Uint32(packed).ir_value(loc=loc, ip=ip)],
+        "{ .reg .b16 lo, hi, s; mov.b32 {lo, hi}, $1; add.rn.f16 s, lo, hi; cvt.f32.f16 $0, s; }",
+        "=f,r",
+        has_side_effects=False,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Float32(r)
+
+
+@dsl_user_op
 def native_fp8_pack(dtype, a, b, *, loc=None, ip=None):
     # FP8 E4M3FN, D=128: max |QK| is 128*448**2. The smallest
     # power-of-two divisor fitting that bound in FP16 is 512. Rebalance
@@ -244,3 +262,37 @@ def native_bf16_pair_sum_fp32(a0, a1, b0, b1, *, broadcast=False, loc=None, ip=N
         )
         for i in range(2)
     )
+
+
+@dsl_user_op
+def e4m3x4_shift9(a, *, loc=None, ip=None):
+    # Four packed E4M3 values times 2**-9: unpack to FP16 pairs (exact), scale (exact in FP16), repack to E4M3
+    # (round to nearest even; values below 2**-6 land on the subnormal grid). A NaN stays NaN (positive).
+    r = llvm.inline_asm(
+        cutlass.Uint32.mlir_type,
+        [cutlass.Uint32(a).ir_value(loc=loc, ip=ip)],
+        "{ .reg .b16 lo, hi; .reg .b32 x, y, s; mov.b32 {lo, hi}, $1; "
+        "cvt.rn.f16x2.e4m3x2 x, lo; cvt.rn.f16x2.e4m3x2 y, hi; "
+        "mov.b32 s, 0x18001800; mul.rn.f16x2 x, x, s; mul.rn.f16x2 y, y, s; "
+        "cvt.rn.satfinite.e4m3x2.f16x2 lo, x; cvt.rn.satfinite.e4m3x2.f16x2 hi, y; mov.b32 $0, {lo, hi}; }",
+        "=r,r",
+        has_side_effects=False,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Uint32(r)
+
+
+@dsl_user_op
+def half2_relu(a, *, loc=None, ip=None):
+    # ReLU on two packed FP16 lanes read directly from FP16 MMA accumulators. A NaN lane stays NaN.
+    r = llvm.inline_asm(
+        cutlass.Uint32.mlir_type,
+        [cutlass.Uint32(a).ir_value(loc=loc, ip=ip)],
+        "{ .reg .b32 z; mov.b32 z, 0; max.NaN.f16x2 $0, $1, z; }",
+        "=r,r",
+        has_side_effects=False,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Uint32(r)

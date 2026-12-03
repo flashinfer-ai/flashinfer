@@ -113,6 +113,7 @@ class ThrowawayTopK:
         chunk_rows=256,
         pdl=True,
         math_mode="relu_strict",
+        acc_dtype=torch.float32,
         out=None,
         _score_ends=None,
         _validate_numerics=True,
@@ -157,13 +158,21 @@ class ThrowawayTopK:
             raise ValueError("Q and K encodings must match")
         m, n = q.shape[0], k.shape[0]
         heads = q.shape[1]
-        from ...._selective_math_policy import validate_math_mode
+        from ...._selective_math_policy import validate_acc_dtype, validate_math_mode
 
         math_mode = validate_math_mode(
             math_mode,
             qkv_dtype=self.qkv_dtype,
             num_heads=heads,
             logits_dtype=logits_dtype,
+        )
+        acc_dtype = validate_acc_dtype(
+            acc_dtype,
+            math_mode,
+            qkv_dtype=self.qkv_dtype,
+            num_heads=heads,
+            logits_dtype=logits_dtype,
+            top_k=top_k,
         )
         native_bf16 = math_mode == "native_bf16"
         native_fp16 = math_mode == "native_fp16"
@@ -1005,7 +1014,27 @@ class ThrowawayTopK:
             and n % 128 == 0
             and sm100
         )
+        # acc_dtype=torch.float16: the filter (K2) accumulates in FP16 and is fp8_safe_filter, not the shared-FP8 one.
+        # The sampler, the recovery and the dense H64 filter of at most 32 * top_k keys (dsv32_short) keep FP32.
+        dsv32_short = heads == 64 and top_k == 2048 and n <= 32 * top_k
+        fp16_acc = acc_dtype == torch.float16 and not dsv32_short
+        if fp16_acc:
+            shared_fp8_queries = False
         self.shared_fp8_queries = shared_fp8_queries
+        self.fp16_acc = fp16_acc
+        # Work around a ptxas sm_103a instruction-scheduling regression on the H64
+        # 2-accumulator HMNMX2/HFMA2 epilogue (sm_103a emits 59/64 st=1 no-yield insts,
+        # spiking dispatch_stall and dropping tensor_active from ~97% to ~87% on B300).
+        # This FP8 filter uses only sm_100f family instructions, so compiling it with
+        # sm_100f on SM103 restores the SM100 epilogue schedule (~97% tensor_active)
+        # while keeping identical 4-chain FP16 summation order across SM100 and SM103.
+        self.filter_gpu_arch = (
+            "sm_100f"
+            if fp16_acc
+            and heads == 64
+            and get_compute_capability(q.device) == (10, 3)
+            else None
+        )
         # Validated ends fit N; aligned N contains every complete 128-key tile.
         # The pair-query epilogue clamps K-scale indices for a partial final tile.
         glm_pair = (
@@ -1100,7 +1129,8 @@ class ThrowawayTopK:
             ),
             dsv4=dsv4,
             aligned_k=(
-                (
+                (fp16_acc and heads == 64 and n % 128 == 0)
+                or (
                     dsv4
                     or (
                         heads == 32
@@ -1135,6 +1165,8 @@ class ThrowawayTopK:
             pdl=self.pdl,
             native_bf16=native_bf16,
             native_fp16=native_fp16,
+            fp16_acc=fp16_acc,
+            gpu_arch=self.filter_gpu_arch,
             shared_kv_queries=shared_kv_queries,
             shared_fp8_queries=shared_fp8_queries,
             publish_blocks=policy.get("publish_blocks", False),

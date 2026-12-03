@@ -1950,6 +1950,28 @@ def test_continuous_selective_default_math_mode(encoding, expected, explicit_non
     assert wrapper.math_mode == expected
 
 
+def test_continuous_selective_acc_dtype():
+    """The wrapper validates acc_dtype with the resolved math mode and reports it."""
+    _blackwell()
+    options = dict(
+        num_heads=64,
+        top_k=2048,
+        max_context_length=1024,
+        max_chunk_size=4,
+        max_batch_size=1,
+        device="cuda",
+        logits_dtype=torch.float16,
+    )
+    assert FP8MQATopKWrapper(**options).acc_dtype == torch.float32
+    wrapper = FP8MQATopKWrapper(
+        **options, math_mode="native_fp16", acc_dtype=torch.float16
+    )
+    # The requested type: the H64 filter of a K buffer this small accumulates in FP32.
+    assert wrapper.acc_dtype == torch.float16
+    with pytest.raises(ValueError, match="acc_dtype=torch.float16 requires"):
+        FP8MQATopKWrapper(**options, acc_dtype=torch.float16)  # default math mode
+
+
 @pytest.mark.parametrize(
     "num_keys,valid", [(1024 * 1024, True), (1024 * 1024 + 1, False)]
 )
@@ -3828,10 +3850,13 @@ UNALIGNED_KEYS = {
     "Qwen3.8-Flash-Next": [16973, 65613],
 }
 
-# (qkv_dtype, math_mode, logits_dtype, weights_dtype)
+# (qkv_dtype, math_mode, logits_dtype, weights_dtype[, acc_dtype]); acc_dtype defaults to FP32.
 FP8_DEFAULT = ("fp8", None, torch.float32, torch.float32)
 FP8_STRICT = ("fp8", "relu_strict", torch.float32, torch.float32)
 MXFP4_NATIVE_BF16 = ("mxfp4", "native_bf16", torch.bfloat16, torch.bfloat16)
+FP16_ACC = ("fp8", "native_fp16", torch.float16, torch.bfloat16, torch.float16)
+# The wrapper's default weights type with FP16 accumulation.
+FP16_ACC_W32 = ("fp8", "native_fp16", torch.float16, torch.float32, torch.float16)
 PRECISIONS = [
     FP8_DEFAULT,
     FP8_STRICT,
@@ -3842,12 +3867,41 @@ PRECISIONS = [
     ("mxfp8", "native_bf16", torch.bfloat16, torch.bfloat16),
     ("mxfp4", None, torch.float32, torch.float32),
     MXFP4_NATIVE_BF16,
+    FP16_ACC,
 ]
 
 
+# acc_dtype=torch.float16 exists for H4 (top_k = 512, 1024 or 2048), H32 (top_k = 2048 or 512), and H64 (top_k = 2048).
+# Regular-run key count: one where the filter accumulates in FP16 (an H64 K buffer of at most 32 * top_k keys keeps FP32).
+# Kimi-K3.1-Pro is not listed: with native_fp16 it runs the GLM-5.3 kernels.
+FP16_ACC_KEYS = {
+    "DS-V3.2": 67584,
+    "GLM-5.3": 67584,
+    "GLM-5.3-Flash": 67584,
+    "DS-V4.1-Flash": 65536,
+    "Qwen3.8-Flash-Next": 65536,
+}
+# Where the filter accumulates in FP16, stated per case and not derived from the rule the kernels use.
+FP16_ACC_FILTER = {
+    ("DS-V3.2", 65536): False,
+    ("DS-V3.2", 67584): True,
+    ("GLM-5.3", 8192): True,
+    ("GLM-5.3", 67584): True,
+    ("GLM-5.3-Flash", 2048): True,
+    ("DS-V4.1-Flash", 65536): True,
+    ("Qwen3.8-Flash-Next", 16896): True,
+    ("Qwen3.8-Flash-Next", 65536): True,
+}
+
+
+def _supported(model, precision):
+    return precision[4:] != (torch.float16,) or model in FP16_ACC_KEYS
+
+
 def _precision_id(p):
-    qkv, math, logits, weights = p
-    return f"{qkv}-{math or 'default'}-{str(logits)[6:]}-w{str(weights)[6:]}"
+    qkv, math, logits, weights, *acc = p
+    acc = f"-acc{str(acc[0])[6:]}" if acc else ""
+    return f"{qkv}-{math or 'default'}-{str(logits)[6:]}-w{str(weights)[6:]}{acc}"
 
 
 def _regular_fp8(model):
@@ -3864,6 +3918,8 @@ def _cases(full):
     for model, keys in REGIME_KEYS.items():
         if full:
             for p in PRECISIONS:
+                if not _supported(model, p):
+                    continue
                 for n in keys:
                     add(model, n, p)
         else:
@@ -3872,11 +3928,21 @@ def _cases(full):
                 add(model, n, _regular_fp8(model))
             if model == "DS-V4.1-Flash":
                 add(model, 33792, MXFP4_NATIVE_BF16)
+            if model in FP16_ACC_KEYS:
+                add(model, FP16_ACC_KEYS[model], FP16_ACC)
+    for model, n in FP16_ACC_KEYS.items():
+        if full or model in ("DS-V3.2", "GLM-5.3"):
+            add(model, n, FP16_ACC_W32)
+    if not full:
+        # FP16 accumulation requested where the H64 filter keeps FP32.
+        add("DS-V3.2", 65536, FP16_ACC)
     for model, keys in UNALIGNED_KEYS.items():
         precisions = (
             [p for p in PRECISIONS if p[0] == "fp8"] if full else [_regular_fp8(model)]
         )
         for p in precisions:
+            if not _supported(model, p):
+                continue
             for n in keys if full else keys[:1]:
                 add(model, n, p, "-unaligned")
     return cases
@@ -3886,30 +3952,70 @@ _DISTRIBUTIONS = ["ramp", "ties", "constant", "negative", "hot"]
 
 
 def _distribution_cases(full):
+    def fp16(model, dist):
+        n = FP16_ACC_KEYS[model]
+        return pytest.param(
+            model,
+            n,
+            FP16_ACC,
+            dist,
+            id=f"{model}-N{n}-{_precision_id(FP16_ACC)}-{dist}",
+        )
+
     if not full:
-        return [pytest.param("DS-V3.2", 65536, "ramp", id="DS-V3.2-N65536-ramp")]
+        return [
+            pytest.param(
+                "DS-V3.2", 65536, FP8_DEFAULT, "ramp", id="DS-V3.2-N65536-ramp"
+            ),
+            fp16("DS-V3.2", "hot"),
+            fp16("GLM-5.3-Flash", "ties"),
+        ]
     cases = []
     for model, keys in REGIME_KEYS.items():
         n = keys[len(keys) // 2]
         for dist in _DISTRIBUTIONS:
             if model == "Qwen3.8-Flash-Next" and dist in ("ramp", "negative"):
                 continue  # Qwen fixes unit key scales and constant positive weights
-            cases.append(pytest.param(model, n, dist, id=f"{model}-N{n}-{dist}"))
+            cases.append(
+                pytest.param(model, n, FP8_DEFAULT, dist, id=f"{model}-N{n}-{dist}")
+            )
+    for model in FP16_ACC_KEYS:
+        for dist in _DISTRIBUTIONS:
+            if model == "Qwen3.8-Flash-Next" and dist in ("ramp", "negative"):
+                continue  # Qwen fixes unit key scales and constant positive weights
+            cases.append(fp16(model, dist))
     return cases
 
 
 def _live_extent_cases(full):
+    def fp16(model):
+        # The serving call shape: a K buffer planned for the longest context, a step
+        # with a short context and fewer query rows than the chunk.
+        n = REGIME_KEYS[model][-1]
+        live_kv = min(n * PRESETS[model][2], 65536)
+        return pytest.param(
+            model,
+            n,
+            FP16_ACC,
+            3001,
+            live_kv,
+            id=f"{model}-N{n}-{_precision_id(FP16_ACC)}-liveQ3001-liveKV{live_kv}",
+        )
+
     if not full:
         return [
             pytest.param(
                 "DS-V3.2",
                 1048576,
+                FP8_DEFAULT,
                 5000,
                 65536,
                 id="DS-V3.2-N1048576-liveQ5000-liveKV65536",
-            )
+            ),
+            fp16("DS-V3.2"),
+            fp16("GLM-5.3"),
         ]
-    cases = []
+    cases = [fp16(model) for model in FP16_ACC_KEYS]
     for model, keys in REGIME_KEYS.items():
         ratio = PRESETS[model][2]
         for n, live_q, live_kv in (
@@ -3920,6 +4026,7 @@ def _live_extent_cases(full):
                 pytest.param(
                     model,
                     n,
+                    FP8_DEFAULT,
                     live_q,
                     live_kv,
                     id=f"{model}-N{n}-liveQ{live_q}-liveKV{live_kv}",
@@ -3962,6 +4069,11 @@ def _supplied_rows_cases(full):
                 add(model, n, p, 1000)
         add(model, keys[len(keys) // 2], FP8_DEFAULT, 4096)
         add(model, keys[len(keys) // 2], PRECISIONS[7], 4096)
+    # FP16 accumulation: one TP rank's share of a chunk, and a short last chunk.
+    for model, n in FP16_ACC_KEYS.items():
+        add(model, n, FP16_ACC, 4096)
+        if full:
+            add(model, n, FP16_ACC, 1000)
     if full:
         for model, keys in UNALIGNED_KEYS.items():
             for n in keys:
@@ -3976,9 +4088,27 @@ def pytest_generate_tests(metafunc):
     elif metafunc.function.__name__ == "test_selective_production_geometry":
         metafunc.parametrize("model,n,precision", _cases(full))
     elif metafunc.function.__name__ == "test_selective_production_score_distributions":
-        metafunc.parametrize("model,n,distribution", _distribution_cases(full))
+        metafunc.parametrize(
+            "model,n,precision,distribution", _distribution_cases(full)
+        )
     elif metafunc.function.__name__ == "test_selective_production_live_extent":
-        metafunc.parametrize("model,n,live_q,live_kv", _live_extent_cases(full))
+        metafunc.parametrize(
+            "model,n,precision,live_q,live_kv", _live_extent_cases(full)
+        )
+    elif metafunc.function.__name__ == "test_selective_production_fp16_acc_extreme_inputs":
+        # Qwen3.8-Flash-Next uses unit-scale FP8 inputs (no 2**-9 Q rescale), so +-448 extreme inputs apply to the
+        # 448 / amax presets only (generic H4 +-448 is covered by test_selective_production_fp16_acc_generic_h4).
+        models = [m for m in sorted(FP16_ACC_KEYS) if m != "Qwen3.8-Flash-Next"]
+        metafunc.parametrize(
+            "model", models if full else ["DS-V3.2", "GLM-5.3-Flash"]
+        )
+    elif metafunc.function.__name__ == "test_selective_production_fp16_acc_recall":
+        metafunc.parametrize(
+            "model",
+            sorted(FP16_ACC_KEYS)
+            if full
+            else ["DS-V3.2", "GLM-5.3-Flash", "Qwen3.8-Flash-Next"],
+        )
 
 
 def _block_scale(values, scale_bytes):
@@ -3994,13 +4124,19 @@ class _Problem:
         self, model, n, precision, distribution="signed", seed=0, live_q=Q, live_kv=None
     ):
         heads, top_k, ratio = PRESETS[model]
-        qkv, math, logits, wdtype = precision
+        qkv, math, logits, wdtype, *acc = precision
+        self.acc = acc[0] if acc else torch.float32
+        # An H64 K buffer of at most 32 * top_k keys keeps FP32 accumulation.
+        self.fp16_filter = self.acc == torch.float16 and (
+            heads in (4, 32) or n > 32 * top_k
+        )
         self.model, self.heads, self.top_k, self.ratio = model, heads, top_k, ratio
         # Capacity is n physical keys (n * ratio original tokens) and Q query rows; the plan
         # may describe a shorter live context and fewer live query rows.
         self.n, self.kv = n, n * ratio
         self.live_q = live_q
         self.live_kv = self.kv if live_kv is None else live_kv
+        self.distribution = distribution
         assert self.live_q <= self.live_kv <= self.kv and 0 < self.live_q <= Q
         self.qkv, self.math, self.logits, self.wdtype = qkv, math, logits, wdtype
         self.qwen = model == "Qwen3.8-Flash-Next"
@@ -4036,6 +4172,10 @@ class _Problem:
                 k = k * 0.125
                 hot = torch.randint(0, n, (max(1, n // 4096),), device=dev, generator=g)
                 k[hot] *= 16.0  # a few keys dominate
+            if self.acc == torch.float16 and not self.qwen:
+                # Q of order 64, towards the range a 448 / amax producer fills: the filter multiplies its Q tiles by
+                # 2**-9, which would leave values of order 1 with almost no precision. Qwen skips the Q rescale.
+                q = q * 64.0
             self.q = q.to(torch.float8_e4m3fn)
             self.k = k.to(torch.float8_e4m3fn)
             if qkv == "mxfp8":
@@ -4102,6 +4242,7 @@ class _Problem:
             device="cuda",
             qkv_dtype=self.qkv,
             math_mode=self.math,
+            acc_dtype=self.acc,
             logits_dtype=self.logits,
             weights_dtype=self.wdtype,
             model_config=self.model
@@ -4123,7 +4264,11 @@ class _Problem:
         prev = torch.backends.cuda.matmul.allow_tf32
         torch.backends.cuda.matmul.allow_tf32 = False
         try:
-            dots = (self.qf[row] @ self.kf[:end].T).relu_()  # [H, end]
+            qrow = self.qf[row]
+            if self.fp16_filter and not self.qwen:
+                # The FP16-accumulating filter reads Q times 2**-9, re-rounded to E4M3 (skipped for unit-scale Qwen).
+                qrow = (qrow * 2.0**-9).to(torch.float8_e4m3fn).float() * 512.0
+            dots = (qrow @ self.kf[:end].T).relu_()  # [H, end]
         finally:
             torch.backends.cuda.matmul.allow_tf32 = prev
         w = self.weights[row].float()
@@ -4131,9 +4276,20 @@ class _Problem:
         fp32 = (dots * w[:, None]).sum(0) * scale
         # Magnitude of the summed terms bounds the rounding error of reordered sums.
         mag = (dots * w.abs()[:, None]).sum(0) * scale.abs()
-        if self.math in ("native_bf16", "native_fp16"):
+        math = self.math
+        if math in ("native_bf16", "native_fp16"):
             dt = self.logits
-            factor = 512 if (self.math == "native_fp16" and self.qkv == "fp8") else 1
+            # FP8 dots reach the FP16 head math divided by 512 (FP32 accumulators: when they are packed;
+            # FP16 accumulators: through the rescaled Q); unit-scale Qwen FP16 accumulation skips that rebalance.
+            factor = (
+                512
+                if (
+                    math == "native_fp16"
+                    and self.qkv == "fp8"
+                    and not (self.fp16_filter and self.qwen)
+                )
+                else 1
+            )
             rd = (dots / factor).to(dt).double()
             rw = (w * factor).to(dt).double()
             chains = [
@@ -4198,6 +4354,31 @@ def _check_rows(selected, problem):
         )
 
 
+def _check_fp16_acc(op, problem):
+    """A valid TopK does not show that the filter accumulated in FP16: the native_fp16
+    kernels return one too, and so does the exact recovery behind a filter that let too
+    many keys through."""
+    if problem.acc != torch.float16:
+        return
+    engine = op._capacity_plan._engine
+    assert engine.fp16_acc == problem.fp16_filter
+    expected = FP16_ACC_FILTER.get((problem.model, problem.n))
+    assert expected is None or engine.fp16_acc == expected
+    # FP16 accumulation runs on B200 and B300. On SM103 (B300), the H64 filter is
+    # compiled with --gpu-arch sm_100f to avoid a ptxas sm_103a epilogue scheduling
+    # regression while keeping identical 4-chain FP16 summation order across SM100/SM103.
+    sm103 = torch.cuda.get_device_capability() == (10, 3)
+    assert engine.filter_gpu_arch == (
+        "sm_100f" if problem.fp16_filter and problem.heads == 64 and sm103 else None
+    )
+    # The exact recovery is for the few rows the filter cannot settle; it would also hide
+    # a filter whose scores are wrong, so its share of the live rows is bounded (not for
+    # the distributions built to force recovery). One task is a block of 128 / heads rows.
+    if problem.distribution == "signed":
+        recovered_rows = int(engine.recovery_queue[0]) * (128 // problem.heads)
+        assert recovered_rows * 16 <= problem.live_q, (recovered_rows, problem.live_q)
+
+
 def _run_and_check(problem, *, replay_change=True, repeats=3):
     op = problem.wrapper()
     qo = torch.tensor([0, problem.live_q], device="cuda", dtype=torch.int32)
@@ -4211,6 +4392,8 @@ def _run_and_check(problem, *, replay_change=True, repeats=3):
     assert op.error.item() == 0 and op.repair_error.item() == 0
     _check_structure(eager, problem)
     _check_rows(eager, problem)
+    _check_fp16_acc(op, problem)
+
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         replayed = op.run(problem.q, problem.weights, problem.k, **problem.run_kwargs())
@@ -4250,20 +4433,25 @@ def test_selective_production_geometry(model, n, precision):
     _run_and_check(_Problem(model, n, precision))
 
 
-def test_selective_production_score_distributions(model, n, distribution):
+def test_selective_production_score_distributions(model, n, precision, distribution):
     """Skewed, tied, constant, all-negative and heavy-hitter scores force exact recovery paths."""
     _blackwell()
     _run_and_check(
-        _Problem(model, n, FP8_DEFAULT, distribution=distribution),
+        _Problem(model, n, precision, distribution=distribution),
         replay_change=False,
         repeats=2,
     )
 
 
-def test_selective_production_live_extent(model, n, live_q, live_kv):
-    """Check padding and KV bounds when a live step uses less than plan capacity."""
+def test_selective_production_live_extent(model, n, precision, live_q, live_kv):
+    """Capacity-planned kernels (chosen for n keys and Q rows) on a shorter live step.
+
+    Serving plans capacity for the longest context and the full chunk; a step may carry
+    fewer query rows (the last chunk) and a much shorter context. Rows beyond the live
+    query prefix must be -1; keys beyond the live context must never be selected.
+    """
     _blackwell()
-    _run_and_check(_Problem(model, n, FP8_DEFAULT, live_q=live_q, live_kv=live_kv))
+    _run_and_check(_Problem(model, n, precision, live_q=live_q, live_kv=live_kv))
 
 
 def test_selective_production_supplied_rows(model, n, precision, live_q):
@@ -4303,6 +4491,7 @@ def test_selective_production_supplied_rows(model, n, precision, live_q):
             assert k3_rows == {supplied}, (k3_rows, supplied)
         _check_structure(selected, view)
         _check_rows(selected, view)
+        _check_fp16_acc(op, problem)
         if capture:
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
@@ -6368,3 +6557,174 @@ def test_candidate_score_cache_across_capacities(mode, weight, next_rows):
             current = _compile_score.cache_info()
             assert current.misses == prior.misses and current.hits >= prior.hits + 3
         _check_short_candidate(out, q, k, w, mode, ends, blocks)
+
+
+def test_selective_production_fp16_acc_extreme_inputs(model):
+    """Every Q and K value at +-448, the E4M3 maximum: each dot is the largest any input
+    can produce, 128 * 448 * 448 in either direction, and so is every partial sum on the
+    way. FP16 accumulation still returns the TopK of the oracle."""
+    _blackwell()
+    n = FP16_ACC_KEYS[model]
+    problem = _Problem(model, n, FP16_ACC)
+    heads = problem.heads
+    g = torch.Generator(device="cuda").manual_seed(n)
+
+    def sign(*shape):
+        return torch.randint(0, 2, shape, device="cuda", generator=g).float() * 2 - 1
+
+    q = (448.0 * sign(Q, heads, 1)).expand(Q, heads, 128).contiguous()
+    k = (448.0 * sign(n, 1)).expand(n, 128).contiguous()
+    problem.q, problem.k = q.to(torch.float8_e4m3fn), k.to(torch.float8_e4m3fn)
+    problem.qf, problem.kf = problem.q.float(), problem.k.float()
+    # Small weights keep the FP16 head sums finite (that part is the head math of
+    # native_fp16, whatever the accumulators); distinct key scales order the keys.
+    w = (torch.rand((Q, heads), device="cuda", generator=g) + 1.0) * 1e-5
+    problem.weights = w.to(problem.wdtype)
+    scale = torch.linspace(0.5, 1.0, n, device="cuda")
+    scale = scale[torch.randperm(n, device="cuda", generator=g)].contiguous()
+    problem.k_scale = problem.kscale_f = scale
+    problem.oracle_cache.clear()
+    _run_and_check(problem)
+
+
+def test_selective_production_fp16_acc_recall(model):
+    """Q that fills the E4M3 range, as 448 / amax quantization leaves it (or unit-range Q
+    for Qwen3.8-Flash-Next): FP16 accumulation returns at least 99.5% of the exact TopK
+    of the sampled rows. The oracle of the other tests follows the rescaled Q, so it
+    cannot show what the rescale loses."""
+    _blackwell()
+    problem = _Problem(model, FP16_ACC_KEYS[model], FP16_ACC)
+    if not problem.qwen:
+        q = problem.qf
+        problem.q = (q * (448.0 / q.abs().amax(dim=-1, keepdim=True))).to(
+            torch.float8_e4m3fn
+        )
+        problem.qf = problem.q.float()
+    op = problem.wrapper()
+    qo = torch.tensor([0, problem.live_q], device="cuda", dtype=torch.int32)
+    kv = torch.tensor([0, problem.live_kv], device="cuda", dtype=torch.int32)
+    op.prepare_pool(problem.k, k_scale=problem.k_scale)
+    op.plan(qo, kv)
+    selected = op.run(problem.q, problem.weights, problem.k, **problem.run_kwargs())
+    torch.cuda.synchronize()
+    assert op.error.item() == 0 and op.repair_error.item() == 0
+    _check_structure(selected, problem)
+    _check_fp16_acc(op, problem)
+    recall = []
+    for row in problem.rows:
+        end = int(problem.ends[row])
+        dots = (problem.qf[row].double() @ problem.kf[:end].double().T).relu_()
+        exact = (dots * problem.weights[row].double()[:, None]).sum(0)
+        exact = exact * problem.kscale_f[:end].double()
+        top = exact.topk(problem.top_k).indices
+        recall.append(torch.isin(selected[row].long(), top).float().mean().item())
+    assert sum(recall) / len(recall) >= 0.995, recall
+
+
+@pytest.mark.parametrize(
+    "top_k,n,wdtype",
+    [
+        (512, 16384, torch.bfloat16),
+        (512, 65536, torch.float32),
+        (1024, 32768, torch.bfloat16),
+        (2048, 65536, torch.bfloat16),
+    ],
+    ids=["k512-N128", "k512-N64-wfp32", "k1024-N128", "k2048-N128"],
+)
+def test_selective_production_fp16_acc_generic_h4(top_k, n, wdtype):
+    """Generic H4 (model_config=None, per-key k_scale, learnable weights) with FP16
+    accumulation across top_k=512/1024/2048 and both N=128 and N=64 paths: rescales Q
+    by 2**-9, handles +-448 extreme inputs, and achieves >= 99.5% exact TopK recall."""
+    _blackwell()
+    dev = "cuda"
+    q_rows = 1024
+    g = torch.Generator(device=dev).manual_seed(1337 + top_k + n)
+    q = torch.randn((q_rows, 4, 128), device=dev, generator=g)
+    q = (q * (448.0 / q.abs().amax(dim=-1, keepdim=True))).to(torch.float8_e4m3fn)
+    k = torch.randn((n, 128), device=dev, generator=g).to(torch.float8_e4m3fn)
+    ks = torch.exp2(torch.randint(-3, 2, (n,), device=dev, generator=g).float())
+    w = (torch.rand((q_rows, 4), device=dev, generator=g) * 0.05 + 0.01).to(wdtype)
+
+    op = FP8MQATopKWrapper(
+        backend="cutedsl",
+        num_heads=4,
+        head_dim=128,
+        top_k=top_k,
+        math_mode="native_fp16",
+        acc_dtype=torch.float16,
+        weights_dtype=wdtype,
+        compression_ratio=1,
+        max_context_length=n,
+        max_chunk_size=q_rows,
+        max_batch_size=1,
+        device=dev,
+        num_keys=n,
+        qkv_dtype="fp8",
+        logits_dtype=torch.float16,
+    )
+    qo = torch.tensor([0, q_rows], device=dev, dtype=torch.int32)
+    kv = torch.tensor([0, n], device=dev, dtype=torch.int32)
+    op.prepare_pool(k, k_scale=ks)
+    op.plan(qo, kv)
+    selected = op.run(q, w, k, k_scale=ks).clone()
+    torch.cuda.synchronize()
+    assert op.error.item() == 0 and op.repair_error.item() == 0
+    engine = op._capacity_plan._engine
+    assert engine.fp16_acc and engine.filter_gpu_arch is None
+    assert int(engine.recovery_queue[0]) * 32 * 16 <= q_rows
+
+    qf, kf, wf, ksf = q.float(), k.float(), w.float(), ks.float()
+    recall = []
+    for row in range(0, q_rows, q_rows // 16):
+        end = n - q_rows + row + 1
+        dots = (qf[row].double() @ kf[:end].double().T).relu_()
+        exact = (dots * wf[row].double()[:, None]).sum(0) * ksf[:end].double()
+        top = exact.topk(top_k).indices
+        sel = selected[row].long()
+        assert (sel >= 0).all() and (sel < end).all() and sel.unique().numel() == top_k
+        recall.append(torch.isin(sel, top).float().mean().item())
+    assert sum(recall) / len(recall) >= 0.995, recall
+
+    # Extreme +-448 inputs on generic H4 (verifies 2**-9 Q rescale prevents FP16 overflow).
+    if top_k == 512 and n == 16384:
+
+        def _sign(*shape):
+            return (
+                torch.randint(0, 2, shape, device=dev, generator=g).float() * 2 - 1
+            )
+
+        qx = (
+            (448.0 * _sign(q_rows, 4, 1))
+            .expand(q_rows, 4, 128)
+            .to(torch.float8_e4m3fn)
+            .contiguous()
+        )
+        kx = (
+            (448.0 * _sign(n, 1))
+            .expand(n, 128)
+            .to(torch.float8_e4m3fn)
+            .contiguous()
+        )
+        wx = (
+            (torch.rand((q_rows, 4), device=dev, generator=g) + 1.0) * 1e-5
+        ).to(wdtype)
+        ksx = torch.linspace(0.5, 1.0, n, device=dev)[
+            torch.randperm(n, device=dev, generator=g)
+        ].contiguous()
+        op.prepare_pool(kx, k_scale=ksx)
+        op.plan(qo, kv)
+        selx = op.run(qx, wx, kx, k_scale=ksx).clone()
+        torch.cuda.synchronize()
+        assert op.error.item() == 0 and op.repair_error.item() == 0
+        qxf, kxf, wxf, ksxf = qx.float(), kx.float(), wx.float(), ksx.float()
+        xrecall = []
+        for row in (0, q_rows // 2, q_rows - 1):
+            end = n - q_rows + row + 1
+            s = selx[row].long()
+            assert (s >= 0).all() and (s < end).all() and s.unique().numel() == top_k
+            dots = (qxf[row].double() @ kxf[:end].double().T).relu_()
+            exact = (dots * wxf[row].double()[:, None]).sum(0) * ksxf[:end].double()
+            kth = exact.topk(top_k).values[-1]
+            # Exact-score tie-aware recall: scores reaching at least the k-th exact score.
+            xrecall.append((exact[s] >= kth - 1e-3 * kth.abs()).float().mean().item())
+        assert sum(xrecall) / len(xrecall) >= 0.995, xrecall

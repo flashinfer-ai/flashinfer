@@ -45,6 +45,16 @@ For FP8 inputs, `native_fp16` divides QK by 512 and multiplies weights by
 512 to avoid overflowing FP16. FP8 applies the FP32 K scale after the head
 sum. MXFP4 applies block scales inside the dot product.
 
+`acc_dtype` is the type the filter accumulates the QK dots in, FP32 by
+default. `acc_dtype=torch.float16` exists for `native_fp16` with FP8 inputs,
+FP16 logits and H4 (`top_k=512`, 1024 or 2048), H32 (`top_k=2048` or 512) or
+H64 (`top_k=2048`). For standard 448 / amax callers it accepts the full E4M3FN
+range because the filter multiplies its Q tiles by `2**-9` before the tensor
+cores read them. That step rounds Q elements below 8 in magnitude to integers,
+so Q must fill the range as the 448 / amax quantization does; a much smaller
+range loses recall silently. `model_config="Qwen3.8-Flash-Next"` uses unscaled
+unit-scale FP8 inputs and skips the `2**-9` Q rescale. See `FP8MQATopKWrapper`.
+
 `model_config` may select a named model policy. Its shape must match the
 wrapper configuration. Explicit `model_config="Qwen3.8-Flash-Next"` requires weights of
 `1/sqrt(128)` rounded to the planned weight dtype and unit K scales for FP8.

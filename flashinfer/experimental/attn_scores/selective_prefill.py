@@ -91,6 +91,7 @@ class _CapacitySelectiveTopKPlan:
         top_k=512,
         compression_ratio=1,
         math_mode="relu_strict",
+        acc_dtype=torch.float32,
         qkv_dtype="fp8",
         logits_dtype=torch.float32,
         weights_dtype=torch.float32,
@@ -169,7 +170,7 @@ class _CapacitySelectiveTopKPlan:
         self._logits_dtype = logits_dtype
         self._model_config = model_config
         self._top_k = top_k
-        from ._selective_math_policy import validate_math_mode
+        from ._selective_math_policy import validate_acc_dtype, validate_math_mode
 
         if math_mode is None:
             math_mode = (
@@ -190,6 +191,14 @@ class _CapacitySelectiveTopKPlan:
             qkv_dtype=qkv_dtype,
             num_heads=num_heads,
             logits_dtype=logits_dtype,
+        )
+        self._acc_dtype = validate_acc_dtype(
+            acc_dtype,
+            self._math_mode,
+            qkv_dtype=qkv_dtype,
+            num_heads=num_heads,
+            logits_dtype=logits_dtype,
+            top_k=top_k,
         )
         if publish_candidate_blocks and not (
             model_config == "DS-V4.1-Flash"
@@ -443,6 +452,7 @@ class _CapacitySelectiveTopKPlan:
                         else None,
                         compression_ratio=self._capacity.compression_ratio,
                         math_mode=self.math_mode,
+                        acc_dtype=self._acc_dtype,
                         out=self._selected,
                         # Publishers score short rows too, to select candidate blocks.
                         _score_ends=(
@@ -877,6 +887,10 @@ class _CapacitySelectiveTopKPlan:
     @property
     def math_mode(self) -> str:
         return self._math_mode
+
+    @property
+    def acc_dtype(self) -> torch.dtype:
+        return self._acc_dtype
 
     def plan_ranges(self, starts, ends, *, qo_indptr, physical_kv_indptr):
         state = self._state

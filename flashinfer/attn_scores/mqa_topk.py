@@ -67,6 +67,12 @@ class FP8MQATopKWrapper:
         Selected token count per row (512, 1024 or 2048).
     math_mode : str, optional
         Head reduction mode. The default depends on the Q/K encoding.
+    acc_dtype : torch.dtype
+        QK dot accumulation type in the filter (``torch.float32`` or
+        ``torch.float16``). ``torch.float16`` requires ``math_mode="native_fp16"``,
+        FP8 inputs, FP16 logits and H4 (``top_k=512``, 1024 or 2048), H32
+        (``top_k=2048`` or 512) or H64 (``top_k=2048``). The sampler, recovery
+        and H64 K buffers of at most ``32 * top_k`` keys keep FP32 dots.
     compression_ratio : int
         Original tokens per physical key.
     num_keys : int, optional
@@ -125,6 +131,13 @@ class FP8MQATopKWrapper:
     costs no specialized memory. Explicit ``backend="specialized"`` is not
     bounded by this region.
 
+    With ``acc_dtype=torch.float16``, standard 448 / amax callers rescale each Q
+    tile by ``2**-9`` in shared memory (rounded to E4M3FN) and apply the 512
+    factor to weights so partial sums stay within FP16; Q should fill the E4M3FN
+    range because values with ``|q| < 8`` round to integers. Exception:
+    ``model_config="Qwen3.8-Flash-Next"`` uses unscaled unit-scale FP8 inputs
+    (``k_scale=1``) and skips the ``2**-9`` Q rescale.
+
     See ``flashinfer/experimental/attn_scores/README.md`` for numerical
     contracts, candidate layouts and workspace sizing.
     """
@@ -145,6 +158,7 @@ class FP8MQATopKWrapper:
         head_dim: int = 128,
         top_k: int = 512,
         math_mode: str | None = None,
+        acc_dtype: torch.dtype = torch.float32,
         compression_ratio: int = 1,
         num_keys: int | None = None,
         qkv_dtype: Literal["fp8", "mxfp8", "mxfp4"] = "fp8",
@@ -177,6 +191,7 @@ class FP8MQATopKWrapper:
             top_k=top_k,
             compression_ratio=compression_ratio,
             math_mode=math_mode,
+            acc_dtype=acc_dtype,
             num_keys=num_keys,
         )
         options.update(
@@ -548,6 +563,12 @@ class FP8MQATopKWrapper:
     @property
     def math_mode(self) -> str:
         return self._capacity_plan.math_mode
+
+    @property
+    def acc_dtype(self) -> torch.dtype:
+        """The requested QK accumulation type. The filter of an H64 wrapper whose
+        K buffer holds at most ``32 * top_k`` keys accumulates in FP32 regardless."""
+        return self._capacity_plan.acc_dtype
 
     @property
     def compression_ratio(self) -> int:
@@ -935,6 +956,10 @@ class _AutoTopKPlan:
     @property
     def math_mode(self):
         return (self._active or self._cand).math_mode
+
+    @property
+    def acc_dtype(self):
+        return (self._active or self._cand).acc_dtype
 
     @property
     def error(self):

@@ -80,8 +80,10 @@ def test_native_half_cutoff_and_independent_math(benchmark, native_first, failur
         with pytest.raises(AssertionError, match=failure):
             benchmark._check_reference(**options)
     else:
-        result = benchmark._check_reference(**options)
+        result, recall = benchmark._check_reference(**options)
         assert result["selective"] == 0
+        # The recall is against the FP32 scores, where key 1 alone is the top-1.
+        assert recall == {"full_gvr2": 1.0, "selective": 0.0}
         assert 0 < result["native_producer_fp32"] < 1e-4
 
 
@@ -500,6 +502,7 @@ def test_continuous_public_dispatch_and_signatures(continuous_dispatch):
         ("candidate_capacity", 0),
         ("deterministic", False),
         ("sort", False),
+        ("acc_dtype", torch.float32),
     ):
         parameter = inspect.signature(public).parameters[name]
         assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
@@ -533,6 +536,21 @@ def test_continuous_public_dispatch_and_signatures(continuous_dispatch):
     assert seen["deterministic"] is op.deterministic is False
     assert seen["sort"] is op.sort is False
     assert op.top_k == seen["top_k"]
+    assert seen["acc_dtype"] == torch.float32
+    public(
+        max_context_length=131072,
+        max_chunk_size=64,
+        max_batch_size=1,
+        device="cuda",
+        backend="cutedsl",
+        num_heads=64,
+        top_k=2048,
+        logits_dtype=torch.float16,
+        math_mode="native_fp16",
+        acc_dtype=torch.float16,
+    )
+    assert seen["acc_dtype"] == torch.float16
+    assert op.run(1, 2, 3, k_scale=4)[1]["candidate_blocks"] is None
     assert op.plan(1, 2) == (
         (1, 2),
         {"num_query_rows": None, "next_n": None, "host_length_hints": None},
@@ -636,6 +654,71 @@ def test_candidate_public_dispatch(
     if publish_candidate_blocks:
         assert op.candidate_blocks is blocks
         assert op.candidate_valid_lens is valid_lens
+
+
+_FP16_ACC = dict(
+    math_mode="native_fp16",
+    qkv_dtype="fp8",
+    num_heads=64,
+    logits_dtype=torch.float16,
+    top_k=2048,
+)
+
+
+def test_selective_acc_dtype_accepted():
+    from flashinfer.experimental.attn_scores._selective_math_policy import (
+        validate_acc_dtype,
+    )
+
+    assert validate_acc_dtype(torch.float16, **_FP16_ACC) == torch.float16
+    # H32 also accumulates in FP16 with top_k = 512 (GLM-5.3-Flash); H64 does not.
+    h32 = {**_FP16_ACC, "num_heads": 32, "top_k": 512}
+    assert validate_acc_dtype(torch.float16, **h32) == torch.float16
+    # H4 accumulates in FP16 for all supported top_k values (512, 1024, 2048).
+    for top_k in (512, 1024, 2048):
+        h4 = {**_FP16_ACC, "num_heads": 4, "top_k": top_k}
+        assert validate_acc_dtype(torch.float16, **h4) == torch.float16
+    for other in (torch.bfloat16, None):
+        with pytest.raises(ValueError, match="acc_dtype must be"):
+            validate_acc_dtype(other, **_FP16_ACC)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"math_mode": "native_bf16"},
+        {"math_mode": "relu_fast"},
+        {"qkv_dtype": "mxfp4"},
+        {"qkv_dtype": "mxfp8"},
+        {"num_heads": 8},
+        {"logits_dtype": torch.float32},
+        {"top_k": 512},
+        {"num_heads": 32, "top_k": 1024},
+    ],
+    ids=[
+        "native_bf16",
+        "relu_fast",
+        "mxfp4",
+        "mxfp8",
+        "h8",
+        "fp32_logits",
+        "h64_top_k512",
+        "h32_top_k1024",
+    ],
+)
+def test_selective_acc_dtype_rejected(change):
+    from flashinfer.experimental.attn_scores._selective_math_policy import (
+        validate_acc_dtype,
+    )
+
+    options = {**_FP16_ACC, **change}
+    # FP32 accumulation is the default and is accepted with every mode.
+    assert validate_acc_dtype(torch.float32, **options) == torch.float32
+    with pytest.raises(ValueError, match="acc_dtype=torch.float16 requires") as error:
+        validate_acc_dtype(torch.float16, **options)
+    # The message names the values it was given.
+    for name, value in change.items():
+        assert f"{name}={value!r}" in str(error.value)
 
 
 def test_selective_warning_and_lazy_import_in_fresh_process():
@@ -767,3 +850,38 @@ def test_candidate_rejects_invalid_dispatch_before_cuda(option, value, message):
     opts[option] = value
     with pytest.raises(ValueError, match=message):
         FP8MQATopKWrapper(**opts)
+
+
+@pytest.mark.skipif(
+    not _supports_selective_gpu(), reason="requires SM100/SM103 and CuTe DSL"
+)
+def test_benchmark_cli_fp16_accumulation(tmp_path):
+    import json
+    import subprocess
+
+    script = (
+        Path(__file__).resolve().parents[3]
+        / "benchmarks/bench_fp8_mqa_selective_logits.py"
+    )
+    output = tmp_path / "result.json"
+    arguments = "--q 64 --kv 4096 --num-heads 32 --top-k 512 --input-distribution model"
+    arguments += " --q-full-range"
+    arguments += " --math-mode native_fp16 --logits-dtype float16 --acc-dtype float16"
+    arguments += " --warmups 1 --repeats 2 --settle-seconds 0"
+    run = subprocess.run(
+        [sys.executable, str(script), *arguments.split(), "--output", str(output)],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    data = json.loads(output.read_text())
+    assert data["status"] == "complete" and "PASS H32" in run.stdout
+    assert len(data["rows"]) == 1
+    # What the wrapper was given, and what its filter accumulates in.
+    assert data["rows"][0]["acc_dtype"] == "float16"
+    assert data["rows"][0]["filter_acc_dtype"] == "float16"
+    # The recall is against the Q as passed in, not the Q the filter rescales.
+    assert data["rows"][0]["q_full_range"] is True
+    recall = data["rows"][0]["correctness"]["topk_recall"]
+    assert recall["full_gvr2"] >= 0.999 and 0.99 <= recall["selective"] <= 1.0

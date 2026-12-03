@@ -162,6 +162,7 @@ class SpecializedTopKPlan:
         logits_dtype,
         weights_dtype,
         model_config,
+        acc_dtype=torch.float32,
         publish_candidate_blocks=False,
         candidate_capacity=0,
         deterministic=False,
@@ -201,6 +202,10 @@ class SpecializedTopKPlan:
             "backend='specialized' supports math_mode None or 'relu_strict'",
         )
         _require(
+            acc_dtype == torch.float32,
+            "backend='specialized' supports acc_dtype=torch.float32",
+        )
+        _require(
             logits_dtype == torch.float32 and weights_dtype == torch.float32,
             "backend='specialized' supports fp32 logits and weights",
         )
@@ -230,6 +235,7 @@ class SpecializedTopKPlan:
             else self._max_context_length // _RATIO
         )
         self.math_mode = "relu_strict"
+        self.acc_dtype = torch.float32
         # device-backed error words, matching the cutedsl backend's API
         # (read with .item() outside capture). repair_error bit 16 is the
         # numerical-contract-violation bit: captured replays set it on
