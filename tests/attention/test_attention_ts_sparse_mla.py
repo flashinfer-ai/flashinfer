@@ -296,8 +296,8 @@ def _dequant_output(output, scales, block_size):
         (16, 1, 128, 513, 128, "ue8m0", False),
         (5, 1, 128, 513, 32, "fp32", False),
         (5, 1, 16, 513, 128, "ue8m0", False),
-        # Short lists (capacity 256), fused output: 80-row plans keep their
-        # schedule; 1025-row plans store from registers on SM103/SM107
+        # Short lists (capacity 256), fused output: 80-row plans keep the
+        # staged output tile; 1025-row plans store from registers on SM103/SM107
         # (token-flattened ones on SM107 only).
         (80, 1, 128, 64, 128, "fp32", False),
         (80, 1, 128, 64, 32, "ue8m0", False),
@@ -883,6 +883,11 @@ def test_rope_quant_plan_options():
         pytest.param(0, 1, 128, 64, True, False, True, id="short-two-cta-decode"),
         pytest.param(1, 0, 128, 64, True, False, True, id="short-two-cta-prefill"),
         pytest.param(0, 1, 128, 256, True, False, True, id="short-two-cta-384"),
+        # Short lists below one 2CTA wave: one 2CTA cluster per row.
+        pytest.param(64, 1, 128, 64, True, False, True, id="short-two-cta-one-wave"),
+        pytest.param(
+            64, 1, 128, 256, True, False, True, id="short-two-cta-one-wave-384"
+        ),
         pytest.param(1, 3, 8, 8193, True, False, False, id="long-split-reduction"),
     ],
 )

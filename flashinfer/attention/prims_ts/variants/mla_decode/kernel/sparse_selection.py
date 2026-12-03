@@ -10,7 +10,8 @@ rows*ceil(heads/tile_Q) work tiles; a 2CTA tile consumes two CTAs.
 Selection tries qualified schedules before the small-grid defaults, then
 sizes buffers and fills the remaining grid with KV/V partitions. Row-to-SM
 ratios estimate available work, not achieved occupancy. Head/capacity/Q and
-wave cutoffs are measured GB300 crossovers, not hardware or model limits;
+wave cutoffs are measured crossovers (GB300 unless a rule names other
+devices), not hardware or model limits;
 resource and layout eligibility is checked separately by the kernel config.
 """
 
@@ -376,11 +377,19 @@ def choose_bf16_profile(rows, heads, query_length, capacity, sm_count):
 
 
 def choose_fp8_profile(
-    rows, heads, query_length, capacity, sm_count, rope_dim, kv_cache_format="native"
+    rows,
+    heads,
+    query_length,
+    capacity,
+    sm_count,
+    rope_dim,
+    kv_cache_format="native",
+    compute_capability=None,
 ):
     """Prefer resident split grids or sustained-throughput schedules when eligible.
 
     Falls back to :func:`base_fp8_profile`; ``rope_dim`` has the same meaning.
+    ``compute_capability`` has the meaning of :func:`select_sparse_mla_profile`.
     """
     if (
         rope_dim == 64
@@ -474,6 +483,46 @@ def choose_fp8_profile(
         return SparseMlaProfile(
             family="2cta", split_kv=4 if small_long_grid else 1, gather_issue_warps=1
         )
+    if (
+        heads == 128
+        and query_length <= 8
+        and capacity < 512
+        and kv_cache_format == "native"
+        and not rope_dim
+        and rows * 2 < sm_count
+        and (
+            rows * 4 >= sm_count
+            or (
+                compute_capability in ((10, 0), (10, 3))
+                and (rows * 8 > sm_count or (capacity > 256 and rows >= 8))
+            )
+        )
+    ):
+        # Two or three KV tiles (DSv4 HCA decode up to 32K tokens) give each
+        # CTA of the M64 grid below little work. That grid fills the device by
+        # partitioning V, which repeats QK/softmax per partition. One 2CTA
+        # cluster per row (one wave; the full-wave rule below takes over) is
+        # faster once four V partitions no longer fit on SM100/SM103, from
+        # eight rows with three tiles (replacing the M16 split-2 pick below
+        # ten rows), and once two partitions fill the device elsewhere
+        # (measured on SM107, where the one-wave 2CTA kernel has a higher
+        # fixed latency). Native FP8 HCA, Q1, rows = T, BF16 output, M64 ->
+        # 2CTA us (B200/GB300: CUPTI, cold L2; R100: CUDA events, L2-resident):
+        #   B200  (148 SMs) 8K:  T=19 9.98 -> 9.47, 38 11.82 -> 9.81,
+        #                        73 12.83 -> 10.64; T=18 9.49 vs 9.57
+        #                   32K: T=8 11.78 -> 10.05, 38 14.13 -> 10.56
+        #   GB300 (152 SMs) 8K:  T=20 9.18 -> 8.67, 40 11.17 -> 9.07;
+        #                        T=19 8.67 vs 8.70
+        #                   32K: T=8 10.83 -> 9.17, 40 13.41 -> 9.60
+        #   R100  (216 SMs) 8K:  T=54 13.73 -> 10.22, 107 15.90 -> 11.37;
+        #                        T=53 9.73 vs 10.22
+        # The fused FP8 output widens the gap (B200 8K T=32: 11.62 -> 9.89,
+        # T=12: 9.92 -> 9.66), and so do token-flattened MTP rows (Sq6, 24
+        # rows: 9.98 -> 9.28). On SM107, rows below the threshold disagree by
+        # L2 state (cold inputs favor 2CTA from ~40 R100 rows, L2-resident
+        # ones M64 by 5-12%), and three tiles below 14 rows keep the M16
+        # split-2 pick (R100 T=8: 13.4 us; 2CTA 10.7, M64 not measured).
+        return SparseMlaProfile(family="2cta", gather_issue_warps=1)
     if (
         heads == 64
         and kv_cache_format == "native"
@@ -736,7 +785,14 @@ def resolve_sparse_mla_profile(
         )
     if dtype == "fp8":
         profile = choose_fp8_profile(
-            rows, heads, query_length, capacity, sm_count, rope_dim, kv_cache_format
+            rows,
+            heads,
+            query_length,
+            capacity,
+            sm_count,
+            rope_dim,
+            kv_cache_format,
+            compute_capability,
         )
         if kv_cache_format != "native" and profile.family == "2cta":
             # The third V stage was measured only for native E4M3 pools;
@@ -967,8 +1023,9 @@ def select_sparse_mla_profile(
     ``heads`` is not a multiple of 16: the cluster finisher needs whole M16
     head tiles, a kernel constraint rather than a measured crossover.
     ``compute_capability`` is the device's ``(major, minor)``; it enables
-    architecture-specific choices (SM107 NVFP4 D576 unsplit waves and the
-    D576 native FP8 third V stage), and
+    architecture-specific choices (SM107 NVFP4 D576 unsplit waves, the
+    D576 native FP8 third V stage and the SM100/SM103 short-list H128 2CTA
+    crossover), and
     ``None`` keeps the architecture-independent schedule.
     """
     kwargs = dict(
