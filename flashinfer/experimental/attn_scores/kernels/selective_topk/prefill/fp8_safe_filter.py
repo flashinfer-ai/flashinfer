@@ -1801,9 +1801,7 @@ class FP8PrefillMQALogitsKernel:
                             cute.flat_divide(tAcc, epi_sub_mn)
                         )
                         if cutlass.const_expr(self.native_lowp):
-                            s_acc = cute.make_rmem_tensor(
-                                (2,), cutlass.Uint32
-                            )
+                            s_acc = cute.make_rmem_tensor((2,), cutlass.Uint32)
                             s_acc.fill(0)
                         else:
                             s_acc = cute.full((4,), 0.0, dtype=cutlass.Float32)
@@ -2815,9 +2813,7 @@ class FP8PrefillMQALogitsKernel:
                             cute.flat_divide(tAcc, epi_sub_mn)
                         )
                         if cutlass.const_expr(self.native_lowp):
-                            s_acc = cute.make_rmem_tensor(
-                                (2,), cutlass.Uint32
-                            )
+                            s_acc = cute.make_rmem_tensor((2,), cutlass.Uint32)
                             s_acc.fill(0)
                         else:
                             s_acc = cute.full((4,), 0.0, dtype=cutlass.Float32)

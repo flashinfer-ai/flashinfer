@@ -1314,7 +1314,7 @@ def run_row(kv_len: int, args) -> dict:
     fp16_acc = getattr(args, "acc_dtype", "float32") == "float16" and (
         args.num_heads in (4, 32) or dense_keys.shape[0] > 32 * args.top_k
     )
-    rescale_q = fp16_acc and input_model != "Qwen3.8-Flash-Next"
+    rescale_q = fp16_acc and model != "Qwen3.8-Flash-Next"
     errors, _ = _check_reference(
         {"full_gvr2": full.output, "selective": selective_output},
         reference_q,

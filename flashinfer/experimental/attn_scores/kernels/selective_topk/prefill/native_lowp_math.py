@@ -15,7 +15,7 @@ FP32 dot products are rounded at ReLU, each multiply-add, and the balanced
 four-chain reduction. FP8 FP16 helpers also apply the fixed QK/weight
 rebalance. These are separate numerical contracts from FP32 head math.
 With FP16 QK accumulation the dots arrive as FP16 and the filter multiplies
-its Q tiles by 2**-9 first (e4m3x4_shift9).
+its Q tiles by 2**-9 first (e4m3x4_shift9), except for unit-scale Qwen inputs.
 """
 
 import cutlass
