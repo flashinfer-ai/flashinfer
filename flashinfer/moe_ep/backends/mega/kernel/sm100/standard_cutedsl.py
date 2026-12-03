@@ -23,6 +23,7 @@ from .....core.validation.common import (
 from .....weights import PrequantizedMoEWeights
 from ..weight_validation import check_transformed_mega_weights_structure
 from .genphase_config import GenphaseConfigMixin
+from .nvfp4_gin import Nvfp4GinBackendMixin
 
 from .common.activation_batch_invariant import batch_invariant_numerical_metadata
 
@@ -916,7 +917,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
 
 
 @register_mega_kernel("sm100_nvfp4_nvfp4_bf16_cutedsl")
-class StandardNvfp4Backend(_StandardBlockScaledBackend):
+class StandardNvfp4Backend(Nvfp4GinBackendMixin, _StandardBlockScaledBackend):
     quant_kind = "nvfp4"
 
     def prepare_transformed_weights(self, transformed_weights, bootstrap, fleet_params):
