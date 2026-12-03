@@ -527,9 +527,9 @@ __global__ void __launch_bounds__(NTHR, MINB)
     }
 
     // state_k / state_q = bf16(S) . [k_decay_p, q_decay_p]; key s ^ 8 at k-position s
-    // warp 2 runs the inverse: warp 3 takes its 16 state rows after its own
     float sq0 = 0.0f, sq1 = 0.0f;
     if (warp != 2) {
+      // warp 2 runs the inverse: warp 3 takes its 16 state rows after its own
 #pragma unroll 1
       for (int tw = warp; tw >= (warp == 3 ? 2 : warp); --tw) {
         uint32_t B[16];

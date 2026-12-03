@@ -105,12 +105,15 @@ __global__ void __launch_bounds__(NTHR)
     p_rec = vpref[sh * D + tid];
   }
   const int a = accepted ? (kept < 0 ? 0 : kept) : pending;
-  const Head p_last = load_head(phist + (sh * cap + (pending > 0 ? pending - 1 : 0)) * D);
+  // read ahead of the checks below: the row index stays inside the record whatever the meta holds
+  const Head p_last =
+      load_head(phist + (sh * cap + (pending > 0 && pending <= cap ? pending - 1 : 0)) * D);
   if (tid < D && a > 0 && a <= cap) p_row = phist[(sh * cap + a - 1) * D + tid];
   const bool moved = c0 < 0 || differ(s_cur, s_old);
   // the record stands only while the count word (every later write renumbers it), the state and
   // the prefix are as the verify left them
-  const bool live = pending > 0 && c0 == after && !moved && !differ(p_cur, p_last);
+  const bool live =
+      pending > 0 && pending <= cap && c0 == after && !moved && !differ(p_cur, p_last);
   const bool back = live && a < pending;
   const int pos = before + a;
   // kept rows stop before the boundary the verify crossed: its state and rows come back
@@ -155,8 +158,7 @@ __global__ void __launch_bounds__(NTHR)
   const int rows = p + n - CH;
   if (tid < D) vpref[sh * D + tid] = pv;
   if (rows >= 0) {
-    // after an undo the record already holds this boundary state
-    // one round: every load of the state and of the rows before the first store
+    // one round of loads before the first store; after an undo the record already holds the state
     uint4 x[16];
     if (!undo) {
 #pragma unroll
