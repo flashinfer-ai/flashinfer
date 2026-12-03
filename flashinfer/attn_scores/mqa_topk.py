@@ -58,7 +58,9 @@ class FP8MQATopKWrapper:
     strategy : str
         Scoring strategy, currently ``"selective"``.
     backend : str
-        Kernel backend, currently ``"cutedsl"``.
+        Kernel backend: ``"cutedsl"`` (default), ``"specialized"`` (SM103
+        full prefill; see ``mqa_topk_specialized``) or ``"auto"``, a router
+        over those two described in the notes.
     head_dim : int
         Width of each head (128).
     top_k : int
@@ -107,13 +109,16 @@ class FP8MQATopKWrapper:
     declaration returns all ``-1`` rows and sets ``repair_error`` bit 16
     rather than a selection computed from stale values.
 
-    For single-request capacity (max_batch_size=1), auto prefers specialized
-    only for full-prefill live lengths up to 4096. This is a bounded
-    completed-call performance policy measured on GB300/CUDA 13.0, not a
-    universal latency guarantee. Other lengths use CuTe when it can serve the
-    configuration; that resolution stays CuTe on later replans. Explicit
-    specialized and multi-request capacities
-    retain their existing supported domains.
+    auto resolves to specialized only inside the region where it was
+    measured against cutedsl on GB300 (SM103, CUDA 13.3) and was faster in
+    every lens (eager completed call, device time, CUDA-graph replay alone
+    and back to back): full prefill with ``max_batch_size`` up to 8, a
+    supplied query extent (``num_query_rows``, else ``max_chunk_size``) up to
+    16384 rows, and prepared key pools up to 2**20 keys. This is a measured
+    policy, not a universal latency guarantee. Outside that region auto uses
+    cutedsl when cutedsl can serve the configuration, with the caller's
+    arguments unchanged, and that resolution stays cutedsl on later replans.
+    Explicit ``backend="specialized"`` is not bounded by this region.
 
     See ``flashinfer/experimental/attn_scores/README.md`` for numerical
     contracts, candidate layouts and workspace sizing.
@@ -558,10 +563,12 @@ class FP8MQATopKWrapper:
 
 class _AutoTopKPlan:
     """Router plan for ``backend="auto"``: prefers the "specialized"
-    backend when the configuration, toolkit and planned workload allow, and
-    demotes to "cutedsl" on the first rejected ``prepare_pool``/``plan``
-    (replaying already-prepared bindings). "auto" carries no behavior of
-    its own — every call is served by one of the named backends.
+    backend when the configuration, toolkit and planned workload allow and
+    the plan lies inside the region where it was measured faster than
+    cutedsl (``_outside_measured_region``), and demotes to "cutedsl" on the
+    first ``prepare_pool``/``plan`` that is rejected or lies outside that
+    region (replaying already-prepared bindings). "auto" carries no
+    behavior of its own — every call is served by one of the named backends.
 
     Admission facts for the specialized resolution, which is narrower than
     the common wrapper contract (unit ``k_scale``, positive per-row-constant
@@ -615,6 +622,35 @@ class _AutoTopKPlan:
         from ..experimental.attn_scores import _continuous_plan_factory
 
         return _continuous_plan_factory("cutedsl")(**self._options)
+
+    # Bounds of the region in which the specialized resolution was measured
+    # against cutedsl (GB300, CUDA 13.3: batch capacities 1 to 8, 1 to 16384
+    # live tokens in even and skewed splits, query extents to 16384 rows, key
+    # pools to 2**20 keys) and was faster in every lens. They are the edges
+    # of what was measured, not a fitted crossover; nothing beyond them is
+    # assumed. A full-prefill plan's live tokens never exceed its query
+    # extent, so the row bound also bounds the live length.
+    _MEASURED_MAX_BATCH = 8
+    _MEASURED_MAX_QUERY_ROWS = 16384
+    _MEASURED_MAX_POOL_KEYS = 1 << 20
+
+    def _outside_measured_region(self, cand, num_query_rows):
+        """Why a plan the specialized backend accepts is still left to
+        cutedsl, or None when it lies inside the measured region."""
+        if self._options["max_batch_size"] > self._MEASURED_MAX_BATCH:
+            return "batch capacity outside measured auto region"
+        rows = (
+            self._options["max_chunk_size"]
+            if num_query_rows is None
+            else int(num_query_rows)
+        )
+        if rows > self._MEASURED_MAX_QUERY_ROWS:
+            return "query extent outside measured auto region"
+        # prepared bindings are paged views [pages, 64, 1, 128]
+        keys = max(pool.shape[0] * pool.shape[1] for pool in cand._pools.values())
+        if keys > self._MEASURED_MAX_POOL_KEYS:
+            return "key pool outside measured auto region"
+        return None
 
     @property
     def resolved_backend(self):
@@ -701,12 +737,8 @@ class _AutoTopKPlan:
             except ValueError as e:
                 reason = str(e)
             else:
-                # Completed public-wrapper measurements on GB300 qualify this
-                # bounded B1 region. Use validated live prefixes, not capacity.
-                # Multi-request capacities were outside that measurement and
-                # keep the specialized resolution.
-                if self._options["max_batch_size"] == 1 and state["T"] > 4096:
-                    reason = "single-request length outside measured auto region"
+                reason = self._outside_measured_region(cand, kw.get("num_query_rows"))
+                if reason is not None:
                     performance_miss = True
                 else:
                     cand._commit_plan(state)

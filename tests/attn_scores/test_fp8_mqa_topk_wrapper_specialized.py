@@ -789,15 +789,23 @@ def test_auto_resolves_to_cutedsl_outside_specialized_configuration():
             )
 
 
-def _region_fixture(*, backend="auto", max_bs=1, declared=False, chunk_capacity=8192):
-    inp = _mk([8192], [8192], seed=91)
+# Edges of the region in which backend="auto" resolves to specialized (the
+# measured region; see FP8MQATopKWrapper). INSIDE/OUTSIDE are query extents
+# on either side of the row bound, both multiples of 64 so cutedsl serves them.
+INSIDE, OUTSIDE = 16384, 16448
+
+
+def _region_fixture(
+    *, backend="auto", max_bs=1, declared=False, chunk_capacity=1 << 15, tokens=OUTSIDE
+):
+    inp = _mk([tokens], [tokens], seed=91)
     # Exact quarter-integer scores keep the sampled ranking oracle strict.
     inp["q"] = (inp["q"].float() * 4).round().div(4).to(torch.float8_e4m3fn)
     inp["k"] = (inp["k"].float() * 4).round().div(4).to(torch.float8_e4m3fn)
     inp["weights"].fill_(0.125)
     wrapper = FP8MQATopKWrapper(
         backend=backend,
-        max_context_length=8192,
+        max_context_length=1 << 15,
         max_chunk_size=chunk_capacity,
         max_batch_size=max_bs,
         device="cuda",
@@ -810,14 +818,24 @@ def _region_fixture(*, backend="auto", max_bs=1, declared=False, chunk_capacity=
     return inp, wrapper
 
 
-def _plan_live(wrapper, length):
+def _plan_live(wrapper, length, rows=8192):
     prefix = torch.tensor([0, length], dtype=torch.int32, device="cuda")
     # The row budget deliberately differs from the live prefix.
-    wrapper.plan(prefix, prefix, num_query_rows=8192)
+    wrapper.plan(prefix, prefix, num_query_rows=rows)
 
 
-def _check_live_prefix(inp, out, length):
-    assert out.shape == (8192, TOPK)
+def _run_live(inp, wrapper, rows=8192, k=None, out=None):
+    return wrapper.run(
+        inp["q"][:rows],
+        inp["weights"][:rows],
+        inp["k"] if k is None else k,
+        k_scale=inp["k_scale"],
+        out=out,
+    )
+
+
+def _check_live_prefix(inp, out, length, rows=8192):
+    assert out.shape == (rows, TOPK)
     assert bool((out[length:] == -1).all())
     for i in sorted({v for v in (0, 3, length // 2, length - 1) if v < length}):
         sample = dict(
@@ -834,25 +852,122 @@ def _check_live_prefix(inp, out, length):
 @requires_sm103
 @requires_validated_toolkit
 @pytest.mark.parametrize(
-    "length", [1, 3, 4, 63, 64, 65, 121, 122, 2047, 2048, 4096, 4097, 8192]
+    "length,rows,expected",
+    [
+        (1, 8192, "specialized"),
+        (122, 8192, "specialized"),
+        (4096, 8192, "specialized"),
+        (4097, 8192, "specialized"),
+        (8192, 8192, "specialized"),
+        (8448, INSIDE, "specialized"),  # scores in the plan-owned workspace
+        (INSIDE, INSIDE, "specialized"),  # last admitted extent
+        (4096, OUTSIDE, "cutedsl"),  # first declined extent, short live prefix
+        (OUTSIDE, OUTSIDE, "cutedsl"),
+    ],
 )
-def test_auto_live_length_performance_region(length):
+def test_auto_measured_region_query_rows(length, rows, expected):
     inp, wrapper = _region_fixture()
-    _plan_live(wrapper, length)
-    assert wrapper.resolved_backend == ("specialized" if length <= 4096 else "cutedsl")
+    _plan_live(wrapper, length, rows)
+    assert wrapper.resolved_backend == expected
+    _check_live_prefix(inp, _run_live(inp, wrapper, rows), length, rows)
+
+
+@requires_sm103
+@requires_validated_toolkit
+@pytest.mark.parametrize("max_bs,expected", [(8, "specialized"), (9, "cutedsl")])
+def test_auto_measured_region_batch_capacity(max_bs, expected):
+    """Multi-request full prefill is admitted up to the measured batch
+    capacity and left to cutedsl above it; both serve the same batch."""
+    lens = [256] * (max_bs - 1) + [2048]
+    inp = _mk(lens, lens, seed=92)
+    wrapper = FP8MQATopKWrapper(
+        backend="auto",
+        max_context_length=4096,
+        max_chunk_size=4096,
+        max_batch_size=max_bs,
+        device="cuda",
+        num_heads=H,
+        compression_ratio=RATIO,
+        num_keys=inp["k"].shape[0],
+    )
+    wrapper.prepare_pool(inp["k"], k_scale=inp["k_scale"])
+    wrapper.plan(inp["qo"], inp["kv"], num_query_rows=sum(lens))
+    assert wrapper.resolved_backend == expected
     out = wrapper.run(inp["q"], inp["weights"], inp["k"], k_scale=inp["k_scale"])
-    _check_live_prefix(inp, out, length)
+    _assert_weighted_topk(inp, out, inp["weights"])
+
+
+@requires_sm103
+@requires_validated_toolkit
+def test_auto_measured_region_key_pool(monkeypatch):
+    """The pool bound reads the prepared bindings, not num_keys."""
+    inp, wrapper = _region_fixture()
+    router = wrapper._capacity_plan
+    _plan_live(wrapper, 2304)
+    assert wrapper.resolved_backend == "specialized"
+    monkeypatch.setattr(router, "_MEASURED_MAX_POOL_KEYS", inp["k"].shape[0] - 64)
+    _plan_live(wrapper, 2304)
+    assert wrapper.resolved_backend == "cutedsl"
+    _check_live_prefix(inp, _run_live(inp, wrapper), 2304)
+
+
+@requires_sm103
+@requires_validated_toolkit
+def test_auto_declined_plan_reaches_cutedsl_with_identical_arguments(monkeypatch):
+    """A plan outside the measured region is served by cutedsl with the
+    caller's own arguments: same prefix tensors and plan keywords, same
+    bindings, and the same run tensors."""
+    inp, wrapper = _region_fixture()
+    router = wrapper._capacity_plan
+    make = router._make_cutedsl
+    seen = {}
+
+    def record(replacement, name):
+        method = getattr(replacement, name)
+
+        def recorded(*args, **kwargs):
+            seen.setdefault(name, []).append((args, kwargs))
+            return method(*args, **kwargs)
+
+        monkeypatch.setattr(replacement, name, recorded)
+
+    def recording_replacement():
+        replacement = make()
+        for name in ("prepare_pool", "plan", "run"):
+            record(replacement, name)
+        return replacement
+
+    monkeypatch.setattr(router, "_make_cutedsl", recording_replacement)
+    prefix = torch.tensor([0, 4096], dtype=torch.int32, device="cuda")
+    wrapper.plan(prefix, prefix, num_query_rows=OUTSIDE)
+    assert wrapper.resolved_backend == "cutedsl"
+    ((args, kwargs),) = seen["plan"]
+    assert args[0] is prefix and args[1] is prefix
+    assert kwargs == dict(num_query_rows=OUTSIDE, next_n=None, host_length_hints=None)
+    ((args, kwargs),) = seen["prepare_pool"]
+    assert args[0] is inp["k"] and kwargs["k_scale"] is inp["k_scale"]
+    q, weights = inp["q"][:OUTSIDE], inp["weights"][:OUTSIDE]
+    out = torch.empty(OUTSIDE, TOPK, dtype=torch.int32, device="cuda")
+    got = wrapper.run(q, weights, inp["k"], k_scale=inp["k_scale"], out=out)
+    ((args, kwargs),) = seen["run"]
+    assert args[0] is q and args[1] is weights and args[2] is inp["k"]
+    assert kwargs["k_scale"] is inp["k_scale"] and kwargs["out"] is out
+    assert kwargs["q_scale"] is None and kwargs["candidate_blocks"] is None
+    assert got is out
+    _check_live_prefix(inp, out, 4096, OUTSIDE)
 
 
 @requires_sm103
 @requires_validated_toolkit
 @pytest.mark.parametrize("backend,max_bs", [("specialized", 1), ("auto", 2)])
-def test_b1_performance_region_preserves_other_domains(backend, max_bs):
+def test_measured_region_preserves_other_domains(backend, max_bs):
+    """Explicit specialized is not bounded by the auto region; a
+    multi-request capacity inside it resolves to specialized."""
+    rows = OUTSIDE if backend == "specialized" else INSIDE
     inp, wrapper = _region_fixture(backend=backend, max_bs=max_bs)
-    _plan_live(wrapper, 8192)
+    _plan_live(wrapper, rows, rows)
     assert wrapper.resolved_backend == "specialized"
-    out = wrapper.run(inp["q"], inp["weights"], inp["k"], k_scale=inp["k_scale"])
-    _check_live_prefix(inp, out, 8192)
+    _check_live_prefix(inp, _run_live(inp, wrapper, rows), rows, rows)
 
 
 @requires_sm103
@@ -878,27 +993,26 @@ def test_auto_region_replan_uses_new_prefix_and_preserves_bindings(monkeypatch):
         return replacement
 
     monkeypatch.setattr(router, "_make_cutedsl", tracked_replacement)
-    for length, expected in (
-        (2304, "specialized"),
-        (4096, "specialized"),
-        (8192, "cutedsl"),
-        (2304, "cutedsl"),
+    for length, rows, expected in (
+        (2304, 8192, "specialized"),
+        (8192, 8192, "specialized"),
+        (INSIDE, INSIDE, "specialized"),
+        (2304, OUTSIDE, "cutedsl"),
+        (2304, 8192, "cutedsl"),
     ):
-        _plan_live(wrapper, length)
+        _plan_live(wrapper, length, rows)
         assert wrapper.resolved_backend == expected
         if expected == "cutedsl":
             # Check replay before an eager run could lazily prepare a binding.
             assert replayed == [inp["k"].data_ptr(), second.data_ptr()]
-        out = torch.empty(8192, TOPK, dtype=torch.int32, device="cuda")
-        wrapper.run(inp["q"], inp["weights"], second, k_scale=inp["k_scale"], out=out)
+        out = torch.empty(rows, TOPK, dtype=torch.int32, device="cuda")
+        _run_live(inp, wrapper, rows, k=second, out=out)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            wrapper.run(
-                inp["q"], inp["weights"], second, k_scale=inp["k_scale"], out=out
-            )
+            _run_live(inp, wrapper, rows, k=second, out=out)
         out.fill_(-7)
         graph.replay()
-        _check_live_prefix({**inp, "k": second}, out, length)
+        _check_live_prefix({**inp, "k": second}, out, length, rows)
         # Replanning explicitly invalidates captures; discard before replan.
         del graph
         torch.cuda.synchronize()
@@ -906,20 +1020,76 @@ def test_auto_region_replan_uses_new_prefix_and_preserves_bindings(monkeypatch):
 
 @requires_sm103
 @requires_validated_toolkit
+def test_auto_captures_multi_request_batch_inside_region():
+    """An admitted 16k-token multi-request batch (one request wide enough
+    to score in the plan-owned workspace) replays to its eager result."""
+    lens = [7936, 8435]
+    inp = _mk(lens, lens, seed=93)
+    inp["q"] = (inp["q"].float() * 4).round().div(4).to(torch.float8_e4m3fn)
+    inp["k"] = (inp["k"].float() * 4).round().div(4).to(torch.float8_e4m3fn)
+    wrapper = FP8MQATopKWrapper(
+        backend="auto",
+        max_context_length=INSIDE,
+        max_chunk_size=INSIDE,
+        max_batch_size=2,
+        device="cuda",
+        num_heads=H,
+        compression_ratio=RATIO,
+        num_keys=inp["k"].shape[0],
+        declare_specialized_contract=True,
+    )
+    wrapper.prepare_pool(inp["k"], k_scale=inp["k_scale"])
+    wrapper.plan(inp["qo"], inp["kv"], num_query_rows=sum(lens))
+    assert wrapper.resolved_backend == "specialized"
+    assert wrapper._capacity_plan._active._state["workspace"] is not None
+    out = torch.empty(sum(lens), TOPK, dtype=torch.int32, device="cuda")
+
+    def run():
+        wrapper.run(inp["q"], inp["weights"], inp["k"], k_scale=inp["k_scale"], out=out)
+
+    run()
+    eager = out.clone()
+    for row in (0, 2051, 7935, 7936, 7936 + 2051, 16370):  # request edges
+        r = int(row >= lens[0])
+        local = row - r * lens[0]
+        sample = dict(
+            q=inp["q"][row : row + 1],
+            k=inp["k"],
+            k_scale=inp["k_scale"],
+            q_lens=[1],
+            kv_lens=[local + 1],
+            starts=[inp["starts"][r]],
+        )
+        _assert_weighted_topk(
+            sample, eager[row : row + 1], inp["weights"][row : row + 1]
+        )
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for _ in range(2):
+        out.fill_(-2)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out, eager)
+    assert wrapper.repair_error.item() == 0
+
+
+@requires_sm103
+@requires_validated_toolkit
 def test_outside_region_auto_capture_keeps_live_weight_scale_semantics():
     inp, wrapper = _region_fixture()  # No specialized declaration.
-    _plan_live(wrapper, 8192)
+    _plan_live(wrapper, 8192, OUTSIDE)
     assert wrapper.resolved_backend == "cutedsl"
-    out = torch.empty(8192, TOPK, dtype=torch.int32, device="cuda")
-    wrapper.run(inp["q"], inp["weights"], inp["k"], k_scale=inp["k_scale"], out=out)
+    out = torch.empty(OUTSIDE, TOPK, dtype=torch.int32, device="cuda")
+    _run_live(inp, wrapper, OUTSIDE, out=out)
     before = out.clone()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        wrapper.run(inp["q"], inp["weights"], inp["k"], k_scale=inp["k_scale"], out=out)
+        _run_live(inp, wrapper, OUTSIDE, out=out)
     inp["weights"][:, 0].mul_(3)
     inp["k_scale"][:256].mul_(2)
     graph.replay()
-    _check_live_prefix(inp, out, 8192)
+    _check_live_prefix(inp, out, 8192, OUTSIDE)
     assert not torch.equal(before, out)
     assert wrapper.repair_error.item() == 0
 
@@ -964,28 +1134,28 @@ def test_auto_region_failed_replacement_is_retryable(
 
     monkeypatch.setattr(router, "_make_cutedsl", faulty_replacement)
     with pytest.raises(RuntimeError, match="injected"):
-        _plan_live(wrapper, 8192)
+        _plan_live(wrapper, 8192, OUTSIDE)
     assert router._active is old_active
     assert wrapper.repair_error.item() == 4
     assert wrapper.resolved_backend == "specialized"
     assert len(router._bindings) == 2
     if previous_plan:
         assert wrapper.active_shape == (2304, 1)
-        out = wrapper.run(inp["q"], inp["weights"], inp["k"], k_scale=inp["k_scale"])
-        _check_live_prefix(inp, out, 2304)
+        _check_live_prefix(inp, _run_live(inp, wrapper), 2304)
     monkeypatch.setattr(router, "_make_cutedsl", make)
-    _plan_live(wrapper, 8192)
+    _plan_live(wrapper, 8192, OUTSIDE)
     assert wrapper.resolved_backend == "cutedsl"
-    out = wrapper.run(inp["q"], inp["weights"], second, k_scale=inp["k_scale"])
-    _check_live_prefix({**inp, "k": second}, out, 8192)
+    out = _run_live(inp, wrapper, OUTSIDE, k=second)
+    _check_live_prefix({**inp, "k": second}, out, 8192, OUTSIDE)
 
 
 @requires_sm103
 @requires_validated_toolkit
 def test_auto_region_keeps_specialized_only_capacity():
-    # CuTe requires a multiple of 64, but specialized accepts this capacity.
-    inp, wrapper = _region_fixture(chunk_capacity=8193)
-    _plan_live(wrapper, 8192)
+    # Outside the region, but CuTe requires a capacity that is a multiple of
+    # 64 and specialized accepts this one: the preference must not remove it.
+    inp, wrapper = _region_fixture(chunk_capacity=OUTSIDE + 1)
+    prefix = torch.tensor([0, 8192], dtype=torch.int32, device="cuda")
+    wrapper.plan(prefix, prefix)  # query extent defaults to max_chunk_size
     assert wrapper.resolved_backend == "specialized"
-    out = wrapper.run(inp["q"], inp["weights"], inp["k"], k_scale=inp["k_scale"])
-    _check_live_prefix(inp, out, 8192)
+    _check_live_prefix(inp, _run_live(inp, wrapper, OUTSIDE), 8192, OUTSIDE)
