@@ -67,8 +67,11 @@ as it was. The mask buffer may not share bytes with the wrapper's page-table buf
 For the same reason the planner takes no summary of the mask: every row block spans its request's whole key range and a tile
 without a visible key of a row is that row's null step -- the eager plan's bits, with more null steps where an eager plan
 would have trimmed leading or trailing tiles (a mask with a window folded into it; not the verify mask, whose rows all see
-the prefix). The capacity is the buffer's size in that layout -- per request ``q_len`` rows of ``16 * ceil(kv_len / 128)``
-bytes, rounded up to 64 bytes, from a 64-byte boundary of the buffer; beyond it ``plan()`` raises ``ValueError`` --, the
+the prefix). Each row block's first visible key, below which the row body zeroes V (a NaN left in a freed page there would
+otherwise reach the output through a masked key's +0 weight), is computed on the device from the packed mask and written into
+the unit table after its copy: the eager plan's bound, with no readback. The capacity is the buffer's size in that layout --
+per request ``q_len`` rows of ``16 * ceil(kv_len / 128)`` bytes, rounded up to 64 bytes, from a 64-byte boundary of the
+buffer; beyond it ``plan()`` raises ``ValueError`` --, the
 buffer's content after a plan is that layout (not ``segment_packbits`` output) and ``mask_indptr_buf`` is accepted and not
 written. Wrappers may share one mask buffer as they may share a workspace: a replay must follow its own wrapper's plan.
 ``packed_custom_mask`` is refused under ``use_cuda_graph=True``. A replay has the bits of an eager masked call on the same
