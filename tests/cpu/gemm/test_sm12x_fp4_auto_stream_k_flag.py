@@ -151,6 +151,22 @@ def test_flag_set_without_any_candidate_does_not_log(monkeypatch, cc):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("cc", [(12, 0), (12, 1)])
+def test_flag_set_with_only_cutlass_left_does_not_log(monkeypatch, cc):
+    # With scales in another layout auto keeps its no-flag candidates. When
+    # CUTLASS is the only one left, auto still runs CUTLASS alone, so it must
+    # not log that the flag did not narrow it to CUTLASS.
+    logged = []
+    monkeypatch.setattr(gemm_base, "_FP4_FLAG_NO_EFFECT_LOGGED", False)
+    _record_flag_warnings(monkeypatch, logged)
+    kw = dict(suitable=["cutlass"], scales=(SCALES[0].T.contiguous().T, SCALES[1]))
+    got = _auto(monkeypatch, cc, flag="1", **kw)
+    assert got == _auto(monkeypatch, cc, flag=None, **kw)
+    assert set(got) <= {"cutlass"}
+    assert not logged and not gemm_base._FP4_FLAG_NO_EFFECT_LOGGED
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("older_module", [False, True])
 def test_flag_set_makes_cached_stream_k_tactic_a_strict_replay_miss(
     tmp_path, monkeypatch, older_module

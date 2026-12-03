@@ -4055,12 +4055,12 @@ def _log_fp4_flag_no_effect_once(candidates: List[str]) -> None:
 
     Called with the backends auto falls back to on SM12x when it does not offer
     CUTLASS alone. That happens when CUTLASS cannot run the call, or when the
-    scales are not laid out as documented. Nothing is logged for an empty list,
-    where no backend can run the call. The once-per-process log then stays for
-    a later call that does fall back.
+    scales are not laid out as documented. Nothing is logged unless a backend
+    other than CUTLASS remains. The once-per-process log then stays for a later
+    call that does fall back.
     """
     global _FP4_FLAG_NO_EFFECT_LOGGED
-    if not candidates:
+    if all(c == "cutlass" for c in candidates):
         return
     with _FP4_STATE_LOCK:  # check and set together, so the log runs at most once
         first = not _FP4_FLAG_NO_EFFECT_LOGGED
