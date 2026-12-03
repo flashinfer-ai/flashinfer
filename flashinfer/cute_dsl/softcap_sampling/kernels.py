@@ -39,8 +39,9 @@ Per row:
           warp after reading the copy) is waited on by the poller before overwriting it.
   finish  after three chunks of the next row (5-slot exp ring + 2 chunks held in registers):
           M, Z from the 8 records; p = e * 2^(ref - M) / Z -> bf16 -> 16-byte stores; rank 0
-          writes argmax / sample / entropy. A second per-request kernel exits immediately for
-          t >= 0.25 and recomputes only cold-request entropy with the ex2 + rcp softcap identity.
+          writes argmax / sample / entropy. A third kernel recomputes the entropy of the rows of
+          requests with t < 0.25 with the ex2 + rcp softcap identity, in one pass over each such
+          row; for every other row it reads only the temperature.
   release the record of row iteration `it` carries the tag it + 1. The CTA that finishes last
           (an acq_rel completion counter in the workspace) zeroes every record and the counter,
           so each launch starts from a zeroed workspace and needs no host-side epoch: launches
@@ -62,6 +63,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from .constants import CTAS_PER_ROW as CN
 from .constants import (
+    COLD_CTA_ROWS,
     LOG2E,
     PHILOX_KEY_A,
     PHILOX_KEY_B,
@@ -283,14 +285,15 @@ def softcap8(
     loc=None,
     ip=None,
 ):
-    """8 packed bf16 logits -> y = K * tanh.approx(l / cap)."""
+    """8 packed bf16 logits -> y = K * tanh.approx(l / cap + 0). Adding +0 in the pre-scale FMA
+    (no extra instruction) maps a -0.0 logit to +0, so it ties with a +0.0 maximum (d == +0)."""
     lines = ["{", ".reg .b32 t<8>;", ".reg .f32 a<8>;"]
     for i in range(4):
         lines.append(f"shl.b32 t{2 * i}, ${8 + i}, 16;")
         lines.append(f"and.b32 t{2 * i + 1}, ${8 + i}, 0xFFFF0000;")
     for j in range(8):
         lines.append(f"mov.b32 a{j}, t{j};")
-        lines.append(f"mul.rn.f32 a{j}, a{j}, $12;")
+        lines.append(f"fma.rn.f32 a{j}, a{j}, $12, 0f00000000;")
         lines.append(f"tanh.approx.f32 a{j}, a{j};")
         lines.append(f"mul.rn.f32 ${j}, a{j}, $13;")
     lines.append("}")
@@ -497,7 +500,7 @@ def softcap_ref(w: Uint32, rcap: Float32, kk: Float32, *, loc=None, ip=None):
             "{\n.reg .b32 t0, t1;\n.reg .f32 a, b;\n"
             "shl.b32 t0, $1, 16;\nand.b32 t1, $1, 0xFFFF0000;\n"
             "mov.b32 a, t0;\nmov.b32 b, t1;\nmax.f32 a, a, b;\n"
-            "mul.rn.f32 a, a, $2;\ntanh.approx.f32 a, a;\n"
+            "fma.rn.f32 a, a, $2, 0f00000000;\ntanh.approx.f32 a, a;\n"
             "mul.rn.f32 $0, a, $3;\n}",
             "=f,r,f,f",
             loc=loc,
@@ -513,7 +516,7 @@ def softcap_raw_direct(raw: Float32, rcap: Float32, kk: Float32, *, loc=None, ip
         _asm(
             [T.f32()],
             [Float32(x).ir_value(loc=loc, ip=ip) for x in (raw, rcap, kk)],
-            "{\n.reg .f32 a;\nmul.rn.f32 a, $1, $2;\n"
+            "{\n.reg .f32 a;\nfma.rn.f32 a, $1, $2, 0f00000000;\n"
             "tanh.approx.f32 a, a;\nmul.rn.f32 $0, a, $3;\n}",
             "=f,f,f,f",
             loc=loc,
@@ -628,8 +631,9 @@ def store_owned_exp(
 
 @dsl_user_op
 def amkey_min(key: Uint32, d: Float32, idx: int, *, loc=None, ip=None):
-    """min(key, bits(d) + idx) as unsigned: d == +0 (an element equal to the thread maximum) gives
-    the key idx, every d < 0 gives a key >= 2^31, so the minimum is the lowest index at the max."""
+    """min(key, bits(d) + idx) as unsigned: d == +0 (an element equal to the thread maximum;
+    softcap8 maps a -0.0 logit to +0, so one against a +0.0 maximum also gives +0) gives the
+    key idx, every d < 0 gives a key >= 2^31, so the minimum is the lowest index at the max."""
     return Uint32(
         _asm(
             [T.i32()],
@@ -1688,6 +1692,24 @@ def _helper_kernel(
     cute.arch.griddepcontrol_launch_dependents()
 
 
+def _cold_chunk(w, c2: Float32, kk: Float32, m2k: Float32):
+    """(max, sum 2^d, sum d 2^d) of one chunk of 8 columns, d = y - max, with the exact softcap."""
+    yy = softcap8_exact(w[0], w[1], w[2], w[3], c2, kk, m2k)
+    mk = cute.arch.fmax(
+        cute.arch.fmax(cute.arch.fmax(yy[0], yy[1]), cute.arch.fmax(yy[2], yy[3])),
+        cute.arch.fmax(cute.arch.fmax(yy[4], yy[5]), cute.arch.fmax(yy[6], yy[7])),
+    )
+    dv = [yy[j] - mk for j in range(CH)]
+    ev = [ex2(dv[j]) for j in range(CH)]
+    zc = ((ev[0] + ev[1]) + (ev[2] + ev[3])) + ((ev[4] + ev[5]) + (ev[6] + ev[7]))
+    sa = dv[0] * ev[0]
+    sb = dv[1] * ev[1]
+    for j in range(1, 4):
+        sa = sa + dv[2 * j] * ev[2 * j]
+        sb = sb + dv[2 * j + 1] * ev[2 * j + 1]
+    return mk, zc, sa + sb
+
+
 @cute.kernel
 def _cold_entropy_kernel(
     mL: cute.Tensor,
@@ -1695,60 +1717,87 @@ def _cold_entropy_kernel(
     mEn: cute.Tensor,
     R: Int32,
     CL: Int32,
+    G: Int32,
     c2: Float32,
     caple: Float32,
 ):
-    """One warp/request; low-temperature requests recompute entropy with the exact softcap."""
+    """Rows of low-temperature requests recompute their entropy with the exact softcap.
+
+    G CTAs of NT threads walk the rows (CTA b takes rows b, b + G, ..., at most COLD_CTA_ROWS
+    of them). Each thread first loads the temperature of one of its CTA's rows into shared
+    memory, so the walk skips rows with t >= 0.25 without a global load. A cold row is one pass:
+    each thread merges an online (max, sum, weighted sum) over its NHELP_CH chunks, then warps
+    and the CTA combine them in a fixed order (as the helper kernel does)."""
     tidx, _, _ = cute.arch.thread_idx()
-    req, _, _ = cute.arch.block_idx()
+    cta, _, _ = cute.arch.block_idx()
     lane = cute.arch.lane_idx()
+    warp = cute.arch.warp_idx()
+    smem = cutlass.memory.SmemAllocator()
+    sW = smem.allocate_tensor(Uint32, cute.make_layout((NW * 4,)), byte_alignment=16)
+    sT = smem.allocate_tensor(
+        Float32, cute.make_layout((COLD_CTA_ROWS,)), byte_alignment=16
+    )
+    aW = sW.iterator.toint()
+    aT = sT.iterator.toint()
     pL = mL.iterator.toint()
     pT = mT.iterator.toint()
     pEn = mEn.iterator.toint()
-    temp = ld_global_f32(pT + Int64(req) * 4)
+    tcol = tidx * CH
 
-    # A direct-tanh ulp is amplified by 1/t. Below 0.25, replace entropy with the exact identity.
-    # The branch is warp-uniform; hot requests execute only one load/test in a single-warp CTA.
-    if temp < Float32(0.25):
-        inv = rcp(cute.arch.fmax(temp, Float32(1e-10)))
-        kk = caple * inv
-        m2k = kk * Float32(-2.0)
-        row0 = req * CL
-        for row in cutlass.range(row0, row0 + CL):
-            raw_t = Float32(-3.402823466e38)
-            for k in cutlass.range(V // (32 * CH), unroll=1):
-                col = tidx * CH + k * 32 * CH
-                w = ld_global_v4(pL + (Int64(row) * V + Int64(col)) * 2)
-                q0 = bmax2(w[0], w[1])
-                q1 = bmax2(w[2], w[3])
-                raw_t = cute.arch.fmax(raw_t, packed_bf16_max_f32(bmax2(q0, q1)))
-            raw_b = warp_max_f32(raw_t)
-            M = softcap_raw_exact(raw_b, c2, kk, m2k)
-
-            z_t = Float32(0.0)
-            s_t = Float32(0.0)
-            for k in cutlass.range(V // (32 * CH), unroll=1):
-                col = tidx * CH + k * 32 * CH
-                w = ld_global_v4(pL + (Int64(row) * V + Int64(col)) * 2)
-                yy = softcap8_exact(w[0], w[1], w[2], w[3], c2, kk, m2k)
-                dv = [yy[j] - M for j in range(CH)]
-                ev = [ex2(dv[j]) for j in range(CH)]
-                zc = ((ev[0] + ev[1]) + (ev[2] + ev[3])) + (
-                    (ev[4] + ev[5]) + (ev[6] + ev[7])
-                )
-                sc = dv[0] * ev[0] + dv[1] * ev[1]
-                for j in cutlass.range_constexpr(1, 4):
-                    sc = sc + dv[2 * j] * ev[2 * j] + dv[2 * j + 1] * ev[2 * j + 1]
-                z_t = z_t + zc
-                s_t = s_t + sc
+    nmine = (R - cta + G - 1) // G  # rows cta, cta + G, ... (<= COLD_CTA_ROWS <= NT)
+    if tidx < nmine:
+        st_shared_f32(
+            aT + tidx * 4, ld_global_f32(pT + Int64((cta + tidx * G) // CL) * 4)
+        )
+    cute.arch.barrier(barrier_id=1, number_of_threads=NT)
+    for i in cutlass.range(nmine, unroll=1):
+        row = cta + i * G
+        temp = ld_shared_f32(aT + i * 4)
+        # A direct-tanh ulp is amplified by 1/t. Below 0.25, replace entropy with the exact
+        # identity. The branch is CTA-uniform.
+        if temp < Float32(0.25):
+            inv = rcp(cute.arch.fmax(temp, Float32(1e-10)))
+            kk = caple * inv
+            m2k = kk * Float32(-2.0)
+            rowL = pL + Int64(row) * (V * 2) + Int64(tcol * 2)
+            m_t, z_t, s_t = _cold_chunk(ld_global_v4(rowL), c2, kk, m2k)
+            for c in cutlass.range(1, NHELP_CH, unroll=4):
+                w = ld_global_v4(rowL + Int64(c * (NT * CH * 2)))
+                mk, zc, sc = _cold_chunk(w, c2, kk, m2k)
+                m_t, z_t, s_t, _, _ = softmax_combine(m_t, z_t, s_t, mk, zc, sc)
+            wm = warp_max_f32(m_t)
+            dw = m_t - wm
+            fw = ex2(dw)
+            wz = z_t * fw
+            ws = fw * (s_t + dw * z_t)
             for o in cutlass.range_constexpr(5):
                 off = 16 >> o
-                z_t = z_t + _shfl_f(z_t, off)
-                s_t = s_t + _shfl_f(s_t, off)
-            cute.arch.griddepcontrol_wait()
+                wz = wz + _shfl_f(wz, off)
+                ws = ws + _shfl_f(ws, off)
             if lane == 0:
-                ent = Float32(math.log(2.0)) * (lg2(z_t) - s_t * rcp(z_t))
-                st_global_f32(pEn + Int64(row) * 4, ent)
+                st_shared_v4(aW + warp * 16, f2u(wm), f2u(wz), f2u(ws), Uint32(0))
+            cute.arch.barrier(barrier_id=1, number_of_threads=NT)
+            if warp == 0:
+                q = ld_shared_v4(aW + lane * 16)
+                cm = u2f(q[0])
+                cz = u2f(q[1])
+                cs = u2f(q[2])
+                M = warp_max_f32(cm)
+                dc = cm - M
+                fc = ex2(dc)
+                cs = fc * (cs + dc * cz)
+                cz = cz * fc
+                for o in cutlass.range_constexpr(5):
+                    off = 16 >> o
+                    cz = cz + _shfl_f(cz, off)
+                    cs = cs + _shfl_f(cs, off)
+                # the main / helper kernel's entropy store must land first
+                cute.arch.griddepcontrol_wait()
+                if lane == 0:
+                    ent = Float32(math.log(2.0)) * (lg2(cz) - cs * rcp(cz))
+                    st_global_f32(pEn + Int64(row) * 4, ent)
+            # warp 0 reads every warp's slot before the next cold row overwrites it
+            cute.arch.barrier(barrier_id=1, number_of_threads=NT)
 
 
 @cute.jit
@@ -1842,10 +1891,11 @@ def _cold_entropy_host(
     mEn: cute.Tensor,
     R: Int32,
     CL: Int32,
+    G: Int32,
     c2: Float32,
     caple: Float32,
     stream: _cuda.CUstream,
 ):
-    _cold_entropy_kernel(mL, mT, mEn, R, CL, c2, caple).launch(
-        grid=[R // CL, 1, 1], block=[32, 1, 1], use_pdl=True, stream=stream
+    _cold_entropy_kernel(mL, mT, mEn, R, CL, G, c2, caple).launch(
+        grid=[G, 1, 1], block=[NT, 1, 1], use_pdl=True, stream=stream
     )

@@ -19,11 +19,14 @@ The reference is a direct FP32 PyTorch evaluation of the contract (exact tanh, s
 log-softmax) with the Gumbel noise from the contract's Philox stream in int64 tensor
 arithmetic. The kernels use approximate tanh / ex2 / lg2, so:
 
-* argmax / sample may differ only on a few FP32 near-tie rows;
+* argmax / sample may differ only on a few rows, each a near-tie: in FP64, the kernel's
+  column scores within softcap * 2^-10 (the approximate tanh's error) of the reference's
+  argmax column, and within softcap * 2^-10 / t + 1e-3 of its sample column;
 * entropy must be within 5e-4 + 1e-4 * |ref| on every row;
-* every probability must be within two BF16 ulps (relative 2^-6) of the reference's
-  BF16-rounded value, each row's L1 distance within 1e-2, and the mean row L1 distance and
-  the |mean signed row-sum difference| within 1e-4 and 5e-5 (normalization bias).
+* every probability must be within two BF16 ulps (representable values, with subnormals
+  flushed to zero) of the reference's BF16-rounded value, each row's L1 distance within 1e-2,
+  and the mean row L1 distance and the |mean signed row-sum difference| within 1e-4 and 5e-5
+  (normalization bias).
 
 These bounds were calibrated against independent FP64 / libdevice re-implementations and
 reject a wrong Philox lane, a wrong counter, unnormalized or biased probabilities and
@@ -160,15 +163,36 @@ def make_inputs(R, n_temps, case, gen_seed=0):
     return logits, temperature
 
 
-def check(ref, out):
-    """The calibrated bounds of the module docstring."""
-    r_am, r_sm, r_en, r_pr = ref
+def check(out, logits, temperature, seed, softcap):
+    """The calibrated bounds of the module docstring, against ``reference``."""
+    r_am, r_sm, r_en, r_pr = reference(logits, temperature, seed, softcap)
     am, sm, en, pr = out
     R, vocab = r_pr.shape
+    temps = temperature.repeat_interleave(R // temperature.numel())
     for name, a, b, frac in (("argmax", r_am, am, 5e-4), ("sample", r_sm, sm, 2e-3)):
         assert bool(((b >= 0) & (b < vocab)).all()), f"{name} index out of range"
-        bad = int((a != b).sum())
-        assert bad <= max(1, int(frac * R)), f"{name}: {bad} of {R} rows differ"
+        rows = (a != b).nonzero()[:, 0].tolist()
+        assert len(rows) <= max(1, int(frac * R)), (
+            f"{name}: {len(rows)} of {R} rows differ"
+        )
+        # each mismatch must be a near-tie of the FP64 score it maximizes
+        for r in rows:
+            cols = torch.stack((a[r], b[r]))
+            sc = torch.tanh(logits[r, cols].double() / softcap) * softcap
+            tol = softcap * 2.0**-10
+            if name == "sample":
+                t = float(temps[r])
+                sc, tol = sc / max(t, 1e-10), tol / max(t, 1e-10) + 1e-3
+                if t > 0:
+                    u = [philox_uniforms(seed, r * vocab + c, 1) for c in cols.tolist()]
+                    sc = sc - torch.log(
+                        -torch.log(torch.cat(u).double().clamp_min(1e-20))
+                    )
+            best, got = sc.tolist()
+            assert best - got <= tol, (
+                f"{name}: row {r} picked {int(b[r])} with score {got}, "
+                f"reference {int(a[r])} with {best} (tolerance {tol})"
+            )
     assert torch.isfinite(en).all()
     err = (en.double() - r_en.double()).abs()
     assert bool((err <= 5e-4 + 1e-4 * r_en.double().abs()).all()), (
@@ -176,13 +200,18 @@ def check(ref, out):
     )
     sum_l1 = sum_bias = 0.0
     for r0 in range(0, R, 128):
-        a = r_pr[r0 : r0 + 128].float()
-        b = pr[r0 : r0 + 128].float()
+        a = r_pr[r0 : r0 + 128]
+        b = pr[r0 : r0 + 128]
         assert torch.isfinite(b).all()
-        diff = b - a
-        assert bool((diff.abs() <= 2.0**-6 * a + 1e-37).all()), (
-            "probability beyond 2 ulps"
-        )
+        # Non-negative BF16 values order like their bit patterns, so a bit-pattern distance
+        # counts representable values (ulps). The kernels flush subnormals to zero
+        # (ex2.approx.ftz): every subnormal counts as zero, and 2^-126 as one ulp above it.
+        ulps = (
+            (b.view(torch.int16).int() - 0x7F).clamp_min(0)
+            - (a.view(torch.int16).int() - 0x7F).clamp_min(0)
+        ).abs()
+        assert int(ulps.max()) <= 2, f"probability {int(ulps.max())} BF16 ulps away"
+        diff = b.float() - a.float()
         l1 = diff.abs().sum(dim=1, dtype=torch.float64)
         assert float(l1.max()) <= 1e-2, f"row L1 {float(l1.max())}"
         sum_l1 += float(l1.sum())
@@ -196,6 +225,15 @@ def assert_equal(a, b):
         assert torch.equal(x, y)
 
 
+def empty_outputs(rows):
+    return (
+        torch.empty(rows, dtype=torch.int64, device="cuda"),
+        torch.empty(rows, dtype=torch.int64, device="cuda"),
+        torch.empty(rows, dtype=torch.float32, device="cuda"),
+        torch.empty(rows, V, dtype=torch.bfloat16, device="cuda"),
+    )
+
+
 # --- tests ------------------------------------------------------------------------------------
 @requires_kernels
 @pytest.mark.parametrize(
@@ -205,8 +243,7 @@ def assert_equal(a, b):
 def test_matches_reference(rows, n_temps, case):
     logits, temperature = make_inputs(rows, n_temps, case)
     seed = 1234567
-    out = f(logits, temperature, seed, 30.0)
-    check(reference(logits, temperature, seed, 30.0), out)
+    check(f(logits, temperature, seed, 30.0), logits, temperature, seed, 30.0)
 
 
 @requires_kernels
@@ -217,8 +254,7 @@ def test_softcap_range(softcap):
     # saturates tanh, and the argmax among saturated columns is a rounding tie.
     logits = (logits.float() * (softcap / 30.0)).to(torch.bfloat16)
     temperature = temperature * (softcap / 30.0)
-    out = f(logits, temperature, 99, softcap)
-    check(reference(logits, temperature, 99, softcap), out)
+    check(f(logits, temperature, 99, softcap), logits, temperature, 99, softcap)
 
 
 @requires_kernels
@@ -226,7 +262,7 @@ def test_seed_tensor_and_determinism():
     logits, temperature = make_inputs(512, 2, "serving", gen_seed=2)
     key = 2**32 - 7
     a = f(logits, temperature, key, 30.0)
-    check(reference(logits, temperature, key, 30.0), a)
+    check(a, logits, temperature, key, 30.0)
     for seed in (
         torch.tensor([key], dtype=torch.int64, device="cuda"),
         torch.tensor([(3 << 32) | key, 1], dtype=torch.int64, device="cuda"),
@@ -254,12 +290,7 @@ def test_cuda_graph_replay():
     rows = 1536
     logits, temperature = make_inputs(rows, 6, "serving", gen_seed=4)
     seed = torch.tensor([3], dtype=torch.int64, device="cuda")
-    out = (
-        torch.empty(rows, dtype=torch.int64, device="cuda"),
-        torch.empty(rows, dtype=torch.int64, device="cuda"),
-        torch.empty(rows, dtype=torch.float32, device="cuda"),
-        torch.empty(rows, V, dtype=torch.bfloat16, device="cuda"),
-    )
+    out = empty_outputs(rows)
     s = torch.cuda.Stream()
     s.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(s):
@@ -274,6 +305,49 @@ def test_cuda_graph_replay():
         eager = f(logits, temperature, value, 30.0)
         torch.cuda.synchronize()
         assert_equal(out, eager)
+
+
+@requires_kernels
+def test_cuda_graphs_on_one_stream(monkeypatch):
+    """Graphs captured on one stream replay in any order, around eager calls on that stream:
+    each captured call owns a workspace that its graph zeroes, apart from the eager one."""
+    from flashinfer.cute_dsl.softcap_sampling import launch
+
+    workspaces = []
+
+    def spy(device):
+        ws = real(device)
+        workspaces.append((torch.cuda.is_current_stream_capturing(), ws.data_ptr()))
+        return ws
+
+    real = launch._workspace
+    monkeypatch.setattr(launch, "_workspace", spy)
+    inputs = [
+        make_inputs(r, n, "serving", gen_seed=r) for r, n in ((1536, 6), (300, 3))
+    ]
+    outs = [empty_outputs(L.shape[0]) for L, _ in inputs]
+    seed = torch.tensor([3], dtype=torch.int64, device="cuda")
+    for (L, T), out in zip(inputs, outs, strict=True):
+        # compile the tensor-seed kernels, on another stream
+        f(L, T, seed, 30.0, out=out)
+    graphs = [torch.cuda.CUDAGraph() for _ in inputs]
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):  # s's first call is captured
+        for g, (L, T), out in zip(graphs, inputs, outs, strict=True):
+            with torch.cuda.graph(g, stream=s):
+                f(L, T, seed, 30.0, out=out)
+        for value in (17, 2**31 + 5):
+            seed.fill_(value)
+            # eager calls on s before the replays (first value) and between them (second)
+            eager = [f(L, T, value, 30.0) for L, T in inputs]
+            for i in (1, 0):  # the second graph first
+                graphs[i].replay()
+                assert_equal(outs[i], eager[i])
+    torch.cuda.current_stream().wait_stream(s)
+    captured = [p for capturing, p in workspaces if capturing]
+    assert len(captured) == 2 and captured[0] != captured[1]
+    assert not set(captured) & {p for capturing, p in workspaces if not capturing}
 
 
 @requires_kernels

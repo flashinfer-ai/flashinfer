@@ -13,9 +13,10 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-The ``@backend_requirement`` common check of
-``flashinfer.sampling.softcap_sampling_from_logits``. The API serves exactly what the CuTe-DSL
-kernels serve and raises on anything else; there is no fallback.
+Argument checks of ``flashinfer.sampling.softcap_sampling_from_logits``, run by its
+``@backend_requirement`` common check (which also gates the compute capability). The API
+serves exactly what the CuTe-DSL kernels serve and raises on anything else; there is no
+fallback.
 """
 
 import functools
@@ -23,7 +24,6 @@ from typing import Optional, Tuple, Union
 
 import torch
 
-from ...utils import supported_compute_capability
 from .constants import MAX_ROWS, MAX_SEED, MAX_SOFTCAP, MIN_SOFTCAP, VOCAB_SIZE
 
 Outputs = Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
@@ -36,7 +36,17 @@ def _cute_dsl_available() -> bool:
     return is_cute_dsl_available()
 
 
-@supported_compute_capability([90, 100, 103])
+def _overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether the memory of two contiguous tensors intersects."""
+    a0, b0 = a.data_ptr(), b.data_ptr()
+    return (
+        a.numel() > 0
+        and b.numel() > 0
+        and a0 < b0 + b.numel() * b.element_size()
+        and b0 < a0 + a.numel() * a.element_size()
+    )
+
+
 def check_softcap_sampling_from_logits(
     logits: torch.Tensor,
     temperature: torch.Tensor,
@@ -79,11 +89,13 @@ def check_softcap_sampling_from_logits(
         if (
             seed.device != logits.device
             or seed.dtype != torch.int64
+            or seed.dim() != 1
             or seed.numel() < 1
+            or not seed.is_contiguous()
         ):
             raise ValueError(
-                "a tensor seed must be an int64 tensor with at least one element on the "
-                "logits' device"
+                "a tensor seed must be a contiguous 1-D int64 tensor with at least one "
+                "element on the logits' device"
             )
     elif (
         isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed < MAX_SEED
@@ -116,6 +128,15 @@ def check_softcap_sampling_from_logits(
                 )
         if out[3].data_ptr() % 16:
             raise ValueError("out probs must be 16-byte aligned")
+        # The kernels read the inputs while they write the outputs, in no fixed order.
+        named = [("logits", logits), ("temperature", temperature)]
+        if isinstance(seed, torch.Tensor):
+            named.append(("seed", seed))
+        for t, (name, _, _) in zip(out, expect, strict=True):
+            for other, u in named:
+                if _overlap(t, u):
+                    raise ValueError(f"out {name} must not overlap {other}")
+            named.append((name, t))
     if not _cute_dsl_available():
         raise RuntimeError("softcap_sampling_from_logits requires nvidia-cutlass-dsl")
     return True

@@ -14,9 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 Host side of ``flashinfer.sampling.softcap_sampling_from_logits``: the persistent compile
-cache, the per-stream exchange workspace and the three launches. Every cache below is keyed by
-its arguments (``functools.cache``); none is filled while the stream is capturing a CUDA graph
-except the workspace (see :func:`_workspace`).
+cache, the exchange workspace and the three launches. Every cache below is keyed by its
+arguments (``functools.cache``); none is filled while the stream is capturing a CUDA graph (see
+:func:`_workspace` for the workspace).
 """
 
 import functools
@@ -24,7 +24,9 @@ from typing import Any, Tuple, Union
 
 import torch
 
+from ...utils import _get_stream_cache_buf
 from .constants import (
+    COLD_CTA_ROWS,
     CTAS_PER_ROW,
     HELPER_CTAS,
     HELPER_ROW_COST,
@@ -82,7 +84,8 @@ def _compile(kernel: str, seed_from_tensor: bool):
     else:
         args = (
             kernels._cold_entropy_host,
-            *(logits, temperature, entropy, Int32(1), Int32(1), c2, caple, stream),
+            *(logits, temperature, entropy, Int32(1), Int32(1), Int32(1), c2, caple),
+            stream,
         )
     return cute.compile(*args, options="--enable-tvm-ffi")
 
@@ -111,9 +114,14 @@ def _compiled(kernel: str, device_index: int, seed_from_tensor: bool = False):
 
 
 @functools.cache
+def _sm_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+@functools.cache
 def _device_layout(device_index: int) -> Tuple[int, int]:
     """(row groups, helper CTAs) for this device's SM count."""
-    nsm = torch.cuda.get_device_properties(device_index).multi_processor_count
+    nsm = _sm_count(device_index)
     groups = max(1, nsm // CTAS_PER_ROW)
     helpers = HELPER_CTAS if nsm - CTAS_PER_ROW * groups >= HELPER_CTAS else 0
     return groups, helpers
@@ -141,15 +149,27 @@ def _record_chunks(device_index: int) -> int:
     return groups * 2 * CTAS_PER_ROW * 4
 
 
-@functools.cache
-def _workspace(device_index: int, stream: int) -> torch.Tensor:
-    """Exchange records of one (device, stream), then a 16-byte completion counter. Launches on
-    one stream are ordered, so they can share it; concurrent launches on different streams
-    must not. It is zero at rest (every launch leaves it zeroed); one first allocated during a
-    CUDA graph capture comes from the graph's memory pool and is zeroed by a captured memset."""
-    return torch.zeros(
-        (_record_chunks(device_index) + 1) * 4, dtype=torch.int32, device=device_index
-    )
+def _workspace(device: torch.device) -> torch.Tensor:
+    """Exchange records, then a 16-byte completion counter, zero when a launch starts.
+
+    Every launch leaves the workspace zeroed (its last CTA clears the records and the
+    counter), so a zeroed buffer stays valid for every later launch ordered after it; only
+    launches that may overlap need separate buffers. As for the radix top-k row states
+    (``flashinfer.topk._get_row_states_buffer``):
+
+    - Outside CUDA graph capture, launches on one stream are ordered, so this returns the
+      current stream's cached buffer, zeroed when it was allocated.
+    - Under capture the replay stream and order are unknown, and graphs may replay
+      concurrently, so each captured call gets its own allocation from the graph's private
+      pool. Its captured memset zeroes it again on every replay, and it never enters the
+      per-stream cache.
+    """
+    num_bytes = (_record_chunks(device.index) + 1) * 16
+    if torch.cuda.is_current_stream_capturing():
+        return torch.zeros(num_bytes // 4, dtype=torch.int32, device=device)
+    return _get_stream_cache_buf(
+        "softcap_sampling_workspace", num_bytes, device, zero_init=True
+    ).view(torch.int32)
 
 
 @functools.cache
@@ -182,7 +202,7 @@ def run(
     rows_per_temp = rows // temperature.numel()
     n_help = _helper_rows(rows, groups, helpers)
     n_main = rows - n_help
-    workspace = _workspace(dev, torch.cuda.current_stream(logits.device).cuda_stream)
+    workspace = _workspace(logits.device)
     keys: Tuple[int, ...]
     if seed_from_tensor:
         seed_t, keys = seed, (0,) * 20  # the kernels derive the round keys from seed[0]
@@ -212,4 +232,9 @@ def run(
     )
     if n_help:
         helper(*common, seed_t, rows, n_main, helpers, clm, clb, keys, c2, caple)
-    cold_entropy(logits, temperature, entropy, rows, rows_per_temp, c2, caple)
+    # one 1024-thread CTA per SM walks the rows (more CTAs if one would get more than
+    # COLD_CTA_ROWS); only the rows of requests with t < 0.25 read their logits
+    cold_ctas = min(rows, max(_sm_count(dev), -(-rows // COLD_CTA_ROWS)))
+    cold_entropy(
+        logits, temperature, entropy, rows, rows_per_temp, cold_ctas, c2, caple
+    )

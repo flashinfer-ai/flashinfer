@@ -40,3 +40,5 @@ HELPER_CTAS = 4  # helper CTAs on the SMs the cooperative grid leaves idle
 # Ratio of a helper row's time to one cooperative row period on H200; only balances the
 # helper suffix length against the cooperative grid.
 HELPER_ROW_COST = 10.0
+# Rows one cold-entropy CTA covers at most: one temperature per thread of its prefetch.
+COLD_CTA_ROWS = 1024
