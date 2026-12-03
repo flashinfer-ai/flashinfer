@@ -270,17 +270,26 @@ def test_logits_ragged_exact(ext, pre):
 
 
 def test_logits_ragged_min_scored_len_and_topk():
+    # the second request's rows see 475 .. 525 keys from column 900 % 64 = 4:
+    # warpgroups that mix skipped and scored rows
     q, k, cu_q, cu_k, offs, st, en, w = _ragged_batch(
-        [600, 200], [3000, 9000], ints=False
+        [600, 200], [3000, 1900], ints=False
     )
+    lens = en - st
+    assert (lens[600:] <= K).any() and (lens[600:] > K).any()
     out = torch.full((q.shape[0], logits_width(w)), -7.0, device="cuda")
     logits, col = dsa_indexer_logits(
         q, k, None, st, en, max_row_keys=w, min_scored_len=K, out=out, backend="sm90"
     )
     assert logits.data_ptr() == out.data_ptr()
-    lens = en - st
     assert (out[lens <= K] == -7.0).all()
-    # the logits feed top_k_ragged_transform; float inputs: no ties at the cutoff
+    for r, s in enumerate(_row_scores(q, k, st, en)):
+        if s.numel() > K:  # (float inputs: the reference sums in another order)
+            c = int(col[r])
+            torch.testing.assert_close(logits[r, c : c + s.numel()], s)
+    # the logits feed top_k_ragged_transform: the same scores as the
+    # deterministic selection (ids may differ among ties at the cutoff, e.g. the
+    # exact zeros of relu sums in rows just over 512 keys)
     zeros = torch.zeros_like(lens)
     ids = flashinfer.top_k_ragged_transform(logits, zeros, lens, K, row_starts=col)
     det, _ = dsa_indexer_det_topk(
@@ -295,7 +304,14 @@ def test_logits_ragged_min_scored_len_and_topk():
         return_scores=False,
         backend="sm90",
     )
-    assert torch.equal(ids.sort(1).values, det.sort(1).values)
+
+    def picked(sel):
+        cols = (sel + col[:, None]).clamp(min=0).long()
+        v = torch.where(sel >= 0, logits.gather(1, cols), -float("inf"))
+        return v.sort(1).values
+
+    assert torch.equal(ids[lens <= K].sort(1).values, det[lens <= K].sort(1).values)
+    assert torch.equal(picked(ids)[lens > K], picked(det)[lens > K])
 
 
 @pytest.mark.parametrize("B,next_n,ctx", PAGED)
@@ -334,6 +350,113 @@ def test_paged_matches_ragged_bitwise(B, next_n, ctx):
         for i in range(next_n):
             c = int(lens[b, i])
             assert torch.equal(paged[b * next_n + i, :c], ragged[i, :c]), f"{b}/{i}"
+
+
+def test_logits_ragged_arbitrary_windows():
+    # windows of any origin in any row order (rows of one warpgroup with
+    # different 64-key origins, middle rows included)
+    g = torch.Generator(device="cuda").manual_seed(3)
+    rows, nk = 200, 9000
+    q = _vals((rows, 4, 128), g, True)
+    k = _vals((nk, 128), g, True)
+    st = torch.randint(0, 6000, (rows,), generator=g, device="cuda").int()
+    st[:32] = 130  # one shared origin (TMA stores)
+    st[32:64] = 700  # a shared first / last origin with a middle outlier
+    st[45] = 64
+    ln = torch.randint(0, 3000, (rows,), generator=g, device="cuda").int()
+    en = st + ln
+    logits, col = dsa_indexer_logits(
+        q, k, None, st, en, max_row_keys=int(ln.max()), backend="sm90"
+    )
+    for r, s in enumerate(_row_scores(q, k, st, en)):
+        c = int(col[r])
+        assert torch.equal(logits[r, c : c + s.numel()], s), f"row {r}"
+
+
+def test_inputs_and_workspaces_of_any_layout():
+    q, k, cu_q, cu_k, offs, st, en, w = _ragged_batch([300, 200], [4096, 1000])
+    kw = dict(top_k=K, q_causal_offsets=offs, ratio=4, max_seqlen_k=w, backend="sm90")
+    i0, s0 = dsa_indexer_det_topk(q, k, None, cu_q, cu_k, **kw)
+    # keys at a 2-byte (not 16-byte) aligned base
+    kbuf = torch.empty(k.numel() + 1, dtype=k.dtype, device="cuda")
+    k_mis = kbuf[1:].view_as(k)
+    k_mis.copy_(k)
+    i1, s1 = dsa_indexer_det_topk(q, k_mis, None, cu_q, cu_k, **kw)
+    assert torch.equal(i0, i1) and torch.equal(s0, s1)
+    width = logits_width(w)
+    # an fp32 workspace with more rows than the chunk, and a byte workspace one
+    # byte longer than its floats (64-row chunks)
+    for ws in (
+        torch.empty((1024, width), dtype=torch.float32, device="cuda"),
+        torch.empty(64 * width * 4 + 1, dtype=torch.uint8, device="cuda"),
+    ):
+        i2, s2 = dsa_indexer_det_topk(q, k, None, cu_q, cu_k, workspace_buffer=ws, **kw)
+        assert torch.equal(i0, i2) and torch.equal(s0, s2)
+
+
+def test_extreme_causal_offsets():
+    # off + u + 1 overflows int64; every key stays visible (or none, for the minimum)
+    g = torch.Generator(device="cuda").manual_seed(4)
+    q = _vals((2, 4, 128), g, True)
+    k = _vals((3, 128), g, True)
+    cu_q = torch.tensor([0, 1, 2], dtype=torch.int32, device="cuda")
+    cu_k = torch.tensor([0, 1, 3], dtype=torch.int32, device="cuda")
+    offs = torch.tensor([2**63 - 1, -(2**63)], dtype=torch.int64, device="cuda")
+    for ratio in (1, 4):
+        idx, _ = dsa_indexer_det_topk(
+            q,
+            k,
+            None,
+            cu_q,
+            cu_k,
+            top_k=K,
+            q_causal_offsets=offs,
+            ratio=ratio,
+            backend="sm90",
+        )
+        assert idx[0, 0] == 0 and (idx[0, 1:] == -1).all()
+        assert (idx[1] == -1).all()
+
+
+def test_paged_layout_edges():
+    B, next_n = 3, 2
+    q, kc, table, lens = _paged_batch(B, next_n, 6000, heads=8)
+    ref, _ = dsa_indexer_logits(
+        q[:, :, :4].contiguous(),
+        kc,
+        None,
+        None,
+        None,
+        block_table=table,
+        context_lens=lens,
+        backend="sm90",
+    )
+    # a head slice whose storage ends at the last row's fourth head, and stale
+    # page ids in the table slots past each request's keys
+    buf = torch.zeros(B * next_n * 8 * 128 - 4 * 128, dtype=q.dtype, device="cuda")
+    qs = buf.as_strided((B, next_n, 4, 128), (next_n * 8 * 128, 8 * 128, 128, 1))
+    qs.copy_(q[:, :, :4])
+    stale = table.clone()
+    for b in range(B):
+        stale[b, -(-int(lens[b].max()) // 16) :] = 2**30
+    got, _ = dsa_indexer_logits(
+        qs, kc, None, None, None, block_table=stale, context_lens=lens, backend="sm90"
+    )
+    for r in range(B * next_n):
+        n = int(lens.view(-1)[r])
+        assert torch.equal(got[r, :n], ref[r, :n]), f"row {r}"
+    # a table without slots: [1, 0] logits
+    z, _ = dsa_indexer_logits(
+        q[:1, :1, :4],
+        kc,
+        None,
+        None,
+        None,
+        block_table=torch.zeros(1, 0, dtype=torch.int32, device="cuda"),
+        context_lens=torch.zeros(1, 1, dtype=torch.int32, device="cuda"),
+        backend="sm90",
+    )
+    assert z.shape == (1, 0)
 
 
 def test_cuda_graph_capture():
@@ -410,3 +533,23 @@ def test_argument_errors():
         dsa_indexer_logits(q, k, None, st, en, max_row_keys=w, backend="sm120")
     with pytest.raises(ValueError, match="max_row_keys"):
         dsa_indexer_logits(q, k, None, st, en, backend="sm90")
+    # rows that overlap in memory
+    shared = torch.empty(1, logits_width(w), device="cuda").expand(64, -1)
+    with pytest.raises(ValueError, match="out must be"):
+        dsa_indexer_logits(
+            q, k, None, st, en, max_row_keys=w, out=shared, backend="sm90"
+        )
+    pq, kc, table, lens = _paged_batch(2, 1, 3000)
+    pshared = torch.empty(1, table.shape[1] * 16, device="cuda").expand(2, -1)
+    with pytest.raises(ValueError, match="out must be"):
+        dsa_indexer_logits(
+            pq,
+            kc,
+            None,
+            None,
+            None,
+            block_table=table,
+            context_lens=lens,
+            out=pshared,
+            backend="sm90",
+        )

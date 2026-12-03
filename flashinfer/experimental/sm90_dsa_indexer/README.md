@@ -35,7 +35,8 @@ The backend is JIT-only (CuTe DSL).
   64-key tiles, which one producer warp streams by TMA through a 6-stage ring.
   The relu and head sum happen in registers, and the tiles leave by TMA bulk
   stores into a layout whose row origin is the 64-aligned key below the row's
-  first key.
+  first key. A warpgroup whose 32 rows do not all share one origin, or that
+  holds rows skipped by `min_scored_len`, stores per element instead.
 - **Paged scorer** (`score_paged_sm90.py`): a CTA streams a range of 64-key
   tiles of one request (four 16-key pages each) through a `cp.async` ring and
   scores all of the request's `next_n` rows with them, so each page is read

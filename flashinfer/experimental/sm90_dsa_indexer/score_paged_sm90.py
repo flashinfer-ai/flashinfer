@@ -131,6 +131,9 @@ class QsaIndexerScoreDecode:
         if n_vis_max > max_vis:
             n_vis_max = max_vis
         n_tiles_b = (n_vis_max + BLOCK_N - 1) // BLOCK_N
+        # table slots past the request's visible keys may hold stale page ids:
+        # the loads of a partial last tile read page 0 there
+        n_pages = (n_vis_max + PAGE_ROWS - 1) // PAGE_ROWS
         per = (n_tiles_b + splits - 1) // splits
         t0 = sp * per
         nt = n_tiles_b - t0
@@ -196,7 +199,7 @@ class QsaIndexerScoreDecode:
         # prologue: tiles 0 .. S-2 in flight (one commit group per tile, empty or not)
         for st in cutlass.range_constexpr(S - 1):
             if st < nt:
-                _load_tile(atom, mK, mTab, b, t0 + st, st, max_pages, sK, tidx)
+                _load_tile(atom, mK, mTab, b, t0 + st, st, n_pages, sK, tidx)
             cute.arch.cp_async_commit_group()
 
         thr_mma = tiled_mma.get_slice(tidx)
@@ -222,7 +225,7 @@ class QsaIndexerScoreDecode:
                     b,
                     t0 + it + S - 1,
                     (it + S - 1) % S,
-                    max_pages,
+                    n_pages,
                     sK,
                     tidx,
                 )
@@ -275,7 +278,7 @@ def _load_tile(
     b,
     tile,
     stage,
-    max_pages,
+    n_pages,
     sK: cute.Tensor,
     tidx,
 ):
@@ -286,7 +289,7 @@ def _load_tile(
         kc = cid % (HEAD_DIM // 8)
         pslot = tile * (BLOCK_N // PAGE_ROWS) + krow // PAGE_ROWS
         page = cutlass.Int32(0)
-        if pslot < max_pages:
+        if pslot < n_pages:
             page = mTab[b, pslot]
         if page < 0:
             page = cutlass.Int32(0)
@@ -305,8 +308,8 @@ _COMPILED: dict = {}
 _STREAMS: dict = {}
 
 
-def _stream():
-    h = torch.cuda.current_stream().cuda_stream
+def _stream(device):
+    h = torch.cuda.current_stream(device).cuda_stream
     s = _STREAMS.get(h)
     if s is None:
         s = cuda.CUstream(h)
@@ -332,58 +335,62 @@ def run(
     ``out [B * Q, width]`` fp32 (unit column stride)."""
     nseq = page_table.shape[0]
     qheads = q.stride(0) // HEAD_DIM  # head slots per row in memory
-    q2 = q.as_strided((q.shape[0] * qheads, HEAD_DIM), (HEAD_DIM, 1))
-    k2 = k_cache.reshape(-1, HEAD_DIM)
-    key = (rows_per_seq, nstage)
-    fn = _COMPILED.get(key)
-    if fn is None:
-        kern = QsaIndexerScoreDecode(rows_per_seq, nstage)
-        args = (
-            from_dlpack(q2, assumed_align=16, enable_tvm_ffi=True).mark_layout_dynamic(
-                leading_dim=1
-            ),
-            from_dlpack(k2, assumed_align=16, enable_tvm_ffi=True).mark_layout_dynamic(
-                leading_dim=1
-            ),
-            from_dlpack(
-                page_table, assumed_align=4, enable_tvm_ffi=True
-            ).mark_layout_dynamic(leading_dim=1),
-            from_dlpack(lens, assumed_align=4, enable_tvm_ffi=True).mark_layout_dynamic(
-                leading_dim=0
-            ),
-            from_dlpack(out, assumed_align=4, enable_tvm_ffi=True).mark_layout_dynamic(
-                leading_dim=1
-            ),
-        )
-        fn = build_and_load_cute_dsl_kernel(
-            "sm90_dsa_indexer_score_paged",
-            f"bf16_d{HEAD_DIM}_h{HEADS}_q{rows_per_seq}_ns{nstage}",
-            lambda: cute.compile(
-                kern,
-                *args,
-                cutlass.Int32(nseq),
-                cutlass.Int32(qheads),
-                cutlass.Int32(page_table.shape[1]),
-                cutlass.Int32(out.shape[1]),
-                cutlass.Int32(splits),
-                cutlass.Float32(scale),
-                _stream(),
-                options="--enable-tvm-ffi",
-            ),
-            (__file__,),
-        )
-        _COMPILED[key] = fn
-    fn(
-        q2,
-        k2,
-        page_table,
-        lens,
-        out,
-        nseq,
-        qheads,
-        page_table.shape[1],
-        out.shape[1],
-        splits,
-        scale,
-        _stream(),
+    # the [rows * qheads, 128] view ends at the last head the kernel reads
+    q2 = q.as_strided(
+        (max(0, (q.shape[0] - 1) * qheads + HEADS), HEAD_DIM), (HEAD_DIM, 1)
     )
+    with torch.cuda.device(q.device):
+        k2 = k_cache.reshape(-1, HEAD_DIM)
+        key = (rows_per_seq, nstage)
+        fn = _COMPILED.get(key)
+        if fn is None:
+            kern = QsaIndexerScoreDecode(rows_per_seq, nstage)
+            args = (
+                from_dlpack(
+                    q2, assumed_align=16, enable_tvm_ffi=True
+                ).mark_layout_dynamic(leading_dim=1),
+                from_dlpack(
+                    k2, assumed_align=16, enable_tvm_ffi=True
+                ).mark_layout_dynamic(leading_dim=1),
+                from_dlpack(
+                    page_table, assumed_align=4, enable_tvm_ffi=True
+                ).mark_layout_dynamic(leading_dim=1),
+                from_dlpack(
+                    lens, assumed_align=4, enable_tvm_ffi=True
+                ).mark_layout_dynamic(leading_dim=0),
+                from_dlpack(
+                    out, assumed_align=4, enable_tvm_ffi=True
+                ).mark_layout_dynamic(leading_dim=1),
+            )
+            fn = build_and_load_cute_dsl_kernel(
+                "sm90_dsa_indexer_score_paged",
+                f"bf16_d{HEAD_DIM}_h{HEADS}_q{rows_per_seq}_ns{nstage}",
+                lambda: cute.compile(
+                    kern,
+                    *args,
+                    cutlass.Int32(nseq),
+                    cutlass.Int32(qheads),
+                    cutlass.Int32(page_table.shape[1]),
+                    cutlass.Int32(out.shape[1]),
+                    cutlass.Int32(splits),
+                    cutlass.Float32(scale),
+                    _stream(q.device),
+                    options="--enable-tvm-ffi",
+                ),
+                (__file__,),
+            )
+            _COMPILED[key] = fn
+        fn(
+            q2,
+            k2,
+            page_table,
+            lens,
+            out,
+            nseq,
+            qheads,
+            page_table.shape[1],
+            out.shape[1],
+            splits,
+            scale,
+            _stream(q.device),
+        )

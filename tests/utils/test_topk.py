@@ -4402,8 +4402,12 @@ def test_sampled_topk_sm90_ragged_transform(kind, with_row_starts, set_topk_algo
     set_topk_algo("sampled")
     assert flashinfer.topk.can_use_sampled_topk_sm90("sampled", x, k, False, 0)
     out = flashinfer.top_k_ragged_transform(x, offsets, lengths, k, row_starts=starts)
+    _check_sampled_out(out, x, lengths, starts, offsets, k)
+
+
+def _check_sampled_out(out, x, lengths, starts, offsets, k):
     st = torch.zeros_like(lengths) if starts is None else starts
-    for r in range(rows):
+    for r in range(x.shape[0]):
         n, s0, o = int(lengths[r]), int(st[r]), int(offsets[r])
         m = min(max(n, 0), k)
         assert (out[r, m:] == -1).all(), f"row {r}: padding"
@@ -4432,3 +4436,85 @@ def test_sampled_topk_sm90_dispatch():
     assert not use(
         None, x[:, 1:], 512, False, flashinfer.TopKTieBreak.NONE
     )  # unaligned
+
+
+def _sample_chunk_start(q, n):
+    # first element of sample chunk q (of 64, 32 elements each) of an n-long row
+    return q * (n - 32) // 63
+
+
+@pytest.mark.parametrize("case", ["underfill", "tight_storage", "long_row"])
+def test_sampled_topk_sm90_fallbacks(case, set_topk_algo):
+    _require_sampled_topk_sm90()
+    k = 512
+    gen = torch.Generator(device="cuda").manual_seed(1)
+    starts = None
+    if case == "underfill":
+        # two sample chunks hold the only large values: the estimate (about the
+        # 11th largest sample) collects 64 < 512 candidates and the row falls back
+        rows, n = 16, 200000
+        x = torch.randn(rows, n, generator=gen, device="cuda")
+        for q in (5, 40):
+            c = _sample_chunk_start(q, n)
+            x[:, c : c + 32] = 100.0
+    elif case == "tight_storage":
+        # equal values overflow the candidate buffer (two-pass fallback); the last
+        # row's last 16-byte group ends past the storage: [16, 4097], pitch 4100
+        rows, n = 16, 4097
+        base = torch.zeros(15 * 4100 + n, device="cuda")
+        x = base.as_strided((rows, n), (4100, 1))
+    else:
+        # rows longer than int32 / 63: the sample positions must not overflow
+        rows, n = 1, 35_000_000
+        x = torch.randn(rows, n, generator=gen, device="cuda")
+    lengths = torch.full((rows,), n, dtype=torch.int32, device="cuda")
+    offsets = torch.arange(rows, device="cuda", dtype=torch.int32) * 3
+    set_topk_algo("sampled")
+    assert flashinfer.topk.can_use_sampled_topk_sm90("sampled", x, k, False, 0)
+    out = flashinfer.top_k_ragged_transform(x, offsets, lengths, k, row_starts=starts)
+    _check_sampled_out(out, x, lengths, starts, offsets, k)
+
+
+def test_sampled_topk_sm90_cuda_graph(set_topk_algo):
+    _require_sampled_topk_sm90()
+    k = 512
+    gen = torch.Generator(device="cuda").manual_seed(2)
+    x = torch.randn(64, 40000, generator=gen, device="cuda")
+    lengths = torch.randint(
+        1, 40000, (64,), generator=gen, device="cuda", dtype=torch.int32
+    )
+    offsets = torch.zeros_like(lengths)
+    set_topk_algo("auto")
+    assert flashinfer.topk.can_use_sampled_topk_sm90(None, x, k, False, 0)
+
+    def step():
+        return flashinfer.top_k_ragged_transform(
+            x, offsets, lengths, k, dsa_graph_safe=True
+        )
+
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        step()
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g, stream=s):
+        out = step()
+    x.copy_(torch.randn(64, 40000, generator=gen, device="cuda"))
+    g.replay()
+    torch.cuda.synchronize()
+    _check_sampled_out(out, x, lengths, None, offsets, k)
+
+
+def test_sampled_topk_sm90_argument_errors(set_topk_algo):
+    _require_sampled_topk_sm90()
+    x = torch.randn(32, 4096, device="cuda")
+    ok = torch.full((32,), 4096, dtype=torch.int32, device="cuda")
+    set_topk_algo("sampled")
+    for bad in (ok[:31], ok.long(), ok.view(2, 16), ok.repeat(2)[::2]):
+        with pytest.raises(ValueError, match="lengths"):
+            flashinfer.top_k_ragged_transform(x, ok, bad, 512)
+    with pytest.raises(ValueError, match="offsets"):
+        flashinfer.top_k_ragged_transform(x, ok[:16], ok, 512)
+    with pytest.raises(ValueError, match="row_starts"):
+        flashinfer.top_k_ragged_transform(x, ok, ok, 512, row_starts=ok[:8])

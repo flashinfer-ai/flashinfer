@@ -682,6 +682,29 @@ _SAMPLED_TOPK_K = 512
 _SAMPLED_TOPK_MIN_ROWS = 16
 
 
+def _check_ragged_row_args(num_rows, device, offsets, lengths, row_starts):
+    """The per-row tensors of ``top_k_ragged_transform``: int32 ``[num_rows]``,
+    contiguous, on the input's device (the kernel reads one entry per row)."""
+    for name, t in (
+        ("offsets", offsets),
+        ("lengths", lengths),
+        ("row_starts", row_starts),
+    ):
+        if t is None:
+            continue
+        if (
+            t.dim() != 1
+            or t.size(0) != num_rows
+            or t.dtype != torch.int32
+            or not t.is_contiguous()
+            or t.device != device
+        ):
+            raise ValueError(
+                f"{name} must be a contiguous int32 tensor of shape ({num_rows},) "
+                f"on {device}, got {tuple(t.shape)} {t.dtype} on {t.device}"
+            )
+
+
 def can_use_sampled_topk_sm90(algo, input_tensor, k, deterministic, tie_break):
     """Whether the SM90 sampled-threshold top-512 kernel can serve a
     ``top_k_ragged_transform`` call (``FLASHINFER_TOPK_ALGO="sampled"`` forces it
@@ -1470,6 +1493,7 @@ def top_k_ragged_transform(
     if can_use_sampled_topk_sm90(algo, input, k, deterministic, tie_break):
         from .topk_varlen.kernels import sampled_topk_sm90
 
+        _check_ragged_row_args(num_rows, device, offsets, lengths, row_starts)
         output_indices = torch.empty(num_rows, k, dtype=torch.int32, device=device)
         sampled_topk_sm90.run(
             input,

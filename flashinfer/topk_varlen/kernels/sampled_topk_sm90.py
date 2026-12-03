@@ -149,6 +149,38 @@ def _emit(ctr, mOut: cute.Tensor, r, idx):
 
 
 @cute.jit
+def _edge_elem(tid, ga, gb, off, n):
+    """Window index of the edge element thread ``tid`` reads (``-1``: none): the
+    at most 3 elements before group ``ga`` (threads 0-3) and the at most 3 from
+    group ``gb`` on (threads 4-7), which a 16-byte load could read past the
+    window and, at a row's end, past the tensor's storage."""
+    i = cutlass.Int32(-1)
+    if tid < 4:
+        if tid < 4 * ga - off:
+            i = tid
+    else:
+        if tid < 8:
+            j = 4 * gb - off + tid - 4
+            if j < n:
+                i = j
+    return i
+
+
+@cute.jit
+def _fallback_take(x, i, t1, ctr, dst, r, cb, ci):
+    """Second fallback pass: emit element ``i`` (key ``x``) above the level-1
+    cutoff bin ``t1``, collect it as a candidate in that bin."""
+    b = _b1(x)
+    if b > t1:
+        _emit(ctr, dst, r, i)
+    elif b == t1:
+        c = cute.arch.atomic_add(ctr.iterator + 1, cutlass.Int32(1))
+        if c < CAP:
+            cb[c] = x
+            ci[c] = i
+
+
+@cute.jit
 def _hist_add(hist, b):
     cute.arch.red(
         hist.iterator + b,
@@ -483,7 +515,13 @@ def _topk_kernel(
         est = cutlass.Int32(KEY_MIN)
         if n > CAP:
             ns = NCHUNK * SCHUNK
-            c0 = ((tid // (SCHUNK // 4)) * (n - SCHUNK)) // (NCHUNK - 1)
+            # c0 = floor(q * (n - SCHUNK) / (NCHUNK - 1)) for chunk q, without the
+            # int32 overflow of the product on long rows
+            qc = tid // (SCHUNK // 4)
+            span = n - SCHUNK
+            c0 = (span // (NCHUNK - 1)) * qc + ((span % (NCHUNK - 1)) * qc) // (
+                NCHUNK - 1
+            )
             for e in cutlass.range_constexpr(4):
                 j = c0 + (tid % (SCHUNK // 4)) * 4 + e
                 cb[tid * 4 + e] = _key(mSi[r, off + j])
@@ -502,9 +540,11 @@ def _topk_kernel(
             _block_threshold(hist, L1_BINS, ks, wsum, ctr, tid)
             s1 = ctr[2]
             ks2 = ctr[3]
+            # No reset of ctr[2] / ctr[3] here: a warp may still be reading them.
+            # Bin s1 holds at least ks2 samples, so the level-2 threshold below
+            # always finds its bin and overwrites both (after its first barrier,
+            # which every warp reaches only after these reads).
             _clear(hist, L2_BINS, tid)
-            if tid == 0:
-                ctr[2] = 0
             cute.arch.sync_threads()
             for c in cutlass.range(tid, ns, NT, unroll=1):
                 x = cb[c]
@@ -585,37 +625,33 @@ def _topk_kernel(
             )
         else:
             # ---------------- fallback: two-pass ----------------
+            # (a thread that reads m after the reset below reads 0 and takes this
+            # branch as well)
             _clear(hist, L1_BINS, tid)
             if tid == 0:
                 ctr[0] = 0
                 ctr[1] = 0
             cute.arch.sync_threads()
-            for g in cutlass.range(g0 + tid, g1, NT, unroll=4):
+            # interior groups by 16-byte loads, the edge elements one by one
+            for g in cutlass.range(ga + tid, gb, NT, unroll=4):
                 v = cute.make_rmem_tensor(cute.make_layout(4), cutlass.Int32)
                 cute.autovec_copy(v4[g, None], v)
                 for e in cutlass.range_constexpr(4):
-                    i = 4 * g + e - off
-                    if i >= 0 and i < n:
-                        _hist_add(hist, _b1(_key(v[e])))
+                    _hist_add(hist, _b1(_key(v[e])))
+            ie = _edge_elem(tid, ga, gb, off, n)
+            if ie >= 0:
+                _hist_add(hist, _b1(_key(mSi[r, off + ie])))
             cute.arch.sync_threads()
             _block_threshold(hist, L1_BINS, cutlass.Int32(TOPK), wsum, ctr, tid)
             t1 = ctr[2]
             need = ctr[3]
-            for g in cutlass.range(g0 + tid, g1, NT, unroll=4):
+            for g in cutlass.range(ga + tid, gb, NT, unroll=4):
                 v = cute.make_rmem_tensor(cute.make_layout(4), cutlass.Int32)
                 cute.autovec_copy(v4[g, None], v)
                 for e in cutlass.range_constexpr(4):
-                    i = 4 * g + e - off
-                    if i >= 0 and i < n:
-                        x = _key(v[e])
-                        b = _b1(x)
-                        if b > t1:
-                            _emit(ctr, dst, r, i)
-                        elif b == t1:
-                            c = cute.arch.atomic_add(ctr.iterator + 1, cutlass.Int32(1))
-                            if c < CAP:
-                                cb[c] = x
-                                ci[c] = i
+                    _fallback_take(_key(v[e]), 4 * g + e - off, t1, ctr, dst, r, cb, ci)
+            if ie >= 0:
+                _fallback_take(_key(mSi[r, off + ie]), ie, t1, ctr, dst, r, cb, ci)
             cute.arch.sync_threads()
             ncand = ctr[1]
             if ncand <= CAP:
@@ -684,8 +720,8 @@ _COMPILED: dict = {}
 _STREAMS: dict = {}
 
 
-def _stream():
-    h = torch.cuda.current_stream().cuda_stream
+def _stream(device):
+    h = torch.cuda.current_stream(device).cuda_stream
     s = _STREAMS.get(h)
     if s is None:
         s = cuda.CUstream(h)
@@ -730,39 +766,44 @@ def run(
         raise ValueError("sampled top-k needs fp32 rows with a 16-byte aligned pitch")
     if values is not None and not deterministic:
         raise ValueError("values are written by the deterministic form only")
-    si = scores.view(torch.int32)
-    vals = values if values is not None else out.view(torch.float32)
-    det = bool(deterministic)
-    fn = _COMPILED.get(det)
-    if fn is None:
-        args = (
-            _dyn(si, 16, 1),
-            _dyn(scores, 16, 1),
-            _dyn(starts, 4, 0),
-            _dyn(lengths, 4, 0),
-            _dyn(add, 4, 0),
-            _dyn(out, 4, 1),
-            _dyn(vals, 4, 1),
-            cutlass.Int32(0),
+    with torch.cuda.device(scores.device):
+        si = scores.view(torch.int32)
+        vals = values if values is not None else out.view(torch.float32)
+        det = bool(deterministic)
+        fn = _COMPILED.get(det)
+        if fn is None:
+            args = (
+                _dyn(si, 16, 1),
+                _dyn(scores, 16, 1),
+                _dyn(starts, 4, 0),
+                _dyn(lengths, 4, 0),
+                _dyn(add, 4, 0),
+                _dyn(out, 4, 1),
+                _dyn(vals, 4, 1),
+                cutlass.Int32(0),
+            )
+            fn = build_and_load_cute_dsl_kernel(
+                "sampled_topk_sm90",
+                f"k{TOPK}_nt{NT}_cap{CAP}_s{NCHUNK}x{SCHUNK}_os{OVERSAMPLE}_signed"
+                + ("_det" if det else ""),
+                lambda: cute.compile(
+                    _topk_host,
+                    *args,
+                    _stream(scores.device),
+                    det,
+                    options="--enable-tvm-ffi",
+                ),
+                (__file__,),
+            )
+            _COMPILED[det] = fn
+        fn(
+            si,
+            scores,
+            starts,
+            lengths,
+            add,
+            out,
+            vals,
+            int(values is not None),
+            _stream(scores.device),
         )
-        fn = build_and_load_cute_dsl_kernel(
-            "sampled_topk_sm90",
-            f"k{TOPK}_nt{NT}_cap{CAP}_s{NCHUNK}x{SCHUNK}_os{OVERSAMPLE}_signed"
-            + ("_det" if det else ""),
-            lambda: cute.compile(
-                _topk_host, *args, _stream(), det, options="--enable-tvm-ffi"
-            ),
-            (__file__,),
-        )
-        _COMPILED[det] = fn
-    fn(
-        si,
-        scores,
-        starts,
-        lengths,
-        add,
-        out,
-        vals,
-        int(values is not None),
-        _stream(),
-    )
