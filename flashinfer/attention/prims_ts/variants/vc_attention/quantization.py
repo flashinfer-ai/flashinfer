@@ -660,12 +660,14 @@ def vc_token_permutation(
                 )
                 # A scatter-add sums the rows of a cluster in an order that
                 # varies between runs. The product with the one-hot assignment
-                # repeats bit for bit.
+                # repeats bit for bit. It stays in fp32 under autocast, where
+                # an fp16 cluster sum overflows.
                 assign = torch.zeros(
                     gsz, num_clusters, s, device=v.device, dtype=torch.float32
                 )
                 assign.scatter_(1, labels.unsqueeze(1), 1.0)
-                sums = torch.bmm(assign, x)
+                with torch.autocast(v.device.type, enabled=False):
+                    sums = torch.bmm(assign, x)
                 del assign
                 nonempty = counts > 0
                 centroids = torch.where(

@@ -804,6 +804,25 @@ def test_vc_quantize_repair_matches_torch_selection(batch, seq_len, heads):
                 + ops.v[b, whole : whole + selected, h].float()
             )
             assert ((back - x).abs() <= 0.5 + 1e-3).all()
+    # Every token but the first has the same value row, hence the same nonzero
+    # residual energy, with distinct keys. The lowest token indices at the
+    # cutoff get the repair rows.
+    tied_v = v[:, 1:2].expand_as(v).clone()
+    tied_v[:, 0] = v[:, 0] * 8
+    tied = vc_quantize_repair(k, tied_v, budget=budget)
+    tied_vs = (tied_v.float().abs().amax(dim=1) / vca.E4M3_MAX).unsqueeze(1)
+    tied_energy = (
+        ((tied_v.float() - (tied_v.float() / tied_vs).to(_FP8).float() * tied_vs) ** 2)
+        .sum(-1)
+        .permute(0, 2, 1)
+    )
+    assert (tied_energy[:, :, 1:] == tied_energy[:, :, 1:2]).all()
+    assert (tied_energy[:, :, 1] > 0).all()
+    for b in range(batch):
+        for h in range(heads):
+            toks = torch.argsort(-tied_energy[b, h], stable=True)[:selected]
+            toks = toks.sort().values
+            assert torch.equal(tied.k[b, whole : whole + selected, h], k[b, toks, h])
 
 
 @_REQUIRES_CONTEXT_GPU
@@ -852,6 +871,15 @@ def test_vc_preprocessor_step_schedule():
     )
     peak = tile_means.cumsum(0).abs().amax(0) / tile_means.abs().amax(0)
     assert peak.median() < 32
+    # Under FP16 autocast the cluster sums stay in fp32. The sum of 16384 rows
+    # of 4 or 5 is past the fp16 range.
+    two_rows = torch.tensor([4.0, 5.0], device="cuda").repeat(16384)
+    two_rows = two_rows.view(1, -1, 1, 1).expand(1, -1, 1, _HEAD_DIM)
+    with torch.autocast("cuda", dtype=torch.float16):
+        centroids = vc_token_permutation(
+            two_rows.to(torch.bfloat16).contiguous(), num_clusters=2
+        )[1]
+    assert centroids.unique().tolist() == [4.0, 5.0]
     out = wrapper.run(q, step0.k, step0.v, vc=step0.params)
     assert (
         _relative_error(out.float(), vca.vc_reference(q, step0, sm_scale=sm_scale))
