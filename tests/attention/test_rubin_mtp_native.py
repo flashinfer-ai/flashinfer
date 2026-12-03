@@ -73,7 +73,7 @@ def test_native_prepared_rebinds_buffers(native, monkeypatch, splits):
     run(*second)
     assert len(calls) == 2
     for call, supplied in zip(calls, (first, second), strict=True):
-        assert all(a is b for a, b in zip(call, supplied, strict=True))
+        assert all(a is b for a, b in zip(call, [*supplied, None], strict=True))
 
 
 @pytest.mark.parametrize(
@@ -95,6 +95,7 @@ def test_native_prepared_rebinds_buffers(native, monkeypatch, splits):
         "lse_nan",
         "lse_zero",
         "table",
+        "causal_seqs",
     ],
 )
 def test_native_rejects_unsafe_metadata(native, monkeypatch, invalid):
@@ -143,6 +144,8 @@ def test_native_rejects_unsafe_metadata(native, monkeypatch, invalid):
         args[12] = 0.0
     elif invalid == "table":
         args[4] = MetadataTensor((3, 0), torch.int32)
+    elif invalid == "causal_seqs":
+        args.append(MetadataTensor((3,), torch.int32))
     run = native.prepare_native_mla_decode(heads=96, q_len=4, splits=13)
     with pytest.raises(ValueError):
         run(*args)
@@ -293,6 +296,85 @@ def test_native_decode_live_graph(
         scratch.fill_(0x7F)
     graph.replay()
     validate()
+
+
+@pytest.mark.parametrize("branch", ["auto", "preferred", "fallback"])
+def test_native_dcp_merge(native, branch):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("full native MTP execution requires SM107")
+    import tvm_ffi
+    from cutlass import Float32, Int32
+    from flashinfer.cute_dsl.utils import get_max_active_clusters
+
+    torch.manual_seed(6527)
+    heads, q_len, page_size, cp = 96, 8, 64, 4
+    global_lens = [3, 9, 63, 1029, 16389]
+    batch = len(global_lens)
+    fp8 = torch.float8_e4m3fn
+    q = (torch.randn((batch, q_len, heads, 576), device="cuda") * 0.5).to(fp8)
+    keys = [(torch.randn((n, 576), device="cuda") * 0.5).to(fp8) for n in global_lens]
+
+    def paged(rows):
+        pages = max(1, -(-max(len(r) for r in rows) // page_size))
+        kv = torch.zeros((batch * pages, page_size, 576), device="cuda", dtype=fp8)
+        flat = kv.view(batch, pages * page_size, 576)
+        for b, r in enumerate(rows):
+            flat[b, : len(r)] = r
+        wide = torch.zeros((batch, pages + 3), device="cuda", dtype=torch.int32)
+        wide[:, :pages] = torch.arange(batch * pages, device="cuda").view(batch, -1)
+        lengths = torch.tensor([len(r) for r in rows], device="cuda", dtype=torch.int32)
+        return kv, wide[:, :pages], lengths
+
+    scale = 192**-0.5
+    global_lengths = torch.tensor(global_lens, device="cuda", dtype=torch.int32)
+    ref, ref_lse = _reference(q, *paged(keys), scale, 1.0, math.log(2))
+    clusters = max(get_max_active_clusters(4), get_max_active_clusters(2) // 2)
+    outs, lses = [], []
+    for rank in range(cp):
+        kv, table, lengths = paged([k[rank::cp] for k in keys])
+        run = native.prepare_native_mla_decode(
+            heads=heads,
+            q_len=q_len,
+            page_size=page_size,
+            branch=branch,
+            correction=8.0,
+            clusters=clusters,
+            cp_world=cp,
+            cp_rank=rank,
+            out_dtype="bf16",
+        )
+        out = torch.full(
+            (batch, q_len, heads, 512), math.nan, device="cuda", dtype=torch.bfloat16
+        )
+        lse = torch.full((batch, q_len, heads), math.nan, device="cuda")
+        with tvm_ffi.use_torch_stream():
+            run(
+                q[..., :512],
+                q[..., 512:],
+                kv[..., :512],
+                kv[..., 512:],
+                table,
+                out,
+                lse,
+                None,
+                Int32(1),
+                lengths,
+                Float32(scale),
+                Float32(1.0),
+                Float32(math.log(2)),
+                global_lengths,
+            )
+        outs.append(out.float())
+        lses.append(lse)
+    lse = torch.stack(lses)
+    merged_lse = torch.logsumexp(lse, 0)
+    weights = torch.exp(lse - merged_lse).nan_to_num()
+    merged = (weights.unsqueeze(-1) * torch.stack(outs)).sum(0)
+    assert torch.equal(torch.isneginf(merged_lse), torch.isneginf(ref_lse))
+    finite = torch.isfinite(ref_lse)
+    torch.testing.assert_close(merged_lse[finite], ref_lse[finite], atol=0.03, rtol=0)
+    relative_rmse = ((merged - ref).square().mean() / ref.square().mean()).sqrt()
+    assert relative_rmse.item() < 0.02
 
 
 def test_native_rejects_unknown_reducer(native):
