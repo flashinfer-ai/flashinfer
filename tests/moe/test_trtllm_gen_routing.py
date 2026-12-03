@@ -582,6 +582,7 @@ def test_ep_shard_logit_bias_sigmoid(
         local_expert_offset,
         local_num_experts,
         routing_bias=bias,
+        check_weights=True,
         routed_scaling_factor=routed_scaling,
     )
 
@@ -969,9 +970,10 @@ def run_and_check_ep_shard(
     local_expert_offset,
     local_num_experts,
     routing_bias=None,
+    check_weights=False,
     **kwargs,
 ):
-    permute_info, _ = reference()
+    permute_info, ref_scores = reference()
     result = trtllm_gen_routing(
         logits,
         routing_bias,
@@ -991,6 +993,18 @@ def run_and_check_ep_shard(
         local_expert_offset,
         local_num_experts,
     )
+    if check_weights:
+        # The weights of the local slots are the oracle's weights over the full
+        # top-K (renormalization does not restrict itself to the shard).
+        ids = result.topk_ids.long()
+        active = ids >= 0
+        ref_w = ref_scores.to(ids.device).float().gather(1, ids.clamp(min=0))
+        torch.testing.assert_close(
+            result.topk_weights.float()[active],
+            ref_w[active],
+            atol=WEIGHT_ATOL,
+            rtol=WEIGHT_RTOL,
+        )
 
 
 # (num_experts, top_k, local_expert_offset, local_num_experts). Every case is a

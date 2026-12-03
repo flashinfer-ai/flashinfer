@@ -733,7 +733,7 @@ def _reference_routing(
         weights = torch.sigmoid(logits).gather(1, ids)
         if method == RoutingMethodType.LogitBiasSigmoidRenorm:
             weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
-        if routed_scaling_factor:
+        if routed_scaling_factor is not None:
             weights = weights * routed_scaling_factor
     else:
         raise ValueError(f"No reference routing for {method!r}")
