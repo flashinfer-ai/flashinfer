@@ -1403,6 +1403,22 @@ def test_sliding_window_ignores_nan_pages_before_the_window(D, Hq, Hkv):
 
 
 @needs_device
+@pytest.mark.parametrize("D,page", [(64, 1), (128, 2), (256, 4)])
+def test_small_pages_sliding_window_ignores_nan_pages_before_the_window(D, page):
+    """The same at pages of 1 to 4 keys (the split placement of the K / V boxes, and the gather decode body at g <= 8):
+    paged prefill and decode on the row body (g = 16) and the Swaps path (g = 2)."""
+    for Hq, Hkv in ((32, 2), (16, 8)):
+        pr = Problem(_WIN_Q, _WIN_KV, Hq, Hkv, D, page, seed=33)
+        for win in (127, 600):
+            lo = [kv - q - win for q, kv in zip(_WIN_Q, _WIN_KV, strict=True)]
+            lo_dec = [kv - 1 - win for kv in _WIN_KV]
+            pre = run_paged_prefill(_nan_before(pr, lo), window_left=win)
+            assert torch.equal(bits(pre), bits(run_paged_prefill(pr, window_left=win)))
+            dec, _ = run_decode(_nan_before(pr, lo_dec), window_left=win)
+            assert torch.equal(bits(dec), bits(run_decode(pr, window_left=win)[0]))
+
+
+@needs_device
 @pytest.mark.parametrize("D", [64, 128])
 def test_paired_sliding_window_ignores_nan_pages_before_the_window(D):
     """The paired placement streams one K / V tile range for two Q tiles of a request: the V rows before the earlier tile's window
