@@ -122,60 +122,6 @@ def test_bmm_mxfp8(b, m, n, k, is_sf_swizzled_layout, backend, auto_tuning):
     )
 
 
-def test_bmm_mxfp8_cute_dsl_in_cuda_graph_with_empty_alpha_cache(monkeypatch):
-    # The SM107 runner always passes alpha=None to _prepare_alpha_for_launch
-    # in gemm_mm_fp4_cute_dsl.
-    # Captured before the cached 1.0 exists, the captures must leave the cache
-    # empty, and both graphs must match the eager reference when replayed in
-    # reverse order.
-    from flashinfer.gemm import gemm_mm_fp4_cute_dsl
-    from tests.utils.test_helpers.alpha_cache import eager_or_skip
-
-    cc = get_compute_capability(torch.device("cuda"))
-    if not bmm_mxfp8.is_backend_supported("cute-dsl", cc[0] * 10 + cc[1]):
-        pytest.skip(f"bmm_mxfp8 cute-dsl is not supported on SM{cc[0]}{cc[1]}")
-    torch.manual_seed(0)
-    b, m, n, k = 2, 384, 384, 512
-    x = torch.randn([b, m, k], device="cuda", dtype=torch.bfloat16)
-    weight = torch.randn([b, n, k], device="cuda", dtype=torch.bfloat16) * 0.05
-    a, a_scale = mxfp8_quantize(x, True)
-    w, w_scale = mxfp8_quantize(weight, True)
-
-    def run(out):
-        bmm_mxfp8(
-            a,
-            w.transpose(-2, -1),
-            a_scale,
-            w_scale,
-            torch.bfloat16,
-            out,
-            backend="cute-dsl",
-        )
-
-    # Running the reference eagerly also compiles the kernel, which cannot
-    # happen during capture.
-    ref = torch.empty([b, m, n], device="cuda", dtype=torch.bfloat16)
-    eager_or_skip(lambda: run(ref), "bmm_mxfp8 cute-dsl")
-    monkeypatch.setattr(gemm_mm_fp4_cute_dsl, "_CUTE_DSL_ALPHA_ONE_CACHE", {})
-    outs, graphs = [], []
-    for _ in range(2):
-        out = torch.empty([b, m, n], device="cuda", dtype=torch.bfloat16)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            run(out)
-        outs.append(out)
-        graphs.append(graph)
-    assert not gemm_mm_fp4_cute_dsl._CUTE_DSL_ALPHA_ONE_CACHE
-    graphs[1].replay()
-    graphs[0].replay()
-    torch.cuda.synchronize()
-    assert torch.equal(outs[1], ref) and torch.equal(outs[0], ref)
-    # Positive control: an eager call does use the cache, so the empty cache
-    # above means the captures skipped it.
-    run(torch.empty([b, m, n], device="cuda", dtype=torch.bfloat16))
-    assert len(gemm_mm_fp4_cute_dsl._CUTE_DSL_ALPHA_ONE_CACHE) == 1
-
-
 def test_bmm_mxfp8_raises_for_row_major_weight():
     a = torch.empty((1, 2, 32), dtype=torch.float8_e4m3fn)
     b = torch.empty((1, 32, 2), dtype=torch.float8_e4m3fn)

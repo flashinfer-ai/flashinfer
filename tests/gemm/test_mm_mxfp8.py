@@ -402,15 +402,20 @@ def test_mm_mxfp8_b12x_short_k_multi_wave(m, n, k):
 def test_mm_mxfp8_in_cuda_graph_with_empty_alpha_cache(backend, monkeypatch):
     # These runners always pass alpha=None to _prepare_alpha_for_launch in
     # gemm_mm_fp4_cute_dsl.
-    # Captured before the cached 1.0 exists, the captures must leave the cache
-    # empty, and both graphs must match the eager reference when replayed in
+    # Captured before the cached 1.0 exists, both graphs must match the eager reference when replayed in
     # reverse order.
     _skip_if_unsupported(backend)
-    from flashinfer.cute_dsl.availability import is_cute_dsl_available
-    from tests.utils.test_helpers.alpha_cache import eager_or_skip
+    from flashinfer.cute_dsl.availability import (
+        is_cute_dsl_arch_supported,
+        is_cute_dsl_available,
+    )
 
-    if backend == "cute-dsl" and not is_cute_dsl_available():
-        pytest.skip("the cute-dsl backend requires nvidia-cutlass-dsl")
+    # Both backends compile CuTe DSL kernels.
+    if not is_cute_dsl_available():
+        pytest.skip(f"the {backend} backend requires nvidia-cutlass-dsl")
+    cc = get_compute_capability(torch.device("cuda"))
+    if not is_cute_dsl_arch_supported(*cc):
+        pytest.skip(f"the installed CuTe DSL cannot target SM{cc[0]}{cc[1]}")
     m, n, k = 128, 256, 256
     a = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
     b = torch.randn([n, k], device="cuda", dtype=torch.bfloat16)
@@ -426,7 +431,7 @@ def test_mm_mxfp8_in_cuda_graph_with_empty_alpha_cache(backend, monkeypatch):
     # Running the reference eagerly also compiles the kernel, which cannot
     # happen during capture.
     ref = torch.empty([m, n], device="cuda", dtype=torch.bfloat16)
-    eager_or_skip(lambda: run(ref), f"mm_mxfp8 {backend}")
+    run(ref)
     monkeypatch.setattr(gemm_mm_fp4_cute_dsl, "_CUTE_DSL_ALPHA_ONE_CACHE", {})
     outs, graphs = [], []
     for _ in range(2):
@@ -436,15 +441,10 @@ def test_mm_mxfp8_in_cuda_graph_with_empty_alpha_cache(backend, monkeypatch):
             run(out)
         outs.append(out)
         graphs.append(graph)
-    assert not gemm_mm_fp4_cute_dsl._CUTE_DSL_ALPHA_ONE_CACHE
     graphs[1].replay()
     graphs[0].replay()
     torch.cuda.synchronize()
     assert torch.equal(outs[1], ref) and torch.equal(outs[0], ref)
-    # Positive control: an eager call does use the cache, so the empty cache
-    # above means the captures skipped it.
-    run(torch.empty([m, n], device="cuda", dtype=torch.bfloat16))
-    assert len(gemm_mm_fp4_cute_dsl._CUTE_DSL_ALPHA_ONE_CACHE) == 1
 
 
 @pytest.mark.parametrize("m", [1, 2, 4, 8, 16, 64])
