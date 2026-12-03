@@ -111,3 +111,62 @@ def test_unwarmed_eplb_staging_requires_warmup(packed_inputs, monkeypatch):
             tensors, workspace, scale_cols=2, eplb_routing=routing
         )
     assert not routing_staging._COMPILED
+
+
+@pytest.mark.parametrize("use_tvm_ffi", [False, True])
+@pytest.mark.parametrize("column_stride", [1, 2])
+def test_packed_eplb_capture_reuses_dynamic_scale_stride(
+    packed_inputs, use_tvm_ffi, column_stride
+):
+    tensors, workspace = packed_inputs
+    rows = tensors.hidden_states.shape[0]
+    row_stride = 5 * column_stride
+    backing = torch.arange(rows * row_stride, device="cuda", dtype=torch.uint8)
+    scales = tensors.scales
+    scales.set_(backing.as_strided((rows, 2), (2 * column_stride, column_stride)))
+    pointer = scales.data_ptr()
+    tensors.topk_ids[0, 0] = -1
+    routing = EplbRouting(
+        logical_to_physical_map=torch.tensor([[1], [0]], device="cuda"),
+        logical_replica_count=torch.ones(2, device="cuda", dtype=torch.int32),
+        expert_load=torch.zeros(2, device="cuda", dtype=torch.int32),
+        should_record=torch.tensor(False, device="cuda"),
+        num_unpadded_tokens=torch.tensor(rows, device="cuda", dtype=torch.int32),
+    )
+
+    def stage():
+        assert routing_staging.stage_packed_inputs(
+            tensors,
+            workspace,
+            scale_cols=2,
+            use_tvm_ffi=use_tvm_ffi,
+            eplb_routing=routing,
+        )
+
+    stage()
+    torch.cuda.synchronize()
+    entry = workspace._packed_staging
+    scales.set_(backing.as_strided((rows, 2), (row_stride, column_stride)))
+    assert scales.data_ptr() == pointer
+    assert (routing.expert_load == 0).all()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        stage()
+    try:
+        assert workspace._packed_staging is not entry
+        assert workspace._packed_staging.compiled is entry.compiled
+        assert len(routing_staging._COMPILED) == 1
+        routing.should_record.fill_(True)
+        for value in (19, 23):
+            scales[:, 1].fill_(value)
+            routing.expert_load.zero_()
+            graph.replay()
+            torch.testing.assert_close(workspace.x_sf[:rows, :2], scales)
+            torch.testing.assert_close(
+                workspace.topk_idx[:rows],
+                torch.where(tensors.topk_ids == -1, -1, 1 - tensors.topk_ids).int(),
+            )
+            assert routing.expert_load.tolist() == [rows, rows - 1]
+    finally:
+        graph.reset()

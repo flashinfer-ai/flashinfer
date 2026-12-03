@@ -337,15 +337,30 @@ def _launch_stager(
     import cutlass.torch as cutlass_torch
 
     state_attr = "_route_staging" if scale_cols is None else "_packed_staging"
+    # CuTe passes the input scale row stride at launch except when it
+    # infers rows as the unit-stride dimension.
     key = (
         tensors[0].shape[1],
-        tuple((t.device, t.dtype, tuple(t.stride())) for t in tensors),
+        tuple(
+            (
+                t.device,
+                t.dtype,
+                (None, t.stride(1))
+                if scale_cols is not None
+                and i == 5
+                and (t.stride(0) != 1 or t.stride(1) == 1)
+                else tuple(t.stride()),
+            )
+            for i, t in enumerate(tensors)
+        ),
         ffi,
         zero_masked_scores,
         scale_cols,
     )
-    # Cached byte views keep their original storage after Tensor.set_.
+    # Track the actual scale stride for the cached byte view.
     bindings = tuple((t.data_ptr(), tuple(t.shape)) for t in tensors)
+    if scale_cols is not None:
+        bindings += (tuple(tensors[5].stride()),)
     entry = getattr(workspace, state_attr, None)
     if (
         entry is None
