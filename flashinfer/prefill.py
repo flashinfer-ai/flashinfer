@@ -9271,6 +9271,12 @@ def ragged_attention_deepseek(*args, backend: str = "auto", **kwargs):
     - ``"auto"`` (default): selection only, no behavior of its own —
       routes to ``"specialized"`` when its allowlist serves the call,
       otherwise to ``"trtllm"``.
+
+    ``"specialized"`` needs every tensor operand (query, key, value, out,
+    lse, workspace_buffer, seq_lens and both cumulative-length tensors) on
+    the query tensor's CUDA device and raises a ``ValueError`` naming the
+    operands that are not. ``"auto"`` never sends such a call to the
+    specialized kernel; it stays on ``"trtllm"``, unchanged.
     """
     if backend not in RAGGED_DEEPSEEK_BACKENDS:
         raise ValueError(
@@ -9346,6 +9352,7 @@ def ragged_attention_deepseek(*args, backend: str = "auto", **kwargs):
                 uses_spcompress=a["uses_spcompress"],
                 q_seq_lens_cpu=a["q_seq_lens_cpu"],
                 kv_seq_lens_cpu=a["kv_seq_lens_cpu"],
+                skip_all_rows_active_check=a.get("skip_all_rows_active_check", True),
                 bmm1_scale=a["bmm1_scale"],
                 bmm2_scale=a["bmm2_scale"],
                 o_sf_scale=a["o_sf_scale"],

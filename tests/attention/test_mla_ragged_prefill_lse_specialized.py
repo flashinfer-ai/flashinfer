@@ -17,10 +17,14 @@ Tests for the SM103 "specialized" LSE-emitting ragged MLA prefill backend
 of trtllm_ragged_attention_deepseek: out + base-2 LSE correctness vs an
 fp32 reference at measured non-causal serving classes, backend-dispatch
 semantics (auto routes return_lse=True on-allowlist; return_lse=False keeps
-stock; causal calls keep stock; explicit never swapped; kill switch), and
-the uniform CUDA-graph capture bail.
+stock; causal calls keep stock; explicit never swapped; kill switch), the
+uniform CUDA-graph capture bail, and GPU-free host-guard regressions driven
+by tensor metadata only (operand devices, non-finite and non-scalar scales,
+aliasing, integer arguments).
 """
 
+import contextlib
+import math
 import os
 from unittest import mock
 
@@ -504,3 +508,410 @@ def test_uniform_attention_unbiased():
         worst_lse = max(worst_lse, float((l - gold_l).abs().max()))
     assert worst_bias <= 0.01, worst_bias  # was ~4.7% before the fix
     assert worst_lse <= 0.0057, worst_lse  # the class lse cap (unchanged)
+
+
+# ---------------------------------------------------------------------------
+# GPU-free host-guard regressions. The operands are metadata stand-ins (no
+# storage, no kernel launch); the SM103 probe, the module load and the launch
+# are stubbed, so these run on any machine.
+# ---------------------------------------------------------------------------
+
+
+class _Meta:
+    """Tensor metadata as the host guard reads it."""
+
+    def __init__(self, shape, dtype, ptr, device="cuda:0"):
+        self.shape = torch.Size(shape)
+        self.dtype = dtype
+        self.device = torch.device(device)
+        self._ptr = ptr
+
+    @property
+    def is_cuda(self):
+        return self.device.type == "cuda"
+
+    def dim(self):
+        return len(self.shape)
+
+    def is_contiguous(self):
+        return True
+
+    def data_ptr(self):
+        return self._ptr
+
+
+_META_TQ, _META_TKV = 128, 12416
+_OPERANDS = (
+    "query",
+    "key",
+    "value",
+    "workspace_buffer",
+    "seq_lens",
+    "cum_seq_lens_q",
+    "cum_seq_lens_kv",
+    "out",
+    "lse",
+)
+_SCALE_ARGS = ("bmm1_scale", "bmm2_scale", "o_sf_scale")
+_SCALE_GOOD = dict(bmm1_scale=SCALE, bmm2_scale=1.0, o_sf_scale=1.0)
+
+
+def _meta_call(**over):
+    """An admitted call of class (1, 128, 12416, 128, 12416): all operands on
+    cuda:0, 16B-aligned, 4 GiB apart. ``over`` replaces operands, scalar
+    arguments or extras entries."""
+    f8, gib = torch.float8_e4m3fn, 1 << 32
+    ops = dict(
+        query=_Meta((_META_TQ, HQ, D_QK), f8, 1 * gib),
+        key=_Meta((_META_TKV, HQ, D_QK), f8, 2 * gib),
+        value=_Meta((_META_TKV, HQ, D_V), f8, 3 * gib),
+        workspace_buffer=_Meta((1 << 28,), torch.uint8, 4 * gib),
+        seq_lens=_Meta((1,), torch.int32, 5 * gib),
+        cum_seq_lens_q=_Meta((2,), torch.int32, 6 * gib),
+        cum_seq_lens_kv=_Meta((2,), torch.int32, 7 * gib),
+        out=_Meta((_META_TQ, HQ, D_V), torch.bfloat16, 8 * gib),
+        lse=_Meta((_META_TQ, HQ), torch.float32, 9 * gib),
+    )
+    scalars = dict(max_q_len=_META_TQ, max_kv_len=_META_TKV, batch_size=1)
+    extras = dict(
+        is_causal=False,
+        return_lse=True,
+        enable_pdl=False,
+        window_left=-1,
+        attention_sinks=None,
+        skip_softmax_threshold_scale_factor=None,
+        sage_attn_sfs=(None, None, None, None),
+        num_elts_per_sage_attn_blk=(0, 0, 0, 0),
+        use_fp16_softmax=None,
+        uses_spcompress=None,
+        q_seq_lens_cpu=None,
+        kv_seq_lens_cpu=None,
+        skip_all_rows_active_check=True,
+        **_SCALE_GOOD,
+    )
+    for k, v in over.items():
+        (ops if k in ops else scalars if k in scalars else extras)[k] = v
+    extras["lse"] = ops.pop("lse")
+    return dict(**ops, **scalars, extras=extras)
+
+
+def _moved(name, device):
+    """The admitted call with one operand's metadata on another device."""
+    base = _meta_call()
+    t = base["extras"]["lse"] if name == "lse" else base[name]
+    return _meta_call(**{name: _Meta(t.shape, t.dtype, t.data_ptr(), device)})
+
+
+@contextlib.contextmanager
+def _stubbed_sm103():
+    """SM103 host environment without a GPU: no capture, capability (10, 3),
+    a loaded module whose size model asks for 1 KiB, and a recorded launch."""
+    module = mock.Mock()
+    module.mla_ragged_prefill_dsr1_workspace_bytes.return_value = 1024
+    with contextlib.ExitStack() as st:
+        st.enter_context(mock.patch.dict(os.environ))
+        os.environ.pop(spec_mod.KILL_SWITCH_ENV, None)
+        for target, name, kw in (
+            (torch.cuda, "is_current_stream_capturing", dict(return_value=False)),
+            (torch.cuda, "device", dict(side_effect=contextlib.nullcontext)),
+            (torch.cuda, "get_device_capability", dict(return_value=(10, 3))),
+            (spec_mod, "_module_load_reasons", dict(return_value=[])),
+            (spec_mod, "get_mla_ragged_prefill_dsr1_module", dict(return_value=module)),
+        ):
+            st.enter_context(mock.patch.object(target, name, **kw))
+        launch = st.enter_context(
+            mock.patch.object(spec_mod, "_run_specialized", return_value="served")
+        )
+        st.enter_context(mock.patch.dict(spec_mod.DISPATCH_STATS))
+        # keep stubbed device facts out of the per-process memo
+        st.enter_context(mock.patch.dict(spec_mod._DEVICE_CAPABILITY, clear=True))
+        st.enter_context(mock.patch.dict(spec_mod._WORKSPACE_NEED, clear=True))
+        yield launch
+
+
+def _expect_declined(call, reason):
+    """Not served: "auto" hands the call to stock with ``reason`` recorded,
+    explicit "specialized" raises naming it; nothing is launched."""
+    with _stubbed_sm103() as launch:
+        reasons = spec_mod.supported_with_reasons(**call)
+        assert any(r.startswith(reason) for r in reasons), reasons
+        before = dict(spec_mod.DISPATCH_STATS)
+        assert spec_mod.maybe_dispatch_specialized(backend="auto", **call) is None
+        assert list(spec_mod.LAST_FALLBACK_REASONS) == reasons
+        assert spec_mod.DISPATCH_STATS["fallback"] == before["fallback"] + 1
+        with pytest.raises(ValueError, match=reason):
+            spec_mod.maybe_dispatch_specialized(backend="specialized", **call)
+        assert spec_mod.DISPATCH_STATS["specialized"] == before["specialized"]
+        launch.assert_not_called()
+
+
+@pytest.mark.parametrize("backend", ["auto", "specialized"])
+def test_guard_metadata_control_is_admitted(backend):
+    call = _meta_call()
+    with _stubbed_sm103() as launch:
+        assert spec_mod.supported_with_reasons(**call) == []
+        before = spec_mod.DISPATCH_STATS["specialized"]
+        assert spec_mod.maybe_dispatch_specialized(backend=backend, **call) == "served"
+        assert spec_mod.DISPATCH_STATS["specialized"] == before + 1
+        launch.assert_called_once()
+
+
+def _expect_off_device(call, *named):
+    """Operands off the query device: "auto" declines to stock, the explicit
+    backend raises naming each operand and its device; nothing is launched."""
+    _expect_declined(call, spec_mod.DEVICE_MISMATCH_REASON)
+    with _stubbed_sm103() as launch:
+        reasons = spec_mod.supported_with_reasons(**call)
+        assert len(reasons) == 1 and all(n in reasons[0] for n in named), reasons
+        with pytest.raises(ValueError, match="query tensor's CUDA device") as err:
+            spec_mod.maybe_dispatch_specialized(backend="specialized", **call)
+        assert all(n in str(err.value) for n in named)
+        launch.assert_not_called()
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:1"])
+@pytest.mark.parametrize("name", _OPERANDS[1:])
+def test_guard_keeps_operand_off_query_device_away_from_kernel(name, device):
+    # Every tensor the kernel entry receives is consumed on the query
+    # device's stream, so one operand on the host or on a second CUDA
+    # ordinal must never reach it: "auto" keeps the stock path (which treats
+    # the call as it always did), explicit "specialized" raises.
+    _expect_off_device(_moved(name, device), f"{name}({device})")
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:1"])
+def test_guard_keeps_query_off_the_operand_device_away_from_kernel(device):
+    # The query on the host, or on another ordinal than everything else.
+    named = [f"{n}(cuda:0)" for n in _OPERANDS[1:]]
+    if device == "cpu":
+        named.append("query(cpu)")
+    _expect_off_device(_moved("query", device), *named)
+
+
+def test_guard_declines_all_host_operands_and_kill_switch_wins():
+    host = _meta_call()
+    for name in _OPERANDS:
+        t = host["extras"]["lse"] if name == "lse" else host[name]
+        t.device = torch.device("cpu")
+    _expect_off_device(host, "query(cpu)")
+    # With the kill switch set the only reason is the switch, as before.
+    with _stubbed_sm103():
+        os.environ[spec_mod.KILL_SWITCH_ENV] = "1"
+        reasons = spec_mod.supported_with_reasons(**_moved("key", "cuda:1"))
+        assert reasons == [f"kill_switch:{spec_mod.KILL_SWITCH_ENV}=1"]
+
+
+def _front_kwargs(call):
+    kwargs = dict(call, **call["extras"])
+    del kwargs["extras"]
+    return kwargs
+
+
+# One stock-accepted input per guard condition added with the device and
+# scale checks. Each keeps the stock path under "auto".
+_STOCK_ENDING = {
+    "key_on_host": lambda: _moved("key", "cpu"),
+    "value_on_second_ordinal": lambda: _moved("value", "cuda:1"),
+    "seq_lens_on_host": lambda: _moved("seq_lens", "cpu"),
+    "cum_seq_lens_q_on_second_ordinal": lambda: _moved("cum_seq_lens_q", "cuda:1"),
+    "cum_seq_lens_kv_on_host": lambda: _moved("cum_seq_lens_kv", "cpu"),
+    "workspace_on_second_ordinal": lambda: _moved("workspace_buffer", "cuda:1"),
+    "out_on_host": lambda: _moved("out", "cpu"),
+    "lse_on_second_ordinal": lambda: _moved("lse", "cuda:1"),
+    "query_on_host": lambda: _moved("query", "cpu"),
+    "nan_bmm1_scale": lambda: _meta_call(bmm1_scale=float("nan")),
+    "nan_bmm2_scale": lambda: _meta_call(bmm2_scale=float("nan")),
+    "inf_o_sf_scale": lambda: _meta_call(o_sf_scale=float("inf")),
+    "out_aliases_query": lambda: _meta_call(
+        out=_Meta((_META_TQ, HQ, D_V), torch.bfloat16, 1 << 32)
+    ),
+    "float_max_kv_len": lambda: _meta_call(max_kv_len=float(_META_TKV)),
+    "float_window_left": lambda: _meta_call(window_left=-1.0),
+    "row_check_requested": lambda: _meta_call(skip_all_rows_active_check=False),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_STOCK_ENDING))
+def test_generic_front_auto_hands_declined_call_to_stock_unchanged(case):
+    # Through the public front under "auto": the call is not an error, the
+    # kernel is not launched, and the stock entry receives every argument
+    # object exactly as the caller passed it; its result is returned as is.
+    # Explicit "specialized" raises and reaches no backend.
+    import flashinfer.prefill as prefill
+
+    kwargs = _front_kwargs(_STOCK_ENDING[case]())
+    with (
+        _stubbed_sm103() as launch,
+        mock.patch.object(
+            prefill, "trtllm_ragged_attention_deepseek", autospec=True
+        ) as stock,
+    ):
+        stock.return_value = "stock result"
+        assert ragged_attention_deepseek(backend="auto", **kwargs) == "stock result"
+        stock.assert_called_once()
+        assert not stock.call_args.args
+        passed = dict(stock.call_args.kwargs)
+        assert passed.pop("backend") == "trtllm-gen"
+        assert passed.keys() == kwargs.keys()
+        assert all(passed[k] is kwargs[k] for k in kwargs)
+        with pytest.raises(ValueError, match="fallback_reasons"):
+            ragged_attention_deepseek(backend="specialized", **kwargs)
+        stock.assert_called_once()
+        launch.assert_not_called()
+
+
+@requires_sm103
+def test_auto_keeps_stock_for_host_length_tensors_with_cpu_mirrors():
+    # A call the stock path has always accepted: CPU length mirrors with an
+    # empty row make it rebuild the length tensors on the query device, so
+    # seq_lens and the cumulative lengths may live on the host. "auto" must
+    # serve it on stock, bit-identical to the named stock backend.
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(13)
+    tq, tkv = 256, 4096
+    q_lens = torch.tensor([tq, 0], dtype=torch.int32)
+    kv_lens = torch.tensor([tkv, 0], dtype=torch.int32)
+    kwargs = dict(
+        query=_randn_fp8((tq, HQ, D_QK), g, dev),
+        key=_randn_fp8((tkv, HQ, D_QK), g, dev),
+        value=_randn_fp8((tkv, HQ, D_V), g, dev),
+        workspace_buffer=_ws(),
+        seq_lens=kv_lens.clone(),  # host
+        max_q_len=tq,
+        max_kv_len=tkv,
+        bmm1_scale=SCALE,
+        bmm2_scale=1.0,
+        o_sf_scale=1.0,
+        batch_size=2,
+        window_left=-1,
+        cum_seq_lens_q=torch.tensor([0, tq, tq], dtype=torch.int32),  # host
+        cum_seq_lens_kv=torch.tensor([0, tkv, tkv], dtype=torch.int32),  # host
+        enable_pdl=False,
+        is_causal=False,
+        return_lse=True,
+        q_seq_lens_cpu=q_lens,
+        kv_seq_lens_cpu=kv_lens,
+    )
+    before = dict(spec_mod.DISPATCH_STATS)
+    o, l = ragged_attention_deepseek(backend="auto", **kwargs)
+    assert spec_mod.DISPATCH_STATS["specialized"] == before["specialized"]
+    assert spec_mod.DISPATCH_STATS["fallback"] == before["fallback"] + 1
+    assert spec_mod.LAST_FALLBACK_REASONS[0].startswith(spec_mod.DEVICE_MISMATCH_REASON)
+    so, sl = ragged_attention_deepseek(backend="trtllm", **kwargs)
+    assert torch.equal(o, so) and torch.equal(l, sl)
+    inp = dict(
+        q=kwargs["query"], k=kwargs["key"], v=kwargs["value"], causal=False, B=1,
+        cu_q=_cu([tq], dev), cu_kv=_cu([tkv], dev),
+    )  # fmt: skip
+    gold_o, gold_l = _reference(inp)
+    _check(o, l, gold_o, gold_l, 0.0048, 0.02, 0.01, 0.05)  # stock-path bounds
+    with pytest.raises(ValueError, match="query tensor's CUDA device"):
+        ragged_attention_deepseek(backend="specialized", **kwargs)
+
+
+_BAD_SCALES = [
+    float("nan"),
+    float("inf"),
+    float("-inf"),
+    None,  # not a number
+    "1.0",  # float() would parse it
+    True,  # float() would turn it into 1.0
+    [1.0],  # not a scalar
+]
+
+
+@pytest.mark.parametrize("bad", _BAD_SCALES, ids=repr)
+@pytest.mark.parametrize("name", _SCALE_ARGS)
+def test_guard_declines_non_finite_and_non_scalar_scales(name, bad):
+    # The kernel is built for fixed scales and takes none at launch, so a
+    # scale that is not a finite matching number must never be admitted (it
+    # would silently be replaced by the fixed value).
+    _expect_declined(_meta_call(**{name: bad}), name + "_mismatch")
+
+
+@pytest.mark.parametrize("name", _SCALE_ARGS)
+def test_guard_scale_tolerance_is_absolute(name):
+    good = _SCALE_GOOD[name]
+    with _stubbed_sm103():
+        for ok in (good + 5e-8, good - 5e-8):
+            assert spec_mod.supported_with_reasons(**_meta_call(**{name: ok})) == []
+    for off in (good + 2e-7, good - 2e-7, -good, 0.0):
+        _expect_declined(_meta_call(**{name: off}), name + "_mismatch")
+
+
+@pytest.mark.parametrize(
+    "over,reason",
+    [
+        # int() used to truncate these into an allowlisted signature
+        (dict(max_kv_len=_META_TKV + 0.5), "batch_size_or_max_len_not_int"),
+        (dict(max_q_len=float(_META_TQ)), "batch_size_or_max_len_not_int"),
+        (dict(batch_size=True), "batch_size_or_max_len_not_int"),
+        (dict(window_left=-1.0), "window_left_not_full"),
+        (dict(window_left=None), "window_left_not_full"),
+        # the kernel does no empty-row detection
+        (dict(skip_all_rows_active_check=False), "all_rows_active_check_requested"),
+    ],
+    ids=lambda v: v if isinstance(v, str) else "-".join(v),
+)
+def test_guard_declines_non_integer_arguments_and_row_check(over, reason):
+    _expect_declined(_meta_call(**over), reason)
+
+
+@pytest.mark.parametrize(
+    "written,other",
+    [
+        ("out", "query"),
+        ("out", "key"),
+        ("out", "value"),
+        ("out", "lse"),
+        ("lse", "query"),
+        ("lse", "seq_lens"),
+        ("workspace_buffer", "value"),
+        ("workspace_buffer", "out"),
+        ("workspace_buffer", "lse"),
+        ("workspace_buffer", "cum_seq_lens_q"),
+        ("workspace_buffer", "cum_seq_lens_kv"),
+    ],
+)
+def test_guard_declines_written_buffer_overlapping_an_operand(written, other):
+    # out, lse and the workspace are written while the inputs are still
+    # read: sharing bytes with any other operand is declined. Buffers that
+    # only touch end to start are fine.
+    base = _meta_call()
+    w = base["extras"]["lse"] if written == "lse" else base[written]
+    o = base["extras"]["lse"] if other == "lse" else base[other]
+    w_bytes = math.prod(w.shape) * w.dtype.itemsize
+    o_bytes = math.prod(o.shape) * o.dtype.itemsize
+    # `other` starts on the last 16 bytes of `written`
+    tail = _Meta(o.shape, o.dtype, w.data_ptr() + w_bytes - 16)
+    _expect_declined(
+        _meta_call(**{other: tail}), "out_lse_or_workspace_overlaps_another_operand"
+    )
+    # `written` starts on the last 16 bytes of `other`
+    if o_bytes >= 16:
+        head = _Meta(w.shape, w.dtype, o.data_ptr() + o_bytes - 16)
+        _expect_declined(
+            _meta_call(**{written: head}),
+            "out_lse_or_workspace_overlaps_another_operand",
+        )
+    adjacent = _Meta(o.shape, o.dtype, w.data_ptr() + w_bytes)
+    with _stubbed_sm103():
+        assert spec_mod.supported_with_reasons(**_meta_call(**{other: adjacent})) == []
+
+
+@pytest.mark.parametrize(
+    "enable_pdl,flag", [(None, 1), (True, 1), (False, 0), (0, 0), (1, 1)]
+)
+def test_launch_enable_pdl_follows_truthiness(enable_pdl, flag):
+    # A falsy non-bool (0) disables PDL like False does on the stock path;
+    # only None means "unspecified" (enabled).
+    module = mock.Mock()
+    cu_q = torch.tensor([0, _META_TQ], dtype=torch.int32)
+    with mock.patch.object(
+        spec_mod, "get_mla_ragged_prefill_dsr1_module", return_value=module
+    ):
+        spec_mod._run_specialized(
+            "q", "k", "v", "ws", "lens", _META_TQ, _META_TKV, cu_q, "cu_kv", "o", "l",
+            enable_pdl,
+        )  # fmt: skip
+    assert module.mla_ragged_prefill_dsr1_run.call_args.args[-1] == flag

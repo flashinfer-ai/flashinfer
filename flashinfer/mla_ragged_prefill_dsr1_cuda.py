@@ -39,6 +39,8 @@ trtllm-gen path of this entry point.
 """
 
 import functools
+import math
+import numbers
 import os as _os
 import threading
 
@@ -47,6 +49,14 @@ import torch
 from .jit.mla_ragged_prefill_dsr1 import gen_mla_ragged_prefill_dsr1_module
 
 _SCALE = 0.07216878364870322  # 192 ** -0.5 (the geometry this path serves)
+_SCALE_ATOL = 1e-7
+DEVICE_MISMATCH_REASON = "operands_not_on_query_cuda_device"
+# Per-process memo of two values that are fixed for a device: its compute
+# capability, and the kernel's workspace requirement for a signature (a pure
+# function of the device's SM count and the signature). They keep the guard
+# from repeating a device-properties query and a module call on every call.
+_DEVICE_CAPABILITY: dict = {}
+_WORKSPACE_NEED: dict = {}
 KILL_SWITCH_ENV = "FLASHINFER_SPECIALIZED_KERNEL_DISABLE"
 DISPATCH_STATS = {"specialized": 0, "fallback": 0}
 LAST_FALLBACK_REASONS: list = []
@@ -111,6 +121,68 @@ def _module_load_reasons():
     return []
 
 
+def _is_int(x):
+    """A plain host integer (bool, float, tensor and string are not)."""
+    return type(x) is int or (
+        isinstance(x, numbers.Integral) and not isinstance(x, bool)
+    )
+
+
+def _scale_is(x, target):
+    """True only for a finite real host scalar within the absolute tolerance
+    of ``target``. NaN and +-inf never match (``math.isclose``), and neither
+    does a bool, a string or any other non-number."""
+    if type(x) is not float and (
+        isinstance(x, bool) or not isinstance(x, numbers.Real)
+    ):
+        return False
+    return math.isclose(x, target, rel_tol=0.0, abs_tol=_SCALE_ATOL)
+
+
+def operands_off_query_device(
+    query,
+    key,
+    value,
+    workspace_buffer,
+    seq_lens,
+    cum_seq_lens_q,
+    cum_seq_lens_kv,
+    out,
+    lse,
+):
+    """Every tensor the kernel entry receives is consumed on the query
+    tensor's CUDA device and stream. Returns [] when all of them live on
+    that device, else one ``name(device)`` entry per offending operand
+    (the query itself when it is not a CUDA tensor). Metadata only."""
+    dev = query.device
+    if (
+        dev.type == "cuda"
+        and key.device == dev
+        and value.device == dev
+        and workspace_buffer.device == dev
+        and seq_lens.device == dev
+        and cum_seq_lens_q.device == dev
+        and cum_seq_lens_kv.device == dev
+        and (out is None or out.device == dev)
+        and (lse is None or lse.device == dev)
+    ):
+        return []
+    bad = [] if dev.type == "cuda" else [f"query({dev})"]
+    for name, t in (
+        ("key", key),
+        ("value", value),
+        ("workspace_buffer", workspace_buffer),
+        ("seq_lens", seq_lens),
+        ("cum_seq_lens_q", cum_seq_lens_q),
+        ("cum_seq_lens_kv", cum_seq_lens_kv),
+        ("out", out),
+        ("lse", lse),
+    ):
+        if t is not None and t.device != dev:
+            bad.append(f"{name}({t.device})")
+    return bad
+
+
 def supported_with_reasons(
     query,
     key,
@@ -125,12 +197,32 @@ def supported_with_reasons(
     out,
     extras,
 ):
-    """Guard order: GPU-free checks (kill switch, capture bail, API-surface
-    flags, dtype, geometry, shape allowlist) -> layout guards -> device
-    guards -> workspace capacity. Returns [] when the specialized kernel can
-    serve the call, else the fallback reasons. No device syncs."""
+    """Guard order: kill switch -> operand devices (which also covers the
+    device of out, lse and the workspace for the later checks) -> GPU-free
+    checks (capture bail, API-surface flags, scales, dtype, geometry, shape
+    allowlist) -> layout and aliasing guards -> SM103 -> workspace capacity.
+    Returns [] when the specialized kernel can serve the call, else the
+    fallback reasons. No device syncs.
+
+    Every reason is a decline, never an error of its own: "auto" continues
+    on the stock path, which treats the call exactly as it would without
+    this backend, and only an explicit backend="specialized" raises."""
     if _os.environ.get(KILL_SWITCH_ENV, "0") == "1":
         return ["kill_switch:" + KILL_SWITCH_ENV + "=1"]
+    # The kernel entry must never receive a pointer from another device.
+    off_device = operands_off_query_device(
+        query,
+        key,
+        value,
+        workspace_buffer,
+        seq_lens,
+        cum_seq_lens_q,
+        cum_seq_lens_kv,
+        out,
+        extras.get("lse"),
+    )
+    if off_device:
+        return [DEVICE_MISMATCH_REASON + ":" + ",".join(off_device)]
     _capturing = False
     if query.is_cuda and hasattr(torch.cuda, "is_current_stream_capturing"):
         with torch.cuda.device(query.device):
@@ -144,7 +236,10 @@ def supported_with_reasons(
         # The kernel has no causal route; causal calls are served by stock.
         ("causal_not_supported", not extras.get("is_causal")),
         ("lse_not_requested", bool(extras.get("return_lse"))),
-        ("window_left_not_full", extras.get("window_left") == -1),
+        (
+            "window_left_not_full",
+            _is_int(extras.get("window_left")) and extras["window_left"] == -1,
+        ),
         ("attention_sinks", extras.get("attention_sinks") is None),
         (
             "skip_softmax_threshold",
@@ -163,6 +258,12 @@ def supported_with_reasons(
             and extras.get("kv_seq_lens_cpu") is None,
         ),
         (
+            # The kernel does no empty-row detection or compaction; a call
+            # that asks the wrapper for it is served by stock.
+            "all_rows_active_check_requested",
+            bool(extras.get("skip_all_rows_active_check", True)),
+        ),
+        (
             "bmm1_scale_not_float",
             not isinstance(extras.get("bmm1_scale"), torch.Tensor),
         ),
@@ -175,15 +276,17 @@ def supported_with_reasons(
             r.append(name)
     if r:
         return r
-    if abs(float(extras["bmm1_scale"]) - _SCALE) > 1e-7:
+    # The kernel takes no scale arguments: it is built for exactly these
+    # values, so each scale must be a finite host scalar equal to its fixed
+    # value. NaN, +-inf and non-numbers are declined, never replaced.
+    if not _scale_is(extras.get("bmm1_scale"), _SCALE):
         r.append("bmm1_scale_mismatch")
-    if abs(float(extras["bmm2_scale"]) - 1.0) > 1e-7:
+    if not _scale_is(extras.get("bmm2_scale"), 1.0):
         r.append("bmm2_scale_mismatch")
-    if (
-        extras.get("o_sf_scale") is not None
-        and abs(float(extras["o_sf_scale"]) - 1.0) > 1e-7
-    ):
+    if not _scale_is(extras.get("o_sf_scale"), 1.0):
         r.append("o_sf_scale_mismatch")
+    if not (_is_int(batch_size) and _is_int(max_q_len) and _is_int(max_kv_len)):
+        r.append("batch_size_or_max_len_not_int")
     if (
         query.dim() != 3
         or query.shape[1] != 12
@@ -212,16 +315,22 @@ def supported_with_reasons(
         return r
     # TMA globalAddress and the vectorized output/workspace accesses need
     # 16B pointers; contiguity does not exclude a storage-offset view.
-    if any(t.data_ptr() % 16 for t in (query, key, value, workspace_buffer)):
+    q_ptr, k_ptr, v_ptr, ws_ptr = (
+        query.data_ptr(),
+        key.data_ptr(),
+        value.data_ptr(),
+        workspace_buffer.data_ptr(),
+    )
+    if q_ptr % 16 or k_ptr % 16 or v_ptr % 16 or ws_ptr % 16:
         r.append("qkv_or_workspace_not_16B_aligned")
-    if out is not None and out.data_ptr() % 16:
+    out_ptr = None if out is None else out.data_ptr()
+    if out_ptr is not None and out_ptr % 16:
         r.append("out_not_16B_aligned")
     lse_buf = extras.get("lse")
     if lse_buf is not None and (
         lse_buf.dtype != torch.float32
         or tuple(lse_buf.shape) != (query.shape[0], 12)
         or not lse_buf.is_contiguous()
-        or lse_buf.device != query.device
     ):
         r.append("lse_not_fp32_TQx12_contiguous")
     sig = (
@@ -257,19 +366,56 @@ def supported_with_reasons(
         out.dtype != torch.bfloat16
         or tuple(out.shape) != (query.shape[0], 12, 128)
         or not out.is_contiguous()
-        or out.device != query.device
     ):
         r.append("out_not_bf16_q_shaped_contiguous")
     if (
         workspace_buffer.dim() != 1
         or workspace_buffer.dtype != torch.uint8
         or not workspace_buffer.is_contiguous()
-        or workspace_buffer.device != query.device
     ):
         r.append("workspace_not_1d_uint8")
     if r:
         return r
-    if torch.cuda.get_device_capability(query.device) != (10, 3):
+    # The kernel writes out, lse and the workspace scratch while other
+    # blocks still read the inputs, so no written buffer may share bytes
+    # with any other operand. Extents come from the shapes verified above.
+    # (start, end, written) per operand, in address order: a written buffer
+    # may not start before the end of any earlier operand, and no operand
+    # may start before the end of an earlier written buffer.
+    nb, tq, tkv = sig[0], sig[1], sig[2]
+    sl_ptr, cq_ptr, ck_ptr = (
+        seq_lens.data_ptr(),
+        cum_seq_lens_q.data_ptr(),
+        cum_seq_lens_kv.data_ptr(),
+    )
+    spans = [
+        (q_ptr, q_ptr + tq * 2304, False),
+        (k_ptr, k_ptr + tkv * 2304, False),
+        (v_ptr, v_ptr + tkv * 1536, False),
+        (sl_ptr, sl_ptr + 4 * nb, False),
+        (cq_ptr, cq_ptr + 4 * nb + 4, False),
+        (ck_ptr, ck_ptr + 4 * nb + 4, False),
+        (ws_ptr, ws_ptr + workspace_buffer.shape[0], True),
+    ]
+    if out_ptr is not None:
+        spans.append((out_ptr, out_ptr + tq * 3072, True))
+    if lse_buf is not None:
+        lse_ptr = lse_buf.data_ptr()
+        spans.append((lse_ptr, lse_ptr + tq * 48, True))
+    spans.sort()
+    end_any = end_written = 0
+    for start, end, is_written in spans:
+        if start < end_written or (is_written and start < end_any):
+            return ["out_lse_or_workspace_overlaps_another_operand"]
+        if end > end_any:
+            end_any = end
+        if is_written and end > end_written:
+            end_written = end
+    dev = query.device
+    capability = _DEVICE_CAPABILITY.get(dev)
+    if capability is None:
+        capability = _DEVICE_CAPABILITY[dev] = torch.cuda.get_device_capability(dev)
+    if capability != (10, 3):
         return ["not_sm103"]
     # Workspace capacity, from the kernel's own host-side size model
     # (builds the module on the first on-allowlist eager call: the
@@ -280,20 +426,17 @@ def supported_with_reasons(
     load_reasons = _module_load_reasons()
     if load_reasons:
         return load_reasons
-    mod = get_mla_ragged_prefill_dsr1_module()
-    # The size model depends on the SM count, so scope the query to the
-    # query tensor's device: a different current device must not plan this
-    # call's splits (Run re-derives the same plan under its device guard).
-    with torch.cuda.device(query.device):
-        need = int(
-            mod.mla_ragged_prefill_dsr1_workspace_bytes(
-                int(batch_size),
-                int(query.shape[0]),
-                int(key.shape[0]),
-                int(max_q_len),
-                int(max_kv_len),
+    need = _WORKSPACE_NEED.get((dev, sig))
+    if need is None:
+        mod = get_mla_ragged_prefill_dsr1_module()
+        # The size model depends on the SM count, so scope the query to the
+        # query tensor's device: a different current device must not plan
+        # this call's splits (Run re-derives the same plan under its device
+        # guard).
+        with torch.cuda.device(dev):
+            need = _WORKSPACE_NEED[(dev, sig)] = int(
+                mod.mla_ragged_prefill_dsr1_workspace_bytes(*sig)
             )
-        )
     if workspace_buffer.shape[0] < need:
         return [f"workspace_too_small_need_{need}_bytes"]
     return []
@@ -360,6 +503,14 @@ def maybe_dispatch_specialized(
             extras.get("enable_pdl"),
         )
     if backend == "specialized":
+        if reasons[0].startswith(DEVICE_MISMATCH_REASON):
+            raise ValueError(
+                "backend='specialized' needs query, key, value, out, lse, "
+                "workspace_buffer, seq_lens, cum_seq_lens_q and "
+                "cum_seq_lens_kv on the query tensor's CUDA device "
+                f"({query.device}); got {reasons[0].split(':', 1)[1]}; "
+                f"fallback_reasons={reasons}"
+            )
         err = ValueError(
             "backend='specialized' cannot serve this call and is never "
             f"silently swapped; fallback_reasons={reasons}"
@@ -411,6 +562,6 @@ def _run_specialized(
         lse,
         # The API's enable_pdl is honored on the reducer launches; None
         # (unspecified) keeps PDL enabled, matching the stock default.
-        int(enable_pdl is not False),
+        int(True if enable_pdl is None else bool(enable_pdl)),
     )
     return out, lse
