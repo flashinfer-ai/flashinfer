@@ -12,7 +12,7 @@ reproduce it locally.
 * **CUDA Toolkit 12.9 or 13.0**, including `nvcc`. A GPU driver alone is not
   enough to build FlashInfer. These are the versions CI tests; see
   [`ci/cuda-versions.json`](ci/cuda-versions.json).
-* **Python 3.10**, the version in [`.python-version`](.python-version). A
+* **Python 3.11**, the version in [`.python-version`](.python-version). A
   virtual environment (venv or conda) is recommended.
 * **Disk space:** about 25 GB for the toolkit, PyTorch, CUDA wheels and the
   build. Builds use a lot of RAM; see [Build](#4-build) to limit
