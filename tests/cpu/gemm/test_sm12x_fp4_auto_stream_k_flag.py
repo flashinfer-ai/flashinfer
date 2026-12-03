@@ -151,12 +151,15 @@ def test_flag_set_without_any_candidate_does_not_log(monkeypatch, cc):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("older_module", [False, True])
 def test_flag_set_makes_cached_stream_k_tactic_a_strict_replay_miss(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, older_module
 ):
     # A stream-K tactic tuned before the flag was set fails validate_tactic once it
     # is set. Under autotune_v2 strict replay that is a miss, so the call raises;
-    # under non-strict replay the call gets the untuned default tactic -1.
+    # under non-strict replay the call gets the untuned default tactic -1. A
+    # module built before fp4_gemm_tactic_is_stream_k existed makes
+    # validate_tactic raise instead, which the autotuner also treats as a miss.
     from flashinfer.autotune_cache import MeasurementPolicy, autotune_v2
     from flashinfer.autotuner import TuningConfig
 
@@ -174,6 +177,9 @@ def test_flag_set_makes_cached_stream_k_tactic_a_strict_replay_miss(
         @staticmethod
         def fp4_gemm_tactic_is_stream_k(tactic):
             return tactic == stream_k
+
+    if older_module:
+        del Module.fp4_gemm_tactic_is_stream_k
 
     class Spec:
         @staticmethod
