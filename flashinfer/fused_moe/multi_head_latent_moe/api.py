@@ -172,15 +172,49 @@ def multi_head_latent_moe(
     swiglu_limit: float = 7.0,
     return_routing: bool = False,
 ):
-    """Routed experts of a multi-head latent MoE layer (MAGI-2; one head is a plain latent MoE).
+    """Run the routed experts of a MAGI-2 multi-head latent MoE layer.
 
-    ``x`` [T, H, D] bf16; ``weights`` from :func:`prepare_weights`; ``expert_bias`` fp32 [H, E] (steers the selection only).
-    Per head: fp32 sigmoid router, top-k (ties to the lower expert index), weights
-    ``score / max(sum(score), norm_eps) * route_scale``, clamped SwiGLU experts
-    ``min(g, limit) * sigmoid(alpha * min(g, limit)) * (clamp(u, -limit, limit) + 1)``, fixed-order fp32 weighted sum, one
-    bf16 rounding. Unweighted expert outputs (slot rows) are stored in bf16, the precision class of other BF16 MoE kernels;
-    the SwiGLU sigmoid uses ``tanh.approx``. The output is bitwise deterministic and batch invariant.
-    Returns ``out`` [T, H, D] bf16 (and ``idx`` int32, ``probs`` fp32 [T, H, K] if ``return_routing``).
+    Each head is an independent latent MoE. The router computes sigmoid scores
+    in float32 and breaks ties in favor of the lower expert index. Each expert
+    applies ``g * sigmoid(swiglu_alpha * g) * (u + 1)`` to the clamped gate
+    and up projections and stores its output in bfloat16. The final weighted
+    sum accumulates in float32 in a fixed order and rounds once to bfloat16.
+    The output is bitwise deterministic and batch invariant.
+
+    Parameters
+    ----------
+    x : torch.Tensor
+        Bfloat16 CUDA activations of shape ``(T, H, D)`` for T tokens, H local
+        heads and D channels per head.
+    weights : MultiHeadLatentMoEWeights
+        Router and expert weights prepared for the device and head dimensions
+        of ``x`` by :func:`flashinfer.fused_moe.prepare_multi_head_latent_moe_weights`.
+    expert_bias : torch.Tensor
+        Contiguous float32 tensor of shape ``(H, E)`` on the same device as
+        ``x``, where E is the number of experts per head. The bias affects
+        expert selection only. Routing weights use the unbiased scores.
+    top_k : int
+        Number of experts selected per token and head, from 1 to min(E, 32).
+    route_scale : float, optional
+        Finite multiplier applied to the normalized routing weights. Defaults to 1.0.
+    norm_eps : float, optional
+        Positive finite lower bound for the sum of selected scores used as the
+        normalization denominator. Defaults to 1e-12.
+    swiglu_alpha : float, optional
+        Finite multiplier for the clamped gate in the SwiGLU sigmoid, evaluated
+        with ``tanh.approx``. Defaults to 1.702.
+    swiglu_limit : float, optional
+        Positive upper bound on the gate and on the absolute value of the up
+        projection. Positive infinity disables clamping. Defaults to 7.0.
+    return_routing : bool, optional
+        Include the selected expert indices and routing weights. Defaults to False.
+
+    Returns
+    -------
+    torch.Tensor or tuple of torch.Tensor
+        The bfloat16 output of shape ``(T, H, D)``. With ``return_routing=True``,
+        returns ``(out, idx, probs)``, where ``idx`` (int32) and ``probs`` (float32)
+        have shape ``(T, H, top_k)``. The routing weights include ``route_scale``.
     """
     if x.dim() != 3 or x.dtype != torch.bfloat16 or not x.is_cuda:
         raise ValueError("x must be a bf16 CUDA tensor [T, H, D]")
