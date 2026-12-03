@@ -50,6 +50,14 @@ class SparseMlaProfile:
     defer_max_update: bool = False
     uniform_offset_cache: bool = False
     kv_pipeline_stages: int = 0
+    # Native FP8 2CTA split K/V: K stages within kv_pipeline_stages (0 = two).
+    k_pipeline_stages: int = 0
+    # Native FP8 2CTA fused quantized output: store rows from registers
+    # instead of the staged output tile, whose SMEM then holds a V stage.
+    quantized_output_from_registers: bool = False
+    # Native FP8 2CTA fused quantized output: fold the row normalization into
+    # the quantization multiplier (one multiply per value instead of two).
+    fold_output_norm: bool = False
     kv_tile_size: int = 128
     page_pipeline_stages: int = 0
     whole_kv_tile: bool = False
@@ -503,7 +511,7 @@ def choose_fp8_profile(
         # BF16's CLC choice below is a separately qualified schedule. Short-Q
         # rows gather distinct, mostly HBM-resident lists; a third D512 V stage
         # hides that latency, while L2-resident prefill gathers gain nothing
-        # from it.
+        # from it. tune_dsv4_pro_2cta_schedule refines these stages on SM103/SM107.
         return SparseMlaProfile(
             family="2cta",
             scheduler="static",
@@ -529,6 +537,91 @@ def choose_fp8_profile(
             scheduler="clc",
         )
     return base_fp8_profile(rows, heads, capacity, sm_count, rope_dim)
+
+
+def tune_dsv4_pro_2cta_schedule(
+    profile: SparseMlaProfile,
+    *,
+    compute_capability,
+    fused_output_quant: bool,
+    q_is_fp8: bool,
+    native_kv: bool,
+    rope_dim: int,
+    max_q_len: int,
+    capacity: int,
+    rows: int,
+    packed_query: bool,
+    output_block_size: int,
+) -> SparseMlaProfile:
+    """SM103/SM107 stage, output-store and quantizer choices for native FP8 D512 2CTA sparse MLA.
+
+    Measured with DSv4 Pro shapes (H128, D512, native FP8 Q/KV, skip-correction
+    threshold 8) on GB300 (SM103) and VR200 (SM107); other devices keep
+    ``profile``. A fused quantized output arrives here with the staged output
+    tile and K2V2.
+    """
+    if not (
+        profile.family == "2cta"
+        and q_is_fp8
+        and native_kv
+        and not rope_dim
+        and compute_capability in ((10, 3), (10, 7))
+    ):
+        return profile
+    if fused_output_quant:
+        # Plans of many rows with at most two KV tiles are bound by the per-row
+        # epilogue. Storing the quantized rows from registers instead of the
+        # staged output tile, and giving its SMEM to a third V stage, is faster
+        # (DSv4 HCA prefill, 8K tokens, B4/B8/B16: GB300 1858 -> 1710,
+        # 3720 -> 3413, 7425 -> 6824 us; VR200 1595 -> 1461, 3187 -> 2914,
+        # 6372 -> 5826 us). The gain follows the row count, not the query
+        # layout: VR200 HCA 8K, token-flattened plans (max_q_len = 1) of 1024 /
+        # 2048 / 8192 rows run 1.07 / 1.13 / 1.16x faster (with the fold
+        # below), while 384 rows (B64 x Sq6 decode) run 1.4% slower (GB300:
+        # 2.9%). The threshold is the smallest token-flattened size measured
+        # (1024 rows: 1.07x); 576 unpacked rows (VR200 1.026) are left out.
+        # GB300 was measured on unpacked 8K-token prefill only (>= 32K rows),
+        # so SM103 also needs max_q_len > 8. Longer lists keep the staged tile
+        # (GB300 CSA prefill B4: 1.9% slower). Packed plans keep it too: their
+        # rows only bound the live tokens, so a packed batch of short requests
+        # can be decode-sized.
+        if (
+            rows >= 1024
+            and not packed_query
+            and capacity <= 256
+            and (compute_capability == (10, 7) or max_q_len > 8)
+        ):
+            # The register-store epilogue is issue bound on VR200: folding the
+            # row normalization into the quantizer multiplier saves 2 of 8
+            # instructions per 4 values (VR200 H128 HCA prefill B4 / B16: 1462
+            # -> 1393, 5822 -> 5530 us). Measured with 128-value quantization
+            # blocks only (smaller blocks run the overflow guard per block);
+            # not measured on GB300.
+            # The staged tile keeps the separate normalization: there the
+            # finite-multiplier guard costs more than the fold saves (VR200 HCA
+            # decode B64 x Sq6 8K: 3% slower), and prefill rows gain nothing
+            # (CSA prefill B1/B4 2.1% / 1.3% slower).
+            return replace(
+                profile,
+                kv_pipeline_stages=5,
+                quantized_output_from_registers=True,
+                fold_output_norm=compute_capability == (10, 7)
+                and output_block_size == 128,
+            )
+        return profile
+    if (
+        compute_capability == (10, 3)
+        and max_q_len <= 8
+        and capacity >= 1024
+        and profile.kv_pipeline_stages == 5
+    ):
+        # Long decode lists gather mostly HBM-resident K rows; on GB300 a third
+        # K stage (instead of a third V stage) hides that latency on the QK path
+        # (DSv4 CSA decode, B64 x Sq6, top-k 1024 + SWA 128, KV 32K / 128K /
+        # 256K: 57.6 -> 56.3, 60.0 -> 58.5, 60.5 -> 58.1 us). VR200 keeps K2V3
+        # (K3V2 there: 8K-128K 0.2-1.4% slower, 256K 1.0% faster).
+        return replace(profile, k_pipeline_stages=3)
+    return profile
 
 
 def d576_v_split(total_ctas: int, sm_count: int) -> int:

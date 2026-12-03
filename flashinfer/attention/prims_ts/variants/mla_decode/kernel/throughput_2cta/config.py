@@ -96,6 +96,8 @@ class MlaDecodeConfig(Nvfp4KVConfig):
 
     # Final quantized output can use a staged TMA store on padding warp 10.
     use_tma_output: bool = False
+    # Fused quantized output: fold the row normalization into the quantizer.
+    fold_output_norm: bool = False
     # Final BF16 sparse output: each correction warp stages its 32-row boxes
     # in swizzled SMEM and issues its own TMA stores.
     stage_bf16_output: bool = False
@@ -369,6 +371,8 @@ def make_mla_decode_config(
     cp_interleave_size: int = 1,
     sparse_gather_warps: int = 1,
     sparse_kv_stages: int = 0,
+    sparse_k_stages: int = 0,
+    quantized_output_from_registers: bool = False,
     cache_uniform_sparse_pages: bool = False,
     balance_sparse_registers: bool = False,
     fuse_output_quant: bool = False,
@@ -525,20 +529,48 @@ def make_mla_decode_config(
         cfg.correction_reg_num = 160 if sparse_gather_warps == 8 else 192
         cfg.other_reg_num = 64
 
-    split_fp8_kv_stages = (
+    native_fp8_split = (
         qkv_dtype == "e4m3"
         and page_size == 1
         and sparse_gather_warps == 1
         and not has_nvfp4_kv
-        and not fuse_output_quant
     )
+    if quantized_output_from_registers and not (fuse_output_quant and native_fp8_split):
+        raise ValueError(
+            "quantized_output_from_registers requires a fused output quant on the "
+            "native FP8 split K/V pipeline"
+        )
+    # The staged quantized-output tile takes the SMEM of the extra K/V
+    # stages; a quantized output stored from registers leaves it to them.
+    # MlaDecodeTs.make_config drops the staged tile for the same flag.
+    split_fp8_kv_stages = native_fp8_split and (
+        not fuse_output_quant or quantized_output_from_registers
+    )
+    if sparse_kv_stages and native_fp8_split and not split_fp8_kv_stages:
+        raise ValueError(
+            "FP8 split K/V stages with a fused output quant require "
+            "quantized_output_from_registers"
+        )
+    if sparse_k_stages and not (
+        sparse_kv_stages and split_fp8_kv_stages and not rope_dim
+    ):
+        raise ValueError(
+            "sparse_k_stages requires the native FP8 D512 split K/V pipeline"
+        )
     if sparse_kv_stages and split_fp8_kv_stages:
-        # Native FP8 counts both split streams: two K stages, the rest V. A
-        # third V stage spends the remaining 32 KiB per CTA on gather depth
-        # (D512; D576 on SM107, where the policy requests it).
+        # Native FP8 counts both split streams: two K stages by default, the
+        # rest V. A third V stage spends the remaining 32 KiB per CTA on gather
+        # depth (D512; D576 on SM107, where the policy requests it); a third K
+        # stage instead hides HBM-resident K gathers of long decode lists.
         if sparse_kv_stages not in (4, 5):
             raise ValueError("FP8 split K/V pipeline supports four or five stages")
-        cfg.load_k_stage, cfg.load_v_stage = 2, sparse_kv_stages - 2
+        k_stages = sparse_k_stages or 2
+        if k_stages not in (2, 3) or sparse_kv_stages - k_stages < 2:
+            raise ValueError(
+                f"FP8 split K/V pipeline needs two or three K stages and at least "
+                f"two V stages, got {k_stages} of {sparse_kv_stages}"
+            )
+        cfg.load_k_stage, cfg.load_v_stage = k_stages, sparse_kv_stages - k_stages
     elif sparse_kv_stages:
         if qkv_dtype != "bf16" or page_size != 1 or sparse_gather_warps not in (4, 8):
             raise ValueError("pipeline tuning requires multi-warp BF16 sparse 2CTA")
