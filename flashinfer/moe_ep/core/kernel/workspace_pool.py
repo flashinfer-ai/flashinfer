@@ -73,6 +73,12 @@ def pooled_workspace_refcount(workspace: Any) -> int:
     return entry.refcount
 
 
+def pooled_workspace_key_refcount(key: Tuple) -> int:
+    """Return the number of owners for an allocation key, or zero."""
+    entry = _POOL.get(key)
+    return entry.refcount if entry is not None else 0
+
+
 def pooled_workspace_count() -> int:
     """Number of live pooled workspaces (introspection / tests)."""
     return len(_POOL)

@@ -45,6 +45,7 @@ def _next_allocation_failure(rank, architecture):
     )
     nbytes = config.padded_tokens_per_rank * config.num_topk * config.hidden * 2
     kernel = SimpleNamespace(
+        separate_tmp_buffer=rubin,
         get_tmp_buffer_bytes=lambda: nbytes,
         _device_workspace=SimpleNamespace(
             total_bytes=lambda _region: nbytes,
@@ -90,7 +91,13 @@ def _next_allocation_failure(rank, architecture):
     with (
         patch.object(module.torch, "zeros", local_zeros),
         patch.object(module.torch, "empty", local_zeros),
-        patch.object(module.comm, "sym_zeros", symmetric_zeros),
+        patch.object(
+            module.comm,
+            "sym_empty_bytes" if rubin else "sym_zeros",
+            (lambda nbytes: symmetric_zeros((nbytes,), torch.uint8))
+            if rubin
+            else symmetric_zeros,
+        ),
         patch.object(
             module.comm,
             "compute_peer_offsets",

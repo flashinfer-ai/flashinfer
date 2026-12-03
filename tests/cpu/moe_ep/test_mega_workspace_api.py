@@ -108,6 +108,18 @@ def _create_workspace(layer, capacity: int, raw_workspace=None):
 
 
 @pytest.mark.cpu_only
+def test_workspace_variant_override_requires_backend_support():
+    layer, _, _ = _make_layer()
+    try:
+        with mock.patch.object(layer._kernel, "prepare_workspace") as allocate:
+            with pytest.raises(ValueError, match="does not support kernel_variant"):
+                layer.create_workspace(128, kernel_variant="inference")
+            allocate.assert_not_called()
+    finally:
+        layer.destroy()
+
+
+@pytest.mark.cpu_only
 def test_create_workspace_derives_only_capacity_from_layer_fleet_params():
     layer, _, _ = _make_layer()
     handle, raw_workspace, validate_init, prepare_workspace = _create_workspace(
