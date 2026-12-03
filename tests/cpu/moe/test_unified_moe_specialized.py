@@ -1507,3 +1507,53 @@ def test_mxfp4_w4a4_decode_multibox_finalize_launches_without_programmatic_depen
         "Finalize": False,
         "MoEGemm": True,
     }, flags
+
+
+_PREFILL_PIPELINES = (
+    "prefill_blocked",
+    "prefill_ep",
+    "prefill_nmajor_medium",
+    "prefill_nmajor_wide",
+)
+
+
+def _grouped_gemm_kernel(name: str):
+    """The AST of ``GroupedMxf4Gemm.kernel`` in pipeline module ``name`` and its
+    attribute calls (``obj.attr(...)``)."""
+    import ast
+    import os
+
+    _, dispatch = _mxfp4_kernel_modules()
+    path = os.path.join(os.path.dirname(dispatch.__file__), "programs", f"{name}.py")
+    with open(path) as f:
+        tree = ast.parse(f.read())
+    (gemm,) = [
+        n
+        for n in tree.body
+        if isinstance(n, ast.ClassDef) and n.name == "GroupedMxf4Gemm"
+    ]
+    (kernel,) = [
+        n for n in gemm.body if isinstance(n, ast.FunctionDef) and n.name == "kernel"
+    ]
+    calls = [
+        c
+        for c in ast.walk(kernel)
+        if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+    ]
+    return kernel, calls
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("name", _PREFILL_PIPELINES)
+def test_mxfp4_w4a4_prefill_gemms_load_no_stage_before_their_dependency_wait(name):
+    """The grouped GEMMs of the prefill pipelines (launched with programmatic
+    dependent launch) acquire and load their ring stages only after their
+    grid-dependency wait, from the tile map as read after it: before the wait
+    GEMM2 only prefetches its first tile's weight boxes into L2 (a hint, chosen
+    from a pre-wait read of the map), so a tile count or expert id read before
+    the wait cannot decide what a stage holds."""
+    _, calls = _grouped_gemm_kernel(name)
+    wait = min(c.lineno for c in calls if c.func.attr == "griddepcontrol_wait")
+    early = {c.func.attr for c in calls if c.lineno < wait}
+    assert not early & {"copy", "producer_acquire"}, (name, sorted(early))
+    assert "prefetch" in early, name

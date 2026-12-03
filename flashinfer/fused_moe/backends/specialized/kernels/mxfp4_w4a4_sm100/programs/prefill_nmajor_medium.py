@@ -831,7 +831,8 @@ class GroupedMxf4Gemm:
         bidx, _, _ = cute.arch.block_idx()
         nblk, _, _ = cute.arch.grid_dim()
         # with G2_EARLY_B, GEMM1 releases GEMM2 only after its own dependency wait, so GEMM2's
-        # pre-wait reads of the tile map see the completed prologue
+        # pre-wait L2 prefetch usually reads this call's tile map (a hint only: GEMM2 reads
+        # the map for its loads after its own wait)
         if cutlass.const_expr(self.dep_mode != 1 and not (self.swiglu and G2_EARLY_B)):
             cute.arch.griddepcontrol_launch_dependents()
 
@@ -1037,38 +1038,21 @@ class GroupedMxf4Gemm:
         # GEMM1 released us only after its own wait).
         n_pre = min(self.K // self.tile_k, self.num_ab_stage)
         if cutlass.const_expr((not self.swiglu) and G2_EARLY_B and self.dep_mode == 0):
-            # W2 / SFB are setup constants and the tile -> expert map was completed before GEMM1
-            # released this grid: issue the first tile's B loads now; A2 / SFA2 follow after the
-            # wait on the same stage barriers (each stage still expects all of its bytes)
+            # W2 / SFB are setup constants: pull the first tile's B / SFB boxes into L2 while the
+            # previous kernel runs. The tile map read here only picks what to prefetch (a stale
+            # entry costs bandwidth, never correctness): every stage of every tile is acquired
+            # and loaded after the dependency wait, from the map as read after it.
             if warp_idx == self.tma_warp:
                 ntl0 = ld_acquire_gpu_i32(ntiles.iterator)
                 if bidx < ntl0 * self.n_tiles:
                     m0 = self.m_of(bidx, ntl0)
                     n0 = self.n_of(bidx, ntl0)
                     ex0 = ld_acquire_gpu_i32(tile_expert.iterator + m0) & 0xFFFF
-                    pre_state = pipeline.make_pipeline_state(
-                        pipeline.PipelineUserType.Producer, self.num_ab_stage
-                    )
                     tBgB_0 = tBgB[(None, n0, None, ex0)]
                     tBgSFB_0 = tBgSFB[(None, n0, None, ex0)]
                     for kp in cutlass.range_constexpr(n_pre):
-                        ab_pipeline.producer_acquire(pre_state)
-                        bar0 = ab_pipeline.producer_get_barrier(pre_state)
-                        cute.copy(
-                            tma_atom_b,
-                            tBgB_0[(None, kp)],
-                            tBsB[(None, pre_state.index)],
-                            tma_bar_ptr=bar0,
-                            cache_policy=self.w_policy(),
-                        )
-                        cute.copy(
-                            tma_atom_sfb,
-                            tBgSFB_0[(None, kp)],
-                            tBsSFB[(None, pre_state.index)],
-                            tma_bar_ptr=bar0,
-                            cache_policy=self.w_policy(),
-                        )
-                        pre_state.advance()
+                        cute.prefetch(tma_atom_b, tBgB_0[(None, kp)])
+                        cute.prefetch(tma_atom_sfb, tBgSFB_0[(None, kp)])
         if cutlass.const_expr(self.dep_mode != 2):
             cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(self.dep_mode == 1 or (self.swiglu and G2_EARLY_B)):
@@ -1150,15 +1134,7 @@ class GroupedMxf4Gemm:
                 gr2 = I32(0)  # noqa: F841
                 gr3 = I32(0)  # noqa: F841
                 for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
-                    full_k = cutlass.Boolean(
-                        True
-                    )  # False: stage acquired + B/SFB issued pre-wait
-                    if cutlass.const_expr(
-                        (not self.swiglu) and G2_EARLY_B and self.dep_mode == 0
-                    ):
-                        full_k = (tile != bidx) | (k_tile >= n_pre)
-                    if full_k:
-                        ab_pipeline.producer_acquire(ab_producer_state)
+                    ab_pipeline.producer_acquire(ab_producer_state)
                     bar = ab_pipeline.producer_get_barrier(ab_producer_state)
                     if cutlass.const_expr(self.gather_a):
                         pass  # A rows are gathered by the cp.async producer warps
@@ -1188,14 +1164,13 @@ class GroupedMxf4Gemm:
                             tAsA[(None, ab_producer_state.index)],
                             tma_bar_ptr=bar,
                         )
-                    if full_k:
-                        cute.copy(
-                            tma_atom_b,
-                            tBgB_s[(None, k_tile)],
-                            tBsB[(None, ab_producer_state.index)],
-                            tma_bar_ptr=bar,
-                            cache_policy=self.w_policy(),
-                        )
+                    cute.copy(
+                        tma_atom_b,
+                        tBgB_s[(None, k_tile)],
+                        tBsB[(None, ab_producer_state.index)],
+                        tma_bar_ptr=bar,
+                        cache_policy=self.w_policy(),
+                    )
                     if cutlass.const_expr(not self.gather_sfa):
                         cute.copy(
                             tma_atom_sfa,
@@ -1203,14 +1178,13 @@ class GroupedMxf4Gemm:
                             tAsSFA[(None, ab_producer_state.index)],
                             tma_bar_ptr=bar,
                         )
-                    if full_k:
-                        cute.copy(
-                            tma_atom_sfb,
-                            tBgSFB_s[(None, k_tile)],
-                            tBsSFB[(None, ab_producer_state.index)],
-                            tma_bar_ptr=bar,
-                            cache_policy=self.w_policy(),
-                        )
+                    cute.copy(
+                        tma_atom_sfb,
+                        tBgSFB_s[(None, k_tile)],
+                        tBsSFB[(None, ab_producer_state.index)],
+                        tma_bar_ptr=bar,
+                        cache_policy=self.w_policy(),
+                    )
                     ab_producer_state.advance()
                     if cutlass.const_expr(self.pf_dist > 0):
                         if pf_tile < total_tiles:
