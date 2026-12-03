@@ -6,6 +6,7 @@ import importlib.util
 import json
 import math
 import statistics
+import subprocess
 import sys
 import time
 import traceback
@@ -208,7 +209,17 @@ def main():
     props = torch.cuda.get_device_properties(0)
     report = {
         "backend": NAME,
-        "flashinfer_base": "c15d50bcb39317db9d71ad658131693b67b24183",
+        "reference_commit": "c15d50bcb39317db9d71ad658131693b67b24183",
+        "checkout_commit": subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
+        ).strip(),
+        "checkout_dirty": bool(
+            subprocess.check_output(
+                ["git", "status", "--porcelain", "--untracked-files=no"],
+                cwd=ROOT,
+                text=True,
+            ).strip()
+        ),
         "flashinfer_import": str(Path(flashinfer.__file__).relative_to(ROOT)),
         "baseline": "chunk_gated_delta_rule(backend='flashinfer', use_cp='auto')"
         if FAMILY == "qla"

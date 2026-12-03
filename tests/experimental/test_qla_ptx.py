@@ -156,21 +156,44 @@ def test_graph_replay_and_output_buffers(dtype, tokens):
 def test_exported_resource_integrity():
     import hashlib
     import json
+    from zipfile import ZIP_STORED, ZipFile
+
+    from flashinfer.experimental.qla_ptx._runtime import load_ptx
 
     package = ROOT / "flashinfer/experimental" / NAME
     manifest = json.loads((package / "manifest.json").read_text())
     assert manifest["complete"] and manifest["bindings"]
     for record in manifest["bindings"].values():
-        for resource, digest in (("ptx", "ptx_sha256"), ("shim", "shim_sha256")):
-            path = package / record[resource]
-            assert (
-                path.is_file()
-                and hashlib.sha256(path.read_bytes()).hexdigest() == record[digest]
-            )
+        assert hashlib.sha256(load_ptx(record)).hexdigest() == record["ptx_sha256"]
+        launcher = package / record["shim"]
+        assert (
+            hashlib.sha256(launcher.read_bytes()).hexdigest() == record["shim_sha256"]
+        )
+    with ZipFile(package / "ptx/kernels.zip") as archive:
+        members = archive.infolist()
+        assert len(members) == len({entry.filename for entry in members}) == 188
+        assert {entry.filename for entry in members} == {
+            record["ptx"] for record in manifest["bindings"].values()
+        }
+        assert all(entry.compress_type == ZIP_STORED for entry in members)
     assert manifest["launcher_variants"] == 30
     assert {r["launcher_variant"] for r in manifest["bindings"].values()} == set(
         range(30)
     )
     assert {r["shim"] for r in manifest["bindings"].values()} == {"ptx/launcher.cpp"}
-    assert len(list((package / "ptx").glob("*.ptx"))) == 197
+    assert not list((package / "ptx").glob("*.ptx"))
     assert list((package / "ptx").glob("*.cpp")) == [package / "ptx/launcher.cpp"]
+
+
+def test_corrupt_archived_program_is_rejected(tmp_path, monkeypatch):
+    from zipfile import ZipFile
+
+    from flashinfer.experimental.qla_ptx import _runtime
+
+    record = next(iter(_runtime.records().values()))
+    (tmp_path / "ptx").mkdir()
+    with ZipFile(tmp_path / "ptx/kernels.zip", "w") as archive:
+        archive.writestr(record["ptx"], b"corrupted PTX")
+    monkeypatch.setattr(_runtime, "ROOT", tmp_path)
+    with pytest.raises(ValueError, match="Artifact digest mismatch"):
+        _runtime.load_ptx(record)

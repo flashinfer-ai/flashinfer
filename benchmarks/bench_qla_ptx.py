@@ -36,6 +36,7 @@ import hashlib
 import importlib.util
 import json
 import statistics
+import subprocess
 import sys
 import time
 import traceback
@@ -151,7 +152,17 @@ def main():
     report = {
         "matrix": "bench_gdn_prefill.py HEAD_CONFIGS x SEQ_CONFIGS (8 x 15 = 120)",
         "source_sha256": hashlib.sha256(SOURCE.read_bytes()).hexdigest(),
-        "flashinfer_commit": "c15d50bcb39317db9d71ad658131693b67b24183",
+        "reference_commit": "c15d50bcb39317db9d71ad658131693b67b24183",
+        "checkout_commit": subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
+        ).strip(),
+        "checkout_dirty": bool(
+            subprocess.check_output(
+                ["git", "status", "--porcelain", "--untracked-files=no"],
+                cwd=ROOT,
+                text=True,
+            ).strip()
+        ),
         "flashinfer_import": str(Path(flashinfer.__file__).relative_to(ROOT)),
         "gpu": torch.cuda.get_device_name(),
         "baseline": "flashinfer.gdn_prefill.chunk_gated_delta_rule(backend='flashinfer', use_cp='auto')",

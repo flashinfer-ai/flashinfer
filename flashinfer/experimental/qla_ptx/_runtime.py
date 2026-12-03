@@ -13,6 +13,7 @@ import inspect
 import json
 from functools import cache
 from pathlib import Path
+from zipfile import ZipFile
 
 from torch.utils.cpp_extension import CUDA_HOME
 
@@ -38,6 +39,15 @@ def records():
     if not manifest["complete"]:
         raise ValueError("Incomplete PTX manifest")
     return manifest["bindings"]
+
+
+def load_ptx(record):
+    """Read one deduplicated program and verify its original export digest."""
+    with ZipFile(ROOT / "ptx/kernels.zip") as archive:
+        payload = archive.read(record["ptx"])
+    if hashlib.sha256(payload).hexdigest() != record["ptx_sha256"]:
+        raise ValueError(f"Artifact digest mismatch: {record['ptx']}")
+    return payload
 
 
 @cache
@@ -74,23 +84,19 @@ class Module:
             raise RuntimeError(
                 "qla_ptx requires CUDA toolkit headers; install the CUDA toolkit and set CUDA_HOME"
             )
-        payload = ROOT / record["ptx"]
+        payload = load_ptx(record)
         launcher = ROOT / record["shim"]
         variant = record["launcher_variant"]
         if type(variant) is not int or not 0 <= variant < 30:
             raise ValueError("Invalid QLA PTX launcher variant")
-        for path, expected in (
-            (payload, record["ptx_sha256"]),
-            (launcher, record["shim_sha256"]),
-        ):
-            if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-                raise ValueError(f"Artifact digest mismatch: {path.name}")
+        if hashlib.sha256(launcher.read_bytes()).hexdigest() != record["shim_sha256"]:
+            raise ValueError(f"Artifact digest mismatch: {launcher.name}")
         module = load_inline_with_cubin(
-            f"qla_ptx_{payload.stem}_v{variant}",
+            f"qla_ptx_{Path(record['ptx']).stem}_v{variant}",
             cpp_sources=launcher.read_text().replace(
                 "qla_embedded", record["module_ident"]
             ),
-            embed_cubin={record["module_ident"]: payload.read_bytes() + b"\0"},
+            embed_cubin={record["module_ident"]: payload + b"\0"},
             extra_include_paths=[str(Path(CUDA_HOME) / "include")],
             extra_cflags=[f"-DQLA_PTX_VARIANT={variant}"],
             extra_ldflags=["-lcuda"],
