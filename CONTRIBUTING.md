@@ -8,27 +8,20 @@ reproduce it locally.
 
 ## Requirements
 
-* **Linux, x86_64 or aarch64.** The instructions below assume Ubuntu 24.04.
+* **Linux with glibc, x86_64 or aarch64.** The instructions below assume
+  Ubuntu 24.04. Alpine and other musl-based distributions are not supported:
+  NVIDIA does not publish a CUDA Toolkit for them and PyTorch does not publish
+  wheels for them.
 * **CUDA Toolkit 12.9 or 13.0**, including `nvcc`. A GPU driver alone is not
   enough to build FlashInfer. These are the versions CI tests; see
   [`ci/cuda-versions.json`](ci/cuda-versions.json).
-* **Python 3.11**, the version in [`.python-version`](.python-version). A
-  virtual environment (venv or conda) is recommended.
+* **Python 3.11**, the version in [`.python-version`](.python-version). Ubuntu
+  24.04 does not package it; see [Python](#2-python) below.
 * **Disk space:** about 25 GB for the toolkit, PyTorch, CUDA wheels and the
-  build. Builds use a lot of RAM; see [Build](#4-build) to limit
+  build. Builds use a lot of RAM; see [Build](#5-build) to limit
   parallelism.
 
-## 1. Get the source
-
-```bash
-git clone --recursive git@github.com:flashinfer-ai/flashinfer.git
-cd flashinfer
-```
-
-If you cloned without `--recursive`, fetch the submodules (CUTLASS, CCCL,
-spdlog and NIXL) with `git submodule update --init --recursive`.
-
-## 2. System packages
+## 1. System packages
 
 ```bash
 sudo apt-get update
@@ -39,7 +32,34 @@ sudo apt-get install -y --no-install-recommends \
 `build-essential` provides the host C/C++ compiler used alongside `nvcc`, and
 `patchelf` is used by the build backend to fix up shared-library paths.
 
-## 3. Python packages
+## 2. Python
+
+Ubuntu 24.04 ships Python 3.12 only, so install 3.11 separately and work in a
+virtual environment. One way is [uv](https://docs.astral.sh/uv/), which
+downloads a standalone Python build:
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+source "$HOME/.local/bin/env"   # put uv on PATH in the current shell
+uv venv --seed --python 3.11 ~/.venvs/flashinfer
+source ~/.venvs/flashinfer/bin/activate
+```
+
+`--seed` installs `pip` into the environment, which the later steps use.
+Conda, or Python 3.11 from your distribution where it is available, works just
+as well.
+
+## 3. Get the source
+
+```bash
+git clone --recursive git@github.com:flashinfer-ai/flashinfer.git
+cd flashinfer
+```
+
+If you cloned without `--recursive`, fetch the submodules (CUTLASS, CCCL,
+spdlog and NIXL) with `git submodule update --init --recursive`.
+
+## 4. Python packages
 
 Install PyTorch first, from the index that matches your CUDA Toolkit (`cu129`
 for CUDA 12.9, `cu130` for CUDA 13.0), so that later installs do not replace it
@@ -64,7 +84,7 @@ python -m pip install -c /tmp/torch-pin.txt \
     build wheel pytest pytest-xdist responses scipy
 ```
 
-## 4. Build
+## 5. Build
 
 For development, the easiest way to install flashinfer is through editable installation:
 
@@ -100,7 +120,7 @@ We recommend using the `--no-build-isolation` flag to ensure compatibility with 
 > python -m pip install --upgrade pip setuptools
 > ```
 
-## 5. Run tests locally
+## 6. Run tests locally
 
 Before opening a PR, run the tests that do not need datacenter hardware:
 
