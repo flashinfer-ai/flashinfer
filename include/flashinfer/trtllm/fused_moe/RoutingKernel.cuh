@@ -110,6 +110,25 @@ inline CoopLaunchSMCounts getCoopLaunchSMCounts(int smCount) {
   return CoopLaunchSMCounts{smCount - reservedSms, reservedSms};
 }
 
+// The cooperative permutation kernel has one thread per expert. With many routes per thread, the
+// wide variant runs CoopKernelWideNumThreads threads per CTA instead, so a CTA keeps more routes
+// in flight to hide the packed-TopK load and shared-memory atomic latency; threads at or above
+// the expert count only process routes. Below CoopKernelWideMinExpandedIdxPerThread routes per
+// expert thread, the larger CTA's longer block-wide scan and barriers cost more than they save.
+static constexpr int CoopKernelWideNumThreads = 1024;
+static constexpr int CoopKernelWideMaxExpandedIdxPerThread = 16;
+static constexpr int CoopKernelWideMinExpandedIdxPerThread = 4;
+
+inline bool useWideCoopKernel(int32_t numBlocksCoop, uint32_t numThreadsCoop, int32_t numTokens,
+                              int32_t topK) {
+  int64_t const expandedIdxSize = int64_t{numTokens} * topK;
+  return numThreadsCoop < CoopKernelWideNumThreads &&
+         expandedIdxSize >
+             int64_t{CoopKernelWideMinExpandedIdxPerThread} * numBlocksCoop * numThreadsCoop &&
+         expandedIdxSize <= int64_t{CoopKernelWideMaxExpandedIdxPerThread} * numBlocksCoop *
+                                CoopKernelWideNumThreads;
+}
+
 inline void logCoopLaunchSMCounts(CoopLaunchSMCounts const& counts) {
   static bool logged = false;
   if (!logged) {
@@ -1036,14 +1055,17 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
 //
 // The kernel handles both mPtrTopKIds and mPtrTopKPacked input formats.
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-template <typename KernelParams>
-__global__ void __launch_bounds__(KernelParams::MaxNumExperts)
-    routingIndicesCoopKernel(KernelParams params) {
+// NumThreads is MaxNumExperts (routingIndicesCoopKernel) or CoopKernelWideNumThreads
+// (routingIndicesCoopKernelWide); GenericExpandedIdxPerThread is the per-thread route capacity.
+template <typename KernelParams, int NumThreads, int GenericExpandedIdxPerThread>
+__device__ __forceinline__ void routingIndicesCoopKernelImpl(KernelParams const& params) {
   // number of experts is bounded by number of threads (coop kernel requires MaxNumExperts <= 1024)
   using OutputT = typename KernelParams::OutputT;
   static constexpr int MaxNumExperts = KernelParams::MaxNumExperts;
-  static constexpr int NumThreads = MaxNumExperts;
-  static_assert(MaxNumExperts <= 1024, "Coop kernel requires MaxNumExperts <= 1024");
+  static_assert(MaxNumExperts <= NumThreads && NumThreads <= 1024,
+                "Coop kernel requires MaxNumExperts <= NumThreads <= 1024");
+  // Threads at or above MaxNumExperts (wide variant only) process routes but own no expert.
+  bool const ownsExpert = NumThreads == MaxNumExperts || threadIdx.x < MaxNumExperts;
 
   __shared__ int32_t __align__(128) smemExpertCount[MaxNumExperts];
   __shared__ int32_t __align__(128) smemExpertOffset[MaxNumExperts];
@@ -1055,8 +1077,9 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts)
   // range explicit lets the compiler scalarize the expert/offset state instead
   // of spilling the generic 64-entry arrays to local memory.
   static constexpr int MaxExpandedIdxPerThread =
-      topk::isInHighExpertLaneOwnedTopKRange(MaxNumExperts, KernelParams::MaxNumTopExperts) ? 4
-                                                                                            : 64;
+      topk::isInHighExpertLaneOwnedTopKRange(MaxNumExperts, KernelParams::MaxNumTopExperts)
+          ? 4
+          : GenericExpandedIdxPerThread;
 
   // Initialize grid.
   cg::grid_group grid = cg::this_grid();
@@ -1102,8 +1125,10 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts)
   int32_t const idxEnd =
       contiguousWindows ? min(expandedIdxSize, (gridBlockIdx + 1) * idxPerBlock) : expandedIdxSize;
 
-  // pre-fill the counts with 0 — each thread represents one expert
-  smemExpertCount[threadIdx.x] = 0;
+  // pre-fill the counts with 0 — each expert's thread
+  if (ownsExpert) {
+    smemExpertCount[threadIdx.x] = 0;
+  }
   __syncthreads();
 
   // then wait on primary grid
@@ -1171,7 +1196,7 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts)
   //
 
   // Add the local bin count to the common bin count and get a per-CTA offset.
-  int32_t const localExpertCount = smemExpertCount[threadIdx.x];
+  int32_t const localExpertCount = ownsExpert ? smemExpertCount[threadIdx.x] : 0;
 
   int32_t blockExpertOffset = 0;
   if (threadIdx.x < params.mNumExperts) {
@@ -1240,7 +1265,9 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts)
   }
 
   // write expert offsets to shared
-  smemExpertOffset[threadIdx.x] = offset + blockExpertOffset;
+  if (ownsExpert) {
+    smemExpertOffset[threadIdx.x] = offset + blockExpertOffset;
+  }
 
   // make expert offsets available to all threads
   __syncthreads();
@@ -1277,10 +1304,28 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts)
     triggerDependentLaunchAfterWrites();
   }
 }
+
+template <typename KernelParams>
+__global__ void __launch_bounds__(KernelParams::MaxNumExperts)
+    routingIndicesCoopKernel(KernelParams params) {
+  routingIndicesCoopKernelImpl<KernelParams, KernelParams::MaxNumExperts, 64>(params);
+}
+
+template <typename KernelParams>
+__global__ void __launch_bounds__(CoopKernelWideNumThreads)
+    routingIndicesCoopKernelWide(KernelParams params) {
+  routingIndicesCoopKernelImpl<KernelParams, CoopKernelWideNumThreads,
+                               CoopKernelWideMaxExpandedIdxPerThread>(params);
+}
 #else
 template <typename KernelParams>
 __global__ void routingIndicesCoopKernel(KernelParams params) {
   assert(false && "routingIndicesCoopKernel is only supported on SM90+ architectures");
+}
+
+template <typename KernelParams>
+__global__ void routingIndicesCoopKernelWide(KernelParams params) {
+  assert(false && "routingIndicesCoopKernelWide is only supported on SM90+ architectures");
 }
 #endif
 
