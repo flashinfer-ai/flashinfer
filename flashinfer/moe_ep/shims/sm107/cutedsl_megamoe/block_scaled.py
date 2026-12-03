@@ -189,6 +189,12 @@ class Sm107BlockScaledMoeConfig:
     genphase_pusher_ctas: tuple[int, int] | None = dataclasses.field(
         default=None, kw_only=True
     )
+    fc2_scale_tma: bool = dataclasses.field(default=False, kw_only=True)
+    comm_stage_depths: tuple[int, int] = dataclasses.field(default=(1, 1), kw_only=True)
+    dispatch_sf_group: int = dataclasses.field(default=1, kw_only=True)
+    token_back_ready_granularity: str = dataclasses.field(
+        default="expert", kw_only=True
+    )
 
     def __post_init__(self) -> None:
         validate_feature_config(self)
@@ -233,6 +239,33 @@ class Sm107BlockScaledMoeConfig:
                     "genphase_pusher_ctas requires GenPhase and a (total, scale) pair "
                     "with 0 < scale < total."
                 )
+        if type(self.fc2_scale_tma) is not bool:
+            raise ValueError("fc2_scale_tma must be a bool.")
+        if self.fc2_scale_tma and (
+            self.kernel_variant != "inference"
+            or self.combine_dtype != "nvfp4"
+            or not self.fc2_use_bulk
+            or self.token_back_mode not in ("standalone_warps", "reuse_dispatch_warps")
+        ):
+            raise ValueError(
+                "fc2_scale_tma requires inference, NVFP4 combine, fc2_use_bulk, "
+                "and standalone_warps or reuse_dispatch_warps."
+            )
+        if (
+            self.comm_stage_depths != (1, 1)
+            or self.dispatch_sf_group != 1
+            or self.token_back_ready_granularity != "expert"
+        ) and not (
+            self.fc2_scale_tma
+            and self.token_back_mode == "standalone_warps"
+            and self.work_id_mode == "atomic_counter"
+            and self.token_back_ready_granularity in ("expert", "token_tile")
+            and self.comm_stage_depths in ((1, 1), (2, 1), (4, 1))
+            and self.dispatch_sf_group == (1 if self.comm_stage_depths == (1, 1) else 4)
+        ):
+            raise ValueError(
+                "The fused dispatch tactic requires local NVFP4 TMA scale stores and standalone warps."
+            )
         if self.kernel_variant == "genphase" and self.combine_dtype != "bf16":
             raise ValueError("GenPhase requires BF16 combine.")
         if self.combine_dtype != "bf16" and self.reduce_topk_in_kernel:
@@ -259,12 +292,15 @@ class Sm107BlockScaledMoeConfig:
             raise ValueError("epilogue_warpgroups must be 1 or 2.")
         if self.epilogue_warpgroups == 2 and (
             self.kernel_variant != "inference"
-            or self.combine_dtype != "bf16"
             or not self.fc2_use_bulk
-            or self.token_back_mode != "epi_warps"
+            or not (
+                self.combine_dtype == "bf16"
+                and self.token_back_mode == "epi_warps"
+                or self.fc2_scale_tma
+            )
         ):
             raise ValueError(
-                "Two epilogue warpgroups require standard inference with BF16 bulk combine and epi_warps."
+                "Two epilogue warpgroups require BF16 epilogue bulk combine or local NVFP4 TMA scale stores."
             )
         if self.activation not in ("swiglu", "situ", "clamped_relu2"):
             raise ValueError("activation must be 'swiglu', 'situ', or 'clamped_relu2'.")
@@ -1099,6 +1135,13 @@ class Sm107BlockScaledSymmBuffer:
         if cfg.kernel_variant == "inference":
             impl_fields["epilogue_warpgroups"] = cfg.epilogue_warpgroups
             impl_fields["combine_dedup"] = cfg.combine_dedup
+            if cfg.fc2_scale_tma:
+                impl_fields["fc2_scale_tma"] = True
+                impl_fields["comm_stage_depths"] = cfg.comm_stage_depths
+                impl_fields["dispatch_sf_group"] = cfg.dispatch_sf_group
+                impl_fields["token_back_ready_granularity"] = (
+                    cfg.token_back_ready_granularity
+                )
         elif cfg.genphase_pusher_ctas is not None:
             (impl_fields["pusher_cta_count"], impl_fields["sf_pusher_cta_count"]) = (
                 cfg.genphase_pusher_ctas
