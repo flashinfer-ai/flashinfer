@@ -23,7 +23,8 @@ def decidedAxiom : Name := ``Lean.ofReduceBool
 dispatcher's picks (hundreds of records, beyond what kernel `decide` evaluates in reasonable time), the attention spec, LSE and sink cases
 (terms of tens of kilobytes), the attention class-separation theorems, the explicit-key-set attention cases
 (`BIKernels.Cases.AttentionMask`: the spec terms and the equalities with the causal and the non-causal rows of the same visible
-set) and the ranged attention class's spec cases, toy-row theorems and key-set equalities (`BIKernels.Cases.AttentionRanges`). -/
+set), the ranged attention class's spec cases, toy-row theorems and key-set equalities (`BIKernels.Cases.AttentionRanges`)
+and the NVFP4 4over6 error-term lists (16 strings of up to 7 KB per theorem: the kernel took more than an hour on them). -/
 def decidedTheorems : List Name :=
   [``BIK.gemm_space_ok, ``BIK.gemm_space_c4_ok, ``BIK.gemm_space_c4_cta_twins, ``BIK.gemm_dispatch_in_space,
    ``BIK.gemm_fp8_space_ok, ``BIK.gemm_fp8_space_c4_ok, ``BIK.gemm_fp8_space_c4_cta_twins, ``BIK.gemm_fp8_dispatch_in_space,
@@ -49,7 +50,13 @@ def decidedTheorems : List Name :=
    ``BIK.Attn.output_depends_on_kv, ``BIK.Attn.output_depends_on_kv_fmt, ``BIK.Attn.output_depends_on_kv_nvfp4, ``BIK.Attn.output_depends_on_kv_th, ``BIK.Attn.output_depends_on_kv_th_fmt, ``BIK.Attn.output_depends_on_kv_th_bf16, ``BIK.Attn.masked_scales_absent, ``BIK.Attn.output_depends_on_mode_kv, ``BIK.Attn.noncausal_scales_are_the_requests,
    ``BIK.Attn.lse_depends_on_kv, ``BIK.Attn.sink_depends_on_kv, ``BIK.Attn.lse_free_of_value_scales,
    ``BIK.Attn.mask_output_depends_on_keys, ``BIK.attnm_m0_spec, ``BIK.attnm_m1_spec, ``BIK.attnm_m2_spec, ``BIK.attnm_m3_spec, ``BIK.attnm_m4_spec, ``BIK.attnm_m5_spec, ``BIK.attnm_m6_spec, ``BIK.attnm_m7_spec, ``BIK.attnm_a0_causal, ``BIK.attnm_a1_causal, ``BIK.attnm_a2_causal, ``BIK.attnm_a3_causal, ``BIK.attnm_a4_causal, ``BIK.attnm_a5_causal, ``BIK.attnm_a6_causal, ``BIK.attnm_a7_causal, ``BIK.attnm_a8_causal, ``BIK.attnm_a9_causal, ``BIK.attnm_a10_noncausal, ``BIK.attnm_a11_noncausal, ``BIK.attnm_a12_noncausal, ``BIK.attnm_a13_noncausal,
-   ``BIK.attnr_r0_spec, ``BIK.attnr_r1_spec, ``BIK.attnr_r2_spec, ``BIK.attnr_r3_spec, ``BIK.attnr_r4_spec, ``BIK.attnr_r5_spec, ``BIK.attnr_r6_spec, ``BIK.attnr_r0_keyset, ``BIK.attnr_r1_keyset, ``BIK.attnr_r2_keyset, ``BIK.attnr_r3_keyset, ``BIK.attnr_r4_keyset, ``BIK.attnr_r5_keyset, ``BIK.attnr_r6_keyset, ``BIK.AttnR.output_depends_on_range, ``BIK.AttnR.range_around_position_is_causal_at_end]
+   ``BIK.attnr_r0_spec, ``BIK.attnr_r1_spec, ``BIK.attnr_r2_spec, ``BIK.attnr_r3_spec, ``BIK.attnr_r4_spec, ``BIK.attnr_r5_spec, ``BIK.attnr_r6_spec, ``BIK.attnr_r0_keyset, ``BIK.attnr_r1_keyset, ``BIK.attnr_r2_keyset, ``BIK.attnr_r3_keyset, ``BIK.attnr_r4_keyset, ``BIK.attnr_r5_keyset, ``BIK.attnr_r6_keyset, ``BIK.AttnR.output_depends_on_range, ``BIK.AttnR.range_around_position_is_causal_at_end,
+   ``BIK.q46_16_nvfp4_quant_4over6_mae_t4, ``BIK.q46_16_nvfp4_quant_4over6_mae_t6, ``BIK.q46_16_nvfp4_quant_4over6_mse_t4, ``BIK.q46_16_nvfp4_quant_4over6_mse_t6,
+   ``BIK.q46_16_nvfp4_quant_pertoken_4over6_mae_e448_t4, ``BIK.q46_16_nvfp4_quant_pertoken_4over6_mae_e448_t6, ``BIK.q46_16_nvfp4_quant_pertoken_4over6_mae_e256_t4, ``BIK.q46_16_nvfp4_quant_pertoken_4over6_mae_e256_t6,
+   ``BIK.q46_16_nvfp4_quant_pertoken_4over6_mse_e448_t4, ``BIK.q46_16_nvfp4_quant_pertoken_4over6_mse_e448_t6, ``BIK.q46_16_nvfp4_quant_pertoken_4over6_mse_e256_t4, ``BIK.q46_16_nvfp4_quant_pertoken_4over6_mse_e256_t6,
+   ``BIK.q46_48_nvfp4_quant_4over6_mae_t4, ``BIK.q46_48_nvfp4_quant_4over6_mae_t6, ``BIK.q46_48_nvfp4_quant_4over6_mse_t4, ``BIK.q46_48_nvfp4_quant_4over6_mse_t6,
+   ``BIK.q46_48_nvfp4_quant_pertoken_4over6_mae_e448_t4, ``BIK.q46_48_nvfp4_quant_pertoken_4over6_mae_e448_t6, ``BIK.q46_48_nvfp4_quant_pertoken_4over6_mae_e256_t4, ``BIK.q46_48_nvfp4_quant_pertoken_4over6_mae_e256_t6,
+   ``BIK.q46_48_nvfp4_quant_pertoken_4over6_mse_e448_t4, ``BIK.q46_48_nvfp4_quant_pertoken_4over6_mse_e448_t6, ``BIK.q46_48_nvfp4_quant_pertoken_4over6_mse_e256_t4, ``BIK.q46_48_nvfp4_quant_pertoken_4over6_mse_e256_t6]
 def moduleOf (env : Environment) (n : Name) : Option Name :=
   match env.getModuleIdxFor? n with
   | some idx => env.header.moduleNames[idx.toNat]?
