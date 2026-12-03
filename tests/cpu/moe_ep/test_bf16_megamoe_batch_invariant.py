@@ -255,8 +255,7 @@ def test_sm107_resource_filter_and_receipt_share_the_same_arch(monkeypatch):
         intermediate_size=256, top_k=2, batch_invariant=True, knobs=knobs
     )
     monkeypatch.setattr(
-        autotune,
-        "autotune_knobs",
+        "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.tuning_protocol.choose_knobs",
         lambda _frontend, _launch, candidates, **kwargs: kwargs["candidate_filter"](
             candidates
         ),
@@ -539,8 +538,7 @@ def test_autotune_filters_geometry_by_shape_and_keeps_k64_fallback(monkeypatch):
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import autotune
 
     monkeypatch.setattr(
-        autotune,
-        "autotune_knobs",
+        "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.tuning_protocol.choose_knobs",
         lambda _frontend, _launch, candidates, **kwargs: kwargs["candidate_filter"](
             candidates
         ),
@@ -572,8 +570,7 @@ def test_default_plan_filter_is_quiet_but_explicit_invalid_plans_warn(
 
     monkeypatch.setattr(policy, "bf16_batch_invariant_arch", lambda: "sm_100")
     monkeypatch.setattr(
-        autotune,
-        "autotune_knobs",
+        "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.tuning_protocol.choose_knobs",
         lambda _frontend, _launch, candidates, **kwargs: kwargs["candidate_filter"](
             candidates
         ),
@@ -1008,8 +1005,7 @@ def test_autotune_only_receives_admitted_candidates(monkeypatch):
     }
     unsafe = {"clc_bundle_size": 2}
     monkeypatch.setattr(
-        autotune,
-        "autotune_knobs",
+        "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.tuning_protocol.choose_knobs",
         lambda _frontend, _launch, candidates, **kwargs: kwargs["candidate_filter"](
             candidates
         ),

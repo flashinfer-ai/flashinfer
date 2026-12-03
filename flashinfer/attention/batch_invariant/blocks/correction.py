@@ -12,6 +12,8 @@ row's statistics chain**. Per tile it receives from the softmax warpgroups ``alp
 * at an interior chunk end (several chunks, mode 0): ``spec.merge``'s scalar part gives ``(a1, a2)`` from
   ``(m_r, m)`` (``(1, 0)`` for a chunk absent for the row), ``l_r = fma(l, a2, mul(l_r, a1))`` and
   ``O_m = fma(O_c, a2, mul(O_m, a1))`` in TMEM (the unit's first merge takes ``mul(+0, a1) = +0``: the init state);
+* (the mask modes whose keys are data, ``st.keys_are_data``) a row without a visible key ends with ``l = +0``: its reciprocal is replaced by
+  ``+0`` and the row stores ``+0`` (``spec.output_elem_or_zero``);
 * the epilogue, holding the accumulator until its reads are done (the next unit's first PV overwrites
   it): the unit's last chunk merged the same way, then ``cvt_bf16(add(mul(O, div(1, l)), +0))`` to the
   output rows (mode 0), or the raw fp32 ``O_c`` rows and ``(m, l)`` to the workspace slot (mode 1, folded
@@ -787,7 +789,14 @@ def correction_loop(
                 m_r = m
                 l_r = l
     inv, m_f, l_f = row_normaliser(
-        mSink, kv_head * g + row % g, m_r, l_r, c, st.sinks, mode != 0
+        mSink,
+        kv_head * g + row % g,
+        m_r,
+        l_r,
+        c,
+        st.sinks,
+        mode != 0,
+        zero_empty=st.keys_are_data,
     )
     out_row = (q_base + token) * Hq + kv_head * g + row % g
     o_cons = epilogue(
@@ -906,7 +915,7 @@ def fold_group(
                         mLse,
                         mSink,
                         lse_mode,
-                        causal=st.causal,
+                        mask_mode=st.mask_mode,
                         sinks=st.sinks,
                     )
             if thread_idx == 0:
@@ -1211,7 +1220,14 @@ def correction_loop_q2(
             )
     if hi_a > lo_a:
         inv_a, mf_a, lf_a = row_normaliser(
-            mSink, kv_head * g + row % g, mr_a, lr_a, c, st.sinks, mode_a != 0
+            mSink,
+            kv_head * g + row % g,
+            mr_a,
+            lr_a,
+            c,
+            st.sinks,
+            mode_a != 0,
+            zero_empty=st.keys_are_data,
         )
         out_a = (q_base + tok_a + row // g) * Hq + kv_head * g + row % g
         o_cons_a = epilogue(
@@ -1251,7 +1267,14 @@ def correction_loop_q2(
             store_lse(mLse, out_a, mf_a, lf_a, c, lse_mode, st.sinks)
     if has_b:
         inv_b, mf_b, lf_b = row_normaliser(
-            mSink, kv_head * g + row % g, mr_b, lr_b, c, st.sinks, mode_b != 0
+            mSink,
+            kv_head * g + row % g,
+            mr_b,
+            lr_b,
+            c,
+            st.sinks,
+            mode_b != 0,
+            zero_empty=st.keys_are_data,
         )
         out_b = (q_base + tok_b + row // g) * Hq + kv_head * g + row % g
         o_cons_b = epilogue(
