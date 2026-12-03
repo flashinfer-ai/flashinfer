@@ -281,9 +281,9 @@ __global__ void __launch_bounds__(NTHR, MINB)
       gbias = dt_bias[(size_t)h * D + tid];
     }
   } else {
-    if (warp == 0 && lane < 16) {
+    if (warp == 0) {
       const uint16_t* src = (isq ? q : k) + bh * D;
-      r0 = *reinterpret_cast<const uint4*>(src + 8 * L);
+      if (lane < 16) r0 = *reinterpret_cast<const uint4*>(src + 8 * L);
       r1 = *reinterpret_cast<const uint4*>(src + 64 + 8 * L);
     }
     if (t4 == 0) {
@@ -334,8 +334,8 @@ __global__ void __launch_bounds__(NTHR, MINB)
       cp_async_wait_all();
       __syncthreads();
       const uint16_t* cur = tok + (j & 1) * 4 * D;
-      if (warp == 0 && lane < 16) {
-        r0 = *reinterpret_cast<const uint4*>(cur + (isq ? 0 : D) + 8 * L);
+      if (warp == 0) {
+        if (lane < 16) r0 = *reinterpret_cast<const uint4*>(cur + (isq ? 0 : D) + 8 * L);
         r1 = *reinterpret_cast<const uint4*>(cur + (isq ? 0 : D) + 64 + 8 * L);
       }
       if (tid < D) gx = ghalf * (bf2f(cur[3 * D + tid]) + gbias);
@@ -380,6 +380,8 @@ __global__ void __launch_bounds__(NTHR, MINB)
       ss = ss + __shfl_xor_sync(0xffffffffu, ss, 2);
       ss = ss + __shfl_xor_sync(0xffffffffu, ss, 1);
       inv = rsqa(ss + 1e-6f);
+      // lanes 16-31 take the second half of the operands of lanes 0-15
+      inv = __shfl_sync(0xffffffffu, inv, lane & 15);
     }
     if (!SPAN && warp < NTHR / 32 - 1) cp_async_wait_all();
     __syncthreads();
@@ -407,9 +409,9 @@ __global__ void __launch_bounds__(NTHR, MINB)
       }
       if (tid < STAMP) Stamp[tid] = S32[tid];
     }
-    if (warp == 0 && lane < 16) {
-#pragma unroll
-      for (int hf = 0; hf < 2; ++hf) {
+    if (warp == 0) {
+      {
+        const int hf = lane >> 4;
         const int d0 = 64 * hf + 8 * L;
         uint32_t pd[4], pi[4];
         float kf[8];
