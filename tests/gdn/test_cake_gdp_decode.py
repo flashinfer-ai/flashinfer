@@ -1119,11 +1119,11 @@ def test_lower_bound(B: int, T: int, H: int) -> None:
 
 @pytest.mark.parametrize("T", (1, 4))
 def test_lower_bound_caps_a_strong_decay(T: int) -> None:
-    """The issue's example: ``A_log`` near 3 puts every log decay near -14; ``lower_bound=-10`` keeps
+    """The issue's example: ``A_log`` near 3.5 puts every log decay below -10; ``lower_bound=-10`` keeps
     ``exp(-10)`` of the state per token instead (a large state makes that visible in the output)."""
     _skip_unless_route(3, T)
     c = _make(16, T, 24, 3, generator=_generator(41, T), lower_bound=-10.0)
-    c.A_log.add_(3.0)
+    c.A_log.add_(3.5)
     c = _scaled_state(c, 1.0e5)
     assert (_log_decay(c) < -10.0).all()
     assert _bound_effect(c) > 5 * ATOL
