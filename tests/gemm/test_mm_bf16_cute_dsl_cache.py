@@ -282,7 +282,7 @@ def test_precompile_deduplicates_by_compile_key(tmp_path, monkeypatch):
         def submit(self, payloads, urgent=False):
             mapped.append([p["kernel_name"] for p in payloads])
             futures = [Future() for _ in payloads]
-            for future, payload in zip(futures, payloads):
+            for future, payload in zip(futures, payloads, strict=True):
                 future.set_result((payload["kernel_name"], None))
             return futures
 
@@ -495,7 +495,7 @@ def test_schedule_queues_what_profiling_requests(tmp_path, monkeypatch):
         def submit(self, payloads, urgent=False):
             submits.append((urgent, [p["kernel_name"] for p in payloads]))
             futures = [Future() for _ in payloads]
-            for future, payload in zip(futures, payloads):
+            for future, payload in zip(futures, payloads, strict=True):
                 future.set_result((payload["kernel_name"], None))
             return futures
 

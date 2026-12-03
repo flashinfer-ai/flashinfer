@@ -1110,6 +1110,19 @@ def _detect_leading_dim(tensor: _torch.Tensor) -> int:
 _CUTLASS_DTYPES = {_torch.bfloat16: cutlass.BFloat16, _torch.float16: cutlass.Float16}
 
 
+def _make_layout_tensor(
+    shape: tuple[int, ...], dtype: _torch.dtype, leading_dim: int
+) -> _torch.Tensor:
+    """A CUDA tensor of `shape` whose `leading_dim` is contiguous (used by
+    flashinfer.experimental.hc_sum_sm100)."""
+    permutation = [dim for dim in range(len(shape)) if dim != leading_dim] + [
+        leading_dim
+    ]
+    return _torch.empty(
+        tuple(shape[dim] for dim in permutation), dtype=dtype, device="cuda"
+    ).permute([permutation.index(dim) for dim in range(len(shape))])
+
+
 def _make_compile_repr_tensors(
     dtype: _torch.dtype,
     has_bias: bool,
