@@ -16,9 +16,9 @@ import pytest
 import torch
 
 from flashinfer.attn_scores import fp8_paged_mqa_topk_indexer as _functional  # noqa: F401
-from flashinfer.attn_scores.mqa_topk import FP8MQATopKWrapper
+from flashinfer.attn_scores.mqa_topk import FP8MQATopKWrapper, _AutoTopKPlan
 from flashinfer.attn_scores.prefill_indexer import (
-    VALIDATED_CUDA_VERSIONS,  # noqa: F401 - re-exported for debugging
+    VALIDATED_CUDA_VERSIONS,
     _toolkit_validation_reasons,
 )
 
@@ -789,6 +789,19 @@ def test_auto_resolves_to_cutedsl_outside_specialized_configuration():
             )
 
 
+# The toolkits auto ships as measured, read before the fixture below widens
+# the list for the tests of the other bounds.
+_SHIPPED_MEASURED_CUDA = _AutoTopKPlan._MEASURED_CUDA
+
+
+@pytest.fixture(autouse=True)
+def _toolkit_inside_auto_region(monkeypatch):
+    """Tests that expect auto to resolve to specialized exercise the
+    configuration, batch, row and pool bounds on whichever validated
+    toolkit runs them; the toolkit bound has its own test."""
+    monkeypatch.setattr(_AutoTopKPlan, "_MEASURED_CUDA", VALIDATED_CUDA_VERSIONS)
+
+
 # Edges of the region in which backend="auto" resolves to specialized (the
 # measured region; see FP8MQATopKWrapper). INSIDE/OUTSIDE are query extents
 # on either side of the row bound, both multiples of 64 so cutedsl serves them.
@@ -895,6 +908,31 @@ def test_auto_measured_region_batch_capacity(max_bs, expected):
     assert wrapper.resolved_backend == expected
     out = wrapper.run(inp["q"], inp["weights"], inp["k"], k_scale=inp["k_scale"])
     _assert_weighted_topk(inp, out, inp["weights"])
+
+
+@requires_sm103
+@requires_validated_toolkit
+def test_auto_measured_region_toolkit(monkeypatch):
+    """auto resolves to specialized only on a toolkit the comparison was
+    run on; on any other validated toolkit the same plan goes to cutedsl."""
+    assert "13.3" in _SHIPPED_MEASURED_CUDA
+    assert set(_SHIPPED_MEASURED_CUDA) <= set(VALIDATED_CUDA_VERSIONS)
+    current = ".".join(str(torch.version.cuda).split(".")[:2])
+    others = tuple(v for v in VALIDATED_CUDA_VERSIONS if v != current)
+    for measured, expected in (
+        (VALIDATED_CUDA_VERSIONS, "specialized"),
+        (others, "cutedsl"),
+        ((), "cutedsl"),
+    ):
+        monkeypatch.setattr(_AutoTopKPlan, "_MEASURED_CUDA", measured)
+        inp, wrapper = _region_fixture()
+        _plan_live(wrapper, 2304)
+        assert wrapper.resolved_backend == expected
+        _check_live_prefix(inp, _run_live(inp, wrapper), 2304)
+    # explicit specialized is not bounded by the measured toolkits
+    inp, wrapper = _region_fixture(backend="specialized")
+    _plan_live(wrapper, 2304)
+    _check_live_prefix(inp, _run_live(inp, wrapper), 2304)
 
 
 @requires_sm103

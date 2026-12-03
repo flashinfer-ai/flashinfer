@@ -110,15 +110,17 @@ class FP8MQATopKWrapper:
     rather than a selection computed from stale values.
 
     auto resolves to specialized only inside the region where it was
-    measured against cutedsl on GB300 (SM103, CUDA 13.3) and was faster in
-    every lens (eager completed call, device time, CUDA-graph replay alone
-    and back to back): full prefill with ``max_batch_size`` up to 8, a
-    supplied query extent (``num_query_rows``, else ``max_chunk_size``) up to
-    16384 rows, and prepared key pools up to 2**20 keys. This is a measured
-    policy, not a universal latency guarantee. Outside that region auto uses
-    cutedsl when cutedsl can serve the configuration, with the caller's
-    arguments unchanged, and that resolution stays cutedsl on later replans.
-    Explicit ``backend="specialized"`` is not bounded by this region.
+    measured against cutedsl on GB300 (SM103) and was faster in every lens
+    (eager completed call, device time, CUDA-graph replay alone and back to
+    back): CUDA 13.0 or 13.3 (torch build and JIT compiler), full prefill with
+    ``max_batch_size`` up to 8, a supplied query extent (``num_query_rows``,
+    else ``max_chunk_size``) up to 16384 rows, and prepared key pools up to
+    2**20 keys. This is a measured policy, not a universal latency
+    guarantee. Outside that region, including on the other validated
+    toolkits, auto uses cutedsl when cutedsl can serve the configuration,
+    with the caller's arguments unchanged, and that resolution stays cutedsl
+    on later replans. Explicit ``backend="specialized"`` is not bounded by
+    this region.
 
     See ``flashinfer/experimental/attn_scores/README.md`` for numerical
     contracts, candidate layouts and workspace sizing.
@@ -624,7 +626,7 @@ class _AutoTopKPlan:
         return _continuous_plan_factory("cutedsl")(**self._options)
 
     # Bounds of the region in which the specialized resolution was measured
-    # against cutedsl (GB300, CUDA 13.3: batch capacities 1 to 8, 1 to 16384
+    # against cutedsl (GB300: batch capacities 1 to 8, 1 to 16384
     # live tokens in even and skewed splits, query extents to 16384 rows, key
     # pools to 2**20 keys) and was faster in every lens. They are the edges
     # of what was measured, not a fitted crossover; nothing beyond them is
@@ -633,10 +635,24 @@ class _AutoTopKPlan:
     _MEASURED_MAX_BATCH = 8
     _MEASURED_MAX_QUERY_ROWS = 16384
     _MEASURED_MAX_POOL_KEYS = 1 << 20
+    # CUDA releases (major.minor) the comparison was run on. Both backends'
+    # code generation depends on the toolkit, so a release is listed only
+    # once the comparison has been repeated on it.
+    _MEASURED_CUDA = ("13.0", "13.3")
 
     def _outside_measured_region(self, cand, num_query_rows):
         """Why a plan the specialized backend accepts is still left to
         cutedsl, or None when it lies inside the measured region."""
+        from .prefill_indexer import get_fp8_paged_mqa_topk_indexer_module
+
+        # torch's CUDA build and the nvcc that compiled the loaded kernel
+        nvcc = get_fp8_paged_mqa_topk_indexer_module().compiled_nvcc_release()
+        releases = {
+            ".".join(str(torch.version.cuda).split(".")[:2]),
+            f"{nvcc >> 32}.{nvcc & 0xFFFFFFFF}",
+        }
+        if not releases <= set(self._MEASURED_CUDA):
+            return "CUDA toolkit outside measured auto region"
         if self._options["max_batch_size"] > self._MEASURED_MAX_BATCH:
             return "batch capacity outside measured auto region"
         rows = (
