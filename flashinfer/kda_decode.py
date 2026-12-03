@@ -1127,11 +1127,12 @@ def kda_delta_rule_mtp_ucache_flush(
     g_cache : torch.Tensor
         ``[pool, H, 32, 128]`` fp32 per-channel cumulative log-decay ring.
     hist_len, cache_base : torch.Tensor
-        ``[B]`` int32 ring fill level in ``[0, min(w_ring, 32 - T)]`` and
-        window origin in ``[0, 32)``.
+        ``[B]`` int32 ring fill level in ``[0, 16]`` and window origin in
+        ``[0, 32)``.
     flush_min : int, optional
         Fold threshold, an integer (a fractional value raises ``ValueError``);
-        defaults to ``min(w_ring - T + 1, 33 - 2T)``.
+        defaults to ``16 - T + 1`` (lazy flush: fold when the 16-row window
+        would overflow).
     restart_hist_on_flush : bool
         ``True`` commits the ring cursors in place after the launch;
         ``False`` leaves the commit to the caller (serving, where several
@@ -1139,8 +1140,8 @@ def kda_delta_rule_mtp_ucache_flush(
     pdl_trigger : bool
         Emit the programmatic-dependent-launch trigger.
     w_ring : int
-        Logical history window, 16 (default) or 32 (requires
-        ``flush_min > 16``).
+        History window depth; must be 16 (a 16-row window over the 32-slot
+        ring). Other values raise ``ValueError``.
     tma_late : bool, optional
         Load-schedule override; ``None`` picks by batch size. Never changes
         results.

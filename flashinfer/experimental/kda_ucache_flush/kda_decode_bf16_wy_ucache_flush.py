@@ -81,10 +81,11 @@ Tensors (public entry point ``kda_delta_rule_mtp_ucache_flush``)
 
   Scalars: scale (float, default 1/sqrt(K)); lower_bound (float in
   [-80/T, 0), Kimi K3 default -5.0); flush_min (int, default
-  W_RING - T + 1 = lazy flush); w_ring (16 or 32, default 16).
+  W_RING - T + 1 = lazy flush); w_ring (16 only: a 16-row history window
+  over the 32-slot ring).
 
 Ring tensors are pool-indexed via initial_state_indices and MUST be
-zero-initialized at allocation. Legal hist_len at call time: [0, min(w_ring, 32 - T)];
+zero-initialized at allocation. Legal hist_len at call time: [0, 16];
 cache_base: [0, 32).
 
 High-level flow (per CTA = one (request, head))
@@ -138,8 +139,8 @@ f32 = cutlass.Float32
 WARP = 32
 THREADS = 128
 T_PAD = 16
-W_RING = 16  # default history WINDOW rows (per-instance: self._w_ring)
-W_BLK = 16  # MMA j-block height — windows are processed in 16-row blocks
+W_RING = 16  # history WINDOW rows (the only supported w_ring)
+W_BLK = 16  # MMA j-block height (= W_RING: the window is one 16-row block)
 # Physical ring depth (Triton-ReplaySSM-compatible circular ring). The live
 # window is [base, base+P) mod RING_SLOTS with P <= W_RING; appends land at
 # (base+P+s) & RING_MASK — always PAST the window. Cursor commits are
@@ -845,26 +846,16 @@ class KdaDecodeUCacheFlushKernel:
         min_blocks_per_mp=2,
         t_input=4,
         pdl_trigger=False,
-        w_ring=16,
         tma_late=True,
         smem_carveout=None,
     ):
         assert t_input in (4, 8), "KDA ucache kernel supports T in {4, 8} only"
-        assert w_ring in (16, 32), "w_ring must be 16 or 32"
         self._min_blocks_per_mp = min_blocks_per_mp
         self._t_input = int(t_input)
         self._n_valid = int(t_input)  # native short-T always (T rows in gmem)
         self._pdl_trigger = bool(pdl_trigger)
-        # (w32) deep-window mode: the logical history window spans w_ring
-        # rows, processed as NJB 16-row j-blocks (scores GEMM + history
-        # contraction get a second, P>16-gated block; the fold's second
-        # block is unconditional — its khist rows are zero-written). The
-        # 16-row whist staging buffer is REUSED across the two g-ring
-        # rounds, so W32 costs no extra whist smem.
-        self._w_ring = int(w_ring)
-        self._njb = self._w_ring // W_BLK
         # (tma-late) TWO state-load schedules, chosen per batch size (exact
-        # CTAs/SM depend on w_ring and T — see the wrapper's _mbp_cap):
+        # CTAs/SM depend on T — see the wrapper's _mbp_cap):
         #   late (True):  the g-ring window stages in h_buf's bytes and the
         #     state TMA half-0 is issued at the Step-4 sync — deletes the
         #     dedicated whist tile, raising residency, but exposes
@@ -1009,8 +1000,7 @@ class KdaDecodeUCacheFlushKernel:
         _, pid_hv, pid_b = cute.arch.block_idx()
         lane_id = tidx & 31
         warp_id = tidx // WARP
-        WR = self._w_ring  # logical history window rows (16 or 32)
-        NJB = self._njb  # 16-row j-blocks in the window (1 or 2)
+        WR = W_RING  # history window rows
         SW_PAD = WR + 8  # sWScores row stride (j runs over the window)
 
         # Query-head mapping (H == HV for KDA, so i_h == pid_hv; kept generic).
@@ -1095,15 +1085,15 @@ class KdaDecodeUCacheFlushKernel:
             h_load_mbar: cute.struct.MemRange[Int64, 1]
             # k_buf: K loads -> khat -> khat*e^{cum} (packed k rows) with the
             # packed q rows at [8:8+t); later OutStage; later the fold's u
-            # reload stage ([WR, V_DIM_C] rows at w_ring=32).
+            # reload stage ([WR, V_DIM_C] rows).
             k_buf: cute.struct.Align[
-                cute.struct.MemRange[io, max(T, self._w_ring) * K_PADDED], 128
+                cute.struct.MemRange[io, max(T, W_RING) * K_PADDED], 128
             ]
             # qv_buf tenants: Q loads -> qhat -> qhat*e^{cum}; khist tile
             # (w-scaled, [WR, K]); u tile ([WR, V_DIM_C]); V tile; fold khist
             # restore.
             qv_buf: cute.struct.Align[
-                cute.struct.MemRange[io, max(T, self._w_ring) * K_PADDED], 128
+                cute.struct.MemRange[io, max(T, W_RING) * K_PADDED], 128
             ]
             # (kda) ktil = khat * e^{-cum}, the Gram B operand. 8 rows: with
             # T <= 8 the Grams only need N = 8 columns (Phase 2 masks
@@ -1127,10 +1117,10 @@ class KdaDecodeUCacheFlushKernel:
             scratch_bf: cute.struct.Align[cute.struct.MemRange[io, T * BF_PAD], 128]
             # TRANSPOSED scores tile [T_PAD, WR (+8 pad)] bf16 — the
             # A-operand of the MMA history contraction (w is baked into
-            # khist, not here); at w_ring=32 the j axis spans two 16-col
-            # blocks. Tenant #2: QT (bf16) staged by the y-GEMM prep.
+            # khist, not here). Tenant #2: QT (bf16) staged by the y-GEMM
+            # prep.
             wscores_bf: cute.struct.Align[
-                cute.struct.MemRange[io, T_PAD * (self._w_ring + 8)], 128
+                cute.struct.MemRange[io, T_PAD * (W_RING + 8)], 128
             ]
             # (tma-early) dedicated 16-row g-ring staging block; collapsed
             # to 8 elements in the tma-late schedule, where the block is a
@@ -1143,7 +1133,7 @@ class KdaDecodeUCacheFlushKernel:
             # NOTE: there is deliberately NO smem tile for the g ring
             # window — G_j rows are read straight from (L2-prefetched)
             # gmem inside the khist w-scale pass, one visit per element.
-            # A [W_RING, K] f32 staging tile (8 KB at W16, 16 KB at W32)
+            # A [W_RING, K] f32 staging tile (8 KB)
             # bought nothing and was the residency bottleneck.
             gvec_f32: cute.struct.Align[cute.struct.MemRange[f32, 2 * K_DIM], 128]
 
@@ -1277,9 +1267,8 @@ class KdaDecodeUCacheFlushKernel:
                     g_base + _kq_row * sg_t + _kq_col,
                     _sG_base_async + _g_smem_byte_off,
                 )
-        # g ring round 1: rows [0, min(P, 16)) into the 16-row staging
-        # block (ring-rotated at load). Round 2 (w_ring=32, rows [16, 32))
-        # is issued mid-kernel by warps 2-3 into the SAME buffer.
+        # g ring window: rows [0, P) into the 16-row staging block
+        # (ring-rotated at load).
         for _gh in cutlass.range_constexpr(W_BLK * K_DIM // (THREADS * 4)):
             _gh_chunk = tidx + _gh * THREADS
             _gh_row = _gh_chunk // Int32(K_DIM // 4)
@@ -1290,7 +1279,7 @@ class KdaDecodeUCacheFlushKernel:
                     ((ring_base + _gh_row) & Int32(RING_MASK)) * K_DIM + _gh_col,
                     _sWhist_base + (_gh_row * Int32(K_DIM) + _gh_col) * Int32(4),
                 )
-        _cp_async_commit_group()  # group 0 = K + Q + G + g-ring round 1
+        _cp_async_commit_group()  # group 0 = K + Q + G + g-ring window
 
         # (tma-early) issue the FIRST state-tile half at entry — maximal
         # latency cover for the under-filled small-batch regime. The
@@ -1516,7 +1505,7 @@ class KdaDecodeUCacheFlushKernel:
         # ============================================================
         _kc_rd_base = Int32(0)
         if warp_id >= 2:
-            for _kh in cutlass.range_constexpr(self._w_ring * K_DIM // (64 * 8)):
+            for _kh in cutlass.range_constexpr(W_RING * K_DIM // (64 * 8)):
                 _kh_group = (tidx - Int32(64)) + _kh * Int32(64)
                 _kh_row = _kh_group // Int32(K_DIM // 8)
                 _kh_col = (_kh_group % Int32(K_DIM // 8)) * Int32(8)
@@ -1565,139 +1554,75 @@ class KdaDecodeUCacheFlushKernel:
         # GEMM on warps 2-3.
         # ============================================================
         if warp_id >= 2 and P_hist > 0:
-            # own-wave wait + named barrier: the khist tile AND g-ring round
-            # 1 are fully landed for both warps 2 and 3 before the w-scale
-            # pass RMWs the tile.
+            # own-wave wait + named barrier: the khist tile AND the g-ring
+            # window are fully landed for both warps 2 and 3 before the
+            # w-scale pass RMWs the tile.
             _cp_async_wait_group_0()
             _bar_sync_1_64()
             _sc_r0 = lane_id // 4
             _sc_c0 = (lane_id & 3) * 2
             _sc_col_off = (warp_id - Int32(2)) * Int32(8)
-            for _jb in cutlass.range_constexpr(NJB):
-                # --- w-scale this j-block of the khist tile IN PLACE: row
-                # j = 16*_jb + local, channel c gets khist * w with
-                # w = exp(G_P[c] - G_j[c]) from the STAGED g block. Rows
-                # >= P are zero-WRITTEN (their SMEM bytes are stale and the
-                # scores GEMM + fold read the full window).
-                # Round 2 runs ONLY when the window actually reaches it
-                # (P > 16, CTA-uniform): at P <= 16 there is no consumer —
-                # scores/contraction block 2 are P>16-gated and the fold
-                # (which does read khist rows [16, 32)) requires
-                # P >= flush_min = RING-2T+1 > 16 — so shallow rows skip the
-                # entire round-2 pipeline (the deep window's iso-cost tax
-                # collapses to the residency difference). ---
-                if const_expr(_jb == 0):
-                    _blk_run = warp_id >= 0  # always true; keeps types even
-                else:
-                    _blk_run = P_hist > Int32(W_BLK)
-                if _blk_run:
-                    for _ws in cutlass.range_constexpr(W_BLK * (K_DIM // 2) // 64):
-                        _ws_g = (tidx - Int32(64)) + _ws * Int32(64)
-                        _ws_lr = _ws_g // Int32(K_DIM // 2)
-                        _ws_r = Int32(_jb * W_BLK) + _ws_lr
-                        _ws_c = _ws_g % Int32(K_DIM // 2)
-                        _w0 = _exp_approx_f32(
-                            sGvec.iterator[_ws_c * 2]
-                            - sWhist.iterator[_ws_lr * Int32(K_DIM) + _ws_c * 2]
-                        )
-                        _w1 = _exp_approx_f32(
-                            sGvec.iterator[_ws_c * 2 + 1]
-                            - sWhist.iterator[_ws_lr * Int32(K_DIM) + _ws_c * 2 + 1]
-                        )
-                        _kh_pair = _sQ_i32.iterator[_ws_r * _kpad_i32 + _ws_c]
-                        _scaled = _mul2_bf16x2_f32(_kh_pair, _w0, _w1)
-                        _sQ_i32.iterator[_ws_r * _kpad_i32 + _ws_c] = (
-                            _scaled if _ws_r < P_hist else Int32(0)
-                        )
-                if const_expr(NJB == 2 and _jb == 0):
-                    # issue g-ring round 2 (rows [16, 32)) into the SAME
-                    # staging block. The transfer overlaps this round's
-                    # scores GEMM and is awaited (with a publish barrier)
-                    # before round 2's w-scale. The predicate on each load
-                    # already skips rows >= P; nothing to issue at P <= 16.
-                    #
-                    # WAR barrier: each warp's w-scale pass above reads
-                    # round-1 sWhist rows that the OTHER warp's cp.asyncs
-                    # below overwrite. Without this sync a lagging warp can
-                    # read round-2 decays as round-1 replay weights
-                    # (observed on B200 at T=4, P>16: up to ~5% of identical
-                    # launches drifted by up to 0.2).
-                    _bar_sync_1_64()
-                    for _g2 in cutlass.range_constexpr(W_BLK * K_DIM // (64 * 4)):
-                        _g2_chunk = (tidx - Int32(64)) + _g2 * Int32(64)
-                        _g2_row = _g2_chunk // Int32(K_DIM // 4)
-                        _g2_col = (_g2_chunk % Int32(K_DIM // 4)) * Int32(4)
-                        if Int32(W_BLK) + _g2_row < P_hist:
-                            _cp_async_f32x4_cg(
-                                _gGC_base,
-                                (
-                                    (ring_base + Int32(W_BLK) + _g2_row)
-                                    & Int32(RING_MASK)
-                                )
-                                * K_DIM
-                                + _g2_col,
-                                _sWhist_base
-                                + (_g2_row * Int32(K_DIM) + _g2_col) * Int32(4),
-                            )
-                    _cp_async_commit_group()
-                _bar_sync_1_64()
-                # --- scores GEMM over this j-block's khist rows:
-                # scores[j, col] = (w_j (.) khist_j) . packed_col, staged
-                # TRANSPOSED at j-column 16*_jb + local of sWScores. Block 2
-                # is skipped (warp-uniformly) when the window fits block 1;
-                # its khist rows are all zeros then anyway. ---
-                if const_expr(_jb == 0):
-                    _sc_run = warp_id >= 0  # always true, keeps types even
-                else:
-                    _sc_run = P_hist > Int32(W_BLK)
-                if _sc_run:
-                    acc.fill(f32(0.0))
-                    for _sc_g in cutlass.range_constexpr(K_DIM // 16 // 4):
-                        _sc_k_off = _sc_g * 4 * 16 * Int32(2)
-                        _sc_a = (
-                            _sQ_int
-                            + Int32(_jb * W_BLK) * _rs_kpad
-                            + _lane_mod16 * _rs_kpad
-                            + _lane_hi
-                            + _sc_k_off
-                        )
-                        _sc_b = (
-                            _sK_int
-                            + (_sc_col_off + _lane_mod8) * _rs_kpad
-                            + _sc_k_off
-                            + _lane_b_col
-                        )
-                        (
-                            acc.iterator[0],
-                            acc.iterator[1],
-                            acc.iterator[2],
-                            acc.iterator[3],
-                        ) = _fused_ab_4mma_serial_brow(
-                            _sc_a,
-                            _sc_b,
-                            acc.iterator[0],
-                            acc.iterator[1],
-                            acc.iterator[2],
-                            acc.iterator[3],
-                        )
-                    _sj = Int32(_jb * W_BLK) + _sc_r0
-                    sWScores.iterator[(_sc_col_off + _sc_c0) * SW_PAD + _sj] = (
-                        acc.iterator[0]
-                    ).to(io)
-                    sWScores.iterator[(_sc_col_off + _sc_c0 + 1) * SW_PAD + _sj] = (
-                        acc.iterator[1]
-                    ).to(io)
-                    sWScores.iterator[(_sc_col_off + _sc_c0) * SW_PAD + _sj + 8] = (
-                        acc.iterator[2]
-                    ).to(io)
-                    sWScores.iterator[(_sc_col_off + _sc_c0 + 1) * SW_PAD + _sj + 8] = (
-                        acc.iterator[3]
-                    ).to(io)
-                if const_expr(NJB == 2 and _jb == 0):
-                    if P_hist > Int32(W_BLK):
-                        # drain round 2's g block + publish across warps 2<->3
-                        _cp_async_wait_group_0()
-                        _bar_sync_1_64()
+            # --- w-scale the khist tile IN PLACE: row j, channel c gets
+            # khist * w with w = exp(G_P[c] - G_j[c]) from the STAGED g
+            # block. Rows >= P are zero-WRITTEN (their SMEM bytes are stale
+            # and the scores GEMM + fold read the full window). ---
+            for _ws in cutlass.range_constexpr(W_BLK * (K_DIM // 2) // 64):
+                _ws_g = (tidx - Int32(64)) + _ws * Int32(64)
+                _ws_r = _ws_g // Int32(K_DIM // 2)
+                _ws_c = _ws_g % Int32(K_DIM // 2)
+                _w0 = _exp_approx_f32(
+                    sGvec.iterator[_ws_c * 2]
+                    - sWhist.iterator[_ws_r * Int32(K_DIM) + _ws_c * 2]
+                )
+                _w1 = _exp_approx_f32(
+                    sGvec.iterator[_ws_c * 2 + 1]
+                    - sWhist.iterator[_ws_r * Int32(K_DIM) + _ws_c * 2 + 1]
+                )
+                _kh_pair = _sQ_i32.iterator[_ws_r * _kpad_i32 + _ws_c]
+                _scaled = _mul2_bf16x2_f32(_kh_pair, _w0, _w1)
+                _sQ_i32.iterator[_ws_r * _kpad_i32 + _ws_c] = (
+                    _scaled if _ws_r < P_hist else Int32(0)
+                )
+            _bar_sync_1_64()
+            # --- scores GEMM over the khist rows:
+            # scores[j, col] = (w_j (.) khist_j) . packed_col, staged
+            # TRANSPOSED at j-column j of sWScores. ---
+            acc.fill(f32(0.0))
+            for _sc_g in cutlass.range_constexpr(K_DIM // 16 // 4):
+                _sc_k_off = _sc_g * 4 * 16 * Int32(2)
+                _sc_a = _sQ_int + _lane_mod16 * _rs_kpad + _lane_hi + _sc_k_off
+                _sc_b = (
+                    _sK_int
+                    + (_sc_col_off + _lane_mod8) * _rs_kpad
+                    + _sc_k_off
+                    + _lane_b_col
+                )
+                (
+                    acc.iterator[0],
+                    acc.iterator[1],
+                    acc.iterator[2],
+                    acc.iterator[3],
+                ) = _fused_ab_4mma_serial_brow(
+                    _sc_a,
+                    _sc_b,
+                    acc.iterator[0],
+                    acc.iterator[1],
+                    acc.iterator[2],
+                    acc.iterator[3],
+                )
+            _sj = _sc_r0
+            sWScores.iterator[(_sc_col_off + _sc_c0) * SW_PAD + _sj] = (
+                acc.iterator[0]
+            ).to(io)
+            sWScores.iterator[(_sc_col_off + _sc_c0 + 1) * SW_PAD + _sj] = (
+                acc.iterator[1]
+            ).to(io)
+            sWScores.iterator[(_sc_col_off + _sc_c0) * SW_PAD + _sj + 8] = (
+                acc.iterator[2]
+            ).to(io)
+            sWScores.iterator[(_sc_col_off + _sc_c0 + 1) * SW_PAD + _sj + 8] = (
+                acc.iterator[3]
+            ).to(io)
         # === T<=8 PATH: only T00 (warp 0) is real work; T11 = diag(β1) ===
         if warp_id == Int32(0):
             if lane_id < Int32(8):
@@ -1792,50 +1717,18 @@ class KdaDecodeUCacheFlushKernel:
         _khs5 = Int32(0)
         _khs6 = Int32(0)
         _khs7 = Int32(0)
-        # (w32) the wider window needs 16 i32/thread (32 rows x 64 i32 over
-        # 128 threads; thread -> row tidx//4, i32 cols (tidx%4)*16..+16).
-        if const_expr(WR == 32):
-            _khs8 = Int32(0)
-            _khs9 = Int32(0)
-            _khs10 = Int32(0)
-            _khs11 = Int32(0)
-            _khs12 = Int32(0)
-            _khs13 = Int32(0)
-            _khs14 = Int32(0)
-            _khs15 = Int32(0)
         if P_hist >= flush_min:
-            if const_expr(WR == 16):
-                _khsnap_off = (tidx // Int32(8)) * Int32(K_PADDED // 2) + (
-                    tidx % Int32(8)
-                ) * Int32(8)
-                _khs0 = _sQ_i32.iterator[_khsnap_off + 0]
-                _khs1 = _sQ_i32.iterator[_khsnap_off + 1]
-                _khs2 = _sQ_i32.iterator[_khsnap_off + 2]
-                _khs3 = _sQ_i32.iterator[_khsnap_off + 3]
-                _khs4 = _sQ_i32.iterator[_khsnap_off + 4]
-                _khs5 = _sQ_i32.iterator[_khsnap_off + 5]
-                _khs6 = _sQ_i32.iterator[_khsnap_off + 6]
-                _khs7 = _sQ_i32.iterator[_khsnap_off + 7]
-            else:
-                _khsnap_off = (tidx // Int32(4)) * Int32(K_PADDED // 2) + (
-                    tidx % Int32(4)
-                ) * Int32(16)
-                _khs0 = _sQ_i32.iterator[_khsnap_off + 0]
-                _khs1 = _sQ_i32.iterator[_khsnap_off + 1]
-                _khs2 = _sQ_i32.iterator[_khsnap_off + 2]
-                _khs3 = _sQ_i32.iterator[_khsnap_off + 3]
-                _khs4 = _sQ_i32.iterator[_khsnap_off + 4]
-                _khs5 = _sQ_i32.iterator[_khsnap_off + 5]
-                _khs6 = _sQ_i32.iterator[_khsnap_off + 6]
-                _khs7 = _sQ_i32.iterator[_khsnap_off + 7]
-                _khs8 = _sQ_i32.iterator[_khsnap_off + 8]
-                _khs9 = _sQ_i32.iterator[_khsnap_off + 9]
-                _khs10 = _sQ_i32.iterator[_khsnap_off + 10]
-                _khs11 = _sQ_i32.iterator[_khsnap_off + 11]
-                _khs12 = _sQ_i32.iterator[_khsnap_off + 12]
-                _khs13 = _sQ_i32.iterator[_khsnap_off + 13]
-                _khs14 = _sQ_i32.iterator[_khsnap_off + 14]
-                _khs15 = _sQ_i32.iterator[_khsnap_off + 15]
+            _khsnap_off = (tidx // Int32(8)) * Int32(K_PADDED // 2) + (
+                tidx % Int32(8)
+            ) * Int32(8)
+            _khs0 = _sQ_i32.iterator[_khsnap_off + 0]
+            _khs1 = _sQ_i32.iterator[_khsnap_off + 1]
+            _khs2 = _sQ_i32.iterator[_khsnap_off + 2]
+            _khs3 = _sQ_i32.iterator[_khsnap_off + 3]
+            _khs4 = _sQ_i32.iterator[_khsnap_off + 4]
+            _khs5 = _sQ_i32.iterator[_khsnap_off + 5]
+            _khs6 = _sQ_i32.iterator[_khsnap_off + 6]
+            _khs7 = _sQ_i32.iterator[_khsnap_off + 7]
             sync_threads()
 
         # ============================================================
@@ -1845,7 +1738,7 @@ class KdaDecodeUCacheFlushKernel:
         # ============================================================
         _uc_base = Int32(0)
         _sV_base_async_u = sV.iterator.toint()
-        for _uh in cutlass.range_constexpr(self._w_ring * V_DIM_C // (THREADS * 8)):
+        for _uh in cutlass.range_constexpr(W_RING * V_DIM_C // (THREADS * 8)):
             _uh_group = tidx + _uh * THREADS
             _uh_row = _uh_group // Int32(V_DIM_C // 8)
             _uh_col = (_uh_group % Int32(V_DIM_C // 8)) * Int32(8)
@@ -1998,17 +1891,6 @@ class KdaDecodeUCacheFlushKernel:
             )
             _hcr = _qtv_4mma(_hc_a0, _hc_a1, _hc_a2, _hc_a3, _hc_b_base)
             _wh_accumulate(wh_acc_0, wh_acc_1, wh_acc_2, wh_acc_3, _hcr)
-            if const_expr(NJB == 2):
-                # (w32) second j-block: scores cols [16, 32) x u rows
-                # [16, 32). Skipped (CTA-uniformly) when the window fits
-                # block 1 — those scores cols were never staged.
-                if P_hist > Int32(W_BLK):
-                    _h2a0, _h2a1, _h2a2, _h2a3 = _ldmatrix_x4(
-                        sWScores, lane_id, SW_PAD * 2, byte_off=W_BLK * 2
-                    )
-                    _h2b = _hc_b_base + Int32(W_BLK * V_PADDED * 2)
-                    _hcr2 = _qtv_4mma(_h2a0, _h2a1, _h2a2, _h2a3, _h2b)
-                    _wh_accumulate(wh_acc_0, wh_acc_1, wh_acc_2, wh_acc_3, _hcr2)
 
         # Next tenant of qv_buf: the V tile.
         sync_threads()
@@ -2280,7 +2162,7 @@ class KdaDecodeUCacheFlushKernel:
             sync_threads()
             # --- 1) u reload (rows < P; .cg) into k_buf + khist snapshot
             #        restore into qv_buf ---
-            for _fr in cutlass.range_constexpr(self._w_ring * V_DIM_C // (THREADS * 8)):
+            for _fr in cutlass.range_constexpr(W_RING * V_DIM_C // (THREADS * 8)):
                 _fr_group = tidx + _fr * THREADS
                 _fr_row = _fr_group // Int32(V_DIM_C // 8)
                 _fr_col = (_fr_group % Int32(V_DIM_C // 8)) * Int32(8)
@@ -2295,48 +2177,24 @@ class KdaDecodeUCacheFlushKernel:
                         + _fr_col * Int32(2),
                     )
                 else:
-                    # zero-fill rows >= P: at w32 the u-stage rows [16, 32)
-                    # have NO prior full-write tenant (OutStage covers rows
-                    # [0, 16) only), so stale bytes can be NaN and the
-                    # fold's unconditional second j-block would compute
-                    # 0 * NaN = NaN. A zero A-row is exact.
+                    # zero-fill rows >= P: a zero A-row is exact whatever
+                    # the stale stage bytes held (0 * NaN would be NaN).
                     for _fz in cutlass.range_constexpr(4):
                         _sK_i32.iterator[
                             _fr_row * _kpad_i32 + _fr_col // 2 + Int32(_fz)
                         ] = Int32(0)
             _cp_async_commit_group()
-            if const_expr(WR == 16):
-                _kh_sts = (tidx // Int32(8)) * Int32(K_PADDED // 2) + (
-                    tidx % Int32(8)
-                ) * Int32(8)
-                _sQ_i32.iterator[_kh_sts + 0] = _khs0
-                _sQ_i32.iterator[_kh_sts + 1] = _khs1
-                _sQ_i32.iterator[_kh_sts + 2] = _khs2
-                _sQ_i32.iterator[_kh_sts + 3] = _khs3
-                _sQ_i32.iterator[_kh_sts + 4] = _khs4
-                _sQ_i32.iterator[_kh_sts + 5] = _khs5
-                _sQ_i32.iterator[_kh_sts + 6] = _khs6
-                _sQ_i32.iterator[_kh_sts + 7] = _khs7
-            else:
-                _kh_sts = (tidx // Int32(4)) * Int32(K_PADDED // 2) + (
-                    tidx % Int32(4)
-                ) * Int32(16)
-                _sQ_i32.iterator[_kh_sts + 0] = _khs0
-                _sQ_i32.iterator[_kh_sts + 1] = _khs1
-                _sQ_i32.iterator[_kh_sts + 2] = _khs2
-                _sQ_i32.iterator[_kh_sts + 3] = _khs3
-                _sQ_i32.iterator[_kh_sts + 4] = _khs4
-                _sQ_i32.iterator[_kh_sts + 5] = _khs5
-                _sQ_i32.iterator[_kh_sts + 6] = _khs6
-                _sQ_i32.iterator[_kh_sts + 7] = _khs7
-                _sQ_i32.iterator[_kh_sts + 8] = _khs8
-                _sQ_i32.iterator[_kh_sts + 9] = _khs9
-                _sQ_i32.iterator[_kh_sts + 10] = _khs10
-                _sQ_i32.iterator[_kh_sts + 11] = _khs11
-                _sQ_i32.iterator[_kh_sts + 12] = _khs12
-                _sQ_i32.iterator[_kh_sts + 13] = _khs13
-                _sQ_i32.iterator[_kh_sts + 14] = _khs14
-                _sQ_i32.iterator[_kh_sts + 15] = _khs15
+            _kh_sts = (tidx // Int32(8)) * Int32(K_PADDED // 2) + (
+                tidx % Int32(8)
+            ) * Int32(8)
+            _sQ_i32.iterator[_kh_sts + 0] = _khs0
+            _sQ_i32.iterator[_kh_sts + 1] = _khs1
+            _sQ_i32.iterator[_kh_sts + 2] = _khs2
+            _sQ_i32.iterator[_kh_sts + 3] = _khs3
+            _sQ_i32.iterator[_kh_sts + 4] = _khs4
+            _sQ_i32.iterator[_kh_sts + 5] = _khs5
+            _sQ_i32.iterator[_kh_sts + 6] = _khs6
+            _sQ_i32.iterator[_kh_sts + 7] = _khs7
             _cp_async_wait_group_0()
             sync_threads()
             # (kda) rows >= P of the u stage hold stale-but-finite OutStage
@@ -2390,30 +2248,6 @@ class KdaDecodeUCacheFlushKernel:
                             + _ldm_row * Int32(K_PADDED * 2)
                             + Int32(_fh * 128 + _fspan * 64),
                         )
-                        if const_expr(NJB == 2):
-                            # (w32) second j-block: u rows [16, 32) (A) x
-                            # khist rows [16, 32) (B). UNCONDITIONAL — rows
-                            # >= P are exact zeros on both operands (u
-                            # zero-fill above; khist zero-written in the
-                            # w-scale rounds), so the extra MMAs add 0.
-                            _f2a0, _f2a1, _f2a2, _f2a3 = _ldmatrix_x4_trans(
-                                _sK_base_async
-                                + Int32(W_BLK * K_PADDED * 2)
-                                + _fa_row * Int32(K_PADDED * 2)
-                                + _fs * Int32(32)
-                                + _fa_colb
-                            )
-                            _frr2 = _qtv_4mma(
-                                _f2a0,
-                                _f2a1,
-                                _f2a2,
-                                _f2a3,
-                                _sQ_base_async
-                                + Int32(W_BLK * K_PADDED * 2)
-                                + _ldm_row * Int32(K_PADDED * 2)
-                                + Int32(_fh * 128 + _fspan * 64),
-                            )
-                            _frr = tuple(_frr[_fi] + _frr2[_fi] for _fi in range(16))
                         for _ft in cutlass.range_constexpr(4):
                             _f_col = Int32(_fspan * 32 + _ft * 8) + _fc_c0
                             _f_row0 = _fs * Int32(16) + _fc_r0
@@ -2668,14 +2502,13 @@ def kda_delta_rule_mtp_ucache_flush(
     - ``initial_state_indices``: [B] int32, each -1 (padded row: the CTA
       retires, its output row is left untouched) or a slot in [0, pool);
       non-negative slots must be unique.
-    - ``hist_len`` / ``cache_base``: [B] int32 in [0, min(w_ring, 32 - T)]
-      and [0, 32). Range checks on the three index tensors need one host
+    - ``hist_len`` / ``cache_base``: [B] int32 in [0, 16] and [0, 32). Range checks on the three index tensors need one host
       sync; they run on every eager call and are skipped under CUDA-graph
       capture.
     - ``lower_bound`` in [-MAX_LOG_DECAY_SPAN / T, 0): -20 at T=4, -10 at T=8.
-    - ``w_ring`` (16 or 32) is the logical history window. flush_min
-      defaults to the lazy cap min(w_ring - T + 1, 32 - 2T + 1); w_ring=32
-      requires flush_min > 16.
+    - ``w_ring`` must be 16: a 16-row history window over the 32-slot ring
+      (other values raise ``ValueError``). flush_min defaults to the lazy cap
+      16 - T + 1 (= min(w_ring - T + 1, 32 - 2T + 1)).
     - ``tma_late`` (None = batch heuristic) only selects the load schedule;
       it never changes results.
     - ``backend``: ``"auto"`` (default), ``"hmma"`` (the mma.sync kernel in
@@ -2716,6 +2549,12 @@ def kda_delta_rule_mtp_ucache_flush(
         use_qk_l2norm_in_kernel,
         "use_qk_l2norm_in_kernel=False is not supported (the kernel always "
         "applies Q/K L2 normalization).",
+    )
+    _check(
+        not isinstance(w_ring, bool) and w_ring == W_RING,
+        f"w_ring must be {W_RING} (a {W_RING}-row history window over the "
+        f"{RING_SLOTS}-slot ring); got {w_ring!r}. Other window depths are not "
+        "supported.",
     )
     _check(q.dim() == 4, f"q must be [B, T, H, K]; got {tuple(q.shape)}.")
     B, T_in, H, K_dim = q.shape
@@ -2879,13 +2718,10 @@ def kda_delta_rule_mtp_ucache_flush(
         hist_len.dtype == torch.int32 and tuple(hist_len.shape) == (B,),
         f"hist_len must be int32 [{B}]; got {hist_len.dtype} {tuple(hist_len.shape)}.",
     )
-    # (w32) deep-window mode: logical window w_ring in {16, 32} over the
-    # same 32-slot physical ring. Capacity algebra (same as the GDN W32
-    # fork): flush_min <= min(w_ring - T + 1, RING - 2T + 1) — 13 @T=4 /
-    # 9 @T=8 at w_ring=16; 25 @T=4 / 17 @T=8 at w_ring=32 — and
-    # hist_len <= min(w_ring, RING - T).
-    _check(w_ring in (16, 32), f"w_ring must be 16 or 32; got {w_ring}.")
-    _hist_cap = min(w_ring, RING_SLOTS - T_in)
+    # 16-row history window over the 32-slot ring: flush_min <=
+    # min(W_RING - T + 1, RING - 2T + 1) = 16 - T + 1 (13 @T=4, 9 @T=8) and
+    # hist_len <= min(W_RING, RING - T) = 16.
+    _hist_cap = min(W_RING, RING_SLOTS - T_in)
     if restart_hist_on_flush:
         _check(
             cache_base is not None,
@@ -2924,12 +2760,12 @@ def kda_delta_rule_mtp_ucache_flush(
     ):
         _check(t.device == dev, f"{name} is on {t.device}, expected {dev}.")
     # Both cursor modes: an out-of-contract hist_len silently reads past the
-    # w_ring-row tile and an out-of-range slot index writes another
+    # 16-row window tile and an out-of-range slot index writes another
     # request's pool / ring rows.
     _validate_device_ranges(
         initial_state_indices, hist_len, cache_base, _pool, _hist_cap
     )
-    _fm_cap = min(w_ring - T_in + 1, RING_SLOTS - 2 * T_in + 1)
+    _fm_cap = min(W_RING - T_in + 1, RING_SLOTS - 2 * T_in + 1)
     if flush_min is None:
         flush_min = _fm_cap  # lazy: flush exactly when the window overflows
     # One integer threshold for the kernel's fold decision and the cursor commit below
@@ -2945,19 +2781,9 @@ def kda_delta_rule_mtp_ucache_flush(
     flush_min = int(flush_min)
     _check(
         1 <= flush_min <= _fm_cap,
-        f"flush_min={flush_min} out of range [1, {_fm_cap}] for T={T_in}, "
-        f"w_ring={w_ring} (tile cap w_ring-T+1, ring cap RING-2T+1).",
+        f"flush_min={flush_min} out of range [1, {_fm_cap}] for T={T_in} "
+        f"(window cap {W_RING}-T+1, ring cap {RING_SLOTS}-2T+1).",
     )
-    if w_ring == 32:
-        # The deep-window kernel skips its round-2 pipeline (which zeroes
-        # khist rows [16, 32)) CTA-uniformly at P <= 16; a fold there would
-        # read stale bytes. A deep window with a shallow flush threshold is
-        # self-defeating anyway — require the fold to live past block 1.
-        _check(
-            flush_min > 16,
-            f"w_ring=32 requires flush_min > 16 (got {flush_min}); use "
-            "w_ring=16 for shallow flush thresholds.",
-        )
     if not _pools_contig:
         raise NotImplementedError(
             "kda_delta_rule_mtp_ucache_flush: block-strided pools are not "
@@ -3101,7 +2927,6 @@ def kda_delta_rule_mtp_ucache_flush(
             float(scale),
             float(lower_bound),
             flush_min,
-            int(w_ring),
             _state_f16,
             {
                 "none": "",
@@ -3119,27 +2944,24 @@ def kda_delta_rule_mtp_ucache_flush(
         _needed = math.ceil(_total_ctas / _num_sms)
         # Per-CTA SMEM after the g_buf diet is small enough that the register
         # budget, not the 227 KB SMEM/SM limit, sets the achievable occupancy —
-        # see the schedule-and-w_ring-dependent CTA/SM figures just below.
+        # see the schedule-and-T-dependent CTA/SM figures just below.
         # (tma-late) schedule choice by batch: measured crossover on B200 is
         # between B*HV = 384 (late loses ~5-8%) and 768 (late wins 3-17%) —
         # split at ~4 work-CTAs per SM. The tma_late argument overrides it.
         if tma_late is None:
             tma_late = 4 * _num_sms <= B * HV
         tma_late = bool(tma_late)
-        # SMEM (w16): tma-late -> 7 CTAs/SM at T<=4, 6 at T=8; tma-early -> 5
-        # regardless of T. w32: tma-late -> 5, tma-early -> 4.
-        if w_ring == 32:
-            _mbp_cap = 5 if tma_late else 4
-        else:
-            _mbp_cap = (7 if T_in <= 4 else 6) if tma_late else 5
+        # SMEM: tma-late -> 7 CTAs/SM at T<=4, 6 at T=8; tma-early -> 5
+        # regardless of T.
+        _mbp_cap = (7 if T_in <= 4 else 6) if tma_late else 5
         _carveout = None
         if torch.cuda.get_device_capability(dev) == (10, 7):
             # SM107: min_blocks_per_mp > 1 without a carveout makes the DSL derive a
             # preferred SMEM carveout from min_blocks_per_mp x SMEM/CTA; when that
-            # exceeds the 233 KB/SM (w16 T<=4 tma-late: 7 x 34 KB) the launch faults
+            # exceeds the 233 KB/SM (T<=4 tma-late: 7 x 34 KB) the launch faults
             # (Xid 13, cudaErrorLaunchFailure; #4957 / #5253). Cap at the SMEM fit
             # (6 CTAs/SM, 33 KB + 1 KB reserve each) and pin the carveout to 100 %.
-            if w_ring == 16 and tma_late and T_in <= 4:
+            if tma_late and T_in <= 4:
                 _mbp_cap = 6
             _carveout = 100
         mbp = max(1, min(_needed + 1, _mbp_cap))
@@ -3153,7 +2975,6 @@ def kda_delta_rule_mtp_ucache_flush(
             HV,
             H,
             V_dim,
-            w_ring,
             tma_late,
             _carveout,
         )
@@ -3196,7 +3017,6 @@ def kda_delta_rule_mtp_ucache_flush(
                     min_blocks_per_mp=mbp,
                     t_input=t_disc,
                     pdl_trigger=pdl_trigger,
-                    w_ring=w_ring,
                     tma_late=tma_late,
                     smem_carveout=_carveout,
                 ),

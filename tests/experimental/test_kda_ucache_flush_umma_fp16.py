@@ -74,21 +74,20 @@ def _skip_if_no_cvt_rs():
 
 
 # --------------------------------------------------------------------------- helpers
-def _fm(t, w_ring=16):
-    fm = min(w_ring - t + 1, 33 - 2 * t)
-    return max(fm, 17) if w_ring == 32 else fm
+def _fm(t):
+    return 16 - t + 1
 
 
-def _sr_case(t, seed, w_ring=16):
+def _sr_case(t, seed):
     """6 rows: 4 fold (one at the window cap, wrapped bases), one verify, one empty."""
-    fm = _fm(t, w_ring)
-    cap = min(w_ring, 32 - t)
+    fm = _fm(t)
+    cap = 16
     hist = [fm, fm - 1, cap, fm, 0, fm]
     bases = [28, 5, 30, 17, 9, 0]
     return _make_case(len(hist), hist, seed, bases=bases, t=t), hist, fm
 
 
-def _sr_call(case, fm, t, w_ring=16, **kw):
+def _sr_call(case, fm, t, **kw):
     """One UMMA call on clones of ``case``: (y, pool, (k, u, g rings))."""
     from flashinfer.kda_decode import kda_delta_rule_mtp_ucache_flush as f
 
@@ -114,7 +113,6 @@ def _sr_call(case, fm, t, w_ring=16, **kw):
         scale=SCALE,
         flush_min=fm,
         restart_hist_on_flush=False,
-        w_ring=w_ring,
         backend=kw.pop("backend", "umma"),
         **kw,
     )
@@ -223,21 +221,20 @@ def test_fp16_hmma_rejects():
 
 
 @pytest.mark.parametrize("t", [1, 4, 8])
-@pytest.mark.parametrize("w_ring", [16, 32])
-def test_fp16_pool_no_worse_than_bf16(t, w_ring):
+def test_fp16_pool_no_worse_than_bf16(t):
     """Same case with a bf16 and with an fp16 pool (the fp16 pool holds the bf16 values
     exactly): outputs agree, and the fp16 fold is at least as close to the fp32 oracle
     as the bf16 one (3 more mantissa bits in the stored state)."""
-    fm = _fm(t, w_ring)
-    hist = [fm, fm - 1, min(w_ring, 32 - t), 0, fm, fm]
+    fm = _fm(t)
+    hist = [fm, fm - 1, 16, 0, fm, fm]
     bases = [28, 5, 30, 9, 0, 17]
     _base._STATE_DTYPE = torch.bfloat16
     c_bf = _make_case(len(hist), hist, seed=71 + t, bases=bases, t=t)
     _base._STATE_DTYPE = torch.float16
     c_h = list(c_bf)
     c_h[7] = c_bf[7].to(torch.float16)
-    y_bf, s_bf, _ = _sr_call(c_bf, fm, t, w_ring)
-    y_h, s_h, _ = _sr_call(c_h, fm, t, w_ring)
+    y_bf, s_bf, _ = _sr_call(c_bf, fm, t)
+    y_h, s_h, _ = _sr_call(c_h, fm, t)
     assert (y_bf.float() - y_h.float()).abs().max().item() < 2e-3
     err_bf = err_h = 0.0
     for r, p in enumerate(hist):
@@ -245,7 +242,7 @@ def test_fp16_pool_no_worse_than_bf16(t, w_ring):
             assert torch.equal(s_h[r], c_h[7][r])
             continue
         kc_l, uc_l, gc_l = _base._logical_rings(
-            c_bf[8][r], c_bf[9][r], c_bf[10][r], bases[r], w=w_ring
+            c_bf[8][r], c_bf[9][r], c_bf[10][r], bases[r]
         )
         _, S_ref = _base._ref_fp32(
             *(c_bf[i][r] for i in range(5)),
@@ -453,8 +450,7 @@ def test_lcg_unseeded_uses_clock():
 
 @pytest.mark.parametrize("t", [1, 4, 8])
 @pytest.mark.parametrize("mode", ["none", "philox", "lcg"])
-@pytest.mark.parametrize("w_ring", [16, 32])
-def test_sr_persistent_matches_single_item_bitwise(t, mode, w_ring, monkeypatch):
+def test_sr_persistent_matches_single_item_bitwise(t, mode, monkeypatch):
     """fp16 pool, RN and seeded SR: the persistent kernel is bitwise equal to one item per
     CTA (same counters / LCG ids per (slot, head, row, half)), with padded rows and more
     items than CTAs."""
@@ -465,15 +461,13 @@ def test_sr_persistent_matches_single_item_bitwise(t, mode, w_ring, monkeypatch)
     res = {}
     for pz in (False, True):
         monkeypatch.setattr(um, "_FORCE_PERSISTENT", pz)
-        case, _, _ = _random_case(700, t, w_ring, "fold", seed=5151 + 10 * t + w_ring)
+        case, _, _ = _random_case(700, t, "fold", seed=5151 + 10 * t + 16)
         case = list(case)
         idx = case[13].clone()
         idx[::37] = -1
         case[13] = idx
         kw = {} if mode == "none" else dict(stochastic_rounding=mode)
-        y, pool, rings = _sr_call(
-            case, _fm(t, w_ring), t, w_ring, rand_seed=_seed(99 + t), **kw
-        )
+        y, pool, rings = _sr_call(case, _fm(t), t, rand_seed=_seed(99 + t), **kw)
         live = idx >= 0
         res[pz] = [y[live], pool, *rings]
     for name, a, b in zip(
@@ -522,15 +516,14 @@ def test_fp16_pool_through_auto_dispatch_at_hmma_t():
 
 
 @pytest.mark.parametrize("t", [1, 4, 8])
-@pytest.mark.parametrize("w_ring", [16, 32])
-def test_fp16_large_state_strong_decay(t, w_ring):
+def test_fp16_large_state_strong_decay(t):
     """Large state (|S| ~ 3000) under strong decay (every channel's G_P ~ -11): the
     readout's S0 term rides on X_r = [khat; qhat] e^{G_P} ~ 2^-16, an fp16 subnormal
     unless scaled. The kernel stores X_r scaled by 2^14 (exact), so the fp16 pool's
     output error stays within the bf16 pool's plus the rounding of X_r (2^-11 relative per
     entry, summed over K channels as a random walk: 2^-11 sqrt(K) e^{G_P} max|S0| ~ 2e-4).
     Unscaled, it measured 6e-4 vs 1e-4."""
-    fm = _fm(t, w_ring)
+    fm = _fm(t)
     hist = [fm - 1, fm - 2, 3, 1, fm - 1, 2]  # verify rows (the readout path)
     bases = [28, 5, 30, 9, 0, 17]
     _base._STATE_DTYPE = torch.bfloat16
@@ -541,12 +534,12 @@ def test_fp16_large_state_strong_decay(t, w_ring):
     c_h = list(c_bf)
     c_h[7] = c_bf[7].to(torch.float16)
     assert torch.equal(c_h[7].float(), c_bf[7].float())
-    y_bf, _, _ = _sr_call(c_bf, fm, t, w_ring)
-    y_h, _, _ = _sr_call(c_h, fm, t, w_ring)
+    y_bf, _, _ = _sr_call(c_bf, fm, t)
+    y_h, _, _ = _sr_call(c_h, fm, t)
     err_bf = err_h = 0.0
     for r, p in enumerate(hist):
         kc_l, uc_l, gc_l = _base._logical_rings(
-            c_bf[8][r], c_bf[9][r], c_bf[10][r], bases[r], w=w_ring
+            c_bf[8][r], c_bf[9][r], c_bf[10][r], bases[r]
         )
         y_ref, _ = _base._ref_fp32(
             *(c_bf[i][r] for i in range(5)),

@@ -394,7 +394,9 @@ def main():
         help="stochastic rounding arms of the flushed fp16 state (fp16 arms only)",
     )
     ap.add_argument("--philox-rounds", type=int, default=10)
-    ap.add_argument("--w-ring", type=int, default=16, choices=[16, 32])
+    ap.add_argument(
+        "--w-ring", type=int, default=16, choices=[16], help="history window (16 only)"
+    )
     ap.add_argument(
         "--check",
         action=argparse.BooleanOptionalAction,
@@ -431,7 +433,7 @@ def main():
     arm_meta = {a[0]: {"backend": a[1], "state_dtype": a[2], "sr": a[3]} for a in arms}
     T = args.t
     w_ring = args.w_ring
-    # lazy flush: min(W - T + 1, RING - 2T + 1); 13/9 at w16, 25/17 at w32
+    # lazy flush: min(W - T + 1, RING - 2T + 1) = 16 - T + 1 (13 @T=4, 9 @T=8)
     flush_min = min(w_ring - T + 1, RING - 2 * T + 1)
     hist_max = flush_min - 1
     gpu = torch.cuda.get_device_name(0)
@@ -449,13 +451,10 @@ def main():
     )
 
     unsupported = {}
-    if w_ring == 32 and flush_min <= 16:
-        unsupported = {n: f"w_ring=32 needs flush_min > 16 (T={T})" for n in names}
-    else:
-        for n, fn, dt in zip(names, fns, dts, strict=True):
-            why = probe(fn, T, flush_min, w_ring, dt)
-            if why is not None:
-                unsupported[n] = why
+    for n, fn, dt in zip(names, fns, dts, strict=True):
+        why = probe(fn, T, flush_min, w_ring, dt)
+        if why is not None:
+            unsupported[n] = why
     for n, why in unsupported.items():
         print(f"  [N/A] backend {n} at T={T} w_ring={w_ring}: {why}", flush=True)
     live = [i for i, n in enumerate(names) if n not in unsupported]

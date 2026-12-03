@@ -221,7 +221,6 @@ def _run(
     case,
     flush_min=FLUSH_MIN,
     restart=False,
-    w_ring=16,
     tma_late=None,
     lb=LOWER_BOUND,
 ):
@@ -245,7 +244,6 @@ def _run(
         scale=SCALE,
         flush_min=flush_min,
         restart_hist_on_flush=restart,
-        w_ring=w_ring,
         tma_late=tma_late,
     )
 
@@ -277,7 +275,6 @@ def _check_case(
     flush_min,
     y_tol=Y_TOL,
     s_tol=STATE_TOL,
-    w_ring=16,
     tma_late=None,
 ):
     """Run the kernel on (a clone-armored copy of) `case` and compare every
@@ -301,14 +298,12 @@ def _check_case(
         cb.clone(),
         idx,
     )
-    y = _run(mod, run_case, flush_min=flush_min, w_ring=w_ring, tma_late=tma_late)
+    y = _run(mod, run_case, flush_min=flush_min, tma_late=tma_late)
     B = q.shape[0]
     ymax = smax = 0.0
     for r in range(B):
         slot = int(idx[r])
-        kc_l, uc_l, gc_l = _logical_rings(
-            kc[slot], uc[slot], gc[slot], int(cb[r]), w=w_ring
-        )
+        kc_l, uc_l, gc_l = _logical_rings(kc[slot], uc[slot], gc[slot], int(cb[r]))
         y_ref, S_ref = _ref_fp32(
             q[r],
             k[r],
@@ -871,161 +866,7 @@ def test_large_batch_randomized_oracle_and_determinism(t):
 
 
 # ---------------------------------------------------------------------------
-# W32 deep-window mode (w_ring=32 over the same 32-slot ring): flush_min cap
-# = RING - 2T + 1 (25 @T=4, 17 @T=8), hist cap = RING - T (28 / 24).
-# ---------------------------------------------------------------------------
-def _w32_fm(t):
-    return min(32 - t + 1, RING - 2 * t + 1)  # 25 @T=4, 17 @T=8
-
-
-@pytest.mark.parametrize("t", [4, 8])
-@pytest.mark.parametrize("basecase", list(BASES))
-def test_w32_output_and_fold_match_fp32_reference(t, basecase):
-    """Deep windows the W16 kernel can never see: replay at P in
-    (16, hist_cap] (the second j-block), folds at P >= 25/17, exact-peak
-    fill, all with wrapped bases."""
-    _skip_if_not_sm90_or_later()
-    mod = _load_flush()
-    fm = _w32_fm(t)
-    cap = RING - t  # 28 @T=4, 24 @T=8
-    bases = BASES[basecase]
-    for hist in ([0, 7, 16, 20], [fm - 1, fm, min(fm + 1, cap), cap]):
-        case = _make_case(4, hist, seed=2468 + t, bases=bases, t=t)
-        _check_case(mod, case, bases, t, flush_min=fm, w_ring=32)
-
-
-@pytest.mark.parametrize("t", [4, 8])
-def test_w32_tma_late_forced(t):
-    """tma_late is a batch-adaptive scheduling knob (auto-selected from
-    B*HV vs. SM count); w_ring=32 changes which SMEM tenant that knob
-    aliases with. Every other w32 test uses B=4, which never crosses the
-    auto threshold, so tma_late=True has never actually run combined with
-    w_ring=32. Force it explicitly here — replay AND fold, both j-blocks —
-    so that combination is oracle-checked at least once."""
-    _skip_if_not_sm90_or_later()
-    mod = _load_flush()
-    fm = _w32_fm(t)
-    cap = RING - t
-    bases = BASES["wrap"]
-    for hist in ([0, 7, 16, 20], [fm - 1, fm, fm + 1, cap]):
-        case = _make_case(4, hist, seed=2468 + t, bases=bases, t=t)
-        _check_case(mod, case, bases, t, flush_min=fm, w_ring=32, tma_late=True)
-
-
-@pytest.mark.parametrize("t", [4, 8])
-def test_w32_strong_decay_deep_window(t):
-    """Realistic Kimi-K3 decay at the DEEP window: cumulative log-decay to
-    ~-70 per channel at hist 28 — the widest exp() range this kernel can
-    produce (w spans ~30 decades; bdec ~ e^{-70})."""
-    _skip_if_not_sm90_or_later()
-    mod = _load_flush()
-    fm = _w32_fm(t)
-    cap = RING - t
-    hist = [cap, fm, 17, 0]
-    bases = [30, 0, 27, 5]
-    case = _make_case(4, hist, seed=1357 + t, bases=bases, t=t, strong=True)
-    _check_case(mod, case, bases, t, flush_min=fm, w_ring=32)
-
-
-def test_w32_equivalence_with_w16_at_shallow_windows():
-    """For P <= 12 (both windows see identical inputs and the second j-block
-    is all-zero) the W32 build must reproduce the W16 build BITWISE:
-    outputs, ring appends, and (non-fold) pool."""
-    _skip_if_not_sm90_or_later()
-    mod = _load_flush()
-    hist = [0, 5, 9, 12]
-    bases = [28, 0, 30, 17]
-    outs = {}
-    for wr in (16, 32):
-        case = _make_case(4, hist, seed=97, bases=bases)
-        q, k, v, g, b, A_log, dt_bias, pool, kc, uc, gc, hl, cb, idx = case
-        y = _run(
-            mod,
-            (q, k, v, g, b, A_log, dt_bias, pool, kc, uc, gc, hl, cb, idx),
-            flush_min=13 if wr == 16 else 25,
-            w_ring=wr,
-        )
-        torch.cuda.synchronize()
-        outs[wr] = (y.clone(), pool.clone(), kc.clone(), uc.clone(), gc.clone())
-    for name, a, bfr in zip(
-        ("output", "pool", "k_cache", "u_cache", "g_cache"),
-        outs[16],
-        outs[32],
-        strict=True,
-    ):
-        assert torch.equal(a, bfr), f"w16/w32 diverge on {name} at shallow P"
-
-
-def test_w32_capacity_validation():
-    """flush_min caps at min(w-T+1, RING-2T+1) = 25 @T=4; hist_len caps at
-    RING-T = 28. One past each must raise."""
-    _skip_if_not_sm90_or_later()
-    mod = _load_flush()
-    case = _make_case(4, [12, 12, 12, 12], seed=7, bases=[0, 5, 28, 30])
-    q, k, v, g, b, A_log, dt_bias, pool, kc, uc, gc, hl, cb, idx = case
-    with pytest.raises(ValueError):
-        _run(
-            mod,
-            (
-                q,
-                k,
-                v,
-                g,
-                b,
-                A_log,
-                dt_bias,
-                pool,
-                kc,
-                uc,
-                gc,
-                hl.clone(),
-                cb.clone(),
-                idx,
-            ),
-            flush_min=26,
-            restart=True,
-            w_ring=32,
-        )
-    hl_bad = hl.clone()
-    hl_bad[1] = 29  # appends would wrap into the live window
-    with pytest.raises(ValueError, match="hist_len out of legal range"):
-        _run(
-            mod,
-            (q, k, v, g, b, A_log, dt_bias, pool, kc, uc, gc, hl_bad, cb.clone(), idx),
-            flush_min=25,
-            restart=True,
-            w_ring=32,
-        )
-    # shallow flush thresholds are w16 territory (round-2 zeroing is
-    # skipped CTA-uniformly at P <= 16, so a fold there would read stale
-    # khist rows).
-    with pytest.raises(ValueError, match="flush_min > 16"):
-        _run(
-            mod,
-            (
-                q,
-                k,
-                v,
-                g,
-                b,
-                A_log,
-                dt_bias,
-                pool,
-                kc,
-                uc,
-                gc,
-                hl.clone(),
-                cb.clone(),
-                idx,
-            ),
-            flush_min=13,
-            restart=True,
-            w_ring=32,
-        )
-
-
-# ---------------------------------------------------------------------------
-# Review follow-ups (PR #4864): API surface, w32 WAR race, restart path,
+# Review follow-ups (PR #4864): API surface, determinism, restart path,
 # validation in both cursor modes, lower_bound range, index validation.
 # ---------------------------------------------------------------------------
 def test_entry_point_is_experimental_and_not_exported():
@@ -1039,27 +880,22 @@ def test_entry_point_is_experimental_and_not_exported():
 
 @pytest.mark.parametrize("t", [4, 8])
 @pytest.mark.parametrize("tma_late", [False, True])
-def test_w32_deep_window_repeat_determinism(t, tma_late):
-    """w_ring=32 stages g-ring round 2 into the buffer round 1's w-scale
-    reads. Without the WAR barrier a lagging warp reads round-2 decays as
-    round-1 replay weights, which shows up as rare run-to-run drift at
-    large B with P > 16 (the second j-block is live). Repeat identical
-    launches and require every one to be bitwise equal to the first.
-
-    Without the barrier this fails reliably on B200 at T=4 (1-7 of 150
-    launches drift, up to ~0.2); T=8 has not been seen to trip it."""
+def test_window_repeat_determinism(t, tma_late):
+    """Race tripwire at the full 16-row window: large B with every row at
+    P in [8, 16] (verify rows and fold rows mixed). Repeat identical
+    launches and require every one to be bitwise equal to the first; a
+    missing barrier or proxy fence shows up as rare run-to-run drift."""
     _skip_if_not_sm90_or_later()
     mod = _load_flush()
     B0, REPLICAS, REPEATS = 512, 8, 150
     B = B0 * REPLICAS
-    fm = _w32_fm(t)
-    cap = RING - t
+    fm = W - t + 1
     gen = torch.Generator().manual_seed(5 + t)
-    hist = torch.randint(17, cap + 1, (B0,), generator=gen).tolist()
+    hist = torch.randint(8, W + 1, (B0,), generator=gen).tolist()
     bases = torch.randint(0, RING, (B0,), generator=gen).tolist()
     case = _make_case(B0, hist, seed=11 + t, bases=bases, t=t)
     # tile the B0-row case REPLICAS times: more CTAs per launch = more
-    # chances for the race per launch, at no case-building cost
+    # chances for a race per launch, at no case-building cost
     case = [
         x.repeat(REPLICAS, *([1] * (x.dim() - 1))) if x.shape[0] == B0 else x
         for x in case
@@ -1092,7 +928,6 @@ def test_w32_deep_window_repeat_determinism(t, tma_late):
             flush_min=fm,
             restart_hist_on_flush=False,
             output=out,
-            w_ring=32,
             tma_late=tma_late,
         )
         return out.clone(), pool.clone()
@@ -1103,7 +938,51 @@ def test_w32_deep_window_repeat_determinism(t, tma_late):
     for _ in range(REPEATS):
         y, p = once()
         bad += int(not (torch.equal(y, y0) and torch.equal(p, p0)))
-    assert bad == 0, f"{bad}/{REPEATS} identical w32 launches differ"
+    assert bad == 0, f"{bad}/{REPEATS} identical launches differ"
+
+
+@pytest.mark.parametrize("w_ring", [32, 8, True])
+def test_w_ring_other_than_16_rejected_before_mutation(w_ring):
+    """Only the 16-row window (over the 32-slot ring) is supported: any other
+    w_ring raises ValueError before the pool, rings, cursors or output are
+    touched."""
+    _skip_if_not_sm90_or_later()
+    mod = _load_flush()
+    case = _make_case(4, [12, 13, 0, 5], seed=31, bases=[0, 5, 28, 30])
+    q, k, v, g, b, A_log, dt_bias, pool, kc, uc, gc, hl, cb, idx = case
+    out = torch.full((4, T, H, V), 7.0, dtype=torch.bfloat16, device=DEV)
+    before = [x.clone() for x in (pool, kc, uc, gc, hl, cb, out)]
+    with pytest.raises(ValueError, match="w_ring must be 16"):
+        mod.kda_delta_rule_mtp_ucache_flush(
+            A_log,
+            g,
+            dt_bias,
+            lower_bound=LOWER_BOUND,
+            q=q,
+            k=k,
+            v=v,
+            b=b,
+            initial_state_source=pool,
+            initial_state_indices=idx,
+            k_cache=kc,
+            u_cache=uc,
+            g_cache=gc,
+            hist_len=hl,
+            cache_base=cb,
+            scale=SCALE,
+            flush_min=13,
+            restart_hist_on_flush=True,
+            output=out,
+            w_ring=w_ring,
+        )
+    torch.cuda.synchronize()
+    for name, a, bfr in zip(
+        ("pool", "k_cache", "u_cache", "g_cache", "hist_len", "cache_base", "output"),
+        before,
+        (pool, kc, uc, gc, hl, cb, out),
+        strict=True,
+    ):
+        assert torch.equal(a, bfr), f"{name} changed by a rejected w_ring={w_ring}"
 
 
 def _sequential_fp32(pool0, q, k, v, g, b, A_log, dt_bias):
@@ -1125,8 +1004,7 @@ def _sequential_fp32(pool0, q, k, v, g, b, A_log, dt_bias):
 
 
 @pytest.mark.parametrize("graph", [False, True], ids=["eager", "cuda_graph"])
-@pytest.mark.parametrize("w_ring", [16, 32])
-def test_restart_hist_on_flush_across_steps(graph, w_ring):
+def test_restart_hist_on_flush_across_steps(graph):
     """restart_hist_on_flush=True (the default) commits the ring cursors in
     place: flush rows slide cache_base by hist_len and reset hist_len. Run
     several T=4 steps back to back (every draft accepted, so the caller adds
@@ -1135,17 +1013,17 @@ def test_restart_hist_on_flush_across_steps(graph, w_ring):
     all tokens. The graph variant captures (launch + commit + accept) once
     and replays it per step with fresh inputs copied into static buffers;
     its outputs, pool and rings must equal the eager run's bitwise."""
-    _restart_hist_on_flush_across_steps(graph, w_ring, T)
+    _restart_hist_on_flush_across_steps(graph, T)
 
 
-def _restart_hist_on_flush_across_steps(graph, w_ring, t):
+def _restart_hist_on_flush_across_steps(graph, t):
     """Body of test_restart_hist_on_flush_across_steps at draft length t."""
     _skip_if_not_sm90_or_later()
     mod = _load_flush()
     B = 4
-    fm = W - t + 1 if w_ring == 16 else _w32_fm(t)
+    fm = W - t + 1
     steps = fm // t + 3  # every row folds at least once
-    gen = torch.Generator(device=DEV).manual_seed(4864 + w_ring)
+    gen = torch.Generator(device=DEV).manual_seed(4864 + W)
     io = torch.bfloat16
 
     def rn(*s, sc=1.0):
@@ -1205,7 +1083,6 @@ def _restart_hist_on_flush_across_steps(graph, w_ring, t):
                 flush_min=fm,
                 restart_hist_on_flush=True,
                 output=out,
-                w_ring=w_ring,
             )
             hl.add_(t)  # caller commit: all T drafts accepted
 

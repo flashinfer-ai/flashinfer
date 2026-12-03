@@ -47,7 +47,7 @@ _UMMA_ONLY_T = [1, 2, 3, 5, 6, 7]
 _ALL_T = list(range(1, 9))
 
 # Base tests the UMMA backend cannot run yet at the current stage. Empty since
-# stage S3c: the kernel covers T in {4, 8} x w_ring in {16, 32}.
+# stage S3c: the kernel covers every base case.
 _PENDING_NAMES: set = set()
 
 
@@ -69,11 +69,11 @@ def _umma_backend(request, monkeypatch):
 # ---------------------------------------------------------------------------
 # UMMA-only tests
 # ---------------------------------------------------------------------------
-def _call(case, backend, t, w_ring=16, pdl_trigger=False):
+def _call(case, backend, t, pdl_trigger=False):
     from flashinfer.kda_decode import kda_delta_rule_mtp_ucache_flush as f
 
     q, k, v, g, b, A_log, dt_bias, pool, kc, uc, gc, hl, cb, idx = case
-    flush_min = min(w_ring - t + 1, 33 - 2 * t)
+    flush_min = 16 - t + 1
     return f(
         A_log,
         g,
@@ -91,7 +91,6 @@ def _call(case, backend, t, w_ring=16, pdl_trigger=False):
         cache_base=cb,
         flush_min=flush_min,
         restart_hist_on_flush=False,
-        w_ring=w_ring,
         pdl_trigger=pdl_trigger,
         backend=backend,
     )
@@ -123,33 +122,35 @@ def test_umma_backend_dispatch():
     with pytest.raises(ValueError, match="backend='umma' unavailable"):
         _call(case, "umma", t=4, pdl_trigger=True)
 
+    # only the 16-row window exists
+    assert disp.kda_umma_unavailable_reason(dev, 4, 32, False) is not None
+
     for t in (4, 8):
-        for w_ring in (16, 32):
-            fm = min(w_ring - t + 1, 33 - 2 * t)
-            hist = [0, fm - 1, fm, 1]
-            why = disp.kda_umma_unavailable_reason(dev, t, w_ring, False)
+        fm = 16 - t + 1
+        hist = [0, fm - 1, fm, 1]
+        why = disp.kda_umma_unavailable_reason(dev, t, 16, False)
 
-            # Explicit 'umma': raises with the reason, or launches UMMA.
-            n0 = launches()
-            case = _make_case(4, hist, seed=11, t=t)
-            if why is not None:
-                with pytest.raises(ValueError, match="backend='umma' unavailable"):
-                    _call(case, "umma", t=t, w_ring=w_ring)
-                assert launches() == n0
-            else:
-                _call(case, "umma", t=t, w_ring=w_ring)
-                assert launches() == n0 + 1
-
-            # 'hmma' never launches UMMA.
-            n0 = launches()
-            _call(_make_case(4, hist, seed=11, t=t), "hmma", t=t, w_ring=w_ring)
+        # Explicit 'umma': raises with the reason, or launches UMMA.
+        n0 = launches()
+        case = _make_case(4, hist, seed=11, t=t)
+        if why is not None:
+            with pytest.raises(ValueError, match="backend='umma' unavailable"):
+                _call(case, "umma", t=t)
             assert launches() == n0
+        else:
+            _call(case, "umma", t=t)
+            assert launches() == n0 + 1
 
-            # 'auto' launches UMMA iff available and the auto policy is on.
-            n0 = launches()
-            _call(_make_case(4, hist, seed=11, t=t), "auto", t=t, w_ring=w_ring)
-            expect = int(why is None and disp._auto_umma(torch.device("cuda")))
-            assert launches() == n0 + expect
+        # 'hmma' never launches UMMA.
+        n0 = launches()
+        _call(_make_case(4, hist, seed=11, t=t), "hmma", t=t)
+        assert launches() == n0
+
+        # 'auto' launches UMMA iff available and the auto policy is on.
+        n0 = launches()
+        _call(_make_case(4, hist, seed=11, t=t), "auto", t=t)
+        expect = int(why is None and disp._auto_umma(torch.device("cuda")))
+        assert launches() == n0 + expect
 
 
 def test_umma_backend_validation_precedes_dispatch():
@@ -163,14 +164,14 @@ def test_umma_backend_validation_precedes_dispatch():
             _call(tuple(case), backend, t=4)
 
 
-def _fm(t: int, w_ring: int) -> int:
-    return min(w_ring - t + 1, 33 - 2 * t)
+def _fm(t: int) -> int:
+    return 16 - t + 1
 
 
-def _random_case(B, t, w_ring, history, seed):
+def _random_case(B, t, history, seed):
     """B rows with random hist_len / bases and a permuted pool. history
     "verify": hist in [0, fm); "fold": about 25 % of the rows in [fm, cap]."""
-    fm, cap = _fm(t, w_ring), min(w_ring, 32 - t)
+    fm, cap = _fm(t), 16
     gen = torch.Generator().manual_seed(seed)
     hist = torch.randint(0, fm, (B,), generator=gen)
     if history == "fold":
@@ -193,17 +194,16 @@ def _append_slots(hist, bases, t):
 
 
 @pytest.mark.parametrize("t", [4, 8])
-@pytest.mark.parametrize("w_ring", [16, 32])
 @pytest.mark.parametrize("history", ["verify", "fold"])
-def test_umma_parity_with_hmma(t, w_ring, history):
+def test_umma_parity_with_hmma(t, history):
     """UMMA vs HMMA on identical inputs (tolerance-equal, not bitwise): outputs,
     folded pool rows and the k / u / g ring appends."""
     B = 64
-    fm = _fm(t, w_ring)
+    fm = _fm(t)
     res = {}
     for backend in ("hmma", "umma"):
-        case, hist, bases = _random_case(B, t, w_ring, history, seed=4100 + t + w_ring)
-        y = _call(case, backend, t=t, w_ring=w_ring)
+        case, hist, bases = _random_case(B, t, history, seed=4100 + t + 16)
+        y = _call(case, backend, t=t)
         torch.cuda.synchronize()
         res[backend] = (y.clone(), *[case[i].clone() for i in (7, 8, 9, 10)])
     idx = case[13].long()
@@ -233,7 +233,7 @@ def test_umma_parity_with_hmma(t, w_ring, history):
     assert du < 2e-2, f"u append |umma - hmma| = {du:.2e}"
     assert dg < 1e-4, f"g append |umma - hmma| = {dg:.2e}"
     print(
-        f"\n[parity t={t} w={w_ring} {history}] dy={dy:.2e} dS={ds:.2e} dk={dk:.2e} "
+        f"\n[parity t={t} {history}] dy={dy:.2e} dS={ds:.2e} dk={dk:.2e} "
         f"du={du:.2e} dg={dg:.2e}; bitwise y {(yh == yu).float().mean().item():.3f} "
         f"k {(kh == ku).float().mean().item():.3f} g {(gh == gu).float().mean().item():.3f}"
     )
@@ -253,13 +253,12 @@ def _poison_outside_window(case, hist, bases):
 
 
 @pytest.mark.parametrize("t", _ALL_T)
-@pytest.mark.parametrize("w_ring", [16, 32])
 @pytest.mark.parametrize("history", ["verify", "fold"])
 @pytest.mark.parametrize("strong", [False, True], ids=["mild", "strong"])
-def test_umma_nan_poisoned_rings(t, w_ring, history, strong):
+def test_umma_nan_poisoned_rings(t, history, strong):
     """Stale ring slots are NaN: any read past the live window (or a 0 * NaN
     mask) shows up as a non-finite output / pool or an oracle mismatch."""
-    fm, cap = _fm(t, w_ring), min(w_ring, 32 - t)
+    fm, cap = _fm(t), 16
     if history == "verify":
         hist = [0, 5, fm - 1, 1]
     else:
@@ -268,7 +267,7 @@ def test_umma_nan_poisoned_rings(t, w_ring, history, strong):
     case = _make_case(4, hist, seed=606 + t, bases=bases, t=t, strong=strong)
     _poison_outside_window(case, hist, bases)
     pool = case[7]
-    _base._check_case(_load_flush(), case, bases, t, flush_min=fm, w_ring=w_ring)
+    _base._check_case(_load_flush(), case, bases, t, flush_min=fm)
     assert torch.isfinite(pool.float()).all()
 
 
@@ -286,7 +285,7 @@ def test_umma_repeat_determinism_w16(t):
     def once():
         for dst, src in zip(case[7:11], snap, strict=True):
             dst.copy_(src)
-        y = _call(case, "umma", t=t, w_ring=16)
+        y = _call(case, "umma", t=t)
         torch.cuda.synchronize()
         return [y.clone()] + [x.clone() for x in case[7:11]]
 
@@ -308,8 +307,8 @@ def test_umma_u_src_smem_vs_ldg_bitwise(t, monkeypatch):
     res = {}
     for src in ("smem", "ldg"):
         monkeypatch.setattr(um, "_FORCE_U_SRC", src)
-        case, _, _ = _random_case(64, t, 16, "fold", seed=909 + t)
-        y = _call(case, "umma", t=t, w_ring=16)
+        case, _, _ = _random_case(64, t, "fold", seed=909 + t)
+        y = _call(case, "umma", t=t)
         torch.cuda.synchronize()
         res[src] = [y.clone()] + [case[i].clone() for i in (7, 8, 9, 10)]
     for name, a, b in zip(
@@ -322,19 +321,18 @@ def test_umma_u_src_smem_vs_ldg_bitwise(t, monkeypatch):
 
 
 @pytest.mark.parametrize("t", _ALL_T)
-@pytest.mark.parametrize("w_ring", [16, 32])
-def test_umma_history_dominated_matches_fp32_reference(t, w_ring):
+def test_umma_history_dominated_matches_fp32_reference(t):
     """History-dominated case: every live window key is (a normalized copy
     of) the step's own first key and q = k, so k̂_j . k̂_t ~ 1 and every window
     slot's u_j reaches y and the u update at full weight. With the random
     keys of the base cases a dropped window slot moves y by about
     |u| / sqrt(K) * SCALE, below Y_TOL; here it moves y by O(|u| * SCALE),
-    so a missing or misplaced j-block (w_ring=32: slots 16..31) fails the
-    fp32 oracle check. Shallow / deep verify rows and fold rows."""
-    fm, cap = _fm(t, w_ring), min(w_ring, 32 - t)
+    so a missing or misplaced window slot fails the fp32 oracle check.
+    Shallow / full-window verify rows and fold rows."""
+    fm, cap = _fm(t), 16
     hist = [0, fm - 1, cap, fm, 3, max(fm - 5, 1)]
     bases = [30, 0, 27, 5, 31, 12]
-    case = list(_make_case(len(hist), hist, seed=1717 + t + w_ring, bases=bases, t=t))
+    case = list(_make_case(len(hist), hist, seed=1717 + t + 16, bases=bases, t=t))
     q, k, kc = case[0], case[1], case[8]
     q.copy_(k)
     for r, P in enumerate(hist):
@@ -343,7 +341,7 @@ def test_umma_history_dominated_matches_fp32_reference(t, w_ring):
         rows = torch.tensor([(bases[r] + j) % 32 for j in range(P)], device=kc.device)
         kr = torch.nn.functional.normalize(k[r, 0].float(), dim=-1)  # [H, K]
         kc[r, :, rows] = kr[:, None, :].expand(-1, P, -1).to(kc.dtype)
-    _base._check_case(_load_flush(), tuple(case), bases, t, flush_min=fm, w_ring=w_ring)
+    _base._check_case(_load_flush(), tuple(case), bases, t, flush_min=fm)
 
 
 # ---------------------------------------------------------------------------
@@ -364,7 +362,7 @@ def test_umma_only_t_dispatch(monkeypatch):
 
     dev = torch.device("cuda")
     for t in _UMMA_ONLY_T:
-        fm = _fm(t, 16)
+        fm = _fm(t)
         hist = [0, fm - 1, fm, 1]
         assert disp.kda_umma_unavailable_reason(dev, t, 16, False) is None
         with pytest.raises(NotImplementedError, match=r"native T in \{4, 8\} only"):
@@ -451,33 +449,20 @@ def test_umma_only_t_lower_bound_range(t):
 
 
 @pytest.mark.parametrize("t", _UMMA_ONLY_T)
-@pytest.mark.parametrize("basecase", list(BASES))
-def test_umma_only_t_w32_output_and_fold_match_fp32_reference(t, basecase):
-    _base.test_w32_output_and_fold_match_fp32_reference(t, basecase)
-
-
-@pytest.mark.parametrize("t", _UMMA_ONLY_T)
-def test_umma_only_t_w32_strong_decay_deep_window(t):
-    _base.test_w32_strong_decay_deep_window(t)
-
-
-@pytest.mark.parametrize("t", _UMMA_ONLY_T)
-def test_umma_only_t_w32_deep_window_repeat_determinism(t):
+def test_umma_only_t_window_repeat_determinism(t):
     # tma_late only selects the HMMA load schedule; UMMA ignores it
-    _base.test_w32_deep_window_repeat_determinism(t, False)
+    _base.test_window_repeat_determinism(t, False)
 
 
 @pytest.mark.parametrize("graph", [False, True], ids=["eager", "cuda_graph"])
-@pytest.mark.parametrize("w_ring", [16, 32])
 @pytest.mark.parametrize("t", _UMMA_ONLY_T)
-def test_umma_only_t_restart_hist_on_flush_across_steps(t, w_ring, graph):
-    _base._restart_hist_on_flush_across_steps(graph, w_ring, t)
+def test_umma_only_t_restart_hist_on_flush_across_steps(t, graph):
+    _base._restart_hist_on_flush_across_steps(graph, t)
 
 
 @pytest.mark.parametrize("t", _ALL_T)
-@pytest.mark.parametrize("w_ring", [16, 32])
 @pytest.mark.parametrize("history", ["verify", "fold"])
-def test_umma_persistent_matches_single_item_bitwise(t, w_ring, history, monkeypatch):
+def test_umma_persistent_matches_single_item_bitwise(t, history, monkeypatch):
     """The persistent kernel (kda_replay_mtp_umma_persistent: 4 CTAs / SM walking the
     (request, head) items) only reschedules work: outputs, rings and pool are bitwise
     equal to one item per CTA, with padded rows (every 37th) and more items than CTAs."""
@@ -487,12 +472,12 @@ def test_umma_persistent_matches_single_item_bitwise(t, w_ring, history, monkeyp
     res = {}
     for pz in (False, True):
         monkeypatch.setattr(um, "_FORCE_PERSISTENT", pz)
-        case, _, _ = _random_case(B, t, w_ring, history, seed=4242 + 10 * t + w_ring)
+        case, _, _ = _random_case(B, t, history, seed=4242 + 10 * t + 16)
         case = list(case)
         idx = case[13].clone()
         idx[::37] = -1
         case[13] = idx
-        y = _call(tuple(case), "umma", t=t, w_ring=w_ring)
+        y = _call(tuple(case), "umma", t=t)
         torch.cuda.synchronize()
         live = idx >= 0
         res[pz] = [y[live].clone()] + [case[i].clone() for i in (7, 8, 9, 10)]
@@ -507,7 +492,7 @@ def test_umma_persistent_matches_single_item_bitwise(t, w_ring, history, monkeyp
 
 def _pz_cases(n, t, seed):
     """n independent persistent-sized cases (B=600: about 12 items per CTA slot)."""
-    return [list(_random_case(600, t, 16, "fold", seed=seed + i)[0]) for i in range(n)]
+    return [list(_random_case(600, t, "fold", seed=seed + i)[0]) for i in range(n)]
 
 
 def _pz_snapshot(case, y):
@@ -626,21 +611,24 @@ def test_umma_persistent_large_h_bitwise(nh, monkeypatch):
     res = {}
     for pz in (False, True):
         monkeypatch.setattr(um, "_FORCE_PERSISTENT", pz)
-        assert um._use_persistent(B, t, nh, 16, torch.device("cuda")) is pz
-        case, _, _ = _random_case(B, t, 16, "fold", seed=777 + nh)
+        assert um._use_persistent(B, t, nh, torch.device("cuda")) is pz
+        case, _, _ = _random_case(B, t, "fold", seed=777 + nh)
         y = _call(case, "umma", t=t)
         torch.cuda.synchronize()
         res[pz] = [y.clone()] + [case[i].clone() for i in (7, 8, 9, 10)]
     for a, b in zip(res[False], res[True], strict=True):
         assert torch.equal(a, b)
     monkeypatch.setattr(um, "_FORCE_PERSISTENT", True)
-    assert not um._use_persistent(B, t, 257, 16, torch.device("cuda"))
+    assert not um._use_persistent(B, t, 257, torch.device("cuda"))
 
 
 def test_umma_one_item_grid_limit_raises(monkeypatch):
     """The one-item kernel puts the request on grid.y (<= 65535): larger batches on that
     path raise a clear ValueError instead of a launch failure."""
+    from flashinfer.experimental.kda_ucache_flush import kda_replay_mtp_umma as um
     from flashinfer.kda_decode import kda_delta_rule_mtp_ucache_flush as f
+
+    monkeypatch.setattr(um, "_FORCE_PERSISTENT", False)  # pin the one-item path
 
     t, B, pool = 1, 65536, 4
     case = list(_make_case(pool, [0] * pool, seed=5, t=t, pool_size=pool))
@@ -655,6 +643,6 @@ def test_umma_one_item_grid_limit_raises(monkeypatch):
         f(
             A_log, g, dt_bias, q=q, k=k, v=v, b=b, initial_state_source=st,
             initial_state_indices=idx, k_cache=kc, u_cache=uc, g_cache=gc,
-            hist_len=hl, cache_base=cb, w_ring=32, flush_min=17,
+            hist_len=hl, cache_base=cb, flush_min=16,
             restart_hist_on_flush=False, backend="umma",
         )  # fmt: skip

@@ -16,7 +16,7 @@ limitations under the License.
 ---------------------------------------------------------------------------
 KDA (Kimi K3) ReplaySSM verify + ring append + per-request flush on
 tcgen05 / UMMA / TMEM (SM10x): the PERSISTENT variant of ``kda_replay_mtp_umma``,
-launched by its ``launch_umma`` (``_use_persistent``) for w_ring = 16 and H <= 256 when
+launched by its ``launch_umma`` (``_use_persistent``) for H <= 256 when
 there are at least 4 (T <= 6) or 16 (T >= 7) (request, head) items per resident CTA slot
 (4 per SM). Same math, same results (bitwise).
 
@@ -80,10 +80,8 @@ a time: S_half <- bf16(bdec . S0_half + F) in place in SMEM (per-channel bdec), 
 TMA store of the half back to the pool slot. Consumer order on flush rows: RMW of half
 0 -> epilogue -> RMW of half 1 (the fold UMMA of half 1 hides behind the epilogue).
 
-w_ring = 32 (window up to 28 slots): a second 16-slot j-block (K~ + 4096 B, C + 512 B,
-D cols 40..47) built and multiplied only when P > 16 (CTA-uniform), so shallow
-windows issue exactly the w_ring = 16 work; u is read from the ring per row (ldg)
-by default instead of the SMEM window copy.
+History window: up to 16 slots (w_ring = 16) of the 32-slot ring, one 16-row j-block
+(K~, C, D cols 32..39); the live u rows are bulk-copied into an SMEM window.
 
 T = 1..8 natively (STP T = 1 included). X rows 2T..15 of the operand tiles are zero;
 at 2T % 8 != 0 the last row-layout pass also covers the dead rows 2T..8 NP - 1
@@ -111,7 +109,7 @@ the GDN UMMA kernel's schemes -- "philox" (Philox4x32, ``sr_rounds`` rounds, key
 chunk feeding its 4 pairs) or "lcg" / "lcg_clock" (an LCG dither per (state row, K half)
 from a murmur3 hash of its id and the seed / %clock). Outputs and rings are unchanged.
 
-Status (stage S3c + T = 1..8): w_ring in {16, 32}, one head per CTA; bf16 or fp16
+Status (T = 1..8): w_ring = 16 only, one head per CTA; bf16 or fp16
 state pool (fp16: round to nearest, "philox" or "lcg").
 """
 
@@ -150,7 +148,7 @@ _TMEM_COLS = 128
 _REGSPLIT = (24, 104)  # setmaxnreg (warps 0-3, consumers) of the 256-thread layout
 _MIN_BLOCKS_PER_SM = 4  # 128 of the 512 TMEM columns, ~54 KB SMEM, 80 registers
 # TMEM columns: H = R + Y (readout + history) at 0..15, D (raw u, bf16 pairs) at
-# 32..39 for window slots j 0..15 and 40..47 for j 16..31 (w_ring = 32).
+# 32..39 for window slots j 0..15.
 _COL_H = 0
 _COL_D = 32
 _COL_F = 64  # fold F = D . K~ for the current state K half (64 columns)
@@ -175,7 +173,6 @@ _LAUNCHES = 0
 
 # Stage-supported configurations; widened as the kernel grows.
 _SUPPORTED_T: frozenset = frozenset(range(1, 9))
-_SUPPORTED_W_RING: frozenset = frozenset({16, 32})
 _KERNEL_IMPLEMENTED = True
 
 
@@ -475,7 +472,7 @@ def _stg_f32(addr: Int64, x: Float32, *, loc=None, ip=None) -> None:
 
 def _x_sw128_off(row, c):
     """Byte offset of element (row, k = c) in a 16-row K-major SW128 operand tile (X_r,
-    and K̃ per 16-row j-block): two 64-element K halves 2048 B apart, 128 B rows, 16 B
+    and K̃): two 64-element K halves 2048 B apart, 128 B rows, 16 B
     chunks XOR-swizzled with (row % 8). Works on Python ints and DSL integers."""
     return (
         (c // 64) * 2048
@@ -486,7 +483,7 @@ def _x_sw128_off(row, c):
 
 
 def _c_sw32_off(xc, j):
-    """Byte offset of C[x = xc][j] (j < 16) in one SW32 [16 x][16 j] bf16 j-block."""
+    """Byte offset of C[x = xc][j] (j < 16) in one SW32 [16 x][16 j] bf16 tile."""
     return xc * 32 + (((j // 8) ^ ((xc >> 2) & 1)) * 16) + (j % 8) * 2
 
 
@@ -533,92 +530,6 @@ def _bulk_g2s_if(
         loc=loc,
         ip=ip,
     )
-
-
-def _kt_block1(kc_row, gc_row, gp_addr, kt_addr, base, P, jr, c8):
-    """w_ring = 32: K~ j-block 1 (window slots j = 16..31, zero rows past P) into
-    s_kt + 4096, the same per-thread map and arithmetic as block 0. Call only when
-    P > 16 (CTA-uniform); its ring loads are issued here, not hoisted, so the w16 /
-    shallow-window path keeps its registers."""
-    j = 16 + jr
-    kpred = Int32(j < P)
-    kslot = (base + j) & RING_MASK
-    ka_ = kc_row + Int64((kslot * K_DIM + c8 * 8) * 2)
-    kraw = [U.ldg_v4_if(kpred, ka_), U.ldg_v4_if(kpred, ka_ + Int64(128))]
-    ga_ = gc_row + Int64((kslot * K_DIM + c8 * 8) * 4)
-    gj = []
-    for gk in range(2):
-        for i4 in range(2):
-            gj += _ldg_f32x4_if(kpred, ga_ + Int64(gk * 256 + i4 * 16))
-    for gk in range(2):
-        gpv = _lds_f32x4(gp_addr + (gk * 64 + c8 * 8) * 4) + _lds_f32x4(
-            gp_addr + (gk * 64 + c8 * 8 + 4) * 4
-        )
-        kw = []
-        for i in range(4):
-            w0 = _exp(gpv[2 * i] - gj[gk * 8 + 2 * i])
-            w1 = _exp(gpv[2 * i + 1] - gj[gk * 8 + 2 * i + 1])
-            pk = U.pack_bf16x2(
-                U.bf16x2_lo_f32(kraw[gk][i]) * w0,
-                U.bf16x2_hi_f32(kraw[gk][i]) * w1,
-            )
-            kw.append(_sel(kpred != 0, pk, Uint32(0), Uint32))
-        U.sts_v4(
-            kt_addr + 4096 + gk * 2048 + jr * 128 + ((c8 ^ (jr % 8)) * 16),
-            kw[0],
-            kw[1],
-            kw[2],
-            kw[3],
-        )
-
-
-def _c_ntile_block1(nt, lane, a_ln, kt_addr, c_addr, csc=None):
-    """w_ring = 32: C n-tile nt in {2, 3} (window slots 8 nt .. 8 nt + 7, j-block 1) =
-    X_c . K~^T by mma.sync, packed to bf16 into the SW32 j-block 1 of s_c (+512 B).
-    Same fragment addressing as the block-0 tiles. Call only when P > 16."""
-    grp = lane >> 2
-    c4 = lane & 3
-    acc = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
-    jl = 8 * (nt % 2) + (lane % 8)  # row of K~ j-block 1
-    kt_row = kt_addr + 4096 + jl * 128
-    for ks in range(8):
-        fa = _ldmatrix_x4(a_ln + ks * 32)
-        chunk = ks * 2 + ((lane // 8) % 2)
-        fb = _ldmatrix_x2(
-            kt_row + (chunk // 8) * 2048 + (((chunk % 8) ^ (jl % 8)) * 16)
-        )
-        acc = U.mma_bf16_16816(fa[0], fa[1], fa[2], fa[3], fb[0], fb[1], acc)
-    jc = 8 * (nt % 2) + 2 * c4
-    cb = c_addr + 512
-    if csc is not None:  # fp16 state: C carries the X_r scale 2^k (exact)
-        acc = [acc[i_] * Float32(csc) for i_ in range(4)]
-    _sts_u32(cb + _c_sw32_off(grp, jc), U.pack_bf16x2(acc[0], acc[1]))
-    _sts_u32(cb + _c_sw32_off(grp + 8, jc), U.pack_bf16x2(acc[2], acc[3]))
-    cute.arch.fence_view_async_shared()  # read by the j-block 1 history UMMA
-
-
-def _d_block1(use_smem, u_ptr, base, P, tbase):
-    """w_ring = 32: D columns 40..47 = raw u of window slots j = 16..31 (zero past
-    P), from the SMEM window (u_ptr = this row's s_uwin byte address) or the ring
-    (u_ptr = this row's u_cache[sidx, h, 0, row] address); tbase carries this warp's
-    TMEM lane quadrant. Call only when P > 16."""
-    uv = []
-    for j in range(16, 32):
-        if use_smem:
-            uv.append(U.lds_u16(u_ptr + j * (V_DIM * 2)))
-        else:
-            uv.append(
-                _ldg_u16_if(
-                    Int32(j < P),
-                    u_ptr + Int64(((base + j) & RING_MASK) * (V_DIM * 2)),
-                )
-            )
-    words = []
-    for i in range(8):
-        lo = _sel(16 + 2 * i < P, uv[2 * i], Uint32(0), Uint32)
-        hi = _sel(16 + 2 * i + 1 < P, uv[2 * i + 1], Uint32(0), Uint32)
-        words.append(lo | (hi << Uint32(16)))
-    U.tmem_st_u32(0, tbase + _COL_D + 8, words)
 
 
 def _rmw(g, row, tbase, st_addr, bdec_addr, f_epi_a, f_gdone, sr=None):
@@ -1053,7 +964,6 @@ class KdaReplayMtpUmma:
         self,
         T: int,
         h: int,
-        w_ring: int = 16,
         u_src: str = "smem",
         persistent: bool = False,
         split: bool = False,
@@ -1063,11 +973,9 @@ class KdaReplayMtpUmma:
         xr_k: int = 0,
     ):
         assert 1 <= T <= 8, T
-        assert w_ring in (16, 32), w_ring
         assert u_src in ("smem", "ldg"), u_src
         self.T = T
         self.h = h
-        self.w_ring = w_ring
         self.u_src = u_src
         # fp16 state pool (bf16 default); sr: stochastic rounding of the flushed fp16
         # state, "" (round to nearest), "philox" (sr_rounds rounds), "lcg" (seeded by
@@ -1212,9 +1120,7 @@ class KdaReplayMtpUmma:
         NP = (T2 + 7) // 8  # row-layout passes (8 X rows per pass)
         # T not in {4, 8}: the last pass also holds dead rows 2T..8 NP - 1 (zeroed)
         PARTIAL = T2 % 8 != 0
-        WR = self.w_ring
         USE_SMEM_U = self.u_src == "smem"
-        NJB = WR // 16  # 16-slot window j-blocks (2 at w_ring = 32)
 
         tid, _, _ = cute.arch.thread_idx()
         cta, _, _ = cute.arch.block_idx()
@@ -1249,10 +1155,9 @@ class KdaReplayMtpUmma:
         s_x = smem.allocate_tensor(
             cutlass.Uint16, cute.make_layout(16 * K_DIM), byte_alignment=1024
         )
-        # K~: window keys w_j . k̂_j (j < P, else 0), NJB 16-row j-blocks 4096 B apart,
-        # same layout
+        # K~: window keys w_j . k̂_j (j < P, else 0), 16 rows, same layout as X_r
         s_kt = smem.allocate_tensor(
-            cutlass.Uint16, cute.make_layout(NJB * 16 * K_DIM), byte_alignment=1024
+            cutlass.Uint16, cute.make_layout(16 * K_DIM), byte_alignment=1024
         )
         # X_c (16 rows) and Ktil (8 rows), row-major, 272 B pitch (ldmatrix conflict-free)
         s_xc = smem.allocate_tensor(
@@ -1261,14 +1166,14 @@ class KdaReplayMtpUmma:
         s_ktil = smem.allocate_tensor(
             cutlass.Uint16, cute.make_layout(8 * XC_PITCH // 2), byte_alignment=128
         )
-        # C: history B operand, SW32 [16 x][16 j] bf16 per j-block (512 B apart)
+        # C: history B operand, SW32 [16 x][16 j] bf16
         s_c = smem.allocate_tensor(
-            cutlass.Uint16, cute.make_layout(NJB * 16 * 16), byte_alignment=256
+            cutlass.Uint16, cute.make_layout(16 * 16), byte_alignment=256
         )
         if cutlass.const_expr(USE_SMEM_U):
             # u window [j][V] bf16, rows j < P bulk-copied by warp 0
             s_uwin = smem.allocate_tensor(
-                cutlass.Uint16, cute.make_layout(WR * V_DIM), byte_alignment=128
+                cutlass.Uint16, cute.make_layout(16 * V_DIM), byte_alignment=128
             )
         s_gram = smem.allocate_tensor(
             Float32, cute.make_layout(16 * 8), byte_alignment=16
@@ -1574,16 +1479,6 @@ class KdaReplayMtpUmma:
                             U.umma_ts(
                                 tbase + _COL_H, tbase + _COL_D, c_desc, id_r, True
                             )
-                        if cutlass.const_expr(WR == 32):
-                            # window slots 16..31: D cols 40..47 x C j-block 1
-                            if P > 16:
-                                U.umma_ts(
-                                    tbase + _COL_H,
-                                    tbase + _COL_D + 8,
-                                    U.sdesc_sw32(Uint64((c_addr + 512) >> 4)),
-                                    id_r,
-                                    True,
-                                )
                         U.umma_commit(mma_done)
                         if is_flush:
                             # fold F = D . K~ per state K half into cols 64..127. The commit
@@ -1593,16 +1488,6 @@ class KdaReplayMtpUmma:
                             U.umma_ts(
                                 tbase + _COL_F, tbase + _COL_D, kt_desc, id_f, False
                             )
-                            if cutlass.const_expr(WR == 32):
-                                # flush rows at w32 have P >= flush_min > 16 (dispatcher
-                                # check), so j-block 1 (K~ + 4096 B, D cols 40..47) is live
-                                U.umma_ts(
-                                    tbase + _COL_F,
-                                    tbase + _COL_D + 8,
-                                    kt_desc + Uint64(4096 >> 4),
-                                    id_f,
-                                    True,
-                                )
                             U.umma_commit(f_mma_a)
                             _ik_push(IK, "i_wait_rmw0")
                             _mbw(f_epi_a, fit & 1, 9, cta, warp, kk)
@@ -1615,14 +1500,6 @@ class KdaReplayMtpUmma:
                                 id_f,
                                 False,
                             )
-                            if cutlass.const_expr(WR == 32):
-                                U.umma_ts(
-                                    tbase + _COL_F,
-                                    tbase + _COL_D + 8,
-                                    kt_desc + Uint64((2048 + 4096) >> 4),
-                                    id_f,
-                                    True,
-                                )
                             U.umma_commit(f_mma_b)
                             fit = fit + 1
                         _ik_pop(IK)  # item
@@ -1901,11 +1778,6 @@ class KdaReplayMtpUmma:
                             kw[2],
                             kw[3],
                         )
-                    if cutlass.const_expr(WR == 32):
-                        if P > 16:
-                            _kt_block1(
-                                kc_row, gc_row, gp_addr, kt_addr, base, P, jr, c8
-                            )
                     # K~ is read by the fold UMMA (async proxy): every writer fences
                     cute.arch.fence_view_async_shared()
                     _bar_sync_ua(1, 128)
@@ -1939,11 +1811,6 @@ class KdaReplayMtpUmma:
                         s_gram[grp * 8 + 2 * c4 + 1] = acc[1]
                         s_gram[(grp + 8) * 8 + 2 * c4] = acc[2]
                         s_gram[(grp + 8) * 8 + 2 * c4 + 1] = acc[3]
-                        if cutlass.const_expr(WR == 32):
-                            if P > 16:
-                                _c_ntile_block1(
-                                    3, lane, a_ln, kt_addr, c_addr, self._csc()
-                                )
                     elif cw < 3:
                         nt = cw - 1
                         acc = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
@@ -1975,11 +1842,6 @@ class KdaReplayMtpUmma:
                         # C is read by the history UMMA (warp 1 issues it after d_ready)
                         cute.arch.fence_view_async_shared()
                     else:
-                        if cutlass.const_expr(WR == 32):
-                            if P > 16:
-                                _c_ntile_block1(
-                                    2, lane, a_ln, kt_addr, c_addr, self._csc()
-                                )
                         if cutlass.const_expr(
                             self.persistent and _L2_PREFETCH and _PF_WHERE == "consumer"
                         ):
@@ -2038,14 +1900,12 @@ class KdaReplayMtpUmma:
                         # phase, and its parity wait then aliased two phases (hang)
                         _mbw(u_full, ph, 11, cta, warp, kk)
                         ub = s_uwin.iterator.toint() + row * 2
-                        u_ptr = ub
                         for jj in cutlass.range_constexpr(16):
                             uv.append(U.lds_u16(ub + jj * (V_DIM * 2)))
                     else:
                         ucr = u_cache.iterator.toint() + Int64(
                             cute.crd2idx((sidx, hh, 0, row), u_cache.layout)
                         ) * Int64(2)
-                        u_ptr = ucr
                         for jj in cutlass.range_constexpr(16):
                             uv.append(
                                 _ldg_u16_if(
@@ -2065,9 +1925,6 @@ class KdaReplayMtpUmma:
                         tq << 16
                     )  # lane field: this warp's quadrant
                     U.tmem_st_u32(0, tbase + _COL_D, words)
-                    if cutlass.const_expr(WR == 32):
-                        if P > 16:
-                            _d_block1(USE_SMEM_U, u_ptr, base, P, tbase)
                     if cutlass.const_expr(USE_SMEM_U):
                         # the window has been read (the LDS values are consumed above):
                         # order those generic-proxy reads before warp 0's next bulk copy
@@ -2187,7 +2044,6 @@ class KdaReplayMtpUmma:
         device: torch.device,
         T: int,
         h: int,
-        w_ring: int,
         u_src: str,
         persistent: bool = False,
         split: bool = False,
@@ -2223,7 +2079,7 @@ class KdaReplayMtpUmma:
         stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         return cute.compile[gdn_compile_options(device, cute.EnableTVMFFI(True))](
             KdaReplayMtpUmma(
-                T, h, w_ring, u_src, persistent, split, state_f16, sr, sr_rounds, xr_k
+                T, h, u_src, persistent, split, state_f16, sr, sr_rounds, xr_k
             ),
             *args,
             Float32(1.0),
@@ -2243,7 +2099,6 @@ def _get_kernel(
     device: torch.device,
     T: int,
     h: int,
-    w_ring: int,
     u_src: str,
     persistent: bool = False,
     split: bool = False,
@@ -2257,7 +2112,6 @@ def _get_kernel(
         gdn_device_target(device).compile_key,
         T,
         h,
-        w_ring,
         u_src,
         persistent,
         split,
@@ -2277,7 +2131,6 @@ def _get_kernel(
             device,
             T,
             h,
-            w_ring,
             u_src,
             persistent,
             split,
@@ -2301,18 +2154,18 @@ def kda_umma_unavailable_reason(
         return "the UMMA kernel is not implemented yet"
     if T not in _SUPPORTED_T:
         return f"T={T} not supported (supported: {sorted(_SUPPORTED_T)})"
-    if w_ring not in _SUPPORTED_W_RING:
-        return f"w_ring={w_ring} not supported (supported: {sorted(_SUPPORTED_W_RING)})"
+    if w_ring != 16:
+        return f"w_ring={w_ring} not supported (w_ring=16 only)"
     if pdl_trigger:
         return "pdl_trigger=True not supported yet"
     return None
 
 
-def _u_src(w_ring: int) -> str:
+def _u_src() -> str:
     if _FORCE_U_SRC is not None:
         assert _FORCE_U_SRC in ("smem", "ldg"), _FORCE_U_SRC
         return _FORCE_U_SRC
-    return "smem" if w_ring == 16 else "ldg"
+    return "smem"
 
 
 # Named-barrier slots a CTA of either UMMA kernel holds (highest barrier id + 1: ids 1..3).
@@ -2448,7 +2301,6 @@ def launch_umma_persistent(
     scale: float,
     lower_bound: float,
     flush_min: int,
-    w_ring: int,
     state_f16: bool = False,
     sr: str = "",
     sr_rounds: int = 0,
@@ -2470,8 +2322,7 @@ def launch_umma_persistent(
         q.device,
         T,
         H,
-        int(w_ring),
-        _u_src(int(w_ring)),
+        _u_src(),
         pz,
         split,
         bool(state_f16),
