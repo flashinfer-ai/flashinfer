@@ -152,11 +152,11 @@ def test_other_devices_keep_generic_module(host, device):
             id="h100-aot-over-generic",
         ),
         pytest.param(
-            {GENERIC_MODULE, H20_MODULE},
-            set(),
+            {H20_MODULE},
+            {"/usr/local/cuda/bin/nvcc", "ninja", "c++"},
             None,
-            GENERIC_MODULE,
-            id="only-other-aot-artifacts",
+            H100_MODULE,
+            id="unrelated-h20-aot-still-jits-h100",
         ),
     ],
 )
@@ -174,19 +174,15 @@ def test_h100_requires_aot_artifact_or_compiler(
 @pytest.mark.parametrize(
     ("cxx", "compilers", "aot_modules", "expected"),
     [
-        pytest.param(
-            None, set(), {GENERIC_MODULE}, GENERIC_MODULE, id="missing-default-cxx"
-        ),
+        pytest.param(None, set(), set(), GENERIC_MODULE, id="missing-default-cxx"),
         pytest.param(
             "/missing/c++",
             {"c++"},
-            {GENERIC_MODULE},
+            set(),
             GENERIC_MODULE,
             id="invalid-cxx-override",
         ),
-        pytest.param(
-            "", {"c++"}, {GENERIC_MODULE}, GENERIC_MODULE, id="empty-cxx-override"
-        ),
+        pytest.param("", {"c++"}, set(), GENERIC_MODULE, id="empty-cxx-override"),
         pytest.param(
             "/opt/clang++",
             {"/opt/clang++"},
