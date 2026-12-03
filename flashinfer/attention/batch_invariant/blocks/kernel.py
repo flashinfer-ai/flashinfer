@@ -27,6 +27,7 @@ from ..plan import (
     F_CHUNK_HI,
     F_CHUNK_LO,
     F_GROUP,
+    F_KEY_LO,
     F_KVHEAD,
     F_KVLEN,
     F_MODE,
@@ -38,10 +39,12 @@ from ..plan import (
     F_SLOT,
     F_TILE_HI,
     F_TILE_LO,
+    F_VIS,
     N_UNITS,
 )
+from ..spec import MASK_CAUSAL
 from .correction import correction_loop, correction_loop_q2, fold_group
-from .mma import mma_loop, mma_loop_q2
+from .mma import mma_loop, mma_loop_q2, unit_first_key
 from .operands import (
     ACC_DTYPE,
     BAR_CORRECTION,
@@ -193,10 +196,11 @@ class AttentionKernel:
         hw_rowmax: bool = False,
         cap: int = 0,
         *,
-        causal: bool = True,
+        mask_mode: str = MASK_CAUSAL,
         sinks: bool = False,
         fixed: bool = False,
     ):
+        self.mask_mode = mask_mode  # what a row sees (compile-time; spec.MASK_MODES)
         self.sinks = (
             sinks  # the sink step where a row is completed: a kernel of its own
         )
@@ -212,7 +216,6 @@ class AttentionKernel:
         )
         self.hw_rowmax = hw_rowmax
         self.cap = cap
-        self.causal = causal  # the mask mode (a class dimension; compile-time)
 
     # ------------------------------------------------------------------ host (trace time)
     @cute.jit
@@ -254,7 +257,7 @@ class AttentionKernel:
             self.ragged,
             self.hw_rowmax,
             self.cap,
-            causal=self.causal,
+            mask_mode=self.mask_mode,
         )
         st.sinks = self.sinks
         self.st = st
@@ -568,6 +571,12 @@ class AttentionKernel:
                 for u in range(first, num_units, walk):
                     ua = 2 * u
                     ub = ua + 1
+                    # Q tile A's first key: under the causal mode B is the same request's later tokens (pair_units), so its window
+                    # starts later; under the modes whose keys are data B's rows may see earlier keys, so the pair's is the smaller
+                    key_lo = unit_first_key(st, mDesc, ua, window_left)
+                    if cutlass.const_expr(st.keys_are_data):
+                        if mDesc[(ub, F_KEY_LO)] < key_lo:
+                            key_lo = mDesc[(ub, F_KEY_LO)]
                     (
                         q_cons,
                         kv_cons,
@@ -606,6 +615,7 @@ class AttentionKernel:
                         mDesc[(ua, F_TILE_HI)],
                         mDesc[(ub, F_TILE_LO)],
                         mDesc[(ub, F_TILE_HI)],
+                        key_lo,
                         mDesc[(ua, F_KVLEN)],
                     )
             if cutlass.const_expr(not st.q2):
@@ -639,6 +649,7 @@ class AttentionKernel:
                         o_prod,
                         mDesc[(u, F_TILE_LO)],
                         mDesc[(u, F_TILE_HI)],
+                        unit_first_key(st, mDesc, u, window_left),
                         mDesc[(u, F_KVLEN)],
                     )
             cute.arch.griddepcontrol_launch_dependents()
@@ -662,6 +673,11 @@ class AttentionKernel:
                 stats_prod.advance(2 * k)
                 for u in range(first, num_units, walk):
                     uk = 2 * u + k
+                    vis_row = Int32(0)
+                    vis_table = mDesc
+                    if cutlass.const_expr(st.keys_are_data):
+                        vis_row = mDesc[(uk, F_VIS)]
+                        vis_table = mSink
                     s_cons, p_prod, stats_prod = softmax_loop(
                         st,
                         k,
@@ -684,9 +700,16 @@ class AttentionKernel:
                         mDesc[(uk, F_QLEN)],
                         mDesc[(uk, F_TILE_LO)],
                         mDesc[(uk, F_TILE_HI)],
+                        vis_table,
+                        vis_row,
                     )
             if cutlass.const_expr(not st.q2):
                 for u in range(first, num_units, walk):
+                    vis_row = Int32(0)
+                    vis_table = mDesc
+                    if cutlass.const_expr(st.keys_are_data):
+                        vis_row = mDesc[(u, F_VIS)]
+                        vis_table = mSink
                     s_cons, p_prod, stats_prod = softmax_loop(
                         st,
                         k,
@@ -709,6 +732,8 @@ class AttentionKernel:
                         mDesc[(u, F_QLEN)],
                         mDesc[(u, F_TILE_LO)],
                         mDesc[(u, F_TILE_HI)],
+                        vis_table,
+                        vis_row,
                     )
             cute.arch.griddepcontrol_launch_dependents()
         if warp_idx >= R.correction_warps[0] and warp_idx < R.mma_warp:

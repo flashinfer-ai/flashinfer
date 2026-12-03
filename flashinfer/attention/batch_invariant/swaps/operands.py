@@ -30,7 +30,7 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.tcgen05 import OperandMajorMode
 
 from ..plan import ws_row
-from ..spec import MMA_K, TILE_KEYS, tiles_per_chunk
+from ..spec import MASK_CAUSAL, MASK_NON_CAUSAL, MMA_K, TILE_KEYS, tiles_per_chunk
 from ..blocks.operands import (
     ACC_DTYPE,
     HALF,
@@ -246,6 +246,20 @@ class Roles:
     )
 
 
+SWAPS_MASK_MODES = (
+    MASK_CAUSAL,
+    MASK_NON_CAUSAL,
+)  # the mask modes of this body: a row's keys are a range given by the unit's descriptor
+
+
+def check_swaps_mask_mode(mask_mode: str) -> str:
+    if mask_mode not in SWAPS_MASK_MODES:
+        raise ValueError(
+            f"mask_mode {mask_mode!r}: the Swaps body implements {SWAPS_MASK_MODES}"
+        )
+    return mask_mode
+
+
 class GatherRoles(Roles):
     """Warp layout of the gather body: the Swaps roles (the load warp 13 and the warps 14-15 issue the K boxes) and
     ``GATHER_WARPS`` gather warps from 16. No ``setmaxnreg``: every warp keeps the launch allocation (65536 / 768 threads), which
@@ -267,11 +281,14 @@ class SwapsPlan:
         ragged: bool = False,
         cap: int = 0,
         *,
-        causal: bool = True,
+        mask_mode: str = MASK_CAUSAL,
         gather: bool = False,
     ):
         assert D in (64, 128, 256) and n_pad in N_PADS and 1 <= g <= 32, (D, n_pad, g)
-        self.causal = causal  # the mask mode (blocks/operands.StaticPlan.causal)
+        # what a row sees (blocks/operands.StaticPlan.mask_mode): the two modes whose keys follow from the request metadata; a
+        # batch of a mode whose keys are data takes the row body
+        self.mask_mode = check_swaps_mask_mode(mask_mode)
+        self.keys_are_data = False
         self.gather = gather  # the gather body (kernel.SwapsKernel)
         assert page >= 1 and (
             page <= TILE_KEYS and TILE_KEYS % page == 0 or page % TILE_KEYS == 0

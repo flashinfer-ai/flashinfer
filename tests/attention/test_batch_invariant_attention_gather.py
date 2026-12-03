@@ -239,12 +239,21 @@ def test_gather_kernel_names():
     )
     assert (
         swaps.kernel_name(
-            128, 2, 2, 8, False, 227 << 10, True, gather=True, causal=False, sinks=True
+            128,
+            2,
+            2,
+            8,
+            False,
+            227 << 10,
+            True,
+            gather=True,
+            mask_mode="non_causal",
+            sinks=True,
         )
         == "attn_swaps_d128_g2_p2_n8_ga_c227_pdl_nc_sink"
     )
     assert (
-        swaps.kernel_name(128, 1, 1, 8, gather=True, causal=False, fixed=True)
+        swaps.kernel_name(128, 1, 1, 8, gather=True, mask_mode="non_causal", fixed=True)
         == "attn_swaps_d128_g1_p1_n8_ga_nc_cg"
     )
     assert swaps.kernel_name(128, 2, 1, 8) == "attn_swaps_d128_g2_p1_n8_spr"
@@ -253,13 +262,13 @@ def test_gather_kernel_names():
     )
     flags = (False, True)
     names = {
-        swaps.kernel_name(D, 2, p, 8, gather=ga, fixed=f, sinks=s, causal=c)
+        swaps.kernel_name(D, 2, p, 8, gather=ga, fixed=f, sinks=s, mask_mode=m)
         for D in DIMS
         for p in PAGES
         for ga in flags
         for f in flags
         for s in flags
-        for c in flags
+        for m in ("causal", "non_causal")
     }
     assert len(names) == len(DIMS) * len(PAGES) * 16
     assert sum(_is_gather(n) for n in names) == len(names) // 2
@@ -639,6 +648,24 @@ def test_gather_sliding_window(D, page, window_left, launches):
     launches.same(new, old, "swaps")
     rag = run_ragged_prefill(pr, window_left=window_left, run_kw=LSE)
     launches.same(new, rag, "ragged")
+
+
+@needs_device
+@pytest.mark.parametrize("D,page", SHAPES)
+def test_gather_sliding_window_ignores_nan_pages_before_the_window(D, page, launches):
+    """NaN K and V in every page before a request's window (flashinfer#10195): the window-start tile reads keys before the window,
+    and their V rows are zeroed on the gather body and on the box path, so output and LSE keep the bits of the clean cache."""
+    kv = [1000, 1201, 2000, 601, 129, 5000]
+    pr = _problem(kv, 16, 8, D, page, seed=81)
+    for window_left in (127, 600):
+        lo = [max(0, n - 1 - window_left) for n in kv]
+        # a NaN page between the window-start tile's first key and the window's first key, in most requests
+        assert sum(x // page * page > x // 128 * 128 for x in lo) >= 4
+        bad = base._nan_before(pr, lo)
+        for body in ("gather", "swaps"):
+            want = launches.run(body, _decode, pr, window_left=window_left, **LSE)
+            got = launches.run(body, _decode, bad, window_left=window_left, **LSE)
+            launches.same(got, want, f"{body}, window {window_left}", kv)
 
 
 @needs_device
