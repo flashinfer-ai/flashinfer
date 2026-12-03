@@ -133,13 +133,15 @@ def test_dispatch_table_loads_and_matches_guard_constants():
     assert policy == serve._AUTO_MAX_TOKENS_BY_H
     assert all(h % 8 == 0 and 512 <= h <= 6144 for h in policy)
     assert policy[512] == 64
-    assert {h for h, t in policy.items() if t == 128} == {520, 576, 640}
-    assert {h for h, t in policy.items() if t == 256} == {896, 1024, 1032, 1536}
-    assert {h for h, t in policy.items() if t == 512} == {
-        2048, 2056, 2560, 2816, 3072, 3080, 3584, 3840, 4096, 4608, 5120, 6136, 6144,
+    assert {h for h, t in policy.items() if t == 256} == {
+        2056, 3080, 3840, 4608, 5888, 6136,
     }  # fmt: skip
+    assert {h for h, t in policy.items() if t == 512} == {
+        2048, 2560, 2816, 3072, 3584, 4352, 4864, 5120, 6144,
+    }  # fmt: skip
+    assert len(policy) == 16
     # measured and left out, and widths never measured
-    assert not {768, 1280, 1792, 528, 4104, 6128} & set(policy)
+    assert not {520, 768, 1024, 1536, 1792, 4096, 528, 4104, 6128} & set(policy)
 
 
 def test_unknown_backend_raises():
@@ -200,8 +202,9 @@ def _matched(y, ref, rtol=0.02, atol=0.01):
     return float(((yf - rf).abs() <= (atol + rtol * rf.abs())).float().mean().item())
 
 
-# Shape grid: the plan's launch regimes (H=512 single-warp, H=2048, H=6144
-# 12-warp, H=520 two values per thread) at small and large token counts.
+# Shape grid: the plan's launch regimes (H=512 one warp, H=2048 one-warp sum
+# with the output spread over four warps, H=6144 two warps, H=520 a row that
+# does not fill the last vector of every thread) at small and large T.
 @pytest.mark.parametrize(
     "tokens,hidden",
     [(64, 2048), (2, 2048), (16, 512), (8, 520), (64, 6144), (65, 6144)],
@@ -222,6 +225,163 @@ def test_specialized_dispatches_and_matches_stock(tokens, hidden):
     # determinism
     y2 = flashinfer.norm.rmsnorm(x, w, backend="specialized")
     assert torch.equal(y_spec, y2)
+
+
+# --------------------------------------------------------------------------
+# Bitwise equality with the incumbent CuTe DSL kernel: backend="auto" switches
+# between the two on the token count, so a row's result must not depend on
+# which one served it.
+# --------------------------------------------------------------------------
+
+_AUTO_WIDTHS = sorted(serve._AUTO_MAX_TOKENS_BY_H)
+# Explicit-backend widths outside the auto table: one- and two-warp sums,
+# rows that do not fill the last vector of every thread.
+_OTHER_WIDTHS = [520, 768, 1280, 4096, 6128]
+assert not set(_OTHER_WIDTHS) & set(_AUTO_WIDTHS)
+
+
+def _bits_equal(a, b):
+    return torch.equal(a.view(torch.int16), b.view(torch.int16))
+
+
+def _bit_inputs(tokens, hidden):
+    """bf16 inputs that stress the order of the sum of squares and the output
+    rounding: scales, activations with a few dominant channels, constant and
+    alternating rows, one large outlier, the subnormal range, squares that
+    underflow or overflow fp32, products next to bf16 rounding ties."""
+    g = torch.Generator(device="cuda").manual_seed(hidden)
+
+    def randn(*shape):
+        return torch.randn(*shape, generator=g, device="cuda")
+
+    serve_like = randn(tokens, hidden) * torch.exp(randn(tokens, 1))
+    serve_like[:, torch.randint(0, hidden, (8,), generator=g, device="cuda")] *= 40
+    alternating = torch.ones(hidden, device="cuda")
+    alternating[1::2] = -1
+    outlier = randn(tokens, hidden) * 1e-2
+    outlier[:, hidden // 3] = 3e4
+    mantissa = torch.randint(128, 256, (tokens, hidden), generator=g, device="cuda")
+    exponent = torch.randint(-3, 4, (tokens, hidden), generator=g, device="cuda")
+    cases = {
+        "normal": randn(tokens, hidden),
+        "small": randn(tokens, hidden) * 0.05,
+        "large": randn(tokens, hidden) * 30,
+        "serve": serve_like,
+        "constant": torch.ones(tokens, hidden, device="cuda") * randn(tokens, 1),
+        "alternating": alternating * (randn(tokens, 1).abs() + 0.1),
+        "outlier": outlier,
+        "subnormal": randn(tokens, hidden) * 1e-39,
+        "underflow": randn(tokens, hidden) * 1e-19,
+        "overflow": randn(tokens, hidden) * 1e25,
+        "ties": mantissa.float() / 128 * torch.exp2(exponent.float()),
+        "zeros": torch.zeros(tokens, hidden, device="cuda"),
+    }
+    weight = randn(hidden).to(torch.bfloat16)
+    weight[::7] = -0.0  # the sign of a zero weight is part of the result
+    weight[3::11] = 0.0
+    return {name: x.to(torch.bfloat16) for name, x in cases.items()}, weight
+
+
+@pytest.mark.parametrize("hidden", _AUTO_WIDTHS + _OTHER_WIDTHS)
+def test_specialized_bits_equal_the_cute_dsl_kernel(hidden):
+    """Every width of the auto table (and other widths of the explicit
+    backend): the specialized kernel returns the incumbent CuTe DSL kernel's
+    bits, for whole batches and for single rows."""
+    _sm90_or_skip(dsl=True)
+    tokens = serve._AUTO_MAX_TOKENS_BY_H.get(hidden, 64) + 1
+    inputs, w = _bit_inputs(tokens, hidden)
+    for name, x in inputs.items():
+        ref = flashinfer.norm.rmsnorm(x, w, backend="cute-dsl")
+        for rows in (tokens, tokens - 1, 3, 1):
+            y = flashinfer.norm.rmsnorm(x[:rows], w, backend="specialized")
+            assert _bits_equal(y, ref[:rows]), (name, rows)
+    stats = _rmsnorm_serve_sm90_stats()
+    assert stats["backend_dispatches"]["specialized"] == 4 * len(inputs), stats
+
+
+@pytest.mark.parametrize("enable_pdl", [None, False])
+@pytest.mark.parametrize("hidden", _AUTO_WIDTHS)
+def test_default_call_is_batch_invariant_across_the_auto_switch(hidden, enable_pdl):
+    """backend="auto" serves T <= cap on the specialized kernel and T > cap
+    on the incumbent: a row's output is bitwise the same on both sides of the
+    switch, at any batch size."""
+    _sm90_or_skip(dsl=True)
+    cap = serve._AUTO_MAX_TOKENS_BY_H[hidden]
+    inputs, w = _bit_inputs(cap + 1, hidden)
+    for name, x in inputs.items():
+        _reset_rmsnorm_serve_sm90_stats()
+        beyond = flashinfer.norm.rmsnorm(x, w, enable_pdl=enable_pdl)
+        assert _rmsnorm_serve_sm90_stats()["calls"] == 0  # the incumbent
+        for rows in (cap, cap - 1, max(cap // 2, 1), 2, 1):
+            y = flashinfer.norm.rmsnorm(x[:rows], w, enable_pdl=enable_pdl)
+            assert _bits_equal(y, beyond[:rows]), (name, rows)
+        stats = _rmsnorm_serve_sm90_stats()
+        assert stats["backend_dispatches"]["specialized"] == 5, stats
+        assert stats["calls"] == 5, stats
+
+
+@pytest.mark.parametrize("enable_pdl", [None, False])
+@pytest.mark.parametrize("hidden", [512, 2048, 6144])
+def test_graph_replay_is_bitwise_the_incumbent_across_the_switch(hidden, enable_pdl):
+    """The default call captured in a CUDA graph, behind another kernel and
+    back to back, on both sides of the token cap: replays return the
+    incumbent kernel's eager bits."""
+    _sm90_or_skip(dsl=True)
+    if hidden not in serve._AUTO_MAX_TOKENS_BY_H:
+        pytest.skip("width not on the auto table")
+    cap = serve._AUTO_MAX_TOKENS_BY_H[hidden]
+    inputs, w = _bit_inputs(cap + 1, hidden)
+    for rows, specialized in ((cap, 2), (cap + 1, 0)):
+        x = torch.empty((rows, hidden), dtype=torch.bfloat16, device="cuda")
+        mid, out_a, out_b = (torch.empty_like(x) for _ in range(3))
+
+        def body():
+            torch.mul(x, 0.5, out=mid)  # another kernel writes the input
+            flashinfer.norm.rmsnorm(mid, w, out=out_a, enable_pdl=enable_pdl)
+            flashinfer.norm.rmsnorm(mid, w, out=out_b, enable_pdl=enable_pdl)
+
+        x.copy_(inputs["normal"][:rows])
+        body()  # warm: nothing compiles under capture
+        torch.cuda.synchronize()
+        _reset_rmsnorm_serve_sm90_stats()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            body()
+        stats = _rmsnorm_serve_sm90_stats()
+        assert stats["backend_dispatches"]["specialized"] == specialized, stats
+        for name, values in inputs.items():
+            x.copy_(values[:rows])
+            out_a.zero_()
+            out_b.zero_()
+            graph.replay()
+            torch.cuda.synchronize()
+            ref = flashinfer.norm.rmsnorm(
+                mid, w, backend="cute-dsl", enable_pdl=enable_pdl
+            )
+            assert _bits_equal(out_a, ref), (name, rows)
+            assert _bits_equal(out_b, ref), (name, rows)
+
+
+def test_plan_follows_the_incumbent_row_plan():
+    """The sum of squares is accumulated by the incumbent's threads per row,
+    in its order; the plan takes that from the incumbent kernel class, and
+    the incumbent runs these widths as one CTA per row group (no cluster)."""
+    _sm90_or_skip(dsl=True)
+    import cutlass
+
+    from flashinfer.norm.kernels.rmsnorm import RMSNormKernel
+
+    for hidden in range(512, 6144 + 1, 8):
+        vec, nv, threads, vpt, sum_threads, sum_vpt = serve._plan(hidden)
+        incumbent = RMSNormKernel(cutlass.BFloat16, hidden, sm_version=90)
+        assert incumbent.cluster_n == 1
+        assert (vec, sum_threads) == (incumbent.vec_size, incumbent.threads_per_row)
+        assert sum_vpt == incumbent.num_vec_blocks
+        assert vec * nv == hidden and sum_threads in (32, 64)
+        assert (sum_vpt - 1) * sum_threads < nv <= sum_vpt * sum_threads
+        assert (vpt - 1) * threads < nv <= vpt * threads
+        if threads != sum_threads:  # output pass spread over more warps
+            assert sum_threads == 32 and threads % 32 == 0 and vpt <= 2
 
 
 def test_incompatible_captured_target_declines_specialized():
@@ -321,31 +481,38 @@ def test_auto_routes_on_allowlist_only():
         (65, 512, "auto", 0),
         (128, 512, "auto", 0),
         (256, 512, "auto", 0),
-        (128, 520, "auto", 1),
-        (256, 520, "auto", 0),
-        (128, 640, "auto", 1),
-        (129, 640, "auto", 0),
-        (256, 896, "auto", 1),
-        (257, 896, "auto", 0),
-        (256, 1024, "auto", 1),
-        (257, 1024, "auto", 0),
-        (512, 1024, "auto", 0),
-        (256, 1536, "auto", 1),
-        (257, 1536, "auto", 0),
         (512, 2048, "auto", 1),
         (513, 2048, "auto", 0),
-        (512, 3080, "auto", 1),
-        (513, 3080, "auto", 0),
-        (512, 4096, "auto", 1),
+        (256, 2056, "auto", 1),
+        (257, 2056, "auto", 0),
+        (512, 3072, "auto", 1),
+        (513, 3072, "auto", 0),
+        (256, 3080, "auto", 1),
+        (257, 3080, "auto", 0),
+        (512, 4352, "auto", 1),
+        (256, 3840, "auto", 1),
+        (257, 3840, "auto", 0),
+        (256, 4608, "auto", 1),
+        (257, 4608, "auto", 0),
+        (256, 5888, "auto", 1),
+        (257, 5888, "auto", 0),
+        (512, 5888, "auto", 0),
+        (256, 6136, "auto", 1),
+        (512, 6136, "auto", 0),
         (64, 6144, "auto", 1),
         (65, 6144, "auto", 1),
         (512, 6144, "auto", 1),
         (513, 6144, "auto", 0),
         # measured widths left out, and widths never measured
+        (1, 520, "auto", 0),
+        (128, 520, "auto", 0),
         (1, 768, "auto", 0),
         (4, 768, "auto", 0),
-        (4, 1280, "auto", 0),
+        (4, 1024, "auto", 0),
+        (4, 1536, "auto", 0),
         (4, 1792, "auto", 0),
+        (1, 4096, "auto", 0),
+        (4, 4096, "auto", 0),
         (4, 528, "auto", 0),
         (4, 4104, "auto", 0),
         (8192, 512, "auto", 0),
@@ -480,19 +647,20 @@ def test_manifest_policy_loaded_once(tmp_path, monkeypatch):
             "1024": 4,  # below the file's band
             "2048": 2,
             "2056": 4,  # off the file's step
-            "4096": 1024,  # above the compiled-in cap
-            "4104": 4,  # not a compiled-in width
+            "4096": 4,  # measured, but not a compiled-in width
+            "4104": 4,  # never measured
+            "4352": 1024,  # above the compiled-in cap
             "6144": 7,
         }
     )
-    env["hidden_band"].update(min=2048, max=6144, multiple_of=2048)
+    env["hidden_band"].update(min=2048, max=6144, multiple_of=256)
     path = tmp_path / serve._DISPATCH_FILE
     path.write_text(json.dumps(table))
     monkeypatch.setattr(resources, "files", lambda package: tmp_path)
     monkeypatch.delattr(serve, "_DISPATCH_TABLE", raising=False)
     p = _dispatch_table()
     # the package data narrows, never widens, the compiled-in envelope
-    assert p == {2048: 2, 4096: 512, 6144: 7}
+    assert p == {2048: 2, 4352: 512, 6144: 7}
     path.write_text("{}")
     assert _dispatch_table() is p
     monkeypatch.delattr(serve, "_DISPATCH_TABLE")
@@ -547,7 +715,7 @@ def test_auto_build_cooldown(monkeypatch):
         "auto: JIT build cooldown": 1,
     }
     # the cooldown is per (H, dtype, PDL mode): another width still builds
-    other, weight = _case(tokens=2, hidden=4096)
+    other, weight = _case(tokens=2, hidden=3072)
     assert serve.try_rmsnorm_serve_sm90(torch.empty_like(other), other, weight, 1e-6)
     # an explicit pin retries at once and raises on a failed build
     build.side_effect = [RuntimeError("build sentinel"), launch]
@@ -716,7 +884,7 @@ def _replay_matches_eager(body, x, replays=6):
 @pytest.mark.parametrize("enable_pdl", [None, False])
 @pytest.mark.parametrize("backend", ["auto", "specialized"])
 @pytest.mark.parametrize(
-    "tokens,hidden", [(128, 520), (4, 512), (512, 2048), (64, 6144)]
+    "tokens,hidden", [(256, 3080), (4, 512), (512, 2048), (64, 6144)]
 )
 def test_graph_of_back_to_back_calls_matches_eager(tokens, hidden, backend, enable_pdl):
     """A chain of calls in one graph, each reading the previous call's
@@ -746,11 +914,12 @@ def test_graph_of_back_to_back_calls_matches_eager(tokens, hidden, backend, enab
 
 def test_graph_capture_follows_the_auto_envelope():
     """Capture changes nothing about routing: a cell auto admits is captured
-    on the specialized kernel, one it does not admit (H=520 at T=256, slower
-    than the incumbent when replayed back to back) on the incumbent."""
+    on the specialized kernel, one it does not admit (H=512 at T=128, where
+    it only ties with the incumbent when replayed back to back) on the
+    incumbent."""
     _sm90_or_skip(dsl=True)
-    for tokens, specialized in ((128, 4), (256, 0)):
-        x, w = _case(tokens=tokens, hidden=520)
+    for tokens, specialized in ((64, 4), (128, 0)):
+        x, w = _case(tokens=tokens, hidden=512)
         out = torch.empty_like(x)
         flashinfer.norm.rmsnorm(x, w, out=out)  # warm
         torch.cuda.synchronize()
@@ -972,12 +1141,17 @@ def test_auto_caps_empty_without_an_sm90_device(monkeypatch):
     assert serve.rmsnorm_serve_auto_caps() == {}
 
 
-def test_no_sm90_process_reads_no_tensor_attribute_before_incumbent(monkeypatch):
+@pytest.mark.parametrize("enable_pdl", [None, True, False])
+def test_no_sm90_process_reads_no_tensor_attribute_before_incumbent(
+    monkeypatch, enable_pdl
+):
     """GPU-free: once the process table is empty, a default call goes
     straight to the incumbent routing — the specialized dispatch is not
     consulted and no tensor attribute is read for it (the mock input has no
     dtype or shape; device is the incumbent's own read) — and nothing is
-    attributed afterwards."""
+    attributed afterwards. The empty table is the only thing that keeps the
+    call off the dispatch: it holds for every ``enable_pdl`` value, the
+    default ``None`` included."""
     gate = Mock(side_effect=AssertionError("specialized dispatch consulted"))
     record = Mock(side_effect=AssertionError("attributed"))
     launch = Mock()
@@ -994,9 +1168,44 @@ def test_no_sm90_process_reads_no_tensor_attribute_before_incumbent(monkeypatch)
     monkeypatch.setattr(flashinfer.norm, "_record_rmsnorm_incumbent", record)
     monkeypatch.setattr(flashinfer.norm, "_use_cuda_norm", Mock(side_effect=route))
     monkeypatch.setattr(flashinfer.norm, "get_norm_module", lambda: launch)
-    flashinfer.norm._rmsnorm_impl(out, x, w, 1e-6, False)
-    launch.rmsnorm.assert_called_once_with(out, x, w, 1e-6, False)
+    monkeypatch.setattr(flashinfer.norm, "device_support_pdl", lambda device: True)
+    flashinfer.norm._rmsnorm_impl(out, x, w, 1e-6, enable_pdl)
+    launch.rmsnorm.assert_called_once_with(out, x, w, 1e-6, enable_pdl is not False)
     assert not gate.called and not record.called
+
+
+@pytest.mark.parametrize("enable_pdl", [None, True, False])
+def test_populated_process_table_consults_the_dispatch(monkeypatch, enable_pdl):
+    """GPU-free counterpart: with a populated process table the same call
+    does reach the specialized dispatch, for every ``enable_pdl`` value; a
+    width that is not in the table leaves after the one lookup, before the
+    dtype or the device is read."""
+    served = Mock(return_value=True)
+    eligible = Mock(return_value=True)
+    monkeypatch.setattr(flashinfer.norm, "_RMSNORM_SERVE_AUTO", {2048: 512})
+    monkeypatch.setattr(flashinfer.norm, "_USE_CUDA_NORM", False)
+    monkeypatch.setattr(flashinfer.norm, "_rmsnorm_serve_device_eligible", eligible)
+    monkeypatch.setattr(flashinfer.norm, "_try_rmsnorm_serve_sm90", served)
+    x = Mock(spec=["shape", "dtype", "device"])
+    x.shape, x.dtype = torch.Size((4, 2048)), torch.bfloat16
+    out, w = Mock(spec=[]), Mock(spec=[])
+    flashinfer.norm._rmsnorm_impl(out, x, w, 1e-6, enable_pdl)
+    served.assert_called_once_with(out, x, w, 1e-6, "auto", enable_pdl)
+    eligible.assert_called_once_with(x.device)
+
+    # a width that misses the table: only the shape is read before the
+    # incumbent's own routing
+    served.reset_mock()
+    eligible.reset_mock()
+    launch = Mock()
+    miss = Mock(spec=["shape", "device"])
+    miss.shape = torch.Size((4, 8192))
+    monkeypatch.setattr(flashinfer.norm, "_use_cuda_norm", lambda device: True)
+    monkeypatch.setattr(flashinfer.norm, "get_norm_module", lambda: launch)
+    monkeypatch.setattr(flashinfer.norm, "device_support_pdl", lambda device: True)
+    flashinfer.norm._rmsnorm_impl(out, miss, w, 1e-6, enable_pdl)
+    launch.rmsnorm.assert_called_once_with(out, miss, w, 1e-6, enable_pdl is not False)
+    assert not served.called and not eligible.called
 
 
 def test_process_flag_false_keeps_sm90_call_on_incumbent(monkeypatch):

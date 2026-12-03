@@ -1343,12 +1343,15 @@ def rmsnorm(
         (default) is purely a router over the named backends: it routes to
         ``"specialized"`` only on its dispatch allowlist
         (``flashinfer/rmsnorm_serve_sm90_dispatch.json``: a token cap per
-        measured hidden size, e.g. T <= 64 at H = 512, T <= 256 at
-        H = 1024 and T <= 512 at H = 2048, 4096 and 6144), and otherwise
+        measured hidden size, e.g. T <= 64 at H = 512 and T <= 512 at
+        H = 2048, 3072 and 6144), and otherwise
         between ``"cuda"`` and ``"cute-dsl"``
         by device/runtime support. A process with no SM90 device skips the
         specialized dispatch after its first call, and one table lookup on
-        the shape skips the guard for off-envelope calls.
+        the hidden size, before anything else, skips it for other widths.
+        Inside its guard the specialized kernel returns the ``"cute-dsl"``
+        kernel's bits, so the result of a default call does not depend on
+        which of the two served it, or on the batch size.
         ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` (read per call) disables
         the specialized kernel (``"auto"`` keeps the incumbent path,
         explicit ``"specialized"`` raises); ``FLASHINFER_SM90_SERVE_RMSNORM=0``
@@ -1396,23 +1399,27 @@ def _rmsnorm_impl(
         caps = _RMSNORM_SERVE_AUTO
         if caps is None:
             caps = _resolve_rmsnorm_serve_auto(input)
-        device = input.device
-        if caps and not _USE_CUDA_NORM and input.dtype is torch.bfloat16:
+        if caps:
             # Only a process with an SM90 device gets here. One table lookup
-            # on the shape keeps the specialized dispatch off the hot path
-            # for calls it can never serve (off-envelope shape or token
-            # count, other devices): such misses are not counted. The shape
-            # and device read here are reused by the incumbent path below.
+            # on the hidden size comes before anything else, so a call whose
+            # width is not on the allowlist (other models, other devices'
+            # shapes) leaves after it: such misses are not counted. The
+            # shape read here is reused by the incumbent path below.
             shape = input.shape
+            cap = caps.get(shape[-1])
             ndim = len(shape)
             if (
-                ndim == 2
-                and 0 < shape[0] <= caps.get(shape[1], 0)
-                and _rmsnorm_serve_device_eligible(device)
+                cap is not None
+                and ndim == 2
+                and 0 < shape[0] <= cap
+                and input.dtype is torch.bfloat16
+                and not _USE_CUDA_NORM
+                and _rmsnorm_serve_device_eligible(input.device)
             ):
                 if _try_rmsnorm_serve_sm90(out, input, weight, eps, "auto", enable_pdl):
                     return
                 attribute = True  # consulted and declined
+        device = input.device
         use_cuda = _use_cuda_norm(device)
     elif backend == "specialized":
         if _try_rmsnorm_serve_sm90 is None:

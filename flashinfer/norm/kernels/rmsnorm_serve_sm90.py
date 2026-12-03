@@ -27,23 +27,36 @@ of :func:`flashinfer.norm.rmsnorm` (#5667 pattern):
 - ``backend="auto"`` (the default) routes to ``"specialized"`` only on the
   dispatch allowlist (``flashinfer/rmsnorm_serve_sm90_dispatch.json``), a
   per-width token cap for the hidden sizes that were measured: T <= 64 at
-  H = 512; T <= 128 at H = 520, 576 and 640; T <= 256 at H = 896, 1024,
-  1032 and 1536;
-  T <= 512 at H = 2048, 2056, 2560, 2816, 3072, 3080, 3584, 3840, 4096,
-  4608, 5120, 6136 and 6144; otherwise among the named incumbents. Auto
-  is purely a router and carries no behavior of its own.  A process-level
-  ``{hidden: max tokens}`` table (:func:`rmsnorm_serve_auto_caps`, empty
-  without an SM90 device) lets other devices and off-envelope shapes bypass
-  the guard.
+  H = 512; T <= 256 at H = 2056, 3080, 3840, 4608, 5888 and 6136; T <= 512
+  at H = 2048, 2560, 2816, 3072, 3584, 4352, 4864, 5120 and 6144;
+  otherwise among the named incumbents. Auto is purely a router and carries
+  no behavior of its own: the specialized kernel returns the incumbent CuTe
+  DSL kernel's bits (see below), so which of the two serves a row does not
+  change the row's result.  A process-level ``{hidden: max tokens}`` table
+  (:func:`rmsnorm_serve_auto_caps`, empty without an SM90 device) lets other
+  devices and off-envelope shapes bypass the guard.
 - ``backend="cuda"`` pins the legacy CUDA JIT norm kernel and
   ``backend="cute-dsl"`` the CuTe DSL kernels — the incumbent
   implementations; an explicitly selected backend is never silently
   swapped, and unknown names raise.
 
-The kernel is a CuTe DSL kernel whose per-H plan (``_plan``) picks vector
-width, thread count and values-per-thread from H itself.  It is generic over
-16-byte-vectorizable H; the explicit backend admits H a multiple of 8 in
-[512, 6144], and ``"auto"`` the measured widths listed above.
+The kernel is a CuTe DSL kernel with one row per CTA, staged in registers.
+It is generic over 16-byte-vectorizable H; the explicit backend admits H a
+multiple of 8 in [512, 6144], and ``"auto"`` the measured widths listed
+above.
+
+Bitwise equality with the incumbent: ``"auto"`` picks between this kernel
+and the incumbent CuTe DSL kernel (``"cute-dsl"``) by token count, so the
+two must agree bit for bit or a row's output would depend on the batch it
+arrives in.  This kernel therefore repeats the incumbent's arithmetic
+exactly: the per-H plan (``_plan``) takes the incumbent's threads per row,
+each of those threads accumulates its values in the incumbent's order in
+one fused multiply-add chain, the lanes and warps are combined in the
+incumbent's order, and the mean, the eps add, the reciprocal square root and
+the output product are the incumbent's expressions.  The legacy ``"cuda"``
+kernel is not bitwise equal to either (it sums in another order); ``"auto"``
+never switches between it and this kernel, because every condition that
+makes ``"auto"`` use ``"cuda"`` also makes it decline this kernel.
 
 Kill switch: ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` (checked per call;
 shared by FlashInfer's specialized kernels) disables this kernel:
@@ -79,6 +92,7 @@ warmed, serves the call).
 """
 
 import math
+import operator
 import os
 from time import monotonic
 from typing import Optional
@@ -90,41 +104,39 @@ import cutlass.utils as cutlass_utils
 import torch
 from cutlass import Float32, Int32, const_expr
 
+from ..utils import warp_reduce
+from .rmsnorm import RMSNormKernel
+
 # Envelope of the explicit backend: the kernel's own guard relations
 # (correctness stressed up to T=8192).
 _GENERIC_H_MIN = 512
 _GENERIC_H_MAX = 6144
 _MAX_TOKENS = 8192
 # backend="auto" admits a (H, T) cell only where the default caller measured
-# not slower than the incumbent in every lens of an H100 sweep (T = 1..512 in
-# powers of two): eager wall time, eager device time, and CUDA-graph replay
-# with the calls back to back and with another kernel between them, with PDL
-# on and off. Only measured widths are listed, each with the largest T up to
-# which every sampled T passed with a margin (a T that only ties, such as
-# H=512 at T=128, is left out). Measured and left out: H = 768, 1280 and 1792
-# (slower at T = 1-2 when replayed back to back). The explicit specialist pin
-# is not restricted by this table.
+# not slower than the incumbent in every lens of an H100 sweep (27 widths,
+# T = 1..512 in powers of two): eager wall time, eager device time, and
+# CUDA-graph replay with the calls back to back and with another kernel
+# between them, with PDL on and off. Only measured widths are listed, each
+# with the largest T up to which every sampled T passed; a T at the edge that
+# only ties is left out, and so is a width that is slower at T = 1 when
+# replayed back to back (H = 520 to 1792 and 4096). The explicit specialist
+# pin is not restricted by this table.
 _AUTO_MAX_TOKENS_BY_H = {
     512: 64,
-    520: 128,
-    576: 128,
-    640: 128,
-    896: 256,
-    1024: 256,
-    1032: 256,
-    1536: 256,
     2048: 512,
-    2056: 512,
+    2056: 256,
     2560: 512,
     2816: 512,
     3072: 512,
-    3080: 512,
+    3080: 256,
     3584: 512,
-    3840: 512,
-    4096: 512,
-    4608: 512,
+    3840: 256,
+    4352: 512,
+    4608: 256,
+    4864: 512,
     5120: 512,
-    6136: 512,
+    5888: 256,
+    6136: 256,
     6144: 512,
 }
 
@@ -265,21 +277,35 @@ _TORCH2CUTE = {
     torch.float32: cutlass.Float32,
 }
 
-MAX_THREADS = 384
-MIN_VPT = 2
+# Output vectors (16 bytes each) per thread when the output pass is spread
+# over more threads than the sum, and the sum-chain length from which it is.
+_SPREAD_VPT = 2
+_SPREAD_MIN_SUM_VPT = 8
 
 
-def _plan(h, max_threads=MAX_THREADS):
+def _plan(h):
+    """Launch plan for hidden size ``h``: ``(vec, nv, threads, vpt,
+    sum_threads, sum_vpt)``.
+
+    The sum of squares is accumulated in the incumbent CuTe DSL kernel's
+    order, which is what makes the output bitwise equal to the incumbent's:
+    ``sum_threads`` is the incumbent's threads per row (one warp up to
+    H = 3072, two above) and ``sum_vpt`` its 16-byte vectors per thread.
+    By default the same threads also do the output pass (``threads ==
+    sum_threads``). Where the sum fits one warp whose threads would hold
+    ``_SPREAD_MIN_SUM_VPT`` or more vectors each (H from about 2000 to 3072),
+    the output pass is spread over ``threads`` threads of ``_SPREAD_VPT``
+    vectors each, which measured faster there and not elsewhere.
+    """
     vec = math.gcd(h, 8)
     nv = h // vec
-    threads = min(max_threads, max(32, ((nv + 31) // 32) * 32))
-    for cand in (384, 256, 192, 128, 96, 64, 32):
-        if cand <= max_threads and nv % cand == 0 and nv // cand >= MIN_VPT:
-            threads = cand
-            break
+    sum_threads = RMSNormKernel._compute_threads_per_row(h)
+    sum_vpt = (nv + sum_threads - 1) // sum_threads
+    threads = sum_threads
+    if sum_threads == 32 and sum_vpt >= _SPREAD_MIN_SUM_VPT:
+        threads = ((nv + _SPREAD_VPT - 1) // _SPREAD_VPT + 31) // 32 * 32
     vpt = (nv + threads - 1) // threads
-    exact = vpt * threads == nv
-    return vec, nv, threads, vpt, exact
+    return vec, nv, threads, vpt, sum_threads, sum_vpt
 
 
 @cute.kernel
@@ -288,13 +314,13 @@ def _rmsnorm_kernel(
     wv: cute.Tensor,
     ov: cute.Tensor,
     eps: Float32,
+    H: cutlass.Constexpr,
     VEC: cutlass.Constexpr,
+    NV: cutlass.Constexpr,
     THREADS: cutlass.Constexpr,
     VPT: cutlass.Constexpr,
-    NV: cutlass.Constexpr,
-    NWARP: cutlass.Constexpr,
-    INV_H: cutlass.Constexpr,
-    EXACT: cutlass.Constexpr,
+    SUM_THREADS: cutlass.Constexpr,
+    SUM_VPT: cutlass.Constexpr,
     PDL: cutlass.Constexpr,
 ):
     tidx, _, _ = cute.arch.thread_idx()
@@ -305,6 +331,13 @@ def _rmsnorm_kernel(
     if const_expr(PDL):
         cute.arch.griddepcontrol_wait()
 
+    EXACT = VPT * THREADS == NV
+    SUM_EXACT = SUM_VPT * SUM_THREADS == NV
+    SUM_WARPS = SUM_THREADS // 32
+    # With THREADS == SUM_THREADS a thread's output share is its chain.
+    SPLIT = THREADS != SUM_THREADS
+
+    # Each thread's share of the row for the output pass.
     idxs = []
     frx = []
     for j in cutlass.range_constexpr(VPT):
@@ -323,65 +356,80 @@ def _rmsnorm_kernel(
         cute.autovec_copy(wsrc, wf)
         frw.append(wf)
 
-    acc = Float32(0.0)
-    frxf = []
-    for j in cutlass.range_constexpr(VPT):
-        xf = frx[j].load().to(Float32)
-        frxf.append(xf)
-        sum0 = Float32(0.0)
-        sum1 = Float32(0.0)
-        for k in cutlass.range_constexpr(VEC):
-            if const_expr(k % 2 == 0):
-                sum0 = cute.fma(xf[k], xf[k], sum0)
-            else:
-                sum1 = cute.fma(xf[k], xf[k], sum1)
-        part = sum0 + sum1
-        if const_expr(EXACT):
-            acc = acc + part
-        else:
-            acc = acc + (part if idxs[j][0] < NV else Float32(0.0))
-
-    total = cute.arch.warp_reduction_sum(acc)
-    if const_expr(NWARP > 1):
+    # Sum of squares, bit for bit the incumbent kernel's. Its row is covered
+    # by SUM_THREADS threads; thread t folds vectors t, t + SUM_THREADS, ...
+    # element by element in ascending order into one fused multiply-add
+    # chain that starts from zero (a vector past the end of the row leaves
+    # the chain unchanged), a warp combines its lanes with the incumbent's
+    # butterfly, and two warps add their sums. Floating-point addition is
+    # not associative, so a chain cannot be split over more threads: when
+    # the output pass uses more threads than the sum, the first SUM_THREADS
+    # threads also read the vectors of their chain and the rest wait.
+    total = Float32(0.0)
+    if const_expr(SPLIT or SUM_WARPS > 1):
         smem = cutlass_utils.SmemAllocator()
+        red = smem.allocate_tensor(
+            Float32, cute.make_layout(SUM_WARPS), byte_alignment=4
+        )
+        # warp_idx() is a warp-wide shuffle: every lane must execute it.
         lane = cute.arch.lane_idx()
         warp = cute.arch.warp_idx()
-        if const_expr(NWARP <= 12):
-            red = smem.allocate_tensor(
-                Float32, cute.make_layout(NWARP), byte_alignment=4
-            )
+    if const_expr(SPLIT):
+        if tidx < SUM_THREADS:
+            acc = Float32(0.0)
+            for j in cutlass.range_constexpr(SUM_VPT):
+                cidx = Int32(j * SUM_THREADS) + tidx
+                if const_expr(SUM_EXACT):
+                    csrc = xv[(bidx, cidx, None)]
+                else:
+                    csrc = xv[(bidx, cidx if cidx < NV else Int32(0), None)]
+                cf = cute.make_fragment_like(csrc)
+                cute.autovec_copy(csrc, cf)
+                cx = cf.load().to(Float32)
+                nxt = acc
+                for k in cutlass.range_constexpr(VEC):
+                    nxt = cute.fma(cx[k], cx[k], nxt)
+                if const_expr(SUM_EXACT):
+                    acc = nxt
+                else:
+                    acc = nxt if cidx < NV else acc
+            wsum = warp_reduce(acc, operator.add)
             if lane == 0:
-                red[warp] = total
-            cute.arch.barrier()
-            if const_expr(NWARP == 12):
-                s01 = red[0] + red[1]
-                s23 = red[2] + red[3]
-                s45 = red[4] + red[5]
-                s67 = red[6] + red[7]
-                s89 = red[8] + red[9]
-                sab = red[10] + red[11]
-                total = ((s01 + s23) + (s45 + s67)) + (s89 + sab)
+                red[warp] = wsum
+    else:
+        acc = Float32(0.0)
+        for j in cutlass.range_constexpr(VPT):
+            cx = frx[j].load().to(Float32)
+            nxt = acc
+            for k in cutlass.range_constexpr(VEC):
+                nxt = cute.fma(cx[k], cx[k], nxt)
+            if const_expr(EXACT):
+                acc = nxt
             else:
-                total = red[0]
-                for k in cutlass.range_constexpr(1, NWARP):
-                    total = total + red[k]
-        else:
-            red = smem.allocate_tensor(Float32, cute.make_layout(32), byte_alignment=4)
+                acc = nxt if idxs[j][0] < NV else acc
+        total = warp_reduce(acc, operator.add)
+        if const_expr(SUM_WARPS > 1):
             if lane == 0:
                 red[warp] = total
-            if const_expr(NWARP < 32):
-                if tidx < Int32(32 - NWARP):
-                    red[Int32(NWARP) + tidx] = Float32(0.0)
-            cute.arch.barrier()
-            total = cute.arch.warp_reduction_sum(red[lane])
+    if const_expr(SPLIT or SUM_WARPS > 1):
+        cute.arch.barrier()
+        total = red[0]
+        for k in cutlass.range_constexpr(1, SUM_WARPS):
+            total = total + red[k]
 
-    rstd = cute.math.rsqrt(total * Float32(INV_H) + eps, fastmath=True)
+    # The incumbent's expressions, term for term, so the compiler makes the
+    # same choices (a power-of-two H turns the division and the eps add into
+    # one fused multiply-add in both): divide by H, add eps, approximate
+    # rsqrt, then (x * rstd) * (weight + 0); adding zero turns a -0 weight
+    # into +0, as the incumbent's weight bias does.
+    mean_sq = total / Float32(H)
+    rstd = cute.math.rsqrt(mean_sq + eps, fastmath=True)
 
     for j in cutlass.range_constexpr(VPT):
-        xf = frxf[j]
+        xf = frx[j].load().to(Float32)
         wf = frw[j].load().to(Float32)
         fo = cute.make_fragment_like(frx[j])
-        fo.store((xf * rstd * wf).to(fo.element_type))
+        fo.store((xf * rstd * (wf + Float32(0.0))).to(fo.element_type))
         if const_expr(EXACT):
             cute.autovec_copy(fo, ov[(bidx, idxs[j][1], None)])
         else:
@@ -405,10 +453,11 @@ def _rmsnorm_host(
     stream: cuda.CUstream,
     H: cutlass.Constexpr,
     VEC: cutlass.Constexpr,
+    NV: cutlass.Constexpr,
     THREADS: cutlass.Constexpr,
     VPT: cutlass.Constexpr,
-    NV: cutlass.Constexpr,
-    EXACT: cutlass.Constexpr,
+    SUM_THREADS: cutlass.Constexpr,
+    SUM_VPT: cutlass.Constexpr,
     PDL: cutlass.Constexpr,
 ):
     t = mX.shape[0]
@@ -419,13 +468,12 @@ def _rmsnorm_host(
         mO.iterator, cute.make_layout((t, NV, VEC), stride=(H, VEC, 1))
     )
     wv = cute.make_tensor(mW.iterator, cute.make_layout((NV, VEC), stride=(VEC, 1)))
-    nwarp = THREADS // 32
     _rmsnorm_kernel(
-        xv, wv, ov, eps, VEC, THREADS, VPT, NV, nwarp, 1.0 / H, EXACT, PDL
+        xv, wv, ov, eps, H, VEC, NV, THREADS, VPT, SUM_THREADS, SUM_VPT, PDL
     ).launch(
         grid=[t, 1, 1],
         block=[THREADS, 1, 1],
-        smem=128 if nwarp > 1 else 0,
+        smem=4 * (SUM_THREADS // 32) if THREADS > 32 else 0,
         stream=stream,
         use_pdl=PDL,
     )
@@ -437,7 +485,7 @@ _COMPILED: dict = {}
 
 def _build(h, torch_dtype, pdl):
     dt = _TORCH2CUTE[torch_dtype]
-    vec, nv, threads, vpt, exact = _plan(h)
+    vec, nv, threads, vpt, sum_threads, sum_vpt = _plan(h)
     batch = cute.sym_int()
     align = min(16, (vec * dt.width) // 8)
     fx = cute.runtime.make_fake_tensor(
@@ -456,10 +504,11 @@ def _build(h, torch_dtype, pdl):
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         h,
         vec,
+        nv,
         threads,
         vpt,
-        nv,
-        exact,
+        sum_threads,
+        sum_vpt,
         pdl,
         options="--enable-tvm-ffi",
     )
