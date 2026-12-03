@@ -5,7 +5,9 @@
 :func:`nvfp4_quantize_batch_invariant` is what :func:`flashinfer.nvfp4_quantize` runs under ``batch_invariant=True``
 (``backend="auto"``): the per-tensor class ``nvfp4.quant`` (the global scale is an input) or, with
 ``per_token_activation=True``, the per-token class ``nvfp4.quant.pertoken`` (the global scale is derived per row and
-returned), with FlashInfer's output contract: ``fp4`` a ``uint8`` tensor of shape ``(*a.shape[:-1], K / 2)`` (two e2m1
+returned) -- or, with an explicit ``nvfp4_4over6=NVFP44Over6Config(...)``, the 4over6 class of that recipe
+(``nvfp4.quant.4over6.<mae|mse>``, per token ``nvfp4.quant.4over6.<mae|mse>.pertoken.e4m3max<448|256>``) -- with
+FlashInfer's output contract: ``fp4`` a ``uint8`` tensor of shape ``(*a.shape[:-1], K / 2)`` (two e2m1
 codes per byte, element ``2j`` in the low nibble), ``sf`` the ``uint8`` e4m3 block scales of the chosen ``SfLayout`` as
 a ``(rows, padded columns)`` view (rows padded to 128 / 8 for the swizzled layouts, columns to 4; no padding for the linear
 layout) and, per token, the fp32 per-row scale. ``do_shuffle`` applies FlashInfer's own host-side row shuffles to the
@@ -24,6 +26,7 @@ import torch
 
 from ..const_tensor import const_fill
 from ..support import check_device, unsupported
+from .classes import err_mode_name
 from .layout import padded_sf_cols, padded_sf_rows, sf_numel
 from .mx_api import (
     CLASS_MXFP4,
@@ -64,27 +67,33 @@ def _compiled_kernel(*key, **kwargs):
 
 def recipe_of(nvfp4_4over6, cls: str) -> Optional[Recipe]:
     """The 4over6 recipe of a call: ``None`` (the plain classes), a :class:`nvfp4_spec.Recipe`, or FlashInfer's resolved
-    ``NVFP44Over6Config`` by its fields (``err_mode`` an enum or a string, ``e4m3_max``, ``err_use_fast_math``). The
-    fast-math error evaluation (fp16 candidate decoding) is not a class and raises, as the fast-math quantization does."""
+    ``NVFP44Over6Config`` by its fields (``err_mode`` an enum member or a string, ``e4m3_max``, ``err_use_fast_math``).
+    The three fields must be present: an object without one is refused, never completed with a default (a recipe type
+    that renamed a field would otherwise run another class silently). The fast-math error evaluation (fp16 candidate
+    decoding) is not a class and raises, as the fast-math quantization does."""
     if nvfp4_4over6 is None:
         return None
     if isinstance(nvfp4_4over6, Recipe):
         return nvfp4_4over6
-    if getattr(nvfp4_4over6, "err_use_fast_math", False):
+    missing = [
+        f
+        for f in ("err_mode", "e4m3_max", "err_use_fast_math")
+        if not hasattr(nvfp4_4over6, f)
+    ]
+    if missing:
+        raise unsupported(
+            cls,
+            f"the 4over6 recipe object {nvfp4_4over6!r} (no {', '.join(missing)})",
+            "a Recipe or NVFP44Over6Config (err_mode, e4m3_max, err_use_fast_math)",
+        )
+    if nvfp4_4over6.err_use_fast_math:
         raise unsupported(
             cls,
             "the 4over6 recipe with err_use_fast_math=True",
             "err_use_fast_math=False: the exact error evaluation (fp16 candidate decoding is approximate arithmetic)",
         )
-    mode = getattr(nvfp4_4over6, "err_mode", None)
-    if mode is None:
-        raise unsupported(
-            cls,
-            f"the 4over6 recipe object {nvfp4_4over6!r}",
-            "a Recipe or NVFP44Over6Config (err_mode, e4m3_max, err_use_fast_math)",
-        )
-    mode = str(getattr(mode, "name", mode)).lower()
-    e4m3_max = int(getattr(nvfp4_4over6, "e4m3_max", 448))
+    mode = err_mode_name(nvfp4_4over6.err_mode)
+    e4m3_max = nvfp4_4over6.e4m3_max
     if mode not in ("mae", "mse") or e4m3_max not in (448, 256):
         raise unsupported(
             cls,
@@ -98,7 +107,9 @@ def _check_per_token_scale_pairing(a_global_sf, recipe: Recipe) -> None:
     """The per-token global scale of a 4over6 class is the pure function ``1 / (6 e4m3_max)`` of the recipe; a host value
     (a Python scalar or a CPU tensor: readable without a device synchronization) that contradicts it is refused, as the
     operator's wrapper refuses it (``_check_per_token_global_scale``, the same relative tolerance): the row would be scaled
-    with one clamp and the candidates scored with the other."""
+    with one clamp and the candidates scored with the other. A NaN host value is refused too. A DEVICE tensor is not read
+    (reading it would synchronize the device and break CUDA-graph capture): it is taken as given, and the kernel evaluates
+    the class's term at that value -- the caller keeps it paired with the recipe (``make_nvfp4_global_scale``)."""
     from ...quantization.nvfp4_quantization_utils import NVFP4_PER_TOKEN_SCALE_RTOL
 
     if isinstance(a_global_sf, torch.Tensor):
@@ -106,7 +117,9 @@ def _check_per_token_scale_pairing(a_global_sf, recipe: Recipe) -> None:
             return
     value = float(a_global_sf)
     expected = 1.0 / (6.0 * recipe.e4m3_max)
-    if abs(value - expected) > NVFP4_PER_TOKEN_SCALE_RTOL * expected:
+    if (
+        not abs(value - expected) <= NVFP4_PER_TOKEN_SCALE_RTOL * expected
+    ):  # a NaN fails the comparison
         raise ValueError(
             f"a_global_sf={value!r} does not match the requested NVFP4 4over6 recipe (e4m3_max={recipe.e4m3_max}), which "
             f"implies a_global_sf={expected!r} (1 / (6 e4m3_max)). Build the scale from the same recipe: "
@@ -244,11 +257,24 @@ def nvfp4_quantize_batch_invariant(
     *,
     config: Optional[QuantConfig] = None,
     sm_count: Optional[int] = None,
+    nvfp4_4over6_is_explicit: bool = True,
 ):
     """``flashinfer.nvfp4_quantize(a, a_global_sf, ..., backend="auto", batch_invariant=True)``: the class
     ``nvfp4.quant`` (``per_token_activation=False``: the global scale is the input ``a_global_sf``, a host float or a
     1-element fp32 device tensor) or ``nvfp4.quant.pertoken`` (``True``: ``a_global_sf`` is the inverse base scale, the
     row's global scale is derived from its amax and returned as the fp32 per-token scale).
+
+    ``nvfp4_4over6`` (an ``NVFP44Over6Config`` with ``err_use_fast_math=False``, or a :class:`nvfp4_spec.Recipe`) selects
+    the 4over6 class of that recipe instead: per tensor ``nvfp4.quant.4over6.mae`` / ``.mse``
+    (``fingerprint("nvfp4_quantize_4over6", err_mode=)``; the e4m3 clamp is not in their term), per token
+    ``nvfp4.quant.4over6.<mode>.pertoken.e4m3max448`` / ``256``
+    (``fingerprint("nvfp4_quantize_4over6_per_token", err_mode=, e4m3_max=, K=)``): six classes, none of them the plain
+    ones. The class is selected by the call's arguments only: ``nvfp4_4over6_is_explicit=False`` -- what the public entry
+    passes when the recipe came from the ``FLASHINFER_NVFP4_4OVER6*`` environment and not from its ``nvfp4_4over6``
+    argument -- is refused, so an environment variable never changes which class (which bits) a call computes. Per token
+    the global scale the recipe implies is ``1 / (6 e4m3_max)`` (``make_nvfp4_global_scale(...,
+    nvfp4_4over6_config=)``): a host value that contradicts it is refused; a device tensor is not read and is taken as
+    given.
 
     FlashInfer's contract is reproduced: ``fp4`` a ``uint8`` tensor ``(*a.shape[:-1], K / 2)``; ``sf`` the ``uint8``
     scales of ``sfLayout`` (``SfLayout.layout_128x4``: rows padded to 128 and columns to 4; ``layout_8x4``: rows to 8,
@@ -260,12 +286,20 @@ def nvfp4_quantize_batch_invariant(
 
     Raises :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError` for any input outside the class: a dtype
     other than bf16 / f16 / fp32, ``K`` not a multiple of 16 or a row beyond the enumerated space, ``sf_vec_size != 16``,
-    a 4over6 recipe with ``err_use_fast_math=True`` (approximate arithmetic: not a class), ``expanded_idx_to_permuted_idx``
-    (the MoE row map), ``out_scale`` (folded into the per-token scale by other backends), a layout outside the three,
-    device, architecture; it never falls back. A per-token 4over6 call whose host global scale contradicts the recipe's
-    ``e4m3_max`` raises ``ValueError`` as the operator does; a forced ``config`` outside the 4over6 space raises ``ValueError``."""
+    a 4over6 recipe with ``err_use_fast_math=True`` (approximate arithmetic: not a class) or enabled only through the
+    environment, ``expanded_idx_to_permuted_idx`` (the MoE row map), ``out_scale`` (folded into the per-token scale by
+    other backends), a layout outside the three, device, architecture; it never falls back. A per-token 4over6 call whose
+    host global scale contradicts the recipe's ``e4m3_max`` (or is NaN) raises ``ValueError`` as the operator does; a
+    forced ``config`` outside the 4over6 space raises ``ValueError``."""
     cls = CLASS_NVFP4 + (".pertoken" if per_token_activation else "")
     check_device(a.device, cls, NVFP4_QUANT_ARCHS)
+    if nvfp4_4over6 is not None and not nvfp4_4over6_is_explicit:
+        raise unsupported(
+            cls,
+            "an NVFP4 4over6 recipe enabled only through the FLASHINFER_NVFP4_4OVER6 environment",
+            "an explicit nvfp4_4over6=NVFP44Over6Config(...) for a 4over6 class, or nvfp4_4over6=None for this one: the "
+            "class is selected by the call's arguments, never by the environment",
+        )
     recipe = recipe_of(nvfp4_4over6, cls)
     if recipe is not None:
         cls = Variant(per_token_activation, recipe).class_name
@@ -415,6 +449,7 @@ def fp4_quantize_batch_invariant(
     is_global_scale_inversed: bool,
     enable_pdl: Optional[bool],
     nvfp4_4over6_config,
+    nvfp4_4over6_is_explicit: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """``flashinfer.fp4_quantize(..., backend="auto", batch_invariant=True)``, the entry point behind
     :func:`flashinfer.nvfp4_quantize` and :func:`flashinfer.mxfp4_quantize`: the per-tensor NVFP4 class for
@@ -423,7 +458,10 @@ def fp4_quantize_batch_invariant(
     ``(rows, columns)`` view (the padded columns of the swizzled layouts, ``K / sf_vec_size`` for the linear one); a
     column-major input is quantized as the transpose of its row-major view and the outputs are transposed back, as the
     entry point does; ``global_scale`` None is the scale 1.0; ``is_global_scale_inversed`` gives the class
-    ``1 / global_scale`` by one correctly rounded fp32 division. Any other recipe, an fp8 input or a 4over6 recipe raises
+    ``1 / global_scale`` by one correctly rounded fp32 division. An explicit NVFP4 4over6 recipe
+    (``nvfp4_4over6_config``, ``err_use_fast_math=False``) runs the per-tensor 4over6 class of its error mode
+    (``nvfp4.quant.4over6.mae`` / ``.mse``). Any other recipe, an fp8 input, a 4over6 recipe with the MXFP4 parameters, with
+    ``err_use_fast_math=True`` or enabled only through the environment (``nvfp4_4over6_is_explicit=False``) raises
     :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`; nothing falls back."""
 
     is_nvfp4 = sf_vec_size == BLOCK and not sf_use_ue8m0
@@ -460,7 +498,12 @@ def fp4_quantize_batch_invariant(
         else:
             gs = global_scale
         codes, sf = nvfp4_quantize_batch_invariant(
-            x, gs, layout, enable_pdl=bool(enable_pdl), nvfp4_4over6=nvfp4_4over6_config
+            x,
+            gs,
+            layout,
+            enable_pdl=bool(enable_pdl),
+            nvfp4_4over6=nvfp4_4over6_config,
+            nvfp4_4over6_is_explicit=nvfp4_4over6_is_explicit,
         )
     K = int(x.shape[-1])
     cols = (

@@ -620,7 +620,21 @@ class NvFP4QuantKernel:
         g = mG[0]
         ramax = None
         if cutlass.const_expr(self.variant.per_token):
-            ramax = canon.run(self.plan, dict(state), nxt, peers, fp)
+            rstate = dict(state)
+            if cutlass.const_expr(self.recipe is not None):
+                # The 4over6 row chain tells a zero row maximum (the zero rule: +0) from a NaN one, so a block slot
+                # beyond the row's blocks (the bucket's padding, zero-filled) must not enter the row maximum as +0:
+                # ``fmaxc`` drops a NaN operand, and an all-NaN row would read 0. Such a slot carries NaN instead --
+                # the combine returns its other operand unchanged, a NaN included -- so the row maximum is the tree
+                # over the row's own blocks on every input. (The plain per-token chain gives one scale for a zero and
+                # for a NaN row maximum, so its kernels keep the zero fill.)
+                for kk in cutlass.range_constexpr(bpt):
+                    key = self._key_for(kk)
+                    blk_r = self.plan.digit_value("blk", coords, key)
+                    rstate[key] = _select(
+                        Int32(blk_r) < nb, Float32(rstate[key]), Float32(float("nan"))
+                    )
+            ramax = canon.run(self.plan, rstate, nxt, peers, fp)
             if cutlass.const_expr(self.recipe is not None):
                 g, pts = row_scale_chain_4over6(fp, ramax, g)
             else:

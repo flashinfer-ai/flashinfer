@@ -28,6 +28,7 @@ from flashinfer.batch_invariant.quantization.nvfp4_api import (
     NVFP4_QUANT_ARCHS,
     nvfp4_quantize_batch_invariant,
     nvfp4_quantize_rows,
+    recipe_of,
 )
 from tests.quantization.test_helpers.batch_invariant_quant import (
     FI_LAYOUTS,
@@ -929,8 +930,9 @@ def test_4over6_determinism_graph_replay_and_batch_invariance(per_token, recipe)
 @needs_device
 def test_4over6_zero_rule_and_unsupported_forms():
     """A block of amax 0 (zeros, -0) gives the scale byte 0 and +0 codes; a zero row per token gives the per-token scale 0
-    (the plain classes keep the -0 codes and give 1); ``err_use_fast_math=True`` raises BatchInvariantUnsupportedError
-    (approximate arithmetic), as does a 4over6 recipe on the MXFP4 class of ``fp4_quantize``."""
+    (the plain classes keep the -0 codes and give ``1 / FLT_MAX``); ``err_use_fast_math=True`` raises
+    BatchInvariantUnsupportedError (approximate arithmetic) through both public entries, as does a 4over6 recipe on the
+    MXFP4 class of ``fp4_quantize``; a per-token host scale that contradicts the recipe, or is NaN, raises ValueError."""
     from flashinfer.quantization.nvfp4_quantization_utils import NVFP44Over6Config
 
     x = adversarial_inputs(8, 256, torch.bfloat16, seed=9)
@@ -954,10 +956,29 @@ def test_4over6_zero_rule_and_unsupported_forms():
             nvfp4_4over6=NVFP44Over6Config(err_use_fast_math=True),
             batch_invariant=True,
         )
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="fast_math"):
+        flashinfer.fp4_quantize(
+            x,
+            None,
+            16,
+            False,
+            nvfp4_4over6=NVFP44Over6Config(err_use_fast_math=True),
+            batch_invariant=True,
+        )
     with pytest.raises((bi.BatchInvariantUnsupportedError, ValueError), match="4over6"):
         flashinfer.fp4_quantize(
             x, None, 32, True, nvfp4_4over6=NVFP44Over6Config(), batch_invariant=True
         )
+    # a NaN host scale fails the pairing check (a comparison with NaN is false: the check is written to refuse it)
+    for nan in (float("nan"), torch.tensor([float("nan")], dtype=torch.float32)):
+        with pytest.raises(ValueError, match="does not match"):
+            flashinfer.nvfp4_quantize(
+                x,
+                nan,
+                per_token_activation=True,
+                nvfp4_4over6=NVFP44Over6Config(err_use_fast_math=False),
+                batch_invariant=True,
+            )
     # a per-token host scale that contradicts the recipe's e4m3_max (the operator's wrapper refuses it the same way)
     for e4m3_max, wrong in ((448, 1.0 / (6 * 256)), (256, 1.0 / (6 * 448))):
         with pytest.raises(ValueError, match="does not match"):
@@ -1001,19 +1022,292 @@ def test_4over6_zero_rule_and_unsupported_forms():
         )
 
 
+def test_4over6_fingerprints_take_the_config_enum_and_a_recipe_object_fails_closed():
+    """``NVFP44Over6Config`` normalises ``err_mode`` to an ``IntEnum`` whose ``str()`` is its value on Python 3.11+: the
+    fingerprints read the member's name, as ``recipe_of`` does. The per-tensor classes are one class (one kernel) for both
+    e4m3 clamps, the per-token ones two. A recipe object without one of its three fields is refused, never completed with
+    a default."""
+    from flashinfer.quantization.nvfp4_quantization_utils import NVFP44Over6Config
+
+    for mode in ("mae", "mse"):
+        cfg = NVFP44Over6Config(
+            err_mode=mode.upper(), e4m3_max=256, err_use_fast_math=False
+        )
+        assert not isinstance(cfg.err_mode, str)
+        assert bi.fingerprint(
+            "nvfp4_quantize_4over6", err_mode=cfg.err_mode
+        ) == bi.fingerprint("nvfp4_quantize_4over6", err_mode=mode)
+        assert bi.fingerprint(
+            "nvfp4_quantize_4over6_per_token",
+            err_mode=cfg.err_mode,
+            e4m3_max=cfg.e4m3_max,
+            K=1024,
+        ) == bi.fingerprint(
+            "nvfp4_quantize_4over6_per_token", err_mode=mode, e4m3_max=256, K=1024
+        )
+        assert recipe_of(cfg, "nvfp4.quant") == S.Recipe(mode, 256)
+        assert S.Variant(False, S.Recipe(mode, 256)) == S.Variant(
+            False, S.Recipe(mode, 448)
+        )
+        assert S.Variant(True, S.Recipe(mode, 256)) != S.Variant(
+            True, S.Recipe(mode, 448)
+        )
+        assert (
+            S.Variant(False, S.Recipe(mode, 256)).name
+            == S.Variant(False, S.Recipe(mode, 448)).name
+        )
+    assert recipe_of(None, "nvfp4.quant") is None
+
+    class NoClamp:
+        err_mode, err_use_fast_math = "MAE", False
+
+    class NoFastMath:
+        err_mode, e4m3_max = "MAE", 448
+
+    class NoMode:
+        e4m3_max, err_use_fast_math = 448, False
+
+    for obj in (NoClamp(), NoFastMath(), NoMode(), object()):
+        with pytest.raises(
+            bi.BatchInvariantUnsupportedError, match="4over6 recipe object"
+        ):
+            recipe_of(obj, "nvfp4.quant")
+
+    class OtherClamp:
+        err_mode, e4m3_max, err_use_fast_math = "MAE", 300, False
+
+    class OtherMode:
+        err_mode, e4m3_max, err_use_fast_math = "RMS", 448, False
+
+    for obj in (OtherClamp(), OtherMode()):
+        with pytest.raises(bi.BatchInvariantUnsupportedError, match="4over6 recipe"):
+            recipe_of(obj, "nvfp4.quant")
+
+
+def test_4over6_dispatcher_covers_the_admitted_row_lengths_and_the_smem_bound():
+    """The public entry admits every ``K`` that is a multiple of 16 with at most 128 KiB per row: the 4over6 dispatcher
+    returns a member of the 4over6 space for each (no ``ValueError`` of the closed form can reach a caller). And the
+    shared memory a 4over6 kernel asks for -- per token the reconstruction table, 64 bytes per thread, plus the row-amax
+    exchange -- stays under the 48 KiB a CTA has without an opt-in, over the whole space of every block bucket."""
+    for eb in (2, 4):
+        bound = 131072 // eb
+        ks = list(range(16, 4097, 16)) + list(range(4096, bound + 1, 1024))
+        for K in ks:
+            for pt in (False, True):
+                for M, sm, layout in (
+                    (1, 148, "128x4"),
+                    (4096, 204, "128x4"),
+                    (1 << 17, 224, "128x4"),
+                    (64, 152, "linear"),
+                ):
+                    cfg = C.default_config(
+                        K, M, eb, pt, sm, layout, recipe=S.Recipe("mse", 256)
+                    )
+                    assert cfg.elems_per_thread == BLOCK, (K, eb, pt, M, cfg.describe())
+    pytest.importorskip("cutlass")
+    from flashinfer.batch_invariant.fp_interface.cute import get_cutlass_dtype
+    from flashinfer.batch_invariant.quantization.nvfp4_kernel import NvFP4QuantKernel
+
+    worst = 0
+    for ds, eb in (("bf16", 2), ("f32", 4)):
+        dtype = get_cutlass_dtype(ds)
+        Kbp = 1
+        while Kbp * BLOCK * eb <= 131072:
+            K = Kbp * BLOCK
+            for pt in (False, True):
+                v = S.Variant(pt, S.Recipe("mae", 256))
+                for cfg in C.valid_configs_4over6(K, eb, pt):
+                    k = NvFP4QuantKernel(dtype, cfg.bucket(K), cfg, v, "128x4")
+                    assert k.lut_words == (
+                        16 * k.num_threads if pt and cfg.mode != "tile" else 0
+                    )
+                    assert k._smem_bytes() <= 48 * 1024, (
+                        cfg.describe(),
+                        K,
+                        k._smem_bytes(),
+                    )
+                    worst = max(worst, k._smem_bytes())
+            Kbp *= 2
+    assert worst == 512 * 64 + 2048  # 512 threads: the table 32 KiB, the exchange 2 KiB
+
+
+def _special_rows(M, K, dtype, seed, max_row=True):
+    """``adversarial_inputs`` (zero rows and blocks, -0, tiny rows, infinities, the dtype's maximum, subnormals) plus,
+    from row 8: an all-NaN row, a row with one NaN element, a row whose LAST block is NaN, an all -0 row and a constant row
+    (both candidates reconstruct it exactly: a tie, which keeps the "6" candidate). ``max_row=False`` replaces the row of
+    the dtype's maximum by an ordinary large one (a per-tensor global scale built from that maximum is near ``FLT_MIN``)."""
+    assert M >= 13
+    x = adversarial_inputs(M, K, dtype, seed=seed).cpu().float()
+    if not max_row:
+        x[7] = x[0] * 1024.0
+    x[8] = float("nan")
+    x[9, 5] = float("nan")
+    x[10, K - BLOCK :] = float("nan")
+    x[11] = -0.0
+    x[12] = 0.75
+    return x.to(dtype).cuda()
+
+
 @needs_device
-@pytest.mark.parametrize("recipe", RECIPES, ids=_rid)
+@pytest.mark.parametrize(
+    "recipe", RECIPES + [S.Recipe("mse", 256)], ids=_rid
+)  # incl. mse at the 256 clamp
+@pytest.mark.parametrize("per_token", [False, True])
+def test_4over6_special_rows_match_the_reference_at_padded_row_lengths(
+    per_token, recipe
+):
+    """NaN rows (all NaN, one element, one block), infinities, zero and -0 rows, subnormals and an exact tie, at row
+    lengths that do not fill their power-of-two block bucket (48: three of four, 80: five of eight, 1040: 65 of 128) and
+    at ones that do: codes, scale bytes and per-token scales equal the vectorised model, and the exact spec on the NaN
+    rows. Per token an all-NaN row's scale is ``RN(1 / FLT_MAX)`` at EVERY length -- a block slot beyond the row's blocks
+    does not enter the row maximum (it would read 0 there and take the zero rule) -- and a zero row's is ``+0``; the tie
+    keeps the "6" candidate (every code is 6). Over the whole 4over6 space at the padded lengths."""
+    pts_nan = torch.tensor([1.0 / torch.finfo(torch.float32).max]).view(torch.int32)
+    for K in (48, 64, 80, 1024, 1040):
+        for dtype in (torch.bfloat16, torch.float32):
+            M = 13
+            x = _special_rows(M, K, dtype, seed=K)
+            gs = _gs_4over6(x, per_token, recipe)
+            outs = _quantize(x, gs, "128x4", per_token, nvfp4_4over6=_fi_cfg(recipe))
+            ref = R.quantize_reference(x, gs, per_token, recipe=recipe)
+            tag = (K, dtype, per_token, _rid(recipe))
+            assert torch.equal(outs[0], ref[0].reshape(M, K // 2)), ("codes", tag)
+            assert torch.equal(outs[1].reshape(-1), ref[1].reshape(-1)), (
+                "scales",
+                tag,
+            )
+            assert bool((outs[0][12] == 0x77).all()), "a tie keeps the 6 candidate"
+            if per_token:
+                assert torch.equal(
+                    outs[2].view(torch.int32), ref[2].view(torch.int32)
+                ), (
+                    "pts",
+                    tag,
+                )
+                assert outs[2][8:9].view(torch.int32).item() == pts_nan.item(), tag
+                assert outs[2][1].item() == 0.0 and outs[2][11].item() == 0.0, tag
+            if K <= 80 and dtype == torch.bfloat16:
+                rows = [8, 9, 10]
+                ep, esf, epts = R.exact_rows(x, gs, rows, per_token, recipe=recipe)
+                assert torch.equal(outs[0][rows], ep), ("codes != exact spec", tag)
+                assert torch.equal(
+                    R.unswizzle_sf_128x4(outs[1].reshape(-1), M, K)[rows], esf
+                ), ("scales != exact spec", tag)
+                if per_token:
+                    assert torch.equal(
+                        outs[2][rows].view(torch.int32), epts.view(torch.int32)
+                    ), ("pts != exact spec", tag)
+            if K in (48, 80) and dtype == torch.bfloat16:
+                for cfg in C.valid_configs_4over6(K, 2, per_token):
+                    o = nvfp4_quantize_rows(
+                        x,
+                        torch.tensor([gs], dtype=torch.float32, device="cuda"),
+                        "128x4",
+                        per_token=per_token,
+                        config=cfg,
+                        recipe=recipe,
+                    )
+                    got = (o[0].reshape(M, K // 2).cpu(), o[1].reshape(-1).cpu()) + (
+                        (o[2].cpu(),) if per_token else ()
+                    )
+                    assert same_bits(
+                        got, (outs[0], outs[1].reshape(-1)) + tuple(outs[2:])
+                    ), (cfg.describe(), tag)
+
+
+@needs_device
+def test_4over6_environment_only_recipe_is_refused(monkeypatch):
+    """The class is selected by the call's arguments, never by the environment: with ``FLASHINFER_NVFP4_4OVER6=1`` set and
+    ``nvfp4_4over6`` omitted the batch-invariant entries raise (they ran the plain class before the 4over6 classes existed
+    and must not start running another class, with other bits, because a variable is set); an explicit ``None`` is the
+    plain class and an explicit config its 4over6 class, whatever the environment says. MXFP4 never reads it."""
+    import warnings
+
+    from flashinfer.quantization.nvfp4_quantization_utils import NVFP44Over6Config
+
+    x = adversarial_inputs(8, 256, torch.bfloat16, seed=3)
+    gs = _gs(x, False)
+    cfg = NVFP44Over6Config(err_use_fast_math=False)
+    plain = _quantize(x, gs)
+    explicit = _quantize(x, gs, nvfp4_4over6=cfg)
+    assert not same_bits(plain, explicit)
+    monkeypatch.setenv("FLASHINFER_NVFP4_4OVER6", "1")
+    with warnings.catch_warnings():
+        warnings.simplefilter(
+            "ignore", FutureWarning
+        )  # the variables' own deprecation notice
+        with pytest.raises(bi.BatchInvariantUnsupportedError, match="environment"):
+            flashinfer.nvfp4_quantize(x, gs, batch_invariant=True)
+        with pytest.raises(bi.BatchInvariantUnsupportedError, match="environment"):
+            flashinfer.nvfp4_quantize(
+                x, 1.0 / (448.0 * 6.0), per_token_activation=True, batch_invariant=True
+            )
+        with pytest.raises(bi.BatchInvariantUnsupportedError, match="environment"):
+            flashinfer.fp4_quantize(x, None, 16, False, batch_invariant=True)
+        assert same_bits(_quantize(x, gs, nvfp4_4over6=None), plain)
+        assert same_bits(_quantize(x, gs, nvfp4_4over6=cfg), explicit)
+        codes, sf = flashinfer.fp4_quantize(
+            x, None, 16, False, nvfp4_4over6=None, batch_invariant=True
+        )
+        assert codes.shape == (8, 128)
+        flashinfer.fp4_quantize(x, None, 32, True, batch_invariant=True)
+    # the generic entry: a recipe marked as not explicit is refused, the default (a direct caller's recipe) runs
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="environment"):
+        nvfp4_quantize_batch_invariant(
+            x, gs, nvfp4_4over6=cfg, nvfp4_4over6_is_explicit=False
+        )
+
+
+@needs_device
+def test_4over6_per_token_device_scale_is_taken_as_given():
+    """A DEVICE global scale is not read (no synchronization; the call stays capturable): a per-token call whose device
+    scale contradicts the recipe's clamp computes the class's term at that value -- the model evaluated with the same
+    scale, bit for bit -- where the same value as a host float is refused. The caller keeps the two paired
+    (``make_nvfp4_global_scale(..., nvfp4_4over6_config=)``)."""
+    recipe = S.Recipe("mae", 256)
+    x = adversarial_inputs(37, 256, torch.bfloat16, seed=5)
+    paired, other = 1.0 / (6.0 * 256), 1.0 / (6.0 * 448)
+    for value in (paired, other):
+        outs = _quantize(
+            x,
+            torch.tensor([value], dtype=torch.float32, device="cuda"),
+            "128x4",
+            True,
+            nvfp4_4over6=_fi_cfg(recipe),
+        )
+        ref = R.quantize_reference(x, value, True, recipe=recipe)
+        assert torch.equal(outs[0], ref[0].reshape(37, 128)), value
+        assert torch.equal(outs[1].reshape(-1), ref[1].reshape(-1)), value
+        assert torch.equal(outs[2].view(torch.int32), ref[2].view(torch.int32)), value
+    with pytest.raises(ValueError, match="does not match"):
+        _quantize(x, other, "128x4", True, nvfp4_4over6=_fi_cfg(recipe))
+
+
+@needs_device
+@pytest.mark.parametrize("recipe", RECIPES + [S.Recipe("mse", 256)], ids=_rid)
 @pytest.mark.parametrize("per_token", [False, True])
 def test_4over6_flashinfer_cuda_kernel_exact_path_is_bitwise_identical(
     monkeypatch, per_token, recipe
 ):
     """FlashInfer's own CUDA kernel with the explicit recipe (``err_use_fast_math=False``) under
-    ``FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH=1`` computes the class: codes, scale bytes and per-token scales equal
-    (that build flushes subnormal inputs, which are zeroed here as in the plain class's comparison)."""
+    ``FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH=1`` computes the class: codes, scale bytes and per-token scales equal, on the
+    special rows too (zero rows and blocks, -0, infinities, the dtype's maximum, NaN elements, blocks and rows, an exact
+    tie) and for every recipe incl. MSE at the 256 clamp -- with ONE exception: per token, an all-NaN row's scale is
+    ``RN(1 / FLT_MAX)`` here (the class's term: a NaN row maximum is not the zero the zero rule tests for) and ``0`` from
+    the CUDA kernel; that row's codes and scale bytes agree. That build flushes subnormals to zero: subnormal inputs are
+    zeroed here as in the plain class's comparison, and the inputs keep the per-tensor global scale away from ``FLT_MIN``
+    (no row of the dtype's maximum) -- a block whose scale saturates under such a global scale (an infinite element) has
+    a subnormal encode scale, which the build flushes: it then encodes the infinite element as ``+6`` where the class and
+    its model give ``-6``."""
     monkeypatch.setenv("FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH", "1")
     cfg = _fi_cfg(recipe)
-    for M, K in [(37, 256), (130, 1024), (3, 4096), (8, 48), (200, 5120)]:
-        x = adversarial_inputs(M, K, torch.bfloat16, seed=M, special=False)
+    pts_nan = torch.tensor([1.0 / torch.finfo(torch.float32).max]).view(torch.int32)
+    for M, K in [(37, 256), (130, 1024), (3, 4096), (13, 48), (200, 5120)]:
+        if M >= 13:
+            x = _special_rows(M, K, torch.bfloat16, seed=M, max_row=False)
+        else:
+            x = adversarial_inputs(M, K, torch.bfloat16, seed=M, special=False)
+        all_nan = torch.isnan(x.float()).all(dim=1).cpu()
         tiny = (x.float().abs() < 2.0**-126) & (x != 0)
         x = torch.where(tiny, torch.zeros_like(x), x)
         gs = _gs_4over6(x, per_token, recipe)
@@ -1038,9 +1332,17 @@ def test_4over6_flashinfer_cuda_kernel_exact_path_is_bitwise_identical(
             f"scales differ from FlashInfer's exact 4over6 kernel (M={M}, K={K}, {_rid(recipe)})"
         )
         if per_token:
+            keep = ~all_nan
             assert torch.equal(
-                ours[2].view(torch.int32), theirs[2].view(torch.int32)
+                ours[2][keep].view(torch.int32), theirs[2][keep].view(torch.int32)
             ), "per-token scales differ"
+            if bool(all_nan.any()):
+                assert bool(
+                    (ours[2][all_nan].view(torch.int32) == pts_nan.item()).all()
+                ), "an all-NaN row's per-token scale is RN(1 / FLT_MAX) in the class"
+                assert bool((theirs[2][all_nan] == 0).all()), (
+                    "the CUDA kernel's all-NaN rows changed: restate the exception"
+                )
 
 
 def test_4over6_table_reconstruction_identity():

@@ -45,6 +45,8 @@ def test_generated_cases_are_current():
     assert len(decided) == 24 and all(
         re.match(r"theorem q46_\d+_nvfp4_quant\S*_(t4|t6) :", l) for l in decided
     ), decided[:3]
+    # the generator names them (the axiom policy test counts this list beside the top-level generator's)
+    assert tuple(l.split()[1] for l in decided) == lean_cases.decided_theorems()
     with open(os.path.join(lean_cases.LEAN_DIR, "Axioms.lean")) as f:
         axioms = f.read()
     for l in decided:

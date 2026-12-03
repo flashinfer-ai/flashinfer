@@ -268,7 +268,8 @@ def block_error(fp, ts):
 
 def row_scale_chain_4over6(fp, ramax, gs_inv):
     """The per-token 4over6 row scale: ``row_scale_chain`` with the recipe's zero rule -- ``ramax = 0`` gives ``ges = 0``
-    and ``pts = 0`` (the plain per-token class gives ``pts = 1`` there). Returns ``(ges, pts)``."""
+    and ``pts = 0`` (the plain per-token class gives ``ges = FLT_MAX`` and ``pts = 1 / FLT_MAX`` there; a NaN row maximum
+    -- an all-NaN row -- is not zero and gives those values here too). Returns ``(ges, pts)``."""
     ges, pts = row_scale_chain(fp, ramax, gs_inv)
     return zsel(fp, ramax, ges), zsel(fp, ramax, pts)
 
