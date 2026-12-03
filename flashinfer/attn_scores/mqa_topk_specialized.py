@@ -13,8 +13,8 @@
 Serves the wrapper's selective continuous-K TopK contract with the
 agent-generated SM103 kernel behind
 :func:`flashinfer.attn_scores.fp8_paged_mqa_topk_indexer`, and extends the
-wrapper to MULTI-REQUEST batches (``qo_indptr``/``kv_indptr`` of shape
-``[B + 1]``), which the ``cutedsl`` backend refuses.
+wrapper's packed MULTI-REQUEST batches (``qo_indptr``/``kv_indptr`` of
+shape ``[B + 1]``) for aligned full prefill.
 
 Contract and restrictions (validated eagerly, never silently relaxed):
 

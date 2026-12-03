@@ -9,7 +9,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """FP8MQATopKWrapper backend='specialized': selection correctness vs an
-fp32 reference, multi-request support (which cutedsl refuses), determinism,
+fp32 reference, multi-request support, determinism,
 and the validated contract's rejection semantics."""
 
 import pytest
@@ -182,8 +182,7 @@ def test_discard_replan_recapture():
 @requires_sm103
 @requires_validated_toolkit
 def test_multi_request_vs_cutedsl_refusal():
-    """The specialized backend serves the multi-request batch the cutedsl
-    backend's constructor refuses."""
+    """The specialized backend serves an aligned multi-request batch."""
     inp = _mk([512, 2816], [512, 2816], seed=5)
     w = _wrapper(inp, max_bs=2)
     out = w.run(inp["q"], inp["weights"], inp["k"], k_scale=inp["k_scale"])
@@ -694,13 +693,13 @@ def test_captured_replay_enforces_contract_on_live_values(backend_kw):
 @requires_sm103
 def test_auto_exhausted_configuration_raises():
     """auto with a configuration neither backend can serve raises, naming
-    both reasons (specialized: wrong head count; cutedsl: multi-request)."""
+    both reasons (a head count outside both backends' sets)."""
     specialized = (
         "validated CUDA toolkit" if _toolkit_validation_reasons() else "num_heads=4"
     )
     with pytest.raises(
         ValueError,
-        match=rf"auto: no backend.*specialized: [^;]*{specialized}.*; cutedsl: .*single-request",
+        match=rf"auto: no backend.*specialized: [^;]*{specialized}.*; cutedsl: .*H4/H32/H64",
     ):
         FP8MQATopKWrapper(
             max_context_length=4096,
@@ -708,9 +707,33 @@ def test_auto_exhausted_configuration_raises():
             max_batch_size=6,
             device="cuda",
             backend="auto",
-            num_heads=32,
+            num_heads=8,
             compression_ratio=4,
         )
+
+
+@requires_sm103
+def test_auto_resolves_to_cutedsl_outside_specialized_configuration():
+    """A multi-request configuration only cutedsl serves (32 heads, or a
+    wrapper option the specialized backend refuses) resolves to cutedsl."""
+    common = dict(
+        max_context_length=4096,
+        max_chunk_size=64,
+        max_batch_size=6,
+        device="cuda",
+        backend="auto",
+        compression_ratio=4,
+    )
+    assert FP8MQATopKWrapper(num_heads=32, **common).resolved_backend == "cutedsl"
+    for option in ("deterministic", "sort"):
+        wrapper = FP8MQATopKWrapper(num_heads=H, **common, **{option: True})
+        assert wrapper.resolved_backend == "cutedsl"
+        if _toolkit_validation_reasons():
+            continue  # the explicit backend refuses the toolkit first
+        with pytest.raises(ValueError, match="deterministic=False and sort=False"):
+            FP8MQATopKWrapper(
+                num_heads=H, **{**common, "backend": "specialized"}, **{option: True}
+            )
 
 
 def _region_fixture(*, backend="auto", max_bs=1, declared=False, chunk_capacity=8192):

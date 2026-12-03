@@ -181,7 +181,7 @@ class FP8MQATopKWrapper:
         )
         self._capacity_plan: Any
         if backend == "specialized":
-            # Agent-generated SM103 kernel; adds multi-request support
+            # Agent-generated SM103 kernel for aligned full prefill
             # (qo/kv_indptr of shape [B + 1]). Inherits the functional
             # entry's validated-toolkit refusal semantics. See
             # flashinfer/attn_scores/mqa_topk_specialized.py for the
@@ -703,8 +703,8 @@ class _AutoTopKPlan:
             else:
                 # Completed public-wrapper measurements on GB300 qualify this
                 # bounded B1 region. Use validated live prefixes, not capacity.
-                # CuTe cannot serve max_batch_size > 1, even with one live
-                # request, so those configurations retain specialized support.
+                # Multi-request capacities were outside that measurement and
+                # keep the specialized resolution.
                 if self._options["max_batch_size"] == 1 and state["T"] > 4096:
                     reason = "single-request length outside measured auto region"
                     performance_miss = True
