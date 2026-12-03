@@ -344,6 +344,60 @@ def test_decode_plan_allows_none(backend):
 
 
 @pytest.mark.parametrize("pos_encoding_mode", ["ALIBI", "ROPE_LLAMA"])
+def test_decode_auto_replan_from_fa3_resolves_to_fa2(monkeypatch, pos_encoding_mode):
+    seen_backends = []
+
+    class _FakeModule:
+        def plan(self, *args, **kwargs):
+            return [0]
+
+    def _fake_get_module(backend, *args):
+        seen_backends.append(backend)
+        return _FakeModule()
+
+    monkeypatch.setattr(fd, "get_compute_capability", lambda device: (9, 0))
+    monkeypatch.setattr(fd, "get_batch_prefill_module", _fake_get_module)
+    w = _make_decode_wrapper("auto", selected="fa3", use_tensor_cores=True)
+    w.__dict__["observe_writes"] = False
+    _plan_decode(w, pos_encoding_mode)
+    assert seen_backends == ["fa2"]
+    assert w._backend == "fa2"
+
+
+@pytest.mark.parametrize("pos_encoding_mode", ["ALIBI", "ROPE_LLAMA"])
+def test_decode_auto_workspace_size_from_fa3_resolves_to_fa2(
+    monkeypatch, pos_encoding_mode
+):
+    seen_backends = []
+
+    class _FakeModule:
+        def workspace_size(self, *args, **kwargs):
+            return (128, 64)
+
+    def _fake_get_module(backend, *args):
+        seen_backends.append(backend)
+        return _FakeModule()
+
+    monkeypatch.setattr(fd, "get_compute_capability", lambda device: (9, 0))
+    monkeypatch.setattr(fd, "get_batch_prefill_module", _fake_get_module)
+    w = _make_decode_wrapper("auto", selected="fa3", use_tensor_cores=True)
+    w.__dict__["observe_writes"] = False
+    size = w.workspace_size(
+        torch.tensor([0, 1], dtype=torch.int32),
+        torch.tensor([0], dtype=torch.int32),
+        torch.tensor([4], dtype=torch.int32),
+        num_qo_heads=8,
+        num_kv_heads=8,
+        head_dim=64,
+        page_size=16,
+        pos_encoding_mode=pos_encoding_mode,
+        q_data_type=torch.float16,
+    )
+    assert seen_backends == ["fa2"]
+    assert size == (128, 64)
+
+
+@pytest.mark.parametrize("pos_encoding_mode", ["ALIBI", "ROPE_LLAMA"])
 def test_decode_workspace_size_fa3_rejects_pos_encoding(monkeypatch, pos_encoding_mode):
     called = []
     monkeypatch.setattr(

@@ -1978,7 +1978,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
         )
         user_block_tables = block_tables is not None
         del block_tables, rope_scale, rope_theta, sm_scale
-        backend = self._backend
+        backend = self._requested_backend
         batch_size = len(last_page_len)
         if logits_soft_cap is None:
             logits_soft_cap = 0.0
@@ -3040,12 +3040,15 @@ class BatchDecodeWithPagedKVCacheWrapper:
             if self._jit_module is not None:
                 self._cached_module = self._jit_module
             else:
-                if self._backend == "auto":
+                backend = self._requested_backend
+                if use_token_head_sf and backend == "auto":
+                    backend = "fa2"
+                elif backend == "auto":
                     if {
                         torch.float8_e4m3fn,
                         torch.float8_e5m2,
                     } & {q_data_type, kv_data_type}:
-                        self._backend = determine_attention_backend(
+                        backend = determine_attention_backend(
                             self.device,
                             PosEncodingMode[pos_encoding_mode].value,
                             False,  # use_fp16_qk_reductions
@@ -3056,17 +3059,17 @@ class BatchDecodeWithPagedKVCacheWrapper:
                             head_dim_vo=head_dim,
                         )
                     else:
-                        self._backend = "fa2"
-                if q_len_per_req > 1 and self._backend == "fa3":
+                        backend = "fa2"
+                if q_len_per_req > 1 and backend == "fa3":
                     raise NotImplementedError(
                         "q_len_per_req > 1 is currently only supported on the "
                         "fa2 tensor-core backend."
                     )
                 _check_pos_encoding_mode_supported(
-                    self._backend, pos_encoding_mode, "decode", ("trtllm-gen", "fa3")
+                    backend, pos_encoding_mode, "decode", ("trtllm-gen", "fa3")
                 )
                 if (
-                    self._backend == "fa2"
+                    backend == "fa2"
                     and q_data_type == torch.float8_e4m3fn
                     and not (
                         get_compute_capability(self.device) == (12, 0)
@@ -3085,6 +3088,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
                         "output, head_dim 256, no RoPE or soft cap, and 1, 2, 4 or 8 "
                         "query heads per KV head."
                     )
+                self._backend = backend
                 self._cached_module = get_batch_prefill_module(
                     self._backend,
                     q_data_type,
