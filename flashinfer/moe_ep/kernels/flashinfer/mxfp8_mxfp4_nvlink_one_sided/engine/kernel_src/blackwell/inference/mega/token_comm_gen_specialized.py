@@ -92,8 +92,8 @@ value (a score whose bits do travels as 0x7FFFFFFF). The helper polls the count
 rows with relaxed system loads and folds and ranks them into the plan. For the
 walking CTAs it then publishes, after the prefixes and behind
 ``metadata_ready``, where each expert's routes sit in the lists: per expert and
-(source, chunk), in ring order beginning at this rank, each source's chunks in
-order, the rank of the segment's first route among the expert's routes and its
+(source, chunk), visiting every source in ring order for each chunk, the
+rank of the segment's first route among the expert's routes and its
 word in the index inbox (``_publish_route_table``). A walking warp then finds
 each route it claims, the expert's route of some rank, in its expert's row of
 that table (``_resolve_walk_routes``), polls its route and score words, writes
@@ -104,10 +104,10 @@ same fold and ranking on the same rows itself, which break ties the same way in
 every CTA (by expert index, except that the CTA-wide ranking of 33 to 64 local
 experts alternates the two halves of the local experts, 0, half, 1, half + 1,
 ...; see ``_rank_by_counting_in_cta``), so they agree on the processing order
-without a hand-off; it derives the same segment starts, takes an equal slice of
-all list positions, writes their index lists, resets their words and adds one to
-``metadata_ready``, and the helper resets the count rows once it has seen
-``metadata_ready`` complete.
+without a hand-off; it derives its source-major segment starts, takes an equal
+slice of all list positions, writes their index lists, resets their words and
+adds one to ``metadata_ready``, and the helper resets the count rows once it has
+seen ``metadata_ready`` complete.
 
 Under the pull dispatch each exchange CTA also adds one to its destination's
 ``topk_ready[source]`` with a system-scope release. With walking CTAs it does so
@@ -4361,6 +4361,14 @@ class GenphaseTokenComm(KernelComponent):
         iket.range_pop()
 
     @cute.jit
+    def _walk_source(self, local_rank: Int32, segment: Int32):
+        # Rotate through the sources before advancing a hot expert's chunk.
+        world = Int32(self.world_size)
+        source = (local_rank + segment) % world
+        source_list = source * Int32(self.exchange_cta_count) + segment // world
+        return source, source_list
+
+    @cute.jit
     def _publish_route_table(
         self,
         device_workspace: DeviceWorkspace,
@@ -4372,11 +4380,11 @@ class GenphaseTokenComm(KernelComponent):
     ) -> None:
         """Publish where each expert's routes sit in the received lists, for the walk (pull dispatch).
 
-        Row ``e`` of ``route_table`` holds expert ``e``'s list segments in ring
-        order, segment ``g`` being chunk ``g % X`` of the source ``g // X``
-        places after this rank: the rank of the segment's first route among the
-        expert's routes in the low word, and the inbox word of that route in the
-        high word. The expert's route of rank ``q`` is then the word ``q - rank``
+        Row ``e`` of ``route_table`` holds expert ``e``'s list segments in chunk
+        order, segment ``g`` being chunk ``g // world_size`` of the source
+        ``g % world_size`` places after this rank. The low word holds the rank of
+        the segment's first route among the expert's routes; the high word holds
+        its inbox offset. The expert's route of rank ``q`` is then the word ``q - rank``
         past the start of the last segment whose rank is at most ``q``; an empty
         segment shares its rank with the next one and is never the last.
 
@@ -4386,8 +4394,6 @@ class GenphaseTokenComm(KernelComponent):
         segments into equal runs, each thread summing its run, then writing its
         entries from the runs before it of the same expert (``copy_row_base``).
         """
-        world = self.world_size
-        chunks = self.exchange_cta_count
         buckets = self.local_expert_bucket_count
         threads = self.threads_per_cta
         experts = self.experts_per_rank
@@ -4417,10 +4423,7 @@ class GenphaseTokenComm(KernelComponent):
                 for step in cutlass.range(run_segments, unroll=4):
                     segment = run * Int32(run_segments) + Int32(step)
                     if segment < Int32(segments):
-                        ring_position = segment // Int32(chunks)
-                        source_list = (local_rank + ring_position) % Int32(
-                            world
-                        ) * Int32(chunks) + (segment - ring_position * Int32(chunks))
+                        _, source_list = self._walk_source(local_rank, segment)
                         total = total + counts[source_list * Int32(buckets) + expert]
                 run_totals[item] = total
         cute.arch.sync_threads()
@@ -4437,10 +4440,7 @@ class GenphaseTokenComm(KernelComponent):
                 for step in cutlass.range(run_segments, unroll=4):
                     segment = run * Int32(run_segments) + Int32(step)
                     if segment < Int32(segments):
-                        ring_position = segment // Int32(chunks)
-                        source_list = (local_rank + ring_position) % Int32(
-                            world
-                        ) * Int32(chunks) + (segment - ring_position * Int32(chunks))
+                        _, source_list = self._walk_source(local_rank, segment)
                         row = source_list * Int32(buckets)
                         word = (
                             source_list * Int32(self.exchange_chunk_routes)
@@ -6968,8 +6968,6 @@ class GenphaseTokenComm(KernelComponent):
         publishes them to the main kernel, and resets the inbox words it read to
         the sentinel for the round that reuses this ping-pong buffer.
         """
-        world = self.world_size
-        chunks = self.exchange_cta_count
         rounds = self.route_table_columns // 32
         sentinel = Uint32(sentinel_ptx.WORD_SENTINEL)
         table = device_workspace.tensor(self.route_table_region)
@@ -7033,7 +7031,7 @@ class GenphaseTokenComm(KernelComponent):
             while route == sentinel:
                 sentinel_ptx.nanosleep(Int32(32))
                 route = sentinel_ptx.ld_volatile_u32(index_word)
-            source_rank = (local_rank + lane_segment // Int32(chunks)) % Int32(world)
+            source_rank, _ = self._walk_source(local_rank, lane_segment)
             source_token = Int32(route) // Int32(self.topk)
             landing = source_rank * Int32(self.max_tokens_per_rank) + source_token
             index_row = data_row + lane
