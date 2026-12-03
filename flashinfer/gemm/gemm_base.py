@@ -11519,8 +11519,10 @@ def _heuristic_func_mm_fp4(
       - On SM103 (B300) - use cutlass (faster based on benchmarks).
       - On SM100 (B200) - use cudnn (faster based on benchmarks).
     - On SM12x (SM120, SM121) with FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1, use
-      cutlass alone if "cutlass" is in suitable_backends. If it is not, the other
-      rules apply and, if a backend remains, a warning is logged once per process.
+      cutlass alone if "cutlass" is in suitable_backends. The scales must also be
+      laid out as documented (_fp4_scales_in_documented_order). Otherwise the
+      other rules apply. If a backend remains, a warning is logged once per
+      process.
       batch_invariant=True and a per-token alpha (next paragraph) are checked
       before this rule and still decide those calls.
 
