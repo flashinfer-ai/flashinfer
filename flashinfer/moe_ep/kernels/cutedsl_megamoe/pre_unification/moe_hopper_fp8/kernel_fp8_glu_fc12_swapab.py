@@ -34,6 +34,7 @@ from ..common.megamoe_constants import (
     Fp8E8M0SfVecSize,
     Fp8Fc2ActivationScaleK,
     Fp8Fc2ActSfKTilesPerGroup,
+    fp8_fc2_activation_scale_k,
     Fp8GateUpInterleave,
     Fp8WeightScaleBlockK,
     Fp8WeightScaleBlockN,
@@ -111,8 +112,15 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
         # Tail-split pair tasks (see MoEFusedFc12SchedulerParams); needs GEMM
         # cluster_shape_mn == (1, 2).
         tail_split_pairs: bool = False,
-        fc2_activation_scale_k: int = Fp8Fc2ActivationScaleK,
+        # FC1-output channels per FC2-activation (h) scale: None = the scale
+        # mode's default (128 blockwise, 64 MXFP4 / NVFP4 hybrid).
+        fc2_activation_scale_k: Optional[int] = None,
+        # Load-aware grouping (MoEFusedFc12SchedulerParams); group_hint is
+        # then the fallback for skewed or heavy ranks.
+        adaptive_grouping: bool = False,
     ) -> None:
+        if fc2_activation_scale_k is None:
+            fc2_activation_scale_k = fp8_fc2_activation_scale_k(fp8_scale_mode)
         if fc2_activation_scale_k not in (64, 128):
             raise ValueError("fc2_activation_scale_k must be 64 or 128")
         self.fc2_activation_scale_k = fc2_activation_scale_k
@@ -200,6 +208,12 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
                 f"got {fp8_scale_mode!r}."
             )
         self.fp8_scale_mode = fp8_scale_mode
+        if fp8_scale_mode == "blockwise" and mma_tiler_mnk[2] != Fp8BlockScaleK:
+            # x and h are both 1x128 blocks, promoted once per K tile.
+            raise ValueError(
+                f"blockwise FP8 requires mma_tiler K={Fp8BlockScaleK}; "
+                f"got mma_tiler_mnk={mma_tiler_mnk}."
+            )
         if fp8_accum_mode not in ("1xacc", "2xacc"):
             raise ValueError(
                 "fp8_accum_mode must be '1xacc' or '2xacc', "
@@ -260,6 +274,7 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
 
         # Fused fc12 sched-side knobs
         self.group_hint = group_hint
+        self.adaptive_grouping = bool(adaptive_grouping)
         self.token_padding_block = token_padding_block
         self.sf_padding_block = sf_padding_block
         self.load_balance_mode = load_balance_mode
@@ -557,7 +572,6 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
             combine_format=getattr(getattr(self, "combine_format", None), "name", "bf16"),
             token_back_by_dispatch=self.token_back_by_dispatch,
             fc2_in_kernel_topk_reduce=self.fc2_in_kernel_topk_reduce,
-            dedup_dispatch=getattr(self, "dedup_dispatch", False),
             paired_stores=False if paired_stores is None else paired_stores,
             skip_zero_counts=False if skip_zero_counts is None else skip_zero_counts,
         )
@@ -870,6 +884,9 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
         # MegaMoE subclass passes a zero-copy ``i32 stride=(2,)`` view onto
         # ``expert_recv_count_sum`` filled by the dispatch warps.
         expert_token_sizes: Optional[cute.Tensor] = None,
+        # Internode segment-major schedule: ``(world_size, experts)`` int64
+        # per-source receive counts; None keeps the single expert-major walk.
+        expert_source_counts: Optional[cute.Tensor] = None,
         # ── MegaMoE token-comm bundle (None on the lean path) ────────────
         # All MegaMoE-specific device branches are gated by
         # ``cutlass.const_expr(token_comm_args is not None)`` so they vanish
@@ -954,13 +971,37 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
         # -> (M=intermediate_gateup, K=hidden, L=experts).
         experts, hidden_storage_b, intermediate_gateup = fc1_weight.shape
         hidden_b = self._logical_weight_k(hidden_storage_b)
-        fc1_weight_gemm = cute.make_tensor(
-            fc1_weight.iterator,
-            cute.make_layout(
-                (intermediate_gateup, hidden_storage_b, experts),
-                stride=(fc1_weight.stride[2], fc1_weight.stride[1], fc1_weight.stride[0]),
-            ),
-        )
+        online_group = self.fc1_gateup_group
+        if cutlass.const_expr(online_group != 0):
+            # TMA gathers canonical gate/up rows directly into the selected
+            # shared layout; no intermediate weight buffer is materialized.
+            fc1_weight_gemm = cute.make_tensor(
+                fc1_weight.iterator,
+                cute.make_layout(
+                    (
+                        (online_group, 2, intermediate_gateup // (2 * online_group)),
+                        hidden_storage_b,
+                        experts,
+                    ),
+                    stride=(
+                        (
+                            fc1_weight.stride[2],
+                            (intermediate_gateup // 2) * fc1_weight.stride[2],
+                            online_group * fc1_weight.stride[2],
+                        ),
+                        fc1_weight.stride[1],
+                        fc1_weight.stride[0],
+                    ),
+                ),
+            )
+        else:
+            fc1_weight_gemm = cute.make_tensor(
+                fc1_weight.iterator,
+                cute.make_layout(
+                    (intermediate_gateup, hidden_storage_b, experts),
+                    stride=(fc1_weight.stride[2], fc1_weight.stride[1], fc1_weight.stride[0]),
+                ),
+            )
 
         # C_gemm is a user-view output tensor; epilogue owns its store path.
         intermediate_downproj = fc1_output.shape[1]
@@ -1166,7 +1207,8 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
             )
         elif cutlass.const_expr(self.fp8_scale_mode == "mxfp4_hybrid"):
             # FC1 carries one per-token scale replicated to a 16-byte row.
-            # FC2 carries one FP32 scale per token and K64 activation group.
+            # FC2 carries one FP32 scale per token and h scale block (K64, or
+            # K128 with mxfp4_fc2_act_scale_k=128).
             activation_sf_gemm = cute.make_tensor(
                 activation_sf.iterator,
                 cute.make_layout(
@@ -1344,6 +1386,7 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
             cta_tile_shape_mnk=self.cta_tile_shape_mnk,
             cluster_shape_mn=self.cluster_shape_mn,
             group_hint=self.group_hint,
+            adaptive_grouping=self.adaptive_grouping,
             token_padding_block=self.token_padding_block,
             sf_padding_block=self.sf_padding_block,
             load_balance_mode=self.load_balance_mode,
@@ -1353,6 +1396,9 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
             expert_token_prefix_sum=offs,
             expert_token_sizes=expert_token_sizes,
             tail_split_pairs=self.tail_split_pairs,
+            expert_source_counts=expert_source_counts,
+            local_source_begin=self.sched_local_source_begin,
+            local_source_count=self.sched_local_source_count,
         )
         grid = sched_params.get_grid_shape(max_active_clusters)
 
@@ -1414,7 +1460,7 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
             cluster=(*self.cluster_shape_mn, 1),
-            min_blocks_per_mp=1 if self.reallocate_folded_registers else 0,
+            min_blocks_per_mp=1 if (self.reallocate_folded_registers or (self.enable_token_comm and not self.fold_producer_warps)) else 0,
             stream=stream,
         )
 
@@ -1658,13 +1704,7 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
                 work_tile_info.tile_n_idx,
                 sf_token_base // cutlass.Int32(self.token_tile_size),
                 k_tile_cnt,
-                k_tiles_per_scale_group=(
-                    1
-                    if self.fp8_scale_mode == "mxfp4_hybrid"
-                    and self.mma_tiler[2] == 256
-                    else (2 if self.fp8_scale_mode == "mxfp4_hybrid"
-                          else self.fc2_act_sf_k_tiles_per_group)
-                ),
+                k_tiles_per_scale_group=self._fc2_act_sf_k_tiles_per_group(),
                 tma_cta_coord=tma_cta_coord,
                 tma_cta_layout=tma_cta_layout,
                 mcast_mask=mcast_mask,
@@ -1747,6 +1787,115 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
         tma_tensor_fc1_weight_single: Optional[cute.Tensor] = None,
         tma_atom_fc2_weight_single: Optional[cute.CopyAtom] = None,
         tma_tensor_fc2_weight_single: Optional[cute.Tensor] = None,
+        shared_smem_base=None,
+        control_smem_base=None,
+    ):
+        self.device_main(
+            tiled_mma,
+            tma_atom_fc1_weight,
+            tma_tensor_fc1_weight,
+            tma_atom_fc1_activation,
+            tma_tensor_fc1_activation,
+            tma_atom_fc1_output,
+            tma_tensor_fc1_output,
+            tma_atom_fc2_weight,
+            tma_tensor_fc2_weight,
+            tma_atom_fc2_activation,
+            tma_tensor_fc2_activation,
+            tma_atom_fc1_activation_sf,
+            tma_tensor_fc1_activation_sf,
+            tma_atom_fc2_activation_sf,
+            tma_tensor_fc2_activation_sf,
+            activation_gemm,
+            fc1_weight_gemm,
+            activation_sf_gemm,
+            fc1_weight_sf_gemm,
+            fc1_activation_dequant_scale,
+            fc1_weight_dequant_scale,
+            fc1_output_gemm,
+            fc1_output_sf_gemm,
+            fc1_c_gemm,
+            fc2_weight_gemm,
+            fc2_weight_sf_gemm,
+            fc2_activation_dequant_scale,
+            fc2_weight_dequant_scale,
+            fc2_output_gemm,
+            topk_scores,
+            fc1_done_counter,
+            offs,
+            sched_params,
+            cluster_layout_mnk,
+            cluster_layout_vmnk,
+            a_smem_layout_staged,
+            b_smem_layout_staged,
+            activation_sf_smem_layout_staged,
+            c_smem_layout_staged,
+            token_comm_args,
+            tma_atom_fc1_weight_single,
+            tma_tensor_fc1_weight_single,
+            tma_atom_fc2_weight_single,
+            tma_tensor_fc2_weight_single,
+            shared_smem_base,
+            control_smem_base,
+        )
+
+    @cute.jit
+    def device_main(
+        self,
+        tiled_mma: cute.TiledMma,
+        # fc1 TMA atoms / tensors
+        tma_atom_fc1_weight: cute.CopyAtom,
+        tma_tensor_fc1_weight: cute.Tensor,
+        tma_atom_fc1_activation: cute.CopyAtom,
+        tma_tensor_fc1_activation: cute.Tensor,
+        tma_atom_fc1_output: cute.CopyAtom,
+        tma_tensor_fc1_output: cute.Tensor,
+        # fc2 TMA atoms / tensors (fc2_weight→A, fc1_output→B)
+        tma_atom_fc2_weight: cute.CopyAtom,
+        tma_tensor_fc2_weight: cute.Tensor,
+        tma_atom_fc2_activation: cute.CopyAtom,
+        tma_tensor_fc2_activation: cute.Tensor,
+        tma_atom_fc1_activation_sf: cute.CopyAtom,
+        tma_tensor_fc1_activation_sf: cute.Tensor,
+        tma_atom_fc2_activation_sf: cute.CopyAtom,
+        tma_tensor_fc2_activation_sf: cute.Tensor,
+        # GEMM-domain tensors (fc1)
+        activation_gemm: cute.Tensor,
+        fc1_weight_gemm: cute.Tensor,
+        activation_sf_gemm: cute.Tensor,
+        fc1_weight_sf_gemm: cute.Tensor,
+        fc1_activation_dequant_scale: cute.Tensor,
+        fc1_weight_dequant_scale: cute.Tensor,
+        fc1_output_gemm: cute.Tensor,
+        fc1_output_sf_gemm: cute.Tensor,
+        fc1_c_gemm: cute.Tensor,
+        # GEMM-domain tensors (fc2)
+        fc2_weight_gemm: cute.Tensor,
+        fc2_weight_sf_gemm: cute.Tensor,
+        fc2_activation_dequant_scale: cute.Tensor,
+        fc2_weight_dequant_scale: cute.Tensor,
+        fc2_output_gemm: cute.Tensor,
+        # topk + cross-phase sync workspace
+        topk_scores: cute.Tensor,
+        fc1_done_counter: cute.Tensor,
+        # Scheduling
+        offs: Optional[cute.Tensor],
+        sched_params: MoEFusedFc12SchedulerParams,
+        cluster_layout_mnk: cute.Layout,
+        cluster_layout_vmnk: cute.Layout,
+        # SMEM layouts
+        a_smem_layout_staged: cute.ComposedLayout,
+        b_smem_layout_staged: cute.ComposedLayout,
+        activation_sf_smem_layout_staged: cute.Layout,
+        c_smem_layout_staged: Union[cute.Layout, cute.ComposedLayout],
+        token_comm_args=None,
+        # Non-multicast weight atoms (None unless tail_split_pairs).
+        tma_atom_fc1_weight_single: Optional[cute.CopyAtom] = None,
+        tma_tensor_fc1_weight_single: Optional[cute.Tensor] = None,
+        tma_atom_fc2_weight_single: Optional[cute.CopyAtom] = None,
+        tma_tensor_fc2_weight_single: Optional[cute.Tensor] = None,
+        shared_smem_base=None,
+        control_smem_base=None,
     ):
         """Device kernel for fused fc1+fc2 swap-AB FP8 grouped GEMM.
 
@@ -1760,6 +1909,10 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
         loop (acc consumer state, subtile dispatch, TMA commit/drain, and
         the piggyback ``red.release.gpu.add.s32`` to ``fc1_done_counter``).
         """
+        # Internode: materialize the NCCL GIN handles while the by-value
+        # DevComm argument dominates the whole kernel (no-op otherwise).
+        if cutlass.const_expr(token_comm_args is not None):
+            self.token_comm_hook_prepare_device_resources(token_comm_args)
         a_smem_layout = cute.slice_(a_smem_layout_staged, (None, None, 0))
         b_smem_layout = cute.slice_(b_smem_layout_staged, (None, None, 0))
 
@@ -1768,7 +1921,7 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
         fc1_completion_tile_m = (
             self.cta_tile_shape_mnk[0]
         )
-        fc1_intermediate_gateup = fc1_weight_gemm.shape[0]
+        fc1_intermediate_gateup = cute.size(fc1_weight_gemm, mode=[0])
         ext_fc2_spin_threshold = (
             (
                 fc1_intermediate_gateup
@@ -1880,7 +2033,11 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
                 ]
                 sched_storage: SchedStorage
 
-        smem = utils.SmemAllocator()
+        if cutlass.const_expr(shared_smem_base is None):
+            smem=utils.SmemAllocator()
+        else:
+            from ..hopper.kernel_composition import OverlaySmemAllocator
+            smem=OverlaySmemAllocator(shared_smem_base,capacity=self.overlay_capacity,control_base=control_smem_base)
         storage = smem.allocate(SharedStorage)
 
         # MegaMoE-only dispatch-warp SMEM (pull_buffer, mbarriers, etc.).
@@ -2055,37 +2212,16 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
             sWeightSf = sB
 
         # Cluster wait after pipeline init and before producer/consumer use.
-        pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
+        if cutlass.const_expr(getattr(self,'external_compute',False)):
+            pipeline.NamedBarrier(barrier_id=13,num_threads=self.threads_per_cta-32).arrive_and_wait()
+        else:
+            pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
         if cutlass.const_expr(self.enable_token_comm and self.fold_producer_warps):
             if cutlass.const_expr(self.reallocate_folded_registers):
                 self._set_folded_producer_registers(warp_idx)
         elif cutlass.const_expr(self.enable_token_comm):
-            if warp_idx < cutlass.Int32(len(self.epilogue_warp_id)):
-                cute.arch.setmaxregister_increase(self.epi_reg_cnt)
-            elif warp_idx == self.tma_a_warp_id:
-                cute.arch.setmaxregister_decrease(self.tma_a_reg_cnt)
-            elif warp_idx == self.tma_b_warp_id:
-                cute.arch.setmaxregister_decrease(self.tma_b_reg_cnt)
-            elif warp_idx == self.sched_warp_id:
-                cute.arch.setmaxregister_decrease(self.sched_reg_cnt)
-            elif warp_idx == self.epi_aux_warp_id:
-                if cutlass.const_expr(self.fc1_store_offload):
-                    # Store server: INCREASE from launch allocation (the
-                    # cute TMA-partition machinery spills below ~150).
-                    cute.arch.setmaxregister_increase(self.epi_aux_reg_cnt)
-                else:
-                    cute.arch.setmaxregister_decrease(self.epi_aux_reg_cnt)
-            else:
-                if cutlass.const_expr(self.token_back_standalone):
-                    if warp_idx < self.token_back_warp_id[0]:
-                        cute.arch.setmaxregister_decrease(self.dispatch_reg_cnt)
-                    else:
-                        cute.arch.setmaxregister_decrease(
-                            self.token_back_reg_cnt
-                        )
-                else:
-                    cute.arch.setmaxregister_decrease(self.dispatch_reg_cnt)
+            self._set_unfolded_warpgroup_registers(warp_idx)
 
         mma_tiler_k = self.mma_tiler[2]
         # ``fc1_weight_gemm.shape[1]`` / ``fc2_weight_gemm.shape[1]``
@@ -2385,7 +2521,10 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
             else:
                 n_half = epilogue_group_idx
 
-            if cutlass.const_expr(self.enable_token_comm and self.reallocate_folded_registers):
+            if cutlass.const_expr(
+                self.enable_token_comm
+                and (self.reallocate_folded_registers or not self.fold_producer_warps)
+            ):
                 cute.arch.setmaxregister_increase(self.epi_reg_cnt)
 
             (
@@ -2476,6 +2615,12 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
 
             if cutlass.const_expr(self.enable_token_comm):
                 cute.arch.fence_acq_rel_sys()
+                self.token_comm_hook_epilogue_tail(
+                    token_comm_args,
+                    warp_idx=warp_idx,
+                    lane_idx=cute.arch.lane_idx(),
+                    tidx=tidx,
+                )
 
         # ════════════════════════════════════════════════════════════════════
         # Empty-warp FC1 store server (swap-AB offload).
