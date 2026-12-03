@@ -18,6 +18,9 @@ finalize's order of adds varies):
   with split copies the token-major and CTA-pair GEMMs by die (``die_schedule``), the down 1-CTA after a 1-CTA
   gate/up at large H (``die_long_down``) and its 1-CTA stages at sm_107a's whole shared memory (``die_long_down_smem``);
 - the unit direct GEMMs keep only the batches whose CTAs fit them well (``direct_unit``).
+
+``DieRules``: SM100 / SM103 GPUs with two locality domains take SM100's rules and, over split weights, the long
+batches by die.
 """
 
 from . import schedule
@@ -453,3 +456,69 @@ class Rules(schedule.Rules):
     die_cta_smem = _late("die_cta_smem")
     die_long_down = _late("die_long_down")
     die_long_down_smem = _late("die_long_down_smem")
+    # the long batches' 1-CTA token-major down by die (die_long_down_smem): bn 256
+    die_long_down_bn = 256
+
+
+# DieRules: from this many routes per expert the long batches' gate/up of a non-gated activation reads the split
+# layout off-die instead of by die (die_gate_up)
+DIE_GU_NONGATED_RPE = 128
+
+
+class DieRules(schedule.Rules):
+    """SM100 / SM103 with two locality domains (B300: 80 and 72 SMs per die; the driver reports them, cuda-bindings
+    13.4 reads them) and weights split on the dies' memory (``weights.localize_weights``): SM100's rules, with the long
+    batches' grouped GEMMs by die (``by_die``: experts of at least DIE_LARGE_EXPERT), each die's tiles in a static
+    list (``GroupedGemm(die)``) with the tiles, stages and CTA pairs of the ordinary weights.
+
+    There a die's own memory answers in about 0.62x the time of the other's but streams no faster; by die the traffic
+    between the dies' L2 caches nearly vanishes (gate/up 4.2 -> 0.3 GB on DeepSeek V3 at M = 8192), which saves
+    energy: at the power limit the SM clock runs 8-27% higher at the same power. Measured on the test set's six
+    shapes with experts of at least 4 MiB (``split_layout``; per-token and per-tensor input, both finalize settings),
+    the split layout against the ordinary weights at M = 2048-16384: 0.94-0.995x in short bursts, 0.93-0.999x at the
+    power limit; Qwen3.8-2.4T at M = 16384 unfused 1.01-1.025x in short bursts, level at the power limit.
+
+    Not by die:
+    - the short batches: at M = 2-8 1-5% slower (bound by the weights' DRAM traffic with many bytes in flight: the own
+      die's lower latency does not help), at M = 16-2048 level;
+    - the gate/up of a non-gated activation from DIE_GU_NONGATED_RPE routes per expert (``die_gate_up``): Nemotron 3
+      Ultra's gate/up (L2-bound: about 17 TB/s from L2 at M = 16384) runs each die's tiles slower by die (each die's
+      throughput levels whatever its SM count), the whole call 1.01-1.05x at M = 4096-16384; over the split layout
+      off-die (only its down by die) level or faster. At M = 2048 (88 routes per expert) by die is faster.
+    Each die takes half of the tiles: by die both dies' throughput is about equal (80 or 72 SMs), so lists balanced by
+    the dies' SM counts were slower (the larger die ended last).
+
+    Here the 1-CTA long down by die keeps the device's shared memory and the default bn (``die_long_down_smem``,
+    ``die_long_down_bn``), and after a 1-CTA gate/up the down keeps its CTA pairs (``die_long_down``): sm_107a's
+    choices there were up to 15% slower with the fused finalize."""
+
+    def __init__(self, cta_smem):
+        self.cta_smem = cta_smem
+
+    # the die's rank counters and the CTA pairs' rank slots (GroupedGemm(die))
+    claim_words = staticmethod(Rules.claim_words)
+
+    def by_die(self, m, topk, experts, total_experts, n1, h, i, long, bm, fused, split):
+        """The long batches (the token-major GEMMs, the CTA pairs, the weight-major down) of experts of at least
+        DIE_LARGE_EXPERT (as ``split_layout``: the split copies of smaller ones, "copy", stay unused; Cohere
+        North-Mini-Code 1.0 and Qwen3.6-35B-A3B, 2.2 / 1.5 MiB, were 1.00-1.04x the time by die)."""
+        return long and n1 * h // 2 + h * i // 2 >= DIE_LARGE_EXPERT
+
+    def die_gate_up(self, m, topk, total_experts, gated):
+        """Whether the long batches' gate/up runs by die (on top of ``by_die``): gated, or below
+        DIE_GU_NONGATED_RPE routes per expert."""
+        return gated or m * topk < DIE_GU_NONGATED_RPE * total_experts
+
+    def die_cta_smem(self, h, cta_smem, down, fused):
+        return cta_smem
+
+    def die_long_down(self, h, two):
+        return True
+
+    def die_long_down_smem(self):
+        return self.cta_smem
+
+    die_long_down_bn = None
+
+    def die_gate_up_stages(self, m, h):
+        return False

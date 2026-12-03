@@ -147,9 +147,9 @@ def kernel_weights(
 
 
 class KernelWeights(NamedTuple):
-    """The weight arguments of ``CuteMoE``, in its order. On sm_107a (``localize_weights``): w1 / w1_sf and w2 / w2_sf
-    may be in the split layout (4-D: ``[2, E, N / 2, ...]``, "split"), or come with a copy in that layout in w1d /
-    w1d_sf and w2d / w2d_sf ("copy"; None without)."""
+    """The weight arguments of ``CuteMoE``, in its order. With two locality domains (``localize_weights``): w1 / w1_sf
+    and w2 / w2_sf may be in the split layout (4-D: ``[2, E, N / 2, ...]``, "split"), or come with a copy in that
+    layout in w1d / w1d_sf and w2d / w2d_sf ("copy"; None without)."""
 
     w1: torch.Tensor  # [E, 2I, H / 2] FP4 (uint8), gate/up rows interleaved per 8 (non-gated: [E, I, H / 2])
     w1_sf: torch.Tensor  # swizzled E4M3 block scales of w1
@@ -348,10 +348,12 @@ def check_nvfp4_4over6(setting):
 def localize_weights(w: KernelWeights, localize="split") -> KernelWeights:
     """``w`` with its gate/up and down weights (and their block scales) also, or only, in the split layout of
     ``locality.localize_tensor`` (``[2, E, N / 2, ...]``: each expert's first N / 2 rows in die 0's memory, the second
-    half in die 1's; the gate/up's first half holds the gate and up rows of the first I / 2 outputs), on a two-domain
-    sm_107a GPU with an SM table (``locality.sm_table``, probed here: call it outside a CUDA graph capture). Where
-    ``schedule_sm107.die_schedule`` holds, the grouped GEMMs then run each half's tiles on its die's SMs: 0.76-0.90x the
-    time of ordinary weights on the larger test shapes.
+    half in die 1's; the gate/up's first half holds the gate and up rows of the first I / 2 outputs), on a GPU with
+    two locality domains (``locality.supported``: sm_107a, and SM100 / SM103 where the driver reports two) and an SM
+    table (``locality.sm_table``, probed here: call it outside a CUDA graph capture). Where
+    ``schedule_sm107.die_schedule`` holds, the grouped GEMMs then run each half's tiles on its die's SMs: on sm_107a
+    0.76-0.90x the time of ordinary weights on the larger test shapes; on SM100 / SM103 the long batches only
+    (``schedule_sm107.DieRules``), 0.93-0.99x.
 
     ``localize``:
 
@@ -437,9 +439,9 @@ def prepare_view(
     it must equal the layer's ``QuantConfig.nvfp4_4over6``) must resolve to None (``check_nvfp4_4over6``): 4over6 is
     not supported. So the view has no ``fc2_input_scale`` (it would matter only for cute_dsl's per-token GEMM2 input).
 
-    ``localize`` (``localize_weights``, two-domain sm_107a GPUs): the weights in the split layout (each die's half in
-    its own memory, for ``schedule_sm107.die_schedule``): "split" (or True) as the only copy, "copy" next to the
-    ordinary weights (twice the weight memory); False (default) neither.
+    ``localize`` (``localize_weights``, GPUs with two locality domains): the weights in the split layout (each die's
+    half in its own memory, for ``schedule_sm107.die_schedule``): "split" (or True) as the only copy, "copy" next to
+    the ordinary weights (twice the weight memory); False (default) neither.
 
     First the memory of localized weights already dropped on ``device`` is released (``locality.release_deferred``:
     nothing to do unless some were), so that a reload has it before quantizing: call this outside any CUDA graph

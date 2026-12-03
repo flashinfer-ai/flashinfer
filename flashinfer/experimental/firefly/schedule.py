@@ -403,6 +403,10 @@ class Rules:
         """Whether a GEMM over weights split on their dies' memory runs by die: no locality domains here."""
         return False
 
+    def die_gate_up(self, m, topk, total_experts, gated):
+        """By die (``by_die``), whether the gate/up runs by die too: yes."""
+        return True
+
     def k128(self, long):
         """MMAs of K 128 (``GroupedGemm(k128)``): none."""
         return False

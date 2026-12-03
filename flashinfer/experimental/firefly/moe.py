@@ -67,9 +67,10 @@ per-expert ``w1_gs``, as FlashInfer's per-tensor backends fold it into their ``w
 Options matching FlashInfer's CuTe-DSL backend: ``activation=SiTU(...)``, ``enable_pdl=False`` (the same kernels
 launched without PDL).
 
-Locality domains (sm_107a, ``locality``): ``weights.localize_weights`` adds copies of the weights in the split layout
-(w1d / w2d: each expert's first N / 2 rows in die 0's memory, the second half in die 1's). Where ``die_schedule``
-holds, the grouped GEMMs read the copies and run each half's tiles on its die's SMs (``GroupedGemm(die, wsplit)``, from
+Locality domains (sm_107a, and SM100 / SM103 where the driver reports two; ``locality``): ``weights.localize_weights``
+adds copies of the weights in the split layout (w1d / w2d: each expert's first N / 2 rows in die 0's memory, the
+second half in die 1's). Where ``die_schedule`` holds (SM100 / SM103: ``schedule_sm107.DieRules``, the long batches
+only), the grouped GEMMs read the copies and run each half's tiles on its die's SMs (``GroupedGemm(die, wsplit)``, from
 the probed ``locality.sm_table``): the short batches' weight-major GEMMs, claiming per die, and the long batches'
 token-major and CTA-pair GEMMs, in static per-die lists (not the 1-CTA down after a CTA-pair gate/up, which skips
 the padding's empty row blocks); the direct path reads the ordinary weights. The plans are kept per split copies
@@ -635,9 +636,17 @@ class CuteMoE:
             props.shared_memory_per_multiprocessor,
         )
         self.cta_smem = props.shared_memory_per_block_optin
-        # sm_107a: its own rules (weight pairs, K-128 MMAs, CTA-pair limits, by die), on top of SM100's
+        # sm_107a: its own rules (weight pairs, K-128 MMAs, CTA-pair limits, by die), on top of SM100's; SM100 / SM103
+        # with two locality domains: SM100's and the long batches by die (DieRules)
         self.sm107 = (props.major, props.minor) == (10, 7)
-        self.rules = rubin.Rules() if self.sm107 else Rules()
+        self.ld = self.sm107 or locality.supported(self.dev)
+        self.rules = (
+            rubin.Rules()
+            if self.sm107
+            else rubin.DieRules(self.cta_smem)
+            if self.ld
+            else Rules()
+        )
         key = (
             num_experts,
             self.E,
@@ -651,6 +660,7 @@ class CuteMoE:
             self.cta_smem,
             self.gated,
             self.sm107,
+            self.ld,
         )
         if key not in _SIZES:
             sizes = {}
@@ -701,7 +711,11 @@ class CuteMoE:
             return g
         bm, long = s.block_m, not s.launch_pdl
         by_die = (m, T, E, self.E_total, N1, H, self.I, long, bm, self.fused_finalize)
-        die_w1 = local.w1_die and rules.by_die(*by_die, split=local.w1_split)
+        die_w1 = (
+            local.w1_die
+            and rules.by_die(*by_die, split=local.w1_split)
+            and rules.die_gate_up(m, T, self.E_total, self.gated)
+        )
         die_w2 = local.w2_die and rules.by_die(*by_die, split=local.w2_split)
         # long batches: the token-major gate/up as CTA pairs where two_cta_gate_up, the experts padded to 256 rows;
         # non-gated with 256 not dividing I: 1-CTA (its last N tile's rows past I, GroupedGemm n_tail, 1-CTA only)
@@ -739,11 +753,11 @@ class CuteMoE:
         return g
 
     def _sizes(self, m):
-        """Workspace bytes by buffer for a batch of ``m`` tokens (an upper bound of what ``_build`` views): on sm_107a
-        for ordinary weights and the split layout's (``_geometry(local)``: the grouped path where the direct one would
-        read the split layout)."""
+        """Workspace bytes by buffer for a batch of ``m`` tokens (an upper bound of what ``_build`` views): with two
+        locality domains for ordinary weights and the split layout's (``_geometry(local)``: the grouped path where the
+        direct one would read the split layout)."""
         sz = self._sizes_of(m, ORDINARY)
-        if self.sm107:
+        if self.ld:
             for k, v in self._sizes_of(m, WeightLayout(True, True, True, True)).items():
                 sz[k] = max(sz.get(k, 0), v)
         return sz
@@ -1510,14 +1524,15 @@ class CuteMoE:
             # routed row with one bulk copy.
             dp = g["dpair"]
             pk = dict(two_cta=True, pair_table=True) if dp else dict(skip_empty=two)
-            # by die over the split copy (not skip_empty); 1-CTA by die: bn 256 and the stages of die_long_down_smem
+            # by die over the split copy (not skip_empty); 1-CTA by die: bn die_long_down_bn (sm_107a 256, else the
+            # default) and the stages of die_long_down_smem
             die = (dp or not two) and self._die_table(b, 1) is not None and g["die_w2"]
             die1 = bool(die) and not dp
             dbn, dk, dst, acc = GroupedGemm.pick_tiles_token_major(
                 H,
                 k2,
                 cta_smem=rules.die_long_down_smem() if die1 else self.cta_smem,
-                bn=256 if die1 else None,
+                bn=rules.die_long_down_bn if die1 else None,
                 **pk,
                 **ktk,
             )
@@ -1728,7 +1743,7 @@ class CuteMoE:
     def _die_table(self, b, which):
         """The SM table (``locality.sm_table``) where the batch's w1 (``which`` 0) / w2 (1) is in the split layout on
         its dies' memory (itself or a copy), else None."""
-        if not (b.local[which] and self.sm107):
+        if not (b.local[which] and self.ld):
             return None
         return locality.sm_table(self.dev)
 

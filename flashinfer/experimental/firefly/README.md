@@ -90,6 +90,24 @@ is 0.894-0.896x the time of the ordinary weights (geometric mean over M = 1-1638
 per-token and per-tensor, both finalize settings), at most 1.021x. Elsewhere
 `localize` is ignored; the default is `False`.
 
+On SM100 / SM103 GPUs whose driver reports two locality domains (B300;
+reading them needs cuda-bindings 13.4 or later) `localize` takes the same
+layouts. There a die's own memory answers sooner but streams no faster, so
+only the long batches of experts of at least 4 MiB run by die
+(`schedule_sm107.DieRules`: the token-major GEMMs, the CTA pairs and the
+weight-major down, with the tiles of the ordinary weights; the gate/up of a
+non-gated activation from 128 routes per expert reads the split layout
+off-die). The traffic between the dies' L2 caches then
+nearly vanishes and at the power limit the SM clock runs higher: with
+`"split"`, on the test set's six shapes with experts of at least 4 MiB at
+M = 2048-16384, 0.94-0.995x the time of the ordinary weights in short
+bursts and 0.93-0.999x at the power limit (per-token and per-tensor, both
+finalize settings; Qwen3.8-2.4T at M = 16384 unfused 1.01-1.025x in short
+bursts, level at the power limit). The short batches and the direct path
+read the split layout off-die (the direct path's CTAs alternate between the
+two halves): 0.99-1.01x at M = 8-1024, at M <= 4 up to 1.022x (Nemotron 3
+Ultra at M = 1); `"copy"` leaves them on the ordinary weights.
+
 A requested layout is not guaranteed on SM107 either: where the SM-to-die
 probe fails (`locality.sm_table` returns None) the view keeps the ordinary
 layout, and a projection (gate/up or down) whose split tensors cannot be
@@ -155,7 +173,7 @@ before any capture, or it raises `RuntimeError`.
 | --- | --- |
 | `moe.py` | `CuteMoE`: plans, workspace and launch sequence |
 | `schedule.py` | the schedule rules (tuned on SM100): path and tiles per batch size (`select_schedule`), CTA pairs, L2 hints, tile claiming |
-| `schedule_sm107.py` | SM107's own rules on top of them: weight pairs, K-128 MMAs, CTA-pair limits, the die schedule |
+| `schedule_sm107.py` | SM107's own rules on top of them: weight pairs, K-128 MMAs, CTA-pair limits, the die schedule; `DieRules`: SM100 / SM103's die schedule |
 | `router.py` | `SelectExperts`: reads the routing, counts and ranks the routes per expert |
 | `placement.py` | `ScanCounts` (long batches), L2 prefetch |
 | `scatter.py` | `Scatter`, `ScatterChunks`: row placement and copies |
@@ -164,8 +182,8 @@ before any capture, or it raises `RuntimeError`.
 | `quantize.py` | `RouteInput` (M <= 4) |
 | `reduce.py` | `ReduceRoutes`: the unfused finalize |
 | `activation.py` | the activations, accepting FlashInfer's `ActivationConfig` objects |
-| `weights.py` | weight quantization and the weight view (`localize_weights`: SM107 split copies) |
-| `locality.py`, `probe.py` | SM107 locality domains: the split allocation, its placement check, the SM-to-die probe |
+| `weights.py` | weight quantization and the weight view (`localize_weights`: split copies on two-domain GPUs) |
+| `locality.py`, `probe.py` | locality domains (SM107; SM100 / SM103 where the driver reports two): the split allocation, its placement check, the SM-to-die probe |
 | `HANDWRITTEN_PTX.md` | where the kernels use inline PTX and why |
 
 `gemm.py` sets `.maxnreg` on the grouped GEMM through CuTe DSL's private
