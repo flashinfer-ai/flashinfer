@@ -709,6 +709,8 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
             raise ValueError("c_latent and c_rope must have leading dimension 1")
         if cutlass.const_expr(o.stride[1] != 1):
             raise ValueError("o must have leading dimension 1")
+        if cutlass.const_expr(self.cp_world > 1 and self.is_var_split_kv):
+            raise ValueError("DCP passes causal_seqs in block_split_kvs")
         if cutlass.const_expr(lse.stride[0] != 1):
             raise ValueError("lse must have leading dimension 0")
 

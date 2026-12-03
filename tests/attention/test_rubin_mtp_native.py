@@ -361,18 +361,20 @@ def test_native_decode_live_graph(
 
 
 @pytest.mark.parametrize(
-    "branch,splits,reducer_kind,fp16,out_dtype",
+    "branch,splits,reducer_kind,fp16,out_dtype,q_len",
     [
-        ("auto", 1, "shared", False, "bf16"),
-        ("preferred", 1, "shared", False, "bf16"),
-        ("fallback", 1, "shared", False, "bf16"),
-        ("auto", 4, "shared", False, "bf16"),
-        ("auto", 4, "warp", False, "bf16"),
-        ("preferred", 1, "shared", True, "bf16"),
-        ("auto", 1, "shared", False, "fp8"),
+        ("auto", 1, "shared", False, "bf16", 8),
+        ("preferred", 1, "shared", False, "bf16", 8),
+        ("fallback", 1, "shared", False, "bf16", 8),
+        ("auto", 4, "shared", False, "bf16", 8),
+        ("auto", 4, "warp", False, "bf16", 8),
+        ("preferred", 1, "shared", True, "bf16", 8),
+        ("auto", 1, "shared", True, "bf16", 8),
+        ("auto", 1, "shared", False, "fp8", 8),
+        ("auto", 1, "shared", False, "bf16", 4),
     ],
 )
-def test_native_dcp_merge(native, branch, splits, reducer_kind, fp16, out_dtype):
+def test_native_dcp_merge(native, branch, splits, reducer_kind, fp16, out_dtype, q_len):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
         pytest.skip("full native MTP execution requires SM107")
     import tvm_ffi
@@ -380,7 +382,7 @@ def test_native_dcp_merge(native, branch, splits, reducer_kind, fp16, out_dtype)
     from flashinfer.cute_dsl.utils import get_max_active_clusters
 
     torch.manual_seed(6527)
-    heads, q_len, page_size, cp = 96, 8, 64, 4
+    heads, page_size, cp = 96, 64, 4
     global_lens = [3, 9, 63, 1029, 16389]
     batch = len(global_lens)
     fp8 = torch.float8_e4m3fn
