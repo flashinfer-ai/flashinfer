@@ -53,9 +53,10 @@ _FAMILY_MODULES = {
 
 
 def _get_bf16_cute_dsl_compile_workers() -> int:
-    """Compile workers: FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS (default 4),
-    capped by the usable CPUs and by host memory at 1 GiB per worker."""
-    workers = int(os.environ.get("FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS", "4"))
+    """Compile workers: FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS (default 1:
+    no workers, kernels compile in the caller and are cached on disk), capped
+    by the usable CPUs and by host memory at 1 GiB per worker."""
+    workers = int(os.environ.get("FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS", "1"))
     if workers <= 1:
         return workers
     cpu_count = (
