@@ -112,8 +112,8 @@ __global__ void __launch_bounds__(NTHR)
   const bool moved = c0 < 0 || differ(s_cur, s_old);
   // the record stands only while the count word (every later write renumbers it), the state and
   // the prefix are as the verify left them
-  const bool live =
-      pending > 0 && pending <= cap && c0 == after && !moved && !differ(p_cur, p_last);
+  const bool live = pending > 0 && pending <= cap && saved < CH && c0 == after && !moved &&
+                    !differ(p_cur, p_last);
   const bool back = live && a < pending;
   const int pos = before + a;
   // kept rows stop before the boundary the verify crossed: its state and rows come back
