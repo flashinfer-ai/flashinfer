@@ -112,15 +112,18 @@ class FP8MQATopKWrapper:
     auto resolves to specialized only inside the region where it was
     measured against cutedsl on GB300 (SM103) and was faster in every lens
     (eager completed call, device time, CUDA-graph replay alone and back to
-    back): CUDA 13.0 or 13.3 (torch build and JIT compiler), full prefill with
-    ``max_batch_size`` up to 8, a supplied query extent (``num_query_rows``,
-    else ``max_chunk_size``) up to 16384 rows, and prepared key pools up to
-    2**20 keys. This is a measured policy, not a universal latency
-    guarantee. Outside that region, including on the other validated
-    toolkits, auto uses cutedsl when cutedsl can serve the configuration,
+    back): CUDA 13.0 or 13.3 with the torch build and the JIT compiler on
+    the same release, full prefill with ``max_batch_size`` up to 8, a
+    supplied query extent (``num_query_rows``, else ``max_chunk_size``) up to
+    16384 rows, and prepared key pools up to 2**20 keys. This is a measured
+    policy, not a universal latency guarantee. Outside that region,
+    including on the other validated toolkits and on mixed torch/compiler
+    releases, auto uses cutedsl when cutedsl can serve the configuration,
     with the caller's arguments unchanged, and that resolution stays cutedsl
-    on later replans. Explicit ``backend="specialized"`` is not bounded by
-    this region.
+    on later replans. The region is decided from host metadata before any
+    specialized plan storage is allocated, so a plan that goes to cutedsl
+    costs no specialized memory. Explicit ``backend="specialized"`` is not
+    bounded by this region.
 
     See ``flashinfer/experimental/attn_scores/README.md`` for numerical
     contracts, candidate layouts and workspace sizing.
@@ -635,37 +638,51 @@ class _AutoTopKPlan:
     _MEASURED_MAX_BATCH = 8
     _MEASURED_MAX_QUERY_ROWS = 16384
     _MEASURED_MAX_POOL_KEYS = 1 << 20
-    # CUDA releases (major.minor) the comparison was run on. Both backends'
-    # code generation depends on the toolkit, so a release is listed only
-    # once the comparison has been repeated on it.
-    _MEASURED_CUDA = ("13.0", "13.3")
+    # Toolkit stacks the comparison was run on, as (torch CUDA build, nvcc
+    # that compiled the loaded kernel) major.minor pairs. Both backends'
+    # code generation depends on the toolkit, so a stack is listed only once
+    # the comparison has been repeated on it; mixed stacks were not measured.
+    _MEASURED_CUDA = (("13.0", "13.0"), ("13.3", "13.3"))
 
     def _outside_measured_region(self, cand, num_query_rows):
-        """Why a plan the specialized backend accepts is still left to
-        cutedsl, or None when it lies inside the measured region."""
-        from .prefill_indexer import get_fp8_paged_mqa_topk_indexer_module
+        """Why a plan is left to cutedsl, or None when it lies inside the
+        measured region.
 
-        # torch's CUDA build and the nvcc that compiled the loaded kernel
-        nvcc = get_fp8_paged_mqa_topk_indexer_module().compiled_nvcc_release()
-        releases = {
-            ".".join(str(torch.version.cuda).split(".")[:2]),
-            f"{nvcc >> 32}.{nvcc & 0xFFFFFFFF}",
-        }
-        if not releases <= set(self._MEASURED_CUDA):
-            return "CUDA toolkit outside measured auto region"
+        Reads host metadata only (the wrapper's options, the plan keywords,
+        the shapes of the prepared bindings and the loaded kernel's compiler
+        release): no allocation, no device work and no read of the prefix
+        tensors, so ``plan`` can decide before any specialized plan storage
+        exists.
+        """
         if self._options["max_batch_size"] > self._MEASURED_MAX_BATCH:
             return "batch capacity outside measured auto region"
+        # The specialized plan rejects a packed total above this extent, so
+        # it bounds the live rows as well.
         rows = (
             self._options["max_chunk_size"]
             if num_query_rows is None
-            else int(num_query_rows)
+            else num_query_rows
         )
-        if rows > self._MEASURED_MAX_QUERY_ROWS:
+        if not isinstance(rows, int) or rows > self._MEASURED_MAX_QUERY_ROWS:
             return "query extent outside measured auto region"
         # prepared bindings are paged views [pages, 64, 1, 128]
-        keys = max(pool.shape[0] * pool.shape[1] for pool in cand._pools.values())
+        keys = max(
+            (pool.shape[0] * pool.shape[1] for pool in cand._pools.values()),
+            default=0,
+        )
         if keys > self._MEASURED_MAX_POOL_KEYS:
             return "key pool outside measured auto region"
+        build = ".".join(str(torch.version.cuda).split(".")[:2])
+        if all(build != torch_build for torch_build, _ in self._MEASURED_CUDA):
+            return "CUDA toolkit outside measured auto region"
+        from .prefill_indexer import get_fp8_paged_mqa_topk_indexer_module
+
+        try:
+            nvcc = get_fp8_paged_mqa_topk_indexer_module().compiled_nvcc_release()
+        except Exception as e:
+            return f"specialized kernel module unavailable ({type(e).__name__})"
+        if (build, f"{nvcc >> 32}.{nvcc & 0xFFFFFFFF}") not in self._MEASURED_CUDA:
+            return "CUDA toolkit outside measured auto region"
         return None
 
     @property
@@ -746,37 +763,52 @@ class _AutoTopKPlan:
         cand = self._cand if self._active is None else self._active
         name = self._cand_name if self._active is None else self._active_name
         reason = None
-        performance_miss = False
         if name == "specialized":
-            try:
-                state = cand._prepare_plan(qo_indptr, kv_indptr, **kw)
-            except ValueError as e:
-                reason = str(e)
+            # Choose the backend before any specialized plan storage exists.
+            # The region test reads host metadata only and validation reads
+            # the prefixes; neither allocates. A plan that goes to cutedsl
+            # therefore never holds the packed scratch or score workspace of
+            # a specialized candidate while cutedsl prepares.
+            reason = self._outside_measured_region(cand, kw.get("num_query_rows"))
+            performance_miss = reason is not None
+            geometry = None
+            if reason is None:
+                try:
+                    geometry = cand._validate_plan(qo_indptr, kv_indptr, **kw)
+                except ValueError as e:
+                    reason = str(e)
+            out = None
+            if reason is None:
+                cand._commit_plan(cand._materialize_plan(geometry))
             else:
-                reason = self._outside_measured_region(cand, kw.get("num_query_rows"))
-                if reason is not None:
-                    performance_miss = True
-                else:
-                    cand._commit_plan(state)
-            if reason is not None:
+                unserved = None
                 try:
                     replacement = self._make_cutedsl()
                     for k, k_scale in self._bindings:
                         replacement.prepare_pool(k, k_scale=k_scale)
                     out = replacement.plan(qo_indptr, kv_indptr, **kw)
-                except ValueError:
+                except ValueError as e:
                     if not performance_miss:
                         raise
-                    # Performance preference must not remove configurations
-                    # that only specialized can serve (e.g. unaligned capacity).
-                    cand._commit_plan(state)
-                    reason, out = None, None
+                    # Drop the traceback: its frames would keep the failed
+                    # replacement's buffers alive during the allocation below.
+                    unserved = e.with_traceback(None)
                 else:
                     # Publish only after bindings and the incoming plan succeed.
                     # A failed fallback leaves the prior specialized state usable.
                     cand, name = replacement, "cutedsl"
-            else:
-                out = None
+                if unserved is not None:
+                    # Performance preference must not remove configurations
+                    # that only specialized can serve (e.g. unaligned
+                    # capacity): cutedsl declined, so specialized is the
+                    # remaining backend, and its state is allocated only now.
+                    replacement = None
+                    try:
+                        state = cand._prepare_plan(qo_indptr, kv_indptr, **kw)
+                    except ValueError as e:
+                        raise unserved from e
+                    cand._commit_plan(state)
+                    reason, out = None, None
         else:
             out = cand.plan(qo_indptr, kv_indptr, **kw)
         self._cand, self._cand_name = cand, name

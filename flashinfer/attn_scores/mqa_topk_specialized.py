@@ -41,6 +41,10 @@ Contract and restrictions (validated eagerly, never silently relaxed):
   a violation fails closed — the replay returns all ``-1`` rows and sets
   ``repair_error`` bit 16 — instead of silently keeping a selection
   computed from stale values.
+- The packed total of query rows must fit the supplied Q extent
+  (``num_query_rows``, else ``max_chunk_size``, as the wrapper documents
+  it), and that extent must fit ``max_chunk_size``. ``plan`` checks this,
+  with every other condition here, before it allocates plan storage.
 - Key storage must hold a multiple of 64 rows (the kernel's page size in
   compressed keys), and every request's KV segment must start at a
   multiple of 256 original tokens — prefixes are PACKED, so every
@@ -290,7 +294,7 @@ class SpecializedTopKPlan:
             "backend='specialized' takes q/weights directly at run()"
         )
 
-    def _prepare_plan(
+    def _validate_plan(
         self,
         qo_indptr,
         kv_indptr,
@@ -299,9 +303,24 @@ class SpecializedTopKPlan:
         next_n=None,
         host_length_hints=None,
     ):
+        """Check a plan and return its geometry as host values.
+
+        Everything that can reject a plan happens here, before any plan
+        storage exists: ``_materialize_plan`` only allocates. ``auto`` relies
+        on that order to hand a rejected plan to cutedsl without specialized
+        buffers held.
+        """
         _require(
             not self._is_capturing(),
             "backend='specialized' plan is not capturable (host sync)",
+        )
+        # The supplied Q extent, resolved once as the wrapper documents it:
+        # num_query_rows, else max_chunk_size. It bounds the TOTAL of the
+        # packed query rows, whichever way it was given.
+        extent = self._max_chunk_size if num_query_rows is None else int(num_query_rows)
+        _require(
+            0 <= extent <= self._max_chunk_size,
+            "num_query_rows must fit max_chunk_size",
         )
         _require(self._pools, "prepare_pool must run before plan")
         _require(
@@ -337,9 +356,7 @@ class SpecializedTopKPlan:
         _require(qo[0] >= 0 and kv[0] >= 0, "qo/kv_indptr must be non-negative")
         b = len(qo) - 1
         _require(b <= self._max_batch_size, "batch exceeds max_batch_size")
-        dev = self._device
-        pos_rows, vis_rows, cu, table_rows = [], [], [0], []
-        max_pages = 0
+        requests, total, max_pages = [], 0, 0
         for r in range(b):
             q_len = qo[r + 1] - qo[r]
             kv_len = kv[r + 1] - kv[r]
@@ -371,29 +388,47 @@ class SpecializedTopKPlan:
                 <= min(p.shape[0] for p in self._pools.values()) * _PAGE_BLOCKS,
                 "prepared pool too small for planned prefixes",
             )
+            n_pages = max(1, -(-n_keys // _PAGE_BLOCKS))
+            requests.append((q_len, kv_len, key_start // _PAGE_BLOCKS, n_pages))
+            total += q_len
+            max_pages = max(max_pages, n_pages)
+        _require(
+            total <= extent,
+            "live rows exceed num_query_rows (max_chunk_size when omitted)",
+        )
+        return dict(
+            requests=requests,
+            T=total,
+            B=b,
+            max_pages=max_pages,
+            required_keys=kv[-1] // _RATIO,
+            # A request of more than 2048 blocks (33 pages or more) does not
+            # fit one packed row and scores into a separate buffer of this
+            # many float32 elements; 0 otherwise.
+            workspace_elems=int(workspace_bytes(total, max_pages)) // 4,
+            status_words=status_words,
+            check=check,
+            unpack=unpack,
+        )
+
+    def _materialize_plan(self, geometry):
+        """Allocate the device state of a plan ``_validate_plan`` accepted."""
+        dev = self._device
+        t, b = geometry["T"], geometry["B"]
+        pos_rows, vis_rows, cu = [], [], [0]
+        table = torch.zeros(b, geometry["max_pages"], dtype=torch.int32)
+        for r, (q_len, kv_len, first_page, n_pages) in enumerate(geometry["requests"]):
             # request-local original-token positions of the query rows
-            first = kv_len - q_len
-            pos_rows.append(torch.arange(first, kv_len, dtype=torch.int32))
+            pos_rows.append(torch.arange(kv_len - q_len, kv_len, dtype=torch.int32))
             vis_rows.append(((pos_rows[-1] + 1) // _RATIO).to(torch.int32))
             cu.append(cu[-1] + q_len)
-            n_pages = max(1, -(-n_keys // _PAGE_BLOCKS))
-            table_rows.append(
-                torch.arange(n_pages, dtype=torch.int32) + key_start // _PAGE_BLOCKS
-            )
-            max_pages = max(max_pages, n_pages)
-        table = torch.zeros(b, max_pages, dtype=torch.int32)
-        for r, row in enumerate(table_rows):
-            table[r, : row.shape[0]] = row
-        t = cu[-1]
-        if num_query_rows is not None:
-            _require(t <= int(num_query_rows), "live rows exceed num_query_rows")
+            table[r, :n_pages] = torch.arange(n_pages, dtype=torch.int32) + first_page
         visible = torch.cat(vis_rows)
-        # A request wider than one packed row (more than 2052 blocks) scores
-        # into a separate buffer. The plan owns it, like the packed scratch,
-        # so run() neither allocates per call nor records an allocation in a
-        # captured graph. It is released with the plan on the next replan.
-        ws_elems = int(workspace_bytes(t, max_pages)) // 4
+        ws_elems = geometry["workspace_elems"]
         return dict(
+            # The plan owns the score workspace, like the packed scratch, so
+            # run() neither allocates per call nor records an allocation in a
+            # captured graph. It is released with the plan on the next replan.
             workspace=(
                 torch.empty(ws_elems, dtype=torch.float32, device=dev)
                 if ws_elems
@@ -401,15 +436,15 @@ class SpecializedTopKPlan:
             ),
             T=t,
             B=b,
-            required_keys=kv[-1] // _RATIO,
+            required_keys=geometry["required_keys"],
             pos=torch.cat(pos_rows).to(dev),
             visible=visible.to(dev),
             cu_seqlens=torch.tensor(cu, dtype=torch.int32, device=dev),
             page_table=table.to(dev),
-            check=check,
-            unpack=unpack,
+            check=geometry["check"],
+            unpack=geometry["unpack"],
             # one byte per CTA of the live-value check; all zero means valid
-            status=torch.empty(status_words, dtype=torch.int32, device=dev),
+            status=torch.empty(geometry["status_words"], dtype=torch.int32, device=dev),
             scratch=torch.empty(t, PACKED_WIDTH, dtype=torch.int32, device=dev),
             # row r of the packed output holds exactly min(visible[r], 512)
             # selected complete blocks; precompute the lane mask the
@@ -420,9 +455,12 @@ class SpecializedTopKPlan:
             ).to(dev),
         )
 
+    def _prepare_plan(self, qo_indptr, kv_indptr, **kw):
+        return self._materialize_plan(self._validate_plan(qo_indptr, kv_indptr, **kw))
+
     def _commit_plan(self, state):
-        # Auto may decline a prepared plan before publishing it. Keep the
-        # previous state intact until the complete replacement is ready.
+        # Keep the previous state intact until the complete replacement is
+        # ready: a rejected or failed replan leaves the prior plan usable.
         self.repair_error.zero_()
         self._state = state
         self.active_shape = (state["T"], state["B"])

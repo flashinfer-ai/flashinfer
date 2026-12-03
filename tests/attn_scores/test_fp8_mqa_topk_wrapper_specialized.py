@@ -199,7 +199,7 @@ def test_multi_request_vs_cutedsl_refusal():
 @requires_validated_toolkit
 @pytest.mark.parametrize("kv_lens", [[8448], [256, 8448]])
 def test_wide_request_scores_in_plan_owned_workspace(kv_lens, monkeypatch):
-    """A request of more than 2052 blocks cannot score in its packed row.
+    """A request of more than 2048 blocks cannot score in its packed row.
     The plan owns that score buffer (a torch allocation made at plan time),
     so run() hands the kernel the same buffer on every call instead of
     allocating one per call, and a captured run replays against it."""
@@ -792,6 +792,11 @@ def test_auto_resolves_to_cutedsl_outside_specialized_configuration():
 # The toolkits auto ships as measured, read before the fixture below widens
 # the list for the tests of the other bounds.
 _SHIPPED_MEASURED_CUDA = _AutoTopKPlan._MEASURED_CUDA
+_EVERY_VALIDATED_STACK = tuple(
+    (build, nvcc)
+    for build in VALIDATED_CUDA_VERSIONS
+    for nvcc in VALIDATED_CUDA_VERSIONS
+)
 
 
 @pytest.fixture(autouse=True)
@@ -799,7 +804,7 @@ def _toolkit_inside_auto_region(monkeypatch):
     """Tests that expect auto to resolve to specialized exercise the
     configuration, batch, row and pool bounds on whichever validated
     toolkit runs them; the toolkit bound has its own test."""
-    monkeypatch.setattr(_AutoTopKPlan, "_MEASURED_CUDA", VALIDATED_CUDA_VERSIONS)
+    monkeypatch.setattr(_AutoTopKPlan, "_MEASURED_CUDA", _EVERY_VALIDATED_STACK)
 
 
 # Edges of the region in which backend="auto" resolves to specialized (the
@@ -913,15 +918,22 @@ def test_auto_measured_region_batch_capacity(max_bs, expected):
 @requires_sm103
 @requires_validated_toolkit
 def test_auto_measured_region_toolkit(monkeypatch):
-    """auto resolves to specialized only on a toolkit the comparison was
-    run on; on any other validated toolkit the same plan goes to cutedsl."""
-    assert "13.3" in _SHIPPED_MEASURED_CUDA
-    assert set(_SHIPPED_MEASURED_CUDA) <= set(VALIDATED_CUDA_VERSIONS)
-    current = ".".join(str(torch.version.cuda).split(".")[:2])
-    others = tuple(v for v in VALIDATED_CUDA_VERSIONS if v != current)
+    """auto resolves to specialized only on a (torch build, kernel compiler)
+    stack the comparison was run on; on any other validated stack,
+    including one that mixes two measured releases, the same plan goes to
+    cutedsl."""
+    from flashinfer.attn_scores.prefill_indexer import (
+        get_fp8_paged_mqa_topk_indexer_module,
+    )
+
+    build = ".".join(str(torch.version.cuda).split(".")[:2])
+    release = get_fp8_paged_mqa_topk_indexer_module().compiled_nvcc_release()
+    nvcc = f"{release >> 32}.{release & 0xFFFFFFFF}"
+    other = next(v for v in VALIDATED_CUDA_VERSIONS if v not in (build, nvcc))
     for measured, expected in (
-        (VALIDATED_CUDA_VERSIONS, "specialized"),
-        (others, "cutedsl"),
+        (((build, nvcc),), "specialized"),
+        (((build, other), (other, nvcc), (other, other)), "cutedsl"),
+        (tuple(x for x in _EVERY_VALIDATED_STACK if x != (build, nvcc)), "cutedsl"),
         ((), "cutedsl"),
     ):
         monkeypatch.setattr(_AutoTopKPlan, "_MEASURED_CUDA", measured)
@@ -1197,3 +1209,374 @@ def test_auto_region_keeps_specialized_only_capacity():
     wrapper.plan(prefix, prefix)  # query extent defaults to max_chunk_size
     assert wrapper.resolved_backend == "specialized"
     _check_live_prefix(inp, _run_live(inp, wrapper, OUTSIDE), 8192, OUTSIDE)
+
+
+# ---------------------------------------------------------------------------
+# Planning order, checked on host metadata alone. These run without a GPU:
+# the plan lives on the meta device (shapes without storage) and the kernel
+# module is replaced by its geometry, so what is asserted is which backend
+# gets the plan and what specialized storage was requested on the way.
+
+
+_TORCH_EMPTY = torch.empty
+
+
+class _GeometryModule:
+    """Host stand-in for the kernel module: compiler release and geometry."""
+
+    wrapper_check = wrapper_unpack = None
+
+    def __init__(self, nvcc):
+        self._nvcc = tuple(int(x) for x in nvcc.split("."))
+
+    def compiled_nvcc_release(self):
+        return (self._nvcc[0] << 32) | self._nvcc[1]
+
+    def wrapper_status_words(self):
+        return 4
+
+    def fp8_paged_mqa_topk_indexer_workspace_bytes(self, total_q, max_cpages):
+        cols = max_cpages * 64
+        return total_q * cols * 4 if cols > 2052 else 0
+
+
+class _RecordingBackend:
+    """Stand-in for the cutedsl plan: records what it is asked to plan."""
+
+    def __init__(self, calls, error=None):
+        self._calls, self._error = calls, error
+
+    def prepare_pool(self, k, *, k_scale):
+        self._calls.append(("prepare_pool", k))
+
+    def plan(self, qo_indptr, kv_indptr, **kw):
+        self._calls.append(("plan", qo_indptr, kv_indptr, kw))
+        if self._error is not None:
+            raise self._error
+
+
+def _metadata_router(
+    monkeypatch,
+    *,
+    max_chunk_size,
+    max_batch_size=1,
+    pool_keys=1 << 16,
+    build="13.3",
+    nvcc="13.3",
+    cutedsl_error=None,
+):
+    """An auto router over a specialized candidate with no device behind it.
+    Returns (router, calls); calls lists, in order, every specialized
+    allocation ("materialize", "empty") and every cutedsl request."""
+    import contextlib
+
+    from flashinfer.attn_scores import mqa_topk_specialized as spec
+    from flashinfer.attn_scores import prefill_indexer as pi
+
+    monkeypatch.setattr(_AutoTopKPlan, "_MEASURED_CUDA", _SHIPPED_MEASURED_CUDA)
+    module = _GeometryModule(nvcc)
+    for owner in (spec, pi):
+        monkeypatch.setattr(
+            owner, "get_fp8_paged_mqa_topk_indexer_module", lambda: module
+        )
+    monkeypatch.setattr(torch.version, "cuda", build)
+    monkeypatch.setattr(torch.cuda, "device", lambda _: contextlib.nullcontext())
+    calls = []
+    meta = torch.device("meta")
+
+    def empty(*args, **kwargs):
+        if kwargs.get("device") == meta:
+            calls.append(("empty", tuple(args), kwargs["dtype"]))
+        return _TORCH_EMPTY(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", empty)
+    plan = object.__new__(spec.SpecializedTopKPlan)
+    plan._device = meta
+    plan._max_context_length = 1 << 17
+    plan._max_chunk_size = max_chunk_size
+    plan._max_batch_size = max_batch_size
+    plan._pools = {0: _TORCH_EMPTY(pool_keys // 64, 64, 1, 128, device=meta)}
+    plan._state = None
+    plan.active_shape = None
+    plan.repair_error = torch.zeros(1, dtype=torch.int32)
+    plan._is_capturing = lambda: False
+    materialize = plan._materialize_plan
+
+    def recorded(geometry):
+        calls.append(("materialize", geometry["T"], geometry["max_pages"]))
+        return materialize(geometry)
+
+    plan._materialize_plan = recorded
+    router = object.__new__(_AutoTopKPlan)
+    router._options = dict(max_chunk_size=max_chunk_size, max_batch_size=max_batch_size)
+    router._declared = False
+    router._bindings = [("k", "k_scale")]
+    router._last_plan = None
+    router._retired = []
+    router._active = None
+    router._cand, router._cand_name = plan, "specialized"
+    router._demote_reason = None
+    router._make_cutedsl = lambda: _RecordingBackend(calls, cutedsl_error)
+    return router, calls
+
+
+def _prefix(*lengths):
+    values = [0]
+    for length in lengths:
+        values.append(values[-1] + length)
+    return torch.tensor(values, dtype=torch.int32)
+
+
+def _specialized_allocations(calls):
+    return [call for call in calls if call[0] in ("materialize", "empty")]
+
+
+@pytest.mark.parametrize(
+    "config,lengths,reason",
+    [
+        # the reviewed case: one aligned full prefill of 32768 rows
+        (dict(max_chunk_size=32768), [32768], "query extent"),
+        (dict(max_chunk_size=16384, max_batch_size=9), [256, 256], "batch capacity"),
+        (dict(max_chunk_size=16384, pool_keys=(1 << 20) + 64), [4096], "key pool"),
+        (dict(max_chunk_size=16384, build="13.1", nvcc="13.1"), [4096], "toolkit"),
+        (dict(max_chunk_size=16384, build="13.0", nvcc="13.3"), [4096], "toolkit"),
+        (dict(max_chunk_size=16384, build="13.3", nvcc="13.0"), [4096], "toolkit"),
+        # inside the region, but a plan the specialized backend rejects
+        (dict(max_chunk_size=16384, max_batch_size=2), [100, 924], "multiple of 256"),
+        (dict(max_chunk_size=16384, max_batch_size=2), [8704, 8704], "live rows"),
+    ],
+)
+def test_auto_plan_bound_for_cutedsl_allocates_no_specialized_state(
+    config, lengths, reason, monkeypatch
+):
+    """A plan auto hands to cutedsl requests no specialized plan storage:
+    no packed scratch, no score workspace, nothing on the plan's device."""
+    router, calls = _metadata_router(monkeypatch, **config)
+    prefix = _prefix(*lengths)
+    router.plan(prefix, prefix, num_query_rows=None)
+    assert router.resolved_backend == "cutedsl"
+    assert reason in router._demote_reason
+    assert _specialized_allocations(calls) == []
+    assert [call[0] for call in calls] == ["prepare_pool", "plan"]
+    assert calls[1][1] is prefix and calls[1][2] is prefix
+    assert calls[1][3] == dict(num_query_rows=None)
+
+
+def test_auto_plan_allocates_specialized_state_only_when_it_serves(monkeypatch):
+    """Inside the region the specialized state is allocated once and cutedsl
+    is not built. Outside it cutedsl is tried first, and the specialized
+    state is allocated only after cutedsl declined the plan."""
+    router, calls = _metadata_router(monkeypatch, max_chunk_size=16384)
+    prefix = _prefix(16384)
+    router.plan(prefix, prefix, num_query_rows=None)
+    assert router.resolved_backend == "specialized"
+    assert calls[0] == ("materialize", 16384, 64)
+    assert all(call[0] == "empty" for call in calls[1:])
+    state = router._active._state
+    assert state["scratch"].shape == (16384, 2052)
+    assert state["workspace"].shape == (16384 * 64 * 64,)
+
+    # the reviewed 32768-row plan when cutedsl cannot serve it: 1 GiB of
+    # score workspace and 256.5 MiB of packed scratch, requested only after
+    # cutedsl was asked and declined
+    router, calls = _metadata_router(
+        monkeypatch, max_chunk_size=32768, cutedsl_error=ValueError("declined")
+    )
+    prefix = _prefix(32768)
+    router.plan(prefix, prefix, num_query_rows=None)
+    assert router.resolved_backend == "specialized"
+    assert [call[0] for call in calls[:3]] == ["prepare_pool", "plan", "materialize"]
+    assert calls[2] == ("materialize", 32768, 128)
+    state = router._active._state
+    assert state["workspace"].numel() * 4 == 1 << 30
+    assert state["scratch"].numel() * 4 == 32768 * 2052 * 4 == int(256.5 * 2**20)
+
+    # neither backend serves the plan: cutedsl's error is the one raised,
+    # and nothing specialized was allocated
+    router, calls = _metadata_router(
+        monkeypatch,
+        max_chunk_size=32768,
+        max_batch_size=2,
+        cutedsl_error=ValueError("declined"),
+    )
+    prefix = _prefix(100, 924)
+    with pytest.raises(ValueError, match="declined"):
+        router.plan(prefix, prefix, num_query_rows=None)
+    assert _specialized_allocations(calls) == []
+    assert router._active is None and router.resolved_backend == "specialized"
+
+
+@pytest.mark.parametrize("num_query_rows", [None, 16384])
+def test_plan_extent_bounds_the_packed_total(num_query_rows, monkeypatch):
+    """The query extent (num_query_rows, else max_chunk_size) bounds the sum
+    of the packed query rows, whether it is supplied or defaulted, and the
+    check precedes allocation. Two requests that each fit can exceed it."""
+    router, calls = _metadata_router(
+        monkeypatch, max_chunk_size=16384, max_batch_size=2
+    )
+    plan = router._cand
+    over, fits = _prefix(8704, 8704), _prefix(8192, 8192)
+    with pytest.raises(ValueError, match="live rows exceed num_query_rows"):
+        plan.plan(over, over, num_query_rows=num_query_rows)
+    assert _specialized_allocations(calls) == [] and plan._state is None
+    # auto does not admit the over-extent plan to the measured region
+    router.plan(over, over, num_query_rows=num_query_rows)
+    assert router.resolved_backend == "cutedsl"
+    assert _specialized_allocations(calls) == []
+    # a packed total equal to the extent is served
+    plan.plan(fits, fits, num_query_rows=num_query_rows)
+    assert plan.active_shape == (16384, 2)
+    assert plan._state["scratch"].shape == (16384, 2052)
+
+
+def test_plan_extent_must_fit_max_chunk_size(monkeypatch):
+    """A supplied extent above max_chunk_size is refused, as on cutedsl."""
+    router, calls = _metadata_router(
+        monkeypatch, max_chunk_size=16384, max_batch_size=2
+    )
+    prefix = _prefix(8704, 8704)
+    with pytest.raises(ValueError, match="num_query_rows must fit max_chunk_size"):
+        router._cand.plan(prefix, prefix, num_query_rows=17408)
+    assert _specialized_allocations(calls) == []
+
+
+def test_auto_measured_toolkits_are_matched_pairs(monkeypatch):
+    """Only the stacks that were measured are admitted: torch build and
+    kernel compiler on the same release, 13.0 or 13.3."""
+    assert _SHIPPED_MEASURED_CUDA == (("13.0", "13.0"), ("13.3", "13.3"))
+    for build in VALIDATED_CUDA_VERSIONS:
+        for nvcc in VALIDATED_CUDA_VERSIONS:
+            with monkeypatch.context() as patch:
+                router, _ = _metadata_router(
+                    patch, max_chunk_size=16384, build=build, nvcc=nvcc
+                )
+                reason = router._outside_measured_region(router._cand, None)
+            admitted = build == nvcc and build in ("13.0", "13.3")
+            assert (reason is None) == admitted, (build, nvcc, reason)
+
+
+# ---------------------------------------------------------------------------
+# The same two properties on SM103.
+
+
+def _plan_peak_bytes(make):
+    """Peak device memory above the starting level while `make` builds and
+    plans a wrapper, and the wrapper."""
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    start = torch.cuda.memory_allocated()
+    wrapper = make()
+    return torch.cuda.max_memory_allocated() - start, wrapper
+
+
+@requires_sm103
+@requires_validated_toolkit
+def test_auto_plan_outside_region_allocates_only_cutedsl_state(monkeypatch):
+    """The reviewed plan on the device: an aligned single-request full
+    prefill of 32768 rows is outside the region. auto's peak device memory
+    while planning it is the cutedsl plan's, without the 1 GiB score
+    workspace and 256.5 MiB packed scratch of a specialized candidate."""
+    from flashinfer.attn_scores import mqa_topk_specialized as spec
+
+    rows = 32768
+    inp = _mk([rows], [rows], seed=94)
+    prefix = torch.tensor([0, rows], dtype=torch.int32, device="cuda")
+    out = torch.empty(rows, TOPK, dtype=torch.int32, device="cuda")
+
+    def planned(backend):
+        wrapper = FP8MQATopKWrapper(
+            backend=backend,
+            max_context_length=rows,
+            max_chunk_size=rows,
+            max_batch_size=1,
+            device="cuda",
+            num_heads=H,
+            compression_ratio=RATIO,
+            num_keys=inp["k"].shape[0],
+        )
+        wrapper.prepare_pool(inp["k"], k_scale=inp["k_scale"])
+        wrapper.plan(prefix, prefix)
+        return wrapper
+
+    planned("cutedsl")  # compile the stock kernels outside the measurement
+    cutedsl_peak, cutedsl = _plan_peak_bytes(lambda: planned("cutedsl"))
+    del cutedsl
+    materialized = []
+    materialize = spec.SpecializedTopKPlan._materialize_plan
+
+    def recorded(self, geometry):
+        materialized.append((geometry["T"], geometry["max_pages"]))
+        return materialize(self, geometry)
+
+    monkeypatch.setattr(spec.SpecializedTopKPlan, "_materialize_plan", recorded)
+    auto_peak, auto = _plan_peak_bytes(lambda: planned("auto"))
+    assert auto.resolved_backend == "cutedsl"
+    assert materialized == []
+    specialized_bytes = (1 << 30) + rows * spec.PACKED_WIDTH * 4
+    slack = 1 << 20
+    assert auto_peak <= cutedsl_peak + slack
+    auto.run(inp["q"], inp["weights"], inp["k"], k_scale=inp["k_scale"], out=out)
+    _check_live_prefix(inp, out, rows, rows)
+    del auto
+    # what the explicit backend allocates for the same plan
+    specialized_peak, specialized = _plan_peak_bytes(lambda: planned("specialized"))
+    assert materialized == [(rows, 128)]
+    assert specialized_peak >= specialized_bytes
+    assert specialized._capacity_plan._state["workspace"].numel() * 4 == 1 << 30
+
+
+def _planned_outcome(backend, inp, extent, num_query_rows):
+    """Plan and run on one backend; what the caller observes."""
+    wrapper = FP8MQATopKWrapper(
+        backend=backend,
+        max_context_length=1 << 15,
+        max_chunk_size=extent,
+        max_batch_size=len(inp["q_lens"]),
+        device="cuda",
+        num_heads=H,
+        compression_ratio=RATIO,
+        num_keys=inp["k"].shape[0],
+    )
+    wrapper.prepare_pool(inp["k"], k_scale=inp["k_scale"])
+    try:
+        wrapper.plan(inp["qo"], inp["kv"], num_query_rows=num_query_rows)
+        out = wrapper.run(
+            inp["q"][:extent],
+            inp["weights"][:extent],
+            inp["k"],
+            k_scale=inp["k_scale"],
+        ).clone()
+    except ValueError as e:
+        return wrapper, ("ValueError", str(e))
+    return wrapper, (wrapper.error.item(), wrapper.repair_error.item(), out)
+
+
+@requires_sm103
+@requires_validated_toolkit
+@pytest.mark.parametrize("num_query_rows", [None, 16384])
+def test_packed_total_over_the_extent_is_rejected_on_every_backend(num_query_rows):
+    """Two aligned requests of 8704 rows each fit max_chunk_size=16384 one
+    by one; their sum does not. The specialized backend refuses the plan
+    with the extent supplied or defaulted, and auto gives the caller what
+    cutedsl gives: the plan never reaches the specialized kernel."""
+    extent = 16384
+    inp = _mk([8704, 8704], [8704, 8704], seed=95)
+    _, refused = _planned_outcome("specialized", inp, extent, num_query_rows)
+    assert refused[0] == "ValueError"
+    assert "live rows exceed num_query_rows" in refused[1]
+    _, stock = _planned_outcome("cutedsl", inp, extent, num_query_rows)
+    wrapper, auto = _planned_outcome("auto", inp, extent, num_query_rows)
+    assert wrapper.resolved_backend == "cutedsl"
+    assert auto[:2] == stock[:2]
+    if stock[0] == "ValueError":
+        return
+    # cutedsl reports the invalid prefixes in its error word and invalidates
+    # the batch; auto returns exactly that
+    assert stock[0] != 0 and bool((stock[2] == -1).all())
+    assert torch.equal(auto[2], stock[2])
+    # a packed total equal to the extent is inside the region and is served
+    fits = _mk([8192, 8192], [8192, 8192], seed=96)
+    wrapper, served = _planned_outcome("auto", fits, extent, num_query_rows)
+    assert wrapper.resolved_backend == "specialized"
+    assert wrapper.active_shape == (extent, 2) and served[:2] == (0, 0)
+    assert torch.equal(served[2], _reference_rows(fits))
