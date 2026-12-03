@@ -34,6 +34,9 @@ from .compilation_context import CompilationContext
 from .jit import JitSpec, build_jit_specs
 from .jit import env as jit_env
 from .jit.activation import act_func_def_str, gen_act_and_mul_module
+from .jit.allreduce_fusion_ws2_specialized import (
+    gen_allreduce_fusion_ws2_specialized_module,
+)
 from .jit.attention import (
     gen_batch_decode_module,
     gen_batch_mla_module,
@@ -1179,9 +1182,6 @@ def gen_all_modules(
         jit_specs.append(gen_gemm_sm100_module_cutlass_bf16())
 
     if add_comm:
-        from .jit.allreduce_fusion_ws2_specialized import (
-            gen_allreduce_fusion_ws2_specialized_module,
-        )
         from .jit.comm import (
             gen_dcp_alltoall_module,
             gen_dcp_lse_reduce_module,
