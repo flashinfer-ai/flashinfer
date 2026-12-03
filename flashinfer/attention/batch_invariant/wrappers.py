@@ -2392,13 +2392,17 @@ class BatchInvariantAttention:
 
     def _block_scales(self, kv_cache_sf, k, v, D: int, cls: str):
         """The NVFP4-KV class's ``kv_cache_sf`` in the wrappers' forms -- a ``(k_sf, v_sf)`` tuple of tensors of the cache's
-        leading dimensions with ``D / 16`` scales per row, or (paged kinds) one 5-D tensor with K and V scales on dim 1 -- as two
-        byte tensors (e4m3 or uint8 storage); anything else raises."""
+        leading dimensions with ``D / 16`` scales per row, or one packed tensor with K and V scales on dim 1 (4-D for ragged,
+        5-D for paged) -- as two byte tensors (e4m3 or uint8 storage)."""
         from ...utils import _unpack_paged_kv_cache
 
         try:
-            if isinstance(kv_cache_sf, torch.Tensor) and self.kind == "ragged":
-                raise ValueError("the ragged wrapper takes a (k_sf, v_sf) tuple")
+            if self.kind == "ragged" and isinstance(kv_cache_sf, torch.Tensor):
+                if kv_cache_sf.ndim != 4 or kv_cache_sf.size(1) != 2:
+                    raise ValueError(
+                        "expected a 4-D ragged scale tensor with K and V on dim 1"
+                    )
+                kv_cache_sf = kv_cache_sf.unbind(dim=1)
             if isinstance(kv_cache_sf, (tuple, list)) and len(kv_cache_sf) != 2:
                 raise ValueError("two scale tensors")
             if self.kind == "ragged":
@@ -2414,7 +2418,7 @@ class BatchInvariantAttention:
             raise unsupported(
                 cls,
                 f"kv_cache_sf of this form ({e})",
-                "a (k_sf, v_sf) tuple of block-scale tensors (or the paged wrappers' single 5-D tensor)",
+                "a (k_sf, v_sf) tuple of block-scale tensors or a packed scale tensor with K and V on dim 1",
             ) from None
         out = []
         for name, sf, cache in (("k_sf", k_sf, k), ("v_sf", v_sf, v)):

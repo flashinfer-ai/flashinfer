@@ -1107,7 +1107,7 @@ def fp4_run_paged_prefill(fp, layout="NHD", window_left=-1, sf=None, **plan_kw):
     )
 
 
-def fp4_run_ragged_prefill(fp, layout="NHD", window_left=-1):
+def fp4_run_ragged_prefill(fp, layout="NHD", window_left=-1, *, sf=None):
     pr = fp.pr
     w = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
         workspace(pr.device), layout, batch_invariant=True
@@ -1128,7 +1128,7 @@ def fp4_run_ragged_prefill(fp, layout="NHD", window_left=-1):
         pr.q,
         k,
         v,
-        kv_cache_sf=fp.sf_ragged(layout),
+        kv_cache_sf=fp.sf_ragged(layout) if sf is None else sf,
         k_scale=fp.k_scale,
         v_scale=fp.v_scale,
     )
@@ -1262,13 +1262,19 @@ def test_nvfp4_matches_reference_and_the_bf16_class_oracle(D):
 @pytest.mark.parametrize("D", [64, 128, 256])
 @pytest.mark.parametrize("layout", ["NHD", "HND"])
 def test_nvfp4_prefill_decode_paged_ragged_agree(D, layout):
-    """R4 for the NVFP4-KV class: prefill rows == decode rows, paged == ragged, in both cache layouts; the 5-D kv_cache_sf form
-    is the tuple form."""
+    """R4 for the NVFP4-KV class: prefill rows == decode rows, paged == ragged, and packed scales == tuple scales
+    in both cache layouts."""
     fp = fp4_problem([256, 1, 1024, 33], [1500, 2500, 1024, 4096], 32, 8, D, 16, 2)
     pre = fp4_run_paged_prefill(fp, layout)
     dec, last = fp4_run_decode(fp, layout)
     assert torch.equal(bits(pre[last]), bits(dec))
-    assert torch.equal(bits(pre), bits(fp4_run_ragged_prefill(fp, layout)))
+    ragged = fp4_run_ragged_prefill(fp, layout)
+    assert torch.equal(bits(pre), bits(ragged))
+    packed_ragged_sf = torch.stack(fp.sf_ragged(layout), dim=1)
+    assert torch.equal(
+        bits(ragged),
+        bits(fp4_run_ragged_prefill(fp, layout, sf=packed_ragged_sf)),
+    )
     pr = fp.pr
     w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
         workspace(pr.device), layout, batch_invariant=True
