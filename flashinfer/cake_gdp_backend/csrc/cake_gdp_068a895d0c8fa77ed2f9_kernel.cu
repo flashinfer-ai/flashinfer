@@ -61,7 +61,7 @@ __device__ __forceinline__ float approx_rcp(float x) {
 extern "C" {
 
 __global__ __launch_bounds__(128) void
-kernel_cake_gdp_068a895d0c8fa77ed2f9(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k, __nv_bfloat16* __restrict__ v, float* __restrict__ state, float* __restrict__ A_log, __nv_bfloat16* __restrict__ a, float* __restrict__ dt_bias, __nv_bfloat16* __restrict__ b, __nv_bfloat16* __restrict__ out, int* __restrict__ initial_state_indices, int* __restrict__ output_state_indices, int* __restrict__ ssm_state_indices, CakeFastDivmod heads, int num_tokens, float scale, float lower_bound, int disable_state_update, int use_ssm_state_indices, long long state_size_p0, long long state_stride_p0, long long state_stride_p1, long long k_stride_p0, long long k_stride_p1, long long k_stride_p2, long long v_stride_p0, long long v_stride_p1, long long v_stride_p2, long long b_stride_p0, long long b_stride_p1, long long b_stride_p2, long long q_stride_p0, long long q_stride_p1, long long q_stride_p2, long long a_stride_p0, long long a_stride_p1, long long a_stride_p2, long long state_stride_p2, long long out_stride_p0, long long out_stride_p1, long long out_stride_p2, long long ssm_state_indices_stride_p0, long long ssm_state_indices_stride_p1)
+kernel_cake_gdp_068a895d0c8fa77ed2f9(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k, __nv_bfloat16* __restrict__ v, float* __restrict__ state, float* __restrict__ A_log, __nv_bfloat16* __restrict__ a, float* __restrict__ dt_bias, __nv_bfloat16* __restrict__ b, __nv_bfloat16* __restrict__ out, int* __restrict__ initial_state_indices, int* __restrict__ output_state_indices, int* __restrict__ ssm_state_indices, CakeFastDivmod heads, int num_tokens, float scale, int disable_state_update, int use_ssm_state_indices, long long state_size_p0, long long state_stride_p0, long long state_stride_p1, long long k_stride_p0, long long k_stride_p1, long long k_stride_p2, long long v_stride_p0, long long v_stride_p1, long long v_stride_p2, long long b_stride_p0, long long b_stride_p1, long long b_stride_p2, long long q_stride_p0, long long q_stride_p1, long long q_stride_p2, long long a_stride_p0, long long a_stride_p1, long long a_stride_p2, long long state_stride_p2, long long out_stride_p0, long long out_stride_p1, long long out_stride_p2, long long ssm_state_indices_stride_p0, long long ssm_state_indices_stride_p1, float lower_bound)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -270,11 +270,11 @@ kernel_cake_gdp_068a895d0c8fa77ed2f9(__nv_bfloat16* __restrict__ q, __nv_bfloat1
                 }
                 float _exp_9 = __expf(pre_s[4]);
                 float g_log = -_exp_9 * softplus_x;
-                float _max_10;
-                asm("max.NaN.f32 %0, %1, %2;" : "=f"(_max_10) : "f"(g_log), "f"(lower_bound));
-                g_log = _max_10;
-                float _exp_11 = __expf(g_log);
-                sAlpha[pre_t] = _exp_11;
+                if (g_log < lower_bound) {
+                    g_log = lower_bound;
+                }
+                float _exp_10 = __expf(g_log);
+                sAlpha[pre_t] = _exp_10;
             }
         }
         asm volatile("cp.async.wait_group 0;");
@@ -326,11 +326,11 @@ kernel_cake_gdp_068a895d0c8fa77ed2f9(__nv_bfloat16* __restrict__ q, __nv_bfloat1
                     k_pair0_x_10 = fma_1_2_1;
                     k_pair0_y_10 = fma_2_2_1;
                     float sum_hk = k_pair0_x_10 + k_pair0_y_10;
-                    float _warp_reduce_12 = sum_hk;
+                    float _warp_reduce_11 = sum_hk;
                     #pragma unroll
                     for (int offset = 16; offset > 0; offset >>= 1)
-                        _warp_reduce_12 += __shfl_xor_sync(0xFFFFFFFF, _warp_reduce_12, offset);
-                    sum_hk = _warp_reduce_12;
+                        _warp_reduce_11 += __shfl_xor_sync(0xFFFFFFFF, _warp_reduce_11, offset);
+                    sum_hk = _warp_reduce_11;
                     float v_val = sV[m * 8 + local_row];
                     float beta_val = sBeta[m];
                     float v_new = (v_val - sum_hk) * beta_val;
@@ -366,11 +366,11 @@ kernel_cake_gdp_068a895d0c8fa77ed2f9(__nv_bfloat16* __restrict__ q, __nv_bfloat1
                 k_pair0_x_14 = fma_1_5_1;
                 k_pair0_y_14 = fma_2_5_1;
                 float sum_hq = k_pair0_x_14 + k_pair0_y_14;
-                float _warp_reduce_13 = sum_hq;
+                float _warp_reduce_12 = sum_hq;
                 #pragma unroll
                 for (int offset = 16; offset > 0; offset >>= 1)
-                    _warp_reduce_13 += __shfl_xor_sync(0xFFFFFFFF, _warp_reduce_13, offset);
-                sum_hq = _warp_reduce_13;
+                    _warp_reduce_12 += __shfl_xor_sync(0xFFFFFFFF, _warp_reduce_12, offset);
+                sum_hq = _warp_reduce_12;
                 if (lane_local == 0) {
                     long long out_index = (long long)n * out_stride_p0 + (long long)t * out_stride_p1 + (long long)h * out_stride_p2;
                     out[out_index + (long long)v_row] = sum_hq;

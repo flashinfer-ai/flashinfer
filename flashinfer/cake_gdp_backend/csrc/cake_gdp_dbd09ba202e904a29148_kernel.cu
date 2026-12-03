@@ -83,7 +83,7 @@ __device__ __forceinline__ float2 fma_f32x2_rn_ftz(float2 a, float2 b, float2 c)
 extern "C" {
 
 __global__ __launch_bounds__(128) void
-kernel_cake_gdp_dbd09ba202e904a29148(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k, __nv_bfloat16* __restrict__ v, __half* __restrict__ state, float* __restrict__ A_log, __nv_bfloat16* __restrict__ a, float* __restrict__ dt_bias, __nv_bfloat16* __restrict__ b, __nv_bfloat16* __restrict__ out, int* __restrict__ initial_state_indices, int* __restrict__ output_state_indices, int* __restrict__ ssm_state_indices, long long* __restrict__ rand_seed, CakeFastDivmod heads, int num_tokens, float scale, float lower_bound, int disable_state_update, int use_ssm_state_indices, int philox_rounds, long long state_size_p0, long long state_stride_p0, long long state_stride_p1, long long k_stride_p0, long long k_stride_p1, long long k_stride_p2, long long v_stride_p0, long long v_stride_p1, long long v_stride_p2, long long b_stride_p0, long long b_stride_p1, long long b_stride_p2, long long q_stride_p0, long long q_stride_p1, long long q_stride_p2, long long a_stride_p0, long long a_stride_p1, long long a_stride_p2, long long state_stride_p2, long long out_stride_p0, long long out_stride_p1, long long out_stride_p2, long long ssm_state_indices_stride_p0, long long ssm_state_indices_stride_p1)
+kernel_cake_gdp_dbd09ba202e904a29148(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k, __nv_bfloat16* __restrict__ v, __half* __restrict__ state, float* __restrict__ A_log, __nv_bfloat16* __restrict__ a, float* __restrict__ dt_bias, __nv_bfloat16* __restrict__ b, __nv_bfloat16* __restrict__ out, int* __restrict__ initial_state_indices, int* __restrict__ output_state_indices, int* __restrict__ ssm_state_indices, long long* __restrict__ rand_seed, CakeFastDivmod heads, int num_tokens, float scale, int disable_state_update, int use_ssm_state_indices, int philox_rounds, long long state_size_p0, long long state_stride_p0, long long state_stride_p1, long long k_stride_p0, long long k_stride_p1, long long k_stride_p2, long long v_stride_p0, long long v_stride_p1, long long v_stride_p2, long long b_stride_p0, long long b_stride_p1, long long b_stride_p2, long long q_stride_p0, long long q_stride_p1, long long q_stride_p2, long long a_stride_p0, long long a_stride_p1, long long a_stride_p2, long long state_stride_p2, long long out_stride_p0, long long out_stride_p1, long long out_stride_p2, long long ssm_state_indices_stride_p0, long long ssm_state_indices_stride_p1, float lower_bound)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -295,11 +295,11 @@ kernel_cake_gdp_dbd09ba202e904a29148(__nv_bfloat16* __restrict__ q, __nv_bfloat1
                 }
                 float _exp_11 = __expf(pre_s[4]);
                 float g_log = -_exp_11 * softplus_x;
-                float _max_12;
-                asm("max.NaN.f32 %0, %1, %2;" : "=f"(_max_12) : "f"(g_log), "f"(lower_bound));
-                g_log = _max_12;
-                float _exp_13 = __expf(g_log);
-                sAlpha[pre_t] = _exp_13;
+                if (g_log < lower_bound) {
+                    g_log = lower_bound;
+                }
+                float _exp_12 = __expf(g_log);
+                sAlpha[pre_t] = _exp_12;
             }
         }
         __syncthreads();
@@ -326,16 +326,16 @@ kernel_cake_gdp_dbd09ba202e904a29148(__nv_bfloat16* __restrict__ q, __nv_bfloat1
                 sum_k_pair_0 = fma_f32x2_rn_ftz(ha_pair0_2, k_pair0_3_1, sum_k_pair_0);
                 float sum_a = sum_k_pair_2.x + sum_k_pair_2.y;
                 float sum_b = sum_k_pair_0.x + sum_k_pair_0.y;
-                float _shfl_xor_sync_14 = __shfl_xor_sync(0xFFFFFFFF, sum_b, 16);
+                float _shfl_xor_sync_13 = __shfl_xor_sync(0xFFFFFFFF, sum_b, 16);
+                sum_a = sum_a + _shfl_xor_sync_13;
+                float _shfl_xor_sync_14 = __shfl_xor_sync(0xFFFFFFFF, sum_a, 8);
                 sum_a = sum_a + _shfl_xor_sync_14;
-                float _shfl_xor_sync_15 = __shfl_xor_sync(0xFFFFFFFF, sum_a, 8);
+                float _shfl_xor_sync_15 = __shfl_xor_sync(0xFFFFFFFF, sum_a, 4);
                 sum_a = sum_a + _shfl_xor_sync_15;
-                float _shfl_xor_sync_16 = __shfl_xor_sync(0xFFFFFFFF, sum_a, 4);
+                float _shfl_xor_sync_16 = __shfl_xor_sync(0xFFFFFFFF, sum_a, 2);
                 sum_a = sum_a + _shfl_xor_sync_16;
-                float _shfl_xor_sync_17 = __shfl_xor_sync(0xFFFFFFFF, sum_a, 2);
+                float _shfl_xor_sync_17 = __shfl_xor_sync(0xFFFFFFFF, sum_a, 1);
                 sum_a = sum_a + _shfl_xor_sync_17;
-                float _shfl_xor_sync_18 = __shfl_xor_sync(0xFFFFFFFF, sum_a, 1);
-                sum_a = sum_a + _shfl_xor_sync_18;
                 sum_a = sum_a;
                 float v_a = sV[m * 8 + row_a];
                 float beta_val = sBeta[m];
@@ -356,16 +356,16 @@ kernel_cake_gdp_dbd09ba202e904a29148(__nv_bfloat16* __restrict__ q, __nv_bfloat1
             sum_k_pair_1_1 = fma_f32x2_rn_ftz(ha_pair0_2, k_pair0_5_1, sum_k_pair_1_1);
             float sum_hq_a = sum_k_pair_3.x + sum_k_pair_3.y;
             float sum_hq_b = sum_k_pair_1_1.x + sum_k_pair_1_1.y;
-            float _shfl_xor_sync_19 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_b, 16);
+            float _shfl_xor_sync_18 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_b, 16);
+            sum_hq_a = sum_hq_a + _shfl_xor_sync_18;
+            float _shfl_xor_sync_19 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_a, 8);
             sum_hq_a = sum_hq_a + _shfl_xor_sync_19;
-            float _shfl_xor_sync_20 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_a, 8);
+            float _shfl_xor_sync_20 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_a, 4);
             sum_hq_a = sum_hq_a + _shfl_xor_sync_20;
-            float _shfl_xor_sync_21 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_a, 4);
+            float _shfl_xor_sync_21 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_a, 2);
             sum_hq_a = sum_hq_a + _shfl_xor_sync_21;
-            float _shfl_xor_sync_22 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_a, 2);
+            float _shfl_xor_sync_22 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_a, 1);
             sum_hq_a = sum_hq_a + _shfl_xor_sync_22;
-            float _shfl_xor_sync_23 = __shfl_xor_sync(0xFFFFFFFF, sum_hq_a, 1);
-            sum_hq_a = sum_hq_a + _shfl_xor_sync_23;
             sum_hq_a = sum_hq_a;
             if ((lane_local & 15) == 0) {
                 long long out_index = (long long)n * out_stride_p0 + (long long)t * out_stride_p1 + (long long)h * out_stride_p2;
@@ -469,39 +469,39 @@ kernel_cake_gdp_dbd09ba202e904a29148(__nv_bfloat16* __restrict__ q, __nv_bfloat1
                 if (philox_rounds != 0) {
                     unsigned int w0 = ((high != 0) ? h_noise[2] : h_noise[0]);
                     unsigned int w1 = ((high != 0) ? h_noise[3] : h_noise[1]);
+                    uint32_t _cvt_rs_x2_f32_23;
+                    asm("cvt.rs.f16x2.f32 %0, %1, %2, %3;" : "=r"(_cvt_rs_x2_f32_23) : "f"(ha_pair0.y), "f"(ha_pair0.x), "r"(w0 & 536813567));
+                    h_words[0] = _cvt_rs_x2_f32_23;
                     uint32_t _cvt_rs_x2_f32_24;
-                    asm("cvt.rs.f16x2.f32 %0, %1, %2, %3;" : "=r"(_cvt_rs_x2_f32_24) : "f"(ha_pair0.y), "f"(ha_pair0.x), "r"(w0 & 536813567));
-                    h_words[0] = _cvt_rs_x2_f32_24;
-                    uint32_t _cvt_rs_x2_f32_25;
-                    asm("cvt.rs.f16x2.f32 %0, %1, %2, %3;" : "=r"(_cvt_rs_x2_f32_25) : "f"(ha_pair0_0.y), "f"(ha_pair0_0.x), "r"(w1 & 536813567));
-                    h_words[1] = _cvt_rs_x2_f32_25;
+                    asm("cvt.rs.f16x2.f32 %0, %1, %2, %3;" : "=r"(_cvt_rs_x2_f32_24) : "f"(ha_pair0_0.y), "f"(ha_pair0_0.x), "r"(w1 & 536813567));
+                    h_words[1] = _cvt_rs_x2_f32_24;
                 }
                 if (philox_rounds == 0) {
+                    uint32_t _cvt_rn_f16x2_f32_25;
+                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_25) : "f"(ha_pair0.y), "f"(ha_pair0.x));
+                    h_words[0] = _cvt_rn_f16x2_f32_25;
                     uint32_t _cvt_rn_f16x2_f32_26;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_26) : "f"(ha_pair0.y), "f"(ha_pair0.x));
-                    h_words[0] = _cvt_rn_f16x2_f32_26;
-                    uint32_t _cvt_rn_f16x2_f32_27;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_27) : "f"(ha_pair0_0.y), "f"(ha_pair0_0.x));
-                    h_words[1] = _cvt_rn_f16x2_f32_27;
+                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_26) : "f"(ha_pair0_0.y), "f"(ha_pair0_0.x));
+                    h_words[1] = _cvt_rn_f16x2_f32_26;
                 }
                 reinterpret_cast<int2*>(state + (snap_head + (long long)v_row_a * state_stride_p2 + (long long)k_col0))[0] = reinterpret_cast<int2*>(h_words)[0];
                 if (philox_rounds != 0) {
                     unsigned int w0_1 = ((high != 0) ? h_noise[6] : h_noise[4]);
                     unsigned int w1_1 = ((high != 0) ? h_noise[7] : h_noise[5]);
+                    uint32_t _cvt_rs_x2_f32_27;
+                    asm("cvt.rs.f16x2.f32 %0, %1, %2, %3;" : "=r"(_cvt_rs_x2_f32_27) : "f"(ha_pair0_1.y), "f"(ha_pair0_1.x), "r"(w0_1 & 536813567));
+                    h_words[0] = _cvt_rs_x2_f32_27;
                     uint32_t _cvt_rs_x2_f32_28;
-                    asm("cvt.rs.f16x2.f32 %0, %1, %2, %3;" : "=r"(_cvt_rs_x2_f32_28) : "f"(ha_pair0_1.y), "f"(ha_pair0_1.x), "r"(w0_1 & 536813567));
-                    h_words[0] = _cvt_rs_x2_f32_28;
-                    uint32_t _cvt_rs_x2_f32_29;
-                    asm("cvt.rs.f16x2.f32 %0, %1, %2, %3;" : "=r"(_cvt_rs_x2_f32_29) : "f"(ha_pair0_2.y), "f"(ha_pair0_2.x), "r"(w1_1 & 536813567));
-                    h_words[1] = _cvt_rs_x2_f32_29;
+                    asm("cvt.rs.f16x2.f32 %0, %1, %2, %3;" : "=r"(_cvt_rs_x2_f32_28) : "f"(ha_pair0_2.y), "f"(ha_pair0_2.x), "r"(w1_1 & 536813567));
+                    h_words[1] = _cvt_rs_x2_f32_28;
                 }
                 if (philox_rounds == 0) {
+                    uint32_t _cvt_rn_f16x2_f32_29;
+                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_29) : "f"(ha_pair0_1.y), "f"(ha_pair0_1.x));
+                    h_words[0] = _cvt_rn_f16x2_f32_29;
                     uint32_t _cvt_rn_f16x2_f32_30;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_30) : "f"(ha_pair0_1.y), "f"(ha_pair0_1.x));
-                    h_words[0] = _cvt_rn_f16x2_f32_30;
-                    uint32_t _cvt_rn_f16x2_f32_31;
-                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_31) : "f"(ha_pair0_2.y), "f"(ha_pair0_2.x));
-                    h_words[1] = _cvt_rn_f16x2_f32_31;
+                    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_30) : "f"(ha_pair0_2.y), "f"(ha_pair0_2.x));
+                    h_words[1] = _cvt_rn_f16x2_f32_30;
                 }
                 reinterpret_cast<int2*>(state + (snap_head + (long long)v_row_b * state_stride_p2 + (long long)k_col0))[0] = reinterpret_cast<int2*>(h_words)[0];
             }
@@ -602,39 +602,39 @@ kernel_cake_gdp_dbd09ba202e904a29148(__nv_bfloat16* __restrict__ q, __nv_bfloat1
                     if (philox_rounds != 0) {
                         unsigned int w0_2 = ((high_1 != 0) ? h_noise[2] : h_noise[0]);
                         unsigned int w1_2 = ((high_1 != 0) ? h_noise[3] : h_noise[1]);
+                        uint32_t _cvt_rs_x2_f32_31;
+                        asm("cvt.rs.f16x2.f32 %0, %1, %2, %3;" : "=r"(_cvt_rs_x2_f32_31) : "f"(ha_pair0.y), "f"(ha_pair0.x), "r"(w0_2 & 536813567));
+                        h_words[0] = _cvt_rs_x2_f32_31;
                         uint32_t _cvt_rs_x2_f32_32;
-                        asm("cvt.rs.f16x2.f32 %0, %1, %2, %3;" : "=r"(_cvt_rs_x2_f32_32) : "f"(ha_pair0.y), "f"(ha_pair0.x), "r"(w0_2 & 536813567));
-                        h_words[0] = _cvt_rs_x2_f32_32;
-                        uint32_t _cvt_rs_x2_f32_33;
-                        asm("cvt.rs.f16x2.f32 %0, %1, %2, %3;" : "=r"(_cvt_rs_x2_f32_33) : "f"(ha_pair0_0.y), "f"(ha_pair0_0.x), "r"(w1_2 & 536813567));
-                        h_words[1] = _cvt_rs_x2_f32_33;
+                        asm("cvt.rs.f16x2.f32 %0, %1, %2, %3;" : "=r"(_cvt_rs_x2_f32_32) : "f"(ha_pair0_0.y), "f"(ha_pair0_0.x), "r"(w1_2 & 536813567));
+                        h_words[1] = _cvt_rs_x2_f32_32;
                     }
                     if (philox_rounds == 0) {
+                        uint32_t _cvt_rn_f16x2_f32_33;
+                        asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_33) : "f"(ha_pair0.y), "f"(ha_pair0.x));
+                        h_words[0] = _cvt_rn_f16x2_f32_33;
                         uint32_t _cvt_rn_f16x2_f32_34;
-                        asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_34) : "f"(ha_pair0.y), "f"(ha_pair0.x));
-                        h_words[0] = _cvt_rn_f16x2_f32_34;
-                        uint32_t _cvt_rn_f16x2_f32_35;
-                        asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_35) : "f"(ha_pair0_0.y), "f"(ha_pair0_0.x));
-                        h_words[1] = _cvt_rn_f16x2_f32_35;
+                        asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_34) : "f"(ha_pair0_0.y), "f"(ha_pair0_0.x));
+                        h_words[1] = _cvt_rn_f16x2_f32_34;
                     }
                     reinterpret_cast<int2*>(state + (write_state_head_base + (long long)v_row_a * state_stride_p2 + (long long)k_col0))[0] = reinterpret_cast<int2*>(h_words)[0];
                     if (philox_rounds != 0) {
                         unsigned int w0_3 = ((high_1 != 0) ? h_noise[6] : h_noise[4]);
                         unsigned int w1_3 = ((high_1 != 0) ? h_noise[7] : h_noise[5]);
+                        uint32_t _cvt_rs_x2_f32_35;
+                        asm("cvt.rs.f16x2.f32 %0, %1, %2, %3;" : "=r"(_cvt_rs_x2_f32_35) : "f"(ha_pair0_1.y), "f"(ha_pair0_1.x), "r"(w0_3 & 536813567));
+                        h_words[0] = _cvt_rs_x2_f32_35;
                         uint32_t _cvt_rs_x2_f32_36;
-                        asm("cvt.rs.f16x2.f32 %0, %1, %2, %3;" : "=r"(_cvt_rs_x2_f32_36) : "f"(ha_pair0_1.y), "f"(ha_pair0_1.x), "r"(w0_3 & 536813567));
-                        h_words[0] = _cvt_rs_x2_f32_36;
-                        uint32_t _cvt_rs_x2_f32_37;
-                        asm("cvt.rs.f16x2.f32 %0, %1, %2, %3;" : "=r"(_cvt_rs_x2_f32_37) : "f"(ha_pair0_2.y), "f"(ha_pair0_2.x), "r"(w1_3 & 536813567));
-                        h_words[1] = _cvt_rs_x2_f32_37;
+                        asm("cvt.rs.f16x2.f32 %0, %1, %2, %3;" : "=r"(_cvt_rs_x2_f32_36) : "f"(ha_pair0_2.y), "f"(ha_pair0_2.x), "r"(w1_3 & 536813567));
+                        h_words[1] = _cvt_rs_x2_f32_36;
                     }
                     if (philox_rounds == 0) {
+                        uint32_t _cvt_rn_f16x2_f32_37;
+                        asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_37) : "f"(ha_pair0_1.y), "f"(ha_pair0_1.x));
+                        h_words[0] = _cvt_rn_f16x2_f32_37;
                         uint32_t _cvt_rn_f16x2_f32_38;
-                        asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_38) : "f"(ha_pair0_1.y), "f"(ha_pair0_1.x));
-                        h_words[0] = _cvt_rn_f16x2_f32_38;
-                        uint32_t _cvt_rn_f16x2_f32_39;
-                        asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_39) : "f"(ha_pair0_2.y), "f"(ha_pair0_2.x));
-                        h_words[1] = _cvt_rn_f16x2_f32_39;
+                        asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(_cvt_rn_f16x2_f32_38) : "f"(ha_pair0_2.y), "f"(ha_pair0_2.x));
+                        h_words[1] = _cvt_rn_f16x2_f32_38;
                     }
                     reinterpret_cast<int2*>(state + (write_state_head_base + (long long)v_row_b * state_stride_p2 + (long long)k_col0))[0] = reinterpret_cast<int2*>(h_words)[0];
                 }

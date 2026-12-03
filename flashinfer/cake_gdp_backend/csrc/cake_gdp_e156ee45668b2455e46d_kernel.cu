@@ -85,7 +85,7 @@ __device__ __forceinline__ float2 fma_f32x2_rn_ftz(float2 a, float2 b, float2 c)
 extern "C" {
 
 __global__ __launch_bounds__(128, LAUNCH_MIN_BLOCKS) void
-kernel_cake_gdp_e156ee45668b2455e46d(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k, __nv_bfloat16* __restrict__ v, float* __restrict__ state, float* __restrict__ A_log, __nv_bfloat16* __restrict__ a, float* __restrict__ dt_bias, __nv_bfloat16* __restrict__ b, __nv_bfloat16* __restrict__ out, int* __restrict__ initial_state_indices, int* __restrict__ output_state_indices, int* __restrict__ ssm_state_indices, CakeFastDivmod heads, int num_tokens, float scale, float lower_bound, int disable_state_update, int use_ssm_state_indices, long long state_size_p0, long long state_stride_p1, long long state_stride_p2, long long state_stride_p0, long long k_stride_p0, long long k_stride_p1, long long k_stride_p2, long long v_stride_p0, long long v_stride_p1, long long v_stride_p2, long long b_stride_p0, long long b_stride_p1, long long b_stride_p2, long long q_stride_p0, long long q_stride_p1, long long q_stride_p2, long long a_stride_p0, long long a_stride_p1, long long a_stride_p2, long long ssm_state_indices_stride_p0, long long ssm_state_indices_stride_p1, long long out_stride_p0, long long out_stride_p1, long long out_stride_p2)
+kernel_cake_gdp_e156ee45668b2455e46d(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k, __nv_bfloat16* __restrict__ v, float* __restrict__ state, float* __restrict__ A_log, __nv_bfloat16* __restrict__ a, float* __restrict__ dt_bias, __nv_bfloat16* __restrict__ b, __nv_bfloat16* __restrict__ out, int* __restrict__ initial_state_indices, int* __restrict__ output_state_indices, int* __restrict__ ssm_state_indices, CakeFastDivmod heads, int num_tokens, float scale, int disable_state_update, int use_ssm_state_indices, long long state_size_p0, long long state_stride_p1, long long state_stride_p2, long long state_stride_p0, long long k_stride_p0, long long k_stride_p1, long long k_stride_p2, long long v_stride_p0, long long v_stride_p1, long long v_stride_p2, long long b_stride_p0, long long b_stride_p1, long long b_stride_p2, long long q_stride_p0, long long q_stride_p1, long long q_stride_p2, long long a_stride_p0, long long a_stride_p1, long long a_stride_p2, long long ssm_state_indices_stride_p0, long long ssm_state_indices_stride_p1, long long out_stride_p0, long long out_stride_p1, long long out_stride_p2, float lower_bound)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -447,9 +447,9 @@ kernel_cake_gdp_e156ee45668b2455e46d(__nv_bfloat16* __restrict__ q, __nv_bfloat1
             }
             float _exp_28 = __expf(a_log_v);
             float g_log = -_exp_28 * softplus_x;
-            float _max_29;
-            asm("max.NaN.f32 %0, %1, %2;" : "=f"(_max_29) : "f"(g_log), "f"(lower_bound));
-            g_log = _max_29;
+            if (g_log < lower_bound) {
+                g_log = lower_bound;
+            }
             float alpha = __expf(g_log);
             if (lane_local == 0) {
                 sAlpha[t0_1] = alpha;
@@ -566,12 +566,12 @@ kernel_cake_gdp_e156ee45668b2455e46d(__nv_bfloat16* __restrict__ q, __nv_bfloat1
             acc0 = fma_f32x2_rn_ftz(S2[6], k2[6], acc0);
             acc0 = fma_f32x2_rn_ftz(S2[7], k2[7], acc0);
             float dot = acc0.x + acc0.y;
-            float _shfl_xor_sync_30 = __shfl_xor_sync(0xFFFFFFFF, dot, 1);
+            float _shfl_xor_sync_29 = __shfl_xor_sync(0xFFFFFFFF, dot, 1);
+            dot = dot + _shfl_xor_sync_29;
+            float _shfl_xor_sync_30 = __shfl_xor_sync(0xFFFFFFFF, dot, 2);
             dot = dot + _shfl_xor_sync_30;
-            float _shfl_xor_sync_31 = __shfl_xor_sync(0xFFFFFFFF, dot, 2);
+            float _shfl_xor_sync_31 = __shfl_xor_sync(0xFFFFFFFF, dot, 4);
             dot = dot + _shfl_xor_sync_31;
-            float _shfl_xor_sync_32 = __shfl_xor_sync(0xFFFFFFFF, dot, 4);
-            dot = dot + _shfl_xor_sync_32;
             float vn_0 = (v_regs[0] - dot) * beta_0;
             float2 vn2_0 = make_float2(vn_0, vn_0);
             S2[0] = fma_f32x2_rn_ftz(k2[0], vn2_0, S2[0]);
@@ -592,12 +592,12 @@ kernel_cake_gdp_e156ee45668b2455e46d(__nv_bfloat16* __restrict__ q, __nv_bfloat1
             acc0_0 = fma_f32x2_rn_ftz(S2[14], k2[6], acc0_0);
             acc0_0 = fma_f32x2_rn_ftz(S2[15], k2[7], acc0_0);
             float dot_0 = acc0_0.x + acc0_0.y;
-            float _shfl_xor_sync_33 = __shfl_xor_sync(0xFFFFFFFF, dot_0, 1);
+            float _shfl_xor_sync_32 = __shfl_xor_sync(0xFFFFFFFF, dot_0, 1);
+            dot_0 = dot_0 + _shfl_xor_sync_32;
+            float _shfl_xor_sync_33 = __shfl_xor_sync(0xFFFFFFFF, dot_0, 2);
             dot_0 = dot_0 + _shfl_xor_sync_33;
-            float _shfl_xor_sync_34 = __shfl_xor_sync(0xFFFFFFFF, dot_0, 2);
+            float _shfl_xor_sync_34 = __shfl_xor_sync(0xFFFFFFFF, dot_0, 4);
             dot_0 = dot_0 + _shfl_xor_sync_34;
-            float _shfl_xor_sync_35 = __shfl_xor_sync(0xFFFFFFFF, dot_0, 4);
-            dot_0 = dot_0 + _shfl_xor_sync_35;
             float vn_1 = (v_regs[1] - dot_0) * beta_0;
             float2 vn2_1 = make_float2(vn_1, vn_1);
             S2[8] = fma_f32x2_rn_ftz(k2[0], vn2_1, S2[8]);
@@ -618,12 +618,12 @@ kernel_cake_gdp_e156ee45668b2455e46d(__nv_bfloat16* __restrict__ q, __nv_bfloat1
             acc0_1 = fma_f32x2_rn_ftz(S2[22], k2[6], acc0_1);
             acc0_1 = fma_f32x2_rn_ftz(S2[23], k2[7], acc0_1);
             float dot_1 = acc0_1.x + acc0_1.y;
-            float _shfl_xor_sync_36 = __shfl_xor_sync(0xFFFFFFFF, dot_1, 1);
+            float _shfl_xor_sync_35 = __shfl_xor_sync(0xFFFFFFFF, dot_1, 1);
+            dot_1 = dot_1 + _shfl_xor_sync_35;
+            float _shfl_xor_sync_36 = __shfl_xor_sync(0xFFFFFFFF, dot_1, 2);
             dot_1 = dot_1 + _shfl_xor_sync_36;
-            float _shfl_xor_sync_37 = __shfl_xor_sync(0xFFFFFFFF, dot_1, 2);
+            float _shfl_xor_sync_37 = __shfl_xor_sync(0xFFFFFFFF, dot_1, 4);
             dot_1 = dot_1 + _shfl_xor_sync_37;
-            float _shfl_xor_sync_38 = __shfl_xor_sync(0xFFFFFFFF, dot_1, 4);
-            dot_1 = dot_1 + _shfl_xor_sync_38;
             float vn_2 = (v_regs[2] - dot_1) * beta_0;
             float2 vn2_2 = make_float2(vn_2, vn_2);
             S2[16] = fma_f32x2_rn_ftz(k2[0], vn2_2, S2[16]);
@@ -644,12 +644,12 @@ kernel_cake_gdp_e156ee45668b2455e46d(__nv_bfloat16* __restrict__ q, __nv_bfloat1
             acc0_2 = fma_f32x2_rn_ftz(S2[30], k2[6], acc0_2);
             acc0_2 = fma_f32x2_rn_ftz(S2[31], k2[7], acc0_2);
             float dot_2 = acc0_2.x + acc0_2.y;
-            float _shfl_xor_sync_39 = __shfl_xor_sync(0xFFFFFFFF, dot_2, 1);
+            float _shfl_xor_sync_38 = __shfl_xor_sync(0xFFFFFFFF, dot_2, 1);
+            dot_2 = dot_2 + _shfl_xor_sync_38;
+            float _shfl_xor_sync_39 = __shfl_xor_sync(0xFFFFFFFF, dot_2, 2);
             dot_2 = dot_2 + _shfl_xor_sync_39;
-            float _shfl_xor_sync_40 = __shfl_xor_sync(0xFFFFFFFF, dot_2, 2);
+            float _shfl_xor_sync_40 = __shfl_xor_sync(0xFFFFFFFF, dot_2, 4);
             dot_2 = dot_2 + _shfl_xor_sync_40;
-            float _shfl_xor_sync_41 = __shfl_xor_sync(0xFFFFFFFF, dot_2, 4);
-            dot_2 = dot_2 + _shfl_xor_sync_41;
             float vn_3 = (v_regs[3] - dot_2) * beta_0;
             float2 vn2_3 = make_float2(vn_3, vn_3);
             S2[24] = fma_f32x2_rn_ftz(k2[0], vn2_3, S2[24]);
@@ -696,12 +696,12 @@ kernel_cake_gdp_e156ee45668b2455e46d(__nv_bfloat16* __restrict__ q, __nv_bfloat1
             acc0_3 = fma_f32x2_rn_ftz(S2[6], k2[6], acc0_3);
             acc0_3 = fma_f32x2_rn_ftz(S2[7], k2[7], acc0_3);
             float dot_3 = acc0_3.x + acc0_3.y;
-            float _shfl_xor_sync_42 = __shfl_xor_sync(0xFFFFFFFF, dot_3, 1);
+            float _shfl_xor_sync_41 = __shfl_xor_sync(0xFFFFFFFF, dot_3, 1);
+            dot_3 = dot_3 + _shfl_xor_sync_41;
+            float _shfl_xor_sync_42 = __shfl_xor_sync(0xFFFFFFFF, dot_3, 2);
             dot_3 = dot_3 + _shfl_xor_sync_42;
-            float _shfl_xor_sync_43 = __shfl_xor_sync(0xFFFFFFFF, dot_3, 2);
+            float _shfl_xor_sync_43 = __shfl_xor_sync(0xFFFFFFFF, dot_3, 4);
             dot_3 = dot_3 + _shfl_xor_sync_43;
-            float _shfl_xor_sync_44 = __shfl_xor_sync(0xFFFFFFFF, dot_3, 4);
-            dot_3 = dot_3 + _shfl_xor_sync_44;
             float vn_4 = (v_regs[0] - dot_3) * beta_1;
             float2 vn2_4 = make_float2(vn_4, vn_4);
             S2[0] = fma_f32x2_rn_ftz(k2[0], vn2_4, S2[0]);
@@ -722,12 +722,12 @@ kernel_cake_gdp_e156ee45668b2455e46d(__nv_bfloat16* __restrict__ q, __nv_bfloat1
             acc0_4 = fma_f32x2_rn_ftz(S2[14], k2[6], acc0_4);
             acc0_4 = fma_f32x2_rn_ftz(S2[15], k2[7], acc0_4);
             float dot_4 = acc0_4.x + acc0_4.y;
-            float _shfl_xor_sync_45 = __shfl_xor_sync(0xFFFFFFFF, dot_4, 1);
+            float _shfl_xor_sync_44 = __shfl_xor_sync(0xFFFFFFFF, dot_4, 1);
+            dot_4 = dot_4 + _shfl_xor_sync_44;
+            float _shfl_xor_sync_45 = __shfl_xor_sync(0xFFFFFFFF, dot_4, 2);
             dot_4 = dot_4 + _shfl_xor_sync_45;
-            float _shfl_xor_sync_46 = __shfl_xor_sync(0xFFFFFFFF, dot_4, 2);
+            float _shfl_xor_sync_46 = __shfl_xor_sync(0xFFFFFFFF, dot_4, 4);
             dot_4 = dot_4 + _shfl_xor_sync_46;
-            float _shfl_xor_sync_47 = __shfl_xor_sync(0xFFFFFFFF, dot_4, 4);
-            dot_4 = dot_4 + _shfl_xor_sync_47;
             float vn_5 = (v_regs[1] - dot_4) * beta_1;
             float2 vn2_5 = make_float2(vn_5, vn_5);
             S2[8] = fma_f32x2_rn_ftz(k2[0], vn2_5, S2[8]);
@@ -748,12 +748,12 @@ kernel_cake_gdp_e156ee45668b2455e46d(__nv_bfloat16* __restrict__ q, __nv_bfloat1
             acc0_5 = fma_f32x2_rn_ftz(S2[22], k2[6], acc0_5);
             acc0_5 = fma_f32x2_rn_ftz(S2[23], k2[7], acc0_5);
             float dot_5 = acc0_5.x + acc0_5.y;
-            float _shfl_xor_sync_48 = __shfl_xor_sync(0xFFFFFFFF, dot_5, 1);
+            float _shfl_xor_sync_47 = __shfl_xor_sync(0xFFFFFFFF, dot_5, 1);
+            dot_5 = dot_5 + _shfl_xor_sync_47;
+            float _shfl_xor_sync_48 = __shfl_xor_sync(0xFFFFFFFF, dot_5, 2);
             dot_5 = dot_5 + _shfl_xor_sync_48;
-            float _shfl_xor_sync_49 = __shfl_xor_sync(0xFFFFFFFF, dot_5, 2);
+            float _shfl_xor_sync_49 = __shfl_xor_sync(0xFFFFFFFF, dot_5, 4);
             dot_5 = dot_5 + _shfl_xor_sync_49;
-            float _shfl_xor_sync_50 = __shfl_xor_sync(0xFFFFFFFF, dot_5, 4);
-            dot_5 = dot_5 + _shfl_xor_sync_50;
             float vn_6 = (v_regs[2] - dot_5) * beta_1;
             float2 vn2_6 = make_float2(vn_6, vn_6);
             S2[16] = fma_f32x2_rn_ftz(k2[0], vn2_6, S2[16]);
@@ -774,12 +774,12 @@ kernel_cake_gdp_e156ee45668b2455e46d(__nv_bfloat16* __restrict__ q, __nv_bfloat1
             acc0_6 = fma_f32x2_rn_ftz(S2[30], k2[6], acc0_6);
             acc0_6 = fma_f32x2_rn_ftz(S2[31], k2[7], acc0_6);
             float dot_6 = acc0_6.x + acc0_6.y;
-            float _shfl_xor_sync_51 = __shfl_xor_sync(0xFFFFFFFF, dot_6, 1);
+            float _shfl_xor_sync_50 = __shfl_xor_sync(0xFFFFFFFF, dot_6, 1);
+            dot_6 = dot_6 + _shfl_xor_sync_50;
+            float _shfl_xor_sync_51 = __shfl_xor_sync(0xFFFFFFFF, dot_6, 2);
             dot_6 = dot_6 + _shfl_xor_sync_51;
-            float _shfl_xor_sync_52 = __shfl_xor_sync(0xFFFFFFFF, dot_6, 2);
+            float _shfl_xor_sync_52 = __shfl_xor_sync(0xFFFFFFFF, dot_6, 4);
             dot_6 = dot_6 + _shfl_xor_sync_52;
-            float _shfl_xor_sync_53 = __shfl_xor_sync(0xFFFFFFFF, dot_6, 4);
-            dot_6 = dot_6 + _shfl_xor_sync_53;
             float vn_7 = (v_regs[3] - dot_6) * beta_1;
             float2 vn2_7 = make_float2(vn_7, vn_7);
             S2[24] = fma_f32x2_rn_ftz(k2[0], vn2_7, S2[24]);
@@ -826,12 +826,12 @@ kernel_cake_gdp_e156ee45668b2455e46d(__nv_bfloat16* __restrict__ q, __nv_bfloat1
             acc0_7 = fma_f32x2_rn_ftz(S2[6], k2[6], acc0_7);
             acc0_7 = fma_f32x2_rn_ftz(S2[7], k2[7], acc0_7);
             float dot_7 = acc0_7.x + acc0_7.y;
-            float _shfl_xor_sync_54 = __shfl_xor_sync(0xFFFFFFFF, dot_7, 1);
+            float _shfl_xor_sync_53 = __shfl_xor_sync(0xFFFFFFFF, dot_7, 1);
+            dot_7 = dot_7 + _shfl_xor_sync_53;
+            float _shfl_xor_sync_54 = __shfl_xor_sync(0xFFFFFFFF, dot_7, 2);
             dot_7 = dot_7 + _shfl_xor_sync_54;
-            float _shfl_xor_sync_55 = __shfl_xor_sync(0xFFFFFFFF, dot_7, 2);
+            float _shfl_xor_sync_55 = __shfl_xor_sync(0xFFFFFFFF, dot_7, 4);
             dot_7 = dot_7 + _shfl_xor_sync_55;
-            float _shfl_xor_sync_56 = __shfl_xor_sync(0xFFFFFFFF, dot_7, 4);
-            dot_7 = dot_7 + _shfl_xor_sync_56;
             float vn_8 = (v_regs[0] - dot_7) * beta_2;
             float2 vn2_8 = make_float2(vn_8, vn_8);
             S2[0] = fma_f32x2_rn_ftz(k2[0], vn2_8, S2[0]);
@@ -852,12 +852,12 @@ kernel_cake_gdp_e156ee45668b2455e46d(__nv_bfloat16* __restrict__ q, __nv_bfloat1
             acc0_8 = fma_f32x2_rn_ftz(S2[14], k2[6], acc0_8);
             acc0_8 = fma_f32x2_rn_ftz(S2[15], k2[7], acc0_8);
             float dot_8 = acc0_8.x + acc0_8.y;
-            float _shfl_xor_sync_57 = __shfl_xor_sync(0xFFFFFFFF, dot_8, 1);
+            float _shfl_xor_sync_56 = __shfl_xor_sync(0xFFFFFFFF, dot_8, 1);
+            dot_8 = dot_8 + _shfl_xor_sync_56;
+            float _shfl_xor_sync_57 = __shfl_xor_sync(0xFFFFFFFF, dot_8, 2);
             dot_8 = dot_8 + _shfl_xor_sync_57;
-            float _shfl_xor_sync_58 = __shfl_xor_sync(0xFFFFFFFF, dot_8, 2);
+            float _shfl_xor_sync_58 = __shfl_xor_sync(0xFFFFFFFF, dot_8, 4);
             dot_8 = dot_8 + _shfl_xor_sync_58;
-            float _shfl_xor_sync_59 = __shfl_xor_sync(0xFFFFFFFF, dot_8, 4);
-            dot_8 = dot_8 + _shfl_xor_sync_59;
             float vn_9 = (v_regs[1] - dot_8) * beta_2;
             float2 vn2_9 = make_float2(vn_9, vn_9);
             S2[8] = fma_f32x2_rn_ftz(k2[0], vn2_9, S2[8]);
@@ -878,12 +878,12 @@ kernel_cake_gdp_e156ee45668b2455e46d(__nv_bfloat16* __restrict__ q, __nv_bfloat1
             acc0_9 = fma_f32x2_rn_ftz(S2[22], k2[6], acc0_9);
             acc0_9 = fma_f32x2_rn_ftz(S2[23], k2[7], acc0_9);
             float dot_9 = acc0_9.x + acc0_9.y;
-            float _shfl_xor_sync_60 = __shfl_xor_sync(0xFFFFFFFF, dot_9, 1);
+            float _shfl_xor_sync_59 = __shfl_xor_sync(0xFFFFFFFF, dot_9, 1);
+            dot_9 = dot_9 + _shfl_xor_sync_59;
+            float _shfl_xor_sync_60 = __shfl_xor_sync(0xFFFFFFFF, dot_9, 2);
             dot_9 = dot_9 + _shfl_xor_sync_60;
-            float _shfl_xor_sync_61 = __shfl_xor_sync(0xFFFFFFFF, dot_9, 2);
+            float _shfl_xor_sync_61 = __shfl_xor_sync(0xFFFFFFFF, dot_9, 4);
             dot_9 = dot_9 + _shfl_xor_sync_61;
-            float _shfl_xor_sync_62 = __shfl_xor_sync(0xFFFFFFFF, dot_9, 4);
-            dot_9 = dot_9 + _shfl_xor_sync_62;
             float vn_10 = (v_regs[2] - dot_9) * beta_2;
             float2 vn2_10 = make_float2(vn_10, vn_10);
             S2[16] = fma_f32x2_rn_ftz(k2[0], vn2_10, S2[16]);
@@ -904,12 +904,12 @@ kernel_cake_gdp_e156ee45668b2455e46d(__nv_bfloat16* __restrict__ q, __nv_bfloat1
             acc0_10 = fma_f32x2_rn_ftz(S2[30], k2[6], acc0_10);
             acc0_10 = fma_f32x2_rn_ftz(S2[31], k2[7], acc0_10);
             float dot_10 = acc0_10.x + acc0_10.y;
-            float _shfl_xor_sync_63 = __shfl_xor_sync(0xFFFFFFFF, dot_10, 1);
+            float _shfl_xor_sync_62 = __shfl_xor_sync(0xFFFFFFFF, dot_10, 1);
+            dot_10 = dot_10 + _shfl_xor_sync_62;
+            float _shfl_xor_sync_63 = __shfl_xor_sync(0xFFFFFFFF, dot_10, 2);
             dot_10 = dot_10 + _shfl_xor_sync_63;
-            float _shfl_xor_sync_64 = __shfl_xor_sync(0xFFFFFFFF, dot_10, 2);
+            float _shfl_xor_sync_64 = __shfl_xor_sync(0xFFFFFFFF, dot_10, 4);
             dot_10 = dot_10 + _shfl_xor_sync_64;
-            float _shfl_xor_sync_65 = __shfl_xor_sync(0xFFFFFFFF, dot_10, 4);
-            dot_10 = dot_10 + _shfl_xor_sync_65;
             float vn_11 = (v_regs[3] - dot_10) * beta_2;
             float2 vn2_11 = make_float2(vn_11, vn_11);
             S2[24] = fma_f32x2_rn_ftz(k2[0], vn2_11, S2[24]);
@@ -951,12 +951,12 @@ kernel_cake_gdp_e156ee45668b2455e46d(__nv_bfloat16* __restrict__ q, __nv_bfloat1
             acc0_11 = fma_f32x2_rn_ftz(S2[6], k2[6], acc0_11);
             acc0_11 = fma_f32x2_rn_ftz(S2[7], k2[7], acc0_11);
             float dot_11 = acc0_11.x + acc0_11.y;
-            float _shfl_xor_sync_66 = __shfl_xor_sync(0xFFFFFFFF, dot_11, 1);
+            float _shfl_xor_sync_65 = __shfl_xor_sync(0xFFFFFFFF, dot_11, 1);
+            dot_11 = dot_11 + _shfl_xor_sync_65;
+            float _shfl_xor_sync_66 = __shfl_xor_sync(0xFFFFFFFF, dot_11, 2);
             dot_11 = dot_11 + _shfl_xor_sync_66;
-            float _shfl_xor_sync_67 = __shfl_xor_sync(0xFFFFFFFF, dot_11, 2);
+            float _shfl_xor_sync_67 = __shfl_xor_sync(0xFFFFFFFF, dot_11, 4);
             dot_11 = dot_11 + _shfl_xor_sync_67;
-            float _shfl_xor_sync_68 = __shfl_xor_sync(0xFFFFFFFF, dot_11, 4);
-            dot_11 = dot_11 + _shfl_xor_sync_68;
             o4[0] = dot_11;
             float2 acc0_12 = make_float2(0.0f, 0.0f);
             acc0_12 = fma_f32x2_rn_ftz(S2[8], k2[0], acc0_12);
@@ -968,12 +968,12 @@ kernel_cake_gdp_e156ee45668b2455e46d(__nv_bfloat16* __restrict__ q, __nv_bfloat1
             acc0_12 = fma_f32x2_rn_ftz(S2[14], k2[6], acc0_12);
             acc0_12 = fma_f32x2_rn_ftz(S2[15], k2[7], acc0_12);
             float dot_12 = acc0_12.x + acc0_12.y;
-            float _shfl_xor_sync_69 = __shfl_xor_sync(0xFFFFFFFF, dot_12, 1);
+            float _shfl_xor_sync_68 = __shfl_xor_sync(0xFFFFFFFF, dot_12, 1);
+            dot_12 = dot_12 + _shfl_xor_sync_68;
+            float _shfl_xor_sync_69 = __shfl_xor_sync(0xFFFFFFFF, dot_12, 2);
             dot_12 = dot_12 + _shfl_xor_sync_69;
-            float _shfl_xor_sync_70 = __shfl_xor_sync(0xFFFFFFFF, dot_12, 2);
+            float _shfl_xor_sync_70 = __shfl_xor_sync(0xFFFFFFFF, dot_12, 4);
             dot_12 = dot_12 + _shfl_xor_sync_70;
-            float _shfl_xor_sync_71 = __shfl_xor_sync(0xFFFFFFFF, dot_12, 4);
-            dot_12 = dot_12 + _shfl_xor_sync_71;
             o4[1] = dot_12;
             float2 acc0_13 = make_float2(0.0f, 0.0f);
             acc0_13 = fma_f32x2_rn_ftz(S2[16], k2[0], acc0_13);
@@ -985,12 +985,12 @@ kernel_cake_gdp_e156ee45668b2455e46d(__nv_bfloat16* __restrict__ q, __nv_bfloat1
             acc0_13 = fma_f32x2_rn_ftz(S2[22], k2[6], acc0_13);
             acc0_13 = fma_f32x2_rn_ftz(S2[23], k2[7], acc0_13);
             float dot_13 = acc0_13.x + acc0_13.y;
-            float _shfl_xor_sync_72 = __shfl_xor_sync(0xFFFFFFFF, dot_13, 1);
+            float _shfl_xor_sync_71 = __shfl_xor_sync(0xFFFFFFFF, dot_13, 1);
+            dot_13 = dot_13 + _shfl_xor_sync_71;
+            float _shfl_xor_sync_72 = __shfl_xor_sync(0xFFFFFFFF, dot_13, 2);
             dot_13 = dot_13 + _shfl_xor_sync_72;
-            float _shfl_xor_sync_73 = __shfl_xor_sync(0xFFFFFFFF, dot_13, 2);
+            float _shfl_xor_sync_73 = __shfl_xor_sync(0xFFFFFFFF, dot_13, 4);
             dot_13 = dot_13 + _shfl_xor_sync_73;
-            float _shfl_xor_sync_74 = __shfl_xor_sync(0xFFFFFFFF, dot_13, 4);
-            dot_13 = dot_13 + _shfl_xor_sync_74;
             o4[2] = dot_13;
             float2 acc0_14 = make_float2(0.0f, 0.0f);
             acc0_14 = fma_f32x2_rn_ftz(S2[24], k2[0], acc0_14);
@@ -1002,12 +1002,12 @@ kernel_cake_gdp_e156ee45668b2455e46d(__nv_bfloat16* __restrict__ q, __nv_bfloat1
             acc0_14 = fma_f32x2_rn_ftz(S2[30], k2[6], acc0_14);
             acc0_14 = fma_f32x2_rn_ftz(S2[31], k2[7], acc0_14);
             float dot_14 = acc0_14.x + acc0_14.y;
-            float _shfl_xor_sync_75 = __shfl_xor_sync(0xFFFFFFFF, dot_14, 1);
+            float _shfl_xor_sync_74 = __shfl_xor_sync(0xFFFFFFFF, dot_14, 1);
+            dot_14 = dot_14 + _shfl_xor_sync_74;
+            float _shfl_xor_sync_75 = __shfl_xor_sync(0xFFFFFFFF, dot_14, 2);
             dot_14 = dot_14 + _shfl_xor_sync_75;
-            float _shfl_xor_sync_76 = __shfl_xor_sync(0xFFFFFFFF, dot_14, 2);
+            float _shfl_xor_sync_76 = __shfl_xor_sync(0xFFFFFFFF, dot_14, 4);
             dot_14 = dot_14 + _shfl_xor_sync_76;
-            float _shfl_xor_sync_77 = __shfl_xor_sync(0xFFFFFFFF, dot_14, 4);
-            dot_14 = dot_14 + _shfl_xor_sync_77;
             o4[3] = dot_14;
             if (u == 0) {
                 long long out_index = (long long)n * out_stride_p0 + (long long)t * out_stride_p1 + (long long)h * out_stride_p2;
