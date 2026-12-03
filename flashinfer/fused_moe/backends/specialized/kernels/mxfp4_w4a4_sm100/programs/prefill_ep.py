@@ -35,6 +35,7 @@ import functools
 
 import torch
 
+from ._mx import mx_scale
 from ._plan import Plan
 import cuda.bindings.driver as cuda
 
@@ -60,7 +61,6 @@ BF16 = cutlass.BFloat16
 FP4 = cutlass.Float4E2M1FN
 SF_T = cutlass.Float8E8M0FNU
 
-INV6_BITS = 0x3E2AAAAB  # float32(1/6)
 LOG2E = 1.4426950408889634
 BIG_TILE_MIN_ASSIGN = 65536  # T * top_k at/above which 128x256 GEMM tiles are used
 USE_PDL = True
@@ -89,21 +89,6 @@ def i32_as_f32(x, *, loc=None, ip=None):
             [I32(x).ir_value(loc=loc, ip=ip)],
             "mov.b32 $0, $1;",
             "=f,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-        )
-    )
-
-
-@dsl_user_op
-def f32_as_i32(x, *, loc=None, ip=None):
-    return I32(
-        llvm.inline_asm(
-            T.i32(),
-            [F32(x).ir_value(loc=loc, ip=ip)],
-            "mov.b32 $0, $1;",
-            "=r,f",
             has_side_effects=False,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -180,34 +165,6 @@ def discard_l2_line(ptr, *, loc=None, ip=None):
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
     )
-
-
-@cute.jit
-def mx_scale_exp(amax: F32):
-    """UE8M0 exponent of the pinned rule: ceil(log2(amax * f32(1/6))) clamped to [-127, 127]."""
-    sf = amax * i32_as_f32(I32(INV6_BITS))
-    b = f32_as_i32(sf)
-    ex = (b >> 23) & 0xFF
-    man = b & 0x7FFFFF
-    e = ex - 126
-    if man == 0:
-        e = ex - 127
-    if ex == 0:
-        e = I32(-127)
-        if man > 0x400000:
-            e = I32(-126)
-    if e > 127:
-        e = I32(127)
-    return e
-
-
-@cute.jit
-def pow2_neg(e: I32):
-    """2^-e as fp32 (exact) for e in [-127, 127]."""
-    bits = (127 - e) << 23
-    if e == 127:
-        bits = I32(0x400000)
-    return i32_as_f32(bits)
 
 
 @cute.jit
@@ -1043,8 +1000,7 @@ class GroupedMxf4Gemm:
             for i in cutlass.range_constexpr(32):
                 v = act[gi * 32 + i]
                 amax = cute.arch.fmax(amax, cute.arch.fmax(v, -v))
-            e = mx_scale_exp(amax)
-            inv = pow2_neg(e)
+            sb, inv = mx_scale(amax)
             words = cute.make_rmem_tensor((4,), U32)
             for w in cutlass.range_constexpr(4):
                 base = gi * 32 + w * 8
@@ -1065,7 +1021,7 @@ class GroupedMxf4Gemm:
             st_global_v4_evict_last(
                 a2_u32.iterator + off, words[0], words[1], words[2], words[3]
             )
-            sf_flat[sf_atom_offset(row, col_chunk, num_k_atoms)] = U8(e + 127)
+            sf_flat[sf_atom_offset(row, col_chunk, num_k_atoms)] = U8(sb)
 
     @cute.jit
     def epilogue_store_bf16_staged(
@@ -1978,7 +1934,7 @@ class MoEForward:
     @cute.jit
     def quant_group32(self, hrow: cute.Tensor, g: I32, words: cute.Tensor):
         """MXFP4-quantise elements [32g, 32g+32) of a BF16 row: packed codes -> words[0:4], returns
-        the UE8M0 scale byte (pinned rule)."""
+        the UE8M0 scale byte (the mxfp4_quantize rule, ``_mx.mx_scale``)."""
         xb = cute.make_rmem_tensor((32,), BF16)
         cute.autovec_copy(cute.local_tile(hrow, (32,), (g,)), xb)
         xf = cute.make_rmem_tensor((32,), F32)
@@ -1987,8 +1943,7 @@ class MoEForward:
         for i in cutlass.range_constexpr(32):
             v = xf[i]
             amax = cute.arch.fmax(amax, cute.arch.fmax(v, -v))
-        e = mx_scale_exp(amax)
-        inv = pow2_neg(e)
+        sb, inv = mx_scale(amax)
         for w in cutlass.range_constexpr(4):
             b = w * 8
             words[w] = U32(
@@ -2003,7 +1958,7 @@ class MoEForward:
                     xf[b + 7] * inv,
                 )
             )
-        return U8(e + 127)
+        return U8(sb)
 
     # ------------------------------------------------------------------ small-T fused prologue
     @cute.kernel

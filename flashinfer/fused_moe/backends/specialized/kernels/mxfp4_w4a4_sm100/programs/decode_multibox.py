@@ -24,7 +24,6 @@ CTA), permutation scatter, fp32 -> bf16 finalize.
 """
 
 import functools
-import struct
 
 import cutlass
 import cutlass.cute as cute
@@ -32,7 +31,8 @@ from cutlass import Int32, Float32, Uint8, const_expr, range_constexpr
 from cutlass.cutlass_dsl import T as MT, dsl_user_op
 from cutlass._mlir.dialects import llvm
 
-INV6 = struct.unpack("f", struct.pack("f", 1.0 / 6.0))[0]
+from ._mx import mx_scale
+
 BM = 128  # GEMM M tile (rows per expert tile)
 
 
@@ -159,7 +159,7 @@ def bulk_wait0(*, loc=None, ip=None):
 @cute.jit
 def quant32(v, words):
     """v: rmem (32,) Float32 -> words: rmem (4,) Int32 packed E2M1 (elem 2j low nibble);
-    returns UE8M0 scale byte (Int32) with the FlashInfer mxfp4_quantize rule."""
+    returns UE8M0 scale byte (Int32) by the mxfp4_quantize rule (``_mx.mx_scale``)."""
     m = cute.make_rmem_tensor((16,), Float32)
     for i in range_constexpr(16):
         m[i] = cute.arch.fmax(
@@ -171,10 +171,7 @@ def quant32(v, words):
     for i in range_constexpr(4):
         m[i] = cute.arch.fmax(m[2 * i], m[2 * i + 1])
     amax = cute.arch.fmax(cute.arch.fmax(m[0], m[1]), cute.arch.fmax(m[2], m[3]))
-    sf = amax * Float32(INV6)
-    bits = f32_bits(sf)
-    b = ((bits >> 23) & 0xFF) + Int32((bits & 0x7FFFFF) != 0)
-    inv = bits_f32((Int32(254) - b) << 23)
+    b, inv = mx_scale(amax)
     for w in range_constexpr(4):
         words[w] = cvt_e2m1x8(
             v[8 * w] * inv,

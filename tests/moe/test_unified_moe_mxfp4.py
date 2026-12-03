@@ -979,15 +979,56 @@ def _e2m1_round(v: torch.Tensor) -> torch.Tensor:
 def _mx_snap(t: torch.Tensor) -> torch.Tensor:
     """``t`` (FP32 or BF16, blocks of 32 along the last dim) on the MXFP4 grid,
     as FP32: one UE8M0 scale per block, the smallest power of two at least
-    ``amax / 6``, and E2M1 values rounded to nearest even (the ``mxfp4_quantize``
-    rule; ``test_w4a4_reference_quantizer_is_mxfp4_quantize`` pins it)."""
+    ``amax / 6``, and E2M1 values rounded to nearest even; a block whose scale
+    would be at most 2^-127 (UE8M0 byte 0: ``amax <= 6 * 2^-127``) is all zeros
+    (the ``mxfp4_quantize`` rule; ``test_w4a4_reference_quantizer_is_mxfp4_quantize``
+    pins it, tiny and subnormal blocks included)."""
     blocks = t.float().reshape(-1, 32)
     amax = blocks.abs().amax(dim=1, keepdim=True)
     mantissa, exponent = torch.frexp(amax / 6.0)
     # amax / 6 = m * 2^e with m in [0.5, 1): the scale is 2^e, or 2^(e - 1) at m = 0.5
     exponent = exponent - (mantissa == 0.5).int()
-    scale = torch.where(amax > 0, torch.ldexp(torch.ones_like(amax), exponent), 1.0)
-    return (_e2m1_round(blocks / scale) * scale).reshape(t.shape)
+    zero = (amax == 0) | (exponent <= -127)
+    scale = torch.where(zero, 1.0, torch.ldexp(torch.ones_like(amax), exponent))
+    snapped = torch.where(zero, 0.0, _e2m1_round(blocks / scale) * scale)
+    return snapped.reshape(t.shape)
+
+
+# MXFP4 blocks around the smallest scale bytes. Activation blocks (BF16): scale
+# byte 0 (amax <= 6 * 2^-127) is stored as zeros, byte 1 starts just above it,
+# also where amax / 6 is an FP32 subnormal, and BF16 subnormals appear in both.
+_TINY_ACTIVATION_BLOCKS = (
+    [1.5 * 2**-125, -(2**-125), 2**-126, -1.5 * 2**-126, 2**-127, -3 * 2**-130],
+    [1.5078125 * 2**-125, -(2**-125), 1.5 * 2**-126, -(2**-126), 2**-127]
+    + [-3 * 2**-129, 2**-128, -(2**-130)],
+    [2**-125, -(2**-126), 3 * 2**-128, -(2**-133)],
+    [-3 * 2**-125, 2**-124, -1.5 * 2**-125, 2**-126, -(2**-127), 3 * 2**-128],
+    [2**-127, -3 * 2**-130, 2**-133, -(2**-131)],
+    [2**-123, -1.5 * 2**-124, 2**-126, -(2**-128)],
+    [],
+)
+# Normal BF16 blocks x whose GEMM1 -> GEMM2 intermediate is x * 2^-127 in
+# test_w4a4_tiny_blocks_quantize_alike_on_every_pipeline: intermediate amax
+# 2^-125 and 1.5 * 2^-126 (scale byte 0), 2^-124 (byte 1), 2^-123 (byte 2).
+_TINY_INTERMEDIATE_BLOCKS = (
+    [4.0, -2.0, 3.0, -4.0, 2.0, -3.0],
+    [3.0, -2.0, 2.0, -3.0],
+    [8.0, -4.0, 2.0, -6.0, 3.0, -2.0],
+    [16.0, -8.0, 4.0, -12.0, 6.0],
+    [],
+)
+
+
+def _tiny_blocks(patterns, num_blocks: int, row: int) -> torch.Tensor:
+    """``num_blocks`` blocks of 32 values (FP64, flattened), block ``b`` holding
+    ``patterns[(b + row) % len(patterns)]`` at spread positions, negated on odd
+    rows."""
+    out = torch.zeros(num_blocks, 32, dtype=torch.float64)
+    sign = -1.0 if row % 2 else 1.0
+    for b in range(num_blocks):
+        for i, v in enumerate(patterns[(b + row) % len(patterns)]):
+            out[b, (3 * i + row) % 32] = sign * v
+    return out.flatten()
 
 
 def _w4a4_reference(
@@ -1189,7 +1230,8 @@ def w4a4_stats(monkeypatch):
 @w4a4_arch
 def test_w4a4_reference_quantizer_is_mxfp4_quantize():
     """The reference's MXFP4 rule is FlashInfer's (``mxfp4_quantize``, as main's
-    W4A4 reference dequantizes it), exact ties and all-zero blocks included."""
+    W4A4 reference dequantizes it), exact ties, all-zero blocks and blocks at
+    the smallest scale bytes (tiny and subnormal values) included."""
     from tests.moe.utils import _mxfp4_quant_dequant_linear
 
     g = torch.Generator(device="cuda").manual_seed(0)
@@ -1200,6 +1242,11 @@ def test_w4a4_reference_quantizer_is_mxfp4_quantize():
     # exact E2M1 ties and a block maximum of 6 (scale 1)
     x[1, :32] = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 6.0] * 4)
     x[1, 32:64] = -x[1, :32]
+    for row in range(4):
+        x[2 + row] = _tiny_blocks(_TINY_ACTIVATION_BLOCKS, 16, row).float()
+        x[6 + row] = (
+            _tiny_blocks(_TINY_INTERMEDIATE_BLOCKS, 16, row) * 2**-127
+        ).float()
     x = x.bfloat16()
     assert torch.equal(_mx_snap(x), _mxfp4_quant_dequant_linear(x).float().cuda())
 
@@ -1385,6 +1432,93 @@ def test_w4a4_repeated_expert_ids_within_a_token(case, w4a4_stats):
             _check_w4a4(out, ref, f"{name} T={num_tokens} {label}")
     stats = w4a4_stats.stats()
     assert stats["run_errors"] == [] and stats["precompile_errors"] == []
+
+
+def _tiny_block_row(row: int, inter: int) -> torch.Tensor:
+    """A hidden row (FP64) for test_w4a4_tiny_blocks_quantize_alike_on_every_pipeline:
+    1.0 in column 0, tiny activation blocks in columns 32 .. 32 + inter / 2 and
+    normal blocks with a tiny intermediate in the next inter / 2 columns."""
+    half = inter // 2
+    x = torch.zeros(_GLM_H, dtype=torch.float64)
+    x[0] = 1.0
+    x[32 : 32 + half] = _tiny_blocks(_TINY_ACTIVATION_BLOCKS, half // 32, row)
+    x[32 + half : 32 + inter] = _tiny_blocks(_TINY_INTERMEDIATE_BLOCKS, half // 32, row)
+    return x
+
+
+@w4a4_kernel
+@pytest.mark.parametrize(
+    "case", _W4A4_REPEATED_ID_CASES, ids=[c[0] for c in _W4A4_REPEATED_ID_CASES]
+)
+def test_w4a4_tiny_blocks_quantize_alike_on_every_pipeline(case, w4a4_stats):
+    """Every pipeline quantizes the activations and the GEMM1 -> GEMM2
+    intermediate by the ``mxfp4_quantize`` rule, also at the smallest scale
+    bytes: subnormal and tiny values, and a block of scale byte 0 stored as
+    zeros. The experts carry each quantized value to an output element of its
+    own (one nonzero power of two per weight row, SwiGLU gates of 2^12 or
+    2^-60): output column j < I / 2 is the quantized activation in hidden column
+    32 + j times 2^132, re-quantized as a normal intermediate; output column
+    I / 2 <= j < I is hidden column 32 + j (normal) times 2^-127, quantized as a
+    tiny intermediate, times 2^120. Each pipeline's output must equal the
+    reference's bit for bit, so the same rows get the same scale bytes and
+    codes on every pipeline."""
+    from flashinfer.fused_moe.backends.specialized.kernels.mxfp4_w4a4_sm100 import (
+        dispatch,
+    )
+
+    name, inter, local, offset, token_counts = case
+    num_local = local or _GLM_E
+    half = inter // 2
+    cols = torch.arange(inter, device="cuda")
+    first = cols < half
+    w1 = torch.zeros(num_local, 2 * inter, _GLM_H, dtype=torch.bfloat16, device="cuda")
+    w1[:, cols, 32 + cols] = torch.where(first, 2.0**120, 2.0**-66).bfloat16()
+    w1[:, inter + cols, 0] = torch.where(first, 2.0**12, 2.0**-60).bfloat16()
+    w2 = torch.zeros(num_local, _GLM_H, inter, dtype=torch.bfloat16, device="cuda")
+    w2[:, cols, cols] = torch.where(first, 1.0, 2.0**120).bfloat16()
+    config = _w4a4_config(
+        inter=inter,
+        local_num_experts=local,
+        local_expert_offset=offset,
+        tune_max_num_tokens=max(token_counts),
+    )
+    weights, key = _w4a4_weights(w1, w2, config, build=False)
+    assert key == "specialized"
+    del w1, w2
+    layer = MoELayer(config)
+    geometry = dispatch.Geometry(_GLM_E, _GLM_K, _GLM_H, inter, num_local)
+    for num_tokens in token_counts:
+        x = torch.stack([_tiny_block_row(t, inter) for t in range(num_tokens)])
+        x = x.float().bfloat16().cuda()
+        slots = torch.arange(_GLM_K) * 5 + torch.arange(num_tokens)[:, None]
+        ids = (offset + slots % num_local).to(torch.int32).cuda()
+        w = torch.full((num_tokens, _GLM_K), 1.0 / _GLM_K, device="cuda")
+        out = layer(_w4a4_act(x, ids=ids, w=w), weights)
+        assert layer.winner_backend == "specialized"
+        xs = _mx_snap(x)
+        h = torch.cat(
+            (
+                xs[:, 32 : 32 + half] * 2.0**120 * 2.0**12,
+                xs[:, 32 + half : 32 + inter] * 2.0**-61 * 2.0**-66,
+            ),
+            dim=1,
+        )
+        hs = _mx_snap(h)
+        want = torch.zeros(num_tokens, _GLM_H, device="cuda")
+        want[:, :half] = hs[:, :half]
+        want[:, half:inter] = hs[:, half:] * 2.0**120
+        assert want[:, :half].any() and want[:, half:inter].any()
+        bad = (out.float() != want).nonzero()
+        label = f"{name} T={num_tokens} ({dispatch.pipeline_for(num_tokens, geometry)})"
+        assert bad.numel() == 0, (
+            f"{label}: {bad.shape[0]} outputs differ, first {bad[0].tolist()}: "
+            f"{out[tuple(bad[0])].item()} vs {want[tuple(bad[0])].item()}"
+        )
+    stats = w4a4_stats.stats()
+    assert stats["run_errors"] == [] and stats["precompile_errors"] == []
+    assert set(stats["dispatch_by_pipeline"]) == {
+        dispatch.pipeline_for(t, geometry) for t in token_counts
+    }
 
 
 @w4a4_kernel
