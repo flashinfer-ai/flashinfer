@@ -75,6 +75,7 @@ from .utils import (
     _check_pos_encoding_mode,
     _check_workspace_buffer_alignment,
     check_shape_dtype_device,
+    check_has_sinks_undeclared,
     get_alibi_slopes,
     _get_cache_alibi_slopes_buf,
     _get_trtllm_gen_multi_ctas_kv_counter_buffer,
@@ -179,11 +180,11 @@ def __getattr__(name: str):
 
     if name in _PRIMS_TS_LAZY_EXPORTS:
         if name in _PRIMS_TS_Q_TOKEN_KV_BLOCK_SPARSE_LAZY_EXPORTS:
-            from .attention.prims_ts import q_token_kv_block_sparse_metadata
+            from .attention.prims_ts.variants import q_token_kv_block_sparse_metadata
 
             value = getattr(q_token_kv_block_sparse_metadata, name)
         else:
-            from .attention.prims_ts import decode
+            from .attention.prims_ts.variants import decode
 
             value = getattr(decode, name)
         globals()[name] = value
@@ -1519,11 +1520,32 @@ class BatchDecodeWithPagedKVCacheWrapper:
             causal class (bottom-right aligned, optional ``window_left``) or, with ``is_causal=False``, the non-causal class (every
             token sees its request's whole key range; no window); a single token per request is the causal class either way.
             Inputs outside the classes (dtypes other than bf16, head dims other than 64 / 128 / 256, a window with
-            ``is_causal=False``, logits soft cap, custom masks, RoPE, scales, LSE output) raise
-            :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`; nothing falls back. CUDA graphs: capture
-            ``run()`` after ``plan()``; a replay reproduces the planned batch, and a new ``plan()`` needs a new capture
-            (``use_cuda_graph=True`` raises). ``plan()`` runs a host-side planner whose cost grows with the number of requests
-            (of the order of 10 us per request).
+            ``is_causal=False``, logits soft cap, custom masks, RoPE, non-unit scales) raise
+            :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`; nothing falls back. ``return_lse=True`` returns
+            the class's LSE member (fp32; the output bits are the same with and without it). ``run(..., sinks=)`` with an
+            fp32 ``[num_qo_heads]`` tensor runs the class's sink member (one virtual key per head in the softmax
+            denominator, merged once after the row's last chunk; the LSE includes it). Both members exist in both mask
+            modes, with their own receipts per mode. CUDA graphs: capture
+            ``run()`` after ``plan()``; a replay reproduces the planned batch, and a new ``plan()`` needs a new capture --
+            unless the wrapper is built with ``use_cuda_graph=True``, which has the contract of the other backends: the
+            ``paged_kv_*_buffer`` tensors (int32, on the device) are given, the batch size and ``q_len_per_req`` are fixed
+            for the wrapper's lifetime (a change raises ``ValueError``), the mask mode, head counts, head dim, page size, window,
+            ``sm_scale`` and -- from the first ``run()`` -- the LSE mode and the presence of sinks are frozen (a change
+            raises :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`), and ``plan()`` or
+            :func:`flashinfer.decode.fast_decode_plan` before every replay refreshes the KV lengths and the page table
+            that the captured ``run()`` follows, with the bits of an eager call on the same batch. A request
+            without pages (a padded slot) is a null request, with and without ``use_cuda_graph``: zeros in its output
+            rows and ``-inf`` in its LSE, or with sinks the LSE of the sink alone; a request with fewer keys than
+            ``q_len_per_req`` is refused. A full ``plan()`` range-checks the page indices; ``fast_decode_plan`` under
+            ``use_cuda_graph=True`` does not (the caller's page table is trusted, as on the regular fast path). ``plan()`` runs a host-side planner whose cost
+            grows with the number of requests (of the order of 10 us per request).
+
+            Serving call shapes: the arguments the class does not consume are accepted at the values that ask for
+            nothing and raise at every other value -- ``q_scale`` / ``k_scale`` / ``v_scale`` of ``None`` or exactly
+            ``1.0``, ``seq_lens`` / ``block_tables`` that restate the page table,
+            ``fixed_split_size`` (``None`` / ``-1`` or any positive size: not used, the chunk length is a class constant)
+            and ``disable_split_kv`` (either value: the plan is the default plan). None of them
+            changes an output bit.
 
         jit_args : Optional[List[Any]]
             If provided, the wrapper will use the provided arguments to create the JIT module,
@@ -1634,6 +1656,12 @@ class BatchDecodeWithPagedKVCacheWrapper:
         self._paged_kv_indptr_buf = paged_kv_indptr_buffer
         self._paged_kv_indices_buf = paged_kv_indices_buffer
         self._paged_kv_last_page_len_buf = paged_kv_last_page_len_buffer
+        if self._batch_invariant is not None and use_cuda_graph:
+            self._batch_invariant.bind_graph_buffers(
+                paged_kv_indptr_buffer,
+                paged_kv_indices_buffer,
+                paged_kv_last_page_len_buffer,
+            )
         self._use_tensor_cores = use_tensor_cores or backend in (
             "trtllm-gen",
             "cute-dsl",
@@ -2289,6 +2317,16 @@ class BatchDecodeWithPagedKVCacheWrapper:
             ``e5m2``) with standard layout (last dim ``head_dim``), ``q`` must be ``fp16``
             (or ``bf16`` on SM80+), and the ``fa2`` tensor-core backend is forced.
             Defaults to ``False``.
+        has_sinks : Optional[bool]
+            Keyword-only, for ``batch_invariant=True``, where a run with attention sinks and
+            a run without are different members of the class (different bits and receipts).
+            Declares whether every :meth:`run` of this plan is given sinks
+            (``run(..., sinks=)``): ``True`` makes a run without
+            sinks raise :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`,
+            ``False`` a run with sinks. Defaults to ``None``: each run decides by whether
+            sinks are given. The check is made in Python at :meth:`run`, so a captured CUDA
+            graph is unaffected, and a new :meth:`plan` replaces the declaration. Without
+            ``batch_invariant=True`` a value other than ``None`` raises ``ValueError``.
         Note
         ----
         The :meth:`plan` method should be called before any :meth:`run` or
@@ -2336,6 +2374,87 @@ class BatchDecodeWithPagedKVCacheWrapper:
             **plan_kwargs,
         )
 
+    def _plan_batch_invariant(
+        self,
+        indptr: torch.Tensor,
+        indices: torch.Tensor,
+        last_page_len: torch.Tensor,
+        num_qo_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        page_size: int,
+        *,
+        pos_encoding_mode: str,
+        window_left: int,
+        logits_soft_cap: Optional[float],
+        q_data_type: Optional[Union[str, torch.dtype]],
+        kv_data_type: Optional[Union[str, torch.dtype]],
+        o_data_type: Optional[Union[str, torch.dtype]],
+        data_type: Optional[Union[str, torch.dtype]],
+        sm_scale: Optional[float],
+        rope_scale: Optional[float],
+        rope_theta: Optional[float],
+        non_blocking: bool,
+        seq_lens: Optional[torch.Tensor],
+        fixed_split_size: Optional[int],
+        disable_split_kv: bool,
+        q_len_per_req: int,
+        use_token_head_sf: bool = False,
+        indptr_host: Optional[torch.Tensor] = None,
+        fast: bool = False,
+        has_sinks: Optional[bool] = None,
+        block_tables: Optional[torch.Tensor] = None,
+        causal: Optional[bool],
+    ) -> None:
+        """``plan()`` of the batch-invariant class; ``fast`` is the replan of :func:`fast_decode_plan`. ``causal``: the mask
+        mode (no default: ``plan()`` derives it from ``q_len_per_req`` and ``is_causal``); ``None`` is only for the fast
+        replan, which has no such argument and keeps the mode of the wrapper's last plan."""
+        assert self._batch_invariant is not None
+        self._batch_invariant.plan(
+            qo_indptr=None,
+            kv_indptr=indptr,
+            kv_indices=indices,
+            kv_last_page_len=last_page_len,
+            num_qo_heads=num_qo_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim_qk=head_dim,
+            head_dim_vo=None,
+            page_size=page_size,
+            causal=causal,
+            window_left=window_left,
+            logits_soft_cap=logits_soft_cap,
+            pos_encoding_mode=pos_encoding_mode,
+            q_data_type=q_data_type if q_data_type is not None else data_type,
+            kv_data_type=kv_data_type if kv_data_type is not None else data_type,
+            o_data_type=o_data_type,
+            sm_scale=sm_scale,
+            q_len_per_req=q_len_per_req,
+            non_blocking=non_blocking,
+            fixed_split_size=fixed_split_size,
+            disable_split_kv=disable_split_kv,
+            use_token_head_sf=use_token_head_sf,
+            rope_scale=rope_scale,
+            rope_theta=rope_theta,
+            seq_lens=seq_lens,
+            block_tables=block_tables,
+            kv_indptr_host=indptr_host,
+            fast=fast,
+            has_sinks=has_sinks,
+        )
+        self._batch_size = len(indptr) - 1
+        self._num_qo_heads = num_qo_heads
+        self._num_kv_heads = num_kv_heads
+        self._cached_q_data_type = q_data_type
+        self._cached_kv_data_type = kv_data_type
+        self._window_left = window_left
+        self._q_len_per_req = q_len_per_req
+        self._sm_scale = sm_scale
+        self._pos_encoding_mode = pos_encoding_mode
+        # the state the regular plans leave: callers compare it with their own settings
+        self._logits_soft_cap = 0.0 if logits_soft_cap is None else logits_soft_cap
+        self._rope_scale = rope_scale
+        self._rope_theta = rope_theta
+
     def _plan_impl(
         self,
         indptr: torch.Tensor,
@@ -2365,6 +2484,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
         q_len_per_req: int = 1,
         is_causal: Optional[bool] = None,
         use_token_head_sf: bool = False,
+        has_sinks: Optional[bool] = None,
     ) -> None:
         """Shared plan() implementation for the paged-decode wrapper across backends."""
         _check_workspace_buffer_alignment(
@@ -2380,49 +2500,39 @@ class BatchDecodeWithPagedKVCacheWrapper:
 
         if self._batch_invariant is not None:
             # the class's own checks run in the delegate; the arguments it does not take are refused there, before the plan
-            self._batch_invariant.refuse(
-                window_right=window_right, seq_lens=seq_lens, block_tables=block_tables
-            )
+            # (seq_lens / block_tables are accepted when they restate the page table)
+            self._batch_invariant.refuse(window_right=window_right)
             causal = _batch_invariant_decode_causal(q_len_per_req, is_causal)
-            self._batch_invariant.plan(
-                qo_indptr=None,
-                kv_indptr=indptr,
-                kv_indices=indices,
-                kv_last_page_len=last_page_len,
-                num_qo_heads=num_qo_heads,
-                num_kv_heads=num_kv_heads,
-                head_dim_qk=head_dim,
-                head_dim_vo=None,
-                page_size=page_size,
-                causal=causal,
+            self._plan_batch_invariant(
+                indptr,
+                indices,
+                last_page_len,
+                num_qo_heads,
+                num_kv_heads,
+                head_dim,
+                page_size,
+                pos_encoding_mode=pos_encoding_mode,
                 window_left=window_left,
                 logits_soft_cap=logits_soft_cap,
-                pos_encoding_mode=pos_encoding_mode,
-                q_data_type=q_data_type if q_data_type is not None else data_type,
-                kv_data_type=kv_data_type if kv_data_type is not None else data_type,
+                q_data_type=q_data_type,
+                kv_data_type=kv_data_type,
                 o_data_type=o_data_type,
+                data_type=data_type,
                 sm_scale=sm_scale,
-                q_len_per_req=q_len_per_req,
-                non_blocking=non_blocking,
-                fixed_split_size=fixed_split_size,
-                disable_split_kv=disable_split_kv,
-                use_token_head_sf=use_token_head_sf,
                 rope_scale=rope_scale,
                 rope_theta=rope_theta,
+                non_blocking=non_blocking,
+                seq_lens=seq_lens,
+                block_tables=block_tables,
+                fixed_split_size=fixed_split_size,
+                disable_split_kv=disable_split_kv,
+                q_len_per_req=q_len_per_req,
+                use_token_head_sf=use_token_head_sf,
+                has_sinks=has_sinks,
+                causal=causal,
             )
-            self._batch_size = len(indptr) - 1
-            self._num_qo_heads = num_qo_heads
-            self._num_kv_heads = num_kv_heads
-            self._cached_q_data_type = q_data_type
-            self._cached_kv_data_type = kv_data_type
-            self._window_left = window_left
-            self._q_len_per_req = q_len_per_req
-            self._sm_scale = sm_scale
-            self._pos_encoding_mode = pos_encoding_mode
-            self._logits_soft_cap = logits_soft_cap
-            self._rope_scale = rope_scale
-            self._rope_theta = rope_theta
             return
+        check_has_sinks_undeclared(has_sinks)
 
         # Normalized: the planner and kernels read these as raw pointers (#5260).
         indptr = indptr.contiguous()
@@ -4061,6 +4171,14 @@ class BatchDecodeWithPagedKVCacheWrapper:
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         r"""Warning: this function is deprecated, please use :meth:`run_return_lse` instead."""
         if self._batch_invariant is not None:
+            self._batch_invariant.validate_forward_options(
+                sm_scale=sm_scale,
+                pos_encoding_mode=pos_encoding_mode,
+                logits_soft_cap=logits_soft_cap,
+                rope_scale=rope_scale,
+                rope_theta=rope_theta,
+                window_left=window_left,
+            )
             return self.run_return_lse(
                 q, paged_kv_cache, q_scale=q_scale, k_scale=k_scale, v_scale=v_scale
             )
@@ -5266,6 +5384,8 @@ def trtllm_batch_decode_with_kv_cache(
                 CakeFmhaAlignedHd64DecodeModule,
                 CakeFmhaAlignedMtpQ32DecodeModule,
                 CakeFmhaDecodeProgramModule,
+                CakeFmhaSuperNvfp4Module,
+                CakeFmhaSuperNvfp4TrtllmGenModule,
                 _resolve_cake_fmha_decode_module,
                 _run_cake_fmha_aligned_decode,
                 _run_cake_fmha_aligned_hd256_decode,
@@ -5310,6 +5430,8 @@ def trtllm_batch_decode_with_kv_cache(
                 multi_ctas_kv_counter_buffer=multi_ctas_kv_counter_buffer,
                 enable_pdl=enable_pdl,
                 length_aware_schedule=length_aware_schedule,
+                max_q_len=max_q_len,
+                mask=mask,
             )
             cake_module, optimized_loaded = _resolve_cake_fmha_decode_module(
                 query.device, cake_route
@@ -5422,7 +5544,19 @@ def trtllm_batch_decode_with_kv_cache(
                     bmm1_scale = float(bmm1_scale.item()) / log2e
                 if isinstance(bmm2_scale, torch.Tensor):
                     bmm2_scale = float(bmm2_scale.item())
-            if multi_ctas_kv_counter_buffer is None:
+            if multi_ctas_kv_counter_buffer is None and isinstance(
+                cake_module, CakeFmhaSuperNvfp4TrtllmGenModule
+            ):
+                # The trtllm-gen kernels take the cached buffer, as for
+                # backend="trtllm-gen"; the super_nvfp4 kernels need none.
+                multi_ctas_kv_counter_buffer = (
+                    _resolve_trtllm_gen_multi_ctas_kv_counter_buffer(
+                        None, batch_size, num_qo_heads, sm_count, query.device
+                    )
+                )
+            if multi_ctas_kv_counter_buffer is None and not isinstance(
+                cake_module, CakeFmhaSuperNvfp4Module
+            ):
                 # Same per-call contract as backend="trtllm-gen": a fresh
                 # zero-initialized buffer when the caller passes none. The
                 # Cake on-device load-balanced route keeps its self-resetting
@@ -5748,11 +5882,53 @@ def fast_decode_plan(
     compatible prepared graphs are still reused. The copy-elision below is
     specific to the FA2/FA3 module, not cuDNN's metadata contract.
 
+    A ``batch_invariant=True`` wrapper replans through its own planner. Under
+    ``use_cuda_graph=True`` the page indices are not range-checked, and what the
+    replan reads from the device depends on where the other metadata is.
+    ``indptr`` on the device is copied to the host at every page size unless
+    ``global_override_indptr_cpu``, its host copy, is given. ``last_page_len``
+    on the device is copied to the host from page size 2 up, with or without
+    ``global_override_indptr_cpu``, and is not read at page size 1 (a request's
+    key count is then its page count, so a request without keys has no page);
+    ``last_page_len`` on the host is read at every page size. The replan is free
+    of device readbacks with ``global_override_indptr_cpu`` given and either
+    page size 1 or ``last_page_len`` on the host.
+
     Outside CUDA graphs, ``indptr``, ``indices`` and ``last_page_len`` become the
     wrapper's buffers without copying, so they must already be on the wrapper's
     device; a ``ValueError`` is raised otherwise. Use
     :meth:`BatchDecodeWithPagedKVCacheWrapper.plan` to plan with host metadata.
     """
+    if getattr(self, "_batch_invariant", None) is not None:
+        return self._plan_batch_invariant(
+            indptr,
+            indices,
+            last_page_len,
+            num_qo_heads,
+            num_kv_heads,
+            head_dim,
+            page_size,
+            pos_encoding_mode=pos_encoding_mode,
+            window_left=window_left,
+            logits_soft_cap=logits_soft_cap,
+            q_data_type=q_data_type,
+            kv_data_type=kv_data_type,
+            o_data_type=None,
+            data_type=data_type,
+            sm_scale=sm_scale,
+            rope_scale=rope_scale,
+            rope_theta=rope_theta,
+            non_blocking=non_blocking,
+            seq_lens=None,
+            fixed_split_size=fixed_split_size,
+            disable_split_kv=disable_split_kv,
+            q_len_per_req=q_len_per_req,
+            indptr_host=global_override_indptr_cpu,
+            fast=self.is_cuda_graph_enabled,
+            # this function has no is_causal: a single token per request is the causal class, and a multi-token replan keeps
+            # the mask mode of the wrapper's last plan
+            causal=True if q_len_per_req <= 1 else None,
+        )
     # Normalized: kernels read these as raw pointers (#5260); no-op when contiguous.
     indptr = indptr.contiguous()
     indices = indices.contiguous()

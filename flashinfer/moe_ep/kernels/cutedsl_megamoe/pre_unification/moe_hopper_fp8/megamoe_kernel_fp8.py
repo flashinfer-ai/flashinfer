@@ -54,6 +54,7 @@ codegen-time quantities.
 # (PEP 563 string-ifies class-body annotations, which breaks ``@cute.struct``
 # element-type introspection).  See pre_unification/moe_nvfp4_swapab/megamoe_kernel.py.
 
+import os
 from typing import Any, Dict, List, Literal, Optional, Tuple, Type, Union
 
 import cutlass
@@ -71,6 +72,10 @@ try:
     from cutlass.cute import iket  # type: ignore
 except ImportError:  # pragma: no cover -- fallback for wheels without cute.iket
     from ..comm.iket_compat import iket
+from ..comm.grid_sync import software_grid_sync
+from ..hopper.rank_fold import RankFoldMixin
+from ..hopper.whole_token_return import WholeTokenReturnMixin
+from .heuristic_config import rank_source_stripe_rows, use_direct_training_return
 
 from .kernel_fp8_glu_fc12 import Sm90SwigluFp8Fc12Kernel
 from .kernel_fp8_glu_fc12_swapab import Sm90SwapABSwigluFp8Fc12Kernel
@@ -78,6 +83,7 @@ from .kernel_mxfp4_fp8_glu_fc12_swapab import Sm90SwapABSwigluMxfp4Fp8Fc12Kernel
 from ..moe_nvfp4_swapab.topk_reduce import TopkReduce
 from ..comm.token_comm import CombineFormat, TokenCommArgs as ExtractedTokenCommArgs, TokenInPullTokenBackPush
 from ..common.megamoe_constants import Fp8DispatchScaleAtomK, Fp8E8M0SfVecSize, Fp8Fc2ActivationScaleK
+from .internode_topk_reduce import InternodeTopkReduce
 
 # Reuse the region-layout helpers + module constants from the NVFP4 mega kernel
 # so the two paths stay byte-for-byte consistent in their workspace plumbing.
@@ -112,7 +118,7 @@ _MaxDispatchCtas = 1024
 # =============================================================================
 
 
-class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
+class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc12Kernel):
     """MegaMoE-complete fused dispatch + fc1 + fc2 + combine kernel."""
 
     def __init__(
@@ -145,6 +151,18 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
         hidden: int,
         fc2_in_kernel_topk_reduce: bool = False,
         apply_topk_in_fc1: bool = True,
+        rank_dedup: str = "off",
+        rank_return_dtype: str = "bf16",
+        balanced_rank_routes: bool = False,
+        rank_combine_min_copies: int = 3,
+        repair_rank_partials: bool = False,
+        warp_route_masks: bool = False,
+        repair_with_residual: bool = False,
+        whole_token_inference: bool = False,
+        whole_token_training: bool = False,
+        direct_whole_rows: bool = False,
+        training_direct_min_copies: Optional[int] = None,
+        rank_ragged_stripe_rows: int = 0,
         token_back_mode: Literal[
             "epi_warps", "standalone_warps", "reuse_dispatch_warps"
         ] = "epi_warps",
@@ -155,20 +173,32 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
         fc1_early_done_publish: bool = False,
         active_dispatch_warps: int = 1,
         compact_pull_buffer: bool = True,
+        dispatch_pull_depth: int = 1,
+        dispatch_pull_aux_tma: bool = True,
+        dispatch_pull_batch: bool = False,
         fold_producer_warps: bool = True,
         generate_c: bool = False,
         # Tail-split pair tasks (see fc1_fc2_fuse_sched); needs a 2-CTA token cluster.
         tail_split_pairs: bool = False,
+        # Internode (NCCL GIN rail proxy pull, see TokenInPullTokenBackPush):
+        # ranks per NVLink domain; None = one domain spanning the world.
+        ranks_per_node: Optional[int] = None,
+        enable_nccl_gin: bool = False,
+        # Internode node dedup ("off" / "on" / "auto", see
+        # TokenInPullTokenBackPush ``node_dedup``); None reads
+        # FLASHINFER_MOE_EP_GIN_NODE_DEDUP (default "auto").
+        gin_node_dedup: Optional[str] = None,
         # Bitwise-reproducible launches: launch-order-independent dispatch
         # slots + the separate TopkReduce (see the module docstring).
         deterministic: bool = False,
         # Extra keyword arguments forwarded verbatim to the fused-fc12 base
         # class (used by the backward dGLU wrapper, e.g. ``dfc2_recompute``).
-        dedup_dispatch: bool = False,
         grouped_token_back: bool = False,
         combine_format: str = "bf16",
-        dispatch_pull_batch: int = 1,
+        dispatch_pull_rows: int = 1,
         dispatch_pull_rotate: bool = False,
+        # Load-aware grouping; group_hint is the fallback (grouping_policy).
+        adaptive_grouping: bool = False,
         **base_kwargs,
     ) -> None:
         token_back_by_dispatch = token_back_mode != "epi_warps"
@@ -190,6 +220,18 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
                 f"hidden ({hidden}) must equal "
                 f"static_expert_shape[2] ({static_expert_shape[2]})."
             )
+        if enable_nccl_gin:
+            if fc2_in_kernel_topk_reduce:
+                raise NotImplementedError(
+                    "enable_nccl_gin needs the separate internode TopkReduce "
+                    "(fc2_in_kernel_topk_reduce=False): the node partials are "
+                    "added after the kernel."
+                )
+            if not apply_topk_in_fc1:
+                raise NotImplementedError(
+                    "enable_nccl_gin requires apply_topk_in_fc1=True (the rail "
+                    "peer reduce sums already-weighted FC2 rows)."
+                )
         if fc2_in_kernel_topk_reduce and not apply_topk_in_fc1:
             raise ValueError(
                 "fc2_in_kernel_topk_reduce requires apply_topk_in_fc1=True; "
@@ -212,6 +254,7 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
             cluster_shape_mnk=cluster_shape_mnk,
             use_2cta_instrs=use_2cta_instrs,
             group_hint=group_hint,
+            adaptive_grouping=adaptive_grouping,
             token_padding_block=token_padding_block,
             sf_padding_block=sf_padding_block,
             load_balance_mode=load_balance_mode,
@@ -238,6 +281,13 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
             **base_kwargs,
         )
 
+        if getattr(self, "is_swap_ab", False):
+            token_tile = self.mma_tiler_mnk[1]
+            if token_padding_block % token_tile:
+                raise ValueError("Swap-AB token padding must be a multiple of token tile N.")
+            if self.fp8_scale_mode == "blockwise" and sf_padding_block % token_tile:
+                raise ValueError("Swap-AB blockwise SF padding must be a multiple of token tile N.")
+
         self.enable_token_comm = True
         self.fold_producer_warps = _fold
         self.token_back_standalone = token_back_mode == "standalone_warps"
@@ -249,8 +299,7 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
         self.epi_reg_cnt = 200 if self.token_back_standalone else 216
         if (
             not getattr(self, "is_swap_ab", False)
-            and self.wgmma_n_splits == 1
-            and not self.pingpong
+            and self.epilogue_warpgroup_count == 1
         ):
             self.epi_reg_cnt = 256
         self.token_back_reg_cnt = 32
@@ -300,6 +349,30 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
             self.combine_sf_slot_bytes = ((sf_len + 15) // 16) * 16
         else:
             self.combine_sf_slot_bytes = 0
+        self.enable_nccl_gin = bool(enable_nccl_gin)
+        if self.enable_nccl_gin and (
+            grouped_token_back or self.combine_format.is_quantized
+        ):
+            raise ValueError(
+                "the internode (NCCL GIN) path supports the plain bf16 combine "
+                "only: grouped_token_back and quantized combine formats are "
+                "single-node features."
+            )
+        self.ranks_per_node = (
+            world_size if ranks_per_node is None else int(ranks_per_node)
+        )
+        self.num_nodes = world_size // self.ranks_per_node
+        # Remote node slots: landing / receive planes are indexed by them.
+        self.num_remote_slots = self.num_nodes - 1 if self.enable_nccl_gin else 0
+        if gin_node_dedup is None:
+            gin_node_dedup = os.environ.get("FLASHINFER_MOE_EP_GIN_NODE_DEDUP", "auto")
+        # "auto" is built in only from 256 tokens per rank: below that the
+        # launch is latency bound and the hit count pass plus the compaction's
+        # grid sync cost more than the saved bytes (EP16 2x8 H100, node-limited
+        # routing: T64 +3%, T256 -2.5%, T1024 -9%).
+        if gin_node_dedup == "auto" and self.max_tokens_per_rank < 256:
+            gin_node_dedup = "off"
+        self.gin_node_dedup = gin_node_dedup if self.enable_nccl_gin else "off"
 
         # static_expert_shape = (num_experts_per_rank, intermediate_gateup, hidden).
         self.num_experts_per_rank = static_expert_shape[0]
@@ -401,6 +474,25 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
             fc2_publishes_split_tail = token_cluster * ((hidden_tiles + 1) // 2)
             cta_tile_tokens = self.cluster_tile_tokens // token_cluster
 
+        # Internode early return: the node-local blocks' FC2 runs last and the
+        # dispatch warps reduce and return the node partials meanwhile
+        # (non-swap epi_warps layouts).  Below 1024 tokens per rank the return
+        # is too short to repay the deferred FC2's lost L2 reuse.
+        early_return = (
+            self.enable_nccl_gin
+            and not token_back_by_dispatch
+            and not is_swap_ab
+            and self.max_tokens_per_rank >= 1024
+            and TokenInPullTokenBackPush.early_return_eligible(
+                hidden=self.hidden, active_dispatch_warps=active_dispatch_warps
+            )
+        )
+        # From 2048 tokens per rank the early return runs in two phases: the
+        # remote origins' even tokens are computed, reduced and returned
+        # while their odd tokens are still computed.  Splitting the remote
+        # blocks costs weight reuse in the remote GEMM, which the earlier
+        # return only repays from 2048 tokens (1024: +2.7%).
+        ret_phases = 2 if early_return and self.max_tokens_per_rank >= 2048 else 1
         self.token_comm = TokenInPullTokenBackPush(
             world_size=self.world_size,
             combine_format=self.combine_format,
@@ -432,17 +524,128 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
                 )
             ),
             flag_batch=flag_batch,
-            dedup_dispatch=dedup_dispatch,
-            max_tokens_per_rank=max_tokens_per_rank,
+            max_tokens_per_rank=self.max_tokens_per_rank,
             active_dispatch_warps=active_dispatch_warps,
             # Only the active dispatch warps get a pull-buffer slot; the idle
             # slots would otherwise cost 3 * hidden_bytes of AB-stage SMEM.
             compact_pull_buffer=compact_pull_buffer,
-            pull_batch=dispatch_pull_batch,
-            pull_rotate=dispatch_pull_rotate,
+            pull_batch=1 if self.enable_nccl_gin else dispatch_pull_rows,
+            pull_rotate=False if self.enable_nccl_gin else dispatch_pull_rotate,
+            dispatch_pull_depth=dispatch_pull_depth,
+            dispatch_pull_aux_tma=dispatch_pull_aux_tma,
+            dispatch_pull_batch=dispatch_pull_batch,
             deterministic_slots=self.deterministic,
+            # Hopper rail-proxy internode (not the Blackwell relay path).
+            rail_ranks_per_node=self.ranks_per_node,
+            rail_proxy_gin=self.enable_nccl_gin,
+            global_rank=self.local_rank,
+            num_tail_reduce_warps=(
+                len(self.epilogue_warp_id) if self.enable_nccl_gin else 0
+            ),
+            early_return=early_return,
+            num_seg1_signal_warps=len(self.epilogue_warp_id) if early_return else 0,
+            ret_phases=ret_phases,
+            node_dedup=self.gin_node_dedup,
         )
-        self.dedup_dispatch = dedup_dispatch
+        if self.enable_nccl_gin:
+            # Node-local sources fill the first rows of every expert; their
+            # full token blocks are scheduled before any block that needs
+            # remote rows (those land after the RDMA payload).
+            self.sched_local_source_begin = self.token_comm.node_rank_base
+            self.sched_local_source_count = self.token_comm.rail_ranks_per_node
+            self.sched_defer_local_fc2 = self.token_comm.early_return
+            self.sched_ret_phases = self.token_comm.ret_phases
+            self.sched_num_sources = self.world_size
+            if self.token_comm.ret_phases == 2:
+                # Only the first two thirds of the experts run their local FC1
+                # ahead of the remote blocks (enough to cover the remote rows'
+                # arrival); the rest joins the deferred local segment, so the
+                # remote blocks, and with them both returns, start earlier.
+                self.sched_seg0_fc1_experts = max(
+                    1, round(self.num_experts_per_rank * 2 / 3)
+                )
+
+        if rank_dedup not in ("off", "dispatch", "bf16", "both", "local_partials"):
+            raise ValueError(f"unknown rank dedup mode: {rank_dedup}")
+        if direct_whole_rows and not (whole_token_training and deterministic and rank_dedup == "both"):
+            raise ValueError("Direct training rows require deterministic whole-token combine")
+        if whole_token_training:
+            if (rank_dedup not in ("both", "local_partials") or rank_return_dtype != "bf16"
+                    or self.fp8_scale_mode != "blockwise"):
+                raise ValueError("Whole-token training requires blockwise FP8 and full BF16 rank combine")
+            if direct_whole_rows:
+                rank_combine_min_copies = num_topk
+                if generate_c:
+                    if not (balanced_rank_routes and apply_topk_in_fc1 and not is_swap_ab):
+                        raise ValueError("Direct forward rows require balanced non-SwapAB training with FC1 weights")
+                    training_direct_min_copies = num_topk
+            else:
+                rank_dedup = "local_partials"
+        if generate_c and rank_dedup == "both":
+            direct_return = balanced_rank_routes and deterministic and apply_topk_in_fc1 and (
+                training_direct_min_copies is not None or use_direct_training_return(
+                    max_tokens_per_rank, num_topk, world_size, self.num_experts_per_rank, hidden,
+                )
+            )
+            if direct_return and training_direct_min_copies is not None:
+                rank_combine_min_copies = training_direct_min_copies
+            if not direct_return:
+                rank_dedup = "local_partials"
+        self.guard_blockwise_scale_reads = whole_token_training and generate_c and not is_swap_ab
+        self.direct_rank_rows = rank_dedup in ("both", "bf16")
+        self.rank_dedup = rank_dedup != "off"
+        self.dedup_combine = rank_dedup in ("both", "bf16", "local_partials")
+        if rank_return_dtype not in ("bf16", "fp32"):
+            raise ValueError(f"Unsupported rank return dtype: {rank_return_dtype}")
+        self.dedup_partial_dtype = (
+            cutlass.Float32 if rank_return_dtype == "fp32" and rank_dedup != "bf16" else cutlass.BFloat16
+        )
+        self.whole_token_return = whole_token_training or (
+            training_direct_min_copies == num_topk == 6 and self.direct_rank_rows
+            and self.dedup_combine and self.dedup_partial_dtype is cutlass.BFloat16
+            and apply_topk_in_fc1 and deterministic and generate_c and balanced_rank_routes
+        )
+        if whole_token_inference:
+            if not (rank_dedup == "both" and rank_return_dtype == "bf16"
+                    and not generate_c and apply_topk_in_fc1 and balanced_rank_routes
+                    and rank_combine_min_copies == num_topk):
+                raise ValueError("Whole-token inference requires BF16 return of complete routed groups")
+            self.whole_token_return = True
+        self.receiver_repairs = repair_rank_partials and not self.whole_token_return
+        self.warp_route_masks = self.receiver_repairs and warp_route_masks
+        self.repair_with_residual = self.receiver_repairs and repair_with_residual
+        if self.receiver_repairs and not (
+            self.dedup_combine and self.dedup_partial_dtype is cutlass.BFloat16
+            and self.fp8_scale_mode == "blockwise" and apply_topk_in_fc1
+        ):
+            raise ValueError("Rank partial repair requires blockwise FP8, BF16 combine and preweighted expert rows")
+        if self.rank_dedup:
+            if rank_ragged_stripe_rows not in (0, 1, 2, 4):
+                raise ValueError("rank_ragged_stripe_rows must be 0, 1, 2 or 4")
+            self.token_comm.ragged_stripe_rows = (
+                rank_ragged_stripe_rows if self.dedup_combine and not self.deterministic else 0
+            )
+            self.token_comm.peer_stripe_rows = (
+                rank_source_stripe_rows(
+                    self.max_tokens_per_rank, self.num_topk, self.world_size,
+                    self.num_total_experts, self.hidden, self.intermediate_downproj,
+                )
+                if self.dedup_combine and not self.deterministic else 0
+            )
+            # One FP32 partial fits in the same wire bytes as two BF16 expert rows.
+            if rank_combine_min_copies not in (3, 4, 5) and not self.whole_token_return:
+                raise ValueError("rank_combine_min_copies must be 3, 4 or 5")
+            self.token_comm.combine_min_copies = 1 if rank_dedup == "local_partials" else rank_combine_min_copies
+            self.token_comm.publish_repair_bound = self.receiver_repairs and self.dedup_combine
+            self.token_comm.publish_repair_residual = self.repair_with_residual
+            self.token_comm.dedup_combine = self.dedup_combine
+            self.token_comm.dedup_partial_dtype = self.dedup_partial_dtype
+            if ((token_back_mode != "reuse_dispatch_warps" and (self.dedup_combine or token_back_mode != "epi_warps"))
+                    or fc2_in_kernel_topk_reduce or hidden % 128
+                    or not 1 <= num_topk <= 32 or world_size > 32):
+                raise ValueError("rank dedup requires reused dispatch warps, "
+                                 "hidden aligned to 128, and topk/world size <= 32")
+            self.token_comm.dedup_score_in_fc1 = apply_topk_in_fc1 or (rank_dedup == "local_partials" and not generate_c)
 
         # Region layout (same call drives both get_workspace_sizes() and the
         # __call__ partition).
@@ -478,13 +681,13 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
         """SMEM for dispatch pull mbarriers, expert scratch, and token buffer.
 
         Must match ``TokenInPullTokenBackPush.extra_smem_storage_class``:
-        ``pull_mbar[Int64, 4] + smem_expert_count[Int32, token_comm.smem_expert_count_slots]
+        ``pull_mbar[Int64, token_comm.num_pull_barriers] + smem_expert_count[Int32, token_comm.smem_expert_count_slots]
         + pull_buffer[Uint8, token_comm.pull_buffer_bytes()]`` (one slot per
         *active* dispatch warp with ``compact_pull_buffer``).
         Standalone token-back adds ``tb_pull_mbar[Int64, 4]`` and
         ``tb_pull_buffer[Uint8, 4 * tb_chunk_bytes]``.
         """
-        pull_mbar_bytes = _DispatchWarpCount * 8
+        pull_mbar_bytes = self.token_comm.num_pull_barriers * 8
         expert_count_bytes = self.token_comm.smem_expert_count_slots * 4
         pull_buffer_bytes = self.token_comm.pull_buffer_bytes()
         total = (
@@ -492,6 +695,14 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
             + _round_up(expert_count_bytes, 16)
             + _round_up(pull_buffer_bytes, 128)
         )
+        if self.token_comm.early_return:
+            # ret_mbar[Int64, stages] + ret_buffer of the early return's reduce
+            # (plus up to 128 B of padding before the 128-byte-aligned buffer).
+            total += (
+                _round_up(self.token_comm.gin_reduce_stages * 8, 16)
+                + _round_up(self.token_comm.ret_buffer_bytes(), 128)
+                + 128
+            )
         if self.token_back_standalone:
             total += (
                 _round_up(_DispatchWarpCount * 8, 16)
@@ -530,6 +741,13 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
         pool_sf_capacity = (
             (pool_token_capacity // token_padding_block) * sf_padding_block
         )
+        # Data and SF expert segments may have different padding. Bound the
+        # SF plane independently when one data block spans several SF blocks.
+        sf_raw = (
+            self.max_tokens_per_rank * self.num_topk * self.world_size
+            + num_experts_per_rank * (sf_padding_block - 1)
+        )
+        pool_sf_capacity = max(pool_sf_capacity, _round_up(sf_raw, sf_padding_block))
         pool_task_tile_capacity = (
             (pool_token_capacity + counter_tile_tokens - 1)
             // counter_tile_tokens
@@ -585,7 +803,13 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
             _RegionSpec(
                 "expert_send_count",
                 cutlass.Int64,
-                (num_total_experts,),
+                # One reservation set per source this rank prepares: its own
+                # tokens, plus (internode) every remote origin it proxies,
+                # once per return phase (even / odd tokens).
+                (
+                    num_total_experts
+                    * (1 + self.num_remote_slots * self.token_comm.ret_phases),
+                ),
                 16,
             ),
             _RegionSpec(
@@ -622,18 +846,43 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
                 )
             )
 
-        if self.dedup_dispatch:
-            # (src_rank, src_token) -> carrier pool row rendezvous, one u64
-            # per entry (bit63 valid | sf_row<<31 | data_row).  Lives in the
-            # zeroed counter prefix so kernel_tail resets it per launch.
+        if self.enable_nccl_gin:
+            # [0] = this rank's valid-token count, [1 + s] = the count of the
+            # remote origin proxied under slot s (atomicMax of token + 1).
             counter_specs.append(
                 _RegionSpec(
-                    "carrier_row_table",
-                    cutlass.Int64,
-                    (self.world_size * self.max_tokens_per_rank,),
+                    "gin_token_count",
+                    cutlass.Int32,
+                    (1 + self.num_remote_slots,),
                     16,
                 )
             )
+            if self.token_comm.gin_node_dedup:
+                # Node dedup: per (remote slot, CTA) own tokens hitting the
+                # slot's node (atomics; reset with the prefix).
+                counter_specs.append(
+                    _RegionSpec(
+                        "gin_dd_count",
+                        cutlass.Int32,
+                        (self.num_remote_slots * self.token_comm.gin_dd_max_ctas,),
+                        16,
+                    )
+                )
+            if self.token_comm.early_return:
+                # Epilogue warps done with the earlier segments (one 16-bit
+                # count per return phase), and per (slot, token chunk) the
+                # reducers done with the chunk.
+                counter_specs.append(
+                    _RegionSpec("gin_seg1_done", cutlass.Int32, (1,), 16)
+                )
+                counter_specs.append(
+                    _RegionSpec(
+                        "gin_ret_chunk_done",
+                        cutlass.Int32,
+                        (self.num_remote_slots * self.token_comm.gin_ret_chunks,),
+                        16,
+                    )
+                )
 
         if self.grouped_token_back:
             # Per-(src_rank, src_token) group size / arrival counters plus the
@@ -681,6 +930,31 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
                 (1,),
                 16,
             ),
+            # Persistent internode counters, outside the reset prefix like the
+            # NVLink phase: [0] launches (the payload flags compare against
+            # it), [1] early-return phases run (gin_seg1_flag rounds).  The
+            # shim carries both, with the NVLink phase, across a recompile
+            # (the flags live in the session's GIN arena).
+            _RegionSpec(
+                "gin_epoch",
+                cutlass.Int32,
+                (2,),
+                16,
+            ),
+        ]
+        if self.enable_nccl_gin and self.token_comm.gin_node_dedup:
+            # Node dedup, read by the internode TopkReduce after the kernel
+            # (outside the reset prefix): per slot the compacted row count or
+            # -1, and per (slot, own token) its compacted row (hitting tokens
+            # of compacted slots only).
+            specs += [
+                _RegionSpec("gin_dd_mode", cutlass.Int32, (self.num_remote_slots,), 16),
+                _RegionSpec(
+                    "gin_dd_row", cutlass.Int32,
+                    (self.num_remote_slots, self.max_tokens_per_rank), 16,
+                ),
+            ]
+        specs += [
             _RegionSpec(
                 "l1_sf_buffer",
                 cutlass.Int32,
@@ -733,6 +1007,15 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
                 )
             )
 
+        if self.dedup_combine:
+            # Per-dispatch-CTA compact stream; no cross-CTA queue atomics.
+            specs.append(_RegionSpec("merge_list", cutlass.Int32,
+                                     (self.world_size*self.max_tokens_per_rank*self.num_topk + _MaxDispatchCtas * self.token_comm.active_dispatch_warps,), 16))
+        if self.rank_dedup:
+            specs.append(_RegionSpec("rank_routes", cutlass.Int32,
+                                     (2 * self.world_size * self.max_tokens_per_rank * self.num_topk, 3), 16))
+        if self.direct_rank_rows:
+            specs.append(_RegionSpec("rank_row_addresses", cutlass.Int64, (pool_token_capacity,), 16))
         specs.append(self._expert_token_sizes_snapshot_spec())
         if self.deterministic:
             specs.append(self._cta_expert_hist_spec())
@@ -754,6 +1037,9 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
                 )
             )
 
+        specs.append(self._expert_token_sizes_snapshot_spec())
+        if self.deterministic:
+            specs.append(self._cta_expert_hist_spec())
         return specs
 
     def _expert_token_sizes_snapshot_spec(self) -> _RegionSpec:
@@ -839,6 +1125,70 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
             ),
         ]
 
+        if self.enable_nccl_gin:
+            slots = self.num_remote_slots
+            hidden = self.hidden
+            specs += [
+                # Monotonic per-launch flags: payload of slot s landed here
+                # (read by this node's owners).  Never reset.
+                _RegionSpec("gin_payload_flag", cutlass.Int32, (slots,), 16),
+                # Early return: +1 per node rank and phase whose segments are
+                # stored (monotonic, never reset).  Allocated with or without
+                # the early return so the arena layout of a session does not
+                # depend on the compiled layout.
+                _RegionSpec("gin_seg1_flag", cutlass.Int32, (1,), 16),
+            ]
+            specs += [
+                # Stage 1 landing planes (RDMA destination, then LSA source).
+                _RegionSpec(
+                    "gin_recv_topk_idx", cutlass.Int64,
+                    (slots, max_tokens_per_rank, num_topk), 128,
+                ),
+                _RegionSpec(
+                    "gin_recv_topk_weights", cutlass.Float32,
+                    (slots, max_tokens_per_rank, num_topk), 128,
+                ),
+                _RegionSpec(
+                    "gin_recv_token", cutlass.Uint8,
+                    (slots, max_tokens_per_rank, self.hidden_bytes), 128,
+                ),
+                _RegionSpec(
+                    "gin_recv_sf", cutlass.Int32,
+                    (slots, max_tokens_per_rank, self.sf_uint32_per_token), 128,
+                ),
+                # Node partials: return put source here, destination at origin.
+                _RegionSpec(
+                    "gin_reduce_buf", cutlass.BFloat16,
+                    (slots, max_tokens_per_rank, hidden), 128,
+                ),
+                _RegionSpec(
+                    "gin_remote_partial", cutlass.BFloat16,
+                    (slots, max_tokens_per_rank, hidden), 128,
+                ),
+            ]
+            if self.token_comm.gin_node_dedup:
+                # Node dedup send planes (Stage 1 put sources): per remote
+                # slot the compacted routing (padded with -1), weights, scale
+                # words and token rows of the tokens hitting its node.
+                specs += [
+                    _RegionSpec(
+                        "gin_send_topk_idx", cutlass.Int64,
+                        (slots, max_tokens_per_rank, num_topk), 128,
+                    ),
+                    _RegionSpec(
+                        "gin_send_topk_weights", cutlass.Float32,
+                        (slots, max_tokens_per_rank, num_topk), 128,
+                    ),
+                    _RegionSpec(
+                        "gin_send_token", cutlass.Uint8,
+                        (slots, max_tokens_per_rank, self.hidden_bytes), 128,
+                    ),
+                    _RegionSpec(
+                        "gin_send_sf", cutlass.Int32,
+                        (slots, max_tokens_per_rank, self.sf_uint32_per_token), 128,
+                    ),
+                ]
+
         # The per-topk FC2 plane is an implementation workspace, not public IO.
         # It is the cross-rank STG/TMA target and therefore belongs in the shared
         # symmetric workspace. In-kernel reduce accumulates directly into
@@ -851,11 +1201,18 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
             combine_slots = (
                 world_size if self.grouped_token_back else num_topk
             )
+            # Rows [0, T): this rank's own (token, topk) cells.  Internode:
+            # rows T + s*T + t are the landing rows of the remote origin
+            # proxied under slot s (node owners write them like local cells).
             specs.append(
                 _RegionSpec(
                     "unreduced_expert_output",
                     self.combine_format.act_dtype,
-                    (max_tokens_per_rank, combine_slots, self.hidden),
+                    (
+                        max_tokens_per_rank * (1 + self.num_remote_slots),
+                        combine_slots,
+                        self.hidden,
+                    ),
                     128,
                 )
             )
@@ -872,6 +1229,9 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
                         16,
                     )
                 )
+        if self.dedup_combine and not self.whole_token_return:
+            specs.append(_RegionSpec("rank_output", self.dedup_partial_dtype,
+                                     (max_tokens_per_rank, world_size, self.hidden), 128))
         return specs
 
     # =========================================================================
@@ -1030,6 +1390,14 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
         # Codegen / runtime.
         max_active_clusters: cutlass.Constexpr,
         stream,
+        # Internode only: nccl4py ``DevComm`` / ``Window`` of the registered
+        # arena (every peer-visible buffer above lives inside that window).
+        gin_dev_comm=None,
+        gin_window=None,
+        # Int64 allocator address of the window start (window offsets of the
+        # arena regions are ``address - gin_window_base``).
+        gin_window_base=None,
+        repair_fc2_ptrs: Optional[cute.Tensor] = None,
     ) -> None:
         """Launch the FP8 MegaMoE-complete fused kernel.
 
@@ -1051,6 +1419,22 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
         """
         cluster_size = self.cluster_shape_mn[0] * self.cluster_shape_mn[1]
         sm_count = max_active_clusters * cluster_size
+        if cutlass.const_expr(self.token_comm.early_return and sm_count < 2):
+            raise ValueError(
+                "the internode early return reduces on CTAs 1.. while CTA 0 "
+                f"posts the return puts; it needs >= 2 CTAs, got sm_count={sm_count}."
+            )
+        if cutlass.const_expr(
+            self.token_comm.early_return
+            and sm_count * self.token_comm.num_seg1_signal_warps >= 1 << 16
+        ):
+            raise ValueError(
+                "gin_seg1_done counts the epilogue warps of each return phase in "
+                f"16 bits; sm_count={sm_count} x "
+                f"{self.token_comm.num_seg1_signal_warps} warps does not fit."
+            )
+        if cutlass.const_expr(self.dedup_combine and sm_count > _MaxDispatchCtas):
+            raise ValueError("persistent grid exceeds the dispatch queue capacity")
         peer_rank_ptr_mapper = peer_rank_ptr_mapper_host.make_device_obj()
 
         pool_token_capacity = self.pool_token_capacity
@@ -1200,13 +1584,6 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
             16,
         )
 
-        if cutlass.const_expr(self.dedup_dispatch):
-            carrier_row_table = self._view_local(
-                local_workspace, "carrier_row_table",
-            )
-        else:
-            carrier_row_table = None
-
         if cutlass.const_expr(self.grouped_token_back):
             group_count = self._view_local(local_workspace, "group_count")
             group_rows = self._view_local(local_workspace, "group_rows")
@@ -1232,7 +1609,74 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
         else:
             combine_sf_view = None
 
+        gin_views = {}
+        if cutlass.const_expr(self.enable_nccl_gin):
+            gin_views = dict(
+                gin_dev_comm=gin_dev_comm,
+                gin_window=gin_window,
+                gin_window_base=gin_window_base,
+                gin_recv_topk_idx=self._view_shared(
+                    shared_workspace, "gin_recv_topk_idx",
+                ),
+                gin_recv_topk_weights=self._view_shared(
+                    shared_workspace, "gin_recv_topk_weights",
+                ),
+                gin_recv_token=self._view_shared(shared_workspace, "gin_recv_token"),
+                gin_recv_sf=self._view_shared(shared_workspace, "gin_recv_sf"),
+                gin_reduce_buf=self._view_shared(shared_workspace, "gin_reduce_buf"),
+                gin_remote_partial=self._view_shared(
+                    shared_workspace, "gin_remote_partial",
+                ),
+                gin_payload_flag=self._view_shared(
+                    shared_workspace, "gin_payload_flag",
+                ),
+                gin_token_count=self._view_local(local_workspace, "gin_token_count"),
+                gin_epoch=self._view_local(local_workspace, "gin_epoch"),
+            )
+            if cutlass.const_expr(self.token_comm.gin_node_dedup):
+                if cutlass.const_expr(sm_count > self.token_comm.gin_dd_max_ctas):
+                    raise ValueError(
+                        f"node dedup counts at most {self.token_comm.gin_dd_max_ctas} "
+                        f"CTAs, got sm_count={sm_count}."
+                    )
+                gin_views.update(
+                    gin_send_topk_idx=self._view_shared(
+                        shared_workspace, "gin_send_topk_idx",
+                    ),
+                    gin_send_topk_weights=self._view_shared(
+                        shared_workspace, "gin_send_topk_weights",
+                    ),
+                    gin_send_token=self._view_shared(shared_workspace, "gin_send_token"),
+                    gin_send_sf=self._view_shared(shared_workspace, "gin_send_sf"),
+                    gin_dd_count=self._view_local(local_workspace, "gin_dd_count"),
+                    gin_dd_row=self._view_local(local_workspace, "gin_dd_row"),
+                    gin_dd_mode=self._view_local(local_workspace, "gin_dd_mode"),
+                )
+            if cutlass.const_expr(self.token_comm.early_return):
+                gin_views.update(
+                    gin_seg1_done=self._view_local(local_workspace, "gin_seg1_done"),
+                    gin_seg1_flag=self._view_shared(shared_workspace, "gin_seg1_flag"),
+                    gin_ret_chunk_done=self._view_local(
+                        local_workspace, "gin_ret_chunk_done",
+                    ),
+                )
+
+        merge_list = None
+        rank_row_addresses = None
+        rank_routes = None
+        rank_output = None
+        if cutlass.const_expr(self.rank_dedup):
+            rank_routes = self._view_local(local_workspace, "rank_routes")
+        if cutlass.const_expr(self.dedup_combine):
+            merge_list = self._view_local(local_workspace, "merge_list")
+            if cutlass.const_expr(self.whole_token_return):
+                rank_output = combine_target
+            else:
+                rank_output = self._view_shared(shared_workspace, "rank_output")
+        if cutlass.const_expr(self.direct_rank_rows):
+            rank_row_addresses = self._view_local(local_workspace, "rank_row_addresses")
         token_comm_args = ExtractedTokenCommArgs(
+            merge_list=merge_list, rank_routes=rank_routes, rank_output=rank_output, rank_row_addresses=rank_row_addresses,
             input_token_buffer=activation,
             input_sf_buffer=activation_sf,
             topk_idx=topk_idx,
@@ -1246,7 +1690,6 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
             fc1_input_topk_weights_buffer=l1_topk_weights_buffer,
             fc1_ready_counter=l1_arrival_count,
             token_src_metadata=token_src_metadata,
-            carrier_row_table=carrier_row_table,
             group_count=group_count,
             group_rows=group_rows,
             group_done=group_done,
@@ -1273,6 +1716,7 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
             sf_padding_block=self.sf_padding_block,
             sm_count=sm_count,
             cta_expert_hist=cta_expert_hist,
+            **gin_views,
         )
 
         _fc12_kwargs = dict(
@@ -1296,6 +1740,9 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
             stream=stream,
             load_balance_counter=load_balance_counter,
             expert_token_sizes=expert_token_sizes,
+            expert_source_counts=(
+                expert_recv_count if self.sched_local_source_count > 0 else None
+            ),
             token_comm_args=token_comm_args,
             fc1_c=fc1_c,
         )
@@ -1304,47 +1751,93 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
         else:
             Sm90SwigluFp8Fc12Kernel.__call__(self, **_fc12_kwargs)
 
-        # Match the NVFP4/MXFP8 compute graphs: deepgemm folds routing weights
-        # into the SwiGLU output before FC1-output quantization, while the
-        # transformers graph leaves each term unweighted and applies scores in
-        # this standalone reducer.
-        if cutlass.const_expr(not self.fc2_in_kernel_topk_reduce):
-            score = (
-                topk_weights if cutlass.const_expr(not self.apply_topk_in_fc1)
-                else None
-            )
-            if cutlass.const_expr(self.grouped_token_back):
-                # Rank-indexed reduce: one pre-reduced (weights already folded
-                # into FC1) row per contributing rank; the per-token rank
-                # bitmask keeps stale slots out of the sum, and the quantized
-                # wire is dequantized to fp32 before accumulating.
-                TopkReduce(
-                    self.hidden,
-                    self.world_size,
-                    self.combine_format,
-                    sm_arch=get_cutedsl_target_arch(),
-                )(
-                    combine_target,
-                    combine_sf_view,
-                    output_activation,
-                    None,
-                    stream,
-                    slot_mask=token_rank_mask,
-                )
-            else:
-                TopkReduce(
+        if cutlass.const_expr(not getattr(self, "defer_reductions", False)):
+            # Match the NVFP4/MXFP8 compute graphs: deepgemm folds routing weights
+            # into the SwiGLU output before FC1-output quantization, while the
+            # transformers graph leaves each term unweighted and applies scores in
+            # this standalone reducer.
+            if cutlass.const_expr(self.enable_nccl_gin):
+                # Node-ordered reduce (I11): local cells of this node's experts in
+                # top-k order, then one returned partial per remote node.
+                InternodeTopkReduce(
                     self.hidden,
                     self.num_topk,
-                    self.combine_format,
-                    sm_arch=get_cutedsl_target_arch(),
+                    num_experts_per_rank=self.num_experts_per_rank,
+                    ranks_per_node=self.ranks_per_node,
+                    num_nodes=self.num_nodes,
+                    my_node=self.local_rank // self.ranks_per_node,
+                    max_tokens_per_rank=self.max_tokens_per_rank,
+                    ret_phases=self.token_comm.ret_phases,
+                    node_dedup=self.token_comm.gin_node_dedup,
                 )(
                     combine_target,
-                    None,
+                    topk_idx,
+                    self._view_shared(shared_workspace, "gin_remote_partial"),
                     output_activation,
-                    score,
                     stream,
-                    topk_idx=topk_idx,
+                    dd_mode=gin_views.get("gin_dd_mode"),
+                    dd_row=gin_views.get("gin_dd_row"),
                 )
+            elif cutlass.const_expr(self.whole_token_return):
+                self._fold_whole_token(combine_target, topk_idx, output_activation).launch(
+                    grid=(self.max_tokens_per_rank, (self.hidden + 1023) // 1024, 1),
+                    block=(128, 1, 1), stream=stream)
+            elif cutlass.const_expr(self.dedup_combine):
+                if cutlass.const_expr(self.receiver_repairs):
+                    if cutlass.const_expr(repair_fc2_ptrs is None):
+                        raise ValueError("Rank partial repair needs a device FC2 base for each expert rank")
+                    self._rank_fold_repaired(rank_output, combine_target, topk_idx, repair_fc2_ptrs, output_activation).launch(
+                        grid=(self.max_tokens_per_rank, (self.hidden + 1023) // 1024, 1),
+                        block=(128, 1, 1), stream=stream)
+                else:
+                    self._rank_fold(rank_output, combine_target, topk_idx, topk_weights, output_activation).launch(
+                        grid=(self.max_tokens_per_rank, (self.hidden + 1023) // 1024, 1),
+                        block=(128, 1, 1), stream=stream)
+            elif cutlass.const_expr(not self.fc2_in_kernel_topk_reduce):
+                score = (
+                    topk_weights if cutlass.const_expr(not self.apply_topk_in_fc1)
+                    else None
+                )
+                if cutlass.const_expr(self.grouped_token_back):
+                    # Rank-indexed reduce: one pre-reduced (weights already folded
+                    # into FC1) row per contributing rank; the per-token rank
+                    # bitmask keeps stale slots out of the sum, and the quantized
+                    # wire is dequantized to fp32 before accumulating.
+                    TopkReduce(
+                        self.hidden,
+                        self.world_size,
+                        self.combine_format,
+                        sm_arch=get_cutedsl_target_arch(),
+                        sum_order=(
+                            "sequential" if self.combine_format.is_quantized
+                            else "four_chain"
+                        ),
+                    )(
+                        combine_target,
+                        combine_sf_view,
+                        output_activation,
+                        None,
+                        stream,
+                        slot_mask=token_rank_mask,
+                    )
+                else:
+                    TopkReduce(
+                        self.hidden,
+                        self.num_topk,
+                        self.combine_format,
+                        sm_arch=get_cutedsl_target_arch(),
+                        sum_order=(
+                            "four_chain" if self.apply_topk_in_fc1 and self.num_topk <= 32
+                            else "sequential"
+                        ),
+                    )(
+                        combine_target,
+                        None,
+                        output_activation,
+                        score,
+                        stream,
+                        topk_idx=topk_idx,
+                    )
 
     # =========================================================================
     # TokenComm delegation surface consumed by the fc1/fc2 base kernel
@@ -1352,6 +1845,9 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
 
     def token_comm_extra_smem_storage_class(self) -> type:
         return self.token_comm.extra_smem_storage_class()
+
+    def token_comm_hook_prepare_device_resources(self, token_comm_args):
+        self.token_comm.prepare_device_resources(token_comm_args)
 
     def token_comm_hook_fc1_ready_counter_ptr(self, token_comm_args):
         return self.token_comm.fc1_ready_counter_ptr(token_comm_args)
@@ -1421,6 +1917,28 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
         )
 
     @cute.jit
+    def token_comm_hook_epilogue_tail(
+        self,
+        token_comm_args,
+        *,
+        warp_idx,
+        lane_idx,
+        tidx,
+    ):
+        # Internode: the epilogue warps run their share of the kernel tail
+        # (the node reduce) from their own branch, under their register
+        # budget; token_comm_hook_kernel_tail then skips them.  They are
+        # exactly the tail reduce warps (num_tail_reduce_warps is
+        # len(epilogue_warp_id) with GIN, see __init__).
+        if cutlass.const_expr(self.token_comm.tail_reduce_in_epilogue):
+            self._kernel_tail_snapshot(
+                token_comm_args, warp_idx=warp_idx, lane_idx=lane_idx, tidx=tidx,
+            )
+            self.token_comm.kernel_tail_reduce_warps(
+                token_comm_args, warp_idx=warp_idx, lane_idx=lane_idx,
+            )
+
+    @cute.jit
     def token_comm_hook_kernel_tail(
         self,
         token_comm_args,
@@ -1429,6 +1947,30 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
         lane_idx,
         tidx,
     ):
+        if cutlass.const_expr(self.token_comm.tail_reduce_in_epilogue):
+            if warp_idx >= Int32(len(self.epilogue_warp_id)):
+                self._kernel_tail_snapshot(
+                    token_comm_args, warp_idx=warp_idx, lane_idx=lane_idx, tidx=tidx,
+                )
+                self.token_comm.kernel_tail(
+                    token_comm_args,
+                    warp_idx=warp_idx,
+                    lane_idx=lane_idx,
+                    tidx=tidx,
+                )
+        else:
+            self._kernel_tail_snapshot(
+                token_comm_args, warp_idx=warp_idx, lane_idx=lane_idx, tidx=tidx,
+            )
+            self.token_comm.kernel_tail(
+                token_comm_args,
+                warp_idx=warp_idx,
+                lane_idx=lane_idx,
+                tidx=tidx,
+            )
+
+    @cute.jit
+    def _kernel_tail_snapshot(self, token_comm_args, *, warp_idx, lane_idx, tidx):
         # Snapshot the dispatch-produced per-expert token counts before the
         # generic tail zeroes expert_recv_count_sum between its NVLink
         # barriers.  CTA 0 copies the low 32 bits into the persistent local
@@ -1443,6 +1985,15 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
             num_threads=self.token_comm.kernel_tail_threads,
         ).arrive_and_wait()
         cta_linear_id = self.token_comm._cta_linear_id()
+        if cutlass.const_expr(self.dedup_combine):
+            # Every CTA is resident. Reuse all existing warps once producers
+            # and epilogue have retired; only local completion is required.
+            software_grid_sync(token_comm_args.grid_sync_counter, cta_linear_id,
+                               token_comm_args.sm_count, tidx)
+            if cutlass.const_expr(self.whole_token_return):
+                self._push_whole_tokens(token_comm_args, cta_linear_id, warp_idx, lane_idx)
+            else:
+                self.token_comm.rank_dedup_push(token_comm_args, cta_linear_id, warp_idx, lane_idx)
         if cta_linear_id == Int32(0):
             snapshot_ptr = cute.make_ptr(
                 cutlass.Int32,
@@ -1460,13 +2011,6 @@ class Sm90MegaMoEFp8Kernel(Sm90SwigluFp8Fc12Kernel):
                 packed_count = Int64(token_comm_args.expert_recv_count_sum[expert_idx])
                 snapshot[expert_idx] = Int32(packed_count & Int64(0xFFFFFFFF))
                 expert_idx = expert_idx + block_dim_x
-
-        self.token_comm.kernel_tail(
-            token_comm_args,
-            warp_idx=warp_idx,
-            lane_idx=lane_idx,
-            tidx=tidx,
-        )
 
 
 class Sm90MegaMoESwapABFp8Kernel(
@@ -1486,7 +2030,8 @@ class Sm90MegaMoESwapABMxfp4Fp8Kernel(
 
     def __init__(
         self, *args, mxfp4_fc2_tail_n8=False,
-        mxfp4_fc1_ready_mode="tile", **kwargs,
+        mxfp4_fc1_ready_mode="tile", mxfp4_fc2_act_scale_k=64,
+        mxfp4_fc2_row_store=False, **kwargs,
     ):
         from .mxfp4_policy import validate_mxfp4_optional_optimizations
 
@@ -1494,6 +2039,11 @@ class Sm90MegaMoESwapABMxfp4Fp8Kernel(
             fc2_tail_n8=mxfp4_fc2_tail_n8,
             fc1_ready_mode=mxfp4_fc1_ready_mode,
         )
+        if mxfp4_fc2_act_scale_k not in (64, 128):
+            raise ValueError(
+                "mxfp4_fc2_act_scale_k must be 64 or 128, got "
+                f"{mxfp4_fc2_act_scale_k!r}."
+            )
         # Keep the qualified MXFP4 dispatch storage and output ABI when the
         # shared FP8 constructor gains new optional layouts. The compact pull
         # buffer (one dispatch slot per active warp) is opt-in.
@@ -1502,6 +2052,15 @@ class Sm90MegaMoESwapABMxfp4Fp8Kernel(
             raise ValueError("MXFP4 currently requires generate_c=False")
         self._mxfp4_fc2_tail_n8 = mxfp4_fc2_tail_n8
         self._mxfp4_fc1_ready_mode = mxfp4_fc1_ready_mode
+        # FC1-output channels per FC2-activation scale: 64 (kernel default)
+        # or 128 (one promotion per K128 in FC2; needs M256 cooperative
+        # tiles).  The flashinfer MXFP4 / NVFP4 configs default to 128.
+        self._mxfp4_fc2_act_scale_k = mxfp4_fc2_act_scale_k
+        # Requested FC2 row store; built only on the layouts that
+        # fc2_row_store_blocker admits, elsewhere the kernel is unchanged.
+        if type(mxfp4_fc2_row_store) is not bool:
+            raise ValueError("mxfp4_fc2_row_store must be a bool")
+        self._mxfp4_fc2_row_store = mxfp4_fc2_row_store
         # The workspace layout is built by the Mega constructor. No device
         # storage is allocated here; final effective-policy validation below
         # still precedes allocation, including for raw-kernel callers.

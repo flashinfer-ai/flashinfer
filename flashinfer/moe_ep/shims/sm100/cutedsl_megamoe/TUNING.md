@@ -1,15 +1,18 @@
 # SM100 MegaMoE tuning
 
 The unsuffixed NVFP4 and MXFP8 selectors use the provider's `sources/`
-implementation. Set `kernel_variant="genphase"` for GenPhase. The retained
+implementation. Set `kernel_variant="genphase"` to pin GenPhase, or use
+`kernel_variant="auto", knobs="auto"` to compare eligible variants during
+`autotune_v2()` warmup. The retained
 NVFP4 implementation uses `sm100_nvfp4_nvfp4_bf16_cutedsl_legacy`; BF16/BF16
 and BF16/MXFP8 keep their selectors. The `_next` selectors and the short
 `nvfp4_cutedsl` / `mxfp8_cutedsl` aliases are removed.
 
 Standard and GenPhase tuning keep their existing production grids. Compatible
 records from the former `_next` route keep their identities through the rename;
-legacy MXFP8 records do not apply to the replacement. The offline NVFP4 tuner's
-existing `--implementation next` option selects the sources-backed route.
+legacy MXFP8 records do not apply to the replacement. The offline NVFP4 tuner
+defaults to standard inference. Use `--implementation legacy` for the retained
+NVFP4 inference kernel. The `next` option is a deprecated alias for the default.
 Keep graph workspace capacity representative of the serving workload.
 Native SM100 knobs use `cluster_shape_mn=(M, N)`. Legacy
 `cluster_shape_mnk` dictionaries require retuning; renaming the key does not
@@ -22,9 +25,8 @@ See [VENDOR.md](../../../kernels/cutedsl_megamoe/VENDOR.md) for source pins and
 
 The comparison uses four B200 GPUs at EP4 and CuTe DSL 4.8.1. The baseline is
 FlashInfer `9e37595004d839e934a5444b4a71d6026034b136`; each refreshed path is
-compared with the same implementation on that baseline. The refreshed
-measurement tree is `1bbb61a939f99aab2b9b0d49051640e0e9aae4d4`, before
-the Hopper reconciliation of shared legacy helpers. Standard and GenPhase
+compared with the same implementation on that baseline. Measurements
+predate the Hopper reconciliation of shared legacy helpers. Standard and GenPhase
 are measured separately. The retained NVFP4 and BF16 paths are included as
 regression controls.
 
@@ -153,8 +155,8 @@ capture.
 Native SM107, eight Rubin GPUs, EP8, hidden 4096, intermediate 2048,
 256 experts, top-6, capacity 256, uniform routing and no shared experts.
 The BF16 intermediate and combine use early routing weights and a gate/up
-clamp of 10. GPU clocks were not locked. The baseline BF16 integration
-files match revision `9f51f1aa1415dbdd22ddbfe6aa29069196a5a2b7`.
+clamp of 10. GPU clocks were not locked. The baseline uses the previous
+BF16 integration.
 
 These are full public forward calls including input staging and caller
 output. Each value averages two runs; each run takes the maximum of the
@@ -212,6 +214,9 @@ staging equality checks.
 
 ## Microbenchmark results (2026-07-22, e2e_pipelined p50 µs)
 
+The July NVFP4 results use the implementation now selected with
+`sm100_nvfp4_nvfp4_bf16_cutedsl_legacy`.
+
 Measured with `nvidia-cutlass-dsl==4.5.2`, using the mainloop workaround
 below. Geometry: hidden 7168, intermediate 2048, 256 experts, top-8,
 4x GB200. Ratios compare against `sm100_fp8_fp4_bf16_deepgemm`.
@@ -235,18 +240,16 @@ between 512 and 1024, win growing to 1.62x at 8192** (1.86x with the fp4
 combine wire).  The small-batch regime is weight-load bound and fp4-vs-fp4
 there is a wash.
 
-The `sm100_mxfp8_mxfp8_bf16_cutedsl` backend (latest sweep 2026-07-22 on dsl 4.5.2, CSV
-`sweep_20260722_114210_fi_mega.csv`; its >=2048 rows use the re-derived
-dispatch-warp default profile) runs 0.63x / 0.82x / 0.88x / 0.96x vs dg at
+The `sm100_mxfp8_mxfp8_bf16_cutedsl` backend (2026-07-22 sweep on DSL 4.5.2;
+the >=2048 rows use the re-derived dispatch-warp default profile)
+runs 0.63x / 0.82x / 0.88x / 0.96x vs dg at
 1024 / 2048 / 4096 / 8192 tok/rank — near dg parity at 8192 at a 3x better
 accuracy point (6.4% vs 20.6% rel-L2).
 
 ### Real-model geometry sweep (2026-07-21)
 
-The same sweep across the MoE geometries of real models (same recipe,
-session, and node as the table above; CSVs
-`moe_ep_benchmark/model_shapes/results/model_shapes_20260721_1109*_*.csv`,
-generated tables in that repo's `model_shapes/RESULTS.md`).  Pattern holds
+The sweep across real-model MoE geometries used the same recipe,
+session, and node as the table above. Pattern holds
 everywhere: dg-parity below ~512 tok/rank, fp4 combine-wire best at large
 tokens (1.6-1.9x on 7168-hidden shapes).  `e2e_pipelined` p50 µs, speedup
 vs `sm100_fp8_fp4_bf16_deepgemm` in parens.
@@ -370,10 +373,9 @@ path) and `fi_dg` run the mxfp4 checkpoint.
 ## Historical note: nvfp4 numbers before 2026-07-15 are invalid
 
 All `sm100_nvfp4_nvfp4_bf16_cutedsl` measurements taken before 2026-07-15 used a broken
-weight layout and have been removed (raw CSVs archived under
-`moe_ep_benchmark/results/archive_pre20260715_broken_nvfp4_layout/`): the
-FI preprocess materialized fc1/fc2 weights N-stride-1 while the frontend
-compiles the kernel's TMA layout from the tensor's actual strides, so those
+weight layout. The FI preprocess materialized fc1/fc2 weights N-stride-1
+while the frontend compiles the kernel's TMA layout from the tensor's actual
+strides, so those
 runs used a faster-but-wrong load pattern and produced incorrect results
 (the old "uniform 1.5-1.7x at every token count" claim was this artifact).
 Caught by the torch-oracle tests
@@ -393,8 +395,7 @@ noise (<= ~4% per cell); the tables above are the current reference.
 Same recipe, geometry and runbook as the microbenchmark table above, with
 the only change being the CuTe-DSL runtime pinned to 4.5.2 instead of
 >= 4.6.1.  Measured 2026-07-15 against a same-day 4.6.1 baseline (which the
-2026-07-21 table reproduces within run noise, so the comparison stands);
-CSVs `moe_ep_benchmark/results/sweep_20260715_1634*..1641*_fi_mega.csv`:
+2026-07-21 table reproduces within run noise, so the comparison stands).
 
 | tok/rank | dg     | nvfp4 bf16     | +ikr           | +combine_nvfp4     | +combine_mxfp8 |
 |---------:|-------:|---------------:|---------------:|-------------------:|---------------:|
@@ -428,9 +429,7 @@ follow-up below.**
 `moe_nvfp4_swapab/kernel_fc12.py` peels the last k-tile out of the
 MMA-consumer mainloop when `cutlass.__version__ == 4.5.2` exactly
 (`cutlass.const_expr`-gated, so 4.6.1+ traces are unchanged). Rerun of the
-same sweep recipe with 4.5.2 pinned (CSVs
-`moe_ep_benchmark/results/sweep_20260722_1125*/1126*/1129*_fi_mega.csv`;
-e2e_pipelined p50 µs, ratio vs same-run dg):
+same sweep recipe with 4.5.2 pinned (e2e_pipelined p50 µs, ratio vs same-run dg):
 
 | tok/rank | dg     | nvfp4 bf16     | +combine_nvfp4     |
 |---------:|-------:|---------------:|-------------------:|
@@ -448,8 +447,7 @@ dg-crossover / large-token win shape is restored. Correctness: the full
 `tests/moe_ep/run_tests.sh all` suite passed under pinned 4.5.2 (all eight
 sections, 2026-07-22).
 
-mxfp8 needs no WAR: a same-day 4.5.2 sweep
-(`sweep_20260722_114210_fi_mega.csv`) matches the 4.6.1 mxfp8 reference
+mxfp8 needs no WAR: a same-day 4.5.2 sweep matches the 4.6.1 mxfp8 reference
 within noise at every point (373.7/604.1/750.4/1007.2/1714.7/3215.3 µs at
 8..8192 vs 385.8/634.9/749.6/1006.6/1742.8/3122.2) — the 4.5.2 codegen
 regression was specific to the nvfp4 swap-AB fc12 mainloop. With both
@@ -463,7 +461,7 @@ reference numbers — see "Microbenchmark results (2026-07-22)" and the
 end-to-end section above.
 
 The two published versions between 4.5.2 and 4.6.1 were also measured
-(dg + nvfp4 @1024/2048/8192, `sweep_20260722_132849/133055_fi_mega.csv`):
+(dg + nvfp4 @1024/2048/8192):
 **4.5.3 (424.4/613.3/1933.3 µs) and 4.6.0 (427.0/614.1/1922.0 µs) both
 match the fast reference** — the codegen regression existed only in
 4.5.2 and was fixed upstream in 4.5.3, so the WAR's exact `== 4.5.2` gate
@@ -515,7 +513,10 @@ workaround; 4.5.3 / 4.6.0 / 4.6.1 verified natively fast); < 4.5.2 unsupported
   point).
 - Backend configs (`Nvfp4/Mxfp8/Bf16/Bf16_Mxfp8 ..._Cutedsl_MegaMoeConfig.knobs`): explicit dict
   overrides the heuristic ENTIRELY (pin every knob you care about);
-  `"auto"` runs the online autotuner at the first forward.
+  `None` uses built-in defaults and `"cache"` loads offline results with
+  heuristic fallback. Callers that used `None` for offline lookup must switch
+  to `"cache"`.
+  `"auto"` replays compatible results and searches inside `autotune_v2()`.
 - `autotune.py` — collective online tuner: every EP rank compiles+times the
   same candidate list in lockstep, per-candidate medians are all-reduced
   MAX (slowest rank = collective latency), argmin winner applied
@@ -539,38 +540,26 @@ workaround; 4.5.3 / 4.6.0 / 4.6.1 verified natively fast); < 4.5.2 unsupported
 
 ## How a forward gets its knobs (runtime flow)
 
-Knobs are **compile-time** kernel parameters, resolved **once per session**
-at workspace allocation and keyed on the buffer capacity `num_max_tokens` —
-never on the runtime token count.  `knobs=None` resolves through the
-persistent knob cache (`flashinfer/moe_ep/shims/sm100/cutedsl_megamoe/pre_unification/knob_cache.py`, offline-tuned winners keyed on
-device/dtype/world-size/geometry/wire/token-bucket; path via
-`FLASHINFER_MOE_EP_KNOB_CACHE`) before falling back to the built-in
-`default_knobs` heuristic — a pure dict lookup, no compiles or collectives.
-Populate it with the offline CLI (`python -m flashinfer.moe_ep.tune`) or a
-one-off `knobs="auto"` run outside the engine.  There is no per-shape
-tuning and no shape→kernel dispatch.  Explicitly, what does NOT happen when
-a shape comes in:
+Knobs are compile-time parameters, and `num_max_tokens` sets the compiled
+workspace capacity. Tuning and replay also consider the live-token workload.
+Enabled tuning requires exact capacity/live-token coverage; replay can use
+compatible buckets. Changing the workload inside a tuning context can select
+another configuration. Ordinary prepared forwards keep the installed plan and
+do not repeat selection as the live batch changes.
 
-- **No kernel lookup by shape.**  The frontend holds exactly ONE compiled
-  kernel (single-slot cache: `_mega` + `_mega_key` in `flashinfer/moe_ep/shims/sm100/cutedsl_megamoe/pre_unification/nvfp4.py`),
-  compiled for `num_max_tokens`.  Every incoming token count launches that
-  same kernel and slices the padded buffer `[:num_tokens]`.  The per-launch
-  "cache" (`_launch_cache_key`: raw data_ptrs + token count + stream) only
-  decides whether validation + cute-view rebuild can be skipped — it never
-  selects among kernels.  Consequence: a session sized for 2048 max tokens
-  runs the throughput profile even for an 8-token decode step; size the
-  buffer to the workload (or pin `knobs=`) if that matters.
-- **No in-engine tuning.**  Persistence is write-once/offline: rank 0
-  records `"auto"` winners into the knob cache, and later `knobs=None`
-  sessions look them up — but nothing tunes inside a serving process
-  (the ~24 `cute.compile`s + collective barriers of a live sweep are why
-  `"auto"` is unusable in-engine).  `flashinfer/autotuner.py` /
-  `FLASHINFER_AUTOTUNER_LOAD_FROM_FILE` are NOT wired into this path.
-- The single slot is deliberate: each `_CompiledMega` pins symmetric-heap
-  (NVSHMEM) workspaces, so keeping N candidates alive would multiply
-  symmetric memory. Each `layer.create_workspace(capacity)` profile owns
-  one compiled slot, so callers can select a decode or prefill workspace
-  whose capacity has an offline winner in the same knob cache.
+`knobs=None` uses configured fields and built-in defaults without reading a
+cache. `knobs="cache"` reads compatible offline results from the file selected
+by `FLASHINFER_MOE_EP_KNOB_CACHE`, then falls back to heuristics without tuning.
+`knobs="auto"` checks managed v2 results and the compatibility file, and searches
+only when the v2 context enables it. The offline CLI searches afresh and saves
+both outputs. Tune before capture normally; later selection on a captured
+default uses new storage while existing graphs retain the old buffers.
+
+Each prepared workspace owns one compiled kernel and symmetric storage.
+Candidate preparation replaces that kernel during tuning. After selection,
+forwards launch it at the prepared capacity and use the live output rows.
+Callers can prepare separate decode and prefill workspaces, then choose the
+appropriate handle without adding serving-time tuning.
 
 ### Caller finalization for BF16, MXFP8, BF16xMXFP8 and W4A16
 
@@ -596,7 +585,8 @@ W4A16's built-in weighted reducer uses fused multiply-add. A caller's separate
 multiply and sum can therefore round differently despite identical per-route rows.
 
 These backends require `enable_in_kernel_fc2_reduce=False` and reject
-`knobs="auto"` in this mode. Use `knobs=None` or an explicit knob dictionary.
+`knobs="auto"` in this mode. Use `knobs=None` for defaults, `knobs="cache"`
+for offline results, or an explicit knob dictionary.
 The `--no-do-finalize` offline tuning CLI remains specific to SM100 NVFP4.
 
 ### Offline tuning for unfinalized NVFP4 output
@@ -612,7 +602,8 @@ placement with `--apply-routing-weights-before-fc2` (default) or
 
 ```bash
 torchrun --nproc_per_node=4 -m flashinfer.moe_ep.tune \
-    --arch sm100 --dtype nvfp4 --hidden 7168 --intermediate 2048 \
+    --arch sm100 --dtype nvfp4 --implementation legacy \
+    --hidden 7168 --intermediate 2048 \
     --num-experts 256 --topk 8 --max-tokens 64 2048 \
     --no-do-finalize --no-apply-routing-weights-before-fc2
 ```
@@ -628,17 +619,17 @@ output; entries from the removed explicit startup tuner are ignored.
 Use the actual per-rank workspace capacities for `--max-tokens`. The cache records
 `--live-tokens` alongside capacity, so distinct workload winners at the same
 capacity can share one cache file. Serving loads the winner with
-`knobs=None` and the matching `finalize_mode` / `apply_routing_weights_before_fc2` settings,
+`knobs="cache"` and the matching `finalize_mode` / `apply_routing_weights_before_fc2` settings,
 falling back to the heuristic on a cache miss. Retune NVFP4 entries previously
 recorded without the correct routing-weight placement.
 
-### Session setup + steady-state forward (`knobs=None` / explicit dict)
+### Session setup + steady-state forward (defaults, cache or explicit dict)
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant L as MoEEpMegaLayer<br/>(modes/mega_layer)
-    participant B as Backend<br/>(sm100_nvfp4_nvfp4_bf16_cutedsl)
+    participant B as Backend<br/>(sm100_nvfp4_nvfp4_bf16_cutedsl_legacy)
     participant S as get_symm_buffer_for_mega_moe<br/>(shim)
     participant T as tuner.py
     participant F as Frontend<br/>(shim nvfp4/mxfp8)
@@ -646,10 +637,11 @@ sequenceDiagram
 
     Note over L,C: session setup — knobs bind HERE, once,<br/>keyed on num_max_tokens
     L->>B: _allocate_workspace(fleet_params)
+    Note over B: None resolves built-in defaults;<br/>cache resolves offline results or defaults before allocation
     B->>S: get_symm_buffer_for_mega_moe(..., enable_ikr, combine_dtype, knobs)
     alt knobs is an explicit dict
-        S->>T: with_knobs(cfg, knobs) — overrides heuristic ENTIRELY
-    else knobs is None (how the backend's auto mode arrives too)
+        S->>T: with_knobs(cfg, knobs) — explicit knob overrides
+    else direct shim caller passes knobs=None
         S->>T: knob-cache lookup (knob_cache.lookup_knobs),<br/>else with_knobs(cfg, default_knobs(num_max_tokens, dtype))
         Note over S,T: a quantized combine_dtype auto-adjusts the default<br/>token_back_mode to reuse_dispatch_warps
     end
@@ -670,51 +662,38 @@ sequenceDiagram
     F->>F: enqueue kernel (sync=False), copy y[:num_tokens]
 ```
 
-### `knobs="auto"`: collective online sweep at the FIRST forward
+### Retained `knobs="auto"` selection
 
-The backend defers tuning to the first `compute()` (weights + staged inputs
-exist there); the symm buffer is built with the heuristic default in the
-meantime.  The default candidate list is session-aware
-(`nvfp4_candidates(combine_format, enable_in_kernel_fc2_reduce)`: 12 for the
-bf16 wire, 24 with the ikr axis when the config permits it; quantized wires
-prune to the valid subset).  Candidates are compiled **serially and destructively** — each
-`apply_knobs` frees the previous candidate's sym workspace and nulls the
-compiled slot, so nothing accumulates and the winner is recompiled once
-more after the sweep (unless it happened to be timed last).
+Retained NVFP4, BF16, BF16/MXFP8 and BF16/NVFP4 use `autotune_v2()` controls.
+Warm up on all EP ranks inside an enabled context before capture. A compatible
+managed record avoids searching; on a miss the adapter checks the MegaMoE file.
+Replay misses keep the existing defaults. `persistent_cache=False` disables both
+managed disk access and the compatibility file within that context.
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant B as Backend.compute()<br/>(first forward only)
-    participant A as autotune_knobs<br/>(flashinfer/moe_ep/shims/sm100/cutedsl_megamoe/pre_unification/autotune.py)
-    participant F as Frontend
-    participant C as cute.compile
-    participant D as torch.distributed
-    participant G as GPU
+The candidate grids, legality filters and default timing methods remain unchanged.
+Retained NVFP4 searches 12 choices for BF16 combine, or 24 when the configuration
+permits in-kernel reduction. BF16 and BF16/MXFP8 retain synchronized host timing;
+BF16/NVFP4 retains its private CUDA-graph sampler. Explicit measurement policies
+can request eager or graph timing. One-time compilation and candidate preparation
+remain outside measurement. Native scores use the slowest rank's median.
+View-mode trials omit the caller output copy. Finalized retained NVFP4 layer trials
+include the selected CAKE reducer; unfinalized low-level trials omit caller
+finalization. These execution modes keep separate profiling records.
 
-    B->>A: autotune_nvfp4_mega_moe(y, weights, symm_buffer)
-    loop each candidate — same list + order on EVERY rank
-        A->>F: apply_knobs(candidate)
-        Note over F: frees sym workspace,<br/>nulls the compiled slot
-        A->>D: barrier()
-        A->>F: warmup launches (sync=True)
-        F->>C: recompile kernel for this candidate
-        F->>G: warmup x3
-        A->>D: barrier()
-        A->>G: timed launches x10 -> median
-        Note over A: ctor/compile failure -> score inf<br/>(deterministic, ranks stay aligned)
-        A->>D: barrier()
-    end
-    A->>D: all_reduce(scores, MAX) — slowest rank = collective latency
-    A->>A: winner = argmin(scores)
-    A->>F: apply_knobs(winner)
-    Note over F: slot nulled AGAIN — the winner's<br/>sweep compile is not reused
-    A-->>B: winner knob dict (rank 0 records it in the knob cache)
-    B->>F: nvfp4_mega_moe(...) — the real forward
-    F->>C: compile winner (second time, unless timed last)
-    F->>G: launch
-    Note over B,G: all later forwards: fast-path launch of this ONE<br/>kernel — no lookup, no retune, until the process exits
-```
+Managed records and the MegaMoE file share a result payload. Enabled tuning
+requires an exact capacity/live-token match, while replay preserves compatible
+bucket fallback. Both fresh winners and cache hits export the selected record
+when disk access is enabled; a hit does not overwrite a newer file profile.
+The offline CLI always searches afresh and saves both outputs by default.
+`--max-candidates` is diagnostic and disables persistence for that run.
+
+Automatic workspaces have independent selection state. Later tuning replaces a
+captured default workspace and retains its storage for the old graph. Explicit
+handles keep their buffers; allocate another handle before retuning a captured
+one. Callers own graph retirement and handle destruction.
+If a sweep fails after modifying a candidate, that workspace is invalid for
+further selection. Create another workspace; restart the EP job after a
+collective launch failure.
 
 ## Launch-path work (why FI now matches the bare kernel)
 
@@ -740,7 +719,7 @@ Steady-state cost of the full FI forward over the bare kernel launch is now
 
 ## Benchmarking lessons (how the 2x-slower misread happened)
 
-Use `moe_ep_benchmark` (`RUNBOOK.md` there) with `MEGA_TIMING`:
+The three timing modes measure different portions of a call.
 
 - `kernel` — tester-parity bare launch (back-to-back, per-iter events,
   L2 flush outside the window).  Compare THIS against the kernel team's
@@ -838,22 +817,19 @@ Takeaways at this (single-node NVLink) geometry, from the 2026-07-21 sweep:
   production default at DSV4; re-check the wires at higher
   combine-traffic geometries.
 
-### Sweep methodology + environment (reproduce recipe)
+### Sweep methodology and environment
 
 **Hardware / software.** One GB200 node with four GPUs (SM100, compute
 capability 10.0) over NVLink. Use a CUDA 13 environment with PyTorch,
 DeepGEMM, NVSHMEM and `nvidia-cutlass-dsl[cu13]>=4.5.2`. Install this
 checkout with `pip install --no-build-isolation -e .`.
 
-**Harness.**  `moe_ep_benchmark/bench_moe_ep_mega.py` via
-`SECTION=fi_mega GPUS=4 SEQ_LENS="1024 2048 4096 8192" run_sweep.sh`
-(see that repo's RUNBOOK.md), one `torch.multiprocessing.spawn` of 4 EP
-ranks per (variant, token-count) point — every point pays a fresh
-`cute.compile` (amortized by cute's on-disk cache).  Variants selected
-with the bench env knobs `MEGA_IKR=1` / `MEGA_COMBINE_DTYPE=nvfp4|mxfp8`
-(mapped onto `Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig`); knobs left at the default
-per-size heuristic profiles (`tuner.default_knobs`), which the quantized
-wires auto-adjust to dispatch-warp token-back.
+**Harness.** The sweep used a fresh four-rank process group for each backend,
+combine variant and token count (1024, 2048, 4096 and 8192). Compilation ran
+before timing. The NVFP4 variants selected in-kernel reduction or NVFP4/MXFP8
+combine at the default per-size heuristics. Quantized combine uses dispatch
+warps for token-back. The sweep took about 17 minutes with a warm compiler
+cache.
 
 **Problem.**  DeepSeek-V3-like: hidden 7168, inter 2048 (post-SwiGLU),
 256 experts, top-8, EP=4, `gate_up_clamp` default.  Random bf16
@@ -875,51 +851,6 @@ Reported number = rank-0 median of the 50 iters (p50); min/max in the
 CSVs.  `sm100_fp8_fp4_bf16_deepgemm` has no thunk API, so its "kernel" number loops
 `compute()` (includes its thin FI wrapper).
 
-### Runbook (rerun the sweep)
-
-The harness lives at <https://github.com/mhoqueanik/moe_ep_benchmark>.
-Its README documents the benchmark flags. For a Slurm/Pyxis run, set
-`MEGA_BENCH_IMAGE` to a container image with the dependencies above:
-
-```bash
-export ROOT=/path/to/workspace
-export REPO=$ROOT/flashinfer
-export MEGA_BENCH_IMAGE=/path/to/prepared-image.sqsh
-srun -A <account> -p batch -N 1 --ntasks-per-node=1 --time=04:00:00 \
-  --container-image="$MEGA_BENCH_IMAGE" \
-  --container-mounts="$ROOT:$ROOT" --container-workdir="$REPO" \
-  bash -lc '
-    export FLASHINFER_DISABLE_VERSION_CHECK=1
-    PIP_CONSTRAINT="" BUILD_NIXL_EP=0 python -m pip install --no-build-isolation -e .
-    python -m pip install --upgrade "nvidia-cutlass-dsl[cu13]"
-    export SECTION=fi_mega GPUS=4 CUDA_VISIBLE_DEVICES=0,1,2,3
-    export SEQ_LENS="1024 2048 4096 8192"
-    for MODE in kernel e2e_pipelined; do
-      export MEGA_TIMING=$MODE
-      MEGA_LIST="sm100_fp8_fp4_bf16_deepgemm sm100_nvfp4_nvfp4_bf16_cutedsl" \
-        bash '"$ROOT"'/moe_ep_benchmark/run_sweep.sh              # baseline
-      MEGA_LIST=sm100_nvfp4_nvfp4_bf16_cutedsl MEGA_IKR=1 \
-        bash '"$ROOT"'/moe_ep_benchmark/run_sweep.sh              # +ikr
-      MEGA_LIST=sm100_nvfp4_nvfp4_bf16_cutedsl MEGA_COMBINE_DTYPE=nvfp4 \
-        bash '"$ROOT"'/moe_ep_benchmark/run_sweep.sh              # +combine_nvfp4
-      MEGA_LIST=sm100_nvfp4_nvfp4_bf16_cutedsl MEGA_COMBINE_DTYPE=mxfp8 \
-        bash '"$ROOT"'/moe_ep_benchmark/run_sweep.sh              # +combine_mxfp8
-    done
-  '
-```
-
-Each `run_sweep.sh` invocation writes its own timestamped CSV under
-`moe_ep_benchmark/results/`; the variant is identified by the
-`compute_kernel` column suffix (`+ikr`, `+combine_nvfp4`, ...).  Notes:
-- The editable install lives in the container overlay — rerun it in
-  every fresh container.  Verify `import flashinfer` resolves to the
-  checkout, not the image copy.
-- Every (variant, token-count) point pays a `cute.compile`, amortized by
-  cute's on-disk cache; the 8-invocation sweep above completed in ~17 min
-  warm (budget ~2 h cold).
-- Geometry knobs (`HIDDEN INTER NUM_EXPERTS TOP_K GPUS`) and
-  `MEGA_KNOBS` (explicit knob dict / `auto` online autotune) are
-  documented in the bench README.
 
 ## Next levers
 

@@ -93,10 +93,12 @@ def _cudnn_supports_paged_auto() -> bool:
 
 
 @functools.cache
-def _cudnn_supports_paged_gqa_auto(head_dim: int) -> bool:
-    """D256 placement requires native packed splits and physical origins."""
-    if head_dim != 256 or not _cudnn_supports_paged_auto():
+def _cudnn_supports_paged_auto_head_dim(head_dim: int) -> bool:
+    """Paged auto at D64 / D256 also needs their native packed splits and physical origins."""
+    if head_dim not in (64, 128, 256) or not _cudnn_supports_paged_auto():
         return False
+    if head_dim == 128:
+        return True
     try:
         binder = getattr(getattr(cudnn, "_pybind_module", None), "_SdpaThdBinder", None)
         return bool(
@@ -106,16 +108,6 @@ def _cudnn_supports_paged_gqa_auto(head_dim: int) -> bool:
         )
     except (AttributeError, TypeError, ValueError):
         return False
-
-
-@functools.cache
-def _cudnn_supports_paged_full_prefill_auto(head_dim: int) -> bool:
-    """Check the native capabilities required by full-prefill placement."""
-    return (
-        head_dim in (128, 256)
-        and _cudnn_supports_paged_auto()
-        and (head_dim == 128 or _cudnn_supports_paged_gqa_auto(head_dim))
-    )
 
 
 # Execute-time shape override for the ragged (token-indptr) path. cuDNN
