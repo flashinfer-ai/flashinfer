@@ -40,9 +40,9 @@ _POOLS: Dict[Tuple[int, int, int, torch.device], "GdnPool"] = {}
 
 @functools.cache
 def _module():
-    from ...jit.gdn_batch_invariant import gen_gdn_batch_invariant_module
+    from .step import StepModule
 
-    return gen_gdn_batch_invariant_module().build_and_load()
+    return StepModule
 
 
 def pool_key(pool: torch.Tensor) -> Tuple[int, int, int, torch.device]:
@@ -341,7 +341,7 @@ class GdnPool:
             _module().gdn_batch_invariant_decode_step(
                 q, k, v, g, beta, slots, out, pool, *self._side(), scale
             )
-        except RuntimeError as e:
+        except (RuntimeError, ValueError) as e:
             _raise_if_misaligned(e)
             raise
 
@@ -367,7 +367,7 @@ class GdnPool:
                 *self._side(),
                 scale,
             )
-        except RuntimeError as e:
+        except (RuntimeError, ValueError) as e:
             _raise_if_misaligned(e)
             raise
 
