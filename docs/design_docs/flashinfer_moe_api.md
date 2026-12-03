@@ -1005,7 +1005,7 @@ carries the UE8M0 exponent's 8 bits and bias 127, e2m1 one mantissa bit), so the
 on the dequantized weights bit for bit, for every routing input mode, typed activation and record. The decode is exact for
 every scale byte up to 252; at 253 and 254 the codes whose product reaches `2^128` decode to ±inf, as one `mul.rn` does, and
 the NaN scale byte 255 (`mxfp4.quant` writes it only for an all-NaN block) is outside the class. The class is exact (the bf16 chains, no SFU step) and
-has no architecture dimension. The weights stay at 4.25 bits per element
+has no architecture dimension (`fingerprint("fused_moe_w4a16", ...)` takes none). The weights stay at 4.25 bits per element
 (e2m1 codes and one copy of the UE8M0 scales, in the kernel's k-tile-major layout); both GEMMs decode them inside the W4A16
 swapped body at every token count (no bf16 copy of the experts). `H` and `I` are multiples of 128.
 `prepare_quantized_weights` takes a checkpoint's codes and scales as given with `w1`'s rows in FlashInfer's canonical order

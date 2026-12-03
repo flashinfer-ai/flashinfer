@@ -4500,7 +4500,7 @@ class BatchInvariantW4A16Config:
     byte up to 252; at 253 / 254 the codes whose product reaches ``2^128`` decode to +-inf, as one ``mul.rn`` does; the NaN
     scale byte 255, which ``mxfp4.quant`` writes only for an all-NaN block, is outside the class): every guarantee, routing input mode, typed activation, the expert-parallel shard
     and the error contract are :class:`BatchInvariantBf16Config`'s, and the output equals that backend's on the decoded
-    weights bit for bit. The weights stay at 4.25 bits per
+    weights bit for bit (``fingerprint("fused_moe_w4a16", ...)`` names the class). The weights stay at 4.25 bits per
     element (the codes and one copy of the scales, in the kernel's k-tile-major layout): both GEMMs run the W4A16 swapped
     body at every token count, whose transform warpgroups decode the weight tile into the tensor memory the MMA reads (a
     placement; no bf16 copy of the experts).

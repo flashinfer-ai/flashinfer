@@ -269,6 +269,7 @@ OTHER_MODULES = {
             "fused_moe/batch_invariant/runner_w4a16.py",
             "fused_moe/batch_invariant/reference_w4a16.py",
             "fused_moe/batch_invariant/spec_w4a16.py",
+            "fused_moe/batch_invariant/lean_cases_w4a16.py",
             "fused_moe/cute_dsl/",
         ),
     ),

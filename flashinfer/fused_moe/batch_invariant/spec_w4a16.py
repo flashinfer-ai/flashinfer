@@ -15,6 +15,8 @@ deterministic permutation and the slot-order combine are the bf16 class's, and t
 :class:`flashinfer.fused_moe.BatchInvariantBf16Config`'s on the decoded weights. Where the kernel decodes (the swapped
 body's transform warpgroups, into the tensor memory the MMA reads its A operand from) and the k-step it stages
 (128 or 256 elements: 8 or 16 ``mma16`` steps per stage, folded in the same order) are placements.
+``lean/BIKernels/MoEW4a16.lean`` states the class as the bf16 class's grouped row on the decoded weight column; the generated
+``MoEW4a16Cases.lean`` couples its chains and its record space to this module.
 
 The fingerprint is the bf16 class's with the decode named: a run of this class and a run of the bf16 class on the decoded
 weights carry different identifiers (different inputs), and their outputs are equal bit for bit.
@@ -25,7 +27,8 @@ from __future__ import annotations
 import hashlib
 from typing import Optional, Sequence
 
-from .spec import SOFTMAX_RENORM, RoutingMethod, spec_fingerprint
+from .mterm import Term, TermAlgebra
+from .spec import SOFTMAX_RENORM, MoESpec, RoutingMethod, spec_fingerprint
 
 CLASS = "moe.w4a16"
 #: Elements per UE8M0 scale of the weights (the OCP MX block).
@@ -34,6 +37,35 @@ MX_BLOCK = 32
 K_ALIGN = 128
 #: The weight decode, as a term name: the e2m1 code widened to bf16 exactly, one ``mul.rn`` by the block's power of two.
 DECODE = "mxfp4.decode.bf16[e2m1 * 2^(ue8m0 - 127)]"
+
+
+class MoEW4a16Spec(MoESpec):
+    """Symbolic view of ``moe.w4a16.<act>[H, I, k, E, method]`` for one token: the bf16 class's routing, GEMM1 chain and
+    combine (inherited, exact: no SFU step), GEMM2 as the plain conversion of the accumulator leaf. The decode does not
+    appear in the chain terms: it maps the stored weight to the bf16 operand of the dense fold (the accumulator leaves are
+    that fold's results), which is what makes the class the bf16 class on the decoded weights."""
+
+    def __init__(
+        self,
+        H: int,
+        I: int,
+        k: int,
+        E: int,
+        method: RoutingMethod = SOFTMAX_RENORM,
+        alg: Optional[TermAlgebra] = None,
+        act: str = "silu",
+        params: Sequence[Optional[float]] = (),
+        gated: Optional[bool] = None,
+    ):
+        super().__init__(H, I, k, E, method, "bf16", alg, act, params, gated)
+
+    def gemm2(self, r: int = 0, h: int = 0) -> Term:
+        """The GEMM2 epilogue term: ``cvt_bf16(acc2)`` (the dense bf16 class's output conversion)."""
+        return self.alg.cvt_out(self.alg.leaf("acc2", r, h), "bf16")
+
+    @property
+    def name(self) -> str:
+        return f"{CLASS}.{self.act}"
 
 
 def spec_fingerprint_w4a16(
