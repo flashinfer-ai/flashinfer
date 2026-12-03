@@ -237,16 +237,15 @@ __global__ void __launch_bounds__(128, 4) chunk_state_tc_kernel(
     int seq_len, int ngroups, int dDim, int ndTiles, int nDim, int nnTiles,
     float* __restrict__ S_local  // [batch, nchunks, nheads, dDim, nDim]
 ) {
-  // CTA computes a [64, 128] tile of S_local with 2x2 warps (each warp owns [32, 64]).
-  constexpr int kAtomM = 2, kAtomN = 8;
-
+  // CTA (1 warpgroup = 128 threads) computes a [64, 128] tile of S_local via wgmma.m64n128k16.
+  // Place 1024B-aligned SWIZZLE_128B buffers first (each [64, 64] strip is 8192 B = 8 * 1024 B,
+  // so zero padding waste and SMEM address bits[9:7] == 000 for base_offset == 0).
+  __shared__ __align__(1024) __nv_bfloat16 sx_hi[64 * 64];
+  __shared__ __align__(1024) __nv_bfloat16 sx_lo[64 * 64];
+  __shared__ __align__(1024) __nv_bfloat16 sB[2][64 * 64];
   __shared__ __align__(16) float sw[kChunkSize];
   __shared__ float s_warp_cs[kChunkSize / kWarpSize];
   __shared__ float s_dA_end;
-  __shared__ __align__(16) __nv_bfloat16 sx_hi[64 * 64];
-  __shared__ __align__(16) __nv_bfloat16 sx_lo[64 * 64];
-  __shared__ __align__(16) __nv_bfloat16 sB0[64 * 64];
-  __shared__ __align__(16) __nv_bfloat16 sB1[64 * 64];
 
   const int tiles_per_head = ndTiles * nnTiles;
   const int nheads = gridDim.y / tiles_per_head, nchunks = gridDim.x;
@@ -258,7 +257,6 @@ __global__ void __launch_bounds__(128, 4) chunk_state_tc_kernel(
 
   const int tid = threadIdx.x;
   const int warp = tid / kWarpSize, lane = tid % kWarpSize;
-  const int warp_m = warp / 2, warp_n = warp % 2;
 
   const int64_t delta_idx = ((static_cast<int64_t>(b) * nheads + h) * nchunks + ch) * kChunkSize;
 
@@ -315,7 +313,7 @@ __global__ void __launch_bounds__(128, 4) chunk_state_tc_kernel(
   const __nv_bfloat16* B_base = B + static_cast<int64_t>(b) * seq_len * ngroups * nDim;
   const __nv_bfloat16* x_base = x + static_cast<int64_t>(b) * seq_len * nheads * dDim;
 
-  float acc[kAtomM][kAtomN][4] = {};
+  float acc[64] = {};
 
   for (int k_base = 0; k_base < kChunkSize; k_base += 64) {
     // 8 threads load 1 row (16B each), 128 threads load 16 rows per iter
@@ -331,12 +329,12 @@ __global__ void __launch_bounds__(128, 4) chunk_state_tc_kernel(
 
       const int n_col0 = n_base + col;
       const bool valid_b0 = (t < seq_len) && (n_col0 < nDim);
-      cp_async_cg_16B(sB0 + swiz, valid_b0 ? (B_base + b_row_off + n_col0) : B_base,
+      cp_async_cg_16B(sB[0] + swiz, valid_b0 ? (B_base + b_row_off + n_col0) : B_base,
                       valid_b0 ? 16 : 0);
 
       const int n_col1 = n_base + 64 + col;
       const bool valid_b1 = (t < seq_len) && (n_col1 < nDim);
-      cp_async_cg_16B(sB1 + swiz, valid_b1 ? (B_base + b_row_off + n_col1) : B_base,
+      cp_async_cg_16B(sB[1] + swiz, valid_b1 ? (B_base + b_row_off + n_col1) : B_base,
                       valid_b1 ? 16 : 0);
     }
     cp_async_commit();
@@ -371,77 +369,49 @@ __global__ void __launch_bounds__(128, 4) chunk_state_tc_kernel(
       }
     }
     cp_async_wait_group<0>();
+    fence_proxy_async_shared_cta();
     __syncthreads();
 
-    const __nv_bfloat16* sB_half = (warp_n == 0) ? sB0 : sB1;
+    wgmma_fence_acc(acc);
+    wgmma_fence();
 
-#pragma unroll 1
+#pragma unroll
     for (int k0 = 0; k0 < 64; k0 += 16) {
-      const int comp = lane / 8;
-      const int row_frag_a = k0 + (comp / 2) * 8 + (lane % 8);
-      const int row_frag_b = k0 + (comp % 2) * 8 + (lane % 8);
+      const uint64_t desc_x_hi =
+          make_wgmma_desc(sx_hi + k0 * 64, /*lbo=*/128, /*sbo=*/1024, kWgmmaSwizzle128B);
+      const uint64_t desc_x_lo =
+          make_wgmma_desc(sx_lo + k0 * 64, /*lbo=*/128, /*sbo=*/1024, kWgmmaSwizzle128B);
+      // sB[0] (n=0..63) and sB[1] (n=64..127) are contiguous 8192 B strips -> LBO = 8192 B.
+      const uint64_t desc_b =
+          make_wgmma_desc(sB[0] + k0 * 64, /*lbo=*/8192, /*sbo=*/1024, kWgmmaSwizzle128B);
 
-      uint32_t frag_a_hi[kAtomM][4];
-      uint32_t frag_a_lo[kAtomM][4];
-
-#pragma unroll
-      for (int atom_m = 0; atom_m < kAtomM; ++atom_m) {
-        const int col_frag_a = warp_m * 32 + atom_m * 16 + (comp % 2) * 8;
-        const int swiz_frag_a = swizzle_64_offset(row_frag_a, col_frag_a);
-        ldmatrix_x4_trans(frag_a_hi[atom_m][0], frag_a_hi[atom_m][1], frag_a_hi[atom_m][2],
-                          frag_a_hi[atom_m][3], sx_hi + swiz_frag_a);
-        ldmatrix_x4_trans(frag_a_lo[atom_m][0], frag_a_lo[atom_m][1], frag_a_lo[atom_m][2],
-                          frag_a_lo[atom_m][3], sx_lo + swiz_frag_a);
-      }
-
-#pragma unroll
-      for (int nb = 0; nb < kAtomN / 2; ++nb) {
-        uint32_t frag_b[4];
-        const int col_frag_b = nb * 16 + (comp / 2) * 8;
-        const int swiz_frag_b = swizzle_64_offset(row_frag_b, col_frag_b);
-        ldmatrix_x4_trans(frag_b[0], frag_b[1], frag_b[2], frag_b[3], sB_half + swiz_frag_b);
-
-#pragma unroll
-        for (int atom_m = 0; atom_m < kAtomM; ++atom_m) {
-          mma_m16n8k16_bf16(acc[atom_m][2 * nb][0], acc[atom_m][2 * nb][1], acc[atom_m][2 * nb][2],
-                            acc[atom_m][2 * nb][3], frag_a_hi[atom_m][0], frag_a_hi[atom_m][1],
-                            frag_a_hi[atom_m][2], frag_a_hi[atom_m][3], frag_b[0], frag_b[1]);
-          mma_m16n8k16_bf16(acc[atom_m][2 * nb + 1][0], acc[atom_m][2 * nb + 1][1],
-                            acc[atom_m][2 * nb + 1][2], acc[atom_m][2 * nb + 1][3],
-                            frag_a_hi[atom_m][0], frag_a_hi[atom_m][1], frag_a_hi[atom_m][2],
-                            frag_a_hi[atom_m][3], frag_b[2], frag_b[3]);
-          mma_m16n8k16_bf16(acc[atom_m][2 * nb][0], acc[atom_m][2 * nb][1], acc[atom_m][2 * nb][2],
-                            acc[atom_m][2 * nb][3], frag_a_lo[atom_m][0], frag_a_lo[atom_m][1],
-                            frag_a_lo[atom_m][2], frag_a_lo[atom_m][3], frag_b[0], frag_b[1]);
-          mma_m16n8k16_bf16(acc[atom_m][2 * nb + 1][0], acc[atom_m][2 * nb + 1][1],
-                            acc[atom_m][2 * nb + 1][2], acc[atom_m][2 * nb + 1][3],
-                            frag_a_lo[atom_m][0], frag_a_lo[atom_m][1], frag_a_lo[atom_m][2],
-                            frag_a_lo[atom_m][3], frag_b[2], frag_b[3]);
-        }
-      }
+      wgmma_m64n128k16_ss_bf16<1, 1>(acc, desc_x_hi, desc_b);
+      wgmma_m64n128k16_ss_bf16<1, 1>(acc, desc_x_lo, desc_b);
     }
+
+    wgmma_commit_group();
+    wgmma_wait_group<0>();
+    wgmma_fence_acc(acc);
 
     if (k_base == 0) __syncthreads();
   }
 
   float* out_base = S_local + ((static_cast<int64_t>(b) * nchunks + ch) * nheads + h) * dDim * nDim;
 
+  const int r0 = d_base + warp * 16 + (lane >> 2);
+  const int r1 = r0 + 8;
+
 #pragma unroll
-  for (int atom_m = 0; atom_m < kAtomM; ++atom_m) {
-    const int r0 = d_base + warp_m * 32 + atom_m * 16 + (lane >> 2);
-    const int r1 = r0 + 8;
-#pragma unroll
-    for (int atom_n = 0; atom_n < kAtomN; ++atom_n) {
-      const int c0 = n_base + warp_n * 64 + atom_n * 8 + (lane & 3) * 2;
-      if (c0 >= nDim) continue;
-      if (r0 < dDim) {
-        *reinterpret_cast<float2*>(&out_base[static_cast<int64_t>(r0) * nDim + c0]) =
-            make_float2(acc[atom_m][atom_n][0], acc[atom_m][atom_n][1]);
-      }
-      if (r1 < dDim) {
-        *reinterpret_cast<float2*>(&out_base[static_cast<int64_t>(r1) * nDim + c0]) =
-            make_float2(acc[atom_m][atom_n][2], acc[atom_m][atom_n][3]);
-      }
+  for (int atom_n = 0; atom_n < 16; ++atom_n) {
+    const int c = n_base + atom_n * 8 + (lane & 3) * 2;
+    if (c >= nDim) continue;
+    if (r0 < dDim) {
+      *reinterpret_cast<float2*>(&out_base[static_cast<int64_t>(r0) * nDim + c]) =
+          make_float2(acc[atom_n * 4 + 0], acc[atom_n * 4 + 1]);
+    }
+    if (r1 < dDim) {
+      *reinterpret_cast<float2*>(&out_base[static_cast<int64_t>(r1) * nDim + c]) =
+          make_float2(acc[atom_n * 4 + 2], acc[atom_n * 4 + 3]);
     }
   }
 }
@@ -1012,14 +982,13 @@ __global__ void __launch_bounds__(128, 4) chunk_scan_tc_kernel(
     int seq_len, int ngroups, int dDim, int ndTiles, int nDim,
     __nv_bfloat16* __restrict__ out  // [batch, seq_len, nheads, dDim]
 ) {
-  constexpr int kAtomM = 2, kAtomN = 8;
-
-  __shared__ float sdt[kChunkSize];
-  __shared__ float sdA[kChunkSize];
-
-  __shared__ __align__(16) __nv_bfloat16 sS_hi[64 * 64];
-  __shared__ __align__(16) __nv_bfloat16 sS_lo[64 * 64];
-  __shared__ __align__(16) __nv_bfloat16 sCx[kChunkSize * 64];
+  // Place 1024B-aligned SWIZZLE_128B buffers first (8192 B, 8192 B, 16384 B -> 0 B padding,
+  // SMEM address bits[9:7] == 000 for base_offset == 0).
+  __shared__ __align__(1024) __nv_bfloat16 sS_hi[64 * 64];
+  __shared__ __align__(1024) __nv_bfloat16 sS_lo[64 * 64];
+  __shared__ __align__(1024) __nv_bfloat16 sCx[kChunkSize * 64];
+  __shared__ __align__(16) float sdt[kChunkSize];
+  __shared__ __align__(16) float sdA[kChunkSize];
 
   const int nheads = gridDim.y / ndTiles, nchunks = gridDim.x;
   const int b = blockIdx.z, h = blockIdx.y / ndTiles, dt = blockIdx.y % ndTiles, ch = blockIdx.x;
@@ -1027,9 +996,9 @@ __global__ void __launch_bounds__(128, 4) chunk_scan_tc_kernel(
 
   const int tid = threadIdx.x;
   const int warp = tid / 32, lane = tid % 32;
-  const int row_band[2] = {warp * 16, (7 - warp) * 16};
+  const int row_band[2] = {warp * 16, 64 + warp * 16};
 
-  float acc[kAtomM][kAtomN][4] = {};
+  float acc[2][32] = {};
 
   const int64_t dtA_idx =
       ((static_cast<int64_t>(b) * nheads + h) * nchunks + ch) * kChunkSize + tid;
@@ -1091,71 +1060,49 @@ __global__ void __launch_bounds__(128, 4) chunk_scan_tc_kernel(
       reinterpret_cast<__nv_bfloat162*>(sS_lo + swiz)[1] = lo1;
     }
     cp_async_wait_group<0>();
+    fence_proxy_async_shared_cta();
     __syncthreads();
 
-#pragma unroll 1
+    wgmma_fence_acc(acc[0]);
+    wgmma_fence_acc(acc[1]);
+    wgmma_fence();
+
+#pragma unroll
     for (int k0 = 0; k0 < 64; k0 += 16) {
-      const int comp = lane / 8;
-      uint32_t frag_a[kAtomM][4];
+      // Phase 1: C [128, 64] K-major @ S_in^T [64, 64] K-major (TransA = 0, TransB = 0).
+      const uint64_t desc_c0 =
+          make_wgmma_desc(sCx + k0, /*lbo=*/16, /*sbo=*/1024, kWgmmaSwizzle128B);
+      const uint64_t desc_c1 =
+          make_wgmma_desc(sCx + 64 * 64 + k0, /*lbo=*/16, /*sbo=*/1024, kWgmmaSwizzle128B);
+      const uint64_t desc_s_hi =
+          make_wgmma_desc(sS_hi + k0, /*lbo=*/16, /*sbo=*/1024, kWgmmaSwizzle128B);
+      const uint64_t desc_s_lo =
+          make_wgmma_desc(sS_lo + k0, /*lbo=*/16, /*sbo=*/1024, kWgmmaSwizzle128B);
 
-#pragma unroll
-      for (int atom_m = 0; atom_m < kAtomM; ++atom_m) {
-        const int row_base = row_band[atom_m];
-        const int row = row_base + comp % 2 * 8 + lane % 8;
-        const int col = k0 + comp / 2 * 8;
-        const int swiz = swizzle_64_offset(row, col);
-
-        ldmatrix_x4(frag_a[atom_m][0], frag_a[atom_m][1], frag_a[atom_m][2], frag_a[atom_m][3],
-                    sCx + swiz);
-      }
-
-#pragma unroll
-      for (int nb = 0; nb < kAtomN / 2; ++nb) {
-        uint32_t frag_b[4];
-
-        const int row = nb * 16 + comp / 2 * 8 + lane % 8;
-        const int col = k0 + comp % 2 * 8;
-        const int swiz = swizzle_64_offset(row, col);
-
-        ldmatrix_x4(frag_b[0], frag_b[1], frag_b[2], frag_b[3], sS_hi + swiz);
-#pragma unroll
-        for (int atom_m = 0; atom_m < kAtomM; ++atom_m) {
-          mma_m16n8k16_bf16(acc[atom_m][nb * 2][0], acc[atom_m][nb * 2][1], acc[atom_m][nb * 2][2],
-                            acc[atom_m][nb * 2][3], frag_a[atom_m][0], frag_a[atom_m][1],
-                            frag_a[atom_m][2], frag_a[atom_m][3], frag_b[0], frag_b[1]);
-          mma_m16n8k16_bf16(acc[atom_m][nb * 2 + 1][0], acc[atom_m][nb * 2 + 1][1],
-                            acc[atom_m][nb * 2 + 1][2], acc[atom_m][nb * 2 + 1][3],
-                            frag_a[atom_m][0], frag_a[atom_m][1], frag_a[atom_m][2],
-                            frag_a[atom_m][3], frag_b[2], frag_b[3]);
-        }
-
-        ldmatrix_x4(frag_b[0], frag_b[1], frag_b[2], frag_b[3], sS_lo + swiz);
-#pragma unroll
-        for (int atom_m = 0; atom_m < kAtomM; ++atom_m) {
-          mma_m16n8k16_bf16(acc[atom_m][nb * 2][0], acc[atom_m][nb * 2][1], acc[atom_m][nb * 2][2],
-                            acc[atom_m][nb * 2][3], frag_a[atom_m][0], frag_a[atom_m][1],
-                            frag_a[atom_m][2], frag_a[atom_m][3], frag_b[0], frag_b[1]);
-          mma_m16n8k16_bf16(acc[atom_m][nb * 2 + 1][0], acc[atom_m][nb * 2 + 1][1],
-                            acc[atom_m][nb * 2 + 1][2], acc[atom_m][nb * 2 + 1][3],
-                            frag_a[atom_m][0], frag_a[atom_m][1], frag_a[atom_m][2],
-                            frag_a[atom_m][3], frag_b[2], frag_b[3]);
-        }
-      }
+      wgmma_m64n64k16_ss_bf16<0, 0>(acc[0], desc_c0, desc_s_hi);
+      wgmma_m64n64k16_ss_bf16<0, 0>(acc[1], desc_c1, desc_s_hi);
+      wgmma_m64n64k16_ss_bf16<0, 0>(acc[0], desc_c0, desc_s_lo);
+      wgmma_m64n64k16_ss_bf16<0, 0>(acc[1], desc_c1, desc_s_lo);
     }
+
+    wgmma_commit_group();
+    wgmma_wait_group<0>();
+    wgmma_fence_acc(acc[0]);
+    wgmma_fence_acc(acc[1]);
 
     __syncthreads();
   }
 
 #pragma unroll
-  for (int atom_m = 0; atom_m < kAtomM; ++atom_m) {
-    const float w0 = expf(fminf(sdA[row_band[atom_m] + lane / 4], 0.0f));
-    const float w1 = expf(fminf(sdA[row_band[atom_m] + lane / 4 + 8], 0.0f));
+  for (int m_blk = 0; m_blk < 2; ++m_blk) {
+    const float w0 = expf(fminf(sdA[row_band[m_blk] + (lane >> 2)], 0.0f));
+    const float w1 = expf(fminf(sdA[row_band[m_blk] + (lane >> 2) + 8], 0.0f));
 #pragma unroll
-    for (int atom_n = 0; atom_n < kAtomN; ++atom_n) {
-      acc[atom_m][atom_n][0] *= w0;
-      acc[atom_m][atom_n][1] *= w0;
-      acc[atom_m][atom_n][2] *= w1;
-      acc[atom_m][atom_n][3] *= w1;
+    for (int atom_n = 0; atom_n < 8; ++atom_n) {
+      acc[m_blk][atom_n * 4 + 0] *= w0;
+      acc[m_blk][atom_n * 4 + 1] *= w0;
+      acc[m_blk][atom_n * 4 + 2] *= w1;
+      acc[m_blk][atom_n * 4 + 3] *= w1;
     }
   }
 
@@ -1176,8 +1123,8 @@ __global__ void __launch_bounds__(128, 4) chunk_scan_tc_kernel(
   }
 
   cp_async_commit();
-
   cp_async_wait_group<0>();
+  fence_proxy_async_shared_cta();
   __syncthreads();
 
   const float* CB_base =
@@ -1212,69 +1159,62 @@ __global__ void __launch_bounds__(128, 4) chunk_scan_tc_kernel(
     lo_out = *reinterpret_cast<const uint32_t*>(&lo);
   };
 
+  // Phase 2: Lower-triangular M @ X via WGMMA RS mode (A in regs, B = sCx [128, 64] MN-major).
 #pragma unroll
-  for (int atom_m = 0; atom_m < kAtomM; ++atom_m) {
-    const int r_base = row_band[atom_m];
+  for (int m_blk = 0; m_blk < 2; ++m_blk) {
+    const int r_base = row_band[m_blk];
     const int r0 = r_base + (lane >> 2);
     const int r1 = r0 + 8;
     const float da_r0 = sdA[r0];
     const float da_r1 = sdA[r1];
+    const int k_limit = (m_blk == 0) ? 64 : kChunkSize;
 
-    for (int k0 = 0; k0 <= r_base; k0 += 16) {
-      const int c0 = k0 + (lane & 3) * 2;
-      const int c1 = c0 + 8;
+    for (int k0 = 0; k0 < k_limit; k0 += 16) {
+      uint32_t frag_a_hi[4] = {};
+      uint32_t frag_a_lo[4] = {};
 
-      const float da_c0_0 = sdA[c0], da_c0_1 = sdA[c0 + 1];
-      const float dt_c0_0 = sdt[c0], dt_c0_1 = sdt[c0 + 1];
-      const float da_c1_0 = sdA[c1], da_c1_1 = sdA[c1 + 1];
-      const float dt_c1_0 = sdt[c1], dt_c1_1 = sdt[c1 + 1];
+      if (k0 <= r_base) {
+        const int c0 = k0 + (lane & 3) * 2;
+        const int c1 = c0 + 8;
 
-      uint32_t frag_a_hi[4], frag_a_lo[4];
-      if (k0 < r_base) {
-        pack_m_pair_full(r0, da_r0, c0, da_c0_0, da_c0_1, dt_c0_0, dt_c0_1, frag_a_hi[0],
-                         frag_a_lo[0]);
-        pack_m_pair_full(r1, da_r1, c0, da_c0_0, da_c0_1, dt_c0_0, dt_c0_1, frag_a_hi[1],
-                         frag_a_lo[1]);
-        pack_m_pair_full(r0, da_r0, c1, da_c1_0, da_c1_1, dt_c1_0, dt_c1_1, frag_a_hi[2],
-                         frag_a_lo[2]);
-        pack_m_pair_full(r1, da_r1, c1, da_c1_0, da_c1_1, dt_c1_0, dt_c1_1, frag_a_hi[3],
-                         frag_a_lo[3]);
-      } else {
-        pack_m_pair_diag(r0, da_r0, c0, da_c0_0, da_c0_1, dt_c0_0, dt_c0_1, frag_a_hi[0],
-                         frag_a_lo[0]);
-        pack_m_pair_diag(r1, da_r1, c0, da_c0_0, da_c0_1, dt_c0_0, dt_c0_1, frag_a_hi[1],
-                         frag_a_lo[1]);
-        pack_m_pair_diag(r0, da_r0, c1, da_c1_0, da_c1_1, dt_c1_0, dt_c1_1, frag_a_hi[2],
-                         frag_a_lo[2]);
-        pack_m_pair_diag(r1, da_r1, c1, da_c1_0, da_c1_1, dt_c1_0, dt_c1_1, frag_a_hi[3],
-                         frag_a_lo[3]);
+        const float da_c0_0 = sdA[c0], da_c0_1 = sdA[c0 + 1];
+        const float dt_c0_0 = sdt[c0], dt_c0_1 = sdt[c0 + 1];
+        const float da_c1_0 = sdA[c1], da_c1_1 = sdA[c1 + 1];
+        const float dt_c1_0 = sdt[c1], dt_c1_1 = sdt[c1 + 1];
+
+        if (k0 < r_base) {
+          pack_m_pair_full(r0, da_r0, c0, da_c0_0, da_c0_1, dt_c0_0, dt_c0_1, frag_a_hi[0],
+                           frag_a_lo[0]);
+          pack_m_pair_full(r1, da_r1, c0, da_c0_0, da_c0_1, dt_c0_0, dt_c0_1, frag_a_hi[1],
+                           frag_a_lo[1]);
+          pack_m_pair_full(r0, da_r0, c1, da_c1_0, da_c1_1, dt_c1_0, dt_c1_1, frag_a_hi[2],
+                           frag_a_lo[2]);
+          pack_m_pair_full(r1, da_r1, c1, da_c1_0, da_c1_1, dt_c1_0, dt_c1_1, frag_a_hi[3],
+                           frag_a_lo[3]);
+        } else {
+          pack_m_pair_diag(r0, da_r0, c0, da_c0_0, da_c0_1, dt_c0_0, dt_c0_1, frag_a_hi[0],
+                           frag_a_lo[0]);
+          pack_m_pair_diag(r1, da_r1, c0, da_c0_0, da_c0_1, dt_c0_0, dt_c0_1, frag_a_hi[1],
+                           frag_a_lo[1]);
+          pack_m_pair_diag(r0, da_r0, c1, da_c1_0, da_c1_1, dt_c1_0, dt_c1_1, frag_a_hi[2],
+                           frag_a_lo[2]);
+          pack_m_pair_diag(r1, da_r1, c1, da_c1_0, da_c1_1, dt_c1_0, dt_c1_1, frag_a_hi[3],
+                           frag_a_lo[3]);
+        }
       }
 
-      const int comp = lane / 8;
-      const int row = k0 + comp % 2 * 8 + lane % 8;
+      const uint64_t desc_x =
+          make_wgmma_desc(sCx + k0 * 64, /*lbo=*/128, /*sbo=*/1024, kWgmmaSwizzle128B);
 
-#pragma unroll
-      for (int nb = 0; nb < kAtomN / 2; ++nb) {
-        const int col = nb * 16 + comp / 2 * 8;
-        const int swiz = swizzle_64_offset(row, col);
-
-        uint32_t frag_b[4];
-
-        ldmatrix_x4_trans(frag_b[0], frag_b[1], frag_b[2], frag_b[3], sCx + swiz);
-
-        mma_m16n8k16_bf16(acc[atom_m][nb * 2][0], acc[atom_m][nb * 2][1], acc[atom_m][nb * 2][2],
-                          acc[atom_m][nb * 2][3], frag_a_hi[0], frag_a_hi[1], frag_a_hi[2],
-                          frag_a_hi[3], frag_b[0], frag_b[1]);
-        mma_m16n8k16_bf16(acc[atom_m][nb * 2 + 1][0], acc[atom_m][nb * 2 + 1][1],
-                          acc[atom_m][nb * 2 + 1][2], acc[atom_m][nb * 2 + 1][3], frag_a_hi[0],
-                          frag_a_hi[1], frag_a_hi[2], frag_a_hi[3], frag_b[2], frag_b[3]);
-        mma_m16n8k16_bf16(acc[atom_m][nb * 2][0], acc[atom_m][nb * 2][1], acc[atom_m][nb * 2][2],
-                          acc[atom_m][nb * 2][3], frag_a_lo[0], frag_a_lo[1], frag_a_lo[2],
-                          frag_a_lo[3], frag_b[0], frag_b[1]);
-        mma_m16n8k16_bf16(acc[atom_m][nb * 2 + 1][0], acc[atom_m][nb * 2 + 1][1],
-                          acc[atom_m][nb * 2 + 1][2], acc[atom_m][nb * 2 + 1][3], frag_a_lo[0],
-                          frag_a_lo[1], frag_a_lo[2], frag_a_lo[3], frag_b[2], frag_b[3]);
-      }
+      wgmma_fence_acc(acc[m_blk]);
+      wgmma_fence_reg(frag_a_hi);
+      wgmma_fence_reg(frag_a_lo);
+      wgmma_fence();
+      wgmma_m64n64k16_rs_bf16<1>(acc[m_blk], frag_a_hi, desc_x);
+      wgmma_m64n64k16_rs_bf16<1>(acc[m_blk], frag_a_lo, desc_x);
+      wgmma_commit_group();
+      wgmma_wait_group<0>();
+      wgmma_fence_acc(acc[m_blk]);
     }
   }
 
@@ -1282,14 +1222,14 @@ __global__ void __launch_bounds__(128, 4) chunk_scan_tc_kernel(
   const float d_scalar = (D != nullptr && !d_has_dDim) ? __bfloat162float(D[h]) : 0.0f;
 
 #pragma unroll
-  for (int atom_m = 0; atom_m < kAtomM; ++atom_m) {
-    const int r0 = row_band[atom_m] + (lane >> 2);
+  for (int m_blk = 0; m_blk < 2; ++m_blk) {
+    const int r0 = row_band[m_blk] + (lane >> 2);
     const int r1 = r0 + 8;
     const int t0 = ch * kChunkSize + r0;
     const int t1 = ch * kChunkSize + r1;
 
 #pragma unroll
-    for (int atom_n = 0; atom_n < kAtomN; ++atom_n) {
+    for (int atom_n = 0; atom_n < 8; ++atom_n) {
       const int c_local = atom_n * 8 + (lane & 3) * 2;
       const int d0 = d_base + c_local;
       if (d0 >= dDim) continue;
@@ -1320,8 +1260,8 @@ __global__ void __launch_bounds__(128, 4) chunk_scan_tc_kernel(
         *reinterpret_cast<__nv_bfloat162*>(&out[out_idx]) = __floats2bfloat162_rn(y0, y1);
       };
 
-      write_pair(r0, t0, acc[atom_m][atom_n][0], acc[atom_m][atom_n][1]);
-      write_pair(r1, t1, acc[atom_m][atom_n][2], acc[atom_m][atom_n][3]);
+      write_pair(r0, t0, acc[m_blk][atom_n * 4 + 0], acc[m_blk][atom_n * 4 + 1]);
+      write_pair(r1, t1, acc[m_blk][atom_n * 4 + 2], acc[m_blk][atom_n * 4 + 3]);
     }
   }
 }
