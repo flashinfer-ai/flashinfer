@@ -25,12 +25,13 @@ of :func:`flashinfer.norm.rmsnorm` (#5667 pattern):
   dispatch stats) — an explicitly selected backend never falls back; only
   ``"auto"`` routes around a refusal.
 - ``backend="auto"`` (the default) routes to ``"specialized"`` only on the
-  dispatch allowlist (``flashinfer/rmsnorm_serve_sm90_dispatch.json``) and
-  for T <= 512 and H != 512 (H=512 stays on the incumbent), and otherwise
-  among the named incumbents; auto is purely a router and carries no
-  behavior of its own.  A cheap cached pre-gate
-  (:func:`rmsnorm_serve_auto_eligible`) lets non-SM90 devices and
-  off-envelope shapes bypass the full guard.
+  dispatch allowlist (``flashinfer/rmsnorm_serve_sm90_dispatch.json``): H a
+  multiple of 8 in [512, 6144] with T <= 256, and T <= 512 at
+  H = 1024, 2048, 4096 and 6144; otherwise among the named incumbents. Auto
+  is purely a router and carries no behavior of its own.  A process-level
+  ``{hidden: max tokens}`` table (:func:`rmsnorm_serve_auto_caps`, empty
+  without an SM90 device) lets other devices and off-envelope shapes bypass
+  the guard.
 - ``backend="cuda"`` pins the legacy CUDA JIT norm kernel and
   ``backend="cute-dsl"`` the CuTe DSL kernels — the incumbent
   implementations; an explicitly selected backend is never silently
@@ -54,7 +55,7 @@ Per-call cost: everything that cannot change between calls is resolved once
 — whether a device is SM90 (first call per device), whether the DSL's
 compile target can run on SM90 (first call per process) and the dispatch
 allowlist (first call per process) — so a warm admitted call pays only the
-tensor checks and two environment lookups.
+tensor checks and the kill switch's two ``os.environ`` reads.
 
 CUDA-graph rules: the compiled kernel takes its stream from the caller's
 current stream on every call (TVM-FFI env stream), so capture goes to the
@@ -67,7 +68,7 @@ call).
 import math
 import os
 from time import monotonic
-from typing import NamedTuple, Optional
+from typing import Optional
 
 import cuda.bindings.driver as cuda  # noqa: F401 (CUstream type for cute)
 import cutlass
@@ -82,11 +83,14 @@ from cutlass import Float32, Int32, const_expr
 _GENERIC_H_MIN = 512
 _GENERIC_H_MAX = 6144
 _MAX_TOKENS = 8192
-# Auto stops at T=512. Even within that cap, public warm-call timings
-# favor the incumbent at H=512 (T=1, 4, 512). Neither restriction applies
-# to an explicit specialist pin.
-_AUTO_MAX_TOKENS = 512
-_AUTO_EXCLUDED_H = (512,)
+# backend="auto" admits a (H, T) cell only where the default caller measured
+# faster than the incumbent in eager wall time and not slower in device time
+# (H100 sweep over 17 widths of the band): every sampled width wins through
+# T=256; at T=512 two of them (H=512, H=3080) lose device time, so the band
+# stops at 256 and only the widths measured to win at 512 go further. Neither
+# restriction applies to an explicit specialist pin.
+_AUTO_MAX_TOKENS = 256
+_AUTO_MAX_TOKENS_BY_H = {1024: 512, 2048: 512, 4096: 512, 6144: 512}
 
 # Deprecated kill alias ("0"), kept for one release.
 _ENV_VAR = "FLASHINFER_SM90_SERVE_RMSNORM"
@@ -159,12 +163,10 @@ def _reset_rmsnorm_serve_sm90_stats() -> None:
     _stats["fallback_reasons"].clear()
 
 
-class _AutoPolicy(NamedTuple):
-    cap: int
-    widths: frozenset
+def _parse_policy(table) -> dict:
+    """The auto policy as ``{hidden: max tokens}``; the package data may only
+    narrow the compiled-in envelope."""
 
-
-def _parse_policy(table):
     def positive(n):
         if type(n) is not int or n <= 0:
             raise ValueError("expected positive integer")
@@ -183,20 +185,27 @@ def _parse_policy(table):
     ):
         raise ValueError("incompatible SM90 auto policy")
     env = op["envelope"]
-    cap = min(
-        positive(env["auto_max_tokens"]), positive(env["max_tokens"]), _AUTO_MAX_TOKENS
-    )
+    max_tokens = positive(env["max_tokens"])
+    cap = positive(env["auto_max_tokens"])
+    by_hidden = env["auto_max_tokens_by_hidden"]
+    if not isinstance(by_hidden, dict):
+        raise ValueError("expected per-width token caps")
+    by_hidden = {int(h): positive(t) for h, t in by_hidden.items()}
     band = env["hidden_band"]
     lo, hi = positive(band["min"]), positive(band["max"])
     step = positive(band["multiple_of"])
     if lo > hi:
         raise ValueError("invalid hidden band")
-    widths = frozenset(
-        h
+    return {
+        h: min(
+            by_hidden.get(h, cap),
+            _AUTO_MAX_TOKENS_BY_H.get(h, _AUTO_MAX_TOKENS),
+            max_tokens,
+            _MAX_TOKENS,
+        )
         for h in range(_GENERIC_H_MIN, _GENERIC_H_MAX + 1, 8)
-        if h not in _AUTO_EXCLUDED_H and lo <= h <= hi and h % step == 0
-    )
-    return _AutoPolicy(cap, widths)
+        if lo <= h <= hi and h % step == 0
+    }
 
 
 def _dispatch_table():
@@ -431,39 +440,20 @@ def _build_failed(key, requested):
 # ---------------------------------------------------------------------------
 
 
-def _raw_env_reader(name, environ=os.environ):
-    """A zero-argument reader of ``name``'s raw value (``None`` when unset).
-
-    The kill switch stays a per-call read, and ``os.environ.get`` costs about
-    0.4 us for an unset name (it encodes the key and raises ``KeyError``
-    internally).  The dict behind ``os.environ`` holds the same data and is
-    kept current by every ``os.environ`` assignment and deletion, so read it
-    directly; fall back to ``environ.get`` where it is not exposed."""
-    data = getattr(environ, "_data", None)
-    encodekey = getattr(environ, "encodekey", None)
-    if type(data) is dict and callable(encodekey):
-        try:
-            key = encodekey(name)
-        except Exception:
-            key = None
-        if key is not None:
-            return lambda get=data.get, key=key: get(key)
-    return lambda get=environ.get: get(name)
-
-
-_raw_disable_env = _raw_env_reader(_SPECIALIZED_KERNEL_DISABLE_ENV)
-_raw_alias_env = _raw_env_reader(_ENV_VAR)
-
-
 def _disabled() -> bool:
-    """Kill switch, read on every call (two dict lookups when both are unset)."""
-    if _raw_disable_env() is None and _raw_alias_env() is None:
-        return False
-    if os.environ.get(_SPECIALIZED_KERNEL_DISABLE_ENV, "").strip() not in ("", "0"):
+    """Kill switch, read on every call."""
+    value = os.environ.get(_SPECIALIZED_KERNEL_DISABLE_ENV)
+    if value is not None and value.strip() not in ("", "0"):
         return True
     # deprecated kill alias (one release)
-    value = os.environ.get(_ENV_VAR, "").strip().lower()
-    return value in ("0", "off", "false", "disable", "disabled")
+    alias = os.environ.get(_ENV_VAR)
+    return alias is not None and alias.strip().lower() in (
+        "0",
+        "off",
+        "false",
+        "disable",
+        "disabled",
+    )
 
 
 # Per-device cache for the one guard input that costs a runtime query:
@@ -483,15 +473,25 @@ def _is_sm90(device: torch.device) -> bool:
     return is_sm90
 
 
-def rmsnorm_serve_sm90_device_present() -> bool:
-    """Whether any CUDA device visible to this process is SM90.  The set of
-    visible devices is fixed once CUDA is initialized, so the caller may
-    resolve this once per process (after its first CUDA call) and skip the
-    specialized dispatch entirely when it is False."""
-    return any(
+def rmsnorm_serve_auto_caps() -> dict:
+    """The process-level auto policy, ``{hidden: max tokens}``: empty when
+    no CUDA device visible to this process is SM90 or the dispatch allowlist
+    is unavailable.  The set of visible devices is fixed once CUDA is
+    initialized, so the caller resolves this once per process (after its
+    first CUDA call) and, when it is empty, skips the specialized dispatch
+    before reading any tensor attribute."""
+    policy = _dispatch_table()
+    if not policy or not any(
         _is_sm90(torch.device("cuda", index))
         for index in range(torch.cuda.device_count())
-    )
+    ):
+        return {}
+    return policy
+
+
+def rmsnorm_serve_device_eligible(device: torch.device) -> bool:
+    """Per-device part of the auto pre-gate (cached per device index)."""
+    return device.type == "cuda" and _is_sm90(device)
 
 
 # Why the CuTe DSL cannot run this kernel on SM90 in this process (None = it
@@ -510,30 +510,6 @@ def _cute_arch_reason() -> Optional[str]:
 
         _CUTE_ARCH_REASON = _cute_dsl_norm_arch_unavailable((9, 0))
     return _CUTE_ARCH_REASON  # type: ignore[return-value]
-
-
-def rmsnorm_serve_auto_eligible(input: torch.Tensor) -> bool:
-    """O(1) pre-gate for ``backend="auto"``: the cheap dtype/shape/token
-    checks plus a per-device cached "SM90 CUDA device" flag, evaluated BEFORE
-    :func:`try_rmsnorm_serve_sm90`, so a call this kernel can never serve
-    skips the full guard chain and its stats bookkeeping. The full guard
-    stays authoritative: this gate may admit a call the guard then declines,
-    but never excludes one auto would serve.
-    """
-    if input.dtype is not torch.bfloat16:
-        return False
-    shape = input.shape
-    if len(shape) != 2:
-        return False
-    tokens, hidden = shape
-    if tokens <= 0 or tokens > _AUTO_MAX_TOKENS or hidden in _AUTO_EXCLUDED_H:
-        return False
-    if hidden % 8 != 0 or not _GENERIC_H_MIN <= hidden <= _GENERIC_H_MAX:
-        return False
-    device = input.device
-    if device.type != "cuda":
-        return False
-    return _is_sm90(device)
 
 
 def try_rmsnorm_serve_sm90(
@@ -584,7 +560,7 @@ def try_rmsnorm_serve_sm90(
         if policy is None:
             _fallback("auto: dispatch allowlist unavailable")
             return False
-        if tokens > policy.cap or hidden not in policy.widths:
+        if tokens > policy.get(hidden, 0):
             _fallback("auto: outside dispatch allowlist")
             return False
     elif hidden % 8 != 0 or not _GENERIC_H_MIN <= hidden <= _GENERIC_H_MAX:
@@ -668,7 +644,7 @@ def try_rmsnorm_serve_sm90(
 
 __all__ = [
     "RMSNORM_BACKENDS",
-    "rmsnorm_serve_auto_eligible",
-    "rmsnorm_serve_sm90_device_present",
+    "rmsnorm_serve_auto_caps",
+    "rmsnorm_serve_device_eligible",
     "try_rmsnorm_serve_sm90",
 ]

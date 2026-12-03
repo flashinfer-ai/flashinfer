@@ -122,12 +122,20 @@ def test_dispatch_table_loads_and_matches_guard_constants():
     op = table["ops"]["rmsnorm_serve"]
     assert op["envelope"]["max_tokens"] == 8192
     assert table["backends"] == list(RMSNORM_BACKENDS)
-    assert op["envelope"]["auto_max_tokens"] == 512
+    assert op["envelope"]["auto_max_tokens"] == 256
+    wide = {"1024": 512, "2048": 512, "4096": 512, "6144": 512}
+    assert op["envelope"]["auto_max_tokens_by_hidden"] == wide
     band = op["envelope"]["hidden_band"]
     assert band == {"min": 512, "max": 6144, "multiple_of": 8}
+    # {hidden: max tokens}: the whole band at 256, the measured widths at 512
     policy = _dispatch_table()
-    assert policy.cap == 512
-    assert policy.widths == frozenset(range(520, 6145, 8))
+    assert set(policy) == set(range(512, 6145, 8))
+    assert {h: t for h, t in policy.items() if t != 256} == {
+        int(h): t for h, t in wide.items()
+    }
+    assert policy == {
+        h: serve._AUTO_MAX_TOKENS_BY_H.get(h, serve._AUTO_MAX_TOKENS) for h in policy
+    }
 
 
 def test_unknown_backend_raises():
@@ -303,13 +311,21 @@ def test_auto_routes_on_allowlist_only():
 @pytest.mark.parametrize(
     "tokens,hidden,backend,specialized",
     [
-        (1, 512, "auto", 0),
-        (4, 512, "auto", 0),
+        (1, 512, "auto", 1),
+        (4, 512, "auto", 1),
+        (256, 512, "auto", 1),
+        (257, 512, "auto", 0),
         (512, 512, "auto", 0),
+        (256, 3080, "auto", 1),
+        (257, 3080, "auto", 0),
         (64, 6144, "auto", 1),
         (65, 6144, "auto", 1),
+        (512, 1024, "auto", 1),
         (512, 2048, "auto", 1),
         (513, 2048, "auto", 0),
+        (512, 4096, "auto", 1),
+        (512, 6144, "auto", 1),
+        (513, 6144, "auto", 0),
         (8192, 512, "auto", 0),
         (2048, 4096, "auto", 0),
         (8192, 512, "specialized", 1),
@@ -436,14 +452,15 @@ def test_manifest_policy_loaded_once(tmp_path, monkeypatch):
         resources.files("flashinfer").joinpath(serve._DISPATCH_FILE).read_text()
     )
     env = table["ops"]["rmsnorm_serve"]["envelope"]
-    env.update(auto_max_tokens=2)
-    env["hidden_band"].update(min=2048, max=4096, multiple_of=2048)
+    env.update(auto_max_tokens=2, auto_max_tokens_by_hidden={"4096": 1024, "6144": 7})
+    env["hidden_band"].update(min=2048, max=6144, multiple_of=2048)
     path = tmp_path / serve._DISPATCH_FILE
     path.write_text(json.dumps(table))
     monkeypatch.setattr(resources, "files", lambda package: tmp_path)
     monkeypatch.delattr(serve, "_DISPATCH_TABLE", raising=False)
     p = _dispatch_table()
-    assert p.cap == 2 and p.widths == {2048, 4096}
+    # the package data narrows, never widens, the compiled-in envelope
+    assert p == {2048: 2, 4096: 512, 6144: 7}
     path.write_text("{}")
     assert _dispatch_table() is p
     monkeypatch.delattr(serve, "_DISPATCH_TABLE")
@@ -463,7 +480,7 @@ def test_manifest_policy_loaded_once(tmp_path, monkeypatch):
 
 def test_manifest_narrows_auto_only(monkeypatch):
     _sm90_or_skip(dsl=True)
-    monkeypatch.setattr(serve, "_DISPATCH_TABLE", serve._AutoPolicy(1, frozenset()))
+    monkeypatch.setattr(serve, "_DISPATCH_TABLE", {2048: 1})
     x, w = _case(tokens=2)
     out = torch.empty_like(x)
     assert not serve.try_rmsnorm_serve_sm90(out, x, w, 1e-6)
@@ -599,53 +616,9 @@ def test_every_backend_serves_under_autotune(backend):
 # --------------------------------------------------------------------------
 
 
-class _PlainEnviron:
-    """An environment mapping without the raw-dict fast path."""
-
-    def __init__(self):
-        self.values = {}
-
-    def get(self, name, default=None):
-        return self.values.get(name, default)
-
-
-def test_raw_env_reader_tracks_os_environ(monkeypatch):
-    name = "FLASHINFER_TEST_RMSNORM_SERVE_RAW_ENV"
-    monkeypatch.delenv(name, raising=False)
-    read = serve._raw_env_reader(name)
-    assert read() is None
-    os.environ[name] = "1"
-    assert read() is not None
-    del os.environ[name]
-    assert read() is None
-    os.environ.update({name: "0"})
-    assert read() is not None
-    assert os.environ.pop(name) == "0"
-    assert read() is None
-    monkeypatch.setenv(name, "")
-    assert read() is not None  # set but empty: the slow path parses it
-    monkeypatch.delenv(name)
-    assert read() is None
-    # an environment that does not expose the raw dict is read through get()
-    plain = _PlainEnviron()
-    read = serve._raw_env_reader(name, plain)
-    assert read() is None
-    plain.values[name] = "1"
-    assert read() == "1"
-
-
-@pytest.mark.parametrize("fast", [True, False], ids=["raw-dict", "environ-get"])
-def test_kill_switch_values_read_per_call(monkeypatch, fast):
+def test_kill_switch_values_read_per_call(monkeypatch):
     """GPU-free: the documented contract is that both kill envs are read on
-    every call, with either reader."""
-    if not fast:
-        for attr, name in (
-            ("_raw_disable_env", DISABLE_ENV),
-            ("_raw_alias_env", ALIAS_ENV),
-        ):
-            monkeypatch.setattr(
-                serve, attr, lambda name=name, get=os.environ.get: get(name)
-            )
+    every call."""
     assert not serve._disabled()
     for env, value, disabled in [
         (DISABLE_ENV, "1", True),
@@ -702,8 +675,8 @@ def test_kill_switch_honoured_after_set_and_clear_on_warm_path(monkeypatch):
 def test_warm_admitted_call_pays_only_tensor_checks(monkeypatch):
     """After the first call the process- and device-level decisions are not
     re-resolved: a warm admitted default call makes no capability query, no
-    captured-target probe, no incumbent routing and no os.environ.get of the
-    kill-switch names (unset: two raw dict lookups)."""
+    captured-target probe and no incumbent routing; the kill switch is the
+    only thing still read per call."""
     _sm90_or_skip(dsl=True)
     x, w = _case(tokens=4, hidden=2048)
     monkeypatch.setattr(serve, "_CUTE_ARCH_REASON", serve._UNRESOLVED)
@@ -712,57 +685,65 @@ def test_warm_admitted_call_pays_only_tensor_checks(monkeypatch):
     for _ in range(3):
         flashinfer.norm.rmsnorm(x, w)
     assert probe.call_count == 1  # resolved on the first call only
-    assert flashinfer.norm._RMSNORM_SERVE_AUTO is True
+    assert flashinfer.norm._RMSNORM_SERVE_AUTO is _dispatch_table()
     forbidden = Mock(side_effect=AssertionError("re-resolved on a warm call"))
     monkeypatch.setattr(torch.cuda, "get_device_capability", forbidden)
     monkeypatch.setattr(flashinfer.norm, "_cute_dsl_norm_arch_unavailable", forbidden)
     monkeypatch.setattr(flashinfer.norm, "_use_cuda_norm", forbidden)
     monkeypatch.setattr(flashinfer.norm, "device_support_pdl", forbidden)
     environ_get = os.environ.get
+    switch_reads = []
 
-    def guarded_get(name, default=None):
+    def counting_get(name, default=None):
         if name in (DISABLE_ENV, ALIAS_ENV):
-            forbidden(name)
+            switch_reads.append(name)
         return environ_get(name, default)
 
-    monkeypatch.setattr(os.environ, "get", guarded_get, raising=False)
+    monkeypatch.setattr(os.environ, "get", counting_get, raising=False)
     _reset_rmsnorm_serve_sm90_stats()
     y = flashinfer.norm.rmsnorm(x, w)
     monkeypatch.undo()
     assert not forbidden.called
+    assert switch_reads == [DISABLE_ENV, ALIAS_ENV]
     torch.testing.assert_close(y, _ref(x, w), atol=0.01, rtol=0.02)
     assert _rmsnorm_serve_sm90_stats()["backend_dispatches"]["specialized"] == 1
 
 
 def test_process_flag_is_resolved_on_first_cuda_call_only(monkeypatch):
-    """GPU-free: the "no SM90 device" flag is undecided until a CUDA call
+    """GPU-free: the process-level auto table is undecided until a CUDA call
     (CUDA must be initialized to enumerate devices), then fixed."""
-    present = Mock(return_value=False)
+    caps = Mock(return_value={})
     monkeypatch.setattr(flashinfer.norm, "_RMSNORM_SERVE_AUTO", None)
-    monkeypatch.setattr(flashinfer.norm, "_rmsnorm_serve_sm90_device_present", present)
+    monkeypatch.setattr(flashinfer.norm, "_rmsnorm_serve_auto_caps", caps)
     cpu = torch.zeros((1, 8))
-    assert flashinfer.norm._resolve_rmsnorm_serve_auto(cpu) is False
-    assert flashinfer.norm._RMSNORM_SERVE_AUTO is None and not present.called
+    assert flashinfer.norm._resolve_rmsnorm_serve_auto(cpu) == {}
+    assert flashinfer.norm._RMSNORM_SERVE_AUTO is None and not caps.called
     gpu = Mock(device=torch.device("cuda", 0))
-    assert flashinfer.norm._resolve_rmsnorm_serve_auto(gpu) is False
-    assert flashinfer.norm._RMSNORM_SERVE_AUTO is False
-    present.assert_called_once_with()
+    assert flashinfer.norm._resolve_rmsnorm_serve_auto(gpu) == {}
+    assert flashinfer.norm._RMSNORM_SERVE_AUTO == {}
+    caps.assert_called_once_with()
 
 
-def test_sm90_device_present_scans_every_visible_device(monkeypatch):
-    caps = {0: (8, 9), 1: (9, 0), 2: (12, 0)}
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda d: caps[d.index])
+def test_auto_caps_empty_without_an_sm90_device(monkeypatch):
+    devices = {0: (8, 9), 1: (9, 0), 2: (12, 0)}
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda d: devices[d.index])
     for count, present in [(0, False), (1, False), (2, True), (3, True)]:
         monkeypatch.setattr(serve, "_SM90_DEVICE_CACHE", {})
         monkeypatch.setattr(torch.cuda, "device_count", lambda count=count: count)
-        assert serve.rmsnorm_serve_sm90_device_present() is present
+        caps = serve.rmsnorm_serve_auto_caps()
+        assert caps == (_dispatch_table() if present else {})
+    # no dispatch table: nothing to route, whatever the devices are
+    monkeypatch.setattr(serve, "_DISPATCH_TABLE", None)
+    assert serve.rmsnorm_serve_auto_caps() == {}
 
 
 def test_no_sm90_process_reads_no_tensor_attribute_before_incumbent(monkeypatch):
-    """GPU-free: once the process flag is False, a default call goes straight
-    to the incumbent routing — the pre-gate is not called and no tensor
-    attribute is read first — and nothing is attributed afterwards."""
-    gate = Mock(side_effect=AssertionError("pre-gate consulted"))
+    """GPU-free: once the process table is empty, a default call goes
+    straight to the incumbent routing — the specialized dispatch is not
+    consulted and no tensor attribute is read for it (the mock input has no
+    dtype or shape; device is the incumbent's own read) — and nothing is
+    attributed afterwards."""
+    gate = Mock(side_effect=AssertionError("specialized dispatch consulted"))
     record = Mock(side_effect=AssertionError("attributed"))
     launch = Mock()
     x = Mock(spec=["device", "dim"])
@@ -772,8 +753,8 @@ def test_no_sm90_process_reads_no_tensor_attribute_before_incumbent(monkeypatch)
         x.dim.assert_not_called()
         return True
 
-    monkeypatch.setattr(flashinfer.norm, "_RMSNORM_SERVE_AUTO", False)
-    monkeypatch.setattr(flashinfer.norm, "_rmsnorm_serve_auto_eligible", gate)
+    monkeypatch.setattr(flashinfer.norm, "_RMSNORM_SERVE_AUTO", {})
+    monkeypatch.setattr(flashinfer.norm, "_rmsnorm_serve_device_eligible", gate)
     monkeypatch.setattr(flashinfer.norm, "_try_rmsnorm_serve_sm90", gate)
     monkeypatch.setattr(flashinfer.norm, "_record_rmsnorm_incumbent", record)
     monkeypatch.setattr(flashinfer.norm, "_use_cuda_norm", Mock(side_effect=route))
@@ -785,7 +766,7 @@ def test_no_sm90_process_reads_no_tensor_attribute_before_incumbent(monkeypatch)
 
 def test_process_flag_false_keeps_sm90_call_on_incumbent(monkeypatch):
     _sm90_or_skip()
-    monkeypatch.setattr(flashinfer.norm, "_RMSNORM_SERVE_AUTO", False)
+    monkeypatch.setattr(flashinfer.norm, "_RMSNORM_SERVE_AUTO", {})
     x, w = _case(tokens=4, hidden=2048)
     y = flashinfer.norm.rmsnorm(x, w)
     stats = _rmsnorm_serve_sm90_stats()
@@ -830,7 +811,7 @@ def test_mixed_devices_in_one_process():
             return serve._rmsnorm_serve_sm90_stats()["calls"]
 
         assert call(other[0]) == 0  # resolves the process flag; not consulted
-        assert norm._RMSNORM_SERVE_AUTO is True
+        assert norm._RMSNORM_SERVE_AUTO  # an SM90 device is visible
         assert call(sm90[0]) == 1  # consulted: served, or declined and attributed
         assert call(other[0]) == 1
         assert call(sm90[0]) == 2

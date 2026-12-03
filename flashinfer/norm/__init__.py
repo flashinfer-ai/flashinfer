@@ -89,31 +89,31 @@ try:
     from .kernels.rmsnorm_serve_sm90 import (
         RMSNORM_BACKENDS,
         record_incumbent_dispatch as _record_rmsnorm_incumbent,
-        rmsnorm_serve_auto_eligible as _rmsnorm_serve_auto_eligible,
-        rmsnorm_serve_sm90_device_present as _rmsnorm_serve_sm90_device_present,
+        rmsnorm_serve_auto_caps as _rmsnorm_serve_auto_caps,
+        rmsnorm_serve_device_eligible as _rmsnorm_serve_device_eligible,
         try_rmsnorm_serve_sm90 as _try_rmsnorm_serve_sm90,
     )
 except (ImportError, AttributeError):
     _try_rmsnorm_serve_sm90 = None
-    _rmsnorm_serve_auto_eligible = None
-    _rmsnorm_serve_sm90_device_present = None
+    _rmsnorm_serve_auto_caps = None
+    _rmsnorm_serve_device_eligible = None
     _record_rmsnorm_incumbent = None
     RMSNORM_BACKENDS = ("auto", "specialized", "cuda", "cute-dsl")
 
-# Whether backend="auto" can ever route to the "specialized" kernel in this
-# process: None until the first CUDA rmsnorm call resolves it (it needs CUDA
-# initialized), then False for good when no visible device is SM90, so such a
-# process tests one flag before reading any tensor attribute.
-_RMSNORM_SERVE_AUTO: Optional[bool] = (
-    None if _try_rmsnorm_serve_sm90 is not None else False
+# What backend="auto" may route to the "specialized" kernel in this process,
+# as {hidden: max tokens}: None until the first CUDA rmsnorm call resolves it
+# (it needs CUDA initialized), then empty for good when no visible device is
+# SM90, so such a process tests one flag before reading any tensor attribute.
+_RMSNORM_SERVE_AUTO: Optional[dict] = (
+    None if _try_rmsnorm_serve_sm90 is not None else {}
 )
 
 
-def _resolve_rmsnorm_serve_auto(input: torch.Tensor) -> bool:
+def _resolve_rmsnorm_serve_auto(input: torch.Tensor) -> dict:
     global _RMSNORM_SERVE_AUTO
     if input.device.type != "cuda":
-        return False  # undecided until a CUDA call
-    _RMSNORM_SERVE_AUTO = _rmsnorm_serve_sm90_device_present()
+        return {}  # undecided until a CUDA call
+    _RMSNORM_SERVE_AUTO = _rmsnorm_serve_auto_caps()
     return _RMSNORM_SERVE_AUTO
 
 
@@ -1341,12 +1341,12 @@ def rmsnorm(
         device), and unknown names raise ``ValueError``. ``"auto"``
         (default) is purely a router over the named backends: it routes to
         ``"specialized"`` only on its dispatch allowlist
-        (``flashinfer/rmsnorm_serve_sm90_dispatch.json``) and inside the
-        token cap (T <= 512), excluding H=512 where auto keeps the
-        incumbent, and otherwise between ``"cuda"`` and ``"cute-dsl"`` by
-        device/runtime support. A process with no SM90 device skips the
-        specialized dispatch after its first call, and a cached per-device
-        check skips the full guard for ineligible devices and shapes.
+        (``flashinfer/rmsnorm_serve_sm90_dispatch.json``: H a multiple of
+        8 in [512, 6144] with T <= 256, and T <= 512 at H = 1024, 2048,
+        4096 and 6144), and otherwise between ``"cuda"`` and ``"cute-dsl"``
+        by device/runtime support. A process with no SM90 device skips the
+        specialized dispatch after its first call, and one table lookup on
+        the shape skips the guard for off-envelope calls.
         ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` (read per call) disables
         the specialized kernel (``"auto"`` keeps the incumbent path,
         explicit ``"specialized"`` raises); ``FLASHINFER_SM90_SERVE_RMSNORM=0``
@@ -1388,25 +1388,35 @@ def _rmsnorm_impl(
     # FLASHINFER_USE_CUDA_NORM=1 keeps its pre-existing meaning: under the
     # default backend="auto" it pins the legacy CUDA JIT norm kernels, so the
     # specialized path is not consulted.
+    ndim = -1  # unread
     if backend == "auto":
         attribute = False
-        serve = _RMSNORM_SERVE_AUTO
-        if serve is None:
-            serve = _resolve_rmsnorm_serve_auto(input)
-        if serve:
-            # Only a process with an SM90 device gets here. The cached
-            # pre-gate keeps the specialized dispatch off the hot path for
-            # calls it can never serve (other devices, off-envelope
-            # dtype/shape/token counts): pre-gate misses are not counted.
+        caps = _RMSNORM_SERVE_AUTO
+        if caps is None:
+            caps = _resolve_rmsnorm_serve_auto(input)
+        device = input.device
+        if (
+            caps
+            and enable_pdl is None
+            and not _USE_CUDA_NORM
+            and input.dtype is torch.bfloat16
+        ):
+            # Only a process with an SM90 device gets here. One table lookup
+            # on the shape keeps the specialized dispatch off the hot path
+            # for calls it can never serve (off-envelope shape or token
+            # count, other devices): such misses are not counted. The shape
+            # and device read here are reused by the incumbent path below.
+            shape = input.shape
+            ndim = len(shape)
             if (
-                enable_pdl is None
-                and not _USE_CUDA_NORM
-                and _rmsnorm_serve_auto_eligible(input)
+                ndim == 2
+                and 0 < shape[0] <= caps.get(shape[1], 0)
+                and _rmsnorm_serve_device_eligible(device)
             ):
                 if _try_rmsnorm_serve_sm90(out, input, weight, eps):
                     return
                 attribute = True  # consulted and declined
-        use_cuda = _use_cuda_norm(input.device)
+        use_cuda = _use_cuda_norm(device)
     elif backend == "specialized":
         if _try_rmsnorm_serve_sm90 is None:
             raise ValueError(
@@ -1422,9 +1432,10 @@ def _rmsnorm_impl(
     else:
         # "cuda" / "cute-dsl" pin their implementation and never consult the
         # specialized kernel.
+        device = input.device
         use_cuda = backend == "cuda"
         if not use_cuda:
-            reason = _cute_dsl_norm_unavailable(input.device)
+            reason = _cute_dsl_norm_unavailable(device)
             if reason is not None:
                 raise ValueError(
                     f"rmsnorm backend='cute-dsl' cannot serve this call ({reason}); "
@@ -1433,11 +1444,11 @@ def _rmsnorm_impl(
                 )
         attribute = _record_rmsnorm_incumbent is not None
     if enable_pdl is None or enable_pdl:
-        enable_pdl = device_support_pdl(input.device)
+        enable_pdl = device_support_pdl(device)
     if use_cuda:
         get_norm_module().rmsnorm(out, input, weight, eps, enable_pdl)
     else:
-        if input.dim() == 3:
+        if (input.dim() if ndim < 0 else ndim) == 3:
             qk_rmsnorm_cute(
                 input, weight, out, eps, weight_bias=0.0, enable_pdl=enable_pdl
             )
