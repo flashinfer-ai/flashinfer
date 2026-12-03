@@ -17,18 +17,26 @@ from pathlib import Path
 
 import pytest
 
-_CTA_PROXY_FENCE_RE = re.compile(r"\bfence\.proxy\.async\.shared::cta\s*;")
+_PRED_PREFIX = r"^\s*(?:(@!?%\w+)\s+)?"
+_CTA_PROXY_FENCE_RE = re.compile(
+    _PRED_PREFIX + r"fence\.proxy\.async\.shared::cta\s*;", re.MULTILINE
+)
 _SYNC_RESTRICT_PROXY_FENCE_RE = re.compile(
-    r"\bfence\.proxy\.async::generic\.release\.sync_restrict::shared::cluster::read\.cluster\s*;"
+    _PRED_PREFIX
+    + r"fence\.proxy\.async::generic\.release\.sync_restrict::shared::cluster::read\.cluster\s*;",
+    re.MULTILINE,
 )
 _PROXY_FENCE_RE = re.compile(
-    r"\bfence\.proxy\.async(?:\.shared::cta|::generic\.release\.sync_restrict::shared::cluster::read\.cluster)\s*;"
+    _PRED_PREFIX
+    + r"fence\.proxy\.async(?:\.shared::cta|::generic\.release\.sync_restrict::shared::cluster::read\.cluster)\s*;",
+    re.MULTILINE,
 )
 _ARRIVE_RE = re.compile(
-    r"^\s*(?:(@!?%\w+)\s+)?"
-    r"mbarrier\.arrive(?:\.[a-z0-9_]+)*\.shared(?:::cta)?\.b64\b(.*)$"
+    _PRED_PREFIX + r"mbarrier\.arrive(?:\.[a-z0-9_]+)*\.shared(?:::cta)?\.b64\b(.*)$"
 )
 _LABEL_RE = re.compile(r"^\s*(?:\$?L[\w$.]*|\w+):\s*$")
+_COND_BRA_RE = re.compile(r"^\s*@!?%\w+\s+bra(?:\.uni)?\s+([^\s;]+)\s*;")
+_UNCOND_TERM_RE = re.compile(r"^\s*(?:bra(?:\.uni)?\b|ret\b|exit\b)")
 
 
 def _compile_sm120_fmha_ptx(
@@ -191,10 +199,49 @@ def _consumer_arrives(ptx: str) -> list[tuple[int, str | None, str]]:
 
 
 def _block_start(lines: list[str], idx: int) -> int:
+    brace_depth = 0
     for pos in range(idx - 1, -1, -1):
-        if _LABEL_RE.match(lines[pos]) or lines[pos].strip() == "{":
+        stripped = lines[pos].strip()
+        if stripped == "}":
+            brace_depth += 1
+        elif stripped == "{":
+            if brace_depth == 0:
+                return pos + 1
+            brace_depth -= 1
+        elif brace_depth == 0 and _LABEL_RE.match(lines[pos]):
             return pos + 1
     return 0
+
+
+def _has_incoming_elect_branch(lines: list[str], block_start: int) -> bool:
+    if block_start <= 0 or not _LABEL_RE.match(lines[block_start - 1]):
+        return False
+    block_label = lines[block_start - 1].strip().rstrip(":")
+
+    # Fallthrough from an immediately preceding block gated by elect.sync + conditional bra.
+    if block_start >= 2:
+        prev_start = _block_start(lines, block_start - 1)
+        prev_lines = [
+            line
+            for line in lines[prev_start : block_start - 1]
+            if line.strip() and not line.strip().startswith("//")
+        ]
+        if prev_lines and not _UNCOND_TERM_RE.match(prev_lines[-1]):
+            saw_elect = False
+            for line in prev_lines:
+                if "elect.sync" in line:
+                    saw_elect = True
+                elif saw_elect and _COND_BRA_RE.match(line):
+                    return True
+
+    # Direct conditional branch targeting this release block after elect.sync.
+    for br_idx, line in enumerate(lines):
+        m = _COND_BRA_RE.match(line)
+        if m is not None and m.group(1) == block_label:
+            src_start = _block_start(lines, br_idx)
+            if "elect.sync" in "\n".join(lines[src_start:br_idx]):
+                return True
+    return False
 
 
 def _assert_per_lane_consumer_arrives(ptx: str) -> None:
@@ -214,10 +261,15 @@ def _assert_per_lane_consumer_arrives(ptx: str) -> None:
             f"Consumer mbarrier.arrive at PTX line {idx + 1} uses an explicit "
             f"multi-thread count ({operands.strip()}) instead of per-lane arrive"
         )
-        block = "\n".join(lines[_block_start(lines, idx) : idx])
+        start = _block_start(lines, idx)
+        block = "\n".join(lines[start:idx])
         assert "elect.sync" not in block, (
             f"Consumer mbarrier.arrive at PTX line {idx + 1} is preceded by "
             f"elect.sync in the same basic block:\n{block}\n{lines[idx]}"
+        )
+        assert not _has_incoming_elect_branch(lines, start), (
+            f"Consumer mbarrier.arrive at PTX line {idx + 1} is gated by an "
+            f"incoming elect.sync branch into block {lines[start - 1].strip()}"
         )
 
 
@@ -231,14 +283,22 @@ def _assert_fenced_consumer_arrives(
     for idx, _, _ in arrives:
         start = _block_start(lines, idx)
         fence_idx = None
+        fence_predicate = None
         for pos in range(idx - 1, start - 1, -1):
-            if fence_re.search(lines[pos]):
+            m = fence_re.match(lines[pos])
+            if m is not None:
                 fence_idx = pos
+                fence_predicate = m.group(1)
                 break
         context = "\n".join(lines[max(start, idx - 8) : idx + 1])
         assert fence_idx is not None, (
             f"Missing async-proxy fence before consumer mbarrier.arrive at PTX line {idx + 1}:\n"
             f"{context}"
+        )
+        assert fence_predicate is None, (
+            f"Async-proxy fence at PTX line {fence_idx + 1} before consumer "
+            f"mbarrier.arrive (line {idx + 1}) is predicated ({fence_predicate}) "
+            f"instead of unconditional:\n{lines[fence_idx]}"
         )
         between = "\n".join(lines[fence_idx + 1 : idx])
         assert "ldmatrix." not in between, (
@@ -306,6 +366,61 @@ def test_ptx_sync_checker_rejects_broken_patterns():
     """
     with pytest.raises(AssertionError, match="ldmatrix"):
         _assert_fenced_consumer_arrives(ldmatrix_after_fence)
+
+    predicated_fence = """
+    $L__BB0_1:
+        @%p1 fence.proxy.async.shared::cta;
+        mbarrier.arrive.shared.b64 %rd1, [%r1];
+    $L__BB0_2:
+        @%p1 fence.proxy.async.shared::cta;
+        mbarrier.arrive.shared.b64 %rd2, [%r2];
+    """
+    with pytest.raises(AssertionError, match="predicated"):
+        _assert_fenced_consumer_arrives(predicated_fence)
+
+    elect_before_inline_asm = """
+    $L__BB0_1:
+        elect.sync %r1|%p1, -1;
+        {
+          .reg .b16 lo;
+          mov.b16 lo, 0;
+        }
+        fence.proxy.async.shared::cta;
+        mbarrier.arrive.shared.b64 %rd1, [%r1];
+    $L__BB0_2:
+        fence.proxy.async.shared::cta;
+        mbarrier.arrive.shared.b64 %rd2, [%r2];
+    """
+    with pytest.raises(AssertionError, match="elect.sync"):
+        _assert_per_lane_consumer_arrives(elect_before_inline_asm)
+
+    elect_branch_into_release = """
+    $L__BB0_1:
+        elect.sync %r0|%p1, -1;
+        @!%p1 bra $L_done;
+    $L_release:
+        fence.proxy.async.shared::cta;
+        mbarrier.arrive.shared.b64 %rd1, [%r1];
+        fence.proxy.async.shared::cta;
+        mbarrier.arrive.shared.b64 %rd2, [%r2];
+    $L_done:
+    """
+    with pytest.raises(AssertionError, match="elect.sync"):
+        _assert_per_lane_consumer_arrives(elect_branch_into_release)
+
+    unconditional_control = """
+    $L__BB0_1:
+        setp.ne.b32 %p1, %r0, 0;
+        @%p1 bra $L_done;
+    $L_release:
+        fence.proxy.async.shared::cta;
+        mbarrier.arrive.shared.b64 %rd1, [%r1];
+        fence.proxy.async.shared::cta;
+        mbarrier.arrive.shared.b64 %rd2, [%r2];
+    $L_done:
+    """
+    _assert_per_lane_consumer_arrives(unconditional_control)
+    _assert_fenced_consumer_arrives(unconditional_control)
 
 
 if __name__ == "__main__":
