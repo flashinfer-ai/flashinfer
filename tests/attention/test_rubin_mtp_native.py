@@ -472,6 +472,66 @@ def test_native_dcp_merge(native, branch, splits, reducer_kind, fp16, out_dtype,
     assert relative_rmse.item() < (0.02 if out_dtype == "bf16" else 0.04)
 
 
+@pytest.mark.parametrize("branch", ["preferred", "fallback"])
+def test_native_dcp_int32_causal_length(native, branch):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("full native MTP execution requires SM107")
+    import tvm_ffi
+    from cutlass import Float32, Int32
+
+    torch.manual_seed(6527)
+    heads, q_len, page_size, cp = 96, 8, 64, 8
+    fp8 = torch.float8_e4m3fn
+    lengths = torch.tensor([9, 130, 300], device="cuda", dtype=torch.int32)
+    batch, pages = len(lengths), 5
+    q = (torch.randn((batch, q_len, heads, 576), device="cuda") * 0.5).to(fp8)
+    kv = (torch.randn((batch * pages, page_size, 576), device="cuda") * 0.5).to(fp8)
+    table = torch.arange(batch * pages, device="cuda", dtype=torch.int32).view(
+        batch, -1
+    )
+    run = native.prepare_native_mla_decode(
+        heads=heads,
+        q_len=q_len,
+        page_size=page_size,
+        branch=branch,
+        splits=1,
+        correction=8.0,
+        cp_world=cp,
+        cp_rank=0,
+        out_dtype="bf16",
+    )
+
+    def launch(causal_seqs):
+        out = torch.full((batch, q_len, heads, 512), math.nan, device="cuda").to(
+            torch.bfloat16
+        )
+        lse = torch.full((batch, q_len, heads), math.nan, device="cuda")
+        with tvm_ffi.use_torch_stream():
+            run(
+                q[..., :512],
+                q[..., 512:],
+                kv[..., :512],
+                kv[..., 512:],
+                table,
+                out,
+                lse,
+                None,
+                Int32(1),
+                lengths,
+                Float32(192**-0.5),
+                Float32(1.0),
+                Float32(math.log(2)),
+                causal_seqs,
+            )
+        return out, lse
+
+    out, lse = launch(torch.full_like(lengths, 2**31 - 1))
+    ref, ref_lse = launch(lengths * cp + q_len - 1)
+    assert torch.isfinite(ref_lse).all()
+    assert torch.equal(lse, ref_lse)
+    assert torch.equal(out, ref)
+
+
 def test_native_rejects_unknown_reducer(native):
     with pytest.raises(ValueError, match="native reducer"):
         native.NativeMtpKernel(

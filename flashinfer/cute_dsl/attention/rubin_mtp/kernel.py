@@ -116,11 +116,10 @@ def _causal_k_bound(K, global_len, q_tok, seq_len_q, cp_world, cp_rank):
     """
     if cp_world == 1:
         return K - seq_len_q + 1 + q_tok
-    return cutlass.min(
-        K,
-        (cutlass.max(global_len - cp_rank - seq_len_q + 1 + q_tok, 0) + cp_world - 1)
-        // cp_world,
+    visible = cutlass.Uint32(
+        cutlass.max(global_len - cp_rank - seq_len_q + 1 + q_tok, 0)
     )
+    return cutlass.min(K, cutlass.Int32((visible + (cp_world - 1)) // cp_world))
 
 
 def _dcp_global_len(causal_seqs, batch, cp_world):
