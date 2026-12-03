@@ -24,10 +24,11 @@ itself re-collects test_kda_ucache_flush.py). The autouse fixture pins
 ``_base._STATE_DTYPE`` to fp16, so every case ``_make_case`` (and the two tests that
 build their own pools) creates carries an fp16 pool. The oracle reads the pool as fp32,
 so the same fp32 reference and the same tolerances apply: fp16 holds the pool values
-(|S| < 2^15, here O(1)) with 3 more mantissa bits than bf16, and the readout operand
-X_r = [khat; qhat] . e^{G_P} is stored scaled by 2^14 (exact), so it stays normal down to
-2^-28 and representable down to 2^-38; ``test_fp16_large_state_strong_decay`` and
-``test_fp16_coherent_decay_keeps_readout`` cover the strongly decayed large-|S| cases.
+(|S| < 2^15, here O(1)) with 3 more mantissa bits than bf16. The readout operand
+X_r = [khat; qhat] . e^{G_P} is not rescaled: it goes subnormal below 2^-14 and flushes
+to zero below 2^-24, so a fully decayed large state loses up to K 2^-25 max|S0| per
+output; ``test_fp16_large_state_strong_decay`` and
+``test_fp16_coherent_decay_within_bound`` check that documented bound.
 
 Tests that need the HMMA backend on the same case (it keeps a bf16 pool) are skipped
 here; ``test_fp16_hmma_rejects`` checks that HMMA refuses an fp16 pool instead.
@@ -38,7 +39,6 @@ Run:
 
 from __future__ import annotations
 
-import math
 
 import pytest
 import torch
@@ -519,10 +519,9 @@ def test_fp16_pool_through_auto_dispatch_at_hmma_t():
 def test_fp16_large_state_strong_decay(t):
     """Large state (|S| ~ 3000) under strong decay (every channel's G_P ~ -11): the
     readout's S0 term rides on X_r = [khat; qhat] e^{G_P} ~ 2^-16, an fp16 subnormal
-    unless scaled. The kernel stores X_r scaled by 2^14 (exact), so the fp16 pool's
-    output error stays within the bf16 pool's plus the rounding of X_r (2^-11 relative per
-    entry, summed over K channels as a random walk: 2^-11 sqrt(K) e^{G_P} max|S0| ~ 2e-4).
-    Unscaled, it measured 6e-4 vs 1e-4."""
+    (X_r is not rescaled). The fp16 pool's output error stays within the bf16 pool's
+    plus the documented underflow bound K 2^-25 max|S0| (each X_r entry loses at most
+    half the subnormal spacing, 2^-25, and the K channel errors can add coherently)."""
     fm = _fm(t)
     hist = [fm - 1, fm - 2, 3, 1, fm - 1, 2]  # verify rows (the readout path)
     bases = [28, 5, 30, 9, 0, 17]
@@ -554,18 +553,19 @@ def test_fp16_large_state_strong_decay(t):
         )
         err_bf = max(err_bf, (y_bf[r].float() - y_ref).abs().max().item())
         err_h = max(err_h, (y_h[r].float() - y_ref).abs().max().item())
-    bound = 2.0**-11 * K**0.5 * math.exp(-11.0) * c_bf[7].float().abs().max().item()
+    bound = 2.0**-25 * K * c_bf[7].float().abs().max().item()
     assert err_h <= err_bf + bound, (err_h, err_bf, bound)
 
 
 @pytest.mark.parametrize("t", [1, 4, 8])
 @pytest.mark.parametrize("persistent", [False, True])
-def test_fp16_coherent_decay_keeps_readout(t, persistent, monkeypatch):
+def test_fp16_coherent_decay_within_bound(t, persistent, monkeypatch):
     """Every channel decayed alike (G_P = -12.5), all-ones q, S0 = 60000, no history or
     draft contribution: the output is the readout term alone, sum_c S0 q^_c e^{G_P} ~
     0.224, built from X_r entries of ~2.9e-8 -- below the smallest fp16 subnormal
-    (2^-24), so an unscaled fp16 X_r returned 0. The channel errors add coherently here,
-    so a random-walk bound does not cover it; the 2^14 X_r scale does."""
+    (2^-24), so the unscaled fp16 X_r flushes them all and the output is ~0. The channel
+    errors add coherently: this is the documented worst case, an absolute error of up
+    to K 2^-25 max|S0| (0.229 here), which the output must stay within."""
     import flashinfer.experimental.kda_ucache_flush.kda_replay_mtp_umma as um
     from flashinfer.kda_decode import kda_delta_rule_mtp_ucache_flush as f
 
@@ -598,7 +598,9 @@ def test_fp16_coherent_decay_keeps_readout(t, persistent, monkeypatch):
         t_len=t,
     )  # fmt: skip
     assert y_ref.abs().min().item() > 0.2
-    torch.testing.assert_close(y[0].float(), y_ref, atol=1e-3, rtol=1e-2)
+    bound = 2.0**-25 * K * pool.float().abs().max().item()
+    err = (y.float() - y_ref.unsqueeze(0)).abs().max().item()
+    assert err <= bound + 1e-3, (err, bound)
 
 
 def test_philox_rounds_below_two_rejected():

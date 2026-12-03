@@ -2538,9 +2538,12 @@ def kda_delta_rule_mtp_ucache_flush(
       outputs stay bf16 (fp32 g ring); only the pool and the readout operand are
       fp16. The pool saturates to +-Inf where a folded value exceeds 65504 (round to
       nearest and stochastic rounding alike; no satfinite), so keep |S| well below it.
-      The fp16 readout operand [k; q] e^{G_P} is stored scaled by an exact power of two
-      (2^14 at the default scale), so strongly decayed states keep their readout term;
-      only entries below 2^-38 still flush to zero (at most ~3e-5 absolute per output).
+      The fp16 readout operand [k; q] e^{G_P} is not rescaled: it goes subnormal
+      below 2^-14 and flushes to zero below 2^-24. Once every channel has decayed
+      (max_c G_P[c] < ~-10) the whole checkpoint term of a verify output can be lost
+      together: up to about K 2^-25 max|S| (~3.8e-6 max|S| at K = 128) absolute
+      error per output (e.g. G_P = -12.5 on all channels, |S| = 60000: y = 0 instead
+      of 0.224); negligible for |S| <= ~100.
     - ``stochastic_rounding`` (fp16 pool, UMMA only): ``None`` / ``"none"`` (round
       to nearest, ``rand_seed`` not read), ``"philox"`` (Philox4x32 with
       ``philox_rounds`` rounds, key = ``rand_seed``, counter = flat pool offset of

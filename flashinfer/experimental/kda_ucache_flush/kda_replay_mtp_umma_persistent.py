@@ -91,17 +91,14 @@ columns per side, as the GDN UMMA kernel. T in {4, 8} builds are unchanged.
 fp16 state pool (``state_f16``; selected by an fp16 ``initial_state_source``): the pool,
 the state SMEM stages and the readout B operand X_r are fp16 (kind::f16 needs one A / B
 type), so the readout UMMA uses an F16 instruction descriptor. X_r = [khat; qhat] e^{G_P}
-(|x| <= max(1, |scale|)) is stored scaled by the power of two 2^xr_k, xr_k = 14 -
-ceil(log2 max(1, |scale|)) (``xr_exp2``; 14 at the default scale): its largest entries
-stay below 2^14 (fp16 max 65504) and decayed entries stay normal down to 2^-28 and
-representable down to 2^-38 instead of 2^-14 / 2^-24. Without it, a state whose channels
-have all decayed (e.g. G_P = -12.5 everywhere) lost its whole readout term (y = 0 instead
-of 0.224 at |S0| = 60000). C (the history B operand, which accumulates into the same TMEM
-columns) carries the same 2^xr_k and the epilogue multiplies H by 2^-xr_k; every scaling
-is by a power of two, so it is exact and changes a result only where an X_r entry was an
-fp16 subnormal or zero before (finer rounding there). What is left: X_r entries below
-2^-38 (an e^{G_P} below ~1e-11 for a unit-size entry) still flush to zero, which drops
-at most K 2^-38 max|S0| <= 3e-5 absolute from an output (|S0| <= 65504). The history /
+(|x| <= max(1, |scale|)) is NOT rescaled: entries below 2^-14 are fp16 subnormals and
+below 2^-24 flush to zero. Once every channel has decayed (max_c G_P[c] < ~-10) the
+entries of a row underflow together, so the checkpoint (S0) readout term can be lost
+coherently: an absolute error of up to about K 2^-25 max|S0| (~3.8e-6 max|S0| at
+K = 128) per output. Example: G_P = -12.5 on all channels and |S0| = 60000 gives y = 0
+where the exact output is 0.224; negligible for |S0| <= ~100. A power-of-two X_r
+rescale (undone on the accumulator) fixes it exactly but costs ~7-8 % at T = 8,
+B >= 1024 (fp16, round to nearest), so it is not applied. The history /
 fold UMMAs (D, C, K~) stay bf16. Flush rows
 round the folded half to fp16: to nearest, or stochastically (``sr``, cvt.rs.f16x2) with
 the GDN UMMA kernel's schemes -- "philox" (Philox4x32, ``sr_rounds`` rounds, key =
@@ -127,7 +124,6 @@ from cutlass.cute.nvgpu import cpasync
 from cutlass.cutlass_dsl import T as _T
 from cutlass.cutlass_dsl import dsl_user_op
 
-from flashinfer.experimental.kda_ucache_flush.kda_replay_mtp_umma import xr_exp2
 from flashinfer.gdn_kernels import _umma_helpers as U
 from flashinfer.gdn_kernels._umma_helpers_rubin import (
     bulk_prefetch_l2_n as _bulk_prefetch_l2_n,
@@ -970,7 +966,6 @@ class KdaReplayMtpUmma:
         state_f16: bool = False,
         sr: str = "",
         sr_rounds: int = 0,
-        xr_k: int = 0,
     ):
         assert 1 <= T <= 8, T
         assert u_src in ("smem", "ldg"), u_src
@@ -985,10 +980,6 @@ class KdaReplayMtpUmma:
         self.state_f16 = state_f16
         self.sr = sr
         self.sr_rounds = sr_rounds if sr == "philox" else 0
-        # fp16 state: X_r / C stored scaled by 2^xr_k, undone on H (see
-        # kda_replay_mtp_umma.xr_exp2)
-        assert xr_k == 0 or state_f16, "the X_r scale is for the fp16 state only"
-        self.xr_k = xr_k
         # persistent: a fixed grid walks the (request, head) items, overlapping the next
         # item's state load with the current one and prefetching it into L2
         self.persistent = persistent
@@ -997,10 +988,6 @@ class KdaReplayMtpUmma:
         self.split = split
         self.num_threads = 256 if split else 192
         self.iket = _IKET
-
-    def _csc(self):
-        """The C scale for _c_ntile_block1: 2^xr_k (fp16 state with a scale) or None."""
-        return 2.0**self.xr_k if self.xr_k > 0 else None
 
     def _sr_cfg(self, rand_seed, sidx, head):
         """_rmw's ``sr`` argument: None for the bf16 pool, else the fp16 pool's rounding."""
@@ -1672,11 +1659,6 @@ class KdaReplayMtpUmma:
                     c = ct
                     s_gp[c] = gp_c
                     bdec = _sel(P > 0, _exp(gp_c), 1.0, Float32)
-                    # fp16 state: X_r carries 2^xr_k (exact; keeps decayed entries out of the
-                    # fp16 subnormal range), undone on H in the epilogue
-                    bdec_r = bdec
-                    if cutlass.const_expr(self.xr_k > 0):
-                        bdec_r = bdec * Float32(2.0**self.xr_k)
                     s_bdec[c] = bdec
                     gbase = _sel(is_flush, 0.0, gp_c, Float32)
                     eA = _exp(s_alog[hh])
@@ -1712,7 +1694,7 @@ class KdaReplayMtpUmma:
                         )
                         ep = _exp(cum)
                         en = _exp(Float32(0.0) - cum)
-                        eb = ep * bdec_r
+                        eb = ep * bdec
                         kh = khs[t]
                         qh = qhs[t]
                         # X_c = [khat; qhat] (Gram / C A operand)
@@ -1828,10 +1810,6 @@ class KdaReplayMtpUmma:
                                 fa[0], fa[1], fa[2], fa[3], fb[0], fb[1], acc
                             )
                         jc = 8 * nt + 2 * c4
-                        if cutlass.const_expr(
-                            self.xr_k > 0
-                        ):  # C carries the X_r scale (exact)
-                            acc = [acc[i_] * Float32(2.0**self.xr_k) for i_ in range(4)]
                         _sts_u32(
                             c_addr + _c_sw32_off(grp, jc), U.pack_bf16x2(acc[0], acc[1])
                         )
@@ -1967,11 +1945,6 @@ class KdaReplayMtpUmma:
                     hk = U.tmem_ld(0, tbase + _COL_H, nld)
                     hq = U.tmem_ld(0, tbase + _COL_H + T, nld)
                     U.tmem_wait_ld()
-                    if cutlass.const_expr(
-                        self.xr_k > 0
-                    ):  # undo the X_r / C scale (exact)
-                        hk = [hk[i_] * Float32(2.0**-self.xr_k) for i_ in range(T)]
-                        hq = [hq[i_] * Float32(2.0**-self.xr_k) for i_ in range(T)]
                     U.fence_before_sync()
                     if not is_flush:
                         # verify rows: release TMEM before the solve (warp 1 moves on early)
@@ -2050,7 +2023,6 @@ class KdaReplayMtpUmma:
         state_f16: bool = False,
         sr: str = "",
         sr_rounds: int = 0,
-        xr_k: int = 0,
     ):
         """Compile one specialisation for ``device``'s architecture (callers use
         ``_get_kernel``); batch and pool sizes are dynamic."""
@@ -2078,9 +2050,7 @@ class KdaReplayMtpUmma:
         ]
         stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         return cute.compile[gdn_compile_options(device, cute.EnableTVMFFI(True))](
-            KdaReplayMtpUmma(
-                T, h, u_src, persistent, split, state_f16, sr, sr_rounds, xr_k
-            ),
+            KdaReplayMtpUmma(T, h, u_src, persistent, split, state_f16, sr, sr_rounds),
             *args,
             Float32(1.0),
             Float32(-5.0),
@@ -2105,7 +2075,6 @@ def _get_kernel(
     state_f16: bool = False,
     sr: str = "",
     sr_rounds: int = 0,
-    xr_k: int = 0,
 ):
     """The compiled kernel for this specialisation on ``device``'s architecture."""
     key = (
@@ -2123,7 +2092,6 @@ def _get_kernel(
         state_f16,
         sr,
         sr_rounds,
-        xr_k,
     )
     fn = _KERNELS.get(key)
     if fn is None:
@@ -2137,7 +2105,6 @@ def _get_kernel(
             state_f16,
             sr,
             sr_rounds,
-            xr_k,
         )
         _KERNELS[key] = fn
     return fn
@@ -2328,7 +2295,6 @@ def launch_umma_persistent(
         bool(state_f16),
         sr,
         int(sr_rounds),
-        xr_exp2(scale, bool(state_f16)),
     )
     fn(
         q,
