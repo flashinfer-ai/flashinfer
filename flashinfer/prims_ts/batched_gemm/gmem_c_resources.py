@@ -1156,6 +1156,12 @@ class GmemCResource(MemoryResource):
             )
 
         if cutlass.const_expr(self.cfg.has_bias_m and self.sBias is not None):
+            # The previous tile's epilogue may still read the old bias rows (a thread reads rows other lanes
+            # wrote), as in _load_fused_finalize_rows.
+            prims.barrier_cta_sync(
+                barrier_id=_EPILOGUE_BARRIER_ID,
+                thread_count=self.cfg.warp_layout.num_epilogue_warps * WARP_SIZE,
+            )
             tidx, _, _ = cute.arch.thread_idx()
             local_m_row = tidx
             if local_m_row < Int32(self.cfg.tile_m):
