@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -168,5 +170,61 @@ def test_packed_eplb_capture_reuses_dynamic_scale_stride(
                 torch.where(tensors.topk_ids == -1, -1, 1 - tensors.topk_ids).int(),
             )
             assert routing.expert_load.tolist() == [rows, rows - 1]
+    finally:
+        graph.reset()
+
+
+@pytest.mark.parametrize("use_tvm_ffi", [False, True])
+@pytest.mark.parametrize("kind", ["broadcast", "singleton", "singleton_broadcast"])
+def test_packed_scale_staging_keeps_static_layouts_separate(
+    packed_inputs, use_tvm_ffi, kind
+):
+    tensors, workspace = packed_inputs
+    rows = tensors.hidden_states.shape[0]
+    if kind == "broadcast":
+        tensors.scales = torch.arange(rows * 2, device="cuda", dtype=torch.uint8).view(
+            rows, 2
+        )
+        alternate = replace(tensors, scales=tensors.scales[:1].expand(rows, -1))
+    else:
+        if kind == "singleton_broadcast":
+            tensors.scales = tensors.scales[:1].expand(rows, -1)
+        else:
+            tensors.scales = torch.arange(
+                rows * 4, device="cuda", dtype=torch.uint8
+            ).view(rows, 4)[:, ::2]
+        alternate = replace(
+            tensors,
+            hidden_states=tensors.hidden_states[:1],
+            topk_ids=tensors.topk_ids[:1],
+            topk_weights=tensors.topk_weights[:1],
+            scales=tensors.scales[:1],
+        )
+        assert alternate.scales.stride() == tensors.scales.stride()
+
+    def stage(batch):
+        assert routing_staging.stage_packed_inputs(
+            batch, workspace, scale_cols=2, use_tvm_ffi=use_tvm_ffi
+        )
+
+    def check(batch):
+        live = batch.hidden_states.shape[0]
+        torch.testing.assert_close(workspace.x_sf[:live, :2], batch.scales)
+
+    stage(alternate)
+    check(alternate)
+    alternate_kernel = workspace._packed_staging.compiled
+    stage(tensors)
+    check(tensors)
+    assert workspace._packed_staging.compiled is not alternate_kernel
+    assert len(routing_staging._COMPILED) == 2
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        stage(tensors)
+    try:
+        graph.replay()
+        check(tensors)
+        assert len(routing_staging._COMPILED) == 2
     finally:
         graph.reset()

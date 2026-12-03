@@ -329,6 +329,18 @@ def stage_packed_inputs(
     )
 
 
+def _packed_scale_layout_key(scales: torch.Tensor) -> tuple:
+    row_stride, col_stride = scales.stride()
+    # Singleton stride canonicalization can change a broadcast row or
+    # the unit dimension CuTe infers without an explicit leading column.
+    if scales.shape[0] == 1 and (row_stride == 0 or col_stride != 1):
+        return (row_stride, col_stride, 1)
+    # CuTe specializes broadcast strides and an inferred unit row stride.
+    if row_stride == 0 or (row_stride == 1 and col_stride != 1):
+        return (row_stride, col_stride)
+    return (None, col_stride)
+
+
 def _launch_stager(
     tensors, workspace, ffi, zero_masked_scores, *, allow_copy_fallback, scale_cols=None
 ) -> bool:
@@ -337,18 +349,14 @@ def _launch_stager(
     import cutlass.torch as cutlass_torch
 
     state_attr = "_route_staging" if scale_cols is None else "_packed_staging"
-    # CuTe passes the input scale row stride at launch except when it
-    # infers rows as the unit-stride dimension.
     key = (
         tensors[0].shape[1],
         tuple(
             (
                 t.device,
                 t.dtype,
-                (None, t.stride(1))
-                if scale_cols is not None
-                and i == 5
-                and (t.stride(0) != 1 or t.stride(1) == 1)
+                _packed_scale_layout_key(t)
+                if scale_cols is not None and i == 5
                 else tuple(t.stride()),
             )
             for i, t in enumerate(tensors)
