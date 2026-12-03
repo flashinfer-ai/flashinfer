@@ -97,6 +97,13 @@ kernels retain the tuple annotations from the export patch. Their base
 repacker expects a padding tensor. The FlashInfer-owned BF16 stager
 consumes the replica tables.
 
+Apply the selective Rubin Decode update after the retained integration
+patches, including the [clamped squared ReLU changes](#clamped-squared-relu).
+The update changes Gather-B padding and GenPhase pusher counts and adds proxy
+fences to the shared NVLink transport. Check the five input files against
+`selective_base_file_hashes` before applying the update. The `files` entries
+record the final package hashes.
+
 Verify every Python file against the manifest and reject missing or extra
 files. The exporter, provider patches and release patch are maintained with
 the source export records and are not included in this package. Make kernel

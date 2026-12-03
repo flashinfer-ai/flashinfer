@@ -18,6 +18,32 @@ from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
 )
 
 
+@pytest.mark.parametrize(
+    "overrides, counts",
+    [({}, None), ({"genphase_pusher_ctas": (43, 24)}, (43, 24))],
+)
+def test_genphase_workspace_allocator_forwards_pusher_counts(
+    monkeypatch, overrides, counts
+):
+    allocate = mock.Mock()
+    monkeypatch.setattr(block_scaled, "Sm107BlockScaledSymmBuffer", allocate)
+    block_scaled.get_symm_buffer_for_sm107_block_scaled_mega_moe(
+        32,
+        128,
+        4,
+        512,
+        256,
+        0,
+        1,
+        kernel_variant="genphase",
+        cluster_shape_mn=(4, 1),
+        fc2_use_bulk=True,
+        **overrides,
+    )
+    config = allocate.call_args.args[0]
+    assert config.genphase_pusher_ctas == counts
+
+
 def test_candidate_deduplication_preserves_order_and_normalizes_json():
     grid = autotune.sm107_candidates()
     first, second = grid[1], grid[0]

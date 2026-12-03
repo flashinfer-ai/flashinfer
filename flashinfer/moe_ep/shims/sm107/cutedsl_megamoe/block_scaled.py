@@ -1487,6 +1487,7 @@ def get_symm_buffer_for_sm107_block_scaled_mega_moe(
     epilogue_warpgroups: int = 1,
     shared_expert: Sm107SharedExpertConfig | None = None,
     combine_dedup: bool = False,
+    genphase_pusher_ctas: tuple[int, int] | None = None,
 ) -> Sm107BlockScaledSymmBuffer:
     """Allocate the SM107 block-scaled mega session workspace.
 
@@ -1535,6 +1536,7 @@ def get_symm_buffer_for_sm107_block_scaled_mega_moe(
         epilogue_warpgroups=epilogue_warpgroups,
         shared_expert=shared_expert,
         combine_dedup=combine_dedup,
+        genphase_pusher_ctas=genphase_pusher_ctas,
     )
     return Sm107BlockScaledSymmBuffer(config, process_group=process_group)
 
