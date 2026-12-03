@@ -539,3 +539,38 @@ def test_cuda_graph_replay_matches_eager(T, B):
         g.replay()
         torch.cuda.synchronize()
         assert torch.equal(buf, eager)
+
+
+@requires_sm103
+@requires_validated_toolkit
+def test_caller_workspace_matches_private_allocation():
+    """A batch too wide to score in the packed row gives the same rows with
+    a caller-owned score workspace as with the per-call allocation, eagerly
+    and under graph replay; narrow batches need none."""
+    assert pi.fp8_paged_mqa_topk_indexer_workspace_size(949, 2) == 0
+    assert pi.fp8_paged_mqa_topk_indexer_workspace_size(8192, 32) == 0
+    T = 8448
+    inp = _make_inputs(T, 1, seed=6)
+    cols = inp["cpage_table"].shape[1] * CPAGE
+    size = pi.fp8_paged_mqa_topk_indexer_workspace_size(T, cols // CPAGE)
+    assert cols > PW and size == T * cols
+    gold = _api(inp).clone()
+    ws = torch.empty(size, dtype=torch.float32, device="cuda")
+    buf = torch.empty(T, PW, dtype=torch.int32, device="cuda")
+    assert _api(inp, out=buf, workspace=ws) is buf and torch.equal(buf, gold)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        _api(inp, out=buf, workspace=ws)
+    buf.zero_()
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(buf, gold)
+    # an unused workspace is accepted; a short or mistyped one is refused
+    small = _make_inputs(949, 2, seed=3)
+    assert torch.equal(_api(small, workspace=ws), _api(small))
+    with pytest.raises(Exception, match="score workspace too small"):
+        _api(inp, out=buf, workspace=ws[: size - 1])
+    with pytest.raises(ValueError, match="workspace_not_fp32"):
+        _api(inp, out=buf, workspace=ws.to(torch.float64))
+    with pytest.raises(ValueError, match="workspace_overlaps_out"):
+        _api(inp, out=buf, workspace=buf.view(-1).view(torch.float32))

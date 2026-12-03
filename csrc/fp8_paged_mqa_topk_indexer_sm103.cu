@@ -40,13 +40,51 @@ struct CheckedLaunch {
 }  // namespace
 
 // ------------------------------------------------------------------ host
-// Workspace is private to each invocation.  Allocation and release are
-// ordered on the caller's current stream, so overlapping calls on independent
-// streams cannot alias each other's score buffer.
+// Score-workspace geometry.  A batch whose widest request spans more blocks
+// than one packed output row holds (max_cpages * CPAGE > PWIDTH) scores into
+// a separate buffer of `chunk` rows x `row_bytes`; narrower batches score in
+// place in the packed output and need none.
+struct ScoreWorkspace {
+  bool in_output;
+  long S;
+  size_t row_bytes;
+  int chunk;
+  size_t bytes;
+};
+
+static ScoreWorkspace ScoreWorkspaceFor(int T, int MAXCP) {
+  int max_nblk = MAXCP * CPAGE;
+  if (max_nblk < 1) max_nblk = 1;
+  const long score_cols = ((max_nblk + N_TILE - 1) / N_TILE) * N_TILE;
+  const size_t kMaxWs = (size_t)1536 * 1024 * 1024;
+  ScoreWorkspace w;
+  w.in_output = score_cols <= PWIDTH;
+  w.S = w.in_output ? PWIDTH : score_cols;
+  w.row_bytes = w.in_output ? 0 : (size_t)w.S * 4;
+  w.chunk = T;
+  if (w.row_bytes && w.row_bytes * (size_t)T > kMaxWs) {
+    w.chunk = (int)(kMaxWs / w.row_bytes);
+    if (w.chunk < M_TILE) w.chunk = M_TILE;
+  }
+  // CUDA caps gridDim.y at 65535: bound every chunk so the score launch is
+  // always a legal geometry (larger T just takes more chunks).
+  const int kMaxChunkRows = 65535 * M_TILE;
+  if (w.chunk > kMaxChunkRows) w.chunk = kMaxChunkRows;
+  w.bytes = w.row_bytes * (size_t)w.chunk;
+  return w;
+}
+
+// Without a caller workspace the score buffer is private to the invocation:
+// allocation and release are ordered on the caller's current stream, so
+// overlapping calls on independent streams cannot alias each other's buffer.
+// That costs one stream-ordered allocation per eager call.  A caller that
+// owns a buffer of ScoreWorkspaceFor(T, MAXCP).bytes passes it instead
+// (`caller_ws`); it is then the caller's to keep alive and unshared for as
+// long as the call, or any graph that captured it, can run.
 
 void Run(ffi::TensorView qi, ffi::TensorView ck_cache, ffi::TensorView cpage_table,
          ffi::TensorView cu_seqlens, ffi::TensorView pos, ffi::TensorView visible,
-         ffi::TensorView packed) {
+         ffi::TensorView packed, void* caller_ws = nullptr, size_t caller_ws_bytes = 0) {
   cudaStream_t stream =
       static_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, qi.device().device_id));
   const int T = (int)qi.size(0);
@@ -91,23 +129,20 @@ void Run(ffi::TensorView qi, ffi::TensorView ck_cache, ffi::TensorView cpage_tab
   if (per_cta > 32) per_cta = 32;
   const int gx = (ntiles_total + per_cta - 1) / per_cta;
 
-  const size_t kMaxWs = (size_t)1536 * 1024 * 1024;
-  const bool output_workspace = score_cols <= PWIDTH;
-  const long S = output_workspace ? PWIDTH : score_cols;
-  size_t row_bytes = output_workspace ? 0 : (size_t)S * 4;
-  int chunk = T;
-  if (row_bytes && row_bytes * (size_t)T > kMaxWs) {
-    chunk = (int)(kMaxWs / row_bytes);
-    if (chunk < M_TILE) chunk = M_TILE;
-  }
-  // CUDA caps gridDim.y at 65535: bound every chunk so the score launch is
-  // always a legal geometry (larger T just takes more chunks).
-  const int kMaxChunkRows = 65535 * M_TILE;
-  if (chunk > kMaxChunkRows) chunk = kMaxChunkRows;
-  size_t need = row_bytes * (size_t)chunk;
+  const ScoreWorkspace geometry = ScoreWorkspaceFor(T, MAXCP);
+  const bool output_workspace = geometry.in_output;
+  const long S = geometry.S;
+  const size_t row_bytes = geometry.row_bytes;
+  const int chunk = geometry.chunk;
+  const size_t need = geometry.bytes;
 
   void* ws = nullptr;
-  if (need) {
+  bool owned_ws = false;
+  if (need && caller_ws) {
+    if (caller_ws_bytes < need) throw std::invalid_argument("score workspace too small");
+    ws = caller_ws;
+  } else if (need) {
+    owned_ws = true;
     const cudaError_t alloc_err = cudaMallocAsync(&ws, need, stream);
     if (alloc_err != cudaSuccess &&
         (alloc_err != cudaErrorMemoryAllocation ||
@@ -121,7 +156,7 @@ void Run(ffi::TensorView qi, ffi::TensorView ck_cache, ffi::TensorView cpage_tab
   // Disabled for the same compiler-version sensitivity as compact_hot.
   const bool w8_hybrid = false;
   const int smem = QTILE_B + ((compact_hot || per_cta >= 3) ? 3 : 2) * KTILE_B;
-  const CheckedLaunch launch{ws, stream};
+  const CheckedLaunch launch{owned_ws ? ws : nullptr, stream};
   // The attribute belongs to the function, not the invocation.  All callers
   // publish the same upper bound; actual per-launch shared memory is unchanged.
   const void* score_func;
@@ -139,7 +174,7 @@ void Run(ffi::TensorView qi, ffi::TensorView ck_cache, ffi::TensorView cpage_tab
   const cudaError_t attr_err = cudaFuncSetAttribute(
       score_func, cudaFuncAttributeMaxDynamicSharedMemorySize, QTILE_B + 3 * KTILE_B);
   if (attr_err != cudaSuccess) {
-    if (ws) cudaFreeAsync(ws, stream);
+    if (owned_ws && ws) cudaFreeAsync(ws, stream);
     throw std::runtime_error(cudaGetErrorString(attr_err));
   }
 
@@ -210,7 +245,7 @@ void Run(ffi::TensorView qi, ffi::TensorView ck_cache, ffi::TensorView cpage_tab
                       : select_kernel<false, false, true>);
     }
   }
-  if (ws) cudaFreeAsync(ws, stream);
+  if (owned_ws && ws) cudaFreeAsync(ws, stream);
 }
 
 namespace legacy {
@@ -425,6 +460,14 @@ void CheckWrapperTensor(ffi::TensorView x, int dev, int code, int rank) {
     throw std::invalid_argument("bad specialized wrapper tensor");
 }
 
+// Unpack reads the status bytes as two 64-bit words.
+void CheckWrapperStatus(ffi::TensorView status, int dev) {
+  CheckWrapperTensor(status, dev, kDLInt, 1);
+  if (status.size(0) * 4 != wrapper_detail::kStatusSlots ||
+      reinterpret_cast<uintptr_t>(status.data_ptr()) % 8)
+    throw std::invalid_argument("bad specialized wrapper status storage");
+}
+
 cudaStream_t WrapperStream(int dev) {
   int current;
   CheckedLaunch{nullptr, nullptr}.Check(cudaGetDevice(&current));
@@ -436,13 +479,13 @@ void WrapperCheck(ffi::TensorView w, ffi::TensorView scale, int64_t t, ffi::Tens
   int dev = w.device().device_id;
   CheckWrapperTensor(w, dev, kDLFloat, 2);
   CheckWrapperTensor(scale, dev, kDLFloat, 1);
-  CheckWrapperTensor(status, dev, kDLInt, 1);
-  if (t <= 0 || t > w.size(0) || w.size(1) != 4 || status.size(0) != 1)
+  CheckWrapperStatus(status, dev);
+  if (t <= 0 || t > w.size(0) || w.size(1) != 4)
     throw std::invalid_argument("bad specialized wrapper check extents");
   auto stream = WrapperStream(dev);
-  wrapper_detail::Check<<<1, 256, 0, stream>>>(static_cast<const float*>(w.data_ptr()), t,
-                                               static_cast<const float*>(scale.data_ptr()),
-                                               scale.size(0), static_cast<int*>(status.data_ptr()));
+  wrapper_detail::Check<<<wrapper_detail::kStatusSlots, wrapper_detail::kCheckThreads, 0, stream>>>(
+      static_cast<const float*>(w.data_ptr()), t, static_cast<const float*>(scale.data_ptr()),
+      scale.size(0), static_cast<unsigned char*>(status.data_ptr()));
   CheckedLaunch{nullptr, stream}.Check(cudaGetLastError());
 }
 
@@ -451,23 +494,26 @@ void WrapperUnpack(ffi::TensorView packed, ffi::TensorView vis, ffi::TensorView 
   int dev = packed.device().device_id;
   CheckWrapperTensor(packed, dev, kDLInt, 2);
   CheckWrapperTensor(vis, dev, kDLInt, 1);
-  CheckWrapperTensor(status, dev, kDLInt, 1);
+  CheckWrapperStatus(status, dev);
   CheckWrapperTensor(error, dev, kDLInt, 1);
   CheckWrapperTensor(out, dev, kDLInt, 2);
   int64_t t = packed.size(0), rows = out.size(0);
-  if (t <= 0 || t != vis.size(0) || packed.size(1) != PWIDTH || status.size(0) != 1 ||
-      error.size(0) != 1 || rows < t || out.size(1) != BTOPK)
+  if (t <= 0 || t != vis.size(0) || packed.size(1) != PWIDTH || error.size(0) != 1 || rows < t ||
+      out.size(1) != BTOPK)
     throw std::invalid_argument("bad specialized wrapper unpack extents");
   auto stream = WrapperStream(dev);
   wrapper_detail::Unpack<PWIDTH, BTOPK>
       <<<static_cast<unsigned>(rows < 65535 ? rows : 65535), 256, 0, stream>>>(
           static_cast<const int*>(packed.data_ptr()), static_cast<const int*>(vis.data_ptr()),
-          static_cast<const int*>(status.data_ptr()), static_cast<int*>(error.data_ptr()),
+          static_cast<const uint64_t*>(status.data_ptr()), static_cast<int*>(error.data_ptr()),
           static_cast<int*>(out.data_ptr()), t, rows);
   CheckedLaunch{nullptr, stream}.Check(cudaGetLastError());
 }
 }  // namespace
 
+// int32 words of status storage the two wrapper helpers share.
+static int64_t WrapperStatusWords() { return wrapper_detail::kStatusSlots / 4; }
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(wrapper_status_words, WrapperStatusWords);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(wrapper_check, WrapperCheck);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(wrapper_unpack, WrapperUnpack);
 
@@ -480,3 +526,31 @@ static int64_t CompiledNvccRelease() {
 }
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(compiled_nvcc_release, CompiledNvccRelease);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(fp8_paged_mqa_topk_indexer_run, RunDispatch);
+
+// Bytes of separate score workspace a (total_q, max_cpages) batch uses; 0 when
+// it scores in place in the packed output.
+static int64_t WorkspaceBytes(int64_t total_q, int64_t max_cpages) {
+  if (total_q <= 0 || max_cpages <= 0 || total_q > INT32_MAX || max_cpages > INT32_MAX / CPAGE)
+    throw std::invalid_argument("bad workspace geometry");
+  return static_cast<int64_t>(ScoreWorkspaceFor((int)total_q, (int)max_cpages).bytes);
+}
+
+// Same call as fp8_paged_mqa_topk_indexer_run with the score workspace
+// supplied by the caller (contiguous 32-bit CUDA storage on qi's device).
+void RunWithWorkspace(ffi::TensorView qi, ffi::TensorView ck_cache, ffi::TensorView cpage_table,
+                      ffi::TensorView cu_seqlens, ffi::TensorView pos, ffi::TensorView visible,
+                      ffi::TensorView packed, ffi::TensorView workspace) {
+  if (workspace.device().device_type != kDLCUDA ||
+      workspace.device().device_id != qi.device().device_id || !workspace.IsContiguous() ||
+      workspace.dtype().bits != 32 || workspace.dtype().lanes != 1)
+    throw std::invalid_argument("bad score workspace tensor");
+  if (!(qi.IsContiguous() && ck_cache.IsContiguous() && cpage_table.IsContiguous() &&
+        cu_seqlens.IsContiguous() && pos.IsContiguous() && visible.IsContiguous() &&
+        packed.IsContiguous()))
+    throw std::invalid_argument("a caller workspace requires contiguous tensors");
+  size_t bytes = 4;
+  for (int i = 0; i < workspace.ndim(); ++i) bytes *= (size_t)workspace.size(i);
+  Run(qi, ck_cache, cpage_table, cu_seqlens, pos, visible, packed, workspace.data_ptr(), bytes);
+}
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(fp8_paged_mqa_topk_indexer_workspace_bytes, WorkspaceBytes);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(fp8_paged_mqa_topk_indexer_run_ws, RunWithWorkspace);

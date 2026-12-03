@@ -190,7 +190,9 @@ def get_fp8_paged_mqa_topk_indexer_module():
     return mod
 
 
-def _supported_with_reasons(qi, ck_cache, cpage_table, cu_seqlens, pos, visible, out):
+def _supported_with_reasons(
+    qi, ck_cache, cpage_table, cu_seqlens, pos, visible, out, workspace=None
+):
     """Guard order: GPU-free (kill switch, dtype, geometry) -> layout ->
     device. Returns [] when servable, else reasons. No device syncs."""
     if _os.environ.get(KILL_SWITCH_ENV, "0") == "1":
@@ -262,6 +264,13 @@ def _supported_with_reasons(qi, ck_cache, cpage_table, cu_seqlens, pos, visible,
             r.append(_name + "_not_16B_aligned")
     if out is not None and out.data_ptr() % 16:
         r.append("out_not_16B_aligned")
+    if workspace is not None and (
+        workspace.dtype != torch.float32
+        or not workspace.is_contiguous()
+        or workspace.device != qi.device
+        or workspace.data_ptr() % 16
+    ):
+        r.append("workspace_not_fp32_contiguous_16B_aligned_on_qi_device")
     if out is not None:
         _o0 = out.data_ptr()
         _o1 = _o0 + out.numel() * out.element_size()
@@ -277,6 +286,24 @@ def _supported_with_reasons(qi, ck_cache, cpage_table, cu_seqlens, pos, visible,
             _t1 = _t0 + _t.numel() * _t.element_size()
             if out.device == _t.device and _o0 < _t1 and _t0 < _o1:
                 r.append("out_overlaps_" + _nm)
+    if workspace is not None and workspace.numel():
+        _w0 = workspace.data_ptr()
+        _w1 = _w0 + workspace.numel() * workspace.element_size()
+        for _nm, _t in (
+            ("qi", qi),
+            ("ck_cache", ck_cache),
+            ("cpage_table", cpage_table),
+            ("cu_seqlens", cu_seqlens),
+            ("pos", pos),
+            ("visible", visible),
+            ("out", out),
+        ):
+            if _t is None or _t.device != workspace.device:
+                continue
+            _t0 = _t.data_ptr()
+            _t1 = _t0 + _t.numel() * _t.element_size()
+            if _w0 < _t1 and _t0 < _w1:
+                r.append("workspace_overlaps_" + _nm)
     if r:
         return r
     if qi.device.type != "cuda":
@@ -289,6 +316,20 @@ def _supported_with_reasons(qi, ck_cache, cpage_table, cu_seqlens, pos, visible,
     return []
 
 
+def fp8_paged_mqa_topk_indexer_workspace_size(total_q: int, max_cpages: int) -> int:
+    """Float32 elements of score workspace a batch uses, or 0.
+
+    A batch whose widest request spans more than 2052 compressed blocks
+    (``max_cpages * 64 > 2052``) scores into a buffer separate from the
+    packed output. Without ``workspace=`` the call allocates and frees that
+    buffer on the stream every time; pass a tensor of this many elements to
+    :func:`fp8_paged_mqa_topk_indexer` to reuse one instead. Loads the
+    kernel module (one-time build).
+    """
+    mod = get_fp8_paged_mqa_topk_indexer_module()
+    return int(mod.fp8_paged_mqa_topk_indexer_workspace_bytes(total_q, max_cpages)) // 4
+
+
 def fp8_paged_mqa_topk_indexer(
     qi: torch.Tensor,
     ck_cache: torch.Tensor,
@@ -298,6 +339,7 @@ def fp8_paged_mqa_topk_indexer(
     visible: torch.Tensor,
     *,
     out: torch.Tensor = None,
+    workspace: torch.Tensor = None,
     backend: str = "specialized",
 ):
     """Score + select + emit in one fused call (see module docstring).
@@ -330,6 +372,15 @@ def fp8_paged_mqa_topk_indexer(
     out : torch.Tensor, optional
         ``(total_q, 2052)`` int32 contiguous destination; allocated when
         omitted.
+    workspace : torch.Tensor, optional
+        Contiguous float32 CUDA scratch on ``qi``'s device with at least
+        :func:`fp8_paged_mqa_topk_indexer_workspace_size` elements, used for
+        the block scores of batches too wide to score in the packed output.
+        The caller keeps it alive, and unshared with any call or captured
+        graph that can run at the same time, for as long as this call or a
+        graph that captured it can run. When omitted, such a batch
+        allocates and frees the buffer on the stream on every call (inside
+        a captured graph the allocation belongs to the graph).
     backend : str
         Only ``"specialized"`` exists for this fused contract. A call the
         allowlist cannot serve raises ``ValueError`` with the fallback
@@ -345,7 +396,7 @@ def fp8_paged_mqa_topk_indexer(
     if backend not in BACKENDS:
         raise ValueError(f"backend must be one of {BACKENDS}, got {backend!r}")
     reasons = _supported_with_reasons(
-        qi, ck_cache, cpage_table, cu_seqlens, pos, visible, out
+        qi, ck_cache, cpage_table, cu_seqlens, pos, visible, out, workspace
     )
     LAST_FALLBACK_REASONS[:] = reasons
     if reasons:
@@ -367,8 +418,13 @@ def fp8_paged_mqa_topk_indexer(
             out = torch.empty(
                 (qi.shape[0], PACKED_WIDTH), dtype=torch.int32, device=qi.device
             )
-        mod.fp8_paged_mqa_topk_indexer_run(
-            qi, ck_cache, cpage_table, cu_seqlens, pos, visible, out
-        )
+        if workspace is None:
+            mod.fp8_paged_mqa_topk_indexer_run(
+                qi, ck_cache, cpage_table, cu_seqlens, pos, visible, out
+            )
+        else:
+            mod.fp8_paged_mqa_topk_indexer_run_ws(
+                qi, ck_cache, cpage_table, cu_seqlens, pos, visible, out, workspace
+            )
     DISPATCH_STATS["specialized"] += 1
     return out

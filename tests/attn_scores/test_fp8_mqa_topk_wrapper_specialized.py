@@ -92,6 +92,12 @@ def _reference_rows(inp):
     return torch.stack(rows)
 
 
+def _status(state):
+    from flashinfer.attn_scores.mqa_topk_specialized import _status_bits
+
+    return _status_bits(state["status"])
+
+
 def _wrapper(inp, max_bs):
     w = FP8MQATopKWrapper(
         max_context_length=1 << 15,
@@ -187,6 +193,53 @@ def test_multi_request_vs_cutedsl_refusal():
     w = _wrapper(inp, max_bs=2)
     out = w.run(inp["q"], inp["weights"], inp["k"], k_scale=inp["k_scale"])
     assert torch.equal(out, _reference_rows(inp))
+
+
+@requires_sm103
+@requires_validated_toolkit
+@pytest.mark.parametrize("kv_lens", [[8448], [256, 8448]])
+def test_wide_request_scores_in_plan_owned_workspace(kv_lens, monkeypatch):
+    """A request of more than 2052 blocks cannot score in its packed row.
+    The plan owns that score buffer (a torch allocation made at plan time),
+    so run() hands the kernel the same buffer on every call instead of
+    allocating one per call, and a captured run replays against it."""
+    from flashinfer.attn_scores import mqa_topk_specialized as spec
+
+    inp = _mk(kv_lens, kv_lens, seed=61)
+    t = sum(kv_lens)
+    w = _wrapper(inp, max_bs=len(kv_lens))
+    state = w._capacity_plan._state
+    pages = state["page_table"].shape[1]
+    assert pages * 64 > spec.PACKED_WIDTH
+    assert state["workspace"].shape == (t * pages * 64,)
+    seen = []
+    kernel = spec.fp8_paged_mqa_topk_indexer
+
+    def recorded(*args, **kwargs):
+        seen.append(kwargs["workspace"])
+        return kernel(*args, **kwargs)
+
+    monkeypatch.setattr(spec, "fp8_paged_mqa_topk_indexer", recorded)
+    gold = _reference_rows(inp)
+    out = torch.empty(t, TOPK, dtype=torch.int32, device="cuda")
+
+    def run():
+        w.run(inp["q"], inp["weights"], inp["k"], k_scale=inp["k_scale"], out=out)
+
+    run()
+    assert torch.equal(out, gold)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for _ in range(2):
+        out.fill_(-2)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out, gold)
+    assert len(seen) == 2 and all(x is state["workspace"] for x in seen)
+    # a narrow plan owns no score workspace
+    narrow = _mk([4096], [4096], seed=62)
+    assert _wrapper(narrow, max_bs=1)._capacity_plan._state["workspace"] is None
 
 
 @requires_sm103
@@ -318,13 +371,13 @@ def test_native_wrapper_live_status_and_padding(other_current_device):
         scale[-1] = 0  # padded K row must still be checked
         with pytest.raises(ValueError, match="unit k_scale"):
             run()
-        assert state["status"].item() == 3
+        assert _status(state) == 3
         scale[-1] = 1
         with pytest.raises(ValueError, match="per-row-constant"):
             run()
         weights[12].fill_(2)
         assert run() is out and torch.equal(out[:-1], ref)
-        assert state["status"].item() == w.repair_error.item() == 0
+        assert _status(state) == w.repair_error.item() == 0
 
     # Exercise each compatibility gate separately, without repacking views.
     for which in ("weights", "scale", "out"):

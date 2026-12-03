@@ -54,7 +54,7 @@ Contract and restrictions (validated eagerly, never silently relaxed):
   honors it; ``backend="auto"`` demotes on the rejection rather than
   silently ignoring the bound).
 - ``plan`` releases the previous plan's device tensors (page table,
-  prefix metadata, scratch). A CUDA graph captured against an earlier
+  prefix metadata, scratch, score workspace). A CUDA graph captured against an earlier
   plan holds raw addresses into that storage, so discard such graphs
   before replanning; replaying one across a replan is undefined. This is
   the wrapper rule — keep capture inputs alive until the caller discards
@@ -107,6 +107,15 @@ class ContractViolation(ValueError):
     (shapes, dtypes, unprepared bindings) stay plain ``ValueError``: no
     backend serves those, and demoting on them would mask caller bugs.
     """
+
+
+def _status_bits(status):
+    """OR of the live-value check's per-CTA status bytes (one host sync):
+    bit 0 is a non-unit ``k_scale``, bit 1 a weights violation."""
+    word = 0
+    for value in status.tolist():
+        word |= value
+    return (word | word >> 8 | word >> 16 | word >> 24) & 3
 
 
 def _packed_rows_to_topk(packed, sel_mask):
@@ -309,6 +318,8 @@ class SpecializedTopKPlan:
             with torch.cuda.device(self._device):
                 mod = get_fp8_paged_mqa_topk_indexer_module()
                 check, unpack = mod.wrapper_check, mod.wrapper_unpack
+                workspace_bytes = mod.fp8_paged_mqa_topk_indexer_workspace_bytes
+                status_words = int(mod.wrapper_status_words())
         except Exception as e:
             raise ValueError(
                 f"backend='specialized' kernel module unavailable ({type(e).__name__})"
@@ -377,7 +388,17 @@ class SpecializedTopKPlan:
         if num_query_rows is not None:
             _require(t <= int(num_query_rows), "live rows exceed num_query_rows")
         visible = torch.cat(vis_rows)
+        # A request wider than one packed row (more than 2052 blocks) scores
+        # into a separate buffer. The plan owns it, like the packed scratch,
+        # so run() neither allocates per call nor records an allocation in a
+        # captured graph. It is released with the plan on the next replan.
+        ws_elems = int(workspace_bytes(t, max_pages)) // 4
         return dict(
+            workspace=(
+                torch.empty(ws_elems, dtype=torch.float32, device=dev)
+                if ws_elems
+                else None
+            ),
             T=t,
             B=b,
             required_keys=kv[-1] // _RATIO,
@@ -387,7 +408,8 @@ class SpecializedTopKPlan:
             page_table=table.to(dev),
             check=check,
             unpack=unpack,
-            status=torch.empty(1, dtype=torch.int32, device=dev),
+            # one byte per CTA of the live-value check; all zero means valid
+            status=torch.empty(status_words, dtype=torch.int32, device=dev),
             scratch=torch.empty(t, PACKED_WIDTH, dtype=torch.int32, device=dev),
             # row r of the packed output holds exactly min(visible[r], 512)
             # selected complete blocks; precompute the lane mask the
@@ -510,7 +532,9 @@ class SpecializedTopKPlan:
                 st["check"](
                     weights.detach(), k_scale.detach().view(-1), t, st["status"]
                 )
-            bad = 0 if self._is_capturing() else st["status"].item()
+            bad = 0
+            if not self._is_capturing():
+                bad = _status_bits(st["status"])
         else:
             scale_ok = torch.all(k_scale == 1.0)
             contract_ok = (
@@ -538,6 +562,7 @@ class SpecializedTopKPlan:
             st["pos"],
             st["visible"],
             out=st["scratch"],
+            workspace=st["workspace"],
         )
         if out is None:
             # the wrapper contract returns the full supplied Q extent
