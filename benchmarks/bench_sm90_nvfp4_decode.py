@@ -247,6 +247,12 @@ def _best(results):
     return k, results[k]
 
 
+def _fastest(*times):
+    """Smallest of the measured times, skipping NaN (a baseline that did not run); NaN if none ran."""
+    ran = [t for t in times if not math.isnan(t)]
+    return min(ran) if ran else float("nan")
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument(
@@ -339,7 +345,9 @@ def main():
         k8, (t_f8, _) = _best(fa2["fp8"])
         k4, (t_f4, _) = _best(fa2["nvfp4"])
         t_def, t_best = r4[dflt][0], r4[best][0]
-        fastest.append((b, s, min(t_xon, t_f8) / t_def, min(t_xoff, t_f8) / t_def))
+        fastest.append(
+            (b, s, _fastest(t_xon, t_f8) / t_def, _fastest(t_xoff, t_f8) / t_def)
+        )
         print(
             f"{b:4d} {s:7d} | {t_def:10.4f} ms (sp {dflt:2d}) | {t_best:10.4f} ms (sp {best:2d}) | "
             f"{t_xon:9.4f} ms ({f'p{pon[0]:3d}' if pon is not None else ' n/a'}) | "
@@ -353,11 +361,13 @@ def main():
     for b, s, on, off in fastest:
         print(f"  {b}x{s}: xqa default pdl {on:.2f}x, xqa pdl off {off:.2f}x")
     if fastest:
-        ons, offs = [f[2] for f in fastest], [f[3] for f in fastest]
-        print(
-            f"  range: xqa default pdl {min(ons):.2f}-{max(ons):.2f}x, "
-            f"xqa pdl off {min(offs):.2f}-{max(offs):.2f}x"
-        )
+        ons = [f[2] for f in fastest if not math.isnan(f[2])]
+        offs = [f[3] for f in fastest if not math.isnan(f[3])]
+        if ons and offs:
+            print(
+                f"  range: xqa default pdl {min(ons):.2f}-{max(ons):.2f}x, "
+                f"xqa pdl off {min(offs):.2f}-{max(offs):.2f}x"
+            )
     print(f"\ndetail (median over {args.rounds} rounds, graph ms / cupti kernel ms):")
     for b, s, r4, r8, fa2, _, raw in detail:
         print(
