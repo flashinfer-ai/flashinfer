@@ -124,8 +124,9 @@ if [ "${SM_CAP}" = "10.0" ] || [ "${SM_CAP}" = "10.3" ]; then
   echo "Detected SM${SM_CAP} (SM100/SM103); installing quack-kernels for VSA blk128 tests"
   echo "========================================"
   pip install --no-deps "quack-kernels==0.6.5" "torch-c-dlpack-ext==0.1.5"
+  # Load PyTorch's libgomp first to avoid static TLS exhaustion on ARM64.
   # Fail here rather than as a confusing test error if --no-deps left a gap.
-  python -c "import quack"
+  python -c "import torch; import quack"
   echo "quack-kernels install complete."
   echo ""
 fi
