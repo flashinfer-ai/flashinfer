@@ -49,7 +49,8 @@ DESC_FIELDS = 16
 # F_TILE_LO / F_TILE_HI are the unit's OWN tiles (the row block's visible range clipped to the unit's chunks): every role
 # of the kernel walks exactly that range and derives the chunk boundaries from the absolute tile index;
 # F_KVPTR0 / F_NPAGES = kv_indptr[req] and the request's page count (token offset and count under the ragged layout): the Swaps
-# load warp takes the request's page range from the descriptor (a plan runs with its own kv_indptr: engine.run_attention)
+# load warp takes the request's page range from the descriptor (a plan runs with its own kv_indptr: engine.run_attention); under
+# key ranges / key sets, which never take the Swaps body, the two fields hold F_VIS / F_KEY_LO (below)
 (
     F_REQ,
     F_QTOK0,
@@ -69,6 +70,7 @@ DESC_FIELDS = 16
     F_NPAGES,
 ) = range(16)
 F_VIS = F_KVPTR0
+F_KEY_LO = F_NPAGES
 RANGE_ROW_TOKENS = (
     DESC_FIELDS // 2
 )  # the (a, b) pairs per table row of a key_ranges row-visibility block
@@ -83,6 +85,11 @@ RANGE_ROW_TOKENS = (
 #               next to its causal keys (``a == b``: none), ``RANGE_ROW_TOKENS`` pairs per table row (``engine.pack_key_ranges``)
 #   key_set     per query token of the request, in token order, ``ceil(kv_len / 128) * 4`` int32: bit ``k % 32`` of word ``k // 32``
 #               is key ``k`` of the row, bits past ``kv_len`` zero (``engine.pack_key_sets``)
+# F_KEY_LO (the same modes, field 15, which the others use as F_NPAGES -- read by the Swaps body alone, which never runs them): the
+# first key any row of the unit's row block sees, a lower bound of every row's visible keys (0: none known). The row body zeroes the
+# V rows below it (``blocks.mma.zero_v_outside``), as it zeroes those before the window start under the causal mode, which it
+# computes from the position (``blocks.mma.first_key``). key_ranges: the smallest of the first row's window start and the block's
+# range starts; key_set: the smallest first visible key of the block's tokens (``build_plan``'s ``key_first``; 0 without it)
 MASK_SUFFIX = {
     MASK_CAUSAL: "",
     MASK_NON_CAUSAL: "_nc",
@@ -544,6 +551,7 @@ def build_plan(
     *,
     mask_mode: str = MASK_CAUSAL,
     key_tiles: Optional[tuple] = None,
+    key_first: Optional[Sequence[int]] = None,
     ranges: Optional[Sequence[Sequence[int]]] = None,
 ) -> Plan:
     """``ranges`` (the ranged class, ``mask_mode="key_ranges"``): per packed query token its key range ``(a, b)`` -- the keys ``[a, b)`` of its request, within
@@ -574,7 +582,10 @@ def build_plan(
     ``"key_set"`` (the explicit-key-set class) -- a row block spans its request's tiles ``[0, ceil(kv_len / T))``, or with
     ``key_tiles = (first, last)`` (per query token of the batch, in packed order: the first and the last tile holding a visible
     key of the token, ``first > last`` for a token without one) the tiles from the block's smallest ``first`` to its largest
-    ``last``; a block without a visible key walks one tile (its rows end with ``l = +0`` and store ``+0``). ``window_left`` is not
+    ``last``; a block without a visible key walks one tile (its rows end with ``l = +0`` and store ``+0``). ``key_first`` (read
+    with ``key_tiles``, in the same order): per token its first visible key (``kv_len`` for a token without one), which gives the
+    block's units their ``F_KEY_LO`` (its smallest over the block's tokens, so ``kv_len`` for a block without a visible key; 0
+    without ``key_first``). ``window_left`` is not
     read (the caller folds the window into the key sets); a request may have more query tokens than keys, and needs at least one
     key."""
     assert merge in ("auto", "fixup", "inkernel"), merge
@@ -582,6 +593,9 @@ def build_plan(
     non_causal = mask_mode == MASK_NON_CAUSAL
     assert (ranges is not None) == (mask_mode == MASK_KEY_RANGES), (
         "the key_ranges mode plans with the tokens' ranges, the other modes without"
+    )
+    assert key_first is None or key_tiles is not None, (
+        "key_first is read with key_tiles, the summary it belongs to"
     )
     assert not (small_swap and keys_are_data(mask_mode)), (
         "the Swaps body runs the causal and the non-causal mode alone"
@@ -596,7 +610,10 @@ def build_plan(
     T, C = TILE_KEYS, chunk_len(D)
     B = len(qo_indptr) - 1
     kv_lens = kv_lengths(kv_indptr, kv_last_page_len, page)
+    data_keys = keys_are_data(mask_mode)
     tiles = []  # (b, h, tok0, ntok, chunk_lo, chunk_hi, tile_lo, tile_hi, kv_len, q_len)
+    # under the modes whose keys are data: per tile, its F_KEY_LO
+    key_los: List[int] = []
     for b in range(B):
         q_len = qo_indptr[b + 1] - qo_indptr[b]
         kv_len = kv_lens[b]
@@ -630,6 +647,7 @@ def build_plan(
                 L_max = max(L_max, hull_hi[tok0 // tpt])
             chunk_lo, chunk_hi = lo_min // C, -(-L_max // C)
             tile_lo, tile_hi = lo_min // T, -(-L_max // T)
+            key_lo = lo_min if ranges is not None else 0
             if masked:
                 tile_lo, tile_hi = 0, -(-kv_len // T)
                 if key_tiles is not None:
@@ -637,6 +655,8 @@ def build_plan(
                     first = min(key_tiles[0][a : a + ntok])
                     last = max(key_tiles[1][a : a + ntok])
                     tile_lo, tile_hi = (first, last + 1) if last >= first else (0, 1)
+                    if key_first is not None:
+                        key_lo = min(key_first[a : a + ntok])
                 chunk_lo, chunk_hi = tile_lo // (C // T), -(-tile_hi // (C // T))
             for h in range(Hkv):
                 tiles.append(
@@ -653,6 +673,8 @@ def build_plan(
                         q_len,
                     )
                 )
+            if data_keys:
+                key_los += [key_lo] * Hkv
     if split_policy == "split":
         do_split_narrow = do_split_wide = True
     elif split_policy == "fused":
@@ -785,6 +807,17 @@ def build_plan(
                 ]
             )
         plan.ws_rows += n * rows
+    if data_keys:
+        # field 15 of these modes is the row block's first visible key (F_KEY_LO), not the page count; the rows are still in
+        # tile order: one per fused tile, one per chunk of a split tile
+        if len(plan.desc) != len(tiles):
+            key_los = [
+                k
+                for t, fused_unit, k in zip(tiles, kinds, key_los, strict=True)
+                for _ in range(1 if fused_unit else t[5] - t[4])
+            ]
+        for unit, key_lo in zip(plan.desc, key_los, strict=True):
+            unit[F_KEY_LO] = key_lo
     # longest units first, then the waves of ``grid`` units alternate direction (``snake_order``): the persistent CTAs walk units
     # u = bidx, bidx + grid, ..., so CTA j takes the j-th unit of every wave and the alternation pairs a wave's long units with the
     # next wave's short ones. A placement: the order of units reaches no value (every unit restarts its state)
@@ -873,7 +906,9 @@ class ArrayPlan:
             req = table[:, F_REQ]
             table[:, F_KVLEN] = kv_lens[req]
             table[:, F_KVPTR0] = kv_indptr[req] if vis_rows is None else vis_rows[req]
-            table[:, F_NPAGES] = kv_indptr[req + 1] - kv_indptr[req]
+            table[:, F_NPAGES] = (
+                kv_indptr[req + 1] - kv_indptr[req] if vis_rows is None else 0
+            )  # F_KEY_LO under the key_set mode: build_array_plan's 0
             return table
 
         desc = rewrite(self.desc_array)
@@ -1200,9 +1235,13 @@ def build_array_plan(
     desc[:, F_TILE_HI] = tile_hi
     desc[:, F_QBASE] = qbase_t[tile]
     desc[:, F_GROUP] = np.where(split_u, grp_t[tile], -1)
-    # field 14: the request's page-table offset, or under the key_set mode the row of its row-visibility block (F_VIS)
+    # field 14: the request's page-table offset, or under the key_set mode the row of its row-visibility block (F_VIS); field 15:
+    # the request's page count, or under the key_set mode the first visible key of the row block (F_KEY_LO), 0 here: this
+    # planner reads no summary of the sets (a fixed launch packs them on the device and reads nothing back)
     desc[:, F_KVPTR0] = (kv_indptr if vis_rows is None else vis_rows)[b_t[tile]]
-    desc[:, F_NPAGES] = kv_indptr[b_t[tile] + 1] - kv_indptr[b_t[tile]]
+    desc[:, F_NPAGES] = (
+        kv_indptr[b_t[tile] + 1] - kv_indptr[b_t[tile]] if vis_rows is None else 0
+    )
     # longest first (stable), then the waves of the launch grid in alternating direction: build_plan's order
     if num_units:
         order = np.argsort(tile_lo - tile_hi, kind="stable")

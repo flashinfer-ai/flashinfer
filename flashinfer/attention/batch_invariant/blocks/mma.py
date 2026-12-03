@@ -16,9 +16,10 @@ Either way tile n's PV consumes tile n's P after the correction applied tile n's
 every chunk start.
 
 Before the PV of a tile that reaches past the request's live length, or that starts before the first key any row of the
-unit sees (the window's start: the unit's first tile under a sliding window), the V rows outside the unit's key range are
-zeroed in smem (whole 128-byte rows: the SW128 swizzle stays inside a row), so the fold's identity step holds
-whatever the pool holds there (a masked key's weight is ``+0``, and ``+0 * NaN`` would be NaN).
+unit sees (the window's start: the unit's first tile under a sliding window; under key ranges / key sets the planner's bound
+``plan.F_KEY_LO``), the V rows outside the unit's key range are zeroed in smem (whole 128-byte rows: the SW128 swizzle stays
+inside a row), so the fold's identity step holds whatever the pool holds there (a masked key's weight is ``+0``, and
+``+0 * NaN`` would be NaN).
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ import cutlass.cute as cute
 from cutlass import Int32
 from cutlass.cute.nvgpu import tcgen05
 
+from ..plan import F_KEY_LO, F_KVLEN, F_QLEN, F_QTOK0
 from ..spec import MASK_CAUSAL
 from .operands import HALF, IN_DTYPE
 
@@ -74,13 +76,33 @@ def first_key(st, kv_len: Int32, q_len: Int32, q_tok0: Int32, window_left: Int32
     """The first key any row of a unit sees: the window's start for the unit's first token under the causal class with a window
     (``max(0, p - window_left)`` at ``p = kv_len - q_len + q_tok0``, as the softmax masks it), else ``0``. Only the causal mode's
     rows are bounded by their position's window: the non-causal class has no window, and under the modes whose keys are data (key
-    ranges, key sets) a row may see keys before it, so no V row inside the unit's tiles is known to be unseen."""
+    ranges, key sets) a row may see keys before it, so the position bounds nothing there: the row body takes the planner's
+    bound instead (``unit_first_key``)."""
     lo = Int32(0)
     if cutlass.const_expr(st.mask_mode == MASK_CAUSAL):
         if window_left >= 0:
             lo = kv_len - q_len + q_tok0 - window_left
             if lo < 0:
                 lo = Int32(0)
+    return lo
+
+
+@cute.jit
+def unit_first_key(st, mDesc: cute.Tensor, u: Int32, window_left: Int32):
+    """The first key any row of the unit at descriptor row ``u`` sees. Under the modes whose keys are data (key ranges, key sets)
+    a row may see keys before its position, which the planner knows from the rows' data and the kernel does not: the planner's
+    bound ``plan.F_KEY_LO`` (the row block's first visible key; ``kv_len`` when it has none, 0 when the planner knows no bound). Under the others ``first_key``."""
+    lo = Int32(0)
+    if cutlass.const_expr(st.keys_are_data):
+        lo = mDesc[(u, F_KEY_LO)]
+    else:
+        lo = first_key(
+            st,
+            mDesc[(u, F_KVLEN)],
+            mDesc[(u, F_QLEN)],
+            mDesc[(u, F_QTOK0)],
+            window_left,
+        )
     return lo
 
 
@@ -113,21 +135,21 @@ def zero_v_outside(
     kv_len: Int32,
 ):
     """Rows of the V slot ``slot`` (first key ``key0``) outside the unit's key range ``[key_lo, kv_len)``: +0 them. Rows
-    ``[0, key_lo - key0)`` precede the first key any row of the unit sees (``first_key``: only the unit's first tile under a sliding
-    window holds them), rows ``[kv_len - key0, slot_keys)`` are past the live length. Every row's weight there is ``+0``; a NaN or inf
+    ``[0, key_lo - key0)`` precede the first key any row of the unit sees (``unit_first_key``: only the unit's first tile holds
+    them), rows ``[kv_len - key0, slot_keys)`` are past the live length. Every row's weight there is ``+0``; a NaN or inf
     left in the pool (a page the caller freed before the window) would make it ``+0 * NaN = NaN``. One warp-uniform branch per slot,
     as before: a slot with every row inside the range (an interior tile) takes that one test and stores nothing."""
     SK = st.slot_keys
     # a row outside the range: at least one row to zero
     if (key0 < key_lo) | (key0 + SK > kv_len):
-        lead = key_lo - key0  # rows [0, lead) are before the window
+        lead = key_lo - key0  # rows [0, lead) are below the first visible key
         if lead < 0:
             lead = Int32(0)
         if lead > SK:
             lead = Int32(SK)
         first = (
             kv_len - key0
-        )  # rows [first, SK) are past the live length (first >= lead: key_lo < kv_len)
+        )  # rows [first, SK) are past the live length (first >= lead: key_lo <= kv_len)
         if first < lead:
             first = lead
         if first > SK:
