@@ -4467,6 +4467,8 @@ class FP4PrefillMQALogitsKernel:
                         has_work = next_q_block_idx < num_q_blocks
             if cutlass.const_expr(self.num_heads != 32):
                 tmem.relinquish_alloc_permit()
+            # Retire every math warp before freeing shared TMEM.
+            subset_barrier(barrier_id=1, number_of_threads=self.num_math_threads)
             tmem.free(tmem_ptr)
 
         else:
