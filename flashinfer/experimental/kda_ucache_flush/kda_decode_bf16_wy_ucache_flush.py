@@ -1683,6 +1683,12 @@ class KdaDecodeUCacheFlushKernel:
         )
         sTmat.iterator[_r0_v11 * BF_PAD + _c0_v11] = _out0_v11
         sTmat.iterator[_r1_v11 * BF_PAD + _c1_v11] = _out1_v11
+        if const_expr(self._tma_late):
+            # the g-window tenant of h_buf was written (cp.async) and read
+            # through the generic proxy; order those accesses before the
+            # async-proxy TMA write below (every accessing thread fences,
+            # then the barrier publishes it to the issuing thread)
+            cute.arch.fence_view_async_shared()
         sync_threads()
 
         # ============================================================
@@ -1867,7 +1873,10 @@ class KdaDecodeUCacheFlushKernel:
             )
             _wh_write(wh_acc_0, wh_acc_1, wh_acc_2, wh_acc_3, _r)
 
-        # Issue the SECOND state-tile half (K=64..127, overwrites sH).
+        # Issue the SECOND state-tile half (K=64..127, overwrites sH). The
+        # half-0 reads of sH (generic proxy) are ordered before the TMA
+        # (async proxy) write by a proxy fence in every reader + the barrier.
+        cute.arch.fence_view_async_shared()
         sync_threads()
         if warp_id == 0:
             with cute.arch.elect_one():
@@ -2216,6 +2225,11 @@ class KdaDecodeUCacheFlushKernel:
             _fc_r0 = lane_id // Int32(4)
             _fc_c0 = (lane_id & Int32(3)) * Int32(2)
             for _fh in (1, 0):
+                if _fh == 0:
+                    # the half-1 fold wrote and read sH through the generic
+                    # proxy: fence before the barrier that releases the
+                    # async-proxy re-TMA of half 0 into the same bytes
+                    cute.arch.fence_view_async_shared()
                 # Barrier BEFORE anything in the iteration (half-1: publishes
                 # the u stage; half-0: LOAD-BEARING against the re-TMA).
                 sync_threads()
