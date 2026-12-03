@@ -92,8 +92,8 @@ value (a score whose bits do travels as 0x7FFFFFFF). The helper polls the count
 rows with relaxed system loads and folds and ranks them into the plan. For the
 walking CTAs it then publishes, after the prefixes and behind
 ``metadata_ready``, where each expert's routes sit in the lists: per expert and
-(source, chunk), in ring order beginning at this rank, each source's chunks in
-order, the rank of the segment's first route among the expert's routes and its
+(source, chunk), visiting every source in ring order for each chunk, the
+rank of the segment's first route among the expert's routes and its
 word in the index inbox (``_publish_route_table``). A walking warp then finds
 each route it claims, the expert's route of some rank, in its expert's row of
 that table (``_resolve_walk_routes``), polls its route and score words, writes
@@ -104,10 +104,10 @@ same fold and ranking on the same rows itself, which break ties the same way in
 every CTA (by expert index, except that the CTA-wide ranking of 33 to 64 local
 experts alternates the two halves of the local experts, 0, half, 1, half + 1,
 ...; see ``_rank_by_counting_in_cta``), so they agree on the processing order
-without a hand-off; it derives the same segment starts, takes an equal slice of
-all list positions, writes their index lists, resets their words and adds one to
-``metadata_ready``, and the helper resets the count rows once it has seen
-``metadata_ready`` complete.
+without a hand-off; it derives its source-major segment starts, takes an equal
+slice of all list positions, writes their index lists, resets their words and
+adds one to ``metadata_ready``, and the helper resets the count rows once it has
+seen ``metadata_ready`` complete.
 
 Under the pull dispatch each exchange CTA also adds one to its destination's
 ``topk_ready[source]`` with a system-scope release. With walking CTAs it does so
@@ -864,12 +864,8 @@ class GenphaseTokenComm(KernelComponent):
             "comm_pull_depth": OptionalRequirement(int),
             "comm_pull_chunk_rows": OptionalRequirement(int),
             "comm_pull_lead_rows": OptionalRequirement(int),
-            "comm_pull_overlap_claims": OptionalRequirement(bool),
-            "interleave_source_chunks": OptionalRequirement(bool),
-            "source_stripes_per_chunk": OptionalRequirement(int),
             "comm_exchange_ctas": OptionalRequirement(int),
             "pull_warps": OptionalRequirement(int),
-            "pool_assist_ctas": OptionalRequirement(int),
             "pull_walk_dedup": OptionalRequirement(bool),
             "pull_tile_ready": OptionalRequirement(bool),
             "fc1_token_pool": OptionalRequirement(bool),
@@ -1046,26 +1042,8 @@ class GenphaseTokenComm(KernelComponent):
         self.pull_overlaps_claims = (
             self.pull_walks
             and not self.pull_walk_dedup
-            and impl_desc.get(
-                "comm_pull_overlap_claims",
-                2 * (self.pull_pipeline_depth - 1) >= self.pull_chunk_rows,
-            )
+            and 2 * (self.pull_pipeline_depth - 1) >= self.pull_chunk_rows
         )
-        self.interleave_source_chunks = impl_desc.get("interleave_source_chunks", False)
-        self.pool_assist_ctas = impl_desc.get("pool_assist_ctas", 0)
-        self.source_stripes_per_chunk = impl_desc.get("source_stripes_per_chunk", 1)
-        if self.source_stripes_per_chunk not in (1, 2, 4) or (
-            self.source_stripes_per_chunk != 1 and not self.interleave_source_chunks
-        ):
-            raise ValueError("Invalid sub-stripe count for pull order.")
-        if self.interleave_source_chunks and (
-            not self.pull_walks or self.pull_walk_dedup
-        ):
-            raise ValueError("Source striping requires non-deduplicating walking pull CTAs.")
-        if "comm_pull_overlap_claims" in impl_desc and (
-            not self.pull_walks or self.pull_walk_dedup
-        ):
-            raise ValueError("Claim overlap requires non-deduplicating walking pull CTAs.")
         # The main kernel's token tile fixes how routes are laid out inside an
         # expert; see "Row spaces" above.
         self.token_tile_n = tuple(
@@ -1166,13 +1144,6 @@ class GenphaseTokenComm(KernelComponent):
             raise ValueError(
                 "fc1_token_pool needs the pull dispatch with walking CTAs (no pull_warps) and no pull_walk_dedup."
             )
-        if self.pool_assist_ctas and not (
-            self.interleave_source_chunks and self.pull_walks and self.pull_tile_ready
-            and self.fc1_token_pool_capacity and not self.pull_overlaps_claims
-            and not self.pull_walk_dedup and self.world_size == 8
-            and (self.plain_activation_row_elements * int(self.activation_dtype.width) // 8) % 512 == 0
-        ):
-            raise ValueError("Resident pool assist requires striped, bounded, tile-ready pull.")
         if self.dispatch_protocol == "pull" and not self.pull_walks:
             if self.pusher_cta_count < 0:
                 raise ValueError(
@@ -1363,7 +1334,7 @@ class GenphaseTokenComm(KernelComponent):
     @property
     def route_table_segments(self) -> int:
         """(source rank, source chunk) list segments of one local expert, the live columns of ``route_table``."""
-        return self.world_size * self.exchange_cta_count * self.source_stripes_per_chunk
+        return self.world_size * self.exchange_cta_count
 
     @property
     def route_table_columns(self) -> int:
@@ -1682,18 +1653,8 @@ class GenphaseTokenComm(KernelComponent):
             parts.append(f"depth{self.pusher_pipeline_depth}")
         if self.pull_walks:
             parts.append(f"pull{self.pull_chunk_rows}x{self.pull_pipeline_depth}")
-            default_overlap = (
-                not self.pull_walk_dedup
-                and 2 * (self.pull_pipeline_depth - 1) >= self.pull_chunk_rows
-            )
-            if self.pull_overlaps_claims != default_overlap:
-                parts.append("overlap" if self.pull_overlaps_claims else "nooverlap")
             if self.pull_walk_dedup:
                 parts.append("dedup")
-            if self.interleave_source_chunks:
-                parts.append("srcstripe")
-                if self.source_stripes_per_chunk > 1:
-                    parts.append(f"span{self.source_stripes_per_chunk}")
             if self.pull_tile_ready:
                 parts.append("tileready")
             if self.pull_lead_chunk_rows != self.pull_chunk_rows:
@@ -1988,15 +1949,6 @@ class GenphaseTokenComm(KernelComponent):
         )
         if sentinel_layout:
             counters = (self.sentinel_inbox_sent_region,) + counters
-        if self.pool_assist_ctas:
-            counters += ("resident_pool_ready",)
-            width = self.local_expert_bucket_count + 1
-            for name, cols in (("resident_pool_chunks", self.pull_table_row_count),
-                               ("resident_pool_experts", self.refine_table_rows)):
-                workspace.register(name, Int32, (cols, width), stride=(width, 1),
-                                   buffer_space="local", byte_alignment=16)
-            workspace.register("resident_pool_rows", Int32, (self.pool_assist_ctas // 2,),
-                               buffer_space="local", byte_alignment=16)
         for region_name in counters:
             workspace.register(
                 region_name,
@@ -4409,23 +4361,12 @@ class GenphaseTokenComm(KernelComponent):
         iket.range_pop()
 
     @cute.jit
-    def _walk_source_list(self, local_rank: Int32, segment: Int32) -> Int32:
-        chunks, world = Int32(self.exchange_cta_count), Int32(self.world_size)
-        if cutlass.const_expr(self.interleave_source_chunks):
-            peer = segment % world
-            chunk = segment // Int32(self.world_size * self.source_stripes_per_chunk)
-        else:
-            peer, chunk = segment // chunks, segment % chunks
-        return (local_rank + peer) % world * chunks + chunk
-
-    @cute.jit
-    def _source_span(self, segment: Int32, count: Int32):
-        if cutlass.const_expr(self.source_stripes_per_chunk == 1):
-            return Int32(0), count
-        piece = segment // Int32(self.world_size) % Int32(self.source_stripes_per_chunk)
-        begin = count * piece // Int32(self.source_stripes_per_chunk)
-        end = count * (piece + Int32(1)) // Int32(self.source_stripes_per_chunk)
-        return begin, end - begin
+    def _walk_source(self, local_rank: Int32, segment: Int32):
+        # Rotate through the sources before advancing a hot expert's chunk.
+        world = Int32(self.world_size)
+        source = (local_rank + segment) % world
+        source_list = source * Int32(self.exchange_cta_count) + segment // world
+        return source, source_list
 
     @cute.jit
     def _publish_route_table(
@@ -4439,11 +4380,11 @@ class GenphaseTokenComm(KernelComponent):
     ) -> None:
         """Publish where each expert's routes sit in the received lists, for the walk (pull dispatch).
 
-        Row ``e`` of ``route_table`` holds expert ``e``'s list segments in ring
-        order, segment ``g`` being chunk ``g % X`` of the source ``g // X``
-        places after this rank: the rank of the segment's first route among the
-        expert's routes in the low word, and the inbox word of that route in the
-        high word. The expert's route of rank ``q`` is then the word ``q - rank``
+        Row ``e`` of ``route_table`` holds expert ``e``'s list segments in chunk
+        order, segment ``g`` being chunk ``g // world_size`` of the source
+        ``g % world_size`` places after this rank. The low word holds the rank of
+        the segment's first route among the expert's routes; the high word holds
+        its inbox offset. The expert's route of rank ``q`` is then the word ``q - rank``
         past the start of the last segment whose rank is at most ``q``; an empty
         segment shares its rank with the next one and is never the last.
 
@@ -4482,11 +4423,8 @@ class GenphaseTokenComm(KernelComponent):
                 for step in cutlass.range(run_segments, unroll=4):
                     segment = run * Int32(run_segments) + Int32(step)
                     if segment < Int32(segments):
-                        source_list = self._walk_source_list(local_rank, segment)
-                        _, span = self._source_span(
-                            segment, counts[source_list * Int32(buckets) + expert]
-                        )
-                        total = total + span
+                        _, source_list = self._walk_source(local_rank, segment)
+                        total = total + counts[source_list * Int32(buckets) + expert]
                 run_totals[item] = total
         cute.arch.sync_threads()
         table = device_workspace.tensor(self.route_table_region)
@@ -4502,19 +4440,17 @@ class GenphaseTokenComm(KernelComponent):
                 for step in cutlass.range(run_segments, unroll=4):
                     segment = run * Int32(run_segments) + Int32(step)
                     if segment < Int32(segments):
-                        source_list = self._walk_source_list(local_rank, segment)
+                        _, source_list = self._walk_source(local_rank, segment)
                         row = source_list * Int32(buckets)
-                        start, span = self._source_span(segment, counts[row + expert])
                         word = (
                             source_list * Int32(self.exchange_chunk_routes)
                             + prefix[row + expert]
                             - prefix[row]
-                            + start
                         )
                         table[expert, segment] = (Int64(word) << Int64(32)) | Int64(
                             rank
                         )
-                        rank = rank + span
+                        rank = rank + counts[row + expert]
 
     @cute.jit
     def _plan_from_count_rows(
@@ -6358,11 +6294,6 @@ class GenphaseTokenComm(KernelComponent):
         chunk_total = chunk_table[
             self.pull_table_chunk_base, self.local_expert_bucket_count
         ]
-        if cutlass.const_expr(self.pool_assist_ctas > 0):
-            if linear_cta_idx == Int32(self.helper_cta_index):
-                self._publish_pool_table(
-                    device_workspace, chunk_table, expert_table, local_rank, thread_idx
-                )
         warp_mbarriers = ring_mbarriers + warp_idx * Int32(depth)
         ring = self._smem_workspace.tensor(self.refine_pull_ring_region, smem_base)
 
@@ -6740,16 +6671,7 @@ class GenphaseTokenComm(KernelComponent):
                             )
                 ring_position = ring_position + fetch_rows
 
-                continue_pulling = cutlass.Boolean(True)
-                if cutlass.const_expr(self.pool_assist_ctas > 0):
-                    # Every walking warp owns its already-issued first claim.
-                    # Keep six full TMA CTAs; on overflow preserve every walker.
-                    continue_pulling = (linear_cta_idx < Int32(self.helper_cta_index + 6)) | (
-                        chunk_table[self.pull_table_route_base, self.local_expert_bucket_count]
-                        > Int32(self.fc1_token_pool_capacity)
-                    )
-                    claimed = chunk_total
-                if (lane == Int32(0)) & continue_pulling:
+                if lane == Int32(0):
                     claimed = Int32(
                         cute.arch.atomic_add(
                             work_counter, Int32(1), sem="relaxed", scope="gpu"
@@ -7022,118 +6944,6 @@ class GenphaseTokenComm(KernelComponent):
         )
 
     @cute.jit
-    def _publish_pool_table(
-        self, ws: DeviceWorkspace, chunks: cute.Tensor, experts: cute.Tensor,
-        rank: Int32, tid: Int32,
-    ) -> None:
-        buckets = self.local_expert_bucket_count
-        cc = ws.tensor("resident_pool_chunks")
-        ee = ws.tensor("resident_pool_experts")
-        for rnd in cutlass.range_constexpr(ceil_div(buckets, self.threads_per_cta)):
-            col = Int32(rnd * self.threads_per_cta) + tid
-            if col < Int32(buckets):
-                for row in cutlass.range_constexpr(self.pull_table_row_count):
-                    if cutlass.const_expr(row != self.pull_table_claim_rows
-                                         or self.pull_lead_chunk_rows != self.pull_chunk_rows):
-                        cc[row, col] = chunks[row, col]
-                for row in cutlass.range_constexpr(self.refine_table_rows):
-                    ee[row, col] = experts[row, col]
-        if tid == Int32(0):
-            cc[self.pull_table_chunk_base, buckets] = chunks[self.pull_table_chunk_base, buckets]
-            cc[self.pull_table_route_base, buckets] = chunks[self.pull_table_route_base, buckets]
-            ee[0, buckets] = rank
-        # The helper has acquired every source's staging and the complete route
-        # table. Hand off those acquires together with the two small tables.
-        cute.arch.sync_threads()
-        if tid == Int32(0):
-            red_async_add_release_gpu_s32(ws.ptr("resident_pool_ready"), Int32(1))
-
-    @cute.jit
-    def assist_pool(
-        self, ws: DeviceWorkspace, lane: Int32, cta: Int32,
-        src: Int64, src_sf: Int64, peers: SymmetricBufferDevice,
-        ring: cute.Tensor, mbar: cute.Pointer,
-    ) -> None:
-        spin_wait(ws.ptr("resident_pool_ready"), lambda v: v == Int32(1), scope="gpu")
-        sentinel_ptx.fence_proxy_async_global()
-        cc = ws.tensor("resident_pool_chunks")
-        ee = ws.tensor("resident_pool_experts")
-        buckets = self.local_expert_bucket_count
-        rank = ee[0, buckets]
-        total = cc[self.pull_table_chunk_base, buckets]
-        count = Int32(0)
-        if cc[self.pull_table_route_base, buckets] <= Int32(self.fc1_token_pool_capacity):
-            work = ws.ptr(self.refine_work_counter_region)
-            ready = ws.ptr(self.fc1_tile_ready_region)
-            dst = ws.ptr(self.fc1_token_pool_region).toint()
-            atoms = self.refine_total_atoms
-            sf = cute.make_rmem_tensor((atoms,), Uint32)
-            canonical = cute.make_tensor(
-                cute.recast_ptr(self.canonical_activation_sf_tensor(ws).iterator, dtype=Uint32),
-                cute.make_layout((self.worst_case_sf_rows * atoms,)),
-            )
-            row_bytes = self.plain_activation_row_elements * int(self.activation_dtype.width) // 8
-            if lane < Int32(2):
-                cute.arch.mbarrier_init(mbar + lane, 1)
-            cute.arch.mbarrier_init_fence()
-            cute.arch.sync_warp()
-            pos = Int32(0)
-            claim = Int32(0)
-            if lane == Int32(0):
-                claim = Int32(cute.arch.atomic_add(work, Int32(1), sem="relaxed", scope="gpu"))
-            claim = Int32(cute.arch.shuffle_sync(claim, Int32(0)))
-            while claim < total:
-                # No TMA ring is read when issue_fetches is false.
-                _, tile, rows, sf_row, data_row, landing, _, _, _, _ = self._open_walk_claim(
-                    claim, cc, ee, ws, rank, peers, src_sf, sf, Int64(0), Uint32(0),
-                    src, cc, Int32(0), work, Int32(0), lane,
-                    Int32(self.fc1_token_pool_capacity), False,
-                )
-                remote = Int32(cute.arch.shuffle_sync(landing, Int32(0)))
-                if lane == Int32(0):
-                    slot = pos % Int32(2)
-                    self._issue_row_fetch(peers, src, remote, ring[slot, None].iterator,
-                                          mbar + slot, row_bytes)
-                for j in cutlass.range(rows, unroll=1):
-                    nxt = Int32(cute.arch.shuffle_sync(landing, cutlass.min(j + Int32(1), Int32(31))))
-                    if lane == Int32(0):
-                        slot = pos % Int32(2)
-                        if j + Int32(1) < rows:
-                            # The alternate slot may still feed the preceding
-                            # store. It need not wait for that store to reach HBM.
-                            cute.arch.cp_async_bulk_wait_group(0, read=True)
-                            other = (pos + Int32(1)) % Int32(2)
-                            self._issue_row_fetch(peers, src, nxt, ring[other, None].iterator,
-                                                  mbar + other, row_bytes)
-                        cute.arch.mbarrier_wait(mbar + slot, (pos // Int32(2)) % Int32(2))
-                        dest = dst + Int64(data_row + j) * Int64(row_bytes)
-                        cp_async_bulk_s2g(
-                            cute.make_ptr(self.activation_dtype, dest, AddressSpace.gmem,
-                                          assumed_align=16),
-                            ring[slot, None].iterator, Int32(row_bytes),
-                        )
-                        cute.arch.cp_async_bulk_commit_group()
-                    pos += Int32(1)
-                if lane < rows:
-                    r = sf_row + lane
-                    br = r % Int32(self.sf_padding_block)
-                    w = (r // Int32(self.sf_padding_block)) * Int32(atoms * 128)
-                    w += (br % Int32(32)) * Int32(4) + br // Int32(32)
-                    for atom in cutlass.range_constexpr(atoms):
-                        canonical[w + Int32(atom * 128)] = sf[atom]
-                if lane == Int32(0):
-                    cute.arch.cp_async_bulk_wait_group(0)
-                sentinel_ptx.fence_proxy_async_global()
-                cute.arch.sync_warp()
-                if lane == Int32(0):
-                    red_async_add_release_gpu_s32(ready + tile, rows)
-                    claim = Int32(cute.arch.atomic_add(work, Int32(1), sem="relaxed", scope="gpu"))
-                claim = Int32(cute.arch.shuffle_sync(claim, Int32(0)))
-                count += rows
-        if lane == Int32(0):
-            ws.tensor("resident_pool_rows")[cta // Int32(2)] = count
-
-    @cute.jit
     def _resolve_walk_routes(
         self,
         device_workspace: DeviceWorkspace,
@@ -7158,8 +6968,6 @@ class GenphaseTokenComm(KernelComponent):
         publishes them to the main kernel, and resets the inbox words it read to
         the sentinel for the round that reuses this ping-pong buffer.
         """
-        world = self.world_size
-        chunks = self.exchange_cta_count
         rounds = self.route_table_columns // 32
         sentinel = Uint32(sentinel_ptx.WORD_SENTINEL)
         table = device_workspace.tensor(self.route_table_region)
@@ -7223,10 +7031,7 @@ class GenphaseTokenComm(KernelComponent):
             while route == sentinel:
                 sentinel_ptx.nanosleep(Int32(32))
                 route = sentinel_ptx.ld_volatile_u32(index_word)
-            if cutlass.const_expr(self.interleave_source_chunks):
-                source_rank = (local_rank + lane_segment % Int32(world)) % Int32(world)
-            else:
-                source_rank = (local_rank + lane_segment // Int32(chunks)) % Int32(world)
+            source_rank, _ = self._walk_source(local_rank, lane_segment)
             source_token = Int32(route) // Int32(self.topk)
             landing = source_rank * Int32(self.max_tokens_per_rank) + source_token
             index_row = data_row + lane

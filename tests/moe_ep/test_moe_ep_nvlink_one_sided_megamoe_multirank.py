@@ -2654,6 +2654,57 @@ def _launched_protocol(layer) -> str:
 
 
 @pytest.mark.gpu_2
+def test_pull_walk_matches_main_pull_warps_bitwise():
+    """Compare the walk with the independent source-major dispatch on every rank."""
+    import torch
+    import torch.distributed as dist
+
+    rank, world = _init_distributed()
+    problem = V41_FLASH
+    weights = _make_weights(problem.experts // world, seed=1931 + rank, problem=problem)
+    args = dict(rank=rank, world=world, quantize_input=False, problem=problem, **FENCE)
+    layers = []
+    try:
+        walk = _layer(TACTIC_CAPACITY, _prequantized_pack(weights), **args)
+        layers.append(walk)
+        reference = _layer(
+            TACTIC_CAPACITY,
+            None,
+            transformed=walk._transformed,
+            knobs=PULL_WARP_KNOBS,
+            **args,
+        )
+        layers.append(reference)
+        for rows in (TACTIC_FENCE, TACTIC_CAPACITY):
+            for skewed in (False, True):
+                batch = _make_batch(
+                    rows - rank % 2,
+                    seed=rows + rank,
+                    problem=problem,
+                    perfect=None if skewed else (rank, world),
+                    skewed=skewed,
+                    holes=skewed,
+                )
+                t = _runtime_tensors(batch, rows)
+                expected = reference.forward(t)
+                actual = walk.forward(t)
+                comm = walk._ensure_workspace()._launched.kernel.token_comm
+                ref_comm = reference._ensure_workspace()._launched.kernel.token_comm
+                assert comm.pull_walks and comm.exchange_cta_count > 1
+                assert not ref_comm.pull_walks and ref_comm.main_pull_warps == 4
+                _assert_all_ranks(
+                    _bitwise(actual, expected),
+                    dist.group.WORLD,
+                    f"pull walk differs from main pull warps: {rows=}, {skewed=}",
+                )
+    finally:
+        torch.cuda.synchronize()
+        for layer in reversed(layers):
+            layer.destroy()
+        dist.barrier()
+
+
+@pytest.mark.gpu_2
 @pytest.mark.parametrize("first", ["sentinel", "fence"])
 def test_runtime_tactic_switching(request, first):
     """One workspace switches protocols call by call, eagerly and in CUDA graph replays.

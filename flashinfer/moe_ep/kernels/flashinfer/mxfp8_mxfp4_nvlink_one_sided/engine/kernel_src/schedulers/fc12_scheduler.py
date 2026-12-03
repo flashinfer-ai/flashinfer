@@ -178,7 +178,6 @@ class BlackwellFusedFc12Scheduler(SchedulerBase):
             "work_id_mode": str,
             "is_swap_ab": bool,
             "pipelined_groups": OptionalRequirement(bool),
-            "token_bounded_groups": OptionalRequirement(bool),
             "die_local_weights": OptionalRequirement(bool),
             "shared_expert_tiles": OptionalRequirement(Optional[SharedExpertTiles]),
             **_mixed_cga_impl_requirements(),
@@ -200,7 +199,6 @@ class BlackwellFusedFc12Scheduler(SchedulerBase):
         self.work_id_mode: WorkIdAcquisitionMode = impl_desc["work_id_mode"]
         self.is_swap_ab = impl_desc["is_swap_ab"]
         self.pipelined_groups = impl_desc.get("pipelined_groups", False)
-        self.token_bounded_groups = impl_desc.get("token_bounded_groups", False)
         self.shared_expert_tiles = impl_desc.get("shared_expert_tiles")
         self.non_clc_mixed_cga_config = _make_non_clc_mixed_cga_config(impl_desc)
         self.launch_cluster_cnt_merge_as_preferred = (
@@ -306,10 +304,6 @@ class BlackwellFusedFc12Scheduler(SchedulerBase):
             raise ValueError("group_hint must be positive.")
         if not isinstance(self.pipelined_groups, bool):
             raise TypeError("pipelined_groups must be a bool.")
-        if not isinstance(self.token_bounded_groups, bool):
-            raise TypeError("token_bounded_groups must be a bool.")
-        if self.token_bounded_groups and not self.pipelined_groups:
-            raise ValueError("token_bounded_groups requires pipelined_groups.")
         if self.token_padding_block <= 0:
             raise ValueError("token_padding_block must be positive.")
         if self.sf_padding_block <= 0:
@@ -469,7 +463,6 @@ class BlackwellFusedFc12Scheduler(SchedulerBase):
                 expert_token_prefix_sum=expert_token_prefix_sum,
                 cache_token_counts=cache_token_counts,
                 pipelined_groups=self.pipelined_groups,
-                token_bounded_groups=self.token_bounded_groups,
             )
             for _ in range(2 if self.die_local_weights else 1)
         ]
@@ -964,7 +957,6 @@ class BlackwellFusedFc12Scheduler(SchedulerBase):
             "work_id_mode",
             "is_swap_ab",
             "pipelined_groups",
-            "token_bounded_groups",
             "launch_cluster_cnt_merge_as_preferred",
             "non_clc_mixed_cga_config",
             "mapping_cta_tile_shape_mnk",

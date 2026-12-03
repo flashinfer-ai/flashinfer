@@ -371,7 +371,6 @@ class _Fc12PipelineCursorState:
         fc2_group_end: Int32,
         segment_start: Int32,
         segment_end: Int32,
-        total_fc1_tiles: Int32,
         fc1_cursor: "_PhaseFc12CursorState",
         fc2_cursor: "_PhaseFc12CursorState",
     ) -> None:
@@ -384,7 +383,6 @@ class _Fc12PipelineCursorState:
         self.fc2_group_end = fc2_group_end
         self.segment_start = segment_start
         self.segment_end = segment_end
-        self.total_fc1_tiles = total_fc1_tiles
         self.fc1_cursor = fc1_cursor
         self.fc2_cursor = fc2_cursor
 
@@ -399,7 +397,6 @@ class _Fc12PipelineCursorState:
             self.fc2_group_end,
             self.segment_start,
             self.segment_end,
-            self.total_fc1_tiles,
         )
 
     def __extract_mlir_values__(self) -> List[ir.Value]:
@@ -454,7 +451,6 @@ class Fc12TaskMappingState:
         num_fc1_intermediate_blocks,
         num_fc2_hidden_blocks,
         token_count_cache: Optional[Tuple[Int32, ...]] = None,
-        token_bounded_groups: bool = False,
     ) -> None:
         self.expert_count = expert_count
         self.mapping_cta_tile_shape_mnk = mapping_cta_tile_shape_mnk
@@ -469,7 +465,6 @@ class Fc12TaskMappingState:
         self.num_fc1_intermediate_blocks = num_fc1_intermediate_blocks
         self.num_fc2_hidden_blocks = num_fc2_hidden_blocks
         self.token_count_cache = token_count_cache
-        self.token_bounded_groups = token_bounded_groups
 
     @property
     def mapping_cluster_tile_m(self) -> int:
@@ -525,7 +520,6 @@ class Fc12TaskMappingState:
             mapping_cta_tile_shape_mnk=self.mapping_cta_tile_shape_mnk,
             mapping_cluster_shape_mn=self.mapping_cluster_shape_mn,
             group_hint=self.group_hint,
-            token_bounded_groups=self.token_bounded_groups,
             token_padding_block=self.token_padding_block,
             sf_padding_block=self.sf_padding_block,
             is_swap_ab=self.is_swap_ab,
@@ -571,7 +565,6 @@ def create_fc12_task_mapping_state(
     expert_token_prefix_sum: Optional[cute.Tensor],
     cache_token_counts: bool = False,
     pipelined_groups: bool = False,
-    token_bounded_groups: bool = False,
 ) -> Fc12TaskMappingState:
     """Create the register-resident state for one CTA's FC12 mapper.
 
@@ -607,7 +600,6 @@ def create_fc12_task_mapping_state(
             mapping_cta_tile_shape_mnk=mapping_cta_tile_shape_mnk,
             mapping_cluster_shape_mn=mapping_cluster_shape_mn,
             group_hint=group_hint,
-            token_bounded_groups=token_bounded_groups,
             token_padding_block=token_padding_block,
             sf_padding_block=sf_padding_block,
             is_swap_ab=is_swap_ab,
@@ -623,7 +615,6 @@ def create_fc12_task_mapping_state(
                 fc2_group_end=Int32(0),
                 segment_start=Int32(0),
                 segment_end=Int32(0),
-                total_fc1_tiles=Int32(-1),
                 fc1_cursor=_make_phase_cursor(num_fc1_intermediate_blocks),
                 fc2_cursor=_make_phase_cursor(num_fc2_hidden_blocks),
             ),
@@ -1371,32 +1362,16 @@ def _advance_pipeline_segment(
     cursor.fc2_lag_end = cursor.fc2_group_end
     cursor.fc1_group_begin = cursor.fc1_group_end
     cursor.group_first_expert = cursor.group_last_expert_exclusive
-    if cutlass.const_expr(mapping_state.token_bounded_groups):
-        if cursor.total_fc1_tiles < Int32(0):
-            cursor.total_fc1_tiles, _ = count_fc12_tiles_from_sizes(mapping_state)
-        blocks_fc1 = mapping_state.num_fc1_intermediate_blocks
-        blocks_fc2 = mapping_state.num_fc2_hidden_blocks
-        # Split only between token blocks: FC2 still follows every producer it reads.
-        group_tiles = (
-            (mapping_state.group_hint + blocks_fc1 - 1) // blocks_fc1 * blocks_fc1
+    iket.range_push("scheduler.group_scan")
+    (cursor.group_last_expert_exclusive, cursor.fc1_group_end, cursor.fc2_group_end) = (
+        _build_group_range(
+            mapping_state,
+            cursor.group_first_expert,
+            cursor.fc1_group_begin,
+            cursor.fc2_lag_end,
         )
-        cursor.fc1_group_end = cutlass.min(
-            cursor.fc1_group_begin + Int32(group_tiles), cursor.total_fc1_tiles
-        )
-        cursor.fc2_group_end = cursor.fc1_group_end // Int32(blocks_fc1) * Int32(blocks_fc2)
-        if cursor.fc1_group_end == cursor.total_fc1_tiles:
-            cursor.group_last_expert_exclusive = Int32(mapping_state.expert_count)
-    else:
-        iket.range_push("scheduler.group_scan")
-        (cursor.group_last_expert_exclusive, cursor.fc1_group_end, cursor.fc2_group_end) = (
-            _build_group_range(
-                mapping_state,
-                cursor.group_first_expert,
-                cursor.fc1_group_begin,
-                cursor.fc2_lag_end,
-            )
-        )
-        iket.range_pop()
+    )
+    iket.range_pop()
     cursor.segment_start = cursor.segment_end
     cursor.segment_end = (
         cursor.segment_start
@@ -1603,44 +1578,6 @@ def _decode_pipeline_phase_tile(
 
 
 @cute.jit
-def _seek_token_pipeline_segment(
-    linear_work_id: Int32,
-    mapping_state: Fc12TaskMappingState,
-) -> _Fc12PipelineCursorState:
-    cursor = mapping_state.cursor_state
-    if cursor.total_fc1_tiles < Int32(0):
-        cursor.total_fc1_tiles, _ = count_fc12_tiles_from_sizes(mapping_state)
-    blocks_fc1 = mapping_state.num_fc1_intermediate_blocks
-    blocks_fc2 = mapping_state.num_fc2_hidden_blocks
-    group_blocks = (mapping_state.group_hint + blocks_fc1 - 1) // blocks_fc1
-    group_fc1 = group_blocks * blocks_fc1
-    group_fc2 = group_blocks * blocks_fc2
-    total_fc1 = cursor.total_fc1_tiles
-    total_fc2 = total_fc1 // Int32(blocks_fc1) * Int32(blocks_fc2)
-    num_groups = (total_fc1 + Int32(group_fc1 - 1)) // Int32(group_fc1)
-    tail_start = total_fc1 + cutlass.max(num_groups - Int32(1), Int32(0)) * Int32(
-        group_fc2
-    )
-    group = Int32(0)
-    if linear_work_id >= tail_start:
-        group = num_groups
-    elif linear_work_id >= Int32(group_fc1):
-        group = Int32(1) + (linear_work_id - Int32(group_fc1)) // Int32(
-            group_fc1 + group_fc2
-        )
-    cursor.fc1_group_begin = cutlass.min(group * Int32(group_fc1), total_fc1)
-    cursor.fc1_group_end = cutlass.min(
-        cursor.fc1_group_begin + Int32(group_fc1), total_fc1
-    )
-    cursor.fc2_lag_begin = cutlass.max(group - Int32(1), Int32(0)) * Int32(group_fc2)
-    cursor.fc2_lag_end = cutlass.min(group * Int32(group_fc2), total_fc2)
-    cursor.fc2_group_end = cursor.fc1_group_end // Int32(blocks_fc1) * Int32(blocks_fc2)
-    cursor.segment_start = cursor.fc1_group_begin + cursor.fc2_lag_begin
-    cursor.segment_end = cursor.fc1_group_end + cursor.fc2_lag_end
-    return cursor
-
-
-@cute.jit
 def map_fc12_pipelined_work_id(
     linear_work_id: Int32,
     cta_id_in_mapping_cluster: cute.Coord,
@@ -1663,58 +1600,25 @@ def map_fc12_pipelined_work_id(
     cursor = mapping_state.cursor_state
     work_tile = make_fc12_done_tile(mapping_state.is_swap_ab)
 
-    if cutlass.const_expr(mapping_state.token_bounded_groups):
-        if linear_work_id >= cursor.segment_end:
-            mapping_state.cursor_state = _seek_token_pipeline_segment(
-                linear_work_id, mapping_state
-            )
-    else:
+    segment_end = cursor.segment_end
+    more_segments = (
+        cursor.group_last_expert_exclusive < Int32(mapping_state.expert_count)
+    ) | (cursor.fc2_group_end > cursor.fc2_lag_end)
+    while linear_work_id >= segment_end and more_segments:
+        mapping_state.cursor_state = _advance_pipeline_segment(mapping_state)
+        cursor = mapping_state.cursor_state
         segment_end = cursor.segment_end
         more_segments = (
             cursor.group_last_expert_exclusive < Int32(mapping_state.expert_count)
         ) | (cursor.fc2_group_end > cursor.fc2_lag_end)
-        while linear_work_id >= segment_end and more_segments:
-            mapping_state.cursor_state = _advance_pipeline_segment(mapping_state)
-            cursor = mapping_state.cursor_state
-            segment_end = cursor.segment_end
-            more_segments = (
-                cursor.group_last_expert_exclusive < Int32(mapping_state.expert_count)
-            ) | (cursor.fc2_group_end > cursor.fc2_lag_end)
     cursor = mapping_state.cursor_state
 
     if linear_work_id < cursor.segment_end:
         position = linear_work_id - cursor.segment_start
         fc2_tiles = cursor.fc2_lag_end - cursor.fc2_lag_begin
         segment_tiles = fc2_tiles + cursor.fc1_group_end - cursor.fc1_group_begin
-        fc2_before = Int32(0)
-        fc2_through = Int32(0)
-        if cutlass.const_expr(mapping_state.token_bounded_groups):
-            blocks_fc1 = mapping_state.num_fc1_intermediate_blocks
-            blocks_fc2 = mapping_state.num_fc2_hidden_blocks
-            group_fc1 = (
-                (mapping_state.group_hint + blocks_fc1 - 1) // blocks_fc1 * blocks_fc1
-            )
-            fc1_tiles = cursor.fc1_group_end - cursor.fc1_group_begin
-            if fc1_tiles == Int32(0):
-                fc2_before = position
-                fc2_through = position + Int32(1)
-            elif fc2_tiles > Int32(0):
-                if fc1_tiles == Int32(group_fc1):
-                    # Full segments have a compile-time FC1:FC2 ratio.
-                    fc2_before = (
-                        position * Int32(blocks_fc2) // Int32(blocks_fc1 + blocks_fc2)
-                    )
-                    fc2_through = (
-                        (position + Int32(1))
-                        * Int32(blocks_fc2)
-                        // Int32(blocks_fc1 + blocks_fc2)
-                    )
-                else:
-                    fc2_before = position * fc2_tiles // segment_tiles
-                    fc2_through = (position + Int32(1)) * fc2_tiles // segment_tiles
-        else:
-            fc2_before = position * fc2_tiles // segment_tiles
-            fc2_through = (position + Int32(1)) * fc2_tiles // segment_tiles
+        fc2_before = position * fc2_tiles // segment_tiles
+        fc2_through = (position + Int32(1)) * fc2_tiles // segment_tiles
         fc1_cursor = cursor.fc1_cursor
         fc2_cursor = cursor.fc2_cursor
         if fc2_through > fc2_before:

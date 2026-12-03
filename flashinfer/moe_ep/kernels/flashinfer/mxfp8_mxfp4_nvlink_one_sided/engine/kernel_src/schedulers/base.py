@@ -118,7 +118,6 @@ class SchedulerBase(KernelComponent):
         self.num_scheduler_consumer_threads = impl_desc[
             "num_scheduler_consumer_threads"
         ]
-        self.skip_follower_mma = bool(impl_desc.get("skip_follower_mma", False))
         if self.num_scheduler_consumer_threads <= 0:
             raise ValueError("num_scheduler_consumer_threads must be positive.")
 
@@ -150,15 +149,11 @@ class SchedulerBase(KernelComponent):
         self, smem_workspace: SmemWorkspace, smem_base: cute.Pointer
     ) -> None:
         """Create CTA-lifetime scheduler pipelines and transport state."""
-        threads = self.num_scheduler_consumer_threads
-        if cutlass.const_expr(self.skip_follower_mma):
-            local_rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
-            threads = cutlass.Int32(threads) - (local_rank % 2) * cutlass.Int32(32)
         self._pipeline = pipeline.PipelineAsync.create(
             num_stages=self.num_scheduler_stages,
             producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 32),
             consumer_group=pipeline.CooperativeGroup(
-                pipeline.Agent.Thread, threads
+                pipeline.Agent.Thread, self.num_scheduler_consumer_threads
             ),
             barrier_storage=smem_workspace.ptr(
                 self.pipeline_mbarriers_region, smem_base
@@ -211,7 +206,6 @@ class SchedulerBase(KernelComponent):
             )
         result = type(self).__new__(type(self))
         result.num_scheduler_consumer_threads = self.num_scheduler_consumer_threads
-        result.skip_follower_mma = self.skip_follower_mma
         result.work_tile_type = self.work_tile_type
         result._pipeline = self._pipeline
         result._smem_buffer = self._smem_buffer

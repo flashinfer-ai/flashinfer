@@ -380,9 +380,6 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             "comm_pull_depth": OptionalRequirement(int),
             "comm_pull_chunk_rows": OptionalRequirement(int),
             "comm_pull_lead_rows": OptionalRequirement(int),
-            "comm_pull_overlap_claims": OptionalRequirement(bool),
-            "interleave_source_chunks": OptionalRequirement(bool),
-            "source_stripes_per_chunk": OptionalRequirement(int),
             "comm_exchange_ctas": OptionalRequirement(int),
             "pull_warps": OptionalRequirement(int),
             "gather_b_warps": OptionalRequirement(int),
@@ -702,15 +699,6 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         # shared expert's entry head, which every cluster claims one tile at a time.
         self.shared_entry_head = bool(self.shared_expert and self.shared_expert_entry)
         self.claim_gate_compiled = self.lazy_claims or self.shared_entry_head
-        self.resident_pool = (
-            self.max_tokens_per_rank == 8192 and self.world_size == 8
-            and self.hidden_size == 5120 and self.expert_count == 384 and self.topk == 6
-            and self.use_2cta_instrs and self.cluster_shape_mn == (2, 1)
-            and self.cta_tile_n == 240 and self.schedule_mode == "grouped"
-            and self.dispatch_protocol == "pull" and self.combine_protocol == "counter"
-            and self.fc1_token_pool and not self.pull_warps and bool(self.shared_expert)
-            and impl_desc.get("interleave_source_chunks", False)
-        )
         token_comm_impl_desc = ImplDesc(
             {
                 **impl_desc,
@@ -718,7 +706,6 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 "refine_participant_groups": self.refine_participant_groups,
                 "dispatch_protocol": self.dispatch_protocol,
                 "pull_warps": self.pull_warps,
-                "pool_assist_ctas": self.promised_launchable_sm_count if self.resident_pool else 0,
                 **(
                     {
                         "shared_expert_rows": (
@@ -763,7 +750,6 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             else self.active_gather_b_warp_count
         )
         self.scheduler_consumer_thread_count = (7 + gather_consumer_warps) * 32
-        self.skip_follower_mma = self.resident_pool
         self._validate_communication_geometry()
         # The counter combine publishes this rank's finished pushes with one
         # signal to every rank from the grid's last CTA.
@@ -801,7 +787,6 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
                 "is_swap_ab": True,
                 "max_tokens": self.max_routed_rows,
                 "num_scheduler_consumer_threads": self.scheduler_consumer_thread_count,
-                "skip_follower_mma": self.skip_follower_mma,
                 "gather_b_warps": self.active_gather_b_warp_count,
                 "fc1_token_pool_bounded": self.token_pool_capacity > 0,
                 # The walk writes each route's index lists as it fetches the route
@@ -1540,11 +1525,6 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         epilogue.register_smem_regions(smem_workspace)
         if self.claim_gate_compiled:
             smem_workspace.register_mbarrier(self.claim_gate_region, 1)
-        if self.resident_pool:
-            row = self.token_comm.plain_activation_row_elements
-            smem_workspace.register_mbarrier("resident_row_barriers", 2)
-            smem_workspace.register_tensor("resident_row_ring", self.token_comm.activation_dtype,
-                                           (2, row), stride=(row, 1), byte_alignment=128)
         fixed_component_bytes = smem_workspace.estimate_total_bytes()
         alignment_shift_bytes = max(
             region.byte_alignment for region in smem_workspace.regions()
@@ -1609,10 +1589,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             f"inst{instruction}_{self.mma_k_mode}_tile{tile}_"
             f"cluster{cluster}_{'2cta' if self.use_2cta_instrs else '1cta'}_"
             f"sched{self.schedule_mode}{'pipelined' if self.scheduler.pipelined_groups else ''}_hint{self.hint}_"
-            f"{'tokengroups_' if self.scheduler.token_bounded_groups else ''}"
             f"pad{self.token_padding_block}x{self.sf_padding_block}_"
             f"work{self.work_id_mode}_"
-            f"{'residentpooltma6_' if self.resident_pool else ''}"
             f"fc2store{'ublk' if self.epilogue.fc2_use_ublk else 'stg'}_"
             f"{'tokenpool' if self.fc1_token_pool else f'gatherwarps{self.active_gather_b_warp_count}'}"
             f"{f'gatherwarps{self.active_gather_b_warp_count}' if self.token_pool_capacity else ''}_"
@@ -2338,7 +2316,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         pull_activation = None
         pull_activation_sf = None
         staging_peer_rank_ptr_mapper = None
-        if cutlass.const_expr(self.pull_warps > 0 or self.reduce_topk_in_kernel or self.resident_pool):
+        if cutlass.const_expr(self.pull_warps > 0 or self.reduce_topk_in_kernel):
             if cutlass.const_expr(staging_peer_rank_ptr_mapper_host is None):
                 raise ValueError(
                     "The pull warps and the in-kernel top-k reduce require the staging allocation's peer offsets."
@@ -2346,7 +2324,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             staging_peer_rank_ptr_mapper = (
                 staging_peer_rank_ptr_mapper_host.make_device_object()
             )
-        if cutlass.const_expr(self.pull_warps > 0 or self.resident_pool):
+        if cutlass.const_expr(self.pull_warps > 0):
             pull_activation = activation
             pull_activation_sf = activation_sf
 
@@ -3684,48 +3662,25 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
         if warp_idx == self.mma_warp_id:
             cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
             iket.range_push("genphase.mma")
-            run_issuer = True
-            if cutlass.const_expr(self.skip_follower_mma):
-                run_issuer = config.mainloop.is_leader_cta
-            if run_issuer:
-                sched_consumer = scheduler.make_consumer()
-                if cutlass.const_expr(config.mainloop.uses_asymmetric_ab_stages):
-                    config.mainloop.run_mma_asymmetric(
-                        tmem_allocator=tmem_allocator,
-                        weight_pipeline=ab_pipeline,
-                        weight_pipeline_state=mma_pipeline_state,
-                        token_pipeline=token_pipeline,
-                        token_pipeline_state=mma_token_pipeline_state,
-                        acc_pipeline=acc_pipeline,
-                        sched_consumer=sched_consumer,
-                    )
-                else:
-                    config.mainloop.run_mma(
-                        tmem_allocator=tmem_allocator,
-                        ab_pipeline=ab_pipeline,
-                        ab_pipeline_state=mma_pipeline_state,
-                        acc_pipeline=acc_pipeline,
-                        sched_consumer=sched_consumer,
-                    )
-            else:
-                # Allocation rendezvous still includes this warp. The accumulator
-                # tail is leader-only in the installed two-CTA PipelineUmmaAsync.
-                barrier_sync_unaligned(
-                    config.mainloop.tmem_allocation_barrier_id,
-                    32 * (1 + config.mainloop.num_accumulator_consumer_warps_per_cta),
+            sched_consumer = scheduler.make_consumer()
+            if cutlass.const_expr(config.mainloop.uses_asymmetric_ab_stages):
+                config.mainloop.run_mma_asymmetric(
+                    tmem_allocator=tmem_allocator,
+                    weight_pipeline=ab_pipeline,
+                    weight_pipeline_state=mma_pipeline_state,
+                    token_pipeline=token_pipeline,
+                    token_pipeline_state=mma_token_pipeline_state,
+                    acc_pipeline=acc_pipeline,
+                    sched_consumer=sched_consumer,
                 )
-                tmem_allocator.retrieve_ptr(self.acc_dtype)
-                if cutlass.const_expr(self.resident_pool):
-                    self.token_comm.assist_pool(
-                        self._device_workspace, thread_idx % Int32(32), linear_cta_idx,
-                        pull_activation.iterator.toint(), pull_activation_sf.iterator.toint(),
-                        staging_peer_rank_ptr_mapper,
-                        config.smem_workspace.tensor("resident_row_ring", smem_base),
-                        config.smem_workspace.ptr("resident_row_barriers", smem_base),
-                    )
-                acc_pipeline.producer_tail(pipeline.make_pipeline_state(
-                    pipeline.PipelineUserType.Producer, config.mainloop.num_accumulator_pipeline_stages
-                ))
+            else:
+                config.mainloop.run_mma(
+                    tmem_allocator=tmem_allocator,
+                    ab_pipeline=ab_pipeline,
+                    ab_pipeline_state=mma_pipeline_state,
+                    acc_pipeline=acc_pipeline,
+                    sched_consumer=sched_consumer,
+                )
             iket.range_pop()
 
         if warp_idx < len(self.epilogue_warp_ids):
