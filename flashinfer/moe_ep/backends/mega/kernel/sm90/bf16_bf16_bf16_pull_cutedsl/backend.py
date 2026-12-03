@@ -128,6 +128,7 @@ class Sm90PullBf16MegaKernelBackend(MegaKernelBackend):
             weights,
             intermediate_size=self._kernel_config.intermediate_size,
             hidden_size=fleet_params.token_hidden_size,
+            fc1_weight_layout=self._kernel_config.fc1_weight_layout,
         )
 
     def validate_transformed_weights(
@@ -178,6 +179,11 @@ class Sm90PullBf16MegaKernelBackend(MegaKernelBackend):
             fold_producer_warps=k.fold_producer_warps,
             generate_c=k.generate_c,
             tail_split_pairs=k.tail_split_pairs,
+            deterministic=k.deterministic,
+            rank_dedup=k.rank_dedup,
+            rank_return_dtype=k.rank_return_dtype,
+            rank_source_stripe_rows=k.rank_source_stripe_rows,
+            fc1_weight_layout=k.fc1_weight_layout,
         )
 
     def validate_forward(
@@ -314,5 +320,10 @@ class Sm90PullBf16MegaKernelBackend(MegaKernelBackend):
             k.fold_producer_warps,
             k.generate_c,
             k.tail_split_pairs,
+            k.deterministic,
+            k.rank_dedup,
+            k.rank_return_dtype,
+            k.rank_source_stripe_rows,
+            k.fc1_weight_layout,
             knobs_pool_key(k.knobs),
         )
