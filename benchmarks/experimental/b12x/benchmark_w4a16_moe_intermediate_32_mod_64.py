@@ -67,8 +67,10 @@ def _prepared_weights(
     )
 
 
-def _time_call_us(prepared, args, tokens: int, generator: torch.Generator) -> float:
+def _time_call_us(prepared, args, tokens: int) -> float:
     device = torch.device("cuda")
+    # Seed by token count so both intermediate sizes receive identical routes.
+    generator = torch.Generator(device="cuda").manual_seed(20261129 + tokens)
     x = (
         torch.randn(tokens, args.hidden, device=device, generator=generator) * 0.125
     ).to(torch.bfloat16)
@@ -151,8 +153,7 @@ def main() -> None:
             args.experts, args.hidden, size, torch.device("cuda"), generator
         )
         results[size] = {
-            tokens: _time_call_us(prepared, args, tokens, generator)
-            for tokens in args.tokens
+            tokens: _time_call_us(prepared, args, tokens) for tokens in args.tokens
         }
         del prepared
         torch.cuda.empty_cache()
