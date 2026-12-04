@@ -232,6 +232,123 @@ def test_pod_with_paged_kv_cache(
     )
 
 
+def _make_batch_pod(batch_size_p, batch_size_d, dtype):
+    num_qo_heads, num_kv_heads, head_dim, page_size = 32, 8, 128, 16
+    qo_len_p, kv_len_p, kv_len_d = 127, 1000, 300
+    pages_p = (kv_len_p + page_size - 1) // page_size
+    pages_d = (kv_len_d + page_size - 1) // page_size
+    num_pages = batch_size_p * pages_p + batch_size_d * pages_d
+    kv_cache = torch.randn(
+        num_pages, 2, page_size, num_kv_heads, head_dim, dtype=dtype, device="cuda"
+    )
+    perm = torch.randperm(num_pages, device="cuda").int()
+    i32 = dict(dtype=torch.int32, device="cuda")
+
+    wrapper = flashinfer.BatchPODWithPagedKVCacheWrapper(
+        torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda"), "NHD"
+    )
+    wrapper.plan(
+        torch.arange(batch_size_p + 1, **i32) * qo_len_p,
+        torch.arange(batch_size_p + 1, **i32) * pages_p,
+        perm[: batch_size_p * pages_p],
+        torch.full((batch_size_p,), (kv_len_p - 1) % page_size + 1, **i32),
+        torch.arange(batch_size_d + 1, **i32),
+        torch.arange(batch_size_d + 1, **i32) * pages_d,
+        perm[batch_size_p * pages_p :],
+        torch.full((batch_size_d,), (kv_len_d - 1) % page_size + 1, **i32),
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        page_size=page_size,
+        q_data_type=dtype,
+        kv_data_type=dtype,
+    )
+    q_p = torch.randn(
+        batch_size_p * qo_len_p, num_qo_heads, head_dim, dtype=dtype, device="cuda"
+    )
+    q_d = torch.randn(batch_size_d, num_qo_heads, head_dim, dtype=dtype, device="cuda")
+    return wrapper, q_p, q_d, kv_cache
+
+
+@pytest.mark.parametrize("batch_size_p", [1, 3])
+@pytest.mark.parametrize("batch_size_d", [1, 17])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("which", ["both", "p_only", "d_only"])
+def test_batch_pod_out_buffers(batch_size_p, batch_size_d, dtype, which):
+    torch.manual_seed(0)
+    wrapper, q_p, q_d, kv_cache = _make_batch_pod(batch_size_p, batch_size_d, dtype)
+    ref_p, ref_d = wrapper.run(q_p, kv_cache, q_d, kv_cache, causal_p=True)
+
+    # one caller-owned buffer with decode rows first and prefill rows after,
+    # like an inference engine's output tensor for a mixed batch
+    out = torch.zeros(
+        batch_size_d + q_p.size(0), q_p.size(1), q_p.size(2), dtype=dtype, device="cuda"
+    )
+    kw = {}
+    if which in ("both", "p_only"):
+        kw["out_p"] = out[batch_size_d:]
+    if which in ("both", "d_only"):
+        kw["out_d"] = out[:batch_size_d]
+    o_p, o_d = wrapper.run(q_p, kv_cache, q_d, kv_cache, causal_p=True, **kw)
+
+    if "out_p" in kw:
+        assert o_p.data_ptr() == kw["out_p"].data_ptr()
+    if "out_d" in kw:
+        assert o_d.data_ptr() == kw["out_d"].data_ptr()
+    assert torch.equal(o_p, ref_p)
+    assert torch.equal(o_d, ref_d)
+
+
+def test_batch_pod_out_buffers_return_lse_and_v_scale():
+    torch.manual_seed(0)
+    wrapper, q_p, q_d, kv_cache = _make_batch_pod(2, 9, torch.bfloat16)
+    (ref_p, ref_d), (ref_lse_p, ref_lse_d) = wrapper.run(
+        q_p, kv_cache, q_d, kv_cache, causal_p=True, return_lse=True, v_scale=0.5
+    )
+    out_p = torch.empty_like(q_p)
+    out_d = torch.empty_like(q_d)
+    (o_p, o_d), (lse_p, lse_d) = wrapper.run(
+        q_p,
+        kv_cache,
+        q_d,
+        kv_cache,
+        causal_p=True,
+        return_lse=True,
+        v_scale=0.5,
+        out_p=out_p,
+        out_d=out_d,
+    )
+    assert o_p.data_ptr() == out_p.data_ptr()
+    assert o_d.data_ptr() == out_d.data_ptr()
+    assert torch.equal(o_p, ref_p)
+    assert torch.equal(o_d, ref_d)  # v_scale applied in place on the given buffer
+    assert torch.equal(lse_p, ref_lse_p)
+    assert torch.equal(lse_d, ref_lse_d)
+
+
+def test_batch_pod_out_buffers_validation():
+    torch.manual_seed(0)
+    wrapper, q_p, q_d, kv_cache = _make_batch_pod(1, 4, torch.float16)
+
+    def run(**kw):
+        return wrapper.run(q_p, kv_cache, q_d, kv_cache, causal_p=True, **kw)
+
+    with pytest.raises(ValueError):  # wrong shape
+        run(out_p=torch.empty_like(q_p)[:-1])
+    with pytest.raises(ValueError):  # wrong dtype
+        run(out_d=torch.empty_like(q_d, dtype=torch.float32))
+    with pytest.raises(ValueError):  # wrong device
+        run(out_d=torch.empty_like(q_d, device="cpu"))
+    with pytest.raises(ValueError):  # not contiguous
+        bad = torch.empty(
+            q_d.size(0), q_d.size(2), q_d.size(1), dtype=q_d.dtype, device="cuda"
+        )
+        run(out_d=bad.transpose(1, 2))
+    with pytest.raises(ValueError):  # contiguous but not 16-byte aligned
+        flat = torch.empty(q_d.numel() + 1, dtype=q_d.dtype, device="cuda")
+        run(out_d=flat[1:].view(q_d.shape))
+
+
 if __name__ == "__main__":
     test_pod_with_paged_kv_cache(
         # Prefill params
