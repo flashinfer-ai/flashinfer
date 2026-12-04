@@ -86,7 +86,7 @@ template <>
 struct KvTraits<KvFormat::kBF16> {
   static constexpr uint32_t kChunks = kHeadDim / 8;
   static constexpr uint32_t kRowBytes = 16 * kChunks;
-  // Two 64-token stages would exceed the shared memory of SM86 and SM89.
+  // Two 64-token stages would exceed the shared memory of SM86, SM89 and SM12x.
   static constexpr uint32_t kTileTokens = 32;
   using PvType = nv_bfloat16;
 };
