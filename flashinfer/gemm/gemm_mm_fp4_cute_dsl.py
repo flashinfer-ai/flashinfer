@@ -185,6 +185,31 @@ def _blockscaled_kernel_disk_name(cache_key, batch_size, max_active_clusters):
     )
 
 
+def _mm_mxfp8_use_clc_scheduler(
+    mma_tiler_mn,
+    cluster_shape_mn,
+    kernel_m,
+    kernel_n,
+    split_k_slices,
+    max_active_clusters,
+):
+    """CLC scheduling only when the static scheduler would give a cluster more
+    than one tile: otherwise both give each cluster one tile, and the static one
+    skips the CLC round trips. The CLC grid launches every tile, so its N extent
+    must fit CUDA's grid.y limit. Split-K tactics use their own kernel."""
+    if split_k_slices > 1:
+        return False
+    cta_tile_m = mma_tiler_mn[0] // (2 if mma_tiler_mn[0] == 256 else 1)
+    cluster_m, cluster_n = cluster_shape_mn
+    ctas_m = (kernel_m + cta_tile_m - 1) // cta_tile_m
+    ctas_n = (kernel_n + mma_tiler_mn[1] - 1) // mma_tiler_mn[1]
+    clusters_m = (ctas_m + cluster_m - 1) // cluster_m
+    clusters_n = (ctas_n + cluster_n - 1) // cluster_n
+    if clusters_n * cluster_n > 65535:
+        return False
+    return clusters_m * clusters_n > max_active_clusters
+
+
 def _mm_mxfp8_cache_key(
     sf_vec_size,
     mma_tiler_mn,
@@ -194,6 +219,7 @@ def _mm_mxfp8_cache_key(
     enable_pdl,
     out_dtype,
     split_k_slices,
+    use_clc_scheduler,
 ):
     """In-memory and on-disk specialization key for SM100 mm_mxfp8."""
     return (
@@ -205,6 +231,7 @@ def _mm_mxfp8_cache_key(
         enable_pdl,
         out_dtype,
         split_k_slices,
+        use_clc_scheduler,
     )
 
 
@@ -219,6 +246,7 @@ def _mxfp8_blockscaled_kernel_disk_name(cache_key, batch_size, max_active_cluste
         enable_pdl,
         out_dtype,
         split_k_slices,
+        use_clc_scheduler,
     ) = cache_key
     dtype = str(out_dtype).removeprefix("torch.")
     return (
@@ -226,6 +254,7 @@ def _mxfp8_blockscaled_kernel_disk_name(cache_key, batch_size, max_active_cluste
         f"_c{cluster_shape_mn[0]}x{cluster_shape_mn[1]}"
         f"_swap{int(swap_ab)}_pf{int(use_prefetch)}"
         f"_pdl{int(enable_pdl)}_{dtype}_splitk{split_k_slices}"
+        f"_clc{int(use_clc_scheduler)}"
         f"_b{batch_size}_mac{max_active_clusters}"
     )
 
