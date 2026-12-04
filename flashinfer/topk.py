@@ -1004,8 +1004,10 @@ def top_k(
     """
     batch_size = input.size(0)
     device = input.device
-    if not 0 < k <= input.size(1):
-        raise ValueError(f"k must be in [1, {input.size(1)}], got {k}")
+    if not 0 <= k <= input.size(1):
+        raise ValueError(f"k must be in [0, {input.size(1)}], got {k}")
+    if k == 0:
+        return torch.topk(input, 0)
 
     algo = os.environ.get("FLASHINFER_TOPK_ALGO")
     clusters_eligible = can_use_clusters_topk(
