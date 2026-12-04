@@ -1023,10 +1023,12 @@ The raw megakernel config must be wrapped in `MegaConfig` — `MoEEpLayer` route
 `MegaConfig` → `MoEEpMegaLayer` → `create_mega_kernel(cfg)`, which looks up
 `cfg.kernel_name` in `_MEGA_KERNEL_REGISTRY`.
 
-## Sharing scratch between Rubin MegaMoE workspaces
+## Sharing scratch between MegaMoE workspaces
 
 Create a group to share scratch between fixed CuTe DSL plans on one layer.
-Each entry takes the same arguments as `create_workspace()`.
+Each entry takes the same arguments as `create_workspace()`. Blackwell unified
+inference and GenPhase require an EP group within one NVLink domain and the
+default separate output reduction. Rubin also supports inference and GenPhase.
 
 ```python
 small, full = layer.create_workspace_group([

@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from flashinfer import moe_ep
-from flashinfer.moe_ep.backends.mega.kernel.sm107 import shared_scratch
+from flashinfer.moe_ep.core.kernel import workspace_pool
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import comm
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.block_scaled import (
     Sm107BlockScaledSymmBuffer,
@@ -24,7 +24,7 @@ def _check_group_disagreement(layer, profiles, rank, monkeypatch):
         layer.create_workspace_group([first, second, second] if rank == 1 else profiles)
     with monkeypatch.context() as patch:
         if rank == 1:
-            patch.setattr(shared_scratch, "pooled_workspace_key_refcount", lambda _: 1)
+            patch.setattr(workspace_pool, "pooled_workspace_key_refcount", lambda _: 1)
         with pytest.raises(ValueError, match="EP ranks disagree on shared scratch"):
             layer.create_workspace_group(profiles)
     assert not layer._workspaces

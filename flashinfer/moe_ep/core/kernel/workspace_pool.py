@@ -79,6 +79,34 @@ def pooled_workspace_key_refcount(key: Tuple) -> int:
     return entry.refcount if entry is not None else 0
 
 
+def acquire_workspace_group(
+    key: Tuple,
+    allocate: Callable[[], tuple[Any, ...]],
+    *,
+    signature: Any,
+    world_size: int,
+    process_group: Any,
+) -> tuple[Any, ...]:
+    """Check the collective allocation order and acquire one reference per handle."""
+    if world_size > 1:
+        import torch.distributed as dist
+
+        from ..validation.common import MoEEpConfigError
+
+        proposal = (signature, pooled_workspace_key_refcount(key))
+        peers = [None] * world_size
+        dist.all_gather_object(peers, proposal, group=process_group)
+        if any(peer != proposal for peer in peers):
+            raise MoEEpConfigError(
+                "EP ranks disagree on shared scratch plans or workspace ownership"
+            )
+
+    workspaces = acquire_workspace(key, allocate)
+    for _ in workspaces[1:]:
+        acquire_workspace(key, allocate)
+    return workspaces
+
+
 def pooled_workspace_count() -> int:
     """Number of live pooled workspaces (introspection / tests)."""
     return len(_POOL)

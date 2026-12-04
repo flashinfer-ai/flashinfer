@@ -8,10 +8,7 @@ import torch
 
 from .....config import BootstrapConfig, FleetParams
 from .....core.kernel.base import MegaKernelBackend
-from .....core.kernel.workspace_pool import (
-    acquire_workspace,
-    pooled_workspace_key_refcount,
-)
+from .....core.kernel.workspace_pool import acquire_workspace_group
 from .....core.runtime.bootstrap import _resolve_local_device
 from .....core.validation.common import MoEEpConfigError
 from .....shims.sm107.cutedsl_megamoe import comm
@@ -41,6 +38,8 @@ def acquire_shared_scratch_group(
         device = torch.cuda.current_device()
         if _resolve_local_device(bootstrap) != device:
             raise MoEEpConfigError("scratch sharing requires the current device")
+        for kernel, fleet in plans:
+            kernel.validate_init(bootstrap, fleet)
         configs = tuple(kernel._resolved_config(fleet) for kernel, fleet in plans)
         # Reuse the same allocation for equivalent resolved plans even if the
         # layers reached them through different local knob settings.
@@ -64,27 +63,13 @@ def acquire_shared_scratch_group(
         prepare, world_size, group, phase="shared scratch plan validation"
     )
 
-    if world_size > 1:
-        import torch.distributed as dist
-
-        # Allocation and destruction must follow the same collective sequence.
-        # Local pool keys also contain rank, device and process group identity.
-        proposal = (
-            signature,
-            bootstrap.auto_bootstrap,
-            pooled_workspace_key_refcount(key),
-        )
-        peers = [None] * world_size
-        dist.all_gather_object(peers, proposal, group=group)
-        if any(peer != proposal for peer in peers):
-            raise MoEEpConfigError(
-                "EP ranks disagree on shared scratch plans or workspace ownership"
-            )
-
     def allocate():
         return Sm107BlockScaledSymmBuffer._allocate_shared_scratch_group(configs, group)
 
-    workspaces = acquire_workspace(key, allocate)
-    for _ in workspaces[1:]:
-        acquire_workspace(key, allocate)
-    return workspaces
+    return acquire_workspace_group(
+        key,
+        allocate,
+        signature=(signature, bootstrap.auto_bootstrap),
+        world_size=world_size,
+        process_group=group,
+    )

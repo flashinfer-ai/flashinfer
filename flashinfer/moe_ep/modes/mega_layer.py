@@ -267,6 +267,7 @@ class MoEEpMegaLayer(nn.Module):
             knobs=knobs,
             kernel_variant=kernel_variant,
         )
+        kernel.validate_init(self._bootstrap, fleet_params)
         if is_default and self._workspace is not None and not automatic:
             # Transfer the lazy default's pooled reference to the explicit handle.
             backend_workspace = self._workspace
@@ -280,7 +281,7 @@ class MoEEpMegaLayer(nn.Module):
     def create_workspace_group(
         self, profiles: Sequence[dict[str, Any]]
     ) -> tuple[MoEEpMegaWorkspace, ...]:
-        """Allocate fixed Rubin workspaces with one rank-local scratch allocation.
+        """Allocate fixed MegaMoE workspaces with one rank-local scratch allocation.
 
         Each profile is a dictionary of :meth:`create_workspace` arguments.
         Call on all EP ranks with the same profile order before capture.
@@ -289,10 +290,6 @@ class MoEEpMegaLayer(nn.Module):
         """
         if self._destroyed:
             raise MoEEpConfigError("MegaMoE layer has been destroyed")
-        from ..backends.mega.kernel.sm107.shared_scratch import (
-            acquire_shared_scratch_group,
-        )
-
         requests = []
 
         def prepare_plans():
@@ -313,9 +310,23 @@ class MoEEpMegaLayer(nn.Module):
                 requests.append(request)
             return tuple((kernel, fleet) for fleet, kernel, _, _ in requests)
 
-        workspaces = acquire_shared_scratch_group(
-            self._kernel, self._bootstrap, prepare_plans
-        )
+        workspaces: tuple[Any, ...]
+        if torch.cuda.get_device_capability() in ((10, 0), (10, 3)):
+            from ..backends.mega.kernel.sm100.shared_scratch import (
+                acquire_shared_scratch_group,
+            )
+
+            workspaces = acquire_shared_scratch_group(
+                self._kernel, self._bootstrap, prepare_plans
+            )
+        else:
+            from ..backends.mega.kernel.sm107.shared_scratch import (
+                acquire_shared_scratch_group as acquire_rubin_group,
+            )
+
+            workspaces = acquire_rubin_group(
+                self._kernel, self._bootstrap, prepare_plans
+            )
         return tuple(
             self._register_workspace(
                 fleet, kernel, workspace, is_default, scratch_group=workspaces
@@ -414,7 +425,6 @@ class MoEEpMegaLayer(nn.Module):
             max_tokens_per_rank=max_tokens_per_rank,
             tuning_live_tokens=live_tokens,
         )
-        kernel.validate_init(self._bootstrap, fleet_params)
         return fleet_params, kernel, is_default_profile, automatic
 
     def _register_workspace(
