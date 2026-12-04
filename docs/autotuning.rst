@@ -440,7 +440,7 @@ Context manager for autotuning with optional file-based caching.
      - ``None``
      - No
      - No
-     - No-op (default behavior)
+     - No-op
 
 Multi-Thread / Multi-Process Considerations
 --------------------------------------------

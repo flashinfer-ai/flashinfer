@@ -1341,7 +1341,7 @@ def sampling_from_logits(
     (``flashinfer/batch_invariant/README.md``): the inverse CDF over the canonical sum tree of the
     row's weights ``e_j = ex2.approx.ftz((x_j - m) log2(e))`` (the class ``lse.row`` behind
     :func:`log_probs`, so the drawn token's log-probability under :func:`log_probs` is the
-    probability it was drawn with), read at the fp32 uniform of a request-keyed stream: the row's
+    log of the probability it was drawn with), read at the fp32 uniform of a request-keyed stream: the row's
     key is ``(seed, offset)`` and the token is a function of the row's values, its seed and its
     offset alone -- never of its slot in the batch, the batch size or the configuration. The
     fingerprint is ``flashinfer.batch_invariant.fingerprint("sampling_from_logits", N=, dtype=)``.
