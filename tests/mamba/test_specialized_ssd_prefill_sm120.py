@@ -1443,6 +1443,287 @@ def test_strided_views_and_fp32_dt_bias(nheads):
     assert _rel_max(out2.view(t, nheads, HD), ref) <= REL_TOL
 
 
+def _projection_views(p, t, nheads):
+    """``p`` laid out as a model's mixer passes it: x / B / C are last-axis
+    slices of one ``[1, t, d_inner + 2 * ngroups * dstate]`` activation and dt
+    is the tail slice of the ``[1, t, 2 * d_inner + 2 * ngroups * dstate +
+    nheads]`` input projection.  Token-strided, each token's values packed."""
+    d_inner, gn = nheads * HD, NG * DS
+    xbc = torch.cat(
+        [p["x"].reshape(1, t, -1), p["B"].reshape(1, t, -1), p["C"].reshape(1, t, -1)],
+        dim=-1,
+    ).contiguous()
+    proj = torch.zeros(
+        1, t, 2 * d_inner + 2 * gn + nheads, dtype=torch.bfloat16, device=DEVICE
+    )
+    proj[..., -nheads:] = p["dt"]
+    views = dict(
+        x=xbc[..., :d_inner].view(1, t, nheads, HD),
+        B=xbc[..., d_inner : d_inner + gn].view(1, t, NG, DS),
+        C=xbc[..., d_inner + gn :].view(1, t, NG, DS),
+        dt=proj[..., -nheads:],
+    )
+    assert not any(v.is_contiguous() for v in views.values())
+    return views
+
+
+@requires_toolkit
+@pytest.mark.parametrize("nheads", [64, 128])
+@pytest.mark.parametrize(
+    "lengths", [(300,), (40,), (5, 0, 200, 129), (12416,)], ids=str
+)
+@pytest.mark.parametrize("states", [False, True])
+def test_projection_views_are_read_in_place(nheads, lengths, states, monkeypatch):
+    """Slices of a fused projection (token-strided, packed within a token)
+    with an fp32 dt_bias are read by the kernel directly: no input is copied,
+    and outputs and final states are bit for bit those of the same call on
+    contiguous copies."""
+    from flashinfer.mamba.specialized import ssd_prefill_sm120 as impl
+
+    _skip_unless_resident(nheads)
+    t = sum(lengths)
+    p = _make_inputs(t, nheads, seed=41)
+    p["dt_bias"] = p["dt_bias"].float() + 2.0**-12
+    packed = len(lengths) > 1
+    initial = (
+        _initial_states(len(lengths), nheads, torch.float32, seed=42)
+        if states
+        else None
+    )
+    ssd = _make_ssd(
+        nheads,
+        backend="specialized",
+        has_initial_states=states,
+        state_dtype=torch.float32,
+    )
+    cu = _cu(lengths) if packed else None
+
+    def call(x, dt, b, c):
+        return ssd.run(
+            x=x,
+            dt=dt,
+            A=p["A"],
+            B=b,
+            C=c,
+            D=p["D"],
+            dt_bias=p["dt_bias"],
+            dt_softplus=True,
+            initial_states=initial,
+            cu_seqlens=cu,
+            return_final_states=states,
+        )
+
+    base_out, base_states = call(
+        p["x"].view(1, t, nheads, HD),
+        p["dt"].view(1, t, nheads),
+        p["B"].view(1, t, NG, DS),
+        p["C"].view(1, t, NG, DS),
+    )
+    v = _projection_views(p, t, nheads)
+    before = impl.specialized_ssd_prefill_stats()
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            torch.Tensor, "contiguous", lambda *a, **k: pytest.fail("input copied")
+        )
+        out, final = call(v["x"], v["dt"], v["B"], v["C"])
+    after = impl.specialized_ssd_prefill_stats()
+    assert after["strided_input_dispatches"] == before["strided_input_dispatches"] + 1
+    assert after["strided_input_copies"] == before["strided_input_copies"]
+    assert after["fallback_dispatches"] == before["fallback_dispatches"]
+    assert torch.equal(out, base_out)
+    if states:
+        assert torch.equal(final, base_states)
+    else:
+        assert final is None and base_states is None
+    ref_y, ref_states = _reference_sequences(p, lengths, nheads, initial)
+    assert _rel_max(out.view(t, nheads, HD), ref_y) <= REL_TOL
+    if states:
+        assert _rel_max(final, ref_states) <= REL_TOL
+
+
+@requires_toolkit
+@pytest.mark.parametrize("nheads", [64, 128])
+def test_projection_views_large_step(nheads):
+    """The large-step replay path reads token-strided inputs in place too."""
+    from flashinfer.mamba.specialized import ssd_prefill_sm120 as impl
+
+    _skip_unless_resident(nheads)
+    lengths = (129, 70)
+    t = sum(lengths)
+    p = _make_inputs(t, nheads, seed=3)
+    for value in p.values():
+        value.zero_()
+    p["dt"][64] = 2.0**30
+    p["B"][:, :, 0] = 1.0
+    p["C"][:, :, 0] = 1.0
+    p["x"].fill_(2.0**-30)
+    p["A"].fill_(-1.0)
+    p["dt_bias"] = p["dt_bias"].float()
+    initial = torch.zeros(2, nheads, HD, DS, dtype=torch.float32, device=DEVICE)
+    initial[:, :, :, 0] = 0.25
+    ssd = _make_ssd(
+        nheads,
+        backend="specialized",
+        has_initial_states=True,
+        state_dtype=torch.float32,
+    )
+    v = _projection_views(p, t, nheads)
+    before = impl.specialized_ssd_prefill_stats()["strided_input_dispatches"]
+    out, finals = ssd.run(
+        x=v["x"],
+        dt=v["dt"],
+        A=p["A"],
+        B=v["B"],
+        C=v["C"],
+        D=p["D"],
+        dt_bias=p["dt_bias"],
+        dt_softplus=True,
+        initial_states=initial,
+        cu_seqlens=_cu(lengths),
+        return_final_states=True,
+    )
+    assert (
+        impl.specialized_ssd_prefill_stats()["strided_input_dispatches"] == before + 1
+    )
+    ref_y, ref_states = _reference_sequences(p, lengths, nheads, initial)
+    assert _rel_max(out.view(t, nheads, HD), ref_y) <= REL_TOL
+    assert _rel_max(finals, ref_states) <= REL_TOL
+
+
+def _projection_graph_worker(device, nh):
+    from flashinfer.mamba import specialized_ssd_prefill_warmup
+    from flashinfer.mamba.specialized import ssd_prefill_sm120 as impl
+
+    torch.cuda.set_device(device)
+    lengths = (130, 60, 194)
+    t = sum(lengths)
+    p = _make_inputs(t, nh, seed=9)
+    p["dt_bias"] = p["dt_bias"].float()
+    v = _projection_views(p, t, nh)
+    initial = _initial_states(len(lengths), nh, torch.float32, seed=10)
+    ssd = _make_ssd(nh, has_initial_states=True, state_dtype=torch.float32)
+    cu = _cu(lengths)
+
+    def call():
+        return ssd.run(
+            x=v["x"],
+            dt=v["dt"],
+            A=p["A"],
+            B=v["B"],
+            C=v["C"],
+            D=p["D"],
+            dt_bias=p["dt_bias"],
+            dt_softplus=True,
+            initial_states=initial,
+            cu_seqlens=cu,
+            return_final_states=True,
+        )
+
+    # The entry that reads strided inputs has its own first-call setup: a
+    # process that has only run the contiguous entries does not dispatch it
+    # under capture, and warmup() covers it.
+    ssd.run(
+        x=p["x"].view(1, t, nh, HD),
+        dt=p["dt"].view(1, t, nh),
+        A=p["A"],
+        B=p["B"].view(1, t, NG, DS),
+        C=p["C"].view(1, t, NG, DS),
+        D=p["D"],
+        dt_bias=p["dt_bias"],
+        dt_softplus=True,
+        initial_states=initial,
+        cu_seqlens=cu,
+        return_final_states=True,
+    )
+    torch.cuda.synchronize()
+    refused = impl.specialized_ssd_prefill_stats()["fallback_reasons"]
+    graph = torch.cuda.CUDAGraph()
+    with (
+        pytest.raises(NotImplementedError, match="capture_unwarmed"),
+        torch.cuda.graph(graph),
+    ):
+        call()
+    assert (
+        impl.specialized_ssd_prefill_stats()["fallback_reasons"]["capture_unwarmed"]
+        == refused.get("capture_unwarmed", 0) + 1
+    )
+    specialized_ssd_prefill_warmup(nh, device=device)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out, states = call()
+    for other in ((130, 60, 194), (1, 250, 133)):
+        cu.copy_(_cu(other))
+        initial.neg_()
+        out.fill_(float("nan"))
+        states.fill_(float("nan"))
+        graph.replay()
+        eager_out, eager_states = call()
+        assert torch.equal(out, eager_out)
+        assert torch.equal(states, eager_states)
+        ref_y, ref_states = _reference_sequences(p, other, nh, initial)
+        assert _rel_max(eager_out.view(t, nh, HD), ref_y) <= REL_TOL
+        assert _rel_max(eager_states, ref_states) <= REL_TOL
+
+
+@requires_toolkit
+@pytest.mark.parametrize("nh", [64, 128])
+def test_projection_views_graph_replay(nh):
+    import multiprocessing
+
+    _skip_unless_resident(nh)
+    child = multiprocessing.get_context("spawn").Process(
+        target=_projection_graph_worker, args=(torch.cuda.current_device(), nh)
+    )
+    child.start()
+    try:
+        child.join(timeout=600)
+        assert child.exitcode == 0, f"graph worker exit code: {child.exitcode}"
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join()
+
+
+@requires_toolkit
+@pytest.mark.parametrize("nheads", [64, 128])
+def test_unaligned_token_stride_is_copied(nheads):
+    """A view the kernel cannot read in place (here: a token stride that is
+    not a multiple of 16 bytes for x) is copied and gives the same bits."""
+    from flashinfer.mamba.specialized import ssd_prefill_sm120 as impl
+
+    _skip_unless_resident(nheads)
+    t = 200
+    p = _make_inputs(t, nheads, seed=43)
+    p["dt_bias"] = p["dt_bias"].float()
+    ssd = _make_ssd(nheads, backend="specialized")
+    wide = torch.zeros(t, nheads * HD + 3, dtype=torch.bfloat16, device=DEVICE)
+    wide[:, : nheads * HD] = p["x"].reshape(t, -1)
+    x = wide[:, : nheads * HD].view(1, t, nheads, HD)
+    assert not x.is_contiguous() and not impl._reads_in_place(x, True)
+
+    def call(xv):
+        out, _ = ssd.run(
+            x=xv,
+            dt=p["dt"].view(1, t, nheads),
+            A=p["A"],
+            B=p["B"].view(1, t, NG, DS),
+            C=p["C"].view(1, t, NG, DS),
+            D=p["D"],
+            dt_bias=p["dt_bias"],
+            dt_softplus=True,
+            return_final_states=False,
+        )
+        return out
+
+    base = call(p["x"].view(1, t, nheads, HD))
+    before = impl.specialized_ssd_prefill_stats()
+    out = call(x)
+    after = impl.specialized_ssd_prefill_stats()
+    assert after["strided_input_copies"] == before["strided_input_copies"] + 1
+    assert after["strided_input_dispatches"] == before["strided_input_dispatches"]
+    assert torch.equal(out, base)
+
+
 def _sequence_graph_worker(device, nh):
     from flashinfer.mamba import specialized_ssd_prefill_warmup
 

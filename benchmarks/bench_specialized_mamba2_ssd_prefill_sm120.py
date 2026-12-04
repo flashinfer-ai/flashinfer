@@ -16,11 +16,18 @@ Call forms (``--form``):
   packed   ``--seqs`` packed sequences of unequal length (``cu_seqlens``),
            initial states in and per-sequence final states out; the reference
            takes the ``seq_idx`` / ``chunk_indices`` / ``chunk_offsets`` form
+  views    the packed form as a model's mixer calls it: ``x`` / ``B`` / ``C``
+           are last-axis slices of one ``[1, T, d_inner + 2 * ngroups *
+           dstate]`` activation, ``dt`` is the tail slice of the ``[1, T,
+           2 * d_inner + 2 * ngroups * dstate + nheads]`` input projection
+           (token-strided, each token's values contiguous), and ``dt_bias``
+           is fp32.  ``plain``, ``state`` and ``packed`` use separate
+           contiguous tensors and a bf16 ``dt_bias``.
 
 Usage (run from the repository root, on an SM120 GPU with a CUDA 13.3+ nvcc):
     python benchmarks/bench_specialized_mamba2_ssd_prefill_sm120.py
     python benchmarks/bench_specialized_mamba2_ssd_prefill_sm120.py \
-        --nheads 64 --lengths 128 8192 --form plain state packed --json out.json
+        --nheads 64 --lengths 128 8192 --form plain packed views --json out.json
 """
 
 import argparse
@@ -86,8 +93,106 @@ def varlen_metadata(lengths):
     return as_int(offsets), seq_idx.cuda(), as_int(indices), as_int(chunk_offsets)
 
 
+def projection_slices(xbc, proj, nheads):
+    """x, dt, B, C as slices of the fused activation and input projection."""
+    t = xbc.shape[1]
+    d_inner, gn = nheads * HD, NG * DS
+    return (
+        xbc[..., :d_inner].view(1, t, nheads, HD),
+        proj[..., -nheads:],
+        xbc[..., d_inner : d_inner + gn].view(1, t, NG, DS),
+        xbc[..., d_inner + gn :].view(1, t, NG, DS),
+    )
+
+
+def build_views(t, nheads, seqs, seed):
+    """The ``views`` form.  The arguments are the two wide buffers, so the
+    cold-L2 rotation clones the buffers and each call slices its own copy
+    (cloning a slice would hand both arms a contiguous tensor)."""
+    p = make_inputs(t, nheads, seed)
+    d_inner, gn = nheads * HD, NG * DS
+    xbc = torch.cat(
+        [p["x"].view(1, t, -1), p["B"].view(1, t, -1), p["C"].view(1, t, -1)], dim=-1
+    ).contiguous()
+    proj = torch.zeros(
+        1, t, 2 * d_inner + 2 * gn + nheads, dtype=torch.bfloat16, device="cuda"
+    )
+    proj[..., -nheads:] = p["dt"]
+    lengths = split_lengths(t, seqs)
+    cu, seq_idx, chunk_indices, chunk_offsets = varlen_metadata(lengths)
+    gen = torch.Generator(device="cpu").manual_seed(seed + 1)
+    initial = torch.randn(seqs, nheads, HD, DS, generator=gen).cuda()
+    ssd = SSDCombined(
+        chunk_size=CHUNK,
+        nheads=nheads,
+        headdim=HD,
+        dstate=DS,
+        ngroups=NG,
+        has_initial_states=True,
+        state_dtype=torch.float32,
+        backend="specialized",
+    )
+    args = (
+        xbc,
+        proj,
+        p["A"],
+        p["D"],
+        p["dt_bias"].float(),
+        p["out"],
+        initial,
+        cu,
+        seq_idx,
+        chunk_indices,
+        chunk_offsets,
+    )
+
+    def spec(xbc, proj, a, d, bias, out, init, cu, seq_idx, ci, co):
+        x, dt, b, c = projection_slices(xbc, proj, nheads)
+        ssd.run(
+            x=x,
+            dt=dt,
+            A=a,
+            B=b,
+            C=c,
+            D=d,
+            dt_bias=bias,
+            dt_softplus=True,
+            initial_states=init,
+            cu_seqlens=cu,
+            return_final_states=True,
+            out=out,
+        )
+
+    def ref(xbc, proj, a, d, bias, out, init, cu, seq_idx, ci, co):
+        x, dt, b, c = projection_slices(xbc, proj, nheads)
+        mamba_chunk_scan_combined(
+            x,
+            dt,
+            a,
+            b,
+            c,
+            CHUNK,
+            D=d,
+            dt_bias=bias,
+            dt_softplus=True,
+            initial_states=init,
+            seq_idx=seq_idx,
+            chunk_indices=ci,
+            chunk_offsets=co,
+            cu_seqlens=cu,
+            out=out,
+            return_final_states=False,
+            return_varlen_states=True,
+            state_dtype=torch.float32,
+        )
+
+    return spec, ref, args
+
+
 def build(form, t, nheads, seqs, seed):
     """Returns (specialized_fn, reference_fn, args): both take ``args``."""
+    if form == "views":
+        return build_views(t, nheads, seqs, seed)
     p = make_inputs(t, nheads, seed)
     base = (p["x"], p["dt"], p["A"], p["B"], p["C"], p["D"], p["dt_bias"], p["out"])
     stateful = form != "plain"
@@ -209,10 +314,12 @@ def main():
     parser.add_argument(
         "--form",
         nargs="+",
-        default=["plain", "state", "packed"],
-        choices=["plain", "state", "packed"],
+        default=["plain", "state", "packed", "views"],
+        choices=["plain", "state", "packed", "views"],
     )
-    parser.add_argument("--seqs", type=int, default=4, help="sequences in packed form")
+    parser.add_argument(
+        "--seqs", type=int, default=4, help="sequences in the packed and views forms"
+    )
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--json", type=Path, default=None)
     cli = parser.parse_args()

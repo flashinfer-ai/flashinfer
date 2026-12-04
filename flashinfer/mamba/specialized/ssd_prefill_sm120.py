@@ -24,7 +24,7 @@ an explicitly selected other backend is never swapped, and off-surface
 ``auto`` keeps today's refusal (fail-closed — no composable in-tree path
 exists for this op on SM120). ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1``
 (read at call time) disables the backend entirely. Guard order: GPU-free
-checks (kill switch, dtype, geometry, contiguity, call form) -> device guards
+checks (kill switch, dtype, geometry, layout, call form) -> device guards
 (compute capability, CUDA-graph warm state). Every refusal is counted in
 ``fallback_reasons``.
 
@@ -53,7 +53,9 @@ _DISABLE_ENV = "FLASHINFER_SPECIALIZED_KERNEL_DISABLE"
 
 _WORKLOAD_FILE = "ssd_prefill_sm120_workload.json"
 
-_warmed: set = set()  # (device_index, nheads) pairs that ran eagerly once
+# (device_index, nheads, native entry) triples that ran eagerly once; the
+# entry is the value of ``_sequence_form``.
+_warmed: set = set()
 # The native module binds per-kernel launch state (shared-memory opt-in,
 # cooperative residency) to the first CUDA device that runs it; the guard
 # refuses any other device instead of launching against that state.
@@ -64,9 +66,13 @@ _stats: Dict[str, Any] = {
     "calls": 0,
     "specialized_dispatches": 0,
     # Dispatches that used the sequence/state entry (cu_seqlens with more or
-    # fewer than one sequence, initial or final states, fp32 dt_bias).
+    # fewer than one sequence, initial or final states, fp32 dt_bias, or a
+    # token-strided x / dt / B / C).
     "sequence_form_dispatches": 0,
-    # Calls whose x / dt / B / C arrived as strided views and were copied.
+    # Dispatches that read a token-strided x / dt / B / C in place.
+    "strided_input_dispatches": 0,
+    # Calls with an x / dt / B / C view the kernel cannot read in place
+    # (see ``_reads_in_place``), which was copied to contiguous storage.
     "strided_input_copies": 0,
     "fallback_dispatches": 0,
     "fallback_reasons": {},
@@ -223,16 +229,53 @@ def _device_sm_count(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
+def _reads_in_place(t: torch.Tensor, vector_rows: bool) -> bool:
+    """Whether the kernel can read ``t`` (``[1, seqlen, ...]``) without a
+    copy: contiguous, or a token-strided view whose trailing dimensions are
+    packed, such as a last-axis slice of a wider ``[1, seqlen, width]``
+    activation.  ``vector_rows`` (``x``, ``B``, ``C``): rows are read with
+    16-byte operations, so the token stride and the first element must be
+    16-byte aligned."""
+    if t.is_contiguous():
+        return True
+    if t.dim() < 2:
+        return False
+    strides, shape = t.stride(), t.shape
+    inner = 1
+    for k in range(t.dim() - 1, 1, -1):
+        if shape[k] != 1 and strides[k] != inner:
+            return False
+        inner *= shape[k]
+    row = strides[1]
+    if row < inner or row >= 2**31:
+        return False
+    if vector_rows and (row * t.element_size() % 16 != 0 or t.data_ptr() % 16 != 0):
+        return False
+    return True
+
+
+def _span_bytes(t: torch.Tensor) -> int:
+    """Bytes from the first element of ``t`` to one past its last."""
+    if t.numel() == 0 or t.is_contiguous():
+        return t.numel() * t.element_size()
+    last = sum((n - 1) * abs(st) for n, st in zip(t.shape, t.stride(), strict=True))
+    return (last + 1) * t.element_size()
+
+
 def _sequence_form(
     dt_bias: Optional[torch.Tensor],
     initial_states: Optional[torch.Tensor],
     return_final_states: bool,
     cu_seqlens: Optional[torch.Tensor],
-) -> bool:
-    """Whether a call needs the sequence/state entry.  A ``cu_seqlens`` of
-    exactly two offsets with nothing else is the legacy single-sequence form
-    (its offsets are trusted as ``[0, T]``)."""
-    return (
+    strided: bool = False,
+) -> int:
+    """The native entry a call needs: 0 the plain entry, 1 the sequence/state
+    entry, 2 the sequence/state entry reading token-strided inputs in place.
+    A ``cu_seqlens`` of exactly two offsets with nothing else is the legacy
+    single-sequence form (its offsets are trusted as ``[0, T]``)."""
+    if strided:
+        return 2
+    return int(
         initial_states is not None
         or return_final_states
         or (cu_seqlens is not None and cu_seqlens.numel() != 2)
@@ -260,9 +303,13 @@ def _guard_call(
     geo: Tuple[int, int, int, int],
     has_initial_states: bool = False,
     state_dtype: torch.dtype = torch.bfloat16,
+    strided: bool = False,
 ) -> Optional[str]:
     """Per-call half of the guard; ``None`` when servable.  ``x``, ``dt``,
-    ``B`` and ``C`` are checked after any strided view has been copied."""
+    ``B`` and ``C`` are checked after any view the kernel cannot read in
+    place has been copied; ``strided`` says that at least one of them is a
+    token-strided view and that the dispatcher has checked every such view
+    with ``_reads_in_place``."""
     if os.environ.get(_DISABLE_ENV, "0") == "1":
         return "kill_switch"
     allow = _load_allowlist()
@@ -318,12 +365,12 @@ def _guard_call(
         return "empty_sequence"
     if x.shape[2] != nheads or x.shape[3] != headdim:
         return "x_geometry"
-    if x.dtype != torch.bfloat16 or not x.is_contiguous():
+    if x.dtype != torch.bfloat16 or not (strided or x.is_contiguous()):
         return "x_form"
     if (
         dt.shape != (1, T, nheads)
         or dt.dtype != torch.bfloat16
-        or not dt.is_contiguous()
+        or not (strided or dt.is_contiguous())
     ):
         return "dt_form"
     if A.shape != (nheads,) or A.dtype != torch.float32 or not A.is_contiguous():
@@ -332,13 +379,13 @@ def _guard_call(
     if (
         B.shape != (1, T, ng, dstate)
         or B.dtype != torch.bfloat16
-        or not B.is_contiguous()
+        or not (strided or B.is_contiguous())
     ):
         return "b_form"
     if (
         C.shape != (1, T, ng, dstate)
         or C.dtype != torch.bfloat16
-        or not C.is_contiguous()
+        or not (strided or C.is_contiguous())
     ):
         return "c_form"
     if D.shape != (nheads,) or D.dtype != torch.bfloat16 or not D.is_contiguous():
@@ -380,7 +427,8 @@ def _guard_call(
             inputs.append(initial_states)
         for t in inputs:
             t0 = t.data_ptr()
-            t1 = t0 + t.numel() * t.element_size()
+            # Only a strided call can hold a view; the packed size is cheaper.
+            t1 = t0 + (_span_bytes(t) if strided else t.numel() * t.element_size())
             if o0 < t1 and t0 < o1:
                 return "out_overlap"
     # --- device guards ---
@@ -406,7 +454,9 @@ def _guard_call(
     else:
         with torch.cuda.device(x.device):
             capturing = torch.cuda.is_current_stream_capturing()
-    seq_form = _sequence_form(dt_bias, initial_states, return_final_states, cu_seqlens)
+    seq_form = _sequence_form(
+        dt_bias, initial_states, return_final_states, cu_seqlens, strided
+    )
     if capturing and (x.device.index or 0, nheads, seq_form) not in _warmed:
         return "capture_unwarmed"
     return None
@@ -443,23 +493,37 @@ def maybe_run_specialized(
     ``(None, reason)`` with the reason recorded in ``fallback_reasons`` when
     the call is not served.
 
-    ``x``, ``dt``, ``B`` and ``C`` may be strided views (for example slices
-    of one projection output): they are copied to contiguous storage first.
+    ``x``, ``dt``, ``B`` and ``C`` may be token-strided views with packed
+    trailing dimensions (last-axis slices of one ``[1, seqlen, width]``
+    projection or activation): the kernel reads them in place.  Any other
+    strided view (a transposed layout, a token stride that is not a multiple
+    of 16 bytes for ``x`` / ``B`` / ``C``) is copied to contiguous storage
+    first and counted in ``strided_input_copies``.
     """
     _stats["calls"] += 1
-    # Strided views of the right dtype and device are copied; anything else
-    # is left for the guard to refuse by name.
-    copied = False
+    # Views of the right dtype that the kernel cannot read in place are
+    # copied; anything else is left for the guard to refuse by name.
+    copied = strided = False
     if (
         os.environ.get(_DISABLE_ENV, "0") != "1"
         and extras_none
         and all(isinstance(t, torch.Tensor) for t in (x, dt, B, C))
+        # The usual call is contiguous throughout: nothing to classify.
+        and not (
+            x.is_contiguous()
+            and dt.is_contiguous()
+            and B.is_contiguous()
+            and C.is_contiguous()
+        )
     ):
         views = []
-        for t in (x, dt, B, C):
+        for i, t in enumerate((x, dt, B, C)):
             if t.dtype == torch.bfloat16 and not t.is_contiguous():
-                t = t.contiguous()
-                copied = True
+                if _reads_in_place(t, i != 1):
+                    strided = True
+                else:
+                    t = t.contiguous()
+                    copied = True
             views.append(t)
         x, dt, B, C = views
     reason = _guard_call(
@@ -482,26 +546,33 @@ def maybe_run_specialized(
         geo,
         has_initial_states,
         state_dtype,
+        strided,
     )
     if reason is not None:
         return None, _bump_fallback(reason)
     T, nheads, headdim = x.shape[1], x.shape[2], x.shape[3]
-    seq_form = _sequence_form(dt_bias, initial_states, return_final_states, cu_seqlens)
+    seq_form = _sequence_form(
+        dt_bias, initial_states, return_final_states, cu_seqlens, strided
+    )
     if out is None:
         out = torch.empty(
             (1, T, nheads, headdim), dtype=torch.bfloat16, device=x.device
         )
     final_states = None
-    operands = (
-        x.view(T, nheads, headdim),
-        dt.view(T, nheads),
-        A,
-        B.view(T, B.shape[2], B.shape[3]),
-        C.view(T, C.shape[2], C.shape[3]),
-        D,
-        dt_bias,
-        out.view(T, nheads, headdim),
-    )
+    if strided:
+        # Dropping the batch dimension keeps a view's token stride.
+        operands = (x[0], dt[0], A, B[0], C[0], D, dt_bias, out[0])
+    else:
+        operands = (
+            x.view(T, nheads, headdim),
+            dt.view(T, nheads),
+            A,
+            B.view(T, B.shape[2], B.shape[3]),
+            C.view(T, C.shape[2], C.shape[3]),
+            D,
+            dt_bias,
+            out.view(T, nheads, headdim),
+        )
     if seq_form:
         flags = 0
         count = 1
@@ -530,15 +601,18 @@ def maybe_run_specialized(
     _native_device = x.device.index
     _warmed.add((x.device.index or 0, nheads, seq_form))
     _stats["specialized_dispatches"] += 1
+    if strided:
+        _stats["strided_input_dispatches"] += 1
     if copied:
         _stats["strided_input_copies"] += 1
     return (out, final_states), None
 
 
 def warmup(nheads: int, device=None) -> None:
-    """Pre-build the module and run one eager call of each entry (plain and
-    sequence/state) for this head count (CUDA-graph rule: an unwarmed entry
-    never dispatches under capture)."""
+    """Pre-build the module and run one eager call of each entry (plain,
+    sequence/state, and sequence/state with token-strided inputs) for this
+    head count (CUDA-graph rule: an unwarmed entry never dispatches under
+    capture)."""
     global _native_device
     allow = _load_allowlist()
     if allow is None or nheads not in allow["nheads"]:
@@ -577,7 +651,12 @@ def warmup(nheads: int, device=None) -> None:
     y = torch.empty(T, nheads, hd, dtype=torch.bfloat16, device=device)
     run(x, dt, A, B, C, D, db, y)
     run_seq(x, dt, A, B, C, D, db, y, A, A, A, 0)
+    # Token-strided inputs: every second row of buffers twice as long.
+    xs = torch.zeros(2 * T, nheads, hd, dtype=torch.bfloat16, device=device)[::2]
+    dts = torch.zeros(2 * T, nheads, dtype=torch.bfloat16, device=device)[::2]
+    bcs = torch.zeros(2 * T, ng, ds, dtype=torch.bfloat16, device=device)[::2]
+    run_seq(xs, dts, A, bcs, bcs, D, db, y, A, A, A, 0)
     torch.cuda.synchronize(device)
     _native_device = device.index
-    _warmed.add((device.index or 0, nheads, False))
-    _warmed.add((device.index or 0, nheads, True))
+    for entry in (0, 1, 2):
+        _warmed.add((device.index or 0, nheads, entry))

@@ -151,7 +151,49 @@ struct SeqArgs {
   void* fin = nullptr;
   int nseq = 1;
   int flags = 0;
+  // Token (row) strides of x / dt / B / C in elements.  `strided` selects the
+  // kernel variants that read them; the others assume packed rows.
+  bool strided = false;
+  int xrow = 0, dtrow = 0, brow = 0, crow = 0;
 };
+
+// Token strides of x / dt / B / C in elements, as a kernel argument of the
+// strided variants and of the fp32 replay.
+struct RowStrides {
+  size_t x, dt, b, c;
+};
+struct NoRowStrides {};
+// The same names for the packed NH64 variants: compile-time row sizes, in
+// the integer types the packed address arithmetic has always used, so those
+// variants compile to the code they had before the strided ones existed.
+template <int HEADS>
+struct PackedRows {
+  static constexpr size_t x = (size_t)HEADS * 64;
+  static constexpr int dt = HEADS, b = 1024, c = 1024;
+};
+template <bool STRIDED, int HEADS>
+struct KernelRows {
+  using type = PackedRows<HEADS>;
+};
+template <int HEADS>
+struct KernelRows<true, HEADS> {
+  using type = RowStrides;
+};
+template <bool STRIDED>
+struct RowArgument {
+  using type = NoRowStrides;
+};
+template <>
+struct RowArgument<true> {
+  using type = RowStrides;
+};
+template <bool STRIDED>
+DEVI typename RowArgument<STRIDED>::type row_argument(size_t x, size_t dt, size_t b, size_t c) {
+  if constexpr (STRIDED)
+    return RowStrides{x, dt, b, c};
+  else
+    return NoRowStrides{};
+}
 
 // One state value of a [.., 64, 128] state tensor in either state dtype.
 __device__ __forceinline__ float state_load(const void* base, size_t i, bool f32) {
@@ -182,28 +224,34 @@ __device__ __forceinline__ void sequence_span(const int* cu, int s, int total, i
 // Rare large-magnitude fp32 replay of the chunked SSD formula for one head's
 // p-columns [p0, p0+pcnt).  Defined below (after the regx kernels); shared by
 // the NH128 (regx) and NH64 escalation paths.  `init` / `fin` are this
-// (sequence, head)'s [64][128] state blocks, or null.
+// (sequence, head)'s [64][128] state blocks, or null.  STRIDED: `rows` holds
+// the token strides of x / dt / B / C in elements (y is always packed).
+template <bool STRIDED>
 __device__ __noinline__ void precise_head(const __nv_bfloat16* x, const __nv_bfloat16* dt,
                                           const float* A, const __nv_bfloat16* B,
                                           const __nv_bfloat16* C, const __nv_bfloat16* D, float dtb,
                                           __nv_bfloat16* y, int T, int NH, int h, int p0, int pcnt,
                                           char* scratch, const void* init, void* fin,
-                                          bool state_f32);
+                                          bool state_f32, typename RowArgument<STRIDED>::type rows);
 
 // HD_BLK: p-values handled per block (64 -> whole head, 32 -> half head)
 // STATE: the sequence/state form.  The block walks the packed sequences of
 // cu_seqlens one after another, restarting the chunk grid at each sequence
 // start, loading that sequence's initial state into the registers and storing
 // the registers as its final state.
+// STRIDED: x / dt / B / C are token-strided (slices of a wider activation,
+// read in place) and `rows` carries their strides; otherwise rows are packed
+// and `rows` is the compile-time PackedRows.
 template <int HD_BLK, bool FULL_T = false, bool ONE_CHUNK = false, bool DIRECT_DECAY = false,
-          bool STATE = false>
+          bool STATE = false, bool STRIDED = false>
 __global__ __launch_bounds__(256, 1) void ssd_kernel(
     const bf16* __restrict__ xg, const bf16* __restrict__ dtg, const float* __restrict__ Ag,
     const bf16* __restrict__ Bg, const bf16* __restrict__ Cg, const bf16* __restrict__ Dg,
     const void* __restrict__ dtbg, bf16* __restrict__ yg, int T_all, int NH, int nchunks_all,
     const int* __restrict__ cug, const void* __restrict__ initg, void* __restrict__ fing, int nseq,
-    int flags) {
+    int flags, typename KernelRows<STRIDED, (HD_BLK == 32) ? 64 : 128>::type rows) {
   static_assert(!STATE || (!FULL_T && !ONE_CHUNK), "the state form uses the general chunk loop");
+  static_assert(!STRIDED || STATE, "strided rows are served by the state form");
   constexpr int P_BLOCKS = HD_BLK / 16;
   constexpr int N_PART = 16 * P_BLOCKS;
   constexpr int NT_Y = HD_BLK / 8;
@@ -285,12 +333,13 @@ __global__ __launch_bounds__(256, 1) void ssd_kernel(
     if (tid == 0) *sPrec = 0;
     __syncthreads();
 
-    constexpr size_t xstride = (size_t)HEADS * 64;
-    const bf16* xbase = xg + (size_t)t_begin * xstride + (size_t)h * 64 + pslot * HD_BLK;
-    bf16* ybase = yg + (size_t)t_begin * xstride + (size_t)h * 64 + pslot * HD_BLK;
-    const bf16* bbase = Bg + (size_t)t_begin * 1024 + (size_t)gq * 128;
-    const bf16* cbase = Cg + (size_t)t_begin * 1024 + (size_t)gq * 128;
-    const bf16* dtbase = dtg + (size_t)t_begin * HEADS + h;
+    // y is always packed; x / dt / B / C rows are rows.x / .dt / .b / .c apart.
+    constexpr size_t ystride = (size_t)HEADS * 64;
+    const bf16* xbase = xg + (size_t)t_begin * rows.x + (size_t)h * 64 + pslot * HD_BLK;
+    bf16* ybase = yg + (size_t)t_begin * ystride + (size_t)h * 64 + pslot * HD_BLK;
+    const bf16* bbase = Bg + (size_t)t_begin * rows.b + (size_t)gq * 128;
+    const bf16* cbase = Cg + (size_t)t_begin * rows.c + (size_t)gq * 128;
+    const bf16* dtbase = dtg + (size_t)t_begin * rows.dt + h;
 
     // Register tile nt holds state[p][n] for p = 16*WP + gid (+8 for the upper
     // pair) and n = WN*N_PART + 8*nt + 2*t4 (+1).
@@ -319,7 +368,7 @@ __global__ __launch_bounds__(256, 1) void ssd_kernel(
           bool active = FULL_T ? (cc < nchunks) : (t < T);
           dtnext_active = active;
           if (active) {
-            const bf16* p = dtbase + (size_t)t * HEADS;
+            const bf16* p = dtbase + (size_t)t * rows.dt;
             asm volatile("ld.global.nc.L2::128B.b16 %0, [%1];\n" : "=h"(dtnext_bits) : "l"(p));
           } else {
             dtnext_bits = 0xff80u;
@@ -378,36 +427,36 @@ __global__ __launch_bounds__(256, 1) void ssd_kernel(
 
       auto issue_C = [&](int cc) {  // warp-private rows -> no block barrier needed
         int cl = cc < nchunks ? cc : nchunks - 1;
-        const bf16* cs = cbase + (size_t)(cl * 128) * 1024;
+        const bf16* cs = cbase + (size_t)(cl * 128) * rows.c;
         int rem = T - cl * 128;
 #pragma unroll
         for (int it = 0; it < 8; ++it) {
           int idx = it * 32 + lane;
           int row = 16 * I + (idx >> 4), unit = idx & 15;
           if constexpr (FULL_T) {
-            peer_cpa16(addrU<16>(aC, row, unit), cs + row * 1024 + unit * 8, 16);
+            peer_cpa16(addrU<16>(aC, row, unit), cs + row * rows.c + unit * 8, 16);
           } else {
             int nb = (row < rem) ? 16 : 0;
             int ts = (row < rem) ? row : 0;
-            peer_cpa16(addrU<16>(aC, row, unit), cs + ts * 1024 + unit * 8, nb);
+            peer_cpa16(addrU<16>(aC, row, unit), cs + ts * rows.c + unit * 8, nb);
           }
         }
         peer_cpa_commit();
       };
       auto issue_B = [&](int cc) {
         int cl = cc < nchunks ? cc : nchunks - 1;
-        const bf16* bs = bbase + (size_t)(cl * 128) * 1024;
+        const bf16* bs = bbase + (size_t)(cl * 128) * rows.b;
         int rem = T - cl * 128;
 #pragma unroll
         for (int it = 0; it < 8; ++it) {
           int idx = it * 256 + tid;
           int row = idx >> 4, unit = idx & 15;
           if constexpr (FULL_T) {
-            peer_cpa16(addrU<16>(aB, row, unit), bs + row * 1024 + unit * 8, 16);
+            peer_cpa16(addrU<16>(aB, row, unit), bs + row * rows.b + unit * 8, 16);
           } else {
             int nb = (row < rem) ? 16 : 0;
             int ts = (row < rem) ? row : 0;
-            peer_cpa16(addrU<16>(aB, row, unit), bs + ts * 1024 + unit * 8, nb);
+            peer_cpa16(addrU<16>(aB, row, unit), bs + ts * rows.b + unit * 8, nb);
           }
         }
         peer_cpa_commit();
@@ -415,7 +464,7 @@ __global__ __launch_bounds__(256, 1) void ssd_kernel(
       auto issue_X = [&](int cc) {
         int cl = cc < nchunks ? cc : nchunks - 1;
         const uint32_t aXd = (cc & 1) ? aX1 : aX0;
-        const bf16* xs = xbase + (size_t)(cl * 128) * xstride;
+        const bf16* xs = xbase + (size_t)(cl * 128) * rows.x;
         int rem = T - cl * 128;
 #pragma unroll
         for (int it = 0; it < (16 * XU) / 32; ++it) {
@@ -423,11 +472,11 @@ __global__ __launch_bounds__(256, 1) void ssd_kernel(
           int row = 16 * I + idx / XU;
           int unit = idx - (idx / XU) * XU;
           if constexpr (FULL_T) {
-            peer_cpa16(addrU<XU>(aXd, row, unit), xs + (size_t)row * xstride + unit * 8, 16);
+            peer_cpa16(addrU<XU>(aXd, row, unit), xs + (size_t)row * rows.x + unit * 8, 16);
           } else {
             int nb = (row < rem) ? 16 : 0;
             int ts = (row < rem) ? row : 0;
-            peer_cpa16(addrU<XU>(aXd, row, unit), xs + (size_t)ts * xstride + unit * 8, nb);
+            peer_cpa16(addrU<XU>(aXd, row, unit), xs + (size_t)ts * rows.x + unit * 8, nb);
           }
         }
         peer_cpa_commit();
@@ -440,9 +489,9 @@ __global__ __launch_bounds__(256, 1) void ssd_kernel(
           const int line = cohort * (256 / (8 * HDSPLIT)) + tid;
           const int t = cc * 128 + (line >> 1);
           if (t < T) {
-            const size_t off = (size_t)t * 1024 + (line & 1) * 64;
-            asm volatile("prefetch.global.L2 [%0];\n" ::"l"(bbase + off));
-            asm volatile("prefetch.global.L2 [%0];\n" ::"l"(cbase + off));
+            const size_t half = (line & 1) * 64;
+            asm volatile("prefetch.global.L2 [%0];\n" ::"l"(bbase + ((size_t)t * rows.b + half)));
+            asm volatile("prefetch.global.L2 [%0];\n" ::"l"(cbase + ((size_t)t * rows.c + half)));
           }
         }
       };
@@ -837,8 +886,8 @@ __global__ __launch_bounds__(256, 1) void ssd_kernel(
             asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];\n"
                          : "=r"(v1.x), "=r"(v1.y), "=r"(v1.z), "=r"(v1.w)
                          : "r"(addrU<XU>(aX, row1, unit)));
-          if (out0) *(uint4*)(ybase + (size_t)ot0 * xstride + unit * 8) = v0;
-          if (out1) *(uint4*)(ybase + (size_t)ot1 * xstride + unit * 8) = v1;
+          if (out0) *(uint4*)(ybase + (size_t)ot0 * ystride + unit * 8) = v0;
+          if (out1) *(uint4*)(ybase + (size_t)ot1 * ystride + unit * 8) = v1;
         }
         if constexpr (!DIRECT_DECAY)
           if (!ONE_CHUNK && has_next) load_decay(qb);
@@ -856,16 +905,17 @@ __global__ __launch_bounds__(256, 1) void ssd_kernel(
       __syncthreads();
       if (*sPrec) {
         const size_t tok = (size_t)t_begin;
-        precise_head(xg + tok * xstride, dtg + tok * HEADS, Ag, Bg + tok * 1024, Cg + tok * 1024,
-                     Dg, dtb_h, yg + tok * xstride, T, NH, h, pslot * HD_BLK, HD_BLK, smem,
-                     carry_in ? static_cast<const char*>(initg) +
-                                    state_block * (state_f32 ? sizeof(float) : sizeof(bf16))
-                              : nullptr,
-                     (STATE && (flags & SF_FINAL))
-                         ? static_cast<char*>(fing) +
-                               state_block * (state_f32 ? sizeof(float) : sizeof(bf16))
-                         : nullptr,
-                     state_f32);
+        precise_head<STRIDED>(
+            xg + tok * rows.x, dtg + tok * rows.dt, Ag, Bg + tok * rows.b, Cg + tok * rows.c, Dg,
+            dtb_h, yg + tok * ystride, T, NH, h, pslot * HD_BLK, HD_BLK, smem,
+            carry_in ? static_cast<const char*>(initg) +
+                           state_block * (state_f32 ? sizeof(float) : sizeof(bf16))
+                     : nullptr,
+            (STATE && (flags & SF_FINAL))
+                ? static_cast<char*>(fing) +
+                      state_block * (state_f32 ? sizeof(float) : sizeof(bf16))
+                : nullptr,
+            state_f32, row_argument<STRIDED>(rows.x, rows.dt, rows.b, rows.c));
         continue;  // the replay stored this sequence's final state itself
       }
     }  // T > 0
@@ -926,34 +976,48 @@ void RunPeer(ffi::TensorView x, ffi::TensorView dt, ffi::TensorView A, ffi::Tens
       TVM_FFI_CHECK_CUDA_ERROR(cudaFuncSetAttribute(ssd_kernel<32, false, false, true, true>,
                                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                     SH));
+      TVM_FFI_CHECK_CUDA_ERROR(cudaFuncSetAttribute(ssd_kernel<32, false, false, false, true, true>,
+                                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                    SH));
+      TVM_FFI_CHECK_CUDA_ERROR(cudaFuncSetAttribute(ssd_kernel<32, false, false, true, true, true>,
+                                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                    SH));
     }
+    const dim3 grid(NH * 2), block(256);
+    const RowStrides strides{(size_t)sa.xrow, (size_t)sa.dtrow, (size_t)sa.brow, (size_t)sa.crow};
+    const PackedRows<64> packed;
+    // Launch one variant, named by its template arguments after HD_BLK.
+#define SSD_LAUNCH(ROWS, ...)                                                                   \
+  ssd_kernel<32, __VA_ARGS__><<<grid, block, SH, stream>>>(xp, dtp, Ap, Bp, Cp, Dp, dbp, yp, T, \
+                                                           NH, nchunks, sa.cu, sa.init, sa.fin, \
+                                                           sa.nseq, sa.flags, ROWS)
     if (sa.state) {
       // The sequence lengths live on the device, so the variant is chosen
       // from the packed length: long calls recompute decays at use.
-      if (T >= 12288)
-        ssd_kernel<32, false, false, true, true>
-            <<<NH * 2, 256, SH, stream>>>(xp, dtp, Ap, Bp, Cp, Dp, dbp, yp, T, NH, nchunks, sa.cu,
-                                          sa.init, sa.fin, sa.nseq, sa.flags);
-      else
-        ssd_kernel<32, false, false, false, true>
-            <<<NH * 2, 256, SH, stream>>>(xp, dtp, Ap, Bp, Cp, Dp, dbp, yp, T, NH, nchunks, sa.cu,
-                                          sa.init, sa.fin, sa.nseq, sa.flags);
-    } else if (T <= 128)
-      ssd_kernel<32, false, true><<<NH * 2, 256, SH, stream>>>(
-          xp, dtp, Ap, Bp, Cp, Dp, dbp, yp, T, NH, nchunks, nullptr, nullptr, nullptr, 1, 0);
-    else if (T >= 12288) {
+      const bool direct = T >= 12288;
+      if (sa.strided) {
+        if (direct)
+          SSD_LAUNCH(strides, false, false, true, true, true);
+        else
+          SSD_LAUNCH(strides, false, false, false, true, true);
+      } else if (direct) {
+        SSD_LAUNCH(packed, false, false, true, true);
+      } else {
+        SSD_LAUNCH(packed, false, false, false, true);
+      }
+    } else if (T <= 128) {
+      SSD_LAUNCH(packed, false, true);
+    } else if (T >= 12288) {
       if ((T & 127) == 0)
-        ssd_kernel<32, true, false, true><<<NH * 2, 256, SH, stream>>>(
-            xp, dtp, Ap, Bp, Cp, Dp, dbp, yp, T, NH, nchunks, nullptr, nullptr, nullptr, 1, 0);
+        SSD_LAUNCH(packed, true, false, true);
       else
-        ssd_kernel<32, false, false, true><<<NH * 2, 256, SH, stream>>>(
-            xp, dtp, Ap, Bp, Cp, Dp, dbp, yp, T, NH, nchunks, nullptr, nullptr, nullptr, 1, 0);
-    } else if ((T & 127) == 0)
-      ssd_kernel<32, true><<<NH * 2, 256, SH, stream>>>(xp, dtp, Ap, Bp, Cp, Dp, dbp, yp, T, NH,
-                                                        nchunks, nullptr, nullptr, nullptr, 1, 0);
-    else
-      ssd_kernel<32><<<NH * 2, 256, SH, stream>>>(xp, dtp, Ap, Bp, Cp, Dp, dbp, yp, T, NH, nchunks,
-                                                  nullptr, nullptr, nullptr, 1, 0);
+        SSD_LAUNCH(packed, false, false, true);
+    } else if ((T & 127) == 0) {
+      SSD_LAUNCH(packed, true);
+    } else {
+      SSD_LAUNCH(packed, false);
+    }
+#undef SSD_LAUNCH
   }
   TVM_FFI_CHECK_CUDA_ERROR(cudaGetLastError());
   // While Run is still unbound, a failed submission can be retried on another device.
@@ -1029,7 +1093,7 @@ DI void ldm2t(uint32_t (&d)[2], uint32_t a) {
                : "r"(a));
 }
 // Maximum magnitude of eight packed bf16 operands. Map NaNs to infinity so
-// a nonfinite fast-path result requests replay rather than certifying itself.
+// a nonfinite fast-path result requests the fp32 replay instead of passing.
 DI float peak8(int4 v) {
   uint32_t m = __vmaxu2((uint32_t)v.x & 0x7fff7fffu, (uint32_t)v.y & 0x7fff7fffu);
   uint32_t n = __vmaxu2((uint32_t)v.z & 0x7fff7fffu, (uint32_t)v.w & 0x7fff7fffu);
@@ -1337,7 +1401,7 @@ DI void gst_cs128(void* p, const int4& v) {
 // the public B/C tensors while the MMA still sees a complete zero-padded tile.
 __device__ __forceinline__ void gram_tail_load(__nv_bfloat16* bCur, __nv_bfloat16* cCur,
                                                const __nv_bfloat16* gB, const __nv_bfloat16* gC,
-                                               int g, int row0, int T) {
+                                               int g, int row0, int T, size_t brow, size_t crow) {
   constexpr int VEC_PER_ROW = DSN / 8;
   constexpr int NVEC = QT * VEC_PER_ROW;
   for (int idx = threadIdx.x; idx < NVEC; idx += blockDim.x) {
@@ -1345,9 +1409,9 @@ __device__ __forceinline__ void gram_tail_load(__nv_bfloat16* bCur, __nv_bfloat1
     const int cc = idx - r * VEC_PER_ROW;
     const int t = row0 + r;
     const int bytes = (t < T) ? 16 : 0;
-    const size_t off = (size_t)(t < T ? t : 0) * (NGR * DSN) + (size_t)g * DSN + cc * 8;
-    cpa16(sptr(bCur + r * LDN + cc * 8), gB + off, bytes);
-    cpa16(sptr(cCur + r * LDN + cc * 8), gC + off, bytes);
+    const size_t row = (size_t)(t < T ? t : 0), col = (size_t)g * DSN + cc * 8;
+    cpa16(sptr(bCur + r * LDN + cc * 8), gB + row * brow + col, bytes);
+    cpa16(sptr(cCur + r * LDN + cc * 8), gC + row * crow + col, bytes);
   }
   cpa_commit();
   cpa_wait();
@@ -1363,7 +1427,8 @@ __device__ __forceinline__ void gram_tail_load(__nv_bfloat16* bCur, __nv_bfloat1
 template <int NWP, bool SPLIT_DIAG>
 __device__ __forceinline__ void gram_producer(const CUtensorMap* tmaB, const CUtensorMap* tmaC,
                                               const __nv_bfloat16* gB, const __nv_bfloat16* gC,
-                                              int g, int nwin, int T, int tok0, int wbase) {
+                                              int g, int nwin, int T, int tok0, int wbase,
+                                              size_t brow, size_t crow) {
   extern __shared__ __align__(128) char smem_raw[];
   __nv_bfloat16* sP = (__nv_bfloat16*)smem_raw;  // [2][2][QT][LDN]
   uint64_t* bar = (uint64_t*)(sP + 4 * QT * LDN);
@@ -1402,7 +1467,7 @@ __device__ __forceinline__ void gram_producer(const CUtensorMap* tmaB, const CUt
     if (c < nfull)
       tma_wait(&bar[b], (c >> 1) & 1);
     else
-      gram_tail_load(bCur, cCur, gB, gC, g, c * QT, T);
+      gram_tail_load(bCur, cCur, gB, gC, g, c * QT, T, brow, crow);
     if (wbase + c >= GWIN) {  // do not lap the slowest head CTA of this group
       unsigned long long need = (unsigned long long)(wbase + c - GWIN + 9);
       if (warp == 0 && lane < 16) {
@@ -1492,12 +1557,14 @@ __device__ __forceinline__ void gram_retire(int g) {
 // p-columns [p0, p0+pcnt).  Keep the intermediates in fp32 rather than
 // narrowing Gram/weighted-x/state operands to bf16 when that narrowing can
 // dominate the absolute error bound.
+template <bool STRIDED>
 __device__ __noinline__ void precise_head(const __nv_bfloat16* x, const __nv_bfloat16* dt,
                                           const float* A, const __nv_bfloat16* B,
                                           const __nv_bfloat16* C, const __nv_bfloat16* D, float dtb,
                                           __nv_bfloat16* y, int T, int NH, int h, int p0, int pcnt,
                                           char* scratch, const void* init, void* fin,
-                                          bool state_f32) {
+                                          bool state_f32,
+                                          typename RowArgument<STRIDED>::type rows) {
   // At pcnt=64: 99,328 bytes, within the PT=64 consumer's existing
   // 99,352-byte allocation.  At the NH64 kernels' pcnt=32: 82,944 bytes,
   // within their 101,376-byte allocation.
@@ -1506,6 +1573,31 @@ __device__ __noinline__ void precise_head(const __nv_bfloat16* x, const __nv_bfl
   float* steps = score + 128 * 128;
   float* prefix = steps + 128;
   const int tid = threadIdx.x, g = h / (NH / 8);
+  // Element offsets of token t: x[.., h, p], dt[.., h] and the group's B / C row.
+  auto x_at = [&](int t, int p) -> size_t {
+    if constexpr (STRIDED)
+      return (size_t)t * rows.x + h * 64 + p;
+    else
+      return ((size_t)t * NH + h) * 64 + p;
+  };
+  auto dt_at = [&](int t) -> size_t {
+    if constexpr (STRIDED)
+      return (size_t)t * rows.dt + h;
+    else
+      return (size_t)t * NH + h;
+  };
+  auto b_at = [&](int t) -> size_t {
+    if constexpr (STRIDED)
+      return (size_t)t * rows.b + g * 128;
+    else
+      return ((size_t)t * 8 + g) * 128;
+  };
+  auto c_at = [&](int t) -> size_t {
+    if constexpr (STRIDED)
+      return (size_t)t * rows.c + g * 128;
+    else
+      return ((size_t)t * 8 + g) * 128;
+  };
   const float ah = A[h], db = dtb;
   const float dh = __bfloat162float(D[h]);
   for (int q = tid; q < pcnt * 128; q += blockDim.x)
@@ -1514,7 +1606,7 @@ __device__ __noinline__ void precise_head(const __nv_bfloat16* x, const __nv_bfl
   for (int start = 0; start < T; start += 128) {
     int count = min(128, T - start);
     if (tid < count) {
-      float z = __bfloat162float(dt[(size_t)(start + tid) * NH + h]) + db;
+      float z = __bfloat162float(dt[dt_at(start + tid)]) + db;
       float d = z > 20.f ? z : __nv_log1pf(__nv_expf(z));
       steps[tid] = d;
       prefix[tid] = __fmul_rn(d, ah);
@@ -1532,8 +1624,8 @@ __device__ __noinline__ void precise_head(const __nv_bfloat16* x, const __nv_bfl
       int i = q / count, j = q % count;
       float s = 0.f;
       if (j <= i) {
-        const __nv_bfloat16* ci = C + ((size_t)(start + i) * 8 + g) * 128;
-        const __nv_bfloat16* bj = B + ((size_t)(start + j) * 8 + g) * 128;
+        const __nv_bfloat16* ci = C + c_at(start + i);
+        const __nv_bfloat16* bj = B + b_at(start + j);
         if (count == 1) {
           // The one-row batched dot uses eight partial sums of sixteen
           // contiguous products, rather than the GEMM K traversal.
@@ -1571,15 +1663,15 @@ __device__ __noinline__ void precise_head(const __nv_bfloat16* x, const __nv_bfl
       int i = q / pcnt, pl = q % pcnt, p = p0 + pl;
       float diag = 0.f, off = 0.f;
       for (int j = 0; j < count; ++j) {
-        float xv = __bfloat162float(x[((size_t)(start + j) * NH + h) * 64 + p]);
+        float xv = __bfloat162float(x[x_at(start + j, p)]);
         diag = __fmaf_rn(__fmul_rn(score[i * 128 + j], steps[j]), xv, diag);
       }
-      const __nv_bfloat16* ci = C + ((size_t)(start + i) * 8 + g) * 128;
+      const __nv_bfloat16* ci = C + c_at(start + i);
       for (int n = 0; n < 128; ++n)
         off = __fmaf_rn(__bfloat162float(ci[n]), state[pl * 128 + n], off);
       off = __fmul_rn(off, __nv_expf(prefix[i]));
       size_t out = ((size_t)(start + i) * NH + h) * 64 + p;
-      float skip = __fmul_rn(dh, __bfloat162float(x[out]));
+      float skip = __fmul_rn(dh, __bfloat162float(x[x_at(start + i, p)]));
       y[out] = __float2bfloat16_rn(__fadd_rn(__fadd_rn(diag, off), skip));
     }
     __syncthreads();
@@ -1603,8 +1695,8 @@ __device__ __noinline__ void precise_head(const __nv_bfloat16* x, const __nv_bfl
       float update = 0.f;
       for (int j = 0; j < count; ++j) {
         float w = __fmul_rn(steps[j], __nv_expf(prefix[j]));
-        float xv = __bfloat162float(x[((size_t)(start + j) * NH + h) * 64 + p]);
-        float bv = __bfloat162float(B[((size_t)(start + j) * 8 + g) * 128 + n]);
+        float xv = __bfloat162float(x[x_at(start + j, p)]);
+        float bv = __bfloat162float(B[b_at(start + j) + n]);
         update = __fmaf_rn(__fmul_rn(w, xv), bv, update);
       }
       state[q] = __fadd_rn(__fmul_rn(state[q], decay), update);
@@ -1626,14 +1718,16 @@ namespace regx {
 // sequence: with the window loop nested inside a sequence loop the compiler
 // keeps the outer loop's values live across it, and this kernel has no
 // register to spare (it uses all 128 its 512-thread block allows).
-template <int PT, bool FULL_T, int CHUNK_UNROLL, bool TRACK_PROGRESS, bool SPEC, bool STATE>
+template <int PT, bool FULL_T, int CHUNK_UNROLL, bool TRACK_PROGRESS, bool SPEC, bool STATE,
+          bool STRIDED>
 __device__ __forceinline__ void consume_sequence(
     const __nv_bfloat16* __restrict__ gx_all, const __nv_bfloat16* __restrict__ gdt_all,
     const float* __restrict__ gA, const __nv_bfloat16* __restrict__ gB_all,
     const __nv_bfloat16* __restrict__ gC_all, const __nv_bfloat16* __restrict__ gD,
     const void* __restrict__ gdtb, __nv_bfloat16* __restrict__ gy_all, int NH,
     const CUtensorMap* tmaBp, const CUtensorMap* tmaCp, const void* __restrict__ initg,
-    void* __restrict__ fing, int flags, int seq, int tok0, int T, int nchunks, int wbase) {
+    void* __restrict__ fing, int flags, int seq, int tok0, int T, int nchunks, int wbase, int xrow,
+    int dtrow, int brow, int crow) {
   constexpr int HEADS = (PT == 64) ? 128 : 64;
   constexpr int HEADS_PER_GROUP = HEADS / NGR;
   constexpr int NSPL = HDP / PT;
@@ -1736,10 +1830,15 @@ __device__ __forceinline__ void consume_sequence(
       const int k = 8 * NSN * nn + 8 * n + 2 * (lane & 3) + (j & 1);
       return (((size_t)seq * HEADS + h) * HDP + pcol) * DSN + k;
     };
-    const __nv_bfloat16* gx = gx_all + (size_t)tok0 * (HEADS * HDP);
-    const __nv_bfloat16* gdt = gdt_all + (size_t)tok0 * HEADS;
-    const __nv_bfloat16* gB = gB_all + (size_t)tok0 * (NGR * DSN);
-    const __nv_bfloat16* gC = gC_all + (size_t)tok0 * (NGR * DSN);
+    // Token strides of the inputs in elements; y is always packed.
+    const size_t XIN = STRIDED ? (size_t)xrow : (size_t)(HEADS * HDP);
+    const size_t DTIN = STRIDED ? (size_t)dtrow : (size_t)HEADS;
+    const size_t BIN = STRIDED ? (size_t)brow : (size_t)(NGR * DSN);
+    const size_t CIN = STRIDED ? (size_t)crow : (size_t)(NGR * DSN);
+    const __nv_bfloat16* gx = gx_all + (size_t)tok0 * XIN;
+    const __nv_bfloat16* gdt = gdt_all + (size_t)tok0 * DTIN;
+    const __nv_bfloat16* gB = gB_all + (size_t)tok0 * BIN;
+    const __nv_bfloat16* gC = gC_all + (size_t)tok0 * CIN;
     __nv_bfloat16* gy = gy_all + (size_t)tok0 * (HEADS * HDP);
     float accSt[SPEC ? 2 : 1][NSN][4];
 #pragma unroll
@@ -1803,7 +1902,7 @@ __device__ __forceinline__ void consume_sequence(
       const int xso_ = xr_ * LDX + xcc_ * 8;
       int4 rX;
 
-#define ISSUE_ONE(c, dst, src)                                     \
+#define ISSUE_ONE(c, dst, src, rowstride)                          \
   {                                                                \
     int t0 = (c) * QT;                                             \
     _Pragma("unroll") for (int q = 0; q < BCQ; ++q) {              \
@@ -1811,17 +1910,17 @@ __device__ __forceinline__ void consume_sequence(
       int r = idx >> 4, cc = idx & 15;                             \
       int t = t0 + r;                                              \
       int nb = (t < T) ? 16 : 0;                                   \
-      size_t off = (size_t)(t < T ? t : 0) * (NGR * DSN) + cc * 8; \
+      size_t off = (size_t)(t < T ? t : 0) * (rowstride) + cc * 8; \
       cpa16(sptr((dst) + r * LDN + cc * 8), (src) + off, nb);      \
     }                                                              \
   }
-#define LOAD_X(c)                                                                               \
-  if (xact) {                                                                                   \
-    int t = (c) * QT + xr_;                                                                     \
-    if constexpr (FULL_T)                                                                       \
-      rX = *(const int4*)(gxh + (size_t)t * XROW + xcc_ * 8);                                   \
-    else                                                                                        \
-      rX = (t < T) ? *(const int4*)(gxh + (size_t)t * XROW + xcc_ * 8) : make_int4(0, 0, 0, 0); \
+#define LOAD_X(c)                                                                              \
+  if (xact) {                                                                                  \
+    int t = (c) * QT + xr_;                                                                    \
+    if constexpr (FULL_T)                                                                      \
+      rX = *(const int4*)(gxh + (size_t)t * XIN + xcc_ * 8);                                   \
+    else                                                                                       \
+      rX = (t < T) ? *(const int4*)(gxh + (size_t)t * XIN + xcc_ * 8) : make_int4(0, 0, 0, 0); \
   }
 #define STORE_X()             \
   if (xact) {                 \
@@ -1833,10 +1932,10 @@ __device__ __forceinline__ void consume_sequence(
     if (warp < 2) {                                                             \
       int t = (cc) * QT + 32 * warp + lane;                                     \
       if constexpr (FULL_T) {                                                   \
-        const __nv_bfloat16* p = gdt + (size_t)t * HEADS + h;                   \
+        const __nv_bfloat16* p = gdt + (size_t)t * DTIN + h;                    \
         asm volatile("ld.global.cg.L2::256B.b16 %0, [%1];" : "=h"(v) : "l"(p)); \
       } else if (t < T) {                                                       \
-        const __nv_bfloat16* p = gdt + (size_t)t * HEADS + h;                   \
+        const __nv_bfloat16* p = gdt + (size_t)t * DTIN + h;                    \
         asm volatile("ld.global.cg.L2::256B.b16 %0, [%1];" : "=h"(v) : "l"(p)); \
       }                                                                         \
     }                                                                           \
@@ -1893,8 +1992,8 @@ __device__ __forceinline__ void consume_sequence(
             tma_load_2d(sTile + QT * LDN, &tmaC, sTmaBar, bc_col, tok0);
           }
         } else {
-          ISSUE_ONE(0, sTile + bc_shift, gBg)
-          ISSUE_ONE(0, sTile + QT * LDN + bc_shift, gCg)
+          ISSUE_ONE(0, sTile + bc_shift, gBg, BIN)
+          ISSUE_ONE(0, sTile + QT * LDN + bc_shift, gCg, CIN)
           cpa_commit();
         }
       }
@@ -2355,8 +2454,8 @@ __device__ __forceinline__ void consume_sequence(
                 tma_load_2d(cBase, &tmaC, sTmaBar, bc_col, tok0 + (c + 1) * QT);
               }
             } else {
-              ISSUE_ONE(c + 1, spare, gBg)
-              ISSUE_ONE(c + 1, cCur, gCg)
+              ISSUE_ONE(c + 1, spare, gBg, BIN)
+              ISSUE_ONE(c + 1, cCur, gCg, CIN)
               cpa_commit();
             }
           }
@@ -2654,10 +2753,11 @@ __device__ __forceinline__ void consume_sequence(
         if (__syncthreads_or(precise_output)) {
           const size_t block =
               ((size_t)seq * HEADS + h) * (HDP * DSN) * (state_f32 ? sizeof(float) : 2);
-          precise_head(gx, gdt, gA, gB, gC, gD, dtb, gy, T, NH, h, 0, 64, smem_raw,
-                       carry_in ? static_cast<const char*>(initg) + block : nullptr,
-                       (STATE && (flags & SF_FINAL)) ? static_cast<char*>(fing) + block : nullptr,
-                       state_f32);
+          precise_head<STRIDED>(
+              gx, gdt, gA, gB, gC, gD, dtb, gy, T, NH, h, 0, 64, smem_raw,
+              carry_in ? static_cast<const char*>(initg) + block : nullptr,
+              (STATE && (flags & SF_FINAL)) ? static_cast<char*>(fing) + block : nullptr, state_f32,
+              row_argument<STRIDED>(xrow, dtrow, brow, crow));
           precise_done = true;
         }
       }
@@ -2679,23 +2779,25 @@ __device__ __forceinline__ void consume_sequence(
 #undef STORE_X
   }
 }
-template <int PT, bool FULL_T, int CHUNK_UNROLL, bool TRACK_PROGRESS, bool SPEC, bool STATE>
+template <int PT, bool FULL_T, int CHUNK_UNROLL, bool TRACK_PROGRESS, bool SPEC, bool STATE,
+          bool STRIDED>
 __device__ __noinline__ void consume_sequence_call(
     const __nv_bfloat16* gx_all, const __nv_bfloat16* gdt_all, const float* gA,
     const __nv_bfloat16* gB_all, const __nv_bfloat16* gC_all, const __nv_bfloat16* gD,
     const void* gdtb, __nv_bfloat16* gy_all, int NH, const CUtensorMap* tmaBp,
     const CUtensorMap* tmaCp, const void* initg, void* fing, int flags, int seq, int tok0, int T,
-    int nchunks, int wbase) {
-  consume_sequence<PT, FULL_T, CHUNK_UNROLL, TRACK_PROGRESS, SPEC, STATE>(
+    int nchunks, int wbase, int xrow, int dtrow, int brow, int crow) {
+  consume_sequence<PT, FULL_T, CHUNK_UNROLL, TRACK_PROGRESS, SPEC, STATE, STRIDED>(
       gx_all, gdt_all, gA, gB_all, gC_all, gD, gdtb, gy_all, NH, tmaBp, tmaCp, initg, fing, flags,
-      seq, tok0, T, nchunks, wbase);
+      seq, tok0, T, nchunks, wbase, xrow, dtrow, brow, crow);
 }
 
 // STATE: the sequence/state form (see the NH64 kernel): every CTA walks the
 // packed sequences one after another, restarting the window grid at each
-// sequence start.
+// sequence start.  STRIDED: as in the NH64 kernel; the B/C tensor maps carry
+// their row stride themselves.
 template <int PT, bool FULL_T = false, int CHUNK_UNROLL = 1, bool TRACK_PROGRESS = true,
-          bool SPEC = false, bool STATE = false>
+          bool SPEC = false, bool STATE = false, bool STRIDED = false>
 __global__ __launch_bounds__(8 * PT, 1) void ssd_kernel(
     const __nv_bfloat16* __restrict__ gx_all, const __nv_bfloat16* __restrict__ gdt_all,
     const float* __restrict__ gA, const __nv_bfloat16* __restrict__ gB_all,
@@ -2703,8 +2805,12 @@ __global__ __launch_bounds__(8 * PT, 1) void ssd_kernel(
     const void* __restrict__ gdtb, __nv_bfloat16* __restrict__ gy_all, int T_all, int NH,
     int nchunks_all, const __grid_constant__ CUtensorMap tmaB,
     const __grid_constant__ CUtensorMap tmaC, const int* __restrict__ cug,
-    const void* __restrict__ initg, void* __restrict__ fing, int nseq, int flags) {
+    const void* __restrict__ initg, void* __restrict__ fing, int nseq, int flags, int xrow,
+    int dtrow, int brow, int crow) {
   static_assert(PT == 64 && !SPEC, "only the NH128 whole-head launch is maintained");
+  static_assert(!STRIDED || STATE, "strided rows are served by the state form");
+  const size_t BIN = STRIDED ? (size_t)brow : (size_t)(NGR * DSN);
+  const size_t CIN = STRIDED ? (size_t)crow : (size_t)(NGR * DSN);
   static_assert(!STATE || (!FULL_T && TRACK_PROGRESS), "the state form uses the general loop");
   constexpr int HEADS = (PT == 64) ? 128 : 64;  // PT=64 -> NH128, PT=32 -> NH64
   constexpr int HEADS_PER_GROUP = HEADS / NGR;
@@ -2723,9 +2829,9 @@ __global__ __launch_bounds__(8 * PT, 1) void ssd_kernel(
         nwin = (T + QT - 1) / QT;
       }
       if (nwin > 0)
-        gram_producer<4 * (PT / 16), PT == 64>(&tmaB, &tmaC, gB_all + (size_t)tok0 * (NGR * DSN),
-                                               gC_all + (size_t)tok0 * (NGR * DSN), pg, nwin, T,
-                                               tok0, wbase);
+        gram_producer<4 * (PT / 16), PT == 64>(&tmaB, &tmaC, gB_all + (size_t)tok0 * BIN,
+                                               gC_all + (size_t)tok0 * CIN, pg, nwin, T, tok0,
+                                               wbase, BIN, CIN);
       wbase += nwin;
     }
     gram_retire(pg);
@@ -2736,15 +2842,15 @@ __global__ __launch_bounds__(8 * PT, 1) void ssd_kernel(
         int tok0 = 0, T = 0;
         sequence_span(cug, seq, T_all, flags, tok0, T);
         const int nwin = (T + QT - 1) / QT;
-        consume_sequence_call<PT, FULL_T, CHUNK_UNROLL, TRACK_PROGRESS, SPEC, STATE>(
+        consume_sequence_call<PT, FULL_T, CHUNK_UNROLL, TRACK_PROGRESS, SPEC, STATE, STRIDED>(
             gx_all, gdt_all, gA, gB_all, gC_all, gD, gdtb, gy_all, NH, &tmaB, &tmaC, initg, fing,
-            flags, seq, tok0, T, nwin, wbase);
+            flags, seq, tok0, T, nwin, wbase, xrow, dtrow, brow, crow);
         wbase += nwin;
       }
     } else {
-      consume_sequence<PT, FULL_T, CHUNK_UNROLL, TRACK_PROGRESS, SPEC, STATE>(
+      consume_sequence<PT, FULL_T, CHUNK_UNROLL, TRACK_PROGRESS, SPEC, STATE, STRIDED>(
           gx_all, gdt_all, gA, gB_all, gC_all, gD, gdtb, gy_all, NH, &tmaB, &tmaC, initg, fing,
-          flags, 0, 0, T_all, nchunks_all, 0);
+          flags, 0, 0, T_all, nchunks_all, 0, xrow, dtrow, brow, crow);
     }
     if (threadIdx.x == 0) atomicAdd(g_gdone + (int)(blockIdx.x / NSPL) / HEADS_PER_GROUP, 1u);
   }
@@ -2767,10 +2873,12 @@ static CooperativeLaunchState g_coop64_full;
 static CooperativeLaunchState g_coop64_noprog;
 static CooperativeLaunchState g_coop64_full_noprog;
 static CooperativeLaunchState g_coop64_state;
+static CooperativeLaunchState g_coop64_state_strided;
 
-static inline CUresult make_bc_tma(CUtensorMap* map, const __nv_bfloat16* ptr, int T) {
+// `row` is the token stride of the tensor in elements (NGR * DSN when packed).
+static inline CUresult make_bc_tma(CUtensorMap* map, const __nv_bfloat16* ptr, int T, int row) {
   const uint64_t dims[2] = {(uint64_t)(NGR * DSN), (uint64_t)T};
-  const uint64_t strides[1] = {(uint64_t)(NGR * DSN * sizeof(__nv_bfloat16))};
+  const uint64_t strides[1] = {(uint64_t)row * sizeof(__nv_bfloat16)};
   const uint32_t box[2] = {(uint32_t)LDN, (uint32_t)QT};
   const uint32_t elem_strides[2] = {1, 1};
   return cuTensorMapEncodeTiled(map, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, (void*)ptr, dims, strides,
@@ -2799,11 +2907,14 @@ void Run(ffi::TensorView x, ffi::TensorView dt, ffi::TensorView A, ffi::TensorVi
   const void* pinit = sa.init;
   void* pfin = sa.fin;
   int nseq = sa.nseq, flags = sa.flags;
+  int xrow = sa.xrow, dtrow = sa.dtrow, brow = sa.brow, crow = sa.crow;
   __nv_bfloat16* py = (__nv_bfloat16*)y.data_ptr();
 
   alignas(64) CUtensorMap tmaB{}, tmaC{};
-  TVM_FFI_ICHECK_EQ(make_bc_tma(&tmaB, pB, T), CUDA_SUCCESS) << "failed to encode B tensor map";
-  TVM_FFI_ICHECK_EQ(make_bc_tma(&tmaC, pC, T), CUDA_SUCCESS) << "failed to encode C tensor map";
+  TVM_FFI_ICHECK_EQ(make_bc_tma(&tmaB, pB, T, sa.strided ? brow : NGR * DSN), CUDA_SUCCESS)
+      << "failed to encode B tensor map";
+  TVM_FFI_ICHECK_EQ(make_bc_tma(&tmaC, pC, T, sa.strided ? crow : NGR * DSN), CUDA_SUCCESS)
+      << "failed to encode C tensor map";
 
   const int smem64 = (int)((3 * QT * LDN + 64 * LDN + 2 * QT * (64 + 8) + SCORE_WORDS) * 2 +
                            8 * QT * (int)sizeof(float) + 2 * sizeof(uint64_t) + 2 * sizeof(float));
@@ -2816,8 +2927,9 @@ void Run(ffi::TensorView x, ffi::TensorView dt, ffi::TensorView A, ffi::TensorVi
                                 CooperativeLaunchState& state, int threads) {
     const int device = x.device().device_id;
     auto submit = [&] {
-      void* args[] = {&px, &pdt,     &pA,   &pB,   &pC,  &pD,    &pdb,  &py,   &T,
-                      &NH, &nchunks, &tmaB, &tmaC, &pcu, &pinit, &pfin, &nseq, &flags};
+      void* args[] = {&px,   &pdt,   &pA,      &pB,    &pC,   &pD,  &pdb,   &py,
+                      &T,    &NH,    &nchunks, &tmaB,  &tmaC, &pcu, &pinit, &pfin,
+                      &nseq, &flags, &xrow,    &dtrow, &brow, &crow};
       const cudaError_t launch_status =
           cudaLaunchCooperativeKernel(kernel, dim3(grid), dim3(threads), args, smem, stream);
       const cudaError_t last_status = cudaGetLastError();
@@ -2866,7 +2978,10 @@ void Run(ffi::TensorView x, ffi::TensorView dt, ffi::TensorView A, ffi::TensorVi
   // CTAs.  Cooperative launch makes all 136 blocks resident before execution.
 
   // NH64 never reaches this entry: Run sends it to RunPeer.
-  if (sa.state) {
+  if (sa.state && sa.strided) {
+    launch_cooperative((const void*)ssd_kernel<64, false, 1, true, false, true, true>, NH + NGR,
+                       smem64, g_coop64_state_strided, 512);
+  } else if (sa.state) {
     launch_cooperative((const void*)ssd_kernel<64, false, 1, true, false, true>, NH + NGR, smem64,
                        g_coop64_state, 512);
   } else {
@@ -2890,12 +3005,25 @@ void Run(ffi::TensorView x, ffi::TensorView dt, ffi::TensorView A, ffi::TensorVi
 }  // namespace regx
 #undef DI
 
+// Bytes from a tensor's first element to one past its last, for a packed
+// tensor or a view with non-negative strides.
+static size_t span_bytes(const ffi::TensorView& t) {
+  const size_t item = (t.dtype().bits + 7) / 8;
+  size_t packed = item;
+  for (int i = 0; i < t.ndim(); ++i) packed *= static_cast<size_t>(t.shape()[i]);
+  if (packed == 0 || t.IsContiguous()) return packed;
+  size_t last = 0;
+  for (int i = 0; i < t.ndim(); ++i)
+    last += static_cast<size_t>(t.shape()[i] - 1) * static_cast<size_t>(t.stride(i));
+  return (last + 1) * item;
+}
+
 // Operand validation, device binding and launch shared by both entries.
 // `extra` lists the state tensors of the sequence form that y must not
 // overlap (and that the caller has already checked for form).
 static void Launch(ffi::TensorView x, ffi::TensorView dt, ffi::TensorView A, ffi::TensorView Bmat,
                    ffi::TensorView Cmat, ffi::TensorView D, ffi::TensorView dt_bias,
-                   ffi::TensorView y, const SeqArgs& sa,
+                   ffi::TensorView y, SeqArgs sa,
                    const std::vector<const ffi::TensorView*>& extra = {}) {
   auto dev = x.device();
   TVM_FFI_ICHECK_EQ((int)dev.device_type, (int)kDLCUDA) << "x must be a CUDA tensor";
@@ -2917,8 +3045,12 @@ static void Launch(ffi::TensorView x, ffi::TensorView dt, ffi::TensorView A, ffi
   TVM_FFI_ICHECK(T > 0 && T <= INT_MAX - 127) << "invalid SSD sequence length";
   TVM_FFI_ICHECK(NH == 64 || NH == 128) << "SSD requires 64 or 128 heads";
   constexpr DLDataType bf{kDLBfloat, 16, 1}, fp{kDLFloat, 32, 1};
-  auto check_form = [](const ffi::TensorView& t, const char* name,
-                       std::initializer_list<int64_t> shape, DLDataType expected) {
+  // `rows` (sequence form only): the tensor may be a token-strided view, its
+  // trailing dimensions packed, and receives its token stride in elements.
+  // `vector_rows`: every row is read with 16-byte operations.
+  auto check_form = [&](const ffi::TensorView& t, const char* name,
+                        std::initializer_list<int64_t> shape, DLDataType expected,
+                        int* rows = nullptr, bool vector_rows = false) {
     TVM_FFI_ICHECK_EQ(t.ndim(), static_cast<int>(shape.size())) << name << " has wrong rank";
     int i = 0;
     for (int64_t extent : shape) {
@@ -2929,13 +3061,28 @@ static void Launch(ffi::TensorView x, ffi::TensorView dt, ffi::TensorView A, ffi
     TVM_FFI_ICHECK(dtype.code == expected.code && dtype.bits == expected.bits &&
                    dtype.lanes == expected.lanes)
         << name << " has wrong dtype";
-    TVM_FFI_ICHECK(t.IsContiguous()) << name << " must be contiguous";
+    int64_t inner = 1;
+    for (int k = t.ndim() - 1; k >= 1; --k) inner *= t.shape()[k];
+    if (rows != nullptr) *rows = static_cast<int>(inner);
+    if (t.IsContiguous()) return;
+    TVM_FFI_ICHECK(rows != nullptr && sa.state) << name << " must be contiguous";
+    int64_t expect = 1;
+    for (int k = t.ndim() - 1; k >= 1; --k) {
+      TVM_FFI_ICHECK(t.shape()[k] == 1 || t.stride(k) == expect)
+          << name << " must be contiguous within a token";
+      expect *= t.shape()[k];
+    }
+    const int64_t row = t.stride(0);
+    TVM_FFI_ICHECK(row >= inner && row <= INT_MAX && (!vector_rows || row % 8 == 0))
+        << name << " has an unsupported token stride";
+    *rows = static_cast<int>(row);
+    sa.strided = true;
   };
-  check_form(x, "x", {T, NH, 64}, bf);
-  check_form(dt, "dt", {T, NH}, bf);
+  check_form(x, "x", {T, NH, 64}, bf, &sa.xrow, true);
+  check_form(dt, "dt", {T, NH}, bf, &sa.dtrow);
   check_form(A, "A", {NH}, fp);
-  check_form(Bmat, "B", {T, 8, 128}, bf);
-  check_form(Cmat, "C", {T, 8, 128}, bf);
+  check_form(Bmat, "B", {T, 8, 128}, bf, &sa.brow, true);
+  check_form(Cmat, "C", {T, 8, 128}, bf, &sa.crow, true);
   check_form(D, "D", {NH}, bf);
   const bool bias_f32 = (sa.flags & SF_BIAS_F32) != 0;
   check_form(dt_bias, "dt_bias", {NH}, bias_f32 ? fp : bf);
@@ -2945,25 +3092,22 @@ static void Launch(ffi::TensorView x, ffi::TensorView dt, ffi::TensorView A, ffi
       << "x, B, C and y must be 16-byte aligned";
   const size_t tokens = T, heads = NH;
   const size_t dt_bytes = tokens * heads * sizeof(bf16);
-  const size_t y_bytes = dt_bytes * 64, bc_bytes = tokens * 8 * 128 * sizeof(bf16);
+  const size_t y_bytes = dt_bytes * 64;
   const uintptr_t dst = address(y);
   auto disjoint = [&](const ffi::TensorView& input, size_t bytes, const char* name) {
     const uintptr_t src = address(input);
     TVM_FFI_ICHECK(!bytes || !y_bytes || (src <= dst ? dst - src >= bytes : src - dst >= y_bytes))
         << "y must not overlap " << name;
   };
-  disjoint(x, y_bytes, "x");
-  disjoint(dt, dt_bytes, "dt");
+  disjoint(x, span_bytes(x), "x");
+  disjoint(dt, span_bytes(dt), "dt");
   disjoint(A, heads * sizeof(float), "A");
-  disjoint(Bmat, bc_bytes, "B");
-  disjoint(Cmat, bc_bytes, "C");
+  disjoint(Bmat, span_bytes(Bmat), "B");
+  disjoint(Cmat, span_bytes(Cmat), "C");
   disjoint(D, heads * sizeof(bf16), "D");
   disjoint(dt_bias, heads * (bias_f32 ? sizeof(float) : sizeof(bf16)), "dt_bias");
-  for (const ffi::TensorView* t : extra) {
-    size_t bytes = (t->dtype().bits + 7) / 8;
-    for (int i = 0; i < t->ndim(); ++i) bytes *= static_cast<size_t>(t->shape()[i]);
-    disjoint(*t, bytes, "a state tensor or cu_seqlens");
-  }
+  for (const ffi::TensorView* t : extra)
+    disjoint(*t, span_bytes(*t), "a state tensor or cu_seqlens");
   // The module binds its per-kernel launch state (shared-memory opt-in,
   // cooperative residency capacity) to the first CUDA device that runs it.
   // Enforce that binding here so a direct native caller on another device
@@ -3023,7 +3167,9 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(run, Run);
 // cu_seqlens: int32 [num_seqs + 1] offsets into the packed token axis, read
 // on the device.  initial_states / final_states: [num_seqs, nheads, 64, 128]
 // in bf16 or fp32 (the same dtype when both are given).  dt_bias: bf16 or
-// fp32.  Without SF_CU the call is one sequence [0, T).
+// fp32.  Without SF_CU the call is one sequence [0, T).  x / dt / B / C may
+// be token-strided views with packed trailing dimensions (x, B and C with a
+// token stride that is a multiple of 16 bytes): they are read in place.
 void RunSeq(ffi::TensorView x, ffi::TensorView dt, ffi::TensorView A, ffi::TensorView Bmat,
             ffi::TensorView Cmat, ffi::TensorView D, ffi::TensorView dt_bias, ffi::TensorView y,
             ffi::TensorView cu_seqlens, ffi::TensorView initial_states,
@@ -3076,8 +3222,7 @@ void RunSeq(ffi::TensorView x, ffi::TensorView dt, ffi::TensorView A, ffi::Tenso
     const size_t bytes = static_cast<size_t>(sa.nseq) * x.shape()[1] * 64 * 128 * (state_bits / 8);
     const uintptr_t lo = reinterpret_cast<uintptr_t>(sa.fin);
     auto apart = [&](const ffi::TensorView& t, const char* name) {
-      size_t n = (t.dtype().bits + 7) / 8;
-      for (int i = 0; i < t.ndim(); ++i) n *= static_cast<size_t>(t.shape()[i]);
+      const size_t n = span_bytes(t);
       const uintptr_t a = reinterpret_cast<uintptr_t>(t.data_ptr());
       TVM_FFI_ICHECK(a + n <= lo || lo + bytes <= a) << "final_states must not overlap " << name;
     };

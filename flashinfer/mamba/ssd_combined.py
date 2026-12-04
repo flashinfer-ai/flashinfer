@@ -309,7 +309,9 @@ class SSDCombined:
     dstate]`` (constructor ``has_initial_states=True``) and
     ``return_final_states=True``, which returns a new tensor of that shape;
     the state dtype is bf16 or fp32.  ``x``, ``dt``, ``B`` and ``C`` may be
-    strided views (they are copied).  Caller-owned ``final_states``, state
+    token-strided views with contiguous trailing dimensions (last-axis
+    slices of one projection), which the kernel reads in place; any other
+    strided view is copied first.  Caller-owned ``final_states``, state
     slots and flags, ``null_slot_id``, the ``seq_idx`` / ``chunk_indices`` /
     ``chunk_offsets`` triple, ``seq_chunk_cumsum``, checkpoints, batch > 1
     and fp16 state are not served: the call raises ``NotImplementedError``
