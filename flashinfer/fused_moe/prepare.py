@@ -2493,9 +2493,14 @@ def prepare_cutlass_humming_weights(
 
 
 def _cute_dsl_gated_weight_group_size(
-    device: torch.device, swap_ab: bool = False
+    device: torch.device, swap_ab: bool = False, pair=None
 ) -> int:
-    """Resolve the gated row layout and reject unsupported swap-AB targets."""
+    """Resolve the gated row layout and reject unsupported swap-AB targets.
+
+    ``pair``: the (weight, activation) ``QuantFormat`` pair, given by the
+    weight preparation and the runner: SM107 takes swap-AB for NVFP4×NVFP4
+    only, so the other pairs are rejected before any weight is quantized
+    (None: the layout only, no pair check)."""
     if not isinstance(swap_ab, bool):
         raise TypeError("swap_ab must be a bool")
     if not swap_ab:
@@ -2503,7 +2508,16 @@ def _cute_dsl_gated_weight_group_size(
     arch = get_compute_capability(torch.device(device))
     if arch in ((10, 0), (10, 3)):
         return 16
-    raise ValueError("CuTe DSL MoE swap_ab=True requires SM100 or SM103")
+    if arch == (10, 7):
+        from .api import QuantFormat
+
+        if pair is None or pair == (QuantFormat.NVFP4, QuantFormat.NVFP4):
+            return 16
+        raise ValueError(
+            "CuTe DSL MoE swap_ab=True on SM107 supports NVFP4×NVFP4 only, "
+            f"got {pair[0].name}×{pair[1].name}"
+        )
+    raise ValueError("CuTe DSL MoE swap_ab=True requires SM100, SM103 or SM107")
 
 
 def _interleave_linear_and_gate(
@@ -2583,7 +2597,9 @@ def prepare_cute_dsl_weights(
     Gemm1 weights get the linear/gate interleave only for gated activations;
     non-gated ones (ReLU2) skip it and keep their ``[E, I, H]`` rows as-is.
     The default preserves 64-row up/gate groups. ``swap_ab=True`` selects
-    16-row groups on SM100/SM103 and must match the execution configuration.
+    16-row groups on SM100/SM103 (and on SM107 for NVFP4×NVFP4 only; other
+    pairs are rejected there before anything is quantized) and must match the
+    execution configuration.
     ``quant`` selects NVFP4×NVFP4, MXFP4×MXFP8, MXFP8×MXFP8, or NVFP4×BF16
     (CuTe-DSL W4A16). Starts from the same canonical bf16 expert weights as
     :func:`prepare_trtllm_fp4_weights`, so a single weight set can feed both
@@ -2630,7 +2646,7 @@ def prepare_cute_dsl_weights(
 
     if device is None:
         device = w1_bf16.device
-    group_size = _cute_dsl_gated_weight_group_size(device, swap_ab)
+    group_size = _cute_dsl_gated_weight_group_size(device, swap_ab, quant.pair)
     # Honor the documented device target (no-op if already resident); avoids
     # mixed-device ops when canonical weights are on CPU.
     w1_bf16 = w1_bf16.to(device)

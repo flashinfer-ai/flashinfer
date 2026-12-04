@@ -38,7 +38,7 @@ owns dispatch, expert compute, and combine; output is always BF16
 |---|---|---|---|---|---|
 | `sm100_bf16_nvfp4_bf16_cutedsl` | BF16 | NVFP4 (block-16) | BF16 | SM100/SM103 | same `knobs` surface as the NVFP4 backend |
 | `sm100_nvfp4_nvfp4_bf16_cutedsl` | NVFP4 (block-16) | NVFP4 (block-16) | BF16 | SM100 family | `sources/` standard or GenPhase; `knobs=None` uses the default, a dictionary pins controls, and `knobs="auto"` tunes inside `autotune_v2()` before capture |
-| `sm100_nvfp4_nvfp4_bf16_cutedsl_legacy` | NVFP4 (block-16) | NVFP4 (block-16) | BF16 | SM100 family | retained implementation; token-count heuristic, pinned knobs or first-forward collective tuning; `FLASHINFER_MOE_EP_KNOB_CACHE` |
+| `sm100_nvfp4_nvfp4_bf16_cutedsl_legacy` | NVFP4 (block-16) | NVFP4 (block-16) | BF16 | SM100 family | retained implementation; token-count heuristic, pinned knobs or collective tuning under `autotune_v2()`; managed results and MegaMoE file compatibility |
 | `sm100_mxfp8_mxfp8_bf16_cutedsl` | MXFP8 (block-32 UE8M0) | MXFP8 (block-32 UE8M0) | BF16 | SM100 family | same `knobs` surface as the NVFP4 backend |
 | `sm100_fp8_fp4_bf16_deepgemm` (`deep_gemm_mega`) | FP8 (E4M3, block-32 UE8M0) | FP4 (int8-packed, block-32) | BF16 | SM100 family | — (DeepGEMM selects its own JIT configs internally) |
 | `sm90_fp8_fp8_bf16_pull_cutedsl` (`sm90_pull_fp8`) | FP8 (E4M3/E5M2; per-tensor or DeepGEMM-style blockwise scales) | FP8 (same `fp8_scale_mode`) | BF16 | SM90 exactly | same `knobs` surface as the SM100 backends (heuristic table / knob cache / `knobs="auto"`) |
@@ -147,31 +147,36 @@ Two independent tuning systems, matching the two execution modes:
 
 ### Retained NVFP4 knob resolution
 
-This section describes `sm100_nvfp4_nvfp4_bf16_cutedsl_legacy`. The
-sources-backed standard and GenPhase adapters use managed autotune v2; see
+This section describes `sm100_nvfp4_nvfp4_bf16_cutedsl_legacy`. Retained BF16,
+BF16/MXFP8 and BF16/NVFP4 use the same v2 controls with their own native grids
+and measurement. For sources-backed standard and GenPhase, see
 [their tuning notes](../../flashinfer/moe_ep/shims/sm100/cutedsl_megamoe/TUNING.md)
 and [the managed tuner](autotuner_v2.md).
 
-The retained implementation's `knobs` accepts three values; resolution happens
-when the symmetric-memory session is created (and, for `"auto"`, at the first
-`compute()`):
+The retained implementation's `knobs` accepts four values; resolution happens
+when the symmetric-memory session is created. Automatic selection runs during
+warmup or a Python forward under the active v2 context:
 
 ```mermaid
 flowchart TD
     A["MegaConfig(megakernel=cfg)"] --> B{"cfg.knobs?"}
     B -- "dict" --> C["validate via tuner.is_valid<br/>→ pin exactly these knobs"]
-    B -- "None (default)" --> D{"knob cache hit?<br/>FLASHINFER_MOE_EP_KNOB_CACHE<br/>key: device, dtype, world_size,<br/>geometry, combine_dtype + max_tokens bucket"}
+    B -- "None (default)" --> N["use built-in defaults<br/>without cache lookup"]
+    B -- "cache" --> D{"knob cache hit?<br/>FLASHINFER_MOE_EP_KNOB_CACHE<br/>key: device, dtype, world_size,<br/>geometry, combine_dtype + max_tokens bucket"}
     D -- "hit" --> E["use recorded winner<br/>(pure dict lookup — no compiles,<br/>no collectives)"]
     D -- "miss" --> F["tuner.default_knobs(max_tokens)<br/>measured token-count profiles<br/>(NVFP4: 4 profiles, MXFP8: 2)"]
-    B -- "auto" --> G["defer to first compute()"]
-    G --> H["COLLECTIVE candidate sweep<br/>(shim/autotune.py)"]
+    B -- "auto" --> G["collectively check compatible v2/file records"]
+    G -- "hit" --> K
+    G -- "miss, tuning enabled" --> H["COLLECTIVE candidate sweep<br/>(shim/autotune.py)"]
+    G -- "miss, replay" --> N
     H --> I["per candidate, on every rank in lockstep:<br/>cute.compile → barrier →<br/>timed launches → barrier"]
     I --> J["all-reduce per-candidate time with MAX<br/>(slowest rank = real collective latency)<br/>→ argmin winner identical on all ranks"]
     J --> K["apply winner to the session"]
-    K --> L["rank 0 records winner into the knob cache<br/>→ later sessions with knobs=None hit E"]
+    K --> L["publish selected record through v2<br/>and export the MegaMoE compatibility file"]
     C --> M["cute.compile session<br/>(memoized per knobs+geometry)"]
     E --> M
     F --> M
+    N --> M
 ```
 
 The knobs split into two classes (`shims/sm100/cutedsl_megamoe/pre_unification/tuner.py`):
@@ -192,7 +197,10 @@ compilable combinations.
 
 ### Detailed example: `sm100_nvfp4_nvfp4_bf16_cutedsl_legacy`
 
-**1. Default (**`knobs=None`**).** The session resolves the knob cache first;
+**1. Default (**`knobs=None`**).** Use built-in defaults without reading tuning
+caches or running a search.
+
+**2. Cached (**`knobs="cache"`**).** The session resolves the knob cache first;
 on a miss it falls back to four measured token-count profiles keyed on the
 compile-time buffer capacity (`max_tokens_per_rank * world`):
 
@@ -205,7 +213,7 @@ compile-time buffer capacity (`max_tokens_per_rank * world`):
 
 `in_kernel_fc2_reduce` defaults to the value of `enable_in_kernel_fc2_reduce`
 
-**2. Pinned (**`knobs=dict`**).** E.g. a winner from the kernel team's tester
+**3. Pinned (**`knobs=dict`**).** E.g. a winner from the kernel team's tester
 sweep:
 
 ```python
@@ -220,21 +228,31 @@ Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
 )
 ```
 
-**3. Online (**`knobs="auto"`**).** At the first `compute()` every rank runs the
-same ~24-candidate sweep (`nvfp4_candidates()`: tile {256×128, 256×256} ×
-`flag_batch` {4, 8} × three `token_back_mode` values × ikr {off, on}, over a
-fixed base of `cluster (2,1,1)`, `group_hint 512`, `epi_flag_batch (2,4)`,
-`atomic_counter`). Each candidate costs one `cute.compile` (minutes), so the
-sweep is a multi-minute, collective, once-per-session event — **never run it
-inside a serving engine**. The winner is applied and rank 0 records it in the
-knob cache.
+**4. Automatic (`knobs="auto"`).** Warm up on every EP rank inside
+`autotune_v2()` to search. The retained NVFP4 grid has 12 deterministic choices,
+or 24 when in-kernel reduction is permitted. Compatible cached winners avoid a
+search. Replay misses use the existing capacity heuristic. Enabled tuning
+requires a matching capacity and live-token workload; replay retains compatible
+bucket fallback.
 
-**4. Offline CLI (the intended production flow).** Run the same sweep outside
+Default timing is unchanged: retained NVFP4, BF16 and BF16/MXFP8 use three
+warmups and ten synchronized host-time samples; BF16/NVFP4 uses its existing
+private CUDA-graph event sampler. Each score is the maximum of rank-local
+medians. Explicit v2 measurement policies select the requested eager or graph
+timing instead. `graph_timing` overrides and v2 input bucketing are rejected.
+
+Selection belongs to the workspace. Later tuning replaces a captured default
+workspace while retaining its old storage for existing graphs. Explicit handles
+keep their storage; create another handle before changing a captured one.
+Steady prepared forwards do not repeat cache lookup or selector collectives.
+
+**5. Offline CLI (the intended production flow).** Run the same sweep outside
 the engine, with the production EP world size, GPU model, and geometry:
 
 ```shell
 torchrun --nproc_per_node=4 -m flashinfer.moe_ep.tune \
-    --dtype nvfp4 --hidden 7168 --intermediate 2048 \
+    --dtype nvfp4 --implementation legacy --kernel-variant inference \
+    --hidden 7168 --intermediate 2048 \
     --num-experts 256 --topk 8 --max-tokens 8 512 2048
 ```
 
@@ -244,7 +262,7 @@ Winners land in the JSON knob cache (default
 intermediate, num_experts, topk, combine_dtype) plus a `max_tokens` bucket
 (exact bucket when present, else the smallest recorded bucket ≥ the request,
 else the largest below). The engine then constructs the layer with the
-default `knobs=None` and gets the tuned winner as a pure lookup — no
+explicit `knobs="cache"` and gets the tuned winner as a pure lookup — no
 compiles, no collectives, no timing on the hot path. Nondeterministic ikr
 candidates are excluded from the CLI sweep unless
 `--allow-nondeterministic` is passed.
@@ -837,8 +855,8 @@ output = layer.forward(tensors, workspace=workspace)
 selected = layer.get_selected_plan(workspace=workspace)
 ```
 
-Set Rubin's `knobs="auto"` and `kernel_variant="auto"` to search its eligible
-variants and knobs. Explicit Mega variants or knob dictionaries retain their
+Set `knobs="auto"` and `kernel_variant="auto"` on a supported Blackwell or Rubin
+config to search its eligible variants and knobs. Explicit Mega variants or knob dictionaries retain their
 meaning. For each split configuration, the selector enumerates eligible
 compute backends and tactics without using MoELayer's compute-only winner.
 Every tactic is measured through input preparation, dispatch, compute, combine
@@ -896,18 +914,20 @@ with the same kernel configuration and capacity. The getter performs no tuning
 or file access and raises before a successful automatic search or after layer
 destruction. `warmup()` continues to return `None`.
 
-On Rubin, `kernel_variant="auto"` together with `knobs="auto"` selects between
-inference and GenPhase. An enabled `autotune_v2()` warmup selects each variant's
-knobs, then compares the winners. Candidate measurements
-include input staging, compute and output handling at both levels.
-The same numerical settings apply to both variants;
-GenPhase is excluded when its capacity or combine requirements are not met.
+On supported Blackwell and Rubin configs, `kernel_variant="auto"` and
+`knobs="auto"` select between inference and GenPhase. The default variant is
+`"inference"` on both architectures. An enabled `autotune_v2()` warmup selects
+knobs for each eligible variant, then compares the winners. Both searches
+measure staging, compute and output handling. GenPhase participates when it
+supports the requested workload and numerical settings.
 Explicit inference or GenPhase with `knobs="auto"` uses the same complete-forward
-boundary, restricted to that variant. The Rubin offline CLI also measures staging,
-compute and writing an owned output, matching the default layer forward with
-BF16 inputs. Pass `--kernel-variant auto` to search both eligible variants and
-save their winners and the overall selection; explicit variants restrict the
-search. Offline searches bypass cached winners and do not install the result.
+boundary for finalized output, restricted to that variant. The native offline
+CLI also measures staging, compute and writing an owned output, matching the
+default layer forward with BF16 inputs. Pass `--kernel-variant auto` to search
+both eligible variants and save their knobs and the overall selection. An
+explicit variant restricts the search. Offline searches measure fresh timings
+and leave installation to the caller. Schedule-only sweeps can use cached knobs
+to pin the geometry before measuring the requested schedules.
 Output copies are measured when the selected path requires them. Input generation, weight preparation, compilation and correctness
 checks are outside measurement. Match the deployment's input and output layouts
 when reusing automatic results; kernel-only records do not satisfy this objective.
@@ -916,28 +936,38 @@ Each variant's winning knobs are stored in its fixed-variant managed-cache
 records and the MegaMoE compatibility file when persistence is enabled. The
 overall selection has a separate managed entry containing the variant and knobs,
 matched to the workspace capacity, per-rank live-token counts, eligible variants
-and execution contract. Enabled tuning reuses fixed-variant records only when
-their capacity and EP-wide live-token count match the requested workload;
-otherwise it searches that variant's knob grid. Replay retains token-bucket and
-capacity fallbacks for fixed variants. On an overall miss, cached winners are
-checked and timed before comparing variants; a rejected cached choice triggers
-a fresh search within that variant. Reused records retain their search score.
-Overall selections from the previous fallback-only search are invalidated.
-An explicit fresh search bypasses both levels. Skipping fixed-variant tuning
-compares heuristic knobs
-without publishing fixed-variant managed records. A variant-selection replay
+and execution contract. Enabled tuning reuses fixed-variant records only
+when their capacity, EP-wide live-token count, and permission to search
+in-kernel reduction match. At the same capacity, fixed-variant replay on
+Blackwell and Rubin prefers an exact live count, then the smallest compatible
+upper count, then the largest lower count. Without a usable record at that
+capacity, replay can use a full-capacity record from the smallest compatible
+upper capacity or the largest lower capacity. Knobs must remain valid for the
+requested workspace; reused records retain their original workload. On an overall miss, cached winners are checked
+and timed before comparing variants. A rejected cached choice triggers a
+fresh search within that variant. Reused records retain their search score.
+Managed variant replay can restore the winner's missing compatibility file
+entry from its measured knob record.
+Older Rubin overall selections from the fallback-only search are invalidated.
+Blackwell fixed-variant replay can use a compatible kernel-only record if it
+matches a higher-priority live bucket. It prefers complete-forward records at the same
+live count. Kernel-only records are never used to time comparisons between
+variants.
+An explicit fresh search bypasses both levels. A candidate rejected by CUDA
+graph capture is dropped from the search. Skipping fixed-variant tuning
+compares heuristic knobs without publishing fixed-variant managed records. A variant-selection replay
 miss uses the inference heuristic and leaves selection pending. Low-level tuning
 of already-staged workspaces remains available for kernel measurements.
 
 Use `layer.get_tuned_config()` to reconstruct a fixed layer after variant
 selection. It returns the concrete kernel config with the selected variant and
 knobs. The knobs-only getter retains its meaning; those knobs alone do not
-identify the variant. Weight preprocessing is shared between Rubin variants.
+identify the variant. Both variants share weight preprocessing on each architecture.
 Automatic workspace handles own separate selection state. Later selection can
 replace a captured default workspace while its old storage remains available to
 existing graphs; captured explicit handles require a new handle.
 
-Rubin automatic workspaces reuse their agreed configuration during ordinary
+Automatic variant workspaces reuse their agreed configuration during ordinary
 eager execution, without selection collectives or cache lookups on each forward.
 Calling the layer inside an explicit tuning or replay context performs collective
 checks; the first bare forward afterward reconciles the ambient cache and controls.
@@ -1371,12 +1401,14 @@ benchmark workload (`live_tokens`) in each JSON entry. Different workloads at
 the same capacity coexist; retuning the same pair replaces its winner. No
 profile tag is required. This applies to SM90, SM100, and SM107 tuners.
 
-Lookup first matches capacity exactly, then selects the smallest recorded live
-bucket at least as large as the workload, or the largest bucket if none is
-large enough. Legacy entries without `live_tokens` count as full-capacity
-buckets. If the requested capacity has no buckets, lookup retains the
-capacity-based fallback. Default callers without a live count select for full
-capacity.
+Lookup first filters records for compatibility with the current configuration.
+At the requested capacity, it selects the smallest compatible live bucket at
+least as large as the workload, or the largest bucket if none is large enough.
+Legacy entries without `live_tokens` count as full-capacity buckets. With no
+usable record at the requested capacity, lookup retains capacity-based fallback.
+SM100 fixed-variant replay uses only compatible full-capacity records for this
+fallback, preferring the smallest upper capacity, then the largest lower one.
+Default callers without a live count select for full capacity.
 
 Before CUDA graph capture, enumerate `layer.live_token_buckets(capacity)`, create
 `layer.create_workspace(capacity, live_tokens=bucket)`, and warm each handle.
@@ -1384,7 +1416,10 @@ Use the same cache and allocation order on all EP ranks. Select the handle using
 the EP-wide maximum padded token count; the handle retains its tactic and
 addresses through capture and replay. Equal tactics at the same capacity share
 buffers; distinct tactics require additional memory. Restart to reload tuning.
-Explicit knob dictionaries override offline tuning; SM107 requires `knobs="cache"`.
+Explicit knob dictionaries override offline tuning. SM100 and SM107 CuTeDSL
+configs require `knobs="cache"` for this file lookup; `None` uses built-in
+defaults. Existing Blackwell callers that used `None` to load offline results
+must switch to `"cache"`.
 
 For decode capacity 512 and prefill capacity 16384, record workloads separately
 under each capacity, for example `--max-tokens 512 --live-tokens 128` and
