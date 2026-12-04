@@ -4017,3 +4017,29 @@ def test_a_bulk_update_that_raises_part_way_retires_the_kept_weights():
             bulk(view, [("w2", replacement), ("no value",)])
         assert view["w2"] is replacement  # the first item went in before the error
         assert api.kept_weights(view, "class")[0] is None
+
+
+def test_tuned_head_counts_the_placements_of_one_grouped_object_once():
+    """``schedule.tuned_head`` counts compiled objects: grouped records that differ in their launch arguments alone (the
+    raster order, the grid) are one object -- the identity ``blocks.compile.object_record`` compiles under -- so they do
+    not shut out the record of a second object; and the first record stays whatever the limit."""
+    import dataclasses
+
+    from flashinfer.fused_moe.batch_invariant import schedule as S
+    from flashinfer.fused_moe.batch_invariant.blocks.compile import object_record
+    from flashinfer.gemm.batch_invariant.generator import Knobs
+
+    gm = Knobs((128, 256), (1, 2), False, True, "m", 1)
+    gg = dataclasses.replace(gm, grid_clusters=7)
+    gn = dataclasses.replace(gm, raster_along="n")
+    g2 = Knobs((128, 192), (1, 2), False, True, "m", 1)
+    g3 = Knobs((256, 256), (2, 1), True, True, "m", 1)
+    for g in (gm, gg, gn, g2, g3):
+        assert S.object_key(g) == object_record(g)
+    assert S.object_key(gg) == S.object_key(gn) == S.object_key(gm) == gm
+    assert S.tuned_head([gm, gg, g2, g3]) == [gm, gg, g2]
+    assert S.tuned_head([gm, gn, gg, g2, g3]) == [gm, gn, gg, g2]
+    for limit in (0, -3):
+        assert S.tuned_head([gm, g2, g3], limit) == [gm]
+        assert S.tuned_head([gm, gg, g2], limit) == [gm, gg]
+        assert S.tuned_head([], limit) == []

@@ -54,17 +54,21 @@ ZERO_FILL_BYTES_PER_CLK = {"sm_107": 24.0, "sm_100": 56.0, "sm_103": 56.0}
 
 
 def object_key(cfg: Knobs) -> Knobs:
-    """The compiled object a ranked record launches: a grouped record without its raster order (a launch argument of the
-    grouped body, so a raster twin is its record's object), a swapped record itself."""
-    return cfg if cfg.swap_ab else dataclasses.replace(cfg, raster_along="m")
+    """The compiled object a ranked record launches: a grouped record without its launch arguments, the raster order and
+    the grid (``blocks.compile.object_record``: a raster twin or another grid of a record is that record's object), a
+    swapped record itself."""
+    if cfg.swap_ab:
+        return cfg
+    return dataclasses.replace(cfg, raster_along="m", grid_clusters=0)
 
 
 def tuned_head(
     ranked: Sequence[Knobs], objects: int = TUNE_OBJECTS_GEMM2
 ) -> List[Knobs]:
     """The records of a ranked list the autotuner profiles: in rank order, those of its first ``objects`` compiled objects
-    (the first record always; a later record of an object already kept stays: it compiles nothing). A part of the ranked
-    list in its order, so the dispatcher's pick, the list's first record, is untouched."""
+    (the first record always, whatever ``objects``; a later record of an object already kept stays: it compiles nothing).
+    A part of the ranked list in its order, so the dispatcher's pick, the list's first record, is untouched."""
+    objects = max(1, objects)
     kept: List[Knobs] = []
     out: List[Knobs] = []
     for cfg in ranked:
