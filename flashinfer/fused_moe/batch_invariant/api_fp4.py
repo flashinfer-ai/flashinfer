@@ -745,6 +745,46 @@ def _weight_operand(
     return chain.at(in_fmt), w4.permute(1, 2, 0), w_sf.reshape(-1)
 
 
+def check_records(
+    op: str,
+    config1: Knobs,
+    config2: Knobs,
+    w: MoEWeightsFp4,
+    H: int,
+    I: int,
+    E: int,
+    in1: str,
+    in2: str,
+) -> None:
+    """The two GEMMs' records against the pair's record space at the shape and instruction classes (the grouped entry's
+    rule): a record outside it -- a caller's, or a hand-made tactic's -- is a host error before anything is compiled or
+    launched."""
+    pair = w.pair
+    for cfg, N, K, chain, fmt in (
+        (config1, w.w1.shape[1], H, w.chain1, in1),
+        (config2, H, I, w.chain2, in2),
+    ):
+        if fmt not in pair.fmts or chunks_for(N, K, fmt) != 1:
+            raise ValueError(
+                f"{op}: the grouped class takes unsplit expert weight shapes"
+            )
+        if cfg.gather_a:
+            ok = cfg.swap_ab and _k.can_implement_swapped_blockscaled(
+                cfg, N, K, E, chain, fmt
+            )
+            kind = "gather record"
+        elif cfg.swap_ab:
+            ok = _k.can_implement_swapped_blockscaled(cfg, N, K, E, chain, fmt)
+            kind = "swapped record"
+        else:
+            ok = _k.can_implement_grouped_blockscaled(cfg, N, K, E, chain, fmt)
+            kind = "record"
+        if not ok:
+            raise ValueError(
+                f"{op}: {kind} {cfg.describe()} does not implement ({N}, {K}, {E}, {chain}, {fmt})"
+            )
+
+
 def _weight_operands(w: MoEWeightsFp4, in1: str, in2: str) -> tuple:
     """The fused launch's operands of the weights alone at the two GEMMs' instruction classes: the two chains and each
     GEMM's :func:`_weight_operand`."""
@@ -1607,30 +1647,7 @@ def fused_moe_fp4(
         )
     if path == "dense":
         check_weights(w, op)
-        # the records' acceptance (the grouped entry's rule, for a caller's records)
-        for cfg, N, K, chain, fmt in (
-            (config1, w.w1.shape[1], H, chain1, in1),
-            (config2, H, I, chain2, in2),
-        ):
-            if fmt not in pair.fmts or chunks_for(N, K, fmt) != 1:
-                raise ValueError(
-                    f"{op}: the grouped class takes unsplit expert weight shapes"
-                )
-            if cfg.gather_a:
-                ok = cfg.swap_ab and _k.can_implement_swapped_blockscaled(
-                    cfg, N, K, E, chain, fmt
-                )
-                kind = "gather record"
-            elif cfg.swap_ab:
-                ok = _k.can_implement_swapped_blockscaled(cfg, N, K, E, chain, fmt)
-                kind = "swapped record"
-            else:
-                ok = _k.can_implement_grouped_blockscaled(cfg, N, K, E, chain, fmt)
-                kind = "record"
-            if not ok:
-                raise ValueError(
-                    f"{op}: {kind} {cfg.describe()} does not implement ({N}, {K}, {E}, {chain}, {fmt})"
-                )
+        check_records(op, config1, config2, w, H, I, E, in1, in2)
         return _fused_moe_fp4_run(
             w, x_rows, x4, x_sf, x_pts, sf_src, unit_pts, experts, scales, out, config1, config2, in1, in2,
             T, H, k, E, I, gsi, plan=plan, round_scales=round_scales, return_intermediates=return_intermediates,

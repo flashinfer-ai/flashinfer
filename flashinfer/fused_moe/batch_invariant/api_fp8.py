@@ -437,6 +437,18 @@ def fused_moe_fp8(
             T, k, H, I, E, sm_count, family, gated=w.gated, chain1=w.chain1
         )
         config1, config2 = config1 or c1, config2 or c2
+    check_records(config1, config2, w, H, I, E)
+    return _fused_moe_fp8_run(
+        xq, experts, scales, w, out, config1, config2, T, H, k, E, I,
+        plan=plan, return_intermediates=return_intermediates, w_round=w_round,
+    )  # fmt: skip
+
+
+def check_records(
+    config1: Knobs, config2: Knobs, w: MoEWeightsE4M3, H: int, I: int, E: int
+) -> None:
+    """The two GEMMs' records against the class's record space at the shape (the grouped entry's rule): a record outside
+    it -- a caller's, or a hand-made tactic's -- is a host error before anything is compiled or launched."""
     for cfg, N, K, chain in (
         (config1, w.w1q.shape[1], H, w.chain1),
         (config2, H, I, GEMM2_CHAIN),
@@ -446,10 +458,6 @@ def fused_moe_fp8(
                 f"fused_moe_fp8: the record {cfg.describe()} does not implement (N={N}, K={K}, E={E}, "
                 f"{chain.describe()}); the shape's records are `all_valid_configs_fp8` / `all_valid_configs_swapped_fp8`"
             )
-    return _fused_moe_fp8_run(
-        xq, experts, scales, w, out, config1, config2, T, H, k, E, I,
-        plan=plan, return_intermediates=return_intermediates, w_round=w_round,
-    )  # fmt: skip
 
 
 def _weight_operands(w: MoEWeightsE4M3) -> tuple:

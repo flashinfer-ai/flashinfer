@@ -1179,28 +1179,7 @@ def fused_moe_mxfp8(
         raise ValueError(
             f"{name}: the plan's form (padded: 3 tensors, dual: 5) must match the packing"
         )
-    # the records' acceptance (the grouped entry's rule, for a caller's records)
-    c1_chain = MxChain.of(w.chain1_quant if requant == "fused" else w.chain1, in_fmt)
-    for cfg, N, K, chain in (
-        (config1, w.w1.shape[1], H, c1_chain),
-        (config2, H, I, MxChain.of(GEMM2_CHAIN, in_fmt)),
-    ):
-        if cfg.gather_a:
-            ok = cfg.swap_ab and _k.can_implement_swapped_mxfp8(
-                cfg, N, K, E, chain, in_fmt, 0
-            )
-            kind = "gather record"
-        elif cfg.swap_ab:
-            kb = 0 if mixed else _k.swap_k_block_arg(in_fmt, K, None)
-            ok = _k.can_implement_swapped_mxfp8(cfg, N, K, E, chain, in_fmt, kb)
-            kind = "swapped record"
-        else:
-            ok = _k.can_implement_grouped_mxfp8(cfg, N, K, E, chain, in_fmt)
-            kind = "record"
-        if not ok:
-            raise ValueError(
-                f"{name}: {kind} {cfg.describe()} does not implement (N={N}, K={K}, E={E}, {chain.describe()}, {in_fmt})"
-            )
+    check_records(name, config1, config2, w, H, I, E, in_fmt, requant, mixed)
     return _fused_moe_mxfp8_run(
         xq, xsf8, experts, scales, w, out, config1, config2, in_fmt, path, requant, in_kernel, T, H, k, E, I,
         plan=plan, return_intermediates=return_intermediates, w_round=w_round,
@@ -1235,6 +1214,44 @@ def _mx_forms(
         and decode_form_ok(T, k, E, H)
     )
     return config1, in_kernel
+
+
+def check_records(
+    name: str,
+    config1: Knobs,
+    config2: Knobs,
+    w: Any,
+    H: int,
+    I: int,
+    E: int,
+    in_fmt: str,
+    requant: str = "fused",
+    mixed: bool = False,
+) -> None:
+    """The two GEMMs' records against the class's record space at the shape and instruction class (the grouped entry's
+    rule): a record outside it -- a caller's, or a hand-made tactic's -- is a host error before anything is compiled or
+    launched."""
+    c1_chain = MxChain.of(w.chain1_quant if requant == "fused" else w.chain1, in_fmt)
+    for cfg, N, K, chain in (
+        (config1, w.w1.shape[1], H, c1_chain),
+        (config2, H, I, MxChain.of(GEMM2_CHAIN, in_fmt)),
+    ):
+        if cfg.gather_a:
+            ok = cfg.swap_ab and _k.can_implement_swapped_mxfp8(
+                cfg, N, K, E, chain, in_fmt, 0
+            )
+            kind = "gather record"
+        elif cfg.swap_ab:
+            kb = 0 if mixed else _k.swap_k_block_arg(in_fmt, K, None)
+            ok = _k.can_implement_swapped_mxfp8(cfg, N, K, E, chain, in_fmt, kb)
+            kind = "swapped record"
+        else:
+            ok = _k.can_implement_grouped_mxfp8(cfg, N, K, E, chain, in_fmt)
+            kind = "record"
+        if not ok:
+            raise ValueError(
+                f"{name}: {kind} {cfg.describe()} does not implement (N={N}, K={K}, E={E}, {chain.describe()}, {in_fmt})"
+            )
 
 
 def _weight_operands(w: Any, in_fmt: str) -> tuple:

@@ -41,6 +41,7 @@ def _load_names() -> Dict[str, Any]:
         MoEWeightsMXFP8,
         _fused_moe_mxfp8_run,
         _mx_forms,
+        check_records,
         check_shape_mxfp8,
         check_weights,
         decode_form_default,
@@ -52,6 +53,7 @@ def _load_names() -> Dict[str, Any]:
     return dict(
         GROUP_ALIGN=GROUP_ALIGN,
         MoEWeightsMXFP8=MoEWeightsMXFP8,
+        check_records=check_records,
         check_shape_mxfp8=check_shape_mxfp8,
         check_weights=check_weights,
         keep_weights=keep_weights,
@@ -230,6 +232,22 @@ class BatchInvariantMxfp8Runner(BatchInvariantFp8BlockRunner):
             _names.keep_weights(view, ticket, in_fmt, w)
 
         return w, pending
+
+    def _accept_tactic(self, tactic: tuple, c1: Any, c2: Any, w: Any) -> None:
+        memo = self._memo()
+        key = ("tactic", tactic, self._hidden)
+        if key not in memo:
+            _names.check_records(
+                "fused_moe_mxfp8",
+                c1,
+                c2,
+                w,
+                self._hidden,
+                w.intermediate_size,
+                w.num_experts,
+                self._in_fmt or "mxfp8",
+            )
+            keep_pick(memo, key, ())
 
     def _weight_tensors(self, w) -> List[torch.Tensor]:
         return [w.w1, w.w1_sf, w.w2, w.w2_sf]

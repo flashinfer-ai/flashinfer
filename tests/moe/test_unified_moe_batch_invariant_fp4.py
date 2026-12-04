@@ -6138,3 +6138,43 @@ def test_a_mutable_item_of_the_weight_view_changed_in_place_is_seen(pair):
         layer(pack, W)
     params.pop()
     assert torch.equal(bits(layer(pack, W)), ref)
+
+
+@needs_device
+@all_pairs
+def test_a_tactic_outside_the_record_space_is_refused_once(pair, monkeypatch):
+    """``runner.forward(tactic=...)`` with a record outside the class's space (a hand-made tactic: a weight tile no
+    record has) is a host error, not an assertion or a compile, as the op's public entry refuses a caller's record. The
+    question is asked once per tactic and shape, so a replayed winner pays for it at its first call only, and never for
+    the dispatcher's pick."""
+    from flashinfer.fused_moe.batch_invariant import runner_fp4 as M
+
+    T, k, H, I, E = 9, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=137)
+    layer = _layer(k, E, I, quant=_QUANT[pair])
+    W = _weights(w1, w2, quant=_QUANT[pair])
+    pack = _lp(pair, x, logits)
+    runner = layer.runners[0]
+
+    ref = bits(layer(pack, W))
+    tactics = runner.get_valid_tactics(runner.pack_inputs(pack, W), None)
+    good = tuple(tactics[-1])
+    outside = (96,) + good[1:]  # a 96-row weight tile
+    with pytest.raises(ValueError, match="does not implement"):
+        runner.forward(runner.pack_inputs(pack, W), tactic=outside)
+    calls = []
+    name = "check_records_mixed" if pair.mixed else "check_records"
+    orig = getattr(M._names, name)
+    monkeypatch.setattr(
+        M._names, name, lambda *a, **kw: (calls.append(1), orig(*a, **kw))[1]
+    )
+    runner._picks.clear()
+    for _ in range(3):
+        out = runner.forward(runner.pack_inputs(pack, W), tactic=good)
+        assert torch.equal(bits(out), ref)
+    assert len(calls) == 1
+    assert torch.equal(bits(runner.forward(runner.pack_inputs(pack, W))), ref)
+    assert len(calls) == 1  # the dispatcher's pick is not asked
+    with pytest.raises(ValueError, match="does not implement"):
+        runner.forward(runner.pack_inputs(pack, W), tactic=outside)
+    assert len(calls) == 2

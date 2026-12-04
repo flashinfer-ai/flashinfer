@@ -4674,3 +4674,41 @@ def test_a_weight_view_for_another_shape_is_unsupported_not_malformed():
             layer(pack, W)
         view[name] = saved
         assert torch.equal(bits(layer(pack, W)), ref), name
+
+
+@needs_device
+def test_a_tactic_outside_the_record_space_is_refused_once(monkeypatch):
+    """``runner.forward(tactic=...)`` with a record outside the class's space (a hand-made tactic: a weight tile no
+    record has) is a host error, not an assertion or a compile, as the op's public entry refuses a caller's record. The
+    question is asked once per tactic and shape, so a replayed winner pays for it at its first call only, and never for
+    the dispatcher's pick."""
+    from flashinfer.fused_moe.batch_invariant import runner_mxfp8 as M
+
+    T, k, H, I, E = 9, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=133)
+    layer, W = _layer(k, E, I), _weights(w1, w2)
+    pack = _logits_pack(_quant(x), logits)
+    runner = layer.runners[0]
+
+    ref = bits(layer(pack, W))
+    tactics = runner.get_valid_tactics(runner.pack_inputs(pack, W), None)
+    good = tuple(tactics[-1])
+    outside = (96,) + good[1:]  # a 96-row weight tile
+    with pytest.raises(ValueError, match="does not implement"):
+        runner.forward(runner.pack_inputs(pack, W), tactic=outside)
+    calls = []
+    name = "check_records"
+    orig = getattr(M._names, name)
+    monkeypatch.setattr(
+        M._names, name, lambda *a, **kw: (calls.append(1), orig(*a, **kw))[1]
+    )
+    runner._picks.clear()
+    for _ in range(3):
+        out = runner.forward(runner.pack_inputs(pack, W), tactic=good)
+        assert torch.equal(bits(out), ref)
+    assert len(calls) == 1
+    assert torch.equal(bits(runner.forward(runner.pack_inputs(pack, W))), ref)
+    assert len(calls) == 1  # the dispatcher's pick is not asked
+    with pytest.raises(ValueError, match="does not implement"):
+        runner.forward(runner.pack_inputs(pack, W), tactic=outside)
+    assert len(calls) == 2

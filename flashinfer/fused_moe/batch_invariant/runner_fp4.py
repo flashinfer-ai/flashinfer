@@ -78,11 +78,13 @@ def _load_names() -> Dict[str, Any]:
         _device_key,
         _fused_moe_fp4_run,
         _gs_inv,
+        check_records,
         check_weights,
         gather_form_ok,
         gather_sf_layout,
     )
     from .api_mxfp8 import _fused_moe_mxfp8_run, check_activation_pack
+    from .api_mxfp8 import check_records as check_records_mixed
     from .api_mxfp8 import check_weights as check_weights_mixed
     from .blocks.scheduler import MAX_E
     from .route_plan import ROUTE_PLAN_MAX_SLOTS, ROUTE_PLAN_MAX_TOKENS
@@ -107,6 +109,8 @@ def _load_names() -> Dict[str, Any]:
         gs_inv=_gs_inv,
         gather_form_ok=gather_form_ok,
         gather_sf_layout=gather_sf_layout,
+        check_records=check_records,
+        check_records_mixed=check_records_mixed,
         check_weights=check_weights,
         check_weights_mixed=check_weights_mixed,
         keep_weights=keep_weights,
@@ -950,6 +954,17 @@ class BatchInvariantFp4Runner(MoERunner):
                 c1 = dataclasses.replace(
                     c1, gather_a=False
                 )  # the mixed classes read the token box: no gather form
+            if not (tactic == -1 or tactic is None):
+                # a given tactic's records against the class's record space (a hand-made tactic is a host error, as the
+                # op's public entry refuses it): once per tactic and hidden size
+                memo = self._memo()
+                accepted = ("tactic", tuple(tactic), H)
+                if accepted not in memo:
+                    _names.check_records_mixed(
+                        "fused_moe_mxfp4w8a", c1, c2, w, H, self.config.experts.intermediate_size,
+                        w.num_experts, self._in_fmt or pair.fmts[0], "fused", True,
+                    )  # fmt: skip
+                    keep_pick(memo, accepted, ())
             # the op's launch on the validated pack (the pack proved every rule the public entry checks)
             _names.fused_moe_mxfp8_run(
                 x, sf, ids, wts, w, out, c1, c2, self._in_fmt or pair.fmts[0], path, "fused", False,
@@ -1026,6 +1041,16 @@ class BatchInvariantFp4Runner(MoERunner):
                 w.classes(self._part[1] if self._part is not None else None),
             )
         in1, in2 = classes
+        if not (tactic == -1 or tactic is None):
+            # a given tactic's records against the pair's record space (a hand-made tactic is a host error, as the op's
+            # public entry refuses it): once per tactic, hidden size and GEMM1 form
+            asked = ("tactic", tuple(tactic), H, c1.gather_a)
+            if asked not in memo:
+                _names.check_records(
+                    "fused_moe_fp4", c1, c2, w, H, self.config.experts.intermediate_size,
+                    w.num_experts, in1, in2,
+                )  # fmt: skip
+                keep_pick(memo, asked, ())
         _names.fused_moe_fp4_run(
             w, x_rows, x4, x_sf, x_pts, sf_src, unit_pts, ids, wts, out, c1, c2, in1, in2,
             T, H, ids.shape[1], w.num_experts, self.config.experts.intermediate_size, gsi,
