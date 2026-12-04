@@ -289,9 +289,7 @@ class GdnPool:
                 torch.zeros((n, *x.shape[1:]), dtype=x.dtype, device=self.device)
                 for x in rows
             )
-        _module().gdn_batch_invariant_stash(
-            *rows, slots, starts, ends, pool, self.cnt, *self._hist
-        )
+        _module().stash(*rows, slots, starts, ends, pool, self.cnt, *self._hist)
         for slot, n in zip(slot_list, tails, strict=True):
             if n:
                 self.pending[slot] = n
@@ -338,10 +336,8 @@ class GdnPool:
         """One token per slot: ``out[i]`` is the row of ``slots[i]``'s sequence at its position."""
         self.rebuild(pool)
         try:
-            _module().gdn_batch_invariant_decode_step(
-                q, k, v, g, beta, slots, out, pool, *self._side(), scale
-            )
-        except (RuntimeError, ValueError) as e:
+            _module().step(q, k, v, g, beta, slots, out, pool, *self._side(), scale)
+        except RuntimeError as e:
             _raise_if_misaligned(e)
             raise
 
@@ -352,7 +348,7 @@ class GdnPool:
         only marks the bf16 state copy for a refresh."""
         q, k, v, g, beta = packed
         try:
-            _module().gdn_batch_invariant_decode_span(
+            _module().span(
                 q,
                 k,
                 v,
@@ -367,7 +363,7 @@ class GdnPool:
                 *self._side(),
                 scale,
             )
-        except (RuntimeError, ValueError) as e:
+        except RuntimeError as e:
             _raise_if_misaligned(e)
             raise
 

@@ -4,8 +4,10 @@
 and the rows cached since it, one CTA per (request, v-head).
 
 Every scalar floating-point operation is a primitive of :class:`.cute_ext.GdnF32` (explicit ``.rn`` add / sub / mul /
-fma, the approximate ``lg2`` / ``ex2`` / ``rsqrt`` instructions, ``cvt.rn.bf16x2.f32``); every tensor-core product is an
-``mma.sync`` on registers (:mod:`.ptx`), so nothing here is left to the compiler to contract or reorder.
+fma, ``neg``, the approximate ``lg2`` / ``ex2`` / ``rsqrt`` instructions, ``cvt.rn.bf16x2.f32``); every tensor-core
+product is an ``mma.sync`` on registers (:mod:`.ptx`), so no multiply-add here is left to the compiler to contract or
+reorder. The one operation that is a library routine rather than an instruction is the gate's ``exp`` (libdevice
+``expf``, the function ``torch.exp`` applies on the prefill side).
 """
 
 from __future__ import annotations
@@ -1113,20 +1115,124 @@ _KEYS: dict = {}
 def _kernel(kind: str, device: torch.device):
     key = _KEYS.get(device)
     if key is None:
-        key = _KEYS[device] = gdn_device_target(device).compile_key
+        key = gdn_device_target(device).compile_key
+        # the first use of a device loads the three kernels and launches each once, as the one nvcc module did
+        for other in ("step", "span", "stash"):
+            _compiled(other, key)
+        _first_launches(device, key)
+        _KEYS[device] = key
     return _compiled(kind, key)
 
 
+def _first_launches(device: torch.device, key: tuple) -> None:
+    """One launch of each kernel on a slot that does not exist (its CTAs end at once): a kernel's first launch waits
+    for the work queued on its stream, so it happens here rather than at a later call. Not inside a graph capture."""
+    with torch.cuda.device(device):
+        if torch.cuda.is_current_stream_capturing():
+            return
+
+        def z(*shape, dtype=torch.bfloat16):
+            return torch.zeros(shape, dtype=dtype, device=device)
+
+        f32, i32 = torch.float32, torch.int32
+        row, gate, zero = z(1, 1, D), z(1, 1, dtype=f32), z(1, dtype=i32)
+        none = torch.full((1,), -1, dtype=i32, device=device)
+        state, cnt = z(1, 1, D, D, dtype=f32), z(1, 1, dtype=i32)
+        ring = z(1, 1, CH, dtype=f32)
+        side = (z(1, 1, D, D), cnt, ring, ring, z(1, CH, 1, D), z(1, 1, CH, CH), z(1, 1, CH, CH), z(1, 1, CH, D),
+                z(1, 1, CH, D), 1.0)  # fmt: skip
+        _compiled("step", key)(
+            row, row, row, gate, gate, none, none, none, none, z(1, 1, D), state, *side
+        )
+        _compiled("span", key)(
+            row, row, row, gate, gate, none, zero, zero, zero, z(0, 1, D), state, *side
+        )
+        hist = z(CH, 1, D)
+        _compiled("stash", key)(
+            row, row, gate, gate, none, zero, zero, state, cnt, hist, hist,
+            z(CH, 1, dtype=f32), z(CH, 1, dtype=f32),
+        )  # fmt: skip
+
+
 def _call(fn, device: torch.device, *args) -> None:
-    if device.index is None or device.index == torch.cuda.current_device():
-        fn(*args)
-    else:
-        with torch.cuda.device(device):
+    try:
+        if device.index is None or device.index == torch.cuda.current_device():
             fn(*args)
+        else:
+            with torch.cuda.device(device):
+                fn(*args)
+    except ValueError as e:
+        raise RuntimeError(str(e)) from e
+
+
+def _refuse(what: str):
+    raise RuntimeError(f"the gdn batch-invariant step launch: {what}")
+
+
+def _check_rows(k, v, g, beta) -> tuple:
+    T, HQ, HV = k.shape[0], k.shape[1], v.shape[1]
+    if k.ndim != 3 or v.ndim != 3 or k.shape[2] != D or v.shape[2] != D:
+        _refuse("head dim must be 128")
+    if HQ <= 0 or HV <= 0 or HV % HQ:
+        _refuse("the v-head count must be a multiple of the q-head count")
+    if v.shape[0] != T or g.shape != (T, HV) or beta.shape != (T, HV):
+        _refuse("k, v, g and beta take one row per token")
+    for t in (k, v, g, beta):
+        if not t.is_contiguous() or t.device != k.device:
+            _refuse("inputs must be contiguous and on one device")
+    return T, HQ, HV
+
+
+def _check_step(q, k, v, g, beta, out, state, side, span: bool) -> None:
+    """The sizes the kernel indexes by: what the nvcc binding checked before launching."""
+    T, _, HV = _check_rows(k, v, g, beta)
+    if q.shape != k.shape or not q.is_contiguous():
+        _refuse("q and k take the same contiguous shape")
+    if out.shape != v.shape and not (span and out.shape[0] == 0):
+        _refuse("the output takes v's shape")
+    if not out.is_contiguous() or not state.is_contiguous():
+        _refuse("the output and the pool must be contiguous")
+    if state.ndim != 4 or state.shape[1:] != (HV, D, D):
+        _refuse("the pool is [slots, v heads, 128, 128]")
+    state_bf16, cnt, ring_l, ring_b, kn, m_rows, x_rows, vks_rows, nv_rows = side
+    cap = cnt.shape[0]
+    if (
+        state.shape[0] > cap
+        or cnt.shape != (cap, HV)
+        or state_bf16.shape != (cap, HV, D, D)
+        or ring_l.shape != (cap, HV, CH)
+        or ring_b.shape != (cap, HV, CH)
+        or kn.shape != (cap, CH, HV, D)
+        or m_rows.shape != (cap, HV, CH, CH)
+        or x_rows.shape != (cap, HV, CH, CH)
+        or vks_rows.shape != (cap, HV, CH, D)
+        or nv_rows.shape != (cap, HV, CH, D)
+    ):
+        _refuse("the side buffers do not hold the pool's slots")
+    for t in (q, out, state, cnt):
+        if t.device != k.device:
+            _refuse("every tensor must be on the inputs' device")
 
 
 class StepModule:
-    """The class's three launches behind the names the nvcc module had."""
+    """The class's three launches. ``step`` / ``span`` / ``stash`` launch as they are: :class:`.pool.GdnPool` calls
+    them with its own side buffers and tensors the public entry has checked. The entries under the nvcc module's names
+    check what that module's binding checked before launching."""
+
+    @staticmethod
+    def step(q, k, v, g, beta, slots, out, state, *side_and_scale) -> None:
+        _call(
+            _kernel("step", q.device), q.device, q, k, v, g, beta, slots, slots, slots,
+            slots, out, state, *side_and_scale,
+        )  # fmt: skip
+
+    @staticmethod
+    def span(q, *rest) -> None:
+        _call(_kernel("span", q.device), q.device, q, *rest)
+
+    @staticmethod
+    def stash(k, *rest) -> None:
+        _call(_kernel("stash", k.device), k.device, k, *rest)
 
     @staticmethod
     def gdn_batch_invariant_decode_step(
@@ -1135,10 +1241,14 @@ class StepModule:
     ) -> None:  # fmt: skip
         if slots.numel() != q.shape[0]:
             raise RuntimeError("a step takes one token per slot")
-        _call(
-            _kernel("step", q.device), q.device, q, k, v, g, beta, slots, slots, slots,
-            slots, out, state, state_bf16, cnt, ring_l, ring_b, kn, m_rows, x_rows,
-            vks_rows, nv_rows, float(scale),
+        _check_step(
+            q, k, v, g, beta, out, state,
+            (state_bf16, cnt, ring_l, ring_b, kn, m_rows, x_rows, vks_rows, nv_rows),
+            False,
+        )  # fmt: skip
+        StepModule.step(
+            q, k, v, g, beta, slots, out, state, state_bf16, cnt, ring_l, ring_b, kn,
+            m_rows, x_rows, vks_rows, nv_rows, float(scale),
         )  # fmt: skip
 
     @staticmethod
@@ -1151,10 +1261,14 @@ class StepModule:
         n = slots.numel()
         if starts.numel() != n or ends.numel() != n or prefix.numel() != n:
             raise RuntimeError("starts, ends and prefix take one entry per slot")
-        _call(
-            _kernel("span", q.device), q.device, q, k, v, g, beta, slots, starts, ends,
-            prefix, out, state, state_bf16, cnt, ring_l, ring_b, kn, m_rows, x_rows,
-            vks_rows, nv_rows, float(scale),
+        _check_step(
+            q, k, v, g, beta, out, state,
+            (state_bf16, cnt, ring_l, ring_b, kn, m_rows, x_rows, vks_rows, nv_rows),
+            True,
+        )  # fmt: skip
+        StepModule.span(
+            q, k, v, g, beta, slots, starts, ends, prefix, out, state, state_bf16, cnt,
+            ring_l, ring_b, kn, m_rows, x_rows, vks_rows, nv_rows, float(scale),
         )  # fmt: skip
 
     @staticmethod
@@ -1174,7 +1288,21 @@ class StepModule:
         hist_beta,
     ) -> None:
         """The raw rows ``[starts[i], ends[i])`` of a prefill's open tails are kept next to ``slots[i]``."""
-        _call(
-            _kernel("stash", k.device), k.device, k, v, g, beta, slots, starts, ends,
-            state, cnt, hist_k, hist_v, hist_g, hist_beta,
+        _, HQ, HV = _check_rows(k, v, g, beta)
+        rows = cnt.shape[0] * CH
+        if starts.numel() != slots.numel() or ends.numel() != slots.numel():
+            _refuse("starts and ends take one entry per slot")
+        if (
+            state.shape[0] > cnt.shape[0]
+            or state.shape[1] != HV
+            or cnt.shape[1] != HV
+            or hist_k.shape != (rows, HQ, D)
+            or hist_v.shape != (rows, HV, D)
+            or hist_g.shape != (rows, HV)
+            or hist_beta.shape != (rows, HV)
+        ):
+            _refuse("the kept rows do not hold the pool's slots")
+        StepModule.stash(
+            k, v, g, beta, slots, starts, ends, state, cnt, hist_k, hist_v, hist_g,
+            hist_beta,
         )  # fmt: skip

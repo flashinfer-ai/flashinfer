@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The floating-point primitives of the GDN class's step kernel: :class:`..fp_interface.cute.CuteF32` plus the
 instructions the pinned prefill's term contains that the shared interface does not name. Each is one PTX instruction
-(or an exact bit movement), opaque to the compiler."""
+(or an exact bit movement), opaque to the compiler, except ``exp``: libdevice ``expf``, compiled by the DSL's backend."""
 
 from __future__ import annotations
 

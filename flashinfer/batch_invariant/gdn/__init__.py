@@ -8,5 +8,9 @@ from .. import jit as _jit
 from .train import training_state_rows, training_state_slots
 
 _jit.MODULE_ROOTS.setdefault("batch_invariant_gdn", ("batch_invariant/gdn/step.py",))
+# the kernels' compile options are outside the mode's directories
+_jit.MODULE_EXTRA_SOURCES.setdefault(
+    "batch_invariant_gdn", ("gdn_kernels/device_target.py",)
+)
 
 __all__ = ["training_state_rows", "training_state_slots"]
