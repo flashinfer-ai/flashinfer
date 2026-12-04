@@ -150,6 +150,7 @@ exclude = [
   "gqa_fp8q_sm90_dispatch.json",
   "top_p_renorm_probs_specialized_workloads.json",
   "mm_mxfp8_specialized_sm107_workloads.json",
+  "allreduce_fusion_ws2_specialized_workloads.json",
 ]
 # Token-count/contract allowlist of the specialized SM120 NVFP4-W4A16 MoE
 # backend, read at import time next to its module.
@@ -344,6 +345,10 @@ extend-exclude = [
   # cuDNN Frontend sources vendored byte-faithfully for the Qwen 3.5 gated attention block (re-vendored as a clean
   # drop; the digests in its VENDOR_MANIFEST.json cover the files as written). The adapter beside it stays linted.
   "flashinfer/experimental/qwen_3_5_block/_cudnn_frost/",
+  # Agent-generated QSA sparse-paged-attention Triton kernel kept faithful to
+  # the validated artifact (dispatch-only integration edits); the backend
+  # wrapper in flashinfer/sparse.py and its tests stay linted.
+  "flashinfer/triton/kernels/qsa_sparse_attention.py",
 ]
 force-exclude = true
 
