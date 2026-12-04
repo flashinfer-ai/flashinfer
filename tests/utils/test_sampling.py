@@ -194,16 +194,19 @@ def test_softmax_low_temperature_normalization(shape, per_row_temperature):
 
 
 @pytest.mark.parametrize("vocab_size", [8192, 32768])
+@pytest.mark.parametrize("offset", [0, 4])
 @pytest.mark.parametrize(
     "temperature,logit0",
     [(0.1, 1e38), (1.0, float("inf"))],
 )
-def test_softmax_positive_infinity_matches_torch(vocab_size, temperature, logit0):
-    # A +inf logit is not the all -inf sentinel. It must not be skipped: the
-    # row's softmax is NaN, matching torch, and a finite row in the same batch
-    # must stay finite. 8192 uses the fused kernel; 32768 uses the split path.
+def test_softmax_positive_infinity_matches_torch(
+    vocab_size, offset, temperature, logit0
+):
+    # +inf is not the all -inf sentinel: row 0 is NaN like torch, row 1 finite.
     fin_idx = vocab_size // 2
-    logits = torch.full((2, vocab_size), -torch.inf, device="cuda:0")
+    storage = torch.empty(2 * vocab_size + offset, device="cuda:0")
+    logits = storage[offset:].view(2, vocab_size)
+    logits.fill_(-torch.inf)
     logits[0, 0] = logit0
     logits[0, fin_idx] = 0.0
     logits[0, fin_idx + 1] = 0.0
