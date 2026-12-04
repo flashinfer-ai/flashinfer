@@ -13,8 +13,8 @@ view taken as given), every routing input mode and every typed activation of the
 :class:`.runner.BatchInvariantMoeRunnerBase` (the pack, the fused route + plan launch, the launch). The class is the prepared
 weights' block size, read off the view at the pack and off the packed weights at the launch (a property of the call,
 never of the runner); the view names its pair (``quant``) and a view without it is declined by the layer's candidate
-filter. The tactics are the ranked block-scale record pairs in both requantization spellings (any
-tactic gives the same bits on every pack form); the combine is the slot-order fp32 fold (``do_finalize=True`` only); an
+filter. The tactics handed to the autotuner are the ranked block-scale record pairs in the dispatcher's requantization
+spelling; a tactic of either spelling replays (any tactic gives the same bits on every pack form); the combine is the slot-order fp32 fold (``do_finalize=True`` only); an
 unsupported configuration raises :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError` instead of falling back.
 """
 
@@ -24,12 +24,61 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
-from ...batch_invariant.support import unsupported
+from ...batch_invariant.support import LazyNames, unsupported
 from ..api import MoEActivationPack, MoEWeightPack
-from .runner import _TACTIC_FIELDS, _configs_from_tactic, _tactic
+from .runner import _TACTIC_FIELDS, _configs_from_tactic, _tactic, pick_generation
 from .runner_fp8_block import PAIR_DEEPSEEK_FP8, BatchInvariantFp8BlockRunner
 from .spec_fp8bs import BLOCK as QBLOCK
 from .spec_fp8bs import CLASS, CLASS_OF, MOE_FP8BS_ARCHS, VIEW_PAIR
+
+
+def _load_names() -> Dict[str, Any]:
+    from .api import keep_weights, kept_weights
+    from .api_fp8bs import (
+        MoEWeightsE4M3BS,
+        _fused_moe_fp8bs_run,
+        _gather_form,
+        _quantize_rows,
+        check_aligned,
+        check_shape_fp8bs,
+        check_weights,
+        scale_mn_view,
+    )
+    from .blocks.epilogue_fp8bs import GEMM2_CHAIN
+    from .schedule import TOP_K, active_experts, rows_per_expert, tuned_head
+    from .schedule_fp8bs import (
+        can_implement_grouped_fp8bs,
+        can_implement_swapped_fp8bs,
+        fused_quant_default,
+        gemm1_chain,
+        rank_grouped_fp8bs,
+    )
+
+    return dict(
+        MoEWeightsE4M3BS=MoEWeightsE4M3BS,
+        can_implement_grouped_fp8bs=can_implement_grouped_fp8bs,
+        can_implement_swapped_fp8bs=can_implement_swapped_fp8bs,
+        check_aligned=check_aligned,
+        check_shape_fp8bs=check_shape_fp8bs,
+        check_weights=check_weights,
+        keep_weights=keep_weights,
+        kept_weights=kept_weights,
+        fused_moe_fp8bs_run=_fused_moe_fp8bs_run,
+        gather_form=_gather_form,
+        quantize_rows=_quantize_rows,
+        scale_mn_view=scale_mn_view,
+        GEMM2_CHAIN=GEMM2_CHAIN,
+        TOP_K=TOP_K,
+        active_experts=active_experts,
+        rows_per_expert=rows_per_expert,
+        tuned_head=tuned_head,
+        fused_quant_default=fused_quant_default,
+        gemm1_chain=gemm1_chain,
+        rank_grouped_fp8bs=rank_grouped_fp8bs,
+    )
+
+
+_names = LazyNames(_load_names)
 
 #: Positions of the packed inputs: the e4m3 activations, their block scales, the expert ids, the routing weights, the two
 #: quantized weights with their block scales and the output.
@@ -64,7 +113,7 @@ class BatchInvariantDeepSeekFp8Runner(BatchInvariantFp8BlockRunner):
     """The fp8-block backend's runner for the DeepSeekFp8 x DeepSeekFp8 pair: the batch-invariant block-scale fp8 MoE
     classes. The runner keeps no per-call state: the class of a call is its packed weights' block size (read off their scale
     shapes) and the requantization spelling travels with the records, so one runner serves packs of both block sizes in any
-    order and from several threads."""
+    order and from several threads. Its memos (the dispatcher's picks, the fitted tactics) hold functions of their keys."""
 
     supported_quant_variants = (PAIR_DEEPSEEK_FP8,)
 
@@ -86,7 +135,8 @@ class BatchInvariantDeepSeekFp8Runner(BatchInvariantFp8BlockRunner):
 
     def __init__(self, config, device) -> None:
         super().__init__(config, device)
-        # a tactic's records and spelling fitted to a (hidden size, block): each entry a function of its key alone
+        # a tactic's records and spelling fitted to a (hidden size, block): each entry a function of its key alone; the
+        # picks (`_picks`) are keyed by (pick generation, token count, hidden size, block) likewise
         self._fits: Dict[tuple, tuple] = {}
 
     # ---- support ---------------------------------------------------------------------------------------------------
@@ -140,8 +190,11 @@ class BatchInvariantDeepSeekFp8Runner(BatchInvariantFp8BlockRunner):
         rows with no scale (the class quantizes them, with its permutation plan in one launch where the plan is the op's own
         and small: the pack contract's raw-bf16 encoding of a DeepSeek fp8 backend that quantizes internally), packed with
         an empty scale."""
-        from .api_fp8bs import check_aligned, check_shape_fp8bs, scale_mn_view
-
+        check_aligned, check_shape_fp8bs, scale_mn_view = (
+            _names.check_aligned,
+            _names.check_shape_fp8bs,
+            _names.scale_mn_view,
+        )
         x = act.hidden_states_q
         if x.ndim != 2 or x.dtype not in (self.X_DTYPE, torch.bfloat16):
             raise unsupported(
@@ -188,17 +241,19 @@ class BatchInvariantDeepSeekFp8Runner(BatchInvariantFp8BlockRunner):
 
     # ---- the weight view -------------------------------------------------------------------------------------------
     def _weights_from_view(self, view):
-        from .api_fp8bs import MoEWeightsE4M3BS
-
-        return MoEWeightsE4M3BS.from_view(view)
+        w, ticket = _names.kept_weights(view, CLASS)
+        if w is None:
+            w = _names.MoEWeightsE4M3BS.from_view(view)
+            _names.check_weights(w)
+            _names.keep_weights(view, ticket, CLASS, w)
+        return w
 
     def _weight_tensors(self, w) -> List[torch.Tensor]:
         return [w.w1, w.w1_sf, w.w2, w.w2_sf]
 
     def _weights_from_tensors(self, a, tensors: List[torch.Tensor]):
-        from .api_fp8bs import MoEWeightsE4M3BS
-
         w1, w1_sf, w2, w2_sf = tensors
+        MoEWeightsE4M3BS = _names.MoEWeightsE4M3BS
         return MoEWeightsE4M3BS(
             w1,
             w1_sf,
@@ -213,9 +268,7 @@ class BatchInvariantDeepSeekFp8Runner(BatchInvariantFp8BlockRunner):
     @staticmethod
     def _block_of(inputs: List[torch.Tensor]) -> int:
         """The class of packed inputs: the block size their weight scales tile."""
-        from .api_fp8bs import MoEWeightsE4M3BS
-
-        return MoEWeightsE4M3BS.block_of(inputs[_W1], inputs[_W1SF])
+        return _names.MoEWeightsE4M3BS.block_of(inputs[_W1], inputs[_W1SF])
 
     # ---- tactics ---------------------------------------------------------------------------------------------------
     def _ranked_bs(
@@ -224,10 +277,6 @@ class BatchInvariantDeepSeekFp8Runner(BatchInvariantFp8BlockRunner):
         """The ranked records of both GEMMs over both record spaces at ``T`` tokens of hidden size ``H`` in the class of
         ``block`` for the requantization spelling ``fused`` (the default spelling's at this token count when None), memoised
         (`schedule_fp8bs.rank_grouped_fp8bs`)."""
-        from .blocks.epilogue_fp8bs import GEMM2_CHAIN
-        from .schedule import TOP_K, active_experts, rows_per_expert
-        from .schedule_fp8bs import gemm1_chain, rank_grouped_fp8bs
-
         cfg = self.config
         E, k, I = (
             cfg.routing.num_experts,
@@ -236,42 +285,40 @@ class BatchInvariantDeepSeekFp8Runner(BatchInvariantFp8BlockRunner):
         )
         if fused is None:
             fused = self._fused_default(T, block)
-        rows, n_act = rows_per_expert(T, k, E), active_experts(T, k, E)
+        rows, n_act = _names.rows_per_expert(T, k, E), _names.active_experts(T, k, E)
         a = self._activation()
         sm_count, family = self._part if self._part is not None else (None, None)
         n1 = 2 * I if a.gated else I
         return (
-            rank_grouped_fp8bs(
+            _names.rank_grouped_fp8bs(
                 rows,
                 n1,
                 H,
                 E,
-                gemm1_chain(a.act, a.params, a.gated, fused),
+                _names.gemm1_chain(a.act, a.params, a.gated, fused),
                 sm_count,
                 family,
-                TOP_K,
+                _names.TOP_K,
                 n_active=n_act,
                 block=block,
             ),
-            rank_grouped_fp8bs(
+            _names.rank_grouped_fp8bs(
                 rows,
                 H,
                 I,
                 E,
-                GEMM2_CHAIN,
+                _names.GEMM2_CHAIN,
                 sm_count,
                 family,
-                TOP_K,
+                _names.TOP_K,
                 n_active=n_act,
                 block=block,
             ),
         )
 
     def _fused_default(self, T: int, block: int) -> bool:
-        from .schedule_fp8bs import fused_quant_default
-
         cfg = self.config
-        return fused_quant_default(
+        return _names.fused_quant_default(
             T,
             cfg.routing.top_k,
             cfg.routing.num_experts,
@@ -281,10 +328,20 @@ class BatchInvariantDeepSeekFp8Runner(BatchInvariantFp8BlockRunner):
 
     def _default(self, T: int, H: int, block: int = QBLOCK):
         """``(c1, c2, fused)``: the dispatcher's records and spelling at ``T`` tokens of hidden size ``H`` in the class of
-        ``block``."""
-        fused = self._fused_default(T, block)
-        r1, r2 = self._ranked_bs(T, H, block, fused)
-        return r1[0], r2[0], fused
+        ``block``, memoised per (pick generation, token count, hidden size, block): a forward ranks nothing after the
+        first at its shape and class, and a clear of the rankings retires the entries by their key."""
+        key = (pick_generation(), T, H, block)
+        p = self._picks.get(key)
+        if p is None:
+            fused = self._fused_default(T, block)
+            r1, r2 = self._ranked_bs(T, H, block, fused)
+            p = (r1[0], r2[0], fused)
+            # no lock: an entry is a function of its key, so a clear racing another thread's read or insert only costs
+            # that thread the recomputation
+            if len(self._picks) >= 256:
+                self._picks.clear()
+            self._picks[key] = p
+        return p
 
     def _fit(self, tactic: tuple, T: int, H: int, block: int):
         """``(c1, c2, fused)`` of a tactic on a pack of the class of ``block``. The spelling and the records are placements,
@@ -294,13 +351,6 @@ class BatchInvariantDeepSeekFp8Runner(BatchInvariantFp8BlockRunner):
         key = (tactic, H, block)
         fit = self._fits.get(key)
         if fit is None:
-            from .blocks.epilogue_fp8bs import GEMM2_CHAIN
-            from .schedule_fp8bs import (
-                can_implement_grouped_fp8bs,
-                can_implement_swapped_fp8bs,
-                gemm1_chain,
-            )
-
             c1, c2, fused = _configs_from_tactic_bs(tactic)
             fused = fused and block == QBLOCK
             cfg, a = self.config, self._activation()
@@ -308,18 +358,20 @@ class BatchInvariantDeepSeekFp8Runner(BatchInvariantFp8BlockRunner):
 
             def implemented(c, N, K, chain) -> bool:
                 accepts = (
-                    can_implement_swapped_fp8bs
+                    _names.can_implement_swapped_fp8bs
                     if c.swap_ab
-                    else can_implement_grouped_fp8bs
+                    else _names.can_implement_grouped_fp8bs
                 )
                 return accepts(c, N, K, E, chain, None, block)
 
             n1 = 2 * I if a.gated else I
             fit = (
                 c1
-                if implemented(c1, n1, H, gemm1_chain(a.act, a.params, a.gated, fused))
+                if implemented(
+                    c1, n1, H, _names.gemm1_chain(a.act, a.params, a.gated, fused)
+                )
                 else None,
-                c2 if implemented(c2, H, I, GEMM2_CHAIN) else None,
+                c2 if implemented(c2, H, I, _names.GEMM2_CHAIN) else None,
                 fused,
             )
             # no lock: an entry is a function of its key, so a clear racing another thread's read or insert only costs
@@ -334,20 +386,27 @@ class BatchInvariantDeepSeekFp8Runner(BatchInvariantFp8BlockRunner):
             c2 = r2[0] if c2 is None else c2
         return c1, c2, fused
 
-    def get_valid_tactics(self, inputs: List[torch.Tensor], profile) -> List[Any]:
-        """The ranked record pairs of both requantization spellings in the class of the packed weights, the dispatcher's
-        spelling first (every tactic computes the class)."""
-        self._require_built()
-        T, H = int(inputs[_X].shape[0]), int(inputs[_X].shape[1])
-        block = self._block_of(inputs)
-        default_fused = self._fused_default(T, block)
+    def _tactics(self, T: int, H: int, block: int) -> List[Any]:
+        """The tactics handed to the autotuner at ``T`` tokens of hidden size ``H`` in the class of ``block``: the ranked
+        record pairs of both requantization spellings at the 128-wide class, the dispatcher's spelling first (the
+        standalone pass alone at the 32-wide class), GEMM2's records those of its best-ranked compiled objects
+        (``schedule.tuned_head``), the dispatcher's pick first. A record left out stays a tactic the runner replays
+        (`_fit`): it is not handed to the autotuner."""
+        default = self._fused_default(T, block)
         out: List[Any] = []
-        # both requantization spellings at the 128-wide class; the 32-wide class has the standalone pass only
-        spellings = (default_fused, not default_fused) if block == QBLOCK else (False,)
-        for fused in spellings:
+        for fused in (default, not default) if block == QBLOCK else (False,):
             r1, r2 = self._ranked_bs(T, H, block, fused)
-            out += [_tactic_bs(c1, c2, fused) for c1 in r1 for c2 in r2]
+            out += [
+                _tactic_bs(c1, c2, fused) for c1 in r1 for c2 in _names.tuned_head(r2)
+            ]
         return out
+
+    def get_valid_tactics(self, inputs: List[torch.Tensor], profile) -> List[Any]:
+        """The tactics of the packed inputs' token count, hidden size and class (:meth:`_tactics`)."""
+        self._require_built()
+        return self._tactics(
+            int(inputs[_X].shape[0]), int(inputs[_X].shape[1]), self._block_of(inputs)
+        )
 
     def _input_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
         # the class of these inputs: a winner is tuned and stored per block size
@@ -361,33 +420,32 @@ class BatchInvariantDeepSeekFp8Runner(BatchInvariantFp8BlockRunner):
         do_preparation: bool = False,
         **kwargs: Any,
     ) -> torch.Tensor:
-        """The fused op on the packed inputs: the class, the records and the spelling are this call's own (the packed
-        weights' block, the dispatcher's pick or the tactic fitted to that class)."""
-        from .api_fp8bs import fused_moe_fp8bs
-
+        """The op's launch on the packed inputs: the class, the records and the spelling are this call's own (the packed
+        weights' block, the dispatcher's pick or the tactic fitted to that class). The pack validated every operand and the
+        records are the class's, so the launch runs on them directly (one validation per call): the bf16 rows are
+        quantized by the class first (with the plan in one launch when the plan is the op's)."""
         self._require_built()
-        xq, out = inputs[_X], inputs[_OUT]
-        w = self._weights_from_tensors(self._activation(), inputs[_W1:_OUT])
+        xq, sx, ids, out = inputs[_X], inputs[_SX], inputs[_IDS], inputs[_OUT]
+        # the pack's checked weights object (a plain list: rebuilt from the packed tensors)
+        w = getattr(inputs, "weights", None)
+        if w is None:
+            w = self._weights_from_tensors(self._activation(), inputs[_W1:_OUT])
         T, H = int(xq.shape[0]), int(xq.shape[1])
         if tactic == -1 or tactic is None:
             c1, c2, fused = self._default(T, H, w.block)
         else:
             c1, c2, fused = self._fit(tuple(tactic), T, H, w.block)
-        fused_moe_fp8bs(
-            xq,
-            # the bf16 rows carry no scale: quantized by the op (with the plan in one launch when the plan is the op's)
-            None if xq.dtype == torch.bfloat16 else inputs[_SX],
-            inputs[_IDS],
-            inputs[_W],
-            w,
-            out=out,
-            config1=c1,
-            config2=c2,
-            fuse_quant=fused,
-            plan=tuple(inputs[_OUT + 1 :]) or None,
+        if T == 0:
+            return out  # the empty output: no plan, no quantizer, no kernel
+        plan = tuple(inputs[_OUT + 1 :]) or None
+        if xq.dtype == torch.bfloat16:
+            xq, sx, plan = _names.quantize_rows(xq, ids, w, plan)
+        _names.fused_moe_fp8bs_run(
+            xq, sx, ids, inputs[_W], w, out, c1, c2, fused, _names.gather_form(c1, fused),
+            T, H, ids.shape[1], w.num_experts, w.intermediate_size,
             # `pack_inputs` returns the base's list subclass, which carries the packed mode's flag (a plain list: False)
-            w_round=getattr(inputs, "w_round", False),
-        )
+            plan=plan, w_round=getattr(inputs, "w_round", False),
+        )  # fmt: skip
         return out
 
 

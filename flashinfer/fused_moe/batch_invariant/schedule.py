@@ -22,11 +22,13 @@ autotuner profiles under ``batch_invariant``.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import math
-from typing import TYPE_CHECKING, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple, Union
 
 from ...gemm.batch_invariant.generator import CLUSTERS, Knobs, knob_product
+from ...gemm.batch_invariant.heuristic import on_rank_cache_clear
 
 if TYPE_CHECKING:
     from .blocks.epilogue import GroupedEpilogueBlock
@@ -35,6 +37,8 @@ ChainLike = Union[str, "GroupedEpilogueBlock"]
 
 #: How many ranked records per GEMM the autotuner profiles (the Cartesian product over the two GEMMs is the tactic space).
 TOP_K = 3
+#: Compiled objects of GEMM2 among the records handed to the autotuner (:func:`tuned_head`); GEMM1 hands its ranked head.
+TUNE_OBJECTS_GEMM2 = 2
 #: Cycles per node of a chain's term in the exposed-epilogue term (empirical: a thread's dependent fp32 chain runs about one
 #: node of the spec's S-expression per cycle; the term is the same for every part).
 CHAIN_NODE_CYCLES = 1.0
@@ -47,6 +51,30 @@ _EPI_WARPGROUPS_FP4 = 4
 #: token tile per k-tile of which only the live rows are real, the swapped body a narrow one; the dense estimate's HBM floor hides
 #: the difference at a few rows per expert, this term prices it.
 ZERO_FILL_BYTES_PER_CLK = {"sm_107": 24.0, "sm_100": 56.0, "sm_103": 56.0}
+
+
+def object_key(cfg: Knobs) -> Knobs:
+    """The compiled object a ranked record launches: a grouped record without its raster order (a launch argument of the
+    grouped body, so a raster twin is its record's object), a swapped record itself."""
+    return cfg if cfg.swap_ab else dataclasses.replace(cfg, raster_along="m")
+
+
+def tuned_head(
+    ranked: Sequence[Knobs], objects: int = TUNE_OBJECTS_GEMM2
+) -> List[Knobs]:
+    """The records of a ranked list the autotuner profiles: in rank order, those of its first ``objects`` compiled objects
+    (the first record always; a later record of an object already kept stays: it compiles nothing). A part of the ranked
+    list in its order, so the dispatcher's pick, the list's first record, is untouched."""
+    kept: List[Knobs] = []
+    out: List[Knobs] = []
+    for cfg in ranked:
+        key = object_key(cfg)
+        if key not in kept:
+            if len(kept) >= objects:
+                continue
+            kept.append(key)
+        out.append(cfg)
+    return out
 
 
 def active_experts(T: int, k: int, E: int) -> int:
@@ -578,6 +606,11 @@ def _rank_grouped(
             out.append(rec)
             seen.add(rec)
     return tuple(out[:k])
+
+
+on_rank_cache_clear(
+    _rank_grouped.cache_clear
+)  # the memo follows the dispatcher's rankings (a device's registered numbers)
 
 
 def default_configs(

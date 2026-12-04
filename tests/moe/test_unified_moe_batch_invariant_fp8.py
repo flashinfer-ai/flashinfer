@@ -559,7 +559,10 @@ def test_one_body_per_form_serves_both_formats():
     with pytest.raises(AssertionError):
         SwappedGroupedGemm(swapped_knobs("e4m3")[0], fp8, gather=True)
     # the object names carry the format; one JIT module, no format-specific body in its closure
-    assert C.kernel_name(dense, bf16) == "grouped_bf16_swiglu_bf16_" + dense.describe()
+    assert (
+        C.kernel_name(dense, bf16)
+        == "grouped_bf16_swiglu_bf16_" + dense.describe_object()
+    )
     assert C.kernel_name(dense, fp8).startswith("grouped_e4m3_glu_silu_w8a8_e4m3_")
     assert C.swapped_kernel_name(swapped_knobs("e4m3")[0], GEMM2_CHAIN).startswith(
         "swapped_e4m3_plain_silu_w8a8_bf16_"
@@ -2249,3 +2252,173 @@ def test_plausible_against_flashinfers_fp8_torch_reference(act):
     )
     with pytest.raises(Exception, match="Mismatch percentage"):
         check_accuracy(out, wrong, atol=0.05, rtol=0.3, percent=0.99)
+
+
+@needs_device
+def test_forward_memoises_the_pick_and_the_launch_handles():
+    """A forward after the first at a shape ranks nothing and fetches no compiled object (the runner's memoised pick, the
+    cached launch handles of the two fp8 GEMMs), and the public op on the same records gives the runner's bits."""
+    from flashinfer.fused_moe.batch_invariant import api
+    from flashinfer.fused_moe.batch_invariant.api_fp8 import (
+        MoEWeightsE4M3,
+        fused_moe_fp8,
+    )
+
+    T, k, H, I, E = 5, 4, 256, 128, 16
+    x, logits, w1, w2, m_x = _problem(T, k, H, I, E, seed=77)
+    layer = _layer(k, E, I)
+    W = _weights(w1, w2, m_x)
+    runner = layer.runners[0]
+    xq = _xq(x, m_x)
+    pack = _logits_pack(xq, logits)
+    ref = bits(layer(pack, W))
+    api.clear_kernel_cache()
+    runner._picks.clear()
+    calls = []
+    orig = runner._ranked
+
+    def counted(*args, **kw):
+        calls.append(1)
+        return orig(*args, **kw)
+
+    runner._ranked = counted  # type: ignore[method-assign]
+    try:
+        assert torch.equal(bits(layer(pack, W)), ref)
+        handles = dict(api._HANDLES)
+        assert len(calls) == 1 and len(handles) >= 2
+        assert torch.equal(bits(layer(pack, W)), ref)
+        assert len(calls) == 1 and handles == api._HANDLES
+    finally:
+        del runner._ranked
+    ids, wts = api.route(logits, k, runner._method)
+    c1, c2 = runner._pick(T)
+    w = MoEWeightsE4M3.from_view(W.get_view(runner.backend_key))
+    assert torch.equal(
+        bits(fused_moe_fp8(xq, ids, wts, w, config1=c1, config2=c2)), ref
+    )
+
+
+@needs_device
+def test_a_malformed_weight_view_is_refused_where_it_enters():
+    """The launch runs on operands the pack validated, the weight view's tensors among them (the grouped entries' rules on
+    the weights; nothing else reads a view's tensors before the kernels do): a view with a per-expert scale vector that is too short, a weight of another dtype or a two-element multiplier is refused by the layer
+    and by the public op with a host error naming the view, and the well-formed view still gives its bits."""
+    from flashinfer.fused_moe.batch_invariant import api
+    from flashinfer.fused_moe.batch_invariant.api_fp8 import (
+        MoEWeightsE4M3,
+        fused_moe_fp8,
+    )
+
+    T, k, H, I, E = 5, 4, 256, 128, 16
+    x, logits, w1, w2, m_x = _problem(T, k, H, I, E, seed=79)
+    layer, W = _layer(k, E, I), _weights(w1, w2, m_x)
+    runner = layer.runners[0]
+    key = runner.backend_key
+    xq = _xq(x, m_x)
+    pack = _logits_pack(xq, logits)
+    ref = bits(layer(pack, W))
+    view = W.get_view(key)
+    ids, wts = api.route(logits, k, runner._method)
+    for name, bad, err in (
+        ("s_w1", view["s_w1"].reshape(-1)[: E - 1].contiguous(), ValueError),
+        ("w2q", view["w2q"].view(torch.uint8), TypeError),
+        ("m_inter", torch.cat([view["m_inter"].reshape(-1)] * 2), ValueError),
+    ):
+        malformed = dict(view)
+        malformed[name] = bad
+        Wb = MoEWeightPack({})
+        Wb.prepare_for(key, malformed)
+        with pytest.raises(err, match="weight view"):
+            layer(pack, Wb)
+        with pytest.raises(err, match="weight view"):
+            fused_moe_fp8(xq, ids, wts, MoEWeightsE4M3.from_view(malformed))
+    assert torch.equal(bits(layer(pack, W)), ref)
+
+
+@needs_device
+def test_a_weight_view_is_read_and_checked_once_until_it_changes(monkeypatch):
+    """The view ``prepare_weights`` hands out keeps the weights object the runner built and checked from it: it is read
+    and checked at the first call and not at the next ones; an item replaced or a tensor changed in place is noticed (a
+    malformed one is refused, the restored view gives its bits); a copy of the view is a plain mapping, read at every
+    call; and what is kept lives in the view: the layer holds nothing of a weight pack that was dropped."""
+    import gc
+    import weakref
+
+    from flashinfer.fused_moe.batch_invariant.api_fp8 import MoEWeightsE4M3
+
+    T, k, H, I, E = 5, 4, 256, 128, 16
+    x, logits, w1, w2, m_x = _problem(T, k, H, I, E, seed=83)
+    layer, W = _layer(k, E, I), _weights(w1, w2, m_x)
+    pack = _logits_pack(_xq(x, m_x), logits)
+    runner = layer.runners[0]
+    ref = bits(layer(pack, W))
+    view = W.get_view(runner.backend_key)
+    reads = []
+    from_view = MoEWeightsE4M3.from_view
+    monkeypatch.setattr(
+        MoEWeightsE4M3,
+        "from_view",
+        staticmethod(lambda v: (reads.append(1), from_view(v))[1]),
+    )
+    kept = runner.pack_inputs(pack, W).weights
+    assert runner.pack_inputs(pack, W).weights is kept and not reads
+    assert torch.equal(bits(layer(pack, W)), ref) and not reads
+    # an item replaced: read and checked again
+    good = view["w2q"]
+    view["w2q"] = good.view(torch.uint8)
+    with pytest.raises(TypeError, match="weight view"):
+        layer(pack, W)
+    view["w2q"] = good
+    assert torch.equal(bits(layer(pack, W)), ref) and len(reads) == 2
+    assert torch.equal(bits(layer(pack, W)), ref) and len(reads) == 2
+    # a tensor changed in place: read and checked again
+    view["w2q"].transpose_(1, 2)
+    with pytest.raises(ValueError, match="weight view"):
+        layer(pack, W)
+    view["w2q"].transpose_(1, 2)
+    assert torch.equal(bits(layer(pack, W)), ref) and len(reads) == 4
+    # a copy is a plain mapping: read at every call
+    Wc = MoEWeightPack({})
+    Wc.prepare_for(runner.backend_key, dict(view))
+    assert torch.equal(bits(layer(pack, Wc)), ref)
+    assert torch.equal(bits(layer(pack, Wc)), ref) and len(reads) == 6
+    # a well-formed weight in its place, by replacement and by an in-place write: the launch reads the view as it is
+    # now (the bits of a plain copy of it), nothing derived from the weight it held before
+    good, other = (
+        view["w2q"],
+        _weights(*_problem(T, k, H, I, E, seed=89)[2:]).get_view(runner.backend_key)[
+            "w2q"
+        ],
+    )
+    assert other.shape == good.shape and not torch.equal(other, good)
+
+    def as_a_copy():
+        Wd = MoEWeightPack({})
+        Wd.prepare_for(runner.backend_key, dict(view))
+        return bits(layer(pack, Wd))
+
+    view["w2q"] = other
+    replaced = bits(layer(pack, W))
+    assert torch.equal(replaced, as_a_copy()) and not torch.equal(replaced, ref)
+    view["w2q"] = good
+    assert torch.equal(bits(layer(pack, W)), ref)
+    saved = good.clone()
+    good.copy_(other)
+    assert torch.equal(bits(layer(pack, W)), replaced)
+    good.copy_(saved)
+    assert torch.equal(bits(layer(pack, W)), ref)
+    # a pack prepared and called under inference mode (its tensors track no version) is kept as well
+    with torch.inference_mode():
+        Wi = _weights(w1, w2, m_x)
+        assert torch.equal(bits(layer(pack, Wi)), ref)
+        assert (
+            runner.pack_inputs(pack, Wi).weights is runner.pack_inputs(pack, Wi).weights
+        )
+        assert torch.equal(bits(layer(pack, Wi)), ref)
+    # the kept object lives in the view: a dropped pack is released
+    W2 = _weights(w1, w2, m_x)
+    assert torch.equal(bits(layer(pack, W2)), ref)
+    alive = weakref.ref(W2.get_view(runner.backend_key)["w1q"])
+    del W2
+    gc.collect()
+    assert alive() is None

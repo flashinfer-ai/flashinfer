@@ -73,8 +73,6 @@ def swapped_knobs_blockscaled() -> List[Knobs]:
     return swapped_knobs("nvfp4")
 
 
-#: Records the fp4 runners hand the autotuner per GEMM: the ranked list's head (its raster twins included).
-TOP_K_FP4 = 6
 #: The structural rule's fill bound: the average rows per active expert fill at most three quarters of the swapped token
 #: tile (a declared empirical constant).
 SWAP_TILE_FILL = (3, 4)

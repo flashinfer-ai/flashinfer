@@ -14,15 +14,24 @@ proofs are the ``MoE`` Lean module of the mode).
 from __future__ import annotations
 
 import math
+import operator
+from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Dict, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, NamedTuple, Optional, Sequence, Tuple, Union
 
 import torch
 
-from ...gemm.batch_invariant.api import persistent_clusters, sm_count_of
+from ...batch_invariant.support import LazyNames
+from ...gemm.batch_invariant.api import (
+    _CO_RESIDENT,
+    _device_key,
+    persistent_clusters,
+    sm_count_of,
+)
 from ...gemm.batch_invariant.generator import Knobs
+from ...gemm.batch_invariant.heuristic import on_rank_cache_clear
 from . import spec as S
-from .blocks.epilogue import GroupedChain, GroupedEpilogueBlock
+from .blocks.epilogue import GROUP, GroupedChain, GroupedEpilogueBlock
 from .blocks.scheduler import MAX_E
 
 _CONST: Dict[Tuple[int, int, float], torch.Tensor] = {}
@@ -84,6 +93,138 @@ def interleave_fc1(w1: torch.Tensor) -> torch.Tensor:
         .reshape(E, N2, H)
         .contiguous()
     )
+
+
+class _WeightView(dict):
+    """The weight view a :class:`flashinfer.fused_moe.MoEWeightPack` stores: a mapping that keeps the weights object a
+    runner built and checked from it (:func:`kept_weights` / :func:`keep_weights`), so a layer reads and checks a weight
+    pack once instead of at every call. Setting, deleting or updating an item retires what was kept, and it is handed out
+    only while every tensor of the view is in the state it was checked in (:func:`_tensor_state`,
+    :func:`_inference_tensor_state`). The kept object lives
+    in the view and dies with it: a runner holds nothing of a weight pack between calls. A copy (``dict(view)``,
+    ``copy``, pickle) is a builtin mapping of the items, read and checked at every call."""
+
+    __slots__ = ("_token", "_kept")
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._token: object = object()
+        self._kept: Optional[tuple] = None
+
+    def _retire(self) -> None:
+        # after the write: a reader that took the token before it keeps under a token that is no longer the view's
+        self._kept = None
+        self._token = object()
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        super().__setitem__(key, value)
+        self._retire()
+
+    def __delitem__(self, key: Any) -> None:
+        super().__delitem__(key)
+        self._retire()
+
+    def __ior__(self, other: Any) -> "_WeightView":  # type: ignore[misc]
+        super().update(other)
+        self._retire()
+        return self
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        super().update(*args, **kwargs)
+        self._retire()
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        value = super().setdefault(key, default)
+        self._retire()
+        return value
+
+    def pop(self, *args: Any) -> Any:
+        try:
+            return super().pop(*args)
+        finally:
+            self._retire()
+
+    def popitem(self) -> Tuple[Any, Any]:
+        try:
+            return super().popitem()
+        finally:
+            self._retire()
+
+    def clear(self) -> None:
+        super().clear()
+        self._retire()
+
+    def copy(self) -> Dict[Any, Any]:
+        return dict(self)
+
+    def __reduce__(self) -> tuple:
+        # copies and pickles carry the items alone, as a builtin mapping every loader accepts
+        return (OrderedDict, (), None, None, iter(self.items()))
+
+
+_VERSION = operator.attrgetter("_version")
+_DATA_PTR = operator.methodcaller("data_ptr")
+_SHAPE = operator.attrgetter("shape")
+_STRIDE = operator.methodcaller("stride")
+_IS_INFERENCE = operator.methodcaller("is_inference")
+
+
+def _tensor_state(tensors: Tuple[torch.Tensor, ...]) -> tuple:
+    """What changes when a tensor is changed in place: its version counter (a write, ``resize_``, ``set_``, an in-place
+    transpose or re-stride) and its data pointer (a ``.data`` assignment)."""
+    return tuple(map(_VERSION, tensors)), tuple(map(_DATA_PTR, tensors))
+
+
+def _inference_tensor_state(tensors: Tuple[torch.Tensor, ...]) -> tuple:
+    """:func:`_tensor_state` for a view that holds inference tensors, which track no version: what the checks read of a
+    tensor besides its dtype -- its data pointer, shape and strides."""
+    return (
+        tuple(map(_DATA_PTR, tensors)),
+        tuple(map(_SHAPE, tensors)),
+        tuple(map(_STRIDE, tensors)),
+    )
+
+
+def kept_weights(view: Any, key: Any) -> Tuple[Any, Any]:
+    """``(w, ticket)``: the weights object kept for ``view`` under ``key`` (what the runner's checks depend on besides the
+    view), or ``None`` when nothing is kept, the view changed since, or one of its tensors was changed in place -- then
+    with the ticket for :func:`keep_weights`: the view's token, its tensors and their state (and how it is taken), taken
+    before the view is read and checked. A plain mapping keeps nothing (no ticket)."""
+    if type(view) is not _WeightView:
+        return None, None
+    token, kept = view._token, view._kept
+    if kept is not None and kept[0] is token and kept[1] == key:
+        if kept[4](kept[3]) == kept[5]:
+            return kept[2], None
+    tensors = tuple(v for v in view.values() if isinstance(v, torch.Tensor))
+    state = (
+        _inference_tensor_state if any(map(_IS_INFERENCE, tensors)) else _tensor_state
+    )
+    return None, (token, tensors, state, state(tensors))
+
+
+def keep_weights(view: Any, ticket: Any, key: Any, w: Any) -> None:
+    """Keep ``w``, built and checked from ``view`` after ``ticket`` was taken, for the next :func:`kept_weights` under
+    ``key``. A view that changed in between has another token and a tensor changed in between another state, so what is
+    kept here is never handed out for either."""
+    if ticket is not None:
+        token, tensors, state, checked = ticket
+        # the runner's own object, never a caller's: what the launch derives from it may stay with it
+        w.__dict__["_ops"] = {}
+        view._kept = (token, key, w, tensors, state, checked)
+
+
+def launch_operands(w: Any, build: Callable[..., tuple], *args: Any) -> tuple:
+    """``build(w, *args)``: what a fused launch derives from the weights alone (the kernel views of the weight tensors, the
+    chain objects), built once per ``args`` for a weights object a view keeps (:func:`keep_weights`: read, checked and
+    dropped with the view) and at every call for any other (a caller's object may change between calls)."""
+    kept = w.__dict__.get("_ops")
+    if kept is None:
+        return build(w, *args)
+    ops = kept.get(args)
+    if ops is None:
+        ops = kept[args] = build(w, *args)
+    return ops
 
 
 @dataclass
@@ -171,13 +312,15 @@ class MoEWeights:
 
     def view(self) -> Dict[str, object]:
         """The weight view a :class:`flashinfer.fused_moe.MoEWeightPack` stores for this backend."""
-        return {
-            "w1i": self.w1i,
-            "w2": self.w2,
-            "gated": self.gated,
-            "act": self.act,
-            "params": self.params,
-        }
+        return _WeightView(
+            {
+                "w1i": self.w1i,
+                "w2": self.w2,
+                "gated": self.gated,
+                "act": self.act,
+                "params": self.params,
+            }
+        )
 
     @staticmethod
     def from_view(view: Dict[str, object]) -> "MoEWeights":
@@ -189,6 +332,63 @@ class MoEWeights:
             str(view.get("act", "silu" if gated else "relu2")),
             tuple(view.get("params", ())),  # type: ignore[arg-type]
         )
+
+
+def _check_weight_tensor(
+    name: str,
+    what: str,
+    w: torch.Tensor,
+    dtype: torch.dtype,
+    kind: str,
+    w_align: int,
+    k_align: int,
+    n_align: int,
+    w_pack: int = 1,
+) -> Tuple[int, int, int]:
+    """The grouped entries' rules on one weight of a view, ``w [E, N, K / w_pack]`` (:func:`_check_grouped_operands`'s
+    without the rows; returns ``(E, N, K)``): the class's stored ``dtype``, K-contiguous rows, the expert stride a multiple
+    of ``w_align`` stored elements, K and N multiples of ``k_align`` / ``n_align``, at most ``MAX_E`` experts."""
+    if w.dtype != dtype or w.dim() != 3:
+        raise TypeError(
+            f"{name}: the weight view's {what} must be a {kind} [E, N, K], got {tuple(w.shape)} of {w.dtype}"
+        )
+    E, N, Kw = w.shape
+    K = Kw * w_pack
+    if E > MAX_E:
+        raise ValueError(f"{name}: {E} experts; the group tables hold at most {MAX_E}")
+    st = w.stride()
+    if st[2] != 1 or st[1] != Kw or st[0] % w_align or K % k_align or N % n_align:
+        raise ValueError(
+            f"{name}: the weight view's {what} must be K-contiguous with 16-byte-aligned rows (K a multiple of {k_align}, "
+            f"N of {n_align}, the expert stride of {w_align} stored elements), got {tuple(w.shape)} with strides {tuple(st)}"
+        )
+    return E, N, K
+
+
+def _check_weight_pair(
+    name: str, first: Tuple[int, int, int], second: Tuple[int, int, int], gated: bool
+) -> None:
+    """The two weights of a view as one FFN: GEMM1's ``(E, N1, H)`` in whole gate / up column pairs when gated, GEMM2's
+    ``(E, H, I)`` on GEMM1's output width ``I`` (``N1 / 2`` gated, ``N1`` ungated)."""
+    E, N1, H = first
+    if gated and N1 % (2 * GROUP):
+        raise ValueError(
+            f"{name}: a gated weight view takes whole gate / up column pairs; N1 = {N1} is not a multiple of {2 * GROUP}"
+        )
+    if second != (E, H, N1 // 2 if gated else N1):
+        raise ValueError(
+            f"{name}: the weight view's second weight {second} does not match the first {first} "
+            f"({'gated' if gated else 'ungated'}: [E, H, I] for [E, {'2 I' if gated else 'I'}, H])"
+        )
+
+
+def check_weights(w: MoEWeights, name: str = "fused_moe") -> None:
+    """The weight view's tensors as the bodies read them: the grouped entries' rules on the weights (``prepare`` builds
+    them so; ``from_view`` takes a view's tensors as given). Checked where a view enters a call -- the runner's pack, the
+    public fused entry -- since the bodies run on validated operands."""
+    first = _check_weight_tensor(name, "w1i", w.w1i, torch.bfloat16, "bf16", 8, 8, 8)
+    second = _check_weight_tensor(name, "w2", w.w2, torch.bfloat16, "bf16", 8, 8, 8)
+    _check_weight_pair(name, first, second, w.gated)
 
 
 def _check_grouped_operands(
@@ -308,34 +508,159 @@ def _grouped_out(
     return out
 
 
-_FUSED_KERNELS: Dict[str, tuple] = {}
+def _load_kernels() -> Dict[str, Any]:
+    from . import combine, permute, route, route_plan
+    from .blocks import compile as bodies
+    from .combine import warps_per_token
+    from .permute import PLAN_BLOCK, THREADS, plan_threads, warps_per_row
+    from .route_plan import ROUTE_PLAN_MAX_SLOTS
+    from .schedule import default_configs, launch_tile_bound
+
+    # the kernel getters are read through their modules at the call: a getter replaced on its module is the one called
+    return dict(
+        bodies=bodies,
+        combine=combine,
+        permute=permute,
+        route=route,
+        route_plan=route_plan,
+        warps_per_token=warps_per_token,
+        PLAN_BLOCK=PLAN_BLOCK,
+        plan_threads=plan_threads,
+        THREADS=THREADS,
+        warps_per_row=warps_per_row,
+        ROUTE_PLAN_MAX_SLOTS=ROUTE_PLAN_MAX_SLOTS,
+        default_configs=default_configs,
+        launch_tile_bound=launch_tile_bound,
+    )
 
 
-def _fused_kernels() -> tuple:
-    """The fused flow's kernel entries (the gather and combine getters with their warp rules, the launch's tile bound),
-    imported on first use (the package keeps its imports light: the CuTe-DSL modules load when a kernel is first needed)
-    and kept: an import statement on the launch path costs the host at every call."""
-    k = _FUSED_KERNELS.get("k")
-    if k is None:
-        from .combine import get_compiled_combine, warps_per_token
-        from .permute import get_compiled_gather, warps_per_row
-        from .schedule import launch_tile_bound
+#: The fused flow's kernel modules, warp rules and the launch's tile bound, imported on first use (the package keeps its
+#: imports light: the CuTe-DSL modules load when a kernel is first needed).
+_k = LazyNames(_load_kernels)
 
-        k = _FUSED_KERNELS["k"] = (
-            get_compiled_gather,
-            warps_per_row,
-            get_compiled_combine,
-            warps_per_token,
-            launch_tile_bound,
+
+class LaunchHandle(NamedTuple):
+    """What a grouped launch needs besides its tensors: the compiled kernel, the device's co-resident cluster count for
+    the record (the persistent grid is their minimum with the launch's tile bound, a function of the shape alone) and the
+    record's raster-order argument (the grouped body's; the swapped bodies' constant is in their object)."""
+
+    kernel: Any
+    clusters: int
+    raster: int
+
+
+# the launch handles by (device index, record, what else selects the compiled object)
+_HANDLES: Dict[tuple, LaunchHandle] = {}
+
+
+def clear_kernel_cache() -> None:
+    """Forget every cached launch handle of the MoE classes: the one supported way to drop them (tests; a device
+    re-registration, which also forgets the rankings)."""
+    _HANDLES.clear()
+
+
+on_rank_cache_clear(clear_kernel_cache)
+
+
+def launch_handle(
+    device: torch.device,
+    config: Knobs,
+    key: tuple,
+    build: Callable[..., Any],
+    *args: Any,
+) -> LaunchHandle:
+    """The launch handle of ``config`` on ``device`` for ``key`` (what else selects the compiled object): the kernel from
+    ``build(*args)`` with the device's co-resident cluster count for the record, kept per (device index, record, key) once
+    the count is the device's answer (a device whose occupancy query is still being retried is asked again on the next call,
+    as ``persistent_clusters`` does)."""
+    index = _device_key(device)
+    k = (index, config, *key)
+    h = _HANDLES.get(k)
+    if h is None:
+        from .blocks.compile import raster_arg
+
+        h = LaunchHandle(
+            build(*args), persistent_clusters(device, config), raster_arg(config)
         )
-    return k
+        if (
+            config.grid_clusters
+            or (index, config.cluster_m * config.cluster_n) in _CO_RESIDENT
+        ):
+            _HANDLES[k] = h
+    return h
 
 
 def launch_grid(device: torch.device, config: Knobs, Tk: int, E: int, N: int) -> int:
     """The persistent grid of a grouped launch: the device's co-resident cluster capacity for the record's cluster size,
     clipped to the launch's tile bound (a placement: which CTA computes a tile, never the bits)."""
-    launch_tile_bound = _fused_kernels()[4]
-    return min(persistent_clusters(device, config), launch_tile_bound(config, Tk, E, N))
+    return min(
+        persistent_clusters(device, config), _k.launch_tile_bound(config, Tk, E, N)
+    )
+
+
+def _body_kernel(config: Knobs, chain: GroupedEpilogueBlock) -> Any:
+    """The compiled body of a bf16-class record: the swapped body for a swapped record, the grouped body otherwise."""
+    if config.swap_ab:
+        return _k.bodies.get_compiled_swapped(config, chain)
+    return _k.bodies.get_compiled_grouped(config, chain)
+
+
+def _gather_kernel(config: Knobs, chain: GroupedEpilogueBlock) -> Any:
+    return _k.bodies.get_compiled_swapped(config, chain, gather=True)
+
+
+def _grouped_launch(
+    a: torch.Tensor,
+    w3: torch.Tensor,
+    out: torch.Tensor,
+    counts: torch.Tensor,
+    config: Knobs,
+    chain: GroupedEpilogueBlock,
+    Tk: int,
+    E: int,
+    N: int,
+    grid: Optional[int] = None,
+) -> None:
+    """The body of ``config`` on prepared operands: ``a [R >= Tk, K]`` (the grouped body reads the output's rows, the
+    swapped body's R is free), ``w3 (N, K, E)`` the weight's kernel view, ``out [Tk, Nout]``; the persistent grid is the
+    handle's cluster count clipped to the launch's tile bound, or ``grid`` as given. The callers validated the operands."""
+    if Tk == 0:
+        return
+    h = launch_handle(a.device, config, ("body", chain), _body_kernel, config, chain)
+    if not config.swap_ab and Tk != a.shape[0]:
+        a = a[:Tk]
+    if grid is None:
+        grid = min(h.clusters, _k.launch_tile_bound(config, Tk, E, N))
+    if config.swap_ab:
+        h.kernel(a.unsqueeze(-1), w3, out, counts, grid)
+    else:
+        h.kernel(a.unsqueeze(-1), w3, out, counts, grid, h.raster)
+
+
+def _gather_launch(
+    x: torch.Tensor,
+    src: torch.Tensor,
+    k_div: int,
+    w3: torch.Tensor,
+    out: torch.Tensor,
+    counts: torch.Tensor,
+    config: Knobs,
+    chain: GroupedEpilogueBlock,
+    Tk: int,
+    E: int,
+    N: int,
+    grid: Optional[int] = None,
+) -> None:
+    """The swapped body's gather form on prepared operands (:func:`grouped_gemm_gather`'s launch): the kernel reads the
+    token rows of ``x [T, K]`` through ``src``. The callers validated the operands."""
+    if Tk == 0:
+        return
+    h = launch_handle(
+        x.device, config, ("gather", chain), _gather_kernel, config, chain
+    )
+    if grid is None:
+        grid = min(h.clusters, _k.launch_tile_bound(config, Tk, E, N))
+    h.kernel(x, src, int(k_div), w3, out, counts, grid)
 
 
 def grouped_gemm(
@@ -359,8 +684,6 @@ def grouped_gemm(
     swapped body's last token box then stays inside the buffer instead of being zero-filled past it). The persistent grid is a
     launch argument: the device's co-resident cluster capacity for the record's cluster size, clipped to the launch's static
     tile bound (`schedule.launch_tile_bound`), or ``grid`` as given."""
-    from .blocks.compile import get_compiled_grouped, get_compiled_swapped
-
     R, K, E, N, Tk = _check_grouped_operands(
         "grouped_gemm", a, w, counts, Tk, out, torch.bfloat16, 8, "bf16"
     )
@@ -373,26 +696,10 @@ def grouped_gemm(
     out = _grouped_out(
         "grouped_gemm", out, Tk, n_out, _DTYPE_OF[chain.out_fmt], a.device
     )
-    kernel = (
-        get_compiled_swapped(config, chain)
-        if config.swap_ab
-        else get_compiled_grouped(config, chain)
-    )
-    if Tk == 0:
-        return out
-    if not config.swap_ab and Tk != R:
-        a = a[
-            :Tk
-        ]  # the grouped body's A has the output's rows (one symbol); the swapped body's R is free
-    if grid is None:
-        grid = launch_grid(a.device, config, Tk, E, N)
-    kernel(
-        a.unsqueeze(-1),
-        w.permute(1, 2, 0),
-        out,
-        counts,
-        grid,
-    )
+    _body_kernel(
+        config, chain
+    )  # the compiled object before the empty launch returns (the public entry's contract)
+    _grouped_launch(a, w.permute(1, 2, 0), out, counts, config, chain, Tk, E, N, grid)
     return out
 
 
@@ -414,8 +721,6 @@ def grouped_gemm_gather(
     permuted activation tensor, no gather launch; ``src [>= Tk]`` int32 the plan's slot of every expanded row. The same bits
     as :func:`grouped_gemm` on the materialised permutation (the stage holds the same bytes, the fold is the same). The
     gather form belongs to the swapped records (a dense record raises)."""
-    from .blocks.compile import get_compiled_swapped
-
     if (
         x.dtype != torch.bfloat16
         or w.dtype != torch.bfloat16
@@ -480,19 +785,9 @@ def grouped_gemm_gather(
         raise ValueError(
             "grouped_gemm_gather: out must be a 16-byte-aligned row-major [Tk, n_out] of the chain's dtype"
         )
-    kernel = get_compiled_swapped(config, chain, gather=True)
-    if Tk == 0:
-        return out
-    if grid is None:
-        grid = launch_grid(x.device, config, Tk, E, N)
-    kernel(
-        x,
-        src,
-        int(k_div),
-        w.permute(1, 2, 0),
-        out,
-        counts,
-        grid,
+    _gather_kernel(config, chain)  # the compiled object before the empty launch returns
+    _gather_launch(
+        x, src, k_div, w.permute(1, 2, 0), out, counts, config, chain, Tk, E, N, grid
     )
     return out
 
@@ -574,8 +869,6 @@ def route(
     non-NaN score, each remaining slot takes the lowest expert index the row has not taken, with a NaN weight (the row's
     output is NaN; every id stays in ``[0, E)``). A Python ``scaling_factor`` other than ``1`` costs a fill per call; a
     one-element tensor is read as given."""
-    from .route import get_compiled_route
-
     method, T, E, b, s = _routing_args(
         "route", logits, top_k, method, bias, scaling_factor
     )
@@ -589,7 +882,7 @@ def route(
     if not experts.is_contiguous() or not weights.is_contiguous():
         raise ValueError("route: experts and weights must be contiguous")
     if T:
-        get_compiled_route(expert_bucket(E), top_k, method, _IN[logits.dtype])(
+        _k.route.get_compiled_route(expert_bucket(E), top_k, method, _IN[logits.dtype])(
             logits, b, s, experts, weights, T, E
         )
     return experts, weights
@@ -616,15 +909,13 @@ def route_plan(
     padded bound's rows with ``-1`` in every padding slot, as the padded two-launch plan gives them. ``dual`` (with ``align = 1``):
     ``(..., dest_pad [T, k] int32, pos_pad [T k] int32)`` follow -- the positions with the groups padded to ``pad_align`` rows and
     the padded position of every dense row, ``permute_plan_dual``'s integers (the block-scaled classes' dense packing)."""
-    from .route_plan import ROUTE_PLAN_MAX_SLOTS, get_compiled_route_plan
-
     method, T, E, b, s = _routing_args(
         "route_plan", logits, top_k, method, bias, scaling_factor
     )
     dev = logits.device
-    if T * top_k > ROUTE_PLAN_MAX_SLOTS:
+    if T * top_k > _k.ROUTE_PLAN_MAX_SLOTS:
         raise ValueError(
-            f"route_plan: {T * top_k} expanded rows; the fused plan holds at most {ROUTE_PLAN_MAX_SLOTS}"
+            f"route_plan: {T * top_k} expanded rows; the fused plan holds at most {_k.ROUTE_PLAN_MAX_SLOTS}"
         )
     if align < 1 or align & (align - 1):
         raise ValueError(f"route_plan: align {align} must be a power of two")
@@ -648,7 +939,7 @@ def route_plan(
     dest_pad = torch.empty(n, dtype=torch.int32, device=dev) if dual else dest
     pos_pad = torch.empty(n, dtype=torch.int32, device=dev) if dual else dest
     if T:
-        get_compiled_route_plan(
+        _k.route_plan.get_compiled_route_plan(
             expert_bucket(E), top_k, method, _IN[logits.dtype], align, dual, pad_align
         )(
             logits,
@@ -751,11 +1042,10 @@ def gather_rows(
     x_buf = torch.empty(Tk + pad, H, dtype=x.dtype, device=x.device)
     x_perm = x_buf[:Tk]
     if Tk:
-        get_compiled_gather, warps_per_row = _fused_kernels()[:2]
         al = 16 // x.element_size()
-        get_compiled_gather(k, fmt, warps_per_row(Tk, H // al, sm_count_of(x.device)))(
-            x, src, x_perm, Tk, H
-        )
+        _k.permute.get_compiled_gather(
+            k, fmt, _k.warps_per_row(Tk, H // al, sm_count_of(x.device))
+        )(x, src, x_perm, Tk, H)
     return x_buf, x_perm
 
 
@@ -771,9 +1061,8 @@ def combine_rows(
     through the shared combine kernel (``w_round``: the f32 weights enter as their bf16 rounding)."""
     T, H = out.shape
     if T:
-        get_compiled_combine, warps_per_token = _fused_kernels()[2:4]
-        get_compiled_combine(
-            k, "bf16", "bf16", warps_per_token(T, H, sm_count_of(y.device)), w_round
+        _k.combine.get_compiled_combine(
+            k, "bf16", "bf16", _k.warps_per_token(T, H, sm_count_of(y.device)), w_round
         )(y, dest, scales, out, T, H)
 
 
@@ -826,14 +1115,6 @@ def permute_plan(
     ``(..., dest_pad [T, k] int32, pos_pad [Tk] int32)`` follow -- the positions with the groups padded to ``pad_align``
     rows and the padded position of every dense row (the block-scaled classes' dense packing: the rows dense, the scale
     factors at the padded positions). The same integers as ``route_plan``'s forms."""
-    from .permute import (
-        PLAN_BLOCK,
-        THREADS,
-        get_compiled_plan,
-        get_compiled_plan_multi,
-        plan_threads,
-    )
-
     if not 1 <= E <= MAX_E:
         raise ValueError(
             f"permute_plan: E {E} must lie in [1, {MAX_E}] (the plan kernel's expert tables)"
@@ -852,9 +1133,17 @@ def permute_plan(
     flat = experts.reshape(-1)
     if not flat.is_contiguous() or flat.dtype != torch.int32:
         raise TypeError("permute_plan: experts must be a contiguous int32 [T, k]")
+    return _permute_plan_run(flat, T, k, E, align, dual, pad_align)
+
+
+def _permute_plan_run(
+    flat: torch.Tensor, T: int, k: int, E: int, align: int, dual: bool, pad_align: int
+) -> Tuple[torch.Tensor, ...]:
+    """:func:`permute_plan` on validated arguments (``flat`` the contiguous int32 ids, ``E`` and ``k`` within the kernels'
+    bounds, the form's arguments admissible)."""
     n = T * k
     check_padded_positions("permute_plan", n, E, pad_align if dual else align)
-    dev = experts.device
+    dev = flat.device
     dest = torch.empty(n, dtype=torch.int32, device=dev)
     if align > 1:
         src = torch.full(
@@ -868,16 +1157,16 @@ def permute_plan(
     if n == 0:
         counts.zero_()
     elif n >= PLAN_MULTI_MIN_N:
-        nb = (n + PLAN_BLOCK - 1) // PLAN_BLOCK
+        nb = (n + _k.PLAN_BLOCK - 1) // _k.PLAN_BLOCK
         hist_blk = torch.empty(nb * E, dtype=torch.int32, device=dev)
-        get_compiled_plan_multi(align, dual, pad_align)(
+        _k.permute.get_compiled_plan_multi(align, dual, pad_align)(
             flat, counts, dest, src, dest_pad, pos_pad, hist_blk, n, E, nb
         )
     else:
         # the dual form's CTA width follows the slot count (`plan_threads`: a placement of the same tables)
-        get_compiled_plan(align, dual, pad_align, plan_threads(n) if dual else THREADS)(
-            flat, counts, dest, src, dest_pad, pos_pad, n, E
-        )
+        _k.permute.get_compiled_plan(
+            align, dual, pad_align, _k.plan_threads(n) if dual else _k.THREADS
+        )(flat, counts, dest, src, dest_pad, pos_pad, n, E)
     if dual:
         return counts, dest.view(T, k), src, dest_pad.view(T, k), pos_pad
     return counts, dest.view(T, k), src
@@ -888,6 +1177,8 @@ def permute_plan(
 # wide token tile exposes that slower stream; the narrow tiles of the decode regime hide it behind the launch they save
 # (declared empirical: the in-op A/B of the two forms per token tile).
 GATHER_TOKEN_TILE_MAX = 16
+#: GEMM2's chain of the bf16 classes (the ``plain`` legacy name at the bf16 output): one object, built once.
+GEMM2_CHAIN_BF16 = GroupedChain.legacy("plain", "bf16")
 
 
 def fused_moe(
@@ -919,10 +1210,9 @@ def fused_moe(
     the launch's tile bound (the default), or the device's capacity (a placement either way). ``w_round``: the f32 ``weights`` enter the fold as their bf16
     rounding, done by the combine kernel (the pre-routed packed-word convention: the bits of rounding them on the host first,
     without the host's passes over the slots)."""
-    from .schedule import default_configs
-
     if not isinstance(w, MoEWeights):
         w = MoEWeights.prepare(*w)
+    check_weights(w)
     T, H, k, experts, scales, out = _check_fused_inputs(
         "fused_moe",
         x,
@@ -940,31 +1230,73 @@ def fused_moe(
             f"fused_moe: {E} experts; the plan and the grouped GEMMs hold at most {MAX_E}"
         )
     if config1 is None or config2 is None:
-        c1, c2 = default_configs(T, k, H, I, E, *_part(x.device), gated=w.gated)
+        c1, c2 = _k.default_configs(T, k, H, I, E, *_part(x.device), gated=w.gated)
         config1, config2 = config1 or c1, config2 or c2
+    if gather and not config1.swap_ab:
+        raise ValueError("fused_moe: the gather form belongs to the swapped records")
+    return _fused_moe_run(
+        x, experts, scales, w, out, config1, config2, T, H, k, E, I,
+        plan=plan, finalize=finalize, return_intermediates=return_intermediates,
+        gather=gather, grid_clip=grid_clip, w_round=w_round,
+    )  # fmt: skip
+
+
+def _weight_operands(w: MoEWeights) -> tuple:
+    """The bf16 fused launch's operands of the weights alone: the two weights' kernel views ``(N, K, E)`` and GEMM1's chain."""
+    return w.w1i.permute(1, 2, 0), w.w2.permute(1, 2, 0), w.chain1
+
+
+def _fused_moe_run(
+    x: torch.Tensor,
+    experts: torch.Tensor,
+    scales: torch.Tensor,
+    w: MoEWeights,
+    out: torch.Tensor,
+    config1: Knobs,
+    config2: Knobs,
+    T: int,
+    H: int,
+    k: int,
+    E: int,
+    I: int,
+    *,
+    plan: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    finalize: bool = True,
+    return_intermediates: bool = False,
+    gather: Optional[bool] = None,
+    grid_clip: bool = True,
+    w_round: bool = False,
+):
+    """:func:`fused_moe` on validated operands with the records chosen: the runner's launch (its pack proved every rule the
+    public entry checks, so nothing is checked twice per call) and the public entry's body."""
     counts, dest, src = (
-        plan if plan is not None else permute_plan(experts, E)
-    )  # ``plan``: ``route_plan``'s outputs, the same integers
+        plan if plan is not None else _permute_plan_run(experts.reshape(-1), T, k, E, 1, False, 128)
+    )  # fmt: skip  # ``plan``: ``route_plan``'s outputs, the same integers
     Tk = T * k
     pad1, pad2 = swapped_pads(config1, config2)
-    a_buf = torch.empty(Tk + pad2, I, dtype=torch.bfloat16, device=x.device)
-    g1 = None if grid_clip else persistent_clusters(x.device, config1)
-    g2 = None if grid_clip else persistent_clusters(x.device, config2)
+    dev = x.device
+    a_buf = torch.empty(Tk + pad2, I, dtype=torch.bfloat16, device=dev)
+    g1 = None if grid_clip else persistent_clusters(dev, config1)
+    g2 = None if grid_clip else persistent_clusters(dev, config2)
     if gather is None:
         gather = bool(config1.swap_ab) and config1.tile_n <= GATHER_TOKEN_TILE_MAX
+    a = a_buf[:Tk]
+    n1 = w.w1i.shape[1]
+    w1_3, w2_3, chain1 = launch_operands(w, _weight_operands)
     if gather:
         # the swapped GEMM1 gathers the tokens' rows itself through the plan's slots: no gather launch, no permuted tensor
         x_perm = None
-        a = grouped_gemm_gather(
-            x, src, k, w.w1i, counts, config1, w.chain1, out=a_buf[:Tk], Tk=Tk, grid=g1
+        _gather_launch(
+            x, src, k, w1_3, a, counts, config1, chain1, Tk, E, n1, g1
         )  # [Tk, I] bf16
     else:
         x_buf, x_perm = gather_rows(x, src, k, Tk, pad1, "bf16")
-        a = grouped_gemm(
-            x_buf, w.w1i, counts, config1, w.chain1, out=a_buf[:Tk], Tk=Tk, grid=g1
+        _grouped_launch(
+            x_buf, w1_3, a, counts, config1, chain1, Tk, E, n1, g1
         )  # [Tk, I] bf16
-    y = grouped_gemm(
-        a_buf, w.w2, counts, config2, "plain", torch.bfloat16, Tk=Tk, grid=g2
+    y = torch.empty(Tk, H, dtype=torch.bfloat16, device=dev)
+    _grouped_launch(
+        a_buf, w2_3, y, counts, config2, GEMM2_CHAIN_BF16, Tk, E, H, g2
     )  # [Tk, H] bf16
     if finalize:
         combine_rows(y, dest, scales, out, k, w_round)
