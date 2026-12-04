@@ -91,6 +91,32 @@ User-loaded file configs (level 2) are also consulted during tuning. A
 multi-runner tune can re-profile a loaded winner whose recorded coverage omits
 a current candidate. See `Cache Hit Behavior During Tuning`_.
 
+Custom Tuning Buckets
+---------------------
+
+``autotune(tuning_buckets=...)`` chooses which sizes are profiled, but each
+operation's own bucket mapper still turns a runtime size into a cache key, so
+listed sizes that the operation maps to one bucket share one tuned entry.  To
+tune every listed size independently, for example one entry per CUDA graph
+capture size, also pass ``use_custom_bucket_mapper=True``:
+
+.. code-block:: python
+
+    with flashinfer.autotune(
+        True,
+        cache="configs.json",
+        tuning_buckets=capture_sizes,
+        round_up=True,
+        use_custom_bucket_mapper=True,
+    ):
+        model(inputs)
+
+The listed sizes are then the cache keys, and ``round_up`` decides whether a
+runtime size between two of them uses the larger (``True``) or the smaller
+one; sizes outside the list use its nearest end.  Lookups find these entries
+only under the same ``tuning_buckets``, ``round_up`` and
+``use_custom_bucket_mapper=True``, so wrap inference in the same context.
+
 Config Caching
 --------------
 

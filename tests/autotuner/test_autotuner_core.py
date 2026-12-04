@@ -4,6 +4,7 @@ import os
 import random
 import subprocess
 import sys
+import threading
 import tracemalloc
 import weakref
 from dataclasses import replace
@@ -2382,6 +2383,260 @@ def test_choose_one_with_custom_buckets_selects_best_tactic(monkeypatch):
         assert tactic == expected_tactic, (
             f"n={actual_n}: expected tactic {expected_tactic}, got {tactic}"
         )
+
+
+# ---------------------------------------------------------------------------
+# autotune(use_custom_bucket_mapper=True): the listed sizes are the cache keys
+# ---------------------------------------------------------------------------
+
+_CUSTOM_BUCKETS = (1, 2, 4, 8, 10, 12, 16, 20, 24, 32)
+
+
+def _pow2_op_config():
+    """An op whose own mapper (next power of two) is coarser than the list."""
+    return TuningConfig(
+        dynamic_tensor_specs=(
+            DynamicTensorSpec(
+                input_idx=(0,),
+                dim_idx=(0,),
+                gen_tuning_buckets=(1, 2, 4, 8, 16, 32),
+                map_to_tuning_buckets=next_positive_power_of_2,
+            ),
+        ),
+    )
+
+
+def _custom_bucket_runner():
+    return DummyRunner(valid_tactics=tuple(range(len(_CUSTOM_BUCKETS))))
+
+
+def _custom_bucket_profile(profiled):
+    """Tactic i wins only at the i-th listed size, so every key is distinct."""
+
+    def fake_profile(self, runner_obj, prof_inputs, tactic, tuning_config=None, **kw):
+        n = prof_inputs[0].shape[0]
+        profiled.append(n)
+        return 1.0 if tactic == _CUSTOM_BUCKETS.index(n) else 5.0
+
+    return fake_profile
+
+
+def _custom_mapper_context(tune_mode, round_up=True, **kwargs):
+    return autotune(
+        tune_mode=tune_mode,
+        tuning_buckets=_CUSTOM_BUCKETS,
+        round_up=round_up,
+        use_custom_bucket_mapper=True,
+        **kwargs,
+    )
+
+
+def _tuned_keys(tuner, op):
+    return {k.nearest_profile[0][0] for k in tuner.profiling_cache if k.custom_op == op}
+
+
+def test_custom_bucket_mapper_profiles_and_keys_every_listed_size(monkeypatch):
+    """Each listed size is profiled and stored under its own key, and lookups
+    under the same context hit those keys without profiling again."""
+    tuner = reset_autotuner()
+    runner = _custom_bucket_runner()
+    config = _pow2_op_config()
+    profiled = []
+    monkeypatch.setattr(
+        AutoTuner, "_profile_single_kernel", _custom_bucket_profile(profiled)
+    )
+
+    with _custom_mapper_context(tune_mode=True):
+        tuner.choose_one(
+            "custom_mapper_test", [runner], config, [torch.empty((32, 16))]
+        )
+    assert sorted(set(profiled)) == list(_CUSTOM_BUCKETS)
+    assert _tuned_keys(tuner, "custom_mapper_test") == set(_CUSTOM_BUCKETS)
+
+    profiled.clear()
+    for tune_mode in (True, False):
+        with _custom_mapper_context(tune_mode=tune_mode):
+            for i, m in enumerate(_CUSTOM_BUCKETS):
+                _, tactic = tuner.choose_one(
+                    "custom_mapper_test", [runner], config, [torch.empty((m, 16))]
+                )
+                assert tactic == i, f"m={m}: got {tactic}"
+    assert profiled == []
+
+
+@pytest.mark.parametrize(
+    "round_up, expected",
+    [
+        (True, {3: 4, 9: 10, 11: 12, 13: 16, 21: 24, 33: 32}),
+        (False, {3: 2, 9: 8, 11: 10, 13: 12, 21: 20, 33: 32}),
+    ],
+)
+def test_custom_bucket_mapper_respects_round_up(monkeypatch, round_up, expected):
+    """round_up picks the listed size a runtime size uses, and the runner-level
+    mapper (e.g. cuDNN's cache_m) agrees with the key the tuner looks up."""
+    tuner = reset_autotuner()
+    runner = _custom_bucket_runner()
+    config = _pow2_op_config()
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", _custom_bucket_profile([]))
+
+    with _custom_mapper_context(tune_mode=True, round_up=round_up):
+        tuner.choose_one("custom_round_test", [runner], config, [torch.empty((32, 16))])
+    assert _tuned_keys(tuner, "custom_round_test") == set(_CUSTOM_BUCKETS)
+
+    with _custom_mapper_context(tune_mode=False, round_up=round_up):
+        mapper = tuner.get_effective_map_to_tuning_buckets(config)
+        for m, bucket in expected.items():
+            assert mapper(m) == bucket, (m, mapper(m))
+            _, tactic = tuner.choose_one(
+                "custom_round_test", [runner], config, [torch.empty((m, 16))]
+            )
+            assert tactic == _CUSTOM_BUCKETS.index(bucket), (m, tactic)
+
+
+@pytest.mark.parametrize("flag", [None, False])
+def test_custom_bucket_mapper_off_keeps_op_mapper(monkeypatch, flag):
+    """Omitted or False, tuning_buckets keep the #8545 behavior: the op's own
+    mapper makes the keys and listed sizes sharing a key are profiled once."""
+    tuner = reset_autotuner()
+    runner = _custom_bucket_runner()
+    config = _pow2_op_config()
+    profiled = []
+    monkeypatch.setattr(
+        AutoTuner, "_profile_single_kernel", _custom_bucket_profile(profiled)
+    )
+    kwargs = {} if flag is None else {"use_custom_bucket_mapper": flag}
+
+    with autotune(
+        tune_mode=True, tuning_buckets=_CUSTOM_BUCKETS, round_up=True, **kwargs
+    ):
+        tuner.choose_one("op_mapper_test", [runner], config, [torch.empty((32, 16))])
+        mapper = tuner.get_effective_map_to_tuning_buckets(config)
+        assert mapper(10) == 16
+    assert sorted(set(profiled)) == [1, 2, 4, 8, 16, 32]
+    assert _tuned_keys(tuner, "op_mapper_test") == {1, 2, 4, 8, 16, 32}
+
+
+def _custom_bucket_mapper_file_worker(path):
+    """Fresh process: serve the saved custom-bucket entries from ``path``."""
+    autotuner_module._collect_metadata = lambda: {"gpu": "test-gpu"}
+    profiled = []
+    AutoTuner._profile_single_kernel = _custom_bucket_profile(profiled)
+    tuner = AutoTuner.get()
+    runner = _custom_bucket_runner()
+    config = _pow2_op_config()
+
+    def tactics():
+        return [
+            tuner.choose_one(
+                "custom_mapper_file", [runner], config, [torch.empty((m, 16))]
+            )[1]
+            for m in _CUSTOM_BUCKETS
+        ]
+
+    result = {}
+    # Tuning mode: the loaded entries must be served, not profiled again.
+    with _custom_mapper_context(tune_mode=True, cache=path):
+        result["custom"] = tactics()
+    # Without the flag the op's own mapper is used: 10 and 12 look up 16.
+    with autotune(tune_mode=False, tuning_buckets=_CUSTOM_BUCKETS, round_up=True):
+        result["op_mapper"] = tactics()
+    result["profiled"] = profiled
+    print(json.dumps(result), flush=True)
+
+
+def test_custom_bucket_mapper_entries_survive_save_and_load(monkeypatch, tmp_path):
+    """Entries tuned per listed size are saved under those keys, and a fresh
+    process serves them by key without retuning."""
+    monkeypatch.setattr(
+        autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+    )
+    tuner = reset_autotuner()
+    runner = _custom_bucket_runner()
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", _custom_bucket_profile([]))
+    path = str(tmp_path / "custom_buckets.json")
+    with _custom_mapper_context(tune_mode=True, cache=path):
+        tuner.choose_one(
+            "custom_mapper_file", [runner], _pow2_op_config(), [torch.empty((32, 16))]
+        )
+    saved = json.loads((tmp_path / "custom_buckets.json").read_text())
+    saved_keys = [k for k in saved if "custom_mapper_file" in k]
+    assert len(saved_keys) == len(_CUSTOM_BUCKETS)
+
+    script = (
+        "from tests.autotuner.test_autotuner_core import "
+        "_custom_bucket_mapper_file_worker; "
+        f"_custom_bucket_mapper_file_worker({path!r})"
+    )
+    env = {**os.environ, "FLASHINFER_AUTOTUNER_LOAD_FROM_FILE": "0"}
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[2],
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=300,
+    )
+    log = result.stdout + result.stderr
+    assert result.returncode == 0, log
+    worker = json.loads(result.stdout.splitlines()[-1])
+    assert worker["custom"] == list(range(len(_CUSTOM_BUCKETS))), log
+    assert worker["profiled"] == [], log
+    assert worker["op_mapper"] == [
+        _CUSTOM_BUCKETS.index(next_positive_power_of_2(m)) for m in _CUSTOM_BUCKETS
+    ], log
+
+
+def test_custom_bucket_mapper_nests_restores_and_stays_on_its_thread():
+    """The flag is inherited by nested contexts, restored on exit, and local
+    to the thread that set it; it requires tuning buckets."""
+    tuner = reset_autotuner()
+    assert tuner._override_custom_bucket_mapper is False
+
+    with autotune(False, tuning_buckets=(8, 16), use_custom_bucket_mapper=True):
+        assert tuner._override_custom_bucket_mapper is True
+        with autotune(False, tuning_buckets=(4, 32)):
+            assert tuner._override_tuning_buckets == (4, 32)
+            assert tuner._override_custom_bucket_mapper is True
+            with autotune(False, use_custom_bucket_mapper=False):
+                assert tuner._override_tuning_buckets == (4, 32)
+                assert tuner._override_custom_bucket_mapper is False
+            assert tuner._override_custom_bucket_mapper is True
+        assert tuner._override_tuning_buckets == (8, 16)
+
+        seen = []
+        thread = threading.Thread(
+            target=lambda: seen.append(tuner._override_custom_bucket_mapper)
+        )
+        thread.start()
+        thread.join()
+        assert seen == [False]
+
+    assert tuner._override_custom_bucket_mapper is False
+    assert tuner._get_override_stack() == []
+
+    with (
+        pytest.raises(ValueError, match="requires tuning_buckets"),
+        autotune(False, use_custom_bucket_mapper=True, skip_ops={"x"}),
+    ):
+        pass
+    assert tuner._get_override_stack() == []
+    assert tuner._get_skip_ops_stack() == []
+
+
+def test_custom_bucket_mapper_is_part_of_override_config_identity():
+    """The overridden TuningConfig is cached per flag value, so switching the
+    flag under the same buckets never reuses the other mapping."""
+    tuner = reset_autotuner()
+    config = _pow2_op_config()
+    with autotune(False, tuning_buckets=_CUSTOM_BUCKETS, round_up=True):
+        op_cfg = tuner._apply_tuning_overrides(config)
+    with _custom_mapper_context(tune_mode=False):
+        custom_cfg = tuner._apply_tuning_overrides(config)
+        assert tuner._apply_tuning_overrides(config) is custom_cfg
+    assert op_cfg is not custom_cfg
+    assert op_cfg.dynamic_tensor_specs[0].map_to_tuning_buckets(10) == 16
+    assert custom_cfg.dynamic_tensor_specs[0].map_to_tuning_buckets(10) == 10
+    assert custom_cfg.dynamic_tensor_specs[0].gen_tuning_buckets == _CUSTOM_BUCKETS
 
 
 # ---------------------------------------------------------------------------
