@@ -413,7 +413,9 @@ Backend selection
 
 ``backend="auto"`` selects the source-level CuTe DSL backend for eligible
 ordinary multi-token prefill and falls back to the frozen Cake backend for
-unsupported contracts. Decode retains the existing KDA decode routing.
+unsupported contracts. An ordinary multi-token prefill that no prefill backend
+supports raises ``ValueError``; it does not reach the one-token decode
+kernels. Decode retains the existing KDA decode routing.
 ``backend="cake"`` and ``backend="cute-dsl"`` select a backend strictly and
 raise when its contract is unsupported.
 
@@ -475,9 +477,9 @@ when the caller supplies an explicit workspace or ``seq_order``; CUDA Graph
 capture therefore continues through the existing non-piece routes.
 
 CC 10.3 also has a tensor-core state-decay specialization for uniform, complete
-N32 work when there are at least 64 heads, at least 96 sequence/head tasks,
-and the maximum sequence length is a multiple of 32 and at least 256. Mixed or
-partial N32 tails retain scalar state decay. On either capability, fixed-layout
+N32 work, but dispatch does not select it: its outputs are wrong from the
+second 32-token chunk when the carried state matters. That work uses scalar
+state decay. On either capability, fixed-layout
 calls with at most eight total sequence/head tasks, at most eight heads, and at
 least 2,048 tokens per sequence use the small-BH owner/helper schedule when all
 eight CTAs per task can reside concurrently. Calls outside that measured region
