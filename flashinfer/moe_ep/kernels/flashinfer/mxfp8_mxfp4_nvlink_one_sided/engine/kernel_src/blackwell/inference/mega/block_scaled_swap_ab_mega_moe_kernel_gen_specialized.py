@@ -933,10 +933,6 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
             raise ValueError(
                 "A shared expert needs MXFP4 x MXFP8 weights, two-CTA MMAs and cluster (2, 1)."
             )
-        if self.architecture != "sm_100":
-            # Its E4M3 weights fill the A stages that Blackwell's unpacked E2M1
-            # weights fill; Rubin's packed E2M1 stages hold half those bytes.
-            raise ValueError("A shared expert runs on Blackwell (sm_100) only.")
         if self.shared_bf16_rounding and self.reduce_topk_in_kernel:
             raise ValueError(
                 "shared_bf16_rounding rounds the routes' sum before the shared output joins it, which the in-kernel "

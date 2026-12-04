@@ -509,20 +509,27 @@ def test_sm107_backend(dist_not_initialized, monkeypatch):
     rubin = create_mega_kernel(config)
     assert isinstance(rubin, Sm107Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend)
     assert rubin.kernel_name() == RUBIN_NAME
-    # The shared expert's E4M3 weights do not fit Rubin's packed E2M1 A stages.
-    with pytest.raises(ValueError, match="no shared expert"):
-        rubin_config(**SHARED)
+    # SiTU still excludes the shared expert on Rubin as on Blackwell.
+    with pytest.raises(ValueError, match="shared expert runs SwiGLU only"):
+        rubin_config(**SITU, **SHARED)
     with pytest.raises(ValueError, match="sync_protocol must be one of"):
         rubin_config(sync_protocol="pull")
     with pytest.raises(ValueError, match=f"{RUBIN_NAME} knobs cannot set"):
         rubin_config(knobs={"dispatch_protocol": "pull"})
 
-    # The same tiling, protocols and activation as on Blackwell, in the Rubin
-    # engine config and workspace.
-    for activation in ({"activation_clamp": CLAMP}, SITU):
+    # The same tiling, protocols, activation and shared expert as on Blackwell,
+    # in the Rubin engine config and workspace.
+    for variant in (
+        {"activation_clamp": CLAMP},
+        SITU,
+        {"activation_clamp": CLAMP, **SHARED},
+        {"activation_clamp": CLAMP, **SHARED, "shared_gate_up_clamp": 7.0},
+        {"activation_clamp": CLAMP, **SHARED, "shared_bf16_rounding": True},
+        {"activation_clamp": CLAMP, **SHARED, **DIE_LOCAL},
+    ):
         for protocol in ("auto", "sentinel", "fence"):
-            rubin, blackwell = kernels(sync_protocol=protocol, **activation)
-            for capacity in (1, 128, 256, 1024, 4096):
+            rubin, blackwell = kernels(sync_protocol=protocol, **variant)
+            for capacity in (1, 128, 256, 512, 1024, 2048, 4096, 8192):
                 rubin_engine = rubin._engine_config(_fleet(capacity))
                 blackwell_engine = blackwell._engine_config(_fleet(capacity))
                 assert type(rubin_engine) is Sm107GenphaseMoeConfig
@@ -995,3 +1002,83 @@ def test_staging_buffers_host_contract(monkeypatch):
         layer.staging_buffers(capacity + 1)
     with pytest.raises(MoEEpConfigError, match="runtime_max_tokens_per_rank"):
         layer.staging_buffers(10, runtime_max_tokens_per_rank=8)
+
+
+def test_sm107_shared_expert_smem_overlay_and_descriptors(
+    dist_not_initialized, monkeypatch
+):
+    """SM107 shared-expert mainloop overlays packed E2M1 and E4M3 A stages at 16 KiB stride."""
+    cutlass = pytest.importorskip("cutlass")
+    from flashinfer.moe_ep.kernels.flashinfer.mxfp8_mxfp4_nvlink_one_sided.frontend import (
+        Sm107GenphaseSymmBuffer,
+        block_scaled,
+    )
+
+    monkeypatch.setattr(
+        block_scaled, "_max_active_clusters", lambda cluster_size: 216 // cluster_size
+    )
+    smem_limit = cutlass.memory.get_smem_capacity_in_bytes("sm_107")
+    fleet = FleetParams(
+        num_experts=384, max_tokens_per_rank=8192, token_hidden_size=5120
+    )
+    bootstrap = BootstrapConfig(world_size=8, rank=0, auto_bootstrap=False)
+
+    for capacity, die_local, knobs in (
+        (1, False, None),
+        (64, True, None),
+        (512, True, None),
+        (1024, False, None),
+        (2048, True, {"shared_alternate_token_tile": "always"}),
+        (8192, True, None),
+    ):
+        backend = create_mega_kernel(
+            RubinConfig(
+                intermediate_size=2304,
+                top_k=6,
+                activation_clamp=CLAMP,
+                die_local_weights=die_local,
+                knobs=knobs,
+                **SHARED,
+            )
+        )
+        backend.bind_ep_bootstrap(bootstrap)
+        cfg = backend._engine_config(
+            dataclasses.replace(fleet, max_tokens_per_rank=capacity)
+        )
+        kernel = Sm107GenphaseSymmBuffer._build_kernel(cfg)
+        configs = [kernel._primary]
+        if kernel._alternate is not None:
+            configs.append(kernel._alternate)
+        for tile_cfg in configs:
+            ml = tile_cfg.mainloop
+            sw = tile_cfg.smem_workspace
+            assert ml.shared_a_wider
+            assert ml.a_smem_alloc_dtype is cutlass.Float4E2M1FN
+            assert ml.shared_a_smem_region.dtype is cutlass.Float8E4M3FN
+            # Both A overlay lifetimes start at the same 128B-aligned SMEM offset
+            # and step by 16 KiB (1024 in >>4 descriptor units).
+            a_off = sw.offset(ml.a_smem_tensor_region)
+            sa_off = sw.offset(ml.shared_a_smem_tensor_region)
+            assert a_off == sa_off and a_off % 128 == 0
+            assert sw.total_bytes <= smem_limit
+            assert ml.a_stage_descriptor_step == (128 * 128) >> 4
+            assert ml.a_mma_descriptor_step == 2
+            assert ml.shared_a_mma_descriptor_step == 4
+            assert ml.umma_a_descriptor_bits == ml._kmajor_descriptor_bits(64)
+            assert ml.shared_umma_a_descriptor_bits == ml._kmajor_descriptor_bits(128)
+            assert ml.shared_a_extra_tx == 128 * 128 * 2 - 128 * 64 * 2
+            assert (ml.umma_instruction_descriptor_base >> 31) & 1 == 1
+            assert (ml.shared_umma_instruction_descriptor_base >> 31) & 1 == 1
+            assert (ml.umma_instruction_descriptor_base >> 7) & 7 == 5
+            assert (ml.shared_umma_instruction_descriptor_base >> 7) & 7 == 0
+            if ml.num_weight_ab_stages > 1:
+                assert (
+                    ml.a_smem_region.stride[-1] * int(ml.a_smem_region.dtype.width) // 8
+                    == 16384
+                )
+                assert (
+                    ml.shared_a_smem_region.stride[-1]
+                    * int(ml.shared_a_smem_region.dtype.width)
+                    // 8
+                    == 16384
+                )

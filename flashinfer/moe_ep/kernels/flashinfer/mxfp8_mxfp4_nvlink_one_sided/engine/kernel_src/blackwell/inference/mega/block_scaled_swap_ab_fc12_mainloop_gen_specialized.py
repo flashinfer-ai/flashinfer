@@ -19,12 +19,15 @@ E2M1 weights packed two per byte as they are stored, and its SMEM and TMEM plans
 follow its larger capacities (576 TMEM columns: eight stages at N64, four at
 N128).
 
-A shared expert (``shared_expert_marker``, Blackwell only) is a third weight
-stream through the same stages: MXFP8 E4M3 weights fill the A stages the
-unpacked E2M1 weights fill, so a shared tile differs only in its TMA
-descriptors, the A format of its instruction descriptor and the A bytes its
-stages expect. Its FC1 tokens are the rank's own staged input, loaded by tiled
-TMA, and its scale factors sit in pool rows past the routed ones.
+A shared expert (``shared_expert_marker``) is a third weight stream through
+the same stages: MXFP8 E4M3 weights fill the A stages that unpacked E2M1
+weights fill on Blackwell, or overlay the wider 16 KiB E4M3 A stages with
+restrided packed E2M1 stages on Rubin (``shared_a_wider``). A shared tile uses
+its own TMA descriptors, the E4M3 A format of its instruction descriptor, the
+E4M3 A bytes its stages expect, and on Rubin its own 128-byte swizzle SMEM
+descriptor and K-block step. Its FC1 tokens are the rank's own staged input,
+loaded by tiled TMA, and its scale factors sit in pool rows past the routed
+ones.
 """
 
 import dataclasses
@@ -98,6 +101,9 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
     )
     a_smem_tensor_region: ClassVar[str] = (
         "blackwell.genphase_fc12.mainloop.a_smem_tensor"
+    )
+    shared_a_smem_tensor_region: ClassVar[str] = (
+        "blackwell.genphase_fc12.mainloop.shared_a_smem_tensor"
     )
     b_smem_tensor_region: ClassVar[str] = (
         "blackwell.genphase_fc12.mainloop.b_smem_tensor"
@@ -357,6 +363,27 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                     f"token_ab_stages must be at least 2, got {self.token_ab_stages}."
                 )
             self.uses_asymmetric_ab_stages = True
+        # The expert index a shared expert's tiles carry, or None without one.
+        # On Rubin packed E2M1 A stages are half as wide as the shared expert's
+        # E4M3 A stages, so the A ring overlays both views at the E4M3 stage
+        # stride (``shared_a_wider``).
+        self.shared_expert_marker = impl_desc.get("shared_expert_marker")
+        self.shared_a_wider = (
+            self.shared_expert_marker is not None
+            and int(self.a_smem_alloc_dtype.width) != 8
+        )
+        self.shared_a_smem_region = None
+        if self.shared_a_wider:
+            self.shared_mma_instruction = Tcgen05MmaInstruction(
+                a_type=cutlass.Float8E4M3FN,
+                b_type=self.b_dtype,
+                acc_type=self.acc_dtype,
+                instruction_mnk=self.mma_instruction_mnk,
+                participates=self.mma_cta_count,
+                sfa_type=self.sf_dtype,
+                sfb_type=self.sf_dtype,
+                sf_vec_size=self.sf_vec_size,
+            )
         # Two-CTA mxf8f6f4 tiles issue each token tile's MMAs at the instruction N
         # its valid tokens need (``_instruction_n``) rather than the tile N, so a
         # partly filled tile costs the tensor pipe only its live columns. The two
@@ -451,8 +478,6 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             barrier_id=self.fc1_gather_sync_barrier_id,
             num_threads=32 * (1 + self.num_gather_b_warps),
         )
-        # The expert index a shared expert's tiles carry, or None without one.
-        self.shared_expert_marker = impl_desc.get("shared_expert_marker")
         if self.shared_expert_marker is not None:
             # Its token tiles: the last one reads each weight tile for the last time.
             self.shared_token_tiles = impl_desc["shared_expert_token_tiles"]
@@ -461,11 +486,13 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
     def _plan_shared_expert(self) -> None:
         """Fix the static parts of the shared expert's weight and token loads.
 
-        The shared weights are MXFP8 E4M3, one byte per element like the
-        unpacked E2M1 containers of the A stages, so a shared stage holds the
-        same A tile but its TMA moves twice the bytes of a routed one: each
-        producer that registers a stage's A bytes adds ``shared_a_extra_tx``.
-        The instruction descriptor switches the A format to E4M3. FC1 loads the
+        The shared weights are MXFP8 E4M3 (one byte per element), so a shared
+        stage's TMA moves twice the bytes of a routed E2M1 one: each producer
+        that registers a stage's A bytes adds ``shared_a_extra_tx``. The
+        instruction descriptor switches the A format to E4M3. When the routed A
+        operand is packed in SMEM (``shared_a_wider``), shared tiles also carry
+        their own 128-byte swizzle SMEM descriptor and K-block step while
+        stepping the overlaid A ring by the shared stage stride. FC1 loads the
         shared tile's tokens with tiled TMA from the staged input, a box of the
         CTA's half of the tile N per stage or, where a tile leaves part of it
         unread, its live rows in 16-row boxes (``shared_b_live_rows``).
@@ -478,6 +505,13 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         self.shared_umma_instruction_descriptor_base = (
             self.umma_instruction_descriptor_base & ~(7 << 7)
         ) | (shared_format << 7)
+        if self.shared_a_wider:
+            shared_a_row_bytes = self.mma_tiler_mnk[2]
+            self.shared_umma_a_descriptor_bits = self._kmajor_descriptor_bits(
+                shared_a_row_bytes
+            )
+            self.shared_a_mma_descriptor_step = self.instruction_k >> 4
+            self.a_stage_descriptor_step = (self.cta_tile_m * shared_a_row_bytes) >> 4
         shared_a_stage_tma_bytes = (
             self.cta_tile_m * self.mma_tile_k * self.mma_cta_count
         )
@@ -628,13 +662,16 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         sfa_tmem: Int32,
         sfb_tmem: Int32,
         accumulate_first,
+        a_mma_step=None,
     ) -> None:
         """Issue one AB stage's MMAs at the instruction N ``instruction_descriptor`` encodes.
 
         Four K32 MMAs on Blackwell, two K64 MMAs on Rubin. MMA ``m`` starts at
         scale-factor byte ``m * sf_blocks_per_mma`` of each row's 32-bit column:
         that data ID goes into the descriptor and into the top two bits of both
-        scale-factor TMEM addresses.
+        scale-factor TMEM addresses. ``a_mma_step`` overrides the per-MMA A
+        descriptor stride when shared and routed tiles use different A formats
+        in SMEM.
         """
         with cute.arch.elect_one():
             for k_block in cutlass.range_constexpr(
@@ -645,9 +682,13 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                 accumulate = Int32(1)
                 if cutlass.const_expr(k_block == 0):
                     accumulate = Int32(accumulate_first)
+                if cutlass.const_expr(a_mma_step is None):
+                    a_step = Int64(k_block * self.a_mma_descriptor_step)
+                else:
+                    a_step = Int64(k_block) * a_mma_step
                 umma_mxf8f6f4_2cta(
                     accumulator_tmem,
-                    a_descriptor + Int64(k_block * self.a_mma_descriptor_step),
+                    a_descriptor + a_step,
                     b_descriptor + Int64(k_block * self.b_mma_descriptor_step),
                     instruction_descriptor | Int32((sf_id << 29) | (sf_id << 4)),
                     sfa_tmem + scale_address_offset,
@@ -660,7 +701,8 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         self, smem_tensor: cute.Tensor, descriptor_bits: int
     ) -> Int64:
         """K-major UMMA descriptor (static fields ``descriptor_bits``) of stage 0's first K block of ``smem_tensor``."""
-        start_address = (smem_tensor.iterator.toint() >> Int32(4)) & Int32(0x3FFF)
+        start_mask = 0x7FFF if self.shared_a_wider else 0x3FFF
+        start_address = (smem_tensor.iterator.toint() >> Int32(4)) & Int32(start_mask)
         return Int64(descriptor_bits) + Int64(start_address)
 
     @cute.jit
@@ -845,14 +887,33 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             (self.sfa_smem_tensor_region, self.sfa_smem_region),
             (self.sfb_smem_tensor_region, self.sfb_smem_region),
         ):
-            smem_workspace.register_tensor(
-                region_name,
-                region.dtype,
-                region.shape,
-                stride=region.stride,
-                swizzle=region.swizzle,
-                byte_alignment=region.byte_alignment,
-            )
+            if region_name == self.a_smem_tensor_region and self.shared_a_wider:
+                overlay = smem_workspace.create_overlay(region_name + ".overlay")
+                for lifetime_name, name, reg in (
+                    ("routed", region_name, region),
+                    (
+                        "shared",
+                        self.shared_a_smem_tensor_region,
+                        self.shared_a_smem_region,
+                    ),
+                ):
+                    overlay.add_lifetime(lifetime_name).register_tensor(
+                        name,
+                        reg.dtype,
+                        reg.shape,
+                        stride=reg.stride,
+                        swizzle=reg.swizzle,
+                        byte_alignment=reg.byte_alignment,
+                    )
+            else:
+                smem_workspace.register_tensor(
+                    region_name,
+                    region.dtype,
+                    region.shape,
+                    stride=region.stride,
+                    swizzle=region.swizzle,
+                    byte_alignment=region.byte_alignment,
+                )
         smem_workspace.register_mbarrier(
             self.acc_pipeline_mbarriers_region, self.num_accumulator_pipeline_stages * 2
         )
@@ -890,7 +951,22 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
 
         # Native mixed FP4 halves its SMEM region, so the budget can select more AB stages.
         # TMA completion still counts packed source bytes, independent of the SMEM allocation type.
-        self.ab_stage_payload_bytes = sum(region.nbytes for region in stage_one_regions)
+        a_stage_bytes = stage_one_regions[0].nbytes
+        if self.shared_a_wider:
+            shared_stage_one_a = make_smem_layouts(
+                self.shared_mma_instruction,
+                self.mma_tiler_mnk,
+                1,
+                (self.a_major_mode, self.b_major_mode),
+                self.architecture,
+            )[0]
+            a_stage_bytes = max(a_stage_bytes, shared_stage_one_a.nbytes)
+        self.ab_stage_payload_bytes = (
+            a_stage_bytes
+            + stage_one_regions[1].nbytes
+            + stage_one_regions[2].nbytes
+            + stage_one_regions[3].nbytes
+        )
         stage_operand_tma_bytes = (
             packed_bytes(stage_one_regions[0], self.a_dtype),
             packed_bytes(stage_one_regions[1], self.b_dtype),
@@ -915,9 +991,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         # plan pays that once for all four operands; the split plan pays it twice,
         # which is the only overhead the split introduces.
         weight_stage_cost_bytes = (
-            stage_one_regions[0].nbytes
-            + stage_one_regions[2].nbytes
-            + 2 * mbarrier_bytes
+            a_stage_bytes + stage_one_regions[2].nbytes + 2 * mbarrier_bytes
         )
         token_stage_cost_bytes = (
             stage_one_regions[1].nbytes
@@ -984,10 +1058,46 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             (self.a_major_mode, self.b_major_mode),
             self.architecture,
         )
+        if self.shared_a_wider:
+            self.shared_a_smem_region = make_smem_layouts(
+                self.shared_mma_instruction,
+                self.mma_tiler_mnk,
+                self.num_weight_ab_stages,
+                (self.a_major_mode, self.b_major_mode),
+                self.architecture,
+            )[0]
+            if self.num_weight_ab_stages > 1:
+                shared_stage_bits = self.shared_a_smem_region.stride[-1] * int(
+                    self.shared_a_smem_region.dtype.width
+                )
+                routed_stage_stride = shared_stage_bits // int(
+                    self.a_smem_region.dtype.width
+                )
+                self.a_smem_region = dataclasses.replace(
+                    self.a_smem_region,
+                    stride=(*self.a_smem_region.stride[:-1], routed_stage_stride),
+                )
+                stage_bytes = shared_stage_bits // 8
+                for kind_name, region in (
+                    ("routed", self.a_smem_region),
+                    ("shared", self.shared_a_smem_region),
+                ):
+                    period = (
+                        (1 << sum(region.swizzle))
+                        if region.swizzle
+                        else region.byte_alignment
+                    )
+                    if stage_bytes % period != 0:
+                        raise RuntimeError(
+                            f"A overlay stage of {stage_bytes} bytes is not a multiple of the "
+                            f"{kind_name} kind's {period}-byte swizzle period."
+                        )
         self.selected_smem_bytes = sum(
             region.nbytes
             for region in (
-                self.a_smem_region,
+                self.shared_a_smem_region
+                if self.shared_a_wider
+                else self.a_smem_region,
                 self.b_smem_region,
                 self.sfa_smem_region,
                 self.sfb_smem_region,
@@ -1006,14 +1116,14 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             return sm107_utils.make_blockscaled_trivial_tiled_mma, instruction_mnk
         return sm100_utils.make_blockscaled_trivial_tiled_mma, instruction_mnk[:2]
 
-    def make_tiled_mma(self) -> cute.TiledMma:
+    def make_tiled_mma(self, *, shared: bool = False) -> cute.TiledMma:
         """Create a context-local block-scaled MMA object of the mainloop's architecture."""
         cta_group = (
             tcgen05.CtaGroup.TWO if self.use_2cta_instrs else tcgen05.CtaGroup.ONE
         )
         make_tiled_mma, shape = self._blockscaled_mma_factory(self.mma_instruction_mnk)
         return make_tiled_mma(
-            self.a_dtype,
+            cutlass.Float8E4M3FN if shared else self.a_dtype,
             self.b_dtype,
             self.a_major_mode,
             self.b_major_mode,
@@ -1067,6 +1177,29 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             self.a_smem_alloc_dtype,
             self.num_weight_ab_stages,
         )
+        self.shared_tiled_mma = self.tiled_mma
+        self.shared_a_smem_composed_layout_staged = self.a_smem_composed_layout_staged
+        if self.shared_a_wider:
+            self.shared_tiled_mma = self.make_tiled_mma(shared=True)
+            self.shared_a_smem_composed_layout_staged = sm100_utils.make_smem_layout_a(
+                self.shared_tiled_mma,
+                self.mma_tiler_mnk,
+                cutlass.Float8E4M3FN,
+                self.num_weight_ab_stages,
+            )
+            if self.num_weight_ab_stages > 1:
+                plain = self.a_smem_composed_layout_staged.outer
+                stage0 = cute.slice_(plain, (None, None, None, 0))
+                routed_stage_stride = self.a_smem_region.stride[-1]
+                restrided = cute.append(
+                    stage0,
+                    cute.make_layout(plain.shape[-1], stride=routed_stage_stride),
+                )
+                self.a_smem_composed_layout_staged = cute.make_composed_layout(
+                    self.a_smem_composed_layout_staged.inner,
+                    self.a_smem_composed_layout_staged.offset,
+                    restrided,
+                )
         self.b_smem_composed_layout_staged = sm100_utils.make_smem_layout_b(
             self.tiled_mma,
             self.mma_tiler_mnk,
@@ -1087,12 +1220,21 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             self.sf_vec_size,
             self.num_token_ab_stages,
         )
-        for tensor_name, materialized_layout, planned_region in (
+        plan_checks = [
             ("A", self.a_smem_layout_staged, self.a_smem_region),
             ("B", self.b_smem_layout_staged, self.b_smem_region),
             ("SFA", self.sfa_smem_layout_staged, self.sfa_smem_region),
             ("SFB", self.sfb_smem_layout_staged, self.sfb_smem_region),
-        ):
+        ]
+        if self.shared_a_wider:
+            plan_checks.append(
+                (
+                    "shared A",
+                    self.shared_a_smem_composed_layout_staged.outer,
+                    self.shared_a_smem_region,
+                )
+            )
+        for tensor_name, materialized_layout, planned_region in plan_checks:
             if (
                 materialized_layout.shape != planned_region.shape
                 or not strides_equal_ignoring_singletons(
@@ -1340,13 +1482,13 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
         CTA's half of the tile N, and 16 live rows where ``shared_b_live_rows``.
         """
         a_stage_layout = cute.slice_(
-            self.a_smem_composed_layout_staged, (None, None, None, 0)
+            self.shared_a_smem_composed_layout_staged, (None, None, None, 0)
         )
         sfa_stage_layout = cute.slice_(
             self.sfa_smem_layout_staged, (None, None, None, 0)
         )
         a_operation = sm100_utils.cluster_shape_to_tma_atom_A(
-            self.cluster_shape_mn, self.tiled_mma.thr_id
+            self.cluster_shape_mn, self.shared_tiled_mma.thr_id
         )
         sfa_operation = sm100_utils.cluster_shape_to_tma_atom_A(
             self.cluster_shape_mn, self.tiled_mma.thr_id
@@ -1358,7 +1500,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                 weight,
                 a_stage_layout,
                 self.mma_tiler_mnk,
-                self.tiled_mma,
+                self.shared_tiled_mma,
                 self.cluster_layout_vmnk.shape,
             )
             sfa_atom, sfa_tensor = cute.nvgpu.make_tiled_tma_atom_A(
@@ -1405,7 +1547,11 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
     ) -> None:
         """Root device-side SMEM tensors and CTA coordinates."""
         self.a_smem_tensor = smem_workspace.tensor(self.a_smem_tensor_region, smem_base)
-        if cutlass.const_expr(self.shared_expert_marker is not None):
+        if cutlass.const_expr(self.shared_a_wider):
+            self.shared_a_smem_tensor = smem_workspace.tensor(
+                self.shared_a_smem_tensor_region, smem_base
+            )
+        elif cutlass.const_expr(self.shared_expert_marker is not None):
             # The A stages typed as the shared expert's E4M3 weights, for its TMA loads.
             a_region = smem_workspace.region(self.a_smem_tensor_region)
             self.shared_a_smem_tensor = cute.make_tensor(
@@ -3882,6 +4028,10 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             a_descriptor_base = self._smem_descriptor_base(
                 self.a_smem_tensor, self.umma_a_descriptor_bits
             )
+            if cutlass.const_expr(self.shared_a_wider):
+                shared_a_descriptor_base = self._smem_descriptor_base(
+                    self.shared_a_smem_tensor, self.shared_umma_a_descriptor_bits
+                )
             b_descriptor_base = self._smem_descriptor_base(
                 self.b_smem_tensor, self.umma_b_descriptor_bits
             )
@@ -3976,6 +4126,20 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                             work_tile, accumulator_pointer, accumulator_stage_index
                         )
                     )
+                    tile_a_descriptor_base = a_descriptor_base
+                    tile_a_mma_step = None
+                    if cutlass.const_expr(self.shared_a_wider):
+                        is_shared = work_tile.expert_idx == Int32(
+                            self.shared_expert_marker
+                        )
+                        tile_a_descriptor_base = cutlass.select_(
+                            is_shared, shared_a_descriptor_base, a_descriptor_base
+                        )
+                        tile_a_mma_step = cutlass.select_(
+                            is_shared,
+                            Int64(self.shared_a_mma_descriptor_step),
+                            Int64(self.a_mma_descriptor_step),
+                        )
                 if cutlass.const_expr(self.runtime_sfb_window):
                     single_sfb_atom = self._instruction_n(work_tile) <= Int32(128)
 
@@ -4120,7 +4284,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                         if cutlass.const_expr(self.runtime_instruction_n):
                             self._issue_runtime_n_mma_stage(
                                 accumulator_tmem=accumulator_tmem,
-                                a_descriptor=a_descriptor_base
+                                a_descriptor=tile_a_descriptor_base
                                 + Int64(
                                     ab_pipeline_state.index
                                     * Int32(self.a_stage_descriptor_step)
@@ -4134,6 +4298,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                                 sfa_tmem=sfa_tmem,
                                 sfb_tmem=sfb_tmem,
                                 accumulate_first=k_tile_idx != 0,
+                                a_mma_step=tile_a_mma_step,
                             )
                         else:
                             a_stage_frag = fragment_a[
@@ -4199,6 +4364,10 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
             a_descriptor_base = self._smem_descriptor_base(
                 self.a_smem_tensor, self.umma_a_descriptor_bits
             )
+            if cutlass.const_expr(self.shared_a_wider):
+                shared_a_descriptor_base = self._smem_descriptor_base(
+                    self.shared_a_smem_tensor, self.shared_umma_a_descriptor_bits
+                )
             b_descriptor_base = self._smem_descriptor_base(
                 self.b_smem_tensor, self.umma_b_descriptor_bits
             )
@@ -4296,6 +4465,20 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                             work_tile, accumulator_pointer, accumulator_stage_index
                         )
                     )
+                    tile_a_descriptor_base = a_descriptor_base
+                    tile_a_mma_step = None
+                    if cutlass.const_expr(self.shared_a_wider):
+                        is_shared = work_tile.expert_idx == Int32(
+                            self.shared_expert_marker
+                        )
+                        tile_a_descriptor_base = cutlass.select_(
+                            is_shared, shared_a_descriptor_base, a_descriptor_base
+                        )
+                        tile_a_mma_step = cutlass.select_(
+                            is_shared,
+                            Int64(self.shared_a_mma_descriptor_step),
+                            Int64(self.a_mma_descriptor_step),
+                        )
                 if cutlass.const_expr(self.runtime_sfb_window):
                     single_sfb_atom = self._instruction_n(work_tile) <= Int32(128)
 
@@ -4390,7 +4573,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                     if cutlass.const_expr(self.runtime_instruction_n):
                         self._issue_runtime_n_mma_stage(
                             accumulator_tmem=accumulator_tmem,
-                            a_descriptor=a_descriptor_base
+                            a_descriptor=tile_a_descriptor_base
                             + Int64(
                                 weight_pipeline_state.index
                                 * Int32(self.a_stage_descriptor_step)
@@ -4404,6 +4587,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(KernelComponent):
                             sfa_tmem=sfa_tmem,
                             sfb_tmem=sfb_tmem,
                             accumulate_first=k_tile_idx != 0,
+                            a_mma_step=tile_a_mma_step,
                         )
                     else:
                         a_stage_frag = fragment_a[

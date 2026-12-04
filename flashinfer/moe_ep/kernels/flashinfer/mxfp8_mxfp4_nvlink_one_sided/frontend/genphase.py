@@ -87,22 +87,13 @@ class Sm100GenphaseMoeConfig(BlockScaledMoeConfig):
 class Sm107GenphaseMoeConfig(Sm100GenphaseMoeConfig):
     """The same GenPhase configuration on Rubin (SM107): K64 block-scaled MMAs.
 
-    Every field, default and tiling rule is Blackwell's. The shared expert runs
-    on Blackwell only: its E4M3 weights fill the A stages that Blackwell's
-    unpacked E2M1 weights fill, and Rubin's packed E2M1 stages hold half those
-    bytes.
+    Every field, default, activation, shared-expert option and tiling rule is
+    Blackwell's.
     """
 
     @property
     def instruction_k(self) -> int:
         return 64
-
-    def __post_init__(self) -> None:
-        super().__post_init__()
-        if self.shared_expert:
-            raise ValueError(
-                "Rubin GenPhase has no shared expert; it runs on Blackwell only."
-            )
 
 
 # The dispatch rule's bound on a tactic of C tokens per rank (``dispatch_protocol``):

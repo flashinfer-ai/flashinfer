@@ -3,8 +3,7 @@
 Launch one rank per SM103 (B300), SM100 (B200) or SM107 (GR100) GPU at the EP
 size under test, with ``CUTE_DSL_ARCH`` naming the device's architecture
 (``sm_100a`` on B200, ``sm_107a`` on GR100, which runs the
-``sm107_mxfp8_mxfp4_bf16_nvlink_one_sided`` backend and skips the shared-expert
-cases)::
+``sm107_mxfp8_mxfp4_bf16_nvlink_one_sided`` backend)::
 
     CUTE_DSL_ARCH=sm_103a torchrun --standalone --nproc_per_node=4 -m pytest \\
         tests/moe_ep/test_moe_ep_nvlink_one_sided_megamoe_multirank.py -v
@@ -794,8 +793,6 @@ def _layer(
 ):
     """The layer under test: SwiGLU with ``CLAMP``, or with ``situ``
     (``(situ_beta, situ_linear_beta)``) SiTU without a clamp."""
-    import torch
-
     from flashinfer.moe_ep import (
         BootstrapConfig,
         FleetParams,
@@ -803,11 +800,6 @@ def _layer(
         MoEEpLayer,
     )
 
-    if (
-        shared_fields.get("shared_expert")
-        and torch.cuda.get_device_capability() == RUBIN_CAPABILITY
-    ):
-        pytest.skip("the shared expert runs on SM100 and SM103 only")
     return MoEEpLayer(
         BootstrapConfig(world_size=world, rank=rank, process_group=process_group),
         FleetParams(
