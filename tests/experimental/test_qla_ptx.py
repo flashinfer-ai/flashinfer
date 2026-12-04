@@ -156,7 +156,7 @@ def test_graph_replay_and_output_buffers(dtype, tokens):
 def test_exported_resource_integrity():
     import hashlib
     import json
-    from zipfile import ZIP_STORED, ZipFile
+    from zipfile import ZIP_DEFLATED, ZipFile
 
     from flashinfer.experimental.qla_ptx._runtime import load_ptx
 
@@ -169,13 +169,14 @@ def test_exported_resource_integrity():
         assert (
             hashlib.sha256(launcher.read_bytes()).hexdigest() == record["shim_sha256"]
         )
+    assert (package / "ptx/kernels.zip").stat().st_size < 5 * 1024**2
     with ZipFile(package / "ptx/kernels.zip") as archive:
         members = archive.infolist()
         assert len(members) == len({entry.filename for entry in members}) == 188
         assert {entry.filename for entry in members} == {
             record["ptx"] for record in manifest["bindings"].values()
         }
-        assert all(entry.compress_type == ZIP_STORED for entry in members)
+        assert all(entry.compress_type == ZIP_DEFLATED for entry in members)
     assert manifest["launcher_variants"] == 30
     assert {r["launcher_variant"] for r in manifest["bindings"].values()} == set(
         range(30)
