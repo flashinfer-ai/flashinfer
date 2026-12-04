@@ -614,15 +614,24 @@ def test_decode_batch_sizes_share_a_graph_per_power_of_two():
             _GRAPH_PAGE,
             **opts,
         )
-        alone.append(one.run(q[r : r + 1], cache))
+        alone.append(one.run(q[r : r + 1], cache, return_lse=True))
     for b in (5, 6, 7, 8):
         w.plan(*_graph_tables(lens[:b], perm), H_Q, H_KV, d, _GRAPH_PAGE, **opts)
-        out = w.run(q[:b].contiguous(), cache)
+        out, lse = w.run(q[:b].contiguous(), cache, return_lse=True)
         for r in range(b):
             assert torch.equal(
-                out[r].view(torch.int16), alone[r][0].view(torch.int16)
+                out[r].view(torch.int16), alone[r][0][0].view(torch.int16)
+            ), (b, r)
+            assert torch.equal(
+                lse[r].view(torch.int32), alone[r][1][0].view(torch.int32)
             ), (b, r)
     assert len(w._batch_invariant._graphs) == 1
+    # where cuDNN-FE binds a smaller batch, the caller's buffers are bound directly
+    binds = (
+        cudnn_class.split_runtime_batch()
+        and torch.cuda.get_device_capability()[0] >= 10
+    )
+    assert (not w._batch_invariant._staging) == binds
 
 
 def test_fingerprint_names_the_class_the_wrappers_run():

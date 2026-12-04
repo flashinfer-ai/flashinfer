@@ -100,6 +100,19 @@ def sm100_d256_prefill() -> bool:
 
 
 @functools.lru_cache(maxsize=1)
+def split_runtime_batch() -> bool:
+    """Whether the installed cuDNN-FE runs a dense split-KV plan at a batch below the declared one (with shape overrides),
+    so a padded decode batch binds the caller's Q / O / Stats instead of staging copies (cuDNN-FE #3206). A feature probe."""
+    if _cudnn() is None:
+        return False
+    try:
+        from cudnn.sdpa.fwd import prepared  # noqa: PLC0415
+    except Exception:  # noqa: BLE001 -- an FE without the module cannot run a smaller batch
+        return False
+    return hasattr(prepared, "_split_partial")
+
+
+@functools.lru_cache(maxsize=1)
 def sm100_fp8_kv() -> bool:
     """Whether the installed cuDNN-FE serves an fp8 KV cache under the note on SM100 / SM103: its batch-invariant row
     admits fp8 K/V. A feature probe, not a version floor, so it holds whichever release first carries the member."""
@@ -733,6 +746,15 @@ class CudnnBatchInvariantAttention:
             Sq = int(q_lens[0])
         else:
             Bc, Sq = _pow2(max(B, 1)), _pow2(max(int(q_lens.max()) if B else 1, 1))
+        # with cuDNN-FE binding a smaller batch, one graph serves a decode bucket (its full batch too) with no staging;
+        # the SM90 member keeps a fixed graph geometry and declines shape overrides
+        override = (
+            dense
+            and self.kind == "decode"
+            and _PAD_DENSE_BATCH
+            and compute_capability(self.device)[0] >= 10
+            and split_runtime_batch()
+        )
         seq_q = torch.zeros(Bc, dtype=torch.int32)
         seq_kv = torch.zeros(Bc, dtype=torch.int32)
         seq_q[:B], seq_kv[:B] = run_q.to(torch.int32), kv_lens.to(torch.int32)
@@ -794,6 +816,7 @@ class CudnnBatchInvariantAttention:
             "Bc": Bc,
             "Sq": Sq,
             "dense": dense,
+            "override": override,
             "Skv": Skv,
             "dev": on_dev,
             "null_rows": null_rows,
@@ -1247,6 +1270,7 @@ class CudnnBatchInvariantAttention:
             p["window"],
             p["scale"],
             p["dense"],
+            p.get("override", False),
             p["Bc"],
             p["Sq"],
             p["Skv"],
@@ -1293,17 +1317,28 @@ class CudnnBatchInvariantAttention:
                 v.transpose(1, 2),
             )  # the pool as the graph declares it, [pages, Hkv, page, D]
         staged = None
+        overrides = None
         if p["dense"]:
-            # dense Q / O / Stats are (B, H, S, D) operands of the graph's batch; a batch padded to its power of two runs
-            # through staging buffers whose padded rows (no query rows, keys or pages) the class never reads into a token
+            # dense Q / O / Stats are (B, H, S, D) operands of the graph's batch. A batch padded to its power of two binds
+            # the caller's rows with shape overrides where cuDNN-FE runs a smaller batch, otherwise it runs through
+            # staging buffers whose padded rows (no query rows, keys or pages) the class never reads into a token
             Bc, Sq, Hq = p["Bc"], p["Sq"], p["Hq"]
-            if q.shape[0] != Bc * Sq:
+            if q.shape[0] != Bc * Sq and not p.get("override", False):
                 staged = (out, stats)
                 q, out, stats = self._stage(q, stats is not None, Bc * Sq)
-            q = q.view(Bc, Sq, Hq, -1).transpose(1, 2)
-            out = out.view(Bc, Sq, Hq, -1).transpose(1, 2)
+            Br = q.shape[0] // Sq
+            q = q.view(Br, Sq, Hq, -1).transpose(1, 2)
+            out = out.view(Br, Sq, Hq, -1).transpose(1, 2)
             if stats is not None:
-                stats = stats.view(Bc, Sq, Hq, 1).transpose(1, 2)
+                stats = stats.view(Br, Sq, Hq, 1).transpose(1, 2)
+            if p.get("override", False):
+                roles = [x for x in (q, out, stats) if x is not None]
+                names = ("q", "o", "stats")[: len(roles)]
+                overrides = dict(
+                    override_uids=[nodes[n].get_uid() for n in names],
+                    override_shapes=[list(x.shape) for x in roles],
+                    override_strides=[list(x.stride()) for x in roles],
+                )
         vp = {
             nodes["q"]: q,
             nodes["k"]: k,
@@ -1326,7 +1361,7 @@ class CudnnBatchInvariantAttention:
             vp[nodes["stats"]] = stats
         if sinks is not None:
             vp[nodes["sink"]] = sinks.view(1, -1, 1, 1)
-        g.execute(vp, self._workspace(ws_bytes), handle=handle)
+        g.execute(vp, self._workspace(ws_bytes), handle=handle, **(overrides or {}))
         if staged is not None:
             rows = staged[0].shape[0]
             staged[0].copy_(
@@ -1373,6 +1408,7 @@ class CudnnBatchInvariantAttention:
             intermediate_data_type=cudnn.data_type.FLOAT,
             compute_data_type=cudnn.data_type.FLOAT,
             handle=handle,
+            is_override_shape_enabled=p.get("override", False),
         )
         Bc, Sq, Skv, Hq, Hkv, D = p["Bc"], p["Sq"], p["Skv"], p["Hq"], p["Hkv"], p["D"]
         dev = p["dev"]
