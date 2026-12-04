@@ -86,6 +86,8 @@ class _FakeNvml:
         ("GPU-", []),  # ambiguous prefix: CUDA stops at this entry
         ("0,7,1", [(8, 0)]),  # invalid entry hides it and everything after
         ("MIG-0001", [(9, 0)]),
+        ("-1", []),  # CUDA treats a negative ordinal as invalid and stops there
+        ("0,-1", [(8, 0)]),
     ],
 )
 def test_visible_device_capabilities_follow_cuda_visible_devices(
@@ -115,3 +117,23 @@ def test_visible_device_capabilities_fall_back_without_nvml(monkeypatch):
     monkeypatch.setattr(cc.torch.cuda, "is_initialized", lambda: False)
     monkeypatch.setattr(cc, "_torch_capabilities", lambda: [(12, 1)])
     assert cc.get_visible_device_capabilities() == [(12, 1)]
+
+
+@pytest.mark.parametrize(
+    "device", [None, 0, "cuda", "cuda:0", torch.device("cuda"), torch.device("cuda", 0)]
+)
+@pytest.mark.parametrize("cap, expected", [((9, 0), True), ((8, 9), False)])
+def test_cutile_arch_check_before_cuda_init(monkeypatch, device, cap, expected):
+    import flashinfer.compilation_context as cc
+    import flashinfer.cutile.cutile_common as cu
+
+    monkeypatch.setattr(cu.importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(cu, "_find_tileiras_binary", lambda: "tileiras")
+    monkeypatch.setattr(
+        cu, "_tileiras_supports_arch", lambda path, arch: arch == "sm_90"
+    )
+    monkeypatch.setattr(cc, "get_visible_device_capabilities", lambda: [cap])
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+    # Strings and torch.device objects must reach the tileiras check like ints do.
+    assert cu.is_cuda_tile_available(device) is expected

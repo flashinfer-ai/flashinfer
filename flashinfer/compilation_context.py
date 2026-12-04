@@ -68,9 +68,12 @@ def _visible_nvml_handles(pynvml) -> list:
             handles.append(matches[0])
         else:
             try:
-                handles.append(all_handles[int(entry)])
-            except (ValueError, IndexError):
+                index = int(entry)
+            except ValueError:
                 break
+            if not 0 <= index < len(all_handles):
+                break  # CUDA stops at a negative or out-of-range ordinal too
+            handles.append(all_handles[index])
     return handles
 
 

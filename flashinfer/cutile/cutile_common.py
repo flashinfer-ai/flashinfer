@@ -146,7 +146,11 @@ def is_cuda_tile_available(device=None) -> bool:
                 # here (#4889); NVML reports the same capability without one.
                 from ..compilation_context import get_visible_device_capabilities
 
-                idx = getattr(device, "index", device) or 0
+                if isinstance(device, str):
+                    device = torch.device(device)
+                idx = (
+                    device.index if isinstance(device, torch.device) else device
+                ) or 0
                 caps = get_visible_device_capabilities()
                 if idx >= len(caps):
                     return False
