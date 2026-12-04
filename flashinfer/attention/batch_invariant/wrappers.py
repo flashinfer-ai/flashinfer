@@ -2464,6 +2464,23 @@ class BatchInvariantAttention:
         return neutral.scale_value(x, name, cls)
 
 
+def routes_to_cudnn(backend: Optional[str], device) -> bool:
+    """Whether the decode / paged prefill / ragged prefill wrappers' ``batch_invariant=True`` delegate on ``device`` is
+    cuDNN's class: ``backend="cudnn"``, or ``"auto"`` (also ``None``) on an architecture FlashInfer's class does not serve
+    (``ATTENTION_ARCHS``) where cuDNN-FE provides one. ``fingerprint()`` names the class by the same rule."""
+    from . import cudnn as cudnn_class
+
+    if backend == "cudnn":
+        return True
+    device = torch.device(device)
+    return (
+        backend in ("auto", None)
+        and device.type == "cuda"
+        and compute_capability(device) not in ATTENTION_ARCHS
+        and cudnn_class.available(device)
+    )
+
+
 def make_batch_invariant_attention(
     float_workspace_buffer: torch.Tensor,
     kv_layout: str,
@@ -2478,16 +2495,7 @@ def make_batch_invariant_attention(
     of a process computes one class."""
     from . import cudnn as cudnn_class
 
-    device = float_workspace_buffer.device
-    if kind != "ranges" and (
-        backend == "cudnn"
-        or (
-            backend == "auto"
-            and device.type == "cuda"
-            and compute_capability(device) not in ATTENTION_ARCHS
-            and cudnn_class.available(device)
-        )
-    ):
+    if kind != "ranges" and routes_to_cudnn(backend, float_workspace_buffer.device):
         return cudnn_class.CudnnBatchInvariantAttention(
             float_workspace_buffer, kv_layout, kind, backend, jit_args, use_cuda_graph
         )
