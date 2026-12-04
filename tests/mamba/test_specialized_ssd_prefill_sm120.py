@@ -1037,6 +1037,137 @@ def test_skip_path_is_exact_and_allocates_nothing(nheads, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# dt = softplus(dt + dt_bias).  The reference forms it as log(exp(z) + 1) in
+# fp32 (z itself above 20) and rounds every dt-weighted operand to bf16, so a
+# cheaper softplus can land in the neighbouring bf16 bin.
+# ---------------------------------------------------------------------------
+
+
+@requires_toolkit
+@pytest.mark.parametrize("nheads", [64, 128])
+def test_softplus_skip_cancellation(nheads):
+    """One token, dt = 0, fp32 dt_bias = -5.0186..., x = 1, B = C = e0 and
+    D = -216/32768.  softplus(dt_bias) is 216/32768 + 8.8e-10, so the output
+    is 8.8e-10.  The reference rounds its dt-weighted diagonal to 216/32768
+    and returns 0.  exp(z) in place of softplus(z) rounds to 217/32768 and
+    leaves 3.05e-5 after the skip connection.  The backend's error must not
+    exceed the reference's."""
+    _skip_unless_resident(nheads)
+    p = dict(
+        x=torch.ones(1, nheads, HD, dtype=torch.bfloat16, device=DEVICE),
+        dt=torch.zeros(1, nheads, dtype=torch.bfloat16, device=DEVICE),
+        A=-torch.ones(nheads, dtype=torch.float32, device=DEVICE),
+        B=torch.zeros(1, NG, DS, dtype=torch.bfloat16, device=DEVICE),
+        C=torch.zeros(1, NG, DS, dtype=torch.bfloat16, device=DEVICE),
+        D=torch.full((nheads,), -216 / 32768, dtype=torch.bfloat16, device=DEVICE),
+        dt_bias=torch.full(
+            (nheads,), -5.018631458282471, dtype=torch.float32, device=DEVICE
+        ),
+    )
+    p["B"][:, :, 0] = 1.0
+    p["C"][:, :, 0] = 1.0
+    assert p["D"][0].item() == -216 / 32768
+    exact = _reference(p, 1, nheads)
+    assert 8.7e-10 < exact.min().item() <= exact.max().item() < 8.9e-10
+    out = _run(_make_ssd(nheads, backend="specialized"), p, 1, nheads)
+    error = (out.double() - exact).abs().max().item()
+    fn = _triton_reference()
+    if fn is None:
+        bound = 8.7715e-10  # the reference returns 0 (measured on SM120)
+    else:
+        reference = _run_triton_reference(fn, p, 1, nheads)
+        bound = (reference.double() - exact).abs().max().item()
+    assert error <= bound, (error, bound)
+
+
+def _bf16_ulp(value):
+    """Spacing of the bf16 grid at ``value`` (fp64 tensor)."""
+    exponent = torch.floor(torch.log2(value.abs().clamp_min(2.0**-126)))
+    return torch.pow(2.0, exponent - 7)
+
+
+@requires_toolkit
+@pytest.mark.parametrize("nheads", [64, 128])
+@pytest.mark.parametrize("bias_dtype", [torch.bfloat16, torch.float32])
+def test_softplus_image_against_reference(nheads, bias_dtype):
+    """The bf16 image of dt = softplus(dt + dt_bias) over the argument range,
+    for both dt_bias dtypes.  Token t of head h contributes only its own
+    dt-weighted diagonal to output channel (t // CHUNK) % HD (x is one-hot in
+    that channel, B = C one-hot in state t % CHUNK, D = 0), so that output is
+    the image of softplus(dt[t] + dt_bias[h]), half a million arguments per
+    call.
+
+    The 64-head kernel forms dt as the reference does and rounds its scores
+    to one bf16 image, as the reference does: bit for bit the reference's
+    image.  The 128-head kernel carries a residual plane and uses
+    log1p(exp(z)), which is closer to the fp64 value than the reference's
+    log(exp(z) + 1) wherever the two differ (below about z = -5 the
+    reference's sum loses the low bits of exp(z)): its error must not exceed
+    the reference's, up to the double rounding of its two planes on output
+    (under 1/256 of a bf16 step)."""
+    _skip_unless_resident(nheads)
+    t = CHUNK * HD
+    gen = torch.Generator(device="cpu").manual_seed(17)
+
+    def uniform(count, low, high):
+        return low + torch.rand(count, generator=gen) * (high - low)
+
+    # The whole range, then denser where a cheaper softplus would branch
+    # (very negative z, the linear threshold) and around zero.
+    raw = torch.cat(
+        [
+            uniform(t // 2, -34.0, 34.0),
+            uniform(t // 8, -18.0, -4.0),
+            uniform(t // 8, 7.0, 21.0),
+            uniform(t // 8, -6.0, 1.0),
+            uniform(t // 16, -120.0, -30.0),
+            uniform(t // 16, 30.0, 400.0),
+        ]
+    )
+    assert raw.numel() == t
+    token = torch.arange(t, device=DEVICE)
+    channel = (token // CHUNK) % HD
+    p = dict(
+        x=torch.zeros(t, nheads, HD, dtype=torch.bfloat16, device=DEVICE),
+        dt=raw.to(torch.bfloat16).to(DEVICE)[:, None].expand(t, nheads).contiguous(),
+        A=-torch.ones(nheads, dtype=torch.float32, device=DEVICE),
+        B=torch.zeros(t, NG, DS, dtype=torch.bfloat16, device=DEVICE),
+        C=torch.zeros(t, NG, DS, dtype=torch.bfloat16, device=DEVICE),
+        D=torch.zeros(nheads, dtype=torch.bfloat16, device=DEVICE),
+        dt_bias=uniform(nheads, -0.5, 0.5).to(bias_dtype).to(DEVICE),
+    )
+    p["x"][token, :, channel] = 1.0
+    p["B"][token, :, token % CHUNK] = 1.0
+    p["C"][token, :, token % CHUNK] = 1.0
+    out = _run(_make_ssd(nheads, backend="specialized"), p, t, nheads)
+    image = out[token, :, channel]
+    # z as both implementations form it: the fp32 sum of dt and dt_bias.
+    z = p["dt"].float() + p["dt_bias"].float()[None]
+    exact = torch.logaddexp(z.double(), torch.zeros_like(z, dtype=torch.float64))
+    step = _bf16_ulp(exact)
+    error = (image.double() - exact).abs()
+    # Against fp64, with or without the reference: half a bf16 step (plus the
+    # two-plane double rounding), fp32 rounding of dt, and the 2^-24 absolute
+    # granularity of exp(z) + 1.
+    assert bool((error <= step * (0.5 + 2.0**-8) + 4e-7 * exact + 1.3e-7).all())
+    fn = _triton_reference()
+    if fn is None:
+        return
+    reference = _run_triton_reference(fn, p, t, nheads)[token, :, channel]
+    assert bool(torch.isfinite(reference.float()).all())
+    if nheads == 64:
+        different = image.view(torch.int16) != reference.view(torch.int16)
+        assert not bool(different.any()), (
+            int(different.sum()),
+            z[different][:4].tolist(),
+        )
+    else:
+        reference_error = (reference.double() - exact).abs()
+        worse = error > reference_error + step * 2.0**-8
+        assert not bool(worse.any()), (int(worse.sum()), z[worse][:4].tolist())
+
+
+# ---------------------------------------------------------------------------
 # Sequence/state form: packed sequences (cu_seqlens), dense per-sequence
 # initial states, returned final states, bf16 or fp32 state, strided views,
 # fp32 dt_bias.

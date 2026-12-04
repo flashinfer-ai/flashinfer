@@ -22,6 +22,7 @@
 #include <vector>
 
 extern "C" __device__ float __nv_expf(float);
+extern "C" __device__ float __nv_logf(float);
 extern "C" __device__ float __nv_log1pf(float);
 
 namespace ffi = tvm::ffi;
@@ -123,9 +124,15 @@ DEVI uint32_t scale2_packed(uint32_t v, uint32_t w) {
   return punned<uint32_t>(__hmul2(b, s));
 }
 
-DEVI float softplus_fast(float z) {
-  return z > 8.f ? z : (z < -5.f ? __expf(z) : __logf(1.f + __expf(z)));
-}
+// dt = softplus(dt_raw + dt_bias), formed exactly as the reference chunk scan
+// forms it: log(exp(z) + 1) in fp32, and z itself above 20.  The reference
+// (Triton) compiles its exp to the fast exponential (the ex2.approx form
+// that __expf is) and its log to the full-precision routine, so this is the
+// same fp32 value.  This kernel rounds every dt-weighted operand to a single
+// bf16 image, as the reference does, so an identical dt gives the
+// reference's image; a cheaper form (exp(z) alone for very negative z, z
+// above a lower threshold) lands in the neighbouring bf16 bin for some z.
+DEVI float softplus_ref(float z) { return z > 20.f ? z : __nv_logf(__expf(z) + 1.f); }
 
 // Call-form flags of the sequence/state entry (run_seq).
 enum : int {
@@ -323,7 +330,7 @@ __global__ __launch_bounds__(256, 1) void ssd_kernel(
         if (tid < 128) {
           float dtnext = __uint_as_float((uint32_t)dtnext_bits << 16);
           float z = dtnext + dtb_h;
-          float dtf = dtnext_active ? softplus_fast(z) : 0.f;
+          float dtf = dtnext_active ? softplus_ref(z) : 0.f;
           // Atomic: up to 128 threads (and prolog_scan's lane 31) can escalate
           // concurrently; plain stores of the same value are still a data race.
           if (dtf > 4096.f) atomicOr(sPrec, 1);
@@ -1106,9 +1113,11 @@ DI void tma_prefetch_2d(const CUtensorMap* map, int col, int row) {
       "r"(col), "r"(row)
       : "memory");
 }
-DI float softplus_f(float z) {
-  return z > 20.f ? z : (z < -5.f ? __expf(z) : __logf(1.f + __expf(z)));
-}
+// dt = softplus(dt_raw + dt_bias) to fp32 accuracy.  This kernel carries each
+// dt-weighted score as a bf16 value plus its rounding residual, so the
+// residual plane needs dt itself, not only its bf16 image: log1p(exp(z))
+// stays accurate where exp(z) + 1 loses the low bits of a small exp(z).
+DI float softplus_f(float z) { return z > 20.f ? z : __nv_log1pf(__nv_expf(z)); }
 
 // two packed bf16 -> two packed fp16 (exact for every value in range)
 DI uint32_t bf2h2(uint32_t w) {
