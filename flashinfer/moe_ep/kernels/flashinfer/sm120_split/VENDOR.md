@@ -1,14 +1,40 @@
 # SM120 W4A8 Split Kernel Drop
 
 This directory contains the SM120 MXFP4/MXFP8 split implementation at commit
-`f6d20ba9` (on top of the previous drop `51c5e066` + `7ecf9b9f` + `e300da3d`).
+`3aba43e7` (on top of `f6d20ba9` and previous drop `51c5e066` + `7ecf9b9f` + `e300da3d`).
 
 The raw package is named `moe_sm120_mxfp4mxfp8_split`; its weight/activation
 contract is MXFP4 E2M1 x MXFP8 E4M3 with E8M0 K32 scales.
 The FI adapter is `flashinfer/moe_ep/shims/sm120/split_cutedsl/`.
 Backends use its package exports rather than raw modules.
 
-## Changes since `51c5e066` (`f6d20ba9`)
+## Changes since `f6d20ba9` (`3aba43e7`)
+
+`KERNEL_CACHE_ABI=54` (per-tile `xnuma` streaming return in K2 + zero-copy
+`scatter_index` + pure-CuTeDSL `scatter_k3` combine). Both optimizations were
+dual-route (`balanced` + `power_law`) x dual-seed ABBA-gated on 110-SM
+RTX PRO 5000 (`ep8_2numa`) with bit-exact 8-rank verification.
+
+- **Per-tile `xnuma` streaming return (`Opt 2b`, `XnumaK2TileFwdConfig`,
+  `MEGAMOE_XNUMA_TILE_FWD`)**:
+  Default ON for non-RLC, non-owner-combine buckets with `T >= 64`. K2 tracks
+  per-N-tile completion via a single warp-0 `atomic_add` on self-zeroing
+  `tile_done_cnt` and pushes each completed N-tile's cross-NUMA routes into
+  epoch-tagged `tile_retq[src_rank]`. `forwarder_tile_kernel` drains
+  `tile_retq` in batches (`<= 32` rows, fused final-batch commit), eliminating
+  whole-expert waits and hot-expert end-of-K2 NIC bursts.
+- **Zero-copy `scatter_index` + pure-CuTeDSL `scatter_k3` (`Opt 2c`,
+  `MEGAMOE_XNUMA_FUSE_SCATTER_K3`)**:
+  Default ON for non-RLC, non-owner-combine buckets with `T >= 128`. Replaces
+  the `ret -> combine_output` BF16 scatter copy and separate K3 launch with an
+  `N`-CTA GIN-linked `scatter_index_kernel` (building `ret_ptrs`) followed by a
+  pure-CuTeDSL `scatter_k3_kernel` (no `libnccl_device.a` linkage, handles
+  negative/padded `topk_ids`, and fuses `k2cnt`/`tile_retq_cnt` reset + epoch
+  bump). In FlashInfer, `NativeGreenContextGraph` passes the per-graph
+  `output_bucket` pointer (`xnuma_fused_k3_out_addr`) to `before_k3()`, keeping
+  shared `XnumaTransport` instances immutable across layers and output buffers.
+
+## Previous drop (`f6d20ba9`, since `51c5e066`)
 
 `KERNEL_CACHE_ABI=53` (51: flagged dispatch records, 52: decode K2 staged
 stores, 53: fixed-overhead dispatch/combine optimizations). All decode

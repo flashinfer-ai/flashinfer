@@ -302,6 +302,7 @@ class NativeGreenContextGraph:
     # p2p_split cross-NUMA transport (transport.xnuma.XnumaTransport) or None.
     _xnuma: Optional[Any] = None
     _xnuma_t0_pf: Optional[tuple[int, int]] = None
+    _xnuma_fused_k3_out_addr: int = 0
 
     @staticmethod
     def _library_kernels(compiled_kernels: tuple[Any, ...]) -> dict[int, Any]:
@@ -396,6 +397,7 @@ class NativeGreenContextGraph:
         xnuma: Optional[Any] = None,
         early_forwarder: bool = False,
         xnuma_t0_pf: Optional[tuple[int, int]] = None,
+        xnuma_fused_k3_out_addr: int = 0,
     ) -> "NativeGreenContextGraph":
         """Capture on ordinary streams, then rebind K1/K2 graph nodes."""
         from cuda.bindings import driver as cuda
@@ -678,6 +680,7 @@ class NativeGreenContextGraph:
             _binding_receipts=tuple(binding_receipts),
             _xnuma=xnuma,
             _xnuma_t0_pf=xnuma_t0_pf,
+            _xnuma_fused_k3_out_addr=xnuma_fused_k3_out_addr,
         )
 
     def launch(self, caller_stream: torch.cuda.Stream) -> None:
@@ -753,8 +756,11 @@ class NativeGreenContextGraph:
 
     def _launch_post_graph(self, stream: torch.cuda.Stream) -> None:
         if self._xnuma is not None:
-            # p2p_split: copy the returned cross-NUMA rows before K3 reads them.
-            self._xnuma.before_k3(stream)
+            # p2p_split: copy the returned cross-NUMA rows (or run zero-copy
+            # scatter_index + fused K3) before/in place of K3.
+            self._xnuma.before_k3(
+                stream, fused_k3_out_addr=self._xnuma_fused_k3_out_addr
+            )
         if self._post_graph_k3 is not None:
             self._post_graph_k3()
 

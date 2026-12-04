@@ -845,9 +845,13 @@ class MegaMoESm120W4A8Frontend:
         # Compile-time hooks; set before K1/K2 are compiled for this bucket
         # (the K1 pull waits for chunk commits when the dispatch is chunked).
         bundle.k1.token_comm.xnuma = transport.k1_config()
+        tile_fwd_cfg = transport.k2_tile_fwd_config()
         for kernel in (bundle.k2, bundle.k2_drain):
             if kernel is not None:
-                kernel.xnuma_progress_addr = transport.k2_progress_addr
+                kernel.xnuma_tile_fwd = tile_fwd_cfg
+                kernel.xnuma_progress_addr = (
+                    None if tile_fwd_cfg is not None else transport.k2_progress_addr
+                )
         return transport
 
     def _ensure_execution(self) -> _ExecutionBuffers:
@@ -1060,6 +1064,9 @@ class MegaMoESm120W4A8Frontend:
         combine_bucket = combine_output[: self.compile_bucket]
         output_bucket = inputs.output[: self.compile_bucket]
         xnuma = execution.xnuma
+        xnuma_fused_k3_out_addr = 0
+        compiled_k3 = None
+        runtime_k3 = None
         if spec.kernel.rank_local_combine:
             if rank_combine_ready is None:
                 raise RuntimeError("rank-local combine ready storage is missing")
@@ -1091,6 +1098,17 @@ class MegaMoESm120W4A8Frontend:
                 local_partial_owner_mask=((1 << self.config.world_size) - 1)
                 & ~cross_mask,
             )
+        elif (
+            xnuma is not None
+            and xnuma.can_fuse_k3
+            and output_bucket.is_contiguous()
+            and output_bucket.dtype == torch.bfloat16
+        ):
+            # p2p_split zero-copy scatter_index + pure-CuTeDSL scatter_k3
+            # (Opt 2c): skips the ret -> combine_output BF16 copy and fuses the
+            # k2cnt reset + epoch bump into K3 epilogue. Passes the per-graph
+            # output address without mutating the shared XnumaTransport.
+            xnuma_fused_k3_out_addr = int(output_bucket.data_ptr())
         else:
             # Negative (unrouted or padded) top-k slots get no K2 row this
             # call; K3 skips them instead of summing stale combine rows.
@@ -1124,7 +1142,7 @@ class MegaMoESm120W4A8Frontend:
         k2_executor = compiled_k2.to(None)
         drain_executor = compiled_drain.to(None) if compiled_drain else None
         finalizer_executor = compiled_finalizer.to(None) if compiled_finalizer else None
-        k3_executor = compiled_k3.to(None)
+        k3_executor = compiled_k3.to(None) if compiled_k3 is not None else None
         graph_owns_epoch_reset = (
             spec.kernel.k2_tail_reclaim or finalizer_executor is not None
         )
@@ -1188,11 +1206,20 @@ class MegaMoESm120W4A8Frontend:
             ),
             # Non-streaming K3 runs after the graph, on the root stream for
             # eager replay or the caller stream under an outer capture.
-            launch_k3=lambda: k3_executor(
-                **dict(
-                    runtime_k3,
-                    stream=cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+            # When Opt 2c fused scatter+K3 is active, before_k3() runs it.
+            launch_k3=(
+                (
+                    lambda: k3_executor(
+                        **dict(
+                            runtime_k3,
+                            stream=cuda.CUstream(
+                                torch.cuda.current_stream().cuda_stream
+                            ),
+                        )
+                    )
                 )
+                if k3_executor is not None
+                else None
             ),
             launch_reset=(
                 (
@@ -1217,6 +1244,7 @@ class MegaMoESm120W4A8Frontend:
                 if xnuma is not None
                 else None
             ),
+            xnuma_fused_k3_out_addr=xnuma_fused_k3_out_addr,
         )
         graph_captured = time.monotonic()
         if os.environ.get("FLASHINFER_MEGAMOE_LOG_COMPILE_SPEC") == "1":

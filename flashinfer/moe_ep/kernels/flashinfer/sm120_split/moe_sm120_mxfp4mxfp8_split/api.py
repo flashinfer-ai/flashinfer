@@ -65,7 +65,7 @@ from .jit_config import Sm120JitConfig
 # dispatch commit, compact offs | lists record without one).
 # ABI53: decode K2 staged 16-byte stores (mainloop_opt bit 32 for N in 16/32/64)
 # and p2p_split EP8 decode mainloop_opt defaults (bit 64 T64, bit 96 T128-256).
-KERNEL_CACHE_ABI = 53
+KERNEL_CACHE_ABI = 54
 
 
 @dataclass(frozen=True)

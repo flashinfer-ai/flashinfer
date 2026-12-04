@@ -1736,7 +1736,117 @@ class Sm120Fc2CombineKernel(Sm120MegaMoEMxfp8SwapABKernel):
                     cute.arch.fence_acq_rel_sys()
                     cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=32 * len(self.compute_warp_id))
                     self.token_comm_hook_fc2_tile_complete(token_comm_args, combine_ready_flags, fc2_block_done_counter, work_tile_info, compute_warp=compute_warp, lane_idx=lane_idx)
-                if cutlass.const_expr(getattr(self, "xnuma_progress_addr", None) is not None):
+                xtf = getattr(self, "xnuma_tile_fwd", None)
+                if cutlass.const_expr(xtf is not None):
+                    # p2p_split Opt 2b: per-N-tile streaming return. Join all
+                    # compute warps' stores for this (hidden_tile, n_tile),
+                    # count completed hidden_tiles in tile_done_cnt[tile_slot],
+                    # and when the last hidden_tile finishes, push this tile's
+                    # cross-NUMA routes into the epoch-tagged return queue.
+                    cute.arch.barrier(
+                        barrier_id=self.epilog_sync_bar_id,
+                        number_of_threads=32 * len(self.compute_warp_id),
+                    )
+                    if compute_warp == cutlass.Int32(0):
+                        tile_done = cutlass.Int32(0)
+                        pool_base = (
+                            work_tile_info.cumulative_data_physical_row
+                            + tile_token_base
+                        )
+                        tile_slot = pool_base
+                        if lane_idx == cutlass.Int32(0):
+                            td_ptr = cute.make_ptr(
+                                cutlass.Int32,
+                                cutlass.Int64(xtf.tile_done_addr)
+                                + cutlass.Int64(tile_slot) * cutlass.Int64(4),
+                                cute.AddressSpace.gmem,
+                                assumed_align=4,
+                            )
+                            old_ht = cute.arch.atomic_add(
+                                td_ptr,
+                                cutlass.Int32(1),
+                                sem="acq_rel",
+                                scope="gpu",
+                            )
+                            if old_ht + cutlass.Int32(1) == cutlass.Int32(
+                                xtf.hidden_tiles
+                            ):
+                                cute.arch.store(
+                                    td_ptr,
+                                    cutlass.Int32(0),
+                                    sem="relaxed",
+                                    scope="gpu",
+                                )
+                                tile_done = cutlass.Int32(1)
+                        tile_done = cute.arch.shuffle_sync(
+                            tile_done,
+                            offset=0,
+                            mask=0xFFFFFFFF,
+                            mask_and_clamp=31,
+                        )
+                        if tile_done != cutlass.Int32(0):
+                            cute.arch.fence_acq_rel_gpu()
+                            xepoch = cute.arch.load(
+                                cute.make_ptr(
+                                    cutlass.Int64,
+                                    cutlass.Int64(xtf.epoch_addr),
+                                    cute.AddressSpace.gmem,
+                                    assumed_align=8,
+                                ),
+                                cutlass.Int64,
+                                sem="relaxed",
+                                scope="gpu",
+                            )
+                            xtag = xepoch & cutlass.Int64(0xFFFFFFFF)
+                            ti = lane_idx
+                            while ti < work_tile_info.valid_tokens_in_tile:
+                                md_t = TokenSrcMetadata.load(
+                                    token_comm_args.token_src_metadata.iterator.toint()
+                                    + cutlass.Int64(pool_base + ti)
+                                    * cutlass.Int64(TokenSrcMetadata.nbytes)
+                                )
+                                if (
+                                    (cutlass.Int32(xtf.cross_mask) >> md_t.src_rank)
+                                    & cutlass.Int32(1)
+                                ) != cutlass.Int32(0):
+                                    qpos = cute.arch.atomic_add(
+                                        cute.make_ptr(
+                                            cutlass.Int32,
+                                            cutlass.Int64(xtf.count_addr)
+                                            + cutlass.Int64(md_t.src_rank)
+                                            * cutlass.Int64(4),
+                                            cute.AddressSpace.gmem,
+                                            assumed_align=4,
+                                        ),
+                                        cutlass.Int32(1),
+                                        sem="relaxed",
+                                        scope="gpu",
+                                    )
+                                    entry = (
+                                        xtag << cutlass.Int64(32)
+                                    ) | cutlass.Int64(
+                                        md_t.src_token * cutlass.Int32(self.num_topk)
+                                        + md_t.src_topk
+                                    )
+                                    cute.arch.store(
+                                        cute.make_ptr(
+                                            cutlass.Int64,
+                                            cutlass.Int64(xtf.queue_addr)
+                                            + (
+                                                cutlass.Int64(md_t.src_rank)
+                                                * cutlass.Int64(xtf.max_routes)
+                                                + cutlass.Int64(qpos)
+                                            )
+                                            * cutlass.Int64(8),
+                                            cute.AddressSpace.gmem,
+                                            assumed_align=8,
+                                        ),
+                                        entry,
+                                        sem="release",
+                                        scope="gpu",
+                                    )
+                                ti = ti + cutlass.Int32(32)
+                elif cutlass.const_expr(getattr(self, "xnuma_progress_addr", None) is not None):
                     # p2p_split: publish per-expert progress (valid tokens of
                     # this tile, per compute warp) after its rows are stored;
                     # the xnuma forwarder returns an expert once its counter
