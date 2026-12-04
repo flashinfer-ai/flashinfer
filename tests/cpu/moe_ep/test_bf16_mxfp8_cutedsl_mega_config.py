@@ -262,8 +262,7 @@ def test_mixed_autotune_filters_unpermitted_ikr_candidates(monkeypatch):
     frontend = MegaMoEBf16Mxfp8Frontend(_config())
     valid = default_knobs(8, dtype="bf16_mxfp8")
     monkeypatch.setattr(
-        autotune,
-        "autotune_knobs",
+        "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.tuning_protocol.choose_knobs",
         lambda _frontend, _launch, candidates, **kwargs: kwargs["candidate_filter"](
             candidates
         ),

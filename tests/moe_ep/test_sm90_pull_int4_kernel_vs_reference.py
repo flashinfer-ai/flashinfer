@@ -18,7 +18,7 @@ def _decode(raw, scales):
     )
 
 
-def _reference(buffer, legs, n, intermediate, clamp):
+def _reference(buffer, legs, n, intermediate, clamp, fc2_scale_k=64):
     import torch
 
     from tests.moe_ep.test_sm90_pull_mxfp4_kernel_vs_reference import (
@@ -54,11 +54,14 @@ def _reference(buffer, legs, n, intermediate, clamp):
                 gate.clamp(max=clamp).contiguous(), up.clamp(-clamp, clamp).contiguous()
             )
             hidden *= buffer.topk_weights[token, slot, None]
-            x2, s2 = _quantize_fc2_k64_reference(hidden)
+            # One FC2-activation scale (and promotion) per fc2_scale_k channels.
+            x2, s2 = _quantize_fc2_k64_reference(hidden, scale_k=fc2_scale_k)
             fc2 = torch.zeros(token.numel(), buffer.hidden, device="cuda")
-            for k in range(0, intermediate, 64):
-                partial = matmul(x2[:, k : k + 64], w2[expert, :, k : k + 64].T)
-                fc2 = fma_add(fc2, partial, s2[:, k // 64, None])
+            for k in range(0, intermediate, fc2_scale_k):
+                partial = matmul(
+                    x2[:, k : k + fc2_scale_k], w2[expert, :, k : k + fc2_scale_k].T
+                )
+                fc2 = fma_add(fc2, partial, s2[:, k // fc2_scale_k, None])
             terms[token, slot] = fc2.bfloat16()
     finally:
         torch.backends.cuda.matmul.allow_tf32 = previous
@@ -67,9 +70,18 @@ def _reference(buffer, legs, n, intermediate, clamp):
 
 @pytest.mark.arch_hopper
 @pytest.mark.parametrize(
-    "tile,hidden", [((128, 32, 128), 384), ((256, 64, 128), 384), ((256, 64, 256), 512)]
+    "tile,hidden,fc2_act_scale_k",
+    [
+        ((128, 32, 128), 384, 64),
+        ((256, 64, 128), 384, 64),
+        ((256, 64, 256), 512, 64),
+        ((256, 64, 128), 384, 128),
+        ((256, 64, 256), 512, 128),
+    ],
 )
-def test_int4_full_moe_reference_reuse_and_graph(monkeypatch, tile, hidden):
+def test_int4_full_moe_reference_reuse_and_graph(
+    monkeypatch, tile, hidden, fc2_act_scale_k
+):
     import torch
 
     from flashinfer.utils import is_sm90a_supported
@@ -116,6 +128,7 @@ def test_int4_full_moe_reference_reuse_and_graph(monkeypatch, tile, hidden):
         1,
         mma_tiler_mnk=tile,
         gate_up_clamp=4.0,
+        fc2_act_scale_k=fc2_act_scale_k,
     )
     try:
         # A shorter second request must clear all inactive rows from the first.
@@ -134,7 +147,9 @@ def test_int4_full_moe_reference_reuse_and_graph(monkeypatch, tile, hidden):
                 buffer.topk_weights,
                 quantize_input=True,
             )
-            expected = _reference(buffer, reference_weights, n, intermediate, 4.0)
+            expected = _reference(
+                buffer, reference_weights, n, intermediate, 4.0, fc2_act_scale_k
+            )
             actual = pkg.hopper_int4_mega_moe(
                 None, *transformed, buffer, num_tokens=n, gate_up_clamp=4.0, sync=True
             ).clone()
