@@ -293,12 +293,19 @@ def _plan(h):
     H = 3072, two above) and ``sum_vpt`` its 16-byte vectors per thread.
     By default the same threads also do the output pass (``threads ==
     sum_threads``). Where the sum fits one warp whose threads would hold
-    ``_SPREAD_MIN_SUM_VPT`` or more vectors each (H from about 2000 to 3072),
-    the output pass is spread over ``threads`` threads of ``_SPREAD_VPT``
-    vectors each, which measured faster there and not elsewhere.
+    ``_SPREAD_MIN_SUM_VPT`` or more vectors each (H from 1800, which is 225
+    vectors and so 8 for the first lane, to 3072), the output pass is spread
+    over ``threads`` threads of ``_SPREAD_VPT`` vectors each. That measured
+    faster at the sampled widths of the range (2048 to 3072; none was
+    sampled from 1800 to 2040) and not at the sampled widths outside it.
     """
     vec = math.gcd(h, 8)
     nv = h // vec
+    # A constraint the code cannot show: the bits match the incumbent as it
+    # compiles today (its ``x * x`` and ordered reduce contracting to this
+    # fused multiply-add chain, ``_compute_threads_per_row``, ``cluster_n ==
+    # 1``). A DSL or incumbent change can split the two kernels, and only the
+    # SM90 bit tests in tests/norm/test_rmsnorm_serve_sm90.py would notice.
     sum_threads = RMSNormKernel._compute_threads_per_row(h)
     sum_vpt = (nv + sum_threads - 1) // sum_threads
     threads = sum_threads

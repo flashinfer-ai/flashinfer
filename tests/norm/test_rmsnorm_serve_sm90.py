@@ -17,6 +17,7 @@ limitations under the License.
 import importlib
 import json
 import os
+import shlex
 import subprocess
 import sys
 import textwrap
@@ -28,7 +29,9 @@ import torch
 
 import flashinfer
 from flashinfer.autotuner import autotune
+from flashinfer.cuda_utils import checkCudaErrors, driver
 from flashinfer.norm import RMSNORM_BACKENDS
+from tests.utils.test_helpers.pdl import late_store
 
 # The serve kernel is a CuTe DSL kernel: its module needs the DSL runtime.
 pytest.importorskip("cutlass")
@@ -235,8 +238,10 @@ def test_specialized_dispatches_and_matches_stock(tokens, hidden):
 
 _AUTO_WIDTHS = sorted(serve._AUTO_MAX_TOKENS_BY_H)
 # Explicit-backend widths outside the auto table: one- and two-warp sums,
-# rows that do not fill the last vector of every thread.
-_OTHER_WIDTHS = [520, 768, 1280, 4096, 6128]
+# rows that do not fill the last vector of every thread, and the lower edge
+# of the spread output pass (1792 is the last width without it, 1800 the
+# first with it, 2040 the last below the auto table's 2048).
+_OTHER_WIDTHS = [520, 768, 1280, 1792, 1800, 2040, 4096, 6128]
 assert not set(_OTHER_WIDTHS) & set(_AUTO_WIDTHS)
 
 
@@ -380,7 +385,10 @@ def test_plan_follows_the_incumbent_row_plan():
         assert vec * nv == hidden and sum_threads in (32, 64)
         assert (sum_vpt - 1) * sum_threads < nv <= sum_vpt * sum_threads
         assert (vpt - 1) * threads < nv <= vpt * threads
-        if threads != sum_threads:  # output pass spread over more warps
+        # the output pass is spread over more warps from H = 1800 (225
+        # vectors, 8 for the first lane) to H = 3072 (the last one-warp sum)
+        assert (threads != sum_threads) == (1800 <= hidden <= 3072)
+        if threads != sum_threads:
             assert sum_threads == 32 and threads % 32 == 0 and vpt <= 2
 
 
@@ -837,6 +845,136 @@ def test_pdl_on_and_off_match_reference_and_each_other(tokens, hidden):
         assert _matched(y, ref) >= 0.999
     assert torch.equal(outs[None], outs[True])
     assert torch.equal(outs[None], outs[False])
+
+
+def _capture_on_side_stream(body):
+    """Capture ``body`` with the driver API and return the graph handle (the
+    caller destroys it), so its nodes and edges can be inspected."""
+    side = torch.cuda.Stream()
+    with torch.cuda.stream(side):
+        checkCudaErrors(
+            driver.cuStreamBeginCapture(
+                side.cuda_stream,
+                driver.CUstreamCaptureMode.CU_STREAM_CAPTURE_MODE_GLOBAL,
+            )
+        )
+        try:
+            body()
+        finally:
+            graph = checkCudaErrors(driver.cuStreamEndCapture(side.cuda_stream))
+    return graph
+
+
+@pytest.mark.parametrize("backend", ["auto", "specialized"])
+@pytest.mark.parametrize(
+    "enable_pdl,programmatic", [(None, True), (True, True), (False, False)]
+)
+def test_captured_launch_carries_the_pdl_attribute(backend, enable_pdl, programmatic):
+    """What a CUDA graph records for the launch itself. Two calls back to
+    back give two kernel nodes and one edge: launched with programmatic
+    stream serialization, the second node's dependency on the first is a
+    programmatic one, and the driver refuses to report such an edge through
+    the query that carries no edge data (CUDA_ERROR_LOSSY_QUERY); a plain
+    launch leaves a default edge, which that query returns. Fails if the
+    kernel is launched without ``use_pdl``."""
+    _sm90_or_skip(dsl=True)
+    x, w = _case(tokens=4, hidden=2048)
+    mid, out = torch.empty_like(x), torch.empty_like(x)
+
+    def body():
+        flashinfer.norm.rmsnorm(x, w, out=mid, backend=backend, enable_pdl=enable_pdl)
+        flashinfer.norm.rmsnorm(mid, w, out=out, backend=backend, enable_pdl=enable_pdl)
+
+    body()  # warm: nothing compiles under capture
+    torch.cuda.synchronize()
+    _reset_rmsnorm_serve_sm90_stats()
+    graph = _capture_on_side_stream(body)
+    try:
+        stats = _rmsnorm_serve_sm90_stats()
+        assert stats["backend_dispatches"]["specialized"] == 2, stats
+        nodes, count = checkCudaErrors(driver.cuGraphGetNodes(graph, 4))
+        assert count == 2
+        assert all(
+            checkCudaErrors(driver.cuGraphNodeGetType(node))
+            == driver.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
+            for node in nodes[:count]
+        )
+        status, *edges = driver.cuGraphGetEdges(graph, 4)
+        if programmatic:
+            assert status == driver.CUresult.CUDA_ERROR_LOSSY_QUERY, status
+        else:
+            assert status == driver.CUresult.CUDA_SUCCESS, status
+            assert edges[-1] == 1
+    finally:
+        checkCudaErrors(driver.cuGraphDestroy(graph))
+
+
+@pytest.mark.parametrize("hidden", [512, 520, 1800, 2048, 6136, 6144])
+def test_pdl_build_waits_on_entry_and_releases_after_the_last_store(
+    monkeypatch, tmp_path, hidden
+):
+    """The device code of the two launch modes, read from the PTX the DSL
+    emits: the PDL build has exactly one ``griddepcontrol.wait``, ahead of
+    the first global load, and exactly one
+    ``griddepcontrol.launch_dependents``, behind the last global store; the
+    plain build has neither. Fails if the entry wait or the completion
+    trigger is removed or moved, which no output comparison can show for the
+    trigger (without it the dependents are released when the kernel exits,
+    with the same results)."""
+    _sm90_or_skip(dsl=True)
+    compile_ = serve.cute.compile
+
+    def keep_ptx(*args, options="", **kwargs):
+        kept = f"{options} --keep-ptx --dump-dir {shlex.quote(str(tmp_path))}"
+        return compile_(*args, options=kept, **kwargs)
+
+    monkeypatch.setattr(serve.cute, "compile", keep_ptx)
+    for pdl in (True, False):
+        ptx = serve._build(hidden, torch.bfloat16, pdl).__ptx__
+        assert ptx, "the DSL returned no PTX for --keep-ptx"
+        lines = ptx.splitlines()
+
+        def at(instruction):
+            return [i for i, line in enumerate(lines) if instruction in line]
+
+        waits = at("griddepcontrol.wait")
+        triggers = at("griddepcontrol.launch_dependents")
+        loads, stores = at("ld.global"), at("st.global")
+        assert loads and stores
+        if pdl:
+            assert len(waits) == 1 and len(triggers) == 1, (waits, triggers)
+            assert waits[0] < loads[0], (waits, loads[0])
+            assert triggers[0] > stores[-1], (triggers, stores[-1])
+        else:
+            assert not waits and not triggers, (waits, triggers)
+
+
+@pytest.mark.parametrize("hidden", [512, 2048, 6144])
+def test_pdl_launch_reads_its_input_after_a_running_producer(hidden):
+    """A producer that releases its dependents on entry, spins and only then
+    writes two elements of the input: launched with PDL right behind it, the
+    kernel starts while the producer still runs and must wait before its
+    first read, or row 0 is normalized with the stale elements."""
+    _sm90_or_skip(dsl=True)
+    x, w = _case(tokens=64, hidden=hidden)
+    expected = flashinfer.norm.rmsnorm(x, w, backend="specialized", enable_pdl=True)
+    # late_store takes an int32 destination: the first two bf16 elements.
+    words = x.view(torch.int32)[0]
+    final = int(words[0].item())
+    stale = int(
+        torch.tensor([512.0, -512.0], dtype=torch.bfloat16).view(torch.int32).item()
+    )
+    assert stale != final
+    # Warm the producer so the store below does not overlap first-use loading.
+    late_store(words[:1], final)
+    torch.cuda.synchronize()
+
+    words[0] = stale
+    late_store(words[:1], final)
+    y = flashinfer.norm.rmsnorm(x, w, backend="specialized", enable_pdl=True)
+    torch.cuda.synchronize()
+    assert int(words[0].item()) == final
+    assert _bits_equal(y, expected)
 
 
 @pytest.mark.parametrize("enable_pdl", [False, True])
