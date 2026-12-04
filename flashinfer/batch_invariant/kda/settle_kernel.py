@@ -18,6 +18,7 @@ import cutlass.cute as cute
 import torch
 from cutlass import Int32
 
+from ...gdn_kernels.device_target import gdn_device_target
 from . import ptx
 from .step_kernel import (
     CH,
@@ -309,7 +310,7 @@ def _settle_launch(
     )
 
 
-def _compile_settle(**compile_options):
+def _compile_settle(arch: str, **compile_options):
     bf, f32, i32 = cutlass.BFloat16, cutlass.Float32, cutlass.Int32
     rows = (_fake(bf, 4, 16), _fake(f32, 4, 16), *(_fake(bf, 4, 16) for _ in range(3)))
     return cute.compile(
@@ -330,15 +331,24 @@ def _compile_settle(**compile_options):
         Int32(0),
         Int32(0),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-        options="--enable-tvm-ffi --opt-level 3",
+        options=f"--gpu-arch {arch} --enable-tvm-ffi --opt-level 3",
         **compile_options,
     )
 
 
-@functools.cache
+_KERNELS: dict = {}
+
+
 def kernel(device: torch.device):
     """The settle kernel compiled for ``device``'s architecture."""
-    from .. import jit
+    arch = gdn_device_target(device).arch
+    fn = _KERNELS.get(arch)
+    if fn is None:
+        from .. import jit
 
-    with torch.cuda.device(device):
-        return jit.build_and_load(MODULE, "settle", _compile_settle)
+        with torch.cuda.device(device):
+            fn = jit.build_and_load(
+                MODULE, "settle", functools.partial(_compile_settle, arch)
+            )
+        fn = _KERNELS.setdefault(arch, fn)
+    return fn

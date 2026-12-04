@@ -1,26 +1,33 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""The instructions of the KDA step kernel that the CuTe DSL has no operator for, each pinned as inline PTX.
+"""The memory, tensor-core and thread instructions of the KDA step kernels, each pinned as inline PTX.
 
-Every function is one instruction (or one instruction under a predicate) the compiler cannot fuse, reorder across a
-memory operation or replace: the step kernel's term is the sequence of these and of the ``.rn`` operations of
-:class:`flashinfer.batch_invariant.fp_interface.cute.CuteF32`. Registers are ``Int32`` words, ``Float32`` values and
-``Int64`` global addresses; shared addresses are ``Int32``.
+Every function is one instruction (or one instruction under a predicate) the compiler cannot reorder across a memory
+operation or replace. The floating-point primitives are in :mod:`flashinfer.batch_invariant.kda.cute_ext`. Registers
+are ``Int32`` words, ``Float32`` values and ``Int64`` global addresses; shared addresses are ``Int32``.
 """
 
 from __future__ import annotations
 
 from cutlass import Float32, Int32, Int64
-from cutlass._mlir.dialects import arith, llvm
-from cutlass.cutlass_dsl import T
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import T, dsl_user_op
 
 _TYPES = {"r": (T.i32, Int32), "f": (T.f32, Float32), "l": (T.i64, Int64)}
 
 
-def _asm(outs: str, ins, text: str, side: bool = False):
+def _asm(
+    outs: str,
+    ins,
+    text: str,
+    side: bool = False,
+    loc=None,
+    ip=None,
+    early: bool = False,
+):
     """``text`` with ``$i`` numbering the outputs (kinds in ``outs``) then the inputs (``(kind, value)``)."""
-    vals = [_TYPES[k][1](v).ir_value() for k, v in ins]
-    cons = ",".join([f"={k}" for k in outs] + [k for k, _ in ins])
+    vals = [_TYPES[k][1](v).ir_value(loc=loc, ip=ip) for k, v in ins]
+    cons = ",".join([f"={'&' if early else ''}{k}" for k in outs] + [k for k, _ in ins])
     if not outs:
         llvm.inline_asm(
             None,
@@ -76,7 +83,17 @@ def _regs(first: int, n: int) -> str:
     return "{" + ", ".join(f"${first + i}" for i in range(n)) + "}"
 
 
-def _mem(outs: str, vals, op: str, addr, shared: bool, pred, zero: str = ""):
+def _mem(
+    outs: str,
+    vals,
+    op: str,
+    addr,
+    shared: bool,
+    pred,
+    zero: str = "",
+    loc=None,
+    ip=None,
+):
     """``op`` (its address written ``[A]``) on ``addr``, under ``pred`` when given; ``vals`` are the stored values."""
     ins = list(vals)
     i = len(outs) + len(ins)
@@ -102,197 +119,168 @@ def _mem(outs: str, vals, op: str, addr, shared: bool, pred, zero: str = ""):
         ins.append(("r", pred))
         pre += f".reg .pred p; setp.ne.s32 p, ${i}, 0; {zero}"
         op = "@p " + op
-    return _asm(outs, ins, f"{{ {pre}{op} }}" if pre else op, side=True)
+    return _asm(
+        outs,
+        ins,
+        f"{{ {pre}{op} }}" if pre else op,
+        True,
+        loc,
+        ip,
+        pred is not None and bool(zero),
+    )
 
 
-def _load(space: str, n: int, kind: str, ty: str, addr, pred=None):
+def _load(space: str, n: int, kind: str, ty: str, addr, pred=None, loc=None, ip=None):
     dst = _regs(0, n) if n > 1 else "$0"
     zero = "".join(
         f"mov.{'f32 $%d, 0f00000000' % i if kind == 'f' else 'u32 $%d, 0' % i}; "
         for i in range(n)
     )
     op = f"ld.{space}{f'.v{n}' if n > 1 else ''}.{ty} {dst}, [A];"
-    return _mem(kind * n, [], op, addr, space == "shared", pred, zero)
+    return _mem(kind * n, [], op, addr, space == "shared", pred, zero, loc, ip)
 
 
-def _store(space: str, kind: str, ty: str, addr, vals, pred=None):
+def _store(space: str, kind: str, ty: str, addr, vals, pred=None, loc=None, ip=None):
     n = len(vals)
     src = _regs(0, n) if n > 1 else "$0"
     op = f"st.{space}{f'.v{n}' if n > 1 else ''}.{ty} [A], {src};"
-    return _mem("", [(kind, v) for v in vals], op, addr, space == "shared", pred)
-
-
-def ldg(addr, n=1, pred=None):
-    """``ld.global[.vN].u32``."""
-    return _load("global", n, "r", "u32", addr, pred)
-
-
-def ldg_f(addr, n=1, pred=None):
-    """``ld.global[.vN].f32``."""
-    return _load("global", n, "f", "f32", addr, pred)
-
-
-def ldg_u16(addr, pred=None):
-    return _load("global", 1, "r", "u16", addr, pred)
-
-
-def lds(addr, n=1, pred=None):
-    return _load("shared", n, "r", "u32", addr, pred)
-
-
-def lds_f(addr, n=1, pred=None):
-    return _load("shared", n, "f", "f32", addr, pred)
-
-
-def lds_u16(addr, pred=None):
-    return _load("shared", 1, "r", "u16", addr, pred)
-
-
-def stg(addr, vals, pred=None):
-    return _store("global", "r", "u32", addr, vals, pred)
-
-
-def stg_f(addr, vals, pred=None):
-    return _store("global", "f", "f32", addr, vals, pred)
-
-
-def stg_u16(addr, val, pred=None):
-    return _store("global", "r", "u16", addr, [val], pred)
-
-
-def sts(addr, vals, pred=None):
-    return _store("shared", "r", "u32", addr, vals, pred)
-
-
-def sts_f(addr, vals, pred=None):
-    return _store("shared", "f", "f32", addr, vals, pred)
-
-
-def sts_u16(addr, val, pred=None):
-    return _store("shared", "r", "u16", addr, [val], pred)
-
-
-def cp_async16(saddr, gaddr, pred=None):
-    """``cp.async.cg.shared.global`` of 16 bytes."""
     return _mem(
-        "",
-        [("r", saddr)],
-        "cp.async.cg.shared.global [$0], [A], 16;",
-        gaddr,
-        False,
-        pred,
+        "", [(kind, v) for v in vals], op, addr, space == "shared", pred, "", loc, ip
     )
 
 
-def cp_async_commit():
-    _asm("", [], "cp.async.commit_group;")
+@dsl_user_op
+def ldg(addr, n=1, pred=None, *, loc=None, ip=None):
+    """``ld.global[.vN].u32``; under a false ``pred`` the result is zero, as for every load here."""
+    return _load("global", n, "r", "u32", addr, pred, loc, ip)
 
 
-def cp_async_wait_all():
-    _asm("", [], "cp.async.wait_all;")
+@dsl_user_op
+def ldg_f(addr, n=1, pred=None, *, loc=None, ip=None):
+    """``ld.global[.vN].f32``."""
+    return _load("global", n, "f", "f32", addr, pred, loc, ip)
 
 
-def sync_warp():
-    _asm("", [], "bar.warp.sync 0xffffffff;")
+@dsl_user_op
+def ldg_u16(addr, pred=None, *, loc=None, ip=None):
+    """``ld.global.u16``, zero-extended."""
+    return _load("global", 1, "r", "u16", addr, pred, loc, ip)
 
 
-def ldsm_x4(addr, trans: bool = False):
+@dsl_user_op
+def lds(addr, n=1, pred=None, *, loc=None, ip=None):
+    """``ld.shared[.vN].u32``."""
+    return _load("shared", n, "r", "u32", addr, pred, loc, ip)
+
+
+@dsl_user_op
+def lds_f(addr, n=1, pred=None, *, loc=None, ip=None):
+    """``ld.shared[.vN].f32``."""
+    return _load("shared", n, "f", "f32", addr, pred, loc, ip)
+
+
+@dsl_user_op
+def lds_u16(addr, pred=None, *, loc=None, ip=None):
+    """``ld.shared.u16``, zero-extended."""
+    return _load("shared", 1, "r", "u16", addr, pred, loc, ip)
+
+
+@dsl_user_op
+def stg(addr, vals, pred=None, *, loc=None, ip=None):
+    """``st.global[.vN].u32``."""
+    return _store("global", "r", "u32", addr, vals, pred, loc, ip)
+
+
+@dsl_user_op
+def stg_f(addr, vals, pred=None, *, loc=None, ip=None):
+    """``st.global[.vN].f32``."""
+    return _store("global", "f", "f32", addr, vals, pred, loc, ip)
+
+
+@dsl_user_op
+def stg_u16(addr, val, pred=None, *, loc=None, ip=None):
+    """``st.global.u16`` of the low half of a word."""
+    return _store("global", "r", "u16", addr, [val], pred, loc, ip)
+
+
+@dsl_user_op
+def sts(addr, vals, pred=None, *, loc=None, ip=None):
+    """``st.shared[.vN].u32``."""
+    return _store("shared", "r", "u32", addr, vals, pred, loc, ip)
+
+
+@dsl_user_op
+def sts_f(addr, vals, pred=None, *, loc=None, ip=None):
+    """``st.shared[.vN].f32``."""
+    return _store("shared", "f", "f32", addr, vals, pred, loc, ip)
+
+
+@dsl_user_op
+def sts_u16(addr, val, pred=None, *, loc=None, ip=None):
+    """``st.shared.u16`` of the low half of a word."""
+    return _store("shared", "r", "u16", addr, [val], pred, loc, ip)
+
+
+@dsl_user_op
+def cp_async16(saddr, gaddr, pred=None, *, loc=None, ip=None):
+    """``cp.async.cg.shared.global`` of 16 bytes."""
+    op = "cp.async.cg.shared.global [$0], [A], 16;"
+    return _mem("", [("r", saddr)], op, gaddr, False, pred, "", loc, ip)
+
+
+@dsl_user_op
+def cp_async_commit(*, loc=None, ip=None):
+    """``cp.async.commit_group``."""
+    _asm("", [], "cp.async.commit_group;", True, loc, ip)
+
+
+@dsl_user_op
+def cp_async_wait_all(*, loc=None, ip=None):
+    """``cp.async.wait_all``."""
+    _asm("", [], "cp.async.wait_all;", True, loc, ip)
+
+
+@dsl_user_op
+def sync_warp(*, loc=None, ip=None):
+    """``bar.warp.sync`` over the whole warp."""
+    _asm("", [], "bar.warp.sync 0xffffffff;", True, loc, ip)
+
+
+@dsl_user_op
+def ldsm_x4(addr, trans: bool = False, *, loc=None, ip=None):
     """``ldmatrix.sync.aligned.m8n8.x4[.trans].shared.b16``."""
     t = ".trans" if trans else ""
-    return _asm(
-        "rrrr",
-        [("r", addr)],
-        f"ldmatrix.sync.aligned.m8n8.x4{t}.shared.b16 {_regs(0, 4)}, [$4];",
-        side=True,
-    )
+    op = f"ldmatrix.sync.aligned.m8n8.x4{t}.shared.b16 {_regs(0, 4)}, [$4];"
+    return _asm("rrrr", [("r", addr)], op, True, loc, ip)
 
 
-def ldsm_x2t(addr):
-    return _asm(
-        "rr",
-        [("r", addr)],
-        "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {$0, $1}, [$2];",
-        side=True,
-    )
+@dsl_user_op
+def ldsm_x2t(addr, *, loc=None, ip=None):
+    """``ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16``."""
+    op = "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {$0, $1}, [$2];"
+    return _asm("rr", [("r", addr)], op, True, loc, ip)
 
 
-def mma(fmt: str, d, a, b):
+@dsl_user_op
+def mma(fmt: str, d, a, b, *, loc=None, ip=None):
     """``mma.sync.aligned.m16n8k16.row.col.f32.<fmt>.<fmt>.f32`` accumulating into the four values ``d``."""
-    return _asm(
-        "ffff",
-        [("r", x) for x in (*a, *b)] + [("f", x) for x in d],
+    op = (
         f"mma.sync.aligned.m16n8k16.row.col.f32.{fmt}.{fmt}.f32 {_regs(0, 4)}, {_regs(4, 4)}, "
-        f"{_regs(8, 2)}, {_regs(10, 4)};",
+        f"{_regs(8, 2)}, {_regs(10, 4)};"
     )
+    ins = [("r", x) for x in (*a, *b)] + [("f", x) for x in d]
+    return _asm("ffff", ins, op, False, loc, ip)
 
 
-def movmatrix(a):
-    return _asm("r", [("r", a)], "movmatrix.sync.aligned.m8n8.trans.b16 $0, $1;")
-
-
-def cvt_bf16x2(lo, hi):
-    """``cvt.rn.bf16x2.f32``: ``lo`` in the low half."""
-    return _asm("r", [("f", hi), ("f", lo)], "cvt.rn.bf16x2.f32 $0, $1, $2;")
-
-
-def cvt_f16x2(lo, hi):
-    return _asm("r", [("f", hi), ("f", lo)], "cvt.rn.f16x2.f32 $0, $1, $2;")
-
-
-def cvt_f32_f16(x):
-    """``cvt.f32.f16`` of the low half of a word."""
+@dsl_user_op
+def movmatrix(a, *, loc=None, ip=None):
+    """``movmatrix.sync.aligned.m8n8.trans.b16``: an 8 x 8 fragment transposed across the warp."""
     return _asm(
-        "f",
-        [("r", x)],
-        "{ .reg .b16 h; cvt.u16.u32 h, $1; cvt.f32.f16 $0, h; }",
+        "r", [("r", a)], "movmatrix.sync.aligned.m8n8.trans.b16 $0, $1;", False, loc, ip
     )
 
 
-def _unary(op: str):
-    def fn(x):
-        return _asm("f", [("f", x)], f"{op} $0, $1;")
-
-    fn.__doc__ = f"``{op}``."
-    return fn
-
-
-ex2 = _unary("ex2.approx.f32")
-rsqrt = _unary("rsqrt.approx.f32")
-rcp = _unary("rcp.approx.ftz.f32")
-tanh = _unary("tanh.approx.f32")
-
-
-def sub(a, b):
-    """``sub.rn.f32``."""
-    return _asm("f", [("f", a), ("f", b)], "sub.rn.f32 $0, $1, $2;")
-
-
-def sub_bf16x2(a, b):
-    return _asm("r", [("r", a), ("r", b)], "sub.bf16x2 $0, $1, $2;")
-
-
-def mul_bf16x2(a, b):
-    return _asm("r", [("r", a), ("r", b)], "mul.bf16x2 $0, $1, $2;")
-
-
-def bits_f32(w):
-    """The word ``w`` as a binary32."""
-    return Float32(arith.bitcast(Float32.mlir_type, Int32(w).ir_value()))
-
-
-def f32_bits(x):
-    return Int32(arith.bitcast(Int32.mlir_type, Float32(x).ir_value()))
-
-
-def bf_lo(w):
-    """The low bf16 of a word as binary32 (exact)."""
-    return bits_f32(Int32(w) << 16)
-
-
-def bf_hi(w):
-    return bits_f32(Int32(w) & -65536)
-
-
-def thread_id():
-    """``%tid.x`` read afresh: values derived from it are local to where it is read, not held from kernel entry."""
-    return _asm("r", [], "mov.u32 $0, %tid.x;", side=True)
+@dsl_user_op
+def thread_id(*, loc=None, ip=None):
+    """``%tid.x``, read where it is called."""
+    return _asm("r", [], "mov.u32 $0, %tid.x;", True, loc, ip)
