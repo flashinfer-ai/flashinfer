@@ -6,6 +6,8 @@ import torch
 from flashinfer.cute_dsl.sparse.bsa_attn_sm120 import bsa_attn_sm120_blk64_sage_fwd
 from flashinfer.cute_dsl.sparse.bsa_utils.sage_quant_sm120 import (
     quantize_sage_qkv_sm120,
+    quantize_sage_q_sm120,
+    quantize_sage_kv_sm120,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -14,7 +16,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize("length,heads", [(127, 2), (383, 3)])
+@pytest.mark.parametrize("length,heads", [(127, 2), (209, 2), (383, 3)])
 def test_sage_lse_matches_quantized_scores_with_ragged_sparse_rows(length, heads):
     torch.manual_seed(37)
     q, k, v = [
@@ -23,8 +25,20 @@ def test_sage_lse_matches_quantized_scores_with_ragged_sparse_rows(length, heads
     ]
     # Large K channel bias makes a missing centering correction conspicuous.
     k += torch.randn(1, heads, 1, 128, device="cuda", dtype=k.dtype) * 2
-    q8, k8, v8, qs, ks, vs, mean = quantize_sage_qkv_sm120(q, k, v, return_k_mean=True)
     blocks = math.ceil(length / 64)
+    sizes = (
+        length - torch.arange(blocks, device="cuda", dtype=torch.int32) * 64
+    ).clamp(0, 64)
+    if length == 209:
+        sizes = torch.tensor([57, 64, 0, 17], device="cuda", dtype=torch.int32)
+    q8, qs = quantize_sage_q_sm120(q)
+    k8, v8, ks, vs, mean = quantize_sage_kv_sm120(
+        k, v, block_sizes=sizes, return_k_mean=True
+    )
+    positions = torch.arange(length, device="cuda")
+    valid_keys = positions % 64 < sizes[positions // 64]
+    expected_mean = k[:, :, valid_keys].float().mean(2).to(torch.bfloat16)
+    torch.testing.assert_close(mean, expected_mean, atol=0, rtol=0)
     indices = (
         torch.arange(blocks, device="cuda", dtype=torch.int32)[None, None, None]
         .expand(1, heads, blocks, -1)
@@ -35,9 +49,6 @@ def test_sage_lse_matches_quantized_scores_with_ragged_sparse_rows(length, heads
         counts[:, :, 1] = 2
     # Also exercise the empty-row contract.
     counts[:, :, -1] = 0
-    sizes = (
-        length - torch.arange(blocks, device="cuda", dtype=torch.int32) * 64
-    ).clamp(0, 64)
     out, lse = bsa_attn_sm120_blk64_sage_fwd(
         q8,
         k8,
@@ -57,7 +68,9 @@ def test_sage_lse_matches_quantized_scores_with_ragged_sparse_rows(length, heads
     dq = q8.float() * qs[:, :, qsi, None]
     dk = k8.float() * ks[:, :, positions // 64, None]
     logits = torch.einsum("bhsd,bhtd->bhst", dq, dk) * 128**-0.5
-    keep = positions[None, :] // 64 < counts[:, :, positions // 64, None]
+    keep = (
+        positions[None, :] // 64 < counts[:, :, positions // 64, None]
+    ) & valid_keys[None, :]
     logits.masked_fill_(~keep, -torch.inf)
     expected = logits.logsumexp(-1)
     finite = torch.isfinite(expected)

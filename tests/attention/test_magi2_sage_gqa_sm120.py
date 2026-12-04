@@ -152,7 +152,8 @@ def test_gqa_graph_replay():
         call()
     q.neg_()
     qs.mul_(1.1)
-    cnt[:, :, 0] = 3
+    # Include block 3 (17 valid rows), so a stale count changes the result.
+    cnt[:, :, 0] = 4
     graph.replay()
     got = out.clone(), lse.clone()
     want = call(torch.empty_like(out), torch.empty_like(lse))

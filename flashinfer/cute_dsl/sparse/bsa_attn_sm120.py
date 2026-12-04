@@ -465,6 +465,7 @@ def bsa_attn_sm120_blk64_sage_fwd(
         For cute_dsl only, return (out, lse). LSE is FP32 [B,H,Sq] for
         the prequantized centered-QK scores; callers using K centering must
         add the corresponding per-query score offset before sink correction.
+        Rows with no valid selected keys have LSE equal to negative infinity.
     lse : torch.Tensor, optional
         Caller-owned contiguous FP32 [B,H,Sq] LSE buffer for cute_dsl.
         When supplied without return_lse, filled while the return stays out.
