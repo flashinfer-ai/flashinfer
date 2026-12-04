@@ -3,9 +3,10 @@
 """The decode step of ``kda.bf16.c16`` as a CuTe-DSL kernel: row ``p`` of the BT = 16 chunked prefill from the cached
 rows of the open chunk, one launch per step, CTA = (sequence, head), 256 threads.
 
-Every floating-point operation is pinned: the scalar chain through :class:`CuteF32` (``add.rn`` / ``mul.rn`` /
-``fma.rn``) and :mod:`.ptx` (``sub.rn``, the approximate functions, the conversions), every tensor-core product as
-``mma.sync`` from registers in the prefill's operand order. Nothing here is left to the backend's contraction.
+Every floating-point operation is pinned: the scalar chain through :class:`.cute_ext.KdaF32` (the shared
+``add.rn`` / ``mul.rn`` / ``fma.rn`` plus ``sub.rn``, the approximate functions and the conversions), every tensor-core
+product as ``mma.sync`` from registers in the prefill's operand order (:mod:`.ptx`). Nothing here is left to the
+backend's contraction.
 """
 
 from __future__ import annotations
@@ -17,8 +18,8 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64
 
-from ..fp_interface.cute import CuteF32 as F
 from . import ptx
+from .cute_ext import KdaF32 as F
 
 D = 128
 CH = 16
@@ -90,15 +91,15 @@ def _pair_mul(lhs, rhs):
 def _pack_h(t):
     n0, n1 = t
     return (
-        ptx.cvt_f16x2(n0[0], n0[1]),
-        ptx.cvt_f16x2(n0[2], n0[3]),
-        ptx.cvt_f16x2(n1[0], n1[1]),
-        ptx.cvt_f16x2(n1[2], n1[3]),
+        F.f16x2(n0[0], n0[1]),
+        F.f16x2(n0[2], n0[3]),
+        F.f16x2(n1[0], n1[1]),
+        F.f16x2(n1[2], n1[3]),
     )
 
 
 def _rnd_h(x):
-    return ptx.cvt_f32_f16(ptx.cvt_f16x2(x, 0.0))
+    return F.widen_f16(F.f16x2(x, 0.0))
 
 
 def _inv_update(inv, pw):
@@ -185,10 +186,10 @@ def _refresh_bf16(c):
         ]
         for e, (x, y) in zip(e8, xy, strict=True):
             w = (
-                ptx.cvt_bf16x2(x[0], x[1]),
-                ptx.cvt_bf16x2(x[2], x[3]),
-                ptx.cvt_bf16x2(y[0], y[1]),
-                ptx.cvt_bf16x2(y[2], y[3]),
+                F.bf16x2(x[0], x[1]),
+                F.bf16x2(x[2], x[3]),
+                F.bf16x2(y[0], y[1]),
+                F.bf16x2(y[2], y[3]),
             )
             ptx.sts(c.sm + S_SM + ((e >> 7) * SD + (e & 127)) * 2, w)
             ptx.stg(c.S16 + Int32(e) * 2, w)
@@ -205,12 +206,12 @@ def _decay_rows(c, p, x, inv):
         d0 = 64 * (n >> 1) + 8 * L + 4 * (n & 1)
         e = ptx.lds_f(c.sm + EG_SM + d0 * 4, 4)
         y = [F.mul(x[4 * n + i], inv) for i in range(4)]
-        kf = [F.mul(y[i], ptx.rcp(e[i])) for i in range(4)]
+        kf = [F.mul(y[i], F.rcp(e[i])) for i in range(4)]
         dv = [
-            ptx.cvt_bf16x2(F.mul(y[2 * i], e[2 * i]), F.mul(y[2 * i + 1], e[2 * i + 1]))
+            F.bf16x2(F.mul(y[2 * i], e[2 * i]), F.mul(y[2 * i + 1], e[2 * i + 1]))
             for i in range(2)
         ]
-        iv = [ptx.cvt_bf16x2(kf[2 * i], kf[2 * i + 1]) for i in range(2)]
+        iv = [F.bf16x2(kf[2 * i], kf[2 * i + 1]) for i in range(2)]
         ptx.sts(c.sm + QD_ROW + d0 * 2, dv, isq)
         ptx.sts(c.sm + KD_ROW + d0 * 2, dv, isk)
         ptx.sts(c.sm + K_SM + (p * SD + d0) * 2, iv, isk)
@@ -233,11 +234,11 @@ def _kk_qk_row(c, p):
     beta = ptx.lds_f(c.sm + MISC)
     j0, j1 = 2 * t4, 8 + 2 * t4
     is0, is1 = _p(g == 0), _p(g == 1)
-    l0 = ptx.cvt_bf16x2(
+    l0 = F.bf16x2(
         F.mul(_self(j0 < p, n0[0], 0.0), beta),
         F.mul(_self(j0 + 1 < p, n0[1], 0.0), beta),
     )
-    l1 = ptx.cvt_bf16x2(
+    l1 = F.bf16x2(
         F.mul(_self(j1 < p, n1[0], 0.0), beta),
         F.mul(_self(j1 + 1 < p, n1[1], 0.0), beta),
     )
@@ -247,12 +248,12 @@ def _kk_qk_row(c, p):
     ptx.stg(c.Lpool + Int32(p * CH + j1) * 2, [l1], is0)
     ptx.sts(
         c.sm + QK_ROW + j0 * 2,
-        [ptx.cvt_bf16x2(_self(j0 <= p, n0[0], 0.0), _self(j0 + 1 <= p, n0[1], 0.0))],
+        [F.bf16x2(_self(j0 <= p, n0[0], 0.0), _self(j0 + 1 <= p, n0[1], 0.0))],
         is1,
     )
     ptx.sts(
         c.sm + QK_ROW + j1 * 2,
-        [ptx.cvt_bf16x2(_self(j1 <= p, n1[0], 0.0), _self(j1 + 1 <= p, n1[1], 0.0))],
+        [F.bf16x2(_self(j1 <= p, n1[0], 0.0), _self(j1 + 1 <= p, n1[1], 0.0))],
         is1,
     )
 
@@ -263,43 +264,39 @@ def _inverse_row(c, p):
     l = []
     for i in range(4):
         w = ptx.lds(c.sm + L_SM + ((g + 8 * (i & 1)) * CH + 8 * (i >> 1) + 2 * t4) * 2)
-        l += [ptx.bf_lo(w), ptx.bf_hi(w)]
+        l += [F.widen_lo(w), F.widen_hi(w)]
     e0 = _self(g == 2 * t4, 1.0, 0.0)
     e1 = _self(g == 2 * t4 + 1, 1.0, 0.0)
-    dfr = (ptx.cvt_f16x2(l[0], l[1]), 0, 0, ptx.cvt_f16x2(l[6], l[7]))
+    dfr = (F.f16x2(l[0], l[1]), 0, 0, F.f16x2(l[6], l[7]))
     inv = (
-        (ptx.sub(e0, l[0]), ptx.sub(e1, l[1]), Float32(0.0), Float32(0.0)),
-        (ptx.sub(0.0, l[4]), ptx.sub(0.0, l[5]), ptx.sub(e0, l[6]), ptx.sub(e1, l[7])),
+        (F.sub(e0, l[0]), F.sub(e1, l[1]), Float32(0.0), Float32(0.0)),
+        (F.sub(0.0, l[4]), F.sub(0.0, l[5]), F.sub(e0, l[6]), F.sub(e1, l[7])),
     )
     d2 = _pack_h(_pair_mul(dfr, dfr))
     inv = _inv_update(inv, d2)
     d4 = _pack_h(_pair_mul(d2, d2))
     inv = _inv_update(inv, d4)
     binv = (
-        ptx.cvt_f16x2(inv[0][0], inv[0][1]),
+        F.f16x2(inv[0][0], inv[0][1]),
         0,
         0,
-        ptx.cvt_f16x2(inv[1][2], inv[1][3]),
+        F.f16x2(inv[1][2], inv[1][3]),
     )
-    a21 = (0, ptx.cvt_f16x2(l[2], l[3]), 0, 0)
+    a21 = (0, F.f16x2(l[2], l[3]), 0, 0)
     t1 = _pair_mul(binv, a21)
-    t1n = (0, ptx.cvt_f16x2(ptx.sub(0.0, t1[0][2]), ptx.sub(0.0, t1[0][3])), 0, 0)
+    t1n = (0, F.f16x2(F.sub(0.0, t1[0][2]), F.sub(0.0, t1[0][3])), 0, 0)
     x21 = _pair_mul(t1n, binv)
     lo = p < 8
     n0 = (inv[0][0], inv[0][1], x21[0][2], x21[0][3])
     mine = _p(g == (p & 7))
     ptx.sts(
         c.sm + A_INV + 4 * t4,
-        [ptx.cvt_bf16x2(_self(lo, n0[0], n0[2]), _self(lo, n0[1], n0[3]))],
+        [F.bf16x2(_self(lo, n0[0], n0[2]), _self(lo, n0[1], n0[3]))],
         mine,
     )
     ptx.sts(
         c.sm + A_INV + 16 + 4 * t4,
-        [
-            ptx.cvt_bf16x2(
-                _self(lo, inv[1][0], inv[1][2]), _self(lo, inv[1][1], inv[1][3])
-            )
-        ],
+        [F.bf16x2(_self(lo, inv[1][0], inv[1][2]), _self(lo, inv[1][1], inv[1][3]))],
         mine,
     )
 
@@ -341,7 +338,7 @@ def _commit(c, a, then=None):
         eg = ptx.lds_f(c.sm + EG_SM + dd * 4, 2)
         ptx.sts(
             c.sm + K_SM + (j * SD + dd) * 2,
-            [ptx.cvt_bf16x2(F.mul(kf[i][0], eg[0]), F.mul(kf[i][1], eg[1]))],
+            [F.bf16x2(F.mul(kf[i][0], eg[0]), F.mul(kf[i][1], eg[1]))],
         )
     ptx.cp_async_wait_all()
     cute.arch.barrier()
@@ -382,10 +379,10 @@ def _commit(c, a, then=None):
             ptx.stg(
                 c.S16 + Int32((16 * warp + (u >> 3)) * D + 64 * hf + (u & 7) * 8) * 2,
                 [
-                    ptx.cvt_bf16x2(x[0], x[1]),
-                    ptx.cvt_bf16x2(x[2], x[3]),
-                    ptx.cvt_bf16x2(y[0], y[1]),
-                    ptx.cvt_bf16x2(y[2], y[3]),
+                    F.bf16x2(x[0], x[1]),
+                    F.bf16x2(x[2], x[3]),
+                    F.bf16x2(y[0], y[1]),
+                    F.bf16x2(y[2], y[3]),
                 ],
             )
         if hf == 0:
@@ -417,8 +414,7 @@ def _open_chunk(c):
     """The open-row count ``p`` and whether the caller replaced the state; the cached rows start loading."""
     tid, lane, sm = c.tid, c.lane, c.sm
     lraw = ptx.ldg_u16(c.Lpool + Int32(tid) * 2)
-    # a state whose first values differ from the stamp was replaced by the caller: new chunk (count < 0: never
-    # begun)
+    # stamp mismatch: the caller replaced the state, so a new chunk starts (count < 0: never begun)
     c0 = ptx.ldg(c.cnt)
     cur = ptx.ldg(c.S32, 4) + ptx.ldg(c.S32 + 16, 4)
     old = ptx.ldg(c.stamp, 4) + ptx.ldg(c.stamp + 16, 4)
@@ -465,28 +461,28 @@ def _row(
     t40 = _p(t4 == 0)
 
     # the prefill computes the gate increment as one fused multiply-add
-    inc = F.fma(ptx.tanh(gx), half_scale, half_scale)
+    inc = F.fma(F.tanh(gx), half_scale, half_scale)
     pv = F.add(_self(p != 0, pprev, 0.0), inc)
-    ptx.sts_f(sm + EG_SM + tid * 4, [ptx.ex2(pv)], lt_d)
+    ptx.sts_f(sm + EG_SM + tid * 4, [F.ex2(pv)], lt_d)
     ptx.stg_f(c.Ppool + Int32(tid) * 4, [pv], lt_d)
     if keep is not None:
         keep(pv)
     ptx.sts_f(
         sm + MISC,
-        [F.add(F.mul(ptx.tanh(F.mul(ptx.bf_lo(braw), HALF)), HALF), HALF)],
+        [F.add(F.mul(F.tanh(F.mul(F.widen_lo(braw), HALF)), HALF), HALF)],
         _p(tid == D),
     )
 
     # q / k l2 norm (warp 0: lanes 0-7 k, lanes 8-15 q)
     x = []
     for w in r:
-        x += [ptx.bf_lo(w), ptx.bf_hi(w)]
+        x += [F.widen_lo(w), F.widen_hi(w)]
     ss = Float32(0.0)
     for xi in x:
         ss = F.add(ss, F.mul(xi, xi))
     for offset in (4, 2, 1):
         ss = F.add(ss, cute.arch.shuffle_sync_bfly(ss, offset=offset))
-    inv = ptx.rsqrt(F.add(ss, Float32(1e-6)))
+    inv = F.rsqrt(F.add(ss, Float32(1e-6)))
 
     if then is None:
         cutlass.if_generate(warp < NTHR // 32 - 1, ptx.cp_async_wait_all)
@@ -548,9 +544,9 @@ def _row(
     # rhs row p = bf16(beta) * (v - bf16(state_k)) in bf16 arithmetic; the 16 x 16 inverse (warp 2)
     beta = ptx.lds_f(sm + MISC)
     sk = ptx.lds_f(sm + SK_SM + tid * 8, 2, lt_h)
-    rhs = ptx.mul_bf16x2(
-        ptx.cvt_bf16x2(beta, beta),
-        ptx.sub_bf16x2(staged[1]() if staged else vp, ptx.cvt_bf16x2(sk[0], sk[1])),
+    rhs = F.mul_bf16x2(
+        F.bf16x2(beta, beta),
+        F.sub_bf16x2(staged[1]() if staged else vp, F.bf16x2(sk[0], sk[1])),
     )
     ptx.sts(sm + R_SM + (p * SD + 2 * tid) * 2, [rhs], lt_h)
     ptx.stg(c.Rpool + Int32(p * D + 2 * tid) * 2, [rhs], lt_h)
@@ -569,8 +565,8 @@ def _row(
         (a[2], a[3], a[0], a[1]),
         (ptx.lds(sm + A_INV + 16 + 4 * t4, 1, g0), ptx.lds(sm + A_INV + 4 * t4, 1, g0)),
     )
-    u0 = ptx.cvt_bf16x2(d[0], 0.0) & 0xFFFF
-    u1 = ptx.cvt_bf16x2(d[2], 0.0) & 0xFFFF
+    u0 = F.bf16x2(d[0], 0.0) & 0xFFFF
+    u1 = F.bf16x2(d[2], 0.0) & 0xFFFF
     ptx.sts_u16(sm + U_SM + (p * SD + rr) * 2, u0, t40)
     ptx.sts_u16(sm + U_SM + (p * SD + rr + 8) * 2, u1, t40)
     ptx.stg_u16(c.Upool + Int32(p * D + rr) * 2, u0, t40)
@@ -595,11 +591,9 @@ def _row(
             ptx.lds(sm + QK_ROW + 4 * t4, 1, g0),
         ),
     )
+    ptx.stg_u16(out + Int32(rr) * 2, F.bf16x2(F.mul(e[0], scale), 0.0) & 0xFFFF, t40)
     ptx.stg_u16(
-        out + Int32(rr) * 2, ptx.cvt_bf16x2(F.mul(e[0], scale), 0.0) & 0xFFFF, t40
-    )
-    ptx.stg_u16(
-        out + Int32(rr + 8) * 2, ptx.cvt_bf16x2(F.mul(e[2], scale), 0.0) & 0xFFFF, t40
+        out + Int32(rr + 8) * 2, F.bf16x2(F.mul(e[2], scale), 0.0) & 0xFFFF, t40
     )
     cutlass.if_generate(last, lambda: _commit(c, a, then))
     return pv
@@ -618,11 +612,11 @@ def _step(c, scale, half_scale):
     )
     r = ptx.ldg(src, 4, w0l16) + ptx.ldg(src + 128, 4, w0l16)
     vp = ptx.ldg(c.v + Int32(tid) * 4, 1, _p(tid < D // 2))
-    al = ptx.ex2(F.mul(ptx.ldg_f(c.a_log, 1, lt_d), F.const(LOG2_E)))
+    al = F.ex2(F.mul(ptx.ldg_f(c.a_log, 1, lt_d), F.const(LOG2_E)))
     gx = F.mul(
         F.mul(al, Float32(0.5)),
         F.add(
-            ptx.bf_lo(ptx.ldg_u16(c.gt + Int32(tid) * 2, lt_d)),
+            F.widen_lo(ptx.ldg_u16(c.gt + Int32(tid) * 2, lt_d)),
             ptx.ldg_f(c.dt_bias + Int32(tid) * 4, 1, lt_d),
         ),
     )
@@ -667,7 +661,7 @@ def _span(c, n, scale, half_scale, phist, cap):
     gbias = ptx.ldg_f(c.dt_bias + Int32(tid) * 4, 1, lt_d)
     pprev = ptx.ldg_f(c.Ppool + Int32(tid) * 4, 1, lt_d)
     moved, p, c0 = _open_chunk(c)
-    ghalf = F.mul(ptx.ex2(F.mul(araw, F.const(LOG2_E))), Float32(0.5))
+    ghalf = F.mul(F.ex2(F.mul(araw, F.const(LOG2_E))), Float32(0.5))
     for j, (p, pprev, bnext), done in cutlass.for_generate(  # noqa: B007
         0, n, iter_args=[p, pprev, bnext]
     ):
@@ -687,7 +681,7 @@ def _span(c, n, scale, half_scale, phist, cap):
             at = cur + _sel(((lane >> 3) & 1) == 1, 0, D * 2) + 16 * (lane & 7)
             x = []
             for w in ptx.lds(at, 4) + ptx.lds(at + 128, 4):
-                x += [ptx.bf_lo(w), ptx.bf_hi(w)]
+                x += [F.widen_lo(w), F.widen_hi(w)]
             return x
 
         def keep(pv, j=j):
@@ -704,7 +698,7 @@ def _span(c, n, scale, half_scale, phist, cap):
             return ptx.lds(cur + 4 * D + tid * 4, 1, _p(tid < D // 2))
 
         gx = F.mul(
-            ghalf, F.add(ptx.bf_lo(ptx.lds_u16(cur + 6 * D + tid * 2, lt_d)), gbias)
+            ghalf, F.add(F.widen_lo(ptx.lds_u16(cur + 6 * D + tid * 2, lt_d)), gbias)
         )
         bh = c.bh + j * c.H
         more = j + 1 < n
@@ -1061,10 +1055,10 @@ def _begin_kernel(
                 ptx.stg(
                     s16 + Int32(e) * 2,
                     [
-                        ptx.cvt_bf16x2(x[0], x[1]),
-                        ptx.cvt_bf16x2(x[2], x[3]),
-                        ptx.cvt_bf16x2(y[0], y[1]),
-                        ptx.cvt_bf16x2(y[2], y[3]),
+                        F.bf16x2(x[0], x[1]),
+                        F.bf16x2(x[2], x[3]),
+                        F.bf16x2(y[0], y[1]),
+                        F.bf16x2(y[2], y[3]),
                     ],
                 )
         lt = _p(tid < STAMP)

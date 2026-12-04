@@ -274,6 +274,7 @@ def test_verify_adds_no_fingerprint_source():
     assert sources == (
         "kda_kernels/kda_chunked_bt16.py",
         "batch_invariant/kda/step_kernel.py",
+        "batch_invariant/kda/cute_ext.py",
         "batch_invariant/kda/ptx.py",
         "batch_invariant/fp_interface/cute.py",
     )

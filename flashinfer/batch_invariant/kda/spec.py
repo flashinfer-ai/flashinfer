@@ -31,10 +31,11 @@ ROUTE = "engine"
 #: give one set of bits for the same inputs.
 KDA_ARCHS = ((10, 0), (10, 3), (10, 7))
 #: The source files that define the term, relative to the ``flashinfer`` package: the prefill kernel, the step kernel,
-#: its inline-PTX instruction set and the pinned ``.rn`` operations it is written in. No C++ source is one.
+#: its floating-point primitives and inline-PTX instruction set and the shared ``.rn`` operations. No C++ source is one.
 TERM_SOURCES = (
     "kda_kernels/kda_chunked_bt16.py",
     "batch_invariant/kda/step_kernel.py",
+    "batch_invariant/kda/cute_ext.py",
     "batch_invariant/kda/ptx.py",
     "batch_invariant/fp_interface/cute.py",
 )
