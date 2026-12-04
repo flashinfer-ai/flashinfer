@@ -195,12 +195,24 @@ class PODWithPagedKVCacheWrapper:
         self._int_workspace_buffer = torch.empty(
             (8 * 1024 * 1024,), dtype=torch.uint8, device=self.device
         )
-        self._pin_memory_int_workspace_buffer = torch.empty(
-            (8 * 1024 * 1024,),
-            dtype=torch.uint8,
-            pin_memory=True,
-            device="cpu",
-        )
+        # Double-buffer pinned host memory to avoid CPU-GPU write-after-read races (#6533, #10351)
+        self._pin_memory_int_workspace_buffers = [
+            torch.empty(
+                (8 * 1024 * 1024,),
+                dtype=torch.uint8,
+                pin_memory=True,
+                device="cpu",
+            )
+            for _ in range(2)
+        ]
+        with torch.cuda.device(self.device):
+            self._pin_memory_copy_events = [
+                torch.cuda.Event(enable_timing=False) for _ in range(2)
+            ]
+        self._pin_buffer_idx = 0
+        self._pin_memory_int_workspace_buffer = self._pin_memory_int_workspace_buffers[
+            0
+        ]
 
         if use_cuda_graph:
             if not torch.is_tensor(paged_kv_indptr_buffer):
@@ -241,6 +253,15 @@ class PODWithPagedKVCacheWrapper:
     def is_cuda_graph_enabled(self) -> bool:
         return self._use_cuda_graph
 
+    def __del__(self) -> None:
+        try:
+            if hasattr(self, "_pin_memory_copy_events") and torch.cuda.is_initialized():
+                for ev in self._pin_memory_copy_events:
+                    if not ev.query():
+                        ev.synchronize()
+        except Exception:
+            pass
+
     def reset_workspace_buffer(
         self, float_workspace_buffer: torch.Tensor, int_workspace_buffer: torch.Tensor
     ) -> None:
@@ -256,14 +277,29 @@ class PODWithPagedKVCacheWrapper:
             The new int workspace buffer, the device of the new int workspace buffer should
             be the same as the device of the input tensors.
         """
+        for ev in getattr(self, "_pin_memory_copy_events", ()):
+            if not ev.query():
+                ev.synchronize()
         self._float_workspace_buffer = float_workspace_buffer
+        self.device = float_workspace_buffer.device
         self._int_workspace_buffer = int_workspace_buffer
-        self._pin_memory_int_workspace_buffer = torch.empty(
-            self._int_workspace_buffer.shape,
-            dtype=self._int_workspace_buffer.dtype,
-            device="cpu",
-            pin_memory=True,
-        )
+        self._pin_memory_int_workspace_buffers = [
+            torch.empty(
+                self._int_workspace_buffer.shape,
+                dtype=self._int_workspace_buffer.dtype,
+                device="cpu",
+                pin_memory=True,
+            )
+            for _ in range(2)
+        ]
+        with torch.cuda.device(self.device):
+            self._pin_memory_copy_events = [
+                torch.cuda.Event(enable_timing=False) for _ in range(2)
+            ]
+        self._pin_buffer_idx = 0
+        self._pin_memory_int_workspace_buffer = self._pin_memory_int_workspace_buffers[
+            0
+        ]
 
     @flashinfer_api
     def plan(
@@ -416,10 +452,16 @@ class PODWithPagedKVCacheWrapper:
                 False,  # use_fp16_qk_reduction
             )
 
+        buf_idx = self._pin_buffer_idx % 2
+        ev = self._pin_memory_copy_events[buf_idx]
+        if not ev.query():
+            ev.synchronize()
+        pin_buf = self._pin_memory_int_workspace_buffers[buf_idx]
+        self._pin_memory_int_workspace_buffer = pin_buf
         self._plan_info = self._cached_module.plan(
             self._float_workspace_buffer,
             self._int_workspace_buffer,
-            self._pin_memory_int_workspace_buffer,
+            pin_buf,
             qo_indptr_host,
             indptr_host,
             kv_lens_arr_host,
@@ -439,6 +481,8 @@ class PODWithPagedKVCacheWrapper:
             0,  # uniform_q_len
             False,  # fixed_uniform_q_len
         )
+        ev.record(torch.cuda.current_stream(self.device))
+        self._pin_buffer_idx += 1
 
         self._indptr_type = indptr.dtype
         self._pos_encoding_mode = pos_encoding_mode
@@ -868,17 +912,39 @@ class BatchPODWithPagedKVCacheWrapper:
         self._int_workspace_buffer_d = torch.empty(
             (8 * 1024 * 1024,), dtype=torch.uint8, device=self.device
         )
-        self._pin_memory_int_workspace_buffer_p = torch.empty(
-            (8 * 1024 * 1024,),
-            dtype=torch.uint8,
-            pin_memory=True,
-            device="cpu",
+        # Double-buffer pinned host memory to avoid CPU-GPU write-after-read races (#6533, #10351)
+        self._pin_memory_int_workspace_buffers_p = [
+            torch.empty(
+                (8 * 1024 * 1024,),
+                dtype=torch.uint8,
+                pin_memory=True,
+                device="cpu",
+            )
+            for _ in range(2)
+        ]
+        self._pin_memory_int_workspace_buffers_d = [
+            torch.empty(
+                (8 * 1024 * 1024,),
+                dtype=torch.uint8,
+                pin_memory=True,
+                device="cpu",
+            )
+            for _ in range(2)
+        ]
+        with torch.cuda.device(self.device):
+            self._pin_memory_copy_events_p = [
+                torch.cuda.Event(enable_timing=False) for _ in range(2)
+            ]
+            self._pin_memory_copy_events_d = [
+                torch.cuda.Event(enable_timing=False) for _ in range(2)
+            ]
+        self._pin_buffer_idx_p = 0
+        self._pin_buffer_idx_d = 0
+        self._pin_memory_int_workspace_buffer_p = (
+            self._pin_memory_int_workspace_buffers_p[0]
         )
-        self._pin_memory_int_workspace_buffer_d = torch.empty(
-            (8 * 1024 * 1024,),
-            dtype=torch.uint8,
-            pin_memory=True,
-            device="cpu",
+        self._pin_memory_int_workspace_buffer_d = (
+            self._pin_memory_int_workspace_buffers_d[0]
         )
 
         # SM aware scheduling buffer, requires SMs count + 2 entries
@@ -898,6 +964,18 @@ class BatchPODWithPagedKVCacheWrapper:
     @property
     def is_cuda_graph_enabled(self) -> bool:
         return self._use_cuda_graph
+
+    def __del__(self) -> None:
+        try:
+            if torch.cuda.is_initialized():
+                for ev in getattr(self, "_pin_memory_copy_events_p", ()):
+                    if not ev.query():
+                        ev.synchronize()
+                for ev in getattr(self, "_pin_memory_copy_events_d", ()):
+                    if not ev.query():
+                        ev.synchronize()
+        except Exception:
+            pass
 
     @flashinfer_api
     def plan(
@@ -1061,10 +1139,16 @@ class BatchPODWithPagedKVCacheWrapper:
             kv_indptr_host_d, last_page_len_host_d, page_size
         )
 
+        buf_idx_d = self._pin_buffer_idx_d % 2
+        ev_d = self._pin_memory_copy_events_d[buf_idx_d]
+        if not ev_d.query():
+            ev_d.synchronize()
+        pin_buf_d = self._pin_memory_int_workspace_buffers_d[buf_idx_d]
+        self._pin_memory_int_workspace_buffer_d = pin_buf_d
         self._plan_info_d = self._cached_module.plan(
             self._float_workspace_buffer_d,
             self._int_workspace_buffer_d,
-            self._pin_memory_int_workspace_buffer_d,
+            pin_buf_d,
             qo_indptr_host_d,
             kv_indptr_host_d,
             kv_lens_arr_host_d,
@@ -1084,15 +1168,23 @@ class BatchPODWithPagedKVCacheWrapper:
             0,  # uniform_q_len
             False,  # fixed_uniform_q_len
         )
+        ev_d.record(torch.cuda.current_stream(self.device))
+        self._pin_buffer_idx_d += 1
 
         num_colocated_ctas = self._plan_info_d[0]
         # Splitting small prefill causes unecessary bandwidth contention
         if total_num_rows_p > 1536:
             num_colocated_ctas = 0
+        buf_idx_p = self._pin_buffer_idx_p % 2
+        ev_p = self._pin_memory_copy_events_p[buf_idx_p]
+        if not ev_p.query():
+            ev_p.synchronize()
+        pin_buf_p = self._pin_memory_int_workspace_buffers_p[buf_idx_p]
+        self._pin_memory_int_workspace_buffer_p = pin_buf_p
         self._plan_info_p = self._cached_module.plan(
             self._float_workspace_buffer_p,
             self._int_workspace_buffer_p,
-            self._pin_memory_int_workspace_buffer_p,
+            pin_buf_p,
             qo_indptr_host_p,
             kv_indptr_host_p,
             kv_lens_arr_host_p,
@@ -1112,6 +1204,8 @@ class BatchPODWithPagedKVCacheWrapper:
             0,  # uniform_q_len
             False,  # fixed_uniform_q_len
         )
+        ev_p.record(torch.cuda.current_stream(self.device))
+        self._pin_buffer_idx_p += 1
         self._indptr_type = kv_indptr_p.dtype
         self._pos_encoding_mode = pos_encoding_mode
         self._window_left = window_left
